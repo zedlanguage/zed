@@ -1,0 +1,109 @@
+//! Batch lookup of value fact addresses. Mirrors `crates/zed-zir/src/keypath_lineage.rs`. A single validation
+//! and digest pass serves all subsequent constant-time lookups.
+//!
+//! Mirrors: crates/zed-zir/src/keypath_lineage.rs
+
+import zir.error.{ZirError};
+
+import zir.hash.{compute_module_value_digests};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{FactAddr, KeyPath, fact_addr_new, keypath_root};
+
+import zir.keypath_hash.{default_value_keypath};
+
+import zir.keypath_lineage.{lookup_value_digest};
+
+import zir.validate.{validate_module};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import zir.ir_ids.{ValueId};
+
+/// Precomputed addresses indexed by value handle.
+///
+/// ## Fields
+/// - [value_digests]: Static digest of each hashed value.
+/// - [keypaths]: Sparse table of explicit dynamic coordinates.
+/// - [value_count]: Arena size for diagnostic bounds.
+struct ValueFactIndex { value_digests: int ->? Digest, keypaths: int ->? KeyPath, value_count: int }
+
+/// Computes the static value digests and records the dynamic keypaths of [m].
+///
+/// ## Returns
+/// A reusable index for queries using symbols from [interner].
+build_value_fact_index(m: ZirModule, interner: StringInterner) -> ValueFactIndex | #err(ZirError) {
+  match validate_module(m) {
+    #err(e) -> #err(e),
+    #ok -> match compute_module_value_digests(m, interner) {
+      #err(e) -> #err(e),
+      digests -> {
+        paths = loop i {
+          initial .tbl: int ->? KeyPath = Map();
+          while i < m.keypaths.len;
+          k = m.keypaths[i] else #outOfBounds -> default_value_keypath();
+          tbl' = tbl.set(k.value, k.keypath);
+        }.tbl;
+        ValueFactIndex(value_digests: digests, keypaths: paths, value_count: m.values.len)
+      },
+    },
+  }
+}
+
+/// Resolves only the static digest for [value].
+///
+/// ## Returns
+/// The digest stored in [index], or a value-bounds diagnostic.
+static_node_addr(index: ValueFactIndex, value: ValueId) -> Digest | #err(ZirError) {
+  lookup_value_digest(index.value_digests, value, index.value_count)
+}
+
+/// Resolves both coordinates of [value] from [index].
+///
+/// ## Returns
+/// An absent annotation uses the root keypath, provided a static digest exists.
+indexed_fact_addr(index: ValueFactIndex, value: ValueId) -> FactAddr | #err(ZirError) {
+  match static_node_addr(index, value) {
+    #err(e) -> #err(e),
+    d -> fact_addr_new(d, index.keypaths.get(value) else #notFound -> keypath_root()),
+  }
+}
+
+/// Resolves the addresses of [values] in their original order.
+///
+/// ## Returns
+/// Addresses from one shared index of [m] using [interner], or the first failed lookup.
+value_fact_addrs(m: ZirModule, values: [ValueId], interner: StringInterner) -> [FactAddr] | #err(ZirError) {
+  match build_value_fact_index(m, interner) {
+    #err(e) -> #err(e),
+    index -> {
+      st = loop i {
+        initial .out: [FactAddr] = [];
+        initial .ok = true;
+        initial .err_val: ZirError = #emptyGraph;
+        while i < values.len && ok;
+        match indexed_fact_addr(index, values[i] else #outOfBounds -> -1) {
+          #err(e) -> {
+            ok' = false;
+            err_val' = e;
+          },
+          addr -> {
+            out' = out.push(addr);
+          },
+        };
+      };
+      if st.ok { st.out } else { #err(st.err_val) }
+    },
+  }
+}
+
+/// Resolves one address by constructing the value index of [m] with [interner].
+///
+/// ## Returns
+/// The address for [value] or the original index-building or lookup error.
+value_fact_addr(m: ZirModule, value: ValueId, interner: StringInterner) -> FactAddr | #err(ZirError) {
+  match build_value_fact_index(m, interner) { #err(e) -> #err(e), index -> indexed_fact_addr(index, value) }
+}

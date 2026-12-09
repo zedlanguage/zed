@@ -1,0 +1,369 @@
+//! Scalar, tuple, array, and map `PrimOp` evaluation helpers for the iterative patch RVSDG interpreter
+//! (`zed/selfhost/zir/patch_interp/prims.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_interp/prims.rs` 1-to-1: checked 64-bit integer arithmetic (`Add`,
+//! `Mul`), comparisons, boolean logic, atom tests, tuple construction/projection, and array/map collection
+//! primitives.
+//!
+//! Mirrors: crates/zed-zir/src/patch_interp/prims.rs
+
+import zir.ir_ops.{PrimOp};
+
+import zir.patch_eval.val.{checked_i64_add, checked_i64_mul};
+
+import zir.patch_interp.types.{
+  InterpAtomMap,
+  VmVal,
+  VmValRes,
+  vm_map_contains,
+  vm_map_get,
+  vm_map_insert,
+  vm_map_remove,
+  vm_val_sentinel,
+};
+
+import zir.patch_validate.error.{patch_eval_err};
+
+/// Returns the canonical error for unsupported opcodes or mismatched operand types.
+///
+/// ## Returns
+/// `#err(#eval("unsupported PrimOp or operand types in patch VM"))`.
+local unsupported_prim_err() -> VmValRes = #err(
+  patch_eval_err("unsupported PrimOp or operand types in patch VM"),
+);
+
+/// Evaluates binary integer arithmetic or comparison opcodes on `[#intVal(a), #intVal(b)]`.
+///
+/// ## Params
+/// - [op]: binary integer `PrimOp`.
+/// - [args]: operand slice (must hold exactly two `#intVal` values).
+/// - [overflow_sym]: `SymId` emitted when checked 64-bit arithmetic overflows.
+///
+/// ## Returns
+/// `#ok(VmVal)` on type match, or `#err(...)` on arity/type mismatch.
+local eval_int_binop(op: PrimOp, args: [VmVal], overflow_sym: int) -> VmValRes = if args.len != 2 {
+  unsupported_prim_err()
+} else {
+  a0 = args[0] else #outOfBounds -> vm_val_sentinel();
+  a1 = args[1] else #outOfBounds -> vm_val_sentinel();
+  match a0 {
+    #intVal(a) -> match a1 {
+      #intVal(b) -> match op {
+        // Checked 64-bit addition produces overflow atom on range exceedance.
+        #add -> match checked_i64_add(a, b) {
+          #some(s) -> #ok(#intVal(s)),
+          #none -> #ok(#atomVal(overflow_sym)),
+        },
+        // Checked 64-bit multiplication produces overflow atom on range exceedance.
+        #mul -> match checked_i64_mul(a, b) {
+          #some(p) -> #ok(#intVal(p)),
+          #none -> #ok(#atomVal(overflow_sym)),
+        },
+        #eq -> #ok(#boolVal(a == b)),
+        #lt -> #ok(#boolVal(a < b)),
+        #le -> #ok(#boolVal(a <= b)),
+        _ -> unsupported_prim_err(),
+      },
+      _ -> unsupported_prim_err(),
+    },
+    _ -> unsupported_prim_err(),
+  }
+};
+
+/// Evaluates binary boolean opcodes (`#and`, `#or`) on `[#boolVal(a), #boolVal(b)]`.
+///
+/// ## Params
+/// - [op]: `#and` or `#or`.
+/// - [args]: operand slice (must hold exactly two `#boolVal` values).
+///
+/// ## Returns
+/// `#ok(#boolVal(...))` or `#err(...)` on mismatch.
+local eval_bool_binop(op: PrimOp, args: [VmVal]) -> VmValRes = if args.len != 2 {
+  unsupported_prim_err()
+} else {
+  a0 = args[0] else #outOfBounds -> vm_val_sentinel();
+  a1 = args[1] else #outOfBounds -> vm_val_sentinel();
+  match a0 {
+    #boolVal(a) -> match a1 {
+      #boolVal(b) -> match op {
+        #and -> #ok(#boolVal(a && b)),
+        #or -> #ok(#boolVal(a || b)),
+        _ -> unsupported_prim_err(),
+      },
+      _ -> unsupported_prim_err(),
+    },
+    _ -> unsupported_prim_err(),
+  }
+};
+
+/// Evaluates unary scalar/atom/tuple primitives (`#not`, `#isAnyAtom`, `#atomIs`, `#tupleGet`).
+///
+/// ## Params
+/// - [op]: unary `PrimOp`.
+/// - [args]: operand slice (must have length `1`).
+///
+/// ## Returns
+/// `#ok(VmVal)` or `#err(...)`.
+local eval_unary_scalar(op: PrimOp, args: [VmVal]) -> VmValRes = if args.len != 1 {
+  unsupported_prim_err()
+} else {
+  v = args[0] else #outOfBounds -> vm_val_sentinel();
+  match op {
+    #not -> match v { #boolVal(b) -> #ok(#boolVal(!b)), _ -> unsupported_prim_err() },
+    #isAnyAtom -> match v { #atomVal(_) -> #ok(#boolVal(true)), _ -> #ok(#boolVal(false)) },
+    #atomIs(sym) -> match v { #atomVal(s) -> #ok(#boolVal(s == sym.raw)), _ -> #ok(#boolVal(false)) },
+    #tupleGet(idx) -> match v {
+      #tupleVal(xs) -> if idx >= 0 && idx < xs.len {
+        #ok(xs[idx] else #outOfBounds -> vm_val_sentinel())
+      } else { #err(patch_eval_err("TupleGet index out of bounds")) },
+      _ -> unsupported_prim_err(),
+    },
+    _ -> unsupported_prim_err(),
+  }
+};
+
+/// Evaluates one scalar, atom, tuple, array, or map `PrimOp` on runtime [args].
+///
+/// Mirrors `patch_interp::prims::eval_prim` 1-to-1.
+///
+/// ## Params
+/// - [op]: primitive operation opcode.
+/// - [args]: evaluated operand values.
+/// - [atom_map]: bijective atom registry supplying `overflow_sym`.
+///
+/// ## Returns
+/// `#ok(VmVal)` or `#err(PatchPlanError)`.
+eval_prim(op: PrimOp, args: [VmVal], atom_map: InterpAtomMap) -> VmValRes = match op {
+  #add -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #mul -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #eq -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #lt -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #le -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #and -> eval_bool_binop(op, args),
+  #or -> eval_bool_binop(op, args),
+  #not -> eval_unary_scalar(op, args),
+  #isAnyAtom -> eval_unary_scalar(op, args),
+  #atomIs(_) -> eval_unary_scalar(op, args),
+  #tupleMake -> #ok(#tupleVal(args)),
+  #tupleGet(_) -> eval_unary_scalar(op, args),
+  _ -> eval_coll_prim(op, args),
+};
+
+/// Evaluates `PrimOp::ArrayGet`, `PrimOp::ArraySet`, `PrimOp::ArrayPush`, `ArrayConcat`, `ArraySlice`.
+///
+/// ## Params
+/// - [op]: array collection `PrimOp`.
+/// - [args]: evaluated operand values.
+///
+/// ## Returns
+/// `#ok(VmVal)` or `#err(PatchPlanError)`.
+local eval_array_prim(op: PrimOp, args: [VmVal]) -> VmValRes = match op {
+  #arrayMake -> #ok(#arrayVal(args)),
+  #arrayLen -> if args.len == 1 {
+    match args[0] else #outOfBounds -> vm_val_sentinel() {
+      #arrayVal(xs) -> #ok(#intVal(xs.len)),
+      _ -> unsupported_prim_err(),
+    }
+  } else { unsupported_prim_err() },
+  #arrayGet -> if args.len == 2 {
+    eval_array_get(
+      args[0] else #outOfBounds -> vm_val_sentinel(),
+      args[1] else #outOfBounds -> vm_val_sentinel(),
+    )
+  } else { unsupported_prim_err() },
+  #arraySet -> if args.len == 3 {
+    eval_array_set(
+      args[0] else #outOfBounds -> vm_val_sentinel(),
+      args[1] else #outOfBounds -> vm_val_sentinel(),
+      args[2] else #outOfBounds -> vm_val_sentinel(),
+    )
+  } else { unsupported_prim_err() },
+  #arrayPush -> if args.len == 2 {
+    match args[0] else #outOfBounds -> vm_val_sentinel() {
+      #arrayVal(xs) -> #ok(#arrayVal(xs.push(args[1] else #outOfBounds -> vm_val_sentinel()))),
+      _ -> unsupported_prim_err(),
+    }
+  } else { unsupported_prim_err() },
+  #arrayConcat -> if args.len == 2 {
+    eval_array_concat(
+      args[0] else #outOfBounds -> vm_val_sentinel(),
+      args[1] else #outOfBounds -> vm_val_sentinel(),
+    )
+  } else { unsupported_prim_err() },
+  #arraySlice -> if args.len == 3 {
+    eval_array_slice(
+      args[0] else #outOfBounds -> vm_val_sentinel(),
+      args[1] else #outOfBounds -> vm_val_sentinel(),
+      args[2] else #outOfBounds -> vm_val_sentinel(),
+    )
+  } else { unsupported_prim_err() },
+  _ -> unsupported_prim_err(),
+};
+
+/// Evaluates `PrimOp::ArrayGet(arr, idx)` with strict bounds checking.
+///
+/// ## Params
+/// - [arr_v]: array operand.
+/// - [idx_v]: integer index operand.
+///
+/// ## Returns
+/// Element [VmVal] or `#err(#eval("ArrayGet out of bounds"))`.
+local eval_array_get(arr_v: VmVal, idx_v: VmVal) -> VmValRes = match arr_v {
+  #arrayVal(xs) -> match idx_v {
+    #intVal(i) -> if i >= 0 && i < xs.len { #ok(xs[i] else #outOfBounds -> vm_val_sentinel()) } else {
+      #err(patch_eval_err("ArrayGet out of bounds"))
+    },
+    _ -> unsupported_prim_err(),
+  },
+  _ -> unsupported_prim_err(),
+};
+
+/// Evaluates `PrimOp::ArraySet(arr, idx, val)` with linear in-place bounds check.
+///
+/// ## Params
+/// - [arr_v]: array operand.
+/// - [idx_v]: integer index operand.
+/// - [val]: replacement element value.
+///
+/// ## Returns
+/// Updated `#arrayVal(...)` or `#err(#eval("ArraySet out of bounds"))`.
+local eval_array_set(arr_v: VmVal, idx_v: VmVal, val: VmVal) -> VmValRes = match arr_v {
+  #arrayVal(xs) -> match idx_v {
+    #intVal(i) -> if i >= 0 && i < xs.len {
+      // Guard proves `i` in bounds so `xs.set` never invokes the unreachable fallback.
+      #ok(#arrayVal(xs.set(i, val) else #outOfBounds -> []))
+    } else { #err(patch_eval_err("ArraySet out of bounds")) },
+    _ -> unsupported_prim_err(),
+  },
+  _ -> unsupported_prim_err(),
+};
+
+/// Evaluates `PrimOp::ArrayConcat(a, b)` appending all elements of [b_v] onto [a_v].
+///
+/// ## Params
+/// - [a_v]: prefix array operand.
+/// - [b_v]: suffix array operand.
+///
+/// ## Returns
+/// Concatenated `#arrayVal(...)` or type error.
+local eval_array_concat(a_v: VmVal, b_v: VmVal) -> VmValRes = match a_v {
+  #arrayVal(a) -> match b_v {
+    #arrayVal(b) -> {
+      out = loop i {
+        initial .acc = a;
+        while i < b.len;
+        acc' = acc.push(b[i] else #outOfBounds -> vm_val_sentinel());
+      }.acc;
+      #ok(#arrayVal(out))
+    },
+    _ -> unsupported_prim_err(),
+  },
+  _ -> unsupported_prim_err(),
+};
+
+/// Evaluates `PrimOp::ArraySlice(arr, lo, hi)` checking `0 <= lo <= hi <= arr.len`.
+///
+/// ## Params
+/// - [arr_v]: source array operand.
+/// - [lo_v]: inclusive start index.
+/// - [hi_v]: exclusive end index.
+///
+/// ## Returns
+/// Sliced `#arrayVal(...)` or `#err(#eval("ArraySlice out of bounds"))`.
+local eval_array_slice(arr_v: VmVal, lo_v: VmVal, hi_v: VmVal) -> VmValRes = match arr_v {
+  #arrayVal(xs) -> match lo_v {
+    #intVal(lo) -> match hi_v {
+      #intVal(hi) -> if lo >= 0 && hi >= lo && hi <= xs.len {
+        // Copy `[lo..hi)` densely in ascending index order.
+        out = loop i {
+          initial .acc: [VmVal] = [];
+          while i < hi - lo;
+          acc' = acc.push(xs[lo + i] else #outOfBounds -> vm_val_sentinel());
+        }.acc;
+        #ok(#arrayVal(out))
+      } else { #err(patch_eval_err("ArraySlice out of bounds")) },
+      _ -> unsupported_prim_err(),
+    },
+    _ -> unsupported_prim_err(),
+  },
+  _ -> unsupported_prim_err(),
+};
+
+/// Evaluates `PrimOp::Map*` collection ops (`MapMake`, `MapContains`, `MapGet`, `MapSet`, `MapRemove`).
+///
+/// ## Params
+/// - [op]: map collection `PrimOp`.
+/// - [args]: evaluated operand values.
+///
+/// ## Returns
+/// `#ok(VmVal)` or `#err(PatchPlanError)`.
+local eval_map_prim(op: PrimOp, args: [VmVal]) -> VmValRes = match op {
+  #mapMake -> if args.len == 0 then #ok(#mapVal([])) else unsupported_prim_err(),
+  #mapContains -> if args.len == 2 {
+    match args[0] else #outOfBounds -> vm_val_sentinel() {
+      #mapVal(m) -> match args[1] else #outOfBounds -> vm_val_sentinel() {
+        #intVal(k) -> #ok(#boolVal(vm_map_contains(m, k))),
+        _ -> unsupported_prim_err(),
+      },
+      _ -> unsupported_prim_err(),
+    }
+  } else { unsupported_prim_err() },
+  #mapGet -> if args.len == 2 {
+    match args[0] else #outOfBounds -> vm_val_sentinel() {
+      #mapVal(m) -> match args[1] else #outOfBounds -> vm_val_sentinel() {
+        #intVal(k) -> match vm_map_get(m, k) {
+          #some(v) -> #ok(v),
+          #none -> #err(patch_eval_err("MapGet key missing")),
+        },
+        _ -> unsupported_prim_err(),
+      },
+      _ -> unsupported_prim_err(),
+    }
+  } else { unsupported_prim_err() },
+  #mapSet -> if args.len == 3 {
+    match args[0] else #outOfBounds -> vm_val_sentinel() {
+      #mapVal(m) -> match args[1] else #outOfBounds -> vm_val_sentinel() {
+        #intVal(k) -> {
+          val = args[2] else #outOfBounds -> vm_val_sentinel();
+          #ok(#mapVal(vm_map_insert(m, k, val)))
+        },
+        _ -> unsupported_prim_err(),
+      },
+      _ -> unsupported_prim_err(),
+    }
+  } else { unsupported_prim_err() },
+  #mapRemove -> if args.len == 2 {
+    match args[0] else #outOfBounds -> vm_val_sentinel() {
+      #mapVal(m) -> match args[1] else #outOfBounds -> vm_val_sentinel() {
+        #intVal(k) -> #ok(#mapVal(vm_map_remove(m, k))),
+        _ -> unsupported_prim_err(),
+      },
+      _ -> unsupported_prim_err(),
+    }
+  } else { unsupported_prim_err() },
+  _ -> unsupported_prim_err(),
+};
+
+/// Evaluates array and map collection `PrimOp`s, mirroring `patch_interp::prims::eval_coll_prim`.
+///
+/// ## Params
+/// - [op]: collection `PrimOp`.
+/// - [args]: evaluated operand values.
+///
+/// ## Returns
+/// `#ok(VmVal)` or `#err(PatchPlanError)`.
+eval_coll_prim(op: PrimOp, args: [VmVal]) -> VmValRes = match op {
+  #arrayMake -> eval_array_prim(op, args),
+  #arrayLen -> eval_array_prim(op, args),
+  #arrayGet -> eval_array_prim(op, args),
+  #arraySet -> eval_array_prim(op, args),
+  #arrayPush -> eval_array_prim(op, args),
+  #arrayConcat -> eval_array_prim(op, args),
+  #arraySlice -> eval_array_prim(op, args),
+  #mapMake -> eval_map_prim(op, args),
+  #mapContains -> eval_map_prim(op, args),
+  #mapGet -> eval_map_prim(op, args),
+  #mapSet -> eval_map_prim(op, args),
+  #mapRemove -> eval_map_prim(op, args),
+  _ -> unsupported_prim_err(),
+};

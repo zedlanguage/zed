@@ -1,0 +1,369 @@
+//! Region tree, postorder, Euler tour, and binary-lifting table for the verifier's independent liveness walk,
+//! mirroring `push_direct_children`, `build_children_and_parent`, `walk_postorder_and_euler`,
+//! `build_lift_table`, and `IndepLiveness::lift_to` in `crates/zed-zir/src/rc_verify/indep_liveness.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify/indep_liveness.rs
+//!
+//! Everything here reads the raw module arenas only; nothing calls the planner's liveness pass.
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+/// Region tree built from node child references (Rust `build_children_and_parent` and
+/// `walk_postorder_and_euler` results).
+///
+/// ## Fields
+/// - [children]: `RegionId -> [RegionId]` direct children in node order.
+/// - [parent]: Per region, its parent region, or `-1` for a root.
+/// - [postorder]: Regions reachable from function bodies, children before parents.
+/// - [depth]: Per region, its depth below the function body that reached it.
+/// - [tin]: Per region, its Euler-tour entry time.
+/// - [tout]: Per region, its Euler-tour exit time (subtree is `[tin, tout)`).
+/// - [nearest_lam]: Per region, the nearest enclosing-or-self `Lambda` region, or `-1`.
+/// - [up]: Binary-lifting table; `up[k][r]` is the `2^k`-th ancestor of `r` (roots map to themselves).
+struct IndepTree {
+  children: Map(int, [RegionId]),
+  parent: [int],
+  postorder: [RegionId],
+  depth: [int],
+  tin: [int],
+  tout: [int],
+  nearest_lam: [int],
+  up: [[int]],
+}
+
+/// Returns the regions in a pool span, or an empty list for a bad span (Rust `unwrap_or(&[])`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [span]: Region pool span.
+///
+/// ## Returns
+/// The regions.
+local pool_regions(m: ZirModule, span: IdSpan) -> [RegionId] {
+  empty_r: [RegionId] = [];
+  match zir_region_pool_slice(m, span) { #some(rs) -> rs, #none -> empty_r }
+}
+
+/// Lists the direct child regions of a node kind (Rust `push_direct_children`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [kind]: Node kind.
+///
+/// ## Returns
+/// Child regions in Rust order: body, branches, or body then arm handlers then the default arm.
+push_direct_children(m: ZirModule, kind: NodeKind) -> [RegionId] {
+  empty_r: [RegionId] = [];
+  match kind {
+    #lambda(body, _, _) -> empty_r.push(body),
+    #theta(body) -> empty_r.push(body),
+    #gamma(branches) -> pool_regions(m, branches),
+    #parBool(_, _, branches) -> pool_regions(m, branches),
+    #parFork(_, _, _, branches) -> pool_regions(m, branches),
+    #dagSchedule(_, chunks, _) -> pool_regions(m, chunks),
+    #elseHandle(body, arm_span, default_arm) -> {
+      empty_a: [ElseArm] = [];
+      arms = match zir_else_arms(m, arm_span) { #some(xs) -> xs, #none -> empty_a };
+      with_arms = loop i {
+        initial out = empty_r.push(body);
+        while i < arms.len;
+        out' = match arms[i] { #outOfBounds -> out, arm -> out.push(arm.handler) };
+        out
+      };
+      match default_arm { #some(d) -> with_arms.push(d), #none -> with_arms }
+    },
+    _ -> empty_r,
+  }
+}
+
+/// Appends [v] to the list stored under [k].
+///
+/// ## Params
+/// - [mp]: Map of lists.
+/// - [k]: Key.
+/// - [v]: Value to append.
+///
+/// ## Returns
+/// The updated map.
+map_list_push(mp: Map(int, [int]), k: int, v: int) -> Map(int, [int]) {
+  empty_v: [int] = [];
+  cur = match mp.get(k) { #notFound -> empty_v, xs -> xs };
+  mp.set(k, cur.push(v))
+}
+
+/// Returns the list stored under [k], or an empty list.
+///
+/// ## Params
+/// - [mp]: Map of lists.
+/// - [k]: Key.
+///
+/// ## Returns
+/// The list.
+map_list_get(mp: Map(int, [int]), k: int) -> [int] {
+  empty_v: [int] = [];
+  match mp.get(k) { #notFound -> empty_v, xs -> xs }
+}
+
+/// Builds the child lists and parent table (Rust `build_children_and_parent`).
+///
+/// ## Params
+/// - [m]: Module.
+///
+/// ## Returns
+/// `(children, parent)`; a child handle out of range is skipped.
+local build_children_and_parent(m: ZirModule) -> (Map(int, [RegionId]), [int]) {
+  r_count = m.regions.len;
+  loop rid {
+    initial children: Map(int, [RegionId]) = Map();
+    initial parent = fill_ints(r_count, -1);
+    while rid < r_count;
+    nodes: [NodeId] = match m.regions[rid] { #outOfBounds -> [], reg -> reg.nodes };
+    (children', parent') = loop ni {
+      initial ch = children;
+      initial pa = parent;
+      while ni < nodes.len;
+      kids = match m.nodes[get_int(nodes, ni, -1)] {
+        #outOfBounds -> [],
+        nd -> push_direct_children(m, nd.kind),
+      };
+      (ch', pa') = loop ki {
+        initial c = ch;
+        initial p = pa;
+        while ki < kids.len;
+        child = get_int(kids, ki, -1);
+        if child >= 0 && child < r_count {
+          p' = set_int(p, child, rid);
+          c' = map_list_push(c, rid, child);
+        };
+        (c, p)
+      };
+      (ch, pa)
+    };
+    (children, parent)
+  }
+}
+
+/// Walk state threaded through [walk_postorder_and_euler].
+///
+/// ## Fields
+/// - [post]: Postorder so far.
+/// - [depth]: Depth per region.
+/// - [tin]: Entry time per region.
+/// - [tout]: Exit time per region.
+/// - [lam]: Nearest `Lambda` region per region.
+/// - [visited]: Regions already pushed.
+/// - [timer]: Next entry time.
+local struct WalkAcc {
+  post: [RegionId],
+  depth: [int],
+  tin: [int],
+  tout: [int],
+  lam: [int],
+  visited: [bool],
+  timer: int,
+}
+
+/// Visits one stack entry of the iterative depth-first walk.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [children]: Child lists.
+/// - [parent]: Parent table.
+/// - [acc]: Walk state.
+/// - [stack]: Stack without the popped entry.
+/// - [rid]: Popped region.
+/// - [expanded]: `true` when [rid]'s children were already pushed.
+///
+/// ## Returns
+/// `(acc, stack)` after the visit.
+local walk_visit(
+  m: ZirModule,
+  children: Map(int, [RegionId]),
+  parent: [int],
+  acc: WalkAcc,
+  stack: [(RegionId, bool)],
+  rid: RegionId,
+  expanded: bool,
+) -> (WalkAcc, [(RegionId, bool)]) = if expanded {
+  // Second visit: the subtree is finished, so close its interval and emit it.
+  (acc with { tout = set_int(acc.tout, rid, acc.timer), post = acc.post.push(rid) }, stack)
+} else {
+  is_lam = match m.regions[rid] {
+    #outOfBounds -> false,
+    reg -> match reg.kind { #lambda -> true, _ -> false },
+  };
+  p = get_int(parent, rid, -1);
+  near = if is_lam then rid else if p >= 0 then get_int(acc.lam, p, -1) else -1;
+  a1 = acc with {
+    tin = set_int(acc.tin, rid, acc.timer),
+    timer = acc.timer + 1,
+    lam = set_int(acc.lam, rid, near),
+  };
+  kids = map_list_get(children, rid);
+  // Children are pushed in reverse so they pop in node order; each is marked visited when pushed.
+  loop k {
+    initial a = a1;
+    initial st = stack.push((rid, true));
+    while k < kids.len;
+    child = get_int(kids, kids.len - 1 - k, -1);
+    if !get_bool(a.visited, child, true) {
+      a' = a with {
+        visited = set_bool(a.visited, child, true),
+        depth = set_int(a.depth, child, get_int(a.depth, rid, 0) + 1),
+      };
+      st' = st.push((child, false));
+    };
+    (a, st)
+  }
+};
+
+/// Walks every function body's region tree depth first (Rust `walk_postorder_and_euler`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [children]: Child lists.
+/// - [parent]: Parent table.
+///
+/// ## Returns
+/// The final walk state.
+local walk_postorder_and_euler(m: ZirModule, children: Map(int, [RegionId]), parent: [int]) -> WalkAcc {
+  r_count = m.regions.len;
+  start = WalkAcc(
+    post: [],
+    depth: fill_ints(r_count, 0),
+    tin: fill_ints(r_count, 0),
+    tout: fill_ints(r_count, 0),
+    lam: fill_ints(r_count, -1),
+    visited: fill_bools(r_count, false),
+    timer: 0,
+  );
+  loop fi {
+    initial acc = start;
+    while fi < m.funcs.len;
+    body = match m.funcs[fi] { #outOfBounds -> -1, f -> f.body };
+    // A body already reached (shared or nested) starts no new walk.
+    if body >= 0 && !get_bool(acc.visited, body, true) {
+      acc' = loop _step {
+        initial a = acc with { visited = set_bool(acc.visited, body, true) };
+        initial stack: [(RegionId, bool)] = [(body, false)];
+        while stack.len > 0;
+        (rid, expanded) = stack[stack.len - 1] else #outOfBounds -> (-1, true);
+        (a', stack') = walk_visit(m, children, parent, a, stack.slice(0, stack.len - 1), rid, expanded);
+        a
+      };
+    };
+    acc
+  }
+}
+
+/// Builds the binary-lifting table (Rust `build_lift_table`).
+///
+/// ## Params
+/// - [parent]: Parent table.
+/// - [depth]: Depth table.
+///
+/// ## Returns
+/// `bit_length(max depth)` levels; empty when there are no regions or every depth is `0`.
+local build_lift_table(parent: [int], depth: [int]) -> [[int]] {
+  r_count = parent.len;
+  max_d = loop i {
+    initial mx = 0;
+    while i < depth.len;
+    d = get_int(depth, i, 0);
+    if d > mx {
+      mx' = d;
+    };
+    mx
+  };
+  // `levels` is the bit length of `max_d` (Rust `32 - leading_zeros`).
+  levels = loop _step {
+    initial n = 0;
+    initial rest = max_d;
+    while rest > 0;
+    n' = n + 1;
+    rest' = shr(rest, 1);
+    n
+  };
+  empty_up: [[int]] = [];
+  if r_count == 0 || max_d == 0 { empty_up } else {
+    l0 = loop i {
+      initial row: [int] = [];
+      while i < r_count;
+      p = get_int(parent, i, -1);
+      row' = row.push(if p >= 0 then p else i);
+      row
+    };
+    loop k {
+      initial up = empty_up.push(l0);
+      initial prev = l0;
+      while k + 1 < levels;
+      cur = loop i {
+        initial row: [int] = [];
+        while i < r_count;
+        row' = row.push(get_int(prev, get_int(prev, i, i), i));
+        row
+      };
+      up' = up.push(cur);
+      prev' = cur;
+      up
+    }
+  }
+}
+
+/// Builds the full independent region tree of [m].
+///
+/// ## Params
+/// - [m]: Module.
+///
+/// ## Returns
+/// The [IndepTree].
+indep_tree_build(m: ZirModule) -> IndepTree {
+  (children, parent) = build_children_and_parent(m);
+  w = walk_postorder_and_euler(m, children, parent);
+  IndepTree(
+    children:,
+    parent:,
+    postorder: w.post,
+    depth: w.depth,
+    tin: w.tin,
+    tout: w.tout,
+    nearest_lam: w.lam,
+    up: build_lift_table(parent, w.depth),
+  )
+}
+
+/// Lifts [rid] to its ancestor at [target_depth] (Rust `IndepLiveness::lift_to`).
+///
+/// ## Params
+/// - [t]: Region tree.
+/// - [rid]: Starting region.
+/// - [target_depth]: Depth to reach; a deeper target leaves [rid] unchanged.
+///
+/// ## Returns
+/// The ancestor region.
+indep_lift_to(t: IndepTree, rid: RegionId, target_depth: int) -> RegionId {
+  cur_d = get_int(t.depth, rid, 0);
+  start_diff = if cur_d > target_depth then cur_d - target_depth else 0;
+  (cur, _, _) = loop _step {
+    initial cur = rid;
+    initial diff = start_diff;
+    initial bit = 0;
+    while diff > 0 && bit < t.up.len;
+    if bitAnd(diff, 1) != 0 {
+      row = t.up[bit] else #outOfBounds -> [];
+      cur' = get_int(row, cur, cur);
+    };
+    diff' = shr(diff, 1);
+    bit' = bit + 1;
+    (cur, diff, bit)
+  };
+  cur
+}

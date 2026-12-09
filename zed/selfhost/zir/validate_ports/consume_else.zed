@@ -1,0 +1,180 @@
+//! `mustConsume` checks for `#elseHandle` nodes, mirroring `check_else` and `check_else_consumed` from
+//! `crates/zed-zir/src/validate_ports/consume_ctrl.rs`.
+//!
+//! The protected body and its handlers are alternatives: a value the body consumes must not also be consumed
+//! or returned by a handler, and every handler must return the same tagged slots as the body.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/consume_ctrl.rs.
+
+import zir.validate_ports.consume_checks.{check_exposed_outputs, check_slot_agreement};
+
+import zir.validate_ports.consume_ctrl.{
+  child_consumed_and_returned,
+  merge_gamma_branch_sets,
+  region_results,
+  site_outputs,
+};
+
+import zir.validate_ports.consume_types.{
+  ConsumeState,
+  ConsumeViolation,
+  ReadCtx,
+  Site,
+  ValSet,
+  consume_sum_of,
+  mark_all_once,
+  record_if_tagged,
+  union_val_sets,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+import zir.ir.{zir_else_arms};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+/// Lists the handler regions of an `#elseHandle` node: every arm handler in order, then the default arm when
+/// present.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [arm_span]: Arm span of the node.
+/// - [default_arm]: Default handler region.
+///
+/// ## Returns
+/// Handler regions.
+local else_handlers(c: ReadCtx, arm_span: IdSpan, default_arm: OptRegionId) -> [RegionId] {
+  arms: [ElseArm] = match zir_else_arms(c.m, arm_span) { #some(a) -> a, #none -> [] };
+  listed = loop i {
+    initial hs: [RegionId] = [];
+    while i < arms.len;
+    arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
+    hs' = hs.push(arm.handler);
+    hs
+  };
+  match default_arm { #some(d) -> listed.push(d), #none -> listed }
+}
+
+/// Checks an `#elseHandle` node, mirroring `check_else`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st0]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Else-handle node.
+/// - [body]: Protected body region.
+/// - [arm_span]: Arm span of the node.
+/// - [default_arm]: Default handler region.
+/// - [fwd]: Forwarded node inputs.
+/// - [consumed]: Values consumed in the enclosing region.
+///
+/// ## Returns
+/// Pair `(next_state, next_consumed)`.
+check_else(
+  c: ReadCtx,
+  st0: ConsumeState,
+  site: Site,
+  body: RegionId,
+  arm_span: IdSpan,
+  default_arm: OptRegionId,
+  fwd: [ValueId],
+  consumed: ValSet,
+) -> (ConsumeState, ValSet) {
+  (st1, body_c, body_r) = child_consumed_and_returned(c, st0, site, body, fwd, 0);
+  body_vals = region_results(c.m, body);
+  hrs = else_handlers(c, arm_span, default_arm);
+  (st2, all_moved) = if hrs.len == 0 { (st1, union_val_sets(body_c, body_r)) } else {
+    // Handlers receive the caught failure in parameter 0, so forwarded values start at index 1.
+    (st_h, hr_c_union, ret_sets) = loop i {
+      initial st = st1;
+      initial cu: ValSet = Map();
+      initial rs: [ValSet] = [body_r];
+      while i < hrs.len;
+      hr = get_int(hrs, i, -1);
+      (st_a, hr_c, hr_r) = child_consumed_and_returned(c, st, site, hr, fwd, 1);
+      vs = check_slot_agreement(
+        c,
+        site,
+        consume_sum_of(st_a, body).ret_slot_specs,
+        consume_sum_of(st_a, hr).ret_slot_specs,
+        body_vals,
+        region_results(c.m, hr),
+        st_a.viols,
+      );
+      (st', cu', rs') = (st_a with { viols = vs }, union_val_sets(cu, hr_c), rs.push(hr_r));
+      (st, cu, rs)
+    };
+    vs1 = check_else_consumed(c, site, body_c, hr_c_union, ret_sets.slice(1, ret_sets.len), st_h.viols);
+    (merged, vs2) = merge_gamma_branch_sets(c, site, ret_sets, vs1);
+    (st_h with { viols = vs2 }, merged)
+  };
+  body_slots = consume_sum_of(st2, body).ret_slot_specs;
+  vs3 = check_exposed_outputs(c, site, body_slots, site_outputs(c.m, site), get_int(fwd, 0, 0), st2.viols);
+  (next, vs4) = mark_all_once(c, site, all_moved, consumed, vs3);
+  (st2 with { viols = vs4 }, next)
+}
+
+/// Reports values consumed by the body and also by a handler (double) or by only one side (mismatch),
+/// mirroring `check_else_consumed`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [site]: Else-handle node.
+/// - [body_c]: Values the body consumed.
+/// - [hr_c_union]: Values any handler consumed.
+/// - [hr_ret_sets]: Values each handler returned.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// The updated violations.
+local check_else_consumed(
+  c: ReadCtx,
+  site: Site,
+  body_c: ValSet,
+  hr_c_union: ValSet,
+  hr_ret_sets: [ValSet],
+  viols: [ConsumeViolation],
+) -> [ConsumeViolation] {
+  // Body-consumed values that some handler returns.
+  hit_hr_r = loop i {
+    initial hit: ValSet = Map();
+    while i < hr_ret_sets.len;
+    rk = (hr_ret_sets[i] else #outOfBounds -> Map()).keys();
+    hit' = loop k {
+      initial h = hit;
+      while k < rk.len;
+      tok = get_int(rk, k, -1);
+      h' = if body_c.contains(tok) then h.set(tok, true) else h;
+      h
+    };
+    hit
+  };
+  bk = body_c.keys();
+  vs1 = loop i {
+    initial vs = viols;
+    while i < bk.len;
+    tok = get_int(bk, i, -1);
+    both = hr_c_union.contains(tok) || hit_hr_r.contains(tok);
+    vs' = if both { record_if_tagged(c, vs, #doubleConsumed, site, tok) } else {
+      record_if_tagged(c, vs, #branchConsumptionMismatch, site, tok)
+    };
+    vs
+  };
+  hk = hr_c_union.keys();
+  loop i {
+    initial vs = vs1;
+    while i < hk.len;
+    tok = get_int(hk, i, -1);
+    vs' = if !body_c.contains(tok) then record_if_tagged(
+      c,
+      vs,
+      #branchConsumptionMismatch,
+      site,
+      tok,
+    ) else vs;
+    vs
+  }
+}

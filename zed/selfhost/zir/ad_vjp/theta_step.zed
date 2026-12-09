@@ -1,0 +1,423 @@
+//! Flat direct `Theta` step helpers and body translators: `step_primal(s_packed) -> (Bool, next_s)`,
+//! `step_vjp(s_packed, bar_packed) -> next_bar_packed`, `translate_theta_discrete_fwd`, and
+//! `translate_theta_linear_body` (`zed/selfhost/zir/ad_vjp/theta_step.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/theta_step.rs plus the two forward-sweep body translators from
+//! `theta.rs` (`translate_theta_discrete_fwd`, `translate_theta_linear_body`) cleanly above
+//! [zir.ad_vjp.ctrl_sweep].
+
+import zir.ad_jvp.shared.{is_differentiable_zir_type};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{Node, ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.ad_vjp.builder.{vb_emit_prim_ty, vb_set_region_results};
+
+import zir.ad_vjp.cotan.{
+  CotanVal,
+  cotan_map_get,
+  cotan_map_new,
+  cotan_map_seed,
+  cotan_type_for,
+  materialize_cotan,
+  pack_tuple_values,
+  unpack_tuple_values,
+};
+
+import zir.ad_vjp.ctrl_clone.{CloneNodeRes, clone_node_verbatim};
+
+import zir.ad_vjp.ctrl_clone_scan.{region_parts};
+
+import zir.ad_vjp.ctrl_sweep.{run_forward_nodes, run_reverse_nodes};
+
+import zir.ad_vjp.lift_outer_scan.{region_needs_vjp_fn_types};
+
+import zir.ad_vjp.maps.{iimap_get, iimap_new, iimap_set};
+
+import zir.ad_vjp.state.{
+  RevCtx,
+  VjpState,
+  VjpStateRes,
+  fwd_primal,
+  fwd_record_primal,
+  fwd_state_new,
+  vjp_orig_ty,
+};
+
+import zir.ad_vjp.types.{MalformedOpErr, VjpError, vjp_config_not_diff_atom};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{opt_int_or, slice_ints};
+
+/// Sentinel [Node] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Default `#returnNode` [Node] used as a bounds-check fallback value.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Re-exports [region_needs_vjp_fn_types] from [zir.ad_vjp.lift_outer_scan].
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [orig_rid]: root `RegionId`.
+/// - [state_orig_tys]: loop-carried state [ZirType]s.
+///
+/// ## Returns
+/// `true` iff VJP function-type lowering is required.
+theta_region_needs_vjp_fn_types(
+  src: ZirModule,
+  orig_rid: int,
+  state_orig_tys: [ZirType],
+) -> bool = region_needs_vjp_fn_types(src, orig_rid, state_orig_tys);
+
+/// Translates a discrete `Theta` body containing VJP-typed closures or indirect calls.
+///
+/// Mirrors `theta::translate_theta_discrete_fwd` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_rid]: original `ThetaBody` `RegionId`.
+/// - [dst_rid]: destination `ThetaBody` `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(VjpError)`.
+translate_theta_discrete_fwd(st: VjpState, orig_rid: int, dst_rid: int, dst_params: [int]) -> VjpStateRes {
+  parts = region_parts(st.src, orig_rid);
+  orig_params = parts[0];
+  orig_nodes = parts[1];
+  orig_results = parts[2];
+  init = loop i {
+    initial .cur_st = st;
+    initial .cur_fwd = fwd_state_new(dst_rid);
+    while i < orig_params.len && i < dst_params.len;
+    p = fwd_record_primal(
+      cur_st,
+      cur_fwd,
+      orig_params[i] else #outOfBounds -> 0,
+      dst_params[i] else #outOfBounds -> 0,
+    );
+    cur_st' = p[0];
+    cur_fwd' = p[1];
+  };
+  match run_forward_nodes(init.cur_st, orig_rid, orig_nodes, init.cur_fwd) {
+    #err(e) -> #err(e),
+    #ok(sw) -> {
+      res = loop i {
+        initial .out: [int] = [];
+        while i < orig_results.len;
+        out' = out.push(fwd_primal(sw[1], orig_results[i] else #outOfBounds -> 0));
+      }.out;
+      #ok(sw[0] with { builder = vb_set_region_results(sw[0].builder, dst_rid, res) })
+    },
+  }
+}
+
+/// Translates a linear-tape `Theta` body pushing packed step input state `s_t` onto `tape`.
+///
+/// Mirrors `theta::translate_theta_linear_body` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_rid]: original `ThetaBody` `RegionId`.
+/// - [dst_rid]: destination `ThetaBody` `RegionId`.
+/// - [dst_params]: `[s_0..s_{k-1}, tape]` parameter `ValueId`s.
+/// - [state_vjp_tys]: VJP primal state [ZirType]s.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(VjpError)`.
+translate_theta_linear_body(
+  st: VjpState,
+  orig_rid: int,
+  dst_rid: int,
+  dst_params: [int],
+  state_vjp_tys: [ZirType],
+) -> VjpStateRes {
+  parts = region_parts(st.src, orig_rid);
+  orig_params = parts[0];
+  orig_nodes = parts[1];
+  orig_results = parts[2];
+  k = state_vjp_tys.len;
+  init = loop i {
+    initial .cur_st = st;
+    initial .cur_fwd = fwd_state_new(dst_rid);
+    while i < orig_params.len && i < k && i < dst_params.len;
+    p = fwd_record_primal(
+      cur_st,
+      cur_fwd,
+      orig_params[i] else #outOfBounds -> 0,
+      dst_params[i] else #outOfBounds -> 0,
+    );
+    cur_st' = p[0];
+    cur_fwd' = p[1];
+  };
+  match run_forward_nodes(init.cur_st, orig_rid, orig_nodes, init.cur_fwd) {
+    #err(e) -> #err(e),
+    #ok(sw) -> if orig_results.len == 0 {
+      #err(#malformedOperand(MalformedOpErr(node: 0, reason: "Theta body missing continue predicate")))
+    } else {
+      pred_orig = orig_results[0] else #outOfBounds -> 0;
+      carried_orig = slice_ints(orig_results, 1, orig_results.len);
+      ret_span = sw[2];
+      pk = pack_tuple_values(sw[0].builder, dst_rid, slice_ints(dst_params, 0, k), state_vjp_tys, ret_span);
+      tape_ty: ZirType = #array(pk.ty);
+      nt = vb_emit_prim_ty(
+        pk.b,
+        dst_rid,
+        #arrayPush,
+        [dst_params[k] else #outOfBounds -> 0, pk.val],
+        tape_ty,
+        ret_span,
+      );
+      res = loop i {
+        initial .out: [int] = [fwd_primal(sw[1], pred_orig)];
+        while i < carried_orig.len;
+        out' = out.push(fwd_primal(sw[1], carried_orig[i] else #outOfBounds -> 0));
+      }.out.push(nt.val);
+      #ok(sw[0] with { builder = vb_set_region_results(nt.b, dst_rid, res) })
+    },
+  }
+}
+
+/// Result of translating a pure-primal step body: `(state, pred_value, next_carried_values)` or [VjpError].
+///
+/// ## Variants
+/// - [#ok]: updated state, predicate `ValueId`, and next carried `ValueId`s.
+/// - [#err]: typed [VjpError].
+local type PrimalStepRes = #ok((VjpState, int, [int])) | #err(VjpError);
+
+/// Clones a step body without function-typed state verbatim into [dst_rid] (the `else` branch of
+/// [translate_theta_primal_step]).
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [dst_rid]: step helper body `RegionId`.
+/// - [orig_params]: original `ThetaBody` parameter `ValueId`s.
+/// - [orig_nodes]: original `ThetaBody` `NodeId`s.
+/// - [unp_vals]: unpacked state `ValueId`s in [dst_rid].
+/// - [pred_orig]: original continuation predicate `ValueId`.
+/// - [carried_orig]: original carried result `ValueId`s.
+///
+/// ## Returns
+/// `#ok((updated_state, pred_value, next_values))` or `#err(VjpError)`.
+local primal_step_verbatim(
+  st: VjpState,
+  dst_rid: int,
+  orig_params: [int],
+  orig_nodes: [int],
+  unp_vals: [int],
+  pred_orig: int,
+  carried_orig: [int],
+) -> PrimalStepRes {
+  sp = span_synthetic();
+  // Seed the value map with original params mapped to the unpacked state values.
+  vm0 = loop i {
+    initial .vm = iimap_new();
+    while i < orig_params.len && i < unp_vals.len;
+    vm' = iimap_set(vm, orig_params[i] else #outOfBounds -> 0, unp_vals[i] else #outOfBounds -> 0);
+  }.vm;
+  swept = loop i {
+    initial .cur_st = st;
+    initial .vm = vm0;
+    initial .err_hit = false;
+    initial .err_val: VjpError = #invalidCheckpointBudget(0);
+    while i < orig_nodes.len && !err_hit;
+    nid = orig_nodes[i] else #outOfBounds -> 0;
+    nd = cur_st.src.nodes[nid] else #outOfBounds -> empty_node();
+    nsp = cur_st.src.node_spans[nid] else #outOfBounds -> sp;
+    // `Return` nodes are skipped; every other node is cloned with remapped operands.
+    res: CloneNodeRes = match nd.kind {
+      #returnNode -> #ok((cur_st, vm)),
+      kind -> clone_node_verbatim(cur_st, dst_rid, nid, kind, vm, nsp),
+    };
+    match res {
+      #err(e) -> {
+        err_hit' = true;
+        err_val' = e;
+      },
+      #ok(pair) -> {
+        cur_st' = pair[0];
+        vm' = pair[1];
+      },
+    };
+  };
+  if swept.err_hit { #err(swept.err_val) } else {
+    // Missing mappings fall back to `ValueId(0)`, as in the Rust source.
+    pv = opt_int_or(iimap_get(swept.vm, pred_orig), 0);
+    nv = loop i {
+      initial .out: [int] = [];
+      while i < carried_orig.len;
+      out' = out.push(opt_int_or(iimap_get(swept.vm, carried_orig[i] else #outOfBounds -> 0), 0));
+    }.out;
+    #ok((swept.cur_st, pv, nv))
+  }
+}
+
+/// Translates a checkpointed `Theta` pure-primal step helper `(s_packed) -> (Bool, next_s_packed)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_rid]: original `ThetaBody` `RegionId`.
+/// - [dst_rid]: step helper body `RegionId`.
+/// - [packed_param]: single `s_packed` parameter `ValueId`.
+/// - [state_orig_tys]: original state [ZirType]s.
+/// - [state_vjp_tys]: VJP-lowered state [ZirType]s.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(VjpError)`.
+translate_theta_primal_step(
+  st: VjpState,
+  orig_rid: int,
+  dst_rid: int,
+  packed_param: int,
+  state_orig_tys: [ZirType],
+  state_vjp_tys: [ZirType],
+) -> VjpStateRes {
+  parts = region_parts(st.src, orig_rid);
+  orig_params = parts[0];
+  orig_nodes = parts[1];
+  orig_results = parts[2];
+  sp = span_synthetic();
+  unp = unpack_tuple_values(st.builder, dst_rid, packed_param, state_vjp_tys, sp);
+  st0 = st with { builder = unp.b };
+  pred_orig = orig_results[0] else #outOfBounds -> 0;
+  carried_orig = slice_ints(orig_results, 1, orig_results.len);
+  step_res = if region_needs_vjp_fn_types(st0.src, orig_rid, state_orig_tys) {
+    init = loop i {
+      initial .cur_st = st0;
+      initial .cur_fwd = fwd_state_new(dst_rid);
+      while i < orig_params.len && i < unp.vals.len;
+      p = fwd_record_primal(
+        cur_st,
+        cur_fwd,
+        orig_params[i] else #outOfBounds -> 0,
+        unp.vals[i] else #outOfBounds -> 0,
+      );
+      cur_st' = p[0];
+      cur_fwd' = p[1];
+    };
+    match run_forward_nodes(init.cur_st, orig_rid, orig_nodes, init.cur_fwd) {
+      #err(e) -> #err(e),
+      #ok(sw) -> {
+        nv = loop i {
+          initial .out: [int] = [];
+          while i < carried_orig.len;
+          out' = out.push(fwd_primal(sw[1], carried_orig[i] else #outOfBounds -> 0));
+        }.out;
+        #ok((sw[0], fwd_primal(sw[1], pred_orig), nv))
+      },
+    }
+  } else { primal_step_verbatim(st0, dst_rid, orig_params, orig_nodes, unp.vals, pred_orig, carried_orig) };
+  match step_res {
+    #err(e) -> #err(e),
+    #ok(sr) -> {
+      pk = pack_tuple_values(sr[0].builder, dst_rid, sr[2], state_vjp_tys, sp);
+      ret_ty: ZirType = #tuple([#bool, pk.ty]);
+      ret = vb_emit_prim_ty(pk.b, dst_rid, #tupleMake, [sr[1], pk.val], ret_ty, sp);
+      #ok(sr[0] with { builder = vb_set_region_results(ret.b, dst_rid, [ret.val]) })
+    },
+  }
+}
+
+/// Translates flat direct `step_vjp(s_packed, bar_packed) -> next_bar_packed`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_rid]: original `ThetaBody` `RegionId`.
+/// - [dst_rid]: `step_vjp` helper body `RegionId`.
+/// - [s_packed_param]: packed primal input state parameter `ValueId`.
+/// - [bar_packed_param]: packed output cotangent parameter `ValueId`.
+/// - [state_orig_tys]: original loop-carried state [ZirType]s.
+/// - [state_vjp_tys]: VJP-lowered state [ZirType]s.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(VjpError)`.
+translate_theta_vjp_step(
+  st: VjpState,
+  orig_rid: int,
+  dst_rid: int,
+  s_packed_param: int,
+  bar_packed_param: int,
+  state_orig_tys: [ZirType],
+  state_vjp_tys: [ZirType],
+) -> VjpStateRes {
+  parts = region_parts(st.src, orig_rid);
+  orig_params = parts[0];
+  orig_nodes = parts[1];
+  orig_results = parts[2];
+  sp = span_synthetic();
+  unp_s = unpack_tuple_values(st.builder, dst_rid, s_packed_param, state_vjp_tys, sp);
+  init = loop i {
+    initial .cur_st = st with { builder = unp_s.b };
+    initial .cur_fwd = fwd_state_new(dst_rid);
+    while i < orig_params.len && i < unp_s.vals.len;
+    p = fwd_record_primal(
+      cur_st,
+      cur_fwd,
+      orig_params[i] else #outOfBounds -> 0,
+      unp_s.vals[i] else #outOfBounds -> 0,
+    );
+    cur_st' = p[0];
+    cur_fwd' = p[1];
+  };
+  match run_forward_nodes(init.cur_st, orig_rid, orig_nodes, init.cur_fwd) {
+    #err(e) -> #err(e),
+    #ok(sw) -> {
+      st1 = sw[0];
+      fwd = sw[1];
+      ret_span = sw[2];
+      carried_orig = slice_ints(orig_results, 1, orig_results.len);
+      nd = vjp_config_not_diff_atom(st1.config);
+      state_ctys = loop i {
+        initial .out: [ZirType] = [];
+        while i < state_orig_tys.len;
+        t = state_orig_tys[i] else #outOfBounds -> #unit;
+        out' = out.push(cotan_type_for(t, st1.slice_has_kinks, nd));
+      }.out;
+      unp_b = unpack_tuple_values(st1.builder, dst_rid, bar_packed_param, state_ctys, ret_span);
+      cotans0 = loop i {
+        initial .c = cotan_map_new();
+        while i < carried_orig.len && i < unp_b.vals.len && i < state_ctys.len;
+        cv_orig = carried_orig[i] else #outOfBounds -> 0;
+        bv = unp_b.vals[i] else #outOfBounds -> 0;
+        cty = state_ctys[i] else #outOfBounds -> #unit;
+        cv: CotanVal = if is_differentiable_zir_type(vjp_orig_ty(st1, cv_orig)) { #val(bv) } else { #unit };
+        c' = cotan_map_seed(c, cv_orig, cv, cty);
+      }.c;
+      rcx = RevCtx(rev_rid: dst_rid, primal_map: fwd.local_primals, pb_map: fwd.node_pullbacks);
+      match run_reverse_nodes(
+        st1 with { builder = unp_b.b },
+        rcx,
+        orig_nodes,
+        fwd.local_cap_lambdas,
+        cotans0,
+      ) {
+        #err(e) -> #err(e),
+        #ok(rev) -> {
+          mat = loop i {
+            initial .cur_b = rev[0].builder;
+            initial .dx: [int] = [];
+            while i < orig_params.len && i < state_ctys.len;
+            op = orig_params[i] else #outOfBounds -> 0;
+            cty = state_ctys[i] else #outOfBounds -> #unit;
+            got = cotan_map_get(rev[1], op);
+            m = materialize_cotan(cur_b, dst_rid, got[0], cty, ret_span);
+            cur_b' = m.b;
+            dx' = dx.push(m.val);
+          };
+          pk = pack_tuple_values(mat.cur_b, dst_rid, mat.dx, state_ctys, ret_span);
+          #ok(rev[0] with { builder = vb_set_region_results(pk.b, dst_rid, [pk.val]) })
+        },
+      }
+    },
+  }
+}

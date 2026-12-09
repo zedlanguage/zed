@@ -1,0 +1,333 @@
+//! Fail-closed latched-error wrapper around [ModuleBuilder] for forward-mode JVP emission
+//! (`zed/selfhost/zir/ad_jvp/jvp_emit.zed`).
+//!
+//! Mirrors core `JvpBuilder` and scalar/region emission methods from `crates/zed-zir/src/ad_jvp/emit.rs`
+//! 1-to-1 (named `jvp_emit` because `emit` is a reserved stream keyword in Zed). Structured control-flow
+//! emitters (`jb_emit_apply`, `jb_emit_lambda`, `jb_emit_gamma`, `jb_emit_theta`, `jb_emit_else_handle`,
+//! `jb_emit_return`) live in `zir.ad_jvp.jvp_emit_ctrl`.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/emit.rs.
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_load_param, builder_emit_prim};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir.{RegionKind, ZirModule};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+import zir.ad_jvp.types.{JvpError, MalformedOperandErr, OptJvpError};
+
+import span.types.{Span};
+
+import intern.interner.{SymId};
+
+/// Fail-closed latched-error RVSDG builder threaded through JVP translation.
+///
+/// ## Fields
+/// - [inner]: underlying flat-arena [ModuleBuilder].
+/// - [first_err]: first latched [JvpError], if any.
+struct JvpBuilder { inner: ModuleBuilder, first_err: OptJvpError }
+
+/// Result returned by [jb_finish] yielding the completed [ZirModule] or first error.
+///
+/// ## Variants
+/// - [#ok]: completed [ZirModule].
+/// - [#err]: latched [JvpError].
+type JbFinishRes = #ok(ZirModule) | #err(JvpError);
+
+/// Creates a fresh empty [JvpBuilder].
+///
+/// ## Returns
+/// Clean [JvpBuilder] with no latched error.
+jb_new() -> JvpBuilder = JvpBuilder(inner: builder_new(), first_err: #none);
+
+/// Returns a read-only view of the [ZirModule] currently under construction.
+///
+/// ## Params
+/// - [b]: active builder.
+///
+/// ## Returns
+/// Current [ZirModule].
+jb_module(b: JvpBuilder) -> ZirModule = b.inner.module;
+
+/// Sets the designated entry function [func] on [b].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [func]: entry `FuncId`.
+///
+/// ## Returns
+/// Updated [JvpBuilder].
+jb_set_entry(b: JvpBuilder, func: int) -> JvpBuilder = b with { inner = builder_set_entry(b.inner, func) };
+
+/// Returns `true` iff a [JvpError] has already been latched on [b].
+///
+/// ## Params
+/// - [b]: active builder.
+///
+/// ## Returns
+/// `true` when `b.first_err` is `#some(_)`.
+jb_has_err(b: JvpBuilder) -> bool = match b.first_err { #none -> false, #some(_) -> true };
+
+/// Latches [err] on [b] preserving the first error encountered.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [err]: [JvpError] to record.
+///
+/// ## Returns
+/// Updated [JvpBuilder].
+jb_latch_err(b: JvpBuilder, err: JvpError) -> JvpBuilder = match b.first_err {
+  #none -> b with { first_err = #some(err) },
+  #some(_) -> b,
+};
+
+/// Unpacks exactly 1 handle from [slice], latching `#malformedOperand` on arity mismatch.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [slice]: operand/output handle list.
+/// - [node]: offending `NodeId`.
+/// - [reason]: diagnostic message on mismatch.
+///
+/// ## Returns
+/// Pair `(builder, v0)`.
+jb_expect_1(b: JvpBuilder, slice: [int], node: int, reason: Utf8String) -> (JvpBuilder, int) = if slice.len
+  == 1 { (b, slice[0] else #outOfBounds -> 0) } else {
+  (jb_latch_err(b, #malformedOperand(MalformedOperandErr(node:, reason:))), 0)
+};
+
+/// Unpacks exactly 2 handles from [slice], latching `#malformedOperand` on arity mismatch.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [slice]: operand/output handle list.
+/// - [node]: offending `NodeId`.
+/// - [reason]: diagnostic message on mismatch.
+///
+/// ## Returns
+/// Triple `(builder, v0, v1)`.
+jb_expect_2(b: JvpBuilder, slice: [int], node: int, reason: Utf8String) -> (
+  JvpBuilder,
+  int,
+  int,
+) = if slice.len == 2 { (b, slice[0] else #outOfBounds -> 0, slice[1] else #outOfBounds -> 0) } else {
+  (jb_latch_err(b, #malformedOperand(MalformedOperandErr(node:, reason:))), 0, 0)
+};
+
+/// Unpacks exactly 3 handles from [slice], latching `#malformedOperand` on arity mismatch.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [slice]: operand/output handle list.
+/// - [node]: offending `NodeId`.
+/// - [reason]: diagnostic message on mismatch.
+///
+/// ## Returns
+/// 4-tuple `(builder, v0, v1, v2)`.
+jb_expect_3(b: JvpBuilder, slice: [int], node: int, reason: Utf8String) -> (
+  JvpBuilder,
+  int,
+  int,
+  int,
+) = if slice.len == 3 {
+  (b, slice[0] else #outOfBounds -> 0, slice[1] else #outOfBounds -> 0, slice[2] else #outOfBounds -> 0)
+} else { (jb_latch_err(b, #malformedOperand(MalformedOperandErr(node:, reason:))), 0, 0, 0) };
+
+/// Unpacks exactly 4 handles from [slice], latching `#malformedOperand` on arity mismatch.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [slice]: operand/output handle list.
+/// - [node]: offending `NodeId`.
+/// - [reason]: diagnostic message on mismatch.
+///
+/// ## Returns
+/// 5-tuple `(builder, v0, v1, v2, v3)`.
+jb_expect_4(b: JvpBuilder, slice: [int], node: int, reason: Utf8String) -> (
+  JvpBuilder,
+  int,
+  int,
+  int,
+  int,
+) = if slice.len == 4 {
+  (
+    b,
+    slice[0] else #outOfBounds -> 0,
+    slice[1] else #outOfBounds -> 0,
+    slice[2] else #outOfBounds -> 0,
+    slice[3] else #outOfBounds -> 0,
+  )
+} else { (jb_latch_err(b, #malformedOperand(MalformedOperandErr(node:, reason:))), 0, 0, 0, 0) };
+
+/// Consumes [b], returning `#err(first_err)` if latched or `#ok(module)` otherwise.
+///
+/// ## Params
+/// - [b]: completed builder.
+///
+/// ## Returns
+/// [JbFinishRes].
+jb_finish(b: JvpBuilder) -> JbFinishRes = match b.first_err {
+  #some(err) -> #err(err),
+  #none -> #ok(builder_finish(b.inner)),
+};
+
+/// Creates a top-level function and its body region, latching any `ZirError`.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [name]: interned function `SymId`.
+/// - [params]: parameter specs.
+/// - [exported]: export flag.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// 4-tuple `(builder, func_id, region_id, param_values)`.
+jb_begin_function(b: JvpBuilder, name: SymId, params: [ParamSpec], exported: bool, span: Span) -> (
+  JvpBuilder,
+  int,
+  int,
+  [int],
+) = match builder_begin_function(b.inner, name, params, exported, span) {
+  #err(e) -> (jb_latch_err(b, #invalidZir(e)), 0, 0, []),
+  (inner, fid, rid, pvals) -> (b with { inner = inner }, fid, rid, pvals),
+};
+
+/// Creates a nested RVSDG region of [kind] with [params], latching any `ZirError`.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [kind]: structural [RegionKind].
+/// - [params]: parameter specs.
+///
+/// ## Returns
+/// Triple `(builder, region_id, param_values)`.
+jb_create_region(b: JvpBuilder, kind: RegionKind, params: [ParamSpec]) -> (
+  JvpBuilder,
+  int,
+  [int],
+) = match builder_create_region(b.inner, kind, params) {
+  #err(e) -> (jb_latch_err(b, #invalidZir(e)), 0, []),
+  (inner, rid, pvals) -> (b with { inner = inner }, rid, pvals),
+};
+
+/// Sets the exit result values of [region], latching any `ZirError`.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: target `RegionId`.
+/// - [results]: result `ValueId` slice.
+///
+/// ## Returns
+/// Updated [JvpBuilder].
+jb_set_region_results(
+  b: JvpBuilder,
+  region: int,
+  results: [int],
+) -> JvpBuilder = match builder_set_region_results(b.inner, region, results) {
+  #err(e) -> jb_latch_err(b, #invalidZir(e)),
+  inner -> b with { inner = inner },
+};
+
+/// Emits a `Const` node into [region] with explicit [fact].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [val]: constant literal payload.
+/// - [fact]: output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, out_val)`.
+jb_emit_const(b: JvpBuilder, region: int, val: ConstVal, fact: EdgeFact, span: Span) -> (
+  JvpBuilder,
+  int,
+) = match builder_emit_const(b.inner, region, val, fact, span) {
+  #err(e) -> (jb_latch_err(b, #invalidZir(e)), 0),
+  (inner, _, out) -> (b with { inner = inner }, out),
+};
+
+/// Emits a `Const` node into [region] with a pure typed [EdgeFact] carrying [ty].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [val]: constant literal payload.
+/// - [ty]: static [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, out_val)`.
+jb_emit_const_ty(b: JvpBuilder, region: int, val: ConstVal, ty: ZirType, span: Span) -> (
+  JvpBuilder,
+  int,
+) = jb_emit_const(b, region, val, edge_fact_typed(ty), span);
+
+/// Emits a `Prim` node into [region] with explicit [fact].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [op]: primitive opcode.
+/// - [inputs]: input `ValueId` list.
+/// - [fact]: output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, out_val)`.
+jb_emit_prim(b: JvpBuilder, region: int, op: PrimOp, inputs: [int], fact: EdgeFact, span: Span) -> (
+  JvpBuilder,
+  int,
+) = match builder_emit_prim(b.inner, region, op, inputs, fact, span) {
+  #err(e) -> (jb_latch_err(b, #invalidZir(e)), 0),
+  (inner, _, out) -> (b with { inner = inner }, out),
+};
+
+/// Emits a `Prim` node into [region] with a pure typed [EdgeFact] carrying [ty].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [op]: primitive opcode.
+/// - [inputs]: input `ValueId` list.
+/// - [ty]: static [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, out_val)`.
+jb_emit_prim_ty(b: JvpBuilder, region: int, op: PrimOp, inputs: [int], ty: ZirType, span: Span) -> (
+  JvpBuilder,
+  int,
+) = jb_emit_prim(b, region, op, inputs, edge_fact_typed(ty), span);
+
+/// Emits a `LoadParam` node into [region] reading parameter slot [index].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [index]: zero-based parameter slot.
+/// - [fact]: output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, out_val)`.
+jb_emit_load_param(b: JvpBuilder, region: int, index: int, fact: EdgeFact, span: Span) -> (
+  JvpBuilder,
+  int,
+) = match builder_emit_load_param(b.inner, region, index, fact, span) {
+  #err(e) -> (jb_latch_err(b, #invalidZir(e)), 0),
+  (inner, _, out) -> (b with { inner = inner }, out),
+};

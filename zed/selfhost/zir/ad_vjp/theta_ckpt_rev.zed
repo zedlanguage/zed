@@ -1,0 +1,253 @@
+//! Bounded-slot Revolve/Treeverse reverse segment recomputation for RVSDG `Theta` loops under `#checkpointed`
+//! (`zed/selfhost/zir/ad_vjp/theta_ckpt_rev.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/theta_ckpt_rev.rs 1-to-1, delegating advance/split/primal-recomputation
+//! branches to [zir.ad_vjp.theta_ckpt_rev_adv].
+
+import zir.builder.{ParamSpec, param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ad_vjp.builder.{
+  vb_create_region,
+  vb_emit_const_ty,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_emit_theta,
+  vb_set_region_results,
+};
+
+import zir.ad_vjp.cotan.{
+  CotanMap,
+  cotan_map_add_contrib,
+  cotan_map_get,
+  cotan_type_for,
+  materialize_cotan,
+  pack_tuple_values,
+  packed_tuple_type,
+  unpack_tuple_values,
+};
+
+import zir.ad_vjp.state.{RevCtx, VjpState, vjp_orig_ty};
+
+import zir.ad_vjp.theta_ckpt_rev_adv.{CkptRevTypes, apply_step_vjp, emit_ckpt_advance_branch};
+
+import zir.ad_vjp.theta_revolve.{ensure_revolve_helpers};
+
+import zir.ad_vjp.types.{vjp_config_not_diff_atom};
+
+import span.types.{Span};
+
+/// Reverse pass for checkpointed `Theta`: unwinds `cur_t = T - 1` down to `0` using at most [max_slots]
+/// simultaneous checkpoint snapshots.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rcx]: active [RevCtx].
+/// - [nid]: original `Theta` `NodeId`.
+/// - [inputs]: original loop-carried input `ValueId`s.
+/// - [outputs]: original loop-carried output `ValueId`s.
+/// - [bundle]: `(T, ckpts)` tuple produced by the forward checkpointed loop.
+/// - [max_slots]: maximum simultaneous checkpoint slots (`>= 1`).
+/// - [state_ty]: packed VJP primal state [ZirType].
+/// - [step_primal_fid]: pure-primal step helper `FuncId`.
+/// - [step_vjp_fid]: single-step VJP helper `FuncId`.
+/// - [cotans]: active [CotanMap].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+rev_theta_checkpointed(
+  st: VjpState,
+  rcx: RevCtx,
+  nid: int,
+  inputs: [int],
+  outputs: [int],
+  bundle: int,
+  max_slots: int,
+  state_ty: ZirType,
+  step_primal_fid: int,
+  step_vjp_fid: int,
+  cotans: CotanMap,
+  span: Span,
+) -> (VjpState, CotanMap) {
+  nd = vjp_config_not_diff_atom(st.config);
+  state_ctys = loop i {
+    initial .out: [ZirType] = [];
+    while i < inputs.len;
+    out' = out.push(
+      cotan_type_for(vjp_orig_ty(st, inputs[i] else #outOfBounds -> 0), st.slice_has_kinks, nd),
+    );
+  }.out;
+  bar_ty = packed_tuple_type(state_ctys);
+  ckpt_ty: ZirType = #tuple([#int, state_ty]);
+  ckpts_ty: ZirType = #array(ckpt_ty);
+  rev_h = ensure_revolve_helpers(st, span);
+  ctx = CkptRevTypes(
+    nid:,
+    max_slots:,
+    state_ty:,
+    bar_ty:,
+    ckpt_ty:,
+    ckpts_ty:,
+    step_primal_fid:,
+    step_vjp_fid:,
+    delta_fn: rev_h[1].delta_fn,
+  );
+  lp = emit_ckpt_rev_loop(rev_h[0], rcx, outputs, state_ctys, bundle, ctx, cotans, span);
+  unp = unpack_tuple_values(lp[0].builder, rcx.rev_rid, lp[1], state_ctys, span);
+  acc = loop i {
+    initial .cur_st = lp[0] with { builder = unp.b };
+    initial .cur_c = cotans;
+    while i < inputs.len && i < unp.vals.len && i < state_ctys.len;
+    step = cotan_map_add_contrib(
+      cur_c,
+      cur_st,
+      rcx.rev_rid,
+      inputs[i] else #outOfBounds -> 0,
+      #val(unp.vals[i] else #outOfBounds -> 0),
+      state_ctys[i] else #outOfBounds -> #unit,
+      span,
+    );
+    cur_st' = step[0];
+    cur_c' = step[1];
+  };
+  (acc.cur_st, acc.cur_c)
+}
+
+/// Initializes `bar0`, `cur_t0 = T - 1`, and `ckpts0`, and emits the reverse `Theta` loop.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rcx]: active [RevCtx].
+/// - [outputs]: original loop-carried output `ValueId`s.
+/// - [state_ctys]: loop-carried cotangent [ZirType]s.
+/// - [bundle]: `(T, ckpts)` bundle `ValueId`.
+/// - [ctx]: [CkptRevTypes].
+/// - [cotans]: active [CotanMap].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, final_bar_val)`.
+local emit_ckpt_rev_loop(
+  st: VjpState,
+  rcx: RevCtx,
+  outputs: [int],
+  state_ctys: [ZirType],
+  bundle: int,
+  ctx: CkptRevTypes,
+  cotans: CotanMap,
+  span: Span,
+) -> (VjpState, int) {
+  mat_bars = loop i {
+    initial .cur_b = st.builder;
+    initial .out: [int] = [];
+    while i < outputs.len && i < state_ctys.len;
+    ov = outputs[i] else #outOfBounds -> 0;
+    cty = state_ctys[i] else #outOfBounds -> #unit;
+    got = cotan_map_get(cotans, ov);
+    m = materialize_cotan(cur_b, rcx.rev_rid, got[0], cty, span);
+    cur_b' = m.b;
+    out' = out.push(m.val);
+  };
+  pk = pack_tuple_values(mat_bars.cur_b, rcx.rev_rid, mat_bars.out, state_ctys, span);
+  trip_t = vb_emit_prim_ty(pk.b, rcx.rev_rid, #tupleGet(0), [bundle], #int, span);
+  ckpts0 = vb_emit_prim_ty(trip_t.b, rcx.rev_rid, #tupleGet(1), [bundle], ctx.ckpts_ty, span);
+  one = vb_emit_const_ty(ckpts0.b, rcx.rev_rid, #int(1), #int, span);
+  cur_t0 = vb_emit_prim_ty(one.b, rcx.rev_rid, #sub, [trip_t.val, one.val], #int, span);
+  rb = build_ckpt_rev_body(st with { builder = cur_t0.b }, ctx, span);
+  th = vb_emit_theta(
+    rb[0].builder,
+    rcx.rev_rid,
+    rb[1],
+    [cur_t0.val, pk.val, ckpts0.val],
+    [edge_fact_typed(#int), edge_fact_typed(ctx.bar_ty), edge_fact_typed(ctx.ckpts_ty)],
+    span,
+  );
+  (rb[0] with { builder = th.b }, th.vals[1] else #outOfBounds -> pk.val)
+}
+
+/// Builds the reverse checkpoint `ThetaBody` checking for a top-of-stack hit (`ck_t == cur_t`).
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [CkptRevTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, rev_body_rid)`.
+local build_ckpt_rev_body(st: VjpState, ctx: CkptRevTypes, span: Span) -> (VjpState, int) {
+  specs = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, ctx.bar_ty),
+    param_spec_typed(#none, ctx.ckpts_ty),
+  ];
+  rb = vb_create_region(st.builder, #thetaBody, specs);
+  cur_t = rb.params[0] else #outOfBounds -> 0;
+  bar = rb.params[1] else #outOfBounds -> 0;
+  ckpts = rb.params[2] else #outOfBounds -> 0;
+  one = vb_emit_const_ty(rb.b, rb.rid, #int(1), #int, span);
+  len = vb_emit_prim_ty(one.b, rb.rid, #arrayLen, [ckpts], #int, span);
+  top_idx = vb_emit_prim_ty(len.b, rb.rid, #sub, [len.val, one.val], #int, span);
+  top = vb_emit_prim_ty(top_idx.b, rb.rid, #arrayGet, [ckpts, top_idx.val], ctx.ckpt_ty, span);
+  ck_t = vb_emit_prim_ty(top.b, rb.rid, #tupleGet(0), [top.val], #int, span);
+  ck_s = vb_emit_prim_ty(ck_t.b, rb.rid, #tupleGet(1), [top.val], ctx.state_ty, span);
+  is_hit = vb_emit_prim_ty(ck_s.b, rb.rid, #eq, [ck_t.val, cur_t], #bool, span);
+  g_specs: [ParamSpec] = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, ctx.bar_ty),
+    param_spec_typed(#none, ctx.ckpts_ty),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, ctx.state_ty),
+    param_spec_typed(#none, #int),
+  ];
+  hit = build_ckpt_hit_branch(st with { builder = is_hit.b }, g_specs, ctx, span);
+  r_adv = vb_create_region(hit[0].builder, #gammaBranch, g_specs);
+  adv = emit_ckpt_advance_branch(hit[0] with { builder = r_adv.b }, r_adv.rid, ctx, r_adv.params, span);
+  b1 = vb_set_region_results(adv[0].builder, r_adv.rid, adv[1]);
+  g = vb_emit_gamma(
+    b1,
+    rb.rid,
+    is_hit.val,
+    [cur_t, bar, ckpts, ck_t.val, ck_s.val, len.val],
+    [r_adv.rid, hit[1]],
+    [edge_fact_typed(#int), edge_fact_typed(ctx.bar_ty), edge_fact_typed(ctx.ckpts_ty)],
+    span,
+  );
+  g0 = g.vals[0] else #outOfBounds -> 0;
+  g1 = g.vals[1] else #outOfBounds -> 0;
+  g2 = g.vals[2] else #outOfBounds -> 0;
+  z0 = vb_emit_const_ty(g.b, rb.rid, #int(0), #int, span);
+  cont = vb_emit_prim_ty(z0.b, rb.rid, #ge, [g0, z0.val], #bool, span);
+  b2 = vb_set_region_results(cont.b, rb.rid, [cont.val, g0, g1, g2]);
+  (adv[0] with { builder = b2 }, rb.rid)
+}
+
+/// Builds the top-of-stack cache-hit branch: applies `step_vjp`, pops the checkpoint, and decrements `cur_t`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [g_specs]: 6-element branch parameter specs.
+/// - [ctx]: [CkptRevTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, br_hit_rid)`.
+local build_ckpt_hit_branch(st: VjpState, g_specs: [ParamSpec], ctx: CkptRevTypes, span: Span) -> (
+  VjpState,
+  int,
+) {
+  rh = vb_create_region(st.builder, #gammaBranch, g_specs);
+  hp0 = rh.params[0] else #outOfBounds -> 0;
+  hp1 = rh.params[1] else #outOfBounds -> 0;
+  hp2 = rh.params[2] else #outOfBounds -> 0;
+  hp4 = rh.params[4] else #outOfBounds -> 0;
+  hb = apply_step_vjp(st with { builder = rh.b }, rh.rid, ctx, hp4, hp1, span);
+  pop_ty: ZirType = #tuple([ctx.ckpts_ty, ctx.ckpt_ty]);
+  popped = vb_emit_prim_ty(hb[0].builder, rh.rid, #arrayPop, [hp2], pop_ty, span);
+  ck_pop = vb_emit_prim_ty(popped.b, rh.rid, #tupleGet(0), [popped.val], ctx.ckpts_ty, span);
+  h1 = vb_emit_const_ty(ck_pop.b, rh.rid, #int(1), #int, span);
+  hnt = vb_emit_prim_ty(h1.b, rh.rid, #sub, [hp0, h1.val], #int, span);
+  b1 = vb_set_region_results(hnt.b, rh.rid, [hnt.val, hb[1], ck_pop.val]);
+  (hb[0] with { builder = b1 }, rh.rid)
+}

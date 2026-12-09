@@ -1,0 +1,279 @@
+//! Sentinel and tag constant emission and iterative exit-tuple builders for RVSDG contification lowering.
+//!
+//! Mirrors: crates/zed-zir/src/contify_lower.rs (the `impl Rewriter` methods `emit_sentinel_const`,
+//! `emit_tag_const`, `emit_exit_for_direct`, `emit_exit_for_group_call`, `emit_enter_group_call`,
+//! `emit_loop_body_call`, `wrap_direct_chain`, `append_padded_args`). Each `&mut self` method takes and
+//! returns the [Rewriter] value.
+
+import zir.contify_lower.{ExitId, WrapStep, enter_tag_fact, exit_table_get, exit_table_widened_facts};
+
+import zir.contify_rewrite_types.{Rewriter, rewriter_emit_const, rewriter_group, rewriter_record_scope_err};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ops.{ConstVal};
+
+import num.float.{canon_f64_new};
+
+import num.float32.{canon_f32_from_bits};
+
+import span.types.{Span};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Emits a zero-allocation sentinel constant compatible with [fact] into [dst_region].
+rewriter_emit_sentinel_const(rw: Rewriter, dst_region: RegionId, fact: EdgeFact, span: Span) -> (
+  Rewriter,
+  ValueId,
+) {
+  sentinel: (ConstVal, ZirType) = match fact.ty {
+    #unit -> (#unit, #unit),
+    #bool -> (#bool(false), #bool),
+    #int -> (#int(0), #int),
+    #f64 -> (#f64(canon_f64_new(0.0)), #f64),
+    #f32 -> (#f32(canon_f32_from_bits(0)), #f32),
+    _ -> (#unit, #unit),
+  };
+  (val, cty) = sentinel;
+  rewriter_emit_const(rw, dst_region, val, edge_fact_typed(cty), span)
+}
+
+/// Emits the dispatch tag [tag_val] of group [group_id] (`Bool` when the tag fact is `Bool`, else `Int`), or
+/// nothing when the group needs no tag.
+local rewriter_emit_tag_const(
+  rw: Rewriter,
+  dst_region: RegionId,
+  group_id: int,
+  tag_val: int,
+  span: Span,
+) -> (Rewriter, #none | #some(ValueId)) = match enter_tag_fact(rewriter_group(rw, group_id)) {
+  #none -> (rw, #none),
+  #some(tf) -> {
+    val: ConstVal = match tf.ty { #bool -> #bool(tag_val != 0), _ -> #int(tag_val) };
+    (rw1, v) = rewriter_emit_const(rw, dst_region, val, tf, span);
+    (rw1, #some(v))
+  },
+};
+
+/// Pushes the emitted tag of [group_id] onto [vals] when the group has one.
+local push_tag(
+  rw: Rewriter,
+  dst_region: RegionId,
+  group_id: int,
+  tag_val: int,
+  span: Span,
+  vals: [ValueId],
+) -> (Rewriter, [ValueId]) = match rewriter_emit_tag_const(rw, dst_region, group_id, tag_val, span) {
+  (rw1, #none) -> (rw1, vals),
+  (rw1, #some(tv)) -> (rw1, vals.push(tv)),
+};
+
+/// Pushes one sentinel constant per fact in [facts] onto [vals].
+local push_sentinels(rw: Rewriter, dst_region: RegionId, facts: [EdgeFact], span: Span, vals: [ValueId]) -> (
+  Rewriter,
+  [ValueId],
+) {
+  def_ef: EdgeFact = edge_fact_unknown();
+  fin = loop i {
+    initial .cur = rw;
+    initial .out = vals;
+    while i < facts.len;
+    f = facts[i] else #outOfBounds -> def_ef;
+    (cur1, v) = rewriter_emit_sentinel_const(cur, dst_region, f, span);
+    cur' = cur1;
+    out' = out.push(v);
+  };
+  (fin.cur, fin.out)
+}
+
+/// Wraps a direct return [raw_vals] into the exit tuple required by [exit_id].
+rewriter_emit_exit_for_direct(
+  rw: Rewriter,
+  dst_region: RegionId,
+  raw_vals: [ValueId],
+  exit_id: ExitId,
+  span: Span,
+) -> (Rewriter, [ValueId]) {
+  fin = loop {
+    initial .cur = exit_id;
+    initial .chain: [WrapStep] = [];
+    initial .done = false;
+    while !done;
+    match exit_table_get(rw.exits, cur) {
+      #direct(_) -> {
+        done' = true;
+      },
+      #enterGroup(gid, outer) -> {
+        chain' = chain.push(#enter(gid));
+        cur' = outer;
+      },
+      #loopBody(gid, outer) -> {
+        chain' = chain.push(#loop(gid));
+        cur' = outer;
+      },
+    };
+  };
+  rewriter_wrap_direct_chain(rw, dst_region, raw_vals, fin.chain, span)
+}
+
+/// Emits the exit tuple for a tail call targeting `(target_group, target_state)` with [real_args], wrapped
+/// for every exit between [active_exit] and the target group's exit.
+rewriter_emit_exit_for_group_call(
+  rw: Rewriter,
+  dst_region: RegionId,
+  target_group: int,
+  target_state: int,
+  real_args: [ValueId],
+  active_exit: ExitId,
+  span: Span,
+) -> (Rewriter, [ValueId]) {
+  empty_vals: [ValueId] = [];
+  fin = loop {
+    initial .st = rw;
+    initial .cur = active_exit;
+    initial .wrappers: [WrapStep] = [];
+    initial .base: [ValueId] = [];
+    initial .done = false;
+    while !done;
+    match exit_table_get(st.exits, cur) {
+      #enterGroup(gid, outer) -> if gid == target_group {
+        (st1, b) = rewriter_emit_enter_group_call(st, dst_region, gid, outer, target_state, real_args, span);
+        st' = st1;
+        base' = b;
+        done' = true;
+      } else {
+        wrappers' = wrappers.push(#enter(gid));
+        cur' = outer;
+      },
+      #loopBody(gid, outer) -> if gid == target_group {
+        (st1, b) = rewriter_emit_loop_body_call(st, dst_region, gid, outer, target_state, real_args, span);
+        st' = st1;
+        base' = b;
+        done' = true;
+      } else {
+        wrappers' = wrappers.push(#loop(gid));
+        cur' = outer;
+      },
+      #direct(_) -> {
+        st' = rewriter_record_scope_err(st, 0, dst_region);
+        base' = empty_vals;
+        done' = true;
+      },
+    };
+  };
+  rewriter_wrap_direct_chain(fin.st, dst_region, fin.base, fin.wrappers, span)
+}
+
+/// Builds the `EnterGroup` call tuple `[outer sentinels (if has_direct_exit), tag?, padded args...]`.
+local rewriter_emit_enter_group_call(
+  rw: Rewriter,
+  dst_region: RegionId,
+  group_id: int,
+  outer_exit: ExitId,
+  target_state: int,
+  real_args: [ValueId],
+  span: Span,
+) -> (Rewriter, [ValueId]) {
+  empty_vals: [ValueId] = [];
+  has_direct = rewriter_group(rw, group_id).has_direct_exit;
+  (rw1, out1) = if has_direct {
+    facts = exit_table_widened_facts(rw.exits, outer_exit, rw.planned.groups);
+    push_sentinels(rw, dst_region, facts, span, empty_vals)
+  } else { (rw, empty_vals) };
+  tag_num = if has_direct { target_state + 1 } else { target_state };
+  (rw2, out2) = push_tag(rw1, dst_region, group_id, tag_num, span, out1);
+  rewriter_append_padded_args(rw2, dst_region, group_id, real_args, span, out2)
+}
+
+/// Builds the `LoopBody` call tuple `[outer sentinels..., true, state (if multi), padded args...]`.
+local rewriter_emit_loop_body_call(
+  rw: Rewriter,
+  dst_region: RegionId,
+  group_id: int,
+  outer_exit: ExitId,
+  target_state: int,
+  real_args: [ValueId],
+  span: Span,
+) -> (Rewriter, [ValueId]) {
+  empty_vals: [ValueId] = [];
+  multi = rewriter_group(rw, group_id).members.len > 1;
+  facts = exit_table_widened_facts(rw.exits, outer_exit, rw.planned.groups);
+  (rw1, out1) = push_sentinels(rw, dst_region, facts, span, empty_vals);
+  (rw2, cont) = rewriter_emit_const(rw1, dst_region, #bool(true), edge_fact_typed(#bool), span);
+  out2 = out1.push(cont);
+  (rw3, out3) = if multi {
+    (rw_s, sv) = rewriter_emit_const(rw2, dst_region, #int(target_state), edge_fact_typed(#int), span);
+    (rw_s, out2.push(sv))
+  } else { (rw2, out2) };
+  rewriter_append_padded_args(rw3, dst_region, group_id, real_args, span, out3)
+}
+
+/// Appends the exit wrapping of one [WrapStep] onto [vals]: `Enter` adds tag 0 and slot sentinels; `Loop`
+/// adds `false`, state 0 (if multi), and slot sentinels.
+local wrap_one_step(rw: Rewriter, dst_region: RegionId, step: WrapStep, span: Span, vals: [ValueId]) -> (
+  Rewriter,
+  [ValueId],
+) = match step {
+  #enter(gid) -> {
+    (rw1, v1) = push_tag(rw, dst_region, gid, 0, span, vals);
+    push_sentinels(rw1, dst_region, rewriter_group(rw1, gid).slot_facts, span, v1)
+  },
+  #loop(gid) -> {
+    (rw1, brk) = rewriter_emit_const(rw, dst_region, #bool(false), edge_fact_typed(#bool), span);
+    v1 = vals.push(brk);
+    (rw2, v2) = if rewriter_group(rw1, gid).members.len > 1 {
+      (rw_s, sv) = rewriter_emit_const(rw1, dst_region, #int(0), edge_fact_typed(#int), span);
+      (rw_s, v1.push(sv))
+    } else { (rw1, v1) };
+    push_sentinels(rw2, dst_region, rewriter_group(rw2, gid).slot_facts, span, v2)
+  },
+};
+
+/// Wraps [vals] for every step of [wrappers_outer_last], outermost step first.
+rewriter_wrap_direct_chain(
+  rw: Rewriter,
+  dst_region: RegionId,
+  vals: [ValueId],
+  wrappers_outer_last: [WrapStep],
+  span: Span,
+) -> (Rewriter, [ValueId]) {
+  def_ws: WrapStep = #enter(0);
+  n = wrappers_outer_last.len;
+  fin = loop i {
+    initial .cur = rw;
+    initial .out = vals;
+    while i < n;
+    step = wrappers_outer_last[n - 1 - i] else #outOfBounds -> def_ws;
+    (cur1, out1) = wrap_one_step(cur, dst_region, step, span, out);
+    cur' = cur1;
+    out' = out1;
+  };
+  (fin.cur, fin.out)
+}
+
+/// Appends [real_args] onto [out], padding missing slots of group [group_id] with sentinels.
+rewriter_append_padded_args(
+  rw: Rewriter,
+  dst_region: RegionId,
+  group_id: int,
+  real_args: [ValueId],
+  span: Span,
+  out: [ValueId],
+) -> (Rewriter, [ValueId]) {
+  def_ef: EdgeFact = edge_fact_unknown();
+  sfs = rewriter_group(rw, group_id).slot_facts;
+  fin = loop idx {
+    initial .cur = rw;
+    initial .acc = out;
+    while idx < sfs.len;
+    if idx < real_args.len {
+      acc' = acc.push(real_args[idx] else #outOfBounds -> 0);
+    } else {
+      sf = sfs[idx] else #outOfBounds -> def_ef;
+      (cur1, v) = rewriter_emit_sentinel_const(cur, dst_region, sf, span);
+      cur' = cur1;
+      acc' = acc.push(v);
+    };
+  };
+  (fin.cur, fin.acc)
+}

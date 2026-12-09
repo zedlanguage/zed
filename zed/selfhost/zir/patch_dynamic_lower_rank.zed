@@ -1,0 +1,277 @@
+//! `RankArray` dynamic RVSDG lowering helpers backing [zir.patch_dynamic_lower]
+//! (`zed/selfhost/zir/patch_dynamic_lower_rank.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_dynamic_lower_rank.rs` 1-to-1: `emit_array_remove_at`,
+//! `emit_array_insert_at`, `emit_dyn_rank_step`, `emit_dyn_rank_bounds_guard`, `emit_dyn_rank_inbounds`, and
+//! `emit_dyn_rank_del_upd_branches`.
+//!
+//! Mirrors: crates/zed-zir/src/patch_dynamic_lower_rank.rs
+
+import zir.theta_lower.{
+  ZirAppender,
+  atom_fact,
+  pure_bool_fact,
+  pure_int_fact,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma_one,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.dyn_ctx.{
+  DynLowerCtx,
+  dyn_step_specs,
+  emit_dyn_update_val,
+  emit_sticky_guard,
+  emit_tag_dispatch,
+};
+
+/// Emits persistent array removal at index [idx] via prefix/suffix `ArraySlice` + `ArrayConcat`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [arr]: source array `ValueId`.
+/// - [idx]: zero-based index to omit.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, shortened_array_id)`.
+emit_array_remove_at(a: ZirAppender, reg: int, arr: int, idx: int, ctx: DynLowerCtx) -> (ZirAppender, int) {
+  sp = ctx.span;
+  int_f = pure_int_fact();
+  a1, zero = appender_emit_int(a, reg, 0, sp);
+  a2, one = appender_emit_int(a1, reg, 1, sp);
+  a3, next = appender_emit_prim(a2, reg, #add, [idx, one], int_f, sp);
+  a4, len = appender_emit_prim(a3, reg, #arrayLen, [arr], int_f, sp);
+  // Slice prefix `[0..idx)` and suffix `[idx + 1..len)`, then concatenate.
+  a5, pre = appender_emit_prim(a4, reg, #arraySlice, [arr, zero, idx], ctx.coll_fact, sp);
+  a6, suf = appender_emit_prim(a5, reg, #arraySlice, [arr, next, len], ctx.coll_fact, sp);
+  appender_emit_prim(a6, reg, #arrayConcat, [pre, suf], ctx.out_fact, sp)
+}
+
+/// Emits persistent array insertion of [elem] at index [idx] via `ArraySlice` + `ArrayPush` + `ArrayConcat`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [arr]: source array `ValueId`.
+/// - [idx]: zero-based insertion gap (`0 <= idx <= arr.len`).
+/// - [elem]: element `ValueId` to insert.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, extended_array_id)`.
+emit_array_insert_at(a: ZirAppender, reg: int, arr: int, idx: int, elem: int, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+) {
+  sp = ctx.span;
+  a1, zero = appender_emit_int(a, reg, 0, sp);
+  a2, len = appender_emit_prim(a1, reg, #arrayLen, [arr], pure_int_fact(), sp);
+  // Slice prefix `[0..idx)`, push `elem`, slice suffix `[idx..len)`, and concatenate.
+  a3, pre = appender_emit_prim(a2, reg, #arraySlice, [arr, zero, idx], ctx.coll_fact, sp);
+  a4, pre_v = appender_emit_prim(a3, reg, #arrayPush, [pre, elem], ctx.coll_fact, sp);
+  a5, suf = appender_emit_prim(a4, reg, #arraySlice, [arr, idx, len], ctx.coll_fact, sp);
+  appender_emit_prim(a5, reg, #arrayConcat, [pre_v, suf], ctx.out_fact, sp)
+}
+
+/// Emits one dynamic delta step on a `RankArray` carrier, short-circuiting if [cur] is already an atom.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: current `RankArray` (or sticky `#outOfBounds` atom) `ValueId`.
+/// - [key]: runtime rank index `ValueId`.
+/// - [tag]: zero-based edit kind tag `ValueId` (`0..=3`).
+/// - [val]: edit value or update operand `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, next_cur_id)`.
+emit_dyn_rank_step(a: ZirAppender, reg: int, cur: int, key: int, tag: int, val: int, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+) {
+  sp = ctx.span;
+  a1, is_failed = appender_emit_prim(a, reg, #isAnyAtom, [cur], pure_bool_fact(), sp);
+  specs = dyn_step_specs(ctx);
+  // Sticky failure branch passes pre-existing `#outOfBounds` atom through unchanged.
+  a2, br_fail, pf = appender_create_region(a1, #gammaBranch, specs);
+  a3 = appender_set_region_results(a2, br_fail, [pf[0] else #outOfBounds -> 0]);
+  // Normal branch runs bounds checking and edit dispatch.
+  a4, br_ok, po = appender_create_region(a3, #gammaBranch, specs);
+  a5, ok_res = emit_dyn_rank_bounds_guard(
+    a4,
+    br_ok,
+    po[0] else #outOfBounds -> 0,
+    po[1] else #outOfBounds -> 0,
+    po[2] else #outOfBounds -> 0,
+    po[3] else #outOfBounds -> 0,
+    ctx,
+  );
+  a6 = appender_set_region_results(a5, br_ok, [ok_res]);
+  appender_emit_gamma_one(a6, reg, is_failed, [cur, key, tag, val], [br_ok, br_fail], ctx.out_fact, cur, sp)
+}
+
+/// Emits the runtime `[0..len)` (or `[0..=len]` for `Splice` `#insert`) bounds guard for `RankArray`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: current array `ValueId`.
+/// - [key]: runtime rank index `ValueId`.
+/// - [tag]: edit tag `ValueId`.
+/// - [val]: edit value `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, next_cur_id)`.
+local emit_dyn_rank_bounds_guard(
+  a: ZirAppender,
+  reg: int,
+  cur: int,
+  key: int,
+  tag: int,
+  val: int,
+  ctx: DynLowerCtx,
+) -> (ZirAppender, int) {
+  sp = ctx.span;
+  bool_f = pure_bool_fact();
+  specs = dyn_step_specs(ctx);
+  a1, zero = appender_emit_int(a, reg, 0, sp);
+  a2, len = appender_emit_prim(a1, reg, #arrayLen, [cur], pure_int_fact(), sp);
+  a3, ge0 = appender_emit_prim(a2, reg, #le, [zero, key], bool_f, sp);
+  a4, lt_len = appender_emit_prim(a3, reg, #lt, [key, len], bool_f, sp);
+  // Splice `#insert` (tag == 1) may target the tail gap `key == len`.
+  a5, upper_ok = if ctx.plan.op_kind == #splice {
+    b1, one = appender_emit_int(a4, reg, 1, sp);
+    b2, is_ins = appender_emit_prim(b1, reg, #eq, [tag, one], bool_f, sp);
+    b3, le_len = appender_emit_prim(b2, reg, #le, [key, len], bool_f, sp);
+    b4, ins_ok = appender_emit_prim(b3, reg, #and, [is_ins, le_len], bool_f, sp);
+    appender_emit_prim(b4, reg, #or, [lt_len, ins_ok], bool_f, sp)
+  } else { (a4, lt_len) };
+  a6, in_bounds = appender_emit_prim(a5, reg, #and, [ge0, upper_ok], bool_f, sp);
+  // Out-of-bounds branch emits `#outOfBounds` when unpruned, else preserves `cur`.
+  a7, br_oob, pob = appender_create_region(a6, #gammaBranch, specs);
+  a8, oob_v = if ctx.plan.domain_prune.may_emit_oob {
+    appender_emit_const(a7, br_oob, #atom(ctx.atoms.oob), atom_fact(ctx.atoms.oob), sp)
+  } else { (a7, pob[0] else #outOfBounds -> 0) };
+  a9 = appender_set_region_results(a8, br_oob, [oob_v]);
+  // In-bounds branch dispatches the edit kind.
+  a10, br_inb, pib = appender_create_region(a9, #gammaBranch, specs);
+  a11, inb_v = emit_dyn_rank_inbounds(
+    a10,
+    br_inb,
+    pib[0] else #outOfBounds -> 0,
+    pib[1] else #outOfBounds -> 0,
+    pib[2] else #outOfBounds -> 0,
+    pib[3] else #outOfBounds -> 0,
+    ctx,
+  );
+  a12 = appender_set_region_results(a11, br_inb, [inb_v]);
+  appender_emit_gamma_one(a12, reg, in_bounds, [cur, key, tag, val], [br_oob, br_inb], ctx.out_fact, cur, sp)
+}
+
+/// Emits the 4-way tag dispatch for an in-bounds `RankArray` edit step.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: array `ValueId`.
+/// - [key]: in-bounds index `ValueId`.
+/// - [tag]: edit tag `ValueId`.
+/// - [val]: edit value `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, updated_array_id)`.
+local emit_dyn_rank_inbounds(
+  a: ZirAppender,
+  reg: int,
+  cur: int,
+  key: int,
+  tag: int,
+  val: int,
+  ctx: DynLowerCtx,
+) -> (ZirAppender, int) {
+  sp = ctx.span;
+  bspecs = dyn_step_specs(ctx);
+  // Set branch overwrites `cur[key]` unconditionally.
+  a1, br_set, ps = appender_create_region(a, #gammaBranch, bspecs);
+  a2, set_v = appender_emit_prim(
+    a1,
+    br_set,
+    #arraySet,
+    [ps[0] else #outOfBounds -> 0, ps[1] else #outOfBounds -> 0, ps[3] else #outOfBounds -> 0],
+    ctx.out_fact,
+    sp,
+  );
+  a3 = appender_set_region_results(a2, br_set, [set_v]);
+  // Insert branch splices `val` before `key` only for `Splice` with `may_contain_insert`.
+  a4, br_ins, pi = appender_create_region(a3, #gammaBranch, bspecs);
+  pi0 = pi[0] else #outOfBounds -> 0;
+  a5, ins_v = if ctx.plan.op_kind == #splice && ctx.spec.may_contain_insert {
+    emit_array_insert_at(a4, br_ins, pi0, pi[1] else #outOfBounds -> 0, pi[3] else #outOfBounds -> 0, ctx)
+  } else { (a4, pi0) };
+  a6 = appender_set_region_results(a5, br_ins, [ins_v]);
+  a7, br_del, br_upd = emit_dyn_rank_del_upd_branches(a6, ctx);
+  emit_tag_dispatch(a7, reg, cur, key, tag, val, ctx, br_set, br_ins, br_del, br_upd)
+}
+
+/// Emits the sticky-guarded `#delete` and `#update` branch regions for `RankArray`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Triple `(next_appender, br_del_region, br_upd_region)`.
+local emit_dyn_rank_del_upd_branches(a: ZirAppender, ctx: DynLowerCtx) -> (ZirAppender, int, int) {
+  sp = ctx.span;
+  bspecs = dyn_step_specs(ctx);
+  // Delete branch removes `cur[key]` only when non-atom in `Splice` mode.
+  a1, br_del, pd = appender_create_region(a, #gammaBranch, bspecs);
+  pd0 = pd[0] else #outOfBounds -> 0;
+  pd1 = pd[1] else #outOfBounds -> 0;
+  pd3 = pd[3] else #outOfBounds -> 0;
+  a2, del_v = if ctx.plan.op_kind == #splice && ctx.spec.may_contain_delete {
+    b1, old = appender_emit_prim(a1, br_del, #arrayGet, [pd0, pd1], ctx.val_fact, sp);
+    emit_sticky_guard(
+      b1,
+      br_del,
+      pd0,
+      pd1,
+      old,
+      pd3,
+      ctx,
+      (ap, br, arr, idx, _ov, _pv) -> emit_array_remove_at(ap, br, arr, idx, ctx),
+    )
+  } else { (a1, pd0) };
+  a3 = appender_set_region_results(a2, br_del, [del_v]);
+  // Update branch applies `emit_dyn_update_val` only when `cur[key]` is non-atom.
+  a4, br_upd, pu = appender_create_region(a3, #gammaBranch, bspecs);
+  pu0 = pu[0] else #outOfBounds -> 0;
+  pu1 = pu[1] else #outOfBounds -> 0;
+  pu3 = pu[3] else #outOfBounds -> 0;
+  a5, upd_v = if ctx.spec.may_contain_update {
+    b1, old = appender_emit_prim(a4, br_upd, #arrayGet, [pu0, pu1], ctx.val_fact, sp);
+    emit_sticky_guard(
+      b1,
+      br_upd,
+      pu0,
+      pu1,
+      old,
+      pu3,
+      ctx,
+      (ap, br, arr, idx, ov, pv) -> {
+        c1, nv = emit_dyn_update_val(ap, br, ov, pv, ctx);
+        appender_emit_prim(c1, br, #arraySet, [arr, idx, nv], ctx.out_fact, sp)
+      },
+    )
+  } else { (a4, pu0) };
+  a6 = appender_set_region_results(a5, br_upd, [upd_v]);
+  (a6, br_del, br_upd)
+}

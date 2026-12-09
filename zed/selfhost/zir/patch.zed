@@ -1,0 +1,450 @@
+//! Canonical RVSDG `patch` & `splice` plans, domain-pruned atom metadata, and α-invariant plan constructors.
+//!
+//! Also defines the `DynamicPatchSpec` record of `patch_dynamic.rs` that `patch.rs` re-exports, which keeps
+//! the `patch` -> `patch_dynamic` import edge acyclic. Codec, hashing, validation, lowering, and evaluation
+//! live in `patch_{codec,hash,validate,lower,eval,interp,dynamic*}.zed`.
+//!
+//! Mirrors: crates/zed-zir/src/patch.rs
+import zir.facts.{ZirType};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+/// Dynamic RVSDG-keyed batch descriptor attached to `PatchPlan` / `SplicePlan` (`F-15`).
+///
+/// Mirrors `crates/zed-zir/src/patch_dynamic.rs::DynamicPatchSpec`, re-exported by `patch.rs`.
+///
+/// ## Fields
+/// - [delta_src]: RVSDG value edge supplying runtime delta family.
+/// - [update_lambda]: Optional ZIR function for dynamic `#update(f)`.
+/// - [base_version_edge]: Explicit pre-patch immutable collection version edge.
+/// - [post_version_edge]: Explicit post-patch immutable collection version edge.
+/// - [max_dynamic_edits]: Optional statically proven upper bound on edit count.
+/// - [may_contain_insert]: `true` iff runtime delta may contain `#insert`.
+/// - [may_contain_delete]: `true` iff runtime delta may contain `#delete`.
+/// - [may_contain_update]: `true` iff runtime delta may contain `#update`.
+/// - [keys_statically_in_domain]: `true` iff all runtime keys are proved in-domain.
+struct DynamicPatchSpec {
+  delta_src: ValueId,
+  update_lambda: #none | #some(FuncId),
+  base_version_edge: #none | #some(ValueId),
+  post_version_edge: #none | #some(ValueId),
+  max_dynamic_edits: #none | #some(int),
+  may_contain_insert: bool,
+  may_contain_delete: bool,
+  may_contain_update: bool,
+  keys_statically_in_domain: bool,
+}
+
+/// Operation mode: keyed `patch` vs index- or origin-keyed atomic-wave `splice`.
+///
+/// ## Variants
+/// - [#patch]: Keyed bulk update (`m.patch(delta)`, tag `1`).
+/// - [#splice]: Index-keyed (`RankArray`) or origin-keyed (`Seq`) atomic-wave edit (tag `2`).
+type PatchOpKind = #patch | #splice;
+
+/// Encodes [kind] to its wire tag (`1` or `2`).
+///
+/// ## Params
+/// - [kind]: Operation mode.
+///
+/// ## Returns
+/// `1` for `#patch`, `2` for `#splice`.
+patch_op_kind_tag(kind: PatchOpKind) -> int {
+  match kind { #patch -> 1, #splice -> 2 }
+}
+
+/// Decodes wire tag (`1` or `2`) into [PatchOpKind].
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// Matching [PatchOpKind], or `#none`.
+patch_op_kind_from_tag(tag: int) -> PatchOpKind | #none {
+  match tag { 1 -> #patch, 2 -> #splice, _ -> #none }
+}
+
+/// Target collection or function family for a [PatchPlan].
+///
+/// ## Variants
+/// - [#map]: Persistent keyed map (`K ->? V`, tag `1`).
+/// - [#rankArray]: Dense rank-indexed array (`int[0..<n] -> V`, tag `2`).
+/// - [#seq]: Persistent origin-keyed sequence (`Seq`, tag `3`).
+/// - [#functionOverride]: Function value updated via persistent override map (tag `4`).
+type PatchTargetKind = #map | #rankArray | #seq | #functionOverride;
+
+/// Encodes [kind] to its wire tag (`1..=4`).
+///
+/// ## Params
+/// - [kind]: Target collection kind.
+///
+/// ## Returns
+/// Tag byte in `1..=4`.
+patch_target_kind_tag(kind: PatchTargetKind) -> int {
+  match kind { #map -> 1, #rankArray -> 2, #seq -> 3, #functionOverride -> 4 }
+}
+
+/// Decodes wire tag (`1..=4`) into [PatchTargetKind].
+///
+/// ## Params
+/// - [tag]: Wire tag byte.
+///
+/// ## Returns
+/// Matching [PatchTargetKind], or `#none`.
+patch_target_kind_from_tag(tag: int) -> PatchTargetKind | #none {
+  match tag { 1 -> #map, 2 -> #rankArray, 3 -> #seq, 4 -> #functionOverride, _ -> #none }
+}
+
+/// Domain-pruning metadata tracking which loose failure atoms remain possible after static `(L, U)` domain
+/// analysis.
+///
+/// ## Fields
+/// - [may_emit_exists]: `true` iff `#exists` is not statically discharged.
+/// - [may_emit_missing]: `true` iff `#missing` is not statically discharged.
+/// - [may_emit_oob]: `true` iff `#outOfBounds` is not statically discharged.
+struct PatchDomainPrune { may_emit_exists: bool, may_emit_missing: bool, may_emit_oob: bool }
+
+/// Returns a [PatchDomainPrune] with all failure atoms statically discharged.
+///
+/// ## Returns
+/// Clean non-failing [PatchDomainPrune].
+patch_domain_prune_all() -> PatchDomainPrune {
+  PatchDomainPrune(may_emit_exists: false, may_emit_missing: false, may_emit_oob: false)
+}
+
+/// Returns `true` iff at least one loose failure atom remains possible in [dp].
+///
+/// ## Params
+/// - [dp]: Domain-prune summary.
+///
+/// ## Returns
+/// Disjunction of all three failure flags.
+patch_domain_has_any_failure_atom(dp: PatchDomainPrune) -> bool {
+  dp.may_emit_exists || dp.may_emit_missing || dp.may_emit_oob
+}
+
+/// Shared edit operator kind (`#set`, `#insert`, `#delete`, `#update`).
+///
+/// ## Variants
+/// - [#set]: Unconditionally lands `v`, repairing any prior failure (tag `1`).
+/// - [#insert]: Requires absence or inserts into `splice` gap (tag `2`).
+/// - [#delete]: Requires presence, else `#missing` (tag `3`).
+/// - [#update]: Requires presence and applies update kernel (tag `4`).
+type PatchEditKind = #set | #insert | #delete | #update;
+
+/// Encodes [kind] to its wire tag (`1..=4`).
+///
+/// ## Params
+/// - [kind]: Edit kind.
+///
+/// ## Returns
+/// Tag byte `1..=4`.
+patch_edit_kind_tag(kind: PatchEditKind) -> int {
+  match kind { #set -> 1, #insert -> 2, #delete -> 3, #update -> 4 }
+}
+
+/// Decodes wire tag (`1..=4`) into [PatchEditKind].
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// Matching [PatchEditKind], or `#none`.
+patch_edit_kind_from_tag(tag: int) -> PatchEditKind | #none {
+  match tag { 1 -> #set, 2 -> #insert, 3 -> #delete, 4 -> #update, _ -> #none }
+}
+
+/// Static key-presence knowledge supplied by `(L, U)` domain bounds.
+///
+/// ## Variants
+/// - [#guaranteedPresent]: Key proved present (`k <: L`, tag `1`).
+/// - [#guaranteedAbsent]: Key proved absent (`k & U == never`, tag `2`).
+/// - [#dynamic]: Determined at runtime (tag `3`).
+type PatchKeyPresence = #guaranteedPresent | #guaranteedAbsent | #dynamic;
+
+/// Encodes [p] to its wire tag (`1..=3`).
+///
+/// ## Params
+/// - [p]: Key presence fact.
+///
+/// ## Returns
+/// Tag byte `1..=3`.
+patch_key_presence_tag(p: PatchKeyPresence) -> int {
+  match p { #guaranteedPresent -> 1, #guaranteedAbsent -> 2, #dynamic -> 3 }
+}
+
+/// Decodes wire tag (`1..=3`) into [PatchKeyPresence].
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// Matching [PatchKeyPresence], or `#none`.
+patch_key_presence_from_tag(tag: int) -> PatchKeyPresence | #none {
+  match tag { 1 -> #guaranteedPresent, 2 -> #guaranteedAbsent, 3 -> #dynamic, _ -> #none }
+}
+
+/// Pure deterministic update kernel embedded in a [PatchEditSpec].
+///
+/// ## Variants
+/// - [#identity]: `v -> v` (tag `1`).
+/// - [#addConst]: Checked `v -> v + delta` (tag `2`).
+/// - [#mulConst]: Checked `v -> v * factor` (tag `3`).
+/// - [#emitFailureAtom]: Emits loose failure atom `#atom_id` (tag `4`).
+type PatchUpdateOp = #identity | #addConst(int) | #mulConst(int) | #emitFailureAtom(int);
+
+/// Encodes [op] to its wire tag (`1..=4`).
+///
+/// ## Params
+/// - [op]: Update kernel.
+///
+/// ## Returns
+/// Tag byte `1..=4`.
+patch_update_op_tag(op: PatchUpdateOp) -> int {
+  match op { #identity -> 1, #addConst(_) -> 2, #mulConst(_) -> 3, #emitFailureAtom(_) -> 4 }
+}
+
+/// Canonical single edit entry inside a [PatchPlan].
+///
+/// ## Fields
+/// - [slot]: Zero-based dense slot index (`0..edits.len`).
+/// - [key]: Target key (integer key, rank index, or `Seq` origin key ID).
+/// - [is_seq_end]: `true` iff targeting `Seq` `#end` tail gap.
+/// - [rank]: Rank ordering multiple edits at the same key (`EditRank`).
+/// - [kind]: Edit operator (`#set`, `#insert`, `#delete`, `#update`).
+/// - [value]: Literal payload for `#set` / `#insert`.
+/// - [update_op]: Update kernel for `#update`.
+/// - [insert_origin_key]: Origin key assigned in `Seq` `Splice`.
+/// - [presence]: Static `(L, U)` key presence fact.
+/// - [debug_name]: Optional debug label (excluded from α-hashing).
+struct PatchEditSpec {
+  slot: int,
+  key: int,
+  is_seq_end: bool,
+  rank: int,
+  kind: PatchEditKind,
+  value: #none | #some(int),
+  update_op: #none | #some(PatchUpdateOp),
+  insert_origin_key: #none | #some(int),
+  presence: PatchKeyPresence,
+  debug_name: #none | #some(SymId),
+}
+
+/// Constructs a canonical `#set(val)` edit spec.
+patch_edit_set(slot: int, key: int, rank: int, val: int, presence: PatchKeyPresence) -> PatchEditSpec {
+  PatchEditSpec(
+    slot:,
+    key:,
+    is_seq_end: false,
+    rank:,
+    kind: #set,
+    value: #some(val),
+    update_op: #none,
+    insert_origin_key: #none,
+    presence:,
+    debug_name: #none,
+  )
+}
+
+/// Constructs a canonical `#insert(val)` edit spec.
+patch_edit_insert(slot: int, key: int, rank: int, val: int, presence: PatchKeyPresence) -> PatchEditSpec {
+  PatchEditSpec(
+    slot:,
+    key:,
+    is_seq_end: false,
+    rank:,
+    kind: #insert,
+    value: #some(val),
+    update_op: #none,
+    insert_origin_key: #none,
+    presence:,
+    debug_name: #none,
+  )
+}
+
+/// Constructs a canonical `#delete` edit spec.
+patch_edit_delete(slot: int, key: int, rank: int, presence: PatchKeyPresence) -> PatchEditSpec {
+  PatchEditSpec(
+    slot:,
+    key:,
+    is_seq_end: false,
+    rank:,
+    kind: #delete,
+    value: #none,
+    update_op: #none,
+    insert_origin_key: #none,
+    presence:,
+    debug_name: #none,
+  )
+}
+
+/// Constructs a canonical `#update(op)` edit spec.
+patch_edit_update(
+  slot: int,
+  key: int,
+  rank: int,
+  op: PatchUpdateOp,
+  presence: PatchKeyPresence,
+) -> PatchEditSpec {
+  PatchEditSpec(
+    slot:,
+    key:,
+    is_seq_end: false,
+    rank:,
+    kind: #update,
+    value: #none,
+    update_op: #some(op),
+    insert_origin_key: #none,
+    presence:,
+    debug_name: #none,
+  )
+}
+
+/// Constructs a `Seq` `Splice` `#insert(val)` targeting existing [origin_key].
+patch_edit_seq_insert(
+  slot: int,
+  origin_key: int,
+  rank: int,
+  val: int,
+  insert_origin_key: int,
+  presence: PatchKeyPresence,
+) -> PatchEditSpec {
+  PatchEditSpec(
+    slot:,
+    key: origin_key,
+    is_seq_end: false,
+    rank:,
+    kind: #insert,
+    value: #some(val),
+    update_op: #none,
+    insert_origin_key: #some(insert_origin_key),
+    presence:,
+    debug_name: #none,
+  )
+}
+
+/// Constructs a `Seq` `Splice` `#insert(val)` targeting the `#end` tail gap.
+patch_edit_seq_end_insert(slot: int, rank: int, val: int, insert_origin_key: int) -> PatchEditSpec {
+  PatchEditSpec(
+    slot:,
+    key: 0,
+    is_seq_end: true,
+    rank:,
+    kind: #insert,
+    value: #some(val),
+    update_op: #none,
+    insert_origin_key: #some(insert_origin_key),
+    presence: #guaranteedPresent,
+    debug_name: #none,
+  )
+}
+
+/// Complete canonical RVSDG `patch`/`splice` plan descriptor with α-invariant digest.
+///
+/// ## Fields
+/// - [op_kind]: Operation kind (`#patch` vs `#splice`).
+/// - [target_kind]: Target collection/function family.
+/// - [key_ty]: Canonical key type `K`.
+/// - [val_ty]: Canonical base value type `V`.
+/// - [static_target_len]: Optional statically proven target length `n`.
+/// - [domain_prune]: Static domain-pruned failure atom metadata.
+/// - [edits]: Strictly ascending canonical edit list ordered by `(is_seq_end, key, rank)`.
+/// - [dynamic_delta]: Optional dynamic RVSDG-keyed batch specification (`F-15`).
+/// - [debug_name]: Optional debug plan name (excluded from α-hashing).
+/// - [span]: Source byte span (excluded from α-hashing).
+/// - [digest]: α-invariant framed BLAKE3-256 digest (`Domain::Zir`).
+struct PatchPlan {
+  op_kind: PatchOpKind,
+  target_kind: PatchTargetKind,
+  key_ty: ZirType,
+  val_ty: ZirType,
+  static_target_len: #none | #some(int),
+  domain_prune: PatchDomainPrune,
+  edits: [PatchEditSpec],
+  dynamic_delta: #none | #some(DynamicPatchSpec),
+  debug_name: #none | #some(SymId),
+  span: Span,
+  digest: Digest,
+}
+
+/// Constructs a [PatchPlan] initialized with [digest] (or `digest_zero()` prior to hashing).
+patch_plan_make(
+  op_kind: PatchOpKind,
+  target_kind: PatchTargetKind,
+  key_ty: ZirType,
+  val_ty: ZirType,
+  static_target_len: #none | #some(int),
+  domain_prune: PatchDomainPrune,
+  edits: [PatchEditSpec],
+  debug_name: #none | #some(SymId),
+  span: Span,
+  digest: Digest,
+) -> PatchPlan {
+  PatchPlan(
+    op_kind:,
+    target_kind:,
+    key_ty:,
+    val_ty:,
+    static_target_len:,
+    domain_prune:,
+    edits:,
+    dynamic_delta: #none,
+    debug_name:,
+    span:,
+    digest:,
+  )
+}
+
+/// Returns the edit count of [plan] in `O(1)` time.
+patch_plan_edit_count(plan: PatchPlan) -> int {
+  plan.edits.len
+}
+
+/// Returns `true` iff `plan.digest` equals [expected].
+patch_plan_digest_matches(plan: PatchPlan, expected: Digest) -> bool {
+  digest_eq(plan.digest, expected)
+}
+
+/// Typed index- or origin-keyed splice plan wrapper enforcing `#splice`.
+///
+/// ## Fields
+/// - [inner]: Underlying [PatchPlan] with `op_kind == #splice`.
+struct SplicePlan { inner: PatchPlan }
+
+/// Wraps a `#splice` [PatchPlan] inside a [SplicePlan].
+splice_plan_from_inner(inner: PatchPlan) -> SplicePlan {
+  SplicePlan(inner: inner with { op_kind = #splice })
+}
+
+/// Returns the underlying [PatchPlan] of [sp] (`SplicePlan::as_patch_plan`).
+///
+/// ## Params
+/// - [sp]: splice plan.
+///
+/// ## Returns
+/// The wrapped [PatchPlan].
+splice_plan_as_patch_plan(sp: SplicePlan) -> PatchPlan = sp.inner;
+
+/// Creates an empty [SplicePlan] with no edits and a zero digest.
+splice_plan_empty(target_kind: PatchTargetKind, key_ty: ZirType, val_ty: ZirType, span: Span) -> SplicePlan {
+  SplicePlan(
+    inner: patch_plan_make(
+      #splice,
+      target_kind,
+      key_ty,
+      val_ty,
+      #none,
+      patch_domain_prune_all(),
+      [],
+      #none,
+      span,
+      digest_zero(),
+    ),
+  )
+}

@@ -1,0 +1,368 @@
+//! Per-region pass of the RC balance verifier, mirroring `verify_region`, `verify_region_body`,
+//! `seed_region_entry_state`, and `verify_region_exit` in `crates/zed-zir/src/rc_verify.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify.rs
+//!
+//! A region pass checks the schedule, seeds the entry ownership state from parameter modes and captures,
+//! replays entry ops, refills, every scheduled node, and exit ops, and finally requires each result to carry
+//! one owned credit and every other touched value to be fully released.
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_model.{RcPlanError, RegionRcPlan, rc_plan_node, rc_plan_region};
+
+import zir.rc_plan.{OwnershipMode};
+
+import zir.rc_verify.base.{
+  ElseShellInfo,
+  dis_err,
+  verify_ext_else_shells_for_region,
+  verify_ext_handler_shells,
+  verify_ext_is_dead_on_entry,
+  verify_ext_is_moved_outer_in,
+  verify_ext_moved_outer_for,
+};
+
+import zir.rc_verify.ctx.{VerifyCtx};
+
+import zir.rc_verify.indep_liveness.{indep_outer_live_in, indep_region_tracked_child_uses};
+
+import zir.rc_verify.node.{verify_node_step};
+
+import zir.rc_verify.state.{
+  VerifyState,
+  VsResult,
+  verify_state_give_owned,
+  verify_state_reset,
+  verify_state_set_borrowed,
+  verify_state_set_residual,
+  verify_state_take_owned,
+  vs_owned,
+  vs_residual,
+};
+
+import zir.rc_verify_dismantle.{verify_region_refills};
+
+import zir.rc_verify_ops.{OpsResult, apply_ops};
+
+import zir.rc_verify_ops.schedule.{verify_node_schedule};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Updated state and schedule position table after one region.
+///
+/// ## Variants
+/// - [#ok]: Region passed; carries the reset state and the position table.
+/// - [#err]: First violated invariant.
+type RegionResult = #ok((VerifyState, [int])) | #err(RcPlanError);
+
+/// Returns the slots of a shell that are still held (Rust `full_mask & !taken_mask`).
+///
+/// ## Params
+/// - [sh]: Shell.
+///
+/// ## Returns
+/// The remaining mask.
+local shell_remaining(sh: ElseShellInfo) -> int = sh.full_mask - bitAnd(sh.full_mask, sh.taken_mask);
+
+/// Tests whether [v] is an RC value that is live on entry to [rid].
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [v]: Value.
+///
+/// ## Returns
+/// `true` iff [v] needs RC and is not dead on entry to [rid].
+local live_rc_on_entry(ctx: VerifyCtx, rid: RegionId, v: ValueId) -> bool = value_needs_rc(ctx.m, v)
+  && !verify_ext_is_dead_on_entry(ctx.ext, rid, v);
+
+/// Seeds the parameter part of the entry state (first loop of Rust `seed_region_entry_state`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [params]: Region parameters.
+/// - [param_modes]: Their planned modes (same length, checked by the caller).
+/// - [st]: All-clear state.
+///
+/// ## Returns
+/// The state with each live RC parameter owned or borrowed by its mode.
+local seed_params(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  params: [ValueId],
+  param_modes: [OwnershipMode],
+  st: VerifyState,
+) -> VerifyState = loop idx {
+  initial s = st;
+  while idx < params.len;
+  param = get_int(params, idx, -1);
+  // The caller checked the lengths match, so the out-of-bounds arm never runs.
+  s' = if !live_rc_on_entry(ctx, rid, param) { s } else {
+    match param_modes[idx] {
+      #outOfBounds -> s,
+      #owned -> verify_state_give_owned(s, param),
+      #borrowed -> verify_state_set_borrowed(s, param),
+    }
+  };
+  s
+};
+
+/// Seeds the ownership state on entry to [rid] (Rust `seed_region_entry_state`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [params]: Region parameters.
+/// - [param_modes]: Their planned modes (same length, checked by the caller).
+/// - [st]: All-clear state.
+///
+/// ## Returns
+/// The state with live RC parameters owned or borrowed by mode, moved outer values owned, other live outer
+/// values borrowed, and, in a handler, each outer shell's remaining mask as its residual.
+local seed_region_entry_state(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  params: [ValueId],
+  param_modes: [OwnershipMode],
+  st: VerifyState,
+) -> VerifyState {
+  s1 = seed_params(ctx, rid, params, param_modes, st);
+  // Outer values moved into this region arrive with one owned credit each.
+  moved = verify_ext_moved_outer_for(ctx.ext, rid);
+  s2 = loop i {
+    initial s = s1;
+    while i < moved.len;
+    ov = get_int(moved, i, -1);
+    s' = if value_needs_rc(ctx.m, ov) then verify_state_give_owned(s, ov) else s;
+    s
+  };
+  // Every other live outer value is only borrowed inside the region.
+  outer = indep_outer_live_in(ctx.indep_live, rid);
+  s3 = loop i {
+    initial s = s2;
+    while i < outer.len;
+    ov = get_int(outer, i, -1);
+    keep = live_rc_on_entry(ctx, rid, ov) && !verify_ext_is_moved_outer_in(ctx.ext, rid, ov);
+    s' = if keep then verify_state_set_borrowed(s, ov) else s;
+    s
+  };
+  // A handler region starts with each outer shell holding the slots the body did not take.
+  match verify_ext_handler_shells(ctx.ext, rid) {
+    #none -> s3,
+    #some(shells) -> {
+      aggs = shells.keys();
+      loop i {
+        initial s = s3;
+        while i < aggs.len;
+        s' = match shells.get(get_int(aggs, i, -1)) {
+          #notFound -> s,
+          sh -> verify_state_set_residual(s, sh.agg, shell_remaining(sh)),
+        };
+        s
+      }
+    },
+  }
+}
+
+/// Consumes one owned credit per RC result (first loop of Rust `verify_region_exit`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [results]: Region results.
+/// - [st]: State after the exit ops.
+///
+/// ## Returns
+/// `#ok(state)` with the result credits removed.
+///
+/// ## Fails
+/// - `#invalidDismantle` if a result is still a residual shell.
+/// - `#returnUnownedValue` if a result has no owned credit left.
+local consume_results(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  results: [ValueId],
+  st: VerifyState,
+) -> VsResult = loop slot {
+  initial res: VsResult = #ok(st);
+  while slot < results.len && match res { #ok(_) -> true, #err(_) -> false };
+  rv = get_int(results, slot, -1);
+  res' = match res {
+    #err(e) -> #err(e),
+    #ok(s) -> if !value_needs_rc(ctx.m, rv) { #ok(s) } else if vs_residual(s, rv) >= 0 {
+      #err(dis_err(rid, #none, rv, "incomplete residual shell returned from region"))
+    } else if vs_owned(s, rv) == 0 { #err(#returnUnownedValue(rid, slot, rv)) } else {
+      #ok(verify_state_take_owned(s, rv))
+    },
+  };
+  res
+};
+
+/// Returns the residual mask [vid] must hold at the exit of [rid], or `-1` for none.
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [vid]: Touched value.
+///
+/// ## Returns
+/// The remaining mask of the region shell for [vid], or `-1` when [vid] is no region shell.
+local expected_exit_mask(ctx: VerifyCtx, rid: RegionId, vid: ValueId) -> int {
+  // Both the body and the handler of an `ElseHandle` expect the shell masks at exit.
+  match verify_ext_else_shells_for_region(ctx.ext, rid) {
+    #none -> -1,
+    #some((shells, _)) -> match shells.get(vid) { #notFound -> -1, sh -> shell_remaining(sh) },
+  }
+}
+
+/// Checks the exit state of [rid] and clears it (Rust `verify_region_exit`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [results]: Region results.
+/// - [st]: State after the exit ops.
+///
+/// ## Returns
+/// `#ok(state)` reset to all-clear.
+///
+/// ## Fails
+/// - `#invalidDismantle` if a result is a residual shell, or a touched value's residual differs from the
+///   region shell's remaining mask.
+/// - `#returnUnownedValue` if a result has no owned credit.
+/// - `#leakedValue` if a touched value still holds owned credits.
+local verify_region_exit(ctx: VerifyCtx, rid: RegionId, results: [ValueId], st: VerifyState) -> VsResult {
+  match consume_results(ctx, rid, results, st) {
+    #err(e) -> #err(e),
+    #ok(s0) -> {
+      // Every value touched in this region must end with no credits and its expected shell mask.
+      checked = loop i {
+        initial res: VsResult = #ok(s0);
+        while i < s0.touched.len && match res { #ok(_) -> true, #err(_) -> false };
+        vid = get_int(s0.touched, i, -1);
+        rem = vs_owned(s0, vid);
+        res' = if rem > 0 { #err(#leakedValue(rid, vid, rem)) } else if vs_residual(s0, vid)
+          != expected_exit_mask(ctx, rid, vid) {
+          #err(dis_err(rid, #none, vid, "unreleased or inconsistent residual shell at region exit"))
+        } else { res };
+        res
+      };
+      match checked { #err(e) -> #err(e), #ok(s) -> #ok(verify_state_reset(s)) }
+    },
+  }
+}
+
+/// Replays every scheduled node of [rid] in plan order (Rust `verify_region_body`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [rplan]: Region plan.
+/// - [st]: State after the entry ops and refills.
+/// - [seen_rest]: Values already restituted in this region.
+///
+/// ## Returns
+/// `#ok((state, seen_rest))` after the last node.
+///
+/// ## Fails
+/// - `#missingNodePlan` if a scheduled node has no plan.
+/// - Any error of [verify_node_step](node.zed).
+local verify_region_body(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  rplan: RegionRcPlan,
+  st: VerifyState,
+  seen_rest: Map(int, bool),
+) -> OpsResult {
+  // Values that child regions use after this region's entry ops moved them, keyed by child.
+  moved_child_uses = indep_region_tracked_child_uses(ctx.indep_live, ctx.m, ctx.ext, rid, rplan.entry_ops);
+  loop i {
+    initial res: OpsResult = #ok((st, seen_rest));
+    while i < rplan.node_order.len && match res { #ok(_) -> true, #err(_) -> false };
+    nid = get_int(rplan.node_order, i, -1);
+    res' = match res {
+      #err(e) -> #err(e),
+      #ok((s, seen)) -> match rc_plan_node(ctx.plan, nid) {
+        #none -> #err(#missingNodePlan(nid)),
+        #some(nops) -> verify_node_step(ctx, rid, nid, nops, moved_child_uses, s, seen),
+      },
+    };
+    res
+  }
+}
+
+/// Replays the entry ops, refills, body, and exit ops of [rid] on a seeded state.
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [rplan]: Region plan.
+/// - [seeded]: Entry state.
+///
+/// ## Returns
+/// `#ok(state)` after the exit ops.
+///
+/// ## Fails
+/// Any error of [apply_ops](../rc_verify_ops.zed), [verify_region_refills](../rc_verify_dismantle.zed), or
+/// [verify_region_body].
+local replay_region(ctx: VerifyCtx, rid: RegionId, rplan: RegionRcPlan, seeded: VerifyState) -> VsResult {
+  // Entry ops run with no current node, before any pre op is allowed.
+  match apply_ops(ctx, rid, #none, false, true, rplan.entry_ops, seeded, Map()) {
+    #err(e) -> #err(e),
+    #ok((s1, seen1)) -> match verify_region_refills(ctx.m, ctx.plan, ctx.ext, rid, s1) {
+      #err(e) -> #err(e),
+      #ok(s2) -> match verify_region_body(ctx, rid, rplan, s2, seen1) {
+        #err(e) -> #err(e),
+        // Exit ops share the restitution set of the whole region.
+        #ok((s3, seen3)) -> match apply_ops(ctx, rid, #none, false, false, rplan.exit_ops, s3, seen3) {
+          #err(e) -> #err(e),
+          #ok((s4, _)) -> #ok(s4),
+        },
+      },
+    },
+  }
+}
+
+/// Verifies one region against its plan (Rust `verify_region`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [st]: All-clear state.
+/// - [pos_of]: Schedule position table (`-1` for unscheduled nodes).
+///
+/// ## Returns
+/// `#ok((state, pos_of))` with the state reset to all-clear.
+///
+/// ## Fails
+/// - `#invalidZir(#regionOutOfBounds)` if [rid] is not a region.
+/// - `#missingRegionPlan` if [rid] has no plan or its parameter-mode count differs from its parameter count.
+/// - Any error of the schedule check, replay, or exit check.
+verify_region(ctx: VerifyCtx, rid: RegionId, st: VerifyState, pos_of: [int]) -> RegionResult {
+  match ctx.m.regions[rid] {
+    #outOfBounds -> #err(#invalidZir(#regionOutOfBounds(rid, ctx.m.regions.len))),
+    region -> match rc_plan_region(ctx.plan, rid) {
+      #none -> #err(#missingRegionPlan(rid)),
+      #some(rplan) -> if rplan.param_modes.len != region.params.len { #err(#missingRegionPlan(rid)) } else {
+        // Check the plan order is a valid schedule before replaying it.
+        match verify_node_schedule(ctx.m, region, rplan, rid, ctx.liveness, pos_of) {
+          #err(e) -> #err(e),
+          #ok(pos) -> {
+            seeded = seed_region_entry_state(ctx, rid, region.params, rplan.param_modes, st);
+            match replay_region(ctx, rid, rplan, seeded) {
+              #err(e) -> #err(e),
+              #ok(s) -> match verify_region_exit(ctx, rid, region.results, s) {
+                #err(e) -> #err(e),
+                #ok(done) -> #ok((done, pos)),
+              },
+            }
+          },
+        }
+      },
+    },
+  }
+}

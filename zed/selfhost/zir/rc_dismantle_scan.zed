@@ -1,0 +1,457 @@
+//! Candidate collection and intra-region use scanning for §2.4.2 residual-shell dismantling.
+//!
+//! Mirrors: crates/zed-zir/src/rc_dismantle.rs (`collect_region_owned_candidates`, `scan_region_agg_uses`).
+
+import zir.facts.{AliasClass};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
+
+import zir.rc_dismantle_layout.{
+  AggregateOwnershipLayout,
+  aggregate_layout_empty,
+  aggregate_layout_field_for_op,
+};
+
+import zir.rc_dismantle_types.{
+  AggScan,
+  DismantleCtx,
+  DropLoc,
+  ElseNodeRef,
+  FieldTakeCand,
+  OptDropLoc,
+  WithNodeRef,
+  agg_scan_empty,
+};
+
+import zir.rc_liveness.{
+  collect_child_regions,
+  liveness_collect_child_uses_for_tracked,
+  liveness_last_use,
+  liveness_region_owner,
+  liveness_top_captures,
+};
+
+import zir.rc_liveness.tree_sort.{ChildTrackedUses, lookup_child_tracked_uses};
+
+import zir.rc_model.{RcOp, RegionRcPlan, region_rc_plan_empty};
+
+import zir.rc_outcomes_types.{callee_restitute_is_restitutable_value};
+
+import intern.interner.{SymId};
+
+import zir.arr.{sort_dedup_ints};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Returns `true` when [vid] carries an edge fact requiring Perceus RC tracking.
+local val_needs_rc(m: ZirModule, vid: ValueId) -> bool {
+  match zir_edge_fact(m, vid) { #none -> false, #some(fact) -> edge_fact_needs_rc(fact) }
+}
+
+/// Returns `true` when [vid] is eligible as a dismantle candidate in [rid].
+local is_eligible_cand(ctx: DismantleCtx, rid: RegionId, vid: ValueId) -> bool {
+  if !val_needs_rc(ctx.module, vid)
+    || callee_restitute_is_restitutable_value(ctx.callee_restitute, rid, vid) { false } else {
+    alias: AliasClass = if vid >= 0 && vid < ctx.aliases.len {
+      ctx.aliases[vid] else #outOfBounds -> #unknown
+    } else { #unknown };
+    match alias { #shared -> false, #borrowed -> false, _ -> true }
+  }
+}
+
+/// Appends eligible values from [vals] into [out].
+local consider_list(ctx: DismantleCtx, rid: RegionId, vals: [ValueId], out: [ValueId]) -> [ValueId] {
+  loop i {
+    initial .acc = out;
+    while i < vals.len;
+    v = vals[i] else #outOfBounds -> -1;
+    if v >= 0 && is_eligible_cand(ctx, rid, v) {
+      acc' = acc.push(v);
+    };
+  }.acc
+}
+
+/// Collects all sorted, deduplicated owned non-shared/non-borrowed/non-restitutable candidate `ValueId`s
+/// defined or owned on entry in region [rid].
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle.rs::collect_region_owned_candidates`.
+///
+/// ## Params
+/// - [ctx]: Active dismantle context.
+/// - [rid]: Target region ID.
+/// - [rplan]: Planned [RegionRcPlan] for [rid].
+///
+/// ## Returns
+/// Sorted, deduplicated candidate `[ValueId]` list.
+collect_region_owned_candidates(ctx: DismantleCtx, rid: RegionId, rplan: RegionRcPlan) -> [ValueId] {
+  if rid < 0 || rid >= ctx.module.regions.len { [] } else {
+    empty_vs: [ValueId] = [];
+    empty_ns: [NodeId] = [];
+    def_reg = Region(kind: #function, params: empty_vs, nodes: empty_ns, results: empty_vs);
+    sp0 = IdSpan(start: 0, len: 0);
+    def_nd = Node(region: 0, kind: #returnNode, inputs: sp0, outputs: sp0);
+    reg = ctx.module.regions[rid] else #outOfBounds -> def_reg;
+    // 1. Owned region parameters.
+    out1 = loop idx {
+      initial .acc: [ValueId] = [];
+      while idx < reg.params.len;
+      p = reg.params[idx] else #outOfBounds -> -1;
+      is_owned = idx < rplan.param_modes.len
+        && (rplan.param_modes[idx] else #outOfBounds -> #borrowed) == #owned;
+      if is_owned && is_eligible_cand(ctx, rid, p) {
+        acc' = acc.push(p);
+      };
+    }.acc;
+    // 2. Outer values moved `#owned` from an enclosing `#gamma` owner node.
+    out2 = match liveness_region_owner(ctx.liveness, rid) {
+      #none -> out1,
+      #some(owner_nid) -> if owner_nid >= 0 && owner_nid < ctx.module.nodes.len {
+        ond = ctx.module.nodes[owner_nid] else #outOfBounds -> def_nd;
+        is_gamma = match ond.kind { #gamma(_) -> true, _ -> false };
+        if is_gamma && ctx.moved_outer.contains(owner_nid) {
+          moved = ctx.moved_outer.get(owner_nid) else #notFound -> empty_vs;
+          consider_list(ctx, rid, moved, out1)
+        } else { out1 }
+      } else { out1 },
+    };
+    // 3. Restituted values entering via `entry_ops`.
+    def_op: RcOp = #dup(0);
+    out3 = loop i {
+      initial .acc = out2;
+      while i < rplan.entry_ops.len;
+      op = rplan.entry_ops[i] else #outOfBounds -> def_op;
+      rv = match op { #restitute(v, _, _) -> v, _ -> -1 };
+      if rv >= 0 && is_eligible_cand(ctx, rid, rv) {
+        acc' = acc.push(rv);
+      };
+    }.acc;
+    // 4. All outputs produced by nodes owned by `rid`.
+    out4 = loop i {
+      initial .acc = out3;
+      while i < reg.nodes.len;
+      nid = reg.nodes[i] else #outOfBounds -> -1;
+      outs = match zir_node_outputs(ctx.module, nid) { #none -> empty_vs, #some(os) -> os };
+      acc' = consider_list(ctx, rid, outs, acc);
+    }.acc;
+    sort_dedup_ints(out4)
+  }
+}
+
+/// Records one `#dup` or `#drop` RC operation onto `scans` for tracked aggregates.
+local record_rc_op_on_scans(op: RcOp, drop_loc: OptDropLoc, scans: int ->? AggScan) -> int ->? AggScan {
+  def_sc = agg_scan_empty();
+  match op {
+    #dup(v) -> if scans.contains(v) {
+      sc = scans.get(v) else #notFound -> def_sc;
+      scans.set(v, sc with { has_dup = true })
+    } else { scans },
+    #drop(v) -> if scans.contains(v) {
+      sc = scans.get(v) else #notFound -> def_sc;
+      has_prev = match sc.drop_site { #some(_) -> true, #none -> false };
+      sc1 = if has_prev then sc with { escaped = true } else sc with { drop_site = drop_loc };
+      scans.set(v, sc1)
+    } else { scans },
+    _ -> scans,
+  }
+}
+
+/// Records a batch of RC ops with `#none` drop locations (`entry_ops`, `exit_ops`, `pre_map`).
+local record_rc_ops_nodrop(ops: [RcOp], scans: int ->? AggScan) -> int ->? AggScan {
+  def_op: RcOp = #dup(0);
+  no_loc: OptDropLoc = #none;
+  loop i {
+    initial .sc = scans;
+    while i < ops.len;
+    op = ops[i] else #outOfBounds -> def_op;
+    sc' = record_rc_op_on_scans(op, no_loc, sc);
+  }.sc
+}
+
+/// Marks every tracked aggregate in [vals] as `escaped = true`.
+local mark_vals_escaped(vals: [ValueId], scans: int ->? AggScan) -> int ->? AggScan {
+  def_sc = agg_scan_empty();
+  loop i {
+    initial .m = scans;
+    while i < vals.len;
+    v = vals[i] else #outOfBounds -> -1;
+    if v >= 0 && m.contains(v) {
+      sc = m.get(v) else #notFound -> def_sc;
+      m' = m.set(v, sc with { escaped = true });
+    };
+  }.m
+}
+
+/// Marks all inputs and child-region captures of node [kind] as escaped.
+local mark_inputs_and_children_escaped(
+  ctx: DismantleCtx,
+  kind: NodeKind,
+  inputs: [ValueId],
+  moved_child_uses: [ChildTrackedUses],
+  scans: int ->? AggScan,
+) -> int ->? AggScan {
+  s1 = mark_vals_escaped(inputs, scans);
+  empty_rs: [RegionId] = [];
+  kids = match collect_child_regions(ctx.module, kind) { #err(_) -> empty_rs, rs -> rs };
+  loop ki {
+    initial .m = s1;
+    while ki < kids.len;
+    ch = kids[ki] else #outOfBounds -> -1;
+    m1 = mark_vals_escaped(liveness_top_captures(ctx.liveness, ch), m);
+    m' = mark_vals_escaped(lookup_child_tracked_uses(moved_child_uses, ch), m1);
+  }.m
+}
+
+/// Scans an `#elseHandle` node, escaping direct inputs and recording `else_node` for tracked outer captures
+/// touched by its body or handlers.
+local scan_else_node_agg(
+  ctx: DismantleCtx,
+  pos: int,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: #none | #some(RegionId),
+  kind: NodeKind,
+  inputs: [ValueId],
+  moved_child_uses: [ChildTrackedUses],
+  scans: int ->? AggScan,
+) -> int ->? AggScan {
+  s1 = mark_vals_escaped(inputs, scans);
+  empty_rs: [RegionId] = [];
+  kids = match collect_child_regions(ctx.module, kind) { #err(_) -> empty_rs, rs -> rs };
+  // Gather deduplicated tracked aggregates captured across any child region of `ElseHandle`.
+  touched_raw = loop ki {
+    initial .acc: [ValueId] = [];
+    while ki < kids.len;
+    ch = kids[ki] else #outOfBounds -> -1;
+    caps = liveness_top_captures(ctx.liveness, ch);
+    a1 = loop j {
+      initial .a = acc;
+      while j < caps.len;
+      ov = caps[j] else #outOfBounds -> -1;
+      if ov >= 0 && s1.contains(ov) {
+        a' = a.push(ov);
+      };
+    }.a;
+    extra = lookup_child_tracked_uses(moved_child_uses, ch);
+    acc' = loop j {
+      initial .a = a1;
+      while j < extra.len;
+      ov = extra[j] else #outOfBounds -> -1;
+      if ov >= 0 && s1.contains(ov) {
+        a' = a.push(ov);
+      };
+    }.a;
+  }.acc;
+  touched = sort_dedup_ints(touched_raw);
+  def_sc = agg_scan_empty();
+  eh_ref = ElseNodeRef(pos:, body:, arms:, default_arm:);
+  loop i {
+    initial .m = s1;
+    while i < touched.len;
+    ov = touched[i] else #outOfBounds -> -1;
+    if ov >= 0 && m.contains(ov) {
+      sc = m.get(ov) else #notFound -> def_sc;
+      has_eh = match sc.else_node { #some(_) -> true, #none -> false };
+      sc1 = if has_eh then sc with { escaped = true } else sc with { else_node = #some(eh_ref) };
+      m' = m.set(ov, sc1);
+    };
+  }.m
+}
+
+/// Scans a `#recordGet` or `#tupleGet` projection node onto [scans].
+local scan_field_get_agg(
+  ctx: DismantleCtx,
+  pos: int,
+  nid: NodeId,
+  op: PrimOp,
+  inputs: [ValueId],
+  outputs: [ValueId],
+  layouts_map: int ->? AggregateOwnershipLayout,
+  scans: int ->? AggScan,
+) -> int ->? AggScan {
+  if inputs.len == 0 { scans } else {
+    agg = inputs[0] else #outOfBounds -> -1;
+    if agg < 0 || !scans.contains(agg) || !layouts_map.contains(agg) { scans } else {
+      def_sc = agg_scan_empty();
+      def_lay = aggregate_layout_empty();
+      sc = scans.get(agg) else #notFound -> def_sc;
+      layout = layouts_map.get(agg) else #notFound -> def_lay;
+      match aggregate_layout_field_for_op(layout, op) {
+        #none -> scans.set(agg, sc with { escaped = true }),
+        #some(info) -> if info.slot_count <= 0 { scans } else {
+          // Clear the entry before the updates so `sc` is the only holder of its fields.
+          cleared = scans.set(agg, def_sc);
+          lr1 = sc.last_slot_read.set(info.field_index, pos);
+          dst = if outputs.len > 0 then (outputs[0] else #outOfBounds -> -1) else -1;
+          live_dst = dst >= 0
+            && val_needs_rc(ctx.module, dst)
+            && match liveness_last_use(ctx.liveness, dst) { #unused -> false, _ -> true };
+          takes1 = if live_dst then sc.takes.push(FieldTakeCand(pos:, nid:, info:, dst:)) else sc.takes;
+          cleared.set(agg, sc with { last_slot_read = lr1, takes = takes1 })
+        },
+      }
+    }
+  }
+}
+
+/// Scans a `#recordWith(sym)` node onto [scans].
+local scan_record_with_agg(
+  pos: int,
+  nid: NodeId,
+  sym: SymId,
+  inputs: [ValueId],
+  scans: int ->? AggScan,
+) -> int ->? AggScan {
+  def_sc = agg_scan_empty();
+  agg = if inputs.len > 0 then (inputs[0] else #outOfBounds -> -1) else -1;
+  rhs = if inputs.len > 1 then (inputs[1] else #outOfBounds -> -1) else -1;
+  s1 = if agg >= 0 && scans.contains(agg) {
+    sc = scans.get(agg) else #notFound -> def_sc;
+    has_w = match sc.with_node { #some(_) -> true, #none -> false };
+    sc1 = if has_w || inputs.len > 1 && rhs == agg { sc with { escaped = true } } else {
+      sc with { with_node = #some(WithNodeRef(pos:, nid:, sym:)) }
+    };
+    scans.set(agg, sc1)
+  } else { scans };
+  if rhs >= 0 && rhs != agg && s1.contains(rhs) {
+    sc_r = s1.get(rhs) else #notFound -> def_sc;
+    s1.set(rhs, sc_r with { escaped = true })
+  } else { s1 }
+}
+
+/// Scans one node [nid] at topological position [pos] onto [scans].
+local scan_node_agg_use(
+  ctx: DismantleCtx,
+  pos: int,
+  nid: NodeId,
+  layouts_map: int ->? AggregateOwnershipLayout,
+  moved_child_uses: [ChildTrackedUses],
+  scans: int ->? AggScan,
+) -> int ->? AggScan {
+  if nid < 0 || nid >= ctx.module.nodes.len { scans } else {
+    sp0 = IdSpan(start: 0, len: 0);
+    def_nd = Node(region: 0, kind: #returnNode, inputs: sp0, outputs: sp0);
+    empty_vs: [ValueId] = [];
+    nd = ctx.module.nodes[nid] else #outOfBounds -> def_nd;
+    inputs = match zir_node_inputs(ctx.module, nid) { #none -> empty_vs, #some(xs) -> xs };
+    outputs = match zir_node_outputs(ctx.module, nid) { #none -> empty_vs, #some(xs) -> xs };
+    match nd.kind {
+      #prim(#recordGet(s)) -> scan_field_get_agg(
+        ctx,
+        pos,
+        nid,
+        #recordGet(s),
+        inputs,
+        outputs,
+        layouts_map,
+        scans,
+      ),
+      #prim(#tupleGet(idx)) -> scan_field_get_agg(
+        ctx,
+        pos,
+        nid,
+        #tupleGet(idx),
+        inputs,
+        outputs,
+        layouts_map,
+        scans,
+      ),
+      #prim(#recordWith(sym)) -> scan_record_with_agg(pos, nid, sym, inputs, scans),
+      #elseHandle(body, arms, default_arm) -> scan_else_node_agg(
+        ctx,
+        pos,
+        body,
+        arms,
+        default_arm,
+        nd.kind,
+        inputs,
+        moved_child_uses,
+        scans,
+      ),
+      _ -> mark_inputs_and_children_escaped(ctx, nd.kind, inputs, moved_child_uses, scans),
+    }
+  }
+}
+
+/// Scans all RC ops, results, nodes, and child-region captures in region [rid] to populate per-aggregate
+/// [AggScan] records.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle.rs::scan_region_agg_uses`.
+///
+/// ## Params
+/// - [ctx]: Active dismantle context.
+/// - [rid]: Target region ID.
+/// - [reg]: Region record for [rid].
+/// - [node_order]: Topological node schedule of [rid].
+/// - [layout_keys]: Sorted tracked aggregate `ValueId`s.
+/// - [layouts_map]: Map from each tracked `ValueId` to its [AggregateOwnershipLayout].
+///
+/// ## Returns
+/// Populated `ValueId -> AggScan` map for all tracked aggregates in [rid].
+scan_region_agg_uses(
+  ctx: DismantleCtx,
+  rid: RegionId,
+  reg: Region,
+  node_order: [NodeId],
+  layout_keys: [ValueId],
+  layouts_map: int ->? AggregateOwnershipLayout,
+) -> int ->? AggScan {
+  // Initialize empty scans for all tracked aggregates in `layout_keys`.
+  s0 = loop i {
+    initial .m: int ->? AggScan = Map();
+    while i < layout_keys.len;
+    vid = layout_keys[i] else #outOfBounds -> -1;
+    if vid >= 0 {
+      m' = m.set(vid, agg_scan_empty());
+    };
+  }.m;
+  // Record `entry_ops` and `exit_ops` dups/drops and escape region results.
+  has_rp = rid >= 0
+    && rid < ctx.regions.len
+    && rid < ctx.regions_present.len
+    && (ctx.regions_present[rid] else #outOfBounds -> false);
+  def_rp = region_rc_plan_empty(rid);
+  s1 = if has_rp {
+    rplan = ctx.regions[rid] else #outOfBounds -> def_rp;
+    record_rc_ops_nodrop(rplan.exit_ops, record_rc_ops_nodrop(rplan.entry_ops, s0))
+  } else { s0 };
+  s2 = mark_vals_escaped(reg.results, s1);
+  // Collect tracked outer values (`def.region != rid`) for direct child capture tracking.
+  def_vd = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  tracked_outer = loop i {
+    initial .acc: [ValueId] = [];
+    while i < layout_keys.len;
+    vid = layout_keys[i] else #outOfBounds -> -1;
+    is_outer = vid >= 0
+      && vid < ctx.module.values.len
+      && (ctx.module.values[vid] else #outOfBounds -> def_vd).region != rid;
+    if is_outer {
+      acc' = acc.push(vid);
+    };
+  }.acc;
+  moved_child_uses = liveness_collect_child_uses_for_tracked(ctx.liveness, rid, tracked_outer);
+  // Walk topological node order recording pre ops, post ops (with exact DropLoc), and node uses.
+  empty_ops: [RcOp] = [];
+  def_op: RcOp = #dup(0);
+  loop pos {
+    initial .m = s2;
+    while pos < node_order.len;
+    nid = node_order[pos] else #outOfBounds -> -1;
+    pre_ops = if nid >= 0 && nid < ctx.pre_map.len then (ctx.pre_map[nid]
+      else #outOfBounds -> empty_ops) else empty_ops;
+    post_ops = if nid >= 0 && nid < ctx.post_map.len then (ctx.post_map[nid]
+      else #outOfBounds -> empty_ops) else empty_ops;
+    m1 = record_rc_ops_nodrop(pre_ops, m);
+    m2 = loop idx {
+      initial .cur = m1;
+      while idx < post_ops.len;
+      op = post_ops[idx] else #outOfBounds -> def_op;
+      loc: OptDropLoc = #some(DropLoc(nid:, idx:));
+      cur' = record_rc_op_on_scans(op, loc, cur);
+    }.cur;
+    m' = scan_node_agg_use(ctx, pos, nid, layouts_map, moved_child_uses, m2);
+  }.m
+}

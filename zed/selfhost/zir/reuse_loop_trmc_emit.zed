@@ -1,0 +1,294 @@
+//! Single-pass Value-Hole TRMC RVSDG `Theta` emitter (`design/05-01 §2.4.3(1)`).
+//!
+//! Lowers eligible constructor-tail self-recursive functions directly into a single `O(1)`-stack `Theta` loop
+//! carrying `(orig_params..., root, hole_cell, has_root)`, allocating each cell via `BoxAllocZeroed` (leaving
+//! `Unit` in the hole slot) and patching the preceding cell's hole in place via write-once `WriteHoleSlot`.
+//! The shared context lives in `zir.reuse_loop_trmc_emit_ctx` and the recursive branch in
+//! `zir.reuse_loop_trmc_emit_rec`. The emitter and the clone maps are threaded through every call and
+//! returned first.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_trmc_emit.rs
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.builder.{ParamSpec};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{Region, ZirModule, zir_node_inputs};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_liveness.tree_build.{def_empty_region};
+
+import zir.reuse_loop_clone.{CloneScratch, clone_node_iterative, region_topo_nodes};
+
+import zir.reuse_loop_emit.{
+  TrmcEmitter,
+  trmc_emitter_create_region,
+  trmc_emitter_emit_const,
+  trmc_emitter_emit_gamma,
+  trmc_emitter_emit_prim,
+  trmc_emitter_emit_theta,
+  trmc_emitter_map_val,
+  trmc_emitter_set_region_results,
+};
+
+import zir.reuse_loop_trmc_emit_ctx.{
+  TrmcEmitCtx,
+  build_emit_ctx,
+  impure_unk_fact,
+  trmc_bind_params,
+  trmc_clone_nodes_except,
+  trmc_fact_specs,
+  trmc_map_vals,
+  trmc_value_facts,
+  unk_param_specs,
+};
+
+import zir.reuse_loop_trmc_emit_rec.{emit_trmc_branch_rec};
+
+import zir.reuse_loop_types.{TrmcCandidate};
+
+import span.types.{Span, span_synthetic};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Source and destination regions of one function being lowered (Rust `TrmcFuncTarget`).
+///
+/// ## Fields
+/// - [orig_body]: Body region of the source function.
+/// - [orig_reg]: Body region record of the source function.
+/// - [new_body]: Body region of the rebuilt function.
+/// - [new_params]: Parameters of [new_body].
+struct TrmcFuncTarget { orig_body: RegionId, orig_reg: Region, new_body: RegionId, new_params: [ValueId] }
+
+/// Lowers candidate [cand] into one `Theta` loop in [target]`.new_body` (Rust `emit_trmc_lowered_func`).
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [lv]: Liveness of [m].
+/// - [e]: Emitter.
+/// - [cand]: Detected TRMC candidate.
+/// - [target]: Source and destination regions of the function.
+/// - [scratch]: Clone maps.
+///
+/// ## Returns
+/// The updated emitter, the clone maps, and the synthesized `Theta` node. The new body yields the loop's
+/// `root` output.
+emit_trmc_lowered_func(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  e: TrmcEmitter,
+  cand: TrmcCandidate,
+  target: TrmcFuncTarget,
+  scratch: CloneScratch,
+) -> (TrmcEmitter, CloneScratch, NodeId) {
+  ctx = build_emit_ctx(m, lv, cand, target.orig_body, target.orig_reg);
+  sp = span_synthetic();
+  new_body = target.new_body;
+  new_params = target.new_params;
+  k = new_params.len;
+  unk = edge_fact_typed(#unknown);
+  b_fact = edge_fact_typed(#bool);
+  (e1, _, init_root) = trmc_emitter_emit_const(e, new_body, #unit, unk, sp);
+  (e2, _, init_hole) = trmc_emitter_emit_const(e1, new_body, #unit, unk, sp);
+  (e3, _, init_has_root) = trmc_emitter_emit_const(e2, new_body, #bool(false), b_fact, sp);
+  theta_inits = new_params.concat([init_root, init_hole, init_has_root]);
+  theta_out_facts = trmc_value_facts(m, target.orig_reg.params).concat([unk, unk, b_fact]);
+  theta_specs = trmc_fact_specs(theta_out_facts);
+  (e4, tb, tp) = trmc_emitter_create_region(e3, #thetaBody, theta_specs);
+  (e5, sc1) = clone_prefix_into_theta(ctx, e4, tb, slice_ints(tp, 0, k), scratch);
+  (e6, sc2, g_outs) = emit_trmc_theta_gamma(ctx, e5, tb, tp, theta_out_facts, sc1);
+  e7 = trmc_emitter_set_region_results(e6, tb, g_outs);
+  (e8, theta_node, theta_outs) = trmc_emitter_emit_theta(e7, new_body, tb, theta_inits, theta_out_facts, sp);
+  (trmc_emitter_set_region_results(e8, new_body, [get_int(theta_outs, k, 0)]), sc2, theta_node)
+}
+
+/// Binds the source body parameters to [cur_params] and clones every body node that precedes the dispatch
+/// `Gamma` into the loop body [tb] (Rust `clone_prefix_into_theta`).
+///
+/// ## Returns
+/// The updated emitter and clone maps.
+clone_prefix_into_theta(
+  ctx: TrmcEmitCtx,
+  e: TrmcEmitter,
+  tb: RegionId,
+  cur_params: [ValueId],
+  scratch: CloneScratch,
+) -> (TrmcEmitter, CloneScratch) {
+  sc0 = scratch with { vmap = trmc_bind_params(scratch.vmap, ctx.orig_reg.params, cur_params) };
+  order = region_topo_nodes(ctx.liveness, ctx.orig_body);
+  r = loop i {
+    initial .em = e;
+    initial .sc = sc0;
+    initial .stop = false;
+    while i < order.len && !stop;
+    nid = get_int(order, i, -1);
+    hit = nid == ctx.cand.gamma_node;
+    (e1, sc1) = if hit { (em, sc) } else { clone_node_iterative(ctx.module, ctx.liveness, em, tb, nid, sc) };
+    em' = e1;
+    sc' = sc1;
+    stop' = hit;
+  };
+  (r.em, r.sc)
+}
+
+/// Emits the loop-body `Gamma` that replaces the source dispatch `Gamma` (Rust `emit_trmc_theta_gamma`).
+///
+/// The `Gamma` forwards the mapped source inputs followed by the loop parameters [tp]; its outputs are
+/// `[cont] ++ theta_out_facts`. The base branch is built before the recursive branch.
+///
+/// ## Params
+/// - [ctx]: Emit context.
+/// - [e]: Emitter.
+/// - [tb]: Loop body region.
+/// - [tp]: Loop body parameters.
+/// - [theta_out_facts]: Facts of the loop-carried values.
+/// - [scratch]: Clone maps.
+///
+/// ## Returns
+/// The updated emitter, the clone maps, and the `Gamma` outputs.
+emit_trmc_theta_gamma(
+  ctx: TrmcEmitCtx,
+  e: TrmcEmitter,
+  tb: RegionId,
+  tp: [ValueId],
+  theta_out_facts: [EdgeFact],
+  scratch: CloneScratch,
+) -> (TrmcEmitter, CloneScratch, [ValueId]) {
+  orig_gamma_ins = match zir_node_inputs(ctx.module, ctx.cand.gamma_node) { #some(xs) -> xs, #none -> [] };
+  (e1, mapped_pred) = trmc_emitter_map_val(e, scratch.vmap, get_int(orig_gamma_ins, 0, -1));
+  fwd_olds = slice_ints(orig_gamma_ins, 1, orig_gamma_ins.len);
+  (e2, mapped_fwds) = trmc_map_vals(e1, scratch.vmap, fwd_olds);
+  g_fwd_vals = mapped_fwds.concat(tp);
+  g_param_specs = trmc_fact_specs(trmc_value_facts(ctx.module, fwd_olds).concat(theta_out_facts));
+  g_out_facts = [edge_fact_typed(#bool)].concat(theta_out_facts);
+  rec_bi = ctx.cand.recursive_branch_index;
+  base_bi = 1 - rec_bi;
+  fwd_len = mapped_fwds.len;
+  base_src = get_int(ctx.brs, base_bi, -1);
+  (e3, sc1, base_r) = emit_trmc_branch_base(ctx, e2, base_src, g_param_specs, fwd_len, scratch);
+  (e4, sc2, rec_r) = emit_trmc_branch_rec(ctx, e3, get_int(ctx.brs, rec_bi, -1), g_param_specs, fwd_len, sc1);
+  built_brs = if rec_bi == 0 { [rec_r, base_r] } else { [base_r, rec_r] };
+  (e5, _, outs) = trmc_emitter_emit_gamma(
+    e4,
+    tb,
+    mapped_pred,
+    g_fwd_vals,
+    built_brs,
+    g_out_facts,
+    span_synthetic(),
+  );
+  (e5, sc2, outs)
+}
+
+/// Emits the base-branch patch: with no root yet the base value becomes the root, otherwise it is written
+/// into the hole of the last cell and a failed write replaces the root.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [nb]: Rebuilt base branch region.
+/// - [hole_field_index]: Hole slot index.
+/// - [state]: Loop state `[root, hole, has_root]`.
+/// - [b_res]: Mapped base value.
+/// - [sp]: Source span of the emitted nodes.
+///
+/// ## Returns
+/// The updated emitter and the final root value.
+local emit_trmc_base_patch(
+  e: TrmcEmitter,
+  nb: RegionId,
+  hole_field_index: int,
+  state: [ValueId],
+  b_res: ValueId,
+  sp: Span,
+) -> (TrmcEmitter, ValueId) {
+  unk = edge_fact_typed(#unknown);
+  b_fact = edge_fact_typed(#bool);
+  inner_specs = unk_param_specs(3);
+  (e1, br_no_root, nrp) = trmc_emitter_create_region(e, #gammaBranch, inner_specs);
+  e2 = trmc_emitter_set_region_results(e1, br_no_root, [get_int(nrp, 2, 0)]);
+  (e3, br_patch, pp) = trmc_emitter_create_region(e2, #gammaBranch, inner_specs);
+  (e4, _, hole_idx) = trmc_emitter_emit_const(
+    e3,
+    br_patch,
+    #int(hole_field_index),
+    edge_fact_typed(#int),
+    sp,
+  );
+  ws_ins = [get_int(pp, 1, 0), hole_idx, get_int(pp, 2, 0)];
+  (e5, _, ws) = trmc_emitter_emit_prim(e4, br_patch, #writeHoleSlot, ws_ins, impure_unk_fact(), sp);
+  (e6, _, ws_fail) = trmc_emitter_emit_prim(e5, br_patch, #isAnyAtom, [ws], b_fact, sp);
+  ws_specs = unk_param_specs(2);
+  (e7, br_ws_ok, wop) = trmc_emitter_create_region(e6, #gammaBranch, ws_specs);
+  e8 = trmc_emitter_set_region_results(e7, br_ws_ok, [get_int(wop, 0, 0)]);
+  (e9, br_ws_fail, wfp) = trmc_emitter_create_region(e8, #gammaBranch, ws_specs);
+  e10 = trmc_emitter_set_region_results(e9, br_ws_fail, [get_int(wfp, 1, 0)]);
+  patch_ins = [get_int(pp, 0, 0), ws];
+  (e11, _, patched) = trmc_emitter_emit_gamma(
+    e10,
+    br_patch,
+    ws_fail,
+    patch_ins,
+    [br_ws_ok, br_ws_fail],
+    [unk],
+    sp,
+  );
+  e12 = trmc_emitter_set_region_results(e11, br_patch, [get_int(patched, 0, 0)]);
+  root_ins = [get_int(state, 0, 0), get_int(state, 1, 0), b_res];
+  has_root = get_int(state, 2, 0);
+  (e13, _, final_roots) = trmc_emitter_emit_gamma(
+    e12,
+    nb,
+    has_root,
+    root_ins,
+    [br_no_root, br_patch],
+    [unk],
+    sp,
+  );
+  (e13, get_int(final_roots, 0, 0))
+}
+
+/// Rebuilds the base branch [base_br] as the loop exit step (Rust `emit_trmc_branch_base`).
+///
+/// The branch clones every source node, links the base value into the result chain, and returns
+/// `[false] ++ loop params ++ [final_root, Unit, has_root]`.
+///
+/// ## Params
+/// - [ctx]: Emit context.
+/// - [e]: Emitter.
+/// - [base_br]: Source base branch region.
+/// - [g_param_specs]: Specs of the branch parameters (forwarded values, then loop state).
+/// - [fwd_len]: Number of forwarded `Gamma` inputs.
+/// - [scratch]: Clone maps.
+///
+/// ## Returns
+/// The updated emitter, the clone maps, and the rebuilt branch region.
+emit_trmc_branch_base(
+  ctx: TrmcEmitCtx,
+  e: TrmcEmitter,
+  base_br: RegionId,
+  g_param_specs: [ParamSpec],
+  fwd_len: int,
+  scratch: CloneScratch,
+) -> (TrmcEmitter, CloneScratch, RegionId) {
+  sp = span_synthetic();
+  k = ctx.orig_reg.params.len;
+  unk = edge_fact_typed(#unknown);
+  b_fact = edge_fact_typed(#bool);
+  (e1, nb, bp) = trmc_emitter_create_region(e, #gammaBranch, g_param_specs);
+  if base_br < 0 || base_br >= ctx.module.regions.len { (e1, scratch, nb) } else {
+    orig_b = ctx.module.regions[base_br] else #outOfBounds -> def_empty_region();
+    sc0 = scratch with { vmap = trmc_bind_params(scratch.vmap, orig_b.params, slice_ints(bp, 0, fwd_len)) };
+    (e2, sc1) = trmc_clone_nodes_except(ctx, e1, nb, base_br, -1, -1, sc0);
+    (e3, b_res) = trmc_emitter_map_val(e2, sc1.vmap, get_int(orig_b.results, 0, -1));
+    state = [get_int(bp, fwd_len + k, 0), get_int(bp, fwd_len + k + 1, 0), get_int(bp, fwd_len + k + 2, 0)];
+    (e4, final_root) = emit_trmc_base_patch(e3, nb, ctx.cand.hole_field_index, state, b_res, sp);
+    (e5, _, cont_f) = trmc_emitter_emit_const(e4, nb, #bool(false), b_fact, sp);
+    (e6, _, unit_h) = trmc_emitter_emit_const(e5, nb, #unit, unk, sp);
+    tail = [final_root, unit_h, get_int(state, 2, 0)];
+    res = [cont_f].concat(slice_ints(bp, fwd_len, fwd_len + k)).concat(tail);
+    (trmc_emitter_set_region_results(e6, nb, res), sc1, nb)
+  }
+}

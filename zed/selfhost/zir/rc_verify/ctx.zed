@@ -1,0 +1,41 @@
+//! Read-only inputs shared by every step of the RC balance verifier, mirroring `VerifyCtx` in
+//! `crates/zed-zir/src/rc_verify.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify.rs
+//!
+//! Rust defines `VerifyCtx` in the verifier root and `rc_verify_ops` imports it back. Zed rejects unit import
+//! cycles, so the struct lives in this leaf unit.
+
+import zir.ir.{ZirModule};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_outcomes_types.{ModuleOutcomes};
+
+import zir.rc_reuse.layout.{ReuseLayout};
+
+import zir.rc_verify.base.{VerifyExt};
+
+import zir.rc_verify.indep_liveness.{IndepLiveness};
+
+/// Inputs of one `verify_rc_balance` run.
+///
+/// ## Fields
+/// - [m]: Module under verification.
+/// - [plan]: RC plan under verification.
+/// - [liveness]: Planner liveness, cross-checked against [indep_live].
+/// - [indep_live]: Liveness recomputed by the verifier.
+/// - [outcomes]: Outcome summary recomputed by the verifier.
+/// - [layouts]: Reuse layouts recomputed by the verifier, keyed by value; absent means unknown.
+/// - [ext]: Verified `moved_outer`, restitution and shell tables.
+struct VerifyCtx {
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  indep_live: IndepLiveness,
+  outcomes: ModuleOutcomes,
+  layouts: Map(int, ReuseLayout),
+  ext: VerifyExt,
+}

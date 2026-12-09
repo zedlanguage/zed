@@ -1,0 +1,445 @@
+//! Emits the structured RVSDG `ThetaBody` region and the nested `U_1..U_k` checkpoint `Gamma` barriers
+//! (`O(G + L + K)` nodes and edges), plus the driver body that wraps the `Theta` node in an optional
+//! zero-step `Gamma`. The `ThetaFacts` record lives in [zir.theta_lower_body_facts].
+//!
+//! Mirrors: crates/zed-zir/src/theta_lower_body.rs
+
+import zir.theta_lower.{
+  ZirAppender,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_emit_theta,
+  appender_set_region_results,
+  pure_bool_fact,
+  pure_fact,
+  pure_int_fact,
+};
+
+import zir.theta_lower_ops.{
+  emit_assign_step_local,
+  emit_break_pred,
+  emit_filled_locals,
+  emit_next_gen_state,
+  emit_pre_while_pred,
+  emit_step_continue_pred,
+};
+
+import zir.theta_lower_body_facts.{ThetaFacts};
+
+import zir.theta.{ThetaCheckpointSlot, ThetaLoopPlan, theta_plan_may_run_zero_steps};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+/// Returns `true` iff [xs] contains a type structurally equal to [ty].
+///
+/// ## Params
+/// - [xs]: Types seen so far.
+/// - [ty]: Candidate type.
+///
+/// ## Returns
+/// `true` iff some element equals [ty].
+local contains_type(xs: [ZirType], ty: ZirType) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  x: ZirType = xs[i] else #outOfBounds -> #unknown;
+  found' = zir_type_eq(x, ty);
+}.found;
+
+/// Builds the shared edge facts for [plan] (`ThetaFacts::from_plan`). The generation state is `Unit` or an
+/// array of the distinct generation-variable types (a union when there are several); the local buffer is
+/// `Unit` or an array of `Int | #skippedByBreak | #outOfBounds`.
+///
+/// ## Params
+/// - [plan]: Validated plan.
+/// - [skipped_atom]: Interned `skippedByBreak` atom.
+/// - [oob_atom]: Interned `outOfBounds` atom.
+///
+/// ## Returns
+/// The [ThetaFacts].
+theta_facts_from_plan(plan: ThetaLoopPlan, skipped_atom: SymId, oob_atom: SymId) -> ThetaFacts {
+  gen_ty: ZirType = if plan.gen_vars.len == 0 { #unit } else {
+    distinct = loop i {
+      initial .acc: [ZirType] = [];
+      while i < plan.gen_vars.len;
+      ty: ZirType = match plan.gen_vars[i] { #outOfBounds -> #int, g -> g.ty };
+      acc' = if contains_type(acc, ty) then acc else acc.push(ty);
+    }.acc;
+    elem: ZirType = if distinct.len == 1 { distinct[0] else #outOfBounds -> #int } else { #union(distinct) };
+    #array(elem)
+  };
+  locals_ty: ZirType = if plan.step_locals.len == 0 { #unit } else {
+    #array(#union([#int, #atomSym(skipped_atom), #atomSym(oob_atom)]))
+  };
+  int_f = pure_int_fact();
+  gen_state = pure_fact(gen_ty, #constant(1));
+  locals_buf = pure_fact(locals_ty, #linear);
+  carried = [int_f, int_f, gen_state, locals_buf, int_f, int_f, int_f, int_f, int_f];
+  ThetaFacts(
+    gen_state:,
+    locals_buf:,
+    result_tuple: pure_fact(#tuple([#int, gen_ty, locals_ty]), #linear),
+    carried:,
+    theta_results: [pure_bool_fact(), int_f, int_f, gen_state, locals_buf, int_f, int_f, int_f, int_f, int_f],
+  )
+}
+
+/// Returns one unnamed [ParamSpec] per entry of [facts].
+///
+/// ## Params
+/// - [facts]: Parameter edge facts.
+///
+/// ## Returns
+/// Parameter descriptors in the same order.
+local param_specs(facts: [EdgeFact]) -> [ParamSpec] = loop i {
+  initial .acc: [ParamSpec] = [];
+  while i < facts.len;
+  acc' = acc.push(param_spec_new(facts[i] else #outOfBounds -> pure_int_fact()));
+}.acc;
+
+/// Returns `[xs[1], xs[2], xs[3]]`, the `(steps, gen_state, locals_buf)` outputs of the loop.
+///
+/// ## Params
+/// - [xs]: Loop-carried values.
+///
+/// ## Returns
+/// The three observable values.
+local loop_observables(xs: [ValueId]) -> [ValueId] = [
+  get_int(xs, 1, 0),
+  get_int(xs, 2, 0),
+  get_int(xs, 3, 0),
+];
+
+/// Emits the driver body: the zero initial step counters, the `#outOfBounds`-filled locals, the `Theta` node
+/// (inside a zero-step `Gamma` when the plan may run zero steps) and the result tuple.
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [body]: Driver function body region.
+/// - [plan]: Validated plan.
+/// - [facts]: Shared lowering facts.
+/// - [ctrl]: The 5 control parameters `[bound, while_limit, until_limit, break_step, break_level]`.
+/// - [init_gen_state]: Initial generation state.
+/// - [skipped_atom]: Interned `skippedByBreak` atom.
+/// - [oob_atom]: Interned `outOfBounds` atom.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(appender, theta_node, theta_body, result_tuple)`.
+build_driver_body(
+  a: ZirAppender,
+  body: RegionId,
+  plan: ThetaLoopPlan,
+  facts: ThetaFacts,
+  ctrl: [ValueId],
+  init_gen_state: ValueId,
+  skipped_atom: SymId,
+  oob_atom: SymId,
+  span: Span,
+) -> (ZirAppender, NodeId, RegionId, ValueId) {
+  c0 = get_int(ctrl, 0, 0);
+  c1 = get_int(ctrl, 1, 0);
+  (a1, t0) = appender_emit_int(a, body, 0, span);
+  (a2, steps0) = appender_emit_int(a1, body, 0, span);
+  (a3, oob_locals) = emit_filled_locals(a2, body, plan.step_locals.len, oob_atom, facts, span);
+  (a4, theta_body) = build_theta_body_region(a3, plan, facts, skipped_atom, span);
+  carried = [
+    t0,
+    steps0,
+    init_gen_state,
+    oob_locals,
+    c0,
+    c1,
+    get_int(ctrl, 2, 0),
+    get_int(ctrl, 3, 0),
+    get_int(ctrl, 4, 0),
+  ];
+  out_facts = [pure_int_fact(), facts.gen_state, facts.locals_buf];
+  (a9, theta_node, final_vals) = if theta_plan_may_run_zero_steps(plan) {
+    (a5, enter_pred) = emit_pre_while_pred(a4, body, t0, c0, c1, plan, span);
+    fwd_specs = param_specs(facts.carried);
+    (a6, br_zero, pz) = appender_create_region(a5, #gammaBranch, fwd_specs);
+    a7 = appender_set_region_results(a6, br_zero, loop_observables(pz));
+    (a8, br_run, pr) = appender_create_region(a7, #gammaBranch, fwd_specs);
+    (a9, tnid, touts) = appender_emit_theta(a8, br_run, theta_body, pr, facts.carried, span);
+    a10 = appender_set_region_results(a9, br_run, loop_observables(touts));
+    (a11, res) = appender_emit_gamma(a10, body, enter_pred, carried, [br_zero, br_run], out_facts, span);
+    (a11, tnid, res)
+  } else {
+    (a5, tnid, touts) = appender_emit_theta(a4, body, theta_body, carried, facts.carried, span);
+    (a5, tnid, loop_observables(touts))
+  };
+  (a10, tuple) = appender_emit_prim(a9, body, #tupleMake, final_vals, facts.result_tuple, span);
+  (a10, theta_node, theta_body, tuple)
+}
+
+/// One open checkpoint `Gamma` whose node is emitted after the innermost continue branch is filled.
+///
+/// ## Fields
+/// - [parent]: Region that will hold the `Gamma` node.
+/// - [brk_fires]: Break predicate selecting the branch.
+/// - [fwd]: The 8 forwarded values `[t, gen_state, locals_buf, ctrl0..ctrl4]`.
+/// - [cont_br]: Branch taken when the break does not fire.
+/// - [brk_br]: Branch taken when the break fires.
+local struct CheckpointGammaFrame {
+  parent: RegionId,
+  brk_fires: ValueId,
+  fwd: [ValueId],
+  cont_br: RegionId,
+  brk_br: RegionId,
+}
+
+/// Loop state of [build_theta_body_region] while descending through the checkpoints.
+///
+/// ## Fields
+/// - [app]: Active appender.
+/// - [cur_reg]: Region receiving the next nodes.
+/// - [t]: Step index value in [cur_reg].
+/// - [gen_state]: Generation state value in [cur_reg].
+/// - [locals_buf]: Local buffer value in [cur_reg].
+/// - [ctrl]: The 5 control values in [cur_reg].
+/// - [stack]: Open checkpoint `Gamma` frames, outermost first.
+local struct BodyState {
+  app: ZirAppender,
+  cur_reg: RegionId,
+  t: ValueId,
+  gen_state: ValueId,
+  locals_buf: ValueId,
+  ctrl: [ValueId],
+  stack: [CheckpointGammaFrame],
+}
+
+/// Emits the step locals and break predicate of checkpoint [cp], opens its continue and break branches, and
+/// moves [st] into the continue branch.
+///
+/// ## Params
+/// - [st]: Current loop state.
+/// - [plan]: Validated plan.
+/// - [cp]: Checkpoint slot.
+/// - [facts]: Shared lowering facts.
+/// - [specs]: The 8 branch parameter descriptors.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Updated [BodyState].
+local emit_checkpoint(
+  st: BodyState,
+  plan: ThetaLoopPlan,
+  cp: ThetaCheckpointSlot,
+  facts: ThetaFacts,
+  specs: [ParamSpec],
+  span: Span,
+) -> BodyState {
+  (a1, locals_buf) = loop j {
+    initial app = st.app;
+    initial buf = st.locals_buf;
+    while j < cp.new_step_locals.len;
+    slot = cp.new_step_locals[j] else #outOfBounds -> -1;
+    (a0, b0) = match plan.step_locals[slot] {
+      #outOfBounds -> (app, buf),
+      sl -> emit_assign_step_local(app, st.cur_reg, plan, sl, st.t, st.gen_state, buf, facts, span),
+    };
+    app' = a0;
+    buf' = b0;
+    (app, buf)
+  };
+  c = st.ctrl;
+  (a2, brk_fires) = emit_break_pred(a1, st.cur_reg, st.t, get_int(c, 3, 0), get_int(c, 4, 0), cp.level, span);
+  fwd = [
+    st.t,
+    st.gen_state,
+    locals_buf,
+    get_int(c, 0, 0),
+    get_int(c, 1, 0),
+    get_int(c, 2, 0),
+    get_int(c, 3, 0),
+    get_int(c, 4, 0),
+  ];
+  (a3, cont_br, pc) = appender_create_region(a2, #gammaBranch, specs);
+  (a4, brk_br, pb) = appender_create_region(a3, #gammaBranch, specs);
+  frame = CheckpointGammaFrame(parent: st.cur_reg, brk_fires:, fwd:, cont_br:, brk_br:);
+  BodyState(
+    app: fill_break_branch(a4, brk_br, pb, span),
+    cur_reg: cont_br,
+    t: get_int(pc, 0, 0),
+    gen_state: get_int(pc, 1, 0),
+    locals_buf: get_int(pc, 2, 0),
+    ctrl: [get_int(pc, 3, 0), get_int(pc, 4, 0), get_int(pc, 5, 0), get_int(pc, 6, 0), get_int(pc, 7, 0)],
+    stack: st.stack.push(frame),
+  )
+}
+
+/// Emits the `ThetaBody` region: the `#skippedByBreak`-filled locals, one nested `Gamma` per checkpoint, and
+/// the normal step in the innermost continue branch. The `Gamma` nodes are emitted innermost first.
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [plan]: Validated plan.
+/// - [facts]: Shared lowering facts.
+/// - [skipped_atom]: Interned `skippedByBreak` atom.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(appender, theta_body)`.
+local build_theta_body_region(
+  a: ZirAppender,
+  plan: ThetaLoopPlan,
+  facts: ThetaFacts,
+  skipped_atom: SymId,
+  span: Span,
+) -> (ZirAppender, RegionId) {
+  (a1, theta_body, p) = appender_create_region(a, #thetaBody, param_specs(facts.carried));
+  (a2, locals0) = emit_filled_locals(a1, theta_body, plan.step_locals.len, skipped_atom, facts, span);
+  int_spec = param_spec_new(pure_int_fact());
+  gamma_fwd_specs = [
+    int_spec,
+    param_spec_new(facts.gen_state),
+    param_spec_new(facts.locals_buf),
+    int_spec,
+    int_spec,
+    int_spec,
+    int_spec,
+    int_spec,
+  ];
+  no_frames: [CheckpointGammaFrame] = [];
+  init = BodyState(
+    app: a2,
+    cur_reg: theta_body,
+    t: get_int(p, 0, 0),
+    gen_state: get_int(p, 2, 0),
+    locals_buf: locals0,
+    ctrl: [get_int(p, 4, 0), get_int(p, 5, 0), get_int(p, 6, 0), get_int(p, 7, 0), get_int(p, 8, 0)],
+    stack: no_frames,
+  );
+  st = loop k {
+    initial .s = init;
+    while k < plan.checkpoints.len;
+    s' = match plan.checkpoints[k] {
+      #outOfBounds -> s,
+      cp -> emit_checkpoint(s, plan, cp, facts, gamma_fwd_specs, span),
+    };
+  }.s;
+  a3 = fill_normal_post_checkpoint(
+    st.app,
+    st.cur_reg,
+    plan,
+    facts,
+    st.t,
+    st.gen_state,
+    st.locals_buf,
+    st.ctrl,
+    span,
+  );
+  dummy: CheckpointGammaFrame = CheckpointGammaFrame(parent: 0, brk_fires: 0, fwd: [], cont_br: 0, brk_br: 0);
+  a_end = loop {
+    initial .app = a3;
+    initial stk = st.stack;
+    while stk.len > 0;
+    (rest, fr) = stk.pop() else #empty -> (no_frames, dummy);
+    (a4, outs) = appender_emit_gamma(
+      app,
+      fr.parent,
+      fr.brk_fires,
+      fr.fwd,
+      [fr.cont_br, fr.brk_br],
+      facts.theta_results,
+      span,
+    );
+    app' = appender_set_region_results(a4, fr.parent, outs);
+    stk' = rest;
+  }.app;
+  (a_end, theta_body)
+}
+
+/// Fills a checkpoint break branch: continue is `false`, `t` and the step count both become `t + 1`, and the
+/// other values pass through.
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [br]: Break branch region.
+/// - [p]: Its 8 parameter values.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Updated [ZirAppender].
+local fill_break_branch(a: ZirAppender, br: RegionId, p: [ValueId], span: Span) -> ZirAppender {
+  (a1, cont_false) = appender_emit_const(a, br, #bool(false), pure_bool_fact(), span);
+  (a2, one) = appender_emit_int(a1, br, 1, span);
+  (a3, next_t) = appender_emit_prim(a2, br, #add, [get_int(p, 0, 0), one], pure_int_fact(), span);
+  rest = loop i {
+    initial .acc: [ValueId] = [cont_false, next_t, next_t];
+    while i < 7;
+    acc' = acc.push(get_int(p, i + 1, 0));
+  }.acc;
+  appender_set_region_results(a3, br, rest)
+}
+
+/// Fills the innermost region with the normal step: the step locals without a checkpoint level, the next
+/// generation state, `t + 1` and the continue predicate.
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [reg]: Innermost region.
+/// - [plan]: Validated plan.
+/// - [facts]: Shared lowering facts.
+/// - [t]: Step index value.
+/// - [gen_state]: Generation state value.
+/// - [locals_buf]: Local buffer value.
+/// - [ctrl]: The 5 control values.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Updated [ZirAppender].
+local fill_normal_post_checkpoint(
+  a: ZirAppender,
+  reg: RegionId,
+  plan: ThetaLoopPlan,
+  facts: ThetaFacts,
+  t: ValueId,
+  gen_state: ValueId,
+  locals_buf: ValueId,
+  ctrl: [ValueId],
+  span: Span,
+) -> ZirAppender {
+  (a1, buf) = loop i {
+    initial app = a;
+    initial buf = locals_buf;
+    while i < plan.step_locals.len;
+    (a0, b0) = match plan.step_locals[i] {
+      #outOfBounds -> (app, buf),
+      sl -> match sl.checkpoint_level {
+        #some(_) -> (app, buf),
+        #none -> emit_assign_step_local(app, reg, plan, sl, t, gen_state, buf, facts, span),
+      },
+    };
+    app' = a0;
+    buf' = b0;
+    (app, buf)
+  };
+  c0 = get_int(ctrl, 0, 0);
+  c1 = get_int(ctrl, 1, 0);
+  c2 = get_int(ctrl, 2, 0);
+  (a2, next_gen) = emit_next_gen_state(a1, reg, plan, facts, t, gen_state, span);
+  (a3, one) = appender_emit_int(a2, reg, 1, span);
+  (a4, next_t) = appender_emit_prim(a3, reg, #add, [t, one], pure_int_fact(), span);
+  (a5, cont) = emit_step_continue_pred(a4, reg, plan, t, next_t, c0, c1, c2, span);
+  appender_set_region_results(
+    a5,
+    reg,
+    [cont, next_t, next_t, next_gen, buf, c0, c1, c2, get_int(ctrl, 3, 0), get_int(ctrl, 4, 0)],
+  )
+}

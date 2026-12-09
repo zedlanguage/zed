@@ -1,0 +1,431 @@
+//! Table encoders and decoders for the `ZTHP` Theta plan codec: retention, step count, `gen_vars`,
+//! `step_locals`, `stops`, `checkpoints` and `key_only_split`. The plan-level framing lives in
+//! [zir.theta_codec].
+//!
+//! Mirrors: crates/zed-zir/src/theta_codec.rs
+
+import zir.theta_validate.{ThetaError};
+
+import zir.theta_codec_ty.{
+  Reader,
+  push_bool,
+  push_u32,
+  push_u64,
+  push_u8,
+  reader_read_bool,
+  reader_read_count,
+  reader_read_opt_u32,
+  reader_read_u32,
+  reader_read_u32_vec,
+  reader_read_u64,
+  reader_read_u8,
+};
+
+import zir.theta_codec_ty_zir.{decode_zir_type};
+
+import zir.theta.{
+  ThetaCheckpointSlot,
+  ThetaGenVarSpec,
+  ThetaKeyOnlySplit,
+  ThetaRetentionSpec,
+  ThetaStepCountSpec,
+  ThetaStepLocalSpec,
+  ThetaStopSpec,
+  theta_retention_tag,
+  theta_step_count_tag,
+  theta_stop_kind_from_tag,
+};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+/// Appends [ret] onto [buf] (`encode_retention`).
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [ret]: Retention specification.
+///
+/// ## Returns
+/// Extended byte buffer.
+encode_retention(buf: [int], ret: ThetaRetentionSpec) -> [int] {
+  b1 = push_u8(buf, theta_retention_tag(ret));
+  match ret {
+    #inPlaceZero -> b1,
+    #fullHistory -> b1,
+    #fixedRing(k) -> push_u32(b1, k),
+    #boundedHistory(k) -> push_u32(b1, k),
+  }
+}
+
+/// Decodes a [ThetaRetentionSpec] from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, ThetaRetentionSpec)`, or `#err(ThetaError)`.
+decode_retention(r: Reader) -> (Reader, ThetaRetentionSpec) | #err(ThetaError) {
+  match reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      1 -> (r1, #inPlaceZero),
+      2 -> match reader_read_u32(r1) { #err(e) -> #err(e), (r2, k) -> (r2, #fixedRing(k)) },
+      3 -> match reader_read_u32(r1) { #err(e) -> #err(e), (r2, k) -> (r2, #boundedHistory(k)) },
+      4 -> (r1, #fullHistory),
+      _ -> #err(#codec("invalid retention tag")),
+    },
+  }
+}
+
+/// Appends [sc] onto [buf] (`encode_step_count`).
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [sc]: Step-count specification.
+///
+/// ## Returns
+/// Extended byte buffer.
+encode_step_count(buf: [int], sc: ThetaStepCountSpec) -> [int] {
+  b1 = push_u8(buf, theta_step_count_tag(sc));
+  match sc {
+    #exactConst(c) -> push_u64(b1, c),
+    #presburgerSymbolic(ms, ub) -> push_bool(push_u64(b1, ms), ub),
+    #domainLen(ms) -> push_u64(b1, ms),
+    #runtimeTested(ms) -> push_u64(b1, ms),
+  }
+}
+
+/// Decodes a [ThetaStepCountSpec] from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, ThetaStepCountSpec)`, or `#err(ThetaError)`.
+decode_step_count(r: Reader) -> (Reader, ThetaStepCountSpec) | #err(ThetaError) {
+  match reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      1 -> match reader_read_u64(r1) { #err(e) -> #err(e), (r2, c) -> (r2, #exactConst(c)) },
+      2 -> match reader_read_u64(r1) {
+        #err(e) -> #err(e),
+        (r2, ms) -> match reader_read_bool(r2) {
+          #err(e) -> #err(e),
+          (r3, ub) -> (r3, #presburgerSymbolic(ms, ub)),
+        },
+      },
+      3 -> match reader_read_u64(r1) { #err(e) -> #err(e), (r2, ms) -> (r2, #domainLen(ms)) },
+      4 -> match reader_read_u64(r1) { #err(e) -> #err(e), (r2, ms) -> (r2, #runtimeTested(ms)) },
+      _ -> #err(#codec("invalid step-count tag")),
+    },
+  }
+}
+
+/// Decodes one [ThetaGenVarSpec] entry from [r].
+local decode_one_gen_var(r: Reader, it: StringInterner) -> (Reader, StringInterner, ThetaGenVarSpec)
+  | #err(ThetaError) {
+  match reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, slot) -> match decode_zir_type(r1, it) {
+      #err(e) -> #err(e),
+      (r2, it1, ty) -> match reader_read_bool(r2) {
+        #err(e) -> #err(e),
+        (r3, local_var) -> match reader_read_bool(r3) {
+          #err(e) -> #err(e),
+          (r4, carry_forward) -> match reader_read_u32(r4) {
+            #err(e) -> #err(e),
+            (r5, max_lookback) -> match decode_retention(r5) {
+              #err(e) -> #err(e),
+              (r6, retention) -> match reader_read_bool(r6) {
+                #err(e) -> #err(e),
+                (r7, may_carry_skipped_sentinel) -> (
+                  r7,
+                  it1,
+                  ThetaGenVarSpec(
+                    slot:,
+                    ty:,
+                    local_var:,
+                    carry_forward:,
+                    max_lookback:,
+                    retention:,
+                    may_carry_skipped_sentinel:,
+                    debug_name: #none,
+                  ),
+                ),
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Decodes the `gen_vars` table from [r] after checking its declared count.
+///
+/// ## Params
+/// - [r]: Reader cursor.
+/// - [it]: String interner.
+///
+/// ## Returns
+/// Triple `(Reader, StringInterner, [ThetaGenVarSpec])`, or `#err(ThetaError)`.
+decode_gen_vars(r: Reader, it: StringInterner) -> (Reader, StringInterner, [ThetaGenVarSpec])
+  | #err(ThetaError) {
+  match reader_read_count(r) {
+    #err(e) -> #err(e),
+    (r1, cnt) -> {
+      res = loop i {
+        initial .cur_r = r1;
+        initial .cur_it = it;
+        initial .out: [ThetaGenVarSpec] = [];
+        initial .failed = false;
+        initial .err: ThetaError = #codec("unexpected EOF");
+        while i < cnt && !failed;
+        match decode_one_gen_var(cur_r, cur_it) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          (nr, nit, gv) -> {
+            cur_r' = nr;
+            cur_it' = nit;
+            out' = out.push(gv);
+          },
+        };
+      };
+      if res.failed { #err(res.err) } else { (res.cur_r, res.cur_it, res.out) }
+    },
+  }
+}
+
+/// Decodes one [ThetaStepLocalSpec] entry from [r].
+local decode_one_step_local(r: Reader, it: StringInterner) -> (Reader, StringInterner, ThetaStepLocalSpec)
+  | #err(ThetaError) {
+  match reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, slot) -> match decode_zir_type(r1, it) {
+      #err(e) -> #err(e),
+      (r2, it1, ty) -> match reader_read_bool(r2) {
+        #err(e) -> #err(e),
+        (r3, local_var) -> match reader_read_opt_u32(r3) {
+          #err(e) -> #err(e),
+          (r4, checkpoint_level) -> match reader_read_bool(r4) {
+            #err(e) -> #err(e),
+            (r5, skippable) -> match reader_read_bool(r5) {
+              #err(e) -> #err(e),
+              (r6, key_only) -> {
+                (it2, sent_opt) = if skippable {
+                  (it_s, sym) = interner_intern(it1, "skippedByBreak");
+                  opt_s: #none | #some(SymId) = #some(sym);
+                  (it_s, opt_s)
+                } else {
+                  opt_n: #none | #some(SymId) = #none;
+                  (it1, opt_n)
+                };
+                (
+                  r6,
+                  it2,
+                  ThetaStepLocalSpec(
+                    slot:,
+                    ty:,
+                    local_var:,
+                    checkpoint_level:,
+                    skippable:,
+                    skipped_sentinel_atom: sent_opt,
+                    key_only:,
+                    debug_name: #none,
+                  ),
+                )
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Decodes the `step_locals` table from [r] after checking its declared count.
+///
+/// ## Params
+/// - [r]: Reader cursor.
+/// - [it]: String interner.
+///
+/// ## Returns
+/// Triple `(Reader, StringInterner, [ThetaStepLocalSpec])`, or `#err(ThetaError)`.
+decode_step_locals(r: Reader, it: StringInterner) -> (Reader, StringInterner, [ThetaStepLocalSpec])
+  | #err(ThetaError) {
+  match reader_read_count(r) {
+    #err(e) -> #err(e),
+    (r1, cnt) -> {
+      res = loop i {
+        initial .cur_r = r1;
+        initial .cur_it = it;
+        initial .out: [ThetaStepLocalSpec] = [];
+        initial .failed = false;
+        initial .err: ThetaError = #codec("unexpected EOF");
+        while i < cnt && !failed;
+        match decode_one_step_local(cur_r, cur_it) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          (nr, nit, sl) -> {
+            cur_r' = nr;
+            cur_it' = nit;
+            out' = out.push(sl);
+          },
+        };
+      };
+      if res.failed { #err(res.err) } else { (res.cur_r, res.cur_it, res.out) }
+    },
+  }
+}
+
+/// Decodes the `stops` table from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, [ThetaStopSpec])`, or `#err(ThetaError)`.
+decode_stops(r: Reader) -> (Reader, [ThetaStopSpec]) | #err(ThetaError) {
+  match reader_read_count(r) {
+    #err(e) -> #err(e),
+    (r1, scnt) -> {
+      sres = loop i {
+        initial .cur = r1;
+        initial .out: [ThetaStopSpec] = [];
+        initial .failed = false;
+        initial .err: ThetaError = #codec("unexpected EOF");
+        while i < scnt && !failed;
+        match reader_read_u8(cur) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          (ra, kt) -> match theta_stop_kind_from_tag(kt) {
+            #none -> {
+              failed' = true;
+              err' = #codec("invalid stop kind tag");
+            },
+            #some(kind) -> match reader_read_bool(ra) {
+              #err(e) -> {
+                failed' = true;
+                err' = e;
+              },
+              (rb, p1) -> match reader_read_bool(rb) {
+                #err(e) -> {
+                  failed' = true;
+                  err' = e;
+                },
+                (rc, p2) -> match reader_read_bool(rc) {
+                  #err(e) -> {
+                    failed' = true;
+                    err' = e;
+                  },
+                  (rd, p3) -> {
+                    st = ThetaStopSpec(kind:, is_presburger: p1, can_bubble_atom: p2, reads_primed: p3);
+                    cur' = rd;
+                    out' = out.push(st);
+                  },
+                },
+              },
+            },
+          },
+        };
+      };
+      if sres.failed { #err(sres.err) } else { (sres.cur, sres.out) }
+    },
+  }
+}
+
+/// Decodes the `checkpoints` table from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, [ThetaCheckpointSlot])`, or `#err(ThetaError)`.
+decode_checkpoints(r: Reader) -> (Reader, [ThetaCheckpointSlot]) | #err(ThetaError) {
+  match reader_read_count(r) {
+    #err(e) -> #err(e),
+    (r1, ccnt) -> {
+      cres = loop i {
+        initial .cur = r1;
+        initial .out: [ThetaCheckpointSlot] = [];
+        initial .failed = false;
+        initial .err: ThetaError = #codec("unexpected EOF");
+        while i < ccnt && !failed;
+        match reader_read_u32(cur) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          (ra, level) -> match reader_read_u32(ra) {
+            #err(e) -> {
+              failed' = true;
+              err' = e;
+            },
+            (rb, break_count) -> match reader_read_bool(rb) {
+              #err(e) -> {
+                failed' = true;
+                err' = e;
+              },
+              (rc, reads_primed) -> match reader_read_u32_vec(rc) {
+                #err(e) -> {
+                  failed' = true;
+                  err' = e;
+                },
+                (rd, new_step_locals) -> match reader_read_u32_vec(rd) {
+                  #err(e) -> {
+                    failed' = true;
+                    err' = e;
+                  },
+                  (re, depends_on_levels) -> {
+                    cp = ThetaCheckpointSlot(
+                      level:,
+                      break_count:,
+                      new_step_locals:,
+                      depends_on_levels:,
+                      reads_primed:,
+                    );
+                    cur' = re;
+                    out' = out.push(cp);
+                  },
+                },
+              },
+            },
+          },
+        };
+      };
+      if cres.failed { #err(cres.err) } else { (cres.cur, cres.out) }
+    },
+  }
+}
+
+/// Decodes [ThetaKeyOnlySplit] from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, ThetaKeyOnlySplit)`, or `#err(ThetaError)`.
+decode_key_only_split(r: Reader) -> (Reader, ThetaKeyOnlySplit) | #err(ThetaError) {
+  match reader_read_bool(r) {
+    #err(e) -> #err(e),
+    (r1, enabled) -> match reader_read_u32_vec(r1) {
+      #err(e) -> #err(e),
+      (r2, key_only_slots) -> match reader_read_u8(r2) {
+        #err(e) -> #err(e),
+        (r3, tag) -> if tag == 0 {
+          (r3, ThetaKeyOnlySplit(enabled:, key_only_slots:, cryptosafe_padded_bound: #none))
+        } else if tag == 1 {
+          match reader_read_u64(r3) {
+            #err(e) -> #err(e),
+            (r4, b) -> (r4, ThetaKeyOnlySplit(enabled:, key_only_slots:, cryptosafe_padded_bound: #some(b))),
+          }
+        } else { #err(#codec("invalid option tag")) },
+      },
+    },
+  }
+}

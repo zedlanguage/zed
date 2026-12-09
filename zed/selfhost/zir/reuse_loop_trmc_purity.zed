@@ -1,0 +1,389 @@
+//! Strictly `O(V + E)` transitive callee impurity and post-call `TotalPure` guards for Value-Hole TRMC
+//! detection (`design/05-01 §2.4.3(1)`).
+//!
+//! The reverse caller lists of Rust `compute_func_impure_mask` are stored as one flat edge list with
+//! per-callee linked heads, so every array update stays at `RC=1`; the propagated set is the same.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_trmc_purity.rs
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.ir.{FuncDef, Region, ValueDef, ZirModule, zir_const_val, zir_edge_fact};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import zir.rc_liveness.{collect_child_regions};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_key};
+
+import zir.rc_reuse.layout_infer.{alloc_layout};
+
+import zir.reuse_loop_trmc_purity_prim.{prim_is_total_pure};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Returns the direct child regions of [kind]; a lookup error yields no children, like the ignored
+/// `collect_child_regions` result in Rust.
+local child_regions(m: ZirModule, kind: NodeKind) -> [RegionId] = match collect_child_regions(m, kind) {
+  #err(_) -> [],
+  rs -> rs,
+};
+
+/// Returns [m]`.regions[rid]`, or an empty region when [rid] is out of range.
+local region_at(m: ZirModule, rid: RegionId) -> Region {
+  def_r = def_empty_region();
+  m.regions[rid] else #outOfBounds -> def_r
+}
+
+/// Returns the body region of function [fi], or `-1` when [fi] is out of range.
+local func_body_at(m: ZirModule, fi: FuncId) -> RegionId {
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  (m.funcs[fi] else #outOfBounds -> def_f).body
+}
+
+/// Appends every type of [ts] to [stk].
+local push_types(stk: [ZirType], ts: [ZirType]) -> [ZirType] = loop i {
+  initial .out = stk;
+  while i < ts.len;
+  t = ts[i] else #outOfBounds -> #unknown;
+  out' = out.push(t);
+}.out;
+
+/// Appends the field type of every entry of [fs] to [stk].
+local push_field_types(stk: [ZirType], fs: [ZirRecordField]) -> [ZirType] = loop i {
+  initial .out = stk;
+  while i < fs.len;
+  t = (fs[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unknown)).ty;
+  out' = out.push(t);
+}.out;
+
+/// Pushes the direct component types of [ty] onto [stk] and reports whether [ty] is a state type.
+local state_step(stk: [ZirType], ty: ZirType) -> ([ZirType], bool) = match ty {
+  #state(_) -> (stk, true),
+  #tuple(ts) -> (push_types(stk, ts), false),
+  #union(ts) -> (push_types(stk, ts), false),
+  #record(fs) -> (push_field_types(stk, fs), false),
+  #array(inner) -> (stk.push(inner), false),
+  #set(inner) -> (stk.push(inner), false),
+  #range(inner) -> (stk.push(inner), false),
+  #map(k, v) -> (stk.push(k).push(v), false),
+  #func(params, results) -> (push_types(push_types(stk, params), results), false),
+  _ -> (stk, false),
+};
+
+/// Iteratively checks whether [root] contains any `#state(_)` type at any depth.
+///
+/// ## Params
+/// - [root]: Type to inspect.
+///
+/// ## Returns
+/// `true` when a state type occurs anywhere inside [root].
+type_contains_state(root: ZirType) -> bool = loop {
+  initial stk: [ZirType] = [root];
+  initial .found = false;
+  while stk.len > 0 && !found;
+  (rest, ty) = stk.pop() else #empty -> ([], #unknown);
+  (nxt, hit) = state_step(rest, ty);
+  stk' = nxt;
+  found' = hit;
+}.found;
+
+/// Returns `true` when the fact of any value of [params] has a type containing a state type.
+params_have_state(m: ZirModule, params: [ValueId]) -> bool = loop i {
+  initial .hit = false;
+  while i < params.len && !hit;
+  pv = params[i] else #outOfBounds -> -1;
+  hit' = match zir_edge_fact(m, pv) { #some(ef) -> type_contains_state(ef.ty), #none -> false };
+}.hit;
+
+/// Scans the nodes [nids] of one region of function [fi], recording direct impurity, reverse call edges
+/// `(callee, caller)`, and child regions to visit.
+local scan_nodes_impurity(
+  m: ZirModule,
+  fi: FuncId,
+  nids: [NodeId],
+  callees: [int],
+  callers: [int],
+  stk: [RegionId],
+) -> (bool, [int], [int], [RegionId]) {
+  r = loop i {
+    initial .hit = false;
+    initial .ces = callees;
+    initial .crs = callers;
+    initial .st = stk;
+    while i < nids.len;
+    nid = nids[i] else #outOfBounds -> -1;
+    kind = (m.nodes[nid] else #outOfBounds -> def_empty_node()).kind;
+    (h, is_edge, callee) = match kind {
+      #returnNode -> (true, false, 0),
+      #portCall(_, _) -> (true, false, 0),
+      #apply(t) -> match t { #indirect -> (true, false, 0), #direct(c) -> (false, c != fi, c) },
+      _ -> (false, false, 0),
+    };
+    hit' = hit || h;
+    ces' = if is_edge then ces.push(callee) else ces;
+    crs' = if is_edge then crs.push(fi) else crs;
+    st' = st.concat(child_regions(m, kind));
+  };
+  (r.hit, r.ces, r.crs, r.st)
+}
+
+/// Walks every region nested in [body] of function [fi] and reports whether it is directly impure, appending
+/// its reverse call edges to `(callees, callers)`.
+local scan_func_impurity(m: ZirModule, fi: FuncId, body: RegionId, callees: [int], callers: [int]) -> (
+  bool,
+  [int],
+  [int],
+) {
+  r = loop {
+    initial stk: [RegionId] = [body];
+    initial .hit = false;
+    initial .ces = callees;
+    initial .crs = callers;
+    while stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> ([], -1);
+    reg = region_at(m, rid);
+    (h, ces2, crs2, stk2) = scan_nodes_impurity(m, fi, reg.nodes, ces, crs, rest);
+    hit' = hit || params_have_state(m, reg.params) || h;
+    ces' = ces2;
+    crs' = crs2;
+    stk' = stk2;
+  };
+  (r.hit, r.ces, r.crs)
+}
+
+/// Marks every not-yet-impure caller on the edge chain starting at [head] and queues it.
+local relax_callers(head: int, next: [int], callers: [int], impure: [bool], queue: [int]) -> ([bool], [int]) {
+  r = loop {
+    initial e = head;
+    initial .imp = impure;
+    initial .q = queue;
+    while e >= 0;
+    caller = callers[e] else #outOfBounds -> -1;
+    fresh = caller >= 0 && !(imp[caller] else #outOfBounds -> true);
+    imp' = if fresh then set_bool(imp, caller, true) else imp;
+    q' = if fresh then q.push(caller) else q;
+    e' = next[e] else #outOfBounds -> -1;
+  };
+  (r.imp, r.q)
+}
+
+/// Propagates impurity from callees to callers over the edge list `(callees, callers)`.
+local propagate_impurity(impure: [bool], callees: [int], callers: [int]) -> [bool] {
+  fcount = impure.len;
+  links = loop e {
+    initial .head = fill_ints(fcount, -1);
+    initial .next: [int] = [];
+    while e < callees.len;
+    c = callees[e] else #outOfBounds -> -1;
+    ok = c >= 0 && c < fcount;
+    prev = if ok then (head[c] else #outOfBounds -> -1) else -1;
+    next' = next.push(prev);
+    head' = if ok then set_int(head, c, e) else head;
+  };
+  queue = loop i {
+    initial .q: [int] = [];
+    while i < fcount;
+    q' = if impure[i] else #outOfBounds -> false then q.push(i) else q;
+  }.q;
+  loop {
+    initial q = queue;
+    initial .imp = impure;
+    while q.len > 0;
+    (rest, callee) = q.pop() else #empty -> ([], -1);
+    (imp2, q2) = relax_callers(links.head[callee] else #outOfBounds -> -1, links.next, callers, imp, rest);
+    imp' = imp2;
+    q' = q2;
+  }.imp
+}
+
+/// Precomputes in strictly `O(V + E)` time whether each function directly or transitively performs an impure
+/// operation (`#state` parameter, `#returnNode`, `#portCall`, or opaque `#indirect` apply).
+///
+/// ## Params
+/// - [m]: Module to scan.
+///
+/// ## Returns
+/// One flag per function of [m], `true` when the function is impure.
+compute_func_impure_mask(m: ZirModule) -> [bool] {
+  fcount = m.funcs.len;
+  r = loop fi {
+    initial .impure = fill_bools(fcount, false);
+    initial .ces: [int] = [];
+    initial .crs: [int] = [];
+    while fi < fcount;
+    body = func_body_at(m, fi);
+    (hit, ces2, crs2) = scan_func_impurity(m, fi, body, ces, crs);
+    impure' = if hit then set_bool(impure, fi, true) else impure;
+    ces' = ces2;
+    crs' = crs2;
+  };
+  propagate_impurity(r.impure, r.ces, r.crs)
+}
+
+/// Checks the nodes [nids] for total purity, appending their child regions to [stk].
+local scan_nodes_total_pure(m: ZirModule, self_fid: FuncId, nids: [NodeId], stk: [RegionId]) -> (
+  bool,
+  [RegionId],
+) {
+  r = loop i {
+    initial .ok = true;
+    initial .st = stk;
+    while i < nids.len && ok;
+    nid = nids[i] else #outOfBounds -> -1;
+    ok_n = node_is_total_pure(m, self_fid, nid);
+    ok' = ok_n;
+    st' = if ok_n then st.concat(
+      child_regions(m, (m.nodes[nid] else #outOfBounds -> def_empty_node()).kind),
+    ) else st;
+  };
+  (r.ok, r.st)
+}
+
+/// Returns `true` iff [root_nid] and all of its nested child regions contain only total, pure operations that
+/// cannot fail, diverge, or perform I/O.
+///
+/// Used to verify that hoisting nodes located after `recursive_call_node` into Phase 1 cannot reverse
+/// observable failure atoms or divergence.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [self_fid]: Function being analyzed; direct self calls count as total.
+/// - [root_nid]: Root node of the subtree.
+///
+/// ## Returns
+/// `true` when every node of the subtree is total and pure.
+node_subtree_is_total_pure(m: ZirModule, self_fid: FuncId, root_nid: NodeId) -> bool {
+  root_kind = (m.nodes[root_nid] else #outOfBounds -> def_empty_node()).kind;
+  node_is_total_pure(m, self_fid, root_nid)
+    && loop {
+      initial stk: [RegionId] = child_regions(m, root_kind);
+      initial .ok = true;
+      while stk.len > 0 && ok;
+      (rest, rid) = stk.pop() else #empty -> ([], -1);
+      (ok2, stk2) = scan_nodes_total_pure(m, self_fid, region_at(m, rid).nodes, rest);
+      ok' = ok2;
+      stk' = stk2;
+    }.ok
+}
+
+/// Returns `true` when the constant [cid] is not an atom literal.
+local const_is_not_atom(m: ZirModule, cid: int) -> bool = match zir_const_val(m, cid) {
+  #some(cv) -> match cv { #atom(_) -> false, _ -> true },
+  #none -> true,
+};
+
+/// Returns `true` when node [nid] is a total, pure operation by itself.
+local node_is_total_pure(m: ZirModule, self_fid: FuncId, nid: NodeId) -> bool = match (m.nodes[nid]
+  else #outOfBounds -> def_empty_node()).kind {
+  #constVal(cid) -> const_is_not_atom(m, cid),
+  #loadParam(_) -> true,
+  #lambda(_, _, _) -> true,
+  #gamma(_) -> true,
+  #elseHandle(_, _, _) -> true,
+  #apply(t) -> match t { #direct(c) -> c == self_fid, #indirect -> false },
+  #prim(op) -> prim_is_total_pure(m, nid, op),
+  #theta(_) -> false,
+  #parBool(_, _, _) -> false,
+  #parFork(_, _, _, _) -> false,
+  #dagSchedule(_, _, _) -> false,
+  #returnNode -> false,
+  #portCall(_, _) -> false,
+};
+
+/// Verifies that a single-pass Value-Hole TRMC lowered function returns directly from its single [theta_node]
+/// (no second Phase-2 reconstruction `#theta`) and emits both a layout-matching `#boxAllocZeroed` and a
+/// `#writeHoleSlot` inside [theta_body].
+///
+/// ## Params
+/// - [m]: Lowered module.
+/// - [func_body]: Body region of the lowered function.
+/// - [theta_node]: Expected single `#theta` node.
+/// - [theta_body]: Body region of [theta_node].
+/// - [expected_layout]: Constructor layout the zero-initialized cell must have.
+///
+/// ## Returns
+/// `true` when every structural condition holds.
+verify_trmc_single_pass_structure(
+  m: ZirModule,
+  func_body: RegionId,
+  theta_node: NodeId,
+  theta_body: RegionId,
+  expected_layout: ReuseLayout,
+) -> bool = if func_body < 0 || func_body >= m.regions.len { false } else {
+  freg = region_at(m, func_body);
+  ret_val = freg.results[0] else #outOfBounds -> -1;
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  ret_from_theta = ret_val >= 0
+    && ret_val < m.values.len
+    && match (m.values[ret_val] else #outOfBounds -> def_v).origin {
+      #nodeOutput(node, _) -> node == theta_node,
+      #regionParam(_, _) -> false,
+    };
+  theta_count = loop i {
+    initial .n = 0;
+    while i < freg.nodes.len;
+    nid = freg.nodes[i] else #outOfBounds -> -1;
+    kind = (m.nodes[nid] else #outOfBounds -> def_empty_node()).kind;
+    n' = match kind { #theta(_) -> n + 1, _ -> n };
+  }.n;
+  ret_from_theta
+    && theta_count == 1
+    && region_contains_box_alloc_layout(m, theta_body, expected_layout)
+    && region_contains_prim(m, theta_body, op -> match op { #writeHoleSlot -> true, _ -> false })
+    && region_contains_prim(m, theta_body, op -> match op { #isAnyAtom -> true, _ -> false })
+};
+
+/// Returns `true` when some region nested in [root] has a `#prim(op)` node with `pred(op)` true.
+local region_contains_prim(m: ZirModule, root: RegionId, pred: PrimOp -> bool) -> bool = loop {
+  initial stk: [RegionId] = [root];
+  initial .found = false;
+  while stk.len > 0 && !found;
+  (rest, rid) = stk.pop() else #empty -> ([], -1);
+  nids = region_at(m, rid).nodes;
+  r = loop i {
+    initial .hit = false;
+    initial .st: [RegionId] = rest;
+    while i < nids.len && !hit;
+    kind = (m.nodes[nids[i] else #outOfBounds -> -1] else #outOfBounds -> def_empty_node()).kind;
+    hit_n = match kind { #prim(op) -> pred(op), _ -> false };
+    hit' = hit_n;
+    st' = if hit_n { st } else { st.concat(child_regions(m, kind)) };
+  };
+  found' = r.hit;
+  stk' = r.st;
+}.found;
+
+/// Returns `true` when some region nested in [root] has a `#boxAllocZeroed` node whose allocation layout
+/// equals [expected_layout].
+local region_contains_box_alloc_layout(m: ZirModule, root: RegionId, expected_layout: ReuseLayout) -> bool {
+  want = reuse_layout_key(expected_layout);
+  loop {
+    initial stk: [RegionId] = [root];
+    initial .found = false;
+    while stk.len > 0 && !found;
+    (rest, rid) = stk.pop() else #empty -> ([], -1);
+    nids = region_at(m, rid).nodes;
+    r = loop i {
+      initial .hit = false;
+      initial .st: [RegionId] = rest;
+      while i < nids.len && !hit;
+      nid = nids[i] else #outOfBounds -> -1;
+      kind = (m.nodes[nid] else #outOfBounds -> def_empty_node()).kind;
+      is_box = match kind { #prim(op) -> match op { #boxAllocZeroed -> true, _ -> false }, _ -> false };
+      hit_n = is_box && match alloc_layout(m, nid) { #none -> false, l -> reuse_layout_key(l) == want };
+      hit' = hit_n;
+      st' = if hit_n { st } else { st.concat(child_regions(m, kind)) };
+    };
+    found' = r.hit;
+    stk' = r.st;
+  }.found
+}

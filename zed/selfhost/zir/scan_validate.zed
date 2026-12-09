@@ -1,0 +1,277 @@
+//! Validates scan digests, algebraic claims, slot dependency graphs, slot identities and strategy
+//! eligibility. Slot and graph checks run in linear time and space.
+//!
+//! Mirrors: crates/zed-zir/src/scan_validate.rs
+
+import ds.id.{set_int};
+
+import hash.digest.{digest_eq};
+
+import zir.scan.{scan_plan_compute_digest};
+
+import zir.scan_plan.{ScanCombineSlot, ScanIdentity, ScanPlan};
+
+import zir.scan_validate_types.{ScanError, ValidatedCombinerProps};
+
+import zir.scan_validate_atomic.{validate_atomic, atomic_declared_carrier};
+
+/// Validates a scan plan's algebraic claims, identity, dependency graph and strategy.
+///
+/// ## Params
+/// - [plan]: Scan descriptor.
+///
+/// ## Returns
+/// Success or the first structural or algebraic error.
+validate_scan_plan(plan: ScanPlan) -> #ok | #err(ScanError) {
+  computed = scan_plan_compute_digest(plan);
+  if !digest_eq(computed, plan.digest) { #err(#digestMismatch(plan.digest, computed)) } else {
+    inferred = match plan.combiner {
+      #single(a) -> validate_atomic(a),
+      #tupled(xs) -> validate_tupled_slots(xs),
+    };
+    match inferred {
+      #err(e) -> #err(e),
+      #ok(p) -> if plan.identity != p.expected_id {
+        #err(#invalidIdentity(p.expected_id, plan.identity))
+      } else if plan.strategy == #blellochParallel && !p.exact_assoc {
+        #err(#nonAssociativeParallelStrategy)
+      } else if plan.strategy == #canonicalTreeScan && p.has_fallback {
+        #err(#fallbackRequiresSequentialStrategy)
+      } else { validate_proof_flags(plan, p) },
+    }
+  }
+}
+
+/// Checks one slot's index, carrier and identity.
+///
+/// ## Params
+/// - [s]: Slot descriptor.
+/// - [pos]: Position in the tuple.
+///
+/// ## Returns
+/// Inferred atomic properties or the first mismatch.
+local check_slot(s: ScanCombineSlot, pos: int) -> #ok(ValidatedCombinerProps) | #err(ScanError) {
+  carrier_err = match atomic_declared_carrier(s.combiner) {
+    #some(c) -> if c != s.carrier then #some(#slotCarrierMismatch(s.slot_index, s.carrier, c)) else #none,
+    #none -> #none,
+  };
+  if s.slot_index != pos { #err(#slotIndexMismatch(pos, s.slot_index)) } else {
+    match carrier_err {
+      #some(e) -> #err(e),
+      #none -> match validate_atomic(s.combiner) {
+        #err(e) -> #err(e),
+        #ok(p) -> if s.identity != p.expected_id then #err(
+          #invalidIdentity(p.expected_id, s.identity),
+        ) else #ok(p),
+      },
+    }
+  }
+}
+
+/// Appends [elem] to `adj[slot]` while keeping each nested array uniquely owned.
+///
+/// ## Params
+/// - [adj]: Owned adjacency lists.
+/// - [slot]: Source node.
+/// - [elem]: Target node to append.
+///
+/// ## Returns
+/// The updated adjacency lists.
+local adj_push(adj: [[int]], slot: int, elem: int) -> [[int]] {
+  cur: [int] = adj[slot] else #outOfBounds -> [];
+  // Clear the slot first so `cur` has one owner and the push below runs in place.
+  cleared: [[int]] = adj.set(slot, []) else #outOfBounds -> [];
+  cleared.set(slot, cur.push(elem)) else #outOfBounds -> []
+}
+
+/// Records the dependency edges of one slot.
+///
+/// ## Params
+/// - [adj]: Adjacency lists from each dependency to its dependents.
+/// - [in_deg]: In-degree of each slot.
+/// - [s]: Slot whose dependencies are added.
+/// - [pos]: Position of [s].
+/// - [n]: Number of slots.
+///
+/// ## Returns
+/// The updated graph or the first out-of-range dependency.
+local add_slot_edges(adj: [[int]], in_deg: [int], s: ScanCombineSlot, pos: int, n: int) -> ([[int]], [int])
+  | #err(ScanError) {
+  st = loop i {
+    initial .g = adj;
+    initial .deg = in_deg;
+    initial .bad: #none | #some(ScanError) = #none;
+    while i < s.depends_on_slots.len && match bad { #none -> true, #some(_) -> false };
+    dep = s.depends_on_slots[i] else #outOfBounds -> 0;
+    ok = dep >= 0 && dep < n;
+    bad' = if ok then #none else #some(#dependencyOutOfRange(s.slot_index, dep, n));
+    // Read the in-degree before the update so the array keeps a single owner.
+    cur = deg[pos] else #outOfBounds -> 0;
+    g' = if ok then adj_push(g, dep, pos) else g;
+    deg' = if ok then set_int(deg, pos, cur + 1) else deg;
+  };
+  match st.bad { #some(e) -> #err(e), #none -> (st.g, st.deg) }
+}
+
+/// Running state of the slot walk: product laws, identities, adjacency lists and in-degrees.
+type SlotFold = (ValidatedCombinerProps, [ScanIdentity], [[int]], [int]);
+
+/// Checks one slot and records its dependency edges.
+///
+/// ## Params
+/// - [st]: State after the earlier slots.
+/// - [s]: Slot descriptor.
+/// - [pos]: Position of [s].
+/// - [n]: Number of slots.
+///
+/// ## Returns
+/// The updated state or the first error.
+local fold_slot(st: SlotFold, s: ScanCombineSlot, pos: int, n: int) -> SlotFold | #err(ScanError) {
+  (props, ids, adj, deg) = st;
+  match check_slot(s, pos) {
+    #err(e) -> #err(e),
+    #ok(p) -> match add_slot_edges(adj, deg, s, pos, n) {
+      #err(e) -> #err(e),
+      (adj2, deg2) -> (
+        props with {
+          exact_assoc = props.exact_assoc && p.exact_assoc,
+          commutative = props.commutative && p.commutative,
+          idempotent = props.idempotent && p.idempotent,
+          has_fallback = props.has_fallback || p.has_fallback,
+        },
+        ids.push(s.identity),
+        adj2,
+        deg2,
+      ),
+    },
+  }
+}
+
+/// Checks every slot and the acyclicity of the slot dependency graph.
+///
+/// ## Params
+/// - [slots]: Components in declaration order.
+///
+/// ## Returns
+/// Product laws and tuple identity, or the earliest component or dependency error.
+local validate_tupled_slots(slots: [ScanCombineSlot]) -> #ok(ValidatedCombinerProps) | #err(ScanError) {
+  n = slots.len;
+  init = ValidatedCombinerProps(
+    exact_assoc: true,
+    commutative: true,
+    idempotent: true,
+    has_fallback: false,
+    expected_id: #noIdentity,
+  );
+  empty_adj: [[int]] = loop i {
+    initial .xs: [[int]] = [];
+    while i < n;
+    xs' = xs.push([]);
+  }.xs;
+  empty_deg: [int] = loop i {
+    initial .xs: [int] = [];
+    while i < n;
+    xs' = xs.push(0);
+  }.xs;
+  folded = loop pos {
+    initial .acc: SlotFold | #err(ScanError) = (init, [], empty_adj, empty_deg);
+    while pos < n && match acc { #err(_) -> false, _ -> true };
+    acc' = match slots[pos] {
+      #outOfBounds -> acc,
+      s -> match acc { #err(e) -> #err(e), st -> fold_slot(st, s, pos, n) },
+    };
+  }.acc;
+  if n == 0 { #err(#emptyTupleCombiner) } else {
+    match folded {
+      #err(e) -> #err(e),
+      (props, ids, adj, deg) -> match verify_dag_acyclic(adj, deg) {
+        #err(e) -> #err(e),
+        #ok -> #ok(props with { expected_id = #tuple(ids) }),
+      },
+    }
+  }
+}
+
+/// Checks that the slot dependency graph is acyclic with Kahn's algorithm.
+///
+/// ## Params
+/// - [adj]: Adjacency lists from each dependency to its dependents.
+/// - [in_deg]: In-degree of each slot.
+///
+/// ## Returns
+/// Success, or `#cyclicSlotDependency` when some slot is never released.
+local verify_dag_acyclic(adj: [[int]], in_deg: [int]) -> #ok | #err(ScanError) {
+  n = in_deg.len;
+  queue0 = loop idx {
+    initial .q: [int] = [];
+    while idx < n;
+    d = in_deg[idx] else #outOfBounds -> 1;
+    q' = if d == 0 then q.push(idx) else q;
+  }.q;
+  empty_q: [int] = [];
+  visited = loop _step {
+    initial queue = queue0;
+    initial deg = in_deg;
+    initial .count = 0;
+    while queue.len > 0;
+    (rest, u) = queue.pop() else #empty -> (empty_q, 0);
+    succ: [int] = adj[u] else #outOfBounds -> empty_q;
+    (q2, d2) = loop k {
+      initial q = rest;
+      initial dd = deg;
+      while k < succ.len;
+      v = succ[k] else #outOfBounds -> 0;
+      nd = (dd[v] else #outOfBounds -> 1) - 1;
+      dd' = set_int(dd, v, nd);
+      q' = if nd == 0 then q.push(v) else q;
+      (q, dd)
+    };
+    queue' = q2;
+    deg' = d2;
+    count' = count + 1;
+  }.count;
+  if visited != n then #err(#cyclicSlotDependency) else #ok
+}
+
+/// Searches a nested tuple identity for a missing component.
+///
+/// ## Params
+/// - [root]: Identity expression.
+///
+/// ## Returns
+/// True when some leaf is `#noIdentity`.
+local identity_contains_missing(root: ScanIdentity) -> bool {
+  empty_stk: [ScanIdentity] = [];
+  loop _walk {
+    initial stack: [ScanIdentity] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, id) = stack.pop() else #empty -> (empty_stk, #noIdentity);
+    stack' = match id { #tuple(xs) -> rest.concat(xs), _ -> rest };
+    found' = match id { #noIdentity -> true, _ -> false };
+  }.found
+}
+
+/// Checks the declared proof flags against the inferred laws, in diagnostic priority order.
+///
+/// ## Params
+/// - [plan]: Plan with the declared flags.
+/// - [p]: Properties inferred from the combiner.
+///
+/// ## Returns
+/// Success or the first invalid claim.
+local validate_proof_flags(plan: ScanPlan, p: ValidatedCombinerProps) -> #ok | #err(ScanError) {
+  f = plan.laws;
+  has_id = !identity_contains_missing(plan.identity);
+  if f.associative && !p.exact_assoc {
+    #err(#invalidAlgebraicProof("cannot assert associativity for non-associative combiner"))
+  } else if f.commutative && !p.commutative {
+    #err(#invalidAlgebraicProof("cannot assert commutativity for non-commutative combiner"))
+  } else if f.idempotent && !p.idempotent {
+    #err(#invalidAlgebraicProof("cannot assert idempotence for non-idempotent combiner"))
+  } else if f.has_identity != has_id {
+    #err(#invalidAlgebraicProof("proof.has_identity disagrees with plan.identity"))
+  } else if f.strictly_increasing && !f.monotone_non_decreasing {
+    #err(#invalidAlgebraicProof("strictly_increasing requires monotone_non_decreasing"))
+  } else { #ok }
+}

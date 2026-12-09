@@ -1,0 +1,142 @@
+//! Region schedule verification for `zir.rc_verify_ops`: `verify_node_schedule` and its helpers.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_ops.rs
+//!
+//! [verify_node_schedule] checks that a region's planned node order is a topological order of exactly its
+//! nodes, counting producers reached through child-region captures as well as direct inputs.
+
+import zir.ir.{Region, ZirModule};
+
+import zir.rc_liveness.{ModuleLiveness, collect_local_producers};
+
+import zir.rc_model.{RcPlanError, RegionRcPlan};
+
+import ds.id.{set_int};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+/// Resets the schedule positions of [nodes] to unset (Rust `clear_pos`).
+///
+/// ## Params
+/// - [pos_of]: Position table; `-1` means unset (Rust `u32::MAX`).
+/// - [nodes]: Nodes to reset; out-of-range ids are skipped.
+///
+/// ## Returns
+/// The reset table.
+local clear_pos(pos_of: [int], nodes: [NodeId]) -> [int] = loop i {
+  initial acc = pos_of;
+  while i < nodes.len;
+  nid = get_int(nodes, i, -1);
+  if nid >= 0 && nid < acc.len {
+    acc' = set_int(acc, nid, -1);
+  };
+  acc
+};
+
+/// Returns whether any local producer of [nid] is not scheduled before it (the closure passed to Rust
+/// `for_each_local_producer`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region.
+/// - [nid]: Consumer node.
+/// - [liveness]: Planner liveness.
+/// - [pos_of]: Position table; `-1` means unset (Rust `u32::MAX`).
+/// - [u_pos]: Position of [nid].
+///
+/// ## Returns
+/// `#ok(true)` when a producer is late.
+///
+/// ## Fails
+/// - `#invalidZir`: The child regions of [nid] cannot be collected.
+local has_late_producer(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  liveness: ModuleLiveness,
+  pos_of: [int],
+  u_pos: int,
+) -> #ok(bool) | #err(RcPlanError) = match collect_local_producers(m, rid, nid, liveness) {
+  #err(e) -> #err(#invalidZir(e)),
+  prods -> #ok(
+    loop i {
+      initial bad = false;
+      while !bad && i < prods.len;
+      // An unset position is Rust's `u32::MAX`, which is never earlier than the consumer.
+      p = get_int(pos_of, get_int(prods, i, -1), -1);
+      bad' = p < 0 || p >= u_pos;
+      bad
+    },
+  ),
+};
+
+/// Checks that `rplan.node_order` is a topological schedule of exactly `region.nodes` (Rust
+/// `verify_node_schedule`).
+///
+/// Rust clears [pos_of] before every return. Here an error ends the whole verification, so the table is only
+/// cleared, and returned, on success.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [region]: Region.
+/// - [rplan]: Its plan.
+/// - [rid]: Its id.
+/// - [liveness]: Planner liveness.
+/// - [pos_of]: All-unset position table sized to the node count.
+///
+/// ## Returns
+/// The cleared table.
+///
+/// ## Fails
+/// - `#nodeOrderMismatch`: A scheduled node repeats or is out of range, a region node is unscheduled, the
+///   lengths differ (reported at the first scheduled node, or `0`), or a node precedes a local producer.
+/// - `#invalidZir`: Child regions cannot be collected.
+verify_node_schedule(
+  m: ZirModule,
+  region: Region,
+  rplan: RegionRcPlan,
+  rid: RegionId,
+  liveness: ModuleLiveness,
+  pos_of: [int],
+) -> #ok([int]) | #err(RcPlanError) {
+  order = rplan.node_order;
+  // Assign positions; a repeated or out-of-range node stops the pass.
+  (filled, bad_nid) = loop pos {
+    initial acc = pos_of;
+    initial bad = -1;
+    while bad < 0 && pos < order.len;
+    nid = get_int(order, pos, -1);
+    if nid < 0 || nid >= acc.len || get_int(acc, nid, -1) >= 0 {
+      bad' = if nid < 0 then 0 else nid;
+    } else {
+      acc' = set_int(acc, nid, pos);
+    };
+    (acc, bad)
+  };
+  missing = loop i {
+    initial miss = -1;
+    while miss < 0 && i < region.nodes.len;
+    nid = get_int(region.nodes, i, -1);
+    if get_int(filled, nid, -1) < 0 {
+      miss' = nid;
+    };
+    miss
+  };
+  if bad_nid >= 0 { #err(#nodeOrderMismatch(rid, bad_nid)) } else if missing >= 0 {
+    #err(#nodeOrderMismatch(rid, missing))
+  } else if order.len != region.nodes.len { #err(#nodeOrderMismatch(rid, get_int(order, 0, 0))) } else {
+    checked = loop u_pos {
+      initial .res: #ok([int]) | #err(RcPlanError) = #ok(filled);
+      while u_pos < order.len && match res { #ok(_) -> true, #err(_) -> false };
+      nid = get_int(order, u_pos, -1);
+      res' = match has_late_producer(m, rid, nid, liveness, filled, u_pos) {
+        #err(e) -> #err(e),
+        #ok(true) -> #err(#nodeOrderMismatch(rid, nid)),
+        #ok(false) -> res,
+      };
+    }.res;
+    match checked { #ok(t) -> #ok(clear_pos(t, order)), e -> e }
+  }
+}

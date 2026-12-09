@@ -1,0 +1,374 @@
+//! Node emitters used by Theta lowering: the key-only `fam` helper function, sentinel-filled local buffers,
+//! step-local assignment, generation-variable updates, and the `while`, break and continue predicates.
+//!
+//! Mirrors: crates/zed-zir/src/theta_lower_ops.rs
+
+import zir.theta_lower.{
+  ZirAppender,
+  appender_begin_function,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_set_region_results,
+  atom_fact,
+  pure_bool_fact,
+  pure_fact,
+  pure_int_fact,
+};
+
+import zir.theta_lower_body_facts.{ThetaFacts};
+
+import zir.theta.{
+  ThetaGenVarSpec,
+  ThetaLoopPlan,
+  ThetaStepLocalSpec,
+  theta_plan_has_until_guards,
+  theta_plan_has_while_guards,
+};
+
+import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import span.types.{Span};
+
+/// Emits the non-exported `__zed_theta_key_only_fam(t)` function that returns the key-only step-local values
+/// of step `t` as an `Array(Int)` (`build_key_only_fam_fn`).
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [plan]: Validated plan.
+/// - [interner]: Interner for the function and parameter names.
+/// - [span]: Source span of the plan.
+///
+/// ## Returns
+/// `(appender, interner, func_id)`.
+build_key_only_fam_fn(a: ZirAppender, plan: ThetaLoopPlan, interner: StringInterner, span: Span) -> (
+  ZirAppender,
+  StringInterner,
+  FuncId,
+) {
+  (it1, fn_name) = interner_intern(interner, "__zed_theta_key_only_fam");
+  (it2, t_name) = interner_intern(it1, "t");
+  (a1, fid, body, pvals) = appender_begin_function(
+    a,
+    fn_name,
+    [param_spec_named(t_name, pure_int_fact())],
+    false,
+    span,
+  );
+  t = pvals[0] else #outOfBounds -> 0;
+  slots = plan.key_only_split.key_only_slots;
+  st = loop i {
+    initial .app = a1;
+    initial .items: [ValueId] = [];
+    while i < slots.len;
+    (a2, v) = emit_key_only_expr(app, body, t, slots[i] else #outOfBounds -> 0, span);
+    app' = a2;
+    items' = items.push(v);
+  };
+  out_f = pure_fact(#array(#int), #linear);
+  (a3, out) = appender_emit_prim(st.app, body, #arrayMake, st.items, out_f, span);
+  (appender_set_region_results(a3, body, [out]), it2, fid)
+}
+
+/// Emits a local buffer of [count] copies of atom [sentinel], or a `Unit` constant when [count] is 0
+/// (`emit_filled_locals`).
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [reg]: Enclosing region.
+/// - [count]: Number of step locals.
+/// - [sentinel]: Fill atom.
+/// - [facts]: Shared lowering facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(appender, buffer_value)`.
+emit_filled_locals(
+  a: ZirAppender,
+  reg: RegionId,
+  count: int,
+  sentinel: SymId,
+  facts: ThetaFacts,
+  span: Span,
+) -> (ZirAppender, ValueId) {
+  if count == 0 { appender_emit_const(a, reg, #unit, facts.locals_buf, span) } else {
+    (a1, atom_v) = appender_emit_const(a, reg, #atom(sentinel), atom_fact(sentinel), span);
+    elems = loop i {
+      initial .xs: [ValueId] = [];
+      while i < count;
+      xs' = xs.push(atom_v);
+    }.xs;
+    appender_emit_prim(a1, reg, #arrayMake, elems, facts.locals_buf, span)
+  }
+}
+
+/// Emits `t * 10 + slot`, the reference value of key-only step local [slot] (`emit_key_only_expr`).
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [reg]: Enclosing region.
+/// - [t]: Step index value.
+/// - [slot]: Step-local slot.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(appender, value)`.
+emit_key_only_expr(a: ZirAppender, reg: RegionId, t: ValueId, slot: int, span: Span) -> (
+  ZirAppender,
+  ValueId,
+) {
+  (a1, ten) = appender_emit_int(a, reg, 10, span);
+  (a2, mul) = appender_emit_prim(a1, reg, #mul, [t, ten], pure_int_fact(), span);
+  (a3, off) = appender_emit_int(a2, reg, slot, span);
+  appender_emit_prim(a3, reg, #add, [mul, off], pure_int_fact(), span)
+}
+
+/// Emits the value of step local [sl] and stores it into [locals_buf] at its slot. A non-key-only local adds
+/// generation variable 0 when that variable is an `Int` (`emit_assign_step_local`).
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [reg]: Enclosing region.
+/// - [plan]: Validated plan.
+/// - [sl]: Step local to assign.
+/// - [t]: Step index value.
+/// - [gen_state]: Current generation state.
+/// - [locals_buf]: Current local buffer.
+/// - [facts]: Shared lowering facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(appender, updated_locals_buf)`.
+emit_assign_step_local(
+  a: ZirAppender,
+  reg: RegionId,
+  plan: ThetaLoopPlan,
+  sl: ThetaStepLocalSpec,
+  t: ValueId,
+  gen_state: ValueId,
+  locals_buf: ValueId,
+  facts: ThetaFacts,
+  span: Span,
+) -> (ZirAppender, ValueId) {
+  (a1, base) = emit_key_only_expr(a, reg, t, sl.slot, span);
+  first_is_int = match plan.gen_vars[0] {
+    #outOfBounds -> false,
+    g -> match g.ty { #int -> true, _ -> false },
+  };
+  (a3, val) = if !sl.key_only && first_is_int {
+    (a2, z0) = appender_emit_int(a1, reg, 0, span);
+    (a2b, g0) = appender_emit_prim(a2, reg, #arrayGet, [gen_state, z0], pure_int_fact(), span);
+    appender_emit_prim(a2b, reg, #add, [base, g0], pure_int_fact(), span)
+  } else { (a1, base) };
+  (a4, idx) = appender_emit_int(a3, reg, sl.slot, span);
+  appender_emit_prim(a4, reg, #arraySet, [locals_buf, idx, val], facts.locals_buf, span)
+}
+
+/// Emits the next generation state: each variable is read from [gen_state], updated, and the results are
+/// packed into a new array; a plan without generation variables yields `Unit` (`emit_next_gen_state`).
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [reg]: Enclosing region.
+/// - [plan]: Validated plan.
+/// - [facts]: Shared lowering facts.
+/// - [t]: Step index value.
+/// - [gen_state]: Current generation state.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(appender, next_gen_state)`.
+emit_next_gen_state(
+  a: ZirAppender,
+  reg: RegionId,
+  plan: ThetaLoopPlan,
+  facts: ThetaFacts,
+  t: ValueId,
+  gen_state: ValueId,
+  span: Span,
+) -> (ZirAppender, ValueId) {
+  if plan.gen_vars.len == 0 { appender_emit_const(a, reg, #unit, facts.gen_state, span) } else {
+    (app, updated) = loop i {
+      initial app = a;
+      initial updated: [ValueId] = [];
+      while i < plan.gen_vars.len;
+      (a3, v) = match plan.gen_vars[i] {
+        #outOfBounds -> (app, gen_state),
+        gv -> {
+          gv_fact = pure_fact(gv.ty, #constant(1));
+          (a1, idx) = appender_emit_int(app, reg, gv.slot, span);
+          (a2, old_v) = appender_emit_prim(a1, reg, #arrayGet, [gen_state, idx], gv_fact, span);
+          emit_gen_var_update(a2, reg, gv, old_v, t, gv_fact, span)
+        },
+      };
+      app' = a3;
+      updated' = updated.push(v);
+      (app, updated)
+    };
+    appender_emit_prim(app, reg, #arrayMake, updated, facts.gen_state, span)
+  }
+}
+
+/// Emits the update of one generation variable by type: `Int` adds `t + slot + 1` (kept unchanged on odd
+/// steps when it carries forward), `Bool` is negated, `Array(Int)` appends `t`, and any other type is kept
+/// (`emit_gen_var_update`).
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [reg]: Enclosing region.
+/// - [gv]: Generation variable.
+/// - [old_v]: Its current value.
+/// - [t]: Step index value.
+/// - [gv_fact]: Fact of the variable's type.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(appender, next_value)`.
+local emit_gen_var_update(
+  a: ZirAppender,
+  reg: RegionId,
+  gv: ThetaGenVarSpec,
+  old_v: ValueId,
+  t: ValueId,
+  gv_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, ValueId) {
+  match gv.ty {
+    #int -> {
+      (a1, delta_c) = appender_emit_int(a, reg, gv.slot + 1, span);
+      (a2, step_add) = appender_emit_prim(a1, reg, #add, [t, delta_c], pure_int_fact(), span);
+      (a3, next_v) = appender_emit_prim(a2, reg, #add, [old_v, step_add], pure_int_fact(), span);
+      if !gv.carry_forward { (a3, next_v) } else {
+        (a4, two) = appender_emit_int(a3, reg, 2, span);
+        (a5, rem) = appender_emit_prim(a4, reg, #mod, [t, two], pure_int_fact(), span);
+        (a6, one) = appender_emit_int(a5, reg, 1, span);
+        (a7, is_carry) = appender_emit_prim(a6, reg, #eq, [rem, one], pure_bool_fact(), span);
+        specs = [param_spec_new(pure_int_fact()), param_spec_new(pure_int_fact())];
+        (a8, br_upd, pu) = appender_create_region(a7, #gammaBranch, specs);
+        a9 = appender_set_region_results(a8, br_upd, [pu[1] else #outOfBounds -> 0]);
+        (a10, br_keep, pk) = appender_create_region(a9, #gammaBranch, specs);
+        a11 = appender_set_region_results(a10, br_keep, [pk[0] else #outOfBounds -> 0]);
+        (a12, res) = appender_emit_gamma(
+          a11,
+          reg,
+          is_carry,
+          [old_v, next_v],
+          [br_upd, br_keep],
+          [pure_int_fact()],
+          span,
+        );
+        (a12, res[0] else #outOfBounds -> 0)
+      }
+    },
+    #bool -> appender_emit_prim(a, reg, #not, [old_v], pure_bool_fact(), span),
+    #array(#int) -> appender_emit_prim(a, reg, #arrayPush, [old_v, t], gv_fact, span),
+    _ -> (a, old_v),
+  }
+}
+
+/// Emits the pre-step predicate `t < bound`, also requiring `while_limit < 0 || t < while_limit` when the
+/// plan has `while` guards (`emit_pre_while_pred`).
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [reg]: Enclosing region.
+/// - [t]: Step index value.
+/// - [bound]: Step bound value.
+/// - [while_limit]: `while` limit value (negative when absent).
+/// - [plan]: Validated plan.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(appender, bool_value)`.
+emit_pre_while_pred(
+  a: ZirAppender,
+  reg: RegionId,
+  t: ValueId,
+  bound: ValueId,
+  while_limit: ValueId,
+  plan: ThetaLoopPlan,
+  span: Span,
+) -> (ZirAppender, ValueId) {
+  (a1, in_bound) = appender_emit_prim(a, reg, #lt, [t, bound], pure_bool_fact(), span);
+  if !theta_plan_has_while_guards(plan) { (a1, in_bound) } else {
+    (a2, zero) = appender_emit_int(a1, reg, 0, span);
+    (a3, no_wl) = appender_emit_prim(a2, reg, #lt, [while_limit, zero], pure_bool_fact(), span);
+    (a4, under_wl) = appender_emit_prim(a3, reg, #lt, [t, while_limit], pure_bool_fact(), span);
+    (a5, wl_ok) = appender_emit_prim(a4, reg, #or, [no_wl, under_wl], pure_bool_fact(), span);
+    appender_emit_prim(a5, reg, #and, [in_bound, wl_ok], pure_bool_fact(), span)
+  }
+}
+
+/// Emits the break predicate `t == break_step && break_level == level` (`emit_break_pred`).
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [reg]: Enclosing region.
+/// - [t]: Step index value.
+/// - [break_step]: Requested break step value.
+/// - [break_level]: Requested break level value.
+/// - [level]: Checkpoint level.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(appender, bool_value)`.
+emit_break_pred(
+  a: ZirAppender,
+  reg: RegionId,
+  t: ValueId,
+  break_step: ValueId,
+  break_level: ValueId,
+  level: int,
+  span: Span,
+) -> (ZirAppender, ValueId) {
+  (a1, step_hit) = appender_emit_prim(a, reg, #eq, [t, break_step], pure_bool_fact(), span);
+  (a2, lvl_c) = appender_emit_int(a1, reg, level, span);
+  (a3, lvl_hit) = appender_emit_prim(a2, reg, #eq, [break_level, lvl_c], pure_bool_fact(), span);
+  appender_emit_prim(a3, reg, #and, [step_hit, lvl_hit], pure_bool_fact(), span)
+}
+
+/// Emits the continue predicate after a step: the pre-step predicate at [next_t], and, when the plan has
+/// `until` guards, not `(until_limit >= 0 && t >= until_limit)` (`emit_step_continue_pred`).
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [reg]: Enclosing region.
+/// - [plan]: Validated plan.
+/// - [t]: Step index value of the finished step.
+/// - [next_t]: Step index value of the next step.
+/// - [bound]: Step bound value.
+/// - [while_limit]: `while` limit value.
+/// - [until_limit]: `until` limit value (negative when absent).
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(appender, bool_value)`.
+emit_step_continue_pred(
+  a: ZirAppender,
+  reg: RegionId,
+  plan: ThetaLoopPlan,
+  t: ValueId,
+  next_t: ValueId,
+  bound: ValueId,
+  while_limit: ValueId,
+  until_limit: ValueId,
+  span: Span,
+) -> (ZirAppender, ValueId) {
+  (a1, next_ok) = emit_pre_while_pred(a, reg, next_t, bound, while_limit, plan, span);
+  if !theta_plan_has_until_guards(plan) { (a1, next_ok) } else {
+    (a2, zero) = appender_emit_int(a1, reg, 0, span);
+    (a3, has_ul) = appender_emit_prim(a2, reg, #ge, [until_limit, zero], pure_bool_fact(), span);
+    (a4, hit_ul) = appender_emit_prim(a3, reg, #ge, [t, until_limit], pure_bool_fact(), span);
+    (a5, until_fired) = appender_emit_prim(a4, reg, #and, [has_ul, hit_ul], pure_bool_fact(), span);
+    (a6, not_until) = appender_emit_prim(a5, reg, #not, [until_fired], pure_bool_fact(), span);
+    appender_emit_prim(a6, reg, #and, [not_until, next_ok], pure_bool_fact(), span)
+  }
+}

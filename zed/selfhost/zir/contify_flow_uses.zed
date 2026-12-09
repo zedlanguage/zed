@@ -1,0 +1,191 @@
+//! Compressed per-value use lists, parent-region flags, and per-region `LoadParam` tables for contification
+//! value flow.
+//!
+//! Mirrors: crates/zed-zir/src/contify_flow.rs (`ValUse`, `UseGraph`, `UseGraph::uses_of`,
+//! `build_value_uses`).
+
+import zir.contify_types_ops.{rid_idx, vid_idx};
+
+import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.validate_arena.{ChildRegionRef, child_region_list, get_node};
+
+import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// One use site of an SSA value.
+///
+/// ## Variants
+/// - [#nodeInput]: `(node, slot)` input slot of a node.
+/// - [#regionResult]: `(region, slot)` result slot of a region.
+type ValUse = #nodeInput(NodeId, int) | #regionResult(RegionId, int);
+
+/// Compressed sparse use lists of every SSA value plus region metadata used by the flow solver.
+///
+/// ## Fields
+/// - [offsets]: `uses[offsets[v]..offsets[v + 1]]` lists the uses of value `v`.
+/// - [uses]: Concatenated use sites.
+/// - [has_parent]: Regions that are a child region of some node.
+/// - [load_params]: Per region, `(output value, parameter index)` of each `#loadParam` node.
+struct UseGraph { offsets: [int], uses: [ValUse], has_parent: BitSet, load_params: [[(ValueId, int)]] }
+
+/// Returns the half-open range `(start, end)` of [v]'s uses inside `g.uses`.
+///
+/// Mirrors `UseGraph::uses_of`.
+///
+/// ## Params
+/// - [g]: Use graph.
+/// - [v]: Value handle.
+///
+/// ## Returns
+/// `(start, end)`, empty when [v] is out of range.
+use_graph_uses_of(g: UseGraph, v: ValueId) -> (int, int) {
+  i = vid_idx(v);
+  s = g.offsets[i] else #outOfBounds -> 0;
+  e = g.offsets[i + 1] else #outOfBounds -> s;
+  (s, e)
+}
+
+/// Synthetic fallback [Region] used strictly for total bounds-checked reads.
+local default_region() -> Region {
+  Region(kind: #function, params: [], nodes: [], results: [])
+}
+
+/// Returns bounds-checked values from an optional node-port slice, or a typed empty `[ValueId]`.
+local vals_or_empty(opt: #none | #some([ValueId])) -> [ValueId] {
+  empty_vs: [ValueId] = [];
+  match opt { #none -> empty_vs, #some(vs) -> vs }
+}
+
+/// Adds one to `counts[v]` for every value in [vs].
+local bump_counts(counts: [int], vs: [ValueId]) -> [int] {
+  loop k {
+    initial .c = counts;
+    while k < vs.len;
+    v = vid_idx(vs[k] else #outOfBounds -> -1);
+    c' = set_int(c, v, (c[v] else #outOfBounds -> 0) + 1);
+  }.c
+}
+
+/// First pass of [build_value_uses]: counts uses per value, records `#loadParam` outputs per region, and
+/// marks every child region as having a parent.
+local struct UseCounts { counts: [int], has_parent: BitSet, load_params: [[(ValueId, int)]] }
+
+/// Counts uses per value and collects parent flags and `#loadParam` tables.
+local count_value_uses(m: ZirModule) -> UseCounts {
+  def_region = default_region();
+  empty_kids: [ChildRegionRef] = [];
+  def_kid = ChildRegionRef(region: 0, expected_kind: #function);
+  res = loop rid {
+    initial .counts = fill_ints(m.values.len, 0);
+    initial .has_parent = bitset_with_capacity(m.regions.len);
+    initial .lp: [[(ValueId, int)]] = [];
+    while rid < m.regions.len;
+    region = m.regions[rid] else #outOfBounds -> def_region;
+    per_node = loop j {
+      initial .c = counts;
+      initial .hp = has_parent;
+      initial .row: [(ValueId, int)] = [];
+      while j < region.nodes.len;
+      nid = region.nodes[j] else #outOfBounds -> -1;
+      c' = bump_counts(c, vals_or_empty(zir_node_inputs(m, nid)));
+      (lp_index, kids) = match get_node(m, nid) {
+        #ok(nd) -> (match nd.kind { #loadParam(index) -> index, _ -> -1 }, child_region_list(m, nd.kind)),
+        #err(_) -> (-1, empty_kids),
+      };
+      outs = vals_or_empty(zir_node_outputs(m, nid));
+      if lp_index >= 0 && outs.len > 0 {
+        row' = row.push((outs[0] else #outOfBounds -> 0, lp_index));
+      };
+      hp' = loop c2 {
+        initial .h = hp;
+        while c2 < kids.len;
+        (h1, _) = bitset_insert(h, rid_idx((kids[c2] else #outOfBounds -> def_kid).region));
+        h' = h1;
+      }.h;
+    };
+    counts' = bump_counts(per_node.c, region.results);
+    has_parent' = per_node.hp;
+    lp' = lp.push(per_node.row);
+  };
+  UseCounts(counts: res.counts, has_parent: res.has_parent, load_params: res.lp)
+}
+
+/// Builds the compressed use lists of every value in [m] in `O(V + E)`.
+///
+/// Mirrors `contify_flow::build_value_uses`.
+///
+/// ## Params
+/// - [m]: Source module.
+///
+/// ## Returns
+/// Complete [UseGraph].
+build_value_uses(m: ZirModule) -> UseGraph {
+  v_count = m.values.len;
+  cnt = count_value_uses(m);
+  offsets = loop i {
+    initial .acc: [int] = [0];
+    initial prev = 0;
+    while i < v_count;
+    nxt = prev + (cnt.counts[i] else #outOfBounds -> 0);
+    acc' = acc.push(nxt);
+    prev' = nxt;
+  }.acc;
+  total = offsets[v_count] else #outOfBounds -> 0;
+  def_use: ValUse = #regionResult(0, 0);
+  uses0 = loop i {
+    initial .acc: [ValUse] = [];
+    while i < total;
+    acc' = acc.push(def_use);
+  }.acc;
+  cursor0 = loop i {
+    initial .acc: [int] = [];
+    while i < v_count;
+    acc' = acc.push(offsets[i] else #outOfBounds -> 0);
+  }.acc;
+  def_region = default_region();
+  empty_uses: [ValUse] = [];
+  filled = loop rid {
+    initial .us = uses0;
+    initial .cur = cursor0;
+    while rid < m.regions.len;
+    region = m.regions[rid] else #outOfBounds -> def_region;
+    by_nodes = loop j {
+      initial .u = us;
+      initial .c = cur;
+      while j < region.nodes.len;
+      nid = region.nodes[j] else #outOfBounds -> -1;
+      ins = vals_or_empty(zir_node_inputs(m, nid));
+      step = loop slot {
+        initial .u2 = u;
+        initial .c2 = c;
+        while slot < ins.len;
+        v = vid_idx(ins[slot] else #outOfBounds -> -1);
+        pos = c2[v] else #outOfBounds -> -1;
+        if pos >= 0 {
+          c2' = set_int(c2, v, pos + 1);
+          u2' = u2.set(pos, #nodeInput(nid, slot)) else #outOfBounds -> empty_uses;
+        };
+      };
+      u' = step.u2;
+      c' = step.c2;
+    };
+    by_results = loop r_slot {
+      initial .u = by_nodes.u;
+      initial .c = by_nodes.c;
+      while r_slot < region.results.len;
+      v = vid_idx(region.results[r_slot] else #outOfBounds -> -1);
+      pos = c[v] else #outOfBounds -> -1;
+      if pos >= 0 {
+        c' = set_int(c, v, pos + 1);
+        u' = u.set(pos, #regionResult(rid, r_slot)) else #outOfBounds -> empty_uses;
+      };
+    };
+    us' = by_results.u;
+    cur' = by_results.c;
+  };
+  UseGraph(offsets:, uses: filled.us, has_parent: cnt.has_parent, load_params: cnt.load_params)
+}

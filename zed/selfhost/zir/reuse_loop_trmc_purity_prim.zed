@@ -1,0 +1,217 @@
+//! Per-primitive `TotalPure` rules for the post-call hoisting guard of Value-Hole TRMC detection
+//! (`design/05-01 §2.4.3(1)`): a primitive is total and pure only for the input types on which it can neither
+//! fail nor diverge.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_trmc_purity.rs
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ValueDef, ValueOrigin, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.rc_liveness.tree_build.{def_empty_node};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+/// Returns `true` when node [nid] is a `#constVal` node holding an atom literal.
+local node_is_const_atom(m: ZirModule, nid: NodeId) -> bool = match (m.nodes[nid]
+  else #outOfBounds -> def_empty_node()).kind {
+  #constVal(cid) -> match zir_const_val(m, cid) {
+    #some(cv) -> match cv { #atom(_) -> true, _ -> false },
+    #none -> false,
+  },
+  _ -> false,
+};
+
+/// Returns `true` when value [v] is output 0 of a `#constVal` node holding an atom literal.
+local val_is_const_atom(m: ZirModule, v: ValueId) -> bool {
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  origin: ValueOrigin = (m.values[v] else #outOfBounds -> def_v).origin;
+  match origin {
+    #nodeOutput(node, index) -> index == 0 && node_is_const_atom(m, node),
+    #regionParam(_, _) -> false,
+  }
+}
+
+/// Returns the ordering tag of an orderable scalar type: `#int` 1, `#bool` 2, `#str` 3.
+local orderable_scalar_tag(ty: ZirType) -> #none | #some(int) = match ty {
+  #int -> #some(1),
+  #bool -> #some(2),
+  #str -> #some(3),
+  _ -> #none,
+};
+
+/// Returns the ordering tag of the type of [v], or `#none` when it has no fact or is not orderable.
+local value_scalar_tag(m: ZirModule, v: ValueId) -> #none | #some(int) = match zir_edge_fact(m, v) {
+  #some(f) -> orderable_scalar_tag(f.ty),
+  #none -> #none,
+};
+
+/// Returns `true` when every [step]-th value of [ins] has the same orderable scalar type as the first; an
+/// empty [ins] passes.
+local keys_uniform_orderable(m: ZirModule, ins: [ValueId], step: int) -> bool = if ins.len == 0 {
+  true
+} else {
+  match value_scalar_tag(m, ins[0] else #outOfBounds -> -1) {
+    #none -> false,
+    #some(k0) -> loop {
+      initial i = step;
+      initial .ok = true;
+      while i < ins.len && ok;
+      ok' = match value_scalar_tag(m, ins[i] else #outOfBounds -> -1) { #some(k) -> k == k0, #none -> false };
+      i' = i + step;
+    }.ok,
+  }
+};
+
+/// Returns the type of input [i] of [ins], or `#none` when it is missing or has no fact.
+local input_ty(m: ZirModule, ins: [ValueId], i: int) -> #none | #some(ZirType) = if i < ins.len {
+  match zir_edge_fact(m, ins[i] else #outOfBounds -> -1) { #some(ef) -> #some(ef.ty), #none -> #none }
+} else { #none };
+
+/// Returns `true` when [o] is present and structurally equal to [t].
+local ty_is(o: #none | #some(ZirType), t: ZirType) -> bool = match o {
+  #some(u) -> zir_type_eq(u, t),
+  #none -> false,
+};
+
+/// Returns `true` when [o] is `#some(ty)` and `ty` belongs to type class [class] (see [ty_class]).
+local ty_in(o: #none | #some(ZirType), class: int) -> bool = match o {
+  #some(t) -> ty_class(t, class),
+  #none -> false,
+};
+
+/// Tests [t] against a type class: 0 numeric (`#int`, `#f32`, `#f64`), 1 equality scalar (numeric, `#bool`,
+/// `#str`, `#unit`), 2 ordered scalar (numeric, `#str`), 3 `#bool`, 4 `#int`, 5 atom, 6 `#array`, 7 `#map`, 8
+/// `#set`.
+local ty_class(t: ZirType, class: int) -> bool = match t {
+  #int -> class == 0 || class == 1 || class == 2 || class == 4,
+  #f32 -> class == 0 || class == 1 || class == 2,
+  #f64 -> class == 0 || class == 1 || class == 2,
+  #bool -> class == 1 || class == 3,
+  #str -> class == 1 || class == 2,
+  #unit -> class == 1,
+  #atomAny -> class == 5,
+  #atomSym(_) -> class == 5,
+  #array(_) -> class == 6,
+  #map(_, _) -> class == 7,
+  #set(_) -> class == 8,
+  _ -> false,
+};
+
+/// Returns `true` when the first input type is present and in [class] and the second equals it.
+local same_ty_in(a: #none | #some(ZirType), b: #none | #some(ZirType), class: int) -> bool = match a {
+  #some(t) -> ty_class(t, class) && ty_is(b, t),
+  #none -> false,
+};
+
+/// Total-purity rule for the record, map, and set constructors.
+local make_is_total_pure(m: ZirModule, op: PrimOp, ins: [ValueId]) -> bool = match op {
+  #recordMake -> ins.len mod 2 == 0
+    && loop {
+      initial i = 0;
+      initial .ok = true;
+      while i < ins.len && ok;
+      ok' = val_is_const_atom(m, ins[i] else #outOfBounds -> -1);
+      i' = i + 2;
+    }.ok,
+  #mapMake -> ins.len mod 2 == 0 && keys_uniform_orderable(m, ins, 2),
+  #setMake -> keys_uniform_orderable(m, ins, 1),
+  _ -> false,
+};
+
+/// Total-purity rule for the scalar arithmetic, comparison, and logic operators.
+local scalar_is_total_pure(
+  op: PrimOp,
+  n: int,
+  t0: #none | #some(ZirType),
+  t1: #none | #some(ZirType),
+) -> bool = match op {
+  #add -> n == 2 && same_ty_in(t0, t1, 0),
+  #sub -> n == 2 && same_ty_in(t0, t1, 0),
+  #mul -> n == 2 && same_ty_in(t0, t1, 0),
+  #neg -> n == 1 && ty_in(t0, 0),
+  #abs -> n == 1 && ty_in(t0, 0),
+  #eq -> n == 2 && (ty_in(t0, 5) || ty_in(t1, 5) || same_ty_in(t0, t1, 1)),
+  #ne -> n == 2 && (ty_in(t0, 5) || ty_in(t1, 5) || same_ty_in(t0, t1, 1)),
+  #lt -> n == 2 && same_ty_in(t0, t1, 2),
+  #le -> n == 2 && same_ty_in(t0, t1, 2),
+  #gt -> n == 2 && same_ty_in(t0, t1, 2),
+  #ge -> n == 2 && same_ty_in(t0, t1, 2),
+  #and -> n == 2 && ty_in(t0, 3) && ty_in(t1, 3),
+  #or -> n == 2 && ty_in(t0, 3) && ty_in(t1, 3),
+  #xor -> n == 2 && ty_in(t0, 3) && ty_in(t1, 3),
+  #not -> n == 1 && ty_in(t0, 3),
+  #bitAnd -> n == 2 && ty_in(t0, 4) && ty_in(t1, 4),
+  #bitOr -> n == 2 && ty_in(t0, 4) && ty_in(t1, 4),
+  #bitXor -> n == 2 && ty_in(t0, 4) && ty_in(t1, 4),
+  #bitNot -> n == 1 && ty_in(t0, 4),
+  _ -> false,
+};
+
+/// Returns `true` when [t0] is a map type whose key type is an orderable scalar equal to [t1].
+local map_key_matches(t0: #none | #some(ZirType), t1: #none | #some(ZirType)) -> bool = match t0 {
+  #some(t) -> match t {
+    #map(k, _) -> match orderable_scalar_tag(k) { #some(_) -> ty_is(t1, k), #none -> false },
+    _ -> false,
+  },
+  #none -> false,
+};
+
+/// Total-purity rule for the tuple, array, atom, map, and set accessors.
+local access_is_total_pure(
+  op: PrimOp,
+  n: int,
+  t0: #none | #some(ZirType),
+  t1: #none | #some(ZirType),
+) -> bool = match op {
+  #tupleGet(idx) -> n == 1
+    && match t0 { #some(t) -> match t { #tuple(elems) -> idx < elems.len, _ -> false }, #none -> false },
+  #arrayLen -> n == 1 && ty_in(t0, 6),
+  #arrayPush -> n == 2 && ty_in(t0, 6),
+  #atomTag -> n == 1 && ty_in(t0, 5),
+  #mapLen -> n == 1 && ty_in(t0, 7),
+  #mapKeys -> n == 1 && ty_in(t0, 7),
+  #mapValues -> n == 1 && ty_in(t0, 7),
+  #mapContains -> n == 2 && map_key_matches(t0, t1),
+  #setLen -> n == 1 && ty_in(t0, 8),
+  _ -> false,
+};
+
+/// Returns `true` when primitive [op] at node [nid] is total and pure for its input types (Rust
+/// `prim_is_total_pure`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Node holding the primitive.
+/// - [op]: Primitive operation of [nid].
+///
+/// ## Returns
+/// `true` when [op] can neither fail nor diverge on the static input types of [nid].
+prim_is_total_pure(m: ZirModule, nid: NodeId, op: PrimOp) -> bool {
+  ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+  t0 = input_ty(m, ins, 0);
+  t1 = input_ty(m, ins, 1);
+  match op {
+    #tupleMake -> true,
+    #arrayMake -> true,
+    #atomIs(_) -> true,
+    #isAnyAtom -> true,
+    #recordMake -> make_is_total_pure(m, op, ins),
+    #mapMake -> make_is_total_pure(m, op, ins),
+    #setMake -> make_is_total_pure(m, op, ins),
+    #tupleGet(_) -> access_is_total_pure(op, ins.len, t0, t1),
+    #arrayLen -> access_is_total_pure(op, ins.len, t0, t1),
+    #arrayPush -> access_is_total_pure(op, ins.len, t0, t1),
+    #atomTag -> access_is_total_pure(op, ins.len, t0, t1),
+    #mapLen -> access_is_total_pure(op, ins.len, t0, t1),
+    #mapKeys -> access_is_total_pure(op, ins.len, t0, t1),
+    #mapValues -> access_is_total_pure(op, ins.len, t0, t1),
+    #mapContains -> access_is_total_pure(op, ins.len, t0, t1),
+    #setLen -> access_is_total_pure(op, ins.len, t0, t1),
+    _ -> scalar_is_total_pure(op, ins.len, t0, t1),
+  }
+}

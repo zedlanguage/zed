@@ -1,0 +1,433 @@
+//! Context, scratch accessors, escape analysis, child signatures, and call-record finalization for dead-peer
+//! fingerprinting of tied recursive SCCs.
+//!
+//! Mirrors lines 1-260 of `crates/zed-zir/src/hash/scc/dead.rs` in pure `SyntaxMode::DotAssign`. The Rust
+//! `FastHashMap<(usize, u64), u32>` dead-edge map becomes a `[DeadEdge]` list sorted by `(peer, sig)` with
+//! one entry per key, which holds the same multiset of entries; callers sort edges again before use.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc/dead.rs.
+
+import zir.hash.scc_types.{DeadScratch, PeerDep, grow_ints};
+
+import zir.hash_region_state.{RegionHasher};
+
+import zir.hash.util.{default_region, default_value_def};
+
+import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs};
+
+import zir.keypath.{ValueKeyPath};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.keypath_hash.{default_value_keypath, keypath_deps};
+
+import ds.id.{fill_bools};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Domain tag of the dead-walk root enclosing signature (`TAG_DEAD_ROOT`).
+///
+/// ## Returns
+/// Constant `0x70`.
+tag_dead_root() -> int {
+  112
+}
+
+/// Domain tag of a child-region enclosing signature (`TAG_DEAD_CHILD_REG`).
+///
+/// ## Returns
+/// Constant `0x71`.
+local tag_dead_child_reg() -> int {
+  113
+}
+
+/// Slot flag for consumers reached through an output keypath dependency (`SLOT_KEYPATH_BIT`).
+///
+/// ## Returns
+/// Constant `0x8000_0000`.
+slot_keypath_bit() -> int {
+  2147483648
+}
+
+/// Slot flag for consumers that are region results (`SLOT_RESULT_BIT`).
+///
+/// ## Returns
+/// Constant `0x4000_0000`.
+slot_result_bit() -> int {
+  1073741824
+}
+
+/// Slot flag for consumers that are region-parameter keypaths (`SLOT_PARAM_KP_BIT`).
+///
+/// ## Returns
+/// Constant `0x6000_0000`.
+slot_param_kp_bit() -> int {
+  1610612736
+}
+
+/// Read-only context shared across one function's dead-peer pass.
+///
+/// ## Fields
+/// - [module]: Module being hashed.
+/// - [interner]: String interner resolving `#elseHandle` arm atoms.
+/// - [hasher]: Region hasher holding peer-neutral, live-tagged digests for the function.
+/// - [comp_index]: `FuncId -> local SCC index` map of the active SCC.
+/// - [visited_nodes]: `NodeId -> stamp` live-walk table.
+/// - [live_slot]: `NodeId -> canonical live slot` table.
+/// - [self_idx]: Local SCC index of the function being scanned.
+/// - [stamp]: Live-walk stamp of the function being scanned.
+struct DeadCtx {
+  module: ZirModule,
+  interner: StringInterner,
+  hasher: RegionHasher,
+  comp_index: int ->? int,
+  visited_nodes: [int],
+  live_slot: [int],
+  self_idx: int,
+  stamp: int,
+}
+
+/// Enclosing-region metadata of one dead-walk frame.
+///
+/// ## Fields
+/// - [rid]: Region of the frame.
+/// - [esig]: Canonical enclosing signature of [rid].
+/// - [uniq]: `true` when every control ancestor of [rid] is live (executes at most once per call).
+struct FrameMeta { rid: RegionId, esig: Digest, uniq: bool }
+
+/// One pending region on the explicit dead-walk stack.
+///
+/// ## Fields
+/// - [meta]: Enclosing-region metadata.
+/// - [order]: Topologically ordered nodes of the region.
+/// - [cursor]: Index of the next node in [order] to process.
+/// - [child_idx]: Index of the next child region of the current node to visit.
+struct DeadFrame { meta: FrameMeta, order: [NodeId], cursor: int, child_idx: int }
+
+/// Structural role of a child region inside its owning node.
+///
+/// ## Variants
+/// - [#gamma]: `#gamma` branch index.
+/// - [#parBool]: `#parBool` branch index.
+/// - [#parFork]: `#parFork` branch index.
+/// - [#dagChunk]: `#dagSchedule` chunk index.
+/// - [#theta]: `#theta` body.
+/// - [#lambda]: `#lambda` body.
+/// - [#elseBody]: `#elseHandle` protected body.
+/// - [#elseDefault]: `#elseHandle` default handler.
+/// - [#elseArm]: `#elseHandle` arm handler for the named atom.
+type ChildRole = #gamma(int)
+  | #parBool(int)
+  | #parFork(int)
+  | #dagChunk(int)
+  | #theta
+  | #lambda
+  | #elseBody
+  | #elseDefault
+  | #elseArm(Utf8String);
+
+/// Consumer signature `(enclosing_sig, consumer_digest, slot)` of a value derived from a dead call.
+///
+/// ## Fields
+/// - [esig]: Enclosing signature of the consumer's region.
+/// - [cdig]: Digest of the consuming node or region.
+/// - [slot]: Input slot, possibly tagged with a `slot_*_bit` flag.
+struct ConsumerSig { esig: Digest, cdig: Digest, slot: int }
+
+/// One dead direct call to an SCC peer together with its pure dependency cone and consumers.
+///
+/// ## Fields
+/// - [peer_idx]: Local SCC index of the callee.
+/// - [def_region]: Region containing the call.
+/// - [enclosing_sig]: Enclosing signature of [def_region].
+/// - [call_sig]: Node digest of the call.
+/// - [cone_digests]: Digests of pure dead nodes depending only on this call.
+/// - [extra_consumers]: Consumers outside the cone.
+/// - [complex]: `true` when the call cannot be described by its cone alone.
+struct DeadCallRecord {
+  peer_idx: int,
+  def_region: RegionId,
+  enclosing_sig: Digest,
+  call_sig: Digest,
+  cone_digests: [Digest],
+  extra_consumers: [ConsumerSig],
+  complex: bool,
+}
+
+/// One `(peer, sig) -> count` dead-edge entry (Rust `DeadEdgeMap` entry).
+///
+/// ## Fields
+/// - [peer]: Local SCC index of the callee.
+/// - [sig]: Unsigned 64-bit call-site signature.
+/// - [count]: Number of dead calls with this key.
+struct DeadEdge { peer: int, sig: int, count: int }
+
+/// Returns the canonical live slot of [nid] when the live walk reached it.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::DeadCtx::live_slot_of`.
+///
+/// ## Params
+/// - [ctx]: Dead-pass context.
+/// - [nid]: Node to query.
+///
+/// ## Returns
+/// `#some(slot)` for live nodes, otherwise `#none`.
+live_slot_of(ctx: DeadCtx, nid: NodeId) -> #none | #some(int) {
+  seen = ctx.visited_nodes[nid] else #outOfBounds -> -1;
+  if seen == ctx.stamp { #some(ctx.live_slot[nid] else #outOfBounds -> 0) } else { #none }
+}
+
+/// Returns the local SCC index of the peer called by dead node [nid], if it is a dead peer call.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::DeadCtx::dead_peer_callee`.
+///
+/// ## Params
+/// - [ctx]: Dead-pass context.
+/// - [kind]: Kind of [nid].
+/// - [nid]: Node to classify.
+///
+/// ## Returns
+/// `#some(peer_idx)` for a non-live direct call to another SCC member, otherwise `#none`.
+dead_peer_callee(ctx: DeadCtx, kind: NodeKind, nid: NodeId) -> #none | #some(int) {
+  is_live = match live_slot_of(ctx, nid) { #none -> false, #some(_) -> true };
+  if is_live { #none } else {
+    match kind {
+      #apply(target) -> match target {
+        #direct(c) -> {
+          p = ctx.comp_index.get(c) else #notFound -> -1;
+          if p >= 0 && p != ctx.self_idx { #some(p) } else { #none }
+        },
+        #indirect -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Grows [xs] to at least [target_len] entries, padding with `#depNone`.
+///
+/// ## Params
+/// - [xs]: Existing dependency table.
+/// - [target_len]: Minimum length.
+///
+/// ## Returns
+/// Grown `[PeerDep]` table.
+local grow_peer_deps(xs: [PeerDep], target_len: int) -> [PeerDep] {
+  loop {
+    initial .out = xs;
+    while out.len < target_len;
+    out' = out.push(#depNone);
+  }.out
+}
+
+/// Sizes the module-scoped scratch tables for [module], computing escapes once.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::DeadScratch::ensure_init`.
+///
+/// ## Params
+/// - [dead]: Scratch tables.
+/// - [module]: Module being hashed.
+///
+/// ## Returns
+/// Scratch with every table covering [module].
+ensure_init(dead: DeadScratch, module: ZirModule) -> DeadScratch {
+  uo = if dead.used_outside.len < module.values.len { collect_used_outside_region(module) } else {
+    dead.used_outside
+  };
+  DeadScratch(
+    used_outside: uo,
+    local_pos: grow_ints(dead.local_pos, module.nodes.len, -1),
+    val_deps: grow_peer_deps(dead.val_deps, module.values.len),
+    touched_vals: dead.touched_vals,
+  )
+}
+
+/// Returns `true` when [vid] is used outside its defining region.
+///
+/// ## Params
+/// - [dead]: Scratch tables.
+/// - [vid]: Value to query.
+///
+/// ## Returns
+/// Escape flag, `false` when out of range.
+is_used_outside(dead: DeadScratch, vid: ValueId) -> bool {
+  dead.used_outside[vid] else #outOfBounds -> false
+}
+
+/// Returns the dead-call dependency of [vid].
+///
+/// ## Params
+/// - [dead]: Scratch tables.
+/// - [vid]: Value to query.
+///
+/// ## Returns
+/// Recorded [PeerDep], `#depNone` when out of range.
+val_dep(dead: DeadScratch, vid: ValueId) -> PeerDep {
+  dead.val_deps[vid] else #outOfBounds -> #depNone
+}
+
+/// Records the dead-call dependency of [vid], remembering first-time touches for cleanup.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::DeadScratch::set_val_dep`.
+///
+/// ## Params
+/// - [dead]: Scratch tables.
+/// - [vid]: Value to update.
+/// - [dep]: New dependency.
+///
+/// ## Returns
+/// Updated scratch, unchanged when [vid] is out of range.
+set_val_dep(dead: DeadScratch, vid: ValueId, dep: PeerDep) -> DeadScratch {
+  if vid < 0 || vid >= dead.val_deps.len { dead } else {
+    prev = dead.val_deps[vid] else #outOfBounds -> #depNone;
+    was_none = match prev { #depNone -> true, _ -> false };
+    is_none = match dep { #depNone -> true, _ -> false };
+    touched = if was_none && !is_none { dead.touched_vals.push(vid) } else { dead.touched_vals };
+    empty_deps: [PeerDep] = [];
+    DeadScratch(
+      used_outside: dead.used_outside,
+      local_pos: dead.local_pos,
+      val_deps: dead.val_deps.set(vid, dep) else #outOfBounds -> empty_deps,
+      touched_vals: touched,
+    )
+  }
+}
+
+/// Resets every touched dependency slot to `#depNone` and empties the touched list.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::DeadScratch::clear_touched`.
+///
+/// ## Params
+/// - [dead]: Scratch tables.
+///
+/// ## Returns
+/// Scratch with all dependencies cleared.
+clear_touched(dead: DeadScratch) -> DeadScratch {
+  tv = dead.touched_vals;
+  empty_deps: [PeerDep] = [];
+  vd = loop i {
+    initial .acc = dead.val_deps;
+    while i < tv.len;
+    vid = tv[i] else #outOfBounds -> -1;
+    if vid >= 0 && vid < acc.len {
+      acc' = acc.set(vid, #depNone) else #outOfBounds -> empty_deps;
+    };
+  }.acc;
+  DeadScratch(used_outside: dead.used_outside, local_pos: dead.local_pos, val_deps: vd, touched_vals: [])
+}
+
+/// Marks [vid] as escaping when it is used in [use_rid] but defined elsewhere.
+///
+/// ## Params
+/// - [module]: Module being scanned.
+/// - [use_rid]: Region of the use.
+/// - [vid]: Used value.
+/// - [out]: Escape table.
+///
+/// ## Returns
+/// Updated escape table.
+local mark_escape(module: ZirModule, use_rid: RegionId, vid: ValueId, out: [bool]) -> [bool] {
+  empty_flags: [bool] = [];
+  match module.values[vid] {
+    #outOfBounds -> out,
+    def -> if def.region != use_rid && vid < out.len {
+      out.set(vid, true) else #outOfBounds -> empty_flags
+    } else { out },
+  }
+}
+
+/// Marks every value in [vids] used from [use_rid].
+///
+/// ## Params
+/// - [module]: Module being scanned.
+/// - [use_rid]: Region of the uses.
+/// - [vids]: Used values.
+/// - [out]: Escape table.
+///
+/// ## Returns
+/// Updated escape table.
+local mark_escapes(module: ZirModule, use_rid: RegionId, vids: [ValueId], out: [bool]) -> [bool] {
+  loop i {
+    initial .acc = out;
+    while i < vids.len;
+    acc' = mark_escape(module, use_rid, vids[i] else #outOfBounds -> -1, acc);
+  }.acc
+}
+
+/// Flags every value used (as a result, node input, or keypath dependency) outside its defining region.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::collect_used_outside_region`.
+///
+/// ## Params
+/// - [module]: Module to scan.
+///
+/// ## Returns
+/// `ValueId -> escapes` table.
+collect_used_outside_region(module: ZirModule) -> [bool] {
+  no_vals: [ValueId] = [];
+  def_r: Region = default_region();
+  by_regions = loop rid {
+    initial .esc = fill_bools(module.values.len, false);
+    while rid < module.regions.len;
+    reg = module.regions[rid] else #outOfBounds -> def_r;
+    e1 = mark_escapes(module, rid, reg.results, esc);
+    esc' = loop j {
+      initial .acc = e1;
+      while j < reg.nodes.len;
+      nid = reg.nodes[j] else #outOfBounds -> -1;
+      ins = match zir_node_inputs(module, nid) { #none -> no_vals, #some(xs) -> xs };
+      acc' = mark_escapes(module, rid, ins, acc);
+    }.acc;
+  }.esc;
+  def_kp: ValueKeyPath = default_value_keypath();
+  def_v: ValueDef = default_value_def();
+  // Keypath dependencies count as uses inside the owner value's region.
+  loop k {
+    initial .acc = by_regions;
+    while k < module.keypaths.len;
+    kp = module.keypaths[k] else #outOfBounds -> def_kp;
+    if kp.value >= 0 && kp.value < module.values.len {
+      owner = module.values[kp.value] else #outOfBounds -> def_v;
+      acc' = mark_escapes(module, owner.region, keypath_deps(kp), acc);
+    };
+  }.acc
+}
+
+/// Derives the enclosing signature of a child region from its parent signature, the owner's live slot, and
+/// its structural role.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::child_enclosing_sig`.
+///
+/// ## Params
+/// - [parent]: Enclosing signature of the parent region.
+/// - [ctrl_slot]: Live slot of the owning node, `#none` when the owner is dead.
+/// - [role]: Structural role of the child.
+///
+/// ## Returns
+/// Child enclosing signature.
+child_enclosing_sig(parent: Digest, ctrl_slot: #none | #some(int), role: ChildRole) -> Digest {
+  h0 = hasher_new(#zir).write_tag(tag_dead_child_reg()).write_digest(parent);
+  h1 = match ctrl_slot {
+    #none -> h0.write_option(false, hn -> hn),
+    #some(s) -> h0.write_option(true, hh -> hh.write_u32(s)),
+  };
+  // Indexed roles are framed variants; payload-free roles are bare tags.
+  h2 = match role {
+    #gamma(i) -> h1.write_variant(0, hh -> hh.write_u32(i)),
+    #theta -> h1.write_tag(1),
+    #lambda -> h1.write_tag(2),
+    #elseBody -> h1.write_tag(3),
+    #elseDefault -> h1.write_tag(4),
+    #elseArm(atom) -> h1.write_variant(5, hh -> hh.write_str(atom)),
+    #parBool(i) -> h1.write_variant(6, hh -> hh.write_u32(i)),
+    #parFork(i) -> h1.write_variant(7, hh -> hh.write_u32(i)),
+    #dagChunk(i) -> h1.write_variant(8, hh -> hh.write_u32(i)),
+  };
+  h2.finish
+}

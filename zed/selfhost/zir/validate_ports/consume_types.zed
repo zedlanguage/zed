@@ -1,0 +1,454 @@
+//! Shared types for `mustConsume(by:, else:)` resource-token verification.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/consume.rs (`MustConsumeSpec`, `ConsumeViolationKind`,
+//! `ConsumeViolation`, `ReadCtx`) and crates/zed-zir/src/validate_ports/consume_ctrl.rs
+//! (`ConsumeRegionSummary`, `Site`, `mark_once`, `union_val_sets`, `mark_all_once`).
+//!
+//! Rust threads `&mut` hash sets and a `&mut Vec` of violations; this port threads the same values by
+//! ownership and returns the updated copies.
+
+import intern.interner.{SymId, sym_id};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir.{ZirModule};
+
+/// Sentinel `u32::MAX` symbol recorded as the callee of an indirect closure call.
+CONSUME_INDIRECT_CALLEE = sym_id(4294967295);
+
+/// Static contract for one linear `with mustConsume(by:, else:)` resource tag, mirroring `MustConsumeSpec`.
+///
+/// ## Fields
+/// - [resource_tag]: Resource tag carried in `#state` edge facts.
+/// - [consumers]: Authorized normal consumer symbols (`by: [f1, ..., fk]`).
+/// - [else_msg]: Author's remediation message from `else: "..."`.
+/// - [on_abort]: Optional abnormal stop-release handler (`with onAbort(fn)`).
+struct MustConsumeSpec {
+  resource_tag: SymId,
+  consumers: [SymId],
+  else_msg: Utf8String,
+  on_abort: #none | #some(SymId),
+}
+
+/// Callee details of an unauthorized-consumer violation.
+///
+/// ## Fields
+/// - [called]: Called function symbol, or `CONSUME_INDIRECT_CALLEE` for an indirect call.
+/// - [is_on_abort]: `true` when [called] is the type's abnormal-only `onAbort` handler.
+struct UnauthorizedInfo { called: SymId, is_on_abort: bool }
+
+/// Category of a `mustConsume` violation, mirroring `ConsumeViolationKind` (declaration order is the sort
+/// order).
+///
+/// ## Variants
+/// - [#emptyConsumerSet]: The spec declared zero authorized consumers.
+/// - [#unconsumedAtExit]: A token was dropped at an exit without an authorized consumer.
+/// - [#doubleConsumed]: A token was consumed more than once on one path.
+/// - [#unauthorizedConsumer]: A token was passed to a function outside its consumer set.
+/// - [#capturedByLambda]: A token was captured by a lambda.
+/// - [#leakedInLoop]: An outer token was consumed or returned inside a loop body.
+/// - [#branchConsumptionMismatch]: Branches or arms disagreed on consuming a token.
+/// - [#packedIntoPrimitive]: A token was passed to a primitive or port-call operand.
+type ConsumeViolationKind = #emptyConsumerSet
+  | #unconsumedAtExit
+  | #doubleConsumed
+  | #unauthorizedConsumer(UnauthorizedInfo)
+  | #capturedByLambda
+  | #leakedInLoop
+  | #branchConsumptionMismatch
+  | #packedIntoPrimitive;
+
+/// Structured `E_UNCONSUMED_RESOURCE` violation, mirroring `ConsumeViolation`.
+///
+/// ## Fields
+/// - [kind]: Violation category.
+/// - [resource_tag]: Offending resource tag.
+/// - [region]: Enclosing region.
+/// - [node]: Offending node (or the first node of [region] for exit drops).
+/// - [value]: Offending value handle.
+/// - [else_msg]: Author's `else:` message from the matching spec.
+/// - [consumers]: Authorized consumer symbols of the matching spec.
+/// - [has_on_abort]: `true` iff the matching spec declared `with onAbort(fn)`.
+struct ConsumeViolation {
+  kind: ConsumeViolationKind,
+  resource_tag: SymId,
+  region: RegionId,
+  node: NodeId,
+  value: ValueId,
+  else_msg: Utf8String,
+  consumers: [SymId],
+  has_on_abort: bool,
+}
+
+/// Sparse value or index set (`key -> true`), mirroring Rust `FastHashSet<ValueId>` and `FastHashSet<usize>`.
+type ValSet = Map(int, bool);
+
+/// Read-only context shared by every consume check, mirroring `ReadCtx`.
+///
+/// ## Fields
+/// - [m]: Target `ZirModule`.
+/// - [specs]: Declared specs.
+/// - [consumer_sets]: Authorized consumer symbol set per spec.
+/// - [val_spec]: Spec index per value (`-1` = untagged).
+/// - [func_by_body]: Function index keyed by body region.
+struct ReadCtx {
+  m: ZirModule,
+  specs: [MustConsumeSpec],
+  consumer_sets: [ValSet],
+  val_spec: [int],
+  func_by_body: Map(int, int),
+}
+
+/// Per-region consume summary, mirroring `ConsumeRegionSummary`.
+///
+/// ## Fields
+/// - [consumed_outer]: Outer values consumed inside the region.
+/// - [consumed_params]: Parameter indices consumed inside the region.
+/// - [returned_outer]: Outer values returned by the region.
+/// - [returned_params]: Parameter indices returned by the region.
+/// - [ret_slot_specs]: Spec index per result slot (`-1` = untagged).
+struct ConsumeRegionSummary {
+  consumed_outer: ValSet,
+  consumed_params: ValSet,
+  returned_outer: ValSet,
+  returned_params: ValSet,
+  ret_slot_specs: [int],
+}
+
+/// Node location of a check, mirroring `Site`.
+///
+/// ## Fields
+/// - [rid]: Enclosing region.
+/// - [nid]: Checked node.
+struct Site { rid: RegionId, nid: NodeId }
+
+/// Mutable state threaded through every check: region summaries and recorded violations.
+///
+/// ## Fields
+/// - [sums]: Summaries of already-checked regions keyed by region id.
+/// - [viols]: Violations recorded so far.
+struct ConsumeState { sums: Map(int, ConsumeRegionSummary), viols: [ConsumeViolation] }
+
+/// Returns an empty [ConsumeRegionSummary], mirroring `ConsumeRegionSummary::default`.
+///
+/// ## Returns
+/// Summary with empty sets and no slots.
+empty_consume_summary() -> ConsumeRegionSummary = ConsumeRegionSummary(
+  consumed_outer: Map(),
+  consumed_params: Map(),
+  returned_outer: Map(),
+  returned_params: Map(),
+  ret_slot_specs: [],
+);
+
+/// Returns the summary of [rid], or an empty one when [rid] has not been checked.
+///
+/// ## Params
+/// - [st]: Current [ConsumeState].
+/// - [rid]: Region handle.
+///
+/// ## Returns
+/// The stored or empty summary.
+consume_sum_of(st: ConsumeState, rid: RegionId) -> ConsumeRegionSummary = st.sums.get(rid)
+  else #notFound -> empty_consume_summary();
+
+/// Returns the spec index of [vid], mirroring `ReadCtx::spec_of`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx].
+/// - [vid]: Value handle.
+///
+/// ## Returns
+/// Spec index, or `-1` when [vid] is untagged or out of range.
+read_ctx_spec_of(c: ReadCtx, vid: ValueId) -> int = get_int(c.val_spec, vid, -1);
+
+/// Returns the spec at [spec_idx], or an empty spec when out of range.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx].
+/// - [spec_idx]: Spec index.
+///
+/// ## Returns
+/// The [MustConsumeSpec].
+read_ctx_spec(c: ReadCtx, spec_idx: int) -> MustConsumeSpec = c.specs[spec_idx]
+  else #outOfBounds -> MustConsumeSpec(resource_tag: sym_id(0), consumers: [], else_msg: "", on_abort: #none);
+
+/// Tests whether [name] is an authorized consumer of spec [spec_idx], mirroring
+/// `ReadCtx::is_authorized_consumer`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx].
+/// - [spec_idx]: Spec index.
+/// - [name]: Callee symbol.
+///
+/// ## Returns
+/// `true` iff [name] is in the spec's `by:` list.
+read_ctx_is_authorized_consumer(c: ReadCtx, spec_idx: int, name: SymId) -> bool {
+  set: ValSet = c.consumer_sets[spec_idx] else #outOfBounds -> Map();
+  set.contains(name.raw)
+}
+
+/// Tests whether [name] is the `onAbort` handler of spec [spec_idx].
+///
+/// ## Params
+/// - [c]: Active [ReadCtx].
+/// - [spec_idx]: Spec index.
+/// - [name]: Callee symbol.
+///
+/// ## Returns
+/// `true` iff the spec declares `onAbort(name)`.
+read_ctx_is_on_abort(c: ReadCtx, spec_idx: int, name: SymId) -> bool = match read_ctx_spec(
+  c,
+  spec_idx,
+).on_abort {
+  #some(h) -> h.raw == name.raw,
+  #none -> false,
+};
+
+/// Appends one violation for spec [spec_idx] at [site], mirroring `ReadCtx::record`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx].
+/// - [viols]: Violations recorded so far.
+/// - [spec_idx]: Spec index of the offending token.
+/// - [kind]: Violation category.
+/// - [site]: Region and node of the violation.
+/// - [value]: Offending value.
+///
+/// ## Returns
+/// [viols] with the new violation appended.
+read_ctx_record(
+  c: ReadCtx,
+  viols: [ConsumeViolation],
+  spec_idx: int,
+  kind: ConsumeViolationKind,
+  site: Site,
+  value: ValueId,
+) -> [ConsumeViolation] {
+  spec = read_ctx_spec(c, spec_idx);
+  // The violation carries a copy of the spec's message and consumer list for repair synthesis.
+  has_on_abort = match spec.on_abort { #some(_) -> true, #none -> false };
+  viols.push(
+    ConsumeViolation(
+      kind:,
+      resource_tag: spec.resource_tag,
+      region: site.rid,
+      node: site.nid,
+      value:,
+      else_msg: spec.else_msg,
+      consumers: spec.consumers,
+      has_on_abort:,
+    ),
+  )
+}
+
+/// Records [kind] for [v] when [v] carries a spec; untagged values record nothing.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx].
+/// - [viols]: Violations recorded so far.
+/// - [kind]: Violation category.
+/// - [site]: Region and node of the violation.
+/// - [v]: Candidate value.
+///
+/// ## Returns
+/// The updated violation list.
+record_if_tagged(
+  c: ReadCtx,
+  viols: [ConsumeViolation],
+  kind: ConsumeViolationKind,
+  site: Site,
+  v: ValueId,
+) -> [ConsumeViolation] {
+  s = read_ctx_spec_of(c, v);
+  if s >= 0 then read_ctx_record(c, viols, s, kind, site, v) else viols
+}
+
+/// Inserts [tok] into [set], recording `#doubleConsumed` when it was already present, mirroring `mark_once`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx].
+/// - [site]: Region and node of the check.
+/// - [tok]: Value to insert.
+/// - [set]: Target set.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// Pair `(next_set, next_viols)`.
+mark_once(c: ReadCtx, site: Site, tok: ValueId, set: ValSet, viols: [ConsumeViolation]) -> (
+  ValSet,
+  [ConsumeViolation],
+) = if set.contains(tok) { (set, record_if_tagged(c, viols, #doubleConsumed, site, tok)) } else {
+  (set.set(tok, true), viols)
+};
+
+/// Unions [src] into [dst] by inserting the smaller set into the larger, mirroring `union_val_sets`.
+///
+/// ## Params
+/// - [dst]: Left set.
+/// - [src]: Right set.
+///
+/// ## Returns
+/// Union of both sets.
+union_val_sets(dst: ValSet, src: ValSet) -> ValSet {
+  if dst.len() == 0 { src } else {
+    (big, small) = if src.len() > dst.len() then (src, dst) else (dst, src);
+    ks = small.keys();
+    loop i {
+      initial out = big;
+      while i < ks.len;
+      out' = out.set(get_int(ks, i, 0), true);
+      out
+    }
+  }
+}
+
+/// Marks every member of [toks] once in [set], recording `#doubleConsumed` for members already in [set],
+/// mirroring `mark_all_once`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx].
+/// - [site]: Region and node of the check.
+/// - [toks]: Values to insert.
+/// - [set]: Target set.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// Pair `(union_set, next_viols)`.
+mark_all_once(c: ReadCtx, site: Site, toks: ValSet, set: ValSet, viols: [ConsumeViolation]) -> (
+  ValSet,
+  [ConsumeViolation],
+) {
+  if set.len() == 0 { (toks, viols) } else {
+    // Insert the smaller set into the larger; a shared member is a double consumption either way.
+    (big, small) = if toks.len() > set.len() then (toks, set) else (set, toks);
+    ks = small.keys();
+    loop i {
+      initial out = big;
+      initial vs = viols;
+      while i < ks.len;
+      (out', vs') = mark_once(c, site, get_int(ks, i, 0), out, vs);
+      (out, vs)
+    }
+  }
+}
+
+/// Returns the rank of [kind] in `ConsumeViolationKind` declaration order.
+///
+/// ## Params
+/// - [kind]: Violation category.
+///
+/// ## Returns
+/// Rank `0..=7`.
+local kind_rank(kind: ConsumeViolationKind) -> int = match kind {
+  #emptyConsumerSet -> 0,
+  #unconsumedAtExit -> 1,
+  #doubleConsumed -> 2,
+  #unauthorizedConsumer(_) -> 3,
+  #capturedByLambda -> 4,
+  #leakedInLoop -> 5,
+  #branchConsumptionMismatch -> 6,
+  #packedIntoPrimitive -> 7,
+};
+
+/// Compares two violation kinds in the derived Rust `Ord` order (variant, then `called`, then `is_on_abort`).
+///
+/// ## Params
+/// - [a]: Left kind.
+/// - [b]: Right kind.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local kind_cmp(a: ConsumeViolationKind, b: ConsumeViolationKind) -> int {
+  ra = kind_rank(a);
+  rb = kind_rank(b);
+  if ra != rb { if ra < rb then -1 else 1 } else {
+    match (a, b) {
+      (#unauthorizedConsumer(x), #unauthorizedConsumer(y)) -> if x.called.raw != y.called.raw {
+        if x.called.raw < y.called.raw then -1 else 1
+      } else if x.is_on_abort == y.is_on_abort { 0 } else if y.is_on_abort { -1 } else { 1 },
+      _ -> 0,
+    }
+  }
+}
+
+/// Tests `(a.region, a.node, a.value, a.kind) <= (b.region, b.node, b.value, b.kind)`.
+///
+/// ## Params
+/// - [a]: Left violation.
+/// - [b]: Right violation.
+///
+/// ## Returns
+/// `true` iff [a] sorts no later than [b].
+local viol_le(a: ConsumeViolation, b: ConsumeViolation) -> bool = if a.region != b.region {
+  a.region < b.region
+} else if a.node != b.node { a.node < b.node } else if a.value != b.value { a.value < b.value } else {
+  kind_cmp(a.kind, b.kind) <= 0
+};
+
+/// Stable merge of two sorted runs.
+///
+/// ## Params
+/// - [a]: Left sorted run (wins ties).
+/// - [b]: Right sorted run.
+///
+/// ## Returns
+/// Sorted concatenation.
+local merge_runs(a: [ConsumeViolation], b: [ConsumeViolation]) -> [ConsumeViolation] {
+  (out, i, j) = loop k {
+    initial acc: [ConsumeViolation] = [];
+    initial i = 0;
+    initial j = 0;
+    while i < a.len && j < b.len;
+    x = a[i] else #outOfBounds -> unreachable_viol();
+    y = b[j] else #outOfBounds -> unreachable_viol();
+    // Taking from the left run on ties keeps the sort stable.
+    (acc', i', j') = if viol_le(x, y) then (acc.push(x), i + 1, j) else (acc.push(y), i, j + 1);
+    (acc, i, j)
+  };
+  out.concat(a.slice(i, a.len)).concat(b.slice(j, b.len))
+}
+
+/// Fallback violation for the out-of-bounds reads that cannot occur during merging.
+///
+/// ## Returns
+/// A violation with all-`-1` handles.
+local unreachable_viol() -> ConsumeViolation = ConsumeViolation(
+  kind: #emptyConsumerSet,
+  resource_tag: sym_id(0),
+  region: -1,
+  node: -1,
+  value: -1,
+  else_msg: "",
+  consumers: [],
+  has_on_abort: false,
+);
+
+/// Stable sort by `(region, node, value, kind)`, mirroring `violations.sort_by_key(...)` (bottom-up merge
+/// sort, $O(n \log n)$).
+///
+/// ## Params
+/// - [xs]: Violations in recording order.
+///
+/// ## Returns
+/// Sorted violations; equal keys keep recording order.
+sort_consume_violations(xs: [ConsumeViolation]) -> [ConsumeViolation] = loop pass {
+  initial cur = xs;
+  initial width = 1;
+  while width < cur.len;
+  // Merge adjacent runs of length `width` left to right.
+  cur' = loop r {
+    initial acc: [ConsumeViolation] = [];
+    initial lo = 0;
+    while lo < cur.len;
+    mid = min(lo + width, cur.len);
+    hi = min(lo + 2 * width, cur.len);
+    acc' = acc.concat(merge_runs(cur.slice(lo, mid), cur.slice(mid, hi)));
+    lo' = hi;
+    acc
+  };
+  width' = width * 2;
+  cur
+};

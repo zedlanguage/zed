@@ -1,0 +1,416 @@
+//! Euler-tour lexical dominance and scoping check of module validation.
+//!
+//! Mirrors: crates/zed-zir/src/validate_scope.rs (`TourFrame`, `TourState`, `check_dominance_and_scoping`,
+//! `verify_all_uses`, `verify_keypath_uses`, `collect_child_regions_rev`).
+//!
+//! An iterative tour over the region and node hierarchy stamps entry and exit times on every region and node
+//! and a definition time on every value, so each use is checked in `O(1)`.
+
+import zir.error.{ZirError};
+
+import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.keypath.{ValueKeyPath};
+
+import zir.keypath_hash.{default_value_keypath};
+
+import zir.validate_arena.{ChildRegionRef, child_region_list, get_node, get_region, get_value};
+
+import zir.validate_scope_deps.{collect_keypath_deps};
+
+import ds.dom.{Dominators, dom_dominates};
+
+import ds.id.{fill_ints, node_id, set_int};
+
+import span.types.{u32_max};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Active frame of the tour stack, mirroring `TourFrame`.
+///
+/// ## Fields
+/// - [rid]: Region being toured.
+/// - [cursor]: Next index into the region's node order.
+/// - [active_node]: Node whose child regions are being toured, if any.
+/// - [pending_children]: Child regions of [active_node] still to enter, the next one last.
+local struct TourFrame {
+  rid: RegionId,
+  cursor: int,
+  active_node: #none | #some(NodeId),
+  pending_children: [RegionId],
+}
+
+/// Tour timestamps of every region, node, and value, mirroring `TourState`.
+///
+/// ## Fields
+/// - [region_start]: Entry time per region.
+/// - [region_end]: Exit time per region.
+/// - [node_start]: Start time per node.
+/// - [node_end]: End time per node.
+/// - [live_from]: Definition time per value (`u32::MAX` when never defined).
+/// - [timer]: Tour clock, saturating at `u32::MAX`.
+local struct TourState {
+  region_start: [int],
+  region_end: [int],
+  node_start: [int],
+  node_end: [int],
+  live_from: [int],
+  timer: int,
+}
+
+/// Returns the zeroed tour state of [m], mirroring `TourState::new`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// A [TourState] with all times `0` and every `live_from` at `u32::MAX`.
+local tour_state_new(m: ZirModule) -> TourState = TourState(
+  region_start: fill_ints(m.regions.len, 0),
+  region_end: fill_ints(m.regions.len, 0),
+  node_start: fill_ints(m.nodes.len, 0),
+  node_end: fill_ints(m.nodes.len, 0),
+  live_from: fill_ints(m.values.len, u32_max()),
+  timer: 0,
+);
+
+/// Advances the tour clock by one, saturating at `u32::MAX` like Rust `u32::saturating_add`.
+///
+/// ## Params
+/// - [t]: Current time.
+///
+/// ## Returns
+/// The next time.
+local tour_tick(t: int) -> int = if t < u32_max() then t + 1 else t;
+
+/// Enters region [rid]: stamps its entry time and the definition time of its parameters, then pushes its
+/// frame, mirroring `TourState::enter`.
+///
+/// ## Params
+/// - [st]: Tour state.
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region to enter.
+/// - [stack]: Tour stack.
+///
+/// ## Returns
+/// `(state, stack)` after the entry.
+local tour_state_enter(st: TourState, m: ZirModule, rid: RegionId, stack: [TourFrame]) -> (
+  TourState,
+  [TourFrame],
+) {
+  t = tour_tick(st.timer);
+  params: [ValueId] = match get_region(m, rid) { #ok(reg) -> reg.params, #err(_) -> [] };
+  lf = loop i {
+    initial .a = st.live_from;
+    while i < params.len;
+    a' = set_int(a, get_int(params, i, -1), t);
+  }.a;
+  frame = TourFrame(rid:, cursor: 0, active_node: #none, pending_children: []);
+  (st with { region_start = set_int(st.region_start, rid, t), live_from = lf, timer = t }, stack.push(frame))
+}
+
+/// Appends the child regions of a node of kind [kind] to [out] in reverse order, so that popping [out] enters
+/// them in their natural order, mirroring `collect_child_regions_rev`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [kind]: Node kind.
+/// - [out]: List to extend.
+///
+/// ## Returns
+/// [out] followed by the child regions, last child first.
+collect_child_regions_rev(m: ZirModule, kind: NodeKind, out: [RegionId]) -> [RegionId] {
+  kids = child_region_list(m, kind);
+  def_c: ChildRegionRef = ChildRegionRef(region: -1, expected_kind: #function);
+  loop i {
+    initial .acc = out;
+    while i < kids.len;
+    ch = kids[kids.len - 1 - i] else #outOfBounds -> def_c;
+    acc' = acc.push(ch.region);
+  }.acc
+}
+
+/// Tours every function body, then checks every use against the recorded times, mirroring
+/// `check_dominance_and_scoping`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [dom]: Region dominator tree from `build_region_dominators`.
+/// - [root_regions]: Function body regions in function order.
+/// - [region_orders]: Topological node order of every region from `check_intra_region_acyclicity`.
+///
+/// ## Returns
+/// `#ok` when every use is in scope.
+///
+/// ## Fails
+/// `#valueOutOfBounds` or `#scopeViolation` at the first offending use.
+check_dominance_and_scoping(
+  m: ZirModule,
+  dom: Dominators,
+  root_regions: [RegionId],
+  region_orders: [[NodeId]],
+) -> #ok | #err(ZirError) {
+  st = loop i {
+    initial .st = tour_state_new(m);
+    while i < root_regions.len;
+    st' = tour_from_root(m, get_int(root_regions, i, -1), region_orders, st);
+  }.st;
+  verify_all_uses(m, dom, st)
+}
+
+/// Tours the region tree rooted at [root] until its frame is popped.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [root]: Function body region.
+/// - [region_orders]: Topological node order of every region.
+/// - [st0]: Tour state.
+///
+/// ## Returns
+/// The tour state after leaving [root].
+local tour_from_root(m: ZirModule, root: RegionId, region_orders: [[NodeId]], st0: TourState) -> TourState {
+  empty_frames: [TourFrame] = [];
+  def_fr = TourFrame(rid: -1, cursor: 0, active_node: #none, pending_children: []);
+  (st1, stk1) = tour_state_enter(st0, m, root, empty_frames);
+  loop {
+    initial .st = st1;
+    initial stk = stk1;
+    while stk.len > 0;
+    (rest, fr) = stk.pop() else #empty -> (empty_frames, def_fr);
+    (st2, stk2) = tour_step(m, region_orders, st, rest, fr);
+    st' = st2;
+    stk' = stk2;
+  }.st
+}
+
+/// Performs one step on the top frame [fr] (already popped from [rest]): enters its next pending child
+/// region, or else closes its active node and starts the next node, or closes the region.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [region_orders]: Topological node order of every region.
+/// - [st]: Tour state.
+/// - [rest]: Tour stack below [fr].
+/// - [fr]: Top frame.
+///
+/// ## Returns
+/// `(state, stack)` after the step.
+local tour_step(m: ZirModule, region_orders: [[NodeId]], st: TourState, rest: [TourFrame], fr: TourFrame) -> (
+  TourState,
+  [TourFrame],
+) {
+  empty_r: [RegionId] = [];
+  // Take the child list out of the frame so popping it updates it in place.
+  kids = fr.pending_children;
+  fr0 = fr with { pending_children = empty_r };
+  if kids.len > 0 {
+    (kids_rest, child) = kids.pop() else #empty -> (empty_r, -1);
+    tour_state_enter(st, m, child, rest.push(fr0 with { pending_children = kids_rest }))
+  } else {
+    st_a = match fr0.active_node { #some(done) -> tour_finish_node(m, st, done), #none -> st };
+    order: [NodeId] = region_orders[fr0.rid] else #outOfBounds -> [];
+    t = tour_tick(st_a.timer);
+    if fr0.cursor < order.len {
+      nid = get_int(order, fr0.cursor, -1);
+      next_kids = match get_node(m, nid) {
+        #ok(nd) -> collect_child_regions_rev(m, nd.kind, empty_r),
+        #err(_) -> empty_r,
+      };
+      fr1 = fr0 with { cursor = fr0.cursor + 1, active_node = #some(nid), pending_children = next_kids };
+      (st_a with { node_start = set_int(st_a.node_start, nid, t), timer = t }, rest.push(fr1))
+    } else { (st_a with { region_end = set_int(st_a.region_end, fr0.rid, t), timer = t }, rest) }
+  }
+}
+
+/// Closes node [nid]: stamps its end time and the definition time of its outputs.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [st]: Tour state.
+/// - [nid]: Node whose child regions have all been toured.
+///
+/// ## Returns
+/// The updated tour state.
+local tour_finish_node(m: ZirModule, st: TourState, nid: NodeId) -> TourState {
+  t = tour_tick(st.timer);
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+  lf = loop i {
+    initial .a = st.live_from;
+    while i < outs.len;
+    a' = set_int(a, get_int(outs, i, -1), t);
+  }.a;
+  st with { node_end = set_int(st.node_end, nid, t), live_from = lf, timer = t }
+}
+
+/// Checks every node input and region result of every region, then every keypath dependency, mirroring
+/// `verify_all_uses`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [dom]: Region dominator tree.
+/// - [st]: Completed tour state.
+///
+/// ## Returns
+/// `#ok` when every use is in scope.
+local verify_all_uses(m: ZirModule, dom: Dominators, st: TourState) -> #ok | #err(ZirError) {
+  def_r: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  first = loop rid {
+    initial .err: #none | #some(ZirError) = #none;
+    while rid < m.regions.len && is_none(err);
+    reg = m.regions[rid] else #outOfBounds -> def_r;
+    err' = match verify_node_inputs(m, st, rid, reg) {
+      #some(e) -> #some(e),
+      #none -> verify_region_results(m, dom, st, rid, reg),
+    };
+  }.err;
+  match first { #some(e) -> #err(e), #none -> verify_keypath_uses(m, dom, st) }
+}
+
+/// Checks that each input of each node of region [rid] is defined before the node starts and stays live until
+/// the node ends.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [st]: Completed tour state.
+/// - [rid]: Region handle.
+/// - [reg]: Region [rid].
+///
+/// ## Returns
+/// The first error, or `#none`.
+local verify_node_inputs(m: ZirModule, st: TourState, rid: RegionId, reg: Region) -> #none | #some(ZirError) {
+  empty_v: [ValueId] = [];
+  loop ni {
+    initial .err: #none | #some(ZirError) = #none;
+    while ni < reg.nodes.len && is_none(err);
+    nid = get_int(reg.nodes, ni, -1);
+    n_s = get_int(st.node_start, nid, 0);
+    n_e = get_int(st.node_end, nid, 0);
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    err' = loop ii {
+      initial .e: #none | #some(ZirError) = #none;
+      while ii < ins.len && is_none(e);
+      inp = get_int(ins, ii, -1);
+      e' = match get_value(m, inp) {
+        #err(ve) -> #some(ve),
+        #ok(def) -> {
+          ok = get_int(st.live_from, inp, u32_max()) <= n_s && n_e <= get_int(st.region_end, def.region, 0);
+          if ok { #none } else { #some(#scopeViolation(inp, def.region, rid, #some(nid))) }
+        },
+      };
+    }.e;
+  }.err
+}
+
+/// Checks that each result of region [rid] is defined in a dominating region, before the region ends, and
+/// stays live until it ends.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [dom]: Region dominator tree.
+/// - [st]: Completed tour state.
+/// - [rid]: Region handle.
+/// - [reg]: Region [rid].
+///
+/// ## Returns
+/// The first error, or `#none`.
+local verify_region_results(m: ZirModule, dom: Dominators, st: TourState, rid: RegionId, reg: Region) -> #none
+  | #some(ZirError) {
+  r_e = get_int(st.region_end, rid, 0);
+  loop ri {
+    initial .err: #none | #some(ZirError) = #none;
+    while ri < reg.results.len && is_none(err);
+    res = get_int(reg.results, ri, -1);
+    err' = match get_value(m, res) {
+      #err(ve) -> #some(ve),
+      #ok(def) -> {
+        ok = dom_dominates(dom, node_id(def.region), node_id(rid))
+          && get_int(st.live_from, res, u32_max()) <= r_e
+          && r_e <= get_int(st.region_end, def.region, 0);
+        if ok { #none } else { #some(#scopeViolation(res, def.region, rid, #none)) }
+      },
+    };
+  }.err
+}
+
+/// Checks the source and dynamic-step dependencies of every keypath entry against its owner value, mirroring
+/// `verify_keypath_uses`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [dom]: Region dominator tree.
+/// - [st]: Completed tour state.
+///
+/// ## Returns
+/// `#ok` when every dependency is in scope.
+local verify_keypath_uses(m: ZirModule, dom: Dominators, st: TourState) -> #ok | #err(ZirError) {
+  def_kp: ValueKeyPath = default_value_keypath();
+  first = loop i {
+    initial .err: #none | #some(ZirError) = #none;
+    while i < m.keypaths.len && is_none(err);
+    kp = m.keypaths[i] else #outOfBounds -> def_kp;
+    err' = match get_value(m, kp.value) {
+      #err(ve) -> #some(ve),
+      #ok(owner) -> {
+        deps = collect_keypath_deps(kp);
+        loop di {
+          initial .e: #none | #some(ZirError) = #none;
+          while di < deps.len && is_none(e);
+          e' = check_keypath_dep(m, dom, st, owner, get_int(deps, di, -1));
+        }.e
+      },
+    };
+  }.err;
+  match first { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Checks one keypath dependency [dep] of a value defined by [owner] (the `check_dep` closure of
+/// `verify_keypath_uses`). A node-output owner needs [dep] live across its producer node; a region-parameter
+/// owner needs [dep] to be an earlier parameter of the same region or live across the whole region.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [dom]: Region dominator tree.
+/// - [st]: Completed tour state.
+/// - [owner]: Definition of the annotated value.
+/// - [dep]: Dependency value.
+///
+/// ## Returns
+/// The error, or `#none`.
+local check_keypath_dep(m: ZirModule, dom: Dominators, st: TourState, owner: ValueDef, dep: ValueId) -> #none
+  | #some(ZirError) = match get_value(m, dep) {
+  #err(ve) -> #some(ve),
+  #ok(def) -> match owner.origin {
+    #nodeOutput(nid, _) -> {
+      ok = dom_dominates(dom, node_id(def.region), node_id(owner.region))
+        && get_int(st.live_from, dep, u32_max()) <= get_int(st.node_start, nid, 0)
+        && get_int(st.node_end, nid, 0) <= get_int(st.region_end, def.region, 0);
+      if ok { #none } else { #some(#scopeViolation(dep, def.region, owner.region, #some(nid))) }
+    },
+    #regionParam(rid, owner_idx) -> {
+      ok = if def.region == rid {
+        match def.origin {
+          #regionParam(r2, dep_idx) -> r2 == rid && dep_idx < owner_idx,
+          #nodeOutput(_, _) -> false,
+        }
+      } else {
+        dom_dominates(dom, node_id(def.region), node_id(rid))
+          && get_int(st.live_from, dep, u32_max()) <= get_int(st.region_start, rid, 0)
+          && get_int(st.region_end, rid, 0) <= get_int(st.region_end, def.region, 0)
+      };
+      if ok { #none } else { #some(#scopeViolation(dep, def.region, rid, #none)) }
+    },
+  },
+};
+
+/// Returns `true` when no error has been recorded.
+///
+/// ## Params
+/// - [err]: Running error slot.
+///
+/// ## Returns
+/// `true` for `#none`.
+local is_none(err: #none | #some(ZirError)) -> bool = match err { #none -> true, #some(_) -> false };

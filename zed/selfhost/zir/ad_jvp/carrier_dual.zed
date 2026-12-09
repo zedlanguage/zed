@@ -1,0 +1,136 @@
+//! Strictly iterative higher-order primal function-type dualization for JVP.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/carrier_kink.rs (`dualize_primal_zir_type`), using an explicit heap
+//! stack (zero native recursion).
+
+import zir.ad_jvp.carrier.{dual_function_zir_type};
+
+import zir.ad_jvp.shared_ty.{record_field_names, split_tail_types, zip_rec_fields};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import intern.interner.{SymId, sym_id};
+
+/// Explicit work frame for iterative higher-order primal function dualization.
+///
+/// ## Variants
+/// - [#enter]: descend into primal [ZirType].
+/// - [#tuple]: rebuild `#tuple` from top `len` dualized types.
+/// - [#record]: rebuild `#record` from saved field names and top dualized types.
+/// - [#array]: rebuild `#array` from top dualized element type.
+/// - [#func]: rebuild `#func` from `(param_count, result_count)` popped sub-slices.
+local type DualPrimalFrame = #enter(ZirType) | #tuple(int) | #record([SymId]) | #array | #func((int, int));
+
+/// Dualizes any `#func` occurring inside primal type [ty] so higher-order function parameters and closure
+/// returns carry accurate JVP dual signatures.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/carrier_kink.rs::dualize_primal_zir_type` 1-to-1.
+///
+/// ## Params
+/// - [ty]: primal [ZirType].
+/// - [may_kink]: `true` when `#notDifferentiable` may flow through tangents.
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol ID.
+///
+/// ## Returns
+/// Dualized primal [ZirType].
+dualize_primal_zir_type(ty: ZirType, may_kink: bool, not_diff_atom: #none | #some(SymId)) -> ZirType {
+  // Run explicit post-order stack machine over nested compound types.
+  st = loop {
+    initial frames: [DualPrimalFrame] = [#enter(ty)];
+    initial .vals: [ZirType] = [];
+    while frames.len > 0;
+    popped = match frames.pop() { #empty -> (frames, #array), pair -> pair };
+    step = step_dualize_primal(popped[1], may_kink, not_diff_atom, popped[0], vals);
+    frames' = step[0];
+    vals' = step[1];
+  };
+  if st.vals.len > 0 then (st.vals[st.vals.len - 1] else #outOfBounds -> #unit) else #unit
+}
+
+/// Executes one state step for [dualize_primal_zir_type].
+///
+/// ## Params
+/// - [frame]: popped [DualPrimalFrame].
+/// - [may_kink]: slice kink propagation flag.
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol ID.
+/// - [frames]: remaining frame stack.
+/// - [vals]: assembled dualized type stack.
+///
+/// ## Returns
+/// Updated `(frames, vals)` pair.
+local step_dualize_primal(
+  frame: DualPrimalFrame,
+  may_kink: bool,
+  not_diff_atom: #none | #some(SymId),
+  frames: [DualPrimalFrame],
+  vals: [ZirType],
+) -> ([DualPrimalFrame], [ZirType]) = match frame {
+  #enter(cur) -> enter_dualize_primal(cur, frames, vals),
+  #tuple(len) -> {
+    sp = split_tail_types(vals, len);
+    (frames, sp[0].push(#tuple(sp[1])))
+  },
+  #record(names) -> {
+    sp = split_tail_types(vals, names.len);
+    (frames, sp[0].push(#record(zip_rec_fields(names, sp[1]))))
+  },
+  #array -> {
+    popped = match vals.pop() { #empty -> (vals, #unit), pair -> pair };
+    (frames, popped[0].push(#array(popped[1])))
+  },
+  #func(counts) -> {
+    // Results were pushed after params so they sit on top of the value stack.
+    sp_r = split_tail_types(vals, counts[1]);
+    sp_p = split_tail_types(sp_r[0], counts[0]);
+    fn_ty = dual_function_zir_type(sp_p[1], sp_r[1], may_kink, not_diff_atom);
+    (frames, sp_p[0].push(fn_ty))
+  },
+};
+
+/// Expands one `#enter(cur)` frame during iterative primal function-type dualization.
+///
+/// ## Params
+/// - [cur]: primal [ZirType] subtree.
+/// - [frames]: active frame stack.
+/// - [vals]: active value stack.
+///
+/// ## Returns
+/// Updated `(frames, vals)` pair.
+local enter_dualize_primal(cur: ZirType, frames: [DualPrimalFrame], vals: [ZirType]) -> (
+  [DualPrimalFrame],
+  [ZirType],
+) = match cur {
+  #tuple(elems) -> (push_dual_rev(frames.push(#tuple(elems.len)), elems), vals),
+  #record(fields) -> {
+    f1 = frames.push(#record(record_field_names(fields)));
+    f2 = loop i {
+      initial .out = f1;
+      while i < fields.len;
+      fld = fields[fields.len - 1 - i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+      out' = out.push(#enter(fld.ty));
+    }.out;
+    (f2, vals)
+  },
+  #array(elem) -> (frames.push(#array).push(#enter(elem)), vals),
+  #func(ps, rs) -> {
+    // Push results first (bottom) then params (top) so params evaluate first.
+    f1 = push_dual_rev(frames.push(#func((ps.len, rs.len))), rs);
+    (push_dual_rev(f1, ps), vals)
+  },
+  other -> (frames, vals.push(other)),
+};
+
+/// Pushes `#enter(t)` frames onto [frames] in reverse order.
+///
+/// ## Params
+/// - [frames]: active frame stack.
+/// - [xs]: child types in forward order.
+///
+/// ## Returns
+/// Extended frame stack.
+local push_dual_rev(frames: [DualPrimalFrame], xs: [ZirType]) -> [DualPrimalFrame] = loop i {
+  initial .out = frames;
+  while i < xs.len;
+  t = xs[xs.len - 1 - i] else #outOfBounds -> #unit;
+  out' = out.push(#enter(t));
+}.out;

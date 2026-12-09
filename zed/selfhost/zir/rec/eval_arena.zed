@@ -1,0 +1,146 @@
+//! Flat-arena tree values and telemetry for the constant-stack Euler-tour reference evaluator.
+//!
+//! Mirrors: crates/zed-zir/src/rec/eval.rs (`EulerNodeId`, `EulerScalar`, `EulerFieldVal`, `EulerTreeNode`,
+//! `EulerTreeArena`, `EulerEvalStats`)
+//!
+//! A node handle (Rust `EulerNodeId(u32)`) is a plain `int` index into the arena.
+
+import intern.interner.{SymId};
+
+import span.types.{u32_max};
+
+import zir.rec.types.{RecZirError};
+
+/// Scalar or mapped leaf payload stored inside an [EulerTreeNode] (Rust `EulerScalar`).
+///
+/// ## Variants
+/// - [#unit]: Unit payload `()`.
+/// - [#int]: Exact 64-bit integer payload.
+/// - [#bool]: Boolean payload.
+/// - [#str]: UTF-8 string payload.
+type EulerScalar = #unit | #int(int) | #bool(bool) | #str(Utf8String);
+
+/// Slot payload stored in one arena node (Rust `EulerFieldVal`).
+///
+/// ## Variants
+/// - [#scalar]: Non-recursive scalar or mapped-parameter payload.
+/// - [#child]: Recursive child handle in the same arena.
+type EulerFieldVal = #scalar(EulerScalar) | #child(int);
+
+/// One allocated node inside an [EulerTreeArena] (Rust `EulerTreeNode`).
+///
+/// ## Fields
+/// - [member_idx]: SCC member index (`0..plan.members.len`).
+/// - [tag]: Variant constructor tag.
+/// - [fields]: Field values in the variant's slot order.
+struct EulerTreeNode { member_idx: int, tag: SymId, fields: [EulerFieldVal] }
+
+/// Flat owning arena of recursive tree values (Rust `EulerTreeArena`).
+///
+/// ## Fields
+/// - [nodes]: Nodes in allocation order; a handle is an index here.
+struct EulerTreeArena { nodes: [EulerTreeNode] }
+
+/// Execution telemetry from one Euler-tour evaluation (Rust `EulerEvalStats`).
+///
+/// ## Fields
+/// - [nodes_visited]: Exit contractions performed (one per visited node).
+/// - [max_work_stack]: Peak work-stack length.
+/// - [max_result_stack]: Peak result-stack length.
+struct EulerEvalStats { nodes_visited: int, max_work_stack: int, max_result_stack: int }
+
+/// Creates an empty arena (Rust `EulerTreeArena::new`).
+///
+/// ## Returns
+/// Empty [EulerTreeArena].
+euler_arena_new() -> EulerTreeArena = EulerTreeArena(nodes: []);
+
+/// Creates an empty arena sized for [capacity] nodes (Rust `EulerTreeArena::with_capacity`).
+///
+/// Zed arrays grow on push, so the capacity is only a hint and the result equals [euler_arena_new].
+///
+/// ## Params
+/// - [capacity]: Expected node count.
+///
+/// ## Returns
+/// Empty [EulerTreeArena].
+euler_arena_with_capacity(capacity: int) -> EulerTreeArena = euler_arena_new();
+
+/// Allocates a node after checking its child handles and remaining ID space (Rust
+/// `EulerTreeArena::try_alloc`).
+///
+/// ## Params
+/// - [a]: Arena.
+/// - [member_idx]: Member index.
+/// - [tag]: Variant tag.
+/// - [fields]: Field values.
+///
+/// ## Returns
+/// `(arena, handle)`, or `#err(#evalMismatch(...))` on ID overflow or forward/invalid child reference.
+euler_arena_try_alloc(a: EulerTreeArena, member_idx: int, tag: SymId, fields: [EulerFieldVal]) -> (
+  EulerTreeArena,
+  int,
+)
+  | #err(RecZirError) {
+  id = a.nodes.len;
+  if id >= u32_max() { #err(#evalMismatch("tree node ID space exhausted")) } else {
+    bad_child = loop i {
+      initial .bad = false;
+      while i < fields.len && !bad;
+      bad' = match fields[i] {
+        #child(cid) -> cid < 0 || cid >= id,
+        #scalar(_) -> false,
+        #outOfBounds -> false,
+      };
+    }.bad;
+    if bad_child { #err(#evalMismatch("tree child must already exist")) } else {
+      (a with { nodes = a.nodes.push(EulerTreeNode(member_idx:, tag:, fields:)) }, id)
+    }
+  }
+}
+
+/// Allocates one node and returns its handle, or `u32_max()` on error (Rust `EulerTreeArena::alloc`).
+///
+/// ## Params
+/// - [a]: Arena.
+/// - [member_idx]: Member index.
+/// - [tag]: Variant tag.
+/// - [fields]: Field values.
+///
+/// ## Returns
+/// `(arena, handle)`; returns `(a, u32_max())` on invalid child or exhausted ID space.
+euler_arena_alloc(a: EulerTreeArena, member_idx: int, tag: SymId, fields: [EulerFieldVal]) -> (
+  EulerTreeArena,
+  int,
+) = match euler_arena_try_alloc(a, member_idx, tag, fields) { #err(_) -> (a, u32_max()), res -> res };
+
+/// Reads a node by handle (Rust `EulerTreeArena::get`).
+///
+/// ## Params
+/// - [a]: Arena.
+/// - [id]: Handle.
+///
+/// ## Returns
+/// `#some(node)`, or `#none` when [id] is out of range.
+euler_arena_get(a: EulerTreeArena, id: int) -> #some(EulerTreeNode) | #none = match a.nodes[id] {
+  #outOfBounds -> #none,
+  n -> #some(n),
+};
+
+/// Returns the number of allocated nodes (Rust `EulerTreeArena::len`).
+///
+/// ## Params
+/// - [a]: Arena.
+///
+/// ## Returns
+/// The node count.
+euler_arena_len(a: EulerTreeArena) -> int = a.nodes.len;
+
+/// Tests whether the arena holds no nodes (Rust `EulerTreeArena::is_empty`).
+///
+/// ## Params
+/// - [a]: Arena.
+///
+/// ## Returns
+/// `true` iff empty.
+euler_arena_is_empty(a: EulerTreeArena) -> bool = a.nodes.len == 0;

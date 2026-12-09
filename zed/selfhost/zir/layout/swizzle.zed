@@ -1,0 +1,398 @@
+//! Bank-conflict-free $\mathrm{GF}(2)$ bit-swizzle specifications ([SwizzleSpec]), verified invertible
+//! swizzles ([LayoutSwizzle]), and Catalog Entry 10 certificate emission (`design/04-05 §8.4`,
+//! `design/03-03 §3.2`).
+//!
+//! Mirrors: crates/zed-zir/src/layout/swizzle.rs (`SwizzleSpec` and `LayoutSwizzle`). The $O(W^2)$
+//! $\mathrm{GF}(2)$ solver and bitmask primitives are in `zir.layout.swizzle_gf2`.
+
+import zir.layout.error.{LayoutError};
+
+import zir.layout.swizzle_gf2.{
+  apply_gf2_masks,
+  int_to_u64_nonneg,
+  max_layout_swizzle_bits,
+  solve_layout_gf2_stack,
+  width_mask,
+};
+
+import zir.remap_hash.{hash_cert_canonical};
+
+import zir.remap.{
+  BitSwizzleDetail,
+  OptOuterAffine,
+  ZirInjectivityCert,
+  is_zir_diagonal_identity,
+  verify_zir_gf2_inverse,
+  zir_injectivity_catalog_version,
+};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{interner_new};
+
+import num.error.{int_dec_str};
+
+import num.int.convert.{U64_MAX};
+
+import zir.arr.{slice_ints};
+
+/// CuTe-style XOR bit-swizzle specification `swizzle(bits, base, shift)` over `width_bits`:
+/// $$y = x \oplus \bigl((x \gg \text{shift}) \mathbin{\&} ((2^{\text{bits}} - 1) \ll \text{base})\bigr).$$
+///
+/// ## Fields
+/// - [bits]: Number of swizzled bits ($1 \le \text{bits} \le \text{width\_bits} \le 64$).
+/// - [base]: Destination LSB bit position ($\text{base} + \text{bits} \le \text{width\_bits}$).
+/// - [shift]: Right-shift from source into destination ($\text{shift} \ge \text{bits}$).
+/// - [width_bits]: Bit width of the swizzled inner tile address space ($1 \le W \le 64$).
+struct SwizzleSpec { bits: int, base: int, shift: int, width_bits: int }
+
+/// Optional parametric [SwizzleSpec] attached to a [LayoutSwizzle].
+type OptSwizzleSpec = #none | #some(SwizzleSpec);
+
+/// Validates and constructs a disjoint-range bank-conflict-free [SwizzleSpec].
+///
+/// Enforces $1 \le \text{width\_bits} \le 64$, $\text{bits} \ge 1$,
+/// $\text{base} + \text{bits} \le \text{width\_bits}$, $\text{shift} \ge \text{bits}$, and
+/// $\text{base} + \text{shift} + \text{bits} \le \text{width\_bits}$.
+///
+/// ## Params
+/// - [bits]: Swizzled bit-field width.
+/// - [base]: Destination LSB bit offset.
+/// - [shift]: Source-to-destination right shift.
+/// - [width_bits]: Swizzled inner address bit width.
+///
+/// ## Returns
+/// Validated [SwizzleSpec], or `#err(#invalidSwizzle(...))`.
+swizzle_spec_new(bits: int, base: int, shift: int, width_bits: int) -> SwizzleSpec | #err(LayoutError) {
+  if width_bits < 1 || width_bits > max_layout_swizzle_bits() {
+    #err(#invalidSwizzle("swizzle width `" ++ int_dec_str(width_bits) ++ "` must lie in 1..=64"))
+  } else if bits <= 0 || base < 0 || base + bits > width_bits {
+    #err(
+      #invalidSwizzle(
+        "swizzle field bits="
+          ++ int_dec_str(bits)
+          ++ ", base="
+          ++ int_dec_str(base)
+          ++ " out of range for width "
+          ++ int_dec_str(width_bits),
+      ),
+    )
+  } else if shift < bits {
+    #err(
+      #invalidSwizzle(
+        "swizzle shift `"
+          ++ int_dec_str(shift)
+          ++ "` must be >= bits `"
+          ++ int_dec_str(bits)
+          ++ "` for disjoint bijective XOR ranges",
+      ),
+    )
+  } else if base + shift + bits > width_bits {
+    src_lo = base + shift;
+    src_hi = src_lo + bits;
+    #err(
+      #invalidSwizzle(
+        "swizzle source bits ["
+          ++ int_dec_str(src_lo)
+          ++ ", "
+          ++ int_dec_str(src_hi)
+          ++ ") exceed declared width "
+          ++ int_dec_str(width_bits),
+      ),
+    )
+  } else { SwizzleSpec(bits:, base:, shift:, width_bits:) }
+}
+
+/// Builds exact $\mathrm{GF}(2)$ column basis masks for [sp].
+///
+/// Column $j \in [0, W)$ equals
+/// $(e_j \oplus ((e_j \gg \text{shift}) \mathbin{\&} \text{field})) \mathbin{\&} \text{wmask}$.
+///
+/// ## Params
+/// - [sp]: Validated [SwizzleSpec].
+///
+/// ## Returns
+/// Column basis mask array of length `sp.width_bits`.
+swizzle_spec_basis_masks(sp: SwizzleSpec) -> [int] {
+  // Compute destination field mask inside the `width_bits` domain, then transform each basis vector.
+  wmask = width_mask(sp.width_bits);
+  b_raw = sp.base;
+  s_raw = sp.shift;
+  base_s = if b_raw < 0 then 0 else b_raw;
+  shift_s = if s_raw < 0 then 0 else s_raw;
+  field_mask = bitAnd(shl(width_mask(sp.bits), base_s), wmask);
+  loop j {
+    initial .out: [int] = [];
+    while j < sp.width_bits;
+    x = shl(1, j);
+    shifted = if shift_s < 64 then shr(x, shift_s) else 0;
+    out' = out.push(bitAnd(bitXor(x, bitAnd(shifted, field_mask)), wmask));
+  }.out
+}
+
+/// Checks structural equality between two [SwizzleSpec] values.
+///
+/// ## Params
+/// - [a]: First specification.
+/// - [b]: Second specification.
+///
+/// ## Returns
+/// `true` iff all four fields match identically.
+swizzle_spec_eq(a: SwizzleSpec, b: SwizzleSpec) -> bool {
+  a.bits == b.bits && a.base == b.base && a.shift == b.shift && a.width_bits == b.width_bits
+}
+
+/// Formats [sp] matching `fmt::Display for SwizzleSpec`.
+///
+/// ## Params
+/// - [sp]: Swizzle specification.
+///
+/// ## Returns
+/// String `"swizzle(bits=..., base=..., shift=..., width=...)"`.
+swizzle_spec_show(sp: SwizzleSpec) -> Utf8String {
+  "swizzle(bits="
+    ++ int_dec_str(sp.bits)
+    ++ ", base="
+    ++ int_dec_str(sp.base)
+    ++ ", shift="
+    ++ int_dec_str(sp.shift)
+    ++ ", width="
+    ++ int_dec_str(sp.width_bits)
+    ++ ")"
+}
+
+/// Checks element-by-element equality of two integer mask arrays [a] and [b].
+///
+/// ## Params
+/// - [a]: First mask slice.
+/// - [b]: Second mask slice.
+///
+/// ## Returns
+/// `true` iff `a.len == b.len` and `a[i] == b[i]` for every `i`.
+local masks_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .same = true;
+      while i < a.len && same;
+      va = a[i] else #outOfBounds -> -1;
+      vb = b[i] else #outOfBounds -> -2;
+      if va != vb {
+        same' = false;
+      };
+    }.same
+  }
+}
+
+/// Verified $\mathrm{GF}(2)$-bijective swizzle attached to a `ZirLayout`.
+///
+/// Mirrors `LayoutSwizzle` in `crates/zed-zir/src/layout/swizzle.rs`.
+///
+/// ## Fields
+/// - [spec]: Original parametric [SwizzleSpec] when built via `from_spec`.
+/// - [width_bits]: Inner swizzle bit width ($1 \le W \le 64$).
+/// - [basis_masks]: Verified full-rank forward $\mathrm{GF}(2)$ column basis masks.
+/// - [inverse_masks]: Verified exact inverse $\mathrm{GF}(2)$ column basis masks.
+/// - [is_identity]: `true` iff [basis_masks] is the diagonal identity matrix ($I_W$).
+struct LayoutSwizzle {
+  spec: OptSwizzleSpec,
+  width_bits: int,
+  basis_masks: [int],
+  inverse_masks: [int],
+  is_identity: bool,
+}
+
+/// Validates arbitrary $\mathrm{GF}(2)$ [basis_masks] over [width_bits] via $O(W^2)$ Gauss-Jordan elimination
+/// and inverse replay, building a verified [LayoutSwizzle].
+///
+/// ## Params
+/// - [width_bits]: Inner swizzle bit width (`1..=64`).
+/// - [basis_masks]: Candidate forward column basis masks.
+///
+/// ## Returns
+/// Verified [LayoutSwizzle], or `#err(LayoutError)` if invalid or rank-deficient.
+layout_swizzle_from_gf2_masks(width_bits: int, basis_masks: [int]) -> LayoutSwizzle | #err(LayoutError) {
+  match solve_layout_gf2_stack(width_bits, basis_masks) {
+    #err(e) -> #err(e),
+    solved -> if solved.rank != width_bits {
+      #err(#rankDeficientSwizzle(width_bits, solved.rank, solved.kernel_vec))
+    } else {
+      // Slice the active prefix `0..width_bits` and replay `A * A^-1 == I` & `A^-1 * A == I`.
+      inv_masks = slice_ints(solved.inverse_cols, 0, width_bits);
+      if !verify_zir_gf2_inverse(width_bits, basis_masks, inv_masks) {
+        #err(#invalidSwizzle("GF(2) inverse replay check failed"))
+      } else {
+        is_id = is_zir_diagonal_identity(width_bits, basis_masks);
+        LayoutSwizzle(spec: #none, width_bits:, basis_masks:, inverse_masks: inv_masks, is_identity: is_id)
+      }
+    },
+  }
+}
+
+/// Validates [spec], runs $O(W^2)$ $\mathrm{GF}(2)$ Gauss-Jordan elimination, and returns a verified
+/// [LayoutSwizzle] preserving `#some(spec)`.
+///
+/// ## Params
+/// - [spec]: Parametric CuTe XOR swizzle specification.
+///
+/// ## Returns
+/// Verified [LayoutSwizzle], or `#err(LayoutError)`.
+layout_swizzle_from_spec(spec: SwizzleSpec) -> LayoutSwizzle | #err(LayoutError) {
+  // Re-validate `spec` against bounds even if constructed via struct literal.
+  match swizzle_spec_new(spec.bits, spec.base, spec.shift, spec.width_bits) {
+    #err(e) -> #err(e),
+    valid -> {
+      masks = swizzle_spec_basis_masks(valid);
+      match layout_swizzle_from_gf2_masks(valid.width_bits, masks) {
+        #err(e) -> #err(e),
+        sw -> sw with { spec = #some(valid) },
+      }
+    },
+  }
+}
+
+/// Re-verifies full $\mathrm{GF}(2)$ rank, inverse replay, `is_identity` honesty, and [SwizzleSpec]
+/// consistency for [sw].
+///
+/// ## Params
+/// - [sw]: Candidate [LayoutSwizzle] to validate.
+///
+/// ## Returns
+/// `#ok` when all invariants hold, or `#err(LayoutError)` on any discrepancy.
+layout_swizzle_validate(sw: LayoutSwizzle) -> #ok | #err(LayoutError) {
+  // First validate declared `SwizzleSpec` (if present) against stored `basis_masks`.
+  spec_chk: #ok | #err(LayoutError) = match sw.spec {
+    #none -> #ok,
+    #some(sp) -> match swizzle_spec_new(sp.bits, sp.base, sp.shift, sp.width_bits) {
+      #err(e) -> #err(e),
+      valid -> if valid.width_bits != sw.width_bits
+        || !masks_eq(swizzle_spec_basis_masks(valid), sw.basis_masks) {
+        #err(#invalidSwizzle("swizzle basis_masks diverge from declared SwizzleSpec"))
+      } else { #ok },
+    },
+  };
+  match spec_chk {
+    #err(e) -> #err(e),
+    #ok -> match solve_layout_gf2_stack(sw.width_bits, sw.basis_masks) {
+      #err(e) -> #err(e),
+      solved -> if solved.rank != sw.width_bits {
+        #err(#rankDeficientSwizzle(sw.width_bits, solved.rank, solved.kernel_vec))
+      } else if !verify_zir_gf2_inverse(sw.width_bits, sw.basis_masks, sw.inverse_masks) {
+        #err(#invalidSwizzle("GF(2) inverse replay check failed"))
+      } else if sw.is_identity != is_zir_diagonal_identity(sw.width_bits, sw.basis_masks) {
+        #err(#invalidSwizzle("GF(2) swizzle `is_identity` flag contradicts basis_masks"))
+      } else { #ok },
+    },
+  }
+}
+
+/// Returns `true` iff [sw] is the diagonal identity matrix (safe for affine stride stepping).
+///
+/// ## Params
+/// - [sw]: Verified swizzle descriptor.
+///
+/// ## Returns
+/// `sw.is_identity`.
+layout_swizzle_is_affine(sw: LayoutSwizzle) -> bool {
+  sw.is_identity
+}
+
+/// Applies the forward $\mathrm{GF}(2)$ swizzle to the low `width_bits` bits of [offset], preserving all
+/// higher bits in `[width_bits, 64)`.
+///
+/// ## Params
+/// - [sw]: Verified swizzle descriptor.
+/// - [offset]: Unsigned 64-bit pre-swizzle linear offset.
+///
+/// ## Returns
+/// Swizzled 64-bit physical offset.
+layout_swizzle_apply(sw: LayoutSwizzle, offset: int) -> int {
+  // Split 64-bit `offset` into preserved high bits and swizzled low `width_bits` bits.
+  u = bitAnd(offset, U64_MAX);
+  wmask = width_mask(sw.width_bits);
+  lo = bitAnd(u, wmask);
+  hi = bitAnd(u, bitXor(U64_MAX, wmask));
+  bitOr(hi, apply_gf2_masks(lo, sw.basis_masks))
+}
+
+/// Applies the exact inverse $\mathrm{GF}(2)$ swizzle satisfying `apply_inverse(apply(x)) == x` for every
+/// 64-bit unsigned offset `x`.
+///
+/// ## Params
+/// - [sw]: Verified swizzle descriptor.
+/// - [swizzled]: Unsigned 64-bit swizzled physical offset.
+///
+/// ## Returns
+/// Original unswizzled 64-bit linear offset.
+layout_swizzle_apply_inverse(sw: LayoutSwizzle, swizzled: int) -> int {
+  // Preserve high bits and apply `inverse_masks` to the low `width_bits` bits.
+  u = bitAnd(swizzled, U64_MAX);
+  wmask = width_mask(sw.width_bits);
+  lo = bitAnd(u, wmask);
+  hi = bitAnd(u, bitXor(U64_MAX, wmask));
+  bitOr(hi, apply_gf2_masks(lo, sw.inverse_masks))
+}
+
+/// Applies the forward swizzle to a validated non-negative integer [offset].
+///
+/// ## Params
+/// - [sw]: Verified swizzle descriptor.
+/// - [offset]: Arbitrary-precision linear offset.
+///
+/// ## Returns
+/// Swizzled offset, or `#err(LayoutError)` if negative or outside the 64-bit domain.
+layout_swizzle_apply_int(sw: LayoutSwizzle, offset: int) -> int | #err(LayoutError) {
+  match int_to_u64_nonneg(offset) { #err(e) -> #err(e), raw -> layout_swizzle_apply(sw, raw) }
+}
+
+/// Emits a canonical Witness Catalog Entry 10 [ZirInjectivityCert] for [sw].
+///
+/// Computes the exact `Domain::Cert` BLAKE3-256 certificate digest via `hash_cert_canonical` matching
+/// `LayoutSwizzle::to_injectivity_cert` byte-for-byte.
+///
+/// ## Params
+/// - [sw]: Verified [LayoutSwizzle].
+/// - [outer_affine]: Optional outer `(stride, offset)` affine wrapper.
+///
+/// ## Returns
+/// Self-contained content-addressed [ZirInjectivityCert] (Catalog Entry 10).
+layout_swizzle_to_injectivity_cert(sw: LayoutSwizzle, outer_affine: OptOuterAffine) -> ZirInjectivityCert {
+  // Construct Entry 10 certificate shell, then stamp its canonical BLAKE3 digest.
+  cert0 = ZirInjectivityCert(
+    catalog_version: zir_injectivity_catalog_version(),
+    entry: #bitSwizzleAffine,
+    invertibility: #bijective,
+    requires_collision_atom: false,
+    digest: digest_zero(),
+    detail: #bitSwizzle(
+      BitSwizzleDetail(
+        width_bits: sw.width_bits,
+        basis_masks: sw.basis_masks,
+        inverse_masks: sw.inverse_masks,
+        outer_affine:,
+      ),
+    ),
+    sub_witnesses: [],
+  );
+  d = hash_cert_canonical(cert0, interner_new());
+  cert0 with { digest = d }
+}
+
+/// Checks structural equality between two [LayoutSwizzle] descriptors.
+///
+/// ## Params
+/// - [a]: First swizzle descriptor.
+/// - [b]: Second swizzle descriptor.
+///
+/// ## Returns
+/// `true` iff `spec`, `width_bits`, `basis_masks`, `inverse_masks`, and `is_identity` match.
+layout_swizzle_eq(a: LayoutSwizzle, b: LayoutSwizzle) -> bool {
+  spec_same = match a.spec {
+    #none -> match b.spec { #none -> true, #some(_) -> false },
+    #some(sa) -> match b.spec { #none -> false, #some(sb) -> swizzle_spec_eq(sa, sb) },
+  };
+  spec_same
+    && a.width_bits == b.width_bits
+    && a.is_identity == b.is_identity
+    && masks_eq(a.basis_masks, b.basis_masks)
+    && masks_eq(a.inverse_masks, b.inverse_masks)
+}

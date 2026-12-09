@@ -1,0 +1,217 @@
+//! Perceus reuse candidate pool: `DropSource`, `ReuseCandidate`, `ReusePool`, and `pop_non_input`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_reuse.rs
+//!
+//! Each pushed candidate gets an id that is placed on two LIFO stacks: one keyed by its exact layout and one
+//! keyed by its size class. Taking a candidate marks its slot as taken (Rust sets it to `None`), so the copy
+//! of its id left on the other stack is skipped and discarded later (lazy deletion). Before a take, the
+//! inputs of the allocating node are stamped with a fresh counter value; a candidate whose dropped value is
+//! one of those inputs is skipped and stays on the stack in its original order.
+//!
+//! The Rust pool also keeps a reusable `skipped` scratch vector; here the skipped ids are a local list in
+//! [pop_non_input], which gives the same stack contents after every take.
+
+import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_key, reuse_size_class, reuse_size_class_key};
+
+import ds.id.{fill_ints, set_bool, set_int};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+/// Largest stamp value before the stamp table is reset (Rust `u32::MAX`).
+local STAMP_MAX = 4294967295;
+
+/// Location of the drop op a reuse candidate came from.
+///
+/// ## Variants
+/// - [#entry]: Index into the region's `entry_ops`.
+/// - [#post]: Node and index into that node's post ops.
+type DropSource = #entry(int) | #post(NodeId, int);
+
+/// A dropped heap value that a later allocation may reuse.
+///
+/// ## Fields
+/// - [from]: Dropped value.
+/// - [layout]: Static layout of [from].
+/// - [source]: Location of the drop op to remove when the candidate is used.
+struct ReuseCandidate { from: ValueId, layout: ReuseLayout, source: DropSource }
+
+/// Candidate pool with exact-layout and size-class LIFO stacks and input stamping.
+///
+/// ## Fields
+/// - [candidates]: All candidates pushed since the last clear, indexed by id.
+/// - [taken]: `true` for ids already used (Rust `None` slots).
+/// - [by_exact]: Map from [reuse_layout_key](layout.zed) to the stack of candidate ids.
+/// - [by_class]: Map from [reuse_size_class_key](layout.zed) to the stack of candidate ids.
+/// - [input_stamp]: Per-value stamp of the most recent take whose inputs included it.
+/// - [cur_stamp]: Stamp of the most recent take.
+struct ReusePool {
+  candidates: [ReuseCandidate],
+  taken: [bool],
+  by_exact: Map(int, [int]),
+  by_class: Map(int, [int]),
+  input_stamp: [int],
+  cur_stamp: int,
+}
+
+/// Creates an empty pool for a module with [value_count] values (Rust `ReusePool::new`).
+///
+/// ## Params
+/// - [value_count]: Number of values; sizes the stamp table.
+///
+/// ## Returns
+/// Empty [ReusePool] with all stamps zero.
+reuse_pool_new(value_count: int) -> ReusePool {
+  cands: [ReuseCandidate] = [];
+  taken: [bool] = [];
+  ReusePool(
+    candidates: cands,
+    taken:,
+    by_exact: Map(),
+    by_class: Map(),
+    input_stamp: fill_ints(value_count, 0),
+    cur_stamp: 0,
+  )
+}
+
+/// Removes every candidate; the stamp table and counter are kept (Rust `ReusePool::clear`).
+///
+/// ## Params
+/// - [pool]: Pool to clear.
+///
+/// ## Returns
+/// [pool] with no candidates and empty stacks.
+reuse_pool_clear(pool: ReusePool) -> ReusePool {
+  cands: [ReuseCandidate] = [];
+  taken: [bool] = [];
+  pool with { candidates = cands, taken = taken, by_exact = Map(), by_class = Map() }
+}
+
+/// Appends [cand] and pushes its id onto its exact-layout and size-class stacks (Rust `ReusePool::push`).
+///
+/// ## Params
+/// - [pool]: Target pool.
+/// - [cand]: New candidate.
+///
+/// ## Returns
+/// [pool] with [cand] added; unchanged once the id range of `u32` is exhausted, as in Rust.
+reuse_pool_push(pool: ReusePool, cand: ReuseCandidate) -> ReusePool {
+  id = pool.candidates.len;
+  empty: [int] = [];
+  ek = reuse_layout_key(cand.layout);
+  ck = reuse_size_class_key(reuse_size_class(cand.layout));
+  exact = pool.by_exact.get(ek) else #notFound -> empty;
+  class = pool.by_class.get(ck) else #notFound -> empty;
+  if id > STAMP_MAX { pool } else {
+    pool with {
+      candidates = pool.candidates.push(cand),
+      taken = pool.taken.push(false),
+      by_exact = pool.by_exact.set(ek, exact.push(id)),
+      by_class = pool.by_class.set(ck, class.push(id)),
+    }
+  }
+}
+
+/// Advances the stamp counter and stamps every value in [inputs] (Rust `ReusePool::stamp_inputs`).
+///
+/// ## Params
+/// - [pool]: Target pool.
+/// - [inputs]: Inputs of the allocating node.
+///
+/// ## Returns
+/// [pool] with the new stamp in `cur_stamp` and on each in-range input.
+local stamp_inputs(pool: ReusePool, inputs: [ValueId]) -> ReusePool {
+  // On counter overflow the table is zeroed and counting restarts at 1.
+  wrap = pool.cur_stamp == STAMP_MAX;
+  base = if wrap then fill_ints(pool.input_stamp.len, 0) else pool.input_stamp;
+  stamp = if wrap then 1 else pool.cur_stamp + 1;
+  stamped = loop i {
+    initial tab = base;
+    while i < inputs.len;
+    inp = inputs[i] else #outOfBounds -> -1;
+    // `set_int` leaves out-of-range ids untouched, like Rust's `get_mut`.
+    tab' = set_int(tab, inp, stamp);
+    tab
+  };
+  pool with { input_stamp = stamped, cur_stamp = stamp }
+}
+
+/// Takes the most recent candidate compatible with [target] whose dropped value is not among [inputs], trying
+/// the exact-layout stack before the size-class stack (Rust `ReusePool::take`).
+///
+/// ## Params
+/// - [pool]: Target pool.
+/// - [target]: Layout of the allocation.
+/// - [inputs]: Inputs of the allocating node.
+///
+/// ## Returns
+/// `(pool', #some(cand))` with the candidate marked taken, or `(pool', #none)`; the stacks are compacted
+/// either way.
+reuse_pool_take(pool: ReusePool, target: ReuseLayout, inputs: [ValueId]) -> (
+  ReusePool,
+  #some(ReuseCandidate) | #none,
+) {
+  p0 = stamp_inputs(pool, inputs);
+  stamp = p0.cur_stamp;
+  ek = reuse_layout_key(target);
+  ck = reuse_size_class_key(reuse_size_class(target));
+  // Exact stack first; it is rewritten even when nothing is chosen, since dead ids are dropped.
+  (p1, exact_pick) = if p0.by_exact.contains(ek) {
+    stack = p0.by_exact.get(ek) else #notFound -> [];
+    (rest, taken, pick) = pop_non_input(stack, p0, stamp);
+    (p0 with { by_exact = p0.by_exact.set(ek, rest), taken = taken }, pick)
+  } else { (p0, #none) };
+  match exact_pick {
+    #some(c) -> (p1, #some(c)),
+    #none -> if p1.by_class.contains(ck) {
+      stack = p1.by_class.get(ck) else #notFound -> [];
+      (rest, taken, pick) = pop_non_input(stack, p1, stamp);
+      (p1 with { by_class = p1.by_class.set(ck, rest), taken = taken }, pick)
+    } else { (p1, #none) },
+  }
+}
+
+/// Pops ids from [stack] until a live candidate whose value is not stamped is found; taken or invalid ids are
+/// discarded and stamped ones are restored in their original order (Rust `pop_non_input`).
+///
+/// ## Params
+/// - [stack]: Candidate id stack, top at the end.
+/// - [pool]: Pool holding the candidate table, taken flags, and stamps.
+/// - [stamp]: Stamp of the current take.
+///
+/// ## Returns
+/// `(stack', taken', pick)` where `pick` is the chosen candidate, if any.
+local pop_non_input(stack: [int], pool: ReusePool, stamp: int) -> (
+  [int],
+  [bool],
+  #some(ReuseCandidate) | #none,
+) {
+  dummy = ReuseCandidate(from: -1, layout: #range, source: #entry(-1));
+  (kept, found, popped) = loop k {
+    initial kept: [int] = [];
+    initial found = -1;
+    initial popped = 0;
+    while k < stack.len && found < 0;
+    id = stack[stack.len - 1 - k] else #outOfBounds -> -1;
+    // A taken or out-of-range id is dropped from the stack.
+    live = id >= 0 && id < pool.candidates.len && !get_bool(pool.taken, id, true);
+    from = if live then (pool.candidates[id] else #outOfBounds -> dummy).from else -1;
+    stamped = live && get_int(pool.input_stamp, from, -1) == stamp;
+    kept' = if stamped then kept.push(id) else kept;
+    found' = if live && !stamped then id else -1;
+    popped' = k + 1;
+    (kept, found, popped)
+  };
+  // Skipped ids were popped top first; pushing them back in reverse restores their order.
+  base = stack.slice(0, stack.len - popped);
+  restored = loop j {
+    initial out = base;
+    while j < kept.len;
+    out' = out.push(kept[kept.len - 1 - j] else #outOfBounds -> -1);
+    out
+  };
+  if found >= 0 {
+    (restored, set_bool(pool.taken, found, true), #some(pool.candidates[found] else #outOfBounds -> dummy))
+  } else { (restored, pool.taken, #none) }
+}

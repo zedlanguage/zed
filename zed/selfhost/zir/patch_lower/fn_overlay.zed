@@ -1,0 +1,311 @@
+//! Lazy callable `NodeKind::#lambda` overlay lowering for `PatchTargetKind::#functionOverride`
+//! (`zed/selfhost/zir/patch_lower/fn_overlay.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_lower/fn_overlay.rs` 1-to-1: constructs eager `#set`/tombstone overrides
+//! without forcing `base_fn` and dispatches untouched or deferred keys lazily via `ApplyTarget::#indirect`
+//! and an $O(\log D)$ balanced binary decision tree. The shared overlay records and the miss/deferred
+//! dispatch emitters live in [zir.patch_lower.fn_overlay_tree].
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower/fn_overlay.rs
+
+import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
+
+import zir.error.{ZirError};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.patch.{PatchEditSpec, PatchPlan};
+
+import zir.theta_lower.{atom_fact, pure_bool_fact};
+
+import zir.patch_lower.fn_overlay_tree.{EditSlice, OverlayFacts, OverlayValOut, emit_overlay_miss_branch};
+
+import zir.patch_lower.fn_emit.{
+  FnEmitter,
+  fe_add_function,
+  fe_create_region,
+  fe_emit_const,
+  fe_emit_gamma,
+  fe_emit_int,
+  fe_emit_node,
+  fe_emit_prim,
+  fe_new,
+  fe_set_results,
+  fe_take_err,
+};
+
+import zir.patch_lower.fn_folds.{fold_fn_edits};
+
+import zir.patch_lower.types.{LowerAtoms, elem_val_fact, pure_fact};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import span.types.{Span};
+
+/// Result of [populate_override_maps] threading maps, deferred slices, and emitter state.
+///
+/// ## Fields
+/// - [em]: updated [FnEmitter].
+/// - [atoms]: updated [LowerAtoms].
+/// - [interner]: updated [StringInterner].
+/// - [eager_map]: eager override map `ValueId`.
+/// - [def_idx_map]: deferred group index map `ValueId`.
+/// - [deferred_groups]: dense list of deferred [EditSlice] descriptors.
+local struct PopulateOut {
+  em: FnEmitter,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  eager_map: int,
+  def_idx_map: int,
+  deferred_groups: [EditSlice],
+}
+
+/// Returns a sentinel [PatchEditSpec] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Default [PatchEditSpec] used as a bounds-check fallback value.
+local overlay_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Computes the canonical [OverlayFacts] for a `FunctionOverride` [PatchPlan].
+///
+/// ## Params
+/// - [plan]: validated `FunctionOverride` [PatchPlan].
+/// - [atoms]: interned lowering atoms.
+///
+/// ## Returns
+/// Populated [OverlayFacts] matching `OverlayFacts::for_plan` 1-to-1.
+overlay_facts_for_plan(plan: PatchPlan, atoms: LowerAtoms) -> OverlayFacts {
+  val_f = elem_val_fact(plan, atoms);
+  opt_pair_ty: ZirType = #tuple([#bool, val_f.ty]);
+  fn_ty: ZirType = #func([plan.key_ty], [opt_pair_ty]);
+  OverlayFacts(
+    key_f: pure_fact(plan.key_ty, #constant(1)),
+    val_f:,
+    opt_pair_f: pure_fact(opt_pair_ty, #constant(1)),
+    fn_f: pure_fact(fn_ty, #constant(1)),
+    eager_map_f: pure_fact(#map(plan.key_ty, opt_pair_ty), #linear),
+    def_idx_f: pure_fact(#map(plan.key_ty, #int), #linear),
+  )
+}
+
+/// Appends the lazy `FunctionOverride` driver function and closure overlay into [module].
+///
+/// Builds eager `#set`-dominated overrides and deferred index maps once in the driver body, captures
+/// `(target, eager_map, def_idx_map)` in a `NodeKind::#lambda`, and returns
+/// `#ok((module, driver_fn, atoms, interner))` or the first `#err(ZirError)`.
+///
+/// ## Params
+/// - [module]: target [ZirModule] to extend.
+/// - [plan]: validated `FunctionOverride` [PatchPlan].
+/// - [atoms]: interned lowering atom registry.
+/// - [interner]: active string [StringInterner].
+///
+/// ## Returns
+/// `#ok((ZirModule, FuncId, LowerAtoms, StringInterner))` or `#err(ZirError)`.
+build_fn_patch_driver(module: ZirModule, plan: PatchPlan, atoms: LowerAtoms, interner: StringInterner) -> #ok(
+  (ZirModule, int, LowerAtoms, StringInterner),
+)
+  | #err(ZirError) {
+  it1, fn_sym = interner_intern(interner, "__zed_patch_driver");
+  it2, tgt_sym = interner_intern(it1, "target");
+  facts = overlay_facts_for_plan(plan, atoms);
+  sp = plan.span;
+  em0 = fe_new(module);
+  em1, body, pvals = fe_create_region(em0, #function, [param_spec_named(tgt_sym, facts.fn_f)]);
+  em2, fid = fe_add_function(em1, fn_sym, body, true, sp);
+  // Partition edits into eager `#set` overrides and lazy deferred key groups.
+  pop = populate_override_maps(em2, body, plan, facts, atoms, it2);
+  lam_out = build_overlay_lambda(pop.em, plan.edits, pop.deferred_groups, facts, pop.atoms, pop.interner, sp);
+  // Capture `(base_fn, eager_map, def_idx_map)` inside the returned overlay closure.
+  lam_kind: NodeKind = #lambda(lam_out.val, 1, 1);
+  p0 = pvals[0] else #outOfBounds -> 0;
+  em3, lam_outs = fe_emit_node(
+    lam_out.em,
+    body,
+    lam_kind,
+    [p0, pop.eager_map, pop.def_idx_map],
+    [facts.fn_f],
+    sp,
+  );
+  em4 = fe_set_results(em3, body, [lam_outs[0] else #outOfBounds -> 0]);
+  match fe_take_err(em4) { #err(e) -> #err(e), #ok(m2) -> #ok((m2, fid, lam_out.atoms, lam_out.interner)) }
+}
+
+/// Scans `edits[start..]` for the exclusive end of the group sharing [key] and its last `#set`.
+///
+/// ## Params
+/// - [edits]: canonical ascending edit list.
+/// - [start]: inclusive group start index.
+/// - [key]: target key of the current group.
+///
+/// ## Returns
+/// Pair `(group_end, last_set_index_or_neg1)`.
+local fn_group_bounds(edits: [PatchEditSpec], start: int, key: int) -> (int, int) {
+  res = loop {
+    initial .j = start;
+    initial .last_set = -1;
+    while j < edits.len && (edits[j] else #outOfBounds -> overlay_edit_sentinel()).key == key;
+    cur_kind = (edits[j] else #outOfBounds -> overlay_edit_sentinel()).kind;
+    if cur_kind == #set {
+      last_set' = j;
+    };
+    j' = j + 1;
+  };
+  (res.j, res.last_set)
+}
+
+/// Populates `eager_map` for `#set`-containing groups and `def_idx_map` for deferred groups.
+///
+/// Any group with at least one `#set` is independent of `base_fn(k)` from its final `#set` onward, so it is
+/// folded eagerly without forcing `base_fn`. Groups lacking `#set` are indexed densely in `def_idx_map` for
+/// lazy dispatch.
+///
+/// ## Params
+/// - [em]: active [FnEmitter].
+/// - [body]: driver function body `RegionId`.
+/// - [plan]: validated `FunctionOverride` [PatchPlan].
+/// - [facts]: derived [OverlayFacts].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+///
+/// ## Returns
+/// [PopulateOut] containing both map handles, deferred slices, and emitter state.
+local populate_override_maps(
+  em: FnEmitter,
+  body: int,
+  plan: PatchPlan,
+  facts: OverlayFacts,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+) -> PopulateOut {
+  sp = plan.span;
+  em1, eager0 = fe_emit_prim(em, body, #mapMake, [], facts.eager_map_f, sp);
+  em2, def0 = fe_emit_prim(em1, body, #mapMake, [], facts.def_idx_f, sp);
+  // Sweep canonical key groups in ascending order.
+  st = loop {
+    initial i = 0;
+    initial .cur_em = em2;
+    initial .cur_atoms = atoms;
+    initial .cur_int = interner;
+    initial .cur_eager = eager0;
+    initial .cur_def = def0;
+    initial .cur_groups: [EditSlice] = [];
+    while i < plan.edits.len;
+    key = (plan.edits[i] else #outOfBounds -> overlay_edit_sentinel()).key;
+    end, last_set = fn_group_bounds(plan.edits, i, key);
+    em3, key_v = fe_emit_int(cur_em, body, key, sp);
+    if last_set >= 0 {
+      // Group contains `#set`: fold from final `#set` onward into `eager_map`.
+      em4, init_f = fe_emit_const(em3, body, #bool(false), pure_bool_fact(), sp);
+      em5, init_m = fe_emit_const(em4, body, #atom(cur_atoms.missing), atom_fact(cur_atoms.missing), sp);
+      folded = fold_fn_edits(
+        em5,
+        body,
+        init_f,
+        init_m,
+        plan.edits,
+        last_set,
+        end,
+        facts.val_f,
+        cur_atoms,
+        cur_int,
+        sp,
+      );
+      em6, pair = fe_emit_prim(
+        folded.em,
+        body,
+        #tupleMake,
+        [folded.present, folded.val],
+        facts.opt_pair_f,
+        sp,
+      );
+      em7, next_eager = fe_emit_prim(em6, body, #mapSet, [cur_eager, key_v, pair], facts.eager_map_f, sp);
+      cur_em' = em7;
+      cur_atoms' = folded.atoms;
+      cur_int' = folded.interner;
+      cur_eager' = next_eager;
+    } else {
+      // No `#set`: record dense group index for lazy evaluation on call.
+      g_idx = cur_groups.len;
+      em4, idx_v = fe_emit_int(em3, body, g_idx, sp);
+      em5, next_def = fe_emit_prim(em4, body, #mapSet, [cur_def, key_v, idx_v], facts.def_idx_f, sp);
+      cur_em' = em5;
+      cur_def' = next_def;
+      cur_groups' = cur_groups.push(EditSlice(start: i, end:));
+    };
+    i' = end;
+  };
+  PopulateOut(
+    em: st.cur_em,
+    atoms: st.cur_atoms,
+    interner: st.cur_int,
+    eager_map: st.cur_eager,
+    def_idx_map: st.cur_def,
+    deferred_groups: st.cur_groups,
+  )
+}
+
+/// Builds the `RegionKind::#lambda` overlay body checking `eager_map` before `base_fn`.
+///
+/// Lambda parameters are `(key, base_fn, eager_map, def_idx_map)`. Eager hits return `eager_map[key]`
+/// directly without calling `base_fn`; misses run [emit_overlay_miss_branch].
+///
+/// ## Params
+/// - [em]: active [FnEmitter].
+/// - [edits]: plan edit array.
+/// - [deferred_groups]: deferred [EditSlice] table.
+/// - [facts]: derived [OverlayFacts].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// [OverlayValOut] carrying the new `RegionKind::#lambda` `RegionId`.
+local build_overlay_lambda(
+  em: FnEmitter,
+  edits: [PatchEditSpec],
+  deferred_groups: [EditSlice],
+  facts: OverlayFacts,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  sp: Span,
+) -> OverlayValOut {
+  specs: [ParamSpec] = [
+    param_spec_new(facts.key_f),
+    param_spec_new(facts.fn_f),
+    param_spec_new(facts.eager_map_f),
+    param_spec_new(facts.def_idx_f),
+  ];
+  em1, lam_reg, lp = fe_create_region(em, #lambda, specs);
+  lp0 = lp[0] else #outOfBounds -> 0;
+  lp2 = lp[2] else #outOfBounds -> 0;
+  em2, in_eager = fe_emit_prim(em1, lam_reg, #mapContains, [lp2, lp0], pure_bool_fact(), sp);
+  // Miss branch (`false`): invoke `base_fn(key)` and run any deferred edit group.
+  em3, br_miss, pm = fe_create_region(em2, #gammaBranch, specs);
+  miss_out = emit_overlay_miss_branch(em3, br_miss, pm, edits, deferred_groups, facts, atoms, interner, sp);
+  em4 = fe_set_results(miss_out.em, br_miss, [miss_out.val]);
+  // Hit branch (`true`): serve pre-folded override directly without calling `base_fn`.
+  em5, br_hit, ph = fe_create_region(em4, #gammaBranch, specs);
+  ph0 = ph[0] else #outOfBounds -> 0;
+  ph2 = ph[2] else #outOfBounds -> 0;
+  em6, hit_pair = fe_emit_prim(em5, br_hit, #mapGet, [ph2, ph0], facts.opt_pair_f, sp);
+  em7 = fe_set_results(em6, br_hit, [hit_pair]);
+  em8, outs = fe_emit_gamma(em7, lam_reg, in_eager, lp, [br_miss, br_hit], [facts.opt_pair_f], sp);
+  em9 = fe_set_results(em8, lam_reg, [outs[0] else #outOfBounds -> 0]);
+  OverlayValOut(em: em9, atoms: miss_out.atoms, interner: miss_out.interner, val: lam_reg)
+}

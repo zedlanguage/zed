@@ -1,0 +1,388 @@
+//! Arena node types, 65-nibble key utilities, and iterative rehash helpers for `zir.hash.merkle`.
+//!
+//! Mirrors: crates/zed-zir/src/hash/merkle.rs.
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+/// Domain tag for an empty radix-16 multiset trie (`0x13`).
+///
+/// ## Returns
+/// `19`.
+tag_trie_empty() -> int {
+  19
+}
+
+/// Domain tag for a leaf multiset node (`0x14`).
+///
+/// ## Returns
+/// `20`.
+tag_trie_leaf() -> int {
+  20
+}
+
+/// Domain tag for an internal compressed branch node (`0x15`).
+///
+/// ## Returns
+/// `21`.
+tag_trie_branch() -> int {
+  21
+}
+
+/// Leaf node storing a 33-byte `(exported, digest)` key, exact multiplicity, and leaf hash.
+///
+/// ## Fields
+/// - [key]: 33-byte array `[exported_u8, digest[0..32]]`.
+/// - [count]: Positive occurrence count (`>= 1`).
+/// - [digest]: Cached BLAKE3-256 leaf digest.
+struct TrieLeaf { key: [int], count: int, digest: Digest }
+
+/// Compressed internal branch node splitting on a single canonical nibble index `0..65`.
+///
+/// ## Fields
+/// - [split_nibble]: First differing nibble index (`0..=64`).
+/// - [child_count]: Number of populated child slots (`>= 2`).
+/// - [children]: 16-slot child index table (`-1` for absent nibble).
+/// - [digest]: Cached BLAKE3-256 branch digest.
+struct TrieBranch { split_nibble: int, child_count: int, children: [int], digest: Digest }
+
+/// Tagged arena entry inside [FuncDigestTrie].
+///
+/// ## Variants
+/// - [#leaf]: Populated multiset leaf.
+/// - [#branch]: Populated compressed radix-16 branch.
+/// - [#free]: Free-list node storing the next free index (`-1` at tail).
+type TrieNode = #leaf(TrieLeaf) | #branch(TrieBranch) | #free(int);
+
+/// Recorded ancestor step `(branch, nib)` during a root-to-leaf walk.
+///
+/// ## Fields
+/// - [branch]: Arena index of the traversed branch node.
+/// - [nib]: Nibble slot (`0..=15`) followed out of [branch].
+struct PathStep { branch: int, nib: int }
+
+/// Input `(exported, digest)` multiset entry for bulk trie construction.
+///
+/// ## Fields
+/// - [exported]: Whether the function is exported by the module.
+/// - [digest]: Finalized α-invariant BLAKE3-256 function digest.
+struct FuncDigestEntry { exported: bool, digest: Digest }
+
+/// Arena-backed radix-16 compressed prefix Merkle multiset trie over `(exported, Digest)` function entries.
+///
+/// ## Fields
+/// - [nodes]: Contiguous arena of leaves, branches, and free-list slots.
+/// - [free_head]: Head index of the intrusive free list (`-1` when empty).
+/// - [root]: Root node arena index (`-1` when the multiset is empty).
+/// - [empty_digest]: Precomputed BLAKE3-256 digest of the empty trie.
+struct FuncDigestTrie { nodes: [TrieNode], free_head: int, root: int, empty_digest: Digest }
+
+/// Explicit postorder frame for iterative bottom-up bulk trie rehashing.
+///
+/// ## Fields
+/// - [idx]: Arena index of the node to hash.
+/// - [expanded]: `true` after children have been pushed onto the stack.
+local struct RehashTask { idx: int, expanded: bool }
+
+/// Builds a 33-byte trie key `[exported_u8, digest[0..32]]`.
+///
+/// ## Params
+/// - [exported]: Function export flag.
+/// - [digest]: 32-byte function digest.
+///
+/// ## Returns
+/// 33-byte `[int]` key matching `merkle.rs::make_key`.
+trie_make_key(exported: bool, digest: Digest) -> [int] {
+  // Byte 0 carries the export bit; bytes 1..33 copy the 32 digest octets verbatim.
+  b0: [int] = [if exported then 1 else 0];
+  loop i {
+    initial .out = b0;
+    while i < 32;
+    out' = out.push(digest.bytes[i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Extracts canonical nibble [nibble] (`0..=64`) from 33-byte [key].
+///
+/// Nibble `0` is `key[0]` (`0` or `1`); nibbles `1..=64` are big-endian hex nibbles of `key[1..33]`.
+///
+/// ## Params
+/// - [key]: 33-byte trie key.
+/// - [nibble]: Nibble position in `0..=64`.
+///
+/// ## Returns
+/// Nibble integer in `0..=15`.
+trie_key_nibble(key: [int], nibble: int) -> int {
+  if nibble == 0 { key[0] else #outOfBounds -> 0 } else {
+    idx = nibble - 1;
+    byte = key[1 + shr(idx, 1)] else #outOfBounds -> 0;
+    if bitAnd(idx, 1) == 0 then shr(byte, 4) else bitAnd(byte, 15)
+  }
+}
+
+/// Returns the first nibble index (`0..=64`) where 33-byte keys [a] and [b] differ.
+///
+/// ## Params
+/// - [a]: First 33-byte key.
+/// - [b]: Second 33-byte key.
+///
+/// ## Returns
+/// `#some(nibble)` at the first mismatch, or `#none` when identical.
+trie_first_diff_nibble(a: [int], b: [int]) -> #none | #some(int) {
+  a0 = a[0] else #outOfBounds -> 0;
+  b0 = b[0] else #outOfBounds -> 0;
+  if a0 != b0 { #some(0) } else {
+    // Scan bytes `1..33` and inspect high nibble (`0xf0`) before low nibble.
+    found = loop i {
+      initial .diff_nib = -1;
+      while i < 32 && diff_nib < 0;
+      ba = a[1 + i] else #outOfBounds -> 0;
+      bb = b[1 + i] else #outOfBounds -> 0;
+      d = bitXor(ba, bb);
+      if d != 0 {
+        base = i * 2 + 1;
+        diff_nib' = if bitAnd(d, 240) != 0 then base else base + 1;
+      };
+    }.diff_nib;
+    if found < 0 { #none } else { #some(found) }
+  }
+}
+
+/// Returns `true` iff two 33-byte trie keys [a] and [b] are byte-identical.
+///
+/// ## Params
+/// - [a]: First key.
+/// - [b]: Second key.
+///
+/// ## Returns
+/// `true` iff all 33 bytes match.
+trie_key_eq(a: [int], b: [int]) -> bool {
+  match trie_first_diff_nibble(a, b) { #none -> true, #some(_) -> false }
+}
+
+/// Computes the canonical BLAKE3-256 digest for leaf `(key, count)`.
+///
+/// ## Params
+/// - [key]: 33-byte key.
+/// - [count]: Positive occurrence count.
+///
+/// ## Returns
+/// 32-byte [Digest] matching `merkle.rs::hash_leaf`.
+trie_hash_leaf(key: [int], count: int) -> Digest {
+  h0 = hasher_new(#zir).write_tag(tag_trie_leaf());
+  h1 = h0.write_bytes(key);
+  h1.write_u64(count).finish
+}
+
+/// Updates slot [idx] of [nodes] in place without keeping an `RC=2` fallback copy.
+///
+/// ## Params
+/// - [nodes]: Owned arena vector.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement [TrieNode].
+///
+/// ## Returns
+/// Updated `[TrieNode]` vector.
+trie_set_node(nodes: [TrieNode], idx: int, val: TrieNode) -> [TrieNode] {
+  empty_ns: [TrieNode] = [];
+  if idx < 0 || idx >= nodes.len { nodes } else { nodes.set(idx, val) else #outOfBounds -> empty_ns }
+}
+
+/// Reads the cached [Digest] of arena slot [idx] (`digest_zero()` for free slots).
+///
+/// ## Params
+/// - [trie]: Merkle trie.
+/// - [idx]: Arena index.
+///
+/// ## Returns
+/// Cached 32-byte [Digest].
+trie_node_digest(trie: FuncDigestTrie, idx: int) -> Digest {
+  def_n: TrieNode = #free(-1);
+  match trie.nodes[idx] else #outOfBounds -> def_n {
+    #leaf(lf) -> lf.digest,
+    #branch(b) -> b.digest,
+    #free(_) -> digest_zero(),
+  }
+}
+
+/// Allocates one [TrieNode] in [trie], reusing the intrusive free list when non-empty.
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [node]: Node payload to store.
+///
+/// ## Returns
+/// Tuple `(updated_trie, allocated_idx)`.
+trie_alloc_node(trie: FuncDigestTrie, node: TrieNode) -> (FuncDigestTrie, int) {
+  if trie.free_head >= 0 {
+    idx = trie.free_head;
+    def_n: TrieNode = #free(-1);
+    next_free = match trie.nodes[idx] else #outOfBounds -> def_n { #free(nxt) -> nxt, _ -> -1 };
+    updated = trie with { nodes = trie_set_node(trie.nodes, idx, node), free_head = next_free };
+    (updated, idx)
+  } else {
+    idx = trie.nodes.len;
+    (trie with { nodes = trie.nodes.push(node) }, idx)
+  }
+}
+
+/// Allocates a new leaf `(key, count)`, hashing immediately only when [rehash] is `true`.
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [key]: 33-byte leaf key.
+/// - [count]: Multiplicity count.
+/// - [rehash]: Whether to compute the leaf digest eagerly.
+///
+/// ## Returns
+/// Tuple `(updated_trie, leaf_idx)`.
+trie_alloc_leaf(trie: FuncDigestTrie, key: [int], count: int, rehash: bool) -> (FuncDigestTrie, int) {
+  d = if rehash then trie_hash_leaf(key, count) else digest_zero();
+  trie_alloc_node(trie, #leaf(TrieLeaf(key:, count:, digest: d)))
+}
+
+/// Returns arena slot [idx] to [trie]'s intrusive free list.
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [idx]: Slot index to free.
+///
+/// ## Returns
+/// Updated [FuncDigestTrie].
+trie_free_node(trie: FuncDigestTrie, idx: int) -> FuncDigestTrie {
+  trie with { nodes = trie_set_node(trie.nodes, idx, #free(trie.free_head)), free_head = idx }
+}
+
+/// Recomputes and stores the canonical BLAKE3-256 digest of branch [idx].
+///
+/// Commits to `TAG_TRIE_BRANCH`, `split_nibble`, and every populated child in ascending nibble order `0..16`.
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [idx]: Branch arena index.
+///
+/// ## Returns
+/// Updated [FuncDigestTrie].
+trie_rehash_branch(trie: FuncDigestTrie, idx: int) -> FuncDigestTrie {
+  def_n: TrieNode = #free(-1);
+  match trie.nodes[idx] else #outOfBounds -> def_n {
+    #branch(b) -> {
+      h0 = hasher_new(#zir).write_tag(tag_trie_branch()).write_tag(b.split_nibble);
+      h_fin = loop nib {
+        initial .h = h0;
+        while nib < 16;
+        child = b.children[nib] else #outOfBounds -> -1;
+        if child >= 0 {
+          h' = h.write_tag(nib).write_digest(trie_node_digest(trie, child));
+        };
+      }.h;
+      bd = h_fin.finish;
+      updated_b = b with { digest = bd };
+      trie with { nodes = trie_set_node(trie.nodes, idx, #branch(updated_b)) }
+    },
+    _ -> trie,
+  }
+}
+
+/// Rehashes every branch along ancestor [path] from deepest parent up to the root.
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [path]: Root-to-parent ancestor steps.
+///
+/// ## Returns
+/// Updated [FuncDigestTrie].
+trie_rehash_path(trie: FuncDigestTrie, path: [PathStep]) -> FuncDigestTrie {
+  def_step: PathStep = PathStep(branch: -1, nib: 0);
+  n = path.len;
+  loop i {
+    initial .cur = trie;
+    while i < n;
+    step = path[n - 1 - i] else #outOfBounds -> def_step;
+    cur' = trie_rehash_branch(cur, step.branch);
+  }.cur
+}
+
+/// Replaces the child pointer at the tail of [path] (or `root` when [path] is empty).
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [path]: Ancestor path above the replaced subtree.
+/// - [new_child]: Replacement node index.
+///
+/// ## Returns
+/// Updated [FuncDigestTrie].
+trie_replace_child(trie: FuncDigestTrie, path: [PathStep], new_child: int) -> FuncDigestTrie {
+  if path.len == 0 { trie with { root = new_child } } else {
+    def_step: PathStep = PathStep(branch: -1, nib: 0);
+    last = path[path.len - 1] else #outOfBounds -> def_step;
+    def_n: TrieNode = #free(-1);
+    match trie.nodes[last.branch] else #outOfBounds -> def_n {
+      #branch(b) -> {
+        nb = b with { children = set_int(b.children, last.nib, new_child) };
+        trie with { nodes = trie_set_node(trie.nodes, last.branch, #branch(nb)) }
+      },
+      _ -> trie,
+    }
+  }
+}
+
+/// Rehashes every leaf and branch of [trie] in a single iterative bottom-up postorder pass.
+///
+/// Used by `func_digest_trie_from_entries` to achieve $O(F)$ total hashes on bulk build.
+///
+/// ## Params
+/// - [trie]: Populated trie with unhashed nodes.
+///
+/// ## Returns
+/// Fully hashed [FuncDigestTrie].
+trie_rehash_all_iterative(trie: FuncDigestTrie) -> FuncDigestTrie {
+  if trie.root < 0 { trie } else {
+    empty_stk: [RehashTask] = [];
+    def_task: RehashTask = RehashTask(idx: -1, expanded: false);
+    def_n: TrieNode = #free(-1);
+    loop {
+      initial .cur = trie;
+      initial stk: [RehashTask] = [RehashTask(idx: trie.root, expanded: false)];
+      while stk.len > 0;
+      (rest, task) = stk.pop() else #empty -> (empty_stk, def_task);
+      match cur.nodes[task.idx] else #outOfBounds -> def_n {
+        #leaf(lf) -> {
+          // Hash leaf and store updated node digest.
+          nlf = lf with { digest = trie_hash_leaf(lf.key, lf.count) };
+          cur' = cur with { nodes = trie_set_node(cur.nodes, task.idx, #leaf(nlf)) };
+          stk' = rest;
+        },
+        #branch(b) -> if task.expanded {
+          cur' = trie_rehash_branch(cur, task.idx);
+          stk' = rest;
+        } else {
+          // Push postorder marker then all populated children.
+          stk1 = rest.push(RehashTask(idx: task.idx, expanded: true));
+          stk' = loop nib {
+            initial .acc = stk1;
+            while nib < 16;
+            c = b.children[nib] else #outOfBounds -> -1;
+            if c >= 0 {
+              acc' = acc.push(RehashTask(idx: c, expanded: false));
+            };
+          }.acc;
+        },
+        #free(_) -> {
+          stk' = rest;
+        },
+      };
+    }.cur
+  }
+}
+
+/// Allocates a 16-slot empty child table filled with `-1`.
+///
+/// ## Returns
+/// 16-element `[int]` of `-1` sentinels.
+trie_empty_children() -> [int] {
+  fill_ints(16, -1)
+}

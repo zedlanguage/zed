@@ -1,0 +1,191 @@
+//! Iterative call-graph construction. Mirrors `crates/zed-zir/src/hash.rs`. Region visits are scoped to the
+//! caller so shared regions contribute edges to every owner.
+//!
+//! Mirrors: crates/zed-zir/src/hash.rs.
+
+import zir.error.{ZirError};
+
+import zir.hash.scc_dead_scan.{all_child_regions};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{NodeKind};
+
+import ds.graph.{
+  DiGraph,
+  DiGraphBuilder,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+};
+
+import ds.id.{fill_ints, node_id, set_int};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+/// Returns the callee of a direct call node, or `-1` for any other node kind.
+///
+/// ## Params
+/// - [kind]: Node kind.
+/// - [f_count]: Number of functions.
+///
+/// ## Returns
+/// Callee [FuncId], or `-1`.
+///
+/// ## Fails
+/// - `#funcOutOfBounds` when the callee is not a function of the module.
+local direct_callee(kind: NodeKind, f_count: int) -> int | #err(ZirError) {
+  match kind {
+    #apply(#direct(callee)) -> if callee < 0 || callee >= f_count {
+      #err(#funcOutOfBounds(callee, f_count))
+    } else { callee },
+    _ -> -1,
+  }
+}
+
+/// Adds the call edges of one region's nodes and pushes their child regions.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [fid]: Caller function.
+/// - [nodes]: Nodes of the region.
+/// - [stk]: Region worklist.
+/// - [edges]: Call-graph builder so far.
+///
+/// ## Returns
+/// `(updated worklist, updated builder)`.
+///
+/// ## Fails
+/// - `#nodeOutOfBounds` for a node outside the module.
+/// - `#funcOutOfBounds` for a direct call to a missing function.
+local scan_region_calls(
+  m: ZirModule,
+  fid: FuncId,
+  nodes: [NodeId],
+  stk: [RegionId],
+  edges: DiGraphBuilder,
+) -> ([RegionId], DiGraphBuilder) | #err(ZirError) {
+  st = loop i {
+    initial .ok = true;
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .acc = stk;
+    initial .es = edges;
+    while ok && i < nodes.len;
+    nid = nodes[i] else #outOfBounds -> -1;
+    match m.nodes[nid] {
+      #outOfBounds -> {
+        ok' = false;
+        err_v' = #some(#nodeOutOfBounds(nid, m.nodes.len));
+      },
+      nd -> match direct_callee(nd.kind, m.funcs.len) {
+        #err(e) -> {
+          ok' = false;
+          err_v' = #some(e);
+        },
+        callee -> {
+          if callee >= 0 {
+            es' = digraph_builder_add_edge(es, node_id(fid), node_id(callee));
+          };
+          // Child regions are pushed in order and popped last-first, like the Rust worklist.
+          kids = all_child_regions(m, nd.kind);
+          acc' = loop j {
+            initial .a = acc;
+            while j < kids.len;
+            a' = a.push(kids[j] else #outOfBounds -> -1);
+          }.a;
+        },
+      },
+    };
+  };
+  match st.err_v { #some(e) -> #err(e), #none -> (st.acc, st.es) }
+}
+
+/// Adds the call edges of every region reachable from the body of [fid].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [fid]: Caller function.
+/// - [body]: Body region of [fid].
+/// - [seen0]: Per-region visit stamps.
+/// - [es0]: Call-graph builder so far.
+///
+/// ## Returns
+/// `(updated stamps, updated builder)`.
+///
+/// ## Fails
+/// - `#regionOutOfBounds` for a region outside the module.
+/// - Any error from [scan_region_calls].
+local scan_func_calls(m: ZirModule, fid: FuncId, body: RegionId, seen0: [int], es0: DiGraphBuilder) -> (
+  [int],
+  DiGraphBuilder,
+)
+  | #err(ZirError) {
+  // Stamps are `fid + 1`, so a fresh zero table never reads as visited.
+  stamp = fid + 1;
+  no_regions: [RegionId] = [];
+  st = loop {
+    initial .ok = true;
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .stk: [RegionId] = [body];
+    initial .seen = seen0;
+    initial .es = es0;
+    while ok && stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> (no_regions, -1);
+    mark = seen[rid] else #outOfBounds -> -1;
+    if rid < 0 || rid >= m.regions.len {
+      ok' = false;
+      err_v' = #some(#regionOutOfBounds(rid, m.regions.len));
+    } else if mark == stamp {
+      stk' = rest;
+    } else {
+      seen' = set_int(seen, rid, stamp);
+      no_nodes: [NodeId] = [];
+      nodes = match m.regions[rid] { #outOfBounds -> no_nodes, reg -> reg.nodes };
+      match scan_region_calls(m, fid, nodes, rest, es) {
+        #err(e) -> {
+          ok' = false;
+          err_v' = #some(e);
+        },
+        (stk2, es2) -> {
+          stk' = stk2;
+          es' = es2;
+        },
+      };
+    };
+  };
+  match st.err_v { #some(e) -> #err(e), #none -> (st.seen, st.es) }
+}
+
+/// Builds the direct-call graph of [m] over [FuncId] vertices.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::build_call_graph`. Each region is scanned once per function.
+///
+/// ## Params
+/// - [m]: Module.
+///
+/// ## Returns
+/// CSR call graph with one vertex per function.
+///
+/// ## Fails
+/// - Any error from [scan_func_calls].
+build_call_graph(m: ZirModule) -> DiGraph | #err(ZirError) {
+  st = loop fi {
+    initial .ok = true;
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .seen = fill_ints(m.regions.len, 0);
+    initial .es = digraph_builder_with_nodes(m.funcs.len);
+    while ok && fi < m.funcs.len;
+    body = match m.funcs[fi] { #outOfBounds -> -1, f -> f.body };
+    match scan_func_calls(m, fi, body, seen, es) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = #some(e);
+      },
+      (seen2, es2) -> {
+        seen' = seen2;
+        es' = es2;
+      },
+    };
+  };
+  match st.err_v { #some(e) -> #err(e), #none -> digraph_builder_build(st.es) }
+}

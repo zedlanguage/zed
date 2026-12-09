@@ -1,0 +1,374 @@
+//! Bounded-slot Revolve/Treeverse reverse segment advance, binomial midpoint splitting, and primal
+//! recomputation helpers (`zed/selfhost/zir/ad_vjp/theta_ckpt_rev_adv.zed`).
+//!
+//! Splits the advance/split/primal-recomputation half out of `crates/zed-zir/src/ad_vjp/theta_ckpt_rev.rs` so
+//! both reverse checkpoint modules stay strictly under `500` LOC.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/theta_ckpt_rev.rs.
+
+import zir.builder.{param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ad_vjp.builder.{
+  vb_create_region,
+  vb_emit_apply,
+  vb_emit_const_ty,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_emit_theta,
+  vb_expect_1,
+  vb_set_region_results,
+};
+
+import zir.ad_vjp.state.{VjpState};
+
+import zir.ad_vjp.theta_revolve.{emit_select_int};
+
+import span.types.{Span};
+
+/// Immutable type and callee metadata bundled for checkpointed `Theta` reversal.
+///
+/// ## Fields
+/// - [nid]: original `Theta` `NodeId`.
+/// - [max_slots]: maximum simultaneous checkpoint snapshots (`>= 1`).
+/// - [state_ty]: packed VJP primal state [ZirType].
+/// - [bar_ty]: packed state cotangent [ZirType].
+/// - [ckpt_ty]: single checkpoint entry `Tuple(Int, state_ty)`.
+/// - [ckpts_ty]: checkpoint stack `Array(ckpt_ty)`.
+/// - [step_primal_fid]: pure-primal step helper `FuncId`.
+/// - [step_vjp_fid]: single-step VJP helper `FuncId`.
+/// - [delta_fn]: Revolve optimal binomial split helper `FuncId`.
+struct CkptRevTypes {
+  nid: int,
+  max_slots: int,
+  state_ty: ZirType,
+  bar_ty: ZirType,
+  ckpt_ty: ZirType,
+  ckpts_ty: ZirType,
+  step_primal_fid: int,
+  step_vjp_fid: int,
+  delta_fn: int,
+}
+
+/// Invokes `step_vjp(s_val, bar_val) -> next_bar` inside [reg].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [reg]: enclosing `RegionId`.
+/// - [ctx]: [CkptRevTypes] metadata.
+/// - [s_val]: packed step-input primal state `ValueId`.
+/// - [bar_val]: packed output cotangent `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, next_bar_val)`.
+apply_step_vjp(st: VjpState, reg: int, ctx: CkptRevTypes, s_val: int, bar_val: int, span: Span) -> (
+  VjpState,
+  int,
+) {
+  call = vb_emit_apply(
+    st.builder,
+    reg,
+    #direct(ctx.step_vjp_fid),
+    [s_val, bar_val],
+    [edge_fact_typed(ctx.bar_ty)],
+    span,
+  );
+  res = vb_expect_1(call.b, call.vals, ctx.nid, "checkpointed step_vjp output");
+  (st with { builder = res.b }, res.val)
+}
+
+/// Emits the cache-miss advance branch: computes a lazy binomial split target if a slot is free and
+/// `gap >= 2`, advances primal state from `ck_t` to `target_t`, and either saves a midpoint checkpoint or
+/// differentiates step `cur_t`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [br]: advance `GammaBranch` `RegionId`.
+/// - [ctx]: [CkptRevTypes].
+/// - [ap]: `[cur_t, bar, ckpts, ck_t, ck_s, len]` branch parameters.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, [next_cur_t, next_bar, next_ckpts])`.
+emit_ckpt_advance_branch(st: VjpState, br: int, ctx: CkptRevTypes, ap: [int], span: Span) -> (
+  VjpState,
+  [int],
+) {
+  cur_t = ap[0] else #outOfBounds -> 0;
+  bar = ap[1] else #outOfBounds -> 0;
+  ckpts = ap[2] else #outOfBounds -> 0;
+  ck_t = ap[3] else #outOfBounds -> 0;
+  ck_s = ap[4] else #outOfBounds -> 0;
+  len = ap[5] else #outOfBounds -> 0;
+  gap = vb_emit_prim_ty(st.builder, br, #sub, [cur_t, ck_t], #int, span);
+  k2 = vb_emit_const_ty(gap.b, br, #int(2), #int, span);
+  cap = vb_emit_const_ty(k2.b, br, #int(ctx.max_slots), #int, span);
+  has_slot = vb_emit_prim_ty(cap.b, br, #lt, [len, cap.val], #bool, span);
+  gap_ge2 = vb_emit_prim_ty(has_slot.b, br, #ge, [gap.val, k2.val], #bool, span);
+  do_split = vb_emit_prim_ty(gap_ge2.b, br, #and, [has_slot.val, gap_ge2.val], #bool, span);
+  tgt = emit_lazy_split_target(
+    st with { builder = do_split.b },
+    br,
+    ctx,
+    do_split.val,
+    cur_t,
+    ck_t,
+    gap.val,
+    cap.val,
+    len,
+    span,
+  );
+  adv = emit_primal_advance_theta(tgt[0], br, ctx, ck_t, ck_s, tgt[1], span);
+  emit_split_or_diff_gamma(adv[0], br, ctx, do_split.val, cur_t, bar, ckpts, tgt[1], adv[1], span)
+}
+
+/// Lazily computes the binomial midpoint split target only when `do_split == true`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [br]: enclosing `RegionId`.
+/// - [ctx]: [CkptRevTypes].
+/// - [do_split]: split predicate `has_slot && gap >= 2`.
+/// - [cur_t]: target reverse step index.
+/// - [ck_t]: top checkpoint step index.
+/// - [gap]: `cur_t - ck_t`.
+/// - [cap]: `max_slots` constant.
+/// - [len]: current `ckpts.len`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, target_t_val)`.
+local emit_lazy_split_target(
+  st: VjpState,
+  br: int,
+  ctx: CkptRevTypes,
+  do_split: int,
+  cur_t: int,
+  ck_t: int,
+  gap: int,
+  cap: int,
+  len: int,
+  span: Span,
+) -> (VjpState, int) {
+  sp_i = param_spec_typed(#none, #int);
+  specs = [sp_i, sp_i, sp_i, sp_i, sp_i];
+  r_no = vb_create_region(st.builder, #gammaBranch, specs);
+  b1 = vb_set_region_results(r_no.b, r_no.rid, [r_no.params[0] else #outOfBounds -> 0]);
+  r_yes = vb_create_region(b1, #gammaBranch, specs);
+  mid = emit_binomial_split_target(
+    st with { builder = r_yes.b },
+    r_yes.rid,
+    ctx,
+    r_yes.params[1] else #outOfBounds -> 0,
+    r_yes.params[2] else #outOfBounds -> 0,
+    r_yes.params[3] else #outOfBounds -> 0,
+    r_yes.params[4] else #outOfBounds -> 0,
+    span,
+  );
+  b2 = vb_set_region_results(mid[0].builder, r_yes.rid, [mid[1]]);
+  g = vb_emit_gamma(
+    b2,
+    br,
+    do_split,
+    [cur_t, ck_t, gap, cap, len],
+    [r_no.rid, r_yes.rid],
+    [edge_fact_typed(#int)],
+    span,
+  );
+  (mid[0] with { builder = g.b }, g.vals[0] else #outOfBounds -> cur_t)
+}
+
+/// Computes `ck_t + clamp(revolve_delta(gap + 1, max_slots - len + 1), 1, gap - 1)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [br]: enclosing `RegionId`.
+/// - [ctx]: [CkptRevTypes].
+/// - [ck_t]: top checkpoint step index.
+/// - [gap]: `cur_t - ck_t`.
+/// - [cap]: `max_slots` constant.
+/// - [len]: current `ckpts.len`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, mid_t_val)`.
+local emit_binomial_split_target(
+  st: VjpState,
+  br: int,
+  ctx: CkptRevTypes,
+  ck_t: int,
+  gap: int,
+  cap: int,
+  len: int,
+  span: Span,
+) -> (VjpState, int) {
+  k1 = vb_emit_const_ty(st.builder, br, #int(1), #int, span);
+  free = vb_emit_prim_ty(k1.b, br, #sub, [cap, len], #int, span);
+  c_sub = vb_emit_prim_ty(free.b, br, #add, [free.val, k1.val], #int, span);
+  n_sub = vb_emit_prim_ty(c_sub.b, br, #add, [gap, k1.val], #int, span);
+  dc = vb_emit_apply(
+    n_sub.b,
+    br,
+    #direct(ctx.delta_fn),
+    [n_sub.val, c_sub.val],
+    [edge_fact_typed(#int)],
+    span,
+  );
+  raw_d = dc.vals[0] else #outOfBounds -> k1.val;
+  max_d = vb_emit_prim_ty(dc.b, br, #sub, [gap, k1.val], #int, span);
+  too_hi = vb_emit_prim_ty(max_d.b, br, #gt, [raw_d, max_d.val], #bool, span);
+  s_hi = emit_select_int(st with { builder = too_hi.b }, br, too_hi.val, max_d.val, raw_d, span);
+  too_lo = vb_emit_prim_ty(s_hi[0].builder, br, #lt, [s_hi[1], k1.val], #bool, span);
+  s_lo = emit_select_int(s_hi[0] with { builder = too_lo.b }, br, too_lo.val, k1.val, s_hi[1], span);
+  mid = vb_emit_prim_ty(s_lo[0].builder, br, #add, [ck_t, s_lo[1]], #int, span);
+  (s_lo[0] with { builder = mid.b }, mid.val)
+}
+
+/// Advances primal state from `(ck_t, ck_s)` forward to `target_t` via `step_primal`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [parent]: enclosing `RegionId`.
+/// - [ctx]: [CkptRevTypes].
+/// - [ck_t]: starting step index.
+/// - [ck_s]: starting packed state.
+/// - [target_t]: target step index (`> ck_t`).
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, s_at_target_t)`.
+local emit_primal_advance_theta(
+  st: VjpState,
+  parent: int,
+  ctx: CkptRevTypes,
+  ck_t: int,
+  ck_s: int,
+  target_t: int,
+  span: Span,
+) -> (VjpState, int) {
+  adv_specs = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, ctx.state_ty),
+    param_spec_typed(#none, #int),
+  ];
+  r_ab = vb_create_region(st.builder, #thetaBody, adv_specs);
+  ab0 = r_ab.params[0] else #outOfBounds -> 0;
+  ab1 = r_ab.params[1] else #outOfBounds -> 0;
+  ab2 = r_ab.params[2] else #outOfBounds -> 0;
+  step_ret_ty: ZirType = #tuple([#bool, ctx.state_ty]);
+  so = vb_emit_apply(
+    r_ab.b,
+    r_ab.rid,
+    #direct(ctx.step_primal_fid),
+    [ab1],
+    [edge_fact_typed(step_ret_ty)],
+    span,
+  );
+  ns = vb_emit_prim_ty(so.b, r_ab.rid, #tupleGet(1), [so.vals[0] else #outOfBounds -> 0], ctx.state_ty, span);
+  a1 = vb_emit_const_ty(ns.b, r_ab.rid, #int(1), #int, span);
+  nt = vb_emit_prim_ty(a1.b, r_ab.rid, #add, [ab0, a1.val], #int, span);
+  cont = vb_emit_prim_ty(nt.b, r_ab.rid, #lt, [nt.val, ab2], #bool, span);
+  b1 = vb_set_region_results(cont.b, r_ab.rid, [cont.val, nt.val, ns.val, ab2]);
+  th = vb_emit_theta(
+    b1,
+    parent,
+    r_ab.rid,
+    [ck_t, ck_s, target_t],
+    [edge_fact_typed(#int), edge_fact_typed(ctx.state_ty), edge_fact_typed(#int)],
+    span,
+  );
+  (st with { builder = th.b }, th.vals[1] else #outOfBounds -> ck_s)
+}
+
+/// Saves midpoint checkpoint `(target_t, s_target)` when `do_split == true`, or differentiates step `cur_t`
+/// via `step_vjp` and decrements `cur_t` otherwise.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [br]: enclosing `RegionId`.
+/// - [ctx]: [CkptRevTypes].
+/// - [do_split]: split predicate.
+/// - [cur_t]: current reverse step index.
+/// - [bar]: current state cotangent.
+/// - [ckpts]: checkpoint stack.
+/// - [target_t]: reached step index (`mid_t` or `cur_t`).
+/// - [s_target]: primal state at `target_t`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, [next_cur_t, next_bar, next_ckpts])`.
+local emit_split_or_diff_gamma(
+  st: VjpState,
+  br: int,
+  ctx: CkptRevTypes,
+  do_split: int,
+  cur_t: int,
+  bar: int,
+  ckpts: int,
+  target_t: int,
+  s_target: int,
+  span: Span,
+) -> (VjpState, [int]) {
+  f_specs = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, ctx.bar_ty),
+    param_spec_typed(#none, ctx.ckpts_ty),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, ctx.state_ty),
+  ];
+  // False branch (`do_split == false`): differentiate at `cur_t` and step backward.
+  r_diff = vb_create_region(st.builder, #gammaBranch, f_specs);
+  nb = apply_step_vjp(
+    st with { builder = r_diff.b },
+    r_diff.rid,
+    ctx,
+    r_diff.params[4] else #outOfBounds -> 0,
+    r_diff.params[1] else #outOfBounds -> 0,
+    span,
+  );
+  d1 = vb_emit_const_ty(nb[0].builder, r_diff.rid, #int(1), #int, span);
+  nct = vb_emit_prim_ty(
+    d1.b,
+    r_diff.rid,
+    #sub,
+    [r_diff.params[0] else #outOfBounds -> 0, d1.val],
+    #int,
+    span,
+  );
+  b1 = vb_set_region_results(nct.b, r_diff.rid, [nct.val, nb[1], r_diff.params[2] else #outOfBounds -> 0]);
+  // True branch (`do_split == true`): push midpoint checkpoint `(target_t, s_target)`.
+  r_save = vb_create_region(b1, #gammaBranch, f_specs);
+  entry = vb_emit_prim_ty(
+    r_save.b,
+    r_save.rid,
+    #tupleMake,
+    [r_save.params[3] else #outOfBounds -> 0, r_save.params[4] else #outOfBounds -> 0],
+    ctx.ckpt_ty,
+    span,
+  );
+  pushed = vb_emit_prim_ty(
+    entry.b,
+    r_save.rid,
+    #arrayPush,
+    [r_save.params[2] else #outOfBounds -> 0, entry.val],
+    ctx.ckpts_ty,
+    span,
+  );
+  b2 = vb_set_region_results(
+    pushed.b,
+    r_save.rid,
+    [r_save.params[0] else #outOfBounds -> 0, r_save.params[1] else #outOfBounds -> 0, pushed.val],
+  );
+  g = vb_emit_gamma(
+    b2,
+    br,
+    do_split,
+    [cur_t, bar, ckpts, target_t, s_target],
+    [r_diff.rid, r_save.rid],
+    [edge_fact_typed(#int), edge_fact_typed(ctx.bar_ty), edge_fact_typed(ctx.ckpts_ty)],
+    span,
+  );
+  (nb[0] with { builder = g.b }, g.vals)
+}

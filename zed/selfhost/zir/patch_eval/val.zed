@@ -1,0 +1,449 @@
+//! Leaf value types, failure-atom IDs, checked 64-bit arithmetic, sorted integer map/set helpers, and
+//! slot-edit folding for `PatchPlan` evaluation (`zed/selfhost/zir/patch_eval/val.zed`).
+//!
+//! Mirrors the core scalar/value/fold definitions of `crates/zed-zir/src/patch_eval.rs` (`PATCH_EVAL_ATOM_*`,
+//! `PatchEvalAtoms`, `PatchEvalVal`, `EvalFoldSlot`, `fold_eval_edits`, `apply_eval_update`) in a strictly
+//! acyclic leaf module shared by `patch_eval`, `patch_dynamic_eval`, and `patch_interp`.
+//!
+//! Mirrors: crates/zed-zir/src/patch_eval.rs
+
+import zir.patch.{PatchEditSpec, PatchUpdateOp};
+
+import zir.arr.{OptInt, opt_int_or};
+
+/// Canonical `#exists` atom ID matching `zed-rt::PATCH_ATOM_EXISTS` (`0x1001`).
+///
+/// ## Returns
+/// Integer atom ID `4097`.
+patch_eval_atom_exists() -> int = 4097;
+
+/// Canonical `#missing` atom ID matching `zed-rt::PATCH_ATOM_MISSING` (`0x1002`).
+///
+/// ## Returns
+/// Integer atom ID `4098`.
+patch_eval_atom_missing() -> int = 4098;
+
+/// Canonical `#outOfBounds` atom ID matching `zed-rt::PATCH_ATOM_OUT_OF_BOUNDS` (`3`).
+///
+/// ## Returns
+/// Integer atom ID `3`.
+patch_eval_atom_oob() -> int = 3;
+
+/// Arithmetic overflow atom ID emitted on checked 64-bit integer overflow (`2`).
+///
+/// ## Returns
+/// Integer atom ID `2`.
+patch_eval_atom_overflow() -> int = 2;
+
+/// Configurable failure atom IDs for `eval_patch_plan` and `eval_splice_plan`.
+///
+/// ## Fields
+/// - [exists]: `#exists` atom ID.
+/// - [missing]: `#missing` atom ID.
+/// - [out_of_bounds]: `#outOfBounds` atom ID.
+struct PatchEvalAtoms { exists: int, missing: int, out_of_bounds: int }
+
+/// Scalar integer or loose failure atom stored in evaluated collections.
+///
+/// ## Variants
+/// - [#intVal]: normal signed 64-bit integer value.
+/// - [#atomVal]: loose failure atom or user atom ID carried as data.
+type PatchEvalVal = #intVal(int) | #atomVal(int);
+
+/// Optional [PatchEvalVal] wrapper.
+///
+/// ## Variants
+/// - [#none]: absent value.
+/// - [#some]: present [PatchEvalVal].
+type OptPatchEvalVal = #none | #some(PatchEvalVal);
+
+/// Key-value pair in an ordered ascending map (`BTreeMap<i64, PatchEvalVal>`).
+///
+/// ## Fields
+/// - [key]: signed integer map key (strictly ascending across the array).
+/// - [val]: mapped [PatchEvalVal].
+struct EvalMapEntry { key: int, val: PatchEvalVal }
+
+/// Origin-keyed entry in an evaluated `Seq` (`(origin_key, PatchEvalVal)`).
+///
+/// ## Fields
+/// - [origin_key]: persistent integer origin key.
+/// - [val]: stored [PatchEvalVal].
+struct EvalSeqEntry { origin_key: int, val: PatchEvalVal }
+
+/// Internal per-key fold state mirroring `patch_eval::EvalFoldSlot`.
+///
+/// ## Variants
+/// - [#absent]: key is absent.
+/// - [#present]: key holds a normal integer value.
+/// - [#failed]: key holds a sticky loose failure atom ID.
+type EvalFoldSlot = #absent | #present(int) | #failed(int);
+
+/// Returns canonical failure atom IDs matching `PatchEvalAtoms::canonical()`.
+///
+/// ## Returns
+/// Default [PatchEvalAtoms] (`4097`, `4098`, `3`).
+patch_eval_atoms_canonical() -> PatchEvalAtoms = PatchEvalAtoms(
+  exists: patch_eval_atom_exists(),
+  missing: patch_eval_atom_missing(),
+  out_of_bounds: patch_eval_atom_oob(),
+);
+
+/// Compares two [PatchEvalAtoms] records for equality.
+///
+/// ## Params
+/// - [a]: first atom configuration.
+/// - [b]: second atom configuration.
+///
+/// ## Returns
+/// `true` iff all three atom IDs match.
+patch_eval_atoms_eq(a: PatchEvalAtoms, b: PatchEvalAtoms) -> bool = a.exists == b.exists
+  && a.missing == b.missing
+  && a.out_of_bounds == b.out_of_bounds;
+
+/// Compares two [PatchEvalVal] values for structural equality.
+///
+/// ## Params
+/// - [a]: first value.
+/// - [b]: second value.
+///
+/// ## Returns
+/// `true` iff both carry equal tags and integers.
+patch_eval_val_eq(a: PatchEvalVal, b: PatchEvalVal) -> bool = match a {
+  #intVal(va) -> match b { #intVal(vb) -> va == vb, #atomVal(_) -> false },
+  #atomVal(aa) -> match b { #intVal(_) -> false, #atomVal(ab) -> aa == ab },
+};
+
+/// Compares two [OptPatchEvalVal] values for structural equality.
+///
+/// ## Params
+/// - [a]: first optional value.
+/// - [b]: second optional value.
+///
+/// ## Returns
+/// `true` iff both are `#none` or wrap equal [PatchEvalVal]s.
+opt_patch_eval_val_eq(a: OptPatchEvalVal, b: OptPatchEvalVal) -> bool = match a {
+  #none -> match b { #none -> true, #some(_) -> false },
+  #some(va) -> match b { #none -> false, #some(vb) -> patch_eval_val_eq(va, vb) },
+};
+
+/// Returns signed 64-bit minimum integer `i64::MIN` (`-2^63`).
+///
+/// ## Returns
+/// Exact integer `-9223372036854775808`.
+i64_min_val() -> int = -9223372036854775807 - 1;
+
+/// Returns signed 64-bit maximum integer `i64::MAX` (`2^63 - 1`).
+///
+/// ## Returns
+/// Exact integer `9223372036854775807`.
+i64_max_val() -> int = 9223372036854775807;
+
+/// Performs checked signed 64-bit addition matching Rust `i64::checked_add`.
+///
+/// ## Params
+/// - [a]: first operand.
+/// - [b]: second operand.
+///
+/// ## Returns
+/// `#some(a + b)` when inside `[i64::MIN, i64::MAX]`, else `#none`.
+checked_i64_add(a: int, b: int) -> OptInt {
+  s = a + b;
+  if s >= i64_min_val() && s <= i64_max_val() then #some(s) else #none
+}
+
+/// Performs checked signed 64-bit multiplication matching Rust `i64::checked_mul`.
+///
+/// ## Params
+/// - [a]: first operand.
+/// - [b]: second operand.
+///
+/// ## Returns
+/// `#some(a * b)` when inside `[i64::MIN, i64::MAX]`, else `#none`.
+checked_i64_mul(a: int, b: int) -> OptInt {
+  p = a * b;
+  if p >= i64_min_val() && p <= i64_max_val() then #some(p) else #none
+}
+
+/// Converts an [OptPatchEvalVal] into an [EvalFoldSlot].
+///
+/// ## Params
+/// - [opt]: optional existing value.
+///
+/// ## Returns
+/// Corresponding [EvalFoldSlot].
+eval_fold_slot_from_opt(opt: OptPatchEvalVal) -> EvalFoldSlot = match opt {
+  #none -> #absent,
+  #some(v) -> match v { #intVal(n) -> #present(n), #atomVal(id) -> #failed(id) },
+};
+
+/// Converts an [EvalFoldSlot] back into an [OptPatchEvalVal].
+///
+/// ## Params
+/// - [slot]: completed fold slot.
+///
+/// ## Returns
+/// `#none` for `#absent`, `#some(#intVal(n))`, or `#some(#atomVal(id))`.
+eval_fold_slot_into_opt(slot: EvalFoldSlot) -> OptPatchEvalVal = match slot {
+  #absent -> #none,
+  #present(n) -> #some(#intVal(n)),
+  #failed(id) -> #some(#atomVal(id)),
+};
+
+/// Applies a deterministic [PatchUpdateOp] to integer [old], returning `#failed(2)` on overflow.
+///
+/// ## Params
+/// - [old]: existing integer value.
+/// - [op]: update kernel to evaluate.
+///
+/// ## Returns
+/// Resulting [EvalFoldSlot].
+apply_eval_update(old: int, op: PatchUpdateOp) -> EvalFoldSlot = match op {
+  #identity -> #present(old),
+  #addConst(d) -> match checked_i64_add(old, d) {
+    #some(v) -> #present(v),
+    #none -> #failed(patch_eval_atom_overflow()),
+  },
+  #mulConst(m) -> match checked_i64_mul(old, m) {
+    #some(v) -> #present(v),
+    #none -> #failed(patch_eval_atom_overflow()),
+  },
+  #emitFailureAtom(id) -> #failed(id),
+};
+
+/// Returns a default [PatchEditSpec] used as the fallback value of unreachable bounds checks.
+///
+/// ## Returns
+/// Sentinel [PatchEditSpec].
+local val_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Advances one [EvalFoldSlot] step across [edit] with sticky failure preservation.
+///
+/// ## Params
+/// - [state]: current fold slot.
+/// - [edit]: edit specification to apply.
+/// - [atoms]: configured `#exists` / `#missing` atom IDs.
+///
+/// ## Returns
+/// Updated [EvalFoldSlot].
+local step_fold_slot(
+  state: EvalFoldSlot,
+  edit: PatchEditSpec,
+  atoms: PatchEvalAtoms,
+) -> EvalFoldSlot = match edit.kind {
+  // `#set` unconditionally repairs any prior sticky failure atom.
+  #set -> #present(opt_int_or(edit.value, 0)),
+  #insert -> match state {
+    #absent -> #present(opt_int_or(edit.value, 0)),
+    #present(_) -> #failed(atoms.exists),
+    #failed(a) -> #failed(a),
+  },
+  #delete -> match state {
+    #present(_) -> #absent,
+    #absent -> #failed(atoms.missing),
+    #failed(a) -> #failed(a),
+  },
+  #update -> match state {
+    #present(old) -> {
+      op = match edit.update_op { #none -> #identity, #some(u) -> u };
+      apply_eval_update(old, op)
+    },
+    #absent -> #failed(atoms.missing),
+    #failed(a) -> #failed(a),
+  },
+};
+
+/// Folds `edits[start..end]` in ascending rank order starting from [init_slot].
+///
+/// ## Params
+/// - [init_slot]: initial [EvalFoldSlot] before the group.
+/// - [edits]: edit array.
+/// - [start]: inclusive start index.
+/// - [end]: exclusive end index.
+/// - [atoms]: configured failure atom IDs.
+///
+/// ## Returns
+/// Final [EvalFoldSlot] after folding every edit in `[start..end)`.
+fold_eval_edits_slice(
+  init_slot: EvalFoldSlot,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  atoms: PatchEvalAtoms,
+) -> EvalFoldSlot = loop {
+  initial idx = start;
+  initial .state = init_slot;
+  while idx < end;
+  edit = edits[idx] else #outOfBounds -> val_edit_sentinel();
+  state' = step_fold_slot(state, edit, atoms);
+  idx' = idx + 1;
+}.state;
+
+/// Folds an entire [edits] slice starting from [init_slot].
+///
+/// ## Params
+/// - [init_slot]: initial [EvalFoldSlot].
+/// - [edits]: full edit slice.
+/// - [atoms]: configured failure atom IDs.
+///
+/// ## Returns
+/// Final [EvalFoldSlot].
+fold_eval_edits(
+  init_slot: EvalFoldSlot,
+  edits: [PatchEditSpec],
+  atoms: PatchEvalAtoms,
+) -> EvalFoldSlot = fold_eval_edits_slice(init_slot, edits, 0, edits.len, atoms);
+
+/// Returns a sentinel [EvalMapEntry] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Default [EvalMapEntry] used as a bounds-check fallback value.
+local map_entry_sentinel() -> EvalMapEntry = EvalMapEntry(key: 0, val: #intVal(0));
+
+/// Finds the lower-bound index for [key] inside sorted ascending map [entries].
+///
+/// ## Params
+/// - [entries]: sorted ascending [EvalMapEntry] array.
+/// - [key]: lookup integer key.
+///
+/// ## Returns
+/// Smallest index `i` with `entries[i].key >= key`, or `entries.len`.
+local eval_map_lower_bound(entries: [EvalMapEntry], key: int) -> int = loop {
+  initial .lo = 0;
+  initial hi = entries.len;
+  while lo < hi;
+  mid = lo + (hi - lo) div 2;
+  mk = (entries[mid] else #outOfBounds -> map_entry_sentinel()).key;
+  if mk < key {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.lo;
+
+/// Looks up [key] in sorted ascending map [entries] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [entries]: sorted ascending [EvalMapEntry] array.
+/// - [key]: lookup key.
+///
+/// ## Returns
+/// `#some(val)` on hit, or `#none` when absent.
+eval_map_get(entries: [EvalMapEntry], key: int) -> OptPatchEvalVal {
+  pos = eval_map_lower_bound(entries, key);
+  if pos < entries.len {
+    cur = entries[pos] else #outOfBounds -> map_entry_sentinel();
+    if cur.key == key then #some(cur.val) else #none
+  } else { #none }
+}
+
+/// Inserts or overwrites `(key, val)` in sorted ascending map [entries].
+///
+/// ## Params
+/// - [entries]: sorted ascending [EvalMapEntry] array.
+/// - [key]: target key.
+/// - [val]: value to store.
+///
+/// ## Returns
+/// Updated sorted ascending [EvalMapEntry] array.
+eval_map_insert(entries: [EvalMapEntry], key: int, val: PatchEvalVal) -> [EvalMapEntry] {
+  pos = eval_map_lower_bound(entries, key);
+  if pos < entries.len && (entries[pos] else #outOfBounds -> map_entry_sentinel()).key == key {
+    entries.set(pos, EvalMapEntry(key:, val:)) else #outOfBounds -> []
+  } else if pos == entries.len {
+    // Appending past the largest key is O(1), so ascending-key build loops stay linear.
+    entries.push(EvalMapEntry(key:, val:))
+  } else {
+    loop i {
+      initial .out: [EvalMapEntry] = [];
+      while i < entries.len + 1;
+      item = if i < pos then (entries[i] else #outOfBounds -> map_entry_sentinel()) else if i
+        == pos then EvalMapEntry(key:, val:) else (entries[i - 1] else #outOfBounds -> map_entry_sentinel());
+      out' = out.push(item);
+    }.out
+  }
+}
+
+/// Removes [key] from sorted ascending map [entries] if present.
+///
+/// ## Params
+/// - [entries]: sorted ascending [EvalMapEntry] array.
+/// - [key]: key to remove.
+///
+/// ## Returns
+/// Updated sorted ascending [EvalMapEntry] array.
+eval_map_remove(entries: [EvalMapEntry], key: int) -> [EvalMapEntry] {
+  pos = eval_map_lower_bound(entries, key);
+  if pos < entries.len && (entries[pos] else #outOfBounds -> map_entry_sentinel()).key == key {
+    loop i {
+      initial .out: [EvalMapEntry] = [];
+      while i < entries.len;
+      if i != pos {
+        out' = out.push(entries[i] else #outOfBounds -> map_entry_sentinel());
+      };
+    }.out
+  } else { entries }
+}
+
+/// Compares two sorted ascending `[EvalMapEntry]` maps for exact equality.
+///
+/// ## Params
+/// - [a]: first map.
+/// - [b]: second map.
+///
+/// ## Returns
+/// `true` iff lengths, keys, and values all match identically.
+eval_map_eq(a: [EvalMapEntry], b: [EvalMapEntry]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ea = a[i] else #outOfBounds -> map_entry_sentinel();
+    eb = b[i] else #outOfBounds -> map_entry_sentinel();
+    ok' = ea.key == eb.key && patch_eval_val_eq(ea.val, eb.val);
+  }.ok
+};
+
+/// Finds the lower-bound index for [key] inside sorted ascending integer set [keys].
+///
+/// ## Params
+/// - [keys]: sorted ascending `[int]` array.
+/// - [key]: lookup key.
+///
+/// ## Returns
+/// Smallest index `i` with `keys[i] >= key`, or `keys.len`.
+local sorted_set_lower_bound(keys: [int], key: int) -> int = loop {
+  initial .lo = 0;
+  initial hi = keys.len;
+  while lo < hi;
+  mid = lo + (hi - lo) div 2;
+  mv = keys[mid] else #outOfBounds -> 0;
+  if mv < key {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.lo;
+
+/// Returns `true` iff [key] is present in sorted ascending integer set [keys].
+///
+/// ## Params
+/// - [keys]: sorted ascending `[int]` set.
+/// - [key]: lookup key.
+///
+/// ## Returns
+/// `true` on membership hit.
+sorted_set_contains(keys: [int], key: int) -> bool {
+  pos = sorted_set_lower_bound(keys, key);
+  pos < keys.len && (keys[pos] else #outOfBounds -> key + 1) == key
+}

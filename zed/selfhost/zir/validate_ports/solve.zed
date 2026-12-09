@@ -1,0 +1,290 @@
+//! SCC-by-SCC driver of the parametric port-state solver.
+//!
+//! Mirrors `ParametricSolver::{solve_all, solve_scc, summarize_scc_regions}` of
+//! `crates/zed-zir/src/validate_ports/summary.rs`. SCCs are solved in the callee-first order of the call
+//! graph, so every call to an earlier SCC can be instantiated from that SCC's stored summary.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/summary.rs.
+
+import zir.validate_ports.linearity.{summarize_region};
+
+import zir.validate_ports.poly.{solver_assign_poly_slots};
+
+import zir.validate_ports.solver_wire.{solver_wire_scc_edges};
+
+import zir.validate_ports.state_graph.{empty_callable_info};
+
+import zir.validate_ports.state_graph_dfs.{OuterLamRef};
+
+import zir.validate_ports.summary_check.{solver_materialize_and_check_scc};
+
+import zir.validate_ports.tokens.{empty_region_state_summary};
+
+import zir.validate_ports.type_check_ext.{
+  solver_check_escaping_lambda_state,
+  solver_check_non_token_origins,
+  solver_scc_has_internal_call,
+  solver_store_scc_summaries,
+};
+
+import zir.validate_ports.types.{
+  MSG_LAM_OUTER,
+  ParametricSolver,
+  PolySlotAssign,
+  PolyViolTable,
+  PortViolation,
+  poly_viol_table_empty,
+  poly_viol_table_set_if_absent,
+  port_err,
+};
+
+import intern.interner.{SymId, sym_id};
+
+import ds.id.{NodeId, node_id};
+
+import zir.arr.{get_bool, get_int, sort_dedup_ints};
+
+import zir.ir_ids.{RegionId};
+
+import zir.error.{ZirError};
+
+/// Solves every SCC, then checks escaping lambdas and non-token origins, mirroring
+/// `ParametricSolver::solve_all`.
+///
+/// ## Params
+/// - [s]: Fresh [ParametricSolver](types.zed).
+///
+/// ## Returns
+/// `#ok` when the module is port-linear.
+///
+/// ## Fails
+/// `#portStateViolation` for the first violation found.
+solver_solve_all(s: ParametricSolver) -> #ok | #err(ZirError) {
+  n_scc = s.idx.sccs.components.len;
+  (s1, err) = loop si {
+    initial cur = s;
+    initial err: #none | #some(ZirError) = #none;
+    while si < n_scc && match err { #none -> true, _ -> false };
+    match solve_scc(cur, si) {
+      #ok(nxt) -> {
+        cur' = nxt;
+      },
+      #err(e) -> {
+        err' = #some(e);
+      },
+    };
+    (cur, err)
+  };
+  match err {
+    #some(e) -> #err(e),
+    #none -> {
+      // Escaping lambdas are checked once every SCC has its final state flags.
+      lam_err = loop cid {
+        initial le: #none | #some(ZirError) = #none;
+        while cid < s1.idx.callables.len && match le { #none -> true, _ -> false };
+        le' = match solver_check_escaping_lambda_state(s1, cid) { #err(e) -> #some(e), #ok -> #none };
+        le
+      };
+      match lam_err { #some(e) -> #err(e), #none -> solver_check_non_token_origins(s1) }
+    },
+  }
+}
+
+/// Solves one SCC, mirroring `ParametricSolver::solve_scc`.
+///
+/// Steps: wire the SCC, materialize and check its state types, assign polymorphic slots, check outer lambda
+/// references, summarize every region, then store the member summaries.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [scc_idx]: SCC to solve.
+///
+/// ## Returns
+/// `#ok(updated_solver)`.
+///
+/// ## Fails
+/// `#portStateViolation` for the first violation found in the SCC.
+local solve_scc(s: ParametricSolver, scc_idx: int) -> #ok(ParametricSolver) | #err(ZirError) {
+  empty_n: [NodeId] = [];
+  members: [NodeId] = s.idx.sccs.components[scc_idx] else #outOfBounds -> empty_n;
+  comp = loop i {
+    initial acc: [int] = [];
+    while i < members.len;
+    acc' = acc.push((members[i] else #outOfBounds -> node_id(-1)).raw);
+    acc
+  };
+  s1 = solver_wire_scc_edges(s, scc_idx, comp);
+  match solver_materialize_and_check_scc(s1, scc_idx, comp) {
+    #err(e) -> #err(e),
+    #ok(s2) -> {
+      (s3, assign) = solver_assign_poly_slots(s2, comp);
+      match check_outer_lam_refs(s3, comp, assign.violations) {
+        #err(e) -> #err(e),
+        #ok(tbl) -> match summarize_scc_regions(s3, comp, tbl) {
+          #err(e) -> #err(e),
+          #ok((s4, tbl2)) -> finish_scc(s4, scc_idx, comp, assign with { violations = tbl2 }),
+        },
+      }
+    },
+  }
+}
+
+/// Checks each value a member's lambda body reads from an enclosing region: a fixed-state value is an
+/// immediate error, and a polymorphic one records `MSG_LAM_OUTER` on its slot. This is the
+/// `callable_outer_lam_refs` loop of `solve_scc`.
+///
+/// ## Params
+/// - [s]: Solver after slot assignment.
+/// - [comp]: Callable indices in the SCC.
+/// - [tbl]: Polymorphic violation table.
+///
+/// ## Returns
+/// `#ok(updated_table)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_LAM_OUTER` for a fixed-state outer reference.
+local check_outer_lam_refs(s: ParametricSolver, comp: [int], tbl: PolyViolTable) -> #ok(PolyViolTable)
+  | #err(ZirError) {
+  empty_refs: [OuterLamRef] = [];
+  (vt, err) = loop ci {
+    initial vt = tbl;
+    initial err: #none | #some(ZirError) = #none;
+    while ci < comp.len && match err { #none -> true, _ -> false };
+    refs = s.idx.callable_outer_lam_refs.get(get_int(comp, ci, -1)) else #notFound -> empty_refs;
+    (vt', err') = loop ri {
+      initial v2 = vt;
+      initial e2: #none | #some(ZirError) = #none;
+      while ri < refs.len && match e2 { #none -> true, _ -> false };
+      r = refs[ri] else #outOfBounds -> OuterLamRef(lam_reg: -1, lam_nid: -1, value: -1);
+      if get_bool(s.state, r.value, false) {
+        e2' = #some(port_err(r.lam_reg, r.lam_nid, r.value, MSG_LAM_OUTER));
+      } else {
+        viol = PortViolation(region: r.lam_reg, node: r.lam_nid, value: r.value, reason: MSG_LAM_OUTER);
+        v2' = poly_viol_table_set_if_absent(v2, get_int(s.val_poly_slot, r.value, -1), viol);
+      };
+      (v2, e2)
+    };
+    (vt, err)
+  };
+  match err { #some(e) -> #err(e), #none -> #ok(vt) }
+}
+
+/// Summarizes every region of every member in [comp], storing each summary in `region_sums`, mirroring
+/// `ParametricSolver::summarize_scc_regions`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [comp]: Callable indices in the SCC.
+/// - [tbl]: Polymorphic violation table.
+///
+/// ## Returns
+/// `#ok((updated_solver, updated_table))`.
+///
+/// ## Fails
+/// `#portStateViolation` for the first fixed-state linearity error.
+local summarize_scc_regions(s: ParametricSolver, comp: [int], tbl: PolyViolTable) -> #ok(
+  (ParametricSolver, PolyViolTable),
+)
+  | #err(ZirError) {
+  empty_r: [RegionId] = [];
+  (s1, vt, err) = loop ci {
+    initial cur = s;
+    initial vt = tbl;
+    initial err: #none | #some(ZirError) = #none;
+    while ci < comp.len && match err { #none -> true, _ -> false };
+    regs: [RegionId] = cur.idx.callable_regions[get_int(comp, ci, -1)] else #outOfBounds -> empty_r;
+    (cur', vt', err') = loop ri {
+      initial c = cur;
+      initial v2 = vt;
+      initial e2: #none | #some(ZirError) = #none;
+      while ri < regs.len && match e2 { #none -> true, _ -> false };
+      rid = get_int(regs, ri, -1);
+      match summarize_region(c.m, c.idx, c.summaries, rid, c.state, c.val_poly_slot, c.region_sums, v2) {
+        #err(e) -> {
+          e2' = #some(e);
+        },
+        #ok((sum, sums, pv)) -> {
+          c' = c with { region_sums = sums.set(rid, sum) };
+          v2' = pv;
+        },
+      };
+      (c, v2, e2)
+    };
+    (cur, vt, err)
+  };
+  match err { #some(e) -> #err(e), #none -> #ok((s1, vt)) }
+}
+
+/// Collects the root ports minted by the SCC's members, stores the member summaries, and re-summarizes the
+/// SCC when a member both mints a root port and is called from inside the SCC. This is the tail of
+/// `solve_scc`.
+///
+/// Rust moves the stored violation table out (`mem::take`) during the re-summarize only to satisfy the borrow
+/// checker; [summarize_region](linearity.zed) never reads `scc_poly_violations`, so this port passes the
+/// table directly.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [scc_idx]: SCC being solved.
+/// - [comp]: Callable indices in the SCC.
+/// - [assign]: Slot assignment with the final violation table.
+///
+/// ## Returns
+/// `#ok(updated_solver)`.
+///
+/// ## Fails
+/// `#portStateViolation` from the re-summarize pass.
+local finish_scc(s: ParametricSolver, scc_idx: int, comp: [int], assign: PolySlotAssign) -> #ok(
+  ParametricSolver,
+)
+  | #err(ZirError) {
+  minted = scc_minted_ports(s, comp);
+  // Member summaries now carry the minted ports, so internal calls must be re-checked against them.
+  recheck = minted.len > 0 && solver_scc_has_internal_call(s, scc_idx, comp);
+  s1 = solver_store_scc_summaries(s, scc_idx, comp, assign, minted);
+  if !recheck { #ok(s1) } else {
+    viols = s1.scc_poly_violations.get(scc_idx) else #notFound -> poly_viol_table_empty();
+    match summarize_scc_regions(s1, comp, viols) {
+      #err(e) -> #err(e),
+      #ok((s2, v2)) -> #ok(s2 with { scc_poly_violations = s2.scc_poly_violations.set(scc_idx, v2) }),
+    }
+  }
+}
+
+/// Returns the sorted, deduplicated root ports consumed from outside by the members' bodies, keeping at most
+/// two. Call sites reject a callee that mints more than one port (`MSG_ROOT_MULTI`), so two witnesses are
+/// enough.
+///
+/// ## Params
+/// - [s]: Solver after the SCC's regions are summarized.
+/// - [comp]: Callable indices in the SCC.
+///
+/// ## Returns
+/// Up to two `SymId`s in increasing order.
+local scc_minted_ports(s: ParametricSolver, comp: [int]) -> [SymId] {
+  all = loop ci {
+    initial acc: [int] = [];
+    while ci < comp.len;
+    info = s.idx.callables[get_int(comp, ci, -1)] else #outOfBounds -> empty_callable_info();
+    rs = s.region_sums.get(info.body) else #notFound -> empty_region_state_summary();
+    ks = rs.fixed.consumed_outer.keys();
+    // Odd token keys encode root ports (`p * 2 + 1`).
+    acc' = loop ki {
+      initial a = acc;
+      while ki < ks.len;
+      k = get_int(ks, ki, 0);
+      if k mod 2 == 1 {
+        a' = a.push(k div 2);
+      };
+      a
+    };
+    acc
+  };
+  uniq = sort_dedup_ints(all);
+  loop i {
+    initial out: [SymId] = [];
+    while i < min(2, uniq.len);
+    out' = out.push(sym_id(get_int(uniq, i, -1)));
+    out
+  }
+}

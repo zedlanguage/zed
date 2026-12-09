@@ -1,0 +1,434 @@
+//! Lossless binary wire codecs for [DagSchedulePlan] and module-level `par_fork_plans`/`dag_schedules`
+//! sections (`R7-02b/par-fork-plan`).
+//!
+//! Split from `crates/zed-zir/src/par_fork_codec.rs` (lines 196-351) so every module stays strictly `<= 500`
+//! LOC in pure `SyntaxMode::DotAssign`.
+//!
+//! Mirrors: crates/zed-zir/src/par_fork_codec.rs
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_new,
+  bin_reader_read_count,
+  bin_reader_read_slice,
+  bin_reader_read_u32,
+  bin_reader_read_u64,
+  bin_reader_read_u8,
+  bin_reader_remaining,
+};
+
+import zir.codec_bin_wire.{write_bytes_prefixed, write_len, write_u32, write_u64};
+
+import zir.error.{CodecError};
+
+import zir.ir.{ZirModule};
+
+import zir.par_fork.{
+  DagChunkEdge,
+  DagChunkMeta,
+  DagInputSource,
+  DagOutputSource,
+  DagSchedulePlan,
+  ParForkPlan,
+  fork_mode_from_tag,
+  fork_mode_to_tag,
+  work_quantum_zero,
+};
+
+import zir.par_fork_codec_bin.{
+  decode_par_fork_plan_impl,
+  encode_par_fork_plan_impl,
+  read_quantum_bin,
+  write_quantum_bin,
+};
+
+/// Encodes one [DagSchedulePlan] into a self-contained binary byte vector.
+///
+/// ## Params
+/// - [plan]: DAG schedule plan to encode.
+///
+/// ## Returns
+/// Encoded byte sequence.
+encode_dag_schedule_plan_impl(plan: DagSchedulePlan) -> [int] {
+  def_meta: DagChunkMeta = DagChunkMeta(
+    region: 0,
+    quantum: work_quantum_zero(),
+    heft_rank: 0,
+    lpt_rank: 0,
+    heft_lane: 0,
+    input_sources: [],
+    result_count: 0,
+  );
+  def_e: DagChunkEdge = DagChunkEdge(from_chunk: 0, to_chunk: 0);
+  def_out: DagOutputSource = DagOutputSource(chunk_idx: 0, result_idx: 0);
+  o0 = write_len(write_u32([], plan.node).push(fork_mode_to_tag(plan.fork_mode)), plan.chunks.len);
+  o1 = loop i {
+    initial .acc = o0;
+    while i < plan.chunks.len;
+    ch = plan.chunks[i] else #outOfBounds -> def_meta;
+    q_buf = write_quantum_bin(write_u32(acc, ch.region), ch.quantum);
+    a1 = write_u64(write_u64(q_buf, ch.heft_rank), ch.lpt_rank);
+    a2 = write_len(write_u32(write_u32(a1, ch.heft_lane), ch.result_count), ch.input_sources.len);
+    acc' = loop j {
+      initial .s_acc = a2;
+      while j < ch.input_sources.len;
+      src: DagInputSource = ch.input_sources[j] else #outOfBounds -> #outerInput(0);
+      s_acc' = match src {
+        #outerInput(slot) -> write_u32(s_acc.push(0), slot),
+        #chunkOutput(c, ridx) -> write_u32(write_u32(s_acc.push(1), c), ridx),
+      };
+    }.s_acc;
+  }.acc;
+  o2 = loop i {
+    initial .acc = write_len(o1, plan.edges.len);
+    while i < plan.edges.len;
+    e = plan.edges[i] else #outOfBounds -> def_e;
+    acc' = write_u32(write_u32(acc, e.from_chunk), e.to_chunk);
+  }.acc;
+  loop i {
+    initial .acc = write_len(o2, plan.output_sources.len);
+    while i < plan.output_sources.len;
+    os = plan.output_sources[i] else #outOfBounds -> def_out;
+    acc' = write_u32(write_u32(acc, os.chunk_idx), os.result_idx);
+  }.acc
+}
+
+/// Decodes [s_count] tagged [DagInputSource] entries from [r].
+local read_dag_input_sources(r: BinReader, s_count: int) -> (BinReader, [DagInputSource]) | #err(CodecError) {
+  srcs = loop i {
+    initial .cur = r;
+    initial .out: [DagInputSource] = [];
+    initial .ok = true;
+    initial .err_val: CodecError = #invalidMagic;
+    while i < s_count && ok;
+    so = cur.pos;
+    match bin_reader_read_u8(cur) {
+      #err(e) -> {
+        ok' = false;
+        err_val' = e;
+      },
+      (ra, tag) -> if tag == 0 {
+        match bin_reader_read_u32(ra) {
+          #err(e) -> {
+            ok' = false;
+            err_val' = e;
+          },
+          (rb, slot) -> {
+            cur' = rb;
+            out' = out.push(#outerInput(slot));
+          },
+        };
+      } else if tag == 1 {
+        match bin_reader_read_u32(ra) {
+          #err(e) -> {
+            ok' = false;
+            err_val' = e;
+          },
+          (rb, chunk) -> match bin_reader_read_u32(rb) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (rc, ridx) -> {
+              cur' = rc;
+              out' = out.push(#chunkOutput(chunk, ridx));
+            },
+          },
+        };
+      } else {
+        ok' = false;
+        err_val' = #unknownTag(so, "dag_input_source", tag);
+      },
+    };
+  };
+  if srcs.ok { (srcs.cur, srcs.out) } else { #err(srcs.err_val) }
+}
+
+/// Decodes one [DagChunkMeta] from [r].
+local read_dag_chunk_meta(r: BinReader) -> (BinReader, DagChunkMeta) | #err(CodecError) {
+  match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, region) -> match read_quantum_bin(r1) {
+      #err(e) -> #err(e),
+      (r2, quantum) -> match bin_reader_read_u64(r2) {
+        #err(e) -> #err(e),
+        (r3, heft_rank) -> match bin_reader_read_u64(r3) {
+          #err(e) -> #err(e),
+          (r4, lpt_rank) -> match bin_reader_read_u32(r4) {
+            #err(e) -> #err(e),
+            (r5, heft_lane) -> match bin_reader_read_u32(r5) {
+              #err(e) -> #err(e),
+              (r6, result_count) -> match bin_reader_read_count(r6, 5) {
+                #err(e) -> #err(e),
+                (r7, s_count) -> match read_dag_input_sources(r7, s_count) {
+                  #err(e) -> #err(e),
+                  (r8, input_sources) -> (
+                    r8,
+                    DagChunkMeta(
+                      region:,
+                      quantum:,
+                      heft_rank:,
+                      lpt_rank:,
+                      heft_lane:,
+                      input_sources:,
+                      result_count:,
+                    ),
+                  ),
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Decodes edge and output-source tables for [decode_dag_schedule_plan_impl].
+local read_dag_edges_and_outputs(r: BinReader) -> (BinReader, [DagChunkEdge], [DagOutputSource])
+  | #err(CodecError) {
+  match bin_reader_read_count(r, 8) {
+    #err(e) -> #err(e),
+    (r1, e_count) -> {
+      er = loop i {
+        initial .cur = r1;
+        initial .edges: [DagChunkEdge] = [];
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while i < e_count && ok;
+        match bin_reader_read_u32(cur) {
+          #err(e) -> {
+            ok' = false;
+            err_val' = e;
+          },
+          (ra, f) -> match bin_reader_read_u32(ra) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (rb, t) -> {
+              cur' = rb;
+              edges' = edges.push(DagChunkEdge(from_chunk: f, to_chunk: t));
+            },
+          },
+        };
+      };
+      if !er.ok { #err(er.err_val) } else {
+        match bin_reader_read_count(er.cur, 8) {
+          #err(e) -> #err(e),
+          (r2, o_count) -> {
+            or_res = loop i {
+              initial .cur = r2;
+              initial .outs: [DagOutputSource] = [];
+              initial .ok = true;
+              initial .err_val: CodecError = #invalidMagic;
+              while i < o_count && ok;
+              match bin_reader_read_u32(cur) {
+                #err(e) -> {
+                  ok' = false;
+                  err_val' = e;
+                },
+                (ra, c) -> match bin_reader_read_u32(ra) {
+                  #err(e) -> {
+                    ok' = false;
+                    err_val' = e;
+                  },
+                  (rb, ri) -> {
+                    cur' = rb;
+                    outs' = outs.push(DagOutputSource(chunk_idx: c, result_idx: ri));
+                  },
+                },
+              };
+            };
+            if or_res.ok { (or_res.cur, er.edges, or_res.outs) } else { #err(or_res.err_val) }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Decodes one [DagSchedulePlan] with strict anti-OOM bounds checks.
+///
+/// ## Params
+/// - [raw]: Self-contained binary payload.
+///
+/// ## Returns
+/// Decoded [DagSchedulePlan], or `#err(CodecError)`.
+decode_dag_schedule_plan_impl(raw: [int]) -> DagSchedulePlan | #err(CodecError) {
+  r0 = bin_reader_new(raw);
+  match bin_reader_read_u32(r0) {
+    #err(e) -> #err(e),
+    (r1, node) -> {
+      fm_off = r1.pos;
+      match bin_reader_read_u8(r1) {
+        #err(e) -> #err(e),
+        (r2, fm_tag) -> match fork_mode_from_tag(fm_tag) {
+          #none -> #err(#unknownTag(fm_off, "fork_mode", fm_tag)),
+          fork_mode -> match bin_reader_read_count(r2, 44) {
+            #err(e) -> #err(e),
+            (r3, c_count) -> {
+              cs = loop i {
+                initial .cur = r3;
+                initial .chunks: [DagChunkMeta] = [];
+                initial .ok = true;
+                initial .err_val: CodecError = #invalidMagic;
+                while i < c_count && ok;
+                match read_dag_chunk_meta(cur) {
+                  #err(e) -> {
+                    ok' = false;
+                    err_val' = e;
+                  },
+                  (rn, meta) -> {
+                    cur' = rn;
+                    chunks' = chunks.push(meta);
+                  },
+                };
+              };
+              if !cs.ok { #err(cs.err_val) } else {
+                match read_dag_edges_and_outputs(cs.cur) {
+                  #err(e) -> #err(e),
+                  (r4, edges, output_sources) -> {
+                    rem = bin_reader_remaining(r4);
+                    if rem != 0 { #err(#trailingBytes(rem)) } else {
+                      DagSchedulePlan(node:, fork_mode:, chunks: cs.chunks, edges:, output_sources:)
+                    }
+                  },
+                }
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Appends the binary `par_fork_plans` and `dag_schedules` section to [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Source [ZirModule].
+///
+/// ## Returns
+/// Extended byte buffer.
+write_par_fork_section_bin_impl(out: [int], m: ZirModule) -> [int] {
+  def_pf: ParForkPlan = ParForkPlan(
+    node: 0,
+    branch_quanta: [],
+    guard: #none,
+    spec_mem_headroom_pct: 0,
+    cryptosafe: false,
+  );
+  def_ds: DagSchedulePlan = DagSchedulePlan(
+    node: 0,
+    fork_mode: #inline,
+    chunks: [],
+    edges: [],
+    output_sources: [],
+  );
+  o1 = loop i {
+    initial .acc = write_len(out, m.par_fork_plans.len);
+    while i < m.par_fork_plans.len;
+    p = m.par_fork_plans[i] else #outOfBounds -> def_pf;
+    acc' = write_bytes_prefixed(acc, encode_par_fork_plan_impl(p));
+  }.acc;
+  loop i {
+    initial .acc = write_len(o1, m.dag_schedules.len);
+    while i < m.dag_schedules.len;
+    p = m.dag_schedules[i] else #outOfBounds -> def_ds;
+    acc' = write_bytes_prefixed(acc, encode_dag_schedule_plan_impl(p));
+  }.acc
+}
+
+/// Decodes [ds_count] length-prefixed [DagSchedulePlan] payloads into [scheds].
+local read_dag_schedules_section(r: BinReader, scheds: [DagSchedulePlan], ds_count: int) -> (
+  BinReader,
+  [DagSchedulePlan],
+)
+  | #err(CodecError) {
+  dss = loop i {
+    initial .cur = r;
+    initial .acc = scheds;
+    initial .ok = true;
+    initial .err_val: CodecError = #invalidMagic;
+    while i < ds_count && ok;
+    match bin_reader_read_count(cur, 1) {
+      #err(e) -> {
+        ok' = false;
+        err_val' = e;
+      },
+      (ra, len) -> match bin_reader_read_slice(ra, len) {
+        #err(e) -> {
+          ok' = false;
+          err_val' = e;
+        },
+        (rb, raw) -> match decode_dag_schedule_plan_impl(raw) {
+          #err(e) -> {
+            ok' = false;
+            err_val' = e;
+          },
+          plan -> {
+            cur' = rb;
+            acc' = acc.push(plan);
+          },
+        },
+      },
+    };
+  };
+  if dss.ok { (dss.cur, dss.acc) } else { #err(dss.err_val) }
+}
+
+/// Decodes the binary `par_fork_plans` and `dag_schedules` section into [m].
+///
+/// ## Params
+/// - [r]: Binary cursor positioned at the parallel-fork section.
+/// - [m]: Target [ZirModule].
+///
+/// ## Returns
+/// Tuple `(advanced_reader, updated_module)`, or `#err(CodecError)`.
+read_par_fork_section_bin_impl(r: BinReader, m: ZirModule) -> (BinReader, ZirModule) | #err(CodecError) {
+  match bin_reader_read_count(r, 8) {
+    #err(e) -> #err(e),
+    (r1, pf_count) -> {
+      pfs = loop i {
+        initial .cur = r1;
+        initial .plans = m.par_fork_plans;
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while i < pf_count && ok;
+        match bin_reader_read_count(cur, 1) {
+          #err(e) -> {
+            ok' = false;
+            err_val' = e;
+          },
+          (ra, len) -> match bin_reader_read_slice(ra, len) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (rb, raw) -> match decode_par_fork_plan_impl(raw) {
+              #err(e) -> {
+                ok' = false;
+                err_val' = e;
+              },
+              plan -> {
+                cur' = rb;
+                plans' = plans.push(plan);
+              },
+            },
+          },
+        };
+      };
+      if !pfs.ok { #err(pfs.err_val) } else {
+        match bin_reader_read_count(pfs.cur, 8) {
+          #err(e) -> #err(e),
+          (r2, ds_count) -> match read_dag_schedules_section(r2, m.dag_schedules, ds_count) {
+            #err(e) -> #err(e),
+            (r3, scheds) -> (r3, m with { par_fork_plans = pfs.plans, dag_schedules = scheds }),
+          },
+        }
+      }
+    },
+  }
+}

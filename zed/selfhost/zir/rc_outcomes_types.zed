@@ -1,0 +1,206 @@
+//! Shared §2.4.1 outcome-conditioned argument restitution and §2.4.2 residual-shell refill data structures
+//! consumed by `rc_model`, `rc_outcomes*`, `rc_dismantle*`, and `rc_insert*`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes.rs Mirrors: crates/zed-zir/src/rc_outcomes_map.rs
+//!
+//! Holds the public type definitions of both Rust files in one acyclic unit so `rc_model`, `rc_outcomes*`,
+//! `rc_dismantle*`, and `rc_insert*` import them without cycles. Rust `BTreeMap`/`BTreeSet` become Zed `Map`s
+//! whose keys iterate in ascending order; a [SymId] key or key element is stored as its `raw` int.
+
+import ds.bitset.{BitSet, bitset_contains};
+
+import intern.interner.{SymId, sym_id};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Published per-function outcome-conditioned untouched-parameter summary (§2.4.1).
+///
+/// ## Fields
+/// - [possible_atoms]: Sorted, deduplicated failure/tag atoms this function may return.
+/// - [may_return_unknown_atom]: `true` when this function may return an unenumerated atom.
+/// - [untouched_by_tag]: Failure atom `raw` to the set of formal parameter indices left untouched on it.
+struct FuncOutcomeSummary {
+  possible_atoms: [SymId],
+  may_return_unknown_atom: bool,
+  untouched_by_tag: Map(int, BitSet),
+}
+
+/// Creates an empty [FuncOutcomeSummary] with no atoms and no unknown-atom flag.
+///
+/// ## Returns
+/// Empty [FuncOutcomeSummary].
+func_outcome_summary_empty() -> FuncOutcomeSummary {
+  by_tag: Map(int, BitSet) = {};
+  FuncOutcomeSummary(possible_atoms: [], may_return_unknown_atom: false, untouched_by_tag: by_tag)
+}
+
+/// Returns `true` when [param_idx] is statically proven untouched along every path in [summary] returning
+/// failure atom [tag] (Rust `FuncOutcomeSummary::is_param_untouched`).
+///
+/// ## Params
+/// - [summary]: Function outcome summary.
+/// - [param_idx]: Zero-based formal parameter index.
+/// - [tag]: Failure atom discriminant.
+///
+/// ## Returns
+/// `true` iff [tag] is present and its bitset contains [param_idx].
+func_outcome_is_param_untouched(summary: FuncOutcomeSummary, param_idx: int, tag: SymId) -> bool {
+  match summary.untouched_by_tag.get(tag.raw) { #notFound -> false, bits -> bitset_contains(bits, param_idx) }
+}
+
+/// Returns all failure atom tags in [summary] for which [param_idx] is untouched (Rust
+/// `FuncOutcomeSummary::untouched_tags_for_param`).
+///
+/// ## Params
+/// - [summary]: Function outcome summary.
+/// - [param_idx]: Zero-based formal parameter index.
+///
+/// ## Returns
+/// Failure atom symbols in ascending `raw` order.
+func_outcome_untouched_tags_for_param(summary: FuncOutcomeSummary, param_idx: int) -> [SymId] {
+  keys = summary.untouched_by_tag.keys();
+  loop i {
+    initial .out: [SymId] = [];
+    while i < keys.len;
+    raw = keys[i] else #outOfBounds -> -1;
+    hit = match summary.untouched_by_tag.get(raw) {
+      #notFound -> false,
+      bits -> bitset_contains(bits, param_idx),
+    };
+    if hit {
+      out' = out.push(sym_id(raw));
+    };
+  }.out
+}
+
+/// Complete module-wide outcome-conditioned argument restitution summaries (§2.4.1).
+///
+/// ## Fields
+/// - [funcs]: Dense per-function summaries indexed by `FuncId`.
+/// - [present]: Presence flag aligned 1-to-1 with [funcs].
+struct ModuleOutcomes { funcs: [FuncOutcomeSummary], present: [bool] }
+
+/// Creates an empty [ModuleOutcomes].
+///
+/// ## Returns
+/// Empty [ModuleOutcomes].
+module_outcomes_empty() -> ModuleOutcomes {
+  ModuleOutcomes(funcs: [], present: [])
+}
+
+/// Returns the published [FuncOutcomeSummary] for [fid], or `#none`.
+///
+/// ## Params
+/// - [mo]: Module-wide outcome summaries.
+/// - [fid]: Target function identifier.
+///
+/// ## Returns
+/// `#some(summary)` if present, else `#none`.
+module_outcomes_func_summary(mo: ModuleOutcomes, fid: FuncId) -> #none | #some(FuncOutcomeSummary) {
+  if fid < 0 || fid >= mo.funcs.len || fid >= mo.present.len { #none } else {
+    has = mo.present[fid] else #outOfBounds -> false;
+    if !has { #none } else {
+      def_s = func_outcome_summary_empty();
+      #some(mo.funcs[fid] else #outOfBounds -> def_s)
+    }
+  }
+}
+
+/// Unhandled failure drop pair `(value, tag)` on an `ElseHandle` fallthrough.
+///
+/// ## Fields
+/// - [value]: Restituted value dropped when atom [tag] is not caught.
+/// - [tag]: Unhandled failure atom discriminant.
+struct UnhandledDropPair { value: ValueId, tag: SymId }
+
+/// Active restitution call/primitive site metadata in `ModuleRcPlan` (§2.4.1).
+///
+/// ## Fields
+/// - [slot_mask]: Bitmask of input operand slots participating in restitution (`slot < 64`).
+/// - [tags]: Sorted failure atom tags on which the restituted slot(s) remain untouched.
+/// - [unhandled_drops]: Pairs dropped on unmatched-atom `ElseHandle` fallthrough.
+struct RestitutedCallSite { slot_mask: int, tags: [SymId], unhandled_drops: [UnhandledDropPair] }
+
+/// Residual-shell refill executed at entry of an `ElseHandler` when a dismantled field was restituted inside
+/// `ElseBody` (§2.4.2 + §2.4.1).
+///
+/// ## Fields
+/// - [agg]: Residual aggregate shell (`Record` or `Tuple`) receiving the refilled field.
+/// - [value]: Restituted value produced by `DismantleTake` in `ElseBody`.
+/// - [field_name]: Record field symbol (`#some(sym)`) or `#none` for an unnamed `Tuple` field.
+/// - [field_index]: Canonical field index (`Tuple` position or sorted `Record` slot).
+/// - [slot_mask]: Ownership-slot bitmask refilled into [agg].
+struct ShellRefill {
+  agg: ValueId,
+  value: ValueId,
+  field_name: #none | #some(SymId),
+  field_index: int,
+  slot_mask: int,
+}
+
+/// Recognizes a 2-branch `Gamma` selector testing a fallible node's output for failure atom discriminant
+/// [tag] on branch [matched_branch].
+///
+/// ## Fields
+/// - [source_node]: Fallible call or primitive node being tested.
+/// - [tag]: Failure atom symbol tested by the selector.
+/// - [matched_branch]: Branch index (`0` or `1`) taken when result matches [tag].
+/// - [other_branch]: Complementary branch index (`1 - matched_branch`).
+struct GammaTagGuard { source_node: NodeId, tag: SymId, matched_branch: int, other_branch: int }
+
+/// Maps restitutable callee parameter drop/propagation sites for `zed-codegen`'s specialized
+/// `zed_fn_{fid}_rest` emission ($O(P \cdot (V + E))$).
+///
+/// ## Fields
+/// - [guarded_drops]: `(region, dropped_value) -> caller formal parameter index` for leaf atom-return drops
+///   skipped when the `restitute_mask` bit of that parameter is set.
+/// - [guarded_unhandled_drops]: `(parent_region, value, unhandled_tag.raw) -> caller formal parameter index`
+///   for `ElseHandle` unmatched-atom fallthrough drops skipped when `restitute_mask` is set.
+/// - [propagated_calls]: `(call_or_prim_node, callee_slot) -> caller formal parameter index` for transitive
+///   calls/primitives that inherit the caller's `restitute_mask` bit.
+/// - [extra_callee_tag_drops]: `(call_node, callee_slot, extra_tag.raw) -> caller formal parameter index` for
+///   post-call cleanup drops when a direct callee leaves `callee_slot` untouched on a tag outside the
+///   caller's own untouched tag set.
+/// - [restitutable_values]: Every `(region, value)` representing a restitutable formal parameter (or its
+///   forwarded alias) along any restitutable path; forbidden from §2.4.2 dismantling. Values are always
+///   `true` (Rust `BTreeSet`).
+struct CalleeRestituteMap {
+  guarded_drops: Map((RegionId, ValueId), int),
+  guarded_unhandled_drops: Map((RegionId, ValueId, int), int),
+  propagated_calls: Map((NodeId, int), int),
+  extra_callee_tag_drops: Map((NodeId, int, int), int),
+  restitutable_values: Map((RegionId, ValueId), bool),
+}
+
+/// Creates an empty [CalleeRestituteMap] (Rust `CalleeRestituteMap::default`).
+///
+/// ## Returns
+/// Empty [CalleeRestituteMap].
+callee_restitute_empty() -> CalleeRestituteMap {
+  gd: Map((RegionId, ValueId), int) = {};
+  gu: Map((RegionId, ValueId, int), int) = {};
+  pc: Map((NodeId, int), int) = {};
+  ex: Map((NodeId, int, int), int) = {};
+  rv: Map((RegionId, ValueId), bool) = {};
+  CalleeRestituteMap(
+    guarded_drops: gd,
+    guarded_unhandled_drops: gu,
+    propagated_calls: pc,
+    extra_callee_tag_drops: ex,
+    restitutable_values: rv,
+  )
+}
+
+/// Returns `true` when `(rid, vid)` tracks a restitutable callee parameter whose payload must remain
+/// un-dismantled for potential failure restitution (Rust `CalleeRestituteMap::is_restitutable_value`).
+///
+/// ## Params
+/// - [m]: Callee restitution map.
+/// - [rid]: Region ID.
+/// - [vid]: Value ID.
+///
+/// ## Returns
+/// `true` iff `(rid, vid)` is a key of `m.restitutable_values`.
+callee_restitute_is_restitutable_value(m: CalleeRestituteMap, rid: RegionId, vid: ValueId) -> bool {
+  m.restitutable_values.contains((rid, vid))
+}

@@ -1,0 +1,92 @@
+//! Inputs, frames and observable outcomes of loop evaluation. Retained frames carry absolute step indices.
+//! Frame values distinguish missing history from a skipped binding.
+//!
+//! Mirrors: crates/zed-zir/src/theta_eval.rs
+
+import zir.theta.{ThetaStopKind};
+
+/// Compact concrete value produced during `eval_theta_plan_ref` and `crate::theta::eval_lowered_theta_zir`
+/// parity verification.
+///
+/// ## Variants
+/// - [#unit]: Unit `()`.
+/// - [#int]: Exact integer value.
+/// - [#bool]: Boolean value.
+/// - [#intArray]: Integer array (exercises `HeapRc` ownership through `Theta` and `Gamma`).
+/// - [#skippedByBreak]: `#skippedByBreak` sentinel injected for step-locals outside `U_k`.
+/// - [#frameOutOfBounds]: `#outOfBounds` sentinel returned for step-locals on zero-step `while` exits.
+/// - [#atom]: Loose failure atom `#a` (e.g., from an atom-yielding guard).
+type ThetaVal = #unit
+  | #int(int)
+  | #bool(bool)
+  | #intArray([int])
+  | #skippedByBreak
+  | #frameOutOfBounds
+  | #atom(int);
+
+/// Deterministic break trigger specification for parity testing.
+///
+/// ## Fields
+/// - [step]: Step index `t` at which the break fires.
+/// - [level]: 1-based checkpoint level `k` (`1..=max_level`).
+struct ThetaBreakTrigger { step: int, level: int }
+
+/// Complete deterministic input bundle for `eval_theta_plan_ref` and `crate::theta::eval_lowered_theta_zir`.
+///
+/// ## Fields
+/// - [init_gen_vars]: Initial frame `-1` sentinel values (`len == plan.gen_vars.len()`).
+/// - [bound]: Upper step bound `n` (`>= 0`).
+/// - [while_limit]: Optional `while` stop step `w` (`while` returns `false` when `t >= w`).
+/// - [until_limit]: Optional `until` stop step `u` (`until` returns `true` when `t >= u`).
+/// - [break_triggers]: Deterministic break triggers (earliest level firing at step `t` wins).
+/// - [guard_atom]: Optional atom-yielding guard `(stop_kind, step, atom_code)` testing `§4.3` atom bubbling.
+/// - [max_steps]: Hard safety step limit preventing non-terminating inputs in tests.
+struct ThetaEvalInput {
+  init_gen_vars: [ThetaVal],
+  bound: int,
+  while_limit: #none | #some(int),
+  until_limit: #none | #some(int),
+  break_triggers: [ThetaBreakTrigger],
+  guard_atom: #none | #some((ThetaStopKind, int, int)),
+  max_steps: int,
+}
+
+/// Committed frame snapshot stored in the retention ring window.
+///
+/// ## Fields
+/// - [step]: Absolute step index `t`.
+/// - [gen_vars]: Committed generation variable values at frame `t`.
+/// - [step_locals]: Step-local values at frame `t` (carrying `#skippedByBreak` outside `U_k` on break).
+struct ThetaFrameSnapshot { step: int, gen_vars: [ThetaVal], step_locals: [ThetaVal] }
+
+/// Observed termination cause of a `ThetaLoopPlan` execution.
+///
+/// ## Variants
+/// - [#whileFalse]: Terminated because pre-step `while` evaluated to `false` (or bound `0`).
+/// - [#untilTrue]: Terminated after completing a step whose post-step `until` evaluated to `true`.
+/// - [#breakLevel]: Terminated at checkpoint barrier `level` (`1..=k`) without committing primed updates.
+/// - [#guardAtom]: Terminated because a guard evaluated to loose failure atom `#atom`.
+/// - [#stepBound]: Terminated upon reaching the loop's upper step bound `bound`.
+type ThetaExitReason = #whileFalse | #untilTrue | #breakLevel(int) | #guardAtom(int) | #stepBound;
+
+/// Complete observable result of executing a `ThetaLoopPlan`.
+///
+/// ## Fields
+/// - [steps_executed]: Number of executed frames (`::len`).
+/// - [final_gen_vars]: Final committed generation variable values (sentinels if `steps_executed == 0`).
+/// - [final_step_locals]: Final step-local values (`OutOfBounds` if `steps_executed == 0`, `SkippedByBreak`
+///   outside `U_k` on break).
+/// - [retained_frames]: Retained historical frames respecting per-variable retention / `demanded_bound`.
+/// - [exited_via]: Termination cause.
+/// - [bubbled_atom]: Optional loose failure atom returned by the loop expression itself.
+/// - [key_only_fam_outputs]: When `key_only_split.enabled`, per-step parallel `fam` outputs
+///   `(0..steps_executed)`.
+struct ThetaEvalResult {
+  steps_executed: int,
+  final_gen_vars: [ThetaVal],
+  final_step_locals: [ThetaVal],
+  retained_frames: [ThetaFrameSnapshot],
+  exited_via: ThetaExitReason,
+  bubbled_atom: #none | #some(int),
+  key_only_fam_outputs: #none | #some([[ThetaVal]]),
+}

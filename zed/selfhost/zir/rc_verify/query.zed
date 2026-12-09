@@ -1,0 +1,224 @@
+//! Read-only queries the RC verifier shares across its units, mirroring `outer_live_contains`,
+//! `else_body_result_node`, `single_owned_call_slot`, and `value_used_after_node_in_region` in
+//! `crates/zed-zir/src/rc_verify_ext.rs` and `resolve_else_body_value` in `rc_verify_ops.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_ext.rs, crates/zed-zir/src/rc_verify_ops.rs
+//!
+//! These sit in a leaf unit because the Rust modules that define them and the modules that call them import
+//! each other.
+
+import zir.ir.{ZirModule, zir_node_inputs};
+
+import zir.rc_liveness.{ModuleLiveness, liveness_region_subtree_uses};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError, rc_plan_moved_outer_values, rc_plan_node, rc_plan_region};
+
+import zir.rc_restitute_plan.core.{node_children_mention};
+
+import zir.rc_verify.base.{
+  VerifyExt,
+  int_list_contains,
+  mode_is_owned_at,
+  rest_err,
+  verify_ext_else_shells_for_node,
+  verify_ext_is_else_owned_fwd,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Tests whether [vid] is used anywhere in the subtree of [rid] (Rust `outer_live_contains`).
+///
+/// ## Params
+/// - [liveness]: Module liveness.
+/// - [rid]: Region.
+/// - [vid]: Outer value.
+///
+/// ## Returns
+/// `true` iff [vid] is in the outer live-in set of [rid].
+outer_live_contains(
+  liveness: ModuleLiveness,
+  rid: RegionId,
+  vid: ValueId,
+) -> bool = liveness_region_subtree_uses(liveness, rid, vid);
+
+/// Returns the node whose output 0 is the single result of the `ElseHandle` body [body] (Rust
+/// `else_body_result_node`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [body]: `ElseHandle` body region.
+///
+/// ## Returns
+/// The producing node, or `#none` when the body has no such single local result.
+else_body_result_node(m: ZirModule, body: RegionId) -> #none | #some(NodeId) = match m.regions[body] {
+  #outOfBounds -> #none,
+  breg -> if breg.results.len != 1 { #none } else {
+    res = get_int(breg.results, 0, -1);
+    match m.values[res] {
+      #outOfBounds -> #none,
+      // The result must be defined in the body itself, as output 0 of a node.
+      def -> if def.region != body { #none } else {
+        match def.origin { #nodeOutput(node, 0) -> #some(node), _ -> #none }
+      },
+    }
+  },
+};
+
+/// Returns the unique owned input slot through which [call_nid] receives [val] (Rust
+/// `single_owned_call_slot`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [call_nid]: Consuming node.
+/// - [val]: Value to locate.
+///
+/// ## Returns
+/// The slot, or `#none` when [val] is absent, repeated, at slot 64 or above, or not owned there.
+single_owned_call_slot(m: ZirModule, plan: ModuleRcPlan, call_nid: NodeId, val: ValueId) -> #none
+  | #some(int) = match zir_node_inputs(m, call_nid) {
+  #none -> #none,
+  #some(inputs) -> match rc_plan_node(plan, call_nid) {
+    #none -> #none,
+    #some(nops) -> {
+      // `found` is the first matching slot; `bad` latches once any match disqualifies the answer.
+      (found, bad) = loop slot {
+        initial found: #none | #some(int) = #none;
+        initial bad = false;
+        while slot < inputs.len && !bad;
+        if get_int(inputs, slot, -1) == val {
+          seen = match found { #some(_) -> true, #none -> false };
+          if seen || slot >= 64 || !mode_is_owned_at(nops.input_modes, slot) {
+            bad' = true;
+          } else {
+            found' = #some(slot);
+          };
+        };
+        (found, bad)
+      };
+      if bad then #none else found
+    },
+  },
+};
+
+/// Tests whether [val] is used by any node scheduled after [target_nid] in [rid] (Rust
+/// `value_used_after_node_in_region`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Module liveness.
+/// - [rid]: Region.
+/// - [target_nid]: Node whose successors are scanned.
+/// - [val]: Value.
+///
+/// ## Returns
+/// `true` when a later node or its child regions use [val]; also `true` when [rid] has no plan or the
+/// schedule lacks [target_nid].
+value_used_after_node_in_region(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  rid: RegionId,
+  target_nid: NodeId,
+  val: ValueId,
+) -> bool = match rc_plan_region(plan, rid) {
+  #none -> true,
+  #some(rp) -> {
+    order = rp.node_order;
+    pos = loop i {
+      initial p = -1;
+      while i < order.len && p < 0;
+      if get_int(order, i, -1) == target_nid {
+        p' = i;
+      };
+      p
+    };
+    pos < 0
+      || loop k {
+        initial hit = false;
+        while pos + 1 + k < order.len && !hit;
+        nid = get_int(order, pos + 1 + k, -1);
+        direct = match zir_node_inputs(m, nid) { #some(ins) -> int_list_contains(ins, val), #none -> false };
+        hit' = direct || node_children_mention(m, liveness, nid, val);
+        hit
+      }
+  },
+};
+
+/// Tests whether some outer shell of the `ElseHandle` [eh_nid] delivers its field to [value].
+///
+/// ## Params
+/// - [ext]: Verifier tables.
+/// - [eh_nid]: `ElseHandle` node.
+/// - [value]: Candidate body value.
+///
+/// ## Returns
+/// `true` iff a shell's `body_dst` equals [value].
+else_shell_body_dst_is(
+  ext: VerifyExt,
+  eh_nid: NodeId,
+  value: ValueId,
+) -> bool = match verify_ext_else_shells_for_node(ext, eh_nid) {
+  #none -> false,
+  #some(shs) -> {
+    keys = shs.keys();
+    loop i {
+      initial hit = false;
+      while i < keys.len && !hit;
+      hit' = match shs.get(get_int(keys, i, -1)) { #notFound -> false, sh -> sh.body_dst == value };
+      hit
+    }
+  },
+};
+
+/// Resolves a handler `Restitute` value to the matching `ElseHandle` body value (Rust
+/// `resolve_else_body_value`): a moved outer value, a dismantled shell field, or an owned forwarded
+/// parameter.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [ext]: Verifier tables.
+/// - [eh_nid]: `ElseHandle` node.
+/// - [body]: Its body region.
+/// - [h_rid]: Handler region holding the `Restitute`.
+/// - [value]: Restituted value.
+///
+/// ## Returns
+/// `#ok(body_value)`.
+///
+/// ## Fails
+/// `#invalidRestitution` when [value] matches none of the three shapes.
+resolve_else_body_value(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  ext: VerifyExt,
+  eh_nid: NodeId,
+  body: RegionId,
+  h_rid: RegionId,
+  value: ValueId,
+) -> #ok(ValueId) | #err(RcPlanError) {
+  fail = rest_err(
+    h_rid,
+    #some(eh_nid),
+    value,
+    "ElseHandle Restitute value is neither moved_outer, owned forwarded param, nor dismantled shell field",
+  );
+  if int_list_contains(rc_plan_moved_outer_values(plan, eh_nid), value)
+    || else_shell_body_dst_is(ext, eh_nid, value) { #ok(value) } else {
+    // A handler parameter `k + 1` forwards body parameter `k` when slot `k` is a verified owned forward.
+    fwd = match m.values[value] {
+      #outOfBounds -> -1,
+      def -> if def.region != h_rid { -1 } else {
+        match def.origin { #regionParam(_, index) -> if index >= 1 then index - 1 else -1, _ -> -1 }
+      },
+    };
+    bp = if fwd >= 0 && verify_ext_is_else_owned_fwd(ext, eh_nid, fwd) {
+      match m.regions[body] { #outOfBounds -> -1, breg -> get_int(breg.params, fwd, -1) }
+    } else { -1 };
+    if bp >= 0 then #ok(bp) else #err(fail)
+  }
+}

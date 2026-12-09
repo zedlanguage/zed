@@ -1,0 +1,118 @@
+//! Retention and step-count codecs for the `FrameWindowPlan` binary format.
+//!
+//! Mirrors: crates/zed-zir/src/frames_codec.rs (the private `encode_retention`, `decode_retention`,
+//! `encode_step_count`, and `decode_step_count` helpers). They are byte-identical to the theta codec helpers,
+//! but a bad tag is reported as a frame codec error (`#codec`) rather than a wrapped theta error, exactly as
+//! in Rust.
+
+import zir.frames_validate_err.{FramePlanError};
+
+import zir.theta_codec_ty.{
+  Reader,
+  reader_read_bool,
+  reader_read_u32,
+  reader_read_u64,
+  reader_read_u8,
+  push_bool,
+  push_u32,
+  push_u64,
+  push_u8,
+};
+
+import zir.theta.{ThetaRetentionSpec, ThetaStepCountSpec, theta_retention_tag, theta_step_count_tag};
+
+/// Appends one [ThetaRetentionSpec] onto [buf]: the tag byte, then a `u32` capacity for ring and bounded
+/// retention.
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [ret]: Retention specification.
+///
+/// ## Returns
+/// Extended byte buffer.
+encode_retention(buf: [int], ret: ThetaRetentionSpec) -> [int] {
+  b1 = push_u8(buf, theta_retention_tag(ret));
+  // Only the two capacity-carrying variants write a payload.
+  match ret {
+    #inPlaceZero -> b1,
+    #fullHistory -> b1,
+    #fixedRing(k) -> push_u32(b1, k),
+    #boundedHistory(k) -> push_u32(b1, k),
+  }
+}
+
+/// Decodes one [ThetaRetentionSpec] from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, ThetaRetentionSpec)`.
+///
+/// ## Fails
+/// - `#err(#theta(..))` on a short read.
+/// - `#err(#codec("invalid retention tag"))` on a tag outside `1..=4`.
+decode_retention(r: Reader) -> (Reader, ThetaRetentionSpec) | #err(FramePlanError) {
+  match reader_read_u8(r) {
+    #err(e) -> #err(#theta(e)),
+    (r1, tag) -> match tag {
+      1 -> (r1, #inPlaceZero),
+      2 -> match reader_read_u32(r1) { #err(e) -> #err(#theta(e)), (r2, k) -> (r2, #fixedRing(k)) },
+      3 -> match reader_read_u32(r1) { #err(e) -> #err(#theta(e)), (r2, k) -> (r2, #boundedHistory(k)) },
+      4 -> (r1, #fullHistory),
+      // Rust reports a bad tag as a frame codec error, not a theta error.
+      _ -> #err(#codec("invalid retention tag")),
+    },
+  }
+}
+
+/// Appends one [ThetaStepCountSpec] onto [buf]: the tag byte, then `u64` step counts and the optional
+/// upper-bound flag.
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [sc]: Step-count specification.
+///
+/// ## Returns
+/// Extended byte buffer.
+encode_step_count(buf: [int], sc: ThetaStepCountSpec) -> [int] {
+  b1 = push_u8(buf, theta_step_count_tag(sc));
+  // Presburger counts also carry the upper-bound flag.
+  match sc {
+    #exactConst(c) -> push_u64(b1, c),
+    #presburgerSymbolic(ms, ub) -> push_bool(push_u64(b1, ms), ub),
+    #domainLen(ms) -> push_u64(b1, ms),
+    #runtimeTested(ms) -> push_u64(b1, ms),
+  }
+}
+
+/// Decodes one [ThetaStepCountSpec] from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, ThetaStepCountSpec)`.
+///
+/// ## Fails
+/// - `#err(#theta(..))` on a short read.
+/// - `#err(#codec("invalid step-count tag"))` on a tag outside `1..=4`.
+decode_step_count(r: Reader) -> (Reader, ThetaStepCountSpec) | #err(FramePlanError) {
+  match reader_read_u8(r) {
+    #err(e) -> #err(#theta(e)),
+    (r1, tag) -> match tag {
+      1 -> match reader_read_u64(r1) { #err(e) -> #err(#theta(e)), (r2, c) -> (r2, #exactConst(c)) },
+      2 -> match reader_read_u64(r1) {
+        #err(e) -> #err(#theta(e)),
+        (r2, ms) -> match reader_read_bool(r2) {
+          #err(e) -> #err(#theta(e)),
+          (r3, ub) -> (r3, #presburgerSymbolic(ms, ub)),
+        },
+      },
+      3 -> match reader_read_u64(r1) { #err(e) -> #err(#theta(e)), (r2, ms) -> (r2, #domainLen(ms)) },
+      4 -> match reader_read_u64(r1) { #err(e) -> #err(#theta(e)), (r2, ms) -> (r2, #runtimeTested(ms)) },
+      // Rust reports a bad tag as a frame codec error, not a theta error.
+      _ -> #err(#codec("invalid step-count tag")),
+    },
+  }
+}

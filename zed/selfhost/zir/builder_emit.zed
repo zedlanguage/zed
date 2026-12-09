@@ -1,0 +1,331 @@
+//! High-level RVSDG node emitters on [ModuleBuilder] (`Const`, `Prim`, `Lambda`, `Apply`, `Gamma`, `Theta`,
+//! `ElseHandle`, `PortCall`, `LoadParam`, `Return`, `ParBool`, `ParFork`, and `DagSchedule`).
+//!
+//! Mirrors: crates/zed-zir/src/builder.rs lines 240..414 plus `par_bool.rs::emit_par_bool` and
+//! `par_fork.rs::{emit_par_fork, emit_dag_schedule}` in pure `SyntaxMode::DotAssign`.
+
+import zir.builder.{ModuleBuilder, builder_add_const, builder_emit_node, builder_push_int_pool};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ops.{
+  ApplyTarget,
+  ConstVal,
+  ElseArm,
+  IdSpan,
+  NodeKind,
+  OptRegionId,
+  ParBoolOp,
+  PortOp,
+  PrimOp,
+  id_span_new,
+};
+
+import zir.par_fork.{
+  DagChunkMeta,
+  DagScheduleEmitSpec,
+  DagSchedulePlan,
+  ParForkEmitSpec,
+  ParForkPlan,
+  work_quantum_zero,
+};
+
+import intern.interner.{SymId, sym_id};
+
+import span.types.{Span};
+
+import zir.bytes.{int_fits_u32};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Helper emitting a single-output node and extracting `(builder, nid, out_val)`.
+local emit_single_out(
+  b: ModuleBuilder,
+  region: RegionId,
+  kind: NodeKind,
+  inputs: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, NodeId, ValueId) | #err(ZirError) {
+  match builder_emit_node(b, region, kind, inputs, [fact], span) {
+    #err(e) -> #err(e),
+    (b1, nid, outs) -> (b1, nid, outs[0] else #outOfBounds -> 0),
+  }
+}
+
+/// Appends [arms] onto `else_arm_pool` with `u32` capacity checking.
+local push_else_arm_pool(pool: [ElseArm], arms: [ElseArm]) -> ([ElseArm], IdSpan) | #err(ZirError) {
+  start = pool.len;
+  len = arms.len;
+  if !int_fits_u32(start) || !int_fits_u32(len) { #err(#capacityOverflow("else_arm_pool")) } else {
+    next = loop i {
+      initial .acc = pool;
+      while i < len;
+      a = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+      acc' = acc.push(a);
+    }.acc;
+    (next, id_span_new(start, len))
+  }
+}
+
+/// Emits a `Const` node into [region] with [fact] and returns `(builder, nid, out_val)`.
+builder_emit_const(b: ModuleBuilder, region: RegionId, val: ConstVal, fact: EdgeFact, span: Span) -> (
+  ModuleBuilder,
+  NodeId,
+  ValueId,
+)
+  | #err(ZirError) {
+  match builder_add_const(b, val) {
+    #err(e) -> #err(e),
+    (b1, cid) -> emit_single_out(b1, region, #constVal(cid), [], fact, span),
+  }
+}
+
+/// Emits a `Prim` node into [region] and returns `(builder, nid, out_val)`.
+builder_emit_prim(
+  b: ModuleBuilder,
+  region: RegionId,
+  op: PrimOp,
+  inputs: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, NodeId, ValueId) | #err(ZirError) {
+  emit_single_out(b, region, #prim(op), inputs, fact, span)
+}
+
+/// Emits a `Lambda` closure node owning [body] with explicit [captures].
+builder_emit_lambda(
+  b: ModuleBuilder,
+  region: RegionId,
+  body: RegionId,
+  param_count: int,
+  result_count: int,
+  captures: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, NodeId, ValueId) | #err(ZirError) {
+  emit_single_out(b, region, #lambda(body, param_count, result_count), captures, fact, span)
+}
+
+/// Emits a direct or indirect `Apply` node into [region].
+builder_emit_apply(
+  b: ModuleBuilder,
+  region: RegionId,
+  target: ApplyTarget,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ModuleBuilder, NodeId, [ValueId]) | #err(ZirError) {
+  builder_emit_node(b, region, #apply(target), inputs, out_facts, span)
+}
+
+/// Emits a `Gamma` multi-way branch node owning [branches] with leading [predicate].
+builder_emit_gamma(
+  b: ModuleBuilder,
+  region: RegionId,
+  predicate: ValueId,
+  forwarded: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ModuleBuilder, NodeId, [ValueId]) | #err(ZirError) {
+  match builder_push_int_pool(b.module.region_pool, branches, "region_pool") {
+    #err(e) -> #err(e),
+    (rp1, branch_span) -> {
+      // Prepend `predicate` before forwarded inputs.
+      all_in = loop i {
+        initial .acc = [predicate];
+        while i < forwarded.len;
+        acc' = acc.push(forwarded[i] else #outOfBounds -> 0);
+      }.acc;
+      b1 = b with { module = b.module with { region_pool = rp1 } };
+      builder_emit_node(b1, region, #gamma(branch_span), all_in, out_facts, span)
+    },
+  }
+}
+
+/// Emits a `Theta` structured loop node owning [body] with [loop_carried] inputs.
+builder_emit_theta(
+  b: ModuleBuilder,
+  region: RegionId,
+  body: RegionId,
+  loop_carried: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ModuleBuilder, NodeId, [ValueId]) | #err(ZirError) {
+  builder_emit_node(b, region, #theta(body), loop_carried, out_facts, span)
+}
+
+/// Emits an `ElseHandle` failure-atom dispatch node into [region].
+builder_emit_else_handle(
+  b: ModuleBuilder,
+  region: RegionId,
+  body: RegionId,
+  arms: [ElseArm],
+  default_arm: OptRegionId,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ModuleBuilder, NodeId, [ValueId]) | #err(ZirError) {
+  match push_else_arm_pool(b.module.else_arm_pool, arms) {
+    #err(e) -> #err(e),
+    (ap1, arm_span) -> {
+      b1 = b with { module = b.module with { else_arm_pool = ap1 } };
+      builder_emit_node(b1, region, #elseHandle(body, arm_span, default_arm), inputs, out_facts, span)
+    },
+  }
+}
+
+/// Emits a `PortCall` node into [region], marking all output facts `#impure`.
+builder_emit_port_call(
+  b: ModuleBuilder,
+  region: RegionId,
+  port: SymId,
+  op: PortOp,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ModuleBuilder, NodeId, [ValueId]) | #err(ZirError) {
+  // Stamp `#impure` onto every output edge fact.
+  impure = loop i {
+    initial .acc: [EdgeFact] = [];
+    while i < out_facts.len;
+    ef = out_facts[i] else #outOfBounds -> edge_fact_unknown();
+    acc' = acc.push(ef with { purity = #impure });
+  }.acc;
+  builder_emit_node(b, region, #portCall(port, op), inputs, impure, span)
+}
+
+/// Emits an explicit `LoadParam` node reading `region.params[index]`.
+builder_emit_load_param(b: ModuleBuilder, region: RegionId, index: int, fact: EdgeFact, span: Span) -> (
+  ModuleBuilder,
+  NodeId,
+  ValueId,
+)
+  | #err(ZirError) {
+  emit_single_out(b, region, #loadParam(index), [], fact, span)
+}
+
+/// Emits an explicit `Return` node forwarding [values].
+builder_emit_return(b: ModuleBuilder, region: RegionId, values: [ValueId], span: Span) -> (
+  ModuleBuilder,
+  NodeId,
+)
+  | #err(ZirError) {
+  match builder_emit_node(b, region, #returnNode, values, [], span) {
+    #err(e) -> #err(e),
+    (b1, nid, _outs) -> (b1, nid),
+  }
+}
+
+/// Emits a flat N-ary `#parBool` node (`&&&` / `|||`) owning [branches].
+builder_emit_par_bool(
+  b: ModuleBuilder,
+  region: RegionId,
+  op: ParBoolOp,
+  full_scan: bool,
+  inputs: [ValueId],
+  branches: [RegionId],
+  out_fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, NodeId, ValueId) | #err(ZirError) {
+  match builder_push_int_pool(b.module.region_pool, branches, "region_pool") {
+    #err(e) -> #err(e),
+    (rp1, br_span) -> {
+      b1 = b with { module = b.module with { region_pool = rp1 } };
+      emit_single_out(b1, region, #parBool(op, full_scan, br_span), inputs, out_fact, span)
+    },
+  }
+}
+
+/// Prepends an optional `ForkGuard` value before [forwarded] inputs.
+local prepend_opt_guard(guard: #none | #some(ValueId), forwarded: [ValueId]) -> [ValueId] {
+  base: [ValueId] = match guard { #none -> [], #some(g) -> [g] };
+  loop i {
+    initial .acc = base;
+    while i < forwarded.len;
+    acc' = acc.push(forwarded[i] else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Emits a `#parFork` node together with its attached [ParForkPlan].
+builder_emit_par_fork(b: ModuleBuilder, region: RegionId, spec: ParForkEmitSpec, span: Span) -> (
+  ModuleBuilder,
+  NodeId,
+  [ValueId],
+)
+  | #err(ZirError) {
+  all_in = prepend_opt_guard(spec.guard, spec.forwarded_inputs);
+  match builder_push_int_pool(b.module.region_pool, spec.branches, "region_pool") {
+    #err(e) -> #err(e),
+    (rp1, br_span) -> {
+      b1 = b with { module = b.module with { region_pool = rp1 } };
+      kind = #parFork(spec.join_mode, spec.fork_mode, spec.spec_arm_mask, br_span);
+      match builder_emit_node(b1, region, kind, all_in, spec.out_facts, span) {
+        #err(e) -> #err(e),
+        (b2, nid, outs) -> {
+          plan = ParForkPlan(
+            node: nid,
+            branch_quanta: spec.branch_quanta,
+            guard: spec.guard,
+            spec_mem_headroom_pct: spec.spec_mem_headroom_pct,
+            cryptosafe: spec.cryptosafe,
+          );
+          m2 = b2.module with { par_fork_plans = b2.module.par_fork_plans.push(plan) };
+          (b2 with { module = m2 }, nid, outs)
+        },
+      }
+    },
+  }
+}
+
+/// Emits a `#dagSchedule` node together with its attached [DagSchedulePlan].
+builder_emit_dag_schedule(b: ModuleBuilder, region: RegionId, spec: DagScheduleEmitSpec, span: Span) -> (
+  ModuleBuilder,
+  NodeId,
+  [ValueId],
+)
+  | #err(ZirError) {
+  all_in = prepend_opt_guard(spec.guard, spec.outer_inputs);
+  chunk_regions = loop i {
+    initial .acc: [RegionId] = [];
+    while i < spec.chunks.len;
+    cm = spec.chunks[i]
+      else #outOfBounds -> DagChunkMeta(
+        region: 0,
+        quantum: work_quantum_zero(),
+        heft_rank: 0,
+        lpt_rank: 0,
+        heft_lane: 0,
+        input_sources: [],
+        result_count: 0,
+      );
+    acc' = acc.push(cm.region);
+  }.acc;
+  sched_idx = b.module.dag_schedules.len;
+  if !int_fits_u32(sched_idx) { #err(#capacityOverflow("dag_schedules")) } else {
+    match builder_push_int_pool(b.module.region_pool, chunk_regions, "region_pool") {
+      #err(e) -> #err(e),
+      (rp1, ch_span) -> {
+        b1 = b with { module = b.module with { region_pool = rp1 } };
+        kind = #dagSchedule(spec.fork_mode, ch_span, sched_idx);
+        match builder_emit_node(b1, region, kind, all_in, spec.out_facts, span) {
+          #err(e) -> #err(e),
+          (b2, nid, outs) -> {
+            plan = DagSchedulePlan(
+              node: nid,
+              fork_mode: spec.fork_mode,
+              chunks: spec.chunks,
+              edges: spec.edges,
+              output_sources: spec.output_sources,
+            );
+            m2 = b2.module with { dag_schedules = b2.module.dag_schedules.push(plan) };
+            (b2 with { module = m2 }, nid, outs)
+          },
+        }
+      },
+    }
+  }
+}

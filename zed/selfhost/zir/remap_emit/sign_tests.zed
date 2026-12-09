@@ -1,0 +1,388 @@
+//! Negative controls for even-power coordinate proofs (`zed/selfhost/zir/remap_emit/sign_tests.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/remap_emit/sign_tests.rs
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{span_synthetic, u32_max};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_lambda, builder_emit_prim};
+
+import zir.facts.{
+  DomainSummary,
+  ZirType,
+  domain_summary_from_interval,
+  edge_fact_typed,
+  edge_fact_unknown,
+  edge_fact_with_domain,
+  int_interval_at_least,
+  int_interval_at_most,
+  int_interval_closed,
+};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
+import zir.ir_ops.{id_span_new};
+
+import zir.remap.{
+  NodeRemapInfo,
+  ZirCatalogEntry,
+  ZirInjectivityCert,
+  ZirReindexMeta,
+  ZirWitnessDetail,
+  zir_injectivity_catalog_version,
+};
+
+import zir.remap_emit.{builder_attach_remap};
+
+import zir.remap_emit.sign.{
+  power_lambda_key,
+  power_literal,
+  power_producer,
+  power_projection,
+  power_tuple_arity,
+  power_tuple_evidence,
+  tuple_evidence_new,
+  tuple_evidence_projection,
+  tuple_evidence_proves,
+  tuple_evidence_record_all_bases,
+  tuple_evidence_record_power,
+  validate_power_domains,
+};
+
+/// Constructs a minimal bijective/injective [ZirInjectivityCert] leaf witness.
+local witness(entry: ZirCatalogEntry, detail: ZirWitnessDetail) -> ZirInjectivityCert = ZirInjectivityCert(
+  catalog_version: zir_injectivity_catalog_version(),
+  entry:,
+  detail:,
+  invertibility: #injective,
+  requires_collision_atom: false,
+  digest: digest_zero(),
+  sub_witnesses: [],
+);
+
+/// Builds a two-group `#componentProduct` certificate with an even power in slot 1 (or slot 0 if [reverse]).
+local product_cert(reverse: bool) -> ZirInjectivityCert {
+  id_w = witness(#identity, #identity);
+  sq_w = witness(#strictMonotone, #monotonePower(2));
+  subs = if reverse then [sq_w, id_w] else [id_w, sq_w];
+  witness(#componentProduct, #componentProduct(2)) with { sub_witnesses = subs }
+}
+
+/// Attempts attaching [cert] to a `#reindex` node on [b] and checks whether it matches [expect_ok].
+local check_attach_case(
+  b: ModuleBuilder,
+  region: int,
+  src_val: int,
+  lam_val: int,
+  cert: ZirInjectivityCert,
+  expect_ok: bool,
+) -> (ModuleBuilder, bool) {
+  match builder_emit_prim(b, region, #reindex, [src_val, lam_val], edge_fact_unknown(), span_synthetic()) {
+    #err(_) -> (b, false),
+    (b1, node, _) -> {
+      info = NodeRemapInfo(
+        node:,
+        op: #reindex(ZirReindexMeta(move_kind: #repack, has_val_fn: false)),
+        cert: #some(cert),
+        lineage: #preserve,
+        empty_level_policy: #dropExplicit,
+        may_collide: false,
+      );
+      match builder_attach_remap(b1, info) {
+        #err(e) -> {
+          expected_err = match e {
+            #invalidRemap(_, r) -> r == "even monotone power witness requires a one-signed key domain",
+            _ -> false,
+          };
+          (b1, !expect_ok && expected_err)
+        },
+        b2 -> (b2, expect_ok),
+      }
+    },
+  }
+}
+
+/// Runs one domain scenario for [component_power_needs_its_own_projection_domain].
+local run_component_domain_case(dom: DomainSummary | #none, accept: bool) -> bool {
+  sp = span_synthetic();
+  nonneg = domain_summary_from_interval(int_interval_at_least(0));
+  (_, fn_sym) = interner_intern(interner_new(), "square");
+  tuple_ty: ZirType = #tuple([#int, #int]);
+  int_f = edge_fact_typed(#int);
+  pos_f = edge_fact_with_domain(int_f, nonneg);
+  sec_f = int_f with { domain = dom };
+  match builder_begin_function(builder_new(), fn_sym, [param_spec_new(edge_fact_unknown())], true, sp) {
+    #err(_) -> false,
+    (b1, _, region, ps) -> match builder_create_region(
+      b1,
+      #lambda,
+      [param_spec_new(edge_fact_typed(tuple_ty))],
+    ) {
+      #err(_) -> false,
+      (b2, body, key) -> match builder_emit_prim(b2, body, #tupleGet(0), key, pos_f, sp) {
+        #err(_) -> false,
+        (b3, _, first) -> match builder_emit_prim(b3, body, #tupleGet(1), key, sec_f, sp) {
+          #err(_) -> false,
+          (b4, _, second) -> match builder_emit_const(b4, body, #int(2), int_f, sp) {
+            #err(_) -> false,
+            (b5, _, two) -> match builder_emit_prim(b5, body, #pow, [second, two], pos_f, sp) {
+              #err(_) -> false,
+              (b6, _, sq) -> match builder_emit_prim(
+                b6,
+                body,
+                #tupleMake,
+                [sq, first],
+                edge_fact_typed(tuple_ty),
+                sp,
+              ) {
+                #err(_) -> false,
+                (b7, _, pair) -> match builder_set_region_results(b7, body, [pair]) {
+                  #err(_) -> false,
+                  b8 -> {
+                    sig: ZirType = #func([tuple_ty], [tuple_ty]);
+                    match builder_emit_lambda(b8, region, body, 1, 1, [], edge_fact_typed(sig), sp) {
+                      #err(_) -> false,
+                      (b9, _, lam) -> {
+                        p0 = ps[0] else #outOfBounds -> 0;
+                        (b10, ok1) = check_attach_case(b9, region, p0, lam, product_cert(false), accept);
+                        (_, ok2) = check_attach_case(b10, region, p0, lam, product_cert(true), false);
+                        ok1 && ok2
+                      },
+                    }
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Checks that a per-component even power requires its own projection domain, even with permuted outputs.
+///
+/// ## Returns
+/// `true` iff all three domain cases (`#none`, mixed, nonnegative) pass both normal and reversed certs.
+component_power_needs_its_own_projection_domain() -> bool {
+  nonneg = domain_summary_from_interval(int_interval_at_least(0));
+  mixed = domain_summary_from_interval(int_interval_closed(-4, 4));
+  run_component_domain_case(#none, false)
+    && run_component_domain_case(mixed, false)
+    && run_component_domain_case(nonneg, true)
+}
+
+/// Checks that only uniform tuple unions share coordinate indices (`power_tuple_arity`).
+///
+/// ## Returns
+/// `true` iff all five type cases return the expected optional arity.
+only_uniform_tuple_unions_share_coordinate_indices() -> bool {
+  pair: ZirType = #tuple([#int, #int]);
+  c0 = match power_tuple_arity(#union([pair, pair])) { #some(2) -> true, _ -> false };
+  c1 = match power_tuple_arity(#union([pair, #tuple([])])) { #none -> true, _ -> false };
+  c2 = match power_tuple_arity(#union([#int, pair])) { #none -> true, _ -> false };
+  c3 = match power_tuple_arity(#union([])) { #none -> true, _ -> false };
+  c4 = match power_tuple_arity(#array(#int)) { #none -> true, _ -> false };
+  c0 && c1 && c2 && c3 && c4
+}
+
+/// Checks singleton omission and packed-group fallback rules on `TupleEvidence`.
+///
+/// ## Returns
+/// `true` iff every `tuple_evidence_proves` assertion holds.
+omitted_and_packed_groups_require_unambiguous_evidence() -> bool {
+  int_f = edge_fact_typed(#int);
+  fixed = domain_summary_from_interval(int_interval_closed(0, 0));
+  bounded = domain_summary_from_interval(int_interval_at_most(0));
+  ev1 = tuple_evidence_projection(tuple_evidence_new(), 0, edge_fact_with_domain(int_f, fixed));
+  ev2 = tuple_evidence_projection(ev1, 2, edge_fact_with_domain(int_f, bounded));
+  ev3 = tuple_evidence_record_power(ev2, 2, 2, true);
+  c1 = tuple_evidence_proves(ev3, 4, 2, #none) && !tuple_evidence_proves(ev3, 4, 2, #some((0, 5)));
+  ev4 = tuple_evidence_projection(ev3, 3, int_f);
+  c2 = tuple_evidence_proves(ev4, 4, 2, #some((0, 2)))
+    && !tuple_evidence_proves(ev4, 4, 2, #some((1, 2)))
+    && !tuple_evidence_proves(ev4, 4, 2, #none);
+  ev5 = tuple_evidence_record_all_bases(ev4, 2, true);
+  ev6 = tuple_evidence_record_all_bases(ev5, 2, false);
+  c3 = tuple_evidence_proves(ev5, 4, 2, #none) && !tuple_evidence_proves(ev6, 4, 2, #none);
+  c1 && c2 && c3
+}
+
+/// Helper returning `true` when [power_lambda_key] returns `#none` on [m] and [node].
+local lambda_key_is_none(m: ZirModule, node: int) -> bool = match power_lambda_key(m, node) {
+  #none -> true,
+  #some(_) -> false,
+};
+
+/// Checks that malformed lambda/node links fail closed in `power_lambda_key` and `validate_power_domains`.
+///
+/// ## Returns
+/// `true` iff every malformed-module negative check returns `false` / `#none`.
+a_power_needs_a_lambda_with_an_integer_or_tuple_key() -> bool {
+  sp = span_synthetic();
+  unk = edge_fact_unknown();
+  (_, fn_sym) = interner_intern(interner_new(), "remap");
+  match builder_begin_function(builder_new(), fn_sym, [param_spec_new(unk)], true, sp) {
+    #err(_) -> false,
+    (b1, _, r, ps) -> match builder_create_region(b1, #lambda, [param_spec_new(unk)]) {
+      #err(_) -> false,
+      (b2, body, key) -> match builder_set_region_results(b2, body, key) {
+        #err(_) -> false,
+        b3 -> match builder_emit_lambda(b3, r, body, 1, 1, [], unk, sp) {
+          #err(_) -> false,
+          (b4, lam, f) -> match builder_emit_prim(
+            b4,
+            r,
+            #reindex,
+            [ps[0] else #outOfBounds -> 0, f],
+            unk,
+            sp,
+          ) {
+            #err(_) -> false,
+            (b5, node, _) -> {
+              m = builder_finish(b5);
+              c0 = !validate_power_domains(m, node, product_cert(false)) && lambda_key_is_none(m, u32_max());
+              empty_n: [Node] = [];
+              empty_r: [Region] = [];
+              m_ins: ZirModule = match m.nodes[node] {
+                #outOfBounds -> m,
+                nd -> m with {
+                  nodes = m.nodes.set(node, nd with { inputs = id_span_new(0, 1) })
+                    else #outOfBounds -> empty_n,
+                },
+              };
+              m_prim: ZirModule = match m.nodes[lam] {
+                #outOfBounds -> m,
+                nd -> m with {
+                  nodes = m.nodes.set(lam, nd with { kind = #prim(#tupleMake) }) else #outOfBounds -> empty_n,
+                },
+              };
+              m_bad_r: ZirModule = match m.nodes[lam] {
+                #outOfBounds -> m,
+                nd -> m with {
+                  nodes = m.nodes.set(lam, nd with { kind = #lambda(u32_max(), 1, 1) })
+                    else #outOfBounds -> empty_n,
+                },
+              };
+              m_empty_p: ZirModule = match m.regions[body] {
+                #outOfBounds -> m,
+                reg -> m with {
+                  regions = m.regions.set(body, reg with { params = [] }) else #outOfBounds -> empty_r,
+                },
+              };
+              m_oob_p: ZirModule = match m.regions[body] {
+                #outOfBounds -> m,
+                reg -> m with {
+                  regions = m.regions.set(body, reg with { params = [u32_max()] })
+                    else #outOfBounds -> empty_r,
+                },
+              };
+              c0
+                && lambda_key_is_none(m_ins, node)
+                && lambda_key_is_none(m_prim, node)
+                && lambda_key_is_none(m_bad_r, node)
+                && lambda_key_is_none(m_empty_p, node)
+                && lambda_key_is_none(m_oob_p, node)
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Checks that out-of-bounds, dynamic, or corrupted projections cannot supply a group domain.
+///
+/// ## Returns
+/// `true` iff every invalid projection check fails closed.
+invalid_or_dynamic_projections_cannot_supply_a_group_domain() -> bool {
+  sp = span_synthetic();
+  int_f = edge_fact_typed(#int);
+  tup_f = edge_fact_typed(#tuple([#int]));
+  match builder_create_region(builder_new(), #lambda, [param_spec_new(tup_f)]) {
+    #err(_) -> false,
+    (b1, body, key) -> match builder_emit_const(b1, body, #bool(true), edge_fact_typed(#bool), sp) {
+      #err(_) -> false,
+      (b2, _, non_int) -> match builder_emit_const(b2, body, #int(2), int_f, sp) {
+        #err(_) -> false,
+        (b3, lit_n, two) -> match builder_emit_prim(b3, body, #tupleGet(2), key, int_f, sp) {
+          #err(_) -> false,
+          (b4, get_n, oob) -> {
+            k0 = key[0] else #outOfBounds -> 0;
+            match builder_emit_prim(b4, body, #arrayGet, [k0, k0], int_f, sp) {
+              #err(_) -> false,
+              (b5, _, dyn_v) -> match builder_emit_prim(b5, body, #arrayGet, [k0, non_int], int_f, sp) {
+                #err(_) -> false,
+                (b6, _, inv_v) -> match builder_emit_prim(b6, body, #pow, [oob, two], int_f, sp) {
+                  #err(_) -> false,
+                  (b7, _, sq) -> match builder_set_region_results(b7, body, [sq, dyn_v, inv_v, sq, k0]) {
+                    #err(_) -> false,
+                    b8 -> {
+                      m = builder_finish(b8);
+                      match m.regions[body] {
+                        #outOfBounds -> false,
+                        roots -> {
+                          c0 = !tuple_evidence_proves(
+                            power_tuple_evidence(m, roots, k0, 1),
+                            1,
+                            2,
+                            #some((0, 1)),
+                          )
+                            && match power_literal(m, sq) { #none -> true, _ -> false }
+                            && match power_literal(m, non_int) { #none -> true, _ -> false }
+                            && match power_projection(m, k0, k0) { #none -> true, _ -> false }
+                            && match power_producer(m, u32_max()) { #none -> true, _ -> false };
+                          empty_n: [Node] = [];
+                          empty_v: [ValueDef] = [];
+                          m1: ZirModule = match m.nodes[get_n] {
+                            #outOfBounds -> m,
+                            nd -> m with {
+                              nodes = m.nodes.set(get_n, nd with { inputs = id_span_new(u32_max(), 1) })
+                                else #outOfBounds -> empty_n,
+                            },
+                          };
+                          c1 = match power_projection(m1, oob, k0) { #none -> true, _ -> false }
+                            && !tuple_evidence_proves(power_tuple_evidence(m1, roots, k0, 1), 1, 2, #none);
+                          m2: ZirModule = match m1.nodes[lit_n] {
+                            #outOfBounds -> m1,
+                            nd -> m1 with {
+                              nodes = m1.nodes.set(lit_n, nd with { kind = #constVal(u32_max()) })
+                                else #outOfBounds -> empty_n,
+                            },
+                          };
+                          c2 = match power_literal(m2, two) { #none -> true, _ -> false };
+                          m3: ZirModule = match m2.values[two] {
+                            #outOfBounds -> m2,
+                            vd -> m2 with {
+                              values = m2.values.set(two, vd with { origin = #nodeOutput(u32_max(), 0) })
+                                else #outOfBounds -> empty_v,
+                            },
+                          };
+                          c3 = match power_producer(m3, two) { #none -> true, _ -> false };
+                          c0 && c1 && c2 && c3
+                        },
+                      }
+                    },
+                  },
+                },
+              },
+            }
+          },
+        },
+      },
+    },
+  }
+}

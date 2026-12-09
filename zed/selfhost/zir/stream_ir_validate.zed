@@ -1,0 +1,470 @@
+//! Structural, wave-scope, effect-barrier, and cycle-positivity validator for [StreamPlan](stream_ir.zed)
+//! (`zed/selfhost/zir/stream_ir_validate.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/stream_ir_validate.rs` (`R5-02a/stream-fuse`). Enforces dense stage numbering,
+//! topological input bounds (permitting back-edges only on positive `#delay` and `#nestedFixFeedback`),
+//! `#enterScope`/`#leaveScope` stack discipline, join/semijoin scope matching, operator invariants, fusion
+//! effect barriers, and scoped cycle positivity via [validate_stream_cycles](stream_ir_cycles.zed).
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_validate.rs
+
+import zir.stream_ir.{
+  OptTerminalFold,
+  OrderTag,
+  StreamIrError,
+  StreamPlan,
+  StreamStage,
+  WaveScopeDepth,
+  stage_inputs,
+};
+
+import zir.stream_ir_cycles.{is_positive_delay_stage, validate_stream_cycles};
+
+import zir.stream_ir_ops.{
+  FusedChainStep,
+  KeyExtractorOp,
+  StreamEffect,
+  StreamMapOp,
+  fused_chain_step_effect,
+  stream_effect_is_impure,
+  stream_effect_may_fail,
+};
+
+import zir.arr.{get_int};
+
+/// Typed fallback [StreamStage](stream_ir.zed) used only in unreachable `#outOfBounds` array-index branches.
+///
+/// ## Returns
+/// Synthetic empty `#source` [StreamStage](stream_ir.zed).
+local empty_stage() -> StreamStage = StreamStage(
+  id: 0,
+  region_id: 0,
+  scope: 0,
+  order: #lex,
+  effect: #pure,
+  kind: #source(0, false),
+);
+
+/// Returns `true` iff [a] and [b] represent the exact same [OrderTag](stream_ir.zed).
+///
+/// ## Params
+/// - [a]: Left [OrderTag](stream_ir.zed).
+/// - [b]: Right [OrderTag](stream_ir.zed).
+///
+/// ## Returns
+/// `true` iff tag variant and custom comparator fingerprint match.
+local order_tag_eq(a: OrderTag, b: OrderTag) -> bool = match a {
+  #lex -> match b { #lex -> true, _ -> false },
+  #wave -> match b { #wave -> true, _ -> false },
+  #arrival -> match b { #arrival -> true, _ -> false },
+  #customComparator(fa) -> match b { #customComparator(fb) -> fa == fb, _ -> false },
+};
+
+/// Returns `true` iff [a] and [b] represent the exact same [StreamEffect](stream_ir_ops.zed).
+///
+/// ## Params
+/// - [a]: Left [StreamEffect](stream_ir_ops.zed).
+/// - [b]: Right [StreamEffect](stream_ir_ops.zed).
+///
+/// ## Returns
+/// `true` iff variant and payload tag/port identifier match.
+local stream_effect_eq(a: StreamEffect, b: StreamEffect) -> bool = match a {
+  #pure -> match b { #pure -> true, _ -> false },
+  #mayFailPure(fa) -> match b { #mayFailPure(fb) -> fa == fb, _ -> false },
+  #impure(pa) -> match b { #impure(pb) -> pa == pb, _ -> false },
+};
+
+/// Validates one upstream input slot [inp] of stage at dense index [idx] with [stage_id].
+///
+/// ## Params
+/// - [stage_id]: Consumer stage identifier.
+/// - [idx]: Dense position of the consumer stage in `plan.stages`.
+/// - [n]: Total stage count in `plan.stages`.
+/// - [inp]: Upstream input stage index (`-1` when slot is unused).
+/// - [allows_back]: `true` iff the consumer stage is a positive delay/feedback barrier.
+///
+/// ## Returns
+/// `#ok(is_back_edge)` or `#err(#invalidStageInput(stage_id, inp))`.
+local check_input_slot(stage_id: int, idx: int, n: int, inp: int, allows_back: bool) -> #ok(bool)
+  | #err(StreamIrError) {
+  if inp == -1 { #ok(false) } else if inp < 0 || inp >= n {
+    #err(#invalidStageInput(stage_id, inp))
+  } else if inp >= idx {
+    if !allows_back { #err(#invalidStageInput(stage_id, inp)) } else { #ok(true) }
+  } else { #ok(false) }
+}
+
+/// Maximum permitted wave scope nesting depth (`MAX_WAVE_SCOPE_DEPTH = 64`).
+///
+/// ## Returns
+/// `64`.
+local max_wave_scope_depth() -> int = 64;
+
+/// Pass 1: validates wave-scope depth bound (`<= 64`), dense stage IDs (`stage.id == idx`), and input
+/// bounds/back-edge legality.
+///
+/// ## Params
+/// - [stages]: Plan stage array.
+///
+/// ## Returns
+/// `#ok(has_back_edge)` or the first [StreamIrError](stream_ir.zed) encountered.
+local validate_ids_and_inputs(stages: [StreamStage]) -> #ok(bool) | #err(StreamIrError) {
+  n = stages.len;
+  (has_back, err_fin) = loop idx {
+    initial back = false;
+    initial err: #none | #some(StreamIrError) = #none;
+    while idx < n && match err { #none -> true, _ -> false };
+    st = stages[idx] else #outOfBounds -> empty_stage();
+    // Top-down SCC peeling revisits each edge at most once per scope level.
+    if st.scope > max_wave_scope_depth() {
+      err' = #some(#invalidStageConfig(st.id, "wave scope depth exceeds 64"));
+    } else if st.id != idx {
+      err' = #some(#stageIdMismatch(idx, st.id));
+    } else {
+      allows_back = is_positive_delay_stage(st.kind);
+      (in0, in1) = stage_inputs(st.kind);
+      match check_input_slot(st.id, idx, n, in0, allows_back) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok(b0) -> {
+          match check_input_slot(st.id, idx, n, in1, allows_back) {
+            #err(e) -> {
+              err' = #some(e);
+            },
+            #ok(b1) -> {
+              if b0 || b1 {
+                back' = true;
+              };
+            },
+          };
+        },
+      };
+    };
+    (back, err)
+  };
+  match err_fin { #some(e) -> #err(e), #none -> #ok(has_back) }
+}
+
+/// Validates [StreamMapOp](stream_ir_ops.zed) parameter invariants and `#externalPort` purity barrier
+/// requirements.
+///
+/// ## Params
+/// - [sid]: Offending stage ID for diagnostics.
+/// - [op]: Map operator to check.
+/// - [effect]: Enclosing stage [StreamEffect](stream_ir_ops.zed).
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidStageConfig(sid, reason))`.
+local validate_map_op_and_effect(sid: int, op: StreamMapOp, effect: StreamEffect) -> #ok
+  | #err(StreamIrError) = match op {
+  #keyMod(modulus) -> if modulus <= 0 { #err(#invalidStageConfig(sid, "KeyMod modulus must be >= 1")) } else {
+    #ok
+  },
+  #externalPort(port_id) -> if !stream_effect_eq(effect, #impure(port_id)) {
+    #err(#invalidStageConfig(sid, "ExternalPort map requires a matching impure port ID"))
+  } else { #ok },
+  _ -> #ok,
+};
+
+/// Validates an `#arrangement` stage's order/scope metadata agreement and `#modBucket` modulus.
+///
+/// ## Params
+/// - [stage]: Enclosing [StreamStage](stream_ir.zed).
+/// - [key_extractor]: Arrangement [KeyExtractorOp](stream_ir_ops.zed).
+/// - [order]: Arrangement [OrderTag](stream_ir.zed).
+/// - [scope]: Arrangement [WaveScopeDepth](stream_ir.zed).
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidStageConfig(...))`.
+local validate_arrangement_stage(
+  stage: StreamStage,
+  key_extractor: KeyExtractorOp,
+  order: OrderTag,
+  scope: WaveScopeDepth,
+) -> #ok | #err(StreamIrError) {
+  sid = stage.id;
+  if !order_tag_eq(order, stage.order) || scope != stage.scope {
+    #err(#invalidStageConfig(sid, "arrangement order/scope metadata must match enclosing stage"))
+  } else {
+    match key_extractor {
+      #modBucket(modulus) -> if modulus <= 0 {
+        #err(#invalidStageConfig(sid, "arrangement ModBucket modulus must be >= 1"))
+      } else { #ok },
+      _ -> #ok,
+    }
+  }
+}
+
+/// Validates every step inside a `#fusedPushPull` chain and returns its accumulated `#mayFailPure` effect.
+///
+/// ## Params
+/// - [sid]: Enclosing stage ID.
+/// - [steps]: Ordered fused chain steps.
+///
+/// ## Returns
+/// `#ok(active_may_fail)` or `#err(#invalidStageConfig(...))`.
+local validate_fused_steps(sid: int, steps: [FusedChainStep]) -> #ok(#none | #some(StreamEffect))
+  | #err(StreamIrError) {
+  (active_fin, err_fin) = loop i {
+    initial active: #none | #some(StreamEffect) = #none;
+    initial err: #none | #some(StreamIrError) = #none;
+    while i < steps.len && match err { #none -> true, _ -> false };
+    step = steps[i] else #outOfBounds -> #whereStep(#alwaysTrue, #pure);
+    eff = fused_chain_step_effect(step);
+    if stream_effect_is_impure(eff) {
+      err' = #some(#invalidStageConfig(sid, "FusedPushPull cannot fuse across StreamEffect::Impure steps"));
+    } else {
+      map_res = match step {
+        #mapStep(op, _) -> validate_map_op_and_effect(sid, op, #pure),
+        #whereStep(_, _) -> #ok,
+      };
+      match map_res {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok -> {
+          if stream_effect_may_fail(eff) {
+            match active {
+              #some(_) -> {
+                err' = #some(
+                  #invalidStageConfig(sid, "FusedPushPull cannot fuse multiple MayFailPure stages"),
+                );
+              },
+              #none -> {
+                active' = #some(eff);
+              },
+            };
+          };
+        },
+      };
+    };
+    (active, err)
+  };
+  match err_fin { #some(e) -> #err(e), #none -> #ok(active_fin) }
+}
+
+/// Validates a `#fusedPushPull` stage's step list, terminal fold, and combined effect barrier legality.
+///
+/// ## Params
+/// - [stage]: Enclosing [StreamStage](stream_ir.zed).
+/// - [steps]: Non-empty array of fused steps.
+/// - [terminal_fold]: Optional fused terminal fold.
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidStageConfig(...))`.
+local validate_fused_stage(stage: StreamStage, steps: [FusedChainStep], terminal_fold: OptTerminalFold) -> #ok
+  | #err(StreamIrError) {
+  sid = stage.id;
+  if steps.len == 0 {
+    #err(#invalidStageConfig(sid, "FusedPushPull stage must contain at least one step"))
+  } else if stream_effect_is_impure(stage.effect) {
+    #err(#invalidStageConfig(sid, "FusedPushPull stage cannot carry StreamEffect::Impure"))
+  } else {
+    match validate_fused_steps(sid, steps) {
+      #err(e) -> #err(e),
+      #ok(active0) -> {
+        // Combine optional terminal fold effect, rejecting impure folds and dual MayFailPure.
+        fold_res: #ok(#none | #some(StreamEffect)) | #err(StreamIrError) = match terminal_fold {
+          #none -> #ok(active0),
+          #some(fold) -> if stream_effect_is_impure(fold.effect) {
+            #err(#invalidStageConfig(sid, "FusedPushPull terminal fold cannot carry StreamEffect::Impure"))
+          } else if stream_effect_may_fail(fold.effect) {
+            match active0 {
+              #some(_) -> #err(
+                #invalidStageConfig(sid, "FusedPushPull cannot fuse multiple MayFailPure stages"),
+              ),
+              #none -> #ok(#some(fold.effect)),
+            }
+          } else { #ok(active0) },
+        };
+        match fold_res {
+          #err(e) -> #err(e),
+          #ok(active1) -> {
+            expected = match active1 { #none -> #pure, #some(eff) -> eff };
+            if !stream_effect_eq(stage.effect, expected) {
+              #err(#invalidStageConfig(sid, "FusedPushPull stage effect must match combined chain effect"))
+            } else { #ok }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Validates operator-specific configuration invariants of [stage].
+///
+/// ## Params
+/// - [stage]: Target [StreamStage](stream_ir.zed).
+/// - [stages]: Complete stage table for cross-stage checks (e.g. one-sided right `Arrangement`).
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidStageConfig(...))`.
+local validate_stage_kind(stage: StreamStage, stages: [StreamStage]) -> #ok | #err(StreamIrError) {
+  sid = stage.id;
+  match stage.kind {
+    #map(m) -> validate_map_op_and_effect(sid, m.op, stage.effect),
+    #flatMap(fm) -> validate_map_op_and_effect(sid, fm.op, stage.effect),
+    #delay(_, depth) -> if depth <= 0 { #err(#invalidStageConfig(sid, "delay depth must be >= 1")) } else {
+      #ok
+    },
+    #nestedFixFeedback(_, step_inc) -> if step_inc <= 0 {
+      #err(#invalidStageConfig(sid, "nested fix feedback step_inc must be >= 1"))
+    } else { #ok },
+    #arrangement(a) -> validate_arrangement_stage(stage, a.key_extractor, a.order, a.scope),
+    #streamJoin(j) -> check_one_sided_right(sid, j.right, j.one_sided_left_ephemeral, stages),
+    #streamSemijoin(j) -> check_one_sided_right(sid, j.right, j.one_sided_left_ephemeral, stages),
+    #tumblingWindow(w) -> if w.width <= 0 || w.allowed_lateness < 0 {
+      #err(#invalidStageConfig(sid, "tumbling window requires width >= 1 and allowed_lateness >= 0"))
+    } else { #ok },
+    #fusedPushPull(f) -> validate_fused_stage(stage, f.steps, f.terminal_fold),
+    _ -> #ok,
+  }
+}
+
+/// Verifies that a one-sided join/semijoin probes an indexed right `#arrangement` stage.
+///
+/// ## Params
+/// - [sid]: Enclosing join/semijoin stage ID.
+/// - [right]: Right input stage ID.
+/// - [one_sided]: `true` when lowered to one-sided ephemeral probe.
+/// - [stages]: Complete plan stage table.
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidStageConfig(...))`.
+local check_one_sided_right(sid: int, right: int, one_sided: bool, stages: [StreamStage]) -> #ok
+  | #err(StreamIrError) {
+  if !one_sided { #ok } else {
+    rst = stages[right] else #outOfBounds -> empty_stage();
+    match rst.kind {
+      #arrangement(_) -> #ok,
+      _ -> #err(
+        #invalidStageConfig(sid, "one-sided stream join/semijoin requires indexed right Arrangement"),
+      ),
+    }
+  }
+}
+
+/// Validates hierarchical wave-scope nesting discipline for [stage] against its upstream inputs.
+///
+/// ## Params
+/// - [stage]: Target [StreamStage](stream_ir.zed).
+/// - [stages]: Complete plan stage table (all input indices already verified in-bounds).
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidStageConfig(...))`.
+local validate_stage_scope(stage: StreamStage, stages: [StreamStage]) -> #ok | #err(StreamIrError) {
+  sid = stage.id;
+  match stage.kind {
+    #enterScope(inp, inner_scope) -> {
+      in_scope = (stages[inp] else #outOfBounds -> empty_stage()).scope;
+      // Match Rust u16::checked_add(1): reject overflow above 65535 as well as mismatched depth.
+      if in_scope < 0 || in_scope >= 65535 || in_scope + 1 != stage.scope || inner_scope != stage.scope {
+        #err(#invalidStageConfig(sid, "EnterScope must increment wave scope depth by exactly 1"))
+      } else { #ok }
+    },
+    #leaveScope(inp) -> {
+      in_scope = (stages[inp] else #outOfBounds -> empty_stage()).scope;
+      if in_scope <= 0 || in_scope - 1 != stage.scope {
+        #err(#invalidStageConfig(sid, "LeaveScope must decrement non-zero wave scope depth by exactly 1"))
+      } else { #ok }
+    },
+    #streamJoin(j) -> check_join_scope(sid, stage.scope, j.left, j.right, stages),
+    #streamSemijoin(j) -> check_join_scope(sid, stage.scope, j.left, j.right, stages),
+    #delay(inp, _) -> {
+      if (stages[inp] else #outOfBounds -> empty_stage()).scope != stage.scope {
+        #err(#invalidStageConfig(sid, "Delay input wave scope depth must match Delay stage scope"))
+      } else { #ok }
+    },
+    #nestedFixFeedback(inp, _) -> {
+      if stage.scope <= 0 || (stages[inp] else #outOfBounds -> empty_stage()).scope != stage.scope {
+        #err(
+          #invalidStageConfig(sid, "NestedFixFeedback requires nested wave scope >= 1 matching input scope"),
+        )
+      } else { #ok }
+    },
+    _ -> {
+      (in0, in1) = stage_inputs(stage.kind);
+      in0_ok = in0 == -1 || (stages[in0] else #outOfBounds -> empty_stage()).scope == stage.scope;
+      in1_ok = in1 == -1 || (stages[in1] else #outOfBounds -> empty_stage()).scope == stage.scope;
+      if !in0_ok || !in1_ok {
+        #err(
+          #invalidStageConfig(sid, "wave scope depth must match input scope without EnterScope/LeaveScope"),
+        )
+      } else { #ok }
+    },
+  }
+}
+
+/// Checks that both join/semijoin inputs share [stage_scope].
+///
+/// ## Params
+/// - [sid]: Enclosing join/semijoin stage ID.
+/// - [stage_scope]: Enclosing stage wave scope depth.
+/// - [left]: Left input stage index.
+/// - [right]: Right input stage index.
+/// - [stages]: Plan stage table.
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidStageConfig(...))`.
+local check_join_scope(
+  sid: int,
+  stage_scope: WaveScopeDepth,
+  left: int,
+  right: int,
+  stages: [StreamStage],
+) -> #ok | #err(StreamIrError) {
+  ls = (stages[left] else #outOfBounds -> empty_stage()).scope;
+  rs = (stages[right] else #outOfBounds -> empty_stage()).scope;
+  if ls != stage_scope || rs != stage_scope {
+    #err(#invalidStageConfig(sid, "stream join/semijoin inputs must match stage wave scope depth"))
+  } else { #ok }
+}
+
+/// Validates structural well-formedness, dense stage numbering, `#enterScope`/`#leaveScope` wave-scope stack
+/// alignment, join/semijoin scope matching, operator parameter invariants, effect barrier legality, and
+/// directed cycle positivity ($\Delta(C) > 0$) for [plan].
+///
+/// ## Params
+/// - [plan]: Target [StreamPlan](stream_ir.zed) to validate.
+///
+/// ## Returns
+/// `#ok` when all structural and cycle invariants hold, or the first failing [StreamIrError](stream_ir.zed).
+validate_stream_plan(plan: StreamPlan) -> #ok | #err(StreamIrError) {
+  n = plan.stages.len;
+  // Pass 1: verify dense IDs and input bounds/topological back-edge rules.
+  match validate_ids_and_inputs(plan.stages) {
+    #err(e) -> #err(e),
+    #ok(has_back_edge) -> {
+      // Pass 2: verify operator configs and hierarchical wave-scope discipline per stage.
+      stage_err = loop i {
+        initial err: #none | #some(StreamIrError) = #none;
+        while i < n && match err { #none -> true, _ -> false };
+        st = plan.stages[i] else #outOfBounds -> empty_stage();
+        res: #ok | #err(StreamIrError) = match validate_stage_kind(st, plan.stages) {
+          #err(e) -> #err(e),
+          #ok -> validate_stage_scope(st, plan.stages),
+        };
+        err' = match res { #err(e) -> #some(e), #ok -> #none };
+        err
+      };
+      match stage_err {
+        #some(e) -> #err(e),
+        #none -> {
+          // Pass 3: verify all observable plan output IDs are in bounds.
+          out_err = loop i {
+            initial err: #none | #some(StreamIrError) = #none;
+            while i < plan.outputs.len && match err { #none -> true, _ -> false };
+            oid = get_int(plan.outputs, i, -1);
+            if oid < 0 || oid >= n {
+              err' = #some(#invalidOutput(oid));
+            };
+            err
+          };
+          // Pass 4: verify every directed cycle has strictly positive delay advancement.
+          match out_err { #some(e) -> #err(e), #none -> validate_stream_cycles(plan, has_back_edge) }
+        },
+      }
+    },
+  }
+}

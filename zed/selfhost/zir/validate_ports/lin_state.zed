@@ -1,0 +1,192 @@
+//! Threaded mutable state for the per-region linearity pass: the region accumulator, the per-region summaries
+//! that child checks take, and the polymorphic violation table. In
+//! `crates/zed-zir/src/validate_ports/linearity.rs` these are three `&mut` parameters; here they travel in
+//! one value.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/linearity.rs.
+
+import zir.validate_ports.tokens.{
+  RegionStateSummary,
+  TokenSet,
+  empty_region_state_summary,
+  token_set_empty,
+  union_sets,
+};
+
+import zir.validate_ports.types.{PolyViolTable};
+
+import zir.validate_ports.types_lin.{
+  LinCtx,
+  RegionAccum,
+  child_used_owned,
+  child_used_poly_owned,
+  lin_ctx_consume_all,
+  lin_ctx_consume_poly_all,
+};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.error.{ZirError};
+
+/// Mutable state threaded through one region's linearity checks.
+///
+/// ## Fields
+/// - [acc]: Fixed and polymorphic token accumulators of the region being checked.
+/// - [sums]: Map `region_id -> RegionStateSummary` of already summarized child regions.
+/// - [pv]: Polymorphic violation table of the current SCC.
+struct LinState { acc: RegionAccum, sums: Map(int, RegionStateSummary), pv: PolyViolTable }
+
+/// Takes the summary of child region [rid], leaving an empty summary in its place, mirroring
+/// `std::mem::take(&mut sums[rid])`.
+///
+/// ## Params
+/// - [st]: Current [LinState].
+/// - [rid]: Child region handle.
+///
+/// ## Returns
+/// `(summary, next_state)`; the summary is empty when none was recorded.
+lin_take_sum(st: LinState, rid: RegionId) -> (RegionStateSummary, LinState) {
+  sub = match st.sums.get(rid) { #notFound -> empty_region_state_summary(), s -> s };
+  // Later readers of this slot see the default summary, as in Rust.
+  (sub, st with { sums = st.sums.set(rid, empty_region_state_summary()) })
+}
+
+/// Consumes every token of [toks] into the region's fixed accumulator, mirroring
+/// `c.consume_all(&mut acc.consumed_fixed, toks, reason)`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState].
+/// - [toks]: Tokens to consume.
+/// - [reason]: Diagnostic for a token consumed twice.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with [reason] for the first duplicate token.
+lin_fold_fixed(c: LinCtx, st: LinState, toks: TokenSet, reason: Utf8String) -> #ok(LinState)
+  | #err(ZirError) = match lin_ctx_consume_all(c, st.acc.consumed_fixed, toks, reason) {
+  #err(e) -> #err(e),
+  #ok(nxt) -> #ok(st with { acc = st.acc with { consumed_fixed = nxt } }),
+};
+
+/// Consumes every token of [toks] into the region's polymorphic accumulator, mirroring
+/// `c.consume_poly_all(&mut acc.consumed_poly, toks, poly_viols, reason)`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState].
+/// - [toks]: Tokens to consume.
+/// - [reason]: Diagnostic recorded for a token consumed twice.
+///
+/// ## Returns
+/// The next [LinState]; duplicates are recorded in its violation table.
+lin_fold_poly(c: LinCtx, st: LinState, toks: TokenSet, reason: Utf8String) -> LinState {
+  (nxt, pv) = lin_ctx_consume_poly_all(c, st.acc.consumed_poly, toks, st.pv, reason);
+  st with { acc = st.acc with { consumed_poly = nxt }, pv = pv }
+}
+
+/// Takes child region [br]'s summary and projects both its fixed and polymorphic parts onto the parent
+/// (results included), mirroring the `child_used_owned` / `child_used_poly_owned` pair used by every branch
+/// loop.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState].
+/// - [br]: Child region handle.
+/// - [fwd]: Values forwarded to the child's parameters.
+/// - [off]: Parameter offset of the first forwarded value.
+///
+/// ## Returns
+/// `#ok((fixed_used, poly_used, next_state))`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_ALIAS_CHILD` from [child_used_owned](types_lin.zed).
+lin_child_used(c: LinCtx, st: LinState, br: RegionId, fwd: [ValueId], off: int) -> #ok(
+  (TokenSet, TokenSet, LinState),
+)
+  | #err(ZirError) {
+  (sub, st1) = lin_take_sum(st, br);
+  match child_used_owned(c, sub.fixed, true, fwd, off) {
+    #err(e) -> #err(e),
+    #ok(uf) -> {
+      (up, pv) = child_used_poly_owned(c, sub.poly, true, fwd, off, st1.pv);
+      #ok((uf, up, st1 with { pv = pv }))
+    },
+  }
+}
+
+/// Projects child region [br] onto the parent and consumes its tokens straight into the region accumulators
+/// with `MSG_FORK`, the loop body shared by `check_par_bool_lin`, `check_par_fork_lin`, and the condition
+/// branch of `check_spec_select_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState].
+/// - [br]: Child region handle.
+/// - [fwd]: Values forwarded to the child's parameters.
+/// - [reason]: Diagnostic for a token consumed twice.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` from the projection or the fixed consume.
+lin_absorb_child(c: LinCtx, st: LinState, br: RegionId, fwd: [ValueId], reason: Utf8String) -> #ok(LinState)
+  | #err(ZirError) = match lin_child_used(c, st, br, fwd, 0) {
+  #err(e) -> #err(e),
+  #ok((uf, up, st1)) -> match lin_fold_fixed(c, st1, uf, reason) {
+    #err(e) -> #err(e),
+    #ok(st2) -> #ok(lin_fold_poly(c, st2, up, reason)),
+  },
+};
+
+/// Projects every region of [brs] onto the parent and unions the results, then consumes the unions into the
+/// region accumulators. This is the "union of mutually exclusive branches" shape of `check_gamma_lin` and of
+/// the arm loop of `check_spec_select_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState].
+/// - [brs]: Mutually exclusive child regions.
+/// - [fwd]: Values forwarded to each child's parameters.
+/// - [reason]: Diagnostic for a token consumed twice.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` from a projection or the fixed consume.
+lin_absorb_exclusive(c: LinCtx, st: LinState, brs: [RegionId], fwd: [ValueId], reason: Utf8String) -> #ok(
+  LinState,
+)
+  | #err(ZirError) {
+  (uf_all, up_all, st_end, first_err) = loop bi {
+    initial uf_acc = token_set_empty();
+    initial up_acc = token_set_empty();
+    initial cur = st;
+    initial err: #none | #some(ZirError) = #none;
+    while bi < brs.len && match err { #none -> true, _ -> false };
+    br = brs[bi] else #outOfBounds -> -1;
+    match lin_child_used(c, cur, br, fwd, 0) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok((uf, up, nxt)) -> {
+        // Only one branch runs, so the branch sets are unioned rather than consumed.
+        uf_acc' = union_sets(uf_acc, uf);
+        up_acc' = union_sets(up_acc, up);
+        cur' = nxt;
+      },
+    };
+    (uf_acc, up_acc, cur, err)
+  };
+  match first_err {
+    #some(e) -> #err(e),
+    #none -> match lin_fold_fixed(c, st_end, uf_all, reason) {
+      #err(e) -> #err(e),
+      #ok(st2) -> #ok(lin_fold_poly(c, st2, up_all, reason)),
+    },
+  }
+}

@@ -1,0 +1,405 @@
+//! Constant literals, primitive operations, pool spans, and RVSDG node opcodes.
+//!
+//! Mirrors: crates/zed-zir/src/ir_ops.rs (plus `IdSpan`, `ParBoolOp`, `JoinMode`, and `ForkMode` value enums
+//! to keep the Zed module import DAG strictly acyclic). Every one of the 109 `PrimOp` variants, 9 `ConstVal`
+//! variants, and 13 `NodeKind` variants is faithfully represented in pure `SyntaxMode::DotAssign`.
+
+import zir.intrinsics.{IntrinsicId};
+
+import intern.interner.{SymId};
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import num.rat.{Rat};
+
+import zir.ir_ids.{ConstId, FuncId, RegionId};
+
+/// Half-open contiguous range `[start .. start + len)` inside a flat module pool.
+///
+/// ## Fields
+/// - [start]: Zero-based start offset into the backing pool.
+/// - [len]: Number of elements in the slice.
+struct IdSpan { start: int, len: int }
+
+/// Returns the empty pool range `[0..0)`.
+///
+/// ## Returns
+/// Empty [IdSpan].
+id_span_empty() -> IdSpan {
+  IdSpan(start: 0, len: 0)
+}
+
+/// Constructs an [IdSpan] from `(start, len)`.
+///
+/// ## Params
+/// - [start]: Starting offset.
+/// - [len]: Slice length.
+///
+/// ## Returns
+/// Constructed [IdSpan].
+id_span_new(start: int, len: int) -> IdSpan {
+  IdSpan(start:, len:)
+}
+
+/// Returns `true` iff [sp] lies wholly within `[0..pool_len]`.
+///
+/// ## Params
+/// - [sp]: Pool slice descriptor.
+/// - [pool_len]: Length of the backing pool.
+///
+/// ## Returns
+/// `true` when `start >= 0`, `len >= 0`, and `start + len <= pool_len`.
+id_span_in_bounds(sp: IdSpan, pool_len: int) -> bool {
+  sp.start >= 0 && sp.len >= 0 && sp.start + sp.len <= pool_len
+}
+
+/// Returns the pool index range of [sp] when it lies within a pool of [pool_len] entries, mirroring
+/// `IdSpan::checked_range`.
+///
+/// ## Params
+/// - [sp]: Pool slice descriptor.
+/// - [pool_len]: Length of the backing pool.
+///
+/// ## Returns
+/// `#some((start, end))` with `end` exclusive, or `#none` when [sp] is out of bounds.
+id_span_checked_range(sp: IdSpan, pool_len: int) -> #none | #some((int, int)) = if id_span_in_bounds(
+  sp,
+  pool_len,
+) then #some((sp.start, sp.start + sp.len)) else #none;
+
+/// Parallel boolean operator kind on `#parBool` nodes (`&&&` / `|||`).
+///
+/// ## Variants
+/// - [#and]: Flat N-ary parallel conjunction (`&&&`).
+/// - [#or]: Flat N-ary parallel disjunction (`|||`).
+type ParBoolOp = #and | #or;
+
+/// Join semantics for `#parFork` nodes (`R7-02b`).
+///
+/// ## Variants
+/// - [#all]: Mandatory independent operands returning all `k` branch results (`0`).
+/// - [#cancelOnFalse]: Temporal short-circuit conjunction cancelling on `false` (`1`).
+/// - [#cancelOnTrue]: Temporal short-circuit disjunction cancelling on `true` (`2`).
+/// - [#speculativeSelect]: Condition plus speculative arms (`3`).
+type JoinMode = #all | #cancelOnFalse | #cancelOnTrue | #speculativeSelect;
+
+/// Static fork-point admission mode (`R7-02b`).
+///
+/// ## Variants
+/// - [#always]: At least two independent chunks satisfy `W_lb >= tau_fork` (`0`).
+/// - [#guarded]: Dynamic super-constant work guarded by `inputs[0]` (`1`).
+/// - [#inline]: Executes strictly inline with zero `CancelGroup` (`2`).
+type ForkMode = #always | #guarded | #inline;
+
+/// Constant literal payload pooled in `ZirModule.consts`.
+///
+/// ## Variants
+/// - [#unit]: Unit literal `()`.
+/// - [#bool]: Boolean literal.
+/// - [#int]: Exact arbitrary-precision integer literal.
+/// - [#rat]: Exact canonical rational literal.
+/// - [#f64]: Canonical IEEE-754 binary64 literal.
+/// - [#f32]: Canonical IEEE-754 binary32 literal.
+/// - [#str]: UTF-8 string literal (`Utf8String`).
+/// - [#bytes]: Raw byte sequence literal (`0..=255` elements).
+/// - [#atom]: Interned atom literal (`#name`).
+type ConstVal = #unit
+  | #bool(bool)
+  | #int(int)
+  | #rat(Rat)
+  | #f64(CanonF64)
+  | #f32(CanonF32)
+  | #str(Utf8String)
+  | #bytes([int])
+  | #atom(SymId);
+
+/// Input arity specification for a [PrimOp].
+///
+/// ## Variants
+/// - [#exact]: Exact required number of inputs.
+/// - [#atLeast]: Minimum required number of inputs (variadic).
+type PrimArity = #exact(int) | #atLeast(int);
+
+/// Returns `true` when [got] satisfies arity specification [arity].
+///
+/// ## Params
+/// - [arity]: Expected arity rule.
+/// - [got]: Actual input count.
+///
+/// ## Returns
+/// `true` if satisfied.
+prim_arity_matches(arity: PrimArity, got: int) -> bool {
+  match arity { #exact(n) -> got == n, #atLeast(min_n) -> got >= min_n }
+}
+
+/// Returns the nominal expected input count for diagnostics (Rust `PrimArity::expected_count`).
+///
+/// ## Params
+/// - [arity]: Expected arity rule.
+///
+/// ## Returns
+/// Exact count or minimum variadic count.
+prim_arity_expected_count(arity: PrimArity) -> int {
+  match arity { #exact(n) -> n, #atLeast(min_n) -> min_n }
+}
+
+/// Primitive scalar, aggregate, collection, stream, TRMC, intrinsic, and string operations mirroring all 109
+/// variants of `zed_zir::PrimOp`.
+///
+/// ## Variants
+/// - [#add]..[#shr]: Arithmetic, relational, logical, and bitwise operators.
+/// - [#tupleMake]..[#recordWith]: Tuples, arrays, atoms, and structural records.
+/// - [#arrayPush]..[#setDiff]: Persistent arrays, maps, and sets.
+/// - [#bytesMake]..[#rangeSlice]: Raw bytes and integer ranges.
+/// - [#reindex]..[#classes]: Certified collection morphisms (`R3-02a`).
+/// - [#seqMake]..[#joinNWay]: Persistent ordered sequences, scans, and joins (`R3-02b2`).
+/// - [#boxAllocZeroed]..[#writeHoleSlot]: Value-Hole TRMC primitives.
+/// - [#targetHasIntrinsic]: Stage/runtime intrinsic feature query (`R9-04b`).
+/// - [#strFromCodepoint]..[#strFromBytes]: Native UTF-8 string primitives (`R9-04`).
+type PrimOp = #add
+  | #sub
+  | #mul
+  | #div
+  | #mod
+  | #neg
+  | #abs
+  | #pow
+  | #eq
+  | #ne
+  | #lt
+  | #le
+  | #gt
+  | #ge
+  | #and
+  | #or
+  | #not
+  | #xor
+  | #bitAnd
+  | #bitOr
+  | #bitXor
+  | #bitNot
+  | #shl
+  | #shr
+  | #tupleMake
+  | #tupleGet(int)
+  | #arrayMake
+  | #arrayGet
+  | #arrayLen
+  | #arraySlice
+  | #atomWrap(SymId)
+  | #atomTag
+  | #atomPayload
+  | #atomIs(SymId)
+  | #isAnyAtom
+  | #recordMake
+  | #recordGet(SymId)
+  | #recordWith(SymId)
+  | #arrayPush
+  | #arrayPop
+  | #arraySet
+  | #arrayConcat
+  | #mapMake
+  | #mapGet
+  | #mapSet
+  | #mapRemove
+  | #mapLen
+  | #mapContains
+  | #mapKeys
+  | #mapValues
+  | #setMake
+  | #setInsert
+  | #setRemove
+  | #setContains
+  | #setLen
+  | #setUnion
+  | #setInter
+  | #setDiff
+  | #bytesMake
+  | #bytesLen
+  | #bytesGet
+  | #bytesSlice
+  | #bytesConcat
+  | #rangeMake(bool)
+  | #rangeMakeOpen
+  | #rangeLen
+  | #rangeGet
+  | #rangeContains
+  | #rangeSlice
+  | #reindex
+  | #group
+  | #discard
+  | #mapInverse
+  | #mapImage
+  | #classes
+  | #seqMake
+  | #seqConcat
+  | #seqSlice
+  | #seqSliceByKey
+  | #seqSort
+  | #seqChunkBy
+  | #seqRangeSummary
+  | #seqOrderedValues
+  | #prefixScan
+  | #join3
+  | #joinDiff
+  | #joinNWay
+  | #boxAllocZeroed
+  | #writeHoleSlot
+  | #targetHasIntrinsic(IntrinsicId)
+  | #strFromCodepoint
+  | #strCharAt
+  | #strSlice
+  | #strByteAt
+  | #strLen
+  | #strByteLen
+  | #strBytes
+  | #strFromBytes
+  | #castToInt
+  | #castToF64
+  | #castToF32
+  | #castToStr
+  | #castF32ToStr
+  | #strCodepoints
+  | #strSplit
+  | #strLower
+  | #strUpper
+  | #strTrim;
+
+/// Returns the exact input [PrimArity] rule for [op], matching `PrimOp::arity`.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// [PrimArity] rule (`#exact` or `#atLeast`).
+prim_op_arity(op: PrimOp) -> PrimArity {
+  // Match each non-binary arity class directly; remaining binary ops fall through to `#exact(2)`.
+  match op {
+    #targetHasIntrinsic(_) -> #exact(0),
+    #neg -> #exact(1),
+    #abs -> #exact(1),
+    #not -> #exact(1),
+    #bitNot -> #exact(1),
+    #tupleGet(_) -> #exact(1),
+    #arrayLen -> #exact(1),
+    #arrayPop -> #exact(1),
+    #mapLen -> #exact(1),
+    #mapKeys -> #exact(1),
+    #mapValues -> #exact(1),
+    #mapInverse -> #exact(1),
+    #mapImage -> #exact(1),
+    #classes -> #exact(1),
+    #seqOrderedValues -> #exact(1),
+    #setLen -> #exact(1),
+    #bytesLen -> #exact(1),
+    #strFromCodepoint -> #exact(1),
+    #strLen -> #exact(1),
+    #strByteLen -> #exact(1),
+    #strBytes -> #exact(1),
+    #strFromBytes -> #exact(1),
+    #castToInt -> #exact(1),
+    #castToF64 -> #exact(1),
+    #castToF32 -> #exact(1),
+    #castToStr -> #exact(1),
+    #castF32ToStr -> #exact(1),
+    #strCodepoints -> #exact(1),
+    #strSplit -> #exact(2),
+    #strLower -> #exact(1),
+    #strUpper -> #exact(1),
+    #strTrim -> #exact(1),
+    #rangeMakeOpen -> #exact(1),
+    #rangeLen -> #exact(1),
+    #atomTag -> #exact(1),
+    #atomPayload -> #exact(1),
+    #atomIs(_) -> #exact(1),
+    #isAnyAtom -> #exact(1),
+    #recordGet(_) -> #exact(1),
+    #arraySlice -> #exact(3),
+    #arraySet -> #exact(3),
+    #mapSet -> #exact(3),
+    #bytesSlice -> #exact(3),
+    #strSlice -> #exact(3),
+    #rangeSlice -> #exact(3),
+    #seqSlice -> #exact(3),
+    #seqRangeSummary -> #exact(3),
+    #joinDiff -> #exact(3),
+    #writeHoleSlot -> #exact(3),
+    #tupleMake -> #atLeast(0),
+    #arrayMake -> #atLeast(0),
+    #recordMake -> #atLeast(0),
+    #mapMake -> #atLeast(0),
+    #setMake -> #atLeast(0),
+    #bytesMake -> #atLeast(0),
+    #seqMake -> #atLeast(0),
+    #atomWrap(_) -> #atLeast(1),
+    #reindex -> #atLeast(2),
+    #seqSort -> #atLeast(2),
+    #boxAllocZeroed -> #atLeast(2),
+    #seqSliceByKey -> #atLeast(3),
+    #prefixScan -> #atLeast(3),
+    #join3 -> #atLeast(3),
+    #joinNWay -> #atLeast(3),
+    _ -> #exact(2),
+  }
+}
+
+/// Port interaction kind on `#portCall` nodes.
+///
+/// ## Variants
+/// - [#read]: Read one value `(state_in) -> (value, state_out)`.
+/// - [#push]: Push one value `(state_in, value) -> (state_out)`.
+/// - [#sync]: Synchronize/exchange `(state_in, args...) -> (state_out, results...)`.
+type PortOp = #read | #push | #sync;
+
+/// Call target for `#apply` nodes.
+///
+/// ## Variants
+/// - [#direct]: Direct call to a statically known top-level `FuncId`.
+/// - [#indirect]: Indirect call through a closure supplied as `inputs[0]`.
+type ApplyTarget = #direct(FuncId) | #indirect;
+
+/// Single failure-atom handler arm inside an `#elseHandle` node.
+///
+/// ## Fields
+/// - [atom]: Failure atom matched by this arm (`#atom`).
+/// - [handler]: Handler region executed when [atom] is raised.
+struct ElseArm { atom: SymId, handler: RegionId }
+
+/// Optional region handle used for `#elseHandle` default handlers.
+///
+/// ## Variants
+/// - [#none]: No wildcard default arm.
+/// - [#some]: Fallback handler region ID.
+type OptRegionId = #none | #some(RegionId);
+
+/// RVSDG node opcode and structural metadata mirroring all 13 variants of `zed_zir::NodeKind`.
+///
+/// ## Variants
+/// - [#constVal]: Constant literal reference `ConstId`.
+/// - [#prim]: Primitive operation [PrimOp].
+/// - [#lambda]: Closure owning `(body, param_count, result_count)`.
+/// - [#apply]: Function or closure application [ApplyTarget].
+/// - [#gamma]: Structured multi-way branch owning `branches: IdSpan`.
+/// - [#parBool]: Flat N-ary parallel boolean `(op, full_scan, branches)`.
+/// - [#parFork]: Dynamic fork-join `(join_mode, fork_mode, spec_arm_mask, branches)`.
+/// - [#dagSchedule]: Coarsened chunk DAG `(fork_mode, chunks, schedule_idx)`.
+/// - [#theta]: Tail-controlled loop owning `body: RegionId`.
+/// - [#elseHandle]: Failure handler `(body, arms, default_arm)`.
+/// - [#portCall]: Ordered effectful port call `(port, op)`.
+/// - [#loadParam]: Explicit parameter load at zero-based slot `index`.
+/// - [#returnNode]: Explicit region return forwarding region results.
+type NodeKind = #constVal(ConstId)
+  | #prim(PrimOp)
+  | #lambda(RegionId, int, int)
+  | #apply(ApplyTarget)
+  | #gamma(IdSpan)
+  | #parBool(ParBoolOp, bool, IdSpan)
+  | #parFork(JoinMode, ForkMode, int, IdSpan)
+  | #dagSchedule(ForkMode, IdSpan, int)
+  | #theta(RegionId)
+  | #elseHandle(RegionId, IdSpan, OptRegionId)
+  | #portCall(SymId, PortOp)
+  | #loadParam(int)
+  | #returnNode;

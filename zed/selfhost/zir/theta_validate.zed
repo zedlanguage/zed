@@ -1,0 +1,464 @@
+//! Linear `O(G + L + K + E)` structural and semantic validation for [ThetaLoopPlan](theta.zed)
+//! (`design/03-04 §4.1–§4.4, §4.6`).
+//!
+//! Mirrors: crates/zed-zir/src/theta_validate.rs
+
+import zir.error.{ZirError};
+
+import zir.rc_model.{RcPlanError};
+
+import zir.theta.{
+  ThetaCheckpointSlot,
+  ThetaGenVarSpec,
+  ThetaLoopPlan,
+  ThetaStepLocalSpec,
+  ThetaStopSpec,
+  theta_plan_has_breaks,
+  theta_plan_has_until_guards,
+  theta_plan_has_while_guards,
+  theta_retention_frames,
+  theta_step_count_has_proven_upper_bound,
+  theta_step_count_has_runtime_stops,
+  theta_step_count_min_steps,
+};
+
+import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+/// Payload for [ThetaError] slot/level mismatches `(expected, got)`.
+///
+/// ## Fields
+/// - [expected]: Expected dense slot or barrier level.
+/// - [got]: Recorded slot or barrier level.
+struct ThetaExpectedGotErr { expected: int, got: int }
+
+/// Payload for [ThetaError] `#retentionTooSmall`.
+///
+/// ## Fields
+/// - [slot]: Generation-variable slot index.
+/// - [lookback]: Required static lookback distance.
+/// - [retained]: Declared retained frame count.
+struct ThetaRetentionSmallErr { slot: int, lookback: int, retained: int }
+
+/// Payload for [ThetaError] `#retentionBelowDemandedBound`.
+///
+/// ## Fields
+/// - [slot]: Generation-variable slot index.
+/// - [demanded]: Demanded `with bound(n)` frame count.
+/// - [retained]: Declared retained frame count.
+struct ThetaRetentionBoundErr { slot: int, demanded: int, retained: int }
+
+/// Payload for [ThetaError] `#duplicateCheckpointBinding`.
+///
+/// ## Fields
+/// - [slot]: Duplicate step-local slot index.
+/// - [first_level]: Earlier checkpoint barrier level.
+/// - [second_level]: Duplicate checkpoint barrier level.
+struct ThetaDupCheckpointErr { slot: int, first_level: int, second_level: int }
+
+/// Payload for [ThetaError] `#checkpointBindingLevelMismatch`.
+///
+/// ## Fields
+/// - [slot]: Mismatched step-local slot index.
+/// - [expected]: Level implied by `checkpoints`.
+/// - [got]: Level recorded on `step_locals[slot]`.
+struct ThetaLevelMismatchErr { slot: int, expected: #none | #some(int), got: #none | #some(int) }
+
+/// Typed validation, codec, lowering, and evaluation errors for RVSDG `Theta` loops, mirroring every variant
+/// of `zed_zir::theta_validate::ThetaError`.
+///
+/// ## Variants
+/// - [#invalidGenVarSlot]..[#rcPlan]: Complete 1-to-1 mirror of Rust `ThetaError`.
+type ThetaError = #invalidGenVarSlot(ThetaExpectedGotErr)
+  | #genVarCarriesSkippedSentinel(int)
+  | #retentionTooSmall(ThetaRetentionSmallErr)
+  | #retentionBelowDemandedBound(ThetaRetentionBoundErr)
+  | #fullHistoryWithoutUpperBound(int)
+  | #zeroFixedRing(int)
+  | #invalidStepLocalSlot(ThetaExpectedGotErr)
+  | #u1BindingMarkedSkippable(int)
+  | #skippableWithoutBreaks(int)
+  | #postBreakLocalNotSkippable(int, #none | #some(int))
+  | #invalidCheckpointLevel(ThetaExpectedGotErr)
+  | #emptyCheckpointLevel(int)
+  | #cyclicCheckpointDep(int, int)
+  | #primedReadInCheckpoint(int)
+  | #primedReadInWhileGuard(int)
+  | #checkpointSlotOutOfBounds(int, int)
+  | #duplicateCheckpointBinding(ThetaDupCheckpointErr)
+  | #checkpointBindingLevelMismatch(ThetaLevelMismatchErr)
+  | #keyOnlySplitWithRuntimeStops
+  | #keyOnlySplitEmpty
+  | #keyOnlySplitInvalidSlot(int)
+  | #untilOnlyZeroMinSteps
+  | #missingPrevCheckpointDep(int, int)
+  | #forParallelFamHasRuntimeStops
+  | #digestMismatch
+  | #codec(Utf8String)
+  | #eval(Utf8String)
+  | #zir(ZirError)
+  | #rcPlan(RcPlanError);
+
+/// Empty [ThetaGenVarSpec](theta.zed) for bounds-guarded indexing.
+///
+/// ## Returns
+/// Default [ThetaGenVarSpec](theta.zed).
+local empty_gen_var() -> ThetaGenVarSpec = ThetaGenVarSpec(
+  slot: 0,
+  ty: #unknown,
+  local_var: false,
+  carry_forward: false,
+  max_lookback: 0,
+  retention: #inPlaceZero,
+  may_carry_skipped_sentinel: false,
+  debug_name: #none,
+);
+
+/// Empty [ThetaStepLocalSpec](theta.zed) for bounds-guarded indexing.
+///
+/// ## Returns
+/// Default [ThetaStepLocalSpec](theta.zed).
+local empty_step_local() -> ThetaStepLocalSpec = ThetaStepLocalSpec(
+  slot: 0,
+  ty: #unknown,
+  local_var: false,
+  checkpoint_level: #none,
+  skippable: false,
+  skipped_sentinel_atom: #none,
+  key_only: false,
+  debug_name: #none,
+);
+
+/// Empty [ThetaCheckpointSlot](theta.zed) preserving typed empty arrays.
+///
+/// ## Returns
+/// Default [ThetaCheckpointSlot](theta.zed).
+local empty_checkpoint() -> ThetaCheckpointSlot = ThetaCheckpointSlot(
+  level: 0,
+  break_count: 0,
+  new_step_locals: [],
+  depends_on_levels: [],
+  reads_primed: false,
+);
+
+/// Empty [ThetaStopSpec](theta.zed) for bounds-guarded indexing.
+///
+/// ## Returns
+/// Default [ThetaStopSpec](theta.zed).
+local empty_stop() -> ThetaStopSpec = ThetaStopSpec(
+  kind: #whileBefore,
+  is_presburger: true,
+  can_bubble_atom: false,
+  reads_primed: false,
+);
+
+/// Converts an internal assigned-level table entry (`-1` for unassigned) to the Rust `Option<u32>` shape.
+///
+/// ## Params
+/// - [v]: Table entry.
+///
+/// ## Returns
+/// `#none` for a negative entry, `#some(v)` otherwise.
+local level_opt(v: int) -> #none | #some(int) = if v < 0 { #none } else { #some(v) };
+
+/// Compares two optional checkpoint levels for equality (Rust `Option<u32> == Option<u32>`).
+///
+/// ## Params
+/// - [a]: First level.
+/// - [b]: Second level.
+///
+/// ## Returns
+/// `true` when both are `#none` or both carry the same level.
+local opt_level_eq(a: #none | #some(int), b: #none | #some(int)) -> bool = match a {
+  #none -> match b { #none -> true, #some(_) -> false },
+  #some(x) -> match b { #none -> false, #some(y) -> x == y },
+};
+
+/// Validates every structural, checkpoint-DAG, retention, and Law-15 key-only invariant on [plan] in linear
+/// `O(G + L + K + E)` time, mirroring `theta_validate::validate_theta_plan`.
+///
+/// ## Params
+/// - [plan]: Candidate [ThetaLoopPlan](theta.zed).
+///
+/// ## Returns
+/// `#ok` or `#err(ThetaError)`.
+validate_theta_plan(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) = match validate_stops_and_step_count(
+  plan,
+) {
+  #err(e) -> #err(e),
+  #ok -> match validate_gen_vars(plan) {
+    #err(e) -> #err(e),
+    #ok -> match validate_checkpoints(plan) {
+      #err(e) -> #err(e),
+      #ok(assigned) -> match validate_step_locals(plan, assigned) {
+        #err(e) -> #err(e),
+        #ok -> validate_key_only_split(plan),
+      },
+    },
+  },
+};
+
+/// Validates stop-guard primed-read legality, `ForParallelFam` purity, and `until`-only min steps.
+///
+/// ## Params
+/// - [plan]: Candidate [ThetaLoopPlan](theta.zed).
+///
+/// ## Returns
+/// `#ok` or `#err(ThetaError)`.
+local validate_stops_and_step_count(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) {
+  (has_non_presb, stop_err) = loop idx {
+    initial non_p = false;
+    initial err: #none | #some(ThetaError) = #none;
+    while idx < plan.stops.len && match err { #none -> true, _ -> false };
+    s = plan.stops[idx] else #outOfBounds -> empty_stop();
+    is_while = match s.kind { #whileBefore -> true, #untilAfter -> false };
+    if is_while && s.reads_primed {
+      err' = #some(#primedReadInWhileGuard(idx));
+    } else if !s.is_presburger {
+      non_p' = true;
+    };
+    (non_p, err)
+  };
+  match stop_err {
+    #some(e) -> #err(e),
+    #none -> {
+      is_par_fam = match plan.kind { #forParallelFam -> true, _ -> false };
+      if is_par_fam
+        && (theta_plan_has_breaks(plan)
+          || theta_step_count_has_runtime_stops(plan.step_count)
+          || has_non_presb) { #err(#forParallelFamHasRuntimeStops) } else if theta_plan_has_until_guards(plan)
+        && !theta_plan_has_while_guards(plan)
+        && theta_step_count_min_steps(plan.step_count) == 0 { #err(#untilOnlyZeroMinSteps) } else { #ok }
+    },
+  }
+}
+
+/// Validates generation-variable slot numbering, sentinel ban, and retention bounds.
+///
+/// ## Params
+/// - [plan]: Candidate [ThetaLoopPlan](theta.zed).
+///
+/// ## Returns
+/// `#ok` or `#err(ThetaError)`.
+local validate_gen_vars(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) {
+  has_upper = theta_step_count_has_proven_upper_bound(plan.step_count);
+  demanded = match plan.demanded_bound { #none -> 0, #some(d) -> d };
+  res = loop idx {
+    initial err: #none | #some(ThetaError) = #none;
+    while idx < plan.gen_vars.len && match err { #none -> true, _ -> false };
+    gv = plan.gen_vars[idx] else #outOfBounds -> empty_gen_var();
+    is_zero_ring = match gv.retention { #fixedRing(k) -> k == 0, _ -> false };
+    is_full = match gv.retention { #fullHistory -> true, _ -> false };
+    retained = match theta_retention_frames(gv.retention) { #none -> -1, #some(r) -> r };
+    if gv.slot != idx {
+      err' = #some(#invalidGenVarSlot(ThetaExpectedGotErr(expected: idx, got: gv.slot)));
+    } else if gv.may_carry_skipped_sentinel {
+      err' = #some(#genVarCarriesSkippedSentinel(gv.slot));
+    } else if is_zero_ring {
+      err' = #some(#zeroFixedRing(gv.slot));
+    } else if is_full && !has_upper {
+      err' = #some(#fullHistoryWithoutUpperBound(gv.slot));
+    } else if retained >= 0 && retained < gv.max_lookback {
+      err' = #some(
+        #retentionTooSmall(ThetaRetentionSmallErr(slot: gv.slot, lookback: gv.max_lookback, retained:)),
+      );
+    } else if retained >= 0 && !gv.local_var && demanded > 0 && retained < demanded {
+      err' = #some(#retentionBelowDemandedBound(ThetaRetentionBoundErr(slot: gv.slot, demanded:, retained:)));
+    };
+    err
+  };
+  match res { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Validates break-checkpoint barriers and returns per-step-local assigned levels (`-1` when none).
+///
+/// ## Params
+/// - [plan]: Candidate [ThetaLoopPlan](theta.zed).
+///
+/// ## Returns
+/// `#ok([int])` mapping step-local index -> level (`-1` if outside all `U_k`) or `#err(ThetaError)`.
+local validate_checkpoints(plan: ThetaLoopPlan) -> #ok([int]) | #err(ThetaError) {
+  (assigned_f, err_opt) = loop idx {
+    initial assigned = fill_ints(plan.step_locals.len, -1);
+    initial err: #none | #some(ThetaError) = #none;
+    while idx < plan.checkpoints.len && match err { #none -> true, _ -> false };
+    cp = plan.checkpoints[idx] else #outOfBounds -> empty_checkpoint();
+    expected = idx + 1;
+    if cp.level != expected {
+      err' = #some(#invalidCheckpointLevel(ThetaExpectedGotErr(expected:, got: cp.level)));
+    } else if cp.break_count == 0 {
+      err' = #some(#emptyCheckpointLevel(cp.level));
+    } else if cp.reads_primed {
+      err' = #some(#primedReadInCheckpoint(cp.level));
+    } else {
+      match check_checkpoint_deps(cp, plan.checkpoints.len + 1) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok -> match assign_checkpoint_slots(cp, assigned) {
+          #err(e) -> {
+            err' = #some(e);
+          },
+          #ok(a2) -> {
+            assigned' = a2;
+          },
+        },
+      };
+    };
+    (assigned, err)
+  };
+  match err_opt { #some(e) -> #err(e), #none -> #ok(assigned_f) }
+}
+
+/// Validates acyclicity, uniqueness, and predecessor chaining of `cp.depends_on_levels`.
+///
+/// ## Params
+/// - [cp]: Target [ThetaCheckpointSlot](theta.zed).
+/// - [cap]: Bitset capacity (`checkpoints.len + 1`).
+///
+/// ## Returns
+/// `#ok` or `#err(ThetaError)`.
+local check_checkpoint_deps(cp: ThetaCheckpointSlot, cap: int) -> #ok | #err(ThetaError) {
+  (seen_f, dep_err) = loop di {
+    initial seen = bitset_with_capacity(cap);
+    initial err: #none | #some(ThetaError) = #none;
+    while di < cp.depends_on_levels.len && match err { #none -> true, _ -> false };
+    dep = get_int(cp.depends_on_levels, di, 0);
+    if dep <= 0 || dep >= cp.level {
+      err' = #some(#cyclicCheckpointDep(cp.level, dep));
+    } else {
+      (s2, is_new) = bitset_insert(seen, dep);
+      seen' = s2;
+      if !is_new {
+        err' = #some(#cyclicCheckpointDep(cp.level, dep));
+      };
+    };
+    (seen, err)
+  };
+  match dep_err {
+    #some(e) -> #err(e),
+    #none -> if cp.level >= 2 && !bitset_contains(seen_f, cp.level - 1) {
+      #err(#missingPrevCheckpointDep(cp.level, cp.level - 1))
+    } else { #ok },
+  }
+}
+
+/// Assigns `cp.level` to each step-local slot in `cp.new_step_locals`, rejecting OOB/duplicates.
+///
+/// ## Params
+/// - [cp]: Target [ThetaCheckpointSlot](theta.zed).
+/// - [assigned]: Running slot -> level table (`-1` for unassigned).
+///
+/// ## Returns
+/// `#ok(updated_assigned)` or `#err(ThetaError)`.
+local assign_checkpoint_slots(cp: ThetaCheckpointSlot, assigned: [int]) -> #ok([int]) | #err(ThetaError) {
+  (a_out, err_opt) = loop si {
+    initial a = assigned;
+    initial err: #none | #some(ThetaError) = #none;
+    while si < cp.new_step_locals.len && match err { #none -> true, _ -> false };
+    slot = get_int(cp.new_step_locals, si, -1);
+    if slot < 0 || slot >= a.len {
+      err' = #some(#checkpointSlotOutOfBounds(cp.level, slot));
+    } else {
+      prev = get_int(a, slot, -1);
+      if prev >= 0 {
+        err' = #some(
+          #duplicateCheckpointBinding(
+            ThetaDupCheckpointErr(slot:, first_level: prev, second_level: cp.level),
+          ),
+        );
+      } else {
+        a' = set_int(a, slot, cp.level);
+      };
+    };
+    (a, err)
+  };
+  match err_opt { #some(e) -> #err(e), #none -> #ok(a_out) }
+}
+
+/// Validates step-local dense slot numbering, checkpoint level agreement, and skippability flags.
+///
+/// ## Params
+/// - [plan]: Candidate [ThetaLoopPlan](theta.zed).
+/// - [assigned]: Per-slot level assigned by `validate_checkpoints`.
+///
+/// ## Returns
+/// `#ok` or `#err(ThetaError)`.
+local validate_step_locals(plan: ThetaLoopPlan, assigned: [int]) -> #ok | #err(ThetaError) {
+  has_breaks = theta_plan_has_breaks(plan);
+  res = loop idx {
+    initial err: #none | #some(ThetaError) = #none;
+    while idx < plan.step_locals.len && match err { #none -> true, _ -> false };
+    sl = plan.step_locals[idx] else #outOfBounds -> empty_step_local();
+    exp_lvl = level_opt(get_int(assigned, idx, -1));
+    if sl.slot != idx {
+      err' = #some(#invalidStepLocalSlot(ThetaExpectedGotErr(expected: idx, got: sl.slot)));
+    } else if !opt_level_eq(sl.checkpoint_level, exp_lvl) {
+      err' = #some(
+        #checkpointBindingLevelMismatch(
+          ThetaLevelMismatchErr(slot: sl.slot, expected: exp_lvl, got: sl.checkpoint_level),
+        ),
+      );
+    } else if !has_breaks {
+      if sl.skippable {
+        err' = #some(#skippableWithoutBreaks(sl.slot));
+      };
+    } else if opt_level_eq(sl.checkpoint_level, #some(1)) {
+      if sl.skippable {
+        err' = #some(#u1BindingMarkedSkippable(sl.slot));
+      };
+    } else if !sl.skippable {
+      err' = #some(#postBreakLocalNotSkippable(sl.slot, sl.checkpoint_level));
+    };
+    err
+  };
+  match res { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Validates Law-15 key-only parallel `fam` split eligibility and slot uniqueness.
+///
+/// ## Params
+/// - [plan]: Candidate [ThetaLoopPlan](theta.zed).
+///
+/// ## Returns
+/// `#ok` or `#err(ThetaError)`.
+local validate_key_only_split(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) {
+  sp = plan.key_only_split;
+  if !sp.enabled { #ok } else if sp.key_only_slots.len == 0 { #err(#keyOnlySplitEmpty) } else {
+    has_non_presb = loop i {
+      initial hit = false;
+      while i < plan.stops.len && !hit;
+      st = plan.stops[i] else #outOfBounds -> empty_stop();
+      hit' = !st.is_presburger;
+      hit
+    };
+    has_runtime = theta_step_count_has_runtime_stops(plan.step_count)
+      || theta_plan_has_breaks(plan)
+      || has_non_presb;
+    if has_runtime && match sp.cryptosafe_padded_bound { #none -> true, #some(_) -> false } {
+      #err(#keyOnlySplitWithRuntimeStops)
+    } else {
+      res = loop i {
+        initial seen = bitset_with_capacity(plan.step_locals.len);
+        initial err: #none | #some(ThetaError) = #none;
+        while i < sp.key_only_slots.len && match err { #none -> true, _ -> false };
+        slot = get_int(sp.key_only_slots, i, -1);
+        if slot < 0 || slot >= plan.step_locals.len {
+          err' = #some(#keyOnlySplitInvalidSlot(slot));
+        } else {
+          sl = plan.step_locals[slot] else #outOfBounds -> empty_step_local();
+          (s2, is_new) = bitset_insert(seen, slot);
+          seen' = s2;
+          if !sl.key_only || !is_new {
+            err' = #some(#keyOnlySplitInvalidSlot(slot));
+          };
+        };
+        err
+      };
+      match res { #some(e) -> #err(e), #none -> #ok }
+    }
+  }
+}

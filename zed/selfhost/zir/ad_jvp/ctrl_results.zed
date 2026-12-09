@@ -1,0 +1,218 @@
+//! Dual region result packing and callable return unpacking helpers for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/ctrl_results.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/ctrl_results.rs 1-to-1: packs single callable returns as `(y, dy)`
+//! 2-tuples, multi-result regions as `[p_0..p_{r-1}, t_0..t_{r-1}]`, and `Theta` bodies with leading continue
+//! predicate.
+
+import zir.ad_jvp.carrier.{tangent_zir_type};
+
+import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
+
+import zir.ad_jvp.jvp_emit.{jb_emit_prim_ty, jb_expect_1, jb_latch_err};
+
+import zir.ad_jvp.shared.{attach_not_diff_atom, is_differentiable_zir_type};
+
+import zir.ad_jvp.state.{JvpState, RegionDualMode, jvp_lookup_dual, jvp_record_dual};
+
+import zir.ad_jvp.types.{MalformedOperandErr, TangentVal, jvp_config_not_diff_atom};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.arr.{OptInt};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{zir_edge_fact};
+
+import span.types.{Span};
+
+/// Builds the dual output value list for any translated RVSDG region.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_results.rs::build_region_dual_results` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_results]: original region exit `ValueId` list.
+/// - [mode]: structural [RegionDualMode].
+/// - [span]: return [Span].
+///
+/// ## Returns
+/// Pair `(state, jvp_results)`.
+build_region_dual_results(
+  st: JvpState,
+  jvp_rid: int,
+  orig_results: [int],
+  mode: RegionDualMode,
+  span: Span,
+) -> (JvpState, [int]) = match mode {
+  #function(may_kink) -> build_callable_results(st, jvp_rid, orig_results, may_kink, span),
+  #lambda(lm) -> build_callable_results(st, jvp_rid, orig_results, lm.may_kink, span),
+  #forwarded(out_tan_tys) -> build_paired_results(st, jvp_rid, orig_results, out_tan_tys, #none, span),
+  #elseHandler(out_tan_tys) -> build_paired_results(st, jvp_rid, orig_results, out_tan_tys, #none, span),
+  #thetaBody(out_tan_tys) -> if orig_results.len == 0 {
+    jb1 = jb_latch_err(
+      st.builder,
+      #malformedOperand(
+        MalformedOperandErr(node: 0, reason: "Theta body region missing continue predicate result"),
+      ),
+    );
+    (st with { builder = jb1 }, [])
+  } else {
+    pred_orig = orig_results[0] else #outOfBounds -> 0;
+    carried_orig = loop i {
+      initial .out: [int] = [];
+      while i + 1 < orig_results.len;
+      v = orig_results[i + 1] else #outOfBounds -> 0;
+      out' = out.push(v);
+    }.out;
+    dp = jvp_lookup_dual(st, pred_orig);
+    build_paired_results(st, jvp_rid, carried_orig, out_tan_tys, #some(dp[0]), span)
+  },
+};
+
+/// Builds `[prefix?, p_0..p_{r-1}, t_0..t_{r-1}]` paired results for internal control regions.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_results]: source region exit values.
+/// - [out_tan_tys]: target tangent [ZirType] per slot.
+/// - [prefix]: optional leading predicate `ValueId` (for `Theta`).
+/// - [span]: return [Span].
+///
+/// ## Returns
+/// Pair `(state, jvp_results)`.
+local build_paired_results(
+  st: JvpState,
+  jvp_rid: int,
+  orig_results: [int],
+  out_tan_tys: [ZirType],
+  prefix: OptInt,
+  span: Span,
+) -> (JvpState, [int]) {
+  res0: [int] = match prefix { #none -> [], #some(p) -> [p] };
+  res1 = loop i {
+    initial .out = res0;
+    while i < orig_results.len;
+    ov = orig_results[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, ov);
+    out' = out.push(d[0]);
+  }.out;
+  built = loop i {
+    initial .jb = st.builder;
+    initial .out = res1;
+    while i < orig_results.len;
+    ov = orig_results[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, ov);
+    target_ty = out_tan_tys[i] else #outOfBounds -> d[2];
+    mat = materialize_tangent(jb, jvp_rid, d[1], target_ty, span);
+    jb' = mat[0];
+    out' = out.push(mat[1]);
+  };
+  (st with { builder = built.jb }, built.out)
+}
+
+/// Builds callable return values: `[]` for 0, `[Tuple(y, dy)]` for 1, `[p.., t..]` for many.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_results]: original callable exit `ValueId`s.
+/// - [may_kink]: `true` when `#notDifferentiable` may flow out.
+/// - [span]: return [Span].
+///
+/// ## Returns
+/// Pair `(state, jvp_results)`.
+local build_callable_results(st: JvpState, jvp_rid: int, orig_results: [int], may_kink: bool, span: Span) -> (
+  JvpState,
+  [int],
+) = if orig_results.len == 0 { (st, []) } else if orig_results.len == 1 {
+  single = orig_results[0] else #outOfBounds -> 0;
+  d = jvp_lookup_dual(st, single);
+  nd = jvp_config_not_diff_atom(st.config);
+  orig_ty = match zir_edge_fact(st.src, single) {
+    #none -> #unknown,
+    #some(f) -> dualize_primal_zir_type(f.ty, st.slice_has_kinks, nd),
+  };
+  target_dy_ty = if may_kink then attach_not_diff_atom(d[2], nd) else d[2];
+  mat = materialize_tangent(st.builder, jvp_rid, d[1], target_dy_ty, span);
+  pair_ty: ZirType = #tuple([orig_ty, target_dy_ty]);
+  em = jb_emit_prim_ty(mat[0], jvp_rid, #tupleMake, [d[0], mat[1]], pair_ty, span);
+  (st with { builder = em[0] }, [em[1]])
+} else {
+  nd = jvp_config_not_diff_atom(st.config);
+  p_out = loop i {
+    initial .out: [int] = [];
+    while i < orig_results.len;
+    ov = orig_results[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, ov);
+    out' = out.push(d[0]);
+  }.out;
+  built = loop i {
+    initial .jb = st.builder;
+    initial .out = p_out;
+    while i < orig_results.len;
+    ov = orig_results[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, ov);
+    tty = if may_kink then attach_not_diff_atom(d[2], nd) else d[2];
+    mat = materialize_tangent(jb, jvp_rid, d[1], tty, span);
+    jb' = mat[0];
+    out' = out.push(mat[1]);
+  };
+  (st with { builder = built.jb }, built.out)
+};
+
+/// Unpacks 0-result, 1-result (2-tuple `(y, dy)`), or multi-result JVP call outputs.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_results.rs::unpack_callable_outputs` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [nid]: call `NodeId`.
+/// - [orig_outputs]: source call output `ValueId`s.
+/// - [orig_out_tys]: dualized primal output [ZirType]s.
+/// - [call_outs]: emitted JVP call output `ValueId`s.
+/// - [may_kink]: `true` when callee tangent outputs may carry `#notDifferentiable`.
+/// - [span]: call [Span].
+///
+/// ## Returns
+/// Updated [JvpState] with all dual outputs recorded.
+unpack_callable_outputs(
+  st: JvpState,
+  jvp_rid: int,
+  nid: int,
+  orig_outputs: [int],
+  orig_out_tys: [ZirType],
+  call_outs: [int],
+  may_kink: bool,
+  span: Span,
+) -> JvpState = if orig_outputs.len == 0 { st } else if orig_outputs.len == 1 {
+  single = orig_outputs[0] else #outOfBounds -> 0;
+  ex = jb_expect_1(st.builder, call_outs, nid, "single-result JVP call tuple");
+  orig_ty = orig_out_tys[0] else #outOfBounds -> #unknown;
+  nd = jvp_config_not_diff_atom(st.config);
+  dy_ty0 = tangent_zir_type(orig_ty);
+  dy_ty = if may_kink then attach_not_diff_atom(dy_ty0, nd) else dy_ty0;
+  p_em = jb_emit_prim_ty(ex[0], jvp_rid, #tupleGet(0), [ex[1]], orig_ty, span);
+  d_em = jb_emit_prim_ty(p_em[0], jvp_rid, #tupleGet(1), [ex[1]], dy_ty, span);
+  tval: TangentVal = if is_differentiable_zir_type(dy_ty) then #val(d_em[1]) else #unit;
+  jvp_record_dual(st with { builder = d_em[0] }, single, p_em[1], tval, dy_ty)
+} else {
+  r = orig_outputs.len;
+  nd = jvp_config_not_diff_atom(st.config);
+  loop i {
+    initial .cur = st;
+    while i < r && i < orig_out_tys.len && r + i < call_outs.len;
+    ov = orig_outputs[i] else #outOfBounds -> 0;
+    orig_ty = orig_out_tys[i] else #outOfBounds -> #unknown;
+    py = call_outs[i] else #outOfBounds -> 0;
+    dy = call_outs[r + i] else #outOfBounds -> 0;
+    dy_ty0 = tangent_zir_type(orig_ty);
+    dy_ty = if may_kink then attach_not_diff_atom(dy_ty0, nd) else dy_ty0;
+    tval: TangentVal = if is_differentiable_zir_type(dy_ty) then #val(dy) else #unit;
+    cur' = jvp_record_dual(cur, ov, py, tval, dy_ty);
+  }.cur
+};

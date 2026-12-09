@@ -1,0 +1,452 @@
+//! Fail-closed structural and static `#outOfBounds` guard-elision validator for [FrameWindowPlan].
+//!
+//! Mirrors `crates/zed-zir/src/frames_validate.rs` (lines 163–448) in pure `SyntaxMode::DotAssign`,
+//! preserving every retention check, iterative `#skippedByBreak` atom reachability walk, access-site check,
+//! and static guard-elision soundness proof rule. Error definitions live in `zir.frames_validate_err`.
+//!
+//! Mirrors: crates/zed-zir/src/frames_validate.rs
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.frames.{FrameAccessSite, FrameVarWindowSpec, FrameWindowPlan};
+
+import zir.frames_validate_err.{FramePlanError};
+
+import zir.theta.{
+  ThetaRetentionSpec,
+  ThetaStepCountSpec,
+  theta_retention_covers_lookback,
+  theta_retention_frames,
+  theta_step_count_has_proven_upper_bound,
+  theta_step_count_min_steps,
+};
+
+import intern.interner.{StringInterner, SymId, interner_get, sym_id};
+
+import num.int.{I64_MAX};
+
+import num.int.convert.{U64_MAX};
+
+import span.types.{span_synthetic, u32_max};
+
+/// Computes saturating subtraction `max(0, a - b)` for non-negative counters.
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// `a - b` when `a > b`, else `0`.
+local sat_sub(a: int, b: int) -> int {
+  if a > b then a - b else 0
+}
+
+/// Computes saturating `u64` addition `min(a + b, u64::MAX)`.
+///
+/// ## Params
+/// - [a]: First non-negative counter.
+/// - [b]: Second non-negative counter.
+///
+/// ## Returns
+/// Sum saturated at `u64::MAX`.
+local sat_add_u64(a: int, b: int) -> int {
+  m = U64_MAX;
+  s = a + b;
+  if s > m then m else s
+}
+
+/// Pushes every element of [xs] onto [stk].
+local push_all_tys(stk: [ZirType], xs: [ZirType]) -> [ZirType] {
+  loop i {
+    initial .acc = stk;
+    while i < xs.len;
+    t: ZirType = xs[i] else #outOfBounds -> #unknown;
+    acc' = acc.push(t);
+  }.acc
+}
+
+/// Pushes every field type in record [fs] onto [stk].
+local push_record_tys(stk: [ZirType], fs: [ZirRecordField]) -> [ZirType] {
+  def_rf = ZirRecordField(field: sym_id(0), ty: #unknown);
+  loop i {
+    initial .acc = stk;
+    while i < fs.len;
+    rf = fs[i] else #outOfBounds -> def_rf;
+    acc' = acc.push(rf.ty);
+  }.acc
+}
+
+/// Iteratively checks whether [root] mentions `#atomSym(target_sym)`.
+///
+/// Mirrors `frames_validate::type_mentions_atom` with an explicit heap workstack so arbitrarily deep types
+/// never overflow the call stack.
+///
+/// ## Params
+/// - [root]: Root [ZirType] to search.
+/// - [target]: Optional `#skippedByBreak` symbol handle.
+///
+/// ## Returns
+/// `true` iff [target] is `#some(sym)` and appears anywhere inside [root].
+local type_mentions_atom(root: ZirType, target: #none | #some(SymId)) -> bool {
+  match target {
+    #none -> false,
+    #some(target_sym) -> {
+      empty_stk: [ZirType] = [];
+      loop {
+        initial stk: [ZirType] = [root];
+        initial .found = false;
+        while stk.len > 0 && !found;
+        (rest, ty) = stk.pop() else #empty -> (empty_stk, #unknown);
+        match ty {
+          #atomSym(sym) -> if sym.raw == target_sym.raw {
+            found' = true;
+          } else {
+            stk' = rest;
+          },
+          #tuple(xs) -> {
+            stk' = push_all_tys(rest, xs);
+          },
+          #union(xs) -> {
+            stk' = push_all_tys(rest, xs);
+          },
+          #record(fs) -> {
+            stk' = push_record_tys(rest, fs);
+          },
+          #array(inner) -> {
+            stk' = rest.push(inner);
+          },
+          #set(inner) -> {
+            stk' = rest.push(inner);
+          },
+          #range(inner) -> {
+            stk' = rest.push(inner);
+          },
+          #map(k, v) -> {
+            stk' = rest.push(k).push(v);
+          },
+          #func(params, results) -> {
+            stk' = push_all_tys(push_all_tys(rest, params), results);
+          },
+          _ -> {
+            stk' = rest;
+          },
+        };
+      }.found
+    },
+  }
+}
+
+/// Validates retention, sentinel depth, and `#skippedByBreak` absence for one variable [vspec].
+///
+/// ## Params
+/// - [vspec]: Per-variable window specification.
+/// - [step_count]: Enclosing loop step-count summary.
+/// - [skipped_sym]: Optional interned `"skippedByBreak"` symbol.
+///
+/// ## Returns
+/// `#ok` when valid, else `#err(FramePlanError)`.
+local validate_var_window(
+  vspec: FrameVarWindowSpec,
+  step_count: ThetaStepCountSpec,
+  skipped_sym: #none | #some(SymId),
+) -> #ok | #err(FramePlanError) {
+  if vspec.may_carry_skipped_sentinel || type_mentions_atom(vspec.ty, skipped_sym) {
+    #err(#skippedSentinelLeak(vspec.slot))
+  } else if vspec.sentinel_depth > vspec.max_lookback {
+    #err(#excessiveSentinelDepth(vspec.slot, vspec.sentinel_depth, vspec.max_lookback))
+  } else {
+    match vspec.retention {
+      #fixedRing(k) -> if k == 0 { #err(#emptyRetentionCapacity(vspec.slot, "FixedRing")) } else if k
+        < vspec.max_lookback { #err(#retentionBelowLookback(vspec.slot, k, vspec.max_lookback)) } else {
+        #ok
+      },
+      #boundedHistory(k) -> if k == 0 {
+        #err(#emptyRetentionCapacity(vspec.slot, "BoundedHistory"))
+      } else if k < vspec.max_lookback {
+        #err(#retentionBelowLookback(vspec.slot, k, vspec.max_lookback))
+      } else { #ok },
+      #fullHistory -> if !theta_step_count_has_proven_upper_bound(step_count) {
+        #err(#unboundedFullHistory(vspec.slot))
+      } else { #ok },
+      #inPlaceZero -> if 0 < vspec.max_lookback {
+        #err(#retentionBelowLookback(vspec.slot, 0, vspec.max_lookback))
+      } else { #ok },
+    }
+  }
+}
+
+/// Validates static `#outOfBounds` guard elision for `#absoluteIndex(gen_index)`.
+///
+/// ## Params
+/// - [site_idx]: Access site index.
+/// - [gen_index]: Target absolute committed frame index.
+/// - [min_step_at_site]: Guaranteed minimum committed step count at site.
+/// - [retention]: Variable's physical retention strategy.
+/// - [step_count]: Enclosing loop step-count specification.
+///
+/// ## Returns
+/// `#ok` when guard elision is sound, else `#err(#unsoundGuardElision(...))`.
+local validate_abs_guard_elision(
+  site_idx: int,
+  gen_index: int,
+  min_step_at_site: int,
+  retention: ThetaRetentionSpec,
+  step_count: ThetaStepCountSpec,
+) -> #ok | #err(FramePlanError) {
+  if gen_index >= min_step_at_site {
+    #err(#unsoundGuardElision(site_idx, "absolute generation index not proved < min_step_at_site"))
+  } else {
+    match retention {
+      #inPlaceZero -> #err(#unsoundGuardElision(site_idx, "InPlaceZero retains zero historical frames")),
+      #fullHistory -> #ok,
+      #fixedRing(cap) -> check_abs_finite_eviction(site_idx, gen_index, cap, step_count),
+      #boundedHistory(cap) -> check_abs_finite_eviction(site_idx, gen_index, cap, step_count),
+    }
+  }
+}
+
+/// Verifies that an `#exactConst` step count prevents [gen_index] eviction from finite capacity [cap].
+///
+/// ## Params
+/// - [site_idx]: Access site index.
+/// - [gen_index]: Target absolute committed frame index.
+/// - [cap]: Finite ring/bounded history capacity.
+/// - [step_count]: Loop step-count summary.
+///
+/// ## Returns
+/// `#ok` iff `step_count == #exactConst(exact)` and `gen_index >= sat_sub(exact, cap)`.
+local check_abs_finite_eviction(
+  site_idx: int,
+  gen_index: int,
+  cap: int,
+  step_count: ThetaStepCountSpec,
+) -> #ok | #err(FramePlanError) {
+  match step_count {
+    #exactConst(exact) -> if gen_index < sat_sub(exact, cap) {
+      #err(#unsoundGuardElision(site_idx, "absolute generation index may be evicted before read"))
+    } else { #ok },
+    _ -> #err(
+      #unsoundGuardElision(
+        site_idx,
+        "finite ring eviction requires exact step count to elide absolute guard",
+      ),
+    ),
+  }
+}
+
+/// Validates a `#staticallyProved` guard-elision claim on [site] against [vspec] and loop bounds.
+///
+/// ## Params
+/// - [site_idx]: Access site index.
+/// - [site]: Access site carrying `#staticallyProved`.
+/// - [vspec]: Target variable window specification.
+/// - [step_count]: Loop step-count summary.
+/// - [has_break_checkpoints]: Whether `break;` checkpoints exist.
+///
+/// ## Returns
+/// `#ok` when elision is sound, else `#err(#unsoundGuardElision(...))`.
+local validate_static_guard_elision(
+  site_idx: int,
+  site: FrameAccessSite,
+  vspec: FrameVarWindowSpec,
+  step_count: ThetaStepCountSpec,
+  has_break_checkpoints: bool,
+) -> #ok | #err(FramePlanError) {
+  guaranteed_min = if has_break_checkpoints then 0 else theta_step_count_min_steps(step_count);
+  if site.min_step_at_site > guaranteed_min {
+    reason = if has_break_checkpoints {
+      "min_step_at_site > 0 cannot be statically proved across break checkpoints"
+    } else { "min_step_at_site exceeds guaranteed minimum loop step count" };
+    #err(#unsoundGuardElision(site_idx, reason))
+  } else {
+    avail = sat_add_u64(site.min_step_at_site, vspec.sentinel_depth);
+    match site.kind {
+      #relativeLookback(dist) -> if !theta_retention_covers_lookback(vspec.retention, dist) {
+        #err(#unsoundGuardElision(site_idx, "relative lookback exceeds retention window capacity"))
+      } else if avail < dist {
+        #err(#unsoundGuardElision(site_idx, "min_step_at_site + sentinel_depth < lookback distance"))
+      } else { #ok },
+      #absoluteIndex(gen_index) -> if has_break_checkpoints {
+        #err(
+          #unsoundGuardElision(
+            site_idx,
+            "break checkpoints may truncate committed frames before absolute read",
+          ),
+        )
+      } else {
+        validate_abs_guard_elision(site_idx, gen_index, site.min_step_at_site, vspec.retention, step_count)
+      },
+      #sliceLastK(k) -> if site.min_step_at_site < k {
+        #err(
+          #unsoundGuardElision(site_idx, "min_step_at_site < SliceLastK width (sentinels do not pad slices)"),
+        )
+      } else { #ok },
+      #dynamicLookback(max_window) -> if avail < max_window {
+        #err(#unsoundGuardElision(site_idx, "min_step_at_site + sentinel_depth < DynamicLookback max_window"))
+      } else { #ok },
+    }
+  }
+}
+
+/// Validates one [FrameAccessSite] at [site_idx] including kind bounds and static proof soundness.
+///
+/// ## Params
+/// - [site_idx]: Zero-based site index.
+/// - [site]: Access site to validate.
+/// - [vars]: Plan's per-variable window table.
+/// - [step_count]: Loop step-count summary.
+/// - [has_break_checkpoints]: Whether `break;` checkpoints exist.
+///
+/// ## Returns
+/// `#ok` when valid, else `#err(FramePlanError)`.
+local validate_access_site(
+  site_idx: int,
+  site: FrameAccessSite,
+  vars: [FrameVarWindowSpec],
+  step_count: ThetaStepCountSpec,
+  has_break_checkpoints: bool,
+) -> #ok | #err(FramePlanError) {
+  if site.var_slot < 0 || site.var_slot >= vars.len {
+    #err(#outOfRangeAccessSlot(site_idx, site.var_slot, vars.len))
+  } else {
+    def_v = FrameVarWindowSpec(
+      slot: 0,
+      ty: #unknown,
+      local_var: false,
+      max_lookback: 0,
+      retention: #inPlaceZero,
+      sentinel_depth: 0,
+      may_carry_skipped_sentinel: false,
+      debug_name: #none,
+    );
+    vspec = vars[site.var_slot] else #outOfBounds -> def_v;
+    kind_res = match site.kind {
+      #relativeLookback(dist) -> if dist == 0 { #err(#zeroRelativeLookback(site_idx)) } else { #ok },
+      #sliceLastK(k) -> if k == 0 {
+        #err(#zeroSliceWidth(site_idx))
+      } else if !theta_retention_covers_lookback(vspec.retention, k) {
+        ret = match theta_retention_frames(vspec.retention) { #none -> 0, #some(c) -> c };
+        #err(#sliceExceedsRetention(site_idx, k, ret))
+      } else { #ok },
+      #dynamicLookback(mw) -> if mw == 0 { #err(#zeroDynamicLookbackWindow(site_idx)) } else if mw > I64_MAX {
+        #err(#dynamicLookbackWindowOverflow(site_idx, mw))
+      } else {
+        match theta_retention_frames(vspec.retention) {
+          #none -> #ok,
+          #some(cap) -> if mw > cap { #err(#dynamicLookbackExceedsRetention(site_idx, mw, cap)) } else {
+            #ok
+          },
+        }
+      },
+      #absoluteIndex(_) -> #ok,
+    };
+    match kind_res {
+      #err(e) -> #err(e),
+      #ok -> if site.bounds != #staticallyProved { #ok } else {
+        validate_static_guard_elision(site_idx, site, vspec, step_count, has_break_checkpoints)
+      },
+    }
+  }
+}
+
+/// Core validator checking all variables and access sites using optional [skipped_sym].
+///
+/// ## Params
+/// - [plan]: Frame-window plan to validate.
+/// - [skipped_sym]: Optional interned `"skippedByBreak"` symbol handle.
+///
+/// ## Returns
+/// `#ok` when all invariants hold, else `#err(FramePlanError)`.
+local validate_frame_window_plan_with_sym(plan: FrameWindowPlan, skipped_sym: #none | #some(SymId)) -> #ok
+  | #err(FramePlanError) {
+  def_v = FrameVarWindowSpec(
+    slot: 0,
+    ty: #unknown,
+    local_var: false,
+    max_lookback: 0,
+    retention: #inPlaceZero,
+    sentinel_depth: 0,
+    may_carry_skipped_sentinel: false,
+    debug_name: #none,
+  );
+  // Pass 1: validate dense slot numbering and per-variable retention/sentinel invariants.
+  vres = loop i {
+    initial .failed = false;
+    initial .err: FramePlanError = #digestMismatch;
+    while i < plan.vars.len && !failed;
+    vspec = plan.vars[i] else #outOfBounds -> def_v;
+    expected = if i > u32_max() then u32_max() else i;
+    if vspec.slot != expected {
+      failed' = true;
+      err' = #slotIndexMismatch(expected, vspec.slot);
+    } else {
+      match validate_var_window(vspec, plan.step_count, skipped_sym) {
+        #ok -> {
+          failed' = false;
+        },
+        #err(e) -> {
+          failed' = true;
+          err' = e;
+        },
+      };
+    };
+  };
+  if vres.failed { #err(vres.err) } else {
+    // Pass 2: validate every access site and any `#staticallyProved` guard-elision claim.
+    def_s = FrameAccessSite(
+      var_slot: 0,
+      kind: #absoluteIndex(0),
+      bounds: #runtimeGuarded,
+      min_step_at_site: 0,
+      span: span_synthetic(),
+    );
+    sres = loop i {
+      initial .failed = false;
+      initial .err: FramePlanError = #digestMismatch;
+      while i < plan.access_sites.len && !failed;
+      site = plan.access_sites[i] else #outOfBounds -> def_s;
+      match validate_access_site(i, site, plan.vars, plan.step_count, plan.has_break_checkpoints) {
+        #ok -> {
+          failed' = false;
+        },
+        #err(e) -> {
+          failed' = true;
+          err' = e;
+        },
+      };
+    };
+    if sres.failed { #err(sres.err) } else { #ok }
+  }
+}
+
+/// Fail-closed structural and static-guard-elision validator for [FrameWindowPlan].
+///
+/// Mirrors `crates/zed-zir/src/frames_validate.rs::validate_frame_window_plan`.
+///
+/// ## Params
+/// - [plan]: Candidate frame-window plan.
+/// - [interner]: String interner used to locate `"skippedByBreak"`.
+///
+/// ## Returns
+/// `#ok` when valid, else `#err(FramePlanError)`.
+validate_frame_window_plan(plan: FrameWindowPlan, interner: StringInterner) -> #ok | #err(FramePlanError) {
+  sym_opt: #none | #some(SymId) = match interner_get(interner, "skippedByBreak") {
+    #none -> #none,
+    sym -> #some(sym),
+  };
+  validate_frame_window_plan_with_sym(plan, sym_opt)
+}
+
+/// Fail-closed structural validator invoked by `ddg_validate` without requiring an [StringInterner].
+///
+/// Mirrors `crates/zed-zir/src/frames_validate.rs::validate_frame_window_plan_structural`.
+///
+/// ## Params
+/// - [plan]: Candidate frame-window plan.
+///
+/// ## Returns
+/// `#ok` when structurally valid, else `#err(FramePlanError)`.
+validate_frame_window_plan_structural(plan: FrameWindowPlan) -> #ok | #err(FramePlanError) {
+  no_sym: #none | #some(SymId) = #none;
+  validate_frame_window_plan_with_sym(plan, no_sym)
+}

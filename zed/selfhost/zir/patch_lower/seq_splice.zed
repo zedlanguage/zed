@@ -1,0 +1,492 @@
+//! Atomic-wave `Seq` `splice` lowering (`zed/selfhost/zir/patch_lower/seq_splice.zed`).
+//!
+//! Mirrors `lower_seq_splice`, `emit_all_keys_found`, `emit_seq_splice_wave`, and
+//! `emit_seq_splice_origin_group` from `crates/zed-zir/src/patch_lower_seq.rs` 1-to-1, verifying all
+//! referenced origin keys upfront when `#missing` is unpruned and assembling gap inserts, entry updates, and
+//! `#end` tail inserts in exact atomic-wave order.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower_seq.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.patch.{PatchEditSpec, PatchPlan};
+
+import zir.theta_lower.{
+  ZirAppender,
+  atom_fact,
+  pure_bool_fact,
+  pure_int_fact,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma_one,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.fn_folds_seq.{emit_seq_entry_update_at_rank};
+
+import zir.patch_lower.types.{
+  LowerAtoms,
+  deleted_ranks_fact,
+  elem_val_fact,
+  pure_fact,
+  seq_index_fact,
+  seq_pair_fact,
+};
+
+import zir.patch_lower_seq_loops.{assemble_seq_splice_theta, build_origin_index_theta, emit_seq_tail_inserts};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import zir.arr.{opt_int_or};
+
+/// Returns a sentinel [PatchEditSpec] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Default [PatchEditSpec] used as a bounds-check fallback value.
+local seq_splice_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Scans forward from [start] for the exclusive end of the `(is_seq_end, key)` group.
+///
+/// ## Params
+/// - [edits]: canonical ascending edit array.
+/// - [start]: inclusive group start index.
+/// - [is_end]: group `#end` flag.
+/// - [key]: group origin key.
+///
+/// ## Returns
+/// Exclusive end index `end > start`.
+local seq_splice_group_end(edits: [PatchEditSpec], start: int, is_end: bool, key: int) -> int = loop {
+  initial .j = start;
+  while j < edits.len
+    && (edits[j] else #outOfBounds -> seq_splice_edit_sentinel()).is_seq_end == is_end
+    && (edits[j] else #outOfBounds -> seq_splice_edit_sentinel()).key == key;
+  j' = j + 1;
+}.j;
+
+/// Lowers an origin-keyed `Seq` atomic-wave `splice` plan into [body].
+///
+/// Builds the `origin_key -> rank` map via [build_origin_index_theta], elides the missing-key `Gamma` guard
+/// when `plan.domain_prune.may_emit_missing` is `false`, and otherwise checks every referenced origin key via
+/// `emit_all_keys_found` before running `emit_seq_splice_wave`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [body]: enclosing driver body `RegionId`.
+/// - [target]: source `(origin_key, val)` array `ValueId`.
+/// - [plan]: validated `Seq` splice [PatchPlan].
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [out_fact]: driver return [EdgeFact] (unioned with `#missing` when unpruned).
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, result_val)`.
+lower_seq_splice_impl(
+  a: ZirAppender,
+  body: int,
+  target: int,
+  plan: PatchPlan,
+  coll_fact: EdgeFact,
+  out_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) {
+  if plan.edits.len == 0 { (a, atoms, interner, target) } else {
+    span = plan.span;
+    val_fact = elem_val_fact(plan, atoms);
+    pair_fact = seq_pair_fact(plan, val_fact);
+    idx_fact = seq_index_fact(plan);
+    a1, idx_map = build_origin_index_theta(a, body, target, coll_fact, pair_fact, idx_fact, span);
+    if !plan.domain_prune.may_emit_missing {
+      // Domain proof guarantees every referenced origin key exists; skip check.
+      emit_seq_splice_wave(a1, body, target, idx_map, plan, coll_fact, pair_fact, val_fact, atoms, interner)
+    } else {
+      a2, all_found = emit_all_keys_found(a1, body, idx_map, plan.edits, span);
+      specs: [ParamSpec] = [param_spec_new(coll_fact), param_spec_new(idx_fact)];
+      // Missing-key branch (`false`): return whole-splice `#missing` failure atom.
+      a3, br_miss, _ = appender_create_region(a2, #gammaBranch, specs);
+      a4, miss_v = appender_emit_const(a3, br_miss, #atom(atoms.missing), atom_fact(atoms.missing), span);
+      a5 = appender_set_region_results(a4, br_miss, [miss_v]);
+      // All-keys-present branch (`true`): run atomic-wave splice assembly.
+      a6, br_ok, pok = appender_create_region(a5, #gammaBranch, specs);
+      a7, atoms2, int2, spliced = emit_seq_splice_wave(
+        a6,
+        br_ok,
+        pok[0] else #outOfBounds -> 0,
+        pok[1] else #outOfBounds -> 0,
+        plan,
+        coll_fact,
+        pair_fact,
+        val_fact,
+        atoms,
+        interner,
+      );
+      a8 = appender_set_region_results(a7, br_ok, [spliced]);
+      a9, out = appender_emit_gamma_one(
+        a8,
+        body,
+        all_found,
+        [target, idx_map],
+        [br_miss, br_ok],
+        out_fact,
+        target,
+        span,
+      );
+      (a9, atoms2, int2, out)
+    }
+  }
+}
+
+/// Emits a boolean conjunction verifying every non-`#end` origin key exists in [idx_map].
+///
+/// Deduplicates consecutive edits sharing `(is_seq_end, key)` so each distinct origin key is probed once via
+/// `MapContains`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [body]: enclosing `RegionId`.
+/// - [idx_map]: `Map(K, Int)` origin-to-rank index `ValueId`.
+/// - [edits]: canonical ascending edit array.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, all_found_bool_val)`.
+local emit_all_keys_found(a: ZirAppender, body: int, idx_map: int, edits: [PatchEditSpec], span: Span) -> (
+  ZirAppender,
+  int,
+) {
+  bool_f = pure_bool_fact();
+  a1, ok0 = appender_emit_const(a, body, #bool(true), bool_f, span);
+  // Check each distinct non-`#end` origin key against `idx_map`.
+  st = loop {
+    initial i = 0;
+    initial .cur_a = a1;
+    initial .all_found = ok0;
+    while i < edits.len;
+    e = edits[i] else #outOfBounds -> seq_splice_edit_sentinel();
+    end = seq_splice_group_end(edits, i, e.is_seq_end, e.key);
+    if !e.is_seq_end {
+      a2, kv = appender_emit_int(cur_a, body, e.key, span);
+      a3, found = appender_emit_prim(a2, body, #mapContains, [idx_map, kv], bool_f, span);
+      a4, next_ok = appender_emit_prim(a3, body, #and, [all_found, found], bool_f, span);
+      cur_a' = a4;
+      all_found' = next_ok;
+    };
+    i' = end;
+  };
+  (st.cur_a, st.all_found)
+}
+
+/// Edge facts shared by every group of one `Seq` `splice` lowering.
+///
+/// ## Fields
+/// - [coll]: sequence array [EdgeFact].
+/// - [del]: deleted-ranks map [EdgeFact].
+/// - [pair]: entry tuple [EdgeFact].
+/// - [val]: element [EdgeFact].
+/// - [gap_map]: gap-inserts map [EdgeFact].
+local struct SeqSpliceFacts {
+  coll: EdgeFact,
+  del: EdgeFact,
+  pair: EdgeFact,
+  val: EdgeFact,
+  gap_map: EdgeFact,
+}
+
+/// Sweep state threaded through the `(is_seq_end, key)` groups of `emit_seq_splice_wave`.
+///
+/// ## Fields
+/// - [app]: current [ZirAppender].
+/// - [atoms]: current [LowerAtoms].
+/// - [interner]: current [StringInterner].
+/// - [entries]: current entry array `ValueId`.
+/// - [deleted_ranks]: current out-of-band `Map(Int, Bool)` `ValueId`.
+/// - [gap_inserts]: current pre-entry gap-inserts map `ValueId`.
+/// - [tail_inserts]: current `#end` tail-insert array `ValueId`.
+local struct SeqSpliceSweep {
+  app: ZirAppender,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  entries: int,
+  deleted_ranks: int,
+  gap_inserts: int,
+  tail_inserts: int,
+}
+
+/// Gap-insert pairs collected from one origin-key group.
+///
+/// ## Fields
+/// - [app]: updated [ZirAppender].
+/// - [pairs]: emitted `(origin_key, val)` tuple `ValueId`s, in edit order.
+/// - [has_entry]: `true` when the group also holds entry ops (`#update` or `#delete`).
+local struct SeqGapPairs { app: ZirAppender, pairs: [int], has_entry: bool }
+
+/// Emits the atomic-wave `Seq` `splice` body inside [reg].
+///
+/// Partitions edits into `#end` tail inserts (appended via [emit_seq_tail_inserts]) and origin-keyed groups
+/// (processed via [emit_seq_splice_origin_group]), assembles the sequence via [assemble_seq_splice_theta],
+/// and concatenates `tail_inserts` at the end.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [target]: source `(origin_key, val)` array `ValueId`.
+/// - [idx_map]: `origin_key -> rank` map `ValueId`.
+/// - [plan]: validated `Seq` splice [PatchPlan].
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, spliced_seq_val)`.
+local emit_seq_splice_wave(
+  a: ZirAppender,
+  reg: int,
+  target: int,
+  idx_map: int,
+  plan: PatchPlan,
+  coll_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  val_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) {
+  span = plan.span;
+  // Bundle the edge facts that every group step reuses.
+  facts = SeqSpliceFacts(
+    coll: coll_fact,
+    del: deleted_ranks_fact(),
+    pair: pair_fact,
+    val: val_fact,
+    gap_map: pure_fact(#map(#int, coll_fact.ty), #linear),
+  );
+  // Fresh deleted-ranks map, gap-inserts map, and tail-insert array.
+  a1, del0 = appender_emit_prim(a, reg, #mapMake, [], facts.del, span);
+  a2, gap0 = appender_emit_prim(a1, reg, #mapMake, [], facts.gap_map, span);
+  a3, tail0 = appender_emit_prim(a2, reg, #arrayMake, [], coll_fact, span);
+  sw0 = SeqSpliceSweep(
+    app: a3,
+    atoms:,
+    interner:,
+    entries: target,
+    deleted_ranks: del0,
+    gap_inserts: gap0,
+    tail_inserts: tail0,
+  );
+  // Sweep canonical `(is_seq_end, key)` groups to populate maps and entry updates.
+  st = loop {
+    initial i = 0;
+    initial .sw = sw0;
+    while i < plan.edits.len;
+    e = plan.edits[i] else #outOfBounds -> seq_splice_edit_sentinel();
+    end = seq_splice_group_end(plan.edits, i, e.is_seq_end, e.key);
+    sw' = seq_splice_group_step(sw, reg, idx_map, e, plan.edits, i, end, facts, span);
+    // Jump straight to the next group.
+    i' = end;
+  };
+  sw = st.sw;
+  // Rebuild the sequence in rank order with gap inserts and deletions applied.
+  a_asm, assembled = assemble_seq_splice_theta(
+    sw.app,
+    reg,
+    sw.entries,
+    sw.deleted_ranks,
+    sw.gap_inserts,
+    coll_fact,
+    facts.del,
+    pair_fact,
+    facts.gap_map,
+    span,
+  );
+  // `#end` inserts go after every surviving entry.
+  a_fin, final_seq = appender_emit_prim(
+    a_asm,
+    reg,
+    #arrayConcat,
+    [assembled, sw.tail_inserts],
+    coll_fact,
+    span,
+  );
+  (a_fin, sw.atoms, sw.interner, final_seq)
+}
+
+/// Lowers one `(is_seq_end, key)` group `[start, end)` of `emit_seq_splice_wave` into [sw].
+///
+/// ## Params
+/// - [sw]: current sweep state.
+/// - [reg]: enclosing `RegionId`.
+/// - [idx_map]: `origin_key -> rank` map `ValueId`.
+/// - [e]: first edit of the group.
+/// - [edits]: plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [facts]: shared splice [SeqSpliceFacts].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [SeqSpliceSweep].
+local seq_splice_group_step(
+  sw: SeqSpliceSweep,
+  reg: int,
+  idx_map: int,
+  e: PatchEditSpec,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  facts: SeqSpliceFacts,
+  span: Span,
+) -> SeqSpliceSweep {
+  if e.is_seq_end {
+    // `#end` tail-gap inserts append directly onto `tail_inserts`.
+    a1, next_tail = emit_seq_tail_inserts(
+      sw.app,
+      reg,
+      sw.tail_inserts,
+      edits,
+      start,
+      end,
+      facts.coll,
+      facts.pair,
+      span,
+    );
+    sw with { app = a1, tail_inserts = next_tail }
+  } else {
+    // Origin-keyed group: gap inserts before `entries[rank]` plus any entry op on that rank.
+    emit_seq_splice_origin_group(sw, reg, idx_map, e.key, edits, start, end, facts, span)
+  }
+}
+
+/// Emits a `(origin_key, val)` tuple for every `#insert` in edits `[start, end)`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [edits]: plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [SeqGapPairs] with the emitted tuples and whether any entry op follows.
+local seq_gap_insert_pairs(
+  a: ZirAppender,
+  reg: int,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  pair_fact: EdgeFact,
+  span: Span,
+) -> SeqGapPairs {
+  ins = loop {
+    initial idx = start;
+    initial .cur_a = a;
+    initial .pairs: [int] = [];
+    initial .has_entry = false;
+    while idx < end;
+    e = edits[idx] else #outOfBounds -> seq_splice_edit_sentinel();
+    if e.kind == #insert {
+      // Inserted element tuple `(insert_origin_key, value)`.
+      a1, ik = appender_emit_int(cur_a, reg, opt_int_or(e.insert_origin_key, 0), span);
+      a2, iv = appender_emit_int(a1, reg, opt_int_or(e.value, 0), span);
+      a3, pair = appender_emit_prim(a2, reg, #tupleMake, [ik, iv], pair_fact, span);
+      cur_a' = a3;
+      pairs' = pairs.push(pair);
+    } else {
+      // Any non-insert edit in the group touches the existing entry.
+      has_entry' = true;
+    };
+    idx' = idx + 1;
+  };
+  SeqGapPairs(app: ins.cur_a, pairs: ins.pairs, has_entry: ins.has_entry)
+}
+
+/// Lowers one non-`#end` origin-key group: records gap `#insert` chunks into the gap-inserts map and
+/// updates/marks the entry at `rank = idx_map[key]` if entry ops exist.
+///
+/// ## Params
+/// - [sw]: current sweep state (appender, atoms, interner, entries, deleted ranks, gap inserts).
+/// - [reg]: enclosing `RegionId`.
+/// - [idx_map]: `origin_key -> rank` map `ValueId`.
+/// - [key]: target origin key.
+/// - [edits]: plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [facts]: shared splice [SeqSpliceFacts].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [sw] with updated `(entries, deleted_ranks, gap_inserts)` and builder state; `tail_inserts` is unchanged.
+local emit_seq_splice_origin_group(
+  sw: SeqSpliceSweep,
+  reg: int,
+  idx_map: int,
+  key: int,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  facts: SeqSpliceFacts,
+  span: Span,
+) -> SeqSpliceSweep {
+  // Resolve the entry rank for this origin key.
+  a1, key_v = appender_emit_int(sw.app, reg, key, span);
+  a2, rank = appender_emit_prim(a1, reg, #mapGet, [idx_map, key_v], pure_int_fact(), span);
+  // Collect all `#insert` pair handles for this gap and note whether entry ops follow.
+  ins = seq_gap_insert_pairs(a2, reg, edits, start, end, facts.pair, span);
+  // Store non-empty gap chunk under `rank` for splicing immediately before `entries[rank]`.
+  a_gap, next_gaps = if ins.pairs.len > 0 {
+    a3, chunk = appender_emit_prim(ins.app, reg, #arrayMake, ins.pairs, facts.coll, span);
+    appender_emit_prim(a3, reg, #mapSet, [sw.gap_inserts, rank, chunk], facts.gap_map, span)
+  } else { (ins.app, sw.gap_inserts) };
+  if ins.has_entry {
+    // Apply the group's `#update`/`#delete` ops to `entries[rank]`.
+    upd = emit_seq_entry_update_at_rank(
+      a_gap,
+      reg,
+      sw.entries,
+      sw.deleted_ranks,
+      rank,
+      key_v,
+      edits,
+      start,
+      end,
+      facts.coll,
+      facts.del,
+      facts.pair,
+      facts.val,
+      sw.atoms,
+      sw.interner,
+      span,
+    );
+    sw with {
+      app = upd.app,
+      atoms = upd.atoms,
+      interner = upd.interner,
+      entries = upd.entries,
+      deleted_ranks = upd.deleted_ranks,
+      gap_inserts = next_gaps,
+    }
+  } else {
+    // Insert-only group: the entry itself is untouched.
+    sw with { app = a_gap, gap_inserts = next_gaps }
+  }
+}

@@ -1,0 +1,268 @@
+//! Whole-loop and recursive Perceus reuse pairing, the static `AliasClass::Unique` greatest-fixpoint proof,
+//! restitution (§2.4.1) and dismantle (§2.4.2) composition flags, and `FrameCallable` `#tryReuse` scrubbing,
+//! all in `O(V + E)`.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_pair.rs (`scrub_frame_callable_reuses`, `classify_reuse_sites`,
+//! `prove_static_uniqueness`). The seeds and the per-value and per-region facts are in
+//! `zir.reuse_loop_pair_seed`; the uniqueness edge wiring is in `zir.reuse_loop_pair_wire` and
+//! `zir.reuse_loop_pair_wire_regions`; `compute_region_scopes` is in `zir.reuse_loop_pair_wire_scope`.
+
+import zir.arr.{get_bool};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, node_rc_ops_empty, rc_plan_node, rc_plan_region};
+
+import zir.rc_outcomes_types.{callee_restitute_is_restitutable_value};
+
+import zir.rc_reuse.layout.{ReuseLayout, reuse_size_class};
+
+import zir.rc_reuse.layout_infer.{alloc_layout};
+
+import zir.reuse_loop_pair_seed.{
+  collect_dismantled_values,
+  compute_region_restituted_mask,
+  seed_non_unique_base,
+  set_grow,
+};
+
+import zir.reuse_loop_pair_wire.{mark_atom_passthrough_reads, wire_uniqueness_edges};
+
+import zir.reuse_loop_pair_wire_regions.{FwdEdges, mark_not_unique};
+
+import zir.reuse_loop_pair_wire_scope.{compute_region_scopes};
+
+import zir.reuse_loop_types.{FrameCallableSite, ReuseDispatchKind, ReuseScope, ReuseSitePlan};
+
+import ds.graph.{digraph_from_edges, digraph_successors};
+
+import ds.id.{fill_bools, node_id};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Rewrites every `#tryReuse` whose source is a `FrameCallable` closure value into `#drop` of that value
+/// (Rust `scrub_frame_callable_reuses`).
+///
+/// A `FrameCallable` closure lives on the stack with refcount `REFCOUNT_FRAME = -1`, so its slot can never be
+/// reused; `#drop` on it is a runtime no-op.
+///
+/// ## Params
+/// - [rc_plan]: RC plan to scrub.
+/// - [closure_sites]: Closure classifications.
+///
+/// ## Returns
+/// [rc_plan] with the node pre ops scrubbed; unchanged when no closure is `FrameCallable`.
+scrub_frame_callable_reuses(rc_plan: ModuleRcPlan, closure_sites: [FrameCallableSite]) -> ModuleRcPlan {
+  n0 = if rc_plan.inferred_alias.len > 1 then rc_plan.inferred_alias.len else 1;
+  (any_frame, is_frame) = loop i {
+    initial any = false;
+    initial flags = fill_bools(n0, false);
+    while i < closure_sites.len;
+    (any', flags') = match closure_sites[i] {
+      #outOfBounds -> (any, flags),
+      cs -> match cs.alloc_mode {
+        #frameCallable -> (true, set_grow(flags, cs.lambda_value)),
+        #heapRc -> (any, flags),
+      },
+    };
+    (any, flags)
+  };
+  if !any_frame { rc_plan } else {
+    ops = loop n {
+      initial .acc: [NodeRcOps] = [];
+      while n < rc_plan.node_ops.len;
+      nops = rc_plan.node_ops[n] else #outOfBounds -> node_rc_ops_empty();
+      present = get_bool(rc_plan.node_ops_present, n, false);
+      acc' = acc.push(if present then nops with { pre = scrub_pre_ops(nops.pre, is_frame) } else nops);
+    }.acc;
+    rc_plan with { node_ops = ops }
+  }
+}
+
+/// Replaces each `#tryReuse(from, _)` of [ops] whose `from` is flagged in [is_frame] by `#drop(from)` (the
+/// inner loop of Rust `scrub_frame_callable_reuses`).
+///
+/// ## Params
+/// - [ops]: Node pre ops.
+/// - [is_frame]: Per-value `FrameCallable` flags.
+///
+/// ## Returns
+/// The scrubbed ops, in the same order.
+local scrub_pre_ops(ops: [RcOp], is_frame: [bool]) -> [RcOp] = loop i {
+  initial .out: [RcOp] = [];
+  while i < ops.len;
+  out' = match ops[i] {
+    #outOfBounds -> out,
+    #tryReuse(from, target) -> out.push(
+      if get_bool(is_frame, from, false) then #drop(from) else #tryReuse(from, target),
+    ),
+    op -> out.push(op),
+  };
+}.out;
+
+/// Classifies every `#tryReuse` of [rc_plan] into a [ReuseSitePlan] with its enclosing scope, its static or
+/// dynamic `rc == 1` dispatch and its composition flags (Rust `classify_reuse_sites`).
+///
+/// A `#tryReuse` is skipped when its source has no inferred layout or its target node allocates nothing. The
+/// dispatch is static only when the source is proved unique and is not a restitutable value of the region.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan.
+/// - [layouts]: Inferred value layouts; a missing key means no layout.
+/// - [closure_sites]: Closure classifications.
+///
+/// ## Returns
+/// The reuse sites in region order, then node order, then op order.
+classify_reuse_sites(
+  m: ZirModule,
+  rc_plan: ModuleRcPlan,
+  layouts: Map(int, ReuseLayout),
+  closure_sites: [FrameCallableSite],
+) -> [ReuseSitePlan] {
+  static_unique = prove_static_uniqueness(m, rc_plan, layouts, closure_sites);
+  region_scopes = compute_region_scopes(m);
+  dismantled = collect_dismantled_values(rc_plan);
+  region_restituted = compute_region_restituted_mask(m, rc_plan);
+  loop r {
+    initial .sites: [ReuseSitePlan] = [];
+    while r < rc_plan.regions.len;
+    sites' = match rc_plan_region(rc_plan, r) {
+      #none -> sites,
+      #some(rp) -> {
+        scope: ReuseScope = region_scopes[r] else #outOfBounds -> #acyclicRegion;
+        has_rest = get_bool(region_restituted, r, false);
+        loop k {
+          initial .acc = sites;
+          while k < rp.node_order.len;
+          nid = rp.node_order[k] else #outOfBounds -> -1;
+          acc' = match rc_plan_node(rc_plan, nid) {
+            #none -> acc,
+            #some(nops) -> classify_node_ops(
+              m,
+              rc_plan,
+              layouts,
+              static_unique,
+              dismantled,
+              r,
+              scope,
+              has_rest,
+              nops.pre,
+              acc,
+            ),
+          };
+        }.acc
+      },
+    };
+  }.sites
+}
+
+/// Appends a [ReuseSitePlan] for each classifiable `#tryReuse` of one node's pre ops (the innermost loop of
+/// Rust `classify_reuse_sites`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan.
+/// - [layouts]: Inferred value layouts.
+/// - [static_unique]: Per-value static uniqueness proof.
+/// - [dismantled]: Per-value dismantle flags.
+/// - [rid]: Region of the node.
+/// - [scope]: Enclosing scope of [rid].
+/// - [has_rest]: Whether [rid] holds outcome-restituted ops or calls.
+/// - [pre]: Pre ops of the node.
+/// - [sites]: Sites found so far.
+///
+/// ## Returns
+/// [sites] with the node's sites appended.
+local classify_node_ops(
+  m: ZirModule,
+  rc_plan: ModuleRcPlan,
+  layouts: Map(int, ReuseLayout),
+  static_unique: [bool],
+  dismantled: [bool],
+  rid: RegionId,
+  scope: ReuseScope,
+  has_rest: bool,
+  pre: [RcOp],
+  sites: [ReuseSitePlan],
+) -> [ReuseSitePlan] = loop i {
+  initial .acc = sites;
+  while i < pre.len;
+  acc' = match pre[i] {
+    #tryReuse(from, target_node) -> match layouts.get(from) {
+      #notFound -> acc,
+      from_layout -> match alloc_layout(m, target_node) {
+        #none -> acc,
+        target_layout -> {
+          is_static = get_bool(static_unique, from, false)
+            && !callee_restitute_is_restitutable_value(rc_plan.callee_restitute, rid, from);
+          dispatch: ReuseDispatchKind = if is_static then #staticUnconditionalInPlace else #dynamicCheckRcOne;
+          acc.push(
+            ReuseSitePlan(
+              region: rid,
+              from:,
+              target_node:,
+              from_layout:,
+              target_layout:,
+              size_class: reuse_size_class(from_layout),
+              scope:,
+              dispatch:,
+              composes_with_dismantle: get_bool(dismantled, from, false),
+              respects_restitution: has_rest,
+            ),
+          )
+        },
+      },
+    },
+    _ -> acc,
+  };
+}.acc;
+
+/// Proves which values are statically unique by an `O(V + E)` greatest-fixpoint worklist (Rust
+/// `prove_static_uniqueness`).
+///
+/// The dual is computed: values that cannot be unique are seeded, then non-uniqueness propagates along the
+/// forward edges until no new value is marked.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan.
+/// - [layouts]: Inferred value layouts.
+/// - [closure_sites]: Closure classifications.
+///
+/// ## Returns
+/// One flag per value: `true` when the value is proved unique.
+prove_static_uniqueness(
+  m: ZirModule,
+  rc_plan: ModuleRcPlan,
+  layouts: Map(int, ReuseLayout),
+  closure_sites: [FrameCallableSite],
+) -> [bool] {
+  v_len = m.values.len;
+  empty_q: [ValueId] = [];
+  empty_edges: FwdEdges = [];
+  (nu0, q0) = seed_non_unique_base(m, rc_plan, closure_sites, fill_bools(v_len, false), empty_q);
+  (nu1, edges, q1) = wire_uniqueness_edges(m, rc_plan, nu0, empty_edges, q0);
+  (nu2, q2) = mark_atom_passthrough_reads(m, layouts, nu1, q1);
+  g = digraph_from_edges(v_len, edges);
+  (not_unique, _) = loop {
+    initial nu = nu2;
+    initial q = q2;
+    while q.len > 0;
+    (rest, v) = q.pop() else #empty -> (empty_q, -1);
+    succ = digraph_successors(g, node_id(v));
+    (nu', q') = loop j {
+      initial a = nu;
+      initial b = rest;
+      while j < succ.len;
+      (a', b') = mark_not_unique((succ[j] else #outOfBounds -> node_id(-1)).raw, a, b);
+      (a, b)
+    };
+    (nu, q)
+  };
+  loop i {
+    initial .out: [bool] = [];
+    while i < not_unique.len;
+    out' = out.push(!(not_unique[i] else #outOfBounds -> true));
+  }.out
+}

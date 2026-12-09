@@ -1,0 +1,397 @@
+//! Explicit edge facts carried on every `ValueId` in canonical ZIR.
+//!
+//! Mirrors: crates/zed-zir/src/facts.rs (data types and fluent constructors) in pure `SyntaxMode::DotAssign`.
+//! Iterative `ValueRepr` classification lives in `zir.facts_repr` so every module stays strictly `<= 500`
+//! LOC.
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId};
+
+import zir.ir_ids.{RegionId};
+
+/// Runtime representation classification for Perceus RC planning.
+///
+/// ## Variants
+/// - [#unboxedScalar]: Guaranteed unboxed immediate scalar or compile-time token.
+/// - [#heapRc]: Always a heap-allocated reference-counted runtime object.
+/// - [#mixed]: Tagged union or unknown representation that may hold a heap object.
+type ValueRepr = #unboxedScalar | #heapRc | #mixed;
+
+/// Joins two [ValueRepr] classes across union arms.
+///
+/// ## Params
+/// - [a]: Left representation class.
+/// - [b]: Right representation class.
+///
+/// ## Returns
+/// Common representation (`#unboxedScalar` iff both scalar, `#heapRc` iff both heap, else `#mixed`).
+value_repr_union(a: ValueRepr, b: ValueRepr) -> ValueRepr {
+  if a == b then a else #mixed
+}
+
+/// Returns `true` when [r] never requires Perceus RC operations.
+///
+/// ## Params
+/// - [r]: Representation class.
+///
+/// ## Returns
+/// `true` iff `r == #unboxedScalar`.
+value_repr_is_scalar(r: ValueRepr) -> bool {
+  r == #unboxedScalar
+}
+
+/// Returns `true` when [r] requires Perceus RC tracking.
+///
+/// ## Params
+/// - [r]: Representation class.
+///
+/// ## Returns
+/// `true` iff `r != #unboxedScalar`.
+value_repr_needs_rc(r: ValueRepr) -> bool {
+  r != #unboxedScalar
+}
+
+/// Record field type pair `(field_name, field_type)` inside [ZirType].
+///
+/// ## Fields
+/// - [field]: Interned field name symbol.
+/// - [ty]: Field static ZIR type.
+struct ZirRecordField { field: SymId, ty: ZirType }
+
+/// Static type attached to a ZIR SSA value edge, mirroring `zed_zir::ZirType`.
+///
+/// ## Variants
+/// - [#unknown]: Unspecified or polymorphic type (`_`).
+/// - [#unit]: Unit value (`()`).
+/// - [#bool]: Boolean (`bool`).
+/// - [#int]: Arbitrary-precision exact integer (`int`).
+/// - [#rat]: Arbitrary-precision exact rational (`rat`).
+/// - [#f64]: Canonical IEEE-754 binary64 float (`f64`).
+/// - [#f32]: Canonical IEEE-754 binary32 float (`f32`).
+/// - [#str]: UTF-8 string (`Utf8String`).
+/// - [#bytes]: Raw byte sequence (`Bytes`).
+/// - [#atomAny]: Any failure or tag atom (`#_`).
+/// - [#atomSym]: Named atom (`#name`).
+/// - [#state]: Linear state token ordering operations on a named port.
+/// - [#tuple]: Ordered tuple of element types.
+/// - [#record]: Structural record with sorted `(field, ty)` entries.
+/// - [#array]: Homogeneous array of elements.
+/// - [#map]: Persistent map `Map(K, V)`.
+/// - [#set]: Persistent set `Set(T)`.
+/// - [#range]: Lazy ordered range `Range(T)`.
+/// - [#func]: Function/closure signature `(params) -> (results)`.
+/// - [#union]: Set-theoretic union type.
+type ZirType = #unknown
+  | #unit
+  | #bool
+  | #int
+  | #rat
+  | #f64
+  | #f32
+  | #str
+  | #bytes
+  | #atomAny
+  | #atomSym(SymId)
+  | #state(SymId)
+  | #tuple([ZirType])
+  | #record([ZirRecordField])
+  | #array(ZirType)
+  | #map(ZirType, ZirType)
+  | #set(ZirType)
+  | #range(ZirType)
+  | #func([ZirType], [ZirType])
+  | #union([ZirType]);
+
+/// Optional integer endpoint (`#none` = unbounded `-inf` or `+inf`).
+type OptInt = #none | #some(int);
+
+/// Exact closed or half-open integer interval `[lo..=hi]`.
+///
+/// ## Fields
+/// - [lo]: Inclusive lower bound (`#none` = unbounded below).
+/// - [hi]: Inclusive upper bound (`#none` = unbounded above).
+struct IntInterval { lo: OptInt, hi: OptInt }
+
+/// Creates an unbounded interval `(-inf, +inf)`.
+///
+/// ## Returns
+/// Unbounded [IntInterval].
+int_interval_unbounded() -> IntInterval {
+  IntInterval(lo: #none, hi: #none)
+}
+
+/// Creates a closed interval `[lo..=hi]`.
+///
+/// ## Params
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// Closed [IntInterval].
+int_interval_closed(lo: int, hi: int) -> IntInterval {
+  IntInterval(lo: #some(lo), hi: #some(hi))
+}
+
+/// Creates a lower-bounded interval `[lo..]`.
+///
+/// ## Params
+/// - [lo]: Inclusive lower bound.
+///
+/// ## Returns
+/// Lower-bounded [IntInterval].
+int_interval_at_least(lo: int) -> IntInterval {
+  IntInterval(lo: #some(lo), hi: #none)
+}
+
+/// Creates an upper-bounded interval `[..=hi]`.
+///
+/// ## Params
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// Upper-bounded [IntInterval].
+int_interval_at_most(hi: int) -> IntInterval {
+  IntInterval(lo: #none, hi: #some(hi))
+}
+
+/// Returns `true` when both endpoints are present and `lo > hi`.
+///
+/// ## Params
+/// - [iv]: Interval to inspect.
+///
+/// ## Returns
+/// `true` iff inverted.
+int_interval_is_inverted(iv: IntInterval) -> bool {
+  // Only bounded intervals with `lo > hi` are inverted.
+  match iv.lo { #none -> false, #some(lo) -> match iv.hi { #none -> false, #some(hi) -> lo > hi } }
+}
+
+/// Exact integer congruence class `$x \equiv \text{rem} \pmod{\text{modulus}}$`.
+///
+/// Invariant: `modulus >= 0`; when `modulus > 0`, `0 <= rem < modulus`; `modulus == 0` denotes the exact
+/// singleton `{rem}`.
+///
+/// ## Fields
+/// - [rem]: Canonical remainder (or exact constant when `modulus == 0`).
+/// - [modulus]: Non-negative modulus (`0` for singleton constant).
+struct Congruence { rem: int, modulus: int }
+
+/// Constructs a canonical [Congruence] when `modulus >= 0`, else `#none`.
+///
+/// ## Params
+/// - [rem]: Raw remainder or singleton constant.
+/// - [modulus]: Non-negative modulus.
+///
+/// ## Returns
+/// Canonical [Congruence], or `#none` when `modulus < 0`.
+congruence_new(rem: int, modulus: int) -> Congruence | #none {
+  if modulus > 0 {
+    r = rem mod modulus;
+    Congruence(rem: if r < 0 then r + modulus else r, modulus:)
+  } else if modulus == 0 { Congruence(rem:, modulus:) } else { #none }
+}
+
+/// Returns `true` iff [c] satisfies its canonical congruence invariants.
+///
+/// ## Params
+/// - [c]: Congruence record.
+///
+/// ## Returns
+/// `true` when `modulus >= 0` and `(modulus == 0 || (0 <= rem && rem < modulus))`.
+congruence_is_valid(c: Congruence) -> bool {
+  if c.modulus < 0 { false } else if c.modulus == 0 { true } else { c.rem >= 0 && c.rem < c.modulus }
+}
+
+/// Optional [IntInterval] attachment.
+type OptInterval = IntInterval | #none;
+
+/// Optional [Congruence] attachment.
+type OptCongruence = Congruence | #none;
+
+/// Optional finite integer set attachment.
+type OptFiniteSet = #none | #some([int]);
+
+/// Abstract domain refinement summary attached to a ZIR value edge.
+///
+/// ## Fields
+/// - [interval]: Optional integer interval bound.
+/// - [congruence]: Optional modular congruence class.
+/// - [finite_set]: Optional small finite set of exact integers (canonical ascending order).
+/// - [is_bottom]: `true` when the value domain is statically unreachable (empty).
+struct DomainSummary {
+  interval: OptInterval,
+  congruence: OptCongruence,
+  finite_set: OptFiniteSet,
+  is_bottom: bool,
+}
+
+/// Creates an unrefined default [DomainSummary].
+///
+/// ## Returns
+/// Top [DomainSummary] with no constraints and `is_bottom = false`.
+domain_summary_default() -> DomainSummary {
+  DomainSummary(interval: #none, congruence: #none, finite_set: #none, is_bottom: false)
+}
+
+/// Creates a [DomainSummary] carrying only [interval].
+///
+/// ## Params
+/// - [interval]: Integer interval bound.
+///
+/// ## Returns
+/// [DomainSummary] with `interval` set.
+domain_summary_from_interval(interval: IntInterval) -> DomainSummary {
+  DomainSummary(interval:, congruence: #none, finite_set: #none, is_bottom: false)
+}
+
+/// Creates a bottom (empty/unreachable) [DomainSummary].
+///
+/// ## Returns
+/// [DomainSummary] with `is_bottom = true`.
+domain_summary_bottom() -> DomainSummary {
+  DomainSummary(interval: #none, congruence: #none, finite_set: #none, is_bottom: true)
+}
+
+/// Static aliasing classification for a ZIR value edge.
+///
+/// ## Variants
+/// - [#unknown]: Aliasing status not yet refined.
+/// - [#unique]: Value has a single unique owner (eligible for in-place reuse).
+/// - [#shared]: Value may be shared across multiple owners.
+/// - [#borrowed]: Value is borrowed without transferring ownership.
+/// - [#region]: Value lifetime is confined to a specific region.
+type AliasClass = #unknown | #unique | #shared | #borrowed | #region(RegionId);
+
+/// Static purity / effect classification for a value or operation.
+///
+/// ## Variants
+/// - [#pure]: Referentially transparent with no observable effects.
+/// - [#readOnly]: Reads ambient state without mutating or pushing to ports.
+/// - [#impure]: Performs observable port I/O or state transitions.
+type Purity = #pure | #readOnly | #impure;
+
+/// Static asymptotic or bounded cost annotation for a ZIR value edge.
+///
+/// ## Variants
+/// - [#unknown]: Cost not statically classified.
+/// - [#constant]: Constant `O(1)` work with exact abstract step count.
+/// - [#linear]: Linear `O(n)` cost.
+/// - [#linearLog]: Linearithmic `O(n log n)` cost.
+/// - [#bounded]: Explicit `(work, alloc_bytes)` upper bounds.
+/// - [#workSpan]: Proved `(work_lb, work_ub, depth_ub, alloc_bytes_ub, super_constant)` bounds.
+type CostHint = #unknown
+  | #constant(int)
+  | #linear
+  | #linearLog
+  | #bounded(int, int)
+  | #workSpan(int, int, int, int, bool);
+
+/// Content-addressed BLAKE3 digest referencing an independently verifiable proof/fact record.
+///
+/// ## Fields
+/// - [digest]: 32-byte BLAKE3 digest.
+struct FactAddress { digest: Digest }
+
+/// Optional [DomainSummary] attachment.
+type OptDomainSummary = DomainSummary | #none;
+
+/// Optional [FactAddress] attachment.
+type OptFactAddress = FactAddress | #none;
+
+/// Complete derived fact record carried explicitly on every `ValueId`.
+///
+/// ## Fields
+/// - [ty]: Static ZIR type of the value.
+/// - [domain]: Optional numeric/domain refinement summary.
+/// - [alias]: Static aliasing classification.
+/// - [purity]: Static purity classification.
+/// - [cost]: Static cost hint.
+/// - [fact_addr]: Optional content-addressed fact digest for re-verification.
+struct EdgeFact {
+  ty: ZirType,
+  domain: OptDomainSummary,
+  alias: AliasClass,
+  purity: Purity,
+  cost: CostHint,
+  fact_addr: OptFactAddress,
+}
+
+/// Creates an unrefined [EdgeFact] with `#unknown` type.
+///
+/// ## Returns
+/// Default unrefined [EdgeFact].
+edge_fact_unknown() -> EdgeFact {
+  EdgeFact(ty: #unknown, domain: #none, alias: #unknown, purity: #pure, cost: #unknown, fact_addr: #none)
+}
+
+/// Creates an [EdgeFact] initialized with [ty] and default metadata.
+///
+/// ## Params
+/// - [ty]: Static ZIR type.
+///
+/// ## Returns
+/// Typed [EdgeFact].
+edge_fact_typed(ty: ZirType) -> EdgeFact {
+  EdgeFact(ty:, domain: #none, alias: #unknown, purity: #pure, cost: #unknown, fact_addr: #none)
+}
+
+/// Attaches [domain] to [fact].
+///
+/// ## Params
+/// - [fact]: Base edge fact.
+/// - [domain]: Domain refinement summary.
+///
+/// ## Returns
+/// Updated [EdgeFact].
+edge_fact_with_domain(fact: EdgeFact, domain: DomainSummary) -> EdgeFact {
+  fact with { domain = domain }
+}
+
+/// Attaches [alias] to [fact].
+///
+/// ## Params
+/// - [fact]: Base edge fact.
+/// - [alias]: Static aliasing class.
+///
+/// ## Returns
+/// Updated [EdgeFact].
+edge_fact_with_alias(fact: EdgeFact, alias: AliasClass) -> EdgeFact {
+  fact with { alias = alias }
+}
+
+/// Attaches [purity] to [fact].
+///
+/// ## Params
+/// - [fact]: Base edge fact.
+/// - [purity]: Static purity class.
+///
+/// ## Returns
+/// Updated [EdgeFact].
+edge_fact_with_purity(fact: EdgeFact, purity: Purity) -> EdgeFact {
+  fact with { purity = purity }
+}
+
+/// Attaches [cost] to [fact].
+///
+/// ## Params
+/// - [fact]: Base edge fact.
+/// - [cost]: Static cost hint.
+///
+/// ## Returns
+/// Updated [EdgeFact].
+edge_fact_with_cost(fact: EdgeFact, cost: CostHint) -> EdgeFact {
+  fact with { cost = cost }
+}
+
+/// Attaches [addr] to [fact].
+///
+/// ## Params
+/// - [fact]: Base edge fact.
+/// - [addr]: Content-addressed fact digest.
+///
+/// ## Returns
+/// Updated [EdgeFact].
+edge_fact_with_fact_addr(fact: EdgeFact, addr: FactAddress) -> EdgeFact {
+  fact with { fact_addr = addr }
+}

@@ -1,0 +1,348 @@
+//! Perceus drop-to-reuse pairing: `is_reuse_barrier`, `pair_region_reuse`, `push_candidate`,
+//! `remove_indices`, and `run_module_reuse_pairing`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_reuse.rs
+//!
+//! Reference: A. Reinking, N. Xie, L. de Moura, and D. Leijen, "Perceus: Garbage Free Reference Counting with
+//! Reuse", PLDI 2021, DOI `10.1145/3453483.3454032`, Section 2.3.
+//!
+//! In each region, last-use `Drop` and `DropResidual` ops of non-shared values with a known layout become
+//! reuse candidates. A later allocation in the same region with a compatible layout takes the most recent
+//! candidate that is not one of its own inputs; the allocation gets a `TryReuse` pre op and the drop op is
+//! removed. Calls, structured control nodes, and port calls clear the pool, so a pairing never crosses an
+//! effect or control boundary. Layout types live in `zir.rc_reuse.layout`, layout inference in
+//! `zir.rc_reuse.layout_infer`, and the candidate pool in `zir.rc_reuse.pool`.
+
+import zir.facts.{AliasClass};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_liveness.tree_build.{def_empty_node};
+
+import zir.rc_model.{RcOp, RegionRcPlan};
+
+import zir.rc_outcomes_types.{CalleeRestituteMap, callee_restitute_is_restitutable_value};
+
+import zir.rc_reuse.layout.{ReuseLayout};
+
+import zir.rc_reuse.layout_infer.{alloc_layout};
+
+import zir.rc_reuse.pool.{
+  DropSource,
+  ReuseCandidate,
+  ReusePool,
+  reuse_pool_clear,
+  reuse_pool_new,
+  reuse_pool_push,
+  reuse_pool_take,
+};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Read-only tables shared by every region during reuse pairing (the Rust pass passes them as separate
+/// arguments).
+///
+/// ## Fields
+/// - [layouts]: Map `ValueId -> ReuseLayout` from `infer_value_layouts`.
+/// - [aliases]: Map `ValueId -> AliasClass` of inferred aliasing.
+/// - [callee_restitute]: Values a callee may hand back on failure; their drops are never reused.
+struct ReuseTables {
+  layouts: Map(int, ReuseLayout),
+  aliases: Map(int, AliasClass),
+  callee_restitute: CalleeRestituteMap,
+}
+
+/// Mutable state of one region's pairing pass.
+///
+/// ## Fields
+/// - [pool]: Candidate pool, shared across regions (only its stamp table survives a clear).
+/// - [entry_ops]: Region entry ops; consumed drops are removed at the end.
+/// - [pre]: Map `NodeId -> [RcOp]` of pre ops; receives `TryReuse` ops.
+/// - [post]: Map `NodeId -> [RcOp]` of post ops; consumed drops are removed at the end.
+struct ReuseOps { pool: ReusePool, entry_ops: [RcOp], pre: Map(int, [RcOp]), post: Map(int, [RcOp]) }
+
+/// Returns `true` for node kinds that end every pending pairing (Rust `is_reuse_barrier`).
+///
+/// ## Params
+/// - [kind]: Node kind.
+///
+/// ## Returns
+/// `true` for calls, structured control nodes, parallel nodes, and port calls.
+local is_reuse_barrier(kind: NodeKind) -> bool = match kind {
+  #apply(_) -> true,
+  #gamma(_) -> true,
+  #theta(_) -> true,
+  #elseHandle(_, _, _) -> true,
+  #parBool(_, _, _) -> true,
+  #parFork(_, _, _, _) -> true,
+  #dagSchedule(_, _, _) -> true,
+  #portCall(_, _) -> true,
+  _ -> false,
+};
+
+/// Returns the value released by a `Drop` or `DropResidual` op.
+///
+/// ## Params
+/// - [op]: RC op.
+///
+/// ## Returns
+/// The dropped value, or `-1` for any other op.
+local drop_target(op: RcOp) -> int = match op { #drop(v) -> v, #dropResidual(agg, _) -> agg, _ -> -1 };
+
+/// Adds [v] to [pool] unless it may be shared or borrowed or has no known layout (Rust `push_candidate`).
+///
+/// ## Params
+/// - [t]: Layout and alias tables.
+/// - [v]: Dropped value.
+/// - [source]: Location of the drop op.
+/// - [pool]: Target pool.
+///
+/// ## Returns
+/// [pool], possibly with a new candidate.
+local push_candidate(t: ReuseTables, v: ValueId, source: DropSource, pool: ReusePool) -> ReusePool {
+  alias = t.aliases.get(v) else #notFound -> #unknown;
+  // A shared or borrowed value still has other owners, so its memory cannot be reused.
+  shared = match alias { #shared -> true, #borrowed -> true, _ -> false };
+  if shared { pool } else {
+    match t.layouts.get(v) {
+      #notFound -> pool,
+      layout -> reuse_pool_push(pool, ReuseCandidate(from: v, layout:, source:)),
+    }
+  }
+}
+
+/// Pushes every eligible drop in [ops] as a candidate.
+///
+/// ## Params
+/// - [t]: Layout and alias tables.
+/// - [rid]: Region being paired.
+/// - [ops]: Entry or post ops to scan.
+/// - [nid]: Owning node for post ops, `-1` for entry ops.
+/// - [pool]: Target pool.
+///
+/// ## Returns
+/// [pool] with one candidate per eligible drop, in op order.
+local push_drops(
+  t: ReuseTables,
+  rid: RegionId,
+  ops: [RcOp],
+  nid: int,
+  pool: ReusePool,
+) -> ReusePool = loop idx {
+  initial p = pool;
+  while idx < ops.len;
+  v = drop_target(ops[idx] else #outOfBounds -> #dup(-1));
+  // Values a callee may restitute on failure must keep their drop.
+  eligible = v >= 0 && !callee_restitute_is_restitutable_value(t.callee_restitute, rid, v);
+  src = if nid < 0 then #entry(idx) else #post(nid, idx);
+  p' = if eligible then push_candidate(t, v, src, p) else p;
+  p
+};
+
+/// Removes the ops at [indices] from [ops]; [indices] may be unsorted and contain duplicates (Rust
+/// `remove_indices`).
+///
+/// ## Params
+/// - [ops]: Op list.
+/// - [indices]: Positions to remove.
+///
+/// ## Returns
+/// [ops] without the listed positions, order otherwise kept.
+remove_indices(ops: [RcOp], indices: [int]) -> [RcOp] {
+  sorted = sort_ints(indices);
+  if sorted.len == 0 { ops } else {
+    loop cur {
+      initial out: [RcOp] = [];
+      initial rem = 0;
+      while cur < ops.len;
+      // Skip removal positions already passed, including duplicates.
+      rem2 = loop _step {
+        initial q = rem;
+        while q < sorted.len && get_int(sorted, q, 0) < cur;
+        q' = q + 1;
+        q
+      };
+      drop_this = rem2 < sorted.len && get_int(sorted, rem2, -1) == cur;
+      out' = if drop_this then out else out.push(ops[cur] else #outOfBounds -> #dup(-1));
+      rem' = rem2;
+      out
+    }
+  }
+}
+
+/// Per-region pairing accumulator.
+///
+/// ## Fields
+/// - [pool]: Candidate pool.
+/// - [pre]: Pre-op map receiving `TryReuse` ops.
+/// - [removed_entry]: Entry-op positions consumed by a reuse.
+/// - [removed_post]: Map `NodeId -> [int]` of consumed post-op positions.
+struct PairAcc { pool: ReusePool, pre: Map(int, [RcOp]), removed_entry: [int], removed_post: Map(int, [int]) }
+
+/// Pairs one node: tries to reuse a candidate for its allocation, clears the pool at a barrier, then adds the
+/// node's own post drops as candidates (one iteration of the Rust node loop).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [t]: Layout and alias tables.
+/// - [rid]: Region being paired.
+/// - [post]: Post-op map (read only here).
+/// - [nid]: Node in schedule order.
+/// - [acc]: Current accumulator.
+///
+/// ## Returns
+/// The updated accumulator.
+local pair_node(
+  m: ZirModule,
+  t: ReuseTables,
+  rid: RegionId,
+  post: Map(int, [RcOp]),
+  nid: NodeId,
+  acc: PairAcc,
+) -> PairAcc = if nid < 0 || nid >= m.nodes.len {
+  // A missing node is skipped entirely, as Rust's `continue`.
+  acc
+} else {
+  {
+    nd = m.nodes[nid] else #outOfBounds -> def_empty_node();
+    empty_v: [ValueId] = [];
+    ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    // Only an allocation whose result is reference counted can reuse a cell.
+    rc_out = match zir_node_outputs(m, nid) {
+      #some(outs) -> outs.len > 0 && value_needs_rc(m, outs[0] else #outOfBounds -> -1),
+      #none -> false,
+    };
+    (pool1, pick) = match alloc_layout(m, nid) {
+      #none -> (acc.pool, #none),
+      target -> if rc_out then reuse_pool_take(acc.pool, target, ins) else (acc.pool, #none),
+    };
+    a1 = match pick {
+      #none -> acc with { pool = pool1 },
+      #some(cand) -> record_pick(acc with { pool = pool1 }, nid, cand),
+    };
+    pool2 = if is_reuse_barrier(nd.kind) then reuse_pool_clear(a1.pool) else a1.pool;
+    empty_o: [RcOp] = [];
+    posts = post.get(nid) else #notFound -> empty_o;
+    a1 with { pool = push_drops(t, rid, posts, nid, pool2) }
+  }
+};
+
+/// Records a reuse of [cand] by allocation [nid]: appends `TryReuse` to the node's pre ops when that list
+/// exists, and marks the candidate's drop op for removal.
+///
+/// ## Params
+/// - [acc]: Current accumulator.
+/// - [nid]: Allocating node.
+/// - [cand]: Chosen candidate.
+///
+/// ## Returns
+/// The updated accumulator.
+local record_pick(acc: PairAcc, nid: NodeId, cand: ReuseCandidate) -> PairAcc {
+  op: RcOp = #tryReuse(cand.from, nid);
+  pre2 = match acc.pre.get(nid) { #notFound -> acc.pre, cur -> acc.pre.set(nid, cur.push(op)) };
+  empty_i: [int] = [];
+  match cand.source {
+    #entry(idx) -> acc with { pre = pre2, removed_entry = acc.removed_entry.push(idx) },
+    #post(src, idx) -> {
+      cur = acc.removed_post.get(src) else #notFound -> empty_i;
+      acc with { pre = pre2, removed_post = acc.removed_post.set(src, cur.push(idx)) }
+    },
+  }
+}
+
+/// Pairs eligible last-use drops in [rid] with later layout-compatible allocations, then compacts the
+/// consumed drops out of the entry and post ops (Rust `pair_region_reuse`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region to pair.
+/// - [node_order]: Schedule order of the region's nodes.
+/// - [t]: Layout and alias tables.
+/// - [st]: Pool and op lists.
+///
+/// ## Returns
+/// [st] with `TryReuse` pre ops added and the consumed drops removed.
+pair_region_reuse(
+  m: ZirModule,
+  rid: RegionId,
+  node_order: [NodeId],
+  t: ReuseTables,
+  st: ReuseOps,
+) -> ReuseOps {
+  pool0 = push_drops(t, rid, st.entry_ops, -1, reuse_pool_clear(st.pool));
+  empty_i: [int] = [];
+  start = PairAcc(pool: pool0, pre: st.pre, removed_entry: empty_i, removed_post: Map());
+  fin = loop k {
+    initial acc = start;
+    while k < node_order.len;
+    nid = node_order[k] else #outOfBounds -> -1;
+    acc' = pair_node(m, t, rid, st.post, nid, acc);
+    acc
+  };
+  // Removal happens after the scan, so post-op positions recorded above stay valid.
+  srcs = fin.removed_post.keys();
+  post2 = loop j {
+    initial post = st.post;
+    while j < srcs.len;
+    src = srcs[j] else #outOfBounds -> -1;
+    idxs = fin.removed_post.get(src) else #notFound -> empty_i;
+    post' = match post.get(src) { #notFound -> post, ops -> post.set(src, remove_indices(ops, idxs)) };
+    post
+  };
+  ReuseOps(
+    pool: fin.pool,
+    entry_ops: remove_indices(st.entry_ops, fin.removed_entry),
+    pre: fin.pre,
+    post: post2,
+  )
+}
+
+/// Runs reuse pairing over every planned region in postorder with one shared pool (Rust
+/// `run_module_reuse_pairing`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [liveness]: Module liveness supplying `region_postorder`.
+/// - [t]: Layout and alias tables.
+/// - [regions]: Map `RegionId -> RegionRcPlan`.
+/// - [pre]: Map `NodeId -> [RcOp]` of pre ops.
+/// - [post]: Map `NodeId -> [RcOp]` of post ops.
+///
+/// ## Returns
+/// `(regions', pre', post')` after pairing.
+run_module_reuse_pairing(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  t: ReuseTables,
+  regions: Map(int, RegionRcPlan),
+  pre: Map(int, [RcOp]),
+  post: Map(int, [RcOp]),
+) -> (Map(int, RegionRcPlan), Map(int, [RcOp]), Map(int, [RcOp])) {
+  order = liveness.region_postorder;
+  empty_ops: [RcOp] = [];
+  start = ReuseOps(pool: reuse_pool_new(m.values.len), entry_ops: empty_ops, pre:, post:);
+  (regs, fin) = loop k {
+    initial regs = regions;
+    initial st = start;
+    while k < order.len;
+    rid = order[k] else #outOfBounds -> -1;
+    // Regions without a plan are skipped.
+    (regs', st') = match regs.get(rid) {
+      #notFound -> (regs, st),
+      plan -> {
+        out = pair_region_reuse(m, rid, plan.node_order, t, st with { entry_ops = plan.entry_ops });
+        (regs.set(rid, plan with { entry_ops = out.entry_ops }), out)
+      },
+    };
+    (regs, st)
+  };
+  (regs, fin.pre, fin.post)
+}

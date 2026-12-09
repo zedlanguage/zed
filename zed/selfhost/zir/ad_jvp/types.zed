@@ -1,0 +1,327 @@
+//! Configuration, error, statistics, tangent, and result types for forward-mode automatic differentiation.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp.rs (`JvpConfig`, `JvpError`, `JvpStats`, `JvpResult`,
+//! `JvpMathCatalog::iter_funcs`), crates/zed-zir/src/ad_jvp/carrier.rs (`TangentVal`).
+
+import zir.ad_jvp.shared.{
+  JvpKinkPolicy,
+  JvpMathCatalog,
+  JvpMathOp,
+  JvpMode,
+  MathCatalogEntry,
+  OptZirType,
+  jvp_math_catalog_new,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{Purity};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PortOp, PrimOp};
+
+import zir.arr.{OptInt, sort_ints};
+
+import intern.interner.{SymId};
+
+/// Configuration controlling forward-mode JVP differentiation (`jvp_module` and `jvp_function`).
+///
+/// ## Fields
+/// - [mode]: floating-point algebraic simplification regime (`#strictIeee` default or `#reals`).
+/// - [kink_policy]: non-smooth kink handling (`#notDifferentiableAtom` or `#zeroSubgradient`).
+/// - [math]: catalog of elementary math callees with analytic chain rules.
+struct JvpConfig { mode: JvpMode, kink_policy: JvpKinkPolicy, math: JvpMathCatalog }
+
+/// Payload for `JvpError::#unknownRootFunc`.
+///
+/// ## Fields
+/// - [func]: out-of-bounds root `FuncId`.
+/// - [count]: total function count in the source [ZirModule].
+struct UnknownRootFuncErr { func: int, count: int }
+
+/// Payload for `JvpError::#impurePortCall`.
+///
+/// ## Fields
+/// - [node]: offending `PortCall` `NodeId`.
+/// - [port]: interned port `SymId`.
+/// - [op]: port interaction kind ([PortOp]).
+struct ImpurePortCallErr { node: int, port: SymId, op: PortOp }
+
+/// Payload for `JvpError::#stateTokenNotDifferentiable`.
+///
+/// ## Fields
+/// - [value]: `ValueId` carrying `#state(port)`.
+/// - [port]: interned port `SymId`.
+struct StateTokenErr { value: int, port: SymId }
+
+/// Payload for `JvpError::#impureNode`.
+///
+/// ## Fields
+/// - [node]: offending `NodeId`.
+/// - [purity]: non-pure [Purity] observed on a node output edge.
+struct ImpureNodeErr { node: int, purity: Purity }
+
+/// Payload for `JvpError::#unsupportedPrimOp`.
+///
+/// ## Fields
+/// - [node]: offending `NodeId`.
+/// - [op]: unsupported [PrimOp] opcode.
+struct UnsupportedPrimOpErr { node: int, op: PrimOp }
+
+/// Payload for `JvpError::#missingMathCallee`.
+///
+/// ## Fields
+/// - [op]: required companion elementary [JvpMathOp] (e.g. `#cos` for `d(sin)`).
+/// - [node]: `NodeId` requesting the analytic derivative.
+struct MissingMathCalleeErr { op: JvpMathOp, node: int }
+
+/// Payload for `JvpError::#malformedOperand`.
+///
+/// ## Fields
+/// - [node]: offending `NodeId`.
+/// - [reason]: human-readable explanation of the operand mismatch.
+struct MalformedOperandErr { node: int, reason: Utf8String }
+
+/// Typed refusal and validation error returned by forward-mode JVP (all 8 canonical variants).
+///
+/// ## Variants
+/// - [#invalidZir]: input or output ZIR failed structural validation or builder allocation.
+/// - [#unknownRootFunc]: requested root `FuncId` does not exist in the source module.
+/// - [#impurePortCall]: port I/O encountered inside differentiated code.
+/// - [#stateTokenNotDifferentiable]: linear `#state(port)` token encountered.
+/// - [#impureNode]: non-pure node encountered inside differentiated code.
+/// - [#unsupportedPrimOp]: primitive opcode unsupported by forward-mode JVP.
+/// - [#missingMathCallee]: companion elementary math function missing from [JvpMathCatalog].
+/// - [#malformedOperand]: malformed operand arity, type, or mapping.
+type JvpError = #invalidZir(ZirError)
+  | #unknownRootFunc(UnknownRootFuncErr)
+  | #impurePortCall(ImpurePortCallErr)
+  | #stateTokenNotDifferentiable(StateTokenErr)
+  | #impureNode(ImpureNodeErr)
+  | #unsupportedPrimOp(UnsupportedPrimOpErr)
+  | #missingMathCallee(MissingMathCalleeErr)
+  | #malformedOperand(MalformedOperandErr);
+
+/// Optional [JvpError] wrapper used by latched error state.
+///
+/// ## Variants
+/// - [#none]: no error latched.
+/// - [#some]: first latched [JvpError].
+type OptJvpError = #none | #some(JvpError);
+
+/// Summary metrics recorded during a forward-mode JVP transformation.
+///
+/// ## Fields
+/// - [funcs_transformed]: number of top-level functions differentiated into JVP duals.
+/// - [regions_transformed]: number of RVSDG regions differentiated.
+/// - [nodes_emitted]: number of ZIR nodes emitted in the output module.
+/// - [zero_tangents_elided]: number of scalar tangent operations elided via zero-tangent tracking.
+/// - [kinks_guarded]: number of non-smooth kink sites guarded (`abs`, `min`, `max`).
+struct JvpStats {
+  funcs_transformed: int,
+  regions_transformed: int,
+  nodes_emitted: int,
+  zero_tangents_elided: int,
+  kinks_guarded: int,
+}
+
+/// Representation of a value's tangent during forward-mode JVP emission.
+///
+/// ## Variants
+/// - [#zero]: statically known scalar/aggregate additive zero tangent.
+/// - [#unit]: discrete (non-differentiable) value whose tangent is unit `()`.
+/// - [#val]: materialized SSA tangent `ValueId` in the output module.
+type TangentVal = #zero | #unit | #val(int);
+
+/// Optional [TangentVal] stored in dense per-value translation tables.
+///
+/// ## Variants
+/// - [#none]: unmapped source value.
+/// - [#some]: recorded [TangentVal].
+type OptTangentVal = #none | #some(TangentVal);
+
+/// Result of forward-mode JVP differentiation over a [ZirModule].
+///
+/// ## Fields
+/// - [module]: transformed dual-number [ZirModule] passing structural validation.
+/// - [func_map]: dense map indexed by source `FuncId` to differentiated JVP `FuncId`.
+/// - [primal_values]: dense map indexed by source `ValueId` to emitted primal `ValueId`.
+/// - [tangent_values]: dense map indexed by source `ValueId` to materialized tangent `ValueId` (`#none` if
+///   elided zero/unit).
+/// - [tangent_types]: dense map indexed by source `ValueId` to static tangent `ZirType`.
+/// - [stats]: transformation [JvpStats].
+struct JvpResult {
+  module: ZirModule,
+  func_map: [OptInt],
+  primal_values: [OptInt],
+  tangent_values: [OptInt],
+  tangent_types: [OptZirType],
+  stats: JvpStats,
+}
+
+/// Top-level result returned by `jvp_module` and `jvp_function`.
+///
+/// ## Variants
+/// - [#ok]: completed [JvpResult].
+/// - [#err]: typed [JvpError] refusal.
+type JvpRunRes = #ok(JvpResult) | #err(JvpError);
+
+/// Unit-or-error result returned by JVP validation and pre-pass checks.
+///
+/// ## Variants
+/// - [#ok]: check passed.
+/// - [#err]: typed [JvpError] refusal.
+type JvpUnitRes = #ok(()) | #err(JvpError);
+
+/// Returns a zero-initialized [JvpStats] record.
+///
+/// ## Returns
+/// Default [JvpStats] with all counters set to zero.
+jvp_stats_default() -> JvpStats = JvpStats(
+  funcs_transformed: 0,
+  regions_transformed: 0,
+  nodes_emitted: 0,
+  zero_tangents_elided: 0,
+  kinks_guarded: 0,
+);
+
+/// Creates a default strict-IEEE [JvpConfig] emitting `#notDifferentiable` at kinks.
+///
+/// ## Params
+/// - [not_differentiable_sym]: interned `SymId` for `#notDifferentiable`.
+///
+/// ## Returns
+/// Strict IEEE-754 [JvpConfig] with empty [JvpMathCatalog].
+jvp_config_strict_ieee(not_differentiable_sym: SymId) -> JvpConfig = JvpConfig(
+  mode: #strictIeee,
+  kink_policy: #notDifferentiableAtom(not_differentiable_sym),
+  math: jvp_math_catalog_new(),
+);
+
+/// Creates a `#reals` [JvpConfig] emitting `#notDifferentiable` at kinks.
+///
+/// ## Params
+/// - [not_differentiable_sym]: interned `SymId` for `#notDifferentiable`.
+///
+/// ## Returns
+/// Real-algebra [JvpConfig] with empty [JvpMathCatalog].
+jvp_config_reals(not_differentiable_sym: SymId) -> JvpConfig = JvpConfig(
+  mode: #reals,
+  kink_policy: #notDifferentiableAtom(not_differentiable_sym),
+  math: jvp_math_catalog_new(),
+);
+
+/// Returns [cfg] updated with elementary math catalog [math].
+///
+/// ## Params
+/// - [cfg]: base configuration.
+/// - [math]: elementary [JvpMathCatalog].
+///
+/// ## Returns
+/// Updated [JvpConfig].
+jvp_config_with_math(cfg: JvpConfig, math: JvpMathCatalog) -> JvpConfig = cfg with { math = math };
+
+/// Returns [cfg] updated with non-smooth kink policy [policy].
+///
+/// ## Params
+/// - [cfg]: base configuration.
+/// - [policy]: replacement [JvpKinkPolicy].
+///
+/// ## Returns
+/// Updated [JvpConfig].
+jvp_config_with_kink_policy(cfg: JvpConfig, policy: JvpKinkPolicy) -> JvpConfig = cfg with {
+  kink_policy = policy,
+};
+
+/// Extracts the `#notDifferentiable` symbol ID from [cfg], or `#none` under `#zeroSubgradient`.
+///
+/// ## Params
+/// - [cfg]: active [JvpConfig].
+///
+/// ## Returns
+/// `#some(sym)` under `#notDifferentiableAtom(sym)`, or `#none`.
+jvp_config_not_diff_atom(cfg: JvpConfig) -> #none | #some(SymId) = match cfg.kink_policy {
+  #notDifferentiableAtom(sym) -> #some(sym),
+  #zeroSubgradient -> #none,
+};
+
+/// Returns the JVP `FuncId` corresponding to source function [orig] in $O(1)$ time.
+///
+/// ## Params
+/// - [res]: completed [JvpResult].
+/// - [orig]: source `FuncId`.
+///
+/// ## Returns
+/// `#some(jvp_fid)` when differentiated, or `#none`.
+jvp_result_func_of(res: JvpResult, orig: int) -> OptInt = res.func_map[orig] else #outOfBounds -> #none;
+
+/// Returns the emitted primal `ValueId` for source value [orig] in $O(1)$ time.
+///
+/// ## Params
+/// - [res]: completed [JvpResult].
+/// - [orig]: source `ValueId`.
+///
+/// ## Returns
+/// `#some(primal_vid)` when translated, or `#none`.
+jvp_result_primal_of(res: JvpResult, orig: int) -> OptInt = res.primal_values[orig]
+  else #outOfBounds -> #none;
+
+/// Returns the emitted tangent `ValueId` for source value [orig] (`#none` if elided zero/unit).
+///
+/// ## Params
+/// - [res]: completed [JvpResult].
+/// - [orig]: source `ValueId`.
+///
+/// ## Returns
+/// `#some(tan_vid)` when materialized, or `#none`.
+jvp_result_tangent_of(res: JvpResult, orig: int) -> OptInt = res.tangent_values[orig]
+  else #outOfBounds -> #none;
+
+/// Returns the static tangent `ZirType` for source value [orig] in $O(1)$ time.
+///
+/// ## Params
+/// - [res]: completed [JvpResult].
+/// - [orig]: source `ValueId`.
+///
+/// ## Returns
+/// `#some(tan_ty)` when translated, or `#none`.
+jvp_result_tangent_type_of(res: JvpResult, orig: int) -> OptZirType = res.tangent_types[orig]
+  else #outOfBounds -> #none;
+
+/// Returns `true` iff [t] is statically `#zero`.
+///
+/// ## Params
+/// - [t]: tangent value representation.
+///
+/// ## Returns
+/// `true` iff [t] is `#zero`.
+tangent_val_is_zero(t: TangentVal) -> bool = match t { #zero -> true, _ -> false };
+
+/// Returns `true` iff [t] is statically `#unit`.
+///
+/// ## Params
+/// - [t]: tangent value representation.
+///
+/// ## Returns
+/// `true` iff [t] is `#unit`.
+tangent_val_is_unit(t: TangentVal) -> bool = match t { #unit -> true, _ -> false };
+
+/// Returns deduplicated `(func, op)` entries of [cat] sorted by ascending `func` ID.
+///
+/// Mirrors `JvpMathCatalog::iter_funcs` followed by the sort on `FuncId` that every Rust caller applies.
+///
+/// ## Params
+/// - [cat]: elementary math catalog.
+///
+/// ## Returns
+/// Deterministically sorted array of unique [MathCatalogEntry] bindings.
+jvp_math_catalog_iter_funcs(cat: JvpMathCatalog) -> [MathCatalogEntry] {
+  funcs = sort_ints(cat.by_func.keys());
+  loop i {
+    initial .out: [MathCatalogEntry] = [];
+    while i < funcs.len;
+    f = funcs[i] else #outOfBounds -> 0;
+    out' = match cat.by_func.get(f) { #notFound -> out, op -> out.push(MathCatalogEntry(func: f, op:)) };
+  }.out
+}

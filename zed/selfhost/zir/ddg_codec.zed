@@ -1,0 +1,413 @@
+//! Versioned binary encoder and bounds-checked decoder for `ZirModule.ddg_ranks` and attached specialized ZIR
+//! plans (`F-13`).
+//!
+//! 1-to-1 port of `crates/zed-zir/src/ddg_codec.rs`. Each attached plan is stored as a length-prefixed byte
+//! string holding the plan's own canonical binary encoding.
+//!
+//! Mirrors: crates/zed-zir/src/ddg_codec.rs
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_read_count,
+  bin_reader_read_opt_u32,
+  bin_reader_read_slice,
+  bin_reader_read_u16,
+  bin_reader_read_u32,
+  bin_reader_read_u64,
+  bin_reader_read_u8,
+};
+
+import zir.codec_bin_wire.{write_bytes_prefixed, write_len, write_opt_u32, write_u16, write_u32, write_u64};
+
+import zir.ddg_rank.{DdgEdgeRank, ValueDdgRank, ddg_edge_rank_tag, version_rank_new};
+
+import zir.error.{CodecError};
+
+import zir.error_show.{codec_error_show};
+
+import zir.frames_codec.{decode_frame_window_plan, encode_frame_window_plan};
+
+import zir.frames_validate_err.{frame_plan_error_show};
+
+import zir.ir.{ZirModule};
+
+import zir.ddg_validate_plans_show.{patch_error_show};
+
+import zir.patch_codec.{decode_patch_plan, decode_splice_plan, encode_patch_plan, encode_splice_plan};
+
+import zir.stream_ir_codec.{decode_stream_plan, encode_stream_plan};
+
+import zir.theta_codec.{decode_theta_plan, encode_theta_plan};
+
+import zir.theta_validate_show.{theta_error_show};
+
+import intern.interner.{StringInterner};
+
+/// Writes the DDG rank table: count, then per entry value, source, edge-rank tag and payload, and version.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module whose `ddg_ranks` are written.
+///
+/// ## Returns
+/// Extended byte accumulator.
+write_ddg_ranks(out: [int], m: ZirModule) -> [int] {
+  loop i {
+    initial .acc = write_len(out, m.ddg_ranks.len);
+    while i < m.ddg_ranks.len;
+    acc' = match m.ddg_ranks[i] {
+      #outOfBounds -> acc,
+      entry -> {
+        // Value and optional source, then the edge-rank tag byte.
+        head = write_opt_u32(write_u32(acc, entry.value), entry.source).push(
+          ddg_edge_rank_tag(entry.edge_rank),
+        );
+        body = match entry.edge_rank {
+          #tier1Static -> head,
+          #tier2BranchInduced -> head,
+          #tier2VersionedRead(ver_epoch) -> write_u64(head, ver_epoch),
+          #tier2DisjointWrite(witness_id) -> write_u32(head, witness_id),
+          #tier3GenLag(min_lag, max_window) -> write_u32(write_u32(head, min_lag), max_window),
+          #tier3Hyperplane(schedule_id) -> write_u32(head, schedule_id),
+          #tier3RecCall(scc_id) -> write_u32(head, scc_id),
+          #tier3WaveDelay(delta_scope, min_delay) -> write_u32(write_u16(head, delta_scope), min_delay),
+        };
+        // Version rank epoch and step close the entry.
+        write_u64(write_u64(body, entry.version_rank.epoch), entry.version_rank.step)
+      },
+    };
+  }.acc
+}
+
+/// Reads the payload of one edge rank whose tag byte was read at [off].
+///
+/// ## Params
+/// - [r]: Reader positioned after the tag byte.
+/// - [tag]: Edge-rank tag.
+/// - [off]: Offset of the tag byte.
+///
+/// ## Returns
+/// `(reader, edge_rank)`.
+///
+/// ## Fails
+/// `#unknownTag(off, "ddg_edge_rank", tag)` for a tag above `7`; truncation errors.
+local read_edge_rank(r: BinReader, tag: int, off: int) -> (BinReader, DdgEdgeRank) | #err(CodecError) {
+  match tag {
+    0 -> (r, #tier1Static),
+    1 -> (r, #tier2BranchInduced),
+    2 -> match bin_reader_read_u64(r) { #err(e) -> #err(e), (r1, v) -> (r1, #tier2VersionedRead(v)) },
+    3 -> match bin_reader_read_u32(r) { #err(e) -> #err(e), (r1, v) -> (r1, #tier2DisjointWrite(v)) },
+    4 -> match bin_reader_read_u32(r) {
+      #err(e) -> #err(e),
+      (r1, lag) -> match bin_reader_read_u32(r1) {
+        #err(e) -> #err(e),
+        (r2, w) -> (r2, #tier3GenLag(lag, w)),
+      },
+    },
+    5 -> match bin_reader_read_u32(r) { #err(e) -> #err(e), (r1, v) -> (r1, #tier3Hyperplane(v)) },
+    6 -> match bin_reader_read_u32(r) { #err(e) -> #err(e), (r1, v) -> (r1, #tier3RecCall(v)) },
+    7 -> match bin_reader_read_u16(r) {
+      #err(e) -> #err(e),
+      (r1, ds) -> match bin_reader_read_u32(r1) {
+        #err(e) -> #err(e),
+        (r2, d) -> (r2, #tier3WaveDelay(ds, d)),
+      },
+    },
+    _ -> #err(#unknownTag(off, "ddg_edge_rank", tag)),
+  }
+}
+
+/// Reads one DDG rank entry.
+///
+/// ## Params
+/// - [r]: Reader positioned at the entry.
+///
+/// ## Returns
+/// `(reader, entry)`.
+///
+/// ## Fails
+/// Truncation and unknown edge-rank tag errors.
+local read_ddg_rank_entry(r: BinReader) -> (BinReader, ValueDdgRank) | #err(CodecError) {
+  match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, value) -> match bin_reader_read_opt_u32(r1) {
+      #err(e) -> #err(e),
+      (r2, source) -> match bin_reader_read_u8(r2) {
+        #err(e) -> #err(e),
+        // The tag offset is the reader position before the tag byte.
+        (r3, tag) -> match read_edge_rank(r3, tag, r2.pos) {
+          #err(e) -> #err(e),
+          (r4, edge_rank) -> match bin_reader_read_u64(r4) {
+            #err(e) -> #err(e),
+            (r5, epoch) -> match bin_reader_read_u64(r5) {
+              #err(e) -> #err(e),
+              (r6, step) -> (
+                r6,
+                ValueDdgRank(value:, source:, edge_rank:, version_rank: version_rank_new(epoch, step)),
+              ),
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Reads the DDG rank table and appends its entries to `m.ddg_ranks`.
+///
+/// ## Params
+/// - [r]: Reader positioned at the table count.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, module)`.
+///
+/// ## Fails
+/// Count bound (22 bytes per entry), truncation, and unknown tag errors.
+read_ddg_ranks(r: BinReader, m: ZirModule) -> (BinReader, ZirModule) | #err(CodecError) {
+  match bin_reader_read_count(r, 22) {
+    #err(e) -> #err(e),
+    (r1, count) -> {
+      res = loop i {
+        initial .rd = r1;
+        initial .ranks = m.ddg_ranks;
+        initial .ok = true;
+        initial .err_v: CodecError = #invalidMagic;
+        while i < count && ok;
+        match read_ddg_rank_entry(rd) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          (r2, entry) -> {
+            rd' = r2;
+            ranks' = ranks.push(entry);
+          },
+        };
+      };
+      if res.ok { (res.rd, m with { ddg_ranks = res.ranks }) } else { #err(res.err_v) }
+    },
+  }
+}
+
+/// Appends a count prefix then each byte string of [blobs] length-prefixed.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [blobs]: Encoded plans.
+///
+/// ## Returns
+/// Extended byte accumulator.
+local write_blob_list(out: [int], blobs: [[int]]) -> [int] {
+  loop i {
+    initial .acc = write_len(out, blobs.len);
+    while i < blobs.len;
+    acc' = match blobs[i] { #outOfBounds -> acc, b -> write_bytes_prefixed(acc, b) };
+  }.acc
+}
+
+/// Writes the attached plan section: theta, frame, patch, splice, and stream plan lists in that order.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module whose attached plans are written.
+/// - [interner]: StringInterner resolving symbols inside interned plans.
+///
+/// ## Returns
+/// Extended byte accumulator.
+write_attached_plans(out: [int], m: ZirModule, interner: StringInterner) -> [int] {
+  // Encode each plan list to its canonical byte strings, then frame them.
+  thetas = loop i {
+    initial .acc: [[int]] = [];
+    while i < m.theta_plans.len;
+    acc' = match m.theta_plans[i] { #outOfBounds -> acc, p -> acc.push(encode_theta_plan(p, interner)) };
+  }.acc;
+  frames = loop i {
+    initial .acc: [[int]] = [];
+    while i < m.frame_plans.len;
+    acc' = match m.frame_plans[i] {
+      #outOfBounds -> acc,
+      p -> acc.push(encode_frame_window_plan(p, interner)),
+    };
+  }.acc;
+  patches = loop i {
+    initial .acc: [[int]] = [];
+    while i < m.patch_plans.len;
+    acc' = match m.patch_plans[i] { #outOfBounds -> acc, p -> acc.push(encode_patch_plan(p, interner)) };
+  }.acc;
+  splices = loop i {
+    initial .acc: [[int]] = [];
+    while i < m.splice_plans.len;
+    acc' = match m.splice_plans[i] { #outOfBounds -> acc, p -> acc.push(encode_splice_plan(p, interner)) };
+  }.acc;
+  streams = loop i {
+    initial .acc: [[int]] = [];
+    while i < m.stream_plans.len;
+    acc' = match m.stream_plans[i] { #outOfBounds -> acc, p -> acc.push(encode_stream_plan(p)) };
+  }.acc;
+  write_blob_list(
+    write_blob_list(write_blob_list(write_blob_list(write_blob_list(out, thetas), frames), patches), splices),
+    streams,
+  )
+}
+
+/// Reads one length-prefixed plan byte string.
+///
+/// ## Params
+/// - [r]: Reader positioned at the length prefix.
+///
+/// ## Returns
+/// `(reader, bytes)`.
+///
+/// ## Fails
+/// Count bound and truncation errors.
+read_plan_bytes(r: BinReader) -> (BinReader, [int]) | #err(CodecError) {
+  match bin_reader_read_count(r, 1) { #err(e) -> #err(e), (r1, len) -> bin_reader_read_slice(r1, len) }
+}
+
+/// Builds the validation error for an attached plan that failed to decode.
+///
+/// ## Params
+/// - [kind]: Plan kind label, such as `"theta_plan"`.
+/// - [index]: Plan index within its list.
+/// - [detail]: Rendered decoder error.
+///
+/// ## Returns
+/// `#validation(#invalidAttachedPlan(kind, index, detail))`.
+plan_err(kind: Utf8String, index: int, detail: Utf8String) -> CodecError {
+  #validation(#invalidAttachedPlan(kind, index, detail))
+}
+
+/// Accumulator state for decoding one attached plan list.
+///
+/// ## Fields
+/// - [reader]: Reader position after the list.
+/// - [interner]: StringInterner after interning plan symbols.
+/// - [module]: Module with the decoded plans appended.
+struct PlanListStep { reader: BinReader, interner: StringInterner, module: ZirModule }
+
+/// Decodes one plan byte string of list [kind] at [idx] and appends it to [m].
+///
+/// ## Params
+/// - [kind]: List selector `0..=4` (theta, frame, patch, splice, stream).
+/// - [raw]: Plan bytes.
+/// - [idx]: Plan index within its list.
+/// - [it]: StringInterner.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(interner, module)`.
+///
+/// ## Fails
+/// `#validation(#invalidAttachedPlan(..))` for interned plans; codec errors for stream plans.
+local attach_plan_bin(kind: int, raw: [int], idx: int, it: StringInterner, m: ZirModule) -> (
+  StringInterner,
+  ZirModule,
+)
+  | #err(CodecError) {
+  match kind {
+    0 -> match decode_theta_plan(raw, it) {
+      #err(e) -> #err(plan_err("theta_plan", idx, theta_error_show(e))),
+      (it2, p) -> (it2, m with { theta_plans = m.theta_plans.push(p) }),
+    },
+    1 -> match decode_frame_window_plan(raw, it) {
+      #err(e) -> #err(plan_err("frame_plan", idx, frame_plan_error_show(e))),
+      (it2, p) -> (it2, m with { frame_plans = m.frame_plans.push(p) }),
+    },
+    2 -> match decode_patch_plan(raw, it) {
+      #err(e) -> #err(plan_err("patch_plan", idx, patch_error_show(e))),
+      #ok((it2, p)) -> (it2, m with { patch_plans = m.patch_plans.push(p) }),
+    },
+    3 -> match decode_splice_plan(raw, it) {
+      #err(e) -> #err(plan_err("splice_plan", idx, patch_error_show(e))),
+      #ok((it2, p)) -> (it2, m with { splice_plans = m.splice_plans.push(p) }),
+    },
+    // Stream plans carry no symbols; stamp the actual plan index into `InvalidAttachedPlan`.
+    _ -> match decode_stream_plan(raw) {
+      #err(e) -> #err(
+        match e {
+          #validation(#invalidAttachedPlan(_, _, detail)) -> plan_err("stream_plan", idx, detail),
+          other -> plan_err("stream_plan", idx, codec_error_show(other)),
+        },
+      ),
+      #ok(p) -> (it, m with { stream_plans = m.stream_plans.push(p) }),
+    },
+  }
+}
+
+/// Reads one count-prefixed attached plan list of kind [kind].
+///
+/// ## Params
+/// - [st]: Current reader, interner, and module.
+/// - [kind]: List selector `0..=4`.
+///
+/// ## Returns
+/// The updated [PlanListStep].
+///
+/// ## Fails
+/// Count bound (8 bytes per plan), truncation, and plan decode errors.
+local read_plan_list(st: PlanListStep, kind: int) -> PlanListStep | #err(CodecError) {
+  match bin_reader_read_count(st.reader, 8) {
+    #err(e) -> #err(e),
+    (r1, count) -> {
+      res = loop idx {
+        initial .cur = st with { reader = r1 };
+        initial .ok = true;
+        initial .err_v: CodecError = #invalidMagic;
+        while idx < count && ok;
+        match read_plan_bytes(cur.reader) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          (r2, raw) -> match attach_plan_bin(kind, raw, idx, cur.interner, cur.module) {
+            #err(e) -> {
+              ok' = false;
+              err_v' = e;
+            },
+            (it2, m2) -> {
+              cur' = PlanListStep(reader: r2, interner: it2, module: m2);
+            },
+          },
+        };
+      };
+      if res.ok { res.cur } else { #err(res.err_v) }
+    },
+  }
+}
+
+/// Reads the attached plan section and appends every decoded plan to [m].
+///
+/// ## Params
+/// - [r]: Reader positioned at the theta plan count.
+/// - [interner]: StringInterner for symbols inside interned plans.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, interner, module)`.
+///
+/// ## Fails
+/// The first count, truncation, or plan decode error.
+read_attached_plans(r: BinReader, interner: StringInterner, m: ZirModule) -> (
+  BinReader,
+  StringInterner,
+  ZirModule,
+)
+  | #err(CodecError) {
+  res = loop kind {
+    initial .st = PlanListStep(reader: r, interner:, module: m);
+    initial .ok = true;
+    initial .err_v: CodecError = #invalidMagic;
+    while kind < 5 && ok;
+    match read_plan_list(st, kind) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = e;
+      },
+      nxt -> {
+        st' = nxt;
+      },
+    };
+  };
+  if res.ok { (res.st.reader, res.st.interner, res.st.module) } else { #err(res.err_v) }
+}

@@ -1,0 +1,319 @@
+//! Versioned, bounds-checked, anti-OOM binary codec for [StreamPlan](stream_ir.zed)
+//! (`zed/selfhost/zir/stream_ir_codec.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/stream_ir_codec.rs` (`R5-03/ddg-zir-ir`) and the length-prefixed multi-plan
+//! framing of `crates/zed-zir/src/ddg_codec.rs` byte-for-byte. Encodes all 17
+//! [StreamStageKind](stream_ir.zed) variants (including `#enterScope`, `#leaveScope`, and
+//! `#nestedFixFeedback`) and executes [validate_stream_plan](stream_ir_validate.zed) fail-closed on decode.
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_codec.rs
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_new,
+  bin_reader_read_count,
+  bin_reader_read_slice,
+  bin_reader_read_u16,
+  bin_reader_read_u32,
+  bin_reader_remaining,
+};
+
+import zir.codec_bin_wire.{write_len, write_u16, write_u32};
+
+import zir.error.{CodecError};
+
+import zir.stream_ir.{StreamPlan, StreamStage, StreamStageId};
+
+import zir.stream_ir_codec_kind.{format_stream_ir_error, read_stage_kind, write_stage_kind};
+
+import zir.stream_ir_codec_ops.{read_effect, read_order, write_effect, write_order};
+
+import zir.stream_ir_validate.{validate_stream_plan};
+
+import zir.arr.{get_int};
+
+/// Magic bytes (`"ZSTP"` = `[90, 83, 84, 80]`) identifying a canonical [StreamPlan](stream_ir.zed) binary
+/// payload.
+///
+/// ## Returns
+/// 4-byte ASCII magic header `[90, 83, 84, 80]`.
+stream_codec_magic() -> [int] = [90, 83, 84, 80];
+
+/// Current binary wire format version for [StreamPlan](stream_ir.zed) (`1`).
+///
+/// ## Returns
+/// Format version integer `1`.
+stream_codec_version() -> int = 1;
+
+/// Typed fallback [StreamStage](stream_ir.zed) for unreachable `#outOfBounds` branches.
+///
+/// ## Returns
+/// Synthetic `#source` [StreamStage](stream_ir.zed).
+local empty_stage() -> StreamStage = StreamStage(
+  id: 0,
+  region_id: 0,
+  scope: 0,
+  order: #lex,
+  effect: #pure,
+  kind: #source(0, false),
+);
+
+/// Typed fallback [StreamPlan](stream_ir.zed) for unreachable `#outOfBounds` branches.
+///
+/// ## Returns
+/// Empty [StreamPlan](stream_ir.zed).
+local empty_plan() -> StreamPlan = StreamPlan(stages: [], outputs: []);
+
+/// Encodes [plan] into a canonical versioned binary payload matching Rust `encode_stream_plan` byte-for-byte.
+///
+/// ## Params
+/// - [plan]: Target [StreamPlan](stream_ir.zed).
+///
+/// ## Returns
+/// Canonical byte array beginning with `"ZSTP"` and version `1`.
+encode_stream_plan(plan: StreamPlan) -> [int] {
+  // Emit 4-byte magic, 2-byte version, and stage table count.
+  b0 = write_len(write_u16(stream_codec_magic(), stream_codec_version()), plan.stages.len);
+  // Encode each stage's dense header and kind payload.
+  b1 = loop i {
+    initial out = b0;
+    while i < plan.stages.len;
+    st = plan.stages[i] else #outOfBounds -> empty_stage();
+    o1 = write_u16(write_u32(write_u32(out, st.id), st.region_id), st.scope);
+    out' = write_stage_kind(write_effect(write_order(o1, st.order), st.effect), st.kind);
+    out
+  };
+  // Encode observable output stage ID table.
+  loop i {
+    initial out = write_len(b1, plan.outputs.len);
+    while i < plan.outputs.len;
+    out' = write_u32(out, get_int(plan.outputs, i, 0));
+    out
+  }
+}
+
+/// Decodes one [StreamStage](stream_ir.zed) record from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, stage))` or `#err(CodecError)`.
+local read_one_stage(r: BinReader) -> #ok((BinReader, StreamStage))
+  | #err(CodecError) = match bin_reader_read_u32(r) {
+  #err(e) -> #err(e),
+  (r1, id) -> match bin_reader_read_u32(r1) {
+    #err(e) -> #err(e),
+    (r2, region_id) -> match bin_reader_read_u16(r2) {
+      #err(e) -> #err(e),
+      (r3, scope) -> match read_order(r3) {
+        #err(e) -> #err(e),
+        #ok((r4, order)) -> match read_effect(r4) {
+          #err(e) -> #err(e),
+          #ok((r5, effect)) -> match read_stage_kind(r5) {
+            #err(e) -> #err(e),
+            #ok((r6, kind)) -> #ok((r6, StreamStage(id:, region_id:, scope:, order:, effect:, kind:))),
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Verifies that 4-byte header slice [hdr] matches `"ZSTP"`.
+///
+/// ## Params
+/// - [hdr]: 4-byte slice read from input head.
+///
+/// ## Returns
+/// `true` iff [hdr] equals `[90, 83, 84, 80]`.
+local is_valid_magic(hdr: [int]) -> bool = hdr.len == 4
+  && get_int(hdr, 0, -1) == 90
+  && get_int(hdr, 1, -1) == 83
+  && get_int(hdr, 2, -1) == 84
+  && get_int(hdr, 3, -1) == 80;
+
+/// Decodes [stage_count] stages sequentially from [r0].
+///
+/// ## Params
+/// - [r0]: Active `BinReader`.
+/// - [stage_count]: Validated stage count.
+///
+/// ## Returns
+/// `#ok((next_reader, stages))` or `#err(CodecError)`.
+local read_stages(r0: BinReader, stage_count: int) -> #ok((BinReader, [StreamStage])) | #err(CodecError) {
+  (r_fin, stages, err_fin) = loop i {
+    initial r = r0;
+    initial acc: [StreamStage] = [];
+    initial err: #none | #some(CodecError) = #none;
+    while i < stage_count && match err { #none -> true, _ -> false };
+    match read_one_stage(r) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok((rn, st)) -> {
+        r' = rn;
+        acc' = acc.push(st);
+      },
+    };
+    (r, acc, err)
+  };
+  match err_fin { #some(e) -> #err(e), #none -> #ok((r_fin, stages)) }
+}
+
+/// Decodes [out_count] output stage IDs sequentially from [r0].
+///
+/// ## Params
+/// - [r0]: Active `BinReader`.
+/// - [out_count]: Validated output ID count.
+///
+/// ## Returns
+/// `#ok((next_reader, outputs))` or `#err(CodecError)`.
+local read_outputs(r0: BinReader, out_count: int) -> #ok((BinReader, [StreamStageId])) | #err(CodecError) {
+  (r_fin, outs, err_fin) = loop i {
+    initial r = r0;
+    initial acc: [StreamStageId] = [];
+    initial err: #none | #some(CodecError) = #none;
+    while i < out_count && match err { #none -> true, _ -> false };
+    match bin_reader_read_u32(r) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      (rn, oid) -> {
+        r' = rn;
+        acc' = acc.push(oid);
+      },
+    };
+    (r, acc, err)
+  };
+  match err_fin { #some(e) -> #err(e), #none -> #ok((r_fin, outs)) }
+}
+
+/// Decodes and structurally validates a [StreamPlan](stream_ir.zed) from canonical binary [bytes], matching
+/// Rust `decode_stream_plan` byte-for-byte.
+///
+/// ## Params
+/// - [bytes]: Raw encoded byte array.
+///
+/// ## Returns
+/// `#ok(plan)` when wire framing and [validate_stream_plan](stream_ir_validate.zed) pass, or
+/// `#err(CodecError)`.
+decode_stream_plan(bytes: [int]) -> #ok(StreamPlan) | #err(CodecError) {
+  r0 = bin_reader_new(bytes);
+  match bin_reader_read_slice(r0, 4) {
+    #err(e) -> #err(e),
+    (r1, magic) -> if !is_valid_magic(magic) { #err(#invalidMagic) } else {
+      match bin_reader_read_u16(r1) {
+        #err(e) -> #err(e),
+        (r2, version) -> if version != stream_codec_version() { #err(#unsupportedVersion(version)) } else {
+          // Anti-OOM stage count check (>= 12 bytes per encoded StreamStage).
+          match bin_reader_read_count(r2, 12) {
+            #err(e) -> #err(e),
+            (r3, stage_count) -> match read_stages(r3, stage_count) {
+              #err(e) -> #err(e),
+              #ok((r4, stages)) -> match bin_reader_read_count(r4, 4) {
+                #err(e) -> #err(e),
+                (r5, out_count) -> match read_outputs(r5, out_count) {
+                  #err(e) -> #err(e),
+                  #ok((r6, outputs)) -> {
+                    rem = bin_reader_remaining(r6);
+                    if rem != 0 { #err(#trailingBytes(rem)) } else {
+                      plan = StreamPlan(stages:, outputs:);
+                      match validate_stream_plan(plan) {
+                        #ok -> #ok(plan),
+                        #err(ve) -> #err(
+                          #validation(#invalidAttachedPlan("stream_plan", 0, format_stream_ir_error(ve))),
+                        ),
+                      }
+                    }
+                  },
+                },
+              },
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Appends one length-prefixed encoded [StreamPlan](stream_ir.zed) onto [out] (matching
+/// `ddg_codec::write_attached_plans`).
+///
+/// ## Params
+/// - [out]: Owned byte buffer.
+/// - [plan]: Target [StreamPlan](stream_ir.zed).
+///
+/// ## Returns
+/// Extended byte buffer (`u32_le(raw.len) || encode_stream_plan(plan)`).
+write_stream_plan(out: [int], plan: StreamPlan) -> [int] {
+  raw = encode_stream_plan(plan);
+  write_len(out, raw.len).concat(raw)
+}
+
+/// Reads one length-prefixed [StreamPlan](stream_ir.zed) from [r] and validates it fail-closed.
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, plan))` or `#err(CodecError)`.
+read_stream_plan(r: BinReader) -> #ok((BinReader, StreamPlan))
+  | #err(CodecError) = match bin_reader_read_count(r, 1) {
+  #err(e) -> #err(e),
+  (r1, len) -> match bin_reader_read_slice(r1, len) {
+    #err(e) -> #err(e),
+    (r2, raw) -> match decode_stream_plan(raw) { #err(e) -> #err(e), #ok(plan) -> #ok((r2, plan)) },
+  },
+};
+
+/// Appends a length-prefixed table of [StreamPlan](stream_ir.zed)s onto [out] matching `ddg_codec` binary
+/// framing.
+///
+/// ## Params
+/// - [out]: Owned byte buffer.
+/// - [plans]: Array of [StreamPlan](stream_ir.zed)s to serialize.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_stream_plans(out: [int], plans: [StreamPlan]) -> [int] {
+  loop i {
+    initial buf = write_len(out, plans.len);
+    while i < plans.len;
+    p = plans[i] else #outOfBounds -> empty_plan();
+    buf' = write_stream_plan(buf, p);
+    buf
+  }
+}
+
+/// Reads a length-prefixed table of [StreamPlan](stream_ir.zed)s from [r] with anti-OOM bounds checks (`>= 8`
+/// bytes/plan).
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, plans))` or `#err(CodecError)`.
+read_stream_plans(r: BinReader) -> #ok((BinReader, [StreamPlan]))
+  | #err(CodecError) = match bin_reader_read_count(r, 8) {
+  #err(e) -> #err(e),
+  (r1, count) -> {
+    (r_fin, plans, err_fin) = loop i {
+      initial cur_r = r1;
+      initial acc: [StreamPlan] = [];
+      initial err: #none | #some(CodecError) = #none;
+      while i < count && match err { #none -> true, _ -> false };
+      match read_stream_plan(cur_r) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok((rn, p)) -> {
+          cur_r' = rn;
+          acc' = acc.push(p);
+        },
+      };
+      (cur_r, acc, err)
+    };
+    match err_fin { #some(e) -> #err(e), #none -> #ok((r_fin, plans)) }
+  },
+};

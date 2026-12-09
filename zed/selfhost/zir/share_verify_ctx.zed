@@ -1,0 +1,237 @@
+//! Verification context and shared check helpers for `zir.share_verify` (`VerifyCtx` and its methods `mode`,
+//! `require_shared`, and `require_ctrl_eq`).
+//!
+//! Mirrors: crates/zed-zir/src/share_verify.rs
+//!
+//! Every helper returns the first [ShareError](share_error.zed) it finds, in the Rust visiting order.
+
+import zir.ir.{ZirModule};
+
+import zir.share.{
+  ShareMode,
+  SharePlan,
+  ShareRoots,
+  share_mode_is_local,
+  share_mode_tag,
+  share_plan_value_mode,
+};
+
+import zir.share_error.{ControlFlowShareErr, EscapeErr, ShareError};
+
+import zir.share_graph.{OptSharedLambda, RegionShareMeta};
+
+import zir.share_graph_walk.{OptNodeId};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Shared verification context (Rust `VerifyCtx`).
+///
+/// ## Fields
+/// - [m]: Analyzed module.
+/// - [roots]: Parallel and shared roots.
+/// - [plan]: Plan under verification.
+/// - [meta]: Re-derived [RegionShareMeta](share_graph.zed).
+/// - [deepest]: Deepest shared enclosing lambda per lambda index.
+struct VerifyCtx {
+  m: ZirModule,
+  roots: ShareRoots,
+  plan: SharePlan,
+  meta: RegionShareMeta,
+  deepest: [OptSharedLambda],
+}
+
+/// Result of one verification step.
+type ShareCheck = #ok | #err(ShareError);
+
+/// Returns the planned mode of [v] (Rust `VerifyCtx::mode`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [v]: Queried value.
+///
+/// ## Returns
+/// The planned [ShareMode](share.zed) (`#local` when out of range).
+verify_mode(c: VerifyCtx, v: ValueId) -> ShareMode = share_plan_value_mode(c.plan, v);
+
+/// Requires [value] to be shared (Rust `require_shared`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [region]: Region reported on failure.
+/// - [node]: Node reported on failure, or `#none`.
+/// - [value]: Checked value.
+/// - [reason]: Failure reason.
+///
+/// ## Returns
+/// `#ok` when [value] is `#maybeShared`.
+///
+/// ## Fails
+/// `#unpromotedEscape` when [value] is `#local`.
+verify_require_shared(
+  c: VerifyCtx,
+  region: RegionId,
+  node: OptNodeId,
+  value: ValueId,
+  reason: Utf8String,
+) -> ShareCheck = if share_mode_is_local(verify_mode(c, value)) {
+  #err(#unpromotedEscape(EscapeErr(region:, node:, value:, reason:)))
+} else { #ok };
+
+/// Requires [lhs] and [rhs] to have the same mode (Rust `require_ctrl_eq`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [node]: Node reported on failure.
+/// - [region]: Region reported on failure.
+/// - [lhs]: First value.
+/// - [rhs]: Second value.
+///
+/// ## Returns
+/// `#ok` when the modes agree.
+///
+/// ## Fails
+/// `#controlFlowShareMismatch` when they differ.
+verify_require_ctrl_eq(
+  c: VerifyCtx,
+  node: NodeId,
+  region: RegionId,
+  lhs: ValueId,
+  rhs: ValueId,
+) -> ShareCheck = if !verify_same_mode(c, lhs, rhs) {
+  #err(#controlFlowShareMismatch(ControlFlowShareErr(node:, region:, lhs:, rhs:)))
+} else { #ok };
+
+/// Tests whether two values have the same planned mode.
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [a]: First value.
+/// - [b]: Second value.
+///
+/// ## Returns
+/// `true` iff the modes are equal.
+verify_same_mode(c: VerifyCtx, a: ValueId, b: ValueId) -> bool = share_mode_tag(verify_mode(c, a))
+  == share_mode_tag(verify_mode(c, b));
+
+/// Tests whether a step result is `#ok`.
+///
+/// ## Params
+/// - [r]: Step result.
+///
+/// ## Returns
+/// `true` for `#ok`.
+verify_is_ok(r: ShareCheck) -> bool = match r { #ok -> true, #err(_) -> false };
+
+/// Runs [verify_require_ctrl_eq] on `xs[k], ys[k]` for every `k` below the shorter length.
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Node reported on failure.
+/// - [rid]: Region reported on failure.
+/// - [xs]: Left values.
+/// - [ys]: Right values.
+///
+/// ## Returns
+/// `#ok` when every pair agrees.
+///
+/// ## Fails
+/// The first `#controlFlowShareMismatch`.
+verify_ctrl_eq_zip(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  xs: [ValueId],
+  ys: [ValueId],
+) -> ShareCheck = loop k {
+  initial r: ShareCheck = #ok;
+  while k < xs.len && k < ys.len && verify_is_ok(r);
+  r' = verify_require_ctrl_eq(c, nid, rid, get_int(xs, k, -1), get_int(ys, k, -1));
+  r
+};
+
+/// Runs [verify_require_ctrl_eq] on `x, ys[k]` for every `k`.
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Node reported on failure.
+/// - [rid]: Region reported on failure.
+/// - [x]: Hub value.
+/// - [ys]: Other values.
+///
+/// ## Returns
+/// `#ok` when every pair agrees.
+///
+/// ## Fails
+/// The first `#controlFlowShareMismatch`.
+verify_ctrl_eq_each(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  x: ValueId,
+  ys: [ValueId],
+) -> ShareCheck = loop k {
+  initial r: ShareCheck = #ok;
+  while k < ys.len && verify_is_ok(r);
+  r' = verify_require_ctrl_eq(c, nid, rid, x, get_int(ys, k, -1));
+  r
+};
+
+/// Requires every value of [vals] to be shared.
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [rid]: Region reported on failure.
+/// - [nid]: Node reported on failure.
+/// - [vals]: Checked values.
+/// - [reason]: Failure reason.
+///
+/// ## Returns
+/// `#ok` when all are shared.
+///
+/// ## Fails
+/// The first `#unpromotedEscape`.
+verify_shared_each(
+  c: VerifyCtx,
+  rid: RegionId,
+  nid: NodeId,
+  vals: [ValueId],
+  reason: Utf8String,
+) -> ShareCheck = loop k {
+  initial r: ShareCheck = #ok;
+  while k < vals.len && verify_is_ok(r);
+  r' = verify_require_shared(c, rid, #some(nid), get_int(vals, k, -1), reason);
+  r
+};
+
+/// Returns `xs[k..]`, or an empty array when [k] is past the end.
+///
+/// ## Params
+/// - [xs]: Source values.
+/// - [k]: First kept index.
+///
+/// ## Returns
+/// The tail of [xs].
+verify_tail_from(xs: [ValueId], k: int) -> [ValueId] {
+  empty_v: [ValueId] = [];
+  if k < xs.len then xs.slice(k, xs.len) else empty_v
+}
+
+/// Converts a step result into an optional error, for first-error loops.
+///
+/// ## Params
+/// - [r]: Step result.
+///
+/// ## Returns
+/// `#some(e)` for `#err(e)`, else `#none`.
+verify_err_of(r: ShareCheck) -> #none | #some(ShareError) = match r { #err(e) -> #some(e), #ok -> #none };
+
+/// Converts an optional error back into a step result.
+///
+/// ## Params
+/// - [e]: Optional error.
+///
+/// ## Returns
+/// `#err(e)` for `#some(e)`, else `#ok`.
+verify_check_of(e: #none | #some(ShareError)) -> ShareCheck = match e { #some(x) -> #err(x), #none -> #ok };

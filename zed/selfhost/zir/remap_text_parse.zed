@@ -1,0 +1,479 @@
+//! Iterative streaming S-expression text parser for `ZirModule.remaps`, mirroring the parse half of
+//! `crates/zed-zir/src/remap_text.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/remap_text.rs
+
+import zir.remap.{
+  EmptyLevelPolicy,
+  NodeRemapInfo,
+  OptInjectivityCert,
+  RemapMoveKind,
+  ZirClassesMode,
+  ZirInjectivityCert,
+  ZirReindexMeta,
+  ZirRemapOp,
+  zir_catalog_entry_from_number,
+};
+
+import zir.remap_text_detail.{parse_detail_text, parse_inv_str};
+
+import zir.codec_bin_dec_reader.{max_type_depth};
+
+import zir.codec_text_lex.{
+  TextLexer,
+  parse_uint_bounded,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_bool,
+  text_lexer_parse_prefixed_id,
+  text_lexer_parse_u32,
+  text_lexer_peek_lparen,
+  text_lexer_peek_rparen,
+  text_lexer_pos,
+};
+
+import zir.codec_text_lex_ext.{text_lexer_next_string};
+
+import zir.error.{CodecError};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath_text.{parse_transform_text};
+
+import hash.digest.{digest_from_hex, digest_zero};
+
+import num.error.{int_dec_str};
+
+import intern.interner.{StringInterner};
+
+/// Empty [ZirInjectivityCert](remap.zed) used as the default value of a stack pop.
+///
+/// ## Returns
+/// A certificate with an all-zero digest and no sub-witnesses.
+local empty_cert_sentinel() -> ZirInjectivityCert = ZirInjectivityCert(
+  catalog_version: 0,
+  entry: #identity,
+  invertibility: #bijective,
+  requires_collision_atom: false,
+  digest: digest_zero(),
+  detail: #identity,
+  sub_witnesses: [],
+);
+
+/// Parses the body of a `(remaps ...)` section (after `(remaps` has been consumed).
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+/// - [m]: Target `ZirModule`.
+/// - [interner]: Mutable string `StringInterner`.
+///
+/// ## Returns
+/// Triple `(next_lexer, updated_module, updated_interner)` or `#err(CodecError)`.
+parse_remaps_body(lex: TextLexer, m: ZirModule, interner: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  res = loop _step {
+    initial cur = lex;
+    initial remaps = m.remaps;
+    initial it = interner;
+    initial done = false;
+    initial err: #none | #some(CodecError) = #none;
+    while !done && match err { #none -> true, _ -> false };
+    (c1, is_r) = text_lexer_peek_rparen(cur);
+    if is_r {
+      cur' = c1;
+      done' = true;
+    } else {
+      match parse_one_remap_text(c1, it) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        (c2, info, it2) -> {
+          cur' = c2;
+          remaps' = remaps.push(info);
+          it' = it2;
+        },
+      };
+    };
+    (cur, remaps, it, err)
+  };
+  (l_end, remaps, it_end, err_opt) = res;
+  match err_opt {
+    #some(e) -> #err(e),
+    #none -> match text_lexer_expect_rparen(l_end) {
+      #err(e) -> #err(e),
+      l_done -> (l_done, m with { remaps = remaps }, it_end),
+    },
+  }
+}
+
+/// Parses one `(remap n<id> ...)` entry from [lex].
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+/// - [interner]: String `StringInterner`.
+///
+/// ## Returns
+/// Triple `(next_lexer, NodeRemapInfo, updated_interner)` or `#err(CodecError)`.
+local parse_one_remap_text(lex: TextLexer, interner: StringInterner) -> (
+  TextLexer,
+  NodeRemapInfo,
+  StringInterner,
+)
+  | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+  #err(e) -> #err(e),
+  l1 -> match text_lexer_expect_kw(l1, "remap") {
+    #err(e) -> #err(e),
+    l2 -> match text_lexer_parse_prefixed_id(l2, "n") {
+      #err(e) -> #err(e),
+      (l3, node) -> match parse_remap_op_text(l3) {
+        #err(e) -> #err(e),
+        (l4, op) -> match parse_transform_text(l4) {
+          #err(e) -> #err(e),
+          (l5, lineage) -> match parse_empty_policy_clause(l5) {
+            #err(e) -> #err(e),
+            (l6, empty_level_policy) -> match parse_collide_clause(l6) {
+              #err(e) -> #err(e),
+              (l7, may_collide) -> match parse_opt_cert_text(l7, interner) {
+                #err(e) -> #err(e),
+                (l8, cert, it2) -> match text_lexer_expect_rparen(l8) {
+                  #err(e) -> #err(e),
+                  l9 -> (
+                    l9,
+                    NodeRemapInfo(node:, op:, cert:, lineage:, empty_level_policy:, may_collide:),
+                    it2,
+                  ),
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Parses `(empty preserve-empty|drop-explicit)` from [lex].
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+///
+/// ## Returns
+/// Pair `(next_lexer, EmptyLevelPolicy)` or `#err(CodecError)`.
+local parse_empty_policy_clause(lex: TextLexer) -> (TextLexer, EmptyLevelPolicy)
+  | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+  #err(e) -> #err(e),
+  l1 -> match text_lexer_expect_kw(l1, "empty") {
+    #err(e) -> #err(e),
+    l2 -> match text_lexer_next_atom(l2) {
+      #err(e) -> #err(e),
+      (l3, tok) -> if tok == "preserve-empty" {
+        match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, #preserveEmpty) }
+      } else if tok == "drop-explicit" {
+        match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, #dropExplicit) }
+      } else { #err(text_lexer_err(l3, "unknown empty-level policy `" ++ tok ++ "`")) },
+    },
+  },
+};
+
+/// Parses `(collide true|false)` from [lex].
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+///
+/// ## Returns
+/// Pair `(next_lexer, bool)` or `#err(CodecError)`.
+local parse_collide_clause(lex: TextLexer) -> (TextLexer, bool)
+  | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+  #err(e) -> #err(e),
+  l1 -> match text_lexer_expect_kw(l1, "collide") {
+    #err(e) -> #err(e),
+    l2 -> match text_lexer_parse_bool(l2) {
+      #err(e) -> #err(e),
+      (l3, flag) -> match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, flag) },
+    },
+  },
+};
+
+/// Parses `(op ...)` into a [ZirRemapOp](remap.zed).
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+///
+/// ## Returns
+/// Pair `(next_lexer, ZirRemapOp)` or `#err(CodecError)`.
+local parse_remap_op_text(lex: TextLexer) -> (TextLexer, ZirRemapOp)
+  | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+  #err(e) -> #err(e),
+  l1 -> match text_lexer_expect_kw(l1, "op") {
+    #err(e) -> #err(e),
+    l2 -> match text_lexer_next_atom(l2) {
+      #err(e) -> #err(e),
+      (l3, kw) -> {
+        op_res: (TextLexer, ZirRemapOp) | #err(CodecError) = if kw == "reindex" {
+          parse_reindex_op_text(l3)
+        } else if kw == "group" { (l3, #group) } else if kw == "discard" {
+          match text_lexer_parse_bool(l3) { #err(e) -> #err(e), (l4, td) -> (l4, #discard(td)) }
+        } else if kw == "inverse" { (l3, #inverse) } else if kw == "image" { (l3, #image) } else if kw
+          == "classes" { parse_classes_mode_text(l3) } else {
+          #err(text_lexer_err(l3, "unknown remap op `" ++ kw ++ "`"))
+        };
+        match op_res {
+          #err(e) -> #err(e),
+          (l_after, op) -> match text_lexer_expect_rparen(l_after) {
+            #err(e) -> #err(e),
+            l_end -> (l_end, op),
+          },
+        }
+      },
+    },
+  },
+};
+
+/// Parses the body of `(op reindex <move_kind> <has_val_fn>)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned right after `"reindex"`.
+///
+/// ## Returns
+/// Pair `(next_lexer, ZirRemapOp)` or `#err(CodecError)`.
+local parse_reindex_op_text(lex: TextLexer) -> (TextLexer, ZirRemapOp) | #err(CodecError) {
+  (l1, is_lp) = text_lexer_peek_lparen(lex);
+  mk_res: (TextLexer, RemapMoveKind) | #err(CodecError) = if is_lp {
+    match text_lexer_expect_lparen(l1) {
+      #err(e) -> #err(e),
+      l2 -> match text_lexer_expect_kw(l2, "truncate") {
+        #err(e) -> #err(e),
+        l3 -> match text_lexer_parse_bool(l3) {
+          #err(e) -> #err(e),
+          (l4, reduced) -> match text_lexer_expect_rparen(l4) {
+            #err(e) -> #err(e),
+            l5 -> (l5, #truncate(reduced)),
+          },
+        },
+      },
+    }
+  } else {
+    match text_lexer_next_atom(l1) {
+      #err(e) -> #err(e),
+      (l2, tok) -> if tok == "repack" { (l2, #repack) } else if tok == "widen" { (l2, #widen) } else {
+        #err(text_lexer_err(l2, "unknown remap move `" ++ tok ++ "`"))
+      },
+    }
+  };
+  match mk_res {
+    #err(e) -> #err(e),
+    (l_mk, move_kind) -> match text_lexer_parse_bool(l_mk) {
+      #err(e) -> #err(e),
+      (l_out, has_val_fn) -> (l_out, #reindex(ZirReindexMeta(move_kind:, has_val_fn:))),
+    },
+  }
+}
+
+/// Parses a `#classes` mode atom (`pair-seq|pair-set|link-map|adj-map`).
+///
+/// ## Params
+/// - [lex]: Lexer positioned right after `"classes"`.
+///
+/// ## Returns
+/// Pair `(next_lexer, ZirRemapOp)` or `#err(CodecError)`.
+local parse_classes_mode_text(lex: TextLexer) -> (TextLexer, ZirRemapOp)
+  | #err(CodecError) = match text_lexer_next_atom(lex) {
+  #err(e) -> #err(e),
+  (l1, tok) -> {
+    m_res: ZirClassesMode | #err(CodecError) = if tok == "pair-seq" { #pairSeq } else if tok == "pair-set" {
+      #pairSet
+    } else if tok == "link-map" { #linkMap } else if tok == "adj-map" { #adjMap } else {
+      #err(text_lexer_err(l1, "unknown classes mode `" ++ tok ++ "`"))
+    };
+    match m_res { #err(e) -> #err(e), mode -> (l1, #classes(mode)) }
+  },
+};
+
+/// Parses `(cert none)` or an iterative nested `(cert ... (subs ...))` tree from [lex].
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+/// - [interner]: String `StringInterner`.
+///
+/// ## Returns
+/// Triple `(next_lexer, OptInjectivityCert, updated_interner)` or `#err(CodecError)`.
+parse_opt_cert_text(lex: TextLexer, interner: StringInterner) -> (
+  TextLexer,
+  OptInjectivityCert,
+  StringInterner,
+)
+  | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+  #err(e) -> #err(e),
+  l1 -> match text_lexer_expect_kw(l1, "cert") {
+    #err(e) -> #err(e),
+    l2 -> match text_lexer_next_atom(l2) {
+      #err(e) -> #err(e),
+      (l3, first) -> if first == "none" {
+        match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, #none, interner) }
+      } else {
+        match parse_cert_header_after_ver(l3, first, interner) {
+          #err(e) -> #err(e),
+          (l4, root_cur, it1) -> parse_cert_tree_loop(l4, root_cur, it1),
+        }
+      },
+    },
+  },
+};
+
+/// Iterative parser loop assembling nested `(subs ...)` children under `max_type_depth()`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned right inside `(subs`.
+/// - [start_cur]: Initial active certificate.
+/// - [interner]: String `StringInterner`.
+///
+/// ## Returns
+/// Triple `(next_lexer, OptInjectivityCert, updated_interner)` or `#err(CodecError)`.
+local parse_cert_tree_loop(lex: TextLexer, start_cur: ZirInjectivityCert, interner: StringInterner) -> (
+  TextLexer,
+  OptInjectivityCert,
+  StringInterner,
+)
+  | #err(CodecError) {
+  res = loop _step {
+    initial l = lex;
+    initial cur = start_cur;
+    initial parents: [ZirInjectivityCert] = [];
+    initial it = interner;
+    initial done_c: OptInjectivityCert = #none;
+    initial err: #none | #some(CodecError) = #none;
+    while match done_c { #none -> true, _ -> false } && match err { #none -> true, _ -> false };
+    (l1, is_r) = text_lexer_peek_rparen(l);
+    if is_r {
+      match text_lexer_expect_rparen(l1) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        l2 -> match text_lexer_expect_rparen(l2) {
+          #err(e) -> {
+            err' = #some(e);
+          },
+          l3 -> {
+            l' = l3;
+            if parents.len == 0 {
+              done_c' = #some(cur);
+            } else {
+              (rest, par) = parents.pop() else #empty -> ([], empty_cert_sentinel());
+              parents' = rest;
+              cur' = par with { sub_witnesses = par.sub_witnesses.push(cur) };
+            };
+          },
+        },
+      };
+    } else if parents.len >= max_type_depth() {
+      err' = #some(#typeTooDeep(text_lexer_pos(l1), max_type_depth()));
+    } else {
+      match parse_nested_cert_hdr(l1, it) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        (l2, child, it2) -> {
+          l' = l2;
+          parents' = parents.push(cur);
+          cur' = child;
+          it' = it2;
+        },
+      };
+    };
+    (l, done_c, it, err)
+  };
+  (l_end, dc, it_end, err_opt) = res;
+  match err_opt { #some(e) -> #err(e), #none -> (l_end, dc, it_end) }
+}
+
+/// Parses `(cert <ver> ... (subs` for a nested sub-witness.
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+/// - [interner]: String `StringInterner`.
+///
+/// ## Returns
+/// Triple `(next_lexer, ZirInjectivityCert, updated_interner)` or `#err(CodecError)`.
+local parse_nested_cert_hdr(lex: TextLexer, interner: StringInterner) -> (
+  TextLexer,
+  ZirInjectivityCert,
+  StringInterner,
+)
+  | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+  #err(e) -> #err(e),
+  l1 -> match text_lexer_expect_kw(l1, "cert") {
+    #err(e) -> #err(e),
+    l2 -> match text_lexer_next_atom(l2) {
+      #err(e) -> #err(e),
+      (l3, ver_tok) -> parse_cert_header_after_ver(l3, ver_tok, interner),
+    },
+  },
+};
+
+/// Parses certificate fields after `(cert <ver_tok>` through `(subs`.
+///
+/// ## Params
+/// - [lex]: Lexer right after `ver_tok`.
+/// - [ver_tok]: Version token string.
+/// - [interner]: String `StringInterner`.
+///
+/// ## Returns
+/// Triple `(next_lexer, ZirInjectivityCert, updated_interner)` or `#err(CodecError)`.
+local parse_cert_header_after_ver(lex: TextLexer, ver_tok: Utf8String, interner: StringInterner) -> (
+  TextLexer,
+  ZirInjectivityCert,
+  StringInterner,
+)
+  | #err(CodecError) = match parse_uint_bounded(ver_tok, 4294967295) {
+  #invalid -> #err(text_lexer_err(lex, "invalid catalog version `" ++ ver_tok ++ "`")),
+  ver -> {
+    match text_lexer_parse_u32(lex) {
+      #err(e) -> #err(e),
+      (l1, entry_u32) -> match zir_catalog_entry_from_number(entry_u32) {
+        #none -> #err(text_lexer_err(l1, "invalid catalog entry `" ++ int_dec_str(entry_u32) ++ "`")),
+        #some(entry) -> match parse_inv_str(l1) {
+          #err(e) -> #err(e),
+          (l2, invertibility) -> match text_lexer_parse_bool(l2) {
+            #err(e) -> #err(e),
+            (l3, requires_collision_atom) -> match text_lexer_next_string(l3) {
+              #err(e) -> #err(e),
+              (l4, hex) -> match digest_from_hex(hex) {
+                #invalidLength(_) -> #err(text_lexer_err(l4, "invalid certificate digest")),
+                #invalidHexByte(_, _) -> #err(text_lexer_err(l4, "invalid certificate digest")),
+                digest -> match parse_detail_text(l4, interner) {
+                  #err(e) -> #err(e),
+                  (l5, detail, it2) -> match text_lexer_expect_lparen(l5) {
+                    #err(e) -> #err(e),
+                    l6 -> match text_lexer_expect_kw(l6, "subs") {
+                      #err(e) -> #err(e),
+                      l7 -> (
+                        l7,
+                        ZirInjectivityCert(
+                          catalog_version: ver,
+                          entry:,
+                          invertibility:,
+                          requires_collision_atom:,
+                          digest:,
+                          detail:,
+                          sub_witnesses: [],
+                        ),
+                        it2,
+                      ),
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+  },
+};

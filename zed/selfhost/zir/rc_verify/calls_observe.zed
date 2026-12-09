@@ -1,0 +1,230 @@
+//! Collection of the `(call, slot)` pairs that verified `Gamma` and `ElseHandle` `Restitute` ops hand back:
+//! `collect_observed_restitutions` and its helpers.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify/calls.rs
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_region};
+
+import zir.rc_verify.base.{VerifyExt};
+
+import zir.rc_verify.calls_else.{ElseCallOwner};
+
+import zir.rc_verify.query.{else_body_result_node, resolve_else_body_value, single_owned_call_slot};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// `(call, slot)` pairs handed back by verified `Restitute` ops (Rust `ObservedRestitutions`).
+///
+/// ## Fields
+/// - [gamma_slots]: Slots restituted inside `Gamma` branches.
+/// - [else_required_slots]: Slots restituted by `ElseHandle` handlers.
+/// - [else_owner_of_call]: Map `call NodeId -> ElseCallOwner` for calls that are an `ElseHandle` body result.
+struct ObservedRestitutions {
+  gamma_slots: Map((NodeId, int), bool),
+  else_required_slots: Map((NodeId, int), bool),
+  else_owner_of_call: Map(int, ElseCallOwner),
+}
+
+/// Returns the entry ops of [rid], or none (the Rust `plan.region(rid).map_or(&[], ...)` idiom).
+///
+/// ## Params
+/// - [plan]: RC plan.
+/// - [rid]: Region.
+///
+/// ## Returns
+/// The region's entry ops.
+local entry_ops_of(plan: ModuleRcPlan, rid: RegionId) -> [RcOp] {
+  empty_o: [RcOp] = [];
+  match rc_plan_region(plan, rid) { #some(rp) -> rp.entry_ops, #none -> empty_o }
+}
+
+/// Maps a branch-local restituted value to the parent value it forwards (Rust `gamma_restitute_parent`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [br_rid]: Branch region.
+/// - [gamma_inputs]: `Gamma` inputs; input `0` is the selector.
+/// - [value]: Restituted value.
+///
+/// ## Returns
+/// The parent value, [value] itself when it is not defined in the branch, or `#none` when it is a branch
+/// value that is not a forwarded parameter.
+local gamma_restitute_parent(m: ZirModule, br_rid: RegionId, gamma_inputs: [ValueId], value: ValueId) -> #none
+  | #some(ValueId) = match m.values[value] {
+  #outOfBounds -> #some(value),
+  def -> if def.region != br_rid { #some(value) } else {
+    match def.origin {
+      #regionParam(_, index) -> match gamma_inputs[index + 1] { #outOfBounds -> #none, pv -> #some(pv) },
+      _ -> #none,
+    }
+  },
+};
+
+/// Adds every `(call, slot)` restituted in a branch of [gamma_nid] (Rust `collect_gamma_observed`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [gamma_nid]: `Gamma` node.
+/// - [branches]: Its branch span.
+/// - [slots]: Observed set so far.
+///
+/// ## Returns
+/// [slots] with this `Gamma`'s pairs added.
+local collect_gamma_observed(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  gamma_nid: NodeId,
+  branches: IdSpan,
+  slots: Map((NodeId, int), bool),
+) -> Map((NodeId, int), bool) {
+  empty_v: [ValueId] = [];
+  gamma_inputs = match zir_node_inputs(m, gamma_nid) { #some(xs) -> xs, #none -> empty_v };
+  brs = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_v };
+  loop b {
+    initial acc = slots;
+    while b < brs.len;
+    br_rid = get_int(brs, b, -1);
+    ops = entry_ops_of(plan, br_rid);
+    acc' = loop k {
+      initial inner = acc;
+      while k < ops.len;
+      inner' = match ops[k] {
+        #outOfBounds -> inner,
+        op -> match op {
+          #restitute(value, source_node, _) -> match gamma_restitute_parent(m, br_rid, gamma_inputs, value) {
+            #none -> inner,
+            #some(v_parent) -> match single_owned_call_slot(m, plan, source_node, v_parent) {
+              #none -> inner,
+              #some(slot) -> inner.set((source_node, slot), true),
+            },
+          },
+          _ -> inner,
+        },
+      };
+      inner
+    };
+    acc
+  }
+}
+
+/// Adds every `(call_nid, slot)` restituted by a handler of [owner] (Rust `collect_else_observed`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [ext]: Verifier tables.
+/// - [owner]: The `ElseHandle`.
+/// - [call_nid]: Its body result call.
+/// - [slots]: Observed set so far.
+///
+/// ## Returns
+/// [slots] with this handler set's pairs added.
+local collect_else_observed(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  ext: VerifyExt,
+  owner: ElseCallOwner,
+  call_nid: NodeId,
+  slots: Map((NodeId, int), bool),
+) -> Map((NodeId, int), bool) {
+  empty_a: [ElseArm] = [];
+  arm_slice = match zir_else_arms(m, owner.arms) { #some(xs) -> xs, #none -> empty_a };
+  // Explicit arm handlers in order, then the default arm.
+  arm_handlers = loop i {
+    initial hs: [RegionId] = [];
+    while i < arm_slice.len;
+    hs' = match arm_slice[i] { #outOfBounds -> hs, a -> hs.push(a.handler) };
+    hs
+  };
+  handlers = match owner.default_arm { #none -> arm_handlers, #some(def_rid) -> arm_handlers.push(def_rid) };
+  loop h {
+    initial acc = slots;
+    while h < handlers.len;
+    h_rid = get_int(handlers, h, -1);
+    ops = entry_ops_of(plan, h_rid);
+    acc' = loop k {
+      initial inner = acc;
+      while k < ops.len;
+      inner' = match ops[k] {
+        #outOfBounds -> inner,
+        op -> match op {
+          #restitute(value, _, _) -> match resolve_else_body_value(
+            m,
+            plan,
+            ext,
+            owner.eh_nid,
+            owner.body,
+            h_rid,
+            value,
+          ) {
+            #err(_) -> inner,
+            #ok(v_body) -> match single_owned_call_slot(m, plan, call_nid, v_body) {
+              #none -> inner,
+              #some(slot) -> inner.set((call_nid, slot), true),
+            },
+          },
+          _ -> inner,
+        },
+      };
+      inner
+    };
+    acc
+  }
+}
+
+/// Scans every `Gamma` and `ElseHandle` for verified restitutions (Rust `collect_observed_restitutions`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The observed sets and the `ElseHandle` owner of each body result call; a later owner of the same call
+/// replaces an earlier one, as with Rust `BTreeMap::insert`.
+collect_observed_restitutions(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  ext: VerifyExt,
+) -> ObservedRestitutions = loop nid {
+  initial obs = ObservedRestitutions(
+    gamma_slots: Map(),
+    else_required_slots: Map(),
+    else_owner_of_call: Map(),
+  );
+  while nid < m.nodes.len;
+  obs' = match m.nodes[nid] {
+    #outOfBounds -> obs,
+    nd -> match nd.kind {
+      #gamma(branches) -> obs with {
+        gamma_slots = collect_gamma_observed(m, plan, nid, branches, obs.gamma_slots),
+      },
+      #elseHandle(body, arms, default_arm) -> match else_body_result_node(m, body) {
+        #none -> obs,
+        #some(call_nid) -> {
+          owner = ElseCallOwner(eh_nid: nid, body:, arms:, default_arm:);
+          obs with {
+            else_owner_of_call = obs.else_owner_of_call.set(call_nid, owner),
+            else_required_slots = collect_else_observed(
+              m,
+              plan,
+              ext,
+              owner,
+              call_nid,
+              obs.else_required_slots,
+            ),
+          }
+        },
+      },
+      _ -> obs,
+    },
+  };
+  obs
+};

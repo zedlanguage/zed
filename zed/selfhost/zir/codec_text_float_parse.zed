@@ -1,0 +1,350 @@
+//! Exact arbitrary-precision IEEE-754 decimal-to-`CanonF64`/`CanonF32` parser and wide-integer bit-length /
+//! hexadecimal magnitude utilities for `zed-zir`.
+//!
+//! Implements Clinger's exact decimal-to-binary round-to-nearest-even algorithm using exact `int` arithmetic
+//! so ZIR text float parsing matches Rust `str::parse::<f64>()` and `str::parse::<f32>()` bit-for-bit across
+//! all normal, subnormal, tie-to-even, `-0.0`, infinity, and NaN tokens.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_lex.rs
+
+import num.float.{CANON_F32_NAN_BITS, CANON_F64_NAN_BITS, CanonF64, canon_f64_from_bits};
+
+import num.float32.{CanonF32, canon_f32_from_bits};
+
+/// Returns the exact binary bit length of `|n|` (`0` when `n == 0`).
+///
+/// Mirrors `zed_num::Int::bit_len` in `O(bit_len / 64)` iterations.
+///
+/// ## Params
+/// - [n]: Arbitrary-precision signed integer.
+int_bit_len(n: int) -> int {
+  mag = if n < 0 then -n else n;
+  if mag == 0 { 0 } else {
+    word_hi = shl(1, 64);
+    chunk = loop {
+      initial .rem = mag;
+      initial .bits = 0;
+      while rem >= word_hi;
+      rem' = shr(rem, 64);
+      bits' = bits + 64;
+    };
+    loop {
+      initial cur = chunk.rem;
+      initial .bits = chunk.bits;
+      while cur > 0;
+      cur' = shr(cur, 1);
+      bits' = bits + 1;
+    }.bits
+  }
+}
+
+/// Formats `|n|` as a lowercase hexadecimal string without leading zeros (`"0"` for `0`).
+///
+/// Mirrors `BigInt::magnitude().to_str_radix(16)` in linear time.
+///
+/// ## Params
+/// - [n]: Arbitrary-precision integer.
+int_to_hex_mag(n: int) -> Utf8String {
+  mag = if n < 0 then -n else n;
+  if mag == 0 { "0" } else {
+    nibs = loop {
+      initial cur = mag;
+      initial .out: [int] = [];
+      while cur > 0;
+      out' = out.push(bitAnd(cur, 15));
+      cur' = shr(cur, 4);
+    }.out;
+    len = nibs.len;
+    loop i {
+      initial .acc = "";
+      while i < len;
+      d = bitAnd(nibs[len - 1 - i] else #outOfBounds -> 0, 15);
+      ch = from_codepoint(if d < 10 then 48 + d else 87 + d);
+      acc' = acc ++ ch;
+    }.acc
+  }
+}
+
+/// Computes `base ^ exp` for non-negative [exp] via binary exponentiation.
+///
+/// ## Params
+/// - [base]: Base integer.
+/// - [exp]: Non-negative exponent.
+pow_int(base: int, exp: int) -> int {
+  loop {
+    initial b = base;
+    initial e = if exp < 0 then 0 else exp;
+    initial .acc = 1;
+    while e > 0;
+    if bitAnd(e, 1) == 1 {
+      acc' = acc * b;
+    };
+    b' = b * b;
+    e' = shr(e, 1);
+  }.acc
+}
+
+/// Converts a token [s] to ASCII-lowercased text for special-float matching.
+///
+/// ## Params
+/// - [s]: Input token string.
+local str_ascii_lower(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  loop i {
+    initial .out = "";
+    while i < n;
+    b = bitAnd(s.byte_at(i) else #outOfBounds -> 0, 255);
+    lb = if b >= 65 && b <= 90 then b + 32 else b;
+    // Non-ASCII bytes map to NUL so they can never complete a special-value word.
+    ch = if lb >= 0 && lb <= 127 then from_codepoint(lb) else from_codepoint(0);
+    out' = out ++ ch;
+  }.out
+}
+
+/// Parsed decimal floating-point components `(-1)^neg * sig * 10^exp10`.
+///
+/// ## Fields
+/// - [neg]: Sign bit (`true` when leading `'-'` was present).
+/// - [sig]: Non-negative significant integer (truncated at 770 digits with sticky bit).
+/// - [sig_digits]: Number of decimal digits in [sig] (`0` when `sig == 0`).
+/// - [exp10]: Adjusted base-10 exponent.
+local struct DecFloatParts { neg: bool, sig: int, sig_digits: int, exp10: int }
+
+/// Parses optional signed decimal exponent `[+-]? digits` starting at byte [pos] in [s].
+///
+/// ## Params
+/// - [s]: Source token string.
+/// - [pos]: Start offset after `'e'`/`'E'`.
+local parse_dec_exp(s: Utf8String, pos: int) -> int | #invalid {
+  n = s.byte_len;
+  if pos >= n { #invalid } else {
+    b0 = s.byte_at(pos) else #outOfBounds -> 0;
+    (neg, start) = if b0 == 45 { (true, pos + 1) } else if b0 == 43 { (false, pos + 1) } else {
+      (false, pos)
+    };
+    if start >= n { #invalid } else {
+      res = loop {
+        initial idx = start;
+        initial .mag = 0;
+        initial .ok = true;
+        while idx < n && ok;
+        b = s.byte_at(idx) else #outOfBounds -> 0;
+        if b < 48 || b > 57 {
+          ok' = false;
+        } else {
+          if mag < 1000000 {
+            mag' = mag * 10 + (b - 48);
+          };
+          idx' = idx + 1;
+        };
+      };
+      if !res.ok { #invalid } else if neg { -res.mag } else { res.mag }
+    }
+  }
+}
+
+/// Parses a decimal float token `[+-]? (digits ('.' digits?)? | '.' digits) ([eE] exp)?`.
+///
+/// ## Params
+/// - [s]: Candidate decimal float token.
+local parse_dec_float_parts(s: Utf8String) -> DecFloatParts | #invalid {
+  n = s.byte_len;
+  if n == 0 { #invalid } else {
+    b0 = s.byte_at(0) else #outOfBounds -> 0;
+    (neg, start) = if b0 == 45 { (true, 1) } else if b0 == 43 { (false, 1) } else { (false, 0) };
+    scan = loop {
+      initial .idx = start;
+      initial .sig = 0;
+      initial .sig_digits = 0;
+      initial .exp10 = 0;
+      initial .seen_dot = false;
+      initial .seen_digit = false;
+      initial .sticky = false;
+      initial .stop_exp = false;
+      initial .ok = true;
+      while idx < n && ok && !stop_exp;
+      b = s.byte_at(idx) else #outOfBounds -> 0;
+      if b >= 48 && b <= 57 {
+        d = b - 48;
+        seen_digit' = true;
+        if sig == 0 && d == 0 {
+          // A leading zero adds no significant digit, but after the point it still scales the value by 1/10.
+          if seen_dot {
+            exp10' = exp10 - 1;
+          };
+          idx' = idx + 1;
+        } else if sig_digits < 770 {
+          sig' = sig * 10 + d;
+          sig_digits' = sig_digits + 1;
+          if seen_dot {
+            exp10' = exp10 - 1;
+          };
+          idx' = idx + 1;
+        } else {
+          if d != 0 {
+            sticky' = true;
+          };
+          if !seen_dot {
+            exp10' = exp10 + 1;
+          };
+          idx' = idx + 1;
+        };
+      } else if b == 46 && !seen_dot {
+        seen_dot' = true;
+        idx' = idx + 1;
+      } else if b == 101 || b == 69 {
+        stop_exp' = true;
+      } else {
+        ok' = false;
+      };
+    };
+    if !scan.ok || !scan.seen_digit { #invalid } else {
+      exp_res = if scan.stop_exp { parse_dec_exp(s, scan.idx + 1) } else { 0 };
+      match exp_res {
+        #invalid -> #invalid,
+        e_part -> {
+          (final_sig, final_digs, final_exp) = if scan.sticky {
+            (scan.sig * 10 + 1, scan.sig_digits + 1, scan.exp10 + e_part - 1)
+          } else { (scan.sig, scan.sig_digits, scan.exp10 + e_part) };
+          DecFloatParts(neg:, sig: final_sig, sig_digits: final_digs, exp10: final_exp)
+        },
+      }
+    }
+  }
+}
+
+/// Rounds exact positive decimal `sig * 10^exp10` to an IEEE-754 `f64` (`is_f64 == true`) or `f32`
+/// (`is_f64 == false`) bit pattern under round-to-nearest-even.
+///
+/// ## Params
+/// - [parts]: Parsed decimal components.
+/// - [is_f64]: `true` for binary64, `false` for binary32.
+local round_dec_to_ieee(parts: DecFloatParts, is_f64: bool) -> int {
+  exp_bias = if is_f64 then 1023 else 127;
+  exp_max = if is_f64 then 2047 else 255;
+  frac_bits = if is_f64 then 52 else 23;
+  sign_mask = if !parts.neg then 0 else if is_f64 then shl(1, 63) else shl(1, 31);
+  inf_bits = sign_mask + shl(exp_max, frac_bits);
+  max_dec_exp = if is_f64 then 310 else 40;
+  min_dec_exp = if is_f64 then -326 else -48;
+  if parts.sig == 0 || parts.sig_digits + parts.exp10 < min_dec_exp { sign_mask } else if parts.sig_digits
+    - 1
+    + parts.exp10
+    > max_dec_exp { inf_bits } else {
+    // Exact rational `num / den = sig * 10^exp10`.
+    (num, den) = if parts.exp10 >= 0 { (parts.sig * pow_int(10, parts.exp10), 1) } else {
+      (parts.sig, pow_int(10, -parts.exp10))
+    };
+    g = int_bit_len(num) - int_bit_len(den);
+    (lhs, rhs) = if g >= 0 { (num, shl(den, g)) } else { (shl(num, -g), den) };
+    e2 = if lhs < rhs then g - 1 else g;
+    min_sub = 1 - exp_bias - frac_bits;
+    is_sub = e2 - frac_bits < min_sub;
+    shift = if is_sub then min_sub else e2 - frac_bits;
+    (n_eff, d_eff) = if shift >= 0 { (num, shl(den, shift)) } else { (shl(num, -shift), den) };
+    q = if d_eff > 0 then n_eff div d_eff else 0;
+    rem = if d_eff > 0 then n_eff mod d_eff else 0;
+    twice_rem = rem * 2;
+    q1 = if twice_rem > d_eff || twice_rem == d_eff && bitAnd(q, 1) == 1 then q + 1 else q;
+    top_bit = shl(1, frac_bits);
+    carry_bit = shl(1, frac_bits + 1);
+    (biased, frac) = if is_sub { if q1 >= top_bit then (1, q1 - top_bit) else (0, q1) } else if q1
+      >= carry_bit { (e2 + 1 + exp_bias, shr(q1, 1) - top_bit) } else { (e2 + exp_bias, q1 - top_bit) };
+    if biased >= exp_max { inf_bits } else { sign_mask + shl(biased, frac_bits) + frac }
+  }
+}
+
+/// Classifies [tok] the way Rust `str::parse::<f64>()` / `str::parse::<f32>()` reads the special values: an
+/// optional sign followed by `inf`, `infinity`, or `nan` in any letter case.
+///
+/// ## Params
+/// - [tok]: Candidate token.
+///
+/// ## Returns
+/// `#posInf`, `#negInf`, `#nan`, or `#finite` when [tok] is not a special value.
+local classify_special(tok: Utf8String) -> #posInf | #negInf | #nan | #finite {
+  b0 = tok.byte_at(0) else #outOfBounds -> 0;
+  (neg, start) = if b0 == 45 { (true, 1) } else if b0 == 43 { (false, 1) } else { (false, 0) };
+  low = str_ascii_lower(tok.slice(start, tok.len));
+  if low == "nan" { #nan } else if low == "inf" || low == "infinity" {
+    if neg { #negInf } else { #posInf }
+  } else { #finite }
+}
+
+/// Parses a ZIR text `f64` literal token into canonical [CanonF64].
+///
+/// Mirrors `TextLexer::parse_f64` in `crates/zed-zir/src/codec_text_lex.rs`: the exact tokens `nanf64`,
+/// `nan`, `inff64`, `inf`, `+inff64`, `+inf`, `-inff64`, `-inf`, then `str::parse::<f64>()`.
+///
+/// ## Params
+/// - [tok]: S-expression atom token.
+///
+/// ## Returns
+/// The canonical value, or `#invalid` when Rust would reject the token.
+parse_f64_token(tok: Utf8String) -> CanonF64 | #invalid {
+  pos_inf = shl(2047, 52);
+  neg_inf = shl(1, 63) + pos_inf;
+  if tok == "nanf64" || tok == "nan" { canon_f64_from_bits(CANON_F64_NAN_BITS) } else if tok == "inff64"
+    || tok == "inf"
+    || tok == "+inff64"
+    || tok == "+inf" { canon_f64_from_bits(pos_inf) } else if tok == "-inff64" || tok == "-inf" {
+    canon_f64_from_bits(neg_inf)
+  } else {
+    match classify_special(tok) {
+      #nan -> canon_f64_from_bits(CANON_F64_NAN_BITS),
+      #posInf -> canon_f64_from_bits(pos_inf),
+      #negInf -> canon_f64_from_bits(neg_inf),
+      #finite -> match parse_dec_float_parts(tok) {
+        #invalid -> #invalid,
+        parts -> canon_f64_from_bits(round_dec_to_ieee(parts, true)),
+      },
+    }
+  }
+}
+
+/// Strips a trailing `"f32"` suffix from [tok] when present.
+///
+/// ## Params
+/// - [tok]: Candidate `f32` token.
+local strip_f32_suffix(tok: Utf8String) -> Utf8String {
+  n = tok.byte_len;
+  if n >= 3 {
+    b0 = tok.byte_at(n - 3) else #outOfBounds -> 0;
+    b1 = tok.byte_at(n - 2) else #outOfBounds -> 0;
+    b2 = tok.byte_at(n - 1) else #outOfBounds -> 0;
+    if b0 == 102 && b1 == 51 && b2 == 50 { tok.slice(0, tok.len - 3) } else { tok }
+  } else { tok }
+}
+
+/// Parses a ZIR text `f32` literal token into canonical [CanonF32].
+///
+/// Mirrors `TextLexer::parse_f32` in `crates/zed-zir/src/codec_text_lex.rs`: the exact tokens `nanf32`,
+/// `nan`, `inff32`, `inf`, `+inff32`, `+inf`, `-inff32`, `-inf`, then `str::parse::<f32>()` on the token with
+/// one trailing `f32` suffix removed.
+///
+/// ## Params
+/// - [tok]: S-expression atom token.
+///
+/// ## Returns
+/// The canonical value, or `#invalid` when Rust would reject the token.
+parse_f32_token(tok: Utf8String) -> CanonF32 | #invalid {
+  pos_inf = shl(255, 23);
+  neg_inf = shl(1, 31) + pos_inf;
+  if tok == "nanf32" || tok == "nan" { canon_f32_from_bits(CANON_F32_NAN_BITS) } else if tok == "inff32"
+    || tok == "inf"
+    || tok == "+inff32"
+    || tok == "+inf" { canon_f32_from_bits(pos_inf) } else if tok == "-inff32" || tok == "-inf" {
+    canon_f32_from_bits(neg_inf)
+  } else {
+    raw = strip_f32_suffix(tok);
+    match classify_special(raw) {
+      #nan -> canon_f32_from_bits(CANON_F32_NAN_BITS),
+      #posInf -> canon_f32_from_bits(pos_inf),
+      #negInf -> canon_f32_from_bits(neg_inf),
+      #finite -> match parse_dec_float_parts(raw) {
+        #invalid -> #invalid,
+        parts -> canon_f32_from_bits(round_dec_to_ieee(parts, false)),
+      },
+    }
+  }
+}

@@ -1,0 +1,332 @@
+//! Per-node Perceus `Dup` / `Drop` insertion for `zir.rc_insert`: use tallies and node op rows.
+//!
+//! Mirrors: crates/zed-zir/src/rc_insert.rs
+//!
+//! Holds `plan_single_node`, `tally_node_uses`, and `is_borrowed_in_region`, plus the planner context types
+//! shared with `zir.rc_insert.region`. The per-node op rows and the tally scratch are threaded through as one
+//! [InsertBuffers] tuple so every row update runs in place.
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs, value_needs_rc};
+
+import zir.rc_insert.scratch.{
+  RegionInsertScratch,
+  scratch_begin_step,
+  scratch_borrow_count,
+  scratch_is_moved,
+  scratch_mark_duped,
+  scratch_mark_moved,
+  scratch_owned_count,
+  scratch_tally,
+};
+
+import zir.rc_liveness.{
+  LastUseSite,
+  ModuleLiveness,
+  collect_child_regions,
+  liveness_last_use,
+  liveness_top_captures,
+};
+
+import zir.rc_model.{RcOp, RcPlanError};
+
+import zir.rc_plan.{OwnershipMode};
+
+import zir.rc_restitute_plan.core.{
+  RestitutionPlan,
+  mode_is_owned,
+  restitution_plan_is_owned_outer,
+  restitution_plan_is_restituted_in,
+};
+
+import zir.rc_restitute_plan.last_use.{is_live_after_in};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Read-only analyses shared by every region step (the shared fields of Rust `RegionPlanCtx`).
+///
+/// ## Fields
+/// - [module]: Validated module being planned.
+/// - [liveness]: Module liveness.
+/// - [borrows]: Borrow plan after restitution planning.
+/// - [rest]: Restitution plan.
+struct RegionPlanCtx {
+  module: ZirModule,
+  liveness: ModuleLiveness,
+  borrows: BorrowPlan,
+  rest: RestitutionPlan,
+}
+
+/// Per-region inputs computed once by `plan_single_region` and read by every node step.
+///
+/// ## Fields
+/// - [rid]: Region being planned.
+/// - [param_modes]: Ownership modes of the region parameters.
+/// - [outer_last]: Local last use of each tracked outer value.
+/// - [moved_child_uses]: `RegionId -> [ValueId]` tracked outer values used inside each child region.
+struct RegionStep {
+  rid: RegionId,
+  param_modes: [OwnershipMode],
+  outer_last: Map(int, LastUseSite),
+  moved_child_uses: Map(int, [ValueId]),
+}
+
+/// Mutable planner buffers (the `&mut` fields of Rust `RegionPlanCtx`): dense `NodeId -> [RcOp]` pre rows,
+/// dense post rows, and the tally scratch.
+type InsertBuffers = ([[RcOp]], [[RcOp]], RegionInsertScratch);
+
+/// One node's pre row, post row, and the tally scratch.
+type NodeRows = ([RcOp], [RcOp], RegionInsertScratch);
+
+/// Result of planning one node or one region's node list.
+type BuffersResult = #ok(InsertBuffers) | #err(RcPlanError);
+
+/// Tests whether [s] is `#unused`.
+site_is_unused(s: LastUseSite) -> bool = match s {
+  #unused -> true,
+  #node(_, _) -> false,
+  #regionExit -> false,
+};
+
+/// Tests membership of [v] in a `ValueId` set stored as `Map(int, bool)`.
+set_has(s: Map(int, bool), v: ValueId) -> bool = s.get(v) else #notFound -> false;
+
+/// Returns the set stored under [key] in [sets], or the empty set.
+set_at(sets: Map(int, Map(int, bool)), key: int) -> Map(int, bool) {
+  empty: Map(int, bool) = Map();
+  sets.get(key) else #notFound -> empty
+}
+
+/// Returns the value list stored under [key] in [lists], or `[]`.
+list_at(lists: Map(int, [ValueId]), key: int) -> [ValueId] {
+  empty: [ValueId] = [];
+  lists.get(key) else #notFound -> empty
+}
+
+/// Appends [n] copies of `#dup(vid)` to [ops].
+push_dups(ops: [RcOp], vid: ValueId, n: int) -> [RcOp] = loop k {
+  initial .out = ops;
+  while k < n;
+  out' = out.push(#dup(vid));
+}.out;
+
+/// Tests whether [vid] is borrowed in [rid]: not owned-outer or restituted there, and either defined outside
+/// [rid] or a `#borrowed` parameter of [rid] (Rust `is_borrowed_in_region`).
+///
+/// ## Params
+/// - [ctx]: Shared analyses.
+/// - [rid]: Region handle.
+/// - [vid]: Value handle.
+/// - [param_modes]: Ownership modes of the parameters of [rid].
+///
+/// ## Returns
+/// `true` iff [vid] is held borrowed in [rid].
+is_borrowed_in_region(ctx: RegionPlanCtx, rid: RegionId, vid: ValueId, param_modes: [OwnershipMode]) -> bool {
+  if restitution_plan_is_owned_outer(ctx.rest, rid, vid)
+    || restitution_plan_is_restituted_in(ctx.rest, rid, vid) { false } else {
+    match ctx.module.values[vid] {
+      #outOfBounds -> false,
+      d -> if d.region != rid then true else match d.origin {
+        #regionParam(_, index) -> match param_modes[index] {
+          #outOfBounds -> false,
+          md -> !mode_is_owned(md),
+        },
+        #nodeOutput(_, _) -> false,
+      },
+    }
+  }
+}
+
+/// Tallies one use of each RC operand in [vals] as `#borrowed`, skipping values moved at this step and values
+/// in [consumed].
+local tally_borrowed_values(
+  ctx: RegionPlanCtx,
+  consumed: Map(int, bool),
+  vals: [ValueId],
+  sc: RegionInsertScratch,
+) -> RegionInsertScratch = loop i {
+  initial .s = sc;
+  while i < vals.len;
+  ov = get_int(vals, i, -1);
+  take = value_needs_rc(ctx.module, ov) && !scratch_is_moved(s, ov) && !set_has(consumed, ov);
+  s' = if take then scratch_tally(s, ov, #borrowed) else s;
+}.s;
+
+/// Tallies the direct inputs of [nid], an explicit `LoadParam` of [rid], and the outer values moved `#owned`
+/// into [nid], after starting a new step.
+local tally_direct_uses(
+  ctx: RegionPlanCtx,
+  rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  consumed: Map(int, bool),
+  sc: RegionInsertScratch,
+) -> RegionInsertScratch {
+  empty_v: [ValueId] = [];
+  inputs = match zir_node_inputs(ctx.module, nid) { #none -> empty_v, #some(xs) -> xs };
+  in_modes = borrow_plan_node_inputs(ctx.borrows, nid);
+  moved = list_at(ctx.rest.moved_outer, nid);
+  with_inputs = loop slot {
+    initial .s = scratch_mark_moved(scratch_begin_step(sc), moved);
+    while slot < inputs.len;
+    inp = get_int(inputs, slot, -1);
+    mode: OwnershipMode = in_modes[slot] else #outOfBounds -> #borrowed;
+    s' = if value_needs_rc(ctx.module, inp) && !set_has(consumed, inp) then scratch_tally(
+      s,
+      inp,
+      mode,
+    ) else s;
+  }.s;
+  with_load = match kind {
+    #loadParam(index) -> match ctx.module.regions[rid] {
+      #outOfBounds -> with_inputs,
+      reg -> {
+        pv = get_int(reg.params, index, -1);
+        if pv >= 0 && value_needs_rc(ctx.module, pv) then scratch_tally(
+          with_inputs,
+          pv,
+          #owned,
+        ) else with_inputs
+      },
+    },
+    _ -> with_inputs,
+  };
+  loop i {
+    initial .s = with_load;
+    while i < moved.len;
+    ov = get_int(moved, i, -1);
+    s' = if value_needs_rc(ctx.module, ov) then scratch_tally(s, ov, #owned) else s;
+  }.s
+}
+
+/// Tallies every use of node [nid] for the current step: direct inputs by their borrow mode, an explicit
+/// `LoadParam` and moved outer values `#owned`, and child-region captures plus tracked child uses `#borrowed`
+/// (Rust `tally_node_uses`).
+///
+/// ## Params
+/// - [ctx]: Shared analyses.
+/// - [step]: Region inputs.
+/// - [nid]: Node handle.
+/// - [sc]: Tally scratch.
+///
+/// ## Returns
+/// Updated scratch.
+///
+/// ## Fails
+/// `#invalidZir` when [nid] is out of bounds or its child regions cannot be collected.
+tally_node_uses(
+  ctx: RegionPlanCtx,
+  step: RegionStep,
+  nid: NodeId,
+  sc: RegionInsertScratch,
+) -> RegionInsertScratch | #err(RcPlanError) = match ctx.module.nodes[nid] {
+  #outOfBounds -> #err(#invalidZir(#nodeOutOfBounds(nid, ctx.module.nodes.len))),
+  node -> match collect_child_regions(ctx.module, node.kind) {
+    #err(e) -> #err(#invalidZir(e)),
+    children -> {
+      consumed = set_at(ctx.rest.gamma_consumed_by_source, nid);
+      direct = tally_direct_uses(ctx, step.rid, nid, node.kind, consumed, sc);
+      loop c {
+        initial .s = direct;
+        while c < children.len;
+        child = get_int(children, c, -1);
+        caps = liveness_top_captures(ctx.liveness, child);
+        with_caps = tally_borrowed_values(ctx, consumed, caps, s);
+        s' = tally_borrowed_values(ctx, consumed, list_at(step.moved_child_uses, child), with_caps);
+      }.s
+    },
+  },
+};
+
+/// Emits `Dup`s into `pre` and `Drop`s into `post` for every value tallied at node position [pos].
+local emit_used_value_ops(
+  ctx: RegionPlanCtx,
+  step: RegionStep,
+  nid: NodeId,
+  pos: int,
+  rows: NodeRows,
+) -> NodeRows {
+  (pre, post, sc) = rows;
+  src_moves = set_at(ctx.rest.gamma_source_moves, nid);
+  used = sc.used_vals;
+  loop k {
+    initial pre_acc = pre;
+    initial post_acc = post;
+    initial s = sc;
+    while k < used.len;
+    vid = get_int(used, k, -1);
+    owned_u = scratch_owned_count(s, vid);
+    borrow_u = scratch_borrow_count(s, vid);
+    is_b = is_borrowed_in_region(ctx, step.rid, vid, step.param_modes);
+    live_after = if set_has(src_moves, vid) then false else !is_b
+      && is_live_after_in(ctx.module, step.rid, ctx.liveness, step.outer_last, vid, pos);
+    // A non-borrowed value whose only uses here are owned and that dies here moves into its last use.
+    last_owned = !is_b && owned_u > 0 && borrow_u == 0 && !live_after;
+    dups = if last_owned then owned_u - 1 else owned_u;
+    drop_after = !is_b && !last_owned && !live_after;
+    (pre_acc', s') = if dups > 0 then (push_dups(pre_acc, vid, dups), scratch_mark_duped(s, vid)) else (
+      pre_acc,
+      s,
+    );
+    post_acc' = if drop_after then post_acc.push(#drop(vid)) else post_acc;
+    (pre_acc, post_acc, s)
+  }
+}
+
+/// Appends `Drop` for every RC output of [nid] that is never used.
+local push_unused_output_drops(ctx: RegionPlanCtx, nid: NodeId, post: [RcOp]) -> [RcOp] {
+  empty_v: [ValueId] = [];
+  outs = match zir_node_outputs(ctx.module, nid) { #none -> empty_v, #some(xs) -> xs };
+  loop i {
+    initial .ops = post;
+    while i < outs.len;
+    out = get_int(outs, i, -1);
+    dead = value_needs_rc(ctx.module, out) && site_is_unused(liveness_last_use(ctx.liveness, out));
+    ops' = if dead then ops.push(#drop(out)) else ops;
+  }.ops
+}
+
+/// Plans the pre and post ops of node [nid] at position [pos] of `step.rid` (Rust `plan_single_node`).
+///
+/// ## Params
+/// - [ctx]: Shared analyses.
+/// - [step]: Region inputs.
+/// - [nid]: Node handle.
+/// - [pos]: Position of [nid] in the region node order.
+/// - [bufs]: Planner buffers.
+///
+/// ## Returns
+/// `#ok` with the updated buffers.
+///
+/// ## Fails
+/// The error of [tally_node_uses].
+plan_single_node(
+  ctx: RegionPlanCtx,
+  step: RegionStep,
+  nid: NodeId,
+  pos: int,
+  bufs: InsertBuffers,
+) -> BuffersResult {
+  (pre_map, post_map, sc) = bufs;
+  match tally_node_uses(ctx, step, nid, sc) {
+    #err(e) -> #err(e),
+    sc1 -> if nid < 0 || nid >= pre_map.len || nid >= post_map.len { #ok((pre_map, post_map, sc1)) } else {
+      empty_ops: [RcOp] = [];
+      pre_row = pre_map[nid] else #outOfBounds -> empty_ops;
+      post_row = post_map[nid] else #outOfBounds -> empty_ops;
+      // Clear both slots first so the rows are uniquely owned and the pushes below run in place.
+      pre_cleared: [[RcOp]] = pre_map.set(nid, empty_ops) else #outOfBounds -> [];
+      post_cleared: [[RcOp]] = post_map.set(nid, empty_ops) else #outOfBounds -> [];
+      (pre_row2, post_row2, sc2) = emit_used_value_ops(ctx, step, nid, pos, (pre_row, post_row, sc1));
+      post_row3 = push_unused_output_drops(ctx, nid, post_row2);
+      pre_out: [[RcOp]] = pre_cleared.set(nid, pre_row2) else #outOfBounds -> [];
+      post_out: [[RcOp]] = post_cleared.set(nid, post_row3) else #outOfBounds -> [];
+      #ok((pre_out, post_out, sc2))
+    },
+  }
+}

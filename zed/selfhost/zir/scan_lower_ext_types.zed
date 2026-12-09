@@ -1,0 +1,160 @@
+//! Carrier and state types for the scan lowering: scalar carrier types, per-atom state and lifted types, and
+//! the extended-carrier rule for semirings.
+//!
+//! Mirrors: crates/zed-zir/src/scan_lower_ext.rs (`scalar_zir_type`, `atomic_state_type`,
+//! `atomic_lifted_type`, `combiner_state_type`, `combiner_lifted_type`, `uses_extended_carrier`,
+//! `semiring_entry_type`)
+//!
+//! Split from [scan_lower_ext](scan_lower_ext.zed) to keep both files under 500 lines.
+
+import zir.facts.{ZirType};
+
+import zir.scan_types.{ScanScalarCarrier, ScanSemiring};
+
+import zir.scan_plan.{AssociativeCombiner, AtomicCombiner};
+
+/// Maps a scalar carrier to its ZIR type (`#array` carries unknown elements).
+///
+/// ## Params
+/// - [carrier]: Scalar carrier.
+///
+/// ## Returns
+/// The ZIR type.
+scalar_zir_type(carrier: ScanScalarCarrier) -> ZirType = match carrier {
+  #int -> #int,
+  #rat -> #rat,
+  #bool -> #bool,
+  #f64 -> #f64,
+  #f32 -> #f32,
+  #str -> #str,
+  #bytes -> #bytes,
+  #array -> #array(#unknown),
+};
+
+/// Returns [n] copies of [ty].
+///
+/// ## Params
+/// - [ty]: Element type.
+/// - [n]: Count.
+///
+/// ## Returns
+/// The repeated type list.
+local repeat_type(ty: ZirType, n: int) -> [ZirType] = loop i {
+  initial acc: [ZirType] = [];
+  while i < n;
+  acc' = acc.push(ty);
+  acc
+};
+
+/// User-visible state type of one atomic combiner.
+///
+/// ## Params
+/// - [atom]: Atomic combiner.
+///
+/// ## Returns
+/// The scalar type, a `dim`-tuple for matrices, or `#int` for state maps.
+atomic_state_type(atom: AtomicCombiner) -> ZirType = match atom {
+  #directMonoid(_, carrier) -> scalar_zir_type(carrier),
+  #affineLinear(_, carrier) -> scalar_zir_type(carrier),
+  #sequentialFallback(carrier) -> scalar_zir_type(carrier),
+  #matrixAffine(_, carrier, dim) -> #tuple(repeat_type(scalar_zir_type(carrier), dim)),
+  #finiteStateMap(_) -> #int,
+};
+
+/// Lifted (combine-domain) type of one atomic combiner.
+///
+/// ## Params
+/// - [atom]: Atomic combiner.
+///
+/// ## Returns
+/// The scalar type, an entry pair for affine maps, or an entry array for matrices and state maps.
+atomic_lifted_type(atom: AtomicCombiner) -> ZirType = match atom {
+  #directMonoid(_, carrier) -> scalar_zir_type(carrier),
+  #sequentialFallback(carrier) -> scalar_zir_type(carrier),
+  #affineLinear(semiring, carrier) -> {
+    s = semiring_entry_type(semiring, carrier);
+    #tuple([s, s])
+  },
+  #matrixAffine(semiring, carrier, _) -> #array(semiring_entry_type(semiring, carrier)),
+  #finiteStateMap(_) -> #array(#int),
+};
+
+/// State type of a whole combiner (a tuple of slot states when tupled).
+///
+/// ## Params
+/// - [comb]: Combiner.
+///
+/// ## Returns
+/// The state type.
+combiner_state_type(comb: AssociativeCombiner) -> ZirType = match comb {
+  #single(atom) -> atomic_state_type(atom),
+  #tupled(slots) -> #tuple(
+    loop i {
+      initial acc: [ZirType] = [];
+      while i < slots.len;
+      acc' = match slots[i] { #outOfBounds -> acc, s -> acc.push(atomic_state_type(s.combiner)) };
+      acc
+    },
+  ),
+};
+
+/// Lifted type of a whole combiner (a tuple of slot lifted types when tupled).
+///
+/// ## Params
+/// - [comb]: Combiner.
+///
+/// ## Returns
+/// The lifted type.
+combiner_lifted_type(comb: AssociativeCombiner) -> ZirType = match comb {
+  #single(atom) -> atomic_lifted_type(atom),
+  #tupled(slots) -> #tuple(
+    loop i {
+      initial acc: [ZirType] = [];
+      while i < slots.len;
+      acc' = match slots[i] { #outOfBounds -> acc, s -> acc.push(atomic_lifted_type(s.combiner)) };
+      acc
+    },
+  ),
+};
+
+/// True when [semiring] over [carrier] needs the `(kind, value)` extended encoding for `±inf`.
+///
+/// ## Params
+/// - [semiring]: Semiring.
+/// - [carrier]: Scalar carrier.
+///
+/// ## Returns
+/// True for max-plus, min-plus, and max-min over `int` or `rat`.
+uses_extended_carrier(semiring: ScanSemiring, carrier: ScanScalarCarrier) -> bool {
+  tropical = match semiring {
+    #maxAdd -> true,
+    #minAdd -> true,
+    #maxMin -> true,
+    #addMul -> false,
+    #orAnd -> false,
+  };
+  exact_num = match carrier {
+    #int -> true,
+    #rat -> true,
+    #bool -> false,
+    #f64 -> false,
+    #f32 -> false,
+    #str -> false,
+    #bytes -> false,
+    #array -> false,
+  };
+  tropical && exact_num
+}
+
+/// Type of one semiring entry: `(int, scalar)` when extended, else the scalar.
+///
+/// ## Params
+/// - [semiring]: Semiring.
+/// - [carrier]: Scalar carrier.
+///
+/// ## Returns
+/// The entry type.
+semiring_entry_type(semiring: ScanSemiring, carrier: ScanScalarCarrier) -> ZirType = if uses_extended_carrier(
+  semiring,
+  carrier,
+) then #tuple([#int, scalar_zir_type(carrier)]) else scalar_zir_type(carrier);

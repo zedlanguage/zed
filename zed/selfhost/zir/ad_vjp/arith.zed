@@ -1,0 +1,287 @@
+//! Reverse-mode scalar arithmetic adjoints (`Neg`, `Add`, `Sub`, `Mul`, `Div`), delegating `Abs` to
+//! [zir.ad_vjp.kink] and `Pow` to [zir.ad_vjp.arith_pow] (`zed/selfhost/zir/ad_vjp/arith.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/arith.rs 1-to-1.
+
+import zir.ad_jvp.shared.{join_scalar_tangent_ty, scalar_carrier_to_zir_type};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.ad_vjp.arith_pow.{emit_pow_vjp};
+
+import zir.ad_vjp.builder.{vb_emit_prim_ty, vb_expect_1, vb_expect_2};
+
+import zir.ad_vjp.cotan.{CotanMap, can_elide_zero_cotan, cotan_map_add_contrib, materialize_cotan};
+
+import zir.ad_vjp.kink.{emit_abs_vjp};
+
+import zir.ad_vjp.op_ctx.{ScalarVjpCtx, VjpCotanRes, emit_mul_term, require_diff_input, take_out_cotan};
+
+import zir.ad_vjp.state.{VjpState, rev_ctx_primal};
+
+import zir.ad_vjp.types.{UnsupportedPrimErr, vjp_config_not_diff_atom};
+
+/// Dispatches reverse-mode cotangent propagation for scalar arithmetic [op].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [ScalarVjpCtx] for this primitive node.
+/// - [op]: scalar arithmetic [PrimOp].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+emit_scalar_arith_vjp(
+  st: VjpState,
+  ctx: ScalarVjpCtx,
+  op: PrimOp,
+  cotans: CotanMap,
+) -> VjpCotanRes = match op {
+  #neg -> emit_neg_vjp(st, ctx, cotans),
+  #abs -> emit_abs_vjp(
+    st,
+    ctx.rcx,
+    ctx.orig_nid,
+    ctx.carrier,
+    ctx.orig_inputs,
+    ctx.orig_out,
+    cotans,
+    ctx.span,
+  ),
+  #add -> emit_add_sub_vjp(st, ctx, false, cotans),
+  #sub -> emit_add_sub_vjp(st, ctx, true, cotans),
+  #mul -> emit_mul_vjp(st, ctx, cotans),
+  #div -> emit_div_vjp(st, ctx, cotans),
+  #pow -> emit_pow_vjp(st, ctx, cotans),
+  other -> #err(#unsupportedPrimOp(UnsupportedPrimErr(node: ctx.orig_nid, op: other))),
+};
+
+/// Emits reverse-mode rule for `Neg(x)`: $\bar{x} \mathrel{+}= -u$.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [ScalarVjpCtx].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+local emit_neg_vjp(st: VjpState, ctx: ScalarVjpCtx, cotans: CotanMap) -> VjpCotanRes {
+  ex = vb_expect_1(st.builder, ctx.orig_inputs, ctx.orig_nid, "Neg expects 1 input");
+  st0 = st with { builder = ex.b };
+  orig_x = ex.val;
+  match require_diff_input(st0, orig_x, ctx.orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> {
+      got = take_out_cotan(cotans, ctx.orig_out, ctx.carrier);
+      u = got[0];
+      u_ty = got[1];
+      is_zero = match u { #zero -> true, _ -> false };
+      if is_zero && can_elide_zero_cotan(st0, ctx.carrier) {
+        st1 = st0 with {
+          stats = st0.stats with { zero_cotangents_elided = st0.stats.zero_cotangents_elided + 1 },
+        };
+        #ok((st1, cotans))
+      } else {
+        mat = materialize_cotan(st0.builder, ctx.rcx.rev_rid, u, u_ty, ctx.span);
+        dx_ty = join_scalar_tangent_ty(ctx.carrier, #some(u_ty), #none, vjp_config_not_diff_atom(st0.config));
+        dx = vb_emit_prim_ty(mat.b, ctx.rcx.rev_rid, #neg, [mat.val], dx_ty, ctx.span);
+        st1 = st0 with { builder = dx.b };
+        #ok(cotan_map_add_contrib(cotans, st1, ctx.rcx.rev_rid, orig_x, #val(dx.val), dx_ty, ctx.span))
+      }
+    },
+  }
+}
+
+/// Emits reverse-mode rule for `Add(a, b)` or `Sub(a, b)`: $\bar{a} \mathrel{+}= u$,
+/// $\bar{b} \mathrel{+}= \pm u$.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [ScalarVjpCtx].
+/// - [is_sub]: `true` for subtraction, `false` for addition.
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+local emit_add_sub_vjp(st: VjpState, ctx: ScalarVjpCtx, is_sub: bool, cotans: CotanMap) -> VjpCotanRes {
+  ex = vb_expect_2(st.builder, ctx.orig_inputs, ctx.orig_nid, "Add/Sub expects 2 inputs");
+  st0 = st with { builder = ex[0] };
+  orig_a = ex[1];
+  orig_b = ex[2];
+  match require_diff_input(st0, orig_a, ctx.orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> match require_diff_input(st0, orig_b, ctx.orig_nid) {
+      #err(e) -> #err(e),
+      #ok(_) -> {
+        got = take_out_cotan(cotans, ctx.orig_out, ctx.carrier);
+        u = got[0];
+        u_ty = got[1];
+        is_zero = match u { #zero -> true, _ -> false };
+        if is_zero && can_elide_zero_cotan(st0, ctx.carrier) {
+          st1 = st0 with {
+            stats = st0.stats with { zero_cotangents_elided = st0.stats.zero_cotangents_elided + 1 },
+          };
+          #ok((st1, cotans))
+        } else {
+          mat = materialize_cotan(st0.builder, ctx.rcx.rev_rid, u, u_ty, ctx.span);
+          uv = mat.val;
+          out_ty = join_scalar_tangent_ty(
+            ctx.carrier,
+            #some(u_ty),
+            #none,
+            vjp_config_not_diff_atom(st0.config),
+          );
+          st1 = st0 with { builder = mat.b };
+          a_res = cotan_map_add_contrib(cotans, st1, ctx.rcx.rev_rid, orig_a, #val(uv), out_ty, ctx.span);
+          db_pair = if is_sub {
+            neg = vb_emit_prim_ty(a_res[0].builder, ctx.rcx.rev_rid, #neg, [uv], out_ty, ctx.span);
+            (a_res[0] with { builder = neg.b }, neg.val)
+          } else { (a_res[0], uv) };
+          #ok(
+            cotan_map_add_contrib(
+              a_res[1],
+              db_pair[0],
+              ctx.rcx.rev_rid,
+              orig_b,
+              #val(db_pair[1]),
+              out_ty,
+              ctx.span,
+            ),
+          )
+        }
+      },
+    },
+  }
+}
+
+/// Emits reverse-mode rule for `Mul(a, b)`: $\bar{a} \mathrel{+}= u \cdot b$,
+/// $\bar{b} \mathrel{+}= u \cdot a$.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [ScalarVjpCtx].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+local emit_mul_vjp(st: VjpState, ctx: ScalarVjpCtx, cotans: CotanMap) -> VjpCotanRes {
+  ex = vb_expect_2(st.builder, ctx.orig_inputs, ctx.orig_nid, "Mul expects 2 inputs");
+  st0 = st with { builder = ex[0] };
+  orig_a = ex[1];
+  orig_b = ex[2];
+  match require_diff_input(st0, orig_a, ctx.orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> match require_diff_input(st0, orig_b, ctx.orig_nid) {
+      #err(e) -> #err(e),
+      #ok(_) -> {
+        got = take_out_cotan(cotans, ctx.orig_out, ctx.carrier);
+        pa = rev_ctx_primal(ctx.rcx, orig_a);
+        pb = rev_ctx_primal(ctx.rcx, orig_b);
+        r1 = emit_mul_term(
+          st0,
+          ctx.rcx.rev_rid,
+          ctx.carrier,
+          orig_a,
+          orig_b,
+          pb,
+          got[0],
+          got[1],
+          cotans,
+          ctx.span,
+        );
+        #ok(
+          emit_mul_term(
+            r1[0],
+            ctx.rcx.rev_rid,
+            ctx.carrier,
+            orig_b,
+            orig_a,
+            pa,
+            got[0],
+            got[1],
+            r1[1],
+            ctx.span,
+          ),
+        )
+      },
+    },
+  }
+}
+
+/// Emits reverse-mode rule for `Div(a, b)`: $\bar{a} \mathrel{+}= u / b$,
+/// $\bar{b} \mathrel{+}= -(u \cdot a) / b^2$.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [ScalarVjpCtx].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+local emit_div_vjp(st: VjpState, ctx: ScalarVjpCtx, cotans: CotanMap) -> VjpCotanRes {
+  ex = vb_expect_2(st.builder, ctx.orig_inputs, ctx.orig_nid, "Div expects 2 inputs");
+  st0 = st with { builder = ex[0] };
+  orig_a = ex[1];
+  orig_b = ex[2];
+  match require_diff_input(st0, orig_a, ctx.orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> match require_diff_input(st0, orig_b, ctx.orig_nid) {
+      #err(e) -> #err(e),
+      #ok(_) -> {
+        got = take_out_cotan(cotans, ctx.orig_out, ctx.carrier);
+        u = got[0];
+        u_ty = got[1];
+        is_zero = match u { #zero -> true, _ -> false };
+        if is_zero && can_elide_zero_cotan(st0, ctx.carrier) {
+          st1 = st0 with {
+            stats = st0.stats with { zero_cotangents_elided = st0.stats.zero_cotangents_elided + 1 },
+          };
+          #ok((st1, cotans))
+        } else {
+          pa = rev_ctx_primal(ctx.rcx, orig_a);
+          pb = rev_ctx_primal(ctx.rcx, orig_b);
+          mat = materialize_cotan(st0.builder, ctx.rcx.rev_rid, u, u_ty, ctx.span);
+          uv = mat.val;
+          out_ty = join_scalar_tangent_ty(
+            ctx.carrier,
+            #some(u_ty),
+            #none,
+            vjp_config_not_diff_atom(st0.config),
+          );
+          da = vb_emit_prim_ty(mat.b, ctx.rcx.rev_rid, #div, [uv, pb], out_ty, ctx.span);
+          r1 = cotan_map_add_contrib(
+            cotans,
+            st0 with { builder = da.b },
+            ctx.rcx.rev_rid,
+            orig_a,
+            #val(da.val),
+            out_ty,
+            ctx.span,
+          );
+          u_pa = vb_emit_prim_ty(r1[0].builder, ctx.rcx.rev_rid, #mul, [uv, pa], out_ty, ctx.span);
+          neg_u_pa = vb_emit_prim_ty(u_pa.b, ctx.rcx.rev_rid, #neg, [u_pa.val], out_ty, ctx.span);
+          b_sq = vb_emit_prim_ty(
+            neg_u_pa.b,
+            ctx.rcx.rev_rid,
+            #mul,
+            [pb, pb],
+            scalar_carrier_to_zir_type(ctx.carrier),
+            ctx.span,
+          );
+          db = vb_emit_prim_ty(b_sq.b, ctx.rcx.rev_rid, #div, [neg_u_pa.val, b_sq.val], out_ty, ctx.span);
+          #ok(
+            cotan_map_add_contrib(
+              r1[1],
+              r1[0] with { builder = db.b },
+              ctx.rcx.rev_rid,
+              orig_b,
+              #val(db.val),
+              out_ty,
+              ctx.span,
+            ),
+          )
+        }
+      },
+    },
+  }
+}

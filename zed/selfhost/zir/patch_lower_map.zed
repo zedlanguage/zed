@@ -1,0 +1,377 @@
+//! Sticky-atom-preserving $O(E)$ RVSDG lowering for `Map` `patch` plans
+//! (`zed/selfhost/zir/patch_lower_map.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_lower_map.rs` 1-to-1: lowers each canonical `#set`, `#insert`,
+//! `#delete`, and `#update` edit into structured `Gamma` regions guarded by `PrimOp::#isAnyAtom` so
+//! pre-existing sticky failure atoms pass through untouched while `#set` unconditionally repairs any slot.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower_map.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.patch.{PatchEditSpec, PatchPlan, PatchUpdateOp};
+
+import zir.theta_lower.{
+  ZirAppender,
+  atom_fact,
+  pure_bool_fact,
+  pure_int_fact,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma_one,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.slot_folds.{emit_update_op};
+
+import zir.patch_lower.types.{LowerAtoms, elem_val_fact};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import zir.arr.{opt_int_or};
+
+/// Per-edit accumulator threading builder state and the current map `ValueId`.
+///
+/// ## Fields
+/// - [app]: updated [ZirAppender].
+/// - [atoms]: updated [LowerAtoms] registry.
+/// - [interner]: updated [StringInterner].
+/// - [cur]: resulting map `ValueId` after lowering the current edit.
+local struct MapStepOut { app: ZirAppender, atoms: LowerAtoms, interner: StringInterner, cur: int }
+
+/// Returns a sentinel [PatchEditSpec] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Default [PatchEditSpec] used as a bounds-check fallback value.
+local map_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Lowers all static `Map` edits in [plan] into [body] starting from map [cur].
+///
+/// Emits $O(E)$ RVSDG nodes in canonical `(key, rank)` order:
+/// - `#set` unconditionally writes the integer literal via `MapSet`, repairing prior failures.
+/// - `#insert`, `#delete`, and `#update` check `MapContains` and guard existing entries through
+///   `guard_map_sticky` so sticky loose failure atoms remain intact.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [body]: enclosing driver body `RegionId`.
+/// - [cur]: initial target map `ValueId`.
+/// - [plan]: validated static `Map` [PatchPlan].
+/// - [coll_fact]: collection map [EdgeFact].
+/// - [atoms]: interned lowering failure atoms.
+/// - [interner]: active string [StringInterner].
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, final_map_val)`.
+lower_map_patch(
+  a: ZirAppender,
+  body: int,
+  cur: int,
+  plan: PatchPlan,
+  coll_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) {
+  val_fact = elem_val_fact(plan, atoms);
+  span = plan.span;
+  // Fold each edit sequentially over the persistent map SSA edge in canonical order.
+  st = loop idx {
+    initial .cur_a = a;
+    initial .cur_atoms = atoms;
+    initial .cur_int = interner;
+    initial .cur_m = cur;
+    while idx < plan.edits.len;
+    edit = plan.edits[idx] else #outOfBounds -> map_edit_sentinel();
+    a1, key_v = appender_emit_int(cur_a, body, edit.key, span);
+    step = match edit.kind {
+      #set -> {
+        // `#set` overwrites unconditionally, clearing any pre-existing sticky failure atom.
+        a2, val_v = appender_emit_int(a1, body, opt_int_or(edit.value, 0), span);
+        a3, next_m = appender_emit_prim(a2, body, #mapSet, [cur_m, key_v, val_v], coll_fact, span);
+        MapStepOut(app: a3, atoms: cur_atoms, interner: cur_int, cur: next_m)
+      },
+      #insert -> {
+        a2, val_v = appender_emit_int(a1, body, opt_int_or(edit.value, 0), span);
+        a3, next_m = emit_map_insert_sticky(
+          a2,
+          body,
+          cur_m,
+          key_v,
+          val_v,
+          coll_fact,
+          val_fact,
+          cur_atoms.exists,
+          span,
+        );
+        MapStepOut(app: a3, atoms: cur_atoms, interner: cur_int, cur: next_m)
+      },
+      #delete -> {
+        a2, next_m = emit_map_delete_sticky(
+          a1,
+          body,
+          cur_m,
+          key_v,
+          coll_fact,
+          val_fact,
+          cur_atoms.missing,
+          span,
+        );
+        MapStepOut(app: a2, atoms: cur_atoms, interner: cur_int, cur: next_m)
+      },
+      #update -> {
+        op = match edit.update_op { #none -> #identity, #some(u) -> u };
+        a2, atoms2, int2, next_m = emit_map_update_sticky(
+          a1,
+          body,
+          cur_m,
+          key_v,
+          op,
+          coll_fact,
+          val_fact,
+          cur_atoms,
+          cur_int,
+          span,
+        );
+        MapStepOut(app: a2, atoms: atoms2, interner: int2, cur: next_m)
+      },
+    };
+    cur_a' = step.app;
+    cur_atoms' = step.atoms;
+    cur_int' = step.interner;
+    cur_m' = step.cur;
+  };
+  (st.cur_a, st.cur_atoms, st.cur_int, st.cur_m)
+}
+
+/// Wraps a `Map` operation on an existing key in an `IsAnyAtom` sticky guard.
+///
+/// Normal non-atom values dispatch to [br_val] (`false` arm), whereas any pre-existing sticky failure atom
+/// passes [map_v] through unchanged (`true` arm).
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing present-key `RegionId`.
+/// - [map_v]: current map `ValueId`.
+/// - [key_v]: lookup key `ValueId`.
+/// - [old_v]: existing value `ValueId` fetched from [map_v].
+/// - [coll_fact]: map collection [EdgeFact].
+/// - [val_fact]: element value [EdgeFact].
+/// - [br_val]: pre-built normal-value `GammaBranch` `RegionId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, guarded_map_val)`.
+local guard_map_sticky(
+  a: ZirAppender,
+  reg: int,
+  map_v: int,
+  key_v: int,
+  old_v: int,
+  coll_fact: EdgeFact,
+  val_fact: EdgeFact,
+  br_val: int,
+  span: Span,
+) -> (ZirAppender, int) {
+  // Check whether the stored slot value is already a sticky failure atom.
+  a1, is_atom = appender_emit_prim(a, reg, #isAnyAtom, [old_v], pure_bool_fact(), span);
+  specs: [ParamSpec] = [param_spec_new(coll_fact), param_spec_new(pure_int_fact()), param_spec_new(val_fact)];
+  // Sticky branch (`true`): return the map untouched, preserving the earlier atom.
+  a2, br_sticky, ps = appender_create_region(a1, #gammaBranch, specs);
+  a3 = appender_set_region_results(a2, br_sticky, [ps[0] else #outOfBounds -> 0]);
+  appender_emit_gamma_one(
+    a3,
+    reg,
+    is_atom,
+    [map_v, key_v, old_v],
+    [br_val, br_sticky],
+    coll_fact,
+    map_v,
+    span,
+  )
+}
+
+/// Emits a sticky `#insert` transition on a persistent `Map`.
+///
+/// Absent keys insert `[key_v -> val_v]`; present normal keys store `#exists`; present sticky failure atoms
+/// remain unchanged via `guard_map_sticky`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [parent]: enclosing `RegionId`.
+/// - [cur]: current map `ValueId`.
+/// - [key_v]: target key `ValueId`.
+/// - [val_v]: inserted value `ValueId`.
+/// - [coll_fact]: map [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [exists_atom]: interned `#exists` `SymId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, next_map_val)`.
+local emit_map_insert_sticky(
+  a: ZirAppender,
+  parent: int,
+  cur: int,
+  key_v: int,
+  val_v: int,
+  coll_fact: EdgeFact,
+  val_fact: EdgeFact,
+  exists_atom: SymId,
+  span: Span,
+) -> (ZirAppender, int) {
+  int_f = pure_int_fact();
+  a1, has = appender_emit_prim(a, parent, #mapContains, [cur, key_v], pure_bool_fact(), span);
+  specs: [ParamSpec] = [param_spec_new(coll_fact), param_spec_new(int_f), param_spec_new(int_f)];
+  // Absent branch (`false`): key is missing, so insert `(key_v, val_v)` cleanly.
+  a2, br_abs, pa = appender_create_region(a1, #gammaBranch, specs);
+  pa0 = pa[0] else #outOfBounds -> 0;
+  pa1 = pa[1] else #outOfBounds -> 0;
+  pa2 = pa[2] else #outOfBounds -> 0;
+  a3, ok = appender_emit_prim(a2, br_abs, #mapSet, [pa0, pa1, pa2], coll_fact, span);
+  a4 = appender_set_region_results(a3, br_abs, [ok]);
+  // Present branch (`true`): inspect existing value and fail with `#exists` unless sticky.
+  a5, br_pres, pp = appender_create_region(a4, #gammaBranch, specs);
+  pp0 = pp[0] else #outOfBounds -> 0;
+  pp1 = pp[1] else #outOfBounds -> 0;
+  a6, old_v = appender_emit_prim(a5, br_pres, #mapGet, [pp0, pp1], val_fact, span);
+  in_specs: [ParamSpec] = [param_spec_new(coll_fact), param_spec_new(int_f), param_spec_new(val_fact)];
+  a7, br_val, pv = appender_create_region(a6, #gammaBranch, in_specs);
+  a8, ex_v = appender_emit_const(a7, br_val, #atom(exists_atom), atom_fact(exists_atom), span);
+  pv0 = pv[0] else #outOfBounds -> 0;
+  pv1 = pv[1] else #outOfBounds -> 0;
+  a9, fail = appender_emit_prim(a8, br_val, #mapSet, [pv0, pv1, ex_v], coll_fact, span);
+  a10 = appender_set_region_results(a9, br_val, [fail]);
+  a11, pres_out = guard_map_sticky(a10, br_pres, pp0, pp1, old_v, coll_fact, val_fact, br_val, span);
+  a12 = appender_set_region_results(a11, br_pres, [pres_out]);
+  appender_emit_gamma_one(a12, parent, has, [cur, key_v, val_v], [br_abs, br_pres], coll_fact, cur, span)
+}
+
+/// Emits a sticky `#delete` transition on a persistent `Map`.
+///
+/// Absent keys store `#missing`; present normal keys remove [key_v] via `MapRemove`; present sticky failure
+/// atoms remain unchanged via `guard_map_sticky`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [parent]: enclosing `RegionId`.
+/// - [cur]: current map `ValueId`.
+/// - [key_v]: target key `ValueId`.
+/// - [coll_fact]: map [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [missing_atom]: interned `#missing` `SymId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, next_map_val)`.
+local emit_map_delete_sticky(
+  a: ZirAppender,
+  parent: int,
+  cur: int,
+  key_v: int,
+  coll_fact: EdgeFact,
+  val_fact: EdgeFact,
+  missing_atom: SymId,
+  span: Span,
+) -> (ZirAppender, int) {
+  int_f = pure_int_fact();
+  a1, has = appender_emit_prim(a, parent, #mapContains, [cur, key_v], pure_bool_fact(), span);
+  specs: [ParamSpec] = [param_spec_new(coll_fact), param_spec_new(int_f)];
+  // Absent branch (`false`): record sticky `#missing` atom at `key_v`.
+  a2, br_abs, pa = appender_create_region(a1, #gammaBranch, specs);
+  a3, miss = appender_emit_const(a2, br_abs, #atom(missing_atom), atom_fact(missing_atom), span);
+  pa0 = pa[0] else #outOfBounds -> 0;
+  pa1 = pa[1] else #outOfBounds -> 0;
+  a4, fail = appender_emit_prim(a3, br_abs, #mapSet, [pa0, pa1, miss], coll_fact, span);
+  a5 = appender_set_region_results(a4, br_abs, [fail]);
+  // Present branch (`true`): remove key only if existing value is not a sticky atom.
+  a6, br_pres, pp = appender_create_region(a5, #gammaBranch, specs);
+  pp0 = pp[0] else #outOfBounds -> 0;
+  pp1 = pp[1] else #outOfBounds -> 0;
+  a7, old_v = appender_emit_prim(a6, br_pres, #mapGet, [pp0, pp1], val_fact, span);
+  in_specs: [ParamSpec] = [param_spec_new(coll_fact), param_spec_new(int_f), param_spec_new(val_fact)];
+  a8, br_val, pv = appender_create_region(a7, #gammaBranch, in_specs);
+  pv0 = pv[0] else #outOfBounds -> 0;
+  pv1 = pv[1] else #outOfBounds -> 0;
+  a9, rem = appender_emit_prim(a8, br_val, #mapRemove, [pv0, pv1], coll_fact, span);
+  a10 = appender_set_region_results(a9, br_val, [rem]);
+  a11, pres_out = guard_map_sticky(a10, br_pres, pp0, pp1, old_v, coll_fact, val_fact, br_val, span);
+  a12 = appender_set_region_results(a11, br_pres, [pres_out]);
+  appender_emit_gamma_one(a12, parent, has, [cur, key_v], [br_abs, br_pres], coll_fact, cur, span)
+}
+
+/// Emits a sticky `#update` transition on a persistent `Map`.
+///
+/// Absent keys store `#missing`; present normal keys apply [op] via [emit_update_op] and write the result via
+/// `MapSet`; present sticky atoms remain unchanged.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [parent]: enclosing `RegionId`.
+/// - [cur]: current map `ValueId`.
+/// - [key_v]: target key `ValueId`.
+/// - [op]: deterministic [PatchUpdateOp] kernel.
+/// - [coll_fact]: map [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [atoms]: lowering atom registry (extended on `#emitFailureAtom`).
+/// - [interner]: active string [StringInterner].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, next_map_val)`.
+local emit_map_update_sticky(
+  a: ZirAppender,
+  parent: int,
+  cur: int,
+  key_v: int,
+  op: PatchUpdateOp,
+  coll_fact: EdgeFact,
+  val_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  span: Span,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) {
+  int_f = pure_int_fact();
+  a1, has = appender_emit_prim(a, parent, #mapContains, [cur, key_v], pure_bool_fact(), span);
+  specs: [ParamSpec] = [param_spec_new(coll_fact), param_spec_new(int_f)];
+  // Absent branch (`false`): record sticky `#missing` atom at `key_v`.
+  a2, br_abs, pa = appender_create_region(a1, #gammaBranch, specs);
+  a3, miss = appender_emit_const(a2, br_abs, #atom(atoms.missing), atom_fact(atoms.missing), span);
+  pa0 = pa[0] else #outOfBounds -> 0;
+  pa1 = pa[1] else #outOfBounds -> 0;
+  a4, fail = appender_emit_prim(a3, br_abs, #mapSet, [pa0, pa1, miss], coll_fact, span);
+  a5 = appender_set_region_results(a4, br_abs, [fail]);
+  // Present branch (`true`): evaluate `op` only when slot holds a non-atom value.
+  a6, br_pres, pp = appender_create_region(a5, #gammaBranch, specs);
+  pp0 = pp[0] else #outOfBounds -> 0;
+  pp1 = pp[1] else #outOfBounds -> 0;
+  a7, old_v = appender_emit_prim(a6, br_pres, #mapGet, [pp0, pp1], val_fact, span);
+  in_specs: [ParamSpec] = [param_spec_new(coll_fact), param_spec_new(int_f), param_spec_new(val_fact)];
+  a8, br_val, pv = appender_create_region(a7, #gammaBranch, in_specs);
+  pv0 = pv[0] else #outOfBounds -> 0;
+  pv1 = pv[1] else #outOfBounds -> 0;
+  pv2 = pv[2] else #outOfBounds -> 0;
+  upd_res = emit_update_op(a8, br_val, pv2, op, val_fact, atoms, interner, span);
+  a9, upd = appender_emit_prim(upd_res.app, br_val, #mapSet, [pv0, pv1, upd_res.val], coll_fact, span);
+  a10 = appender_set_region_results(a9, br_val, [upd]);
+  a11, pres_out = guard_map_sticky(a10, br_pres, pp0, pp1, old_v, coll_fact, val_fact, br_val, span);
+  a12 = appender_set_region_results(a11, br_pres, [pres_out]);
+  a13, out = appender_emit_gamma_one(a12, parent, has, [cur, key_v], [br_abs, br_pres], coll_fact, cur, span);
+  (a13, upd_res.atoms, upd_res.interner, out)
+}

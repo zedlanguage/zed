@@ -1,0 +1,342 @@
+//! Edit-spec binary encoder/decoder and optional-integer wire helpers backing [zir.patch_codec].
+//!
+//! Ports `encode_edit_spec`, `encode_update_op`, `decode_edits`, `decode_update_op`, `push_opt_u64`,
+//! `push_opt_i64`, `decode_opt_u64`, and `decode_opt_i64` from `patch_codec.rs` byte-for-byte.
+//!
+//! Mirrors: crates/zed-zir/src/patch_codec.rs
+
+import zir.theta_codec_ty.{
+  Reader,
+  push_u32,
+  push_u64,
+  reader_read_bool,
+  reader_read_u32,
+  reader_read_u64,
+  reader_read_u8,
+};
+
+import zir.patch.{
+  PatchEditSpec,
+  PatchUpdateOp,
+  patch_edit_kind_from_tag,
+  patch_edit_kind_tag,
+  patch_key_presence_from_tag,
+  patch_key_presence_tag,
+  patch_update_op_tag,
+};
+
+import zir.patch_dynamic.{map_theta_codec_err};
+
+import zir.patch_validate.error.{PatchPlanError};
+
+/// Result of reading an optional 64-bit integer from a [Reader].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_reader, opt_val)`.
+/// - [#err]: [PatchPlanError] codec error.
+type ReadOpt64Res = #ok((Reader, #none | #some(int))) | #err(PatchPlanError);
+
+/// Result of decoding the edit vector from a [Reader].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_reader, edits)`.
+/// - [#err]: [PatchPlanError] codec error.
+type DecodeEditsRes = #ok((Reader, [PatchEditSpec])) | #err(PatchPlanError);
+
+/// Result of decoding one [PatchEditSpec] from a [Reader].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_reader, edit)`.
+/// - [#err]: [PatchPlanError] codec error.
+type DecodeOneEditRes = #ok((Reader, PatchEditSpec)) | #err(PatchPlanError);
+
+/// Result of decoding a [PatchUpdateOp] from a [Reader].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_reader, update_op)`.
+/// - [#err]: [PatchPlanError] codec error.
+type DecodeUpdOpRes = #ok((Reader, PatchUpdateOp)) | #err(PatchPlanError);
+
+/// Result of decoding an optional [PatchUpdateOp] from a [Reader].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_reader, opt_update_op)`.
+/// - [#err]: [PatchPlanError] codec error.
+type DecodeOptUpdOpRes = #ok((Reader, #none | #some(PatchUpdateOp))) | #err(PatchPlanError);
+
+/// Anti-OOM cap on decoded edit count (`MAX_PATCH_EDITS = 1 << 20`).
+///
+/// ## Returns
+/// Maximum permitted edit count.
+local max_patch_edits() -> int = 1048576;
+
+/// Appends a tagged optional unsigned 64-bit integer (`0` or `1 + u64_le`) onto [buf].
+///
+/// ## Params
+/// - [buf]: destination byte array.
+/// - [opt]: optional unsigned 64-bit integer.
+///
+/// ## Returns
+/// Extended byte array.
+push_opt_u64(buf: [int], opt: #none | #some(int)) -> [int] = match opt {
+  #none -> buf.push(0),
+  #some(v) -> push_u64(buf.push(1), v),
+};
+
+/// Appends a tagged optional signed 64-bit integer as its two's-complement `u64` bits onto [buf].
+///
+/// ## Params
+/// - [buf]: destination byte array.
+/// - [opt]: optional signed 64-bit integer.
+///
+/// ## Returns
+/// Extended byte array.
+push_opt_i64(buf: [int], opt: #none | #some(int)) -> [int] = match opt {
+  #none -> buf.push(0),
+  #some(v) -> push_u64(buf.push(1), v),
+};
+
+/// Encodes a [PatchUpdateOp] into [buf] matching `patch_codec::encode_update_op`.
+///
+/// ## Params
+/// - [buf]: destination byte array.
+/// - [op]: update kernel variant.
+///
+/// ## Returns
+/// Extended byte array.
+local encode_update_op(buf: [int], op: PatchUpdateOp) -> [int] {
+  b1 = buf.push(patch_update_op_tag(op));
+  match op {
+    #identity -> b1,
+    #addConst(d) -> push_u64(b1, d),
+    #mulConst(d) -> push_u64(b1, d),
+    #emitFailureAtom(id) -> push_u32(b1, id),
+  }
+}
+
+/// Encodes a single [PatchEditSpec] into [buf] matching `patch_codec::encode_edit_spec`.
+///
+/// ## Params
+/// - [buf]: destination byte array.
+/// - [edit]: canonical edit specification.
+///
+/// ## Returns
+/// Extended byte array.
+encode_edit_spec(buf: [int], edit: PatchEditSpec) -> [int] {
+  b1 = push_u32(buf, edit.slot);
+  b2 = push_u64(b1, edit.key);
+  b3 = b2.push(if edit.is_seq_end then 1 else 0);
+  b4 = push_u64(b3, edit.rank);
+  b5 = b4.push(patch_edit_kind_tag(edit.kind));
+  b6 = push_opt_i64(b5, edit.value);
+  b7 = match edit.update_op { #none -> b6.push(0), #some(op) -> encode_update_op(b6.push(1), op) };
+  b8 = push_opt_i64(b7, edit.insert_origin_key);
+  b8.push(patch_key_presence_tag(edit.presence))
+}
+
+/// Decodes a tagged optional unsigned 64-bit integer from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok((next_reader, opt_u64))` or `#err(PatchPlanError)`.
+decode_opt_u64(r: Reader) -> ReadOpt64Res = match reader_read_u8(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, tag) -> match tag {
+    0 -> #ok((r1, #none)),
+    1 -> match reader_read_u64(r1) {
+      #err(e) -> #err(map_theta_codec_err(e)),
+      (r2, v) -> #ok((r2, #some(v))),
+    },
+    _ -> #err(#codec("invalid option tag")),
+  },
+};
+
+/// Decodes a tagged optional signed 64-bit integer from [r] (`u64` bits reinterpreted as `i64`).
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok((next_reader, opt_i64))` or `#err(PatchPlanError)`.
+local decode_opt_i64(r: Reader) -> ReadOpt64Res = match decode_opt_u64(r) {
+  #err(e) -> #err(e),
+  #ok(res) -> match res[1] {
+    #none -> #ok((res[0], #none)),
+    #some(u) -> #ok((res[0], #some(u64_cast_signed(u)))),
+  },
+};
+
+/// Reinterprets an unsigned 64-bit value as signed two's-complement (`u64::cast_signed`).
+///
+/// ## Params
+/// - [u]: value in `0..=u64::MAX`.
+///
+/// ## Returns
+/// Value in `i64::MIN..=i64::MAX`.
+local u64_cast_signed(u: int) -> int = if u >= shl(1, 63) then u - shl(1, 64) else u;
+
+/// Reads a `u64` and reinterprets it as `i64`, mapping reader failures to [PatchPlanError].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok((next_reader, value))` or `#err(PatchPlanError)`.
+local read_i64_bits(r: Reader) -> #ok((Reader, int)) | #err(PatchPlanError) = match reader_read_u64(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, u) -> #ok((r1, u64_cast_signed(u))),
+};
+
+/// Decodes a [PatchUpdateOp] from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok((next_reader, op))` or `#err(PatchPlanError)`.
+local decode_update_op(r: Reader) -> DecodeUpdOpRes = match reader_read_u8(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, tag) -> match tag {
+    1 -> #ok((r1, #identity)),
+    2 -> match read_i64_bits(r1) { #err(e) -> #err(e), #ok(vr) -> #ok((vr[0], #addConst(vr[1]))) },
+    3 -> match read_i64_bits(r1) { #err(e) -> #err(e), #ok(vr) -> #ok((vr[0], #mulConst(vr[1]))) },
+    4 -> match reader_read_u32(r1) {
+      #err(e) -> #err(map_theta_codec_err(e)),
+      (r2, id) -> #ok((r2, #emitFailureAtom(id))),
+    },
+    _ -> #err(#codec("invalid PatchUpdateOp tag")),
+  },
+};
+
+/// Decodes a tagged optional [PatchUpdateOp] from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok((next_reader, opt_op))` or `#err(PatchPlanError)`.
+local decode_opt_update_op(r: Reader) -> DecodeOptUpdOpRes = match reader_read_u8(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, tag) -> match tag {
+    0 -> #ok((r1, #none)),
+    1 -> match decode_update_op(r1) { #err(e) -> #err(e), #ok(ur) -> #ok((ur[0], #some(ur[1]))) },
+    _ -> #err(#codec("invalid update_op option tag")),
+  },
+};
+
+/// Decodes one [PatchEditSpec] from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok((next_reader, edit))` or `#err(PatchPlanError)`.
+local decode_one_edit(r: Reader) -> DecodeOneEditRes = match reader_read_u32(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, slot) -> match read_i64_bits(r1) {
+    #err(e) -> #err(e),
+    #ok(k_res) -> match reader_read_bool(k_res[0]) {
+      #err(e) -> #err(map_theta_codec_err(e)),
+      (r3, is_seq_end) -> match read_i64_bits(r3) {
+        #err(e) -> #err(e),
+        #ok(rk_res) -> decode_one_edit_tail(rk_res[0], slot, k_res[1], is_seq_end, rk_res[1]),
+      },
+    },
+  },
+};
+
+/// Decodes `kind`, `value`, `update_op`, `insert_origin_key`, and `presence` of one edit.
+///
+/// ## Params
+/// - [r]: reader positioned at edit `kind`.
+/// - [slot]: decoded slot index.
+/// - [key]: decoded key.
+/// - [is_seq_end]: decoded `#end` flag.
+/// - [rank]: decoded edit rank.
+///
+/// ## Returns
+/// `#ok((next_reader, edit))` or `#err(PatchPlanError)`.
+local decode_one_edit_tail(
+  r: Reader,
+  slot: int,
+  key: int,
+  is_seq_end: bool,
+  rank: int,
+) -> DecodeOneEditRes = match reader_read_u8(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, kind_tag) -> match patch_edit_kind_from_tag(kind_tag) {
+    #none -> #err(#codec("invalid edit kind tag")),
+    kind -> match decode_opt_i64(r1) {
+      #err(e) -> #err(e),
+      #ok(vr) -> match decode_opt_update_op(vr[0]) {
+        #err(e) -> #err(e),
+        #ok(ur) -> match decode_opt_i64(ur[0]) {
+          #err(e) -> #err(e),
+          #ok(or_res) -> match reader_read_u8(or_res[0]) {
+            #err(e) -> #err(map_theta_codec_err(e)),
+            (r5, presence_tag) -> match patch_key_presence_from_tag(presence_tag) {
+              #none -> #err(#codec("invalid key presence tag")),
+              presence -> #ok(
+                (
+                  r5,
+                  PatchEditSpec(
+                    slot:,
+                    key:,
+                    is_seq_end:,
+                    rank:,
+                    kind:,
+                    value: vr[1],
+                    update_op: ur[1],
+                    insert_origin_key: or_res[1],
+                    presence:,
+                    debug_name: #none,
+                  ),
+                ),
+              ),
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes the anti-OOM-bounded edit array from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+/// - [total_len]: total payload length used for the anti-OOM pre-check.
+///
+/// ## Returns
+/// `#ok((next_reader, edits))` or `#err(PatchPlanError)`.
+decode_edits(r: Reader, total_len: int) -> DecodeEditsRes = match reader_read_u32(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r0, count) -> {
+    // `MIN_EDIT_WIRE_BYTES`: each encoded PatchEditSpec occupies at least 26 wire bytes.
+    max_by_len = total_len div 26;
+    if count > max_patch_edits() || count > max_by_len {
+      #err(#codec("edit count exceeds payload anti-OOM limit"))
+    } else {
+      st = loop i {
+        initial .cur_r = r0;
+        initial .edits: [PatchEditSpec] = [];
+        initial .failed = false;
+        initial .err: PatchPlanError = #codec("");
+        while i < count && !failed;
+        match decode_one_edit(cur_r) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          #ok(er) -> {
+            cur_r' = er[0];
+            edits' = edits.push(er[1]);
+          },
+        };
+      };
+      if st.failed then #err(st.err) else #ok((st.cur_r, st.edits))
+    }
+  },
+};

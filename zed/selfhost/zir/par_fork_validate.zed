@@ -1,0 +1,327 @@
+//! Fail-closed structural, arity, guard, arm-mask, and schedule-linkage validation for `#parFork` and
+//! `#dagSchedule` nodes (`R7-02b/par-fork-plan`, `design/05-05 §3.5`).
+//!
+//! Mirrors `crates/zed-zir/src/par_fork_validate.rs` in pure `SyntaxMode::DotAssign`. Attached-plan
+//! validators live in `zir.par_fork_validate_plans` so every module stays strictly `<= 500` LOC.
+//!
+//! Mirrors: crates/zed-zir/src/par_fork_validate.rs
+
+import zir.ddg_rank.{VersionRank};
+
+import zir.error.{ZirError};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{Region, ZirModule, zir_dag_schedule_plan, zir_edge_fact, zir_region_pool_slice};
+
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind};
+
+import zir.par_fork_io_dag.{MAX_TRANSITIVE_REDUCE_CHUNKS};
+
+import zir.par_fork_validate_plans.{check_par_fork_and_dag_plans_impl, validate_dag_schedule_plan};
+
+import span.types.{u32_max};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Computes `32 - (x as u32).leading_zeros()` for a 32-bit unsigned bitmask [x].
+///
+/// ## Params
+/// - [x]: Bitmask value (`0..=u32_max()`).
+///
+/// ## Returns
+/// Bit-length in `0..=32` (`0` iff low 32 bits are zero).
+local u32_bit_len(x: int) -> int {
+  // Mask to 32 bits and shift right until zero, counting bit positions.
+  masked = bitAnd(x, u32_max());
+  loop {
+    initial v = masked;
+    initial .bits = 0;
+    while v > 0;
+    v' = shr(v, 1);
+    bits' = bits + 1;
+  }.bits
+}
+
+/// Checks whether a value edge's static type is `#bool` or `#unknown`.
+///
+/// ## Params
+/// - [ty]: Edge fact [ZirType].
+///
+/// ## Returns
+/// `true` iff [ty] is `#bool` or `#unknown`.
+local is_bool_or_unknown(ty: ZirType) -> bool {
+  match ty { #bool -> true, #unknown -> true, _ -> false }
+}
+
+/// Validates that a `#guarded` fork predicate input exists and has type `#bool` or `#unknown`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rid]: Enclosing region ID.
+/// - [nid]: Target node ID.
+/// - [inputs]: Node input values.
+/// - [reason]: Diagnostic message when predicate type is invalid.
+///
+/// ## Returns
+/// `#ok` when guard input is valid, else `#err(ZirError)`.
+local check_guard_input(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  inputs: [ValueId],
+  reason: Utf8String,
+) -> #ok | #err(ZirError) {
+  if inputs.len == 0 { #err(#arityMismatch(rid, nid, 1, 0)) } else {
+    g = inputs[0] else #outOfBounds -> -1;
+    match zir_edge_fact(m, g) {
+      #none -> #err(#valueOutOfBounds(g, m.values.len)),
+      #some(ef) -> if !is_bool_or_unknown(ef.ty) { #err(#invalidEdgeFact(g, reason)) } else { #ok },
+    }
+  }
+}
+
+/// Validates every branch region of a `#parFork` node has `params.len == fwd_len` and `results.len == 1`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [br_ids]: Branch region handles.
+/// - [fwd_len]: Expected forwarded parameter count.
+///
+/// ## Returns
+/// `#ok` when all branch regions match, else `#err(ZirError)`.
+local check_par_fork_branches(m: ZirModule, br_ids: [RegionId], fwd_len: int) -> #ok | #err(ZirError) {
+  def_reg: Region = Region(kind: #parForkBranch, params: [], nodes: [], results: []);
+  res = loop i {
+    initial .ok = true;
+    initial .err_val: ZirError = #emptyGraph;
+    while i < br_ids.len && ok;
+    br_id = br_ids[i] else #outOfBounds -> -1;
+    if br_id < 0 || br_id >= m.regions.len {
+      ok' = false;
+      err_val' = #regionOutOfBounds(br_id, m.regions.len);
+    } else {
+      br = m.regions[br_id] else #outOfBounds -> def_reg;
+      if br.params.len != fwd_len {
+        ok' = false;
+        err_val' = #regionArityMismatch(br_id, "par-fork branch params", fwd_len, br.params.len);
+      } else if br.results.len != 1 {
+        ok' = false;
+        err_val' = #regionArityMismatch(br_id, "par-fork branch results", 1, br.results.len);
+      };
+    };
+  };
+  if res.ok { #ok } else { #err(res.err_val) }
+}
+
+/// Validates [spec_arm_mask] against [join_mode] and [branch_len].
+///
+/// Non-speculative joins require `spec_arm_mask == 0`; `#speculativeSelect` permits only bits
+/// `0..<(branch_len - 1)` within the 32-bit mask.
+///
+/// ## Params
+/// - [rid]: Enclosing region ID.
+/// - [join_mode]: Join semantics.
+/// - [branch_len]: Number of branch regions.
+/// - [spec_arm_mask]: 32-bit speculative arm bitmask.
+///
+/// ## Returns
+/// `#ok` when mask is valid, else `#err(ZirError)`.
+local check_spec_arm_mask(rid: RegionId, join_mode: JoinMode, branch_len: int, spec_arm_mask: int) -> #ok
+  | #err(ZirError) {
+  if join_mode != #speculativeSelect {
+    if spec_arm_mask != 0 {
+      #err(#regionArityMismatch(rid, "non-speculative par-fork mask must be zero", 0, spec_arm_mask))
+    } else { #ok }
+  } else {
+    // Compute allowed bitmask over `arm_count = max(0, branch_len - 1)` arms.
+    arm_count = if branch_len > 0 then branch_len - 1 else 0;
+    allowed_mask = if arm_count >= 32 then u32_max() else shl(1, arm_count) - 1;
+    disallowed = bitXor(u32_max(), allowed_mask);
+    if bitAnd(spec_arm_mask, disallowed) != 0 {
+      #err(
+        #regionArityMismatch(
+          rid,
+          "speculative arm mask bits exceed arm count",
+          arm_count,
+          u32_bit_len(spec_arm_mask),
+        ),
+      )
+    } else { #ok }
+  }
+}
+
+/// Dispatches arity validation for `#parFork` and `#dagSchedule` nodes.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rid]: Enclosing region ID.
+/// - [nid]: Target node ID.
+/// - [kind]: Node kind.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` for valid or non-parallel nodes, else `#err(ZirError)`.
+check_par_fork_or_dag_arity(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) {
+  match kind {
+    #parFork(join_mode, fork_mode, spec_arm_mask, branches) -> check_par_fork_arity(
+      m,
+      rid,
+      nid,
+      join_mode,
+      fork_mode,
+      spec_arm_mask,
+      branches,
+      inputs,
+      outputs,
+    ),
+    #dagSchedule(fork_mode, chunks, schedule_idx) -> check_dag_schedule_arity(
+      m,
+      rid,
+      nid,
+      fork_mode,
+      chunks,
+      schedule_idx,
+      inputs,
+      outputs,
+    ),
+    _ -> #ok,
+  }
+}
+
+/// Validates arities, guard presence, arm mask, and branch regions of a `#parFork` node.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rid]: Enclosing region ID.
+/// - [nid]: Target node ID.
+/// - [join_mode]: Join semantics.
+/// - [fork_mode]: Fork admission mode.
+/// - [spec_arm_mask]: 32-bit speculative arm bitmask.
+/// - [branches]: Branch region pool span.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when all `#parFork` invariants hold, else `#err(ZirError)`.
+check_par_fork_arity(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  branches: IdSpan,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) {
+  match zir_region_pool_slice(m, branches) {
+    #none -> #err(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+    #some(br_ids) -> {
+      min_branches = if join_mode == #speculativeSelect then 3 else 2;
+      expected_outs = if join_mode == #all then br_ids.len else 1;
+      if br_ids.len < min_branches {
+        #err(#regionArityMismatch(rid, "par-fork branches", min_branches, br_ids.len))
+      } else if outputs.len != expected_outs {
+        #err(#outputArityMismatch(rid, nid, expected_outs, outputs.len))
+      } else {
+        has_guard = fork_mode == #guarded;
+        g_ok = if has_guard {
+          check_guard_input(m, rid, nid, inputs, "ParFork Guarded fork predicate must be Bool")
+        } else { #ok };
+        match g_ok {
+          #err(e) -> #err(e),
+          #ok -> match check_spec_arm_mask(rid, join_mode, br_ids.len, spec_arm_mask) {
+            #err(e) -> #err(e),
+            #ok -> {
+              fwd_len = inputs.len - (if has_guard then 1 else 0);
+              check_par_fork_branches(m, br_ids, fwd_len)
+            },
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Validates arities and chunk-plan linkage for one `#dagSchedule` node.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rid]: Enclosing region ID.
+/// - [nid]: Target node ID.
+/// - [fork_mode]: Fork admission mode.
+/// - [chunks]: Chunk region pool span.
+/// - [schedule_idx]: Index into `m.dag_schedules`.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when all `#dagSchedule` invariants hold, else `#err(ZirError)`.
+check_dag_schedule_arity(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  fork_mode: ForkMode,
+  chunks: IdSpan,
+  schedule_idx: int,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) {
+  match zir_region_pool_slice(m, chunks) {
+    #none -> #err(#poolRangeOutOfBounds("region_pool", chunks.start, chunks.len, m.region_pool.len)),
+    #some(ch_ids) -> {
+      if ch_ids.len < 2 || ch_ids.len > MAX_TRANSITIVE_REDUCE_CHUNKS {
+        #err(#regionArityMismatch(rid, "dag-schedule chunks", 2, ch_ids.len))
+      } else {
+        has_guard = fork_mode == #guarded;
+        g_ok = if has_guard {
+          check_guard_input(m, rid, nid, inputs, "DagSchedule Guarded fork predicate must be Bool")
+        } else { #ok };
+        match g_ok {
+          #err(e) -> #err(e),
+          #ok -> match zir_dag_schedule_plan(m, schedule_idx) {
+            #none -> #err(#invalidAttachedPlan("dag_schedule", schedule_idx, "schedule_idx out of bounds")),
+            #some(plan) -> if plan.node != nid
+              || plan.fork_mode != fork_mode
+              || plan.chunks.len != ch_ids.len {
+              #err(
+                #invalidAttachedPlan(
+                  "dag_schedule",
+                  schedule_idx,
+                  "DagSchedule node/mode/chunk count mismatch with plan",
+                ),
+              )
+            } else if plan.output_sources.len != outputs.len {
+              #err(#outputArityMismatch(rid, nid, plan.output_sources.len, outputs.len))
+            } else {
+              outer_len = inputs.len - (if has_guard then 1 else 0);
+              validate_dag_schedule_plan(m, schedule_idx, plan, ch_ids, outer_len)
+            },
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Validates all attached `ParForkPlan` and `DagSchedulePlan` entries in [m], enforcing 1-to-1 completeness
+/// between `#parFork` nodes and `par_fork_plans`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rank_by_val]: Indexed `ValueId -> VersionRank` map.
+///
+/// ## Returns
+/// `#ok` when all attached plans are valid and complete, else `#err(ZirError)`.
+check_par_fork_and_dag_plans(m: ZirModule, rank_by_val: int ->? VersionRank) -> #ok | #err(ZirError) {
+  check_par_fork_and_dag_plans_impl(m, rank_by_val)
+}

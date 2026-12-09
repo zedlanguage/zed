@@ -1,0 +1,272 @@
+//! Interprocedural and intra-region Perceus borrow inference in $O(V + E)$.
+//!
+//! Mirrors: crates/zed-zir/src/rc_borrow.rs
+//!
+//! Mirrors `crates/zed-zir/src/rc_borrow.rs` 1-to-1 in pure `SyntaxMode::DotAssign`. Infers `#borrowed` vs
+//! `#owned` for every top-level function parameter, nested region parameter, and node operand slot via a
+//! single monotone reverse-dependency propagation over a flat CSR graph.
+
+import zir.error.{ZirError};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.prim_meta.{prim_consumes_slot};
+
+import zir.rc_borrow_ctx.{borrow_solve_must_own};
+
+import zir.rc_borrow_init.{borrow_value_needs_rc};
+
+import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_plan.{OwnershipMode};
+
+import ds.bitset.{BitSet, bitset_contains};
+
+import span.types.{span_synthetic};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+/// Inferred Perceus ownership modes for every function, region, and node slot.
+///
+/// ## Fields
+/// - [func_param_modes]: Inferred parameter ownership modes per `FuncId`.
+/// - [region_param_modes]: Inferred parameter ownership modes per `RegionId`.
+/// - [node_input_modes]: Inferred operand ownership modes per `NodeId`.
+struct BorrowPlan {
+  func_param_modes: [[OwnershipMode]],
+  region_param_modes: [[OwnershipMode]],
+  node_input_modes: [[OwnershipMode]],
+}
+
+/// Returns inferred parameter ownership modes for top-level function [func].
+///
+/// ## Params
+/// - [bp]: Computed [BorrowPlan].
+/// - [func]: Target function identifier.
+///
+/// ## Returns
+/// Ownership mode slice (empty if out of bounds).
+borrow_plan_func_params(bp: BorrowPlan, func: FuncId) -> [OwnershipMode] {
+  empty: [OwnershipMode] = [];
+  if func < 0 || func >= bp.func_param_modes.len { empty } else {
+    bp.func_param_modes[func] else #outOfBounds -> empty
+  }
+}
+
+/// Returns inferred parameter ownership modes for [region].
+///
+/// ## Params
+/// - [bp]: Computed [BorrowPlan].
+/// - [region]: Target region identifier.
+///
+/// ## Returns
+/// Ownership mode slice (empty if out of bounds).
+borrow_plan_region_params(bp: BorrowPlan, region: RegionId) -> [OwnershipMode] {
+  empty: [OwnershipMode] = [];
+  if region < 0 || region >= bp.region_param_modes.len { empty } else {
+    bp.region_param_modes[region] else #outOfBounds -> empty
+  }
+}
+
+/// Returns inferred operand ownership modes for [node].
+///
+/// ## Params
+/// - [bp]: Computed [BorrowPlan].
+/// - [node]: Target node identifier.
+///
+/// ## Returns
+/// Ownership mode slice aligned 1-to-1 with `node_inputs` (empty if out of bounds).
+borrow_plan_node_inputs(bp: BorrowPlan, node: NodeId) -> [OwnershipMode] {
+  empty: [OwnershipMode] = [];
+  if node < 0 || node >= bp.node_input_modes.len { empty } else {
+    bp.node_input_modes[node] else #outOfBounds -> empty
+  }
+}
+
+/// Returns `true` when [value] carries a heap or mixed representation requiring RC.
+///
+/// Mirrors `crates/zed-zir/src/rc_borrow.rs::value_needs_rc`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [value]: Target value ID.
+///
+/// ## Returns
+/// `true` iff [value] has an `EdgeFact` whose representation needs RC.
+value_needs_rc(m: ZirModule, value: ValueId) -> bool {
+  borrow_value_needs_rc(m, value)
+}
+
+/// Converts a boolean `owned` flag into an [OwnershipMode].
+///
+/// ## Params
+/// - [owned]: `true` for `#owned`, `false` for `#borrowed`.
+///
+/// ## Returns
+/// Corresponding [OwnershipMode].
+local mode_of(owned: bool) -> OwnershipMode {
+  if owned then #owned else #borrowed
+}
+
+/// Looks up the inferred parameter mode at `(rid, slot)` in [region_param_modes].
+///
+/// ## Params
+/// - [region_param_modes]: Dense per-region parameter ownership modes.
+/// - [rid]: Target region ID.
+/// - [slot]: Zero-based parameter index.
+///
+/// ## Returns
+/// `#some(mode)` when in bounds, else `#none`.
+local lookup_reg_mode(region_param_modes: [[OwnershipMode]], rid: RegionId, slot: int) -> #none
+  | #some(OwnershipMode) {
+  empty: [OwnershipMode] = [];
+  if rid < 0 || rid >= region_param_modes.len || slot < 0 { #none } else {
+    ms = region_param_modes[rid] else #outOfBounds -> empty;
+    if slot >= ms.len { #none } else {
+      def_m: OwnershipMode = #borrowed;
+      #some(ms[slot] else #outOfBounds -> def_m)
+    }
+  }
+}
+
+/// Computes inferred ownership modes for each operand slot of one RVSDG node.
+///
+/// Mirrors `crates/zed-zir/src/rc_borrow.rs::compute_node_input_modes`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [kind]: Node opcode.
+/// - [inputs]: Input value IDs of the node.
+/// - [region_param_modes]: Precomputed per-region parameter modes.
+///
+/// ## Returns
+/// Ownership modes aligned 1-to-1 with [inputs].
+local compute_node_input_modes(
+  m: ZirModule,
+  kind: NodeKind,
+  inputs: [ValueId],
+  region_param_modes: [[OwnershipMode]],
+) -> [OwnershipMode] {
+  def_f: FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  empty_r: [RegionId] = [];
+  loop slot {
+    initial .out: [OwnershipMode] = [];
+    while slot < inputs.len;
+    inp = inputs[slot] else #outOfBounds -> -1;
+    mode: OwnershipMode = if !value_needs_rc(m, inp) { #borrowed } else {
+      match kind {
+        #prim(op) -> mode_of(prim_consumes_slot(op, slot)),
+        #lambda(_, _, _) -> #owned,
+        #apply(#direct(fid)) -> if fid >= 0 && fid < m.funcs.len {
+          f = m.funcs[fid] else #outOfBounds -> def_f;
+          match lookup_reg_mode(region_param_modes, f.body, slot) { #some(om) -> om, #none -> #owned }
+        } else { #owned },
+        #apply(#indirect) -> mode_of(slot > 0),
+        #portCall(_, #push) -> mode_of(slot > 0),
+        #portCall(_, #sync) -> mode_of(slot > 0),
+        #gamma(branches) -> if slot == 0 { #borrowed } else {
+          brs = match zir_region_pool_slice(m, branches) { #none -> empty_r, #some(bs) -> bs };
+          any_owned = loop bi {
+            initial .hit = false;
+            while bi < brs.len && !hit;
+            br = brs[bi] else #outOfBounds -> -1;
+            if match lookup_reg_mode(region_param_modes, br, slot - 1) { #some(#owned) -> true, _ -> false } {
+              hit' = true;
+            };
+          }.hit;
+          mode_of(any_owned)
+        },
+        #theta(body) -> match lookup_reg_mode(region_param_modes, body, slot) {
+          #some(om) -> om,
+          #none -> #owned,
+        },
+        _ -> #borrowed,
+      }
+    };
+    out' = out.push(mode);
+  }.out
+}
+
+/// Materializes dense function, region, and node ownership tables from [must_own].
+///
+/// Mirrors `crates/zed-zir/src/rc_borrow.rs::materialize_borrow_plan`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [must_own]: Converged `#owned` bitset.
+///
+/// ## Returns
+/// Complete [BorrowPlan].
+local materialize_borrow_plan(m: ZirModule, must_own: BitSet) -> BorrowPlan {
+  def_reg: Region = def_empty_region();
+  def_f: FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  def_nd: Node = def_empty_node();
+  empty_m: [OwnershipMode] = [];
+  empty_v: [ValueId] = [];
+  // Materialize per-region parameter ownership vectors.
+  region_param_modes = loop rid {
+    initial .out: [[OwnershipMode]] = [];
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    modes = loop pi {
+      initial .ms: [OwnershipMode] = [];
+      while pi < reg.params.len;
+      p = reg.params[pi] else #outOfBounds -> -1;
+      ms' = ms.push(mode_of(bitset_contains(must_own, p)));
+    }.ms;
+    out' = out.push(modes);
+  }.out;
+  // Mirror each top-level function's body parameter modes.
+  func_param_modes = loop fid {
+    initial .out: [[OwnershipMode]] = [];
+    while fid < m.funcs.len;
+    f = m.funcs[fid] else #outOfBounds -> def_f;
+    ms = if f.body >= 0 && f.body < region_param_modes.len {
+      region_param_modes[f.body] else #outOfBounds -> empty_m
+    } else { empty_m };
+    out' = out.push(ms);
+  }.out;
+  // Materialize per-node operand ownership vectors aligned with `node_inputs`.
+  node_input_modes = loop nid {
+    initial .out: [[OwnershipMode]] = [];
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(vs) -> vs };
+    out' = out.push(compute_node_input_modes(m, nd.kind, ins, region_param_modes));
+  }.out;
+  BorrowPlan(func_param_modes:, region_param_modes:, node_input_modes:)
+}
+
+/// Infers Perceus [OwnershipMode] assignments reusing a precomputed [ModuleLiveness].
+///
+/// Mirrors `crates/zed-zir/src/rc_borrow.rs::infer_borrows_with_liveness`.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+/// - [lv]: Precomputed [ModuleLiveness].
+///
+/// ## Returns
+/// Complete [BorrowPlan] or `#err(ZirError)`.
+infer_borrows_with_liveness(m: ZirModule, lv: ModuleLiveness) -> BorrowPlan | #err(ZirError) {
+  match borrow_solve_must_own(m, lv) { #err(e) -> #err(e), must_own -> materialize_borrow_plan(m, must_own) }
+}
+
+/// Infers Perceus [OwnershipMode] assignments across all functions, regions, and nodes in [m] in $O(V + E)$
+/// time.
+///
+/// Mirrors `crates/zed-zir/src/rc_borrow.rs::infer_borrows`.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+///
+/// ## Returns
+/// Complete [BorrowPlan] or `#err(ZirError)`.
+infer_borrows(m: ZirModule) -> BorrowPlan | #err(ZirError) {
+  match analyze_liveness(m) { #err(e) -> #err(e), lv -> infer_borrows_with_liveness(m, lv) }
+}

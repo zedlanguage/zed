@@ -1,0 +1,401 @@
+//! Per-region fixed-state and polymorphic single-consumption linearity checks, mirroring
+//! `crates/zed-zir/src/validate_ports/linearity.rs`.
+//!
+//! [summarize_region] walks one region's nodes in order, consuming each linear port-state token at most once,
+//! and returns the region's [RegionStateSummary](tokens.zed) for its parent. Fixed-state duplicates fail at
+//! once; polymorphic duplicates are recorded per slot and reported only when a caller fixes the slot to a
+//! state type. The structured control-flow cases live in `linearity_ctrl.zed`, and the parallel cases in
+//! `par_fork.zed` and `par_fork_dag.zed`.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/linearity.rs.
+
+import zir.validate_ports.linearity_ctrl.{check_else_lin, check_lambda_lin, check_theta_lin};
+
+import zir.validate_ports.lin_state.{LinState, lin_absorb_exclusive};
+
+import zir.validate_ports.par_fork.{absorb_branches, check_par_fork_lin};
+
+import zir.validate_ports.par_fork_dag.{check_dag_schedule_lin};
+
+import zir.validate_ports.state_graph.{CallableIndex, callable_index_resolve_apply_callable};
+
+import zir.validate_ports.state_graph_ext.{canon_val, node_get, region_get};
+
+import zir.validate_ports.tokens.{
+  LinearToken,
+  RegionStateSummary,
+  build_token_summary,
+  token_set_contains,
+  token_set_empty,
+  token_set_insert,
+  union_sets,
+};
+
+import zir.validate_ports.types.{
+  CallableSummary,
+  MSG_FORK,
+  MSG_GAMMA_PRED,
+  MSG_PRIM_PACK,
+  MSG_RET_DUP,
+  MSG_RET_USED,
+  MSG_ROOT_DUP,
+  MSG_ROOT_MULTI,
+  PolyViolTable,
+  empty_callable_summary,
+};
+
+import zir.validate_ports.types_lin.{
+  LinCtx,
+  lin_ctx_consume,
+  lin_ctx_consume_poly,
+  lin_ctx_err,
+  lin_ctx_record_poly_viol,
+  region_accum_empty,
+};
+
+import intern.interner.{SymId, sym_id};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_region_pool_slice};
+
+import zir.hash.util.{default_region};
+
+import zir.ir_ops.{ApplyTarget, IdSpan};
+
+/// Checks token linearity inside region [rid] and summarizes which outer tokens and parameters it consumes
+/// and returns, mirroring `summarize_region`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Callable index for resolving `#apply` targets.
+/// - [callable_sums]: Per-callable summaries (root-minted ports are read).
+/// - [rid]: Region to summarize.
+/// - [state]: Per-value fixed-state flags.
+/// - [val_poly]: Per-value polymorphic slot, `-1` for none.
+/// - [sums]: Child region summaries; each child's slot is taken (reset) when read.
+/// - [poly_viols]: Polymorphic violation table.
+///
+/// ## Returns
+/// `#ok((summary, sums, poly_viols))` with the updated child summaries and violation table.
+///
+/// ## Fails
+/// `#portStateViolation` for the first fixed-state linearity error.
+summarize_region(
+  m: ZirModule,
+  idx: CallableIndex,
+  callable_sums: Map(int, CallableSummary),
+  rid: RegionId,
+  state: [bool],
+  val_poly: [int],
+  sums: Map(int, RegionStateSummary),
+  poly_viols: PolyViolTable,
+) -> #ok((RegionStateSummary, Map(int, RegionStateSummary), PolyViolTable)) | #err(ZirError) {
+  region = match region_get(m, rid) { #some(r) -> r, #none -> default_region() };
+  first_nid = get_int(region.nodes, 0, 0);
+  c0 = LinCtx(m:, idx:, summaries: callable_sums, state:, val_poly:, rid:, nid: first_nid);
+  (st_nodes, node_err) = loop ni {
+    initial cur = LinState(acc: region_accum_empty(), sums:, pv: poly_viols);
+    initial err: #none | #some(ZirError) = #none;
+    while ni < region.nodes.len && match err { #none -> true, _ -> false };
+    // Errors inside a node are attributed to that node.
+    match check_node_linearity(c0 with { nid = get_int(region.nodes, ni, -1) }, cur) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok(nxt) -> {
+        cur' = nxt;
+      },
+    };
+    (cur, err)
+  };
+  match node_err {
+    #some(e) -> #err(e),
+    // Region results are attributed to the first node, as in Rust.
+    #none -> match check_exit_values(c0, st_nodes, region.results) {
+      #err(e) -> #err(e),
+      #ok(st) -> {
+        fixed = build_token_summary(m, rid, region.params, st.acc.consumed_fixed, st.acc.returned_fixed);
+        poly = build_token_summary(m, rid, region.params, st.acc.consumed_poly, st.acc.returned_poly);
+        #ok((RegionStateSummary(fixed:, poly:), st.sums, st.pv))
+      },
+    },
+  }
+}
+
+/// Checks the values a region returns (or a `#returnNode` passes out): none may already be consumed, and none
+/// may be returned twice, mirroring `check_exit_values`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [vals]: Returned values.
+///
+/// ## Returns
+/// `#ok(next_state)` with the returned tokens added to the accumulators.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_RET_USED` or `MSG_RET_DUP`.
+local check_exit_values(c: LinCtx, st: LinState, vals: [ValueId]) -> #ok(LinState) | #err(ZirError) {
+  (seen_f, seen_p, pv_end, first_err) = loop i {
+    initial seen_fixed = token_set_empty();
+    initial seen_poly = token_set_empty();
+    initial pv = st.pv;
+    initial err: #none | #some(ZirError) = #none;
+    while i < vals.len && match err { #none -> true, _ -> false };
+    raw_v = get_int(vals, i, -1);
+    tok: LinearToken = #val(canon_val(c.m, raw_v));
+    if token_set_contains(st.acc.consumed_fixed, tok) {
+      err' = #some(lin_ctx_err(c, raw_v, MSG_RET_USED));
+    } else if get_bool(c.state, raw_v, false) {
+      match lin_ctx_consume(c, seen_fixed, tok, raw_v, MSG_RET_DUP) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok(nxt) -> {
+          seen_fixed' = nxt;
+        },
+      };
+    } else if get_int(c.val_poly, raw_v, -1) >= 0 {
+      // Polymorphic reuse is recorded; it becomes an error only if the slot is fixed to a state type.
+      pv1 = if token_set_contains(st.acc.consumed_poly, tok) then lin_ctx_record_poly_viol(
+        c,
+        pv,
+        raw_v,
+        MSG_RET_USED,
+      ) else pv;
+      (nxt, inserted) = token_set_insert(seen_poly, tok);
+      seen_poly' = nxt;
+      pv' = if inserted then pv1 else lin_ctx_record_poly_viol(c, pv1, raw_v, MSG_RET_DUP);
+    };
+    (seen_fixed, seen_poly, pv, err)
+  };
+  match first_err {
+    #some(e) -> #err(e),
+    #none -> {
+      acc = st.acc with {
+        returned_fixed = union_sets(st.acc.returned_fixed, seen_f),
+        returned_poly = union_sets(st.acc.returned_poly, seen_p),
+      };
+      #ok(st with { acc = acc, pv = pv_end })
+    },
+  }
+}
+
+/// Dispatches the linearity check for node `c.nid` by kind, mirroring `check_node_linearity`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed) with `nid` set to the node.
+/// - [st]: Current [LinState](lin_state.zed).
+///
+/// ## Returns
+/// `#ok(next_state)`; unchanged for constants, parameter loads, and missing nodes.
+///
+/// ## Fails
+/// `#portStateViolation` from the kind-specific check.
+local check_node_linearity(c: LinCtx, st: LinState) -> #ok(LinState) | #err(ZirError) {
+  ins: [ValueId] = match zir_node_inputs(c.m, c.nid) { #some(v) -> v, #none -> [] };
+  match node_get(c.m, c.nid) {
+    #none -> #ok(st),
+    #some(nd) -> match nd.kind {
+      #portCall(port, _) -> check_port_call_lin(c, st, port, ins),
+      #apply(target) -> check_apply_lin(c, st, target, ins),
+      #gamma(branches) -> check_gamma_lin(c, st, branches, ins),
+      #parBool(_, _, branches) -> check_par_bool_lin(c, st, branches, ins),
+      #parFork(join_mode, _, _, branches) -> check_par_fork_lin(c, st, nd.kind, join_mode, branches, ins),
+      #dagSchedule(_, _, schedule_idx) -> check_dag_schedule_lin(c, st, nd.kind, schedule_idx, ins),
+      #elseHandle(body, arms, default_arm) -> check_else_lin(c, st, body, arms, default_arm, ins),
+      #theta(body) -> check_theta_lin(c, st, body, ins),
+      #lambda(body, param_count, _) -> check_lambda_lin(c, st, body, param_count, ins),
+      #prim(_) -> check_no_prim_state(c, st, ins),
+      #returnNode -> check_exit_values(c, st, ins),
+      #constVal(_) -> #ok(st),
+      #loadParam(_) -> #ok(st),
+    },
+  }
+}
+
+/// Consumes the tokens of every `#parBool` branch in turn with `MSG_FORK`, mirroring `check_par_bool_lin`.
+/// Every boolean branch runs, so no branch is an alternative to another.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [branches]: The node's branch span.
+/// - [ins]: Node input values, forwarded to each branch.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_FORK` or `MSG_ALIAS_CHILD`.
+local check_par_bool_lin(c: LinCtx, st: LinState, branches: IdSpan, ins: [ValueId]) -> #ok(LinState)
+  | #err(ZirError) {
+  brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(b) -> b, #none -> [] };
+  absorb_branches(c, st, brs, ins, false)
+}
+
+/// Consumes the state token threaded through a `#portCall`, or mints the root port token when input 0 is the
+/// root unit, then checks the payload inputs. This is the `PortCall` arm of `check_node_linearity`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [port]: Port symbol.
+/// - [ins]: Node input values; input 0 is the state token.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_FORK`, `MSG_ROOT_DUP`, or `MSG_PRIM_PACK`.
+local check_port_call_lin(c: LinCtx, st: LinState, port: SymId, ins: [ValueId]) -> #ok(LinState)
+  | #err(ZirError) {
+  in0 = get_int(ins, 0, -1);
+  is_state = get_bool(c.state, in0, false);
+  tok: LinearToken = if is_state { #val(canon_val(c.m, in0)) } else { #rootPort(port) };
+  msg = if is_state then MSG_FORK else MSG_ROOT_DUP;
+  match lin_ctx_consume(c, st.acc.consumed_fixed, tok, in0, msg) {
+    #err(e) -> #err(e),
+    #ok(nxt) -> {
+      rest = if ins.len > 0 then ins.slice(1, ins.len) else ins;
+      check_no_prim_state(c, st with { acc = st.acc with { consumed_fixed = nxt } }, rest)
+    },
+  }
+}
+
+/// Consumes the state arguments of an `#apply` and the root ports the callee mints, mirroring
+/// `check_apply_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [target]: Direct callee or indirect call.
+/// - [ins]: Node input values; input 0 is the callee for indirect calls.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_FORK`, `MSG_ROOT_MULTI`, or `MSG_ROOT_DUP`.
+local check_apply_lin(c: LinCtx, st: LinState, target: ApplyTarget, ins: [ValueId]) -> #ok(LinState)
+  | #err(ZirError) {
+  args = match target { #indirect -> if ins.len > 0 then ins.slice(1, ins.len) else ins, #direct(_) -> ins };
+  match consume_apply_args(c, st, args) {
+    #err(e) -> #err(e),
+    #ok(st1) -> match callable_index_resolve_apply_callable(c.idx, c.m, target, ins) {
+      #none -> #ok(st1),
+      #some(cid) -> {
+        err_v = get_int(ins, 0, -1);
+        summ = match c.summaries.get(cid) { #notFound -> empty_callable_summary(), s -> s };
+        minted = summ.root_minted_ports;
+        // A callee may mint at most one root port; the parent must not mint it again.
+        if minted.len > 1 { #err(lin_ctx_err(c, err_v, MSG_ROOT_MULTI)) } else if minted.len == 1 {
+          match lin_ctx_consume(
+            c,
+            st1.acc.consumed_fixed,
+            #rootPort(minted[0] else #outOfBounds -> sym_id(-1)),
+            err_v,
+            MSG_ROOT_DUP,
+          ) {
+            #err(e) -> #err(e),
+            #ok(nxt) -> #ok(st1 with { acc = st1.acc with { consumed_fixed = nxt } }),
+          }
+        } else { #ok(st1) }
+      },
+    },
+  }
+}
+
+/// Consumes each fixed-state argument with `MSG_FORK` and each polymorphic argument into the polymorphic
+/// accumulator. This is the argument loop of `check_apply_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [args]: Call arguments.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_FORK` for a fixed-state argument already consumed.
+local consume_apply_args(c: LinCtx, st: LinState, args: [ValueId]) -> #ok(LinState) | #err(ZirError) {
+  (st_end, first_err) = loop i {
+    initial cur = st;
+    initial err: #none | #some(ZirError) = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    v = get_int(args, i, -1);
+    if get_bool(c.state, v, false) {
+      match lin_ctx_consume(c, cur.acc.consumed_fixed, #val(canon_val(c.m, v)), v, MSG_FORK) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok(nxt) -> {
+          cur' = cur with { acc = cur.acc with { consumed_fixed = nxt } };
+        },
+      };
+    } else if get_int(c.val_poly, v, -1) >= 0 {
+      (nxt, pv) = lin_ctx_consume_poly(c, cur.acc.consumed_poly, cur.pv, v, MSG_FORK);
+      cur' = cur with { acc = cur.acc with { consumed_poly = nxt }, pv = pv };
+    };
+    (cur, err)
+  };
+  match first_err { #some(e) -> #err(e), #none -> #ok(st_end) }
+}
+
+/// Rejects fixed-state tokens passed to primitives and records polymorphic ones, mirroring
+/// `check_no_prim_state`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [vals]: Primitive input values.
+///
+/// ## Returns
+/// `#ok(next_state)` with any polymorphic violations recorded.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_PRIM_PACK`.
+local check_no_prim_state(c: LinCtx, st: LinState, vals: [ValueId]) -> #ok(LinState) | #err(ZirError) {
+  (bad, pv_end) = loop i {
+    initial hit = -1;
+    initial pv = st.pv;
+    while hit < 0 && i < vals.len;
+    v = get_int(vals, i, -1);
+    if get_bool(c.state, v, false) {
+      hit' = v;
+    } else {
+      pv' = lin_ctx_record_poly_viol(c, pv, v, MSG_PRIM_PACK);
+    };
+    (hit, pv)
+  };
+  if bad >= 0 { #err(lin_ctx_err(c, bad, MSG_PRIM_PACK)) } else { #ok(st with { pv = pv_end }) }
+}
+
+/// Checks a `#gamma` node: the predicate must not be polymorphic state, and exactly one branch runs, so the
+/// branch token sets are unioned before consumption, mirroring `check_gamma_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [branches]: Branch span in `region_pool`.
+/// - [ins]: Node input values; input 0 is the predicate.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_ALIAS_CHILD` or `MSG_FORK`.
+local check_gamma_lin(c: LinCtx, st: LinState, branches: IdSpan, ins: [ValueId]) -> #ok(LinState)
+  | #err(ZirError) {
+  pred = get_int(ins, 0, -1);
+  pv1 = if pred >= 0 then lin_ctx_record_poly_viol(c, st.pv, pred, MSG_GAMMA_PRED) else st.pv;
+  brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(b) -> b, #none -> [] };
+  fwd = if ins.len > 0 then ins.slice(1, ins.len) else ins;
+  lin_absorb_exclusive(c, st with { pv = pv1 }, brs, fwd, MSG_FORK)
+}

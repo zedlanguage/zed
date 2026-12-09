@@ -1,0 +1,102 @@
+//! Frame types and the frame-completion helper for the iterative text `ZirType` parser.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_parse/frames.rs Mirrors: crates/zed-zir/src/codec_text_parse.rs
+//! (`expect_head`, `UnaryTextType`, `TypeFrame`)
+
+import intern.interner.{SymId};
+
+import zir.codec_text_lex.{
+  TextLexer,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+};
+
+import zir.error.{CodecError};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+/// Unary container type constructor read from `(array T)`, `(set T)` or `(range T)`.
+///
+/// ## Variants
+/// - [#array]: `Array(T)`.
+/// - [#set]: `Set(T)`.
+/// - [#range]: `Range(T)`.
+type UnaryTextType = #array | #set | #range;
+
+/// Optional parsed [ZirType] carried between parser steps.
+///
+/// ## Variants
+/// - [#none]: No completed type is waiting.
+/// - [#some]: Completed type that still has to be attached to its parent frame.
+type OptZirType = #none | #some(ZirType);
+
+/// One open compound type on the explicit parser stack.
+///
+/// ## Variants
+/// - [#tuple]: `(tuple T0 T1 ...)` with the elements read so far.
+/// - [#unary]: `(array|set|range T)` waiting for its element type.
+/// - [#map]: `(map K V)` with the key type once it has been read.
+/// - [#union]: `(union T0 T1 ...)` with the members read so far.
+/// - [#record]: `(record ("f" T) ...)` with the fields read so far.
+/// - [#recordField]: Record field `("f" T)` waiting for its type.
+/// - [#fnParams]: `(fn (params ...) ...)` with the parameter types read so far.
+/// - [#fnResults]: `(results ...)` with the finished parameters and the results read so far.
+type TypeFrame = #tuple([ZirType])
+  | #unary(UnaryTextType)
+  | #map(OptZirType)
+  | #union([ZirType])
+  | #record([ZirRecordField])
+  | #recordField(SymId)
+  | #fnParams([ZirType])
+  | #fnResults([ZirType], [ZirType]);
+
+/// Consumes `(` followed by the keyword [kw].
+///
+/// ## Params
+/// - [lex]: Text lexer cursor.
+/// - [kw]: Required head keyword.
+///
+/// ## Returns
+/// Advanced lexer, or `#err(CodecError)`.
+expect_head(lex: TextLexer, kw: Utf8String) -> TextLexer | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) { #err(e) -> #err(e), l1 -> text_lexer_expect_kw(l1, kw) }
+}
+
+/// Completes the frame [top] right after its closing `)` was consumed.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after the closing `)` of [top].
+/// - [top]: Frame popped from the parser stack.
+/// - [stack]: Remaining parent frames.
+///
+/// ## Returns
+/// `(lexer, stack, pending)`: `pending` is the completed type, or `#none` when `(params ...)` closed and a
+/// `#fnResults` frame was pushed. Fails when a fixed-arity frame closes before its element type.
+finish_rparen_frame(lex: TextLexer, top: TypeFrame, stack: [TypeFrame]) -> (
+  TextLexer,
+  [TypeFrame],
+  OptZirType,
+)
+  | #err(CodecError) {
+  match top {
+    #tuple(v) -> (lex, stack, #some(#tuple(v))),
+    #union(v) -> (lex, stack, #some(#union(v))),
+    #record(fields) -> (lex, stack, #some(#record(fields))),
+    #fnParams(params) -> match expect_head(lex, "results") {
+      #err(e) -> #err(e),
+      l1 -> {
+        empty: [ZirType] = [];
+        (l1, stack.push(#fnResults(params, empty)), #none)
+      },
+    },
+    #fnResults(params, results) -> match text_lexer_expect_rparen(lex) {
+      #err(e) -> #err(e),
+      l1 -> (l1, stack, #some(#func(params, results))),
+    },
+    #unary(_) -> #err(text_lexer_err(lex, "expected element type inside compound type")),
+    #map(_) -> #err(text_lexer_err(lex, "expected element type inside compound type")),
+    #recordField(_) -> #err(text_lexer_err(lex, "expected element type inside compound type")),
+  }
+}

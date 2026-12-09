@@ -1,0 +1,308 @@
+//! Strictly linear/near-linear fail-closed structural, domain-pruning, and always-failing edit validator for
+//! [PatchPlan] and [SplicePlan] (`zed/selfhost/zir/patch_validate.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_validate.rs` 1-to-1, delegating typed errors to
+//! [zir.patch_validate.error], per-key-group state simulation to [zir.patch_validate.sim], and dynamic plans
+//! to [zir.patch_dynamic].
+//!
+//! Mirrors: crates/zed-zir/src/patch_validate.rs
+
+import zir.patch.{PatchEditSpec, PatchPlan, SplicePlan, patch_domain_has_any_failure_atom};
+
+import zir.patch_dynamic.{validate_dynamic_patch_plan};
+
+import zir.patch_validate.error.{
+  EditSlotErr,
+  PatchPlanError,
+  PatchUnitRes,
+  SlotKeyErr,
+  SlotKindErr,
+  StaticOobErr,
+};
+
+import zir.patch_validate.sim.{simulate_all_key_groups};
+
+import zir.patch_validate.sim_step.{RequiredAtoms};
+
+/// Result of inserting an origin key into a sorted duplicate-detection set.
+///
+/// ## Variants
+/// - [#inserted]: updated sorted origin-key array.
+/// - [#duplicate]: key was already present.
+type OriginInsertRes = #inserted([int]) | #duplicate;
+
+/// Result of validating one edit while threading the sorted origin-key set.
+///
+/// ## Variants
+/// - [#ok]: updated sorted origin-key array.
+/// - [#err]: first structural [PatchPlanError].
+type OriginStepRes = #ok([int]) | #err(PatchPlanError);
+
+/// Returns a default [PatchEditSpec] used as the fallback value of unreachable bounds checks.
+///
+/// ## Returns
+/// Sentinel [PatchEditSpec].
+local edit_default() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Validates every structural, target-kind, static-bounds, always-failing-edit, and domain-pruning invariant
+/// on [plan].
+///
+/// ## Params
+/// - [plan]: candidate [PatchPlan].
+///
+/// ## Returns
+/// `#ok(())` when valid, or the first [PatchPlanError] detected.
+validate_patch_plan(plan: PatchPlan) -> PatchUnitRes = if plan.op_kind == #splice
+  && (plan.target_kind == #map || plan.target_kind == #functionOverride) {
+  #err(#spliceUnsupportedTarget(plan.target_kind))
+} else {
+  match plan.dynamic_delta {
+    #some(spec) -> validate_dynamic_patch_plan(plan, spec),
+    #none -> match validate_edit_shapes_and_order(plan) {
+      #err(e) -> #err(e),
+      #ok(_) -> match simulate_all_key_groups(plan) {
+        #err(e) -> #err(e),
+        #ok(req) -> validate_domain_prune(plan, req),
+      },
+    },
+  }
+};
+
+/// Validates a [SplicePlan] wrapper and its underlying [PatchPlan].
+///
+/// ## Params
+/// - [plan]: candidate [SplicePlan].
+///
+/// ## Returns
+/// `#ok(())` when valid, or `#err(PatchPlanError)`.
+validate_splice_plan(plan: SplicePlan) -> PatchUnitRes = if plan.inner.op_kind != #splice {
+  #err(#expectedSpliceOp)
+} else { validate_patch_plan(plan.inner) };
+
+/// Returns `true` iff `(a_end, a_key, a_rank) <= (b_end, b_key, b_rank)` lexicographically.
+///
+/// ## Params
+/// - [a_end]: first `is_seq_end` flag (`false < true`).
+/// - [a_key]: first key.
+/// - [a_rank]: first rank.
+/// - [b_end]: second `is_seq_end` flag.
+/// - [b_key]: second key.
+/// - [b_rank]: second rank.
+///
+/// ## Returns
+/// `true` when `a <= b` in canonical tuple order.
+local order_le(a_end: bool, a_key: int, a_rank: int, b_end: bool, b_key: int, b_rank: int) -> bool {
+  ae = if a_end then 1 else 0;
+  be = if b_end then 1 else 0;
+  if ae != be { ae < be } else if a_key != b_key { a_key < b_key } else { a_rank <= b_rank }
+}
+
+/// Inserts [k] into sorted ascending array [xs], returning `#duplicate` if present.
+///
+/// ## Params
+/// - [xs]: strictly ascending integer array.
+/// - [k]: candidate origin key.
+///
+/// ## Returns
+/// `#inserted(next_xs)` or `#duplicate`.
+local insert_unique_sorted(xs: [int], k: int) -> OriginInsertRes {
+  // Binary search for lower bound position of `k` in `xs`.
+  pos = loop {
+    initial .lo = 0;
+    initial hi = xs.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    mv = xs[mid] else #outOfBounds -> 0;
+    if mv < k {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  if pos < xs.len && (xs[pos] else #outOfBounds -> k + 1) == k { #duplicate } else {
+    out = loop i {
+      initial .acc: [int] = [];
+      while i < xs.len + 1;
+      v = if i < pos { xs[i] else #outOfBounds -> 0 } else if i == pos { k } else {
+        xs[i - 1] else #outOfBounds -> 0
+      };
+      acc' = acc.push(v);
+    }.acc;
+    #inserted(out)
+  }
+}
+
+/// Validates dense slot numbering, strict ascending order, and shape of every edit in [plan].
+///
+/// ## Params
+/// - [plan]: static [PatchPlan].
+///
+/// ## Returns
+/// `#ok(())` or `#err(PatchPlanError)`.
+local validate_edit_shapes_and_order(plan: PatchPlan) -> PatchUnitRes {
+  st = loop idx {
+    initial has_prev = false;
+    initial prev_end = false;
+    initial prev_key = 0;
+    initial prev_rank = 0;
+    initial seen_origins: [int] = [];
+    initial .failed = false;
+    initial .err: PatchPlanError = #expectedSpliceOp;
+    while idx < plan.edits.len && !failed;
+    edit = plan.edits[idx] else #outOfBounds -> edit_default();
+    if edit.slot != idx {
+      failed' = true;
+      err' = #invalidEditSlot(EditSlotErr(expected: idx, got: edit.slot));
+    } else if has_prev && order_le(edit.is_seq_end, edit.key, edit.rank, prev_end, prev_key, prev_rank) {
+      failed' = true;
+      err' = #unsortedOrDuplicateEdit(edit.slot);
+    } else {
+      has_prev' = true;
+      prev_end' = edit.is_seq_end;
+      prev_key' = edit.key;
+      prev_rank' = edit.rank;
+      match validate_single_edit_shape(plan, edit, seen_origins) {
+        #err(e) -> {
+          failed' = true;
+          err' = e;
+        },
+        #ok(next_seen) -> {
+          seen_origins' = next_seen;
+        },
+      };
+    };
+  };
+  if st.failed then #err(st.err) else #ok(())
+}
+
+/// Returns `true` iff `edit.value` and `edit.update_op` match `edit.kind`.
+///
+/// ## Params
+/// - [edit]: candidate edit specification.
+///
+/// ## Returns
+/// `true` when operand presence matches the operator contract.
+local edit_payload_valid(edit: PatchEditSpec) -> bool {
+  has_val = match edit.value { #none -> false, #some(_) -> true };
+  has_upd = match edit.update_op { #none -> false, #some(_) -> true };
+  match edit.kind {
+    #set -> has_val && !has_upd,
+    #insert -> has_val && !has_upd,
+    #delete -> !has_val && !has_upd,
+    #update -> !has_val && has_upd,
+  }
+}
+
+/// Validates payload, target/op legality, `#end` rules, origin keys, and rank bounds for [edit].
+///
+/// ## Params
+/// - [plan]: enclosing [PatchPlan].
+/// - [edit]: edit specification under inspection.
+/// - [seen_origins]: sorted set of previously seen `insert_origin_key` values.
+///
+/// ## Returns
+/// `#ok(next_seen_origins)` or `#err(PatchPlanError)`.
+local validate_single_edit_shape(
+  plan: PatchPlan,
+  edit: PatchEditSpec,
+  seen_origins: [int],
+) -> OriginStepRes = if !edit_payload_valid(edit) {
+  #err(#malformedEditPayload(SlotKindErr(slot: edit.slot, kind: edit.kind)))
+} else if plan.op_kind == #patch
+  && plan.target_kind == #rankArray
+  && (edit.kind == #insert || edit.kind == #delete) {
+  #err(#rankLevelInsertDelete(edit.slot))
+} else if plan.op_kind == #patch && plan.target_kind == #seq && edit.kind == #insert {
+  #err(#seqPatchInsertRejected(edit.slot))
+} else if edit.is_seq_end && (plan.op_kind != #splice || plan.target_kind != #seq) {
+  #err(#seqEndOutsideSeqSplice(edit.slot))
+} else if edit.is_seq_end && edit.key != 0 {
+  #err(#seqEndNonZeroKey(SlotKeyErr(slot: edit.slot, key: edit.key)))
+} else if edit.is_seq_end && edit.kind != #insert { #err(#seqEndEntryEdit(edit.slot)) } else {
+  match validate_origin_key_field(plan, edit, seen_origins) {
+    #err(e) -> #err(e),
+    #ok(next_seen) -> match validate_rank_bounds(plan, edit) { #err(e) -> #err(e), #ok(_) -> #ok(next_seen) },
+  }
+};
+
+/// Validates `insert_origin_key` presence, absence, and uniqueness on [edit].
+///
+/// ## Params
+/// - [plan]: enclosing [PatchPlan].
+/// - [edit]: edit specification.
+/// - [seen_origins]: sorted array of previously seen `insert_origin_key`s.
+///
+/// ## Returns
+/// `#ok(next_seen_origins)` or `#err(PatchPlanError)`.
+local validate_origin_key_field(plan: PatchPlan, edit: PatchEditSpec, seen_origins: [int]) -> OriginStepRes {
+  is_seq_splice_insert = plan.op_kind == #splice && plan.target_kind == #seq && edit.kind == #insert;
+  if is_seq_splice_insert {
+    match edit.insert_origin_key {
+      #none -> #err(#missingInsertOriginKey(edit.slot)),
+      #some(origin_key) -> match insert_unique_sorted(seen_origins, origin_key) {
+        #duplicate -> #err(#duplicateInsertOriginKey(SlotKeyErr(slot: edit.slot, key: origin_key))),
+        #inserted(next_seen) -> #ok(next_seen),
+      },
+    }
+  } else if match edit.insert_origin_key { #none -> false, #some(_) -> true } {
+    #err(#unexpectedInsertOriginKey(edit.slot))
+  } else { #ok(seen_origins) }
+}
+
+/// Validates static `RankArray` bounds for [edit] against `plan.static_target_len`.
+///
+/// ## Params
+/// - [plan]: enclosing [PatchPlan].
+/// - [edit]: edit specification.
+///
+/// ## Returns
+/// `#ok(())` or `#err(#staticOutOfBounds(...))`.
+local validate_rank_bounds(plan: PatchPlan, edit: PatchEditSpec) -> PatchUnitRes = if plan.target_kind
+  != #rankArray { #ok(()) } else {
+  len_oob = match plan.static_target_len {
+    #none -> false,
+    #some(len) -> if plan.op_kind == #splice && edit.kind == #insert { edit.key > len } else {
+      edit.key >= len
+    },
+  };
+  if edit.key < 0 || len_oob {
+    #err(#staticOutOfBounds(StaticOobErr(slot: edit.slot, key: edit.key, len: plan.static_target_len)))
+  } else { #ok(()) }
+};
+
+/// Validates `plan.domain_prune` flags against the simulated [req] failure atoms.
+///
+/// ## Params
+/// - [plan]: candidate [PatchPlan].
+/// - [req]: required failure atoms computed by [simulate_all_key_groups].
+///
+/// ## Returns
+/// `#ok(())` or `#err(#invalidDomainPrune(...))`.
+local validate_domain_prune(plan: PatchPlan, req: RequiredAtoms) -> PatchUnitRes {
+  dp = plan.domain_prune;
+  is_map_or_fn = plan.target_kind == #map || plan.target_kind == #functionOverride;
+  if (plan.op_kind == #splice || plan.target_kind == #rankArray) && dp.may_emit_exists {
+    #err(#invalidDomainPrune("#exists is impossible for splice or rank-array targets"))
+  } else if is_map_or_fn && dp.may_emit_oob {
+    #err(#invalidDomainPrune("#outOfBounds is impossible for Map or FunctionOverride targets"))
+  } else if req.exists && !dp.may_emit_exists {
+    #err(#invalidDomainPrune("cannot prune undischarged #exists atom"))
+  } else if req.missing && !dp.may_emit_missing {
+    #err(#invalidDomainPrune("cannot prune undischarged #missing atom"))
+  } else if req.oob && !dp.may_emit_oob {
+    #err(#invalidDomainPrune("cannot prune undischarged #outOfBounds atom"))
+  } else if req.updater_failure && !patch_domain_has_any_failure_atom(dp) {
+    #err(#invalidDomainPrune("cannot prune all failure atoms when #update emits an unrepaired failure atom"))
+  } else { #ok(()) }
+}

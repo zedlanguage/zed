@@ -1,0 +1,447 @@
+//! Owned-demand index for `Gamma` and `ElseHandle` outer-capture moves.
+//!
+//! Mirrors: crates/zed-zir/src/rc_restitute_plan/demand.rs
+//!
+//! A region "demands" a value owned when it returns the value as a result or passes it to an `#owned` node
+//! input. A query asks whether any region reachable from a root by descending only through `GammaBranch` and
+//! `ElseBody` regions makes such a demand. Each demanding region records its tour entry time and the depth of
+//! the top of its branch chain; a query is then a range-minimum lookup over the root's tour interval.
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_region_pool_slice};
+
+import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs};
+
+import zir.rc_liveness.{
+  ModuleLiveness,
+  liveness_region_depth,
+  liveness_region_parent,
+  liveness_region_subtree_uses,
+  liveness_region_tin_tout,
+};
+
+import zir.rc_restitute_plan.core.{ids_contain, modes_slot_owned};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Demand records of one value, sorted by tour entry time (Rust `DemandList`).
+///
+/// ## Fields
+/// - [tins]: Distinct tour entry times of demanding regions, ascending.
+/// - [ctd_min]: Sparse table; row `k` holds the minimum chain-top depth over `2^k` consecutive entries. Lists
+///   of at most 16 entries keep a single row and are scanned linearly.
+struct DemandList { tins: [int], ctd_min: [[int]] }
+
+/// Module-wide owned-demand oracle (Rust `OwnedDemandIndex`).
+///
+/// ## Fields
+/// - [per_val]: `ValueId -> DemandList` for every value with at least one demand.
+struct OwnedDemandIndex { per_val: Map(int, DemandList) }
+
+/// Builds a [DemandList] from packed `tin * stride + ctd` records (Rust `DemandList::from_pairs`).
+///
+/// Sorting the packed integers orders by `tin` and then by `ctd`, so the first record of each `tin` run
+/// carries the minimum `ctd`, which is what Rust keeps for equal entry times.
+///
+/// ## Params
+/// - [packed]: Packed records of one value.
+/// - [stride]: Packing multiplier (greater than every `ctd`).
+///
+/// ## Returns
+/// The deduplicated list with its range-minimum table.
+local demand_list_from_pairs(packed: [int], stride: int) -> DemandList {
+  sorted = sort_ints(packed);
+  (tins, ctds) = loop i {
+    initial ts: [int] = [];
+    initial cs: [int] = [];
+    while i < sorted.len;
+    p = get_int(sorted, i, 0);
+    // `stride` is at least 1, so the zero-divisor arm never runs.
+    t = p / stride else #divByZero -> 0;
+    c = p - t * stride;
+    if ts.len == 0 || get_int(ts, ts.len - 1, -1) != t {
+      ts' = ts.push(t);
+      cs' = cs.push(c);
+    };
+    (ts, cs)
+  };
+  ctd_min = if ctds.len > 16 then build_rmq_min(ctds) else [ctds];
+  DemandList(tins:, ctd_min:)
+}
+
+/// Returns the number of significant bits of [n] (Rust `usize::BITS - n.leading_zeros()`).
+///
+/// ## Params
+/// - [n]: Non-negative integer.
+///
+/// ## Returns
+/// `0` for `0`, otherwise `floor(log2(n)) + 1`.
+local bit_length(n: int) -> int = loop b {
+  initial rest = n;
+  initial len = 0;
+  while rest > 0;
+  (rest', len') = (rest / 2, len + 1);
+  len
+};
+
+/// Builds the sparse range-minimum table of [base] (Rust `build_rmq_min`).
+///
+/// ## Params
+/// - [base]: Row 0 of the table.
+///
+/// ## Returns
+/// Rows `0 .. bit_length(base.len)`; row `k` has `base.len + 1 - 2^k` entries.
+build_rmq_min(base: [int]) -> [[int]] {
+  n = base.len;
+  levels = bit_length(n);
+  loop k {
+    initial tbl: [[int]] = [base];
+    initial half = 1;
+    while k + 1 < levels;
+    empty_row: [int] = [];
+    prev = tbl[k] else #outOfBounds -> empty_row;
+    len = n + 1 - 2 * half;
+    row = loop i {
+      initial r: [int] = [];
+      while i < len;
+      r' = r.push(min(get_int(prev, i, 0), get_int(prev, i + half, 0)));
+      r
+    };
+    (tbl', half') = (tbl.push(row), half * 2);
+    tbl
+  }
+}
+
+/// Returns the first index of sorted [xs] whose element is not below [x] (Rust `partition_point`).
+///
+/// ## Params
+/// - [xs]: Ascending integers.
+/// - [x]: Probe.
+///
+/// ## Returns
+/// An index in `0 ..= xs.len`.
+local lower_bound(xs: [int], x: int) -> int {
+  (lo, _) = loop _step {
+    initial lo = 0;
+    initial hi = xs.len;
+    while lo < hi;
+    mid = lo + (hi - lo) / 2;
+    if get_int(xs, mid, 0) < x {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+    (lo, hi)
+  };
+  lo
+}
+
+/// Tests whether some record with entry time in `[lo_t, hi_t)` has chain-top depth at most [root_depth] (Rust
+/// `DemandList::has_demand_in`).
+///
+/// ## Params
+/// - [list]: Demand list of one value.
+/// - [lo_t]: Interval start.
+/// - [hi_t]: Interval end (exclusive).
+/// - [root_depth]: Depth of the query root.
+///
+/// ## Returns
+/// `true` iff a qualifying record exists.
+local demand_list_has_demand_in(list: DemandList, lo_t: int, hi_t: int, root_depth: int) -> bool {
+  start = lower_bound(list.tins, lo_t);
+  end = lower_bound(list.tins, hi_t);
+  empty_row: [int] = [];
+  row0 = list.ctd_min[0] else #outOfBounds -> empty_row;
+  if start >= end { false } else if list.ctd_min.len == 1 {
+    // Short lists: a linear scan over the single row.
+    loop i {
+      initial hit = false;
+      while start + i < end && !hit;
+      hit' = get_int(row0, start + i, root_depth + 1) <= root_depth;
+      hit
+    }
+  } else {
+    // Two overlapping power-of-two windows cover `[start, end)`.
+    k = bit_length(end - start) - 1;
+    span = loop j {
+      initial s = 1;
+      while j < k;
+      s' = s * 2;
+      s
+    };
+    row = list.ctd_min[k] else #outOfBounds -> empty_row;
+    min(get_int(row, start, root_depth + 1), get_int(row, end - span, root_depth + 1)) <= root_depth
+  }
+}
+
+/// Computes each region's chain-top depth: a `GammaBranch` or `ElseBody` region inherits its parent's value,
+/// and every other region uses its own depth (the first loop of Rust `OwnedDemandIndex::build`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [liveness]: Module liveness.
+///
+/// ## Returns
+/// Chain-top depth per region; regions outside the postorder keep `0`.
+local chain_top_depths(m: ZirModule, liveness: ModuleLiveness) -> [int] {
+  post = liveness.region_postorder;
+  loop k {
+    initial ct = fill_ints(m.regions.len, 0);
+    while k < post.len;
+    rid = get_int(post, post.len - 1 - k, -1);
+    depth = liveness_region_depth(liveness, rid);
+    is_chain = match m.regions[rid] {
+      #outOfBounds -> false,
+      r -> match r.kind { #gammaBranch -> true, #elseBody -> true, _ -> false },
+    };
+    // Parents come first in reverse postorder, so the parent's entry is already final.
+    top = if is_chain {
+      match liveness_region_parent(liveness, rid) { #some(p) -> get_int(ct, p, 0), #none -> depth }
+    } else { depth };
+    ct' = set_int(ct, rid, top);
+    ct
+  }
+}
+
+/// Appends a packed record to the raw list of [v] when [v] is a valid value handle.
+///
+/// ## Params
+/// - [raw]: Raw records per value.
+/// - [m]: Analyzed module.
+/// - [v]: Value handle.
+/// - [rec]: Packed record.
+///
+/// ## Returns
+/// The updated map.
+local raw_push(raw: Map(int, [int]), m: ZirModule, v: ValueId, rec: int) -> Map(int, [int]) {
+  empty_i: [int] = [];
+  if v >= 0 && v < m.values.len then raw.set(v, (raw.get(v) else #notFound -> empty_i).push(rec)) else raw
+}
+
+/// Builds the owned-demand index once per module (Rust `OwnedDemandIndex::build`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [liveness]: Module liveness.
+/// - [borrows]: Borrow plan supplying node input modes.
+///
+/// ## Returns
+/// The [OwnedDemandIndex].
+owned_demand_index_build(m: ZirModule, liveness: ModuleLiveness, borrows: BorrowPlan) -> OwnedDemandIndex {
+  chain_top = chain_top_depths(m, liveness);
+  // Every ctd is a region depth, so the largest one plus one separates the packed fields.
+  stride = 1
+    + loop i {
+      initial mx = 0;
+      while i < chain_top.len;
+      mx' = max(mx, get_int(chain_top, i, 0));
+      mx
+    };
+  empty_n: [NodeId] = [];
+  empty_v: [ValueId] = [];
+  all_raw = loop rid {
+    initial raw: Map(int, [int]) = Map();
+    while rid < m.regions.len;
+    (tin, _) = liveness_region_tin_tout(liveness, rid);
+    rec = tin * stride + get_int(chain_top, rid, 0);
+    (results, nodes) = match m.regions[rid] { #outOfBounds -> (empty_v, empty_n), r -> (r.results, r.nodes) };
+    r1 = loop i {
+      initial rw = raw;
+      while i < results.len;
+      rw' = raw_push(rw, m, get_int(results, i, -1), rec);
+      rw
+    };
+    raw' = loop ni {
+      initial rw = r1;
+      while ni < nodes.len;
+      nid = get_int(nodes, ni, -1);
+      ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+      modes = borrow_plan_node_inputs(borrows, nid);
+      rw' = loop s {
+        initial w = rw;
+        while s < ins.len;
+        if modes_slot_owned(modes, s) {
+          w' = raw_push(w, m, get_int(ins, s, -1), rec);
+        };
+        w
+      };
+      rw
+    };
+    raw
+  };
+  keys = all_raw.keys();
+  per_val = loop i {
+    initial pv: Map(int, DemandList) = Map();
+    while i < keys.len;
+    v = keys[i] else #outOfBounds -> -1;
+    pv' = pv.set(v, demand_list_from_pairs(all_raw.get(v) else #notFound -> empty_v, stride));
+    pv
+  };
+  OwnedDemandIndex(per_val:)
+}
+
+/// Tests whether a `GammaBranch`/`ElseBody`-reachable descendant of [root_rid] demands [ov] owned (Rust
+/// `OwnedDemandIndex::region_demands`).
+///
+/// ## Params
+/// - [idx]: Owned-demand index.
+/// - [liveness]: Module liveness supplying the root's tour interval and depth.
+/// - [root_rid]: Query root.
+/// - [ov]: Outer value.
+///
+/// ## Returns
+/// `true` iff such a demand exists.
+owned_demand_index_region_demands(
+  idx: OwnedDemandIndex,
+  liveness: ModuleLiveness,
+  root_rid: RegionId,
+  ov: ValueId,
+) -> bool = match idx.per_val.get(ov) {
+  #notFound -> false,
+  list -> {
+    (lo, hi) = liveness_region_tin_tout(liveness, root_rid);
+    demand_list_has_demand_in(list, lo, hi, liveness_region_depth(liveness, root_rid))
+  },
+};
+
+/// Returns the candidates that some branch in [brs] demands owned (Rust
+/// `OwnedDemandIndex::branches_demand_owned`).
+///
+/// ## Params
+/// - [idx]: Owned-demand index.
+/// - [liveness]: Module liveness.
+/// - [brs]: Branch or body regions.
+/// - [cands]: Sorted, deduplicated candidate values.
+///
+/// ## Returns
+/// The demanded candidates, ascending.
+owned_demand_index_branches_demand_owned(
+  idx: OwnedDemandIndex,
+  liveness: ModuleLiveness,
+  brs: [RegionId],
+  cands: [ValueId],
+) -> [ValueId] = loop i {
+  initial out: [ValueId] = [];
+  while i < cands.len;
+  ov = get_int(cands, i, -1);
+  hit = loop b {
+    initial h = false;
+    while b < brs.len && !h;
+    h' = owned_demand_index_region_demands(idx, liveness, get_int(brs, b, -1), ov);
+    h
+  };
+  if hit {
+    out' = out.push(ov);
+  };
+  out
+};
+
+/// Single-value subtree owned-demand query used before the index exists (Rust `region_demands_owned`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [liveness]: Module liveness.
+/// - [borrows]: Borrow plan.
+/// - [root_rid]: Query root.
+/// - [ov]: Outer value.
+///
+/// ## Returns
+/// `true` iff the root or a `GammaBranch`/`ElseBody` descendant that uses [ov] demands it owned.
+region_demands_owned(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  borrows: BorrowPlan,
+  root_rid: RegionId,
+  ov: ValueId,
+) -> bool = loop _step {
+  initial stack: [RegionId] = [root_rid];
+  initial found = false;
+  while stack.len > 0 && !found;
+  rid = get_int(stack, stack.len - 1, -1);
+  rest = stack.slice(0, stack.len - 1);
+  match m.regions[rid] {
+    #outOfBounds -> {
+      stack' = rest;
+    },
+    reg -> if ids_contain(reg.results, ov) {
+      found' = true;
+    } else {
+      (hit, pushed) = scan_region_demand(m, liveness, borrows, reg.nodes, ov, rest);
+      (found', stack') = (hit, pushed);
+    },
+  };
+  found
+};
+
+/// Scans the nodes of one region for an owned use of [ov], pushing `Gamma` branches and `ElseHandle` bodies
+/// that use [ov] (the node loop of Rust `region_demands_owned`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [liveness]: Module liveness.
+/// - [borrows]: Borrow plan.
+/// - [nodes]: Region nodes.
+/// - [ov]: Outer value.
+/// - [stack]: Pending regions.
+///
+/// ## Returns
+/// `(found, stack)`; the scan stops at the first owned use.
+local scan_region_demand(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  borrows: BorrowPlan,
+  nodes: [NodeId],
+  ov: ValueId,
+  stack: [RegionId],
+) -> (bool, [RegionId]) {
+  empty_v: [ValueId] = [];
+  empty_r: [RegionId] = [];
+  loop ni {
+    initial hit = false;
+    initial stk = stack;
+    while ni < nodes.len && !hit;
+    nid = get_int(nodes, ni, -1);
+    // A missing node is skipped, as Rust's `continue` does.
+    (present, kids) = match m.nodes[nid] {
+      #outOfBounds -> (false, empty_r),
+      nd -> (
+        true,
+        match nd.kind {
+          #gamma(branches) -> match zir_region_pool_slice(m, branches) {
+            #some(brs) -> brs,
+            #none -> empty_r,
+          },
+          #elseHandle(body, _, _) -> [body],
+          _ -> empty_r,
+        },
+      ),
+    };
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    modes = borrow_plan_node_inputs(borrows, nid);
+    owned_use = present
+      && loop s {
+        initial ok = false;
+        while s < ins.len && !ok;
+        ok' = get_int(ins, s, -1) == ov && modes_slot_owned(modes, s);
+        ok
+      };
+    if owned_use {
+      hit' = true;
+    } else {
+      // Descend only into branches and bodies whose subtree uses `ov`.
+      stk' = loop k {
+        initial s2 = stk;
+        while k < kids.len;
+        kr = get_int(kids, k, -1);
+        if liveness_region_subtree_uses(liveness, kr, ov) {
+          s2' = s2.push(kr);
+        };
+        s2
+      };
+    };
+    (hit, stk)
+  }
+}

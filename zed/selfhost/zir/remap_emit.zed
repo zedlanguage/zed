@@ -1,0 +1,267 @@
+//! `ModuleBuilder` emission helpers for canonical ZIR remap nodes (`R3-02a`), mirroring the builder half of
+//! `crates/zed-zir/src/remap_emit.rs`, plus its `clone_cert_shallow` helper.
+//!
+//! Mirrors: crates/zed-zir/src/remap_emit.rs
+
+import zir.remap.{
+  EmptyLevelPolicy,
+  NodeRemapInfo,
+  OptInjectivityCert,
+  OptValueKeyPath,
+  ReindexEmitSpec,
+  ZirInjectivityCert,
+  ZirReindexMeta,
+  ZirRemapOp,
+  zir_remap_op_expected_prim,
+};
+
+import zir.remap_validate.{validate_remap_entry};
+
+import zir.builder.{ModuleBuilder, builder_attach_keypath, builder_push_remap_unchecked};
+
+import zir.builder_emit.{builder_emit_prim};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact};
+
+import span.types.{Span};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Attaches a validated [NodeRemapInfo](remap.zed) descriptor to an existing RVSDG node on [b].
+///
+/// ## Params
+/// - [b]: Owned `ModuleBuilder`.
+/// - [info]: Candidate [NodeRemapInfo](remap.zed).
+///
+/// ## Returns
+/// The updated builder, or `#err(ZirError)`.
+builder_attach_remap(b: ModuleBuilder, info: NodeRemapInfo) -> ModuleBuilder
+  | #err(ZirError) = match validate_remap_entry(b.module, info) {
+  #err(e) -> #err(e),
+  #ok -> builder_push_remap_unchecked(b, info),
+};
+
+/// Attaches optional [kp_opt] after binding `kp.value = out`.
+///
+/// ## Params
+/// - [b]: Owned `ModuleBuilder`.
+/// - [out]: Emitted output `ValueId`.
+/// - [kp_opt]: Optional `ValueKeyPath`.
+///
+/// ## Returns
+/// The updated builder, or `#err(ZirError)`.
+local maybe_attach_kp(b: ModuleBuilder, out: ValueId, kp_opt: OptValueKeyPath) -> ModuleBuilder
+  | #err(ZirError) = match kp_opt {
+  #none -> b,
+  #some(kp) -> builder_attach_keypath(b, kp with { value = out }),
+};
+
+/// Emits a canonical `#reindex` node with its verified [ZirInjectivityCert](remap.zed) and optional
+/// provenance.
+///
+/// ## Params
+/// - [b]: Owned `ModuleBuilder`.
+/// - [region]: Enclosing `RegionId`.
+/// - [source]: Source collection value.
+/// - [key_fn]: Key transform closure value.
+/// - [val_fn]: Optional value transform closure.
+/// - [spec]: [ReindexEmitSpec](remap.zed) carrying cert and policies.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Triple `(next_builder, node_id, output_value_id)` or `#err(ZirError)`.
+builder_emit_reindex(
+  b: ModuleBuilder,
+  region: RegionId,
+  source: ValueId,
+  key_fn: ValueId,
+  val_fn: #none | #some(ValueId),
+  spec: ReindexEmitSpec,
+  fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, NodeId, ValueId) | #err(ZirError) {
+  (has_val_fn, ins) = match val_fn {
+    #none -> (false, [source, key_fn]),
+    #some(vf) -> (true, [source, key_fn, vf]),
+  };
+  match builder_emit_prim(b, region, #reindex, ins, fact, span) {
+    #err(e) -> #err(e),
+    (b1, nid, out) -> {
+      info = NodeRemapInfo(
+        node: nid,
+        op: #reindex(ZirReindexMeta(move_kind: spec.move_kind, has_val_fn:)),
+        cert: #some(spec.cert),
+        lineage: spec.lineage,
+        empty_level_policy: spec.empty_level_policy,
+        may_collide: spec.may_collide,
+      );
+      match builder_attach_remap(b1, info) {
+        #err(e) -> #err(e),
+        b2 -> match maybe_attach_kp(b2, out, spec.keypath) { #err(e) -> #err(e), b3 -> (b3, nid, out) },
+      }
+    },
+  }
+}
+
+/// Emits a canonical `#group` node carrying its widening certificate and optional provenance.
+///
+/// ## Params
+/// - [b]: Owned `ModuleBuilder`.
+/// - [region]: Enclosing `RegionId`.
+/// - [source]: Source collection value.
+/// - [key_fn]: Grouping key closure value.
+/// - [cert]: Verified widening [ZirInjectivityCert](remap.zed).
+/// - [keypath]: Optional provenance descriptor.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Triple `(next_builder, node_id, output_value_id)` or `#err(ZirError)`.
+builder_emit_group(
+  b: ModuleBuilder,
+  region: RegionId,
+  source: ValueId,
+  key_fn: ValueId,
+  cert: ZirInjectivityCert,
+  keypath: OptValueKeyPath,
+  fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, NodeId, ValueId) | #err(ZirError) = match builder_emit_prim(
+  b,
+  region,
+  #group,
+  [source, key_fn],
+  fact,
+  span,
+) {
+  #err(e) -> #err(e),
+  (b1, nid, out) -> {
+    info = NodeRemapInfo(
+      node: nid,
+      op: #group,
+      cert: #some(cert),
+      lineage: #widen,
+      empty_level_policy: #preserveEmpty,
+      may_collide: false,
+    );
+    match builder_attach_remap(b1, info) {
+      #err(e) -> #err(e),
+      b2 -> match maybe_attach_kp(b2, out, keypath) { #err(e) -> #err(e), b3 -> (b3, nid, out) },
+    }
+  },
+};
+
+/// Emits a canonical `#discard` node with top-down flag, empty policy, and optional provenance.
+///
+/// ## Params
+/// - [b]: Owned `ModuleBuilder`.
+/// - [region]: Enclosing `RegionId`.
+/// - [source]: Source collection value.
+/// - [pred_fn]: Predicate closure value.
+/// - [top_down]: Prefix-closed recursive discard flag.
+/// - [empty_level_policy]: Policy for emptied nested levels.
+/// - [keypath]: Optional provenance descriptor.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Triple `(next_builder, node_id, output_value_id)` or `#err(ZirError)`.
+builder_emit_discard(
+  b: ModuleBuilder,
+  region: RegionId,
+  source: ValueId,
+  pred_fn: ValueId,
+  top_down: bool,
+  empty_level_policy: EmptyLevelPolicy,
+  keypath: OptValueKeyPath,
+  fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, NodeId, ValueId) | #err(ZirError) = match builder_emit_prim(
+  b,
+  region,
+  #discard,
+  [source, pred_fn],
+  fact,
+  span,
+) {
+  #err(e) -> #err(e),
+  (b1, nid, out) -> {
+    info = NodeRemapInfo(
+      node: nid,
+      op: #discard(top_down),
+      cert: #none,
+      lineage: #preserve,
+      empty_level_policy:,
+      may_collide: false,
+    );
+    match builder_attach_remap(b1, info) {
+      #err(e) -> #err(e),
+      b2 -> match maybe_attach_kp(b2, out, keypath) { #err(e) -> #err(e), b3 -> (b3, nid, out) },
+    }
+  },
+};
+
+/// Emits a canonical unary remap node (`#mapInverse`, `#mapImage`, or `#classes`) with metadata.
+///
+/// ## Params
+/// - [b]: Owned `ModuleBuilder`.
+/// - [region]: Enclosing `RegionId`.
+/// - [op]: Unary [ZirRemapOp](remap.zed).
+/// - [input]: Source collection value.
+/// - [cert]: Optional [ZirInjectivityCert](remap.zed).
+/// - [may_collide]: Collision-atom flag.
+/// - [keypath]: Optional provenance descriptor.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Triple `(next_builder, node_id, output_value_id)` or `#err(ZirError)`.
+builder_emit_unary_remap(
+  b: ModuleBuilder,
+  region: RegionId,
+  op: ZirRemapOp,
+  input: ValueId,
+  cert: OptInjectivityCert,
+  may_collide: bool,
+  keypath: OptValueKeyPath,
+  fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, NodeId, ValueId) | #err(ZirError) = match builder_emit_prim(
+  b,
+  region,
+  zir_remap_op_expected_prim(op),
+  [input],
+  fact,
+  span,
+) {
+  #err(e) -> #err(e),
+  (b1, nid, out) -> {
+    info = NodeRemapInfo(
+      node: nid,
+      op:,
+      cert:,
+      lineage: #preserve,
+      empty_level_policy: #preserveEmpty,
+      may_collide:,
+    );
+    match builder_attach_remap(b1, info) {
+      #err(e) -> #err(e),
+      b2 -> match maybe_attach_kp(b2, out, keypath) { #err(e) -> #err(e), b3 -> (b3, nid, out) },
+    }
+  },
+};
+
+/// Copies the root of [src] without its sub-witnesses, mirroring `clone_cert_shallow`.
+///
+/// Rust uses this to clone a certificate tree without recursion. Zed values are immutable, so a full copy of
+/// a certificate is the value itself and needs no traversal.
+///
+/// ## Params
+/// - [src]: Source [ZirInjectivityCert](remap.zed).
+///
+/// ## Returns
+/// [src] with an empty `sub_witnesses` list.
+clone_cert_shallow(src: ZirInjectivityCert) -> ZirInjectivityCert = src with { sub_witnesses = [] };

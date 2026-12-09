@@ -1,0 +1,117 @@
+//! Shared data types and result aliases for post-specialization IR tree-shaking.
+//!
+//! Mirrors: crates/zed-zir/src/tree_shake.rs (the public types and the internal `Reachability` struct)
+//!
+//! Kept as an acyclic leaf module so the reachability, table, and rebuild modules can share these types.
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.arr.{OptInt};
+
+/// Root-set selection policy for post-specialization IR tree-shaking.
+///
+/// ## Variants
+/// - [#entryAndExported]: retain `module.entry` (when present) and every exported `FuncDef`.
+/// - [#explicit]: retain strictly the caller-specified root `FuncId` list (fails closed on OOB).
+type TreeShakeRoots = #entryAndExported | #explicit([int]);
+
+/// Compaction statistics and dense `FuncId` remapping returned by `tree_shake_module`.
+///
+/// ## Fields
+/// - [funcs_before]: total functions in the input module before shaking.
+/// - [funcs_after]: total live functions retained after shaking.
+/// - [funcs_removed]: unreachable functions eliminated (`funcs_before - funcs_after`).
+/// - [regions_removed]: unreachable regions eliminated.
+/// - [nodes_removed]: unreachable RVSDG nodes eliminated.
+/// - [func_remap]: dense remapping indexed by original `FuncId` (`#none` when pruned).
+struct TreeShakeStats {
+  funcs_before: int,
+  funcs_after: int,
+  funcs_removed: int,
+  regions_removed: int,
+  nodes_removed: int,
+  func_remap: [OptInt],
+}
+
+/// Internal reachability bit-vectors computed in one iterative $O(V + E)$ pass.
+///
+/// ## Fields
+/// - [funcs]: per-function liveness flag indexed by original `FuncId`.
+/// - [regions]: per-region liveness flag indexed by original `RegionId`.
+/// - [nodes]: per-node liveness flag indexed by original `NodeId`.
+/// - [live_funcs]: count of reachable functions.
+/// - [live_regions]: count of reachable regions.
+/// - [live_nodes]: count of reachable nodes.
+struct Reachability {
+  funcs: [bool],
+  regions: [bool],
+  nodes: [bool],
+  live_funcs: int,
+  live_regions: int,
+  live_nodes: int,
+}
+
+/// Result of `tree_shake_module` pairing compacted `ZirModule` and [TreeShakeStats].
+///
+/// ## Variants
+/// - [#ok]: tuple `(shaken_module, stats)`.
+/// - [#err]: structural `ZirError`.
+type TreeShakeRes = #ok((ZirModule, TreeShakeStats)) | #err(ZirError);
+
+/// Result of `tree_shake_with_rc` pairing compacted module, RC plan, and stats.
+///
+/// ## Variants
+/// - [#ok]: triple `(shaken_module, rc_plan, stats)`.
+/// - [#err]: structural or RC `ZirError`.
+type TreeShakeRcRes = #ok((ZirModule, ModuleRcPlan, TreeShakeStats)) | #err(ZirError);
+
+/// Result of `compute_reachable_funcs` returning per-function liveness flags.
+///
+/// ## Variants
+/// - [#ok]: boolean array indexed by original `FuncId`.
+/// - [#err]: structural `ZirError`.
+type ReachFuncsRes = #ok([bool]) | #err(ZirError);
+
+/// Returns the default root policy keeping `module.entry` and all exported functions.
+///
+/// ## Returns
+/// `#entryAndExported`.
+tree_shake_roots_entry_and_exported() -> TreeShakeRoots = #entryAndExported;
+
+/// Constructs an explicit root policy retaining strictly [roots] and their callees.
+///
+/// ## Params
+/// - [roots]: list of root `FuncId`s.
+///
+/// ## Returns
+/// `#explicit(roots)`.
+tree_shake_roots_explicit(roots: [int]) -> TreeShakeRoots = #explicit(roots);
+
+/// Returns `true` iff original function [func] survived tree-shaking ($O(1)$, zero-alloc).
+///
+/// ## Params
+/// - [stats]: compaction statistics.
+/// - [func]: original zero-based `FuncId`.
+///
+/// ## Returns
+/// `true` when `stats.func_remap[func]` is `#some(_)`.
+tree_shake_stats_is_reachable(stats: TreeShakeStats, func: int) -> bool = if func < 0
+  || func >= stats.func_remap.len { false } else {
+  mapped = stats.func_remap[func] else #outOfBounds -> #none;
+  match mapped { #none -> false, #some(_) -> true }
+};
+
+/// Returns the dense remapped `FuncId` for original [func], or `#none` if pruned ($O(1)$).
+///
+/// ## Params
+/// - [stats]: compaction statistics.
+/// - [func]: original zero-based `FuncId`.
+///
+/// ## Returns
+/// `#some(new_func_id)` when live, or `#none` when pruned or out of range.
+tree_shake_stats_remapped_func(stats: TreeShakeStats, func: int) -> OptInt = if func < 0
+  || func >= stats.func_remap.len { #none } else { stats.func_remap[func] else #outOfBounds -> #none };

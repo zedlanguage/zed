@@ -1,0 +1,249 @@
+//! Persistent-array elementwise cotangent addition loop and empty-array identity guards
+//! (`zed/selfhost/zir/ad_vjp/cotan_add_arr.zed`).
+//!
+//! Splits the array `Theta` and empty-array `Gamma` helpers from `crates/zed-zir/src/ad_vjp/cotan_add.rs` so
+//! both `cotan_add` modules stay strictly under `500` LOC.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/cotan_add.rs.
+
+import zir.builder.{param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import intern.interner.{SymId};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ad_vjp.builder.{
+  VjpBuilder,
+  vb_create_region,
+  vb_emit_const_ty,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_emit_theta,
+  vb_module,
+  vb_set_region_results,
+};
+
+import zir.ad_jvp.carrier_kink.{join_tangent_types};
+
+import span.types.{Span};
+
+/// Deferred completion state for one elementwise array cotangent addition loop.
+///
+/// ## Fields
+/// - [parent]: enclosing `RegionId` where outer `Gamma` is emitted.
+/// - [va]: left array `ValueId`.
+/// - [vb]: right array `ValueId`.
+/// - [len_a]: `ArrayLen(va)`.
+/// - [len_b]: `ArrayLen(vb)`.
+/// - [a_pos]: predicate `len_a > 0`.
+/// - [br_a_empty]: branch returning `vb` when `va` is empty.
+/// - [br_a_pos]: branch checking whether `vb` is non-empty.
+/// - [ap_params]: parameters of [br_a_pos].
+/// - [br_b_empty]: branch returning `va` when `vb` is empty.
+/// - [br_both]: branch running the elementwise `Theta` sum loop.
+/// - [both_params]: parameters of [br_both].
+/// - [theta_body]: `ThetaBody` region summing element `i`.
+/// - [tb_params]: parameters of [theta_body].
+/// - [out_arr_ty]: joined output `#array(elem_ty)`.
+struct ArrayAddFinish {
+  parent: int,
+  va: int,
+  vb: int,
+  len_a: int,
+  len_b: int,
+  a_pos: int,
+  br_a_empty: int,
+  br_a_pos: int,
+  ap_params: [int],
+  br_b_empty: int,
+  br_both: int,
+  both_params: [int],
+  theta_body: int,
+  tb_params: [int],
+  out_arr_ty: ZirType,
+}
+
+/// Setup output returned by [begin_array_add] for the elementwise loop body.
+///
+/// ## Fields
+/// - [b]: updated [VjpBuilder].
+/// - [fin]: saved [ArrayAddFinish] context.
+/// - [ga]: indexed element `a[i]` inside `fin.theta_body`.
+/// - [gb]: indexed element `b[i]` inside `fin.theta_body`.
+struct ArrayAddSetup { b: VjpBuilder, fin: ArrayAddFinish, ga: int, gb: int }
+
+/// Allocates empty-array guard branches and elementwise `ThetaBody` for persistent arrays.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [parent]: enclosing `RegionId`.
+/// - [va]: left array `ValueId`.
+/// - [ea]: left element [ZirType].
+/// - [vb]: right array `ValueId`.
+/// - [eb]: right element [ZirType].
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [ArrayAddSetup] containing updated builder, [ArrayAddFinish], and element values `(ga, gb)`.
+begin_array_add(
+  b: VjpBuilder,
+  parent: int,
+  va: int,
+  ea: ZirType,
+  vb: int,
+  eb: ZirType,
+  not_diff_atom: #none | #some(SymId),
+  span: Span,
+) -> ArrayAddSetup {
+  elem_ty = join_tangent_types(ea, eb, not_diff_atom);
+  out_arr_ty: ZirType = #array(elem_ty);
+  arr_a_ty: ZirType = #array(ea);
+  arr_b_ty: ZirType = #array(eb);
+  la = vb_emit_prim_ty(b, parent, #arrayLen, [va], #int, span);
+  lb = vb_emit_prim_ty(la.b, parent, #arrayLen, [vb], #int, span);
+  z0 = vb_emit_const_ty(lb.b, parent, #int(0), #int, span);
+  a_pos = vb_emit_prim_ty(z0.b, parent, #gt, [la.val, z0.val], #bool, span);
+  g_specs = [
+    param_spec_typed(#none, arr_a_ty),
+    param_spec_typed(#none, arr_b_ty),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, #int),
+  ];
+  g_specs3 = [
+    param_spec_typed(#none, arr_a_ty),
+    param_spec_typed(#none, arr_b_ty),
+    param_spec_typed(#none, #int),
+  ];
+  // Branch `a` empty: sparse identity `[] + b = b`.
+  r_ae = vb_create_region(a_pos.b, #gammaBranch, g_specs);
+  b1 = vb_set_region_results(r_ae.b, r_ae.rid, [r_ae.params[1] else #outOfBounds -> 0]);
+  // Branch `a` non-empty, sub-branch `b` empty: sparse identity `a + [] = a`.
+  r_ap = vb_create_region(b1, #gammaBranch, g_specs);
+  r_be = vb_create_region(r_ap.b, #gammaBranch, g_specs3);
+  b2 = vb_set_region_results(r_be.b, r_be.rid, [r_be.params[0] else #outOfBounds -> 0]);
+  // Both non-empty: iterate `0..len_a` summing `a[i] + b[i]` in a `Theta` loop.
+  r_both = vb_create_region(b2, #gammaBranch, g_specs3);
+  tb_specs = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, out_arr_ty),
+    param_spec_typed(#none, arr_a_ty),
+    param_spec_typed(#none, arr_b_ty),
+    param_spec_typed(#none, #int),
+  ];
+  r_tb = vb_create_region(r_both.b, #thetaBody, tb_specs);
+  idx = r_tb.params[0] else #outOfBounds -> 0;
+  ga = vb_emit_prim_ty(r_tb.b, r_tb.rid, #arrayGet, [r_tb.params[2] else #outOfBounds -> 0, idx], ea, span);
+  gb = vb_emit_prim_ty(ga.b, r_tb.rid, #arrayGet, [r_tb.params[3] else #outOfBounds -> 0, idx], eb, span);
+  fin = ArrayAddFinish(
+    parent:,
+    va:,
+    vb:,
+    len_a: la.val,
+    len_b: lb.val,
+    a_pos: a_pos.val,
+    br_a_empty: r_ae.rid,
+    br_a_pos: r_ap.rid,
+    ap_params: r_ap.params,
+    br_b_empty: r_be.rid,
+    br_both: r_both.rid,
+    both_params: r_both.params,
+    theta_body: r_tb.rid,
+    tb_params: r_tb.params,
+    out_arr_ty:,
+  );
+  ArrayAddSetup(b: gb.b, fin:, ga: ga.val, gb: gb.val)
+}
+
+/// Completes the `Theta` body and enclosing empty-array `Gamma` nodes for [fin].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [fin]: saved [ArrayAddFinish] context.
+/// - [elem_sum]: summed element `ValueId` emitted inside `fin.theta_body`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, final_array_val)`.
+finish_array_add(b: VjpBuilder, fin: ArrayAddFinish, elem_sum: int, span: Span) -> (VjpBuilder, int) {
+  th = emit_array_add_theta(b, fin, elem_sum, span);
+  b1 = vb_set_region_results(th[0], fin.br_both, [th[1]]);
+  z_b = vb_emit_const_ty(b1, fin.br_a_pos, #int(0), #int, span);
+  ap0 = fin.ap_params[0] else #outOfBounds -> 0;
+  ap1 = fin.ap_params[1] else #outOfBounds -> 0;
+  ap2 = fin.ap_params[2] else #outOfBounds -> 0;
+  ap3 = fin.ap_params[3] else #outOfBounds -> 0;
+  b_pos = vb_emit_prim_ty(z_b.b, fin.br_a_pos, #gt, [ap3, z_b.val], #bool, span);
+  inner = vb_emit_gamma(
+    b_pos.b,
+    fin.br_a_pos,
+    b_pos.val,
+    [ap0, ap1, ap2],
+    [fin.br_b_empty, fin.br_both],
+    [edge_fact_typed(fin.out_arr_ty)],
+    span,
+  );
+  b2 = vb_set_region_results(inner.b, fin.br_a_pos, [inner.vals[0] else #outOfBounds -> ap0]);
+  outer = vb_emit_gamma(
+    b2,
+    fin.parent,
+    fin.a_pos,
+    [fin.va, fin.vb, fin.len_a, fin.len_b],
+    [fin.br_a_empty, fin.br_a_pos],
+    [edge_fact_typed(fin.out_arr_ty)],
+    span,
+  );
+  (outer.b, outer.vals[0] else #outOfBounds -> fin.va)
+}
+
+/// Closes `fin.theta_body` and emits the `Theta` node inside `fin.br_both`.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [fin]: saved [ArrayAddFinish] context.
+/// - [elem_sum]: summed element `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, summed_array_val)`.
+local emit_array_add_theta(b: VjpBuilder, fin: ArrayAddFinish, elem_sum: int, span: Span) -> (
+  VjpBuilder,
+  int,
+) {
+  idx = fin.tb_params[0] else #outOfBounds -> 0;
+  acc = fin.tb_params[1] else #outOfBounds -> 0;
+  ta = fin.tb_params[2] else #outOfBounds -> 0;
+  tb = fin.tb_params[3] else #outOfBounds -> 0;
+  tlen = fin.tb_params[4] else #outOfBounds -> 0;
+  o1 = vb_emit_const_ty(b, fin.theta_body, #int(1), #int, span);
+  o2 = vb_emit_prim_ty(o1.b, fin.theta_body, #add, [idx, o1.val], #int, span);
+  o3 = vb_emit_prim_ty(o2.b, fin.theta_body, #arrayPush, [acc, elem_sum], fin.out_arr_ty, span);
+  o4 = vb_emit_prim_ty(o3.b, fin.theta_body, #lt, [o2.val, tlen], #bool, span);
+  b1 = vb_set_region_results(o4.b, fin.theta_body, [o4.val, o2.val, o3.val, ta, tb, tlen]);
+
+  z0 = vb_emit_const_ty(b1, fin.br_both, #int(0), #int, span);
+  init_acc = vb_emit_prim_ty(z0.b, fin.br_both, #arrayMake, [], fin.out_arr_ty, span);
+  bp0 = fin.both_params[0] else #outOfBounds -> 0;
+  bp1 = fin.both_params[1] else #outOfBounds -> 0;
+  bp2 = fin.both_params[2] else #outOfBounds -> 0;
+  m = vb_module(init_acc.b);
+  a_ty = match zir_edge_fact(m, bp0) { #some(f) -> f.ty, #none -> #unknown };
+  b_ty = match zir_edge_fact(m, bp1) { #some(f) -> f.ty, #none -> #unknown };
+  th = vb_emit_theta(
+    init_acc.b,
+    fin.br_both,
+    fin.theta_body,
+    [z0.val, init_acc.val, bp0, bp1, bp2],
+    [
+      edge_fact_typed(#int),
+      edge_fact_typed(fin.out_arr_ty),
+      edge_fact_typed(a_ty),
+      edge_fact_typed(b_ty),
+      edge_fact_typed(#int),
+    ],
+    span,
+  );
+  (th.b, th.vals[1] else #outOfBounds -> init_acc.val)
+}

@@ -1,0 +1,324 @@
+//! S-expression parsers for the `(regions ...)` and `(funcs ...)` sections of canonical ZIR text.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_parse_nodes.rs (`parse_regions_section`, `parse_id_vec`,
+//! `parse_funcs_section`). `parse_const_val` and `parse_span` live in `zir.codec_text_lex_ext`.
+
+import zir.codec_text_lex.{
+  TextLexer,
+  text_lexer_err,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_bool,
+  text_lexer_parse_prefixed_id,
+  text_lexer_peek_rparen,
+};
+
+import zir.codec_text_lex_ext.{parse_span, text_lexer_next_string};
+
+import zir.codec_text_parse.frames.{expect_head};
+
+import zir.error.{CodecError};
+
+import zir.ir.{FuncDef, Region, RegionKind, ZirModule};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import num.error.{int_dec_str};
+
+/// Parses `(kw pN pM ...)` into the list of handle indices with prefix [prefix].
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the list's `(`.
+/// - [kw]: Required head keyword (`params`, `nodes`, or `results`).
+/// - [prefix]: Handle prefix letter (`v` or `n`).
+///
+/// ## Returns
+/// `(lexer, ids)`, or `#err(CodecError)`.
+parse_id_vec(lex: TextLexer, kw: Utf8String, prefix: Utf8String) -> (TextLexer, [int]) | #err(CodecError) {
+  match expect_head(lex, kw) {
+    #err(e) -> #err(e),
+    l1 -> {
+      st = loop {
+        initial .cur = l1;
+        initial .out: [int] = [];
+        initial .done = false;
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while !done && ok;
+        (l2, is_rp) = text_lexer_peek_rparen(cur);
+        if is_rp {
+          cur' = l2;
+          done' = true;
+        } else {
+          match text_lexer_parse_prefixed_id(l2, prefix) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (l3, id) -> {
+              cur' = l3;
+              out' = out.push(id);
+            },
+          };
+        };
+      };
+      if !st.ok { #err(st.err_val) } else {
+        match text_lexer_expect_rparen(st.cur) { #err(e) -> #err(e), l4 -> (l4, st.out) }
+      }
+    },
+  }
+}
+
+/// Parses the `(kind ...)` clause of a region entry, including its closing `)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(kind`.
+local parse_region_kind(lex: TextLexer) -> (TextLexer, RegionKind) | #err(CodecError) {
+  match expect_head(lex, "kind") {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_next_atom(l1) {
+      #err(e) -> #err(e),
+      (l2, tok) -> {
+        kind: RegionKind | #err(CodecError) = match tok {
+          "function" -> #function,
+          "lambda" -> #lambda,
+          "gamma-branch" -> #gammaBranch,
+          "theta-body" -> #thetaBody,
+          "else-body" -> #elseBody,
+          "else-handler" -> #elseHandler,
+          "par-bool-branch" -> #parBoolBranch,
+          "par-fork-branch" -> #parForkBranch,
+          "dag-chunk" -> #dagChunk,
+          other -> #err(text_lexer_err(l2, "unknown region kind `" ++ other ++ "`")),
+        };
+        match kind {
+          #err(e) -> #err(e),
+          k -> match text_lexer_expect_rparen(l2) { #err(e) -> #err(e), l3 -> (l3, k) },
+        }
+      },
+    },
+  }
+}
+
+/// Parses one `(rK (kind ...) (params ...) (nodes ...) (results ...))` region entry.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the entry's `(`.
+/// - [expected]: Required region id.
+local parse_one_region(lex: TextLexer, expected: int) -> (TextLexer, Region) | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l0 -> match text_lexer_parse_prefixed_id(l0, "r") {
+      #err(e) -> #err(e),
+      (l1, got) -> if got != expected {
+        #err(
+          text_lexer_err(
+            l1,
+            "expected region id r" ++ int_dec_str(expected) ++ ", got r" ++ int_dec_str(got),
+          ),
+        )
+      } else {
+        match parse_region_kind(l1) {
+          #err(e) -> #err(e),
+          (l2, kind) -> match parse_id_vec(l2, "params", "v") {
+            #err(e) -> #err(e),
+            (l3, params) -> match parse_id_vec(l3, "nodes", "n") {
+              #err(e) -> #err(e),
+              (l4, nodes) -> match parse_id_vec(l4, "results", "v") {
+                #err(e) -> #err(e),
+                (l5, results) -> match text_lexer_expect_rparen(l5) {
+                  #err(e) -> #err(e),
+                  l6 -> (l6, Region(kind:, params:, nodes:, results:)),
+                },
+              },
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Parses `(regions (r0 ...) (r1 ...) ...)` and appends the regions to [m]; ids must be dense from `r0`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(regions`.
+/// - [m]: Module receiving the regions.
+///
+/// ## Returns
+/// `(lexer, module)`, or `#err(CodecError)`.
+parse_regions_section(lex: TextLexer, m: ZirModule) -> (TextLexer, ZirModule) | #err(CodecError) {
+  match expect_head(lex, "regions") {
+    #err(e) -> #err(e),
+    l1 -> {
+      st = loop {
+        initial .cur = l1;
+        initial .regions = m.regions;
+        initial .expected = 0;
+        initial .done = false;
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while !done && ok;
+        (l2, is_rp) = text_lexer_peek_rparen(cur);
+        if is_rp {
+          cur' = l2;
+          done' = true;
+        } else {
+          match parse_one_region(l2, expected) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (l3, region) -> {
+              cur' = l3;
+              regions' = regions.push(region);
+              expected' = expected + 1;
+            },
+          };
+        };
+      };
+      if !st.ok { #err(st.err_val) } else {
+        match text_lexer_expect_rparen(st.cur) {
+          #err(e) -> #err(e),
+          l4 -> (l4, m with { regions = st.regions }),
+        }
+      }
+    },
+  }
+}
+
+/// Parses the `(name "...") (body rB) (exported b)` clauses of a function entry.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(name`.
+/// - [it]: Interner receiving the function name.
+///
+/// ## Returns
+/// `(lexer, interner, name, body, exported)`, or `#err(CodecError)`.
+local parse_func_clauses(lex: TextLexer, it: StringInterner) -> (TextLexer, StringInterner, SymId, int, bool)
+  | #err(CodecError) {
+  match expect_head(lex, "name") {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_next_string(l1) {
+      #err(e) -> #err(e),
+      (l2, name_str) -> match text_lexer_expect_rparen(l2) {
+        #err(e) -> #err(e),
+        l3 -> match expect_head(l3, "body") {
+          #err(e) -> #err(e),
+          l4 -> match text_lexer_parse_prefixed_id(l4, "r") {
+            #err(e) -> #err(e),
+            (l5, body) -> match text_lexer_expect_rparen(l5) {
+              #err(e) -> #err(e),
+              l6 -> match expect_head(l6, "exported") {
+                #err(e) -> #err(e),
+                l7 -> match text_lexer_parse_bool(l7) {
+                  #err(e) -> #err(e),
+                  (l8, exported) -> match text_lexer_expect_rparen(l8) {
+                    #err(e) -> #err(e),
+                    l9 -> {
+                      (i1, name) = interner_intern(it, name_str);
+                      (l9, i1, name, body, exported)
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses one `(fK (name ...) (body ...) (exported ...) (span ...))` function entry.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the entry's `(`.
+/// - [it]: Interner receiving the function name.
+/// - [expected]: Required function id.
+local parse_one_func(lex: TextLexer, it: StringInterner, expected: int) -> (
+  TextLexer,
+  StringInterner,
+  FuncDef,
+)
+  | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l0 -> match text_lexer_parse_prefixed_id(l0, "f") {
+      #err(e) -> #err(e),
+      (l1, got) -> if got != expected {
+        #err(
+          text_lexer_err(l1, "expected func id f" ++ int_dec_str(expected) ++ ", got f" ++ int_dec_str(got)),
+        )
+      } else {
+        match parse_func_clauses(l1, it) {
+          #err(e) -> #err(e),
+          (l2, i2, name, body, exported) -> match parse_span(l2) {
+            #err(e) -> #err(e),
+            (l3, span) -> match text_lexer_expect_rparen(l3) {
+              #err(e) -> #err(e),
+              l4 -> (l4, i2, FuncDef(name:, body:, exported:, span:)),
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Parses `(funcs (f0 ...) (f1 ...) ...)` and appends the functions to [m]; ids must be dense from `f0`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(funcs`.
+/// - [m]: Module receiving the functions.
+/// - [it]: Interner receiving function names.
+///
+/// ## Returns
+/// `(lexer, module, interner)`, or `#err(CodecError)`.
+parse_funcs_section(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  match expect_head(lex, "funcs") {
+    #err(e) -> #err(e),
+    l1 -> {
+      st = loop {
+        initial .cur = l1;
+        initial .funcs = m.funcs;
+        initial .ints = it;
+        initial .expected = 0;
+        initial .done = false;
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while !done && ok;
+        (l2, is_rp) = text_lexer_peek_rparen(cur);
+        if is_rp {
+          cur' = l2;
+          done' = true;
+        } else {
+          match parse_one_func(l2, ints, expected) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (l3, i3, f) -> {
+              cur' = l3;
+              ints' = i3;
+              funcs' = funcs.push(f);
+              expected' = expected + 1;
+            },
+          };
+        };
+      };
+      if !st.ok { #err(st.err_val) } else {
+        match text_lexer_expect_rparen(st.cur) {
+          #err(e) -> #err(e),
+          l4 -> (l4, m with { funcs = st.funcs }, st.ints),
+        }
+      }
+    },
+  }
+}

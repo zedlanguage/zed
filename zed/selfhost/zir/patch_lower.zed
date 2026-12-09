@@ -1,0 +1,302 @@
+//! Strictly iterative $O(E)$ RVSDG lowering entry points for validated [PatchPlan] and [SplicePlan]
+//! descriptors (`zed/selfhost/zir/patch_lower.zed`).
+//!
+//! Mirrors `lower_patch_plan_to_zir`, `lower_splice_plan_to_zir`, and `build_patch_driver` from
+//! `crates/zed-zir/src/patch_lower.rs` 1-to-1: validates plans, verifies α-invariant BLAKE3 digests,
+//! dispatches static and dynamic RVSDG driver generation across `Map`, `RankArray`, `Seq`, and lazy
+//! `FunctionOverride`, and verifies structural validity, writes proven alias facts, and verifies Perceus RC
+//! balance.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower.rs
+
+import zir.builder.{ParamSpec, param_spec_named};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{FuncDef, Region, ZirModule};
+
+import zir.patch.{DynamicPatchSpec, PatchPlan, SplicePlan};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+import zir.patch_dynamic_lower.{emit_dynamic_patch_driver};
+
+import zir.patch_hash.{compute_patch_lowered_digest, patch_plan_verify_digest};
+
+import zir.theta_lower.{
+  ZirAppender,
+  appender_begin_function,
+  appender_new,
+  appender_set_region_results,
+  appender_take_err,
+};
+
+import zir.patch_lower.fn_overlay.{build_fn_patch_driver};
+
+import zir.patch_lower.types.{
+  LowerAtoms,
+  PatchLoweredIr,
+  lower_atoms_custom_sorted,
+  collection_type,
+  lower_atoms_new,
+  pure_fact,
+  result_fact,
+};
+
+import zir.patch_lower_map.{lower_map_patch};
+
+import zir.patch_lower_rank.{lower_rank_patch, lower_rank_splice};
+
+import zir.patch_lower_seq.{lower_seq_patch, lower_seq_splice};
+
+import zir.patch_validate.{validate_patch_plan, validate_splice_plan};
+
+import zir.patch_validate.error.{PatchPlanError, PatchUnitRes};
+
+import intern.interner.{StringInterner, interner_intern, sym_id};
+
+import span.types.{span_synthetic};
+
+/// Result of lowering a [PatchPlan] or [SplicePlan] into a [ZirModule].
+///
+/// ## Variants
+/// - [#ok]: triple `(updated_module, updated_interner, lowered_bundle)`.
+/// - [#err]: validation, digest-mismatch, ZIR, or RC-balance [PatchPlanError].
+type LowerPatchRes = #ok((ZirModule, StringInterner, PatchLoweredIr)) | #err(PatchPlanError);
+
+/// Internal result of emitting the target-specific driver function into [ZirModule].
+///
+/// ## Variants
+/// - [#ok]: 4-tuple `(updated_module, driver_fn, updated_atoms, updated_interner)`.
+/// - [#err]: [PatchPlanError].
+type DriverBuildRes = #ok((ZirModule, int, LowerAtoms, StringInterner)) | #err(PatchPlanError);
+
+/// Returns a sentinel [FuncDef] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Default [FuncDef] used as a bounds-check fallback value.
+local func_def_sentinel() -> FuncDef = FuncDef(
+  name: sym_id(0),
+  body: 0,
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Returns a sentinel [Region] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Empty [Region] used as a bounds-check fallback value.
+local region_sentinel() -> Region {
+  empty_ids: [int] = [];
+  Region(kind: #function, params: empty_ids, nodes: empty_ids, results: empty_ids)
+}
+
+/// Validates `spec.update_lambda` handle bounds and `(old, payload) -> new` arity in [module].
+///
+/// ## Params
+/// - [module]: host [ZirModule] expected to contain `update_lambda`.
+/// - [spec]: dynamic batch descriptor.
+///
+/// ## Returns
+/// `#ok(())` when absent or valid, or `#err(#invalidDynamicPatch(...))`.
+local validate_dynamic_update_lambda(
+  module: ZirModule,
+  spec: DynamicPatchSpec,
+) -> PatchUnitRes = match spec.update_lambda {
+  #none -> #ok(()),
+  #some(fid) -> if fid < 0 || fid >= module.funcs.len {
+    #err(#invalidDynamicPatch("dynamic patch update_lambda FuncId out of bounds in module"))
+  } else {
+    fdef = module.funcs[fid] else #outOfBounds -> func_def_sentinel();
+    if fdef.body < 0 || fdef.body >= module.regions.len {
+      #err(#invalidDynamicPatch("dynamic patch update_lambda body region out of bounds"))
+    } else {
+      body = module.regions[fdef.body] else #outOfBounds -> region_sentinel();
+      if body.params.len != 2 || body.results.len != 1 {
+        #err(#invalidDynamicPatch("dynamic patch update_lambda must have signature (old, payload) -> new"))
+      } else { #ok(()) }
+    }
+  },
+};
+
+/// Emits the appropriate static, dynamic, or lazy function-overlay driver into [module].
+///
+/// ## Params
+/// - [module]: destination [ZirModule].
+/// - [plan]: validated [PatchPlan].
+/// - [atoms]: initialized [LowerAtoms].
+/// - [interner]: active string interner.
+///
+/// ## Returns
+/// `#ok((next_module, driver_fn, next_atoms, next_interner))` or `#err(PatchPlanError)`.
+local emit_driver_for_plan(
+  module: ZirModule,
+  plan: PatchPlan,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+) -> DriverBuildRes = match plan.dynamic_delta {
+  #some(spec) -> if plan.target_kind == #functionOverride {
+    #err(#invalidDynamicPatch("FunctionOverride dynamic delta lowering is not supported"))
+  } else {
+    match validate_dynamic_update_lambda(module, spec) {
+      #err(e) -> #err(e),
+      #ok(_) -> {
+        app1, int1, fid = emit_dynamic_patch_driver(appender_new(module), plan, spec, atoms, interner);
+        match appender_take_err(app1) { #err(ze) -> #err(#zir(ze)), m1 -> #ok((m1, fid, atoms, int1)) }
+      },
+    }
+  },
+  #none -> if plan.target_kind == #functionOverride {
+    match build_fn_patch_driver(module, plan, atoms, interner) {
+      #err(ze) -> #err(#zir(ze)),
+      #ok(res) -> #ok(res),
+    }
+  } else {
+    app1, atoms1, int1, fid = build_patch_driver(appender_new(module), plan, atoms, interner);
+    match appender_take_err(app1) { #err(ze) -> #err(#zir(ze)), m1 -> #ok((m1, fid, atoms1, int1)) }
+  },
+};
+
+/// Finalizes a lowered [ZirModule]: sets the default entry, validates ZIR structure, plans RC, writes the
+/// proven alias facts, verifies RC balance, and seals the framed [PatchLoweredIr] BLAKE3 digest.
+///
+/// ## Params
+/// - [module]: module containing the emitted driver function.
+/// - [plan]: source [PatchPlan].
+/// - [driver_fn]: emitted driver `FuncId`.
+/// - [atoms]: completed [LowerAtoms] (including custom atoms).
+/// - [interner]: updated string interner.
+///
+/// ## Returns
+/// `#ok((final_module, interner, lowered_ir))` or `#err(PatchPlanError)`.
+local seal_lowered_module(
+  module: ZirModule,
+  plan: PatchPlan,
+  driver_fn: int,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+) -> LowerPatchRes {
+  m_entry = match module.entry { #none -> module with { entry = #some(driver_fn) }, #some(_) -> module };
+  match validate_module(m_entry) {
+    #err(ze) -> #err(#zir(ze)),
+    #ok -> match plan_module_rc(m_entry) {
+      #err(re) -> #err(#rcPlan(re)),
+      #ok(rc_plan) -> {
+        m_alias = apply_alias_facts(m_entry, rc_plan);
+        match verify_rc_balance(m_alias, rc_plan) {
+          #err(re) -> #err(#rcPlan(re)),
+          #ok -> match alpha_hash_module(m_alias, interner) {
+            #err(ze) -> #err(#zir(ze)),
+            mod_hash -> {
+              digest = compute_patch_lowered_digest(plan.digest, driver_fn, mod_hash);
+              lowered = PatchLoweredIr(
+                plan:,
+                driver_fn:,
+                exists_atom: atoms.exists,
+                missing_atom: atoms.missing,
+                oob_atom: atoms.oob,
+                custom_atoms: lower_atoms_custom_sorted(atoms),
+                rc_plan:,
+                digest:,
+              );
+              #ok((m_alias, interner, lowered))
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Validates [plan], verifies its α-invariant digest, appends an $O(E)$ structured RVSDG driver into
+/// [module], and verifies ZIR structural validity plus Perceus RC balance.
+///
+/// ## Params
+/// - [module]: target [ZirModule] to extend.
+/// - [plan]: candidate [PatchPlan] (static or dynamic).
+/// - [interner]: active string interner.
+///
+/// ## Returns
+/// `#ok((updated_module, updated_interner, PatchLoweredIr))` or `#err(PatchPlanError)`.
+lower_patch_plan_to_zir(
+  module: ZirModule,
+  plan: PatchPlan,
+  interner: StringInterner,
+) -> LowerPatchRes = match validate_patch_plan(plan) {
+  #err(e) -> #err(e),
+  #ok(_) -> if !patch_plan_verify_digest(plan, interner) { #err(#digestMismatch) } else {
+    int1, atoms = lower_atoms_new(interner);
+    match emit_driver_for_plan(module, plan, atoms, int1) {
+      #err(e) -> #err(e),
+      #ok(built) -> seal_lowered_module(built[0], plan, built[1], built[2], built[3]),
+    }
+  },
+};
+
+/// Validates and lowers a [SplicePlan] into [module].
+///
+/// ## Params
+/// - [module]: target [ZirModule] to extend.
+/// - [plan]: candidate [SplicePlan].
+/// - [interner]: active string interner.
+///
+/// ## Returns
+/// `#ok((updated_module, updated_interner, PatchLoweredIr))` or `#err(PatchPlanError)`.
+lower_splice_plan_to_zir(
+  module: ZirModule,
+  plan: SplicePlan,
+  interner: StringInterner,
+) -> LowerPatchRes = match validate_splice_plan(plan) {
+  #err(e) -> #err(e),
+  #ok(_) -> lower_patch_plan_to_zir(module, plan.inner, interner),
+};
+
+/// Emits a static single-parameter `(target) -> result` RVSDG driver for `Map`, `RankArray`, or `Seq`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [plan]: static [PatchPlan] (non-`FunctionOverride`).
+/// - [atoms]: active [LowerAtoms].
+/// - [interner]: active string interner.
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, driver_func_id)`.
+local build_patch_driver(a: ZirAppender, plan: PatchPlan, atoms: LowerAtoms, interner: StringInterner) -> (
+  ZirAppender,
+  LowerAtoms,
+  StringInterner,
+  int,
+) {
+  fn_label = match plan.op_kind { #patch -> "__zed_patch_driver", #splice -> "__zed_splice_driver" };
+  it1, fn_sym = interner_intern(interner, fn_label);
+  it2, target_sym = interner_intern(it1, "target");
+  coll_ty = collection_type(plan, atoms);
+  coll_fact = pure_fact(coll_ty, #linear);
+  out_fact = result_fact(plan, coll_ty, atoms);
+  params: [ParamSpec] = [param_spec_named(target_sym, coll_fact)];
+  a1, fid, body, pvals = appender_begin_function(a, fn_sym, params, true, plan.span);
+  p0 = pvals[0] else #outOfBounds -> 0;
+  // Dispatch to the collection-specific static lowerer.
+  a2, atoms2, int2, res = match plan.op_kind {
+    #patch -> match plan.target_kind {
+      #map -> lower_map_patch(a1, body, p0, plan, coll_fact, atoms, it2),
+      #rankArray -> lower_rank_patch(a1, body, p0, plan, coll_fact, out_fact, atoms, it2),
+      #seq -> lower_seq_patch(a1, body, p0, plan, coll_fact, atoms, it2),
+      #functionOverride -> (a1, atoms, it2, p0),
+    },
+    #splice -> match plan.target_kind {
+      #rankArray -> lower_rank_splice(a1, body, p0, plan, coll_fact, out_fact, atoms, it2),
+      #seq -> lower_seq_splice(a1, body, p0, plan, coll_fact, out_fact, atoms, it2),
+      // Splice plans with other targets are rejected by `validate_splice_plan`; Rust returns the input.
+      (#map | #functionOverride) -> (a1, atoms, it2, p0),
+    },
+  };
+  a3 = appender_set_region_results(a2, body, [res]);
+  (a3, atoms2, int2, fid)
+}

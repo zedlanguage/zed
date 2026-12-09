@@ -1,0 +1,313 @@
+//! Iterative α-invariant BLAKE3 hashing for [NodeRemapInfo](remap.zed) and [ZirInjectivityCert](remap.zed).
+//!
+//! Mirrors: crates/zed-zir/src/remap_hash.rs
+
+import zir.remap.{
+  BitSwizzleDetail,
+  NodeRemapInfo,
+  RemapMoveKind,
+  ZirEdgeInvertibility,
+  ZirInjectivityCert,
+  ZirProofGrade,
+  ZirRemapOp,
+  ZirWitnessDetail,
+  zir_catalog_entry_number,
+};
+
+import hash.digest.{Digest};
+
+import zir.hash_facts_core.{hash_int};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath_hash.{hash_transform};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import num.int.{int_to_zed};
+
+import num.rat.{Rat};
+
+import zir.arr.{get_int};
+
+/// Domain framing tag for one [NodeRemapInfo](remap.zed) record (`0x68`).
+local TAG_NODE_REMAP = 104;
+
+/// Canonical certificate domain tag string matching `CERT_HASH_DOMAIN_TAG`.
+local CERT_HASH_DOMAIN_TAG = "zed.zir.injectivity_cert.v1";
+
+/// Computes a canonical, interning-order-independent `#cert` `Digest` for [root].
+///
+/// ## Params
+/// - [root]: Root [ZirInjectivityCert](remap.zed).
+/// - [interner]: Module string `StringInterner`.
+///
+/// ## Returns
+/// Canonical BLAKE3-256 `Digest` matching `remap_hash::hash_cert_canonical` bit-for-bit.
+hash_cert_canonical(root: ZirInjectivityCert, interner: StringInterner) -> Digest {
+  h0 = hasher_new(#cert).write_str(CERT_HASH_DOMAIN_TAG);
+  hash_cert_iter(h0, root, interner, false).finish
+}
+
+/// Builds a `NodeId -> index` table over `m.remaps` (zero entries when empty).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Map `NodeId -> index` into `m.remaps`.
+build_remap_index(m: ZirModule) -> Map(int, int) {
+  loop idx {
+    initial mp: Map(int, int) = Map();
+    while idx < m.remaps.len;
+    mp' = match m.remaps[idx] { #outOfBounds -> mp, info -> mp.set(info.node, idx) };
+    mp
+  }
+}
+
+/// Hashes [info] α-invariantly into [h] without hashing raw `NodeId` or `SymId` integers.
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [info]: Target [NodeRemapInfo](remap.zed).
+/// - [interner]: Module string `StringInterner`.
+///
+/// ## Returns
+/// Updated `Hasher`.
+hash_node_remap(h: Hasher, info: NodeRemapInfo, interner: StringInterner) -> Hasher {
+  h1 = hash_remap_op(h.write_tag(TAG_NODE_REMAP), info.op);
+  h2 = hash_transform(h1, info.lineage);
+  pol = match info.empty_level_policy { #preserveEmpty -> 0, #dropExplicit -> 1 };
+  h3 = h2.write_tag(pol).write_bool(info.may_collide);
+  match info.cert {
+    #none -> h3.write_tag(0),
+    #some(cert) -> hash_cert_iter(h3.write_tag(1), cert, interner, true),
+  }
+}
+
+/// Hashes one [ZirRemapOp](remap.zed) tag and payload into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [op]: Target [ZirRemapOp](remap.zed).
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_remap_op(h: Hasher, op: ZirRemapOp) -> Hasher = match op {
+  #reindex(rm) -> hash_move_kind(h.write_tag(0), rm.move_kind).write_bool(rm.has_val_fn),
+  #group -> h.write_tag(1),
+  #discard(top_down) -> h.write_tag(2).write_bool(top_down),
+  #inverse -> h.write_tag(3),
+  #image -> h.write_tag(4),
+  #classes(mode) -> h
+    .write_tag(5)
+    .write_tag(match mode { #pairSeq -> 0, #pairSet -> 1, #linkMap -> 2, #adjMap -> 3 }),
+};
+
+/// Hashes a [RemapMoveKind](remap.zed) tag and payload into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [kind]: Target [RemapMoveKind](remap.zed).
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_move_kind(h: Hasher, kind: RemapMoveKind) -> Hasher = match kind {
+  #repack -> h.write_tag(0),
+  #widen -> h.write_tag(1),
+  #truncate(reduced) -> h.write_tag(2).write_bool(reduced),
+};
+
+/// Iteratively hashes [root] and all nested `sub_witnesses` in preorder into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [root]: Root [ZirInjectivityCert](remap.zed).
+/// - [interner]: Module string `StringInterner`.
+/// - [include_embedded_digest]: `true` when hashing inside a module node remap.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_cert_iter(
+  h: Hasher,
+  root: ZirInjectivityCert,
+  interner: StringInterner,
+  include_embedded_digest: bool,
+) -> Hasher {
+  empty_stk: [ZirInjectivityCert] = [];
+  loop {
+    initial stk: [ZirInjectivityCert] = [root];
+    initial cur = h;
+    while stk.len > 0;
+    (rest, cert) = stk.pop() else #empty -> (empty_stk, root);
+    h1 = cur
+      .write_u32(cert.catalog_version)
+      .write_tag(zir_catalog_entry_number(cert.entry))
+      .write_tag(invertibility_tag(cert.invertibility))
+      .write_bool(cert.requires_collision_atom);
+    h2 = if include_embedded_digest then h1.write_digest(cert.digest) else h1;
+    cur' = hash_detail(h2, cert.detail, interner).write_u64(cert.sub_witnesses.len);
+    stk' = loop i {
+      initial st = rest;
+      while i < cert.sub_witnesses.len;
+      idx = cert.sub_witnesses.len - 1 - i;
+      st' = st.push(cert.sub_witnesses[idx] else #outOfBounds -> root);
+      st
+    };
+    cur
+  }
+}
+
+/// Maps [inv] to its canonical hash tag byte (`1..=4`).
+///
+/// ## Params
+/// - [inv]: [ZirEdgeInvertibility](remap.zed) tier.
+///
+/// ## Returns
+/// Tag byte in `1..=4`.
+local invertibility_tag(inv: ZirEdgeInvertibility) -> int = match inv {
+  #bijective -> 1,
+  #injective -> 2,
+  #finitelyInvertible -> 3,
+  #backlinked -> 4,
+};
+
+/// Maps [g] to its canonical hash tag byte (`1..=7`).
+///
+/// ## Params
+/// - [g]: [ZirProofGrade](remap.zed) variant.
+///
+/// ## Returns
+/// Tag byte in `1..=7`.
+local grade_tag(g: ZirProofGrade) -> int = match g {
+  #axiom -> 1,
+  #checkedExhaustive -> 2,
+  #proved -> 3,
+  #bounded -> 4,
+  #obligated -> 5,
+  #assumed -> 6,
+  #unknown -> 7,
+};
+
+/// Hashes exact rational [r] as `(num, den)` exact integers into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [r]: Exact `Rat`.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_rat(h: Hasher, r: Rat) -> Hasher = hash_int(hash_int(h, int_to_zed(r.num)), int_to_zed(r.den));
+
+/// Hashes a framed slice of `u32` integers matching `Hasher::write_slice`.
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [xs]: Slice elements.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_u32_slice(h: Hasher, xs: [int]) -> Hasher = h.write_slice(
+  xs.len,
+  (hh, i) -> hh.write_u32(get_int(xs, i, 0)),
+);
+
+/// Hashes a framed slice of `u64` integers matching `Hasher::write_slice`.
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [xs]: Slice elements.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_u64_slice(h: Hasher, xs: [int]) -> Hasher = h.write_slice(
+  xs.len,
+  (hh, i) -> hh.write_u64(get_int(xs, i, 0)),
+);
+
+/// Hashes one [ZirWitnessDetail](remap.zed) variant into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [detail]: Target [ZirWitnessDetail](remap.zed).
+/// - [interner]: Module string `StringInterner`.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_detail(h: Hasher, detail: ZirWitnessDetail, interner: StringInterner) -> Hasher = match detail {
+  #identity -> h.write_tag(1),
+  #tagged(sym) -> h.write_tag(2).write_str(interner_resolve_or_empty(interner, sym)),
+  #permutation(order) -> hash_u32_slice(h.write_tag(3), order),
+  #componentProduct(groups) -> h.write_tag(4).write_u32(groups),
+  #residue(arity) -> h.write_tag(5).write_u32(arity),
+  #monotoneIntAffine(sl, off) -> hash_int(hash_int(h.write_tag(6), sl), off),
+  #monotoneRatAffine(sl, off) -> hash_rat_affine_detail(h, sl, off),
+  #monotonePower(exp) -> h.write_tag(8).write_u32(exp),
+  #piecewiseMonotone(bc) -> h.write_tag(9).write_u32(bc),
+  #contiguousMod(m) -> hash_int(h.write_tag(10), m),
+  #euclideanStride(s) -> hash_int(h.write_tag(11), s),
+  #euclideanUnpack(d) -> hash_int(h.write_tag(12), d),
+  #affineRank(rk, rw) -> h.write_tag(13).write_u32(rk).write_u32(rw),
+  #verifiedCall(tid, g) -> h.write_tag(14).write_u32(tid).write_tag(grade_tag(g)),
+  #uniqueField(uf) -> hash_unique_field_detail(
+    h,
+    interner_resolve_or_empty(interner, uf.field),
+    uf.grade,
+    uf.transactional,
+  ),
+  #exhaustiveLiteral(ec) -> h.write_tag(16).write_u32(ec),
+  #bitSwizzle(bs) -> hash_bit_swizzle_detail(h, bs),
+};
+
+/// Hashes an Entry-10 [BitSwizzleDetail](remap.zed) payload under tag `17`.
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [bs]: [BitSwizzleDetail](remap.zed) witness.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_bit_swizzle_detail(h: Hasher, bs: BitSwizzleDetail) -> Hasher {
+  h1 = hash_u64_slice(
+    hash_u64_slice(h.write_tag(17).write_tag(bs.width_bits), bs.basis_masks),
+    bs.inverse_masks,
+  );
+  match bs.outer_affine {
+    #none -> h1.write_tag(0),
+    #some(stride, offset) -> hash_int(hash_int(h1.write_tag(1), stride), offset),
+  }
+}
+
+/// Hashes a `#monotoneRatAffine` detail (`tag 7` + slope + offset).
+///
+/// ## Params
+/// - [h]: Hasher state.
+/// - [slope]: Rational slope.
+/// - [offset]: Rational offset.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_rat_affine_detail(h: Hasher, slope: Rat, offset: Rat) -> Hasher {
+  hash_rat(hash_rat(h.write_tag(7), slope), offset)
+}
+
+/// Hashes a `#uniqueField` detail (`tag 15` + field name + grade + transactional flag).
+///
+/// ## Params
+/// - [h]: Hasher state.
+/// - [field]: Resolved field name.
+/// - [grade]: Proof grade.
+/// - [transactional]: Whether the uniqueness holds only transactionally.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_unique_field_detail(
+  h: Hasher,
+  field: Utf8String,
+  grade: ZirProofGrade,
+  transactional: bool,
+) -> Hasher {
+  h.write_tag(15).write_str(field).write_tag(grade_tag(grade)).write_bool(transactional)
+}

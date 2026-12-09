@@ -1,0 +1,386 @@
+//! Atom-set lattice, condensed direct call graph, and SCC worklist for outcome-conditioned argument
+//! restitution (§2.4.1).
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes_atoms.rs
+//!
+//! Symbol sets are arrays of [SymId] kept sorted by `raw` and deduplicated, matching the iteration order of
+//! Rust `BTreeSet<SymId>`. The region atom-set solver of the Rust file lives in `rc_outcomes_sets`.
+
+import ds.bitset.{BitSet, bitset_insert, bitset_remove, bitset_with_capacity};
+
+import ds.graph.{
+  DiGraph,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_reverse,
+  digraph_successors,
+};
+
+import ds.id.{NodeId, node_id};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{SymId, sym_id};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+import zir.ir.{FuncDef, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import span.types.{span_synthetic};
+
+/// Possible returned atom tags of a region.
+///
+/// ## Fields
+/// - [atoms]: Concrete atom symbols, sorted by `raw` and deduplicated.
+/// - [unknown]: `true` when an atom outside [atoms] may be returned.
+struct AtomSet { atoms: [SymId], unknown: bool }
+
+/// Empty [AtomSet] (Rust `AtomSet::default`).
+///
+/// ## Returns
+/// [AtomSet] with no atoms and `unknown = false`.
+atom_set_empty() -> AtomSet = AtomSet(atoms: [], unknown: false);
+
+/// Conservative [AtomSet] that may return any atom (Rust `AtomSet::unknown`).
+///
+/// ## Returns
+/// [AtomSet] with no atoms and `unknown = true`.
+atom_set_unknown() -> AtomSet = AtomSet(atoms: [], unknown: true);
+
+/// Singleton [AtomSet] holding [sym] (Rust `AtomSet::exact`).
+///
+/// ## Params
+/// - [sym]: Concrete atom symbol.
+///
+/// ## Returns
+/// [AtomSet] `{sym}` with `unknown = false`.
+atom_set_exact(sym: SymId) -> AtomSet = AtomSet(atoms: [sym], unknown: false);
+
+/// Returns `true` iff [sym] is one of the enumerated atoms of [a].
+///
+/// ## Params
+/// - [a]: Target [AtomSet].
+/// - [sym]: Atom symbol.
+///
+/// ## Returns
+/// `true` iff `a.atoms` contains [sym].
+atom_set_contains(a: AtomSet, sym: SymId) -> bool = sym_set_contains(a.atoms, sym);
+
+/// Merges [other] into [dst] (Rust `AtomSet::merge_from`).
+///
+/// ## Params
+/// - [dst]: Accumulator [AtomSet].
+/// - [other]: Incoming [AtomSet].
+///
+/// ## Returns
+/// `(merged, changed)` where `changed` is `true` iff an atom or the unknown flag was added.
+atom_set_merge_from(dst: AtomSet, other: AtomSet) -> (AtomSet, bool) {
+  merged = sym_set_union(dst.atoms, other.atoms);
+  changed = other.unknown && !dst.unknown || merged.len != dst.atoms.len;
+  (AtomSet(atoms: merged, unknown: dst.unknown || other.unknown), changed)
+}
+
+/// Returns `true` iff [s] occurs in the sorted, deduplicated symbol list [xs] (binary search).
+///
+/// ## Params
+/// - [xs]: Symbols sorted by `raw`.
+/// - [s]: Symbol to find.
+///
+/// ## Returns
+/// `true` iff [s] is present.
+sym_set_contains(xs: [SymId], s: SymId) -> bool {
+  def_s = sym_id(0);
+  loop {
+    initial lo = 0;
+    initial hi = xs.len;
+    initial .hit = false;
+    while lo < hi && !hit;
+    mid = (lo + hi) div 2;
+    x = xs[mid] else #outOfBounds -> def_s;
+    if x.raw == s.raw {
+      hit' = true;
+    } else if x.raw < s.raw {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.hit
+}
+
+/// Linear-time union of two sorted, deduplicated symbol lists.
+///
+/// ## Params
+/// - [a]: First sorted symbol list.
+/// - [b]: Second sorted symbol list.
+///
+/// ## Returns
+/// Sorted, deduplicated union of [a] and [b].
+sym_set_union(a: [SymId], b: [SymId]) -> [SymId] {
+  def_s = sym_id(0);
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [SymId] = [];
+    while i < a.len || j < b.len;
+    x = a[i] else #outOfBounds -> def_s;
+    y = b[j] else #outOfBounds -> def_s;
+    if j >= b.len || i < a.len && x.raw < y.raw {
+      out' = out.push(x);
+      i' = i + 1;
+    } else if i >= a.len || y.raw < x.raw {
+      out' = out.push(y);
+      j' = j + 1;
+    } else {
+      out' = out.push(x);
+      i' = i + 1;
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Sorts and deduplicates an arbitrary symbol list by `raw` (Rust `BTreeSet::from_iter`).
+///
+/// ## Params
+/// - [xs]: Symbols in any order, possibly repeated.
+///
+/// ## Returns
+/// Sorted, deduplicated symbol list.
+sym_set_from(xs: [SymId]) -> [SymId] {
+  def_s = sym_id(0);
+  raws = loop i {
+    initial .acc: [int] = [];
+    while i < xs.len;
+    acc' = acc.push((xs[i] else #outOfBounds -> def_s).raw);
+  }.acc;
+  uniq = sort_dedup_ints(raws);
+  loop i {
+    initial .out: [SymId] = [];
+    while i < uniq.len;
+    out' = out.push(sym_id(get_int(uniq, i, 0)));
+  }.out
+}
+
+/// Condensed direct call graph, its transpose, and Tarjan SCCs in reverse topological order.
+///
+/// ## Fields
+/// - [graph]: Direct call graph (`caller -> callee`).
+/// - [rev_graph]: Transposed graph (`callee -> caller`).
+/// - [components]: SCC member function ids, callees before callers.
+/// - [component_of]: SCC index of every function id.
+struct CallGraphSccs { graph: DiGraph, rev_graph: DiGraph, components: [[FuncId]], component_of: [int] }
+
+/// Returns `true` iff SCC [comp] is recursive: more than one member, or one member with a self call.
+///
+/// ## Params
+/// - [cs]: Condensed [CallGraphSccs].
+/// - [comp]: SCC member function ids.
+///
+/// ## Returns
+/// `true` iff [comp] is recursive.
+call_graph_sccs_is_component_recursive(cs: CallGraphSccs, comp: [FuncId]) -> bool = if comp.len > 1 {
+  true
+} else if comp.len == 1 {
+  u = get_int(comp, 0, -1);
+  succs = digraph_successors(cs.graph, node_id(u));
+  loop i {
+    initial .hit = false;
+    while i < succs.len && !hit;
+    hit' = (succs[i] else #outOfBounds -> node_id(-1)).raw == u;
+  }.hit
+} else { false };
+
+/// Pushes every direct caller of [fid] that belongs to SCC [scc_id] onto [wl].
+///
+/// ## Params
+/// - [cs]: Condensed [CallGraphSccs].
+/// - [fid]: Callee function id whose summary changed.
+/// - [scc_id]: SCC index being solved.
+/// - [wl]: Running [SccWorklist].
+///
+/// ## Returns
+/// Updated [SccWorklist].
+call_graph_sccs_enqueue_intra_scc_callers(
+  cs: CallGraphSccs,
+  fid: FuncId,
+  scc_id: int,
+  wl: SccWorklist,
+) -> SccWorklist {
+  callers = digraph_successors(cs.rev_graph, node_id(fid));
+  loop i {
+    initial .w = wl;
+    while i < callers.len;
+    c = (callers[i] else #outOfBounds -> node_id(-1)).raw;
+    if get_int(cs.component_of, c, -1) == scc_id {
+      w' = scc_worklist_push(w, c);
+    };
+  }.w
+}
+
+/// FIFO worklist of function ids with membership deduplication.
+///
+/// ## Fields
+/// - [queue]: Pushed function ids; entries before [head] are already popped.
+/// - [head]: Index of the next function id to pop.
+/// - [in_queue]: Function ids currently waiting in the queue.
+struct SccWorklist { queue: [FuncId], head: int, in_queue: BitSet }
+
+/// Creates an empty [SccWorklist] sized for [func_count] functions.
+///
+/// ## Params
+/// - [func_count]: Number of functions in the module.
+///
+/// ## Returns
+/// Empty [SccWorklist].
+scc_worklist_with_capacity(func_count: int) -> SccWorklist {
+  SccWorklist(queue: [], head: 0, in_queue: bitset_with_capacity(func_count))
+}
+
+/// Appends [fid] unless it is already waiting.
+///
+/// ## Params
+/// - [wl]: Running [SccWorklist].
+/// - [fid]: Function id to enqueue.
+///
+/// ## Returns
+/// Updated [SccWorklist].
+scc_worklist_push(wl: SccWorklist, fid: FuncId) -> SccWorklist {
+  (bits, added) = bitset_insert(wl.in_queue, fid);
+  if added { SccWorklist(queue: wl.queue.push(fid), head: wl.head, in_queue: bits) } else { wl }
+}
+
+/// Pops the oldest waiting function id.
+///
+/// ## Params
+/// - [wl]: Running [SccWorklist].
+///
+/// ## Returns
+/// `(worklist, #some(fid))`, or `(worklist, #none)` when empty.
+scc_worklist_pop(wl: SccWorklist) -> (SccWorklist, #none | #some(FuncId)) = if wl.head >= wl.queue.len {
+  (wl, #none)
+} else {
+  fid = get_int(wl.queue, wl.head, -1);
+  (bits, _) = bitset_remove(wl.in_queue, fid);
+  next_head = wl.head + 1;
+  if next_head >= wl.queue.len { (SccWorklist(queue: [], head: 0, in_queue: bits), #some(fid)) } else {
+    (SccWorklist(queue: wl.queue, head: next_head, in_queue: bits), #some(fid))
+  }
+};
+
+/// Collects the direct callees of [func] by walking its body and control-flow child regions.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [func]: Function definition.
+///
+/// ## Returns
+/// Sorted, deduplicated callee function ids.
+local collect_direct_callees(m: ZirModule, func: FuncDef) -> [FuncId] {
+  f_count = m.funcs.len;
+  empty_r: [RegionId] = [];
+  callees = loop {
+    initial stk: [RegionId] = [func.body];
+    initial .cs: [FuncId] = [];
+    while stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+    reg = m.regions[rid] else #outOfBounds -> def_empty_region();
+    walked = loop ni {
+      initial .s = rest;
+      initial .c = cs;
+      while ni < reg.nodes.len;
+      node = m.nodes[get_int(reg.nodes, ni, -1)] else #outOfBounds -> def_empty_node();
+      match node.kind {
+        #apply(#direct(callee)) -> if callee >= 0 && callee < f_count {
+          c' = c.push(callee);
+        },
+        kind -> {
+          s' = push_control_children(m, kind, s);
+        },
+      };
+    };
+    stk' = walked.s;
+    cs' = walked.c;
+  }.cs;
+  sort_dedup_ints(callees)
+}
+
+/// Builds the direct call graph, its transpose, and Tarjan SCCs for [m].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+///
+/// ## Returns
+/// [CallGraphSccs] with components in reverse topological order.
+build_call_graph_sccs(m: ZirModule) -> CallGraphSccs {
+  f_count = m.funcs.len;
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  builder = loop fid {
+    initial .b = digraph_builder_with_nodes(f_count);
+    while fid < f_count;
+    callees = collect_direct_callees(m, m.funcs[fid] else #outOfBounds -> def_f);
+    b' = loop ci {
+      initial .bb = b;
+      while ci < callees.len;
+      bb' = digraph_builder_add_edge(bb, node_id(fid), node_id(get_int(callees, ci, 0)));
+    }.bb;
+  }.b;
+  graph = digraph_builder_build(builder);
+  scc = tarjan_scc(graph);
+  empty_n: [NodeId] = [];
+  comps = loop ci {
+    initial .acc: [[FuncId]] = [];
+    while ci < scc.components.len;
+    comp = scc.components[ci] else #outOfBounds -> empty_n;
+    acc' = acc.push(
+      loop k {
+        initial .ids: [FuncId] = [];
+        while k < comp.len;
+        ids' = ids.push((comp[k] else #outOfBounds -> node_id(-1)).raw);
+      }.ids,
+    );
+  }.acc;
+  CallGraphSccs(graph:, rev_graph: digraph_reverse(graph), components: comps, component_of: scc.component_of)
+}
+
+/// Appends the control-flow child regions of [kind] (excluding `#lambda` bodies) to [stk].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [kind]: Structural [NodeKind].
+/// - [stk]: Running region stack.
+///
+/// ## Returns
+/// [stk] followed by the children in Rust push order.
+push_control_children(m: ZirModule, kind: NodeKind, stk: [RegionId]) -> [RegionId] {
+  empty_r: [RegionId] = [];
+  empty_a: [ElseArm] = [];
+  match kind {
+    #gamma(sp) -> stk.concat(match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r }),
+    #parBool(_, _, sp) -> stk.concat(
+      match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r },
+    ),
+    #parFork(_, _, _, sp) -> stk.concat(
+      match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r },
+    ),
+    #dagSchedule(_, sp, _) -> stk.concat(
+      match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r },
+    ),
+    #theta(body) -> stk.push(body),
+    #elseHandle(body, arms_sp, default_arm) -> {
+      arms = match zir_else_arms(m, arms_sp) { #some(xs) -> xs, #none -> empty_a };
+      with_arms = loop i {
+        initial .acc = stk.push(body);
+        while i < arms.len;
+        acc' = acc.push((arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1)).handler);
+      }.acc;
+      match default_arm { #some(d) -> with_arms.push(d), #none -> with_arms }
+    },
+    _ -> stk,
+  }
+}

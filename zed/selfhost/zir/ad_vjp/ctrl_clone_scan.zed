@@ -1,0 +1,256 @@
+//! Region inspection, gradient scalar-return validation, purity guards, and direct helper callee discovery
+//! (`zed/selfhost/zir/ad_vjp/ctrl_clone_scan.zed`).
+//!
+//! Mirrors the analysis helpers (`region_parts`, `validate_gradient_returns`, `check_node_purity`,
+//! `collect_direct_helper_callees`) from `crates/zed-zir/src/ad_vjp/ctrl_clone.rs` 1-to-1, separated from
+//! verbatim region cloning in [zir.ad_vjp.ctrl_clone] to keep both modules concise.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_clone.rs.
+
+import zir.ad_jvp.shared.{jvp_math_catalog_lookup_func, scalar_carrier_of};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.ad_vjp.lift_outer_scan.{direct_child_regions};
+
+import zir.ad_vjp.maps.{IntIntMap, iimap_contains, iimap_new, iimap_set, iimap_sorted_keys};
+
+import zir.ad_vjp.types.{ImpureNodeErr, NonScalarGradErr, VjpCheckRes, VjpConfig};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{OptInt};
+
+import intern.interner.{sym_id};
+
+/// Sentinel [Region] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty `#function` [Region].
+local empty_reg() -> Region {
+  emp: [int] = [];
+  Region(kind: #function, params: emp, nodes: emp, results: emp)
+}
+
+/// Sentinel [FuncDef] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty [FuncDef].
+local empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+
+/// Sentinel [Node] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Default `#returnNode` [Node] used as a bounds-check fallback value.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Pops the top integer from [xs], returning `(rest, top)`.
+///
+/// ## Params
+/// - [xs]: integer worklist stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_val)`.
+local pop_int(xs: [int]) -> ([int], int) {
+  emp: [int] = [];
+  xs.pop() else #empty -> (emp, -1)
+}
+
+/// Returns `(params, nodes, results)` cloned out of `src.regions[rid]`.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [rid]: target `RegionId`.
+///
+/// ## Returns
+/// Triple `(params, nodes, results)`.
+region_parts(src: ZirModule, rid: int) -> ([int], [int], [int]) = if rid < 0 || rid >= src.regions.len {
+  emp: [int] = [];
+  (emp, emp, emp)
+} else {
+  reg = src.regions[rid] else #outOfBounds -> empty_reg();
+  (reg.params, reg.nodes, reg.results)
+};
+
+/// Validates that every target gradient function returns a single continuous scalar.
+///
+/// ## Params
+/// - [src]: effective source [ZirModule].
+/// - [root]: optional root `FuncId`.
+/// - [target_funcs]: list of target `FuncId`s.
+/// - [cfg]: active [VjpConfig].
+///
+/// ## Returns
+/// `#ok(())` or `#err(#nonScalarGradientReturn(...))`.
+validate_gradient_returns(src: ZirModule, root: OptInt, target_funcs: [int], cfg: VjpConfig) -> VjpCheckRes {
+  chosen_opt = match root { #some(r) -> #some(r), #none -> src.entry };
+  check_list: [int] = match chosen_opt {
+    #some(r) -> [r],
+    #none -> loop i {
+      initial .out: [int] = [];
+      while i < target_funcs.len;
+      fid = target_funcs[i] else #outOfBounds -> -1;
+      is_math = match jvp_math_catalog_lookup_func(cfg.math, fid) { #some(_) -> true, #none -> false };
+      out' = if !is_math then out.push(fid) else out;
+    }.out,
+  };
+  loop i {
+    initial .res: VjpCheckRes = #ok(());
+    while i < check_list.len && match res { #ok(_) -> true, #err(_) -> false };
+    res' = check_single_gradient_return(src, check_list[i] else #outOfBounds -> -1);
+  }.res
+}
+
+/// Verifies that one function [fid] returns a single continuous scalar (`F64`, `F32`, or `Rat`).
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [fid]: candidate `FuncId`.
+///
+/// ## Returns
+/// `#ok(())` or `#err(#nonScalarGradientReturn(...))`.
+local check_single_gradient_return(src: ZirModule, fid: int) -> VjpCheckRes = if fid < 0
+  || fid >= src.funcs.len { #ok(()) } else {
+  fdef = src.funcs[fid] else #outOfBounds -> empty_func();
+  if fdef.body < 0 || fdef.body >= src.regions.len { #ok(()) } else {
+    body = src.regions[fdef.body] else #outOfBounds -> empty_reg();
+    ret_ty: ZirType = if body.results.len == 0 { #unit } else if body.results.len == 1 {
+      rv = body.results[0] else #outOfBounds -> -1;
+      match zir_edge_fact(src, rv) { #some(f) -> f.ty, #none -> #unknown }
+    } else {
+      #tuple(
+        loop j {
+          initial .ts: [ZirType] = [];
+          while j < body.results.len;
+          rv = body.results[j] else #outOfBounds -> -1;
+          t = match zir_edge_fact(src, rv) { #some(f) -> f.ty, #none -> #unknown };
+          ts' = ts.push(t);
+        }.ts,
+      )
+    };
+    match scalar_carrier_of(ret_ty) {
+      #some(_) -> #ok(()),
+      #none -> #err(#nonScalarGradientReturn(NonScalarGradErr(func: fid, ty: ret_ty))),
+    }
+  }
+};
+
+/// Rejects any node whose output fact is non-`#pure`.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [nid]: `NodeId` to inspect.
+///
+/// ## Returns
+/// `#ok(())` when pure, else `#err(#impureNode(...))`.
+check_node_purity(src: ZirModule, nid: int) -> VjpCheckRes {
+  outs: [int] = match zir_node_outputs(src, nid) { #some(xs) -> xs, #none -> [] };
+  loop i {
+    initial .res: VjpCheckRes = #ok(());
+    while i < outs.len && match res { #ok(_) -> true, #err(_) -> false };
+    ov = outs[i] else #outOfBounds -> -1;
+    res' = match zir_edge_fact(src, ov) {
+      #some(ef) -> if ef.purity != #pure {
+        #err(#impureNode(ImpureNodeErr(node: nid, purity: ef.purity)))
+      } else { #ok(()) },
+      #none -> #ok(()),
+    };
+  }.res
+}
+
+/// Iteratively collects all non-math user `FuncId`s directly called from [target_funcs].
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [target_funcs]: list of target `FuncId`s.
+/// - [cfg]: active [VjpConfig].
+///
+/// ## Returns
+/// Deterministically sorted array of called helper `FuncId`s.
+collect_direct_helper_callees(src: ZirModule, target_funcs: [int], cfg: VjpConfig) -> [int] {
+  init_stk = loop i {
+    initial .stk: [int] = [];
+    while i < target_funcs.len;
+    fid = target_funcs[i] else #outOfBounds -> -1;
+    stk' = if fid >= 0 && fid < src.funcs.len {
+      fdef = src.funcs[fid] else #outOfBounds -> empty_func();
+      stk.push(fdef.body)
+    } else { stk };
+  }.stk;
+  found = loop {
+    initial vis = iimap_new();
+    initial stk = init_stk;
+    initial .callees = iimap_new();
+    while stk.len > 0;
+    popped = pop_int(stk);
+    s0 = popped[0];
+    rid = popped[1];
+    if rid < 0 || rid >= src.regions.len || iimap_contains(vis, rid) {
+      stk' = s0;
+    } else {
+      vis' = iimap_set(vis, rid, 1);
+      step = scan_helper_callees_in_region(src, rid, cfg, s0, callees);
+      stk' = step[0];
+      callees' = step[1];
+    };
+  };
+  iimap_sorted_keys(found.callees)
+}
+
+/// Scans all nodes inside region [rid], recording direct non-math callees and queuing child regions.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [rid]: current `RegionId`.
+/// - [cfg]: active [VjpConfig].
+/// - [stk]: pending region DFS stack.
+/// - [callees]: accumulated callee `FuncId` set.
+///
+/// ## Returns
+/// Updated `(stk, callees)`.
+local scan_helper_callees_in_region(
+  src: ZirModule,
+  rid: int,
+  cfg: VjpConfig,
+  stk: [int],
+  callees: IntIntMap,
+) -> ([int], IntIntMap) {
+  reg = src.regions[rid] else #outOfBounds -> empty_reg();
+  step = loop i {
+    initial .cur_s = stk;
+    initial .cur_c = callees;
+    while i < reg.nodes.len;
+    nid = reg.nodes[i] else #outOfBounds -> -1;
+    nd = src.nodes[nid] else #outOfBounds -> empty_node();
+    nxt = match nd.kind {
+      #apply(target) -> match target {
+        #direct(fid) -> {
+          is_math = match jvp_math_catalog_lookup_func(cfg.math, fid) { #some(_) -> true, #none -> false };
+          if !is_math then (cur_s, iimap_set(cur_c, fid, 1)) else (cur_s, cur_c)
+        },
+        #indirect -> (cur_s, cur_c),
+      },
+      other -> {
+        kids = direct_child_regions(src, other);
+        s2 = loop j {
+          initial .acc = cur_s;
+          while j < kids.len;
+          acc' = acc.push(kids[j] else #outOfBounds -> -1);
+        }.acc;
+        (s2, cur_c)
+      },
+    };
+    cur_s' = nxt[0];
+    cur_c' = nxt[1];
+  };
+  (step.cur_s, step.cur_c)
+}

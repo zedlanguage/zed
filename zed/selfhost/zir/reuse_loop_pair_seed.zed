@@ -1,0 +1,315 @@
+//! Seeds of the static `AliasClass::Unique` proof and the per-value and per-region facts that
+//! `zir.reuse_loop_pair` attaches to each reuse site.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_pair.rs (`seed_non_unique_base`, `seed_non_unique_params`,
+//! `collect_dismantled_values`, `compute_region_restituted_mask`). Every pass is `O(V + E)`.
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_alias, rc_plan_node, rc_plan_region};
+
+import zir.rc_plan.{OwnershipMode};
+
+import zir.reuse_loop_pair_wire_regions.{mark_not_unique};
+
+import zir.reuse_loop_types.{FrameCallableSite};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.ir_ids.{ValueId};
+
+/// Seeds every value that cannot be statically unique (Rust `seed_non_unique_base`).
+///
+/// The seeds are: values that need no refcount, values the RC plan infers as shared or borrowed,
+/// `FrameCallable` closure values, every value duplicated by a `#dup` in a region's entry or exit ops or in a
+/// node's pre or post ops, and the parameters chosen by `seed_non_unique_params`.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan.
+/// - [closure_sites]: Closure classifications.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue.
+seed_non_unique_base(
+  m: ZirModule,
+  rc_plan: ModuleRcPlan,
+  closure_sites: [FrameCallableSite],
+  not_unique: [bool],
+  queue: [ValueId],
+) -> ([bool], [ValueId]) {
+  (nu1, q1) = loop vid {
+    initial nu = not_unique;
+    initial q = queue;
+    while vid < m.values.len;
+    shared = match rc_plan_alias(rc_plan, vid) { #shared -> true, #borrowed -> true, _ -> false };
+    if !value_needs_rc(m, vid) || shared {
+      (nu', q') = mark_not_unique(vid, nu, q);
+    };
+    (nu, q)
+  };
+  (nu2, q2) = loop i {
+    initial nu = nu1;
+    initial q = q1;
+    while i < closure_sites.len;
+    (nu', q') = match closure_sites[i] {
+      #outOfBounds -> (nu, q),
+      cs -> match cs.alloc_mode {
+        #frameCallable -> mark_not_unique(cs.lambda_value, nu, q),
+        #heapRc -> (nu, q),
+      },
+    };
+    (nu, q)
+  };
+  (nu3, q3) = loop r {
+    initial nu = nu2;
+    initial q = q2;
+    while r < rc_plan.regions.len;
+    (nu', q') = match rc_plan_region(rc_plan, r) {
+      #none -> (nu, q),
+      #some(rp) -> {
+        (nu_e, q_e) = mark_dup_targets(rp.entry_ops, nu, q);
+        mark_dup_targets(rp.exit_ops, nu_e, q_e)
+      },
+    };
+    (nu, q)
+  };
+  (nu4, q4) = loop n {
+    initial nu = nu3;
+    initial q = q3;
+    while n < rc_plan.node_ops.len;
+    (nu', q') = match rc_plan_node(rc_plan, n) {
+      #none -> (nu, q),
+      #some(nops) -> {
+        (nu_p, q_p) = mark_dup_targets(nops.pre, nu, q);
+        mark_dup_targets(nops.post, nu_p, q_p)
+      },
+    };
+    (nu, q)
+  };
+  seed_non_unique_params(m, rc_plan, nu4, q4)
+}
+
+/// Marks the value of every `#dup` in [ops] as not unique (the `RcOp::Dup` loops of Rust
+/// `seed_non_unique_base`).
+///
+/// ## Params
+/// - [ops]: RC ops.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue.
+local mark_dup_targets(ops: [RcOp], not_unique: [bool], queue: [ValueId]) -> ([bool], [ValueId]) = loop i {
+  initial nu = not_unique;
+  initial q = queue;
+  while i < ops.len;
+  (nu', q') = match ops[i] { #outOfBounds -> (nu, q), #dup(v) -> mark_not_unique(v, nu, q), _ -> (nu, q) };
+  (nu, q)
+};
+
+/// Seeds the parameters that cannot be statically unique (Rust `seed_non_unique_params`).
+///
+/// A function body parameter is not unique when the function is external (exported, the module entry, or
+/// never called directly) or when the RC plan does not pass that parameter in `#owned` mode. Every `#lambda`
+/// region parameter and the atom parameter (the first) of every `#elseHandler` region are not unique either.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan supplying the parameter ownership modes.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue.
+seed_non_unique_params(m: ZirModule, rc_plan: ModuleRcPlan, not_unique: [bool], queue: [ValueId]) -> (
+  [bool],
+  [ValueId],
+) {
+  calls = loop nid {
+    initial .cnt = fill_ints(m.funcs.len, 0);
+    while nid < m.nodes.len;
+    node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+    cnt' = match node.kind {
+      #apply(#direct(callee)) -> set_int(cnt, callee, get_int(cnt, callee, 0) + 1),
+      _ -> cnt,
+    };
+  }.cnt;
+  (nu1, q1) = loop fid {
+    initial nu = not_unique;
+    initial q = queue;
+    while fid < m.funcs.len;
+    (nu', q') = match m.funcs[fid] {
+      #outOfBounds -> (nu, q),
+      f -> {
+        is_entry = match m.entry { #some(e) -> e == fid, #none -> false };
+        external = f.exported || is_entry || get_int(calls, fid, 0) == 0;
+        match m.regions[f.body] {
+          #outOfBounds -> (nu, q),
+          reg -> {
+            modes: [OwnershipMode] = match rc_plan_region(rc_plan, f.body) {
+              #some(rp) -> rp.param_modes,
+              #none -> [],
+            };
+            loop slot {
+              initial a = nu;
+              initial b = q;
+              while slot < reg.params.len;
+              owned = match modes[slot] { #owned -> true, #borrowed -> false, #outOfBounds -> false };
+              if external || !owned {
+                (a', b') = mark_not_unique(reg.params[slot] else #outOfBounds -> -1, a, b);
+              };
+              (a, b)
+            }
+          },
+        }
+      },
+    };
+    (nu, q)
+  };
+  loop rid {
+    initial nu = nu1;
+    initial q = q1;
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_empty_region();
+    (nu', q') = match reg.kind {
+      #lambda -> mark_values(reg.params, nu, q),
+      #elseHandler -> if reg.params.len > 0 then mark_not_unique(
+        reg.params[0] else #outOfBounds -> -1,
+        nu,
+        q,
+      ) else (nu, q),
+      _ -> (nu, q),
+    };
+    (nu, q)
+  }
+}
+
+/// Marks every value of [vals] as not unique.
+///
+/// ## Params
+/// - [vals]: Values to mark.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue.
+local mark_values(vals: [ValueId], not_unique: [bool], queue: [ValueId]) -> ([bool], [ValueId]) = loop i {
+  initial nu = not_unique;
+  initial q = queue;
+  while i < vals.len;
+  (nu', q') = mark_not_unique(vals[i] else #outOfBounds -> -1, nu, q);
+  (nu, q)
+};
+
+/// Returns, per value, whether it is the aggregate of a `#dismantleTake` or `#dropResidual` op in any node's
+/// pre or post ops (Rust `collect_dismantled_values`).
+///
+/// The result has at least `max(inferred_alias.len, 1)` entries and grows to cover every such aggregate.
+///
+/// ## Params
+/// - [rc_plan]: RC plan.
+///
+/// ## Returns
+/// Per-value dismantle flags.
+collect_dismantled_values(rc_plan: ModuleRcPlan) -> [bool] {
+  n0 = if rc_plan.inferred_alias.len > 1 then rc_plan.inferred_alias.len else 1;
+  loop n {
+    initial .d = fill_bools(n0, false);
+    while n < rc_plan.node_ops.len;
+    d' = match rc_plan_node(rc_plan, n) {
+      #none -> d,
+      #some(nops) -> mark_dismantled(mark_dismantled(d, nops.pre), nops.post),
+    };
+  }.d
+}
+
+/// Sets the flag of the aggregate of every `#dismantleTake` and `#dropResidual` op in [ops], growing [flags]
+/// as needed (the inner loop of Rust `collect_dismantled_values`).
+///
+/// ## Params
+/// - [flags]: Per-value dismantle flags.
+/// - [ops]: RC ops.
+///
+/// ## Returns
+/// The updated flags.
+local mark_dismantled(flags: [bool], ops: [RcOp]) -> [bool] = loop i {
+  initial .d = flags;
+  while i < ops.len;
+  d' = match ops[i] {
+    #outOfBounds -> d,
+    #dismantleTake(agg, _, _, _) -> set_grow(d, agg),
+    #dropResidual(agg, _) -> set_grow(d, agg),
+    _ -> d,
+  };
+}.d;
+
+/// Sets `flags[idx]`, first appending `false` entries until [idx] is in range (Rust `resize(idx + 1, false)`
+/// followed by the store).
+///
+/// ## Params
+/// - [flags]: Flags to update.
+/// - [idx]: Index to set; a negative index leaves [flags] unchanged.
+///
+/// ## Returns
+/// The grown and updated flags.
+set_grow(flags: [bool], idx: int) -> [bool] = if idx < 0 { flags } else {
+  grown = loop {
+    initial .g = flags;
+    while g.len <= idx;
+    g' = g.push(false);
+  }.g;
+  set_bool(grown, idx, true)
+};
+
+/// Returns, per region, whether it holds an outcome-restituted op or call (Rust
+/// `compute_region_restituted_mask`).
+///
+/// A region qualifies when its RC entry ops contain a `#restitute`, or when it contains a node listed in the
+/// plan's restituted calls.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan.
+///
+/// ## Returns
+/// One flag per region.
+compute_region_restituted_mask(m: ZirModule, rc_plan: ModuleRcPlan) -> [bool] {
+  by_entry = loop r {
+    initial .h = fill_bools(m.regions.len, false);
+    while r < rc_plan.regions.len;
+    h' = match rc_plan_region(rc_plan, r) {
+      #none -> h,
+      #some(rp) -> if has_restitute(rp.entry_ops) then set_bool(h, r, true) else h,
+    };
+  }.h;
+  loop k {
+    initial .h = by_entry;
+    while k < rc_plan.restituted_calls.len;
+    h' = match rc_plan.restituted_calls[k] {
+      #outOfBounds -> h,
+      e -> match m.nodes[e.node] { #outOfBounds -> h, node -> set_bool(h, node.region, true) },
+    };
+  }.h
+}
+
+/// Returns whether [ops] contains a `#restitute` op.
+///
+/// ## Params
+/// - [ops]: RC ops.
+///
+/// ## Returns
+/// `true` when some op is a `#restitute`.
+local has_restitute(ops: [RcOp]) -> bool = loop i {
+  initial .found = false;
+  while !found && i < ops.len;
+  found' = match ops[i] { #restitute(_, _, _) -> true, _ -> false };
+}.found;

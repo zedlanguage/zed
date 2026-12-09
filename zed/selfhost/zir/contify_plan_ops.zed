@@ -1,0 +1,481 @@
+//! Host-entry collection, edge bucketing, real-parameter slot projection, and control-shape classification
+//! for RVSDG contification planning.
+//!
+//! Mirrors: crates/zed-zir/src/contify_plan.rs (`compute_single_call_sites`, `collect_host_entries`,
+//! `bucket_group_edges`, `compute_real_param_slots`, `region_has_direct_exit`, `group_control_shape`).
+
+import zir.contify_types.{
+  FlowAnalysis,
+  HostGroupKind,
+  LambdaInfo,
+  OptMemberGroup,
+  OptNodeId,
+  OptRegionId,
+  OptSingleEntry,
+  OptSkipReason,
+  SccSummary,
+  TailCallSite,
+  ValFlow,
+};
+
+import zir.contify_types_ops.{rid_idx, vid_idx};
+
+import zir.ir.{Node, Region, ZirModule, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan};
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.arr.{concat_ints, sort_ints};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import ds.dense_map.{DenseMap, dense_map_insert, dense_map_with_capacity};
+
+/// Single `(host_region, sorted_members)` entry produced by [collect_host_entries].
+///
+/// ## Fields
+/// - [host_region]: Region hosting this lowered group.
+/// - [members]: Sorted member lambda indices assigned to [host_region].
+struct HostEntry { host_region: RegionId, members: [int] }
+
+/// Result of grouping multi-call and cyclic SCCs by their host placement region.
+///
+/// ## Fields
+/// - [entries]: Deterministic ascending-`RegionId` list of [HostEntry] groups.
+/// - [member_group]: Per-lambda `#some(group_id, state_index)` or `#none`.
+/// - [region_host]: Dense map from `RegionId` to `group_id`.
+struct HostEntries { entries: [HostEntry], member_group: [OptMemberGroup], region_host: DenseMap }
+
+/// Result of classifying one candidate host group's control-flow shape.
+///
+/// ## Fields
+/// - [kind]: `#thetaLoop` if cyclic or internally connected, else `#gammaJoin`.
+/// - [single_entry]: Unique external tail entry shortcut `(apply_node, state_idx)`, if eligible.
+/// - [has_direct_exit]: `true` when any tail path in the host region exits without calling this group.
+struct GroupControlShape { kind: HostGroupKind, single_entry: OptSingleEntry, has_direct_exit: bool }
+
+/// Pre-bucketed internal-edge flags and external tail-call lists per host group.
+///
+/// ## Fields
+/// - [has_internal]: Per-group flag set iff any member tail-calls another member in the same group.
+/// - [ext_calls]: Per-group list of tail calls entering from outside the group.
+struct BucketedGroupEdges { has_internal: [bool], ext_calls: [[TailCallSite]] }
+
+/// Helper returning `true` iff [opt] is `#none`.
+local opt_skip_is_none(opt: OptSkipReason) -> bool {
+  match opt { #none -> true, _ -> false }
+}
+
+/// Returns bounds-checked node inputs for [nid], or an empty `[int]` slice.
+local node_ins_or_empty(m: ZirModule, nid: NodeId) -> [int] {
+  empty_vs: [int] = [];
+  match zir_node_inputs(m, nid) { #none -> empty_vs, #some(vs) -> vs }
+}
+
+/// Synthetic fallback [LambdaInfo] used strictly for total bounds-checked reads.
+local default_lambda() -> LambdaInfo {
+  LambdaInfo(idx: 0, node: 0, owner_region: 0, body: 0, output_val: 0, param_count: 0, result_count: 0)
+}
+
+/// Synthetic fallback [TailCallSite] used strictly for total bounds-checked reads.
+local default_call() -> TailCallSite {
+  TailCallSite(apply_node: 0, region: 0, caller: #func(0), target: 0)
+}
+
+/// Identifies non-recursive contified lambdas called at exactly one tail site.
+///
+/// Mirrors `contify_plan::compute_single_call_sites`.
+///
+/// ## Params
+/// - [flow]: Stage 1 flow analysis.
+/// - [scc]: Tarjan SCC decomposition summary.
+/// - [skip_reason]: Per-lambda disqualification reasons.
+///
+/// ## Returns
+/// Per-lambda `#some(apply_node)` for single-call inlinable lambdas, else `#none`.
+compute_single_call_sites(flow: FlowAnalysis, scc: SccSummary, skip_reason: [OptSkipReason]) -> [OptNodeId] {
+  // Initialize all slots to `#none`, then stamp each qualifying single tail call.
+  empty_ns: [OptNodeId] = [];
+  def_skip: OptSkipReason = #none;
+  def_call: TailCallSite = default_call();
+  init_sites = loop i {
+    initial .acc: [OptNodeId] = [];
+    while i < flow.lambdas.len;
+    acc' = acc.push(#none);
+  }.acc;
+  loop i {
+    initial .sites = init_sites;
+    while i < flow.tail_calls.len;
+    c = flow.tail_calls[i] else #outOfBounds -> def_call;
+    t = c.target;
+    sr = skip_reason[t] else #outOfBounds -> def_skip;
+    cyc = scc.in_cycle[t] else #outOfBounds -> false;
+    tot = scc.total_calls[t] else #outOfBounds -> 0;
+    if opt_skip_is_none(sr) && !cyc && tot == 1 {
+      if t >= 0 && t < sites.len {
+        sites' = sites.set(t, #some(c.apply_node)) else #outOfBounds -> empty_ns;
+      };
+    };
+  }.sites
+}
+
+/// Groups non-single-call contified SCCs by their placement host region in ascending `RegionId` order
+/// (`O(R + L log L)`).
+///
+/// Mirrors `contify_plan::collect_host_entries` (replacing Rust's `BTreeMap` with dense `0..region_count`
+/// bucketing for identical ascending `RegionId` order).
+///
+/// ## Params
+/// - [region_count]: Number of regions in the module.
+/// - [lambda_count]: Number of discovered lambdas.
+/// - [scc]: Tarjan SCC summary.
+/// - [place_regions]: Computed placement host region per SCC component.
+///
+/// ## Returns
+/// [HostEntries] containing sorted groups, per-lambda membership, and `region_host` map.
+collect_host_entries(
+  region_count: int,
+  lambda_count: int,
+  scc: SccSummary,
+  place_regions: [OptRegionId],
+) -> HostEntries {
+  // Phase 1: bucket non-single-call SCC members into dense per-region lists.
+  empty_ints: [int] = [];
+  empty_buckets: [[int]] = [];
+  def_pr: OptRegionId = #none;
+  buckets0 = loop i {
+    initial .acc: [[int]] = [];
+    while i < region_count;
+    acc' = acc.push(empty_ints);
+  }.acc;
+  buckets = loop c_idx {
+    initial .b = buckets0;
+    while c_idx < scc.components.len;
+    members = scc.components[c_idx] else #outOfBounds -> empty_ints;
+    m0 = members[0] else #outOfBounds -> 0;
+    is_single = members.len == 1
+      && !(scc.in_cycle[m0] else #outOfBounds -> false)
+      && (scc.total_calls[m0] else #outOfBounds -> 0) == 1;
+    if !is_single {
+      pr = place_regions[c_idx] else #outOfBounds -> def_pr;
+      host = match pr { #some(h) -> h, #none -> -1 };
+      if host >= 0 && host < b.len {
+        cur = b[host] else #outOfBounds -> empty_ints;
+        b' = b.set(host, concat_ints(cur, members)) else #outOfBounds -> empty_buckets;
+      };
+    };
+  }.b;
+  // Phase 2: emit non-empty buckets in ascending `RegionId` order with sorted member lists.
+  empty_mg: [OptMemberGroup] = [];
+  mg0 = loop i {
+    initial .acc: [OptMemberGroup] = [];
+    while i < lambda_count;
+    acc' = acc.push(#none);
+  }.acc;
+  built = loop rid {
+    initial .ents: [HostEntry] = [];
+    initial .mg = mg0;
+    initial .rh = dense_map_with_capacity(region_count);
+    while rid < region_count;
+    raw = buckets[rid] else #outOfBounds -> empty_ints;
+    if raw.len > 0 {
+      gid = ents.len;
+      sorted = sort_ints(raw);
+      mg1 = loop st_idx {
+        initial .cur = mg;
+        while st_idx < sorted.len;
+        m = sorted[st_idx] else #outOfBounds -> -1;
+        if m >= 0 && m < cur.len {
+          cur' = cur.set(m, #some(gid, st_idx)) else #outOfBounds -> empty_mg;
+        };
+      }.cur;
+      ents' = ents.push(HostEntry(host_region: rid, members: sorted));
+      mg' = mg1;
+      (rh_next, _) = dense_map_insert(rh, rid, gid);
+      rh' = rh_next;
+    };
+  };
+  HostEntries(entries: built.ents, member_group: built.mg, region_host: built.rh)
+}
+
+/// Partitions [tail_calls] into per-group internal-edge flags and external call lists.
+///
+/// Mirrors `contify_plan::bucket_group_edges` in `O(|tail_calls| + g_count)` time.
+///
+/// ## Params
+/// - [tail_calls]: All observed saturated tail calls.
+/// - [member_group]: Per-lambda group membership table.
+/// - [g_count]: Number of host groups.
+///
+/// ## Returns
+/// [BucketedGroupEdges] with `has_internal` flags and external call buckets.
+bucket_group_edges(
+  tail_calls: [TailCallSite],
+  member_group: [OptMemberGroup],
+  g_count: int,
+) -> BucketedGroupEdges {
+  // Pre-allocate `g_count` empty external call lists and `false` internal flags.
+  empty_calls: [TailCallSite] = [];
+  empty_grid: [[TailCallSite]] = [];
+  def_call: TailCallSite = default_call();
+  def_mg: OptMemberGroup = #none;
+  ext0 = loop i {
+    initial .acc: [[TailCallSite]] = [];
+    while i < g_count;
+    acc' = acc.push(empty_calls);
+  }.acc;
+  res = loop i {
+    initial .has_int = fill_bools(g_count, false);
+    initial .ext = ext0;
+    while i < tail_calls.len;
+    c = tail_calls[i] else #outOfBounds -> def_call;
+    t_mg = member_group[c.target] else #outOfBounds -> def_mg;
+    t_gid = match t_mg { #some(g, _) -> g, #none -> -1 };
+    if t_gid >= 0 {
+      same_group = match c.caller {
+        #func(_) -> false,
+        #lambda(cid) -> match member_group[cid] else #outOfBounds -> def_mg {
+          #some(c_gid, _) -> c_gid == t_gid,
+          #none -> false,
+        },
+      };
+      if same_group {
+        has_int' = set_bool(has_int, t_gid, true);
+      } else if t_gid < ext.len {
+        cur = ext[t_gid] else #outOfBounds -> empty_calls;
+        // Clear the slot first so `cur` is uniquely owned and the push below runs in place.
+        cleared = ext.set(t_gid, empty_calls) else #outOfBounds -> empty_grid;
+        ext' = cleared.set(t_gid, cur.push(c)) else #outOfBounds -> empty_grid;
+      };
+    };
+  };
+  BucketedGroupEdges(has_internal: res.has_int, ext_calls: res.ext)
+}
+
+/// Computes non-eliminated formal parameter slot indices (`0..param_count`) for every lambda, filtering out
+/// constant contified lambda parameters.
+///
+/// Mirrors `contify_plan::compute_real_param_slots`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [flow]: Stage 1 flow analysis.
+/// - [skip_reason]: Per-lambda disqualification reasons.
+///
+/// ## Returns
+/// Per-lambda list of real formal parameter slot indices.
+compute_real_param_slots(m: ZirModule, flow: FlowAnalysis, skip_reason: [OptSkipReason]) -> [[int]] {
+  def_lam: LambdaInfo = default_lambda();
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_vf: ValFlow = #none;
+  def_sr: OptSkipReason = #none;
+  loop i {
+    initial .out: [[int]] = [];
+    while i < flow.lambdas.len;
+    lam = flow.lambdas[i] else #outOfBounds -> def_lam;
+    slots = if lam.body < 0 || lam.body >= m.regions.len {
+      empty_s: [int] = [];
+      empty_s
+    } else {
+      body = m.regions[lam.body] else #outOfBounds -> def_reg;
+      lim = if lam.param_count < body.params.len then lam.param_count else body.params.len;
+      loop k {
+        initial .s: [int] = [];
+        while k < lim;
+        p_vid = body.params[k] else #outOfBounds -> 0;
+        vf = flow.val_flow[vid_idx(p_vid)] else #outOfBounds -> def_vf;
+        is_const_contified = match vf {
+          #lambda(c) -> opt_skip_is_none(skip_reason[c] else #outOfBounds -> def_sr),
+          _ -> false,
+        };
+        if !is_const_contified {
+          s' = s.push(k);
+        };
+      }.s
+    };
+    out' = out.push(slots);
+  }.out
+}
+
+/// Inspects an indirect tail `Apply` node [tail_nid] during [region_has_direct_exit] traversal, returning
+/// `(next_stack, reached_direct_exit)`.
+local step_direct_exit_apply(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  tail_nid: NodeId,
+  group_id: int,
+  member_group: [OptMemberGroup],
+  single_call_site: [OptNodeId],
+  rest: [RegionId],
+) -> ([RegionId], bool) {
+  def_vf: ValFlow = #none;
+  def_mg: OptMemberGroup = #none;
+  def_tn: OptNodeId = #none;
+  def_lam: LambdaInfo = default_lambda();
+  ins = node_ins_or_empty(m, tail_nid);
+  callee_vf: ValFlow = if ins.len == 0 { #none } else {
+    v0 = ins[0] else #outOfBounds -> 0;
+    flow.val_flow[vid_idx(v0)] else #outOfBounds -> def_vf
+  };
+  match callee_vf {
+    #lambda(t) -> {
+      in_this_grp = match member_group[t] else #outOfBounds -> def_mg {
+        #some(gid, _) -> gid == group_id,
+        #none -> false,
+      };
+      if in_this_grp { (rest, false) } else {
+        is_single = match single_call_site[t] else #outOfBounds -> def_tn {
+          #some(s_nid) -> s_nid == tail_nid,
+          #none -> false,
+        };
+        if is_single {
+          lam = flow.lambdas[t] else #outOfBounds -> def_lam;
+          (rest.push(lam.body), false)
+        } else { (rest, true) }
+      }
+    },
+    _ -> (rest, true),
+  }
+}
+
+/// Synthetic fallback [Node] used strictly for total bounds-checked reads.
+local default_node() -> Node {
+  Node(region: 0, kind: #returnNode, inputs: IdSpan(start: 0, len: 0), outputs: IdSpan(start: 0, len: 0))
+}
+
+/// Returns `true` iff any tail execution path starting at [root_region] returns directly without calling
+/// [group_id].
+///
+/// Mirrors `contify_plan::region_has_direct_exit` via explicit DFS stack.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [flow]: Stage 1 flow analysis.
+/// - [root_region]: Candidate host region.
+/// - [group_id]: Candidate host group index.
+/// - [member_group]: Per-lambda group membership table.
+/// - [single_call_site]: Per-lambda unique single-call inlining site.
+///
+/// ## Returns
+/// `true` when at least one path reaches a direct return outside [group_id].
+region_has_direct_exit(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  root_region: RegionId,
+  group_id: int,
+  member_group: [OptMemberGroup],
+  single_call_site: [OptNodeId],
+) -> bool {
+  // Walk tail-position `Gamma` branches and inlined single-call bodies iteratively.
+  empty_stk: [RegionId] = [];
+  def_tn: OptNodeId = #none;
+  def_nd: Node = default_node();
+  loop {
+    initial stk: [RegionId] = [root_region];
+    initial .direct = false;
+    while stk.len > 0 && !direct;
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, 0);
+    tn_id = match flow.hierarchy.tail_node[rid_idx(rid)] else #outOfBounds -> def_tn {
+      #some(t) -> t,
+      #none -> -1,
+    };
+    if tn_id < 0 || tn_id >= m.nodes.len {
+      direct' = true;
+      stk' = rest;
+    } else {
+      nd = m.nodes[tn_id] else #outOfBounds -> def_nd;
+      match nd.kind {
+        #gamma(branches) -> {
+          brs = match zir_region_pool_slice(m, branches) { #none -> empty_stk, #some(rs) -> rs };
+          stk' = concat_ints(rest, brs);
+        },
+        #apply(target) -> match target {
+          #indirect -> {
+            (ns, hit) = step_direct_exit_apply(
+              m,
+              flow,
+              tn_id,
+              group_id,
+              member_group,
+              single_call_site,
+              rest,
+            );
+            stk' = ns;
+            if hit {
+              direct' = true;
+            };
+          },
+          #direct(_) -> {
+            direct' = true;
+            stk' = rest;
+          },
+        },
+        _ -> {
+          direct' = true;
+          stk' = rest;
+        },
+      };
+    };
+  }.direct
+}
+
+/// Computes the loop/join kind, optional single-entry shortcut, and direct-exit flag for one candidate host
+/// group.
+///
+/// Mirrors `contify_plan::group_control_shape`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [flow]: Stage 1 flow analysis.
+/// - [scc]: Tarjan SCC summary.
+/// - [single_call_site]: Single-call inlining map.
+/// - [member_group]: Per-lambda group membership table.
+/// - [has_internal_edge]: `true` iff any member tail-calls another member in this group.
+/// - [ext_calls]: External tail calls entering this group.
+/// - [id]: Group ID.
+/// - [host_region]: Host region for this group.
+/// - [members]: Sorted member lambda indices.
+///
+/// ## Returns
+/// Computed [GroupControlShape].
+group_control_shape(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  scc: SccSummary,
+  single_call_site: [OptNodeId],
+  member_group: [OptMemberGroup],
+  has_internal_edge: bool,
+  ext_calls: [TailCallSite],
+  id: int,
+  host_region: RegionId,
+  members: [int],
+) -> GroupControlShape {
+  // Any internal call edge or cyclic member requires a `ThetaLoop` state machine.
+  any_cyc = loop i {
+    initial .c = has_internal_edge;
+    while i < members.len && !c;
+    mid = members[i] else #outOfBounds -> 0;
+    if scc.in_cycle[mid] else #outOfBounds -> false {
+      c' = true;
+    };
+  }.c;
+  kind: HostGroupKind = if any_cyc then #thetaLoop else #gammaJoin;
+  def_call: TailCallSite = default_call();
+  def_tn: OptNodeId = #none;
+  def_mg: OptMemberGroup = #none;
+  // Detect unique direct tail entry at `host_region`'s tail node.
+  single_entry: OptSingleEntry = if any_cyc && ext_calls.len == 1 {
+    ec0 = ext_calls[0] else #outOfBounds -> def_call;
+    htn = flow.hierarchy.tail_node[rid_idx(host_region)] else #outOfBounds -> def_tn;
+    is_host_tail = ec0.region == host_region
+      && match htn { #some(tn) -> tn == ec0.apply_node, #none -> false };
+    if is_host_tail {
+      st = match member_group[ec0.target] else #outOfBounds -> def_mg { #some(_, s) -> s, #none -> 0 };
+      #some(ec0.apply_node, st)
+    } else { #none }
+  } else { #none };
+  no_single = match single_entry { #none -> true, _ -> false };
+  has_direct = no_single && region_has_direct_exit(m, flow, host_region, id, member_group, single_call_site);
+  GroupControlShape(kind:, single_entry:, has_direct_exit: has_direct)
+}

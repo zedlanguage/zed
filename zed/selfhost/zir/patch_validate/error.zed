@@ -1,0 +1,131 @@
+//! Leaf typed error definitions for `PatchPlan` and `SplicePlan` validation, binary codec, RVSDG lowering,
+//! and deterministic parity evaluation (`zed/selfhost/zir/patch_validate/error.zed`).
+//!
+//! Mirrors `PatchPlanError` from `crates/zed-zir/src/patch_validate.rs` 1-to-1 in a cycle-free leaf submodule
+//! shared across `patch_validate`, `patch_dynamic`, `patch_codec`, `patch_eval`, `patch_lower`, and
+//! `patch_interp`.
+//!
+//! Mirrors: crates/zed-zir/src/patch_validate.rs
+
+import zir.error.{ZirError};
+
+import zir.rc_model.{RcPlanError};
+
+import zir.patch.{PatchEditKind, PatchKeyPresence, PatchTargetKind};
+
+import zir.arr.{OptInt};
+
+/// Payload for `#invalidEditSlot` when a recorded slot disagrees with its dense index.
+///
+/// ## Fields
+/// - [expected]: expected zero-based dense slot index.
+/// - [got]: actual recorded slot field.
+struct EditSlotErr { expected: int, got: int }
+
+/// Payload pairing an offending edit slot with a colliding or illegal integer key.
+///
+/// ## Fields
+/// - [slot]: offending dense edit slot index.
+/// - [key]: non-zero `#end` key or colliding `insert_origin_key`.
+struct SlotKeyErr { slot: int, key: int }
+
+/// Payload pairing an offending edit slot with its [PatchEditKind].
+///
+/// ## Fields
+/// - [slot]: offending dense edit slot index.
+/// - [kind]: edit operator kind at [slot].
+struct SlotKindErr { slot: int, kind: PatchEditKind }
+
+/// Payload for `#inconsistentKeyPresence` when same-key edits disagree on bounds.
+///
+/// ## Fields
+/// - [slot]: offending dense edit slot index.
+/// - [expected]: presence declared by the first edit in the key group.
+/// - [got]: contradictory presence declared at [slot].
+struct KeyPresenceErr { slot: int, expected: PatchKeyPresence, got: PatchKeyPresence }
+
+/// Payload for `#staticOutOfBounds` when a `RankArray` edit violates proven bounds.
+///
+/// ## Fields
+/// - [slot]: offending dense edit slot index.
+/// - [key]: static rank index in the edit.
+/// - [len]: optional statically proven array length.
+struct StaticOobErr { slot: int, key: int, len: OptInt }
+
+/// Typed validation, codec, lowering, and evaluation errors for `PatchPlan` and `SplicePlan` (all 24
+/// canonical variants matching `zed_zir::PatchPlanError`).
+///
+/// ## Variants
+/// - [#invalidEditSlot]: edit slot index mismatched dense position in `plan.edits`.
+/// - [#unsortedOrDuplicateEdit]: edits violated strict ascending `(is_seq_end, key, rank)`.
+/// - [#rankLevelInsertDelete]: `Patch` on `RankArray` illegally used `#insert` or `#delete`.
+/// - [#seqPatchInsertRejected]: `Patch` on `Seq` illegally used `#insert`.
+/// - [#spliceUnsupportedTarget]: `Splice` targeted `Map` or `FunctionOverride`.
+/// - [#expectedSpliceOp]: `SplicePlan` wrapper carried `#patch` instead of `#splice`.
+/// - [#seqEndOutsideSeqSplice]: `is_seq_end` set outside `(Splice, Seq)`.
+/// - [#seqEndNonZeroKey]: `Seq` `Splice` `#end` carried a non-zero dummy `key`.
+/// - [#seqEndEntryEdit]: `Seq` `Splice` `#end` targeted by non-`#insert` edit.
+/// - [#missingInsertOriginKey]: `Seq` `Splice` `#insert` omitted `insert_origin_key`.
+/// - [#unexpectedInsertOriginKey]: non-`Seq-Splice-Insert` edit set `insert_origin_key`.
+/// - [#duplicateInsertOriginKey]: two `Seq` `Splice` `#insert` edits shared `insert_origin_key`.
+/// - [#malformedEditPayload]: `value` / `update_op` payload disagreed with `kind`.
+/// - [#inconsistentKeyPresence]: same-key edits declared contradictory [PatchKeyPresence].
+/// - [#staticOutOfBounds]: `RankArray` key fell outside proven bounds.
+/// - [#staticallyAlwaysFailingEdit]: edit is statically guaranteed to fail in all states.
+/// - [#invalidDomainPrune]: `PatchDomainPrune` disagreed with reachable failure atoms.
+/// - [#invalidDynamicPatch]: dynamic RVSDG batch specification violated structural rules.
+/// - [#versionEdgeAliasing]: dynamic version edges aliased each other or `delta_src`.
+/// - [#digestMismatch]: stored BLAKE3 digest mismatched recomputed α-invariant digest.
+/// - [#codec]: binary decode failed on malformed, truncated, or trailing payload bytes.
+/// - [#eval]: deterministic evaluator or lowered ZIR VM encountered a runtime error.
+/// - [#zir]: underlying [ZirError] during lowering or structural validation.
+/// - [#rcPlan]: underlying [RcPlanError] during Perceus RC verification.
+type PatchPlanError = #invalidEditSlot(EditSlotErr)
+  | #unsortedOrDuplicateEdit(int)
+  | #rankLevelInsertDelete(int)
+  | #seqPatchInsertRejected(int)
+  | #spliceUnsupportedTarget(PatchTargetKind)
+  | #expectedSpliceOp
+  | #seqEndOutsideSeqSplice(int)
+  | #seqEndNonZeroKey(SlotKeyErr)
+  | #seqEndEntryEdit(int)
+  | #missingInsertOriginKey(int)
+  | #unexpectedInsertOriginKey(int)
+  | #duplicateInsertOriginKey(SlotKeyErr)
+  | #malformedEditPayload(SlotKindErr)
+  | #inconsistentKeyPresence(KeyPresenceErr)
+  | #staticOutOfBounds(StaticOobErr)
+  | #staticallyAlwaysFailingEdit(SlotKindErr)
+  | #invalidDomainPrune(Utf8String)
+  | #invalidDynamicPatch(Utf8String)
+  | #versionEdgeAliasing(Utf8String)
+  | #digestMismatch
+  | #codec(Utf8String)
+  | #eval(Utf8String)
+  | #zir(ZirError)
+  | #rcPlan(RcPlanError);
+
+/// Unit result type returned by structural validators and error-checking passes.
+///
+/// ## Variants
+/// - [#ok]: invariant satisfied.
+/// - [#err]: first [PatchPlanError] detected.
+type PatchUnitRes = #ok(()) | #err(PatchPlanError);
+
+/// Constructs a `#eval(reason)` [PatchPlanError] for evaluator and VM runtime faults.
+///
+/// ## Params
+/// - [reason]: concise diagnostic reason text.
+///
+/// ## Returns
+/// Wrapped [PatchPlanError] with `#eval` tag.
+patch_eval_err(reason: Utf8String) -> PatchPlanError = #eval(reason);
+
+/// Constructs a `#codec(reason)` [PatchPlanError] for binary decoder failures.
+///
+/// ## Params
+/// - [reason]: concise diagnostic reason text.
+///
+/// ## Returns
+/// Wrapped [PatchPlanError] with `#codec` tag.
+patch_codec_err(reason: Utf8String) -> PatchPlanError = #codec(reason);

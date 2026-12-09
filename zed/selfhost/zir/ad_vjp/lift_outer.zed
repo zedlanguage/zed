@@ -1,0 +1,354 @@
+//! Strictly iterative $O(V + E)$ pre-pass lifting direct lexical outer-region value references across
+//! `Gamma`, `ElseHandle`, `Theta`, and `Lambda` boundaries (`zed/selfhost/zir/ad_vjp/lift_outer.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/lift_outer.rs 1-to-1 using [zir.ad_vjp.lift_outer_scan] for
+//! free-variable computation and [zir.ad_vjp.lift_outer_ctrl] for structured control-flow emission.
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.validate.{validate_module};
+
+import zir.ad_vjp.builder.{
+  VjpBuilder,
+  vb_begin_function,
+  vb_emit_apply,
+  vb_emit_const,
+  vb_emit_load_param,
+  vb_emit_prim,
+  vb_emit_return,
+  vb_finish,
+  vb_latch_err,
+  vb_new,
+  vb_set_entry,
+  vb_set_region_results,
+};
+
+import zir.ad_vjp.lift_outer_ctrl.{LiftJob, lift_ctrl_node, lift_map_vals};
+
+import zir.ad_vjp.lift_outer_scan.{compute_free_outer_values, direct_child_regions, region_specs_with_extra};
+
+import zir.ad_vjp.maps.{IntIntMap, iimap_contains, iimap_new, iimap_set};
+
+import zir.ad_vjp.types.{ImpurePortErr, VjpError};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{OptInt, concat_ints, fill_opt_ints, set_opt_int};
+
+import intern.interner.{sym_id};
+
+/// Lifted copy of a [ZirModule] with zero direct lexical outer references.
+///
+/// ## Fields
+/// - [module]: validated lifted [ZirModule].
+/// - [orig_to_lifted]: dense map from original `ValueId` to lifted `ValueId`.
+struct LiftedModule { module: ZirModule, orig_to_lifted: [OptInt] }
+
+/// Optional [LiftedModule] (`#none` when the source already had zero outer refs).
+///
+/// ## Variants
+/// - [#none]: no lifting needed.
+/// - [#some]: lifted module and value remap table.
+type OptLiftedModule = #none | #some(LiftedModule);
+
+/// Fallible result of [lift_lexical_outer_refs].
+///
+/// ## Variants
+/// - [#ok]: optional [LiftedModule].
+/// - [#err]: typed [VjpError].
+type LiftRes = #ok(OptLiftedModule) | #err(VjpError);
+
+/// Sentinel [Region] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty `#function` [Region].
+local empty_reg() -> Region {
+  emp: [int] = [];
+  Region(kind: #function, params: emp, nodes: emp, results: emp)
+}
+
+/// Sentinel [FuncDef] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty [FuncDef].
+local empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+
+/// Sentinel [Node] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Default `#returnNode` [Node] used as a bounds-check fallback value.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Pops the top [LiftJob] from [xs], returning `(rest, job)`.
+///
+/// ## Params
+/// - [xs]: active lifting worklist.
+///
+/// ## Returns
+/// Pair `(remaining_worklist, popped_job)`.
+local pop_lift_job(xs: [LiftJob]) -> ([LiftJob], LiftJob) {
+  emp: [LiftJob] = [];
+  empty_ids: [int] = [];
+  fallback = LiftJob(
+    orig_rid: 0,
+    dst_rid: 0,
+    dst_params: empty_ids,
+    extra_orig: empty_ids,
+    extra_dst: empty_ids,
+    theta_extra_params: empty_ids,
+  );
+  xs.pop() else #empty -> (emp, fallback)
+}
+
+/// Re-exports immediate child `RegionId` extraction for callers importing [zir.ad_vjp.lift_outer].
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [kind]: RVSDG [NodeKind].
+///
+/// ## Returns
+/// Immediate child `RegionId`s owned by [kind].
+lift_direct_child_regions(src: ZirModule, kind: NodeKind) -> [int] = direct_child_regions(src, kind);
+
+/// Returns `#ok(#none)` if [lift_funcs] already have zero free lexical outer references, or
+/// `#ok(#some(LiftedModule))` lifting all outer refs across structured boundaries.
+///
+/// ## Params
+/// - [src]: validated source [ZirModule].
+/// - [lift_funcs]: integer set of `FuncId`s to lift.
+///
+/// ## Returns
+/// `#ok(#none)`, `#ok(#some(LiftedModule))`, or `#err(VjpError)`.
+lift_lexical_outer_refs(src: ZirModule, lift_funcs: IntIntMap) -> LiftRes {
+  free_map = compute_free_outer_values(src, lift_funcs);
+  any_free = loop i {
+    initial .hit = false;
+    while i < free_map.len && !hit;
+    vs: [int] = free_map[i] else #outOfBounds -> [];
+    hit' = vs.len > 0;
+  }.hit;
+  if !any_free { #ok(#none) } else {
+    init = seed_lift_functions(src, lift_funcs);
+    b1 = match src.entry { #some(ef) -> vb_set_entry(init[0], ef), #none -> init[0] };
+    done = loop {
+      initial .b = b1;
+      initial .o2l = fill_opt_ints(src.values.len);
+      initial wl = init[1];
+      while wl.len > 0;
+      popped = pop_lift_job(wl);
+      step = lift_region(src, b, free_map, popped[1], o2l, popped[0]);
+      b' = step[0];
+      o2l' = step[1];
+      wl' = step[2];
+    };
+    match vb_finish(done.b) {
+      #err(e) -> #err(e),
+      #ok(module) -> match validate_module(module) {
+        #err(ze) -> #err(#invalidZir(ze)),
+        #ok -> #ok(#some(LiftedModule(module:, orig_to_lifted: done.o2l))),
+      },
+    }
+  }
+}
+
+/// Pre-declares every function in [src], scheduling target bodies; non-targets get empty bodies.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [lift_funcs]: set of `FuncId`s included in lifting.
+///
+/// ## Returns
+/// Pair `(builder, initial_worklist)`.
+local seed_lift_functions(src: ZirModule, lift_funcs: IntIntMap) -> (VjpBuilder, [LiftJob]) {
+  empty_ids: [int] = [];
+  res = loop fid {
+    initial .b = vb_new();
+    initial .wl: [LiftJob] = [];
+    while fid < src.funcs.len;
+    fdef = src.funcs[fid] else #outOfBounds -> empty_func();
+    if iimap_contains(lift_funcs, fid) {
+      specs = region_specs_with_extra(src, fdef.body, empty_ids);
+      fo = vb_begin_function(b, fdef.name, specs, fdef.exported, fdef.span);
+      job = LiftJob(
+        orig_rid: fdef.body,
+        dst_rid: fo.body,
+        dst_params: fo.params,
+        extra_orig: empty_ids,
+        extra_dst: empty_ids,
+        theta_extra_params: empty_ids,
+      );
+      b' = fo.b;
+      wl' = wl.push(job);
+    } else {
+      // Declare non-target functions with empty bodies so `FuncId`s stay 1-to-1.
+      fo = vb_begin_function(b, fdef.name, [], false, fdef.span);
+      b' = vb_set_region_results(fo.b, fo.body, empty_ids);
+    };
+  };
+  (res.b, res.wl)
+}
+
+/// Lifts every node and result of one region [job] into `job.dst_rid`.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [b]: active builder.
+/// - [free_map]: per-region free outer-value lists.
+/// - [job]: region [LiftJob].
+/// - [o2l]: dense `orig -> lifted` value map.
+/// - [wl]: active [LiftJob] worklist.
+///
+/// ## Returns
+/// Triple `(builder, orig_to_lifted, worklist)`.
+local lift_region(
+  src: ZirModule,
+  b: VjpBuilder,
+  free_map: [[int]],
+  job: LiftJob,
+  o2l: [OptInt],
+  wl: [LiftJob],
+) -> (VjpBuilder, [OptInt], [LiftJob]) {
+  reg = src.regions[job.orig_rid] else #outOfBounds -> empty_reg();
+  // Bind original region parameters and lifted extra outer parameters.
+  init_vm = loop i {
+    initial .vm = iimap_new();
+    initial .m2 = o2l;
+    while i < reg.params.len && i < job.dst_params.len;
+    op = reg.params[i] else #outOfBounds -> 0;
+    dp = job.dst_params[i] else #outOfBounds -> 0;
+    vm' = iimap_set(vm, op, dp);
+    m2' = set_opt_int(m2, op, #some(dp));
+  };
+  vm1 = loop i {
+    initial .vm = init_vm.vm;
+    while i < job.extra_orig.len && i < job.extra_dst.len;
+    vm' = iimap_set(vm, job.extra_orig[i] else #outOfBounds -> 0, job.extra_dst[i] else #outOfBounds -> 0);
+  }.vm;
+  // Emit each node in topological order.
+  swept = loop i {
+    initial .cur_b = b;
+    initial .vm = vm1;
+    initial .m2 = init_vm.m2;
+    initial .cur_wl = wl;
+    initial .had_ret = false;
+    initial .ret_span = span_synthetic();
+    while i < reg.nodes.len;
+    nid = reg.nodes[i] else #outOfBounds -> 0;
+    nd = src.nodes[nid] else #outOfBounds -> empty_node();
+    sp = src.node_spans[nid] else #outOfBounds -> span_synthetic();
+    match nd.kind {
+      #returnNode -> {
+        had_ret' = true;
+        ret_span' = sp;
+      },
+      kind -> {
+        step = lift_node(src, cur_b, free_map, job.dst_rid, nid, kind, vm, m2, cur_wl, sp);
+        cur_b' = step[0];
+        vm' = step[1];
+        m2' = step[2];
+        cur_wl' = step[3];
+      },
+    };
+  };
+  // Map region results and append invariant `Theta` extra parameters.
+  base_res = lift_map_vals(swept.vm, reg.results);
+  dst_res = concat_ints(base_res, job.theta_extra_params);
+  b1 = vb_set_region_results(swept.cur_b, job.dst_rid, dst_res);
+  b2 = if swept.had_ret then vb_emit_return(b1, job.dst_rid, dst_res, swept.ret_span) else b1;
+  (b2, swept.m2, swept.cur_wl)
+}
+
+/// Emits one lifted ZIR node [nid] into [dst_rid].
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [b]: active builder.
+/// - [free_map]: per-region free outer-value lists.
+/// - [dst_rid]: destination `RegionId`.
+/// - [nid]: source `NodeId`.
+/// - [kind]: node opcode.
+/// - [vm]: local value map.
+/// - [o2l]: global `orig -> lifted` value map.
+/// - [wl]: pending [LiftJob] worklist.
+/// - [span]: node source [Span].
+///
+/// ## Returns
+/// 4-tuple `(builder, val_map, orig_to_lifted, worklist)`.
+local lift_node(
+  src: ZirModule,
+  b: VjpBuilder,
+  free_map: [[int]],
+  dst_rid: int,
+  nid: int,
+  kind: NodeKind,
+  vm: IntIntMap,
+  o2l: [OptInt],
+  wl: [LiftJob],
+  span: Span,
+) -> (VjpBuilder, IntIntMap, [OptInt], [LiftJob]) {
+  orig_in: [int] = match zir_node_inputs(src, nid) { #some(xs) -> xs, #none -> [] };
+  orig_out: [int] = match zir_node_outputs(src, nid) { #some(xs) -> xs, #none -> [] };
+  mapped_in = lift_map_vals(vm, orig_in);
+  out_facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < orig_out.len;
+    ov = orig_out[i] else #outOfBounds -> 0;
+    f = match zir_edge_fact(src, ov) { #some(ef) -> ef, #none -> edge_fact_unknown() };
+    fs' = fs.push(f);
+  }.fs;
+  first = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+  emitted: (VjpBuilder, [int], [LiftJob]) = match kind {
+    #constVal(cid) -> {
+      cv = match zir_const_val(src, cid) { #some(c) -> c, #none -> #unit };
+      r = vb_emit_const(b, dst_rid, cv, first, span);
+      (r.b, [r.val], wl)
+    },
+    #prim(op) -> {
+      r = vb_emit_prim(b, dst_rid, op, mapped_in, first, span);
+      (r.b, [r.val], wl)
+    },
+    #loadParam(index) -> {
+      r = vb_emit_load_param(b, dst_rid, index, first, span);
+      (r.b, [r.val], wl)
+    },
+    #apply(target) -> {
+      r = vb_emit_apply(b, dst_rid, target, mapped_in, out_facts, span);
+      (r.b, r.vals, wl)
+    },
+    #portCall(pc_port, pc_op) -> {
+      b1 = vb_latch_err(b, #impurePortCall(ImpurePortErr(node: nid, port: pc_port, op: pc_op)));
+      emp: [int] = [];
+      (b1, emp, wl)
+    },
+    other -> lift_ctrl_node(src, b, free_map, dst_rid, other, mapped_in, out_facts, first, vm, wl, span),
+  };
+  dst_outs = emitted[1];
+  updated = loop i {
+    initial .cur_vm = vm;
+    initial .cur_o2l = o2l;
+    while i < orig_out.len && i < dst_outs.len;
+    ov = orig_out[i] else #outOfBounds -> 0;
+    dv = dst_outs[i] else #outOfBounds -> 0;
+    cur_vm' = iimap_set(cur_vm, ov, dv);
+    cur_o2l' = set_opt_int(cur_o2l, ov, #some(dv));
+  };
+  (emitted[0], updated.cur_vm, updated.cur_o2l, emitted[2])
+}

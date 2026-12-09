@@ -1,0 +1,55 @@
+//! Input cells, operations and results of Value-Hole TRMC execution. A missing tail denotes an empty hole.
+//! Traversal uses array indices and constant native stack space.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_eval.rs
+
+/// One constructor cell in an arena-backed `mu`-list / AST chain.
+///
+/// ## Fields
+/// - [head]: Element payload (e.g., list head or AST literal).
+/// - [tail]: Optional successor node handle (`None` = `#nil` or unfilled zeroed hole).
+/// - [rc]: Reference count (`1` = unique, `> 1` = shared, `0` = freed, `REFCOUNT_FRAME` = stack).
+struct ValueHoleNode { head: int, tail: #none | #some(int), rc: int }
+
+/// Element transformation applied by a TRMC `map` / `filter` / rewriter program.
+///
+/// ## Variants
+/// - [#mapAffine]: Affine `map`: `x -> scale * x + bias`.
+/// - [#filterAtLeast]: `filter`: keeps only elements with `x >= threshold`.
+/// - [#mapFallible]: Fallible `map`: returns failure atom `fail_atom_id` when `x == abort_on`, otherwise
+///   `x + bias` (tests null-hole early-abort drop safety).
+type ValueHoleOp = #mapAffine(int, int) | #filterAtLeast(int) | #mapFallible(int, int, int);
+
+/// Complete test/verification program for Value-Hole TRMC & reuse parity.
+///
+/// ## Fields
+/// - [op]: Element operation executed per recursive step.
+/// - [input_unique]: `true` when input cells are statically unique (`rc == 1`, enables `0`-alloc reuse).
+/// - [frame_callable_step]: `true` when the step callback is a non-escaping `REFCOUNT_FRAME` closure.
+struct ValueHoleProgram { op: ValueHoleOp, input_unique: bool, frame_callable_step: bool }
+
+/// Observable execution metrics from `eval_trmc_reference` / `eval_trmc_value_hole`.
+///
+/// ## Fields
+/// - [heap_cell_allocs]: Heap constructor cells newly allocated (`0` in steady state under unique reuse).
+/// - [closure_heap_allocs]: Closure heap allocations (`0` when `frame_callable_step == true`).
+/// - [in_place_reuses]: Cells reused unconditionally in place (`rc == 1`).
+/// - [max_stack_depth]: Peak call/recursion frame depth (`1` for lowered Value-Hole `Theta` loop).
+/// - [live_objects]: Live allocated heap objects remaining after teardown (`MUST == 0`).
+/// - [frame_sentinel_verified]: `true` when `REFCOUNT_FRAME` `Dup`/`Drop` no-op & `TryReuse`
+///   `rc == 1 == false` held.
+struct ValueHoleEvalStats {
+  heap_cell_allocs: int,
+  closure_heap_allocs: int,
+  in_place_reuses: int,
+  max_stack_depth: int,
+  live_objects: int,
+  frame_sentinel_verified: bool,
+}
+
+/// Output of evaluating a `ValueHoleProgram` on an input chain.
+///
+/// ## Fields
+/// - [outcome]: Resulting elements on normal completion, or `Err(fail_atom_id)` on early abort.
+/// - [stats]: Execution, allocation, reuse, stack-depth, and leak statistics.
+struct ValueHoleEvalResult { outcome: #ok([int]) | #err(int), stats: ValueHoleEvalStats }

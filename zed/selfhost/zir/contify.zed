@@ -1,0 +1,118 @@
+//! Dominator-based direct-style tail-lambda contification for RVSDG [ZirModule].
+//!
+//! Identifies non-escaping local `#lambda` values whose call sites are all saturated tail calls returning to
+//! a single continuation, then lowers them into structured direct-style `#gamma` / `#theta` regions, removing
+//! closure allocations and indirect call frames.
+//!
+//! References:
+//! - M. Fluet and S. Weeks, "Contification Using Dominators", ICFP 2001, doi:10.1145/507635.507639.
+//! - A. Kennedy, "Compiling with Continuations, Continued", ICFP 2007, doi:10.1145/1291151.1291179.
+//!
+//! Mirrors: crates/zed-zir/src/contify.rs (`analyze_contification`, `contify_module`,
+//! `contify_module_in_place`, `run_analysis`, `rewrite_and_validate`). The plan and stats types live in
+//! `zir.contify_types` and their accessors in `zir.contify_types_ops`.
+
+import zir.contify_dom.{plan_contification};
+
+import zir.contify_flow.{analyze_flow};
+
+import zir.contify_rewrite.{rewrite_module};
+
+import zir.contify_types.{ContifyPlan, ContifyStats, PlannedContify};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Analyzes [m] with Fluet-Weeks dominator contification and returns the [ContifyPlan] without changing [m].
+///
+/// Mirrors `contify::analyze_contification`.
+///
+/// ## Params
+/// - [m]: Source module.
+///
+/// ## Returns
+/// The contification plan, or `#err(ZirError)` when [m] is invalid or an arena overflows.
+analyze_contification(m: ZirModule) -> ContifyPlan | #err(ZirError) {
+  match run_analysis(m) { #err(e) -> #err(e), planned -> planned.plan }
+}
+
+/// Contifies eligible tail-called local lambdas in [m], returning the rewritten, validated module and the
+/// [ContifyStats].
+///
+/// Mirrors `contify::contify_module`. When no lambda is contified the module is returned unchanged, so hashes
+/// and snapshots stay byte-for-byte identical.
+///
+/// ## Params
+/// - [m]: Source module.
+///
+/// ## Returns
+/// `(module, stats)`, or `#err(ZirError)`.
+contify_module(m: ZirModule) -> (ZirModule, ContifyStats) | #err(ZirError) {
+  match run_analysis(m) {
+    #err(e) -> #err(e),
+    planned -> if planned.plan.stats.lambdas_contified == 0 { (m, planned.plan.stats) } else {
+      match rewrite_and_validate(m, planned) {
+        #err(e) -> #err(e),
+        rewritten -> (rewritten, planned.plan.stats),
+      }
+    },
+  }
+}
+
+/// Contifies eligible tail-called local lambdas of [m], consuming [m].
+///
+/// Mirrors `contify::contify_module_in_place`. Zed values are not mutated through references, so the updated
+/// module is returned with the stats; when no lambda is contified it is [m] itself, with no copy.
+///
+/// ## Params
+/// - [m]: Source module, consumed.
+///
+/// ## Returns
+/// `(module, stats)`, or `#err(ZirError)`.
+contify_module_in_place(m: ZirModule) -> (ZirModule, ContifyStats) | #err(ZirError) {
+  match run_analysis(m) {
+    #err(e) -> #err(e),
+    planned -> if planned.plan.stats.lambdas_contified == 0 { (m, planned.plan.stats) } else {
+      match rewrite_and_validate(m, planned) {
+        #err(e) -> #err(e),
+        rewritten -> (rewritten, planned.plan.stats),
+      }
+    },
+  }
+}
+
+/// Validates [m], runs the Stage 1 flow analysis, and computes the dominator-based plan.
+///
+/// Mirrors `contify::run_analysis`.
+///
+/// ## Params
+/// - [m]: Source module.
+///
+/// ## Returns
+/// The [PlannedContify], or the first `#err(ZirError)`.
+local run_analysis(m: ZirModule) -> PlannedContify | #err(ZirError) {
+  match validate_module(m) {
+    #err(e) -> #err(e),
+    #ok -> match analyze_flow(m) { #err(e) -> #err(e), flow -> plan_contification(m, flow) },
+  }
+}
+
+/// Rewrites [m] according to [planned] and validates the result.
+///
+/// Mirrors `contify::rewrite_and_validate`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [planned]: Contification plan.
+///
+/// ## Returns
+/// The rewritten module, or `#err(ZirError)` from the rewrite or the validator.
+local rewrite_and_validate(m: ZirModule, planned: PlannedContify) -> ZirModule | #err(ZirError) {
+  match rewrite_module(m, planned) {
+    #err(e) -> #err(e),
+    rewritten -> match validate_module(rewritten) { #err(e) -> #err(e), #ok -> rewritten },
+  }
+}

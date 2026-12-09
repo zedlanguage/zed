@@ -1,0 +1,484 @@
+//! Canonical RVSDG remap metadata, verified [ZirInjectivityCert] descriptors, and GF(2) bit-swizzle witness
+//! verifiers.
+//!
+//! Mirrors: crates/zed-zir/src/remap.rs
+//!
+//! Part of `R3-02a`. Preserves the invariant that logical keypaths remain independent of physical storage
+//! order so bijective permutations and affine remaps compose without materialization.
+
+import hash.digest.{Digest};
+
+import zir.keypath.{LineageTransform, ValueKeyPath};
+
+import zir.ir_ops.{PrimOp};
+
+import intern.interner.{SymId};
+
+import num.rat.{Rat};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId};
+
+/// Spec-versioned catalog identifier matching `INJECTIVITY_CATALOG_VERSION` (`2`).
+zir_injectivity_catalog_version() -> int = 2;
+
+/// Legacy v1 catalog version accepted for backwards-compatible Entries `1..=9` (`1`).
+zir_injectivity_catalog_version_v1() -> int = 1;
+
+/// Structural move category under Zed's Remap Conservation Law.
+///
+/// ## Variants
+/// - [#repack]: Coordinate permutation, nesting, unnesting, or injective key transform.
+/// - [#widen]: Derived outer key retaining the source keypath as inner residue.
+/// - [#truncate]: Dropping an inner key level (`reduced = true` when explicitly reduced).
+type RemapMoveKind = #repack | #widen | #truncate(bool);
+
+/// Policy governing outer keys whose nested inner level became empty after filtering.
+///
+/// ## Variants
+/// - [#preserveEmpty]: Default normative behavior keeping empty inner maps `{}`.
+/// - [#dropExplicit]: Explicit drop policy flagged via `#emptyLevelDropped`.
+type EmptyLevelPolicy = #preserveEmpty | #dropExplicit;
+
+/// Static graph input encoding mode for `PrimOp` `#classes`.
+///
+/// ## Variants
+/// - [#pairSeq]: Ordered array of `(a, b)` node pairs (`[(T, T)]`).
+/// - [#pairSet]: Set of `(a, b)` node pairs (`Set((T, T))`).
+/// - [#linkMap]: Direct key-to-target link map (`Map(T, T)`).
+/// - [#adjMap]: Adjacency map (`Map(T, Set(T) | [T])`).
+type ZirClassesMode = #pairSeq | #pairSet | #linkMap | #adjMap;
+
+/// Payload for [ZirRemapOp] `#reindex`.
+///
+/// ## Fields
+/// - [move_kind]: Conservation law [RemapMoveKind].
+/// - [has_val_fn]: `true` when a third value-transform closure operand is supplied.
+struct ZirReindexMeta { move_kind: RemapMoveKind, has_val_fn: bool }
+
+/// Canonical ZIR remap/collection-algebra operation tag carried on [NodeRemapInfo].
+///
+/// ## Variants
+/// - [#reindex]: Core `reindex` generator (`[source, key_fn]` or `[source, key_fn, val_fn]`).
+/// - [#group]: Keyed widening `.group(f)` (`[source, key_fn]`).
+/// - [#discard]: Collection filter `discard` (`top_down = true` for prefix-closed recursive).
+/// - [#inverse]: Map inversion `.inverse` (`[source]`).
+/// - [#image]: Value deduplication `.image` (`[source]`).
+/// - [#classes]: Connected-component partitioning `classes(links)`.
+type ZirRemapOp = #reindex(ZirReindexMeta)
+  | #group
+  | #discard(bool)
+  | #inverse
+  | #image
+  | #classes(ZirClassesMode);
+
+/// Returns the expected `PrimOp` on the RVSDG node annotated with [op].
+///
+/// ## Params
+/// - [op]: Target [ZirRemapOp].
+///
+/// ## Returns
+/// Matching `PrimOp` discriminant.
+zir_remap_op_expected_prim(op: ZirRemapOp) -> PrimOp = match op {
+  #reindex(_) -> #reindex,
+  #group -> #group,
+  #discard(_) -> #discard,
+  #inverse -> #mapInverse,
+  #image -> #mapImage,
+  #classes(_) -> #classes,
+};
+
+/// Spec-versioned 10-entry injectivity catalog discriminant carried in ZIR certificates.
+///
+/// ## Variants
+/// - [#identity]: Entry 1 (`k -> k` or `#tag(k)`).
+/// - [#tuplePermute]: Entry 2 (tuple permutation / re-association).
+/// - [#componentProduct]: Entry 3 (componentwise product of injective maps).
+/// - [#wideningResidue]: Entry 4 (widening with source-key residue).
+/// - [#strictMonotone]: Entry 5 (strictly monotone arithmetic / power / piecewise map).
+/// - [#contiguousMod]: Entry 6 (contiguous Euclidean modulo on bounded window).
+/// - [#euclideanPackUnpack]: Entry 7 (Euclidean affine packing or unpacking).
+/// - [#fullColumnRankAffine]: Entry 8 (full-column-rank integer affine map).
+/// - [#verifiedFacet]: Entry 9 (verified `@injective` callable or `unique` field).
+/// - [#bitSwizzleAffine]: Entry 10 (GF(2)-linear bit-swizzle or affine+XOR bijection).
+type ZirCatalogEntry = #identity
+  | #tuplePermute
+  | #componentProduct
+  | #wideningResidue
+  | #strictMonotone
+  | #contiguousMod
+  | #euclideanPackUnpack
+  | #fullColumnRankAffine
+  | #verifiedFacet
+  | #bitSwizzleAffine;
+
+/// Returns the 1-based spec catalog number (`1..=10`) for [entry].
+///
+/// ## Params
+/// - [entry]: Target [ZirCatalogEntry].
+///
+/// ## Returns
+/// Integer in `1..=10`.
+zir_catalog_entry_number(entry: ZirCatalogEntry) -> int = match entry {
+  #identity -> 1,
+  #tuplePermute -> 2,
+  #componentProduct -> 3,
+  #wideningResidue -> 4,
+  #strictMonotone -> 5,
+  #contiguousMod -> 6,
+  #euclideanPackUnpack -> 7,
+  #fullColumnRankAffine -> 8,
+  #verifiedFacet -> 9,
+  #bitSwizzleAffine -> 10,
+};
+
+/// Decodes a 1-based spec catalog number (`1..=10`), returning `#none` if out of range.
+///
+/// ## Params
+/// - [num]: Candidate 1-based catalog discriminant.
+///
+/// ## Returns
+/// `#some(ZirCatalogEntry)` or `#none`.
+zir_catalog_entry_from_number(num: int) -> #some(ZirCatalogEntry) | #none = match num {
+  1 -> #some(#identity),
+  2 -> #some(#tuplePermute),
+  3 -> #some(#componentProduct),
+  4 -> #some(#wideningResidue),
+  5 -> #some(#strictMonotone),
+  6 -> #some(#contiguousMod),
+  7 -> #some(#euclideanPackUnpack),
+  8 -> #some(#fullColumnRankAffine),
+  9 -> #some(#verifiedFacet),
+  10 -> #some(#bitSwizzleAffine),
+  _ -> #none,
+};
+
+/// Push-pull edge invertibility tier carried on [ZirInjectivityCert].
+///
+/// ## Variants
+/// - [#bijective]: Tier 1 closed-form `O(1)` bijection.
+/// - [#injective]: Tier 2 injective with analytic inverse or monotone bisection.
+/// - [#finitelyInvertible]: Tier 3 statically bounded finite preimage.
+/// - [#backlinked]: Tier 4 widening or data-dependent preimage.
+type ZirEdgeInvertibility = #bijective | #injective | #finitelyInvertible | #backlinked;
+
+/// Evidence grade carried on facet-backed injectivity witnesses.
+///
+/// ## Variants
+/// - [#axiom]..[#unknown]: Ordered proof grades matching `zed_zir::ZirProofGrade`.
+type ZirProofGrade = #axiom | #checkedExhaustive | #proved | #bounded | #obligated | #assumed | #unknown;
+
+/// Returns `true` iff [grade] satisfies proof grade for collision elimination.
+///
+/// ## Params
+/// - [grade]: Target [ZirProofGrade].
+///
+/// ## Returns
+/// `true` for `#axiom`, `#checkedExhaustive`, or `#proved`.
+zir_proof_grade_is_proof_grade(grade: ZirProofGrade) -> bool = match grade {
+  #axiom -> true,
+  #checkedExhaustive -> true,
+  #proved -> true,
+  _ -> false,
+};
+
+/// Optional two-level outer affine `(stride, offset)` for Entry 10 bit-swizzles.
+type OptOuterAffine = #none | #some(int, int);
+
+/// Entry 10 GF(2)-linear bit-swizzle or affine+XOR witness payload.
+///
+/// ## Fields
+/// - [width_bits]: Inner bit width (`1..=64`).
+/// - [basis_masks]: Forward GF(2) column basis masks.
+/// - [inverse_masks]: Exact inverse GF(2) column basis masks.
+/// - [outer_affine]: Optional outer affine `(stride, offset)`.
+struct BitSwizzleDetail {
+  width_bits: int,
+  basis_masks: [int],
+  inverse_masks: [int],
+  outer_affine: OptOuterAffine,
+}
+
+/// Entry 9 unique-field witness payload.
+///
+/// ## Fields
+/// - [field]: Interned field symbol.
+/// - [grade]: Proof grade backing the uniqueness claim.
+/// - [transactional]: `true` for `#transactional` store constraints surfacing `#collision`.
+struct UniqueFieldDetail { field: SymId, grade: ZirProofGrade, transactional: bool }
+
+/// Entry-specific algebraic witness payload carried in [ZirInjectivityCert].
+///
+/// ## Variants
+/// - [#identity]..[#bitSwizzle]: Exact 1-to-1 variants of `zed_zir::ZirWitnessDetail`.
+type ZirWitnessDetail = #identity
+  | #tagged(SymId)
+  | #permutation([int])
+  | #componentProduct(int)
+  | #residue(int)
+  | #monotoneIntAffine(int, int)
+  | #monotoneRatAffine(Rat, Rat)
+  | #monotonePower(int)
+  | #piecewiseMonotone(int)
+  | #contiguousMod(int)
+  | #euclideanStride(int)
+  | #euclideanUnpack(int)
+  | #affineRank(int, int)
+  | #verifiedCall(int, ZirProofGrade)
+  | #uniqueField(UniqueFieldDetail)
+  | #exhaustiveLiteral(int)
+  | #bitSwizzle(BitSwizzleDetail);
+
+/// Self-contained content-addressed injectivity certificate attached to a remap node.
+///
+/// ## Fields
+/// - [catalog_version]: Spec catalog version (`1` or `2`).
+/// - [entry]: Discharging [ZirCatalogEntry] (`1..=10`).
+/// - [invertibility]: Push-pull [ZirEdgeInvertibility] tier.
+/// - [requires_collision_atom]: `true` iff `#collision` must remain in result union.
+/// - [digest]: Framed BLAKE3-256 certificate digest (`#cert` domain).
+/// - [detail]: Entry-specific [ZirWitnessDetail].
+/// - [sub_witnesses]: Nested child certificates for composite entries.
+struct ZirInjectivityCert {
+  catalog_version: int,
+  entry: ZirCatalogEntry,
+  invertibility: ZirEdgeInvertibility,
+  requires_collision_atom: bool,
+  digest: Digest,
+  detail: ZirWitnessDetail,
+  sub_witnesses: [ZirInjectivityCert],
+}
+
+/// Optional [ZirInjectivityCert].
+type OptInjectivityCert = #none | #some(ZirInjectivityCert);
+
+/// Optional `ValueKeyPath`.
+type OptValueKeyPath = #none | #some(ValueKeyPath);
+
+/// Returns `true` when [cert] proves a collision-free layout-preserving bijection.
+///
+/// ## Params
+/// - [cert]: Target [ZirInjectivityCert].
+///
+/// ## Returns
+/// `true` iff `cert.invertibility == #bijective && !cert.requires_collision_atom`.
+zir_cert_is_layout_preserving_bijection(cert: ZirInjectivityCert) -> bool = !cert.requires_collision_atom
+  && match cert.invertibility { #bijective -> true, _ -> false };
+
+/// Returns `true` iff `basis_masks` is the `width_bits x width_bits` identity matrix.
+///
+/// ## Params
+/// - [width_bits]: Inner bit width (`1..=64`).
+/// - [basis_masks]: Forward GF(2) column masks.
+///
+/// ## Returns
+/// `true` iff `1 <= width_bits <= 64`, `basis_masks.len == width_bits`, and `mask[j] == 2^j`.
+is_zir_diagonal_identity(width_bits: int, basis_masks: [int]) -> bool {
+  if width_bits < 1 || width_bits > 64 || basis_masks.len != width_bits { false } else {
+    loop j {
+      initial ok = true;
+      initial bit = 1;
+      while j < width_bits && ok;
+      ok' = get_int(basis_masks, j, -1) == bit;
+      bit' = bit * 2;
+      ok
+    }
+  }
+}
+
+/// Applies the GF(2) linear map defined by column [masks] to unsigned integer [bits].
+///
+/// ## Params
+/// - [bits]: Non-negative integer bitvector (`0..2^64`).
+/// - [masks]: Column basis masks over GF(2).
+///
+/// ## Returns
+/// XOR sum of `masks[j]` for every set bit `j` of [bits].
+local apply_gf2(bits: int, masks: [int]) -> int {
+  // Iterate bit positions 0..masks.len using exact division by 2 (safe for all 64 bits).
+  loop j {
+    initial cur = bits;
+    initial acc = 0;
+    while j < masks.len && cur != 0;
+    if cur mod 2 != 0 {
+      acc' = bitXor(acc, get_int(masks, j, 0));
+    };
+    cur' = cur div 2;
+    acc
+  }
+}
+
+/// Verifies that [basis_masks] and [inverse_masks] are exact $W \times W$ GF(2) matrix inverses with zero
+/// excess bits above bit `width_bits - 1`.
+///
+/// ## Params
+/// - [width_bits]: Bit width (`1..=64`).
+/// - [basis_masks]: Forward GF(2) column masks.
+/// - [inverse_masks]: Candidate inverse GF(2) column masks.
+///
+/// ## Returns
+/// `true` iff both `M^{-1} M = I` and `M M^{-1} = I` over $\text{GF}(2)^W$.
+verify_zir_gf2_inverse(width_bits: int, basis_masks: [int], inverse_masks: [int]) -> bool {
+  if width_bits < 1 || width_bits > 64 { false } else if basis_masks.len != width_bits
+    || inverse_masks.len != width_bits { false } else {
+    // Compute exact upper bound `2^width_bits` to reject any excess high bits.
+    limit = pow2_exact(width_bits);
+    bounds_ok = loop j {
+      initial ok = true;
+      while j < width_bits && ok;
+      bm = get_int(basis_masks, j, -1);
+      im = get_int(inverse_masks, j, -1);
+      ok' = bm >= 0 && bm < limit && im >= 0 && im < limit;
+      ok
+    };
+    if !bounds_ok { false } else {
+      loop j {
+        initial ok = true;
+        initial e = 1;
+        while j < width_bits && ok;
+        bm = get_int(basis_masks, j, 0);
+        im = get_int(inverse_masks, j, 0);
+        ok' = apply_gf2(bm, inverse_masks) == e && apply_gf2(im, basis_masks) == e;
+        e' = e * 2;
+        ok
+      }
+    }
+  }
+}
+
+/// Computes exact integer $2^n$ iteratively for non-negative [n].
+///
+/// ## Params
+/// - [n]: Non-negative exponent.
+///
+/// ## Returns
+/// Exact integer `2^n`.
+local pow2_exact(n: int) -> int {
+  loop i {
+    initial p = 1;
+    while i < n;
+    p' = p * 2;
+    p
+  }
+}
+
+/// Checks whether one non-composite witness [detail] is affine (Rust `is_affine` leaf arms).
+///
+/// ## Params
+/// - [detail]: Witness detail of one certificate node other than `#componentProduct`.
+///
+/// ## Returns
+/// `true` iff [detail] is an affine key map.
+local detail_is_affine_leaf(detail: ZirWitnessDetail) -> bool = match detail {
+  #identity -> true,
+  #permutation(_) -> true,
+  #monotoneIntAffine(_, _) -> true,
+  #monotoneRatAffine(_, _) -> true,
+  #euclideanStride(_) -> true,
+  #euclideanUnpack(_) -> true,
+  #affineRank(_, _) -> true,
+  #monotonePower(exp) -> exp == 1,
+  #bitSwizzle(bs) -> is_zir_diagonal_identity(bs.width_bits, bs.basis_masks)
+    && match bs.outer_affine { #none -> true, #some(stride, _) -> stride == pow2_exact(bs.width_bits) },
+  _ -> false,
+};
+
+/// Iteratively checks whether [root] proves an affine key map safe for linear stride-stepping passes
+/// (rejecting non-diagonal Entry 10 XOR swizzles).
+///
+/// ## Params
+/// - [root]: Root [ZirInjectivityCert].
+///
+/// ## Returns
+/// `true` iff every node in the certificate tree is affine.
+zir_cert_is_affine(root: ZirInjectivityCert) -> bool {
+  loop _step {
+    initial stack: [ZirInjectivityCert] = [root];
+    initial ok = true;
+    while stack.len > 0 && ok;
+    (rest, cert) = stack.pop() else #empty -> ([], root);
+    match cert.detail {
+      #componentProduct(_) -> {
+        stack' = loop i {
+          initial stk: [ZirInjectivityCert] = rest;
+          while i < cert.sub_witnesses.len;
+          sub = cert.sub_witnesses[i] else #outOfBounds -> root;
+          stk' = stk.push(sub);
+          stk
+        };
+      },
+      _ -> {
+        stack' = rest;
+        ok' = detail_is_affine_leaf(cert.detail);
+      },
+    };
+    ok
+  }
+}
+
+/// Canonical remap, certificate, and provenance metadata attached to one RVSDG node.
+///
+/// ## Fields
+/// - [node]: Annotated RVSDG `NodeId`.
+/// - [op]: Remap operation kind matching the node's `PrimOp`.
+/// - [cert]: Optional verified [ZirInjectivityCert].
+/// - [lineage]: Keypath `LineageTransform` linking source to output.
+/// - [empty_level_policy]: Policy for emptied nested levels.
+/// - [may_collide]: `true` iff runtime `#collision` atoms may surface.
+struct NodeRemapInfo {
+  node: NodeId,
+  op: ZirRemapOp,
+  cert: OptInjectivityCert,
+  lineage: LineageTransform,
+  empty_level_policy: EmptyLevelPolicy,
+  may_collide: bool,
+}
+
+/// Returns `true` when [info] is a collision-free fusible logical morphism op.
+///
+/// ## Params
+/// - [info]: Target [NodeRemapInfo].
+///
+/// ## Returns
+/// `true` iff `!info.may_collide` and `op` is `#reindex`, `#group`, or `#discard`.
+node_remap_is_fusible_logical_op(info: NodeRemapInfo) -> bool = !info.may_collide
+  && match info.op { #reindex(_) -> true, #group -> true, #discard(_) -> true, _ -> false };
+
+/// Returns `true` when [info] carries a collision-free layout-preserving bijection.
+///
+/// ## Params
+/// - [info]: Target [NodeRemapInfo].
+///
+/// ## Returns
+/// `true` iff `!info.may_collide` and its certificate is a layout-preserving bijection.
+node_remap_is_layout_bijection(info: NodeRemapInfo) -> bool = !info.may_collide
+  && match info.cert { #none -> false, #some(c) -> zir_cert_is_layout_preserving_bijection(c) };
+
+/// Returns `true` iff [info] carries a layout-preserving bijection that is also affine.
+///
+/// ## Params
+/// - [info]: Target [NodeRemapInfo].
+///
+/// ## Returns
+/// `true` iff layout-bijective and affine.
+node_remap_is_affine_layout_bijection(info: NodeRemapInfo) -> bool = node_remap_is_layout_bijection(info)
+  && match info.cert { #none -> false, #some(c) -> zir_cert_is_affine(c) };
+
+/// Parameters for emitting a canonical ZIR `reindex` node.
+///
+/// ## Fields
+/// - [move_kind]: Conservation law [RemapMoveKind].
+/// - [cert]: Verified [ZirInjectivityCert].
+/// - [lineage]: Structural `LineageTransform`.
+/// - [empty_level_policy]: Policy for emptied nested levels.
+/// - [may_collide]: `true` iff `#collision` atoms may surface.
+/// - [keypath]: Optional `ValueKeyPath` provenance descriptor.
+struct ReindexEmitSpec {
+  move_kind: RemapMoveKind,
+  cert: ZirInjectivityCert,
+  lineage: LineageTransform,
+  empty_level_policy: EmptyLevelPolicy,
+  may_collide: bool,
+  keypath: OptValueKeyPath,
+}

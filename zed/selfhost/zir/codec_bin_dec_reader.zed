@@ -1,0 +1,381 @@
+//! Bounds-checked, anti-OOM binary stream cursor [BinReader] for `zed-zir`.
+//!
+//! Mirrors the cursor methods of `crates/zed-zir/src/codec_bin_dec_reader.rs` in pure
+//! `SyntaxMode::DotAssign`. Every primitive read, slice, length prefix, UTF-8 decode, and symbol lookup
+//! bounds-checks before allocation and returns typed [CodecError] values with exact byte offsets.
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin_dec_reader.rs
+
+import zir.error.{CodecError};
+
+import zir.facts.{OptInt};
+
+import zir.ir_ops.{ConstVal};
+
+import ds.id.{reverse_ints};
+
+import intern.interner.{SymId, sym_id};
+
+import num.float.{canon_f64_from_bits};
+
+import num.float32.{canon_f32_from_bits};
+
+import span.types.{Span, byte_pos_new, file_id_new, span_new, span_synthetic};
+
+import zir.arr.{slice_ints};
+
+import zir.bytes.{
+  byte_list_to_str,
+  int_from_signed_bytes_be,
+  le_bytes_to_sint,
+  le_bytes_to_uint,
+  rat_from_ints,
+};
+
+/// Maximum permitted nesting depth for decoded recursive `ZirType` and certificate trees (`2048`).
+///
+/// Mirrors `crates/zed-zir/src/codec_bin_dec_reader.rs::MAX_TYPE_DEPTH`.
+///
+/// ## Returns
+/// Depth limit `2048`.
+max_type_depth() -> int {
+  2048
+}
+
+/// Immutable cursor over a binary byte slice tracking the current read byte offset.
+///
+/// Mirrors `crates/zed-zir/src/codec_bin_dec_reader.rs::BinReader`.
+///
+/// ## Fields
+/// - [bytes]: Backing unsigned byte sequence (`0..=255` elements).
+/// - [pos]: Current zero-based byte read position.
+struct BinReader { bytes: [int], pos: int }
+
+/// Creates a [BinReader] positioned at byte offset `0` over [bytes].
+///
+/// ## Params
+/// - [bytes]: Input byte stream.
+///
+/// ## Returns
+/// Fresh [BinReader] at `pos = 0`.
+bin_reader_new(bytes: [int]) -> BinReader {
+  BinReader(bytes:, pos: 0)
+}
+
+/// Returns the number of unread bytes remaining in [r] (`max(0, bytes.len - pos)`).
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Non-negative remaining byte count.
+bin_reader_remaining(r: BinReader) -> int {
+  // Saturate at zero if `pos` is ever past `bytes.len`.
+  if r.pos >= r.bytes.len then 0 else r.bytes.len - r.pos
+}
+
+/// Reads an exact [len]-byte slice from [r] or returns `#err(#truncated)`.
+///
+/// ## Params
+/// - [r]: Binary cursor.
+/// - [len]: Exact number of bytes required.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, slice)`, or `#err(CodecError)` if truncated.
+bin_reader_read_slice(r: BinReader, len: int) -> (BinReader, [int]) | #err(CodecError) {
+  // Check remaining bytes before slicing to prevent out-of-bounds reads or OOM.
+  rem = bin_reader_remaining(r);
+  if len < 0 || len > rem { #err(#truncated(r.pos, len, rem)) } else {
+    start = r.pos;
+    nxt = start + len;
+    sl = slice_ints(r.bytes, start, nxt);
+    (BinReader(bytes: r.bytes, pos: nxt), sl)
+  }
+}
+
+/// Reads a single unsigned byte (`0..=255`) from [r].
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, byte)`, or `#err(CodecError)` on truncation.
+bin_reader_read_u8(r: BinReader) -> (BinReader, int) | #err(CodecError) {
+  // Avoid allocating a 1-element slice on the hot byte path.
+  rem = bin_reader_remaining(r);
+  if rem < 1 { #err(#truncated(r.pos, 1, rem)) } else {
+    b = bitAnd(r.bytes[r.pos] else #outOfBounds -> 0, 255);
+    (BinReader(bytes: r.bytes, pos: r.pos + 1), b)
+  }
+}
+
+/// Reads a canonical boolean byte (`0` -> `false`, `1` -> `true`) from [r].
+///
+/// Rejects any byte other than `0` or `1` with `#err(#invalidBool)`.
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, flag)`, or `#err(CodecError)`.
+bin_reader_read_bool(r: BinReader) -> (BinReader, bool) | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, b) -> if b == 0 { (r1, false) } else if b == 1 { (r1, true) } else { #err(#invalidBool(offset, b)) },
+  }
+}
+
+/// Reads an unsigned 16-bit little-endian integer from [r].
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, u16_val)`, or `#err(CodecError)` on truncation.
+bin_reader_read_u16(r: BinReader) -> (BinReader, int) | #err(CodecError) {
+  rem = bin_reader_remaining(r);
+  if rem < 2 { #err(#truncated(r.pos, 2, rem)) } else {
+    v = le_bytes_to_uint(r.bytes, r.pos, 2);
+    (BinReader(bytes: r.bytes, pos: r.pos + 2), v)
+  }
+}
+
+/// Reads an unsigned 32-bit little-endian integer from [r].
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, u32_val)`, or `#err(CodecError)` on truncation.
+bin_reader_read_u32(r: BinReader) -> (BinReader, int) | #err(CodecError) {
+  rem = bin_reader_remaining(r);
+  if rem < 4 { #err(#truncated(r.pos, 4, rem)) } else {
+    v = le_bytes_to_uint(r.bytes, r.pos, 4);
+    (BinReader(bytes: r.bytes, pos: r.pos + 4), v)
+  }
+}
+
+/// Reads an unsigned 64-bit little-endian integer from [r].
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, u64_val)`, or `#err(CodecError)` on truncation.
+bin_reader_read_u64(r: BinReader) -> (BinReader, int) | #err(CodecError) {
+  rem = bin_reader_remaining(r);
+  if rem < 8 { #err(#truncated(r.pos, 8, rem)) } else {
+    v = le_bytes_to_uint(r.bytes, r.pos, 8);
+    (BinReader(bytes: r.bytes, pos: r.pos + 8), v)
+  }
+}
+
+/// Reads a signed 64-bit two's-complement little-endian integer from [r].
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, i64_val)`, or `#err(CodecError)` on truncation.
+bin_reader_read_i64(r: BinReader) -> (BinReader, int) | #err(CodecError) {
+  rem = bin_reader_remaining(r);
+  if rem < 8 { #err(#truncated(r.pos, 8, rem)) } else {
+    v = le_bytes_to_sint(r.bytes, r.pos, 8);
+    (BinReader(bytes: r.bytes, pos: r.pos + 8), v)
+  }
+}
+
+/// Reads an optional `u32` (`0` -> `#none`, `1` + LE `u32` -> `#some(v)`).
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, #none | #some(int))`, or `#err(CodecError)`.
+bin_reader_read_opt_u32(r: BinReader) -> (BinReader, #none | #some(int)) | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> if tag == 0 { (r1, #none) } else if tag == 1 {
+      match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, v) -> (r2, #some(v)) }
+    } else { #err(#unknownTag(offset, "option", tag)) },
+  }
+}
+
+/// Reads a `u32` item count and anti-OOM checks it against `remaining / max(1, min_item_bytes)`.
+///
+/// ## Params
+/// - [r]: Binary cursor.
+/// - [min_item_bytes]: Minimum encoded byte width of one sequence item.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, count)`, or `#err(#truncated)` if impossible to satisfy.
+bin_reader_read_count(r: BinReader, min_item_bytes: int) -> (BinReader, int) | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, count) -> {
+      denom = if min_item_bytes < 1 then 1 else min_item_bytes;
+      rem = bin_reader_remaining(r1);
+      max_possible = rem div denom;
+      if count > max_possible { #err(#truncated(offset, count * min_item_bytes, rem)) } else { (r1, count) }
+    },
+  }
+}
+
+/// Reads a `u32`-length-prefixed strict UTF-8 string from [r].
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, text)`, or `#err(#invalidUtf8)` / `#err(#truncated)`.
+bin_reader_read_str(r: BinReader) -> (BinReader, Utf8String) | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_count(r, 1) {
+    #err(e) -> #err(e),
+    (r1, len) -> match bin_reader_read_slice(r1, len) {
+      #err(e) -> #err(e),
+      (r2, sl) -> match byte_list_to_str(sl) {
+        #badEncoding -> #err(#invalidUtf8(offset)),
+        text -> (r2, text),
+      },
+    },
+  }
+}
+
+/// Reads a local `u32` symbol index and resolves it against local table [syms].
+///
+/// ## Params
+/// - [r]: Binary cursor.
+/// - [syms]: Decoded local symbol table mapping wire indices to global `SymId`s.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, sym)`, or `#err(#symbolOutOfBounds)` / `#err(#truncated)`.
+bin_reader_read_sym(r: BinReader, syms: [SymId]) -> (BinReader, SymId) | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, idx) -> if idx < 0 || idx >= syms.len { #err(#symbolOutOfBounds(offset, idx, syms.len)) } else {
+      sym = syms[idx] else #outOfBounds -> sym_id(0);
+      (r1, sym)
+    },
+  }
+}
+
+/// Reads a tagged arbitrary-precision integer (`0` = LE `i64`, `1` = length-prefixed signed LE bytes).
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, value)`, or `#err(CodecError)`.
+bin_reader_read_int(r: BinReader) -> (BinReader, int) | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> if tag == 0 { bin_reader_read_i64(r1) } else if tag == 1 {
+      match bin_reader_read_count(r1, 1) {
+        #err(e) -> #err(e),
+        (r2, len) -> match bin_reader_read_slice(r2, len) {
+          #err(e) -> #err(e),
+          (r3, sl) -> (r3, int_from_signed_bytes_be(reverse_ints(sl))),
+        },
+      }
+    } else { #err(#unknownTag(offset, "int", tag)) },
+  }
+}
+
+/// Reads a tagged optional integer (`0` -> `#none`, `1` + [bin_reader_read_int] -> `#some`).
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, OptInt)`, or `#err(CodecError)`.
+bin_reader_read_opt_int(r: BinReader) -> (BinReader, OptInt) | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> if tag == 0 { (r1, #none) } else if tag == 1 {
+      match bin_reader_read_int(r1) { #err(e) -> #err(e), (r2, v) -> (r2, #some(v)) }
+    } else { #err(#unknownTag(offset, "opt_int", tag)) },
+  }
+}
+
+/// Reads a source [Span] (`0` -> synthetic, `1` -> `file`, `start`, `end` LE `u32`s).
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, Span)`, or `#err(CodecError)`.
+bin_reader_read_span(r: BinReader) -> (BinReader, Span) | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> if tag == 0 { (r1, span_synthetic()) } else if tag == 1 {
+      match bin_reader_read_u32(r1) {
+        #err(e) -> #err(e),
+        (r2, file) -> match bin_reader_read_u32(r2) {
+          #err(e) -> #err(e),
+          (r3, start) -> match bin_reader_read_u32(r3) {
+            #err(e) -> #err(e),
+            (r4, end) -> (r4, span_new(file_id_new(file), byte_pos_new(start), byte_pos_new(end))),
+          },
+        },
+      }
+    } else { #err(#unknownTag(offset, "span", tag)) },
+  }
+}
+
+/// Decodes a tagged [ConstVal] literal from [r] using local symbol table [syms].
+///
+/// Mirrors `crates/zed-zir/src/codec_bin_dec.rs::read_const_val` byte-for-byte.
+///
+/// ## Params
+/// - [r]: Binary cursor.
+/// - [syms]: Decoded local symbol table.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, ConstVal)`, or `#err(CodecError)`.
+read_const_val(r: BinReader, syms: [SymId]) -> (BinReader, ConstVal) | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> (r1, #unit),
+      1 -> match bin_reader_read_bool(r1) { #err(e) -> #err(e), (r2, b) -> (r2, #bool(b)) },
+      2 -> match bin_reader_read_int(r1) { #err(e) -> #err(e), (r2, n) -> (r2, #int(n)) },
+      3 -> match bin_reader_read_int(r1) {
+        #err(e) -> #err(e),
+        (r2, num) -> match bin_reader_read_int(r2) {
+          #err(e) -> #err(e),
+          (r3, den) -> match rat_from_ints(num, den) {
+            #zeroDen -> #err(#invalidRatDenominator(offset)),
+            rv -> (r3, #rat(rv)),
+          },
+        },
+      },
+      4 -> match bin_reader_read_u64(r1) {
+        #err(e) -> #err(e),
+        (r2, bits) -> (r2, #f64(canon_f64_from_bits(bits))),
+      },
+      5 -> match bin_reader_read_u32(r1) {
+        #err(e) -> #err(e),
+        (r2, bits) -> (r2, #f32(canon_f32_from_bits(bits))),
+      },
+      6 -> match bin_reader_read_str(r1) { #err(e) -> #err(e), (r2, s) -> (r2, #str(s)) },
+      7 -> match bin_reader_read_count(r1, 1) {
+        #err(e) -> #err(e),
+        (r2, len) -> match bin_reader_read_slice(r2, len) {
+          #err(e) -> #err(e),
+          (r3, sl) -> (r3, #bytes(sl)),
+        },
+      },
+      8 -> match bin_reader_read_sym(r1, syms) { #err(e) -> #err(e), (r2, sym) -> (r2, #atom(sym)) },
+      other -> #err(#unknownTag(offset, "const", other)),
+    },
+  }
+}

@@ -1,0 +1,474 @@
+//! Fail-closed latched-error RVSDG builder wrapper for reverse-mode AD
+//! (`zed/selfhost/zir/ad_vjp/builder.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/emit.rs (`JvpBuilder`) 1-to-1, using [VjpError] so every arena
+//! allocation, arity assertion, and node emission latches its first error fail-closed before [vb_finish]
+//! returns a [ZirModule].
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_load_param,
+  builder_emit_prim,
+  builder_emit_return,
+  builder_emit_theta,
+};
+
+import zir.ir.{RegionKind, ZirModule};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, PrimOp};
+
+import zir.ad_vjp.types.{MalformedOpErr, OptVjpError, VjpError};
+
+import span.types.{Span};
+
+import intern.interner.{SymId};
+
+/// Fail-closed latched-error wrapper around [ModuleBuilder] for VJP emission.
+///
+/// ## Fields
+/// - [inner]: underlying flat-arena [ModuleBuilder].
+/// - [first_err]: first [VjpError] latched during emission (`#none` while clean).
+struct VjpBuilder { inner: ModuleBuilder, first_err: OptVjpError }
+
+/// Result returned by [vb_finish] carrying either the built [ZirModule] or a latched [VjpError].
+///
+/// ## Variants
+/// - [#ok]: completed [ZirModule].
+/// - [#err]: first latched [VjpError].
+type VbFinishRes = #ok(ZirModule) | #err(VjpError);
+
+/// Output of [vb_begin_function] pairing updated builder with `(func_id, body_rid, params)`.
+///
+/// ## Fields
+/// - [b]: updated [VjpBuilder].
+/// - [fid]: allocated `FuncId`.
+/// - [body]: allocated body `RegionId`.
+/// - [params]: bound parameter `ValueId` list.
+struct VbFuncOut { b: VjpBuilder, fid: int, body: int, params: [int] }
+
+/// Output of [vb_create_region] pairing updated builder with `(region_id, params)`.
+///
+/// ## Fields
+/// - [b]: updated [VjpBuilder].
+/// - [rid]: allocated `RegionId`.
+/// - [params]: bound parameter `ValueId` list.
+struct VbRegOut { b: VjpBuilder, rid: int, params: [int] }
+
+/// Output of single-value emission helpers pairing updated builder with emitted `ValueId`.
+///
+/// ## Fields
+/// - [b]: updated [VjpBuilder].
+/// - [val]: emitted `ValueId`.
+struct VbValOut { b: VjpBuilder, val: int }
+
+/// Output of multi-value emission helpers pairing updated builder with emitted `ValueId` slice.
+///
+/// ## Fields
+/// - [b]: updated [VjpBuilder].
+/// - [vals]: emitted `ValueId` array.
+struct VbValsOut { b: VjpBuilder, vals: [int] }
+
+/// Creates a fresh empty [VjpBuilder] with no latched error.
+///
+/// ## Returns
+/// Clean [VjpBuilder].
+vb_new() -> VjpBuilder = VjpBuilder(inner: builder_new(), first_err: #none);
+
+/// Returns the in-progress [ZirModule] owned by [b].
+///
+/// ## Params
+/// - [b]: active builder.
+///
+/// ## Returns
+/// Current [ZirModule] snapshot.
+vb_module(b: VjpBuilder) -> ZirModule = b.inner.module;
+
+/// Sets the designated entry function [func] on [b].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [func]: entry `FuncId`.
+///
+/// ## Returns
+/// Updated [VjpBuilder].
+vb_set_entry(b: VjpBuilder, func: int) -> VjpBuilder = b with { inner = builder_set_entry(b.inner, func) };
+
+/// Latches [err] onto [b] if no earlier error has been recorded.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [err]: [VjpError] to latch.
+///
+/// ## Returns
+/// Updated [VjpBuilder] preserving the first error encountered.
+vb_latch_err(b: VjpBuilder, err: VjpError) -> VjpBuilder = match b.first_err {
+  #none -> b with { first_err = #some(err) },
+  #some(_) -> b,
+};
+
+/// Consumes [b], returning `#err(e)` if any error was latched or `#ok(module)` otherwise.
+///
+/// ## Params
+/// - [b]: completed builder.
+///
+/// ## Returns
+/// Completed [ZirModule] or first latched [VjpError].
+vb_finish(b: VjpBuilder) -> VbFinishRes = match b.first_err {
+  #some(e) -> #err(e),
+  #none -> #ok(builder_finish(b.inner)),
+};
+
+/// Checks that [xs] has length `1`, latching `#malformedOperand` on mismatch.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [xs]: candidate `ValueId` slice.
+/// - [node]: owning `NodeId` for diagnostics.
+/// - [reason]: failure explanation.
+///
+/// ## Returns
+/// [VbValOut] carrying `xs[0]` or `0` on latched mismatch.
+vb_expect_1(b: VjpBuilder, xs: [int], node: int, reason: Utf8String) -> VbValOut = if xs.len == 1 {
+  VbValOut(b:, val: xs[0] else #outOfBounds -> 0)
+} else { VbValOut(b: vb_latch_err(b, #malformedOperand(MalformedOpErr(node:, reason:))), val: 0) };
+
+/// Checks that [xs] has length `2`, latching `#malformedOperand` on mismatch.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [xs]: candidate `ValueId` slice.
+/// - [node]: owning `NodeId`.
+/// - [reason]: failure explanation.
+///
+/// ## Returns
+/// Tuple `(builder, v0, v1)`.
+vb_expect_2(b: VjpBuilder, xs: [int], node: int, reason: Utf8String) -> (VjpBuilder, int, int) = if xs.len
+  == 2 { (b, xs[0] else #outOfBounds -> 0, xs[1] else #outOfBounds -> 0) } else {
+  (vb_latch_err(b, #malformedOperand(MalformedOpErr(node:, reason:))), 0, 0)
+};
+
+/// Checks that [xs] has length `3`, latching `#malformedOperand` on mismatch.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [xs]: candidate `ValueId` slice.
+/// - [node]: owning `NodeId`.
+/// - [reason]: failure explanation.
+///
+/// ## Returns
+/// Tuple `(builder, v0, v1, v2)`.
+vb_expect_3(b: VjpBuilder, xs: [int], node: int, reason: Utf8String) -> (VjpBuilder, int, int, int) {
+  if xs.len == 3 {
+    (b, xs[0] else #outOfBounds -> 0, xs[1] else #outOfBounds -> 0, xs[2] else #outOfBounds -> 0)
+  } else { (vb_latch_err(b, #malformedOperand(MalformedOpErr(node:, reason:))), 0, 0, 0) }
+}
+
+/// Declares a new top-level function and its `#function` body region.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [name]: interned `SymId`.
+/// - [params]: parameter specs.
+/// - [exported]: export flag.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbFuncOut] with updated builder, `FuncId`, body `RegionId`, and parameter `ValueId`s.
+vb_begin_function(
+  b: VjpBuilder,
+  name: SymId,
+  params: [ParamSpec],
+  exported: bool,
+  span: Span,
+) -> VbFuncOut = match builder_begin_function(b.inner, name, params, exported, span) {
+  #err(e) -> VbFuncOut(b: vb_latch_err(b, #invalidZir(e)), fid: 0, body: 0, params: []),
+  (inner, fid, body, pvals) -> VbFuncOut(b: b with { inner = inner }, fid:, body:, params: pvals),
+};
+
+/// Creates a new RVSDG region of [kind] with [params].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [kind]: structural [RegionKind].
+/// - [params]: parameter specs.
+///
+/// ## Returns
+/// [VbRegOut] with updated builder, `RegionId`, and bound parameter `ValueId`s.
+vb_create_region(
+  b: VjpBuilder,
+  kind: RegionKind,
+  params: [ParamSpec],
+) -> VbRegOut = match builder_create_region(b.inner, kind, params) {
+  #err(e) -> VbRegOut(b: vb_latch_err(b, #invalidZir(e)), rid: 0, params: []),
+  (inner, rid, pvals) -> VbRegOut(b: b with { inner = inner }, rid:, params: pvals),
+};
+
+/// Sets the exit result values on [region].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: target `RegionId`.
+/// - [results]: result `ValueId` slice.
+///
+/// ## Returns
+/// Updated [VjpBuilder].
+vb_set_region_results(
+  b: VjpBuilder,
+  region: int,
+  results: [int],
+) -> VjpBuilder = match builder_set_region_results(b.inner, region, results) {
+  #err(e) -> vb_latch_err(b, #invalidZir(e)),
+  inner -> b with { inner = inner },
+};
+
+/// Emits a `Const` node into [region] with explicit [fact].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [val]: constant literal payload.
+/// - [fact]: output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] containing the emitted output `ValueId`.
+vb_emit_const(
+  b: VjpBuilder,
+  region: int,
+  val: ConstVal,
+  fact: EdgeFact,
+  span: Span,
+) -> VbValOut = match builder_emit_const(b.inner, region, val, fact, span) {
+  #err(e) -> VbValOut(b: vb_latch_err(b, #invalidZir(e)), val: 0),
+  (inner, _, val) -> VbValOut(b: b with { inner = inner }, val:),
+};
+
+/// Emits a `Const` node with pure typed [EdgeFact] for [ty].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [val]: constant payload.
+/// - [ty]: output [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] containing the emitted output `ValueId`.
+vb_emit_const_ty(
+  b: VjpBuilder,
+  region: int,
+  val: ConstVal,
+  ty: ZirType,
+  span: Span,
+) -> VbValOut = vb_emit_const(b, region, val, edge_fact_typed(ty), span);
+
+/// Emits a `Prim` node with explicit [fact].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [op]: primitive opcode.
+/// - [inputs]: operand `ValueId` slice.
+/// - [fact]: output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] containing the emitted output `ValueId`.
+vb_emit_prim(
+  b: VjpBuilder,
+  region: int,
+  op: PrimOp,
+  inputs: [int],
+  fact: EdgeFact,
+  span: Span,
+) -> VbValOut = match builder_emit_prim(b.inner, region, op, inputs, fact, span) {
+  #err(e) -> VbValOut(b: vb_latch_err(b, #invalidZir(e)), val: 0),
+  (inner, _, val) -> VbValOut(b: b with { inner = inner }, val:),
+};
+
+/// Emits a `Prim` node with pure typed [EdgeFact] for [ty].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [op]: primitive opcode.
+/// - [inputs]: operand `ValueId` slice.
+/// - [ty]: output [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] containing the emitted output `ValueId`.
+vb_emit_prim_ty(
+  b: VjpBuilder,
+  region: int,
+  op: PrimOp,
+  inputs: [int],
+  ty: ZirType,
+  span: Span,
+) -> VbValOut = vb_emit_prim(b, region, op, inputs, edge_fact_typed(ty), span);
+
+/// Emits an explicit `LoadParam` node reading slot [index].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [index]: parameter slot index.
+/// - [fact]: output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] containing the emitted output `ValueId`.
+vb_emit_load_param(
+  b: VjpBuilder,
+  region: int,
+  index: int,
+  fact: EdgeFact,
+  span: Span,
+) -> VbValOut = match builder_emit_load_param(b.inner, region, index, fact, span) {
+  #err(e) -> VbValOut(b: vb_latch_err(b, #invalidZir(e)), val: 0),
+  (inner, _, val) -> VbValOut(b: b with { inner = inner }, val:),
+};
+
+/// Emits a direct or indirect `Apply` node.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [target]: call [ApplyTarget].
+/// - [inputs]: argument (plus callee if indirect) `ValueId`s.
+/// - [out_facts]: result [EdgeFact] slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValsOut] with emitted output `ValueId`s.
+vb_emit_apply(
+  b: VjpBuilder,
+  region: int,
+  target: ApplyTarget,
+  inputs: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> VbValsOut = match builder_emit_apply(b.inner, region, target, inputs, out_facts, span) {
+  #err(e) -> VbValsOut(b: vb_latch_err(b, #invalidZir(e)), vals: []),
+  (inner, _, vals) -> VbValsOut(b: b with { inner = inner }, vals:),
+};
+
+/// Emits a `Lambda` closure node owning [body] with explicit [captures].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [body]: lambda body `RegionId`.
+/// - [param_count]: call parameter count.
+/// - [result_count]: result count.
+/// - [captures]: captured outer `ValueId`s.
+/// - [fact]: closure output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] containing the emitted closure `ValueId`.
+vb_emit_lambda(
+  b: VjpBuilder,
+  region: int,
+  body: int,
+  param_count: int,
+  result_count: int,
+  captures: [int],
+  fact: EdgeFact,
+  span: Span,
+) -> VbValOut = match builder_emit_lambda(
+  b.inner,
+  region,
+  body,
+  param_count,
+  result_count,
+  captures,
+  fact,
+  span,
+) {
+  #err(e) -> VbValOut(b: vb_latch_err(b, #invalidZir(e)), val: 0),
+  (inner, _, val) -> VbValOut(b: b with { inner = inner }, val:),
+};
+
+/// Emits a `Gamma` multi-way conditional node.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [pred]: predicate selector `ValueId`.
+/// - [inputs]: forwarded input `ValueId`s.
+/// - [branches]: branch `RegionId`s.
+/// - [out_facts]: result [EdgeFact] slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValsOut] containing output `ValueId`s.
+vb_emit_gamma(
+  b: VjpBuilder,
+  region: int,
+  pred: int,
+  inputs: [int],
+  branches: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> VbValsOut = match builder_emit_gamma(b.inner, region, pred, inputs, branches, out_facts, span) {
+  #err(e) -> VbValsOut(b: vb_latch_err(b, #invalidZir(e)), vals: []),
+  (inner, _, vals) -> VbValsOut(b: b with { inner = inner }, vals:),
+};
+
+/// Emits a `Theta` tail-controlled structured loop node.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [body]: loop body `RegionId`.
+/// - [inputs]: initial loop-carried `ValueId`s.
+/// - [out_facts]: result [EdgeFact] slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValsOut] containing output `ValueId`s.
+vb_emit_theta(
+  b: VjpBuilder,
+  region: int,
+  body: int,
+  inputs: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> VbValsOut = match builder_emit_theta(b.inner, region, body, inputs, out_facts, span) {
+  #err(e) -> VbValsOut(b: vb_latch_err(b, #invalidZir(e)), vals: []),
+  (inner, _, vals) -> VbValsOut(b: b with { inner = inner }, vals:),
+};
+
+/// Emits an explicit `Return` node forwarding [values] as region results.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [values]: returned `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [VjpBuilder].
+vb_emit_return(b: VjpBuilder, region: int, values: [int], span: Span) -> VjpBuilder {
+  match builder_emit_return(b.inner, region, values, span) {
+    #err(e) -> vb_latch_err(b, #invalidZir(e)),
+    (inner, _) -> b with { inner = inner },
+  }
+}

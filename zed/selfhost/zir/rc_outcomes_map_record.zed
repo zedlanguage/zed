@@ -1,0 +1,287 @@
+//! Leaf recorders and child-region pushes of the callee restitution tracer (§2.4.1).
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes_map.rs
+//!
+//! Holds `record_else_unhandled_guards`, `record_prim_propagation`, `record_direct_apply_propagation`,
+//! `slot_locally_restituted`, `region_param`, and `push_else_children`, split from `rc_outcomes_map`. Each
+//! Rust `&mut` map or stack is threaded through and returned. Rust `BTreeSet<SymId>` tag sets are [SymId]
+//! arrays sorted by `raw`; a [SymId] map key element is stored as its `raw` int.
+
+import intern.interner.{SymId, sym_id};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_else_arms};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.rc_liveness.tree_build.{def_empty_region};
+
+import zir.rc_outcomes_atoms.{sym_set_contains};
+
+import zir.rc_model.{RestitutedCallEntry};
+
+import zir.rc_outcomes_prim.{extract_prim_untouched};
+
+import zir.rc_outcomes_types.{
+  CalleeRestituteMap,
+  ModuleOutcomes,
+  RestitutedCallSite,
+  UnhandledDropPair,
+  func_outcome_untouched_tags_for_param,
+  module_outcomes_func_summary,
+};
+
+/// Records a fallthrough drop for every untouched tag that no arm of an `ElseHandle` without a default arm
+/// catches.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [rid]: Parent region of the `ElseHandle`.
+/// - [vid]: Tracked alias.
+/// - [arms]: Handler arm pool span.
+/// - [param_idx]: Caller formal parameter index.
+/// - [tags]: Untouched tags of that parameter, sorted by `raw`.
+/// - [map]: Running [CalleeRestituteMap].
+///
+/// ## Returns
+/// [map] with one `(rid, vid, tag)` entry per uncaught tag.
+record_else_unhandled_guards(
+  m: ZirModule,
+  rid: RegionId,
+  vid: ValueId,
+  arms: IdSpan,
+  param_idx: int,
+  tags: [SymId],
+  map: CalleeRestituteMap,
+) -> CalleeRestituteMap {
+  empty_a: [ElseArm] = [];
+  arm_slice = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a };
+  loop i {
+    initial .cm = map;
+    while i < tags.len;
+    t = tags[i] else #outOfBounds -> sym_id(0);
+    caught = loop ai {
+      initial .hit = false;
+      while ai < arm_slice.len && !hit;
+      arm = arm_slice[ai] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+      hit' = arm.atom.raw == t.raw;
+    }.hit;
+    if !caught {
+      cm' = cm with {
+        guarded_unhandled_drops = cm.guarded_unhandled_drops.set((rid, vid, t.raw), param_idx),
+      };
+    };
+  }.cm
+}
+
+/// Records the primitive slots holding [vid] that inherit the caller's restitute bit.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [restituted_calls]: Caller-side restituted call sites, sorted by node.
+/// - [res_nid]: Primitive node.
+/// - [inputs]: Its inputs.
+/// - [vid]: Tracked alias.
+/// - [param_idx]: Caller formal parameter index.
+/// - [tags]: Untouched tags of that parameter, sorted by `raw`.
+/// - [map]: Running [CalleeRestituteMap].
+///
+/// ## Returns
+/// Updated [CalleeRestituteMap].
+record_prim_propagation(
+  m: ZirModule,
+  restituted_calls: [RestitutedCallEntry],
+  res_nid: NodeId,
+  inputs: [ValueId],
+  vid: ValueId,
+  param_idx: int,
+  tags: [SymId],
+  map: CalleeRestituteMap,
+) -> CalleeRestituteMap = match extract_prim_untouched(m, res_nid) {
+  #none -> map,
+  #some((prim_tag, mask)) -> if !sym_set_contains(tags, prim_tag) { map } else {
+    loop slot {
+      initial .cm = map;
+      while slot < inputs.len;
+      if get_int(inputs, slot, -1) == vid
+        && slot < 64
+        && bitAnd(mask, shl(1, slot)) != 0
+        && !slot_locally_restituted(restituted_calls, res_nid, slot) {
+        cm' = cm with { propagated_calls = cm.propagated_calls.set((res_nid, slot), param_idx) };
+      };
+    }.cm
+  },
+};
+
+/// Records the direct-call slots holding [vid] that inherit the caller's restitute bit, and a post-call
+/// cleanup drop for every callee tag outside [tags].
+///
+/// ## Params
+/// - [outcomes]: Computed [ModuleOutcomes].
+/// - [restituted_calls]: Caller-side restituted call sites, sorted by node.
+/// - [callee]: Direct callee.
+/// - [res_nid]: Call node.
+/// - [inputs]: Call inputs.
+/// - [vid]: Tracked alias.
+/// - [param_idx]: Caller formal parameter index.
+/// - [tags]: Untouched tags of that parameter, sorted by `raw`.
+/// - [map]: Running [CalleeRestituteMap].
+///
+/// ## Returns
+/// Updated [CalleeRestituteMap].
+record_direct_apply_propagation(
+  outcomes: ModuleOutcomes,
+  restituted_calls: [RestitutedCallEntry],
+  callee: FuncId,
+  res_nid: NodeId,
+  inputs: [ValueId],
+  vid: ValueId,
+  param_idx: int,
+  tags: [SymId],
+  map: CalleeRestituteMap,
+) -> CalleeRestituteMap = match module_outcomes_func_summary(outcomes, callee) {
+  #none -> map,
+  #some(summary) -> loop slot {
+    initial .cm = map;
+    while slot < inputs.len;
+    if get_int(inputs, slot, -1) == vid
+      && slot < 64
+      && !slot_locally_restituted(restituted_calls, res_nid, slot) {
+      callee_tags = func_outcome_untouched_tags_for_param(summary, slot);
+      shared = loop i {
+        initial .hit = false;
+        while i < callee_tags.len && !hit;
+        ct = callee_tags[i] else #outOfBounds -> sym_id(0);
+        hit' = sym_set_contains(tags, ct);
+      }.hit;
+      if shared {
+        cm' = loop i {
+          initial .c = cm with { propagated_calls = cm.propagated_calls.set((res_nid, slot), param_idx) };
+          while i < callee_tags.len;
+          ctag = callee_tags[i] else #outOfBounds -> sym_id(0);
+          if !sym_set_contains(tags, ctag) {
+            c' = c with {
+              extra_callee_tag_drops = c.extra_callee_tag_drops.set((res_nid, slot, ctag.raw), param_idx),
+            };
+          };
+        }.c;
+      };
+    };
+  }.cm,
+};
+
+/// Returns `true` when [slot] of [nid] is already restituted by the caller itself.
+///
+/// ## Params
+/// - [restituted_calls]: Caller-side restituted call sites, sorted by node.
+/// - [nid]: Call or primitive node.
+/// - [slot]: Operand slot, below `64`.
+///
+/// ## Returns
+/// `true` iff bit [slot] is set in that site's `slot_mask`.
+local slot_locally_restituted(restituted_calls: [RestitutedCallEntry], nid: NodeId, slot: int) -> bool {
+  // Binary search over the entries, which are sorted by node as in the Rust `BTreeMap`.
+  found = loop {
+    initial .lo = 0;
+    initial .hi = restituted_calls.len;
+    while lo < hi;
+    mid = (lo + hi) / 2;
+    node = (restituted_calls[mid]
+      else #outOfBounds -> RestitutedCallEntry(node: -1, site: empty_site())).node;
+    if node < nid {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  e = restituted_calls[found] else #outOfBounds -> RestitutedCallEntry(node: -1, site: empty_site());
+  e.node == nid && slot >= 0 && slot < 64 && bitAnd(e.site.slot_mask, shl(1, slot)) != 0
+}
+
+/// Returns a call site with no restituted slots.
+local empty_site() -> RestitutedCallSite {
+  tags: [SymId] = [];
+  drops: [UnhandledDropPair] = [];
+  RestitutedCallSite(slot_mask: 0, tags:, unhandled_drops: drops)
+}
+
+/// Returns parameter [idx] of region [rid].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [rid]: Region id.
+/// - [idx]: Parameter index.
+///
+/// ## Returns
+/// `#some(value)`, or `#none` when [rid] or [idx] is out of range.
+region_param(m: ZirModule, rid: RegionId, idx: int) -> #none | #some(ValueId) {
+  reg = m.regions[rid] else #outOfBounds -> def_empty_region();
+  if rid < 0 || rid >= m.regions.len || idx < 0 || idx >= reg.params.len { #none } else {
+    #some(get_int(reg.params, idx, -1))
+  }
+}
+
+/// Returns the alias of [vid] in region [rid]: parameter `fwd + shift` when [fwd] is a forwarded slot, else
+/// [vid] (Rust `fwd.and_then(|s| region_param(module, rid, s + shift)).unwrap_or(vid)`).
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [rid]: Region id.
+/// - [fwd]: Forwarded slot, or `-1`.
+/// - [shift]: Offset added to [fwd].
+/// - [vid]: Tracked alias.
+///
+/// ## Returns
+/// The region-local alias.
+param_alias(m: ZirModule, rid: RegionId, fwd: int, shift: int, vid: ValueId) -> ValueId {
+  if fwd < 0 { vid } else { match region_param(m, rid, fwd + shift) { #some(p) -> p, #none -> vid } }
+}
+
+/// Pushes the `ElseBody`, every handler arm, and the default arm with their local aliases of [vid].
+///
+/// Handler and default arms take the failure atom in parameter `0`, so forwarded slots shift by one.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [inputs]: `ElseHandle` inputs.
+/// - [vid]: Tracked alias.
+/// - [body]: `ElseBody` region.
+/// - [arms]: Handler arm pool span.
+/// - [default_arm]: Optional default arm region.
+/// - [stack]: Trace stack.
+///
+/// ## Returns
+/// [stack] with body, arms, and default arm pushed in that order.
+push_else_children(
+  m: ZirModule,
+  inputs: [ValueId],
+  vid: ValueId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  stack: [(RegionId, ValueId)],
+) -> [(RegionId, ValueId)] {
+  empty_a: [ElseArm] = [];
+  fwd = loop i {
+    initial .pos = -1;
+    while i < inputs.len && pos < 0;
+    if get_int(inputs, i, -1) == vid {
+      pos' = i;
+    };
+  }.pos;
+  s1 = stack.push((body, param_alias(m, body, fwd, 0, vid)));
+  arm_slice = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a };
+  s2 = loop i {
+    initial .s = s1;
+    while i < arm_slice.len;
+    arm = arm_slice[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+    s' = s.push((arm.handler, param_alias(m, arm.handler, fwd, 1, vid)));
+  }.s;
+  match default_arm {
+    #some(def_rid) -> s2.push((def_rid, param_alias(m, def_rid, fwd, 1, vid))),
+    #none -> s2,
+  }
+}

@@ -1,0 +1,288 @@
+//! Shared context, scan state, and plan-mutation helpers for §2.4.2 residual-shell dismantling
+//! (`zir.rc_dismantle`, `zir.rc_dismantle_scan`, `zir.rc_dismantle_else`).
+//!
+//! Mirrors: crates/zed-zir/src/rc_dismantle.rs (`DismantleCtx`, `AggScan`, `FieldTakeCand`,
+//! `replace_drop_with_residual`).
+
+import zir.facts.{AliasClass};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{IdSpan, OptRegionId};
+
+import zir.rc_dismantle_layout.{FieldSlotInfo, SlotMask};
+
+import zir.rc_dismantle_layout_rw.{RecordWithRefillIndex};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_model.{RcOp, RefillSiteEntry, RegionRcPlan, region_rc_plan_empty};
+
+import zir.rc_outcomes_types.{CalleeRestituteMap, ModuleOutcomes, RestitutedCallSite, ShellRefill};
+
+import intern.interner.{SymId};
+
+import zir.arr.{sort_ints};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Candidate `#dismantleTake` site discovered on a dying owned aggregate.
+///
+/// ## Fields
+/// - [pos]: Topological node index in the region's `node_order`.
+/// - [nid]: `RecordGet` or `TupleGet` node performing the field read.
+/// - [info]: Flattened [FieldSlotInfo] of the accessed field.
+/// - [dst]: Output `ValueId` receiving the taken field ownership.
+struct FieldTakeCand { pos: int, nid: NodeId, info: FieldSlotInfo, dst: ValueId }
+
+/// Location of a `post_map[nid][idx]` `#drop(agg)` eligible for `#dropResidual`.
+///
+/// ## Fields
+/// - [nid]: Node whose `post_map` contains the drop.
+/// - [idx]: Zero-based index inside `post_map[nid]`.
+struct DropLoc { nid: NodeId, idx: int }
+
+/// Optional [DropLoc] recorded on an [AggScan].
+type OptDropLoc = #none | #some(DropLoc);
+
+/// Single consuming `#recordWith(sym)` node on a dying record aggregate.
+///
+/// ## Fields
+/// - [pos]: Topological position of the `#recordWith` node.
+/// - [nid]: `#recordWith` node ID.
+/// - [sym]: Updated record field symbol.
+struct WithNodeRef { pos: int, nid: NodeId, sym: SymId }
+
+/// Optional [WithNodeRef] recorded on an [AggScan].
+type OptWithNodeRef = #none | #some(WithNodeRef);
+
+/// Reference to a single enclosing `#elseHandle` node touching a dying aggregate.
+///
+/// ## Fields
+/// - [pos]: Topological position of the `#elseHandle` node.
+/// - [body]: Guarded `ElseBody` region ID.
+/// - [arms]: Pool span of explicit `ElseArm` handler entries.
+/// - [default_arm]: Optional wildcard handler region ID.
+struct ElseNodeRef { pos: int, body: RegionId, arms: IdSpan, default_arm: OptRegionId }
+
+/// Optional [ElseNodeRef] recorded on an [AggScan].
+type OptElseNodeRef = #none | #some(ElseNodeRef);
+
+/// Optional lazily initialized per-region [RecordWithRefillIndex].
+type OptRwIndex = #none | #some(RecordWithRefillIndex);
+
+/// Per-aggregate intra-region use summary collected before deciding dismantle ops.
+///
+/// ## Fields
+/// - [takes]: Candidate `#recordGet`/`#tupleGet` field takes in topological order.
+/// - [last_slot_read]: Map `field_index -> last_read_pos` for RC-bearing slots.
+/// - [has_dup]: `true` when any `#dup(agg)` occurred in the region.
+/// - [escaped]: `true` when the aggregate escaped to results, non-projecting uses, or multiple drops.
+/// - [with_node]: Unique consuming `#recordWith` node on this aggregate, if any.
+/// - [else_node]: Unique enclosing `#elseHandle` node touching this aggregate, if any.
+/// - [drop_site]: Unique `post_map` `#drop(agg)` location, if any.
+struct AggScan {
+  takes: [FieldTakeCand],
+  last_slot_read: int ->? int,
+  has_dup: bool,
+  escaped: bool,
+  with_node: OptWithNodeRef,
+  else_node: OptElseNodeRef,
+  drop_site: OptDropLoc,
+}
+
+/// Returns an empty default [AggScan].
+///
+/// ## Returns
+/// Clean [AggScan] with no recorded uses or escape flags.
+agg_scan_empty() -> AggScan {
+  AggScan(
+    takes: [],
+    last_slot_read: Map(),
+    has_dup: false,
+    escaped: false,
+    with_node: #none,
+    else_node: #none,
+    drop_site: #none,
+  )
+}
+
+/// Complete mutable context threaded through §2.4.2 module-wide dismantle planning.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle.rs::DismantleCtx` field-for-field.
+///
+/// ## Fields
+/// - [module]: Validated [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [outcomes]: Published §2.4.1 [ModuleOutcomes].
+/// - [callee_restitute]: Restitutable callee parameter exclusion map.
+/// - [aliases]: Dense refined [AliasClass] table indexed by `ValueId`.
+/// - [regions]: Dense per-region [RegionRcPlan] table.
+/// - [regions_present]: Presence mask aligned 1-to-1 with [regions].
+/// - [pre_map]: Dense per-node pre-RC op table.
+/// - [post_map]: Dense per-node post-RC op table.
+/// - [moved_outer]: Map `NodeId -> [ValueId]` of outer captures moved `#owned`.
+/// - [restituted_calls]: Active restitution call-site map updated by `ElseHandle` shell refill.
+/// - [restituted_call_keys]: Keys inserted into [restituted_calls] for deterministic export.
+/// - [refill_sites]: Map `RegionId -> [ShellRefill]` for `ElseHandler` entry refills.
+/// - [refill_site_keys]: Keys inserted into [refill_sites] for deterministic export.
+struct DismantleCtx {
+  module: ZirModule,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  callee_restitute: CalleeRestituteMap,
+  aliases: [AliasClass],
+  regions: [RegionRcPlan],
+  regions_present: [bool],
+  pre_map: [[RcOp]],
+  post_map: [[RcOp]],
+  moved_outer: int ->? [ValueId],
+  restituted_calls: int ->? RestitutedCallSite,
+  restituted_call_keys: [NodeId],
+  refill_sites: int ->? [ShellRefill],
+  refill_site_keys: [RegionId],
+}
+
+/// Replaces slot [idx] of `[[RcOp]]` at `RC=1` without capturing [xs] in `else`.
+local set_rc_ops_row(xs: [[RcOp]], idx: int, val: [RcOp]) -> [[RcOp]] {
+  empty_rows: [[RcOp]] = [];
+  if idx < 0 || idx >= xs.len { xs } else { xs.set(idx, val) else #outOfBounds -> empty_rows }
+}
+
+/// Replaces slot [idx] of `[RcOp]` at `RC=1` without capturing [xs] in `else`.
+local set_rc_op_elem(xs: [RcOp], idx: int, val: RcOp) -> [RcOp] {
+  empty_ops: [RcOp] = [];
+  if idx < 0 || idx >= xs.len { xs } else { xs.set(idx, val) else #outOfBounds -> empty_ops }
+}
+
+/// Replaces slot [idx] of `[RegionRcPlan]` at `RC=1` without capturing [xs] in `else`.
+local set_region_rc_plan(xs: [RegionRcPlan], idx: int, val: RegionRcPlan) -> [RegionRcPlan] {
+  empty_rs: [RegionRcPlan] = [];
+  if idx < 0 || idx >= xs.len { xs } else { xs.set(idx, val) else #outOfBounds -> empty_rs }
+}
+
+/// Appends [op] to `ctx.pre_map[nid]` when [nid] is in bounds.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [nid]: Target node ID.
+/// - [op]: RC operation (`#dismantleTake`) to append.
+///
+/// ## Returns
+/// Updated [DismantleCtx].
+dismantle_push_pre_op(ctx: DismantleCtx, nid: NodeId, op: RcOp) -> DismantleCtx {
+  if nid < 0 || nid >= ctx.pre_map.len { ctx } else {
+    empty_ops: [RcOp] = [];
+    cur = ctx.pre_map[nid] else #outOfBounds -> empty_ops;
+    // Clear the row before the push so `cur` is its only holder.
+    cleared = set_rc_ops_row(ctx.pre_map, nid, empty_ops);
+    ctx with { pre_map = set_rc_ops_row(cleared, nid, cur.push(op)) }
+  }
+}
+
+/// Replaces `ctx.post_map[loc.nid][loc.idx]` with `#dropResidual(agg, remaining_mask)` iff that exact slot
+/// currently holds `#drop(agg)`.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle.rs::replace_drop_with_residual` verbatim.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [loc]: Target `(nid, idx)` post-op slot.
+/// - [agg]: Dying aggregate `ValueId`.
+/// - [remaining_mask]: Residual un-taken ownership-slot bitmask.
+///
+/// ## Returns
+/// Updated [DismantleCtx].
+replace_drop_with_residual(
+  ctx: DismantleCtx,
+  loc: DropLoc,
+  agg: ValueId,
+  remaining_mask: SlotMask,
+) -> DismantleCtx {
+  if loc.nid < 0 || loc.nid >= ctx.post_map.len { ctx } else {
+    empty_ops: [RcOp] = [];
+    post = ctx.post_map[loc.nid] else #outOfBounds -> empty_ops;
+    if loc.idx < 0 || loc.idx >= post.len { ctx } else {
+      def_op: RcOp = #dup(0);
+      cur = post[loc.idx] else #outOfBounds -> def_op;
+      is_matching_drop = match cur { #drop(v) -> v == agg, _ -> false };
+      if !is_matching_drop { ctx } else {
+        repl: RcOp = #dropResidual(agg, remaining_mask);
+        // Clear the row before the update so `post` is its only holder.
+        cleared = set_rc_ops_row(ctx.post_map, loc.nid, empty_ops);
+        post1 = set_rc_op_elem(post, loc.idx, repl);
+        ctx with { post_map = set_rc_ops_row(cleared, loc.nid, post1) }
+      }
+    }
+  }
+}
+
+/// Prepends [prefix] in front of `ctx.regions[h_rid].entry_ops`.
+///
+/// Mirrors inserting `#restitute` at index 0 (and optional `#drop` at index 1) in
+/// `rc_dismantle_else.rs::commit_single_handler_refill`.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [h_rid]: Handler region ID.
+/// - [prefix]: Leading RC operations to prepend.
+///
+/// ## Returns
+/// Updated [DismantleCtx].
+dismantle_prepend_entry_ops(ctx: DismantleCtx, h_rid: RegionId, prefix: [RcOp]) -> DismantleCtx {
+  has = h_rid >= 0
+    && h_rid < ctx.regions.len
+    && h_rid < ctx.regions_present.len
+    && (ctx.regions_present[h_rid] else #outOfBounds -> false);
+  if !has { ctx } else {
+    def_rp = region_rc_plan_empty(h_rid);
+    hplan = ctx.regions[h_rid] else #outOfBounds -> def_rp;
+    def_op: RcOp = #dup(0);
+    merged = loop i {
+      initial .acc = prefix;
+      while i < hplan.entry_ops.len;
+      acc' = acc.push(hplan.entry_ops[i] else #outOfBounds -> def_op);
+    }.acc;
+    ctx with { regions = set_region_rc_plan(ctx.regions, h_rid, hplan with { entry_ops = merged }) }
+  }
+}
+
+/// Appends [refill] to `ctx.refill_sites[h_rid]`, recording [h_rid] for sorted export.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [h_rid]: Handler region ID.
+/// - [refill]: Residual-shell refill entry.
+///
+/// ## Returns
+/// Updated [DismantleCtx].
+dismantle_push_refill(ctx: DismantleCtx, h_rid: RegionId, refill: ShellRefill) -> DismantleCtx {
+  empty_rf: [ShellRefill] = [];
+  has = ctx.refill_sites.contains(h_rid);
+  cur = ctx.refill_sites.get(h_rid) else #notFound -> empty_rf;
+  keys1 = if has then ctx.refill_site_keys else ctx.refill_site_keys.push(h_rid);
+  // Clear the entry before the push so `cur` is its only holder.
+  cleared = ctx.refill_sites.set(h_rid, empty_rf);
+  ctx with { refill_sites = cleared.set(h_rid, cur.push(refill)), refill_site_keys = keys1 }
+}
+
+/// Exports `ctx.refill_sites` in ascending `RegionId` order matching Rust `BTreeMap`.
+///
+/// ## Params
+/// - [ctx]: Finalized dismantle context.
+///
+/// ## Returns
+/// Sorted `[RefillSiteEntry]` for `ModuleRcPlan.refill_sites`.
+dismantle_export_refill_sites(ctx: DismantleCtx) -> [RefillSiteEntry] {
+  sorted_keys = sort_ints(ctx.refill_site_keys);
+  empty_rf: [ShellRefill] = [];
+  loop i {
+    initial .out: [RefillSiteEntry] = [];
+    while i < sorted_keys.len;
+    rid = sorted_keys[i] else #outOfBounds -> -1;
+    if rid >= 0 && ctx.refill_sites.contains(rid) {
+      rfs = ctx.refill_sites.get(rid) else #notFound -> empty_rf;
+      out' = out.push(RefillSiteEntry(region: rid, refills: rfs));
+    };
+  }.out
+}

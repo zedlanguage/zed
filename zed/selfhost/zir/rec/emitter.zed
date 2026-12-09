@@ -1,0 +1,269 @@
+//! Thin error-accumulating RVSDG `ModuleBuilder` wrapper backing the Euler-tour lowering (Rust `RecEmitter`).
+//!
+//! Mirrors: crates/zed-zir/src/rec/emit.rs (`RecEmitter`)
+//!
+//! The first builder error is recorded and every later call keeps going with Rust's fallback handles
+//! (`FuncId(0)`, `RegionId(0)`, `ValueId(0)`, empty lists), so [rec_emitter_finish] reports that first error.
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_gamma,
+  builder_emit_prim,
+  builder_emit_theta,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{RegionKind, ZirModule};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, PrimOp};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Builder plus the first recorded construction error.
+///
+/// ## Fields
+/// - [b]: Wrapped module builder.
+/// - [err]: First error seen, or `#none`.
+struct RecEmitter { b: ModuleBuilder, err: #none | #some(ZirError) }
+
+/// Creates an emitter over a fresh builder with no recorded error.
+///
+/// ## Returns
+/// Fresh [RecEmitter].
+rec_emitter_new() -> RecEmitter = RecEmitter(b: builder_new(), err: #none);
+
+/// Records [e] unless an earlier error is already held.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [e]: New error.
+///
+/// ## Returns
+/// The emitter keeping its first error.
+local record_err(em: RecEmitter, e: ZirError) -> RecEmitter = match em.err {
+  #none -> em with { err = #some(e) },
+  #some(_) -> em,
+};
+
+/// Begins a function, falling back to `(0, 0, [])` on error.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [name]: Function name symbol.
+/// - [params]: Parameter specs.
+/// - [exported]: Export flag.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, func, body_region, param_values)`.
+rec_begin_function(em: RecEmitter, name: SymId, params: [ParamSpec], exported: bool, span: Span) -> (
+  RecEmitter,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match builder_begin_function(em.b, name, params, exported, span) {
+  #err(e) -> (record_err(em, e), 0, 0, []),
+  (b1, fid, body, pv) -> (em with { b = b1 }, fid, body, pv),
+};
+
+/// Creates a region, falling back to `(0, [])` on error.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [kind]: Region kind.
+/// - [params]: Parameter specs.
+///
+/// ## Returns
+/// `(emitter, region, param_values)`.
+rec_create_region(em: RecEmitter, kind: RegionKind, params: [ParamSpec]) -> (
+  RecEmitter,
+  RegionId,
+  [ValueId],
+) = match builder_create_region(em.b, kind, params) {
+  #err(e) -> (record_err(em, e), 0, []),
+  (b1, rid, pv) -> (em with { b = b1 }, rid, pv),
+};
+
+/// Sets the results of [region], recording any error.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Region.
+/// - [results]: Result values.
+///
+/// ## Returns
+/// The updated emitter.
+rec_set_region_results(
+  em: RecEmitter,
+  region: RegionId,
+  results: [ValueId],
+) -> RecEmitter = match builder_set_region_results(em.b, region, results) {
+  #err(e) -> record_err(em, e),
+  b1 -> em with { b = b1 },
+};
+
+/// Emits a constant, falling back to value `0` on error.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [val]: Constant.
+/// - [fact]: Output fact.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, value)`.
+rec_emit_const(em: RecEmitter, region: RegionId, val: ConstVal, fact: EdgeFact, span: Span) -> (
+  RecEmitter,
+  ValueId,
+) = match builder_emit_const(em.b, region, val, fact, span) {
+  #err(e) -> (record_err(em, e), 0),
+  (b1, _, v) -> (em with { b = b1 }, v),
+};
+
+/// Emits a primitive, falling back to value `0` on error.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [op]: Primitive.
+/// - [inputs]: Inputs.
+/// - [fact]: Output fact.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, value)`.
+rec_emit_prim(
+  em: RecEmitter,
+  region: RegionId,
+  op: PrimOp,
+  inputs: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (RecEmitter, ValueId) = match builder_emit_prim(em.b, region, op, inputs, fact, span) {
+  #err(e) -> (record_err(em, e), 0),
+  (b1, _, v) -> (em with { b = b1 }, v),
+};
+
+/// Emits a call, falling back to no outputs on error.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [target]: Call target.
+/// - [inputs]: Arguments.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, outputs)`.
+rec_emit_apply(
+  em: RecEmitter,
+  region: RegionId,
+  target: ApplyTarget,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (RecEmitter, [ValueId]) = match builder_emit_apply(em.b, region, target, inputs, out_facts, span) {
+  #err(e) -> (record_err(em, e), []),
+  (b1, _, vs) -> (em with { b = b1 }, vs),
+};
+
+/// Emits a `Gamma`, falling back to no outputs on error.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [pred]: Selector.
+/// - [forwarded]: Forwarded inputs.
+/// - [branches]: Branch regions.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, outputs)`.
+rec_emit_gamma(
+  em: RecEmitter,
+  region: RegionId,
+  pred: ValueId,
+  forwarded: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (RecEmitter, [ValueId]) = match builder_emit_gamma(
+  em.b,
+  region,
+  pred,
+  forwarded,
+  branches,
+  out_facts,
+  span,
+) {
+  #err(e) -> (record_err(em, e), []),
+  (b1, _, vs) -> (em with { b = b1 }, vs),
+};
+
+/// Emits a `Theta`, falling back to no outputs on error.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [body]: Loop body region.
+/// - [carried]: Initial loop-carried values.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, outputs)`.
+rec_emit_theta(
+  em: RecEmitter,
+  region: RegionId,
+  body: RegionId,
+  carried: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (RecEmitter, [ValueId]) = match builder_emit_theta(em.b, region, body, carried, out_facts, span) {
+  #err(e) -> (record_err(em, e), []),
+  (b1, _, vs) -> (em with { b = b1 }, vs),
+};
+
+/// Marks [func] as the module entry.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [func]: Entry function.
+///
+/// ## Returns
+/// The updated emitter.
+rec_set_entry(em: RecEmitter, func: FuncId) -> RecEmitter = em with { b = builder_set_entry(em.b, func) };
+
+/// Finishes the module, or returns the first recorded error.
+///
+/// ## Params
+/// - [em]: Emitter.
+///
+/// ## Returns
+/// `#ok(module)` or `#err(first_error)`.
+rec_emitter_finish(em: RecEmitter) -> #ok(ZirModule) | #err(ZirError) = match em.err {
+  #some(e) -> #err(e),
+  #none -> #ok(builder_finish(em.b)),
+};

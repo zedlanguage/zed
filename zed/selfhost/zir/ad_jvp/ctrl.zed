@@ -1,0 +1,257 @@
+//! Strictly iterative $O(V + E)$ control-flow driver and worklist region translation for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/ctrl.zed`).
+//!
+//! Mirrors `run_jvp`, `drain_worklist`, `finalize_jvp_result`, `translate_dual_region`, and
+//! `check_node_purity` from `crates/zed-zir/src/ad_jvp/ctrl.rs` 1-to-1. Pre-declaration passes live in
+//! `zir.ad_jvp.ctrl_predeclare`.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/ctrl.rs.
+
+import zir.ad_jvp.analyze.{collect_target_funcs};
+
+import zir.ad_jvp.analyze_kink.{analyze_kink_propagation};
+
+import zir.ad_jvp.analyze_state.{check_no_state_tokens};
+
+import zir.ad_jvp.clone_math.{clone_region_verbatim};
+
+import zir.ad_jvp.ctrl_nodes.{translate_node};
+
+import zir.ad_jvp.ctrl_predeclare.{predeclare_jvp_funcs, predeclare_math_clones};
+
+import zir.ad_jvp.ctrl_results.{build_region_dual_results};
+
+import zir.ad_jvp.jvp_emit.{jb_finish, jb_has_err, jb_set_entry, jb_set_region_results};
+
+import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_return};
+
+import zir.validate.{validate_module};
+
+import zir.ad_jvp.state.{JvpState, RegionDualMode, StateRes, VerbatimRegionJob, jvp_state_init};
+
+import zir.ad_jvp.types.{ImpureNodeErr, JvpConfig, JvpError, JvpResult, JvpRunRes, JvpUnitRes, OptJvpError};
+
+import zir.arr.{OptInt};
+
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import span.types.{span_synthetic};
+
+/// Entry point shared by `jvp_module` and `jvp_function`.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl.rs::run_jvp` 1-to-1.
+///
+/// ## Params
+/// - [src]: validated candidate source [ZirModule].
+/// - [root]: optional root `FuncId` (`#none` for whole-module JVP).
+/// - [config]: active [JvpConfig].
+///
+/// ## Returns
+/// [JvpRunRes].
+run_jvp(src: ZirModule, root: OptInt, config: JvpConfig) -> JvpRunRes = match validate_module(src) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> {
+    target_funcs = collect_target_funcs(src, root, config);
+    match check_no_state_tokens(src, root, target_funcs, config) {
+      #err(e) -> #err(e),
+      #ok(_) -> {
+        kink_info = analyze_kink_propagation(src, target_funcs, config);
+        st0 = jvp_state_init(src, config, kink_info);
+        st1 = predeclare_math_clones(st0);
+        match predeclare_jvp_funcs(st1, target_funcs) {
+          #err(e) -> #err(e),
+          #ok(st2) -> match drain_worklist(st2) {
+            #err(e) -> #err(e),
+            #ok(st3) -> {
+              entry_orig: OptInt = match root { #some(r) -> #some(r), #none -> src.entry };
+              st4 = match entry_orig {
+                #none -> st3,
+                #some(ef) -> match st3.func_map[ef] else #outOfBounds -> #none {
+                  #none -> st3,
+                  #some(jf) -> st3 with { builder = jb_set_entry(st3.builder, jf) },
+                },
+              };
+              finalize_jvp_result(st4)
+            },
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Drains `st.worklist` iteratively until empty or a builder error is latched.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl.rs::drain_worklist` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+///
+/// ## Returns
+/// [StateRes].
+local drain_worklist(st: JvpState) -> StateRes {
+  res = loop {
+    initial .cur = st;
+    initial .failed = false;
+    initial .err: JvpError = #impureNode(ImpureNodeErr(node: 0, purity: #impure));
+    while cur.worklist.len > 0 && !failed && !jb_has_err(cur.builder);
+    popped = match cur.worklist.pop() {
+      #empty -> (cur.worklist, #verbatim(VerbatimRegionJob(orig_rid: -1, dst_rid: -1))),
+      pair -> pair,
+    };
+    c0 = cur with { worklist = popped[0] };
+    step = match popped[1] {
+      #verbatim(job) -> clone_region_verbatim(c0, job.orig_rid, job.dst_rid),
+      #dual(job) -> match translate_dual_region(c0, job.orig_rid, job.jvp_rid, job.mode) {
+        #err(e) -> #err(e),
+        #ok(c1) -> #ok(
+          c1 with { stats = c1.stats with { regions_transformed = c1.stats.regions_transformed + 1 } },
+        ),
+      },
+    };
+    match step {
+      #ok(next_st) -> {
+        cur' = next_st;
+      },
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+    };
+  };
+  if res.failed then #err(res.err) else #ok(res.cur)
+}
+
+/// Finishes `st.builder`, validates the output module, and packs [JvpResult].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl.rs::finalize_jvp_result` 1-to-1.
+///
+/// ## Params
+/// - [st]: completed [JvpState].
+///
+/// ## Returns
+/// [JvpRunRes].
+local finalize_jvp_result(st: JvpState) -> JvpRunRes = match jb_finish(st.builder) {
+  #err(e) -> #err(e),
+  #ok(out_module) -> match validate_module(out_module) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok -> {
+      // Project abstract TangentVal slots into materialized `OptInt` value IDs.
+      tan_vals = loop i {
+        initial .out: [OptInt] = [];
+        while i < st.tangent_vals.len;
+        slot = st.tangent_vals[i] else #outOfBounds -> #none;
+        mapped: OptInt = match slot {
+          #some(tv) -> match tv { #val(v) -> #some(v), _ -> #none },
+          #none -> #none,
+        };
+        out' = out.push(mapped);
+      }.out;
+      final_stats = st.stats with { nodes_emitted = out_module.nodes.len };
+      #ok(
+        JvpResult(
+          module: out_module,
+          func_map: st.func_map,
+          primal_values: st.primal_values,
+          tangent_values: tan_vals,
+          tangent_types: st.tangent_types,
+          stats: final_stats,
+        ),
+      )
+    },
+  },
+};
+
+/// Translates every node inside [orig_rid] into dual nodes in [jvp_rid] and sets exit results.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl.rs::translate_dual_region` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_rid]: source `RegionId`.
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [mode]: structural [RegionDualMode].
+///
+/// ## Returns
+/// [StateRes].
+local translate_dual_region(st: JvpState, orig_rid: int, jvp_rid: int, mode: RegionDualMode) -> StateRes {
+  reg: Region = if orig_rid >= 0 && orig_rid < st.src.regions.len {
+    st.src.regions[orig_rid] else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: [])
+  } else { Region(kind: #function, params: [], nodes: [], results: []) };
+  step = loop i {
+    initial .cur = st;
+    initial .had_ret = false;
+    initial .ret_span = span_synthetic();
+    initial .failed = false;
+    initial .err: JvpError = #impureNode(ImpureNodeErr(node: 0, purity: #impure));
+    while i < reg.nodes.len && !failed;
+    nid = reg.nodes[i] else #outOfBounds -> -1;
+    kind: NodeKind = if nid >= 0 && nid < cur.src.nodes.len {
+      n = cur.src.nodes[nid]
+        else #outOfBounds -> Node(
+          region: 0,
+          kind: #returnNode,
+          inputs: IdSpan(start: 0, len: 0),
+          outputs: IdSpan(start: 0, len: 0),
+        );
+      n.kind
+    } else { #returnNode };
+    span = cur.src.node_spans[nid] else #outOfBounds -> span_synthetic();
+    match kind {
+      #returnNode -> {
+        had_ret' = true;
+        ret_span' = span;
+      },
+      other_kind -> match check_node_purity(cur.src, nid) {
+        #err(e) -> {
+          failed' = true;
+          err' = e;
+        },
+        #ok(_) -> match translate_node(cur, orig_rid, jvp_rid, nid, other_kind, mode, span) {
+          #ok(next_st) -> {
+            cur' = next_st;
+          },
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+        },
+      },
+    };
+  };
+  if step.failed { #err(step.err) } else {
+    res_out = build_region_dual_results(step.cur, jvp_rid, reg.results, mode, step.ret_span);
+    jb1 = jb_set_region_results(res_out[0].builder, jvp_rid, res_out[1]);
+    jb2 = if step.had_ret { jb_emit_return(jb1, jvp_rid, res_out[1], step.ret_span) } else { jb1 };
+    #ok(res_out[0] with { builder = jb2 })
+  }
+}
+
+/// Rejects any node [nid] whose output edge fact has non-`#pure` purity.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl.rs::check_node_purity` 1-to-1.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [nid]: candidate `NodeId`.
+///
+/// ## Returns
+/// `#ok(())` or `#err(#impureNode(...))`.
+local check_node_purity(src: ZirModule, nid: int) -> JvpUnitRes {
+  outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+  found = loop i {
+    initial .err: OptJvpError = #none;
+    while i < outs.len && match err { #none -> true, #some(_) -> false };
+    ov = outs[i] else #outOfBounds -> -1;
+    err' = match zir_edge_fact(src, ov) {
+      #none -> #none,
+      #some(f) -> match f.purity {
+        #pure -> #none,
+        other -> #some(#impureNode(ImpureNodeErr(node: nid, purity: other))),
+      },
+    };
+  }.err;
+  match found { #none -> #ok(()), #some(e) -> #err(e) }
+}

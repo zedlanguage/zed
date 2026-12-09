@@ -1,0 +1,304 @@
+//! Persistent array primitive handlers (`ArrayMake`, `ArrayGet`, `ArraySet`, `ArrayPush`, `ArrayPop`,
+//! `ArrayConcat`, `ArraySlice`) for forward-mode JVP (`zed/selfhost/zir/ad_jvp/array_ops.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/array_ops.rs 1-to-1: maintains shape-aligned tangent arrays and
+//! propagates element kink unions cleanly through structural [join_tangent_types].
+
+import zir.ad_jvp.carrier.{tangent_zir_type};
+
+import zir.ad_jvp.carrier_kink.{join_tangent_types};
+
+import zir.ad_jvp.jvp_emit.{jb_emit_prim_ty, jb_expect_1, jb_expect_2, jb_expect_3};
+
+import zir.ad_jvp.shared.{OptZirType, attach_not_diff_atom, type_has_atom_union};
+
+import zir.ad_jvp.state.{DualOut, JvpState, jvp_lookup_dual};
+
+import zir.ad_jvp.types.{jvp_config_not_diff_atom};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.ir_ops.{PrimOp};
+
+import span.types.{Span};
+
+/// Optional [DualOut] returned by [try_emit_array_prim_jvp].
+///
+/// ## Variants
+/// - [#none]: opcode is not a differentiable array primitive.
+/// - [#some]: emitted [DualOut].
+type OptDualOut = #none | #some(DualOut);
+
+/// Handles differentiable array primitives, returning `#none` for non-array ops.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/array_ops.rs::try_emit_array_prim_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [op]: candidate [PrimOp].
+/// - [orig_inputs]: source operand `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// `#some(DualOut)` for handled array ops, or `#none`.
+try_emit_array_prim_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  op: PrimOp,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> OptDualOut = match op {
+  #arrayMake -> #some(emit_array_make_jvp(st, jvp_rid, orig_nid, orig_inputs, orig_out_fact, span)),
+  #arrayGet -> #some(emit_array_get_jvp(st, jvp_rid, orig_nid, orig_inputs, orig_out_fact, span)),
+  #arraySet -> #some(emit_array_set_jvp(st, jvp_rid, orig_nid, orig_inputs, orig_out_fact, span)),
+  #arrayPush -> #some(emit_array_push_jvp(st, jvp_rid, orig_nid, orig_inputs, orig_out_fact, span)),
+  #arrayPop -> #some(emit_array_pop_jvp(st, jvp_rid, orig_nid, orig_inputs, orig_out_fact, span)),
+  #arrayConcat -> #some(emit_array_concat_jvp(st, jvp_rid, orig_nid, orig_inputs, orig_out_fact, span)),
+  #arraySlice -> #some(emit_array_slice_jvp(st, jvp_rid, orig_nid, orig_inputs, orig_out_fact, span)),
+  _ -> #none,
+};
+
+/// Emits dual-number `ArrayMake` aligning primal and materialized tangent element lists.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [_orig_nid]: source `NodeId`.
+/// - [orig_inputs]: source element `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_array_make_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  _orig_nid: int,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  nd_opt = jvp_config_not_diff_atom(st.config);
+  built = loop i {
+    initial .jb = st.builder;
+    initial .p_args: [int] = [];
+    initial .t_args: [int] = [];
+    initial .elem_ty: OptZirType = #none;
+    while i < orig_inputs.len;
+    inp = orig_inputs[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, inp);
+    mat = materialize_tangent(jb, jvp_rid, d[1], d[2], span);
+    jb' = mat[0];
+    p_args' = p_args.push(d[0]);
+    t_args' = t_args.push(mat[1]);
+    elem_ty' = match elem_ty {
+      #none -> #some(d[2]),
+      #some(prev) -> #some(join_tangent_types(prev, d[2], nd_opt)),
+    };
+  };
+  p_em = jb_emit_prim_ty(built.jb, jvp_rid, #arrayMake, built.p_args, orig_out_fact.ty, span);
+  tan_ty = match orig_out_fact.ty {
+    #array(_) -> match built.elem_ty { #some(et) -> #array(et), #none -> tangent_zir_type(orig_out_fact.ty) },
+    _ -> tangent_zir_type(orig_out_fact.ty),
+  };
+  t_em = jb_emit_prim_ty(p_em[0], jvp_rid, #arrayMake, built.t_args, tan_ty, span);
+  DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty:)
+}
+
+/// Emits dual-number `ArrayGet(arr, idx)` forwarding zero/unit tangents or indexing tangent array.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [orig_inputs]: `[arr, idx]` source `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_array_get_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  ex = jb_expect_2(st.builder, orig_inputs, orig_nid, "ArrayGet expects 2 inputs");
+  da = jvp_lookup_dual(st, ex[1]);
+  di = jvp_lookup_dual(st, ex[2]);
+  p_em = jb_emit_prim_ty(ex[0], jvp_rid, #arrayGet, [da[0], di[0]], orig_out_fact.ty, span);
+  elem_tan_ty = match da[2] { #array(e) -> e, _ -> tangent_zir_type(orig_out_fact.ty) };
+  match da[1] {
+    #zero -> DualOut(st: st with { builder = p_em[0] }, primal: p_em[1], tan: #zero, tan_ty: elem_tan_ty),
+    #unit -> DualOut(st: st with { builder = p_em[0] }, primal: p_em[1], tan: #unit, tan_ty: #unit),
+    #val(tv) -> {
+      t_em = jb_emit_prim_ty(p_em[0], jvp_rid, #arrayGet, [tv, di[0]], elem_tan_ty, span);
+      DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty: elem_tan_ty)
+    },
+  }
+}
+
+/// Emits dual-number `ArraySet(arr, idx, val)` updating both primal and tangent arrays.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [orig_inputs]: `[arr, idx, val]` source `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_array_set_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  ex = jb_expect_3(st.builder, orig_inputs, orig_nid, "ArraySet expects 3 inputs");
+  da = jvp_lookup_dual(st, ex[1]);
+  di = jvp_lookup_dual(st, ex[2]);
+  dv = jvp_lookup_dual(st, ex[3]);
+  p_em = jb_emit_prim_ty(ex[0], jvp_rid, #arraySet, [da[0], di[0], dv[0]], orig_out_fact.ty, span);
+  m1 = materialize_tangent(p_em[0], jvp_rid, da[1], da[2], span);
+  m2 = materialize_tangent(m1[0], jvp_rid, dv[1], dv[2], span);
+  out_ty = join_tangent_types(da[2], #array(dv[2]), jvp_config_not_diff_atom(st.config));
+  t_em = jb_emit_prim_ty(m2[0], jvp_rid, #arraySet, [m1[1], di[0], m2[1]], out_ty, span);
+  DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty: out_ty)
+}
+
+/// Emits dual-number `ArrayPush(arr, val)` extending both primal and tangent arrays.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [orig_inputs]: `[arr, val]` source `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_array_push_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  ex = jb_expect_2(st.builder, orig_inputs, orig_nid, "ArrayPush expects 2 inputs");
+  da = jvp_lookup_dual(st, ex[1]);
+  dv = jvp_lookup_dual(st, ex[2]);
+  p_em = jb_emit_prim_ty(ex[0], jvp_rid, #arrayPush, [da[0], dv[0]], orig_out_fact.ty, span);
+  m1 = materialize_tangent(p_em[0], jvp_rid, da[1], da[2], span);
+  m2 = materialize_tangent(m1[0], jvp_rid, dv[1], dv[2], span);
+  out_ty = join_tangent_types(da[2], #array(dv[2]), jvp_config_not_diff_atom(st.config));
+  t_em = jb_emit_prim_ty(m2[0], jvp_rid, #arrayPush, [m1[1], m2[1]], out_ty, span);
+  DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty: out_ty)
+}
+
+/// Emits dual-number `ArrayPop(arr)` preserving kink-atom propagation onto popped outputs.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [orig_inputs]: `[arr]` source `ValueId` list.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_array_pop_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  ex = jb_expect_1(st.builder, orig_inputs, orig_nid, "ArrayPop expects 1 input");
+  da = jvp_lookup_dual(st, ex[1]);
+  p_em = jb_emit_prim_ty(ex[0], jvp_rid, #arrayPop, [da[0]], orig_out_fact.ty, span);
+  mat = materialize_tangent(p_em[0], jvp_rid, da[1], da[2], span);
+  base_tan = tangent_zir_type(orig_out_fact.ty);
+  out_tan_ty = if type_has_atom_union(da[2]) {
+    attach_not_diff_atom(base_tan, jvp_config_not_diff_atom(st.config))
+  } else { base_tan };
+  t_em = jb_emit_prim_ty(mat[0], jvp_rid, #arrayPop, [mat[1]], out_tan_ty, span);
+  DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty: out_tan_ty)
+}
+
+/// Emits dual-number `ArrayConcat(lhs, rhs)` joining left and right tangent array types.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [orig_inputs]: `[lhs, rhs]` source `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_array_concat_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  ex = jb_expect_2(st.builder, orig_inputs, orig_nid, "ArrayConcat expects 2 inputs");
+  dl = jvp_lookup_dual(st, ex[1]);
+  dr = jvp_lookup_dual(st, ex[2]);
+  p_em = jb_emit_prim_ty(ex[0], jvp_rid, #arrayConcat, [dl[0], dr[0]], orig_out_fact.ty, span);
+  m1 = materialize_tangent(p_em[0], jvp_rid, dl[1], dl[2], span);
+  m2 = materialize_tangent(m1[0], jvp_rid, dr[1], dr[2], span);
+  out_ty = join_tangent_types(dl[2], dr[2], jvp_config_not_diff_atom(st.config));
+  t_em = jb_emit_prim_ty(m2[0], jvp_rid, #arrayConcat, [m1[1], m2[1]], out_ty, span);
+  DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty: out_ty)
+}
+
+/// Emits dual-number `ArraySlice(arr, lo, hi)` slicing both primal and tangent arrays.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [orig_inputs]: `[arr, lo, hi]` source `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_array_slice_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  ex = jb_expect_3(st.builder, orig_inputs, orig_nid, "ArraySlice expects 3 inputs");
+  da = jvp_lookup_dual(st, ex[1]);
+  dlo = jvp_lookup_dual(st, ex[2]);
+  dhi = jvp_lookup_dual(st, ex[3]);
+  p_em = jb_emit_prim_ty(ex[0], jvp_rid, #arraySlice, [da[0], dlo[0], dhi[0]], orig_out_fact.ty, span);
+  mat = materialize_tangent(p_em[0], jvp_rid, da[1], da[2], span);
+  t_em = jb_emit_prim_ty(mat[0], jvp_rid, #arraySlice, [mat[1], dlo[0], dhi[0]], da[2], span);
+  DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty: da[2])
+}

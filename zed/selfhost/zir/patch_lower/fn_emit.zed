@@ -1,0 +1,283 @@
+//! Fallible RVSDG node and region emitter (`FnEmitter`) used by `patch_lower/fn_overlay` and
+//! `patch_lower/fn_folds`. It supports `RegionKind::#lambda`, `NodeKind::#lambda`, `NodeKind::#apply`, and
+//! top-level `FuncDef` registration, and records only the first error.
+//!
+//! The Rust emitter writes into the module arenas directly. This port routes every write through
+//! [zir.builder] and [zir.builder_emit]. When a builder call fails, the emitter keeps the first error,
+//! returns fallback ids (as the Rust `record` helper does) and continues on an empty module; `fe_take_err`
+//! then returns that error and the module is discarded, so the replacement module is never observed.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower/fn_emit.rs
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_add_function,
+  builder_create_region,
+  builder_emit_node,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_prim};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{RegionKind, ZirModule, zir_module_new};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp};
+
+import zir.theta_lower.{OptZirError, pure_int_fact};
+
+import ds.bitset.{bitset_with_capacity};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+/// Result of finishing a [FnEmitter].
+///
+/// ## Variants
+/// - [#ok]: the built [ZirModule]; no error was recorded.
+/// - [#err]: the first recorded [ZirError].
+type FeFinishRes = #ok(ZirModule) | #err(ZirError);
+
+/// RVSDG emitter for `FunctionOverride` overlay lowering (`FnEmitter`). Each method records at most the first
+/// [ZirError] and returns fallback ids, so callers emit straight-line code until [fe_take_err].
+///
+/// ## Fields
+/// - [module]: [ZirModule] under construction.
+/// - [err]: first recorded [ZirError], if any.
+struct FnEmitter { module: ZirModule, err: OptZirError }
+
+/// Creates a fresh [FnEmitter] over [module] with no recorded errors.
+///
+/// ## Params
+/// - [module]: target [ZirModule] to append overlay regions and nodes into.
+///
+/// ## Returns
+/// Initialized [FnEmitter].
+fe_new(module: ZirModule) -> FnEmitter = FnEmitter(module:, err: #none);
+
+/// Records [e] on [em] only when no earlier [ZirError] has been captured.
+///
+/// ## Params
+/// - [em]: active emitter.
+/// - [e]: newly encountered [ZirError].
+///
+/// ## Returns
+/// Emitter retaining its first recorded error.
+fe_record_err(em: FnEmitter, e: ZirError) -> FnEmitter = match em.err {
+  #none -> em with { err = #some(e) },
+  #some(_) -> em,
+};
+
+/// Consumes [em], returning `#err(e)` if any operation failed, else `#ok(em.module)`.
+///
+/// ## Params
+/// - [em]: completed emitter.
+///
+/// ## Returns
+/// [FeFinishRes] holding either the updated [ZirModule] or the first [ZirError].
+fe_take_err(em: FnEmitter) -> FeFinishRes = match em.err { #none -> #ok(em.module), #some(e) -> #err(e) };
+
+/// Wraps [m] in a [ModuleBuilder] with empty keypath and remap tracking sets.
+///
+/// ## Params
+/// - [m]: module to build on.
+///
+/// ## Returns
+/// The builder.
+local fe_builder(m: ZirModule) -> ModuleBuilder = ModuleBuilder(
+  module: m,
+  keypath_seen: bitset_with_capacity(0),
+  remap_seen: bitset_with_capacity(0),
+);
+
+/// Returns an emitter on an empty module that keeps [err] if set, else records [e]. Dropping the old module
+/// lets every successful builder call update the module arrays in place.
+///
+/// ## Params
+/// - [err]: error state before the failed call.
+/// - [e]: error returned by the failed builder call.
+///
+/// ## Returns
+/// The failed emitter.
+local fe_fail(err: OptZirError, e: ZirError) -> FnEmitter = FnEmitter(
+  module: zir_module_new(),
+  err: match err { #none -> #some(e), #some(_) -> err },
+);
+
+/// Creates a new region of [kind] with parameters [params] (`FnEmitter::create_region`).
+///
+/// ## Params
+/// - [em]: active emitter.
+/// - [kind]: region kind (e.g. `#function`, `#lambda`, `#gammaBranch`).
+/// - [params]: parameter specifications.
+///
+/// ## Returns
+/// `(emitter, region_id, param_values)`; the id is 0 on error.
+fe_create_region(em: FnEmitter, kind: RegionKind, params: [ParamSpec]) -> (FnEmitter, RegionId, [ValueId]) {
+  err = em.err;
+  match builder_create_region(fe_builder(em.module), kind, params) {
+    #err(e) -> (fe_fail(err, e), 0, []),
+    (b, rid, pvals) -> (FnEmitter(module: b.module, err:), rid, pvals),
+  }
+}
+
+/// Sets the result values of [region]; an out-of-range region is ignored, as in Rust
+/// (`FnEmitter::set_results`).
+///
+/// ## Params
+/// - [em]: active emitter.
+/// - [region]: target region.
+/// - [results]: result values.
+///
+/// ## Returns
+/// Updated [FnEmitter].
+fe_set_results(em: FnEmitter, region: RegionId, results: [ValueId]) -> FnEmitter {
+  if region < 0 || region >= em.module.regions.len { em } else {
+    err = em.err;
+    match builder_set_region_results(fe_builder(em.module), region, results) {
+      #err(e) -> fe_fail(err, e),
+      b -> FnEmitter(module: b.module, err:),
+    }
+  }
+}
+
+/// Emits a `Const` node in region [r] with literal [val] and output [fact] (`FnEmitter::emit_const`).
+///
+/// ## Params
+/// - [em]: active emitter.
+/// - [r]: enclosing region.
+/// - [val]: constant literal.
+/// - [fact]: output [EdgeFact].
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// `(emitter, out_value)`; the value is 0 on error.
+fe_emit_const(em: FnEmitter, r: RegionId, val: ConstVal, fact: EdgeFact, sp: Span) -> (FnEmitter, ValueId) {
+  err = em.err;
+  match builder_emit_const(fe_builder(em.module), r, val, fact, sp) {
+    #err(e) -> (fe_fail(err, e), 0),
+    (b, _nid, vid) -> (FnEmitter(module: b.module, err:), vid),
+  }
+}
+
+/// Emits the integer constant [n] with a pure constant-cost `Int` fact (`FnEmitter::emit_int`).
+///
+/// ## Params
+/// - [em]: active emitter.
+/// - [r]: enclosing region.
+/// - [n]: integer literal.
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// `(emitter, out_value)`.
+fe_emit_int(em: FnEmitter, r: RegionId, n: int, sp: Span) -> (FnEmitter, ValueId) = fe_emit_const(
+  em,
+  r,
+  #int(n),
+  pure_int_fact(),
+  sp,
+);
+
+/// Emits a single-output `Prim` node applying [op] to [ins] (`FnEmitter::emit_prim`).
+///
+/// ## Params
+/// - [em]: active emitter.
+/// - [r]: enclosing region.
+/// - [op]: primitive operation.
+/// - [ins]: input values.
+/// - [fact]: output [EdgeFact].
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// `(emitter, out_value)`; the value is 0 on error.
+fe_emit_prim(em: FnEmitter, r: RegionId, op: PrimOp, ins: [ValueId], fact: EdgeFact, sp: Span) -> (
+  FnEmitter,
+  ValueId,
+) {
+  err = em.err;
+  match builder_emit_prim(fe_builder(em.module), r, op, ins, fact, sp) {
+    #err(e) -> (fe_fail(err, e), 0),
+    (b, _nid, vid) -> (FnEmitter(module: b.module, err:), vid),
+  }
+}
+
+/// Emits a `Gamma` node selecting among [brs] on [pred] (`FnEmitter::emit_gamma`): appends [brs] to
+/// `region_pool` and passes [pred] followed by [fwd] as inputs.
+///
+/// ## Params
+/// - [em]: active emitter.
+/// - [r]: enclosing region.
+/// - [pred]: branch selector (`false` selects `brs[0]`, `true` selects `brs[1]`).
+/// - [fwd]: values forwarded into every branch.
+/// - [brs]: branch regions.
+/// - [outs]: output [EdgeFact] list.
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// `(emitter, out_values)`; the list is empty on error.
+fe_emit_gamma(
+  em: FnEmitter,
+  r: RegionId,
+  pred: ValueId,
+  fwd: [ValueId],
+  brs: [RegionId],
+  outs: [EdgeFact],
+  sp: Span,
+) -> (FnEmitter, [ValueId]) {
+  err = em.err;
+  match builder_emit_gamma(fe_builder(em.module), r, pred, fwd, brs, outs, sp) {
+    #err(e) -> (fe_fail(err, e), []),
+    (b, _nid, vids) -> (FnEmitter(module: b.module, err:), vids),
+  }
+}
+
+/// Emits a node of any [kind] in region [r] (`FnEmitter::emit_node`). `fn_overlay` uses it for the
+/// `NodeKind::#lambda` closure and for `NodeKind::#apply(#indirect)` calls to `base_fn`.
+///
+/// ## Params
+/// - [em]: active emitter.
+/// - [r]: enclosing region.
+/// - [kind]: node kind.
+/// - [ins]: input values.
+/// - [outs]: output [EdgeFact] list; its length is the output count.
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// `(emitter, out_values)`; the list is empty on error.
+fe_emit_node(em: FnEmitter, r: RegionId, kind: NodeKind, ins: [ValueId], outs: [EdgeFact], sp: Span) -> (
+  FnEmitter,
+  [ValueId],
+) {
+  err = em.err;
+  match builder_emit_node(fe_builder(em.module), r, kind, ins, outs, sp) {
+    #err(e) -> (fe_fail(err, e), []),
+    (b, _nid, vids) -> (FnEmitter(module: b.module, err:), vids),
+  }
+}
+
+/// Appends a top-level `FuncDef` named [name] owning [body] to `em.module.funcs`; mirrors the
+/// `arena_push(&mut em.m.funcs, FuncDef { .. })` call in `fn_overlay::build_fn_patch_driver`.
+///
+/// ## Params
+/// - [em]: active emitter.
+/// - [name]: interned function name.
+/// - [body]: function body region.
+/// - [exported]: export flag.
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// `(emitter, func_id)`; the id is 0 on error.
+fe_add_function(em: FnEmitter, name: SymId, body: RegionId, exported: bool, sp: Span) -> (FnEmitter, FuncId) {
+  err = em.err;
+  match builder_add_function(fe_builder(em.module), name, body, exported, sp) {
+    #err(e) -> (fe_fail(err, e), 0),
+    (b, fid) -> (FnEmitter(module: b.module, err:), fid),
+  }
+}

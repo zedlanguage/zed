@@ -1,0 +1,449 @@
+//! Accessor and bounded trailing-slice RVSDG emitters supporting `zir.frames_lower` (`R4-01b/frame-ring`).
+//!
+//! Mirrors: crates/zed-zir/src/frames_lower_access.rs. Also holds the edge-fact helpers of `frames_lower.rs`
+//! ([int_fact], [bool_fact], [arr_int_fact], [rings_arr_fact]) so that the import graph
+//! `frames_lower -> frames_lower_access` stays acyclic.
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.frames.{FrameAccessSite, FrameBoundsProof, FrameVarWindowSpec};
+
+import zir.theta_lower.{
+  ZirAppender,
+  appender_begin_function,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_set_region_results,
+};
+
+import zir.theta.{theta_retention_covers_lookback};
+
+import intern.interner.{SymId};
+
+import num.int.{I64_MAX};
+
+import span.types.{Span};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Shared edge fact for `ZirType::Int`.
+///
+/// Mirrors `frames_lower::int_fact`.
+///
+/// ## Returns
+/// Typed `#int` [EdgeFact].
+int_fact() -> EdgeFact {
+  edge_fact_typed(#int)
+}
+
+/// Shared edge fact for `ZirType::Bool`.
+///
+/// Mirrors `frames_lower::bool_fact`.
+///
+/// ## Returns
+/// Typed `#bool` [EdgeFact].
+bool_fact() -> EdgeFact {
+  edge_fact_typed(#bool)
+}
+
+/// Shared edge fact for `Array(Int)` frame ring buffers and sentinel tables.
+///
+/// Mirrors `frames_lower::arr_int_fact`.
+///
+/// ## Returns
+/// Typed `#array(#int)` [EdgeFact].
+arr_int_fact() -> EdgeFact {
+  edge_fact_typed(#array(#int))
+}
+
+/// Shared edge fact for `Array(Array(Int))` multi-variable ring table.
+///
+/// Mirrors `frames_lower::rings_arr_fact`.
+///
+/// ## Returns
+/// Typed `#array(#array(#int))` [EdgeFact].
+rings_arr_fact() -> EdgeFact {
+  edge_fact_typed(#array(#array(#int)))
+}
+
+/// Shared accessor lowering context carrying bounds proof, `#outOfBounds` symbol, union result edge fact, and
+/// source span.
+///
+/// ## Fields
+/// - [bounds]: Static vs runtime guard proof for the access site.
+/// - [oob_atom]: Interned `#outOfBounds` symbol ID.
+/// - [res_fact]: `Union([Int, Atom(Some(oob_atom))])` edge fact for guarded reads.
+/// - [sp]: Source byte span attached to emitted RVSDG nodes.
+local struct AccessCtx { bounds: FrameBoundsProof, oob_atom: SymId, res_fact: EdgeFact, sp: Span }
+
+/// Parameter SSA value handles `(total, ring, sent)` bound at accessor entry.
+///
+/// ## Fields
+/// - [total]: Total committed frame count (`frames_len`).
+/// - [ring]: Retained chronological ring array `Array(Int)`.
+/// - [sent]: Preloaded negative boundary sentinel array `Array(Int)`.
+local struct AccessParams { total: ValueId, ring: ValueId, sent: ValueId }
+
+/// Clamps [n] to `i64::MAX`, matching Rust `i64::try_from(n).unwrap_or(i64::MAX)`.
+local clamp_i64_max(n: int) -> int {
+  if n > I64_MAX then I64_MAX else n
+}
+
+/// Emits one accessor function `(total, ring, sent) -> Int | #outOfBounds | Array(Int)` for [site] on
+/// variable [vspec].
+///
+/// Mirrors `crates/zed-zir/src/frames_lower_access.rs::emit_access_fn` identically.
+///
+/// ## Params
+/// - [a]: Owned RVSDG appender.
+/// - [vspec]: Target variable window specification.
+/// - [site]: Planned frame-window access site.
+/// - [oob_atom]: Interned `"outOfBounds"` atom symbol.
+/// - [name]: Interned accessor function symbol.
+///
+/// ## Returns
+/// Tuple `(updated_appender, FuncId)`.
+emit_access_fn(
+  a: ZirAppender,
+  vspec: FrameVarWindowSpec,
+  site: FrameAccessSite,
+  oob_atom: SymId,
+  name: SymId,
+) -> (ZirAppender, FuncId) {
+  af = arr_int_fact();
+  specs: [ParamSpec] = [param_spec_new(int_fact()), param_spec_new(af), param_spec_new(af)];
+  (a1, fid, fn_reg, p) = appender_begin_function(a, name, specs, true, site.span);
+  params = AccessParams(
+    total: p[0] else #outOfBounds -> 0,
+    ring: p[1] else #outOfBounds -> 0,
+    sent: p[2] else #outOfBounds -> 0,
+  );
+  ctx = AccessCtx(
+    bounds: site.bounds,
+    oob_atom:,
+    res_fact: edge_fact_typed(#union([#int, #atomSym(oob_atom)])),
+    sp: site.span,
+  );
+  (a2, out) = match site.kind {
+    #relativeLookback(dist) -> emit_relative_access(a1, fn_reg, vspec, dist, params, ctx),
+    #absoluteIndex(gen_index) -> emit_abs_access(a1, fn_reg, gen_index, params, ctx),
+    #sliceLastK(k) -> {
+      (ak, kv) = appender_emit_int(a1, fn_reg, k, ctx.sp);
+      emit_slice_last_k_zir(ak, fn_reg, params.ring, kv, af, ctx.sp)
+    },
+    #dynamicLookback(mw) -> emit_dynamic_lookback_access(a1, fn_reg, vspec, mw, params, ctx),
+  };
+  (appender_set_region_results(a2, fn_reg, [out]), fid)
+}
+
+/// Emits a relative negative lookback `frames[-dist]` with zero-`Gamma` fast path when proved.
+local emit_relative_access(
+  a: ZirAppender,
+  reg: RegionId,
+  vspec: FrameVarWindowSpec,
+  dist: int,
+  params: AccessParams,
+  ctx: AccessCtx,
+) -> (ZirAppender, ValueId) {
+  sp = ctx.sp;
+  (a1, dist_v) = appender_emit_int(a, reg, dist, sp);
+  (a2, rlen) = appender_emit_prim(a1, reg, #arrayLen, [params.ring], int_fact(), sp);
+  // Zero-Gamma elided path when statically proved with zero preloaded sentinels.
+  if ctx.bounds == #staticallyProved && vspec.sentinel_depth == 0 {
+    (a3, idx) = appender_emit_prim(a2, reg, #sub, [rlen, dist_v], int_fact(), sp);
+    appender_emit_prim(a3, reg, #arrayGet, [params.ring, idx], int_fact(), sp)
+  } else {
+    (a3, in_ring_len) = appender_emit_prim(a2, reg, #ge, [rlen, dist_v], bool_fact(), sp);
+    (a4, in_ring) = if theta_retention_covers_lookback(vspec.retention, dist) { (a3, in_ring_len) } else {
+      appender_emit_const(a3, reg, #bool(false), bool_fact(), sp)
+    };
+    af = arr_int_fact();
+    specs: [ParamSpec] = [param_spec_new(af), param_spec_new(af), param_spec_new(int_fact())];
+    // Hit branch: load `ring[ring.len - dist]`.
+    (a5, br_hit, ph) = appender_create_region(a4, #gammaBranch, specs);
+    ph0 = ph[0] else #outOfBounds -> 0;
+    (a6, d_h) = appender_emit_int(a5, br_hit, dist, sp);
+    (a7, len_h) = appender_emit_prim(a6, br_hit, #arrayLen, [ph0], int_fact(), sp);
+    (a8, idx_h) = appender_emit_prim(a7, br_hit, #sub, [len_h, d_h], int_fact(), sp);
+    (a9, hit_v) = appender_emit_prim(a8, br_hit, #arrayGet, [ph0, idx_h], int_fact(), sp);
+    a10 = appender_set_region_results(a9, br_hit, [hit_v]);
+    // Miss branch: check preloaded sentinel store or yield `#outOfBounds`.
+    (a11, br_miss, pm) = appender_create_region(a10, #gammaBranch, specs);
+    pm1 = pm[1] else #outOfBounds -> 0;
+    pm2 = pm[2] else #outOfBounds -> 0;
+    (a12, miss_v) = emit_sentinel_or_oob(a11, br_miss, dist, pm1, pm2, ctx);
+    a13 = appender_set_region_results(a12, br_miss, [miss_v]);
+    out_f = if ctx.bounds == #staticallyProved then int_fact() else ctx.res_fact;
+    (a14, g_outs) = appender_emit_gamma(
+      a13,
+      reg,
+      in_ring,
+      [params.ring, params.sent, params.total],
+      [br_miss, br_hit],
+      [out_f],
+      sp,
+    );
+    (a14, g_outs[0] else #outOfBounds -> 0)
+  }
+}
+
+/// Emits the constant distance [dist] and then the sentinel lookup or `#outOfBounds` guard.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [reg]: Target region.
+/// - [dist]: Constant lookback distance.
+/// - [sent_v]: Sentinel store value.
+/// - [total_v]: Committed frame count value.
+/// - [ctx]: Accessor context.
+///
+/// ## Returns
+/// Tuple `(updated_appender, result_value)`.
+local emit_sentinel_or_oob(
+  a: ZirAppender,
+  reg: RegionId,
+  dist: int,
+  sent_v: ValueId,
+  total_v: ValueId,
+  ctx: AccessCtx,
+) -> (ZirAppender, ValueId) {
+  (a1, d_v) = appender_emit_int(a, reg, dist, ctx.sp);
+  emit_sentinel_or_oob_val(a1, reg, d_v, sent_v, total_v, ctx)
+}
+
+/// Emits bounded dynamic lookback `dyn_k = 1 + (total % max_window)` with elision support.
+local emit_dynamic_lookback_access(
+  a: ZirAppender,
+  reg: RegionId,
+  vspec: FrameVarWindowSpec,
+  max_window: int,
+  params: AccessParams,
+  ctx: AccessCtx,
+) -> (ZirAppender, ValueId) {
+  sp = ctx.sp;
+  (a1, max_w_v) = appender_emit_int(a, reg, clamp_i64_max(max_window), sp);
+  (a2, one_v) = appender_emit_int(a1, reg, 1, sp);
+  (a3, rem) = appender_emit_prim(a2, reg, #mod, [params.total, max_w_v], int_fact(), sp);
+  (a4, dyn_k) = appender_emit_prim(a3, reg, #add, [rem, one_v], int_fact(), sp);
+  (a5, rlen) = appender_emit_prim(a4, reg, #arrayLen, [params.ring], int_fact(), sp);
+  // Direct unguarded read when proved in-ring with zero sentinel store needed.
+  if ctx.bounds == #staticallyProved && vspec.sentinel_depth == 0 {
+    (a6, idx) = appender_emit_prim(a5, reg, #sub, [rlen, dyn_k], int_fact(), sp);
+    appender_emit_prim(a6, reg, #arrayGet, [params.ring, idx], int_fact(), sp)
+  } else {
+    (a6, in_ring) = appender_emit_prim(a5, reg, #ge, [rlen, dyn_k], bool_fact(), sp);
+    af = arr_int_fact();
+    specs: [ParamSpec] = [
+      param_spec_new(af),
+      param_spec_new(af),
+      param_spec_new(int_fact()),
+      param_spec_new(int_fact()),
+    ];
+    // Hit branch: load `ring[ring.len - dyn_k]`.
+    (a7, br_hit, ph) = appender_create_region(a6, #gammaBranch, specs);
+    ph0 = ph[0] else #outOfBounds -> 0;
+    ph3 = ph[3] else #outOfBounds -> 0;
+    (a8, len_h) = appender_emit_prim(a7, br_hit, #arrayLen, [ph0], int_fact(), sp);
+    (a9, idx_h) = appender_emit_prim(a8, br_hit, #sub, [len_h, ph3], int_fact(), sp);
+    (a10, hit_v) = appender_emit_prim(a9, br_hit, #arrayGet, [ph0, idx_h], int_fact(), sp);
+    a11 = appender_set_region_results(a10, br_hit, [hit_v]);
+    // Miss branch: check preloaded sentinel store or yield `#outOfBounds`.
+    (a12, br_miss, pm) = appender_create_region(a11, #gammaBranch, specs);
+    pm1 = pm[1] else #outOfBounds -> 0;
+    pm2 = pm[2] else #outOfBounds -> 0;
+    pm3 = pm[3] else #outOfBounds -> 0;
+    (a13, miss_v) = emit_sentinel_or_oob_val(a12, br_miss, pm3, pm1, pm2, ctx);
+    a14 = appender_set_region_results(a13, br_miss, [miss_v]);
+    out_f = if ctx.bounds == #staticallyProved then int_fact() else ctx.res_fact;
+    (a15, g_outs) = appender_emit_gamma(
+      a14,
+      reg,
+      in_ring,
+      [params.ring, params.sent, params.total, dyn_k],
+      [br_miss, br_hit],
+      [out_f],
+      sp,
+    );
+    (a15, g_outs[0] else #outOfBounds -> 0)
+  }
+}
+
+/// Emits sentinel store lookup `sent[sent.len - (d_v - total_v)]` or guarded `#outOfBounds`.
+local emit_sentinel_or_oob_val(
+  a: ZirAppender,
+  reg: RegionId,
+  d_v: ValueId,
+  sent_v: ValueId,
+  total_v: ValueId,
+  ctx: AccessCtx,
+) -> (ZirAppender, ValueId) {
+  sp = ctx.sp;
+  (a1, neg_d) = appender_emit_prim(a, reg, #sub, [d_v, total_v], int_fact(), sp);
+  (a2, slen) = appender_emit_prim(a1, reg, #arrayLen, [sent_v], int_fact(), sp);
+  if ctx.bounds == #staticallyProved {
+    (a3, s_idx) = appender_emit_prim(a2, reg, #sub, [slen, neg_d], int_fact(), sp);
+    appender_emit_prim(a3, reg, #arrayGet, [sent_v, s_idx], int_fact(), sp)
+  } else {
+    (a3, zero) = appender_emit_int(a2, reg, 0, sp);
+    (a4, pos) = appender_emit_prim(a3, reg, #gt, [neg_d, zero], bool_fact(), sp);
+    (a5, fits) = appender_emit_prim(a4, reg, #le, [neg_d, slen], bool_fact(), sp);
+    (a6, ok) = appender_emit_prim(a5, reg, #and, [pos, fits], bool_fact(), sp);
+    specs: [ParamSpec] = [
+      param_spec_new(arr_int_fact()),
+      param_spec_new(int_fact()),
+      param_spec_new(int_fact()),
+    ];
+    // False branch: emit `#outOfBounds` atom.
+    (a7, br_oob, _po) = appender_create_region(a6, #gammaBranch, specs);
+    (a8, oob_v) = appender_emit_const(
+      a7,
+      br_oob,
+      #atom(ctx.oob_atom),
+      edge_fact_typed(#atomSym(ctx.oob_atom)),
+      sp,
+    );
+    a9 = appender_set_region_results(a8, br_oob, [oob_v]);
+    // True branch: read preloaded sentinel `sent[slen - neg_d]`.
+    (a10, br_sent, ps) = appender_create_region(a9, #gammaBranch, specs);
+    ps0 = ps[0] else #outOfBounds -> 0;
+    ps1 = ps[1] else #outOfBounds -> 0;
+    ps2 = ps[2] else #outOfBounds -> 0;
+    (a11, s_idx) = appender_emit_prim(a10, br_sent, #sub, [ps1, ps2], int_fact(), sp);
+    (a12, sv) = appender_emit_prim(a11, br_sent, #arrayGet, [ps0, s_idx], int_fact(), sp);
+    a13 = appender_set_region_results(a12, br_sent, [sv]);
+    (a14, g_outs) = appender_emit_gamma(
+      a13,
+      reg,
+      ok,
+      [sent_v, slen, neg_d],
+      [br_oob, br_sent],
+      [ctx.res_fact],
+      sp,
+    );
+    (a14, g_outs[0] else #outOfBounds -> 0)
+  }
+}
+
+/// Emits absolute committed generation read `frames[gen_index]` with optional guard elision.
+local emit_abs_access(
+  a: ZirAppender,
+  reg: RegionId,
+  gen_index: int,
+  params: AccessParams,
+  ctx: AccessCtx,
+) -> (ZirAppender, ValueId) {
+  sp = ctx.sp;
+  (a1, g_v) = appender_emit_int(a, reg, clamp_i64_max(gen_index), sp);
+  (a2, rlen) = appender_emit_prim(a1, reg, #arrayLen, [params.ring], int_fact(), sp);
+  (a3, win_start) = appender_emit_prim(a2, reg, #sub, [params.total, rlen], int_fact(), sp);
+  (a4, idx) = appender_emit_prim(a3, reg, #sub, [g_v, win_start], int_fact(), sp);
+  if ctx.bounds == #staticallyProved {
+    appender_emit_prim(a4, reg, #arrayGet, [params.ring, idx], int_fact(), sp)
+  } else {
+    (a5, in_lo) = appender_emit_prim(a4, reg, #ge, [g_v, win_start], bool_fact(), sp);
+    (a6, in_hi) = appender_emit_prim(a5, reg, #lt, [g_v, params.total], bool_fact(), sp);
+    (a7, in_win) = appender_emit_prim(a6, reg, #and, [in_lo, in_hi], bool_fact(), sp);
+    specs: [ParamSpec] = [param_spec_new(arr_int_fact()), param_spec_new(int_fact())];
+    (a8, br_oob, _po) = appender_create_region(a7, #gammaBranch, specs);
+    (a9, oob_v) = appender_emit_const(
+      a8,
+      br_oob,
+      #atom(ctx.oob_atom),
+      edge_fact_typed(#atomSym(ctx.oob_atom)),
+      sp,
+    );
+    a10 = appender_set_region_results(a9, br_oob, [oob_v]);
+    (a11, br_hit, ph) = appender_create_region(a10, #gammaBranch, specs);
+    ph0 = ph[0] else #outOfBounds -> 0;
+    ph1 = ph[1] else #outOfBounds -> 0;
+    (a12, hv) = appender_emit_prim(a11, br_hit, #arrayGet, [ph0, ph1], int_fact(), sp);
+    a13 = appender_set_region_results(a12, br_hit, [hv]);
+    (a14, g_outs) = appender_emit_gamma(
+      a13,
+      reg,
+      in_win,
+      [params.ring, idx],
+      [br_oob, br_hit],
+      [ctx.res_fact],
+      sp,
+    );
+    (a14, g_outs[0] else #outOfBounds -> 0)
+  }
+}
+
+/// Emits the bounded trailing-slice snapshot helper `(ring_buf, k) -> Array(Int)`.
+///
+/// Mirrors `crates/zed-zir/src/frames_lower_access.rs::emit_snapshot_fn`.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [name]: Interned snapshot function symbol.
+/// - [sp]: Source byte span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, FuncId)`.
+emit_snapshot_fn(a: ZirAppender, name: SymId, sp: Span) -> (ZirAppender, FuncId) {
+  af = arr_int_fact();
+  specs: [ParamSpec] = [param_spec_new(af), param_spec_new(int_fact())];
+  (a1, fid, fn_reg, p) = appender_begin_function(a, name, specs, true, sp);
+  p0 = p[0] else #outOfBounds -> 0;
+  p1 = p[1] else #outOfBounds -> 0;
+  (a2, out) = emit_slice_last_k_zir(a1, fn_reg, p0, p1, af, sp);
+  (appender_set_region_results(a2, fn_reg, [out]), fid)
+}
+
+/// Emits an RVSDG trailing slice returning the last `min(k_val, arr.len)` elements of [arr].
+///
+/// Mirrors `crates/zed-zir/src/frames_lower_access.rs::emit_slice_last_k_zir`.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [reg]: Enclosing region ID.
+/// - [arr]: Source `Array(Int)` value.
+/// - [k_val]: Requested trailing element count `k`.
+/// - [af]: Edge fact for `Array(Int)`.
+/// - [sp]: Source byte span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, result_value_id)`.
+emit_slice_last_k_zir(
+  a: ZirAppender,
+  reg: RegionId,
+  arr: ValueId,
+  k_val: ValueId,
+  af: EdgeFact,
+  sp: Span,
+) -> (ZirAppender, ValueId) {
+  (a1, zero) = appender_emit_int(a, reg, 0, sp);
+  (a2, k_pos) = appender_emit_prim(a1, reg, #gt, [k_val, zero], bool_fact(), sp);
+  specs: [ParamSpec] = [param_spec_new(af), param_spec_new(int_fact())];
+  // `k <= 0`: return empty array.
+  (a3, br_empty, _pe) = appender_create_region(a2, #gammaBranch, specs);
+  (a4, empty_v) = appender_emit_prim(a3, br_empty, #arrayMake, [], af, sp);
+  a5 = appender_set_region_results(a4, br_empty, [empty_v]);
+  // `k > 0`: keep `arr` unchanged when `len <= k`, else slice `[len - k .. len]`.
+  (a6, br_pos, pp) = appender_create_region(a5, #gammaBranch, specs);
+  pp0 = pp[0] else #outOfBounds -> 0;
+  pp1 = pp[1] else #outOfBounds -> 0;
+  (a7, len) = appender_emit_prim(a6, br_pos, #arrayLen, [pp0], int_fact(), sp);
+  (a8, over) = appender_emit_prim(a7, br_pos, #gt, [len, pp1], bool_fact(), sp);
+  ispecs: [ParamSpec] = [param_spec_new(af), param_spec_new(int_fact()), param_spec_new(int_fact())];
+  (a9, br_keep, pk) = appender_create_region(a8, #gammaBranch, ispecs);
+  a10 = appender_set_region_results(a9, br_keep, [pk[0] else #outOfBounds -> 0]);
+  (a11, br_trim, pt) = appender_create_region(a10, #gammaBranch, ispecs);
+  pt0 = pt[0] else #outOfBounds -> 0;
+  pt1 = pt[1] else #outOfBounds -> 0;
+  pt2 = pt[2] else #outOfBounds -> 0;
+  (a12, start) = appender_emit_prim(a11, br_trim, #sub, [pt1, pt2], int_fact(), sp);
+  (a13, sliced) = appender_emit_prim(a12, br_trim, #arraySlice, [pt0, start, pt1], af, sp);
+  a14 = appender_set_region_results(a13, br_trim, [sliced]);
+  (a15, pos_outs) = appender_emit_gamma(a14, br_pos, over, [pp0, len, pp1], [br_keep, br_trim], [af], sp);
+  a16 = appender_set_region_results(a15, br_pos, [pos_outs[0] else #outOfBounds -> 0]);
+  (a17, final_outs) = appender_emit_gamma(a16, reg, k_pos, [arr, k_val], [br_empty, br_pos], [af], sp);
+  (a17, final_outs[0] else #outOfBounds -> 0)
+}

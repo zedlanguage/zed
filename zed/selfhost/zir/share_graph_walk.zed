@@ -1,0 +1,410 @@
+//! Region-forest collection for share metadata (`collect_region_forest` and `collect_node_child_regions` of
+//! the Rust `share_graph.rs`); the walk is in `zir.share_walk`.
+//!
+//! Mirrors: crates/zed-zir/src/share_graph.rs
+//!
+//! Split from `zir.share_graph` to keep each unit under 500 lines. The Rust `Vec<Vec<ChildRegionEdge>>` child
+//! lists are stored in compressed sparse row form (`child_start` offsets into `children`).
+
+import zir.hash.util.{default_func_def, default_node};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, ForkMode, IdSpan, NodeKind, OptRegionId};
+
+import zir.share.{ShareRoots};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Optional node handle (Rust `Option<NodeId>`).
+type OptNodeId = #none | #some(NodeId);
+
+/// Optional function handle (Rust `Option<FuncId>`).
+type OptFuncId = #none | #some(FuncId);
+
+/// Optional lambda index into `lambdas` (Rust `Option<u32>`).
+type OptLambdaIdx = #none | #some(int);
+
+/// Optional `(parent region, owning parallel node)` pair (Rust `Option<(RegionId, NodeId)>`).
+type OptParOwner = #none | #some(RegionId, NodeId);
+
+/// Dense top-down record for one `Lambda` node in the module's region forest (Rust `LambdaInfo`).
+///
+/// ## Fields
+/// - [node]: Node defining this closure.
+/// - [val]: Closure output value (`node_outputs(node)[0]`), if present.
+/// - [parent]: Immediately enclosing lambda index (`#none` if top-level).
+/// - [depth]: 1-based lambda nesting depth (`parent.depth + 1`, or `1` if top-level).
+struct ShareLambdaInfo { node: NodeId, val: #none | #some(ValueId), parent: OptLambdaIdx, depth: int }
+
+/// One parent-to-child region edge with its structural owners.
+///
+/// ## Fields
+/// - [child]: Child region.
+/// - [lam_owner]: Owning `Lambda` node.
+/// - [else_owner]: Owning `ElseHandle` with handlers, for its body.
+/// - [par_bool_owner]: Owning parallel node of a parallel edge.
+/// - [is_par_edge]: Whether the edge enters a parallel scope.
+struct ChildRegionEdge {
+  child: RegionId,
+  lam_owner: OptNodeId,
+  else_owner: OptNodeId,
+  par_bool_owner: OptNodeId,
+  is_par_edge: bool,
+}
+
+/// Region forest collected from the module's structural nodes.
+///
+/// ## Fields
+/// - [child_start]: CSR offsets (`regions.len + 1` entries): the children of region `r` are
+///   `children[child_start[r] .. child_start[r + 1]]`, in node order.
+/// - [children]: Child edges grouped by parent region.
+/// - [has_parent]: Whether each region is the child of some node.
+/// - [is_par_boundary]: Whether each region starts a parallel scope.
+/// - [func_is_parallel_entry]: Whether each function is a parallel entry root.
+/// - [region_owner_func]: Function whose body is each region.
+struct RegionForest {
+  child_start: [int],
+  children: [ChildRegionEdge],
+  has_parent: [bool],
+  is_par_boundary: [bool],
+  func_is_parallel_entry: [bool],
+  region_owner_func: [OptFuncId],
+}
+
+/// Per-region results of the top-down forest walk.
+///
+/// ## Fields
+/// - [nearest_par_boundary]: Nearest enclosing parallel boundary region.
+/// - [parent_par_boundary]: Boundary enclosing a boundary region's parent.
+/// - [par_boundary_owner]: `(parent region, owning parallel node)` of a boundary region.
+/// - [region_lambda]: Innermost enclosing lambda index.
+/// - [lambda_depth]: Lambda nesting depth (`0` outside any lambda).
+/// - [lambdas]: Lambda records in discovery order.
+/// - [enclosing_else]: Innermost enclosing `ElseHandle` with handlers.
+/// - [region_parallel]: Whether each region is reachable from a parallel boundary.
+/// - [region_func]: Function owning each region.
+struct WalkResult {
+  nearest_par_boundary: [OptRegionId],
+  parent_par_boundary: [OptRegionId],
+  par_boundary_owner: [OptParOwner],
+  region_lambda: [OptLambdaIdx],
+  lambda_depth: [int],
+  lambdas: [ShareLambdaInfo],
+  enclosing_else: [OptNodeId],
+  region_parallel: [bool],
+  region_func: [OptFuncId],
+}
+
+/// Rust `ForkMode::is_parallel` (every mode except `#inline`).
+///
+/// ## Params
+/// - [fm]: Fork mode.
+///
+/// ## Returns
+/// `true` for `#always` and `#guarded`.
+local fork_mode_is_parallel(fm: ForkMode) -> bool = match fm {
+  #always -> true,
+  #guarded -> true,
+  #inline -> false,
+};
+
+/// Builds a child edge with no lambda or else owner.
+///
+/// ## Params
+/// - [child]: Child region.
+/// - [par_owner]: Owning parallel node.
+/// - [is_par]: Whether the edge enters a parallel scope.
+///
+/// ## Returns
+/// The [ChildRegionEdge].
+local plain_edge(child: RegionId, par_owner: OptNodeId, is_par: bool) -> ChildRegionEdge = ChildRegionEdge(
+  child:,
+  lam_owner: #none,
+  else_owner: #none,
+  par_bool_owner: par_owner,
+  is_par_edge: is_par,
+);
+
+/// Builds one edge per region in `region_pool[span]` with the given owner and parallel flag.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [span]: Branch span into `region_pool` (an invalid span yields no edges).
+/// - [owner]: Owning parallel node recorded on each edge.
+/// - [is_par]: Whether the edges enter a parallel scope.
+///
+/// ## Returns
+/// The branch edges.
+local branch_edges(m: ZirModule, span: IdSpan, owner: OptNodeId, is_par: bool) -> [ChildRegionEdge] {
+  empty_r: [RegionId] = [];
+  brs = match zir_region_pool_slice(m, span) { #some(xs) -> xs, #none -> empty_r };
+  loop i {
+    initial out: [ChildRegionEdge] = [];
+    while i < brs.len;
+    out' = out.push(plain_edge(get_int(brs, i, 0), owner, is_par));
+    out
+  }
+}
+
+/// Builds the body, handler, and default-arm edges of an `ElseHandle` node.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: `ElseHandle` node.
+/// - [body]: Body region.
+/// - [arm_span]: Handler arm span.
+/// - [default_arm]: Optional default handler region.
+/// - [par_node]: Whether [nid] is a parallel root node.
+///
+/// ## Returns
+/// The child edges in Rust order (body, arms, default).
+local else_edges(
+  m: ZirModule,
+  nid: NodeId,
+  body: RegionId,
+  arm_span: IdSpan,
+  default_arm: OptRegionId,
+  par_node: bool,
+) -> [ChildRegionEdge] {
+  empty_a: [ElseArm] = [];
+  arms = match zir_else_arms(m, arm_span) { #some(xs) -> xs, #none -> empty_a };
+  // The body records its else owner only when the node has at least one handler.
+  has_default = match default_arm { #some(_) -> true, #none -> false };
+  body_owner: OptNodeId = if arms.len > 0 || has_default then #some(nid) else #none;
+  body_edge = ChildRegionEdge(
+    child: body,
+    lam_owner: #none,
+    else_owner: body_owner,
+    par_bool_owner: #none,
+    is_par_edge: par_node,
+  );
+  with_arms = loop i {
+    initial .out = [body_edge];
+    while i < arms.len;
+    out' = match arms[i] { #outOfBounds -> out, arm -> out.push(plain_edge(arm.handler, #none, par_node)) };
+  }.out;
+  match default_arm { #some(d) -> with_arms.push(plain_edge(d, #none, par_node)), #none -> with_arms }
+}
+
+/// Lists the child region edges of node [nid] with kind [kind]. The caller drops out-of-range children and
+/// marks `has_parent` and parallel-edge boundaries (the Rust `add` closure).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Node handle.
+/// - [kind]: Kind of [nid].
+/// - [par_node]: Whether [nid] is listed in `parallel_nodes`.
+///
+/// ## Returns
+/// The child edges in Rust order.
+local collect_node_child_regions(
+  m: ZirModule,
+  nid: NodeId,
+  kind: NodeKind,
+  par_node: bool,
+) -> [ChildRegionEdge] {
+  // A parallel edge of a `ParBool`/`ParFork`/`DagSchedule` records the node as its owner.
+  self_owner: OptNodeId = #some(nid);
+  no_owner: OptNodeId = #none;
+  match kind {
+    #lambda(body, _, _) -> [
+      ChildRegionEdge(
+        child: body,
+        lam_owner: #some(nid),
+        else_owner: #none,
+        par_bool_owner: #none,
+        is_par_edge: false,
+      ),
+    ],
+    #gamma(branches) -> branch_edges(m, branches, #none, par_node),
+    #parBool(_, full_scan, branches) -> {
+      par_edge = !full_scan || par_node;
+      branch_edges(m, branches, if par_edge then self_owner else no_owner, par_edge)
+    },
+    #parFork(_, fork_mode, _, branches) -> {
+      par_edge = fork_mode_is_parallel(fork_mode) || par_node;
+      branch_edges(m, branches, if par_edge then self_owner else no_owner, par_edge)
+    },
+    #dagSchedule(fork_mode, chunks, _) -> {
+      par_edge = fork_mode_is_parallel(fork_mode) || par_node;
+      branch_edges(m, chunks, if par_edge then self_owner else no_owner, par_edge)
+    },
+    #theta(body) -> [plain_edge(body, #none, par_node)],
+    #elseHandle(body, arms, default_arm) -> else_edges(m, nid, body, arms, default_arm, par_node),
+    #constVal(_) -> [],
+    #prim(_) -> [],
+    #apply(_) -> [],
+    #portCall(_, _) -> [],
+    #loadParam(_) -> [],
+    #returnNode -> [],
+  }
+}
+
+/// Collects every in-range child edge in node order with its parent region, marking `has_parent` and
+/// parallel-edge boundaries (the Rust `add` closure over all nodes).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [par_node]: Per-node flag: listed in `parallel_nodes`.
+/// - [marked]: Initial `is_par_boundary` flags (parallel root regions).
+///
+/// ## Returns
+/// `(parents, edges, has_parent, is_par_boundary)` with `parents[i]` the parent region of `edges[i]`.
+local collect_child_edges(m: ZirModule, par_node: [bool], marked: [bool]) -> (
+  [RegionId],
+  [ChildRegionEdge],
+  [bool],
+  [bool],
+) = loop nid {
+  initial parents: [RegionId] = [];
+  initial edges: [ChildRegionEdge] = [];
+  initial has_parent = fill_bools(m.regions.len, false);
+  initial is_pb = marked;
+  while nid < m.nodes.len;
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  p = nd.region;
+  kids = if p >= 0 && p < m.regions.len {
+    collect_node_child_regions(m, nid, nd.kind, get_bool(par_node, nid, false))
+  } else {
+    empty_e: [ChildRegionEdge] = [];
+    empty_e
+  };
+  (ps, es, hp, pb) = loop k {
+    initial ps = parents;
+    initial es = edges;
+    initial hp = has_parent;
+    initial pb = is_pb;
+    while k < kids.len;
+    e = kids[k] else #outOfBounds -> plain_edge(-1, #none, false);
+    // Edges to out-of-range child regions are dropped, as in Rust.
+    if e.child >= 0 && e.child < hp.len {
+      ps' = ps.push(p);
+      es' = es.push(e);
+      hp' = set_bool(hp, e.child, true);
+      pb' = if e.is_par_edge then set_bool(pb, e.child, true) else pb;
+    };
+    (ps, es, hp, pb)
+  };
+  parents' = ps;
+  edges' = es;
+  has_parent' = hp;
+  is_pb' = pb;
+  (parents, edges, has_parent, is_pb)
+};
+
+/// Groups [edges] by parent region into CSR form with a stable counting sort (`O(R + E)`).
+///
+/// ## Params
+/// - [r_count]: Region count.
+/// - [parents]: Parent region of each edge.
+/// - [edges]: Child edges in node order.
+///
+/// ## Returns
+/// `(child_start, children)`.
+local group_by_parent(r_count: int, parents: [RegionId], edges: [ChildRegionEdge]) -> (
+  [int],
+  [ChildRegionEdge],
+) {
+  counts = loop i {
+    initial c = fill_ints(r_count + 1, 0);
+    while i < parents.len;
+    p = get_int(parents, i, 0);
+    c' = set_int(c, p + 1, get_int(c, p + 1, 0) + 1);
+    c
+  };
+  start = loop r {
+    initial acc = counts;
+    while r < r_count;
+    acc' = set_int(acc, r + 1, get_int(acc, r + 1, 0) + get_int(acc, r, 0));
+    acc
+  };
+  // `next[r]` is the next free CSR slot of region `r`; `perm[slot]` is the edge index stored there.
+  (_next, perm) = loop i {
+    initial next = start.slice(0, r_count);
+    initial perm = fill_ints(edges.len, 0);
+    while i < parents.len;
+    p = get_int(parents, i, 0);
+    slot = get_int(next, p, 0);
+    next' = set_int(next, p, slot + 1);
+    perm' = set_int(perm, slot, i);
+    (next, perm)
+  };
+  grouped = loop k {
+    initial out: [ChildRegionEdge] = [];
+    while k < perm.len;
+    out' = out.push(edges[get_int(perm, k, 0)] else #outOfBounds -> plain_edge(-1, #none, false));
+    out
+  };
+  (start, grouped)
+}
+
+/// Collects child edges, parallel boundaries, and function ownership for every region.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [roots]: Parallel roots.
+///
+/// ## Returns
+/// The [RegionForest].
+collect_region_forest(m: ZirModule, roots: ShareRoots) -> RegionForest {
+  r_count = m.regions.len;
+  f_count = m.funcs.len;
+  region_ids = roots.parallel_regions.keys();
+  marked = loop i {
+    initial b = fill_bools(r_count, false);
+    while i < region_ids.len;
+    b' = set_bool(b, get_int(region_ids, i, -1), true);
+    b
+  };
+  node_ids = roots.parallel_nodes.keys();
+  par_node = loop i {
+    initial b = fill_bools(m.nodes.len, false);
+    while i < node_ids.len;
+    b' = set_bool(b, get_int(node_ids, i, -1), true);
+    b
+  };
+  func_ids = roots.parallel_funcs.keys();
+  par_func = loop i {
+    initial b = fill_bools(f_count, false);
+    while i < func_ids.len;
+    b' = set_bool(b, get_int(func_ids, i, -1), true);
+    b
+  };
+  (parents, edges, has_parent, pb0) = collect_child_edges(m, par_node, marked);
+  (child_start, children) = group_by_parent(r_count, parents, edges);
+  (entry_flags, owner_func, pb) = loop fid {
+    initial entry_flags = fill_bools(f_count, false);
+    initial owner_func: [OptFuncId] = loop r {
+      initial acc: [OptFuncId] = [];
+      while r < r_count;
+      acc' = acc.push(#none);
+      acc
+    };
+    initial pb = pb0;
+    while fid < f_count;
+    fd = m.funcs[fid] else #outOfBounds -> default_func_def();
+    in_r = fd.body >= 0 && fd.body < r_count;
+    if in_r {
+      owner_func' = owner_func.set(fd.body, #some(fid)) else #outOfBounds -> owner_func;
+    };
+    // A listed parallel function, or any exported one when exports may run in parallel, is an entry.
+    if get_bool(par_func, fid, false) || roots.exported_may_run_parallel && fd.exported {
+      entry_flags' = set_bool(entry_flags, fid, true);
+      pb' = if in_r then set_bool(pb, fd.body, true) else pb;
+    };
+    (entry_flags, owner_func, pb)
+  };
+  RegionForest(
+    child_start:,
+    children:,
+    has_parent:,
+    is_par_boundary: pb,
+    func_is_parallel_entry: entry_flags,
+    region_owner_func: owner_func,
+  )
+}

@@ -1,0 +1,492 @@
+//! `ElseHandle` residual-shell dismantle: composes `#dismantleTake` with outcome restitution for inline
+//! patterns such as `state with { xs = state.xs.set(i, v) else #outOfBounds -> state.xs }`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_dismantle_else.rs
+
+import zir.ir.{zir_else_arms};
+
+import zir.ir_ops.{ElseArm, OptRegionId};
+
+import zir.rc_dismantle_layout.{AggregateOwnershipLayout, slot_mask_clear};
+
+import zir.rc_dismantle_layout_rw.{RecordWithRefillIndex, rw_index_build, rw_index_trace_refill_mask};
+
+import zir.rc_dismantle_else_scan.{
+  ElseBodyTake,
+  check_handler_agg_access,
+  find_else_body_dismantle_call,
+  first_output,
+};
+
+import zir.rc_dismantle_types.{
+  AggScan,
+  DismantleCtx,
+  ElseNodeRef,
+  OptDropLoc,
+  OptRwIndex,
+  dismantle_prepend_entry_ops,
+  dismantle_push_pre_op,
+  dismantle_push_refill,
+  replace_drop_with_residual,
+};
+
+import zir.rc_model.{RcOp};
+
+import zir.rc_outcomes.{module_outcomes_node_possible_atoms};
+
+import zir.rc_outcomes_types.{RestitutedCallSite, ShellRefill, UnhandledDropPair};
+
+import intern.interner.{SymId, sym_id};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// One handler region that receives the restituted field (Rust tuple `(SymId, RegionId, Option<NodeId>)`).
+///
+/// ## Fields
+/// - [tag]: Failure atom the handler receives.
+/// - [region]: Handler region.
+/// - [get]: Single live read of the field in [region], when present.
+struct HandlerAction { tag: SymId, region: RegionId, get: #none | #some(NodeId) }
+
+/// How the parent shell of the aggregate ends after the `ElseHandle`.
+///
+/// ## Variants
+/// - [#incompatible]: The ending rules out the shell refill.
+/// - [#ending]: `#none` for a `#recordWith` chain refilling the taken slots, `#some(loc)` for a drop.
+local type ShellEnding = #incompatible | #ending(OptDropLoc);
+
+/// Returns the `RecordWith` refill index of region [rid], building it on first use.
+///
+/// ## Params
+/// - [ctx]: Dismantle context.
+/// - [rid]: Region being planned.
+/// - [node_order]: Topological node order of [rid].
+/// - [rw]: Index built earlier for [rid], if any.
+///
+/// ## Returns
+/// The index.
+ensure_rw_index(
+  ctx: DismantleCtx,
+  rid: RegionId,
+  node_order: [NodeId],
+  rw: OptRwIndex,
+) -> RecordWithRefillIndex {
+  match rw { #some(idx) -> idx, #none -> rw_index_build(ctx.module, ctx.liveness, rid, node_order) }
+}
+
+/// Dismantles [agg] inside the `ElseBody` of [eh_ref] and refills it on the untouched failure arms, before a
+/// parent `#recordWith` refill or `#dropResidual`.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle_else.rs::try_apply_else_shell_dismantle`.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [rid]: Region holding the `ElseHandle`.
+/// - [agg]: Dying owned aggregate.
+/// - [layout]: Ownership layout of [agg].
+/// - [scan]: Use scan of [agg] in [rid].
+/// - [eh_ref]: The `ElseHandle` touching [agg].
+/// - [node_order]: Topological node order of [rid].
+/// - [rw]: Lazily built `RecordWith` refill index of [rid].
+///
+/// ## Returns
+/// `(ctx, rw)` updated; [ctx] is unchanged when any precondition fails.
+try_apply_else_shell_dismantle(
+  ctx: DismantleCtx,
+  rid: RegionId,
+  agg: ValueId,
+  layout: AggregateOwnershipLayout,
+  scan: AggScan,
+  eh_ref: ElseNodeRef,
+  node_order: [NodeId],
+  rw: OptRwIndex,
+) -> (DismantleCtx, OptRwIndex) = match find_else_body_dismantle_call(ctx, eh_ref.body, agg, layout) {
+  #none -> (ctx, rw),
+  #some(bt) -> {
+    last_read = scan.last_slot_read.get(bt.info.field_index) else #notFound -> -1;
+    if last_read >= eh_ref.pos { (ctx, rw) } else {
+      (ending, rw1) = verify_parent_shell_ending(
+        ctx,
+        rid,
+        layout,
+        scan,
+        eh_ref.pos,
+        bt.info.mask,
+        node_order,
+        rw,
+      );
+      match ending {
+        #incompatible -> (ctx, rw1),
+        #ending(drop_ending) -> {
+          empty_arms: [ElseArm] = [];
+          arm_list = match zir_else_arms(ctx.module, eh_ref.arms) { #some(a) -> a, #none -> empty_arms };
+          match collect_verified_handler_actions(ctx, agg, layout, bt, arm_list, eh_ref.default_arm) {
+            #none -> (ctx, rw1),
+            #some(handlers) -> {
+              dflt = eh_ref.default_arm;
+              (commit_else_shell_dismantle(ctx, agg, layout, bt, arm_list, dflt, handlers, drop_ending), rw1)
+            },
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Checks that the parent shell ending covers the taken slots.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle_else.rs::verify_parent_shell_ending`.
+///
+/// ## Params
+/// - [ctx]: Dismantle context.
+/// - [rid]: Region holding the `ElseHandle`.
+/// - [layout]: Ownership layout of the aggregate.
+/// - [scan]: Use scan of the aggregate.
+/// - [eh_pos]: Position of the `ElseHandle` in [rid].
+/// - [slot_mask]: Slots taken in the `ElseBody`.
+/// - [node_order]: Topological node order of [rid].
+/// - [rw]: Lazily built `RecordWith` refill index.
+///
+/// ## Returns
+/// `(ending, rw)`: `#ending(#none)` for a `#recordWith` chain after [eh_pos] that refills [slot_mask],
+/// `#ending(#some(loc))` for a drop with no `#recordWith`, else `#incompatible`.
+local verify_parent_shell_ending(
+  ctx: DismantleCtx,
+  rid: RegionId,
+  layout: AggregateOwnershipLayout,
+  scan: AggScan,
+  eh_pos: int,
+  slot_mask: int,
+  node_order: [NodeId],
+  rw: OptRwIndex,
+) -> (ShellEnding, OptRwIndex) = match scan.with_node {
+  #some(w) -> match scan.drop_site {
+    #some(_) -> (#incompatible, rw),
+    #none -> if w.pos <= eh_pos { (#incompatible, rw) } else {
+      idx = ensure_rw_index(ctx, rid, node_order, rw);
+      (idx2, refill) = rw_index_trace_refill_mask(idx, ctx.module, layout, w.nid, w.sym);
+      ending: ShellEnding = match refill {
+        #some(rf) -> if bitAnd(rf, slot_mask) == slot_mask then #ending(#none) else #incompatible,
+        #none -> #incompatible,
+      };
+      (ending, #some(idx2))
+    },
+  },
+  #none -> match scan.drop_site { #some(loc) -> (#ending(#some(loc)), rw), #none -> (#incompatible, rw) },
+};
+
+/// Builds a membership map keyed by `SymId.raw` for [syms].
+///
+/// ## Params
+/// - [syms]: Symbols to index.
+///
+/// ## Returns
+/// Map with one `true` entry per distinct symbol.
+local sym_set(syms: [SymId]) -> int ->? bool = loop i {
+  initial .acc: int ->? bool = Map();
+  while i < syms.len;
+  acc' = acc.set((syms[i] else #outOfBounds -> sym_id(0)).raw, true);
+}.acc;
+
+/// Returns `true` when every symbol of [syms] is in [set].
+///
+/// ## Params
+/// - [syms]: Symbols to test.
+/// - [set]: Membership map from [sym_set].
+///
+/// ## Returns
+/// `true` for an empty [syms].
+local all_in_set(syms: [SymId], set: int ->? bool) -> bool = loop i {
+  initial .ok = true;
+  while i < syms.len && ok;
+  ok' = set.contains((syms[i] else #outOfBounds -> sym_id(0)).raw);
+}.ok;
+
+/// Builds the membership map keyed by `SymId.raw` of the atoms of [arms].
+///
+/// ## Params
+/// - [arms]: `ElseHandle` arms.
+///
+/// ## Returns
+/// Map with one `true` entry per distinct arm atom.
+local arm_atom_set(arms: [ElseArm]) -> int ->? bool = loop i {
+  initial .acc: int ->? bool = Map();
+  while i < arms.len;
+  acc' = acc.set((arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1)).atom.raw, true);
+}.acc;
+
+/// Checks every handler of the `ElseHandle` and lists those that receive the restituted field.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle_else.rs::collect_verified_handler_actions`.
+///
+/// ## Params
+/// - [ctx]: Dismantle context.
+/// - [agg]: Dying aggregate.
+/// - [layout]: Ownership layout of [agg].
+/// - [bt]: Field take inside the `ElseBody`.
+/// - [arm_list]: Explicit arms of the `ElseHandle`.
+/// - [default_arm]: Default handler region, if any.
+///
+/// ## Returns
+/// `#some(actions)`, or `#none` when a handler reads [agg] unsafely or the arms do not cover the tags.
+collect_verified_handler_actions(
+  ctx: DismantleCtx,
+  agg: ValueId,
+  layout: AggregateOwnershipLayout,
+  bt: ElseBodyTake,
+  arm_list: [ElseArm],
+  default_arm: OptRegionId,
+) -> #none | #some([HandlerAction]) {
+  tag_set = sym_set(bt.tags);
+  def_arm = ElseArm(atom: sym_id(-1), handler: -1);
+  res = loop i {
+    initial .acts: [HandlerAction] = [];
+    initial .fail = false;
+    while i < arm_list.len && !fail;
+    a = arm_list[i] else #outOfBounds -> def_arm;
+    in_tags = tag_set.contains(a.atom.raw);
+    match check_handler_agg_access(ctx, a.handler, agg, layout, bt.info) {
+      #unsafe -> {
+        fail' = true;
+      },
+      #access(h_get) -> {
+        has_get = match h_get { #some(_) -> true, #none -> false };
+        if has_get && !in_tags {
+          fail' = true;
+        } else if in_tags {
+          acts' = acts.push(HandlerAction(tag: a.atom, region: a.handler, get: h_get));
+        };
+      },
+    };
+  };
+  if res.fail { #none } else {
+    match default_arm {
+      #none -> #some(res.acts),
+      #some(def_rid) -> default_arm_actions(ctx, agg, layout, bt, arm_list, tag_set, def_rid, res.acts),
+    }
+  }
+}
+
+/// Checks the default handler [def_rid] and appends its action when every uncaught atom leaves the field
+/// untouched (the `default_arm` half of Rust `collect_verified_handler_actions`).
+///
+/// ## Params
+/// - [ctx]: Dismantle context.
+/// - [agg]: Dying aggregate.
+/// - [layout]: Ownership layout of [agg].
+/// - [bt]: Field take inside the `ElseBody`.
+/// - [arm_list]: Explicit arms of the `ElseHandle`.
+/// - [tag_set]: Membership map of `bt.tags`.
+/// - [def_rid]: Default handler region.
+/// - [acts]: Actions of the explicit arms.
+///
+/// ## Returns
+/// `#some(actions)` or `#none`.
+local default_arm_actions(
+  ctx: DismantleCtx,
+  agg: ValueId,
+  layout: AggregateOwnershipLayout,
+  bt: ElseBodyTake,
+  arm_list: [ElseArm],
+  tag_set: int ->? bool,
+  def_rid: RegionId,
+  acts: [HandlerAction],
+) -> #none | #some([HandlerAction]) = match check_handler_agg_access(ctx, def_rid, agg, layout, bt.info) {
+  #unsafe -> #none,
+  #access(d_get) -> {
+    (all_atoms, unknown) = module_outcomes_node_possible_atoms(ctx.outcomes, ctx.module, bt.call_nid);
+    arm_set = arm_atom_set(arm_list);
+    uncaught = loop i {
+      initial .u: [SymId] = [];
+      while i < all_atoms.len;
+      a = all_atoms[i] else #outOfBounds -> sym_id(-1);
+      if !arm_set.contains(a.raw) {
+        u' = u.push(a);
+      };
+    }.u;
+    all_untouched = !unknown && uncaught.len > 0 && all_in_set(uncaught, tag_set);
+    all_tags_explicit = all_in_set(bt.tags, arm_set);
+    has_get = match d_get { #some(_) -> true, #none -> false };
+    if has_get && !all_untouched || !all_untouched && !all_tags_explicit { #none } else if all_untouched {
+      first = uncaught[0] else #outOfBounds -> sym_id(-1);
+      #some(acts.push(HandlerAction(tag: first, region: def_rid, get: d_get)))
+    } else { #some(acts) }
+  },
+};
+
+/// Commits the `ElseHandle` shell dismantle: the body take, the restituted call, the handler refills and the
+/// residual drop.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle_else.rs::commit_else_shell_dismantle`.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [agg]: Dying aggregate.
+/// - [layout]: Ownership layout of [agg].
+/// - [bt]: Field take inside the `ElseBody`.
+/// - [arm_list]: Explicit arms of the `ElseHandle`.
+/// - [default_arm]: Default handler region, if any.
+/// - [handlers]: Verified handler actions.
+/// - [drop_ending]: Drop of [agg] to turn into `#dropResidual`, or `#none` for a `#recordWith` refill.
+///
+/// ## Returns
+/// Updated [DismantleCtx].
+commit_else_shell_dismantle(
+  ctx: DismantleCtx,
+  agg: ValueId,
+  layout: AggregateOwnershipLayout,
+  bt: ElseBodyTake,
+  arm_list: [ElseArm],
+  default_arm: OptRegionId,
+  handlers: [HandlerAction],
+  drop_ending: OptDropLoc,
+) -> DismantleCtx {
+  arm_set = arm_atom_set(arm_list);
+  no_drops: [UnhandledDropPair] = [];
+  unhandled_drops = match default_arm {
+    #some(_) -> no_drops,
+    #none -> loop i {
+      initial .ds = no_drops;
+      while i < bt.tags.len;
+      t = bt.tags[i] else #outOfBounds -> sym_id(-1);
+      if !arm_set.contains(t.raw) {
+        ds' = ds.push(UnhandledDropPair(value: bt.dst, tag: t));
+      };
+    }.ds,
+  };
+  take: RcOp = #dismantleTake(agg, bt.info.field_index, bt.info.mask, bt.dst);
+  c1 = merge_else_restituted_call(dismantle_push_pre_op(ctx, bt.get_nid, take), bt, unhandled_drops);
+  def_h = HandlerAction(tag: sym_id(-1), region: -1, get: #none);
+  c2 = loop i {
+    initial .c = c1;
+    while i < handlers.len;
+    h = handlers[i] else #outOfBounds -> def_h;
+    c' = commit_single_handler_refill(c, agg, bt, h.tag, h.region, h.get);
+  }.c;
+  match drop_ending {
+    #none -> c2,
+    #some(loc) -> replace_drop_with_residual(c2, loc, agg, slot_mask_clear(layout.full_mask, bt.info.mask)),
+  }
+}
+
+/// Returns `true` iff [xs] contains a symbol with the same raw index as [t].
+local contains_sym(xs: [SymId], t: SymId) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    x = xs[i] else #outOfBounds -> sym_id(-1);
+    if x.raw == t.raw {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Returns `true` iff [xs] already contains `(pair.value, pair.tag)`.
+local contains_unhandled(xs: [UnhandledDropPair], pair: UnhandledDropPair) -> bool {
+  def_u = UnhandledDropPair(value: -1, tag: sym_id(-1));
+  loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    u = xs[i] else #outOfBounds -> def_u;
+    if u.value == pair.value && u.tag.raw == pair.tag.raw {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Merges the slot, tags and unhandled drops of [bt] into `ctx.restituted_calls[bt.call_nid]`.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle_else.rs::merge_else_restituted_call`.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [bt]: Field take whose call slot is restituted.
+/// - [unhandled_drops]: Unhandled fallthrough drops when the `ElseHandle` has no default arm.
+///
+/// ## Returns
+/// Updated [DismantleCtx].
+merge_else_restituted_call(
+  ctx: DismantleCtx,
+  bt: ElseBodyTake,
+  unhandled_drops: [UnhandledDropPair],
+) -> DismantleCtx {
+  call_nid = bt.call_nid;
+  call_slot = bt.call_slot;
+  tags = bt.tags;
+  has = ctx.restituted_calls.contains(call_nid);
+  empty_tags: [SymId] = [];
+  empty_drops: [UnhandledDropPair] = [];
+  def_s = RestitutedCallSite(slot_mask: 0, tags: empty_tags, unhandled_drops: empty_drops);
+  cur = ctx.restituted_calls.get(call_nid) else #notFound -> def_s;
+  // Clear the entry and read every field of `cur` before the pushes so each list has one holder.
+  cleared = ctx.restituted_calls.set(call_nid, def_s);
+  cur_mask = cur.slot_mask;
+  cur_tags = cur.tags;
+  cur_drops = cur.unhandled_drops;
+  slot_safe = if call_slot < 0 then 0 else call_slot;
+  next_mask = bitOr(cur_mask, shl(1, slot_safe));
+  next_tags = loop i {
+    initial .ts: [SymId] = cur_tags;
+    while i < tags.len;
+    t = tags[i] else #outOfBounds -> sym_id(-1);
+    if !contains_sym(ts, t) {
+      ts' = ts.push(t);
+    };
+  }.ts;
+  def_u = UnhandledDropPair(value: -1, tag: sym_id(-1));
+  next_drops = loop i {
+    initial .ds: [UnhandledDropPair] = cur_drops;
+    while i < unhandled_drops.len;
+    dp = unhandled_drops[i] else #outOfBounds -> def_u;
+    if !contains_unhandled(ds, dp) {
+      ds' = ds.push(dp);
+    };
+  }.ds;
+  next_site = RestitutedCallSite(slot_mask: next_mask, tags: next_tags, unhandled_drops: next_drops);
+  keys1 = if has then ctx.restituted_call_keys else ctx.restituted_call_keys.push(call_nid);
+  ctx with { restituted_calls = cleared.set(call_nid, next_site), restituted_call_keys = keys1 }
+}
+
+/// Prepends `#restitute` (and `#drop` when the handler does not read the field) to handler [h_rid], and
+/// records the shell refill and the handler take when it does.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle_else.rs::commit_single_handler_refill`.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [agg]: Dying aggregate.
+/// - [bt]: Field take inside the `ElseBody`.
+/// - [tag]: Failure atom the handler receives.
+/// - [h_rid]: Handler region.
+/// - [h_get]: Single live read of the field in [h_rid], when present.
+///
+/// ## Returns
+/// Updated [DismantleCtx].
+commit_single_handler_refill(
+  ctx: DismantleCtx,
+  agg: ValueId,
+  bt: ElseBodyTake,
+  tag: SymId,
+  h_rid: RegionId,
+  h_get: #none | #some(NodeId),
+) -> DismantleCtx {
+  rest: RcOp = #restitute(bt.dst, bt.call_nid, tag);
+  only_rest: [RcOp] = [rest];
+  prefix = match h_get { #none -> only_rest.push(#drop(bt.dst)), #some(_) -> only_rest };
+  c1 = dismantle_prepend_entry_ops(ctx, h_rid, prefix);
+  match h_get {
+    #none -> c1,
+    #some(get_nid) -> {
+      h_dst = match first_output(c1.module, get_nid) { #some(v) -> v, #none -> bt.dst };
+      refill = ShellRefill(
+        agg:,
+        value: bt.dst,
+        field_name: bt.info.field_name,
+        field_index: bt.info.field_index,
+        slot_mask: bt.info.mask,
+      );
+      c2 = dismantle_push_refill(c1, h_rid, refill);
+      dismantle_push_pre_op(c2, get_nid, #dismantleTake(agg, bt.info.field_index, bt.info.mask, h_dst))
+    },
+  }
+}

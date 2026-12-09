@@ -1,0 +1,477 @@
+//! Data model and error definitions for Perceus RC and in-place reuse plans.
+//!
+//! Mirrors: crates/zed-zir/src/rc_model.rs
+//!
+//! Mirrors `crates/zed-zir/src/rc_model.rs` 1-to-1 in pure `SyntaxMode::DotAssign`, preserving all 6 [RcOp]
+//! variants, [RcOpStats], all 14 [RcPlanError] variants, [NodeRcOps], [RegionRcPlan], [ModuleRcPlan], and all
+//! lookup/statistics methods.
+
+import zir.error.{ZirError};
+
+import zir.facts.{AliasClass};
+
+import zir.rc_outcomes_types.{
+  CalleeRestituteMap,
+  ModuleOutcomes,
+  RestitutedCallSite,
+  ShellRefill,
+  callee_restitute_empty,
+  module_outcomes_empty,
+};
+
+import zir.rc_plan.{OwnershipMode};
+
+import intern.interner.{SymId};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Explicit reference-count, Perceus reuse, restitution (§2.4.1), or residual-shell dismantle (§2.4.2)
+/// operation emitted by the planner.
+///
+/// ## Variants
+/// - [#dup]: Increments the reference count of a live heap or mixed value.
+/// - [#drop]: Decrements the reference count of an owned heap or mixed value.
+/// - [#tryReuse]: Offers dying allocation `(from, target_node)` for in-place reuse.
+/// - [#restitute]: Restores ownership `(value, source_node, tag)` along untouched failure arm.
+/// - [#dismantleTake]: Moves field `(agg, field_index, slot_mask, dst)` out of dying aggregate.
+/// - [#dropResidual]: Drops un-taken slots `(agg, remaining_mask)` and releases shell.
+type RcOp = #dup(ValueId)
+  | #drop(ValueId)
+  | #tryReuse(ValueId, NodeId)
+  | #restitute(ValueId, NodeId, SymId)
+  | #dismantleTake(ValueId, int, int, ValueId)
+  | #dropResidual(ValueId, int);
+
+/// Summary breakdown of every [RcOp] variant emitted across a [ModuleRcPlan].
+///
+/// ## Fields
+/// - [dups]: Total `#dup` operations.
+/// - [drops]: Total `#drop` operations.
+/// - [reuses]: Total `#tryReuse` operations.
+/// - [restitutes]: Total `#restitute` ownership-restitution edges (§2.4.1).
+/// - [dismantle_takes]: Total `#dismantleTake` dying-aggregate field takes (§2.4.2).
+/// - [drop_residuals]: Total `#dropResidual` residual-shell drops (§2.4.2).
+struct RcOpStats {
+  dups: int,
+  drops: int,
+  reuses: int,
+  restitutes: int,
+  dismantle_takes: int,
+  drop_residuals: int,
+}
+
+/// Returns zero-initialized [RcOpStats].
+///
+/// ## Returns
+/// [RcOpStats] with all counters set to `0`.
+rc_op_stats_zero() -> RcOpStats {
+  RcOpStats(dups: 0, drops: 0, reuses: 0, restitutes: 0, dismantle_takes: 0, drop_residuals: 0)
+}
+
+/// Typed error returned by Perceus RC planning and static balance verification.
+///
+/// Covers every single variant of `crates/zed-zir/src/rc_model.rs::RcPlanError`.
+///
+/// ## Variants
+/// - [#invalidZir]: Underlying `ZirModule` failed structural validation.
+/// - [#missingRegionPlan]: Missing RC plan for `region`.
+/// - [#missingNodePlan]: Missing RC plan for `node`.
+/// - [#nodeOrderMismatch]: Region `(region, node)` schedule mismatch.
+/// - [#rcOpOnScalar]: RC op `(region, value, op)` targets an unboxed scalar.
+/// - [#doubleFreeOrDropUnowned]: Drop `(region, value, opt_node)` of unowned value.
+/// - [#useAfterDrop]: Use `(region, value, opt_node)` after value was dropped/consumed.
+/// - [#ownedUseWithoutOwnership]: Owned slot `(region, node, slot, value)` lacks ownership.
+/// - [#returnUnownedValue]: Result `(region, result_slot, value)` returns unowned value.
+/// - [#leakedValue]: Leak `(region, value, remaining_copies)` at region exit.
+/// - [#modeMismatch]: Mode mismatch `(region, node, slot, expected, got)`.
+/// - [#invalidReuse]: Invalid `TryReuse` `(region, node, from, reason)`.
+/// - [#uncapturedLambdaOuterRef]: Uncaptured outer ref `(region, node, value)` in lambda.
+/// - [#funcParamModesMismatch]: Function `(func, region)` param modes disagree.
+/// - [#invalidRestitution]: Invalid restitution `(region, opt_node, value, reason)`.
+/// - [#invalidDismantle]: Invalid dismantle `(region, opt_node, agg, reason)`.
+type RcPlanError = #invalidZir(ZirError)
+  | #missingRegionPlan(RegionId)
+  | #missingNodePlan(NodeId)
+  | #nodeOrderMismatch(RegionId, NodeId)
+  | #rcOpOnScalar(RegionId, ValueId, RcOp)
+  | #doubleFreeOrDropUnowned(RegionId, ValueId, #none | #some(NodeId))
+  | #useAfterDrop(RegionId, ValueId, #none | #some(NodeId))
+  | #ownedUseWithoutOwnership(RegionId, NodeId, int, ValueId)
+  | #returnUnownedValue(RegionId, int, ValueId)
+  | #leakedValue(RegionId, ValueId, int)
+  | #modeMismatch(RegionId, NodeId, int, OwnershipMode, OwnershipMode)
+  | #invalidReuse(RegionId, NodeId, ValueId, Utf8String)
+  | #uncapturedLambdaOuterRef(RegionId, NodeId, ValueId)
+  | #funcParamModesMismatch(FuncId, RegionId)
+  | #invalidRestitution(RegionId, #none | #some(NodeId), ValueId, Utf8String)
+  | #invalidDismantle(RegionId, #none | #some(NodeId), ValueId, Utf8String);
+
+/// Planned RC operations and operand ownership modes for a single RVSDG [NodeId].
+///
+/// ## Fields
+/// - [pre]: RC operations executed immediately before the node (`Dup`, `TryReuse`, `Drop`).
+/// - [post]: RC operations executed immediately after the node.
+/// - [input_modes]: Ownership mode for each input operand slot of this node.
+struct NodeRcOps { pre: [RcOp], post: [RcOp], input_modes: [OwnershipMode] }
+
+/// Creates an empty [NodeRcOps].
+///
+/// ## Returns
+/// Empty [NodeRcOps].
+node_rc_ops_empty() -> NodeRcOps {
+  NodeRcOps(pre: [], post: [], input_modes: [])
+}
+
+/// Planned RC schedule and entry/exit operations for a single RVSDG [RegionId].
+///
+/// ## Fields
+/// - [region]: Planned region identifier.
+/// - [node_order]: Deterministic topological execution order of nodes in this region.
+/// - [param_modes]: Ownership modes of `region.params`.
+/// - [entry_ops]: RC operations executed on region entry.
+/// - [exit_ops]: RC operations executed right before yielding `region.results`.
+struct RegionRcPlan {
+  region: RegionId,
+  node_order: [NodeId],
+  param_modes: [OwnershipMode],
+  entry_ops: [RcOp],
+  exit_ops: [RcOp],
+}
+
+/// Creates an empty [RegionRcPlan] for [region].
+///
+/// ## Params
+/// - [region]: Region identifier.
+///
+/// ## Returns
+/// Empty [RegionRcPlan].
+region_rc_plan_empty(region: RegionId) -> RegionRcPlan {
+  RegionRcPlan(region:, node_order: [], param_modes: [], entry_ops: [], exit_ops: [])
+}
+
+/// Entry mapping a control node [node] to outer-captured values moved `#owned`.
+///
+/// ## Fields
+/// - [node]: Enclosing `Gamma` or `ElseHandle` node ID.
+/// - [values]: Sorted outer-captured values moved `#owned` into [node].
+struct MovedOuterEntry { node: NodeId, values: [ValueId] }
+
+/// Entry mapping a fallible call/primitive [node] to its [RestitutedCallSite].
+///
+/// ## Fields
+/// - [node]: Fallible call or primitive node ID.
+/// - [site]: Active restitution call-site metadata.
+struct RestitutedCallEntry { node: NodeId, site: RestitutedCallSite }
+
+/// Entry mapping a handler [region] to its residual-shell [refills].
+///
+/// ## Fields
+/// - [region]: `ElseHandler` region ID.
+/// - [refills]: Residual-shell refills executed on handler entry.
+struct RefillSiteEntry { region: RegionId, refills: [ShellRefill] }
+
+/// Complete module-wide Perceus RC and reuse plan produced by `plan_module_rc`.
+///
+/// ## Fields
+/// - [regions]: Dense per-region RC schedules indexed by `RegionId`.
+/// - [regions_present]: Presence mask aligned 1-to-1 with [regions].
+/// - [node_ops]: Dense per-node RC ops indexed by `NodeId`.
+/// - [node_ops_present]: Presence mask aligned 1-to-1 with [node_ops].
+/// - [func_param_modes]: Dense per-function parameter ownership modes indexed by `FuncId`.
+/// - [inferred_alias]: Dense refined [AliasClass] indexed by `ValueId`.
+/// - [outcomes]: Published per-function §2.4.1 outcome summaries.
+/// - [moved_outer]: Sorted entries for outer values moved `#owned` into `Gamma`/`ElseHandle`.
+/// - [restituted_calls]: Sorted entries for active restitution call sites.
+/// - [refill_sites]: Sorted entries for handler entry shell refills.
+/// - [callee_restitute]: Callee guarded-drop and transitive call propagation map.
+struct ModuleRcPlan {
+  regions: [RegionRcPlan],
+  regions_present: [bool],
+  node_ops: [NodeRcOps],
+  node_ops_present: [bool],
+  func_param_modes: [[OwnershipMode]],
+  inferred_alias: [AliasClass],
+  outcomes: ModuleOutcomes,
+  moved_outer: [MovedOuterEntry],
+  restituted_calls: [RestitutedCallEntry],
+  refill_sites: [RefillSiteEntry],
+  callee_restitute: CalleeRestituteMap,
+}
+
+/// Creates an empty [ModuleRcPlan].
+///
+/// ## Returns
+/// Empty [ModuleRcPlan].
+module_rc_plan_empty() -> ModuleRcPlan {
+  ModuleRcPlan(
+    regions: [],
+    regions_present: [],
+    node_ops: [],
+    node_ops_present: [],
+    func_param_modes: [],
+    inferred_alias: [],
+    outcomes: module_outcomes_empty(),
+    moved_outer: [],
+    restituted_calls: [],
+    refill_sites: [],
+    callee_restitute: callee_restitute_empty(),
+  )
+}
+
+/// Returns the [RegionRcPlan] for [region], or `#none` if absent.
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+/// - [region]: Target region ID.
+///
+/// ## Returns
+/// `#some(RegionRcPlan)` or `#none`.
+rc_plan_region(plan: ModuleRcPlan, region: RegionId) -> #none | #some(RegionRcPlan) {
+  if region < 0 || region >= plan.regions.len || region >= plan.regions_present.len { #none } else {
+    has = plan.regions_present[region] else #outOfBounds -> false;
+    if !has { #none } else {
+      def_r = region_rc_plan_empty(region);
+      #some(plan.regions[region] else #outOfBounds -> def_r)
+    }
+  }
+}
+
+/// Returns the [NodeRcOps] for [node], or `#none` if absent.
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+/// - [node]: Target node ID.
+///
+/// ## Returns
+/// `#some(NodeRcOps)` or `#none`.
+rc_plan_node(plan: ModuleRcPlan, node: NodeId) -> #none | #some(NodeRcOps) {
+  if node < 0 || node >= plan.node_ops.len || node >= plan.node_ops_present.len { #none } else {
+    has = plan.node_ops_present[node] else #outOfBounds -> false;
+    if !has { #none } else {
+      def_n = node_rc_ops_empty();
+      #some(plan.node_ops[node] else #outOfBounds -> def_n)
+    }
+  }
+}
+
+/// Returns inferred parameter ownership modes for top-level function [func].
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+/// - [func]: Target function ID.
+///
+/// ## Returns
+/// Parameter mode slice (empty if absent).
+rc_plan_func_params(plan: ModuleRcPlan, func: FuncId) -> [OwnershipMode] {
+  empty: [OwnershipMode] = [];
+  if func < 0 || func >= plan.func_param_modes.len { empty } else {
+    plan.func_param_modes[func] else #outOfBounds -> empty
+  }
+}
+
+/// Returns the inferred [AliasClass] for [value], defaulting to `#unknown`.
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+/// - [value]: Target value ID.
+///
+/// ## Returns
+/// Refined [AliasClass].
+rc_plan_alias(plan: ModuleRcPlan, value: ValueId) -> AliasClass {
+  if value < 0 || value >= plan.inferred_alias.len { #unknown } else {
+    plan.inferred_alias[value] else #outOfBounds -> #unknown
+  }
+}
+
+/// Returns the published module-wide §2.4.1 outcome summaries of [plan].
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+///
+/// ## Returns
+/// [ModuleOutcomes].
+rc_plan_outcomes(plan: ModuleRcPlan) -> ModuleOutcomes {
+  plan.outcomes
+}
+
+/// Returns outer-captured values moved `#owned` into [node].
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+/// - [node]: `Gamma` or `ElseHandle` node ID.
+///
+/// ## Returns
+/// Moved outer values (empty if none).
+rc_plan_moved_outer_values(plan: ModuleRcPlan, node: NodeId) -> [ValueId] {
+  empty: [ValueId] = [];
+  def_e: MovedOuterEntry = MovedOuterEntry(node: -1, values: empty);
+  loop i {
+    initial .out: [ValueId] = empty;
+    initial .found = false;
+    while i < plan.moved_outer.len && !found;
+    e = plan.moved_outer[i] else #outOfBounds -> def_e;
+    if e.node == node {
+      out' = e.values;
+      found' = true;
+    };
+  }.out
+}
+
+/// Returns active restitution metadata for call/primitive [node], or `#none`.
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+/// - [node]: Call or primitive node ID.
+///
+/// ## Returns
+/// `#some(RestitutedCallSite)` or `#none`.
+rc_plan_restituted_call(plan: ModuleRcPlan, node: NodeId) -> #none | #some(RestitutedCallSite) {
+  def_s = RestitutedCallSite(slot_mask: 0, tags: [], unhandled_drops: []);
+  def_e: RestitutedCallEntry = RestitutedCallEntry(node: -1, site: def_s);
+  idx = loop i {
+    initial .hit = -1;
+    while i < plan.restituted_calls.len && hit < 0;
+    e = plan.restituted_calls[i] else #outOfBounds -> def_e;
+    if e.node == node {
+      hit' = i;
+    };
+  }.hit;
+  if idx < 0 { #none } else {
+    e = plan.restituted_calls[idx] else #outOfBounds -> def_e;
+    #some(e.site)
+  }
+}
+
+/// Returns residual-shell refills executed at entry of handler [region].
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+/// - [region]: `ElseHandler` region ID.
+///
+/// ## Returns
+/// List of [ShellRefill] operations (empty if none).
+rc_plan_region_refills(plan: ModuleRcPlan, region: RegionId) -> [ShellRefill] {
+  empty: [ShellRefill] = [];
+  def_e: RefillSiteEntry = RefillSiteEntry(region: -1, refills: empty);
+  loop i {
+    initial .out: [ShellRefill] = empty;
+    initial .found = false;
+    while i < plan.refill_sites.len && !found;
+    e = plan.refill_sites[i] else #outOfBounds -> def_e;
+    if e.region == region {
+      out' = e.refills;
+      found' = true;
+    };
+  }.out
+}
+
+/// Returns callee guarded-drop and transitive call propagation metadata of [plan].
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+///
+/// ## Returns
+/// [CalleeRestituteMap].
+rc_plan_callee_restitute(plan: ModuleRcPlan) -> CalleeRestituteMap {
+  plan.callee_restitute
+}
+
+/// Accumulates variant counts for every op in [ops] into [stats].
+///
+/// ## Params
+/// - [ops]: List of RC operations.
+/// - [stats]: Running accumulator.
+///
+/// ## Returns
+/// Updated [RcOpStats].
+local tally_ops(ops: [RcOp], stats: RcOpStats) -> RcOpStats {
+  def_op: RcOp = #dup(0);
+  loop i {
+    initial .s = stats;
+    while i < ops.len;
+    op = ops[i] else #outOfBounds -> def_op;
+    s' = match op {
+      #dup(_) -> s with { dups = s.dups + 1 },
+      #drop(_) -> s with { drops = s.drops + 1 },
+      #tryReuse(_, _) -> s with { reuses = s.reuses + 1 },
+      #restitute(_, _, _) -> s with { restitutes = s.restitutes + 1 },
+      #dismantleTake(_, _, _, _) -> s with { dismantle_takes = s.dismantle_takes + 1 },
+      #dropResidual(_, _) -> s with { drop_residuals = s.drop_residuals + 1 },
+    };
+  }.s
+}
+
+/// Returns full telemetry counters for all six [RcOp] variants across [plan].
+///
+/// ## Params
+/// - [plan]: Complete module RC plan.
+///
+/// ## Returns
+/// Aggregated [RcOpStats].
+rc_plan_rc_stats(plan: ModuleRcPlan) -> RcOpStats {
+  def_r = region_rc_plan_empty(0);
+  s1 = loop i {
+    initial .s = rc_op_stats_zero();
+    while i < plan.regions.len;
+    has = plan.regions_present[i] else #outOfBounds -> false;
+    if has {
+      reg = plan.regions[i] else #outOfBounds -> def_r;
+      s' = tally_ops(reg.exit_ops, tally_ops(reg.entry_ops, s));
+    };
+  }.s;
+  def_n = node_rc_ops_empty();
+  loop i {
+    initial .s = s1;
+    while i < plan.node_ops.len;
+    has = plan.node_ops_present[i] else #outOfBounds -> false;
+    if has {
+      nops = plan.node_ops[i] else #outOfBounds -> def_n;
+      s' = tally_ops(nops.post, tally_ops(nops.pre, s));
+    };
+  }.s
+}
+
+/// Counts `(dups, drops, reuses)` emitted across the entire [plan].
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+///
+/// ## Returns
+/// Triple `(dups, drops, reuses)`.
+rc_plan_op_counts(plan: ModuleRcPlan) -> (int, int, int) {
+  s = rc_plan_rc_stats(plan);
+  (s.dups, s.drops, s.reuses)
+}
+
+/// Returns total §2.4.1 `#restitute` edges emitted across [plan].
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+///
+/// ## Returns
+/// Count of `#restitute` ops.
+rc_plan_restitute_count(plan: ModuleRcPlan) -> int {
+  rc_plan_rc_stats(plan).restitutes
+}
+
+/// Returns total §2.4.2 `#dismantleTake` ops emitted across [plan].
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+///
+/// ## Returns
+/// Count of `#dismantleTake` ops.
+rc_plan_dismantle_take_count(plan: ModuleRcPlan) -> int {
+  rc_plan_rc_stats(plan).dismantle_takes
+}
+
+/// Returns total §2.4.2 `#dropResidual` ops emitted across [plan].
+///
+/// ## Params
+/// - [plan]: Module RC plan.
+///
+/// ## Returns
+/// Count of `#dropResidual` ops.
+rc_plan_drop_residual_count(plan: ModuleRcPlan) -> int {
+  rc_plan_rc_stats(plan).drop_residuals
+}

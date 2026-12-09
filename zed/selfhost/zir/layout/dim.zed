@@ -1,0 +1,278 @@
+//! Mirrors: crates/zed-zir/src/layout/dim.rs
+//!
+//! Mixed static/dynamic hierarchical layout dimensions ([LayoutDim]) supporting exact canonical construction,
+//! validation, evaluation, and display.
+//!
+//! Mirrors `crates/zed-zir/src/layout/dim.rs` core type, constructors, predicates, validator, concrete
+//! evaluator, and formatter in pure `SyntaxMode::DotAssign`. Exact monomial multiplication, symbolic
+//! division, dominance, and topological ordering live in `zir.layout.dim_arith`.
+
+import zir.layout.error.{LayoutDimVar, LayoutError, layout_dim_var_show};
+
+import num.error.{int_dec_str};
+
+import zir.arr.{sort_ints};
+
+/// Exact non-negative static integer or canonical positive monomial $c \cdot \prod_{i} v_i$ for hierarchical
+/// layout shapes and strides.
+///
+/// ## Variants
+/// - [#staticDim]: Non-negative compile-time constant (`value >= 0`).
+/// - [#symbolicDim]: Positive symbolic monomial `(coeff, vars)` where `coeff >= 1` and `vars` is non-empty
+///   and sorted ascending (multiplicities repeated).
+///
+/// ## Invariants
+/// - `#staticDim(v)` always satisfies $v \ge 0$.
+/// - `#symbolicDim(c, vs)` always satisfies $c \ge 1$, $|vs| \ge 1$, and
+///   $vs_0 \le vs_1 \le \dots \le vs_{k-1}$.
+type LayoutDim = #staticDim(int) | #symbolicDim(int, [LayoutDimVar]);
+
+/// Constructs a static non-negative dimension from an unsigned integer count [n].
+///
+/// ## Params
+/// - [n]: Non-negative integer extent or stride.
+///
+/// ## Returns
+/// `#staticDim(n)`.
+layout_dim_from_usize(n: int) -> LayoutDim {
+  #staticDim(n)
+}
+
+/// Constructs a static dimension from [value], rejecting negative integers.
+///
+/// ## Params
+/// - [value]: Candidate static extent or stride.
+///
+/// ## Returns
+/// `#staticDim(value)`, or `#err(#negativeDimension(value))` when `value < 0`.
+layout_dim_static_nonneg(value: int) -> LayoutDim | #err(LayoutError) {
+  // Reject negative integers before constructing the canonical static dimension.
+  if value < 0 { #err(#negativeDimension(value)) } else { #staticDim(value) }
+}
+
+/// Constructs a unit-coefficient dynamic variable monomial $1 \cdot v$.
+///
+/// ## Params
+/// - [v]: Dynamic dimension variable handle.
+///
+/// ## Returns
+/// Canonical `#symbolicDim(1, [v])`.
+layout_dim_var(v: LayoutDimVar) -> LayoutDim {
+  #symbolicDim(1, [v])
+}
+
+/// Constructs canonical monomial $c \cdot \prod v_i$, rejecting negative [coeff].
+///
+/// Collapses zero coefficients and empty variable lists to `#staticDim(coeff)`, and sorts non-empty variable
+/// factors into canonical ascending order.
+///
+/// ## Params
+/// - [coeff]: Non-negative integer multiplier.
+/// - [vars]: Unsorted variable factor list (multiplicities permitted).
+///
+/// ## Returns
+/// Canonical [LayoutDim], or `#err(#negativeDimension(coeff))` when `coeff < 0`.
+layout_dim_monomial(coeff: int, vars: [LayoutDimVar]) -> LayoutDim | #err(LayoutError) {
+  // Negative coefficients fail closed; zero or constant monomials normalize to static.
+  if coeff < 0 { #err(#negativeDimension(coeff)) } else if coeff == 0 || vars.len == 0 {
+    #staticDim(coeff)
+  } else { #symbolicDim(coeff, sort_ints(vars)) }
+}
+
+/// Returns the static zero dimension (`0`).
+///
+/// ## Returns
+/// `#staticDim(0)`.
+layout_dim_zero() -> LayoutDim {
+  #staticDim(0)
+}
+
+/// Returns the static unit dimension (`1`).
+///
+/// ## Returns
+/// `#staticDim(1)`.
+layout_dim_one() -> LayoutDim {
+  #staticDim(1)
+}
+
+/// Extracts the static integer value of [d] when statically known.
+///
+/// ## Params
+/// - [d]: Layout dimension.
+///
+/// ## Returns
+/// `#some(v)` for `#staticDim(v)`, or `#none` for `#symbolicDim`.
+layout_dim_as_static(d: LayoutDim) -> #none | #some(int) {
+  match d { #staticDim(v) -> #some(v), #symbolicDim(_, _) -> #none }
+}
+
+/// Returns `true` iff [d] is statically equal to `0`.
+///
+/// ## Params
+/// - [d]: Layout dimension.
+///
+/// ## Returns
+/// `true` for `#staticDim(0)`, otherwise `false`.
+layout_dim_is_zero(d: LayoutDim) -> bool {
+  match d { #staticDim(v) -> v == 0, #symbolicDim(_, _) -> false }
+}
+
+/// Returns `true` iff [d] is statically equal to `1`.
+///
+/// ## Params
+/// - [d]: Layout dimension.
+///
+/// ## Returns
+/// `true` for `#staticDim(1)`, otherwise `false`.
+layout_dim_is_one(d: LayoutDim) -> bool {
+  match d { #staticDim(v) -> v == 1, #symbolicDim(_, _) -> false }
+}
+
+/// Compares two variable slices [a] and [b] for exact element-by-element equality.
+///
+/// ## Params
+/// - [a]: First variable factor list.
+/// - [b]: Second variable factor list.
+///
+/// ## Returns
+/// `true` iff lengths match and every slot `a[i] == b[i]`.
+local vars_eq(a: [LayoutDimVar], b: [LayoutDimVar]) -> bool {
+  // Short-circuit on length mismatch, then scan linearly.
+  if a.len != b.len { false } else {
+    loop i {
+      initial .same = true;
+      while i < a.len && same;
+      va = a[i] else #outOfBounds -> 0;
+      vb = b[i] else #outOfBounds -> 0;
+      if va != vb {
+        same' = false;
+      };
+    }.same
+  }
+}
+
+/// Checks structural equality between canonical dimensions [a] and [b].
+///
+/// ## Params
+/// - [a]: First layout dimension.
+/// - [b]: Second layout dimension.
+///
+/// ## Returns
+/// `true` iff [a] and [b] represent the exact same static constant or monomial.
+layout_dim_eq(a: LayoutDim, b: LayoutDim) -> bool {
+  match a {
+    #staticDim(va) -> match b { #staticDim(vb) -> va == vb, #symbolicDim(_, _) -> false },
+    #symbolicDim(ca, va) -> match b {
+      #staticDim(_) -> false,
+      #symbolicDim(cb, vb) -> ca == cb && vars_eq(va, vb),
+    },
+  }
+}
+
+/// Checks whether variable list [vars] is sorted in non-decreasing order.
+///
+/// ## Params
+/// - [vars]: Candidate sorted variable list.
+///
+/// ## Returns
+/// `true` iff `vars[i] <= vars[i + 1]` for every adjacent pair.
+local vars_is_sorted(vars: [LayoutDimVar]) -> bool {
+  // Scan adjacent pairs in `O(|vars|)` and stop immediately on any inversion.
+  loop i {
+    initial .ok = true;
+    while i + 1 < vars.len && ok;
+    cur = vars[i] else #outOfBounds -> 0;
+    nxt = vars[i + 1] else #outOfBounds -> 0;
+    if cur > nxt {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Validates canonical [LayoutDim] invariants: non-negative static values, strictly positive symbolic
+/// coefficients, and non-empty sorted variable lists.
+///
+/// ## Params
+/// - [d]: Layout dimension to validate.
+///
+/// ## Returns
+/// `#ok` when well-formed, or `#err(LayoutError)` detailing the violation.
+layout_dim_validate(d: LayoutDim) -> #ok | #err(LayoutError) {
+  match d {
+    #staticDim(v) -> if v < 0 then #err(#negativeDimension(v)) else #ok,
+    #symbolicDim(coeff, vars) -> if coeff <= 0 {
+      #err(#invalidSpec("symbolic layout coefficient `" ++ int_dec_str(coeff) ++ "` must be positive"))
+    } else if vars.len == 0 {
+      #err(#invalidSpec("symbolic layout dimension must have at least one variable"))
+    } else if !vars_is_sorted(vars) {
+      #err(#invalidSpec("symbolic layout variables must be canonically sorted"))
+    } else { #ok },
+  }
+}
+
+/// Evaluates [d] concretely under dynamic variable assignment [env] in $O(|\text{vars}|)$.
+///
+/// Fails with `#unboundDynamicVar` if any variable is missing from [env] or `#negativeDimension` if any bound
+/// runtime value is negative.
+///
+/// ## Params
+/// - [d]: Static or symbolic layout dimension.
+/// - [env]: Concrete variable environment mapping `LayoutDimVar -> int`.
+///
+/// ## Returns
+/// Evaluated exact non-negative integer, or `#err(LayoutError)`.
+layout_dim_eval(d: LayoutDim, env: int ->? int) -> int | #err(LayoutError) {
+  match d {
+    #staticDim(v) -> v,
+    #symbolicDim(coeff, vars) -> {
+      // Multiply `coeff` by each bound variable value in canonical order.
+      res = loop i {
+        initial .acc = coeff;
+        initial .failed = false;
+        initial .err: LayoutError = #negativeDimension(0);
+        while i < vars.len && !failed;
+        v = vars[i] else #outOfBounds -> 0;
+        match env.get(v) {
+          #notFound -> {
+            failed' = true;
+            err' = #unboundDynamicVar(v);
+          },
+          val -> if val < 0 {
+            failed' = true;
+            err' = #negativeDimension(val);
+          } else {
+            acc' = acc * val;
+          },
+        };
+      };
+      if res.failed then #err(res.err) else res.acc
+    },
+  }
+}
+
+/// Formats [d] as a canonical human-readable string matching `fmt::Display for LayoutDim`.
+///
+/// Static values render as decimal integers (`"42"`); symbolic monomials render as `"d0*d1"` when
+/// `coeff == 1` or `"3*d0*d1"` when `coeff > 1`.
+///
+/// ## Params
+/// - [d]: Layout dimension to format.
+///
+/// ## Returns
+/// Canonical UTF-8 string representation.
+layout_dim_show(d: LayoutDim) -> Utf8String {
+  match d {
+    #staticDim(v) -> int_dec_str(v),
+    #symbolicDim(coeff, vars) -> {
+      // Join formatted variable names with `"*"` and prepend `coeff*` unless `coeff == 1`.
+      prod = loop i {
+        initial .out = "";
+        while i < vars.len;
+        v = vars[i] else #outOfBounds -> 0;
+        piece = layout_dim_var_show(v);
+        out' = if i == 0 then piece else out ++ "*" ++ piece;
+      }.out;
+      if coeff == 1 then prod else int_dec_str(coeff) ++ "*" ++ prod
+    },
+  }
+}

@@ -1,0 +1,332 @@
+//! Core ordered vertex partition state, undo stack, cell selection, individualization, and twin-cell
+//! splitting for `zir.hash.scc_part`.
+//!
+//! Mirrors lines 1-222 of `crates/zed-zir/src/hash/scc_part.rs` in pure `SyntaxMode::DotAssign`. Sorting
+//! utilities live in `zir.hash.scc_part_ops` and equitable refinement lives in `zir.hash.scc_part`.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc_part.rs.
+
+import zir.hash.scc_part_ops.{
+  DirEdge,
+  RankVertex,
+  SplitRecord,
+  empty_dir_edge_rows,
+  slice_bools,
+  sort_rank_vertices,
+};
+
+import zir.hash.scc_types.{PeerGraph};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{slice_ints};
+
+/// Mutable ordered vertex partition with $O((k + E) \log k)$ equitable refinement and stack-based undo
+/// (`crates/zed-zir/src/hash/scc_part.rs::Partition`).
+///
+/// ## Fields
+/// - [perm]: Permutation array partitioning vertices into contiguous cells.
+/// - [inv]: Inverse permutation (`perm[inv[v]] == v`).
+/// - [cell_id]: Active cell ID owning each vertex `v`.
+/// - [cell_start]: Start offset in [perm] for each cell ID.
+/// - [cell_len]: Length in [perm] for each cell ID.
+/// - [in_worklist]: Worklist membership flags per cell ID.
+/// - [num_cells]: Current number of active cells (`<= k`).
+/// - [wl]: FIFO splitter worklist backing array.
+/// - [wl_head]: Read cursor into [wl] (`wl_head == wl.len` means empty).
+/// - [undo]: Stack of [SplitRecord] entries for backtracking restoration.
+/// - [touched_verts]: Reusable scratch list of vertices touched by the active splitter.
+/// - [is_touched]: Reusable per-vertex touched flags cleared in $O(|\text{touched}|)$.
+/// - [vert_sigs]: Reusable per-vertex `[DirEdge]` signature buckets.
+struct Partition {
+  perm: [int],
+  inv: [int],
+  cell_id: [int],
+  cell_start: [int],
+  cell_len: [int],
+  in_worklist: [bool],
+  num_cells: int,
+  wl: [int],
+  wl_head: int,
+  undo: [SplitRecord],
+  touched_verts: [int],
+  is_touched: [bool],
+  vert_sigs: [[DirEdge]],
+}
+
+/// Initializes an ordered [Partition] grouped by ascending `graph.base_ranks`, enqueuing every initial cell
+/// as a refinement splitter.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_part.rs::Partition::from_base_ranks`.
+///
+/// ## Params
+/// - [graph]: Pre-extracted SCC [PeerGraph].
+///
+/// ## Returns
+/// Initialized [Partition].
+partition_from_base_ranks(graph: PeerGraph) -> Partition {
+  k = graph.fids.len;
+  raw_order = loop u {
+    initial .acc: [RankVertex] = [];
+    while u < k;
+    r = graph.base_ranks[u] else #outOfBounds -> 0;
+    acc' = acc.push(RankVertex(rank: r, vertex: u));
+  }.acc;
+  order = sort_rank_vertices(raw_order);
+  def_rv: RankVertex = RankVertex(rank: 0, vertex: 0);
+  // Group contiguous equal-rank vertices into initial cells and enqueue every cell.
+  built = loop {
+    initial pos = 0;
+    initial .perm: [int] = [];
+    initial .inv = fill_ints(k, 0);
+    initial .cell_id = fill_ints(k, 0);
+    initial .cell_start: [int] = [];
+    initial .cell_len: [int] = [];
+    initial .in_worklist: [bool] = [];
+    initial .wl: [int] = [];
+    while pos < k;
+    rv0 = order[pos] else #outOfBounds -> def_rv;
+    rank = rv0.rank;
+    start = pos;
+    cid = cell_start.len;
+    grp = loop {
+      initial .p = pos;
+      initial .pm = perm;
+      initial .iv = inv;
+      initial .ci = cell_id;
+      while p < k && (order[p] else #outOfBounds -> def_rv).rank == rank;
+      v = (order[p] else #outOfBounds -> def_rv).vertex;
+      pm' = pm.push(v);
+      iv' = set_int(iv, v, p);
+      ci' = set_int(ci, v, cid);
+      p' = p + 1;
+    };
+    pos' = grp.p;
+    perm' = grp.pm;
+    inv' = grp.iv;
+    cell_id' = grp.ci;
+    cell_start' = cell_start.push(start);
+    cell_len' = cell_len.push(grp.p - start);
+    in_worklist' = in_worklist.push(true);
+    wl' = wl.push(cid);
+  };
+  Partition(
+    perm: built.perm,
+    inv: built.inv,
+    cell_id: built.cell_id,
+    cell_start: built.cell_start,
+    cell_len: built.cell_len,
+    in_worklist: built.in_worklist,
+    num_cells: built.cell_start.len,
+    wl: built.wl,
+    wl_head: 0,
+    undo: [],
+    touched_verts: [],
+    is_touched: fill_bools(k, false),
+    vert_sigs: empty_dir_edge_rows(k),
+  )
+}
+
+/// Returns the current undo-stack depth mark for backtracking restoration.
+///
+/// ## Params
+/// - [part]: Current partition.
+///
+/// ## Returns
+/// Current `part.undo.len`.
+partition_undo_mark(part: Partition) -> int {
+  part.undo.len
+}
+
+/// Returns the slice of vertices currently belonging to cell [cid].
+///
+/// ## Params
+/// - [part]: Current partition.
+/// - [cid]: Cell ID.
+///
+/// ## Returns
+/// `[int]` of vertices in `perm[start..start + len]`.
+partition_cell_verts(part: Partition, cid: int) -> [int] {
+  s = part.cell_start[cid] else #outOfBounds -> 0;
+  ln = part.cell_len[cid] else #outOfBounds -> 0;
+  slice_ints(part.perm, s, s + ln)
+}
+
+/// Selects the canonically first non-singleton cell of minimum size (`>= 2`).
+///
+/// Mirrors `Partition::target_cell`: minimizes `(cell_len, start_pos)` and breaks immediately upon finding
+/// any cell of size `2`.
+///
+/// ## Params
+/// - [part]: Current partition.
+///
+/// ## Returns
+/// `#some(cid)` for the canonical target cell, or `#none` when discrete.
+partition_target_cell(part: Partition) -> #none | #some(int) {
+  n = part.perm.len;
+  best = loop {
+    initial pos = 0;
+    initial .best_cid = -1;
+    initial best_len = n + 1;
+    initial best_pos = n + 1;
+    initial done = false;
+    while pos < n && !done;
+    v = part.perm[pos] else #outOfBounds -> 0;
+    cid = part.cell_id[v] else #outOfBounds -> 0;
+    ln = part.cell_len[cid] else #outOfBounds -> 1;
+    if ln > 1 {
+      better = ln < best_len || ln == best_len && pos < best_pos;
+      if better {
+        best_cid' = cid;
+        best_len' = ln;
+        best_pos' = pos;
+        if ln == 2 {
+          done' = true;
+        };
+      };
+    };
+    pos' = pos + (if ln > 0 then ln else 1);
+  }.best_cid;
+  if best < 0 { #none } else { #some(best) }
+}
+
+/// Swaps positions [a] and [b] in `part.perm` and updates `part.inv` in $O(1)$ time.
+///
+/// ## Params
+/// - [part]: Owned partition.
+/// - [a]: First permutation index.
+/// - [b]: Second permutation index.
+///
+/// ## Returns
+/// Updated [Partition].
+partition_swap_perm(part: Partition, a: int, b: int) -> Partition {
+  if a == b { part } else {
+    va = part.perm[a] else #outOfBounds -> 0;
+    vb = part.perm[b] else #outOfBounds -> 0;
+    pm1 = set_int(set_int(part.perm, a, vb), b, va);
+    iv1 = set_int(set_int(part.inv, vb, a), va, b);
+    part with { perm = pm1, inv = iv1 }
+  }
+}
+
+/// Splits vertex [v] out as a singleton at the right end of its cell in $O(1)$ time and enqueues the new
+/// singleton as the sole splitter.
+///
+/// Mirrors `Partition::individualize`.
+///
+/// ## Params
+/// - [part]: Owned partition.
+/// - [v]: Vertex to individualize.
+///
+/// ## Returns
+/// Updated [Partition].
+partition_individualize(part: Partition, v: int) -> Partition {
+  old_id = part.cell_id[v] else #outOfBounds -> 0;
+  old_start = part.cell_start[old_id] else #outOfBounds -> 0;
+  old_len = part.cell_len[old_id] else #outOfBounds -> 1;
+  new_pos = old_start + old_len - 1;
+  v_pos = part.inv[v] else #outOfBounds -> 0;
+  p1 = partition_swap_perm(part, v_pos, new_pos);
+  new_id = p1.cell_start.len;
+  rec = SplitRecord(old_id:, old_start:, old_len:, first_new_id: new_id, num_new: 1);
+  p1 with {
+    cell_start = p1.cell_start.push(new_pos),
+    cell_len = set_int(p1.cell_len, old_id, old_len - 1).push(1),
+    in_worklist = p1.in_worklist.push(true),
+    cell_id = set_int(p1.cell_id, v, new_id),
+    num_cells = p1.num_cells + 1,
+    wl = [new_id],
+    wl_head = 0,
+    undo = p1.undo.push(rec),
+  }
+}
+
+/// Splits proven exact twin cell [cid] directly into `cell_len[cid]` singletons.
+///
+/// Mirrors `Partition::split_cell_into_singletons` in $O(|\text{cid}|)$ time.
+///
+/// ## Params
+/// - [part]: Owned partition.
+/// - [cid]: Proven exact twin cell ID.
+///
+/// ## Returns
+/// Updated [Partition].
+partition_split_cell_into_singletons(part: Partition, cid: int) -> Partition {
+  old_start = part.cell_start[cid] else #outOfBounds -> 0;
+  old_len = part.cell_len[cid] else #outOfBounds -> 0;
+  if old_len <= 1 { part } else {
+    first_new_id = part.cell_start.len;
+    cl0 = set_int(part.cell_len, cid, 1);
+    res = loop i {
+      initial .cs = part.cell_start;
+      initial .cl = cl0;
+      initial .iw = part.in_worklist;
+      initial .ci = part.cell_id;
+      while i + 1 < old_len;
+      pos = old_start + i + 1;
+      v = part.perm[pos] else #outOfBounds -> 0;
+      nid = cs.len;
+      cs' = cs.push(pos);
+      cl' = cl.push(1);
+      iw' = iw.push(false);
+      ci' = set_int(ci, v, nid);
+    };
+    num_new = old_len - 1;
+    rec = SplitRecord(old_id: cid, old_start:, old_len:, first_new_id:, num_new:);
+    part with {
+      cell_start = res.cs,
+      cell_len = res.cl,
+      in_worklist = res.iw,
+      cell_id = res.ci,
+      num_cells = part.num_cells + num_new,
+      undo = part.undo.push(rec),
+    }
+  }
+}
+
+/// Restores [part] to undo depth [mark] in $O(\text{smaller subcells})$ time.
+///
+/// Mirrors `Partition::undo_to`.
+///
+/// ## Params
+/// - [part]: Owned partition.
+/// - [mark]: Earlier undo mark obtained from [partition_undo_mark].
+///
+/// ## Returns
+/// Restored [Partition].
+partition_undo_to(part: Partition, mark: int) -> Partition {
+  empty_undo: [SplitRecord] = [];
+  def_rec: SplitRecord = SplitRecord(old_id: 0, old_start: 0, old_len: 0, first_new_id: 0, num_new: 0);
+  // Clear worklist and unwind split records until `undo.len <= mark`.
+  p0 = part with { wl = [], wl_head = 0 };
+  loop {
+    initial .cur = p0;
+    while cur.undo.len > mark;
+    (rem_undo, rec) = cur.undo.pop() else #empty -> (empty_undo, def_rec);
+    // Reassign vertices belonging to each split-off subcell back to `rec.old_id`.
+    ci_restored = loop off {
+      initial .ci = cur.cell_id;
+      while off < rec.num_new;
+      nid = rec.first_new_id + off;
+      s = cur.cell_start[nid] else #outOfBounds -> 0;
+      ln = cur.cell_len[nid] else #outOfBounds -> 0;
+      ci' = loop j {
+        initial .c = ci;
+        while j < ln;
+        v = cur.perm[s + j] else #outOfBounds -> 0;
+        c' = set_int(c, v, rec.old_id);
+      }.c;
+    }.ci;
+    cs_trunc = set_int(slice_ints(cur.cell_start, 0, rec.first_new_id), rec.old_id, rec.old_start);
+    cl_trunc = set_int(slice_ints(cur.cell_len, 0, rec.first_new_id), rec.old_id, rec.old_len);
+    iw_trunc = set_bool(slice_bools(cur.in_worklist, 0, rec.first_new_id), rec.old_id, false);
+    cur' = cur with {
+      cell_id = ci_restored,
+      cell_start = cs_trunc,
+      cell_len = cl_trunc,
+      in_worklist = iw_trunc,
+      num_cells = cur.num_cells - rec.num_new,
+      undo = rem_undo,
+    };
+  }.cur
+}

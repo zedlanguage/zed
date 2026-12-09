@@ -1,0 +1,326 @@
+//! Strictly iterative structural cotangent addition over scalars, `Tuple`s, `Record`s, and arbitrarily nested
+//! persistent `Array`s (`zed/selfhost/zir/ad_vjp/cotan_add.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/cotan_add.rs 1-to-1 with zero native recursion using
+//! [zir.ad_vjp.cotan_add_arr] for elementwise array loops.
+
+import zir.ad_jvp.shared.{join_scalar_tangent_ty, scalar_carrier_of};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import intern.interner.{SymId, sym_id};
+
+import zir.ad_vjp.builder.{VjpBuilder, vb_emit_const_ty, vb_emit_prim_ty};
+
+import zir.ad_jvp.carrier_kink.{join_tangent_types};
+
+import zir.ad_jvp.shared_ty.{record_field_names};
+
+import zir.ad_vjp.cotan_add_arr.{ArrayAddFinish, finish_array_add, begin_array_add};
+
+import zir.ad_vjp.zero_emit.{emit_record_make_from_fields, split_tail_vals};
+
+import span.types.{Span};
+
+/// Payload for an `#enter` frame of [emit_cotan_add].
+///
+/// ## Fields
+/// - [reg]: current `RegionId`.
+/// - [va]: left operand `ValueId`.
+/// - [ta]: left operand [ZirType].
+/// - [vb]: right operand `ValueId`.
+/// - [tb]: right operand [ZirType].
+struct AddEnter { reg: int, va: int, ta: ZirType, vb: int, tb: ZirType }
+
+/// Payload for `#makeTuple` frame of [emit_cotan_add].
+///
+/// ## Fields
+/// - [reg]: enclosing `RegionId`.
+/// - [len]: tuple arity.
+/// - [ty]: joined `#tuple` [ZirType].
+struct AddMakeTuple { reg: int, len: int, ty: ZirType }
+
+/// Payload for `#makeRecord` frame of [emit_cotan_add].
+///
+/// ## Fields
+/// - [reg]: enclosing `RegionId`.
+/// - [names]: field `SymId` list.
+/// - [ty]: joined `#record` [ZirType].
+struct AddMakeRecord { reg: int, names: [SymId], ty: ZirType }
+
+/// Explicit worklist frame for strictly iterative [emit_cotan_add].
+///
+/// ## Variants
+/// - [#enter]: dispatch scalar, tuple, record, or array addition.
+/// - [#makeTuple]: pack summed elements into `TupleMake`.
+/// - [#makeRecord]: pack summed fields into `RecordMake`.
+/// - [#finishArray]: finalize `Theta` loop and empty-array `Gamma` guards.
+type AddFrame = #enter(AddEnter)
+  | #makeTuple(AddMakeTuple)
+  | #makeRecord(AddMakeRecord)
+  | #finishArray(ArrayAddFinish);
+
+/// Result of [emit_cotan_add] pairing updated builder, sum `ValueId`, and joined [ZirType].
+///
+/// ## Fields
+/// - [b]: updated [VjpBuilder].
+/// - [val]: summed cotangent `ValueId`.
+/// - [ty]: joined output [ZirType].
+struct CotanAddOut { b: VjpBuilder, val: int, ty: ZirType }
+
+/// Pops the top [AddFrame] from [xs], returning `(rest, frame)`.
+///
+/// ## Params
+/// - [xs]: active traversal stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_frame)`.
+local pop_add_frame(xs: [AddFrame]) -> ([AddFrame], AddFrame) {
+  emp: [AddFrame] = [];
+  fallback = #makeTuple(AddMakeTuple(reg: 0, len: 0, ty: #unit));
+  xs.pop() else #empty -> (emp, fallback)
+}
+
+/// Strictly iterative structural cotangent addition over scalars, tuples, records, and arrays.
+///
+/// ## Params
+/// - [b]: active [VjpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [a]: left cotangent `ValueId`.
+/// - [a_ty]: left cotangent [ZirType].
+/// - [b_val]: right cotangent `ValueId`.
+/// - [b_ty]: right cotangent [ZirType].
+/// - [not_diff_atom]: optional `#notDifferentiable` `SymId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [CotanAddOut] carrying updated builder, summed `ValueId`, and joined [ZirType].
+emit_cotan_add(
+  b: VjpBuilder,
+  region: int,
+  a: int,
+  a_ty: ZirType,
+  b_val: int,
+  b_ty: ZirType,
+  not_diff_atom: #none | #some(SymId),
+  span: Span,
+) -> CotanAddOut {
+  out_ty = join_tangent_types(a_ty, b_ty, not_diff_atom);
+  init_frame: AddFrame = #enter(AddEnter(reg: region, va: a, ta: a_ty, vb: b_val, tb: b_ty));
+  res = loop {
+    initial .cur_b = b;
+    initial frames: [AddFrame] = [init_frame];
+    initial .built: [int] = [];
+    while frames.len > 0;
+    popped = pop_add_frame(frames);
+    step = step_cotan_add(cur_b, popped[1], not_diff_atom, popped[0], built, span);
+    cur_b' = step[0];
+    frames' = step[1];
+    built' = step[2];
+  };
+  val = res.built[res.built.len - 1] else #outOfBounds -> a;
+  CotanAddOut(b: res.cur_b, val:, ty: out_ty)
+}
+
+/// Executes a single worklist frame of [emit_cotan_add].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [frame]: popped [AddFrame].
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol.
+/// - [frames]: remaining worklist.
+/// - [built]: completed operand value stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(builder, frames, built)`.
+local step_cotan_add(
+  b: VjpBuilder,
+  frame: AddFrame,
+  not_diff_atom: #none | #some(SymId),
+  frames: [AddFrame],
+  built: [int],
+  span: Span,
+) -> (VjpBuilder, [AddFrame], [int]) = match frame {
+  #enter(en) -> enter_cotan_add(b, en, not_diff_atom, frames, built, span),
+  #makeTuple(mt) -> {
+    sp = split_tail_vals(built, mt.len);
+    out = vb_emit_prim_ty(b, mt.reg, #tupleMake, sp[1], mt.ty, span);
+    (out.b, frames, sp[0].push(out.val))
+  },
+  #makeRecord(mr) -> {
+    sp = split_tail_vals(built, mr.names.len);
+    out = emit_record_make_from_fields(b, mr.reg, mr.names, sp[1], mr.ty, span);
+    (out.b, frames, sp[0].push(out.val))
+  },
+  #finishArray(fin) -> {
+    sp = split_tail_vals(built, 1);
+    elem_sum = sp[1][0] else #outOfBounds -> 0;
+    out = finish_array_add(b, fin, elem_sum, span);
+    (out[0], frames, sp[0].push(out[1]))
+  },
+};
+
+/// Dispatches an `#enter` frame for scalar, tuple, record, array, or discrete unit addition.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [en]: [AddEnter] payload.
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol.
+/// - [frames]: remaining stack.
+/// - [built]: completed value stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(builder, frames, built)`.
+local enter_cotan_add(
+  b: VjpBuilder,
+  en: AddEnter,
+  not_diff_atom: #none | #some(SymId),
+  frames: [AddFrame],
+  built: [int],
+  span: Span,
+) -> (VjpBuilder, [AddFrame], [int]) {
+  carrier_opt = match scalar_carrier_of(en.ta) { #some(c) -> #some(c), #none -> scalar_carrier_of(en.tb) };
+  match carrier_opt {
+    #some(carrier) -> {
+      sum_ty = join_scalar_tangent_ty(carrier, #some(en.ta), #some(en.tb), not_diff_atom);
+      out = vb_emit_prim_ty(b, en.reg, #add, [en.va, en.vb], sum_ty, span);
+      (out.b, frames, built.push(out.val))
+    },
+    #none -> match en.ta {
+      #tuple(ea) -> match en.tb {
+        #tuple(eb) -> if ea.len == eb.len {
+          enter_tuple_add(b, en.reg, en.va, ea, en.vb, eb, not_diff_atom, frames, built, span)
+        } else {
+          out = vb_emit_const_ty(b, en.reg, #unit, #unit, span);
+          (out.b, frames, built.push(out.val))
+        },
+        _ -> {
+          out = vb_emit_const_ty(b, en.reg, #unit, #unit, span);
+          (out.b, frames, built.push(out.val))
+        },
+      },
+      #record(fa) -> match en.tb {
+        #record(fb) -> if fa.len == fb.len {
+          enter_record_add(b, en.reg, en.va, fa, en.vb, fb, not_diff_atom, frames, built, span)
+        } else {
+          out = vb_emit_const_ty(b, en.reg, #unit, #unit, span);
+          (out.b, frames, built.push(out.val))
+        },
+        _ -> {
+          out = vb_emit_const_ty(b, en.reg, #unit, #unit, span);
+          (out.b, frames, built.push(out.val))
+        },
+      },
+      #array(ea) -> match en.tb {
+        #array(eb) -> {
+          setup = begin_array_add(b, en.reg, en.va, ea, en.vb, eb, not_diff_atom, span);
+          f1 = frames
+            .push(#finishArray(setup.fin))
+            .push(#enter(AddEnter(reg: setup.fin.theta_body, va: setup.ga, ta: ea, vb: setup.gb, tb: eb)));
+          (setup.b, f1, built)
+        },
+        _ -> {
+          out = vb_emit_const_ty(b, en.reg, #unit, #unit, span);
+          (out.b, frames, built.push(out.val))
+        },
+      },
+      _ -> {
+        out = vb_emit_const_ty(b, en.reg, #unit, #unit, span);
+        (out.b, frames, built.push(out.val))
+      },
+    },
+  }
+}
+
+/// Projects matching tuple elements and schedules recursive elementwise additions.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [reg]: current `RegionId`.
+/// - [va]: left tuple `ValueId`.
+/// - [ea]: left element types.
+/// - [vb]: right tuple `ValueId`.
+/// - [eb]: right element types.
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol.
+/// - [frames]: active worklist.
+/// - [built]: value stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(builder, frames, built)`.
+local enter_tuple_add(
+  b: VjpBuilder,
+  reg: int,
+  va: int,
+  ea: [ZirType],
+  vb: int,
+  eb: [ZirType],
+  not_diff_atom: #none | #some(SymId),
+  frames: [AddFrame],
+  built: [int],
+  span: Span,
+) -> (VjpBuilder, [AddFrame], [int]) {
+  joined = join_tangent_types(#tuple(ea), #tuple(eb), not_diff_atom);
+  f1 = frames.push(#makeTuple(AddMakeTuple(reg:, len: ea.len, ty: joined)));
+  res = loop i {
+    initial .cur_b = b;
+    initial .cur_f = f1;
+    while i < ea.len;
+    idx = ea.len - 1 - i;
+    fa = ea[idx] else #outOfBounds -> #unit;
+    fb = eb[idx] else #outOfBounds -> #unit;
+    ga = vb_emit_prim_ty(cur_b, reg, #tupleGet(idx), [va], fa, span);
+    gb = vb_emit_prim_ty(ga.b, reg, #tupleGet(idx), [vb], fb, span);
+    cur_b' = gb.b;
+    cur_f' = cur_f.push(#enter(AddEnter(reg:, va: ga.val, ta: fa, vb: gb.val, tb: fb)));
+  };
+  (res.cur_b, res.cur_f, built)
+}
+
+/// Projects matching record fields and schedules recursive fieldwise additions.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [reg]: current `RegionId`.
+/// - [va]: left record `ValueId`.
+/// - [fa]: left record fields.
+/// - [vb]: right record `ValueId`.
+/// - [fb]: right record fields.
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol.
+/// - [frames]: active worklist.
+/// - [built]: value stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(builder, frames, built)`.
+local enter_record_add(
+  b: VjpBuilder,
+  reg: int,
+  va: int,
+  fa: [ZirRecordField],
+  vb: int,
+  fb: [ZirRecordField],
+  not_diff_atom: #none | #some(SymId),
+  frames: [AddFrame],
+  built: [int],
+  span: Span,
+) -> (VjpBuilder, [AddFrame], [int]) {
+  joined = join_tangent_types(#record(fa), #record(fb), not_diff_atom);
+  names = record_field_names(fa);
+  f1 = frames.push(#makeRecord(AddMakeRecord(reg:, names:, ty: joined)));
+  res = loop i {
+    initial .cur_b = b;
+    initial .cur_f = f1;
+    while i < fa.len;
+    idx = fa.len - 1 - i;
+    rfa = fa[idx] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+    rfb = fb[idx] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+    ga = vb_emit_prim_ty(cur_b, reg, #recordGet(rfa.field), [va], rfa.ty, span);
+    gb = vb_emit_prim_ty(ga.b, reg, #recordGet(rfa.field), [vb], rfb.ty, span);
+    cur_b' = gb.b;
+    cur_f' = cur_f.push(#enter(AddEnter(reg:, va: ga.val, ta: rfa.ty, vb: gb.val, tb: rfb.ty)));
+  };
+  (res.cur_b, res.cur_f, built)
+}

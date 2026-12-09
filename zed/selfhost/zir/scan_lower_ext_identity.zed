@@ -1,0 +1,198 @@
+//! Lifted-identity emitters that seed the scan driver's accumulator (Rust `emit_lifted_identity` and its
+//! per-atom helpers).
+//!
+//! Mirrors: crates/zed-zir/src/scan_lower_ext.rs (lifted identity)
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.scan_types.{ScanScalarCarrier};
+
+import zir.scan_plan.{AtomicCombiner, ScanIdentity, ScanPlan};
+
+import zir.scan_lower_emitter.{ScanEmitter, scan_emitter_emit_const, scan_emitter_emit_prim};
+
+import zir.scan_lower_ext.{emit_semiring_const, emit_semiring_one, emit_semiring_zero};
+
+import zir.scan_lower_ext_types.{
+  atomic_lifted_type,
+  atomic_state_type,
+  combiner_lifted_type,
+  scalar_zir_type,
+};
+
+import num.float.{F32_POS_INF_BITS, F32_SIGN_MASK, F64_POS_INF_BITS, F64_SIGN_MASK, canon_f64_from_bits};
+
+import num.float32.{canon_f32_from_bits};
+
+import span.types.{Span};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Emits the lifted identity of the whole combiner; tupled combiners lift each slot of [seed].
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [plan]: Scan plan.
+/// - [seed]: User seed value (state type).
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, lifted_identity)`.
+emit_lifted_identity(e: ScanEmitter, region: RegionId, plan: ScanPlan, seed: ValueId, span: Span) -> (
+  ScanEmitter,
+  ValueId,
+) = match plan.combiner {
+  #single(atom) -> emit_atomic_lifted_identity(e, region, atom, plan.identity, seed, span),
+  #tupled(slots) -> {
+    (e_n, slot_ids) = loop i {
+      initial em = e;
+      initial acc: [ValueId] = [];
+      while i < slots.len;
+      (em', acc') = match slots[i] {
+        #outOfBounds -> (em, acc),
+        slot -> {
+          sf = edge_fact_typed(atomic_state_type(slot.combiner));
+          (e1, slot_seed) = scan_emitter_emit_prim(em, region, #tupleGet(slot.slot_index), [seed], sf, span);
+          (e2, v) = emit_atomic_lifted_identity(e1, region, slot.combiner, slot.identity, slot_seed, span);
+          (e2, acc.push(v))
+        },
+      };
+      (em, acc)
+    };
+    tf = edge_fact_typed(combiner_lifted_type(plan.combiner));
+    scan_emitter_emit_prim(e_n, region, #tupleMake, slot_ids, tf, span)
+  },
+};
+
+/// Emits `0..states` as integer constants.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [states]: State count.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, constants)`.
+local emit_state_range(e: ScanEmitter, region: RegionId, states: int, span: Span) -> (
+  ScanEmitter,
+  [ValueId],
+) = loop s {
+  initial em = e;
+  initial acc: [ValueId] = [];
+  while s < states;
+  (em', acc') = {
+    (e1, v) = scan_emitter_emit_const(em, region, #int(s), edge_fact_typed(#int), span);
+    (e1, acc.push(v))
+  };
+  (em, acc)
+};
+
+/// Emits the lifted identity of one atomic combiner.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [atom]: Atomic combiner.
+/// - [identity]: Slot identity.
+/// - [slot_seed]: Slot seed (used when there is no identity).
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, lifted_identity)`: `(1̄, 0̄)` for affine maps, the `(dim+1)²` identity matrix, or the identity
+/// state map.
+local emit_atomic_lifted_identity(
+  e: ScanEmitter,
+  region: RegionId,
+  atom: AtomicCombiner,
+  identity: ScanIdentity,
+  slot_seed: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) = match atom {
+  #directMonoid(_, carrier) -> emit_direct_monoid_identity(e, region, carrier, identity, slot_seed, span),
+  #affineLinear(semiring, carrier) -> {
+    (e1, one) = emit_semiring_one(e, region, semiring, carrier, span);
+    (e2, zero) = emit_semiring_zero(e1, region, semiring, carrier, span);
+    scan_emitter_emit_prim(
+      e2,
+      region,
+      #tupleMake,
+      [one, zero],
+      edge_fact_typed(atomic_lifted_type(atom)),
+      span,
+    )
+  },
+  #matrixAffine(semiring, carrier, dim) -> {
+    side = dim + 1;
+    (e1, one) = emit_semiring_one(e, region, semiring, carrier, span);
+    (e2, zero) = emit_semiring_zero(e1, region, semiring, carrier, span);
+    cells = loop r {
+      initial acc: [ValueId] = [];
+      while r < side;
+      acc' = loop c {
+        initial row = acc;
+        while c < side;
+        row' = row.push(if r == c then one else zero);
+        row
+      };
+      acc
+    };
+    scan_emitter_emit_prim(e2, region, #arrayMake, cells, edge_fact_typed(atomic_lifted_type(atom)), span)
+  },
+  #finiteStateMap(states) -> {
+    (e1, entries) = emit_state_range(e, region, states, span);
+    scan_emitter_emit_prim(e1, region, #arrayMake, entries, edge_fact_typed(atomic_lifted_type(atom)), span)
+  },
+  #sequentialFallback(_) -> (e, slot_seed),
+};
+
+/// Emits the identity of a direct monoid: the seed when there is none, `±inf` constants for float
+/// `min`/`max`, and `-1`, `0`, or `1` of the carrier otherwise.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [carrier]: Scalar carrier.
+/// - [identity]: Monoid identity.
+/// - [slot_seed]: Slot seed.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, identity_value)`.
+local emit_direct_monoid_identity(
+  e: ScanEmitter,
+  region: RegionId,
+  carrier: ScanScalarCarrier,
+  identity: ScanIdentity,
+  slot_seed: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  inf: #none | #some(bool) = match identity {
+    #floatPosInf -> #some(true),
+    #floatNegInf -> #some(false),
+    _ -> #none,
+  };
+  val = match identity {
+    #intOne -> 1,
+    #ratOne -> 1,
+    #boolTrue -> 1,
+    #floatOne -> 1,
+    #intMinusOne -> -1,
+    _ -> 0,
+  };
+  match identity {
+    #noIdentity -> (e, slot_seed),
+    _ -> match inf {
+      #some(pos) -> {
+        cv: ConstVal = if carrier == #f32 then #f32(
+          canon_f32_from_bits(if pos then F32_POS_INF_BITS else F32_POS_INF_BITS + F32_SIGN_MASK),
+        ) else #f64(canon_f64_from_bits(if pos then F64_POS_INF_BITS else F64_POS_INF_BITS + F64_SIGN_MASK));
+        scan_emitter_emit_const(e, region, cv, edge_fact_typed(scalar_zir_type(carrier)), span)
+      },
+      #none -> emit_semiring_const(e, region, carrier, val, span),
+    },
+  }
+}

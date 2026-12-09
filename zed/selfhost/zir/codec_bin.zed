@@ -1,0 +1,352 @@
+//! Versioned, self-contained binary encoder and decoder entry points for canonical [ZirModule].
+//!
+//! 1-to-1 port of `crates/zed-zir/src/codec_bin.rs`. The format constants, [SymEncoder], `write_type`,
+//! `collect_type_syms`, and `write_const_val` live in `zir.codec_bin_wire`; node, region, and function tables
+//! are written by `zir.codec_bin_nodes`; decoding is done by `zir.codec_bin_dec`.
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin.rs
+
+import zir.codec_bin_dec.{decode_binary_impl};
+
+import zir.codec_bin_nodes.{write_funcs, write_nodes, write_regions};
+
+import zir.codec_bin_wire.{
+  SymEncoder,
+  BINARY_FLAGS_DDG_RANKS,
+  BINARY_FLAGS_FULL,
+  BINARY_FLAGS_KEYPATHS,
+  BINARY_FLAGS_PAR_FORK,
+  BINARY_FLAGS_PLANS,
+  BINARY_FLAGS_REMAPS,
+  BINARY_MAGIC,
+  BINARY_VERSION,
+  collect_type_syms,
+  sym_encoder_lookup,
+  sym_encoder_new,
+  sym_encoder_record,
+  write_bool,
+  write_bytes_raw,
+  write_const_val,
+  write_int,
+  write_len,
+  write_opt_int,
+  write_opt_u32,
+  write_str_prefixed,
+  write_type,
+  write_u16,
+  write_u32,
+  write_u64,
+  write_u8,
+};
+
+import zir.ddg_codec.{write_attached_plans, write_ddg_ranks};
+
+import zir.error.{CodecError};
+
+import zir.facts.{CostHint, DomainSummary, EdgeFact};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_has_attached_plans, zir_has_par_fork_plans};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.keypath_codec.{collect_keypath_syms, write_keypaths};
+
+import zir.par_fork_codec.{write_par_fork_section_bin};
+
+import zir.remap_codec.{collect_remap_syms, write_remaps};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+/// Computes the header flags: one bit per non-empty optional section.
+///
+/// ## Params
+/// - [m]: Module to encode.
+///
+/// ## Returns
+/// Flags word (`BINARY_FLAGS_FULL` plus the set section bits).
+local module_flags(m: ZirModule) -> int {
+  // Each section bit is distinct, so addition equals bitwise or.
+  f0 = BINARY_FLAGS_FULL;
+  f1 = if m.keypaths.len > 0 { f0 + BINARY_FLAGS_KEYPATHS } else { f0 };
+  f2 = if m.remaps.len > 0 { f1 + BINARY_FLAGS_REMAPS } else { f1 };
+  f3 = if m.ddg_ranks.len > 0 { f2 + BINARY_FLAGS_DDG_RANKS } else { f2 };
+  f4 = if zir_has_attached_plans(m) { f3 + BINARY_FLAGS_PLANS } else { f3 };
+  if zir_has_par_fork_plans(m) { f4 + BINARY_FLAGS_PAR_FORK } else { f4 }
+}
+
+/// Appends the optional sections whose content is non-empty, in flag-bit order.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module to encode.
+/// - [interner]: StringInterner used to render attached plans.
+/// - [syms]: Collected symbol table.
+///
+/// ## Returns
+/// Extended byte buffer.
+local write_optional_sections(out: [int], m: ZirModule, interner: StringInterner, syms: SymEncoder) -> [int] {
+  o1 = if m.keypaths.len > 0 { write_keypaths(out, m, syms) } else { out };
+  o2 = if m.remaps.len > 0 { write_remaps(o1, m, syms) } else { o1 };
+  o3 = if m.ddg_ranks.len > 0 { write_ddg_ranks(o2, m) } else { o2 };
+  o4 = if zir_has_attached_plans(m) { write_attached_plans(o3, m, interner) } else { o3 };
+  if zir_has_par_fork_plans(m) { write_par_fork_section_bin(o4, m) } else { o4 }
+}
+
+/// Encodes [m] into a self-contained versioned binary byte stream.
+///
+/// ## Params
+/// - [m]: Module to encode.
+/// - [interner]: StringInterner resolving every symbol in [m].
+///
+/// ## Returns
+/// Encoded bytes (`0..=255` each).
+///
+/// ## Fails
+/// `#validation(#edgeFactTableMismatch(..))`, `#validation(#nodeSpanTableMismatch(..))`, and node-table
+/// errors.
+encode_binary(m: ZirModule, interner: StringInterner) -> [int] | #err(CodecError) {
+  if m.edge_facts.len != m.values.len {
+    #err(#validation(#edgeFactTableMismatch(m.values.len, m.edge_facts.len)))
+  } else if m.node_spans.len != m.nodes.len {
+    #err(#validation(#nodeSpanTableMismatch(m.nodes.len, m.node_spans.len)))
+  } else {
+    syms = collect_module_syms(m, sym_encoder_new());
+    // Header: magic, version, flags.
+    head = write_u16(write_u16(write_bytes_raw([], BINARY_MAGIC), BINARY_VERSION), module_flags(m));
+    pre = write_sym_table(head, syms, interner);
+    core = write_values(write_consts(write_opt_u32(pre, m.entry), m, syms), m, syms);
+    match write_nodes(core, m, syms) {
+      #err(e) -> #err(e),
+      o1 -> write_optional_sections(write_funcs(write_regions(o1, m), m, syms), m, interner, syms),
+    }
+  }
+}
+
+/// Decodes and structurally validates a [ZirModule] from a versioned binary stream.
+///
+/// ## Params
+/// - [bytes]: Encoded bytes.
+/// - [interner]: StringInterner that receives every decoded symbol.
+///
+/// ## Returns
+/// `(interner, module)`.
+///
+/// ## Fails
+/// Every [CodecError] reported by `decode_binary_impl`.
+decode_binary(bytes: [int], interner: StringInterner) -> (StringInterner, ZirModule) | #err(CodecError) {
+  decode_binary_impl(bytes, interner)
+}
+
+/// Records the symbols referenced by one node kind.
+///
+/// ## Params
+/// - [m]: Module owning the else-arm pool.
+/// - [kind]: Node kind.
+/// - [syms]: Symbol table so far.
+///
+/// ## Returns
+/// Updated symbol table.
+local collect_node_syms(m: ZirModule, kind: NodeKind, syms: SymEncoder) -> SymEncoder {
+  match kind {
+    #prim(#atomWrap(s)) -> sym_encoder_record(syms, s),
+    #prim(#atomIs(s)) -> sym_encoder_record(syms, s),
+    #prim(#recordGet(s)) -> sym_encoder_record(syms, s),
+    #prim(#recordWith(s)) -> sym_encoder_record(syms, s),
+    #portCall(s, _) -> sym_encoder_record(syms, s),
+    #elseHandle(_, arms, _) -> match zir_else_arms(m, arms) {
+      // A malformed span records nothing, as in the Rust `unwrap_or(&[])`.
+      #none -> syms,
+      #some(xs) -> loop i {
+        initial .acc = syms;
+        while i < xs.len;
+        acc' = match xs[i] { #outOfBounds -> acc, a -> sym_encoder_record(acc, a.atom) };
+      }.acc,
+    },
+    _ -> syms,
+  }
+}
+
+/// Records every symbol of [m] in first-use order: consts, value names, edge-fact types, nodes, functions,
+/// keypaths, then remaps.
+///
+/// ## Params
+/// - [m]: Module to scan.
+/// - [syms]: Initial symbol table.
+///
+/// ## Returns
+/// Updated symbol table.
+collect_module_syms(m: ZirModule, syms: SymEncoder) -> SymEncoder {
+  s1 = loop i {
+    initial .acc = syms;
+    while i < m.consts.len;
+    acc' = match m.consts[i] { #outOfBounds -> acc, #atom(s) -> sym_encoder_record(acc, s), _ -> acc };
+  }.acc;
+  s2 = loop i {
+    initial .acc = s1;
+    while i < m.values.len;
+    acc' = match m.values[i] {
+      #outOfBounds -> acc,
+      d -> match d.name { #some(s) -> sym_encoder_record(acc, s), #none -> acc },
+    };
+  }.acc;
+  s3 = loop i {
+    initial .acc = s2;
+    while i < m.edge_facts.len;
+    acc' = match m.edge_facts[i] { #outOfBounds -> acc, f -> collect_type_syms(f.ty, acc) };
+  }.acc;
+  s4 = loop i {
+    initial .acc = s3;
+    while i < m.nodes.len;
+    acc' = match m.nodes[i] { #outOfBounds -> acc, n -> collect_node_syms(m, n.kind, acc) };
+  }.acc;
+  s5 = loop i {
+    initial .acc = s4;
+    while i < m.funcs.len;
+    acc' = match m.funcs[i] { #outOfBounds -> acc, f -> sym_encoder_record(acc, f.name) };
+  }.acc;
+  collect_remap_syms(m, collect_keypath_syms(m, s5))
+}
+
+/// Writes the symbol table: count, then each symbol's UTF-8 text with a length prefix.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [syms]: Collected symbol table.
+/// - [interner]: StringInterner resolving each symbol.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_sym_table(out: [int], syms: SymEncoder, interner: StringInterner) -> [int] {
+  loop i {
+    initial .acc = write_len(out, syms.order.len);
+    while i < syms.order.len;
+    acc' = match syms.order[i] {
+      #outOfBounds -> acc,
+      s -> write_str_prefixed(acc, interner_resolve_or_empty(interner, s)),
+    };
+  }.acc
+}
+
+/// Writes the constant table: count, then each constant.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module to encode.
+/// - [syms]: Collected symbol table.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_consts(out: [int], m: ZirModule, syms: SymEncoder) -> [int] {
+  loop i {
+    initial .acc = write_len(out, m.consts.len);
+    while i < m.consts.len;
+    acc' = match m.consts[i] { #outOfBounds -> acc, c -> write_const_val(acc, c, syms) };
+  }.acc
+}
+
+/// Writes the value table: region, origin, optional name, then the edge fact of each value.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module to encode (edge-fact table already checked to match).
+/// - [syms]: Collected symbol table.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_values(out: [int], m: ZirModule, syms: SymEncoder) -> [int] {
+  loop i {
+    initial .acc = write_len(out, m.values.len);
+    while i < m.values.len;
+    acc' = match m.values[i] {
+      #outOfBounds -> acc,
+      d -> {
+        // Origin tag `0` region parameter, `1` node output, each followed by two `u32`s.
+        o1 = match d.origin {
+          #regionParam(r, idx) -> write_u32(write_u32(write_u8(write_u32(acc, d.region), 0), r), idx),
+          #nodeOutput(n, idx) -> write_u32(write_u32(write_u8(write_u32(acc, d.region), 1), n), idx),
+        };
+        name = match d.name { #none -> #none, #some(s) -> #some(sym_encoder_lookup(syms, s)) };
+        o2 = write_opt_u32(o1, name);
+        match m.edge_facts[i] { #outOfBounds -> o2, f -> write_edge_fact(o2, f, syms) }
+      },
+    };
+  }.acc
+}
+
+/// Writes a [CostHint] tag and payload.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [cost]: Cost hint.
+///
+/// ## Returns
+/// Extended byte buffer.
+local write_cost_hint(out: [int], cost: CostHint) -> [int] {
+  match cost {
+    #unknown -> write_u8(out, 0),
+    #constant(c) -> write_u64(write_u8(out, 1), c),
+    #linear -> write_u8(out, 2),
+    #linearLog -> write_u8(out, 3),
+    #bounded(work, alloc) -> write_u64(write_u64(write_u8(out, 4), work), alloc),
+    #workSpan(lb, ub, depth, alloc, sup) -> {
+      o1 = write_u64(write_u64(write_u64(write_u8(out, 5), lb), ub), depth);
+      write_bool(write_u64(o1, alloc), sup)
+    },
+  }
+}
+
+/// Writes one [EdgeFact]: type, optional domain, alias class, purity, cost, optional fact address.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [fact]: Edge fact.
+/// - [syms]: Collected symbol table.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_edge_fact(out: [int], fact: EdgeFact, syms: SymEncoder) -> [int] {
+  o1 = write_type(out, fact.ty, syms);
+  o2 = match fact.domain { #none -> write_u8(o1, 0), dom -> write_domain(write_u8(o1, 1), dom) };
+  o3 = match fact.alias {
+    #unknown -> write_u8(o2, 0),
+    #unique -> write_u8(o2, 1),
+    #shared -> write_u8(o2, 2),
+    #borrowed -> write_u8(o2, 3),
+    #region(rid) -> write_u32(write_u8(o2, 4), rid),
+  };
+  o4 = write_u8(o3, match fact.purity { #pure -> 0, #readOnly -> 1, #impure -> 2 });
+  o5 = write_cost_hint(o4, fact.cost);
+  // The fact address is a raw 32-byte digest with no length prefix.
+  match fact.fact_addr {
+    #none -> write_u8(o5, 0),
+    addr -> write_bytes_raw(write_u8(o5, 1), addr.digest.bytes),
+  }
+}
+
+/// Writes a [DomainSummary]: bottom flag, optional interval, optional congruence, optional finite set.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [dom]: Domain summary.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_domain(out: [int], dom: DomainSummary) -> [int] {
+  o1 = write_bool(out, dom.is_bottom);
+  o2 = match dom.interval {
+    #none -> write_u8(o1, 0),
+    iv -> write_opt_int(write_opt_int(write_u8(o1, 1), iv.lo), iv.hi),
+  };
+  o3 = match dom.congruence {
+    #none -> write_u8(o2, 0),
+    c -> write_int(write_int(write_u8(o2, 1), c.rem), c.modulus),
+  };
+  match dom.finite_set {
+    #none -> write_u8(o3, 0),
+    #some(set) -> loop i {
+      initial .acc = write_len(write_u8(o3, 1), set.len);
+      while i < set.len;
+      acc' = match set[i] { #outOfBounds -> acc, v -> write_int(acc, v) };
+    }.acc,
+  }
+}

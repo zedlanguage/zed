@@ -1,0 +1,390 @@
+//! Static aliasing refinement (`#unique`, `#borrowed`, `#shared`) for Perceus RC plans.
+//!
+//! Mirrors: crates/zed-zir/src/rc_alias.rs
+//!
+//! Mirrors `crates/zed-zir/src/rc_alias.rs` 1-to-1 in pure `SyntaxMode::DotAssign`. Runs two $O(V + E)$
+//! passes over the region forest:
+//! 1. Top-down preorder pass marking freshly-allocated values `#unique`, borrowed parameters `#borrowed`,
+//!    duplicated values `#shared`, and forwarding `#unique`/`#shared` across `#owned` `Gamma` inputs.
+//! 2. Bottom-up postorder pass proving `#unique` on `Gamma`/`ElseHandle` outputs when every contributing
+//!    branch yields a statically `#unique` value.
+
+import zir.facts.{AliasClass, EdgeFact, edge_fact_unknown};
+
+import zir.ir.{
+  Node,
+  Region,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+import zir.prim_meta.{prim_produces_unique};
+
+import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs, value_needs_rc};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, RegionRcPlan, rc_plan_alias, region_rc_plan_empty};
+
+import zir.rc_plan.{OwnershipMode};
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+/// Returns `true` iff [a] is `#unknown`.
+local alias_is_unknown(a: AliasClass) -> bool {
+  match a { #unknown -> true, _ -> false }
+}
+
+/// Returns `true` iff [a] is `#unique`.
+local alias_is_unique(a: AliasClass) -> bool {
+  match a { #unique -> true, _ -> false }
+}
+
+/// Returns `true` iff [a] is `#shared`.
+local alias_is_shared(a: AliasClass) -> bool {
+  match a { #shared -> true, _ -> false }
+}
+
+/// Updates slot [idx] of [xs] to [val] at `RC=1` without capturing [xs] in `else`.
+local set_alias(xs: [AliasClass], idx: int, val: AliasClass) -> [AliasClass] {
+  if idx < 0 || idx >= xs.len { xs } else {
+    empty: [AliasClass] = [];
+    xs.set(idx, val) else #outOfBounds -> empty
+  }
+}
+
+/// Reads slot [idx] of [xs] safely with `#unknown` fallback (zero atom-swallowing).
+local get_alias(xs: [AliasClass], idx: int) -> AliasClass {
+  def_a: AliasClass = #unknown;
+  if idx < 0 || idx >= xs.len { def_a } else { xs[idx] else #outOfBounds -> def_a }
+}
+
+/// Sanitizes an untrusted input [EdgeFact]'s alias class: `#unique` must be proven by alias refinement rather
+/// than trusted from input IR.
+///
+/// Mirrors `crates/zed-zir/src/rc_alias.rs::input_alias`.
+///
+/// ## Params
+/// - [f]: Input [EdgeFact].
+///
+/// ## Returns
+/// `#unknown` when `f.alias` is `#unique`, else `f.alias`.
+input_alias(f: EdgeFact) -> AliasClass {
+  match f.alias { #unique -> #unknown, other -> other }
+}
+
+/// Writes proven static [AliasClass] refinements (`#unique`, `#borrowed`, `#shared`) from [plan] onto
+/// `m.edge_facts`.
+///
+/// Mirrors `crates/zed-zir/src/rc_alias.rs::apply_alias_facts`.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [plan]: Finalized [ModuleRcPlan].
+///
+/// ## Returns
+/// Updated [ZirModule] with non-`#unknown` alias facts written onto `edge_facts`.
+apply_alias_facts(m: ZirModule, plan: ModuleRcPlan) -> ZirModule {
+  def_ef: EdgeFact = edge_fact_unknown();
+  updated = loop idx {
+    initial .acc: [EdgeFact] = [];
+    while idx < m.edge_facts.len;
+    ef = m.edge_facts[idx] else #outOfBounds -> def_ef;
+    al = rc_plan_alias(plan, idx);
+    acc' = acc.push(if alias_is_unknown(al) then ef else ef with { alias = al });
+  }.acc;
+  m with { edge_facts = updated }
+}
+
+/// Returns `true` iff `m.regions[rid].results[out_idx]` is currently marked `#unique`.
+local region_result_unique(m: ZirModule, rid: RegionId, out_idx: int, aliases: [AliasClass]) -> bool {
+  if rid < 0 || rid >= m.regions.len || out_idx < 0 { false } else {
+    def_reg: Region = def_empty_region();
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    if out_idx >= reg.results.len { false } else {
+      v = reg.results[out_idx] else #outOfBounds -> -1;
+      alias_is_unique(get_alias(aliases, v))
+    }
+  }
+}
+
+/// Returns `true` iff node output `(kind, out_idx)` statically produces a fresh unaliased heap object.
+///
+/// Mirrors `crates/zed-zir/src/rc_alias.rs::node_produces_unique`.
+local node_produces_unique(m: ZirModule, kind: NodeKind, out_idx: int, aliases: [AliasClass]) -> bool {
+  empty_r: [RegionId] = [];
+  empty_a: [ElseArm] = [];
+  def_arm: ElseArm = ElseArm(atom: sym_id(0), handler: 0);
+  match kind {
+    #lambda(_, _, _) -> true,
+    #constVal(_) -> false,
+    #prim(op) -> prim_produces_unique(op),
+    #portCall(_, #read) -> true,
+    #portCall(_, #sync) -> true,
+    #gamma(branches) -> {
+      brs = match zir_region_pool_slice(m, branches) { #none -> empty_r, #some(bs) -> bs };
+      if brs.len == 0 { false } else {
+        loop i {
+          initial .ok = true;
+          while i < brs.len && ok;
+          br = brs[i] else #outOfBounds -> -1;
+          if !region_result_unique(m, br, out_idx, aliases) {
+            ok' = false;
+          };
+        }.ok
+      }
+    },
+    #elseHandle(body, arms, default_arm) -> if !region_result_unique(m, body, out_idx, aliases) {
+      false
+    } else {
+      arm_list = match zir_else_arms(m, arms) { #none -> empty_a, #some(xs) -> xs };
+      arms_ok = loop i {
+        initial .ok = true;
+        while i < arm_list.len && ok;
+        arm = arm_list[i] else #outOfBounds -> def_arm;
+        if !region_result_unique(m, arm.handler, out_idx, aliases) {
+          ok' = false;
+        };
+      }.ok;
+      if !arms_ok { false } else {
+        match default_arm { #none -> true, #some(dr) -> region_result_unique(m, dr, out_idx, aliases) }
+      }
+    },
+    _ -> false,
+  }
+}
+
+/// Refines parameter and node-output alias classes locally within region [rid].
+///
+/// Mirrors `crates/zed-zir/src/rc_alias.rs::refine_region_local_aliases`.
+local refine_region_local_aliases(
+  m: ZirModule,
+  rid: RegionId,
+  param_modes: [OwnershipMode],
+  entry_ops: [RcOp],
+  was_duped: BitSet,
+  aliases: [AliasClass],
+) -> [AliasClass] {
+  if rid < 0 || rid >= m.regions.len { aliases } else {
+    def_reg: Region = def_empty_region();
+    def_nd: Node = def_empty_node();
+    def_op: RcOp = #dup(0);
+    def_mode: OwnershipMode = #owned;
+    empty_v: [ValueId] = [];
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    // Track values entering via `#restitute` so they stay `#owned`, not `#borrowed`.
+    rest_set = loop i {
+      initial .bs = bitset_with_capacity(m.values.len);
+      while i < entry_ops.len;
+      op = entry_ops[i] else #outOfBounds -> def_op;
+      rv = match op { #restitute(v, _, _) -> v, _ -> -1 };
+      if rv >= 0 {
+        (b2, _) = bitset_insert(bs, rv);
+        bs' = b2;
+      };
+    }.bs;
+    // Refine region parameters.
+    a1 = loop idx {
+      initial .al = aliases;
+      while idx < reg.params.len;
+      p = reg.params[idx] else #outOfBounds -> -1;
+      if value_needs_rc(m, p) {
+        cur = get_alias(al, p);
+        is_rest = bitset_contains(rest_set, p);
+        is_borr = idx < param_modes.len && (param_modes[idx] else #outOfBounds -> def_mode) == #borrowed;
+        refined: AliasClass = if is_borr && !is_rest { #borrowed } else if bitset_contains(was_duped, p) {
+          #shared
+        } else { cur };
+        al' = set_alias(al, p, refined);
+      };
+    }.al;
+    // Refine node outputs inside `rid`.
+    loop ni {
+      initial .al = a1;
+      while ni < reg.nodes.len;
+      nid = reg.nodes[ni] else #outOfBounds -> -1;
+      if nid >= 0 && nid < m.nodes.len {
+        nd = m.nodes[nid] else #outOfBounds -> def_nd;
+        is_const = match nd.kind { #constVal(_) -> true, _ -> false };
+        outs = match zir_node_outputs(m, nid) { #none -> empty_v, #some(vs) -> vs };
+        al' = loop oi {
+          initial .cur = al;
+          while oi < outs.len;
+          ov = outs[oi] else #outOfBounds -> -1;
+          if value_needs_rc(m, ov) {
+            refined: AliasClass = if bitset_contains(was_duped, ov) || is_const {
+              #shared
+            } else if node_produces_unique(m, nd.kind, oi, cur) { #unique } else {
+              match zir_edge_fact(m, ov) { #none -> #unknown, #some(ef) -> input_alias(ef) }
+            };
+            cur' = set_alias(cur, ov, refined);
+          };
+        }.cur;
+      };
+    }.al
+  }
+}
+
+/// Marks branch parameter `slot` of [rid] with [alias] unless `#unique` was duped.
+local mark_param_alias(
+  m: ZirModule,
+  rid: RegionId,
+  slot: int,
+  alias: AliasClass,
+  was_duped: BitSet,
+  aliases: [AliasClass],
+) -> [AliasClass] {
+  if rid < 0 || rid >= m.regions.len || slot < 0 { aliases } else {
+    def_reg: Region = def_empty_region();
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    if slot >= reg.params.len { aliases } else {
+      p = reg.params[slot] else #outOfBounds -> -1;
+      keep = alias_is_shared(alias) || !bitset_contains(was_duped, p);
+      if keep { set_alias(aliases, p, alias) } else { aliases }
+    }
+  }
+}
+
+/// Propagates `#unique` and `#shared` alias classes from `#owned` `Gamma` forwarded inputs down into each
+/// branch region's corresponding parameter slot.
+///
+/// Mirrors `crates/zed-zir/src/rc_alias.rs::propagate_unique_to_children`.
+local propagate_unique_to_children(
+  m: ZirModule,
+  rid: RegionId,
+  borrows: BorrowPlan,
+  was_duped: BitSet,
+  aliases: [AliasClass],
+) -> [AliasClass] {
+  if rid < 0 || rid >= m.regions.len { aliases } else {
+    def_reg: Region = def_empty_region();
+    def_nd: Node = def_empty_node();
+    def_mode: OwnershipMode = #borrowed;
+    empty_v: [ValueId] = [];
+    empty_r: [RegionId] = [];
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    loop ni {
+      initial .al = aliases;
+      while ni < reg.nodes.len;
+      nid = reg.nodes[ni] else #outOfBounds -> -1;
+      if nid >= 0 && nid < m.nodes.len {
+        nd = m.nodes[nid] else #outOfBounds -> def_nd;
+        al' = match nd.kind {
+          #gamma(branches) -> {
+            ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(vs) -> vs };
+            modes = borrow_plan_node_inputs(borrows, nid);
+            brs = match zir_region_pool_slice(m, branches) { #none -> empty_r, #some(bs) -> bs };
+            loop slot {
+              initial .cur = al;
+              while slot + 1 < ins.len;
+              fwd = ins[slot + 1] else #outOfBounds -> -1;
+              is_owned = slot + 1 < modes.len && (modes[slot + 1] else #outOfBounds -> def_mode) == #owned;
+              if is_owned {
+                fwd_al = get_alias(cur, fwd);
+                duped_or_shared = bitset_contains(was_duped, fwd) || alias_is_shared(fwd_al);
+                prop: #none | #some(AliasClass) = if duped_or_shared {
+                  #some(#shared)
+                } else if alias_is_unique(fwd_al) { #some(#unique) } else { #none };
+                cur' = match prop {
+                  #none -> cur,
+                  #some(pal) -> loop bi {
+                    initial .ca = cur;
+                    while bi < brs.len;
+                    ca' = mark_param_alias(m, brs[bi] else #outOfBounds -> -1, slot, pal, was_duped, ca);
+                  }.ca,
+                };
+              };
+            }.cur
+          },
+          _ -> al,
+        };
+      };
+    }.al
+  }
+}
+
+/// Runs the two-pass preorder + postorder alias refinement over [m], returning the dense refined
+/// `[AliasClass]` array indexed by `ValueId`.
+///
+/// Mirrors `crates/zed-zir/src/rc_alias.rs::refine_all_aliases`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [lv]: Precomputed [ModuleLiveness].
+/// - [borrows]: Inferred [BorrowPlan].
+/// - [regions]: Dense per-region RC plans indexed by `RegionId`.
+/// - [regions_present]: Presence mask aligned 1-to-1 with [regions].
+/// - [was_duped]: Bitset of values that received at least one `#dup`.
+/// - [aliases]: Initial dense `[AliasClass]` table (length `m.values.len`).
+///
+/// ## Returns
+/// Refined dense `[AliasClass]` table.
+refine_all_aliases(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  borrows: BorrowPlan,
+  regions: [RegionRcPlan],
+  regions_present: [bool],
+  was_duped: BitSet,
+  aliases: [AliasClass],
+) -> [AliasClass] {
+  def_rp = region_rc_plan_empty(0);
+  def_reg: Region = def_empty_region();
+  def_nd: Node = def_empty_node();
+  empty_v: [ValueId] = [];
+  po_len = lv.region_postorder.len;
+  // Pass 1 (preorder = reverse postorder): refine local aliases and propagate into Gamma children.
+  a1 = loop i {
+    initial .al = aliases;
+    while i < po_len;
+    rid = lv.region_postorder[po_len - 1 - i] else #outOfBounds -> -1;
+    has = rid >= 0
+      && rid < regions.len
+      && rid < regions_present.len
+      && (regions_present[rid] else #outOfBounds -> false);
+    if has {
+      rplan = regions[rid] else #outOfBounds -> def_rp;
+      al1 = refine_region_local_aliases(m, rid, rplan.param_modes, rplan.entry_ops, was_duped, al);
+      al' = propagate_unique_to_children(m, rid, borrows, was_duped, al1);
+    };
+  }.al;
+  // Pass 2 (postorder): prove `#unique` on `Gamma`/`ElseHandle` outputs from branch results.
+  loop i {
+    initial .al = a1;
+    while i < po_len;
+    rid = lv.region_postorder[i] else #outOfBounds -> -1;
+    if rid >= 0 && rid < m.regions.len {
+      reg = m.regions[rid] else #outOfBounds -> def_reg;
+      al' = loop ni {
+        initial .cur = al;
+        while ni < reg.nodes.len;
+        nid = reg.nodes[ni] else #outOfBounds -> -1;
+        if nid >= 0 && nid < m.nodes.len {
+          nd = m.nodes[nid] else #outOfBounds -> def_nd;
+          outs = match zir_node_outputs(m, nid) { #none -> empty_v, #some(vs) -> vs };
+          cur' = loop oi {
+            initial .ca = cur;
+            while oi < outs.len;
+            ov = outs[oi] else #outOfBounds -> -1;
+            fresh = value_needs_rc(m, ov) && !bitset_contains(was_duped, ov);
+            if fresh && node_produces_unique(m, nd.kind, oi, ca) {
+              ca' = set_alias(ca, ov, #unique);
+            };
+          }.ca;
+        };
+      }.cur;
+    };
+  }.al
+}

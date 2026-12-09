@@ -1,0 +1,300 @@
+//! Dual-number closure (`NodeKind::#lambda`) translation for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/ctrl_lambda.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/ctrl_lambda.rs 1-to-1: packs captured outer values as
+//! `[cap_p.., cap_t..]`, constructs dual body parameters `[call_p.., call_t.., cap_p.., cap_t..]`, emits dual
+//! closure `ZirType::#func`, and queues the closure body on `JvpState.worklist`.
+
+import zir.ad_jvp.carrier.{dual_function_zir_type, tangent_zir_type};
+
+import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
+
+import zir.ad_jvp.jvp_emit.{jb_create_region, jb_expect_1};
+
+import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_lambda};
+
+import zir.ad_jvp.shared.{attach_not_diff_atom, is_differentiable_zir_type, type_has_atom_union};
+
+import zir.ad_jvp.state.{
+  DualRegionJob,
+  JvpState,
+  LambdaDualMode,
+  jvp_is_region_kinky,
+  jvp_lookup_dual,
+  jvp_record_dual,
+};
+
+import zir.ad_jvp.types.{TangentVal, jvp_config_not_diff_atom};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.arr.{concat_ints};
+
+import zir.builder.{ParamSpec, param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir.{Region, zir_edge_fact};
+
+import span.types.{Span};
+
+/// Collected dual capture values and static types for a `Lambda` node.
+///
+/// ## Fields
+/// - [st]: updated [JvpState].
+/// - [all_caps]: combined `[cap_p.., cap_t..]` captured `ValueId`s.
+/// - [cap_p_tys]: dualized primal capture types.
+/// - [cap_t_tys]: capture tangent types.
+local struct LambdaCaptures { st: JvpState, all_caps: [int], cap_p_tys: [ZirType], cap_t_tys: [ZirType] }
+
+/// Constructed parameter specifications and return types for a dual `Lambda` body.
+///
+/// ## Fields
+/// - [call_p_tys]: dualized call parameter types.
+/// - [call_t_tys]: call parameter tangent types.
+/// - [orig_res_tys]: dualized primal result types.
+/// - [specs]: full `[call_p.., call_t.., cap_p.., cap_t..]` parameter specs.
+local struct LambdaBodySpecs {
+  call_p_tys: [ZirType],
+  call_t_tys: [ZirType],
+  orig_res_tys: [ZirType],
+  specs: [ParamSpec],
+}
+
+/// Translates a `NodeKind::#lambda` closure into its dual-number closure and queued body.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_lambda.rs::translate_lambda` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: enclosing JVP `RegionId`.
+/// - [nid]: source `Lambda` `NodeId`.
+/// - [body]: source closure body `RegionId`.
+/// - [param_count]: original call parameter count.
+/// - [result_count]: original result count.
+/// - [captures]: captured outer `ValueId`s.
+/// - [outputs]: source output `ValueId` list (expected length 1).
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [JvpState].
+translate_lambda(
+  st: JvpState,
+  jvp_rid: int,
+  nid: int,
+  body: int,
+  param_count: int,
+  result_count: int,
+  captures: [int],
+  outputs: [int],
+  span: Span,
+) -> JvpState {
+  ex = jb_expect_1(st.builder, outputs, nid, "Lambda expects 1 output");
+  st1 = st with { builder = ex[0] };
+  orig_out = ex[1];
+  caps = collect_lambda_captures(st1, jvp_rid, captures, span);
+  cap_has_kink = loop i {
+    initial .found = false;
+    while i < caps.cap_t_tys.len && !found;
+    ct = caps.cap_t_tys[i] else #outOfBounds -> #unit;
+    found' = type_has_atom_union(ct);
+  }.found;
+  may_kink = caps.st.slice_has_kinks || jvp_is_region_kinky(caps.st, body) || cap_has_kink;
+  bspecs = build_lambda_body_specs(caps.st, body, param_count, caps.cap_p_tys, caps.cap_t_tys, may_kink);
+  cr = jb_create_region(caps.st.builder, #lambda, bspecs.specs);
+  jvp_body = cr[1];
+  st2 = bind_lambda_params(
+    caps.st with { builder = cr[0] },
+    body,
+    param_count,
+    cr[2],
+    bspecs.call_p_tys,
+    bspecs.call_t_tys,
+    caps.cap_p_tys,
+    caps.cap_t_tys,
+  );
+  nd = jvp_config_not_diff_atom(st2.config);
+  dual_fn_ty = dual_function_zir_type(bspecs.call_p_tys, bspecs.orig_res_tys, may_kink, nd);
+  jvp_res_count = if result_count == 0 { 0 } else if result_count == 1 { 1 } else { result_count * 2 };
+  em = jb_emit_lambda(
+    st2.builder,
+    jvp_rid,
+    jvp_body,
+    param_count * 2,
+    jvp_res_count,
+    caps.all_caps,
+    edge_fact_typed(dual_fn_ty),
+    span,
+  );
+  st3 = jvp_record_dual(st2 with { builder = em[0] }, orig_out, em[1], #unit, #unit);
+  job = DualRegionJob(
+    orig_rid: body,
+    jvp_rid: jvp_body,
+    mode: #lambda(LambdaDualMode(orig_param_count: param_count, may_kink:)),
+  );
+  st3 with { worklist = st3.worklist.push(#dual(job)) }
+}
+
+/// Resolves and materializes dual capture pairs `[cap_p.., cap_t..]` for a `Lambda`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: enclosing JVP `RegionId`.
+/// - [captures]: captured source `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Populated [LambdaCaptures].
+local collect_lambda_captures(st: JvpState, jvp_rid: int, captures: [int], span: Span) -> LambdaCaptures {
+  nd = jvp_config_not_diff_atom(st.config);
+  built = loop i {
+    initial .jb = st.builder;
+    initial .p_caps: [int] = [];
+    initial .t_caps: [int] = [];
+    initial .cap_p_tys: [ZirType] = [];
+    initial .cap_t_tys: [ZirType] = [];
+    while i < captures.len;
+    cap = captures[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, cap);
+    pty = match zir_edge_fact(st.src, cap) {
+      #none -> #unknown,
+      #some(f) -> dualize_primal_zir_type(f.ty, st.slice_has_kinks, nd),
+    };
+    mat = materialize_tangent(jb, jvp_rid, d[1], d[2], span);
+    jb' = mat[0];
+    p_caps' = p_caps.push(d[0]);
+    t_caps' = t_caps.push(mat[1]);
+    cap_p_tys' = cap_p_tys.push(pty);
+    cap_t_tys' = cap_t_tys.push(d[2]);
+  };
+  LambdaCaptures(
+    st: st with { builder = built.jb },
+    all_caps: concat_ints(built.p_caps, built.t_caps),
+    cap_p_tys: built.cap_p_tys,
+    cap_t_tys: built.cap_t_tys,
+  )
+}
+
+/// Appends unnamed typed [ParamSpec]s for every [ZirType] in [tys] onto [specs].
+///
+/// ## Params
+/// - [specs]: destination spec list.
+/// - [tys]: parameter types to append.
+///
+/// ## Returns
+/// Extended `[ParamSpec]` array.
+local push_typed_specs(specs: [ParamSpec], tys: [ZirType]) -> [ParamSpec] = loop i {
+  initial .out = specs;
+  while i < tys.len;
+  t = tys[i] else #outOfBounds -> #unit;
+  out' = out.push(param_spec_typed(#none, t));
+}.out;
+
+/// Builds `[call_p.., call_t.., cap_p.., cap_t..]` parameter specs and dualized result types.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [body]: source closure body `RegionId`.
+/// - [m]: original call parameter count.
+/// - [cap_p_tys]: dualized primal capture types.
+/// - [cap_t_tys]: capture tangent types.
+/// - [may_kink]: `true` if closure tangents may carry `#notDifferentiable`.
+///
+/// ## Returns
+/// Populated [LambdaBodySpecs].
+local build_lambda_body_specs(
+  st: JvpState,
+  body: int,
+  m: int,
+  cap_p_tys: [ZirType],
+  cap_t_tys: [ZirType],
+  may_kink: bool,
+) -> LambdaBodySpecs {
+  nd = jvp_config_not_diff_atom(st.config);
+  reg: Region = if body >= 0 && body < st.src.regions.len {
+    st.src.regions[body] else #outOfBounds -> Region(kind: #lambda, params: [], nodes: [], results: [])
+  } else { Region(kind: #lambda, params: [], nodes: [], results: []) };
+  call = loop i {
+    initial .call_p_tys: [ZirType] = [];
+    initial .call_t_tys: [ZirType] = [];
+    while i < m && i < reg.params.len;
+    pv = reg.params[i] else #outOfBounds -> 0;
+    orig_ty = match zir_edge_fact(st.src, pv) { #none -> #unknown, #some(f) -> f.ty };
+    pty = dualize_primal_zir_type(orig_ty, st.slice_has_kinks, nd);
+    tty0 = tangent_zir_type(orig_ty);
+    tty = if may_kink then attach_not_diff_atom(tty0, nd) else tty0;
+    call_p_tys' = call_p_tys.push(pty);
+    call_t_tys' = call_t_tys.push(tty);
+  };
+  s1 = push_typed_specs([], call.call_p_tys);
+  s2 = push_typed_specs(s1, call.call_t_tys);
+  s3 = push_typed_specs(s2, cap_p_tys);
+  specs = push_typed_specs(s3, cap_t_tys);
+  orig_res_tys = loop i {
+    initial .out: [ZirType] = [];
+    while i < reg.results.len;
+    v = reg.results[i] else #outOfBounds -> 0;
+    rty = match zir_edge_fact(st.src, v) {
+      #none -> #unknown,
+      #some(f) -> dualize_primal_zir_type(f.ty, st.slice_has_kinks, nd),
+    };
+    out' = out.push(rty);
+  }.out;
+  LambdaBodySpecs(call_p_tys: call.call_p_tys, call_t_tys: call.call_t_tys, orig_res_tys:, specs:)
+}
+
+/// Binds original call and capture parameter `ValueId`s to dual JVP body parameters.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [body]: source closure body `RegionId`.
+/// - [m]: original call parameter count.
+/// - [jvp_params]: allocated JVP body parameter `ValueId`s.
+/// - [call_p_tys]: dualized call parameter types.
+/// - [call_t_tys]: call parameter tangent types.
+/// - [cap_p_tys]: dualized capture parameter types.
+/// - [cap_t_tys]: capture tangent types.
+///
+/// ## Returns
+/// Updated [JvpState].
+local bind_lambda_params(
+  st: JvpState,
+  body: int,
+  m: int,
+  jvp_params: [int],
+  call_p_tys: [ZirType],
+  call_t_tys: [ZirType],
+  cap_p_tys: [ZirType],
+  cap_t_tys: [ZirType],
+) -> JvpState {
+  orig_params: [int] = if body >= 0 && body < st.src.regions.len {
+    r: Region = st.src.regions[body]
+      else #outOfBounds -> Region(kind: #lambda, params: [], nodes: [], results: []);
+    r.params
+  } else { [] };
+  // Bind call parameters `[0..m)` -> primal `[0..m)` and tangent `[m..2m)`.
+  st1 = loop i {
+    initial .cur = st;
+    while i < m && i < orig_params.len && i < call_p_tys.len && i < call_t_tys.len && m + i < jvp_params.len;
+    orig_pv = orig_params[i] else #outOfBounds -> 0;
+    p_vid = jvp_params[i] else #outOfBounds -> 0;
+    t_vid = jvp_params[m + i] else #outOfBounds -> 0;
+    pty = call_p_tys[i] else #outOfBounds -> #unit;
+    tty = call_t_tys[i] else #outOfBounds -> #unit;
+    tan: TangentVal = if is_differentiable_zir_type(pty) then #val(t_vid) else #unit;
+    cur' = jvp_record_dual(cur, orig_pv, p_vid, tan, tty);
+  }.cur;
+  // Bind captured parameters `[m..m+c)` -> primal `[2m..2m+c)` and tangent `[2m+c..2m+2c)`.
+  c = cap_p_tys.len;
+  loop i {
+    initial .cur = st1;
+    while i < c && m + i < orig_params.len && i < cap_t_tys.len && 2 * m + c + i < jvp_params.len;
+    orig_pv = orig_params[m + i] else #outOfBounds -> 0;
+    p_vid = jvp_params[2 * m + i] else #outOfBounds -> 0;
+    t_vid = jvp_params[2 * m + c + i] else #outOfBounds -> 0;
+    pty = cap_p_tys[i] else #outOfBounds -> #unit;
+    tty = cap_t_tys[i] else #outOfBounds -> #unit;
+    tan: TangentVal = if is_differentiable_zir_type(pty) then #val(t_vid) else #unit;
+    cur' = jvp_record_dual(cur, orig_pv, p_vid, tan, tty);
+  }.cur
+}

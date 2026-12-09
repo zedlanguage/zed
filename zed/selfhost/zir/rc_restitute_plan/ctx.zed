@@ -1,0 +1,47 @@
+//! Read-only per-region inputs shared by the `Gamma` and `ElseHandle` restitution planners.
+//!
+//! Mirrors: crates/zed-zir/src/rc_restitute_plan.rs
+//!
+//! Rust `plan_region_restitutions` computes these once per region and passes them to `plan_gamma_node`,
+//! `try_gamma_tag_restitution`, and `plan_else_node` as separate arguments; here they travel together in one
+//! record.
+
+import zir.ir.{ZirModule};
+
+import zir.rc_liveness.{LastUseSite, ModuleLiveness};
+
+import zir.rc_outcomes_types.{ModuleOutcomes};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Inputs fixed for the duration of one region's planning pass.
+///
+/// ## Fields
+/// - [m]: Analyzed module.
+/// - [rid]: Region being planned.
+/// - [liveness]: Module liveness.
+/// - [outcomes]: Module failure-outcome summaries.
+/// - [node_order]: Schedule of [rid].
+/// - [owned_in_rid]: Set of values owned in [rid] (keys of the map).
+/// - [outer_last]: Local last uses of outer values tracked in [rid].
+/// - [moved_child_uses]: `RegionId -> [ValueId]` tracked values used in each child region of [rid].
+struct RegionRestituteCtx {
+  m: ZirModule,
+  rid: RegionId,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  node_order: [NodeId],
+  owned_in_rid: Map(int, bool),
+  outer_last: Map(int, LastUseSite),
+  moved_child_uses: Map(int, [ValueId]),
+}
+
+/// Tests whether [v] is owned in the planned region.
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [v]: Value handle.
+///
+/// ## Returns
+/// `true` iff [v] is in `owned_in_rid`.
+ctx_owns(c: RegionRestituteCtx, v: ValueId) -> bool = c.owned_in_rid.get(v) else #notFound -> false;

@@ -1,0 +1,153 @@
+//! Fallible primitive extraction and atom-free type tests for outcome-conditioned argument restitution
+//! (§2.4.1).
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes_join.rs
+//!
+//! Holds the three type and primitive helpers of the Rust join module. They sit in their own unit because the
+//! atom-set solver, the join operators, and the callee map all need them and Zed units may not import each
+//! other in a cycle.
+
+import intern.interner.{SymId};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_liveness.tree_build.{def_empty_node};
+
+/// Extracts `(failure_atom, untouched_slot_mask)` for an `ArraySet` or `ArrayPop` primitive whose sole union
+/// atom is concrete (Rust `rc_outcomes_join::extract_prim_untouched`).
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [nid]: Candidate primitive node id.
+///
+/// ## Returns
+/// `#some((tag, mask))`, or `#none` when [nid] is not such a primitive.
+extract_prim_untouched(m: ZirModule, nid: int) -> #none | #some((SymId, int)) {
+  node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+  ins_o = zir_node_inputs(m, nid);
+  outs_o = zir_node_outputs(m, nid);
+  match (ins_o, outs_o) {
+    (#some(ins), #some(outs)) -> if outs.len == 0 || nid < 0 || nid >= m.nodes.len { #none } else {
+      match zir_edge_fact(m, get_int(outs, 0, -1)) {
+        #none -> #none,
+        #some(out_f) -> match node.kind {
+          #prim(#arraySet) -> if ins.len != 3
+            || !value_is_array(m, get_int(ins, 0, -1))
+            || !value_is_int(m, get_int(ins, 1, -1)) { #none } else {
+            match extract_sole_union_atom(out_f.ty) {
+              #none -> #none,
+              #some(tag) -> #some((tag, if value_needs_rc(m, get_int(ins, 2, -1)) then 5 else 1)),
+            }
+          },
+          #prim(#arrayPop) -> if ins.len != 1 || !value_is_array(m, get_int(ins, 0, -1)) { #none } else {
+            match extract_sole_union_atom(out_f.ty) { #none -> #none, #some(tag) -> #some((tag, 1)) }
+          },
+          _ -> #none,
+        },
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Returns `true` iff the edge fact of [v] has type `#array(_)`.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [v]: Value id.
+///
+/// ## Returns
+/// `true` iff [v] is statically an array.
+local value_is_array(m: ZirModule, v: int) -> bool = match zir_edge_fact(m, v) {
+  #some(f) -> match f.ty { #array(_) -> true, _ -> false },
+  #none -> false,
+};
+
+/// Returns `true` iff the edge fact of [v] has type `#int`.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [v]: Value id.
+///
+/// ## Returns
+/// `true` iff [v] is statically an integer.
+local value_is_int(m: ZirModule, v: int) -> bool = match zir_edge_fact(m, v) {
+  #some(f) -> match f.ty { #int -> true, _ -> false },
+  #none -> false,
+};
+
+/// Extracts the unique concrete atom of a union type whose other leaves are non-atom (Rust
+/// `rc_outcomes_join::extract_sole_union_atom`).
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `#some(sym)`, or `#none` when [ty] is not a union, holds `#atomAny` or `#unknown`, or holds two atoms.
+extract_sole_union_atom(ty: ZirType) -> #none | #some(SymId) = match ty {
+  #union(arms) -> {
+    empty_t: [ZirType] = [];
+    res = loop {
+      initial stk: [ZirType] = arms;
+      initial .good = true;
+      initial .found: #none | #some(SymId) = #none;
+      while stk.len > 0 && good;
+      (rest, cur) = stk.pop() else #empty -> (empty_t, #unit);
+      stk' = match cur { #union(nested) -> rest.concat(nested), _ -> rest };
+      good' = match cur {
+        #atomSym(sym) -> match found { #some(prev) -> prev.raw == sym.raw, #none -> true },
+        #atomAny -> false,
+        #unknown -> false,
+        _ -> true,
+      };
+      found' = match cur { #atomSym(sym) -> #some(sym), _ -> found };
+    };
+    if res.good then res.found else #none
+  },
+  _ -> #none,
+};
+
+/// Returns `true` when [ty] statically excludes every atom value.
+///
+/// Mirrors Rust `rc_outcomes_join::zir_type_is_non_atom`.
+///
+/// ## Params
+/// - [ty]: Target [ZirType].
+///
+/// ## Returns
+/// `true` iff [ty] has at least one leaf and no leaf is an atom, `#unknown`, or an empty union.
+zir_type_is_non_atom(ty: ZirType) -> bool {
+  empty_t: [ZirType] = [];
+  res = loop {
+    initial stk: [ZirType] = [ty];
+    initial .good = true;
+    initial .leaf = false;
+    while stk.len > 0 && good;
+    (rest, cur) = stk.pop() else #empty -> (empty_t, #unit);
+    stk' = match cur { #union(arms) -> rest.concat(arms), _ -> rest };
+    match cur {
+      #unknown -> {
+        good' = false;
+      },
+      #atomAny -> {
+        good' = false;
+      },
+      #atomSym(_) -> {
+        good' = false;
+      },
+      #union(arms) -> if arms.len == 0 {
+        good' = false;
+      },
+      _ -> {
+        leaf' = true;
+      },
+    };
+  };
+  res.good && res.leaf
+}

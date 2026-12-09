@@ -1,0 +1,461 @@
+//! Shared reverse-mode VJP translation state, worklist job descriptors, and per-region primal/pullback lookup
+//! tables (`zed/selfhost/zir/ad_vjp/state.zed`).
+//!
+//! Mirrors the shared state structs (`VjpState`, `FwdRegionState`, `RevCtx`, `ThetaRevInfo`, `ThetaJob`,
+//! `RegionJob`, and `RevolveZirHelpers`) from `crates/zed-zir/src/ad_vjp/ctrl.rs` and `theta_revolve.rs` in a
+//! clean leaf module so all operation, control-flow, and `Theta` translators stay strictly acyclic.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl.rs.
+
+import zir.ad_jvp.shared.{JvpMathOp, OptZirType, jvp_math_op_name};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ad_vjp.builder.{VjpBuilder};
+
+import zir.ad_vjp.maps.{IntIntMap, ValListMap, iimap_get, iimap_new, iimap_set, vlm_new, vlm_set};
+
+import zir.ad_vjp.types.{VjpConfig, VjpError, VjpStats};
+
+import zir.arr.{OptInt, opt_int_or, set_opt_int};
+
+import intern.interner.{SymId, sym_id};
+
+/// Cached pure-integer ZIR helper functions for binomial Revolve checkpointing.
+///
+/// ## Fields
+/// - [beta_fn]: `FuncId` for `revolve_beta(c, r)`.
+/// - [min_reps_fn]: `FuncId` for `revolve_min_reps(n, c)`.
+/// - [delta_fn]: `FuncId` for `revolve_delta(n, c)`.
+struct RevolveZirHelpers { beta_fn: int, min_reps_fn: int, delta_fn: int }
+
+/// Optional cached [RevolveZirHelpers] handle inside [VjpState].
+///
+/// ## Variants
+/// - [#none]: helpers not yet emitted into the output module.
+/// - [#some]: cached [RevolveZirHelpers].
+type OptRevolveHelpers = #none | #some(RevolveZirHelpers);
+
+/// Metadata for a linear-tape `Theta` loop reverse pass.
+///
+/// ## Fields
+/// - [state_ty]: packed VJP primal loop-carried state [ZirType].
+/// - [step_vjp_fid]: direct `step_vjp(s_packed, bar_packed) -> next_bar_packed` helper `FuncId`.
+struct ThetaLinearInfo { state_ty: ZirType, step_vjp_fid: int }
+
+/// Metadata for a bounded-slot Revolve checkpointed `Theta` loop reverse pass.
+///
+/// ## Fields
+/// - [max_slots]: maximum simultaneous checkpoint slots (`>= 1`).
+/// - [state_ty]: packed VJP primal loop-carried state [ZirType].
+/// - [step_primal_fid]: pure-primal step helper `FuncId`.
+/// - [step_vjp_fid]: single-step VJP helper `FuncId`.
+struct ThetaCkptInfo { max_slots: int, state_ty: ZirType, step_primal_fid: int, step_vjp_fid: int }
+
+/// Reverse-pass lowering strategy recorded for a translated `Theta` node.
+///
+/// ## Variants
+/// - [#discrete]: loop carries zero differentiable state; no reverse pass emitted.
+/// - [#linear]: linear persistent array tape lowering ([ThetaLinearInfo]).
+/// - [#checkpointed]: bounded-slot Revolve checkpointing ([ThetaCkptInfo]).
+type ThetaRevInfo = #discrete | #linear(ThetaLinearInfo) | #checkpointed(ThetaCkptInfo);
+
+/// Optional [ThetaRevInfo] lookup result.
+///
+/// ## Variants
+/// - [#none]: no metadata registered for the `NodeId`.
+/// - [#some]: registered [ThetaRevInfo].
+type OptThetaRevInfo = #none | #some(ThetaRevInfo);
+
+/// Sparse lookup table from `Theta` `NodeId` to [ThetaRevInfo].
+///
+/// ## Fields
+/// - [entries]: original `Theta` `NodeId` to its [ThetaRevInfo].
+struct ThetaInfoMap { entries: Map(int, ThetaRevInfo) }
+
+/// Binding from an elementary [JvpMathOp] to its cloned primal helper `FuncId`.
+///
+/// ## Fields
+/// - [op]: elementary math operation.
+/// - [fid]: cloned primal helper `FuncId` in the output module.
+struct MathCloneEntry { op: JvpMathOp, fid: int }
+
+/// Worklist descriptor for a linear-tape `Theta` body region.
+///
+/// ## Fields
+/// - [orig_rid]: original `Theta` body `RegionId`.
+/// - [dst_rid]: destination `Theta` body `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s `[s_0..s_{k-1}, tape]`.
+/// - [state_vjp_tys]: VJP primal types of loop-carried state slots.
+struct ThetaLinearBodyJob { orig_rid: int, dst_rid: int, dst_params: [int], state_vjp_tys: [ZirType] }
+
+/// Worklist descriptor for a checkpointed `Theta` pure-primal step helper.
+///
+/// ## Fields
+/// - [orig_rid]: original `Theta` body `RegionId`.
+/// - [dst_rid]: helper body `RegionId`.
+/// - [packed_param]: single packed `s_packed` parameter `ValueId`.
+/// - [state_orig_tys]: original loop-carried state types.
+/// - [state_vjp_tys]: VJP-lowered loop-carried state types.
+struct ThetaPrimalStepJob {
+  orig_rid: int,
+  dst_rid: int,
+  packed_param: int,
+  state_orig_tys: [ZirType],
+  state_vjp_tys: [ZirType],
+}
+
+/// Worklist descriptor for a discrete `Theta` body containing VJP-typed closures.
+///
+/// ## Fields
+/// - [orig_rid]: original `Theta` body `RegionId`.
+/// - [dst_rid]: destination `Theta` body `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s.
+struct ThetaDiscreteFwdJob { orig_rid: int, dst_rid: int, dst_params: [int] }
+
+/// Worklist descriptor for a flat direct `step_vjp(s_packed, bar_packed)` helper.
+///
+/// ## Fields
+/// - [orig_rid]: original `Theta` body `RegionId`.
+/// - [dst_rid]: helper body `RegionId`.
+/// - [s_packed_param]: packed primal step-input parameter `ValueId`.
+/// - [bar_packed_param]: packed output-cotangent parameter `ValueId`.
+/// - [state_orig_tys]: original loop-carried state types.
+/// - [state_vjp_tys]: VJP-lowered loop-carried state types.
+struct ThetaVjpStepJob {
+  orig_rid: int,
+  dst_rid: int,
+  s_packed_param: int,
+  bar_packed_param: int,
+  state_orig_tys: [ZirType],
+  state_vjp_tys: [ZirType],
+}
+
+/// Tagged union of all `Theta`-specific deferred worklist jobs.
+///
+/// ## Variants
+/// - [#linearBody]: translate linear-tape forward body.
+/// - [#primalStep]: translate checkpointed pure-primal step helper.
+/// - [#discreteFwd]: translate discrete `Theta` body with VJP-typed closures.
+/// - [#vjpStep]: translate direct `step_vjp` helper.
+type ThetaJob = #linearBody(ThetaLinearBodyJob)
+  | #primalStep(ThetaPrimalStepJob)
+  | #discreteFwd(ThetaDiscreteFwdJob)
+  | #vjpStep(ThetaVjpStepJob);
+
+/// Worklist descriptor for a top-level flat `vjp(f)` or `gradient(f)` region.
+///
+/// ## Fields
+/// - [orig_rid]: original function body `RegionId`.
+/// - [dst_rid]: destination function body `RegionId`.
+/// - [dst_params]: destination function parameters.
+/// - [is_gradient]: `true` when emitting unit-cotangent `gradient(f)`.
+struct FlatTopJob { orig_rid: int, dst_rid: int, dst_params: [int], is_gradient: bool }
+
+/// Worklist descriptor for a child or helper forward region emitting a pullback closure.
+///
+/// ## Fields
+/// - [orig_rid]: original source `RegionId`.
+/// - [dst_rid]: destination forward `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s.
+/// - [param_offset]: number of leading non-differentiable params skipped (e.g. `1` for `ElseHandler`).
+/// - [pack_result_tuple]: `true` to return `Tuple(Y_packed, pb)`, `false` for `[p_out..., pb]`.
+/// - [pb_in_tys]: original types of pullback input targets.
+/// - [pb_out_tys]: original types of region outputs.
+struct FwdWithPullbackJob {
+  orig_rid: int,
+  dst_rid: int,
+  dst_params: [int],
+  param_offset: int,
+  pack_result_tuple: bool,
+  pb_in_tys: [ZirType],
+  pb_out_tys: [ZirType],
+}
+
+/// Worklist descriptor for verbatim primal region cloning.
+///
+/// ## Fields
+/// - [orig_rid]: original `RegionId`.
+/// - [dst_rid]: destination `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s.
+struct VerbatimJob { orig_rid: int, dst_rid: int, dst_params: [int] }
+
+/// Tagged union of all deferred RVSDG region translation jobs processed iteratively.
+///
+/// ## Variants
+/// - [#flatTop]: top-level flat VJP/gradient function body.
+/// - [#fwdWithPullback]: child or helper forward pass paired with a pullback `Lambda`.
+/// - [#theta]: `Theta` loop body or step helper job.
+/// - [#verbatim]: verbatim primal region clone.
+type RegionJob = #flatTop(FlatTopJob)
+  | #fwdWithPullback(FwdWithPullbackJob)
+  | #theta(ThetaJob)
+  | #verbatim(VerbatimJob);
+
+/// Per-region forward-pass translation state mapping source values and nodes to outputs.
+///
+/// ## Fields
+/// - [dst_rid]: destination forward `RegionId`.
+/// - [local_primals]: map from source `ValueId` to emitted primal `ValueId`.
+/// - [node_pullbacks]: map from source `NodeId` to emitted pullback/tape `ValueId`.
+/// - [local_cap_lambdas]: map from non-escaping capturing `Lambda` `ValueId` to original captures.
+struct FwdRegionState {
+  dst_rid: int,
+  local_primals: IntIntMap,
+  node_pullbacks: IntIntMap,
+  local_cap_lambdas: ValListMap,
+}
+
+/// Remapped primal and pullback lookup context inside a reverse region.
+///
+/// ## Fields
+/// - [rev_rid]: destination reverse `RegionId`.
+/// - [primal_map]: map from original `ValueId` to in-scope primal `ValueId`.
+/// - [pb_map]: map from original `NodeId` to in-scope pullback/tape `ValueId`.
+struct RevCtx { rev_rid: int, primal_map: IntIntMap, pb_map: IntIntMap }
+
+/// Complete mutable state threaded linearly through iterative reverse-mode VJP translation.
+///
+/// ## Fields
+/// - [src]: effective (lifted) source [ZirModule].
+/// - [config]: active [VjpConfig].
+/// - [builder]: fail-closed [VjpBuilder] accumulating the output module.
+/// - [func_map]: dense map from original `FuncId` to top-level VJP/gradient `FuncId`.
+/// - [fwd_pb_func_map]: dense map from original `FuncId` to forward+pullback helper `FuncId`.
+/// - [primal_func_map]: sparse map from original `FuncId` to verbatim primal clone `FuncId`.
+/// - [math_primal_clones]: bindings from elementary [JvpMathOp] to cloned primal `FuncId`.
+/// - [primal_values]: dense map from original `ValueId` to emitted forward primal `ValueId`.
+/// - [cotangent_types]: dense map from original `ValueId` to static cotangent [ZirType].
+/// - [theta_infos]: per-`Theta` node reverse lowering metadata.
+/// - [revolve_helpers]: lazily emitted pure-`Int` Revolve binomial helper `FuncId`s.
+/// - [slice_has_kinks]: `true` when any reachable kink site requires union atom propagation.
+/// - [worklist]: iterative stack of pending [RegionJob]s.
+/// - [stats]: running [VjpStats] counters.
+/// - [next_helper_sym]: monotonic allocator for synthetic helper `SymId`s.
+struct VjpState {
+  src: ZirModule,
+  config: VjpConfig,
+  builder: VjpBuilder,
+  func_map: [OptInt],
+  fwd_pb_func_map: [OptInt],
+  primal_func_map: IntIntMap,
+  math_primal_clones: [MathCloneEntry],
+  primal_values: [OptInt],
+  cotangent_types: [OptZirType],
+  theta_infos: ThetaInfoMap,
+  revolve_helpers: OptRevolveHelpers,
+  slice_has_kinks: bool,
+  worklist: [RegionJob],
+  stats: VjpStats,
+  next_helper_sym: int,
+}
+
+/// Fallible state-transition result returning updated [VjpState] or [VjpError].
+///
+/// ## Variants
+/// - [#ok]: updated [VjpState].
+/// - [#err]: typed [VjpError].
+type VjpStateRes = #ok(VjpState) | #err(VjpError);
+
+/// Creates an empty [ThetaInfoMap].
+///
+/// ## Returns
+/// Empty [ThetaInfoMap].
+theta_info_map_new() -> ThetaInfoMap = ThetaInfoMap(entries: Map());
+
+/// Registers [info] for `Theta` node [node] inside [m].
+///
+/// ## Params
+/// - [m]: existing map.
+/// - [node]: original `Theta` `NodeId`.
+/// - [info]: lowering metadata.
+///
+/// ## Returns
+/// Updated [ThetaInfoMap].
+theta_info_map_set(m: ThetaInfoMap, node: int, info: ThetaRevInfo) -> ThetaInfoMap = ThetaInfoMap(
+  entries: m.entries.set(node, info),
+);
+
+/// Looks up [ThetaRevInfo] for `Theta` node [node].
+///
+/// ## Params
+/// - [m]: metadata table.
+/// - [node]: original `Theta` `NodeId`.
+///
+/// ## Returns
+/// `#some(info)` when present, else `#none`.
+theta_info_map_get(m: ThetaInfoMap, node: int) -> OptThetaRevInfo = match m.entries.get(node) {
+  #notFound -> #none,
+  info -> #some(info),
+};
+
+/// Creates a fresh [FwdRegionState] targeting [dst_rid].
+///
+/// ## Params
+/// - [dst_rid]: destination forward `RegionId`.
+///
+/// ## Returns
+/// Empty [FwdRegionState].
+fwd_state_new(dst_rid: int) -> FwdRegionState = FwdRegionState(
+  dst_rid:,
+  local_primals: iimap_new(),
+  node_pullbacks: iimap_new(),
+  local_cap_lambdas: vlm_new(),
+);
+
+/// Returns the mapped forward primal `ValueId` for [orig] in [fwd], defaulting to `0`.
+///
+/// ## Params
+/// - [fwd]: active forward region state.
+/// - [orig]: original `ValueId`.
+///
+/// ## Returns
+/// Emitted forward primal `ValueId`, or `0` if absent.
+fwd_primal(fwd: FwdRegionState, orig: int) -> int = opt_int_or(iimap_get(fwd.local_primals, orig), 0);
+
+/// Maps [fwd_primal] over [origs], in order.
+///
+/// ## Params
+/// - [fwd]: active forward region state.
+/// - [origs]: original `ValueId`s.
+///
+/// ## Returns
+/// One forward primal `ValueId` per input (`0` where absent).
+fwd_primals(fwd: FwdRegionState, origs: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < origs.len;
+  out' = out.push(fwd_primal(fwd, origs[i] else #outOfBounds -> 0));
+}.out;
+
+/// Records mapping `orig -> dst` in both [fwd] and module-wide `st.primal_values`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [fwd]: active [FwdRegionState].
+/// - [orig]: original `ValueId`.
+/// - [dst]: emitted primal `ValueId`.
+///
+/// ## Returns
+/// Updated `(VjpState, FwdRegionState)`.
+fwd_record_primal(st: VjpState, fwd: FwdRegionState, orig: int, dst: int) -> (VjpState, FwdRegionState) {
+  fwd2 = fwd with { local_primals = iimap_set(fwd.local_primals, orig, dst) };
+  st2 = st with { primal_values = set_opt_int(st.primal_values, orig, #some(dst)) };
+  (st2, fwd2)
+}
+
+/// Records pullback or tape value [pb_val] for node [nid] in [fwd].
+///
+/// ## Params
+/// - [fwd]: active forward state.
+/// - [nid]: original `NodeId`.
+/// - [pb_val]: emitted pullback/tape `ValueId`.
+///
+/// ## Returns
+/// Updated [FwdRegionState].
+fwd_record_pb(fwd: FwdRegionState, nid: int, pb_val: int) -> FwdRegionState = fwd with {
+  node_pullbacks = iimap_set(fwd.node_pullbacks, nid, pb_val),
+};
+
+/// Records original captures [caps] for local non-escaping closure value [orig_out].
+///
+/// ## Params
+/// - [fwd]: active forward state.
+/// - [orig_out]: original `Lambda` output `ValueId`.
+/// - [caps]: captured outer `ValueId`s.
+///
+/// ## Returns
+/// Updated [FwdRegionState].
+fwd_record_local_cap(fwd: FwdRegionState, orig_out: int, caps: [int]) -> FwdRegionState = fwd with {
+  local_cap_lambdas = vlm_set(fwd.local_cap_lambdas, orig_out, caps),
+};
+
+/// Looks up the in-scope primal `ValueId` for [orig] inside [rcx], defaulting to `0`.
+///
+/// ## Params
+/// - [rcx]: active reverse context.
+/// - [orig]: original `ValueId`.
+///
+/// ## Returns
+/// In-scope primal `ValueId`, or `0` if absent.
+rev_ctx_primal(rcx: RevCtx, orig: int) -> int = opt_int_or(iimap_get(rcx.primal_map, orig), 0);
+
+/// Looks up the in-scope pullback or tape `ValueId` for [nid] inside [rcx], defaulting to `0`.
+///
+/// ## Params
+/// - [rcx]: active reverse context.
+/// - [nid]: original `NodeId`.
+///
+/// ## Returns
+/// In-scope pullback/tape `ValueId`, or `0` if absent.
+rev_ctx_pullback(rcx: RevCtx, nid: int) -> int = opt_int_or(iimap_get(rcx.pb_map, nid), 0);
+
+/// Returns the static [ZirType] of source value [v] in `st.src`, or `#unknown` if absent.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [v]: source `ValueId`.
+///
+/// ## Returns
+/// Static [ZirType] attached to [v].
+vjp_orig_ty(st: VjpState, v: int) -> ZirType = match zir_edge_fact(st.src, v) {
+  #some(f) -> f.ty,
+  #none -> #unknown,
+};
+
+/// Returns the static [ZirType] of every source value in [vids], in order (see [vjp_orig_ty]).
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [vids]: source `ValueId`s.
+///
+/// ## Returns
+/// One [ZirType] per value.
+vjp_orig_tys(st: VjpState, vids: [int]) -> [ZirType] = loop i {
+  initial .out: [ZirType] = [];
+  while i < vids.len;
+  // The bound check above makes the fallback unreachable.
+  v = vids[i] else #outOfBounds -> -1;
+  out' = out.push(vjp_orig_ty(st, v));
+}.out;
+
+/// Looks up the cloned primal helper `FuncId` for elementary math op [op].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [op]: elementary [JvpMathOp].
+///
+/// ## Returns
+/// `#some(clone_fid)` when registered, otherwise `#none`.
+vjp_lookup_primal_math_func(st: VjpState, op: JvpMathOp) -> OptInt {
+  target = jvp_math_op_name(op);
+  loop i {
+    initial .found: OptInt = #none;
+    while i < st.math_primal_clones.len;
+    e = st.math_primal_clones[i] else #outOfBounds -> MathCloneEntry(op: #sin, fid: -1);
+    found' = if jvp_math_op_name(e.op) == target then #some(e.fid) else found;
+  }.found
+}
+
+/// Allocates a fresh synthetic helper `SymId` and returns `(updated_state, sym_id)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+///
+/// ## Returns
+/// Tuple `(updated_state, fresh_sym_id)`.
+vjp_fresh_helper_sym(st: VjpState) -> (VjpState, SymId) {
+  raw = st.next_helper_sym;
+  (st with { next_helper_sym = raw + 1 }, sym_id(raw))
+}
+
+/// Pushes a deferred [RegionJob] onto `st.worklist`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [job]: [RegionJob] to schedule.
+///
+/// ## Returns
+/// Updated [VjpState].
+vjp_push_job(st: VjpState, job: RegionJob) -> VjpState = st with { worklist = st.worklist.push(job) };

@@ -1,0 +1,246 @@
+//! Shared pure ZIR module lookup, child-region indexing, and order-sensitivity helpers for `zir.hash.*`.
+//!
+//! Mirrors: crates/zed-zir/src/hash.rs.
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import span.types.{span_synthetic};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+/// Returns a typed sentinel [Node] for total bounds-checked array fallbacks.
+///
+/// ## Returns
+/// Sentinel `#returnNode` with empty input/output spans.
+default_node() -> Node {
+  Node(region: 0, kind: #returnNode, inputs: IdSpan(start: 0, len: 0), outputs: IdSpan(start: 0, len: 0))
+}
+
+/// Returns a typed sentinel [Region] for total bounds-checked array fallbacks.
+///
+/// ## Returns
+/// Sentinel empty `#function` region.
+default_region() -> Region {
+  Region(kind: #function, params: [], nodes: [], results: [])
+}
+
+/// Returns a typed sentinel [ValueDef] for total bounds-checked array fallbacks.
+///
+/// ## Returns
+/// Sentinel parameter value definition in region `0`.
+default_value_def() -> ValueDef {
+  ValueDef(region: 0, origin: #regionParam(0, 0), name: #none)
+}
+
+/// Returns a typed sentinel [FuncDef] for total bounds-checked array fallbacks.
+///
+/// ## Returns
+/// Sentinel non-exported function definition with synthetic span.
+default_func_def() -> FuncDef {
+  FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic())
+}
+
+/// Fallback helper exporting [edge_fact_unknown] sentinel for downstream modules.
+///
+/// ## Returns
+/// Default unrefined [EdgeFact].
+default_edge_fact() -> EdgeFact {
+  edge_fact_unknown()
+}
+
+/// Looks up the body `RegionId` of function [fid] in [m].
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::func_body`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [fid]: Top-level function handle.
+///
+/// ## Returns
+/// Function body `RegionId`, or `#err(#funcOutOfBounds)` if out of bounds.
+func_body(m: ZirModule, fid: FuncId) -> RegionId | #err(ZirError) {
+  if fid < 0 || fid >= m.funcs.len { #err(#funcOutOfBounds(fid, m.funcs.len)) } else {
+    def_f: FuncDef = default_func_def();
+    f = m.funcs[fid] else #outOfBounds -> def_f;
+    f.body
+  }
+}
+
+/// Returns `true` iff node [nid] must preserve execution order during α-hashing.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::is_order_sensitive`: `#portCall`, `#returnNode`, or any node
+/// producing an `#impure` output edge.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [nid]: Candidate RVSDG node ID.
+///
+/// ## Returns
+/// `true` when [nid] is order-sensitive.
+is_order_sensitive(m: ZirModule, nid: NodeId) -> bool {
+  if nid < 0 || nid >= m.nodes.len { false } else {
+    def_nd: Node = default_node();
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    kind_sens = match nd.kind { #portCall(_, _) -> true, #returnNode -> true, _ -> false };
+    if kind_sens { true } else {
+      // Check whether any output edge carries `#impure` purity.
+      match zir_node_outputs(m, nid) {
+        #none -> false,
+        #some(outs) -> loop i {
+          initial .imp = false;
+          while i < outs.len && !imp;
+          v = outs[i] else #outOfBounds -> -1;
+          is_imp = match zir_edge_fact(m, v) { #none -> false, #some(f) -> f.purity == #impure };
+          if is_imp {
+            imp' = true;
+          };
+        }.imp,
+      }
+    }
+  }
+}
+
+/// Returns the bounds-checked input `ValueId` slice of node [nid].
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::module_inputs`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [nid]: Node handle.
+///
+/// ## Returns
+/// Input `[ValueId]` slice, or `#err(ZirError)` on OOB node or pool range.
+module_inputs(m: ZirModule, nid: NodeId) -> [ValueId] | #err(ZirError) {
+  if nid < 0 || nid >= m.nodes.len { #err(#nodeOutOfBounds(nid, m.nodes.len)) } else {
+    def_nd: Node = default_node();
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    match zir_node_inputs(m, nid) {
+      #none -> #err(#poolRangeOutOfBounds("value_pool", nd.inputs.start, nd.inputs.len, m.value_pool.len)),
+      #some(ins) -> ins,
+    }
+  }
+}
+
+/// Returns the bounds-checked output `ValueId` slice of node [nid].
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::module_outputs`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [nid]: Node handle.
+///
+/// ## Returns
+/// Output `[ValueId]` slice, or `#err(ZirError)` on OOB node or pool range.
+module_outputs(m: ZirModule, nid: NodeId) -> [ValueId] | #err(ZirError) {
+  if nid < 0 || nid >= m.nodes.len { #err(#nodeOutOfBounds(nid, m.nodes.len)) } else {
+    def_nd: Node = default_node();
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    match zir_node_outputs(m, nid) {
+      #none -> #err(#poolRangeOutOfBounds("value_pool", nd.outputs.start, nd.outputs.len, m.value_pool.len)),
+      #some(outs) -> outs,
+    }
+  }
+}
+
+/// Returns the [ValueDef] for [vid] or `#err(#valueOutOfBounds)`.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::module_value`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [vid]: SSA value handle.
+///
+/// ## Returns
+/// [ValueDef] record, or `#err(#valueOutOfBounds)`.
+module_value(m: ZirModule, vid: ValueId) -> ValueDef | #err(ZirError) {
+  if vid < 0 || vid >= m.values.len { #err(#valueOutOfBounds(vid, m.values.len)) } else {
+    def_v: ValueDef = default_value_def();
+    m.values[vid] else #outOfBounds -> def_v
+  }
+}
+
+/// Returns the [EdgeFact] for [vid] or `#err(#valueOutOfBounds)`.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::module_fact`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [vid]: SSA value handle.
+///
+/// ## Returns
+/// [EdgeFact] record, or `#err(#valueOutOfBounds)`.
+module_fact(m: ZirModule, vid: ValueId) -> EdgeFact | #err(ZirError) {
+  match zir_edge_fact(m, vid) { #none -> #err(#valueOutOfBounds(vid, m.values.len)), #some(ef) -> ef }
+}
+
+/// Helper returning `slice[idx]` for a region-pool span, or `#none` when out of bounds.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [sp]: Region pool span.
+/// - [idx]: Zero-based child index.
+///
+/// ## Returns
+/// `#some(rid)` when valid, else `#none`.
+local nth_pool_region(m: ZirModule, sp: IdSpan, idx: int) -> #none | #some(RegionId) {
+  if idx < 0 { #none } else {
+    match zir_region_pool_slice(m, sp) {
+      #none -> #none,
+      #some(rs) -> if idx < rs.len { #some(rs[idx] else #outOfBounds -> 0) } else { #none },
+    }
+  }
+}
+
+/// Returns the [idx]-th direct child region of structural node [kind] in $O(1)$ time.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::nth_child_region` identically.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [kind]: Structural [NodeKind].
+/// - [idx]: Zero-based child region cursor.
+///
+/// ## Returns
+/// `#some(child_rid)` if [idx] selects a child region, else `#none`.
+nth_child_region(m: ZirModule, kind: NodeKind, idx: int) -> #none | #some(RegionId) {
+  if idx < 0 { #none } else {
+    match kind {
+      #lambda(body, _, _) -> if idx == 0 { #some(body) } else { #none },
+      #theta(body) -> if idx == 0 { #some(body) } else { #none },
+      #gamma(branches) -> nth_pool_region(m, branches, idx),
+      #parBool(_, _, branches) -> nth_pool_region(m, branches, idx),
+      #parFork(_, _, _, branches) -> nth_pool_region(m, branches, idx),
+      #dagSchedule(_, chunks, _) -> nth_pool_region(m, chunks, idx),
+      #elseHandle(body, arms, default_arm) -> if idx == 0 { #some(body) } else {
+        // Index `1..=arms.len` selects arm handlers; `arms.len + 1` selects `default_arm`.
+        empty_arms: [ElseArm] = [];
+        slice = match zir_else_arms(m, arms) { #none -> empty_arms, #some(s) -> s };
+        def_arm: ElseArm = ElseArm(atom: sym_id(0), handler: 0);
+        if idx - 1 < slice.len {
+          arm = slice[idx - 1] else #outOfBounds -> def_arm;
+          #some(arm.handler)
+        } else if idx == slice.len + 1 { default_arm } else { #none }
+      },
+      _ -> #none,
+    }
+  }
+}

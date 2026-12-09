@@ -1,0 +1,340 @@
+//! Per-region forward and reverse translators (`FlatTop` and `FwdWithPullback`)
+//! (`zed/selfhost/zir/ad_vjp/ctrl_region.zed`).
+//!
+//! Mirrors the top-level region translators of `crates/zed-zir/src/ad_vjp/ctrl_region.rs` 1-to-1, composing
+//! [zir.ad_vjp.ctrl_sweep] and [zir.ad_vjp.ctrl_pb] acyclically.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_region.rs.
+
+import zir.ad_jvp.shared.{is_differentiable_zir_type, scalar_carrier_of, scalar_carrier_one_const};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{Node};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.ad_vjp.builder.{vb_emit_const_ty, vb_emit_prim_ty, vb_emit_return, vb_set_region_results};
+
+import zir.ad_vjp.cotan.{
+  CotanMap,
+  CotanVal,
+  cotan_map_get,
+  cotan_map_new,
+  cotan_map_seed,
+  cotan_type_for,
+  materialize_cotan_for_primal,
+  pack_tuple_values,
+};
+
+import zir.ad_vjp.ctrl_clone_scan.{region_parts};
+
+import zir.ad_vjp.ctrl_flow.{pullback_fn_type, vjp_primal_zir_type};
+
+import zir.ad_vjp.ctrl_pb.{emit_pullback_lambda};
+
+import zir.ad_vjp.ctrl_sweep.{run_forward_nodes, run_reverse_nodes};
+
+import zir.ad_vjp.state.{
+  FwdRegionState,
+  RevCtx,
+  VjpState,
+  VjpStateRes,
+  fwd_primal,
+  fwd_record_primal,
+  fwd_state_new,
+  vjp_orig_ty,
+};
+
+import zir.ad_vjp.types.{vjp_config_not_diff_atom};
+
+import span.types.{Span};
+
+import zir.arr.{concat_ints, slice_ints};
+
+/// Sentinel [Node] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Default `#returnNode` [Node] used as a bounds-check fallback value.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Translates a top-level `vjp(f)` or `gradient(f)` flat region.
+///
+/// Runs the forward sweep, seeds output cotangents (unit `1` for gradient, trailing parameters for VJP), runs
+/// the reverse sweep, length-normalizes sparse array cotangents against live primals, and packs
+/// `(y, dx_packed)` or `dx_packed`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_rid]: source function body `RegionId`.
+/// - [dst_rid]: destination function body `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s.
+/// - [is_gradient]: `true` when emitting `gradient(f)` specialized at `u = 1`.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(VjpError)`.
+translate_flat_top(
+  st: VjpState,
+  orig_rid: int,
+  dst_rid: int,
+  dst_params: [int],
+  is_gradient: bool,
+) -> VjpStateRes {
+  parts = region_parts(st.src, orig_rid);
+  orig_params = parts[0];
+  orig_nodes = parts[1];
+  orig_results = parts[2];
+  m = orig_params.len;
+  init = loop i {
+    initial .cur_st = st;
+    initial .cur_fwd = fwd_state_new(dst_rid);
+    while i < m && i < dst_params.len;
+    p = fwd_record_primal(
+      cur_st,
+      cur_fwd,
+      orig_params[i] else #outOfBounds -> 0,
+      dst_params[i] else #outOfBounds -> 0,
+    );
+    cur_st' = p[0];
+    cur_fwd' = p[1];
+  };
+  match run_forward_nodes(init.cur_st, orig_rid, orig_nodes, init.cur_fwd) {
+    #err(e) -> #err(e),
+    #ok(sw) -> {
+      st1 = sw[0];
+      fwd = sw[1];
+      ret_span = sw[2];
+      seeded = seed_top_cotans(st1, dst_rid, orig_results, dst_params, m, is_gradient, ret_span);
+      rcx = RevCtx(rev_rid: dst_rid, primal_map: fwd.local_primals, pb_map: fwd.node_pullbacks);
+      match run_reverse_nodes(seeded[0], rcx, orig_nodes, fwd.local_cap_lambdas, seeded[1]) {
+        #err(e) -> #err(e),
+        #ok(rev) -> {
+          nd = vjp_config_not_diff_atom(rev[0].config);
+          mat = loop i {
+            initial .cur_b = rev[0].builder;
+            initial .dx_vals: [int] = [];
+            initial .dx_tys: [ZirType] = [];
+            while i < orig_params.len;
+            op = orig_params[i] else #outOfBounds -> 0;
+            cty = cotan_type_for(vjp_orig_ty(rev[0], op), rev[0].slice_has_kinks, nd);
+            got = cotan_map_get(rev[1], op);
+            mv = materialize_cotan_for_primal(cur_b, dst_rid, got[0], cty, fwd_primal(fwd, op), ret_span);
+            cur_b' = mv.b;
+            dx_vals' = dx_vals.push(mv.val);
+            dx_tys' = dx_tys.push(cty);
+          };
+          top_r = build_top_results(
+            rev[0] with { builder = mat.cur_b },
+            dst_rid,
+            orig_results,
+            fwd,
+            mat.dx_vals,
+            mat.dx_tys,
+            is_gradient,
+            ret_span,
+          );
+          b1 = vb_set_region_results(top_r[0].builder, dst_rid, top_r[1]);
+          has_ret = loop i {
+            initial .hit = false;
+            while i < orig_nodes.len && !hit;
+            nid = orig_nodes[i] else #outOfBounds -> 0;
+            nd_item = rev[0].src.nodes[nid] else #outOfBounds -> empty_node();
+            hit' = match nd_item.kind { #returnNode -> true, _ -> false };
+          }.hit;
+          b2 = if has_ret then vb_emit_return(b1, dst_rid, top_r[1], ret_span) else b1;
+          #ok(top_r[0] with { builder = b2 })
+        },
+      }
+    },
+  }
+}
+
+/// Seeds initial output cotangents for a top-level `vjp(f)` or `gradient(f)` region.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [dst_rid]: destination function body `RegionId`.
+/// - [orig_results]: original region results.
+/// - [dst_params]: destination function parameters.
+/// - [param_count]: original primal parameter count `m`.
+/// - [is_gradient]: `true` to seed unit cotangent `1`, `false` to read `dst_params[m..]`.
+/// - [span]: return source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, seeded_cotans)`.
+local seed_top_cotans(
+  st: VjpState,
+  dst_rid: int,
+  orig_results: [int],
+  dst_params: [int],
+  param_count: int,
+  is_gradient: bool,
+  span: Span,
+) -> (VjpState, CotanMap) {
+  nd = vjp_config_not_diff_atom(st.config);
+  if is_gradient {
+    if orig_results.len == 0 { (st, cotan_map_new()) } else {
+      res_v = orig_results[0] else #outOfBounds -> 0;
+      orig_ty = vjp_orig_ty(st, res_v);
+      carrier = match scalar_carrier_of(orig_ty) { #some(c) -> c, #none -> #f64 };
+      cty = cotan_type_for(orig_ty, st.slice_has_kinks, nd);
+      one = vb_emit_const_ty(st.builder, dst_rid, scalar_carrier_one_const(carrier), cty, span);
+      c1 = cotan_map_seed(cotan_map_new(), res_v, #val(one.val), cty);
+      (st with { builder = one.b }, c1)
+    }
+  } else {
+    c = loop i {
+      initial .cm = cotan_map_new();
+      while i < orig_results.len;
+      res_v = orig_results[i] else #outOfBounds -> 0;
+      u_vid = dst_params[param_count + i] else #outOfBounds -> 0;
+      orig_ty = vjp_orig_ty(st, res_v);
+      cty = cotan_type_for(orig_ty, st.slice_has_kinks, nd);
+      cv: CotanVal = if is_differentiable_zir_type(orig_ty) then #val(u_vid) else #unit;
+      cm' = cotan_map_seed(cm, res_v, cv, cty);
+    }.cm;
+    (st, c)
+  }
+}
+
+/// Packs top-level `vjp(f)` `(y, dx_packed)` or `gradient(f)` `dx_packed` return layout.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [dst_rid]: destination function body `RegionId`.
+/// - [orig_results]: original region results.
+/// - [fwd]: forward region state.
+/// - [dx_vals]: materialized input cotangents.
+/// - [dx_tys]: parallel input cotangent [ZirType]s.
+/// - [is_gradient]: `true` for `gradient`, `false` for `vjp`.
+/// - [span]: return source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, final_results)`.
+local build_top_results(
+  st: VjpState,
+  dst_rid: int,
+  orig_results: [int],
+  fwd: FwdRegionState,
+  dx_vals: [int],
+  dx_tys: [ZirType],
+  is_gradient: bool,
+  span: Span,
+) -> (VjpState, [int]) = if is_gradient {
+  pk = pack_tuple_values(st.builder, dst_rid, dx_vals, dx_tys, span);
+  (st with { builder = pk.b }, [pk.val])
+} else {
+  nd = vjp_config_not_diff_atom(st.config);
+  if orig_results.len == 0 { (st, dx_vals) } else if orig_results.len == 1 {
+    rv = orig_results[0] else #outOfBounds -> 0;
+    py = fwd_primal(fwd, rv);
+    py_ty = vjp_primal_zir_type(vjp_orig_ty(st, rv), st.slice_has_kinks, nd);
+    pk = pack_tuple_values(st.builder, dst_rid, dx_vals, dx_tys, span);
+    pair_ty: ZirType = #tuple([py_ty, pk.ty]);
+    pair = vb_emit_prim_ty(pk.b, dst_rid, #tupleMake, [py, pk.val], pair_ty, span);
+    (st with { builder = pair.b }, [pair.val])
+  } else {
+    primals = loop i {
+      initial .out: [int] = [];
+      while i < orig_results.len;
+      out' = out.push(fwd_primal(fwd, orig_results[i] else #outOfBounds -> 0));
+    }.out;
+    (st, concat_ints(primals, dx_vals))
+  }
+};
+
+/// Translates a child or helper forward region returning `[p_out..., pb]` or `Tuple([Y_packed, pb])`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_rid]: original `RegionId`.
+/// - [dst_rid]: destination forward `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s.
+/// - [param_offset]: leading parameter count skipped (`1` for `ElseHandler`, `0` otherwise).
+/// - [pack_result_tuple]: `true` for `(Y_packed, pb)`, `false` for `[p_out..., pb]`.
+/// - [pb_in_tys]: original input target [ZirType]s.
+/// - [pb_out_tys]: original output [ZirType]s.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(VjpError)`.
+translate_fwd_with_pullback(
+  st: VjpState,
+  orig_rid: int,
+  dst_rid: int,
+  dst_params: [int],
+  param_offset: int,
+  pack_result_tuple: bool,
+  pb_in_tys: [ZirType],
+  pb_out_tys: [ZirType],
+) -> VjpStateRes {
+  parts = region_parts(st.src, orig_rid);
+  orig_params = parts[0];
+  orig_nodes = parts[1];
+  orig_results = parts[2];
+  init = loop i {
+    initial .cur_st = st;
+    initial .cur_fwd = fwd_state_new(dst_rid);
+    while i < orig_params.len && i < dst_params.len;
+    p = fwd_record_primal(
+      cur_st,
+      cur_fwd,
+      orig_params[i] else #outOfBounds -> 0,
+      dst_params[i] else #outOfBounds -> 0,
+    );
+    cur_st' = p[0];
+    cur_fwd' = p[1];
+  };
+  match run_forward_nodes(init.cur_st, orig_rid, orig_nodes, init.cur_fwd) {
+    #err(e) -> #err(e),
+    #ok(sw) -> {
+      st1 = sw[0];
+      fwd = sw[1];
+      ret_span = sw[2];
+      pb_targets = slice_ints(orig_params, param_offset, param_offset + pb_in_tys.len);
+      match emit_pullback_lambda(
+        st1,
+        dst_rid,
+        orig_nodes,
+        orig_results,
+        pb_targets,
+        pb_in_tys,
+        pb_out_tys,
+        fwd,
+        ret_span,
+      ) {
+        #err(e) -> #err(e),
+        #ok(pb_out) -> {
+          st2 = pb_out[0];
+          pb_val = pb_out[1];
+          nd = vjp_config_not_diff_atom(st2.config);
+          res_vals = loop i {
+            initial .out: [int] = [];
+            while i < orig_results.len;
+            out' = out.push(fwd_primal(fwd, orig_results[i] else #outOfBounds -> 0));
+          }.out;
+          if pack_result_tuple {
+            res_tys = loop i {
+              initial .out: [ZirType] = [];
+              while i < orig_results.len;
+              rv = orig_results[i] else #outOfBounds -> 0;
+              vt = vjp_primal_zir_type(vjp_orig_ty(st2, rv), st2.slice_has_kinks, nd);
+              out' = out.push(vt);
+            }.out;
+            pk = pack_tuple_values(st2.builder, dst_rid, res_vals, res_tys, ret_span);
+            pb_ty = pullback_fn_type(pb_in_tys, pb_out_tys, st2.slice_has_kinks, nd);
+            pair_ty: ZirType = #tuple([pk.ty, pb_ty]);
+            pair = vb_emit_prim_ty(pk.b, dst_rid, #tupleMake, [pk.val, pb_val], pair_ty, ret_span);
+            #ok(st2 with { builder = vb_set_region_results(pair.b, dst_rid, [pair.val]) })
+          } else {
+            #ok(st2 with { builder = vb_set_region_results(st2.builder, dst_rid, res_vals.push(pb_val)) })
+          }
+        },
+      }
+    },
+  }
+}

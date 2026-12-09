@@ -1,0 +1,262 @@
+//! Module-wide dying-aggregate dismantle planning: `#dismantleTake` field takes plus `#dropResidual` shells.
+//!
+//! Mirrors: crates/zed-zir/src/rc_dismantle.rs (`plan_module_dismantle`, `plan_region_dismantle`,
+//! `apply_direct_dismantle`). The context and scan types live in `zir.rc_dismantle_types`, the use scan in
+//! `zir.rc_dismantle_scan`, and the `ElseHandle` shell refill in `zir.rc_dismantle_else`.
+
+import zir.ir.{Region};
+
+import zir.rc_dismantle_else.{ensure_rw_index, try_apply_else_shell_dismantle};
+
+import zir.rc_dismantle_layout.{
+  AggregateOwnershipLayout,
+  ValueLayoutEntry,
+  aggregate_layout_empty,
+  field_slot_info_empty,
+  slot_mask_clear,
+};
+
+import zir.rc_dismantle_layout_rw.{resolve_region_ownership_layouts, rw_index_trace_refill_mask};
+
+import zir.rc_dismantle_scan.{collect_region_owned_candidates, scan_region_agg_uses};
+
+import zir.rc_dismantle_types.{
+  AggScan,
+  DismantleCtx,
+  FieldTakeCand,
+  OptRwIndex,
+  agg_scan_empty,
+  dismantle_push_pre_op,
+  replace_drop_with_residual,
+};
+
+import zir.rc_model.{region_rc_plan_empty};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Field-take limits of a direct dismantle, derived from how the aggregate's shell ends.
+///
+/// ## Variants
+/// - [#skip]: The shell ending is not dismantle-compatible; no takes are emitted.
+/// - [#limits]: Takes must sit strictly before `limit_pos` (when `#some`) and inside `refilled` (when
+///   `#some`).
+local type DirectLimits = #skip | #limits(#none | #some(int), #none | #some(int));
+
+/// Plans `#dismantleTake` and `#dropResidual` ops (and `ElseHandle` shell refills) across every region in
+/// region postorder, in $O(V + E)$ time overall.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle.rs::plan_module_dismantle`.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+///
+/// ## Returns
+/// The updated context.
+plan_module_dismantle(ctx: DismantleCtx) -> DismantleCtx {
+  rids = ctx.liveness.region_postorder;
+  loop i {
+    initial .c = ctx;
+    while i < rids.len;
+    c' = plan_region_dismantle(c, rids[i] else #outOfBounds -> -1);
+  }.c
+}
+
+/// Plans dismantle ops for every dying owned aggregate of region [rid].
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle.rs::plan_region_dismantle`.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [rid]: Region to plan.
+///
+/// ## Returns
+/// The updated context; unchanged when [rid] has no plan or no dismantle-eligible aggregate.
+local plan_region_dismantle(ctx: DismantleCtx, rid: RegionId) -> DismantleCtx {
+  has_plan = rid >= 0
+    && rid < ctx.module.regions.len
+    && rid < ctx.regions.len
+    && (ctx.regions_present[rid] else #outOfBounds -> false);
+  if !has_plan { ctx } else {
+    rplan = ctx.regions[rid] else #outOfBounds -> region_rc_plan_empty(rid);
+    owned_set = collect_region_owned_candidates(ctx, rid, rplan);
+    if owned_set.len == 0 { ctx } else {
+      layouts = resolve_region_ownership_layouts(ctx.module, owned_set);
+      if layouts.len == 0 { ctx } else { dismantle_region_layouts(ctx, rid, rplan.node_order, layouts) }
+    }
+  }
+}
+
+/// Scans region [rid] and applies the direct or `ElseHandle` dismantle to each non-escaping aggregate in
+/// [layouts], in ascending `ValueId` order.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [rid]: Region being planned.
+/// - [node_order]: Topological node order of [rid].
+/// - [layouts]: Dismantle-eligible aggregates of [rid] with their layouts, ascending by value.
+///
+/// ## Returns
+/// The updated context.
+local dismantle_region_layouts(
+  ctx: DismantleCtx,
+  rid: RegionId,
+  node_order: [NodeId],
+  layouts: [ValueLayoutEntry],
+) -> DismantleCtx {
+  empty_vs: [ValueId] = [];
+  empty_ns: [NodeId] = [];
+  def_reg = Region(kind: #function, params: empty_vs, nodes: empty_ns, results: empty_vs);
+  region = ctx.module.regions[rid] else #outOfBounds -> def_reg;
+  def_e = ValueLayoutEntry(value: -1, layout: aggregate_layout_empty());
+  built = loop i {
+    initial .ks: [ValueId] = [];
+    initial .lm: int ->? AggregateOwnershipLayout = Map();
+    while i < layouts.len;
+    e = layouts[i] else #outOfBounds -> def_e;
+    ks' = ks.push(e.value);
+    lm' = lm.set(e.value, e.layout);
+  };
+  scans = scan_region_agg_uses(ctx, rid, region, node_order, built.ks, built.lm);
+  loop i {
+    initial .c = ctx;
+    initial rw: OptRwIndex = #none;
+    while i < layouts.len;
+    e = layouts[i] else #outOfBounds -> def_e;
+    sc = scans.get(e.value) else #notFound -> agg_scan_empty();
+    if !sc.has_dup && !sc.escaped {
+      (c1, rw1) = match sc.else_node {
+        #some(eh_ref) -> try_apply_else_shell_dismantle(
+          c,
+          rid,
+          e.value,
+          e.layout,
+          sc,
+          eh_ref,
+          node_order,
+          rw,
+        ),
+        #none -> apply_direct_dismantle(c, rid, e.value, e.layout, sc, node_order, rw),
+      };
+      c' = c1;
+      rw' = rw1;
+    };
+  }.c
+}
+
+/// Classifies how the shell of [scan]'s aggregate ends and derives the field-take limits.
+///
+/// A single `#recordWith` chain with no drop limits takes to positions before the chain and to the slots the
+/// chain refills; a single drop with no `#recordWith` allows every take; any other ending skips.
+///
+/// ## Params
+/// - [ctx]: Dismantle context.
+/// - [rid]: Region being planned.
+/// - [layout]: Aggregate layout.
+/// - [scan]: Use scan of the aggregate.
+/// - [node_order]: Topological node order of [rid].
+/// - [rw]: Lazily built `RecordWith` refill index.
+///
+/// ## Returns
+/// `(limits, rw)` with the index built when a `#recordWith` chain was traced.
+local direct_limits(
+  ctx: DismantleCtx,
+  rid: RegionId,
+  layout: AggregateOwnershipLayout,
+  scan: AggScan,
+  node_order: [NodeId],
+  rw: OptRwIndex,
+) -> (DirectLimits, OptRwIndex) = match scan.with_node {
+  #some(w) -> match scan.drop_site {
+    #some(_) -> (#skip, rw),
+    #none -> {
+      idx = ensure_rw_index(ctx, rid, node_order, rw);
+      (idx2, refill) = rw_index_trace_refill_mask(idx, ctx.module, layout, w.nid, w.sym);
+      lim: DirectLimits = match refill { #none -> #skip, #some(mask) -> #limits(#some(w.pos), #some(mask)) };
+      (lim, #some(idx2))
+    },
+  },
+  #none -> match scan.drop_site { #some(_) -> (#limits(#none, #none), rw), #none -> (#skip, rw) },
+};
+
+/// Picks the takes of [scan] allowed by the limits: each take must be the last read of its field, lie before
+/// [limit_pos], stay inside [refilled], and not overlap a slot already taken.
+///
+/// ## Params
+/// - [scan]: Use scan of the aggregate.
+/// - [limit_pos]: Exclusive position bound, when the shell ends in a `#recordWith` chain.
+/// - [refilled]: Slots the `#recordWith` chain refills, when it exists.
+///
+/// ## Returns
+/// `(chosen, taken_mask)`.
+local choose_takes(scan: AggScan, limit_pos: #none | #some(int), refilled: #none | #some(int)) -> (
+  [FieldTakeCand],
+  int,
+) {
+  def_c = FieldTakeCand(pos: -1, nid: -1, info: field_slot_info_empty(), dst: -1);
+  res = loop i {
+    initial .chosen: [FieldTakeCand] = [];
+    initial .taken = 0;
+    while i < scan.takes.len;
+    cand = scan.takes[i] else #outOfBounds -> def_c;
+    mask = cand.info.mask;
+    past_limit = match limit_pos { #some(lp) -> cand.pos >= lp, #none -> false };
+    last_read = scan.last_slot_read.get(cand.info.field_index) else #notFound -> -1;
+    outside_refill = match refilled { #some(rf) -> bitAnd(rf, mask) != mask, #none -> false };
+    if !past_limit && last_read == cand.pos && !outside_refill && bitAnd(taken, mask) == 0 {
+      taken' = bitOr(taken, mask);
+      chosen' = chosen.push(cand);
+    };
+  };
+  (res.chosen, res.taken)
+}
+
+/// Emits `#dismantleTake` for the chosen field takes of [agg] and, when its shell ends in a drop, replaces
+/// that drop with `#dropResidual` over the slots not taken.
+///
+/// Mirrors `crates/zed-zir/src/rc_dismantle.rs::apply_direct_dismantle`.
+///
+/// ## Params
+/// - [ctx]: Owned dismantle context.
+/// - [rid]: Region being planned.
+/// - [agg]: Dying owned aggregate.
+/// - [layout]: Ownership layout of [agg].
+/// - [scan]: Use scan of [agg].
+/// - [node_order]: Topological node order of [rid].
+/// - [rw]: Lazily built `RecordWith` refill index of [rid].
+///
+/// ## Returns
+/// `(ctx, rw)` updated.
+local apply_direct_dismantle(
+  ctx: DismantleCtx,
+  rid: RegionId,
+  agg: ValueId,
+  layout: AggregateOwnershipLayout,
+  scan: AggScan,
+  node_order: [NodeId],
+  rw: OptRwIndex,
+) -> (DismantleCtx, OptRwIndex) {
+  if scan.takes.len == 0 { (ctx, rw) } else {
+    (lim, rw1) = direct_limits(ctx, rid, layout, scan, node_order, rw);
+    match lim {
+      #skip -> (ctx, rw1),
+      #limits(limit_pos, refilled) -> {
+        (chosen, taken) = choose_takes(scan, limit_pos, refilled);
+        if chosen.len == 0 { (ctx, rw1) } else {
+          def_c = FieldTakeCand(pos: -1, nid: -1, info: field_slot_info_empty(), dst: -1);
+          c1 = loop i {
+            initial .c = ctx;
+            while i < chosen.len;
+            cand = chosen[i] else #outOfBounds -> def_c;
+            take = #dismantleTake(agg, cand.info.field_index, cand.info.mask, cand.dst);
+            c' = dismantle_push_pre_op(c, cand.nid, take);
+          }.c;
+          c2 = match scan.drop_site {
+            #some(loc) -> replace_drop_with_residual(c1, loc, agg, slot_mask_clear(layout.full_mask, taken)),
+            #none -> c1,
+          };
+          (c2, rw1)
+        }
+      },
+    }
+  }
+}

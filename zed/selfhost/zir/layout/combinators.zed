@@ -1,0 +1,241 @@
+//! Mirrors: crates/zed-zir/src/layout/combinators.rs
+//!
+//! CuTe-style `complement`, `logical_divide`, and by-mode `zipped_divide` hierarchical layout combinators
+//! (`design/04-05 §8.4`).
+//!
+//! Mirrors `complement`, `logical_divide`, and `zipped_divide` from
+//! `crates/zed-zir/src/layout/combinators.rs` verbatim in pure `SyntaxMode::DotAssign`. `coalesce`,
+//! `compose`, and `map_mode_leaves_iter` live in `zir.layout.combinators_compose`.
+
+import zir.layout.combinators_compose.{coalesce, compose};
+
+import zir.layout.core.{ZirLayout, zir_layout_is_affine, zir_layout_new};
+
+import zir.layout.cosize.{sort_leaves_by_stride};
+
+import zir.layout.dim.{
+  LayoutDim,
+  layout_dim_is_one,
+  layout_dim_is_zero,
+  layout_dim_one,
+  layout_dim_show,
+  layout_dim_validate,
+  layout_dim_zero,
+};
+
+import zir.layout.dim_arith.{layout_dim_div_exact, layout_dim_mul};
+
+import zir.layout.error.{LayoutError};
+
+import zir.layout.eval.{FlatLeaf, zir_layout_total_size};
+
+import zir.layout.mode.{LayoutMode, layout_mode_leaf, top_level_modes, wrap_mode_group};
+
+import zir.layout.witness.{validate_layout_structure};
+
+/// Sentinel [FlatLeaf] for total array defaults.
+local dummy_leaf() -> FlatLeaf {
+  FlatLeaf(name: #none, shape: layout_dim_one(), stride: layout_dim_zero())
+}
+
+/// Sentinel [LayoutMode] for total array defaults.
+local dummy_mode() -> LayoutMode {
+  layout_mode_leaf(layout_dim_one(), layout_dim_zero())
+}
+
+/// Builds gap and tail complement modes from sorted non-trivial tiler leaves.
+///
+/// ## Params
+/// - [leaves]: Sorted active leaves (`shape != 1`, `stride != 0`).
+/// - [total_size]: Target codomain extent covered by `(tiler, complement)`.
+///
+/// ## Returns
+/// Coalesced complement [ZirLayout], or `#err(#incompatibleComposition(...))`.
+local build_complement_modes(leaves: [FlatLeaf], total_size: LayoutDim) -> ZirLayout | #err(LayoutError) {
+  def_lf = dummy_leaf();
+  def_m = dummy_mode();
+  scan = loop i {
+    initial .comp_modes: [LayoutMode] = [];
+    initial .cur_stride: LayoutDim = layout_dim_one();
+    initial .failed = false;
+    initial .err: LayoutError = #negativeDimension(0);
+    while i < leaves.len && !failed;
+    lf = leaves[i] else #outOfBounds -> def_lf;
+    match layout_dim_div_exact(lf.stride, cur_stride) {
+      #none -> {
+        failed' = true;
+        err' = #incompatibleComposition(
+          "tiler stride `"
+            ++ layout_dim_show(lf.stride)
+            ++ "` is not divisible by prior span `"
+            ++ layout_dim_show(cur_stride)
+            ++ "`",
+        );
+      },
+      #some(gap) -> {
+        if !layout_dim_is_one(gap) {
+          comp_modes' = comp_modes.push(layout_mode_leaf(gap, cur_stride));
+        };
+        cur_stride' = layout_dim_mul(lf.stride, lf.shape);
+      },
+    };
+  };
+  if scan.failed { #err(scan.err) } else {
+    match layout_dim_div_exact(total_size, scan.cur_stride) {
+      #none -> #err(
+        #incompatibleComposition(
+          "total size `"
+            ++ layout_dim_show(total_size)
+            ++ "` is not divisible by tiler span `"
+            ++ layout_dim_show(scan.cur_stride)
+            ++ "`",
+        ),
+      ),
+      #some(tail_extent) -> {
+        final_modes = if !layout_dim_is_one(tail_extent) || scan.comp_modes.len == 0 {
+          scan.comp_modes.push(layout_mode_leaf(tail_extent, scan.cur_stride))
+        } else { scan.comp_modes };
+        mode: LayoutMode = if final_modes.len == 1 { final_modes[0] else #outOfBounds -> def_m } else {
+          #tuple(#none, final_modes)
+        };
+        coalesce(zir_layout_new(mode))
+      },
+    }
+  }
+}
+
+/// Computes the CuTe complement $\text{complement}(\text{tiler}, \text{total\_size})$ filling the gap
+/// coordinates in $0 \dots \text{total\_size}$ not covered by [tiler], in
+/// $O(|\text{tiler}| \log |\text{tiler}|)$ time.
+///
+/// Mirrors `combinators::complement` verbatim.
+///
+/// ## Params
+/// - [tiler]: Affine zero-offset tiler layout.
+/// - [total_size]: Target domain extent covered by `(tiler, complement)`.
+///
+/// ## Returns
+/// Coalesced complement [ZirLayout], or `#err(LayoutError)`.
+complement(tiler: ZirLayout, total_size: LayoutDim) -> ZirLayout | #err(LayoutError) {
+  match validate_layout_structure(tiler) {
+    #err(e) -> #err(e),
+    raw_leaves -> match layout_dim_validate(total_size) {
+      #err(e) -> #err(e),
+      #ok -> if !zir_layout_is_affine(tiler) {
+        #err(#nonAffineComposition("complement requires an affine tiler layout"))
+      } else if !layout_dim_is_zero(tiler.offset) {
+        #err(#incompatibleComposition("complement requires zero-offset tiler layout"))
+      } else {
+        // Drop unit-extent leaves and reject zero broadcast strides on active modes.
+        def_lf = dummy_leaf();
+        filt = loop i {
+          initial .kept: [FlatLeaf] = [];
+          initial .zero_stride = false;
+          while i < raw_leaves.len && !zero_stride;
+          lf = raw_leaves[i] else #outOfBounds -> def_lf;
+          if !layout_dim_is_one(lf.shape) {
+            if layout_dim_is_zero(lf.stride) {
+              zero_stride' = true;
+            } else {
+              kept' = kept.push(lf);
+            };
+          };
+        };
+        if filt.zero_stride {
+          #err(#nonInjectiveStride("tiler contains zero broadcast stride on non-trivial mode"))
+        } else {
+          ordered = sort_leaves_by_stride(filt.kept);
+          build_complement_modes(ordered, total_size)
+        }
+      },
+    },
+  }
+}
+
+/// 1-level CuTe `logical_divide(layout, tiler) = compose(layout, (tiler, complement(tiler, size)))`.
+///
+/// Mirrors `combinators::logical_divide` verbatim.
+///
+/// ## Params
+/// - [layout]: Outer layout to divide.
+/// - [tiler]: Affine zero-offset inner tile layout.
+///
+/// ## Returns
+/// Divided 2-mode `(Tile, Rest)` [ZirLayout], or `#err(LayoutError)`.
+logical_divide(layout: ZirLayout, tiler: ZirLayout) -> ZirLayout | #err(LayoutError) {
+  match validate_layout_structure(layout) {
+    #err(e) -> #err(e),
+    _ -> match complement(tiler, zir_layout_total_size(layout)) {
+      #err(e) -> #err(e),
+      comp -> {
+        paired = zir_layout_new(#tuple(#none, [tiler.mode, comp.mode]));
+        compose(layout, paired)
+      },
+    },
+  }
+}
+
+/// By-mode CuTe `zipped_divide(layout, tilers)` partitioning [layout] into `((Tile), (Rest))` with exact
+/// coordinate bijection across all $m$ top-level modes.
+///
+/// Mirrors `combinators::zipped_divide` verbatim.
+///
+/// ## Params
+/// - [layout]: Rank-$m$ layout descriptor.
+/// - [tilers]: Array of $m$ per-mode affine tilers.
+///
+/// ## Returns
+/// Partitioned `((Tile), (Rest))` [ZirLayout] preserving `offset` and `swizzle`, or `#err(LayoutError)`.
+zipped_divide(layout: ZirLayout, tilers: [ZirLayout]) -> ZirLayout | #err(LayoutError) {
+  match validate_layout_structure(layout) {
+    #err(e) -> #err(e),
+    _ -> {
+      top_modes = top_level_modes(layout.mode);
+      if top_modes.len != tilers.len {
+        #err(#rankMismatch(top_modes.len, tilers.len, "zipped_divide"))
+      } else {
+        def_m = dummy_mode();
+        def_l = zir_layout_new(def_m);
+        scan = loop i {
+          initial .tile_children: [LayoutMode] = [];
+          initial .rest_children: [LayoutMode] = [];
+          initial .failed = false;
+          initial .err: LayoutError = #negativeDimension(0);
+          while i < top_modes.len && !failed;
+          m = top_modes[i] else #outOfBounds -> def_m;
+          t = tilers[i] else #outOfBounds -> def_l;
+          match logical_divide(zir_layout_new(m), t) {
+            #err(e) -> {
+              failed' = true;
+              err' = e;
+            },
+            divided -> match divided.mode {
+              #tuple(_, ch) -> if ch.len == 2 {
+                tm = ch[0] else #outOfBounds -> def_m;
+                rm = ch[1] else #outOfBounds -> def_m;
+                tile_children' = tile_children.push(tm);
+                rest_children' = rest_children.push(rm);
+              } else {
+                tile_children' = tile_children.push(divided.mode);
+                rest_children' = rest_children.push(def_m);
+              },
+              #leaf(_, _, _) -> {
+                tile_children' = tile_children.push(divided.mode);
+                rest_children' = rest_children.push(def_m);
+              },
+            },
+          };
+        };
+        if scan.failed { #err(scan.err) } else {
+          tile_mode = wrap_mode_group(scan.tile_children);
+          rest_mode = wrap_mode_group(scan.rest_children);
+          ZirLayout(
+            mode: #tuple(#none, [tile_mode, rest_mode]),
+            offset: layout.offset,
+            swizzle: layout.swizzle,
+          )
+        }
+      }
+    },
+  }
+}

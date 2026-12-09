@@ -1,0 +1,292 @@
+//! Direct and indirect `NodeKind::#apply` call translators for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/ctrl_apply.zed`).
+//!
+//! Mirrors `translate_apply`, `translate_direct_apply`, `translate_indirect_apply`, and `pack_dual_call_args`
+//! from `crates/zed-zir/src/ad_jvp/ctrl_nodes.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/ctrl_nodes.rs.
+
+import zir.ad_jvp.carrier.{dual_result_types};
+
+import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
+
+import zir.ad_jvp.ctrl_results.{unpack_callable_outputs};
+
+import zir.ad_jvp.jvp_emit.{jb_expect_1, jb_latch_err, jb_module};
+
+import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_apply};
+
+import zir.ad_jvp.math.{emit_math_call_jvp};
+
+import zir.ad_jvp.shared.{
+  ScalarCarrier,
+  jvp_math_catalog_lookup_func,
+  scalar_carrier_of,
+  type_has_atom_union,
+};
+
+import zir.ad_jvp.state.{JvpState, StateRes, jvp_is_func_kinky, jvp_lookup_dual, jvp_record_dual};
+
+import zir.ad_jvp.types.{MalformedOperandErr, jvp_config_not_diff_atom};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.arr.{OptInt};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ops.{ApplyTarget};
+
+import span.types.{Span};
+
+/// Translates direct (math-catalog or user function) and indirect closure calls.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_nodes.rs::translate_apply` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: enclosing JVP `RegionId`.
+/// - [nid]: source `Apply` `NodeId`.
+/// - [target]: direct or indirect [ApplyTarget].
+/// - [inputs]: source input `ValueId`s.
+/// - [outputs]: source output `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [StateRes].
+translate_apply(
+  st: JvpState,
+  jvp_rid: int,
+  nid: int,
+  target: ApplyTarget,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> StateRes = match target {
+  #direct(orig_fid) -> match jvp_math_catalog_lookup_func(st.config.math, orig_fid) {
+    #some(math_op) -> {
+      ex = jb_expect_1(st.builder, outputs, nid, "math call expects 1 output");
+      orig_out = ex[1];
+      st1 = st with { builder = ex[0] };
+      carrier: ScalarCarrier = match zir_edge_fact(st1.src, orig_out) {
+        #some(f) -> match scalar_carrier_of(f.ty) { #some(c) -> c, #none -> #f64 },
+        #none -> #f64,
+      };
+      match emit_math_call_jvp(st1, jvp_rid, nid, math_op, carrier, inputs, span) {
+        #err(e) -> #err(e),
+        #ok(dual) -> #ok(jvp_record_dual(dual.st, orig_out, dual.primal, dual.tan, dual.tan_ty)),
+      }
+    },
+    #none -> #ok(translate_direct_apply(st, jvp_rid, nid, orig_fid, inputs, outputs, span)),
+  },
+  #indirect -> #ok(translate_indirect_apply(st, jvp_rid, nid, inputs, outputs, span)),
+};
+
+/// Dualizes each source output edge type in [outputs] for JVP call signatures.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [outputs]: source call output `ValueId`s.
+///
+/// ## Returns
+/// Dualized primal output `[ZirType]` list.
+local collect_dualized_out_tys(st: JvpState, outputs: [int]) -> [ZirType] {
+  nd = jvp_config_not_diff_atom(st.config);
+  loop i {
+    initial .out: [ZirType] = [];
+    while i < outputs.len;
+    v = outputs[i] else #outOfBounds -> 0;
+    ty = match zir_edge_fact(st.src, v) {
+      #none -> #unknown,
+      #some(f) -> dualize_primal_zir_type(f.ty, st.slice_has_kinks, nd),
+    };
+    out' = out.push(ty);
+  }.out
+}
+
+/// Wraps each [ZirType] in [tys] as a pure typed [EdgeFact].
+///
+/// ## Params
+/// - [tys]: static output types.
+///
+/// ## Returns
+/// Matching `[EdgeFact]` list.
+local typed_out_facts(tys: [ZirType]) -> [EdgeFact] = loop i {
+  initial .out: [EdgeFact] = [];
+  while i < tys.len;
+  t = tys[i] else #outOfBounds -> #unit;
+  out' = out.push(edge_fact_typed(t));
+}.out;
+
+/// Translates a direct user-function call `Apply(Direct(orig_fid))` to its JVP dual callee.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_nodes.rs::translate_direct_apply` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: enclosing JVP `RegionId`.
+/// - [nid]: source `Apply` `NodeId`.
+/// - [orig_fid]: source callee `FuncId`.
+/// - [inputs]: call argument `ValueId`s.
+/// - [outputs]: call output `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [JvpState].
+local translate_direct_apply(
+  st: JvpState,
+  jvp_rid: int,
+  nid: int,
+  orig_fid: int,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> JvpState {
+  jvp_fid = match st.func_map[orig_fid] else #outOfBounds -> #none { #none -> 0, #some(f) -> f };
+  packed = pack_dual_call_args(st, jvp_rid, #none, inputs, span);
+  st1 = packed[0];
+  call_args = packed[1];
+  nd = jvp_config_not_diff_atom(st1.config);
+  orig_out_tys = collect_dualized_out_tys(st1, outputs);
+  may_kink = jvp_is_func_kinky(st1, orig_fid);
+  call_out_facts = typed_out_facts(dual_result_types(orig_out_tys, may_kink, nd));
+  em = jb_emit_apply(st1.builder, jvp_rid, #direct(jvp_fid), call_args, call_out_facts, span);
+  unpack_callable_outputs(
+    st1 with { builder = em[0] },
+    jvp_rid,
+    nid,
+    outputs,
+    orig_out_tys,
+    em[1],
+    may_kink,
+    span,
+  )
+}
+
+/// Inspects a dualized closure's `#func` result types for any kink-atom union arm.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [p_callee]: emitted primal closure `ValueId`.
+///
+/// ## Returns
+/// `true` iff the closure return signature carries an atom union in its tangent.
+local callee_sig_has_kink(st: JvpState, p_callee: int) -> bool = match zir_edge_fact(
+  jb_module(st.builder),
+  p_callee,
+) {
+  #none -> false,
+  #some(f) -> match f.ty {
+    #func(pair) -> {
+      results = pair[1];
+      loop i {
+        initial .found = false;
+        while i < results.len && !found;
+        r = results[i] else #outOfBounds -> #unit;
+        found' = match r {
+          #tuple(elems) -> if elems.len > 1 {
+            type_has_atom_union(elems[1] else #outOfBounds -> #unit)
+          } else { false },
+          other -> type_has_atom_union(other),
+        };
+      }.found
+    },
+    _ -> false,
+  },
+};
+
+/// Translates an indirect closure call `Apply(Indirect)` with dual argument packing.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_nodes.rs::translate_indirect_apply` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: enclosing JVP `RegionId`.
+/// - [nid]: source `Apply` `NodeId`.
+/// - [inputs]: `[callee, args...]` source `ValueId`s.
+/// - [outputs]: call output `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [JvpState].
+local translate_indirect_apply(
+  st: JvpState,
+  jvp_rid: int,
+  nid: int,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> JvpState = if inputs.len == 0 {
+  jb1 = jb_latch_err(
+    st.builder,
+    #malformedOperand(MalformedOperandErr(node: nid, reason: "indirect apply missing callee operand")),
+  );
+  st with { builder = jb1 }
+} else {
+  orig_callee = inputs[0] else #outOfBounds -> 0;
+  arg_inputs = loop i {
+    initial .out: [int] = [];
+    while i + 1 < inputs.len;
+    v = inputs[i + 1] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out;
+  p_callee = jvp_lookup_dual(st, orig_callee)[0];
+  packed = pack_dual_call_args(st, jvp_rid, #some(p_callee), arg_inputs, span);
+  st1 = packed[0];
+  call_args = packed[1];
+  nd = jvp_config_not_diff_atom(st1.config);
+  orig_out_tys = collect_dualized_out_tys(st1, outputs);
+  nd_some = match nd { #none -> false, #some(_) -> true };
+  callee_may_kink = st1.slice_has_kinks && nd_some || callee_sig_has_kink(st1, p_callee);
+  call_out_facts = typed_out_facts(dual_result_types(orig_out_tys, callee_may_kink, nd));
+  em = jb_emit_apply(st1.builder, jvp_rid, #indirect, call_args, call_out_facts, span);
+  unpack_callable_outputs(
+    st1 with { builder = em[0] },
+    jvp_rid,
+    nid,
+    outputs,
+    orig_out_tys,
+    em[1],
+    callee_may_kink,
+    span,
+  )
+};
+
+/// Packs `[callee?, arg_p_0..arg_p_{m-1}, arg_t_0..arg_t_{m-1}]` call arguments.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_nodes.rs::pack_dual_call_args` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: enclosing JVP `RegionId`.
+/// - [callee_prefix]: optional leading primal closure `ValueId`.
+/// - [inputs]: argument source `ValueId`s.
+/// - [span]: call [Span].
+///
+/// ## Returns
+/// Pair `(state, packed_call_args)`.
+local pack_dual_call_args(st: JvpState, jvp_rid: int, callee_prefix: OptInt, inputs: [int], span: Span) -> (
+  JvpState,
+  [int],
+) {
+  args0: [int] = match callee_prefix { #none -> [], #some(c) -> [c] };
+  args1 = loop i {
+    initial .out = args0;
+    while i < inputs.len;
+    inp = inputs[i] else #outOfBounds -> 0;
+    out' = out.push(jvp_lookup_dual(st, inp)[0]);
+  }.out;
+  built = loop i {
+    initial .jb = st.builder;
+    initial .out = args1;
+    while i < inputs.len;
+    inp = inputs[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, inp);
+    mat = materialize_tangent(jb, jvp_rid, d[1], d[2], span);
+    jb' = mat[0];
+    out' = out.push(mat[1]);
+  };
+  (st with { builder = built.jb }, built.out)
+}

@@ -1,0 +1,327 @@
+//! Node-level forward and reverse sweep translators for RVSDG regions
+//! (`zed/selfhost/zir/ad_vjp/ctrl_sweep.zed`).
+//!
+//! Splits `run_forward_nodes`, `run_forward_one`, `fwd_prim_node`, `run_reverse_nodes`, `run_reverse_node`,
+//! and `rev_load_param` out of `crates/zed-zir/src/ad_vjp/ctrl_region.rs` so `ctrl_pb`, `ctrl_region`, and
+//! `theta_step` import them strictly acyclically.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_region.rs.
+
+import zir.facts.{edge_fact_unknown};
+
+import intern.interner.{SymId};
+
+import zir.ir.{Node, Region, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
+
+import zir.ad_vjp.builder.{vb_emit_const, vb_emit_load_param, vb_emit_prim, vb_expect_1};
+
+import zir.ad_vjp.cotan.{CotanMap, cotan_map_add_contrib, cotan_map_get_with_ty};
+
+import zir.ad_vjp.ctrl_apply.{FwdStepRes, fwd_apply, fwd_lambda, rev_apply, rev_invoke_pullback};
+
+import zir.ad_vjp.ctrl_clone_scan.{check_node_purity};
+
+import zir.ad_vjp.ctrl_flow.{fwd_else_handle, fwd_gamma, vjp_primal_zir_type};
+
+import zir.ad_vjp.maps.{ValListMap};
+
+import zir.ad_vjp.op_ctx.{PrimVjpCtx, VjpCotanRes};
+
+import zir.ad_vjp.state.{FwdRegionState, RevCtx, VjpState, fwd_primal, fwd_record_primal, vjp_orig_ty};
+
+import zir.ad_vjp.struct_ops.{emit_prim_vjp, validate_prim_supported};
+
+import zir.ad_vjp.theta.{fwd_theta, rev_theta};
+
+import zir.ad_vjp.types.{VjpError, vjp_config_not_diff_atom};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{slice_ints};
+
+/// Result of [run_forward_nodes] pairing updated state, forward state, and return [Span].
+///
+/// ## Variants
+/// - [#ok]: triple `(state, fwd, ret_span)`.
+/// - [#err]: typed [VjpError].
+type FwdSweepRes = #ok((VjpState, FwdRegionState, Span)) | #err(VjpError);
+
+/// Sentinel [Node] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Default `#returnNode` [Node] used as a bounds-check fallback value.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Sentinel [Region] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty `#function` [Region].
+local empty_reg() -> Region {
+  emp: [int] = [];
+  Region(kind: #function, params: emp, nodes: emp, results: emp)
+}
+
+/// Runs the forward-pass sweep over [orig_nodes], recording primals and pullbacks in [fwd].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_rid]: enclosing original `RegionId`.
+/// - [orig_nodes]: topologically ordered source `NodeId`s.
+/// - [fwd]: active [FwdRegionState].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_fwd, ret_span))` or `#err(VjpError)`.
+run_forward_nodes(st: VjpState, orig_rid: int, orig_nodes: [int], fwd: FwdRegionState) -> FwdSweepRes {
+  res = loop i {
+    initial .cur_st = st;
+    initial .cur_fwd = fwd;
+    initial .ret_span = span_synthetic();
+    initial .err_hit = false;
+    initial .err_val: VjpError = #invalidCheckpointBudget(0);
+    while i < orig_nodes.len && !err_hit;
+    nid = orig_nodes[i] else #outOfBounds -> 0;
+    nd = cur_st.src.nodes[nid] else #outOfBounds -> empty_node();
+    sp = cur_st.src.node_spans[nid] else #outOfBounds -> span_synthetic();
+    match nd.kind {
+      #returnNode -> {
+        ret_span' = sp;
+      },
+      kind -> match check_node_purity(cur_st.src, nid) {
+        #err(e) -> {
+          err_hit' = true;
+          err_val' = e;
+        },
+        #ok(_) -> {
+          ins: [int] = match zir_node_inputs(cur_st.src, nid) { #some(xs) -> xs, #none -> [] };
+          outs: [int] = match zir_node_outputs(cur_st.src, nid) { #some(xs) -> xs, #none -> [] };
+          match run_forward_one(cur_st, orig_rid, nid, kind, ins, outs, cur_fwd, sp) {
+            #err(e) -> {
+              err_hit' = true;
+              err_val' = e;
+            },
+            #ok(pair) -> {
+              cur_st' = pair[0];
+              cur_fwd' = pair[1];
+            },
+          };
+        },
+      },
+    };
+  };
+  if res.err_hit then #err(res.err_val) else #ok((res.cur_st, res.cur_fwd, res.ret_span))
+}
+
+/// Dispatches forward-pass emission for a single RVSDG node [nid].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_rid]: enclosing original `RegionId`.
+/// - [nid]: current `NodeId`.
+/// - [kind]: node opcode.
+/// - [inputs]: original input `ValueId`s.
+/// - [outputs]: original output `ValueId`s.
+/// - [fwd]: active [FwdRegionState].
+/// - [span]: node source [Span].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_fwd))` or `#err(VjpError)`.
+local run_forward_one(
+  st: VjpState,
+  orig_rid: int,
+  nid: int,
+  kind: NodeKind,
+  inputs: [int],
+  outputs: [int],
+  fwd: FwdRegionState,
+  span: Span,
+) -> FwdStepRes {
+  nd = vjp_config_not_diff_atom(st.config);
+  match kind {
+    #constVal(cid) -> {
+      ex = vb_expect_1(st.builder, outputs, nid, "Const expects 1 output");
+      orig_out = ex.val;
+      cv = match zir_const_val(st.src, cid) { #some(c) -> c, #none -> #unit };
+      ef = match zir_edge_fact(st.src, orig_out) { #some(f) -> f, #none -> edge_fact_unknown() };
+      pv = vb_emit_const(ex.b, fwd.dst_rid, cv, ef, span);
+      #ok(fwd_record_primal(st with { builder = pv.b }, fwd, orig_out, pv.val))
+    },
+    #loadParam(index) -> {
+      ex = vb_expect_1(st.builder, outputs, nid, "LoadParam expects 1 output");
+      orig_out = ex.val;
+      ef0 = match zir_edge_fact(st.src, orig_out) { #some(f) -> f, #none -> edge_fact_unknown() };
+      ef1 = ef0 with { ty = vjp_primal_zir_type(ef0.ty, st.slice_has_kinks, nd) };
+      pv = vb_emit_load_param(ex.b, fwd.dst_rid, index, ef1, span);
+      #ok(fwd_record_primal(st with { builder = pv.b }, fwd, orig_out, pv.val))
+    },
+    #prim(op) -> fwd_prim_node(st, fwd, nid, op, inputs, outputs, nd, span),
+    #apply(target) -> fwd_apply(st, fwd, nid, target, inputs, outputs, span),
+    #lambda(ld_body, ld_pc, _) -> fwd_lambda(st, fwd, orig_rid, nid, ld_body, ld_pc, inputs, outputs, span),
+    #gamma(branches) -> #ok(fwd_gamma(st, fwd, nid, branches, inputs, outputs, span)),
+    #theta(body) -> #ok(fwd_theta(st, fwd, nid, body, inputs, outputs, span)),
+    #elseHandle(eh_body, eh_arms, eh_default) -> #ok(
+      fwd_else_handle(st, fwd, nid, eh_body, eh_arms, eh_default, inputs, outputs, span),
+    ),
+    _ -> #ok((st, fwd)),
+  }
+}
+
+/// Validates and emits a forward `Prim` node, rewriting any nested function types.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [fwd]: active [FwdRegionState].
+/// - [nid]: primitive `NodeId`.
+/// - [op]: [PrimOp].
+/// - [inputs]: original operand `ValueId`s.
+/// - [outputs]: original output `ValueId` slice.
+/// - [nd]: optional `#notDifferentiable` `SymId`.
+/// - [span]: node source [Span].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_fwd))` or `#err(VjpError)`.
+local fwd_prim_node(
+  st: VjpState,
+  fwd: FwdRegionState,
+  nid: int,
+  op: PrimOp,
+  inputs: [int],
+  outputs: [int],
+  nd: #none | #some(SymId),
+  span: Span,
+) -> FwdStepRes = match validate_prim_supported(nid, op) {
+  #err(e) -> #err(e),
+  #ok(_) -> {
+    ex = vb_expect_1(st.builder, outputs, nid, "Prim expects 1 output");
+    orig_out = ex.val;
+    ef0 = match zir_edge_fact(st.src, orig_out) { #some(f) -> f, #none -> edge_fact_unknown() };
+    ef1 = ef0 with { ty = vjp_primal_zir_type(ef0.ty, st.slice_has_kinks, nd) };
+    p_in = loop i {
+      initial .out: [int] = [];
+      while i < inputs.len;
+      out' = out.push(fwd_primal(fwd, inputs[i] else #outOfBounds -> 0));
+    }.out;
+    pv = vb_emit_prim(ex.b, fwd.dst_rid, op, p_in, ef1, span);
+    #ok(fwd_record_primal(st with { builder = pv.b }, fwd, orig_out, pv.val))
+  },
+};
+
+/// Runs the reverse-pass sweep over [orig_nodes] in exact reverse topological order.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rcx]: active [RevCtx].
+/// - [orig_nodes]: original region `NodeId` slice in forward order.
+/// - [local_cap_lambdas]: local capturing closure table.
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+run_reverse_nodes(
+  st: VjpState,
+  rcx: RevCtx,
+  orig_nodes: [int],
+  local_cap_lambdas: ValListMap,
+  cotans: CotanMap,
+) -> VjpCotanRes {
+  res = loop i {
+    initial .cur_st = st;
+    initial .cur_c = cotans;
+    initial .err_hit = false;
+    initial .err_val: VjpError = #invalidCheckpointBudget(0);
+    while i < orig_nodes.len && !err_hit;
+    nid = orig_nodes[orig_nodes.len - 1 - i] else #outOfBounds -> 0;
+    match run_reverse_node(cur_st, rcx, nid, local_cap_lambdas, cur_c) {
+      #err(e) -> {
+        err_hit' = true;
+        err_val' = e;
+      },
+      #ok(pair) -> {
+        cur_st' = pair[0];
+        cur_c' = pair[1];
+      },
+    };
+  };
+  if res.err_hit then #err(res.err_val) else #ok((res.cur_st, res.cur_c))
+}
+
+/// Dispatches reverse-pass cotangent propagation for one RVSDG node [nid].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rcx]: active [RevCtx].
+/// - [nid]: current `NodeId`.
+/// - [local_cap_lambdas]: local capturing closure table.
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+local run_reverse_node(
+  st: VjpState,
+  rcx: RevCtx,
+  nid: int,
+  local_cap_lambdas: ValListMap,
+  cotans: CotanMap,
+) -> VjpCotanRes {
+  nd = st.src.nodes[nid] else #outOfBounds -> empty_node();
+  sp = st.src.node_spans[nid] else #outOfBounds -> span_synthetic();
+  inputs: [int] = match zir_node_inputs(st.src, nid) { #some(xs) -> xs, #none -> [] };
+  outputs: [int] = match zir_node_outputs(st.src, nid) { #some(xs) -> xs, #none -> [] };
+  match nd.kind {
+    #loadParam(index) -> #ok(rev_load_param(st, rcx, nid, index, outputs, cotans, sp)),
+    #prim(op) -> {
+      ex = vb_expect_1(st.builder, outputs, nid, "Prim expects 1 output");
+      orig_out = ex.val;
+      ef = match zir_edge_fact(st.src, orig_out) { #some(f) -> f, #none -> edge_fact_unknown() };
+      pctx = PrimVjpCtx(rcx:, orig_nid: nid, orig_inputs: inputs, orig_out:, orig_out_fact: ef, span: sp);
+      emit_prim_vjp(st with { builder = ex.b }, pctx, op, cotans)
+    },
+    #apply(target) -> rev_apply(st, rcx, nid, target, inputs, outputs, local_cap_lambdas, cotans, sp),
+    #gamma(_) -> #ok(
+      rev_invoke_pullback(st, rcx, nid, slice_ints(inputs, 1, inputs.len), outputs, cotans, sp),
+    ),
+    #elseHandle(_, _, _) -> #ok(rev_invoke_pullback(st, rcx, nid, inputs, outputs, cotans, sp)),
+    #theta(_) -> #ok(rev_theta(st, rcx, nid, inputs, outputs, cotans, sp)),
+    _ -> #ok((st, cotans)),
+  }
+}
+
+/// Routes cotangents of a `LoadParam(index)` node back onto `region.params[index]`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rcx]: active [RevCtx].
+/// - [nid]: `LoadParam` `NodeId`.
+/// - [index]: parameter slot index.
+/// - [outputs]: output `ValueId` slice.
+/// - [cotans]: active [CotanMap].
+/// - [span]: node source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+local rev_load_param(
+  st: VjpState,
+  rcx: RevCtx,
+  nid: int,
+  index: int,
+  outputs: [int],
+  cotans: CotanMap,
+  span: Span,
+) -> (VjpState, CotanMap) {
+  ex = vb_expect_1(st.builder, outputs, nid, "LoadParam expects 1 output");
+  st0 = st with { builder = ex.b };
+  orig_out = ex.val;
+  got = cotan_map_get_with_ty(cotans, st0, orig_out, vjp_orig_ty(st0, orig_out));
+  nd = st0.src.nodes[nid] else #outOfBounds -> empty_node();
+  orig_reg = st0.src.regions[nd.region] else #outOfBounds -> empty_reg();
+  if index >= 0 && index < orig_reg.params.len {
+    orig_param = orig_reg.params[index] else #outOfBounds -> 0;
+    cotan_map_add_contrib(cotans, st0, rcx.rev_rid, orig_param, got[0], got[1], span)
+  } else { (st0, cotans) }
+}

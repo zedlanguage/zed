@@ -1,0 +1,143 @@
+//! Node-kind constant, function, child-region, and pool handle checks of module validation.
+//!
+//! Mirrors: crates/zed-zir/src/validate.rs (`check_node_kind_handles`).
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import intern.interner.{sym_id};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId};
+
+/// Bounds-checks the constant, function, and child-region handles carried by [kind], mirroring
+/// `check_node_kind_handles`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [kind]: Node kind to check.
+///
+/// ## Returns
+/// `#ok` when every handle is in bounds.
+///
+/// ## Fails
+/// `#constOutOfBounds`, `#funcOutOfBounds`, `#regionOutOfBounds`, or `#poolRangeOutOfBounds`.
+check_node_kind_handles(m: ZirModule, kind: NodeKind) -> #ok | #err(ZirError) = match kind {
+  #constVal(cid) -> if cid < 0 || cid >= m.consts.len { #err(#constOutOfBounds(cid, m.consts.len)) } else {
+    #ok
+  },
+  #apply(target) -> match target {
+    #direct(fid) -> if fid < 0 || fid >= m.funcs.len { #err(#funcOutOfBounds(fid, m.funcs.len)) } else {
+      #ok
+    },
+    #indirect -> #ok,
+  },
+  #lambda(body, _, _) -> region_exists(m, body),
+  #theta(body) -> region_exists(m, body),
+  #gamma(branches) -> check_pool_regions(m, branches),
+  #parBool(_, _, branches) -> check_pool_regions(m, branches),
+  #parFork(_, _, _, branches) -> check_pool_regions(m, branches),
+  #dagSchedule(_, chunks, _) -> check_pool_regions(m, chunks),
+  #elseHandle(body, arms, default_arm) -> check_else_handles(m, body, arms, default_arm),
+  #prim(_) -> #ok,
+  #portCall(_, _) -> #ok,
+  #loadParam(_) -> #ok,
+  #returnNode -> #ok,
+};
+
+/// Requires [rid] to index `m.regions` (the `get_region(module, rid)?` statement in Rust).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region handle.
+///
+/// ## Returns
+/// `#ok` when the region exists.
+///
+/// ## Fails
+/// `#regionOutOfBounds(rid, regions.len)`.
+local region_exists(m: ZirModule, rid: RegionId) -> #ok | #err(ZirError) = if rid >= 0
+  && rid < m.regions.len { #ok } else { #err(#regionOutOfBounds(rid, m.regions.len)) };
+
+/// Requires every region named by [rids] to exist, stopping at the first dangling one.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rids]: Region handles.
+///
+/// ## Returns
+/// `#ok` when all regions exist.
+///
+/// ## Fails
+/// `#regionOutOfBounds`.
+local regions_exist(m: ZirModule, rids: [RegionId]) -> #ok | #err(ZirError) {
+  first_bad = loop i {
+    initial .bad = -1;
+    while i < rids.len && bad < 0;
+    r = get_int(rids, i, -1);
+    if r < 0 || r >= m.regions.len {
+      bad' = i;
+    };
+  }.bad;
+  if first_bad >= 0 { region_exists(m, get_int(rids, first_bad, -1)) } else { #ok }
+}
+
+/// Bounds-checks a region-pool span and every region it names.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [span]: Span into `m.region_pool`.
+///
+/// ## Returns
+/// `#ok` when the span and its regions are valid.
+///
+/// ## Fails
+/// `#poolRangeOutOfBounds("region_pool", ...)` or `#regionOutOfBounds`.
+local check_pool_regions(m: ZirModule, span: IdSpan) -> #ok | #err(ZirError) = match zir_region_pool_slice(
+  m,
+  span,
+) {
+  #none -> #err(#poolRangeOutOfBounds("region_pool", span.start, span.len, m.region_pool.len)),
+  #some(slice) -> regions_exist(m, slice),
+};
+
+/// Bounds-checks an `#elseHandle` body, its arm span, every handler, and the optional default arm.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [body]: Guarded body region.
+/// - [arms]: Span into `m.else_arm_pool`.
+/// - [default_arm]: Optional default handler region.
+///
+/// ## Returns
+/// `#ok` when every handle is valid.
+///
+/// ## Fails
+/// `#regionOutOfBounds` or `#poolRangeOutOfBounds("else_arm_pool", ...)`.
+local check_else_handles(
+  m: ZirModule,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: #none | #some(RegionId),
+) -> #ok | #err(ZirError) = match region_exists(m, body) {
+  #err(e) -> #err(e),
+  #ok -> match zir_else_arms(m, arms) {
+    #none -> #err(#poolRangeOutOfBounds("else_arm_pool", arms.start, arms.len, m.else_arm_pool.len)),
+    #some(arm_list) -> {
+      handlers = loop i {
+        initial .hs: [RegionId] = [];
+        while i < arm_list.len;
+        arm = arm_list[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+        hs' = hs.push(arm.handler);
+      }.hs;
+      match regions_exist(m, handlers) {
+        #err(e) -> #err(e),
+        #ok -> match default_arm { #some(def) -> region_exists(m, def), #none -> #ok },
+      }
+    },
+  },
+};

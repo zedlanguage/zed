@@ -1,0 +1,315 @@
+//! Pre-insertion ownership-transfer and restitution planning: `plan_restitutions`, `collect_owned_in_region`,
+//! `plan_region_restitutions`, and `plan_gamma_node`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_restitute_plan.rs
+//!
+//! Regions are visited parents first (reverse postorder), so a value moved owned into a branch or body by its
+//! enclosing `Gamma` or `ElseHandle` is already recorded when that branch or body is planned. In each region
+//! the planner:
+//! 1. collects the values the region owns,
+//! 2. computes the local last use of the outer values among them, and
+//! 3. visits every `Gamma` and `ElseHandle` in schedule order, recording tag-guard restitutions and owned
+//!    moves of outer captures.
+//!
+//! The plan tables and shared helpers live in `zir.rc_restitute_plan.core`; the `Gamma` tag-guard and
+//! `ElseHandle` planners live in `zir.rc_restitute_gamma` and `zir.rc_restitute_else`.
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_borrow.{BorrowPlan, borrow_plan_region_params, value_needs_rc};
+
+import zir.rc_liveness.{
+  ModuleLiveness,
+  liveness_collect_child_uses_for_tracked,
+  liveness_region,
+  liveness_top_captures,
+};
+
+import zir.rc_liveness.tree_sort.{ChildTrackedUses};
+
+import zir.rc_outcomes_map.{detect_gamma_tag_guard};
+
+import zir.rc_outcomes_types.{ModuleOutcomes};
+
+import zir.rc_restitute_plan.core.{
+  RestituteAcc,
+  RestituteEntry,
+  RestitutionPlan,
+  ids_contain,
+  modes_slot_owned,
+  restitution_plan_new,
+  restitution_plan_push_moved_outer,
+  restitution_plan_push_owned_outer,
+};
+
+import zir.rc_restitute_plan.ctx.{RegionRestituteCtx, ctx_owns};
+
+import zir.rc_restitute_plan.demand.{
+  OwnedDemandIndex,
+  owned_demand_index_branches_demand_owned,
+  owned_demand_index_build,
+};
+
+import zir.rc_restitute_plan.last_use.{compute_local_outer_last_use, is_live_after_in};
+
+import zir.rc_restitute_gamma.{try_gamma_tag_restitution};
+
+import zir.rc_restitute_else.{plan_else_node};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Builds the module restitution plan and applies the mode changes it implies to [borrows] (Rust
+/// `plan_restitutions`, which mutates the borrow plan in place).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [liveness]: Module liveness.
+/// - [borrows]: Borrow plan before restitution.
+/// - [outcomes]: Module failure-outcome summaries.
+///
+/// ## Returns
+/// The plan and the updated borrow plan.
+plan_restitutions(m: ZirModule, liveness: ModuleLiveness, borrows: BorrowPlan, outcomes: ModuleOutcomes) -> (
+  RestitutionPlan,
+  BorrowPlan,
+) {
+  // The index sees the borrow plan as it is before any region is planned, as in Rust.
+  demand_idx = owned_demand_index_build(m, liveness, borrows);
+  post = liveness.region_postorder;
+  acc = loop k {
+    initial a = RestituteAcc(plan: restitution_plan_new(m), borrows:);
+    while k < post.len;
+    a' = plan_region_restitutions(m, get_int(post, post.len - 1 - k, -1), liveness, outcomes, demand_idx, a);
+    a
+  };
+  (acc.plan, acc.borrows)
+}
+
+/// Collects the values owned in [rid] and, separately, the outer values among them (Rust
+/// `collect_owned_in_region`).
+///
+/// Owned values are: `#owned` parameters that need RC, node outputs that need RC, outer values moved in
+/// owned, and restituted values.
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [rid]: Region handle.
+/// - [borrows]: Current borrow plan.
+/// - [plan]: Current plan.
+///
+/// ## Returns
+/// `(owned set, sorted deduplicated outer-owned list)`.
+local collect_owned_in_region(m: ZirModule, rid: RegionId, borrows: BorrowPlan, plan: RestitutionPlan) -> (
+  Map(int, bool),
+  [ValueId],
+) {
+  empty_v: [ValueId] = [];
+  empty_n: [NodeId] = [];
+  (params, nodes) = match m.regions[rid] { #outOfBounds -> (empty_v, empty_n), r -> (r.params, r.nodes) };
+  pmodes = borrow_plan_region_params(borrows, rid);
+  o1 = loop i {
+    initial o: Map(int, bool) = Map();
+    while i < params.len;
+    p = get_int(params, i, -1);
+    if value_needs_rc(m, p) && modes_slot_owned(pmodes, i) {
+      o' = o.set(p, true);
+    };
+    o
+  };
+  o2 = loop ni {
+    initial o = o1;
+    while ni < nodes.len;
+    outs: [ValueId] = match zir_node_outputs(m, get_int(nodes, ni, -1)) { #some(xs) -> xs, #none -> empty_v };
+    o' = loop j {
+      initial oo = o;
+      while j < outs.len;
+      ov = get_int(outs, j, -1);
+      if value_needs_rc(m, ov) {
+        oo' = oo.set(ov, true);
+      };
+      oo
+    };
+    o
+  };
+  moved = plan.region_owned_outer.get(rid) else #notFound -> empty_v;
+  rest = match plan.region_restituted.get(rid) {
+    #notFound -> empty_v,
+    rs -> loop i {
+      initial vs: [ValueId] = [];
+      while i < rs.len;
+      vs' = match rs[i] { #outOfBounds -> vs, e -> vs.push(e.value) };
+      vs
+    },
+  };
+  outer = moved.concat(rest);
+  owned = loop i {
+    initial o = o2;
+    while i < outer.len;
+    o' = o.set(get_int(outer, i, -1), true);
+    o
+  };
+  (owned, sort_dedup_ints(outer))
+}
+
+/// Plans every `Gamma` and `ElseHandle` of one region (Rust `plan_region_restitutions`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [rid]: Region handle.
+/// - [liveness]: Module liveness.
+/// - [outcomes]: Module failure-outcome summaries.
+/// - [demand_idx]: Owned-demand index.
+/// - [acc]: Plan and borrow plan.
+///
+/// ## Returns
+/// The updated accumulator (unchanged when the region has no liveness entry or owns nothing).
+local plan_region_restitutions(
+  m: ZirModule,
+  rid: RegionId,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  demand_idx: OwnedDemandIndex,
+  acc: RestituteAcc,
+) -> RestituteAcc = match liveness_region(liveness, rid) {
+  #none -> acc,
+  #some(rl) -> {
+    (owned_in_rid, outer_owned) = collect_owned_in_region(m, rid, acc.borrows, acc.plan);
+    if owned_in_rid.keys().len == 0 { acc } else {
+      moved_child_uses = child_uses_map(liveness_collect_child_uses_for_tracked(liveness, rid, outer_owned));
+      outer_last = compute_local_outer_last_use(m, rid, liveness, outer_owned, moved_child_uses);
+      c = RegionRestituteCtx(
+        m:,
+        rid:,
+        liveness:,
+        outcomes:,
+        node_order: rl.node_order,
+        owned_in_rid:,
+        outer_last:,
+        moved_child_uses:,
+      );
+      // Schedule positions of every node, for the guard's source-before-gamma test.
+      pos_of = loop p {
+        initial po: Map(int, int) = Map();
+        while p < rl.node_order.len;
+        po' = po.set(get_int(rl.node_order, p, -1), p);
+        po
+      };
+      loop pos {
+        initial a = acc;
+        while pos < rl.node_order.len;
+        nid = get_int(rl.node_order, pos, -1);
+        a' = match m.nodes[nid] {
+          #outOfBounds -> a,
+          nd -> match nd.kind {
+            #gamma(branches) -> plan_gamma_node(c, a, nid, pos, branches, pos_of, demand_idx),
+            #elseHandle(body, arms, default_arm) -> plan_else_node(c, a, nid, pos, body, arms, default_arm),
+            _ -> a,
+          },
+        };
+        a
+      }
+    }
+  },
+};
+
+/// Plans one `Gamma`: a tag-guard restitution when the guard's source precedes it, then owned moves of outer
+/// captures that some branch demands owned (Rust `plan_gamma_node`).
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [acc]: Plan and borrow plan.
+/// - [nid]: The `Gamma` node.
+/// - [pos]: Its schedule position.
+/// - [branches]: Its branch-region span.
+/// - [pos_of]: Schedule position of each node in the region.
+/// - [demand_idx]: Owned-demand index.
+///
+/// ## Returns
+/// The updated accumulator.
+local plan_gamma_node(
+  c: RegionRestituteCtx,
+  acc: RestituteAcc,
+  nid: NodeId,
+  pos: int,
+  branches: IdSpan,
+  pos_of: Map(int, int),
+  demand_idx: OwnedDemandIndex,
+) -> RestituteAcc {
+  empty_r: [RegionId] = [];
+  empty_v: [ValueId] = [];
+  brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(xs) -> xs, #none -> empty_r };
+  inputs: [ValueId] = match zir_node_inputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
+  empty_s: Map(int, bool) = Map();
+  (a1, already) = match detect_gamma_tag_guard(c.m, c.outcomes, nid, branches) {
+    #none -> (acc, empty_s),
+    #some(guard) -> {
+      src_pos = pos_of.get(guard.source_node) else #notFound -> -1;
+      if src_pos >= 0 && src_pos < pos then try_gamma_tag_restitution(
+        c,
+        acc,
+        nid,
+        pos,
+        src_pos,
+        guard,
+        brs,
+        inputs,
+      ) else (acc, empty_s)
+    },
+  };
+  // Candidates: owned top-level captures and child uses of each branch that the Gamma does not take as
+  // inputs, that were not restituted above, and that die at the Gamma.
+  cands = loop b {
+    initial cs: [ValueId] = [];
+    while b < brs.len;
+    br = get_int(brs, b, -1);
+    extra = c.moved_child_uses.get(br) else #notFound -> empty_v;
+    seen = liveness_top_captures(c.liveness, br).concat(extra);
+    cs' = loop i {
+      initial cc = cs;
+      while i < seen.len;
+      ov = get_int(seen, i, -1);
+      keep = ctx_owns(c, ov)
+        && !ids_contain(inputs, ov)
+        && !(already.get(ov) else #notFound -> false)
+        && !is_live_after_in(c.m, c.rid, c.liveness, c.outer_last, ov, pos);
+      if keep {
+        cc' = cc.push(ov);
+      };
+      cc
+    };
+    cs
+  };
+  demanded = owned_demand_index_branches_demand_owned(demand_idx, c.liveness, brs, sort_dedup_ints(cands));
+  plan = loop i {
+    initial p = a1.plan;
+    while i < demanded.len;
+    ov = get_int(demanded, i, -1);
+    p' = loop b {
+      initial pp = restitution_plan_push_moved_outer(p, nid, ov);
+      while b < brs.len;
+      pp' = restitution_plan_push_owned_outer(pp, get_int(brs, b, -1), ov);
+      pp
+    };
+    p
+  };
+  a1 with { plan = plan }
+}
+
+/// Indexes the per-child tracked uses by child region (the `BTreeMap` Rust `collect_child_uses_for_tracked`
+/// returns).
+///
+/// ## Params
+/// - [uses]: Per-child tracked uses, sorted by child.
+///
+/// ## Returns
+/// `RegionId -> [ValueId]`.
+local child_uses_map(uses: [ChildTrackedUses]) -> Map(int, [ValueId]) = loop i {
+  initial out: Map(int, [ValueId]) = Map();
+  while i < uses.len;
+  out' = match uses[i] { #outOfBounds -> out, u -> out.set(u.child, u.values) };
+  out
+};

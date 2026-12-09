@@ -1,0 +1,199 @@
+//! Reuse-layout queries over ZIR primitive nodes: zeroed box allocation layouts, atom-edge detection, and
+//! range-fact layouts.
+//!
+//! Mirrors: crates/zed-zir/src/prim_meta.rs (the reuse-layout half) in pure `SyntaxMode::DotAssign`. The
+//! per-primitive metadata tables live in `zir.prim_meta`.
+
+import zir.facts.{ZirType};
+
+import zir.ir.{
+  Node,
+  ValueDef,
+  ValueOrigin,
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_reuse.layout.{ReuseLayout};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+/// Derives the static [ReuseLayout] of a `#boxAllocZeroed` node from its descriptor constant (`0` ->
+/// `#tuple`, `1` -> `#array`, `#atom` -> `#atomPayload`).
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [nid]: `#boxAllocZeroed` node ID.
+/// - [in_len]: Input arity of [nid].
+///
+/// ## Returns
+/// Static [ReuseLayout], or `#none` if descriptor is non-constant or malformed.
+box_alloc_zeroed_layout(m: ZirModule, nid: NodeId, in_len: int) -> ReuseLayout | #none {
+  if in_len < 2 { #none } else {
+    field_count = in_len - 1;
+    match zir_node_inputs(m, nid) {
+      #none -> #none,
+      #some(ins) -> if ins.len == 0 { #none } else {
+        desc_val = ins[0] else #outOfBounds -> -1;
+        if desc_val < 0 || desc_val >= m.values.len { #none } else {
+          vdef = m.values[desc_val]
+            else #outOfBounds -> ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+          match vdef.origin {
+            #nodeOutput(desc_nid, idx) -> if idx != 0 || desc_nid < 0 || desc_nid >= m.nodes.len {
+              #none
+            } else {
+              nd = m.nodes[desc_nid]
+                else #outOfBounds -> Node(
+                  region: 0,
+                  kind: #returnNode,
+                  inputs: IdSpan(start: 0, len: 0),
+                  outputs: IdSpan(start: 0, len: 0),
+                );
+              match nd.kind {
+                #constVal(cid) -> match zir_const_val(m, cid) {
+                  #none -> #none,
+                  #some(cv) -> match cv {
+                    #int(n) -> if n == 0 { #tuple(field_count) } else if n == 1 { #array(field_count) } else {
+                      #none
+                    },
+                    #atom(_) -> if field_count == 1 { #atomPayload } else { #none },
+                    _ -> #none,
+                  },
+                },
+                _ -> #none,
+              }
+            },
+            _ -> #none,
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Iteratively returns `true` iff [vid] is produced by an atom node, lacks an `EdgeFact`, or has a type
+/// admitting `#atomAny` / `#atomSym` / `#unknown`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [vid]: SSA value handle.
+///
+/// ## Returns
+/// `true` when [vid] may dynamically hold an atom.
+value_may_be_atom(m: ZirModule, vid: ValueId) -> bool {
+  // Fast check on defining node kind (`AtomWrap` or `Const(Atom)`).
+  node_atom = if vid >= 0 && vid < m.values.len {
+    vdef = m.values[vid] else #outOfBounds -> ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+    match vdef.origin {
+      #nodeOutput(nid, _) -> if nid >= 0 && nid < m.nodes.len {
+        nd = m.nodes[nid]
+          else #outOfBounds -> Node(
+            region: 0,
+            kind: #returnNode,
+            inputs: IdSpan(start: 0, len: 0),
+            outputs: IdSpan(start: 0, len: 0),
+          );
+        match nd.kind {
+          #prim(#atomWrap(_)) -> true,
+          #constVal(cid) -> match zir_const_val(m, cid) { #some(#atom(_)) -> true, _ -> false },
+          _ -> false,
+        }
+      } else { false },
+      _ -> false,
+    }
+  } else { false };
+  if node_atom { true } else {
+    match zir_edge_fact(m, vid) {
+      #none -> true,
+      #some(fact) -> {
+        // Iterative DFS across nested `#union` arms (zero native recursion).
+        empty_stk: [ZirType] = [];
+        loop {
+          initial stk: [ZirType] = [fact.ty];
+          initial .found = false;
+          while stk.len > 0 && !found;
+          (rest, cur) = stk.pop() else #empty -> (empty_stk, #unknown);
+          match cur {
+            #atomAny -> {
+              stk' = rest;
+              found' = true;
+            },
+            #atomSym(_) -> {
+              stk' = rest;
+              found' = true;
+            },
+            #unknown -> {
+              stk' = rest;
+              found' = true;
+            },
+            #union(arms) -> {
+              stk' = loop i {
+                initial .acc = rest;
+                while i < arms.len;
+                acc' = acc.push(arms[i] else #outOfBounds -> #unknown);
+              }.acc;
+            },
+            _ -> {
+              stk' = rest;
+            },
+          };
+        }.found
+      },
+    }
+  }
+}
+
+/// Returns `true` iff a `RangeMake`/`RangeMakeOpen`/`RangeSlice` node has any input or output edge that may
+/// carry a failure atom.
+range_node_has_atom_edge(m: ZirModule, nid: NodeId) -> bool {
+  in_has = match zir_node_inputs(m, nid) {
+    #none -> false,
+    #some(ins) -> loop i {
+      initial .found = false;
+      while i < ins.len && !found;
+      if value_may_be_atom(m, ins[i] else #outOfBounds -> -1) {
+        found' = true;
+      };
+    }.found,
+  };
+  if in_has { true } else {
+    match zir_node_outputs(m, nid) {
+      #none -> false,
+      #some(outs) -> loop i {
+        initial .found = false;
+        while i < outs.len && !found;
+        if value_may_be_atom(m, outs[i] else #outOfBounds -> -1) {
+          found' = true;
+        };
+      }.found,
+    }
+  }
+}
+
+/// Layout for a value whose type fact is `#range`: returns `#none` for
+/// `RangeMake`/`RangeMakeOpen`/`RangeSlice` outputs so `alloc_layout` alone decides.
+range_fact_layout(m: ZirModule, origin: ValueOrigin) -> ReuseLayout | #none {
+  match origin {
+    #regionParam(_, _) -> #range,
+    #nodeOutput(nid, _) -> if nid < 0 || nid >= m.nodes.len { #range } else {
+      nd = m.nodes[nid]
+        else #outOfBounds -> Node(
+          region: 0,
+          kind: #returnNode,
+          inputs: IdSpan(start: 0, len: 0),
+          outputs: IdSpan(start: 0, len: 0),
+        );
+      match nd.kind {
+        #prim(#rangeMake(_)) -> #none,
+        #prim(#rangeMakeOpen) -> #none,
+        #prim(#rangeSlice) -> #none,
+        _ -> #range,
+      }
+    },
+  }
+}

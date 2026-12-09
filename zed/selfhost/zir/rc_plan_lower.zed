@@ -1,0 +1,256 @@
+//! Lossless lifting of the legacy [ZirGraph] surface into a canonical flat-arena RVSDG [ZirModule].
+//!
+//! Mirrors: crates/zed-zir/src/rc_plan.rs
+//!
+//! Mirrors `zir_graph_to_module`, `lower_legacy_node`, and `lower_legacy_select` of
+//! `crates/zed-zir/src/rc_plan.rs` 1-to-1 in pure `SyntaxMode::DotAssign`. The graph types, validation,
+//! content addressing, and memory planning live in `zir.rc_plan`.
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_prim};
+
+import zir.error.{ZirError};
+
+import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.rc_plan.{ZirGraph, ZirNode, ZirOp, ZirRegion, zir_graph_validate};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import num.error.{int_dec_str};
+
+import span.types.{Span, span_synthetic};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Lowers legacy `ZirOp::Select` into a 2-branch RVSDG `Gamma` node.
+///
+/// ## Params
+/// - [b]: Active [ModuleBuilder].
+/// - [rid]: Parent region ID.
+/// - [inputs]: Three value IDs `(cond, then_val, else_val)`.
+/// - [span]: Synthetic source span.
+///
+/// ## Returns
+/// Updated `(builder, out_value)` or `#err(ZirError)`.
+local lower_legacy_select(b: ModuleBuilder, rid: RegionId, inputs: [ValueId], span: Span) -> (
+  ModuleBuilder,
+  ValueId,
+)
+  | #err(ZirError) {
+  if inputs.len != 3 { #err(#arityMismatch(rid, 0, 3, inputs.len)) } else {
+    cond = inputs[0] else #outOfBounds -> 0;
+    then_val = inputs[1] else #outOfBounds -> 0;
+    else_val = inputs[2] else #outOfBounds -> 0;
+    then_fact = match zir_edge_fact(b.module, then_val) { #some(f) -> f, #none -> edge_fact_unknown() };
+    else_fact = match zir_edge_fact(b.module, else_val) { #some(f) -> f, #none -> edge_fact_unknown() };
+    specs: [ParamSpec] = [param_spec_new(then_fact), param_spec_new(else_fact)];
+    match builder_create_region(b, #gammaBranch, specs) {
+      #err(e) -> #err(e),
+      (b1, r_false, p_false) -> match builder_set_region_results(
+        b1,
+        r_false,
+        [p_false[1] else #outOfBounds -> 0],
+      ) {
+        #err(e) -> #err(e),
+        b2 -> match builder_create_region(b2, #gammaBranch, specs) {
+          #err(e) -> #err(e),
+          (b3, r_true, p_true) -> match builder_set_region_results(
+            b3,
+            r_true,
+            [p_true[0] else #outOfBounds -> 0],
+          ) {
+            #err(e) -> #err(e),
+            b4 -> match builder_emit_gamma(
+              b4,
+              rid,
+              cond,
+              [then_val, else_val],
+              [r_false, r_true],
+              [then_fact],
+              span,
+            ) {
+              #err(e) -> #err(e),
+              (b5, _, outs) -> (b5, outs[0] else #outOfBounds -> 0),
+            },
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Lowers one legacy [ZirOp] node into canonical RVSDG nodes on [b].
+///
+/// ## Params
+/// - [b]: Active [ModuleBuilder].
+/// - [rid]: Enclosing region ID.
+/// - [op]: Legacy operation.
+/// - [inputs]: Mapped input value IDs.
+///
+/// ## Returns
+/// Updated `(builder, out_value)` or `#err(ZirError)`.
+local lower_legacy_node(b: ModuleBuilder, rid: RegionId, op: ZirOp, inputs: [ValueId]) -> (
+  ModuleBuilder,
+  ValueId,
+)
+  | #err(ZirError) {
+  sp = span_synthetic();
+  match op {
+    #constI64(v) -> {
+      cv: ConstVal = #int(v);
+      match builder_emit_const(b, rid, cv, edge_fact_typed(#int), sp) {
+        #err(e) -> #err(e),
+        (b1, _, out) -> (b1, out),
+      }
+    },
+    #constBool(bv) -> {
+      cv: ConstVal = #bool(bv);
+      match builder_emit_const(b, rid, cv, edge_fact_typed(#bool), sp) {
+        #err(e) -> #err(e),
+        (b1, _, out) -> (b1, out),
+      }
+    },
+    #addI64 -> match builder_emit_prim(b, rid, #add, inputs, edge_fact_typed(#int), sp) {
+      #err(e) -> #err(e),
+      (b1, _, out) -> (b1, out),
+    },
+    #subI64 -> match builder_emit_prim(b, rid, #sub, inputs, edge_fact_typed(#int), sp) {
+      #err(e) -> #err(e),
+      (b1, _, out) -> (b1, out),
+    },
+    #mulI64 -> match builder_emit_prim(b, rid, #mul, inputs, edge_fact_typed(#int), sp) {
+      #err(e) -> #err(e),
+      (b1, _, out) -> (b1, out),
+    },
+    #makeTuple -> {
+      elem_tys = loop i {
+        initial .tys: [ZirType] = [];
+        while i < inputs.len;
+        v = inputs[i] else #outOfBounds -> 0;
+        ty = match zir_edge_fact(b.module, v) { #some(f) -> f.ty, #none -> #unknown };
+        tys' = tys.push(ty);
+      }.tys;
+      match builder_emit_prim(b, rid, #tupleMake, inputs, edge_fact_typed(#tuple(elem_tys)), sp) {
+        #err(e) -> #err(e),
+        (b1, _, out) -> (b1, out),
+      }
+    },
+    #select -> lower_legacy_select(b, rid, inputs, sp),
+  }
+}
+
+/// Lowers the nodes and optional result of one legacy [ZirRegion] into body region [rid].
+///
+/// ## Params
+/// - [b]: Owned module builder.
+/// - [rid]: Body region of the function created for [reg].
+/// - [reg]: Validated legacy region.
+///
+/// ## Returns
+/// Updated builder.
+///
+/// ## Fails
+/// - `#err(ZirError)` when a node cannot be lowered or the result cannot be set.
+local lower_legacy_region(b: ModuleBuilder, rid: RegionId, reg: ZirRegion) -> ModuleBuilder | #err(ZirError) {
+  def_nd: ZirNode = ZirNode(op: #makeTuple, inputs: []);
+  // Lower each node in topological order, tracking mapped `ValueId`s.
+  nres = loop ni {
+    initial .nb = b;
+    initial .vals: [ValueId] = [];
+    initial .nf = false;
+    initial .ne: ZirError = #emptyGraph;
+    while ni < reg.nodes.len && !nf;
+    nd = reg.nodes[ni] else #outOfBounds -> def_nd;
+    in_vals = loop k {
+      initial .ins: [ValueId] = [];
+      while k < nd.inputs.len;
+      inp = nd.inputs[k] else #outOfBounds -> -1;
+      if inp >= 0 && inp < vals.len {
+        ins' = ins.push(vals[inp] else #outOfBounds -> 0);
+      };
+    }.ins;
+    match lower_legacy_node(nb, rid, nd.op, in_vals) {
+      #err(e) -> {
+        nf' = true;
+        ne' = e;
+      },
+      (nb2, out_v) -> {
+        nb' = nb2;
+        vals' = vals.push(out_v);
+      },
+    };
+  };
+  if nres.nf { #err(nres.ne) } else {
+    match reg.result {
+      #some(rnode) -> if rnode >= 0 && rnode < nres.vals.len {
+        rv = nres.vals[rnode] else #outOfBounds -> 0;
+        builder_set_region_results(nres.nb, rid, [rv])
+      } else { nres.nb },
+      #none -> nres.nb,
+    }
+  }
+}
+
+/// Lifts a validated legacy [ZirGraph] into a canonical flat-arena RVSDG [ZirModule].
+///
+/// ## Params
+/// - [g]: Legacy [ZirGraph] to lift.
+/// - [interner]: String interner used to create synthetic `region_{idx}` function names.
+///
+/// ## Returns
+/// `(updated_interner, module)` or `#err(ZirError)`.
+zir_graph_to_module(g: ZirGraph, interner: StringInterner) -> (StringInterner, ZirModule) | #err(ZirError) {
+  match zir_graph_validate(g) {
+    #err(e) -> #err(e),
+    #ok -> {
+      def_reg: ZirRegion = ZirRegion(nodes: [], result: #none);
+      empty_ps: [ParamSpec] = [];
+      res = loop idx {
+        initial .b = builder_new();
+        initial .intn = interner;
+        initial .failed = false;
+        initial .err_val: ZirError = #emptyGraph;
+        while idx < g.regions.len && !failed;
+        reg = g.regions[idx] else #outOfBounds -> def_reg;
+        // Each legacy region becomes a function `region_<idx>`; region 0 is the entry point.
+        (intn2, name) = interner_intern(intn, "region_" ++ int_dec_str(idx));
+        intn' = intn2;
+        match builder_begin_function(b, name, empty_ps, idx == 0, span_synthetic()) {
+          #err(e) -> {
+            failed' = true;
+            err_val' = e;
+          },
+          (b1, fid, rid, _) -> {
+            b2 = if idx == 0 then builder_set_entry(b1, fid) else b1;
+            match lower_legacy_region(b2, rid, reg) {
+              #err(e) -> {
+                failed' = true;
+                err_val' = e;
+              },
+              b3 -> {
+                b' = b3;
+              },
+            };
+          },
+        };
+      };
+      if res.failed then #err(res.err_val) else (res.intn, builder_finish(res.b))
+    },
+  }
+}

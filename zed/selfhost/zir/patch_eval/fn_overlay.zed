@@ -1,0 +1,383 @@
+//! Persistent lazy function-override representation (`f.patch(delta)`) shared by `patch_eval` and
+//! `patch_interp` (`zed/selfhost/zir/patch_eval/fn_overlay.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_eval/fn_overlay.rs` 1-to-1: `EvalFunctionSlot`, `EvalFunctionOverlay`,
+//! `eval_fn_overlay_is_zir_backed`, `eval_fn_overlay_eq`, and `eval_fn_overlay_eval_at` (dispatching into
+//! `vm_run.run_region` when `zir_exec` is `#some`).
+//!
+//! Mirrors: crates/zed-zir/src/patch_eval/fn_overlay.rs
+
+import zir.patch.{PatchEditSpec, PatchUpdateOp};
+
+import intern.interner.{SymId};
+
+import zir.patch_eval.val.{
+  EvalMapEntry,
+  OptPatchEvalVal,
+  PatchEvalAtoms,
+  PatchEvalVal,
+  eval_fold_slot_from_opt,
+  eval_fold_slot_into_opt,
+  eval_map_eq,
+  eval_map_get,
+  fold_eval_edits,
+  patch_eval_atoms_eq,
+  patch_eval_val_eq,
+  sorted_set_contains,
+};
+
+import zir.patch_interp.types.{
+  LoweredFnOverlayExec,
+  OptLoweredFnExec,
+  VmVal,
+  vm_to_eval_val,
+  vm_val_sentinel,
+};
+
+import zir.patch_interp.vm_run.{run_region};
+
+import zir.patch_validate.error.{PatchPlanError, PatchUnitRes, patch_eval_err};
+
+import ds.id.{ints_eq};
+
+/// Persistent override slot produced by evaluating a `FunctionOverride` `PatchPlan`.
+///
+/// ## Variants
+/// - [#value]: eagerly bound scalar or loose failure atom (never forces base function).
+/// - [#tombstone]: explicit deletion (key absent without forcing base function).
+/// - [#deferred]: ranked edit chain folded lazily against base function on lookup.
+type EvalFunctionSlot = #value(PatchEvalVal) | #tombstone | #deferred([PatchEditSpec]);
+
+/// Ascending key-slot entry in `EvalFunctionOverlay.overrides` (`BTreeMap<i64, EvalFunctionSlot>`).
+///
+/// ## Fields
+/// - [key]: strictly ascending integer key.
+/// - [slot]: bound [EvalFunctionSlot].
+struct EvalFnOverrideEntry { key: int, slot: EvalFunctionSlot }
+
+/// Optional [EvalFunctionSlot] returned by override-table lookup.
+type OptEvalFunctionSlot = #none | #some(EvalFunctionSlot);
+
+/// Persistent evaluated function overlay (`f.patch(delta)`).
+///
+/// ## Fields
+/// - [overrides]: sorted ascending `[EvalFnOverrideEntry]` override map.
+/// - [base]: sorted ascending base map for non-divergent keys.
+/// - [divergent_keys]: sorted ascending keys whose base evaluation diverges if forced.
+/// - [atoms]: atom identifiers used for lazy fold failures.
+/// - [zir_exec]: optional lowered RVSDG `Lambda` closure backing.
+struct EvalFunctionOverlay {
+  overrides: [EvalFnOverrideEntry],
+  base: [EvalMapEntry],
+  divergent_keys: [int],
+  atoms: PatchEvalAtoms,
+  zir_exec: OptLoweredFnExec,
+}
+
+/// Result of querying a patched function overlay at a single key.
+type EvalFnAtRes = #ok(OptPatchEvalVal) | #err(PatchPlanError);
+
+/// Returns a default [EvalFnOverrideEntry] used as the fallback value of unreachable bounds checks.
+local ov_entry_sentinel() -> EvalFnOverrideEntry = EvalFnOverrideEntry(key: 0, slot: #tombstone);
+
+/// Returns a default [PatchEditSpec] used as the fallback value of unreachable bounds checks.
+local edit_spec_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Finds the lower-bound index for [key] inside sorted `[EvalFnOverrideEntry]` array [entries].
+local ov_lower_bound(entries: [EvalFnOverrideEntry], key: int) -> int = loop {
+  initial .lo = 0;
+  initial hi = entries.len;
+  while lo < hi;
+  mid = lo + (hi - lo) div 2;
+  mk = (entries[mid] else #outOfBounds -> ov_entry_sentinel()).key;
+  if mk < key {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.lo;
+
+/// Looks up [key] in sorted ascending override map [entries] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [entries]: sorted ascending `[EvalFnOverrideEntry]` table.
+/// - [key]: lookup integer key.
+///
+/// ## Returns
+/// `#some(slot)` on hit, or `#none` when absent.
+eval_fn_override_get(entries: [EvalFnOverrideEntry], key: int) -> OptEvalFunctionSlot {
+  pos = ov_lower_bound(entries, key);
+  if pos < entries.len {
+    cur = entries[pos] else #outOfBounds -> ov_entry_sentinel();
+    if cur.key == key then #some(cur.slot) else #none
+  } else { #none }
+}
+
+/// Inserts or replaces `(key, slot)` in sorted ascending override map [entries].
+///
+/// When [overwrite] is `false`, keeps any existing binding (matching Rust `entry().or_insert_with`).
+local eval_fn_override_put(
+  entries: [EvalFnOverrideEntry],
+  key: int,
+  slot: EvalFunctionSlot,
+  overwrite: bool,
+) -> [EvalFnOverrideEntry] {
+  pos = ov_lower_bound(entries, key);
+  if pos < entries.len && (entries[pos] else #outOfBounds -> ov_entry_sentinel()).key == key {
+    if overwrite {
+      // Bounds proved above so `entries` stays linear during in-place slot update.
+      entries.set(pos, EvalFnOverrideEntry(key:, slot:)) else #outOfBounds -> []
+    } else { entries }
+  } else if pos == entries.len {
+    // Appending past the largest key is O(1), so ascending-key build loops stay linear.
+    entries.push(EvalFnOverrideEntry(key:, slot:))
+  } else {
+    // Splice new override entry at `pos` while maintaining ascending key order.
+    loop i {
+      initial .out: [EvalFnOverrideEntry] = [];
+      while i < entries.len + 1;
+      item = if i < pos then (entries[i] else #outOfBounds -> ov_entry_sentinel()) else if i
+        == pos then EvalFnOverrideEntry(key:, slot:) else (entries[i - 1]
+        else #outOfBounds -> ov_entry_sentinel());
+      out' = out.push(item);
+    }.out
+  }
+}
+
+/// Inserts or overwrites `(key, slot)` in sorted ascending override table [entries].
+///
+/// ## Params
+/// - [entries]: sorted ascending `[EvalFnOverrideEntry]` table.
+/// - [key]: integer key.
+/// - [slot]: override slot to store.
+///
+/// ## Returns
+/// Updated sorted ascending `[EvalFnOverrideEntry]` table.
+eval_fn_override_insert(
+  entries: [EvalFnOverrideEntry],
+  key: int,
+  slot: EvalFunctionSlot,
+) -> [EvalFnOverrideEntry] = eval_fn_override_put(entries, key, slot, true);
+
+/// Inserts `(key, slot)` into sorted ascending override table [entries] only if [key] is absent.
+///
+/// ## Params
+/// - [entries]: sorted ascending `[EvalFnOverrideEntry]` table.
+/// - [key]: integer key.
+/// - [slot]: deferred override slot to insert on miss.
+///
+/// ## Returns
+/// Updated sorted ascending `[EvalFnOverrideEntry]` table.
+eval_fn_override_insert_if_absent(
+  entries: [EvalFnOverrideEntry],
+  key: int,
+  slot: EvalFunctionSlot,
+) -> [EvalFnOverrideEntry] = eval_fn_override_put(entries, key, slot, false);
+
+/// Compares two [PatchUpdateOp] values for exact structural equality.
+local patch_update_op_eq(a: PatchUpdateOp, b: PatchUpdateOp) -> bool = match a {
+  #identity -> match b { #identity -> true, _ -> false },
+  #addConst(da) -> match b { #addConst(db) -> da == db, _ -> false },
+  #mulConst(ma) -> match b { #mulConst(mb) -> ma == mb, _ -> false },
+  #emitFailureAtom(fa) -> match b { #emitFailureAtom(fb) -> fa == fb, _ -> false },
+};
+
+/// Compares two optional [PatchUpdateOp] values for exact structural equality.
+local opt_patch_update_op_eq(
+  a: #none | #some(PatchUpdateOp),
+  b: #none | #some(PatchUpdateOp),
+) -> bool = match a {
+  #none -> match b { #none -> true, #some(_) -> false },
+  #some(ua) -> match b { #none -> false, #some(ub) -> patch_update_op_eq(ua, ub) },
+};
+
+/// Compares two optional integers for equality (`Option<i64>` / `Option<u64>` `PartialEq`).
+local opt_int_eq(a: #none | #some(int), b: #none | #some(int)) -> bool = match a {
+  #none -> match b { #none -> true, #some(_) -> false },
+  #some(va) -> match b { #none -> false, #some(vb) -> va == vb },
+};
+
+/// Compares two optional symbols for equality (`Option<SymId>` `PartialEq`).
+local opt_sym_eq(a: #none | #some(SymId), b: #none | #some(SymId)) -> bool = match a {
+  #none -> match b { #none -> true, #some(_) -> false },
+  #some(sa) -> match b { #none -> false, #some(sb) -> sa.raw == sb.raw },
+};
+
+/// Compares two [PatchEditSpec] records field-for-field matching Rust derived `PartialEq`.
+local patch_edit_spec_eq(a: PatchEditSpec, b: PatchEditSpec) -> bool = a.slot == b.slot
+  && a.key == b.key
+  && a.is_seq_end == b.is_seq_end
+  && a.rank == b.rank
+  && a.kind == b.kind
+  && opt_int_eq(a.value, b.value)
+  && opt_patch_update_op_eq(a.update_op, b.update_op)
+  && opt_int_eq(a.insert_origin_key, b.insert_origin_key)
+  && a.presence == b.presence
+  && opt_sym_eq(a.debug_name, b.debug_name);
+
+/// Compares two `[PatchEditSpec]` slices for element-wise equality.
+local patch_edit_specs_eq(a: [PatchEditSpec], b: [PatchEditSpec]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ea = a[i] else #outOfBounds -> edit_spec_sentinel();
+    eb = b[i] else #outOfBounds -> edit_spec_sentinel();
+    ok' = patch_edit_spec_eq(ea, eb);
+  }.ok
+};
+
+/// Compares two [EvalFunctionSlot] values for structural equality.
+///
+/// ## Params
+/// - [a]: first override slot.
+/// - [b]: second override slot.
+///
+/// ## Returns
+/// `true` iff both carry equal variants and payloads.
+eval_fn_slot_eq(a: EvalFunctionSlot, b: EvalFunctionSlot) -> bool = match a {
+  #value(va) -> match b { #value(vb) -> patch_eval_val_eq(va, vb), _ -> false },
+  #tombstone -> match b { #tombstone -> true, _ -> false },
+  #deferred(ca) -> match b { #deferred(cb) -> patch_edit_specs_eq(ca, cb), _ -> false },
+};
+
+/// Compares two sorted override tables for exact structural equality.
+local eval_fn_overrides_eq(a: [EvalFnOverrideEntry], b: [EvalFnOverrideEntry]) -> bool = if a.len != b.len {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ea = a[i] else #outOfBounds -> ov_entry_sentinel();
+    eb = b[i] else #outOfBounds -> ov_entry_sentinel();
+    ok' = ea.key == eb.key && eval_fn_slot_eq(ea.slot, eb.slot);
+  }.ok
+};
+
+/// Returns `true` when [ov] executes a lowered RVSDG ZIR `Lambda` closure on lookup.
+///
+/// ## Params
+/// - [ov]: evaluated function overlay.
+///
+/// ## Returns
+/// `true` iff `ov.zir_exec` is `#some(_)`.
+eval_fn_overlay_is_zir_backed(ov: EvalFunctionOverlay) -> bool = match ov.zir_exec {
+  #none -> false,
+  #some(_) -> true,
+};
+
+/// Compares two [EvalFunctionOverlay] values matching Rust's manual `PartialEq`.
+///
+/// Deliberately ignores `zir_exec` so reference-evaluated and ZIR-backed overlays compare equal.
+///
+/// ## Params
+/// - [a]: first overlay.
+/// - [b]: second overlay.
+///
+/// ## Returns
+/// `true` iff `overrides`, `base`, `divergent_keys`, and `atoms` all match identically.
+eval_fn_overlay_eq(a: EvalFunctionOverlay, b: EvalFunctionOverlay) -> bool = eval_fn_overrides_eq(
+  a.overrides,
+  b.overrides,
+)
+  && eval_map_eq(a.base, b.base)
+  && ints_eq(a.divergent_keys, b.divergent_keys)
+  && patch_eval_atoms_eq(a.atoms, b.atoms);
+
+/// Executes a lowered RVSDG `Lambda` closure [exec] at [key] via `vm_run.run_region`.
+///
+/// Mirrors `LoweredFnOverlayExec::eval_at` in `crates/zed-zir/src/patch_interp/fn_vm.rs` 1-to-1.
+///
+/// ## Params
+/// - [exec]: captured ZIR overlay closure descriptor.
+/// - [key]: integer lookup key passed as argument `0`.
+///
+/// ## Returns
+/// `#ok(#some(val))`, `#ok(#none)`, or `#err(PatchPlanError)`.
+eval_lowered_fn_exec_at(exec: LoweredFnOverlayExec, key: int) -> EvalFnAtRes = if exec.param_count != 1 {
+  #err(patch_eval_err("expected unary overlay Lambda in lowered patch"))
+} else {
+  // Pass `[Int(key), captures...]` as the closure region's entry parameters.
+  args = loop i {
+    initial .acc: [VmVal] = [#intVal(key)];
+    while i < exec.captures.len;
+    acc' = acc.push(exec.captures[i] else #outOfBounds -> vm_val_sentinel());
+  }.acc;
+  match run_region(exec.module, exec.closure_body, args, exec.atom_map) {
+    #err(e) -> #err(e),
+    #ok(out) -> match out {
+      #tupleVal(parts) -> if parts.len != 2 {
+        #err(patch_eval_err("malformed (Bool, val) tuple from overlay Lambda"))
+      } else {
+        match parts[0] else #outOfBounds -> vm_val_sentinel() {
+          #boolVal(present) -> if !present { #ok(#none) } else {
+            val_vm = parts[1] else #outOfBounds -> vm_val_sentinel();
+            match vm_to_eval_val(val_vm, exec.atom_map) { #err(e) -> #err(e), #ok(ev) -> #ok(#some(ev)) }
+          },
+          _ -> #err(patch_eval_err("malformed (Bool, val) tuple from overlay Lambda")),
+        }
+      },
+      _ -> #err(patch_eval_err("overlay Lambda did not return (Bool, val) tuple")),
+    },
+  }
+};
+
+/// Evaluates [ov] at [key], forcing `base(key)` ONLY when [key] lacks an eager override.
+///
+/// Mirrors `EvalFunctionOverlay::eval_at` in `crates/zed-zir/src/patch_eval/fn_overlay.rs` 1-to-1.
+///
+/// ## Params
+/// - [ov]: persistent function overlay.
+/// - [key]: integer key to query.
+///
+/// ## Returns
+/// `#ok(#some(val))`, `#ok(#none)` (absent/tombstone), or `#err(PatchPlanError)`.
+eval_fn_overlay_eval_at(ov: EvalFunctionOverlay, key: int) -> EvalFnAtRes = match ov.zir_exec {
+  #some(exec) -> eval_lowered_fn_exec_at(exec, key),
+  #none -> match eval_fn_override_get(ov.overrides, key) {
+    #some(slot) -> match slot {
+      // Eager value and tombstone overrides never force `base(key)`.
+      #value(v) -> #ok(#some(v)),
+      #tombstone -> #ok(#none),
+      #deferred(chain) -> match eval_fn_overlay_ensure_not_divergent(ov, key) {
+        #err(e) -> #err(e),
+        #ok(()) -> {
+          // Lazily fold the deferred edit chain over the base function's current value.
+          init = eval_fold_slot_from_opt(eval_map_get(ov.base, key));
+          #ok(eval_fold_slot_into_opt(fold_eval_edits(init, chain, ov.atoms)))
+        },
+      },
+    },
+    #none -> match eval_fn_overlay_ensure_not_divergent(ov, key) {
+      #err(e) -> #err(e),
+      #ok(()) -> #ok(eval_map_get(ov.base, key)),
+    },
+  },
+};
+
+/// Rejects forcing `base(key)` when [key] is a divergent base-function key.
+///
+/// Mirrors `EvalFunctionOverlay::ensure_not_divergent` in `crates/zed-zir/src/patch_eval/fn_overlay.rs`.
+///
+/// ## Params
+/// - [ov]: persistent function overlay.
+/// - [key]: integer key about to be forced.
+///
+/// ## Returns
+/// `#ok(())`, or `#err(#eval("forced evaluation of divergent base function key"))`.
+local eval_fn_overlay_ensure_not_divergent(
+  ov: EvalFunctionOverlay,
+  key: int,
+) -> PatchUnitRes = if sorted_set_contains(ov.divergent_keys, key) {
+  #err(patch_eval_err("forced evaluation of divergent base function key"))
+} else { #ok(()) };

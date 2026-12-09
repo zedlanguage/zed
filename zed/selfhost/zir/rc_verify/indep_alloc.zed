@@ -1,0 +1,231 @@
+//! Constructor- and edge-fact-based layout primitives for the verifier's independent layout pass, mirroring
+//! `indep_alloc_layout`, `indep_box_alloc_layout`, `edge_fact_layout`, `edge_fact_allows_layout`,
+//! `is_range_ctor`, `indep_type_admits_atom`, `indep_value_may_be_atom` and `indep_range_has_atom_edge` in
+//! `crates/zed-zir/src/rc_verify/indep_layout.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify/indep_layout.rs
+//!
+//! None of these call the planner's `alloc_layout` or `prim_meta` helpers, so the verifier's view of a layout
+//! is derived separately from the planner's.
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.rc_reuse.layout.{ReuseLayout};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+/// Tests whether [nid] is a range constructor (Rust `is_range_ctor`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Node.
+///
+/// ## Returns
+/// `true` for `RangeMake`, `RangeMakeOpen` and `RangeSlice`.
+is_range_ctor(m: ZirModule, nid: NodeId) -> bool = match m.nodes[nid] {
+  #outOfBounds -> false,
+  nd -> match nd.kind {
+    #prim(#rangeMake(_)) -> true,
+    #prim(#rangeMakeOpen) -> true,
+    #prim(#rangeSlice) -> true,
+    _ -> false,
+  },
+};
+
+/// Tests whether [ty] admits an atom: an `#atom` or `#unknown` reachable through unions (Rust
+/// `indep_type_admits_atom`).
+///
+/// ## Params
+/// - [ty]: Static type.
+///
+/// ## Returns
+/// `true` when an atom may inhabit [ty].
+local indep_type_admits_atom(ty: ZirType) -> bool {
+  (found, _) = loop _step {
+    initial found = false;
+    initial stack: [ZirType] = [ty];
+    while !found && stack.len > 0;
+    cur = stack[stack.len - 1] else #outOfBounds -> #unit;
+    rest = stack.slice(0, stack.len - 1);
+    (found', stack') = match cur {
+      #atomAny -> (true, rest),
+      #atomSym(_) -> (true, rest),
+      #unknown -> (true, rest),
+      #union(arms) -> (false, rest.concat(arms)),
+      _ -> (false, rest),
+    };
+    (found, stack)
+  };
+  found
+}
+
+/// Tests whether [vid] may hold an atom (Rust `indep_value_may_be_atom`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// `true` when its producer is an `AtomWrap` or atom constant, or its fact is absent or admits an atom.
+local indep_value_may_be_atom(m: ZirModule, vid: ValueId) -> bool {
+  // An atom-producing node settles the question before the fact is consulted.
+  by_node = match m.values[vid] {
+    #outOfBounds -> false,
+    vd -> match vd.origin {
+      #nodeOutput(node, _) -> match m.nodes[node] {
+        #outOfBounds -> false,
+        nd -> match nd.kind {
+          #prim(#atomWrap(_)) -> true,
+          #constVal(cid) -> match zir_const_val(m, cid) { #some(#atom(_)) -> true, _ -> false },
+          _ -> false,
+        },
+      },
+      _ -> false,
+    },
+  };
+  by_node || match zir_edge_fact(m, vid) { #none -> true, #some(fact) -> indep_type_admits_atom(fact.ty) }
+}
+
+/// Tests whether any input or output of [nid] may hold an atom (Rust `indep_range_has_atom_edge`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Range node.
+///
+/// ## Returns
+/// `true` when some edge may be an atom.
+local indep_range_has_atom_edge(m: ZirModule, nid: NodeId) -> bool {
+  empty_v: [ValueId] = [];
+  ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+  outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+  edges = ins.concat(outs);
+  loop i {
+    initial any = false;
+    while !any && i < edges.len;
+    any' = indep_value_may_be_atom(m, get_int(edges, i, -1));
+    any
+  }
+}
+
+/// Returns the layout of a `BoxAllocZeroed` from its constant descriptor (Rust `indep_box_alloc_layout`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [inputs]: Node inputs; input 0 is the descriptor and the rest are fields.
+///
+/// ## Returns
+/// `#tuple(fields)` for descriptor `0`, `#array(fields)` for `1`, `#atomPayload` for an atom with one field.
+local indep_box_alloc_layout(m: ZirModule, inputs: [ValueId]) -> #some(ReuseLayout) | #none {
+  field_count = inputs.len - 1;
+  // The descriptor must be output 0 of a constant node.
+  desc_nid = match m.values[get_int(inputs, 0, -1)] {
+    #outOfBounds -> -1,
+    vd -> match vd.origin { #nodeOutput(dn, 0) -> dn, _ -> -1 },
+  };
+  cid = match m.nodes[desc_nid] { #outOfBounds -> -1, dn -> match dn.kind { #constVal(c) -> c, _ -> -1 } };
+  if inputs.len == 0 { #none } else {
+    match zir_const_val(m, cid) {
+      #some(#int(n)) -> if n == 0 { #some(#tuple(field_count)) } else if n == 1 {
+        #some(#array(field_count))
+      } else { #none },
+      #some(#atom(_)) -> if field_count == 1 then #some(#atomPayload) else #none,
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns the allocation layout of [nid] from its constructor (Rust `indep_alloc_layout`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Node.
+///
+/// ## Returns
+/// The layout, or `#none` for a non-allocating node or a range node with an atom edge.
+indep_alloc_layout(m: ZirModule, nid: NodeId) -> #some(ReuseLayout) | #none = match m.nodes[nid] {
+  #outOfBounds -> #none,
+  nd -> {
+    empty_v: [ValueId] = [];
+    inputs = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    in_len = inputs.len;
+    // A range node is reusable only when none of its edges can carry a failure atom.
+    range_layout: #some(ReuseLayout) | #none = if indep_range_has_atom_edge(m, nid) then #none else #some(
+      #range,
+    );
+    match nd.kind {
+      #prim(#tupleMake) -> #some(#tuple(in_len)),
+      #prim(#arrayMake) -> #some(#array(in_len)),
+      #prim(#atomWrap(_)) -> if in_len == 1 then #some(#atomPayload) else #none,
+      #prim(#boxAllocZeroed) -> indep_box_alloc_layout(m, inputs),
+      #prim(#rangeMake(_)) -> range_layout,
+      #prim(#rangeMakeOpen) -> range_layout,
+      #prim(#rangeSlice) -> range_layout,
+      #lambda(_) -> #some(#closure(in_len)),
+      _ -> #none,
+    }
+  },
+};
+
+/// Returns the layout implied by an edge fact alone (Rust `edge_fact_layout`).
+///
+/// ## Params
+/// - [fact]: Edge fact.
+///
+/// ## Returns
+/// `#tuple(n)` for an `n`-tuple, `#range` for a range type, else `#none`.
+edge_fact_layout(fact: EdgeFact) -> #some(ReuseLayout) | #none = match fact.ty {
+  #tuple(elems) -> #some(#tuple(elems.len)),
+  #range(_) -> #some(#range),
+  _ -> #none,
+};
+
+/// Tests whether one type node matches [layout] in the search of [edge_fact_allows_layout].
+///
+/// ## Params
+/// - [ty]: Type node.
+/// - [layout]: Candidate layout.
+///
+/// ## Returns
+/// `true` for `#unknown` or a type of the same shape as [layout].
+local type_node_allows(ty: ZirType, layout: ReuseLayout) -> bool = match (ty, layout) {
+  (#unknown, _) -> true,
+  (#tuple(elems), #tuple(n)) -> elems.len == n,
+  (#array(_), #array(_)) -> true,
+  (#range(_), #range) -> true,
+  (#func(_, _), #closure(_)) -> true,
+  (#atomAny, #atomPayload) -> true,
+  _ -> false,
+};
+
+/// Tests whether [fact] admits [layout] (Rust `edge_fact_allows_layout`).
+///
+/// ## Params
+/// - [fact]: Edge fact.
+/// - [layout]: Candidate layout.
+///
+/// ## Returns
+/// `false` for a scalar fact or an atom-admitting range; else `true` when some union arm matches.
+edge_fact_allows_layout(fact: EdgeFact, layout: ReuseLayout) -> bool {
+  is_range = match layout { #range -> true, _ -> false };
+  if !edge_fact_needs_rc(fact) || is_range && indep_type_admits_atom(fact.ty) { false } else {
+    (found, _) = loop _step {
+      initial found = false;
+      initial stack: [ZirType] = [fact.ty];
+      while !found && stack.len > 0;
+      cur = stack[stack.len - 1] else #outOfBounds -> #unit;
+      rest = stack.slice(0, stack.len - 1);
+      (found', stack') = match cur {
+        #union(arms) -> (false, rest.concat(arms)),
+        _ -> (type_node_allows(cur, layout), rest),
+      };
+      (found, stack)
+    };
+    found
+  }
+}

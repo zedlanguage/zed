@@ -1,0 +1,261 @@
+//! Lowering steps for `LoadParam`, `Return`, `Lambda`, and tail indirect `Apply` nodes in the contification
+//! rewriter, including inlining of single-call tails and lowering of tail calls into host groups.
+//!
+//! Mirrors: crates/zed-zir/src/contify_ctrl.rs (the `impl Rewriter` methods `step_load_param`, `step_return`,
+//! `step_lambda`, `step_tail_indirect_apply`, `inline_single_call_tail`, `lower_group_tail_call`).
+
+import zir.builder_emit.{builder_emit_load_param, builder_emit_return};
+
+import zir.contify_ctrl.{
+  rewriter_collect_lambda_param_bindings,
+  rewriter_collect_real_args,
+  rewriter_emit_simple_node,
+  rewriter_map_node_inputs,
+  rewriter_remap_node_out_facts,
+};
+
+import zir.contify_dispatch_loop.{rewriter_push_theta_loop};
+
+import zir.contify_lower.{exit_table_is_direct};
+
+import zir.contify_lower_emit.{rewriter_emit_exit_for_group_call};
+
+import zir.contify_meta_rw.{rewriter_is_contified_lambda_val, rewriter_peel_exit_for_group};
+
+import zir.contify_region_ops.{
+  make_param_specs,
+  pair_params,
+  rewriter_bind_old_outputs,
+  rewriter_direct_exit_for_region,
+};
+
+import zir.contify_rewrite_types.{
+  DeliverTarget,
+  LambdaFinish,
+  RegionFrame,
+  Rewriter,
+  rewriter_create_region,
+  rewriter_entry_contified,
+  rewriter_group,
+  rewriter_lambda,
+  rewriter_map_val,
+  rewriter_push_region_frame,
+  rewriter_push_work,
+  rewriter_record,
+  rewriter_src_region_params,
+};
+
+import zir.contify_types.{ContifyDecision, ContifyPlanEntry, OptMemberGroup, OptValueId, ValFlow};
+
+import zir.contify_types_ops.{lookup_lambda};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{zir_node_inputs};
+
+import zir.arr.{set_opt_int, slice_ints};
+
+import span.types.{Span};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Returns the first remapped output fact of source node [nid], or the unknown fact.
+local rewriter_first_out_fact(
+  rw: Rewriter,
+  nid: NodeId,
+  dst_region: RegionId,
+) -> EdgeFact = rewriter_remap_node_out_facts(rw, nid, dst_region)[0]
+  else #outOfBounds -> edge_fact_unknown();
+
+/// Lowers a `LoadParam`: skipped for a contified lambda param, bound to the mapped caller value inside an
+/// inlined body, else re-emitted in the destination region.
+rewriter_step_load_param(rw: Rewriter, rf: RegionFrame, nid: NodeId, index: int, span: Span) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  params = rewriter_src_region_params(rw, rf.src_region);
+  old_param: OptValueId = if index >= 0 && index < params.len {
+    #some(params[index] else #outOfBounds -> 0)
+  } else { #none };
+  skip = match old_param { #some(p) -> rewriter_is_contified_lambda_val(rw, p), #none -> false };
+  rw1 = if skip { rw } else if rf.inlined {
+    match old_param {
+      #some(old_p) -> {
+        (rw_m, mapped) = rewriter_map_val(rw, old_p);
+        rewriter_bind_old_outputs(rw_m, nid, empty_vals.push(mapped))
+      },
+      #none -> rw,
+    }
+  } else {
+    out_f = rewriter_first_out_fact(rw, nid, rf.dst_region);
+    (rw_e, out) = match builder_emit_load_param(rw.builder, rf.dst_region, index, out_f, span) {
+      #err(e) -> (rewriter_record(rw, e), 0),
+      (b1, _n, v) -> (rw with { builder = b1 }, v),
+    };
+    rewriter_bind_old_outputs(rw_e, nid, empty_vals.push(out))
+  };
+  rewriter_push_work(rw1, #lowerRegion(rf))
+}
+
+/// Lowers a `Return`: re-emitted only in a non-inlined, non-capturing region whose exit is direct and whose
+/// tail was not already handled.
+rewriter_step_return(rw: Rewriter, rf: RegionFrame, nid: NodeId, span: Span) -> Rewriter {
+  emit_ret = !rf.inlined && !rf.tail_handled && !rf.in_capture && exit_table_is_direct(rw.exits, rf.exit_id);
+  rw1 = if emit_ret {
+    (rw_m, ins) = rewriter_map_node_inputs(rw, nid);
+    match builder_emit_return(rw_m.builder, rf.dst_region, ins, span) {
+      #err(e) -> rewriter_record(rw_m, e),
+      (b1, _n) -> rw_m with { builder = b1 },
+    }
+  } else { rw };
+  rewriter_push_work(rw1, #lowerRegion(rf))
+}
+
+/// Lowers a `Lambda`: a contified one is dropped; any other gets a fresh `Lambda` body region whose lowering
+/// is scheduled below the deferred lambda finish frame.
+rewriter_step_lambda(
+  rw: Rewriter,
+  rf: RegionFrame,
+  nid: NodeId,
+  body: RegionId,
+  param_count: int,
+  result_count: int,
+  span: Span,
+) -> Rewriter {
+  contified = match lookup_lambda(rw.planned.plan.by_node, nid) {
+    #some(l_idx) -> rewriter_entry_contified(rw, l_idx),
+    #none -> false,
+  };
+  if contified { rewriter_push_work(rw, #lowerRegion(rf)) } else {
+    dst = rf.dst_region;
+    (rw1, captures) = rewriter_map_node_inputs(rw, nid);
+    old_body_params = rewriter_src_region_params(rw1, body);
+    body_specs = make_param_specs(rw1.src, old_body_params, rw1.region_map, dst);
+    (rw2, new_body, new_params) = rewriter_create_region(rw1, #lambda, body_specs);
+    rw3 = rw2 with { region_map = set_opt_int(rw2.region_map, body, #some(new_body)) };
+    out_fact = rewriter_first_out_fact(rw3, nid, dst);
+    lf = LambdaFinish(
+      old_node: nid,
+      dst_region: dst,
+      body_rid: new_body,
+      param_count:,
+      result_count:,
+      captures:,
+      fact: out_fact,
+      span:,
+    );
+    rw4 = rewriter_push_work(rewriter_push_work(rw3, #lowerRegion(rf)), #finish(#lambda(lf)));
+    bindings = pair_params(old_body_params, new_params);
+    (rw5, body_exit) = rewriter_direct_exit_for_region(rw4, body, new_body);
+    rewriter_push_region_frame(rw5, body, new_body, false, body_exit, bindings, #setResults(new_body))
+  }
+}
+
+/// Lowers a tail indirect `Apply`: a call whose callee is a contified lambda is inlined (single call) or
+/// lowered into its host group; any other call is copied.
+rewriter_step_tail_indirect_apply(rw: Rewriter, rf: RegionFrame, nid: NodeId, span: Span) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  def_vf: ValFlow = #none;
+  def_ent: ContifyPlanEntry = ContifyPlanEntry(node: 0, decision: #kept(#uncalled));
+  inputs = match zir_node_inputs(rw.src, nid) { #none -> empty_vals, #some(xs) -> xs };
+  callee_target: OptValueId = if inputs.len == 0 { #none } else {
+    match rw.planned.flow.val_flow[inputs[0] else #outOfBounds -> 0] else #outOfBounds -> def_vf {
+      #lambda(l) -> if rewriter_entry_contified(rw, l) { #some(l) } else { #none },
+      _ -> #none,
+    }
+  };
+  match callee_target {
+    #none -> rewriter_push_work(
+      rewriter_emit_simple_node(rw, nid, #apply(#indirect), rf.dst_region, span),
+      #lowerRegion(rf),
+    ),
+    #some(target) -> {
+      raw_args = slice_ints(inputs, 1, inputs.len);
+      decision: ContifyDecision = (rw.planned.plan.entries[target] else #outOfBounds -> def_ent).decision;
+      match decision {
+        #singleCall(_) -> rewriter_inline_single_call_tail(rw, rf, target, raw_args),
+        (#joinPoint(_) | #loopScc(_, _, _) | #kept(_)) -> rewriter_lower_group_tail_call(
+          rw,
+          rf,
+          nid,
+          target,
+          raw_args,
+          span,
+        ),
+      }
+    },
+  }
+}
+
+/// Inlines the body of single-call lambda [target] at the region tail, binding its params to the mapped call
+/// arguments (contified lambda arguments stay unbound).
+local rewriter_inline_single_call_tail(
+  rw: Rewriter,
+  rf: RegionFrame,
+  target: int,
+  raw_args: [ValueId],
+) -> Rewriter {
+  lam = rewriter_lambda(rw, target);
+  args = loop i {
+    initial .cur = rw;
+    initial .out: [OptValueId] = [];
+    while i < raw_args.len;
+    a = raw_args[i] else #outOfBounds -> 0;
+    if rewriter_is_contified_lambda_val(cur, a) {
+      out' = out.push(#none);
+    } else {
+      (cur1, v) = rewriter_map_val(cur, a);
+      cur' = cur1;
+      out' = out.push(#some(v));
+    };
+  };
+  (rw1, bindings) = rewriter_collect_lambda_param_bindings(args.cur, target, args.out);
+  rw2 = rewriter_push_work(rw1, #lowerRegion(rf with { tail_handled = true }));
+  rewriter_push_region_frame(rw2, lam.body, rf.dst_region, true, rf.exit_id, bindings, #returnToParent)
+}
+
+/// Lowers a tail call to group member [target]: the group's unique external entry becomes a `Theta` loop, any
+/// other entry emits the exit values selecting the member state. A lambda without a group drops the frame, as
+/// the Rust source does.
+local rewriter_lower_group_tail_call(
+  rw: Rewriter,
+  rf: RegionFrame,
+  nid: NodeId,
+  target: int,
+  raw_args: [ValueId],
+  span: Span,
+) -> Rewriter {
+  def_mg: OptMemberGroup = #none;
+  match rw.planned.member_group[target] else #outOfBounds -> def_mg {
+    #none -> rw,
+    #some(gid, state_idx) -> {
+      (rw1, real_args) = rewriter_collect_real_args(rw, target, raw_args);
+      single = match rewriter_group(rw1, gid).single_entry {
+        #some(e_nid, e_state) -> e_nid == nid && e_state == state_idx,
+        #none -> false,
+      };
+      if single {
+        dst = rf.dst_region;
+        (peeled_exit, wrap_steps) = rewriter_peel_exit_for_group(rw1, gid, rf.exit_id);
+        deliver: DeliverTarget = if wrap_steps.len == 0 { #parentTail } else {
+          #finish(#wrapExit(dst, wrap_steps, span, #returnToParent))
+        };
+        rw2 = rewriter_push_work(rw1, #lowerRegion(rf with { tail_handled = true }));
+        empty_state: OptValueId = #none;
+        rewriter_push_theta_loop(rw2, gid, dst, empty_state, state_idx, real_args, peeled_exit, span, deliver)
+      } else {
+        (rw2, exit_vals) = rewriter_emit_exit_for_group_call(
+          rw1,
+          rf.dst_region,
+          gid,
+          state_idx,
+          real_args,
+          rf.exit_id,
+          span,
+        );
+        rewriter_push_work(
+          rw2,
+          #lowerRegion(rf with { tail_handled = true, produced_exit = #some(exit_vals) }),
+        )
+      }
+    },
+  }
+}

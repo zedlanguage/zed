@@ -1,0 +1,285 @@
+//! Error-recording `ModuleBuilder` wrapper shared by the scan lowering emitters (Rust `ScanEmitter` and
+//! `pure_fact`).
+//!
+//! Mirrors: crates/zed-zir/src/scan_lower_driver.rs (`ScanEmitter`, `pure_fact`)
+//!
+//! Kept apart from [scan_lower_driver](scan_lower_driver.zed) because the driver imports
+//! [scan_lower_ext](scan_lower_ext.zed), which needs this emitter, and Zed imports cannot form a cycle. The
+//! first builder error is recorded and every later call keeps going with Rust's fallback handles
+//! (`FuncId(0)`, `RegionId(0)`, `ValueId(0)`, empty lists), so [scan_emitter_finish] reports that first
+//! error.
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_gamma,
+  builder_emit_prim,
+  builder_emit_theta,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{CostHint, EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir.{RegionKind, ZirModule};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, PrimOp};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Builder plus the first recorded construction error.
+///
+/// ## Fields
+/// - [b]: Wrapped module builder.
+/// - [err]: First error seen, or `#none`.
+struct ScanEmitter { b: ModuleBuilder, err: #none | #some(ZirError) }
+
+/// Creates an emitter over a fresh builder with no recorded error (Rust `ScanEmitter::new`).
+///
+/// ## Returns
+/// Fresh [ScanEmitter].
+scan_emitter_new() -> ScanEmitter = ScanEmitter(b: builder_new(), err: #none);
+
+/// Records [e] unless an earlier error is already held (Rust `ScanEmitter::record`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [err]: New error.
+///
+/// ## Returns
+/// The emitter keeping its first error.
+local scan_emitter_record(e: ScanEmitter, err: ZirError) -> ScanEmitter = match e.err {
+  #none -> e with { err = #some(err) },
+  #some(_) -> e,
+};
+
+/// Begins a function, falling back to `(0, 0, [])` on error (Rust `ScanEmitter::begin_function`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [name]: Function name symbol.
+/// - [params]: Parameter specs.
+/// - [exported]: Export flag.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, func, body_region, param_values)`.
+scan_emitter_begin_function(e: ScanEmitter, name: SymId, params: [ParamSpec], exported: bool, span: Span) -> (
+  ScanEmitter,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match builder_begin_function(e.b, name, params, exported, span) {
+  #err(err) -> (scan_emitter_record(e, err), 0, 0, []),
+  (b1, fid, body, pv) -> (e with { b = b1 }, fid, body, pv),
+};
+
+/// Creates a region, falling back to `(0, [])` on error (Rust `ScanEmitter::create_region`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [kind]: Region kind.
+/// - [params]: Parameter specs.
+///
+/// ## Returns
+/// `(emitter, region, param_values)`.
+scan_emitter_create_region(e: ScanEmitter, kind: RegionKind, params: [ParamSpec]) -> (
+  ScanEmitter,
+  RegionId,
+  [ValueId],
+) = match builder_create_region(e.b, kind, params) {
+  #err(err) -> (scan_emitter_record(e, err), 0, []),
+  (b1, rid, pv) -> (e with { b = b1 }, rid, pv),
+};
+
+/// Sets the results of [region], recording any error (Rust `ScanEmitter::set_region_results`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Region.
+/// - [results]: Result values.
+///
+/// ## Returns
+/// The updated emitter.
+scan_emitter_set_region_results(
+  e: ScanEmitter,
+  region: RegionId,
+  results: [ValueId],
+) -> ScanEmitter = match builder_set_region_results(e.b, region, results) {
+  #err(err) -> scan_emitter_record(e, err),
+  b1 -> e with { b = b1 },
+};
+
+/// Emits a constant, falling back to value `0` on error (Rust `ScanEmitter::emit_const`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [val]: Constant.
+/// - [fact]: Output fact.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, value)`.
+scan_emitter_emit_const(e: ScanEmitter, region: RegionId, val: ConstVal, fact: EdgeFact, span: Span) -> (
+  ScanEmitter,
+  ValueId,
+) = match builder_emit_const(e.b, region, val, fact, span) {
+  #err(err) -> (scan_emitter_record(e, err), 0),
+  (b1, _, v) -> (e with { b = b1 }, v),
+};
+
+/// Emits a primitive, falling back to value `0` on error (Rust `ScanEmitter::emit_prim`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [op]: Primitive.
+/// - [inputs]: Inputs.
+/// - [fact]: Output fact.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, value)`.
+scan_emitter_emit_prim(
+  e: ScanEmitter,
+  region: RegionId,
+  op: PrimOp,
+  inputs: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ScanEmitter, ValueId) = match builder_emit_prim(e.b, region, op, inputs, fact, span) {
+  #err(err) -> (scan_emitter_record(e, err), 0),
+  (b1, _, v) -> (e with { b = b1 }, v),
+};
+
+/// Emits a call, falling back to no outputs on error (Rust `ScanEmitter::emit_apply`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [target]: Call target.
+/// - [inputs]: Arguments.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, outputs)`.
+scan_emitter_emit_apply(
+  e: ScanEmitter,
+  region: RegionId,
+  target: ApplyTarget,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ScanEmitter, [ValueId]) = match builder_emit_apply(e.b, region, target, inputs, out_facts, span) {
+  #err(err) -> (scan_emitter_record(e, err), []),
+  (b1, _, vs) -> (e with { b = b1 }, vs),
+};
+
+/// Emits a `Gamma`, falling back to no outputs on error (Rust `ScanEmitter::emit_gamma`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [pred]: Selector.
+/// - [forwarded]: Forwarded inputs.
+/// - [branches]: Branch regions.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, outputs)`.
+scan_emitter_emit_gamma(
+  e: ScanEmitter,
+  region: RegionId,
+  pred: ValueId,
+  forwarded: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ScanEmitter, [ValueId]) = match builder_emit_gamma(
+  e.b,
+  region,
+  pred,
+  forwarded,
+  branches,
+  out_facts,
+  span,
+) {
+  #err(err) -> (scan_emitter_record(e, err), []),
+  (b1, _, vs) -> (e with { b = b1 }, vs),
+};
+
+/// Emits a `Theta`, falling back to no outputs on error (Rust `ScanEmitter::emit_theta`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [body]: Loop body region.
+/// - [carried]: Initial loop-carried values.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, outputs)`.
+scan_emitter_emit_theta(
+  e: ScanEmitter,
+  region: RegionId,
+  body: RegionId,
+  carried: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ScanEmitter, [ValueId]) = match builder_emit_theta(e.b, region, body, carried, out_facts, span) {
+  #err(err) -> (scan_emitter_record(e, err), []),
+  (b1, _, vs) -> (e with { b = b1 }, vs),
+};
+
+/// Marks [func] as the module entry (Rust `ScanEmitter::set_entry`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [func]: Entry function.
+///
+/// ## Returns
+/// The updated emitter.
+scan_emitter_set_entry(e: ScanEmitter, func: FuncId) -> ScanEmitter = e with {
+  b = builder_set_entry(e.b, func),
+};
+
+/// Finishes the module, or returns the first recorded error (Rust `ScanEmitter::finish`).
+///
+/// ## Params
+/// - [e]: Emitter.
+///
+/// ## Returns
+/// `#ok(module)` or `#err(first_error)`.
+scan_emitter_finish(e: ScanEmitter) -> #ok(ZirModule) | #err(ZirError) = match e.err {
+  #some(err) -> #err(err),
+  #none -> #ok(builder_finish(e.b)),
+};
+
+/// Builds a pure edge fact of type [ty] with cost hint [cost] (Rust `pure_fact`).
+///
+/// ## Params
+/// - [ty]: Value type.
+/// - [cost]: Cost hint.
+///
+/// ## Returns
+/// The typed, pure fact.
+pure_fact(ty: ZirType, cost: CostHint) -> EdgeFact = edge_fact_typed(ty) with { purity = #pure, cost = cost };

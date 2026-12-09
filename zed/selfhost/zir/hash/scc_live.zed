@@ -1,0 +1,416 @@
+//! Ordered live peer call extraction for one tied-SCC member body.
+//!
+//! Mirrors `WalkTarget` and `LivePeerCollector` of `crates/zed-zir/src/hash/scc.rs` in pure
+//! `SyntaxMode::DotAssign`. The walk uses an explicit stack, visits each node at most once per stamp, and
+//! tags every visited node with its live slot, so one member costs $O(b \log b)$ time for a body of `b` nodes
+//! (the logarithm comes from sorting `#elseHandle` arms by atom text).
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc.rs.
+
+import zir.hash.scc_types.{TiedSccScratch};
+
+import zir.hash.util.{default_value_def, is_order_sensitive};
+
+import zir.hash_facts_core.{utf8_cmp};
+
+import zir.ir.{ValueDef, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+import zir.keypath.{ValueKeyPath};
+
+import zir.keypath_hash.{default_value_keypath, keypath_deps, outputs_keypath_deps};
+
+import ds.id.{set_int};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import span.types.{u32_max};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Pending item of the live walk (Rust `WalkTarget`).
+///
+/// ## Variants
+/// - [#region]: Region to expand.
+/// - [#value]: Value whose producer and keypath dependencies to visit.
+/// - [#node]: Node to visit.
+local type WalkTarget = #region(RegionId) | #value(ValueId) | #node(NodeId);
+
+/// `#elseHandle` arm handler keyed by its resolved atom text.
+///
+/// ## Fields
+/// - [atom]: Resolved atom text.
+/// - [handler]: Handler region.
+local struct NamedHandler { atom: Utf8String, handler: RegionId }
+
+/// Live walk state (Rust `LivePeerCollector` with the scratch buffers it touches).
+///
+/// ## Fields
+/// - [module]: Module being hashed.
+/// - [interner]: StringInterner resolving arm atoms.
+/// - [keypath_index]: `ValueId -> keypath index` map of the hasher.
+/// - [has_keypaths]: `true` when [keypath_index] is non-empty.
+/// - [comp_index]: `FuncId -> SCC vertex` map.
+/// - [visited_nodes]: Per-node visit stamps.
+/// - [live_slot]: Per-node live slot numbers.
+/// - [self_idx]: SCC vertex of the member being walked.
+/// - [stamp]: Visit stamp of this walk.
+/// - [next_live_slot]: Next live slot number.
+/// - [out_live]: Peer vertices of live direct calls, in walk order.
+/// - [stack]: Pending walk items.
+local struct LiveCollector {
+  module: ZirModule,
+  interner: StringInterner,
+  keypath_index: int ->? int,
+  has_keypaths: bool,
+  comp_index: int ->? int,
+  visited_nodes: [int],
+  live_slot: [int],
+  self_idx: int,
+  stamp: int,
+  next_live_slot: int,
+  out_live: [int],
+  stack: [WalkTarget],
+}
+
+/// Pushes `#value` items for [vids] in reverse order, so they pop in forward order.
+///
+/// ## Params
+/// - [c]: Walk state.
+/// - [vids]: Values to push.
+///
+/// ## Returns
+/// Updated state.
+local push_values_rev(c: LiveCollector, vids: [ValueId]) -> LiveCollector {
+  stk = loop i {
+    initial .acc = c.stack;
+    while i < vids.len;
+    acc' = acc.push(#value(vids[vids.len - 1 - i] else #outOfBounds -> -1));
+  }.acc;
+  c with { stack = stk }
+}
+
+/// Pushes `#region` items for [rids] in reverse order, so they pop in forward order.
+///
+/// ## Params
+/// - [c]: Walk state.
+/// - [rids]: Regions to push.
+///
+/// ## Returns
+/// Updated state.
+local push_regions_rev(c: LiveCollector, rids: [RegionId]) -> LiveCollector {
+  stk = loop i {
+    initial .acc = c.stack;
+    while i < rids.len;
+    acc' = acc.push(#region(rids[rids.len - 1 - i] else #outOfBounds -> -1));
+  }.acc;
+  c with { stack = stk }
+}
+
+/// Pushes the keypath dependencies of [vid] in reverse order.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::LivePeerCollector::push_value_keypath_deps`.
+///
+/// ## Params
+/// - [c]: Walk state.
+/// - [vid]: Value whose keypath dependencies to push.
+///
+/// ## Returns
+/// Updated state.
+local push_value_keypath_deps(c: LiveCollector, vid: ValueId) -> LiveCollector {
+  m = c.module;
+  kp_idx = c.keypath_index.get(vid) else #notFound -> -1;
+  if kp_idx >= 0 && kp_idx < m.keypaths.len {
+    def_kp: ValueKeyPath = default_value_keypath();
+    push_values_rev(c, keypath_deps(m.keypaths[kp_idx] else #outOfBounds -> def_kp))
+  } else { c }
+}
+
+/// Expands region [rid]: parameter keypath deps, order-sensitive nodes, then results.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::LivePeerCollector::visit_region`.
+///
+/// ## Params
+/// - [c]: Walk state.
+/// - [rid]: Region to expand.
+///
+/// ## Returns
+/// Updated state.
+local visit_region(c: LiveCollector, rid: RegionId) -> LiveCollector {
+  m = c.module;
+  match m.regions[rid] {
+    #outOfBounds -> c,
+    reg -> {
+      c1 = if c.has_keypaths {
+        loop i {
+          initial .acc = c;
+          while i < reg.params.len;
+          acc' = push_value_keypath_deps(acc, reg.params[reg.params.len - 1 - i] else #outOfBounds -> -1);
+        }.acc
+      } else { c };
+      // Order-sensitive nodes are pushed first so they pop after the results.
+      stk = loop i {
+        initial .acc = c1.stack;
+        while i < reg.nodes.len;
+        nid = reg.nodes[reg.nodes.len - 1 - i] else #outOfBounds -> -1;
+        if is_order_sensitive(m, nid) {
+          acc' = acc.push(#node(nid));
+        };
+      }.acc;
+      push_values_rev(c1 with { stack = stk }, reg.results)
+    },
+  }
+}
+
+/// Visits value [vid]: its keypath dependencies, then its producing node.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::LivePeerCollector::visit_value`.
+///
+/// ## Params
+/// - [c]: Walk state.
+/// - [vid]: Value to visit.
+///
+/// ## Returns
+/// Updated state.
+local visit_value(c: LiveCollector, vid: ValueId) -> LiveCollector {
+  c1 = if c.has_keypaths { push_value_keypath_deps(c, vid) } else { c };
+  if vid < 0 || vid >= c1.module.values.len { c1 } else {
+    def_v: ValueDef = default_value_def();
+    vd = c1.module.values[vid] else #outOfBounds -> def_v;
+    match vd.origin {
+      #nodeOutput(node, _) -> c1 with { stack = c1.stack.push(#node(node)) },
+      #regionParam(_, _) -> c1,
+    }
+  }
+}
+
+/// Stably sorts [xs] ascending by atom text with a bottom-up merge sort.
+///
+/// ## Params
+/// - [xs]: Arm handlers.
+///
+/// ## Returns
+/// Sorted handlers.
+local sort_named_handlers(xs: [NamedHandler]) -> [NamedHandler] {
+  n = xs.len;
+  def_h: NamedHandler = NamedHandler(atom: "", handler: -1);
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < n;
+    next = loop {
+      initial pos = 0;
+      initial .acc: [NamedHandler] = [];
+      while pos < n;
+      mid = if pos + width < n then pos + width else n;
+      hi = if pos + 2 * width < n then pos + 2 * width else n;
+      // Merge `cur[pos..mid)` and `cur[mid..hi)`, taking the left element on ties.
+      acc' = loop step {
+        initial ia = pos;
+        initial ib = mid;
+        initial .out = acc;
+        while step < hi - pos;
+        va = cur[ia] else #outOfBounds -> def_h;
+        vb = cur[ib] else #outOfBounds -> def_h;
+        take_left = ia < mid && (ib >= hi || utf8_cmp(va.atom, vb.atom) <= 0);
+        if take_left {
+          ia' = ia + 1;
+          out' = out.push(va);
+        } else {
+          ib' = ib + 1;
+          out' = out.push(vb);
+        };
+      }.out;
+      pos' = pos + 2 * width;
+    }.acc;
+    cur' = next;
+    width' = width * 2;
+  }.cur
+}
+
+/// Pushes the `#elseHandle` children: default arm, arm handlers sorted by atom (reversed), then the body.
+///
+/// ## Params
+/// - [c]: Walk state.
+/// - [body]: Protected body region.
+/// - [arms]: Arm handlers of the node.
+/// - [default_arm]: Default handler, if any.
+///
+/// ## Returns
+/// Updated state.
+local push_else_children(
+  c: LiveCollector,
+  body: RegionId,
+  arms: [ElseArm],
+  default_arm: #none | #some(RegionId),
+) -> LiveCollector {
+  c1 = match default_arm { #none -> c, #some(d) -> c with { stack = c.stack.push(#region(d)) } };
+  named = loop i {
+    initial .acc: [NamedHandler] = [];
+    while i < arms.len;
+    a = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+    acc' = acc.push(NamedHandler(atom: interner_resolve_or_empty(c.interner, a.atom), handler: a.handler));
+  }.acc;
+  sorted = sort_named_handlers(named);
+  stk = loop i {
+    initial .acc = c1.stack;
+    while i < sorted.len;
+    h = sorted[sorted.len - 1 - i] else #outOfBounds -> NamedHandler(atom: "", handler: -1);
+    acc' = acc.push(#region(h.handler));
+  }.acc;
+  c1 with { stack = stk.push(#region(body)) }
+}
+
+/// Pushes the child regions of a node of [kind] so they pop in canonical order.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::LivePeerCollector::push_child_regions_rev`.
+///
+/// ## Params
+/// - [c]: Walk state.
+/// - [kind]: Node kind.
+///
+/// ## Returns
+/// Updated state.
+local push_child_regions_rev(c: LiveCollector, kind: NodeKind) -> LiveCollector {
+  m = c.module;
+  no_regions: [RegionId] = [];
+  no_arms: [ElseArm] = [];
+  match kind {
+    #lambda(body, _, _) -> c with { stack = c.stack.push(#region(body)) },
+    #theta(body) -> c with { stack = c.stack.push(#region(body)) },
+    #gamma(sp) -> push_regions_rev(
+      c,
+      match zir_region_pool_slice(m, sp) { #none -> no_regions, #some(rs) -> rs },
+    ),
+    #parBool(_, _, sp) -> push_regions_rev(
+      c,
+      match zir_region_pool_slice(m, sp) { #none -> no_regions, #some(rs) -> rs },
+    ),
+    #parFork(_, _, _, sp) -> push_regions_rev(
+      c,
+      match zir_region_pool_slice(m, sp) { #none -> no_regions, #some(rs) -> rs },
+    ),
+    #dagSchedule(_, sp, _) -> push_regions_rev(
+      c,
+      match zir_region_pool_slice(m, sp) { #none -> no_regions, #some(rs) -> rs },
+    ),
+    #elseHandle(body, arms, default_arm) -> push_else_children(
+      c,
+      body,
+      match zir_else_arms(m, arms) { #none -> no_arms, #some(xs) -> xs },
+      default_arm,
+    ),
+    _ -> c,
+  }
+}
+
+/// Visits node [nid] once per stamp: assigns its live slot, records a live peer call, and pushes its child
+/// regions, output keypath dependencies, and inputs.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::LivePeerCollector::visit_node`.
+///
+/// ## Params
+/// - [c]: Walk state.
+/// - [nid]: Node to visit.
+///
+/// ## Returns
+/// Updated state.
+local visit_node(c: LiveCollector, nid: NodeId) -> LiveCollector {
+  m = c.module;
+  seen = c.visited_nodes[nid] else #outOfBounds -> c.stamp;
+  if nid < 0 || nid >= m.nodes.len || seen == c.stamp { c } else {
+    kind = match m.nodes[nid] { #outOfBounds -> #returnNode, nd -> nd.kind };
+    // Rust `saturating_add` on a `u32` slot counter.
+    next = if c.next_live_slot < u32_max() then c.next_live_slot + 1 else c.next_live_slot;
+    c1 = c with {
+      visited_nodes = set_int(c.visited_nodes, nid, c.stamp),
+      live_slot = set_int(c.live_slot, nid, c.next_live_slot),
+      next_live_slot = next,
+    };
+    peer = match kind {
+      #apply(target) -> match target {
+        #direct(callee) -> c1.comp_index.get(callee) else #notFound -> -1,
+        #indirect -> -1,
+      },
+      _ -> -1,
+    };
+    c2 = if peer >= 0 && peer != c1.self_idx { c1 with { out_live = c1.out_live.push(peer) } } else { c1 };
+    c3 = push_child_regions_rev(c2, kind);
+    no_vals: [ValueId] = [];
+    c4 = if c3.has_keypaths {
+      outs = match zir_node_outputs(m, nid) { #none -> no_vals, #some(vs) -> vs };
+      push_values_rev(c3, outputs_keypath_deps(m, c3.keypath_index, outs))
+    } else { c3 };
+    push_values_rev(c4, match zir_node_inputs(m, nid) { #none -> no_vals, #some(vs) -> vs })
+  }
+}
+
+/// Clears the walk stack, pushes [root], and pops items until the stack is empty.
+///
+/// Mirrors `LivePeerCollector::walk_region`.
+///
+/// ## Params
+/// - [c]: Walk state.
+/// - [root]: Region the walk starts from.
+///
+/// ## Returns
+/// Updated state with an empty stack.
+local walk_region(c: LiveCollector, root: RegionId) -> LiveCollector {
+  loop {
+    initial .cur = c with { stack = [#region(root)] };
+    while cur.stack.len > 0;
+    no_targets: [WalkTarget] = [];
+    (rest, top) = cur.stack.pop() else #empty -> (no_targets, #node(-1));
+    c0 = cur with { stack = rest };
+    cur' = match top {
+      #region(rid) -> visit_region(c0, rid),
+      #value(vid) -> visit_value(c0, vid),
+      #node(nid) -> visit_node(c0, nid),
+    };
+  }.cur
+}
+
+/// Walks the body [root] of SCC vertex [self_idx] and returns its live peer calls in walk order.
+///
+/// Builds a `LivePeerCollector` and runs [walk_region] on it. Every node reached is stamped with [stamp] in
+/// `scratch.visited_nodes` and given its live slot in `scratch.live_slot`.
+///
+/// ## Params
+/// - [module]: Module being hashed.
+/// - [interner]: StringInterner resolving arm atoms.
+/// - [keypath_index]: `ValueId -> keypath index` map of the hasher.
+/// - [scratch]: Tied-SCC scratch; `comp_index` must hold the SCC members.
+/// - [self_idx]: SCC vertex of the member.
+/// - [stamp]: Fresh visit stamp.
+/// - [root]: Body region of the member.
+///
+/// ## Returns
+/// `(scratch with updated visit stamps and live slots, live peer vertices)`.
+collect_live_peers(
+  module: ZirModule,
+  interner: StringInterner,
+  keypath_index: int ->? int,
+  scratch: TiedSccScratch,
+  self_idx: int,
+  stamp: int,
+  root: RegionId,
+) -> (TiedSccScratch, [int]) {
+  start = LiveCollector(
+    module:,
+    interner:,
+    keypath_index:,
+    // The Rust `keypath_index.is_empty()` test: the index holds one entry per module keypath.
+    has_keypaths: module.keypaths.len > 0,
+    comp_index: scratch.comp_index,
+    visited_nodes: scratch.visited_nodes,
+    live_slot: scratch.live_slot,
+    self_idx:,
+    stamp:,
+    next_live_slot: 0,
+    out_live: [],
+    stack: [],
+  );
+  done = walk_region(start, root);
+  (scratch with { visited_nodes = done.visited_nodes, live_slot = done.live_slot }, done.out_live)
+}

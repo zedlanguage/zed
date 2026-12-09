@@ -1,0 +1,420 @@
+//! Monotone reverse-dependency collector and worklist propagator supporting [zir.rc_borrow].
+//!
+//! Mirrors: crates/zed-zir/src/rc_borrow.rs
+//!
+//! Split from `crates/zed-zir/src/rc_borrow.rs` (`BorrowCtx`) so every `.zed` file stays strictly `<= 500`
+//! LOC and every function `<= 80` LOC.
+
+import zir.error.{ZirError};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.prim_meta.{prim_consumes_slot};
+
+import zir.rc_borrow_init.{collect_fixed_borrowed, compute_root_ctrl_nodes};
+
+import zir.rc_liveness.{ModuleLiveness, liveness_last_use};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_liveness.topo.{local_graph};
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.id.{node_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{contains_int};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+/// Mutable reverse-dependency collection state for Perceus borrow inference.
+///
+/// ## Fields
+/// - [root_ctrl_node]: Enclosing outermost `Gamma`/`ElseHandle` node per region (`-1` if none).
+/// - [fixed_borrowed]: Values permanently pinned to `#borrowed` (scalars, closures, else params).
+/// - [must_own]: Values proven to require `#owned`.
+/// - [stack]: Active DFS propagation worklist of newly seeded `#owned` values.
+/// - [edge_from]: Dependency graph source value IDs.
+/// - [edge_to]: Dependency graph destination value IDs.
+struct BorrowCtx {
+  root_ctrl_node: [int],
+  fixed_borrowed: BitSet,
+  must_own: BitSet,
+  stack: [ValueId],
+  edge_from: [int],
+  edge_to: [int],
+}
+
+/// Initializes a fresh [BorrowCtx] for [m] and [lv].
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [lv]: Precomputed [ModuleLiveness].
+///
+/// ## Returns
+/// Initialized [BorrowCtx].
+local borrow_ctx_new(m: ZirModule, lv: ModuleLiveness) -> BorrowCtx {
+  BorrowCtx(
+    root_ctrl_node: compute_root_ctrl_nodes(m, lv),
+    fixed_borrowed: collect_fixed_borrowed(m),
+    must_own: bitset_with_capacity(m.values.len),
+    stack: [],
+    edge_from: [],
+    edge_to: [],
+  )
+}
+
+/// Returns `true` when [vid] is an unfixed region parameter eligible to become `#owned` from a consuming use
+/// inside [rid].
+local is_local_candidate(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  ctx: BorrowCtx,
+  rid: RegionId,
+  vid: ValueId,
+) -> bool {
+  if bitset_contains(ctx.fixed_borrowed, vid) || vid < 0 || vid >= m.values.len { false } else {
+    def_v: ValueDef = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+    vdef = m.values[vid] else #outOfBounds -> def_v;
+    is_param = match vdef.origin { #regionParam(_, _) -> true, _ -> false };
+    if !is_param { false } else if vdef.region == rid { true } else {
+      // Outer formal parameter reaching `rid` solely through `Gamma`/`ElseBody` whose last use in its
+      // defining region is the enclosing control node.
+      top_n = ctx.root_ctrl_node[rid] else #outOfBounds -> -1;
+      if top_n < 0 || top_n >= m.nodes.len { false } else {
+        def_nd: Node = def_empty_node();
+        tnd = m.nodes[top_n] else #outOfBounds -> def_nd;
+        last_ok = match liveness_last_use(lv, vid) { #node(ln, _) -> ln == top_n, _ -> false };
+        empty_v: [ValueId] = [];
+        t_ins = match zir_node_inputs(m, top_n) { #none -> empty_v, #some(vs) -> vs };
+        tnd.region == vdef.region && last_ok && !contains_int(t_ins, vid)
+      }
+    }
+  }
+}
+
+/// Marks [vid] as `#owned` in [ctx] and pushes it onto `ctx.stack` if newly added.
+local ctx_seed(ctx: BorrowCtx, vid: ValueId) -> BorrowCtx {
+  if bitset_contains(ctx.fixed_borrowed, vid) { ctx } else {
+    (mo2, added) = bitset_insert(ctx.must_own, vid);
+    if added { ctx with { must_own = mo2, stack = ctx.stack.push(vid) } } else { ctx with { must_own = mo2 } }
+  }
+}
+
+/// Seeds every value in `inputs[start..]` that satisfies [is_local_candidate].
+local ctx_seed_local_inputs(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  ctx: BorrowCtx,
+  rid: RegionId,
+  inputs: [ValueId],
+  start: int,
+) -> BorrowCtx {
+  loop i {
+    initial .c = ctx;
+    while start + i < inputs.len;
+    inp = inputs[start + i] else #outOfBounds -> -1;
+    if is_local_candidate(m, lv, c, rid, inp) {
+      c' = ctx_seed(c, inp);
+    };
+  }.c
+}
+
+/// Connects unfixed sibling branch parameters into a dependency cycle and links the cycle to [outer_input]
+/// when present.
+local ctx_wire_siblings(
+  ctx: BorrowCtx,
+  siblings: [ValueId],
+  outer_input: #none | #some(ValueId),
+) -> BorrowCtx {
+  res = loop i {
+    initial .first = -1;
+    initial .prev = -1;
+    initial .ef = ctx.edge_from;
+    initial .et = ctx.edge_to;
+    while i < siblings.len;
+    s = siblings[i] else #outOfBounds -> -1;
+    if !bitset_contains(ctx.fixed_borrowed, s) {
+      if first < 0 {
+        first' = s;
+      };
+      if prev >= 0 {
+        ef' = ef.push(prev);
+        et' = et.push(s);
+      };
+      prev' = s;
+    };
+  };
+  if res.first >= 0 && res.prev >= 0 {
+    (ef1, et1) = if res.first != res.prev { (res.ef.push(res.prev), res.et.push(res.first)) } else {
+      (res.ef, res.et)
+    };
+    (ef2, et2) = match outer_input {
+      #none -> (ef1, et1),
+      #some(inp) -> (ef1.push(res.first), et1.push(inp)),
+    };
+    ctx with { edge_from = ef2, edge_to = et2 }
+  } else { ctx with { edge_from = res.ef, edge_to = res.et } }
+}
+
+/// Collects direct-call reverse dependency edges `(callee_param -> caller_input)`.
+local ctx_collect_direct_apply(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  ctx: BorrowCtx,
+  rid: RegionId,
+  fid: FuncId,
+  inputs: [ValueId],
+) -> BorrowCtx {
+  if fid < 0 || fid >= m.funcs.len { ctx } else {
+    def_f: FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+    f = m.funcs[fid] else #outOfBounds -> def_f;
+    if f.body < 0 || f.body >= m.regions.len { ctx } else {
+      def_reg: Region = def_empty_region();
+      callee = m.regions[f.body] else #outOfBounds -> def_reg;
+      n = if inputs.len < callee.params.len then inputs.len else callee.params.len;
+      res = loop i {
+        initial .ef = ctx.edge_from;
+        initial .et = ctx.edge_to;
+        while i < n;
+        inp = inputs[i] else #outOfBounds -> -1;
+        param = callee.params[i] else #outOfBounds -> -1;
+        if !bitset_contains(ctx.fixed_borrowed, param) && is_local_candidate(m, lv, ctx, rid, inp) {
+          ef' = ef.push(param);
+          et' = et.push(inp);
+        };
+      };
+      ctx with { edge_from = res.ef, edge_to = res.et }
+    }
+  }
+}
+
+/// Wires `Gamma` forwarded parameters across all branch regions.
+local ctx_collect_gamma(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  ctx: BorrowCtx,
+  rid: RegionId,
+  branches: IdSpan,
+  inputs: [ValueId],
+) -> BorrowCtx {
+  empty_r: [RegionId] = [];
+  def_reg: Region = def_empty_region();
+  br_ids = match zir_region_pool_slice(m, branches) { #none -> empty_r, #some(bs) -> bs };
+  loop slot {
+    initial .c = ctx;
+    while slot + 1 < inputs.len;
+    fwd = inputs[slot + 1] else #outOfBounds -> -1;
+    sibs = loop bi {
+      initial .acc: [ValueId] = [];
+      while bi < br_ids.len;
+      br = br_ids[bi] else #outOfBounds -> -1;
+      if br >= 0 && br < m.regions.len {
+        breg = m.regions[br] else #outOfBounds -> def_reg;
+        if slot < breg.params.len {
+          acc' = acc.push(breg.params[slot] else #outOfBounds -> -1);
+        };
+      };
+    }.acc;
+    outer: #none | #some(ValueId) = if is_local_candidate(m, lv, c, rid, fwd) then #some(fwd) else #none;
+    c' = ctx_wire_siblings(c, sibs, outer);
+  }.c
+}
+
+/// Seeds caught failure-atom parameter `params[0]` on each `ElseHandle` handler.
+local ctx_collect_else(m: ZirModule, ctx: BorrowCtx, arms: IdSpan, default_arm: OptRegionId) -> BorrowCtx {
+  empty_a: [ElseArm] = [];
+  def_arm: ElseArm = ElseArm(atom: sym_id(0), handler: 0);
+  def_reg: Region = def_empty_region();
+  arm_list = match zir_else_arms(m, arms) { #none -> empty_a, #some(xs) -> xs };
+  c1 = loop ai {
+    initial .c = ctx;
+    while ai < arm_list.len;
+    hr = (arm_list[ai] else #outOfBounds -> def_arm).handler;
+    if hr >= 0 && hr < m.regions.len {
+      hreg = m.regions[hr] else #outOfBounds -> def_reg;
+      if hreg.params.len > 0 {
+        c' = ctx_seed(c, hreg.params[0] else #outOfBounds -> -1);
+      };
+    };
+  }.c;
+  match default_arm {
+    #none -> c1,
+    #some(dr) -> if dr >= 0 && dr < m.regions.len {
+      dreg = m.regions[dr] else #outOfBounds -> def_reg;
+      if dreg.params.len > 0 { ctx_seed(c1, dreg.params[0] else #outOfBounds -> -1) } else { c1 }
+    } else { c1 },
+  }
+}
+
+/// Seeds the first [limit] parameters of region [rid] (all params when `limit < 0`).
+local ctx_seed_region_params(m: ZirModule, ctx: BorrowCtx, rid: RegionId, limit: int) -> BorrowCtx {
+  if rid < 0 || rid >= m.regions.len { ctx } else {
+    def_reg: Region = def_empty_region();
+    breg = m.regions[rid] else #outOfBounds -> def_reg;
+    lim = if limit < 0 || limit > breg.params.len then breg.params.len else limit;
+    loop i {
+      initial .c = ctx;
+      while i < lim;
+      c' = ctx_seed(c, breg.params[i] else #outOfBounds -> -1);
+    }.c
+  }
+}
+
+/// Collects seeds and dependency edges for one RVSDG node [nid] in [rid].
+local ctx_collect_node(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  ctx: BorrowCtx,
+  rid: RegionId,
+  nid: NodeId,
+) -> BorrowCtx | #err(ZirError) {
+  if nid < 0 || nid >= m.nodes.len { #err(#nodeOutOfBounds(nid, m.nodes.len)) } else {
+    def_nd: Node = def_empty_node();
+    def_reg: Region = def_empty_region();
+    empty_v: [ValueId] = [];
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(vs) -> vs };
+    match nd.kind {
+      #prim(op) -> loop slot {
+        initial .c = ctx;
+        while slot < ins.len;
+        inp = ins[slot] else #outOfBounds -> -1;
+        if prim_consumes_slot(op, slot) && is_local_candidate(m, lv, c, rid, inp) {
+          c' = ctx_seed(c, inp);
+        };
+      }.c,
+      #lambda(body, param_count, _) -> ctx_seed_local_inputs(
+        m,
+        lv,
+        ctx_seed_region_params(m, ctx, body, param_count),
+        rid,
+        ins,
+        0,
+      ),
+      #apply(#direct(fid)) -> ctx_collect_direct_apply(m, lv, ctx, rid, fid, ins),
+      #apply(#indirect) -> ctx_seed_local_inputs(m, lv, ctx, rid, ins, 1),
+      #portCall(_, #push) -> ctx_seed_local_inputs(m, lv, ctx, rid, ins, 1),
+      #portCall(_, #sync) -> ctx_seed_local_inputs(m, lv, ctx, rid, ins, 1),
+      #gamma(branches) -> ctx_collect_gamma(m, lv, ctx, rid, branches, ins),
+      #theta(body) -> ctx_seed_local_inputs(m, lv, ctx_seed_region_params(m, ctx, body, -1), rid, ins, 0),
+      #elseHandle(_, arms, default_arm) -> ctx_collect_else(m, ctx, arms, default_arm),
+      #loadParam(idx) -> if rid >= 0 && rid < m.regions.len {
+        reg = m.regions[rid] else #outOfBounds -> def_reg;
+        pv = reg.params[idx] else #outOfBounds -> -1;
+        if idx >= 0 && idx < reg.params.len { ctx_seed(ctx, pv) } else { ctx }
+      } else { ctx },
+      _ -> ctx,
+    }
+  }
+}
+
+/// Collects all `#owned` seeds and reverse dependency edges across [m] and propagates ownership transitively
+/// in $O(V + E)$ time.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [lv]: Precomputed [ModuleLiveness].
+///
+/// ## Returns
+/// Converged `must_own` [BitSet] or `#err(ZirError)`.
+borrow_solve_must_own(m: ZirModule, lv: ModuleLiveness) -> BitSet | #err(ZirError) {
+  match ctx_collect_all(m, lv) { #err(e) -> #err(e), ctx -> ctx_propagate(m, ctx) }
+}
+
+/// Collects all local seeds and reverse dependency edges across every region of [m].
+///
+/// Mirrors `BorrowCtx::collect_all`.
+local ctx_collect_all(m: ZirModule, lv: ModuleLiveness) -> BorrowCtx | #err(ZirError) {
+  def_reg: Region = def_empty_region();
+  def_v: ValueDef = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  // Phase 1: collect all local seeds and reverse dependency edges across every region.
+  collected = loop rid {
+    initial .c = borrow_ctx_new(m, lv);
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while rid < m.regions.len && !failed;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    allow_outer = reg.kind != #elseBody;
+    c_res = loop ri {
+      initial .cur = c;
+      while ri < reg.results.len;
+      rv = reg.results[ri] else #outOfBounds -> -1;
+      local_res = rv >= 0 && rv < m.values.len && (m.values[rv] else #outOfBounds -> def_v).region == rid;
+      if (local_res || allow_outer) && is_local_candidate(m, lv, cur, rid, rv) {
+        cur' = ctx_seed(cur, rv);
+      };
+    }.cur;
+    nstep = loop ni {
+      initial .cur = c_res;
+      initial .nf = false;
+      initial .ne: ZirError = #emptyGraph;
+      while ni < reg.nodes.len && !nf;
+      nid = reg.nodes[ni] else #outOfBounds -> -1;
+      match ctx_collect_node(m, lv, cur, rid, nid) {
+        #err(e) -> {
+          nf' = true;
+          ne' = e;
+        },
+        nxt -> {
+          cur' = nxt;
+        },
+      };
+    };
+    c' = nstep.cur;
+    if nstep.nf {
+      failed' = true;
+      err' = nstep.ne;
+    };
+  };
+  if collected.failed { #err(collected.err) } else { collected.c }
+}
+
+/// Propagates ownership transitively from the seeded stack of [ctx] by a monotone DFS over the flat CSR
+/// reverse-dependency graph, in $O(V + E)$ time.
+///
+/// Mirrors `BorrowCtx::propagate`.
+local ctx_propagate(m: ZirModule, ctx: BorrowCtx) -> BitSet {
+  dep = local_graph(m.values.len, ctx.edge_from, ctx.edge_to);
+  empty_v: [ValueId] = [];
+  loop {
+    initial stk = ctx.stack;
+    initial .mo = ctx.must_own;
+    while stk.len > 0;
+    (stk1, u) = stk.pop() else #empty -> (empty_v, -1);
+    es = dep.offsets[u] else #outOfBounds -> 0;
+    ee = dep.offsets[u + 1] else #outOfBounds -> 0;
+    step = loop {
+      initial ei = es;
+      initial .s = stk1;
+      initial .m_own = mo;
+      while ei < ee;
+      v = (dep.targets[ei] else #outOfBounds -> node_id(-1)).raw;
+      if !bitset_contains(ctx.fixed_borrowed, v) {
+        (mo2, added) = bitset_insert(m_own, v);
+        m_own' = mo2;
+        if added {
+          s' = s.push(v);
+        };
+      };
+      ei' = ei + 1;
+    };
+    stk' = step.s;
+    mo' = step.m_own;
+  }.mo
+}

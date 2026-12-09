@@ -1,0 +1,416 @@
+//! Operator, effect, order, key-extractor, and witness binary codec helpers supporting `stream_ir_codec`
+//! (`zed/selfhost/zir/stream_ir_codec_ops.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/stream_ir_codec_ops.rs` (`R5-03/ddg-zir-ir`) byte-for-byte, preserving every
+//! wire tag discriminant, endianness, bounds check, and `CodecError::UnknownTag` diagnostic label.
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_codec_ops.rs
+
+import zir.remap.{
+  ZirEdgeInvertibility,
+  ZirProofGrade,
+  zir_catalog_entry_from_number,
+  zir_catalog_entry_number,
+};
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_read_bool,
+  bin_reader_read_i64,
+  bin_reader_read_slice,
+  bin_reader_read_u32,
+  bin_reader_read_u64,
+  bin_reader_read_u8,
+};
+
+import zir.codec_bin_wire.{write_u32, write_u64};
+
+import zir.error.{CodecError};
+
+import hash.digest.{digest_from_bytes};
+
+import zir.stream_ir.{OptStreamWitness, OrderTag, StreamInjectivityWitness};
+
+import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect, StreamFoldOp, StreamMapOp, StreamPredOp};
+
+/// Encodes [order] onto byte buffer [out] with tags `0..=3`.
+///
+/// ## Params
+/// - [out]: Owned output byte buffer.
+/// - [order]: Delivery [OrderTag](stream_ir.zed).
+///
+/// ## Returns
+/// Extended byte buffer.
+write_order(out: [int], order: OrderTag) -> [int] = match order {
+  #lex -> out.push(0),
+  #wave -> out.push(1),
+  #arrival -> out.push(2),
+  #customComparator(fp) -> write_u64(out.push(3), fp),
+};
+
+/// Decodes an [OrderTag](stream_ir.zed) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, order))` or `#err(CodecError)`.
+read_order(r: BinReader) -> #ok((BinReader, OrderTag)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> #ok((r1, #lex)),
+      1 -> #ok((r1, #wave)),
+      2 -> #ok((r1, #arrival)),
+      3 -> match bin_reader_read_u64(r1) { #err(e) -> #err(e), (r2, fp) -> #ok((r2, #customComparator(fp))) },
+      _ -> #err(#unknownTag(off, "stream_order", tag)),
+    },
+  }
+}
+
+/// Encodes [effect] onto byte buffer [out] with tags `0..=2`.
+///
+/// ## Params
+/// - [out]: Owned output byte buffer.
+/// - [effect]: Purity/effect [StreamEffect](stream_ir_ops.zed).
+///
+/// ## Returns
+/// Extended byte buffer.
+write_effect(out: [int], effect: StreamEffect) -> [int] = match effect {
+  #pure -> out.push(0),
+  #mayFailPure(failure_tag) -> write_u32(out.push(1), failure_tag),
+  #impure(port_id) -> write_u32(out.push(2), port_id),
+};
+
+/// Decodes a [StreamEffect](stream_ir_ops.zed) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, effect))` or `#err(CodecError)`.
+read_effect(r: BinReader) -> #ok((BinReader, StreamEffect)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> #ok((r1, #pure)),
+      1 -> match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, ft) -> #ok((r2, #mayFailPure(ft))) },
+      2 -> match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, pid) -> #ok((r2, #impure(pid))) },
+      _ -> #err(#unknownTag(off, "stream_effect", tag)),
+    },
+  }
+}
+
+/// Encodes [op] onto byte buffer [out] with tags `0..=7`.
+///
+/// ## Params
+/// - [out]: Owned output byte buffer.
+/// - [op]: Map operator [StreamMapOp](stream_ir_ops.zed).
+///
+/// ## Returns
+/// Extended byte buffer.
+write_map_op(out: [int], op: StreamMapOp) -> [int] = match op {
+  #identity -> out.push(0),
+  #addConst(c) -> write_u64(out.push(1), c),
+  #mulConst(c) -> write_u64(out.push(2), c),
+  #checkedDivConst(d) -> write_u64(out.push(3), d),
+  #keyAffine(slope, offset) -> write_u64(write_u64(out.push(4), slope), offset),
+  #keyMod(modulus) -> write_u64(out.push(5), modulus),
+  #tagValue(t) -> write_u32(out.push(6), t),
+  #externalPort(port_id) -> write_u32(out.push(7), port_id),
+};
+
+/// Decodes a [StreamMapOp](stream_ir_ops.zed) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, op))` or `#err(CodecError)`.
+read_map_op(r: BinReader) -> #ok((BinReader, StreamMapOp)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> #ok((r1, #identity)),
+      1 -> match bin_reader_read_i64(r1) { #err(e) -> #err(e), (r2, c) -> #ok((r2, #addConst(c))) },
+      2 -> match bin_reader_read_i64(r1) { #err(e) -> #err(e), (r2, c) -> #ok((r2, #mulConst(c))) },
+      3 -> match bin_reader_read_i64(r1) { #err(e) -> #err(e), (r2, d) -> #ok((r2, #checkedDivConst(d))) },
+      4 -> match bin_reader_read_i64(r1) {
+        #err(e) -> #err(e),
+        (r2, slope) -> match bin_reader_read_i64(r2) {
+          #err(e) -> #err(e),
+          (r3, offset) -> #ok((r3, #keyAffine(slope, offset))),
+        },
+      },
+      5 -> match bin_reader_read_i64(r1) { #err(e) -> #err(e), (r2, m) -> #ok((r2, #keyMod(m))) },
+      6 -> match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, t) -> #ok((r2, #tagValue(t))) },
+      7 -> match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, pid) -> #ok((r2, #externalPort(pid))) },
+      _ -> #err(#unknownTag(off, "stream_map_op", tag)),
+    },
+  }
+}
+
+/// Encodes [pred] onto byte buffer [out] with tags `0..=5`.
+///
+/// ## Params
+/// - [out]: Owned output byte buffer.
+/// - [pred]: Filter predicate [StreamPredOp](stream_ir_ops.zed).
+///
+/// ## Returns
+/// Extended byte buffer.
+write_pred_op(out: [int], pred: StreamPredOp) -> [int] = match pred {
+  #alwaysTrue -> out.push(0),
+  #valueGt(t) -> write_u64(out.push(1), t),
+  #valueLt(t) -> write_u64(out.push(2), t),
+  #valueModEq(modulus, rem) -> write_u64(write_u64(out.push(3), modulus), rem),
+  #keyGe(t) -> write_u64(out.push(4), t),
+  #keyLt(t) -> write_u64(out.push(5), t),
+};
+
+/// Decodes a [StreamPredOp](stream_ir_ops.zed) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, pred))` or `#err(CodecError)`.
+read_pred_op(r: BinReader) -> #ok((BinReader, StreamPredOp)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> #ok((r1, #alwaysTrue)),
+      1 -> match bin_reader_read_i64(r1) { #err(e) -> #err(e), (r2, t) -> #ok((r2, #valueGt(t))) },
+      2 -> match bin_reader_read_i64(r1) { #err(e) -> #err(e), (r2, t) -> #ok((r2, #valueLt(t))) },
+      3 -> match bin_reader_read_i64(r1) {
+        #err(e) -> #err(e),
+        (r2, modulus) -> match bin_reader_read_i64(r2) {
+          #err(e) -> #err(e),
+          (r3, rem) -> #ok((r3, #valueModEq(modulus, rem))),
+        },
+      },
+      4 -> match bin_reader_read_i64(r1) { #err(e) -> #err(e), (r2, t) -> #ok((r2, #keyGe(t))) },
+      5 -> match bin_reader_read_i64(r1) { #err(e) -> #err(e), (r2, t) -> #ok((r2, #keyLt(t))) },
+      _ -> #err(#unknownTag(off, "stream_pred_op", tag)),
+    },
+  }
+}
+
+/// Encodes [ke] onto byte buffer [out] with tags `0..=4`.
+///
+/// ## Params
+/// - [out]: Owned output byte buffer.
+/// - [ke]: Arrangement [KeyExtractorOp](stream_ir_ops.zed).
+///
+/// ## Returns
+/// Extended byte buffer.
+write_key_extractor(out: [int], ke: KeyExtractorOp) -> [int] = match ke {
+  #identityKey -> out.push(0),
+  #affineKey(slope, offset) -> write_u64(write_u64(out.push(1), slope), offset),
+  #modBucket(modulus) -> write_u64(out.push(2), modulus),
+  #valueAsKey -> out.push(3),
+  #customKey(op_hash) -> out.push(4).concat(op_hash.as_bytes),
+};
+
+/// Decodes a [KeyExtractorOp](stream_ir_ops.zed) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, key_extractor))` or `#err(CodecError)`.
+read_key_extractor(r: BinReader) -> #ok((BinReader, KeyExtractorOp)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> #ok((r1, #identityKey)),
+      1 -> match bin_reader_read_i64(r1) {
+        #err(e) -> #err(e),
+        (r2, slope) -> match bin_reader_read_i64(r2) {
+          #err(e) -> #err(e),
+          (r3, offset) -> #ok((r3, #affineKey(slope, offset))),
+        },
+      },
+      2 -> match bin_reader_read_i64(r1) { #err(e) -> #err(e), (r2, m) -> #ok((r2, #modBucket(m))) },
+      3 -> #ok((r1, #valueAsKey)),
+      4 -> match bin_reader_read_slice(r1, 32) {
+        #err(e) -> #err(e),
+        (r2, raw) -> #ok((r2, #customKey(digest_from_bytes(raw)))),
+      },
+      _ -> #err(#unknownTag(off, "stream_key_extractor", tag)),
+    },
+  }
+}
+
+/// Encodes [inv] onto byte buffer [out] as tag `0..=3`.
+///
+/// ## Params
+/// - [out]: Owned output byte buffer.
+/// - [inv]: Push-pull [ZirEdgeInvertibility](remap.zed) tier.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_inv(out: [int], inv: ZirEdgeInvertibility) -> [int] = out.push(
+  match inv { #bijective -> 0, #injective -> 1, #finitelyInvertible -> 2, #backlinked -> 3 },
+);
+
+/// Decodes a [ZirEdgeInvertibility](remap.zed) tier from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, invertibility))` or `#err(CodecError)`.
+read_inv(r: BinReader) -> #ok((BinReader, ZirEdgeInvertibility)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> #ok((r1, #bijective)),
+      1 -> #ok((r1, #injective)),
+      2 -> #ok((r1, #finitelyInvertible)),
+      3 -> #ok((r1, #backlinked)),
+      _ -> #err(#unknownTag(off, "stream_invertibility", tag)),
+    },
+  }
+}
+
+/// Encodes optional [witness] onto byte buffer [out].
+///
+/// ## Params
+/// - [out]: Owned output byte buffer.
+/// - [witness]: Optional [OptStreamWitness](stream_ir.zed).
+///
+/// ## Returns
+/// Extended byte buffer.
+write_witness(out: [int], witness: OptStreamWitness) -> [int] = match witness {
+  #none -> out.push(0),
+  #some(w) -> {
+    o1 = write_inv(out.push(1).push(zir_catalog_entry_number(w.catalog_entry)), w.invertibility);
+    g = match w.grade {
+      #axiom -> 0,
+      #checkedExhaustive -> 1,
+      #proved -> 2,
+      #bounded -> 3,
+      #obligated -> 4,
+      #assumed -> 5,
+      #unknown -> 6,
+    };
+    o1.push(g).push(if w.requires_collision_atom then 1 else 0).concat(w.cert_digest.as_bytes)
+  },
+};
+
+/// Decodes a [ZirProofGrade](remap.zed) byte tag (`0..=6`) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, grade))` or `#err(CodecError)`.
+local read_proof_grade(r: BinReader) -> #ok((BinReader, ZirProofGrade)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> #ok((r1, #axiom)),
+      1 -> #ok((r1, #checkedExhaustive)),
+      2 -> #ok((r1, #proved)),
+      3 -> #ok((r1, #bounded)),
+      4 -> #ok((r1, #obligated)),
+      5 -> #ok((r1, #assumed)),
+      6 -> #ok((r1, #unknown)),
+      _ -> #err(#unknownTag(off, "stream_proof_grade", tag)),
+    },
+  }
+}
+
+/// Decodes an optional [OptStreamWitness](stream_ir.zed) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, opt_witness))` or `#err(CodecError)`.
+read_witness(r: BinReader) -> #ok((BinReader, OptStreamWitness)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> #ok((r1, #none)),
+      1 -> {
+        // Decode catalog entry, invertibility tier, proof grade, collision flag, and 32-byte digest.
+        e_off = r1.pos;
+        match bin_reader_read_u8(r1) {
+          #err(e) -> #err(e),
+          (r2, num) -> match zir_catalog_entry_from_number(num) {
+            #none -> #err(#unknownTag(e_off, "stream_catalog_entry", num)),
+            #some(catalog_entry) -> match read_inv(r2) {
+              #err(e) -> #err(e),
+              #ok((r3, invertibility)) -> match read_proof_grade(r3) {
+                #err(e) -> #err(e),
+                #ok((r4, grade)) -> match bin_reader_read_bool(r4) {
+                  #err(e) -> #err(e),
+                  (r5, requires_collision_atom) -> match bin_reader_read_slice(r5, 32) {
+                    #err(e) -> #err(e),
+                    (r6, raw) -> #ok(
+                      (
+                        r6,
+                        #some(
+                          StreamInjectivityWitness(
+                            catalog_entry:,
+                            invertibility:,
+                            grade:,
+                            requires_collision_atom:,
+                            cert_digest: digest_from_bytes(raw),
+                          ),
+                        ),
+                      ),
+                    ),
+                  },
+                },
+              },
+            },
+          },
+        }
+      },
+      _ -> #err(#unknownTag(off, "opt_stream_witness", tag)),
+    },
+  }
+}
+
+/// Encodes [op] onto byte buffer [out] as tag `0..=3`.
+///
+/// ## Params
+/// - [out]: Owned output byte buffer.
+/// - [op]: Terminal reduction [StreamFoldOp](stream_ir_ops.zed).
+///
+/// ## Returns
+/// Extended byte buffer.
+write_fold_op(out: [int], op: StreamFoldOp) -> [int] = out.push(
+  match op { #sumWeighted -> 0, #countWeighted -> 1, #minValue -> 2, #maxValue -> 3 },
+);
+
+/// Decodes a [StreamFoldOp](stream_ir_ops.zed) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, fold_op))` or `#err(CodecError)`.
+read_fold_op(r: BinReader) -> #ok((BinReader, StreamFoldOp)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> #ok((r1, #sumWeighted)),
+      1 -> #ok((r1, #countWeighted)),
+      2 -> #ok((r1, #minValue)),
+      3 -> #ok((r1, #maxValue)),
+      _ -> #err(#unknownTag(off, "stream_fold_op", tag)),
+    },
+  }
+}

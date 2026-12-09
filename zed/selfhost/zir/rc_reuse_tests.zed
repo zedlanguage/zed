@@ -1,0 +1,58 @@
+//! Exercises the pool stamp rollover, exact-layout priority, size-class fallback, and indexed drop removal.
+//! Both cases use fixed-size inputs and constant space.
+//!
+//! Mirrors: crates/zed-zir/src/rc_reuse_tests.rs
+
+import zir.rc_model.{RcOp};
+
+import zir.rc_reuse.{remove_indices};
+
+import zir.rc_reuse.pool.{ReuseCandidate, reuse_pool_new, reuse_pool_push, reuse_pool_take};
+
+/// Extracts the source value from a successful selection.
+///
+/// ## Params
+/// - [pick]: Candidate returned by the pool.
+///
+/// ## Returns
+/// Its value identifier, or minus one when the pool is exhausted.
+local picked_value(pick: #some(ReuseCandidate) | #none) -> int = match pick {
+  #some(c) -> c.from,
+  #none -> -1,
+};
+
+/// Checks exact and size-class stacks across an input conflict and a stamp rollover.
+///
+/// ## Returns
+/// True when every selection and the rollover match the expected pool state.
+reuse_pool_skips_live_inputs_preserves_lifo_and_handles_stamp_wrap() -> bool {
+  c0 = ReuseCandidate(from: 0, layout: #tuple(1), source: #entry(0));
+  c1 = ReuseCandidate(from: 1, layout: #tuple(1), source: #entry(1));
+  c2 = ReuseCandidate(from: 2, layout: #array(1), source: #post(0, 0));
+  pool = reuse_pool_push(reuse_pool_push(reuse_pool_push(reuse_pool_new(4), c0), c1), c2);
+  // The top tuple aliases an input on the first take. Its stack position survives that take.
+  (a, first) = reuse_pool_take(pool with { cur_stamp = 4294967295 }, #tuple(1), [1]);
+  (b, second) = reuse_pool_take(a, #tuple(1), []);
+  // Only the array is still available in the shared one-word size class.
+  (c, third) = reuse_pool_take(b, #atomPayload, []);
+  (_rest, last) = reuse_pool_take(c, #atomPayload, []);
+  picked_value(first) == 0
+    && a.cur_stamp == 1
+    && picked_value(second) == 1
+    && picked_value(third) == 2
+    && picked_value(last) == -1
+}
+
+/// Checks compacting a list with duplicated, out-of-order removal positions.
+///
+/// ## Returns
+/// True when the surviving drops retain their original relative order.
+remove_indices_compacts_unsorted_and_duplicate_positions_in_one_pass() -> bool {
+  ops: [RcOp] = [#drop(0), #drop(1), #drop(2), #drop(3)];
+  remaining = remove_indices(ops, [2, 0, 2]);
+  // Check length and both payloads so a duplicate removal cannot pass unnoticed.
+  match (remaining[0] else #outOfBounds -> #dup(-1), remaining[1] else #outOfBounds -> #dup(-1)) {
+    (#drop(1), #drop(3)) -> remaining.len == 2,
+    _ -> false,
+  }
+}

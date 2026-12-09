@@ -1,0 +1,212 @@
+//! Top-level VJP and gradient wrappers for registered [JvpMathOp] catalog functions
+//! (`zed/selfhost/zir/ad_vjp/math_wrap.zed`).
+//!
+//! Mirrors `populate_math_vjp_wrapper` and `emit_wrapper_adjoints` from `crates/zed-zir/src/ad_vjp/math.rs`
+//! 1-to-1, separated from [zir.ad_vjp.math] to keep both modules concise and strictly under 500 LOC.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/math.rs.
+
+import zir.ad_jvp.shared.{
+  JvpMathOp,
+  ScalarCarrier,
+  join_scalar_tangent_ty,
+  jvp_math_op_arity,
+  scalar_carrier_of,
+  scalar_carrier_one_const,
+  scalar_carrier_to_zir_type,
+};
+
+import zir.arr.{slice_ints};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{FuncDef, Region, zir_edge_fact};
+
+import zir.ad_vjp.builder.{vb_emit_const_ty, vb_emit_prim_ty, vb_module, vb_set_region_results};
+
+import zir.ad_vjp.cotan.{pack_tuple_values};
+
+import zir.ad_vjp.kink.{kink_emit_minmax_vjp_raw};
+
+import zir.ad_vjp.math.{emit_math_primal_call, emit_unary_deriv, malformed_math};
+
+import zir.ad_vjp.state.{VjpState, VjpStateRes};
+
+import zir.ad_vjp.types.{VjpError, vjp_config_not_diff_atom};
+
+import span.types.{Span, span_synthetic};
+
+import intern.interner.{sym_id};
+
+/// Fallible result pairing updated [VjpState] with wrapper adjoint values and types.
+///
+/// ## Variants
+/// - [#ok]: triple `(state, dxs, dx_tys)`.
+/// - [#err]: typed [VjpError].
+type WrapperAdjRes = #ok((VjpState, [int], [ZirType])) | #err(VjpError);
+
+/// Populates a top-level VJP or gradient wrapper for a registered [JvpMathOp] function.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_fid]: original math `FuncId`.
+/// - [op]: elementary [JvpMathOp].
+/// - [dst_body]: destination wrapper body `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s.
+/// - [is_gradient]: `true` to specialize at unit cotangent `u = 1`.
+/// - [span]: function source [Span].
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(VjpError)`.
+populate_math_vjp_wrapper(
+  st: VjpState,
+  orig_fid: int,
+  op: JvpMathOp,
+  dst_body: int,
+  dst_params: [int],
+  is_gradient: bool,
+  span: Span,
+) -> VjpStateRes = if orig_fid < 0 || orig_fid >= st.src.funcs.len {
+  #err(malformed_math(0, "math catalog missing body"))
+} else {
+  fdef = st.src.funcs[orig_fid]
+    else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  if fdef.body < 0 || fdef.body >= st.src.regions.len {
+    #err(malformed_math(0, "math catalog missing body"))
+  } else {
+    empty_ids: [int] = [];
+    orig_body = st.src.regions[fdef.body]
+      else #outOfBounds -> Region(kind: #function, params: empty_ids, nodes: empty_ids, results: empty_ids);
+    m = orig_body.params.len;
+    if m != jvp_math_op_arity(op) { #err(malformed_math(0, "math catalog arity mismatch")) } else {
+      res0 = orig_body.results[0] else #outOfBounds -> -1;
+      carrier = match zir_edge_fact(st.src, res0) {
+        #some(ef) -> match scalar_carrier_of(ef.ty) { #some(c) -> c, #none -> #f64 },
+        #none -> #f64,
+      };
+      primals = slice_ints(dst_params, 0, m);
+      match emit_math_primal_call(st, dst_body, 0, op, carrier, primals, span) {
+        #err(e) -> #err(e),
+        #ok(py_out) -> finish_math_vjp_wrapper(
+          py_out[0],
+          op,
+          carrier,
+          dst_body,
+          dst_params,
+          m,
+          primals,
+          py_out[1],
+          is_gradient,
+          span,
+        ),
+      }
+    }
+  }
+};
+
+/// Seeds the wrapper output cotangent, emits adjoints, and packs the final return value.
+///
+/// ## Params
+/// - [st]: active [VjpState] after emitting the primal call.
+/// - [op]: elementary [JvpMathOp].
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [dst_body]: wrapper body `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s.
+/// - [m]: primal parameter arity.
+/// - [primals]: primal argument `ValueId`s.
+/// - [py]: emitted primal result `ValueId`.
+/// - [is_gradient]: `true` to return only `dx_packed` at `u = 1`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(VjpError)`.
+local finish_math_vjp_wrapper(
+  st: VjpState,
+  op: JvpMathOp,
+  carrier: ScalarCarrier,
+  dst_body: int,
+  dst_params: [int],
+  m: int,
+  primals: [int],
+  py: int,
+  is_gradient: bool,
+  span: Span,
+) -> VjpStateRes {
+  // Gradient mode injects unit cotangent `1`; VJP mode consumes trailing parameter `u`.
+  u_pair = if is_gradient {
+    base = scalar_carrier_to_zir_type(carrier);
+    one = vb_emit_const_ty(st.builder, dst_body, scalar_carrier_one_const(carrier), base, span);
+    (st with { builder = one.b }, one.val, base)
+  } else {
+    u_vid = dst_params[m] else #outOfBounds -> 0;
+    fb = scalar_carrier_to_zir_type(carrier);
+    ty = match zir_edge_fact(vb_module(st.builder), u_vid) { #some(ef) -> ef.ty, #none -> fb };
+    (st, u_vid, ty)
+  };
+  match emit_wrapper_adjoints(u_pair[0], dst_body, op, carrier, primals, py, u_pair[1], u_pair[2], span) {
+    #err(e) -> #err(e),
+    #ok(adj) -> {
+      pk = pack_tuple_values(adj[0].builder, dst_body, adj[1], adj[2], span);
+      b_fin = if is_gradient { vb_set_region_results(pk.b, dst_body, [pk.val]) } else {
+        pair_ty: ZirType = #tuple([scalar_carrier_to_zir_type(carrier), pk.ty]);
+        pair = vb_emit_prim_ty(pk.b, dst_body, #tupleMake, [py, pk.val], pair_ty, span);
+        vb_set_region_results(pair.b, dst_body, [pair.val])
+      };
+      st_fin = adj[0] with {
+        builder = b_fin,
+        stats = adj[0].stats with { regions_transformed = adj[0].stats.regions_transformed + 1 },
+      };
+      #ok(st_fin)
+    },
+  }
+}
+
+/// Computes the adjoint values and types for standalone math wrapper functions.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [body]: wrapper body `RegionId`.
+/// - [op]: elementary [JvpMathOp].
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [primals]: argument primal `ValueId`s.
+/// - [py]: primal result `ValueId`.
+/// - [uv]: output cotangent `ValueId`.
+/// - [u_ty]: output cotangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// `#ok((state, dxs, dx_tys))` or `#err(VjpError)`.
+local emit_wrapper_adjoints(
+  st: VjpState,
+  body: int,
+  op: JvpMathOp,
+  carrier: ScalarCarrier,
+  primals: [int],
+  py: int,
+  uv: int,
+  u_ty: ZirType,
+  span: Span,
+) -> WrapperAdjRes {
+  out_ty = join_scalar_tangent_ty(carrier, #some(u_ty), #none, vjp_config_not_diff_atom(st.config));
+  p0 = primals[0] else #outOfBounds -> 0;
+  p1 = primals[1] else #outOfBounds -> 0;
+  match op {
+    #fma -> {
+      da = vb_emit_prim_ty(st.builder, body, #mul, [uv, p1], out_ty, span);
+      db = vb_emit_prim_ty(da.b, body, #mul, [uv, p0], out_ty, span);
+      #ok((st with { builder = db.b }, [da.val, db.val, uv], [out_ty, out_ty, u_ty]))
+    },
+    #min -> {
+      mm = kink_emit_minmax_vjp_raw(st, body, 0, carrier, p0, p1, uv, u_ty, false, span);
+      #ok((mm.st, [mm.da, mm.db], [mm.out_ty, mm.out_ty]))
+    },
+    #max -> {
+      mm = kink_emit_minmax_vjp_raw(st, body, 0, carrier, p0, p1, uv, u_ty, true, span);
+      #ok((mm.st, [mm.da, mm.db], [mm.out_ty, mm.out_ty]))
+    },
+    unary -> match emit_unary_deriv(st, body, 0, unary, carrier, p0, py, uv, out_ty, span) {
+      #err(e) -> #err(e),
+      #ok(d) -> #ok((d[0], [d[1]], [out_ty])),
+    },
+  }
+}

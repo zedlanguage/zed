@@ -1,0 +1,270 @@
+//! Canonical `O(K log K)` normalization and `O(K_1 + K_2)` merge-pass set algebra for closed 64-bit signed
+//! integer intervals (`design/05-04 §5c`).
+//!
+//! Mirrors: crates/zed-zir/src/interval_set_ops.rs (plus `ZirInterval` core methods so `interval_set.zed`
+//! imports `interval_set_ops.zed` acyclically).
+
+import num.int.{I64_MAX, I64_MIN};
+
+/// Closed 64-bit signed integer interval `[lo, hi]` with `lo <= hi`.
+///
+/// ## Fields
+/// - [lo]: Inclusive lower bound (`i64`).
+/// - [hi]: Inclusive upper bound (`i64`, `>= lo`).
+struct ZirInterval { lo: int, hi: int }
+
+/// Creates a closed interval `[lo, hi]`, returning `#none` when `lo > hi`.
+zir_interval_new(lo: int, hi: int) -> ZirInterval | #none {
+  if lo <= hi { ZirInterval(lo:, hi:) } else { #none }
+}
+
+/// Creates a singleton interval `[v, v]`.
+zir_interval_singleton(v: int) -> ZirInterval {
+  ZirInterval(lo: v, hi: v)
+}
+
+/// Creates a closed interval from half-open `[lo, hi)` without underflow.
+zir_interval_from_half_open(lo: int, hi: int) -> ZirInterval | #none {
+  if hi == I64_MIN || lo >= hi { #none } else { ZirInterval(lo:, hi: hi - 1) }
+}
+
+/// Returns `true` when [x] lies inside `[iv.lo, iv.hi]`.
+zir_interval_contains(iv: ZirInterval, x: int) -> bool {
+  x >= iv.lo && x <= iv.hi
+}
+
+/// Returns `true` when [iv] covers the entire signed 64-bit integer domain.
+zir_interval_is_universal(iv: ZirInterval) -> bool {
+  iv.lo == I64_MIN && iv.hi == I64_MAX
+}
+
+/// Returns `true` when sorted intervals [a] and [b] overlap or touch (`a.hi + 1 >= b.lo`).
+zir_interval_touches_or_overlaps(a: ZirInterval, b: ZirInterval) -> bool {
+  a.hi == I64_MAX || a.hi + 1 >= b.lo
+}
+
+/// Exact integer cardinality `iv.hi - iv.lo + 1` (Zed `int` is exact, so no `u128` widening is needed).
+zir_interval_width_u128(iv: ZirInterval) -> int {
+  iv.hi - iv.lo + 1
+}
+
+/// Lexicographic ordering predicate `a <= b` on `(lo, hi)`.
+local iv_le(a: ZirInterval, b: ZirInterval) -> bool {
+  a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi
+}
+
+/// Merges two ascending sorted `[ZirInterval]` slices in `O(|a| + |b|)`.
+local merge_ivs(a: [ZirInterval], b: [ZirInterval]) -> [ZirInterval] {
+  def = ZirInterval(lo: 0, hi: 0);
+  total = a.len + b.len;
+  loop step {
+    initial ia = 0;
+    initial ib = 0;
+    initial .out: [ZirInterval] = [];
+    while step < total;
+    if ia < a.len && ib < b.len {
+      va = a[ia] else #outOfBounds -> def;
+      vb = b[ib] else #outOfBounds -> def;
+      if iv_le(va, vb) {
+        ia' = ia + 1;
+        out' = out.push(va);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(vb);
+      };
+    } else if ia < a.len {
+      va = a[ia] else #outOfBounds -> def;
+      ia' = ia + 1;
+      out' = out.push(va);
+    } else {
+      vb = b[ib] else #outOfBounds -> def;
+      ib' = ib + 1;
+      out' = out.push(vb);
+    };
+  }.out
+}
+
+/// Slices `ivs[lo..hi]` cleanly.
+local slice_ivs(ivs: [ZirInterval], lo: int, hi: int) -> [ZirInterval] {
+  def = ZirInterval(lo: 0, hi: 0);
+  len = if hi > lo then hi - lo else 0;
+  loop i {
+    initial .out: [ZirInterval] = [];
+    while i < len;
+    out' = out.push(ivs[lo + i] else #outOfBounds -> def);
+  }.out
+}
+
+/// Concatenates two `[ZirInterval]` arrays.
+local concat_ivs(a: [ZirInterval], b: [ZirInterval]) -> [ZirInterval] {
+  def = ZirInterval(lo: 0, hi: 0);
+  loop i {
+    initial .out = a;
+    while i < b.len;
+    out' = out.push(b[i] else #outOfBounds -> def);
+  }.out
+}
+
+/// Iteratively sorts [ivs] in ascending `(lo, hi)` order in `O(K log K)` time.
+local sort_ivs(ivs: [ZirInterval]) -> [ZirInterval] {
+  n = ivs.len;
+  if n <= 1 { ivs } else {
+    loop {
+      initial width = 1;
+      initial .cur = ivs;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [ZirInterval] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        merged = merge_ivs(slice_ivs(cur, pos, mid), slice_ivs(cur, mid, hi));
+        acc' = concat_ivs(acc, merged);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Replaces slot [idx] of `[ZirInterval]` without `RC=2` copying.
+local set_iv(xs: [ZirInterval], idx: int, val: ZirInterval) -> [ZirInterval] {
+  if idx < 0 || idx >= xs.len { xs } else { xs.set(idx, val) else #outOfBounds -> [] }
+}
+
+/// Sorts and coalesces [ivs] into minimal disjoint non-adjacent closed intervals.
+///
+/// ## Params
+/// - [ivs]: Arbitrary `[ZirInterval]` list (invalid `lo > hi` entries are dropped).
+///
+/// ## Returns
+/// Strictly sorted, disjoint, non-adjacent canonical `[ZirInterval]`.
+normalize_zir_intervals(ivs: [ZirInterval]) -> [ZirInterval] {
+  def = ZirInterval(lo: 0, hi: 0);
+  clean = loop i {
+    initial .acc: [ZirInterval] = [];
+    while i < ivs.len;
+    iv = ivs[i] else #outOfBounds -> def;
+    if iv.lo <= iv.hi {
+      acc' = acc.push(iv);
+    };
+  }.acc;
+  if clean.len <= 1 { clean } else {
+    sorted = sort_ivs(clean);
+    first = sorted[0] else #outOfBounds -> def;
+    loop i {
+      initial .out: [ZirInterval] = [first];
+      while i + 1 < sorted.len;
+      cur = sorted[i + 1] else #outOfBounds -> def;
+      last_idx = out.len - 1;
+      last = out[last_idx] else #outOfBounds -> def;
+      if zir_interval_touches_or_overlaps(last, cur) {
+        if cur.hi > last.hi {
+          out' = set_iv(out, last_idx, ZirInterval(lo: last.lo, hi: cur.hi));
+        };
+      } else {
+        out' = out.push(cur);
+      };
+    }.out
+  }
+}
+
+/// Computes canonical `O(K_1 + K_2)` interval-set union of two normalized slices.
+zir_intervals_union(a: [ZirInterval], b: [ZirInterval]) -> [ZirInterval] {
+  def = ZirInterval(lo: 0, hi: 0);
+  total = a.len + b.len;
+  loop step {
+    initial ia = 0;
+    initial ib = 0;
+    initial .out: [ZirInterval] = [];
+    while step < total;
+    (nxt, n_ia, n_ib) = if ia < a.len && ib < b.len {
+      va = a[ia] else #outOfBounds -> def;
+      vb = b[ib] else #outOfBounds -> def;
+      if va.lo <= vb.lo then (va, ia + 1, ib) else (vb, ia, ib + 1)
+    } else if ia < a.len { (a[ia] else #outOfBounds -> def, ia + 1, ib) } else {
+      (b[ib] else #outOfBounds -> def, ia, ib + 1)
+    };
+    ia' = n_ia;
+    ib' = n_ib;
+    if out.len == 0 {
+      out' = out.push(nxt);
+    } else {
+      li = out.len - 1;
+      last = out[li] else #outOfBounds -> def;
+      if zir_interval_touches_or_overlaps(last, nxt) {
+        if nxt.hi > last.hi {
+          out' = set_iv(out, li, ZirInterval(lo: last.lo, hi: nxt.hi));
+        };
+      } else {
+        out' = out.push(nxt);
+      };
+    };
+  }.out
+}
+
+/// Computes canonical `O(K_1 + K_2)` interval-set intersection of two normalized slices.
+zir_intervals_intersect(a: [ZirInterval], b: [ZirInterval]) -> [ZirInterval] {
+  def = ZirInterval(lo: 0, hi: 0);
+  loop {
+    initial ia = 0;
+    initial ib = 0;
+    initial .out: [ZirInterval] = [];
+    while ia < a.len && ib < b.len;
+    va = a[ia] else #outOfBounds -> def;
+    vb = b[ib] else #outOfBounds -> def;
+    lo = if va.lo > vb.lo then va.lo else vb.lo;
+    hi = if va.hi < vb.hi then va.hi else vb.hi;
+    if lo <= hi {
+      out' = out.push(ZirInterval(lo:, hi:));
+    };
+    if va.hi < vb.hi {
+      ia' = ia + 1;
+    } else {
+      ib' = ib + 1;
+    };
+  }.out
+}
+
+/// Computes canonical `O(K_1 + K_2)` interval-set difference `a \ b`.
+zir_intervals_diff(a: [ZirInterval], b: [ZirInterval]) -> [ZirInterval] {
+  if a.len == 0 || b.len == 0 { a } else {
+    def = ZirInterval(lo: 0, hi: 0);
+    imax = I64_MAX;
+    loop i {
+      initial j = 0;
+      initial .out: [ZirInterval] = [];
+      while i < a.len;
+      iv = a[i] else #outOfBounds -> def;
+      // Advance `j` past all `b` intervals strictly left of `iv.lo`.
+      j1 = loop {
+        initial .jj = j;
+        while jj < b.len && (b[jj] else #outOfBounds -> def).hi < iv.lo;
+        jj' = jj + 1;
+      }.jj;
+      j' = j1;
+      // Carve out every overlapping `b[k]` from `[cur_lo, iv.hi]`.
+      carved = loop {
+        initial k = j1;
+        initial .cur_lo = iv.lo;
+        initial .done = false;
+        initial .acc = out;
+        while k < b.len && !done && (b[k] else #outOfBounds -> def).lo <= iv.hi;
+        bk = b[k] else #outOfBounds -> def;
+        acc1 = if bk.lo > cur_lo { acc.push(ZirInterval(lo: cur_lo, hi: bk.lo - 1)) } else { acc };
+        acc' = acc1;
+        if bk.hi >= iv.hi || bk.hi == imax {
+          done' = true;
+        } else {
+          cur_lo' = bk.hi + 1;
+          k' = k + 1;
+        };
+      };
+      out' = if !carved.done && carved.cur_lo <= iv.hi {
+        carved.acc.push(ZirInterval(lo: carved.cur_lo, hi: iv.hi))
+      } else { carved.acc };
+    }.out
+  }
+}

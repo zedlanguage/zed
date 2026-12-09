@@ -1,0 +1,428 @@
+//! `ElseHandle` restitution.
+//!
+//! Mirrors: crates/zed-zir/src/rc_restitute_else.rs
+//!
+//! An `ElseHandle` whose body ends in one call (or primitive) can take an owned operand of that call back in
+//! the handlers that run under the tags for which the call returns the operand untouched. Two shapes qualify:
+//! - pattern A: the operand is an outer value captured by the body and moved in owned;
+//! - pattern B: the operand is forwarded to the `ElseHandle` as a single input and reaches the call through
+//!   the body parameter at the same index.
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs};
+
+import zir.rc_liveness.{ModuleLiveness, liveness_region, liveness_region_subtree_uses, liveness_top_captures};
+
+import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
+
+import zir.rc_outcomes_types.{ModuleOutcomes};
+
+import zir.rc_restitute_plan.core.{
+  RestituteAcc,
+  RestituteEntry,
+  RestitutionPlan,
+  borrow_set_node_input,
+  borrow_set_region_param,
+  ids_contain,
+  modes_slot_owned,
+  node_children_mention,
+  syms_contain,
+  register_restituted_call,
+  restitution_plan_insert_dead,
+  restitution_plan_push_moved_outer,
+  restitution_plan_push_owned_outer,
+  restitution_plan_push_restituted,
+};
+
+import zir.rc_restitute_plan.ctx.{RegionRestituteCtx, ctx_owns};
+
+import zir.rc_restitute_plan.last_use.{is_live_after_in};
+
+import zir.rc_restitute_else.site.{ElseSite, arms_use, check_else_handlers_sound, unhandled_drops};
+
+import intern.interner.{SymId, sym_id};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Plans both restitution patterns for one `ElseHandle` (Rust `plan_else_node`).
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [acc]: Plan and borrow plan.
+/// - [eh_nid]: The `ElseHandle` node.
+/// - [pos]: Its schedule position.
+/// - [body]: Its body region.
+/// - [arms]: Its arm span.
+/// - [default_arm]: Its default handler, if any.
+///
+/// ## Returns
+/// The updated accumulator (unchanged unless the body ends in exactly one call result defined in it).
+plan_else_node(
+  c: RegionRestituteCtx,
+  acc: RestituteAcc,
+  eh_nid: NodeId,
+  pos: int,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+) -> RestituteAcc = match c.m.regions[body] {
+  #outOfBounds -> acc,
+  body_reg -> if body_reg.results.len != 1 { acc } else {
+    res = get_int(body_reg.results, 0, -1);
+    // The result must be output 0 of a node and be defined in the body itself.
+    call_opt: #none | #some(NodeId) = match c.m.values[res] {
+      #outOfBounds -> #none,
+      d -> if d.region == body then match d.origin { #nodeOutput(n, 0) -> #some(n), _ -> #none } else #none,
+    };
+    match call_opt {
+      #none -> acc,
+      #some(call_nid) -> {
+        empty_v: [ValueId] = [];
+        empty_a: [ElseArm] = [];
+        site = ElseSite(
+          eh_nid:,
+          pos:,
+          body:,
+          call_nid:,
+          eh_inputs: match zir_node_inputs(c.m, eh_nid) { #some(xs) -> xs, #none -> empty_v },
+          arms: match zir_else_arms(c.m, arms) { #some(xs) -> xs, #none -> empty_a },
+          default_arm:,
+        );
+        a1 = plan_else_outer_restitutions(c, acc, site);
+        plan_else_fwd_restitutions(c, a1, site, body_reg.params)
+      },
+    }
+  },
+};
+
+/// Pattern A: moves outer values captured by the body owned and restitutes them in the handlers (Rust
+/// `plan_else_outer_restitutions`).
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [acc]: Plan and borrow plan.
+/// - [site]: The `ElseHandle` being planned.
+///
+/// ## Returns
+/// The updated accumulator.
+local plan_else_outer_restitutions(c: RegionRestituteCtx, acc: RestituteAcc, site: ElseSite) -> RestituteAcc {
+  tops = liveness_top_captures(c.liveness, site.body);
+  // Rust re-sorts only when the body has child uses; both inputs are sorted, so sorting always is equal.
+  body_outer = match c.moved_child_uses.get(site.body) {
+    #notFound -> tops,
+    extra -> sort_dedup_ints(tops.concat(extra)),
+  };
+  loop i {
+    initial a = acc;
+    while i < body_outer.len;
+    v = get_int(body_outer, i, -1);
+    eligible = ctx_owns(c, v)
+      && !ids_contain(site.eh_inputs, v)
+      && !is_live_after_in(c.m, c.rid, c.liveness, c.outer_last, v, site.pos);
+    if eligible {
+      a' = match check_else_body_consumer(
+        c.m,
+        c.liveness,
+        a.borrows,
+        c.outcomes,
+        site.body,
+        site.call_nid,
+        v,
+      ) {
+        #none -> a,
+        #some((call_slot, tags)) -> if check_else_handlers_sound(
+          c.liveness,
+          site,
+          tags,
+          #outer(v),
+        ) then a with { plan = commit_else_restitute_outer(a.plan, site, call_slot, v, tags) } else a,
+      };
+    };
+    a
+  }
+}
+
+/// Pattern B: restitutes single forwarded inputs through the body parameter (Rust
+/// `plan_else_fwd_restitutions`).
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [acc]: Plan and borrow plan.
+/// - [site]: The `ElseHandle` being planned.
+/// - [body_params]: Parameters of the body region.
+///
+/// ## Returns
+/// The updated accumulator.
+local plan_else_fwd_restitutions(
+  c: RegionRestituteCtx,
+  acc: RestituteAcc,
+  site: ElseSite,
+  body_params: [ValueId],
+) -> RestituteAcc = loop k {
+  initial a = acc;
+  while k < site.eh_inputs.len;
+  v = get_int(site.eh_inputs, k, -1);
+  // A direct capture anywhere in the body or a handler rules the input out.
+  captured_outer = liveness_region_subtree_uses(c.liveness, site.body, v)
+    || arms_use(c.liveness, site.arms, v)
+    || match site.default_arm {
+      #none -> false,
+      #some(def_rid) -> liveness_region_subtree_uses(c.liveness, def_rid, v),
+    };
+  occurrences = loop j {
+    initial n = 0;
+    while j < site.eh_inputs.len;
+    if get_int(site.eh_inputs, j, -1) == v {
+      n' = n + 1;
+    };
+    n
+  };
+  v_body = get_int(body_params, k, -1);
+  eligible = ctx_owns(c, v)
+    && !is_live_after_in(c.m, c.rid, c.liveness, c.outer_last, v, site.pos)
+    && occurrences == 1
+    && !captured_outer
+    && k < body_params.len;
+  if eligible {
+    a' = match check_else_body_consumer(
+      c.m,
+      c.liveness,
+      a.borrows,
+      c.outcomes,
+      site.body,
+      site.call_nid,
+      v_body,
+    ) {
+      #none -> a,
+      #some((call_slot, tags)) -> if check_else_handlers_sound(
+        c.liveness,
+        site,
+        tags,
+        #fwd(k),
+      ) then commit_else_restitute_fwd(c.m, a, site, call_slot, k, v, tags) else a,
+    };
+  };
+  a
+};
+
+/// Checks that the body's final call consumes [v_body] in exactly one owned slot below 64, returns it
+/// untouched under at least one tag, and that no other body node interferes (Rust
+/// `check_else_body_consumer`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [liveness]: Module liveness.
+/// - [borrows]: Current borrow plan.
+/// - [outcomes]: Module outcome summaries.
+/// - [body]: Body region.
+/// - [call_nid]: Final call of the body.
+/// - [v_body]: Operand as seen in the body.
+///
+/// ## Returns
+/// `#some((slot, tags))` when every condition holds, otherwise `#none`.
+local check_else_body_consumer(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  borrows: BorrowPlan,
+  outcomes: ModuleOutcomes,
+  body: RegionId,
+  call_nid: NodeId,
+  v_body: ValueId,
+) -> #some((int, [SymId])) | #none = match zir_node_inputs(m, call_nid) {
+  #none -> #none,
+  #some(call_inputs) -> {
+    call_modes = borrow_plan_node_inputs(borrows, call_nid);
+    // `-1` means no slot yet; `-2` means a disqualifying second slot, a slot above 63, or a borrowed slot.
+    call_slot = loop s {
+      initial found = -1;
+      while s < call_inputs.len && found != -2;
+      if get_int(call_inputs, s, -1) == v_body {
+        found' = if found >= 0 || s >= 64 || !modes_slot_owned(call_modes, s) then -2 else s;
+      };
+      found
+    };
+    tags = if call_slot >= 0 then module_outcomes_node_untouched_tags(
+      outcomes,
+      m,
+      call_nid,
+      call_slot,
+    ) else [];
+    if call_slot < 0 || tags.len == 0 { #none } else if body_nodes_interfere(
+      m,
+      liveness,
+      borrows,
+      body,
+      call_nid,
+      v_body,
+    ) { #none } else { #some((call_slot, tags)) }
+  },
+};
+
+/// Tests whether the body schedule disqualifies the restitution of [v_body] (the schedule walk of Rust
+/// `check_else_body_consumer`): nodes after the call must not mention it at all, and nodes before the call
+/// must neither take it owned nor mention it in a child region. A body without a schedule, or a call missing
+/// from it, also disqualifies.
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [liveness]: Module liveness.
+/// - [borrows]: Current borrow plan.
+/// - [body]: Body region.
+/// - [call_nid]: Final call of the body.
+/// - [v_body]: Operand as seen in the body.
+///
+/// ## Returns
+/// `true` iff the restitution must be rejected.
+local body_nodes_interfere(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  borrows: BorrowPlan,
+  body: RegionId,
+  call_nid: NodeId,
+  v_body: ValueId,
+) -> bool = match liveness_region(liveness, body) {
+  #none -> true,
+  #some(rl) -> {
+    border = rl.node_order;
+    call_pos = loop p {
+      initial at = -1;
+      while p < border.len && at < 0;
+      if get_int(border, p, -1) == call_nid {
+        at' = p;
+      };
+      at
+    };
+    empty_v: [ValueId] = [];
+    call_pos < 0
+      || loop p {
+        initial bad = false;
+        while p < border.len && !bad;
+        nid = get_int(border, p, -1);
+        ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+        modes = borrow_plan_node_inputs(borrows, nid);
+        owned_before = loop s {
+          initial ok = false;
+          while s < ins.len && !ok;
+          ok' = get_int(ins, s, -1) == v_body && modes_slot_owned(modes, s);
+          ok
+        };
+        // The call itself is skipped; the later-node test also rejects borrowed uses.
+        if nid != call_nid {
+          bad' = if p > call_pos then ids_contain(ins, v_body)
+            || node_children_mention(m, liveness, nid, v_body) else owned_before
+            || node_children_mention(m, liveness, nid, v_body);
+        };
+        bad
+      }
+  },
+};
+
+/// Commits pattern A (Rust `commit_else_restitute_outer`).
+///
+/// ## Params
+/// - [plan]: Plan to update.
+/// - [site]: The `ElseHandle` being planned.
+/// - [call_slot]: Restituting call slot.
+/// - [v]: Outer value moved into the body.
+/// - [tags]: Restituting tags.
+///
+/// ## Returns
+/// The updated plan.
+local commit_else_restitute_outer(
+  plan: RestitutionPlan,
+  site: ElseSite,
+  call_slot: int,
+  v: ValueId,
+  tags: [SymId],
+) -> RestitutionPlan {
+  p1 = restitution_plan_push_owned_outer(
+    restitution_plan_push_moved_outer(plan, site.eh_nid, v),
+    site.body,
+    v,
+  );
+  // Handlers for restituting tags get the value back; every other handler sees it dead.
+  p2 = loop i {
+    initial p = p1;
+    while i < site.arms.len;
+    arm = site.arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
+    p' = if syms_contain(tags, arm.atom) then restitution_plan_push_restituted(
+      p,
+      arm.handler,
+      RestituteEntry(value: v, source_node: site.call_nid, tag: arm.atom),
+    ) else restitution_plan_insert_dead(p, arm.handler, v);
+    p
+  };
+  p3 = match site.default_arm { #none -> p2, #some(def_rid) -> restitution_plan_insert_dead(p2, def_rid, v) };
+  register_restituted_call(p3, site.call_nid, call_slot, tags, unhandled_drops(site, tags, v))
+}
+
+/// Commits pattern B (Rust `commit_else_restitute_fwd`): input [k] and body parameter [k] become `#owned`,
+/// and handler parameter `k + 1` is restituted or dead.
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [acc]: Plan and borrow plan.
+/// - [site]: The `ElseHandle` being planned.
+/// - [call_slot]: Restituting call slot.
+/// - [k]: Forwarded input index.
+/// - [v_parent]: Forwarded value in the enclosing region.
+/// - [tags]: Restituting tags.
+///
+/// ## Returns
+/// The updated accumulator.
+local commit_else_restitute_fwd(
+  m: ZirModule,
+  acc: RestituteAcc,
+  site: ElseSite,
+  call_slot: int,
+  k: int,
+  v_parent: ValueId,
+  tags: [SymId],
+) -> RestituteAcc {
+  b1 = borrow_set_node_input(acc.borrows, site.eh_nid, k, #owned);
+  b2 = borrow_set_region_param(b1, site.body, k, #owned);
+  p1 = loop i {
+    initial p = acc.plan;
+    while i < site.arms.len;
+    arm = site.arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
+    // A handler without parameter `k + 1` is left untouched, as in Rust.
+    p' = match handler_param(m, arm.handler, k + 1) {
+      #none -> p,
+      #some(hp) -> if syms_contain(tags, arm.atom) then restitution_plan_push_restituted(
+        p,
+        arm.handler,
+        RestituteEntry(value: hp, source_node: site.call_nid, tag: arm.atom),
+      ) else restitution_plan_insert_dead(p, arm.handler, hp),
+    };
+    p
+  };
+  p2 = match site.default_arm {
+    #none -> p1,
+    #some(def_rid) -> match handler_param(m, def_rid, k + 1) {
+      #none -> p1,
+      #some(dp) -> restitution_plan_insert_dead(p1, def_rid, dp),
+    },
+  };
+  p3 = register_restituted_call(p2, site.call_nid, call_slot, tags, unhandled_drops(site, tags, v_parent));
+  RestituteAcc(plan: p3, borrows: b2)
+}
+
+/// Returns parameter [k] of handler [h_rid], if both exist.
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [h_rid]: Handler region.
+/// - [k]: Parameter index.
+///
+/// ## Returns
+/// The parameter value handle, or `#none`.
+local handler_param(m: ZirModule, h_rid: RegionId, k: int) -> #none
+  | #some(ValueId) = match m.regions[h_rid] {
+  #outOfBounds -> #none,
+  reg -> match reg.params[k] { #outOfBounds -> #none, hp -> #some(hp) },
+};

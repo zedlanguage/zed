@@ -1,0 +1,350 @@
+//! α-invariant BLAKE3 hashing, validation, dependency extraction, and diagnostic formatting helpers for ZIR
+//! keypaths.
+//!
+//! Mirrors `crates/zed-zir/src/keypath_hash.rs` byte-for-byte in pure `SyntaxMode::DotAssign`. Diagnostic
+//! constant formatting lives in `zir.keypath_hash_diag` and is re-exported here via [write_const_diag].
+//!
+//! Mirrors: crates/zed-zir/src/keypath_hash.rs
+
+import zir.error.{ZirError};
+
+import zir.hash_facts_core.{hash_const};
+
+import zir.ir.{ValueDef, ZirModule};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.keypath.{
+  KeyPath,
+  KeyStep,
+  LineageTransform,
+  OriginDescriptor,
+  ValueKeyPath,
+  key_step_dynamic_value,
+};
+
+import zir.keypath_hash_diag.{write_const_diag};
+
+import zir.keypath_ops.{lineage_is_valid_bijection};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import span.types.{span_synthetic};
+
+import zir.ir_ids.{ValueId};
+
+/// Domain tag for α-invariant [ValueKeyPath] hashing (`0x60`).
+local tag_value_keypath() -> int {
+  96
+}
+
+/// Returns a sentinel [ValueKeyPath] for bounds-checked indexing fallbacks.
+default_value_keypath() -> ValueKeyPath {
+  ValueKeyPath(
+    value: -1,
+    source: #none,
+    transform: #root,
+    keypath: KeyPath(steps: []),
+    origin: OriginDescriptor(label: #none, span: span_synthetic()),
+  )
+}
+
+/// Builds a `ValueId -> index` lookup table over `m.keypaths`.
+///
+/// Returns an empty map when `m.keypaths` is empty.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+///
+/// ## Returns
+/// Map from `ValueId` to its index in `m.keypaths`.
+build_keypath_index(m: ZirModule) -> int ->? int {
+  def_kp: ValueKeyPath = default_value_keypath();
+  loop idx {
+    initial .tbl: int ->? int = Map();
+    while idx < m.keypaths.len;
+    kp = m.keypaths[idx] else #outOfBounds -> def_kp;
+    tbl' = tbl.set(kp.value, idx);
+  }.tbl
+}
+
+/// Collects every SSA `ValueId` referenced by [kp] (`source` and `#dynamicKey` steps) in exact visit order.
+///
+/// Mirrors `crates/zed-zir/src/keypath_hash.rs::for_each_keypath_dep`; the Rust callback is replaced by
+/// returning the values in the order the callback would see them.
+///
+/// ## Params
+/// - [kp]: Value keypath attachment.
+///
+/// ## Returns
+/// Ordered `[ValueId]` dependency list.
+for_each_keypath_dep(kp: ValueKeyPath) -> [ValueId] {
+  base: [ValueId] = match kp.source { #some(src) -> [src], #none -> [] };
+  loop i {
+    initial .out = base;
+    while i < kp.keypath.steps.len;
+    step: KeyStep = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
+    out' = match key_step_dynamic_value(step) { #some(dep) -> out.push(dep), #none -> out };
+  }.out
+}
+
+/// Same as [for_each_keypath_dep]; kept for existing importers that use this name.
+///
+/// ## Params
+/// - [kp]: Value keypath attachment.
+keypath_deps(kp: ValueKeyPath) -> [ValueId] {
+  for_each_keypath_dep(kp)
+}
+
+/// Collects every keypath dependency attached to any value in [outputs] in exact visit order.
+///
+/// Mirrors `crates/zed-zir/src/keypath_hash.rs::for_each_outputs_keypath_dep`; the Rust callback is replaced
+/// by returning the values in the order the callback would see them.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [keypath_index]: Prebuilt `ValueId -> index` map from [build_keypath_index].
+/// - [outputs]: Node output value IDs.
+///
+/// ## Returns
+/// Ordered `[ValueId]` dependency list.
+for_each_outputs_keypath_dep(m: ZirModule, keypath_index: int ->? int, outputs: [ValueId]) -> [ValueId] {
+  if m.keypaths.len == 0 { [] } else {
+    def_kp: ValueKeyPath = default_value_keypath();
+    loop i {
+      initial .out: [ValueId] = [];
+      while i < outputs.len;
+      out_vid = outputs[i] else #outOfBounds -> -1;
+      idx = keypath_index.get(out_vid) else #notFound -> -1;
+      if idx >= 0 && idx < m.keypaths.len {
+        kp = m.keypaths[idx] else #outOfBounds -> def_kp;
+        deps = for_each_keypath_dep(kp);
+        out' = loop j {
+          initial .acc = out;
+          while j < deps.len;
+          acc' = acc.push(deps[j] else #outOfBounds -> -1);
+        }.acc;
+      };
+    }.out
+  }
+}
+
+/// Same as [for_each_outputs_keypath_dep]; kept for existing importers that use this name.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [keypath_index]: Prebuilt `ValueId -> index` map from [build_keypath_index].
+/// - [outputs]: Node output value IDs.
+outputs_keypath_deps(m: ZirModule, keypath_index: int ->? int, outputs: [ValueId]) -> [ValueId] {
+  for_each_outputs_keypath_dep(m, keypath_index, outputs)
+}
+
+/// Validates local bounds, self-reference, root-source, and bijection invariants on [kp].
+///
+/// Mirrors `crates/zed-zir/src/keypath_hash.rs::validate_keypath_entry` verbatim.
+///
+/// ## Params
+/// - [kp]: Value keypath entry to check.
+/// - [value_count]: Total number of SSA values in `m.values`.
+///
+/// ## Returns
+/// `#ok` when all local keypath invariants hold, else `#err(ZirError)`.
+validate_keypath_entry(kp: ValueKeyPath, value_count: int) -> #ok | #err(ZirError) {
+  if kp.value < 0 || kp.value >= value_count { #err(#valueOutOfBounds(kp.value, value_count)) } else {
+    // Validate optional upstream source bounds and anti-self-reference.
+    src_chk = match kp.source {
+      #none -> #ok,
+      #some(src) -> if src < 0 || src >= value_count { #err(#valueOutOfBounds(src, value_count)) } else if src
+        == kp.value { #err(#invalidKeyPath(kp.value, "keypath source cannot reference itself")) } else {
+        #ok
+      },
+    };
+    match src_chk {
+      #err(e) -> #err(e),
+      #ok -> {
+        has_src = match kp.source { #some(_) -> true, #none -> false };
+        is_root = match kp.transform { #root -> true, _ -> false };
+        bad_repack = match kp.transform { #repack(perm) -> !lineage_is_valid_bijection(perm), _ -> false };
+        if is_root && has_src {
+          #err(#invalidKeyPath(kp.value, "root keypath transform cannot carry an upstream source"))
+        } else if bad_repack {
+          #err(#invalidKeyPath(kp.value, "repack permutation is not a valid bijection"))
+        } else {
+          // Check every `#dynamicKey` step lies in bounds and is distinct from `kp.value`.
+          st_res = loop i {
+            initial .ok = true;
+            initial .err_val: ZirError = #emptyGraph;
+            while i < kp.keypath.steps.len && ok;
+            step: KeyStep = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
+            step_ok = match key_step_dynamic_value(step) {
+              #none -> true,
+              #some(dep) -> if dep < 0 || dep >= value_count {
+                err_val' = #valueOutOfBounds(dep, value_count);
+                false
+              } else if dep == kp.value {
+                err_val' = #invalidKeyPath(kp.value, "dynamic keypath step cannot reference itself");
+                false
+              } else { true },
+            };
+            if !step_ok {
+              ok' = false;
+            };
+          };
+          if st_res.ok { #ok } else { #err(st_res.err_val) }
+        }
+      },
+    }
+  }
+}
+
+/// Hashes any non-dynamic [KeyStep] using exact `write_variant` / `write_slice` framing.
+///
+/// Mirrors `crates/zed-zir/src/keypath_hash.rs::hash_key_step`; instead of calling an `on_dynamic` callback,
+/// a `#dynamicKey(vid)` step returns `#dynamic(vid)` and the caller handles it.
+///
+/// ## Params
+/// - [h]: Owned structured hasher.
+/// - [step]: Keypath coordinate step.
+/// - [interner]: String interner for field/atom UTF-8 text.
+///
+/// ## Returns
+/// Updated [FramedHasher], or `#dynamic(vid)` when [step] is `#dynamicKey(vid)`.
+hash_key_step(h: FramedHasher, step: KeyStep, interner: StringInterner) -> FramedHasher | #dynamic(ValueId) {
+  match step {
+    #constKey(val) -> h.write_variant(0, hh -> hash_const(hh, val, interner)),
+    #dynamicKey(vid) -> #dynamic(vid),
+    #rank(rank) -> h.write_variant(2, hh -> hh.write_u64(rank)),
+    #gen(step_idx) -> h.write_variant(3, hh -> hh.write_i64(step_idx)),
+    #wave(epoch, coords) -> h.write_variant(
+      4,
+      hh -> hh
+        .write_u64(epoch)
+        .write_slice(coords.len, (c, i) -> c.write_u64(coords[i] else #outOfBounds -> 0)),
+    ),
+    #field(sym) -> h.write_variant(5, hh -> hh.write_str(interner_resolve_or_empty(interner, sym))),
+    #siteRank(rank) -> h.write_variant(6, hh -> hh.write_u32(rank)),
+    #seqKey(idx) -> h.write_variant(7, hh -> hh.write_u64(idx)),
+  }
+}
+
+/// Hashes a [LineageTransform] into [h] matching `keypath_hash::hash_transform` verbatim.
+///
+/// ## Params
+/// - [h]: Owned structured hasher.
+/// - [transform]: Lineage transformation.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+hash_transform(h: FramedHasher, transform: LineageTransform) -> FramedHasher {
+  match transform {
+    #root -> h.write_tag(0),
+    #preserve -> h.write_tag(1),
+    #widen -> h.write_tag(2),
+    #repack(perm) -> h.write_variant(
+      3,
+      hh -> hh.write_slice(perm.len, (c, i) -> c.write_u32(perm[i] else #outOfBounds -> 0)),
+    ),
+    #truncate(kept_levels) -> h.write_variant(4, hh -> hh.write_u32(kept_levels)),
+    #genStep -> h.write_tag(5),
+  }
+}
+
+/// Resolves a dependency value's memoized digest or returns `#valueOutOfBounds` / `#scopeViolation` matching
+/// `keypath_hash::lookup_dep_digest`.
+local lookup_dep_digest(m: ZirModule, value_digests: int ->? Digest, owner: ValueId, dep: ValueId) -> Digest
+  | #err(ZirError) {
+  match value_digests.get(dep) {
+    #notFound -> {
+      def_vd: ValueDef = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+      if owner < 0 || owner >= m.values.len { #err(#valueOutOfBounds(owner, m.values.len)) } else if dep < 0
+        || dep >= m.values.len { #err(#valueOutOfBounds(dep, m.values.len)) } else {
+        owner_def = m.values[owner] else #outOfBounds -> def_vd;
+        dep_def = m.values[dep] else #outOfBounds -> def_vd;
+        use_node = match owner_def.origin {
+          #nodeOutput(node, _) -> #some(node),
+          #regionParam(_, _) -> #none,
+        };
+        #err(#scopeViolation(dep, dep_def.region, owner_def.region, use_node))
+      }
+    },
+    d -> d,
+  }
+}
+
+/// Hashes a [ValueKeyPath] α-invariantly using memoized [value_digests] and interned UTF-8.
+///
+/// Excludes `kp.origin` (`label` and `span`) so diagnostic metadata never perturbs hashes.
+///
+/// ## Params
+/// - [h]: Owned structured hasher.
+/// - [m]: Enclosing [ZirModule].
+/// - [kp]: Value keypath attachment to hash.
+/// - [value_digests]: Precomputed `ValueId -> Digest` map.
+/// - [interner]: String interner for resolving symbol text.
+///
+/// ## Returns
+/// Updated [FramedHasher], or `#err(ZirError)` on missing/out-of-scope dependencies.
+hash_value_keypath(
+  h: FramedHasher,
+  m: ZirModule,
+  kp: ValueKeyPath,
+  value_digests: int ->? Digest,
+  interner: StringInterner,
+) -> FramedHasher | #err(ZirError) {
+  h1 = hash_transform(h.write_tag(tag_value_keypath()), kp.transform);
+  // Hash optional upstream source digest.
+  h2_res = match kp.source {
+    #none -> h1.write_tag(0),
+    #some(src) -> match lookup_dep_digest(m, value_digests, kp.value, src) {
+      #err(e) -> #err(e),
+      src_d -> h1.write_variant(1, hh -> hh.write_digest(src_d)),
+    },
+  };
+  match h2_res {
+    #err(e) -> #err(e),
+    h2 -> {
+      // Hash step count and each step, resolving `#dynamicKey` via `value_digests`.
+      h3 = h2.write_u64(kp.keypath.steps.len);
+      res = loop i {
+        initial .cur = h3;
+        initial .ok = true;
+        initial .err_val: ZirError = #emptyGraph;
+        while i < kp.keypath.steps.len && ok;
+        step: KeyStep = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
+        match hash_key_step(cur, step, interner) {
+          #dynamic(vid) -> match lookup_dep_digest(m, value_digests, kp.value, vid) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            dep_d -> {
+              cur' = cur.write_variant(1, hh -> hh.write_digest(dep_d));
+            },
+          },
+          next_h -> {
+            cur' = next_h;
+          },
+        };
+      };
+      if res.ok { res.cur } else { #err(res.err_val) }
+    },
+  }
+}
+
+/// Formats a [ConstVal] for human-readable keypath diagnostic display.
+///
+/// Re-exports `zir.keypath_hash_diag.write_const_diag`.
+///
+/// ## Params
+/// - [val]: Constant literal value.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Formatted diagnostic string.
+format_const_diag(val: ConstVal, interner: StringInterner) -> Utf8String {
+  write_const_diag(val, interner)
+}

@@ -1,0 +1,401 @@
+//! Atomic-wave `RankArray` (`PVec`) `splice` assembly helpers
+//! (`zed/selfhost/zir/patch_lower/rank_splice.zed`).
+//!
+//! Mirrors `emit_rank_splice_wave`, `emit_rank_splice_entry`, `emit_rank_keep_if_in_bounds`, and
+//! `emit_rank_splice_tail` from `crates/zed-zir/src/patch_lower_rank.rs` 1-to-1, preserving exact triple-key
+//! ordering (gap `#insert`s precede entry `#set`/`#delete`/`#update` folds).
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower_rank.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.patch.{PatchEditSpec, PatchPlan};
+
+import zir.theta_lower.{
+  ZirAppender,
+  pure_bool_fact,
+  pure_int_fact,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma_one,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.slot_folds.{fold_slot_edits_zir};
+
+import zir.patch_lower.types.{LowerAtoms, elem_val_fact};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import zir.arr.{opt_int_or};
+
+/// Returns a sentinel [PatchEditSpec] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Default [PatchEditSpec] used as a bounds-check fallback value.
+local rank_splice_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Scans forward from [start] to find the exclusive end index of the same-key edit group.
+///
+/// ## Params
+/// - [edits]: canonical ascending edit list.
+/// - [start]: inclusive start index of the current group.
+/// - [pos]: rank key shared by the group.
+///
+/// ## Returns
+/// Exclusive end index `end > start` where `edits[start..end]` all have `key == pos`.
+local rank_group_end(edits: [PatchEditSpec], start: int, pos: int) -> int = loop {
+  initial .j = start;
+  while j < edits.len && (edits[j] else #outOfBounds -> rank_splice_edit_sentinel()).key == pos;
+  j' = j + 1;
+}.j;
+
+/// Emits gap `#insert` pushes for `edits[start..end]` and reports whether entry ops exist.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [acc]: current output array `ValueId`.
+/// - [edits]: plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [coll_fact]: array collection [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(next_appender, next_acc, has_entry_ops)`.
+local emit_rank_gap_inserts(
+  a: ZirAppender,
+  reg: int,
+  acc: int,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  coll_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, int, bool) {
+  st = loop {
+    initial idx = start;
+    initial .cur_a = a;
+    initial .cur_acc = acc;
+    initial .has_entry = false;
+    while idx < end;
+    edit = edits[idx] else #outOfBounds -> rank_splice_edit_sentinel();
+    if edit.kind == #insert {
+      // Gap `#insert` precedes the entry at `pos` in canonical wave order.
+      a1, ins_v = appender_emit_int(cur_a, reg, opt_int_or(edit.value, 0), span);
+      a2, pushed = appender_emit_prim(a1, reg, #arrayPush, [cur_acc, ins_v], coll_fact, span);
+      cur_a' = a2;
+      cur_acc' = pushed;
+    } else {
+      has_entry' = true;
+    };
+    idx' = idx + 1;
+  };
+  (st.cur_a, st.cur_acc, st.has_entry)
+}
+
+/// Emits the full atomic-wave `RankArray` `splice` assembly inside [reg].
+///
+/// Copies untouched slices `[prev_pos..pos)` via `ArraySlice` + `ArrayConcat`, appends gap `#insert` values
+/// before `pos`, folds entry edits at `pos` (or keeps `target[pos]` when `pos < len` for insert-only groups),
+/// and appends any remaining tail `[prev_pos..len)`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId` (either driver body or in-bounds `Gamma` branch).
+/// - [target]: source array `ValueId`.
+/// - [plan]: validated `RankArray` splice [PatchPlan].
+/// - [coll_fact]: array collection [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, spliced_array_val)`.
+emit_rank_splice_wave(
+  a: ZirAppender,
+  reg: int,
+  target: int,
+  plan: PatchPlan,
+  coll_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) {
+  if plan.edits.len == 0 { (a, atoms, interner, target) } else {
+    span = plan.span;
+    val_fact = elem_val_fact(plan, atoms);
+    a1, len_v = appender_emit_prim(a, reg, #arrayLen, [target], pure_int_fact(), span);
+    a2, acc0 = appender_emit_prim(a1, reg, #arrayMake, [], coll_fact, span);
+    // Sweep ascending rank-key groups, copying untouched gaps between consecutive positions.
+    st = loop {
+      initial i = 0;
+      initial .prev_pos = 0;
+      initial .cur_a = a2;
+      initial .cur_atoms = atoms;
+      initial .cur_int = interner;
+      initial .cur_acc = acc0;
+      while i < plan.edits.len;
+      pos = (plan.edits[i] else #outOfBounds -> rank_splice_edit_sentinel()).key;
+      end = rank_group_end(plan.edits, i, pos);
+      // Copy untouched prefix slice `[prev_pos .. pos)` whenever `pos > prev_pos`.
+      a_pre, acc_pre = if pos > prev_pos {
+        a3, lo_v = appender_emit_int(cur_a, reg, prev_pos, span);
+        a4, hi_v = appender_emit_int(a3, reg, pos, span);
+        a5, sl = appender_emit_prim(a4, reg, #arraySlice, [target, lo_v, hi_v], coll_fact, span);
+        appender_emit_prim(a5, reg, #arrayConcat, [cur_acc, sl], coll_fact, span)
+      } else { (cur_a, cur_acc) };
+      // Emit gap `#insert` values preceding index `pos`, then fold or retain `target[pos]`.
+      a_ins, acc_ins, has_entry = emit_rank_gap_inserts(
+        a_pre,
+        reg,
+        acc_pre,
+        plan.edits,
+        i,
+        end,
+        coll_fact,
+        span,
+      );
+      a_ent, atoms2, int2, acc_ent = emit_rank_splice_entry(
+        a_ins,
+        reg,
+        target,
+        len_v,
+        acc_ins,
+        pos,
+        plan.edits,
+        i,
+        end,
+        has_entry,
+        coll_fact,
+        val_fact,
+        cur_atoms,
+        cur_int,
+        span,
+      );
+      cur_a' = a_ent;
+      cur_atoms' = atoms2;
+      cur_int' = int2;
+      cur_acc' = acc_ent;
+      prev_pos' = pos + 1;
+      i' = end;
+    };
+    a_end, final_acc = emit_rank_splice_tail(
+      st.cur_a,
+      reg,
+      target,
+      len_v,
+      st.cur_acc,
+      st.prev_pos,
+      coll_fact,
+      span,
+    );
+    (a_end, st.cur_atoms, st.cur_int, final_acc)
+  }
+}
+
+/// Emits entry handling at rank [pos] after gap `#insert`s for `edits[start..end]`.
+///
+/// Insert-only groups delegate to [emit_rank_keep_if_in_bounds] (since `pos == len` is legal for tail-gap
+/// inserts). Groups containing `#set`/`#delete`/`#update` fold over `target[pos]` via [fold_slot_edits_zir]
+/// and push only if `final_pres`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [target]: source array `ValueId`.
+/// - [len_v]: pre-computed `target.len` `ValueId`.
+/// - [acc]: current output array `ValueId`.
+/// - [pos]: constant rank index of the group.
+/// - [edits]: plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [has_entry_ops]: `true` iff any non-`#insert` edit appears in `edits[start..end]`.
+/// - [coll_fact]: array collection [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, next_acc)`.
+local emit_rank_splice_entry(
+  a: ZirAppender,
+  reg: int,
+  target: int,
+  len_v: int,
+  acc: int,
+  pos: int,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  has_entry_ops: bool,
+  coll_fact: EdgeFact,
+  val_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  span: Span,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) {
+  a1, pos_v = appender_emit_int(a, reg, pos, span);
+  if !has_entry_ops {
+    // Insert-only group: keep `target[pos]` iff `pos < len` (omitted for `pos == len`).
+    a2, next_acc = emit_rank_keep_if_in_bounds(a1, reg, target, len_v, acc, pos_v, coll_fact, val_fact, span);
+    (a2, atoms, interner, next_acc)
+  } else {
+    a2, orig = appender_emit_prim(a1, reg, #arrayGet, [target, pos_v], val_fact, span);
+    a3, init_present = appender_emit_const(a2, reg, #bool(true), pure_bool_fact(), span);
+    folded = fold_slot_edits_zir(
+      a3,
+      reg,
+      init_present,
+      orig,
+      edits,
+      start,
+      end,
+      val_fact,
+      atoms,
+      interner,
+      span,
+    );
+    specs: [ParamSpec] = [param_spec_new(coll_fact), param_spec_new(val_fact)];
+    // Deleted branch (`false`): omit entry, returning accumulator untouched.
+    a4, br_del, pd = appender_create_region(folded.app, #gammaBranch, specs);
+    a5 = appender_set_region_results(a4, br_del, [pd[0] else #outOfBounds -> 0]);
+    // Retained branch (`true`): push updated value or sticky failure atom onto accumulator.
+    a6, br_emit, pe = appender_create_region(a5, #gammaBranch, specs);
+    pe0 = pe[0] else #outOfBounds -> 0;
+    pe1 = pe[1] else #outOfBounds -> 0;
+    a7, pushed = appender_emit_prim(a6, br_emit, #arrayPush, [pe0, pe1], coll_fact, span);
+    a8 = appender_set_region_results(a7, br_emit, [pushed]);
+    a9, out = appender_emit_gamma_one(
+      a8,
+      reg,
+      folded.present,
+      [acc, folded.val],
+      [br_del, br_emit],
+      coll_fact,
+      acc,
+      span,
+    );
+    (a9, folded.atoms, folded.interner, out)
+  }
+}
+
+/// Retains `target[pos_v]` onto [acc] when `pos_v < len_v`, or passes [acc] through at end.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [target]: source array `ValueId`.
+/// - [len_v]: source length `ValueId`.
+/// - [acc]: current output array `ValueId`.
+/// - [pos_v]: rank index `ValueId`.
+/// - [coll_fact]: array [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, next_acc)`.
+local emit_rank_keep_if_in_bounds(
+  a: ZirAppender,
+  reg: int,
+  target: int,
+  len_v: int,
+  acc: int,
+  pos_v: int,
+  coll_fact: EdgeFact,
+  val_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, int) {
+  a1, in_bounds = appender_emit_prim(a, reg, #lt, [pos_v, len_v], pure_bool_fact(), span);
+  specs: [ParamSpec] = [
+    param_spec_new(coll_fact),
+    param_spec_new(coll_fact),
+    param_spec_new(pure_int_fact()),
+  ];
+  // End-gap branch (`false`): `pos == len`, no original element exists to copy.
+  a2, br_end, pe = appender_create_region(a1, #gammaBranch, specs);
+  a3 = appender_set_region_results(a2, br_end, [pe[1] else #outOfBounds -> 0]);
+  // In-bounds branch (`true`): read `target[pos]` and push it after gap inserts.
+  a4, br_keep, pk = appender_create_region(a3, #gammaBranch, specs);
+  pk0 = pk[0] else #outOfBounds -> 0;
+  pk1 = pk[1] else #outOfBounds -> 0;
+  pk2 = pk[2] else #outOfBounds -> 0;
+  a5, orig = appender_emit_prim(a4, br_keep, #arrayGet, [pk0, pk2], val_fact, span);
+  a6, pushed = appender_emit_prim(a5, br_keep, #arrayPush, [pk1, orig], coll_fact, span);
+  a7 = appender_set_region_results(a6, br_keep, [pushed]);
+  appender_emit_gamma_one(a7, reg, in_bounds, [target, acc, pos_v], [br_end, br_keep], coll_fact, acc, span)
+}
+
+/// Appends any remaining untouched tail `target[prev_pos..len_v)` onto [acc].
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [target]: source array `ValueId`.
+/// - [len_v]: source length `ValueId`.
+/// - [acc]: accumulated output array `ValueId`.
+/// - [prev_pos]: first uncopied rank index after the last edit group.
+/// - [coll_fact]: array [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, final_acc)`.
+local emit_rank_splice_tail(
+  a: ZirAppender,
+  reg: int,
+  target: int,
+  len_v: int,
+  acc: int,
+  prev_pos: int,
+  coll_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, int) {
+  int_f = pure_int_fact();
+  a1, prev_v = appender_emit_int(a, reg, prev_pos, span);
+  a2, has_tail = appender_emit_prim(a1, reg, #lt, [prev_v, len_v], pure_bool_fact(), span);
+  specs: [ParamSpec] = [
+    param_spec_new(coll_fact),
+    param_spec_new(coll_fact),
+    param_spec_new(int_f),
+    param_spec_new(int_f),
+  ];
+  // Empty-tail branch (`false`): all entries already consumed, return `acc`.
+  a3, br_done, pd = appender_create_region(a2, #gammaBranch, specs);
+  a4 = appender_set_region_results(a3, br_done, [pd[1] else #outOfBounds -> 0]);
+  // Non-empty tail branch (`true`): slice `[prev_pos..len)` and concatenate onto `acc`.
+  a5, br_tail, pt = appender_create_region(a4, #gammaBranch, specs);
+  pt0 = pt[0] else #outOfBounds -> 0;
+  pt1 = pt[1] else #outOfBounds -> 0;
+  pt2 = pt[2] else #outOfBounds -> 0;
+  pt3 = pt[3] else #outOfBounds -> 0;
+  a6, sl = appender_emit_prim(a5, br_tail, #arraySlice, [pt0, pt2, pt3], coll_fact, span);
+  a7, cat = appender_emit_prim(a6, br_tail, #arrayConcat, [pt1, sl], coll_fact, span);
+  a8 = appender_set_region_results(a7, br_tail, [cat]);
+  appender_emit_gamma_one(
+    a8,
+    reg,
+    has_tail,
+    [target, acc, prev_v, len_v],
+    [br_done, br_tail],
+    coll_fact,
+    acc,
+    span,
+  )
+}

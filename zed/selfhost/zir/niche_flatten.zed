@@ -1,0 +1,193 @@
+//! Union flattening for the niche classifier: `MAX_INLINE_NICHE_ATOMS`, `EMPTY_ATOMS`, `FlattenedUnion`,
+//! `flatten_union_spilled`, and `flatten_union_arms`.
+//!
+//! Mirrors: crates/zed-zir/src/niche.rs (the union flattening helpers) in pure `SyntaxMode::DotAssign`. The
+//! classifier itself lives in `zir.niche`.
+
+import zir.facts.{ZirType};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{contains_int, sort_ints};
+
+/// Inline bare-atom table capacity stored inside a niche plan (`32`, Rust `MAX_INLINE_NICHE_ATOMS`).
+max_inline_niche_atoms() -> int {
+  32
+}
+
+/// Builds the zeroed 32-slot inline atom table (Rust `EMPTY_ATOMS`).
+empty_inline_atoms() -> [int] {
+  fill_ints(max_inline_niche_atoms(), 0)
+}
+
+/// Optional non-atom payload arm of a flattened union (Rust `Option<&ZirType>`).
+///
+/// ## Variants
+/// - [#none]: The union has no payload arm.
+/// - [#some]: The single payload arm.
+type OptPayload = #none | #some(ZirType);
+
+/// A union flattened into its distinct bare atoms and at most one payload arm.
+///
+/// ## Variants
+/// - [#inline]: Payload, sorted 32-slot atom table, and the number of valid atoms (`<= 32`).
+/// - [#spilled]: Payload and the number of distinct atoms (`> 32`).
+type FlattenedUnion = #inline(OptPayload, [int], int) | #spilled(OptPayload, int);
+
+/// Builds a [FlattenedUnion] from distinct atom IDs, inline and sorted when there are at most 32.
+///
+/// ## Params
+/// - [has_payload]: Whether a payload arm was found.
+/// - [payload]: The payload arm (ignored when [has_payload] is `false`).
+/// - [atom_list]: Distinct atom IDs in discovery order.
+///
+/// ## Returns
+/// `#inline` with the sorted table when `atom_list.len <= 32`, else `#spilled`.
+local finish_flatten(has_payload: bool, payload: ZirType, atom_list: [int]) -> FlattenedUnion {
+  opt: OptPayload = if has_payload { #some(payload) } else { #none };
+  if atom_list.len <= max_inline_niche_atoms() {
+    sorted = sort_ints(atom_list);
+    inline = loop i {
+      initial .tbl = empty_inline_atoms();
+      while i < sorted.len;
+      tbl' = set_int(tbl, i, sorted[i] else #outOfBounds -> 0);
+    }.tbl;
+    #inline(opt, inline, sorted.len)
+  } else { #spilled(opt, atom_list.len) }
+}
+
+/// Pushes every arm of [nested] onto [stk] in order.
+local push_arms(stk: [ZirType], nested: [ZirType]) -> [ZirType] = loop i {
+  initial .acc = stk;
+  while i < nested.len;
+  acc' = acc.push(nested[i] else #outOfBounds -> #unknown);
+}.acc;
+
+/// Flattens nested union arms with an unbounded stack and a set of atom IDs, for unions too large for the
+/// fixed 32-slot path.
+///
+/// ## Params
+/// - [root_arms]: Top-level union arms.
+///
+/// ## Returns
+/// The [FlattenedUnion], or `#none` for an open atom, an `#unknown` arm, or a second payload arm.
+flatten_union_spilled(root_arms: [ZirType]) -> FlattenedUnion | #none {
+  empty_stk: [ZirType] = [];
+  res = loop {
+    initial stk = root_arms;
+    initial .valid = true;
+    initial .has_payload = false;
+    initial .payload: ZirType = #unit;
+    initial .atom_set: Set(int) = Set();
+    initial .atom_list: [int] = [];
+    while stk.len > 0 && valid;
+    (rest, cur) = stk.pop() else #empty -> (empty_stk, #unknown);
+    match cur {
+      #union(nested) -> {
+        stk' = push_arms(rest, nested);
+      },
+      #atomSym(sym) -> {
+        stk' = rest;
+        if !atom_set.contains(sym.raw) {
+          atom_set' = atom_set.insert(sym.raw);
+          atom_list' = atom_list.push(sym.raw);
+        };
+      },
+      #atomAny -> {
+        stk' = rest;
+        valid' = false;
+      },
+      #unknown -> {
+        stk' = rest;
+        valid' = false;
+      },
+      other -> {
+        stk' = rest;
+        if has_payload {
+          valid' = false;
+        } else {
+          has_payload' = true;
+          payload' = other;
+        };
+      },
+    };
+  };
+  if res.valid { finish_flatten(res.has_payload, res.payload, res.atom_list) } else { #none }
+}
+
+/// Loop status of [flatten_union_arms]: still running, an invalid arm was found, or the fixed table
+/// overflowed.
+///
+/// ## Variants
+/// - [#run]: Keep popping arms.
+/// - [#invalid]: Return `#none`.
+/// - [#spill]: Restart on [flatten_union_spilled].
+local type FlattenStatus = #run | #invalid | #spill;
+
+/// Flattens nested union arms with a stack and an atom table both bounded by 32 entries, falling back to
+/// [flatten_union_spilled] as soon as either bound is exceeded.
+///
+/// The Rust version also takes the union type itself, which it uses only to fill its fixed-size stack array.
+///
+/// ## Params
+/// - [root_arms]: Top-level union arms.
+///
+/// ## Returns
+/// The [FlattenedUnion], or `#none` for an open atom, an `#unknown` arm, or a second payload arm.
+flatten_union_arms(root_arms: [ZirType]) -> FlattenedUnion | #none {
+  cap = max_inline_niche_atoms();
+  if root_arms.len > cap { flatten_union_spilled(root_arms) } else {
+    empty_stk: [ZirType] = [];
+    res = loop {
+      initial stk = root_arms;
+      initial .status: FlattenStatus = #run;
+      initial .has_payload = false;
+      initial .payload: ZirType = #unit;
+      initial .atoms: [int] = [];
+      while stk.len > 0 && status == #run;
+      (rest, cur) = stk.pop() else #empty -> (empty_stk, #unknown);
+      match cur {
+        #union(nested) -> {
+          if rest.len + nested.len > cap {
+            stk' = rest;
+            status' = #spill;
+          } else {
+            stk' = push_arms(rest, nested);
+          };
+        },
+        #atomSym(sym) -> {
+          stk' = rest;
+          if !contains_int(atoms, sym.raw) {
+            if atoms.len >= cap {
+              status' = #spill;
+            } else {
+              atoms' = atoms.push(sym.raw);
+            };
+          };
+        },
+        #atomAny -> {
+          stk' = rest;
+          status' = #invalid;
+        },
+        #unknown -> {
+          stk' = rest;
+          status' = #invalid;
+        },
+        other -> {
+          stk' = rest;
+          if has_payload {
+            status' = #invalid;
+          } else {
+            has_payload' = true;
+            payload' = other;
+          };
+        },
+      };
+    };
+    match res.status {
+      #run -> finish_flatten(res.has_payload, res.payload, res.atoms),
+      #invalid -> #none,
+      #spill -> flatten_union_spilled(root_arms),
+    }
+  }
+}

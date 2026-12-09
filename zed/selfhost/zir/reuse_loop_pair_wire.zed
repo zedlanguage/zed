@@ -1,0 +1,380 @@
+//! Per-node uniqueness edge wiring for the static `AliasClass::Unique` proof of `zir.reuse_loop_pair`, and
+//! the atom pass-through rule for non-retaining reads.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_pair_wire.rs (`wire_uniqueness_edges`, `mark_duplicate_values`,
+//! `wire_node_uniqueness`, `prim_slot_is_non_retaining_read`, `mark_atom_passthrough_reads`). The worklist
+//! primitives and the wiring of region-owning nodes are in `zir.reuse_loop_pair_wire_regions`;
+//! `compute_region_scopes` is in `zir.reuse_loop_pair_wire_scope`. Every pass is `O(V + E)`.
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import zir.prim_meta.{prim_consumes_slot, prim_is_non_retaining_read, prim_produces_unique};
+
+import zir.prim_meta_reuse.{value_may_be_atom};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_node};
+
+import zir.rc_plan.{OwnershipMode};
+
+import zir.rc_reuse.layout.{ReuseLayout};
+
+import zir.reuse_loop_pair_wire_regions.{
+  FwdEdges,
+  add_fwd,
+  mark_all_not_unique,
+  mark_not_unique,
+  wire_direct_call_unique,
+  wire_else_unique,
+  wire_gamma_unique,
+  wire_theta_unique,
+};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Seeds duplicated values and wires the uniqueness edges of every node of [m] (Rust
+/// `wire_uniqueness_edges`).
+///
+/// A value listed twice among one region's results, or among one node's inputs, is not unique. Each node then
+/// adds its own seeds and forward edges through `wire_node_uniqueness`.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan that supplies each node's input ownership modes.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [fwd_edges]: Forward edge list.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags, edges and queue.
+wire_uniqueness_edges(
+  m: ZirModule,
+  rc_plan: ModuleRcPlan,
+  not_unique: [bool],
+  fwd_edges: FwdEdges,
+  queue: [ValueId],
+) -> ([bool], FwdEdges, [ValueId]) {
+  (st0, seen0, nu0, q0) = loop rid {
+    initial stamp = 0;
+    initial seen = fill_ints(m.values.len, 0);
+    initial nu = not_unique;
+    initial q = queue;
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_empty_region();
+    (stamp', seen', nu', q') = mark_duplicate_values(reg.results, stamp, seen, nu, q);
+    (stamp, seen, nu, q)
+  };
+  (_, _, nu_out, ed_out, q_out) = loop nid {
+    initial stamp = st0;
+    initial seen = seen0;
+    initial nu = nu0;
+    initial ed = fwd_edges;
+    initial q = q0;
+    while nid < m.nodes.len;
+    node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    in_modes: [OwnershipMode] = match rc_plan_node(rc_plan, nid) { #some(n) -> n.input_modes, #none -> [] };
+    (stamp1, seen1, nu1, q1) = mark_duplicate_values(ins, stamp, seen, nu, q);
+    (nu', ed', q') = wire_node_uniqueness(m, node.region, node.kind, ins, outs, in_modes, nu1, ed, q1);
+    stamp' = stamp1;
+    seen' = seen1;
+    (stamp, seen, nu, ed, q)
+  };
+  (nu_out, ed_out, q_out)
+}
+
+/// Marks every value that occurs twice in [vals] as not unique (Rust `mark_duplicate_values`).
+///
+/// A fresh stamp per call lets the `seen_stamp` table be reused across calls without clearing it.
+///
+/// ## Params
+/// - [vals]: Values of one result or input list.
+/// - [stamp]: Last stamp used.
+/// - [seen_stamp]: Per-value stamp of the last list the value was seen in.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The new stamp and the updated stamp table, flags and queue.
+mark_duplicate_values(
+  vals: [ValueId],
+  stamp: int,
+  seen_stamp: [int],
+  not_unique: [bool],
+  queue: [ValueId],
+) -> (int, [int], [bool], [ValueId]) {
+  s = stamp + 1;
+  (seen_out, nu_out, q_out) = loop i {
+    initial seen = seen_stamp;
+    initial nu = not_unique;
+    initial q = queue;
+    while i < vals.len;
+    v = vals[i] else #outOfBounds -> -1;
+    if v >= 0 && v < seen.len {
+      if (seen[v] else #outOfBounds -> 0) == s {
+        (nu', q') = mark_not_unique(v, nu, q);
+      } else {
+        seen' = set_int(seen, v, s);
+      };
+    };
+    (seen, nu, q)
+  };
+  (s, seen_out, nu_out, q_out)
+}
+
+/// Seeds not-unique values and adds the forward uniqueness edges of one node (Rust `wire_node_uniqueness`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [region]: Region that contains the node.
+/// - [kind]: Node kind.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+/// - [in_modes]: Ownership mode of each input slot.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [fwd_edges]: Forward edge list.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags, edges and queue.
+wire_node_uniqueness(
+  m: ZirModule,
+  region: RegionId,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+  in_modes: [OwnershipMode],
+  not_unique: [bool],
+  fwd_edges: FwdEdges,
+  queue: [ValueId],
+) -> ([bool], FwdEdges, [ValueId]) {
+  nu = not_unique;
+  ed = fwd_edges;
+  q = queue;
+  match kind {
+    #constVal(_) -> mark_outs(outs, nu, ed, q),
+    #parBool(_, _, _) -> mark_outs(outs, nu, ed, q),
+    #parFork(_, _, _, _) -> mark_outs(outs, nu, ed, q),
+    #dagSchedule(_, _, _) -> mark_outs(outs, nu, ed, q),
+    #apply(#indirect) -> mark_outs(outs, nu, ed, q),
+    #prim(op) -> {
+      (nu1, q1) = wire_prim_unique(m, op, ins, outs, nu, q);
+      (nu1, ed, q1)
+    },
+    #portCall(_, #push) -> mark_outs(outs, nu, ed, q),
+    #portCall(_, #read) -> (nu, ed, q),
+    #portCall(_, #sync) -> (nu, ed, q),
+    #lambda(_, _, _) -> (nu, ed, q),
+    #returnNode -> (nu, ed, q),
+    #loadParam(index) -> {
+      params: [ValueId] = match m.regions[region] { #outOfBounds -> [], reg -> reg.params };
+      ed1 = if index >= 0 && index < params.len && outs.len > 0 {
+        add_fwd(params[index] else #outOfBounds -> -1, outs[0] else #outOfBounds -> -1, ed)
+      } else { ed };
+      (nu, ed1, q)
+    },
+    #apply(#direct(callee)) -> wire_direct_call_unique(m, callee, ins, outs, in_modes, nu, ed, q),
+    #gamma(branches) -> wire_gamma_unique(m, branches, ins, outs, in_modes, nu, ed, q),
+    #theta(body) -> wire_theta_unique(m, body, ins, outs, in_modes, nu, ed, q),
+    #elseHandle(body, arms, default_arm) -> wire_else_unique(
+      m,
+      body,
+      arms,
+      default_arm,
+      ins,
+      outs,
+      in_modes,
+      nu,
+      ed,
+      q,
+    ),
+  }
+}
+
+/// Marks every output as not unique and passes the edge list through (the `mark_all_not_unique` arms of Rust
+/// `wire_node_uniqueness`).
+///
+/// ## Params
+/// - [outs]: Node outputs.
+/// - [nu]: Per-value not-unique flags.
+/// - [ed]: Forward edge list.
+/// - [q]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags, the unchanged edges and the updated queue.
+local mark_outs(outs: [ValueId], nu: [bool], ed: FwdEdges, q: [ValueId]) -> ([bool], FwdEdges, [ValueId]) {
+  (nu1, q1) = mark_all_not_unique(outs, nu, q);
+  (nu1, ed, q1)
+}
+
+/// Seeds the not-unique values of one primitive node (the `NodeKind::Prim` arm of Rust
+/// `wire_node_uniqueness`).
+///
+/// Outputs of a primitive that may return a shared value are not unique, and so is every input the primitive
+/// neither consumes nor only reads.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [op]: Primitive.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue.
+local wire_prim_unique(
+  m: ZirModule,
+  op: PrimOp,
+  ins: [ValueId],
+  outs: [ValueId],
+  not_unique: [bool],
+  queue: [ValueId],
+) -> ([bool], [ValueId]) {
+  (nu0, q0) = if prim_produces_unique(op) then (not_unique, queue) else mark_all_not_unique(
+    outs,
+    not_unique,
+    queue,
+  );
+  loop slot {
+    initial nu = nu0;
+    initial q = q0;
+    while slot < ins.len;
+    if !prim_consumes_slot(op, slot) && !prim_slot_is_non_retaining_read(m, ins, op, slot) {
+      (nu', q') = mark_not_unique(ins[slot] else #outOfBounds -> -1, nu, q);
+    };
+    (nu, q)
+  }
+}
+
+/// Returns whether input [slot] of [op] is only read and not retained (Rust
+/// `prim_slot_is_non_retaining_read`).
+///
+/// `#add` is a non-retaining read only when every input is a non-atom number (`int`, `rat`, `f64` or `f32`);
+/// any other primitive defers to `prim_is_non_retaining_read`.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [ins]: Node inputs.
+/// - [op]: Primitive.
+/// - [slot]: Input slot.
+///
+/// ## Returns
+/// `true` when the slot is a non-retaining read.
+prim_slot_is_non_retaining_read(m: ZirModule, ins: [ValueId], op: PrimOp, slot: int) -> bool = match op {
+  #add -> ins.len > 0
+    && loop i {
+      initial .ok = true;
+      while ok && i < ins.len;
+      ok' = is_numeric_non_atom(m, ins[i] else #outOfBounds -> -1);
+    }.ok,
+  _ -> prim_is_non_retaining_read(op, slot),
+};
+
+/// Returns whether [v] cannot be an atom and has a numeric edge-fact type (the `all` closure of Rust
+/// `prim_slot_is_non_retaining_read`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [v]: Value to test.
+///
+/// ## Returns
+/// `true` when [v] is a non-atom `int`, `rat`, `f64` or `f32`.
+local is_numeric_non_atom(m: ZirModule, v: ValueId) -> bool = !value_may_be_atom(m, v)
+  && match zir_edge_fact(m, v) {
+    #some(f) -> match f.ty { #int -> true, #rat -> true, #f64 -> true, #f32 -> true, _ -> false },
+    #none -> false,
+  };
+
+/// Marks every atom-admitting or `#atomPayload`-layout input of a non-retaining read as not unique, except
+/// for the atom-inspection primitives (Rust `mark_atom_passthrough_reads`).
+///
+/// The runtime shims of the other non-retaining reads return a failure atom input itself, retained.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [layouts]: Inferred value layouts; a missing key means no layout.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue.
+mark_atom_passthrough_reads(
+  m: ZirModule,
+  layouts: Map(int, ReuseLayout),
+  not_unique: [bool],
+  queue: [ValueId],
+) -> ([bool], [ValueId]) = loop nid {
+  initial nu = not_unique;
+  initial q = queue;
+  while nid < m.nodes.len;
+  node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+  op_or_none = match node.kind {
+    #prim(#atomTag) -> #none,
+    #prim(#atomIs(_)) -> #none,
+    #prim(#isAnyAtom) -> #none,
+    #prim(#atomPayload) -> #none,
+    #prim(op) -> #some(op),
+    _ -> #none,
+  };
+  (nu', q') = match op_or_none {
+    #none -> (nu, q),
+    #some(op) -> {
+      ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+      mark_passthrough_inputs(m, layouts, op, ins, nu, q)
+    },
+  };
+  (nu, q)
+};
+
+/// Marks the atom-carrying non-retaining-read inputs of one primitive node (the inner loop of Rust
+/// `mark_atom_passthrough_reads`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [layouts]: Inferred value layouts.
+/// - [op]: Primitive.
+/// - [ins]: Node inputs.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue.
+local mark_passthrough_inputs(
+  m: ZirModule,
+  layouts: Map(int, ReuseLayout),
+  op: PrimOp,
+  ins: [ValueId],
+  not_unique: [bool],
+  queue: [ValueId],
+) -> ([bool], [ValueId]) = loop slot {
+  initial nu = not_unique;
+  initial q = queue;
+  while slot < ins.len;
+  inp = ins[slot] else #outOfBounds -> -1;
+  if prim_slot_is_non_retaining_read(m, ins, op, slot)
+    && (is_atom_payload(layouts, inp) || value_may_be_atom(m, inp)) {
+    (nu', q') = mark_not_unique(inp, nu, q);
+  };
+  (nu, q)
+};
+
+/// Returns whether the inferred layout of [v] is `#atomPayload`.
+///
+/// ## Params
+/// - [layouts]: Inferred value layouts.
+/// - [v]: Value to test.
+///
+/// ## Returns
+/// `true` for an `#atomPayload` layout; `false` for any other layout or none.
+local is_atom_payload(layouts: Map(int, ReuseLayout), v: ValueId) -> bool = match layouts.get(v) {
+  #notFound -> false,
+  #atomPayload -> true,
+  _ -> false,
+};

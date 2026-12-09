@@ -1,0 +1,194 @@
+//! $O(V + E)$ α-invariant BLAKE3-256 content addressing for [StreamPlan](stream_ir.zed) and
+//! [ArrangementKey](stream_ir.zed) (`zed/selfhost/zir/stream_ir_hash.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/stream_ir_hash.rs` (`R5-02a/stream-fuse`) bit-for-bit under `#zir` domain
+//! separation. Acyclic plans compute all per-stage α-digests in a single topological pass, while cyclic
+//! feedback plans transparently delegate to SCC-canonical Hopcroft 1-WL hashing via
+//! [compute_cyclic_stage_alpha_digests](stream_ir_hash_scc.zed).
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_hash.rs
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import zir.stream_ir.{
+  ArrangementKey,
+  OrderTag,
+  StreamPlan,
+  StreamStage,
+  StreamStageKind,
+  WaveScopeDepth,
+  stage_inputs,
+};
+
+import zir.stream_ir_hash_ops.{
+  ops_hash_acyclic_stage,
+  ops_write_kind_payload,
+  ops_write_stage_header,
+  write_effect,
+  write_key_extractor,
+  write_order_tag,
+};
+
+import zir.stream_ir_hash_scc.{compute_cyclic_stage_alpha_digests};
+
+import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect};
+
+import zir.arr.{get_int};
+
+/// Domain-separated BLAKE3 tag for whole-[StreamPlan](stream_ir.zed) structural content digests.
+///
+/// ## Returns
+/// `"zed.zir.stream_ir.plan.v1"`.
+stream_ir_hash_tag() -> Utf8String = "zed.zir.stream_ir.plan.v1";
+
+/// Domain-separated BLAKE3 tag for α-invariant [ArrangementKey](stream_ir.zed) digests.
+///
+/// ## Returns
+/// `"zed.zir.stream_ir.arrangement_key.v1"`.
+arrangement_key_hash_tag() -> Utf8String = "zed.zir.stream_ir.arrangement_key.v1";
+
+/// Typed fallback [StreamStage](stream_ir.zed) for unreachable `#outOfBounds` branches.
+///
+/// ## Returns
+/// Synthetic `#source` [StreamStage](stream_ir.zed).
+local empty_stage() -> StreamStage = StreamStage(
+  id: 0,
+  region_id: 0,
+  scope: 0,
+  order: #lex,
+  effect: #pure,
+  kind: #source(0, false),
+);
+
+/// Computes an α-invariant [ArrangementKey](stream_ir.zed) committing enclosing [region_id], [scope],
+/// [order], [effect], [key_extractor], and upstream [input_alpha_digest].
+///
+/// ## Params
+/// - [region_id]: Enclosing ZIR region identifier.
+/// - [scope]: Hierarchical [WaveScopeDepth](stream_ir.zed).
+/// - [order]: Canonical delivery [OrderTag](stream_ir.zed).
+/// - [effect]: Purity and failure-atom [StreamEffect](stream_ir_ops.zed).
+/// - [key_extractor]: Arrangement [KeyExtractorOp](stream_ir_ops.zed).
+/// - [input_alpha_digest]: Upstream stage's α-invariant `Digest`.
+///
+/// ## Returns
+/// 256-bit α-invariant [ArrangementKey](stream_ir.zed) matching Rust `compute_arrangement_key` bit-for-bit.
+compute_arrangement_key(
+  region_id: int,
+  scope: WaveScopeDepth,
+  order: OrderTag,
+  effect: StreamEffect,
+  key_extractor: KeyExtractorOp,
+  input_alpha_digest: Digest,
+) -> ArrangementKey {
+  h0 = hasher_new(#zir).write_str(arrangement_key_hash_tag()).write_u32(region_id).write_u32(scope);
+  h1 = write_key_extractor(write_effect(write_order_tag(h0, order), effect), key_extractor);
+  h1.write_bytes(input_alpha_digest.as_bytes).finish
+}
+
+/// Computes per-stage α-invariant BLAKE3 digests of [plan].
+///
+/// Upstream inputs are committed strictly by their α-digests (never by raw stage IDs), so two α-equivalent
+/// subgraphs hash identically. Acyclic plans run in $O(V + E)$; cyclic feedback plans delegate automatically
+/// to [compute_cyclic_stage_alpha_digests](stream_ir_hash_scc.zed).
+///
+/// ## Params
+/// - [plan]: Target [StreamPlan](stream_ir.zed).
+///
+/// ## Returns
+/// Dense array of 256-bit α-invariant `Digest`s indexed by stage ID.
+compute_stage_alpha_digests(plan: StreamPlan) -> [Digest] {
+  n = plan.stages.len;
+  // Fast topological pass for acyclic plans; bail out to SCC-canonical hasher on first back-edge.
+  (has_back_edge, digests) = loop idx {
+    initial back = false;
+    initial acc: [Digest] = [];
+    while idx < n && !back;
+    st = plan.stages[idx] else #outOfBounds -> empty_stage();
+    (in0, in1) = stage_inputs(st.kind);
+    if in0 >= 0 && in0 >= idx || in1 >= 0 && in1 >= idx {
+      back' = true;
+    } else {
+      acc' = acc.push(ops_hash_acyclic_stage(st, acc));
+    };
+    (back, acc)
+  };
+  if has_back_edge { compute_cyclic_stage_alpha_digests(plan) } else { digests }
+}
+
+/// Computes the α-invariant BLAKE3-256 `Digest` of an acyclic [stage] from finalized [prev_digests].
+///
+/// ## Params
+/// - [stage]: Target [StreamStage](stream_ir.zed).
+/// - [prev_digests]: Previously computed upstream α-digests.
+///
+/// ## Returns
+/// 256-bit α-invariant `Digest`.
+hash_acyclic_stage(stage: StreamStage, prev_digests: [Digest]) -> Digest = ops_hash_acyclic_stage(
+  stage,
+  prev_digests,
+);
+
+/// Writes canonical framed header fields (`region_id`, `scope`, `order`, `effect`) of [stage] into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [stage]: Target [StreamStage](stream_ir.zed).
+///
+/// ## Returns
+/// Updated `Hasher`.
+write_stage_header(h: Hasher, stage: StreamStage) -> Hasher = ops_write_stage_header(h, stage);
+
+/// Writes canonical framed stage-kind payload (tags `0..=16`, excluding input IDs) of [kind] into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [kind]: Concrete [StreamStageKind](stream_ir.zed).
+///
+/// ## Returns
+/// Updated `Hasher`.
+write_kind_payload(h: Hasher, kind: StreamStageKind) -> Hasher = ops_write_kind_payload(h, kind);
+
+/// Writes stage-kind payload followed by raw upstream input stage IDs for structural plan hashing.
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [kind]: Concrete [StreamStageKind](stream_ir.zed).
+///
+/// ## Returns
+/// Updated `Hasher`.
+local write_stage_kind_structural(h: Hasher, kind: StreamStageKind) -> Hasher {
+  h0 = ops_write_kind_payload(h, kind);
+  (in0, in1) = stage_inputs(kind);
+  h1 = if in0 >= 0 { h0.write_u32(in0) } else { h0 };
+  if in1 >= 0 { h1.write_u32(in1) } else { h1 }
+}
+
+/// Computes the canonical structural BLAKE3-256 `Digest` of [plan] in $O(V + E)$ time.
+///
+/// ## Params
+/// - [plan]: Target [StreamPlan](stream_ir.zed).
+///
+/// ## Returns
+/// 256-bit structural `Digest` matching Rust `compute_stream_plan_digest` bit-for-bit.
+compute_stream_plan_digest(plan: StreamPlan) -> Digest {
+  h0 = hasher_new(#zir).write_str(stream_ir_hash_tag()).write_u64(plan.stages.len);
+  // Hash every stage's dense ID, header metadata, operator payload, and input IDs.
+  h1 = loop i {
+    initial h = h0;
+    while i < plan.stages.len;
+    st = plan.stages[i] else #outOfBounds -> empty_stage();
+    h' = write_stage_kind_structural(ops_write_stage_header(h.write_u32(st.id), st), st.kind);
+    h
+  };
+  // Hash observable plan output stage IDs.
+  h2 = loop i {
+    initial h = h1.write_u64(plan.outputs.len);
+    while i < plan.outputs.len;
+    h' = h.write_u32(get_int(plan.outputs, i, 0));
+    h
+  };
+  h2.finish
+}

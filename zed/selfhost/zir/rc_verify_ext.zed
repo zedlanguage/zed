@@ -1,0 +1,297 @@
+//! Independent verification setup for the `Restitute` / `moved_outer` (§2.4.1) and `DismantleTake` /
+//! `DropResidual` / `ShellRefill` (§2.4.2) RC invariants.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_ext.rs
+//!
+//! [build_verify_ext] checks every planner claim that a value moves into a child region, that an `ElseHandle`
+//! input is forwarded owned, or that an outer shell is dismantled, and records the verified facts in a
+//! [VerifyExt](rc_verify/base.zed). The `VerifyExt` type, its accessors and the shared query helpers live in
+//! `zir.rc_verify.base` and `zir.rc_verify.query` to break the Rust import cycle.
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.rc_borrow.{BorrowPlan, value_needs_rc};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError};
+
+import zir.rc_outcomes_map.{compute_callee_restitute_map_with_calls};
+
+import zir.rc_outcomes_types.{ModuleOutcomes};
+
+import zir.rc_verify.base.{VerifyExt, int_list_contains, rest_err};
+
+import zir.rc_verify.query.{outer_live_contains};
+
+import zir.rc_verify_ext.owned_fwd.{record_else_owned_fwd};
+
+import zir.rc_verify_dismantle.shells.{record_else_outer_shell};
+
+import zir.rc_verify_restitute.{verify_gamma_restitutions_ext};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Result of a step that updates the verifier tables.
+type ExtResult = #ok(VerifyExt) | #err(RcPlanError);
+
+/// Appends [v] to the list stored under [k] (Rust `entry(k).or_default().push(v)`).
+///
+/// ## Params
+/// - [mp]: Map of lists.
+/// - [k]: Key.
+/// - [v]: Value to append.
+///
+/// ## Returns
+/// The updated map.
+local push_under(mp: Map(int, [ValueId]), k: int, v: ValueId) -> Map(int, [ValueId]) {
+  empty_v: [ValueId] = [];
+  cur = match mp.get(k) { #notFound -> empty_v, xs -> xs };
+  mp.set(k, cur.push(v))
+}
+
+/// Marks [v] dead on entry to every handler of [arms] and to [default_arm].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [arms]: Arm span.
+/// - [default_arm]: Default handler, if any.
+/// - [v]: Value.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables.
+local mark_handlers_dead(
+  m: ZirModule,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  v: ValueId,
+  ext: VerifyExt,
+) -> VerifyExt {
+  empty_a: [ElseArm] = [];
+  arm_slice = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a };
+  d = loop i {
+    initial acc = ext.dead_on_entry;
+    while i < arm_slice.len;
+    acc' = match arm_slice[i] { #outOfBounds -> acc, a -> acc.set((a.handler, v), true) };
+    acc
+  };
+  ext with { dead_on_entry = match default_arm { #none -> d, #some(def_rid) -> d.set((def_rid, v), true) } }
+}
+
+/// Checks and records one `moved_outer` value of node [nid] (the loop body of Rust
+/// `verify_moved_outer_table`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [liveness]: Planner liveness.
+/// - [nid]: Owning node.
+/// - [seen]: Values already listed for [nid].
+/// - [ov]: The moved value.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables.
+///
+/// ## Fails
+/// - `#invalidRestitution`: The value is duplicated, invalid, a direct input, not live in a child, or the
+///   node is not a `Gamma` or `ElseHandle`.
+/// - `#missingNodePlan`: [nid] does not exist.
+local verify_one_moved_outer(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  nid: NodeId,
+  seen: [ValueId],
+  ov: ValueId,
+  ext: VerifyExt,
+) -> ExtResult = match m.nodes[nid] {
+  #outOfBounds -> #err(#missingNodePlan(nid)),
+  nd -> {
+    empty_v: [ValueId] = [];
+    inputs = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    r = nd.region;
+    if int_list_contains(seen, ov) || ov < 0 || ov >= m.values.len || !value_needs_rc(m, ov) {
+      #err(rest_err(r, #some(nid), ov, "invalid or duplicate value in moved_outer"))
+    } else if int_list_contains(inputs, ov) {
+      #err(rest_err(r, #some(nid), ov, "moved_outer value cannot also be a direct node input"))
+    } else {
+      match nd.kind {
+        #gamma(branches) -> {
+          brs = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_v };
+          live_any = loop i {
+            initial hit = false;
+            while !hit && i < brs.len;
+            hit' = outer_live_contains(liveness, get_int(brs, i, -1), ov);
+            hit
+          };
+          if !live_any {
+            #err(rest_err(r, #some(nid), ov, "Gamma moved_outer value is not live in any branch"))
+          } else {
+            // Every branch receives the value as a moved outer capture.
+            rmo = loop i {
+              initial acc = ext.region_moved_outer;
+              while i < brs.len;
+              acc' = push_under(acc, get_int(brs, i, -1), ov);
+              acc
+            };
+            #ok(ext with { region_moved_outer = rmo })
+          }
+        },
+        #elseHandle(body, arms, default_arm) -> if !outer_live_contains(liveness, body, ov) {
+          #err(rest_err(r, #some(nid), ov, "ElseHandle moved_outer value is not live in body"))
+        } else {
+          // The body consumes the value, so every handler starts with it already dead.
+          ext1 = ext with { region_moved_outer = push_under(ext.region_moved_outer, body, ov) };
+          #ok(mark_handlers_dead(m, arms, default_arm, ov, ext1))
+        },
+        _ -> #err(rest_err(r, #some(nid), ov, "moved_outer is only valid on Gamma or ElseHandle nodes")),
+      }
+    }
+  },
+};
+
+/// Checks every `moved_outer` entry of [plan] and fills `region_moved_outer` (Rust
+/// `verify_moved_outer_table`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables, or the first failure.
+local verify_moved_outer_table(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  ext: VerifyExt,
+) -> ExtResult {
+  // Entries are sorted by node, matching the Rust `BTreeMap` order.
+  loop ki {
+    initial res: ExtResult = #ok(ext);
+    while ki < plan.moved_outer.len && match res { #ok(_) -> true, #err(_) -> false };
+    res' = match plan.moved_outer[ki] {
+      #outOfBounds -> res,
+      e -> {
+        (nid, moved) = (e.node, e.values);
+        // The node is looked up before its values, so an empty list still reports a missing node.
+        match m.nodes[nid] {
+          #outOfBounds -> #err(#missingNodePlan(nid)),
+          _ -> loop j {
+            initial acc = res;
+            while j < moved.len && match acc { #ok(_) -> true, #err(_) -> false };
+            acc' = match acc {
+              #ok(x) -> verify_one_moved_outer(m, liveness, nid, moved.slice(0, j), get_int(moved, j, -1), x),
+              e2 -> e2,
+            };
+            acc
+          },
+        }
+      },
+    };
+    res
+  }
+}
+
+/// Records owned forwards and outer-shell dismantles for every `ElseHandle` (Rust `verify_else_nodes_ext`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [outcomes]: Independent outcome summary.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables, or the first failure.
+local verify_else_nodes_ext(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  ext: VerifyExt,
+) -> ExtResult = loop nid {
+  initial res: ExtResult = #ok(ext);
+  while nid < m.nodes.len && match res { #ok(_) -> true, #err(_) -> false };
+  res' = match m.nodes[nid] {
+    #outOfBounds -> res,
+    nd -> match (nd.kind, res) {
+      (#elseHandle(body, arms, default_arm), #ok(x)) -> match record_else_owned_fwd(
+        m,
+        plan,
+        liveness,
+        outcomes,
+        nid,
+        body,
+        arms,
+        default_arm,
+        x,
+      ) {
+        #ok(x1) -> record_else_outer_shell(m, plan, nid, body, arms, default_arm, x1),
+        e -> e,
+      },
+      _ -> res,
+    },
+  };
+  res
+};
+
+/// Builds and independently verifies the `moved_outer` table, `Restitute` eligibility, and `ElseHandle`
+/// outer-shell dismantles (Rust `build_verify_ext`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [borrows]: Inferred borrow plan.
+/// - [outcomes]: Independent outcome summary.
+///
+/// ## Returns
+/// The verified tables.
+///
+/// ## Fails
+/// - `#missingRegionPlan`: A refill site names a region that does not exist.
+/// - Any error of the `moved_outer`, `ElseHandle` or `Gamma` restitution checks.
+build_verify_ext(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  borrows: BorrowPlan,
+  outcomes: ModuleOutcomes,
+) -> ExtResult {
+  callee_restitute = compute_callee_restitute_map_with_calls(m, borrows, outcomes, plan.restituted_calls);
+  ext = VerifyExt(
+    region_moved_outer: Map(),
+    dead_on_entry: Map(),
+    gamma_consumed: Map(),
+    else_shells: Map(),
+    region_else_shells: Map(),
+    else_owned_fwd: Map(),
+    callee_restitute:,
+  );
+  // Refill sites are sorted by region; the first region that does not exist is reported.
+  missing = loop i {
+    initial bad: #none | #some(RegionId) = #none;
+    while match bad { #none -> true, #some(_) -> false } && i < plan.refill_sites.len;
+    bad' = match plan.refill_sites[i] {
+      #outOfBounds -> bad,
+      e -> match m.regions[e.region] { #outOfBounds -> #some(e.region), _ -> bad },
+    };
+    bad
+  };
+  match missing {
+    #some(rid) -> #err(#missingRegionPlan(rid)),
+    #none -> match verify_moved_outer_table(m, plan, liveness, ext) {
+      #ok(e1) -> match verify_else_nodes_ext(m, plan, liveness, outcomes, e1) {
+        #ok(e2) -> verify_gamma_restitutions_ext(m, plan, liveness, outcomes, e2),
+        e -> e,
+      },
+      e -> e,
+    },
+  }
+}

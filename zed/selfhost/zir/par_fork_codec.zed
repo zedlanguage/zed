@@ -1,0 +1,280 @@
+//! Lossless binary and S-expression text codecs for `#parFork`, `#dagSchedule`, [ParForkPlan], and
+//! [DagSchedulePlan] (`R7-02b/par-fork-plan`).
+//!
+//! Mirrors `crates/zed-zir/src/par_fork_codec.rs` 1-to-1 in pure `SyntaxMode::DotAssign`. Binary
+//! implementations live in `zir.par_fork_codec_bin` and `zir.par_fork_codec_dag` and are re-exported
+//! alongside all S-expression formatters and parsers here.
+//!
+//! Mirrors: crates/zed-zir/src/par_fork_codec.rs
+
+import zir.codec_bin_dec_reader.{BinReader};
+
+import zir.codec_bin_wire.{checked_u32};
+
+import zir.codec_text_lex.{
+  TextLexer,
+  text_lexer_err,
+  text_lexer_next_atom,
+  text_lexer_parse_prefixed_id,
+  text_lexer_parse_u32,
+  text_lexer_peek_rparen,
+};
+
+import zir.error.{CodecError};
+
+import zir.ir.{ZirModule, zir_region_pool_slice};
+
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind, id_span_new};
+
+import zir.par_fork.{
+  DagSchedulePlan,
+  ParForkPlan,
+  fork_mode_as_str,
+  fork_mode_from_text,
+  join_mode_as_str,
+  join_mode_from_text,
+};
+
+import zir.par_fork_codec_bin.{
+  decode_par_fork_plan_impl,
+  encode_par_fork_plan_impl,
+  read_dag_schedule_bin_impl,
+  read_par_fork_bin_impl,
+  write_dag_schedule_bin_impl,
+  write_par_fork_bin_impl,
+};
+
+import zir.par_fork_codec_dag.{
+  decode_dag_schedule_plan_impl,
+  encode_dag_schedule_plan_impl,
+  read_par_fork_section_bin_impl,
+  write_par_fork_section_bin_impl,
+};
+
+import num.error.{int_dec_str};
+
+/// Binary-encodes `#parFork` under tag `12`.
+write_par_fork_bin(
+  out: [int],
+  m: ZirModule,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  branches: IdSpan,
+) -> [int] | #err(CodecError) {
+  write_par_fork_bin_impl(out, m, join_mode, fork_mode, spec_arm_mask, branches)
+}
+
+/// Binary-decodes `#parFork` payload after tag `12`.
+read_par_fork_bin(r: BinReader, m: ZirModule) -> (BinReader, ZirModule, NodeKind) | #err(CodecError) {
+  read_par_fork_bin_impl(r, m)
+}
+
+/// Binary-encodes `#dagSchedule` under tag `13`.
+write_dag_schedule_bin(
+  out: [int],
+  m: ZirModule,
+  fork_mode: ForkMode,
+  chunks: IdSpan,
+  schedule_idx: int,
+) -> [int] | #err(CodecError) {
+  write_dag_schedule_bin_impl(out, m, fork_mode, chunks, schedule_idx)
+}
+
+/// Binary-decodes `#dagSchedule` payload after tag `13`.
+read_dag_schedule_bin(r: BinReader, m: ZirModule) -> (BinReader, ZirModule, NodeKind) | #err(CodecError) {
+  read_dag_schedule_bin_impl(r, m)
+}
+
+/// Encodes one [ParForkPlan] into a self-contained binary byte vector.
+encode_par_fork_plan(plan: ParForkPlan) -> [int] {
+  encode_par_fork_plan_impl(plan)
+}
+
+/// Decodes one [ParForkPlan] with strict anti-OOM bounds checks.
+decode_par_fork_plan(raw: [int]) -> ParForkPlan | #err(CodecError) {
+  decode_par_fork_plan_impl(raw)
+}
+
+/// Encodes one [DagSchedulePlan] into a self-contained binary byte vector.
+encode_dag_schedule_plan(plan: DagSchedulePlan) -> [int] {
+  encode_dag_schedule_plan_impl(plan)
+}
+
+/// Decodes one [DagSchedulePlan] with strict anti-OOM bounds checks.
+decode_dag_schedule_plan(raw: [int]) -> DagSchedulePlan | #err(CodecError) {
+  decode_dag_schedule_plan_impl(raw)
+}
+
+/// Appends the binary `par_fork_plans` and `dag_schedules` section to [out].
+write_par_fork_section_bin(out: [int], m: ZirModule) -> [int] {
+  write_par_fork_section_bin_impl(out, m)
+}
+
+/// Decodes the binary `par_fork_plans` and `dag_schedules` section into [m].
+read_par_fork_section_bin(r: BinReader, m: ZirModule) -> (BinReader, ZirModule) | #err(CodecError) {
+  read_par_fork_section_bin_impl(r, m)
+}
+
+/// Formats `#parFork` as `"(par-fork <join> <mode> <mask> r0 r1 ...)"`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [join_mode]: Join semantics.
+/// - [fork_mode]: Fork admission mode.
+/// - [spec_arm_mask]: 32-bit speculative arm bitmask.
+/// - [branches]: Branch region pool span.
+///
+/// ## Returns
+/// Formatted S-expression string, or `#err(CodecError)` on OOB pool slice.
+write_par_fork_text(
+  m: ZirModule,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  branches: IdSpan,
+) -> Utf8String | #err(CodecError) {
+  match zir_region_pool_slice(m, branches) {
+    #none -> #err(
+      #validation(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+    ),
+    #some(slice) -> {
+      hdr = "(par-fork "
+        ++ join_mode_as_str(join_mode)
+        ++ " "
+        ++ fork_mode_as_str(fork_mode)
+        ++ " "
+        ++ int_dec_str(spec_arm_mask);
+      body = loop i {
+        initial .s = hdr;
+        while i < slice.len;
+        s' = s ++ " r" ++ int_dec_str(slice[i] else #outOfBounds -> 0);
+      }.s;
+      body ++ ")"
+    },
+  }
+}
+
+/// Parses zero or more `r<u32>` region handles until `')'` into `m.region_pool`.
+parse_region_list_into_pool(lex: TextLexer, m: ZirModule) -> (TextLexer, ZirModule, IdSpan)
+  | #err(CodecError) {
+  match checked_u32(m.region_pool.len, "region_pool") {
+    #err(e) -> #err(e),
+    start -> {
+      res = loop {
+        initial .cur = lex;
+        initial .pool = m.region_pool;
+        initial .cnt = 0;
+        initial .done = false;
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while !done && ok;
+        (l1, is_rp) = text_lexer_peek_rparen(cur);
+        if is_rp {
+          cur' = l1;
+          done' = true;
+        } else {
+          match text_lexer_parse_prefixed_id(l1, "r") {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (l2, rid) -> {
+              cur' = l2;
+              pool' = pool.push(rid);
+              cnt' = cnt + 1;
+            },
+          };
+        };
+      };
+      if !res.ok { #err(res.err_val) } else {
+        match checked_u32(res.cnt, "region_pool") {
+          #err(e) -> #err(e),
+          len -> (res.cur, m with { region_pool = res.pool }, id_span_new(start, len)),
+        }
+      }
+    },
+  }
+}
+
+/// Parses `(par-fork <join> <mode> <mask> r0 r1 ...)` body after `par-fork`.
+///
+/// ## Params
+/// - [lex]: Text lexer positioned right after `par-fork`.
+/// - [m]: Target [ZirModule].
+///
+/// ## Returns
+/// Tuple `(advanced_lex, updated_module, NodeKind)`, or `#err(CodecError)`.
+parse_par_fork_text(lex: TextLexer, m: ZirModule) -> (TextLexer, ZirModule, NodeKind) | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, jm_tok) -> match join_mode_from_text(jm_tok) {
+      #none -> #err(text_lexer_err(l1, "unknown par-fork join mode `" ++ jm_tok ++ "`")),
+      join_mode -> match text_lexer_next_atom(l1) {
+        #err(e) -> #err(e),
+        (l2, fm_tok) -> match fork_mode_from_text(fm_tok) {
+          #none -> #err(text_lexer_err(l2, "unknown par-fork mode `" ++ fm_tok ++ "`")),
+          fork_mode -> match text_lexer_parse_u32(l2) {
+            #err(e) -> #err(e),
+            (l3, spec_arm_mask) -> match parse_region_list_into_pool(l3, m) {
+              #err(e) -> #err(e),
+              (l4, m1, branches) -> (l4, m1, #parFork(join_mode, fork_mode, spec_arm_mask, branches)),
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Formats `#dagSchedule` as `"(dag-schedule <mode> <idx> r0 r1 ...)"`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [fork_mode]: Fork admission mode.
+/// - [chunks]: Chunk region pool span.
+/// - [schedule_idx]: Attached schedule index.
+///
+/// ## Returns
+/// Formatted S-expression string, or `#err(CodecError)` on OOB pool slice.
+write_dag_schedule_text(m: ZirModule, fork_mode: ForkMode, chunks: IdSpan, schedule_idx: int) -> Utf8String
+  | #err(CodecError) {
+  match zir_region_pool_slice(m, chunks) {
+    #none -> #err(
+      #validation(#poolRangeOutOfBounds("region_pool", chunks.start, chunks.len, m.region_pool.len)),
+    ),
+    #some(slice) -> {
+      hdr = "(dag-schedule " ++ fork_mode_as_str(fork_mode) ++ " " ++ int_dec_str(schedule_idx);
+      body = loop i {
+        initial .s = hdr;
+        while i < slice.len;
+        s' = s ++ " r" ++ int_dec_str(slice[i] else #outOfBounds -> 0);
+      }.s;
+      body ++ ")"
+    },
+  }
+}
+
+/// Parses `(dag-schedule <mode> <idx> r0 r1 ...)` body after `dag-schedule`.
+///
+/// ## Params
+/// - [lex]: Text lexer positioned right after `dag-schedule`.
+/// - [m]: Target [ZirModule].
+///
+/// ## Returns
+/// Tuple `(advanced_lex, updated_module, NodeKind)`, or `#err(CodecError)`.
+parse_dag_schedule_text(lex: TextLexer, m: ZirModule) -> (TextLexer, ZirModule, NodeKind) | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, fm_tok) -> match fork_mode_from_text(fm_tok) {
+      #none -> #err(text_lexer_err(l1, "unknown dag-schedule mode `" ++ fm_tok ++ "`")),
+      fork_mode -> match text_lexer_parse_u32(l1) {
+        #err(e) -> #err(e),
+        (l2, schedule_idx) -> match parse_region_list_into_pool(l2, m) {
+          #err(e) -> #err(e),
+          (l3, m1, chunks) -> (l3, m1, #dagSchedule(fork_mode, chunks, schedule_idx)),
+        },
+      },
+    },
+  }
+}

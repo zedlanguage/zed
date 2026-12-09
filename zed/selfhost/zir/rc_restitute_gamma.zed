@@ -1,0 +1,364 @@
+//! Shape-2 `Gamma` tag-guard restitution.
+//!
+//! Mirrors: crates/zed-zir/src/rc_restitute_gamma.rs
+//!
+//! A `Gamma` whose selector tests the failure tag of an earlier call or primitive (the guard's source node)
+//! can take back an owned operand of that source on the matched branch: the source returns the operand
+//! untouched under exactly that tag. Two shapes qualify:
+//! - the operand is captured by the matched branch only (outer restitution), or
+//! - the operand is forwarded to the `Gamma` in exactly one input slot, used by the matched branch's
+//!   parameter, unused by the other branch's parameter, and captured by neither branch.
+
+import zir.ir.{zir_node_inputs};
+
+import zir.rc_liveness.{liveness_region, liveness_region_subtree_uses};
+
+import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
+
+import zir.rc_outcomes_types.{GammaTagGuard, UnhandledDropPair};
+
+import zir.rc_plan.{OwnershipMode};
+
+import zir.rc_restitute_plan.core.{
+  RestituteAcc,
+  RestituteEntry,
+  borrow_set_node_input,
+  borrow_set_region_param,
+  ids_contain,
+  modes_slot_owned,
+  node_children_mention,
+  node_set_insert,
+  register_restituted_call,
+  restitution_plan_insert_dead,
+  restitution_plan_push_restituted,
+};
+
+import zir.rc_restitute_plan.ctx.{RegionRestituteCtx, ctx_owns};
+
+import zir.rc_restitute_plan.last_use.{is_live_after_in};
+
+import ds.bitset.{bitset_contains};
+
+import intern.interner.{sym_id, sym_id_eq};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.rc_borrow.{borrow_plan_node_inputs};
+
+/// Plans tag-guard restitutions for every eligible operand slot of the guard's source node (Rust
+/// `try_gamma_tag_restitution`).
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [acc]: Plan and borrow plan.
+/// - [gamma_nid]: Guarded `Gamma` node.
+/// - [gamma_pos]: Schedule position of [gamma_nid].
+/// - [src_pos]: Schedule position of the source node (less than [gamma_pos]).
+/// - [guard]: Detected tag guard.
+/// - [brs]: Branch regions of [gamma_nid].
+/// - [gamma_inputs]: Inputs of [gamma_nid] (selector first).
+///
+/// ## Returns
+/// The updated accumulator and the set of restituted values (keys of the map).
+try_gamma_tag_restitution(
+  c: RegionRestituteCtx,
+  acc: RestituteAcc,
+  gamma_nid: NodeId,
+  gamma_pos: int,
+  src_pos: int,
+  guard: GammaTagGuard,
+  brs: [RegionId],
+  gamma_inputs: [ValueId],
+) -> (RestituteAcc, Map(int, bool)) {
+  empty_v: [ValueId] = [];
+  src_inputs: [ValueId] = match zir_node_inputs(c.m, guard.source_node) { #some(xs) -> xs, #none -> empty_v };
+  // Rust copies the source modes before any slot is processed; later mode edits do not affect them.
+  src_modes = borrow_plan_node_inputs(acc.borrows, guard.source_node);
+  // Rust indexes `brs` directly; a validated guard always names existing branches.
+  matched_br = get_int(brs, guard.matched_branch, -1);
+  other_br = get_int(brs, guard.other_branch, -1);
+  loop slot {
+    initial a = acc;
+    initial done: Map(int, bool) = Map();
+    while slot < src_inputs.len;
+    v = get_int(src_inputs, slot, -1);
+    if is_gamma_slot_eligible(c, slot, v, gamma_pos, src_pos, guard, src_inputs, src_modes, gamma_inputs) {
+      // Positions among the forwarded inputs (selector excluded) that carry `v`.
+      fwd_slots = loop s {
+        initial fs: [int] = [];
+        while s + 1 < gamma_inputs.len;
+        if get_int(gamma_inputs, s + 1, -1) == v {
+          fs' = fs.push(s);
+        };
+        fs
+      };
+      if fwd_slots.len == 0 {
+        (a', done') = try_gamma_outer_restitution(
+          c,
+          a,
+          done,
+          guard,
+          slot,
+          v,
+          gamma_nid,
+          matched_br,
+          other_br,
+        );
+      } else if fwd_slots.len == 1 {
+        fslot = get_int(fwd_slots, 0, -1);
+        (a', done') = try_record_gamma_restitute_fwd(
+          c,
+          a,
+          done,
+          guard,
+          slot,
+          fslot,
+          v,
+          gamma_nid,
+          matched_br,
+          other_br,
+        );
+      };
+    };
+    (a, done)
+  }
+}
+
+/// Commits an outer-capture restitution when only the matched branch uses [v] (Rust
+/// `try_gamma_outer_restitution`).
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [acc]: Plan and borrow plan.
+/// - [done]: Values restituted so far.
+/// - [guard]: Tag guard.
+/// - [slot]: Source operand slot.
+/// - [v]: Source operand.
+/// - [gamma_nid]: Guarded `Gamma`.
+/// - [matched_br]: Branch taken under the guard tag.
+/// - [other_br]: The other branch.
+///
+/// ## Returns
+/// The updated accumulator and restituted set.
+local try_gamma_outer_restitution(
+  c: RegionRestituteCtx,
+  acc: RestituteAcc,
+  done: Map(int, bool),
+  guard: GammaTagGuard,
+  slot: int,
+  v: ValueId,
+  gamma_nid: NodeId,
+  matched_br: RegionId,
+  other_br: RegionId,
+) -> (RestituteAcc, Map(int, bool)) {
+  in_matched = liveness_region_subtree_uses(c.liveness, matched_br, v);
+  in_other = liveness_region_subtree_uses(c.liveness, other_br, v);
+  if in_matched && !in_other then record_gamma_restitute_outer(
+    acc,
+    done,
+    guard,
+    slot,
+    v,
+    gamma_nid,
+    matched_br,
+  ) else (acc, done)
+}
+
+/// Tests the single-owned-slot, sole-tag, and no-interference conditions for one source operand (Rust
+/// `is_gamma_slot_eligible`).
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [slot]: Source operand slot.
+/// - [v]: Source operand.
+/// - [gamma_pos]: Schedule position of the `Gamma`.
+/// - [src_pos]: Schedule position of the source node.
+/// - [guard]: Tag guard.
+/// - [src_inputs]: Source node inputs.
+/// - [src_modes]: Source node input modes.
+/// - [gamma_inputs]: `Gamma` inputs.
+///
+/// ## Returns
+/// `true` iff [v] may be restituted through this guard.
+local is_gamma_slot_eligible(
+  c: RegionRestituteCtx,
+  slot: int,
+  v: ValueId,
+  gamma_pos: int,
+  src_pos: int,
+  guard: GammaTagGuard,
+  src_inputs: [ValueId],
+  src_modes: [OwnershipMode],
+  gamma_inputs: [ValueId],
+) -> bool {
+  basic = slot < 64
+    && modes_slot_owned(src_modes, slot)
+    && ctx_owns(c, v)
+    && !is_live_after_in(c.m, c.rid, c.liveness, c.outer_last, v, gamma_pos)
+    && !(gamma_inputs.len > 0 && get_int(gamma_inputs, 0, -1) == v);
+  // The operand must occupy exactly one source slot.
+  count = loop i {
+    initial n = 0;
+    while i < src_inputs.len;
+    if get_int(src_inputs, i, -1) == v {
+      n' = n + 1;
+    };
+    n
+  };
+  // The source must return the operand untouched under the guard tag and no other tag.
+  tags = module_outcomes_node_untouched_tags(c.outcomes, c.m, guard.source_node, slot);
+  sole_tag = tags.len == 1 && sym_id_eq(tags[0] else #outOfBounds -> sym_id(0), guard.tag);
+  basic && count == 1 && sole_tag && !value_used_in_slice(c, src_pos + 1, gamma_pos, v)
+}
+
+/// Tests whether any node at schedule positions `[lo, hi)` uses [vid] directly or in a child region (Rust
+/// `value_used_in_slice` over `node_order[lo..hi]`).
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [lo]: First position.
+/// - [hi]: End position (exclusive).
+/// - [vid]: Value handle.
+///
+/// ## Returns
+/// `true` iff some node in the range mentions [vid].
+local value_used_in_slice(c: RegionRestituteCtx, lo: int, hi: int, vid: ValueId) -> bool {
+  empty_v: [ValueId] = [];
+  loop k {
+    initial hit = false;
+    while lo + k < hi && !hit;
+    nid = get_int(c.node_order, lo + k, -1);
+    ins: [ValueId] = match zir_node_inputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
+    hit' = ids_contain(ins, vid) || node_children_mention(c.m, c.liveness, nid, vid);
+    hit
+  }
+}
+
+/// Records the source move, the `Gamma` consumption, and the matched-branch entry for an outer restitution
+/// (Rust `record_gamma_restitute_outer`).
+///
+/// ## Params
+/// - [acc]: Plan and borrow plan.
+/// - [done]: Values restituted so far.
+/// - [guard]: Tag guard.
+/// - [slot]: Source operand slot.
+/// - [v]: Restituted value.
+/// - [gamma_nid]: Guarded `Gamma`.
+/// - [matched_br]: Branch receiving the value.
+///
+/// ## Returns
+/// The updated accumulator and restituted set.
+local record_gamma_restitute_outer(
+  acc: RestituteAcc,
+  done: Map(int, bool),
+  guard: GammaTagGuard,
+  slot: int,
+  v: ValueId,
+  gamma_nid: NodeId,
+  matched_br: RegionId,
+) -> (RestituteAcc, Map(int, bool)) {
+  p0 = acc.plan;
+  p1 = p0 with {
+    gamma_source_moves = node_set_insert(p0.gamma_source_moves, guard.source_node, v),
+    gamma_consumed_by_source = node_set_insert(p0.gamma_consumed_by_source, gamma_nid, v),
+  };
+  p2 = restitution_plan_push_restituted(
+    p1,
+    matched_br,
+    RestituteEntry(value: v, source_node: guard.source_node, tag: guard.tag),
+  );
+  empty_d: [UnhandledDropPair] = [];
+  p3 = register_restituted_call(p2, guard.source_node, slot, [guard.tag], empty_d);
+  (acc with { plan = p3 }, done.set(v, true))
+}
+
+/// Validates and commits a forwarded-parameter restitution (Rust `try_record_gamma_restitute_fwd`).
+///
+/// The forwarded `Gamma` input and both branch parameters at [fslot] become `#borrowed`; the matched branch
+/// parameter is restituted and the other branch parameter is dead.
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [acc]: Plan and borrow plan.
+/// - [done]: Values restituted so far.
+/// - [guard]: Tag guard.
+/// - [slot]: Source operand slot.
+/// - [fslot]: Forwarded parameter index (input `fslot + 1`).
+/// - [v]: Source operand.
+/// - [gamma_nid]: Guarded `Gamma`.
+/// - [matched_br]: Branch taken under the guard tag.
+/// - [other_br]: The other branch.
+///
+/// ## Returns
+/// The updated accumulator and restituted set (unchanged when a condition fails).
+local try_record_gamma_restitute_fwd(
+  c: RegionRestituteCtx,
+  acc: RestituteAcc,
+  done: Map(int, bool),
+  guard: GammaTagGuard,
+  slot: int,
+  fslot: int,
+  v: ValueId,
+  gamma_nid: NodeId,
+  matched_br: RegionId,
+  other_br: RegionId,
+) -> (RestituteAcc, Map(int, bool)) {
+  m_used = param_live(c, matched_br, fslot);
+  o_used = param_live(c, other_br, fslot);
+  in_any_outer = liveness_region_subtree_uses(c.liveness, matched_br, v)
+    || liveness_region_subtree_uses(c.liveness, other_br, v);
+  mp = branch_param(c, matched_br, fslot);
+  op = branch_param(c, other_br, fslot);
+  if !m_used || o_used || in_any_outer || mp < 0 || op < 0 { (acc, done) } else {
+    b1 = borrow_set_node_input(acc.borrows, gamma_nid, fslot + 1, #borrowed);
+    b2 = borrow_set_region_param(b1, matched_br, fslot, #borrowed);
+    b3 = borrow_set_region_param(b2, other_br, fslot, #borrowed);
+    p0 = acc.plan;
+    p1 = p0 with {
+      gamma_source_moves = node_set_insert(p0.gamma_source_moves, guard.source_node, v),
+      gamma_consumed_by_source = node_set_insert(p0.gamma_consumed_by_source, gamma_nid, v),
+    };
+    p2 = restitution_plan_push_restituted(
+      p1,
+      matched_br,
+      RestituteEntry(value: mp, source_node: guard.source_node, tag: guard.tag),
+    );
+    p3 = restitution_plan_insert_dead(p2, other_br, op);
+    empty_d: [UnhandledDropPair] = [];
+    p4 = register_restituted_call(p3, guard.source_node, slot, [guard.tag], empty_d);
+    (RestituteAcc(plan: p4, borrows: b3), done.set(v, true))
+  }
+}
+
+/// Tests whether parameter [k] of [rid] is live on entry.
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [rid]: Region handle.
+/// - [k]: Parameter index.
+///
+/// ## Returns
+/// `false` when [rid] has no liveness entry.
+local param_live(c: RegionRestituteCtx, rid: RegionId, k: int) -> bool = match liveness_region(
+  c.liveness,
+  rid,
+) {
+  #none -> false,
+  #some(rl) -> bitset_contains(rl.live_in_params, k),
+};
+
+/// Returns parameter [k] of [rid], or `-1` when either is missing.
+///
+/// ## Params
+/// - [c]: Region context.
+/// - [rid]: Region handle.
+/// - [k]: Parameter index.
+///
+/// ## Returns
+/// The parameter value handle or `-1`.
+local branch_param(c: RegionRestituteCtx, rid: RegionId, k: int) -> ValueId = match c.m.regions[rid] {
+  #outOfBounds -> -1,
+  reg -> get_int(reg.params, k, -1),
+};

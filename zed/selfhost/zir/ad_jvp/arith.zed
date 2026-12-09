@@ -1,0 +1,57 @@
+//! Top-level scalar arithmetic JVP dispatcher routing `Neg`, `Abs`, `Add`, `Sub`, `Mul`, `Div`, and `Pow`
+//! (`zed/selfhost/zir/ad_jvp/arith.zed`).
+//!
+//! Mirrors `emit_scalar_arith_jvp` from `crates/zed-zir/src/ad_jvp/arith.rs` 1-to-1 while keeping
+//! `arith_ops`, `abs_pow`, and `pow` strictly acyclic.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/arith.rs.
+
+import zir.ad_jvp.abs_pow.{emit_abs_jvp};
+
+import zir.ad_jvp.arith_ops.{emit_add_sub_jvp, emit_div_jvp, emit_mul_jvp, emit_neg_jvp};
+
+import zir.ad_jvp.pow.{emit_pow_jvp};
+
+import zir.ad_jvp.shared.{ScalarCarrier};
+
+import zir.ad_jvp.state.{DualRes, JvpState};
+
+import zir.ad_jvp.types.{UnsupportedPrimOpErr};
+
+import zir.ir_ops.{PrimOp};
+
+import span.types.{Span};
+
+/// Emits dual-number primal + tangent for a differentiable scalar arithmetic [PrimOp].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/arith.rs::emit_scalar_arith_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [op]: scalar arithmetic [PrimOp].
+/// - [carrier]: inferred continuous [ScalarCarrier].
+/// - [orig_inputs]: source operand `ValueId` list.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_scalar_arith_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  op: PrimOp,
+  carrier: ScalarCarrier,
+  orig_inputs: [int],
+  span: Span,
+) -> DualRes = match op {
+  #neg -> emit_neg_jvp(st, jvp_rid, orig_nid, carrier, orig_inputs, span),
+  #abs -> emit_abs_jvp(st, jvp_rid, orig_nid, carrier, orig_inputs, span),
+  #add -> emit_add_sub_jvp(st, jvp_rid, orig_nid, carrier, orig_inputs, false, span),
+  #sub -> emit_add_sub_jvp(st, jvp_rid, orig_nid, carrier, orig_inputs, true, span),
+  #mul -> emit_mul_jvp(st, jvp_rid, orig_nid, carrier, orig_inputs, span),
+  #div -> emit_div_jvp(st, jvp_rid, orig_nid, carrier, orig_inputs, span),
+  #pow -> emit_pow_jvp(st, jvp_rid, orig_nid, carrier, orig_inputs, span),
+  other -> #err(#unsupportedPrimOp(UnsupportedPrimOpErr(node: orig_nid, op: other))),
+};

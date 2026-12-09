@@ -1,0 +1,493 @@
+//! Value-graph solver state and per-node-kind constraint wiring for `zir.share_analyze` (the `ShareSolver`
+//! methods).
+//!
+//! Mirrors: crates/zed-zir/src/share_analyze.rs
+//!
+//! The solver is threaded by value. Each value has one `shared` flag (`true` = `#maybeShared`) that flips
+//! from `false` to `true` at most once, so the worklist solve runs in $O(V + E)$ time.
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
+
+import ds.id.{node_id, set_bool};
+
+import zir.ir.{ZirModule, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan, NodeKind, OptRegionId, PortOp, PrimOp};
+
+import zir.par_fork_io.{try_for_each_par_boundary_val, try_for_each_par_or_dag_io_edge};
+
+import zir.share.{ShareRoots};
+
+import zir.share_else.{else_catch_hub, else_handler_regions};
+
+import zir.share_graph.{RegionShareMeta};
+
+import zir.share_graph_walk.{OptNodeId};
+
+import zir.share_prim.{prim_slot_aliases, value_may_hold_payload_atom};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Constraint-graph builder and monotone solver state (Rust `ShareSolver`).
+///
+/// ## Fields
+/// - [m]: Analyzed `ZirModule`.
+/// - [roots]: Parallel and shared roots.
+/// - [meta]: Precomputed [RegionShareMeta](share_graph.zed).
+/// - [gb]: Value-graph builder (one vertex per value).
+/// - [shared]: Per-value flag, `true` once the value is `#maybeShared`.
+/// - [worklist]: Values whose flag flipped and whose successors are not yet visited.
+struct ShareSolver {
+  m: ZirModule,
+  roots: ShareRoots,
+  meta: RegionShareMeta,
+  gb: DiGraphBuilder,
+  shared: [bool],
+  worklist: [ValueId],
+}
+
+/// Marks [v] `#maybeShared` and queues it, unless it is out of range or already shared (Rust `seed`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [v]: Value to seed.
+///
+/// ## Returns
+/// Updated solver state.
+share_seed(s: ShareSolver, v: ValueId) -> ShareSolver = if v >= 0
+  && v < s.shared.len
+  && !get_bool(s.shared, v, true) {
+  s with { shared = set_bool(s.shared, v, true), worklist = s.worklist.push(v) }
+} else { s };
+
+/// Seeds every value in [vs] in order.
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [vs]: Values to seed.
+///
+/// ## Returns
+/// Updated solver state.
+share_seed_all(s: ShareSolver, vs: [ValueId]) -> ShareSolver = loop i {
+  initial acc = s;
+  while i < vs.len;
+  acc' = share_seed(acc, get_int(vs, i, -1));
+  acc
+};
+
+/// Adds the directed edge `from -> to` unless it is a self-loop or an endpoint is out of range (Rust
+/// `link_dir`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [from]: Source value.
+/// - [to]: Target value.
+///
+/// ## Returns
+/// Updated solver state.
+share_link_dir(s: ShareSolver, from: ValueId, to: ValueId) -> ShareSolver {
+  n = s.shared.len;
+  ok = from != to && from >= 0 && from < n && to >= 0 && to < n;
+  if ok then s with { gb = digraph_builder_add_edge(s.gb, node_id(from), node_id(to)) } else s
+}
+
+/// Adds both `a -> b` and `b -> a` (Rust `link_bi`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [a]: First value.
+/// - [b]: Second value.
+///
+/// ## Returns
+/// Updated solver state.
+share_link_bi(s: ShareSolver, a: ValueId, b: ValueId) -> ShareSolver = share_link_dir(
+  share_link_dir(s, a, b),
+  b,
+  a,
+);
+
+/// Links `xs[k] <-> ys[k]` for every `k` below the shorter length (Rust `zip` + `link_bi`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [xs]: Left values.
+/// - [ys]: Right values.
+///
+/// ## Returns
+/// Updated solver state.
+local link_zip(s: ShareSolver, xs: [ValueId], ys: [ValueId]) -> ShareSolver = loop k {
+  initial acc = s;
+  while k < xs.len && k < ys.len;
+  acc' = share_link_bi(acc, get_int(xs, k, -1), get_int(ys, k, -1));
+  acc
+};
+
+/// Links one value bidirectionally with every value of [ys].
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [x]: Hub value.
+/// - [ys]: Values to link with [x].
+///
+/// ## Returns
+/// Updated solver state.
+local link_each(s: ShareSolver, x: ValueId, ys: [ValueId]) -> ShareSolver = loop k {
+  initial acc = s;
+  while k < ys.len;
+  acc' = share_link_bi(acc, x, get_int(ys, k, -1));
+  acc
+};
+
+/// Returns `xs[k..]`, or an empty array when [k] is past the end (Rust `get(k..).unwrap_or(&[])` and
+/// `skip(k)`).
+///
+/// ## Params
+/// - [xs]: Source values.
+/// - [k]: First kept index.
+///
+/// ## Returns
+/// The tail of [xs].
+local tail_from(xs: [ValueId], k: int) -> [ValueId] {
+  empty_v: [ValueId] = [];
+  if k < xs.len then xs.slice(k, xs.len) else empty_v
+}
+
+/// Returns the catch hub of the innermost `ElseHandle` enclosing region [rid], if any (Rust
+/// `enclosing_else.get(rid).copied().flatten()` then `else_catch_hub`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [rid]: Region whose enclosing handler is looked up.
+///
+/// ## Returns
+/// `#some(hub)` when an enclosing handler with a catch parameter exists, else `#none`.
+local enclosing_hub(s: ShareSolver, rid: RegionId) -> #none | #some(ValueId) {
+  eh: OptNodeId = s.meta.enclosing_else[rid] else #outOfBounds -> #none;
+  match eh { #none -> #none, #some(eh_nid) -> else_catch_hub(s.m, eh_nid) }
+}
+
+/// Wires primitive slot aliasing, and links an `atomWrap` result to the catch hub of the innermost enclosing
+/// `ElseHandle` (Rust `wire_prim`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [rid]: Region containing the node.
+/// - [op]: Primitive operation.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// Updated solver state.
+share_wire_prim(
+  s: ShareSolver,
+  rid: RegionId,
+  op: PrimOp,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareSolver = if outs.len == 0 { s } else {
+  out = get_int(outs, 0, -1);
+  s1 = loop slot {
+    initial acc = s;
+    while slot < ins.len;
+    if prim_slot_aliases(s.m, op, ins, out, slot) {
+      acc' = share_link_bi(acc, get_int(ins, slot, -1), out);
+    };
+    acc
+  };
+  is_wrap = match op { #atomWrap(_) -> true, _ -> false };
+  if is_wrap {
+    match enclosing_hub(s1, rid) { #some(hub) -> share_link_bi(s1, out, hub), #none -> s1 }
+  } else { s1 }
+};
+
+/// Wires a closure value to its formal parameters, captures, and results (Rust `wire_lambda`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [body]: Lambda body region.
+/// - [param_count]: Formal parameter count.
+/// - [ins]: Captured values.
+/// - [outs]: Node outputs (the closure value first).
+///
+/// ## Returns
+/// Updated solver state.
+share_wire_lambda(
+  s: ShareSolver,
+  body: RegionId,
+  param_count: int,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareSolver = match s.m.regions[body] {
+  #outOfBounds -> s,
+  breg -> if outs.len == 0 { s } else {
+    lam_val = get_int(outs, 0, -1);
+    // A lambda whose body is a parallel task scope escapes to another thread.
+    s0 = if s.roots.parallel_regions.contains(body) then share_seed(s, lam_val) else s;
+    // Rust `breg.params.iter().take(param_count)`.
+    s1 = loop p {
+      initial acc = s0;
+      while p < param_count && p < breg.params.len;
+      acc' = share_link_bi(acc, lam_val, get_int(breg.params, p, -1));
+      acc
+    };
+    s2 = loop j {
+      initial acc = s1;
+      while j < ins.len;
+      cap = get_int(ins, j, -1);
+      a1 = share_link_dir(acc, lam_val, cap);
+      // Capture `j` binds body parameter `param_count + j`, when that parameter exists.
+      cp = get_int(breg.params, param_count + j, -1);
+      acc' = if param_count + j < breg.params.len then share_link_bi(a1, cap, cp) else a1;
+      acc
+    };
+    link_each(s2, lam_val, breg.results)
+  },
+};
+
+/// Wires a direct call's arguments to callee parameters and outputs to callee results (Rust
+/// `wire_direct_apply`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [fid]: Callee function.
+/// - [ins]: Arguments.
+/// - [outs]: Call outputs.
+///
+/// ## Returns
+/// Updated solver state.
+share_wire_direct_apply(
+  s: ShareSolver,
+  fid: int,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareSolver = match s.m.funcs[fid] {
+  #outOfBounds -> s,
+  f -> match s.m.regions[f.body] {
+    #outOfBounds -> s,
+    fbody -> link_zip(link_zip(s, ins, fbody.params), outs, fbody.results),
+  },
+};
+
+/// Wires an indirect call: the callee value is linked to every argument and output (Rust
+/// `wire_indirect_apply`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [ins]: Callee value then arguments.
+/// - [outs]: Call outputs.
+///
+/// ## Returns
+/// Updated solver state.
+share_wire_indirect_apply(s: ShareSolver, ins: [ValueId], outs: [ValueId]) -> ShareSolver = if ins.len == 0 {
+  s
+} else {
+  callee = get_int(ins, 0, -1);
+  link_each(link_each(s, callee, tail_from(ins, 1)), callee, outs)
+};
+
+/// Wires forwarded inputs to every branch's parameters and outputs to every branch's results (Rust
+/// `wire_branch_io`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [branches]: Branch span in the region pool.
+/// - [fwd]: Forwarded inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// Updated solver state.
+share_wire_branch_io(s: ShareSolver, branches: IdSpan, fwd: [ValueId], outs: [ValueId]) -> ShareSolver {
+  empty_r: [RegionId] = [];
+  brs = match zir_region_pool_slice(s.m, branches) { #some(b) -> b, #none -> empty_r };
+  loop i {
+    initial acc = s;
+    while i < brs.len;
+    acc' = match acc.m.regions[get_int(brs, i, -1)] {
+      #outOfBounds -> acc,
+      breg -> link_zip(link_zip(acc, fwd, breg.params), outs, breg.results),
+    };
+    acc
+  }
+}
+
+/// Wires a `Gamma`: a selector that may hold a payload atom flows into every output, then branch IO (Rust
+/// `wire_gamma`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [branches]: Branch span.
+/// - [ins]: Selector then forwarded inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// Updated solver state.
+share_wire_gamma(s: ShareSolver, branches: IdSpan, ins: [ValueId], outs: [ValueId]) -> ShareSolver {
+  sel = get_int(ins, 0, -1);
+  s1 = if ins.len > 0 && value_may_hold_payload_atom(s.m, sel) then link_each(s, sel, outs) else s;
+  share_wire_branch_io(s1, branches, tail_from(ins, 1), outs)
+}
+
+/// Wires a `Theta` loop: payload-atom condition to outputs, and each `init <-> param <-> next <-> out` chain
+/// (Rust `wire_theta`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [body]: Loop body region.
+/// - [ins]: Initial values.
+/// - [outs]: Loop outputs.
+///
+/// ## Returns
+/// Updated solver state.
+share_wire_theta(
+  s: ShareSolver,
+  body: RegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareSolver = match s.m.regions[body] {
+  #outOfBounds -> s,
+  breg -> {
+    cond = get_int(breg.results, 0, -1);
+    s1 = if breg.results.len > 0 && value_may_hold_payload_atom(s.m, cond) then link_each(
+      s,
+      cond,
+      outs,
+    ) else s;
+    nexts = tail_from(breg.results, 1);
+    // The Rust zip of four sequences stops at the shortest one.
+    loop k {
+      initial acc = s1;
+      while k < ins.len && k < breg.params.len && k < nexts.len && k < outs.len;
+      param = get_int(breg.params, k, -1);
+      next = get_int(nexts, k, -1);
+      a1 = share_link_bi(acc, get_int(ins, k, -1), param);
+      acc' = share_link_bi(share_link_bi(a1, param, next), next, get_int(outs, k, -1));
+      acc
+    }
+  },
+};
+
+/// Wires an `ElseHandle`: body IO, the catch hub (seeded when the catch runs in parallel, linked to the outer
+/// hub when there is no default arm, and linked to every body result), and every handler's IO (Rust
+/// `wire_else_handle`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [nid]: `ElseHandle` node.
+/// - [rid]: Region containing the node.
+/// - [body]: Protected body region.
+/// - [arms]: Handler arm span.
+/// - [default_arm]: Optional default handler region.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// Updated solver state.
+share_wire_else_handle(
+  s: ShareSolver,
+  nid: NodeId,
+  rid: RegionId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareSolver {
+  empty_v: [ValueId] = [];
+  (has_body, body_params, body_results) = match s.m.regions[body] {
+    #outOfBounds -> (false, empty_v, empty_v),
+    breg -> (true, breg.params, breg.results),
+  };
+  s1 = if has_body then link_zip(link_zip(s, ins, body_params), outs, body_results) else s;
+  hub = else_catch_hub(s.m, nid);
+  par_catch = s.roots.parallel_nodes.contains(nid) || s.roots.parallel_regions.contains(body);
+  s2 = match hub {
+    #none -> s1,
+    #some(h0) -> {
+      h1 = if par_catch then share_seed(s1, h0) else s1;
+      // Without a default arm, unmatched atoms propagate to the enclosing handler.
+      outer_hub: #none | #some(ValueId) = match default_arm {
+        #none -> enclosing_hub(h1, rid),
+        #some(_) -> #none,
+      };
+      h2 = match outer_hub { #some(oh) -> share_link_bi(h1, h0, oh), #none -> h1 };
+      loop k {
+        initial acc = h2;
+        while k < body_results.len;
+        acc' = share_link_bi(acc, get_int(body_results, k, -1), h0);
+        acc
+      }
+    },
+  };
+  handlers = else_handler_regions(s.m, arms, default_arm);
+  loop i {
+    initial acc = s2;
+    while i < handlers.len;
+    acc' = match acc.m.regions[get_int(handlers, i, -1)] {
+      #outOfBounds -> acc,
+      hreg -> {
+        // Handler parameter 0 is the caught atom; the rest receive the node inputs.
+        a1 = match hub {
+          #some(h0) -> if hreg.params.len > 0 { share_link_bi(acc, h0, get_int(hreg.params, 0, -1)) } else {
+            acc
+          },
+          #none -> acc,
+        };
+        link_zip(link_zip(a1, ins, tail_from(hreg.params, 1)), outs, hreg.results)
+      },
+    };
+    acc
+  }
+}
+
+/// Seeds port-call values that cross a channel boundary, when ports share values (Rust `wire_port_call`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [op]: Port operation.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// Updated solver state.
+share_wire_port_call(
+  s: ShareSolver,
+  op: PortOp,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareSolver = if !s.roots.ports_share_values { s } else {
+  match op {
+    #read -> if outs.len > 0 then share_seed(s, get_int(outs, 0, -1)) else s,
+    #push -> if ins.len > 1 then share_seed(s, get_int(ins, 1, -1)) else s,
+    #sync -> share_seed_all(share_seed_all(s, tail_from(ins, 1)), tail_from(outs, 1)),
+  }
+};
+
+/// Seeds the boundary values of a parallel `ParFork` or `DagSchedule` and links its IO edges (the two Rust
+/// closures over `try_for_each_par_boundary_val` and `try_for_each_par_or_dag_io_edge`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [kind]: Node kind.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// Updated solver state.
+share_wire_par_or_dag(s: ShareSolver, kind: NodeKind, ins: [ValueId], outs: [ValueId]) -> ShareSolver {
+  bvals = try_for_each_par_boundary_val(s.m, kind, ins, outs);
+  s1 = loop i {
+    initial acc = s;
+    while i < bvals.len;
+    acc' = match bvals[i] { #outOfBounds -> acc, bv -> share_seed(acc, bv.value) };
+    acc
+  };
+  edges = try_for_each_par_or_dag_io_edge(s.m, kind, ins, outs);
+  loop i {
+    initial acc = s1;
+    while i < edges.len;
+    acc' = match edges[i] { #outOfBounds -> acc, e -> share_link_bi(acc, e.first, e.second) };
+    acc
+  }
+}

@@ -1,0 +1,378 @@
+//! Flat N-ary parallel temporal short-circuit boolean (`&&&` / `|||`) ZIR metadata, arity validation,
+//! α-invariant hashing, wire helpers, and captured-outer-value inspection (`design/03-02 §2.6`).
+//!
+//! Mirrors `crates/zed-zir/src/par_bool.rs` in pure `SyntaxMode::DotAssign`.
+//!
+//! Mirrors: crates/zed-zir/src/par_bool.rs
+
+import zir.codec_bin_dec_reader.{BinReader, bin_reader_read_bool, bin_reader_read_count, bin_reader_read_u8};
+
+import zir.codec_text_lex.{TextLexer, text_lexer_err, text_lexer_next_atom};
+
+import zir.error.{CodecError, ZirError};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan, NodeKind, ParBoolOp};
+
+import zir.par_fork_codec.{parse_region_list_into_pool};
+
+import zir.par_fork_codec_bin.{read_region_pool_ids};
+
+import zir.validate_arena.{ChildRegionRef, child_region_list};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher};
+
+import num.error.{int_dec_str};
+
+import zir.arr.{concat_ints, sort_dedup_ints};
+
+import zir.bytes.{int_to_le_bytes};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Returns the absorbing boolean (`false` for `#and`, `true` for `#or`).
+///
+/// Mirrors `ParBoolOp::absorbing_bool`.
+par_bool_absorbing_bool(op: ParBoolOp) -> bool {
+  op == #or
+}
+
+/// Returns the identity boolean (`true` for `#and`, `false` for `#or`).
+///
+/// Mirrors `ParBoolOp::identity_bool`.
+par_bool_identity_bool(op: ParBoolOp) -> bool {
+  op == #and
+}
+
+/// Encodes [op] to its binary wire tag (`0` for `#and`, `1` for `#or`).
+par_bool_to_tag(op: ParBoolOp) -> int {
+  if op == #and then 0 else 1
+}
+
+/// Decodes wire tag (`0` -> `#and`, `1` -> `#or`).
+par_bool_from_tag(tag: int) -> ParBoolOp | #none {
+  match tag { 0 -> #and, 1 -> #or, _ -> #none }
+}
+
+/// Returns the canonical S-expression token (`"and"` / `"or"`).
+par_bool_as_str(op: ParBoolOp) -> Utf8String {
+  if op == #and then "and" else "or"
+}
+
+/// Parses a canonical S-expression token (`"and"` / `"or"`).
+par_bool_from_text(tok: Utf8String) -> ParBoolOp | #none {
+  if tok == "and" { #and } else if tok == "or" { #or } else { #none }
+}
+
+/// Validates arities of a `#parBool` node: `outputs.len == 1`, `branches.len >= 2`, and every branch has
+/// `params.len == inputs.len` and `results.len == 1`.
+check_par_bool_arity(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  branches: IdSpan,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) {
+  if outputs.len != 1 { #err(#outputArityMismatch(rid, nid, 1, outputs.len)) } else {
+    match zir_region_pool_slice(m, branches) {
+      #none -> #err(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+      #some(br_ids) -> if br_ids.len < 2 {
+        #err(#regionArityMismatch(rid, "par-bool branches", 2, br_ids.len))
+      } else {
+        // Verify every branch exists and matches input/result arities.
+        res = loop i {
+          initial .ok = true;
+          initial .err_val: ZirError = #emptyGraph;
+          while i < br_ids.len && ok;
+          br_id = br_ids[i] else #outOfBounds -> -1;
+          if br_id < 0 || br_id >= m.regions.len {
+            ok' = false;
+            err_val' = #regionOutOfBounds(br_id, m.regions.len);
+          } else {
+            br = m.regions[br_id]
+              else #outOfBounds -> Region(kind: #parBoolBranch, params: [], nodes: [], results: []);
+            if br.params.len != inputs.len {
+              ok' = false;
+              err_val' = #regionArityMismatch(br_id, "par-bool branch params", inputs.len, br.params.len);
+            } else if br.results.len != 1 {
+              ok' = false;
+              err_val' = #regionArityMismatch(br_id, "par-bool branch results", 1, br.results.len);
+            };
+          };
+        };
+        if res.ok { #ok } else { #err(res.err_val) }
+      },
+    }
+  }
+}
+
+/// α-invariantly hashes `#parBool` under tag `13` using precomputed `region_digests`.
+hash_par_bool_node(
+  h: FramedHasher,
+  m: ZirModule,
+  region_digests: int ->? Digest,
+  op: ParBoolOp,
+  full_scan: bool,
+  branches: IdSpan,
+) -> FramedHasher | #err(ZirError) {
+  match zir_region_pool_slice(m, branches) {
+    #none -> #err(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+    #some(slice) -> {
+      h0 = h.write_tag(13).write_tag(par_bool_to_tag(op)).write_bool(full_scan).write_u64(slice.len);
+      res = loop i {
+        initial .cur = h0;
+        initial .ok = true;
+        initial .bad_r = -1;
+        while i < slice.len && ok;
+        br = slice[i] else #outOfBounds -> -1;
+        match region_digests.get(br) {
+          #notFound -> {
+            ok' = false;
+            bad_r' = br;
+          },
+          d -> {
+            cur' = cur.write_digest(d);
+          },
+        };
+      };
+      if res.ok { res.cur } else { #err(#regionOutOfBounds(res.bad_r, m.regions.len)) }
+    },
+  }
+}
+
+/// Binary-encodes `#parBool` under tag `11` (`[11, op_tag, full_scan, u32_len, r0, r1, ...]`).
+write_par_bool_bin(out: [int], m: ZirModule, op: ParBoolOp, full_scan: bool, branches: IdSpan) -> [int]
+  | #err(CodecError) {
+  match zir_region_pool_slice(m, branches) {
+    #none -> #err(
+      #validation(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+    ),
+    #some(slice) -> {
+      hdr = concat_ints(
+        out.push(11).push(par_bool_to_tag(op)).push(if full_scan then 1 else 0),
+        int_to_le_bytes(slice.len, 4),
+      );
+      loop i {
+        initial .acc = hdr;
+        while i < slice.len;
+        acc' = concat_ints(acc, int_to_le_bytes(slice[i] else #outOfBounds -> 0, 4));
+      }.acc
+    },
+  }
+}
+
+/// Formats `#parBool` as `"(par-bool and|or full-scan|cancel r0 r1 ...)"`.
+write_par_bool_text(m: ZirModule, op: ParBoolOp, full_scan: bool, branches: IdSpan) -> Utf8String
+  | #err(CodecError) {
+  match zir_region_pool_slice(m, branches) {
+    #none -> #err(
+      #validation(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+    ),
+    #some(slice) -> {
+      mode = if full_scan then "full-scan" else "cancel";
+      body = loop i {
+        initial .s = "(par-bool " ++ par_bool_as_str(op) ++ " " ++ mode;
+        while i < slice.len;
+        s' = s ++ " r" ++ int_dec_str(slice[i] else #outOfBounds -> 0);
+      }.s;
+      body ++ ")"
+    },
+  }
+}
+
+/// Returns `true` iff [v] is defined in a region outside [owned_regions].
+local is_outer_value(m: ZirModule, owned_regions: Set(int), v: ValueId) -> bool {
+  if v < 0 || v >= m.values.len { false } else {
+    vdef = m.values[v] else #outOfBounds -> ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+    !owned_regions.contains(vdef.region)
+  }
+}
+
+/// Collects every region in [branch]'s subtree (phase 1 of [collect_branch_outer_captures]).
+///
+/// Walks child-region edges of every node iteratively with an explicit stack, visiting each region once.
+///
+/// ## Params
+/// - [m]: Module under analysis.
+/// - [branch]: Root branch region.
+///
+/// ## Returns
+/// `(owned, tree)`: the set of subtree region IDs and the same IDs in visit order.
+local branch_subtree_regions(m: ZirModule, branch: RegionId) -> (Set(int), [RegionId]) {
+  // Phase 1: iteratively collect all regions owned by `branch`'s subtree.
+  empty_ints: [int] = [];
+  def_reg: Region = Region(kind: #parBoolBranch, params: [], nodes: [], results: []);
+  def_nd: Node = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_child: ChildRegionRef = ChildRegionRef(region: 0, expected_kind: #function);
+  sub = loop {
+    initial stk: [RegionId] = [branch];
+    initial .owned: Set(int) = Set();
+    initial .tree: [RegionId] = [];
+    while stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> (empty_ints, 0);
+    if owned.contains(rid) {
+      stk' = rest;
+    } else {
+      owned' = owned.insert(rid);
+      tree' = tree.push(rid);
+      if rid >= 0 && rid < m.regions.len {
+        reg = m.regions[rid] else #outOfBounds -> def_reg;
+        stk' = loop i {
+          initial .acc = rest;
+          while i < reg.nodes.len;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          if nid >= 0 && nid < m.nodes.len {
+            nd = m.nodes[nid] else #outOfBounds -> def_nd;
+            edges = child_region_list(m, nd.kind);
+            acc' = loop j {
+              initial .a = acc;
+              while j < edges.len;
+              e = edges[j] else #outOfBounds -> def_child;
+              a' = a.push(e.region);
+            }.a;
+          };
+        }.acc;
+      } else {
+        stk' = rest;
+      };
+    };
+  };
+  (sub.owned, sub.tree)
+}
+
+/// Collects the sorted, deduplicated outer `ValueId`s defined outside [branch] (and its descendant regions)
+/// that are referenced inside [branch]'s subtree.
+collect_branch_outer_captures(m: ZirModule, branch: RegionId) -> [ValueId] {
+  (owned, tree) = branch_subtree_regions(m, branch);
+  empty_ints: [int] = [];
+  def_reg: Region = Region(kind: #parBoolBranch, params: [], nodes: [], results: []);
+  def_nd: Node = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  // Phase 2: scan every non-`Return` node input and every region result in `tree`.
+  raw = loop i {
+    initial .out: [ValueId] = [];
+    while i < tree.len;
+    rid = tree[i] else #outOfBounds -> -1;
+    if rid >= 0 && rid < m.regions.len {
+      reg = m.regions[rid] else #outOfBounds -> def_reg;
+      after_nodes = loop j {
+        initial .acc = out;
+        while j < reg.nodes.len;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        if nid >= 0 && nid < m.nodes.len {
+          nd = m.nodes[nid] else #outOfBounds -> def_nd;
+          is_ret = match nd.kind { #returnNode -> true, _ -> false };
+          if !is_ret {
+            ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_ints };
+            acc' = loop k {
+              initial .a = acc;
+              while k < ins.len;
+              v = ins[k] else #outOfBounds -> -1;
+              if is_outer_value(m, owned, v) {
+                a' = a.push(v);
+              };
+            }.a;
+          };
+        };
+      }.acc;
+      out' = loop k {
+        initial .a = after_nodes;
+        while k < reg.results.len;
+        v = reg.results[k] else #outOfBounds -> -1;
+        if is_outer_value(m, owned, v) {
+          a' = a.push(v);
+        };
+      }.a;
+    };
+  }.out;
+  sort_dedup_ints(raw)
+}
+
+/// Returns the bounds-checked operand branch regions of a `#parBool` span.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [branches]: Branch span into `m.region_pool`.
+///
+/// ## Returns
+/// `#some(regions)`, or `#none` when [branches] lies outside the pool.
+zir_par_bool_branches(m: ZirModule, branches: IdSpan) -> #none | #some([RegionId]) {
+  zir_region_pool_slice(m, branches)
+}
+
+/// Binary-decodes a `#parBool` payload after tag `11`: operator tag, full-scan flag, then branch regions.
+///
+/// ## Params
+/// - [r]: Reader positioned after the node-kind tag.
+/// - [m]: Module whose `region_pool` receives the branches.
+///
+/// ## Returns
+/// `(reader, module, kind)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "par_bool_op", tag)` for an unknown operator; boolean, count, and truncation errors.
+read_par_bool_bin(r: BinReader, m: ZirModule) -> (BinReader, ZirModule, NodeKind) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, op_tag) -> match par_bool_from_tag(op_tag) {
+      #none -> #err(#unknownTag(r.pos, "par_bool_op", op_tag)),
+      op -> match bin_reader_read_bool(r1) {
+        #err(e) -> #err(e),
+        (r2, full_scan) -> match bin_reader_read_count(r2, 4) {
+          #err(e) -> #err(e),
+          // Branch regions are appended to the module's region pool.
+          (r3, count) -> match read_region_pool_ids(r3, m, count) {
+            #err(e) -> #err(e),
+            (r4, m1, branches) -> (r4, m1, #parBool(op, full_scan, branches)),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses the `(par-bool and|or full-scan|cancel r0 r1 ...)` body after the `par-bool` keyword.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after `par-bool`.
+/// - [m]: Module whose `region_pool` receives the branches.
+///
+/// ## Returns
+/// `(lexer, module, kind)`; the lexer stops before the closing `)`.
+///
+/// ## Fails
+/// `#text` errors for an unknown operator or mode token; region handle errors.
+parse_par_bool_text(lex: TextLexer, m: ZirModule) -> (TextLexer, ZirModule, NodeKind) | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, op_tok) -> match par_bool_from_text(op_tok) {
+      #none -> #err(text_lexer_err(l1, "unknown par-bool op `" ++ op_tok ++ "`")),
+      op -> match text_lexer_next_atom(l1) {
+        #err(e) -> #err(e),
+        (l2, mode_tok) -> {
+          // `full-scan` keeps scanning after a decision; `cancel` stops at the first absorbing result.
+          mode = match mode_tok { "full-scan" -> 1, "cancel" -> 0, _ -> -1 };
+          if mode < 0 { #err(text_lexer_err(l2, "unknown par-bool mode `" ++ mode_tok ++ "`")) } else {
+            match parse_region_list_into_pool(l2, m) {
+              #err(e) -> #err(e),
+              (l3, m1, branches) -> (l3, m1, #parBool(op, mode == 1, branches)),
+            }
+          }
+        },
+      },
+    },
+  }
+}

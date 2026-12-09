@@ -1,0 +1,491 @@
+//! Error-latching [TrmcEmitter] wrapping [ModuleBuilder], so that TRMC lowering and iterative region cloning
+//! record the first [ZirError] and fail closed in [trmc_emitter_finish].
+//!
+//! Every emit call returns the same fallback ids as Rust (`FuncId(0)`, `RegionId(0)`, `NodeId(0)`,
+//! `ValueId(0)`, empty lists) once a builder call fails. A failed builder call consumes the builder, so the
+//! emitter continues on a fresh builder; this is not observable, because [trmc_emitter_finish] then returns
+//! the first recorded error and the partial module is discarded.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_emit.rs
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_attach_keypath,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_push_remap_unchecked,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_load_param,
+  builder_emit_port_call,
+  builder_emit_prim,
+  builder_emit_return,
+  builder_emit_theta,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{RegionKind, ZirModule};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, OptRegionId, PortOp, PrimOp};
+
+import zir.keypath.{ValueKeyPath};
+
+import zir.remap.{NodeRemapInfo};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import ds.dense_map.{DenseMap, dense_map_get, dense_map_len};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Thin error-latching wrapper around [ModuleBuilder] (Rust `TrmcEmitter`).
+///
+/// ## Fields
+/// - [b]: Wrapped module builder.
+/// - [err]: First recorded [ZirError], or `#none`.
+struct TrmcEmitter { b: ModuleBuilder, err: #none | #some(ZirError) }
+
+/// Creates an emitter over a fresh builder with no recorded error (`TrmcEmitter::new`).
+///
+/// ## Returns
+/// The new [TrmcEmitter].
+trmc_emitter_new() -> TrmcEmitter = TrmcEmitter(b: builder_new(), err: #none);
+
+/// Records [e] unless an earlier error is already held (`TrmcEmitter::record` on the `Err` path).
+///
+/// ## Params
+/// - [err]: Error state before the failed call.
+/// - [e]: Error returned by the failed builder call.
+///
+/// ## Returns
+/// An emitter on a fresh builder that keeps the first error.
+trmc_emitter_record(err: #none | #some(ZirError), e: ZirError) -> TrmcEmitter = TrmcEmitter(
+  b: builder_new(),
+  err: match err { #none -> #some(e), #some(_) -> err },
+);
+
+/// Looks up [old] in [vmap], latching `ZirError::ValueOutOfBounds` when it is missing
+/// (`TrmcEmitter::map_val`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [vmap]: Old-to-new value map.
+/// - [old]: Value of the source module.
+///
+/// ## Returns
+/// `(emitter, new_value)`; the value is 0 when [old] is unmapped.
+trmc_emitter_map_val(e: TrmcEmitter, vmap: DenseMap, old: ValueId) -> (TrmcEmitter, ValueId) {
+  match dense_map_get(vmap, old) {
+    #none -> match e.err {
+      #none -> (e with { err = #some(#valueOutOfBounds(old, dense_map_len(vmap))) }, 0),
+      #some(_) -> (e, 0),
+    },
+    v -> (e, v),
+  }
+}
+
+/// Sets the designated entry function (`TrmcEmitter::set_entry`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [fid]: Entry function.
+///
+/// ## Returns
+/// The updated emitter.
+trmc_emitter_set_entry(e: TrmcEmitter, fid: FuncId) -> TrmcEmitter {
+  err = e.err;
+  TrmcEmitter(b: builder_set_entry(e.b, fid), err:)
+}
+
+/// Begins a top-level function (`TrmcEmitter::begin_function`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [name]: Function name.
+/// - [params]: Parameter specs.
+/// - [exported]: Export flag.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, func, body, param_values)`; `(0, 0, [])` on error.
+trmc_emitter_begin_function(e: TrmcEmitter, name: SymId, params: [ParamSpec], exported: bool, span: Span) -> (
+  TrmcEmitter,
+  FuncId,
+  RegionId,
+  [ValueId],
+) {
+  err = e.err;
+  match builder_begin_function(e.b, name, params, exported, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, 0, []),
+    (b1, fid, body, pvals) -> (TrmcEmitter(b: b1, err:), fid, body, pvals),
+  }
+}
+
+/// Creates a region (`TrmcEmitter::create_region`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [kind]: Region kind.
+/// - [params]: Parameter specs.
+///
+/// ## Returns
+/// `(emitter, region, param_values)`; `(0, [])` on error.
+trmc_emitter_create_region(e: TrmcEmitter, kind: RegionKind, params: [ParamSpec]) -> (
+  TrmcEmitter,
+  RegionId,
+  [ValueId],
+) {
+  err = e.err;
+  match builder_create_region(e.b, kind, params) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, []),
+    (b1, rid, pvals) -> (TrmcEmitter(b: b1, err:), rid, pvals),
+  }
+}
+
+/// Sets the results of [region] (`TrmcEmitter::set_region_results`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Target region.
+/// - [results]: Result values.
+///
+/// ## Returns
+/// The updated emitter.
+trmc_emitter_set_region_results(e: TrmcEmitter, region: RegionId, results: [ValueId]) -> TrmcEmitter {
+  err = e.err;
+  match builder_set_region_results(e.b, region, results) {
+    #err(x) -> trmc_emitter_record(err, x),
+    b1 -> TrmcEmitter(b: b1, err:),
+  }
+}
+
+/// Attaches a keypath annotation (`TrmcEmitter::attach_keypath`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [kp]: Keypath annotation.
+///
+/// ## Returns
+/// The updated emitter.
+trmc_emitter_attach_keypath(e: TrmcEmitter, kp: ValueKeyPath) -> TrmcEmitter {
+  err = e.err;
+  match builder_attach_keypath(e.b, kp) {
+    #err(x) -> trmc_emitter_record(err, x),
+    b1 -> TrmcEmitter(b: b1, err:),
+  }
+}
+
+/// Attaches remap metadata without re-certification (`TrmcEmitter::push_remap`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [info]: Remap metadata.
+///
+/// ## Returns
+/// The updated emitter.
+trmc_emitter_push_remap(e: TrmcEmitter, info: NodeRemapInfo) -> TrmcEmitter {
+  err = e.err;
+  match builder_push_remap_unchecked(e.b, info) {
+    #err(x) -> trmc_emitter_record(err, x),
+    b1 -> TrmcEmitter(b: b1, err:),
+  }
+}
+
+/// Emits a `Const` node (`TrmcEmitter::emit_const`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [val]: Constant literal.
+/// - [fact]: Output fact.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, node, value)`; `(0, 0)` on error.
+trmc_emitter_emit_const(e: TrmcEmitter, region: RegionId, val: ConstVal, fact: EdgeFact, span: Span) -> (
+  TrmcEmitter,
+  NodeId,
+  ValueId,
+) {
+  err = e.err;
+  match builder_emit_const(e.b, region, val, fact, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, 0),
+    (b1, nid, vid) -> (TrmcEmitter(b: b1, err:), nid, vid),
+  }
+}
+
+/// Emits a `Prim` node (`TrmcEmitter::emit_prim`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [op]: Primitive operation.
+/// - [inputs]: Input values.
+/// - [fact]: Output fact.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, node, value)`; `(0, 0)` on error.
+trmc_emitter_emit_prim(
+  e: TrmcEmitter,
+  region: RegionId,
+  op: PrimOp,
+  inputs: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (TrmcEmitter, NodeId, ValueId) {
+  err = e.err;
+  match builder_emit_prim(e.b, region, op, inputs, fact, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, 0),
+    (b1, nid, vid) -> (TrmcEmitter(b: b1, err:), nid, vid),
+  }
+}
+
+/// Emits a `LoadParam` node (`TrmcEmitter::emit_load_param`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [index]: Parameter index.
+/// - [fact]: Output fact.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, node, value)`; `(0, 0)` on error.
+trmc_emitter_emit_load_param(e: TrmcEmitter, region: RegionId, index: int, fact: EdgeFact, span: Span) -> (
+  TrmcEmitter,
+  NodeId,
+  ValueId,
+) {
+  err = e.err;
+  match builder_emit_load_param(e.b, region, index, fact, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, 0),
+    (b1, nid, vid) -> (TrmcEmitter(b: b1, err:), nid, vid),
+  }
+}
+
+/// Emits an `Apply` node (`TrmcEmitter::emit_apply`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [target]: Call target.
+/// - [inputs]: Argument values.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, node, outputs)`; `(0, [])` on error.
+trmc_emitter_emit_apply(
+  e: TrmcEmitter,
+  region: RegionId,
+  target: ApplyTarget,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (TrmcEmitter, NodeId, [ValueId]) {
+  err = e.err;
+  match builder_emit_apply(e.b, region, target, inputs, out_facts, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, []),
+    (b1, nid, outs) -> (TrmcEmitter(b: b1, err:), nid, outs),
+  }
+}
+
+/// Emits a `PortCall` node (`TrmcEmitter::emit_port_call`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [port]: Port symbol.
+/// - [op]: Port operation.
+/// - [inputs]: Input values.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, node, outputs)`; `(0, [])` on error.
+trmc_emitter_emit_port_call(
+  e: TrmcEmitter,
+  region: RegionId,
+  port: SymId,
+  op: PortOp,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (TrmcEmitter, NodeId, [ValueId]) {
+  err = e.err;
+  match builder_emit_port_call(e.b, region, port, op, inputs, out_facts, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, []),
+    (b1, nid, outs) -> (TrmcEmitter(b: b1, err:), nid, outs),
+  }
+}
+
+/// Emits a `Return` node (`TrmcEmitter::emit_return`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [inputs]: Returned values.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, node)`; node 0 on error.
+trmc_emitter_emit_return(e: TrmcEmitter, region: RegionId, inputs: [ValueId], span: Span) -> (
+  TrmcEmitter,
+  NodeId,
+) {
+  err = e.err;
+  match builder_emit_return(e.b, region, inputs, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0),
+    (b1, nid) -> (TrmcEmitter(b: b1, err:), nid),
+  }
+}
+
+/// Emits a `Lambda` node (`TrmcEmitter::emit_lambda`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [body]: Lambda body region.
+/// - [param_count]: Declared parameter count.
+/// - [result_count]: Declared result count.
+/// - [captures]: Captured values.
+/// - [out_fact]: Output fact.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, node, value)`; `(0, 0)` on error.
+trmc_emitter_emit_lambda(
+  e: TrmcEmitter,
+  region: RegionId,
+  body: RegionId,
+  param_count: int,
+  result_count: int,
+  captures: [ValueId],
+  out_fact: EdgeFact,
+  span: Span,
+) -> (TrmcEmitter, NodeId, ValueId) {
+  err = e.err;
+  match builder_emit_lambda(e.b, region, body, param_count, result_count, captures, out_fact, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, 0),
+    (b1, nid, vid) -> (TrmcEmitter(b: b1, err:), nid, vid),
+  }
+}
+
+/// Emits a `Gamma` node (`TrmcEmitter::emit_gamma`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [pred]: Predicate value.
+/// - [forwarded]: Values forwarded into every branch.
+/// - [branches]: Branch regions.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, node, outputs)`; `(0, [])` on error.
+trmc_emitter_emit_gamma(
+  e: TrmcEmitter,
+  region: RegionId,
+  pred: ValueId,
+  forwarded: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (TrmcEmitter, NodeId, [ValueId]) {
+  err = e.err;
+  match builder_emit_gamma(e.b, region, pred, forwarded, branches, out_facts, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, []),
+    (b1, nid, outs) -> (TrmcEmitter(b: b1, err:), nid, outs),
+  }
+}
+
+/// Emits a `Theta` node (`TrmcEmitter::emit_theta`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [body]: Loop body region.
+/// - [inits]: Initial loop-carried values.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, node, outputs)`; `(0, [])` on error.
+trmc_emitter_emit_theta(
+  e: TrmcEmitter,
+  region: RegionId,
+  body: RegionId,
+  inits: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (TrmcEmitter, NodeId, [ValueId]) {
+  err = e.err;
+  match builder_emit_theta(e.b, region, body, inits, out_facts, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, []),
+    (b1, nid, outs) -> (TrmcEmitter(b: b1, err:), nid, outs),
+  }
+}
+
+/// Emits an `ElseHandle` node (`TrmcEmitter::emit_else_handle`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [body]: Guarded body region.
+/// - [arms]: Failure-atom handler arms.
+/// - [default_arm]: Optional default handler region.
+/// - [inputs]: Input values.
+/// - [out_facts]: Output facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, node, outputs)`; `(0, [])` on error.
+trmc_emitter_emit_else_handle(
+  e: TrmcEmitter,
+  region: RegionId,
+  body: RegionId,
+  arms: [ElseArm],
+  default_arm: OptRegionId,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (TrmcEmitter, NodeId, [ValueId]) {
+  err = e.err;
+  match builder_emit_else_handle(e.b, region, body, arms, default_arm, inputs, out_facts, span) {
+    #err(x) -> (trmc_emitter_record(err, x), 0, []),
+    (b1, nid, outs) -> (TrmcEmitter(b: b1, err:), nid, outs),
+  }
+}
+
+/// Consumes [e] and returns the built module, or the first recorded error wrapped as
+/// `ReuseLoopError::InvalidZir` (`TrmcEmitter::finish`).
+///
+/// ## Params
+/// - [e]: Emitter.
+///
+/// ## Returns
+/// The built [ZirModule], or `#err(#invalidZir(first_error))`.
+trmc_emitter_finish(e: TrmcEmitter) -> ZirModule | #err(ReuseLoopError) = match e.err {
+  #some(x) -> #err(#invalidZir(x)),
+  #none -> builder_finish(e.b),
+};

@@ -1,0 +1,356 @@
+//! Bounds-checked binary decoders for [EdgeFact] records, [CostHint]s, and [DomainSummary] refinements.
+//!
+//! Part of the 1-to-1 port of `crates/zed-zir/src/codec_bin_dec.rs` (`read_edge_fact`, `read_cost_hint`,
+//! `read_domain`), split out to keep each file within the size limit. Every tag byte is checked and every
+//! unknown tag reports its own offset.
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin_dec.rs
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_read_bool,
+  bin_reader_read_count,
+  bin_reader_read_int,
+  bin_reader_read_opt_int,
+  bin_reader_read_slice,
+  bin_reader_read_u32,
+  bin_reader_read_u64,
+  bin_reader_read_u8,
+};
+
+import zir.codec_bin_dec_reader_types.{read_type};
+
+import zir.error.{CodecError};
+
+import zir.facts.{
+  AliasClass,
+  Congruence,
+  CostHint,
+  DomainSummary,
+  EdgeFact,
+  FactAddress,
+  IntInterval,
+  OptCongruence,
+  OptDomainSummary,
+  OptFactAddress,
+  OptFiniteSet,
+  OptInterval,
+  Purity,
+};
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId};
+
+/// Reads one edge fact: type, optional domain, alias, purity, cost, and optional fact address.
+///
+/// ## Params
+/// - [r]: Reader positioned at the fact.
+/// - [syms]: Local symbol table for symbols inside the type.
+///
+/// ## Returns
+/// `(reader, fact)`.
+///
+/// ## Fails
+/// Truncation, type, and `#unknownTag(offset, what, tag)` errors.
+read_edge_fact(r: BinReader, syms: [SymId]) -> (BinReader, EdgeFact) | #err(CodecError) {
+  match read_type(r, syms) {
+    #err(e) -> #err(e),
+    (r1, ty) -> match read_opt_domain(r1) {
+      #err(e) -> #err(e),
+      (r2, domain) -> match read_alias(r2) {
+        #err(e) -> #err(e),
+        (r3, alias) -> match read_purity(r3) {
+          #err(e) -> #err(e),
+          (r4, purity) -> match read_cost_hint(r4) {
+            #err(e) -> #err(e),
+            (r5, cost) -> match read_fact_addr(r5) {
+              #err(e) -> #err(e),
+              (r6, fact_addr) -> (r6, EdgeFact(ty:, domain:, alias:, purity:, cost:, fact_addr:)),
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Reads the optional domain tag (`0` none, `1` present) and its payload.
+///
+/// ## Params
+/// - [r]: Reader positioned at the tag.
+///
+/// ## Returns
+/// `(reader, domain)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "opt_domain", tag)`; domain payload errors.
+local read_opt_domain(r: BinReader) -> (BinReader, OptDomainSummary) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> (r1, #none),
+      1 -> match read_domain(r1) { #err(e) -> #err(e), (r2, d) -> (r2, d) },
+      _ -> #err(#unknownTag(r.pos, "opt_domain", tag)),
+    },
+  }
+}
+
+/// Reads an alias class tag (`0..=4`), with a region handle for tag `4`.
+///
+/// ## Params
+/// - [r]: Reader positioned at the tag.
+///
+/// ## Returns
+/// `(reader, alias)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "alias", tag)`; truncation errors.
+local read_alias(r: BinReader) -> (BinReader, AliasClass) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> (r1, #unknown),
+      1 -> (r1, #unique),
+      2 -> (r1, #shared),
+      3 -> (r1, #borrowed),
+      4 -> match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, rid) -> (r2, #region(rid)) },
+      _ -> #err(#unknownTag(r.pos, "alias", tag)),
+    },
+  }
+}
+
+/// Reads a purity tag (`0` pure, `1` read-only, `2` impure).
+///
+/// ## Params
+/// - [r]: Reader positioned at the tag.
+///
+/// ## Returns
+/// `(reader, purity)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "purity", tag)`; truncation errors.
+local read_purity(r: BinReader) -> (BinReader, Purity) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> (r1, #pure),
+      1 -> (r1, #readOnly),
+      2 -> (r1, #impure),
+      _ -> #err(#unknownTag(r.pos, "purity", tag)),
+    },
+  }
+}
+
+/// Reads the optional 32-byte fact address (`0` none, `1` followed by the digest bytes).
+///
+/// ## Params
+/// - [r]: Reader positioned at the tag.
+///
+/// ## Returns
+/// `(reader, fact_addr)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "fact_addr", tag)`; truncation errors.
+local read_fact_addr(r: BinReader) -> (BinReader, OptFactAddress) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> (r1, #none),
+      1 -> match bin_reader_read_slice(r1, 32) {
+        #err(e) -> #err(e),
+        (r2, raw) -> (r2, FactAddress(digest: Digest(bytes: raw))),
+      },
+      _ -> #err(#unknownTag(r.pos, "fact_addr", tag)),
+    },
+  }
+}
+
+/// Reads the four `u64` fields and flag of a `#workSpan` cost hint and checks its bounds.
+///
+/// ## Params
+/// - [r]: Reader positioned after the tag byte.
+/// - [cost_off]: Offset of the tag byte.
+///
+/// ## Returns
+/// `(reader, cost)`.
+///
+/// ## Fails
+/// `#unknownTag(cost_off, "cost work_lb/depth_ub > work_ub", 5)` when a lower bound exceeds `work_ub`;
+/// truncation errors.
+local read_work_span(r: BinReader, cost_off: int) -> (BinReader, CostHint) | #err(CodecError) {
+  match bin_reader_read_u64(r) {
+    #err(e) -> #err(e),
+    (r1, work_lb) -> match bin_reader_read_u64(r1) {
+      #err(e) -> #err(e),
+      (r2, work_ub) -> match bin_reader_read_u64(r2) {
+        #err(e) -> #err(e),
+        (r3, depth_ub) -> match bin_reader_read_u64(r3) {
+          #err(e) -> #err(e),
+          (r4, alloc_ub) -> match bin_reader_read_bool(r4) {
+            #err(e) -> #err(e),
+            // Both the work lower bound and the depth must not exceed the work upper bound.
+            (r5, super_constant) -> if work_lb > work_ub || depth_ub > work_ub {
+              #err(#unknownTag(cost_off, "cost work_lb/depth_ub > work_ub", 5))
+            } else { (r5, #workSpan(work_lb, work_ub, depth_ub, alloc_ub, super_constant)) },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Reads a cost hint tag (`0..=5`) and its payload.
+///
+/// ## Params
+/// - [r]: Reader positioned at the tag.
+///
+/// ## Returns
+/// `(reader, cost)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "cost", tag)`; work-span bound and truncation errors.
+read_cost_hint(r: BinReader) -> (BinReader, CostHint) | #err(CodecError) {
+  cost_off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> (r1, #unknown),
+      1 -> match bin_reader_read_u64(r1) { #err(e) -> #err(e), (r2, c) -> (r2, #constant(c)) },
+      2 -> (r1, #linear),
+      3 -> (r1, #linearLog),
+      4 -> match bin_reader_read_u64(r1) {
+        #err(e) -> #err(e),
+        (r2, work) -> match bin_reader_read_u64(r2) {
+          #err(e) -> #err(e),
+          (r3, alloc) -> (r3, #bounded(work, alloc)),
+        },
+      },
+      5 -> read_work_span(r1, cost_off),
+      _ -> #err(#unknownTag(cost_off, "cost", tag)),
+    },
+  }
+}
+
+/// Reads the optional interval (`0` none, `1` followed by optional `lo` and `hi`).
+///
+/// ## Params
+/// - [r]: Reader positioned at the tag.
+///
+/// ## Returns
+/// `(reader, interval)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "opt_interval", tag)`; integer errors.
+local read_opt_interval(r: BinReader) -> (BinReader, OptInterval) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> (r1, #none),
+      1 -> match bin_reader_read_opt_int(r1) {
+        #err(e) -> #err(e),
+        (r2, lo) -> match bin_reader_read_opt_int(r2) {
+          #err(e) -> #err(e),
+          (r3, hi) -> (r3, IntInterval(lo:, hi:)),
+        },
+      },
+      _ -> #err(#unknownTag(r.pos, "opt_interval", tag)),
+    },
+  }
+}
+
+/// Reads the optional congruence (`0` none, `1` followed by `rem` and `modulus`).
+///
+/// ## Params
+/// - [r]: Reader positioned at the tag.
+///
+/// ## Returns
+/// `(reader, congruence)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "opt_congruence", tag)`; integer errors.
+local read_opt_congruence(r: BinReader) -> (BinReader, OptCongruence) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> (r1, #none),
+      1 -> match bin_reader_read_int(r1) {
+        #err(e) -> #err(e),
+        (r2, rem) -> match bin_reader_read_int(r2) {
+          #err(e) -> #err(e),
+          (r3, modulus) -> (r3, Congruence(rem:, modulus:)),
+        },
+      },
+      _ -> #err(#unknownTag(r.pos, "opt_congruence", tag)),
+    },
+  }
+}
+
+/// Reads the optional finite set (`0` none, `1` followed by a count and that many integers).
+///
+/// ## Params
+/// - [r]: Reader positioned at the tag.
+///
+/// ## Returns
+/// `(reader, finite_set)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "opt_finite_set", tag)`; count bound (2 bytes per item) and integer errors.
+local read_opt_finite_set(r: BinReader) -> (BinReader, OptFiniteSet) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> (r1, #none),
+      1 -> match bin_reader_read_count(r1, 2) {
+        #err(e) -> #err(e),
+        (r2, count) -> {
+          res = loop i {
+            initial .rd = r2;
+            initial .items: [int] = [];
+            initial .ok = true;
+            initial .err_v: CodecError = #invalidMagic;
+            while i < count && ok;
+            match bin_reader_read_int(rd) {
+              #err(e) -> {
+                ok' = false;
+                err_v' = e;
+              },
+              (r3, v) -> {
+                rd' = r3;
+                items' = items.push(v);
+              },
+            };
+          };
+          if res.ok { (res.rd, #some(res.items)) } else { #err(res.err_v) }
+        },
+      },
+      _ -> #err(#unknownTag(r.pos, "opt_finite_set", tag)),
+    },
+  }
+}
+
+/// Reads a domain summary: bottom flag, then optional interval, congruence, and finite set.
+///
+/// ## Params
+/// - [r]: Reader positioned at the bottom flag.
+///
+/// ## Returns
+/// `(reader, domain)`.
+///
+/// ## Fails
+/// Boolean, tag, count, and integer errors.
+read_domain(r: BinReader) -> (BinReader, DomainSummary) | #err(CodecError) {
+  match bin_reader_read_bool(r) {
+    #err(e) -> #err(e),
+    (r1, is_bottom) -> match read_opt_interval(r1) {
+      #err(e) -> #err(e),
+      (r2, interval) -> match read_opt_congruence(r2) {
+        #err(e) -> #err(e),
+        (r3, congruence) -> match read_opt_finite_set(r3) {
+          #err(e) -> #err(e),
+          (r4, finite_set) -> (r4, DomainSummary(interval:, congruence:, finite_set:, is_bottom:)),
+        },
+      },
+    },
+  }
+}

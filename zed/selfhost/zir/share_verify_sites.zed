@@ -1,0 +1,204 @@
+//! Function-summary and promotion-site checks for `zir.share_verify`, mirroring `verify_func_summaries` and
+//! `verify_promote_sites` in `crates/zed-zir/src/share_verify.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/share_verify.rs
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.share.{
+  PromoteSite,
+  ShareMode,
+  promote_site_cmp,
+  share_mode_is_local,
+  share_mode_tag,
+  share_plan_func_summary,
+};
+
+import zir.share_error.{ShareError};
+
+import zir.share_promote.{collect_required_promote_sites};
+
+import zir.share_verify_ctx.{ShareCheck, VerifyCtx, verify_check_of, verify_mode};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{ValueId};
+
+/// Tests two mode lists for equality.
+///
+/// ## Params
+/// - [a]: Left modes.
+/// - [b]: Right modes.
+///
+/// ## Returns
+/// `true` iff the lists have equal length and equal elements.
+local modes_eq(a: [ShareMode], b: [ShareMode]) -> bool = a.len == b.len
+  && loop i {
+    initial same = true;
+    while i < a.len && same;
+    same' = share_mode_tag(a[i] else #outOfBounds -> #local)
+      == share_mode_tag(b[i] else #outOfBounds -> #local);
+    same
+  };
+
+/// Maps each value of [vals] to its planned mode.
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [vals]: Values to map.
+///
+/// ## Returns
+/// One mode per value.
+local modes_of(c: VerifyCtx, vals: [ValueId]) -> [ShareMode] = loop i {
+  initial out: [ShareMode] = [];
+  while i < vals.len;
+  out' = out.push(verify_mode(c, get_int(vals, i, -1)));
+  out
+};
+
+/// Checks every function summary against its body's planned modes, parallel reachability, and SCC index (Rust
+/// `verify_func_summaries`).
+///
+/// ## Params
+/// - [c]: Verification context.
+///
+/// ## Returns
+/// `#ok` when every summary matches.
+///
+/// ## Fails
+/// `#funcSummaryMismatch(func, reason)` for the first mismatch.
+verify_func_summaries(c: VerifyCtx) -> ShareCheck = verify_check_of(
+  loop fid {
+    initial err: #none | #some(ShareError) = #none;
+    while fid < c.m.funcs.len && match err { #none -> true, _ -> false };
+    err' = match share_plan_func_summary(c.plan, fid) {
+      #none -> #some(#funcSummaryMismatch(fid, "missing function summary entry")),
+      #some(sum) -> {
+        body = match c.m.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+        match c.m.regions[body] {
+          // A function whose body does not exist is skipped (Rust `continue`).
+          #outOfBounds -> #none,
+          breg -> if !modes_eq(sum.param_modes, modes_of(c, breg.params)) {
+            #some(#funcSummaryMismatch(fid, "param_modes disagrees with function body params"))
+          } else if !modes_eq(sum.result_modes, modes_of(c, breg.results)) {
+            #some(#funcSummaryMismatch(fid, "result_modes disagrees with function body results"))
+          } else if sum.may_run_in_parallel != get_bool(c.meta.func_parallel, fid, false) {
+            #some(#funcSummaryMismatch(fid, "may_run_in_parallel disagrees with call-graph reachability"))
+          } else if sum.call_scc != get_int(c.meta.func_scc, fid, -1) {
+            #some(#funcSummaryMismatch(fid, "call_scc disagrees with Tarjan SCC index"))
+          } else { #none },
+        }
+      },
+    };
+    err
+  },
+);
+
+/// Tests membership of [s] in the strictly sorted [xs] by binary search (Rust `binary_search(..).is_ok()`).
+///
+/// ## Params
+/// - [xs]: Sorted sites.
+/// - [s]: Probe site.
+///
+/// ## Returns
+/// `true` iff [s] occurs in [xs].
+local sites_contain(xs: [PromoteSite], s: PromoteSite) -> bool {
+  (lo, _hi) = loop it {
+    initial lo = 0;
+    initial hi = xs.len;
+    while lo < hi;
+    mid = lo + (hi - lo) / 2;
+    below = promote_site_cmp(xs[mid] else #outOfBounds -> s, s) < 0;
+    (lo', hi') = if below then (mid + 1, hi) else (lo, mid);
+    (lo, hi)
+  };
+  lo < xs.len && promote_site_cmp(xs[lo] else #outOfBounds -> s, s) == 0
+}
+
+/// Checks the plan's promotion sites: strictly sorted, in range, boxed, shared, every required site present,
+/// and no extra site (Rust `verify_promote_sites`).
+///
+/// ## Params
+/// - [c]: Verification context.
+///
+/// ## Returns
+/// `#ok` when the site list equals the required list.
+///
+/// ## Fails
+/// `#invalidPromoteSite(site, reason)` or `#missingPromoteSite(site)`.
+verify_promote_sites(c: VerifyCtx) -> ShareCheck {
+  xs = c.plan.promote_to_atomic;
+  dummy = PromoteSite(region: -1, node: #none, slot: -1, value: -1, kind: #parallelRegionEntry);
+  e1 = loop i {
+    initial err: #none | #some(ShareError) = #none;
+    while i + 1 < xs.len && match err { #none -> true, _ -> false };
+    a = xs[i] else #outOfBounds -> dummy;
+    b = xs[i + 1] else #outOfBounds -> dummy;
+    if promote_site_cmp(a, b) >= 0 {
+      err' = #some(#invalidPromoteSite(b, "promote_to_atomic must be strictly sorted and deduplicated"));
+    };
+    err
+  };
+  e2 = loop i {
+    initial err = e1;
+    while i < xs.len && match err { #none -> true, _ -> false };
+    site = xs[i] else #outOfBounds -> dummy;
+    err' = match c.m.values[site.value] {
+      #outOfBounds -> #some(#invalidPromoteSite(site, "value out of bounds")),
+      _ -> if !value_needs_rc(c.m, site.value) {
+        #some(#invalidPromoteSite(site, "unboxed scalar value needs no atomic promotion"))
+      } else if share_mode_is_local(verify_mode(c, site.value)) {
+        #some(#invalidPromoteSite(site, "promoted value is still marked Local"))
+      } else { #none },
+    };
+    err
+  };
+  match e2 { #some(e) -> #err(e), #none -> check_required_sites(c, xs, dummy) }
+}
+
+/// Compares the plan's sites with the re-derived required sites (second half of `verify_promote_sites`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [xs]: Plan sites (already checked sorted).
+/// - [dummy]: Site returned for out-of-range reads.
+///
+/// ## Returns
+/// `#ok` when the two lists match.
+///
+/// ## Fails
+/// `#missingPromoteSite` for the first required site absent from the plan, then `#invalidPromoteSite` for the
+/// first plan site that is not required.
+local check_required_sites(c: VerifyCtx, xs: [PromoteSite], dummy: PromoteSite) -> ShareCheck {
+  all_vals = loop v {
+    initial out: [ValueId] = [];
+    while v < c.m.values.len;
+    out' = out.push(v);
+    out
+  };
+  required = collect_required_promote_sites(c.m, c.roots, c.meta, modes_of(c, all_vals));
+  missing = loop i {
+    initial err: #none | #some(ShareError) = #none;
+    while i < required.len && match err { #none -> true, _ -> false };
+    req = required[i] else #outOfBounds -> dummy;
+    if !sites_contain(xs, req) {
+      err' = #some(#missingPromoteSite(req));
+    };
+    err
+  };
+  // Extra sites are searched only when the lengths differ, as in the Rust code.
+  extra = if xs.len == required.len { missing } else {
+    loop i {
+      initial err = missing;
+      while i < xs.len && match err { #none -> true, _ -> false };
+      site = xs[i] else #outOfBounds -> dummy;
+      if !sites_contain(required, site) {
+        err' = #some(
+          #invalidPromoteSite(site, "unexpected promotion site not required by any share boundary"),
+        );
+      };
+      err
+    }
+  };
+  verify_check_of(extra)
+}

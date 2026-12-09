@@ -1,0 +1,399 @@
+//! Per-node stepping for the strictly iterative RVSDG frame-stack virtual machine executing lowered
+//! `PatchLoweredIr` regions (`zed/selfhost/zir/patch_interp/vm_core.zed`).
+//!
+//! Mirrors lines 50-59 and 231-496 of `crates/zed-zir/src/patch_interp.rs` 1-to-1: `Frame`, `ThetaState`,
+//! `step_node`, `step_gamma_node`, `step_indirect_apply`, `bind_region_params`, `bind_node_outputs`,
+//! `read_val`, and `read_vals`. The driver loop `run_region` and the iteration and depth limits live in
+//! [zir.patch_interp.vm_run].
+//!
+//! Mirrors: crates/zed-zir/src/patch_interp.rs
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ZirModule,
+  zir_const_val,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{IdSpan, id_span_empty};
+
+import zir.patch_eval.val.{sorted_set_contains};
+
+import zir.patch_interp.prims.{eval_prim};
+
+import zir.patch_interp.types.{
+  InterpAtomMap,
+  OptVmVal,
+  VmClosure,
+  VmVal,
+  VmValRes,
+  VmValsRes,
+  vm_map_get,
+  vm_val_sentinel,
+};
+
+import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
+
+import span.types.{span_synthetic};
+
+import intern.interner.{sym_id};
+
+import num.int.{I64_MAX, I64_MIN};
+
+/// Iteration counter and body region tracked for an active `Theta` loop frame.
+///
+/// ## Fields
+/// - [body]: `ThetaBody` `RegionId`.
+/// - [iters]: completed loop iterations so far.
+struct ThetaState { body: int, iters: int }
+
+/// Optional [ThetaState] (`#none` for non-loop frames, `#some` for `Theta` bodies).
+type OptThetaState = #none | #some(ThetaState);
+
+/// Single activation frame on the iterative VM frame stack.
+///
+/// ## Fields
+/// - [region]: active `RegionId`.
+/// - [cursor]: index of the next node to step inside `region.nodes`.
+/// - [theta_loop]: `#some(ThetaState)` when executing a `Theta` body.
+struct Frame { region: int, cursor: int, theta_loop: OptThetaState }
+
+/// Optional child [Frame] pushed onto the frame stack after stepping a node.
+type OptFrame = #none | #some(Frame);
+
+/// Result of binding values into the VM's dense SSA value table.
+type BindRes = #ok([OptVmVal]) | #err(PatchPlanError);
+
+/// Result payload of stepping one RVSDG node (`vals`, optional child [Frame]).
+///
+/// ## Fields
+/// - [vals]: updated SSA value table.
+/// - [child]: optional child [Frame] to enter next.
+struct StepOut { vals: [OptVmVal], child: OptFrame }
+
+/// Result of stepping one RVSDG node.
+type StepRes = #ok(StepOut) | #err(PatchPlanError);
+
+/// Returns a default [Region] used as the fallback value of unreachable bounds checks.
+local region_sentinel() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Returns a default [Node] used as the fallback value of unreachable bounds checks.
+local node_sentinel() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Returns a default [FuncDef] used as the fallback value of unreachable bounds checks.
+local func_sentinel() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+
+/// Wraps a [BindRes] into a synchronous [StepRes] with `#none` child frame.
+local bind_as_sync(res: BindRes) -> StepRes = match res {
+  #err(e) -> #err(e),
+  #ok(nv) -> #ok(StepOut(vals: nv, child: #none)),
+};
+
+/// Wraps a [BindRes] into a [StepRes] entering child [frame].
+local bind_as_child(res: BindRes, frame: Frame) -> StepRes = match res {
+  #err(e) -> #err(e),
+  #ok(nv) -> #ok(StepOut(vals: nv, child: #some(frame))),
+};
+
+/// Reads a single assigned `ValueId` from [vals], failing if unset or out of bounds.
+///
+/// ## Params
+/// - [vals]: dense SSA value table.
+/// - [vid]: `ValueId` index.
+///
+/// ## Returns
+/// `#ok(VmVal)` or `#err(#eval("unassigned ValueId in patch VM"))`.
+read_val(vals: [OptVmVal], vid: int) -> VmValRes = if vid < 0 || vid >= vals.len then #err(
+  patch_eval_err("unassigned ValueId in patch VM"),
+) else match vals[vid] else #outOfBounds -> #none {
+  #some(v) -> #ok(v),
+  #none -> #err(patch_eval_err("unassigned ValueId in patch VM")),
+};
+
+/// Reads `ids[start..ids.len]` from [vals], stopping at the first unassigned value.
+local read_vals_from(vals: [OptVmVal], ids: [int], start: int) -> VmValsRes {
+  st = loop {
+    initial idx = start;
+    initial .out: [VmVal] = [];
+    initial .failed = false;
+    initial .err: PatchPlanError = patch_eval_err("unassigned ValueId in patch VM");
+    while idx < ids.len && !failed;
+    // Fetch each SSA edge value in exact operand order.
+    match read_val(vals, ids[idx] else #outOfBounds -> -1) {
+      #ok(v) -> {
+        out' = out.push(v);
+        idx' = idx + 1;
+      },
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(st.out)
+}
+
+/// Reads every `ValueId` in [ids] from [vals] in order.
+///
+/// ## Params
+/// - [vals]: dense SSA value table.
+/// - [ids]: slice of `ValueId` indices.
+///
+/// ## Returns
+/// `#ok([VmVal])` or `#err(PatchPlanError)`.
+read_vals(vals: [OptVmVal], ids: [int]) -> VmValsRes = read_vals_from(vals, ids, 0);
+
+/// Writes paired `(ids[i], items[i])` into dense table [vals] linearly (`RC=1`).
+local bind_id_list(ids: [int], items: [VmVal], vals: [OptVmVal]) -> BindRes {
+  st = loop i {
+    initial .cur = vals;
+    initial .failed = false;
+    initial .err: PatchPlanError = patch_eval_err("ValueId out of bounds in patch VM");
+    while i < ids.len && !failed;
+    vid = ids[i] else #outOfBounds -> -1;
+    v = items[i] else #outOfBounds -> vm_val_sentinel();
+    if vid >= 0 && vid < cur.len {
+      // Bounds checked above so `cur` stays at RC=1 during linear in-place update.
+      cur' = cur.set(vid, #some(v)) else #outOfBounds -> [];
+    } else {
+      failed' = true;
+      err' = patch_eval_err("ValueId out of bounds in patch VM");
+    };
+  };
+  if st.failed then #err(st.err) else #ok(st.cur)
+}
+
+/// Binds entry parameters [params] for region [rid] into [vals].
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [rid]: target `RegionId`.
+/// - [params]: runtime parameter values matching `region.params.len`.
+/// - [vals]: dense SSA value table.
+///
+/// ## Returns
+/// `#ok(next_vals)` or `#err(PatchPlanError)`.
+bind_region_params(module: ZirModule, rid: int, params: [VmVal], vals: [OptVmVal]) -> BindRes = if rid < 0
+  || rid >= module.regions.len { #err(patch_eval_err("region out of bounds")) } else {
+  reg = module.regions[rid] else #outOfBounds -> region_sentinel();
+  if reg.params.len != params.len then #err(patch_eval_err("region param arity mismatch")) else bind_id_list(
+    reg.params,
+    params,
+    vals,
+  )
+};
+
+/// Binds output values [outs] for node [nid] into [vals].
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [nid]: target `NodeId`.
+/// - [outs]: runtime output values matching `node_outputs(nid).len`.
+/// - [vals]: dense SSA value table.
+///
+/// ## Returns
+/// `#ok(next_vals)` or `#err(PatchPlanError)`.
+bind_node_outputs(
+  module: ZirModule,
+  nid: int,
+  outs: [VmVal],
+  vals: [OptVmVal],
+) -> BindRes = match zir_node_outputs(module, nid) {
+  #none -> #err(patch_eval_err("node outputs out of bounds")),
+  #some(out_ids) -> if out_ids.len != outs.len then #err(
+    patch_eval_err("node output arity mismatch"),
+  ) else bind_id_list(out_ids, outs, vals),
+};
+
+/// Steps a `NodeKind::Gamma` branch dispatch node, entering the selected branch region.
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [branches]: `IdSpan` into `module.region_pool`.
+/// - [inputs]: input `ValueId`s (`inputs[0]` predicate, `inputs[1..]` forwarded).
+/// - [vals]: dense SSA value table.
+///
+/// ## Returns
+/// `#ok(StepOut)` with `#some(child_frame)` or `#err(PatchPlanError)`.
+step_gamma_node(
+  module: ZirModule,
+  branches: IdSpan,
+  inputs: [int],
+  vals: [OptVmVal],
+) -> StepRes = if inputs.len == 0 { #err(patch_eval_err("Gamma predicate is not Bool")) } else {
+  match read_val(vals, inputs[0] else #outOfBounds -> -1) {
+    #err(e) -> #err(e),
+    #ok(pv) -> match pv {
+      #boolVal(b) -> {
+        // `false -> branch 0`, `true -> branch 1` matching ZIR Gamma convention.
+        idx = if b then 1 else 0;
+        match zir_region_pool_slice(module, branches) {
+          #none -> #err(patch_eval_err("Gamma branches out of bounds")),
+          #some(brs) -> if idx >= brs.len { #err(patch_eval_err("Gamma branch index out of bounds")) } else {
+            br = brs[idx] else #outOfBounds -> -1;
+            match read_vals_from(vals, inputs, 1) {
+              #err(e) -> #err(e),
+              #ok(fwd) -> bind_as_child(
+                bind_region_params(module, br, fwd, vals),
+                Frame(region: br, cursor: 0, theta_loop: #none),
+              ),
+            }
+          },
+        }
+      },
+      _ -> #err(patch_eval_err("Gamma predicate is not Bool")),
+    },
+  }
+};
+
+/// Invokes a host base function or ZIR closure on evaluated [call_args].
+local dispatch_indirect_callee(
+  module: ZirModule,
+  nid: int,
+  callee: VmVal,
+  call_args: [VmVal],
+  vals: [OptVmVal],
+) -> StepRes = match callee {
+  #hostBaseFn(hf) -> if call_args.len != 1 {
+    #err(patch_eval_err("HostBaseFn expects single Int key"))
+  } else {
+    match call_args[0] else #outOfBounds -> vm_val_sentinel() {
+      #intVal(key) -> if sorted_set_contains(hf.divergent_keys, key) {
+        #err(patch_eval_err("forced evaluation of divergent base function key"))
+      } else {
+        // Return `(true, val)` on hit or `(false, dummy_atom)` when absent.
+        pair: VmVal = match vm_map_get(hf.base, key) {
+          #some(v) -> #tupleVal([#boolVal(true), v]),
+          #none -> #tupleVal([#boolVal(false), #atomVal(hf.dummy_atom)]),
+        };
+        bind_as_sync(bind_node_outputs(module, nid, [pair], vals))
+      },
+      _ -> #err(patch_eval_err("HostBaseFn expects single Int key")),
+    }
+  },
+  #closure(clo) -> if call_args.len != clo.param_count {
+    #err(patch_eval_err("Closure call argument arity mismatch"))
+  } else {
+    // Append captured environment values after explicit call arguments.
+    reg_params = loop i {
+      initial .acc = call_args;
+      while i < clo.captures.len;
+      acc' = acc.push(clo.captures[i] else #outOfBounds -> vm_val_sentinel());
+    }.acc;
+    bind_as_child(
+      bind_region_params(module, clo.body, reg_params, vals),
+      Frame(region: clo.body, cursor: 0, theta_loop: #none),
+    )
+  },
+  _ -> #err(patch_eval_err("Indirect Apply callee is not callable")),
+};
+
+/// Steps an indirect application (`HostBaseFn` table lookup or `Closure` region entry).
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [nid]: `NodeId` of the indirect `Apply`.
+/// - [inputs]: input `ValueId`s (`inputs[0]` callee, `inputs[1..]` call arguments).
+/// - [vals]: dense SSA value table.
+///
+/// ## Returns
+/// `#ok(StepOut)` or `#err(PatchPlanError)`.
+step_indirect_apply(module: ZirModule, nid: int, inputs: [int], vals: [OptVmVal]) -> StepRes = if inputs.len
+  == 0 { #err(patch_eval_err("Indirect Apply missing callee")) } else {
+  match read_val(vals, inputs[0] else #outOfBounds -> -1) {
+    #err(e) -> #err(e),
+    #ok(callee) -> match read_vals_from(vals, inputs, 1) {
+      #err(e) -> #err(e),
+      #ok(call_args) -> dispatch_indirect_callee(module, nid, callee, call_args, vals),
+    },
+  }
+};
+
+/// Steps a single `NodeKind::Const` node, binding its literal into [vals].
+local step_const_node(
+  module: ZirModule,
+  nid: int,
+  cid: int,
+  vals: [OptVmVal],
+) -> StepRes = match zir_const_val(module, cid) {
+  #none -> #err(patch_eval_err("const out of bounds")),
+  #some(c) -> {
+    vr: VmValRes = match c {
+      #bool(b) -> #ok(#boolVal(b)),
+      #int(i) -> if i < I64_MIN || i > I64_MAX {
+        #err(patch_eval_err("integer constant outside i64 patch domain"))
+      } else { #ok(#intVal(i)) },
+      #atom(s) -> #ok(#atomVal(s.raw)),
+      _ -> #err(patch_eval_err("unsupported ConstVal in patch VM")),
+    };
+    match vr { #err(e) -> #err(e), #ok(v) -> bind_as_sync(bind_node_outputs(module, nid, [v], vals)) }
+  },
+};
+
+/// Steps one RVSDG node [nid] inside [module], updating [vals] and optionally yielding a child frame.
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [nid]: `NodeId` to execute.
+/// - [vals]: dense SSA value table.
+/// - [atom_map]: bijective atom registry.
+///
+/// ## Returns
+/// `#ok(StepOut)` or `#err(PatchPlanError)`.
+step_node(module: ZirModule, nid: int, vals: [OptVmVal], atom_map: InterpAtomMap) -> StepRes = if nid < 0
+  || nid >= module.nodes.len { #err(patch_eval_err("node out of bounds")) } else {
+  node = module.nodes[nid] else #outOfBounds -> node_sentinel();
+  match zir_node_inputs(module, nid) {
+    #none -> #err(patch_eval_err("node inputs out of bounds")),
+    #some(inputs) -> match node.kind {
+      #constVal(cid) -> step_const_node(module, nid, cid, vals),
+      #prim(op) -> match read_vals(vals, inputs) {
+        #err(e) -> #err(e),
+        #ok(args) -> match eval_prim(op, args, atom_map) {
+          #err(e) -> #err(e),
+          #ok(out) -> bind_as_sync(bind_node_outputs(module, nid, [out], vals)),
+        },
+      },
+      #lambda(body, param_count, _) -> match read_vals(vals, inputs) {
+        #err(e) -> #err(e),
+        #ok(captures) -> {
+          clo: VmVal = #closure(VmClosure(body:, param_count:, captures:));
+          bind_as_sync(bind_node_outputs(module, nid, [clo], vals))
+        },
+      },
+      #apply(tgt) -> match tgt {
+        #direct(fid) -> if fid < 0 || fid >= module.funcs.len {
+          #err(patch_eval_err("Direct Apply FuncId out of bounds"))
+        } else {
+          func = module.funcs[fid] else #outOfBounds -> func_sentinel();
+          match read_vals(vals, inputs) {
+            #err(e) -> #err(e),
+            #ok(call_args) -> bind_as_child(
+              bind_region_params(module, func.body, call_args, vals),
+              Frame(region: func.body, cursor: 0, theta_loop: #none),
+            ),
+          }
+        },
+        #indirect -> step_indirect_apply(module, nid, inputs, vals),
+      },
+      #gamma(branches) -> step_gamma_node(module, branches, inputs, vals),
+      #theta(body) -> match read_vals(vals, inputs) {
+        #err(e) -> #err(e),
+        #ok(init) -> bind_as_child(
+          bind_region_params(module, body, init, vals),
+          Frame(region: body, cursor: 0, theta_loop: #some(ThetaState(body:, iters: 0))),
+        ),
+      },
+      _ -> #err(patch_eval_err("unsupported NodeKind in patch VM")),
+    },
+  }
+};

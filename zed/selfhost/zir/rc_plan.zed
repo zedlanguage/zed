@@ -1,0 +1,268 @@
+//! Static last-use memory planning and backwards-compatible [ZirGraph] surface.
+//!
+//! Mirrors: crates/zed-zir/src/rc_plan.rs
+//!
+//! Mirrors `crates/zed-zir/src/rc_plan.rs` 1-to-1 in pure `SyntaxMode::DotAssign`, preserving
+//! [OwnershipMode], [ZirOp], [ZirNode], [ZirRegion], [ZirGraph], [MemoryPlan], structural validation,
+//! BLAKE3-256 content addressing, and $O(V + E)$ last-use memory planning. Lifting into the canonical
+//! flat-arena RVSDG `ZirModule` lives in `zir.rc_plan_lower`.
+
+import zir.error.{ZirError};
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_with_domain};
+
+import zir.ir_ids.{NodeId};
+
+/// Ownership mode assigned by static last-use and Perceus RC planning.
+///
+/// ## Variants
+/// - [#owned]: Callee or consumer takes ownership and must drop or forward the value.
+/// - [#borrowed]: Consumer borrows the value without incrementing or decrementing RC.
+type OwnershipMode = #owned | #borrowed;
+
+/// Operation performed by a legacy [ZirNode].
+///
+/// ## Variants
+/// - [#constI64]: 64-bit signed integer constant payload.
+/// - [#constBool]: Boolean constant payload.
+/// - [#addI64]: Exact integer addition of two node outputs.
+/// - [#subI64]: Exact integer subtraction of two node outputs.
+/// - [#mulI64]: Exact integer multiplication of two node outputs.
+/// - [#makeTuple]: Tuple construction from variadic input nodes.
+/// - [#select]: Conditional selection `(cond, then_val, else_val)`.
+type ZirOp = #constI64(int) | #constBool(bool) | #addI64 | #subI64 | #mulI64 | #makeTuple | #select;
+
+/// Single node inside a legacy [ZirRegion].
+///
+/// ## Fields
+/// - [op]: Operation discriminant and immediate payload.
+/// - [inputs]: Indices of earlier nodes in the same region whose outputs feed this node.
+struct ZirNode { op: ZirOp, inputs: [NodeId] }
+
+/// Acyclic data-dependency region ordered topologically by [NodeId].
+///
+/// ## Fields
+/// - [nodes]: Nodes in strict topological order (`input < node_idx`).
+/// - [result]: Output node returned by the region, if non-empty.
+struct ZirRegion { nodes: [ZirNode], result: #none | #some(NodeId) }
+
+/// Complete legacy ZIR module graph.
+///
+/// ## Fields
+/// - [regions]: Regions stored in a flat vector; region `0` is the root region.
+struct ZirGraph { regions: [ZirRegion] }
+
+/// Static ownership plan for every node input in a [ZirGraph].
+///
+/// ## Fields
+/// - [input_modes]: Per-region, per-node, per-input ownership decisions.
+struct MemoryPlan { input_modes: [[[OwnershipMode]]] }
+
+/// Returns the fixed input arity of [op], or `#none` for variadic `#makeTuple`.
+///
+/// ## Params
+/// - [op]: Legacy ZIR operation.
+///
+/// ## Returns
+/// `#some(arity)` for fixed-arity ops, `#none` for `#makeTuple`.
+local fixed_arity(op: ZirOp) -> #none | #some(int) {
+  match op {
+    #constI64(_) -> #some(0),
+    #constBool(_) -> #some(0),
+    #addI64 -> #some(2),
+    #subI64 -> #some(2),
+    #mulI64 -> #some(2),
+    #select -> #some(3),
+    #makeTuple -> #none,
+  }
+}
+
+/// Feeds one legacy [ZirOp] into [h] matching `rc_plan.rs::hash_op` byte-for-byte.
+///
+/// ## Params
+/// - [h]: Active framed BLAKE3 hasher.
+/// - [op]: Operation to hash.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+local hash_op(h: FramedHasher, op: ZirOp) -> FramedHasher {
+  match op {
+    #constI64(v) -> h.write_tag(1).write_i64(v),
+    #constBool(b) -> h.write_tag(2).write_tag(if b then 1 else 0),
+    #addI64 -> h.write_tag(3),
+    #subI64 -> h.write_tag(4),
+    #mulI64 -> h.write_tag(5),
+    #makeTuple -> h.write_tag(6),
+    #select -> h.write_tag(7),
+  }
+}
+
+/// Validates topological DAG order, arities, and result handles of [g] in $O(V + E)$.
+///
+/// ## Params
+/// - [g]: Legacy [ZirGraph] to validate.
+///
+/// ## Returns
+/// `#ok` when valid, or `#err(ZirError)` on the first structural violation.
+zir_graph_validate(g: ZirGraph) -> #ok | #err(ZirError) {
+  if g.regions.len == 0 { #err(#emptyGraph) } else {
+    def_reg: ZirRegion = ZirRegion(nodes: [], result: #none);
+    def_nd: ZirNode = ZirNode(op: #makeTuple, inputs: []);
+    res = loop r_idx {
+      initial .failed = false;
+      initial .err_val: ZirError = #emptyGraph;
+      while r_idx < g.regions.len && !failed;
+      reg = g.regions[r_idx] else #outOfBounds -> def_reg;
+      nres = loop n_idx {
+        initial .nfailed = false;
+        initial .nerr: ZirError = #emptyGraph;
+        while n_idx < reg.nodes.len && !nfailed;
+        nd = reg.nodes[n_idx] else #outOfBounds -> def_nd;
+        arity_bad = match fixed_arity(nd.op) { #some(expected) -> nd.inputs.len != expected, #none -> false };
+        if arity_bad {
+          exp = match fixed_arity(nd.op) { #some(e) -> e, #none -> 0 };
+          nfailed' = true;
+          nerr' = #arityMismatch(r_idx, n_idx, exp, nd.inputs.len);
+        } else {
+          // Verify every input references an earlier node in topological order.
+          bad_inp = loop i {
+            initial .found = -1;
+            while i < nd.inputs.len && found < 0;
+            inp = nd.inputs[i] else #outOfBounds -> 0;
+            if inp < 0 || inp >= n_idx {
+              found' = inp;
+            };
+          }.found;
+          if bad_inp >= 0 {
+            nfailed' = true;
+            nerr' = #nonTopologicalInput(r_idx, n_idx, bad_inp);
+          };
+        };
+      };
+      if nres.nfailed {
+        failed' = true;
+        err_val' = nres.nerr;
+      } else {
+        bad_res = match reg.result {
+          #some(rnode) -> if rnode < 0 || rnode >= reg.nodes.len then rnode else -1,
+          #none -> -1,
+        };
+        if bad_res >= 0 {
+          failed' = true;
+          err_val' = #invalidResult(r_idx, bad_res);
+        };
+      };
+    };
+    if res.failed then #err(res.err_val) else #ok
+  }
+}
+
+/// Computes the deterministic domain-separated BLAKE3-256 content address of [g].
+///
+/// Uses domain string `"zed.zir.v1"` matching `rc_plan.rs::content_address` byte-for-byte.
+///
+/// ## Params
+/// - [g]: Legacy [ZirGraph].
+///
+/// ## Returns
+/// 32-byte BLAKE3-256 [Digest].
+zir_graph_content_address(g: ZirGraph) -> Digest {
+  def_reg: ZirRegion = ZirRegion(nodes: [], result: #none);
+  def_nd: ZirNode = ZirNode(op: #makeTuple, inputs: []);
+  h0 = hasher_with_domain("zed.zir.v1").write_u64(g.regions.len);
+  h1 = loop r_idx {
+    initial .h = h0;
+    while r_idx < g.regions.len;
+    reg = g.regions[r_idx] else #outOfBounds -> def_reg;
+    h_nodes = loop n_idx {
+      initial .hn = h.write_u64(reg.nodes.len);
+      while n_idx < reg.nodes.len;
+      nd = reg.nodes[n_idx] else #outOfBounds -> def_nd;
+      hn0 = hash_op(hn, nd.op).write_u64(nd.inputs.len);
+      hn' = loop i {
+        initial .hi = hn0;
+        while i < nd.inputs.len;
+        inp = nd.inputs[i] else #outOfBounds -> 0;
+        hi' = hi.write_u32(inp);
+      }.hi;
+    }.hn;
+    h' = match reg.result {
+      #some(res) -> h_nodes.write_tag(1).write_u32(res),
+      #none -> h_nodes.write_tag(0),
+    };
+  }.h;
+  h1.finish
+}
+
+/// Computes a last-use ownership plan for one [ZirRegion] in $O(V + E)$.
+///
+/// ## Params
+/// - [reg]: Legacy region.
+///
+/// ## Returns
+/// Per-node, per-input ownership mode matrix.
+local plan_region_memory(reg: ZirRegion) -> [[OwnershipMode]] {
+  def_nd: ZirNode = ZirNode(op: #makeTuple, inputs: []);
+  // Record the final `(node_idx, input_idx)` referencing each node output.
+  last = loop n_idx {
+    initial .ln = fill_ints(reg.nodes.len, -1);
+    initial .li = fill_ints(reg.nodes.len, -1);
+    while n_idx < reg.nodes.len;
+    nd = reg.nodes[n_idx] else #outOfBounds -> def_nd;
+    inner = loop i_idx {
+      initial .an = ln;
+      initial .ai = li;
+      while i_idx < nd.inputs.len;
+      inp = nd.inputs[i_idx] else #outOfBounds -> -1;
+      if inp >= 0 && inp < reg.nodes.len {
+        an' = set_int(an, inp, n_idx);
+        ai' = set_int(ai, inp, i_idx);
+      };
+    };
+    ln' = inner.an;
+    li' = inner.ai;
+  };
+  ret_node = match reg.result { #some(r) -> r, #none -> -1 };
+  loop n_idx {
+    initial .rmodes: [[OwnershipMode]] = [];
+    while n_idx < reg.nodes.len;
+    nd = reg.nodes[n_idx] else #outOfBounds -> def_nd;
+    modes = loop i_idx {
+      initial .ms: [OwnershipMode] = [];
+      while i_idx < nd.inputs.len;
+      inp = nd.inputs[i_idx] else #outOfBounds -> -1;
+      is_ret = ret_node >= 0 && inp == ret_node;
+      ln_v = last.ln[inp] else #outOfBounds -> -1;
+      li_v = last.li[inp] else #outOfBounds -> -1;
+      is_last = !is_ret && ln_v == n_idx && li_v == i_idx;
+      mode: OwnershipMode = if is_last then #owned else #borrowed;
+      ms' = ms.push(mode);
+    }.ms;
+    rmodes' = rmodes.push(modes);
+  }.rmodes
+}
+
+/// Computes a last-use ownership plan for [g] in $O(V + E)$.
+///
+/// The final non-returned use of each node output receives `#owned`; all earlier or returned uses receive
+/// `#borrowed`.
+///
+/// ## Params
+/// - [g]: Legacy [ZirGraph].
+///
+/// ## Returns
+/// [MemoryPlan] covering every region, node, and input slot.
+zir_graph_plan_memory(g: ZirGraph) -> MemoryPlan {
+  def_reg: ZirRegion = ZirRegion(nodes: [], result: #none);
+  all_modes = loop r_idx {
+    initial .acc: [[[OwnershipMode]]] = [];
+    while r_idx < g.regions.len;
+    reg = g.regions[r_idx] else #outOfBounds -> def_reg;
+    acc' = acc.push(plan_region_memory(reg));
+  }.acc;
+  MemoryPlan(input_modes: all_modes)
+}

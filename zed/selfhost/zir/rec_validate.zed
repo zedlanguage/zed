@@ -1,0 +1,137 @@
+//! Structural validation of constant-stack Euler-tour plans for recursive `.fold` and regular `.map`.
+//!
+//! Mirrors: crates/zed-zir/src/rec.rs (`validate_euler_plan`)
+//!
+//! Kept apart from `zir.rec` so that the flat-arena evaluator in `zir.rec.eval` can validate a plan without
+//! importing the module lowering and structural module validator.
+
+import zir.rec.types.{EulerMemberSpec, EulerTourPlan, EulerVariantSpec, RecZirError};
+
+import intern.interner.{SymId};
+
+/// Builds the mapped-parameter set and returns the first repeated parameter (the `mapped_set` loop of Rust
+/// `validate_euler_plan`).
+///
+/// ## Params
+/// - [xs]: Mapped parameters in order.
+///
+/// ## Returns
+/// `(set keyed by raw symbol, first duplicate or #none)`.
+local mapped_param_set(xs: [SymId]) -> (Map(int, bool), #none | #some(SymId)) = loop i {
+  initial seen: Map(int, bool) = Map();
+  initial dup: #none | #some(SymId) = #none;
+  while i < xs.len && match dup { #none -> true, #some(_) -> false };
+  (seen', dup') = match xs[i] {
+    #outOfBounds -> (seen, dup),
+    x -> match seen.get(x.raw) { #notFound -> (seen.set(x.raw, true), dup), _ -> (seen, #some(x)) },
+  };
+  (seen, dup)
+};
+
+/// Validates one member's variants and slots (the inner loops of Rust `validate_euler_plan`).
+///
+/// ## Params
+/// - [member]: Member.
+/// - [member_count]: Number of members.
+/// - [mapped_set]: Mapped parameters keyed by raw symbol.
+///
+/// ## Returns
+/// `#ok` or the first [RecZirError](rec/types.zed).
+local validate_member(member: EulerMemberSpec, member_count: int, mapped_set: Map(int, bool)) -> #ok
+  | #err(RecZirError) {
+  if member.variants.len == 0 { #err(#emptyVariants(member.name)) } else {
+    (_, res) = loop vi {
+      initial seen: Map(int, bool) = Map();
+      initial r: #ok | #err(RecZirError) = #ok;
+      while vi < member.variants.len && match r { #ok -> true, #err(_) -> false };
+      (seen', r') = match member.variants[vi] {
+        #outOfBounds -> (seen, r),
+        // A repeated tag fails before its slots are checked, as in Rust.
+        v -> match seen.get(v.tag.raw) {
+          #notFound -> (seen.set(v.tag.raw, true), validate_slots(member.name, v, member_count, mapped_set)),
+          _ -> (seen, #err(#duplicateVariant(member.name, v.tag))),
+        },
+      };
+      (seen, r)
+    };
+    res
+  }
+}
+
+/// Checks every slot of [v]: child targets must be in range and mapped slots must name a listed parameter.
+///
+/// ## Params
+/// - [member]: Declaring member name.
+/// - [v]: Variant.
+/// - [member_count]: Number of members.
+/// - [mapped_set]: Mapped parameters keyed by raw symbol.
+///
+/// ## Returns
+/// `#ok` or the first [RecZirError](rec/types.zed).
+local validate_slots(member: SymId, v: EulerVariantSpec, member_count: int, mapped_set: Map(int, bool)) -> #ok
+  | #err(RecZirError) = loop si {
+  initial r: #ok | #err(RecZirError) = #ok;
+  while si < v.slots.len && match r { #ok -> true, #err(_) -> false };
+  r' = match v.slots[si] {
+    #outOfBounds -> r,
+    #recursiveChild(target) -> if target < 0 || target >= member_count {
+      #err(#unknownMemberTarget(member, target, member_count))
+    } else { r },
+    #mappedParam(mp) -> match mapped_set.get(mp.param.raw) {
+      #notFound -> #err(#unknownMappedSlotParam(member, v.tag, mp.param)),
+      _ -> r,
+    },
+    #scalarPayload(_) -> r,
+  };
+  r
+};
+
+/// Validates the structural invariants of [plan] in `O(members + variants + slots)` (Rust
+/// `validate_euler_plan`).
+///
+/// ## Params
+/// - [plan]: Plan.
+///
+/// ## Returns
+/// `#ok` or the first [RecZirError](rec/types.zed), in Rust's check order.
+validate_euler_plan(plan: EulerTourPlan) -> #ok | #err(RecZirError) {
+  member_count = plan.members.len;
+  needs_params = match plan.op_kind { #fold -> false, #map -> true, #fusedMapFold -> true };
+  (mapped_set, dup_param) = mapped_param_set(plan.mapped_params);
+  if member_count == 0 { #err(#emptyMembers) } else if plan.root_member < 0
+    || plan.root_member >= member_count {
+    #err(#invalidRootMember(plan.root_member, member_count))
+  } else if needs_params && plan.mapped_params.len == 0 { #err(#emptyMapParams) } else {
+    match dup_param {
+      #some(p) -> #err(#duplicateMapParam(p)),
+      #none -> validate_members(plan.members, mapped_set),
+    }
+  }
+}
+
+/// Checks member names for repeats and validates each member in order (the member loop of Rust
+/// `validate_euler_plan`).
+///
+/// ## Params
+/// - [members]: Members.
+/// - [mapped_set]: Mapped parameters keyed by raw symbol.
+///
+/// ## Returns
+/// `#ok` or the first [RecZirError](rec/types.zed).
+local validate_members(members: [EulerMemberSpec], mapped_set: Map(int, bool)) -> #ok | #err(RecZirError) {
+  (_, res) = loop mi {
+    initial seen: Map(int, bool) = Map();
+    initial r: #ok | #err(RecZirError) = #ok;
+    while mi < members.len && match r { #ok -> true, #err(_) -> false };
+    (seen', r') = match members[mi] {
+      #outOfBounds -> (seen, r),
+      // A repeated member name fails before its variants are checked.
+      m -> match seen.get(m.name.raw) {
+        #notFound -> (seen.set(m.name.raw, true), validate_member(m, members.len, mapped_set)),
+        _ -> (seen, #err(#duplicateMember(m.name))),
+      },
+    };
+    (seen, r)
+  };
+  res
+}

@@ -1,0 +1,347 @@
+//! RC operation dispatch and reuse validation for `zir.rc_verify`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_ops.rs
+//!
+//! [apply_ops] replays a list of planned RC ops against the abstract [VerifyState](rc_verify/state.zed) and
+//! rejects any op the ownership state does not allow. Schedule verification lives in
+//! `zir.rc_verify_ops.schedule`. `rest_err`, `reuse_err` and `resolve_else_body_value` live in
+//! `zir.rc_verify.base` and `zir.rc_verify.query`.
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_liveness.{ModuleLiveness, liveness_region};
+
+import zir.rc_model.{RcOp, RcPlanError};
+
+import zir.rc_outcomes_types.{callee_restitute_is_restitutable_value};
+
+import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_is_compatible};
+
+import zir.rc_reuse.layout_infer.{alloc_layout};
+
+import zir.rc_verify.base.{RcCheck, check_rc_target, dis_err, int_list_contains, reuse_err};
+
+import zir.rc_verify.ctx.{VerifyCtx};
+
+import zir.rc_verify.state.{
+  VerifyState,
+  VsResult,
+  verify_state_give_owned,
+  verify_state_set_residual,
+  verify_state_take_owned,
+  vs_borrowed,
+  vs_owned,
+  vs_residual,
+};
+
+import zir.rc_verify_dismantle.{verify_dismantle_take_op, verify_drop_residual_op};
+
+import zir.rc_verify_restitute.handler.{verify_restitute_op};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Rejects any `Lambda` whose body directly references an outer value instead of capturing it in the `Lambda`
+/// inputs (Rust `check_no_uncaptured_lambda_refs`, planner-liveness form).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [liveness]: Planner liveness.
+///
+/// ## Returns
+/// `#ok`, or `#uncapturedLambdaOuterRef` for the first such `Lambda` and its first outer value.
+check_no_uncaptured_lambda_refs(m: ZirModule, liveness: ModuleLiveness) -> RcCheck = loop nid {
+  initial res: RcCheck = #ok;
+  while nid < m.nodes.len && match res { #ok -> true, #err(_) -> false };
+  res' = match m.nodes[nid] {
+    #outOfBounds -> res,
+    nd -> match nd.kind {
+      #lambda(body, _, _) -> match liveness_region(liveness, body) {
+        #none -> res,
+        #some(rl) -> match rl.outer_live_in[0] {
+          #outOfBounds -> res,
+          v -> #err(#uncapturedLambdaOuterRef(body, nid, v)),
+        },
+      },
+      _ -> res,
+    },
+  };
+  res
+};
+
+/// Checks target match, uniqueness, non-aliasing, RC-tracked output, and layout compatibility for a
+/// `TryReuse` (Rust `validate_reuse_op`); the caller takes the owned credit.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region holding the op.
+/// - [current_node]: Node whose ops are replayed, or `#none` for region ops.
+/// - [from]: Dying source value.
+/// - [target]: Allocation node offered the source.
+/// - [saw_reuse]: Whether an earlier `TryReuse` in the same list was accepted.
+/// - [layouts]: Verifier reuse layouts.
+///
+/// ## Returns
+/// `#ok`, or `#invalidReuse` with the Rust reason.
+validate_reuse_op(
+  m: ZirModule,
+  rid: RegionId,
+  current_node: #none | #some(NodeId),
+  from: ValueId,
+  target: NodeId,
+  saw_reuse: bool,
+  layouts: Map(int, ReuseLayout),
+) -> RcCheck {
+  empty_v: [ValueId] = [];
+  ins = match zir_node_inputs(m, target) { #some(xs) -> xs, #none -> empty_v };
+  outs = match zir_node_outputs(m, target) { #some(xs) -> xs, #none -> empty_v };
+  out_rc = match outs[0] { #outOfBounds -> false, out0 -> value_needs_rc(m, out0) };
+  at_target = match current_node { #some(n) -> n == target, #none -> false };
+  if !at_target {
+    #err(reuse_err(rid, target, from, "TryReuse must appear in pre_ops of its target_node"))
+  } else if saw_reuse {
+    #err(reuse_err(rid, target, from, "multiple TryReuse ops targeting the same allocation node"))
+  } else if int_list_contains(ins, from) {
+    #err(reuse_err(rid, target, from, "cannot reuse a value that is also an input of target_node"))
+  } else {
+    match alloc_layout(m, target) {
+      #none -> #err(reuse_err(rid, target, from, "target_node is not a reuse-eligible allocation")),
+      target_layout -> if !out_rc {
+        #err(reuse_err(rid, target, from, "target_node output is not RC-tracked"))
+      } else {
+        match layouts.get(from) {
+          #notFound -> #err(
+            reuse_err(rid, target, from, "source value has no statically known reuse layout"),
+          ),
+          from_layout -> if reuse_layout_is_compatible(from_layout, target_layout) then #ok else #err(
+            reuse_err(rid, target, from, "source and target allocation layouts are incompatible"),
+          ),
+        }
+      },
+    }
+  }
+}
+
+/// Replays a `Dup` (Rust `apply_dup_op`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region holding the op.
+/// - [current_node]: Node whose ops are replayed, or `#none`.
+/// - [v]: Duplicated value.
+/// - [st]: State.
+///
+/// ## Returns
+/// The state with one more owned credit on [v].
+///
+/// ## Fails
+/// - `#invalidDismantle`: [v] is a residual shell.
+/// - `#useAfterDrop`: [v] is neither borrowed nor owned.
+/// - Any error of [check_rc_target](rc_verify/base.zed).
+local apply_dup_op(
+  m: ZirModule,
+  rid: RegionId,
+  current_node: #none | #some(NodeId),
+  v: ValueId,
+  st: VerifyState,
+) -> VsResult = match check_rc_target(m, rid, v, #dup(v)) {
+  #err(e) -> #err(e),
+  #ok -> if vs_residual(st, v) >= 0 {
+    #err(dis_err(rid, current_node, v, "cannot Dup a dismantled residual shell"))
+  } else if !vs_borrowed(st, v) && vs_owned(st, v) == 0 { #err(#useAfterDrop(rid, v, current_node)) } else {
+    #ok(verify_state_give_owned(st, v))
+  },
+};
+
+/// Replays a `Drop` (Rust `apply_drop_op`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region holding the op.
+/// - [current_node]: Node whose ops are replayed, or `#none`.
+/// - [v]: Dropped value.
+/// - [st]: State.
+///
+/// ## Returns
+/// The state with one fewer owned credit on [v].
+///
+/// ## Fails
+/// - `#invalidDismantle`: [v] is a residual shell, which needs `DropResidual`.
+/// - `#doubleFreeOrDropUnowned`: [v] has no owned credit.
+/// - Any error of [check_rc_target](rc_verify/base.zed).
+local apply_drop_op(
+  m: ZirModule,
+  rid: RegionId,
+  current_node: #none | #some(NodeId),
+  v: ValueId,
+  st: VerifyState,
+) -> VsResult = match check_rc_target(m, rid, v, #drop(v)) {
+  #err(e) -> #err(e),
+  #ok -> if vs_residual(st, v) >= 0 {
+    #err(dis_err(rid, current_node, v, "dismantled residual shell must use DropResidual, not Drop"))
+  } else if vs_owned(st, v) == 0 { #err(#doubleFreeOrDropUnowned(rid, v, current_node)) } else {
+    #ok(verify_state_take_owned(st, v))
+  },
+};
+
+/// Replays a `TryReuse` (Rust `apply_reuse_op`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region holding the op.
+/// - [current_node]: Node whose ops are replayed, or `#none`.
+/// - [allow_pre]: Whether the list is a node's `pre_ops`.
+/// - [from]: Dying source value.
+/// - [target]: Allocation node offered the source.
+/// - [saw_reuse]: Whether an earlier `TryReuse` in the list was accepted.
+/// - [st]: State.
+///
+/// ## Returns
+/// The state with the source's credit consumed and its residual cleared.
+///
+/// ## Fails
+/// - `#invalidReuse`: Misplaced op, restitutable source, or any [validate_reuse_op] failure.
+/// - `#doubleFreeOrDropUnowned`: The source has no owned credit.
+local apply_reuse_op(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  current_node: #none | #some(NodeId),
+  allow_pre: bool,
+  from: ValueId,
+  target: NodeId,
+  saw_reuse: bool,
+  st: VerifyState,
+) -> VsResult {
+  match check_rc_target(ctx.m, rid, from, #tryReuse(from, target)) {
+    #err(e) -> #err(e),
+    #ok -> if !allow_pre {
+      #err(reuse_err(rid, target, from, "TryReuse is only valid in pre_ops of its target_node"))
+    } else if callee_restitute_is_restitutable_value(ctx.ext.callee_restitute, rid, from) {
+      #err(reuse_err(rid, target, from, "TryReuse cannot consume a restitutable callee parameter"))
+    } else {
+      match validate_reuse_op(ctx.m, rid, current_node, from, target, saw_reuse, ctx.layouts) {
+        #err(e) -> #err(e),
+        #ok -> if vs_owned(st, from) == 0 { #err(#doubleFreeOrDropUnowned(rid, from, #some(target))) } else {
+          #ok(verify_state_set_residual(verify_state_take_owned(st, from), from, -1))
+        },
+      }
+    },
+  }
+}
+
+/// State and restituted-value set threaded through [apply_ops].
+type OpsResult = #ok((VerifyState, Map(int, bool))) | #err(RcPlanError);
+
+/// Pairs a state result with an unchanged restituted-value set.
+///
+/// ## Params
+/// - [seen_rest]: The set to carry.
+/// - [r]: The state result.
+///
+/// ## Returns
+/// `#ok((state, seen_rest))`, or the error of [r].
+local with_seen(seen_rest: Map(int, bool), r: VsResult) -> OpsResult = match r {
+  #ok(s) -> #ok((s, seen_rest)),
+  #err(e) -> #err(e),
+};
+
+/// Replays one op of [apply_ops].
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [site]: `(rid, current_node, allow_pre, in_entry_ops)`.
+/// - [op]: The op.
+/// - [saw_reuse]: Whether an earlier `TryReuse` in the list was accepted.
+/// - [st]: State.
+/// - [seen_rest]: Values already restituted in this region's entry ops.
+///
+/// ## Returns
+/// The updated state and set.
+local apply_one_op(
+  ctx: VerifyCtx,
+  site: (RegionId, #none | #some(NodeId), bool, bool),
+  op: RcOp,
+  saw_reuse: bool,
+  st: VerifyState,
+  seen_rest: Map(int, bool),
+) -> OpsResult {
+  (rid, cur, allow_pre, in_entry) = site;
+  match op {
+    #dup(v) -> with_seen(seen_rest, apply_dup_op(ctx.m, rid, cur, v, st)),
+    #drop(v) -> with_seen(seen_rest, apply_drop_op(ctx.m, rid, cur, v, st)),
+    #tryReuse(from, target) -> with_seen(
+      seen_rest,
+      apply_reuse_op(ctx, rid, cur, allow_pre, from, target, saw_reuse, st),
+    ),
+    #restitute(value, source_node, tag) -> match verify_restitute_op(
+      ctx.m,
+      ctx.plan,
+      ctx.liveness,
+      ctx.outcomes,
+      ctx.ext,
+      rid,
+      in_entry,
+      (value, source_node, tag),
+      seen_rest,
+    ) {
+      #err(e) -> #err(e),
+      #ok(seen2) -> #ok((verify_state_give_owned(st, value), seen2)),
+    },
+    #dismantleTake(agg, field_index, slot_mask, dst) -> with_seen(
+      seen_rest,
+      verify_dismantle_take_op(ctx.m, ctx.ext, rid, cur, allow_pre, agg, field_index, slot_mask, dst, st),
+    ),
+    #dropResidual(agg, remaining_mask) -> with_seen(
+      seen_rest,
+      verify_drop_residual_op(ctx.m, rid, cur, agg, remaining_mask, st),
+    ),
+  }
+}
+
+/// Replays a list of RC ops against [st] (Rust `apply_ops`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region holding the ops.
+/// - [current_node]: Node whose ops are replayed, or `#none` for region entry or exit ops.
+/// - [allow_pre]: Whether the list is a node's `pre_ops`.
+/// - [in_entry_ops]: Whether the list is the region's `entry_ops`.
+/// - [ops]: The ops.
+/// - [st]: State.
+/// - [seen_rest]: Values already restituted in this region's entry ops.
+///
+/// ## Returns
+/// The updated state and set, or the first failure.
+apply_ops(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  current_node: #none | #some(NodeId),
+  allow_pre: bool,
+  in_entry_ops: bool,
+  ops: [RcOp],
+  st: VerifyState,
+  seen_rest: Map(int, bool),
+) -> OpsResult = loop i {
+  initial res: OpsResult = #ok((st, seen_rest));
+  initial saw_reuse = false;
+  while i < ops.len && match res { #ok(_) -> true, #err(_) -> false };
+  res' = match ops[i] {
+    #outOfBounds -> res,
+    op -> match res {
+      #ok((s, seen)) -> apply_one_op(
+        ctx,
+        (rid, current_node, allow_pre, in_entry_ops),
+        op,
+        saw_reuse,
+        s,
+        seen,
+      ),
+      e -> e,
+    },
+  };
+  // Only an accepted `TryReuse` marks the list; a failure ends the loop anyway.
+  saw_reuse' = saw_reuse
+    || match ops[i] { #outOfBounds -> false, op -> match op { #tryReuse(_) -> true, _ -> false } };
+  res
+};

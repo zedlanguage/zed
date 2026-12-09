@@ -1,0 +1,297 @@
+//! Independent checks of owned `ElseHandle` input forwards: `record_else_owned_fwd` and
+//! `check_else_restitute_body_call`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_ext.rs
+//!
+//! An `ElseHandle` input planned Owned on both the node and the body param is a forward: the body call takes
+//! it and gives it back on every caught failure tag. Each verified slot is recorded in `else_owned_fwd`, and
+//! the matching handler params are marked dead on entry.
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError, rc_plan_node, rc_plan_region};
+
+import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
+
+import zir.rc_outcomes_types.{ModuleOutcomes};
+
+import zir.rc_verify.base.{VerifyExt, mode_err, mode_is_owned_at, node_region};
+
+import zir.rc_verify.query.{
+  else_body_result_node,
+  outer_live_contains,
+  single_owned_call_slot,
+  value_used_after_node_in_region,
+};
+
+import intern.interner.{SymId, sym_id, sym_id_eq};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Result of a step that updates the verifier tables.
+local type ExtResult = #ok(VerifyExt) | #err(RcPlanError);
+
+/// Checks that the `ElseBody` result call can restitute [v_body] on every caught tag (Rust
+/// `check_else_restitute_body_call`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [outcomes]: Independent outcome summary.
+/// - [body]: Body region.
+/// - [v_body]: Body parameter.
+/// - [arm_slice]: Explicit arms.
+/// - [default_arm]: Default handler, if any.
+///
+/// ## Returns
+/// `true` when the body call owns [v_body] once, leaves it untouched on some tag, every untouched tag is
+/// caught by an explicit arm when a default arm exists, and nothing later uses it.
+local check_else_restitute_body_call(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  body: RegionId,
+  v_body: ValueId,
+  arm_slice: [ElseArm],
+  default_arm: OptRegionId,
+) -> bool {
+  match else_body_result_node(m, body) {
+    #none -> false,
+    #some(call_nid) -> match single_owned_call_slot(m, plan, call_nid, v_body) {
+      #none -> false,
+      #some(call_slot) -> {
+        tags = module_outcomes_node_untouched_tags(outcomes, m, call_nid, call_slot);
+        // With a default arm, an untouched tag no explicit arm names would reach the default arm.
+        all_caught = match default_arm { #none -> true, #some(_) -> tags_all_named(tags, arm_slice) };
+        tags.len > 0
+          && all_caught
+          && !value_used_after_node_in_region(m, plan, liveness, body, call_nid, v_body)
+      },
+    },
+  }
+}
+
+/// Tests whether every tag in [tags] is named by an explicit arm.
+///
+/// ## Params
+/// - [tags]: Untouched tags of the body call.
+/// - [arm_slice]: Explicit arms.
+///
+/// ## Returns
+/// `true` when each tag matches some arm atom.
+local tags_all_named(tags: [SymId], arm_slice: [ElseArm]) -> bool = loop i {
+  initial ok = true;
+  while ok && i < tags.len;
+  t = tags[i] else #outOfBounds -> sym_id(0);
+  ok' = loop k {
+    initial hit = false;
+    while !hit && k < arm_slice.len;
+    hit' = match arm_slice[k] { #outOfBounds -> false, a -> sym_id_eq(a.atom, t) };
+    hit
+  };
+  ok
+};
+
+/// Returns how many times [x] occurs in [xs].
+///
+/// ## Params
+/// - [xs]: List.
+/// - [x]: Probe.
+///
+/// ## Returns
+/// The count.
+local count_of(xs: [int], x: int) -> int = loop i {
+  initial n = 0;
+  while i < xs.len;
+  if get_int(xs, i, -1) == x {
+    n' = n + 1;
+  };
+  n
+};
+
+/// Returns whether [inp] is captured by the body or any handler of an `ElseHandle`.
+///
+/// ## Params
+/// - [liveness]: Planner liveness.
+/// - [body]: Body region.
+/// - [arm_slice]: Explicit arms.
+/// - [default_arm]: Default handler, if any.
+/// - [inp]: Input value.
+///
+/// ## Returns
+/// `true` when some child region uses [inp] as an outer capture.
+local else_outer_captured(
+  liveness: ModuleLiveness,
+  body: RegionId,
+  arm_slice: [ElseArm],
+  default_arm: OptRegionId,
+  inp: ValueId,
+) -> bool = outer_live_contains(liveness, body, inp)
+  || loop k {
+    initial hit = false;
+    while !hit && k < arm_slice.len;
+    hit' = match arm_slice[k] { #outOfBounds -> false, a -> outer_live_contains(liveness, a.handler, inp) };
+    hit
+  }
+  || match default_arm { #some(d) -> outer_live_contains(liveness, d, inp), #none -> false };
+
+/// Marks param `k + 1` of every handler dead on entry once slot [k] is a verified owned forward.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [arm_slice]: Explicit arms.
+/// - [default_arm]: Default handler, if any.
+/// - [k]: Forwarded input slot.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables.
+local mark_handler_params_dead(
+  m: ZirModule,
+  arm_slice: [ElseArm],
+  default_arm: OptRegionId,
+  k: int,
+  ext: VerifyExt,
+) -> VerifyExt {
+  n_arms = arm_slice.len;
+  // Arm handlers come first; index `n_arms` stands for the default arm.
+  d = loop i {
+    initial acc = ext.dead_on_entry;
+    while i <= n_arms;
+    h_opt: OptRegionId = if i < n_arms then match arm_slice[i] {
+      #outOfBounds -> #none,
+      a -> #some(a.handler),
+    } else default_arm;
+    hp: #none | #some((RegionId, ValueId)) = match h_opt {
+      #none -> #none,
+      #some(h_rid) -> match m.regions[h_rid] {
+        #outOfBounds -> #none,
+        r -> match r.params[k + 1] { #outOfBounds -> #none, p -> #some((h_rid, p)) },
+      },
+    };
+    acc' = match hp { #none -> acc, #some(key) -> acc.set(key, true) };
+    acc
+  };
+  ext with { dead_on_entry = d }
+}
+
+/// Checks one owned input slot of an `ElseHandle` and records it as a verified forward (the loop body of Rust
+/// `record_else_owned_fwd`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [outcomes]: Independent outcome summary.
+/// - [nid]: The `ElseHandle` node.
+/// - [eh]: Its body, arms and default arm as `(body, arm_slice, default_arm)`.
+/// - [k]: Input slot.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables.
+///
+/// ## Fails
+/// - `#modeMismatch`: The body lacks param [k], or the slot fails the forward checks.
+local record_one_owned_fwd(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  nid: NodeId,
+  eh: (RegionId, [ElseArm], OptRegionId),
+  k: int,
+  ext: VerifyExt,
+) -> ExtResult {
+  (body, arm_slice, default_arm) = eh;
+  empty_v: [ValueId] = [];
+  inputs = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+  inp = get_int(inputs, k, -1);
+  in_owned = match rc_plan_node(plan, nid) { #some(n) -> mode_is_owned_at(n.input_modes, k), #none -> false };
+  bp_owned = match rc_plan_region(plan, body) {
+    #some(b) -> mode_is_owned_at(b.param_modes, k),
+    #none -> false,
+  };
+  v_body = match m.regions[body] { #outOfBounds -> -1, r -> get_int(r.params, k, -1) };
+  if !in_owned && !bp_owned { #ok(ext) } else if v_body < 0 { #err(mode_err(body, nid, k)) } else {
+    // Both sides must agree on Owned, the input must be unique and uncaptured, and the body call must be able
+    // to give it back on every caught tag.
+    valid = in_owned
+      && bp_owned
+      && value_needs_rc(m, inp)
+      && count_of(inputs, inp) == 1
+      && !else_outer_captured(liveness, body, arm_slice, default_arm, inp)
+      && check_else_restitute_body_call(m, plan, liveness, outcomes, body, v_body, arm_slice, default_arm);
+    if !valid { #err(mode_err(node_region(m, nid), nid, k)) } else {
+      ext1 = ext with { else_owned_fwd = ext.else_owned_fwd.set((nid, k), true) };
+      #ok(mark_handler_params_dead(m, arm_slice, default_arm, k, ext1))
+    }
+  }
+}
+
+/// Checks every owned input of an `ElseHandle` and records the verified forwards (Rust
+/// `record_else_owned_fwd`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [outcomes]: Independent outcome summary.
+/// - [nid]: The `ElseHandle` node.
+/// - [body]: Body region.
+/// - [arms]: Arm span.
+/// - [default_arm]: Default handler, if any.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables; unchanged when the node, body or body plan is missing.
+record_else_owned_fwd(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  ext: VerifyExt,
+) -> ExtResult {
+  empty_v: [ValueId] = [];
+  empty_a: [ElseArm] = [];
+  inputs = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+  arm_slice = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a };
+  has_all = match (rc_plan_node(plan, nid), rc_plan_region(plan, body)) {
+    (#some(_), #some(_)) -> body >= 0 && body < m.regions.len,
+    _ -> false,
+  };
+  if !has_all { #ok(ext) } else {
+    loop k {
+      initial res: ExtResult = #ok(ext);
+      while k < inputs.len && match res { #ok(_) -> true, #err(_) -> false };
+      res' = match res {
+        #ok(x) -> record_one_owned_fwd(
+          m,
+          plan,
+          liveness,
+          outcomes,
+          nid,
+          (body, arm_slice, default_arm),
+          k,
+          x,
+        ),
+        e -> e,
+      };
+      res
+    }
+  }
+}

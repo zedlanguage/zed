@@ -1,0 +1,161 @@
+//! Iterative Tarjan SCC decomposition of the stream stage dependency graph (`stage -> input`), emitting
+//! upstream components strictly before their downstream consumers.
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_hash_scc.rs
+
+import zir.stream_ir.{StreamStage, stage_inputs};
+
+import ds.id.{NodeId, fill_bools, fill_ints, node_id, set_bool, set_int};
+
+import zir.arr.{get_int};
+
+/// Typed fallback [StreamStage](stream_ir.zed) for unreachable `#outOfBounds` branches.
+///
+/// ## Returns
+/// Synthetic `#source` [StreamStage](stream_ir.zed).
+local empty_stage() -> StreamStage = StreamStage(
+  id: 0,
+  region_id: 0,
+  scope: 0,
+  order: #lex,
+  effect: #pure,
+  kind: #source(0, false),
+);
+
+/// Typed empty `[int]` array.
+///
+/// ## Returns
+/// Empty `[int]`.
+local empty_ints() -> [int] = [];
+
+/// Typed empty `[NodeId]` array.
+///
+/// ## Returns
+/// Empty `[NodeId]`.
+local empty_nodes() -> [NodeId] = [];
+
+/// Iterative Tarjan state over the dependency graph (`stage -> input`).
+///
+/// ## Fields
+/// - [disc]: Discovery index per stage (`0` = unvisited).
+/// - [low]: Low-link per stage.
+/// - [on_stack]: Tarjan stack membership per stage.
+/// - [stack]: Tarjan stack of stage indices.
+/// - [frame_u]: DFS frame stages.
+/// - [frame_slot]: DFS frame next input slot, aligned with [frame_u].
+/// - [next_disc]: Next discovery index.
+/// - [sccs]: Completed components in emission order.
+struct DepTarjan {
+  disc: [int],
+  low: [int],
+  on_stack: [bool],
+  stack: [int],
+  frame_u: [int],
+  frame_slot: [int],
+  next_disc: int,
+  sccs: [[NodeId]],
+}
+
+/// Discovers [u]: stamps its index and low-link, and pushes it on the Tarjan stack and the DFS frames.
+///
+/// ## Returns
+/// Updated [DepTarjan].
+local visit_dep(t: DepTarjan, u: int) -> DepTarjan = t with {
+  disc = set_int(t.disc, u, t.next_disc),
+  low = set_int(t.low, u, t.next_disc),
+  next_disc = t.next_disc + 1,
+  on_stack = set_bool(t.on_stack, u, true),
+  stack = t.stack.push(u),
+  frame_u = t.frame_u.push(u),
+  frame_slot = t.frame_slot.push(0),
+};
+
+/// Pops the Tarjan stack down to and including root [u] and records the popped stages as one component.
+///
+/// ## Returns
+/// Updated [DepTarjan].
+local pop_dep_scc(t: DepTarjan, u: int) -> DepTarjan {
+  res = loop {
+    initial .st = t;
+    initial .comp = empty_nodes();
+    initial .done = false;
+    while !done;
+    match st.stack.pop() {
+      #empty -> {
+        done' = true;
+      },
+      (rest, w) -> {
+        st' = st with { stack = rest, on_stack = set_bool(st.on_stack, w, false) };
+        comp' = comp.push(node_id(w));
+        done' = w == u;
+      },
+    };
+  };
+  res.st with { sccs = res.st.sccs.push(res.comp) }
+}
+
+/// Runs one DFS frame step: advances the top frame to its next input slot, or finishes the frame.
+///
+/// ## Returns
+/// Updated [DepTarjan].
+local dep_frame_step(stages: [StreamStage], t: DepTarjan) -> DepTarjan {
+  n = stages.len;
+  top = t.frame_u.len - 1;
+  u = get_int(t.frame_u, top, 0);
+  slot = get_int(t.frame_slot, top, 0);
+  if slot < 2 {
+    (in0, in1) = stage_inputs((stages[u] else #outOfBounds -> empty_stage()).kind);
+    v = if slot == 0 then in0 else in1;
+    t1 = t with { frame_slot = set_int(t.frame_slot, top, slot + 1) };
+    if v < 0 || v >= n { t1 } else if get_int(t1.disc, v, 0) == 0 { visit_dep(t1, v) } else if t1.on_stack[v]
+      else #outOfBounds -> false {
+      low_u = get_int(t1.low, u, 0);
+      disc_v = get_int(t1.disc, v, 0);
+      t1 with { low = set_int(t1.low, u, if disc_v < low_u then disc_v else low_u) }
+    } else { t1 }
+  } else {
+    (fu, _) = t.frame_u.pop() else #empty -> (empty_ints(), 0);
+    (fs, _) = t.frame_slot.pop() else #empty -> (empty_ints(), 0);
+    t1 = t with { frame_u = fu, frame_slot = fs };
+    low_u = get_int(t1.low, u, 0);
+    t2 = if fu.len > 0 {
+      parent = get_int(fu, fu.len - 1, 0);
+      low_p = get_int(t1.low, parent, 0);
+      t1 with { low = set_int(t1.low, parent, if low_u < low_p then low_u else low_p) }
+    } else { t1 };
+    if low_u == get_int(t2.disc, u, 0) { pop_dep_scc(t2, u) } else { t2 }
+  }
+}
+
+/// Decomposes the dependency graph (`stage -> input`) into SCCs in topological upstream-before-downstream
+/// order via iterative Tarjan SCC.
+///
+/// ## Params
+/// - [stages]: Plan stage table.
+///
+/// ## Returns
+/// Ordered list of SCC member lists, each in Tarjan stack pop order.
+compute_dep_sccs_topo(stages: [StreamStage]) -> [[NodeId]] {
+  n = stages.len;
+  t0 = DepTarjan(
+    disc: fill_ints(n, 0),
+    low: fill_ints(n, 0),
+    on_stack: fill_bools(n, false),
+    stack: empty_ints(),
+    frame_u: empty_ints(),
+    frame_slot: empty_ints(),
+    next_disc: 1,
+    sccs: [],
+  );
+  loop start {
+    initial .t = t0;
+    while start < n;
+    if get_int(t.disc, start, 0) == 0 {
+      t' = loop {
+        initial .s = visit_dep(t, start);
+        while s.frame_u.len > 0;
+        s' = dep_frame_step(stages, s);
+      }.s;
+    };
+  }.t.sccs
+}

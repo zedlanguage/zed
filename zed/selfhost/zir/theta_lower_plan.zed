@@ -1,0 +1,268 @@
+//! Lowering driver for validated `ThetaLoopPlan` descriptors (`design/03-04 §4.1–§4.4`, `design/05-01`). It
+//! appends the driver function (pre-step `while` guard, ordered `U_1..U_k` checkpoint `Gamma` barriers,
+//! `#skippedByBreak` / `#outOfBounds` sentinels, post-step `until` continuation) and the optional Law-15
+//! key-only `fam` helper to a module, then validates the module, plans and verifies Perceus RC, and computes
+//! the bundle digest.
+//!
+//! Mirrors: crates/zed-zir/src/theta_lower.rs
+
+import zir.theta_lower.{
+  ZirAppender,
+  appender_begin_function,
+  appender_emit_const,
+  appender_emit_prim,
+  appender_new,
+  appender_set_region_results,
+  appender_take_err,
+  pure_fact,
+};
+
+import zir.theta_lower_body.{build_driver_body};
+
+import zir.theta_lower_body_facts.{ThetaFacts};
+
+import zir.theta_lower_ops.{build_key_only_fam_fn};
+
+import zir.theta_lower_body.{theta_facts_from_plan};
+
+import zir.theta_lower_ir.{ThetaLoweredIr};
+
+import zir.theta.{ThetaLoopPlan};
+
+import zir.theta_hash.{compute_theta_lowered_digest, theta_plan_verify_digest};
+
+import zir.theta_validate.{ThetaError, validate_theta_plan};
+
+import zir.builder.{ParamSpec};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+import zir.arr.{get_int};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import span.types.{Span};
+
+/// Result of [lower_theta_plan_to_zir]: the extended module, the updated interner and the lowered bundle.
+type LowerThetaRes = (ZirModule, StringInterner, ThetaLoweredIr) | #err(ThetaError);
+
+/// Ids emitted while lowering one plan, carried from emission to [seal_lowered_module].
+///
+/// ## Fields
+/// - [driver_fn]: Driver function.
+/// - [theta_node]: `#theta` node inside the driver.
+/// - [theta_body]: `#thetaBody` region of [theta_node].
+/// - [key_only_fam_fn]: Optional key-only `fam` helper.
+/// - [skipped_atom]: Interned `skippedByBreak` atom.
+/// - [oob_atom]: Interned `outOfBounds` atom.
+struct ThetaLoweredIds {
+  driver_fn: FuncId,
+  theta_node: NodeId,
+  theta_body: RegionId,
+  key_only_fam_fn: #none | #some(FuncId),
+  skipped_atom: SymId,
+  oob_atom: SymId,
+}
+
+/// Validates [plan] and appends a verified RVSDG `Theta` loop driver (and the optional key-only `fam` helper)
+/// directly into [module] (`lower_theta_plan_to_zir`).
+///
+/// The returned module passes `validate_module`, `plan_module_rc`, `apply_alias_facts` and
+/// `verify_rc_balance`; the alias facts of the RC plan are written into it. When the module has no entry
+/// function, the driver becomes its entry.
+///
+/// ## Params
+/// - [module]: Module to extend.
+/// - [plan]: Candidate plan.
+/// - [interner]: Interner for the sentinel atoms and the emitted names.
+///
+/// ## Returns
+/// `(module, interner, lowered)`, or `#err(ThetaError)`.
+///
+/// ## Fails
+/// - Any [validate_theta_plan] error.
+/// - `#digestMismatch` when `plan.digest` does not match the recomputed digest.
+/// - `#zir(e)` when appending, validating or hashing the module fails.
+/// - `#rcPlan(e)` when RC planning or RC verification fails.
+lower_theta_plan_to_zir(module: ZirModule, plan: ThetaLoopPlan, interner: StringInterner) -> LowerThetaRes {
+  match validate_theta_plan(plan) {
+    #err(e) -> #err(e),
+    #ok -> if !theta_plan_verify_digest(plan, interner) { #err(#digestMismatch) } else {
+      (it1, skipped_atom) = interner_intern(interner, "skippedByBreak");
+      (it2, oob_atom) = interner_intern(it1, "outOfBounds");
+      facts = theta_facts_from_plan(plan, skipped_atom, oob_atom);
+      span = plan.span;
+      (fam_res, it3) = if plan.key_only_split.enabled {
+        (a1, it_f, fid) = build_key_only_fam_fn(appender_new(module), plan, it2, span);
+        (match appender_take_err(a1) { #err(e) -> #err(e), m1 -> (m1, #some(fid)) }, it_f)
+      } else { ((module, #none), it2) };
+      match fam_res {
+        #err(e) -> #err(#zir(e)),
+        (m_fam, key_only_fam_fn) -> {
+          (a2, it4, driver_fn, theta_node, theta_body) = build_driver_fn(
+            appender_new(m_fam),
+            plan,
+            facts,
+            skipped_atom,
+            oob_atom,
+            it3,
+            span,
+          );
+          match appender_take_err(a2) {
+            #err(e) -> #err(#zir(e)),
+            m_drv -> {
+              m_entry = match m_drv.entry {
+                #none -> m_drv with { entry = #some(driver_fn) },
+                #some(_) -> m_drv,
+              };
+              ids = ThetaLoweredIds(
+                driver_fn:,
+                theta_node:,
+                theta_body:,
+                key_only_fam_fn:,
+                skipped_atom:,
+                oob_atom:,
+              );
+              seal_lowered_module(m_entry, plan, ids, it4)
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Validates [module], plans RC, writes the alias facts, verifies RC balance and hashes the module, then
+/// builds the [ThetaLoweredIr] bundle (the tail of `lower_theta_plan_to_zir`).
+///
+/// ## Params
+/// - [module]: Module holding the emitted functions, with its entry set.
+/// - [plan]: The lowered plan.
+/// - [ids]: Emitted ids and sentinel atoms.
+/// - [interner]: Updated interner.
+///
+/// ## Returns
+/// `(module_with_alias_facts, interner, lowered)`, or `#err(ThetaError)`.
+local seal_lowered_module(
+  module: ZirModule,
+  plan: ThetaLoopPlan,
+  ids: ThetaLoweredIds,
+  interner: StringInterner,
+) -> LowerThetaRes {
+  match validate_module(module) {
+    #err(e) -> #err(#zir(e)),
+    #ok -> match plan_module_rc(module) {
+      #err(e) -> #err(#rcPlan(e)),
+      #ok(rc_plan) -> {
+        m_alias = apply_alias_facts(module, rc_plan);
+        match verify_rc_balance(m_alias, rc_plan) {
+          #err(e) -> #err(#rcPlan(e)),
+          #ok -> match alpha_hash_module(m_alias, interner) {
+            #err(e) -> #err(#zir(e)),
+            mod_hash -> {
+              digest = compute_theta_lowered_digest(
+                plan.digest,
+                ids.driver_fn,
+                ids.key_only_fam_fn,
+                mod_hash,
+              );
+              lowered = ThetaLoweredIr(
+                plan:,
+                driver_fn: ids.driver_fn,
+                theta_node: ids.theta_node,
+                theta_body: ids.theta_body,
+                key_only_fam_fn: ids.key_only_fam_fn,
+                skipped_atom: ids.skipped_atom,
+                oob_atom: ids.oob_atom,
+                rc_plan:,
+                digest:,
+              );
+              (m_alias, interner, lowered)
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Emits the exported `__zed_theta_driver(bound, while_limit, until_limit, break_step, break_level, g_0..)`
+/// function whose body packs the initial generation state and runs the `Theta` loop (`build_driver_fn`).
+///
+/// ## Params
+/// - [a]: Active appender.
+/// - [plan]: Validated plan.
+/// - [facts]: Shared lowering facts.
+/// - [skipped_atom]: Interned `skippedByBreak` atom.
+/// - [oob_atom]: Interned `outOfBounds` atom.
+/// - [interner]: Interner for the function and parameter names.
+/// - [span]: Source span of the plan.
+///
+/// ## Returns
+/// `(appender, interner, driver_fn, theta_node, theta_body)`.
+local build_driver_fn(
+  a: ZirAppender,
+  plan: ThetaLoopPlan,
+  facts: ThetaFacts,
+  skipped_atom: SymId,
+  oob_atom: SymId,
+  interner: StringInterner,
+  span: Span,
+) -> (ZirAppender, StringInterner, FuncId, NodeId, RegionId) {
+  (it1, fn_name) = interner_intern(interner, "__zed_theta_driver");
+  int_f = pure_fact(#int, #constant(1));
+  labels = ["bound", "while_limit", "until_limit", "break_step", "break_level"];
+  (it2, ctrl_params) = loop i {
+    initial it = it1;
+    initial ps: [ParamSpec] = [];
+    while i < labels.len;
+    (it_n, sym) = interner_intern(it, labels[i] else #outOfBounds -> "");
+    it' = it_n;
+    ps' = ps.push(ParamSpec(name: #some(sym), fact: int_f));
+    (it, ps)
+  };
+  params = loop i {
+    initial .ps = ctrl_params;
+    while i < plan.gen_vars.len;
+    ps' = match plan.gen_vars[i] {
+      #outOfBounds -> ps,
+      gv -> ps.push(ParamSpec(name: gv.debug_name, fact: pure_fact(gv.ty, #constant(1)))),
+    };
+  }.ps;
+  (a1, fid, body, pvals) = appender_begin_function(a, fn_name, params, true, span);
+  ctrl = [
+    get_int(pvals, 0, 0),
+    get_int(pvals, 1, 0),
+    get_int(pvals, 2, 0),
+    get_int(pvals, 3, 0),
+    get_int(pvals, 4, 0),
+  ];
+  init_gen_vals: [ValueId] = if pvals.len > 5 then pvals.slice(5, pvals.len) else [];
+  (a2, init_gen_state) = if init_gen_vals.len == 0 {
+    appender_emit_const(a1, body, #unit, facts.gen_state, span)
+  } else { appender_emit_prim(a1, body, #arrayMake, init_gen_vals, facts.gen_state, span) };
+  (a3, theta_node, theta_body, result_tuple) = build_driver_body(
+    a2,
+    body,
+    plan,
+    facts,
+    ctrl,
+    init_gen_state,
+    skipped_atom,
+    oob_atom,
+    span,
+  );
+  (appender_set_region_results(a3, body, [result_tuple]), it2, fid, theta_node, theta_body)
+}

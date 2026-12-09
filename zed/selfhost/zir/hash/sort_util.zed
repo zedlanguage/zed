@@ -1,0 +1,226 @@
+//! Iterative $O(n \log n)$ digest and `ElseHandle` arm sorting and comparison helpers shared across
+//! `zir.hash_facts`, `zir.hash_region`, `zir.hash.scc*`, and `zir.hash`.
+//!
+//! Mirrors: crates/zed-zir/src/hash_facts.rs, crates/zed-zir/src/hash.rs.
+
+import zir.hash_facts_core.{utf8_cmp};
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
+
+/// Resolved `ElseHandle` arm pair `(atom_str, handler_digest)` for canonical sorting.
+///
+/// ## Fields
+/// - [atom]: Resolved UTF-8 failure atom name.
+/// - [digest]: Finalized BLAKE3 digest of the handler region.
+struct SortedElseArm { atom: Utf8String, digest: Digest }
+
+/// Lexicographically compares two `[Digest]` slices (`-1`, `0`, or `1`).
+///
+/// Matches Rust `Ord` on `[Digest]` / `Vec<Digest>`.
+///
+/// ## Params
+/// - [a]: Left digest vector.
+/// - [b]: Right digest vector.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+digest_slice_cmp(a: [Digest], b: [Digest]) -> int {
+  dz: Digest = digest_zero();
+  min_len = if a.len < b.len then a.len else b.len;
+  ord = loop i {
+    initial .res = 0;
+    while i < min_len && res == 0;
+    da = a[i] else #outOfBounds -> dz;
+    db = b[i] else #outOfBounds -> dz;
+    c = digest_cmp(da, db);
+    if c != 0 {
+      res' = c;
+    };
+  }.res;
+  if ord != 0 { ord } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Returns `true` iff two `[Digest]` vectors have equal length and identical digests.
+///
+/// ## Params
+/// - [a]: Left digest vector.
+/// - [b]: Right digest vector.
+///
+/// ## Returns
+/// `true` iff every position matches.
+digest_slice_eq(a: [Digest], b: [Digest]) -> bool {
+  if a.len != b.len { false } else {
+    dz: Digest = digest_zero();
+    loop i {
+      initial .same = true;
+      while i < a.len && same;
+      da = a[i] else #outOfBounds -> dz;
+      db = b[i] else #outOfBounds -> dz;
+      if !digest_eq(da, db) {
+        same' = false;
+      };
+    }.same
+  }
+}
+
+/// Merges two adjacent ascending digest runs `cur[pos..mid)` and `cur[mid..hi)` onto [acc].
+///
+/// ## Params
+/// - [cur]: Source digest array.
+/// - [acc]: Output accumulator.
+/// - [pos]: Start of left run.
+/// - [mid]: End of left run / start of right run.
+/// - [hi]: Exclusive end of right run.
+///
+/// ## Returns
+/// Extended `[Digest]` array.
+local merge_digest_runs(cur: [Digest], acc: [Digest], pos: int, mid: int, hi: int) -> [Digest] {
+  dz: Digest = digest_zero();
+  total = hi - pos;
+  loop step {
+    initial ia = pos;
+    initial ib = mid;
+    initial .out = acc;
+    while step < total;
+    if ia < mid && ib < hi {
+      va = cur[ia] else #outOfBounds -> dz;
+      vb = cur[ib] else #outOfBounds -> dz;
+      if digest_cmp(va, vb) <= 0 {
+        ia' = ia + 1;
+        out' = out.push(va);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(vb);
+      };
+    } else if ia < mid {
+      va = cur[ia] else #outOfBounds -> dz;
+      ia' = ia + 1;
+      out' = out.push(va);
+    } else {
+      vb = cur[ib] else #outOfBounds -> dz;
+      ib' = ib + 1;
+      out' = out.push(vb);
+    };
+  }.out
+}
+
+/// Deterministically sorts [xs] in ascending byte order via iterative merge sort.
+///
+/// Runs in $O(n \log n)$ worst-case time with zero native recursion.
+///
+/// ## Params
+/// - [xs]: Unsorted `[Digest]` array.
+///
+/// ## Returns
+/// Ascending sorted `[Digest]` array.
+sort_digests(xs: [Digest]) -> [Digest] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    // Double run widths `1, 2, 4, ...` until one sorted run covers `xs`.
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [Digest] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        acc' = merge_digest_runs(cur, acc, pos, mid, hi);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Compares two [SortedElseArm] entries by `(atom, digest)` matching Rust tuple `Ord`.
+///
+/// ## Params
+/// - [a]: Left arm.
+/// - [b]: Right arm.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local else_arm_cmp(a: SortedElseArm, b: SortedElseArm) -> int {
+  c = utf8_cmp(a.atom, b.atom);
+  if c != 0 { c } else { digest_cmp(a.digest, b.digest) }
+}
+
+/// Merges two adjacent ascending [SortedElseArm] runs `cur[pos..mid)` and `cur[mid..hi)`.
+///
+/// ## Params
+/// - [cur]: Source arm list.
+/// - [acc]: Destination accumulator.
+/// - [pos]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+///
+/// ## Returns
+/// Extended `[SortedElseArm]` array.
+local merge_else_arm_runs(
+  cur: [SortedElseArm],
+  acc: [SortedElseArm],
+  pos: int,
+  mid: int,
+  hi: int,
+) -> [SortedElseArm] {
+  def_a: SortedElseArm = SortedElseArm(atom: "", digest: digest_zero());
+  total = hi - pos;
+  loop step {
+    initial ia = pos;
+    initial ib = mid;
+    initial .out = acc;
+    while step < total;
+    if ia < mid && ib < hi {
+      va = cur[ia] else #outOfBounds -> def_a;
+      vb = cur[ib] else #outOfBounds -> def_a;
+      if else_arm_cmp(va, vb) <= 0 {
+        ia' = ia + 1;
+        out' = out.push(va);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(vb);
+      };
+    } else if ia < mid {
+      va = cur[ia] else #outOfBounds -> def_a;
+      ia' = ia + 1;
+      out' = out.push(va);
+    } else {
+      vb = cur[ib] else #outOfBounds -> def_a;
+      ib' = ib + 1;
+      out' = out.push(vb);
+    };
+  }.out
+}
+
+/// Sorts [arms] ascending by `(atom, digest)` via iterative bottom-up merge sort.
+///
+/// ## Params
+/// - [arms]: Unsorted `[SortedElseArm]` slice.
+///
+/// ## Returns
+/// Canonically sorted `[SortedElseArm]` array.
+sort_else_arms(arms: [SortedElseArm]) -> [SortedElseArm] {
+  n = arms.len;
+  if n <= 1 { arms } else {
+    loop {
+      initial width = 1;
+      initial .cur = arms;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [SortedElseArm] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        acc' = merge_else_arm_runs(cur, acc, pos, mid, hi);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}

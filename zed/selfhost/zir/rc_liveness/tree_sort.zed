@@ -1,0 +1,354 @@
+//! Iterative merge-sort and dense bucket-grouping utilities for [zir.rc_liveness.tree].
+//!
+//! Mirrors: crates/zed-zir/src/rc_liveness/tree.rs (the sorted `Vec` and `BTreeMap` groupings it builds).
+//!
+//! Supports `O(M log M)` deterministic sorting and single-pass `RC=1` bucket construction for
+//! `(RegionId, ValueId)` capture pairs and `(ValueId, tin, RegionId)` Euler-tour use lists with zero native
+//! recursion and zero quadratic inner-array copies.
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Ordered integer pair `(a, b)` sorted lexicographically by `(a, b)`.
+///
+/// ## Fields
+/// - [a]: Primary bucket or region key.
+/// - [b]: Secondary value or region identifier.
+struct IntPair { a: int, b: int }
+
+/// Euler-tour use entry recording `(tin, region)` for one direct value use.
+///
+/// ## Fields
+/// - [tin]: Euler-tour entry timestamp of [region].
+/// - [region]: Region directly referencing the value.
+struct UseRegionEntry { tin: int, region: RegionId }
+
+/// Raw `(vid, tin, rid)` record gathered before dense `use_regions` bucketing.
+///
+/// ## Fields
+/// - [vid]: Referenced SSA value handle.
+/// - [tin]: Euler-tour entry timestamp of [rid].
+/// - [rid]: Region directly referencing [vid].
+struct UseTriplet { vid: ValueId, tin: int, rid: RegionId }
+
+/// Direct child region paired with the sorted deduplicated tracked values used anywhere inside that child's
+/// subtree.
+///
+/// ## Fields
+/// - [child]: Direct child region handle.
+/// - [values]: Sorted, deduplicated tracked `ValueId` list.
+struct ChildTrackedUses { child: RegionId, values: [ValueId] }
+
+/// Compares two [IntPair] values lexicographically (`a` then `b`).
+///
+/// ## Params
+/// - [x]: Left pair.
+/// - [y]: Right pair.
+///
+/// ## Returns
+/// `true` iff `(x.a, x.b) <= (y.a, y.b)`.
+local pair_le(x: IntPair, y: IntPair) -> bool {
+  x.a < y.a || x.a == y.a && x.b <= y.b
+}
+
+/// Merges sorted sub-ranges `xs[lo..mid]` and `xs[mid..hi]` onto [out].
+///
+/// ## Params
+/// - [xs]: Source array of pairs.
+/// - [lo]: Start of left run.
+/// - [mid]: End of left run / start of right run.
+/// - [hi]: End of right run.
+/// - [out]: Output accumulator extended linearly at `RC=1`.
+///
+/// ## Returns
+/// Extended `[IntPair]` with the merged run appended.
+local merge_pair_runs(xs: [IntPair], lo: int, mid: int, hi: int, out: [IntPair]) -> [IntPair] {
+  // Two-finger merge bounded by `hi - lo` iterations.
+  def_p = IntPair(a: 0, b: 0);
+  total = hi - lo;
+  loop step {
+    initial il = lo;
+    initial ir = mid;
+    initial .acc = out;
+    while step < total;
+    if il < mid && ir < hi {
+      pl = xs[il] else #outOfBounds -> def_p;
+      pr = xs[ir] else #outOfBounds -> def_p;
+      if pair_le(pl, pr) {
+        il' = il + 1;
+        acc' = acc.push(pl);
+      } else {
+        ir' = ir + 1;
+        acc' = acc.push(pr);
+      };
+    } else if il < mid {
+      pl = xs[il] else #outOfBounds -> def_p;
+      il' = il + 1;
+      acc' = acc.push(pl);
+    } else {
+      pr = xs[ir] else #outOfBounds -> def_p;
+      ir' = ir + 1;
+      acc' = acc.push(pr);
+    };
+  }.acc
+}
+
+/// Deterministically sorts [xs] in ascending lexicographic `(a, b)` order via iterative bottom-up merge sort
+/// in $O(n \log n)$ time.
+///
+/// ## Params
+/// - [xs]: Unsorted pair list.
+///
+/// ## Returns
+/// Lexicographically sorted `[IntPair]`.
+sort_int_pairs(xs: [IntPair]) -> [IntPair] {
+  // Double run width `w = 1, 2, 4, ...` until one run spans `xs`.
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [IntPair] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        acc' = merge_pair_runs(cur, pos, mid, hi, acc);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Groups unsorted [pairs] into [count] dense buckets indexed by `pair.a`, with each bucket sorted ascending
+/// and deduplicated by `pair.b`.
+///
+/// ## Params
+/// - [pairs]: Unsorted `(bucket_id, value)` pairs.
+/// - [count]: Total number of dense buckets `0..<count`.
+///
+/// ## Returns
+/// Dense `[[int]]` of length `max(0, count)`.
+group_pairs_dense_dedup(pairs: [IntPair], count: int) -> [[int]] {
+  // Sort once so a single cursor scan builds every bucket linearly at `RC=1`.
+  sorted = sort_int_pairs(pairs);
+  def_p = IntPair(a: -1, b: -1);
+  // Skip any pairs whose bucket index is negative.
+  p0 = loop {
+    initial .idx = 0;
+    while idx < sorted.len && (sorted[idx] else #outOfBounds -> def_p).a < 0;
+    idx' = idx + 1;
+  }.idx;
+  n = if count < 0 then 0 else count;
+  loop b {
+    initial pos = p0;
+    initial .out: [[int]] = [];
+    while b < n;
+    // Collect unique `pair.b` values belonging to bucket `b`.
+    run = loop {
+      initial .cur = pos;
+      initial .vals: [int] = [];
+      initial has_prev = false;
+      initial prev = 0;
+      while cur < sorted.len && (sorted[cur] else #outOfBounds -> def_p).a == b;
+      v = (sorted[cur] else #outOfBounds -> def_p).b;
+      if !has_prev || v != prev {
+        vals' = vals.push(v);
+        has_prev' = true;
+        prev' = v;
+      };
+      cur' = cur + 1;
+    };
+    pos' = run.cur;
+    out' = out.push(run.vals);
+  }.out
+}
+
+/// Groups unsorted `(child, vid)` [pairs] into sorted sparse [ChildTrackedUses] entries with ascending
+/// `child` keys and sorted deduplicated `values`.
+///
+/// ## Params
+/// - [pairs]: Unsorted `(child_region, value_id)` pairs.
+///
+/// ## Returns
+/// Sorted `[ChildTrackedUses]` matching Rust `BTreeMap<RegionId, Vec<ValueId>>`.
+group_child_tracked_uses(pairs: [IntPair]) -> [ChildTrackedUses] {
+  // Sort by `(child, vid)` and fold consecutive runs with identical `child`.
+  sorted = sort_int_pairs(pairs);
+  def_p = IntPair(a: -1, b: -1);
+  loop {
+    initial pos = 0;
+    initial .out: [ChildTrackedUses] = [];
+    while pos < sorted.len;
+    ch = (sorted[pos] else #outOfBounds -> def_p).a;
+    run = loop {
+      initial .cur = pos;
+      initial .vals: [ValueId] = [];
+      initial has_prev = false;
+      initial prev = 0;
+      while cur < sorted.len && (sorted[cur] else #outOfBounds -> def_p).a == ch;
+      v = (sorted[cur] else #outOfBounds -> def_p).b;
+      if !has_prev || v != prev {
+        vals' = vals.push(v);
+        has_prev' = true;
+        prev' = v;
+      };
+      cur' = cur + 1;
+    };
+    pos' = run.cur;
+    out' = out.push(ChildTrackedUses(child: ch, values: run.vals));
+  }.out
+}
+
+/// Returns the tracked values recorded for [child] in [tracked_uses], or `[]` when [child] has none
+/// (`BTreeMap::get` on the Rust map), by binary search in $O(\log n)$ time.
+///
+/// ## Params
+/// - [tracked_uses]: Entries in strictly ascending `child` order, as [group_child_tracked_uses] builds them.
+/// - [child]: Direct child region to look up.
+///
+/// ## Returns
+/// The sorted tracked `[ValueId]` list of [child], or `[]`.
+lookup_child_tracked_uses(tracked_uses: [ChildTrackedUses], child: RegionId) -> [ValueId] {
+  empty_vs: [ValueId] = [];
+  def_e = ChildTrackedUses(child: -1, values: empty_vs);
+  idx = loop {
+    initial lo = 0;
+    initial hi = tracked_uses.len;
+    initial .hit = -1;
+    while lo < hi && hit < 0;
+    mid = lo + (hi - lo) div 2;
+    e = tracked_uses[mid] else #outOfBounds -> def_e;
+    if e.child == child {
+      hit' = mid;
+    } else if e.child < child {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.hit;
+  if idx < 0 { empty_vs } else { (tracked_uses[idx] else #outOfBounds -> def_e).values }
+}
+
+/// Compares two [UseTriplet] values lexicographically by `(vid, tin, rid)`.
+///
+/// ## Params
+/// - [x]: Left triplet.
+/// - [y]: Right triplet.
+///
+/// ## Returns
+/// `true` iff `(x.vid, x.tin, x.rid) <= (y.vid, y.tin, y.rid)`.
+local triplet_le(x: UseTriplet, y: UseTriplet) -> bool {
+  if x.vid != y.vid { x.vid < y.vid } else if x.tin != y.tin { x.tin < y.tin } else { x.rid <= y.rid }
+}
+
+/// Merges sorted [UseTriplet] runs `xs[lo..mid]` and `xs[mid..hi]` onto [out].
+///
+/// ## Params
+/// - [xs]: Source triplet array.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+/// - [out]: Output accumulator.
+///
+/// ## Returns
+/// Extended `[UseTriplet]` with the merged run appended.
+local merge_triplet_runs(xs: [UseTriplet], lo: int, mid: int, hi: int, out: [UseTriplet]) -> [UseTriplet] {
+  // Two-pointer merge preserving ascending `(vid, tin, rid)` order.
+  def_t = UseTriplet(vid: 0, tin: 0, rid: 0);
+  total = hi - lo;
+  loop step {
+    initial il = lo;
+    initial ir = mid;
+    initial .acc = out;
+    while step < total;
+    if il < mid && ir < hi {
+      tl = xs[il] else #outOfBounds -> def_t;
+      tr = xs[ir] else #outOfBounds -> def_t;
+      if triplet_le(tl, tr) {
+        il' = il + 1;
+        acc' = acc.push(tl);
+      } else {
+        ir' = ir + 1;
+        acc' = acc.push(tr);
+      };
+    } else if il < mid {
+      tl = xs[il] else #outOfBounds -> def_t;
+      il' = il + 1;
+      acc' = acc.push(tl);
+    } else {
+      tr = xs[ir] else #outOfBounds -> def_t;
+      ir' = ir + 1;
+      acc' = acc.push(tr);
+    };
+  }.acc
+}
+
+/// Deterministically sorts [xs] by `(vid, tin, rid)` via bottom-up merge sort.
+///
+/// ## Params
+/// - [xs]: Unsorted use triplets.
+///
+/// ## Returns
+/// Sorted `[UseTriplet]`.
+local sort_use_triplets(xs: [UseTriplet]) -> [UseTriplet] {
+  // Iterative merge sort doubling run width until `width >= n`.
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [UseTriplet] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        acc' = merge_triplet_runs(cur, pos, mid, hi, acc);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Groups unsorted [trips] into [val_count] dense `use_regions` buckets sorted ascending by Euler-tour entry
+/// timestamp `tin`.
+///
+/// ## Params
+/// - [trips]: Raw `(vid, tin, rid)` use records.
+/// - [val_count]: Number of values in `ZirModule.values`.
+///
+/// ## Returns
+/// Dense `[[UseRegionEntry]]` indexed by `ValueId`, each sorted by `tin`.
+group_use_regions_dense(trips: [UseTriplet], val_count: int) -> [[UseRegionEntry]] {
+  // Sort by `(vid, tin, rid)` and slice runs in one linear sweep.
+  sorted = sort_use_triplets(trips);
+  def_t = UseTriplet(vid: -1, tin: 0, rid: 0);
+  p0 = loop {
+    initial .idx = 0;
+    while idx < sorted.len && (sorted[idx] else #outOfBounds -> def_t).vid < 0;
+    idx' = idx + 1;
+  }.idx;
+  n = if val_count < 0 then 0 else val_count;
+  loop v {
+    initial pos = p0;
+    initial .out: [[UseRegionEntry]] = [];
+    while v < n;
+    run = loop {
+      initial .cur = pos;
+      initial .es: [UseRegionEntry] = [];
+      while cur < sorted.len && (sorted[cur] else #outOfBounds -> def_t).vid == v;
+      t = sorted[cur] else #outOfBounds -> def_t;
+      es' = es.push(UseRegionEntry(tin: t.tin, region: t.rid));
+      cur' = cur + 1;
+    };
+    pos' = run.cur;
+    out' = out.push(run.es);
+  }.out
+}

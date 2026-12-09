@@ -1,0 +1,396 @@
+//! Mirrors: crates/zed-zir/src/layout/eval.rs
+//!
+//! Strictly iterative leaf flattening, coordinate/linear-index evaluation, and finite-grid bijection
+//! verification for [ZirLayout].
+//!
+//! Mirrors `crates/zed-zir/src/layout/eval.rs` verbatim in pure `SyntaxMode::DotAssign` (plus
+//! `zir_layout_leaf_count` and `zir_layout_total_size` so `eval` computes `total_size` acyclically without
+//! importing `zir.layout`).
+
+import zir.layout.core.{ZirLayout};
+
+import zir.layout.dim.{LayoutDim, layout_dim_eq, layout_dim_eval, layout_dim_one, layout_dim_zero};
+
+import zir.layout.dim_arith.{layout_dim_mul};
+
+import zir.layout.error.{LayoutError};
+
+import zir.layout.mode.{LayoutMode, OptSymId, layout_mode_leaf, opt_sym_eq};
+
+import zir.layout.swizzle.{layout_swizzle_apply_int};
+
+import num.error.{int_dec_str};
+
+import num.int.{I64_MAX};
+
+import zir.arr.{sort_ints};
+
+/// Flattened leaf `(name, shape, stride)` entry extracted iteratively from a [LayoutMode].
+///
+/// ## Fields
+/// - [name]: Optional interned axis name attached to this leaf.
+/// - [shape]: Extent of this leaf mode.
+/// - [stride]: Linear stride of this leaf mode.
+struct FlatLeaf { name: OptSymId, shape: LayoutDim, stride: LayoutDim }
+
+/// Checks structural equality between two [FlatLeaf] records.
+///
+/// ## Params
+/// - [a]: First leaf.
+/// - [b]: Second leaf.
+///
+/// ## Returns
+/// `true` iff `name`, `shape`, and `stride` match.
+flat_leaf_eq(a: FlatLeaf, b: FlatLeaf) -> bool {
+  opt_sym_eq(a.name, b.name) && layout_dim_eq(a.shape, b.shape) && layout_dim_eq(a.stride, b.stride)
+}
+
+/// Flattens all leaf `(shape, stride)` modes of [mode] in left-to-right order using an explicit DFS stack
+/// (zero native recursion, $O(|\text{nodes}|)$).
+///
+/// ## Params
+/// - [mode]: Root hierarchical layout mode tree.
+///
+/// ## Returns
+/// Ordered left-to-right `[FlatLeaf]` array.
+flatten_leaves(mode: LayoutMode) -> [FlatLeaf] {
+  // Pop nodes from an explicit stack; push tuple children reversed so child 0 comes out first.
+  def_mode: LayoutMode = layout_mode_leaf(layout_dim_one(), layout_dim_zero());
+  empty_st: [LayoutMode] = [];
+  loop {
+    initial stack: [LayoutMode] = [mode];
+    initial .out: [FlatLeaf] = [];
+    while stack.len > 0;
+    (rest, cur) = stack.pop() else #empty -> (empty_st, def_mode);
+    match cur {
+      #leaf(name, shape, stride) -> {
+        stack' = rest;
+        out' = out.push(FlatLeaf(name:, shape:, stride:));
+      },
+      #tuple(_, children) -> {
+        n = children.len;
+        stack' = loop i {
+          initial .st = rest;
+          while i < n;
+          ch = children[n - 1 - i] else #outOfBounds -> def_mode;
+          st' = st.push(ch);
+        }.st;
+      },
+    };
+  }.out
+}
+
+/// Returns the total number of leaf `(shape, stride)` modes in [layout].
+///
+/// Mirrors `ZirLayout::leaf_count` in `crates/zed-zir/src/layout.rs`.
+///
+/// ## Params
+/// - [layout]: Layout descriptor.
+///
+/// ## Returns
+/// Leaf count (`flatten_leaves(layout.mode).len`).
+zir_layout_leaf_count(layout: ZirLayout) -> int {
+  flatten_leaves(layout.mode).len
+}
+
+/// Computes the exact product of all leaf extents $\prod_i \text{shape}_i$ of [layout].
+///
+/// Mirrors `ZirLayout::total_size` in `crates/zed-zir/src/layout.rs`.
+///
+/// ## Params
+/// - [layout]: Layout descriptor.
+///
+/// ## Returns
+/// Exact static or symbolic product [LayoutDim].
+zir_layout_total_size(layout: ZirLayout) -> LayoutDim {
+  // Multiply leaf extents iteratively starting from static unit `1`.
+  leaves = flatten_leaves(layout.mode);
+  def_leaf = FlatLeaf(name: #none, shape: layout_dim_one(), stride: layout_dim_zero());
+  loop i {
+    initial .prod: LayoutDim = layout_dim_one();
+    while i < leaves.len;
+    lf = leaves[i] else #outOfBounds -> def_leaf;
+    prod' = layout_dim_mul(prod, lf.shape);
+  }.prod
+}
+
+/// Evaluates [layout] at explicit leaf coordinates [coords] under dynamic variable assignment [env], applying
+/// `layout.offset` and any attached $\mathrm{GF}(2)$ swizzle.
+///
+/// Computes $\text{swizzle}\bigl(\text{offset} + \sum_{i} c_i \cdot d_i\bigr)$ while checking
+/// $0 \le c_i < s_i$ on every axis $i$.
+///
+/// ## Params
+/// - [layout]: Layout descriptor to evaluate.
+/// - [coords]: Per-leaf coordinate vector in left-to-right flattened order.
+/// - [env]: Concrete dynamic variable environment (`LayoutDimVar -> int`).
+///
+/// ## Returns
+/// Physical linear offset, or `#err(LayoutError)` on arity/bounds/swizzle/env error.
+eval_layout_offset(layout: ZirLayout, coords: [int], env: int ->? int) -> int | #err(LayoutError) {
+  leaves = flatten_leaves(layout.mode);
+  if coords.len != leaves.len { #err(#coordinateArityMismatch(leaves.len, coords.len)) } else {
+    match layout_dim_eval(layout.offset, env) {
+      #err(e) -> #err(e),
+      base_off -> {
+        def_leaf = FlatLeaf(name: #none, shape: layout_dim_one(), stride: layout_dim_zero());
+        res = loop axis {
+          initial .acc = base_off;
+          initial .failed = false;
+          initial .err: LayoutError = #negativeDimension(0);
+          while axis < leaves.len && !failed;
+          coord = coords[axis] else #outOfBounds -> 0;
+          lf = leaves[axis] else #outOfBounds -> def_leaf;
+          match layout_dim_eval(lf.shape, env) {
+            #err(e) -> {
+              failed' = true;
+              err' = e;
+            },
+            ext -> if coord < 0 || coord >= ext {
+              failed' = true;
+              err' = #coordinateOutOfBounds(axis, coord, ext);
+            } else {
+              match layout_dim_eval(lf.stride, env) {
+                #err(e) -> {
+                  failed' = true;
+                  err' = e;
+                },
+                stride -> {
+                  acc' = acc + coord * stride;
+                },
+              };
+            },
+          };
+        };
+        if res.failed { #err(res.err) } else {
+          match layout.swizzle { #none -> res.acc, #some(sw) -> layout_swizzle_apply_int(sw, res.acc) }
+        }
+      },
+    }
+  }
+}
+
+/// Decomposes a non-negative colexicographical linear index [linear_idx] into mixed-radix leaf coordinates
+/// for [leaves] under [env].
+///
+/// ## Params
+/// - [layout]: Owning layout (used to report `total_size` on overflow).
+/// - [leaves]: Flattened leaf modes of [layout].
+/// - [linear_idx]: Non-negative 1D colexicographical index.
+/// - [env]: Concrete dynamic variable environment.
+///
+/// ## Returns
+/// Leaf coordinate vector `[int]`, or `#err(LayoutError)` if out of bounds.
+local decompose_linear_coords(
+  layout: ZirLayout,
+  leaves: [FlatLeaf],
+  linear_idx: int,
+  env: int ->? int,
+) -> [int] | #err(LayoutError) {
+  // Mode 0 is the least-significant mixed-radix digit, matching CuTe `L(idx)`.
+  def_leaf = FlatLeaf(name: #none, shape: layout_dim_one(), stride: layout_dim_zero());
+  scan = loop i {
+    initial .rem = linear_idx;
+    initial .coords: [int] = [];
+    initial .failed = false;
+    initial .err: LayoutError = #negativeDimension(0);
+    while i < leaves.len && !failed;
+    lf = leaves[i] else #outOfBounds -> def_leaf;
+    match layout_dim_eval(lf.shape, env) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      ext -> if ext == 0 {
+        failed' = true;
+        err' = #coordinateOutOfBounds(coords.len, linear_idx, 0);
+      } else {
+        // Non-negative `rem` and positive `ext`: `div` and `mod` match `div_floor`/`rem_euclid`.
+        q = rem div ext;
+        r = rem mod ext else #divByZero -> 0;
+        coords' = coords.push(r);
+        rem' = q;
+      },
+    };
+  };
+  if scan.failed { #err(scan.err) } else if scan.rem != 0 {
+    match layout_dim_eval(zir_layout_total_size(layout), env) {
+      #err(e) -> #err(e),
+      tot -> #err(#coordinateOutOfBounds(leaves.len, linear_idx, tot)),
+    }
+  } else { scan.coords }
+}
+
+/// Evaluates [layout] at a 1D colexicographical linear index $0 \le \text{idx} < \text{total\_size}$ (mode 0
+/// is the least-significant mixed-radix digit, matching CuTe `L(idx)`).
+///
+/// ## Params
+/// - [layout]: Layout descriptor to evaluate.
+/// - [linear_idx]: 1D colexicographical index.
+/// - [env]: Concrete dynamic variable environment.
+///
+/// ## Returns
+/// Physical offset, or `#err(LayoutError)` if out of bounds or unbound variable.
+eval_layout_linear_index(layout: ZirLayout, linear_idx: int, env: int ->? int) -> int | #err(LayoutError) {
+  leaves = flatten_leaves(layout.mode);
+  if linear_idx < 0 {
+    match layout_dim_eval(zir_layout_total_size(layout), env) {
+      #err(e) -> #err(e),
+      tot -> #err(#coordinateOutOfBounds(0, linear_idx, tot)),
+    }
+  } else {
+    match decompose_linear_coords(layout, leaves, linear_idx, env) {
+      #err(e) -> #err(e),
+      coords -> eval_layout_offset(layout, coords, env),
+    }
+  }
+}
+
+/// Exhaustively verifies over concrete grid [env] that every linear index
+/// $0 \le \text{idx} < \text{total\_size}$ maps to a unique offset (injectivity), returning the index-ordered
+/// vector of physical offsets.
+///
+/// Fails closed if `total_size > max_elems` or any two linear indices collide.
+///
+/// ## Params
+/// - [layout]: Layout descriptor to verify.
+/// - [env]: Concrete dynamic variable environment.
+/// - [max_elems]: Maximum grid cardinality allowed for exhaustive checking.
+///
+/// ## Returns
+/// Index-ordered `[int]` of unique physical offsets, or `#err(LayoutError)`.
+verify_grid_injective(layout: ZirLayout, env: int ->? int, max_elems: int) -> [int] | #err(LayoutError) {
+  match layout_dim_eval(zir_layout_total_size(layout), env) {
+    #err(e) -> #err(e),
+    total -> if total < 0 || total > I64_MAX || total > max_elems {
+      #err(
+        #invalidSpec(
+          "grid size `"
+            ++ int_dec_str(total)
+            ++ "` exceeds exhaustive check bound `"
+            ++ int_dec_str(max_elems)
+            ++ "`",
+        ),
+      )
+    } else {
+      // Track seen physical offsets in a map for $O(1)$ duplicate detection.
+      res = loop idx {
+        initial seen: int ->? bool = Map();
+        initial .offsets: [int] = [];
+        initial .failed = false;
+        initial .err: LayoutError = #negativeDimension(0);
+        while idx < total && !failed;
+        match eval_layout_linear_index(layout, idx, env) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          off -> if seen.contains(off) {
+            failed' = true;
+            err' = #nonInjectiveStride(
+              "duplicate physical offset `"
+                ++ int_dec_str(off)
+                ++ "` at linear index `"
+                ++ int_dec_str(idx)
+                ++ "`",
+            );
+          } else {
+            seen' = seen.set(off, true);
+            offsets' = offsets.push(off);
+          },
+        };
+      };
+      if res.failed then #err(res.err) else res.offsets
+    },
+  }
+}
+
+/// Compares two equal-length offset arrays [lo] and [ro], either pointwise or as sorted sets.
+///
+/// ## Params
+/// - [lo]: Left physical offsets.
+/// - [ro]: Right physical offsets (same length as [lo]).
+/// - [pointwise_equal]: `true` to require `lo[i] == ro[i]`, `false` for set equality.
+///
+/// ## Returns
+/// `#ok` on match, or `#err(#incompatibleComposition(...))`.
+local compare_grid_offsets(lo: [int], ro: [int], pointwise_equal: bool) -> #ok | #err(LayoutError) {
+  if pointwise_equal {
+    // Require exact pointwise equality at every linear index.
+    bad_idx = loop idx {
+      initial .hit = -1;
+      while idx < lo.len && hit < 0;
+      a = lo[idx] else #outOfBounds -> 0;
+      b = ro[idx] else #outOfBounds -> 0;
+      if a != b {
+        hit' = idx;
+      };
+    }.hit;
+    if bad_idx >= 0 {
+      a = lo[bad_idx] else #outOfBounds -> 0;
+      b = ro[bad_idx] else #outOfBounds -> 0;
+      #err(
+        #incompatibleComposition(
+          "offset mismatch at index "
+            ++ int_dec_str(bad_idx)
+            ++ ": `"
+            ++ int_dec_str(a)
+            ++ "` vs `"
+            ++ int_dec_str(b)
+            ++ "`",
+        ),
+      )
+    } else { #ok }
+  } else {
+    // Sort both unique image sets and verify identical physical address coverage.
+    ls = sort_ints(lo);
+    rs = sort_ints(ro);
+    same = loop idx {
+      initial .ok = true;
+      while idx < ls.len && ok;
+      a = ls[idx] else #outOfBounds -> 0;
+      b = rs[idx] else #outOfBounds -> 0;
+      if a != b {
+        ok' = false;
+      };
+    }.ok;
+    if same { #ok } else {
+      #err(#incompatibleComposition("transformed layout address image differs from original layout"))
+    }
+  }
+}
+
+/// Exhaustively verifies that [lhs] and [rhs] define bijections onto the exact same physical offset set
+/// across $0 \dots \text{total\_size}$ (and when [pointwise_equal] is `true`, that
+/// $\text{lhs}(i) = \text{rhs}(i)$ for every $i$).
+///
+/// ## Params
+/// - [lhs]: Left layout descriptor.
+/// - [rhs]: Right layout descriptor.
+/// - [env]: Concrete dynamic variable environment.
+/// - [max_elems]: Maximum grid cardinality allowed for exhaustive checking.
+/// - [pointwise_equal]: `true` for pointwise equality, `false` for image-set equality.
+///
+/// ## Returns
+/// `#ok` when verified equivalent, or `#err(LayoutError)` on any mismatch.
+verify_grid_bijection_equiv(
+  lhs: ZirLayout,
+  rhs: ZirLayout,
+  env: int ->? int,
+  max_elems: int,
+  pointwise_equal: bool,
+) -> #ok | #err(LayoutError) {
+  match verify_grid_injective(lhs, env, max_elems) {
+    #err(e) -> #err(e),
+    lo -> match verify_grid_injective(rhs, env, max_elems) {
+      #err(e) -> #err(e),
+      ro -> if lo.len != ro.len {
+        #err(
+          #incompatibleComposition(
+            "domain sizes differ (`" ++ int_dec_str(lo.len) ++ "` vs `" ++ int_dec_str(ro.len) ++ "`)",
+          ),
+        )
+      } else { compare_grid_offsets(lo, ro, pointwise_equal) },
+    },
+  }
+}

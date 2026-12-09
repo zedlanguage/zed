@@ -1,0 +1,122 @@
+//! Checks version annotations before following data dependencies. The first pass indexes distinct values. The
+//! second resolves forward references in annotation order.
+//!
+//! Mirrors: crates/zed-zir/src/ddg_validate.rs
+
+import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_strictly_precedes};
+
+import zir.ddg_validate_operands.{check_operand_rank_order, ddg_status_ok};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+/// Checks the version, generation lag, or delay carried by [entry].
+///
+/// ## Returns
+/// The first malformed witness in the annotation, before any source handle lookup.
+local validate_ddg_rank_payload(entry: ValueDdgRank) -> #ok | #err(ZirError) {
+  match entry.edge_rank {
+    #tier2VersionedRead(epoch) -> if epoch > entry.version_rank.epoch {
+      #err(
+        #invalidDdgRank(entry.value, "Tier2VersionedRead ver_epoch cannot exceed value version_rank epoch"),
+      )
+    } else if entry.source == #none {
+      #err(#invalidDdgRank(entry.value, "Tier2VersionedRead requires a ranked source value"))
+    } else { #ok },
+    #tier3GenLag(lag, window) -> if lag == 0 || window < lag {
+      #err(#invalidDdgRank(entry.value, "Tier3GenLag requires 1 <= min_lag <= max_window"))
+    } else { #ok },
+    #tier3WaveDelay(_, delay) -> if delay == 0 {
+      #err(#invalidDdgRank(entry.value, "Tier3WaveDelay requires min_delay >= 1"))
+    } else { #ok },
+    _ -> #ok,
+  }
+}
+
+/// Checks [entry] against previously indexed values and the arena bound [count].
+///
+/// ## Returns
+/// A checked annotation can enter [ranks] before its source is indexed.
+local check_entry(entry: ValueDdgRank, count: int, ranks: int ->? VersionRank) -> #ok | #err(ZirError) {
+  if entry.value < 0 || entry.value >= count { #err(#valueOutOfBounds(entry.value, count)) } else {
+    match ranks.get(entry.value) {
+      #notFound -> match validate_ddg_rank_payload(entry) {
+        #err(e) -> #err(e),
+        #ok -> match entry.source {
+          #none -> #ok,
+          #some(v) -> if v < 0 || v >= count { #err(#valueOutOfBounds(v, count)) } else if v == entry.value {
+            #err(#invalidDdgRank(v, "DDG rank source cannot self-reference value"))
+          } else { #ok },
+        },
+      },
+      _ -> #err(#invalidDdgRank(entry.value, "duplicate DDG rank annotation on value")),
+    }
+  }
+}
+
+/// Resolves the source of [entry] in the complete [ranks] table.
+///
+/// ## Returns
+/// Versioned reads also require the witnessed epoch to match the source exactly.
+local check_source(entry: ValueDdgRank, ranks: int ->? VersionRank) -> #ok | #err(ZirError) {
+  match entry.source {
+    #none -> #ok,
+    #some(src) -> match ranks.get(src) {
+      #notFound -> #err(#invalidDdgRank(entry.value, "DDG rank source value must carry a DDG rank")),
+      prior -> {
+        mismatch = match entry.edge_rank { #tier2VersionedRead(e) -> e != prior.epoch, _ -> false };
+        if mismatch {
+          #err(#invalidDdgRank(entry.value, "Tier2VersionedRead ver_epoch must match source value epoch"))
+        } else if !version_rank_strictly_precedes(prior, entry.version_rank) {
+          #err(#invalidDdgRank(entry.value, "DDG version_rank must strictly exceed source version_rank"))
+        } else { #ok }
+      },
+    },
+  }
+}
+
+/// Indexes and validates DDG witnesses and their operand dependencies in [m].
+///
+/// ## Returns
+/// Value-to-version map for checking attached plans. Empty annotation tables skip all operand checks.
+check_ddg_ranks(m: ZirModule) -> (int ->? VersionRank) | #err(ZirError) {
+  empty: int ->? VersionRank = Map();
+  if m.ddg_ranks.len == 0 { empty } else {
+    index = loop i {
+      initial .ranks = empty;
+      initial .status: #ok | #err(ZirError) = #ok;
+      while i < m.ddg_ranks.len && ddg_status_ok(status);
+      match m.ddg_ranks[i] {
+        #outOfBounds -> {
+          status' = #err(#valueOutOfBounds(i, m.ddg_ranks.len));
+        },
+        entry -> match check_entry(entry, m.values.len, ranks) {
+          #err(e) -> {
+            status' = #err(e);
+          },
+          #ok -> {
+            ranks' = ranks.set(entry.value, entry.version_rank);
+          },
+        },
+      };
+    };
+    // Resolve upstream references only after every target is known.
+    sources = loop i {
+      initial .status = index.status;
+      while i < m.ddg_ranks.len && ddg_status_ok(status);
+      match m.ddg_ranks[i] {
+        #outOfBounds -> {
+          status' = #err(#valueOutOfBounds(i, m.ddg_ranks.len));
+        },
+        entry -> {
+          status' = check_source(entry, index.ranks);
+        },
+      };
+    }.status;
+    match sources {
+      #err(e) -> #err(e),
+      #ok -> match check_operand_rank_order(m, index.ranks) { #err(e) -> #err(e), #ok -> index.ranks },
+    }
+  }
+}

@@ -1,0 +1,416 @@
+//! Solver-level type-compatibility helpers, non-token origin validation, escaping-lambda signature checks,
+//! and SCC summary storage mirroring the `ParametricSolver` methods of
+//! `crates/zed-zir/src/validate_ports/type_check.rs` and read-only pair predicates of
+//! `crates/zed-zir/src/validate_ports/summary_check.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/type_check.rs,
+//! crates/zed-zir/src/validate_ports/summary_check.rs.
+
+import zir.validate_ports.state_graph.{
+  callable_is_lambda_capture_val,
+  callable_index_resolve_apply_callable,
+  empty_callable_info,
+  is_concrete_non_state,
+  is_non_token_output,
+  type_has_state,
+};
+
+import zir.validate_ports.type_check.{
+  fn_sig_has_unknown,
+  fn_state_types_compatible,
+  fn_type_has_state,
+  state_slot_type_mismatch,
+  zir_type_eq,
+};
+
+import zir.validate_ports.types.{
+  CallableSummary,
+  MSG_BAD_IN,
+  MSG_ESC_LAM_SIG,
+  MSG_STATE_ORIGIN,
+  OptZirType,
+  ParametricSolver,
+  PolySlotAssign,
+  PortViolation,
+  SlotPair,
+  port_err,
+  solver_find,
+};
+
+import ds.id.{set_bool};
+
+import intern.interner.{SymId};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.error.{ZirError};
+
+import zir.hash.util.{default_node, default_region, default_value_def};
+
+import zir.ir.{zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+/// Merges concrete state type [ty] onto equivalence-class root [root], recording `MSG_BAD_IN` on mismatch,
+/// mirroring `ParametricSolver::merge_state_ty`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [root]: Union-find root index.
+/// - [ty]: Optional state `ZirType` to merge.
+/// - [blame]: Blame `ValueId` if a mismatch occurs.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_merge_state_ty(
+  s: ParametricSolver,
+  root: int,
+  ty: OptZirType,
+  blame: ValueId,
+) -> ParametricSolver = match ty {
+  #none -> s,
+  #some(new_ty) -> match s.cls_state_ty.get(root) {
+    #notFound -> s with { cls_state_ty = s.cls_state_ty.set(root, new_ty) },
+    old_ty -> if zir_type_eq(old_ty, new_ty) || s.cls_violation.contains(root) { s } else {
+      vdef = s.m.values[blame] else #outOfBounds -> default_value_def();
+      nid = match vdef.origin {
+        #nodeOutput(node, _) -> node,
+        #regionParam(_, _) -> {
+          reg = s.m.regions[vdef.region] else #outOfBounds -> default_region();
+          get_int(reg.nodes, 0, 0)
+        },
+      };
+      viol = PortViolation(region: vdef.region, node: nid, value: blame, reason: MSG_BAD_IN);
+      s with { cls_violation = s.cls_violation.set(root, viol) }
+    },
+  },
+};
+
+/// Marks [v]'s union-find root as fixed-state and merges optional [ty], mirroring
+/// `ParametricSolver::mark_fixed_state`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [v]: Target `ValueId`.
+/// - [ty]: Optional concrete state `ZirType`.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_mark_fixed_state(s: ParametricSolver, v: ValueId, ty: OptZirType) -> ParametricSolver {
+  (s1, r) = solver_find(s, v);
+  s2 = s1 with { cls_fixed_state = set_bool(s1.cls_fixed_state, r, true) };
+  solver_merge_state_ty(s2, r, ty, v)
+}
+
+/// Marks [v]'s union-find root as concrete non-state, mirroring `ParametricSolver::mark_concrete_non_state`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_mark_concrete_non_state(s: ParametricSolver, v: ValueId) -> ParametricSolver {
+  (s1, r) = solver_find(s, v);
+  s1 with { cls_concrete_non_state = set_bool(s1.cls_concrete_non_state, r, true) }
+}
+
+/// Attaches [viol] to [v]'s union-find root if no violation is recorded yet, mirroring
+/// `ParametricSolver::attach_violation`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [v]: Target `ValueId`.
+/// - [viol]: Deferred [PortViolation](types.zed).
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_attach_violation(s: ParametricSolver, v: ValueId, viol: PortViolation) -> ParametricSolver {
+  (s1, r) = solver_find(s, v);
+  if s1.cls_violation.contains(r) { s1 } else { s1 with { cls_violation = s1.cls_violation.set(r, viol) } }
+}
+
+/// Verifies no fixed-state value originates from a non-token node output or `ElseHandler` exception atom,
+/// mirroring `ParametricSolver::check_non_token_origins`.
+///
+/// ## Params
+/// - [s]: Completed [ParametricSolver](types.zed).
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+solver_check_non_token_origins(s: ParametricSolver) -> #ok | #err(ZirError) {
+  empty_v: [ValueId] = [];
+  // Pass 1: check every node output against is_non_token_output.
+  e1 = loop nid {
+    initial err: #none | #some(ZirError) = #none;
+    while nid < s.m.nodes.len && match err { #none -> true, _ -> false };
+    outs: [ValueId] = match zir_node_outputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
+    err' = loop slot {
+      initial e = err;
+      while slot < outs.len && match e { #none -> true, _ -> false };
+      ov = get_int(outs, slot, -1);
+      if get_bool(s.state, ov, false) && is_non_token_output(s.m, nid, slot) {
+        vdef = s.m.values[ov] else #outOfBounds -> default_value_def();
+        e' = #some(port_err(vdef.region, nid, ov, MSG_STATE_ORIGIN));
+      };
+      e
+    };
+    err
+  };
+  match e1 {
+    #some(e) -> #err(e),
+    #none -> {
+      // Pass 2: check every ElseHandler exception-atom param 0.
+      e2 = loop rid {
+        initial err: #none | #some(ZirError) = #none;
+        while rid < s.m.regions.len && match err { #none -> true, _ -> false };
+        reg = s.m.regions[rid] else #outOfBounds -> default_region();
+        is_eh = match reg.kind { #elseHandler -> true, _ -> false };
+        if is_eh && reg.params.len > 0 {
+          p0 = get_int(reg.params, 0, -1);
+          has_st = get_bool(s.state, p0, false)
+            || match zir_edge_fact(s.m, p0) { #some(f) -> type_has_state(f.ty), #none -> false };
+          if has_st {
+            nid = get_int(reg.nodes, 0, 0);
+            err' = #some(port_err(rid, nid, p0, MSG_STATE_ORIGIN));
+          };
+        };
+        err
+      };
+      match e2 { #some(e) -> #err(e), #none -> #ok }
+    },
+  }
+}
+
+/// Returns `true` iff any callable in [comp] makes a statically resolved call to a member of [scc_idx],
+/// mirroring `ParametricSolver::scc_has_internal_call`.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [scc_idx]: Current SCC component index.
+/// - [comp]: Callable indices belonging to [scc_idx].
+///
+/// ## Returns
+/// `true` iff an intra-SCC call edge exists.
+solver_scc_has_internal_call(s: ParametricSolver, scc_idx: int, comp: [int]) -> bool {
+  empty_r: [RegionId] = [];
+  empty_v: [ValueId] = [];
+  loop ci {
+    initial hit = false;
+    while ci < comp.len && !hit;
+    cid = get_int(comp, ci, -1);
+    regs: [RegionId] = s.idx.callable_regions[cid] else #outOfBounds -> empty_r;
+    hit' = loop ri {
+      initial h1 = hit;
+      while ri < regs.len && !h1;
+      rid = get_int(regs, ri, -1);
+      reg = s.m.regions[rid] else #outOfBounds -> default_region();
+      h1' = loop ni {
+        initial h2 = h1;
+        while ni < reg.nodes.len && !h2;
+        nid = get_int(reg.nodes, ni, -1);
+        nd = s.m.nodes[nid] else #outOfBounds -> default_node();
+        h2' = match nd.kind {
+          #apply(target) -> {
+            ins: [ValueId] = match zir_node_inputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
+            match callable_index_resolve_apply_callable(s.idx, s.m, target, ins) {
+              #some(c) -> get_int(s.idx.sccs.component_of, c, -1) == scc_idx,
+              #none -> false,
+            }
+          },
+          _ -> false,
+        };
+        h2
+      };
+      h1
+    };
+    hit
+  }
+}
+
+/// Persists polymorphic violations and per-member [CallableSummary](types.zed) entries for [scc_idx],
+/// mirroring `ParametricSolver::store_scc_summaries`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [scc_idx]: Solved SCC index.
+/// - [comp]: Member callable indices.
+/// - [assign]: Computed [PolySlotAssign](types.zed).
+/// - [root_minted_ports]: Sorted deduplicated minted ports (capped at 2).
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_store_scc_summaries(
+  s: ParametricSolver,
+  scc_idx: int,
+  comp: [int],
+  assign: PolySlotAssign,
+  root_minted_ports: [SymId],
+) -> ParametricSolver {
+  sp_empty = SlotPair(params: [], results: []);
+  sums = loop i {
+    initial mp = s.summaries;
+    while i < comp.len && i < assign.slots.len;
+    cid = get_int(comp, i, -1);
+    pair = assign.slots[i] else #outOfBounds -> sp_empty;
+    mp' = mp.set(
+      cid,
+      CallableSummary(param_slots: pair.params, result_slots: pair.results, root_minted_ports:),
+    );
+    mp
+  };
+  s with { scc_poly_violations = s.scc_poly_violations.set(scc_idx, assign.violations), summaries = sums }
+}
+
+/// Checks whether any call parameter or result of [cid] carries `State` in either materialized state or edge
+/// facts.
+///
+/// ## Params
+/// - [s]: Completed [ParametricSolver](types.zed).
+/// - [cid]: Target callable index.
+///
+/// ## Returns
+/// `true` iff the callable's body interface carries any `State` edge.
+local callable_body_has_state(s: ParametricSolver, cid: int) -> bool {
+  info = s.idx.callables[cid] else #outOfBounds -> empty_callable_info();
+  breg = s.m.regions[info.body] else #outOfBounds -> default_region();
+  p_end = min(info.call_param_count, breg.params.len);
+  r_end = min(info.result_count, breg.results.len);
+  p_hit = loop i {
+    initial hit = false;
+    while i < p_end && !hit;
+    v = get_int(breg.params, i, -1);
+    hit' = get_bool(s.state, v, false)
+      || match zir_edge_fact(s.m, v) { #some(f) -> type_has_state(f.ty), #none -> false };
+    hit
+  };
+  if p_hit { true } else {
+    loop i {
+      initial hit = false;
+      while i < r_end && !hit;
+      v = get_int(breg.results, i, -1);
+      hit' = get_bool(s.state, v, false)
+        || match zir_edge_fact(s.m, v) { #some(f) -> type_has_state(f.ty), #none -> false };
+      hit
+    }
+  }
+}
+
+/// Validates that any escaping `#lambda` carrying or matching `State` has a concrete matching `#function`
+/// type, mirroring `ParametricSolver::check_escaping_lambda_state`.
+///
+/// ## Params
+/// - [s]: Completed [ParametricSolver](types.zed).
+/// - [cid]: Target callable index.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+solver_check_escaping_lambda_state(s: ParametricSolver, cid: int) -> #ok | #err(ZirError) {
+  info = s.idx.callables[cid] else #outOfBounds -> empty_callable_info();
+  lam_nid = match info.owner_lambda { #some(n) -> n, #none -> -1 };
+  if lam_nid < 0 || !get_bool(s.idx.lambda_escapes, lam_nid, false) { #ok } else {
+    empty_v: [ValueId] = [];
+    outs: [ValueId] = match zir_node_outputs(s.m, lam_nid) { #some(xs) -> xs, #none -> empty_v };
+    if outs.len == 0 { #ok } else {
+      lam_val = get_int(outs, 0, -1);
+      lnd = s.m.nodes[lam_nid] else #outOfBounds -> default_node();
+      body_has_state = callable_body_has_state(s, cid);
+      match zir_edge_fact(s.m, lam_val) {
+        #some(f) -> match f.ty {
+          #func(ft_params, ft_results) -> {
+            bad = (body_has_state || fn_type_has_state(f.ty))
+              && (fn_sig_has_unknown(ft_params, ft_results)
+                || ft_params.len != info.call_param_count
+                || ft_results.len != info.result_count);
+            if bad then #err(port_err(lnd.region, lam_nid, lam_val, MSG_ESC_LAM_SIG)) else #ok
+          },
+          _ -> if body_has_state || fn_type_has_state(f.ty) {
+            #err(port_err(lnd.region, lam_nid, lam_val, MSG_ESC_LAM_SIG))
+          } else { #ok },
+        },
+        #none -> if body_has_state { #err(port_err(lnd.region, lam_nid, lam_val, MSG_ESC_LAM_SIG)) } else {
+          #ok
+        },
+      }
+    }
+  }
+}
+
+/// Returns `true` iff flowing value [val] mismatches target [slot]'s `State` type, mirroring
+/// `ParametricSolver::is_slot_ty_mismatch`.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [val]: Source `ValueId`.
+/// - [slot]: Destination `ValueId`.
+///
+/// ## Returns
+/// `true` iff [val] disagrees with [slot]'s declared `State` type.
+solver_is_slot_ty_mismatch(s: ParametricSolver, val: ValueId, slot: ValueId) -> bool {
+  if callable_is_lambda_capture_val(s.idx, s.m, val) && get_bool(s.state, val, false) { false } else {
+    vt: OptZirType = match zir_edge_fact(s.m, val) { #some(f) -> #some(f.ty), #none -> #none };
+    match zir_edge_fact(s.m, slot) { #some(sf) -> state_slot_type_mismatch(vt, sf.ty), #none -> false }
+  }
+}
+
+/// Validates compatible `State`-bearing `#function` signatures across edge `src -> dst`, mirroring
+/// `ParametricSolver::check_fn_state_transfer`.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Transferring `NodeId`.
+/// - [src]: Source `ValueId`.
+/// - [dst]: Destination `ValueId`.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+solver_check_fn_state_transfer(
+  s: ParametricSolver,
+  rid: RegionId,
+  nid: NodeId,
+  src: ValueId,
+  dst: ValueId,
+) -> #ok | #err(ZirError) {
+  sa: OptZirType = match zir_edge_fact(s.m, src) { #some(f) -> #some(f.ty), #none -> #none };
+  sb: OptZirType = match zir_edge_fact(s.m, dst) { #some(f) -> #some(f.ty), #none -> #none };
+  has_a = match sa { #some(t) -> fn_type_has_state(t), #none -> false };
+  has_b = match sb { #some(t) -> fn_type_has_state(t), #none -> false };
+  if !(has_a || has_b) { #ok } else {
+    compat = match sa {
+      #some(ta) -> match sb { #some(tb) -> fn_state_types_compatible(ta, tb), #none -> false },
+      #none -> false,
+    };
+    if compat then #ok else #err(port_err(rid, nid, src, MSG_ESC_LAM_SIG))
+  }
+}
+
+/// Returns `true` iff [v] is a non-lambda-capture value with a concrete non-state type, mirroring
+/// `ParametricSolver::is_bad_concrete_val`.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` iff [v] cannot hold a linear state token.
+solver_is_bad_concrete_val(s: ParametricSolver, v: ValueId) -> bool {
+  !callable_is_lambda_capture_val(s.idx, s.m, v)
+    && match zir_edge_fact(s.m, v) { #some(f) -> is_concrete_non_state(f.ty), #none -> false }
+}
+
+/// Returns `true` iff pair `(a, b)` exhibits a concrete non-state vs state conflict or slot type mismatch,
+/// mirroring `ParametricSolver::is_pair_state_err`.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [a]: Left `ValueId`.
+/// - [b]: Right `ValueId`.
+///
+/// ## Returns
+/// `true` when `(a, b)` violates state transfer typing.
+solver_is_pair_state_err(s: ParametricSolver, a: ValueId, b: ValueId) -> bool {
+  (get_bool(s.state, a, false) || get_bool(s.state, b, false))
+    && (solver_is_bad_concrete_val(s, a) || solver_is_bad_concrete_val(s, b))
+    || solver_is_slot_ty_mismatch(s, a, b)
+}

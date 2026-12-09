@@ -1,0 +1,363 @@
+//! Query, lattice, LCA, and type-join operations over the contification data types.
+//!
+//! Mirrors: crates/zed-zir/src/contify.rs (`ContifyPlan` methods, `join_zir_types`, `widen_with_sentinel`,
+//! `union_hint_len`, `push_union_members`, `idx_u32`, `lookup_lambda`, `rid_idx`),
+//! crates/zed-zir/src/contify_flow.rs (`ValFlow::merge`), crates/zed-zir/src/contify_hierarchy.rs
+//! (`RegionHierarchy::{dominates, lift, lca}`), and crates/zed-zir/src/contify_lower.rs (`vid_idx`).
+
+import zir.contify_types.{
+  ContifyPlan,
+  ContifyPlanEntry,
+  ContifyStats,
+  OptContifyDecision,
+  OptRegionId,
+  RegionHierarchy,
+  ValFlow,
+};
+
+import zir.contify_types_ty.{zir_type_is_unknown, zir_type_ref_eq, zir_type_ref_hash};
+
+import zir.error.{ZirError};
+
+import zir.facts.{ZirType};
+
+import zir.bytes.{int_fits_u32};
+
+import ds.dense_map.{DenseMap, dense_map_get};
+
+import ds.dom.{dom_dominates};
+
+import ds.id.{node_id};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Returns all `(lambda_node, decision)` pairs in deterministic `NodeId` order.
+contify_plan_decisions(plan: ContifyPlan) -> [ContifyPlanEntry] {
+  plan.entries
+}
+
+/// Returns the `ContifyDecision` for [node], or `#none` if [node] is not a `#lambda`.
+///
+/// ## Params
+/// - [plan]: Computed contification plan.
+/// - [node]: Candidate node handle.
+///
+/// ## Returns
+/// `#some(decision)` when tracked, else `#none`.
+contify_plan_decision(plan: ContifyPlan, node: NodeId) -> OptContifyDecision {
+  // Look up the dense index in `by_node`, then fetch the entry.
+  idx = match dense_map_get(plan.by_node, node) { #none -> -1, i -> i };
+  if idx < 0 || idx >= plan.entries.len { #none } else {
+    def_ent: ContifyPlanEntry = ContifyPlanEntry(node: -1, decision: #kept(#uncalled));
+    ent = plan.entries[idx] else #outOfBounds -> def_ent;
+    #some(ent.decision)
+  }
+}
+
+/// Returns the total number of local `#lambda` nodes inspected by [plan].
+contify_plan_lambda_count(plan: ContifyPlan) -> int {
+  plan.stats.lambdas_inspected
+}
+
+/// Returns the number of local `#lambda` nodes scheduled for contification.
+contify_plan_contifiable_count(plan: ContifyPlan) -> int {
+  plan.stats.lambdas_contified
+}
+
+/// Returns the number of Tarjan SCCs over the contified tail-call graph.
+contify_plan_scc_count(plan: ContifyPlan) -> int {
+  plan.scc_count
+}
+
+/// Returns the projected [ContifyStats] for [plan].
+contify_plan_stats(plan: ContifyPlan) -> ContifyStats {
+  plan.stats
+}
+
+/// Merges two [ValFlow] lattice elements monotonically.
+///
+/// ## Params
+/// - [a]: Existing value flow.
+/// - [b]: Incoming value flow.
+///
+/// ## Returns
+/// Lattice join `a ⊔ b` (`#none` is identity, identical `#lambda(i)` stays `#lambda(i)`, else `#many`).
+val_flow_merge(a: ValFlow, b: ValFlow) -> ValFlow {
+  // Bottom absorbs cleanly; conflicting lambdas or `#many` collapse to `#many`.
+  match a {
+    #none -> b,
+    #many -> #many,
+    #lambda(la) -> match b {
+      #none -> #lambda(la),
+      #lambda(lb) -> if la == lb then #lambda(la) else #many,
+      #many -> #many,
+    },
+  }
+}
+
+/// Returns `true` iff two [ValFlow] values are equal.
+///
+/// ## Params
+/// - [a]: Left flow element.
+/// - [b]: Right flow element.
+///
+/// ## Returns
+/// `true` iff both carry the same variant and payload.
+val_flow_eq(a: ValFlow, b: ValFlow) -> bool {
+  // Explicit match avoids `==` on payload-bearing tagged unions.
+  match a {
+    #none -> match b { #none -> true, _ -> false },
+    #many -> match b { #many -> true, _ -> false },
+    #lambda(la) -> match b { #lambda(lb) -> la == lb, _ -> false },
+  }
+}
+
+/// Returns `true` when [ancestor] dominates [descendant] in the region tree [h].
+///
+/// ## Params
+/// - [h]: Region containment hierarchy.
+/// - [ancestor]: Candidate dominating region.
+/// - [descendant]: Target region.
+///
+/// ## Returns
+/// `true` iff [ancestor] dominates [descendant].
+region_hierarchy_dominates(h: RegionHierarchy, ancestor: RegionId, descendant: RegionId) -> bool {
+  dom_dominates(h.dom, node_id(ancestor), node_id(descendant))
+}
+
+/// Lifts region [r] upward by [rem] parent hops using `h.up_table` in `O(log R)`.
+///
+/// ## Params
+/// - [h]: Region containment hierarchy.
+/// - [r]: Starting region handle.
+/// - [rem]: Non-negative hop count.
+///
+/// ## Returns
+/// Lifted ancestor region handle.
+region_hierarchy_lift(h: RegionHierarchy, r: RegionId, rem: int) -> RegionId {
+  // Jump by powers of two corresponding to set bits of `rem`.
+  empty_row: [int] = [];
+  loop {
+    initial .cur = r;
+    initial left = rem;
+    initial bit = 0;
+    while left > 0 && bit < h.up_table.len;
+    if bitAnd(left, 1) != 0 {
+      row = h.up_table[bit] else #outOfBounds -> empty_row;
+      nxt = row[cur] else #outOfBounds -> -1;
+      if nxt >= 0 {
+        cur' = nxt;
+      };
+    };
+    left' = shr(left, 1);
+    bit' = bit + 1;
+  }.cur
+}
+
+/// Computes the lowest common ancestor of [a] and [b] in [h] in `O(log R)` time.
+///
+/// ## Params
+/// - [h]: Region containment hierarchy.
+/// - [a]: First region.
+/// - [b]: Second region.
+///
+/// ## Returns
+/// `#some(lca_region)`, or `#none` when [a] and [b] reside in disjoint functions.
+region_hierarchy_lca(h: RegionHierarchy, a: RegionId, b: RegionId) -> OptRegionId {
+  // Short-circuit direct dominance before running binary lifting.
+  if region_hierarchy_dominates(h, a, b) { #some(a) } else if region_hierarchy_dominates(h, b, a) {
+    #some(b)
+  } else {
+    da = h.depth[a] else #outOfBounds -> 0;
+    db = h.depth[b] else #outOfBounds -> 0;
+    (deep0, shallow0) = if da < db then (b, a) else (a, b);
+    diff = if da < db then db - da else da - db;
+    deep1 = region_hierarchy_lift(h, deep0, diff);
+    empty_row: [int] = [];
+    levels = h.up_table.len;
+    // Lift both fingers in lockstep from highest power of two down to 0 while distinct.
+    lifted = loop step {
+      initial .ca = deep1;
+      initial cb = shallow0;
+      while step < levels;
+      k = levels - 1 - step;
+      row = h.up_table[k] else #outOfBounds -> empty_row;
+      pa = row[ca] else #outOfBounds -> -1;
+      pb = row[cb] else #outOfBounds -> -1;
+      if pa != pb && pa >= 0 && pb >= 0 {
+        ca' = pa;
+        cb' = pb;
+      };
+    }.ca;
+    def_opt: OptRegionId = #none;
+    h.parent_region[lifted] else #outOfBounds -> def_opt
+  }
+}
+
+/// Validates that arena index [idx] fits within unsigned 32-bit handle capacity.
+///
+/// Mirrors `contify::idx_u32`.
+///
+/// ## Params
+/// - [idx]: Non-negative arena index.
+/// - [what]: Arena name for `#capacityOverflow`.
+///
+/// ## Returns
+/// [idx] on success, else `#err(#capacityOverflow(what))`.
+idx_u32(idx: int, what: Utf8String) -> int | #err(ZirError) {
+  if int_fits_u32(idx) then idx else #err(#capacityOverflow(what))
+}
+
+/// Returns `#some(lambda_idx)` when [node] is a `#lambda` tracked in [by_node].
+///
+/// Mirrors `contify::lookup_lambda`.
+///
+/// ## Params
+/// - [by_node]: Dense node-to-lambda index map.
+/// - [node]: Candidate node ID.
+///
+/// ## Returns
+/// `#some(idx)` or `#none`.
+lookup_lambda(by_node: DenseMap, node: NodeId) -> #none | #some(int) {
+  match dense_map_get(by_node, node) { #none -> #none, idx -> #some(idx) }
+}
+
+/// Returns the dense zero-based index of [r] (`RegionId`).
+rid_idx(r: RegionId) -> int {
+  r
+}
+
+/// Returns the dense zero-based index of [v] (`ValueId`).
+vid_idx(v: ValueId) -> int {
+  v
+}
+
+/// Returns the number of union members [ty] contributes when flattened (its item count for `#union`, else 1).
+///
+/// Mirrors `contify::union_hint_len`. Rust uses it only to reserve capacity; Zed arrays and maps have no
+/// capacity reservation, so [join_zir_types] does not call it.
+///
+/// ## Params
+/// - [ty]: Type to inspect.
+///
+/// ## Returns
+/// Member count hint.
+union_hint_len(ty: ZirType) -> int {
+  match ty { #union(items) -> items.len, _ -> 1 }
+}
+
+/// Set of already-emitted union members: structural hash key to the indices of members with that key.
+local type SeenTypes = Utf8String ->? [int];
+
+/// Inserts [ty] into the member set unless an equal type is already present.
+///
+/// Mirrors `FastHashSet<ZirTypeRef>::insert`: the hash selects a bucket and [zir_type_ref_eq] decides
+/// membership.
+///
+/// ## Params
+/// - [seen]: Emitted-member buckets.
+/// - [out]: Emitted members.
+/// - [ty]: Candidate member.
+///
+/// ## Returns
+/// `(next_seen, next_out)`.
+local insert_member(seen: SeenTypes, out: [ZirType], ty: ZirType) -> (SeenTypes, [ZirType]) {
+  key = zir_type_ref_hash(ty);
+  empty_ids: [int] = [];
+  bucket = seen.get(key) else #notFound -> empty_ids;
+  def_ty: ZirType = #unknown;
+  found = loop i {
+    initial .hit = false;
+    while i < bucket.len && !hit;
+    j = bucket[i] else #outOfBounds -> -1;
+    hit' = zir_type_ref_eq(out[j] else #outOfBounds -> def_ty, ty);
+  }.hit;
+  if found { (seen, out) } else { (seen.set(key, bucket.push(out.len)), out.push(ty)) }
+}
+
+/// Pushes the non-union leaves of [ty] onto [out] in left-to-right order, skipping duplicates.
+///
+/// Mirrors `contify::push_union_members`.
+///
+/// ## Params
+/// - [ty]: Type to flatten.
+/// - [seen]: Emitted-member buckets.
+/// - [out]: Emitted members.
+///
+/// ## Returns
+/// `(next_seen, next_out)`.
+local push_union_members(ty: ZirType, seen: SeenTypes, out: [ZirType]) -> (SeenTypes, [ZirType]) {
+  // Union children are pushed in reverse so popping visits them left to right.
+  empty_stk: [ZirType] = [];
+  def_ty: ZirType = #unknown;
+  res = loop {
+    initial stk: [ZirType] = [ty];
+    initial .s = seen;
+    initial .acc = out;
+    while stk.len > 0;
+    (rest, cur) = stk.pop() else #empty -> (empty_stk, def_ty);
+    match cur {
+      #union(items) -> {
+        n = items.len;
+        stk' = loop i {
+          initial .st = rest;
+          while i < n;
+          st' = st.push(items[n - 1 - i] else #outOfBounds -> def_ty);
+        }.st;
+      },
+      _ -> {
+        (s2, acc2) = insert_member(s, acc, cur);
+        s' = s2;
+        acc' = acc2;
+        stk' = rest;
+      },
+    };
+  };
+  (res.s, res.acc)
+}
+
+/// Joins two [ZirType] values into a single unified carrier type in `O(|a| + |b|)`.
+///
+/// Identical types stay unboxed; heterogeneous or heap-with-unit types flatten cleanly into a deterministic
+/// deduplicated `#union` (or `#unknown`). Mirrors `zed_zir::join_zir_types`.
+///
+/// ## Params
+/// - [a]: First type.
+/// - [b]: Second type.
+///
+/// ## Returns
+/// Unified carrier [ZirType].
+join_zir_types(a: ZirType, b: ZirType) -> ZirType {
+  // Any `#unknown` operand absorbs to `#unknown`.
+  if zir_type_is_unknown(a) || zir_type_is_unknown(b) { #unknown } else {
+    seen0: SeenTypes = Map();
+    empty_ms: [ZirType] = [];
+    (seen1, ms1) = push_union_members(a, seen0, empty_ms);
+    (_seen2, ms2) = push_union_members(b, seen1, ms1);
+    if ms2.len == 1 {
+      def_ty: ZirType = #unknown;
+      ms2[0] else #outOfBounds -> def_ty
+    } else { #union(ms2) }
+  }
+}
+
+/// Widens [ty] to carry a `#unit` sentinel alongside heap/mixed values while keeping unboxed scalar types
+/// (`#unit`, `#bool`, `#int`, `#f64`, `#f32`) unboxed.
+///
+/// Mirrors `contify::widen_with_sentinel`.
+///
+/// ## Params
+/// - [ty]: Base carrier type.
+///
+/// ## Returns
+/// Unchanged scalar type, or `join_zir_types(#unit, ty)`.
+widen_with_sentinel(ty: ZirType) -> ZirType {
+  match ty {
+    #unit -> #unit,
+    #bool -> #bool,
+    #int -> #int,
+    #f64 -> #f64,
+    #f32 -> #f32,
+    _ -> join_zir_types(#unit, ty),
+  }
+}

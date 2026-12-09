@@ -1,0 +1,275 @@
+//! Immutable keypath provenance descriptors and content-addressed fact addresses.
+//!
+//! Mirrors `crates/zed-zir/src/keypath.rs` core types and constructors in pure `SyntaxMode::DotAssign`.
+//! Structural moves (`widen`, `repack`, `truncate`), static BLAKE3 addressing, and diagnostic display live in
+//! `zir.keypath_ops`.
+//!
+//! Mirrors: crates/zed-zir/src/keypath.rs
+
+import zir.facts.{FactAddress};
+
+import zir.ir_ops.{ConstVal};
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import zir.ir_ids.{ValueId};
+
+/// Single immutable structural coordinate in a ZIR [KeyPath].
+///
+/// ## Variants
+/// - [#constKey]: Constant collection key literal.
+/// - [#dynamicKey]: Dynamic SSA value supplying a collection key.
+/// - [#rank]: Index rank inside a tuple, array, or sequence.
+/// - [#gen]: Generator step index from a `gen` recurrence.
+/// - [#wave]: Multi-axis wave `(epoch, coords)` coordinate.
+/// - [#field]: Record field step (hashed via interned UTF-8 text).
+/// - [#siteRank]: Static lowering or call-site sibling rank.
+/// - [#seqKey]: Ordered sequence element key step.
+type KeyStep = #constKey(ConstVal)
+  | #dynamicKey(ValueId)
+  | #rank(int)
+  | #gen(int)
+  | #wave(int, [int])
+  | #field(SymId)
+  | #siteRank(int)
+  | #seqKey(int);
+
+/// Returns the referenced SSA `ValueId` iff [step] is `#dynamicKey`, else `#none`.
+///
+/// ## Params
+/// - [step]: Keypath coordinate step.
+///
+/// ## Returns
+/// `#some(vid)` for `#dynamicKey(vid)`, otherwise `#none`.
+key_step_dynamic_value(step: KeyStep) -> #none | #some(ValueId) {
+  match step { #dynamicKey(vid) -> #some(vid), _ -> #none }
+}
+
+/// Immutable sequence of [KeyStep]s describing where an SSA value sits in keypath space.
+///
+/// ## Fields
+/// - [steps]: Ordered coordinate steps from root to leaf.
+struct KeyPath { steps: [KeyStep] }
+
+/// Returns the empty root keypath (`/`).
+///
+/// ## Returns
+/// Empty [KeyPath].
+keypath_root() -> KeyPath {
+  KeyPath(steps: [])
+}
+
+/// Constructs a [KeyPath] from an owned array of [steps].
+///
+/// ## Params
+/// - [steps]: Coordinate steps.
+///
+/// ## Returns
+/// Constructed [KeyPath].
+keypath_from_steps(steps: [KeyStep]) -> KeyPath {
+  KeyPath(steps:)
+}
+
+/// Returns the number of steps in [kp].
+///
+/// ## Params
+/// - [kp]: Keypath.
+///
+/// ## Returns
+/// Step count (`kp.steps.len`).
+keypath_len(kp: KeyPath) -> int {
+  kp.steps.len
+}
+
+/// Returns `true` iff [kp] is the empty root path.
+///
+/// ## Params
+/// - [kp]: Keypath.
+///
+/// ## Returns
+/// `true` when `kp.steps.len == 0`.
+keypath_is_empty(kp: KeyPath) -> bool {
+  kp.steps.len == 0
+}
+
+/// Returns the deepest step of [kp], or `#none` for the root path.
+///
+/// ## Params
+/// - [kp]: Keypath.
+///
+/// ## Returns
+/// `#some(last_step)` or `#none`.
+keypath_last(kp: KeyPath) -> #none | #some(KeyStep) {
+  if kp.steps.len == 0 { #none } else {
+    s = kp.steps[kp.steps.len - 1] else #outOfBounds -> #rank(0);
+    #some(s)
+  }
+}
+
+/// Returns the steps of [kp] in root-to-leaf order.
+///
+/// Mirrors `crates/zed-zir/src/keypath.rs::KeyPath::as_slice`.
+///
+/// ## Params
+/// - [kp]: Keypath.
+keypath_as_slice(kp: KeyPath) -> [KeyStep] {
+  kp.steps
+}
+
+/// Content-addressed ZIR fact address pairing an α-invariant node digest with a [KeyPath].
+///
+/// ## Fields
+/// - [static_node_addr]: α-invariant BLAKE3 digest of the defining ZIR value or node.
+/// - [dynamic_keypath]: Keypath coordinate at that defining node.
+struct FactAddr { static_node_addr: Digest, dynamic_keypath: KeyPath }
+
+/// Constructs a [FactAddr] from a static digest and [KeyPath].
+///
+/// ## Params
+/// - [static_node_addr]: Static node digest.
+/// - [dynamic_keypath]: Keypath coordinate.
+///
+/// ## Returns
+/// Constructed [FactAddr].
+fact_addr_new(static_node_addr: Digest, dynamic_keypath: KeyPath) -> FactAddr {
+  FactAddr(static_node_addr:, dynamic_keypath:)
+}
+
+/// Constructs a [FactAddr] from an existing [FactAddress] and [KeyPath].
+///
+/// ## Params
+/// - [addr]: Compact fact address.
+/// - [dynamic_keypath]: Keypath coordinate.
+///
+/// ## Returns
+/// Constructed [FactAddr].
+fact_addr_from_address(addr: FactAddress, dynamic_keypath: KeyPath) -> FactAddr {
+  FactAddr(static_node_addr: addr.digest, dynamic_keypath:)
+}
+
+/// Returns the static node portion of [fa] as a compact [FactAddress].
+///
+/// ## Params
+/// - [fa]: Fact address.
+///
+/// ## Returns
+/// Compact [FactAddress].
+fact_addr_static_address(fa: FactAddr) -> FactAddress {
+  FactAddress(digest: fa.static_node_addr)
+}
+
+/// Optional interned symbol label.
+type OptSymId = #none | #some(SymId);
+
+/// Diagnostic origin descriptor carried on [ValueKeyPath] (excluded from α-hashing).
+///
+/// ## Fields
+/// - [label]: Optional diagnostic label symbol.
+/// - [span]: Source byte span.
+struct OriginDescriptor { label: OptSymId, span: Span }
+
+/// Creates an [OriginDescriptor] with optional [label] and [span].
+///
+/// ## Params
+/// - [label]: Optional diagnostic label symbol.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Constructed [OriginDescriptor].
+origin_new(label: OptSymId, span: Span) -> OriginDescriptor {
+  OriginDescriptor(label:, span:)
+}
+
+/// Creates a synthetic [OriginDescriptor] with no label and a synthetic span.
+///
+/// ## Returns
+/// Synthetic [OriginDescriptor].
+origin_synthetic() -> OriginDescriptor {
+  OriginDescriptor(label: #none, span: span_synthetic())
+}
+
+/// Creates an unlabeled [OriginDescriptor] at [span].
+///
+/// ## Params
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Unlabeled [OriginDescriptor].
+origin_with_span(span: Span) -> OriginDescriptor {
+  OriginDescriptor(label: #none, span:)
+}
+
+/// Returns the optional diagnostic label symbol of [od].
+///
+/// Mirrors `crates/zed-zir/src/keypath.rs::OriginDescriptor::label`.
+///
+/// ## Params
+/// - [od]: Origin descriptor.
+origin_label(od: OriginDescriptor) -> OptSymId {
+  od.label
+}
+
+/// Structural lineage transformation relating a derived ZIR value to its source.
+///
+/// ## Variants
+/// - [#root]: Root producer with no upstream source.
+/// - [#preserve]: Preserves upstream keypath coordinate (`map`, `discard`).
+/// - [#widen]: Widens upstream keypath by prepending a new key level.
+/// - [#repack]: Permutes keypath levels by a bijection over `0..perm.len`.
+/// - [#truncate]: Truncates upstream keypath to `kept_levels`.
+/// - [#genStep]: Advances a generator recurrence by one step.
+type LineageTransform = #root | #preserve | #widen | #repack([int]) | #truncate(int) | #genStep;
+
+/// Optional keypath and lineage attachment bound to one SSA `ValueId` in `ZirModule`.
+///
+/// ## Fields
+/// - [value]: Annotated SSA value.
+/// - [source]: Optional upstream SSA value.
+/// - [transform]: Structural lineage move.
+/// - [keypath]: Keypath coordinate.
+/// - [origin]: Diagnostic origin metadata (excluded from α-hashing).
+struct ValueKeyPath {
+  value: ValueId,
+  source: #none | #some(ValueId),
+  transform: LineageTransform,
+  keypath: KeyPath,
+  origin: OriginDescriptor,
+}
+
+/// Constructs a root [ValueKeyPath] with no upstream source.
+///
+/// ## Params
+/// - [value]: Annotated SSA value.
+/// - [keypath]: Keypath coordinate.
+/// - [origin]: Diagnostic origin.
+///
+/// ## Returns
+/// Root [ValueKeyPath].
+value_keypath_root(value: ValueId, keypath: KeyPath, origin: OriginDescriptor) -> ValueKeyPath {
+  ValueKeyPath(value:, source: #none, transform: #root, keypath:, origin:)
+}
+
+/// Constructs a derived [ValueKeyPath] referencing upstream [source].
+///
+/// ## Params
+/// - [value]: Annotated SSA value.
+/// - [source]: Upstream SSA value.
+/// - [transform]: Lineage transformation.
+/// - [keypath]: Keypath coordinate.
+/// - [origin]: Diagnostic origin.
+///
+/// ## Returns
+/// Derived [ValueKeyPath].
+value_keypath_derived(
+  value: ValueId,
+  source: ValueId,
+  transform: LineageTransform,
+  keypath: KeyPath,
+  origin: OriginDescriptor,
+) -> ValueKeyPath {
+  ValueKeyPath(value:, source: #some(source), transform:, keypath:, origin:)
+}

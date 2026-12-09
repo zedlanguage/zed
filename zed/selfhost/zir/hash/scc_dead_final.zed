@@ -1,0 +1,249 @@
+//! Canonical sorting of dead-call consumers and dead-edge keys, and fingerprinting of dead-call records into
+//! `(peer, sig) -> count` dead edges.
+//!
+//! Mirrors `finalize_dead_calls` of `crates/zed-zir/src/hash/scc/dead.rs` in pure `SyntaxMode::DotAssign`,
+//! with the Rust tuple sorts written as iterative bottom-up merge sorts.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc/dead.rs.
+
+import zir.hash.scc_dead_types.{ConsumerSig, DeadCallRecord, DeadEdge};
+
+import zir.hash.sort_util.{sort_digests};
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+/// Domain tag of a dead-call record signature (`TAG_DEAD_CALLSITE`).
+///
+/// ## Returns
+/// Constant `0x76`.
+local tag_dead_callsite() -> int {
+  118
+}
+
+/// Compares two [ConsumerSig] values like the Rust tuple `(Digest, Digest, u32)`.
+///
+/// ## Params
+/// - [a]: Left signature.
+/// - [b]: Right signature.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local consumer_sig_cmp(a: ConsumerSig, b: ConsumerSig) -> int {
+  c1 = digest_cmp(a.esig, b.esig);
+  if c1 != 0 { c1 } else {
+    c2 = digest_cmp(a.cdig, b.cdig);
+    if c2 != 0 { c2 } else if a.slot < b.slot { -1 } else if a.slot > b.slot { 1 } else { 0 }
+  }
+}
+
+/// Merges ascending runs `cur[pos..mid)` and `cur[mid..hi)` onto [acc].
+///
+/// ## Params
+/// - [cur]: Source array.
+/// - [acc]: Output accumulator.
+/// - [pos]: Start of the left run.
+/// - [mid]: End of the left run and start of the right run.
+/// - [hi]: Exclusive end of the right run.
+///
+/// ## Returns
+/// Extended accumulator.
+local merge_consumer_runs(
+  cur: [ConsumerSig],
+  acc: [ConsumerSig],
+  pos: int,
+  mid: int,
+  hi: int,
+) -> [ConsumerSig] {
+  dz = ConsumerSig(esig: digest_zero(), cdig: digest_zero(), slot: 0);
+  loop step {
+    initial ia = pos;
+    initial ib = mid;
+    initial .out = acc;
+    while step < hi - pos;
+    va = cur[ia] else #outOfBounds -> dz;
+    vb = cur[ib] else #outOfBounds -> dz;
+    // Take from the left run while it is non-empty and not greater than the right head.
+    take_a = ia < mid && (ib >= hi || consumer_sig_cmp(va, vb) <= 0);
+    if take_a {
+      ia' = ia + 1;
+      out' = out.push(va);
+    } else {
+      ib' = ib + 1;
+      out' = out.push(vb);
+    };
+  }.out
+}
+
+/// Sorts [xs] ascending with an iterative bottom-up merge sort.
+///
+/// ## Params
+/// - [xs]: Unsorted consumer signatures.
+///
+/// ## Returns
+/// Ascending signatures.
+sort_consumer_sigs(xs: [ConsumerSig]) -> [ConsumerSig] {
+  n = xs.len;
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < n;
+    cur' = loop {
+      initial pos = 0;
+      initial .acc: [ConsumerSig] = [];
+      while pos < n;
+      mid = if pos + width < n then pos + width else n;
+      hi = if pos + 2 * width < n then pos + 2 * width else n;
+      acc' = merge_consumer_runs(cur, acc, pos, mid, hi);
+      pos' = pos + 2 * width;
+    }.acc;
+    width' = width * 2;
+  }.cur
+}
+
+/// Compares two dead-edge keys `(peer, sig)`.
+///
+/// ## Params
+/// - [a]: Left edge.
+/// - [b]: Right edge.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local dead_edge_cmp(a: DeadEdge, b: DeadEdge) -> int {
+  if a.peer != b.peer { if a.peer < b.peer then -1 else 1 } else if a.sig < b.sig { -1 } else if a.sig
+    > b.sig { 1 } else { 0 }
+}
+
+/// Merges ascending dead-edge runs `cur[pos..mid)` and `cur[mid..hi)` onto [acc].
+///
+/// ## Params
+/// - [cur]: Source array.
+/// - [acc]: Output accumulator.
+/// - [pos]: Start of the left run.
+/// - [mid]: End of the left run and start of the right run.
+/// - [hi]: Exclusive end of the right run.
+///
+/// ## Returns
+/// Extended accumulator.
+local merge_dead_edge_runs(cur: [DeadEdge], acc: [DeadEdge], pos: int, mid: int, hi: int) -> [DeadEdge] {
+  dz = DeadEdge(peer: 0, sig: 0, count: 0);
+  loop step {
+    initial ia = pos;
+    initial ib = mid;
+    initial .out = acc;
+    while step < hi - pos;
+    va = cur[ia] else #outOfBounds -> dz;
+    vb = cur[ib] else #outOfBounds -> dz;
+    take_a = ia < mid && (ib >= hi || dead_edge_cmp(va, vb) <= 0);
+    if take_a {
+      ia' = ia + 1;
+      out' = out.push(va);
+    } else {
+      ib' = ib + 1;
+      out' = out.push(vb);
+    };
+  }.out
+}
+
+/// Sorts dead-edge keys ascending and merges equal keys by summing their counts.
+///
+/// ## Params
+/// - [xs]: Unsorted dead edges.
+///
+/// ## Returns
+/// Sorted dead edges with one entry per `(peer, sig)` key.
+local aggregate_dead_edges(xs: [DeadEdge]) -> [DeadEdge] {
+  n = xs.len;
+  sorted = loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < n;
+    cur' = loop {
+      initial pos = 0;
+      initial .acc: [DeadEdge] = [];
+      while pos < n;
+      mid = if pos + width < n then pos + width else n;
+      hi = if pos + 2 * width < n then pos + 2 * width else n;
+      acc' = merge_dead_edge_runs(cur, acc, pos, mid, hi);
+      pos' = pos + 2 * width;
+    }.acc;
+    width' = width * 2;
+  }.cur;
+  dz = DeadEdge(peer: 0, sig: 0, count: 0);
+  loop i {
+    initial .out: [DeadEdge] = [];
+    while i < sorted.len;
+    e = sorted[i] else #outOfBounds -> dz;
+    last = out[out.len - 1] else #outOfBounds -> DeadEdge(peer: -1, sig: -1, count: 0);
+    if last.peer == e.peer && last.sig == e.sig {
+      empty_edges: [DeadEdge] = [];
+      out' = out.set(out.len - 1, last with { count = last.count + e.count })
+        else #outOfBounds -> empty_edges;
+    } else {
+      out' = out.push(e);
+    };
+  }.out
+}
+
+/// Reads the first eight digest bytes as an unsigned little-endian 64-bit integer.
+///
+/// ## Params
+/// - [d]: Digest to read.
+///
+/// ## Returns
+/// Value in `[0, 2^64)`.
+local digest_le_u64(d: Digest) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < 8;
+    b = d.bytes[7 - i] else #outOfBounds -> 0;
+    acc' = acc * 256 + b;
+  }.acc
+}
+
+/// Fingerprints every dead-call record and counts records per `(peer, sig)` key.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::finalize_dead_calls`.
+///
+/// ## Params
+/// - [calls]: Dead-call records in discovery order.
+///
+/// ## Returns
+/// `(dead edges sorted by key, true when any record is complex)`.
+finalize_dead_calls(calls: [DeadCallRecord]) -> ([DeadEdge], bool) {
+  dz = digest_zero();
+  def_rec = DeadCallRecord(
+    peer_idx: 0,
+    def_region: 0,
+    enclosing_sig: dz,
+    call_sig: dz,
+    cone_digests: [],
+    extra_consumers: [],
+    complex: false,
+  );
+  res = loop i {
+    initial .edges: [DeadEdge] = [];
+    initial .any_complex = false;
+    while i < calls.len;
+    rec = calls[i] else #outOfBounds -> def_rec;
+    cones = sort_digests(rec.cone_digests);
+    extras = sort_consumer_sigs(rec.extra_consumers);
+    h0 = hasher_new(#zir).write_tag(tag_dead_callsite()).write_digest(rec.enclosing_sig);
+    h1 = h0
+      .write_digest(rec.call_sig)
+      .write_slice(cones.len, (hh, j) -> hh.write_digest(cones[j] else #outOfBounds -> dz));
+    dx = ConsumerSig(esig: dz, cdig: dz, slot: 0);
+    h2 = h1.write_slice(
+      extras.len,
+      (hh, j) -> {
+        x = extras[j] else #outOfBounds -> dx;
+        hh.write_digest(x.esig).write_digest(x.cdig).write_u32(x.slot)
+      },
+    );
+    sig = digest_le_u64(h2.finish);
+    edges' = edges.push(DeadEdge(peer: rec.peer_idx, sig:, count: 1));
+    any_complex' = any_complex || rec.complex;
+  };
+  (aggregate_dead_edges(res.edges), res.any_complex)
+}

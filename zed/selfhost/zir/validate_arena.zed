@@ -1,0 +1,461 @@
+//! Arena bounds, single node ownership, value-origin round trips, child-region listing, and the shared handle
+//! lookups of module validation.
+//!
+//! Mirrors: crates/zed-zir/src/validate.rs (`check_arena_bounds_and_ownership`, `check_region_node_bounds`,
+//! `check_all_value_defs_match`, `for_each_child_region`, `check_value_span`, `get_region`, `get_node`,
+//! `get_value`). The node-kind handle checks live in `zir.validate_arena_kinds`.
+
+import zir.error.{ZirError};
+
+import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_in_bounds};
+
+import zir.validate_arena_kinds.{check_node_kind_handles};
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+
+import intern.interner.{sym_id};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// One direct child region of a structural node together with the region kind the parent requires.
+///
+/// ## Fields
+/// - [region]: Child region handle.
+/// - [expected_kind]: `RegionKind` the parent construct requires for [region].
+struct ChildRegionRef { region: RegionId, expected_kind: RegionKind }
+
+/// Lists every direct child region of [kind] with its required kind, mirroring `for_each_child_region`.
+///
+/// A dangling region-pool or else-arm span yields no children, exactly as the Rust visitor's `unwrap_or(&[])`
+/// and `if let Some(slice)` do.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [kind]: Node kind to inspect.
+///
+/// ## Returns
+/// Child regions in visit order.
+child_region_list(m: ZirModule, kind: NodeKind) -> [ChildRegionRef] = match kind {
+  #lambda(body, _, _) -> [ChildRegionRef(region: body, expected_kind: #lambda)],
+  #theta(body) -> [ChildRegionRef(region: body, expected_kind: #thetaBody)],
+  #gamma(branches) -> pool_children(m, branches, #gammaBranch),
+  #parBool(_, _, branches) -> pool_children(m, branches, #parBoolBranch),
+  #parFork(_, _, _, branches) -> pool_children(m, branches, #parForkBranch),
+  #dagSchedule(_, chunks, _) -> pool_children(m, chunks, #dagChunk),
+  #elseHandle(body, arms, default_arm) -> else_children(m, body, arms, default_arm),
+  #constVal(_) -> [],
+  #prim(_) -> [],
+  #apply(_) -> [],
+  #portCall(_, _) -> [],
+  #loadParam(_) -> [],
+  #returnNode -> [],
+};
+
+/// Lists the body, every arm handler, and the optional default handler of an `#elseHandle` node.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [body]: Guarded body region.
+/// - [arms]: Span into `m.else_arm_pool`.
+/// - [dflt]: Optional default handler region.
+///
+/// ## Returns
+/// Child region references in visit order.
+local else_children(
+  m: ZirModule,
+  body: RegionId,
+  arms: IdSpan,
+  dflt: #none | #some(RegionId),
+) -> [ChildRegionRef] {
+  arm_list: [ElseArm] = match zir_else_arms(m, arms) { #some(a) -> a, #none -> [] };
+  with_arms = loop i {
+    initial .acc: [ChildRegionRef] = [ChildRegionRef(region: body, expected_kind: #elseBody)];
+    while i < arm_list.len;
+    arm = arm_list[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+    acc' = acc.push(ChildRegionRef(region: arm.handler, expected_kind: #elseHandler));
+  }.acc;
+  match dflt {
+    #some(def) -> with_arms.push(ChildRegionRef(region: def, expected_kind: #elseHandler)),
+    #none -> with_arms,
+  }
+}
+
+/// Lists the regions of a region-pool span with one shared required kind, or nothing for a dangling span.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [span]: Span into `m.region_pool`.
+/// - [role]: Required kind of every listed region.
+///
+/// ## Returns
+/// Child region references in pool order.
+local pool_children(m: ZirModule, span: IdSpan, role: RegionKind) -> [ChildRegionRef] {
+  rids: [RegionId] = match zir_region_pool_slice(m, span) { #some(s) -> s, #none -> [] };
+  loop i {
+    initial .acc: [ChildRegionRef] = [];
+    while i < rids.len;
+    acc' = acc.push(ChildRegionRef(region: get_int(rids, i, -1), expected_kind: role));
+  }.acc
+}
+
+/// Checks region parameters, node ownership, region results, orphan nodes, and value definitions, mirroring
+/// `check_arena_bounds_and_ownership`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok` when every handle is in bounds and every node has exactly one owning region.
+///
+/// ## Fails
+/// The first ownership, origin, or bounds `ZirError` in region order, then `#regionOutOfBounds` or
+/// `#orphanNode` for the first unowned node, then [check_all_value_defs_match] errors.
+check_arena_bounds_and_ownership(m: ZirModule) -> #ok | #err(ZirError) = match check_regions_owned(m) {
+  #err(e) -> #err(e),
+  #ok(owned) -> {
+    first_orphan = loop nid {
+      initial .orphan = -1;
+      while orphan < 0 && nid < m.nodes.len;
+      if !bitset_contains(owned, nid) {
+        orphan' = nid;
+      };
+    }.orphan;
+    if first_orphan >= 0 {
+      nd = m.nodes[first_orphan] else #outOfBounds -> default_node();
+      if nd.region < 0 || nd.region >= m.regions.len {
+        #err(#regionOutOfBounds(nd.region, m.regions.len))
+      } else { #err(#orphanNode(first_orphan, nd.region)) }
+    } else { check_all_value_defs_match(m) }
+  },
+};
+
+/// Runs the per-region loop of `check_arena_bounds_and_ownership` and returns the node ownership set.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok(owned)` holding every node some region lists.
+///
+/// ## Fails
+/// The first parameter, node, or result error in region order.
+local check_regions_owned(m: ZirModule) -> #ok(BitSet) | #err(ZirError) {
+  (owned, err) = loop rid {
+    initial owned = bitset_with_capacity(m.nodes.len);
+    initial err: #none | #some(ZirError) = #none;
+    while rid < m.regions.len && is_none(err);
+    reg = m.regions[rid] else #outOfBounds -> default_region();
+    // Rust order per region: parameters, then nodes, then results.
+    match check_region_params(m, rid, reg) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok -> {
+        (o2, e2) = check_region_nodes(m, rid, reg, owned);
+        owned' = o2;
+        err' = match e2 {
+          #some(e) -> #some(e),
+          #none -> match check_values_exist(m, reg.results) { #err(e) -> #some(e), #ok -> #none },
+        };
+      },
+    };
+    (owned, err)
+  };
+  match err { #some(e) -> #err(e), #none -> #ok(owned) }
+}
+
+/// Returns `true` when [err] holds no error.
+///
+/// ## Params
+/// - [err]: Optional first error.
+///
+/// ## Returns
+/// `true` for `#none`.
+local is_none(err: #none | #some(ZirError)) -> bool = match err { #none -> true, #some(_) -> false };
+
+/// Checks that every parameter of [reg] is defined in [rid] as its parameter at the same index.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region handle.
+/// - [reg]: The `Region` itself.
+///
+/// ## Returns
+/// `#ok` when all parameter origins match.
+///
+/// ## Fails
+/// `#valueOutOfBounds` or `#valueOriginMismatch(vid, rid)`.
+local check_region_params(m: ZirModule, rid: RegionId, reg: Region) -> #ok | #err(ZirError) {
+  first_err = loop p_idx {
+    initial .err: #none | #some(ZirError) = #none;
+    while p_idx < reg.params.len && is_none(err);
+    vid = get_int(reg.params, p_idx, -1);
+    err' = match get_value(m, vid) {
+      #err(e) -> #some(e),
+      #ok(def) -> {
+        origin_ok = match def.origin {
+          #regionParam(r, ix) -> r == rid && ix == p_idx,
+          #nodeOutput(_, _) -> false,
+        };
+        if def.region != rid || !origin_ok then #some(#valueOriginMismatch(vid, rid)) else #none
+      },
+    };
+  }.err;
+  match first_err { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Checks every node listed by [reg], marking each one owned after its lookup succeeds (the node loop of
+/// `check_arena_bounds_and_ownership`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region handle.
+/// - [reg]: The `Region` itself.
+/// - [owned0]: Ownership set before this region.
+///
+/// ## Returns
+/// `(owned, first_error)` with this region's checked nodes marked.
+local check_region_nodes(m: ZirModule, rid: RegionId, reg: Region, owned0: BitSet) -> (
+  BitSet,
+  #none | #some(ZirError),
+) = loop ni {
+  initial owned = owned0;
+  initial err: #none | #some(ZirError) = #none;
+  while ni < reg.nodes.len && is_none(err);
+  nid = get_int(reg.nodes, ni, -1);
+  match get_node(m, nid) {
+    #err(e) -> {
+      err' = #some(e);
+    },
+    #ok(nd) -> {
+      (o2, fresh) = bitset_insert(owned, nid);
+      owned' = o2;
+      err' = if !fresh { #some(#duplicateNodeOwnership(nid)) } else {
+        match check_region_node_bounds(m, rid, nid, nd) { #err(e) -> #some(e), #ok -> #none }
+      };
+    },
+  };
+  (owned, err)
+};
+
+/// Checks that every handle in [vals] indexes `m.values`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [vals]: Value handles to check.
+///
+/// ## Returns
+/// `#ok` when every handle is in bounds.
+///
+/// ## Fails
+/// `#valueOutOfBounds` for the first dangling handle.
+local check_values_exist(m: ZirModule, vals: [ValueId]) -> #ok | #err(ZirError) {
+  first_bad = loop i {
+    initial .bad: #none | #some(ZirError) = #none;
+    while i < vals.len && is_none(bad);
+    bad' = match get_value(m, get_int(vals, i, -1)) { #err(e) -> #some(e), #ok(_) -> #none };
+  }.bad;
+  match first_bad { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Checks one listed node after its ownership mark: owning region, input and output spans, output origins,
+/// and kind handles, mirroring the remainder of `check_region_node_bounds`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region that lists the node.
+/// - [nid]: Listed node handle.
+/// - [nd]: The `Node` itself.
+///
+/// ## Returns
+/// `#ok` when the node is consistent with [rid].
+///
+/// ## Fails
+/// `#nodeRegionMismatch`, span or value errors, or [check_node_kind_handles] errors.
+local check_region_node_bounds(m: ZirModule, rid: RegionId, nid: NodeId, nd: Node) -> #ok
+  | #err(ZirError) = if nd.region != rid { #err(#nodeRegionMismatch(nid, rid, nd.region)) } else {
+  match check_value_span(m, nd.inputs) {
+    #err(e) -> #err(e),
+    #ok(ins) -> match check_values_exist(m, ins) {
+      #err(e) -> #err(e),
+      #ok -> match check_value_span(m, nd.outputs) {
+        #err(e) -> #err(e),
+        #ok(outs) -> match check_output_origins(m, rid, nid, outs) {
+          #err(e) -> #err(e),
+          #ok -> check_node_kind_handles(m, nd.kind),
+        },
+      },
+    },
+  }
+};
+
+/// Checks that output `o_idx` of [nid] is defined in [rid] as exactly that output of [nid].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Owning region.
+/// - [nid]: Node handle.
+/// - [outs]: The node's output values.
+///
+/// ## Returns
+/// `#ok` when every output origin matches.
+///
+/// ## Fails
+/// `#valueOutOfBounds` or `#valueOriginMismatch(out, rid)`.
+local check_output_origins(m: ZirModule, rid: RegionId, nid: NodeId, outs: [ValueId]) -> #ok
+  | #err(ZirError) {
+  first_err = loop o_idx {
+    initial .err: #none | #some(ZirError) = #none;
+    while o_idx < outs.len && is_none(err);
+    out_vid = get_int(outs, o_idx, -1);
+    err' = match get_value(m, out_vid) {
+      #err(e) -> #some(e),
+      #ok(def) -> {
+        origin_ok = match def.origin {
+          #nodeOutput(n, ix) -> n == nid && ix == o_idx,
+          #regionParam(_, _) -> false,
+        };
+        if def.region != rid || !origin_ok then #some(#valueOriginMismatch(out_vid, rid)) else #none
+      },
+    };
+  }.err;
+  match first_err { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Checks that every value definition points back at its defining parameter or output slot, mirroring
+/// `check_all_value_defs_match`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok` when every origin round-trips.
+///
+/// ## Fails
+/// `#regionOutOfBounds`, `#nodeOutOfBounds`, `#poolRangeOutOfBounds`, or `#valueOriginMismatch`.
+local check_all_value_defs_match(m: ZirModule) -> #ok | #err(ZirError) {
+  first_err = loop vid {
+    initial .err: #none | #some(ZirError) = #none;
+    while vid < m.values.len && is_none(err);
+    def = m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, -1), name: #none);
+    err' = match check_value_def(m, vid, def) { #err(e) -> #some(e), #ok -> #none };
+  }.err;
+  match first_err { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Checks one value definition against its origin (the loop body of `check_all_value_defs_match`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [vid]: Value handle.
+/// - [def]: Its `ValueDef`.
+///
+/// ## Returns
+/// `#ok` when the origin slot holds [vid].
+///
+/// ## Fails
+/// Handle or span errors, or `#valueOriginMismatch(vid, def.region)`.
+local check_value_def(m: ZirModule, vid: ValueId, def: ValueDef) -> #ok | #err(ZirError) = match get_region(
+  m,
+  def.region,
+) {
+  #err(e) -> #err(e),
+  #ok(reg) -> match def.origin {
+    #regionParam(region, index) -> if region != def.region || get_int(reg.params, index, -1) != vid {
+      #err(#valueOriginMismatch(vid, def.region))
+    } else { #ok },
+    #nodeOutput(node, index) -> match get_node(m, node) {
+      #err(e) -> #err(e),
+      #ok(n) -> match check_value_span(m, n.outputs) {
+        #err(e) -> #err(e),
+        #ok(outs) -> if n.region != def.region || get_int(outs, index, -1) != vid {
+          #err(#valueOriginMismatch(vid, def.region))
+        } else { #ok },
+      },
+    },
+  },
+};
+
+/// Bounds-checks a value-pool span and returns its slice, mirroring `check_value_span`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [span]: Span into `m.value_pool`.
+///
+/// ## Returns
+/// `#ok(values)` for an in-bounds span.
+///
+/// ## Fails
+/// `#poolRangeOutOfBounds("value_pool", start, len, pool_len)`.
+check_value_span(m: ZirModule, span: IdSpan) -> #ok([ValueId]) | #err(ZirError) = if id_span_in_bounds(
+  span,
+  m.value_pool.len,
+) { #ok(m.value_pool.slice(span.start, span.start + span.len)) } else {
+  #err(#poolRangeOutOfBounds("value_pool", span.start, span.len, m.value_pool.len))
+};
+
+/// Looks up a region or fails with `#regionOutOfBounds`, mirroring `get_region`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region handle.
+///
+/// ## Returns
+/// `#ok(region)` for an in-bounds handle.
+///
+/// ## Fails
+/// `#regionOutOfBounds(rid, regions.len)`.
+get_region(m: ZirModule, rid: RegionId) -> #ok(Region) | #err(ZirError) = if rid >= 0 && rid < m.regions.len {
+  #ok(m.regions[rid] else #outOfBounds -> default_region())
+} else { #err(#regionOutOfBounds(rid, m.regions.len)) };
+
+/// Looks up a node or fails with `#nodeOutOfBounds`, mirroring `get_node`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [nid]: Node handle.
+///
+/// ## Returns
+/// `#ok(node)` for an in-bounds handle.
+///
+/// ## Fails
+/// `#nodeOutOfBounds(nid, nodes.len)`.
+get_node(m: ZirModule, nid: NodeId) -> #ok(Node) | #err(ZirError) = if nid >= 0 && nid < m.nodes.len {
+  #ok(m.nodes[nid] else #outOfBounds -> default_node())
+} else { #err(#nodeOutOfBounds(nid, m.nodes.len)) };
+
+/// Looks up a value definition or fails with `#valueOutOfBounds`, mirroring `get_value`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [vid]: Value handle.
+///
+/// ## Returns
+/// `#ok(def)` for an in-bounds handle.
+///
+/// ## Fails
+/// `#valueOutOfBounds(vid, values.len)`.
+get_value(m: ZirModule, vid: ValueId) -> #ok(ValueDef) | #err(ZirError) = if vid >= 0 && vid < m.values.len {
+  #ok(m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, -1), name: #none))
+} else { #err(#valueOutOfBounds(vid, m.values.len)) };
+
+/// Returns the empty region used as the default of an already bounds-checked read.
+///
+/// ## Returns
+/// A `#function` region with no parameters, nodes, or results.
+local default_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Returns the return node used as the default of an already bounds-checked read.
+///
+/// ## Returns
+/// A `#returnNode` in region `-1` with empty spans.
+local default_node() -> Node = Node(
+  region: -1,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);

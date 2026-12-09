@@ -1,0 +1,421 @@
+//! Top-level VJP/gradient function, forward-pullback helper, and primal math clone pre-declaration passes
+//! (`zed/selfhost/zir/ad_vjp/ctrl_predecl.zed`).
+//!
+//! Mirrors `predeclare_primal_clones`, `predeclare_fwd_pb_helpers`, and `predeclare_top_funcs` from
+//! `crates/zed-zir/src/ad_vjp/ctrl_predecl.rs` 1-to-1. Every output function signature is allocated before
+//! the worklist drains so that direct calls resolve in a single pass.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_predecl.rs.
+
+import zir.ad_jvp.shared.{
+  JvpMathOp,
+  MathCatalogEntry,
+  OptMathOp,
+  jvp_math_catalog_lookup_func,
+  jvp_math_op_name,
+};
+
+import zir.builder.{ParamSpec, param_spec_new, param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{FuncDef, Region, ValueDef, ZirModule, zir_edge_fact};
+
+import zir.ad_jvp.types.{jvp_math_catalog_iter_funcs};
+
+import zir.ad_vjp.builder.{vb_begin_function};
+
+import zir.ad_vjp.cotan.{cotan_type_for};
+
+import zir.ad_vjp.ctrl_flow.{vjp_primal_zir_type};
+
+import zir.ad_vjp.maps.{iimap_contains, iimap_set};
+
+import zir.ad_vjp.math_wrap.{populate_math_vjp_wrapper};
+
+import zir.ad_vjp.state.{
+  FlatTopJob,
+  FwdWithPullbackJob,
+  MathCloneEntry,
+  VerbatimJob,
+  VjpState,
+  VjpStateRes,
+  vjp_fresh_helper_sym,
+  vjp_orig_ty,
+  vjp_orig_tys,
+  vjp_push_job,
+};
+
+import zir.ad_vjp.types.{vjp_config_not_diff_atom};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{OptInt, set_opt_int, sort_ints};
+
+import intern.interner.{SymId, sym_id};
+
+/// One candidate primal clone: an original `FuncId` and its math operation, if it is a catalog entry.
+///
+/// ## Fields
+/// - [func]: original `FuncId`.
+/// - [op]: `#some(op)` for a math catalog callee, `#none` for a plain helper.
+struct CloneCand { func: int, op: OptMathOp }
+
+/// Function definition and body region of a valid source function.
+///
+/// ## Variants
+/// - [#none]: the `FuncId` or its body `RegionId` is out of bounds.
+/// - [#some]: pair `(FuncDef, Region)`.
+type OptFuncBody = #none | #some((FuncDef, Region));
+
+/// Looks up function [fid] and its body region in [src].
+///
+/// Mirrors the `funcs.get(fid).and_then(|f| regions.get(f.body))` lookups of `ctrl_predecl.rs`.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [fid]: candidate `FuncId`.
+///
+/// ## Returns
+/// `#some((fdef, body))` when both handles are in bounds, else `#none`.
+local func_body(src: ZirModule, fid: int) -> OptFuncBody = if fid < 0 || fid >= src.funcs.len { #none } else {
+  fdef = src.funcs[fid]
+    else #outOfBounds -> FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  if fdef.body < 0 || fdef.body >= src.regions.len { #none } else {
+    // The body index was range-checked on the line above.
+    body = src.regions[fdef.body]
+      else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
+    #some((fdef, body))
+  }
+};
+
+/// Returns the optional debug name `SymId` of value [vid] in [src].
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [vid]: candidate `ValueId`.
+///
+/// ## Returns
+/// `ValueDef.name`, or `#none` when [vid] is out of bounds.
+local value_debug_name(src: ZirModule, vid: int) -> #none | #some(SymId) = if vid >= 0
+  && vid < src.values.len {
+  vd = src.values[vid] else #outOfBounds -> ValueDef(region: 0, origin: #regionParam((0, 0)), name: #none);
+  vd.name
+} else { #none };
+
+/// Builds the candidate list for [predeclare_primal_clones], sorted stably by `FuncId`.
+///
+/// Math entries come first in the unsorted list, so a stable sort keeps a math entry ahead of a helper entry
+/// with the same `FuncId`, as the Rust `sort_by_key` does. Entries whose `FuncId` is out of bounds are
+/// dropped here because the Rust loop skips them anyway.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [called_helpers]: helper `FuncId`s called from target functions.
+/// - [need_helper_clones]: `true` to include [called_helpers].
+///
+/// ## Returns
+/// Sorted [CloneCand] list.
+local clone_candidates(st: VjpState, called_helpers: [int], need_helper_clones: bool) -> [CloneCand] {
+  nf = st.src.funcs.len;
+  // Catalog entries except `min`/`max`, deduplicated by `FuncId` like the Rust `by_func` map.
+  math_ents: [MathCatalogEntry] = jvp_math_catalog_iter_funcs(st.config.math);
+  c0 = loop i {
+    initial .out: [CloneCand] = [];
+    while i < math_ents.len;
+    e = math_ents[i] else #outOfBounds -> MathCatalogEntry(func: -1, op: #min);
+    keep = e.func >= 0 && e.func < nf && match e.op { #min -> false, #max -> false, _ -> true };
+    out' = if keep then out.push(CloneCand(func: e.func, op: #some(e.op))) else out;
+  }.out;
+  c1 = if !need_helper_clones { c0 } else {
+    loop i {
+      initial .out = c0;
+      while i < called_helpers.len;
+      h = called_helpers[i] else #outOfBounds -> -1;
+      out' = if h >= 0 && h < nf then out.push(CloneCand(func: h, op: #none)) else out;
+    }.out
+  };
+  // Stable sort: key `func * n + index` orders by `FuncId`, then by original position.
+  n = c1.len;
+  keys = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    c = c1[i] else #outOfBounds -> CloneCand(func: 0, op: #none);
+    out' = out.push(c.func * n + i);
+  }.out;
+  sorted = sort_ints(keys);
+  loop i {
+    initial .out: [CloneCand] = [];
+    while i < sorted.len;
+    k = sorted[i] else #outOfBounds -> 0;
+    // `n > 0` holds whenever `sorted` is non-empty.
+    idx = k mod n else #divByZero -> 0;
+    c = c1[idx] else #outOfBounds -> CloneCand(func: 0, op: #none);
+    out' = out.push(c);
+  }.out
+}
+
+/// Records [fid] as the primal clone for [op], replacing any earlier clone of the same operation.
+///
+/// Mirrors `FastHashMap::insert` on `VjpState::math_primal_clones` (one entry per operation).
+///
+/// ## Params
+/// - [xs]: current clone bindings.
+/// - [op]: elementary [JvpMathOp].
+/// - [fid]: cloned primal `FuncId`.
+///
+/// ## Returns
+/// Updated binding list.
+local set_math_clone(xs: [MathCloneEntry], op: JvpMathOp, fid: int) -> [MathCloneEntry] {
+  name = jvp_math_op_name(op);
+  // Find an existing binding for `op`, if any.
+  pos = loop i {
+    initial .at = -1;
+    while i < xs.len && at < 0;
+    e = xs[i] else #outOfBounds -> MathCloneEntry(op: #min, fid: -1);
+    at' = if jvp_math_op_name(e.op) == name then i else -1;
+  }.at;
+  if pos < 0 { xs.push(MathCloneEntry(op:, fid:)) } else {
+    xs.set(pos, MathCloneEntry(op:, fid:)) else #outOfBounds -> []
+  }
+}
+
+/// Pre-declares one verbatim primal clone for candidate [cand] and queues its body.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [cand]: candidate [CloneCand].
+///
+/// ## Returns
+/// Updated [VjpState].
+local predeclare_one_clone(st: VjpState, cand: CloneCand) -> VjpState = if iimap_contains(
+  st.primal_func_map,
+  cand.func,
+) { st } else {
+  match func_body(st.src, cand.func) {
+    #none -> st,
+    #some(fb) -> {
+      fdef = fb[0];
+      body = fb[1];
+      // Parameters keep their full source edge facts and drop debug names.
+      specs = loop j {
+        initial .out: [ParamSpec] = [];
+        while j < body.params.len;
+        pv = body.params[j] else #outOfBounds -> 0;
+        ef = match zir_edge_fact(st.src, pv) { #none -> edge_fact_unknown(), #some(f) -> f };
+        out' = out.push(param_spec_new(ef));
+      }.out;
+      sym_out = vjp_fresh_helper_sym(st);
+      st1 = sym_out[0];
+      fo = vb_begin_function(st1.builder, sym_out[1], specs, false, fdef.span);
+      clones = match cand.op {
+        #none -> st1.math_primal_clones,
+        #some(op) -> set_math_clone(st1.math_primal_clones, op, fo.fid),
+      };
+      st2 = st1 with {
+        builder = fo.b,
+        primal_func_map = iimap_set(st1.primal_func_map, cand.func, fo.fid),
+        math_primal_clones = clones,
+      };
+      vjp_push_job(st2, #verbatim(VerbatimJob(orig_rid: fdef.body, dst_rid: fo.body, dst_params: fo.params)))
+    },
+  }
+};
+
+/// Pre-declares verbatim primal clones for math catalog callees and for helpers invoked from verbatim
+/// discrete or checkpointed `Theta` primal regions.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/ctrl_predecl.rs::predeclare_primal_clones` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [called_helpers]: helper `FuncId`s called directly from target functions.
+/// - [need_helper_clones]: `true` when checkpointing or a discrete `Theta` needs helper clones.
+///
+/// ## Returns
+/// Updated [VjpState].
+predeclare_primal_clones(st: VjpState, called_helpers: [int], need_helper_clones: bool) -> VjpState {
+  cands = clone_candidates(st, called_helpers, need_helper_clones);
+  loop i {
+    initial .cur = st;
+    while i < cands.len;
+    c = cands[i] else #outOfBounds -> CloneCand(func: -1, op: #none);
+    cur' = predeclare_one_clone(cur, c);
+  }.cur
+}
+
+/// Pre-declares one `(x...) -> Tuple(y_packed, pb)` forward+pullback helper for [orig_fid].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_fid]: helper `FuncId` called from target functions.
+/// - [nd]: optional `#notDifferentiable` atom `SymId`.
+///
+/// ## Returns
+/// Updated [VjpState].
+local predeclare_one_fwd_pb(
+  st: VjpState,
+  orig_fid: int,
+  nd: #none | #some(SymId),
+) -> VjpState = match func_body(st.src, orig_fid) {
+  #none -> st,
+  #some(fb) -> {
+    fdef = fb[0];
+    body = fb[1];
+    in_orig_tys = vjp_orig_tys(st, body.params);
+    out_orig_tys = vjp_orig_tys(st, body.results);
+    // Parameters carry the VJP primal lowering of their original types.
+    specs = loop j {
+      initial .out: [ParamSpec] = [];
+      while j < in_orig_tys.len;
+      t = in_orig_tys[j] else #outOfBounds -> #unknown;
+      out' = out.push(param_spec_typed(#none, vjp_primal_zir_type(t, st.slice_has_kinks, nd)));
+    }.out;
+    sym_out = vjp_fresh_helper_sym(st);
+    st1 = sym_out[0];
+    fo = vb_begin_function(st1.builder, sym_out[1], specs, false, fdef.span);
+    st2 = st1 with {
+      builder = fo.b,
+      fwd_pb_func_map = set_opt_int(st1.fwd_pb_func_map, orig_fid, #some(fo.fid)),
+    };
+    job = FwdWithPullbackJob(
+      orig_rid: fdef.body,
+      dst_rid: fo.body,
+      dst_params: fo.params,
+      param_offset: 0,
+      pack_result_tuple: true,
+      pb_in_tys: in_orig_tys,
+      pb_out_tys: out_orig_tys,
+    );
+    vjp_push_job(st2, #fwdWithPullback(job))
+  },
+};
+
+/// Pre-declares `(x...) -> Tuple(y_packed, pb)` forward+pullback helpers for directly called user functions.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/ctrl_predecl.rs::predeclare_fwd_pb_helpers` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [called_helpers]: helper `FuncId`s called directly from target functions.
+///
+/// ## Returns
+/// Updated [VjpState].
+predeclare_fwd_pb_helpers(st: VjpState, called_helpers: [int]) -> VjpState {
+  nd = vjp_config_not_diff_atom(st.config);
+  loop i {
+    initial .cur = st;
+    while i < called_helpers.len;
+    fid = called_helpers[i] else #outOfBounds -> -1;
+    cur' = predeclare_one_fwd_pb(cur, fid, nd);
+  }.cur
+}
+
+/// Builds the parameter specs of a top-level VJP or gradient function for source body [body].
+///
+/// Primal parameters keep their source fact and debug name with the type lowered by [vjp_primal_zir_type].
+/// Unless [emit_grad] holds, one cotangent parameter per result follows.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [body]: source function body [Region].
+/// - [emit_grad]: `true` when emitting a unit-cotangent gradient (no cotangent parameters).
+/// - [nd]: optional `#notDifferentiable` atom `SymId`.
+///
+/// ## Returns
+/// Parameter specs for `vb_begin_function`.
+local top_func_specs(st: VjpState, body: Region, emit_grad: bool, nd: #none | #some(SymId)) -> [ParamSpec] {
+  primals = loop j {
+    initial .out: [ParamSpec] = [];
+    while j < body.params.len;
+    pv = body.params[j] else #outOfBounds -> 0;
+    fact0 = match zir_edge_fact(st.src, pv) { #none -> edge_fact_unknown(), #some(f) -> f };
+    fact = fact0 with { ty = vjp_primal_zir_type(fact0.ty, st.slice_has_kinks, nd) };
+    out' = out.push(ParamSpec(name: value_debug_name(st.src, pv), fact:));
+  }.out;
+  if emit_grad { primals } else {
+    // Append one output-cotangent parameter per source result.
+    loop j {
+      initial .out = primals;
+      while j < body.results.len;
+      rv = body.results[j] else #outOfBounds -> -1;
+      cty = cotan_type_for(vjp_orig_ty(st, rv), st.slice_has_kinks, nd);
+      out' = out.push(param_spec_typed(#none, cty));
+    }.out
+  }
+}
+
+/// Pre-declares the top-level VJP or gradient function for one target [orig_fid].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_fid]: target `FuncId`.
+/// - [grad_target]: chosen gradient root, or `#none`.
+/// - [is_gradient]: `true` for a gradient run.
+///
+/// ## Returns
+/// [VjpStateRes].
+local predeclare_one_top(
+  st: VjpState,
+  orig_fid: int,
+  grad_target: OptInt,
+  is_gradient: bool,
+) -> VjpStateRes = match func_body(st.src, orig_fid) {
+  #none -> #ok(st),
+  #some(fb) -> {
+    fdef = fb[0];
+    body = fb[1];
+    math_op = jvp_math_catalog_lookup_func(st.config.math, orig_fid);
+    // Only the chosen root (or every non-catalog function without a root) gets a gradient body.
+    emit_grad = is_gradient
+      && match grad_target {
+        #some(g) -> g == orig_fid,
+        #none -> match math_op { #none -> true, #some(_) -> false },
+      };
+    specs = top_func_specs(st, body, emit_grad, vjp_config_not_diff_atom(st.config));
+    fo = vb_begin_function(st.builder, fdef.name, specs, fdef.exported, fdef.span);
+    st1 = st with {
+      builder = fo.b,
+      func_map = set_opt_int(st.func_map, orig_fid, #some(fo.fid)),
+      stats = st.stats with { funcs_transformed = st.stats.funcs_transformed + 1 },
+    };
+    match math_op {
+      #some(op) -> populate_math_vjp_wrapper(st1, orig_fid, op, fo.body, fo.params, emit_grad, fdef.span),
+      #none -> #ok(
+        vjp_push_job(
+          st1,
+          #flatTop(
+            FlatTopJob(orig_rid: fdef.body, dst_rid: fo.body, dst_params: fo.params, is_gradient: emit_grad),
+          ),
+        ),
+      ),
+    }
+  },
+};
+
+/// Pre-declares top-level VJP or gradient functions for every function in [target_funcs].
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/ctrl_predecl.rs::predeclare_top_funcs` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [root]: optional root `FuncId`.
+/// - [target_funcs]: target `FuncId`s.
+/// - [is_gradient]: `true` for a gradient run.
+///
+/// ## Returns
+/// [VjpStateRes] (first error stops the pass).
+predeclare_top_funcs(st: VjpState, root: OptInt, target_funcs: [int], is_gradient: bool) -> VjpStateRes {
+  grad_target: OptInt = if !is_gradient { #none } else {
+    match root { #some(r) -> #some(r), #none -> st.src.entry }
+  };
+  loop i {
+    initial .res: VjpStateRes = #ok(st);
+    while i < target_funcs.len && match res { #ok(_) -> true, #err(_) -> false };
+    fid = target_funcs[i] else #outOfBounds -> -1;
+    res' = match res {
+      #ok(cur) -> predeclare_one_top(cur, fid, grad_target, is_gradient),
+      #err(e) -> #err(e),
+    };
+  }.res
+}

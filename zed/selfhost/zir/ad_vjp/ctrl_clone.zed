@@ -1,0 +1,378 @@
+//! Verbatim primal region cloner for math helpers, discrete `Theta` bodies, and checkpointed `Theta` primal
+//! step helpers (`zed/selfhost/zir/ad_vjp/ctrl_clone.zed`).
+//!
+//! Mirrors the verbatim cloning paths of `crates/zed-zir/src/ad_vjp/ctrl_clone.rs` 1-to-1 and re-exports
+//! region inspection / purity helpers from [zir.ad_vjp.ctrl_clone_scan].
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_clone.rs.
+
+import zir.ad_jvp.shared.{jvp_math_catalog_lookup_func, scalar_carrier_of};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{
+  Node,
+  Region,
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, NodeKind};
+
+import zir.ad_vjp.builder.{
+  vb_create_region,
+  vb_emit_apply,
+  vb_emit_const,
+  vb_emit_gamma,
+  vb_emit_lambda,
+  vb_emit_load_param,
+  vb_emit_prim,
+  vb_emit_return,
+  vb_emit_theta,
+  vb_set_region_results,
+};
+
+import zir.ad_vjp.builder_else.{vb_emit_else_handle};
+
+import zir.ad_vjp.ctrl_clone_scan.{region_parts};
+
+import zir.ad_vjp.maps.{IntIntMap, iimap_get, iimap_new, iimap_set};
+
+import zir.ad_vjp.math.{emit_math_primal_call};
+
+import zir.ad_vjp.state.{VerbatimJob, VjpState, VjpStateRes, vjp_push_job};
+
+import zir.ad_vjp.types.{MalformedOpErr, VjpCheckRes, VjpError};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{opt_int_or, slice_ints};
+
+import intern.interner.{sym_id};
+
+/// Result pairing updated [VjpState] with updated local value map [IntIntMap].
+///
+/// ## Variants
+/// - [#ok]: pair `(state, val_map)`.
+/// - [#err]: typed [VjpError].
+type CloneNodeRes = #ok((VjpState, IntIntMap)) | #err(VjpError);
+
+/// Result pairing updated [VjpState] with emitted output `ValueId` list.
+///
+/// ## Variants
+/// - [#ok]: pair `(state, out_vals)`.
+/// - [#err]: typed [VjpError].
+type CloneApplyRes = #ok((VjpState, [int])) | #err(VjpError);
+
+/// Sentinel [Region] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty `#function` [Region].
+local empty_reg() -> Region {
+  emp: [int] = [];
+  Region(kind: #function, params: emp, nodes: emp, results: emp)
+}
+
+/// Sentinel [Node] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Default `#returnNode` [Node] used as a bounds-check fallback value.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Clones [orig_rid] verbatim into [dst_rid] using a fresh local `val_map`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_rid]: original `RegionId`.
+/// - [dst_rid]: destination `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(VjpError)`.
+clone_region_verbatim(st: VjpState, orig_rid: int, dst_rid: int, dst_params: [int]) -> VjpStateRes {
+  parts = region_parts(st.src, orig_rid);
+  orig_params = parts[0];
+  orig_nodes = parts[1];
+  orig_results = parts[2];
+  vm0 = loop i {
+    initial .vm = iimap_new();
+    while i < orig_params.len && i < dst_params.len;
+    vm' = iimap_set(vm, orig_params[i] else #outOfBounds -> 0, dst_params[i] else #outOfBounds -> 0);
+  }.vm;
+  swept = loop i {
+    initial .cur_st = st;
+    initial .vm = vm0;
+    initial .had_ret = false;
+    initial .ret_span = span_synthetic();
+    initial .err_hit = false;
+    initial .err_val: VjpError = #invalidCheckpointBudget(0);
+    while i < orig_nodes.len && !err_hit;
+    nid = orig_nodes[i] else #outOfBounds -> 0;
+    nd = cur_st.src.nodes[nid] else #outOfBounds -> empty_node();
+    sp = cur_st.src.node_spans[nid] else #outOfBounds -> span_synthetic();
+    match nd.kind {
+      #returnNode -> {
+        had_ret' = true;
+        ret_span' = sp;
+      },
+      kind -> match clone_node_verbatim(cur_st, dst_rid, nid, kind, vm, sp) {
+        #err(e) -> {
+          err_hit' = true;
+          err_val' = e;
+        },
+        #ok(pair) -> {
+          cur_st' = pair[0];
+          vm' = pair[1];
+        },
+      },
+    };
+  };
+  if swept.err_hit { #err(swept.err_val) } else {
+    dst_res = loop i {
+      initial .out: [int] = [];
+      while i < orig_results.len;
+      v = orig_results[i] else #outOfBounds -> 0;
+      out' = out.push(opt_int_or(iimap_get(swept.vm, v), 0));
+    }.out;
+    b1 = vb_set_region_results(swept.cur_st.builder, dst_rid, dst_res);
+    b2 = if swept.had_ret then vb_emit_return(b1, dst_rid, dst_res, swept.ret_span) else b1;
+    #ok(swept.cur_st with { builder = b2 })
+  }
+}
+
+/// Clones one pure ZIR node [nid] verbatim into [dst_rid] using [vm].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [dst_rid]: destination `RegionId`.
+/// - [nid]: original `NodeId`.
+/// - [kind]: node opcode.
+/// - [vm]: local value map.
+/// - [span]: node source [Span].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_val_map))` or `#err(VjpError)`.
+clone_node_verbatim(
+  st: VjpState,
+  dst_rid: int,
+  nid: int,
+  kind: NodeKind,
+  vm: IntIntMap,
+  span: Span,
+) -> CloneNodeRes {
+  orig_in: [int] = match zir_node_inputs(st.src, nid) { #some(xs) -> xs, #none -> [] };
+  orig_out: [int] = match zir_node_outputs(st.src, nid) { #some(xs) -> xs, #none -> [] };
+  mapped_in = loop i {
+    initial .out: [int] = [];
+    while i < orig_in.len;
+    out' = out.push(opt_int_or(iimap_get(vm, orig_in[i] else #outOfBounds -> 0), 0));
+  }.out;
+  out_facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < orig_out.len;
+    ov = orig_out[i] else #outOfBounds -> 0;
+    ef = match zir_edge_fact(st.src, ov) { #some(f) -> f, #none -> edge_fact_unknown() };
+    fs' = fs.push(ef);
+  }.fs;
+  first = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+  emitted: CloneApplyRes = match kind {
+    #constVal(cid) -> {
+      cv = match zir_const_val(st.src, cid) { #some(c) -> c, #none -> #unit };
+      r = vb_emit_const(st.builder, dst_rid, cv, first, span);
+      #ok((st with { builder = r.b }, [r.val]))
+    },
+    #prim(op) -> {
+      r = vb_emit_prim(st.builder, dst_rid, op, mapped_in, first, span);
+      #ok((st with { builder = r.b }, [r.val]))
+    },
+    #loadParam(index) -> {
+      r = vb_emit_load_param(st.builder, dst_rid, index, first, span);
+      #ok((st with { builder = r.b }, [r.val]))
+    },
+    #apply(target) -> clone_apply_verbatim(st, dst_rid, nid, target, mapped_in, out_facts, span),
+    other -> #ok(clone_ctrl_verbatim(st, dst_rid, other, mapped_in, out_facts, first, span)),
+  };
+  match emitted {
+    #err(e) -> #err(e),
+    #ok(pair) -> {
+      dst_outs = pair[1];
+      vm2 = loop i {
+        initial .cur = vm;
+        while i < orig_out.len && i < dst_outs.len;
+        cur' = iimap_set(cur, orig_out[i] else #outOfBounds -> 0, dst_outs[i] else #outOfBounds -> 0);
+      }.cur;
+      #ok((pair[0], vm2))
+    },
+  }
+}
+
+/// Clones structured control-flow nodes verbatim, scheduling child regions onto `st.worklist`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [dst_rid]: destination `RegionId`.
+/// - [kind]: control-flow [NodeKind].
+/// - [mapped_in]: mapped operand `ValueId`s.
+/// - [out_facts]: output edge facts.
+/// - [first]: first output edge fact.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, emitted_outputs)`.
+local clone_ctrl_verbatim(
+  st: VjpState,
+  dst_rid: int,
+  kind: NodeKind,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  first: EdgeFact,
+  span: Span,
+) -> (VjpState, [int]) = match kind {
+  #gamma(branches) -> {
+    orig_brs: [int] = match zir_region_pool_slice(st.src, branches) { #some(xs) -> xs, #none -> [] };
+    sel = mapped_in[0] else #outOfBounds -> 0;
+    fwd = slice_ints(mapped_in, 1, mapped_in.len);
+    built = loop i {
+      initial .cur_st = st;
+      initial .brs: [int] = [];
+      while i < orig_brs.len;
+      al = alloc_verbatim_child(cur_st, orig_brs[i] else #outOfBounds -> 0);
+      cur_st' = al[0];
+      brs' = brs.push(al[1]);
+    };
+    go = vb_emit_gamma(built.cur_st.builder, dst_rid, sel, fwd, built.brs, out_facts, span);
+    (built.cur_st with { builder = go.b }, go.vals)
+  },
+  #theta(body) -> {
+    al = alloc_verbatim_child(st, body);
+    to = vb_emit_theta(al[0].builder, dst_rid, al[1], mapped_in, out_facts, span);
+    (al[0] with { builder = to.b }, to.vals)
+  },
+  #lambda(ld_body, ld_pc, ld_rc) -> {
+    al = alloc_verbatim_child(st, ld_body);
+    lo = vb_emit_lambda(al[0].builder, dst_rid, al[1], ld_pc, ld_rc, mapped_in, first, span);
+    (al[0] with { builder = lo.b }, [lo.val])
+  },
+  #elseHandle(eh_body, eh_arms, eh_default) -> {
+    orig_arms: [ElseArm] = match zir_else_arms(st.src, eh_arms) { #some(xs) -> xs, #none -> [] };
+    al_b = alloc_verbatim_child(st, eh_body);
+    built = loop i {
+      initial .cur_st = al_b[0];
+      initial .dst_arms: [ElseArm] = [];
+      while i < orig_arms.len;
+      a = orig_arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+      al = alloc_verbatim_child(cur_st, a.handler);
+      cur_st' = al[0];
+      dst_arms' = dst_arms.push(ElseArm(atom: a.atom, handler: al[1]));
+    };
+    def_res = match eh_default {
+      #none -> (built.cur_st, #none),
+      #some(d) -> {
+        al = alloc_verbatim_child(built.cur_st, d);
+        (al[0], #some(al[1]))
+      },
+    };
+    eo = vb_emit_else_handle(
+      def_res[0].builder,
+      dst_rid,
+      al_b[1],
+      built.dst_arms,
+      def_res[1],
+      mapped_in,
+      out_facts,
+      span,
+    );
+    (def_res[0] with { builder = eo.b }, eo.vals)
+  },
+  _ -> {
+    emp: [int] = [];
+    (st, emp)
+  },
+};
+
+/// Clones a direct or indirect `Apply` node verbatim, remapping direct callees via `primal_func_map`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [dst_rid]: destination `RegionId`.
+/// - [nid]: original `NodeId`.
+/// - [target]: call [ApplyTarget].
+/// - [mapped_in]: mapped operands.
+/// - [out_facts]: output edge facts.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// `#ok((updated_state, out_vals))` or `#err(VjpError)`.
+local clone_apply_verbatim(
+  st: VjpState,
+  dst_rid: int,
+  nid: int,
+  target: ApplyTarget,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> CloneApplyRes = match target {
+  #direct(fid) -> {
+    is_mm = match jvp_math_catalog_lookup_func(st.config.math, fid) {
+      #some(op) -> match op { #min -> #some(#min), #max -> #some(#max), _ -> #none },
+      #none -> #none,
+    };
+    match is_mm {
+      #some(op) -> {
+        first = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+        carrier = match scalar_carrier_of(first.ty) { #some(c) -> c, #none -> #f64 };
+        match emit_math_primal_call(st, dst_rid, nid, op, carrier, mapped_in, span) {
+          #err(e) -> #err(e),
+          #ok(r) -> #ok((r[0], [r[1]])),
+        }
+      },
+      #none -> match iimap_get(st.primal_func_map, fid) {
+        #none -> #err(
+          #malformedOperand(MalformedOpErr(node: nid, reason: "primal helper calls non-cloned function")),
+        ),
+        #some(target_fid) -> {
+          call = vb_emit_apply(st.builder, dst_rid, #direct(target_fid), mapped_in, out_facts, span);
+          #ok((st with { builder = call.b }, call.vals))
+        },
+      },
+    }
+  },
+  #indirect -> {
+    call = vb_emit_apply(st.builder, dst_rid, #indirect, mapped_in, out_facts, span);
+    #ok((st with { builder = call.b }, call.vals))
+  },
+};
+
+/// Allocates a destination child region matching [orig_rid] and schedules a `#verbatim` job.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_rid]: original child `RegionId`.
+///
+/// ## Returns
+/// Pair `(updated_state, dst_rid)`.
+local alloc_verbatim_child(st: VjpState, orig_rid: int) -> (VjpState, int) {
+  orig_reg = st.src.regions[orig_rid] else #outOfBounds -> empty_reg();
+  specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < orig_reg.params.len;
+    pv = orig_reg.params[i] else #outOfBounds -> 0;
+    ef = match zir_edge_fact(st.src, pv) { #some(f) -> f, #none -> edge_fact_unknown() };
+    out' = out.push(param_spec_new(ef));
+  }.out;
+  ro = vb_create_region(st.builder, orig_reg.kind, specs);
+  job = #verbatim(VerbatimJob(orig_rid:, dst_rid: ro.rid, dst_params: ro.params));
+  (vjp_push_job(st with { builder = ro.b }, job), ro.rid)
+}

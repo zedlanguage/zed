@@ -1,0 +1,191 @@
+//! Binary decoder helpers for the region and function tables.
+//!
+//! Second half of the 1-to-1 port of `crates/zed-zir/src/codec_bin_dec_nodes.rs`, split out to keep each file
+//! under the size limit. Every count is bounded by the remaining input before a table grows.
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin_dec_nodes.rs
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_read_bool,
+  bin_reader_read_count,
+  bin_reader_read_span,
+  bin_reader_read_sym,
+  bin_reader_read_u32,
+  bin_reader_read_u8,
+};
+
+import zir.error.{CodecError};
+
+import zir.ir.{FuncDef, Region, RegionKind, ZirModule};
+
+import zir.codec_bin_dec_nodes.{read_u32_list_n};
+
+import intern.interner.{SymId};
+
+/// Reads a count-prefixed list of little-endian `u32` values.
+///
+/// ## Params
+/// - [r]: Reader positioned at the count.
+///
+/// ## Returns
+/// `(reader, values)`.
+///
+/// ## Fails
+/// Count bound (4 bytes per value) and truncation errors.
+read_u32_list(r: BinReader) -> (BinReader, [int]) | #err(CodecError) {
+  match bin_reader_read_count(r, 4) { #err(e) -> #err(e), (r1, len) -> read_u32_list_n(r1, len) }
+}
+
+/// Maps a region-kind tag (`0..=8`) to its [RegionKind].
+///
+/// ## Params
+/// - [tag]: Wire tag.
+///
+/// ## Returns
+/// The region kind, or `#none` for an unknown tag.
+local region_kind_from_tag(tag: int) -> RegionKind | #none {
+  match tag {
+    0 -> #function,
+    1 -> #lambda,
+    2 -> #gammaBranch,
+    3 -> #thetaBody,
+    4 -> #elseBody,
+    5 -> #elseHandler,
+    6 -> #parBoolBranch,
+    7 -> #parForkBranch,
+    8 -> #dagChunk,
+    _ -> #none,
+  }
+}
+
+/// Reads one region entry: kind byte, then param, node, and result lists.
+///
+/// ## Params
+/// - [r]: Reader positioned at the kind byte.
+///
+/// ## Returns
+/// `(reader, region)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "region_kind", tag)`; count and truncation errors.
+local read_region(r: BinReader) -> (BinReader, Region) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match region_kind_from_tag(tag) {
+      #none -> #err(#unknownTag(r.pos, "region_kind", tag)),
+      kind -> match read_u32_list(r1) {
+        #err(e) -> #err(e),
+        (r2, params) -> match read_u32_list(r2) {
+          #err(e) -> #err(e),
+          (r3, nodes) -> match read_u32_list(r3) {
+            #err(e) -> #err(e),
+            (r4, results) -> (r4, Region(kind:, params:, nodes:, results:)),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Reads the region table and appends its regions to [m].
+///
+/// ## Params
+/// - [r]: Reader positioned at the region count.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, module)`.
+///
+/// ## Fails
+/// Count bound (13 bytes per region) and region entry errors.
+read_regions(r: BinReader, m: ZirModule) -> (BinReader, ZirModule) | #err(CodecError) {
+  match bin_reader_read_count(r, 13) {
+    #err(e) -> #err(e),
+    (r1, count) -> {
+      res = loop i {
+        initial .rd = r1;
+        initial .regions = m.regions;
+        initial .ok = true;
+        initial .err_v: CodecError = #invalidMagic;
+        while i < count && ok;
+        match read_region(rd) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          (r2, reg) -> {
+            rd' = r2;
+            regions' = regions.push(reg);
+          },
+        };
+      };
+      if res.ok { (res.rd, m with { regions = res.regions }) } else { #err(res.err_v) }
+    },
+  }
+}
+
+/// Reads one function entry: name symbol, body region, export flag, and span.
+///
+/// ## Params
+/// - [r]: Reader positioned at the entry.
+/// - [syms]: Local symbol table.
+///
+/// ## Returns
+/// `(reader, func)`.
+///
+/// ## Fails
+/// Symbol, boolean, span, and truncation errors.
+local read_func(r: BinReader, syms: [SymId]) -> (BinReader, FuncDef) | #err(CodecError) {
+  match bin_reader_read_sym(r, syms) {
+    #err(e) -> #err(e),
+    (r1, name) -> match bin_reader_read_u32(r1) {
+      #err(e) -> #err(e),
+      (r2, body) -> match bin_reader_read_bool(r2) {
+        #err(e) -> #err(e),
+        (r3, exported) -> match bin_reader_read_span(r3) {
+          #err(e) -> #err(e),
+          (r4, span) -> (r4, FuncDef(name:, body:, exported:, span:)),
+        },
+      },
+    },
+  }
+}
+
+/// Reads the function table and appends its functions to [m].
+///
+/// ## Params
+/// - [r]: Reader positioned at the function count.
+/// - [syms]: Local symbol table.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, module)`.
+///
+/// ## Fails
+/// Count bound (10 bytes per function) and function entry errors.
+read_funcs(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule) | #err(CodecError) {
+  match bin_reader_read_count(r, 10) {
+    #err(e) -> #err(e),
+    (r1, count) -> {
+      res = loop i {
+        initial .rd = r1;
+        initial .funcs = m.funcs;
+        initial .ok = true;
+        initial .err_v: CodecError = #invalidMagic;
+        while i < count && ok;
+        match read_func(rd, syms) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          (r2, f) -> {
+            rd' = r2;
+            funcs' = funcs.push(f);
+          },
+        };
+      };
+      if res.ok { (res.rd, m with { funcs = res.funcs }) } else { #err(res.err_v) }
+    },
+  }
+}

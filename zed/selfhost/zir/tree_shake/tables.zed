@@ -1,0 +1,244 @@
+//! Dense old-to-new arena handle lookup tables for post-specialization IR tree-shaking.
+//!
+//! Mirrors: crates/zed-zir/src/tree_shake/tables.rs
+//!
+//! Builds dense remap tables for functions, regions, nodes, values, and `dag_schedules` in linear
+//! $O(F + R + N + V)$ time with fail-closed bounds checks.
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.tree_shake.types.{Reachability};
+
+import zir.arr.{OptInt, opt_int_or};
+
+/// Dense old-to-new handle lookup tables built in $O(F + R + N + V)$ (Rust `RemapTables`).
+///
+/// ## Fields
+/// - [funcs]: old `FuncId` -> optional new `FuncId`.
+/// - [regions]: old `RegionId` -> optional new `RegionId`.
+/// - [nodes]: old `NodeId` -> optional new `NodeId`.
+/// - [values]: old `ValueId` -> optional new `ValueId`.
+/// - [dag_schedules]: old `schedule_idx` -> optional new `schedule_idx`.
+struct RemapTables {
+  funcs: [OptInt],
+  regions: [OptInt],
+  nodes: [OptInt],
+  values: [OptInt],
+  dag_schedules: [OptInt],
+}
+
+/// Result of constructing [RemapTables] from a module and reachability vectors.
+///
+/// ## Variants
+/// - [#ok]: initialized [RemapTables].
+/// - [#err]: structural `ZirError`.
+type RemapBuildRes = #ok(RemapTables) | #err(ZirError);
+
+/// Result of remapping a single arena handle via [RemapTables].
+///
+/// ## Variants
+/// - [#ok]: dense remapped handle.
+/// - [#err]: out-of-bounds or unmapped handle `ZirError`.
+type RemapIdRes = #ok(int) | #err(ZirError);
+
+/// Builds the dense prefix-count remap shared by the three `build_*_remap` functions in $O(n)$.
+///
+/// ## Params
+/// - [live]: liveness flags indexed by original handle.
+///
+/// ## Returns
+/// Dense `[OptInt]` assigning sequential ids `0, 1, ...` to `true` entries and `#none` to the rest.
+local build_dense_remap(live: [bool]) -> [OptInt] = loop i {
+  initial .out: [OptInt] = [];
+  initial next = 0;
+  while i < live.len;
+  keep = live[i] else #outOfBounds -> false;
+  if keep {
+    out' = out.push(#some(next));
+    next' = next + 1;
+  } else {
+    out' = out.push(#none);
+  };
+}.out;
+
+/// Builds the dense old-to-new `FuncId` remap from function liveness flags.
+///
+/// ## Params
+/// - [live]: per-function liveness flags.
+///
+/// ## Returns
+/// `#some(new_id)` for live functions in order, `#none` for pruned ones.
+build_func_remap(live: [bool]) -> [OptInt] = build_dense_remap(live);
+
+/// Builds the dense old-to-new `RegionId` remap from region liveness flags.
+///
+/// ## Params
+/// - [live]: per-region liveness flags.
+///
+/// ## Returns
+/// `#some(new_id)` for live regions in order, `#none` for pruned ones.
+build_region_remap(live: [bool]) -> [OptInt] = build_dense_remap(live);
+
+/// Builds the dense old-to-new `NodeId` remap from node liveness flags.
+///
+/// ## Params
+/// - [live]: per-node liveness flags.
+///
+/// ## Returns
+/// `#some(new_id)` for live nodes in order, `#none` for pruned ones.
+build_node_remap(live: [bool]) -> [OptInt] = build_dense_remap(live);
+
+/// Builds the dense old-to-new `ValueId` remap, keeping values whose region and producer node are live.
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [reach]: computed `Reachability` vectors.
+///
+/// ## Returns
+/// `#ok(value_remap)`.
+///
+/// ## Fails
+/// - `#regionOutOfBounds` if a value's region handle is out of bounds.
+/// - `#nodeOutOfBounds` if a node-output value names an out-of-bounds node.
+build_value_remap(m: ZirModule, reach: Reachability) -> #ok([OptInt]) | #err(ZirError) {
+  st = loop vid {
+    initial .out: [OptInt] = [];
+    initial next = 0;
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while vid < m.values.len && !failed;
+    match m.values[vid] {
+      #outOfBounds -> {
+        out' = out.push(#none);
+      },
+      def -> match reach.regions[def.region] {
+        #outOfBounds -> {
+          failed' = true;
+          err' = #regionOutOfBounds(def.region, m.regions.len);
+        },
+        region_live -> {
+          // A dead region skips the value; a node-output value also requires its producer node to be live.
+          node_live = if !region_live { #live(false) } else {
+            match def.origin {
+              #regionParam(_, _) -> #live(true),
+              #nodeOutput(node, _) -> match reach.nodes[node] { #outOfBounds -> #oob(node), nl -> #live(nl) },
+            }
+          };
+          match node_live {
+            #oob(node) -> {
+              failed' = true;
+              err' = #nodeOutOfBounds(node, m.nodes.len);
+            },
+            #live(keep) -> if keep {
+              out' = out.push(#some(next));
+              next' = next + 1;
+            } else {
+              out' = out.push(#none);
+            },
+          };
+        },
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(st.out)
+}
+
+/// Constructs complete [RemapTables] for [m] given [reach] (Rust `RemapTables::build`).
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [reach]: computed `Reachability` vectors.
+///
+/// ## Returns
+/// `#ok(RemapTables)` with an empty `dag_schedules` table, or `#err(ZirError)` from [build_value_remap].
+remap_tables_build(m: ZirModule, reach: Reachability) -> RemapBuildRes {
+  funcs = build_func_remap(reach.funcs);
+  regions = build_region_remap(reach.regions);
+  nodes = build_node_remap(reach.nodes);
+  match build_value_remap(m, reach) {
+    #err(e) -> #err(e),
+    #ok(values) -> #ok(RemapTables(funcs:, regions:, nodes:, values:, dag_schedules: [])),
+  }
+}
+
+/// Remaps [func] via `maps.funcs`.
+///
+/// ## Params
+/// - [maps]: dense remap tables.
+/// - [func]: original `FuncId`.
+///
+/// ## Returns
+/// `#ok(new_func)`, or `#err(#funcOutOfBounds)` when [func] is out of bounds or pruned.
+remap_func(maps: RemapTables, func: FuncId) -> RemapIdRes = match maps.funcs[func] {
+  #some(nf) -> #ok(nf),
+  (#none | #outOfBounds) -> #err(#funcOutOfBounds(func, maps.funcs.len)),
+};
+
+/// Remaps [region] via `maps.regions`.
+///
+/// ## Params
+/// - [maps]: dense remap tables.
+/// - [region]: original `RegionId`.
+///
+/// ## Returns
+/// `#ok(new_region)`, or `#err(#regionOutOfBounds)` when [region] is out of bounds or pruned.
+remap_region(maps: RemapTables, region: RegionId) -> RemapIdRes = match maps.regions[region] {
+  #some(nr) -> #ok(nr),
+  (#none | #outOfBounds) -> #err(#regionOutOfBounds(region, maps.regions.len)),
+};
+
+/// Remaps [value] via `maps.values`.
+///
+/// ## Params
+/// - [maps]: dense remap tables.
+/// - [value]: original `ValueId`.
+///
+/// ## Returns
+/// `#ok(new_value)`, or `#err(#valueOutOfBounds)` when [value] is out of bounds or pruned.
+remap_value(maps: RemapTables, value: ValueId) -> RemapIdRes = match maps.values[value] {
+  #some(nv) -> #ok(nv),
+  (#none | #outOfBounds) -> #err(#valueOutOfBounds(value, maps.values.len)),
+};
+
+/// Total remapper for functions already proved live during reachability traversal.
+///
+/// ## Params
+/// - [maps]: dense remap tables.
+/// - [func]: live original `FuncId`.
+///
+/// ## Returns
+/// Dense remapped `FuncId`, or [func] itself when unmapped (Rust `unwrap_or(func)`).
+remap_tables_live_func(maps: RemapTables, func: FuncId) -> FuncId = opt_int_or(
+  maps.funcs[func] else #outOfBounds -> #none,
+  func,
+);
+
+/// Total remapper for regions already proved live during reachability traversal.
+///
+/// ## Params
+/// - [maps]: dense remap tables.
+/// - [region]: live original `RegionId`.
+///
+/// ## Returns
+/// Dense remapped `RegionId`, or [region] itself when unmapped (Rust `unwrap_or(region)`).
+remap_tables_live_region(maps: RemapTables, region: RegionId) -> RegionId = opt_int_or(
+  maps.regions[region] else #outOfBounds -> #none,
+  region,
+);
+
+/// Total remapper for nodes already proved live during reachability traversal.
+///
+/// ## Params
+/// - [maps]: dense remap tables.
+/// - [node]: live original `NodeId`.
+///
+/// ## Returns
+/// Dense remapped `NodeId`, or [node] itself when unmapped (Rust `unwrap_or(node)`).
+remap_tables_live_node(maps: RemapTables, node: NodeId) -> NodeId = opt_int_or(
+  maps.nodes[node] else #outOfBounds -> #none,
+  node,
+);

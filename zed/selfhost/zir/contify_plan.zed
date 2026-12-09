@@ -1,0 +1,482 @@
+//! Per-region [HostGroup] assembly, unified slot-schema computation, and [ContifyPlan] / [ContifyStats]
+//! construction.
+//!
+//! Mirrors: crates/zed-zir/src/contify_plan.rs (`build_planned_contify`, `build_all_host_groups`,
+//! `build_host_group`, `build_slot_facts`, `merge_edge_facts`, `finalize_fact`, `assemble_plan_entries`).
+
+import zir.contify_plan_ops.{
+  HostEntry,
+  bucket_group_edges,
+  collect_host_entries,
+  compute_real_param_slots,
+  compute_single_call_sites,
+  group_control_shape,
+};
+
+import zir.contify_types.{
+  ContifyDecision,
+  ContifyPlan,
+  ContifyPlanEntry,
+  ContifyStats,
+  FlowAnalysis,
+  HostGroup,
+  LambdaInfo,
+  OptMemberGroup,
+  OptNodeId,
+  OptRegionId,
+  OptSkipReason,
+  PlannedContify,
+  SccSummary,
+  TailCallSite,
+  contify_stats_default,
+};
+
+import zir.contify_types_ops.{idx_u32, join_zir_types, widen_with_sentinel};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{Region, ZirModule, zir_edge_fact};
+
+import zir.contify_types_ty.{zir_type_ref_eq};
+
+import zir.ir_ids.{RegionId};
+
+import ds.dense_map.{DenseMap};
+
+/// Bundled host-group outputs assembled by [build_all_host_groups].
+///
+/// ## Fields
+/// - [member_group]: Per-lambda `#some(group_id, state_index)` membership.
+/// - [region_host_group]: Dense `RegionId -> group_id` map.
+/// - [groups]: Finalized [HostGroup] descriptors indexed by `group_id`.
+local struct HostGroupBundle {
+  member_group: [OptMemberGroup],
+  region_host_group: DenseMap,
+  groups: [HostGroup],
+}
+
+/// Optional [EdgeFact] accumulator used while merging shared slot facts.
+local type OptEdgeFact = #none | #some(EdgeFact);
+
+/// Merges two [EdgeFact]s for a shared argument slot, widening distinct types via [join_zir_types].
+///
+/// Mirrors `contify_plan::merge_edge_facts`.
+///
+/// ## Params
+/// - [prev]: Accumulated fact so far (`#none` for first member).
+/// - [next]: Next member's parameter fact.
+///
+/// ## Returns
+/// Merged [EdgeFact].
+local merge_edge_facts(prev: OptEdgeFact, next: EdgeFact) -> EdgeFact {
+  // Keep full fact when first seen; strip refinement when joining across members.
+  match prev {
+    #none -> next,
+    #some(p) -> if zir_type_ref_eq(p.ty, next.ty) { edge_fact_typed(p.ty) } else {
+      edge_fact_typed(join_zir_types(p.ty, next.ty))
+    },
+  }
+}
+
+/// Finalizes a merged slot [EdgeFact], widening with a `#unit` sentinel when [widen] is `true`.
+///
+/// Mirrors `contify_plan::finalize_fact`.
+///
+/// ## Params
+/// - [base]: Merged slot fact.
+/// - [widen]: `true` when sentinels may occupy this slot.
+///
+/// ## Returns
+/// Finalized carrier [EdgeFact].
+local finalize_fact(base: EdgeFact, widen: bool) -> EdgeFact {
+  if !widen then base else edge_fact_typed(widen_with_sentinel(base.ty))
+}
+
+/// Computes the unified carrier [EdgeFact] for every shared real-argument slot across [members].
+///
+/// Mirrors `contify_plan::build_slot_facts`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [lambdas]: Discovered lambda metadata.
+/// - [real_param_slots]: Per-lambda non-eliminated parameter slot indices.
+/// - [members]: Member lambda indices in this group.
+/// - [widen_sentinel]: `true` when the group requires sentinel widening (`ThetaLoop` or direct exit).
+///
+/// ## Returns
+/// Vector of carrier [EdgeFact]s of length `max_{m in members} real_param_slots[m].len`.
+local build_slot_facts(
+  m: ZirModule,
+  lambdas: [LambdaInfo],
+  real_param_slots: [[int]],
+  members: [int],
+  widen_sentinel: bool,
+) -> [EdgeFact] {
+  empty_ints: [int] = [];
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_lam: LambdaInfo = LambdaInfo(
+    idx: 0,
+    node: 0,
+    owner_region: 0,
+    body: 0,
+    output_val: 0,
+    param_count: 0,
+    result_count: 0,
+  );
+  // Determine maximum number of real arguments across all members.
+  max_slots = loop i {
+    initial .mx = 0;
+    while i < members.len;
+    mid = members[i] else #outOfBounds -> 0;
+    ln = (real_param_slots[mid] else #outOfBounds -> empty_ints).len;
+    if ln > mx {
+      mx' = ln;
+    };
+  }.mx;
+  // For each slot `0..max_slots`, join all member parameter facts and widen if partial/sentinel.
+  loop slot {
+    initial .facts: [EdgeFact] = [];
+    while slot < max_slots;
+    merged = loop i {
+      initial .comb: OptEdgeFact = #none;
+      initial .all_present = true;
+      while i < members.len;
+      mid = members[i] else #outOfBounds -> 0;
+      rs = real_param_slots[mid] else #outOfBounds -> empty_ints;
+      if slot >= rs.len {
+        all_present' = false;
+      } else {
+        orig_p = rs[slot] else #outOfBounds -> -1;
+        lam = lambdas[mid] else #outOfBounds -> def_lam;
+        reg = m.regions[lam.body] else #outOfBounds -> def_reg;
+        f: EdgeFact = if orig_p >= 0 && orig_p < reg.params.len {
+          vid = reg.params[orig_p] else #outOfBounds -> -1;
+          match zir_edge_fact(m, vid) { #none -> edge_fact_unknown(), #some(ef) -> ef }
+        } else { edge_fact_unknown() };
+        comb' = #some(merge_edge_facts(comb, f));
+      };
+    };
+    base_f = match merged.comb { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    facts' = facts.push(finalize_fact(base_f, widen_sentinel || !merged.all_present));
+  }.facts
+}
+
+/// Constructs one finalized [HostGroup] descriptor from its pre-bucketed edges.
+///
+/// Mirrors `contify_plan::build_host_group`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [flow]: Stage 1 flow analysis.
+/// - [scc]: Tarjan SCC summary.
+/// - [real_param_slots]: Per-lambda real parameter slots.
+/// - [single_call_site]: Single-call inlining map.
+/// - [member_group]: Per-lambda group membership table.
+/// - [has_internal_edge]: Whether any internal tail call exists inside this group.
+/// - [ext_calls]: External tail calls targeting this group.
+/// - [id]: Group ID.
+/// - [host_region]: Host region.
+/// - [members]: Sorted member lambda indices.
+///
+/// ## Returns
+/// Complete [HostGroup].
+local build_host_group(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  scc: SccSummary,
+  real_param_slots: [[int]],
+  single_call_site: [OptNodeId],
+  member_group: [OptMemberGroup],
+  has_internal_edge: bool,
+  ext_calls: [TailCallSite],
+  id: int,
+  host_region: RegionId,
+  members: [int],
+) -> HostGroup {
+  shape = group_control_shape(
+    m,
+    flow,
+    scc,
+    single_call_site,
+    member_group,
+    has_internal_edge,
+    ext_calls,
+    id,
+    host_region,
+    members,
+  );
+  need_sentinels = shape.kind == #thetaLoop || shape.has_direct_exit;
+  slot_facts = build_slot_facts(m, flow.lambdas, real_param_slots, members, need_sentinels);
+  HostGroup(
+    host_region:,
+    kind: shape.kind,
+    members:,
+    slot_facts:,
+    single_entry: shape.single_entry,
+    has_direct_exit: shape.has_direct_exit,
+  )
+}
+
+/// Builds every [HostGroup] across all active host placement regions in `O(V + E)`.
+///
+/// Mirrors `contify_plan::build_all_host_groups`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [flow]: Stage 1 flow analysis.
+/// - [scc]: Tarjan SCC summary.
+/// - [real_param_slots]: Per-lambda real parameter slots.
+/// - [single_call_site]: Single-call inlining map.
+/// - [place_regions]: Per-SCC placement host regions.
+///
+/// ## Returns
+/// [HostGroupBundle], or `#err(#capacityOverflow)` if group count exceeds `u32`.
+local build_all_host_groups(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  scc: SccSummary,
+  real_param_slots: [[int]],
+  single_call_site: [OptNodeId],
+  place_regions: [OptRegionId],
+) -> HostGroupBundle | #err(ZirError) {
+  collected = collect_host_entries(m.regions.len, flow.lambdas.len, scc, place_regions);
+  bucketed = bucket_group_edges(flow.tail_calls, collected.member_group, collected.entries.len);
+  def_ent: HostEntry = HostEntry(host_region: 0, members: []);
+  empty_calls: [TailCallSite] = [];
+  res = loop g_idx {
+    initial .groups: [HostGroup] = [];
+    initial .failed = false;
+    initial .err_val: ZirError = #capacityOverflow("host groups");
+    while g_idx < collected.entries.len && !failed;
+    match idx_u32(g_idx, "host groups") {
+      #err(e) -> {
+        failed' = true;
+        err_val' = e;
+      },
+      gid -> {
+        ent = collected.entries[g_idx] else #outOfBounds -> def_ent;
+        h_int = bucketed.has_internal[g_idx] else #outOfBounds -> false;
+        e_cs = bucketed.ext_calls[g_idx] else #outOfBounds -> empty_calls;
+        grp = build_host_group(
+          m,
+          flow,
+          scc,
+          real_param_slots,
+          single_call_site,
+          collected.member_group,
+          h_int,
+          e_cs,
+          gid,
+          ent.host_region,
+          ent.members,
+        );
+        groups' = groups.push(grp);
+      },
+    };
+  };
+  if res.failed { #err(res.err_val) } else {
+    HostGroupBundle(
+      member_group: collected.member_group,
+      region_host_group: collected.region_host,
+      groups: res.groups,
+    )
+  }
+}
+
+/// Classifies one lambda [idx] into its [ContifyDecision] and updates [st].
+///
+/// ## Params
+/// - [idx]: Dense lambda index.
+/// - [skip_reason]: Per-lambda skip reason table.
+/// - [scc]: Tarjan SCC summary.
+/// - [single_call_site]: Single-call inlining map.
+/// - [member_group]: Per-lambda group membership table.
+/// - [groups]: Finalized host groups.
+/// - [st]: Running statistics accumulator.
+///
+/// ## Returns
+/// Tuple `(decision, next_stats)`.
+local decide_one_lambda(
+  idx: int,
+  skip_reason: [OptSkipReason],
+  scc: SccSummary,
+  single_call_site: [OptNodeId],
+  member_group: [OptMemberGroup],
+  groups: [HostGroup],
+  st: ContifyStats,
+) -> (ContifyDecision, ContifyStats) {
+  def_grp: HostGroup = HostGroup(
+    host_region: 0,
+    kind: #gammaJoin,
+    members: [],
+    slot_facts: [],
+    single_entry: #none,
+    has_direct_exit: false,
+  );
+  def_sr: OptSkipReason = #none;
+  def_sc: OptNodeId = #none;
+  def_mg: OptMemberGroup = #none;
+  sr = skip_reason[idx] else #outOfBounds -> def_sr;
+  match sr {
+    #some(reason) -> (#kept(reason), st with { lambdas_kept = st.lambdas_kept + 1 }),
+    #none -> match single_call_site[idx] else #outOfBounds -> def_sc {
+      #some(site) -> (
+        #singleCall(site),
+        st with {
+          lambdas_contified = st.lambdas_contified + 1,
+          single_call_inlined = st.single_call_inlined + 1,
+        },
+      ),
+      #none -> {
+        (gid, state_index) = match member_group[idx] else #outOfBounds -> def_mg {
+          #some(g, s) -> (g, s),
+          #none -> (0, 0),
+        };
+        grp = groups[gid] else #outOfBounds -> def_grp;
+        if scc.in_cycle[idx] else #outOfBounds -> false {
+          scc_id = scc.scc_of[idx] else #outOfBounds -> 0;
+          (
+            #loopScc(grp.host_region, scc_id, state_index),
+            st with {
+              lambdas_contified = st.lambdas_contified + 1,
+              recursive_lambdas_lowered = st.recursive_lambdas_lowered + 1,
+            },
+          )
+        } else {
+          (
+            #joinPoint(grp.host_region),
+            st with {
+              lambdas_contified = st.lambdas_contified + 1,
+              join_points_lowered = st.join_points_lowered + 1,
+            },
+          )
+        }
+      },
+    },
+  }
+}
+
+/// Assembles per-lambda [ContifyPlanEntry] decisions and summary [ContifyStats].
+///
+/// Mirrors `contify_plan::assemble_plan_entries`.
+///
+/// ## Params
+/// - [flow]: Stage 1 flow analysis.
+/// - [skip_reason]: Final per-lambda disqualification reasons.
+/// - [scc]: Tarjan SCC summary.
+/// - [single_call_site]: Single-call inlining map.
+/// - [member_group]: Per-lambda group membership table.
+/// - [groups]: Finalized [HostGroup] descriptors.
+///
+/// ## Returns
+/// Tuple `(entries, stats)`.
+local assemble_plan_entries(
+  flow: FlowAnalysis,
+  skip_reason: [OptSkipReason],
+  scc: SccSummary,
+  single_call_site: [OptNodeId],
+  member_group: [OptMemberGroup],
+  groups: [HostGroup],
+) -> ([ContifyPlanEntry], ContifyStats) {
+  def_grp: HostGroup = HostGroup(
+    host_region: 0,
+    kind: #gammaJoin,
+    members: [],
+    slot_facts: [],
+    single_entry: #none,
+    has_direct_exit: false,
+  );
+  // Count synthesized `ThetaLoop` host groups.
+  theta_cnt = loop i {
+    initial .cnt = 0;
+    while i < groups.len;
+    g = groups[i] else #outOfBounds -> def_grp;
+    if g.kind == #thetaLoop {
+      cnt' = cnt + 1;
+    };
+  }.cnt;
+  def_lam: LambdaInfo = LambdaInfo(
+    idx: 0,
+    node: 0,
+    owner_region: 0,
+    body: 0,
+    output_val: 0,
+    param_count: 0,
+    result_count: 0,
+  );
+  def_sr: OptSkipReason = #none;
+  st0 = contify_stats_default() with {
+    lambdas_inspected = flow.lambdas.len,
+    theta_loops_created = theta_cnt,
+  };
+  // Classify every discovered lambda in deterministic discovery order.
+  built = loop idx {
+    initial .ents: [ContifyPlanEntry] = [];
+    initial .st = st0;
+    while idx < flow.lambdas.len;
+    lam = flow.lambdas[idx] else #outOfBounds -> def_lam;
+    (dec, next_st) = decide_one_lambda(idx, skip_reason, scc, single_call_site, member_group, groups, st);
+    ents' = ents.push(ContifyPlanEntry(node: lam.node, decision: dec));
+    st' = next_st;
+  };
+  // Count eliminated tail calls targeting contified lambdas.
+  def_call: TailCallSite = TailCallSite(apply_node: 0, region: 0, caller: #func(0), target: 0);
+  elim = loop i {
+    initial .cnt = 0;
+    while i < flow.tail_calls.len;
+    c = flow.tail_calls[i] else #outOfBounds -> def_call;
+    is_cont = match skip_reason[c.target] else #outOfBounds -> def_sr { #none -> true, _ -> false };
+    if is_cont {
+      cnt' = cnt + 1;
+    };
+  }.cnt;
+  (built.ents, built.st with { tail_calls_eliminated = elim })
+}
+
+/// Builds the final [PlannedContify] with `O(V + E)` pre-bucketed host groups.
+///
+/// Mirrors `contify_plan::build_planned_contify`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [flow]: Stage 1 flow analysis.
+/// - [skip_reason]: Converged per-lambda disqualification reasons.
+/// - [scc]: Tarjan SCC decomposition summary.
+/// - [place_regions]: Per-SCC placement host regions.
+///
+/// ## Returns
+/// Complete [PlannedContify], or `#err(ZirError)`.
+build_planned_contify(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  skip_reason: [OptSkipReason],
+  scc: SccSummary,
+  place_regions: [OptRegionId],
+) -> PlannedContify | #err(ZirError) {
+  real_param_slots = compute_real_param_slots(m, flow, skip_reason);
+  single_call_site = compute_single_call_sites(flow, scc, skip_reason);
+  match build_all_host_groups(m, flow, scc, real_param_slots, single_call_site, place_regions) {
+    #err(e) -> #err(e),
+    bundle -> {
+      (entries, stats) = assemble_plan_entries(
+        flow,
+        skip_reason,
+        scc,
+        single_call_site,
+        bundle.member_group,
+        bundle.groups,
+      );
+      plan = ContifyPlan(entries:, by_node: flow.lambda_by_node, scc_count: scc.components.len, stats:);
+      PlannedContify(
+        plan:,
+        flow:,
+        real_param_slots:,
+        member_group: bundle.member_group,
+        region_host_group: bundle.region_host_group,
+        groups: bundle.groups,
+      )
+    },
+  }
+}

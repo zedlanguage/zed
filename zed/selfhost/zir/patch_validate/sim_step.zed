@@ -1,0 +1,265 @@
+//! Single-edit transition rules for the `patch` and `splice` key-group abstract state machine
+//! (`zed/selfhost/zir/patch_validate/sim_step.zed`).
+//!
+//! Mirrors `SimState`, `RequiredAtoms`, `SimState::step_patch`, and `SimState::step_splice_entry` from
+//! `crates/zed-zir/src/patch_validate/sim.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/patch_validate/sim.rs
+
+import zir.patch.{PatchEditSpec, PatchKeyPresence};
+
+import zir.patch_validate.error.{PatchPlanError, SlotKindErr};
+
+/// Abstract per-key presence/failure state tracked across a ranked edit chain.
+///
+/// ## Variants
+/// - [#guaranteedPresent]: key is proved present with a non-failing value.
+/// - [#guaranteedAbsent]: key is proved absent.
+/// - [#guaranteedFailed]: key is proved to hold a sticky loose failure atom.
+/// - [#dynamic]: key may be present or absent at runtime.
+/// - [#presentOrFailed]: key is either present with a value or holds a failure atom.
+/// - [#absentOrFailed]: key is either absent or holds a failure atom.
+type SimState = #guaranteedPresent
+  | #guaranteedAbsent
+  | #guaranteedFailed
+  | #dynamic
+  | #presentOrFailed
+  | #absentOrFailed;
+
+/// Summary of loose failure atoms statically required to remain unpruned.
+///
+/// ## Fields
+/// - [exists]: `true` iff `#exists` may remain unrepaired at end of a key group.
+/// - [missing]: `true` iff `#missing` may remain unrepaired at end of a key group.
+/// - [oob]: `true` iff `#outOfBounds` may be emitted on a `RankArray` plan.
+/// - [updater_failure]: `true` iff an unrepaired `#update` emits a custom failure atom.
+struct RequiredAtoms { exists: bool, missing: bool, oob: bool, updater_failure: bool }
+
+/// Step output of advancing one edit in a keyed `patch` group simulation.
+///
+/// ## Fields
+/// - [state]: resulting [SimState].
+/// - [key_exists]: whether `#exists` remains unrepaired for this key.
+/// - [key_missing]: whether `#missing` remains unrepaired for this key.
+/// - [key_updater_fail]: whether a custom updater failure remains unrepaired.
+struct PatchStepOut { state: SimState, key_exists: bool, key_missing: bool, key_updater_fail: bool }
+
+/// Result of advancing one `patch` edit through [step_patch].
+///
+/// ## Variants
+/// - [#ok]: updated [PatchStepOut].
+/// - [#err]: `#staticallyAlwaysFailingEdit` error.
+type PatchStepRes = #ok(PatchStepOut) | #err(PatchPlanError);
+
+/// Step output of advancing one edit in a `splice` group simulation.
+///
+/// ## Fields
+/// - [state]: resulting [SimState].
+/// - [key_updater_fail]: whether a custom updater failure remains unrepaired.
+struct SpliceStepOut { state: SimState, key_updater_fail: bool }
+
+/// Result of advancing one `splice` edit through [step_splice_entry].
+///
+/// ## Variants
+/// - [#ok]: updated [SpliceStepOut].
+/// - [#err]: `#staticallyAlwaysFailingEdit` error.
+type SpliceStepRes = #ok(SpliceStepOut) | #err(PatchPlanError);
+
+/// Constructs a zeroed [RequiredAtoms] record with all flags `false`.
+///
+/// ## Returns
+/// Clean [RequiredAtoms].
+required_atoms_empty() -> RequiredAtoms = RequiredAtoms(
+  exists: false,
+  missing: false,
+  oob: false,
+  updater_failure: false,
+);
+
+/// Returns a sentinel [PatchEditSpec] used only in unreachable bounds fallbacks.
+///
+/// ## Returns
+/// Default [PatchEditSpec] used as a bounds-check fallback value.
+sim_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Constructs a `#staticallyAlwaysFailingEdit` error for [edit].
+///
+/// ## Params
+/// - [edit]: statically guaranteed-failing edit.
+///
+/// ## Returns
+/// Wrapped [PatchPlanError].
+always_failing(edit: PatchEditSpec) -> PatchPlanError = #staticallyAlwaysFailingEdit(
+  SlotKindErr(slot: edit.slot, kind: edit.kind),
+);
+
+/// Returns `true` iff [edit] carries an `#emitFailureAtom(_)` update kernel.
+///
+/// ## Params
+/// - [edit]: edit specification to inspect.
+///
+/// ## Returns
+/// `true` when `edit.update_op` is `#some(#emitFailureAtom(_))`.
+local edit_emits_failure_atom(edit: PatchEditSpec) -> bool = match edit.update_op {
+  #none -> false,
+  #some(op) -> match op { #emitFailureAtom(_) -> true, _ -> false },
+};
+
+/// Maps static `(L, U)` key presence [p] to its initial [SimState].
+///
+/// ## Params
+/// - [p]: initial key presence fact.
+///
+/// ## Returns
+/// Matching initial [SimState].
+sim_state_from_presence(p: PatchKeyPresence) -> SimState = match p {
+  #guaranteedPresent -> #guaranteedPresent,
+  #guaranteedAbsent -> #guaranteedAbsent,
+  #dynamic -> #dynamic,
+};
+
+/// Advances a `patch` key-group abstract state across one [edit].
+///
+/// Enforces sticky failure semantics and `#set` repair while rejecting any edit that cannot succeed in any
+/// reachable runtime state.
+///
+/// ## Params
+/// - [cur]: current [SimState] before [edit].
+/// - [edit]: next edit in ascending `rank` order.
+/// - [key_exists]: whether `#exists` is currently unrepaired on this key.
+/// - [key_missing]: whether `#missing` is currently unrepaired on this key.
+/// - [key_updater_fail]: whether an updater atom is currently unrepaired.
+///
+/// ## Returns
+/// `#ok(PatchStepOut)` on valid transition, or `#err(PatchPlanError)`.
+step_patch(
+  cur: SimState,
+  edit: PatchEditSpec,
+  key_exists: bool,
+  key_missing: bool,
+  key_updater_fail: bool,
+) -> PatchStepRes {
+  fail_atom = edit_emits_failure_atom(edit);
+  match edit.kind {
+    // `#set` unconditionally repairs every prior failure atom on the key.
+    #set -> #ok(
+      PatchStepOut(state: #guaranteedPresent, key_exists: false, key_missing: false, key_updater_fail: false),
+    ),
+    #insert -> match cur {
+      #guaranteedAbsent -> #ok(
+        PatchStepOut(state: #guaranteedPresent, key_exists:, key_missing:, key_updater_fail:),
+      ),
+      #dynamic -> #ok(
+        PatchStepOut(state: #presentOrFailed, key_exists: true, key_missing:, key_updater_fail:),
+      ),
+      #absentOrFailed -> #ok(
+        PatchStepOut(state: #presentOrFailed, key_exists:, key_missing:, key_updater_fail:),
+      ),
+      _ -> #err(always_failing(edit)),
+    },
+    #delete -> match cur {
+      #guaranteedPresent -> #ok(
+        PatchStepOut(state: #guaranteedAbsent, key_exists:, key_missing:, key_updater_fail:),
+      ),
+      #dynamic -> #ok(
+        PatchStepOut(state: #absentOrFailed, key_exists:, key_missing: true, key_updater_fail:),
+      ),
+      #presentOrFailed -> #ok(
+        PatchStepOut(state: #absentOrFailed, key_exists:, key_missing:, key_updater_fail:),
+      ),
+      _ -> #err(always_failing(edit)),
+    },
+    #update -> step_patch_update(cur, edit, fail_atom, key_exists, key_missing, key_updater_fail),
+  }
+}
+
+/// Handles `#update` transitions inside [step_patch].
+///
+/// ## Params
+/// - [cur]: current [SimState].
+/// - [edit]: `#update` edit specification.
+/// - [fail_atom]: whether `edit.update_op` emits a custom failure atom.
+/// - [key_exists]: current `#exists` flag.
+/// - [key_missing]: current `#missing` flag.
+/// - [key_updater_fail]: current updater failure flag.
+///
+/// ## Returns
+/// `#ok(PatchStepOut)` or `#err(PatchPlanError)`.
+local step_patch_update(
+  cur: SimState,
+  edit: PatchEditSpec,
+  fail_atom: bool,
+  key_exists: bool,
+  key_missing: bool,
+  key_updater_fail: bool,
+) -> PatchStepRes = match cur {
+  #guaranteedPresent -> #ok(
+    PatchStepOut(
+      state: if fail_atom then #guaranteedFailed else #guaranteedPresent,
+      key_exists:,
+      key_missing:,
+      key_updater_fail: key_updater_fail || fail_atom,
+    ),
+  ),
+  #dynamic -> #ok(
+    PatchStepOut(
+      state: if fail_atom then #guaranteedFailed else #presentOrFailed,
+      key_exists:,
+      key_missing: true,
+      key_updater_fail: key_updater_fail || fail_atom,
+    ),
+  ),
+  #presentOrFailed -> #ok(
+    PatchStepOut(
+      state: if fail_atom then #guaranteedFailed else #presentOrFailed,
+      key_exists:,
+      key_missing:,
+      key_updater_fail: key_updater_fail || fail_atom,
+    ),
+  ),
+  _ -> #err(always_failing(edit)),
+};
+
+/// Advances a `splice` entry abstract state across one [edit].
+///
+/// Gap `#insert` edits leave the existing entry state unchanged; `#set` repairs failure atoms; `#delete` and
+/// `#update` require `#guaranteedPresent`.
+///
+/// ## Params
+/// - [cur]: current entry [SimState].
+/// - [edit]: next edit in the splice key group.
+/// - [key_updater_fail]: whether an updater atom is currently unrepaired.
+///
+/// ## Returns
+/// `#ok(SpliceStepOut)` or `#err(PatchPlanError)`.
+step_splice_entry(cur: SimState, edit: PatchEditSpec, key_updater_fail: bool) -> SpliceStepRes {
+  fail_atom = edit_emits_failure_atom(edit);
+  match edit.kind {
+    #insert -> #ok(SpliceStepOut(state: cur, key_updater_fail:)),
+    #set -> #ok(SpliceStepOut(state: #guaranteedPresent, key_updater_fail: false)),
+    #delete -> match cur {
+      #guaranteedPresent -> #ok(SpliceStepOut(state: #guaranteedAbsent, key_updater_fail:)),
+      _ -> #err(always_failing(edit)),
+    },
+    #update -> match cur {
+      #guaranteedPresent -> #ok(
+        SpliceStepOut(
+          state: if fail_atom then #guaranteedFailed else #guaranteedPresent,
+          key_updater_fail: key_updater_fail || fail_atom,
+        ),
+      ),
+      _ -> #err(always_failing(edit)),
+    },
+  }
+}

@@ -1,0 +1,431 @@
+//! Canonical static interval-set ZIR test descriptors, compact binary encoding, 5-tier adaptive lowering
+//! strategy classification, and builder emission (`design/05-04 §5c`).
+//!
+//! Mirrors: crates/zed-zir/src/interval_set.rs verbatim in pure `SyntaxMode::DotAssign`.
+
+import zir.builder.{ModuleBuilder};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.error.{ZirError};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.interval_set_ops.{
+  ZirInterval,
+  normalize_zir_intervals,
+  zir_interval_contains,
+  zir_interval_is_universal,
+  zir_interval_touches_or_overlaps,
+  zir_interval_width_u128,
+};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_const_val};
+
+import zir.ir_ops.{IdSpan};
+
+import ds.id.{fill_ints, set_int};
+
+import span.types.{Span};
+
+import zir.arr.{concat_ints};
+
+import zir.bytes.{int_to_le_bytes, le_bytes_to_sint, le_bytes_to_uint};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// 8-byte domain-separated magic prefix `b"ZEDIS\x01\x00\x00"`.
+interval_set_spec_magic() -> [int] {
+  [90, 69, 68, 73, 83, 1, 0, 0]
+}
+
+/// 8-byte marker `b"ZEDIS_MK"` passed as the 0th input of `#setMake`.
+interval_set_make_magic() -> [int] {
+  [90, 69, 68, 73, 83, 95, 77, 75]
+}
+
+/// Maximum total span (`hi - lo + 1`) eligible for a 64-bit bitmask (`64`).
+zir_bitmask64_max_span() -> int {
+  64
+}
+
+/// Maximum disjoint interval count eligible for inline linear unsigned checks (`4`).
+zir_linear_max_intervals() -> int {
+  4
+}
+
+/// Maximum bounded span eligible for a `.rodata` compact bitset (`4096`).
+zir_rodata_bitset_max_span() -> int {
+  4096
+}
+
+/// Minimum prefix interval count required for a dense-prefix split (`3`).
+zir_dense_prefix_min_intervals() -> int {
+  3
+}
+
+/// Minimum gap (`tail_lo - prefix_hi`) required for a dense-prefix split (`64`).
+zir_dense_prefix_min_gap() -> int {
+  64
+}
+
+/// Canonical static interval-set membership test descriptor.
+///
+/// ## Fields
+/// - [intervals]: Strictly sorted, disjoint, non-adjacent closed intervals.
+/// - [negated]: `true` for negated membership tests (`x is not T`).
+/// - [constant_time]: `true` under `@cryptosafe` / `#secret` scrutinees.
+struct TestIntervalSetSpec { intervals: [ZirInterval], negated: bool, constant_time: bool }
+
+/// Adaptive 5-tier static codegen strategy selected for a [TestIntervalSetSpec].
+///
+/// ## Variants
+/// - [#trivial]: Tier 1 compile-time constant boolean.
+/// - [#bitmask64]: Tier 2 single-word 64-bit bitmask `(base, mask, negated)`.
+/// - [#linear]: Tier 3 inline unsigned range checks `(intervals, negated)`.
+/// - [#rodataBitset]: Tier 4a compact `.rodata` bitset `(base, span, bytes, negated)`.
+/// - [#densePrefixSplit]: Tier 4b dense low prefix split `(prefix, split_hi, tail, negated)`.
+/// - [#binarySearch]: Tier 5 balanced `O(log K)` search `(intervals, negated)`.
+type IntervalLoweringPlan = #trivial(bool)
+  | #bitmask64(int, int, bool)
+  | #linear([ZirInterval], bool)
+  | #rodataBitset(int, int, [int], bool)
+  | #densePrefixSplit(IntervalLoweringPlan, int, IntervalLoweringPlan, bool)
+  | #binarySearch([ZirInterval], bool);
+
+/// Constructs a canonical normalized [TestIntervalSetSpec].
+test_interval_set_new(intervals: [ZirInterval], negated: bool) -> TestIntervalSetSpec {
+  TestIntervalSetSpec(intervals: normalize_zir_intervals(intervals), negated:, constant_time: false)
+}
+
+/// Returns a copy of [spec] with `negated` updated.
+test_interval_set_with_negated(spec: TestIntervalSetSpec, negated: bool) -> TestIntervalSetSpec {
+  spec with { negated = negated }
+}
+
+/// Returns a copy of [spec] with `constant_time` updated.
+test_interval_set_with_constant_time(spec: TestIntervalSetSpec, constant_time: bool) -> TestIntervalSetSpec {
+  spec with { constant_time = constant_time }
+}
+
+/// Returns `true` iff [x] belongs to the un-negated interval union of [spec].
+test_interval_set_contains_raw(spec: TestIntervalSetSpec, x: int) -> bool {
+  def = ZirInterval(lo: 0, hi: 0);
+  n = spec.intervals.len;
+  if n == 0 { false } else if n <= zir_linear_max_intervals() {
+    loop i {
+      initial .found = false;
+      while i < n && !found;
+      if zir_interval_contains(spec.intervals[i] else #outOfBounds -> def, x) {
+        found' = true;
+      };
+    }.found
+  } else {
+    // Binary search for first interval with `iv.hi >= x`.
+    idx = loop {
+      initial .lo = 0;
+      initial hi = n;
+      while lo < hi;
+      mid = lo + (hi - lo) div 2;
+      iv = spec.intervals[mid] else #outOfBounds -> def;
+      if iv.hi < x {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+    }.lo;
+    if idx < n { zir_interval_contains(spec.intervals[idx] else #outOfBounds -> def, x) } else { false }
+  }
+}
+
+/// Evaluates [spec] on signed 64-bit integer [x] (applying `spec.negated`).
+test_interval_set_eval_i64(spec: TestIntervalSetSpec, x: int) -> bool {
+  raw = test_interval_set_contains_raw(spec, x);
+  if spec.negated then !raw else raw
+}
+
+/// Evaluates [spec] on a non-`i64` runtime value (`spec.negated`).
+test_interval_set_eval_non_int(spec: TestIntervalSetSpec) -> bool {
+  spec.negated
+}
+
+/// Computes exact total integer cardinality across all disjoint intervals.
+test_interval_set_total_len(spec: TestIntervalSetSpec) -> int {
+  def = ZirInterval(lo: 0, hi: 0);
+  loop i {
+    initial .acc = 0;
+    while i < spec.intervals.len;
+    acc' = acc + zir_interval_width_u128(spec.intervals[i] else #outOfBounds -> def);
+  }.acc
+}
+
+/// Encodes [spec] into its deterministic `ZEDIS\x01\x00\x00` binary byte payload.
+test_interval_set_encode(spec: TestIntervalSetSpec) -> [int] {
+  def = ZirInterval(lo: 0, hi: 0);
+  flags = (if spec.negated then 1 else 0) + (if spec.constant_time then 2 else 0);
+  hdr = concat_ints(interval_set_spec_magic(), [flags, 0, 0, 0]);
+  with_cnt = concat_ints(hdr, int_to_le_bytes(spec.intervals.len, 4));
+  loop i {
+    initial .out = with_cnt;
+    while i < spec.intervals.len;
+    iv = spec.intervals[i] else #outOfBounds -> def;
+    o1 = concat_ints(out, int_to_le_bytes(iv.lo, 8));
+    out' = concat_ints(o1, int_to_le_bytes(iv.hi, 8));
+  }.out
+}
+
+/// Compares `bytes[0..8]` against 8-byte magic array [magic].
+local has_magic8(bytes: [int], magic: [int]) -> bool {
+  if bytes.len < 8 { false } else {
+    loop i {
+      initial .ok = true;
+      while i < 8 && ok;
+      if (bytes[i] else #outOfBounds -> -1) != (magic[i] else #outOfBounds -> -2) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Decodes and validates a canonical [TestIntervalSetSpec] from binary [bytes].
+test_interval_set_decode(bytes: [int]) -> TestIntervalSetSpec | #none {
+  if bytes.len < 16 || !has_magic8(bytes, interval_set_spec_magic()) { #none } else {
+    flags = bytes[8] else #outOfBounds -> 255;
+    r1 = bytes[9] else #outOfBounds -> 1;
+    r2 = bytes[10] else #outOfBounds -> 1;
+    r3 = bytes[11] else #outOfBounds -> 1;
+    count = le_bytes_to_uint(bytes, 12, 4);
+    if flags > 3 || r1 != 0 || r2 != 0 || r3 != 0 || bytes.len != 16 + count * 16 { #none } else {
+      def = ZirInterval(lo: 0, hi: 0);
+      res = loop i {
+        initial .ivs: [ZirInterval] = [];
+        initial .ok = true;
+        while i < count && ok;
+        off = 16 + i * 16;
+        lo = le_bytes_to_sint(bytes, off, 8);
+        hi = le_bytes_to_sint(bytes, off + 8, 8);
+        cur = ZirInterval(lo:, hi:);
+        if lo > hi {
+          ok' = false;
+        } else if ivs.len > 0 {
+          last_iv = ivs[ivs.len - 1] else #outOfBounds -> def;
+          if zir_interval_touches_or_overlaps(last_iv, cur) {
+            ok' = false;
+          } else {
+            ivs' = ivs.push(cur);
+          };
+        } else {
+          ivs' = ivs.push(cur);
+        };
+      };
+      if !res.ok { #none } else {
+        TestIntervalSetSpec(
+          intervals: res.ivs,
+          negated: bitAnd(flags, 1) != 0,
+          constant_time: bitAnd(flags, 2) != 0,
+        )
+      }
+    }
+  }
+}
+
+/// Builds a packed little-endian `.rodata` bitset for intervals over `[base .. base + span)`.
+local build_rodata_bitset(ivs: [ZirInterval], base: int, span: int, negated: bool) -> IntervalLoweringPlan {
+  def = ZirInterval(lo: 0, hi: 0);
+  nbytes = (span + 7) div 8;
+  bs = loop i {
+    initial .arr = fill_ints(nbytes, 0);
+    while i < ivs.len;
+    iv = ivs[i] else #outOfBounds -> def;
+    start = iv.lo - base;
+    end = iv.hi - base;
+    inner = loop {
+      initial bit = start;
+      initial .cur = arr;
+      while bit <= end;
+      bi = bit div 8;
+      old = cur[bi] else #outOfBounds -> 0;
+      cur' = set_int(cur, bi, bitOr(old, shl(1, bit mod 8)));
+      bit' = bit + 1;
+    }.cur;
+    arr' = inner;
+  }.arr;
+  #rodataBitset(base, span, bs, negated)
+}
+
+/// Locates the largest dense-prefix split index `p >= 3` with prefix span `<= 4096` and gap `> 64`.
+local find_dense_prefix_split(ivs: [ZirInterval]) -> int {
+  def = ZirInterval(lo: 0, hi: 0);
+  if ivs.len <= zir_dense_prefix_min_intervals() { -1 } else {
+    base = (ivs[0] else #outOfBounds -> def).lo;
+    loop {
+      initial p = zir_dense_prefix_min_intervals();
+      initial .best = -1;
+      initial stop = false;
+      while p < ivs.len && !stop;
+      pref_hi = (ivs[p - 1] else #outOfBounds -> def).hi;
+      pref_span = pref_hi - base + 1;
+      if pref_span > zir_rodata_bitset_max_span() {
+        stop' = true;
+      } else {
+        gap = (ivs[p] else #outOfBounds -> def).lo - pref_hi;
+        if gap > zir_dense_prefix_min_gap() {
+          best' = p;
+        };
+        p' = p + 1;
+      };
+    }.best
+  }
+}
+
+/// Classifies a non-splitting sub-slice of intervals into Tier 1/2/3/4a/5.
+local classify_leaf_slice(ivs: [ZirInterval], negated: bool) -> IntervalLoweringPlan {
+  def = ZirInterval(lo: 0, hi: 0);
+  if ivs.len == 0 { #trivial(negated) } else if ivs.len == 1
+    && zir_interval_is_universal(ivs[0] else #outOfBounds -> def) { #trivial(!negated) } else {
+    base = (ivs[0] else #outOfBounds -> def).lo;
+    last_hi = (ivs[ivs.len - 1] else #outOfBounds -> def).hi;
+    total_span = last_hi - base + 1;
+    if total_span <= zir_bitmask64_max_span() {
+      mask = loop i {
+        initial .m = 0;
+        while i < ivs.len;
+        iv = ivs[i] else #outOfBounds -> def;
+        s = iv.lo - base;
+        e = iv.hi - base;
+        m' = loop {
+          initial b = if s < 0 then 0 else s;
+          initial .acc = m;
+          while b <= e;
+          sh = if b < 0 then 0 else b;
+          acc' = bitOr(acc, shl(1, sh));
+          b' = b + 1;
+        }.acc;
+      }.m;
+      #bitmask64(base, mask, negated)
+    } else if ivs.len <= zir_linear_max_intervals() { #linear(ivs, negated) } else if total_span
+      <= zir_rodata_bitset_max_span() { build_rodata_bitset(ivs, base, total_span, negated) } else {
+      #binarySearch(ivs, negated)
+    }
+  }
+}
+
+/// Classifies a sorted interval slice into a lowering plan, matching the Rust `classify_slice`.
+///
+/// With [allow_prefix_split] `false` this is exactly [classify_leaf_slice]. With it `true`, slices of more
+/// than `ZIR_LINEAR_MAX_INTERVALS` intervals spanning more than `ZIR_RODATA_BITSET_MAX_SPAN` may be split
+/// into a dense prefix (a 64-bit mask when its span is `<= 64`, otherwise a `.rodata` bitset) and a tail.
+///
+/// ## Params
+/// - [ivs]: Strictly sorted, disjoint, non-adjacent intervals.
+/// - [negated]: Whether membership is inverted.
+/// - [allow_prefix_split]: Whether the dense-prefix split tier may be used.
+///
+/// ## Returns
+/// Selected [IntervalLoweringPlan].
+local classify_slice(ivs: [ZirInterval], negated: bool, allow_prefix_split: bool) -> IntervalLoweringPlan {
+  def = ZirInterval(lo: 0, hi: 0);
+  // Every tier before the split is handled by the leaf classifier.
+  if !allow_prefix_split || ivs.len <= zir_linear_max_intervals() { classify_leaf_slice(ivs, negated) } else {
+    base = (ivs[0] else #outOfBounds -> def).lo;
+    last_hi = (ivs[ivs.len - 1] else #outOfBounds -> def).hi;
+    if last_hi - base + 1 <= zir_rodata_bitset_max_span() { classify_leaf_slice(ivs, negated) } else {
+      sp = find_dense_prefix_split(ivs);
+      if sp < 0 { #binarySearch(ivs, negated) } else {
+        pref_ivs = loop i {
+          initial .acc: [ZirInterval] = [];
+          while i < sp;
+          acc' = acc.push(ivs[i] else #outOfBounds -> def);
+        }.acc;
+        tail_ivs = loop i {
+          initial .acc: [ZirInterval] = [];
+          while i < ivs.len - sp;
+          acc' = acc.push(ivs[sp + i] else #outOfBounds -> def);
+        }.acc;
+        split_hi = (pref_ivs[sp - 1] else #outOfBounds -> def).hi;
+        pref_lo = (pref_ivs[0] else #outOfBounds -> def).lo;
+        prefix_span = split_hi - pref_lo + 1;
+        // Rust picks a 64-bit mask for a narrow prefix and a `.rodata` bitset otherwise.
+        prefix_plan = if prefix_span <= zir_bitmask64_max_span() {
+          classify_leaf_slice(pref_ivs, false)
+        } else { build_rodata_bitset(pref_ivs, pref_lo, prefix_span, false) };
+        #densePrefixSplit(prefix_plan, split_hi, classify_leaf_slice(tail_ivs, false), negated)
+      }
+    }
+  }
+}
+
+/// Selects the optimal 5-tier adaptive static codegen strategy for [spec] (`design/05-04 §5c.2`).
+///
+/// ## Params
+/// - [spec]: Canonical interval-set descriptor.
+///
+/// ## Returns
+/// Selected [IntervalLoweringPlan].
+test_interval_set_classify_strategy(spec: TestIntervalSetSpec) -> IntervalLoweringPlan {
+  classify_slice(spec.intervals, spec.negated, true)
+}
+
+/// Returns `true` when [bytes] is a valid static `TestIntervalSet` payload.
+is_interval_set_spec_bytes(bytes: [int]) -> bool {
+  match test_interval_set_decode(bytes) { #none -> false, _ -> true }
+}
+
+/// Returns `true` when [bytes] equals the `ZEDIS_MK` constructor marker.
+is_interval_set_make_marker(bytes: [int]) -> bool {
+  bytes.len == 8 && has_magic8(bytes, interval_set_make_magic())
+}
+
+/// Extracts `ConstVal::Bytes` bytes from [vid] when defined by a 0-output `Const` node.
+local const_bytes_of_value(m: ZirModule, vid: ValueId) -> [int] | #none {
+  if vid < 0 || vid >= m.values.len { #none } else {
+    vdef = m.values[vid] else #outOfBounds -> ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+    match vdef.origin {
+      #nodeOutput(nid, idx) -> if idx != 0 || nid < 0 || nid >= m.nodes.len { #none } else {
+        nd = m.nodes[nid]
+          else #outOfBounds -> Node(
+            region: 0,
+            kind: #returnNode,
+            inputs: IdSpan(start: 0, len: 0),
+            outputs: IdSpan(start: 0, len: 0),
+          );
+        match nd.kind {
+          #constVal(cid) -> match zir_const_val(m, cid) { #some(#bytes(bs)) -> bs, _ -> #none },
+          _ -> #none,
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns `true` when [vid] is a `ConstVal::Bytes(ZEDIS_MK)` marker.
+is_interval_set_make_value(m: ZirModule, vid: ValueId) -> bool {
+  match const_bytes_of_value(m, vid) { #none -> false, bs -> is_interval_set_make_marker(bs) }
+}
+
+/// Decodes a static [TestIntervalSetSpec] from `ConstVal::Bytes` value [vid].
+decode_test_interval_set_value(m: ZirModule, vid: ValueId) -> TestIntervalSetSpec | #none {
+  match const_bytes_of_value(m, vid) { #none -> #none, bs -> test_interval_set_decode(bs) }
+}
+
+/// Emits a zero-allocation static `TestIntervalSet` test node into [b].
+emit_test_interval_set(
+  b: ModuleBuilder,
+  region: RegionId,
+  scrut: ValueId,
+  spec: TestIntervalSetSpec,
+  span: Span,
+) -> (ModuleBuilder, NodeId, ValueId) | #err(ZirError) {
+  match builder_emit_const(b, region, #bytes(test_interval_set_encode(spec)), edge_fact_typed(#unit), span) {
+    #err(e) -> #err(e),
+    (b1, _cn, spec_val) -> builder_emit_prim(
+      b1,
+      region,
+      #rangeContains,
+      [spec_val, scrut],
+      edge_fact_typed(#bool),
+      span,
+    ),
+  }
+}

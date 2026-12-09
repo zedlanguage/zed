@@ -1,0 +1,374 @@
+//! Diagnostic constants, port-call helpers, slot classifications, and union-find solver state for
+//! port-linearity verification.
+//!
+//! Mirrors the core solver types and error helpers of `crates/zed-zir/src/validate_ports.rs` and
+//! `crates/zed-zir/src/validate_ports/summary.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports.rs, crates/zed-zir/src/validate_ports/summary.rs.
+
+import zir.validate_ports.state_graph.{CallableIndex};
+
+import zir.validate_ports.tokens.{RegionStateSummary};
+
+import ds.id.{set_int};
+
+import intern.interner.{SymId};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.error.{ZirError};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
+
+import zir.validate_ports.state_graph_ext.{node_get, value_get};
+
+import zir.ir_ops.{PortOp};
+
+/// Diagnostic message when a `#portCall` input 0 is neither `State(port)` nor root `Unit`.
+MSG_BAD_IN = "port call input 0 must have type State(_) or root Unit constant";
+
+/// Diagnostic message when a `#gamma` predicate or guarded fork predicate is a state token.
+MSG_GAMMA_PRED = "gamma predicate input 0 must not be a port state token";
+
+/// Diagnostic message when an opaque indirect call lacks explicit matching `Function` state slots.
+MSG_OPAQUE_FN_STATE = "opaque indirect call requires explicit Function type matching State positions";
+
+/// Diagnostic message when an escaping lambda lacks a concrete matching `Function` signature.
+MSG_ESC_LAM_SIG = "escaping lambda carrying or matching State must have concrete matching Function type";
+
+/// Diagnostic message when a `#portCall` state output does not carry `State(port)`.
+MSG_BAD_OUT = "port call state output must have type State(port)";
+
+/// Diagnostic message when a linear state token originates from a non-token producer.
+MSG_STATE_ORIGIN = "linear port state token cannot originate from a Prim, Lambda, Const, "
+  ++ "ElseHandler atom, or port data output";
+
+/// Diagnostic message when a linear state token is consumed more than once on one executable path.
+MSG_FORK = "linear port state token consumed more than once on an executable path";
+
+/// Diagnostic message when a root `Unit` port token is minted more than once on one path.
+MSG_ROOT_DUP = "root Unit port state token minted more than once on an executable path";
+
+/// Diagnostic message when a called function mints root tokens for more than one port.
+MSG_ROOT_MULTI = "called function mints root port state tokens for more than one port "
+  ++ "(mint in the uncalled entry function, or use one function per port)";
+
+/// Diagnostic message when an aliased state token is consumed twice in a child region.
+MSG_ALIAS_CHILD = "aliased linear port state token consumed twice in child region";
+
+/// Diagnostic message when a region returns an already-consumed linear state token.
+MSG_RET_USED = "region returns an already-consumed linear port state token";
+
+/// Diagnostic message when a region returns the same linear state token twice.
+MSG_RET_DUP = "region returns duplicate linear port state token";
+
+/// Diagnostic message when a linear state token is passed to a data primitive.
+MSG_PRIM_PACK = "linear port state token cannot be packed or operated on by data primitives";
+
+/// Diagnostic message when a `#theta` loop body consumes or aliases an outer state token.
+MSG_THETA_OUTER = "loop body cannot consume or alias outer linear port state token";
+
+/// Diagnostic message when a `#theta` node consumes a linear state token more than once.
+MSG_THETA_DUP = "linear port state token consumed more than once by theta";
+
+/// Diagnostic message when a `#lambda` body consumes or returns a captured outer state token.
+MSG_LAM_OUTER = "lambda body cannot consume or return captured outer linear port state token";
+
+/// Diagnostic message when a `#lambda` closure captures a linear state token.
+MSG_LAM_CAP = "lambda closure cannot capture a linear port state token";
+
+/// Diagnostic message when an `#elseHandle` token is consumed by both body and handler arm.
+MSG_ELSE_BOTH = "linear port state token consumed by both else-handle body and handler arm";
+
+/// Optional `ZirType` tag used across slot classifications and state type lookups.
+///
+/// ## Variants
+/// - [#none]: No concrete type recorded.
+/// - [#some]: Concrete `ZirType` payload.
+type OptZirType = #none | #some(ZirType);
+
+/// Builds a `#portStateViolation` `ZirError`, mirroring `port_err`.
+///
+/// ## Params
+/// - [r]: Enclosing `RegionId`.
+/// - [n]: Offending `NodeId`.
+/// - [v]: Offending `ValueId`.
+/// - [reason]: Diagnostic message string.
+///
+/// ## Returns
+/// Constructed `ZirError`.
+port_err(r: RegionId, n: NodeId, v: ValueId, reason: Utf8String) -> ZirError = #portStateViolation(
+  r,
+  n,
+  v,
+  reason,
+);
+
+/// Returns `true` iff [vid] is a `#unit`-typed constant produced by `NodeKind` `#constVal(#unit)`, mirroring
+/// `is_root_unit_const`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [vid]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` iff [vid] is a root `Unit` constant.
+is_root_unit_const(m: ZirModule, vid: ValueId) -> bool {
+  ty_ok = match zir_edge_fact(m, vid) {
+    #some(f) -> match f.ty { #unit -> true, _ -> false },
+    #none -> false,
+  };
+  if !ty_ok { false } else {
+    match value_get(m, vid) {
+      #none -> false,
+      #some(vdef) -> match vdef.origin {
+        #nodeOutput(nid, _) -> match node_get(m, nid) {
+          #none -> false,
+          #some(nd) -> match nd.kind {
+            #constVal(cid) -> match zir_const_val(m, cid) { #some(#unit) -> true, _ -> false },
+            _ -> false,
+          },
+        },
+        _ -> false,
+      },
+    }
+  }
+}
+
+/// Returns `true` iff [vid] is a valid state input for [port] (`State(port)` or root `Unit`), mirroring
+/// `is_valid_port_state_input`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [port]: Target port `SymId`.
+/// - [vid]: Candidate input 0 `ValueId`.
+///
+/// ## Returns
+/// `true` iff [vid] is `State(port)` or a root `Unit` constant.
+is_valid_port_state_input(m: ZirModule, port: SymId, vid: ValueId) -> bool {
+  is_st = match zir_edge_fact(m, vid) {
+    #some(f) -> match f.ty { #state(p) -> p.raw == port.raw, _ -> false },
+    #none -> false,
+  };
+  is_st || is_root_unit_const(m, vid)
+}
+
+/// Validates the port-specific state operand and state result types on one `#portCall` node, mirroring
+/// `check_port_call_types`. Callers have already checked the operand and result counts.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region that owns the node.
+/// - [nid]: The `#portCall` node.
+/// - [port]: Port `SymId` named by the node.
+/// - [op]: The `PortOp` performed.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when input 0 is `State(port)` or a root `Unit` constant and the state output is `State(port)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_BAD_IN` or `MSG_BAD_OUT`.
+check_port_call_types(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  port: SymId,
+  op: PortOp,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) {
+  // Input 0 always carries the incoming state token.
+  in0 = get_int(inputs, 0, -1);
+  if !is_valid_port_state_input(m, port, in0) { #err(port_err(rid, nid, in0, MSG_BAD_IN)) } else {
+    // A read returns (data, state); push and sync return the state first.
+    st_idx = match op { #read -> 1, #push -> 0, #sync -> 0 };
+    st_out = get_int(outputs, st_idx, -1);
+    out_ok = match zir_edge_fact(m, st_out) {
+      #some(f) -> match f.ty { #state(p) -> p.raw == port.raw, _ -> false },
+      #none -> false,
+    };
+    if out_ok { #ok } else { #err(port_err(rid, nid, st_out, MSG_BAD_OUT)) }
+  }
+}
+
+/// Deferred linearity or type violation recorded on a polymorphic equivalence class, mirroring
+/// `summary::PortViolation`.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId`.
+/// - [node]: Offending `NodeId`.
+/// - [value]: Offending `ValueId`.
+/// - [reason]: Diagnostic message string.
+struct PortViolation { region: RegionId, node: NodeId, value: ValueId, reason: Utf8String }
+
+/// Converts [viol] into a `#portStateViolation` `ZirError`, mirroring `PortViolation::into_err`.
+///
+/// ## Params
+/// - [viol]: Recorded [PortViolation].
+///
+/// ## Returns
+/// Corresponding `ZirError`.
+port_violation_into_err(viol: PortViolation) -> ZirError = port_err(
+  viol.region,
+  viol.node,
+  viol.value,
+  viol.reason,
+);
+
+/// Sparse table of optional [PortViolation]s indexed by polymorphic slot `0..len`.
+///
+/// ## Fields
+/// - [len]: Total number of allocated polymorphic slots.
+/// - [map]: Sparse map `slot_index -> PortViolation` for slots with a recorded violation.
+struct PolyViolTable { len: int, map: Map(int, PortViolation) }
+
+/// Constructs an empty [PolyViolTable].
+///
+/// ## Returns
+/// Empty [PolyViolTable].
+poly_viol_table_empty() -> PolyViolTable = PolyViolTable(len: 0, map: Map());
+
+/// Records [viol] at polymorphic slot [pk] only if [pk] is valid and currently unset.
+///
+/// ## Params
+/// - [tbl]: Owned [PolyViolTable].
+/// - [pk]: Polymorphic slot index (`-1` when none).
+/// - [viol]: Candidate [PortViolation].
+///
+/// ## Returns
+/// Updated [PolyViolTable].
+poly_viol_table_set_if_absent(tbl: PolyViolTable, pk: int, viol: PortViolation) -> PolyViolTable {
+  if pk < 0 || pk >= tbl.len || tbl.map.contains(pk) { tbl } else { tbl with { map = tbl.map.set(pk, viol) } }
+}
+
+/// Appends a new polymorphic slot to [tbl], attaching optional violation [viol_opt].
+///
+/// ## Params
+/// - [tbl]: Owned [PolyViolTable].
+/// - [viol_opt]: Optional inherited [PortViolation] on the equivalence class root.
+///
+/// ## Returns
+/// Pair `(updated_table, new_slot_index)`.
+poly_viol_table_push(tbl: PolyViolTable, viol_opt: #none | #some(PortViolation)) -> (PolyViolTable, int) {
+  k = tbl.len;
+  mp = match viol_opt { #some(v) -> tbl.map.set(k, v), #none -> tbl.map };
+  (PolyViolTable(len: k + 1, map: mp), k)
+}
+
+/// Parametric classification for one callable parameter or result slot, mirroring `summary::SlotClass`.
+///
+/// ## Variants
+/// - [#fixedState]: Always carries a linear state token (with optional concrete `ZirType`).
+/// - [#concreteNonState]: Proven concrete non-state slot.
+/// - [#poly]: Polymorphic slot index `k` unified across call-site arguments/outputs.
+type SlotClass = #fixedState(OptZirType) | #concreteNonState | #poly(int);
+
+/// Pair `(params, results)` of [SlotClass] vectors for one SCC member.
+///
+/// ## Fields
+/// - [params]: Parameter slot classifications.
+/// - [results]: Result slot classifications.
+struct SlotPair { params: [SlotClass], results: [SlotClass] }
+
+/// Result of assigning polymorphic slot indices across one SCC, mirroring `summary::PolySlotAssign`.
+///
+/// ## Fields
+/// - [violations]: Inherited/detected [PolyViolTable] for the SCC.
+/// - [slots]: Per-member [SlotPair] classifications.
+struct PolySlotAssign { violations: PolyViolTable, slots: [SlotPair] }
+
+/// Parametric summary stored per solved callable, mirroring `summary::CallableSummary`.
+///
+/// ## Fields
+/// - [param_slots]: Classified call-parameter slots.
+/// - [result_slots]: Classified result slots.
+/// - [root_minted_ports]: Sorted deduplicated ports minted by this callable/callees (capped at 2).
+struct CallableSummary { param_slots: [SlotClass], result_slots: [SlotClass], root_minted_ports: [SymId] }
+
+/// Constructs an empty [CallableSummary].
+///
+/// ## Returns
+/// Empty [CallableSummary].
+empty_callable_summary() -> CallableSummary = CallableSummary(
+  param_slots: [],
+  result_slots: [],
+  root_minted_ports: [],
+);
+
+/// Module-wide $O(V + E)$ union-find and summary solver state, mirroring `summary::ParametricSolver`.
+///
+/// ## Fields
+/// - [m]: Validated `ZirModule`.
+/// - [idx]: Prebuilt [CallableIndex](state_graph.zed).
+/// - [uf_parent]: Union-find parent array over `0..m.values.len`.
+/// - [uf_rank]: Union-find rank array.
+/// - [cls_fixed_state]: Fixed-state flag per equivalence-class root.
+/// - [cls_state_ty]: Sparse map `root -> ZirType` for fixed-state roots.
+/// - [cls_concrete_non_state]: Concrete non-state flag per root.
+/// - [cls_violation]: Sparse map `root -> PortViolation` for deferred class violations.
+/// - [state]: Materialized fixed-state flag per `ValueId`.
+/// - [val_poly_slot]: Assigned SCC polymorphic slot per `ValueId` (`-1` if none).
+/// - [summaries]: Map `callable_idx -> CallableSummary`.
+/// - [scc_poly_violations]: Map `scc_idx -> PolyViolTable`.
+/// - [region_sums]: Map `region_id -> RegionStateSummary`.
+/// - [poly_rep_stamp]: Stamp array for call-site polymorphic representative binding.
+/// - [poly_rep_val]: Representative `ValueId` array for call-site polymorphic binding.
+/// - [root_poly_stamp]: Stamp array for SCC polymorphic root assignment.
+/// - [root_poly_slot]: Slot index array for SCC polymorphic root assignment.
+/// - [stamp]: Monotonic integer stamp avoiding full-array clears.
+struct ParametricSolver {
+  m: ZirModule,
+  idx: CallableIndex,
+  uf_parent: [int],
+  uf_rank: [int],
+  cls_fixed_state: [bool],
+  cls_state_ty: Map(int, ZirType),
+  cls_concrete_non_state: [bool],
+  cls_violation: Map(int, PortViolation),
+  state: [bool],
+  val_poly_slot: [int],
+  summaries: Map(int, CallableSummary),
+  scc_poly_violations: Map(int, PolyViolTable),
+  region_sums: Map(int, RegionStateSummary),
+  poly_rep_stamp: [int],
+  poly_rep_val: [int],
+  root_poly_stamp: [int],
+  root_poly_slot: [int],
+  stamp: int,
+}
+
+/// Finds the union-find root of [v] with iterative two-pass path compression, mirroring
+/// `ParametricSolver::find`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver].
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// Pair `(updated_solver, root_index)`.
+solver_find(s: ParametricSolver, v: ValueId) -> (ParametricSolver, int) {
+  // Pass 1: walk parent pointers to find root.
+  root = loop _k {
+    initial cur = v;
+    while get_int(s.uf_parent, cur, cur) != cur;
+    cur' = get_int(s.uf_parent, cur, cur);
+    cur
+  };
+  // Pass 2: compress path directly to root in place.
+  p2 = loop _k {
+    initial cur = v;
+    initial par = s.uf_parent;
+    while get_int(par, cur, root) != root;
+    nxt = get_int(par, cur, root);
+    par' = set_int(par, cur, root);
+    cur' = nxt;
+    par
+  };
+  (s with { uf_parent = p2 }, root)
+}

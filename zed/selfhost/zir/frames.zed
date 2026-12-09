@@ -1,0 +1,337 @@
+//! ZIR frame-window planner data model and sound static `#outOfBounds` guard elision analysis
+//! (`R4-01b/frame-ring`, `design/03-04 §4.1–§4.6`).
+//!
+//! Mirrors `crates/zed-zir/src/frames.rs` in pure `SyntaxMode::DotAssign`. Validation, hashing, binary codec,
+//! lowering, and parity evaluation live in
+//! `frames_{validate,hash,codec,lower,lower_access,eval,eval_vm}.zed`.
+//!
+//! Mirrors: crates/zed-zir/src/frames.rs
+
+import zir.facts.{ZirType};
+
+import zir.theta.{
+  ThetaGenVarSpec,
+  ThetaLoopPlan,
+  ThetaRetentionSpec,
+  ThetaStepCountSpec,
+  theta_retention_covers_lookback,
+  theta_step_count_min_steps,
+};
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId};
+
+import num.int.{I64_MAX};
+
+import span.types.{Span};
+
+/// Kind of window access performed at one [FrameAccessSite].
+///
+/// ## Variants
+/// - [#relativeLookback]: Relative negative lookback `frames[-dist]` (`dist >= 1`, tag `1`).
+/// - [#absoluteIndex]: Absolute committed generation lookup `frames[gen_index]` (tag `2`).
+/// - [#sliceLastK]: Bounded trailing history slice `::frames with bound(k)` (`k >= 1`, tag `3`).
+/// - [#dynamicLookback]: Bounded dynamic lookback `frames[t - k]` (`1 <= max_window <= retention`, tag `4`).
+type FrameAccessKind = #relativeLookback(int)
+  | #absoluteIndex(int)
+  | #sliceLastK(int)
+  | #dynamicLookback(int);
+
+/// Returns the canonical binary wire tag (`1..=4`) for [kind].
+///
+/// ## Params
+/// - [kind]: Frame access kind.
+///
+/// ## Returns
+/// Wire discriminant byte in `1..=4`.
+frame_access_kind_tag(kind: FrameAccessKind) -> int {
+  match kind {
+    #relativeLookback(_) -> 1,
+    #absoluteIndex(_) -> 2,
+    #sliceLastK(_) -> 3,
+    #dynamicLookback(_) -> 4,
+  }
+}
+
+/// Static bounds-check elision proof attached to a [FrameAccessSite].
+///
+/// ## Variants
+/// - [#staticallyProved]: Statically proved in-window (zero runtime guard needed, tag `1`).
+/// - [#runtimeGuarded]: Must emit an explicit runtime `#outOfBounds` guard (tag `2`).
+type FrameBoundsProof = #staticallyProved | #runtimeGuarded;
+
+/// Encodes [bp] to its wire tag (`1` or `2`).
+///
+/// ## Params
+/// - [bp]: Static bounds proof.
+///
+/// ## Returns
+/// `1` for `#staticallyProved`, `2` for `#runtimeGuarded`.
+frame_bounds_proof_tag(bp: FrameBoundsProof) -> int {
+  match bp { #staticallyProved -> 1, #runtimeGuarded -> 2 }
+}
+
+/// Decodes wire tag (`1` or `2`) back into [FrameBoundsProof].
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// Matching [FrameBoundsProof], or `#none`.
+frame_bounds_proof_from_tag(tag: int) -> FrameBoundsProof | #none {
+  match tag { 1 -> #staticallyProved, 2 -> #runtimeGuarded, _ -> #none }
+}
+
+/// One indexed read or bounded slice site against a variable's frame window.
+///
+/// ## Fields
+/// - [var_slot]: Target generation-variable slot index (`0..vars.len`).
+/// - [kind]: Access form (`frames[-dist]`, `frames[gen_index]`, `slice_last_k`, or dynamic).
+/// - [bounds]: Whether `#outOfBounds` runtime guarding can be statically elided.
+/// - [min_step_at_site]: Statically guaranteed minimum committed step count `t`.
+/// - [span]: Source byte span (ignored by α-invariant BLAKE3 hashing).
+struct FrameAccessSite {
+  var_slot: int,
+  kind: FrameAccessKind,
+  bounds: FrameBoundsProof,
+  min_step_at_site: int,
+  span: Span,
+}
+
+/// Per-variable retention-window specification inside a [FrameWindowPlan].
+///
+/// ## Fields
+/// - [slot]: Dense zero-based generation-variable slot index.
+/// - [ty]: Committed un-skipped ZIR value type `T`.
+/// - [local_var]: `true` when hidden from frame records via `local`.
+/// - [max_lookback]: Maximum static lookback distance required by readers.
+/// - [retention]: Physical retention strategy (`#inPlaceZero`, `#fixedRing`, `#boundedHistory`, or
+///   `#fullHistory`).
+/// - [sentinel_depth]: Number of preloaded negative boundary sentinel frames (`0..=max_lookback`).
+/// - [may_carry_skipped_sentinel]: Must be `false`.
+/// - [debug_name]: Optional debug variable name (excluded from α-hashing).
+struct FrameVarWindowSpec {
+  slot: int,
+  ty: ZirType,
+  local_var: bool,
+  max_lookback: int,
+  retention: ThetaRetentionSpec,
+  sentinel_depth: int,
+  may_carry_skipped_sentinel: bool,
+  debug_name: #none | #some(SymId),
+}
+
+/// Canonical ZIR frame-window plan synthesized from a `ThetaLoopPlan`.
+///
+/// ## Fields
+/// - [vars]: Ordered per-variable retention windows (`0..vars.len`).
+/// - [step_count]: Exact or runtime-tested loop step-count summary.
+/// - [demanded_bound]: Optional loop-wide `::frames with bound(n)` demanded bound.
+/// - [has_break_checkpoints]: `true` when the enclosing loop contains `break;` checkpoints.
+/// - [access_sites]: Planned frame-window read/slice sites with static guard-elision proofs.
+/// - [digest]: Framed α-invariant BLAKE3-256 digest (`Domain::Zir`).
+/// - [span]: Source span (ignored by α-invariant BLAKE3 hashing).
+struct FrameWindowPlan {
+  vars: [FrameVarWindowSpec],
+  step_count: ThetaStepCountSpec,
+  demanded_bound: #none | #some(int),
+  has_break_checkpoints: bool,
+  access_sites: [FrameAccessSite],
+  digest: Digest,
+  span: Span,
+}
+
+/// Input specification for one requested frame-window access site.
+///
+/// ## Fields
+/// - [var_slot]: Target variable slot index.
+/// - [kind]: Requested window access form.
+/// - [min_step_at_site]: Caller-supplied minimum step count at the read site.
+/// - [span]: Source byte span.
+struct FrameRequestedSite { var_slot: int, kind: FrameAccessKind, min_step_at_site: int, span: Span }
+
+/// Computes saturating subtraction `max(0, a - b)` for non-negative counters.
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// `a - b` if `a > b`, else `0`.
+local sat_sub(a: int, b: int) -> int {
+  if a > b then a - b else 0
+}
+
+/// Computes whether `#outOfBounds` runtime guarding can be soundly elided for one site.
+///
+/// Matches `crates/zed-zir/src/frames.rs::infer_bounds_proof` across all four [FrameAccessKind] variants and
+/// all four [ThetaRetentionSpec] modes.
+///
+/// ## Params
+/// - [retention]: Variable's physical retention strategy.
+/// - [step_count]: Enclosing loop step-count summary.
+/// - [sentinel_depth]: Preloaded boundary sentinel frame count.
+/// - [min_step_at_site]: Guaranteed minimum committed step count `t`.
+/// - [kind]: Access form.
+///
+/// ## Returns
+/// `#staticallyProved` when `#outOfBounds` is statically impossible, else `#runtimeGuarded`.
+infer_bounds_proof(
+  retention: ThetaRetentionSpec,
+  step_count: ThetaStepCountSpec,
+  sentinel_depth: int,
+  min_step_at_site: int,
+  kind: FrameAccessKind,
+) -> FrameBoundsProof {
+  // Refuse elision if caller's `min_step_at_site` exceeds the loop's guaranteed minimum steps.
+  if min_step_at_site > theta_step_count_min_steps(step_count) { #runtimeGuarded } else {
+    match kind {
+      #relativeLookback(dist) -> {
+        if dist >= 1
+          && theta_retention_covers_lookback(retention, dist)
+          && min_step_at_site + sentinel_depth >= dist { #staticallyProved } else { #runtimeGuarded }
+      },
+      #absoluteIndex(gen_index) -> {
+        if gen_index >= min_step_at_site { #runtimeGuarded } else {
+          match retention {
+            #inPlaceZero -> #runtimeGuarded,
+            #fullHistory -> #staticallyProved,
+            #fixedRing(cap) -> match step_count {
+              #exactConst(exact) -> if cap > 0 && gen_index >= sat_sub(exact, cap) {
+                #staticallyProved
+              } else { #runtimeGuarded },
+              _ -> #runtimeGuarded,
+            },
+            #boundedHistory(cap) -> match step_count {
+              #exactConst(exact) -> if cap > 0 && gen_index >= sat_sub(exact, cap) {
+                #staticallyProved
+              } else { #runtimeGuarded },
+              _ -> #runtimeGuarded,
+            },
+          }
+        }
+      },
+      #sliceLastK(k) -> {
+        if k >= 1 && theta_retention_covers_lookback(retention, k) && min_step_at_site >= k {
+          #staticallyProved
+        } else { #runtimeGuarded }
+      },
+      #dynamicLookback(max_window) -> {
+        valid_w = max_window >= 1 && max_window <= I64_MAX;
+        covered = match retention {
+          #inPlaceZero -> false,
+          #fullHistory -> valid_w,
+          #fixedRing(cap) -> valid_w && max_window <= cap,
+          #boundedHistory(cap) -> valid_w && max_window <= cap,
+        };
+        if covered && min_step_at_site + sentinel_depth >= max_window { #staticallyProved } else {
+          #runtimeGuarded
+        }
+      },
+    }
+  }
+}
+
+/// Break-checkpoint-aware wrapper over [infer_bounds_proof].
+///
+/// When `has_break_checkpoints` is `true`, any positive `min_step_at_site` or `#absoluteIndex` access
+/// conservatively falls back to `#runtimeGuarded`.
+///
+/// ## Params
+/// - [retention]: Variable retention strategy.
+/// - [step_count]: Loop step-count summary.
+/// - [has_break_checkpoints]: Whether `break;` checkpoints exist.
+/// - [sentinel_depth]: Preloaded boundary sentinel frames.
+/// - [min_step_at_site]: Guaranteed minimum step count at site.
+/// - [kind]: Access form.
+///
+/// ## Returns
+/// Sound [FrameBoundsProof].
+infer_bounds_proof_with_breaks(
+  retention: ThetaRetentionSpec,
+  step_count: ThetaStepCountSpec,
+  has_break_checkpoints: bool,
+  sentinel_depth: int,
+  min_step_at_site: int,
+  kind: FrameAccessKind,
+) -> FrameBoundsProof {
+  is_abs = match kind { #absoluteIndex(_) -> true, _ -> false };
+  if has_break_checkpoints && (min_step_at_site > 0 || is_abs) { #runtimeGuarded } else {
+    infer_bounds_proof(retention, step_count, sentinel_depth, min_step_at_site, kind)
+  }
+}
+
+/// Synthesizes per-variable [FrameVarWindowSpec] entries with minimal sentinel depths required by
+/// [requested_sites] from [theta].
+///
+/// ## Params
+/// - [theta]: Validated `ThetaLoopPlan`.
+/// - [requested_sites]: Requested read/slice access sites.
+///
+/// ## Returns
+/// Ordered `[FrameVarWindowSpec]` matching `theta.gen_vars`.
+frame_vars_with_sentinels(
+  theta: ThetaLoopPlan,
+  requested_sites: [FrameRequestedSite],
+) -> [FrameVarWindowSpec] {
+  // Compute maximum required sentinel depth per generation-variable slot.
+  needed = loop i {
+    initial .acc = fill_ints(theta.gen_vars.len, 0);
+    while i < requested_sites.len;
+    site = requested_sites[i]
+      else #outOfBounds -> FrameRequestedSite(
+        var_slot: -1,
+        kind: #absoluteIndex(0),
+        min_step_at_site: 0,
+        span: theta.span,
+      );
+    slot = site.var_slot;
+    if slot >= 0 && slot < acc.len {
+      req = match site.kind {
+        #relativeLookback(dist) -> sat_sub(dist, site.min_step_at_site),
+        #sliceLastK(k) -> sat_sub(k, site.min_step_at_site),
+        #dynamicLookback(mw) -> sat_sub(mw, site.min_step_at_site),
+        #absoluteIndex(_) -> 0,
+      };
+      cur = acc[slot] else #outOfBounds -> 0;
+      if req > cur {
+        acc' = set_int(acc, slot, req);
+      };
+    };
+  }.acc;
+  default_to_max = requested_sites.len == 0;
+  // Map each `ThetaGenVarSpec` into its `FrameVarWindowSpec`.
+  def_gv: ThetaGenVarSpec = ThetaGenVarSpec(
+    slot: 0,
+    ty: #unknown,
+    local_var: false,
+    carry_forward: false,
+    max_lookback: 0,
+    retention: #inPlaceZero,
+    may_carry_skipped_sentinel: false,
+    debug_name: #none,
+  );
+  loop i {
+    initial .out: [FrameVarWindowSpec] = [];
+    while i < theta.gen_vars.len;
+    gv = theta.gen_vars[i] else #outOfBounds -> def_gv;
+    sdepth = if gv.max_lookback == 0 { 0 } else if default_to_max { gv.max_lookback } else {
+      raw = needed[gv.slot] else #outOfBounds -> 0;
+      if raw < gv.max_lookback then raw else gv.max_lookback
+    };
+    spec = FrameVarWindowSpec(
+      slot: gv.slot,
+      ty: gv.ty,
+      local_var: gv.local_var,
+      max_lookback: gv.max_lookback,
+      retention: gv.retention,
+      sentinel_depth: sdepth,
+      may_carry_skipped_sentinel: gv.may_carry_skipped_sentinel,
+      debug_name: gv.debug_name,
+    );
+    out' = out.push(spec);
+  }.out
+}

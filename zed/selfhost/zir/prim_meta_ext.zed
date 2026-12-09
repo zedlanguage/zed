@@ -1,0 +1,252 @@
+//! Extended payload-free `PrimOp` binary wire tags and canonical S-expression names (`50..=89` and
+//! `91..=108`; tag `90` is reserved for parameterized `#targetHasIntrinsic`).
+//!
+//! Mirrors: crates/zed-zir/src/prim_meta_ext.rs verbatim in pure `SyntaxMode::DotAssign`.
+
+import zir.ir_ops.{PrimOp};
+
+/// Payload-free primitive metadata pair `(binary_tag, text_name)`.
+///
+/// ## Fields
+/// - [tag]: Canonical binary wire tag byte (`0..=108`).
+/// - [name]: Canonical S-expression token name.
+struct PrimSimpleMeta { tag: int, name: Utf8String }
+
+/// Returns `(tag, name)` for extended payload-free primitives (`50..=89`, `91..=108`), or `#none` otherwise.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// Matching [PrimSimpleMeta], or `#none`.
+prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
+  match op {
+    #setMake -> PrimSimpleMeta(tag: 50, name: "set-make"),
+    #setInsert -> PrimSimpleMeta(tag: 51, name: "set-insert"),
+    #setRemove -> PrimSimpleMeta(tag: 52, name: "set-remove"),
+    #setContains -> PrimSimpleMeta(tag: 53, name: "set-contains"),
+    #setLen -> PrimSimpleMeta(tag: 54, name: "set-len"),
+    #setUnion -> PrimSimpleMeta(tag: 55, name: "set-union"),
+    #setInter -> PrimSimpleMeta(tag: 56, name: "set-inter"),
+    #setDiff -> PrimSimpleMeta(tag: 57, name: "set-diff"),
+    #bytesMake -> PrimSimpleMeta(tag: 58, name: "bytes-make"),
+    #bytesLen -> PrimSimpleMeta(tag: 59, name: "bytes-len"),
+    #bytesGet -> PrimSimpleMeta(tag: 60, name: "bytes-get"),
+    #bytesSlice -> PrimSimpleMeta(tag: 61, name: "bytes-slice"),
+    #bytesConcat -> PrimSimpleMeta(tag: 62, name: "bytes-concat"),
+    #rangeMake(incl) -> if incl { PrimSimpleMeta(tag: 63, name: "range-make-incl") } else {
+      PrimSimpleMeta(tag: 64, name: "range-make-excl")
+    },
+    #rangeMakeOpen -> PrimSimpleMeta(tag: 65, name: "range-make-open"),
+    #rangeLen -> PrimSimpleMeta(tag: 66, name: "range-len"),
+    #rangeGet -> PrimSimpleMeta(tag: 67, name: "range-get"),
+    #rangeContains -> PrimSimpleMeta(tag: 68, name: "range-contains"),
+    #rangeSlice -> PrimSimpleMeta(tag: 69, name: "range-slice"),
+    #reindex -> PrimSimpleMeta(tag: 70, name: "reindex"),
+    #group -> PrimSimpleMeta(tag: 71, name: "group"),
+    #discard -> PrimSimpleMeta(tag: 72, name: "discard"),
+    #mapInverse -> PrimSimpleMeta(tag: 73, name: "map-inverse"),
+    #mapImage -> PrimSimpleMeta(tag: 74, name: "map-image"),
+    #classes -> PrimSimpleMeta(tag: 75, name: "classes"),
+    #seqMake -> PrimSimpleMeta(tag: 76, name: "seq-make"),
+    #seqConcat -> PrimSimpleMeta(tag: 77, name: "seq-concat"),
+    #seqSlice -> PrimSimpleMeta(tag: 78, name: "seq-slice"),
+    #seqSliceByKey -> PrimSimpleMeta(tag: 79, name: "seq-slice-by-key"),
+    #seqSort -> PrimSimpleMeta(tag: 80, name: "seq-sort"),
+    #seqChunkBy -> PrimSimpleMeta(tag: 81, name: "seq-chunk-by"),
+    #seqRangeSummary -> PrimSimpleMeta(tag: 82, name: "seq-range-summary"),
+    #seqOrderedValues -> PrimSimpleMeta(tag: 83, name: "seq-ordered-values"),
+    #prefixScan -> PrimSimpleMeta(tag: 84, name: "prefix-scan"),
+    #join3 -> PrimSimpleMeta(tag: 85, name: "join3"),
+    #joinDiff -> PrimSimpleMeta(tag: 86, name: "join-diff"),
+    #joinNWay -> PrimSimpleMeta(tag: 87, name: "join-nway"),
+    #boxAllocZeroed -> PrimSimpleMeta(tag: 88, name: "box-alloc-zeroed"),
+    #writeHoleSlot -> PrimSimpleMeta(tag: 89, name: "write-hole-slot"),
+    #strFromCodepoint -> PrimSimpleMeta(tag: 91, name: "str-from-codepoint"),
+    #strCharAt -> PrimSimpleMeta(tag: 92, name: "str-char-at"),
+    #strSlice -> PrimSimpleMeta(tag: 93, name: "str-slice"),
+    #strByteAt -> PrimSimpleMeta(tag: 94, name: "str-byte-at"),
+    #strLen -> PrimSimpleMeta(tag: 95, name: "str-len"),
+    #strByteLen -> PrimSimpleMeta(tag: 96, name: "str-byte-len"),
+    #strBytes -> PrimSimpleMeta(tag: 97, name: "str-bytes"),
+    #strFromBytes -> PrimSimpleMeta(tag: 98, name: "str-from-bytes"),
+    #castToInt -> PrimSimpleMeta(tag: 99, name: "cast-to-int"),
+    #castToF64 -> PrimSimpleMeta(tag: 100, name: "cast-to-f64"),
+    #castToF32 -> PrimSimpleMeta(tag: 101, name: "cast-to-f32"),
+    #castToStr -> PrimSimpleMeta(tag: 102, name: "cast-to-str"),
+    #castF32ToStr -> PrimSimpleMeta(tag: 103, name: "cast-f32-to-str"),
+    #strCodepoints -> PrimSimpleMeta(tag: 104, name: "str-codepoints"),
+    #strSplit -> PrimSimpleMeta(tag: 105, name: "str-split"),
+    #strLower -> PrimSimpleMeta(tag: 106, name: "str-lower"),
+    #strUpper -> PrimSimpleMeta(tag: 107, name: "str-upper"),
+    #strTrim -> PrimSimpleMeta(tag: 108, name: "str-trim"),
+    _ -> #none,
+  }
+}
+
+/// Ordered array of extended payload-free `PrimOp` entries aligned with tags `50..=108`.
+///
+/// Slot `40` (tag `90`, reserved for `#targetHasIntrinsic`) holds `#none`.
+local ext_op_table() -> [PrimOp | #none] {
+  [
+    #setMake,
+    #setInsert,
+    #setRemove,
+    #setContains,
+    #setLen,
+    #setUnion,
+    #setInter,
+    #setDiff,
+    #bytesMake,
+    #bytesLen,
+    #bytesGet,
+    #bytesSlice,
+    #bytesConcat,
+    #rangeMake(true),
+    #rangeMake(false),
+    #rangeMakeOpen,
+    #rangeLen,
+    #rangeGet,
+    #rangeContains,
+    #rangeSlice,
+    #reindex,
+    #group,
+    #discard,
+    #mapInverse,
+    #mapImage,
+    #classes,
+    #seqMake,
+    #seqConcat,
+    #seqSlice,
+    #seqSliceByKey,
+    #seqSort,
+    #seqChunkBy,
+    #seqRangeSummary,
+    #seqOrderedValues,
+    #prefixScan,
+    #join3,
+    #joinDiff,
+    #joinNWay,
+    #boxAllocZeroed,
+    #writeHoleSlot,
+    #none,
+    #strFromCodepoint,
+    #strCharAt,
+    #strSlice,
+    #strByteAt,
+    #strLen,
+    #strByteLen,
+    #strBytes,
+    #strFromBytes,
+    #castToInt,
+    #castToF64,
+    #castToF32,
+    #castToStr,
+    #castF32ToStr,
+    #strCodepoints,
+    #strSplit,
+    #strLower,
+    #strUpper,
+    #strTrim,
+  ]
+}
+
+/// Ordered canonical S-expression names aligned with tags `50..=108` (slot `40` is `""`).
+local ext_name_table() -> [Utf8String] {
+  [
+    "set-make",
+    "set-insert",
+    "set-remove",
+    "set-contains",
+    "set-len",
+    "set-union",
+    "set-inter",
+    "set-diff",
+    "bytes-make",
+    "bytes-len",
+    "bytes-get",
+    "bytes-slice",
+    "bytes-concat",
+    "range-make-incl",
+    "range-make-excl",
+    "range-make-open",
+    "range-len",
+    "range-get",
+    "range-contains",
+    "range-slice",
+    "reindex",
+    "group",
+    "discard",
+    "map-inverse",
+    "map-image",
+    "classes",
+    "seq-make",
+    "seq-concat",
+    "seq-slice",
+    "seq-slice-by-key",
+    "seq-sort",
+    "seq-chunk-by",
+    "seq-range-summary",
+    "seq-ordered-values",
+    "prefix-scan",
+    "join3",
+    "join-diff",
+    "join-nway",
+    "box-alloc-zeroed",
+    "write-hole-slot",
+    "",
+    "str-from-codepoint",
+    "str-char-at",
+    "str-slice",
+    "str-byte-at",
+    "str-len",
+    "str-byte-len",
+    "str-bytes",
+    "str-from-bytes",
+    "cast-to-int",
+    "cast-to-f64",
+    "cast-to-f32",
+    "cast-to-str",
+    "cast-f32-to-str",
+    "str-codepoints",
+    "str-split",
+    "str-lower",
+    "str-upper",
+    "str-trim",
+  ]
+}
+
+/// Decodes extended binary wire tag (`50..=89` or `91..=108`) in `O(1)` via table dispatch.
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// Decoded [PrimOp], or `#none`.
+prim_from_ext_tag(tag: int) -> PrimOp | #none {
+  if tag < 50 || tag > 108 { #none } else {
+    tbl = ext_op_table();
+    tbl[tag - 50] else #outOfBounds -> #none
+  }
+}
+
+/// Decodes an extended payload-free `PrimOp` from its canonical S-expression [name].
+///
+/// ## Params
+/// - [name]: S-expression operator token.
+///
+/// ## Returns
+/// Matching [PrimOp], or `#none`.
+prim_from_ext_text(name: Utf8String) -> PrimOp | #none {
+  if name == "" { #none } else {
+    names = ext_name_table();
+    idx = loop i {
+      initial .found = -1;
+      while i < names.len && found < 0;
+      if (names[i] else #outOfBounds -> "") == name {
+        found' = i;
+      };
+    }.found;
+    if idx < 0 { #none } else { prim_from_ext_tag(50 + idx) }
+  }
+}

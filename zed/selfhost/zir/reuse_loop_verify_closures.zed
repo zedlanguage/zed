@@ -1,0 +1,312 @@
+//! Independent checks of the per-function non-escaping parameter masks and of every closure allocation
+//! classification of a reuse-loop plan, in `O(V + E)`.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_verify.rs (`verify_escape_summaries`, `verify_closure_sites`,
+//! `verify_one_closure_site`).
+
+import zir.arr.{get_bool};
+
+import zir.ir.{ZirModule, zir_node_outputs};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import zir.reuse_loop_escape_summary.{build_func_escape_summaries};
+
+import zir.reuse_loop_types.{
+  FrameCallableSite,
+  FuncEscapeSummary,
+  MAX_NONESCAPING_PARAM_BITS,
+  REFCOUNT_FRAME,
+  ReuseLoopPlan,
+};
+
+import ds.id.{fill_bools, set_bool};
+
+import num.int.convert.{U64_MAX};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+/// Checks every claimed `nonescaping_fn_params` mask of [plan] against masks rebuilt from [escapes] (Rust
+/// `verify_escape_summaries`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [escapes]: Per-value escape flags from `compute_escape_fixpoint`.
+/// - [plan]: Plan whose `func_escapes` are checked.
+///
+/// ## Returns
+/// `#ok` when every summary names the same function and parameter count and claims only proved bits.
+///
+/// ## Fails
+/// - `#statsMismatch` if the number of summaries differs from the number of functions.
+/// - `#forgedNonEscapingMask` on the first summary that names another function, another parameter count, a
+///   bit at or above the parameter count, or a bit that is not proved non-escaping.
+verify_escape_summaries(m: ZirModule, escapes: [bool], plan: ReuseLoopPlan) -> #ok | #err(ReuseLoopError) {
+  verified = build_func_escape_summaries(m, escapes);
+  if plan.func_escapes.len != verified.len {
+    #err(#statsMismatch("func_escapes length does not match module.funcs.len()"))
+  } else {
+    def_s = FuncEscapeSummary(func: 0, param_count: 0, nonescaping_fn_params: 0);
+    err = loop i {
+      initial .err: #none | #some(ReuseLoopError) = #none;
+      while i < verified.len && is_none(err);
+      claimed = plan.func_escapes[i] else #outOfBounds -> def_s;
+      exact = verified[i] else #outOfBounds -> def_s;
+      err' = check_escape_summary(claimed, exact);
+    }.err;
+    match err { #none -> #ok, #some(e) -> #err(e) }
+  }
+}
+
+/// Compares one claimed escape summary with the rebuilt one (the loop body of Rust
+/// `verify_escape_summaries`).
+///
+/// The Rust test `claimed & !valid != 0 || claimed & !exact != 0` is written as `claimed & valid != claimed
+/// || claimed & exact != claimed`, which is equal for non-negative masks and rejects any negative mask. A
+/// negative parameter count, which the Rust `u32` field cannot hold, allows no mask bits.
+///
+/// ## Params
+/// - [claimed]: Summary stored in the plan.
+/// - [exact]: Summary rebuilt from the escape fixpoint.
+///
+/// ## Returns
+/// `#none` when [claimed] is sound, else `#some` of the `#forgedNonEscapingMask` error.
+local check_escape_summary(claimed: FuncEscapeSummary, exact: FuncEscapeSummary) -> #none
+  | #some(ReuseLoopError) = if claimed.func != exact.func || claimed.param_count != exact.param_count {
+  #some(#forgedNonEscapingMask(claimed.func, claimed.nonescaping_fn_params, exact.nonescaping_fn_params))
+} else {
+  pc = exact.param_count;
+  valid_bits = if pc >= MAX_NONESCAPING_PARAM_BITS then U64_MAX else if pc <= 0 then 0 else shl(1, pc) - 1;
+  mask = claimed.nonescaping_fn_params;
+  if bitAnd(mask, valid_bits) != mask || bitAnd(mask, exact.nonescaping_fn_params) != mask {
+    #some(#forgedNonEscapingMask(exact.func, mask, exact.nonescaping_fn_params))
+  } else { #none }
+};
+
+/// Checks every closure classification of [sites] and that no `FrameCallable` closure value is a `#tryReuse`
+/// source of [rc_plan] (Rust `verify_closure_sites`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan.
+/// - [escapes]: Per-value escape flags from `compute_escape_fixpoint`.
+/// - [sites]: Closure classifications of the plan.
+///
+/// ## Returns
+/// `#ok` when every site is sound, every `Lambda` node is classified once and no frame closure is reused.
+///
+/// ## Fails
+/// `#escapingFrameCallable` on the first violation, in that order.
+verify_closure_sites(m: ZirModule, rc_plan: ModuleRcPlan, escapes: [bool], sites: [FrameCallableSite]) -> #ok
+  | #err(ReuseLoopError) {
+  (err0, seen, frame_vals) = loop i {
+    initial err: #none | #some(ReuseLoopError) = #none;
+    initial seen = fill_bools(m.nodes.len, false);
+    initial fv = fill_bools(m.values.len, false);
+    while i < sites.len && is_none(err);
+    (err', seen', fv') = match sites[i] {
+      #outOfBounds -> (err, seen, fv),
+      cs -> match verify_one_closure_site(m, escapes, cs, seen, fv) {
+        #err(e) -> (#some(e), seen, fv),
+        (s, f) -> (err, s, f),
+      },
+    };
+    (err, seen, fv)
+  };
+  err1 = match err0 { #none -> first_unseen_lambda(m, seen), e -> e };
+  err2 = match err1 { #none -> frame_try_reuse(rc_plan, sites, frame_vals), e -> e };
+  match err2 { #none -> #ok, #some(e) -> #err(e) }
+}
+
+/// Returns the error for the first `Lambda` node not flagged in [seen] (the second loop of Rust
+/// `verify_closure_sites`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [seen]: Per-node flags of classified `Lambda` nodes.
+///
+/// ## Returns
+/// `#none` when every `Lambda` node is classified, else `#some` of the `#escapingFrameCallable` error.
+local first_unseen_lambda(m: ZirModule, seen: [bool]) -> #none | #some(ReuseLoopError) = loop nid {
+  initial .err: #none | #some(ReuseLoopError) = #none;
+  while nid < m.nodes.len && is_none(err);
+  err' = match m.nodes[nid] {
+    #outOfBounds -> err,
+    node -> match node.kind {
+      #lambda(_, _, _) -> if get_bool(seen, nid, false) then err else #some(
+        #escapingFrameCallable(nid, "Lambda node missing from closure_sites"),
+      ),
+      _ -> err,
+    },
+  };
+}.err;
+
+/// Returns the error for the first node pre op `#tryReuse(from, _)` whose `from` is flagged in [frame_vals]
+/// (the third loop of Rust `verify_closure_sites`).
+///
+/// ## Params
+/// - [rc_plan]: RC plan.
+/// - [sites]: Closure classifications; the first site producing `from` names the reported node.
+/// - [frame_vals]: Per-value flags of `FrameCallable` closure values.
+///
+/// ## Returns
+/// `#none` when no frame closure is a reuse source, else `#some` of the `#escapingFrameCallable` error.
+local frame_try_reuse(rc_plan: ModuleRcPlan, sites: [FrameCallableSite], frame_vals: [bool]) -> #none
+  | #some(ReuseLoopError) = loop n {
+  initial .err: #none | #some(ReuseLoopError) = #none;
+  while n < rc_plan.node_ops.len && is_none(err);
+  err' = match rc_plan_node(rc_plan, n) {
+    #none -> err,
+    #some(nops) -> match first_frame_source(nops.pre, frame_vals) {
+      #none -> err,
+      #some(from) -> #some(
+        #escapingFrameCallable(
+          lambda_node_of(sites, from),
+          "FrameCallable closure cannot be a TryReuse heap source",
+        ),
+      ),
+    },
+  };
+}.err;
+
+/// Returns the source of the first `#tryReuse` in [ops] flagged in [frame_vals].
+///
+/// ## Params
+/// - [ops]: Node pre ops.
+/// - [frame_vals]: Per-value flags of `FrameCallable` closure values.
+///
+/// ## Returns
+/// `#some(from)` for the first match, else `#none`.
+local first_frame_source(ops: [RcOp], frame_vals: [bool]) -> #none | #some(ValueId) = loop i {
+  initial .hit: #none | #some(ValueId) = #none;
+  while i < ops.len && is_none_value(hit);
+  hit' = match ops[i] {
+    #tryReuse(from, _) -> if get_bool(frame_vals, from, false) then #some(from) else hit,
+    _ -> hit,
+  };
+}.hit;
+
+/// Returns the `lambda_node` of the first site of [sites] whose `lambda_value` is [from], or node `0`.
+///
+/// ## Params
+/// - [sites]: Closure classifications.
+/// - [from]: Closure value.
+///
+/// ## Returns
+/// The `Lambda` node producing [from], or `0` when no site produces it.
+local lambda_node_of(sites: [FrameCallableSite], from: ValueId) -> NodeId {
+  (_, lam) = loop i {
+    initial found = false;
+    initial lam = 0;
+    while i < sites.len && !found;
+    (found', lam') = match sites[i] {
+      #outOfBounds -> (found, lam),
+      s -> if s.lambda_value == from then (true, s.lambda_node) else (found, lam),
+    };
+    (found, lam)
+  };
+  lam
+}
+
+/// Checks one closure classification and records it (Rust `verify_one_closure_site`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [escapes]: Per-value escape flags; a missing flag counts as escaping.
+/// - [cs]: Closure classification.
+/// - [seen]: Per-node flags of already classified `Lambda` nodes.
+/// - [frame_vals]: Per-value flags of `FrameCallable` closure values.
+///
+/// ## Returns
+/// [seen] with `cs.lambda_node` set, and [frame_vals] with `cs.lambda_value` set for a `FrameCallable` site.
+///
+/// ## Fails
+/// `#escapingFrameCallable` naming `cs.lambda_node` and the first failed check.
+local verify_one_closure_site(
+  m: ZirModule,
+  escapes: [bool],
+  cs: FrameCallableSite,
+  seen: [bool],
+  frame_vals: [bool],
+) -> ([bool], [bool]) | #err(ReuseLoopError) = match m.nodes[cs.lambda_node] {
+  #outOfBounds -> #err(#escapingFrameCallable(cs.lambda_node, "lambda_node out of bounds")),
+  node -> {
+    is_lambda = match node.kind { #lambda(_, _, _) -> true, _ -> false };
+    if !is_lambda || node.region != cs.region {
+      #err(#escapingFrameCallable(cs.lambda_node, "node is not a Lambda in the claimed region"))
+    } else if get_bool(seen, cs.lambda_node, false) {
+      #err(#escapingFrameCallable(cs.lambda_node, "duplicate closure classification entry"))
+    } else if !first_output_is(m, cs.lambda_node, cs.lambda_value) {
+      #err(#escapingFrameCallable(cs.lambda_node, "lambda_value does not match Lambda output ValueId"))
+    } else { check_alloc_mode(escapes, cs, set_bool(seen, cs.lambda_node, true), frame_vals) }
+  },
+};
+
+/// Tests whether the first output of node [nid] is [v].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Node.
+/// - [v]: Expected value.
+///
+/// ## Returns
+/// `true` when [nid] has outputs and the first one is [v].
+local first_output_is(m: ZirModule, nid: NodeId, v: ValueId) -> bool = match zir_node_outputs(m, nid) {
+  #none -> false,
+  #some(outs) -> match outs[0] { #outOfBounds -> false, o -> o == v },
+};
+
+/// Checks the sentinel and escape facts of one closure classification (the `alloc_mode` match of Rust
+/// `verify_one_closure_site`).
+///
+/// ## Params
+/// - [escapes]: Per-value escape flags; a missing flag counts as escaping.
+/// - [cs]: Closure classification.
+/// - [seen]: Per-node flags, returned unchanged.
+/// - [frame_vals]: Per-value flags of `FrameCallable` closure values.
+///
+/// ## Returns
+/// [seen], and [frame_vals] with `cs.lambda_value` set for a `FrameCallable` site.
+///
+/// ## Fails
+/// `#escapingFrameCallable` on a wrong sentinel or a `FrameCallable` closure that may escape.
+local check_alloc_mode(escapes: [bool], cs: FrameCallableSite, seen: [bool], frame_vals: [bool]) -> (
+  [bool],
+  [bool],
+)
+  | #err(ReuseLoopError) = match cs.alloc_mode {
+  #frameCallable -> {
+    sentinel_ok = match cs.refcount_sentinel { #some(s) -> s == REFCOUNT_FRAME, #none -> false };
+    if !sentinel_ok {
+      #err(#escapingFrameCallable(cs.lambda_node, "FrameCallable missing REFCOUNT_FRAME sentinel"))
+    } else if get_bool(escapes, cs.lambda_value, true) {
+      #err(#escapingFrameCallable(cs.lambda_node, "FrameCallable closure may escape its caller frame"))
+    } else { (seen, set_bool(frame_vals, cs.lambda_value, true)) }
+  },
+  #heapRc -> match cs.refcount_sentinel {
+    #some(_) -> #err(
+      #escapingFrameCallable(cs.lambda_node, "HeapRc closure must not carry a FrameCallable sentinel"),
+    ),
+    #none -> (seen, frame_vals),
+  },
+};
+
+/// Tests whether no error has been recorded yet.
+///
+/// ## Params
+/// - [err]: Recorded error, if any.
+///
+/// ## Returns
+/// `true` for `#none`.
+local is_none(err: #none | #some(ReuseLoopError)) -> bool = match err { #none -> true, #some(_) -> false };
+
+/// Tests whether no value has been found yet.
+///
+/// ## Params
+/// - [hit]: Found value, if any.
+///
+/// ## Returns
+/// `true` for `#none`.
+local is_none_value(hit: #none | #some(ValueId)) -> bool = match hit { #none -> true, #some(_) -> false };

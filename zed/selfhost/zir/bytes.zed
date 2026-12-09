@@ -1,0 +1,238 @@
+//! Integer byte framing helpers for the ZIR binary codecs: fixed-width little-endian encode/decode, minimal
+//! signed big-endian encode/decode, UTF-8 byte-list conversion, integer range predicates, and the
+//! `BigRational::new` constructor used by the binary and text decoders.
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin.rs, crates/zed-zir/src/codec_bin_dec_reader.rs (the
+//! `u32::to_le_bytes`, `u64::from_le_bytes`, `BigInt::to_signed_bytes_be`, and `str::from_utf8` call sites).
+
+import num.int.{I64_MAX, I64_MIN, int_from_zed};
+
+import span.types.{u32_max};
+
+import num.rat.{Rat, rat_new, rat_zero};
+
+/// Returns `true` iff [v] fits in signed 64-bit range `[I64_MIN, I64_MAX]`.
+///
+/// ## Params
+/// - [v]: Arbitrary-precision integer.
+///
+/// ## Returns
+/// `true` when `-2^63 <= v <= 2^63 - 1`.
+int_fits_i64(v: int) -> bool {
+  v >= I64_MIN && v <= I64_MAX
+}
+
+/// Returns `true` iff [v] fits in unsigned 32-bit range `[0, u32_max()]`.
+///
+/// ## Params
+/// - [v]: Integer value.
+///
+/// ## Returns
+/// `true` when `0 <= v <= 2^32 - 1`.
+int_fits_u32(v: int) -> bool {
+  v >= 0 && v <= u32_max()
+}
+
+/// Encodes [v] into [width] little-endian unsigned bytes (`0..=255`).
+///
+/// Negative values are encoded in `8 * width`-bit two's complement.
+///
+/// ## Params
+/// - [v]: Integer value.
+/// - [width]: Byte width (`1`, `2`, `4`, `8`, or `16`).
+///
+/// ## Returns
+/// Little-endian `[int]` byte vector of length [width].
+int_to_le_bytes(v: int, width: int) -> [int] {
+  // Clamp byte width to `>= 1` and shift negative inputs into unsigned domain.
+  w = if width < 1 then 1 else width;
+  bits = w * 8;
+  u = if v < 0 then v + shl(1, bits) else v;
+  loop i {
+    initial .out: [int] = [];
+    while i < w;
+    out' = out.push(bitAnd(shr(u, i * 8), 255));
+  }.out
+}
+
+/// Decodes an unsigned little-endian integer of [width] bytes starting at `bs[off]`.
+///
+/// ## Params
+/// - [bs]: Byte buffer.
+/// - [off]: Starting byte offset.
+/// - [width]: Byte count (`1..=16`).
+///
+/// ## Returns
+/// Decoded unsigned integer.
+le_bytes_to_uint(bs: [int], off: int, width: int) -> int {
+  // Accumulate each byte shifted by `8 * i`.
+  loop i {
+    initial .acc = 0;
+    while i < width;
+    b = bitAnd(bs[off + i] else #outOfBounds -> 0, 255);
+    acc' = acc + shl(b, i * 8);
+  }.acc
+}
+
+/// Decodes a signed little-endian integer of [width] bytes starting at `bs[off]`.
+///
+/// ## Params
+/// - [bs]: Byte buffer.
+/// - [off]: Starting byte offset.
+/// - [width]: Byte count (`1..=16`).
+///
+/// ## Returns
+/// Signed two's-complement integer.
+le_bytes_to_sint(bs: [int], off: int, width: int) -> int {
+  // Clamp byte width to `>= 1` and sign-extend from `2^(8*w - 1)`.
+  w = if width < 1 then 1 else width;
+  u = le_bytes_to_uint(bs, off, w);
+  sign_bit = shl(1, w * 8 - 1);
+  if u >= sign_bit then u - shl(1, w * 8) else u
+}
+
+/// Converts a single ASCII/UTF-8 byte list (`0..=255`) into a `Utf8String` when valid UTF-8.
+///
+/// ## Params
+/// - [bs]: Byte array (`0..=255`).
+///
+/// ## Returns
+/// Decoded `Utf8String`, or `#badEncoding` on invalid UTF-8.
+byte_list_to_str(bs: [int]) -> Utf8String | #badEncoding {
+  // Construct `Bytes` via concatenation and validate strictly with `str_from_bytes`.
+  raw = loop i {
+    initial .acc = Bytes();
+    while i < bs.len;
+    b = bitAnd(bs[i] else #outOfBounds -> 0, 255);
+    acc' = acc ++ Bytes(b);
+  }.acc;
+  str_from_bytes(raw)
+}
+
+/// Encodes arbitrary-precision [n] as signed two's-complement big-endian minimal bytes matching
+/// `num_bigint::BigInt::to_signed_bytes_be` / `zed_num::Int`.
+///
+/// ## Params
+/// - [n]: Arbitrary-precision integer.
+///
+/// ## Returns
+/// Minimal signed big-endian byte vector (`[0]` for `0`).
+int_to_signed_bytes_be(n: int) -> [int] {
+  // Zero encodes as `[0]`; otherwise extract bytes in little-endian until sign extends cleanly.
+  if n == 0 { [0] } else {
+    rev = loop {
+      initial cur = n;
+      initial .le: [int] = [];
+      initial done = false;
+      while !done;
+      byte = bitAnd(cur, 255);
+      le1 = le.push(byte);
+      // Arithmetic right shift by 8 bits (floor division by 256).
+      nxt = if cur >= 0 then shr(cur, 8) else (cur - byte) div 256;
+      sign_ok = if nxt == 0 then byte < 128 else if nxt == -1 then byte >= 128 else false;
+      le' = le1;
+      cur' = nxt;
+      if sign_ok {
+        done' = true;
+      };
+    }.le;
+    // Reverse little-endian bytes to big-endian order.
+    len = rev.len;
+    loop i {
+      initial .be: [int] = [];
+      while i < len;
+      be' = be.push(rev[len - 1 - i] else #outOfBounds -> 0);
+    }.be
+  }
+}
+
+/// Decodes a signed two's-complement big-endian byte slice into an `int`.
+///
+/// ## Params
+/// - [bs]: Signed big-endian bytes (`[]` decodes to `0`).
+///
+/// ## Returns
+/// Exact arbitrary-precision signed integer.
+int_from_signed_bytes_be(bs: [int]) -> int {
+  // Empty decodes as 0; leading byte sign-extends via negative start when >= 128.
+  if bs.len == 0 { 0 } else {
+    first = bitAnd(bs[0] else #outOfBounds -> 0, 255);
+    init = if first >= 128 then first - 256 else first;
+    loop i {
+      initial .acc = init;
+      while i + 1 < bs.len;
+      b = bitAnd(bs[i + 1] else #outOfBounds -> 0, 255);
+      acc' = acc * 256 + b;
+    }.acc
+  }
+}
+
+/// Extracts the raw UTF-8 byte sequence of [s] as a `[int]` (`0..=255`).
+///
+/// ## Params
+/// - [s]: UTF-8 string.
+///
+/// ## Returns
+/// Array of unsigned UTF-8 byte values.
+str_to_byte_list(s: Utf8String) -> [int] {
+  // Read each byte sequentially via `s.byte_at`.
+  n = s.byte_len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    out' = out.push(b);
+  }.out
+}
+
+/// Builds the reduced rational [num]/[den] from two decoded integers, mirroring the decoder guard
+/// `if den.is_zero() { Err(..) } else { BigRational::new(num, den) }`.
+///
+/// ## Params
+/// - [num]: Decoded numerator.
+/// - [den]: Decoded denominator.
+///
+/// ## Returns
+/// Canonical reduced [Rat], or `#zeroDen` when [den] is zero.
+rat_from_ints(num: int, den: int) -> Rat | #zeroDen = if den == 0 { #zeroDen } else {
+  rat_new(int_from_zed(num), int_from_zed(den))
+    else (#divByZero
+    | #nonPositiveModulus
+    | #negativeExponent
+    | #negativeRoot
+    | #nonPositiveDegree
+    | #exponentOverflow
+    | #modulusOverflow
+    | #invalidFloat) -> rat_zero()
+};
+
+/// Checks whether [bs] equals the exact 4-byte ASCII magic header `(b0, b1, b2, b3)`.
+///
+/// ## Params
+/// - [bs]: 4-byte slice read from input.
+/// - [b0]: Byte 0.
+/// - [b1]: Byte 1.
+/// - [b2]: Byte 2.
+/// - [b3]: Byte 3.
+///
+/// ## Returns
+/// `true` iff `bs == [b0, b1, b2, b3]`.
+bytes_eq4(bs: [int], b0: int, b1: int, b2: int, b3: int) -> bool {
+  bs.len == 4
+    && (bs[0] else #outOfBounds -> -1) == b0
+    && (bs[1] else #outOfBounds -> -1) == b1
+    && (bs[2] else #outOfBounds -> -1) == b2
+    && (bs[3] else #outOfBounds -> -1) == b3
+}
+
+/// Wraps [v] to a signed 64-bit integer, as Rust `i64` wrapping arithmetic does.
+///
+/// ## Params
+/// - [v]: Unbounded integer.
+///
+/// ## Returns
+/// [v] reduced modulo `2^64` into the range `[I64_MIN, I64_MAX]`.
+wrapping_i64(v: int) -> int {
+  bits = bitAnd(v, 18446744073709551615);
+  if bits > I64_MAX then bits - 18446744073709551616 else bits
+}

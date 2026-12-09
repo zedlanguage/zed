@@ -1,0 +1,381 @@
+//! Port-state slot and host-result linearity safety checks for candidate contification host groups.
+//!
+//! Mirrors: crates/zed-zir/src/contify.rs (`check_group_state_slots`), crates/zed-zir/src/contify_dom.rs
+//! (`reject_unsafe_state_groups`), and crates/zed-zir/src/contify_lower.rs (`group_results_risky`,
+//! `record_slot_ty`).
+
+import zir.contify_plan_ops.{
+  HostEntry,
+  bucket_group_edges,
+  collect_host_entries,
+  compute_real_param_slots,
+  compute_single_call_sites,
+  group_control_shape,
+};
+
+import zir.contify_types.{
+  FlowAnalysis,
+  LambdaInfo,
+  OptMemberGroup,
+  OptRegionId,
+  OptSkipReason,
+  SccSummary,
+  TailCallSite,
+};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_unknown};
+
+import zir.validate_arena.{get_node};
+
+import zir.ir.{Region, ZirModule, zir_edge_fact, zir_node_inputs};
+
+import zir.validate_ports.state_graph.{type_has_state};
+
+import zir.contify_types_ty.{zir_type_is_unknown, zir_type_ref_eq};
+
+import zir.ir_ids.{RegionId};
+
+/// Returns `true` when any result of [host_region] has a `#state`-bearing or `#unknown` type (invalid for
+/// sentinel widening on `ThetaLoop`/`has_direct_exit`).
+///
+/// On every validated module, member body results and tail-call outputs share the same port-state class as
+/// `host_region.results`, so checking [host_region] is both necessary and sufficient. Mirrors
+/// `contify_lower::group_results_risky`.
+///
+/// ## Params
+/// - [m]: Enclosing module.
+/// - [host_region]: Candidate host region.
+///
+/// ## Returns
+/// `true` iff any host result is `#unknown` or contains `#state(_)`.
+group_results_risky(m: ZirModule, host_region: RegionId) -> bool {
+  // Check every result value yielded by `host_region`.
+  if host_region < 0 || host_region >= m.regions.len { false } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    reg = m.regions[host_region] else #outOfBounds -> def_reg;
+    loop i {
+      initial .risky = false;
+      while i < reg.results.len && !risky;
+      vid = reg.results[i] else #outOfBounds -> -1;
+      bad = match zir_edge_fact(m, vid) {
+        #none -> true,
+        #some(ef) -> zir_type_is_unknown(ef.ty) || type_has_state(ef.ty),
+      };
+      if bad {
+        risky' = true;
+      };
+    }.risky
+  }
+}
+
+/// Accumulator state for [record_slot_ty] checking one parameter slot across a group.
+///
+/// ## Fields
+/// - [has_first]: Whether [first_ty] has been initialized.
+/// - [first_ty]: First observed type for this slot.
+/// - [any_state]: `true` if any observed type contains `#state(_)`.
+/// - [any_unk]: `true` if any observed type is `#unknown`.
+/// - [all_eq]: `true` if every observed type is structurally identical to [first_ty].
+struct SlotTypeAcc { has_first: bool, first_ty: ZirType, any_state: bool, any_unk: bool, all_eq: bool }
+
+/// Records one formal or call-site argument type [ty] into [acc].
+///
+/// Mirrors `contify_lower::record_slot_ty`.
+///
+/// ## Params
+/// - [acc]: Running slot-type accumulator.
+/// - [ty]: Observed argument or parameter type.
+///
+/// ## Returns
+/// Updated [SlotTypeAcc].
+record_slot_ty(acc: SlotTypeAcc, ty: ZirType) -> SlotTypeAcc {
+  // Update state/unknown flags and structural equality against the first seen type.
+  next_state = acc.any_state || type_has_state(ty);
+  next_unk = acc.any_unk || zir_type_is_unknown(ty);
+  if !acc.has_first {
+    SlotTypeAcc(has_first: true, first_ty: ty, any_state: next_state, any_unk: next_unk, all_eq: acc.all_eq)
+  } else {
+    same = if acc.all_eq then zir_type_ref_eq(acc.first_ty, ty) else false;
+    acc with { any_state = next_state, any_unk = next_unk, all_eq = same }
+  }
+}
+
+/// Fetches the static [ZirType] of parameter [orig_p] on [lam]'s body region, or `#unknown`.
+///
+/// ## Params
+/// - [m]: Enclosing module.
+/// - [lam]: Member lambda descriptor.
+/// - [orig_p]: Formal parameter index.
+///
+/// ## Returns
+/// Parameter [ZirType] or `#unknown`.
+local member_param_ty(m: ZirModule, lam: LambdaInfo, orig_p: int) -> ZirType {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  reg = m.regions[lam.body] else #outOfBounds -> def_reg;
+  if orig_p < 0 || orig_p >= reg.params.len { #unknown } else {
+    vid = reg.params[orig_p] else #outOfBounds -> -1;
+    match zir_edge_fact(m, vid) { #none -> #unknown, #some(ef) -> ef.ty }
+  }
+}
+
+/// Fetches the static [ZirType] of call argument `1 + orig_p` on [call], or `#unknown`.
+///
+/// ## Params
+/// - [m]: Enclosing module.
+/// - [call]: Tail call site targeting a group member.
+/// - [orig_p]: Formal parameter index.
+///
+/// ## Returns
+/// Argument [ZirType] or `#unknown`.
+local call_arg_ty(m: ZirModule, call: TailCallSite, orig_p: int) -> ZirType {
+  match zir_node_inputs(m, call.apply_node) {
+    #none -> #unknown,
+    #some(ins) -> if orig_p >= 0 && 1 + orig_p < ins.len {
+      vid = ins[1 + orig_p] else #outOfBounds -> -1;
+      match zir_edge_fact(m, vid) { #none -> #unknown, #some(ef) -> ef.ty }
+    } else { #unknown },
+  }
+}
+
+/// Checks one shared slot [slot] across [members] and [calls] for port-state safety.
+///
+/// ## Params
+/// - [m]: Enclosing module.
+/// - [lambdas]: Lambda metadata array.
+/// - [real_slots]: Non-eliminated formal parameter indices per lambda.
+/// - [members]: Member lambda indices in the group.
+/// - [calls]: Tail calls targeting this group.
+/// - [slot]: Zero-based shared slot index.
+/// - [needs_sentinels]: Whether sentinel values may be synthesized for this slot.
+///
+/// ## Returns
+/// `true` iff this slot has a port-state conflict.
+local check_single_state_slot(
+  m: ZirModule,
+  lambdas: [LambdaInfo],
+  real_slots: [[int]],
+  members: [int],
+  calls: [TailCallSite],
+  slot: int,
+  needs_sentinels: bool,
+) -> bool {
+  def_lam: LambdaInfo = LambdaInfo(
+    idx: 0,
+    node: 0,
+    owner_region: 0,
+    body: 0,
+    output_val: 0,
+    param_count: 0,
+    result_count: 0,
+  );
+  def_call: TailCallSite = TailCallSite(apply_node: 0, region: 0, caller: #func(0), target: 0);
+  empty_ints: [int] = [];
+  init_acc = SlotTypeAcc(
+    has_first: false,
+    first_ty: #unknown,
+    any_state: false,
+    any_unk: false,
+    all_eq: true,
+  );
+  // Inspect every member's formal parameter at `slot`.
+  m_res = loop i {
+    initial .acc = init_acc;
+    initial .all_present = true;
+    while i < members.len;
+    mid = members[i] else #outOfBounds -> 0;
+    rs = real_slots[mid] else #outOfBounds -> empty_ints;
+    if slot >= rs.len {
+      all_present' = false;
+    } else {
+      orig_p = rs[slot] else #outOfBounds -> -1;
+      lam = lambdas[mid] else #outOfBounds -> def_lam;
+      acc' = record_slot_ty(acc, member_param_ty(m, lam, orig_p));
+    };
+  };
+  // Inspect every call site's argument supplied at `1 + orig_p`.
+  fin_acc = loop i {
+    initial .acc = m_res.acc;
+    while i < calls.len;
+    c = calls[i] else #outOfBounds -> def_call;
+    rs = real_slots[c.target] else #outOfBounds -> empty_ints;
+    if slot < rs.len {
+      orig_p = rs[slot] else #outOfBounds -> -1;
+      acc' = record_slot_ty(acc, call_arg_ty(m, c, orig_p));
+    };
+  }.acc;
+  fin_acc.any_unk || fin_acc.any_state && (needs_sentinels || !m_res.all_present || !fin_acc.all_eq)
+}
+
+/// Checks whether a candidate multi-call/loop host group can safely lower `#state`-bearing slots/results
+/// without synthesizing sentinels or widening.
+///
+/// Mirrors `contify::check_group_state_slots` verbatim.
+///
+/// ## Params
+/// - [m]: Enclosing module.
+/// - [lambdas]: Discovered lambdas.
+/// - [real_slots]: Real parameter slot table per lambda.
+/// - [host_region]: Candidate host region.
+/// - [members]: Group member lambda indices.
+/// - [calls]: All tail calls targeting [members].
+/// - [needs_sentinels]: `true` for `#thetaLoop` or `has_direct_exit`.
+///
+/// ## Returns
+/// `true` when the group has a state-linearity conflict and must be kept.
+check_group_state_slots(
+  m: ZirModule,
+  lambdas: [LambdaInfo],
+  real_slots: [[int]],
+  host_region: RegionId,
+  members: [int],
+  calls: [TailCallSite],
+  needs_sentinels: bool,
+) -> bool {
+  // Reject immediately if host results need sentinel widening and carry state or `#unknown`.
+  if needs_sentinels && group_results_risky(m, host_region) { true } else {
+    empty_ints: [int] = [];
+    max_slots = loop i {
+      initial .mx = 0;
+      while i < members.len;
+      mid = members[i] else #outOfBounds -> 0;
+      ln = (real_slots[mid] else #outOfBounds -> empty_ints).len;
+      if ln > mx {
+        mx' = ln;
+      };
+    }.mx;
+    loop slot {
+      initial .conflict = false;
+      while slot < max_slots && !conflict;
+      if check_single_state_slot(m, lambdas, real_slots, members, calls, slot, needs_sentinels) {
+        conflict' = true;
+      };
+    }.conflict
+  }
+}
+
+/// Buckets all tail calls (internal and external) by their target group ID.
+local bucket_all_group_calls(
+  tail_calls: [TailCallSite],
+  member_group: [OptMemberGroup],
+  g_count: int,
+) -> [[TailCallSite]] {
+  empty_calls: [TailCallSite] = [];
+  empty_grid: [[TailCallSite]] = [];
+  def_call: TailCallSite = TailCallSite(apply_node: 0, region: 0, caller: #func(0), target: 0);
+  def_mg: OptMemberGroup = #none;
+  gc0 = loop i {
+    initial .acc: [[TailCallSite]] = [];
+    while i < g_count;
+    acc' = acc.push(empty_calls);
+  }.acc;
+  loop i {
+    initial .gc = gc0;
+    while i < tail_calls.len;
+    c = tail_calls[i] else #outOfBounds -> def_call;
+    t_gid = match member_group[c.target] else #outOfBounds -> def_mg { #some(g, _) -> g, #none -> -1 };
+    if t_gid >= 0 && t_gid < gc.len {
+      cur = gc[t_gid] else #outOfBounds -> empty_calls;
+      // Clear the slot first so `cur` is uniquely owned and the push below runs in place.
+      cleared = gc.set(t_gid, empty_calls) else #outOfBounds -> empty_grid;
+      gc' = cleared.set(t_gid, cur.push(c)) else #outOfBounds -> empty_grid;
+    };
+  }.gc
+}
+
+/// Returns `true` when [m] contains a `#portCall` node or an edge fact whose type carries port state.
+///
+/// Mirrors the inline `mod_has_state` scan of `contify_dom::reject_unsafe_state_groups`.
+local module_has_port_state(m: ZirModule) -> bool {
+  has_pc = loop i {
+    initial .found = false;
+    while i < m.nodes.len && !found;
+    is_pc = match get_node(m, i) {
+      #ok(nd) -> match nd.kind { #portCall(_, _) -> true, _ -> false },
+      #err(_) -> false,
+    };
+    if is_pc {
+      found' = true;
+    };
+  }.found;
+  if has_pc { true } else {
+    def_ef: EdgeFact = edge_fact_unknown();
+    loop i {
+      initial .found = false;
+      while i < m.edge_facts.len && !found;
+      ef = m.edge_facts[i] else #outOfBounds -> def_ef;
+      if type_has_state(ef.ty) {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Rejects candidate host groups whose port-state slots or results would violate single-consumption linearity
+/// under sentinel widening.
+///
+/// Mirrors `contify_dom::reject_unsafe_state_groups`.
+///
+/// ## Returns
+/// Tuple `(updated_skip_reason, rejected_any)`.
+reject_unsafe_state_groups(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  scc: SccSummary,
+  place_regions: [OptRegionId],
+  skip_reason: [OptSkipReason],
+) -> ([OptSkipReason], bool) {
+  if !module_has_port_state(m) { (skip_reason, false) } else {
+    real_slots = compute_real_param_slots(m, flow, skip_reason);
+    single_site = compute_single_call_sites(flow, scc, skip_reason);
+    collected = collect_host_entries(m.regions.len, flow.lambdas.len, scc, place_regions);
+    bucketed = bucket_group_edges(flow.tail_calls, collected.member_group, collected.entries.len);
+    group_calls = bucket_all_group_calls(flow.tail_calls, collected.member_group, collected.entries.len);
+    empty_calls: [TailCallSite] = [];
+    empty_sk: [OptSkipReason] = [];
+    def_ent: HostEntry = HostEntry(host_region: 0, members: []);
+    res = loop g_idx {
+      initial .sk = skip_reason;
+      initial .rejected = false;
+      while g_idx < collected.entries.len;
+      ent = collected.entries[g_idx] else #outOfBounds -> def_ent;
+      h_int = bucketed.has_internal[g_idx] else #outOfBounds -> false;
+      e_cs = bucketed.ext_calls[g_idx] else #outOfBounds -> empty_calls;
+      shape = group_control_shape(
+        m,
+        flow,
+        scc,
+        single_site,
+        collected.member_group,
+        h_int,
+        e_cs,
+        g_idx,
+        ent.host_region,
+        ent.members,
+      );
+      needs_sent = shape.kind == #thetaLoop || shape.has_direct_exit;
+      g_cs = group_calls[g_idx] else #outOfBounds -> empty_calls;
+      conflict = check_group_state_slots(
+        m,
+        flow.lambdas,
+        real_slots,
+        ent.host_region,
+        ent.members,
+        g_cs,
+        needs_sent,
+      );
+      if conflict {
+        sk1 = loop k {
+          initial .cur = sk;
+          while k < ent.members.len;
+          mid = ent.members[k] else #outOfBounds -> -1;
+          if mid >= 0 && mid < cur.len {
+            cur' = cur.set(mid, #some(#scopeConflict)) else #outOfBounds -> empty_sk;
+          };
+        }.cur;
+        sk' = sk1;
+        rejected' = true;
+      };
+    };
+    (res.sk, res.rejected)
+  }
+}

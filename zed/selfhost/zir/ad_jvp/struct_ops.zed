@@ -1,0 +1,284 @@
+//! Primitive operation JVP dispatcher, tuple handlers, and discrete pass-through rules
+//! (`zed/selfhost/zir/ad_jvp/struct_ops.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/struct_ops.rs 1-to-1: dispatches scalar continuous arithmetic
+//! (`arith`), array primitives (`array_ops`), tuple ops, record ops (`record_ops`), and all 23 discrete
+//! pass-through primitives.
+
+import zir.ad_jvp.arith.{emit_scalar_arith_jvp};
+
+import zir.ad_jvp.array_ops.{try_emit_array_prim_jvp};
+
+import zir.ad_jvp.carrier.{tangent_zir_type};
+
+import zir.ad_jvp.jvp_emit.{jb_emit_prim_ty, jb_expect_1};
+
+import zir.ad_jvp.record_ops.{emit_record_get_jvp, emit_record_make_jvp, emit_record_with_jvp};
+
+import zir.ad_jvp.shared.{OptScalarCarrier, scalar_carrier_of};
+
+import zir.ad_jvp.state.{DualOut, DualRes, JvpState, jvp_lookup_dual};
+
+import zir.ad_jvp.types.{UnsupportedPrimOpErr};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ops.{PrimOp};
+
+import span.types.{Span};
+
+/// Translates any `NodeKind::#prim(op)` node into its dual `(primal, tangent, tangent_type)`.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/struct_ops.rs::emit_prim_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [op]: primitive opcode [PrimOp].
+/// - [orig_inputs]: source operand `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_prim_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  op: PrimOp,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualRes = if is_scalar_arith_op(op) {
+  match infer_arith_carrier(st, orig_inputs, orig_out_fact.ty) {
+    #some(carrier) -> emit_scalar_arith_jvp(st, jvp_rid, orig_nid, op, carrier, orig_inputs, span),
+    #none -> #ok(emit_discrete_passthrough(st, jvp_rid, orig_nid, op, orig_inputs, orig_out_fact, span)),
+  }
+} else {
+  match try_emit_array_prim_jvp(st, jvp_rid, orig_nid, op, orig_inputs, orig_out_fact, span) {
+    #some(res) -> #ok(res),
+    #none -> emit_non_array_prim_jvp(st, jvp_rid, orig_nid, op, orig_inputs, orig_out_fact, span),
+  }
+};
+
+/// Dispatches tuple, record, and discrete pass-through primitives after scalar/array checks.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [op]: remaining [PrimOp].
+/// - [orig_inputs]: source operand `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+local emit_non_array_prim_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  op: PrimOp,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualRes = match op {
+  #tupleMake -> #ok(emit_tuple_make_jvp(st, jvp_rid, orig_nid, orig_inputs, orig_out_fact, span)),
+  #tupleGet(idx) -> #ok(emit_tuple_get_jvp(st, jvp_rid, orig_nid, idx, orig_inputs, orig_out_fact, span)),
+  #recordMake -> emit_record_make_jvp(st, jvp_rid, orig_nid, orig_inputs, orig_out_fact, span),
+  #recordGet(sym) -> #ok(emit_record_get_jvp(st, jvp_rid, orig_nid, sym, orig_inputs, orig_out_fact, span)),
+  #recordWith(sym) -> #ok(emit_record_with_jvp(st, jvp_rid, orig_nid, sym, orig_inputs, orig_out_fact, span)),
+  other -> if is_discrete_passthrough_op(other) {
+    #ok(emit_discrete_passthrough(st, jvp_rid, orig_nid, other, orig_inputs, orig_out_fact, span))
+  } else { #err(#unsupportedPrimOp(UnsupportedPrimOpErr(node: orig_nid, op: other))) },
+};
+
+/// Returns `true` iff [op] is one of the 7 scalar arithmetic primitives (`Add`..`Pow`).
+///
+/// ## Params
+/// - [op]: candidate [PrimOp].
+///
+/// ## Returns
+/// `true` for `#add`, `#sub`, `#mul`, `#div`, `#neg`, `#abs`, `#pow`.
+local is_scalar_arith_op(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #div -> true,
+  #neg -> true,
+  #abs -> true,
+  #pow -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [op] is one of the 23 discrete pass-through primitives.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/struct_ops.rs::is_discrete_passthrough_op` 1-to-1.
+///
+/// ## Params
+/// - [op]: candidate [PrimOp].
+///
+/// ## Returns
+/// `true` when [op] passes primals through with `#unit` tangent.
+local is_discrete_passthrough_op(op: PrimOp) -> bool = match op {
+  #arrayLen -> true,
+  #mod -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #shl -> true,
+  #shr -> true,
+  #atomWrap(_) -> true,
+  #atomTag -> true,
+  #atomPayload -> true,
+  #atomIs(_) -> true,
+  #isAnyAtom -> true,
+  _ -> false,
+};
+
+/// Infers the continuous `ScalarCarrier` from [out_ty] or the first operand's source edge fact.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_inputs]: source operand `ValueId`s.
+/// - [out_ty]: source output [ZirType].
+///
+/// ## Returns
+/// `#some(carrier)` when continuous, else `#none`.
+local infer_arith_carrier(
+  st: JvpState,
+  orig_inputs: [int],
+  out_ty: ZirType,
+) -> OptScalarCarrier = match scalar_carrier_of(out_ty) {
+  #some(c) -> #some(c),
+  #none -> if orig_inputs.len > 0 {
+    v0 = orig_inputs[0] else #outOfBounds -> -1;
+    match zir_edge_fact(st.src, v0) { #some(f) -> scalar_carrier_of(f.ty), #none -> #none }
+  } else { #none },
+};
+
+/// Emits a discrete pass-through primitive operating on primals with `#unit` tangent.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [_orig_nid]: source `NodeId`.
+/// - [op]: discrete [PrimOp].
+/// - [orig_inputs]: source operand `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut] with `#unit` tangent.
+local emit_discrete_passthrough(
+  st: JvpState,
+  jvp_rid: int,
+  _orig_nid: int,
+  op: PrimOp,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  primals = loop i {
+    initial .out: [int] = [];
+    while i < orig_inputs.len;
+    inp = orig_inputs[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, inp);
+    out' = out.push(d[0]);
+  }.out;
+  p_em = jb_emit_prim_ty(st.builder, jvp_rid, op, primals, orig_out_fact.ty, span);
+  DualOut(st: st with { builder = p_em[0] }, primal: p_em[1], tan: #unit, tan_ty: #unit)
+}
+
+/// Emits dual-number `TupleMake` pairing primal tuple with materialized tangent tuple.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [_orig_nid]: source `NodeId`.
+/// - [orig_inputs]: source element `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_tuple_make_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  _orig_nid: int,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  built = loop i {
+    initial .jb = st.builder;
+    initial .p_args: [int] = [];
+    initial .t_args: [int] = [];
+    initial .t_tys: [ZirType] = [];
+    while i < orig_inputs.len;
+    inp = orig_inputs[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, inp);
+    mat = materialize_tangent(jb, jvp_rid, d[1], d[2], span);
+    jb' = mat[0];
+    p_args' = p_args.push(d[0]);
+    t_args' = t_args.push(mat[1]);
+    t_tys' = t_tys.push(d[2]);
+  };
+  p_em = jb_emit_prim_ty(built.jb, jvp_rid, #tupleMake, built.p_args, orig_out_fact.ty, span);
+  tan_ty: ZirType = #tuple(built.t_tys);
+  t_em = jb_emit_prim_ty(p_em[0], jvp_rid, #tupleMake, built.t_args, tan_ty, span);
+  DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty:)
+}
+
+/// Emits dual-number `TupleGet(idx)` projecting primal element and tangent element.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [idx]: zero-based tuple slot.
+/// - [orig_inputs]: single-element tuple operand list.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_tuple_get_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  idx: int,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  ex = jb_expect_1(st.builder, orig_inputs, orig_nid, "TupleGet expects 1 input");
+  dt = jvp_lookup_dual(st, ex[1]);
+  p_em = jb_emit_prim_ty(ex[0], jvp_rid, #tupleGet(idx), [dt[0]], orig_out_fact.ty, span);
+  fallback = tangent_zir_type(orig_out_fact.ty);
+  elem_tan_ty = match dt[2] { #tuple(elems) -> elems[idx] else #outOfBounds -> fallback, _ -> fallback };
+  match dt[1] {
+    #zero -> DualOut(st: st with { builder = p_em[0] }, primal: p_em[1], tan: #zero, tan_ty: elem_tan_ty),
+    #unit -> DualOut(st: st with { builder = p_em[0] }, primal: p_em[1], tan: #unit, tan_ty: #unit),
+    #val(tv) -> {
+      t_em = jb_emit_prim_ty(p_em[0], jvp_rid, #tupleGet(idx), [tv], elem_tan_ty, span);
+      DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty: elem_tan_ty)
+    },
+  }
+}

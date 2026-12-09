@@ -1,0 +1,115 @@
+//! Keypath dependency collection of module validation.
+//!
+//! Mirrors: crates/zed-zir/src/validate_scope.rs (`build_node_keypath_deps`, `collect_keypath_deps`).
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{KeyStep, ValueKeyPath, key_step_dynamic_value};
+
+import zir.keypath_hash.{default_value_keypath};
+
+import zir.validate_arena.{get_value};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{ValueId};
+
+/// Groups the keypath dependencies of every node-output value by producer node as CSR tables, mirroring
+/// `build_node_keypath_deps` (dependencies keep keypath order within each node).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok((offsets, values))` with `offsets.len == nodes.len + 1`.
+///
+/// ## Fails
+/// `#valueOutOfBounds` for a keypath whose owner value is out of bounds.
+build_node_keypath_deps(m: ZirModule) -> #ok(([int], [ValueId])) | #err(ZirError) {
+  def_kp: ValueKeyPath = default_value_keypath();
+  rows = loop i {
+    initial .owners: [int] = [];
+    initial .deps: [[ValueId]] = [];
+    initial .counts = fill_ints(m.nodes.len, 0);
+    initial .err: #none | #some(ZirError) = #none;
+    while i < m.keypaths.len && is_none(err);
+    kp = m.keypaths[i] else #outOfBounds -> def_kp;
+    match get_value(m, kp.value) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok(owner) -> {
+        // Only node-output owners contribute; region parameters have no producer node.
+        node = match owner.origin { #nodeOutput(n, _) -> n, #regionParam(_, _) -> -1 };
+        d = if node >= 0 then collect_keypath_deps(kp) else [];
+        owners' = owners.push(node);
+        deps' = deps.push(d);
+        counts' = set_int(counts, node, get_int(counts, node, 0) + d.len);
+      },
+    };
+  };
+  match rows.err {
+    #some(e) -> #err(e),
+    #none -> {
+      sums = loop n {
+        initial .off: [int] = [0];
+        initial .cur: [int] = [];
+        initial .run = 0;
+        while n < m.nodes.len;
+        c = get_int(rows.counts, n, 0);
+        cur' = cur.push(run);
+        off' = off.push(run + c);
+        run' = run + c;
+      };
+      filled = loop k {
+        initial .vals = fill_ints(sums.run, -1);
+        initial .cur = sums.cur;
+        while k < rows.owners.len;
+        node = get_int(rows.owners, k, -1);
+        d: [ValueId] = rows.deps[k] else #outOfBounds -> [];
+        step = loop j {
+          initial .v = vals;
+          initial .c = cur;
+          while j < d.len;
+          pos = get_int(c, node, 0);
+          v' = set_int(v, pos, get_int(d, j, -1));
+          c' = set_int(c, node, pos + 1);
+        };
+        vals' = step.v;
+        cur' = step.c;
+      };
+      #ok((sums.off, filled.vals))
+    },
+  }
+}
+
+/// Returns the values a keypath entry depends on, mirroring `collect_keypath_deps`: the source value first
+/// (when present), then the dynamic value of each step in step order.
+///
+/// ## Params
+/// - [kp]: Keypath entry.
+///
+/// ## Returns
+/// Dependency values in visit order.
+collect_keypath_deps(kp: ValueKeyPath) -> [ValueId] {
+  base: [ValueId] = match kp.source { #some(src) -> [src], #none -> [] };
+  loop i {
+    initial .out = base;
+    while i < kp.keypath.steps.len;
+    step: KeyStep = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
+    out' = match key_step_dynamic_value(step) { #some(dep) -> out.push(dep), #none -> out };
+  }.out
+}
+
+/// Returns `true` when no error has been recorded.
+///
+/// ## Params
+/// - [err]: Running error slot.
+///
+/// ## Returns
+/// `true` for `#none`.
+local is_none(err: #none | #some(ZirError)) -> bool = match err { #none -> true, #some(_) -> false };

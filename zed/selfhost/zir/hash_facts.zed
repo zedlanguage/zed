@@ -1,0 +1,386 @@
+//! Node-kind, region-kind, port-op, and primitive-op α-invariant BLAKE3 hashing.
+//!
+//! Mirrors lines 207-494 of `crates/zed-zir/src/hash_facts.rs` in pure `SyntaxMode::DotAssign`. Leaf helpers
+//! (`hash_int`, `hash_const`, `hash_type`, `hash_domain`, `hash_edge_fact`) live in `zir.hash_facts_core` so
+//! peers import them acyclically without depending on `zir.par_fork_hash`.
+//!
+//! Mirrors: crates/zed-zir/src/hash_facts.rs.
+
+import zir.error.{ZirError};
+
+import zir.hash.sort_util.{SortedElseArm, sort_else_arms};
+
+import zir.hash.util.{default_region};
+
+import zir.hash_facts_core.{hash_const};
+
+import zir.intrinsics.{intrinsic_to_u16};
+
+import zir.ir.{Node, Region, RegionKind, ZirModule, zir_const_val, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, OptRegionId, PortOp, PrimOp};
+
+import zir.par_bool.{hash_par_bool_node};
+
+import zir.par_fork_hash.{hash_par_fork_or_dag_node};
+
+import zir.prim_meta.{prim_simple_meta};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{FramedHasher};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+/// Read-only context passed into [hash_node_kind] (`hash_facts.rs::NodeHashCtx`).
+///
+/// ## Fields
+/// - [module]: Enclosing [ZirModule].
+/// - [interner]: String interner for resolving symbol operands.
+/// - [region_digests]: Precomputed child `RegionId -> Digest` map.
+/// - [value_digests]: Precomputed `ValueId -> Digest` map for region parameters.
+/// - [func_digests]: Finalized `FuncId -> Digest` map for already-hashed SCCs.
+/// - [has_scc_ranks]: `true` when [scc_ranks] is active during recursive SCC hashing.
+/// - [scc_ranks]: Active `FuncId -> rank` map for peers in the current recursive SCC.
+/// - [current_func]: Optional `FuncId` currently being hashed (for self-call tag `4`).
+struct NodeHashCtx {
+  module: ZirModule,
+  interner: StringInterner,
+  region_digests: int ->? Digest,
+  value_digests: int ->? Digest,
+  func_digests: int ->? Digest,
+  has_scc_ranks: bool,
+  scc_ranks: int ->? int,
+  current_func: #none | #some(FuncId),
+}
+
+/// Looks up precomputed child region digest [child] or returns `#err(#regionOutOfBounds)`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [region_digests]: Memoized `RegionId -> Digest` map.
+/// - [child]: Child region handle.
+///
+/// ## Returns
+/// Child [Digest], or `#err(#regionOutOfBounds)`.
+local get_child(m: ZirModule, region_digests: int ->? Digest, child: RegionId) -> Digest | #err(ZirError) {
+  match region_digests.get(child) { #notFound -> #err(#regionOutOfBounds(child, m.regions.len)), d -> d }
+}
+
+/// Hashes a `#loadParam` node using its enclosing region's memoized parameter digest.
+///
+/// Mirrors `hash_facts.rs::hash_load_param`.
+///
+/// ## Params
+/// - [h]: Active structured hasher.
+/// - [ctx]: Read-only [NodeHashCtx].
+/// - [nid]: Node handle for diagnostics.
+/// - [region]: Enclosing region handle.
+/// - [index]: Zero-based parameter slot.
+///
+/// ## Returns
+/// Updated [FramedHasher], or `#err(ZirError)` on OOB region/param or scope violation.
+local hash_load_param(
+  h: FramedHasher,
+  ctx: NodeHashCtx,
+  nid: NodeId,
+  region: RegionId,
+  index: int,
+) -> FramedHasher | #err(ZirError) {
+  if region < 0 || region >= ctx.module.regions.len {
+    #err(#regionOutOfBounds(region, ctx.module.regions.len))
+  } else {
+    def_r: Region = default_region();
+    reg = ctx.module.regions[region] else #outOfBounds -> def_r;
+    if index < 0 || index >= reg.params.len {
+      #err(#paramIndexOutOfBounds(region, nid, index, reg.params.len))
+    } else {
+      param_vid = reg.params[index] else #outOfBounds -> -1;
+      match ctx.value_digests.get(param_vid) {
+        #notFound -> #err(#scopeViolation(param_vid, region, region, #some(nid))),
+        pd -> h.write_variant(10, hh -> hh.write_u32(index).write_digest(pd)),
+      }
+    }
+  }
+}
+
+/// Hashes an `#apply` call target (direct finalized, self-recursive, SCC peer, or indirect).
+///
+/// Mirrors `hash_facts.rs::hash_apply_target`.
+///
+/// ## Params
+/// - [h]: Active structured hasher.
+/// - [ctx]: Read-only [NodeHashCtx].
+/// - [target]: Direct or indirect [ApplyTarget].
+///
+/// ## Returns
+/// Updated [FramedHasher], or `#err(#funcOutOfBounds)` on unknown direct target.
+local hash_apply_target(h: FramedHasher, ctx: NodeHashCtx, target: ApplyTarget) -> FramedHasher
+  | #err(ZirError) {
+  match target {
+    #indirect -> h.write_tag(5),
+    #direct(fid) -> match ctx.func_digests.get(fid) {
+      #notFound -> if ctx.has_scc_ranks {
+        match ctx.scc_ranks.get(fid) {
+          #notFound -> #err(#funcOutOfBounds(fid, ctx.module.funcs.len)),
+          rank -> {
+            is_self = match ctx.current_func { #some(cur_fid) -> cur_fid == fid, #none -> false };
+            if is_self { h.write_tag(4) } else { h.write_variant(12, hh -> hh.write_u32(rank)) }
+          },
+        }
+      } else { #err(#funcOutOfBounds(fid, ctx.module.funcs.len)) },
+      d -> h.write_variant(3, hh -> hh.write_digest(d)),
+    },
+  }
+}
+
+/// Hashes a `#gamma` branch list under tag `6`.
+///
+/// Mirrors `hash_facts.rs::hash_gamma`.
+///
+/// ## Params
+/// - [h]: Active structured hasher.
+/// - [m]: Enclosing [ZirModule].
+/// - [region_digests]: Precomputed child region digests.
+/// - [branches]: Branch span in `m.region_pool`.
+///
+/// ## Returns
+/// Updated [FramedHasher], or `#err(ZirError)`.
+local hash_gamma(
+  h: FramedHasher,
+  m: ZirModule,
+  region_digests: int ->? Digest,
+  branches: IdSpan,
+) -> FramedHasher | #err(ZirError) {
+  match zir_region_pool_slice(m, branches) {
+    #none -> #err(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+    #some(slice) -> {
+      h0 = h.write_tag(6).write_u64(slice.len);
+      res = loop i {
+        initial .cur = h0;
+        initial .ok = true;
+        initial .bad_r = -1;
+        while i < slice.len && ok;
+        br = slice[i] else #outOfBounds -> -1;
+        match region_digests.get(br) {
+          #notFound -> {
+            ok' = false;
+            bad_r' = br;
+          },
+          d -> {
+            cur' = cur.write_digest(d);
+          },
+        };
+      };
+      if res.ok { res.cur } else { #err(#regionOutOfBounds(res.bad_r, m.regions.len)) }
+    },
+  }
+}
+
+/// Hashes an `#elseHandle` node under variant `8` with canonically sorted arms.
+///
+/// Mirrors `hash_facts.rs::hash_else_handle` byte-for-byte.
+///
+/// ## Params
+/// - [h]: Active structured hasher.
+/// - [m]: Enclosing [ZirModule].
+/// - [interner]: String interner for resolving arm atom names.
+/// - [region_digests]: Precomputed child region digests.
+/// - [body]: Guarded body region handle.
+/// - [arms]: Arm span in `m.else_arm_pool`.
+/// - [default_arm]: Optional wildcard fallback handler region.
+///
+/// ## Returns
+/// Updated [FramedHasher], or `#err(ZirError)`.
+local hash_else_handle(
+  h: FramedHasher,
+  m: ZirModule,
+  interner: StringInterner,
+  region_digests: int ->? Digest,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+) -> FramedHasher | #err(ZirError) {
+  match get_child(m, region_digests, body) {
+    #err(e) -> #err(e),
+    bd -> match zir_else_arms(m, arms) {
+      #none -> #err(#poolRangeOutOfBounds("else_arm_pool", arms.start, arms.len, m.else_arm_pool.len)),
+      #some(arm_slice) -> {
+        // Resolve every arm atom and handler digest, then sort canonically.
+        def_arm: ElseArm = ElseArm(atom: sym_id(0), handler: 0);
+        collected = loop i {
+          initial .out: [SortedElseArm] = [];
+          initial .ok = true;
+          initial .bad_r = -1;
+          while i < arm_slice.len && ok;
+          arm = arm_slice[i] else #outOfBounds -> def_arm;
+          match region_digests.get(arm.handler) {
+            #notFound -> {
+              ok' = false;
+              bad_r' = arm.handler;
+            },
+            hd -> {
+              out' = out.push(SortedElseArm(atom: interner_resolve_or_empty(interner, arm.atom), digest: hd));
+            },
+          };
+        };
+        if !collected.ok { #err(#regionOutOfBounds(collected.bad_r, m.regions.len)) } else {
+          def_res: #none | #some(Digest) | #err(ZirError) = match default_arm {
+            #none -> #none,
+            #some(def_r) -> match get_child(m, region_digests, def_r) { #err(e) -> #err(e), dd -> #some(dd) },
+          };
+          match def_res {
+            #err(e) -> #err(e),
+            def_opt -> {
+              sorted = sort_else_arms(collected.out);
+              def_sa: SortedElseArm = SortedElseArm(atom: "", digest: digest_zero());
+              h.write_variant(
+                8,
+                hh -> {
+                  h1 = hh
+                    .write_digest(bd)
+                    .write_slice(
+                      sorted.len,
+                      (c, i) -> {
+                        sa = sorted[i] else #outOfBounds -> def_sa;
+                        c.write_str(sa.atom).write_digest(sa.digest)
+                      },
+                    );
+                  match def_opt {
+                    #none -> h1.write_option(false, ho -> ho),
+                    #some(dd) -> h1.write_option(true, ho -> ho.write_digest(dd)),
+                  }
+                },
+              )
+            },
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Hashes a [RegionKind] tag (`0..=8`).
+///
+/// Mirrors `crates/zed-zir/src/hash_facts.rs::hash_region_kind`.
+///
+/// ## Params
+/// - [h]: Active structured hasher.
+/// - [kind]: Region structural kind.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+hash_region_kind(h: FramedHasher, kind: RegionKind) -> FramedHasher {
+  tag = match kind {
+    #function -> 0,
+    #lambda -> 1,
+    #gammaBranch -> 2,
+    #thetaBody -> 3,
+    #elseBody -> 4,
+    #elseHandler -> 5,
+    #parBoolBranch -> 6,
+    #parForkBranch -> 7,
+    #dagChunk -> 8,
+  };
+  h.write_tag(tag)
+}
+
+/// Hashes a [PortOp] discriminant tag (`0..=2`).
+///
+/// ## Params
+/// - [h]: Active structured hasher.
+/// - [op]: Port interaction opcode.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+local hash_port_op(h: FramedHasher, op: PortOp) -> FramedHasher {
+  tag = match op { #read -> 0, #push -> 1, #sync -> 2 };
+  h.write_tag(tag)
+}
+
+/// Hashes a [PrimOp] structurally, resolving symbol operands via [interner].
+///
+/// Mirrors `crates/zed-zir/src/hash_facts.rs::hash_prim_op` bit-for-bit across all 109 primitive operations.
+///
+/// ## Params
+/// - [h]: Active structured hasher.
+/// - [op]: Primitive operation.
+/// - [interner]: String interner for symbol payloads.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+hash_prim_op(h: FramedHasher, op: PrimOp, interner: StringInterner) -> FramedHasher {
+  match prim_simple_meta(op) {
+    #none -> match op {
+      #tupleGet(idx) -> h.write_variant(25, hh -> hh.write_u32(idx)),
+      #atomWrap(sym) -> h.write_variant(30, hh -> hh.write_str(interner_resolve_or_empty(interner, sym))),
+      #atomIs(sym) -> h.write_variant(33, hh -> hh.write_str(interner_resolve_or_empty(interner, sym))),
+      #recordGet(sym) -> h.write_variant(35, hh -> hh.write_str(interner_resolve_or_empty(interner, sym))),
+      #recordWith(sym) -> h.write_variant(36, hh -> hh.write_str(interner_resolve_or_empty(interner, sym))),
+      #targetHasIntrinsic(id) -> h.write_variant(90, hh -> hh.write_u32(intrinsic_to_u16(id))),
+      _ -> h,
+    },
+    meta -> h.write_tag(meta.tag),
+  }
+}
+
+/// Hashes a [Node]'s node kind using memoized child-region, parameter, and function digests.
+///
+/// Mirrors `crates/zed-zir/src/hash_facts.rs::hash_node_kind` bit-for-bit.
+///
+/// ## Params
+/// - [h]: Active structured hasher.
+/// - [ctx]: Read-only [NodeHashCtx].
+/// - [nid]: Node handle for diagnostics.
+/// - [node]: Full RVSDG [Node] record.
+///
+/// ## Returns
+/// Updated [FramedHasher], or `#err(ZirError)` on invalid references.
+hash_node_kind(h: FramedHasher, ctx: NodeHashCtx, nid: NodeId, node: Node) -> FramedHasher | #err(ZirError) {
+  m = ctx.module;
+  it = ctx.interner;
+  match node.kind {
+    #constVal(cid) -> match zir_const_val(m, cid) {
+      #none -> #err(#constOutOfBounds(cid, m.consts.len)),
+      #some(c) -> h.write_variant(0, hh -> hash_const(hh, c, it)),
+    },
+    #prim(op) -> h.write_variant(1, hh -> hash_prim_op(hh, op, it)),
+    #lambda(body, param_count, result_count) -> match get_child(m, ctx.region_digests, body) {
+      #err(e) -> #err(e),
+      bd -> { h.write_variant(2, hh -> hh.write_digest(bd).write_u32(param_count).write_u32(result_count)) },
+    },
+    #apply(target) -> hash_apply_target(h, ctx, target),
+    #gamma(branches) -> hash_gamma(h, m, ctx.region_digests, branches),
+    #parBool(op, full_scan, branches) -> hash_par_bool_node(
+      h,
+      m,
+      ctx.region_digests,
+      op,
+      full_scan,
+      branches,
+    ),
+    #parFork(_, _, _, _) -> hash_par_fork_or_dag_node(h, m, ctx.region_digests, node.kind),
+    #dagSchedule(_, _, _) -> hash_par_fork_or_dag_node(h, m, ctx.region_digests, node.kind),
+    #theta(body) -> match get_child(m, ctx.region_digests, body) {
+      #err(e) -> #err(e),
+      bd -> h.write_variant(7, hh -> hh.write_digest(bd)),
+    },
+    #elseHandle(body, arms, default_arm) -> hash_else_handle(
+      h,
+      m,
+      it,
+      ctx.region_digests,
+      body,
+      arms,
+      default_arm,
+    ),
+    #portCall(port, op) -> h.write_variant(
+      9,
+      hh -> hash_port_op(hh.write_str(interner_resolve_or_empty(it, port)), op),
+    ),
+    #loadParam(index) -> hash_load_param(h, ctx, nid, node.region, index),
+    #returnNode -> h.write_tag(11),
+  }
+}

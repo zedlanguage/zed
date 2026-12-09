@@ -1,0 +1,489 @@
+//! Boundary representation pair checks and the else-handle, parallel-fork, and DAG-schedule boundary checks.
+//!
+//! Mirrors: crates/zed-zir/src/validate/repr.rs (`repr_conflict`, `val_repr`, `check_repr_pair`,
+//! `check_val_slices`, `check_val_pair_opt`, `check_else_reprs`, `check_else_handler_reprs`,
+//! `check_par_fork_reprs`, `check_dag_reprs`). The node dispatch lives in `zir.validate.repr`.
+
+import zir.error.{ZirError};
+
+import zir.facts.{ValueRepr};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.ir.{Region, ZirModule, zir_dag_schedule_plan, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, ForkMode, IdSpan, JoinMode, OptRegionId};
+
+import zir.par_fork.{DagChunkMeta, DagOutputSource, DagSchedulePlan, work_quantum_zero};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+/// Optional value handle (Rust `Option<ValueId>`).
+///
+/// ## Variants
+/// - [#none]: No value.
+/// - [#some]: The value handle.
+type OptValueId = #none | #some(ValueId);
+
+/// Empty region returned for an out-of-range read that the bounds check already excludes.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Empty chunk descriptor returned for an out-of-range read that the bounds check already excludes.
+local empty_chunk_meta() -> DagChunkMeta = DagChunkMeta(
+  region: 0,
+  quantum: work_quantum_zero(),
+  heft_rank: 0,
+  lpt_rank: 0,
+  heft_lane: 0,
+  input_sources: [],
+  result_count: 0,
+);
+
+/// Returns the region [rid] of [m], or `#none` when out of range (Rust `module.regions.get(rid)`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region handle.
+///
+/// ## Returns
+/// `#some(region)` or `#none`.
+region_at(m: ZirModule, rid: RegionId) -> #none | #some(Region) = if rid >= 0 && rid < m.regions.len {
+  #some(m.regions[rid] else #outOfBounds -> empty_region())
+} else { #none };
+
+/// Returns the first result of region [rid], or `#none` (Rust
+/// `regions.get(br).and_then(|r| r.results.first())`).
+local first_result(m: ZirModule, rid: RegionId) -> OptValueId = match region_at(m, rid) {
+  #none -> #none,
+  #some(r) -> if r.results.len > 0 { #some(get_int(r.results, 0, 0)) } else { #none },
+};
+
+/// Returns result [ridx] of chunk [chunk] of [plan], or `#none` when any index is out of range.
+local chunk_result(m: ZirModule, plan: DagSchedulePlan, chunk: int, ridx: int) -> OptValueId {
+  if chunk < 0 || chunk >= plan.chunks.len { #none } else {
+    meta = plan.chunks[chunk] else #outOfBounds -> empty_chunk_meta();
+    match region_at(m, meta.region) {
+      #none -> #none,
+      #some(r) -> if ridx >= 0 && ridx < r.results.len { #some(get_int(r.results, ridx, 0)) } else { #none },
+    }
+  }
+}
+
+/// Returns `true` iff [outer] and [inner] pair an unboxed scalar with a heap RC object.
+///
+/// ## Params
+/// - [outer]: Outer edge `ValueRepr`.
+/// - [inner]: Inner edge `ValueRepr`.
+///
+/// ## Returns
+/// `true` for `(#heapRc, #unboxedScalar)` or `(#unboxedScalar, #heapRc)`.
+local repr_conflict(outer: ValueRepr, inner: ValueRepr) -> bool = match outer {
+  #heapRc -> match inner { #unboxedScalar -> true, _ -> false },
+  #unboxedScalar -> match inner { #heapRc -> true, _ -> false },
+  #mixed -> false,
+};
+
+/// Resolves the runtime `ValueRepr` of [vid], defaulting to `#mixed` when it has no edge fact.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [vid]: SSA value handle.
+///
+/// ## Returns
+/// Resolved `ValueRepr`.
+val_repr(m: ZirModule, vid: ValueId) -> ValueRepr = match zir_edge_fact(m, vid) {
+  #some(f) -> edge_fact_value_repr(f),
+  #none -> #mixed,
+};
+
+/// Checks one `(outer, inner)` representation pair.
+///
+/// ## Params
+/// - [region]: Enclosing `RegionId`.
+/// - [node]: Boundary `NodeId`.
+/// - [role]: Boundary role label.
+/// - [slot]: Zero-based slot index.
+/// - [outer]: Outer representation.
+/// - [inner]: Inner representation.
+///
+/// ## Returns
+/// `#ok`, or `#err(#boundaryReprMismatch(...))` on a conflict.
+check_repr_pair(
+  region: RegionId,
+  node: NodeId,
+  role: Utf8String,
+  slot: int,
+  outer: ValueRepr,
+  inner: ValueRepr,
+) -> #ok | #err(ZirError) = if repr_conflict(outer, inner) {
+  #err(#boundaryReprMismatch(region, node, role, slot, outer, inner))
+} else { #ok };
+
+/// Checks pairwise `ValueRepr` compatibility across the common prefix of [outer_vals] and [inner_vals].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [region]: Enclosing `RegionId`.
+/// - [node]: Boundary `NodeId`.
+/// - [role]: Diagnostic role label.
+/// - [outer_vals]: Outer value slice.
+/// - [inner_vals]: Inner value slice.
+///
+/// ## Returns
+/// `#ok`, or the first `#err(ZirError)`.
+check_val_slices(
+  m: ZirModule,
+  region: RegionId,
+  node: NodeId,
+  role: Utf8String,
+  outer_vals: [ValueId],
+  inner_vals: [ValueId],
+) -> #ok | #err(ZirError) {
+  n = min(outer_vals.len, inner_vals.len);
+  loop slot {
+    initial .res: #ok | #err(ZirError) = #ok;
+    while slot < n && match res { #ok -> true, _ -> false };
+    ov = get_int(outer_vals, slot, 0);
+    iv = get_int(inner_vals, slot, 0);
+    res' = check_repr_pair(region, node, role, slot, val_repr(m, ov), val_repr(m, iv));
+  }.res
+}
+
+/// Checks a pair of optional value handles, doing nothing unless both are present.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [region]: Enclosing `RegionId`.
+/// - [node]: Boundary `NodeId`.
+/// - [role]: Diagnostic role label.
+/// - [slot]: Slot index.
+/// - [outer_v]: Optional outer value.
+/// - [inner_v]: Optional inner value.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+local check_val_pair_opt(
+  m: ZirModule,
+  region: RegionId,
+  node: NodeId,
+  role: Utf8String,
+  slot: int,
+  outer_v: OptValueId,
+  inner_v: OptValueId,
+) -> #ok | #err(ZirError) = match outer_v {
+  #none -> #ok,
+  #some(ov) -> match inner_v {
+    #none -> #ok,
+    #some(iv) -> check_repr_pair(region, node, role, slot, val_repr(m, ov), val_repr(m, iv)),
+  },
+};
+
+/// Verifies `#elseHandle` body and handler boundary representations.
+///
+/// A slot-0 body result whose fact type is a known failure atom that some arm or the default arm catches is
+/// skipped: it never flows to the outer output.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: ElseHandle `NodeId`.
+/// - [body]: Body region.
+/// - [arms]: Arm pool span.
+/// - [default_arm]: Optional default handler region.
+/// - [inputs]: Node inputs.
+/// - [outputs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+check_else_reprs(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) {
+  empty_a: [ElseArm] = [];
+  arm_slice: [ElseArm] = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a };
+  body_res = match region_at(m, body) {
+    #none -> #ok,
+    #some(breg) -> match check_val_slices(m, rid, nid, "else-body-param", inputs, breg.params) {
+      #err(e) -> #err(e),
+      #ok -> {
+        n = min(outputs.len, breg.results.len);
+        loop slot {
+          initial .res: #ok | #err(ZirError) = #ok;
+          while slot < n && match res { #ok -> true, _ -> false };
+          ov = get_int(outputs, slot, 0);
+          iv = get_int(breg.results, slot, 0);
+          caught_atom = slot == 0 && is_caught_else_atom(m, iv, default_arm, arm_slice);
+          if !caught_atom {
+            res' = check_repr_pair(rid, nid, "else-body-result", slot, val_repr(m, ov), val_repr(m, iv));
+          };
+        }.res
+      },
+    },
+  };
+  match body_res {
+    #err(e) -> #err(e),
+    #ok -> {
+      arm_res = loop i {
+        initial .res: #ok | #err(ZirError) = #ok;
+        while i < arm_slice.len && match res { #ok -> true, _ -> false };
+        arm = arm_slice[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+        res' = check_else_handler_reprs(m, rid, nid, arm.handler, inputs, outputs);
+      }.res;
+      match arm_res {
+        #err(e) -> #err(e),
+        #ok -> match default_arm {
+          #none -> #ok,
+          #some(def_rid) -> check_else_handler_reprs(m, rid, nid, def_rid, inputs, outputs),
+        },
+      }
+    },
+  }
+}
+
+/// Returns `true` when [iv] has fact type `#atomSym(atom)` and [default_arm] is present or some arm catches
+/// `atom`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [iv]: Slot-0 body result value.
+/// - [default_arm]: Optional default handler region.
+/// - [arms]: Explicit handler arms.
+///
+/// ## Returns
+/// `true` iff [iv] is a statically caught failure atom.
+local is_caught_else_atom(
+  m: ZirModule,
+  iv: ValueId,
+  default_arm: OptRegionId,
+  arms: [ElseArm],
+) -> bool = match zir_edge_fact(m, iv) {
+  #none -> false,
+  #some(f) -> match f.ty {
+    #atomSym(atom) -> match default_arm {
+      #some(_) -> true,
+      #none -> loop i {
+        initial .hit = false;
+        while i < arms.len && !hit;
+        arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+        hit' = arm.atom.raw == atom.raw;
+      }.hit,
+    },
+    _ -> false,
+  },
+};
+
+/// Checks forwarded params (all but the first) and results for one else handler region.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: ElseHandle `NodeId`.
+/// - [handler]: Handler `RegionId`.
+/// - [inputs]: Outer inputs.
+/// - [outputs]: Outer outputs.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+local check_else_handler_reprs(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  handler: RegionId,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) = match region_at(m, handler) {
+  #none -> #ok,
+  #some(hreg) -> match check_val_slices(
+    m,
+    rid,
+    nid,
+    "else-arm-param",
+    inputs,
+    slice_ints(hreg.params, 1, hreg.params.len),
+  ) {
+    #err(e) -> #err(e),
+    #ok -> check_val_slices(m, rid, nid, "else-arm-result", outputs, hreg.results),
+  },
+};
+
+/// Checks forwarded params of every `#parFork` branch, then the outputs against branch results by join mode.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: ParFork `NodeId`.
+/// - [join_mode]: Join semantics.
+/// - [fork_mode]: Fork mode (`#guarded` adds a leading guard input).
+/// - [branches]: Branch pool span.
+/// - [inputs]: Node inputs.
+/// - [outputs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+check_par_fork_reprs(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  branches: IdSpan,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) {
+  fwd_off = match fork_mode { #guarded -> 1, _ -> 0 };
+  fwd = slice_ints(inputs, fwd_off, inputs.len);
+  empty_r: [RegionId] = [];
+  br_ids: [RegionId] = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_r };
+  p_res = loop i {
+    initial .res: #ok | #err(ZirError) = #ok;
+    while i < br_ids.len && match res { #ok -> true, _ -> false };
+    res' = match region_at(m, get_int(br_ids, i, 0)) {
+      #none -> #ok,
+      #some(breg) -> check_val_slices(m, rid, nid, "par-fork-param", fwd, breg.params),
+    };
+  }.res;
+  match p_res {
+    #err(e) -> #err(e),
+    #ok -> match join_mode {
+      #all -> loop slot {
+        initial .res: #ok | #err(ZirError) = #ok;
+        while slot < min(outputs.len, br_ids.len) && match res { #ok -> true, _ -> false };
+        out_v: OptValueId = #some(get_int(outputs, slot, 0));
+        res' = check_val_pair_opt(
+          m,
+          rid,
+          nid,
+          "par-fork-result",
+          slot,
+          out_v,
+          first_result(m, get_int(br_ids, slot, 0)),
+        );
+      }.res,
+      _ -> {
+        skip = match join_mode { #speculativeSelect -> 1, _ -> 0 };
+        out0: OptValueId = if outputs.len > 0 { #some(get_int(outputs, 0, 0)) } else { #none };
+        loop i {
+          initial .res: #ok | #err(ZirError) = #ok;
+          while skip + i < br_ids.len && match res { #ok -> true, _ -> false };
+          res' = check_val_pair_opt(
+            m,
+            rid,
+            nid,
+            "par-fork-result",
+            0,
+            out0,
+            first_result(m, get_int(br_ids, skip + i, 0)),
+          );
+        }.res
+      },
+    },
+  }
+}
+
+/// Checks `#dagSchedule` chunk params against their sources, then the node outputs against chunk results.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: DagSchedule `NodeId`.
+/// - [fork_mode]: Fork mode (`#guarded` adds a leading guard input).
+/// - [schedule_idx]: Index of the attached schedule plan.
+/// - [inputs]: Node inputs.
+/// - [outputs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+check_dag_reprs(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  fork_mode: ForkMode,
+  schedule_idx: int,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) = match zir_dag_schedule_plan(m, schedule_idx) {
+  #none -> #ok,
+  #some(plan) -> {
+    fwd_off = match fork_mode { #guarded -> 1, _ -> 0 };
+    fwd = slice_ints(inputs, fwd_off, inputs.len);
+    c_res = loop ci {
+      initial .res: #ok | #err(ZirError) = #ok;
+      while ci < plan.chunks.len && match res { #ok -> true, _ -> false };
+      meta = plan.chunks[ci] else #outOfBounds -> empty_chunk_meta();
+      res' = check_dag_chunk(m, rid, nid, plan, meta, fwd);
+    }.res;
+    match c_res {
+      #err(e) -> #err(e),
+      #ok -> loop oi {
+        initial .res: #ok | #err(ZirError) = #ok;
+        while oi < min(outputs.len, plan.output_sources.len) && match res { #ok -> true, _ -> false };
+        src = plan.output_sources[oi] else #outOfBounds -> DagOutputSource(chunk_idx: -1, result_idx: -1);
+        out_v: OptValueId = #some(get_int(outputs, oi, 0));
+        res' = check_val_pair_opt(
+          m,
+          rid,
+          nid,
+          "dag-schedule-result",
+          oi,
+          out_v,
+          chunk_result(m, plan, src.chunk_idx, src.result_idx),
+        );
+      }.res,
+    }
+  },
+};
+
+/// Checks each param of one DAG chunk against its outer input or producer chunk result.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: DagSchedule `NodeId`.
+/// - [plan]: The schedule plan.
+/// - [meta]: The chunk descriptor.
+/// - [fwd]: Forwarded outer inputs.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+local check_dag_chunk(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  plan: DagSchedulePlan,
+  meta: DagChunkMeta,
+  fwd: [ValueId],
+) -> #ok | #err(ZirError) {
+  empty_v: [ValueId] = [];
+  params: [ValueId] = match region_at(m, meta.region) { #some(r) -> r.params, #none -> empty_v };
+  loop pi {
+    initial .res: #ok | #err(ZirError) = #ok;
+    while pi < min(meta.input_sources.len, params.len) && match res { #ok -> true, _ -> false };
+    src = meta.input_sources[pi] else #outOfBounds -> #outerInput(-1);
+    param_v: OptValueId = #some(get_int(params, pi, 0));
+    res' = match src {
+      #outerInput(slot) -> {
+        src_v: OptValueId = if slot >= 0 && slot < fwd.len { #some(get_int(fwd, slot, 0)) } else { #none };
+        check_val_pair_opt(m, rid, nid, "dag-chunk-param", pi, src_v, param_v)
+      },
+      #chunkOutput(chunk, result_idx) -> check_val_pair_opt(
+        m,
+        rid,
+        nid,
+        "dag-chunk-edge",
+        pi,
+        chunk_result(m, plan, chunk, result_idx),
+        param_v,
+      ),
+    };
+  }.res
+}

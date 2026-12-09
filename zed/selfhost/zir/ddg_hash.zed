@@ -1,0 +1,232 @@
+//! Canonical, order-independent alpha-invariant BLAKE3 hashing of `ZirModule.ddg_ranks` and of the attached
+//! specialized ZIR plans (`F-13`, `F-15`).
+//!
+//! Mirrors `crates/zed-zir/src/ddg_hash.rs` in pure `SyntaxMode::DotAssign`. Every value reference is hashed
+//! through the finalized module value digests, never through a raw `ValueId`.
+//!
+//! Mirrors: crates/zed-zir/src/ddg_hash.rs
+
+import zir.ddg_rank.{ValueDdgRank, ddg_edge_rank_tag};
+
+import zir.frames_hash.{compute_frame_window_digest};
+
+import zir.intrinsics_tiers_mod.{mix_intrinsics_digest};
+
+import zir.ir.{ZirModule, zir_has_attached_plans};
+
+import zir.par_fork_hash.{mix_par_fork_plans_digest};
+
+import zir.hash.sort_util.{sort_digests};
+
+import zir.patch_hash.{compute_patch_plan_alpha_digest, compute_splice_plan_alpha_digest};
+
+import zir.stream_ir_hash.{compute_stream_plan_digest};
+
+import zir.theta_hash.{compute_theta_plan_digest};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import intern.interner.{StringInterner};
+
+/// Domain tag of one [ValueDdgRank] entry digest.
+///
+/// ## Returns
+/// `0x58`.
+local tag_value_ddg_rank() -> int {
+  88
+}
+
+/// Domain tag of the module DDG-rank mix.
+///
+/// ## Returns
+/// `0x14`.
+local tag_module_ddg_ranks() -> int {
+  20
+}
+
+/// Domain tag of the module attached-plan mix.
+///
+/// ## Returns
+/// `0x13`.
+local tag_module_attached_plans() -> int {
+  19
+}
+
+/// Writes an optional value digest as a framed option.
+///
+/// ## Params
+/// - [h]: Hasher.
+/// - [value_digests]: Finalized value digests.
+/// - [vid]: Value to look up, or `-1` for none.
+///
+/// ## Returns
+/// Updated hasher; a value without a digest is written as `None`.
+local write_opt_value_digest(h: FramedHasher, value_digests: int ->? Digest, vid: int) -> FramedHasher {
+  match value_digests.get(vid) {
+    #notFound -> h.write_option(false, hn -> hn),
+    d -> h.write_option(true, hh -> hh.write_digest(d)),
+  }
+}
+
+/// Computes the alpha-invariant digest of one [ValueDdgRank] entry from the finalized value digests.
+///
+/// Mirrors `crates/zed-zir/src/ddg_hash.rs::hash_ddg_rank_entry`.
+///
+/// ## Params
+/// - [entry]: DDG rank entry.
+/// - [value_digests]: Finalized value digests.
+///
+/// ## Returns
+/// Entry digest.
+local hash_ddg_rank_entry(entry: ValueDdgRank, value_digests: int ->? Digest) -> Digest {
+  h0 = write_opt_value_digest(hasher_new(#zir).write_tag(tag_value_ddg_rank()), value_digests, entry.value);
+  // A source without a value digest hashes the same as no source.
+  src = match entry.source { #none -> -1, #some(s) -> s };
+  h1 = write_opt_value_digest(h0, value_digests, src).write_tag(ddg_edge_rank_tag(entry.edge_rank));
+  h2 = match entry.edge_rank {
+    #tier1Static -> h1,
+    #tier2BranchInduced -> h1,
+    #tier2VersionedRead(ver_epoch) -> h1.write_u64(ver_epoch),
+    #tier2DisjointWrite(witness_id) -> h1.write_u32(witness_id),
+    #tier3GenLag(min_lag, max_window) -> h1.write_u32(min_lag).write_u32(max_window),
+    #tier3Hyperplane(schedule_id) -> h1.write_u32(schedule_id),
+    #tier3RecCall(scc_id) -> h1.write_u32(scc_id),
+    #tier3WaveDelay(delta_scope, min_delay) -> h1.write_u32(delta_scope).write_u32(min_delay),
+  };
+  h2.write_u64(entry.version_rank.epoch).write_u64(entry.version_rank.step).finish
+}
+
+/// Writes `len` as `u64` followed by every digest of [ds].
+///
+/// ## Params
+/// - [h]: Hasher.
+/// - [ds]: Digests to write.
+///
+/// ## Returns
+/// Updated hasher.
+local write_digest_list(h: FramedHasher, ds: [Digest]) -> FramedHasher {
+  loop i {
+    initial .acc = h.write_u64(ds.len);
+    while i < ds.len;
+    acc' = acc.write_digest(ds[i] else #outOfBounds -> digest_zero());
+  }.acc
+}
+
+/// Mixes `module.ddg_ranks` into [base_digest] canonically and independently of entry order.
+///
+/// Mirrors `crates/zed-zir/src/ddg_hash.rs::mix_ddg_ranks_digest`.
+///
+/// ## Params
+/// - [base_digest]: Digest to extend.
+/// - [m]: Module.
+/// - [value_digests]: Finalized value digests.
+///
+/// ## Returns
+/// [base_digest] unchanged when the module has no DDG ranks, otherwise the mixed digest.
+local mix_ddg_ranks_digest(base_digest: Digest, m: ZirModule, value_digests: int ->? Digest) -> Digest {
+  if m.ddg_ranks.len == 0 { base_digest } else {
+    entries = loop i {
+      initial .acc: [Digest] = [];
+      while i < m.ddg_ranks.len;
+      acc' = match m.ddg_ranks[i] {
+        #outOfBounds -> acc,
+        e -> acc.push(hash_ddg_rank_entry(e, value_digests)),
+      };
+    }.acc;
+    h0 = hasher_new(#zir).write_tag(tag_module_ddg_ranks()).write_digest(base_digest);
+    write_digest_list(h0, sort_digests(entries)).finish
+  }
+}
+
+/// Hashes every attached plan table of [m] into [with_ranks].
+///
+/// ## Params
+/// - [with_ranks]: Digest after the DDG-rank mix.
+/// - [m]: Module with at least one attached plan.
+/// - [interner]: StringInterner resolving plan symbols.
+/// - [value_digests]: Finalized value digests.
+/// - [func_digests]: Finalized function digests.
+///
+/// ## Returns
+/// Mixed digest.
+local mix_attached_plans(
+  with_ranks: Digest,
+  m: ZirModule,
+  interner: StringInterner,
+  value_digests: int ->? Digest,
+  func_digests: int ->? Digest,
+) -> Digest {
+  theta = loop i {
+    initial .acc: [Digest] = [];
+    while i < m.theta_plans.len;
+    acc' = match m.theta_plans[i] {
+      #outOfBounds -> acc,
+      p -> acc.push(compute_theta_plan_digest(p, interner)),
+    };
+  }.acc;
+  frames = loop i {
+    initial .acc: [Digest] = [];
+    while i < m.frame_plans.len;
+    acc' = match m.frame_plans[i] {
+      #outOfBounds -> acc,
+      p -> acc.push(compute_frame_window_digest(p, interner)),
+    };
+  }.acc;
+  patches = loop i {
+    initial .acc: [Digest] = [];
+    while i < m.patch_plans.len;
+    acc' = match m.patch_plans[i] {
+      #outOfBounds -> acc,
+      p -> acc.push(compute_patch_plan_alpha_digest(p, interner, value_digests, func_digests)),
+    };
+  }.acc;
+  splices = loop i {
+    initial .acc: [Digest] = [];
+    while i < m.splice_plans.len;
+    acc' = match m.splice_plans[i] {
+      #outOfBounds -> acc,
+      p -> acc.push(compute_splice_plan_alpha_digest(p, interner, value_digests, func_digests)),
+    };
+  }.acc;
+  streams = loop i {
+    initial .acc: [Digest] = [];
+    while i < m.stream_plans.len;
+    acc' = match m.stream_plans[i] { #outOfBounds -> acc, p -> acc.push(compute_stream_plan_digest(p)) };
+  }.acc;
+  // Plan tables keep their stored order; each table is prefixed by its length.
+  h0 = hasher_new(#zir).write_tag(tag_module_attached_plans()).write_digest(with_ranks);
+  h1 = write_digest_list(write_digest_list(write_digest_list(h0, theta), frames), patches);
+  write_digest_list(write_digest_list(h1, splices), streams).finish
+}
+
+/// Combines a base module digest with the DDG ranks, the attached plans, the `#parFork` plans, and the
+/// intrinsic tier tables of [m].
+///
+/// Mirrors `crates/zed-zir/src/ddg_hash.rs::mix_ddg_and_attached_plans_digest`. Dynamic patch and splice
+/// handles are committed through value and function digests, never raw arena ids. With no DDG ranks and no
+/// attached plans the first two stages return their input unchanged.
+///
+/// ## Params
+/// - [base_digest]: Base module digest.
+/// - [m]: Module.
+/// - [interner]: StringInterner resolving plan symbols.
+/// - [value_digests]: Finalized value digests.
+/// - [func_digests]: Finalized function digests.
+///
+/// ## Returns
+/// Mixed module digest.
+mix_ddg_and_attached_plans_digest(
+  base_digest: Digest,
+  m: ZirModule,
+  interner: StringInterner,
+  value_digests: int ->? Digest,
+  func_digests: int ->? Digest,
+) -> Digest {
+  with_ranks = mix_ddg_ranks_digest(base_digest, m, value_digests);
+  with_plans = if zir_has_attached_plans(m) {
+    mix_attached_plans(with_ranks, m, interner, value_digests, func_digests)
+  } else { with_ranks };
+  mix_intrinsics_digest(mix_par_fork_plans_digest(with_plans, m, value_digests), m)
+}

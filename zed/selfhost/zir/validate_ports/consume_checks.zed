@@ -1,0 +1,449 @@
+//! Callees-first function ordering, region value partitioning, and result-slot and exit checks for
+//! `mustConsume` verification, mirroring `order_func_roots_callees_first`, `partition_region_vals`,
+//! `check_exposed_outputs`, `record_slot_mismatch`, `check_val_slice_agreement`, `check_slot_agreement`, and
+//! `check_exit_returns` from `crates/zed-zir/src/validate_ports/consume_graph.rs`, plus
+//! `collect_and_check_region_slots` from `crates/zed-zir/src/validate_ports/consume_ctrl.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/consume_graph.rs,
+//! crates/zed-zir/src/validate_ports/consume_ctrl.rs.
+
+import zir.validate_arena.{ChildRegionRef, child_region_list};
+
+import zir.validate_ports.consume_types.{
+  ConsumeViolation,
+  ReadCtx,
+  Site,
+  ValSet,
+  read_ctx_record,
+  read_ctx_spec_of,
+};
+
+import zir.validate_ports.state_graph_ext.{canon_val, node_get, value_get};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.hash.util.{default_func_def, default_region};
+
+/// Walks every region reachable from [body] that no earlier function claimed, recording [fidx] as its owner
+/// and collecting direct callees in visit order (the region loop of `order_func_roots_callees_first`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [fidx]: Owning function index.
+/// - [body]: Function body region.
+/// - [owner0]: Owner function per region (`-1` = unclaimed).
+///
+/// ## Returns
+/// Pair `(next_owner, callees)`.
+local claim_func_regions(m: ZirModule, fidx: int, body: RegionId, owner0: [int]) -> ([int], [int]) {
+  (owner, cl, _stk) = loop _step {
+    initial owner = owner0;
+    initial cl: [int] = [];
+    initial stk: [RegionId] = [body];
+    while stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> (stk, -1);
+    // A region already claimed (or out of range) is skipped, like `reg_owner[rid] != usize::MAX`.
+    if get_int(owner, rid, 0) != -1 {
+      stk' = rest;
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      (cl', stk') = loop ni {
+        initial cl2 = cl;
+        initial st2 = rest;
+        while ni < reg.nodes.len;
+        (cl2', st2') = match node_get(m, get_int(reg.nodes, ni, -1)) {
+          #none -> (cl2, st2),
+          #some(n) -> {
+            cl3 = match n.kind {
+              #apply(target) -> match target { #direct(f) -> cl2.push(f), #indirect -> cl2 },
+              _ -> cl2,
+            };
+            (cl3, push_child_regions(child_region_list(m, n.kind), st2))
+          },
+        };
+        (cl2, st2)
+      };
+      owner' = set_int(owner, rid, fidx);
+    };
+    (owner, cl, stk)
+  };
+  (owner, cl)
+}
+
+/// Pushes every child region onto [stk] in visit order.
+///
+/// ## Params
+/// - [kids]: Child region references.
+/// - [stk]: Region stack.
+///
+/// ## Returns
+/// The extended stack.
+local push_child_regions(kids: [ChildRegionRef], stk: [RegionId]) -> [RegionId] = loop i {
+  initial s = stk;
+  while i < kids.len;
+  k = kids[i] else #outOfBounds -> ChildRegionRef(region: -1, expected_kind: #function);
+  s' = s.push(k.region);
+  s
+};
+
+/// Function DFS frame: `expanded` is `false` on entry and `true` on post-order exit.
+///
+/// ## Fields
+/// - [fidx]: Function index.
+/// - [expanded]: Post-order exit flag.
+local struct FnFrame { fidx: int, expanded: bool }
+
+/// Runs one iterative post-order DFS over the direct call graph from [start].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [callees]: Direct callee list per function.
+/// - [start]: Root function index.
+/// - [vis0]: Visited flags.
+/// - [ord0]: Body regions emitted so far.
+///
+/// ## Returns
+/// Pair `(visited, order)`.
+local func_postorder_from(m: ZirModule, callees: [[int]], start: int, vis0: [bool], ord0: [RegionId]) -> (
+  [bool],
+  [RegionId],
+) {
+  (vis, ord, _stk) = loop _step {
+    initial vis = vis0;
+    initial ord = ord0;
+    initial stk: [FnFrame] = [FnFrame(fidx: start, expanded: false)];
+    while stk.len > 0;
+    (rest, fr) = stk.pop() else #empty -> (stk, FnFrame(fidx: -1, expanded: true));
+    if fr.expanded {
+      fdef = m.funcs[fr.fidx] else #outOfBounds -> default_func_def();
+      ord' = ord.push(fdef.body);
+      stk' = rest;
+    } else if get_bool(vis, fr.fidx, true) {
+      stk' = rest;
+    } else {
+      vis' = set_bool(vis, fr.fidx, true);
+      cl: [int] = callees[fr.fidx] else #outOfBounds -> [];
+      // An out-of-range callee counts as visited, where Rust would panic on `visited[callee]`.
+      stk' = loop k {
+        initial s = rest.push(FnFrame(fidx: fr.fidx, expanded: true));
+        while k < cl.len;
+        callee = get_int(cl, k, -1);
+        s' = if !get_bool(vis, callee, true) then s.push(FnFrame(fidx: callee, expanded: false)) else s;
+        s
+      };
+    };
+    (vis, ord, stk)
+  };
+  (vis, ord)
+}
+
+/// Orders function body regions in post-order over the direct call graph so callees are summarized before
+/// their callers, mirroring `order_func_roots_callees_first`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Function body regions, callees first.
+order_func_roots_callees_first(m: ZirModule) -> [RegionId] {
+  fcount = m.funcs.len;
+  (_owner, callees) = loop fidx {
+    initial owner = fill_ints(m.regions.len, -1);
+    initial callees: [[int]] = [];
+    while fidx < fcount;
+    fdef = m.funcs[fidx] else #outOfBounds -> default_func_def();
+    (owner', cl) = claim_func_regions(m, fidx, fdef.body, owner);
+    callees' = callees.push(cl);
+    (owner, callees)
+  };
+  (_vis, order) = loop start {
+    initial vis = fill_bools(fcount, false);
+    initial order: [RegionId] = [];
+    while start < fcount;
+    if !get_bool(vis, start, true) {
+      (vis', order') = func_postorder_from(m, callees, start, vis, order);
+    };
+    (vis, order)
+  };
+  order
+}
+
+/// Splits [vals] into `(param_indices, outer_values)` for region [rid], mirroring `partition_region_vals`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Summarized region.
+/// - [params]: Parameter values of [rid].
+/// - [vals]: Values moved inside [rid].
+///
+/// ## Returns
+/// Pair `(param_index_set, outer_value_set)`.
+partition_region_vals(m: ZirModule, rid: RegionId, params: [ValueId], vals: ValSet) -> (ValSet, ValSet) {
+  param_indices = loop i {
+    initial acc: ValSet = Map();
+    while i < params.len;
+    acc' = if vals.contains(get_int(params, i, -1)) then acc.set(i, true) else acc;
+    acc
+  };
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  if vals.len() <= reg.params.len + reg.nodes.len {
+    // Few values: keep those defined outside the region.
+    ks = vals.keys();
+    outer = loop i {
+      initial out: ValSet = Map();
+      while i < ks.len;
+      v = get_int(ks, i, -1);
+      keep = match value_get(m, v) { #some(vd) -> vd.region != rid, #none -> false };
+      out' = if keep then out.set(v, true) else out;
+      out
+    };
+    (param_indices, outer)
+  } else {
+    // Many values: remove the region's own parameters and node outputs.
+    s1 = loop i {
+      initial cur = vals;
+      while i < reg.params.len;
+      cur' = cur.remove(get_int(reg.params, i, -1));
+      cur
+    };
+    empty_v: [ValueId] = [];
+    s2 = loop ni {
+      initial cur = s1;
+      while ni < reg.nodes.len;
+      outs: [ValueId] = match zir_node_outputs(m, get_int(reg.nodes, ni, -1)) {
+        #some(xs) -> xs,
+        #none -> empty_v,
+      };
+      cur' = loop oi {
+        initial inner = cur;
+        while oi < outs.len;
+        inner' = inner.remove(get_int(outs, oi, -1));
+        inner
+      };
+      cur
+    };
+    (param_indices, s2)
+  }
+}
+
+/// Records `#unconsumedAtExit` for every tagged result slot whose node output does not carry the same spec,
+/// mirroring `check_exposed_outputs`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [site]: Checked node.
+/// - [expected]: Spec per child result slot (`-1` = untagged).
+/// - [outs]: Node outputs.
+/// - [fb]: Fallback value when the output is missing.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// The updated violations.
+check_exposed_outputs(
+  c: ReadCtx,
+  site: Site,
+  expected: [int],
+  outs: [ValueId],
+  fb: ValueId,
+  viols: [ConsumeViolation],
+) -> [ConsumeViolation] = loop j {
+  initial vs = viols;
+  while j < expected.len;
+  want = get_int(expected, j, -1);
+  ov = get_int(outs, j, -1);
+  got = if ov >= 0 then read_ctx_spec_of(c, ov) else -1;
+  vs' = if want >= 0 && got != want {
+    read_ctx_record(c, vs, want, #unconsumedAtExit, site, if j < outs.len then ov else fb)
+  } else { vs };
+  vs
+};
+
+/// Records `#branchConsumptionMismatch` when two slots disagree on their spec, mirroring
+/// `record_slot_mismatch`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [site]: Checked node.
+/// - [sa]: Left slot spec (`-1` = none).
+/// - [sb]: Right slot spec (`-1` = none).
+/// - [av]: Left slot value (`-1` = none).
+/// - [bv]: Right slot value (`-1` = none).
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// The updated violations.
+local record_slot_mismatch(
+  c: ReadCtx,
+  site: Site,
+  sa: int,
+  sb: int,
+  av: ValueId,
+  bv: ValueId,
+  viols: [ConsumeViolation],
+) -> [ConsumeViolation] = if sa != sb {
+  // Blame the left side when it is tagged, else the right; a missing value reports value 0.
+  spec_idx = if sa >= 0 then sa else sb;
+  v = if sa >= 0 then av else bv;
+  read_ctx_record(c, viols, spec_idx, #branchConsumptionMismatch, site, if v >= 0 then v else 0)
+} else { viols };
+
+/// Compares two value lists slot by slot, mirroring `check_val_slice_agreement`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [site]: Checked node.
+/// - [a_vals]: Left values.
+/// - [b_vals]: Right values.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// The updated violations.
+check_val_slice_agreement(
+  c: ReadCtx,
+  site: Site,
+  a_vals: [ValueId],
+  b_vals: [ValueId],
+  viols: [ConsumeViolation],
+) -> [ConsumeViolation] = loop j {
+  initial vs = viols;
+  while j < max(a_vals.len, b_vals.len);
+  av = get_int(a_vals, j, -1);
+  bv = get_int(b_vals, j, -1);
+  sa = if av >= 0 then read_ctx_spec_of(c, av) else -1;
+  sb = if bv >= 0 then read_ctx_spec_of(c, bv) else -1;
+  vs' = record_slot_mismatch(c, site, sa, sb, av, bv, vs);
+  vs
+};
+
+/// Compares two slot spec lists slot by slot, mirroring `check_slot_agreement`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [site]: Checked node.
+/// - [a_specs]: Left slot specs.
+/// - [b_specs]: Right slot specs.
+/// - [a_vals]: Left result values.
+/// - [b_vals]: Right result values.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// The updated violations.
+check_slot_agreement(
+  c: ReadCtx,
+  site: Site,
+  a_specs: [int],
+  b_specs: [int],
+  a_vals: [ValueId],
+  b_vals: [ValueId],
+  viols: [ConsumeViolation],
+) -> [ConsumeViolation] = loop j {
+  initial vs = viols;
+  while j < max(a_specs.len, b_specs.len);
+  sa = get_int(a_specs, j, -1);
+  sb = get_int(b_specs, j, -1);
+  vs' = record_slot_mismatch(c, site, sa, sb, get_int(a_vals, j, -1), get_int(b_vals, j, -1), vs);
+  vs
+};
+
+/// Records tagged exit values as returned, flagging any value already consumed or returned twice at this
+/// exit, mirroring `check_exit_returns`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [site]: Region and exit node.
+/// - [vals]: Exit values.
+/// - [consumed]: Values consumed in the region.
+/// - [returned]: Values returned so far.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// Pair `(next_returned, next_viols)`.
+check_exit_returns(
+  c: ReadCtx,
+  site: Site,
+  vals: [ValueId],
+  consumed: ValSet,
+  returned: ValSet,
+  viols: [ConsumeViolation],
+) -> (ValSet, [ConsumeViolation]) {
+  (ret, vs, _seen) = loop i {
+    initial ret = returned;
+    initial vs = viols;
+    initial seen: ValSet = Map();
+    while i < vals.len;
+    raw_v = get_int(vals, i, -1);
+    s = read_ctx_spec_of(c, raw_v);
+    if s >= 0 {
+      cv = canon_val(c.m, raw_v);
+      if consumed.contains(cv) || seen.contains(cv) {
+        vs' = read_ctx_record(c, vs, s, #doubleConsumed, site, raw_v);
+      } else {
+        (ret', seen') = (ret.set(cv, true), seen.set(cv, true));
+      };
+    };
+    (ret, vs, seen)
+  };
+  (ret, vs)
+}
+
+/// Merges the result-slot specs of a region's results and every `#returnNode` inside it, checking each Return
+/// against the first value list, mirroring `collect_and_check_region_slots`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [rid]: Checked region.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// Pair `(merged_slot_specs, next_viols)`; `-1` marks an untagged slot.
+collect_and_check_region_slots(c: ReadCtx, rid: RegionId, viols: [ConsumeViolation]) -> (
+  [int],
+  [ConsumeViolation],
+) {
+  reg = c.m.regions[rid] else #outOfBounds -> default_region();
+  merged0 = loop j {
+    initial acc: [int] = [];
+    while j < reg.results.len;
+    acc' = acc.push(read_ctx_spec_of(c, get_int(reg.results, j, -1)));
+    acc
+  };
+  base0: #some([ValueId]) | #none = if reg.results.len > 0 then #some(reg.results) else #none;
+  empty_v: [ValueId] = [];
+  (merged, vs, _base) = loop ni {
+    initial merged = merged0;
+    initial vs = viols;
+    initial base = base0;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    is_ret = match node_get(c.m, nid) {
+      #some(n) -> match n.kind { #returnNode -> true, _ -> false },
+      #none -> false,
+    };
+    if is_ret {
+      ins: [ValueId] = match zir_node_inputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
+      // Pad to the Return's width, then fill only slots that are still untagged.
+      merged' = loop j {
+        initial mg = merged.concat(fill_ints(max(0, ins.len - merged.len), -1));
+        while j < ins.len;
+        mg' = if get_int(mg, j, -1) < 0 then set_int(mg, j, read_ctx_spec_of(c, get_int(ins, j, -1))) else mg;
+        mg
+      };
+      match base {
+        #some(b) -> {
+          vs' = check_val_slice_agreement(c, Site(rid:, nid:), b, ins, vs);
+        },
+        #none -> {
+          base' = #some(ins);
+        },
+      };
+    };
+    (merged, vs, base)
+  };
+  (merged, vs)
+}

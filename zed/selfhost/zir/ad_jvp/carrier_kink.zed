@@ -1,0 +1,155 @@
+//! Strictly iterative structural tangent-type joins.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/carrier_kink.rs (`join_tangent_types`). `type_has_atom_union` and
+//! `attach_not_diff_atom` from the same Rust file live in `zir.ad_jvp.shared` so the reverse-mode pass can
+//! share them. Higher-order primal function dualization lives in `zir.ad_jvp.carrier_dual`.
+
+import zir.ad_jvp.shared.{attach_not_diff_atom, type_has_atom_union};
+
+import zir.ad_jvp.shared_ty.{record_field_names, split_tail_types, zip_rec_fields, zir_type_eq};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import intern.interner.{SymId, sym_id};
+
+/// Explicit work frame for iterative structural tangent-type joins.
+///
+/// ## Variants
+/// - [#enter]: structurally join `(lhs, rhs)` types.
+/// - [#tuple]: rebuild `#tuple` from top `len` joined types.
+/// - [#record]: rebuild `#record` from saved field names and top joined types.
+/// - [#array]: rebuild `#array` from top joined element type.
+local type JoinFrame = #enter((ZirType, ZirType)) | #tuple(int) | #record([SymId]) | #array;
+
+/// Structurally joins two tangent types [a] and [b] so any leaf kink atom union in either operand propagates
+/// into the joined aggregate or scalar type.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/carrier_kink.rs::join_tangent_types` 1-to-1.
+///
+/// ## Params
+/// - [a]: first tangent [ZirType].
+/// - [b]: second tangent [ZirType].
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol ID.
+///
+/// ## Returns
+/// Joined tangent [ZirType].
+join_tangent_types(a: ZirType, b: ZirType, not_diff_atom: #none | #some(SymId)) -> ZirType = if zir_type_eq(
+  a,
+  b,
+) { a } else {
+  st = loop {
+    initial frames: [JoinFrame] = [#enter((a, b))];
+    initial .vals: [ZirType] = [];
+    while frames.len > 0;
+    popped = match frames.pop() { #empty -> (frames, #array), pair -> pair };
+    step = step_join(popped[1], not_diff_atom, popped[0], vals);
+    frames' = step[0];
+    vals' = step[1];
+  };
+  if st.vals.len > 0 then (st.vals[st.vals.len - 1] else #outOfBounds -> #unit) else #unit
+};
+
+/// Executes one state step for [join_tangent_types].
+///
+/// ## Params
+/// - [frame]: popped [JoinFrame].
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol ID.
+/// - [frames]: remaining frame stack.
+/// - [vals]: assembled joined type stack.
+///
+/// ## Returns
+/// Updated `(frames, vals)` pair.
+local step_join(
+  frame: JoinFrame,
+  not_diff_atom: #none | #some(SymId),
+  frames: [JoinFrame],
+  vals: [ZirType],
+) -> ([JoinFrame], [ZirType]) = match frame {
+  #enter(pair) -> enter_join(pair[0], pair[1], not_diff_atom, frames, vals),
+  #tuple(len) -> {
+    sp = split_tail_types(vals, len);
+    (frames, sp[0].push(#tuple(sp[1])))
+  },
+  #record(names) -> {
+    sp = split_tail_types(vals, names.len);
+    (frames, sp[0].push(#record(zip_rec_fields(names, sp[1]))))
+  },
+  #array -> {
+    popped = match vals.pop() { #empty -> (vals, #unit), pair -> pair };
+    (frames, popped[0].push(#array(popped[1])))
+  },
+};
+
+/// Expands one `#enter((la, lb))` frame during structural tangent-type join.
+///
+/// ## Params
+/// - [la]: left tangent type.
+/// - [lb]: right tangent type.
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol ID.
+/// - [frames]: active join frame stack.
+/// - [vals]: active joined type stack.
+///
+/// ## Returns
+/// Updated `(frames, vals)` pair.
+local enter_join(
+  la: ZirType,
+  lb: ZirType,
+  not_diff_atom: #none | #some(SymId),
+  frames: [JoinFrame],
+  vals: [ZirType],
+) -> ([JoinFrame], [ZirType]) = if zir_type_eq(la, lb) { (frames, vals.push(la)) } else {
+  match la {
+    #tuple(ea) -> match lb {
+      #tuple(eb) -> if ea.len == eb.len {
+        f1 = frames.push(#tuple(ea.len));
+        f2 = loop i {
+          initial .out = f1;
+          while i < ea.len;
+          idx = ea.len - 1 - i;
+          xa = ea[idx] else #outOfBounds -> #unit;
+          xb = eb[idx] else #outOfBounds -> #unit;
+          out' = out.push(#enter((xa, xb)));
+        }.out;
+        (f2, vals)
+      } else { (frames, vals.push(join_leaf_kink(la, lb, not_diff_atom))) },
+      _ -> (frames, vals.push(join_leaf_kink(la, lb, not_diff_atom))),
+    },
+    #record(fa) -> match lb {
+      #record(fb) -> if fa.len == fb.len {
+        f1 = frames.push(#record(record_field_names(fa)));
+        f2 = loop i {
+          initial .out = f1;
+          while i < fa.len;
+          idx = fa.len - 1 - i;
+          ra = fa[idx] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+          rb = fb[idx] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+          out' = out.push(#enter((ra.ty, rb.ty)));
+        }.out;
+        (f2, vals)
+      } else { (frames, vals.push(join_leaf_kink(la, lb, not_diff_atom))) },
+      _ -> (frames, vals.push(join_leaf_kink(la, lb, not_diff_atom))),
+    },
+    #array(ea) -> match lb {
+      #array(eb) -> (frames.push(#array).push(#enter((ea, eb))), vals),
+      _ -> (frames, vals.push(join_leaf_kink(la, lb, not_diff_atom))),
+    },
+    _ -> (frames, vals.push(join_leaf_kink(la, lb, not_diff_atom))),
+  }
+};
+
+/// Merges kink atom presence across mismatched or scalar leaf tangent types.
+///
+/// ## Params
+/// - [la]: left tangent type (retained as base).
+/// - [lb]: right tangent type.
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol ID.
+///
+/// ## Returns
+/// [la] with kink atom attached iff either side carries an atom union.
+local join_leaf_kink(
+  la: ZirType,
+  lb: ZirType,
+  not_diff_atom: #none | #some(SymId),
+) -> ZirType = if type_has_atom_union(la) || type_has_atom_union(lb) {
+  attach_not_diff_atom(la, not_diff_atom)
+} else { la };

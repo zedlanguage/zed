@@ -1,0 +1,489 @@
+//! Linear `mustConsume(by:, else:)` and `onAbort` resource-token verification over a `ZirModule`, mirroring
+//! `validate_must_consume`, `check_region`, `check_unconsumed_at_exit`, `check_node`, `check_apply`, and
+//! `check_direct_apply_arg` from `crates/zed-zir/src/validate_ports/consume.rs`.
+//!
+//! Every value carrying a declared `mustConsume` tag must be consumed exactly once by an authorized consumer,
+//! or returned out of its defining function, along every normal, `#gamma`, `#theta`, and `#elseHandle` exit
+//! path. An `onAbort` handler runs only during abnormal unwinding and never satisfies a normal exit.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/consume.rs.
+
+import zir.validate_ports.consume_checks.{
+  check_exit_returns,
+  check_exposed_outputs,
+  collect_and_check_region_slots,
+  order_func_roots_callees_first,
+  partition_region_vals,
+};
+
+import zir.validate_ports.consume_ctrl.{check_gamma, check_lambda, check_theta};
+
+import zir.validate_ports.consume_else.{check_else};
+
+import zir.validate_ports.consume_graph.{propagate_must_consume_tags};
+
+import zir.validate_ports.consume_types.{
+  CONSUME_INDIRECT_CALLEE,
+  ConsumeRegionSummary,
+  ConsumeState,
+  ConsumeViolation,
+  MustConsumeSpec,
+  ReadCtx,
+  Site,
+  UnauthorizedInfo,
+  ValSet,
+  consume_sum_of,
+  read_ctx_is_authorized_consumer,
+  read_ctx_is_on_abort,
+  read_ctx_record,
+  read_ctx_spec_of,
+  record_if_tagged,
+  sort_consume_violations,
+};
+
+import zir.validate_ports.par_fork_consume.{check_par_or_dag_consume};
+
+import zir.validate_ports.state_graph_ext.{canon_val, compute_region_postorder, func_get, node_get};
+
+import intern.interner.{sym_id};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.hash.util.{default_func_def, default_region};
+
+import zir.par_fork_io.{par_node_fwd_inputs};
+
+import zir.ir_ops.{ApplyTarget};
+
+/// Builds the per-spec consumer sets and the tag index, recording `#emptyConsumerSet` for specs with no
+/// consumers (the first loop of `validate_must_consume`).
+///
+/// ## Params
+/// - [specs]: Declared specs.
+///
+/// ## Returns
+/// Triple `(spec_by_tag, consumer_sets, violations)`.
+local index_specs(specs: [MustConsumeSpec]) -> (Map(int, int), [ValSet], [ConsumeViolation]) = loop idx {
+  initial by_tag: Map(int, int) = Map();
+  initial sets: [ValSet] = [];
+  initial viols: [ConsumeViolation] = [];
+  while idx < specs.len;
+  spec: MustConsumeSpec = specs[idx]
+    else #outOfBounds -> MustConsumeSpec(
+      resource_tag: sym_id(-1),
+      consumers: [],
+      else_msg: "",
+      on_abort: #none,
+    );
+  set = loop k {
+    initial s: ValSet = Map();
+    while k < spec.consumers.len;
+    s' = s.set((spec.consumers[k] else #outOfBounds -> sym_id(-1)).raw, true);
+    s
+  };
+  has_on_abort = match spec.on_abort { #some(_) -> true, #none -> false };
+  if set.len() == 0 {
+    // A spec nobody may consume is reported at region 0, node 0, value 0.
+    viols' = viols.push(
+      ConsumeViolation(
+        kind: #emptyConsumerSet,
+        resource_tag: spec.resource_tag,
+        region: 0,
+        node: 0,
+        value: 0,
+        else_msg: spec.else_msg,
+        consumers: [],
+        has_on_abort:,
+      ),
+    );
+  } else {
+    by_tag' = by_tag.set(spec.resource_tag.raw, idx);
+  };
+  sets' = sets.push(set);
+  (by_tag, sets, viols)
+};
+
+/// Verifies single consumption of every declared `mustConsume` token across all paths of [m] in $O(n \log n)$
+/// time, mirroring `validate_must_consume`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [specs]: Declared specs.
+///
+/// ## Returns
+/// `#ok` when no violation is found.
+///
+/// ## Fails
+/// `#err(violations)` sorted by `(region, node, value, kind)`.
+validate_must_consume(m: ZirModule, specs: [MustConsumeSpec]) -> #ok | #err([ConsumeViolation]) = if specs.len
+  == 0 { #ok } else {
+  (spec_by_tag, consumer_sets, viols0) = index_specs(specs);
+  if spec_by_tag.len() == 0 { #err(viols0) } else {
+    val_spec = propagate_must_consume_tags(m, spec_by_tag, specs, consumer_sets);
+    any_tagged = loop i {
+      initial found = false;
+      while i < val_spec.len && !found;
+      found' = get_int(val_spec, i, -1) >= 0;
+      found
+    };
+    if !any_tagged { if viols0.len == 0 then #ok else #err(viols0) } else {
+      post = compute_region_postorder(m, order_func_roots_callees_first(m));
+      func_by_body = loop f {
+        initial fb: Map(int, int) = Map();
+        while f < m.funcs.len;
+        fdef = m.funcs[f] else #outOfBounds -> default_func_def();
+        fb' = fb.set(fdef.body, f);
+        fb
+      };
+      c = ReadCtx(m:, specs:, consumer_sets:, val_spec:, func_by_body:);
+      // Regions are checked children first, so every child summary is ready before its parent reads it.
+      fin = loop i {
+        initial st = ConsumeState(sums: Map(), viols: viols0);
+        while i < post.len;
+        rid = get_int(post, i, -1);
+        (sum, st2) = check_region(c, st, rid);
+        st' = st2 with { sums = st2.sums.set(rid, sum) };
+        st
+      };
+      if fin.viols.len == 0 then #ok else #err(sort_consume_violations(fin.viols))
+    }
+  }
+};
+
+/// Checks every node of [rid] and its exits, then summarizes the region, mirroring `check_region`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st0]: Current [ConsumeState](consume_types.zed).
+/// - [rid]: Region to check.
+///
+/// ## Returns
+/// Pair `(region_summary, next_state)`.
+local check_region(c: ReadCtx, st0: ConsumeState, rid: RegionId) -> (ConsumeRegionSummary, ConsumeState) {
+  reg = c.m.regions[rid] else #outOfBounds -> default_region();
+  first_nid = get_int(reg.nodes, 0, 0);
+  (st1, consumed, returned) = loop ni {
+    initial st = st0;
+    initial consumed: ValSet = Map();
+    initial returned: ValSet = Map();
+    while ni < reg.nodes.len;
+    (st', consumed', returned') = check_node(c, st, rid, get_int(reg.nodes, ni, -1), consumed, returned);
+    (st, consumed, returned)
+  };
+  exit = Site(rid:, nid: first_nid);
+  (returned2, vs1) = check_exit_returns(c, exit, reg.results, consumed, returned, st1.viols);
+  vs2 = check_unconsumed_at_exit(c, rid, first_nid, consumed, returned2, vs1);
+  (ret_slot_specs, vs3) = collect_and_check_region_slots(c, rid, vs2);
+  (consumed_params, consumed_outer) = partition_region_vals(c.m, rid, reg.params, consumed);
+  (returned_params, returned_outer) = partition_region_vals(c.m, rid, reg.params, returned2);
+  (
+    ConsumeRegionSummary(
+      consumed_outer:,
+      consumed_params:,
+      returned_outer:,
+      returned_params:,
+      ret_slot_specs:,
+    ),
+    st1 with { viols = vs3 },
+  )
+}
+
+/// Records `#unconsumedAtExit` for tagged node outputs and function parameters that were neither consumed nor
+/// returned, mirroring `check_unconsumed_at_exit`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [rid]: Checked region.
+/// - [first_nid]: First node of [rid] (blamed for parameter drops).
+/// - [consumed]: Values consumed in [rid].
+/// - [returned]: Values returned from [rid].
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// The updated violations.
+local check_unconsumed_at_exit(
+  c: ReadCtx,
+  rid: RegionId,
+  first_nid: NodeId,
+  consumed: ValSet,
+  returned: ValSet,
+  viols: [ConsumeViolation],
+) -> [ConsumeViolation] {
+  reg = c.m.regions[rid] else #outOfBounds -> default_region();
+  empty_v: [ValueId] = [];
+  vs1 = loop ni {
+    initial vs = viols;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    // A `#loadParam` output is the parameter itself, checked below.
+    is_load = match node_get(c.m, nid) {
+      #some(n) -> match n.kind { #loadParam(_) -> true, _ -> false },
+      #none -> false,
+    };
+    outs: [ValueId] = if is_load then empty_v else match zir_node_outputs(c.m, nid) {
+      #some(xs) -> xs,
+      #none -> empty_v,
+    };
+    vs' = loop oi {
+      initial v2 = vs;
+      while oi < outs.len;
+      out = get_int(outs, oi, -1);
+      sp = read_ctx_spec_of(c, out);
+      dropped = sp >= 0 && !consumed.contains(out) && !returned.contains(out);
+      v2' = if dropped then read_ctx_record(c, v2, sp, #unconsumedAtExit, Site(rid:, nid:), out) else v2;
+      v2
+    };
+    vs
+  };
+  match c.func_by_body.get(rid) {
+    #notFound -> vs1,
+    fidx -> {
+      fdef = c.m.funcs[fidx] else #outOfBounds -> default_func_def();
+      // A consumer or abort handler may drop its own tagged parameters.
+      loop pi {
+        initial vs = vs1;
+        while pi < reg.params.len;
+        pv = get_int(reg.params, pi, -1);
+        sp = read_ctx_spec_of(c, pv);
+        exempt = read_ctx_is_authorized_consumer(c, sp, fdef.name) || read_ctx_is_on_abort(c, sp, fdef.name);
+        dropped = sp >= 0 && !exempt && !consumed.contains(pv) && !returned.contains(pv);
+        vs' = if dropped then read_ctx_record(
+          c,
+          vs,
+          sp,
+          #unconsumedAtExit,
+          Site(rid:, nid: first_nid),
+          pv,
+        ) else vs;
+        vs
+      }
+    },
+  }
+}
+
+/// Dispatches one node to its kind-specific check, mirroring `check_node`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st]: Current [ConsumeState](consume_types.zed).
+/// - [rid]: Enclosing region.
+/// - [nid]: Node to check.
+/// - [consumed]: Values consumed in [rid] so far.
+/// - [returned]: Values returned from [rid] so far.
+///
+/// ## Returns
+/// Triple `(next_state, next_consumed, next_returned)`.
+local check_node(
+  c: ReadCtx,
+  st: ConsumeState,
+  rid: RegionId,
+  nid: NodeId,
+  consumed: ValSet,
+  returned: ValSet,
+) -> (ConsumeState, ValSet, ValSet) = match node_get(c.m, nid) {
+  #none -> (st, consumed, returned),
+  #some(n) -> {
+    empty_v: [ValueId] = [];
+    empty_r: [RegionId] = [];
+    ins: [ValueId] = match zir_node_inputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
+    site = Site(rid:, nid:);
+    match n.kind {
+      #apply(target) -> with_returned(check_apply(c, st, site, target, ins, consumed), returned),
+      #gamma(branches) -> {
+        brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(s) -> s, #none -> empty_r };
+        with_returned(check_gamma(c, st, site, brs, par_node_fwd_inputs(n.kind, ins), consumed), returned)
+      },
+      #parBool(_, _, branches) -> {
+        brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(s) -> s, #none -> empty_r };
+        with_returned(check_gamma(c, st, site, brs, par_node_fwd_inputs(n.kind, ins), consumed), returned)
+      },
+      #parFork(_, _, _, _) -> with_returned(
+        check_par_or_dag_consume(c, st, site, n.kind, ins, consumed),
+        returned,
+      ),
+      #dagSchedule(_, _, _) -> with_returned(
+        check_par_or_dag_consume(c, st, site, n.kind, ins, consumed),
+        returned,
+      ),
+      #elseHandle(body, arms, default_arm) -> with_returned(
+        check_else(c, st, site, body, arms, default_arm, ins, consumed),
+        returned,
+      ),
+      #theta(body) -> with_returned(check_theta(c, st, site, body, ins, consumed), returned),
+      #lambda(body, param_count, _) -> (
+        st with { viols = check_lambda(c, st, site, body, param_count, ins) },
+        consumed,
+        returned,
+      ),
+      #prim(_) -> (st with { viols = record_packed(c, site, ins, st.viols) }, consumed, returned),
+      #portCall(_, _) -> (st with { viols = record_packed(c, site, ins, st.viols) }, consumed, returned),
+      #returnNode -> {
+        (r2, vs) = check_exit_returns(c, site, ins, consumed, returned, st.viols);
+        (st with { viols = vs }, consumed, r2)
+      },
+      #constVal(_) -> (st, consumed, returned),
+      #loadParam(_) -> (st, consumed, returned),
+    }
+  },
+};
+
+/// Appends the unchanged returned set to a `(state, consumed)` pair.
+///
+/// ## Params
+/// - [p]: Pair `(next_state, next_consumed)`.
+/// - [returned]: Returned set.
+///
+/// ## Returns
+/// Triple `(next_state, next_consumed, returned)`.
+local with_returned(p: (ConsumeState, ValSet), returned: ValSet) -> (ConsumeState, ValSet, ValSet) {
+  (st, consumed) = p;
+  (st, consumed, returned)
+}
+
+/// Records `#packedIntoPrimitive` for every tagged operand of a primitive or port call.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [site]: Primitive node.
+/// - [ins]: Operands.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// The updated violations.
+local record_packed(
+  c: ReadCtx,
+  site: Site,
+  ins: [ValueId],
+  viols: [ConsumeViolation],
+) -> [ConsumeViolation] = loop i {
+  initial vs = viols;
+  while i < ins.len;
+  vs' = record_if_tagged(c, vs, #packedIntoPrimitive, site, get_int(ins, i, -1));
+  vs
+};
+
+/// Checks an `#apply` node: the callee's tagged result slots must reach the outputs, and every tagged
+/// argument is consumed once by an allowed callee, mirroring `check_apply`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Apply node.
+/// - [target]: Call target.
+/// - [ins]: Arguments.
+/// - [consumed0]: Values consumed in the enclosing region.
+///
+/// ## Returns
+/// Pair `(next_state, next_consumed)`.
+local check_apply(
+  c: ReadCtx,
+  st: ConsumeState,
+  site: Site,
+  target: ApplyTarget,
+  ins: [ValueId],
+  consumed0: ValSet,
+) -> (ConsumeState, ValSet) {
+  outs: [ValueId] = match zir_node_outputs(c.m, site.nid) { #some(xs) -> xs, #none -> [] };
+  vs0 = match target {
+    #direct(callee) -> match func_get(c.m, callee) {
+      #some(f) -> check_exposed_outputs(
+        c,
+        site,
+        consume_sum_of(st, f.body).ret_slot_specs,
+        outs,
+        get_int(ins, 0, 0),
+        st.viols,
+      ),
+      #none -> st.viols,
+    },
+    #indirect -> st.viols,
+  };
+  (consumed, vs) = loop arg_idx {
+    initial consumed = consumed0;
+    initial vs = vs0;
+    while arg_idx < ins.len;
+    v = get_int(ins, arg_idx, -1);
+    sp = read_ctx_spec_of(c, v);
+    if sp >= 0 {
+      cv = canon_val(c.m, v);
+      if consumed.contains(cv) {
+        vs' = read_ctx_record(c, vs, sp, #doubleConsumed, site, v);
+      } else {
+        consumed' = consumed.set(cv, true);
+        vs' = match target {
+          #direct(callee) -> check_direct_apply_arg(c, st, site, callee, arg_idx, sp, v, vs),
+          // An indirect call cannot be proven to reach an authorized consumer.
+          #indirect -> read_ctx_record(
+            c,
+            vs,
+            sp,
+            #unauthorizedConsumer(UnauthorizedInfo(called: CONSUME_INDIRECT_CALLEE, is_on_abort: false)),
+            site,
+            v,
+          ),
+        };
+      };
+    };
+    (consumed, vs)
+  };
+  (st with { viols = vs }, consumed)
+}
+
+/// Checks one tagged argument of a direct call against the spec's consumers, its `onAbort` handler, and the
+/// callee's summary, mirroring `check_direct_apply_arg`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Apply node.
+/// - [callee]: Callee function index.
+/// - [arg_idx]: Argument index.
+/// - [sp]: Spec index of the argument.
+/// - [v]: Argument value.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// The updated violations.
+local check_direct_apply_arg(
+  c: ReadCtx,
+  st: ConsumeState,
+  site: Site,
+  callee: int,
+  arg_idx: int,
+  sp: int,
+  v: ValueId,
+  viols: [ConsumeViolation],
+) -> [ConsumeViolation] = match func_get(c.m, callee) {
+  #none -> viols,
+  #some(cdef) -> if read_ctx_is_authorized_consumer(c, sp, cdef.name) { viols } else if read_ctx_is_on_abort(
+    c,
+    sp,
+    cdef.name,
+  ) {
+    // The abort handler is not a normal consumer.
+    read_ctx_record(
+      c,
+      viols,
+      sp,
+      #unauthorizedConsumer(UnauthorizedInfo(called: cdef.name, is_on_abort: true)),
+      site,
+      v,
+    )
+  } else {
+    // A helper that itself consumes or returns the parameter passes the obligation along.
+    csum = consume_sum_of(st, cdef.body);
+    passes = csum.consumed_params.contains(arg_idx) || csum.returned_params.contains(arg_idx);
+    if passes then viols else read_ctx_record(
+      c,
+      viols,
+      sp,
+      #unauthorizedConsumer(UnauthorizedInfo(called: cdef.name, is_on_abort: false)),
+      site,
+      v,
+    )
+  },
+};

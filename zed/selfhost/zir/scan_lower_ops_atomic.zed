@@ -1,0 +1,453 @@
+//! Per-atom lift, combine, and project emitters for the scan lowering, including the `(dim+1)²` matrix
+//! product and the matrix projection.
+//!
+//! Mirrors: crates/zed-zir/src/scan_lower_ops.rs (atomic lift, combine, project)
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.scan_types.{ScanScalarCarrier, ScanSemiring};
+
+import zir.scan_plan.{AtomicCombiner};
+
+import zir.scan_lower_emitter.{ScanEmitter, scan_emitter_emit_const, scan_emitter_emit_prim};
+
+import zir.scan_lower_ext.{emit_semiring_finite, emit_semiring_one, emit_semiring_zero};
+
+import zir.scan_lower_ext_types.{
+  atomic_lifted_type,
+  atomic_state_type,
+  scalar_zir_type,
+  semiring_entry_type,
+  uses_extended_carrier,
+};
+
+import zir.scan_lower_ops.{emit_monoid_op, emit_semiring_oplus, emit_semiring_otimes};
+
+import span.types.{Span};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Emits `0..states` as integer constants (the identity state map).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [states]: State count.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, constants)`.
+local emit_identity_entries(e: ScanEmitter, region: RegionId, states: int, span: Span) -> (
+  ScanEmitter,
+  [ValueId],
+) = loop s {
+  initial em = e;
+  initial acc: [ValueId] = [];
+  while s < states;
+  (em', acc') = {
+    (e1, v) = scan_emitter_emit_const(em, region, #int(s), edge_fact_typed(#int), span);
+    (e1, acc.push(v))
+  };
+  (em, acc)
+};
+
+/// Emits the lifted form of one element: the element for direct monoids, `(1̄, elem)` for affine maps, the
+/// augmented `(dim+1)²` matrix for matrix recurrences, and the identity map for state maps.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [atom]: Atomic combiner.
+/// - [elem]: Input element (state type).
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, lifted)`.
+emit_atomic_lift(e: ScanEmitter, region: RegionId, atom: AtomicCombiner, elem: ValueId, span: Span) -> (
+  ScanEmitter,
+  ValueId,
+) = match atom {
+  #directMonoid(_, _) -> (e, elem),
+  #sequentialFallback(_) -> (e, elem),
+  #affineLinear(semiring, carrier) -> {
+    (e1, one) = emit_semiring_one(e, region, semiring, carrier, span);
+    (e2, b) = emit_semiring_finite(e1, region, semiring, carrier, elem, span);
+    scan_emitter_emit_prim(e2, region, #tupleMake, [one, b], edge_fact_typed(atomic_lifted_type(atom)), span)
+  },
+  #matrixAffine(semiring, carrier, dim) -> {
+    side = dim + 1;
+    (e1, zero) = emit_semiring_zero(e, region, semiring, carrier, span);
+    (e2, one) = emit_semiring_one(e1, region, semiring, carrier, span);
+    sf = edge_fact_typed(scalar_zir_type(carrier));
+    (e_n, cells) = loop r {
+      initial em = e2;
+      initial acc: [ValueId] = [];
+      while r < side;
+      (em', acc') = loop c {
+        initial er = em;
+        initial row = acc;
+        while c < side;
+        (er', row') = if r == c { (er, row.push(one)) } else if c + 1 == side && r < dim {
+          // Last column holds the element's coordinate r.
+          (ea, raw) = scan_emitter_emit_prim(er, region, #tupleGet(r), [elem], sf, span);
+          (eb, v) = emit_semiring_finite(ea, region, semiring, carrier, raw, span);
+          (eb, row.push(v))
+        } else { (er, row.push(zero)) };
+        (er, row)
+      };
+      (em, acc)
+    };
+    scan_emitter_emit_prim(e_n, region, #arrayMake, cells, edge_fact_typed(atomic_lifted_type(atom)), span)
+  },
+  #finiteStateMap(states) -> {
+    (e1, entries) = emit_identity_entries(e, region, states, span);
+    scan_emitter_emit_prim(e1, region, #arrayMake, entries, edge_fact_typed(atomic_lifted_type(atom)), span)
+  },
+};
+
+/// Emits the state-map composition `dst[s] = rhs[lhs[s]]` for every state `s`.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [states]: State count.
+/// - [lhs]: Earlier map.
+/// - [rhs]: Later map.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, entries)`.
+local emit_fsm_compose_entries(
+  e: ScanEmitter,
+  region: RegionId,
+  states: int,
+  lhs: ValueId,
+  rhs: ValueId,
+  span: Span,
+) -> (ScanEmitter, [ValueId]) {
+  int_f = edge_fact_typed(#int);
+  loop s {
+    initial em = e;
+    initial acc: [ValueId] = [];
+    while s < states;
+    (em', acc') = {
+      (e1, idx) = scan_emitter_emit_const(em, region, #int(s), int_f, span);
+      (e2, mid) = scan_emitter_emit_prim(e1, region, #arrayGet, [lhs, idx], int_f, span);
+      (e3, dst) = scan_emitter_emit_prim(e2, region, #arrayGet, [rhs, mid], int_f, span);
+      (e3, acc.push(dst))
+    };
+    (em, acc)
+  }
+}
+
+/// Emits the associative combine `lhs ∘ rhs` of two lifted values (left is earlier).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [atom]: Atomic combiner.
+/// - [lhs]: Earlier lifted value.
+/// - [rhs]: Later lifted value.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, combined)`.
+emit_atomic_combine(
+  e: ScanEmitter,
+  region: RegionId,
+  atom: AtomicCombiner,
+  lhs: ValueId,
+  rhs: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) = match atom {
+  #directMonoid(op, carrier) -> emit_monoid_op(e, region, op, carrier, lhs, rhs, span),
+  #affineLinear(semiring, carrier) -> {
+    ef = edge_fact_typed(semiring_entry_type(semiring, carrier));
+    (e1, a1) = scan_emitter_emit_prim(e, region, #tupleGet(0), [lhs], ef, span);
+    (e2, b1) = scan_emitter_emit_prim(e1, region, #tupleGet(1), [lhs], ef, span);
+    (e3, a2) = scan_emitter_emit_prim(e2, region, #tupleGet(0), [rhs], ef, span);
+    (e4, b2) = scan_emitter_emit_prim(e3, region, #tupleGet(1), [rhs], ef, span);
+    (e5, a_out) = emit_semiring_otimes(e4, region, semiring, carrier, a2, a1, span);
+    (e6, a2_b1) = emit_semiring_otimes(e5, region, semiring, carrier, a2, b1, span);
+    (e7, b_out) = emit_semiring_oplus(e6, region, semiring, carrier, a2_b1, b2, span);
+    scan_emitter_emit_prim(
+      e7,
+      region,
+      #tupleMake,
+      [a_out, b_out],
+      edge_fact_typed(atomic_lifted_type(atom)),
+      span,
+    )
+  },
+  #matrixAffine(semiring, carrier, dim) -> emit_matrix_mul(
+    e,
+    region,
+    semiring,
+    carrier,
+    dim + 1,
+    lhs,
+    rhs,
+    span,
+  ),
+  #finiteStateMap(states) -> {
+    (e1, entries) = emit_fsm_compose_entries(e, region, states, lhs, rhs, span);
+    scan_emitter_emit_prim(e1, region, #arrayMake, entries, edge_fact_typed(atomic_lifted_type(atom)), span)
+  },
+  #sequentialFallback(_) -> (e, rhs),
+};
+
+/// Emits the `side × side` semiring matrix product `second · first` (row-major arrays).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [semiring]: Semiring.
+/// - [carrier]: Scalar carrier.
+/// - [side]: Matrix side (`dim + 1`).
+/// - [first]: Earlier matrix.
+/// - [second]: Later matrix.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, product_matrix)`.
+local emit_matrix_mul(
+  e: ScanEmitter,
+  region: RegionId,
+  semiring: ScanSemiring,
+  carrier: ScanScalarCarrier,
+  side: int,
+  first: ValueId,
+  second: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  entry_ty = semiring_entry_type(semiring, carrier);
+  ef = edge_fact_typed(entry_ty);
+  int_f = edge_fact_typed(#int);
+  (e_n, out_cells) = loop r {
+    initial em = e;
+    initial acc: [ValueId] = [];
+    while r < side;
+    (em', acc') = loop c {
+      initial er = em;
+      initial row = acc;
+      while c < side;
+      (er', row') = {
+        (e1, first_prod) = emit_matrix_prod(
+          er,
+          region,
+          semiring,
+          carrier,
+          (side, r, c, 0),
+          first,
+          second,
+          ef,
+          int_f,
+          span,
+        );
+        (e2, cell) = loop k {
+          initial ek = e1;
+          initial cell_acc = first_prod;
+          while k < side - 1;
+          (ek', cell_acc') = {
+            (ea, prod) = emit_matrix_prod(
+              ek,
+              region,
+              semiring,
+              carrier,
+              (side, r, c, k + 1),
+              first,
+              second,
+              ef,
+              int_f,
+              span,
+            );
+            emit_semiring_oplus(ea, region, semiring, carrier, cell_acc, prod, span)
+          };
+          (ek, cell_acc)
+        };
+        (e2, row.push(cell))
+      };
+      (er, row)
+    };
+    (em, acc)
+  };
+  scan_emitter_emit_prim(e_n, region, #arrayMake, out_cells, edge_fact_typed(#array(entry_ty)), span)
+}
+
+/// Emits one dot-product term `second[r·side + k] ⊗ first[k·side + c]`.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [semiring]: Semiring.
+/// - [carrier]: Scalar carrier.
+/// - [coords]: `(side, r, c, k)`.
+/// - [first]: Earlier matrix.
+/// - [second]: Later matrix.
+/// - [sf]: Entry fact.
+/// - [int_f]: Integer fact.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, term)`.
+local emit_matrix_prod(
+  e: ScanEmitter,
+  region: RegionId,
+  semiring: ScanSemiring,
+  carrier: ScanScalarCarrier,
+  coords: (int, int, int, int),
+  first: ValueId,
+  second: ValueId,
+  sf: EdgeFact,
+  int_f: EdgeFact,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  (side, r, c, k) = coords;
+  (e1, idx_s) = scan_emitter_emit_const(e, region, #int(r * side + k), int_f, span);
+  (e2, idx_f) = scan_emitter_emit_const(e1, region, #int(k * side + c), int_f, span);
+  (e3, sv) = scan_emitter_emit_prim(e2, region, #arrayGet, [second, idx_s], sf, span);
+  (e4, fv) = scan_emitter_emit_prim(e3, region, #arrayGet, [first, idx_f], sf, span);
+  emit_semiring_otimes(e4, region, semiring, carrier, sv, fv, span)
+}
+
+/// Applies a lifted value to the seed, giving the user-visible state.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [atom]: Atomic combiner.
+/// - [seed]: Seed state.
+/// - [lifted]: Lifted prefix.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, state)`.
+emit_atomic_project(
+  e: ScanEmitter,
+  region: RegionId,
+  atom: AtomicCombiner,
+  seed: ValueId,
+  lifted: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) = match atom {
+  #directMonoid(op, carrier) -> emit_monoid_op(e, region, op, carrier, seed, lifted, span),
+  #affineLinear(semiring, carrier) -> {
+    ef = edge_fact_typed(semiring_entry_type(semiring, carrier));
+    (e1, a) = scan_emitter_emit_prim(e, region, #tupleGet(0), [lifted], ef, span);
+    (e2, off) = scan_emitter_emit_prim(e1, region, #tupleGet(1), [lifted], ef, span);
+    (e3, seed_e) = emit_semiring_finite(e2, region, semiring, carrier, seed, span);
+    (e4, scaled) = emit_semiring_otimes(e3, region, semiring, carrier, a, seed_e, span);
+    (e5, out_e) = emit_semiring_oplus(e4, region, semiring, carrier, scaled, off, span);
+    if uses_extended_carrier(semiring, carrier) {
+      scan_emitter_emit_prim(
+        e5,
+        region,
+        #tupleGet(1),
+        [out_e],
+        edge_fact_typed(scalar_zir_type(carrier)),
+        span,
+      )
+    } else { (e5, out_e) }
+  },
+  #matrixAffine(semiring, carrier, dim) -> emit_matrix_project(
+    e,
+    region,
+    (semiring, carrier, dim),
+    seed,
+    lifted,
+    span,
+  ),
+  #finiteStateMap(_) -> scan_emitter_emit_prim(
+    e,
+    region,
+    #arrayGet,
+    [lifted, seed],
+    edge_fact_typed(#int),
+    span,
+  ),
+  #sequentialFallback(_) -> (e, lifted),
+};
+
+/// Emits row [r] of the matrix projection: `lifted[r·side + dim] ⊕ ⨁_c lifted[r·side + c] ⊗ seed[c]`.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [mat]: `(semiring, carrier, dim)`.
+/// - [r]: Row index.
+/// - [seed]: Seed `dim`-tuple.
+/// - [lifted]: Lifted matrix.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, row_value)`.
+local emit_matrix_project_row(
+  e: ScanEmitter,
+  region: RegionId,
+  mat: (ScanSemiring, ScanScalarCarrier, int),
+  r: int,
+  seed: ValueId,
+  lifted: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  (semiring, carrier, dim) = mat;
+  side = dim + 1;
+  sf = edge_fact_typed(scalar_zir_type(carrier));
+  ef = edge_fact_typed(semiring_entry_type(semiring, carrier));
+  int_f = edge_fact_typed(#int);
+  (e1, tidx) = scan_emitter_emit_const(e, region, #int(r * side + dim), int_f, span);
+  (e2, acc0) = scan_emitter_emit_prim(e1, region, #arrayGet, [lifted, tidx], ef, span);
+  (e3, acc) = loop c {
+    initial em = e2;
+    initial a = acc0;
+    while c < dim;
+    (em', a') = {
+      (ea, midx) = scan_emitter_emit_const(em, region, #int(r * side + c), int_f, span);
+      (eb, mv) = scan_emitter_emit_prim(ea, region, #arrayGet, [lifted, midx], ef, span);
+      (ec, sv_raw) = scan_emitter_emit_prim(eb, region, #tupleGet(c), [seed], sf, span);
+      (ed, sv) = emit_semiring_finite(ec, region, semiring, carrier, sv_raw, span);
+      (ee, prod) = emit_semiring_otimes(ed, region, semiring, carrier, mv, sv, span);
+      emit_semiring_oplus(ee, region, semiring, carrier, prod, a, span)
+    };
+    (em, a)
+  };
+  if uses_extended_carrier(semiring, carrier) {
+    scan_emitter_emit_prim(e3, region, #tupleGet(1), [acc], sf, span)
+  } else { (e3, acc) }
+}
+
+/// Emits the matrix projection: each output coordinate is one row of the augmented matrix applied to the
+/// seed.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [mat]: `(semiring, carrier, dim)`.
+/// - [seed]: Seed `dim`-tuple.
+/// - [lifted]: Lifted matrix.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, state_tuple)`.
+local emit_matrix_project(
+  e: ScanEmitter,
+  region: RegionId,
+  mat: (ScanSemiring, ScanScalarCarrier, int),
+  seed: ValueId,
+  lifted: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  (semiring, carrier, dim) = mat;
+  (e_n, vals) = loop r {
+    initial em = e;
+    initial acc: [ValueId] = [];
+    while r < dim;
+    (em', acc') = {
+      (e1, v) = emit_matrix_project_row(em, region, mat, r, seed, lifted, span);
+      (e1, acc.push(v))
+    };
+    (em, acc)
+  };
+  state_f = edge_fact_typed(atomic_state_type(#matrixAffine(semiring, carrier, dim)));
+  scan_emitter_emit_prim(e_n, region, #tupleMake, vals, state_f, span)
+}

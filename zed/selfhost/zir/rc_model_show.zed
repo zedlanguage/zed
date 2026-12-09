@@ -1,0 +1,197 @@
+//! Exact Rust `Display` renderer for `RcPlanError` and the Rust `Debug` renderers it relies on (`RcOp`,
+//!
+//! Mirrors: crates/zed-zir/src/rc_model.rs `OwnershipMode`, `Option<NodeId>`).
+//!
+//! Mirrors the `#[error(...)]` attributes of `crates/zed-zir/src/rc_model.rs::RcPlanError` byte-for-byte in
+//! pure `SyntaxMode::DotAssign`. IDs render with their `Display` prefixes (`r`, `n`, `v`, `f`) as defined by
+//! `impl_zir_id!` in `crates/zed-zir/src/ir.rs`.
+
+import zir.error_show.{zir_error_show};
+
+import zir.rc_model.{RcOp, RcPlanError};
+
+import zir.rc_plan.{OwnershipMode};
+
+import num.error.{int_dec_str};
+
+/// Formats an optional `NodeId` in Rust `Debug` style (`"None"` or `"Some(NodeId(n))"`).
+///
+/// ## Params
+/// - [opt]: Optional node identifier.
+///
+/// ## Returns
+/// Formatted string matching `format!("{node:?}")`.
+local show_opt_node_debug(opt: #none | #some(int)) -> Utf8String {
+  match opt { #none -> "None", #some(n) -> "Some(NodeId(" ++ int_dec_str(n) ++ "))" }
+}
+
+/// Formats an [OwnershipMode] in Rust `Debug` style (`"Owned"` or `"Borrowed"`).
+///
+/// ## Params
+/// - [mode]: Ownership mode.
+///
+/// ## Returns
+/// Rust `Debug` variant name string.
+local show_ownership_mode(mode: OwnershipMode) -> Utf8String {
+  match mode { #owned -> "Owned", #borrowed -> "Borrowed" }
+}
+
+/// Formats an [RcOp] in exact Rust `Debug` style.
+///
+/// ## Params
+/// - [op]: Reference-count or reuse operation.
+///
+/// ## Returns
+/// Formatted string matching `format!("{op:?}")`.
+local show_rc_op(op: RcOp) -> Utf8String {
+  match op {
+    #dup(v) -> "Dup(ValueId(" ++ int_dec_str(v) ++ "))",
+    #drop(v) -> "Drop(ValueId(" ++ int_dec_str(v) ++ "))",
+    #tryReuse(from, tgt) -> "TryReuse { from: ValueId("
+      ++ int_dec_str(from)
+      ++ "), target_node: NodeId("
+      ++ int_dec_str(tgt)
+      ++ ") }",
+    #restitute(val, src, tag) -> "Restitute { value: ValueId("
+      ++ int_dec_str(val)
+      ++ "), source_node: NodeId("
+      ++ int_dec_str(src)
+      ++ "), tag: SymId("
+      ++ int_dec_str(tag.raw)
+      ++ ") }",
+    #dismantleTake(agg, fi, sm, dst) -> "DismantleTake { agg: ValueId("
+      ++ int_dec_str(agg)
+      ++ "), field_index: "
+      ++ int_dec_str(fi)
+      ++ ", slot_mask: "
+      ++ int_dec_str(sm)
+      ++ ", dst: ValueId("
+      ++ int_dec_str(dst)
+      ++ ") }",
+    #dropResidual(agg, rm) -> "DropResidual { agg: ValueId("
+      ++ int_dec_str(agg)
+      ++ "), remaining_mask: "
+      ++ int_dec_str(rm)
+      ++ " }",
+  }
+}
+
+/// Formats an ID with its Rust `Display` prefix (`r`, `n`, `v`, or `f`), as `impl_zir_id!` does in `ir.rs`.
+///
+/// ## Params
+/// - [prefix]: One-letter ID kind prefix.
+/// - [id]: Raw ID value.
+///
+/// ## Returns
+/// `prefix` followed by the decimal ID.
+local show_id(prefix: Utf8String, id: int) -> Utf8String {
+  prefix ++ int_dec_str(id)
+}
+
+/// Formats the `" in region {region}"` fragment shared by most [RcPlanError] messages.
+///
+/// ## Params
+/// - [r]: Region ID.
+///
+/// ## Returns
+/// `" in region r<id>"`.
+local show_in_region(r: int) -> Utf8String {
+  " in region " ++ show_id("r", r)
+}
+
+/// Formats the shared `" in region {region} (node {node:?})"` suffix of four [RcPlanError] variants.
+///
+/// ## Params
+/// - [r]: Region ID.
+/// - [n]: Optional node ID.
+///
+/// ## Returns
+/// Suffix string matching the Rust format arguments.
+local show_in_region_node(r: int, n: #none | #some(int)) -> Utf8String {
+  show_in_region(r) ++ " (node " ++ show_opt_node_debug(n) ++ ")"
+}
+
+/// Formats an [RcPlanError] into its exact Rust `Display` string (`rc_model.rs`).
+///
+/// ## Params
+/// - [err]: Perceus RC planning or balance verification error.
+///
+/// ## Returns
+/// Diagnostic message matching `crates/zed-zir/src/rc_model.rs::RcPlanError`.
+rc_plan_error_show(err: RcPlanError) -> Utf8String {
+  match err {
+    #invalidZir(ze) -> "ZIR module failed structural validation: " ++ zir_error_show(ze),
+    #missingRegionPlan(r) -> "missing RC plan for region " ++ show_id("r", r),
+    #missingNodePlan(n) -> "missing RC plan for node " ++ show_id("n", n),
+    // Each `{region}`, `{node}`, `{value}`, and `{func}` uses the prefixed `Display` form.
+    #nodeOrderMismatch(r, n) -> "region "
+      ++ show_id("r", r)
+      ++ " plan node_order mismatch at node "
+      ++ show_id("n", n),
+    #rcOpOnScalar(r, v, op) -> "RC op "
+      ++ show_rc_op(op)
+      ++ " targets unboxed scalar "
+      ++ show_id("v", v)
+      ++ show_in_region(r),
+    #doubleFreeOrDropUnowned(r, v, n) -> "drop of unowned or already-dropped value "
+      ++ show_id("v", v)
+      ++ show_in_region_node(r, n),
+    #useAfterDrop(r, v, n) -> "use-after-drop of value " ++ show_id("v", v) ++ show_in_region_node(r, n),
+    #ownedUseWithoutOwnership(r, n, sl, v) -> "owned operand slot "
+      ++ int_dec_str(sl)
+      ++ " of node "
+      ++ show_id("n", n)
+      ++ show_in_region(r)
+      ++ " lacks ownership of "
+      ++ show_id("v", v),
+    #returnUnownedValue(r, sl, v) -> "region "
+      ++ show_id("r", r)
+      ++ " result slot "
+      ++ int_dec_str(sl)
+      ++ " returns unowned value "
+      ++ show_id("v", v),
+    #leakedValue(r, v, rem) -> "memory leak in region "
+      ++ show_id("r", r)
+      ++ ": value "
+      ++ show_id("v", v)
+      ++ " retains "
+      ++ int_dec_str(rem)
+      ++ " owned copies at exit",
+    #modeMismatch(r, n, sl, exp, got) -> "ownership mode mismatch on node "
+      ++ show_id("n", n)
+      ++ " slot "
+      ++ int_dec_str(sl)
+      ++ show_in_region(r)
+      ++ ": expected "
+      ++ show_ownership_mode(exp)
+      ++ ", got "
+      ++ show_ownership_mode(got),
+    #invalidReuse(r, n, from, reason) -> "invalid TryReuse of "
+      ++ show_id("v", from)
+      ++ " for node "
+      ++ show_id("n", n)
+      ++ show_in_region(r)
+      ++ ": "
+      ++ reason,
+    #uncapturedLambdaOuterRef(r, n, v) -> "lambda body "
+      ++ show_id("r", r)
+      ++ " (node "
+      ++ show_id("n", n)
+      ++ ") references uncaptured outer value "
+      ++ show_id("v", v),
+    #funcParamModesMismatch(f, r) -> "function "
+      ++ show_id("f", f)
+      ++ " parameter modes disagree with body region "
+      ++ show_id("r", r),
+    #invalidRestitution(r, n, v, reason) -> "invalid Restitute of "
+      ++ show_id("v", v)
+      ++ show_in_region_node(r, n)
+      ++ ": "
+      ++ reason,
+    #invalidDismantle(r, n, agg, reason) -> "invalid residual-shell dismantle of "
+      ++ show_id("v", agg)
+      ++ show_in_region_node(r, n)
+      ++ ": "
+      ++ reason,
+  }
+}

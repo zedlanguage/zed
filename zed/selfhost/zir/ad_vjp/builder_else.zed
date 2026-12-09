@@ -1,0 +1,49 @@
+//! `ElseHandle` emission for the reverse-mode AD builder wrapper
+//! (`zed/selfhost/zir/ad_vjp/builder_else.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/emit.rs (`JvpBuilder::emit_else_handle`) 1-to-1. Kept apart from
+//! `zir.ad_vjp.builder` only to hold that file under the 500-line limit.
+
+import zir.builder_emit.{builder_emit_else_handle};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ops.{ElseArm};
+
+import zir.ad_vjp.builder.{VbValsOut, VjpBuilder, vb_latch_err};
+
+import span.types.{Span};
+
+import zir.arr.{OptInt};
+
+/// Emits an `ElseHandle` failure-atom dispatch node.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [body]: guarded body `RegionId`.
+/// - [arms]: handler [ElseArm] list.
+/// - [default_arm]: optional fallback handler `RegionId`.
+/// - [inputs]: forwarded `ValueId`s.
+/// - [out_facts]: result [EdgeFact] slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValsOut] containing output `ValueId`s.
+vb_emit_else_handle(
+  b: VjpBuilder,
+  region: int,
+  body: int,
+  arms: [ElseArm],
+  default_arm: OptInt,
+  inputs: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> VbValsOut {
+  r = builder_emit_else_handle(b.inner, region, body, arms, default_arm, inputs, out_facts, span);
+  // Latch the first emission error and return no outputs on failure.
+  match r {
+    #err(e) -> VbValsOut(b: vb_latch_err(b, #invalidZir(e)), vals: []),
+    (inner, _, vals) -> VbValsOut(b: b with { inner = inner }, vals:),
+  }
+}

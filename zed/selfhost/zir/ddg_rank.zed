@@ -1,0 +1,146 @@
+//! Three-tier algebraic Data Dependency Graph (DDG) rank and version metadata attached to canonical ZIR value
+//! edges.
+//!
+//! Mirrors `crates/zed-zir/src/ddg_rank.rs` (`R5-03/ddg-zir-ir`) in pure `SyntaxMode::DotAssign`. Every
+//! variant, lexicographic `(epoch, step)` comparator, and binary discriminant tag matches Rust `zed-zir`
+//! verbatim.
+//!
+//! Mirrors: crates/zed-zir/src/ddg_rank.rs
+
+import zir.ir_ids.{ValueId};
+
+/// Coarse three-tier stratification of a runtime DDG edge.
+///
+/// ## Variants
+/// - [#tier1Static]: Statically determinable acyclic dataflow in source.
+/// - [#tier2Dynamic]: Branch-selected or versioned data-dependent indexing / disjoint write.
+/// - [#tier3HigherOrder]: Unfolding loop/generation lag, hyperplane wavefront, recursive call, or wave delay.
+type DdgTier = #tier1Static | #tier2Dynamic | #tier3HigherOrder;
+
+/// Lexicographic `(epoch, step)` version rank witnessing exact immutable version binding and well-founded
+/// partial ordering (`rank(u) < rank(v)`).
+///
+/// ## Fields
+/// - [epoch]: Outer immutable version, snapshot, generation, or wave epoch.
+/// - [step]: Intra-epoch partial-order rank strictly increasing along dependencies.
+struct VersionRank { epoch: int, step: int }
+
+/// Constructs a [VersionRank] from `(epoch, step)`.
+///
+/// ## Params
+/// - [epoch]: Outer epoch counter.
+/// - [step]: Intra-epoch step counter.
+///
+/// ## Returns
+/// Constructed [VersionRank].
+version_rank_new(epoch: int, step: int) -> VersionRank {
+  VersionRank(epoch:, step:)
+}
+
+/// Returns the default zero [VersionRank] `(0, 0)`.
+///
+/// ## Returns
+/// Zeroed [VersionRank].
+version_rank_default() -> VersionRank {
+  VersionRank(epoch: 0, step: 0)
+}
+
+/// Returns `true` iff [a] strictly precedes [b] in lexicographic `(epoch, step)` order.
+///
+/// ## Params
+/// - [a]: Earlier candidate rank.
+/// - [b]: Later candidate rank.
+///
+/// ## Returns
+/// `true` iff `a.epoch < b.epoch || (a.epoch == b.epoch && a.step < b.step)`.
+version_rank_strictly_precedes(a: VersionRank, b: VersionRank) -> bool {
+  a.epoch < b.epoch || a.epoch == b.epoch && a.step < b.step
+}
+
+/// Algebraic DDG stratification witness attached to a ZIR SSA value edge.
+///
+/// ## Variants
+/// - [#tier1Static]: Static acyclic intra-region data dependency (tag `0`).
+/// - [#tier2BranchInduced]: Conditional branch-selected dependency (tag `1`).
+/// - [#tier2VersionedRead]: Data-dependent indexed read at `ver_epoch` (tag `2`).
+/// - [#tier2DisjointWrite]: Disjoint-write partition `witness_id` (tag `3`).
+/// - [#tier3GenLag]: Loop/generation lookback `(min_lag, max_window)` (tag `4`).
+/// - [#tier3Hyperplane]: Generalized `d`-D hyperplane `schedule_id` (tag `5`).
+/// - [#tier3RecCall]: Well-founded recursive call in call-graph `scc_id` (tag `6`).
+/// - [#tier3WaveDelay]: Reactive/DBSP wave delay `(delta_scope, min_delay)` (tag `7`).
+type DdgEdgeRank = #tier1Static
+  | #tier2BranchInduced
+  | #tier2VersionedRead(int)
+  | #tier2DisjointWrite(int)
+  | #tier3GenLag(int, int)
+  | #tier3Hyperplane(int)
+  | #tier3RecCall(int)
+  | #tier3WaveDelay(int, int);
+
+/// Returns the coarse [DdgTier] classification for [rank].
+///
+/// ## Params
+/// - [rank]: Edge rank witness.
+///
+/// ## Returns
+/// Corresponding [DdgTier].
+ddg_edge_rank_tier(rank: DdgEdgeRank) -> DdgTier {
+  // Classify by discriminant band: `0` -> Tier 1, `1..=3` -> Tier 2, `4..=7` -> Tier 3.
+  tag = ddg_edge_rank_tag(rank);
+  if tag == 0 { #tier1Static } else if tag <= 3 { #tier2Dynamic } else { #tier3HigherOrder }
+}
+
+/// Returns the canonical binary wire discriminant tag (`0..=7`) for [rank].
+///
+/// ## Params
+/// - [rank]: Edge rank witness.
+///
+/// ## Returns
+/// Tag byte in `0..=7`.
+ddg_edge_rank_tag(rank: DdgEdgeRank) -> int {
+  match rank {
+    #tier1Static -> 0,
+    #tier2BranchInduced -> 1,
+    #tier2VersionedRead(_) -> 2,
+    #tier2DisjointWrite(_) -> 3,
+    #tier3GenLag(_, _) -> 4,
+    #tier3Hyperplane(_) -> 5,
+    #tier3RecCall(_) -> 6,
+    #tier3WaveDelay(_, _) -> 7,
+  }
+}
+
+/// Optional upstream `ValueId` reference.
+///
+/// ## Variants
+/// - [#none]: No upstream ranked source edge.
+/// - [#some]: Upstream `ValueId`.
+type OptValueId = #none | #some(ValueId);
+
+/// Optional per-value DDG rank and exact version-binding record stored in `ZirModule.ddg_ranks`.
+///
+/// ## Fields
+/// - [value]: Target SSA value carrying this DDG rank annotation.
+/// - [source]: Optional upstream ranked value edge from which this version derives.
+/// - [edge_rank]: Stratification tier and algebraic witness parameters.
+/// - [version_rank]: Lexicographic `(epoch, step)` version rank.
+struct ValueDdgRank { value: ValueId, source: OptValueId, edge_rank: DdgEdgeRank, version_rank: VersionRank }
+
+/// Constructs a [ValueDdgRank] record.
+///
+/// ## Params
+/// - [value]: Annotated SSA value.
+/// - [source]: Optional upstream value.
+/// - [edge_rank]: Algebraic stratification witness.
+/// - [version_rank]: Lexicographic version rank.
+///
+/// ## Returns
+/// Constructed [ValueDdgRank].
+value_ddg_rank_new(
+  value: ValueId,
+  source: OptValueId,
+  edge_rank: DdgEdgeRank,
+  version_rank: VersionRank,
+) -> ValueDdgRank {
+  ValueDdgRank(value:, source:, edge_rank:, version_rank:)
+}

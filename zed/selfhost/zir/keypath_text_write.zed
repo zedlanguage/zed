@@ -1,0 +1,121 @@
+//! Canonical S-expression writer for the ZIR keypaths section (`ZirModule.keypaths`).
+//!
+//! Mirrors the writer half of `crates/zed-zir/src/keypath_text.rs` byte-for-byte in pure
+//! `SyntaxMode::DotAssign`. The streaming parser lives in `zir.keypath_text`.
+//!
+//! Mirrors: crates/zed-zir/src/keypath_text.rs
+
+import zir.codec_text_lit.{format_const_val, format_escaped_str, format_span};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{KeyPath, KeyStep, LineageTransform, OriginDescriptor, ValueKeyPath};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import num.error.{int_dec_str};
+
+import span.types.{span_synthetic};
+
+/// Returns a sentinel [ValueKeyPath] for bounds-checked indexing fallbacks.
+local default_value_keypath() -> ValueKeyPath {
+  ValueKeyPath(
+    value: 0,
+    source: #none,
+    transform: #root,
+    keypath: KeyPath(steps: []),
+    origin: OriginDescriptor(label: #none, span: span_synthetic()),
+  )
+}
+
+/// Formats a [LineageTransform] as `"(transform ...)"`.
+///
+/// ## Params
+/// - [transform]: Lineage transformation.
+///
+/// ## Returns
+/// Canonical S-expression string.
+write_transform_text(transform: LineageTransform) -> Utf8String {
+  body = match transform {
+    #root -> "root",
+    #preserve -> "preserve",
+    #widen -> "widen",
+    #repack(perm) -> {
+      inner = loop i {
+        initial .s = "(repack";
+        while i < perm.len;
+        s' = s ++ " " ++ int_dec_str(perm[i] else #outOfBounds -> 0);
+      }.s;
+      inner ++ ")"
+    },
+    #truncate(kept_levels) -> "(truncate " ++ int_dec_str(kept_levels) ++ ")",
+    #genStep -> "gen-step",
+  };
+  "(transform " ++ body ++ ")"
+}
+
+/// Formats a single [KeyStep] as its canonical S-expression.
+local write_step_text(step: KeyStep, interner: StringInterner) -> Utf8String {
+  match step {
+    #constKey(val) -> "(const " ++ format_const_val(val, interner) ++ ")",
+    #dynamicKey(vid) -> "(dyn v" ++ int_dec_str(vid) ++ ")",
+    #rank(rank) -> "(rank " ++ int_dec_str(rank) ++ ")",
+    #gen(step_idx) -> "(gen " ++ int_dec_str(step_idx) ++ ")",
+    #wave(epoch, coords) -> {
+      inner = loop i {
+        initial .s = "(wave " ++ int_dec_str(epoch);
+        while i < coords.len;
+        s' = s ++ " " ++ int_dec_str(coords[i] else #outOfBounds -> 0);
+      }.s;
+      inner ++ ")"
+    },
+    #field(sym) -> "(field " ++ format_escaped_str(interner_resolve_or_empty(interner, sym)) ++ ")",
+    #siteRank(rank) -> "(site " ++ int_dec_str(rank) ++ ")",
+    #seqKey(idx) -> "(seq " ++ int_dec_str(idx) ++ ")",
+  }
+}
+
+/// Formats the optional `  (keypaths ...)\n` S-expression section (empty if `m.keypaths` is empty).
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [interner]: String interner for field, label, and atom text.
+///
+/// ## Returns
+/// Formatted section text, or `""` when `m.keypaths` is empty.
+write_keypaths_section(m: ZirModule, interner: StringInterner) -> Utf8String {
+  if m.keypaths.len == 0 { "" } else {
+    def_kp: ValueKeyPath = default_value_keypath();
+    body = loop i {
+      initial .out = "  (keypaths";
+      while i < m.keypaths.len;
+      kp = m.keypaths[i] else #outOfBounds -> def_kp;
+      src_s = match kp.source {
+        #some(src) -> "(source v" ++ int_dec_str(src) ++ ") ",
+        #none -> "(source none) ",
+      };
+      steps_s = loop j {
+        initial .s = " (steps";
+        while j < kp.keypath.steps.len;
+        st: KeyStep = kp.keypath.steps[j] else #outOfBounds -> #rank(0);
+        s' = s ++ " " ++ write_step_text(st, interner);
+      }.s;
+      lbl_s = match kp.origin.label {
+        #some(sym) -> "(label " ++ format_escaped_str(interner_resolve_or_empty(interner, sym)) ++ ") ",
+        #none -> "(label none) ",
+      };
+      entry = "\n    (kp v"
+        ++ int_dec_str(kp.value)
+        ++ " "
+        ++ src_s
+        ++ write_transform_text(kp.transform)
+        ++ steps_s
+        ++ ") (origin "
+        ++ lbl_s
+        ++ format_span(kp.origin.span)
+        ++ "))";
+      out' = out ++ entry;
+    }.out;
+    body ++ ")\n"
+  }
+}

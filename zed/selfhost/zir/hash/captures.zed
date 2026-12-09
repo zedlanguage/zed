@@ -1,0 +1,453 @@
+//! Iterative $O(V + E)$ region-tree capture-dependency, intra-region topological ordering, and ancestor-root
+//! helpers shared by validation and α-invariant hashing.
+//!
+//! Mirrors `crates/zed-zir/src/hash/captures.rs` verbatim in pure `SyntaxMode::DotAssign`. Every traversal
+//! uses explicit iterative stacks and `O(1)` dense/bitset tables with zero native recursion.
+//!
+//! Mirrors: crates/zed-zir/src/hash/captures.rs.
+
+import zir.error.{ZirError};
+
+import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_node_inputs};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath};
+
+import zir.keypath_hash.{keypath_deps};
+
+import zir.validate_arena.{ChildRegionRef, child_region_list};
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.id.{fill_ints, set_int};
+
+import span.types.{span_synthetic};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Child-region ownership edge paired with its optional enclosing control-node owner.
+///
+/// ## Fields
+/// - [ctrl_owner]: Owning control `NodeId` (`>= 0`), or `-1` for non-control (`#lambda`).
+/// - [child]: Owned child `RegionId`.
+local struct ChildLink { ctrl_owner: int, child: RegionId }
+
+/// Explicit stack frame for iterative lexical-capture region-tree DFS.
+///
+/// ## Variants
+/// - [#enter]: Entering `(rid, parent_rid, owner_nid)` (`parent_rid < 0` at root).
+/// - [#exit]: Leaving region whose parent `parent_rid` (`>= 0`) restores `active_owner`.
+local type CaptureFrame = #enter(RegionId, int, int) | #exit(int);
+
+/// Returns `true` iff [kind] is a control node whose child regions capture outer values.
+///
+/// Mirrors `captures.rs::is_control_node` (`Gamma`, `ParBool`, `ParFork`, `DagSchedule`, `Theta`,
+/// `ElseHandle` — excludes `Lambda`).
+///
+/// ## Params
+/// - [kind]: Structural [NodeKind].
+///
+/// ## Returns
+/// `true` for control nodes inducing intra-region capture dependencies.
+local is_control_node(kind: NodeKind) -> bool {
+  match kind {
+    #gamma(_) -> true,
+    #parBool(_, _, _) -> true,
+    #parFork(_, _, _, _) -> true,
+    #dagSchedule(_, _, _) -> true,
+    #theta(_) -> true,
+    #elseHandle(_, _, _) -> true,
+    _ -> false,
+  }
+}
+
+/// Updates slot [idx] of `[[ChildLink]]` without an `RC=2` fallback copy.
+local set_child_link_row(rows: [[ChildLink]], idx: int, val: [ChildLink]) -> [[ChildLink]] {
+  empty_rows: [[ChildLink]] = [];
+  if idx < 0 || idx >= rows.len { rows } else { rows.set(idx, val) else #outOfBounds -> empty_rows }
+}
+
+/// Allocates [n] empty `[ChildLink]` rows.
+local empty_child_link_rows(n: int) -> [[ChildLink]] {
+  empty_row: [ChildLink] = [];
+  loop i {
+    initial .out: [[ChildLink]] = [];
+    while i < n;
+    out' = out.push(empty_row);
+  }.out
+}
+
+/// Records an intra-region capture edge `owner_nid -> def_nid` if [vid] is defined in a strictly enclosing
+/// ancestor region with an active control-node owner.
+///
+/// Mirrors `captures.rs::record_capture`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [use_rid]: Region currently being scanned.
+/// - [vid]: Referenced SSA value handle.
+/// - [active_owner]: Ancestor `RegionId -> owner_nid` stack table (`-1` = inactive).
+/// - [deps]: Accumulated `owner_nid -> [def_nid]` dependency map.
+///
+/// ## Returns
+/// Updated dependency map.
+local record_capture(
+  m: ZirModule,
+  use_rid: RegionId,
+  vid: ValueId,
+  active_owner: [int],
+  deps: int ->? [NodeId],
+) -> int ->? [NodeId] {
+  if vid < 0 || vid >= m.values.len { deps } else {
+    def_v: ValueDef = default_value_def();
+    vdef = m.values[vid] else #outOfBounds -> def_v;
+    if vdef.region == use_rid { deps } else {
+      match vdef.origin {
+        #nodeOutput(def_nid, _) -> {
+          owner_nid = active_owner[vdef.region] else #outOfBounds -> -1;
+          if owner_nid < 0 { deps } else {
+            // Avoid consecutive duplicate producer entries matching Rust `list.last() != Some(&def_nid)`.
+            match deps.get(owner_nid) {
+              #notFound -> deps.set(owner_nid, [def_nid]),
+              list -> if list.len > 0 && (list[list.len - 1] else #outOfBounds -> -1) == def_nid {
+                deps
+              } else { deps.set(owner_nid, list.push(def_nid)) },
+            }
+          }
+        },
+        #regionParam(_, _) -> deps,
+      }
+    }
+  }
+}
+
+/// Scans all node inputs, region results, and region keypath deps in [rid] for outer captures.
+///
+/// Mirrors `CaptureWalker::scan_region_uses`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rid]: Region to scan.
+/// - [region_kp_deps]: Pre-indexed `RegionId -> [ValueId]` keypath dependencies.
+/// - [active_owner]: Active control-node owner per ancestor region.
+/// - [deps]: Accumulated capture dependency map.
+///
+/// ## Returns
+/// Updated capture dependency map.
+local scan_region_uses(
+  m: ZirModule,
+  rid: RegionId,
+  region_kp_deps: int ->? [ValueId],
+  active_owner: [int],
+  deps: int ->? [NodeId],
+) -> int ->? [NodeId] {
+  if rid < 0 || rid >= m.regions.len { deps } else {
+    def_r: Region = default_region();
+    reg = m.regions[rid] else #outOfBounds -> def_r;
+    empty_vs: [ValueId] = [];
+    // 1. Direct inputs of every node in `rid`.
+    d1 = loop i {
+      initial .acc = deps;
+      while i < reg.nodes.len;
+      nid = reg.nodes[i] else #outOfBounds -> -1;
+      ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_vs };
+      acc' = loop j {
+        initial .a = acc;
+        while j < ins.len;
+        a' = record_capture(m, rid, ins[j] else #outOfBounds -> -1, active_owner, a);
+      }.a;
+    }.acc;
+    // 2. Exit results of `rid`.
+    d2 = loop i {
+      initial .acc = d1;
+      while i < reg.results.len;
+      acc' = record_capture(m, rid, reg.results[i] else #outOfBounds -> -1, active_owner, acc);
+    }.acc;
+    // 3. Keypath dependencies anchored on values owned by `rid`.
+    match region_kp_deps.get(rid) {
+      #notFound -> d2,
+      kdeps -> loop i {
+        initial .acc = d2;
+        while i < kdeps.len;
+        acc' = record_capture(m, rid, kdeps[i] else #outOfBounds -> -1, active_owner, acc);
+      }.acc,
+    }
+  }
+}
+
+/// Collects keypath value dependencies grouped by the owner value's defining `RegionId`.
+///
+/// Mirrors `captures.rs::collect_region_keypath_deps`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+///
+/// ## Returns
+/// Map `RegionId -> [ValueId]`.
+local collect_region_keypath_deps(m: ZirModule) -> int ->? [ValueId] {
+  if m.keypaths.len == 0 { Map() } else {
+    def_kp: ValueKeyPath = ValueKeyPath(
+      value: -1,
+      source: #none,
+      transform: #root,
+      keypath: KeyPath(steps: []),
+      origin: OriginDescriptor(label: #none, span: span_synthetic()),
+    );
+    def_v: ValueDef = default_value_def();
+    loop i {
+      initial .tbl: int ->? [ValueId] = Map();
+      while i < m.keypaths.len;
+      kp = m.keypaths[i] else #outOfBounds -> def_kp;
+      if kp.value >= 0 && kp.value < m.values.len {
+        owner = m.values[kp.value] else #outOfBounds -> def_v;
+        rid = owner.region;
+        deps = keypath_deps(kp);
+        tbl' = loop j {
+          initial .t = tbl;
+          while j < deps.len;
+          dep = deps[j] else #outOfBounds -> -1;
+          t' = match t.get(rid) { #notFound -> t.set(rid, [dep]), xs -> t.set(rid, xs.push(dep)) };
+        }.t;
+      };
+    }.tbl
+  }
+}
+
+/// Collects traversal roots: function bodies first, then any parentless detached regions.
+///
+/// Mirrors `captures.rs::collect_capture_roots`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [has_parent]: Bitset marking regions owned by some structural node.
+///
+/// ## Returns
+/// Ordered `[RegionId]` root list.
+local collect_capture_roots(m: ZirModule, has_parent: BitSet) -> [RegionId] {
+  r_count = m.regions.len;
+  def_f: FuncDef = default_func_def();
+  // First add every function body region.
+  p1 = loop i {
+    initial .roots: [RegionId] = [];
+    initial .queued = bitset_with_capacity(r_count);
+    while i < m.funcs.len;
+    f = m.funcs[i] else #outOfBounds -> def_f;
+    if f.body >= 0 && f.body < r_count {
+      (q1, inserted) = bitset_insert(queued, f.body);
+      queued' = q1;
+      if inserted {
+        roots' = roots.push(f.body);
+      };
+    };
+  };
+  // Then include any detached root region with no parent owner.
+  loop rid {
+    initial .roots = p1.roots;
+    initial queued = p1.queued;
+    while rid < r_count;
+    if !bitset_contains(has_parent, rid) {
+      (q1, inserted) = bitset_insert(queued, rid);
+      queued' = q1;
+      if inserted {
+        roots' = roots.push(rid);
+      };
+    };
+  }.roots
+}
+
+/// Walks the region tree rooted at [root] iteratively, recording lexical capture deps.
+///
+/// Mirrors `CaptureWalker::walk_from`.
+local walk_from(
+  m: ZirModule,
+  root: RegionId,
+  child_links: [[ChildLink]],
+  region_kp_deps: int ->? [ValueId],
+  visited: BitSet,
+  active_owner: [int],
+  deps: int ->? [NodeId],
+) -> (BitSet, [int], int ->? [NodeId]) {
+  empty_stk: [CaptureFrame] = [];
+  empty_links: [ChildLink] = [];
+  def_link: ChildLink = ChildLink(ctrl_owner: -1, child: 0);
+  (v0, _) = bitset_insert(visited, root);
+  res = loop {
+    initial stk: [CaptureFrame] = [#enter(root, -1, -1)];
+    initial .vis = v0;
+    initial .ao = active_owner;
+    initial .dp = deps;
+    while stk.len > 0;
+    (rest, frame) = stk.pop() else #empty -> (empty_stk, #exit(-1));
+    match frame {
+      #enter(rid, p_rid, owner_nid) -> {
+        ao1 = if p_rid >= 0 { set_int(ao, p_rid, owner_nid) } else { ao };
+        stk1 = rest.push(#exit(p_rid));
+        dp1 = scan_region_uses(m, rid, region_kp_deps, ao1, dp);
+        links = child_links[rid] else #outOfBounds -> empty_links;
+        n = links.len;
+        pushed = loop i {
+          initial .s = stk1;
+          initial .v = vis;
+          while i < n;
+          lk = links[n - 1 - i] else #outOfBounds -> def_link;
+          (v1, ins) = bitset_insert(v, lk.child);
+          v' = v1;
+          if ins {
+            p_for_child = if lk.ctrl_owner >= 0 then rid else -1;
+            s' = s.push(#enter(lk.child, p_for_child, lk.ctrl_owner));
+          };
+        };
+        stk' = pushed.s;
+        vis' = pushed.v;
+        ao' = ao1;
+        dp' = dp1;
+      },
+      #exit(p_rid) -> {
+        stk' = rest;
+        if p_rid >= 0 {
+          ao' = set_int(ao, p_rid, -1);
+        };
+      },
+    };
+  };
+  (res.vis, res.ao, res.dp)
+}
+
+/// Computes intra-region producer dependencies induced by control-node child-region lexical captures
+/// (`Gamma`, `ParBool`, `ParFork`, `DagSchedule`, `Theta`, `ElseHandle`) in strict $O(V + E)$ time.
+///
+/// Mirrors `crates/zed-zir/src/hash/captures.rs::build_control_capture_deps`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+///
+/// ## Returns
+/// Map `owner_node_id -> [producer_node_id]` (empty map when no control nodes exist).
+build_control_capture_deps(m: ZirModule) -> int ->? [NodeId] {
+  def_nd: Node = default_node();
+  has_ctrl = loop i {
+    initial .found = false;
+    while i < m.nodes.len && !found;
+    nd = m.nodes[i] else #outOfBounds -> def_nd;
+    if is_control_node(nd.kind) {
+      found' = true;
+    };
+  }.found;
+  if !has_ctrl { Map() } else {
+    r_count = m.regions.len;
+    def_r: Region = default_region();
+    def_edge: ChildRegionRef = ChildRegionRef(region: 0, expected_kind: #function);
+    empty_links: [ChildLink] = [];
+    // Build parent-to-child links and mark every region that has an enclosing parent.
+    graph = loop rid {
+      initial .links = empty_child_link_rows(r_count);
+      initial .has_par = bitset_with_capacity(r_count);
+      while rid < r_count;
+      reg = m.regions[rid] else #outOfBounds -> def_r;
+      inner = loop j {
+        initial .row = links[rid] else #outOfBounds -> empty_links;
+        initial .hp = has_par;
+        while j < reg.nodes.len;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        if nid >= 0 && nid < m.nodes.len {
+          nd = m.nodes[nid] else #outOfBounds -> def_nd;
+          ctrl = if is_control_node(nd.kind) then nid else -1;
+          es = child_region_list(m, nd.kind);
+          added = loop k {
+            initial .rw = row;
+            initial .h = hp;
+            while k < es.len;
+            e = es[k] else #outOfBounds -> def_edge;
+            if e.region >= 0 && e.region < r_count {
+              rw' = rw.push(ChildLink(ctrl_owner: ctrl, child: e.region));
+              (h2, _) = bitset_insert(h, e.region);
+              h' = h2;
+            };
+          };
+          row' = added.rw;
+          hp' = added.h;
+        };
+      };
+      links' = set_child_link_row(links, rid, inner.row);
+      has_par' = inner.hp;
+    };
+    roots = collect_capture_roots(m, graph.has_par);
+    kp_deps = collect_region_keypath_deps(m);
+    loop i {
+      initial vis = bitset_with_capacity(r_count);
+      initial ao = fill_ints(r_count, -1);
+      initial .dp: int ->? [NodeId] = Map();
+      while i < roots.len;
+      rt = roots[i] else #outOfBounds -> 0;
+      (v1, ao1, dp1) = walk_from(m, rt, graph.links, kp_deps, vis, ao, dp);
+      vis' = v1;
+      ao' = ao1;
+      dp' = dp1;
+    }.dp
+  }
+}
+
+/// Traces [target]'s parent-region ownership chain up to its topmost detached root, returning
+/// `#err(#regionCycle)` if the ownership chain cycles.
+///
+/// Mirrors `crates/zed-zir/src/hash/captures.rs::find_detached_root_region`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [target]: Starting `RegionId`.
+///
+/// ## Returns
+/// Topmost enclosing `RegionId`, or `#err(#regionCycle)`.
+find_detached_root_region(m: ZirModule, target: RegionId) -> RegionId | #err(ZirError) {
+  r_count = m.regions.len;
+  def_r: Region = default_region();
+  def_nd: Node = default_node();
+  def_edge: ChildRegionRef = ChildRegionRef(region: 0, expected_kind: #function);
+  parent_of = loop rid {
+    initial .par = fill_ints(r_count, -1);
+    while rid < r_count;
+    reg = m.regions[rid] else #outOfBounds -> def_r;
+    par' = loop j {
+      initial .p = par;
+      while j < reg.nodes.len;
+      nid = reg.nodes[j] else #outOfBounds -> -1;
+      if nid >= 0 && nid < m.nodes.len {
+        nd = m.nodes[nid] else #outOfBounds -> def_nd;
+        es = child_region_list(m, nd.kind);
+        p' = loop k {
+          initial .q = p;
+          while k < es.len;
+          ch = (es[k] else #outOfBounds -> def_edge).region;
+          if ch >= 0 && ch < r_count && (q[ch] else #outOfBounds -> -1) < 0 {
+            q' = set_int(q, ch, rid);
+          };
+        }.q;
+      };
+    }.p;
+  }.par;
+  // Walk upward while tracking visited regions to detect ownership cycles.
+  walk = loop {
+    initial .cur = target;
+    initial vis = bitset_with_capacity(r_count);
+    initial .cycled = false;
+    initial done = false;
+    while !done;
+    (v1, ins) = bitset_insert(vis, cur);
+    vis' = v1;
+    if !ins {
+      cycled' = true;
+      done' = true;
+    } else {
+      p = parent_of[cur] else #outOfBounds -> -1;
+      if p < 0 {
+        done' = true;
+      } else {
+        cur' = p;
+      };
+    };
+  };
+  if walk.cycled { #err(#regionCycle([walk.cur])) } else { walk.cur }
+}

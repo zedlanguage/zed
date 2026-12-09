@@ -1,0 +1,316 @@
+//! Iterative $O(V + E)$ DFS region-interval timestamps, escaping-lambda detection, and outer-lambda value
+//! reference collection for port-linearity validation.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/state_graph.rs (`compute_region_intervals`,
+//! `collect_escape_and_outer_lam_refs`, `record_outer_lam_ref`).
+
+import zir.validate_ports.state_graph_ext.{canon_val, child_region_ids, resolve_known_lambda, value_get};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir.{ZirModule, zir_node_inputs};
+
+import zir.hash.util.{default_func_def, default_node, default_region};
+
+/// Reference to an outer SSA value inside a nested `#lambda` body (the Rust tuple
+/// `(RegionId, NodeId, ValueId)`).
+///
+/// ## Fields
+/// - [lam_reg]: Region owning the `#lambda` node.
+/// - [lam_nid]: The enclosing `#lambda` `NodeId`.
+/// - [value]: Canonicalized outer `ValueId` referenced inside the lambda.
+struct OuterLamRef { lam_reg: RegionId, lam_nid: NodeId, value: ValueId }
+
+/// Innermost enclosing `#lambda` of a region (the Rust tuple `(NodeId, RegionId)`).
+///
+/// ## Fields
+/// - [nid]: The `#lambda` `NodeId`.
+/// - [body]: The `#lambda` body `RegionId`.
+struct EnclLam { nid: NodeId, body: RegionId }
+
+/// Optional [EnclLam] (Rust `Option<(NodeId, RegionId)>`).
+type OptEnclLam = #none | #some(EnclLam);
+
+/// DFS entry/exit interval tables computed by [compute_region_intervals].
+///
+/// ## Fields
+/// - [tin]: DFS discovery timestamp per region.
+/// - [tout]: DFS finish timestamp per region.
+/// - [reg_callable]: Owning callable index per region (`-1` for unreachable, Rust `u32::MAX`).
+/// - [encl_lam]: Innermost enclosing `#lambda` per region.
+struct RegionIntervals { tin: [int], tout: [int], reg_callable: [int], encl_lam: [OptEnclLam] }
+
+/// Explicit iterative DFS stack frame for [compute_region_intervals] (Rust `IntervalStep`).
+///
+/// ## Fields
+/// - [rid]: Target `RegionId`.
+/// - [cid]: Owning callable index.
+/// - [lam]: Enclosing `#lambda`, if any.
+/// - [expanded]: `false` on entry visit, `true` on post-order exit.
+local struct IntervalFrame { rid: RegionId, cid: int, lam: OptEnclLam, expanded: bool }
+
+/// Sets entry [idx] of [xs] to [val]; out-of-range indices leave [xs] unchanged.
+///
+/// ## Params
+/// - [xs]: Array consumed linearly.
+/// - [idx]: Zero-based index.
+/// - [val]: Replacement entry.
+///
+/// ## Returns
+/// Updated `[OptEnclLam]`.
+local set_encl_lam(xs: [OptEnclLam], idx: int, val: OptEnclLam) -> [OptEnclLam] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Pushes child regions of [rid] onto [stk] in reverse order so DFS visits children left to right.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Parent region being expanded.
+/// - [cid]: Active callable index.
+/// - [lam]: Active enclosing `#lambda`, if any.
+/// - [lambda_callable]: Mapping `node_id -> callable_idx` (`-1` for non-lambdas).
+/// - [stk]: Running DFS [IntervalFrame] stack.
+///
+/// ## Returns
+/// Extended [IntervalFrame] stack.
+local push_interval_children(
+  m: ZirModule,
+  rid: RegionId,
+  cid: int,
+  lam: OptEnclLam,
+  lambda_callable: [int],
+  stk: [IntervalFrame],
+) -> [IntervalFrame] {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  // Collect child frames in forward order first, then push reversed to preserve left-to-right DFS order.
+  children = loop ni {
+    initial .acc: [IntervalFrame] = [];
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    nd = m.nodes[nid] else #outOfBounds -> default_node();
+    acc' = match nd.kind {
+      #lambda(body, _, _) -> acc.push(
+        IntervalFrame(
+          rid: body,
+          cid: get_int(lambda_callable, nid, -1),
+          lam: #some(EnclLam(nid:, body:)),
+          expanded: false,
+        ),
+      ),
+      _ -> {
+        rids = child_region_ids(m, nd.kind);
+        loop ci {
+          initial .cur = acc;
+          while ci < rids.len;
+          cur' = cur.push(IntervalFrame(rid: get_int(rids, ci, -1), cid:, lam:, expanded: false));
+        }.cur
+      },
+    };
+  }.acc;
+  loop ri {
+    initial .out = stk;
+    while ri < children.len;
+    fr = children[children.len - 1 - ri]
+      else #outOfBounds -> IntervalFrame(rid: -1, cid: -1, lam: #none, expanded: false);
+    out' = out.push(fr);
+  }.out
+}
+
+/// Computes iterative DFS entry/exit timestamps and enclosing-lambda tables in $O(V + E)$ time, mirroring
+/// `compute_region_intervals`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [lambda_callable]: Mapping `node_id -> callable_idx` (`-1` for non-lambdas).
+///
+/// ## Returns
+/// Populated [RegionIntervals] covering every function-reachable region.
+compute_region_intervals(m: ZirModule, lambda_callable: [int]) -> RegionIntervals {
+  r_len = m.regions.len;
+  // Seed the DFS stack with every top-level function body.
+  stk0 = loop fid {
+    initial .s: [IntervalFrame] = [];
+    while fid < m.funcs.len;
+    fd = m.funcs[fid] else #outOfBounds -> default_func_def();
+    s' = s.push(IntervalFrame(rid: fd.body, cid: fid, lam: #none, expanded: false));
+  }.s;
+  empty_stk: [IntervalFrame] = [];
+  encl0: [OptEnclLam] = loop i {
+    initial .acc: [OptEnclLam] = [];
+    while i < r_len;
+    acc' = acc.push(#none);
+  }.acc;
+  loop _step {
+    initial stk = stk0;
+    initial timer = 0;
+    initial tin = fill_ints(r_len, 0);
+    initial tout = fill_ints(r_len, 0);
+    initial reg_callable = fill_ints(r_len, -1);
+    initial encl_lam = encl0;
+    while stk.len > 0;
+    (rest, fr) = stk.pop()
+      else #empty -> (empty_stk, IntervalFrame(rid: -1, cid: -1, lam: #none, expanded: true));
+    if fr.expanded {
+      tout' = set_int(tout, fr.rid, timer);
+      stk' = rest;
+    } else {
+      t1 = timer + 1;
+      timer' = t1;
+      tin' = set_int(tin, fr.rid, t1);
+      reg_callable' = set_int(reg_callable, fr.rid, fr.cid);
+      encl_lam' = set_encl_lam(encl_lam, fr.rid, fr.lam);
+      stk' = push_interval_children(
+        m,
+        fr.rid,
+        fr.cid,
+        fr.lam,
+        lambda_callable,
+        rest.push(fr with { expanded = true }),
+      );
+    };
+    RegionIntervals(tin:, tout:, reg_callable:, encl_lam:)
+  }
+}
+
+/// Records an [OuterLamRef] whenever [raw_v] used inside `lam_body` is defined outside `lam_body`'s DFS
+/// interval, mirroring `record_outer_lam_ref`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [raw_v]: Referenced `ValueId`.
+/// - [lam_opt]: Enclosing `#lambda` of the region holding the reference, if any.
+/// - [iv]: Precomputed [RegionIntervals].
+/// - [outer_refs]: Running map `def_callable_idx -> [OuterLamRef]`.
+///
+/// ## Returns
+/// Updated `outer_refs` map.
+local record_outer_lam_ref(
+  m: ZirModule,
+  raw_v: ValueId,
+  lam_opt: OptEnclLam,
+  iv: RegionIntervals,
+  outer_refs: Map(int, [OuterLamRef]),
+) -> Map(int, [OuterLamRef]) = match lam_opt {
+  #none -> outer_refs,
+  #some(el) -> {
+    lam_nid = el.nid;
+    lam_body = el.body;
+    v = canon_val(m, raw_v);
+    match value_get(m, v) {
+      #none -> outer_refs,
+      #some(vdef) -> {
+        di = vdef.region;
+        // Outside DFS interval [tin[lam_body], tout[lam_body]] means defined strictly outside the lambda.
+        if get_int(iv.tin, di, 0) < get_int(iv.tin, lam_body, 0)
+          || get_int(iv.tout, di, 0) > get_int(iv.tout, lam_body, 0) {
+          def_cid = get_int(iv.reg_callable, di, -1);
+          if def_cid < 0 { outer_refs } else {
+            lnd = m.nodes[lam_nid] else #outOfBounds -> default_node();
+            empty_refs: [OuterLamRef] = [];
+            prev: [OuterLamRef] = outer_refs.get(def_cid) else #notFound -> empty_refs;
+            outer_refs.set(def_cid, prev.push(OuterLamRef(lam_reg: lnd.region, lam_nid:, value: v)))
+          }
+        } else { outer_refs }
+      },
+    }
+  },
+};
+
+/// Marks [raw_v]'s originating `#lambda` node as escaping inside [esc], if any.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [raw_v]: Referenced `ValueId`.
+/// - [esc]: Running escaping-lambda boolean table.
+///
+/// ## Returns
+/// Updated escaping-lambda boolean table.
+local mark_lambda_escape(m: ZirModule, raw_v: ValueId, esc: [bool]) -> [bool] = match resolve_known_lambda(
+  m,
+  raw_v,
+) {
+  #some(kl) -> set_bool(esc, kl.node, true),
+  #none -> esc,
+};
+
+/// Scans one region's nodes and results to update escaping-lambda flags and outer-lambda references.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region to scan.
+/// - [iv]: Precomputed [RegionIntervals].
+/// - [lam_esc0]: Running escaping-lambda boolean table.
+/// - [outer0]: Running `callable_idx -> [OuterLamRef]` map.
+///
+/// ## Returns
+/// Updated pair `(lambda_escapes, outer_refs)`.
+local scan_region_escape_and_refs(
+  m: ZirModule,
+  rid: RegionId,
+  iv: RegionIntervals,
+  lam_esc0: [bool],
+  outer0: Map(int, [OuterLamRef]),
+) -> ([bool], Map(int, [OuterLamRef])) {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  lam_opt: OptEnclLam = iv.encl_lam[rid] else #outOfBounds -> #none;
+  empty_v: [ValueId] = [];
+  // Scan all node inputs; indirect Apply callee slot 0 does not cause escape.
+  (esc1, out1) = loop ni {
+    initial esc = lam_esc0;
+    initial oref = outer0;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    nd = m.nodes[nid] else #outOfBounds -> default_node();
+    is_indirect = match nd.kind { #apply(#indirect) -> true, _ -> false };
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    (e2, o2) = loop slot {
+      initial ce = esc;
+      initial co = oref;
+      while slot < ins.len;
+      raw_v = get_int(ins, slot, -1);
+      if !(slot == 0 && is_indirect) {
+        ce' = mark_lambda_escape(m, raw_v, ce);
+      };
+      co' = record_outer_lam_ref(m, raw_v, lam_opt, iv, co);
+      (ce, co)
+    };
+    esc' = e2;
+    oref' = o2;
+    (esc, oref)
+  };
+  // Scan all region results (any lambda yielded from a region escapes).
+  loop ri {
+    initial esc = esc1;
+    initial oref = out1;
+    while ri < reg.results.len;
+    raw_v = get_int(reg.results, ri, -1);
+    esc' = mark_lambda_escape(m, raw_v, esc);
+    oref' = record_outer_lam_ref(m, raw_v, lam_opt, iv, oref);
+    (esc, oref)
+  }
+}
+
+/// Computes module-wide escaping-lambda flags and per-callable outer-lambda references in $O(V + E)$.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [lambda_callable]: Mapping `node_id -> callable_idx` (`-1` for non-lambdas).
+///
+/// ## Returns
+/// Pair `(lambda_escapes, callable_outer_lam_refs)`.
+collect_escape_and_outer_lam_refs(m: ZirModule, lambda_callable: [int]) -> ([bool], Map(int, [OuterLamRef])) {
+  iv = compute_region_intervals(m, lambda_callable);
+  loop rid {
+    initial esc = fill_bools(m.nodes.len, false);
+    initial oref: Map(int, [OuterLamRef]) = Map();
+    while rid < m.regions.len;
+    (e2, o2) = scan_region_escape_and_refs(m, rid, iv, esc, oref);
+    esc' = e2;
+    oref' = o2;
+    (esc, oref)
+  }
+}

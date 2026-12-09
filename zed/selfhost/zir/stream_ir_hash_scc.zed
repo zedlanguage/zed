@@ -1,0 +1,379 @@
+//! Iterative $O((V + E) \log V)$ SCC-canonical α-invariant stage hashing for cyclic
+//! [StreamPlan](stream_ir.zed) graphs (`zed/selfhost/zir/stream_ir_hash_scc.zed`).
+//!
+//! mirrors `crates/zed-zir/src/stream_ir_hash_scc.rs` (`F-16`) bit-for-bit. Decomposes the stage dependency
+//! graph (`stage -> input`) via iterative Tarjan SCC (emitting upstream SCCs strictly before downstream
+//! consumers), hashes acyclic singletons directly with [ops_hash_acyclic_stage](stream_ir_hash_ops.zed), and
+//! canonicalizes cyclic SCCs via Hopcroft 1-WL partition refinement
+//! ([partition_from_init](stream_ir_hash_part.zed), [partition_refine](stream_ir_hash_part.zed)).
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_hash_scc.rs
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import zir.stream_ir.{StreamPlan, StreamStage, stage_inputs};
+
+import zir.stream_ir_hash_ops.{
+  ops_hash_acyclic_stage,
+  ops_write_kind_payload,
+  ops_write_stage_header,
+  zero_digest,
+};
+
+import zir.stream_ir_hash_scc_dep.{compute_dep_sccs_topo};
+
+import zir.stream_ir_hash_part.{PartitionState, partition_from_init, partition_refine};
+
+import zir.stream_ir_hash_sort.{CanonEdge, SccInEdges, SccOutEdge, sort_canon_edges};
+
+import ds.id.{NodeId, fill_ints, node_id, set_int};
+
+import zir.arr.{get_int};
+
+/// Domain tag for per-vertex initial SCC digests before 1-WL refinement.
+///
+/// ## Returns
+/// `"zed.zir.stream_ir.stage_scc_init.v1"`.
+local stage_scc_init_tag() -> Utf8String = "zed.zir.stream_ir.stage_scc_init.v1";
+
+/// Domain tag for the canonical quotient digest of a refined cyclic SCC.
+///
+/// ## Returns
+/// `"zed.zir.stream_ir.stage_scc_canon.v1"`.
+local stage_scc_canon_tag() -> Utf8String = "zed.zir.stream_ir.stage_scc_canon.v1";
+
+/// Domain tag for finalizing each individual stage's α-digest from its SCC quotient and class ID.
+///
+/// ## Returns
+/// `"zed.zir.stream_ir.stage_scc_node.v1"`.
+local stage_scc_node_tag() -> Utf8String = "zed.zir.stream_ir.stage_scc_node.v1";
+
+/// Typed fallback [StreamStage](stream_ir.zed) for unreachable `#outOfBounds` branches.
+///
+/// ## Returns
+/// Synthetic `#source` [StreamStage](stream_ir.zed).
+local empty_stage() -> StreamStage = StreamStage(
+  id: 0,
+  region_id: 0,
+  scope: 0,
+  order: #lex,
+  effect: #pure,
+  kind: #source(0, false),
+);
+
+/// Typed empty `[int]` array avoiding `[never; 0]` union widening.
+///
+/// ## Returns
+/// Empty `[int]`.
+local empty_ints() -> [int] = [];
+
+/// Typed empty `[NodeId]` array avoiding `[never; 0]` union widening.
+///
+/// ## Returns
+/// Empty `[NodeId]`.
+local empty_nodes() -> [NodeId] = [];
+
+/// Returns the stage index stored at position [i] of SCC member list [comp] (`0` when out of bounds).
+///
+/// ## Params
+/// - [comp]: SCC member list.
+/// - [i]: Position in [comp].
+///
+/// ## Returns
+/// Global stage index.
+local comp_at(comp: [NodeId], i: int) -> int = (comp[i] else #outOfBounds -> node_id(0)).raw;
+
+/// Typed empty `[SccOutEdge]` array avoiding `[never; 0]` union widening.
+///
+/// ## Returns
+/// Empty `[SccOutEdge]`.
+local empty_out_edges() -> [SccOutEdge] = [];
+
+/// Bounds-checked in-place setter for ``Digest`` preserving `RC == 1`.
+///
+/// ## Params
+/// - [xs]: Owned ``Digest`` array.
+/// - [idx]: Target index.
+/// - [val]: Replacement `Digest`.
+///
+/// ## Returns
+/// Updated ``Digest`` array.
+local set_digest(xs: [Digest], idx: int, val: Digest) -> [Digest] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-checked in-place setter for `[[SccOutEdge]]` preserving `RC == 1`.
+///
+/// ## Params
+/// - [xs]: Owned outgoing-adjacency array.
+/// - [idx]: Target index.
+/// - [val]: Replacement edge list.
+///
+/// ## Returns
+/// Updated outgoing-adjacency array.
+local set_out_list(xs: [[SccOutEdge]], idx: int, val: [SccOutEdge]) -> [[SccOutEdge]] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Allocates a ``Digest`` array of length [n] filled with [zero_digest](stream_ir_hash_ops.zed).
+///
+/// ## Params
+/// - [n]: Array length.
+///
+/// ## Returns
+/// Zero-initialized ``Digest`` array.
+local fill_zero_digests(n: int) -> [Digest] {
+  z = zero_digest();
+  loop i {
+    initial out: [Digest] = [];
+    while i < n;
+    out' = out.push(z);
+    out
+  }
+}
+
+/// Allocates [k] empty outgoing-edge lists.
+///
+/// ## Params
+/// - [k]: Number of local vertices in the SCC.
+///
+/// ## Returns
+/// Array of [k] empty `[SccOutEdge]` lists.
+local fill_empty_out_adj(k: int) -> [[SccOutEdge]] {
+  loop i {
+    initial out: [[SccOutEdge]] = [];
+    while i < k;
+    out' = out.push(empty_out_edges());
+    out
+  }
+}
+
+/// Processes one input slot (`0` or `1`) of stage [u] (SCC-local index [i]) while constructing initial SCC
+/// digests and intra-SCC adjacency tables.
+///
+/// ## Params
+/// - [h]: Active `Hasher` for [u]'s initial digest.
+/// - [u]: Global stage index.
+/// - [i]: SCC-local index of [u].
+/// - [slot_idx]: Input slot number (`0` or `1`).
+/// - [v]: Upstream stage index (`-1` if unused).
+/// - [epoch]: Active SCC membership epoch.
+/// - [local_epoch]: Global-to-SCC membership epoch table.
+/// - [local_idx]: Global-to-SCC local index table.
+/// - [digests]: Already-finalized upstream stage α-digests.
+/// - [in_edge]: Current [SccInEdges](stream_ir_hash_sort.zed) record for [i].
+/// - [out_adj]: Owned intra-SCC outgoing adjacency lists.
+///
+/// ## Returns
+/// Updated `(hasher, in_edge, out_adj)`.
+local process_scc_input_slot(
+  h: Hasher,
+  u: int,
+  i: int,
+  slot_idx: int,
+  v: int,
+  epoch: int,
+  local_epoch: [int],
+  local_idx: [int],
+  digests: [Digest],
+  in_edge: SccInEdges,
+  out_adj: [[SccOutEdge]],
+) -> (Hasher, SccInEdges, [[SccOutEdge]]) {
+  if v < 0 { (h, in_edge, out_adj) } else if v == u {
+    // Self-loop: tag 2 plus self intra-SCC edge on slot_idx.
+    h1 = h.write_tag(2);
+    ie1 = if slot_idx == 0 { in_edge with { src0 = i } } else { in_edge with { src1 = i } };
+    cur_o = out_adj[i] else #outOfBounds -> empty_out_edges();
+    oa_p = set_out_list(out_adj, i, empty_out_edges());
+    oa1 = set_out_list(oa_p, i, cur_o.push(SccOutEdge(dst: i, slot: slot_idx)));
+    (h1, ie1, oa1)
+  } else if v < local_epoch.len && get_int(local_epoch, v, 0) == epoch {
+    // Intra-SCC edge from another member: tag 1 plus directed local edge src_local -> i.
+    h1 = h.write_tag(1);
+    src_local = get_int(local_idx, v, 0);
+    ie1 = if slot_idx == 0 { in_edge with { src0 = src_local } } else { in_edge with { src1 = src_local } };
+    cur_o = out_adj[src_local] else #outOfBounds -> empty_out_edges();
+    oa_p = set_out_list(out_adj, src_local, empty_out_edges());
+    oa1 = set_out_list(oa_p, src_local, cur_o.push(SccOutEdge(dst: i, slot: slot_idx)));
+    (h1, ie1, oa1)
+  } else {
+    // External upstream input: tag 0 plus finalized 32-byte upstream α-digest.
+    ext = if v < digests.len { digests[v] else #outOfBounds -> zero_digest() } else { zero_digest() };
+    (h.write_tag(0).write_bytes(ext.as_bytes), in_edge, out_adj)
+  }
+}
+
+/// Appends a [CanonEdge](stream_ir_hash_sort.zed) onto [edges] when intra-SCC source index [src] is
+/// non-negative.
+///
+/// ## Params
+/// - [edges]: Owned canonical edge array.
+/// - [src]: SCC-local source vertex index (`-1` if absent).
+/// - [slot]: Target input slot (`0` or `1`).
+/// - [dst_c]: Destination refinement class ID.
+/// - [class_of]: Refinement class map `local_vertex -> class_id`.
+///
+/// ## Returns
+/// Updated `[CanonEdge](stream_ir_hash_sort.zed)` array.
+local maybe_push_canon_edge(
+  edges: [CanonEdge],
+  src: int,
+  slot: int,
+  dst_c: int,
+  class_of: [int],
+) -> [CanonEdge] = if src >= 0 {
+  edges.push(CanonEdge(src_c: get_int(class_of, src, 0), slot:, dst_c:))
+} else { edges };
+
+/// Computes the canonical BLAKE3 quotient `Digest` of a refined cyclic SCC of size [k].
+///
+/// ## Params
+/// - [k]: Number of stages in the cyclic SCC.
+/// - [part]: Stabilized Hopcroft 1-WL [PartitionState](stream_ir_hash_part.zed).
+/// - [in_adj]: Intra-SCC incoming edges per local vertex.
+///
+/// ## Returns
+/// Canonical quotient `Digest` matching Rust `compute_scc_canonical_digest` bit-for-bit.
+local compute_scc_canonical_digest(k: int, part: PartitionState, in_adj: [SccInEdges]) -> Digest {
+  h0 = hasher_new(#zir).write_str(stage_scc_canon_tag()).write_u64(k).write_u64(part.classes.len);
+  // Commit each refined class's cardinality and initial α-digest in canonical class-ID order.
+  h1 = loop c {
+    initial h = h0;
+    while c < part.classes.len;
+    members = part.classes[c] else #outOfBounds -> empty_ints();
+    cinit = part.class_init[c] else #outOfBounds -> zero_digest();
+    h' = h.write_u64(members.len).write_bytes(cinit.as_bytes);
+    h
+  };
+  // Collect and sort all canonical intra-SCC quotient edges (src_class, slot, dst_class).
+  def_in = SccInEdges(src0: -1, src1: -1);
+  raw_edges = loop dst {
+    initial acc: [CanonEdge] = [];
+    while dst < in_adj.len;
+    dst_c = get_int(part.class_of, dst, 0);
+    ins = in_adj[dst] else #outOfBounds -> def_in;
+    acc1 = maybe_push_canon_edge(acc, ins.src0, 0, dst_c, part.class_of);
+    acc' = maybe_push_canon_edge(acc1, ins.src1, 1, dst_c, part.class_of);
+    acc
+  };
+  sorted = sort_canon_edges(raw_edges);
+  def_e = CanonEdge(src_c: 0, slot: 0, dst_c: 0);
+  h2 = loop i {
+    initial h = h1.write_u64(sorted.len);
+    while i < sorted.len;
+    e = sorted[i] else #outOfBounds -> def_e;
+    h' = h.write_u32(e.src_c).write_tag(e.slot).write_u32(e.dst_c);
+    h
+  };
+  h2.finish
+}
+
+/// Computes canonical α-digests for every stage inside cyclic SCC [comp] and writes them into [digests0].
+///
+/// ## Params
+/// - [stages]: Plan stage table.
+/// - [comp]: Global stage indices belonging to this cyclic SCC.
+/// - [epoch]: Unique SCC epoch stamp (`>= 1`).
+/// - [local_epoch0]: Owned global-to-epoch table.
+/// - [local_idx0]: Owned global-to-local-index table.
+/// - [digests0]: Owned per-stage α-digest table.
+///
+/// ## Returns
+/// Updated `(local_epoch, local_idx, digests)`.
+local hash_cyclic_scc(
+  stages: [StreamStage],
+  comp: [NodeId],
+  epoch: int,
+  local_epoch0: [int],
+  local_idx0: [int],
+  digests0: [Digest],
+) -> ([int], [int], [Digest]) {
+  k = comp.len;
+  // Stamp local SCC membership epoch and dense 0..k local indices.
+  (lep, lidx) = loop i {
+    initial le = local_epoch0;
+    initial li = local_idx0;
+    while i < k;
+    u = comp_at(comp, i);
+    le' = set_int(le, u, epoch);
+    li' = set_int(li, u, i);
+    (le, li)
+  };
+  // Compute initial per-vertex SCC digests and build intra-SCC in/out adjacency tables.
+  (init_digs, in_adj, out_adj) = loop i {
+    initial digs: [Digest] = [];
+    initial ina: [SccInEdges] = [];
+    initial outa = fill_empty_out_adj(k);
+    while i < k;
+    u = comp_at(comp, i);
+    st = stages[u] else #outOfBounds -> empty_stage();
+    h0 = ops_write_kind_payload(
+      ops_write_stage_header(hasher_new(#zir).write_str(stage_scc_init_tag()), st),
+      st.kind,
+    );
+    (in0, in1) = stage_inputs(st.kind);
+    ie0 = SccInEdges(src0: -1, src1: -1);
+    (h1, ie1, outa1) = process_scc_input_slot(h0, u, i, 0, in0, epoch, lep, lidx, digests0, ie0, outa);
+    (h2, ie2, outa2) = process_scc_input_slot(h1, u, i, 1, in1, epoch, lep, lidx, digests0, ie1, outa1);
+    digs' = digs.push(h2.finish);
+    ina' = ina.push(ie2);
+    outa' = outa2;
+    (digs, ina, outa)
+  };
+  // Refine partition to canonical 1-WL fixed point and derive each member's α-digest.
+  part = partition_refine(partition_from_init(init_digs), in_adj, out_adj);
+  scc_digest = compute_scc_canonical_digest(k, part, in_adj);
+  scc_bytes = scc_digest.as_bytes;
+  digs_fin = loop i {
+    initial ds = digests0;
+    while i < k;
+    u = comp_at(comp, i);
+    h = hasher_new(#zir)
+      .write_str(stage_scc_node_tag())
+      .write_bytes(scc_bytes)
+      .write_u32(get_int(part.class_of, i, 0));
+    ds' = set_digest(ds, u, h.finish);
+    ds
+  };
+  (lep, lidx, digs_fin)
+}
+
+/// Computes α-invariant stage digests for a cyclic [StreamPlan](stream_ir.zed) in $O((V + E) \log V)$ time
+/// using topological Tarjan SCC decomposition and canonical Hopcroft 1-WL refinement on cyclic components.
+///
+/// ## Params
+/// - [plan]: Target [StreamPlan](stream_ir.zed) (may contain valid delay/feedback cycles).
+///
+/// ## Returns
+/// Dense array of 256-bit α-invariant `Digest`s indexed by stage ID, matching Rust bit-for-bit.
+compute_cyclic_stage_alpha_digests(plan: StreamPlan) -> [Digest] {
+  stages = plan.stages;
+  n = stages.len;
+  sccs = compute_dep_sccs_topo(stages);
+  loop ci {
+    initial digests = fill_zero_digests(n);
+    initial local_epoch = fill_ints(n, 0);
+    initial local_idx = fill_ints(n, 0);
+    initial epoch = 0;
+    while ci < sccs.len;
+    comp = sccs[ci] else #outOfBounds -> empty_nodes();
+    if comp.len > 0 {
+      u0 = comp_at(comp, 0);
+      st0 = stages[u0] else #outOfBounds -> empty_stage();
+      (in0, in1) = stage_inputs(st0.kind);
+      is_cyclic = comp.len > 1 || in0 == u0 || in1 == u0;
+      if !is_cyclic {
+        digests' = set_digest(digests, u0, ops_hash_acyclic_stage(st0, digests));
+      } else {
+        ep_next = epoch + 1;
+        (lep2, lidx2, digs2) = hash_cyclic_scc(stages, comp, ep_next, local_epoch, local_idx, digests);
+        epoch' = ep_next;
+        local_epoch' = lep2;
+        local_idx' = lidx2;
+        digests' = digs2;
+      };
+    };
+    digests
+  }
+}

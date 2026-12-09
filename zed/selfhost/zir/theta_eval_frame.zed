@@ -1,0 +1,174 @@
+//! Computes locals, committed generation values and retained history for the reference Theta evaluator. Each
+//! frame visits its slots in declaration order.
+//!
+//! Mirrors: crates/zed-zir/src/theta_eval.rs
+
+import zir.theta.{ThetaLoopPlan, theta_retention_frames};
+
+import zir.theta_eval_types.{ThetaEvalInput, ThetaVal, ThetaFrameSnapshot};
+
+import num.int.{I64_MAX};
+
+import zir.bytes.{wrapping_i64};
+
+/// Creates deterministic default inputs for a plan.
+///
+/// ## Params
+/// - [plan]: Loop descriptor.
+/// - [bound]: Upper execution bound.
+///
+/// ## Returns
+/// Frame minus one and disabled optional triggers.
+theta_eval_input_for_plan(plan: ThetaLoopPlan, bound: int) -> ThetaEvalInput {
+  init = loop i {
+    initial acc: [ThetaVal] = [];
+    while i < plan.gen_vars.len;
+    value: ThetaVal = match plan.gen_vars[i] {
+      #outOfBounds -> #unit,
+      v -> match v.ty { #int -> #int(0), #bool -> #bool(false), #array(_) -> #intArray([]), _ -> #unit },
+    };
+    acc' = acc.push(value);
+    acc
+  };
+  ThetaEvalInput(
+    init_gen_vars: init,
+    bound:,
+    while_limit: #none,
+    until_limit: #none,
+    break_triggers: [],
+    guard_atom: #none,
+    max_steps: 100000,
+  )
+}
+
+/// Computes one deterministic step-local value.
+///
+/// ## Params
+/// - [plan]: Loop descriptor.
+/// - [slot]: Valid local slot.
+/// - [step]: Frame number.
+/// - [gen]: Previous committed generation values.
+///
+/// ## Returns
+/// Wrapped signed integer payload.
+eval_step_local_ref(plan: ThetaLoopPlan, slot: int, step: int, gen: [ThetaVal]) -> ThetaVal {
+  base = min(I64_MAX, step) * 10 + slot;
+  key = match plan.step_locals[slot] { #outOfBounds -> true, s -> s.key_only };
+  // Only a non-key local can read the previous integer generation variable.
+  delta = if key then 0 else match gen[0] { #int(n) -> n, _ -> 0 };
+  #int(wrapping_i64(base + delta))
+}
+
+/// Evaluates checkpoint locals through the earliest triggered barrier.
+///
+/// ## Params
+/// - [plan]: Loop descriptor.
+/// - [input]: Trigger schedule.
+/// - [step]: Frame number.
+/// - [gen]: Previously committed state.
+///
+/// ## Returns
+/// Local buffer with skipped sentinels and the break level, or minus one.
+run_checkpoint_barriers(plan: ThetaLoopPlan, input: ThetaEvalInput, step: int, gen: [ThetaVal]) -> (
+  [ThetaVal],
+  int,
+) {
+  skipped = loop i {
+    initial acc: [ThetaVal] = [];
+    while i < plan.step_locals.len;
+    acc' = acc.push(#skippedByBreak);
+    acc
+  };
+  loop i {
+    initial vals = skipped;
+    initial level = -1;
+    while i < plan.checkpoints.len && level < 0;
+    (next, stop) = match plan.checkpoints[i] {
+      #outOfBounds -> (vals, -1),
+      cp -> {
+        updated = loop j {
+          initial buf: [ThetaVal] = vals;
+          while j < cp.new_step_locals.len;
+          idx = cp.new_step_locals[j] else #outOfBounds -> -1;
+          buf' = buf.set(idx, eval_step_local_ref(plan, idx, step, gen)) else #outOfBounds -> [];
+          buf
+        };
+        // A break at this level sees the locals evaluated at this barrier.
+        hit = loop j {
+          initial found = false;
+          while j < input.break_triggers.len && !found;
+          found' = match input.break_triggers[j] {
+            #outOfBounds -> false,
+            b -> b.step == step && b.level == cp.level,
+          };
+          found
+        };
+        (updated, if hit then cp.level else -1)
+      },
+    };
+    vals' = next;
+    level' = stop;
+    (vals, level)
+  }
+}
+
+/// Commits the generation state for one completed step.
+///
+/// ## Params
+/// - [plan]: Loop descriptor.
+/// - [step]: Current frame.
+/// - [gen]: Previously committed state.
+///
+/// ## Returns
+/// New generation values in slot order.
+eval_next_gen_vars_ref(plan: ThetaLoopPlan, step: int, gen: [ThetaVal]) -> [ThetaVal] = loop i {
+  initial out: [ThetaVal] = [];
+  while i < plan.gen_vars.len && i < gen.len;
+  t = min(step, I64_MAX);
+  old = gen[i] else #outOfBounds -> #unit;
+  v: ThetaVal = match plan.gen_vars[i] {
+    #outOfBounds -> old,
+    gv -> match (gv.ty, old) {
+      (#int, #int(x)) -> if gv.carry_forward && bitAnd(t, 1) == 1 then old else #int(
+        wrapping_i64(x + t + gv.slot + 1),
+      ),
+      (#bool, #bool(b)) -> #bool(!b),
+      (#array(#int), #intArray(xs)) -> #intArray(xs.push(t)),
+      _ -> old,
+    },
+  };
+  out' = out.push(v);
+  out
+};
+
+/// Computes the shared frame retention limit.
+///
+/// ## Params
+/// - [plan]: Loop descriptor.
+///
+/// ## Returns
+/// Maximum requested window, or minus one for full history.
+effective_retention_cap(plan: ThetaLoopPlan) -> int = loop i {
+  initial cap = match plan.demanded_bound { #none -> 0, #some(b) -> max(0, b) };
+  while i < plan.gen_vars.len && cap >= 0;
+  k = match plan.gen_vars[i] { #outOfBounds -> #some(0), gv -> theta_retention_frames(gv.retention) };
+  cap' = match k { #none -> -1, #some(n) -> max(cap, n) };
+  cap
+};
+
+/// Appends a retained snapshot and trims the oldest frame when the window is full.
+///
+/// ## Params
+/// - [frames]: Previous history.
+/// - [cap]: Retention limit or minus one.
+/// - [snapshot]: Committed state at this step.
+///
+/// ## Returns
+/// Updated history in ascending step order.
+push_retained(
+  frames: [ThetaFrameSnapshot],
+  cap: int,
+  snapshot: ThetaFrameSnapshot,
+) -> [ThetaFrameSnapshot] = if cap == 0 { frames } else if cap > 0 && frames.len >= cap {
+  frames.slice(1, frames.len).push(snapshot)
+} else { frames.push(snapshot) };

@@ -1,0 +1,408 @@
+//! Binary decoder helpers for nodes, primitive operators, regions, and functions.
+//!
+//! 1-to-1 port of `crates/zed-zir/src/codec_bin_dec_nodes.rs`. Every count is bounded by the remaining input
+//! before any pool grows, and every unknown tag reports its own offset.
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin_dec_nodes.rs
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_read_count,
+  bin_reader_read_opt_u32,
+  bin_reader_read_span,
+  bin_reader_read_sym,
+  bin_reader_read_u32,
+  bin_reader_read_u8,
+};
+
+import zir.codec_bin_wire.{checked_u32};
+
+import zir.error.{CodecError};
+
+import zir.intrinsics.{intrinsic_from_u16};
+
+import zir.ir.{Node, ZirModule};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PrimOp, id_span_new};
+
+import zir.par_bool.{read_par_bool_bin};
+
+import zir.par_fork_codec.{read_dag_schedule_bin, read_par_fork_bin};
+
+import zir.par_fork_codec_bin.{read_region_pool_ids};
+
+import zir.prim_meta.{prim_from_simple_tag};
+
+import intern.interner.{SymId};
+
+/// Reads the node table and appends nodes, spans, and their value pool entries to [m].
+///
+/// ## Params
+/// - [r]: Reader positioned at the node count.
+/// - [syms]: Local symbol table.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, module)`.
+///
+/// ## Fails
+/// Count bound (14 bytes per node), truncation, symbol, and node-kind errors.
+read_nodes(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule) | #err(CodecError) {
+  match bin_reader_read_count(r, 14) {
+    #err(e) -> #err(e),
+    (r1, count) -> {
+      res = loop i {
+        initial .rd = r1;
+        initial .mm = m;
+        initial .ok = true;
+        initial .err_v: CodecError = #invalidMagic;
+        while i < count && ok;
+        match read_node(rd, syms, mm) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          (r2, m2) -> {
+            rd' = r2;
+            mm' = m2;
+          },
+        };
+      };
+      if res.ok { (res.rd, res.mm) } else { #err(res.err_v) }
+    },
+  }
+}
+
+/// Reads one node entry: region, span, input and output value lists, then the kind.
+///
+/// ## Params
+/// - [r]: Reader positioned at the entry.
+/// - [syms]: Local symbol table.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, module)` with the node and its span appended.
+///
+/// ## Fails
+/// Truncation, count, symbol, and node-kind errors.
+local read_node(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule) | #err(CodecError) {
+  match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, region) -> match bin_reader_read_span(r1) {
+      #err(e) -> #err(e),
+      (r2, span) -> match read_value_span(r2, m) {
+        #err(e) -> #err(e),
+        (r3, m1, inputs) -> match read_value_span(r3, m1) {
+          #err(e) -> #err(e),
+          (r4, m2, outputs) -> match read_node_kind(r4, syms, m2) {
+            #err(e) -> #err(e),
+            (r5, m3, kind) -> {
+              // Node and span tables stay aligned one-to-one.
+              node = Node(region:, kind:, inputs:, outputs:);
+              (r5, m3 with { nodes = m3.nodes.push(node), node_spans = m3.node_spans.push(span) })
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Reads a count-prefixed list of value handles into `m.value_pool`.
+///
+/// ## Params
+/// - [r]: Reader positioned at the count.
+/// - [m]: Module whose `value_pool` grows.
+///
+/// ## Returns
+/// `(reader, module, span)` where `span` covers the appended entries.
+///
+/// ## Fails
+/// Count bound (4 bytes per value), `u32` capacity, and truncation errors.
+read_value_span(r: BinReader, m: ZirModule) -> (BinReader, ZirModule, IdSpan) | #err(CodecError) {
+  match bin_reader_read_count(r, 4) {
+    #err(e) -> #err(e),
+    (r1, count) -> match checked_u32(m.value_pool.len, "value_pool") {
+      #err(e) -> #err(e),
+      start -> match checked_u32(count, "value_pool") {
+        #err(e) -> #err(e),
+        len -> match read_u32_list_n(r1, count) {
+          #err(e) -> #err(e),
+          (r2, ids) -> {
+            // Append the decoded handles in order.
+            pool = loop i {
+              initial .acc = m.value_pool;
+              while i < ids.len;
+              acc' = match ids[i] { #outOfBounds -> acc, v -> acc.push(v) };
+            }.acc;
+            (r2, m with { value_pool = pool }, id_span_new(start, len))
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Reads exactly [count] little-endian `u32` values.
+///
+/// ## Params
+/// - [r]: Reader positioned at the first value.
+/// - [count]: Number of values.
+///
+/// ## Returns
+/// `(reader, values)`.
+///
+/// ## Fails
+/// Truncation errors.
+read_u32_list_n(r: BinReader, count: int) -> (BinReader, [int]) | #err(CodecError) {
+  res = loop i {
+    initial .rd = r;
+    initial .out: [int] = [];
+    initial .ok = true;
+    initial .err_v: CodecError = #invalidMagic;
+    while i < count && ok;
+    match bin_reader_read_u32(rd) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = e;
+      },
+      (r1, v) -> {
+        rd' = r1;
+        out' = out.push(v);
+      },
+    };
+  };
+  if res.ok { (res.rd, res.out) } else { #err(res.err_v) }
+}
+
+/// Reads the operation byte of a port call (`0` read, `1` push, `2` sync).
+///
+/// ## Params
+/// - [r]: Reader positioned at the operation byte.
+/// - [port]: Already-decoded port symbol.
+///
+/// ## Returns
+/// `(reader, kind)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "port_op", tag)`; truncation errors.
+local read_port_call(r: BinReader, port: SymId) -> (BinReader, NodeKind) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> (r1, #portCall(port, #read)),
+      1 -> (r1, #portCall(port, #push)),
+      2 -> (r1, #portCall(port, #sync)),
+      _ -> #err(#unknownTag(r.pos, "port_op", tag)),
+    },
+  }
+}
+
+/// Reads the payload of a node kind whose tag needs no module pools (`0..=4`, `6`, `8..=10`).
+///
+/// ## Params
+/// - [r]: Reader positioned after the tag byte.
+/// - [syms]: Local symbol table.
+/// - [tag]: Node-kind tag.
+/// - [offset]: Offset of the tag byte.
+///
+/// ## Returns
+/// `(reader, kind)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "node_kind", tag)` for any other tag; payload errors.
+local read_plain_node_kind(r: BinReader, syms: [SymId], tag: int, offset: int) -> (BinReader, NodeKind)
+  | #err(CodecError) {
+  match tag {
+    0 -> match bin_reader_read_u32(r) { #err(e) -> #err(e), (r1, cid) -> (r1, #constVal(cid)) },
+    1 -> match read_prim_op(r, syms) { #err(e) -> #err(e), (r1, op) -> (r1, #prim(op)) },
+    2 -> match read_u32_list_n(r, 3) {
+      #err(e) -> #err(e),
+      // Body region, parameter count, and result count.
+      (r1, xs) -> (
+        r1,
+        #lambda(xs[0] else #outOfBounds -> 0, xs[1] else #outOfBounds -> 0, xs[2] else #outOfBounds -> 0),
+      ),
+    },
+    3 -> match bin_reader_read_u32(r) { #err(e) -> #err(e), (r1, fid) -> (r1, #apply(#direct(fid))) },
+    4 -> (r, #apply(#indirect)),
+    6 -> match bin_reader_read_u32(r) { #err(e) -> #err(e), (r1, body) -> (r1, #theta(body)) },
+    8 -> match bin_reader_read_sym(r, syms) { #err(e) -> #err(e), (r1, port) -> read_port_call(r1, port) },
+    9 -> match bin_reader_read_u32(r) { #err(e) -> #err(e), (r1, index) -> (r1, #loadParam(index)) },
+    10 -> (r, #returnNode),
+    _ -> #err(#unknownTag(offset, "node_kind", tag)),
+  }
+}
+
+/// Reads a node-kind tag and its payload, growing module pools for pool-backed kinds.
+///
+/// ## Params
+/// - [r]: Reader positioned at the tag byte.
+/// - [syms]: Local symbol table.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, module, kind)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "node_kind", tag)`; payload errors.
+read_node_kind(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule, NodeKind)
+  | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      5 -> read_gamma_kind(r1, m),
+      7 -> read_else_handle_kind(r1, syms, m),
+      11 -> read_par_bool_bin(r1, m),
+      12 -> read_par_fork_bin(r1, m),
+      13 -> read_dag_schedule_bin(r1, m),
+      // Every remaining tag leaves the module pools unchanged.
+      _ -> match read_plain_node_kind(r1, syms, tag, offset) {
+        #err(e) -> #err(e),
+        (r2, kind) -> (r2, m, kind),
+      },
+    },
+  }
+}
+
+/// Reads a gamma payload: branch count and branch regions appended to `m.region_pool`.
+///
+/// ## Params
+/// - [r]: Reader positioned after tag `5`.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, module, kind)`.
+///
+/// ## Fails
+/// Count bound (4 bytes per branch), capacity, and truncation errors.
+read_gamma_kind(r: BinReader, m: ZirModule) -> (BinReader, ZirModule, NodeKind) | #err(CodecError) {
+  match bin_reader_read_count(r, 4) {
+    #err(e) -> #err(e),
+    (r1, count) -> match read_region_pool_ids(r1, m, count) {
+      #err(e) -> #err(e),
+      (r2, m1, branches) -> (r2, m1, #gamma(branches)),
+    },
+  }
+}
+
+/// Reads [count] `(atom, handler)` else-arm pairs.
+///
+/// ## Params
+/// - [r]: Reader positioned at the first arm.
+/// - [syms]: Local symbol table.
+/// - [count]: Number of arms.
+///
+/// ## Returns
+/// `(reader, arms)`.
+///
+/// ## Fails
+/// Symbol and truncation errors.
+local read_else_arms(r: BinReader, syms: [SymId], count: int) -> (BinReader, [ElseArm]) | #err(CodecError) {
+  res = loop i {
+    initial .rd = r;
+    initial .arms: [ElseArm] = [];
+    initial .ok = true;
+    initial .err_v: CodecError = #invalidMagic;
+    while i < count && ok;
+    match bin_reader_read_sym(rd, syms) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = e;
+      },
+      (r1, atom) -> match bin_reader_read_u32(r1) {
+        #err(e) -> {
+          ok' = false;
+          err_v' = e;
+        },
+        (r2, handler) -> {
+          rd' = r2;
+          arms' = arms.push(ElseArm(atom:, handler:));
+        },
+      },
+    };
+  };
+  if res.ok { (res.rd, res.arms) } else { #err(res.err_v) }
+}
+
+/// Reads an else-handle payload: body region, arms appended to `m.else_arm_pool`, optional default.
+///
+/// ## Params
+/// - [r]: Reader positioned after tag `7`.
+/// - [syms]: Local symbol table.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, module, kind)`.
+///
+/// ## Fails
+/// Count bound (8 bytes per arm), capacity, symbol, and truncation errors.
+read_else_handle_kind(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule, NodeKind)
+  | #err(CodecError) {
+  match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, body) -> match bin_reader_read_count(r1, 8) {
+      #err(e) -> #err(e),
+      (r2, count) -> match checked_u32(m.else_arm_pool.len, "else_arm_pool") {
+        #err(e) -> #err(e),
+        start -> match checked_u32(count, "else_arm_pool") {
+          #err(e) -> #err(e),
+          len -> match read_else_arms(r2, syms, count) {
+            #err(e) -> #err(e),
+            (r3, arms) -> match bin_reader_read_opt_u32(r3) {
+              #err(e) -> #err(e),
+              (r4, default_arm) -> {
+                // Arms are appended to the pool; the node records their span.
+                pool = loop i {
+                  initial .acc = m.else_arm_pool;
+                  while i < arms.len;
+                  acc' = match arms[i] { #outOfBounds -> acc, a -> acc.push(a) };
+                }.acc;
+                (r4, m with { else_arm_pool = pool }, #elseHandle(body, id_span_new(start, len), default_arm))
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Reads a primitive operator: a simple-table tag, or a payload tag followed by its operand.
+///
+/// ## Params
+/// - [r]: Reader positioned at the operator tag.
+/// - [syms]: Local symbol table.
+///
+/// ## Returns
+/// `(reader, op)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "intrinsic_id", 90)` for an unknown intrinsic; `#unknownTag(offset, "prim_op", tag)`
+/// for an unknown tag; symbol and truncation errors.
+read_prim_op(r: BinReader, syms: [SymId]) -> (BinReader, PrimOp) | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match prim_from_simple_tag(tag) {
+      #none -> match tag {
+        25 -> match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, idx) -> (r2, #tupleGet(idx)) },
+        30 -> match bin_reader_read_sym(r1, syms) { #err(e) -> #err(e), (r2, s) -> (r2, #atomWrap(s)) },
+        33 -> match bin_reader_read_sym(r1, syms) { #err(e) -> #err(e), (r2, s) -> (r2, #atomIs(s)) },
+        35 -> match bin_reader_read_sym(r1, syms) { #err(e) -> #err(e), (r2, s) -> (r2, #recordGet(s)) },
+        36 -> match bin_reader_read_sym(r1, syms) { #err(e) -> #err(e), (r2, s) -> (r2, #recordWith(s)) },
+        90 -> match bin_reader_read_u32(r1) {
+          #err(e) -> #err(e),
+          // Values above `u16::MAX` or past the intrinsic table are both unknown.
+          (r2, raw) -> match if raw > 65535 then #none else intrinsic_from_u16(raw) {
+            #none -> #err(#unknownTag(offset, "intrinsic_id", 90)),
+            id -> (r2, #targetHasIntrinsic(id)),
+          },
+        },
+        _ -> #err(#unknownTag(offset, "prim_op", tag)),
+      },
+      op -> (r1, op),
+    },
+  }
+}

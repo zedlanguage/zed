@@ -1,0 +1,149 @@
+//! Escape analysis for closures with differentiable captures, used by the `Lambda` forward translator
+//! (`zed/selfhost/zir/ad_vjp/ctrl_apply_escape.zed`).
+//!
+//! Mirrors `lambda_value_escapes_region` and `push_child_regions` in
+//! `crates/zed-zir/src/ad_vjp/ctrl_apply.rs` 1-to-1; split out of `ctrl_apply.zed` to keep each file under
+//! the size limit.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_apply.rs.
+
+import zir.arr.{contains_int, slice_ints};
+
+import zir.ir.{Node, Region, ZirModule, zir_node_inputs};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.ad_vjp.lift_outer_scan.{direct_child_regions};
+
+import zir.ad_vjp.maps.{iimap_contains, iimap_new, iimap_set};
+
+/// Sentinel [Region] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty `#function` [Region].
+local empty_reg() -> Region {
+  emp: [int] = [];
+  Region(kind: #function, params: emp, nodes: emp, results: emp)
+}
+
+/// Sentinel [Node] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Default `#returnNode` [Node] used as a bounds-check fallback value.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Pops the top integer `RegionId` from [xs], returning `(rest, top)`.
+///
+/// ## Params
+/// - [xs]: traversal stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_rid)`.
+local pop_int(xs: [int]) -> ([int], int) {
+  emp: [int] = [];
+  xs.pop() else #empty -> (emp, -1)
+}
+
+/// Returns `true` iff [lam_val] escapes [rid] (returned, stored, passed as an argument, captured by another
+/// closure, or referenced inside any nested region).
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [rid]: defining `RegionId`.
+/// - [lam_val]: closure `ValueId`.
+///
+/// ## Returns
+/// `true` when [lam_val] escapes its defining region.
+lambda_value_escapes_region(src: ZirModule, rid: int, lam_val: int) -> bool = if rid < 0
+  || rid >= src.regions.len { true } else {
+  root_reg = src.regions[rid] else #outOfBounds -> empty_reg();
+  // Returning the closure from its own region is an escape.
+  if contains_int(root_reg.results, lam_val) { true } else {
+    // Depth-first walk over [rid] and every nested region, stopping at the first escaping use.
+    loop {
+      initial vis = iimap_new();
+      initial stk: [int] = [rid];
+      initial .escaped = false;
+      while stk.len > 0 && !escaped;
+      popped = pop_int(stk);
+      s0 = popped[0];
+      cur_rid = popped[1];
+      // Skip invalid or already visited regions.
+      if cur_rid < 0 || cur_rid >= src.regions.len || iimap_contains(vis, cur_rid) {
+        stk' = s0;
+      } else {
+        vis' = iimap_set(vis, cur_rid, 1);
+        cur_reg = src.regions[cur_rid] else #outOfBounds -> empty_reg();
+        // A nested region yielding the closure leaks it outward.
+        if cur_rid != rid && contains_int(cur_reg.results, lam_val) {
+          escaped' = true;
+          stk' = s0;
+        } else {
+          scan = scan_region_uses(src, rid, cur_rid, cur_reg, lam_val, s0);
+          escaped' = scan.hit;
+          stk' = scan.cur_s;
+        };
+      };
+    }.escaped
+  }
+};
+
+/// Result of scanning one region's nodes for escaping uses of a closure value.
+///
+/// ## Fields
+/// - [cur_s]: traversal stack extended with every visited node's child regions.
+/// - [hit]: `true` when an escaping use was found.
+local struct RegionScan { cur_s: [int], hit: bool }
+
+/// Scans the nodes of [cur_reg] for a use of [lam_val] that escapes [rid], pushing child regions onto [stk].
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [rid]: defining `RegionId` of the closure.
+/// - [cur_rid]: `RegionId` being scanned.
+/// - [cur_reg]: [Region] being scanned.
+/// - [lam_val]: closure `ValueId`.
+/// - [stk]: traversal stack before the scan.
+///
+/// ## Returns
+/// [RegionScan] with the extended stack and the escape flag.
+local scan_region_uses(
+  src: ZirModule,
+  rid: int,
+  cur_rid: int,
+  cur_reg: Region,
+  lam_val: int,
+  stk: [int],
+) -> RegionScan {
+  res = loop i {
+    initial .cur_s = stk;
+    initial .hit = false;
+    while i < cur_reg.nodes.len && !hit;
+    nid = cur_reg.nodes[i] else #outOfBounds -> -1;
+    ins: [int] = match zir_node_inputs(src, nid) { #some(xs) -> xs, #none -> [] };
+    nd = src.nodes[nid] else #outOfBounds -> empty_node();
+    is_ind_apply = match nd.kind {
+      #apply(t) -> match t { #indirect -> true, #direct(_) -> false },
+      _ -> false,
+    };
+    bad_use = if cur_rid == rid && is_ind_apply {
+      // Only calling `lam_val` in callee position `ins[0]` stays local.
+      contains_int(slice_ints(ins, 1, ins.len), lam_val)
+    } else { contains_int(ins, lam_val) };
+    // Queue nested regions so uses inside them are checked too.
+    kids = direct_child_regions(src, nd.kind);
+    next_s = loop j {
+      initial .acc = cur_s;
+      while j < kids.len;
+      acc' = acc.push(kids[j] else #outOfBounds -> -1);
+    }.acc;
+    hit' = bad_use;
+    cur_s' = next_s;
+  };
+  RegionScan(cur_s: res.cur_s, hit: res.hit)
+}

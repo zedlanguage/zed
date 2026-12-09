@@ -1,0 +1,358 @@
+//! Tag and Entry-10 bit-swizzle binary/text codec helpers shared by the remap binary and text codecs.
+//!
+//! Mirrors: crates/zed-zir/src/remap_codec_tags.rs
+
+import zir.remap.{BitSwizzleDetail, OptOuterAffine, ZirEdgeInvertibility, ZirProofGrade, ZirWitnessDetail};
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_read_count,
+  bin_reader_read_int,
+  bin_reader_read_u64,
+  bin_reader_read_u8,
+};
+
+import zir.codec_bin_wire.{write_int, write_len, write_u64};
+
+import zir.codec_text_lex.{
+  TextLexer,
+  parse_int_str,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_u32,
+  text_lexer_parse_u64,
+  text_lexer_peek_rparen,
+};
+
+import zir.error.{CodecError};
+
+import num.error.{int_dec_str};
+
+import zir.arr.{get_int};
+
+/// Formats an Entry-10 bit-swizzle witness payload into canonical S-expression text.
+///
+/// ## Params
+/// - [bs]: [BitSwizzleDetail](remap.zed) witness payload.
+///
+/// ## Returns
+/// Formatted S-expression fragment starting with `"bit-swizzle "`.
+write_bit_swizzle_text(bs: BitSwizzleDetail) -> Utf8String {
+  s0 = "bit-swizzle " ++ int_dec_str(bs.width_bits) ++ " (basis";
+  s1 = loop i {
+    initial acc = s0;
+    while i < bs.basis_masks.len;
+    acc' = acc ++ " " ++ int_dec_str(get_int(bs.basis_masks, i, 0));
+    acc
+  };
+  s2 = loop i {
+    initial acc = s1 ++ ") (inv";
+    while i < bs.inverse_masks.len;
+    acc' = acc ++ " " ++ int_dec_str(get_int(bs.inverse_masks, i, 0));
+    acc
+  };
+  match bs.outer_affine {
+    #none -> s2 ++ ") (outer none)",
+    #some(stride, offset) -> s2 ++ ") (outer " ++ int_dec_str(stride) ++ " " ++ int_dec_str(offset) ++ ")",
+  }
+}
+
+/// Parses an Entry-10 bit-swizzle witness payload from [lex] (after `"bit-swizzle"`).
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+///
+/// ## Returns
+/// Pair `(next_lexer, ZirWitnessDetail)` or `#err(CodecError)`.
+parse_bit_swizzle_text(lex: TextLexer) -> (TextLexer, ZirWitnessDetail)
+  | #err(CodecError) = match text_lexer_parse_u32(lex) {
+  #err(e) -> #err(e),
+  (l1, w_u32) -> if w_u32 > 255 {
+    #err(text_lexer_err(l1, "invalid bit-swizzle width `" ++ int_dec_str(w_u32) ++ "`"))
+  } else {
+    match parse_u64_list_clause(l1, "basis") {
+      #err(e) -> #err(e),
+      (l2, basis_masks) -> match parse_u64_list_clause(l2, "inv") {
+        #err(e) -> #err(e),
+        (l3, inverse_masks) -> match parse_outer_affine_clause(l3) {
+          #err(e) -> #err(e),
+          (l4, outer_affine) -> (
+            l4,
+            #bitSwizzle(BitSwizzleDetail(width_bits: w_u32, basis_masks:, inverse_masks:, outer_affine:)),
+          ),
+        },
+      },
+    }
+  },
+};
+
+/// Parses `(outer none)` or `(outer <stride> <offset>)` from [lex].
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+///
+/// ## Returns
+/// Pair `(next_lexer, OptOuterAffine)` or `#err(CodecError)`.
+local parse_outer_affine_clause(lex: TextLexer) -> (TextLexer, OptOuterAffine)
+  | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+  #err(e) -> #err(e),
+  l1 -> match text_lexer_expect_kw(l1, "outer") {
+    #err(e) -> #err(e),
+    l2 -> match text_lexer_next_atom(l2) {
+      #err(e) -> #err(e),
+      (l3, tok) -> if tok == "none" {
+        match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, #none) }
+      } else {
+        match parse_int_str(tok) {
+          #invalid -> #err(text_lexer_err(l3, "invalid outer stride `" ++ tok ++ "`")),
+          stride -> match text_lexer_next_atom(l3) {
+            #err(e) -> #err(e),
+            (l4, off_tok) -> match parse_int_str(off_tok) {
+              #invalid -> #err(text_lexer_err(l4, "invalid outer offset `" ++ off_tok ++ "`")),
+              offset -> match text_lexer_expect_rparen(l4) {
+                #err(e) -> #err(e),
+                l5 -> (l5, #some(stride, offset)),
+              },
+            },
+          },
+        }
+      },
+    },
+  },
+};
+
+/// Parses a `(<kw> <u64> ...)` integer list clause from [lex].
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+/// - [kw]: Leading clause keyword (`"basis"` or `"inv"`).
+///
+/// ## Returns
+/// Pair `(next_lexer, [int])` or `#err(CodecError)`.
+local parse_u64_list_clause(lex: TextLexer, kw: Utf8String) -> (TextLexer, [int])
+  | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+  #err(e) -> #err(e),
+  l1 -> match text_lexer_expect_kw(l1, kw) {
+    #err(e) -> #err(e),
+    l2 -> {
+      res = loop _step {
+        initial cur = l2;
+        initial vals: [int] = [];
+        initial done = false;
+        initial err: #none | #some(CodecError) = #none;
+        while !done && match err { #none -> true, _ -> false };
+        (c1, is_r) = text_lexer_peek_rparen(cur);
+        if is_r {
+          cur' = c1;
+          done' = true;
+        } else {
+          match text_lexer_parse_u64(c1) {
+            #err(e) -> {
+              err' = #some(e);
+            },
+            (c2, v) -> {
+              cur' = c2;
+              vals' = vals.push(v);
+            },
+          };
+        };
+        (cur, vals, err)
+      };
+      (l3, vals, err_opt) = res;
+      match err_opt {
+        #some(e) -> #err(e),
+        #none -> match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, vals) },
+      }
+    },
+  },
+};
+
+/// Appends the binary tag `17` + Entry-10 bit-swizzle detail payload onto [out].
+///
+/// ## Params
+/// - [out]: Owned byte buffer.
+/// - [bs]: [BitSwizzleDetail](remap.zed) witness payload.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_bit_swizzle_detail(out: [int], bs: BitSwizzleDetail) -> [int] {
+  b0 = write_len(out.push(17).push(bitAnd(bs.width_bits, 255)), bs.basis_masks.len);
+  b1 = loop i {
+    initial acc = b0;
+    while i < bs.basis_masks.len;
+    acc' = write_u64(acc, get_int(bs.basis_masks, i, 0));
+    acc
+  };
+  b2 = write_len(b1, bs.inverse_masks.len);
+  b3 = loop i {
+    initial acc = b2;
+    while i < bs.inverse_masks.len;
+    acc' = write_u64(acc, get_int(bs.inverse_masks, i, 0));
+    acc
+  };
+  match bs.outer_affine {
+    #none -> b3.push(0),
+    #some(stride, offset) -> write_int(write_int(b3.push(1), stride), offset),
+  }
+}
+
+/// Decodes an Entry-10 bit-swizzle witness detail from [r] (after tag `17`).
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// Pair `(next_reader, ZirWitnessDetail)` or `#err(CodecError)`.
+read_bit_swizzle_detail(r: BinReader) -> (BinReader, ZirWitnessDetail)
+  | #err(CodecError) = match bin_reader_read_u8(r) {
+  #err(e) -> #err(e),
+  (r1, width_bits) -> match read_u64_vec(r1) {
+    #err(e) -> #err(e),
+    (r2, basis_masks) -> match read_u64_vec(r2) {
+      #err(e) -> #err(e),
+      (r3, inverse_masks) -> {
+        off = r3.pos;
+        match bin_reader_read_u8(r3) {
+          #err(e) -> #err(e),
+          (r4, tag) -> if tag == 0 {
+            (
+              r4,
+              #bitSwizzle(BitSwizzleDetail(width_bits:, basis_masks:, inverse_masks:, outer_affine: #none)),
+            )
+          } else if tag == 1 {
+            match bin_reader_read_int(r4) {
+              #err(e) -> #err(e),
+              (r5, stride) -> match bin_reader_read_int(r5) {
+                #err(e) -> #err(e),
+                (r6, offset) -> (
+                  r6,
+                  #bitSwizzle(
+                    BitSwizzleDetail(
+                      width_bits:,
+                      basis_masks:,
+                      inverse_masks:,
+                      outer_affine: #some(stride, offset),
+                    ),
+                  ),
+                ),
+              },
+            }
+          } else { #err(#unknownTag(off, "bit_swizzle_outer_affine", tag)) },
+        }
+      },
+    },
+  },
+};
+
+/// Reads a length-prefixed array of `u64` masks from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// Pair `(next_reader, [int])` or `#err(CodecError)`.
+local read_u64_vec(r: BinReader) -> (BinReader, [int]) | #err(CodecError) = match bin_reader_read_count(
+  r,
+  8,
+) {
+  #err(e) -> #err(e),
+  (r1, count) -> {
+    res = loop i {
+      initial cur = r1;
+      initial xs: [int] = [];
+      initial err: #none | #some(CodecError) = #none;
+      while i < count && match err { #none -> true, _ -> false };
+      match bin_reader_read_u64(cur) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        (c2, v) -> {
+          cur' = c2;
+          xs' = xs.push(v);
+        },
+      };
+      (cur, xs, err)
+    };
+    (r2, xs, err_opt) = res;
+    match err_opt { #some(e) -> #err(e), #none -> (r2, xs) }
+  },
+};
+
+/// Encodes [inv] to its canonical wire byte (`1..=4`).
+///
+/// ## Params
+/// - [inv]: [ZirEdgeInvertibility](remap.zed) tier.
+///
+/// ## Returns
+/// Wire byte in `1..=4`.
+encode_inv(inv: ZirEdgeInvertibility) -> int = match inv {
+  #bijective -> 1,
+  #injective -> 2,
+  #finitelyInvertible -> 3,
+  #backlinked -> 4,
+};
+
+/// Decodes a [ZirEdgeInvertibility](remap.zed) wire byte (`1..=4`) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// Pair `(next_reader, ZirEdgeInvertibility)` or `#err(CodecError)`.
+decode_inv(r: BinReader) -> (BinReader, ZirEdgeInvertibility) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      1 -> (r1, #bijective),
+      2 -> (r1, #injective),
+      3 -> (r1, #finitelyInvertible),
+      4 -> (r1, #backlinked),
+      _ -> #err(#unknownTag(off, "edge_invertibility", tag)),
+    },
+  }
+}
+
+/// Encodes [g] to its canonical wire byte (`1..=7`).
+///
+/// ## Params
+/// - [g]: [ZirProofGrade](remap.zed) variant.
+///
+/// ## Returns
+/// Wire byte in `1..=7`.
+encode_grade(g: ZirProofGrade) -> int = match g {
+  #axiom -> 1,
+  #checkedExhaustive -> 2,
+  #proved -> 3,
+  #bounded -> 4,
+  #obligated -> 5,
+  #assumed -> 6,
+  #unknown -> 7,
+};
+
+/// Decodes a [ZirProofGrade](remap.zed) wire byte (`1..=7`) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// Pair `(next_reader, ZirProofGrade)` or `#err(CodecError)`.
+decode_grade(r: BinReader) -> (BinReader, ZirProofGrade) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      1 -> (r1, #axiom),
+      2 -> (r1, #checkedExhaustive),
+      3 -> (r1, #proved),
+      4 -> (r1, #bounded),
+      5 -> (r1, #obligated),
+      6 -> (r1, #assumed),
+      7 -> (r1, #unknown),
+      _ -> #err(#unknownTag(off, "proof_grade", tag)),
+    },
+  }
+}

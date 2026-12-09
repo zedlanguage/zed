@@ -1,0 +1,193 @@
+//! Lowering steps for the structural control nodes `Gamma`, `ElseHandle`, and `Theta` in the contification
+//! rewriter: map inputs, create the mapped child regions, and schedule the finish frame and child frames.
+//!
+//! Mirrors: crates/zed-zir/src/contify_region_ops.rs (the `impl Rewriter` methods `step_gamma`,
+//! `step_else_handle`, `step_theta`). The other methods of that file live in `zir.contify_region_ops`.
+
+import zir.contify_ctrl.{rewriter_remap_node_out_facts};
+
+import zir.contify_lower.{exit_table_exit_facts, exit_table_is_direct};
+
+import zir.contify_meta_rw.{rewriter_map_or_unit};
+
+import zir.contify_region_ops.{
+  rewriter_create_else_regions,
+  rewriter_create_mapped_region,
+  rewriter_push_else_children,
+  rewriter_push_mapped_child,
+};
+
+import zir.contify_rewrite_types.{
+  DeliverTarget,
+  ElseHandleFinish,
+  GammaFinish,
+  RegionFrame,
+  Rewriter,
+  ThetaFinish,
+  rewriter_map_val,
+  rewriter_push_work,
+};
+
+import zir.contify_types.{OptRegionId};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+import span.types.{Span};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Applies `map_or_unit` to the inputs of source node [nid] from index [start] onward.
+local rewriter_map_inputs_or_unit(
+  rw: Rewriter,
+  nid: NodeId,
+  start: int,
+  dst_region: RegionId,
+  span: Span,
+) -> (Rewriter, [ValueId]) {
+  empty_vals: [ValueId] = [];
+  ins = match zir_node_inputs(rw.src, nid) { #none -> empty_vals, #some(xs) -> xs };
+  fin = loop i {
+    initial .cur = rw;
+    initial .out: [ValueId] = [];
+    while start + i < ins.len;
+    (cur1, v) = rewriter_map_or_unit(cur, ins[start + i] else #outOfBounds -> 0, dst_region, span);
+    cur' = cur1;
+    out' = out.push(v);
+  };
+  (fin.cur, fin.out)
+}
+
+/// Returns the output facts of control node [nid]: the active exit's facts when it captures the region tail,
+/// else its own remapped output facts.
+local rewriter_control_out_facts(
+  rw: Rewriter,
+  rf: RegionFrame,
+  nid: NodeId,
+  is_capture: bool,
+) -> [EdgeFact] = if is_capture { exit_table_exit_facts(rw.exits, rf.exit_id, rw.planned.groups) } else {
+  rewriter_remap_node_out_facts(rw, nid, rf.dst_region)
+};
+
+/// Lowers a `Gamma` node: maps the predicate and forwarded inputs, creates one mapped branch per source
+/// branch, and schedules the finish frame above the branch frames. A tail `Gamma` under a non-direct exit
+/// captures the region exit and delivers its outputs to the parent tail.
+rewriter_step_gamma(
+  rw: Rewriter,
+  rf: RegionFrame,
+  nid: NodeId,
+  branches: IdSpan,
+  is_tail: bool,
+  span: Span,
+) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  empty_regions: [RegionId] = [];
+  ins = match zir_node_inputs(rw.src, nid) { #none -> empty_vals, #some(xs) -> xs };
+  (rw1, pred) = rewriter_map_val(rw, ins[0] else #outOfBounds -> 0);
+  (rw2, forwarded) = rewriter_map_inputs_or_unit(rw1, nid, 1, rf.dst_region, span);
+  br_list = match zir_region_pool_slice(rw2.src, branches) { #none -> empty_regions, #some(xs) -> xs };
+  is_capture = is_tail && !exit_table_is_direct(rw2.exits, rf.exit_id);
+  out_facts = rewriter_control_out_facts(rw2, rf, nid, is_capture);
+  made = loop i {
+    initial .cur = rw2;
+    initial .out: [RegionId] = [];
+    while i < br_list.len;
+    (cur1, nb) = rewriter_create_mapped_region(
+      cur,
+      br_list[i] else #outOfBounds -> 0,
+      #gammaBranch,
+      rf.dst_region,
+    );
+    cur' = cur1;
+    out' = out.push(nb);
+  };
+  new_branches = made.out;
+  br_exit = if is_capture { #some(rf.exit_id) } else { #none };
+  rf1 = if is_capture { rf with { tail_handled = true } } else { rf };
+  deliver: DeliverTarget = if is_capture { #parentTail } else { #bindOldNode(nid) };
+  gf = GammaFinish(
+    dst_region: rf.dst_region,
+    pred:,
+    forwarded:,
+    branches: new_branches,
+    out_facts:,
+    span:,
+    deliver:,
+  );
+  rw3 = rewriter_push_work(rewriter_push_work(made.cur, #lowerRegion(rf1)), #finish(#gamma(gf)));
+  n = if br_list.len < new_branches.len { br_list.len } else { new_branches.len };
+  loop k {
+    initial .cur = rw3;
+    while k < n;
+    old_br = br_list[n - 1 - k] else #outOfBounds -> 0;
+    new_br = new_branches[n - 1 - k] else #outOfBounds -> 0;
+    cur' = rewriter_push_mapped_child(cur, old_br, new_br, br_exit, rf.in_capture, span);
+  }.cur
+}
+
+/// Lowers an `ElseHandle` node: maps every input, creates the mapped body, arm handlers, and default handler,
+/// and schedules the finish frame above the child frames. A tail `ElseHandle` under a non-direct exit
+/// captures the region exit.
+rewriter_step_else_handle(
+  rw: Rewriter,
+  rf: RegionFrame,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  is_tail: bool,
+  span: Span,
+) -> Rewriter {
+  empty_arms: [ElseArm] = [];
+  (rw1, forwarded) = rewriter_map_inputs_or_unit(rw, nid, 0, rf.dst_region, span);
+  is_capture = is_tail && !exit_table_is_direct(rw1.exits, rf.exit_id);
+  out_facts = rewriter_control_out_facts(rw1, rf, nid, is_capture);
+  src_arms = match zir_else_arms(rw1.src, arms) { #none -> empty_arms, #some(xs) -> xs };
+  (rw2, new_body, new_arms, new_default) = rewriter_create_else_regions(
+    rw1,
+    body,
+    src_arms,
+    default_arm,
+    rf.dst_region,
+  );
+  capture_exit = if is_capture { #some(rf.exit_id) } else { #none };
+  rf1 = if is_capture { rf with { tail_handled = true } } else { rf };
+  ef = ElseHandleFinish(
+    old_node: nid,
+    dst_region: rf.dst_region,
+    body_rid: new_body,
+    arms: new_arms,
+    default_arm: new_default,
+    forwarded:,
+    out_facts:,
+    span:,
+    is_tail_capture: is_capture,
+  );
+  rw3 = rewriter_push_work(rewriter_push_work(rw2, #lowerRegion(rf1)), #finish(#elseHandle(ef)));
+  rewriter_push_else_children(
+    rw3,
+    body,
+    new_body,
+    src_arms,
+    new_arms,
+    default_arm,
+    new_default,
+    capture_exit,
+    rf.in_capture,
+    span,
+  )
+}
+
+/// Lowers a `Theta` node: maps the carried inputs, creates the mapped `ThetaBody`, and schedules the finish
+/// frame above the body frame.
+rewriter_step_theta(rw: Rewriter, rf: RegionFrame, nid: NodeId, body: RegionId, span: Span) -> Rewriter {
+  (rw1, carried) = rewriter_map_inputs_or_unit(rw, nid, 0, rf.dst_region, span);
+  out_facts = rewriter_remap_node_out_facts(rw1, nid, rf.dst_region);
+  (rw2, new_body) = rewriter_create_mapped_region(rw1, body, #thetaBody, rf.dst_region);
+  tf = ThetaFinish(old_node: nid, dst_region: rf.dst_region, body_rid: new_body, carried:, out_facts:, span:);
+  rw3 = rewriter_push_work(rewriter_push_work(rw2, #lowerRegion(rf)), #finish(#theta(tf)));
+  rewriter_push_mapped_child(rw3, body, new_body, #none, rf.in_capture, span)
+}

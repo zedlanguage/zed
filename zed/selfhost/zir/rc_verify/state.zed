@@ -1,0 +1,243 @@
+//! Per-region ownership-accounting state for the RC balance verifier, mirroring `VerifyState` in
+//! `crates/zed-zir/src/rc_verify/state.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify/state.rs
+//!
+//! The state is threaded by value. Each mutator returns the updated state; with a unique reference the arrays
+//! are updated in place, so the sparse reset keeps the Rust `O(touched)` cost per region.
+
+import zir.rc_model.{RcPlanError};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{ValueId};
+
+/// Largest per-value owned count; Rust stores `u32` counts and saturates on overflow.
+local OWNED_MAX = 4294967295;
+
+/// Sparse-reset ownership state reused across all regions (Rust `VerifyState`).
+///
+/// ## Fields
+/// - [borrowed]: Per value, `true` when the region holds a borrowed reference.
+/// - [owned]: Per value, the number of owned references held.
+/// - [residual]: Per value, the remaining ownership-slot mask of a dismantled shell, or `-1` for none.
+/// - [step_agg]: Aggregate of the field taken during the current node step, or `-1` (Rust
+///   `step_taken_field`).
+/// - [step_mask]: Slot mask of that field.
+/// - [touched]: Values whose entries left the all-clear state since the last reset.
+/// - [moved_stamp]: Per value, the stamp of the last `stamp_moved` call that listed it.
+/// - [cur_moved]: Current moved stamp; `0` means no stamp has been issued.
+struct VerifyState {
+  borrowed: [bool],
+  owned: [int],
+  residual: [int],
+  step_agg: ValueId,
+  step_mask: int,
+  touched: [ValueId],
+  moved_stamp: [int],
+  cur_moved: int,
+}
+
+/// Result of a state-updating verifier step (Rust `Result<(), RcPlanError>` on `&mut VerifyState`).
+///
+/// ## Variants
+/// - [#ok]: Step passed; carries the updated state.
+/// - [#err]: First violated invariant.
+type VsResult = #ok(VerifyState) | #err(RcPlanError);
+
+/// Creates the all-clear state for [v_count] values (Rust `VerifyState::new`).
+///
+/// ## Params
+/// - [v_count]: Number of values in the module.
+///
+/// ## Returns
+/// A state with nothing borrowed, owned, or dismantled.
+verify_state_new(v_count: int) -> VerifyState = VerifyState(
+  borrowed: fill_bools(v_count, false),
+  owned: fill_ints(v_count, 0),
+  residual: fill_ints(v_count, -1),
+  step_agg: -1,
+  step_mask: 0,
+  touched: [],
+  moved_stamp: fill_ints(v_count, 0),
+  cur_moved: 0,
+);
+
+/// Marks every value of [moved] with a fresh stamp (Rust `VerifyState::stamp_moved`).
+///
+/// ## Params
+/// - [st]: State.
+/// - [moved]: Values moved into child regions by the current node.
+///
+/// ## Returns
+/// The state with the new stamp issued.
+verify_state_stamp_moved(st: VerifyState, moved: [ValueId]) -> VerifyState {
+  mark = st.cur_moved + 1;
+  // `set_int` ignores out-of-range handles, as Rust's `get_mut` does.
+  stamps = loop i {
+    initial s = st.moved_stamp;
+    while i < moved.len;
+    s' = set_int(s, get_int(moved, i, -1), mark);
+    s
+  };
+  st with { moved_stamp = stamps, cur_moved = mark }
+}
+
+/// Tests whether [vid] was listed by the latest `stamp_moved` call (Rust `VerifyState::is_moved`).
+///
+/// ## Params
+/// - [st]: State.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// `true` iff the value carries the current, non-zero stamp.
+verify_state_is_moved(st: VerifyState, vid: ValueId) -> bool = vid >= 0
+  && vid < st.moved_stamp.len
+  && get_int(st.moved_stamp, vid, -1) == st.cur_moved
+  && st.cur_moved != 0;
+
+/// Returns the owned count of [vid].
+///
+/// ## Params
+/// - [st]: State.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// The count, `0` when out of range.
+vs_owned(st: VerifyState, vid: ValueId) -> int = get_int(st.owned, vid, 0);
+
+/// Tests whether [vid] is held borrowed.
+///
+/// ## Params
+/// - [st]: State.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// The borrowed flag, `false` when out of range.
+vs_borrowed(st: VerifyState, vid: ValueId) -> bool = get_bool(st.borrowed, vid, false);
+
+/// Returns the residual mask of [vid].
+///
+/// ## Params
+/// - [st]: State.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// The mask, or `-1` when [vid] is not a dismantled shell.
+vs_residual(st: VerifyState, vid: ValueId) -> int = get_int(st.residual, vid, -1);
+
+/// Records [vid] as touched when its entries are still all clear (Rust `VerifyState::touch`).
+///
+/// ## Params
+/// - [st]: State.
+/// - [vid]: Value about to change.
+///
+/// ## Returns
+/// The state, with [vid] appended to `touched` when needed.
+local touch(st: VerifyState, vid: ValueId) -> VerifyState = if !vs_borrowed(st, vid)
+  && vs_owned(st, vid) == 0
+  && vs_residual(st, vid) < 0 { st with { touched = st.touched.push(vid) } } else { st };
+
+/// Marks [vid] borrowed (Rust `VerifyState::set_borrowed`).
+///
+/// ## Params
+/// - [st]: State.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// The updated state.
+verify_state_set_borrowed(st: VerifyState, vid: ValueId) -> VerifyState {
+  t = touch(st, vid);
+  t with { borrowed = set_bool(t.borrowed, vid, true) }
+}
+
+/// Adds one owned reference to [vid], saturating at the `u32` maximum (Rust `VerifyState::give_owned`).
+///
+/// ## Params
+/// - [st]: State.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// The updated state.
+verify_state_give_owned(st: VerifyState, vid: ValueId) -> VerifyState {
+  t = touch(st, vid);
+  cur = vs_owned(t, vid);
+  next = if cur < OWNED_MAX then cur + 1 else cur;
+  t with { owned = set_int(t.owned, vid, next) }
+}
+
+/// Removes one owned reference from [vid]; callers check the count is non-zero first.
+///
+/// ## Params
+/// - [st]: State.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// The updated state.
+verify_state_take_owned(st: VerifyState, vid: ValueId) -> VerifyState = st with {
+  owned = set_int(st.owned, vid, vs_owned(st, vid) - 1),
+};
+
+/// Sets or clears the residual mask of [vid] (Rust `VerifyState::set_residual`).
+///
+/// Only a present mask touches the value; clearing never needs a later reset.
+///
+/// ## Params
+/// - [st]: State.
+/// - [vid]: Value.
+/// - [mask]: New mask, or `-1` to clear.
+///
+/// ## Returns
+/// The updated state.
+verify_state_set_residual(st: VerifyState, vid: ValueId, mask: int) -> VerifyState {
+  t = if mask >= 0 then touch(st, vid) else st;
+  t with { residual = set_int(t.residual, vid, mask) }
+}
+
+/// Records the field taken by the current node step (Rust `step_taken_field = Some((agg, mask))`).
+///
+/// ## Params
+/// - [st]: State.
+/// - [agg]: Aggregate.
+/// - [mask]: Taken slot mask.
+///
+/// ## Returns
+/// The updated state.
+verify_state_set_step(st: VerifyState, agg: ValueId, mask: int) -> VerifyState = st with {
+  step_agg = agg,
+  step_mask = mask,
+};
+
+/// Clears the field taken by the current node step (Rust `step_taken_field = None`).
+///
+/// ## Params
+/// - [st]: State.
+///
+/// ## Returns
+/// The updated state.
+verify_state_clear_step(st: VerifyState) -> VerifyState = st with { step_agg = -1, step_mask = 0 };
+
+/// Clears every touched entry and the step field (Rust `VerifyState::reset`).
+///
+/// ## Params
+/// - [st]: State.
+///
+/// ## Returns
+/// The all-clear state, with the moved stamps kept.
+verify_state_reset(st: VerifyState) -> VerifyState {
+  (b, o, r) = loop i {
+    initial b = st.borrowed;
+    initial o = st.owned;
+    initial r = st.residual;
+    while i < st.touched.len;
+    v = get_int(st.touched, i, -1);
+    b' = set_bool(b, v, false);
+    o' = set_int(o, v, 0);
+    r' = set_int(r, v, -1);
+    (b, o, r)
+  };
+  empty_v: [ValueId] = [];
+  st with { borrowed = b, owned = o, residual = r, touched = empty_v, step_agg = -1, step_mask = 0 }
+}

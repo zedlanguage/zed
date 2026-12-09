@@ -1,0 +1,357 @@
+//! Independent check of every Perceus reuse site of a reuse-loop plan against the module, the RC plan and a
+//! freshly computed static uniqueness proof, in `O(V + E)`.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_verify.rs (`verify_reuse_sites`, `verify_one_reuse_site`,
+//! `verify_site_layout_and_dispatch`).
+
+import zir.arr.{get_bool};
+
+import zir.ir.{ZirModule, zir_node_inputs};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node};
+
+import zir.rc_outcomes_types.{callee_restitute_is_restitutable_value};
+
+import zir.rc_reuse.layout.{
+  ReuseLayout,
+  reuse_layout_is_compatible,
+  reuse_layout_key,
+  reuse_size_class,
+  reuse_size_class_key,
+};
+
+import zir.rc_reuse.layout_infer.{alloc_layout};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import zir.reuse_loop_pair.{prove_static_uniqueness};
+
+import zir.reuse_loop_pair_seed.{collect_dismantled_values, compute_region_restituted_mask};
+
+import zir.reuse_loop_pair_wire_scope.{compute_region_scopes};
+
+import zir.reuse_loop_types.{ReuseLoopPlan, ReuseScope, ReuseSitePlan, reuse_scope_tag};
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+/// Checks every reuse site of [plan] and that every `#tryReuse` of [rc_plan] has a site (Rust
+/// `verify_reuse_sites`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan.
+/// - [layouts]: Inferred value layouts; a missing key means no layout.
+/// - [plan]: Plan whose `reuse_sites` are checked.
+///
+/// ## Returns
+/// `#ok` when every site is sound and the sites cover every `#tryReuse` of [rc_plan].
+///
+/// ## Fails
+/// - `#invalidReuseSite` or `#forgedUniqueReuse` on the first unsound site.
+/// - `#invalidReuseSite` for the first `#tryReuse` of [rc_plan] with no site.
+verify_reuse_sites(
+  m: ZirModule,
+  rc_plan: ModuleRcPlan,
+  layouts: Map(int, ReuseLayout),
+  plan: ReuseLoopPlan,
+) -> #ok | #err(ReuseLoopError) {
+  static_unique = prove_static_uniqueness(m, rc_plan, layouts, plan.closure_sites);
+  region_scopes = compute_region_scopes(m);
+  dismantled = collect_dismantled_values(rc_plan);
+  region_restituted = compute_region_restituted_mask(m, rc_plan);
+  frame_vals = loop i {
+    initial .fv = fill_bools(m.values.len, false);
+    while i < plan.closure_sites.len;
+    fv' = match plan.closure_sites[i] {
+      #outOfBounds -> fv,
+      cs -> match cs.alloc_mode { #frameCallable -> set_bool(fv, cs.lambda_value, true), #heapRc -> fv },
+    };
+  }.fv;
+  (err0, seen_targets) = loop i {
+    initial err: #none | #some(ReuseLoopError) = #none;
+    initial seen = fill_bools(m.nodes.len, false);
+    while i < plan.reuse_sites.len && is_none(err);
+    (err', seen') = match plan.reuse_sites[i] {
+      #outOfBounds -> (err, seen),
+      site -> match verify_one_reuse_site(
+        m,
+        rc_plan,
+        layouts,
+        static_unique,
+        region_scopes,
+        dismantled,
+        region_restituted,
+        frame_vals,
+        seen,
+        site,
+      ) {
+        #err(e) -> (#some(e), seen),
+        s -> (err, s),
+      },
+    };
+    (err, seen)
+  };
+  err1 = match err0 { #none -> first_unpaired_try_reuse(m, rc_plan, seen_targets), e -> e };
+  match err1 { #none -> #ok, #some(e) -> #err(e) }
+}
+
+/// Returns the error for the first `#tryReuse` of [rc_plan] whose target is not flagged in [seen_targets]
+/// (the final loop of Rust `verify_reuse_sites`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan.
+/// - [seen_targets]: Per-node flags of checked reuse targets.
+///
+/// ## Returns
+/// `#none` when every `#tryReuse` has a site, else `#some` of the `#invalidReuseSite` error, naming the
+/// target's region or region `0` when the target is out of bounds.
+local first_unpaired_try_reuse(m: ZirModule, rc_plan: ModuleRcPlan, seen_targets: [bool]) -> #none
+  | #some(ReuseLoopError) = loop n {
+  initial .err: #none | #some(ReuseLoopError) = #none;
+  while n < rc_plan.node_ops.len && is_none(err);
+  err' = match rc_plan_node(rc_plan, n) {
+    #none -> err,
+    #some(nops) -> match first_unseen_target(nops.pre, seen_targets) {
+      #none -> err,
+      #some(target_node) -> {
+        region = match m.nodes[target_node] { #outOfBounds -> 0, node -> node.region };
+        #some(
+          #invalidReuseSite(
+            region,
+            target_node,
+            "RcOp::TryReuse in rc_plan missing from ReuseLoopPlan.reuse_sites",
+          ),
+        )
+      },
+    },
+  };
+}.err;
+
+/// Returns the target of the first `#tryReuse` in [ops] not flagged in [seen_targets].
+///
+/// ## Params
+/// - [ops]: Node pre ops.
+/// - [seen_targets]: Per-node flags of checked reuse targets.
+///
+/// ## Returns
+/// `#some(target_node)` for the first match, else `#none`.
+local first_unseen_target(ops: [RcOp], seen_targets: [bool]) -> #none | #some(NodeId) = loop i {
+  initial .hit: #none | #some(NodeId) = #none;
+  while i < ops.len && is_none_node(hit);
+  hit' = match ops[i] {
+    #tryReuse(_, target_node) -> if get_bool(seen_targets, target_node, false) then hit else #some(
+      target_node,
+    ),
+    _ -> hit,
+  };
+}.hit;
+
+/// Checks the region, uniqueness of the target, RC pairing, closure, restitution and aliasing facts of one
+/// reuse site, then its layout and dispatch (Rust `verify_one_reuse_site`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan.
+/// - [layouts]: Inferred value layouts.
+/// - [static_unique]: Per-value static uniqueness proof.
+/// - [region_scopes]: Per-region scope.
+/// - [dismantled]: Per-value dismantle flags.
+/// - [region_restituted]: Per-region restitution flags.
+/// - [frame_vals]: Per-value flags of `FrameCallable` closure values.
+/// - [seen_targets]: Per-node flags of already checked reuse targets.
+/// - [site]: Reuse site.
+///
+/// ## Returns
+/// [seen_targets] with `site.target_node` set.
+///
+/// ## Fails
+/// `#invalidReuseSite` or `#forgedUniqueReuse` for the first failed check.
+local verify_one_reuse_site(
+  m: ZirModule,
+  rc_plan: ModuleRcPlan,
+  layouts: Map(int, ReuseLayout),
+  static_unique: [bool],
+  region_scopes: [ReuseScope],
+  dismantled: [bool],
+  region_restituted: [bool],
+  frame_vals: [bool],
+  seen_targets: [bool],
+  site: ReuseSitePlan,
+) -> [bool] | #err(ReuseLoopError) = match m.nodes[site.target_node] {
+  #outOfBounds -> #err(site_err(site, "target_node out of bounds")),
+  node -> if node.region != site.region {
+    #err(site_err(site, "target_node does not belong to claimed region"))
+  } else if get_bool(seen_targets, site.target_node, false) {
+    #err(site_err(site, "duplicate ReuseSitePlan for target_node"))
+  } else if !has_rc_pair(rc_plan, site.from, site.target_node) {
+    #err(site_err(site, "missing matching RcOp::TryReuse in rc_plan.node_ops"))
+  } else if get_bool(frame_vals, site.from, false) {
+    #err(site_err(site, "cannot reuse a FrameCallable stack closure"))
+  } else if callee_restitute_is_restitutable_value(rc_plan.callee_restitute, site.region, site.from) {
+    #err(site_err(site, "cannot reuse a §2.4.1 restitutable value"))
+  } else if inputs_contain(m, site.target_node, site.from) {
+    #err(site_err(site, "reuse source aliases an input of target_node"))
+  } else {
+    match verify_site_layout_and_dispatch(
+      m,
+      layouts,
+      static_unique,
+      region_scopes,
+      dismantled,
+      region_restituted,
+      site,
+    ) {
+      #err(e) -> #err(e),
+      #ok -> set_bool(seen_targets, site.target_node, true),
+    }
+  },
+};
+
+/// Tests whether the pre ops of [target_node] contain `#tryReuse(from, target_node)`.
+///
+/// ## Params
+/// - [rc_plan]: RC plan.
+/// - [from]: Reuse source.
+/// - [target_node]: Reuse target.
+///
+/// ## Returns
+/// `true` when [target_node] has RC ops holding that exact `#tryReuse`.
+local has_rc_pair(rc_plan: ModuleRcPlan, from: ValueId, target_node: NodeId) -> bool = match rc_plan_node(
+  rc_plan,
+  target_node,
+) {
+  #none -> false,
+  #some(nops) -> loop i {
+    initial .found = false;
+    while i < nops.pre.len && !found;
+    found' = match nops.pre[i] { #tryReuse(f, t) -> f == from && t == target_node, _ -> false };
+  }.found,
+};
+
+/// Tests whether [v] is an input of node [nid].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Node.
+/// - [v]: Value.
+///
+/// ## Returns
+/// `true` when [nid] has inputs and one of them is [v].
+local inputs_contain(m: ZirModule, nid: NodeId, v: ValueId) -> bool = match zir_node_inputs(m, nid) {
+  #none -> false,
+  #some(ins) -> loop i {
+    initial .found = false;
+    while i < ins.len && !found;
+    found' = match ins[i] { #outOfBounds -> false, x -> x == v };
+  }.found,
+};
+
+/// Checks the layouts, size class, scope, composition flags and dispatch of one reuse site (Rust
+/// `verify_site_layout_and_dispatch`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [layouts]: Inferred value layouts.
+/// - [static_unique]: Per-value static uniqueness proof.
+/// - [region_scopes]: Per-region scope; a missing entry means `#acyclicRegion`.
+/// - [dismantled]: Per-value dismantle flags.
+/// - [region_restituted]: Per-region restitution flags.
+/// - [site]: Reuse site.
+///
+/// ## Returns
+/// `#ok` when every fact of [site] matches the recomputed one.
+///
+/// ## Fails
+/// - `#invalidReuseSite` for the first mismatched fact.
+/// - `#forgedUniqueReuse` if the dispatch is static but the source is not proved unique.
+verify_site_layout_and_dispatch(
+  m: ZirModule,
+  layouts: Map(int, ReuseLayout),
+  static_unique: [bool],
+  region_scopes: [ReuseScope],
+  dismantled: [bool],
+  region_restituted: [bool],
+  site: ReuseSitePlan,
+) -> #ok | #err(ReuseLoopError) = match layouts.get(site.from) {
+  #notFound -> #err(site_err(site, "reuse source lacks a static ReuseLayout")),
+  from_l -> match alloc_layout(m, site.target_node) {
+    #none -> #err(site_err(site, "target_node is not an allocation")),
+    target_l -> {
+      expected_scope: ReuseScope = region_scopes[site.region] else #outOfBounds -> #acyclicRegion;
+      if !layouts_match(from_l, target_l, site) {
+        #err(site_err(site, "incompatible or mismatched ReuseLayout / ReuseSizeClass"))
+      } else if reuse_scope_tag(site.scope) != reuse_scope_tag(expected_scope) {
+        #err(site_err(site, "claimed ReuseScope disagrees with module control structure"))
+      } else if site.composes_with_dismantle != get_bool(dismantled, site.from, false) {
+        #err(site_err(site, "composes_with_dismantle disagrees with rc_plan"))
+      } else if site.respects_restitution != get_bool(region_restituted, site.region, false) {
+        #err(site_err(site, "respects_restitution disagrees with rc_plan"))
+      } else {
+        match site.dispatch {
+          #staticUnconditionalInPlace -> if get_bool(static_unique, site.from, false) then #ok else #err(
+            #forgedUniqueReuse(
+              site.from,
+              site.target_node,
+              "value is not statically proved AliasClass::Unique across all callers/iterations",
+            ),
+          ),
+          #dynamicCheckRcOne -> #ok,
+        }
+      }
+    },
+  },
+};
+
+/// Tests whether the recomputed layouts equal the claimed ones, are compatible, and give the claimed size
+/// class.
+///
+/// ## Params
+/// - [from_l]: Recomputed source layout.
+/// - [target_l]: Recomputed target layout.
+/// - [site]: Reuse site.
+///
+/// ## Returns
+/// `true` when all four layout facts of [site] hold.
+local layouts_match(
+  from_l: ReuseLayout,
+  target_l: ReuseLayout,
+  site: ReuseSitePlan,
+) -> bool = reuse_layout_key(from_l) == reuse_layout_key(site.from_layout)
+  && reuse_layout_key(target_l) == reuse_layout_key(site.target_layout)
+  && reuse_layout_is_compatible(from_l, target_l)
+  && reuse_size_class_key(reuse_size_class(from_l)) == reuse_size_class_key(site.size_class);
+
+/// Builds the `#invalidReuseSite` error of [site] with [reason].
+///
+/// ## Params
+/// - [site]: Reuse site.
+/// - [reason]: Rejection reason.
+///
+/// ## Returns
+/// The error naming the region and target of [site].
+local site_err(site: ReuseSitePlan, reason: Utf8String) -> ReuseLoopError = #invalidReuseSite(
+  site.region,
+  site.target_node,
+  reason,
+);
+
+/// Tests whether no error has been recorded yet.
+///
+/// ## Params
+/// - [err]: Recorded error, if any.
+///
+/// ## Returns
+/// `true` for `#none`.
+local is_none(err: #none | #some(ReuseLoopError)) -> bool = match err { #none -> true, #some(_) -> false };
+
+/// Tests whether no node has been found yet.
+///
+/// ## Params
+/// - [hit]: Found node, if any.
+///
+/// ## Returns
+/// `true` for `#none`.
+local is_none_node(hit: #none | #some(NodeId)) -> bool = match hit { #none -> true, #some(_) -> false };

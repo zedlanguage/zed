@@ -1,0 +1,53 @@
+//! Port-state linearity entry point mirroring `validate_port_linearity` in
+//! `crates/zed-zir/src/validate_ports.rs`.
+//!
+//! A port-state token (`State(port)` or a root `Unit` constant passed to a `#portCall`) must be consumed at
+//! most once on every executable path. The check runs the parametric solver of `zir.validate_ports`: a
+//! union-find over values, solved one call-graph SCC at a time with per-callable slot summaries, so the whole
+//! module is checked in $O(V + E)$ near-linear time.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports.rs.
+
+import zir.validate_ports.solve.{solver_solve_all};
+
+import zir.validate_ports.solver.{solver_new};
+
+import zir.validate_ports.state_graph.{type_has_state};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.hash.util.{default_node};
+
+/// Verifies port-state linearity for every executable path in [m], mirroring `validate_port_linearity`.
+///
+/// A module with no `#portCall` node and no state-carrying edge fact has no tokens, so the solver is skipped.
+///
+/// ## Params
+/// - [m]: Module to validate.
+///
+/// ## Returns
+/// `#ok` when every port-state token is used linearly.
+///
+/// ## Fails
+/// `#portStateViolation` for the first violation found.
+validate_port_linearity(m: ZirModule) -> #ok | #err(ZirError) {
+  // Any port call means root Unit tokens may be minted.
+  has_port_call = loop nid {
+    initial hit = false;
+    while nid < m.nodes.len && !hit;
+    nd = m.nodes[nid] else #outOfBounds -> default_node();
+    hit' = match nd.kind { #portCall(_, _) -> true, _ -> false };
+    hit
+  };
+  // Otherwise only a state-carrying edge fact can introduce a token.
+  has_port_state = has_port_call
+    || loop i {
+      initial hit = false;
+      while i < m.edge_facts.len && !hit;
+      hit' = match zir_edge_fact(m, i) { #some(f) -> type_has_state(f.ty), #none -> false };
+      hit
+    };
+  if !has_port_state { #ok } else { solver_solve_all(solver_new(m)) }
+}

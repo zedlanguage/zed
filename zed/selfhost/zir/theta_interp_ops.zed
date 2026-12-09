@@ -1,0 +1,411 @@
+//! Runtime values, value conversions and primitive evaluators used by the lowered Theta interpreter in
+//! [zir.theta_interp]. Integer arithmetic wraps to signed 64 bits as in Rust `i64::wrapping_*`.
+//!
+//! Mirrors: crates/zed-zir/src/theta_interp_ops.rs
+
+import zir.theta_eval_types.{ThetaVal};
+
+import zir.theta_validate.{ThetaError};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+import zir.bytes.{wrapping_i64};
+
+import intern.interner.{SymId, sym_id};
+
+import num.int.{I64_MAX, I64_MIN};
+
+/// Runtime value of the lowered Theta interpreter (`RtVal`).
+///
+/// ## Variants
+/// - [#unit]: Unit `()`.
+/// - [#int]: Signed 64-bit integer.
+/// - [#bool]: Boolean.
+/// - [#atom]: Interned atom symbol.
+/// - [#tuple]: Tuple of nested values.
+/// - [#array]: Array of nested values.
+type RtVal = #unit | #int(int) | #bool(bool) | #atom(SymId) | #tuple([RtVal]) | #array([RtVal]);
+
+/// Builds `ThetaError::Eval { reason }`.
+///
+/// ## Params
+/// - [reason]: Error text.
+///
+/// ## Returns
+/// `#eval(reason)`.
+local eval_err(reason: Utf8String) -> ThetaError = #eval(reason);
+
+/// Evaluates a constant to a runtime value (`eval_const`). Integers outside the `i64` range become `0`, as
+/// Rust `to_i64().unwrap_or(0)` does.
+///
+/// ## Params
+/// - [c]: Constant value.
+///
+/// ## Returns
+/// The runtime value, or `#err(#eval(..))` for `Rat`, float, string and byte constants.
+eval_const(c: ConstVal) -> RtVal | #err(ThetaError) {
+  match c {
+    #unit -> #unit,
+    #bool(b) -> #bool(b),
+    #int(i) -> #int(if i >= I64_MIN && i <= I64_MAX then i else 0),
+    #atom(s) -> #atom(s),
+    (#rat(_) | #f64(_) | #f32(_) | #str(_) | #bytes(_)) -> #err(
+      eval_err("unsupported ConstVal in Theta ZIR interpreter"),
+    ),
+  }
+}
+
+/// Returns `args[i]`, or `#unit` when [i] is out of range.
+local arg_at(args: [RtVal], i: int) -> RtVal = args[i] else #outOfBounds -> #unit;
+
+/// Evaluates the two-integer operations `Add`, `Mul`, `Mod`, `Lt` and `Ge` on `args[0]` and `args[1]`.
+///
+/// ## Params
+/// - [op]: One of the five operations above.
+/// - [args]: Operands.
+///
+/// ## Returns
+/// The result, or `#err(#eval(..))` for a non-`Int` operand or a non-positive `Mod` divisor.
+local eval_int_pair(op: PrimOp, args: [RtVal]) -> RtVal | #err(ThetaError) {
+  match op {
+    #mod -> eval_mod(args),
+    _ -> match as_int(arg_at(args, 0)) {
+      #err(e) -> #err(e),
+      a -> match as_int(arg_at(args, 1)) {
+        #err(e) -> #err(e),
+        b -> match op {
+          #add -> #int(wrapping_i64(a + b)),
+          #mul -> #int(wrapping_i64(a * b)),
+          #lt -> #bool(a < b),
+          _ -> #bool(a >= b),
+        },
+      },
+    },
+  }
+}
+
+/// Evaluates `Mod` as Rust does: the divisor `args[1]` is read and checked before the dividend `args[0]`.
+///
+/// ## Params
+/// - [args]: `[dividend, divisor]`.
+///
+/// ## Returns
+/// The Euclidean remainder (`i64::rem_euclid`), or `#err(#eval(..))` for a non-`Int` operand or a
+/// non-positive divisor.
+local eval_mod(args: [RtVal]) -> RtVal | #err(ThetaError) {
+  match as_int(arg_at(args, 1)) {
+    #err(e) -> #err(e),
+    b -> if b <= 0 { #err(eval_err("modulo by non-positive divisor")) } else {
+      match as_int(arg_at(args, 0)) {
+        #err(e) -> #err(e),
+        a -> {
+          // The remainder lies in `0..b` because `b > 0`.
+          r = a mod b;
+          #int(if r < 0 then r + b else r)
+        },
+      }
+    },
+  }
+}
+
+/// Evaluates `And` and `Or` with Rust short-circuit order: the second operand is read only when needed.
+///
+/// ## Params
+/// - [is_and]: `true` for `And`, `false` for `Or`.
+/// - [args]: Operands.
+///
+/// ## Returns
+/// The result, or `#err(#eval("expected Bool value"))` for a non-`Bool` operand that is read.
+local eval_bool_pair(is_and: bool, args: [RtVal]) -> RtVal | #err(ThetaError) {
+  match as_bool(arg_at(args, 0)) {
+    #err(e) -> #err(e),
+    a -> if a != is_and { #bool(a) } else {
+      match as_bool(arg_at(args, 1)) { #err(e) -> #err(e), b -> #bool(b) }
+    },
+  }
+}
+
+/// Evaluates one primitive operation of the lowered Theta driver (`eval_prim`).
+///
+/// ## Params
+/// - [op]: Primitive operation.
+/// - [args]: Operand values.
+///
+/// ## Returns
+/// The result, or `#err(#eval(..))` for an operand of the wrong kind, a bad index or an unsupported
+/// operation.
+eval_prim(op: PrimOp, args: [RtVal]) -> RtVal | #err(ThetaError) {
+  match op {
+    (#add | #mul | #mod | #lt | #ge) -> eval_int_pair(op, args),
+    #eq -> #bool(rt_val_eq(arg_at(args, 0), arg_at(args, 1))),
+    #and -> eval_bool_pair(true, args),
+    #or -> eval_bool_pair(false, args),
+    #not -> match as_bool(arg_at(args, 0)) { #err(e) -> #err(e), b -> #bool(!b) },
+    #tupleMake -> #tuple(args),
+    #arrayMake -> #array(args),
+    #arrayGet -> eval_array_get(args),
+    #arrayPush -> match arg_at(args, 0) {
+      #array(xs) -> #array(xs.push(arg_at(args, 1))),
+      _ -> #err(eval_err("ArrayPush on non-array")),
+    },
+    #arraySet -> eval_array_set(args),
+    _ -> #err(eval_err("unsupported PrimOp in Theta ZIR interpreter")),
+  }
+}
+
+/// Evaluates `ArrayGet(xs, idx)` (`eval_array_get`).
+///
+/// ## Params
+/// - [args]: `[array, index]`.
+///
+/// ## Returns
+/// The element, or `#err(#eval(..))` for a non-array, a non-`Int`, negative or out-of-range index.
+eval_array_get(args: [RtVal]) -> RtVal | #err(ThetaError) {
+  match arg_at(args, 0) {
+    #array(xs) -> match as_int(arg_at(args, 1)) {
+      #err(e) -> #err(e),
+      idx -> if idx < 0 { #err(eval_err("negative ArrayGet index")) } else {
+        match xs[idx] { #outOfBounds -> #err(eval_err("ArrayGet index out of bounds")), v -> v }
+      },
+    },
+    _ -> #err(eval_err("ArrayGet on non-array")),
+  }
+}
+
+/// Evaluates `ArraySet(xs, idx, v)` (`eval_array_set`), returning the updated array.
+///
+/// ## Params
+/// - [args]: `[array, index, value]`.
+///
+/// ## Returns
+/// The updated array, or `#err(#eval(..))` for a non-array, a non-`Int`, negative or out-of-range index.
+eval_array_set(args: [RtVal]) -> RtVal | #err(ThetaError) {
+  match arg_at(args, 0) {
+    #array(xs) -> match as_int(arg_at(args, 1)) {
+      #err(e) -> #err(e),
+      idx -> if idx < 0 { #err(eval_err("negative ArraySet index")) } else if idx >= xs.len {
+        #err(eval_err("ArraySet index out of bounds"))
+      } else {
+        empty: [RtVal] = [];
+        #array(xs.set(idx, arg_at(args, 2)) else #outOfBounds -> empty)
+      },
+    },
+    _ -> #err(eval_err("ArraySet on non-array")),
+  }
+}
+
+/// Extracts the integer of an `#int` value (`as_int`).
+///
+/// ## Params
+/// - [v]: Runtime value.
+///
+/// ## Returns
+/// The integer, or `#err(#eval("expected Int value"))`.
+as_int(v: RtVal) -> int | #err(ThetaError) {
+  match v { #int(n) -> n, _ -> #err(eval_err("expected Int value")) }
+}
+
+/// Extracts the boolean of a `#bool` value (`as_bool`).
+///
+/// ## Params
+/// - [v]: Runtime value.
+///
+/// ## Returns
+/// The boolean, or `#err(#eval("expected Bool value"))`.
+as_bool(v: RtVal) -> bool | #err(ThetaError) {
+  match v { #bool(b) -> b, _ -> #err(eval_err("expected Bool value")) }
+}
+
+/// Structural equality of two runtime values (Rust `RtVal: PartialEq`), using an explicit pair stack.
+///
+/// ## Params
+/// - [a]: Left value.
+/// - [b]: Right value.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are equal, with atoms compared by symbol id.
+rt_val_eq(a: RtVal, b: RtVal) -> bool {
+  empty_pairs: [(RtVal, RtVal)] = [];
+  loop {
+    initial stk: [(RtVal, RtVal)] = [(a, b)];
+    initial .eq = true;
+    while stk.len > 0 && eq;
+    (rest, pair) = stk.pop() else #empty -> (empty_pairs, (#unit, #unit));
+    match pair {
+      (#unit, #unit) -> {
+        stk' = rest;
+      },
+      (#int(x), #int(y)) -> if x != y {
+        eq' = false;
+      } else {
+        stk' = rest;
+      },
+      (#bool(x), #bool(y)) -> if x != y {
+        eq' = false;
+      } else {
+        stk' = rest;
+      },
+      (#atom(x), #atom(y)) -> if x.raw != y.raw {
+        eq' = false;
+      } else {
+        stk' = rest;
+      },
+      (#tuple(xs), #tuple(ys)) -> if xs.len != ys.len {
+        eq' = false;
+      } else {
+        stk' = push_rt_pairs(rest, xs, ys);
+      },
+      (#array(xs), #array(ys)) -> if xs.len != ys.len {
+        eq' = false;
+      } else {
+        stk' = push_rt_pairs(rest, xs, ys);
+      },
+      _ -> {
+        eq' = false;
+      },
+    };
+  }.eq
+}
+
+/// Pushes the pairs `(xs[i], ys[i])` onto [stk] for [rt_val_eq].
+local push_rt_pairs(stk: [(RtVal, RtVal)], xs: [RtVal], ys: [RtVal]) -> [(RtVal, RtVal)] {
+  loop i {
+    initial .acc = stk;
+    while i < xs.len;
+    acc' = acc.push((arg_at(xs, i), arg_at(ys, i)));
+  }.acc
+}
+
+/// Converts a reference-evaluator value to a runtime value (`theta_to_rt`).
+///
+/// ## Params
+/// - [v]: Reference value.
+/// - [skipped_atom]: Atom standing for `#skippedByBreak`.
+/// - [oob_atom]: Atom standing for `#outOfBounds`.
+///
+/// ## Returns
+/// The runtime value.
+theta_to_rt(v: ThetaVal, skipped_atom: SymId, oob_atom: SymId) -> RtVal {
+  match v {
+    #unit -> #unit,
+    #int(n) -> #int(n),
+    #bool(b) -> #bool(b),
+    #intArray(xs) -> #array(
+      loop i {
+        initial .acc: [RtVal] = [];
+        while i < xs.len;
+        acc' = acc.push(#int(xs[i] else #outOfBounds -> 0));
+      }.acc,
+    ),
+    #skippedByBreak -> #atom(skipped_atom),
+    #frameOutOfBounds -> #atom(oob_atom),
+    #atom(id) -> #atom(sym_id(id)),
+  }
+}
+
+/// Converts a runtime value back to a reference-evaluator value (`rt_to_theta`).
+///
+/// ## Params
+/// - [v]: Runtime value.
+/// - [skipped_atom]: Atom standing for `#skippedByBreak`.
+/// - [oob_atom]: Atom standing for `#outOfBounds`.
+///
+/// ## Returns
+/// The reference value, or `#err(#eval(..))` for a tuple or an array with a non-`Int` element.
+rt_to_theta(v: RtVal, skipped_atom: SymId, oob_atom: SymId) -> ThetaVal | #err(ThetaError) {
+  match v {
+    #unit -> #unit,
+    #int(n) -> #int(n),
+    #bool(b) -> #bool(b),
+    #atom(s) -> if s.raw == skipped_atom.raw { #skippedByBreak } else if s.raw == oob_atom.raw {
+      #frameOutOfBounds
+    } else { #atom(s.raw) },
+    #array(xs) -> {
+      res = loop i {
+        initial .out: [int] = [];
+        initial .failed = false;
+        initial .err: ThetaError = eval_err("");
+        while i < xs.len && !failed;
+        match as_int(arg_at(xs, i)) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          n -> {
+            out' = out.push(n);
+          },
+        };
+      };
+      if res.failed then #err(res.err) else #intArray(res.out)
+    },
+    #tuple(_) -> #err(eval_err("unexpected nested Tuple in scalar ThetaVal conversion")),
+  }
+}
+
+/// Converts every item of [items] with [rt_to_theta], stopping at the first error.
+///
+/// ## Params
+/// - [items]: Runtime values.
+/// - [skipped_atom]: Atom standing for `#skippedByBreak`.
+/// - [oob_atom]: Atom standing for `#outOfBounds`.
+///
+/// ## Returns
+/// The converted values, or the first `#err(ThetaError)`.
+rt_items_to_theta(items: [RtVal], skipped_atom: SymId, oob_atom: SymId) -> [ThetaVal] | #err(ThetaError) {
+  res = loop i {
+    initial .out: [ThetaVal] = [];
+    initial .failed = false;
+    initial .err: ThetaError = eval_err("");
+    while i < items.len && !failed;
+    match rt_to_theta(arg_at(items, i), skipped_atom, oob_atom) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      tv -> {
+        out' = out.push(tv);
+      },
+    };
+  };
+  if res.failed then #err(res.err) else res.out
+}
+
+/// Unpacks the driver's packed generation state (`unpack_gen_state`).
+///
+/// ## Params
+/// - [val]: Packed state (`Unit` when [count] is `0`, otherwise an `Array`).
+/// - [count]: Number of generation variables.
+/// - [skipped_atom]: Atom standing for `#skippedByBreak`.
+/// - [oob_atom]: Atom standing for `#outOfBounds`.
+///
+/// ## Returns
+/// The generation values, or `#err(#eval(..))`.
+unpack_gen_state(val: RtVal, count: int, skipped_atom: SymId, oob_atom: SymId) -> [ThetaVal]
+  | #err(ThetaError) {
+  if count == 0 { [] } else {
+    match val {
+      #array(items) -> rt_items_to_theta(items, skipped_atom, oob_atom),
+      _ -> #err(eval_err("gen_state is not an Array")),
+    }
+  }
+}
+
+/// Unpacks the driver's step-local buffer (`unpack_locals_buf`).
+///
+/// ## Params
+/// - [val]: Buffer (`Unit` when [count] is `0`, otherwise an `Array`).
+/// - [count]: Number of step-locals.
+/// - [skipped_atom]: Atom standing for `#skippedByBreak`.
+/// - [oob_atom]: Atom standing for `#outOfBounds`.
+///
+/// ## Returns
+/// The step-local values, or `#err(#eval(..))`.
+unpack_locals_buf(val: RtVal, count: int, skipped_atom: SymId, oob_atom: SymId) -> [ThetaVal]
+  | #err(ThetaError) {
+  if count == 0 { [] } else {
+    match val {
+      #array(items) -> rt_items_to_theta(items, skipped_atom, oob_atom),
+      _ -> #err(eval_err("locals_buf is not an Array")),
+    }
+  }
+}

@@ -1,0 +1,399 @@
+//! Concrete non-state vs `State(_)` transfer validation and inherited polymorphic-violation checks for the
+//! parametric solver, mirroring `crates/zed-zir/src/validate_ports/summary_check.rs`.
+//!
+//! After an SCC's union-find classes are wired, [solver_materialize_and_check_scc] copies each class's
+//! fixed-state flag onto its values and checks every node of every member region. The `#apply` checks live in
+//! `summary_check_apply.zed`, and the `#parFork` / `#dagSchedule` checks in `par_fork.zed`.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/summary_check.rs.
+
+import zir.validate_ports.par_fork.{solver_check_par_or_dag_state_types};
+
+import zir.validate_ports.state_graph.{empty_callable_info, is_state_value_ty};
+
+import zir.validate_ports.summary_check_child.{
+  check_branch_state_types,
+  check_child_state_types,
+  check_load_param_state,
+};
+
+import zir.validate_ports.summary_check_apply.{solver_check_apply_state_types, solver_check_fn_sig_slot};
+
+import zir.validate_ports.type_check.{fn_type_has_state};
+
+import zir.validate_ports.type_check_ext.{solver_check_fn_state_transfer};
+
+import zir.validate_ports.types.{
+  MSG_BAD_IN,
+  MSG_BAD_OUT,
+  MSG_ESC_LAM_SIG,
+  ParametricSolver,
+  port_err,
+  port_violation_into_err,
+  solver_find,
+};
+
+import ds.id.{set_bool};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+import zir.error.{ZirError};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, zir_edge_fact, zir_else_arms, zir_node_inputs, zir_node_outputs};
+
+import zir.validate_ports.state_graph_ext.{node_get};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+/// Lists the parameters of every region of every callable in [comp], followed by each region's node outputs,
+/// in the order Rust's nested loops visit them.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [comp]: SCC member callable indices.
+///
+/// ## Returns
+/// Every interface and node-output value of the SCC.
+local scc_values(s: ParametricSolver, comp: [int]) -> [ValueId] = loop ci {
+  initial acc: [ValueId] = [];
+  while ci < comp.len;
+  regs: [RegionId] = s.idx.callable_regions[get_int(comp, ci, -1)] else #outOfBounds -> [];
+  acc' = loop ri {
+    initial a = acc;
+    while ri < regs.len;
+    reg = s.m.regions[get_int(regs, ri, -1)] else #outOfBounds -> default_region();
+    // Region parameters first, then the outputs of each node in order.
+    a' = loop ni {
+      initial b = a.concat(reg.params);
+      while ni < reg.nodes.len;
+      outs: [ValueId] = match zir_node_outputs(s.m, get_int(reg.nodes, ni, -1)) {
+        #some(o) -> o,
+        #none -> [],
+      };
+      b' = b.concat(outs);
+      b
+    };
+    a
+  };
+  acc
+};
+
+/// Copies each union-find class's fixed-state flag onto its values, then checks the lambda signatures, node
+/// state types, and inherited violations of every SCC member, mirroring
+/// `ParametricSolver::materialize_and_check_scc`.
+///
+/// ## Params
+/// - [s]: Solver with the SCC's edges wired.
+/// - [scc_idx]: SCC index.
+/// - [comp]: SCC member callable indices.
+///
+/// ## Returns
+/// `#ok(solver)` with `state` materialized and paths compressed.
+///
+/// ## Fails
+/// The first state-type or inherited violation.
+solver_materialize_and_check_scc(s: ParametricSolver, scc_idx: int, comp: [int]) -> #ok(ParametricSolver)
+  | #err(ZirError) {
+  vals = scc_values(s, comp);
+  s1 = loop i {
+    initial cur = s;
+    while i < vals.len;
+    v = get_int(vals, i, -1);
+    (nxt, r) = solver_find(cur, v);
+    cur' = nxt with { state = set_bool(nxt.state, v, get_bool(nxt.cls_fixed_state, r, false)) };
+    cur
+  };
+  first_err = loop ci {
+    initial err: #none | #some(ZirError) = #none;
+    while ci < comp.len && match err { #none -> true, _ -> false };
+    cid = get_int(comp, ci, -1);
+    err' = match check_lambda_sig_types(s1, cid) {
+      #err(e) -> #some(e),
+      #ok -> {
+        regs: [RegionId] = s1.idx.callable_regions[cid] else #outOfBounds -> [];
+        loop ri {
+          initial rerr: #none | #some(ZirError) = #none;
+          while ri < regs.len && match rerr { #none -> true, _ -> false };
+          rerr' = match check_region_state_types(s1, scc_idx, get_int(regs, ri, -1)) {
+            #err(e) -> #some(e),
+            #ok -> #none,
+          };
+          rerr
+        }
+      },
+    };
+    err
+  };
+  match first_err { #some(e) -> #err(e), #none -> check_scc_inherited_violations(s1, vals) }
+}
+
+/// Fails with the class violation of the first fixed-state value whose class carries one, mirroring
+/// `ParametricSolver::check_scc_inherited_violations`.
+///
+/// ## Params
+/// - [s]: Solver after materialization.
+/// - [vals]: The SCC's values, from [scc_values].
+///
+/// ## Returns
+/// `#ok(solver)` with paths compressed.
+///
+/// ## Fails
+/// The stored [PortViolation](types.zed) of the first offending class.
+local check_scc_inherited_violations(s: ParametricSolver, vals: [ValueId]) -> #ok(ParametricSolver)
+  | #err(ZirError) {
+  (s_end, first_err) = loop i {
+    initial cur = s;
+    initial err: #none | #some(ZirError) = #none;
+    while i < vals.len && match err { #none -> true, _ -> false };
+    res = check_fixed_root_violation(cur, get_int(vals, i, -1));
+    cur' = match res { #ok(nxt) -> nxt, #err(_) -> cur };
+    err' = match res { #ok(_) -> #none, #err(e) -> #some(e) };
+    (cur, err)
+  };
+  match first_err { #some(e) -> #err(e), #none -> #ok(s_end) }
+}
+
+/// Fails with the class violation of [v] when [v] is fixed to a state type, mirroring
+/// `ParametricSolver::check_fixed_root_violation`.
+///
+/// ## Params
+/// - [s]: Solver after materialization.
+/// - [v]: Value to check.
+///
+/// ## Returns
+/// `#ok(solver)`, with the path of [v] compressed when it was looked up.
+///
+/// ## Fails
+/// The stored [PortViolation](types.zed) of the class of [v].
+local check_fixed_root_violation(s: ParametricSolver, v: ValueId) -> #ok(ParametricSolver) | #err(ZirError) {
+  // Only values already fixed to a state type can inherit a polymorphic violation.
+  if !get_bool(s.state, v, false) { #ok(s) } else {
+    (nxt, r) = solver_find(s, v);
+    match nxt.cls_violation.get(r) { #notFound -> #ok(nxt), viol -> #err(port_violation_into_err(viol)) }
+  }
+}
+
+/// Checks a lambda body's call parameters and results against the lambda value's `#function` type, mirroring
+/// `ParametricSolver::check_lambda_sig_types`.
+///
+/// ## Params
+/// - [s]: Solver after materialization.
+/// - [cid]: Callable index.
+///
+/// ## Returns
+/// `#ok` when the callable is not a lambda, has no function type, or fits it.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_BAD_IN`, `MSG_BAD_OUT`, `MSG_OPAQUE_FN_STATE`, or `MSG_ESC_LAM_SIG`.
+local check_lambda_sig_types(s: ParametricSolver, cid: int) -> #ok | #err(ZirError) {
+  info = s.idx.callables[cid] else #outOfBounds -> empty_callable_info();
+  lam_nid = match info.owner_lambda { #some(n) -> n, #none -> -1 };
+  lam_val = if lam_nid < 0 { -1 } else {
+    match zir_node_outputs(s.m, lam_nid) { #some(o) -> get_int(o, 0, -1), #none -> -1 }
+  };
+  fact = if lam_val < 0 { #none } else { zir_edge_fact(s.m, lam_val) };
+  match fact {
+    #some(f) -> match f.ty {
+      #func(ft_params, ft_results) -> {
+        lam_reg = match node_get(s.m, lam_nid) { #some(nd) -> nd.region, #none -> default_node().region };
+        breg = s.m.regions[info.body] else #outOfBounds -> default_region();
+        n_p = min(info.call_param_count, min(breg.params.len, ft_params.len));
+        n_r = min(info.result_count, min(breg.results.len, ft_results.len));
+        // Parameters are checked before results, as in Rust's chained iterator.
+        vals = breg.params.slice(0, n_p).concat(breg.results.slice(0, n_r));
+        tys = ft_params.slice(0, n_p).concat(ft_results.slice(0, n_r));
+        first_err = loop i {
+          initial err: #none | #some(ZirError) = #none;
+          while i < vals.len && match err { #none -> true, _ -> false };
+          v = get_int(vals, i, -1);
+          ty = tys[i] else #outOfBounds -> #unknown;
+          msg = if i < n_p then MSG_BAD_IN else MSG_BAD_OUT;
+          err' = match solver_check_fn_sig_slot(s, lam_reg, lam_nid, v, #some(ty), false, msg) {
+            #err(e) -> #some(e),
+            #ok -> if get_bool(s.state, v, false) && !is_state_value_ty(ty) {
+              #some(port_err(lam_reg, lam_nid, v, msg))
+            } else { #none },
+          };
+          err
+        };
+        match first_err { #some(e) -> #err(e), #none -> #ok }
+      },
+      _ -> #ok,
+    },
+    #none -> #ok,
+  }
+}
+
+/// Checks the state types of every node in region [rid], mirroring
+/// `ParametricSolver::check_region_state_types`.
+///
+/// ## Params
+/// - [s]: Solver after materialization.
+/// - [scc_idx]: SCC being solved.
+/// - [rid]: Region to check.
+///
+/// ## Returns
+/// `#ok` when every node passes.
+///
+/// ## Fails
+/// The first node error.
+local check_region_state_types(s: ParametricSolver, scc_idx: int, rid: RegionId) -> #ok | #err(ZirError) {
+  reg = s.m.regions[rid] else #outOfBounds -> default_region();
+  first_err = loop ni {
+    initial err: #none | #some(ZirError) = #none;
+    while ni < reg.nodes.len && match err { #none -> true, _ -> false };
+    err' = match check_node_state_types(s, scc_idx, rid, reg, get_int(reg.nodes, ni, -1)) {
+      #err(e) -> #some(e),
+      #ok -> #none,
+    };
+    err
+  };
+  match first_err { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Dispatches the state-type check for node [nid] by kind, mirroring
+/// `ParametricSolver::check_node_state_types`.
+///
+/// ## Params
+/// - [s]: Solver after materialization.
+/// - [scc_idx]: SCC being solved.
+/// - [rid]: Owning region handle.
+/// - [reg]: Owning `Region`.
+/// - [nid]: Node handle.
+///
+/// ## Returns
+/// `#ok` when the node passes.
+///
+/// ## Fails
+/// `#portStateViolation` from the kind-specific check.
+local check_node_state_types(
+  s: ParametricSolver,
+  scc_idx: int,
+  rid: RegionId,
+  reg: Region,
+  nid: NodeId,
+) -> #ok | #err(ZirError) {
+  ins: [ValueId] = match zir_node_inputs(s.m, nid) { #some(v) -> v, #none -> [] };
+  outs: [ValueId] = match zir_node_outputs(s.m, nid) { #some(v) -> v, #none -> [] };
+  kind: NodeKind = match node_get(s.m, nid) { #some(nd) -> nd.kind, #none -> #returnNode };
+  match kind {
+    #loadParam(index) -> check_load_param_state(s, rid, nid, reg, index, outs),
+    #gamma(branches) -> check_branch_state_types(s, rid, nid, kind, branches, ins, outs),
+    #parBool(_, _, branches) -> check_branch_state_types(s, rid, nid, kind, branches, ins, outs),
+    #parFork(_, _, _, _) -> solver_check_par_or_dag_state_types(s, rid, nid, kind, ins, outs),
+    #dagSchedule(_, _, _) -> solver_check_par_or_dag_state_types(s, rid, nid, kind, ins, outs),
+    #theta(body) -> {
+      breg = s.m.regions[body] else #outOfBounds -> default_region();
+      cond = get_int(breg.results, 0, -1);
+      // The loop condition is a boolean and can never carry a state token.
+      if cond >= 0 && get_bool(s.state, cond, false) { #err(port_err(rid, nid, cond, MSG_BAD_OUT)) } else {
+        check_child_state_types(s, rid, nid, body, ins, outs, 0, 1, true)
+      }
+    },
+    #elseHandle(body, arm_span, default_arm) -> {
+      arms: [ElseArm] = match zir_else_arms(s.m, arm_span) { #some(a) -> a, #none -> [] };
+      hs = loop ai {
+        initial acc: [RegionId] = [body];
+        while ai < arms.len;
+        acc' = acc.push((arms[ai] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1)).handler);
+        acc
+      };
+      all = match default_arm { #some(d) -> hs.push(d), #none -> hs };
+      loop hi {
+        initial res: #ok | #err(ZirError) = #ok;
+        while hi < all.len && match res { #ok -> true, _ -> false };
+        // The body sees the node inputs at parameter 0; each handler sees them after the failure value.
+        res' = check_child_state_types(
+          s,
+          rid,
+          nid,
+          get_int(all, hi, -1),
+          ins,
+          outs,
+          if hi == 0 then 0 else 1,
+          0,
+          false,
+        );
+        res
+      }
+    },
+    #lambda(body, param_count, _) -> check_lambda_captures(s, rid, nid, body, param_count, ins),
+    #prim(_) -> check_no_fn_state(s, rid, nid, ins.concat(outs)),
+    #portCall(_, _) -> check_no_fn_state(s, rid, nid, ins.concat(outs)),
+    #constVal(_) -> check_no_fn_state(s, rid, nid, ins.concat(outs)),
+    #apply(target) -> solver_check_apply_state_types(s, scc_idx, rid, nid, target, ins, outs),
+    #returnNode -> #ok,
+  }
+}
+
+/// Checks each lambda capture against its body parameter for state-carrying function types. This is the
+/// `Lambda` arm of `check_node_state_types`.
+///
+/// ## Params
+/// - [s]: Solver after materialization.
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [body]: Lambda body region.
+/// - [param_count]: Call parameter count; capture parameters follow.
+/// - [ins]: Captured values.
+///
+/// ## Returns
+/// `#ok` when every capture is compatible.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_ESC_LAM_SIG`.
+local check_lambda_captures(
+  s: ParametricSolver,
+  rid: RegionId,
+  nid: NodeId,
+  body: RegionId,
+  param_count: int,
+  ins: [ValueId],
+) -> #ok | #err(ZirError) {
+  breg = s.m.regions[body] else #outOfBounds -> default_region();
+  n = min(ins.len, max(0, breg.params.len - param_count));
+  loop i {
+    initial res: #ok | #err(ZirError) = #ok;
+    while i < n && match res { #ok -> true, _ -> false };
+    res' = solver_check_fn_state_transfer(
+      s,
+      rid,
+      nid,
+      get_int(ins, i, -1),
+      get_int(breg.params, param_count + i, -1),
+    );
+    res
+  }
+}
+
+/// Rejects any input or output whose type is a state-carrying function. This is the `Prim` / `PortCall` /
+/// `Const` arm of `check_node_state_types`.
+///
+/// ## Params
+/// - [s]: Solver after materialization.
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [vals]: Node inputs followed by outputs.
+///
+/// ## Returns
+/// `#ok` when no value carries a state-bearing function type.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_ESC_LAM_SIG`.
+local check_no_fn_state(s: ParametricSolver, rid: RegionId, nid: NodeId, vals: [ValueId]) -> #ok
+  | #err(ZirError) {
+  bad = loop i {
+    initial hit = -1;
+    while hit < 0 && i < vals.len;
+    v = get_int(vals, i, -1);
+    hit' = match zir_edge_fact(s.m, v) { #some(f) -> if fn_type_has_state(f.ty) then v else -1, #none -> -1 };
+    hit
+  };
+  if bad >= 0 { #err(port_err(rid, nid, bad, MSG_ESC_LAM_SIG)) } else { #ok }
+}

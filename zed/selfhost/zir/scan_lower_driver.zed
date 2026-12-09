@@ -1,0 +1,194 @@
+//! Exported `Theta`-loop driver of a lowered scan: `xs -> seed -> [state]`, folding lifted elements left to
+//! right and pushing one projected state per element.
+//!
+//! Mirrors: crates/zed-zir/src/scan_lower_driver.rs (`build_driver_fn`, `build_driver_theta_body`,
+//! `emit_theta_step_dir`)
+//!
+//! `ScanEmitter` and `pure_fact` from the same Rust file are in [scan_lower_emitter](scan_lower_emitter.zed).
+//! Where Rust indexes an output list directly (`pvals[0]`, `loop_out[2]`), this port reads with a `0`
+//! fallback, so a builder error is reported by `scan_emitter_finish` instead of panicking first.
+
+import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.scan_types.{ScanDirection};
+
+import zir.scan_plan.{ScanPlan};
+
+import zir.scan_lower_emitter.{
+  ScanEmitter,
+  pure_fact,
+  scan_emitter_begin_function,
+  scan_emitter_create_region,
+  scan_emitter_emit_apply,
+  scan_emitter_emit_const,
+  scan_emitter_emit_gamma,
+  scan_emitter_emit_prim,
+  scan_emitter_emit_theta,
+  scan_emitter_set_region_results,
+};
+
+import zir.scan_lower_ext_identity.{emit_lifted_identity};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Emits `__zed_scan_driver(xs, seed)`: an empty input returns `[]`; otherwise a `Theta` loop starting from
+/// the lifted identity combines each lifted element and pushes its projection.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [plan]: Scan plan.
+/// - [state_ty]: User state type.
+/// - [lifted_ty]: Lifted type.
+/// - [kernels]: `(lift_fn, combine_fn, project_fn)`.
+/// - [it]: StringInterner.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, interner, driver_fn)`.
+build_driver_fn(
+  e: ScanEmitter,
+  plan: ScanPlan,
+  state_ty: ZirType,
+  lifted_ty: ZirType,
+  kernels: (FuncId, FuncId, FuncId),
+  it: StringInterner,
+  span: Span,
+) -> (ScanEmitter, StringInterner, FuncId) {
+  (it1, name) = interner_intern(it, "__zed_scan_driver");
+  (it2, xs_name) = interner_intern(it1, "xs");
+  (it3, seed_name) = interner_intern(it2, "seed");
+  arr_f = pure_fact(#array(state_ty), #linear);
+  state_f = pure_fact(state_ty, #constant(1));
+  lifted_f = pure_fact(lifted_ty, #constant(1));
+  int_f = pure_fact(#int, #constant(1));
+  params = [param_spec_named(xs_name, arr_f), param_spec_named(seed_name, state_f)];
+  (e1, fid, body, pvals) = scan_emitter_begin_function(e, name, params, true, span);
+  xs = get_int(pvals, 0, 0);
+  seed = get_int(pvals, 1, 0);
+  (e2, len) = scan_emitter_emit_prim(e1, body, #arrayLen, [xs], int_f, span);
+  (e3, zero) = scan_emitter_emit_const(e2, body, #int(0), int_f, span);
+  (e4, empty_out) = scan_emitter_emit_prim(e3, body, #arrayMake, [], arr_f, span);
+  (e5, non_empty) = scan_emitter_emit_prim(e4, body, #gt, [len, zero], pure_fact(#bool, #constant(1)), span);
+  br_specs: [ParamSpec] = [
+    param_spec_new(arr_f),
+    param_spec_new(state_f),
+    param_spec_new(int_f),
+    param_spec_new(arr_f),
+  ];
+  (e6, br_empty, pe) = scan_emitter_create_region(e5, #gammaBranch, br_specs);
+  e7 = scan_emitter_set_region_results(e6, br_empty, [get_int(pe, 3, 0)]);
+  (e8, br_run, pr) = scan_emitter_create_region(e7, #gammaBranch, br_specs);
+  (e9, init_lifted) = emit_lifted_identity(e8, br_run, plan, get_int(pr, 1, 0), span);
+  (e10, idx0) = scan_emitter_emit_const(e9, br_run, #int(0), int_f, span);
+  facts6 = (int_f, lifted_f, arr_f, arr_f, pure_fact(#int, #constant(1)), state_f);
+  (f0, f1, f2, f3, f4, f5) = facts6;
+  loop_facts = [f0, f1, f2, f3, f4, f5];
+  (e11, loop_body) = build_driver_theta_body(e10, plan.direction, facts6, kernels, span);
+  loop_init = [idx0, init_lifted, get_int(pr, 3, 0), get_int(pr, 0, 0), get_int(pr, 2, 0), get_int(pr, 1, 0)];
+  (e12, loop_out) = scan_emitter_emit_theta(e11, br_run, loop_body, loop_init, loop_facts, span);
+  e13 = scan_emitter_set_region_results(e12, br_run, [get_int(loop_out, 2, 0)]);
+  (e14, res) = scan_emitter_emit_gamma(
+    e13,
+    body,
+    non_empty,
+    [xs, seed, len, empty_out],
+    [br_empty, br_run],
+    [arr_f],
+    span,
+  );
+  (scan_emitter_set_region_results(e14, body, [get_int(res, 0, 0)]), it3, fid)
+}
+
+/// Emits the driver's `Theta` body over `(idx, acc, out, xs, len, seed)`: lift `xs[idx]`, step the
+/// accumulator, push the projected state, and continue while `idx + 1 < len`.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [direction]: Inclusive or exclusive scan.
+/// - [loop_facts]: The six loop-carried facts `(idx, acc, out, xs, len, seed)`.
+/// - [kernels]: `(lift_fn, combine_fn, project_fn)`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, body_region)`.
+local build_driver_theta_body(
+  e: ScanEmitter,
+  direction: ScanDirection,
+  loop_facts: (EdgeFact, EdgeFact, EdgeFact, EdgeFact, EdgeFact, EdgeFact),
+  kernels: (FuncId, FuncId, FuncId),
+  span: Span,
+) -> (ScanEmitter, RegionId) {
+  (lift_fn, combine_fn, project_fn) = kernels;
+  (idx_f, lifted_f, out_f, xs_f, len_f, state_f) = loop_facts;
+  specs = [
+    param_spec_new(idx_f),
+    param_spec_new(lifted_f),
+    param_spec_new(out_f),
+    param_spec_new(xs_f),
+    param_spec_new(len_f),
+    param_spec_new(state_f),
+  ];
+  (e1, body, p) = scan_emitter_create_region(e, #thetaBody, specs);
+  idx = get_int(p, 0, 0);
+  xs = get_int(p, 3, 0);
+  len = get_int(p, 4, 0);
+  seed = get_int(p, 5, 0);
+  (e2, elem) = scan_emitter_emit_prim(e1, body, #arrayGet, [xs, idx], state_f, span);
+  (e3, lifted_elem) = scan_emitter_emit_apply(e2, body, #direct(lift_fn), [elem], [lifted_f], span);
+  vals = (get_int(p, 1, 0), get_int(lifted_elem, 0, 0), seed);
+  (e4, next_acc, pushed_val) = emit_theta_step_dir(
+    e3,
+    body,
+    direction,
+    vals,
+    (combine_fn, project_fn),
+    (lifted_f, state_f),
+    span,
+  );
+  (e5, next_out) = scan_emitter_emit_prim(e4, body, #arrayPush, [get_int(p, 2, 0), pushed_val], out_f, span);
+  (e6, one) = scan_emitter_emit_const(e5, body, #int(1), idx_f, span);
+  (e7, next_idx) = scan_emitter_emit_prim(e6, body, #add, [idx, one], idx_f, span);
+  (e8, cont) = scan_emitter_emit_prim(e7, body, #lt, [next_idx, len], pure_fact(#bool, #constant(1)), span);
+  (scan_emitter_set_region_results(e8, body, [cont, next_idx, next_acc, next_out, xs, len, seed]), body)
+}
+
+/// Emits one accumulator step: `combined = combine(acc, lifted)`, projecting `combined` (inclusive) or the
+/// old `acc` (exclusive) against the seed.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [body]: Loop body region.
+/// - [direction]: Inclusive or exclusive scan.
+/// - [vals]: `(acc, lifted, seed)`.
+/// - [fns]: `(combine_fn, project_fn)`.
+/// - [facts]: `(lifted_fact, state_fact)`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, next_acc, pushed_state)`.
+local emit_theta_step_dir(
+  e: ScanEmitter,
+  body: RegionId,
+  direction: ScanDirection,
+  vals: (ValueId, ValueId, ValueId),
+  fns: (FuncId, FuncId),
+  facts: (EdgeFact, EdgeFact),
+  span: Span,
+) -> (ScanEmitter, ValueId, ValueId) {
+  (acc, lifted, seed) = vals;
+  (combine_fn, project_fn) = fns;
+  (lifted_f, state_f) = facts;
+  (e1, combined) = scan_emitter_emit_apply(e, body, #direct(combine_fn), [acc, lifted], [lifted_f], span);
+  combined0 = get_int(combined, 0, 0);
+  proj_in = match direction { #inclusive -> combined0, #exclusive -> acc };
+  (e2, proj) = scan_emitter_emit_apply(e1, body, #direct(project_fn), [seed, proj_in], [state_f], span);
+  (e2, combined0, get_int(proj, 0, 0))
+}

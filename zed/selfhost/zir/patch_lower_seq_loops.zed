@@ -1,0 +1,295 @@
+//! Constant-size `Theta` loop helpers for origin-keyed `Seq` `patch` and `splice` lowering
+//! (`zed/selfhost/zir/patch_lower_seq_loops.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_lower_seq_loops.rs` 1-to-1: implements [build_origin_index_theta] and
+//! [compact_deleted_seq_theta], and exposes [assemble_seq_splice_theta] and [emit_seq_tail_inserts] delegated
+//! to [zir.patch_lower.seq_splice_loop] so every file stays strictly under 500 LOC.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower_seq_loops.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.patch.{PatchEditSpec};
+
+import zir.theta_lower.{
+  ZirAppender,
+  pure_bool_fact,
+  pure_int_fact,
+  appender_create_region,
+  appender_emit_gamma_one,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_emit_theta,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.seq_splice_loop.{
+  assemble_seq_splice_theta_impl,
+  emit_keep_unless_deleted,
+  emit_seq_tail_inserts_impl,
+};
+
+import span.types.{Span};
+
+/// Emits a `Gamma`-guarded `Theta` loop indexing `(origin_key, val)` pairs into `Map(K, Int)` mapping each
+/// existing `origin_key` to its 0-based rank.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [entries]: source `(origin_key, val)` array `ValueId`.
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [idx_fact]: origin-to-rank index map [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, origin_index_map_val)`.
+build_origin_index_theta(
+  a: ZirAppender,
+  reg: int,
+  entries: int,
+  coll_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  idx_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, int) {
+  int_f = pure_int_fact();
+  a1, len_v = appender_emit_prim(a, reg, #arrayLen, [entries], int_f, span);
+  a2, zero = appender_emit_int(a1, reg, 0, span);
+  a3, empty_map = appender_emit_prim(a2, reg, #mapMake, [], idx_fact, span);
+  a4, non_empty = appender_emit_prim(a3, reg, #lt, [zero, len_v], pure_bool_fact(), span);
+  g_specs: [ParamSpec] = [param_spec_new(coll_fact), param_spec_new(int_f), param_spec_new(idx_fact)];
+  // Empty-sequence branch (`false`): bypass `Theta` and return `empty_map`.
+  a5, br_empty, pe = appender_create_region(a4, #gammaBranch, g_specs);
+  a6 = appender_set_region_results(a5, br_empty, [pe[2] else #outOfBounds -> 0]);
+  // Non-empty branch (`true`): build `origin_key -> rank` map via `Theta`.
+  a7, br_loop, pl = appender_create_region(a6, #gammaBranch, g_specs);
+  a8, th_body = emit_origin_index_theta_body(a7, coll_fact, pair_fact, idx_fact, span);
+  a9, z2 = appender_emit_int(a8, br_loop, 0, span);
+  out_facts: [EdgeFact] = [int_f, idx_fact, coll_fact, int_f];
+  pl0 = pl[0] else #outOfBounds -> 0;
+  pl1 = pl[1] else #outOfBounds -> 0;
+  pl2 = pl[2] else #outOfBounds -> 0;
+  a10, _, th_outs = appender_emit_theta(a9, br_loop, th_body, [z2, pl2, pl0, pl1], out_facts, span);
+  a11 = appender_set_region_results(a10, br_loop, [th_outs[1] else #outOfBounds -> 0]);
+  appender_emit_gamma_one(
+    a11,
+    reg,
+    non_empty,
+    [entries, len_v, empty_map],
+    [br_empty, br_loop],
+    idx_fact,
+    empty_map,
+    span,
+  )
+}
+
+/// Builds the `RegionKind::#thetaBody` region populating `origin_key -> rank`.
+///
+/// Loop-carried slots are `(idx, idx_map, entries, len)`: each iteration reads `entries[idx].0`, records
+/// `idx_map[orig_k] = idx`, increments `idx`, and continues while `next_i < len`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [idx_fact]: origin-to-rank index map [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, theta_body_region_id)`.
+local emit_origin_index_theta_body(
+  a: ZirAppender,
+  coll_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  idx_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, int) {
+  int_f = pure_int_fact();
+  t_specs: [ParamSpec] = [
+    param_spec_new(int_f),
+    param_spec_new(idx_fact),
+    param_spec_new(coll_fact),
+    param_spec_new(int_f),
+  ];
+  a1, th_body, tp = appender_create_region(a, #thetaBody, t_specs);
+  tp0 = tp[0] else #outOfBounds -> 0;
+  tp1 = tp[1] else #outOfBounds -> 0;
+  tp2 = tp[2] else #outOfBounds -> 0;
+  tp3 = tp[3] else #outOfBounds -> 0;
+  // Extract `origin_key` from `entries[idx]` and bind it to rank `idx`.
+  a2, pair = appender_emit_prim(a1, th_body, #arrayGet, [tp2, tp0], pair_fact, span);
+  a3, orig_k = appender_emit_prim(a2, th_body, #tupleGet(0), [pair], int_f, span);
+  a4, next_map = appender_emit_prim(a3, th_body, #mapSet, [tp1, orig_k, tp0], idx_fact, span);
+  a5, one = appender_emit_int(a4, th_body, 1, span);
+  a6, next_i = appender_emit_prim(a5, th_body, #add, [tp0, one], int_f, span);
+  a7, cont = appender_emit_prim(a6, th_body, #lt, [next_i, tp3], pure_bool_fact(), span);
+  a8 = appender_set_region_results(a7, th_body, [cont, next_i, next_map, tp2, tp3]);
+  (a8, th_body)
+}
+
+/// Emits a `Gamma`-guarded `Theta` compaction loop omitting ranks recorded in [deleted_ranks] while
+/// preserving exact relative order and arbitrary user atoms.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [entries]: updated `(origin_key, val)` array `ValueId`.
+/// - [deleted_ranks]: out-of-band `Map(Int, Bool)` deleted-ranks `ValueId`.
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [del_fact]: deleted-ranks map [EdgeFact].
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, compacted_entries_val)`.
+compact_deleted_seq_theta(
+  a: ZirAppender,
+  reg: int,
+  entries: int,
+  deleted_ranks: int,
+  coll_fact: EdgeFact,
+  del_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, int) {
+  int_f = pure_int_fact();
+  a1, len_v = appender_emit_prim(a, reg, #arrayLen, [entries], int_f, span);
+  a2, zero = appender_emit_int(a1, reg, 0, span);
+  a3, empty_out = appender_emit_prim(a2, reg, #arrayMake, [], coll_fact, span);
+  a4, non_empty = appender_emit_prim(a3, reg, #lt, [zero, len_v], pure_bool_fact(), span);
+  g_specs: [ParamSpec] = [
+    param_spec_new(coll_fact),
+    param_spec_new(del_fact),
+    param_spec_new(int_f),
+    param_spec_new(coll_fact),
+  ];
+  // Empty-sequence branch (`false`): return `empty_out` without entering `Theta`.
+  a5, br_empty, pe = appender_create_region(a4, #gammaBranch, g_specs);
+  a6 = appender_set_region_results(a5, br_empty, [pe[3] else #outOfBounds -> 0]);
+  // Non-empty branch (`true`): sweep ranks `0..len_v`, keeping non-deleted entries.
+  a7, br_loop, pl = appender_create_region(a6, #gammaBranch, g_specs);
+  t_specs: [ParamSpec] = [
+    param_spec_new(int_f),
+    param_spec_new(coll_fact),
+    param_spec_new(coll_fact),
+    param_spec_new(del_fact),
+    param_spec_new(int_f),
+  ];
+  a8, th_body, tp = appender_create_region(a7, #thetaBody, t_specs);
+  tp0 = tp[0] else #outOfBounds -> 0;
+  tp1 = tp[1] else #outOfBounds -> 0;
+  tp2 = tp[2] else #outOfBounds -> 0;
+  tp3 = tp[3] else #outOfBounds -> 0;
+  tp4 = tp[4] else #outOfBounds -> 0;
+  a9, next_out = emit_keep_unless_deleted(a8, th_body, tp1, tp2, tp3, tp0, coll_fact, pair_fact, span);
+  a10, one = appender_emit_int(a9, th_body, 1, span);
+  a11, next_i = appender_emit_prim(a10, th_body, #add, [tp0, one], int_f, span);
+  a12, cont = appender_emit_prim(a11, th_body, #lt, [next_i, tp4], pure_bool_fact(), span);
+  a13 = appender_set_region_results(a12, th_body, [cont, next_i, next_out, tp2, tp3, tp4]);
+  a14, z2 = appender_emit_int(a13, br_loop, 0, span);
+  out_facts: [EdgeFact] = [int_f, coll_fact, coll_fact, del_fact, int_f];
+  pl0 = pl[0] else #outOfBounds -> 0;
+  pl1 = pl[1] else #outOfBounds -> 0;
+  pl2 = pl[2] else #outOfBounds -> 0;
+  pl3 = pl[3] else #outOfBounds -> 0;
+  a15, _, th_outs = appender_emit_theta(a14, br_loop, th_body, [z2, pl3, pl0, pl1, pl2], out_facts, span);
+  a16 = appender_set_region_results(a15, br_loop, [th_outs[1] else #outOfBounds -> 0]);
+  appender_emit_gamma_one(
+    a16,
+    reg,
+    non_empty,
+    [entries, deleted_ranks, len_v, empty_out],
+    [br_empty, br_loop],
+    coll_fact,
+    empty_out,
+    span,
+  )
+}
+
+/// Emits a `Gamma`-guarded `Theta` assembly loop splicing `gap_inserts[i]` before each non-deleted entry
+/// `entries[i]` in exact atomic-wave order.
+///
+/// Delegates to [zir.patch_lower.seq_splice_loop] so callers importing from `patch_lower_seq_loops` see the
+/// complete Rust module surface.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [entries]: updated entry array `ValueId`.
+/// - [deleted_ranks]: out-of-band `Map(Int, Bool)` `ValueId`.
+/// - [gap_inserts]: pre-entry gap insert chunks map `ValueId`.
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [del_fact]: deleted-ranks map [EdgeFact].
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [gap_map_fact]: gap-inserts map [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, assembled_seq_val)`.
+assemble_seq_splice_theta(
+  a: ZirAppender,
+  reg: int,
+  entries: int,
+  deleted_ranks: int,
+  gap_inserts: int,
+  coll_fact: EdgeFact,
+  del_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  gap_map_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, int) = assemble_seq_splice_theta_impl(
+  a,
+  reg,
+  entries,
+  deleted_ranks,
+  gap_inserts,
+  coll_fact,
+  del_fact,
+  pair_fact,
+  gap_map_fact,
+  span,
+);
+
+/// Appends `#end` tail-gap `(insert_origin_key, value)` pairs for `edits[start..end]`.
+///
+/// Delegates to [zir.patch_lower.seq_splice_loop] so callers importing from `patch_lower_seq_loops` see the
+/// complete Rust module surface.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [tail_inserts]: current tail array `ValueId`.
+/// - [edits]: plan edit array.
+/// - [start]: inclusive `#end` group start index.
+/// - [end]: exclusive `#end` group end index.
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(next_appender, updated_tail_inserts)`.
+emit_seq_tail_inserts(
+  a: ZirAppender,
+  reg: int,
+  tail_inserts: int,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  coll_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, int) = emit_seq_tail_inserts_impl(
+  a,
+  reg,
+  tail_inserts,
+  edits,
+  start,
+  end,
+  coll_fact,
+  pair_fact,
+  span,
+);

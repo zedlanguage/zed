@@ -1,0 +1,179 @@
+//! Local last-use queries for outer values inside one region, mirroring `compute_local_outer_last_use` and
+//! `is_live_after_in` in `crates/zed-zir/src/rc_restitute_plan.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_restitute_plan.rs
+//!
+//! Module liveness only knows the last use of a value in its defining region. When an outer value enters a
+//! branch or handler owned, the planners need its last use inside that inner region; these helpers compute it
+//! from the region schedule and the per-child use lists.
+
+import zir.ir.{ZirModule, zir_node_inputs};
+
+import zir.rc_liveness.{LastUseSite, ModuleLiveness, liveness_last_use, liveness_region};
+
+import zir.rc_restitute_plan.core.{node_child_regions};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Computes the last use inside [rid] of outer values that entered [rid] owned or restituted (Rust
+/// `compute_local_outer_last_use`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [rid]: Region handle.
+/// - [liveness]: Module liveness.
+/// - [tracked]: Outer values to locate.
+/// - [moved_child_uses]: `RegionId -> [ValueId]` tracked values used in each child region.
+///
+/// ## Returns
+/// `ValueId -> LastUseSite` for every tracked value (`#unused` when never used).
+compute_local_outer_last_use(
+  m: ZirModule,
+  rid: RegionId,
+  liveness: ModuleLiveness,
+  tracked: [ValueId],
+  moved_child_uses: Map(int, [ValueId]),
+) -> Map(int, LastUseSite) {
+  init = loop i {
+    initial out: Map(int, LastUseSite) = Map();
+    while i < tracked.len;
+    out' = out.set(get_int(tracked, i, -1), #unused);
+    out
+  };
+  match m.regions[rid] {
+    #outOfBounds -> init,
+    reg -> match liveness_region(liveness, rid) {
+      #none -> init,
+      #some(rl) -> {
+        // Results are the latest possible use.
+        at_exit = loop i {
+          initial out = init;
+          while i < reg.results.len;
+          res = get_int(reg.results, i, -1);
+          // Rust overwrites any tracked result with `RegionExit`, whatever its current site.
+          if out_has(out, res) {
+            out' = out.set(res, #regionExit);
+          };
+          out
+        };
+        scan_last_uses(m, rl.node_order, moved_child_uses, at_exit)
+      },
+    },
+  }
+}
+
+/// Tests whether [v] is tracked in [out].
+///
+/// ## Params
+/// - [out]: Last-use table.
+/// - [v]: Value handle.
+///
+/// ## Returns
+/// `true` iff [v] has an entry.
+local out_has(out: Map(int, LastUseSite), v: ValueId) -> bool = match out.get(v) {
+  #notFound -> false,
+  _ -> true,
+};
+
+/// Tests whether [v] is tracked and still `#unused` in [out].
+///
+/// ## Params
+/// - [out]: Last-use table.
+/// - [v]: Value handle.
+///
+/// ## Returns
+/// `true` iff the entry is `#unused`.
+local is_unset(out: Map(int, LastUseSite), v: ValueId) -> bool = match out.get(v) {
+  #notFound -> false,
+  #unused -> true,
+  #node(_, _) -> false,
+  #regionExit -> false,
+};
+
+/// Walks [order] backward, recording the first (latest) node that uses each still-unused tracked value
+/// directly or through a child region (the node loop of `compute_local_outer_last_use`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [order]: Region node schedule.
+/// - [moved_child_uses]: Tracked values used in each child region.
+/// - [start]: Table after the region-exit pass.
+///
+/// ## Returns
+/// The completed last-use table.
+local scan_last_uses(
+  m: ZirModule,
+  order: [NodeId],
+  moved_child_uses: Map(int, [ValueId]),
+  start: Map(int, LastUseSite),
+) -> Map(int, LastUseSite) {
+  empty_v: [ValueId] = [];
+  loop k {
+    initial out = start;
+    while k < order.len;
+    pos = order.len - 1 - k;
+    nid = get_int(order, pos, -1);
+    site: LastUseSite = #node(nid, pos);
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    o1 = mark_unset(out, ins, site);
+    kids = node_child_regions(m, nid);
+    out' = loop c {
+      initial o = o1;
+      while c < kids.len;
+      ovs = moved_child_uses.get(get_int(kids, c, -1)) else #notFound -> empty_v;
+      o' = mark_unset(o, ovs, site);
+      o
+    };
+    out
+  }
+}
+
+/// Sets every still-`#unused` value of [vals] to [site].
+///
+/// ## Params
+/// - [out]: Last-use table.
+/// - [vals]: Candidate values.
+/// - [site]: Use site to record.
+///
+/// ## Returns
+/// The updated table.
+local mark_unset(out: Map(int, LastUseSite), vals: [ValueId], site: LastUseSite) -> Map(
+  int,
+  LastUseSite,
+) = loop i {
+  initial o = out;
+  while i < vals.len;
+  v = get_int(vals, i, -1);
+  if is_unset(o, v) {
+    o' = o.set(v, site);
+  };
+  o
+};
+
+/// Tests whether [vid] is live strictly after position [pos] of [rid] (Rust `is_live_after_in`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [rid]: Region handle.
+/// - [liveness]: Module liveness (used for values defined in [rid]).
+/// - [outer_last]: Local last uses of outer values (used for values defined elsewhere).
+/// - [vid]: Value handle.
+/// - [pos]: Node position.
+///
+/// ## Returns
+/// `true` iff the last use of [vid] lies after [pos] or at region exit.
+is_live_after_in(
+  m: ZirModule,
+  rid: RegionId,
+  liveness: ModuleLiveness,
+  outer_last: Map(int, LastUseSite),
+  vid: ValueId,
+  pos: int,
+) -> bool {
+  local_def = match m.values[vid] { #outOfBounds -> false, d -> d.region == rid };
+  site: LastUseSite = if local_def then liveness_last_use(liveness, vid) else outer_last.get(vid)
+    else #notFound -> #unused;
+  match site { #unused -> false, #node(_, last) -> last > pos, #regionExit -> true }
+}

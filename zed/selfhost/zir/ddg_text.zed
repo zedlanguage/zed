@@ -1,0 +1,333 @@
+//! Deterministic lossless S-expression text serializer and streaming parser for `ZirModule.ddg_ranks` and
+//! attached specialized ZIR plans (`F-13`).
+//!
+//! 1-to-1 port of `crates/zed-zir/src/ddg_text.rs`. Attached plans are written as `(kind #x<hex>)` entries
+//! holding each plan's canonical binary encoding.
+//!
+//! Mirrors: crates/zed-zir/src/ddg_text.rs
+
+import zir.codec_text_lex.{
+  TextLexer,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_prefixed_id,
+  text_lexer_parse_u32,
+  text_lexer_parse_u64,
+  text_lexer_peek_rparen,
+  parse_uint_bounded,
+};
+
+import zir.ddg_rank.{DdgEdgeRank, OptValueId, ValueDdgRank, version_rank_new};
+
+import zir.error.{CodecError};
+
+import zir.ir.{ZirModule};
+
+import num.error.{int_dec_str};
+
+import span.types.{u32_max};
+
+/// Renders the optional `(ddg-ranks ...)` S-expression section of [m].
+///
+/// ## Params
+/// - [m]: Module whose `ddg_ranks` table is rendered.
+///
+/// ## Returns
+/// The section text with trailing newline, or `""` when the table is empty.
+write_ddg_ranks_section(m: ZirModule) -> Utf8String {
+  if m.ddg_ranks.len == 0 { "" } else {
+    body = loop i {
+      initial .out = "  (ddg-ranks";
+      while i < m.ddg_ranks.len;
+      out' = match m.ddg_ranks[i] {
+        #outOfBounds -> out,
+        entry -> {
+          // `(source vN)` or `(source none)`, then the edge rank and version pair.
+          src = match entry.source {
+            #some(s) -> "(source v" ++ int_dec_str(s) ++ ") ",
+            #none -> "(source none) ",
+          };
+          ver = " (ver "
+            ++ int_dec_str(entry.version_rank.epoch)
+            ++ " "
+            ++ int_dec_str(entry.version_rank.step)
+            ++ "))";
+          out
+            ++ "\n    (rank v"
+            ++ int_dec_str(entry.value)
+            ++ " "
+            ++ src
+            ++ write_edge_rank_text(entry.edge_rank)
+            ++ ver
+        },
+      };
+    }.out;
+    body ++ ")\n"
+  }
+}
+
+/// Renders one [DdgEdgeRank] as a parenthesized keyword form.
+///
+/// ## Params
+/// - [rank]: Edge rank witness.
+///
+/// ## Returns
+/// For example `(tier1-static)` or `(tier3-gen-lag 1 4)`.
+local write_edge_rank_text(rank: DdgEdgeRank) -> Utf8String {
+  match rank {
+    #tier1Static -> "(tier1-static)",
+    #tier2BranchInduced -> "(tier2-branch)",
+    #tier2VersionedRead(ver_epoch) -> "(tier2-versioned-read " ++ int_dec_str(ver_epoch) ++ ")",
+    #tier2DisjointWrite(witness_id) -> "(tier2-disjoint-write " ++ int_dec_str(witness_id) ++ ")",
+    #tier3GenLag(min_lag, max_window) -> "(tier3-gen-lag "
+      ++ int_dec_str(min_lag)
+      ++ " "
+      ++ int_dec_str(max_window)
+      ++ ")",
+    #tier3Hyperplane(schedule_id) -> "(tier3-hyperplane " ++ int_dec_str(schedule_id) ++ ")",
+    #tier3RecCall(scc_id) -> "(tier3-rec-call " ++ int_dec_str(scc_id) ++ ")",
+    #tier3WaveDelay(delta_scope, min_delay) -> "(tier3-wave-delay "
+      ++ int_dec_str(delta_scope)
+      ++ " "
+      ++ int_dec_str(min_delay)
+      ++ ")",
+  }
+}
+
+/// Parses the `(source vN|none)` clause of one rank entry.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the clause's `(`.
+///
+/// ## Returns
+/// `(lexer, source)`.
+///
+/// ## Fails
+/// `#text` error for a malformed clause or a source token that is neither `none` nor `v<u32>`.
+local parse_rank_source(lex: TextLexer) -> (TextLexer, OptValueId) | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_expect_kw(l1, "source") {
+      #err(e) -> #err(e),
+      l2 -> match text_lexer_next_atom(l2) {
+        #err(e) -> #err(e),
+        (l3, src_tok) -> {
+          // Mirrors `strip_prefix('v').and_then(|s| s.parse::<u32>().ok())`.
+          has_v = (src_tok.byte_at(0) else #outOfBounds -> 0) == 118;
+          parsed: #none | #some(int) | #invalid = if src_tok == "none" { #none } else if has_v {
+            match parse_uint_bounded(src_tok.slice(1, src_tok.len), u32_max()) {
+              #invalid -> #invalid,
+              v -> #some(v),
+            }
+          } else { #invalid };
+          match parsed {
+            #invalid -> #err(text_lexer_err(l3, "invalid ddg rank source `" ++ src_tok ++ "`")),
+            #none -> match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, #none) },
+            #some(raw) -> match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, #some(raw)) },
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Parses the `(ver epoch step)` clause and the closing `)` of one rank entry.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the clause's `(`.
+///
+/// ## Returns
+/// `(lexer, epoch, step)`.
+///
+/// ## Fails
+/// `#text` error for a malformed clause.
+local parse_rank_ver(lex: TextLexer) -> (TextLexer, int, int) | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_expect_kw(l1, "ver") {
+      #err(e) -> #err(e),
+      l2 -> match text_lexer_parse_u64(l2) {
+        #err(e) -> #err(e),
+        (l3, epoch) -> match text_lexer_parse_u64(l3) {
+          #err(e) -> #err(e),
+          (l4, step) -> match text_lexer_expect_rparen(l4) {
+            #err(e) -> #err(e),
+            // Close both the `(ver ...)` clause and the enclosing `(rank ...)` entry.
+            l5 -> match text_lexer_expect_rparen(l5) { #err(e) -> #err(e), l6 -> (l6, epoch, step) },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses one `(rank vN (source ...) (tier...) (ver e s))` entry.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the entry's `(`.
+///
+/// ## Returns
+/// `(lexer, rank_entry)`.
+///
+/// ## Fails
+/// `#text` error for any malformed component.
+local parse_rank_entry(lex: TextLexer) -> (TextLexer, ValueDdgRank) | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_expect_kw(l1, "rank") {
+      #err(e) -> #err(e),
+      l2 -> match text_lexer_parse_prefixed_id(l2, "v") {
+        #err(e) -> #err(e),
+        (l3, value) -> match parse_rank_source(l3) {
+          #err(e) -> #err(e),
+          (l4, source) -> match parse_edge_rank_text(l4) {
+            #err(e) -> #err(e),
+            (l5, edge_rank) -> match parse_rank_ver(l5) {
+              #err(e) -> #err(e),
+              (l6, epoch, step) -> (
+                l6,
+                ValueDdgRank(value:, source:, edge_rank:, version_rank: version_rank_new(epoch, step)),
+              ),
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses the body of a `(ddg-ranks ...)` section (after `(ddg-ranks` has been consumed).
+///
+/// ## Params
+/// - [lex]: Lexer positioned after the section keyword.
+/// - [m]: Module receiving the parsed entries in order.
+///
+/// ## Returns
+/// `(lexer, module)` with the closing `)` consumed.
+///
+/// ## Fails
+/// The first entry parse error, or a missing closing `)`.
+parse_ddg_ranks_body(lex: TextLexer, m: ZirModule) -> (TextLexer, ZirModule) | #err(CodecError) {
+  res = loop {
+    initial .lx = lex;
+    initial .ranks = m.ddg_ranks;
+    initial .ok = true;
+    initial .done = false;
+    initial .err_v: CodecError = #invalidMagic;
+    while ok && !done;
+    (l1, at_end) = text_lexer_peek_rparen(lx);
+    if at_end {
+      lx' = l1;
+      done' = true;
+    } else {
+      match parse_rank_entry(l1) {
+        #err(e) -> {
+          ok' = false;
+          err_v' = e;
+        },
+        (l2, entry) -> {
+          lx' = l2;
+          ranks' = ranks.push(entry);
+        },
+      };
+    };
+  };
+  if !res.ok { #err(res.err_v) } else {
+    match text_lexer_expect_rparen(res.lx) {
+      #err(e) -> #err(e),
+      l3 -> (l3, m with { ddg_ranks = res.ranks }),
+    }
+  }
+}
+
+/// Parses the `tier3-wave-delay` payload, checking `delta_scope` fits in `u16`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after the keyword.
+///
+/// ## Returns
+/// `(lexer, #tier3WaveDelay(delta_scope, min_delay))`.
+///
+/// ## Fails
+/// `#text` error for a bad integer or `delta_scope > 65535`.
+local parse_wave_delay(lex: TextLexer) -> (TextLexer, DdgEdgeRank) | #err(CodecError) {
+  match text_lexer_parse_u32(lex) {
+    #err(e) -> #err(e),
+    (l1, scope_u32) -> if scope_u32 > 65535 {
+      #err(text_lexer_err(l1, "wave delta_scope `" ++ int_dec_str(scope_u32) ++ "` exceeds u16"))
+    } else {
+      match text_lexer_parse_u32(l1) {
+        #err(e) -> #err(e),
+        (l2, min_delay) -> (l2, #tier3WaveDelay(scope_u32, min_delay)),
+      }
+    },
+  }
+}
+
+/// Parses the keyword and integer fields of a [DdgEdgeRank] (after its `(`).
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the rank keyword.
+///
+/// ## Returns
+/// `(lexer, rank)`.
+///
+/// ## Fails
+/// `#text` error for an unknown keyword or bad integer field.
+local parse_edge_rank_kw(lex: TextLexer) -> (TextLexer, DdgEdgeRank) | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, kw) -> match kw {
+      "tier1-static" -> (l1, #tier1Static),
+      "tier2-branch" -> (l1, #tier2BranchInduced),
+      "tier2-versioned-read" -> match text_lexer_parse_u64(l1) {
+        #err(e) -> #err(e),
+        (l2, v) -> (l2, #tier2VersionedRead(v)),
+      },
+      "tier2-disjoint-write" -> match text_lexer_parse_u32(l1) {
+        #err(e) -> #err(e),
+        (l2, v) -> (l2, #tier2DisjointWrite(v)),
+      },
+      "tier3-gen-lag" -> match text_lexer_parse_u32(l1) {
+        #err(e) -> #err(e),
+        (l2, lag) -> match text_lexer_parse_u32(l2) {
+          #err(e) -> #err(e),
+          (l3, win) -> (l3, #tier3GenLag(lag, win)),
+        },
+      },
+      "tier3-hyperplane" -> match text_lexer_parse_u32(l1) {
+        #err(e) -> #err(e),
+        (l2, v) -> (l2, #tier3Hyperplane(v)),
+      },
+      "tier3-rec-call" -> match text_lexer_parse_u32(l1) {
+        #err(e) -> #err(e),
+        (l2, v) -> (l2, #tier3RecCall(v)),
+      },
+      "tier3-wave-delay" -> parse_wave_delay(l1),
+      other -> #err(text_lexer_err(l1, "unknown ddg edge rank `" ++ other ++ "`")),
+    },
+  }
+}
+
+/// Parses a parenthesized [DdgEdgeRank] form.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the form's `(`.
+///
+/// ## Returns
+/// `(lexer, rank)` with the closing `)` consumed.
+///
+/// ## Fails
+/// `#text` error for malformed input.
+local parse_edge_rank_text(lex: TextLexer) -> (TextLexer, DdgEdgeRank) | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match parse_edge_rank_kw(l1) {
+      #err(e) -> #err(e),
+      (l2, rank) -> match text_lexer_expect_rparen(l2) { #err(e) -> #err(e), l3 -> (l3, rank) },
+    },
+  }
+}

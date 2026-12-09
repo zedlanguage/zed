@@ -1,0 +1,413 @@
+//! Deterministic lossless S-expression streaming parser for ZIR keypaths (`ZirModule.keypaths`). The matching
+//! writer lives in `zir.keypath_text_write`.
+//!
+//! Mirrors `crates/zed-zir/src/keypath_text.rs` byte-for-byte in pure `SyntaxMode::DotAssign`, reusing the
+//! shared lexer and literal helpers in `zir.codec_text_lex`, `zir.codec_text_lex_ext`, and
+//! `zir.codec_text_lit`.
+//!
+//! Mirrors: crates/zed-zir/src/keypath_text.rs
+
+import zir.codec_text_lex.{
+  TextLexer,
+  parse_uint_bounded,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_i64,
+  text_lexer_parse_prefixed_id,
+  text_lexer_parse_u32,
+  text_lexer_parse_u64,
+  text_lexer_peek_byte,
+  text_lexer_peek_lparen,
+  text_lexer_peek_rparen,
+};
+
+import zir.codec_text_lex_ext.{parse_const_val, parse_span, text_lexer_next_string};
+
+import zir.error.{CodecError};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{
+  KeyStep,
+  LineageTransform,
+  OriginDescriptor,
+  ValueKeyPath,
+  keypath_from_steps,
+  origin_new,
+};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import span.types.{u32_max};
+
+/// Parses a `(repack u32 ...)` permutation list after `repack`.
+local parse_repack_perm(lex: TextLexer) -> (TextLexer, [int]) | #err(CodecError) {
+  res = loop {
+    initial .cur = lex;
+    initial .perm: [int] = [];
+    initial .done = false;
+    initial .ok = true;
+    initial .err_val: CodecError = #invalidMagic;
+    while !done && ok;
+    (l1, is_rp) = text_lexer_peek_rparen(cur);
+    if is_rp {
+      cur' = l1;
+      done' = true;
+    } else {
+      match text_lexer_parse_u32(l1) {
+        #err(e) -> {
+          ok' = false;
+          err_val' = e;
+        },
+        (l2, v) -> {
+          cur' = l2;
+          perm' = perm.push(v);
+        },
+      };
+    };
+  };
+  if res.ok { (res.cur, res.perm) } else { #err(res.err_val) }
+}
+
+/// Parses a `(transform ...)` S-expression into a [LineageTransform].
+///
+/// ## Params
+/// - [lex]: Text lexer positioned at `(transform ...)`.
+///
+/// ## Returns
+/// Tuple `(advanced_lex, LineageTransform)`, or `#err(CodecError)`.
+parse_transform_text(lex: TextLexer) -> (TextLexer, LineageTransform) | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_expect_kw(l1, "transform") {
+      #err(e) -> #err(e),
+      l2 -> {
+        (l3, is_lp) = text_lexer_peek_lparen(l2);
+        parsed: (TextLexer, LineageTransform) | #err(CodecError) = if is_lp {
+          match text_lexer_expect_lparen(l3) {
+            #err(e) -> #err(e),
+            l4 -> match text_lexer_next_atom(l4) {
+              #err(e) -> #err(e),
+              (l5, tok) -> {
+                inner: (TextLexer, LineageTransform) | #err(CodecError) = if tok == "repack" {
+                  match parse_repack_perm(l5) { #err(e) -> #err(e), (l6, perm) -> (l6, #repack(perm)) }
+                } else if tok == "truncate" {
+                  match text_lexer_parse_u32(l5) {
+                    #err(e) -> #err(e),
+                    (l6, kept_levels) -> (l6, #truncate(kept_levels)),
+                  }
+                } else { #err(text_lexer_err(l5, "unknown keypath transform `" ++ tok ++ "`")) };
+                match inner {
+                  #err(e) -> #err(e),
+                  (l6, tr) -> match text_lexer_expect_rparen(l6) { #err(e) -> #err(e), l7 -> (l7, tr) },
+                }
+              },
+            },
+          }
+        } else {
+          match text_lexer_next_atom(l3) {
+            #err(e) -> #err(e),
+            (l4, tok) -> if tok == "root" { (l4, #root) } else if tok == "preserve" {
+              (l4, #preserve)
+            } else if tok == "widen" { (l4, #widen) } else if tok == "gen-step" { (l4, #genStep) } else {
+              #err(text_lexer_err(l4, "unknown keypath transform `" ++ tok ++ "`"))
+            },
+          }
+        };
+        match parsed {
+          #err(e) -> #err(e),
+          (l_end, tr) -> match text_lexer_expect_rparen(l_end) { #err(e) -> #err(e), l_fin -> (l_fin, tr) },
+        }
+      },
+    },
+  }
+}
+
+/// Parses `(wave <epoch> <c0> ...)` payload after `wave`.
+local parse_wave_step_text(lex: TextLexer) -> (TextLexer, KeyStep) | #err(CodecError) {
+  match text_lexer_parse_u64(lex) {
+    #err(e) -> #err(e),
+    (l1, epoch) -> {
+      res = loop {
+        initial .cur = l1;
+        initial .coords: [int] = [];
+        initial .done = false;
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while !done && ok;
+        (la, is_rp) = text_lexer_peek_rparen(cur);
+        if is_rp {
+          cur' = la;
+          done' = true;
+        } else {
+          match text_lexer_parse_u64(la) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (lb, c) -> {
+              cur' = lb;
+              coords' = coords.push(c);
+            },
+          };
+        };
+      };
+      if res.ok { (res.cur, #wave(epoch, res.coords)) } else { #err(res.err_val) }
+    },
+  }
+}
+
+/// Parses a single `(<tag> ...)` keypath step.
+local parse_one_step_text(lex: TextLexer, interner: StringInterner) -> (TextLexer, StringInterner, KeyStep)
+  | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_next_atom(l1) {
+      #err(e) -> #err(e),
+      (l2, tok) -> {
+        parsed: (TextLexer, StringInterner, KeyStep) | #err(CodecError) = if tok == "const" {
+          match parse_const_val(l2, interner) {
+            #err(e) -> #err(e),
+            (l3, it1, cv) -> (l3, it1, #constKey(cv)),
+          }
+        } else if tok == "dyn" {
+          match text_lexer_parse_prefixed_id(l2, "v") {
+            #err(e) -> #err(e),
+            (l3, vid) -> (l3, interner, #dynamicKey(vid)),
+          }
+        } else if tok == "rank" {
+          match text_lexer_parse_u64(l2) { #err(e) -> #err(e), (l3, r) -> (l3, interner, #rank(r)) }
+        } else if tok == "gen" {
+          match text_lexer_parse_i64(l2) { #err(e) -> #err(e), (l3, g) -> (l3, interner, #gen(g)) }
+        } else if tok == "wave" {
+          match parse_wave_step_text(l2) { #err(e) -> #err(e), (l3, st) -> (l3, interner, st) }
+        } else if tok == "field" {
+          match text_lexer_next_string(l2) {
+            #err(e) -> #err(e),
+            (l3, s) -> {
+              (it1, sym) = interner_intern(interner, s);
+              (l3, it1, #field(sym))
+            },
+          }
+        } else if tok == "site" {
+          match text_lexer_parse_u32(l2) { #err(e) -> #err(e), (l3, r) -> (l3, interner, #siteRank(r)) }
+        } else if tok == "seq" {
+          match text_lexer_parse_u64(l2) { #err(e) -> #err(e), (l3, idx) -> (l3, interner, #seqKey(idx)) }
+        } else { #err(text_lexer_err(l2, "unknown keypath step `" ++ tok ++ "`")) };
+        match parsed {
+          #err(e) -> #err(e),
+          (l3, it1, st) -> match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, it1, st) },
+        }
+      },
+    },
+  }
+}
+
+/// Parses `(steps (<step>) ...)` into `[KeyStep]`.
+local parse_steps_text(lex: TextLexer, interner: StringInterner) -> (TextLexer, StringInterner, [KeyStep])
+  | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_expect_kw(l1, "steps") {
+      #err(e) -> #err(e),
+      l2 -> {
+        res = loop {
+          initial .cur = l2;
+          initial .it = interner;
+          initial .steps: [KeyStep] = [];
+          initial .done = false;
+          initial .ok = true;
+          initial .err_val: CodecError = #invalidMagic;
+          while !done && ok;
+          (la, is_rp) = text_lexer_peek_rparen(cur);
+          if is_rp {
+            cur' = la;
+            done' = true;
+          } else {
+            match parse_one_step_text(la, it) {
+              #err(e) -> {
+                ok' = false;
+                err_val' = e;
+              },
+              (lb, it1, st) -> {
+                cur' = lb;
+                it' = it1;
+                steps' = steps.push(st);
+              },
+            };
+          };
+        };
+        if !res.ok { #err(res.err_val) } else {
+          match text_lexer_expect_rparen(res.cur) { #err(e) -> #err(e), l3 -> (l3, res.it, res.steps) }
+        }
+      },
+    },
+  }
+}
+
+/// Parses `(origin (label "name"|none) (span ...))` into an [OriginDescriptor].
+local parse_origin_text(lex: TextLexer, interner: StringInterner) -> (
+  TextLexer,
+  StringInterner,
+  OriginDescriptor,
+)
+  | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_expect_kw(l1, "origin") {
+      #err(e) -> #err(e),
+      l2 -> match text_lexer_expect_lparen(l2) {
+        #err(e) -> #err(e),
+        l3 -> match text_lexer_expect_kw(l3, "label") {
+          #err(e) -> #err(e),
+          l4 -> {
+            (l5, ob) = text_lexer_peek_byte(l4);
+            is_q = match ob { #some(b) -> b == 34, #none -> false };
+            lbl_res: (TextLexer, StringInterner, #none | #some(SymId)) | #err(CodecError) = if is_q {
+              match text_lexer_next_string(l5) {
+                #err(e) -> #err(e),
+                (l6, s) -> {
+                  (it1, sym) = interner_intern(interner, s);
+                  (l6, it1, #some(sym))
+                },
+              }
+            } else {
+              match text_lexer_expect_kw(l5, "none") { #err(e) -> #err(e), l6 -> (l6, interner, #none) }
+            };
+            match lbl_res {
+              #err(e) -> #err(e),
+              (l6, it1, label) -> match text_lexer_expect_rparen(l6) {
+                #err(e) -> #err(e),
+                l7 -> match parse_span(l7) {
+                  #err(e) -> #err(e),
+                  (l8, sp) -> match text_lexer_expect_rparen(l8) {
+                    #err(e) -> #err(e),
+                    l9 -> (l9, it1, origin_new(label, sp)),
+                  },
+                },
+              },
+            }
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses one `(kp v<id> (source ...) (transform ...) (steps ...) (origin ...))` entry.
+local parse_one_keypath_text(lex: TextLexer, interner: StringInterner) -> (
+  TextLexer,
+  StringInterner,
+  ValueKeyPath,
+)
+  | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_expect_kw(l1, "kp") {
+      #err(e) -> #err(e),
+      l2 -> match text_lexer_parse_prefixed_id(l2, "v") {
+        #err(e) -> #err(e),
+        (l3, value) -> match text_lexer_expect_lparen(l3) {
+          #err(e) -> #err(e),
+          l4 -> match text_lexer_expect_kw(l4, "source") {
+            #err(e) -> #err(e),
+            l5 -> match text_lexer_next_atom(l5) {
+              #err(e) -> #err(e),
+              (l6, src_tok) -> {
+                src_res: (#none | #some(int)) | #err(CodecError) = if src_tok == "none" {
+                  #none
+                } else if src_tok.byte_len >= 2 && (src_tok.byte_at(0) else #outOfBounds -> 0) == 118 {
+                  match parse_uint_bounded(src_tok.slice(1, src_tok.len), u32_max()) {
+                    #invalid -> #err(text_lexer_err(l6, "invalid keypath source `" ++ src_tok ++ "`")),
+                    raw -> #some(raw),
+                  }
+                } else { #err(text_lexer_err(l6, "invalid keypath source `" ++ src_tok ++ "`")) };
+                match src_res {
+                  #err(e) -> #err(e),
+                  source -> match text_lexer_expect_rparen(l6) {
+                    #err(e) -> #err(e),
+                    l7 -> match parse_transform_text(l7) {
+                      #err(e) -> #err(e),
+                      (l8, transform) -> match parse_steps_text(l8, interner) {
+                        #err(e) -> #err(e),
+                        (l9, it1, steps) -> match parse_origin_text(l9, it1) {
+                          #err(e) -> #err(e),
+                          (l10, it2, origin) -> match text_lexer_expect_rparen(l10) {
+                            #err(e) -> #err(e),
+                            l11 -> (
+                              l11,
+                              it2,
+                              ValueKeyPath(
+                                value:,
+                                source:,
+                                transform:,
+                                keypath: keypath_from_steps(steps),
+                                origin:,
+                              ),
+                            ),
+                          },
+                        },
+                      },
+                    },
+                  },
+                }
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses the body of a `(keypaths ...)` section (after `(keypaths` has been consumed).
+///
+/// ## Params
+/// - [lex]: Text lexer positioned right after `(keypaths`.
+/// - [m]: Target [ZirModule].
+/// - [interner]: Owned string interner.
+///
+/// ## Returns
+/// Tuple `(advanced_lex, updated_module, updated_interner)`, or `#err(CodecError)`.
+parse_keypaths_body(lex: TextLexer, m: ZirModule, interner: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  res = loop {
+    initial .cur = lex;
+    initial .kps = m.keypaths;
+    initial .it = interner;
+    initial .done = false;
+    initial .ok = true;
+    initial .err_val: CodecError = #invalidMagic;
+    while !done && ok;
+    (la, is_rp) = text_lexer_peek_rparen(cur);
+    if is_rp {
+      cur' = la;
+      done' = true;
+    } else {
+      match parse_one_keypath_text(la, it) {
+        #err(e) -> {
+          ok' = false;
+          err_val' = e;
+        },
+        (lb, it1, kp) -> {
+          cur' = lb;
+          it' = it1;
+          kps' = kps.push(kp);
+        },
+      };
+    };
+  };
+  if !res.ok { #err(res.err_val) } else {
+    match text_lexer_expect_rparen(res.cur) {
+      #err(e) -> #err(e),
+      l_end -> (l_end, m with { keypaths = res.kps }, res.it),
+    }
+  }
+}

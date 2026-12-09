@@ -1,0 +1,66 @@
+//! The lowered RVSDG `Theta` bundle (`ThetaLoweredIr`) returned by `lower_theta_plan_to_zir`, and its digest
+//! check. The lowering driver itself is in [zir.theta_lower_plan].
+//!
+//! Mirrors: crates/zed-zir/src/theta_lower.rs
+
+import zir.theta.{ThetaLoopPlan};
+
+import zir.theta_hash.{compute_theta_lowered_digest, theta_plan_verify_digest};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner, SymId};
+
+/// Complete lowered RVSDG `Theta` bundle produced by `lower_theta_plan_to_zir`.
+///
+/// ## Fields
+/// - [plan]: Original validated `ThetaLoopPlan`.
+/// - [driver_fn]: Driver function executing the structured `Gamma`/`Theta` loop.
+/// - [theta_node]: Emitted `#theta` node inside [driver_fn].
+/// - [theta_body]: Emitted `#thetaBody` region owned by [theta_node].
+/// - [key_only_fam_fn]: Optional parallel `fam` helper for Law-15 key-only step-locals.
+/// - [skipped_atom]: Interned `#skippedByBreak` sentinel atom used in checkpoint `Gamma`s.
+/// - [oob_atom]: Interned `#outOfBounds` sentinel atom used on zero-step `while` exits.
+/// - [rc_plan]: Verified static Perceus RC plan (`verify_rc_balance` succeeded on it).
+/// - [digest]: Framed BLAKE3-256 digest over `(plan.digest, driver_fn, key_only_fam_fn, alpha_hash_module)`.
+struct ThetaLoweredIr {
+  plan: ThetaLoopPlan,
+  driver_fn: FuncId,
+  theta_node: NodeId,
+  theta_body: RegionId,
+  key_only_fam_fn: #none | #some(FuncId),
+  skipped_atom: SymId,
+  oob_atom: SymId,
+  rc_plan: ModuleRcPlan,
+  digest: Digest,
+}
+
+/// Returns `true` iff both `ir.plan.digest` and `ir.digest` match the recomputed α-invariant hashes
+/// (`ThetaLoweredIr::verify_digest`).
+///
+/// ## Params
+/// - [ir]: Lowered bundle to check.
+/// - [module]: Module holding the lowered functions.
+/// - [interner]: Symbol interner used for hashing.
+///
+/// ## Returns
+/// `true` iff the plan digest verifies and the module hashes to the stored bundle digest.
+theta_lowered_ir_verify_digest(ir: ThetaLoweredIr, module: ZirModule, interner: StringInterner) -> bool {
+  if !theta_plan_verify_digest(ir.plan, interner) { false } else {
+    match alpha_hash_module(module, interner) {
+      #err(_) -> false,
+      h -> digest_eq(
+        ir.digest,
+        compute_theta_lowered_digest(ir.plan.digest, ir.driver_fn, ir.key_only_fam_fn, h),
+      ),
+    }
+  }
+}

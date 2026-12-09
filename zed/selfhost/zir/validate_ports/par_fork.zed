@@ -1,0 +1,292 @@
+//! `#parFork` and `#dagSchedule` state-type and linear port-token checks, mirroring
+//! `crates/zed-zir/src/validate_ports/par_fork.rs`.
+//!
+//! The checks use the directed I/O edges of `zir.par_fork_io` instead of assuming gamma-style input order, so
+//! guarded forks, multi-output joins, speculative-select condition and arm isolation, and DAG `#outerInput` /
+//! `#chunkOutput` / `output_sources` wiring are all checked in $O(V + E)$.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/par_fork.rs.
+
+import zir.validate_ports.lin_state.{LinState, lin_absorb_child, lin_absorb_exclusive};
+
+import zir.validate_ports.type_check_ext.{
+  solver_check_fn_state_transfer,
+  solver_is_bad_concrete_val,
+  solver_is_pair_state_err,
+};
+
+import zir.validate_ports.types.{
+  MSG_ALIAS_CHILD,
+  MSG_BAD_IN,
+  MSG_BAD_OUT,
+  MSG_FORK,
+  MSG_GAMMA_PRED,
+  ParametricSolver,
+  PolyViolTable,
+  port_err,
+};
+
+import zir.validate_ports.types_lin.{LinCtx, lin_ctx_record_poly_viol};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.error.{ZirError};
+
+import zir.validate_ports.state_graph_ext.{region_get};
+
+import zir.ir.{zir_region_pool_slice};
+
+import zir.par_fork_io.{ParDirectedEdge, par_node_fwd_inputs, par_or_dag_directed_edges};
+
+import zir.ir_ops.{IdSpan, JoinMode, NodeKind};
+
+/// Returns `true` iff [kind] is a `#parFork` or `#dagSchedule` node whose fork mode is `#guarded`, mirroring
+/// `is_guarded_par_node`.
+///
+/// ## Params
+/// - [kind]: Node kind to test.
+///
+/// ## Returns
+/// `true` when input 0 of the node is a runtime fork guard.
+is_guarded_par_node(kind: NodeKind) -> bool = match kind {
+  #parFork(_, fork_mode, _, _) -> match fork_mode { #guarded -> true, _ -> false },
+  #dagSchedule(fork_mode, _, _) -> match fork_mode { #guarded -> true, _ -> false },
+  _ -> false,
+};
+
+/// Checks the state types across a `#parFork` or `#dagSchedule` node: the guard and the boolean branch
+/// results must not be state tokens, and every directed I/O edge must carry compatible state types, mirroring
+/// `ParametricSolver::check_par_or_dag_state_types`.
+///
+/// ## Params
+/// - [s]: Solver after the SCC's state materialization.
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [kind]: The node's `NodeKind`.
+/// - [ins]: Node input values.
+/// - [outs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when every check passes.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_GAMMA_PRED`, `MSG_BAD_OUT`, `MSG_BAD_IN`, or `MSG_ESC_LAM_SIG`.
+solver_check_par_or_dag_state_types(
+  s: ParametricSolver,
+  rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> #ok | #err(ZirError) {
+  in0 = get_int(ins, 0, -1);
+  if is_guarded_par_node(kind) && ins.len > 0 && get_bool(s.state, in0, false) {
+    #err(port_err(rid, nid, in0, MSG_GAMMA_PRED))
+  } else {
+    match check_branch_result_states(s, rid, nid, kind) {
+      #err(e) -> #err(e),
+      #ok -> check_directed_edges(s, rid, nid, par_or_dag_directed_edges(s.m, kind, ins, outs)),
+    }
+  }
+}
+
+/// Checks that a speculative-select condition result, and every boolean-reduce branch result, is not a state
+/// token. These are the two `if let NodeKind::ParFork` blocks of `check_par_or_dag_state_types`.
+///
+/// ## Params
+/// - [s]: Solver after the SCC's state materialization.
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [kind]: The node's `NodeKind`.
+///
+/// ## Returns
+/// `#ok` when no such result is a state token.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_BAD_OUT`.
+local check_branch_result_states(s: ParametricSolver, rid: RegionId, nid: NodeId, kind: NodeKind) -> #ok
+  | #err(ZirError) = match kind {
+  #parFork(join_mode, _, _, branches) -> {
+    brs: [RegionId] = match zir_region_pool_slice(s.m, branches) { #some(b) -> b, #none -> [] };
+    // Speculative select checks only the condition branch; cancel modes check every branch.
+    checked = match join_mode {
+      #speculativeSelect -> brs.slice(0, if brs.len > 0 then 1 else 0),
+      #cancelOnFalse -> brs,
+      #cancelOnTrue -> brs,
+      #all -> [],
+    };
+    bad = loop bi {
+      initial hit = -1;
+      while hit < 0 && bi < checked.len;
+      br = get_int(checked, bi, -1);
+      res0 = match region_get(s.m, br) { #some(r) -> get_int(r.results, 0, -1), #none -> -1 };
+      hit' = if res0 >= 0 && get_bool(s.state, res0, false) then res0 else -1;
+      hit
+    };
+    if bad >= 0 { #err(port_err(rid, nid, bad, MSG_BAD_OUT)) } else { #ok }
+  },
+  _ -> #ok,
+};
+
+/// Checks each directed I/O edge for function-type state transfer and state/non-state pairing. This is the
+/// closure passed to `try_for_each_par_or_dag_directed_edge` in `check_par_or_dag_state_types`.
+///
+/// ## Params
+/// - [s]: Solver after the SCC's state materialization.
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [edges]: Directed edges of the node.
+///
+/// ## Returns
+/// `#ok` when every edge passes.
+///
+/// ## Fails
+/// `#portStateViolation` for the first bad edge.
+local check_directed_edges(s: ParametricSolver, rid: RegionId, nid: NodeId, edges: [ParDirectedEdge]) -> #ok
+  | #err(ZirError) {
+  first_err = loop ei {
+    initial err: #none | #some(ZirError) = #none;
+    while ei < edges.len && match err { #none -> true, _ -> false };
+    e = edges[ei] else #outOfBounds -> ParDirectedEdge(src: -1, dst: -1, is_output_edge: false);
+    err' = match solver_check_fn_state_transfer(s, rid, nid, e.src, e.dst) {
+      #err(x) -> #some(x),
+      #ok -> if !solver_is_pair_state_err(s, e.src, e.dst) { #none } else if e.is_output_edge {
+        // On an output edge blame the destination when it is the concrete non-state side.
+        bad = if solver_is_bad_concrete_val(s, e.dst) then e.dst else e.src;
+        #some(port_err(rid, nid, bad, MSG_BAD_OUT))
+      } else { #some(port_err(rid, nid, e.src, MSG_BAD_IN)) },
+    };
+    err
+  };
+  match first_err { #some(x) -> #err(x), #none -> #ok }
+}
+
+/// Records `MSG_GAMMA_PRED` when the guard of a guarded node is polymorphic, mirroring
+/// `check_guard_poly_viol`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [kind]: The node's `NodeKind`.
+/// - [ins]: Node input values.
+/// - [pv]: Polymorphic violation table.
+///
+/// ## Returns
+/// The updated table.
+check_guard_poly_viol(
+  c: LinCtx,
+  kind: NodeKind,
+  ins: [ValueId],
+  pv: PolyViolTable,
+) -> PolyViolTable = if is_guarded_par_node(kind) && ins.len > 0 {
+  // The record call ignores values without a polymorphic slot.
+  lin_ctx_record_poly_viol(c, pv, get_int(ins, 0, -1), MSG_GAMMA_PRED)
+} else { pv };
+
+/// Checks linear token use across a `#parFork` node, mirroring `check_par_fork_lin`. All branches of an
+/// `#all` or cancel join run, so each branch's tokens are consumed in turn; a speculative select is handled
+/// by [check_spec_select_lin].
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [kind]: The node's `NodeKind`.
+/// - [join_mode]: The node's join mode.
+/// - [branches]: The node's branch span.
+/// - [ins]: Node input values.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_FORK` or `MSG_ALIAS_CHILD`.
+check_par_fork_lin(
+  c: LinCtx,
+  st: LinState,
+  kind: NodeKind,
+  join_mode: JoinMode,
+  branches: IdSpan,
+  ins: [ValueId],
+) -> #ok(LinState) | #err(ZirError) {
+  st0 = st with { pv = check_guard_poly_viol(c, kind, ins, st.pv) };
+  fwd = par_node_fwd_inputs(kind, ins);
+  brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(b) -> b, #none -> [] };
+  match join_mode {
+    #speculativeSelect -> check_spec_select_lin(c, st0, brs, fwd),
+    #all -> absorb_branches(c, st0, brs, fwd, false),
+    #cancelOnFalse -> absorb_branches(c, st0, brs, fwd, true),
+    #cancelOnTrue -> absorb_branches(c, st0, brs, fwd, true),
+  }
+}
+
+/// Consumes every branch of a non-speculative `#parFork` in order. This is the branch loop of
+/// `check_par_fork_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [brs]: Branch regions.
+/// - [fwd]: Forwarded input values.
+/// - [is_bool_reduce]: `true` for cancel joins, whose branch result 0 is a boolean.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_FORK` or `MSG_ALIAS_CHILD`.
+absorb_branches(c: LinCtx, st: LinState, brs: [RegionId], fwd: [ValueId], is_bool_reduce: bool) -> #ok(
+  LinState,
+)
+  | #err(ZirError) {
+  (st_end, first_err) = loop bi {
+    initial cur = st;
+    initial err: #none | #some(ZirError) = #none;
+    while bi < brs.len && match err { #none -> true, _ -> false };
+    br = get_int(brs, bi, -1);
+    // A boolean branch result must never be a polymorphic state slot.
+    bres = if is_bool_reduce {
+      match region_get(c.m, br) { #some(r) -> get_int(r.results, 0, -1), #none -> -1 }
+    } else { -1 };
+    cur1 = if bres >= 0 then cur with {
+      pv = lin_ctx_record_poly_viol(c, cur.pv, bres, MSG_BAD_OUT),
+    } else cur;
+    match lin_absorb_child(c, cur1, br, fwd, MSG_FORK) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok(nxt) -> {
+        cur' = nxt;
+      },
+    };
+    (cur, err)
+  };
+  match first_err { #some(e) -> #err(e), #none -> #ok(st_end) }
+}
+
+/// Checks a speculative-select `#parFork`: the condition branch always runs, and exactly one of the arms runs
+/// after it, mirroring `check_spec_select_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [brs]: Condition branch followed by the arms.
+/// - [fwd]: Forwarded input values.
+///
+/// ## Returns
+/// `#ok(next_state)`; unchanged when there are no branches.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_FORK` or `MSG_ALIAS_CHILD`.
+local check_spec_select_lin(c: LinCtx, st: LinState, brs: [RegionId], fwd: [ValueId]) -> #ok(LinState)
+  | #err(ZirError) = if brs.len == 0 { #ok(st) } else {
+  cond_br = get_int(brs, 0, -1);
+  cond_res = match region_get(c.m, cond_br) { #some(r) -> get_int(r.results, 0, -1), #none -> -1 };
+  st0 = if cond_res >= 0 then st with {
+    pv = lin_ctx_record_poly_viol(c, st.pv, cond_res, MSG_BAD_OUT),
+  } else st;
+  match lin_absorb_child(c, st0, cond_br, fwd, MSG_FORK) {
+    #err(e) -> #err(e),
+    #ok(st1) -> lin_absorb_exclusive(c, st1, brs.slice(1, brs.len), fwd, MSG_FORK),
+  }
+};

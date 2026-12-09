@@ -1,0 +1,278 @@
+//! Mirrors: crates/zed-zir/src/layout/mode.rs
+//!
+//! Hierarchical mixed static/dynamic `(Shape, Stride)` tree nodes ([LayoutMode]) with strictly iterative deep
+//! clone and structural equality (zero native recursion).
+//!
+//! Also holds the mode-grouping helpers `top_level_modes` and `wrap_mode_group` from
+//! `crates/zed-zir/src/layout/product.rs` so `combinators` and `product` stay acyclic. Memory is reclaimed by
+//! reference counting, so Rust's `Drop` impl has no counterpart; `layout_mode_clone` and `layout_mode_eq` use
+//! explicit heap stacks for $O(|\text{nodes}|)$ traversal at any nesting depth.
+
+import zir.layout.dim.{LayoutDim, layout_dim_eq, layout_dim_one, layout_dim_zero};
+
+import intern.interner.{SymId};
+
+/// Optional interned axis or mode-group name symbol.
+type OptSymId = #none | #some(SymId);
+
+/// Hierarchical mixed static/dynamic `(Shape, Stride)` tree node.
+///
+/// ## Variants
+/// - [#leaf]: `(name, shape, stride)` — leaf mode with optional axis name, extent ($\ge 0$), and linear
+///   stride ($\ge 0$).
+/// - [#tuple]: `(name, children)` — nested tuple of ordered child modes (e.g. `((Tile), (Rest))` or
+///   hierarchical axes).
+type LayoutMode = #leaf(OptSymId, LayoutDim, LayoutDim) | #tuple(OptSymId, [LayoutMode]);
+
+/// Constructs an unnamed leaf mode `(shape, stride)`.
+///
+/// ## Params
+/// - [shape]: Extent along this leaf axis.
+/// - [stride]: Linear stride along this leaf axis.
+///
+/// ## Returns
+/// `#leaf(#none, shape, stride)`.
+layout_mode_leaf(shape: LayoutDim, stride: LayoutDim) -> LayoutMode {
+  #leaf(#none, shape, stride)
+}
+
+/// Constructs a named leaf mode `(name, shape, stride)`.
+///
+/// ## Params
+/// - [name]: Interned axis symbol (e.g. `n`, `h`, `w`, `c`).
+/// - [shape]: Extent along this leaf axis.
+/// - [stride]: Linear stride along this leaf axis.
+///
+/// ## Returns
+/// `#leaf(#some(name), shape, stride)`.
+layout_mode_named_leaf(name: SymId, shape: LayoutDim, stride: LayoutDim) -> LayoutMode {
+  #leaf(#some(name), shape, stride)
+}
+
+/// Constructs an unnamed tuple of child modes.
+///
+/// ## Params
+/// - [children]: Ordered child [LayoutMode] nodes.
+///
+/// ## Returns
+/// `#tuple(#none, children)`.
+layout_mode_tuple(children: [LayoutMode]) -> LayoutMode {
+  #tuple(#none, children)
+}
+
+/// Constructs a tuple of child modes carrying optional group [name].
+///
+/// ## Params
+/// - [name]: Optional interned group symbol.
+/// - [children]: Ordered child [LayoutMode] nodes.
+///
+/// ## Returns
+/// `#tuple(name, children)`.
+layout_mode_named_tuple(name: OptSymId, children: [LayoutMode]) -> LayoutMode {
+  #tuple(name, children)
+}
+
+/// Returns the optional axis or group name attached to [m].
+///
+/// ## Params
+/// - [m]: Layout mode node.
+///
+/// ## Returns
+/// Attached [OptSymId] (`#some(sym)` or `#none`).
+layout_mode_name(m: LayoutMode) -> OptSymId {
+  match m { #leaf(name, _, _) -> name, #tuple(name, _) -> name }
+}
+
+/// Checks equality of two optional interned symbol handles [a] and [b].
+///
+/// ## Params
+/// - [a]: First optional symbol.
+/// - [b]: Second optional symbol.
+///
+/// ## Returns
+/// `true` iff both are `#none` or both carry identical `SymId`s.
+opt_sym_eq(a: OptSymId, b: OptSymId) -> bool {
+  match a {
+    #none -> match b { #none -> true, #some(_) -> false },
+    #some(sa) -> match b { #none -> false, #some(sb) -> sa.raw == sb.raw },
+  }
+}
+
+/// Worklist frame for strictly iterative deep cloning of [LayoutMode].
+///
+/// ## Variants
+/// - [#enter]: Descend into a child node.
+/// - [#finishTuple]: Pop `count` cloned children from the value stack into a `#tuple`.
+local type ModeCloneStep = #enter(LayoutMode) | #finishTuple(OptSymId, int);
+
+/// Removes the last [count] modes of [out] (all of them when fewer remain) in $O(count)$, like Rust
+/// `Vec::split_off(len - count)`.
+///
+/// ## Params
+/// - [out]: Value stack.
+/// - [count]: Number of trailing modes to remove.
+///
+/// ## Returns
+/// `(kept, tail)` where `tail` keeps the original order.
+local split_off_tail(out: [LayoutMode], count: int) -> ([LayoutMode], [LayoutMode]) {
+  def_mode: LayoutMode = layout_mode_leaf(layout_dim_one(), layout_dim_zero());
+  empty_modes: [LayoutMode] = [];
+  popped = loop k {
+    initial .st = out;
+    initial .rev: [LayoutMode] = [];
+    while k < count && st.len > 0;
+    (r, x) = st.pop() else #empty -> (empty_modes, def_mode);
+    st' = r;
+    rev' = rev.push(x);
+  };
+  n = popped.rev.len;
+  tail = loop i {
+    initial .acc: [LayoutMode] = [];
+    while i < n;
+    acc' = acc.push(popped.rev[n - 1 - i] else #outOfBounds -> def_mode);
+  }.acc;
+  (popped.st, tail)
+}
+
+/// Strictly iterative deep clone of [root] using an explicit work stack ($O(|\text{nodes}|)$).
+///
+/// Mirrors `impl Clone for LayoutMode` in `crates/zed-zir/src/layout/mode.rs` with zero native recursion,
+/// safe for arbitrarily deep trees (depth > 2000).
+///
+/// ## Params
+/// - [root]: Root [LayoutMode] tree.
+///
+/// ## Returns
+/// Structurally identical [LayoutMode] tree.
+layout_mode_clone(root: LayoutMode) -> LayoutMode {
+  // Maintain an explicit work stack of `#enter`/`#finishTuple` frames and an output value stack.
+  def_mode: LayoutMode = layout_mode_leaf(layout_dim_one(), layout_dim_zero());
+  def_step: ModeCloneStep = #enter(def_mode);
+  empty_steps: [ModeCloneStep] = [];
+  empty_modes: [LayoutMode] = [];
+  out_stack = loop {
+    initial work: [ModeCloneStep] = [#enter(root)];
+    initial .out: [LayoutMode] = [];
+    while work.len > 0;
+    (rest, step) = work.pop() else #empty -> (empty_steps, def_step);
+    match step {
+      #enter(node) -> match node {
+        #leaf(name, shape, stride) -> {
+          work' = rest;
+          out' = out.push(#leaf(name, shape, stride));
+        },
+        #tuple(name, children) -> {
+          // Push `#finishTuple` first, then children in reverse so child 0 runs first.
+          w0 = rest.push(#finishTuple(name, children.len));
+          n = children.len;
+          work' = loop i {
+            initial .st = w0;
+            while i < n;
+            ch = children[n - 1 - i] else #outOfBounds -> def_mode;
+            st' = st.push(#enter(ch));
+          }.st;
+        },
+      },
+      #finishTuple(name, count) -> {
+        (kept, kids) = split_off_tail(out, count);
+        work' = rest;
+        out' = kept.push(#tuple(name, kids));
+      },
+    };
+  }.out;
+  if out_stack.len == 0 { def_mode } else {
+    (_, top) = out_stack.pop() else #empty -> (empty_modes, def_mode);
+    top
+  }
+}
+
+/// Pair of [LayoutMode] subtrees queued for iterative structural equality comparison.
+///
+/// ## Fields
+/// - [lhs]: Left subtree.
+/// - [rhs]: Right subtree.
+local struct ModePair { lhs: LayoutMode, rhs: LayoutMode }
+
+/// Strictly iterative structural equality between [a] and [b] ($O(|\text{nodes}|)$).
+///
+/// Mirrors `impl PartialEq for LayoutMode` in `crates/zed-zir/src/layout/mode.rs` with zero native recursion.
+///
+/// ## Params
+/// - [a]: Left mode tree.
+/// - [b]: Right mode tree.
+///
+/// ## Returns
+/// `true` iff [a] and [b] have identical tree shapes, names, extents, and strides.
+layout_mode_eq(a: LayoutMode, b: LayoutMode) -> bool {
+  // Compare paired nodes via an explicit stack; stop immediately on any mismatch.
+  def_mode: LayoutMode = layout_mode_leaf(layout_dim_one(), layout_dim_zero());
+  def_pair = ModePair(lhs: def_mode, rhs: def_mode);
+  empty_st: [ModePair] = [];
+  loop {
+    initial stack: [ModePair] = [ModePair(lhs: a, rhs: b)];
+    initial .same = true;
+    while stack.len > 0 && same;
+    (rest, pair) = stack.pop() else #empty -> (empty_st, def_pair);
+    match pair.lhs {
+      #leaf(na, sa, da) -> match pair.rhs {
+        #leaf(nb, sb, db) -> {
+          stack' = rest;
+          if !opt_sym_eq(na, nb) || !layout_dim_eq(sa, sb) || !layout_dim_eq(da, db) {
+            same' = false;
+          };
+        },
+        #tuple(_, _) -> {
+          stack' = rest;
+          same' = false;
+        },
+      },
+      #tuple(na, ca) -> match pair.rhs {
+        #tuple(nb, cb) -> if !opt_sym_eq(na, nb) || ca.len != cb.len {
+          stack' = rest;
+          same' = false;
+        } else {
+          // Queue all corresponding child pairs onto the work stack.
+          stack' = loop i {
+            initial .st = rest;
+            while i < ca.len;
+            xa = ca[i] else #outOfBounds -> def_mode;
+            xb = cb[i] else #outOfBounds -> def_mode;
+            st' = st.push(ModePair(lhs: xa, rhs: xb));
+          }.st;
+        },
+        #leaf(_, _, _) -> {
+          stack' = rest;
+          same' = false;
+        },
+      },
+    };
+  }.same
+}
+
+/// Returns the top-level child modes of [mode] (`children` for a tuple, `[mode]` for a leaf).
+///
+/// Mirrors `product::top_level_modes` in `crates/zed-zir/src/layout/product.rs`.
+///
+/// ## Params
+/// - [mode]: Root layout mode.
+///
+/// ## Returns
+/// Non-empty `[LayoutMode]` for a leaf, or `children` for a tuple.
+top_level_modes(mode: LayoutMode) -> [LayoutMode] {
+  match mode { #tuple(_, children) -> children, #leaf(n, s, d) -> [#leaf(n, s, d)] }
+}
+
+/// Wraps a sequence of top-level [modes] into a single [LayoutMode].
+///
+/// Unwraps a singleton `[m]` to `m`; otherwise wraps into `#tuple(#none, modes)`. Mirrors
+/// `product::wrap_mode_group` in `crates/zed-zir/src/layout/product.rs`.
+///
+/// ## Params
+/// - [modes]: Ordered child modes.
+///
+/// ## Returns
+/// Single mode when `modes.len == 1`, else an unnamed `#tuple`.
+wrap_mode_group(modes: [LayoutMode]) -> LayoutMode {
+  def_mode: LayoutMode = layout_mode_leaf(layout_dim_one(), layout_dim_zero());
+  if modes.len == 1 { modes[0] else #outOfBounds -> def_mode } else { #tuple(#none, modes) }
+}

@@ -1,0 +1,210 @@
+//! `Seq` dynamic RVSDG lowering step and linear origin-scan `Theta` loop backing [zir.patch_dynamic_lower]
+//! (`zed/selfhost/zir/patch_dynamic_lower_seq.zed`).
+//!
+//! Mirrors `emit_dyn_seq_step`, `emit_seq_find_origin`, and `emit_seq_find_theta` from
+//! `crates/zed-zir/src/patch_dynamic_lower_seq.rs` 1-to-1, delegating present/absent edit dispatch to
+//! [zir.patch_lower.dyn_seq_ops].
+//!
+//! Mirrors: crates/zed-zir/src/patch_dynamic_lower_seq.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.theta_lower.{
+  ZirAppender,
+  pure_bool_fact,
+  pure_int_fact,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma,
+  appender_emit_gamma_one,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_emit_theta,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.dyn_ctx.{DynLowerCtx, dyn_step_specs};
+
+import zir.patch_lower.dyn_seq_ops.{emit_dyn_seq_absent, emit_dyn_seq_present};
+
+import zir.patch_lower.types.{seq_pair_fact};
+
+/// Emits one dynamic delta step on a `Seq` carrier with sticky-atom short-circuiting.
+///
+/// Scans `cur` via `emit_seq_find_origin` and branches to [emit_dyn_seq_absent] or [emit_dyn_seq_present].
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: current `Seq` (or sticky `#missing` atom) `ValueId`.
+/// - [key]: runtime origin key `ValueId`.
+/// - [tag]: zero-based edit kind tag `ValueId`.
+/// - [val]: edit payload `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, next_cur_id)`.
+emit_dyn_seq_step(a: ZirAppender, reg: int, cur: int, key: int, tag: int, val: int, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+) {
+  sp = ctx.span;
+  int_f = pure_int_fact();
+  a1, is_failed = appender_emit_prim(a, reg, #isAnyAtom, [cur], pure_bool_fact(), sp);
+  specs = dyn_step_specs(ctx);
+  // Pre-existing top-level `#missing` atom passes through unchanged.
+  a2, br_fail, pf = appender_create_region(a1, #gammaBranch, specs);
+  a3 = appender_set_region_results(a2, br_fail, [pf[0] else #outOfBounds -> 0]);
+  // Live sequence branch scans for `key` and dispatches absent vs present.
+  a4, br_ok, po = appender_create_region(a3, #gammaBranch, specs);
+  po0 = po[0] else #outOfBounds -> 0;
+  po1 = po[1] else #outOfBounds -> 0;
+  po2 = po[2] else #outOfBounds -> 0;
+  po3 = po[3] else #outOfBounds -> 0;
+  a5, found, pos = emit_seq_find_origin(a4, br_ok, po0, po1, ctx);
+  fspecs: [ParamSpec] = [
+    param_spec_new(ctx.out_fact),
+    param_spec_new(int_f),
+    param_spec_new(int_f),
+    param_spec_new(int_f),
+    param_spec_new(int_f),
+  ];
+  a6, br_abs, pa = appender_create_region(a5, #gammaBranch, fspecs);
+  a7, abs_v = emit_dyn_seq_absent(
+    a6,
+    br_abs,
+    pa[0] else #outOfBounds -> 0,
+    pa[1] else #outOfBounds -> 0,
+    pa[2] else #outOfBounds -> 0,
+    pa[3] else #outOfBounds -> 0,
+    ctx,
+  );
+  a8 = appender_set_region_results(a7, br_abs, [abs_v]);
+  a9, br_pres, pp = appender_create_region(a8, #gammaBranch, fspecs);
+  a10, pres_v = emit_dyn_seq_present(
+    a9,
+    br_pres,
+    pp[0] else #outOfBounds -> 0,
+    pp[4] else #outOfBounds -> 0,
+    pp[2] else #outOfBounds -> 0,
+    pp[3] else #outOfBounds -> 0,
+    ctx,
+  );
+  a11 = appender_set_region_results(a10, br_pres, [pres_v]);
+  a12, ok_res = appender_emit_gamma_one(
+    a11,
+    br_ok,
+    found,
+    [po0, po1, po2, po3, pos],
+    [br_abs, br_pres],
+    ctx.out_fact,
+    po0,
+    sp,
+  );
+  a13 = appender_set_region_results(a12, br_ok, [ok_res]);
+  appender_emit_gamma_one(a13, reg, is_failed, [cur, key, tag, val], [br_ok, br_fail], ctx.out_fact, cur, sp)
+}
+
+/// Emits a non-empty-guarded scan returning `(found: bool, pos: int)` for [key] in [cur].
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: sequence array `ValueId`.
+/// - [key]: origin key to locate.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Triple `(next_appender, found_bool_id, pos_int_id)`.
+local emit_seq_find_origin(a: ZirAppender, reg: int, cur: int, key: int, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+  int,
+) {
+  sp = ctx.span;
+  int_f = pure_int_fact();
+  bool_f = pure_bool_fact();
+  a1, zero = appender_emit_int(a, reg, 0, sp);
+  a2, len = appender_emit_prim(a1, reg, #arrayLen, [cur], int_f, sp);
+  a3, non_empty = appender_emit_prim(a2, reg, #lt, [zero, len], bool_f, sp);
+  gspecs: [ParamSpec] = [param_spec_new(ctx.out_fact), param_spec_new(int_f)];
+  // Empty sequence immediately yields `(false, 0)`.
+  a4, br_empty, _ = appender_create_region(a3, #gammaBranch, gspecs);
+  a5, f0 = appender_emit_const(a4, br_empty, #bool(false), bool_f, sp);
+  a6, z0 = appender_emit_int(a5, br_empty, 0, sp);
+  a7 = appender_set_region_results(a6, br_empty, [f0, z0]);
+  // Non-empty sequence executes the early-exit Theta scan loop.
+  a8, br_scan, ps = appender_create_region(a7, #gammaBranch, gspecs);
+  a9, found, pos = emit_seq_find_theta(
+    a8,
+    br_scan,
+    ps[0] else #outOfBounds -> 0,
+    ps[1] else #outOfBounds -> 0,
+    ctx,
+  );
+  a10 = appender_set_region_results(a9, br_scan, [found, pos]);
+  a11, res = appender_emit_gamma(a10, reg, non_empty, [cur, key], [br_empty, br_scan], [bool_f, int_f], sp);
+  (a11, res[0] else #outOfBounds -> 0, res[1] else #outOfBounds -> 0)
+}
+
+/// Emits the tail-controlled `Theta` loop scanning `cur[0..len)` for the first matching origin key.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: non-empty sequence array `ValueId`.
+/// - [key]: target origin key `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Triple `(next_appender, found_bool_id, pos_int_id)`.
+local emit_seq_find_theta(a: ZirAppender, reg: int, cur: int, key: int, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+  int,
+) {
+  sp = ctx.span;
+  int_f = pure_int_fact();
+  bool_f = pure_bool_fact();
+  a1, init_j = appender_emit_int(a, reg, 0, sp);
+  a2, init_f = appender_emit_const(a1, reg, #bool(false), bool_f, sp);
+  a3, init_p = appender_emit_int(a2, reg, 0, sp);
+  th_specs: [ParamSpec] = [
+    param_spec_new(int_f),
+    param_spec_new(bool_f),
+    param_spec_new(int_f),
+    param_spec_new(ctx.out_fact),
+    param_spec_new(int_f),
+  ];
+  a4, tb, tp = appender_create_region(a3, #thetaBody, th_specs);
+  tp0 = tp[0] else #outOfBounds -> 0;
+  tp1 = tp[1] else #outOfBounds -> 0;
+  tp2 = tp[2] else #outOfBounds -> 0;
+  tp3 = tp[3] else #outOfBounds -> 0;
+  tp4 = tp[4] else #outOfBounds -> 0;
+  pair_f = seq_pair_fact(ctx.plan, ctx.val_fact);
+  a5, pair = appender_emit_prim(a4, tb, #arrayGet, [tp3, tp0], pair_f, sp);
+  a6, ek = appender_emit_prim(a5, tb, #tupleGet(0), [pair], int_f, sp);
+  a7, hit = appender_emit_prim(a6, tb, #eq, [ek, tp4], bool_f, sp);
+  a8, nf = appender_emit_prim(a7, tb, #or, [tp1, hit], bool_f, sp);
+  // Capture index `tp0` on match while preserving `tp2` otherwise.
+  pspecs: [ParamSpec] = [param_spec_new(int_f), param_spec_new(int_f)];
+  a9, br_keep, pk = appender_create_region(a8, #gammaBranch, pspecs);
+  a10 = appender_set_region_results(a9, br_keep, [pk[0] else #outOfBounds -> 0]);
+  a11, br_hit, ph = appender_create_region(a10, #gammaBranch, pspecs);
+  a12 = appender_set_region_results(a11, br_hit, [ph[1] else #outOfBounds -> 0]);
+  a13, np = appender_emit_gamma_one(a12, tb, hit, [tp2, tp0], [br_keep, br_hit], int_f, tp2, sp);
+  // Stop as soon as `nf` becomes true or `j + 1 >= cur.len`.
+  a14, one = appender_emit_int(a13, tb, 1, sp);
+  a15, nj = appender_emit_prim(a14, tb, #add, [tp0, one], int_f, sp);
+  a16, slen = appender_emit_prim(a15, tb, #arrayLen, [tp3], int_f, sp);
+  a17, not_f = appender_emit_prim(a16, tb, #not, [nf], bool_f, sp);
+  a18, more = appender_emit_prim(a17, tb, #lt, [nj, slen], bool_f, sp);
+  a19, cont = appender_emit_prim(a18, tb, #and, [not_f, more], bool_f, sp);
+  a20 = appender_set_region_results(a19, tb, [cont, nj, nf, np, tp3, tp4]);
+  out_facts: [EdgeFact] = [int_f, bool_f, int_f, ctx.out_fact, int_f];
+  a21, _tnid, outs = appender_emit_theta(a20, reg, tb, [init_j, init_f, init_p, cur, key], out_facts, sp);
+  (a21, outs[1] else #outOfBounds -> 0, outs[2] else #outOfBounds -> 0)
+}

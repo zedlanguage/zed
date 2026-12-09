@@ -1,0 +1,338 @@
+//! Binary encoder helpers for nodes, primitive operators, regions, and functions.
+//!
+//! 1-to-1 port of `crates/zed-zir/src/codec_bin_nodes.rs`. Leaf integer, span, and length framing lives in
+//! `zir.codec_bin_wire`; this module writes the node, region, and function tables of a [ZirModule].
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin_nodes.rs
+
+import zir.codec_bin_wire.{SymEncoder, sym_encoder_lookup, write_len, write_opt_u32, write_span, write_u32};
+
+import zir.error.{CodecError};
+
+import zir.intrinsics.{intrinsic_to_u16};
+
+import zir.ir.{
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_node_span,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, PrimOp};
+
+import zir.par_bool.{write_par_bool_bin};
+
+import zir.par_fork_codec.{write_dag_schedule_bin, write_par_fork_bin};
+
+import zir.prim_meta.{prim_simple_meta};
+
+import span.types.{span_synthetic};
+
+import zir.ir_ids.{RegionId};
+
+import intern.interner.{sym_id};
+
+/// Appends every id of [ids] as a little-endian `u32` after a length prefix.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [ids]: Value, node, or region handles.
+///
+/// ## Returns
+/// Extended byte accumulator.
+local write_id_list(out: [int], ids: [int]) -> [int] {
+  loop i {
+    initial .acc = write_len(out, ids.len);
+    while i < ids.len;
+    acc' = match ids[i] { #outOfBounds -> acc, id -> write_u32(acc, id) };
+  }.acc
+}
+
+/// Writes the node table: count, then per node its region, span, inputs, outputs, and kind.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module whose nodes are written.
+/// - [syms]: Symbol encoder holding every symbol the nodes reference.
+///
+/// ## Returns
+/// Extended byte accumulator.
+///
+/// ## Fails
+/// `#validation(#poolRangeOutOfBounds("value_pool", start, len, pool_len))` for a bad input or output span;
+/// errors from [write_node_kind].
+write_nodes(out: [int], m: ZirModule, syms: SymEncoder) -> [int] | #err(CodecError) {
+  res = loop nid {
+    initial .acc = write_len(out, m.nodes.len);
+    initial .ok = true;
+    initial .err_v: CodecError = #invalidMagic;
+    while nid < m.nodes.len && ok;
+    match write_node_entry(acc, m, nid, syms) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = e;
+      },
+      nxt -> {
+        acc' = nxt;
+      },
+    };
+  };
+  if res.ok { res.acc } else { #err(res.err_v) }
+}
+
+/// Writes one node entry of the node table.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module.
+/// - [nid]: Node index (in bounds).
+/// - [syms]: Symbol encoder.
+///
+/// ## Returns
+/// Extended byte accumulator.
+///
+/// ## Fails
+/// Pool range errors for the input and output spans; errors from [write_node_kind].
+local write_node_entry(out: [int], m: ZirModule, nid: int, syms: SymEncoder) -> [int] | #err(CodecError) {
+  match m.nodes[nid] {
+    #outOfBounds -> #err(#validation(#poolRangeOutOfBounds("value_pool", 0, 0, m.value_pool.len))),
+    node -> {
+      // Region handle, then the span (synthetic when the side table has no entry).
+      span = match zir_node_span(m, nid) { #some(sp) -> sp, #none -> span_synthetic() };
+      head = write_span(write_u32(out, node.region), span);
+      pool_len = m.value_pool.len;
+      match zir_node_inputs(m, nid) {
+        #none -> #err(
+          #validation(#poolRangeOutOfBounds("value_pool", node.inputs.start, node.inputs.len, pool_len)),
+        ),
+        #some(inputs) -> match zir_node_outputs(m, nid) {
+          #none -> #err(
+            #validation(#poolRangeOutOfBounds("value_pool", node.outputs.start, node.outputs.len, pool_len)),
+          ),
+          // Input list, output list, then the kind payload.
+          #some(outputs) -> write_node_kind(
+            write_id_list(write_id_list(head, inputs), outputs),
+            m,
+            node.kind,
+            syms,
+          ),
+        },
+      }
+    },
+  }
+}
+
+/// Writes the tag byte and payload of one node kind.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module (for pool-backed payloads).
+/// - [kind]: Node kind.
+/// - [syms]: Symbol encoder for port names and else-arm atoms.
+///
+/// ## Returns
+/// Extended byte accumulator.
+///
+/// ## Fails
+/// Pool range errors from gamma, parallel, and else-handle payloads.
+write_node_kind(out: [int], m: ZirModule, kind: NodeKind, syms: SymEncoder) -> [int] | #err(CodecError) {
+  match kind {
+    #constVal(cid) -> write_u32(out.push(0), cid),
+    #prim(op) -> write_prim_op(out.push(1), op, syms),
+    #lambda(body, pc, rc) -> write_u32(write_u32(write_u32(out.push(2), body), pc), rc),
+    #apply(target) -> match target { #direct(fid) -> write_u32(out.push(3), fid), #indirect -> out.push(4) },
+    #gamma(branches) -> write_gamma_kind(out, m, branches),
+    #parBool(_, _, _) -> write_par_node_kind(out, m, kind),
+    #parFork(_, _, _, _) -> write_par_node_kind(out, m, kind),
+    #dagSchedule(_, _, _) -> write_par_node_kind(out, m, kind),
+    #theta(body) -> write_u32(out.push(6), body),
+    #elseHandle(body, arms, default_arm) -> write_else_handle_kind(out, m, body, arms, default_arm, syms),
+    #portCall(port, op) -> {
+      // Port symbol index, then the operation byte.
+      op_tag = match op { #read -> 0, #push -> 1, #sync -> 2 };
+      write_u32(out.push(8), sym_encoder_lookup(syms, port)).push(op_tag)
+    },
+    #loadParam(index) -> write_u32(out.push(9), index),
+    #returnNode -> out.push(10),
+  }
+}
+
+/// Writes the parallel node kinds (`#parBool`, `#parFork`, `#dagSchedule`).
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module.
+/// - [kind]: Node kind; other kinds write nothing.
+///
+/// ## Returns
+/// Extended byte accumulator.
+///
+/// ## Fails
+/// Branch and chunk pool range errors from the per-kind writers.
+write_par_node_kind(out: [int], m: ZirModule, kind: NodeKind) -> [int] | #err(CodecError) {
+  match kind {
+    #parBool(op, full_scan, branches) -> write_par_bool_bin(out, m, op, full_scan, branches),
+    #parFork(join_mode, fork_mode, spec_arm_mask, branches) -> write_par_fork_bin(
+      out,
+      m,
+      join_mode,
+      fork_mode,
+      spec_arm_mask,
+      branches,
+    ),
+    #dagSchedule(fork_mode, chunks, schedule_idx) -> write_dag_schedule_bin(
+      out,
+      m,
+      fork_mode,
+      chunks,
+      schedule_idx,
+    ),
+    // Rust returns `Ok(())` without output for every other kind.
+    _ -> out,
+  }
+}
+
+/// Writes a gamma node: tag `5`, the branch count, then each branch region.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module.
+/// - [branches]: Branch span into `m.region_pool`.
+///
+/// ## Returns
+/// Extended byte accumulator.
+///
+/// ## Fails
+/// `#validation(#poolRangeOutOfBounds("region_pool", ..))` when [branches] lies outside the pool.
+write_gamma_kind(out: [int], m: ZirModule, branches: IdSpan) -> [int] | #err(CodecError) {
+  match zir_region_pool_slice(m, branches) {
+    #none -> #err(
+      #validation(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+    ),
+    #some(slice) -> write_id_list(out.push(5), slice),
+  }
+}
+
+/// Writes an else-handle node: tag `7`, body region, arm count, `(atom, handler)` pairs, optional default.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module.
+/// - [body]: Protected body region.
+/// - [arms]: Arm span into `m.else_arm_pool`.
+/// - [default_arm]: Optional default handler region.
+/// - [syms]: Symbol encoder for arm atoms.
+///
+/// ## Returns
+/// Extended byte accumulator.
+///
+/// ## Fails
+/// `#validation(#poolRangeOutOfBounds("else_arm_pool", ..))` when [arms] lies outside the pool.
+write_else_handle_kind(
+  out: [int],
+  m: ZirModule,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  syms: SymEncoder,
+) -> [int] | #err(CodecError) {
+  match zir_else_arms(m, arms) {
+    #none -> #err(
+      #validation(#poolRangeOutOfBounds("else_arm_pool", arms.start, arms.len, m.else_arm_pool.len)),
+    ),
+    #some(slice) -> {
+      // Each arm writes its atom index then its handler region.
+      with_arms = loop i {
+        initial .acc = write_len(write_u32(out.push(7), body), slice.len);
+        while i < slice.len;
+        arm: ElseArm = slice[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+        acc' = write_u32(write_u32(acc, sym_encoder_lookup(syms, arm.atom)), arm.handler);
+      }.acc;
+      write_opt_u32(with_arms, default_arm)
+    },
+  }
+}
+
+/// Writes a primitive operator: the table tag for simple operators, else a tag byte plus operand.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [op]: Primitive operator.
+/// - [syms]: Symbol encoder for atom and field names.
+///
+/// ## Returns
+/// Extended byte accumulator.
+write_prim_op(out: [int], op: PrimOp, syms: SymEncoder) -> [int] {
+  match prim_simple_meta(op) {
+    #none -> match op {
+      #tupleGet(idx) -> write_u32(out.push(25), idx),
+      #atomWrap(s) -> write_u32(out.push(30), sym_encoder_lookup(syms, s)),
+      #atomIs(s) -> write_u32(out.push(33), sym_encoder_lookup(syms, s)),
+      #recordGet(s) -> write_u32(out.push(35), sym_encoder_lookup(syms, s)),
+      #recordWith(s) -> write_u32(out.push(36), sym_encoder_lookup(syms, s)),
+      #targetHasIntrinsic(id) -> write_u32(out.push(90), intrinsic_to_u16(id)),
+      // Every other operator is covered by the simple-meta table; Rust writes nothing here.
+      _ -> out,
+    },
+    meta -> out.push(meta.tag),
+  }
+}
+
+/// Writes the region table: count, then per region its kind byte and param, node, and result lists.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module whose regions are written.
+///
+/// ## Returns
+/// Extended byte accumulator.
+write_regions(out: [int], m: ZirModule) -> [int] {
+  loop i {
+    initial .acc = write_len(out, m.regions.len);
+    while i < m.regions.len;
+    acc' = match m.regions[i] {
+      #outOfBounds -> acc,
+      reg -> {
+        // Region kind tags follow the Rust declaration order.
+        tag = match reg.kind {
+          #function -> 0,
+          #lambda -> 1,
+          #gammaBranch -> 2,
+          #thetaBody -> 3,
+          #elseBody -> 4,
+          #elseHandler -> 5,
+          #parBoolBranch -> 6,
+          #parForkBranch -> 7,
+          #dagChunk -> 8,
+        };
+        write_id_list(write_id_list(write_id_list(acc.push(tag), reg.params), reg.nodes), reg.results)
+      },
+    };
+  }.acc
+}
+
+/// Writes the function table: count, then per function its name, body, export flag, and span.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Module whose functions are written.
+/// - [syms]: Symbol encoder for function names.
+///
+/// ## Returns
+/// Extended byte accumulator.
+write_funcs(out: [int], m: ZirModule, syms: SymEncoder) -> [int] {
+  loop i {
+    initial .acc = write_len(out, m.funcs.len);
+    while i < m.funcs.len;
+    acc' = match m.funcs[i] {
+      #outOfBounds -> acc,
+      func -> {
+        // Name index and body region, then the export byte and the span.
+        named = write_u32(write_u32(acc, sym_encoder_lookup(syms, func.name)), func.body);
+        write_span(named.push(if func.exported then 1 else 0), func.span)
+      },
+    };
+  }.acc
+}

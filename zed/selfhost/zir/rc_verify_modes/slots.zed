@@ -1,0 +1,251 @@
+//! Per-slot ownership-mode checks shared by the node-kind checks in `zir.rc_verify_modes`, mirroring
+//! `region_and_plan`, `expect_borrowed_range`, `expect_rc_owned_slots`, `verify_prim_modes` and
+//! `check_forwarded_modes` in `crates/zed-zir/src/rc_verify_modes.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_modes.rs
+//!
+//! Where Rust indexes a mode vector that may be shorter than the parameter or input list, these checks report
+//! `#missingRegionPlan` / `#missingNodePlan` instead of panicking.
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.prim_meta.{prim_consumes_slot};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError, RegionRcPlan, rc_plan_region};
+
+import zir.rc_plan.{OwnershipMode};
+
+import zir.rc_verify.base.{RcCheck, mode_eq, mode_mismatch};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Region and its plan, or the lookup failure.
+type RegionAndPlan = #ok((Region, RegionRcPlan)) | #err(RcPlanError);
+
+/// Looks up [rid] and its plan (Rust `region_and_plan`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [rid]: Region.
+///
+/// ## Returns
+/// `(region, region_plan)`.
+///
+/// ## Fails
+/// - `#invalidZir(#regionOutOfBounds)`: [rid] does not exist.
+/// - `#missingRegionPlan`: [rid] has no plan.
+region_and_plan(m: ZirModule, plan: ModuleRcPlan, rid: RegionId) -> RegionAndPlan = match m.regions[rid] {
+  #outOfBounds -> #err(#invalidZir(#regionOutOfBounds(rid, m.regions.len))),
+  reg -> match rc_plan_region(plan, rid) {
+    #none -> #err(#missingRegionPlan(rid)),
+    #some(rp) -> #ok((reg, rp)),
+  },
+};
+
+/// Requires every mode in `[lo, hi)` of [modes] to be Borrowed (Rust `expect_borrowed_range`).
+///
+/// ## Params
+/// - [rid]: Region for the error.
+/// - [nid]: Node for the error.
+/// - [modes]: Mode list; callers keep `hi <= modes.len`.
+/// - [lo]: First slot.
+/// - [hi]: One past the last slot.
+///
+/// ## Returns
+/// `#ok`, or the first Owned slot as `#modeMismatch`.
+expect_borrowed_range(
+  rid: RegionId,
+  nid: NodeId,
+  modes: [OwnershipMode],
+  lo: int,
+  hi: int,
+) -> RcCheck = loop i {
+  initial res: RcCheck = #ok;
+  while lo + i < hi && match res { #ok -> true, #err(_) -> false };
+  slot = lo + i;
+  res' = match modes[slot] {
+    #outOfBounds -> res,
+    md -> if mode_eq(md, #borrowed) then res else #err(mode_mismatch(rid, nid, slot, #borrowed, md)),
+  };
+  res
+};
+
+/// Requires every RC-tracked input from [start] on to be Owned (Rust `expect_rc_owned_slots`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region for the error.
+/// - [nid]: Node for the error.
+/// - [inputs]: Node inputs.
+/// - [in_modes]: Planned input modes.
+/// - [start]: First slot.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+///
+/// ## Fails
+/// - `#modeMismatch`: An RC-tracked input is not Owned.
+/// - `#missingNodePlan`: [in_modes] has no entry for an RC-tracked input (Rust panics).
+expect_rc_owned_slots(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  inputs: [ValueId],
+  in_modes: [OwnershipMode],
+  start: int,
+) -> RcCheck = loop i {
+  initial res: RcCheck = #ok;
+  while start + i < inputs.len && match res { #ok -> true, #err(_) -> false };
+  slot = start + i;
+  if value_needs_rc(m, get_int(inputs, slot, -1)) {
+    res' = match in_modes[slot] {
+      #outOfBounds -> #err(#missingNodePlan(nid)),
+      md -> if mode_eq(md, #owned) then res else #err(mode_mismatch(rid, nid, slot, #owned, md)),
+    };
+  };
+  res
+};
+
+/// Requires every scalar input slot to be Borrowed (the first loop of Rust `verify_node_modes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region for the error.
+/// - [nid]: Node for the error.
+/// - [inputs]: Node inputs.
+/// - [in_modes]: Planned input modes.
+///
+/// ## Returns
+/// `#ok`, or the first scalar planned Owned.
+expect_scalar_inputs_borrowed(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  inputs: [ValueId],
+  in_modes: [OwnershipMode],
+) -> RcCheck = loop slot {
+  initial res: RcCheck = #ok;
+  // Rust zips the two lists, so only the shorter length is walked.
+  while slot < inputs.len && slot < in_modes.len && match res { #ok -> true, #err(_) -> false };
+  res' = match in_modes[slot] {
+    #outOfBounds -> res,
+    md -> if !value_needs_rc(m, get_int(inputs, slot, -1)) && !mode_eq(md, #borrowed) {
+      #err(mode_mismatch(rid, nid, slot, #borrowed, md))
+    } else { res },
+  };
+  res
+};
+
+/// Requires each primitive operand to be Owned exactly when it is RC-tracked and consumed (Rust
+/// `verify_prim_modes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region for the error.
+/// - [nid]: Node for the error.
+/// - [op]: Primitive.
+/// - [inputs]: Node inputs.
+/// - [in_modes]: Planned input modes.
+///
+/// ## Returns
+/// `#ok`, or the first mismatch.
+verify_prim_modes(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  op: PrimOp,
+  inputs: [ValueId],
+  in_modes: [OwnershipMode],
+) -> RcCheck = loop slot {
+  initial res: RcCheck = #ok;
+  while slot < inputs.len && slot < in_modes.len && match res { #ok -> true, #err(_) -> false };
+  expected: OwnershipMode = if value_needs_rc(m, get_int(inputs, slot, -1)) && prim_consumes_slot(op, slot) {
+    #owned
+  } else { #borrowed };
+  res' = match in_modes[slot] {
+    #outOfBounds -> res,
+    got -> if mode_eq(got, expected) then res else #err(mode_mismatch(rid, nid, slot, expected, got)),
+  };
+  res
+};
+
+/// Requires the modes of inputs forwarded into [child] to match its parameter modes (Rust
+/// `check_forwarded_modes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [site]: `(rid, nid)` of the forwarding node.
+/// - [child]: Child region.
+/// - [inputs]: Node inputs.
+/// - [in_modes]: Planned input modes.
+/// - [input_offset]: First forwarded input.
+/// - [param_offset]: Child param receiving input [input_offset].
+///
+/// ## Returns
+/// `#ok`, or the first disagreement.
+///
+/// ## Fails
+/// - `#modeMismatch`: An RC-tracked input and param disagree.
+/// - `#missingRegionPlan` / `#missingNodePlan`: A mode vector is too short (Rust panics).
+/// - Any error of [region_and_plan].
+check_forwarded_modes(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  site: (RegionId, NodeId),
+  child: RegionId,
+  inputs: [ValueId],
+  in_modes: [OwnershipMode],
+  input_offset: int,
+  param_offset: int,
+) -> RcCheck {
+  (rid, nid) = site;
+  match region_and_plan(m, plan, child) {
+    #err(e) -> #err(e),
+    #ok((creg, cplan)) -> loop k {
+      initial res: RcCheck = #ok;
+      while k + input_offset < inputs.len && match res { #ok -> true, #err(_) -> false };
+      (inp, p_slot) = (get_int(inputs, k + input_offset, -1), k + param_offset);
+      param = get_int(creg.params, p_slot, -1);
+      // Only pairs where both sides are RC-tracked carry an ownership contract.
+      if param >= 0 && value_needs_rc(m, inp) && value_needs_rc(m, param) {
+        res' = match cplan.param_modes[p_slot] {
+          #outOfBounds -> #err(#missingRegionPlan(child)),
+          expected -> match in_modes[k + input_offset] {
+            #outOfBounds -> #err(#missingNodePlan(nid)),
+            got -> if mode_eq(got, expected) then res else #err(
+              mode_mismatch(rid, nid, k + input_offset, expected, got),
+            ),
+          },
+        };
+      };
+      res
+    },
+  }
+}
+
+/// Tests two mode lists for equality.
+///
+/// ## Params
+/// - [a]: Left list.
+/// - [b]: Right list.
+///
+/// ## Returns
+/// `true` when both have the same length and modes.
+modes_equal(a: [OwnershipMode], b: [OwnershipMode]) -> bool = a.len == b.len
+  && loop i {
+    initial same = true;
+    while same && i < a.len;
+    same' = match a[i] {
+      #outOfBounds -> false,
+      x -> match b[i] { #outOfBounds -> false, y -> mode_eq(x, y) },
+    };
+    same
+  };

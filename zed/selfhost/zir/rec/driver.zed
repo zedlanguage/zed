@@ -1,0 +1,299 @@
+//! Constant-stack `Theta`-loop driver emitter for the Euler-tour lowering (Rust `build_driver_fn`,
+//! `build_member_tag_maps`, `build_theta_body`, `pop_work_frame`, and `emit_theta_dispatch_gamma`).
+//!
+//! Mirrors: crates/zed-zir/src/rec/emit.rs (driver function)
+//!
+//! Where Rust indexes an output list directly (`p[0]`, `loop_out[1]`, `&p[1..]`), this port reads with a `0`
+//! fallback or an empty tail, so a builder error is reported by [rec_emitter_finish](emitter.zed) instead of
+//! panicking first.
+
+import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
+
+import zir.rec.emit_types.{EulerTypes, callable_facts, callable_param_specs, pure_fact};
+
+import zir.rec.emitter.{
+  RecEmitter,
+  rec_begin_function,
+  rec_create_region,
+  rec_emit_apply,
+  rec_emit_const,
+  rec_emit_gamma,
+  rec_emit_prim,
+  rec_emit_theta,
+  rec_set_region_results,
+};
+
+import zir.rec.types.{EulerMemberSpec, EulerOpKind, EulerTourPlan};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Returns `xs[k..]`, or `[]` when [xs] is shorter than [k] (Rust would panic there).
+///
+/// ## Params
+/// - [xs]: Values.
+/// - [k]: Start index.
+///
+/// ## Returns
+/// The tail.
+rec_tail_from(xs: [ValueId], k: int) -> [ValueId] = if xs.len > k then xs.slice(k, xs.len) else [];
+
+/// Emits one member's `atom -> variant index` map (empty for two or fewer variants).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [member]: Member.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, map_value)`.
+local emit_member_tag_map(
+  em: RecEmitter,
+  region: RegionId,
+  member: EulerMemberSpec,
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  // Two-variant members dispatch on `#atomIs`, so their maps stay empty.
+  n = if member.variants.len <= 2 then 0 else member.variants.len;
+  (em_kv, kv_args) = loop vidx {
+    initial e = em;
+    initial acc: [ValueId] = [];
+    while vidx < n;
+    (e', acc') = match member.variants[vidx] {
+      #outOfBounds -> (e, acc),
+      variant -> {
+        // Key: the variant tag atom; value: its index.
+        tag_f = pure_fact(#atomSym(variant.tag), #constant(1));
+        (e1, k) = rec_emit_const(e, region, #atom(variant.tag), tag_f, span);
+        (e2, v) = rec_emit_const(e1, region, #int(vidx), tys.int_f, span);
+        (e2, acc.push(k).push(v))
+      },
+    };
+    (e, acc)
+  };
+  rec_emit_prim(em_kv, region, #mapMake, kv_args, tys.tag_map_f, span)
+}
+
+/// Emits the array of per-member tag maps (Rust `build_member_tag_maps`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [plan]: Plan.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, tag_maps_value)`.
+local build_member_tag_maps(
+  em: RecEmitter,
+  region: RegionId,
+  plan: EulerTourPlan,
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  (em1, maps) = loop i {
+    initial e = em;
+    initial acc: [ValueId] = [];
+    while i < plan.members.len;
+    (e', acc') = match plan.members[i] {
+      #outOfBounds -> (e, acc),
+      member -> {
+        (e1, mv) = emit_member_tag_map(e, region, member, tys, span);
+        (e1, acc.push(mv))
+      },
+    };
+    (e, acc)
+  };
+  rec_emit_prim(em1, region, #arrayMake, maps, tys.tag_maps_f, span)
+}
+
+/// Emits the constant-stack `Theta`-loop driver calling [enter_fn] and [exit_fn] (Rust `build_driver_fn`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [plan]: Plan.
+/// - [tys]: Carrier facts.
+/// - [enter_fn]: Enter-phase helper.
+/// - [exit_fn]: Exit-phase helper.
+/// - [it]: StringInterner.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, interner, driver_fn)`.
+build_driver_fn(
+  em: RecEmitter,
+  plan: EulerTourPlan,
+  tys: EulerTypes,
+  enter_fn: FuncId,
+  exit_fn: FuncId,
+  it: StringInterner,
+  span: Span,
+) -> (RecEmitter, StringInterner, FuncId) {
+  (it1, fname) = interner_intern(it, "__zed_rec_euler_driver");
+  (it2, root_sym) = interner_intern(it1, "root");
+  (cspecs, it3) = callable_param_specs(plan.op_kind, tys, it2);
+  params: [ParamSpec] = [param_spec_named(root_sym, tys.node_f)].concat(cspecs);
+  (e0, fid, body, p) = rec_begin_function(em, fname, params, true, span);
+  root = get_int(p, 0, 0);
+  callables = rec_tail_from(p, 1);
+  // Initial work stack holds one enter frame (0, root_member, root, 0).
+  (e1, zero) = rec_emit_const(e0, body, #int(0), tys.int_f, span);
+  (e2, root_m) = rec_emit_const(e1, body, #int(plan.root_member), tys.int_f, span);
+  (e3, init_frame) = rec_emit_prim(e2, body, #tupleMake, [zero, root_m, root, zero], tys.frame_f, span);
+  (e4, work0) = rec_emit_prim(e3, body, #arrayMake, [init_frame], tys.work_f, span);
+  (e5, res0) = rec_emit_prim(e4, body, #arrayMake, [], tys.res_stack_f, span);
+  (e6, tag_maps) = build_member_tag_maps(e5, body, plan, tys, span);
+  (e7, theta_body) = build_theta_body(e6, plan.op_kind, tys, enter_fn, exit_fn, span);
+  carried = [work0, res0, tag_maps].concat(callables);
+  loop_facts = [tys.work_f, tys.res_stack_f, tys.tag_maps_f].concat(callable_facts(plan.op_kind, tys));
+  (e8, loop_out) = rec_emit_theta(e7, body, theta_body, carried, loop_facts, span);
+  // The final result is the sole element left on the result stack.
+  (e9, final_val) = rec_emit_prim(e8, body, #arrayGet, [get_int(loop_out, 1, 0), zero], tys.res_elem_f, span);
+  (rec_set_region_results(e9, body, [final_val]), it3, fid)
+}
+
+/// Emits the `Theta` body: pop a frame, dispatch on its phase, and continue while work remains (Rust
+/// `build_theta_body`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [op]: Operation kind.
+/// - [tys]: Carrier facts.
+/// - [enter_fn]: Enter-phase helper.
+/// - [exit_fn]: Exit-phase helper.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, body_region)`.
+local build_theta_body(
+  em: RecEmitter,
+  op: EulerOpKind,
+  tys: EulerTypes,
+  enter_fn: FuncId,
+  exit_fn: FuncId,
+  span: Span,
+) -> (RecEmitter, RegionId) {
+  cfs = callable_facts(op, tys);
+  specs = [
+    param_spec_new(tys.work_f),
+    param_spec_new(tys.res_stack_f),
+    param_spec_new(tys.tag_maps_f),
+  ].concat(
+    loop i {
+      initial acc: [ParamSpec] = [];
+      while i < cfs.len;
+      acc' = match cfs[i] { #outOfBounds -> acc, cf -> acc.push(param_spec_new(cf)) };
+      acc
+    },
+  );
+  (e0, body, p) = rec_create_region(em, #thetaBody, specs);
+  work = get_int(p, 0, 0);
+  res_stack = get_int(p, 1, 0);
+  tag_maps = get_int(p, 2, 0);
+  callables = rec_tail_from(p, 3);
+  (e1, fr) = pop_work_frame(e0, body, work, tys, span);
+  // fr = [work_rest, phase, member_idx, node, cached_tag_idx].
+  (e2, zero) = rec_emit_const(e1, body, #int(0), tys.int_f, span);
+  (e3, is_exit) = rec_emit_prim(e2, body, #ne, [get_int(fr, 1, 0), zero], tys.bool_f, span);
+  forwarded = [
+    get_int(fr, 0, 0),
+    res_stack,
+    get_int(fr, 3, 0),
+    get_int(fr, 2, 0),
+    get_int(fr, 4, 0),
+    tag_maps,
+  ].concat(callables);
+  (e4, step_out) = emit_theta_dispatch_gamma(e3, body, op, is_exit, forwarded, tys, enter_fn, exit_fn, span);
+  // Continue while the work stack is non-empty.
+  (e5, work_len) = rec_emit_prim(e4, body, #arrayLen, [get_int(step_out, 0, 0)], tys.int_f, span);
+  (e6, cont) = rec_emit_prim(e5, body, #gt, [work_len, zero], tys.bool_f, span);
+  results = [cont, get_int(step_out, 0, 0), get_int(step_out, 1, 0), tag_maps].concat(callables);
+  (rec_set_region_results(e6, body, results), body)
+}
+
+/// Pops the top work frame and unpacks its four fields (Rust `pop_work_frame`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [b]: Enclosing region.
+/// - [work]: Work stack value.
+/// - [tys]: Carrier facts.
+/// - [sp]: Source span.
+///
+/// ## Returns
+/// `(emitter, [rest, phase, member_idx, node, tag_idx])`.
+local pop_work_frame(em: RecEmitter, b: RegionId, work: ValueId, tys: EulerTypes, sp: Span) -> (
+  RecEmitter,
+  [ValueId],
+) {
+  pop_f = pure_fact(#tuple([tys.work_f.ty, tys.frame_f.ty]), #constant(1));
+  (e1, popped) = rec_emit_prim(em, b, #arrayPop, [work], pop_f, sp);
+  (e2, rest) = rec_emit_prim(e1, b, #tupleGet(0), [popped], tys.work_f, sp);
+  (e3, fr) = rec_emit_prim(e2, b, #tupleGet(1), [popped], tys.frame_f, sp);
+  (e4, ph) = rec_emit_prim(e3, b, #tupleGet(0), [fr], tys.int_f, sp);
+  (e5, mid) = rec_emit_prim(e4, b, #tupleGet(1), [fr], tys.int_f, sp);
+  (e6, nd) = rec_emit_prim(e5, b, #tupleGet(2), [fr], tys.node_f, sp);
+  (e7, tidx) = rec_emit_prim(e6, b, #tupleGet(3), [fr], tys.int_f, sp);
+  (e7, [rest, ph, mid, nd, tidx])
+}
+
+/// Emits the two-way phase `Gamma`: branch 0 calls [enter_fn], branch 1 calls [exit_fn] (Rust
+/// `emit_theta_dispatch_gamma`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [body]: Enclosing `Theta` body.
+/// - [op]: Operation kind.
+/// - [is_exit]: Phase selector.
+/// - [forwarded]: `[work, res, node, member_idx, tag_idx, tag_maps, callables...]`.
+/// - [tys]: Carrier facts.
+/// - [enter_fn]: Enter-phase helper.
+/// - [exit_fn]: Exit-phase helper.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, [work, res_stack])`.
+local emit_theta_dispatch_gamma(
+  em: RecEmitter,
+  body: RegionId,
+  op: EulerOpKind,
+  is_exit: ValueId,
+  forwarded: [ValueId],
+  tys: EulerTypes,
+  enter_fn: FuncId,
+  exit_fn: FuncId,
+  span: Span,
+) -> (RecEmitter, [ValueId]) {
+  // Branch parameters mirror [forwarded]: six carrier facts, then the callable tables.
+  fwd_facts = [tys.work_f, tys.res_stack_f, tys.node_f, tys.int_f, tys.int_f, tys.tag_maps_f].concat(
+    callable_facts(op, tys),
+  );
+  fwd_specs = loop i {
+    initial acc: [ParamSpec] = [];
+    while i < fwd_facts.len;
+    acc' = match fwd_facts[i] { #outOfBounds -> acc, f -> acc.push(param_spec_new(f)) };
+    acc
+  };
+  // Enter branch: enter_fn(work, node, member_idx, tag_maps) -> work; res passes through.
+  (e0, br_enter, pe) = rec_create_region(em, #gammaBranch, fwd_specs);
+  enter_args = [get_int(pe, 0, 0), get_int(pe, 2, 0), get_int(pe, 3, 0), get_int(pe, 5, 0)];
+  (e1, enter_work) = rec_emit_apply(e0, br_enter, #direct(enter_fn), enter_args, [tys.work_f], span);
+  e2 = rec_set_region_results(e1, br_enter, [get_int(enter_work, 0, 0), get_int(pe, 1, 0)]);
+  // Exit branch: exit_fn(res, node, member_idx, tag_idx, callables...) -> res; work passes through.
+  (e3, br_exit, px) = rec_create_region(e2, #gammaBranch, fwd_specs);
+  exit_args = [get_int(px, 1, 0), get_int(px, 2, 0), get_int(px, 3, 0), get_int(px, 4, 0)].concat(
+    rec_tail_from(px, 6),
+  );
+  (e4, exit_res) = rec_emit_apply(e3, br_exit, #direct(exit_fn), exit_args, [tys.res_stack_f], span);
+  e5 = rec_set_region_results(e4, br_exit, [get_int(px, 0, 0), get_int(exit_res, 0, 0)]);
+  rec_emit_gamma(e5, body, is_exit, forwarded, [br_enter, br_exit], [tys.work_f, tys.res_stack_f], span)
+}

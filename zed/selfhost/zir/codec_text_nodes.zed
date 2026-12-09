@@ -1,0 +1,215 @@
+//! S-expression text writers for RVSDG node kinds, primitive operators, gamma branch lists, and `#elseHandle`
+//! arm tables.
+//!
+//! Mirrors `write_node_kind`, `write_par_node_text`, `write_gamma_text`, `write_else_handle_text`, and
+//! `write_prim_op` from `crates/zed-zir/src/codec_text_ops.rs` in pure `SyntaxMode::DotAssign`. Leaf literal
+//! formatters live in `zir.codec_text_lit`.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_ops.rs
+
+import zir.codec_text_lit.{format_escaped_str};
+
+import zir.error.{CodecError};
+
+import zir.intrinsics.{intrinsic_canonical_name};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, PrimOp};
+
+import zir.par_bool.{write_par_bool_text};
+
+import zir.par_fork_codec.{write_dag_schedule_text, write_par_fork_text};
+
+import zir.prim_meta.{prim_simple_meta};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import num.error.{int_dec_str};
+
+import zir.ir_ids.{RegionId};
+
+/// Formats a primitive operator [op] as its canonical S-expression token sequence.
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_prim_op`: simple operators print their table name;
+/// payload-carrying operators print the keyword followed by their operand.
+///
+/// ## Params
+/// - [op]: Primitive operator.
+/// - [it]: String interner for atom, field, and intrinsic names.
+///
+/// ## Returns
+/// Operator text without surrounding parentheses.
+write_prim_op(op: PrimOp, it: StringInterner) -> Utf8String {
+  match prim_simple_meta(op) {
+    #none -> {
+      // Payload-carrying operators fall through to explicit keyword-plus-operand formatting.
+      match op {
+        #tupleGet(idx) -> "tuple-get " ++ int_dec_str(idx),
+        #atomWrap(sym) -> "atom-wrap " ++ format_escaped_str(interner_resolve_or_empty(it, sym)),
+        #atomIs(sym) -> "atom-is " ++ format_escaped_str(interner_resolve_or_empty(it, sym)),
+        #recordGet(sym) -> "record-get " ++ format_escaped_str(interner_resolve_or_empty(it, sym)),
+        #recordWith(sym) -> "record-with " ++ format_escaped_str(interner_resolve_or_empty(it, sym)),
+        #targetHasIntrinsic(id) -> "target-has-intrinsic "
+          ++ format_escaped_str(intrinsic_canonical_name(id)),
+        // Every other operator is covered by the simple-meta table; Rust emits nothing here.
+        _ -> "",
+      }
+    },
+    meta -> meta.name,
+  }
+}
+
+/// Formats `(gamma r.. r..)` for the branch pool span [branches].
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_gamma_text`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [branches]: Branch span into `m.region_pool`.
+///
+/// ## Returns
+/// Gamma node text.
+///
+/// ## Fails
+/// `#validation(#poolRangeOutOfBounds(..))` when [branches] lies outside `m.region_pool`.
+write_gamma_text(m: ZirModule, branches: IdSpan) -> Utf8String | #err(CodecError) {
+  match zir_region_pool_slice(m, branches) {
+    #none -> #err(
+      #validation(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+    ),
+    #some(slice) -> {
+      // Append each branch region handle after the `(gamma` keyword.
+      body = loop i {
+        initial .s = "(gamma";
+        while i < slice.len;
+        s' = s ++ " r" ++ int_dec_str(slice[i] else #outOfBounds -> 0);
+      }.s;
+      body ++ ")"
+    },
+  }
+}
+
+/// Formats `(else-handle r<body> (arms (arm "<atom>" r<h>)..) (default r<d>|none))`.
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_else_handle_text`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [body]: Protected body region.
+/// - [arms]: Arm span into `m.else_arm_pool`.
+/// - [default_arm]: Optional default handler region.
+/// - [it]: String interner for arm atom names.
+///
+/// ## Returns
+/// Else-handle node text.
+///
+/// ## Fails
+/// `#validation(#poolRangeOutOfBounds(..))` when [arms] lies outside `m.else_arm_pool`.
+write_else_handle_text(
+  m: ZirModule,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  it: StringInterner,
+) -> Utf8String | #err(CodecError) {
+  match zir_else_arms(m, arms) {
+    #none -> #err(
+      #validation(#poolRangeOutOfBounds("else_arm_pool", arms.start, arms.len, m.else_arm_pool.len)),
+    ),
+    #some(arm_slice) -> {
+      // Emit each `(arm "<atom>" r<handler>)` entry in pool order.
+      arms_s = loop i {
+        initial .s = "(else-handle r" ++ int_dec_str(body) ++ " (arms";
+        while i < arm_slice.len;
+        arm: ElseArm = arm_slice[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+        atom_s = format_escaped_str(interner_resolve_or_empty(it, arm.atom));
+        s' = s ++ " (arm " ++ atom_s ++ " r" ++ int_dec_str(arm.handler) ++ ")";
+      }.s;
+      // Close the arm list and emit the optional default handler.
+      match default_arm {
+        #some(def) -> arms_s ++ ") (default r" ++ int_dec_str(def) ++ "))",
+        #none -> arms_s ++ ") (default none))",
+      }
+    },
+  }
+}
+
+/// Formats the parallel node kinds (`#parBool`, `#parFork`, `#dagSchedule`).
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_par_node_text`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [kind]: Node kind; non-parallel kinds yield `""`.
+///
+/// ## Returns
+/// Parallel node text.
+///
+/// ## Fails
+/// Propagates branch-pool range errors from the per-kind writers.
+write_par_node_text(m: ZirModule, kind: NodeKind) -> Utf8String | #err(CodecError) {
+  match kind {
+    #parBool(op, full_scan, branches) -> write_par_bool_text(m, op, full_scan, branches),
+    #parFork(join_mode, fork_mode, spec_arm_mask, branches) -> write_par_fork_text(
+      m,
+      join_mode,
+      fork_mode,
+      spec_arm_mask,
+      branches,
+    ),
+    #dagSchedule(fork_mode, chunks, schedule_idx) -> write_dag_schedule_text(
+      m,
+      fork_mode,
+      chunks,
+      schedule_idx,
+    ),
+    // Rust returns `Ok(())` without output for every other kind.
+    _ -> "",
+  }
+}
+
+/// Formats node opcode [kind] as its canonical S-expression.
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_node_kind`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [kind]: Node opcode with structural metadata.
+/// - [it]: String interner.
+///
+/// ## Returns
+/// Node-kind text.
+///
+/// ## Fails
+/// Propagates pool range errors from gamma, parallel, and else-handle writers.
+write_node_kind(m: ZirModule, kind: NodeKind, it: StringInterner) -> Utf8String | #err(CodecError) {
+  match kind {
+    #constVal(cid) -> "(const c" ++ int_dec_str(cid) ++ ")",
+    #prim(op) -> "(prim " ++ write_prim_op(op, it) ++ ")",
+    #lambda(body, pc, rc) -> "(lambda r"
+      ++ int_dec_str(body)
+      ++ " "
+      ++ int_dec_str(pc)
+      ++ " "
+      ++ int_dec_str(rc)
+      ++ ")",
+    #apply(target) -> match target {
+      #direct(fid) -> "(apply direct f" ++ int_dec_str(fid) ++ ")",
+      #indirect -> "(apply indirect)",
+    },
+    #gamma(branches) -> write_gamma_text(m, branches),
+    #parBool(_, _, _) -> write_par_node_text(m, kind),
+    #parFork(_, _, _, _) -> write_par_node_text(m, kind),
+    #dagSchedule(_, _, _) -> write_par_node_text(m, kind),
+    #theta(body) -> "(theta r" ++ int_dec_str(body) ++ ")",
+    #elseHandle(body, arms, default_arm) -> write_else_handle_text(m, body, arms, default_arm, it),
+    #portCall(port, op) -> {
+      // Port operations print their lowercase operation keyword before the port name.
+      op_name = match op { #read -> "read", #push -> "push", #sync -> "sync" };
+      "(port-call " ++ op_name ++ " " ++ format_escaped_str(interner_resolve_or_empty(it, port)) ++ ")"
+    },
+    #loadParam(index) -> "(load-param " ++ int_dec_str(index) ++ ")",
+    #returnNode -> "(return)",
+  }
+}

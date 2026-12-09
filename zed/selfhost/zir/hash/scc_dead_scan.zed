@@ -1,0 +1,175 @@
+//! Region-tree scan that decides whether an SCC member body holds any dead peer call.
+//!
+//! Mirrors `has_any_dead_peer` and `dead_peer_callee` of `crates/zed-zir/src/hash/scc.rs` in pure
+//! `SyntaxMode::DotAssign`. A dead peer call is a direct call to another SCC member that the member's live
+//! walk did not reach. Each region is visited once per stamp, so the scan takes $O(|N| + |R|)$ steps.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc.rs.
+
+import zir.hash.scc_types.{TiedSccScratch};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+import ds.id.{set_int};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import intern.interner.{sym_id};
+
+/// Returns every child region of a node of [kind] in `for_each_child_region` order, skipping an out-of-range
+/// pool span the way the Rust `unwrap_or(&[])` does.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [kind]: Node kind.
+///
+/// ## Returns
+/// Child regions in order.
+all_child_regions(m: ZirModule, kind: NodeKind) -> [RegionId] {
+  no_regions: [RegionId] = [];
+  match kind {
+    #lambda(body, _, _) -> [body],
+    #theta(body) -> [body],
+    #gamma(sp) -> match zir_region_pool_slice(m, sp) { #none -> no_regions, #some(rs) -> rs },
+    #parBool(_, _, sp) -> match zir_region_pool_slice(m, sp) { #none -> no_regions, #some(rs) -> rs },
+    #parFork(_, _, _, sp) -> match zir_region_pool_slice(m, sp) { #none -> no_regions, #some(rs) -> rs },
+    #dagSchedule(_, sp, _) -> match zir_region_pool_slice(m, sp) { #none -> no_regions, #some(rs) -> rs },
+    #elseHandle(body, arms, default_arm) -> {
+      no_arms: [ElseArm] = [];
+      list = match zir_else_arms(m, arms) { #none -> no_arms, #some(xs) -> xs };
+      with_arms = loop i {
+        initial .acc: [RegionId] = [body];
+        while i < list.len;
+        a = list[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+        acc' = acc.push(a.handler);
+      }.acc;
+      match default_arm { #none -> with_arms, #some(d) -> with_arms.push(d) }
+    },
+    _ -> no_regions,
+  }
+}
+
+/// Returns the peer called by node [nid] when it is a direct call to another SCC member that the live walk
+/// did not reach.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::dead_peer_callee`.
+///
+/// ## Params
+/// - [scratch]: Tied-SCC scratch after the live walk.
+/// - [kind]: Kind of [nid].
+/// - [nid]: Node to classify.
+/// - [self_idx]: SCC vertex of the member.
+/// - [stamp]: Live-walk stamp of the member.
+///
+/// ## Returns
+/// `#some(peer)` for a dead peer call, otherwise `#none`.
+local dead_peer_callee(
+  scratch: TiedSccScratch,
+  kind: NodeKind,
+  nid: NodeId,
+  self_idx: int,
+  stamp: int,
+) -> #none | #some(int) {
+  seen = scratch.visited_nodes[nid] else #outOfBounds -> -1;
+  if seen == stamp { #none } else {
+    match kind {
+      #apply(target) -> match target {
+        #direct(callee) -> {
+          p = scratch.comp_index.get(callee) else #notFound -> -1;
+          if p >= 0 && p != self_idx { #some(p) } else { #none }
+        },
+        #indirect -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Scans the nodes of one region for a dead peer call and pushes their child regions.
+///
+/// ## Params
+/// - [scratch]: Tied-SCC scratch.
+/// - [m]: Module.
+/// - [nodes]: Nodes of the region.
+/// - [stk]: Region worklist.
+/// - [self_idx]: SCC vertex of the member.
+/// - [stamp]: Live-walk stamp of the member.
+///
+/// ## Returns
+/// `(updated worklist, true when a dead peer call was found)`.
+local scan_nodes(
+  scratch: TiedSccScratch,
+  m: ZirModule,
+  nodes: [NodeId],
+  stk: [RegionId],
+  self_idx: int,
+  stamp: int,
+) -> ([RegionId], bool) {
+  st = loop i {
+    initial .acc = stk;
+    initial .hit = false;
+    while !hit && i < nodes.len;
+    nid = nodes[i] else #outOfBounds -> -1;
+    no_regions: [RegionId] = [];
+    // An out-of-range node is skipped; a dead peer call ends the scan.
+    (hit_here, kids) = match m.nodes[nid] {
+      #outOfBounds -> (false, no_regions),
+      nd -> match dead_peer_callee(scratch, nd.kind, nid, self_idx, stamp) {
+        #some(_) -> (true, no_regions),
+        #none -> (false, all_child_regions(m, nd.kind)),
+      },
+    };
+    if hit_here {
+      hit' = true;
+    } else {
+      acc' = loop j {
+        initial .a = acc;
+        while j < kids.len;
+        a' = a.push(kids[j] else #outOfBounds -> -1);
+      }.a;
+    };
+  };
+  (st.acc, st.hit)
+}
+
+/// Returns `true` when any region reachable from [root_body] holds a dead peer call.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::has_any_dead_peer`. Each region is visited once per stamp.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [root_body]: Body of the member.
+/// - [self_idx]: SCC vertex of the member.
+/// - [stamp]: Live-walk stamp of the member.
+/// - [scratch]: Tied-SCC scratch.
+///
+/// ## Returns
+/// `(scratch with updated region stamps, dead-peer flag)`.
+has_any_dead_peer(m: ZirModule, root_body: RegionId, self_idx: int, stamp: int, scratch: TiedSccScratch) -> (
+  TiedSccScratch,
+  bool,
+) {
+  no_regions: [RegionId] = [];
+  st = loop {
+    initial .stk: [RegionId] = [root_body];
+    initial .vr = scratch.visited_regions;
+    initial .found = false;
+    while !found && stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> (no_regions, -1);
+    // An out-of-range region reads as already visited and is skipped.
+    seen = vr[rid] else #outOfBounds -> stamp;
+    if seen == stamp || rid >= m.regions.len {
+      stk' = rest;
+    } else {
+      vr' = set_int(vr, rid, stamp);
+      no_nodes: [NodeId] = [];
+      nodes = match m.regions[rid] { #outOfBounds -> no_nodes, reg -> reg.nodes };
+      (stk2, hit) = scan_nodes(scratch, m, nodes, rest, self_idx, stamp);
+      stk' = stk2;
+      found' = hit;
+    };
+  };
+  (scratch with { visited_regions = st.vr }, st.found)
+}

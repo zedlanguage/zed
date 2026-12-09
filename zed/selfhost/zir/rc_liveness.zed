@@ -1,0 +1,451 @@
+//! Iterative $O((V + E) \log D)$ backward demand and last-use analysis over RVSDG regions.
+//!
+//! Mirrors: crates/zed-zir/src/rc_liveness.rs
+//!
+//! Mirrors `crates/zed-zir/src/rc_liveness.rs` 1-to-1 in pure `SyntaxMode::DotAssign`. Computes deterministic
+//! topological node schedules (including intra-region dependencies induced by child-region `top_captures`),
+//! per-region live-in/live-out summaries, sparse outer-region captures, and exact [LastUseSite] positions for
+//! every `ValueId` in a [ZirModule].
+
+import zir.error.{ZirError};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.rc_liveness.order.{
+  collect_child_regions_raw,
+  for_each_local_producer_tree,
+  compute_region_order,
+  compute_region_postorder,
+};
+
+import zir.rc_liveness.tree.{
+  RegionTreeIndex,
+  region_tree_build,
+  region_tree_collect_child_uses_for_tracked,
+  region_tree_depth_of,
+  region_tree_outer_live_in,
+  region_tree_parent_of,
+  region_tree_subtree_uses,
+  region_tree_tin_of,
+  region_tree_top_captures,
+  region_tree_tout_of,
+};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_liveness.tree_sort.{ChildTrackedUses};
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_remove, bitset_with_capacity};
+
+import ds.id.{fill_bools, fill_ints, set_bool};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Final reference point of a `ValueId` within its defining region.
+///
+/// ## Variants
+/// - [#unused]: Value is never referenced inside its defining region or its results.
+/// - [#node]: Value is last referenced by `(node, pos)` in `RegionLiveness.node_order`.
+/// - [#regionExit]: Value is yielded in `region.results` and stays live until exit.
+type LastUseSite = #unused | #node(NodeId, int) | #regionExit;
+
+/// Per-region backward liveness summary and canonical topological node schedule.
+///
+/// ## Fields
+/// - [node_order]: Topological execution order of nodes owned by this region.
+/// - [live_in_params]: Bit `i` is set iff `region.params[i]` is demanded in this subtree.
+/// - [outer_live_in]: Sorted, deduplicated outer-region values referenced in this subtree.
+/// - [live_out]: Deduplicated values yielded by `region.results`.
+struct RegionLiveness {
+  node_order: [NodeId],
+  live_in_params: BitSet,
+  outer_live_in: [ValueId],
+  live_out: [ValueId],
+}
+
+/// Returns an empty sentinel [RegionLiveness].
+///
+/// ## Returns
+/// Empty [RegionLiveness].
+region_liveness_empty() -> RegionLiveness {
+  RegionLiveness(node_order: [], live_in_params: bitset_with_capacity(0), outer_live_in: [], live_out: [])
+}
+
+/// Complete module-wide liveness and last-use analysis result.
+///
+/// ## Fields
+/// - [regions]: Dense per-region demand summaries indexed by `RegionId`.
+/// - [regions_present]: Presence mask aligned 1-to-1 with [regions].
+/// - [last_use]: Exact [LastUseSite] per `ValueId` within its defining region.
+/// - [region_postorder]: Bottom-up postorder of all regions (children strictly before parents).
+/// - [region_owner]: Owning structural node ID per `RegionId` (`-1` for root regions).
+/// - [tree]: Binary-lifting hierarchy and Euler-tour capture index ($O(E \log D)$).
+struct ModuleLiveness {
+  regions: [RegionLiveness],
+  regions_present: [bool],
+  last_use: [LastUseSite],
+  region_postorder: [RegionId],
+  region_owner: [int],
+  tree: RegionTreeIndex,
+}
+
+/// Returns the [RegionLiveness] summary for [region], or `#none` if absent.
+liveness_region(lv: ModuleLiveness, region: RegionId) -> #none | #some(RegionLiveness) {
+  if region < 0 || region >= lv.regions.len || region >= lv.regions_present.len {
+    #none
+  } else if !(lv.regions_present[region] else #outOfBounds -> false) { #none } else {
+    def_r = region_liveness_empty();
+    #some(lv.regions[region] else #outOfBounds -> def_r)
+  }
+}
+
+/// Returns sorted values defined in `parent(rid)` used inside [rid]'s subtree.
+liveness_top_captures(lv: ModuleLiveness, rid: RegionId) -> [ValueId] {
+  region_tree_top_captures(lv.tree, rid)
+}
+
+/// Returns `true` iff [vid] is referenced anywhere inside [rid]'s subtree ($O(\log \deg)$).
+liveness_region_subtree_uses(lv: ModuleLiveness, rid: RegionId, vid: ValueId) -> bool {
+  region_tree_subtree_uses(lv.tree, rid, vid)
+}
+
+/// Returns the direct parent region of [rid] in the region tree (`#none` for roots).
+liveness_region_parent(lv: ModuleLiveness, rid: RegionId) -> #none | #some(RegionId) {
+  region_tree_parent_of(lv.tree, rid)
+}
+
+/// Returns the nesting depth of [rid] (`0` for root/function regions).
+liveness_region_depth(lv: ModuleLiveness, rid: RegionId) -> int {
+  region_tree_depth_of(lv.tree, rid)
+}
+
+/// Returns the Euler-tour entry/exit interval `(tin, tout)` of [rid].
+liveness_region_tin_tout(lv: ModuleLiveness, rid: RegionId) -> (int, int) {
+  (region_tree_tin_of(lv.tree, rid), region_tree_tout_of(lv.tree, rid))
+}
+
+/// Returns the owning structural `NodeId` of [rid], or `#none` for root regions.
+liveness_region_owner(lv: ModuleLiveness, rid: RegionId) -> #none | #some(NodeId) {
+  if rid < 0 || rid >= lv.region_owner.len { #none } else {
+    ow = lv.region_owner[rid] else #outOfBounds -> -1;
+    if ow < 0 then #none else #some(ow)
+  }
+}
+
+/// Maps direct child regions of [rid] to the tracked outer values used in each child.
+liveness_collect_child_uses_for_tracked(
+  lv: ModuleLiveness,
+  rid: RegionId,
+  tracked: [ValueId],
+) -> [ChildTrackedUses] {
+  region_tree_collect_child_uses_for_tracked(lv.tree, rid, tracked)
+}
+
+/// Returns the [LastUseSite] of [value] within its defining region (`#unused` if absent).
+liveness_last_use(lv: ModuleLiveness, value: ValueId) -> LastUseSite {
+  def_lu: LastUseSite = #unused;
+  if value < 0 || value >= lv.last_use.len { def_lu } else { lv.last_use[value] else #outOfBounds -> def_lu }
+}
+
+/// Returns `true` when [value] stays live strictly after topological position [pos].
+liveness_is_live_after(lv: ModuleLiveness, value: ValueId, pos: int) -> bool {
+  match liveness_last_use(lv, value) { #unused -> false, #node(_, last) -> last > pos, #regionExit -> true }
+}
+
+/// Returns every direct child `RegionId` owned by [kind] in deterministic order.
+collect_child_regions(m: ZirModule, kind: NodeKind) -> [RegionId] | #err(ZirError) {
+  collect_child_regions_raw(m, kind)
+}
+
+/// Returns every local producer `NodeId` in [rid] referenced by [nid] directly or via direct child-region
+/// `top_captures`. Rust passes each producer to a callback; this port returns them as a list instead.
+///
+/// Mirrors `crates/zed-zir/src/rc_liveness.rs::for_each_local_producer`.
+for_each_local_producer(m: ZirModule, rid: RegionId, nid: NodeId, lv: ModuleLiveness) -> [NodeId]
+  | #err(ZirError) {
+  for_each_local_producer_tree(m, rid, nid, lv.tree)
+}
+
+/// Same as [for_each_local_producer]; kept under this name for existing importers.
+collect_local_producers(m: ZirModule, rid: RegionId, nid: NodeId, lv: ModuleLiveness) -> [NodeId]
+  | #err(ZirError) {
+  for_each_local_producer(m, rid, nid, lv)
+}
+
+/// Mutable backward-use recording state threaded linearly across one region.
+///
+/// ## Fields
+/// - [last_use]: Dense `ValueId -> LastUseSite` table.
+/// - [seen]: Reusable seen-value bitset for the current region.
+/// - [touched]: Values marked in [seen] for `O(|touched|)` cleanup.
+local struct UseScanState { last_use: [LastUseSite], seen: BitSet, touched: [ValueId] }
+
+/// Updates slot [idx] of [xs] to [val] at `RC=1` without capturing [xs] in `else`.
+local set_last_use(xs: [LastUseSite], idx: int, val: LastUseSite) -> [LastUseSite] {
+  if idx < 0 || idx >= xs.len { xs } else {
+    empty: [LastUseSite] = [];
+    xs.set(idx, val) else #outOfBounds -> empty
+  }
+}
+
+/// Updates slot [idx] of [xs] to [val] at `RC=1` without capturing [xs] in `else`.
+local set_region_liveness(xs: [RegionLiveness], idx: int, val: RegionLiveness) -> [RegionLiveness] {
+  if idx < 0 || idx >= xs.len { xs } else {
+    empty: [RegionLiveness] = [];
+    xs.set(idx, val) else #outOfBounds -> empty
+  }
+}
+
+/// Records one backward reference to [vid] at [site] during reverse region scan.
+local record_use(m: ZirModule, rid: RegionId, vid: ValueId, site: LastUseSite, st: UseScanState) -> (
+  UseScanState,
+  bool,
+)
+  | #err(ZirError) {
+  if vid < 0 || vid >= m.values.len { #err(#valueOutOfBounds(vid, m.values.len)) } else {
+    (seen2, ins) = bitset_insert(st.seen, vid);
+    if !ins { (st with { seen = seen2 }, false) } else {
+      def_v: ValueDef = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+      vdef = m.values[vid] else #outOfBounds -> def_v;
+      lu2 = if vdef.region == rid then set_last_use(st.last_use, vid, site) else st.last_use;
+      (UseScanState(last_use: lu2, seen: seen2, touched: st.touched.push(vid)), true)
+    }
+  }
+}
+
+/// Records a batch of referenced values [vals] at [site].
+local record_use_list(
+  m: ZirModule,
+  rid: RegionId,
+  vals: [ValueId],
+  site: LastUseSite,
+  st: UseScanState,
+) -> UseScanState | #err(ZirError) {
+  res = loop i {
+    initial .cur = st;
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while i < vals.len && !failed;
+    vid = vals[i] else #outOfBounds -> -1;
+    match record_use(m, rid, vid, site, cur) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      (next_st, _) -> {
+        cur' = next_st;
+      },
+    };
+  };
+  if res.failed then #err(res.err) else res.cur
+}
+
+/// Records direct inputs, `#loadParam` target, and child `top_captures` of [nid].
+local record_node_uses(
+  m: ZirModule,
+  rid: RegionId,
+  reg: Region,
+  nid: NodeId,
+  site: LastUseSite,
+  tree: RegionTreeIndex,
+  st: UseScanState,
+) -> UseScanState | #err(ZirError) {
+  if nid < 0 || nid >= m.nodes.len { #err(#nodeOutOfBounds(nid, m.nodes.len)) } else {
+    def_nd: Node = def_empty_node();
+    empty_v: [ValueId] = [];
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    in_vals = match zir_node_inputs(m, nid) { #none -> empty_v, #some(vs) -> vs };
+    match record_use_list(m, rid, in_vals, site, st) {
+      #err(e) -> #err(e),
+      st1 -> {
+        // Account for `#loadParam(index)` referencing `region.params[index]`.
+        st2_res = match nd.kind {
+          #loadParam(idx) -> if idx >= 0 && idx < reg.params.len {
+            pv = reg.params[idx] else #outOfBounds -> -1;
+            match record_use(m, rid, pv, site, st1) { #err(e) -> #err(e), (s2, _) -> s2 }
+          } else { st1 },
+          _ -> st1,
+        };
+        match st2_res {
+          #err(e) -> #err(e),
+          st2 -> match collect_child_regions_raw(m, nd.kind) {
+            #err(e) -> #err(e),
+            kids -> {
+              kres = loop ki {
+                initial .cur = st2;
+                initial .failed = false;
+                initial .err: ZirError = #emptyGraph;
+                while ki < kids.len && !failed;
+                ch = kids[ki] else #outOfBounds -> -1;
+                match record_use_list(m, rid, region_tree_top_captures(tree, ch), site, cur) {
+                  #err(e) -> {
+                    failed' = true;
+                    err' = e;
+                  },
+                  next_st -> {
+                    cur' = next_st;
+                  },
+                };
+              };
+              if kres.failed then #err(kres.err) else kres.cur
+            },
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Runs the reverse demand and last-use pass over one region [rid].
+local analyze_single_region(
+  m: ZirModule,
+  rid: RegionId,
+  node_order: [NodeId],
+  tree: RegionTreeIndex,
+  st: UseScanState,
+) -> (RegionLiveness, UseScanState) | #err(ZirError) {
+  if rid < 0 || rid >= m.regions.len { #err(#regionOutOfBounds(rid, m.regions.len)) } else {
+    def_reg: Region = def_empty_region();
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    // Mark `region.results` live until `#regionExit`, deduplicating into `live_out`.
+    rres = loop i {
+      initial .cur = st;
+      initial .live_out: [ValueId] = [];
+      initial .failed = false;
+      initial .err: ZirError = #emptyGraph;
+      while i < reg.results.len && !failed;
+      rv = reg.results[i] else #outOfBounds -> -1;
+      match record_use(m, rid, rv, #regionExit, cur) {
+        #err(e) -> {
+          failed' = true;
+          err' = e;
+        },
+        (next_st, added) -> {
+          cur' = next_st;
+          if added {
+            live_out' = live_out.push(rv);
+          };
+        },
+      };
+    };
+    if rres.failed { #err(rres.err) } else {
+      // Sweep `node_order` in reverse so the first visit of each value is its last use.
+      nlen = node_order.len;
+      nres = loop i {
+        initial .cur = rres.cur;
+        initial .failed = false;
+        initial .err: ZirError = #emptyGraph;
+        while i < nlen && !failed;
+        pos = nlen - 1 - i;
+        nid = node_order[pos] else #outOfBounds -> -1;
+        match record_node_uses(m, rid, reg, nid, #node(nid, pos), tree, cur) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          next_st -> {
+            cur' = next_st;
+          },
+        };
+      };
+      if nres.failed { #err(nres.err) } else {
+        // Compute demanded `live_in_params` bitset before clearing `seen` in `O(|touched|)`.
+        live_in_params = loop idx {
+          initial .bs = bitset_with_capacity(reg.params.len);
+          while idx < reg.params.len;
+          pv = reg.params[idx] else #outOfBounds -> -1;
+          if bitset_contains(nres.cur.seen, pv) {
+            (b2, _) = bitset_insert(bs, idx);
+            bs' = b2;
+          };
+        }.bs;
+        cleared_seen = loop ti {
+          initial .s = nres.cur.seen;
+          while ti < nres.cur.touched.len;
+          (s2, _) = bitset_remove(s, nres.cur.touched[ti] else #outOfBounds -> -1);
+          s' = s2;
+        }.s;
+        summary = RegionLiveness(
+          node_order:,
+          live_in_params:,
+          outer_live_in: region_tree_outer_live_in(tree, rid),
+          live_out: rres.live_out,
+        );
+        (summary, UseScanState(last_use: nres.cur.last_use, seen: cleared_seen, touched: []))
+      }
+    }
+  }
+}
+
+/// Runs iterative $O((V + E) \log D)$ backward liveness and last-use analysis across a validated [ZirModule].
+///
+/// Mirrors `crates/zed-zir/src/rc_liveness.rs::analyze_liveness`.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+///
+/// ## Returns
+/// Complete [ModuleLiveness] or `#err(ZirError)`.
+analyze_liveness(m: ZirModule) -> ModuleLiveness | #err(ZirError) {
+  match compute_region_postorder(m) {
+    #err(e) -> #err(e),
+    po -> {
+      tree = region_tree_build(m, po.region_owner, po.child_links, po.roots);
+      r_count = m.regions.len;
+      v_count = m.values.len;
+      init_regs = loop i {
+        initial .acc: [RegionLiveness] = [];
+        while i < r_count;
+        acc' = acc.push(region_liveness_empty());
+      }.acc;
+      init_lu = loop i {
+        initial .acc: [LastUseSite] = [];
+        while i < v_count;
+        acc' = acc.push(#unused);
+      }.acc;
+      st0 = UseScanState(last_use: init_lu, seen: bitset_with_capacity(v_count), touched: []);
+      fin = loop pi {
+        initial .regs = init_regs;
+        initial .present = fill_bools(r_count, false);
+        initial .lp = fill_ints(m.nodes.len, -1);
+        initial .st = st0;
+        initial .failed = false;
+        initial .err: ZirError = #emptyGraph;
+        while pi < po.postorder.len && !failed;
+        rid = po.postorder[pi] else #outOfBounds -> -1;
+        match compute_region_order(m, rid, tree, lp) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          (order, lp_next) -> {
+            lp' = lp_next;
+            match analyze_single_region(m, rid, order, tree, st) {
+              #err(e) -> {
+                failed' = true;
+                err' = e;
+              },
+              (summary, st_next) -> {
+                regs' = set_region_liveness(regs, rid, summary);
+                present' = set_bool(present, rid, true);
+                st' = st_next;
+              },
+            };
+          },
+        };
+      };
+      if fin.failed { #err(fin.err) } else {
+        ModuleLiveness(
+          regions: fin.regs,
+          regions_present: fin.present,
+          last_use: fin.st.last_use,
+          region_postorder: po.postorder,
+          region_owner: po.region_owner,
+          tree:,
+        )
+      }
+    },
+  }
+}

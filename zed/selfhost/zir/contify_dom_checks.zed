@@ -1,0 +1,450 @@
+//! Closing refinement, lexical capture dominance checks, and port-state group rejection passes supporting
+//! Fluet-Weeks dominator contification.
+//!
+//! Mirrors: crates/zed-zir/src/contify_dom.rs (`compute_root_anchors`, `mark_unknown_callee_args_escaped`,
+//! `propagate_closing_refinement`, `validate_group_scopes`, `captures_dominate_place`).
+
+import zir.contify_types.{
+  ContifySkipReason,
+  FlowAnalysis,
+  LambdaInfo,
+  OptNodeId,
+  OptRegionId,
+  OptSkipReason,
+  SccSummary,
+  TailCallSite,
+  ValFlow,
+};
+
+import zir.contify_types_ops.{region_hierarchy_dominates, rid_idx, vid_idx};
+
+import zir.rc_liveness.{liveness_region};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_node_inputs};
+
+import zir.ir_ops.{IdSpan};
+
+import ds.dom.{Dominators, dom_children};
+
+import ds.id.{fill_ints, node_id, set_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Directed propagation edge in the closing refinement dependency graph.
+///
+/// ## Fields
+/// - [target]: Dependent lambda index disqualified when the source lambda is kept.
+/// - [reason]: Disqualification reason applied to [target].
+local struct DepEdge { target: int, reason: ContifySkipReason }
+
+/// Returns bounds-checked input values for [nid], or a typed empty `[ValueId]`.
+local node_ins_or_empty(m: ZirModule, nid: NodeId) -> [ValueId] {
+  empty_vs: [ValueId] = [];
+  match zir_node_inputs(m, nid) { #none -> empty_vs, #some(vs) -> vs }
+}
+
+/// Synthetic fallback [LambdaInfo] used strictly for total bounds-checked reads.
+local default_lambda() -> LambdaInfo {
+  LambdaInfo(idx: 0, node: 0, owner_region: 0, body: 0, output_val: 0, param_count: 0, result_count: 0)
+}
+
+/// Synthetic fallback [TailCallSite] used strictly for total bounds-checked reads.
+local default_call() -> TailCallSite {
+  TailCallSite(apply_node: 0, region: 0, caller: #func(0), target: 0)
+}
+
+/// Helper returning `true` iff [opt] is `#none`.
+local opt_skip_is_none(opt: OptSkipReason) -> bool {
+  match opt { #none -> true, _ -> false }
+}
+
+/// Updates slot [idx] of `[OptSkipReason]` without creating an `RC=2` fallback copy.
+local set_skip(xs: [OptSkipReason], idx: int, val: OptSkipReason) -> [OptSkipReason] {
+  empty_sk: [OptSkipReason] = [];
+  if idx < 0 || idx >= xs.len { xs } else { xs.set(idx, val) else #outOfBounds -> empty_sk }
+}
+
+/// Computes the child directly below [root] dominating each reachable vertex in `O(V)`.
+///
+/// Mirrors `contify_dom::compute_root_anchors`.
+///
+/// ## Params
+/// - [dom]: Dominator tree of the continuation graph `G_cont`.
+/// - [root]: Synthetic continuation-graph root vertex (`0`).
+/// - [total_v]: Total vertex count in `G_cont`.
+///
+/// ## Returns
+/// Anchor array indexed by vertex (`-1` when unreachable from [root]).
+compute_root_anchors(dom: Dominators, root: int, total_v: int) -> [int] {
+  empty_ints: [int] = [];
+  root_kids = dom_children(dom, node_id(root));
+  // Seed each direct child of `root` as its own anchor and walk its dominator subtree.
+  seeded = loop i {
+    initial .anc = fill_ints(total_v, -1);
+    initial .sn: [int] = [];
+    initial .sa: [int] = [];
+    while i < root_kids.len;
+    ch = (root_kids[i] else #outOfBounds -> node_id(-1)).raw;
+    if ch >= 0 && ch < total_v {
+      anc' = set_int(anc, ch, ch);
+      sn' = sn.push(ch);
+      sa' = sa.push(ch);
+    };
+  };
+  loop {
+    initial .anc = seeded.anc;
+    initial sn = seeded.sn;
+    initial sa = seeded.sa;
+    while sn.len > 0;
+    (sn1, u) = sn.pop() else #empty -> (empty_ints, 0);
+    (sa1, cur_a) = sa.pop() else #empty -> (empty_ints, -1);
+    kids = dom_children(dom, node_id(u));
+    step = loop i {
+      initial .a = anc;
+      initial .nsn = sn1;
+      initial .nsa = sa1;
+      while i < kids.len;
+      c = (kids[i] else #outOfBounds -> node_id(-1)).raw;
+      if c >= 0 && c < total_v {
+        a' = set_int(a, c, cur_a);
+        nsn' = nsn.push(c);
+        nsa' = nsa.push(cur_a);
+      };
+    };
+    anc' = step.a;
+    sn' = step.nsn;
+    sa' = step.nsa;
+  }.anc
+}
+
+/// Marks any local lambda passed as an argument to an indirect `Apply` with an unresolved callee as
+/// `#escapes`.
+///
+/// Mirrors `contify_dom::mark_unknown_callee_args_escaped`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [flow]: Stage 1 flow analysis.
+/// - [skip_reason]: Mutable skip-reason table.
+///
+/// ## Returns
+/// Updated skip-reason table.
+mark_unknown_callee_args_escaped(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  skip_reason: [OptSkipReason],
+) -> [OptSkipReason] {
+  def_nd: Node = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_vf: ValFlow = #none;
+  def_sr: OptSkipReason = #none;
+  loop nid {
+    initial .sk = skip_reason;
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    is_ind = match nd.kind { #apply(t) -> match t { #indirect -> true, _ -> false }, _ -> false };
+    if is_ind {
+      ins = node_ins_or_empty(m, nid);
+      if ins.len > 0 {
+        callee = ins[0] else #outOfBounds -> 0;
+        callee_known = match flow.val_flow[vid_idx(callee)] else #outOfBounds -> def_vf {
+          #lambda(_) -> true,
+          _ -> false,
+        };
+        if !callee_known {
+          sk1 = loop k {
+            initial .cur = sk;
+            while k + 1 < ins.len;
+            arg = ins[k + 1] else #outOfBounds -> 0;
+            a_idx = match flow.val_flow[vid_idx(arg)] else #outOfBounds -> def_vf {
+              #lambda(l) -> l,
+              _ -> -1,
+            };
+            if a_idx >= 0 && opt_skip_is_none(cur[a_idx] else #outOfBounds -> def_sr) {
+              cur' = set_skip(cur, a_idx, #some(#escapes));
+            };
+          }.cur;
+          sk' = sk1;
+        };
+      };
+    };
+  }.sk
+}
+
+/// Appends one [DepEdge] onto adjacency bucket `deps[src]` without `RC=2` copy.
+local push_dep(deps: [[DepEdge]], src: int, edge: DepEdge) -> [[DepEdge]] {
+  empty_row: [DepEdge] = [];
+  empty_grid: [[DepEdge]] = [];
+  if src < 0 || src >= deps.len { deps } else {
+    row = deps[src] else #outOfBounds -> empty_row;
+    // Clear the slot first so `row` is uniquely owned and the push below runs in place.
+    cleared = deps.set(src, empty_row) else #outOfBounds -> empty_grid;
+    cleared.set(src, row.push(edge)) else #outOfBounds -> empty_grid
+  }
+}
+
+/// Builds the closing-refinement dependency graph over local lambdas in `O(V + E)`.
+///
+/// Edges record: (1) closures captured by a lambda, (2) closures passed as arguments to a lambda, and (3)
+/// non-lexically-dominated tail calls between lambdas.
+local build_closing_deps(m: ZirModule, flow: FlowAnalysis) -> [[DepEdge]] {
+  l_count = flow.lambdas.len;
+  empty_row: [DepEdge] = [];
+  deps0 = loop i {
+    initial .acc: [[DepEdge]] = [];
+    while i < l_count;
+    acc' = acc.push(empty_row);
+  }.acc;
+  def_lam: LambdaInfo = default_lambda();
+  def_vf: ValFlow = #none;
+  // 1. Capture dependencies: kept lambda `lam` forces every captured lambda `c` to escape.
+  deps1 = loop i {
+    initial .d = deps0;
+    while i < l_count;
+    lam = flow.lambdas[i] else #outOfBounds -> def_lam;
+    ins = node_ins_or_empty(m, lam.node);
+    d1 = loop k {
+      initial .cur = d;
+      while k < ins.len;
+      cap = ins[k] else #outOfBounds -> 0;
+      c_idx = match flow.val_flow[vid_idx(cap)] else #outOfBounds -> def_vf { #lambda(c) -> c, _ -> -1 };
+      if c_idx >= 0 {
+        cur' = push_dep(cur, lam.idx, DepEdge(target: c_idx, reason: #escapes));
+      };
+    }.cur;
+    d' = d1;
+  }.d;
+  // 2. Argument dependencies: kept callee `t` forces every lambda argument `a` to escape.
+  def_nd: Node = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  deps2 = loop nid {
+    initial .d = deps1;
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    is_ind = match nd.kind { #apply(t) -> match t { #indirect -> true, _ -> false }, _ -> false };
+    if is_ind {
+      ins = node_ins_or_empty(m, nid);
+      if ins.len > 0 {
+        callee = ins[0] else #outOfBounds -> 0;
+        t_idx = match flow.val_flow[vid_idx(callee)] else #outOfBounds -> def_vf { #lambda(t) -> t, _ -> -1 };
+        if t_idx >= 0 {
+          d1 = loop k {
+            initial .cur = d;
+            while k + 1 < ins.len;
+            arg = ins[k + 1] else #outOfBounds -> 0;
+            a_idx = match flow.val_flow[vid_idx(arg)] else #outOfBounds -> def_vf {
+              #lambda(a) -> a,
+              _ -> -1,
+            };
+            if a_idx >= 0 {
+              cur' = push_dep(cur, t_idx, DepEdge(target: a_idx, reason: #escapes));
+            };
+          }.cur;
+          d' = d1;
+        };
+      };
+    };
+  }.d;
+  // 3. Cross-scope tail-call dependencies: kept caller `c` breaks non-dominated callee `target`.
+  def_call: TailCallSite = default_call();
+  loop i {
+    initial .d = deps2;
+    while i < flow.tail_calls.len;
+    call = flow.tail_calls[i] else #outOfBounds -> def_call;
+    c_idx = match call.caller { #lambda(c) -> c, #func(_) -> -1 };
+    if c_idx >= 0 {
+      caller_body = (flow.lambdas[c_idx] else #outOfBounds -> def_lam).body;
+      target_owner = (flow.lambdas[call.target] else #outOfBounds -> def_lam).owner_region;
+      if !region_hierarchy_dominates(flow.hierarchy, caller_body, target_owner) {
+        d' = push_dep(d, c_idx, DepEdge(target: call.target, reason: #multipleContinuations));
+      };
+    };
+  }.d
+}
+
+/// Monotone `O(V + E)` closing refinement propagating kept-lambda disqualifications.
+///
+/// Mirrors `contify_dom::propagate_closing_refinement`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [flow]: Stage 1 flow analysis.
+/// - [skip_reason]: Current skip-reason table.
+///
+/// ## Returns
+/// Updated skip-reason table closed under all capture/argument/tail-call dependencies.
+propagate_closing_refinement(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  skip_reason: [OptSkipReason],
+) -> [OptSkipReason] {
+  deps = build_closing_deps(m, flow);
+  def_sr: OptSkipReason = #none;
+  empty_ints: [int] = [];
+  empty_edges: [DepEdge] = [];
+  def_edge: DepEdge = DepEdge(target: -1, reason: #escapes);
+  // Seed worklist with every already-kept lambda index.
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < skip_reason.len;
+    if !opt_skip_is_none(skip_reason[i] else #outOfBounds -> def_sr) {
+      q' = q.push(i);
+    };
+  }.q;
+  loop {
+    initial .sk = skip_reason;
+    initial q = q0;
+    while q.len > 0;
+    (q1, u) = q.pop() else #empty -> (empty_ints, 0);
+    edges = deps[u] else #outOfBounds -> empty_edges;
+    step = loop i {
+      initial .cur = sk;
+      initial .nq = q1;
+      while i < edges.len;
+      e = edges[i] else #outOfBounds -> def_edge;
+      if e.target >= 0 && opt_skip_is_none(cur[e.target] else #outOfBounds -> def_sr) {
+        cur' = set_skip(cur, e.target, #some(e.reason));
+        nq' = nq.push(e.target);
+      };
+    };
+    sk' = step.cur;
+    q' = step.nq;
+  }.sk
+}
+
+/// Checks whether a single captured SSA value [v] dominates [place] and is not produced by [tail] inside
+/// [place].
+local capture_val_dominates(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  v: ValueId,
+  place: RegionId,
+  tail: OptNodeId,
+  skip_reason: [OptSkipReason],
+) -> bool {
+  def_vf: ValFlow = #none;
+  def_sr: OptSkipReason = #none;
+  is_cont_lam = match flow.val_flow[vid_idx(v)] else #outOfBounds -> def_vf {
+    #lambda(c) -> opt_skip_is_none(skip_reason[c] else #outOfBounds -> def_sr),
+    _ -> false,
+  };
+  if is_cont_lam || v < 0 || v >= m.values.len { true } else {
+    def_vd: ValueDef = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+    vd = m.values[v] else #outOfBounds -> def_vd;
+    is_tail_def = vd.region == place
+      && match vd.origin {
+        #nodeOutput(nid, _) -> match tail { #some(tn) -> nid == tn, #none -> false },
+        _ -> false,
+      };
+    region_hierarchy_dominates(flow.hierarchy, vd.region, place) && !is_tail_def
+  }
+}
+
+/// Returns `true` iff every capture and `outer_live_in` value of every lambda in [members] strictly dominates
+/// placement region [place].
+///
+/// Mirrors `contify_dom::captures_dominate_place`.
+captures_dominate_place(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  members: [int],
+  place: RegionId,
+  skip_reason: [OptSkipReason],
+) -> bool {
+  def_tn: OptNodeId = #none;
+  tail = flow.hierarchy.tail_node[rid_idx(place)] else #outOfBounds -> def_tn;
+  def_lam: LambdaInfo = default_lambda();
+  loop i {
+    initial .ok = true;
+    while i < members.len && ok;
+    mid = members[i] else #outOfBounds -> 0;
+    lam = flow.lambdas[mid] else #outOfBounds -> def_lam;
+    caps = node_ins_or_empty(m, lam.node);
+    caps_ok = loop k {
+      initial .all_ok = true;
+      while k < caps.len && all_ok;
+      cv = caps[k] else #outOfBounds -> 0;
+      if !capture_val_dominates(m, flow, cv, place, tail, skip_reason) {
+        all_ok' = false;
+      };
+    }.all_ok;
+    if !caps_ok {
+      ok' = false;
+    } else {
+      empty_vs: [ValueId] = [];
+      outer = match liveness_region(flow.liveness, lam.body) {
+        #some(rl) -> rl.outer_live_in,
+        #none -> empty_vs,
+      };
+      outer_ok = loop k {
+        initial .all_ok = true;
+        while k < outer.len && all_ok;
+        ov = outer[k] else #outOfBounds -> 0;
+        if !capture_val_dominates(m, flow, ov, place, tail, skip_reason) {
+          all_ok' = false;
+        };
+      }.all_ok;
+      if !outer_ok {
+        ok' = false;
+      };
+    };
+  }.ok
+}
+
+/// Validates lexical placement dominance and host tail-node presence for every SCC.
+///
+/// Mirrors `contify_dom::validate_group_scopes`.
+///
+/// ## Returns
+/// Tuple `(updated_skip_reason, rejected_any)`.
+validate_group_scopes(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  scc: SccSummary,
+  place_regions: [OptRegionId],
+  skip_reason: [OptSkipReason],
+) -> ([OptSkipReason], bool) {
+  empty_ints: [int] = [];
+  def_pr: OptRegionId = #none;
+  def_tn: OptNodeId = #none;
+  res = loop c_idx {
+    initial .sk = skip_reason;
+    initial .rejected = false;
+    while c_idx < scc.components.len;
+    members = scc.components[c_idx] else #outOfBounds -> empty_ints;
+    m0 = members[0] else #outOfBounds -> 0;
+    needs_tail = members.len > 1
+      || (scc.in_cycle[m0] else #outOfBounds -> false)
+      || (scc.total_calls[m0] else #outOfBounds -> 0) >= 2;
+    pr = place_regions[c_idx] else #outOfBounds -> def_pr;
+    ok = match pr {
+      #none -> false,
+      #some(place) -> {
+        has_tail = match flow.hierarchy.tail_node[rid_idx(place)] else #outOfBounds -> def_tn {
+          #some(_) -> true,
+          #none -> false,
+        };
+        (!needs_tail || has_tail) && captures_dominate_place(m, flow, members, place, sk)
+      },
+    };
+    if !ok {
+      sk1 = loop k {
+        initial .cur = sk;
+        while k < members.len;
+        mid = members[k] else #outOfBounds -> -1;
+        cur' = set_skip(cur, mid, #some(#scopeConflict));
+      }.cur;
+      sk' = sk1;
+      rejected' = true;
+    };
+  };
+  (res.sk, res.rejected)
+}

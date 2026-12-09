@@ -1,0 +1,271 @@
+//! Structural record primitive handlers (`RecordMake`, `RecordGet`, `RecordWith`) for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/record_ops.zed`).
+//!
+//! Mirrors `emit_record_make_jvp`, `extract_record_key_sym`, `emit_record_get_jvp`, and
+//! `emit_record_with_jvp` from `crates/zed-zir/src/ad_jvp/struct_ops.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/struct_ops.rs.
+
+import zir.ad_jvp.carrier.{tangent_zir_type};
+
+import zir.ad_jvp.jvp_emit.{jb_emit_const_ty, jb_emit_prim_ty, jb_expect_1, jb_expect_2, jb_latch_err};
+
+import zir.ad_jvp.state.{DualOut, DualRes, JvpState, jvp_lookup_dual};
+
+import zir.ad_jvp.types.{JvpError, MalformedOperandErr};
+
+import zir.ad_jvp.zero.{lookup_const_val, materialize_tangent};
+
+import zir.facts.{EdgeFact, ZirRecordField, ZirType};
+
+import zir.ir.{zir_edge_fact};
+
+import intern.interner.{SymId, sym_id};
+
+import span.types.{Span};
+
+/// Fallible symbol-ID extraction result for `RecordMake` key operands.
+///
+/// ## Variants
+/// - [#ok]: extracted field `SymId`.
+/// - [#err]: `#malformedOperand` error when key is not a constant atom.
+local type KeySymRes = #ok(SymId) | #err(JvpError);
+
+/// Extracts the constant atom field key `SymId` from `RecordMake` operand [orig_k].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/struct_ops.rs::extract_record_key_sym` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_k]: source key `ValueId`.
+/// - [orig_nid]: enclosing `NodeId`.
+///
+/// ## Returns
+/// [KeySymRes].
+local extract_record_key_sym(st: JvpState, orig_k: int, orig_nid: int) -> KeySymRes = match lookup_const_val(
+  st.src,
+  orig_k,
+) {
+  #some(cv) -> match cv { #atom(s) -> #ok(s), _ -> extract_record_key_from_fact(st, orig_k, orig_nid) },
+  #none -> extract_record_key_from_fact(st, orig_k, orig_nid),
+};
+
+/// Falls back to checking `EdgeFact.ty == #atomSym(s)` when [orig_k] is not a direct const.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_k]: source key `ValueId`.
+/// - [orig_nid]: enclosing `NodeId`.
+///
+/// ## Returns
+/// [KeySymRes].
+local extract_record_key_from_fact(
+  st: JvpState,
+  orig_k: int,
+  orig_nid: int,
+) -> KeySymRes = match zir_edge_fact(st.src, orig_k) {
+  #some(f) -> match f.ty {
+    #atomSym(s) -> #ok(s),
+    _ -> #err(
+      #malformedOperand(
+        MalformedOperandErr(node: orig_nid, reason: "RecordMake field key is not a constant atom"),
+      ),
+    ),
+  },
+  #none -> #err(
+    #malformedOperand(
+      MalformedOperandErr(node: orig_nid, reason: "RecordMake field key is not a constant atom"),
+    ),
+  ),
+};
+
+/// Emits dual-number `RecordMake` constructing parallel primal and tangent records.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/struct_ops.rs::emit_record_make_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [orig_inputs]: alternating `(key, value)` operand `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_record_make_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualRes = if orig_inputs.len mod 2 != 0 {
+  jb1 = jb_latch_err(
+    st.builder,
+    #malformedOperand(
+      MalformedOperandErr(node: orig_nid, reason: "RecordMake expects alternating (key, value) pairs"),
+    ),
+  );
+  #ok(DualOut(st: st with { builder = jb1 }, primal: 0, tan: #unit, tan_ty: #unit))
+} else {
+  built = loop {
+    initial idx = 0;
+    initial .jb = st.builder;
+    initial .p_args: [int] = [];
+    initial .t_args: [int] = [];
+    initial .t_fields: [ZirRecordField] = [];
+    initial .failed = false;
+    initial .err: JvpError = #malformedOperand(
+      MalformedOperandErr(node: orig_nid, reason: "RecordMake field key is not a constant atom"),
+    );
+    while idx + 1 < orig_inputs.len && !failed;
+    orig_k = orig_inputs[idx] else #outOfBounds -> 0;
+    orig_v = orig_inputs[idx + 1] else #outOfBounds -> 0;
+    dk = jvp_lookup_dual(st, orig_k);
+    dv = jvp_lookup_dual(st, orig_v);
+    match extract_record_key_sym(st, orig_k, orig_nid) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      #ok(key_sym) -> {
+        tk = jb_emit_const_ty(jb, jvp_rid, #atom(key_sym), #atomSym(key_sym), span);
+        mat = materialize_tangent(tk[0], jvp_rid, dv[1], dv[2], span);
+        jb' = mat[0];
+        p_args' = p_args.push(dk[0]).push(dv[0]);
+        t_args' = t_args.push(tk[1]).push(mat[1]);
+        t_fields' = t_fields.push(ZirRecordField(field: key_sym, ty: dv[2]));
+      },
+    };
+    idx' = idx + 2;
+  };
+  if built.failed { #err(built.err) } else {
+    p_em = jb_emit_prim_ty(built.jb, jvp_rid, #recordMake, built.p_args, orig_out_fact.ty, span);
+    tan_ty: ZirType = #record(built.t_fields);
+    t_em = jb_emit_prim_ty(p_em[0], jvp_rid, #recordMake, built.t_args, tan_ty, span);
+    #ok(DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty:))
+  }
+};
+
+/// Finds field [sym] inside structural record [fields], returning [fallback] if absent.
+///
+/// ## Params
+/// - [fields]: record field list.
+/// - [sym]: target field `SymId`.
+/// - [fallback]: fallback [ZirType] when not found.
+///
+/// ## Returns
+/// Matched field [ZirType] or [fallback].
+local find_rec_field_ty(fields: [ZirRecordField], sym: SymId, fallback: ZirType) -> ZirType = loop i {
+  initial .found = false;
+  initial .res = fallback;
+  while i < fields.len && !found;
+  f = fields[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: fallback);
+  if f.field.raw == sym.raw {
+    found' = true;
+    res' = f.ty;
+  };
+}.res;
+
+/// Emits dual-number `RecordGet(sym)` projecting both primal and tangent fields.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/struct_ops.rs::emit_record_get_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [sym]: field `SymId`.
+/// - [orig_inputs]: single-element record operand list.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+emit_record_get_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  sym: SymId,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  ex = jb_expect_1(st.builder, orig_inputs, orig_nid, "RecordGet expects 1 input");
+  dr = jvp_lookup_dual(st, ex[1]);
+  p_em = jb_emit_prim_ty(ex[0], jvp_rid, #recordGet(sym), [dr[0]], orig_out_fact.ty, span);
+  fallback = tangent_zir_type(orig_out_fact.ty);
+  field_tan_ty = match dr[2] { #record(fields) -> find_rec_field_ty(fields, sym, fallback), _ -> fallback };
+  match dr[1] {
+    #zero -> DualOut(st: st with { builder = p_em[0] }, primal: p_em[1], tan: #zero, tan_ty: field_tan_ty),
+    #unit -> DualOut(st: st with { builder = p_em[0] }, primal: p_em[1], tan: #unit, tan_ty: #unit),
+    #val(tv) -> {
+      t_em = jb_emit_prim_ty(p_em[0], jvp_rid, #recordGet(sym), [tv], field_tan_ty, span);
+      DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty: field_tan_ty)
+    },
+  }
+}
+
+/// Updates field [sym] to [new_ty] in [fields], appending it if not already present.
+///
+/// ## Params
+/// - [fields]: existing record tangent fields.
+/// - [sym]: updated field `SymId`.
+/// - [new_ty]: replacement field tangent [ZirType].
+///
+/// ## Returns
+/// Updated `[ZirRecordField]` array.
+local update_rec_field_ty(fields: [ZirRecordField], sym: SymId, new_ty: ZirType) -> [ZirRecordField] {
+  res = loop i {
+    initial .out: [ZirRecordField] = [];
+    initial .replaced = false;
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+    if f.field.raw == sym.raw && !replaced {
+      out' = out.push(ZirRecordField(field: sym, ty: new_ty));
+      replaced' = true;
+    } else {
+      out' = out.push(f);
+    };
+  };
+  if res.replaced then res.out else res.out.push(ZirRecordField(field: sym, ty: new_ty))
+}
+
+/// Emits dual-number `RecordWith(sym)` functionally updating both primal and tangent records.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/struct_ops.rs::emit_record_with_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [sym]: updated field `SymId`.
+/// - [orig_inputs]: `[rec, val]` operand `ValueId`s.
+/// - [orig_out_fact]: source output [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+emit_record_with_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  sym: SymId,
+  orig_inputs: [int],
+  orig_out_fact: EdgeFact,
+  span: Span,
+) -> DualOut {
+  ex = jb_expect_2(st.builder, orig_inputs, orig_nid, "RecordWith expects 2 inputs");
+  dr = jvp_lookup_dual(st, ex[1]);
+  dv = jvp_lookup_dual(st, ex[2]);
+  p_em = jb_emit_prim_ty(ex[0], jvp_rid, #recordWith(sym), [dr[0], dv[0]], orig_out_fact.ty, span);
+  m1 = materialize_tangent(p_em[0], jvp_rid, dr[1], dr[2], span);
+  m2 = materialize_tangent(m1[0], jvp_rid, dv[1], dv[2], span);
+  out_tan_ty = match dr[2] {
+    #record(fields) -> #record(update_rec_field_ty(fields, sym, dv[2])),
+    _ -> tangent_zir_type(orig_out_fact.ty),
+  };
+  t_em = jb_emit_prim_ty(m2[0], jvp_rid, #recordWith(sym), [m1[1], m2[1]], out_tan_ty, span);
+  DualOut(st: st with { builder = t_em[0] }, primal: p_em[1], tan: #val(t_em[1]), tan_ty: out_tan_ty)
+}

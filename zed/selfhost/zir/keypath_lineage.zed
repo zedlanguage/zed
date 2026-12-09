@@ -1,0 +1,204 @@
+//! Value provenance and reverse lineage indexes. Mirrors `crates/zed-zir/src/keypath_lineage.rs`. Entries and
+//! child lists use ascending value IDs. Provenance is assembled only on request.
+//!
+//! Mirrors: crates/zed-zir/src/keypath_lineage.rs
+
+import zir.error.{ZirError};
+
+import zir.hash.{compute_module_value_digests};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{FactAddr, LineageTransform, OriginDescriptor, fact_addr_new};
+
+import zir.keypath_hash.{build_keypath_index, default_value_keypath};
+
+import zir.keypath_ops.{fact_addr_show, origin_show};
+
+import zir.validate.{validate_module};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import zir.ir_ids.{ValueId};
+
+/// Diagnostic provenance for one value.
+///
+/// ## Fields
+/// - [fact_addr]: Static digest and dynamic coordinate.
+/// - [transform]: Structural transformation from the source.
+/// - [descriptor]: Source location and optional display label.
+struct ZirOrigin { fact_addr: FactAddr, transform: LineageTransform, descriptor: OriginDescriptor }
+
+/// Formats [origin] using [interner] to resolve its label and path components.
+///
+/// ## Returns
+/// The address followed by the parenthesized origin descriptor.
+zir_origin_show(origin: ZirOrigin, interner: StringInterner) -> Utf8String {
+  fact_addr_show(origin.fact_addr, interner) ++ " (" ++ origin_show(origin.descriptor, interner) ++ ")"
+}
+
+/// One provenance record with its upstream edge.
+///
+/// ## Fields
+/// - [value]: Annotated value.
+/// - [source]: Optional upstream value.
+/// - [origin]: Address, transform and descriptor for this entry.
+struct ZirLineageEntry { value: ValueId, source: #none | #some(ValueId), origin: ZirOrigin }
+
+/// Bidirectional index over the module's annotated values.
+///
+/// ## Fields
+/// - [entries]: Provenance records sorted by value.
+/// - [by_value]: Maps an annotated value to its entry index.
+/// - [downstream]: Direct children grouped by source in ascending order.
+/// - [value_count]: Number of module values when at least one keypath exists.
+struct ZirLineageMap {
+  entries: [ZirLineageEntry],
+  by_value: int ->? int,
+  downstream: int ->? [int],
+  value_count: int,
+}
+
+/// Looks up the entry for [value] in [index].
+///
+/// ## Returns
+/// Unannotated values have no lineage entry.
+lineage_get(index: ZirLineageMap, value: ValueId) -> #none | #some(ZirLineageEntry) {
+  match index.by_value.get(value) {
+    #notFound -> #none,
+    i -> match index.entries[i] { #outOfBounds -> #none, entry -> #some(entry) },
+  }
+}
+
+/// Returns the address attached to [value] when it occurs in [index].
+///
+/// ## Returns
+/// The original dynamic keypath paired with the structural value digest.
+fact_addr_of(index: ZirLineageMap, value: ValueId) -> #none | #some(FactAddr) {
+  match lineage_get(index, value) { #none -> #none, #some(e) -> #some(e.origin.fact_addr) }
+}
+
+/// Returns the diagnostic origin of [value] if [index] tracks it.
+///
+/// ## Returns
+/// Unannotated values return the empty option.
+origin_of(index: ZirLineageMap, value: ValueId) -> #none | #some(ZirOrigin) {
+  match lineage_get(index, value) { #none -> #none, #some(e) -> #some(e.origin) }
+}
+
+/// Lists values derived directly from [source] in [index].
+///
+/// ## Returns
+/// Children ordered by increasing value ID, or an empty list.
+downstream_of(index: ZirLineageMap, source: ValueId) -> [ValueId] {
+  index.downstream.get(source) else #notFound -> []
+}
+
+/// Follows upstream annotations starting at [value] in [index].
+///
+/// ## Returns
+/// Each visited value occurs exactly once. Unknown values produce an empty chain.
+trace_back(index: ZirLineageMap, value: ValueId) -> [ValueId] {
+  loop {
+    initial cursor: #none | #some(int) = #some(value);
+    initial seen: Set(int) = Set();
+    initial .chain: [int] = [];
+    while cursor != #none;
+    match cursor {
+      #none -> {
+        cursor' = #none;
+      },
+      #some(v) -> if seen.contains(v) {
+        cursor' = #none;
+      } else {
+        match lineage_get(index, v) {
+          #none -> {
+            cursor' = #none;
+          },
+          #some(e) -> {
+            // Only tracked values enter the visited set, including cycles with no root.
+            seen' = seen.insert(v);
+            chain' = chain.push(v);
+            cursor' = e.source;
+          },
+        };
+      },
+    };
+  }.chain
+}
+
+/// Looks up [value] in [digests] and retains the module size [count] in the error.
+///
+/// ## Returns
+/// Static value digest, or a value-bounds diagnostic for an absent entry.
+lookup_value_digest(digests: int ->? Digest, value: ValueId, count: int) -> Digest | #err(ZirError) {
+  digests.get(value) else #notFound -> #err(#valueOutOfBounds(value, count))
+}
+
+/// Constructs the ordered entries and indexes after hashing [m].
+///
+/// ## Returns
+/// Walking dense value IDs yields the same insertion order as sorting annotations by value.
+local index_lineage(m: ZirModule, digests: int ->? Digest, empty: ZirLineageMap) -> ZirLineageMap
+  | #err(ZirError) {
+  positions = build_keypath_index(m);
+  st = loop v {
+    initial .idx = empty with { value_count = m.values.len };
+    initial .ok = true;
+    initial .err_val: ZirError = #emptyGraph;
+    while v < m.values.len && ok;
+    match positions.get(v) {
+      #notFound -> {
+        ok' = true;
+      },
+      pos -> match lookup_value_digest(digests, v, m.values.len) {
+        #err(e) -> {
+          ok' = false;
+          err_val' = e;
+        },
+        d -> {
+          kp = m.keypaths[pos] else #outOfBounds -> default_value_keypath();
+          origin = ZirOrigin(
+            fact_addr: fact_addr_new(d, kp.keypath),
+            transform: kp.transform,
+            descriptor: kp.origin,
+          );
+          entry = ZirLineageEntry(value: v, source: kp.source, origin:);
+          // Children enter each source's list in the same order as the global entries.
+          kids = match kp.source {
+            #none -> idx.downstream,
+            #some(src) -> {
+              prev: [int] = idx.downstream.get(src) else #notFound -> [];
+              idx.downstream.set(src, prev.push(v))
+            },
+          };
+          idx' = idx with {
+            by_value = idx.by_value.set(v, idx.entries.len),
+            entries = idx.entries.push(entry),
+            downstream = kids,
+          };
+        },
+      },
+    };
+  };
+  if st.ok { st.idx } else { #err(st.err_val) }
+}
+
+/// Builds the index of provenance entries in [m], resolving structural symbols through [interner].
+///
+/// ## Returns
+/// Empty annotations avoid the hashing pass. Populated indexes require one module hash.
+build_zir_lineage(m: ZirModule, interner: StringInterner) -> ZirLineageMap | #err(ZirError) {
+  empty = ZirLineageMap(entries: [], by_value: Map(), downstream: Map(), value_count: 0);
+  match validate_module(m) {
+    #err(e) -> #err(e),
+    #ok -> if m.keypaths.len == 0 { empty } else {
+      match compute_module_value_digests(m, interner) {
+        #err(e) -> #err(e),
+        digests -> index_lineage(m, digests, empty),
+      }
+    },
+  }
+}

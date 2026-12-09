@@ -1,0 +1,271 @@
+//! Construction, union, type hints, and child-region IO unification for the parametric port-state solver.
+//!
+//! Mirrors `ParametricSolver::{new, union, apply_ty_hint, union_child_io}` of
+//! `crates/zed-zir/src/validate_ports/summary.rs`. The solver is threaded by value: every function takes the
+//! owned [ParametricSolver](types.zed) and returns the updated one.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/summary.rs.
+
+import zir.validate_ports.state_graph.{
+  callable_index_build,
+  callable_is_lambda_capture_val,
+  is_concrete_non_state,
+  is_state_value_ty,
+};
+
+import zir.validate_ports.type_check.{mark_initial_non_token_origins};
+
+import zir.validate_ports.type_check_ext.{
+  solver_mark_concrete_non_state,
+  solver_mark_fixed_state,
+  solver_merge_state_ty,
+};
+
+import zir.validate_ports.types.{OptZirType, ParametricSolver, is_root_unit_const, solver_find};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.hash.util.{default_region};
+
+/// Returns `true` iff [v] has an edge fact whose type is `#unknown`. A value with no edge fact returns
+/// `false`, as `edge_fact(v).is_some_and(|f| f.ty == ZirType::Unknown)` does in Rust.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` iff the recorded type of [v] is `#unknown`.
+has_unknown_fact(m: ZirModule, v: ValueId) -> bool = match zir_edge_fact(m, v) {
+  #some(f) -> match f.ty { #unknown -> true, _ -> false },
+  #none -> false,
+};
+
+/// Builds the initial solver state for [m], mirroring `ParametricSolver::new`.
+///
+/// Every value starts as its own union-find class. Values whose edge fact is a state type start fixed-state
+/// with that type; values with a concrete non-state type start concrete non-state, except lambda capture
+/// parameters, whose type is decided by the captured value. Non-token producers are then marked concrete
+/// non-state by [mark_initial_non_token_origins](type_check.zed).
+///
+/// ## Params
+/// - [m]: Module to validate.
+///
+/// ## Returns
+/// Fresh [ParametricSolver](types.zed) with stamp `0` and empty summary tables.
+solver_new(m: ZirModule) -> ParametricSolver {
+  idx = callable_index_build(m);
+  v_len = m.values.len;
+  // Seed per-value class flags from the edge facts.
+  (fixed, tys, conc) = loop i {
+    initial fx = fill_bools(v_len, false);
+    initial tm: Map(int, ZirType) = Map();
+    initial cn = fill_bools(v_len, false);
+    while i < m.edge_facts.len;
+    ty: ZirType = match zir_edge_fact(m, i) { #some(f) -> f.ty, #none -> #unknown };
+    if is_state_value_ty(ty) {
+      fx' = set_bool(fx, i, true);
+      tm' = tm.set(i, ty);
+    } else if is_concrete_non_state(ty) && !callable_is_lambda_capture_val(idx, m, i) {
+      cn' = set_bool(cn, i, true);
+    };
+    (fx, tm, cn)
+  };
+  // Non-token producers can never carry a state token.
+  conc2 = mark_initial_non_token_origins(m, fixed, conc);
+  // Identity parent array: every value is its own root.
+  parents = loop i {
+    initial ps: [int] = [];
+    while i < v_len;
+    ps' = ps.push(i);
+    ps
+  };
+  ParametricSolver(
+    m:,
+    idx:,
+    uf_parent: parents,
+    uf_rank: fill_ints(v_len, 0),
+    cls_fixed_state: fixed,
+    cls_state_ty: tys,
+    cls_concrete_non_state: conc2,
+    cls_violation: Map(),
+    // The materialized state flags start as a copy of the fixed-state flags.
+    state: fixed,
+    val_poly_slot: fill_ints(v_len, -1),
+    summaries: Map(),
+    scc_poly_violations: Map(),
+    region_sums: Map(),
+    // The call-site binding arrays grow on demand in `instantiate_summary`.
+    poly_rep_stamp: [],
+    poly_rep_val: [],
+    root_poly_stamp: fill_ints(v_len, 0),
+    root_poly_slot: fill_ints(v_len, -1),
+    stamp: 0,
+  )
+}
+
+/// Unions the classes of [a] and [b] by rank and merges their flags, violation, and state type, mirroring
+/// `ParametricSolver::union`.
+///
+/// On a rank tie the root of [a] becomes the parent. A mismatching state type is blamed on [b].
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [a]: First `ValueId`.
+/// - [b]: Second `ValueId`.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_union(s: ParametricSolver, a: ValueId, b: ValueId) -> ParametricSolver {
+  (s1, ra0) = solver_find(s, a);
+  (s2, rb0) = solver_find(s1, b);
+  if ra0 == rb0 { s2 } else {
+    // The higher-rank root becomes the parent.
+    swap = get_int(s2.uf_rank, ra0, 0) < get_int(s2.uf_rank, rb0, 0);
+    ra = if swap { rb0 } else { ra0 };
+    rb = if swap { ra0 } else { rb0 };
+    rank_a = get_int(s2.uf_rank, ra, 0);
+    ranks = if rank_a == get_int(s2.uf_rank, rb, 0) { set_int(s2.uf_rank, ra, rank_a + 1) } else {
+      s2.uf_rank
+    };
+    // OR the class flags into the surviving root.
+    fixed = set_bool(
+      s2.cls_fixed_state,
+      ra,
+      get_bool(s2.cls_fixed_state, ra, false) || get_bool(s2.cls_fixed_state, rb, false),
+    );
+    conc = set_bool(
+      s2.cls_concrete_non_state,
+      ra,
+      get_bool(s2.cls_concrete_non_state, ra, false) || get_bool(s2.cls_concrete_non_state, rb, false),
+    );
+    // The surviving root keeps its own violation, else inherits the absorbed one.
+    viols = if s2.cls_violation.contains(ra) { s2.cls_violation } else {
+      match s2.cls_violation.get(rb) { #notFound -> s2.cls_violation, vb -> s2.cls_violation.set(ra, vb) }
+    };
+    rb_ty: OptZirType = match s2.cls_state_ty.get(rb) { #notFound -> #none, t -> #some(t) };
+    s3 = s2 with {
+      uf_parent = set_int(s2.uf_parent, rb, ra),
+      uf_rank = ranks,
+      cls_fixed_state = fixed,
+      cls_concrete_non_state = conc,
+      cls_violation = viols,
+    };
+    solver_merge_state_ty(s3, ra, rb_ty, b)
+  }
+}
+
+/// Unions the classes of two values that carry the same token class, mirroring `ParametricSolver::union_vals`
+/// (the entry used by structured-node wiring).
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [a]: First `ValueId`.
+/// - [b]: Second `ValueId`.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_union_vals(s: ParametricSolver, a: ValueId, b: ValueId) -> ParametricSolver = solver_union(s, a, b);
+
+/// Applies a declared type [ty] to [v]: a state type fixes the class to that state type, a concrete non-state
+/// type marks it concrete non-state, and `#unknown` does nothing, mirroring
+/// `ParametricSolver::apply_ty_hint`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [v]: Target `ValueId`.
+/// - [ty]: Declared `ZirType`.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_apply_ty_hint(s: ParametricSolver, v: ValueId, ty: ZirType) -> ParametricSolver = if is_state_value_ty(
+  ty,
+) { solver_mark_fixed_state(s, v, #some(ty)) } else if is_concrete_non_state(ty) {
+  solver_mark_concrete_non_state(s, v)
+} else { s };
+
+/// Applies [tys] as type hints to the first `min(take, vals.len, tys.len)` values of [vals], as the Rust
+/// `iter().take(n).zip(tys)` loops do.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [vals]: Values to hint.
+/// - [take]: Maximum number of values to hint.
+/// - [tys]: Declared types, paired by position.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_hint_zip(s: ParametricSolver, vals: [ValueId], take: int, tys: [ZirType]) -> ParametricSolver {
+  n = min(min(take, vals.len), tys.len);
+  loop i {
+    initial cur = s;
+    while i < n;
+    ty: ZirType = tys[i] else #outOfBounds -> #unknown;
+    cur' = solver_apply_ty_hint(cur, get_int(vals, i, -1), ty);
+    cur
+  }
+}
+
+/// Unions the forwarded inputs of a structured node with the parameters of [child], and the child's results
+/// with the node outputs, mirroring `ParametricSolver::union_child_io`.
+///
+/// With [back] set (a `#theta` body), result `j` is also unioned with parameter `j` (the loop-carried edge),
+/// and a root `Unit` input is not unioned with a parameter of `#unknown` type.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [child]: Child `RegionId`.
+/// - [fwd]: Values forwarded into the child.
+/// - [outs]: Outputs of the structured node.
+/// - [p_off]: Index of the first child parameter that receives [fwd].
+/// - [r_off]: Index of the first child result that feeds [outs].
+/// - [back]: Whether results also flow back into parameters.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_union_child_io(
+  s: ParametricSolver,
+  child: RegionId,
+  fwd: [ValueId],
+  outs: [ValueId],
+  p_off: int,
+  r_off: int,
+  back: bool,
+) -> ParametricSolver {
+  creg = s.m.regions[child] else #outOfBounds -> default_region();
+  // Forwarded inputs flow into parameters starting at p_off.
+  s1 = loop i {
+    initial cur = s;
+    while i < fwd.len;
+    fv = get_int(fwd, i, -1);
+    if p_off + i < creg.params.len {
+      pv = get_int(creg.params, p_off + i, -1);
+      // A root Unit seed does not fix the type of an untyped loop parameter.
+      skip = back && is_root_unit_const(cur.m, fv) && has_unknown_fact(cur.m, pv);
+      if !skip {
+        cur' = solver_union_vals(cur, fv, pv);
+      };
+    };
+    cur
+  };
+  // Results from r_off onward flow into the node outputs (and back into parameters for loops).
+  n_res = max(creg.results.len - r_off, 0);
+  loop j {
+    initial cur = s1;
+    while j < n_res;
+    rv = get_int(creg.results, r_off + j, -1);
+    c1 = if j < outs.len { solver_union_vals(cur, rv, get_int(outs, j, -1)) } else { cur };
+    cur' = if back && j < creg.params.len { solver_union_vals(c1, rv, get_int(creg.params, j, -1)) } else {
+      c1
+    };
+    cur
+  }
+}

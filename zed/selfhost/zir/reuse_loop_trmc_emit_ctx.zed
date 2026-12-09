@@ -1,0 +1,223 @@
+//! Shared context and small helpers of the single-pass Value-Hole TRMC `Theta` emitter
+//! (`design/05-01 §2.4.3(1)`): the per-function [TrmcEmitCtx], the fixed edge facts, the abort-step results,
+//! and the parameter binding and node cloning loops that Rust writes inline.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_trmc_emit.rs
+
+import zir.arr.{get_int};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown, edge_fact_with_alias, edge_fact_with_purity};
+
+import zir.ir.{Region, ZirModule, zir_edge_fact, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_liveness.tree_build.{def_empty_node};
+
+import zir.reuse_loop_clone.{CloneScratch, clone_node_iterative, region_topo_nodes};
+
+import zir.reuse_loop_emit.{
+  TrmcEmitter,
+  trmc_emitter_emit_const,
+  trmc_emitter_map_val,
+  trmc_emitter_set_region_results,
+};
+
+import zir.reuse_loop_types.{TrmcCandidate};
+
+import ds.dense_map.{DenseMap, dense_map_insert};
+
+import span.types.{Span};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Per-function read-only context of the TRMC emitter (Rust `TrmcEmitCtx`).
+///
+/// ## Fields
+/// - [module]: Source module being lowered.
+/// - [liveness]: Liveness of [module], used for topological node orders.
+/// - [cand]: Detected TRMC candidate of this function.
+/// - [orig_body]: Body region of the source function.
+/// - [orig_reg]: Body region record of the source function.
+/// - [brs]: Branch regions of the dispatch `Gamma` node.
+/// - [ctor_op]: Primitive op of the constructor node.
+/// - [ctor_out_fact]: Edge fact of each allocated cell, with alias reset to `#unknown`.
+struct TrmcEmitCtx {
+  module: ZirModule,
+  liveness: ModuleLiveness,
+  cand: TrmcCandidate,
+  orig_body: RegionId,
+  orig_reg: Region,
+  brs: [RegionId],
+  ctor_op: PrimOp,
+  ctor_out_fact: EdgeFact,
+}
+
+/// Returns the kind of node [nid] of [m], or `#none` when [nid] is out of range (Rust `module.nodes.get`).
+trmc_node_kind(m: ZirModule, nid: NodeId) -> #none | #some(NodeKind) = if nid >= 0 && nid < m.nodes.len {
+  #some((m.nodes[nid] else #outOfBounds -> def_empty_node()).kind)
+} else { #none };
+
+/// Returns the edge fact of the first output of [nid], or `#none` when it has no output or no fact.
+local first_output_fact(m: ZirModule, nid: NodeId) -> #none | #some(EdgeFact) = match zir_node_outputs(
+  m,
+  nid,
+) {
+  #some(os) -> if os.len == 0 { #none } else { zir_edge_fact(m, get_int(os, 0, -1)) },
+  #none -> #none,
+};
+
+/// Builds the emit context of candidate [cand] (Rust `build_emit_ctx`).
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [lv]: Liveness of [m].
+/// - [cand]: Detected TRMC candidate.
+/// - [orig_body]: Body region of the candidate function.
+/// - [orig_reg]: Body region record of the candidate function.
+///
+/// ## Returns
+/// The context, with the `Gamma` branches, the constructor op (default `#tupleMake`) and the cell fact.
+build_emit_ctx(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  cand: TrmcCandidate,
+  orig_body: RegionId,
+  orig_reg: Region,
+) -> TrmcEmitCtx {
+  brs = match trmc_node_kind(m, cand.gamma_node) {
+    #some(kind) -> match kind {
+      #gamma(branches) -> match zir_region_pool_slice(m, branches) { #some(b) -> b, #none -> [] },
+      _ -> [],
+    },
+    #none -> [],
+  };
+  ctor_op = match trmc_node_kind(m, cand.constructor_node) {
+    #some(kind) -> match kind { #prim(op) -> op, _ -> #tupleMake },
+    #none -> #tupleMake,
+  };
+  base = match ctor_op {
+    #atomWrap(_) -> edge_fact_typed(#unknown),
+    _ -> match first_output_fact(m, cand.constructor_node) {
+      #some(ef) -> ef,
+      #none -> edge_fact_typed(#unknown),
+    },
+  };
+  TrmcEmitCtx(
+    module: m,
+    liveness: lv,
+    cand:,
+    orig_body:,
+    orig_reg:,
+    brs:,
+    ctor_op:,
+    ctor_out_fact: edge_fact_with_alias(base, #unknown),
+  )
+}
+
+/// Returns an `#unknown`-typed fact with `#impure` purity, used for `WriteHoleSlot` results.
+impure_unk_fact() -> EdgeFact = edge_fact_with_purity(edge_fact_typed(#unknown), #impure);
+
+/// Returns [n] unnamed parameter specs of `#unknown` type.
+unk_param_specs(n: int) -> [ParamSpec] = loop i {
+  initial .out: [ParamSpec] = [];
+  while i < n;
+  out' = out.push(param_spec_new(edge_fact_typed(#unknown)));
+}.out;
+
+/// Returns the edge fact of every value of [vals], defaulting to the unknown fact (Rust
+/// `module.edge_fact(v).cloned().unwrap_or_default()`).
+trmc_value_facts(m: ZirModule, vals: [ValueId]) -> [EdgeFact] = loop i {
+  initial .out: [EdgeFact] = [];
+  while i < vals.len;
+  ef = match zir_edge_fact(m, get_int(vals, i, -1)) { #some(f) -> f, #none -> edge_fact_unknown() };
+  out' = out.push(ef);
+}.out;
+
+/// Returns one unnamed parameter spec per fact of [facts] (Rust `.map(ParamSpec::new)`).
+trmc_fact_specs(facts: [EdgeFact]) -> [ParamSpec] = loop i {
+  initial .out: [ParamSpec] = [];
+  while i < facts.len;
+  f = facts[i] else #outOfBounds -> edge_fact_unknown();
+  out' = out.push(param_spec_new(f));
+}.out;
+
+/// Inserts `olds[i] -> news[i]` into [vmap] for every index of the shorter list (Rust `zip` + `insert`).
+trmc_bind_params(vmap: DenseMap, olds: [ValueId], news: [ValueId]) -> DenseMap = loop i {
+  initial .vm = vmap;
+  while i < olds.len && i < news.len;
+  (vm1, _) = dense_map_insert(vm, get_int(olds, i, -1), get_int(news, i, -1));
+  vm' = vm1;
+}.vm;
+
+/// Maps every value of [olds] through [vmap] with [trmc_emitter_map_val].
+trmc_map_vals(e: TrmcEmitter, vmap: DenseMap, olds: [ValueId]) -> (TrmcEmitter, [ValueId]) {
+  r = loop i {
+    initial .em = e;
+    initial .out: [ValueId] = [];
+    while i < olds.len;
+    (e1, v) = trmc_emitter_map_val(em, vmap, get_int(olds, i, -1));
+    em' = e1;
+    out' = out.push(v);
+  };
+  (r.em, r.out)
+}
+
+/// Clones every node of [src] in topological order into [dst], except [skip_a] and [skip_b].
+///
+/// ## Params
+/// - [ctx]: Emit context.
+/// - [e]: Emitter.
+/// - [dst]: Destination region.
+/// - [src]: Source region.
+/// - [skip_a]: Node not to clone (`-1` for none).
+/// - [skip_b]: Node not to clone (`-1` for none).
+/// - [scratch]: Clone maps.
+///
+/// ## Returns
+/// The updated emitter and clone maps.
+trmc_clone_nodes_except(
+  ctx: TrmcEmitCtx,
+  e: TrmcEmitter,
+  dst: RegionId,
+  src: RegionId,
+  skip_a: NodeId,
+  skip_b: NodeId,
+  scratch: CloneScratch,
+) -> (TrmcEmitter, CloneScratch) {
+  order = region_topo_nodes(ctx.liveness, src);
+  r = loop i {
+    initial .em = e;
+    initial .sc = scratch;
+    while i < order.len;
+    nid = get_int(order, i, -1);
+    (e1, sc1) = if nid == skip_a || nid == skip_b { (em, sc) } else {
+      clone_node_iterative(ctx.module, ctx.liveness, em, dst, nid, sc)
+    };
+    em' = e1;
+    sc' = sc1;
+  };
+  (r.em, r.sc)
+}
+
+/// Sets the results of abort region [r] to `[false, fail_val, Unit, false]` (Rust `emit_abort_step_results`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [r]: Abort branch region.
+/// - [fail_val]: Failure value forwarded as the new root.
+/// - [sp]: Source span of the emitted constants.
+///
+/// ## Returns
+/// The updated emitter.
+emit_abort_step_results(e: TrmcEmitter, r: RegionId, fail_val: ValueId, sp: Span) -> TrmcEmitter {
+  b_fact = edge_fact_typed(#bool);
+  (e1, _, cf) = trmc_emitter_emit_const(e, r, #bool(false), b_fact, sp);
+  (e2, _, uh) = trmc_emitter_emit_const(e1, r, #unit, edge_fact_typed(#unknown), sp);
+  (e3, _, hf) = trmc_emitter_emit_const(e2, r, #bool(false), b_fact, sp);
+  trmc_emitter_set_region_results(e3, r, [cf, fail_val, uh, hf])
+}

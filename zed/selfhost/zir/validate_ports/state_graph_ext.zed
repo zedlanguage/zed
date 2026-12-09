@@ -1,0 +1,339 @@
+//! Iterative $O(V + E)$ `LoadParam` canonicalization, known-lambda resolution, region post-order, and
+//! callable-SCC construction for port-linearity validation, plus the bounds-checked arena lookups the
+//! validator shares.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/state_graph.rs (`canon_val`, `resolve_known_lambda`,
+//! `CallableInfo`, `collect_callable_regions`, `compute_region_postorder`, `build_callable_sccs`).
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{node_id};
+
+import ds.scc.{SccResult, tarjan_scc};
+
+import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_node_inputs};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.validate_arena.{ChildRegionRef, child_region_list};
+
+/// Metadata for one callable unit (top-level function or `#lambda`), mirroring `state_graph::CallableInfo`.
+///
+/// ## Fields
+/// - [body]: Entry body `RegionId` of this callable.
+/// - [call_param_count]: Number of explicit call parameters (excluding lambda captures).
+/// - [result_count]: Number of results returned by [body].
+/// - [owner_lambda]: Owning `#lambda` `NodeId`, or `#none` for top-level functions.
+struct CallableInfo {
+  body: RegionId,
+  call_param_count: int,
+  result_count: int,
+  owner_lambda: #none | #some(NodeId),
+}
+
+/// Statically resolved `#lambda` metadata returned by [resolve_known_lambda] (the Rust tuple
+/// `(NodeId, RegionId, u32, u32)`).
+///
+/// ## Fields
+/// - [node]: Owning `#lambda` `NodeId`.
+/// - [body]: Lambda body `RegionId`.
+/// - [param_count]: Explicit call parameter count.
+/// - [result_count]: Declared result count.
+struct KnownLambda { node: NodeId, body: RegionId, param_count: int, result_count: int }
+
+/// Explicit iterative DFS stack frame for region post-order walks.
+///
+/// ## Fields
+/// - [rid]: Target `RegionId`.
+/// - [expanded]: `false` on entry visit, `true` on post-order exit.
+local struct PostFrame { rid: RegionId, expanded: bool }
+
+/// Returns the region at [rid], or `#none` when out of bounds (Rust `m.regions.get(rid)`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region handle.
+///
+/// ## Returns
+/// `#some(Region)` or `#none`.
+region_get(m: ZirModule, rid: RegionId) -> #none | #some(Region) = if rid >= 0 && rid < m.regions.len {
+  #some(m.regions[rid] else #outOfBounds -> default_region())
+} else { #none };
+
+/// Returns the node at [nid], or `#none` when out of bounds (Rust `m.nodes.get(nid)`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [nid]: Node handle.
+///
+/// ## Returns
+/// `#some(Node)` or `#none`.
+node_get(m: ZirModule, nid: NodeId) -> #none | #some(Node) = if nid >= 0 && nid < m.nodes.len {
+  #some(m.nodes[nid] else #outOfBounds -> default_node())
+} else { #none };
+
+/// Returns the value definition at [vid], or `#none` when out of bounds (Rust `m.values.get(vid)`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [vid]: Value handle.
+///
+/// ## Returns
+/// `#some(ValueDef)` or `#none`.
+value_get(m: ZirModule, vid: ValueId) -> #none | #some(ValueDef) = if vid >= 0 && vid < m.values.len {
+  #some(m.values[vid] else #outOfBounds -> default_value_def())
+} else { #none };
+
+/// Returns the function at [fid], or `#none` when out of bounds (Rust `m.funcs.get(fid)`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [fid]: Function handle.
+///
+/// ## Returns
+/// `#some(FuncDef)` or `#none`.
+func_get(m: ZirModule, fid: FuncId) -> #none | #some(FuncDef) = if fid >= 0 && fid < m.funcs.len {
+  #some(m.funcs[fid] else #outOfBounds -> default_func_def())
+} else { #none };
+
+/// Lists the direct child region ids of [kind] in visit order (the regions passed to the Rust
+/// `for_each_child_region` callback).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [kind]: Node kind to inspect.
+///
+/// ## Returns
+/// Child `RegionId`s in visit order.
+child_region_ids(m: ZirModule, kind: NodeKind) -> [RegionId] {
+  refs = child_region_list(m, kind);
+  loop i {
+    initial .acc: [RegionId] = [];
+    while i < refs.len;
+    r = refs[i] else #outOfBounds -> ChildRegionRef(region: -1, expected_kind: #function);
+    acc' = acc.push(r.region);
+  }.acc
+}
+
+/// Canonicalizes a `#loadParam` output back to its region parameter `ValueId`, mirroring `canon_val`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [vid]: Raw `ValueId` to canonicalize.
+///
+/// ## Returns
+/// Canonical `ValueId` (region parameter when produced by `#loadParam`, otherwise [vid]).
+canon_val(m: ZirModule, vid: ValueId) -> ValueId = match value_get(m, vid) {
+  #none -> vid,
+  #some(vdef) -> match vdef.origin {
+    #nodeOutput(nid, _) -> match node_get(m, nid) {
+      #none -> vid,
+      #some(nd) -> match nd.kind {
+        #loadParam(idx) -> match region_get(m, nd.region) {
+          #none -> vid,
+          #some(reg) -> get_int(reg.params, idx, vid),
+        },
+        _ -> vid,
+      },
+    },
+    #regionParam(_, _) -> vid,
+  },
+};
+
+/// Resolves an indirect callee `ValueId` to its statically known `#lambda` node, mirroring
+/// `resolve_known_lambda`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [callee]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `#some(KnownLambda)` when [callee] originates directly from a `#lambda` node, else `#none`.
+resolve_known_lambda(m: ZirModule, callee: ValueId) -> #none | #some(KnownLambda) = match value_get(
+  m,
+  callee,
+) {
+  #none -> #none,
+  #some(vdef) -> match vdef.origin {
+    #nodeOutput(nid, _) -> match node_get(m, nid) {
+      #none -> #none,
+      #some(nd) -> match nd.kind {
+        #lambda(body, param_count, result_count) -> #some(
+          KnownLambda(node: nid, body:, param_count:, result_count:),
+        ),
+        _ -> #none,
+      },
+    },
+    #regionParam(_, _) -> #none,
+  },
+};
+
+/// Runs the iterative post-order region walk shared by [collect_callable_regions] and
+/// [compute_region_postorder].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [seed]: Initial stack (top of stack is expanded first).
+/// - [skip_lambda]: When `true`, nested `#lambda` bodies are not descended into.
+///
+/// ## Returns
+/// Post-order list of `RegionId`s (children strictly before parents).
+local region_postorder_walk(m: ZirModule, seed: [PostFrame], skip_lambda: bool) -> [RegionId] {
+  empty_stk: [PostFrame] = [];
+  loop {
+    initial stk = seed;
+    initial .post: [RegionId] = [];
+    while stk.len > 0;
+    (rest, fr) = stk.pop() else #empty -> (empty_stk, PostFrame(rid: -1, expanded: true));
+    if fr.expanded {
+      post' = post.push(fr.rid);
+      stk' = rest;
+    } else {
+      stk' = push_post_children(m, fr.rid, skip_lambda, rest.push(PostFrame(rid: fr.rid, expanded: true)));
+    };
+  }.post
+}
+
+/// Collects post-order regions owned by one callable (stopping at nested `#lambda` boundaries), mirroring
+/// `collect_callable_regions`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [body]: Entry body `RegionId` of the callable.
+///
+/// ## Returns
+/// Post-order list of `RegionId`s inside this callable.
+collect_callable_regions(m: ZirModule, body: RegionId) -> [RegionId] {
+  region_postorder_walk(m, [PostFrame(rid: body, expanded: false)], true)
+}
+
+/// Pushes child regions of [rid] onto [stk] in reverse order, optionally skipping `#lambda` bodies.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region being expanded.
+/// - [skip_lambda]: When `true`, nested `#lambda` bodies are not descended into.
+/// - [stk]: Running [PostFrame] stack.
+///
+/// ## Returns
+/// Extended [PostFrame] stack.
+local push_post_children(m: ZirModule, rid: RegionId, skip_lambda: bool, stk: [PostFrame]) -> [PostFrame] {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  children = loop ni {
+    initial .acc: [RegionId] = [];
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    nd = m.nodes[nid] else #outOfBounds -> default_node();
+    skip = skip_lambda && match nd.kind { #lambda(_, _, _) -> true, _ -> false };
+    acc' = if skip { acc } else { acc.concat(child_region_ids(m, nd.kind)) };
+  }.acc;
+  // Push children in reverse order so the stack pops them left to right.
+  loop ci {
+    initial .out = stk;
+    while ci < children.len;
+    out' = out.push(PostFrame(rid: get_int(children, children.len - 1 - ci, -1), expanded: false));
+  }.out
+}
+
+/// Computes iterative post-order over all regions reachable from [root_regions], mirroring
+/// `compute_region_postorder`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [root_regions]: Root function body regions in desired traversal order.
+///
+/// ## Returns
+/// Post-order list of `RegionId`s (children strictly before parents).
+compute_region_postorder(m: ZirModule, root_regions: [RegionId]) -> [RegionId] {
+  // Seed the stack in reverse so root_regions[0] is expanded first.
+  seed = loop i {
+    initial .s: [PostFrame] = [];
+    while i < root_regions.len;
+    s' = s.push(PostFrame(rid: get_int(root_regions, root_regions.len - 1 - i, -1), expanded: false));
+  }.s;
+  region_postorder_walk(m, seed, false)
+}
+
+/// Adds the call-graph edge of one node of callable [cid] to [gb] (`Lambda`, direct `Apply`, or an indirect
+/// `Apply` on a statically known lambda).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [gb]: Graph builder under construction.
+/// - [cid]: Source callable index.
+/// - [nid]: Node inspected.
+/// - [lambda_callable]: Mapping `node_id -> callable_idx` (`-1` for non-lambdas).
+///
+/// ## Returns
+/// Updated graph builder.
+local add_callable_edge(
+  m: ZirModule,
+  gb: DiGraphBuilder,
+  cid: int,
+  nid: NodeId,
+  lambda_callable: [int],
+) -> DiGraphBuilder {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #lambda(_, _, _) -> {
+      dst = get_int(lambda_callable, nid, -1);
+      if dst >= 0 then digraph_builder_add_edge(gb, node_id(cid), node_id(dst)) else gb
+    },
+    #apply(#direct(fid)) -> digraph_builder_add_edge(gb, node_id(cid), node_id(fid)),
+    #apply(#indirect) -> {
+      ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+      if ins.len == 0 { gb } else {
+        match resolve_known_lambda(m, get_int(ins, 0, -1)) {
+          #some(kl) -> {
+            dst = get_int(lambda_callable, kl.node, -1);
+            if dst >= 0 then digraph_builder_add_edge(gb, node_id(cid), node_id(dst)) else gb
+          },
+          #none -> gb,
+        }
+      }
+    },
+    _ -> gb,
+  }
+}
+
+/// Builds the callable dependency graph (`Lambda`, direct/known-lambda `Apply`) and runs Tarjan SCC in
+/// $O(V + E)$ time, mirroring `build_callable_sccs`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [callable_count]: Total number of callables (top-level funcs + lambdas).
+/// - [callable_regions]: Per-callable post-order region lists.
+/// - [lambda_callable]: Mapping `node_id -> callable_idx` (`-1` for non-lambdas).
+///
+/// ## Returns
+/// Reverse-topological `SccResult` over callables.
+build_callable_sccs(
+  m: ZirModule,
+  callable_count: int,
+  callable_regions: [[RegionId]],
+  lambda_callable: [int],
+) -> SccResult {
+  empty_r: [RegionId] = [];
+  gb_done = loop cid {
+    initial .gb = digraph_builder_with_nodes(callable_count);
+    while cid < callable_regions.len;
+    regs: [RegionId] = callable_regions[cid] else #outOfBounds -> empty_r;
+    gb' = loop ri {
+      initial .g1 = gb;
+      while ri < regs.len;
+      reg = m.regions[get_int(regs, ri, -1)] else #outOfBounds -> default_region();
+      g1' = loop ni {
+        initial .g2 = g1;
+        while ni < reg.nodes.len;
+        g2' = add_callable_edge(m, g2, cid, get_int(reg.nodes, ni, -1), lambda_callable);
+      }.g2;
+    }.g1;
+  }.gb;
+  tarjan_scc(digraph_builder_build(gb_done))
+}

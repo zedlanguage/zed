@@ -1,0 +1,422 @@
+//! Independent $O(V + E)$ soundness verifier for a [SharePlan](share.zed), mirroring
+//! `crates/zed-zir/src/share_verify.rs`.
+//!
+//! Re-derives region boundaries, call-graph SCCs, and required promotion sites, then checks that no `#local`
+//! value flows unpromoted into a `#maybeShared` sink, shared container, shared closure, parallel region,
+//! node, or function, or inter-thread port, and checks the function summaries and the plan digest. The
+//! per-node checks live in `zir.share_verify_nodes`.
+//!
+//! Mirrors: crates/zed-zir/src/share_verify.rs
+
+import hash.digest.{digest_eq};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.share.{
+  SharePlan,
+  ShareRoots,
+  share_id_set_sorted,
+  share_mode_is_local,
+  share_plan_is_region_parallel,
+};
+
+import zir.share_digest.{share_plan_compute_digest};
+
+import zir.share_error.{PlanSizeErr, RegionParallelErr, ShareError, ClosureShareErr, share_roots_validate};
+
+import zir.share_graph.{
+  build_region_share_meta,
+  compute_deepest_shared_lambdas,
+  crosses_parallel_boundary,
+  deepest_shared_crossed_lambda,
+};
+
+import zir.share_graph_walk.{OptNodeId};
+
+import zir.share_verify_ctx.{
+  ShareCheck,
+  VerifyCtx,
+  verify_check_of,
+  verify_err_of,
+  verify_mode,
+  verify_require_shared,
+};
+
+import zir.share_verify_nodes.{verify_node};
+
+import zir.share_verify_sites.{verify_func_summaries, verify_promote_sites};
+
+import zir.validate.{validate_module};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Independently verifies every soundness invariant of [plan] for [m] and [roots] (Rust `verify_share_plan`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [roots]: Parallel and shared roots.
+/// - [plan]: Plan to verify.
+///
+/// ## Returns
+/// `#ok` when the plan is sound.
+///
+/// ## Fails
+/// The first [ShareError](share_error.zed) in the Rust check order: module, roots, table sizes, region flags,
+/// roots, nodes, region results, function summaries, promotion sites, then the digest.
+verify_share_plan(m: ZirModule, roots: ShareRoots, plan: SharePlan) -> #ok
+  | #err(ShareError) = match validate_module(m) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> match share_roots_validate(roots, m) {
+    #err(e) -> #err(e),
+    #ok -> match check_plan_sizes(m, plan) {
+      #err(e) -> #err(e),
+      #ok -> {
+        meta = build_region_share_meta(m, roots);
+        deepest = compute_deepest_shared_lambdas(
+          meta,
+          v -> !share_mode_is_local(plan.value_modes[v] else #outOfBounds -> #local),
+        );
+        verify_with_ctx(VerifyCtx(m:, roots:, plan:, meta:, deepest:))
+      },
+    },
+  },
+};
+
+/// Runs the context checks in order, then compares the digest.
+///
+/// ## Params
+/// - [c]: Verification context.
+///
+/// ## Returns
+/// `#ok` when every check passes.
+///
+/// ## Fails
+/// The first failing check, or `#digestMismatch(expected, found)`.
+local verify_with_ctx(c: VerifyCtx) -> ShareCheck = match verify_region_flags(c) {
+  #err(e) -> #err(e),
+  #ok -> match verify_roots(c) {
+    #err(e) -> #err(e),
+    #ok -> match verify_all_nodes(c) {
+      #err(e) -> #err(e),
+      #ok -> match verify_region_results(c) {
+        #err(e) -> #err(e),
+        #ok -> match verify_func_summaries(c) {
+          #err(e) -> #err(e),
+          #ok -> match verify_promote_sites(c) {
+            #err(e) -> #err(e),
+            #ok -> {
+              expected = share_plan_compute_digest(c.plan);
+              if digest_eq(c.plan.digest, expected) { #ok } else {
+                #err(#digestMismatch(expected, c.plan.digest))
+              }
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Checks that the three dense plan tables match the module's arena sizes (Rust `check_plan_sizes`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [plan]: Plan to check.
+///
+/// ## Returns
+/// `#ok` when all sizes match.
+///
+/// ## Fails
+/// `#planSizeMismatch` naming the first mismatched table.
+local check_plan_sizes(m: ZirModule, plan: SharePlan) -> ShareCheck = if plan.value_modes.len
+  != m.values.len {
+  #err(
+    #planSizeMismatch(PlanSizeErr(table: "value_modes", expected: m.values.len, got: plan.value_modes.len)),
+  )
+} else if plan.func_summaries.len != m.funcs.len {
+  #err(
+    #planSizeMismatch(
+      PlanSizeErr(table: "func_summaries", expected: m.funcs.len, got: plan.func_summaries.len),
+    ),
+  )
+} else if plan.region_parallel.len != m.regions.len {
+  #err(
+    #planSizeMismatch(
+      PlanSizeErr(table: "region_parallel", expected: m.regions.len, got: plan.region_parallel.len),
+    ),
+  )
+} else { #ok };
+
+/// Checks every region's parallel flag against the re-derived one (Rust `verify_region_flags`).
+///
+/// ## Params
+/// - [c]: Verification context.
+///
+/// ## Returns
+/// `#ok` when all flags match.
+///
+/// ## Fails
+/// `#regionParallelMismatch` for the first differing region.
+local verify_region_flags(c: VerifyCtx) -> ShareCheck = verify_check_of(
+  loop rid {
+    initial err: #none | #some(ShareError) = #none;
+    while rid < c.m.regions.len && match err { #none -> true, _ -> false };
+    expected = get_bool(c.meta.region_parallel, rid, false);
+    got = share_plan_is_region_parallel(c.plan, rid);
+    if got != expected {
+      err' = #some(#regionParallelMismatch(RegionParallelErr(region: rid, expected:, got:)));
+    };
+    err
+  },
+);
+
+/// Checks that explicit shared values, parallel-entry function boundaries, parallel region boundaries, and
+/// parallel node IO are all shared (Rust `verify_roots`).
+///
+/// ## Params
+/// - [c]: Verification context.
+///
+/// ## Returns
+/// `#ok` when every root is shared.
+///
+/// ## Fails
+/// `#unpromotedEscape` for the first `#local` root value.
+local verify_roots(c: VerifyCtx) -> ShareCheck {
+  values = share_id_set_sorted(c.roots.shared_values);
+  regions = share_id_set_sorted(c.roots.parallel_regions);
+  nodes = share_id_set_sorted(c.roots.parallel_nodes);
+  e1 = loop i {
+    initial err: #none | #some(ShareError) = #none;
+    while i < values.len && match err { #none -> true, _ -> false };
+    v = get_int(values, i, -1);
+    rid = match c.m.values[v] { #outOfBounds -> 0, d -> d.region };
+    err' = verify_err_of(verify_require_shared(c, rid, #none, v, "explicit shared_values root"));
+    err
+  };
+  e2 = loop fid {
+    initial err = e1;
+    while fid < c.m.funcs.len && match err { #none -> true, _ -> false };
+    if get_bool(c.meta.func_is_parallel_entry, fid, false) {
+      err' = match c.m.funcs[fid] {
+        #outOfBounds -> #none,
+        f -> verify_err_of(verify_region_boundary_shared(c, f.body, "parallel entrypoint function")),
+      };
+    };
+    err
+  };
+  e3 = loop i {
+    initial err = e2;
+    while i < regions.len && match err { #none -> true, _ -> false };
+    err' = verify_err_of(
+      verify_region_boundary_shared(c, get_int(regions, i, -1), "parallel_regions boundary"),
+    );
+    err
+  };
+  verify_check_of(
+    loop i {
+      initial err = e3;
+      while i < nodes.len && match err { #none -> true, _ -> false };
+      err' = verify_err_of(verify_parallel_node(c, get_int(nodes, i, -1)));
+      err
+    },
+  )
+}
+
+/// Checks that every input then output of parallel root node [nid] is shared.
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Parallel root node.
+///
+/// ## Returns
+/// `#ok` when all IO values are shared.
+///
+/// ## Fails
+/// `#unpromotedEscape` for the first `#local` value.
+local verify_parallel_node(c: VerifyCtx, nid: int) -> ShareCheck {
+  rid = match c.m.nodes[nid] { #outOfBounds -> 0, n -> n.region };
+  empty_v: [ValueId] = [];
+  ins = match zir_node_inputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
+  outs = match zir_node_outputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
+  match require_all_shared(c, rid, #some(nid), ins, "parallel_nodes input") {
+    #err(e) -> #err(e),
+    #ok -> require_all_shared(c, rid, #some(nid), outs, "parallel_nodes output"),
+  }
+}
+
+/// Requires every value of [vals] to be shared.
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [rid]: Region reported on failure.
+/// - [nid]: Node reported on failure, or `#none`.
+/// - [vals]: Values to check.
+/// - [reason]: Failure reason.
+///
+/// ## Returns
+/// `#ok` when all are shared.
+///
+/// ## Fails
+/// `#unpromotedEscape` for the first `#local` value.
+local require_all_shared(
+  c: VerifyCtx,
+  rid: RegionId,
+  nid: OptNodeId,
+  vals: [ValueId],
+  reason: Utf8String,
+) -> ShareCheck = verify_check_of(
+  loop i {
+    initial err: #none | #some(ShareError) = #none;
+    while i < vals.len && match err { #none -> true, _ -> false };
+    err' = verify_err_of(verify_require_shared(c, rid, nid, get_int(vals, i, -1), reason));
+    err
+  },
+);
+
+/// Requires the parameters then results of region [rid] to be shared (Rust `verify_region_boundary_shared`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [rid]: Boundary region.
+/// - [reason]: Failure reason.
+///
+/// ## Returns
+/// `#ok` when the boundary is shared or the region does not exist.
+///
+/// ## Fails
+/// `#unpromotedEscape` for the first `#local` boundary value.
+local verify_region_boundary_shared(
+  c: VerifyCtx,
+  rid: RegionId,
+  reason: Utf8String,
+) -> ShareCheck = match c.m.regions[rid] {
+  #outOfBounds -> #ok,
+  reg -> match require_all_shared(c, rid, #none, reg.params, reason) {
+    #err(e) -> #err(e),
+    #ok -> require_all_shared(c, rid, #none, reg.results, reason),
+  },
+};
+
+/// Checks every node's outer references (except `Return` inputs) and then its kind-specific invariants (Rust
+/// `verify_all_nodes`).
+///
+/// ## Params
+/// - [c]: Verification context.
+///
+/// ## Returns
+/// `#ok` when every node passes.
+///
+/// ## Fails
+/// The first node error.
+local verify_all_nodes(c: VerifyCtx) -> ShareCheck {
+  empty_v: [ValueId] = [];
+  verify_check_of(
+    loop nid {
+      initial err: #none | #some(ShareError) = #none;
+      while nid < c.m.nodes.len && match err { #none -> true, _ -> false };
+      err' = match c.m.nodes[nid] {
+        #outOfBounds -> #none,
+        node -> {
+          ins = match zir_node_inputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
+          outs = match zir_node_outputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
+          is_ret = match node.kind { #returnNode -> true, _ -> false };
+          refs = if is_ret then #ok else verify_outer_refs(c, node.region, #some(nid), ins);
+          match refs {
+            #err(e) -> #some(e),
+            #ok -> verify_err_of(verify_node(c, nid, node.region, node.kind, ins, outs)),
+          }
+        },
+      };
+      err
+    },
+  )
+}
+
+/// Checks every region result as an outer reference with no node (Rust `verify_region_results`).
+///
+/// ## Params
+/// - [c]: Verification context.
+///
+/// ## Returns
+/// `#ok` when every result passes.
+///
+/// ## Fails
+/// The first outer-reference error.
+local verify_region_results(c: VerifyCtx) -> ShareCheck = verify_check_of(
+  loop rid {
+    initial err: #none | #some(ShareError) = #none;
+    while rid < c.m.regions.len && match err { #none -> true, _ -> false };
+    err' = match c.m.regions[rid] {
+      #outOfBounds -> #none,
+      reg -> verify_err_of(verify_outer_refs(c, rid, #none, reg.results)),
+    };
+    err
+  },
+);
+
+/// Applies [verify_outer_ref] to each value of [vals] in order.
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [rid]: Region containing the uses.
+/// - [nid]: Using node, or `#none`.
+/// - [vals]: Used values.
+///
+/// ## Returns
+/// `#ok` when every use passes.
+///
+/// ## Fails
+/// The first outer-reference error.
+local verify_outer_refs(
+  c: VerifyCtx,
+  rid: RegionId,
+  nid: OptNodeId,
+  vals: [ValueId],
+) -> ShareCheck = verify_check_of(
+  loop i {
+    initial err: #none | #some(ShareError) = #none;
+    while i < vals.len && match err { #none -> true, _ -> false };
+    err' = verify_err_of(verify_outer_ref(c, rid, nid, get_int(vals, i, -1)));
+    err
+  },
+);
+
+/// Requires a use that crosses a parallel boundary to be shared, and a value referenced from inside a shared
+/// lambda to be shared (Rust `verify_outer_ref`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [rid]: Region containing the use.
+/// - [nid]: Using node, or `#none`.
+/// - [val]: Used value.
+///
+/// ## Returns
+/// `#ok` when the use is sound.
+///
+/// ## Fails
+/// `#unpromotedEscape` or `#closureShareMismatch`.
+local verify_outer_ref(c: VerifyCtx, rid: RegionId, nid: OptNodeId, val: ValueId) -> ShareCheck {
+  crossing = if crosses_parallel_boundary(c.m, c.meta, rid, val) {
+    verify_require_shared(c, rid, nid, val, "outer value crossing parallel boundary")
+  } else { #ok };
+  match crossing {
+    #err(e) -> #err(e),
+    #ok -> match deepest_shared_crossed_lambda(c.meta, c.m, c.deepest, rid, val) {
+      #some(lam_nid, lam_val) -> if share_mode_is_local(verify_mode(c, val)) {
+        #err(
+          #closureShareMismatch(
+            ClosureShareErr(
+              node: lam_nid,
+              lhs: lam_val,
+              rhs: val,
+              reason: "shared lambda references Local outer value",
+            ),
+          ),
+        )
+      } else { #ok },
+      #none -> #ok,
+    },
+  }
+}

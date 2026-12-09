@@ -1,0 +1,408 @@
+//! Callee restitutable parameter-drop and transitive call propagation map consumed by `zed-codegen`'s
+//! specialized `zed_fn_{fid}_rest` lowering (§2.4.1), plus `Gamma` tag-guard detection.
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes_map.rs
+//!
+//! For each owned RC formal parameter with a non-empty untouched-tag set, an explicit stack walks the
+//! result-producing node of each region and records leaf atom-return drops, unmatched `ElseHandle`
+//! fallthrough drops, and calls or primitives that inherit the caller's restitute bit. The leaf recorders
+//! live in `rc_outcomes_map_record`.
+//!
+//! ## Complexity
+//! $O(P \cdot (V + E))$ for $P$ owned RC parameters.
+
+import intern.interner.{SymId, sym_id};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{FuncDef, ValueDef, ZirModule, zir_const_val, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.rc_borrow.{BorrowPlan};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_model.{RestitutedCallEntry};
+
+import zir.rc_outcomes.{module_outcomes_node_possible_atoms};
+
+import zir.rc_outcomes_atoms.{sym_set_contains};
+
+import zir.rc_outcomes_map_record.{
+  push_else_children,
+  record_direct_apply_propagation,
+  record_else_unhandled_guards,
+  record_prim_propagation,
+  region_param,
+};
+
+import zir.rc_outcomes_scc.{is_owned_rc_param};
+
+import span.types.{span_synthetic};
+
+import zir.rc_outcomes_types.{
+  CalleeRestituteMap,
+  GammaTagGuard,
+  ModuleOutcomes,
+  callee_restitute_empty,
+  func_outcome_untouched_tags_for_param,
+  module_outcomes_func_summary,
+};
+
+/// Returns the producing node of [vid] when [vid] is output `0` of that node.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [vid]: Value id.
+///
+/// ## Returns
+/// The node id, or `-1` when [vid] is out of range, a region parameter, or a non-zero output.
+local output0_node(m: ZirModule, vid: ValueId) -> NodeId {
+  def = m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  if vid < 0 || vid >= m.values.len { -1 } else {
+    match def.origin { #nodeOutput(nid, 0) -> nid, #nodeOutput(_, _) -> -1, #regionParam(_, _) -> -1 }
+  }
+}
+
+/// Returns the first input of [nid].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [nid]: Node id.
+///
+/// ## Returns
+/// `#some(value)`, or `#none` when [nid] is out of range or has no inputs.
+local first_input(m: ZirModule, nid: NodeId) -> #none | #some(ValueId) = match zir_node_inputs(m, nid) {
+  #some(ins) -> if ins.len == 0 { #none } else { #some(get_int(ins, 0, -1)) },
+  #none -> #none,
+};
+
+/// Detects whether a 2-branch `Gamma` node tests a fallible node's output for a specific failure atom
+/// discriminant (`AtomIs`, `Not(AtomIs)`, `IsAnyAtom`, `Not(IsAnyAtom)`).
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [outcomes]: Computed [ModuleOutcomes].
+/// - [gamma_nid]: `Gamma` node.
+/// - [branches]: Its branch pool span.
+///
+/// ## Returns
+/// `#some(guard)` proving the source node's result has discriminant `Atom(tag)` on `matched_branch`, else
+/// `#none`.
+detect_gamma_tag_guard(m: ZirModule, outcomes: ModuleOutcomes, gamma_nid: NodeId, branches: IdSpan) -> #none
+  | #some(GammaTagGuard) {
+  n_br = match zir_region_pool_slice(m, branches) { #some(xs) -> xs.len, #none -> 0 };
+  if n_br != 2 { #none } else {
+    match first_input(m, gamma_nid) {
+      #none -> #none,
+      #some(sel_vid) -> {
+        (test_vid, negated) = unwrap_bool_not(m, sel_vid);
+        test_nid = output0_node(m, test_vid);
+        if test_nid < 0 || test_nid >= m.nodes.len { #none } else {
+          match first_input(m, test_nid) {
+            #none -> #none,
+            #some(scrutinee) -> {
+              source_node = output0_node(m, scrutinee);
+              test_node = m.nodes[test_nid] else #outOfBounds -> def_empty_node();
+              tag_o: #none | #some(SymId) = if source_node < 0 { #none } else {
+                match test_node.kind {
+                  #prim(#atomIs(sym)) -> #some(sym),
+                  #prim(#isAnyAtom) -> {
+                    (atoms, unknown) = module_outcomes_node_possible_atoms(outcomes, m, source_node);
+                    if unknown || atoms.len != 1 { #none } else {
+                      #some(atoms[0] else #outOfBounds -> sym_id(0))
+                    }
+                  },
+                  _ -> #none,
+                }
+              };
+              match tag_o {
+                #none -> #none,
+                #some(tag) -> {
+                  matched_branch = if negated { 0 } else { 1 };
+                  other_branch = if negated { 1 } else { 0 };
+                  #some(GammaTagGuard(source_node:, tag:, matched_branch:, other_branch:))
+                },
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Peels a chain of `Prim(Not)` producers off [vid], counting the parity.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [vid]: Selector value.
+///
+/// ## Returns
+/// `(innermost_value, negated)`.
+local unwrap_bool_not(m: ZirModule, vid: ValueId) -> (ValueId, bool) {
+  r = loop {
+    initial .cur = vid;
+    initial .negated = false;
+    initial .go = true;
+    while go;
+    nid = output0_node(m, cur);
+    node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+    is_not = nid >= 0 && nid < m.nodes.len && match node.kind { #prim(#not) -> true, _ -> false };
+    match if is_not { first_input(m, nid) } else { #none } {
+      #some(inner) -> {
+        cur' = inner;
+        negated' = !negated;
+      },
+      #none -> {
+        go' = false;
+      },
+    };
+  };
+  (r.cur, r.negated)
+}
+
+/// Computes the exact set of restitutable parameter drops and transitive call propagations for every
+/// top-level function with a non-empty `FuncOutcomeSummary`.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [borrows]: Computed [BorrowPlan].
+/// - [outcomes]: Computed [ModuleOutcomes].
+///
+/// ## Returns
+/// The [CalleeRestituteMap] with no caller-side restituted call sites.
+compute_callee_restitute_map(
+  m: ZirModule,
+  borrows: BorrowPlan,
+  outcomes: ModuleOutcomes,
+) -> CalleeRestituteMap {
+  empty: [RestitutedCallEntry] = [];
+  compute_callee_restitute_map_with_calls(m, borrows, outcomes, empty)
+}
+
+/// Computes the [CalleeRestituteMap], skipping operand slots the caller already restitutes locally.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [borrows]: Computed [BorrowPlan].
+/// - [outcomes]: Computed [ModuleOutcomes].
+/// - [restituted_calls]: Caller-side restituted call sites, sorted by node.
+///
+/// ## Returns
+/// The [CalleeRestituteMap].
+compute_callee_restitute_map_with_calls(
+  m: ZirModule,
+  borrows: BorrowPlan,
+  outcomes: ModuleOutcomes,
+  restituted_calls: [RestitutedCallEntry],
+) -> CalleeRestituteMap {
+  loop fid {
+    initial .map = callee_restitute_empty();
+    while fid < m.funcs.len;
+    func = m.funcs[fid]
+      else #outOfBounds -> FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    map' = match module_outcomes_func_summary(outcomes, fid) {
+      #none -> map,
+      #some(summary) -> if func.body < 0 || func.body >= m.regions.len { map } else {
+        body_reg = m.regions[func.body] else #outOfBounds -> def_empty_region();
+        loop p_idx {
+          initial .acc = map;
+          while p_idx < body_reg.params.len && p_idx < 64;
+          if is_owned_rc_param(m, borrows, fid, p_idx) {
+            tags = func_outcome_untouched_tags_for_param(summary, p_idx);
+            if tags.len > 0 {
+              pvid = get_int(body_reg.params, p_idx, -1);
+              acc' = trace_callee_param_restitute(
+                m,
+                outcomes,
+                restituted_calls,
+                func.body,
+                pvid,
+                p_idx,
+                tags,
+                acc,
+              );
+            };
+          };
+        }.acc
+      },
+    };
+  }.map
+}
+
+/// Walks the regions reachable from `(root_rid, root_vid)` along forwarded aliases of one formal parameter.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [outcomes]: Computed [ModuleOutcomes].
+/// - [restituted_calls]: Caller-side restituted call sites, sorted by node.
+/// - [root_rid]: Function body region.
+/// - [root_vid]: Formal parameter value.
+/// - [param_idx]: Formal parameter index.
+/// - [tags]: Untouched tags of that parameter, sorted by `raw`.
+/// - [map]: Running [CalleeRestituteMap].
+///
+/// ## Returns
+/// Updated [CalleeRestituteMap].
+local trace_callee_param_restitute(
+  m: ZirModule,
+  outcomes: ModuleOutcomes,
+  restituted_calls: [RestitutedCallEntry],
+  root_rid: RegionId,
+  root_vid: ValueId,
+  param_idx: int,
+  tags: [SymId],
+  map: CalleeRestituteMap,
+) -> CalleeRestituteMap {
+  empty_st: [(RegionId, ValueId)] = [];
+  r = loop {
+    initial .stack: [(RegionId, ValueId)] = [(root_rid, root_vid)];
+    initial .cm = map;
+    while stack.len > 0;
+    (rest, top) = stack.pop() else #empty -> (empty_st, (-1, -1));
+    (rid, vid) = top;
+    cm1 = cm with { restitutable_values = cm.restitutable_values.set((rid, vid), true) };
+    match resolve_trace_result_node(m, rid) {
+      #none -> {
+        stack' = rest;
+        cm' = cm1;
+      },
+      #some((res_nid, kind)) -> {
+        (cm2, st2) = trace_callee_node(
+          m,
+          outcomes,
+          restituted_calls,
+          rid,
+          vid,
+          res_nid,
+          kind,
+          param_idx,
+          tags,
+          cm1,
+          rest,
+        );
+        stack' = st2;
+        cm' = cm2;
+      },
+    };
+  };
+  r.cm
+}
+
+/// Returns the node producing the sole result of [rid].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [rid]: Region id.
+///
+/// ## Returns
+/// `#some((node, kind))` when [rid] has exactly one result, that result is output `0` of a node, and the node
+/// lives in [rid] or is a `Const`; else `#none`.
+local resolve_trace_result_node(m: ZirModule, rid: RegionId) -> #none | #some((NodeId, NodeKind)) {
+  reg = m.regions[rid] else #outOfBounds -> def_empty_region();
+  if rid < 0 || rid >= m.regions.len || reg.results.len != 1 { #none } else {
+    res = get_int(reg.results, 0, -1);
+    def = m.values[res] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+    res_nid = output0_node(m, res);
+    if res_nid < 0 || res_nid >= m.nodes.len { #none } else {
+      node = m.nodes[res_nid] else #outOfBounds -> def_empty_node();
+      is_const = match node.kind { #constVal(_) -> true, _ -> false };
+      if def.region != rid && !is_const { #none } else { #some((res_nid, node.kind)) }
+    }
+  }
+}
+
+/// Classifies one result-producing node: records leaf guarded drops and propagations, and pushes nested
+/// regions with their local aliases of [vid].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [outcomes]: Computed [ModuleOutcomes].
+/// - [restituted_calls]: Caller-side restituted call sites, sorted by node.
+/// - [rid]: Current region.
+/// - [vid]: Tracked alias in [rid].
+/// - [res_nid]: Result-producing node of [rid].
+/// - [kind]: Its kind.
+/// - [param_idx]: Formal parameter index.
+/// - [tags]: Untouched tags of that parameter, sorted by `raw`.
+/// - [map]: Running [CalleeRestituteMap].
+/// - [stack]: Trace stack.
+///
+/// ## Returns
+/// `(map, stack)` after the update.
+local trace_callee_node(
+  m: ZirModule,
+  outcomes: ModuleOutcomes,
+  restituted_calls: [RestitutedCallEntry],
+  rid: RegionId,
+  vid: ValueId,
+  res_nid: NodeId,
+  kind: NodeKind,
+  param_idx: int,
+  tags: [SymId],
+  map: CalleeRestituteMap,
+  stack: [(RegionId, ValueId)],
+) -> (CalleeRestituteMap, [(RegionId, ValueId)]) {
+  empty_v: [ValueId] = [];
+  empty_r: [RegionId] = [];
+  inputs = match zir_node_inputs(m, res_nid) { #some(xs) -> xs, #none -> empty_v };
+  guard_drop = map with { guarded_drops = map.guarded_drops.set((rid, vid), param_idx) };
+  match kind {
+    #constVal(cid) -> match zir_const_val(m, cid) {
+      #some(#atom(sym)) -> (if sym_set_contains(tags, sym) { guard_drop } else { map }, stack),
+      _ -> (map, stack),
+    },
+    #prim(#atomWrap(sym)) -> (
+      if sym_set_contains(tags, sym) && !contains_int(inputs, vid) { guard_drop } else { map },
+      stack,
+    ),
+    #prim(_) -> (
+      record_prim_propagation(m, restituted_calls, res_nid, inputs, vid, param_idx, tags, map),
+      stack,
+    ),
+    #apply(#direct(callee)) -> (
+      record_direct_apply_propagation(
+        outcomes,
+        restituted_calls,
+        callee,
+        res_nid,
+        inputs,
+        vid,
+        param_idx,
+        tags,
+        map,
+      ),
+      stack,
+    ),
+    #gamma(branches) -> {
+      fwd = loop i {
+        initial .pos = -1;
+        while i + 1 < inputs.len && pos < 0;
+        if get_int(inputs, i + 1, -1) == vid {
+          pos' = i;
+        };
+      }.pos;
+      brs = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_r };
+      st = loop k {
+        initial .s = stack;
+        while k < brs.len;
+        br = get_int(brs, k, -1);
+        bv = if fwd < 0 { vid } else { match region_param(m, br, fwd) { #some(p) -> p, #none -> vid } };
+        s' = s.push((br, bv));
+      }.s;
+      (map, st)
+    },
+    #elseHandle(body, arms, default_arm) -> {
+      map2 = match default_arm {
+        #none -> record_else_unhandled_guards(m, rid, vid, arms, param_idx, tags, map),
+        #some(_) -> map,
+      };
+      (map2, push_else_children(m, inputs, vid, body, arms, default_arm, stack))
+    },
+    _ -> (map, stack),
+  }
+}

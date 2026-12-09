@@ -1,0 +1,261 @@
+//! Recursive-branch half of the single-pass Value-Hole TRMC `Theta` emitter (`design/05-01 §2.4.3(1)`).
+//!
+//! Each iteration allocates one cell via `BoxAllocZeroed` (leaving `Unit` in the hole slot), checks the
+//! allocation for failure, and either records the first cell as the root or patches the preceding cell's hole
+//! in place via write-once `WriteHoleSlot`.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_trmc_emit.rs
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{zir_node_inputs};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+import zir.rc_liveness.tree_build.{def_empty_region};
+
+import zir.reuse_loop_clone.{CloneScratch};
+
+import zir.reuse_loop_emit.{
+  TrmcEmitter,
+  trmc_emitter_create_region,
+  trmc_emitter_emit_const,
+  trmc_emitter_emit_gamma,
+  trmc_emitter_emit_prim,
+  trmc_emitter_map_val,
+  trmc_emitter_set_region_results,
+};
+
+import zir.reuse_loop_trmc_emit_ctx.{
+  TrmcEmitCtx,
+  emit_abort_step_results,
+  impure_unk_fact,
+  trmc_bind_params,
+  trmc_clone_nodes_except,
+  trmc_map_vals,
+  unk_param_specs,
+};
+
+import span.types.{Span, span_synthetic};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Returns the `BoxAllocZeroed` descriptor constant and its fact: `Int(1)` for `ArrayMake`, the atom symbol
+/// for `AtomWrap`, and `Int(0)` otherwise.
+local cell_descriptor(ctor_op: PrimOp) -> (ConstVal, EdgeFact) = match ctor_op {
+  #arrayMake -> (#int(1), edge_fact_typed(#int)),
+  #atomWrap(sym) -> (#atom(sym), edge_fact_typed(#atomSym(sym))),
+  _ -> (#int(0), edge_fact_typed(#int)),
+};
+
+/// Emits the `BoxAllocZeroed` cell for one iteration in region [nr] (Rust `emit_box_alloc_zeroed`).
+///
+/// ## Params
+/// - [ctx]: Emit context.
+/// - [e]: Emitter.
+/// - [nr]: Rebuilt recursive branch region.
+/// - [scratch]: Clone maps holding the mapped constructor operands.
+///
+/// ## Returns
+/// The updated emitter and the cell value. The descriptor is `Int(1)` for `ArrayMake`, the atom symbol for
+/// `AtomWrap`, and `Int(0)` otherwise; the hole operand is `Unit`.
+emit_box_alloc_zeroed(ctx: TrmcEmitCtx, e: TrmcEmitter, nr: RegionId, scratch: CloneScratch) -> (
+  TrmcEmitter,
+  ValueId,
+) {
+  sp = span_synthetic();
+  (desc_const, desc_fact) = cell_descriptor(ctx.ctor_op);
+  (e1, _, desc_v) = trmc_emitter_emit_const(e, nr, desc_const, desc_fact, sp);
+  (e2, _, hole_unit) = trmc_emitter_emit_const(e1, nr, #unit, edge_fact_typed(#unknown), sp);
+  ctor_ins = match zir_node_inputs(ctx.module, ctx.cand.constructor_node) { #some(xs) -> xs, #none -> [] };
+  hole_i = ctx.cand.hole_field_index;
+  r = loop slot {
+    initial .em = e2;
+    initial .ins: [ValueId] = [desc_v];
+    while slot < ctor_ins.len;
+    (e3, v) = if slot == hole_i { (em, hole_unit) } else {
+      trmc_emitter_map_val(em, scratch.vmap, get_int(ctor_ins, slot, -1))
+    };
+    em' = e3;
+    ins' = ins.push(v);
+  };
+  (e4, _, cell) = trmc_emitter_emit_prim(r.em, nr, #boxAllocZeroed, r.ins, ctx.ctor_out_fact, sp);
+  (e4, cell)
+}
+
+/// Emits the allocation failure test of [cell] (Rust `emit_alloc_oom_check`).
+///
+/// A successful `BoxAllocZeroed` for `AtomWrap` holds payload `Unit` (not an atom); a failed allocation
+/// returns a bare failure atom whose `AtomPayload` fails with `#typeMismatch`. Other layouts test the cell
+/// itself with `IsAnyAtom`.
+///
+/// ## Returns
+/// The updated emitter and the boolean failure value.
+emit_alloc_oom_check(ctor_op: PrimOp, e: TrmcEmitter, nr: RegionId, cell: ValueId, sp: Span) -> (
+  TrmcEmitter,
+  ValueId,
+) {
+  b_fact = edge_fact_typed(#bool);
+  match ctor_op {
+    #atomWrap(_) -> {
+      (e1, _, probe) = trmc_emitter_emit_prim(e, nr, #atomPayload, [cell], edge_fact_typed(#unknown), sp);
+      (e2, _, v) = trmc_emitter_emit_prim(e1, nr, #isAnyAtom, [probe], b_fact, sp);
+      (e2, v)
+    },
+    _ -> {
+      (e1, _, v) = trmc_emitter_emit_prim(e, nr, #isAnyAtom, [cell], b_fact, sp);
+      (e1, v)
+    },
+  }
+}
+
+/// Builds the link branch that patches the preceding cell's hole with the new cell (Rust
+/// `emit_trmc_link_branch`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [hole_field_index]: Hole slot index.
+/// - [inner_specs]: Specs of the branch parameters `(root, hole, cell)`.
+/// - [step_out_facts]: Facts of the four step outputs `(cont, root, hole, has_root)`.
+/// - [sp]: Source span of the emitted nodes.
+///
+/// ## Returns
+/// The updated emitter and the branch region; a failed write aborts the loop with the write result as root.
+emit_trmc_link_branch(
+  e: TrmcEmitter,
+  hole_field_index: int,
+  inner_specs: [ParamSpec],
+  step_out_facts: [EdgeFact],
+  sp: Span,
+) -> (TrmcEmitter, RegionId) {
+  b_fact = edge_fact_typed(#bool);
+  (e1, br_link, lp) = trmc_emitter_create_region(e, #gammaBranch, inner_specs);
+  (e2, _, hole_idx) = trmc_emitter_emit_const(e1, br_link, #int(hole_field_index), edge_fact_typed(#int), sp);
+  ws_ins = [get_int(lp, 1, 0), hole_idx, get_int(lp, 2, 0)];
+  (e3, _, ws) = trmc_emitter_emit_prim(e2, br_link, #writeHoleSlot, ws_ins, impure_unk_fact(), sp);
+  (e4, _, ws_fail) = trmc_emitter_emit_prim(e3, br_link, #isAnyAtom, [ws], b_fact, sp);
+  ws_specs = unk_param_specs(3);
+  (e5, br_ws_ok, wop) = trmc_emitter_create_region(e4, #gammaBranch, ws_specs);
+  (e6, _, ct) = trmc_emitter_emit_const(e5, br_ws_ok, #bool(true), b_fact, sp);
+  (e7, _, ht) = trmc_emitter_emit_const(e6, br_ws_ok, #bool(true), b_fact, sp);
+  e8 = trmc_emitter_set_region_results(e7, br_ws_ok, [ct, get_int(wop, 0, 0), get_int(wop, 1, 0), ht]);
+  (e9, br_ws_fail, wfp) = trmc_emitter_create_region(e8, #gammaBranch, ws_specs);
+  e10 = emit_abort_step_results(e9, br_ws_fail, get_int(wfp, 2, 0), sp);
+  gamma_ins = [get_int(lp, 0, 0), get_int(lp, 2, 0), ws];
+  (e11, _, ws_out) = trmc_emitter_emit_gamma(
+    e10,
+    br_link,
+    ws_fail,
+    gamma_ins,
+    [br_ws_ok, br_ws_fail],
+    step_out_facts,
+    sp,
+  );
+  (trmc_emitter_set_region_results(e11, br_link, ws_out), br_link)
+}
+
+/// Emits the step `Gamma` of one iteration: first-cell or link on success, abort on allocation failure (Rust
+/// `emit_trmc_rec_step`).
+///
+/// ## Params
+/// - [ctx]: Emit context.
+/// - [e]: Emitter.
+/// - [nr]: Rebuilt recursive branch region.
+/// - [state]: Loop state `[root, hole, has_root]`.
+/// - [cell]: Freshly allocated cell.
+/// - [sp]: Source span of the emitted nodes.
+///
+/// ## Returns
+/// The updated emitter and the four step outputs `(cont, root, hole, has_root)`.
+emit_trmc_rec_step(
+  ctx: TrmcEmitCtx,
+  e: TrmcEmitter,
+  nr: RegionId,
+  state: [ValueId],
+  cell: ValueId,
+  sp: Span,
+) -> (TrmcEmitter, [ValueId]) {
+  unk = edge_fact_typed(#unknown);
+  b_fact = edge_fact_typed(#bool);
+  step_out_facts = [b_fact, unk, unk, b_fact];
+  oom_specs = [param_spec_new(unk), param_spec_new(unk), param_spec_new(b_fact), param_spec_new(unk)];
+  (e1, br_ok, op) = trmc_emitter_create_region(e, #gammaBranch, oom_specs);
+  inner_specs = unk_param_specs(3);
+  (e2, br_first, fp) = trmc_emitter_create_region(e1, #gammaBranch, inner_specs);
+  (e3, _, ct) = trmc_emitter_emit_const(e2, br_first, #bool(true), b_fact, sp);
+  (e4, _, ht) = trmc_emitter_emit_const(e3, br_first, #bool(true), b_fact, sp);
+  e5 = trmc_emitter_set_region_results(e4, br_first, [ct, get_int(fp, 2, 0), get_int(fp, 2, 0), ht]);
+  (e6, br_link) = emit_trmc_link_branch(e5, ctx.cand.hole_field_index, inner_specs, step_out_facts, sp);
+  link_ins = [get_int(op, 0, 0), get_int(op, 1, 0), get_int(op, 3, 0)];
+  (e7, _, linked) = trmc_emitter_emit_gamma(
+    e6,
+    br_ok,
+    get_int(op, 2, 0),
+    link_ins,
+    [br_first, br_link],
+    step_out_facts,
+    sp,
+  );
+  e8 = trmc_emitter_set_region_results(e7, br_ok, linked);
+  (e9, br_oom, ep) = trmc_emitter_create_region(e8, #gammaBranch, oom_specs);
+  e10 = emit_abort_step_results(e9, br_oom, get_int(ep, 3, 0), sp);
+  (e11, is_oom) = emit_alloc_oom_check(ctx.ctor_op, e10, nr, cell, sp);
+  step_ins = [get_int(state, 0, 0), get_int(state, 1, 0), get_int(state, 2, 0), cell];
+  (e12, _, outs) = trmc_emitter_emit_gamma(e11, nr, is_oom, step_ins, [br_ok, br_oom], step_out_facts, sp);
+  (e12, outs)
+}
+
+/// Rebuilds the recursive branch [rec_br] as one loop step (Rust `emit_trmc_branch_rec`).
+///
+/// The branch clones every node except the self-call and the constructor, maps the call arguments as the next
+/// loop parameters, allocates the cell, and returns `[cont] ++ next_args ++ [root, hole, has_root]`.
+///
+/// ## Params
+/// - [ctx]: Emit context.
+/// - [e]: Emitter.
+/// - [rec_br]: Source recursive branch region.
+/// - [g_param_specs]: Specs of the branch parameters (forwarded values, then loop state).
+/// - [fwd_len]: Number of forwarded `Gamma` inputs.
+/// - [scratch]: Clone maps.
+///
+/// ## Returns
+/// The updated emitter, the clone maps, and the rebuilt branch region.
+emit_trmc_branch_rec(
+  ctx: TrmcEmitCtx,
+  e: TrmcEmitter,
+  rec_br: RegionId,
+  g_param_specs: [ParamSpec],
+  fwd_len: int,
+  scratch: CloneScratch,
+) -> (TrmcEmitter, CloneScratch, RegionId) {
+  sp = span_synthetic();
+  k = ctx.orig_reg.params.len;
+  (e1, nr, rp) = trmc_emitter_create_region(e, #gammaBranch, g_param_specs);
+  if rec_br < 0 || rec_br >= ctx.module.regions.len { (e1, scratch, nr) } else {
+    orig_r = ctx.module.regions[rec_br] else #outOfBounds -> def_empty_region();
+    sc0 = scratch with { vmap = trmc_bind_params(scratch.vmap, orig_r.params, slice_ints(rp, 0, fwd_len)) };
+    (e2, sc1) = trmc_clone_nodes_except(
+      ctx,
+      e1,
+      nr,
+      rec_br,
+      ctx.cand.recursive_call_node,
+      ctx.cand.constructor_node,
+      sc0,
+    );
+    call_ins = match zir_node_inputs(ctx.module, ctx.cand.recursive_call_node) {
+      #some(xs) -> xs,
+      #none -> [],
+    };
+    (e3, next_args) = trmc_map_vals(e2, sc1.vmap, call_ins);
+    (e4, cell) = emit_box_alloc_zeroed(ctx, e3, nr, sc1);
+    state = [get_int(rp, fwd_len + k, 0), get_int(rp, fwd_len + k + 1, 0), get_int(rp, fwd_len + k + 2, 0)];
+    (e5, step_out) = emit_trmc_rec_step(ctx, e4, nr, state, cell, sp);
+    res = [get_int(step_out, 0, 0)].concat(next_args).concat(slice_ints(step_out, 1, 4));
+    (trmc_emitter_set_region_results(e5, nr, res), sc1, nr)
+  }
+}

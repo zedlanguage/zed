@@ -1,0 +1,180 @@
+//! Validated constructors and digest check for [FrameWindowPlan].
+//!
+//! Mirrors: crates/zed-zir/src/frames.rs (`FrameWindowPlan::{new, from_theta_plan, verify_digest}`). These
+//! live apart from `zir.frames` because they call the hashing and validation modules, which themselves import
+//! `zir.frames`; keeping them here keeps the module graph acyclic.
+
+import zir.frames.{
+  FrameAccessSite,
+  FrameRequestedSite,
+  FrameVarWindowSpec,
+  FrameWindowPlan,
+  frame_vars_with_sentinels,
+  infer_bounds_proof_with_breaks,
+};
+
+import zir.frames_hash.{compute_frame_window_digest};
+
+import zir.frames_validate.{validate_frame_window_plan};
+
+import zir.frames_validate_err.{FramePlanError};
+
+import zir.theta_validate.{validate_theta_plan};
+
+import zir.theta.{ThetaLoopPlan, ThetaStepCountSpec, theta_step_count_min_steps};
+
+import hash.digest.{digest_eq, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+/// Constructs, hashes, and fail-closed validates a [FrameWindowPlan] (`FrameWindowPlan::new`).
+///
+/// ## Params
+/// - [vars]: Ordered per-variable retention windows.
+/// - [step_count]: Loop step-count summary.
+/// - [demanded_bound]: Optional loop-wide demanded history bound.
+/// - [has_break_checkpoints]: Whether the loop contains `break;` checkpoints.
+/// - [access_sites]: Planned read/slice sites.
+/// - [span]: Source span (not hashed).
+/// - [interner]: String interner used by type hashing.
+///
+/// ## Returns
+/// The plan with its digest filled in.
+///
+/// ## Fails
+/// - `#err(FramePlanError)` from [validate_frame_window_plan].
+frame_window_plan_new(
+  vars: [FrameVarWindowSpec],
+  step_count: ThetaStepCountSpec,
+  demanded_bound: #none | #some(int),
+  has_break_checkpoints: bool,
+  access_sites: [FrameAccessSite],
+  span: Span,
+  interner: StringInterner,
+) -> FrameWindowPlan | #err(FramePlanError) {
+  // Hash with a zero digest field, store the digest, then validate.
+  plan0 = FrameWindowPlan(
+    vars:,
+    step_count:,
+    demanded_bound:,
+    has_break_checkpoints:,
+    access_sites:,
+    digest: digest_zero(),
+    span:,
+  );
+  plan = plan0 with { digest = compute_frame_window_digest(plan0, interner) };
+  match validate_frame_window_plan(plan, interner) { #err(e) -> #err(e), #ok -> plan }
+}
+
+/// Builds the planned access sites for [requested_sites], inferring static guard elision per site.
+///
+/// ## Params
+/// - [theta]: Validated theta loop plan.
+/// - [requested_sites]: Requested read/slice sites.
+/// - [vars]: Per-variable windows from [frame_vars_with_sentinels].
+/// - [has_break_checkpoints]: Whether the loop contains `break;` checkpoints.
+///
+/// ## Returns
+/// One [FrameAccessSite] per requested site, in order.
+///
+/// ## Fails
+/// - `#err(#outOfRangeAccessSlot(site_idx, var_slot, var_count))` on the first site naming a missing slot.
+local plan_access_sites(
+  theta: ThetaLoopPlan,
+  requested_sites: [FrameRequestedSite],
+  vars: [FrameVarWindowSpec],
+  has_break_checkpoints: bool,
+) -> [FrameAccessSite] | #err(FramePlanError) {
+  // With break checkpoints no step count is guaranteed.
+  guaranteed = if has_break_checkpoints then 0 else theta_step_count_min_steps(theta.step_count);
+  def_site = FrameRequestedSite(var_slot: -1, kind: #absoluteIndex(0), min_step_at_site: 0, span: theta.span);
+  res = loop i {
+    initial .out: [FrameAccessSite] = [];
+    initial .ok = true;
+    initial .err_v: FramePlanError = #digestMismatch;
+    while i < requested_sites.len && ok;
+    rq = requested_sites[i] else #outOfBounds -> def_site;
+    match vars[rq.var_slot] {
+      #outOfBounds -> {
+        ok' = false;
+        err_v' = #outOfRangeAccessSlot(out.len, rq.var_slot, vars.len);
+      },
+      var -> {
+        eff = if rq.min_step_at_site < guaranteed then rq.min_step_at_site else guaranteed;
+        bounds = infer_bounds_proof_with_breaks(
+          var.retention,
+          theta.step_count,
+          has_break_checkpoints,
+          var.sentinel_depth,
+          eff,
+          rq.kind,
+        );
+        out' = out.push(
+          FrameAccessSite(
+            var_slot: rq.var_slot,
+            kind: rq.kind,
+            bounds:,
+            min_step_at_site: eff,
+            span: rq.span,
+          ),
+        );
+      },
+    };
+  };
+  if res.ok { res.out } else { #err(res.err_v) }
+}
+
+/// Synthesizes a validated [FrameWindowPlan] from a checked [ThetaLoopPlan] and requested read sites,
+/// inferring sound static `#outOfBounds` guard elision (`FrameWindowPlan::from_theta_plan`).
+///
+/// ## Params
+/// - [theta]: Theta loop plan.
+/// - [requested_sites]: Requested `(var_slot, kind, min_step_at_site, span)` sites.
+/// - [interner]: String interner used by type hashing.
+///
+/// ## Returns
+/// Validated [FrameWindowPlan].
+///
+/// ## Fails
+/// - `#err(#theta(..))` when [theta] is invalid.
+/// - `#err(#outOfRangeAccessSlot(..))` when a site names a missing variable slot.
+/// - `#err(FramePlanError)` from [frame_window_plan_new].
+frame_window_plan_from_theta_plan(
+  theta: ThetaLoopPlan,
+  requested_sites: [FrameRequestedSite],
+  interner: StringInterner,
+) -> FrameWindowPlan | #err(FramePlanError) {
+  match validate_theta_plan(theta) {
+    #err(te) -> #err(#theta(te)),
+    #ok -> {
+      has_breaks = theta.checkpoints.len > 0;
+      vars = frame_vars_with_sentinels(theta, requested_sites);
+      match plan_access_sites(theta, requested_sites, vars, has_breaks) {
+        #err(e) -> #err(e),
+        sites -> frame_window_plan_new(
+          vars,
+          theta.step_count,
+          theta.demanded_bound,
+          has_breaks,
+          sites,
+          theta.span,
+          interner,
+        ),
+      }
+    },
+  }
+}
+
+/// Returns `true` iff `plan.digest` matches the recomputed α-invariant digest.
+///
+/// ## Params
+/// - [plan]: Frame window plan.
+/// - [interner]: String interner used by type hashing.
+///
+/// ## Returns
+/// Whether the stored digest is current.
+frame_window_plan_verify_digest(plan: FrameWindowPlan, interner: StringInterner) -> bool {
+  digest_eq(plan.digest, compute_frame_window_digest(plan, interner))
+}

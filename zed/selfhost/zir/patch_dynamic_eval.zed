@@ -1,0 +1,422 @@
+//! Deterministic reference evaluator for dynamic RVSDG-keyed `PatchPlan` and `SplicePlan` batches
+//! (`zed/selfhost/zir/patch_dynamic_eval.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_dynamic_eval.rs` 1-to-1: `eval_dynamic_patch_plan`, `eval_dyn_map`,
+//! `eval_dyn_rank`, `eval_dyn_seq`, and `apply_dyn_update`, providing bit-for-bit parity against lowered
+//! dynamic RVSDG drivers executed by `patch_interp.eval_lowered_dynamic_patch_zir`.
+//!
+//! Mirrors: crates/zed-zir/src/patch_dynamic_eval.rs
+
+import zir.patch.{DynamicPatchSpec, PatchOpKind, PatchPlan};
+
+import zir.patch_dynamic.{DynamicDeltaEntry, dynamic_patch_spec_validate_delta_len};
+
+import zir.patch_eval.ordered.{ordered_map_entries};
+
+import zir.patch_eval.{PatchEvalInput, PatchEvalRes, PatchEvalResult};
+
+import zir.patch_eval.val.{
+  EvalMapEntry,
+  EvalSeqEntry,
+  PatchEvalAtoms,
+  PatchEvalVal,
+  checked_i64_add,
+  patch_eval_atom_overflow,
+};
+
+import zir.patch_validate.{validate_patch_plan};
+
+import zir.patch_validate.error.{patch_eval_err};
+
+import zir.arr.{sort_dedup_ints};
+
+/// Pure dynamic `#update` kernel signature `(old_val, payload) -> PatchEvalVal`.
+type DynUpdateFn = (int, int) -> PatchEvalVal;
+
+/// Returns a sentinel [DynamicDeltaEntry] for unreachable bounds-check fallbacks.
+local dyn_delta_sentinel() -> DynamicDeltaEntry = DynamicDeltaEntry(key: 0, kind: #delete, value: 0);
+
+/// Returns a sentinel [EvalSeqEntry] for unreachable bounds-check fallbacks.
+local dyn_seq_sentinel() -> EvalSeqEntry = EvalSeqEntry(origin_key: 0, val: #intVal(0));
+
+/// Inserts [val] at rank [idx] inside [arr], shifting elements `idx..arr.len` right by one.
+local rank_insert_at(arr: [PatchEvalVal], idx: int, val: PatchEvalVal) -> [PatchEvalVal] = loop i {
+  initial .out: [PatchEvalVal] = [];
+  while i < arr.len + 1;
+  item = if i < idx then (arr[i] else #outOfBounds -> #intVal(0)) else if i == idx then val else (arr[i - 1]
+    else #outOfBounds -> #intVal(0));
+  out' = out.push(item);
+}.out;
+
+/// Removes the element at rank [idx] inside [arr], preserving relative order.
+local rank_remove_at(arr: [PatchEvalVal], idx: int) -> [PatchEvalVal] = loop i {
+  initial .out: [PatchEvalVal] = [];
+  while i < arr.len;
+  out' = if i == idx then out else out.push(arr[i] else #outOfBounds -> #intVal(0));
+}.out;
+
+/// Finds the first index `pos` in [arr] whose `origin_key == key`, or `-1` when absent.
+local seq_find_pos(arr: [EvalSeqEntry], key: int) -> int = loop i {
+  initial .found = -1;
+  while i < arr.len && found < 0;
+  if (arr[i] else #outOfBounds -> dyn_seq_sentinel()).origin_key == key {
+    found' = i;
+  };
+}.found;
+
+/// Inserts [entry] at position [idx] inside [arr], shifting elements `idx..arr.len` right.
+local seq_insert_at(arr: [EvalSeqEntry], idx: int, entry: EvalSeqEntry) -> [EvalSeqEntry] = loop i {
+  initial .out: [EvalSeqEntry] = [];
+  while i < arr.len + 1;
+  item = if i < idx then (arr[i] else #outOfBounds -> dyn_seq_sentinel()) else if i
+    == idx then entry else (arr[i - 1] else #outOfBounds -> dyn_seq_sentinel());
+  out' = out.push(item);
+}.out;
+
+/// Removes the element at position [idx] inside [arr], preserving relative order.
+local seq_remove_at(arr: [EvalSeqEntry], idx: int) -> [EvalSeqEntry] = loop i {
+  initial .out: [EvalSeqEntry] = [];
+  while i < arr.len;
+  out' = if i == idx then out else out.push(arr[i] else #outOfBounds -> dyn_seq_sentinel());
+}.out;
+
+/// Evaluates one dynamic `#update` transition using [update_fn] or checked 64-bit addition.
+///
+/// Mirrors `patch_dynamic_eval::apply_dyn_update` 1-to-1.
+///
+/// ## Params
+/// - [spec]: dynamic patch specification (`update_lambda` decides custom vs additive kernel).
+/// - [old]: existing integer value.
+/// - [payload]: runtime delta entry payload.
+/// - [update_fn]: caller-supplied update closure invoked when `spec.update_lambda` is `#some`.
+///
+/// ## Returns
+/// Updated `PatchEvalVal` (or `#atomVal(2)` on checked 64-bit addition overflow).
+apply_dyn_update(
+  spec: DynamicPatchSpec,
+  old: int,
+  payload: int,
+  update_fn: DynUpdateFn,
+) -> PatchEvalVal = if match spec.update_lambda { #none -> false, #some(_) -> true } {
+  update_fn(old, payload)
+} else {
+  match checked_i64_add(old, payload) {
+    #some(v) -> #intVal(v),
+    #none -> #atomVal(patch_eval_atom_overflow()),
+  }
+};
+
+/// Hash-map working state of [eval_dyn_map].
+///
+/// ## Fields
+/// - [cur]: live `key -> value` bindings.
+/// - [keys]: every key ever bound, unsorted and possibly repeated.
+local struct DynMapState { cur: int ->? PatchEvalVal, keys: [int] }
+
+/// Binds `key -> val` in [st], recording [key] in the key list.
+local dyn_map_put(st: DynMapState, key: int, val: PatchEvalVal) -> DynMapState = DynMapState(
+  cur: st.cur.set(key, val),
+  keys: st.keys.push(key),
+);
+
+/// Evaluates one dynamic delta step against hash-map state [st].
+local step_dyn_map(
+  st: DynMapState,
+  entry: DynamicDeltaEntry,
+  plan: PatchPlan,
+  spec: DynamicPatchSpec,
+  update_fn: DynUpdateFn,
+  atoms: PatchEvalAtoms,
+) -> DynMapState = match entry.kind {
+  // `#set` unconditionally binds `entry.value`, repairing any prior failure atom.
+  #set -> dyn_map_put(st, entry.key, #intVal(entry.value)),
+  #insert -> if spec.may_contain_insert {
+    match st.cur.get(entry.key) {
+      #notFound -> dyn_map_put(st, entry.key, #intVal(entry.value)),
+      v -> match v { #atomVal(_) -> st, #intVal(_) -> dyn_map_put(st, entry.key, #atomVal(atoms.exists)) },
+    }
+  } else { st },
+  #delete -> if spec.may_contain_delete {
+    match st.cur.get(entry.key) {
+      #notFound -> if plan.domain_prune.may_emit_missing {
+        dyn_map_put(st, entry.key, #atomVal(atoms.missing))
+      } else { st },
+      v -> match v { #intVal(_) -> st with { cur = st.cur.remove(entry.key) }, #atomVal(_) -> st },
+    }
+  } else { st },
+  #update -> if spec.may_contain_update {
+    match st.cur.get(entry.key) {
+      #notFound -> if plan.domain_prune.may_emit_missing {
+        dyn_map_put(st, entry.key, #atomVal(atoms.missing))
+      } else { st },
+      v -> match v {
+        #intVal(old) -> dyn_map_put(st, entry.key, apply_dyn_update(spec, old, entry.value, update_fn)),
+        #atomVal(_) -> st,
+      },
+    }
+  } else { st },
+};
+
+/// Evaluates a dynamic delta batch over sorted ascending `Map` [base].
+///
+/// Mirrors `patch_dynamic_eval::eval_dyn_map` 1-to-1. Each step costs O(1) expected time on a hash map; the
+/// touched keys are sorted once at the end, so the whole batch is O((n + k) log(n + k)).
+///
+/// ## Params
+/// - [base]: sorted ascending base map.
+/// - [delta]: runtime dynamic edit batch.
+/// - [plan]: enclosing validated `PatchPlan`.
+/// - [spec]: attached `DynamicPatchSpec`.
+/// - [update_fn]: update kernel closure.
+/// - [atoms]: configured failure atom IDs.
+///
+/// ## Returns
+/// Updated sorted ascending `[EvalMapEntry]` map.
+eval_dyn_map(
+  base: [EvalMapEntry],
+  delta: [DynamicDeltaEntry],
+  plan: PatchPlan,
+  spec: DynamicPatchSpec,
+  update_fn: DynUpdateFn,
+  atoms: PatchEvalAtoms,
+) -> [EvalMapEntry] {
+  ordered = ordered_map_entries(base);
+  init = loop i {
+    initial .st = DynMapState(cur: Map(), keys: []);
+    while i < ordered.len;
+    e = ordered[i] else #outOfBounds -> EvalMapEntry(key: 0, val: #intVal(0));
+    st' = dyn_map_put(st, e.key, e.val);
+  }.st;
+  fin = loop i {
+    initial .st = init;
+    while i < delta.len;
+    entry = delta[i] else #outOfBounds -> dyn_delta_sentinel();
+    st' = step_dyn_map(st, entry, plan, spec, update_fn, atoms);
+  }.st;
+  // Sort the touched keys once and emit the surviving bindings in ascending key order.
+  keys = sort_dedup_ints(fin.keys);
+  loop i {
+    initial .out: [EvalMapEntry] = [];
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> 0;
+    out' = match fin.cur.get(k) { #notFound -> out, v -> out.push(EvalMapEntry(key: k, val: v)) };
+  }.out
+}
+
+/// Evaluates one in-bounds dynamic delta step on `RankArray` [cur] at rank [idx].
+local step_dyn_rank_in_bounds(
+  cur: [PatchEvalVal],
+  idx: int,
+  entry: DynamicDeltaEntry,
+  op: PatchOpKind,
+  spec: DynamicPatchSpec,
+  update_fn: DynUpdateFn,
+) -> [PatchEvalVal] = match entry.kind {
+  #set -> if idx >= 0 && idx < cur.len { cur.set(idx, #intVal(entry.value)) else #outOfBounds -> [] } else {
+    cur
+  },
+  #insert -> if op == #splice && spec.may_contain_insert {
+    rank_insert_at(cur, idx, #intVal(entry.value))
+  } else { cur },
+  #delete -> if op == #splice && spec.may_contain_delete {
+    match cur[idx] else #outOfBounds -> #intVal(0) {
+      #atomVal(_) -> cur,
+      #intVal(_) -> rank_remove_at(cur, idx),
+    }
+  } else { cur },
+  #update -> if spec.may_contain_update {
+    match cur[idx] else #outOfBounds -> #intVal(0) {
+      #intVal(old) -> {
+        nv = apply_dyn_update(spec, old, entry.value, update_fn);
+        if idx >= 0 && idx < cur.len { cur.set(idx, nv) else #outOfBounds -> [] } else { cur }
+      },
+      #atomVal(_) -> cur,
+    }
+  } else { cur },
+};
+
+/// Evaluates a dynamic delta batch over dense `RankArray` [base].
+///
+/// Mirrors `patch_dynamic_eval::eval_dyn_rank` 1-to-1.
+///
+/// ## Params
+/// - [base]: initial rank array.
+/// - [delta]: runtime dynamic edit batch.
+/// - [op]: `#patch` or `#splice`.
+/// - [plan]: enclosing validated `PatchPlan`.
+/// - [spec]: attached `DynamicPatchSpec`.
+/// - [update_fn]: update kernel closure.
+/// - [atoms]: configured failure atom IDs.
+///
+/// ## Returns
+/// `#outOfBounds(atoms.out_of_bounds)` on unpruned OOB rank, else `#rankArray(updated)`.
+eval_dyn_rank(
+  base: [PatchEvalVal],
+  delta: [DynamicDeltaEntry],
+  op: PatchOpKind,
+  plan: PatchPlan,
+  spec: DynamicPatchSpec,
+  update_fn: DynUpdateFn,
+  atoms: PatchEvalAtoms,
+) -> PatchEvalResult {
+  st = loop i {
+    initial .cur = base;
+    initial .oob = false;
+    while i < delta.len && !oob;
+    entry = delta[i] else #outOfBounds -> dyn_delta_sentinel();
+    // `Splice` inserts accept `0..=cur.len`; all other operations require `0..cur.len`.
+    in_bounds = if op == #splice && entry.kind == #insert { entry.key >= 0 && entry.key <= cur.len } else {
+      entry.key >= 0 && entry.key < cur.len
+    };
+    if !in_bounds {
+      if plan.domain_prune.may_emit_oob {
+        oob' = true;
+      };
+    } else {
+      cur' = step_dyn_rank_in_bounds(cur, entry.key, entry, op, spec, update_fn);
+    };
+  };
+  if st.oob then #outOfBounds(atoms.out_of_bounds) else #rankArray(st.cur)
+}
+
+/// Evaluates one dynamic delta step when `entry.key` was found at [pos] in `Seq` [cur].
+local step_dyn_seq_present(
+  cur: [EvalSeqEntry],
+  pos: int,
+  entry: DynamicDeltaEntry,
+  op: PatchOpKind,
+  spec: DynamicPatchSpec,
+  update_fn: DynUpdateFn,
+) -> [EvalSeqEntry] = match entry.kind {
+  #set -> if pos >= 0 && pos < cur.len {
+    cur.set(pos, EvalSeqEntry(origin_key: entry.key, val: #intVal(entry.value))) else #outOfBounds -> []
+  } else { cur },
+  #insert -> if op == #splice && spec.may_contain_insert {
+    seq_insert_at(cur, pos, EvalSeqEntry(origin_key: entry.key, val: #intVal(entry.value)))
+  } else { cur },
+  #delete -> if spec.may_contain_delete {
+    old_e = cur[pos] else #outOfBounds -> dyn_seq_sentinel();
+    match old_e.val { #atomVal(_) -> cur, #intVal(_) -> seq_remove_at(cur, pos) }
+  } else { cur },
+  #update -> if spec.may_contain_update {
+    old_e = cur[pos] else #outOfBounds -> dyn_seq_sentinel();
+    match old_e.val {
+      #intVal(old) -> {
+        nv = apply_dyn_update(spec, old, entry.value, update_fn);
+        if pos >= 0 && pos < cur.len {
+          cur.set(pos, EvalSeqEntry(origin_key: old_e.origin_key, val: nv)) else #outOfBounds -> []
+        } else { cur }
+      },
+      #atomVal(_) -> cur,
+    }
+  } else { cur },
+};
+
+/// Evaluates a dynamic delta batch over origin-keyed `Seq` [base].
+///
+/// Mirrors `patch_dynamic_eval::eval_dyn_seq` 1-to-1.
+///
+/// ## Params
+/// - [base]: initial origin-keyed sequence.
+/// - [delta]: runtime dynamic edit batch.
+/// - [op]: `#patch` or `#splice`.
+/// - [plan]: enclosing validated `PatchPlan`.
+/// - [spec]: attached `DynamicPatchSpec`.
+/// - [update_fn]: update kernel closure.
+/// - [atoms]: configured failure atom IDs.
+///
+/// ## Returns
+/// `#missingOrigin(atoms.missing)` on unpruned missing splice origin, else `#seq(updated)`.
+eval_dyn_seq(
+  base: [EvalSeqEntry],
+  delta: [DynamicDeltaEntry],
+  op: PatchOpKind,
+  plan: PatchPlan,
+  spec: DynamicPatchSpec,
+  update_fn: DynUpdateFn,
+  atoms: PatchEvalAtoms,
+) -> PatchEvalResult {
+  st = loop i {
+    initial .cur = base;
+    initial .missing = false;
+    while i < delta.len && !missing;
+    entry = delta[i] else #outOfBounds -> dyn_delta_sentinel();
+    pos = seq_find_pos(cur, entry.key);
+    if pos >= 0 {
+      cur' = step_dyn_seq_present(cur, pos, entry, op, spec, update_fn);
+    } else if op == #splice {
+      // Missing origin during dynamic `Seq` `Splice` aborts when `#missing` is unpruned.
+      if plan.domain_prune.may_emit_missing {
+        missing' = true;
+      };
+    } else {
+      cur' = match entry.kind {
+        #set -> cur.push(EvalSeqEntry(origin_key: entry.key, val: #intVal(entry.value))),
+        #delete -> if spec.may_contain_delete && plan.domain_prune.may_emit_missing {
+          cur.push(EvalSeqEntry(origin_key: entry.key, val: #atomVal(atoms.missing)))
+        } else { cur },
+        #update -> if spec.may_contain_update && plan.domain_prune.may_emit_missing {
+          cur.push(EvalSeqEntry(origin_key: entry.key, val: #atomVal(atoms.missing)))
+        } else { cur },
+        #insert -> cur,
+      };
+    };
+  };
+  if st.missing then #missingOrigin(atoms.missing) else #seq(st.cur)
+}
+
+/// Validates and evaluates a dynamic `PatchPlan` / `SplicePlan` batch on [input] and [delta].
+///
+/// Mirrors `patch_dynamic_eval::eval_dynamic_patch_plan` 1-to-1.
+///
+/// ## Params
+/// - [plan]: dynamic `PatchPlan` with `dynamic_delta = #some(spec)`.
+/// - [input]: runtime input collection matching `plan.target_kind`.
+/// - [delta]: runtime dynamic delta entries.
+/// - [update_fn]: update kernel invoked when `spec.update_lambda` is `#some`.
+/// - [atoms]: configured failure atom IDs.
+///
+/// ## Returns
+/// `#ok(PatchEvalResult)` or `#err(PatchPlanError)`.
+eval_dynamic_patch_plan(
+  plan: PatchPlan,
+  input: PatchEvalInput,
+  delta: [DynamicDeltaEntry],
+  update_fn: DynUpdateFn,
+  atoms: PatchEvalAtoms,
+) -> PatchEvalRes = match validate_patch_plan(plan) {
+  #err(e) -> #err(e),
+  #ok(_) -> match plan.dynamic_delta {
+    #none -> #err(#invalidDynamicPatch("eval_dynamic_patch_plan requires dynamic_delta = Some(...)")),
+    #some(spec) -> match dynamic_patch_spec_validate_delta_len(spec, delta.len) {
+      #err(e) -> #err(e),
+      #ok(_) -> match plan.target_kind {
+        #map -> if plan.op_kind == #patch {
+          match input {
+            #map(m) -> #ok(#map(eval_dyn_map(m, delta, plan, spec, update_fn, atoms))),
+            _ -> #err(
+              patch_eval_err("unsupported target kind or mismatched input for dynamic patch evaluation"),
+            ),
+          }
+        } else {
+          #err(patch_eval_err("unsupported target kind or mismatched input for dynamic patch evaluation"))
+        },
+        #rankArray -> match input {
+          #rankArray(xs) -> #ok(eval_dyn_rank(xs, delta, plan.op_kind, plan, spec, update_fn, atoms)),
+          _ -> #err(
+            patch_eval_err("unsupported target kind or mismatched input for dynamic patch evaluation"),
+          ),
+        },
+        #seq -> match input {
+          #seq(seq) -> #ok(eval_dyn_seq(seq, delta, plan.op_kind, plan, spec, update_fn, atoms)),
+          _ -> #err(
+            patch_eval_err("unsupported target kind or mismatched input for dynamic patch evaluation"),
+          ),
+        },
+        #functionOverride -> #err(
+          patch_eval_err("unsupported target kind or mismatched input for dynamic patch evaluation"),
+        ),
+      },
+    },
+  },
+};

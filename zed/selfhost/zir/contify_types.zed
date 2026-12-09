@@ -1,0 +1,284 @@
+//! Core data structures for Fluet-Weeks dominator-based RVSDG contification.
+//!
+//! Mirrors: crates/zed-zir/src/contify.rs, crates/zed-zir/src/contify_flow.rs,
+//! crates/zed-zir/src/contify_hierarchy.rs, crates/zed-zir/src/contify_dom.rs (data types only). Keeping the
+//! types apart from the algorithm modules keeps the import graph acyclic.
+
+import ds.dense_map.{DenseMap};
+
+import ds.dom.{Dominators};
+
+import zir.facts.{EdgeFact};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Reason a local `#lambda` node was retained as a heap closure rather than contified.
+///
+/// Mirrors `zed_zir::ContifySkipReason` with all 7 variants preserved verbatim.
+///
+/// ## Variants
+/// - [#uncalled]: Zero observed call sites in the module.
+/// - [#escapes]: Value escapes (returned, stored, passed to unknown/direct callee, or merged).
+/// - [#nonTailCall]: At least one call site is in a non-tail position or inside `ElseBody`/`ThetaBody`.
+/// - [#unsaturatedCall]: At least one call site has an argument or result arity mismatch.
+/// - [#multipleContinuations]: Calls return to multiple distinct continuations (anchor is root).
+/// - [#scopeConflict]: Captures, host region, or port-state slots fail dominance/linearity rules.
+/// - [#resultArityMismatch]: Incompatible result arities within a recursive/dispatch group.
+type ContifySkipReason = #uncalled
+  | #escapes
+  | #nonTailCall
+  | #unsaturatedCall
+  | #multipleContinuations
+  | #scopeConflict
+  | #resultArityMismatch;
+
+/// Contification decision for one local `#lambda` node.
+///
+/// Mirrors `zed_zir::ContifyDecision`.
+///
+/// ## Variants
+/// - [#singleCall]: Non-recursive lambda with one saturated tail call (`call_site`).
+/// - [#joinPoint]: Non-recursive lambda lowered as a shared `Gamma` join block (`host_region`).
+/// - [#loopScc]: Recursive lambda lowered into a `Theta` loop `(host_region, scc_id, state_index)`.
+/// - [#kept]: Retained as a heap closure with explicit [ContifySkipReason].
+type ContifyDecision = #singleCall(NodeId)
+  | #joinPoint(RegionId)
+  | #loopScc(RegionId, int, int)
+  | #kept(ContifySkipReason);
+
+/// Returns `true` when [d] schedules the lambda for elimination via contification.
+///
+/// ## Params
+/// - [d]: Contification decision.
+///
+/// ## Returns
+/// `true` iff [d] is not `#kept(_)`.
+contify_decision_is_contified(d: ContifyDecision) -> bool {
+  // Every non-`#kept` decision eliminates the closure allocation.
+  match d { #kept(_) -> false, _ -> true }
+}
+
+/// Structured metrics emitted by contification analysis and module rewriting.
+///
+/// Mirrors `zed_zir::ContifyStats` field-for-field.
+///
+/// ## Fields
+/// - [lambdas_inspected]: Total local `#lambda` nodes inspected across the module.
+/// - [lambdas_contified]: Total local `#lambda` nodes eliminated via contification.
+/// - [single_call_inlined]: Non-recursive contified lambdas inlined at a single tail call site.
+/// - [join_points_lowered]: Non-recursive contified lambdas lowered as shared `Gamma` joins.
+/// - [recursive_lambdas_lowered]: Recursive contified lambdas lowered into `Theta` loops.
+/// - [theta_loops_created]: Number of `Theta` loops synthesized for recursive/cross-calling groups.
+/// - [tail_calls_eliminated]: Number of indirect tail `Apply` call sites eliminated.
+/// - [lambdas_kept]: Number of local `#lambda` nodes retained as heap closures.
+struct ContifyStats {
+  lambdas_inspected: int,
+  lambdas_contified: int,
+  single_call_inlined: int,
+  join_points_lowered: int,
+  recursive_lambdas_lowered: int,
+  theta_loops_created: int,
+  tail_calls_eliminated: int,
+  lambdas_kept: int,
+}
+
+/// Creates a zero-initialized [ContifyStats] record.
+///
+/// ## Returns
+/// Default [ContifyStats] with every counter set to `0`.
+contify_stats_default() -> ContifyStats {
+  ContifyStats(
+    lambdas_inspected: 0,
+    lambdas_contified: 0,
+    single_call_inlined: 0,
+    join_points_lowered: 0,
+    recursive_lambdas_lowered: 0,
+    theta_loops_created: 0,
+    tail_calls_eliminated: 0,
+    lambdas_kept: 0,
+  )
+}
+
+/// Pair associating one `#lambda` [NodeId] with its [ContifyDecision].
+///
+/// ## Fields
+/// - [node]: Source `#lambda` node handle.
+/// - [decision]: Planned contification decision.
+struct ContifyPlanEntry { node: NodeId, decision: ContifyDecision }
+
+/// Inspection plan returned by `analyze_contification`.
+///
+/// Mirrors `zed_zir::ContifyPlan`.
+///
+/// ## Fields
+/// - [entries]: Per-lambda decision list in deterministic `NodeId` discovery order.
+/// - [by_node]: Dense lookup from `NodeId` to index in [entries].
+/// - [scc_count]: Number of Tarjan SCCs formed over the contified tail-call graph.
+/// - [stats]: Pre-computed summary counts matching what module rewriting will apply.
+struct ContifyPlan { entries: [ContifyPlanEntry], by_node: DenseMap, scc_count: int, stats: ContifyStats }
+
+/// Enclosing callable scope for a region in the module.
+///
+/// ## Variants
+/// - [#func]: Top-level function (`FuncId`).
+/// - [#lambda]: Local lambda index into `FlowAnalysis.lambdas`.
+type CallableId = #func(FuncId) | #lambda(int);
+
+/// Discovery metadata for one local `#lambda` node.
+///
+/// ## Fields
+/// - [idx]: Dense zero-based lambda index.
+/// - [node]: Defining `#lambda` node ID.
+/// - [owner_region]: Region containing [node].
+/// - [body]: Owned `#lambda` body region ID.
+/// - [output_val]: Closure `ValueId` produced by [node].
+/// - [param_count]: Declared call parameter arity.
+/// - [result_count]: Declared return result arity.
+struct LambdaInfo {
+  idx: int,
+  node: NodeId,
+  owner_region: RegionId,
+  body: RegionId,
+  output_val: ValueId,
+  param_count: int,
+  result_count: int,
+}
+
+/// Saturated tail `#apply(#indirect)` call site targeting a resolved local `#lambda`.
+///
+/// ## Fields
+/// - [apply_node]: Tail-call `Apply` node ID.
+/// - [region]: Enclosing region containing [apply_node].
+/// - [caller]: Enclosing callable owning [region].
+/// - [target]: Dense index of the target lambda in `FlowAnalysis.lambdas`.
+struct TailCallSite { apply_node: NodeId, region: RegionId, caller: CallableId, target: int }
+
+/// Lowering strategy for a group of contified lambdas hosted at the same region.
+///
+/// ## Variants
+/// - [#gammaJoin]: Acyclic join-point dispatch lowered as a `Gamma` (or direct fall-through).
+/// - [#thetaLoop]: Cyclic or cross-calling state machine lowered as a single `Theta` loop.
+type HostGroupKind = #gammaJoin | #thetaLoop;
+
+/// Optional single-entry `(apply_node, entry_member_state)` shortcut for a `ThetaLoop` group.
+///
+/// ## Variants
+/// - [#none]: Multiple external entries or non-tail entry.
+/// - [#some]: Unique external tail entry `(apply_node, state_index)`.
+type OptSingleEntry = #none | #some(NodeId, int);
+
+/// Lowering descriptor for one group of multi-call or recursive lambdas hosted at [host_region].
+///
+/// ## Fields
+/// - [host_region]: Enclosing host region receiving the lowered group.
+/// - [kind]: `#gammaJoin` or `#thetaLoop`.
+/// - [members]: Member lambda indices in deterministic order (`state_index == position`).
+/// - [slot_facts]: Shared real-argument slot edge facts (excluding eliminated const-lambda params).
+/// - [single_entry]: Optional unique external tail entry shortcut for `#thetaLoop`.
+/// - [has_direct_exit]: `true` when any tail path in [host_region] returns without calling this group.
+struct HostGroup {
+  host_region: RegionId,
+  kind: HostGroupKind,
+  members: [int],
+  slot_facts: [EdgeFact],
+  single_entry: OptSingleEntry,
+  has_direct_exit: bool,
+}
+
+/// Optional [ContifySkipReason] wrapper avoiding bare `#none` + union mixing.
+type OptSkipReason = #none | #some(ContifySkipReason);
+
+/// Optional `(group_id, state_index)` membership assignment for one lambda.
+type OptMemberGroup = #none | #some(int, int);
+
+/// Optional `NodeId` handle wrapper.
+type OptNodeId = #none | #some(NodeId);
+
+/// Optional `RegionId` handle wrapper.
+type OptRegionId = #none | #some(RegionId);
+
+/// Optional `ValueId` handle wrapper.
+type OptValueId = #none | #some(ValueId);
+
+/// Optional [CallableId] handle wrapper.
+type OptCallableId = #none | #some(CallableId);
+
+/// Optional [ContifyDecision] wrapper returned by plan lookups.
+type OptContifyDecision = #none | #some(ContifyDecision);
+
+/// Monotone lattice tracking whether an SSA `ValueId` flows from one known local `#lambda`.
+///
+/// ## Variants
+/// - [#none]: Bottom element; no value has flowed in yet.
+/// - [#lambda]: Every observed flow is this exact local lambda index.
+/// - [#many]: Top element; multiple lambdas or a non-lambda value flows here.
+type ValFlow = #none | #lambda(int) | #many;
+
+/// Region containment hierarchy, dominator tree, and `O(log R)` binary-lifting LCA table.
+///
+/// ## Fields
+/// - [parent_region]: Direct parent region per `RegionId` (`#none` for function roots).
+/// - [depth]: Nesting depth (`0` for function roots).
+/// - [enclosing_callable]: Enclosing callable (`#func` or `#lambda`) per region.
+/// - [is_tail_region]: `true` iff region executes in tail position of its enclosing callable.
+/// - [tail_node]: Unique tail node of each region, if one exists.
+/// - [dom]: Region dominator tree rooted at the synthetic root `r_count`.
+/// - [up_table]: Binary-lifting table (`-1` marks missing ancestor).
+struct RegionHierarchy {
+  parent_region: [OptRegionId],
+  depth: [int],
+  enclosing_callable: [OptCallableId],
+  is_tail_region: [bool],
+  tail_node: [OptNodeId],
+  dom: Dominators,
+  up_table: [[int]],
+}
+
+/// Complete output of Stage 1 (region hierarchy, liveness, closure flow, and tail calls).
+///
+/// ## Fields
+/// - [hierarchy]: Region containment tree, dominators, tail nodes, and LCA table.
+/// - [liveness]: Module liveness (per-region node orders and outer live-in captures).
+/// - [lambdas]: All discovered local `#lambda` descriptors in `NodeId` order.
+/// - [lambda_by_node]: Dense lookup from `NodeId` to lambda index.
+/// - [val_flow]: Converged monotone [ValFlow] lattice per `ValueId`.
+/// - [skip_reason]: Initial disqualification reason per lambda (`#none` = still eligible).
+/// - [tail_calls]: All saturated tail `Apply(#indirect)` sites targeting local lambdas.
+struct FlowAnalysis {
+  hierarchy: RegionHierarchy,
+  liveness: ModuleLiveness,
+  lambdas: [LambdaInfo],
+  lambda_by_node: DenseMap,
+  val_flow: [ValFlow],
+  skip_reason: [OptSkipReason],
+  tail_calls: [TailCallSite],
+}
+
+/// Tarjan SCC decomposition summary over the contified tail-call graph.
+///
+/// ## Fields
+/// - [scc_of]: Component index per lambda (`-1` when lambda is kept).
+/// - [components]: Sorted member lambda indices per active SCC.
+/// - [in_cycle]: `true` iff lambda participates in a self- or mutually-recursive cycle.
+/// - [total_calls]: Total observed saturated tail calls targeting each lambda.
+struct SccSummary { scc_of: [int], components: [[int]], in_cycle: [bool], total_calls: [int] }
+
+/// Internal planned contification output shared between analysis and rewriter.
+///
+/// ## Fields
+/// - [plan]: Public [ContifyPlan] summary and per-lambda decisions.
+/// - [flow]: Stage 1 [FlowAnalysis] results.
+/// - [real_param_slots]: For each lambda `idx`, indices of non-eliminated formal params (`0..param_count`).
+/// - [member_group]: For each lambda `idx`, `#some(group_id, state_index)` if lowered in a [HostGroup].
+/// - [region_host_group]: Dense map from `RegionId` to hosted `group_id`.
+/// - [groups]: Lowering descriptors indexed by `group_id`.
+struct PlannedContify {
+  plan: ContifyPlan,
+  flow: FlowAnalysis,
+  real_param_slots: [[int]],
+  member_group: [OptMemberGroup],
+  region_host_group: DenseMap,
+  groups: [HostGroup],
+}

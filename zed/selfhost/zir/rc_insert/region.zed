@@ -1,0 +1,245 @@
+//! Per-region Perceus `Dup` / `Drop` / `Restitute` insertion for `zir.rc_insert`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_insert.rs
+//!
+//! Holds `collect_tracked_outer`, `plan_single_region`, `build_region_entry_ops`, and `plan_region_exit`.
+//! Node-level planning lives in `zir.rc_insert.node`.
+
+import zir.ir.{ZirModule};
+
+import zir.rc_borrow.{borrow_plan_region_params, value_needs_rc};
+
+import zir.rc_insert.node.{
+  BuffersResult,
+  InsertBuffers,
+  RegionPlanCtx,
+  RegionStep,
+  is_borrowed_in_region,
+  list_at,
+  plan_single_node,
+  push_dups,
+  site_is_unused,
+};
+
+import zir.rc_insert.scratch.{
+  RegionInsertScratch,
+  scratch_begin_step,
+  scratch_mark_duped,
+  scratch_owned_count,
+  scratch_tally,
+};
+
+import zir.rc_liveness.{liveness_collect_child_uses_for_tracked, liveness_last_use, liveness_region};
+
+import zir.rc_liveness.tree_sort.{ChildTrackedUses};
+
+import zir.rc_model.{RcOp, RcPlanError, RegionRcPlan};
+
+import zir.rc_restitute_plan.core.{
+  RestituteEntry,
+  mode_is_owned,
+  restitution_plan_is_dead_in,
+  restitution_plan_is_restituted_in,
+};
+
+import zir.rc_restitute_plan.last_use.{compute_local_outer_last_use};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Result of [plan_single_region]: the region plan and the updated buffers.
+type RegionResult = #ok((RegionRcPlan, InsertBuffers)) | #err(RcPlanError);
+
+/// Tests whether [vid] is defined in a region other than [rid] (`false` when out of bounds).
+local defined_outside(m: ZirModule, rid: RegionId, vid: ValueId) -> bool = match m.values[vid] {
+  #outOfBounds -> false,
+  d -> d.region != rid,
+};
+
+/// Indexes per-child tracked uses by child region (the Rust `BTreeMap` shape).
+local child_uses_map(uses: [ChildTrackedUses]) -> Map(int, [ValueId]) = loop i {
+  initial .out: Map(int, [ValueId]) = Map();
+  while i < uses.len;
+  out' = match uses[i] { #outOfBounds -> out, u -> out.set(u.child, u.values) };
+}.out;
+
+/// Collects the outer values tracked in [rid]: those entering `#owned` plus restituted values defined outside
+/// [rid] (Rust `collect_tracked_outer`).
+///
+/// ## Params
+/// - [ctx]: Shared analyses.
+/// - [rid]: Region handle.
+///
+/// ## Returns
+/// Owned-outer values in plan order, then the outer restituted values in plan order.
+collect_tracked_outer(ctx: RegionPlanCtx, rid: RegionId) -> [ValueId] {
+  empty_r: [RestituteEntry] = [];
+  rs = ctx.rest.region_restituted.get(rid) else #notFound -> empty_r;
+  loop i {
+    initial .out = list_at(ctx.rest.region_owned_outer, rid);
+    while i < rs.len;
+    out' = match rs[i] {
+      #outOfBounds -> out,
+      r -> if defined_outside(ctx.module, rid, r.value) then out.push(r.value) else out,
+    };
+  }.out
+}
+
+/// Tests whether [vid] is never used in `step.rid`: local values by module liveness, outer values by
+/// `outer_last`.
+local value_is_unused(ctx: RegionPlanCtx, step: RegionStep, vid: ValueId) -> bool {
+  local_def = match ctx.module.values[vid] { #outOfBounds -> false, d -> d.region == step.rid };
+  if local_def then site_is_unused(liveness_last_use(ctx.liveness, vid)) else match step.outer_last.get(vid) {
+    #notFound -> false,
+    s -> site_is_unused(s),
+  }
+}
+
+/// Builds the entry ops of `step.rid`: restitutions (each followed by a `Drop` when unused), `Drop` of unused
+/// `#owned` parameters, and `Drop` of unused owned outer values (Rust `build_region_entry_ops`).
+///
+/// ## Params
+/// - [ctx]: Shared analyses.
+/// - [step]: Region inputs.
+/// - [params]: Region parameter values.
+///
+/// ## Returns
+/// Entry op list.
+build_region_entry_ops(ctx: RegionPlanCtx, step: RegionStep, params: [ValueId]) -> [RcOp] {
+  rid = step.rid;
+  empty_r: [RestituteEntry] = [];
+  rs = ctx.rest.region_restituted.get(rid) else #notFound -> empty_r;
+  restituted = loop i {
+    initial .ops: [RcOp] = [];
+    while i < rs.len;
+    ops' = match rs[i] {
+      #outOfBounds -> ops,
+      r -> {
+        with_r = ops.push(#restitute(r.value, r.source_node, r.tag));
+        if value_is_unused(ctx, step, r.value) then with_r.push(#drop(r.value)) else with_r
+      },
+    };
+  }.ops;
+  with_params = loop i {
+    initial .ops = restituted;
+    while i < params.len;
+    param = get_int(params, i, -1);
+    owned = match step.param_modes[i] { #outOfBounds -> false, md -> mode_is_owned(md) };
+    drop_param = value_needs_rc(ctx.module, param)
+      && owned
+      && !restitution_plan_is_restituted_in(ctx.rest, rid, param)
+      && !restitution_plan_is_dead_in(ctx.rest, rid, param)
+      && site_is_unused(liveness_last_use(ctx.liveness, param));
+    ops' = if drop_param then ops.push(#drop(param)) else ops;
+  }.ops;
+  owned_outer = list_at(ctx.rest.region_owned_outer, rid);
+  loop i {
+    initial .ops = with_params;
+    while i < owned_outer.len;
+    ov = get_int(owned_outer, i, -1);
+    ops' = if value_needs_rc(ctx.module, ov) && value_is_unused(ctx, step, ov) then ops.push(
+      #drop(ov),
+    ) else ops;
+  }.ops
+}
+
+/// Plans the exit ops of `step.rid`: tallies every RC result `#owned` and emits the `Dup`s each result needs
+/// beyond the one owned reference already held (Rust `plan_region_exit`).
+///
+/// ## Params
+/// - [ctx]: Shared analyses.
+/// - [step]: Region inputs.
+/// - [results]: Region result values.
+/// - [sc]: Tally scratch.
+///
+/// ## Returns
+/// `(exit ops, updated scratch)`.
+plan_region_exit(ctx: RegionPlanCtx, step: RegionStep, results: [ValueId], sc: RegionInsertScratch) -> (
+  [RcOp],
+  RegionInsertScratch,
+) {
+  tallied = loop i {
+    initial .s = scratch_begin_step(sc);
+    while i < results.len;
+    res = get_int(results, i, -1);
+    s' = if value_needs_rc(ctx.module, res) then scratch_tally(s, res, #owned) else s;
+  }.s;
+  used = tallied.used_vals;
+  loop k {
+    initial ops: [RcOp] = [];
+    initial s = tallied;
+    while k < used.len;
+    vid = get_int(used, k, -1);
+    needed = scratch_owned_count(s, vid);
+    borrowed = is_borrowed_in_region(ctx, step.rid, vid, step.param_modes);
+    dups = if borrowed then needed else if needed > 0 then needed - 1 else 0;
+    (ops', s') = if dups > 0 then (push_dups(ops, vid, dups), scratch_mark_duped(s, vid)) else (ops, s);
+    (ops, s)
+  }
+}
+
+/// Tests whether [r] is `#ok`.
+local buffers_ok(r: BuffersResult) -> bool = match r { #ok(_) -> true, #err(_) -> false };
+
+/// Plans every node of [order] in turn, stopping at the first error.
+local plan_region_nodes(
+  ctx: RegionPlanCtx,
+  step: RegionStep,
+  order: [NodeId],
+  bufs: InsertBuffers,
+) -> BuffersResult = loop i {
+  initial res: BuffersResult = #ok(bufs);
+  while i < order.len && buffers_ok(res);
+  res' = match res { #err(e) -> #err(e), #ok(b) -> plan_single_node(ctx, step, get_int(order, i, -1), i, b) };
+  res
+};
+
+/// Plans region [rid]: entry ops, the ops of every node in liveness order, and exit ops (Rust
+/// `plan_single_region`).
+///
+/// ## Params
+/// - [ctx]: Shared analyses.
+/// - [rid]: Region handle.
+/// - [bufs]: Planner buffers.
+///
+/// ## Returns
+/// `#ok((region plan, updated buffers))`.
+///
+/// ## Fails
+/// - `#invalidZir(#regionOutOfBounds)` when [rid] is out of bounds.
+/// - `#missingRegionPlan` when liveness has no entry for [rid].
+/// - The first error of [plan_single_node].
+plan_single_region(
+  ctx: RegionPlanCtx,
+  rid: RegionId,
+  bufs: InsertBuffers,
+) -> RegionResult = match ctx.module.regions[rid] {
+  #outOfBounds -> #err(#invalidZir(#regionOutOfBounds(rid, ctx.module.regions.len))),
+  region -> match liveness_region(ctx.liveness, rid) {
+    #none -> #err(#missingRegionPlan(rid)),
+    #some(reg_live) -> {
+      param_modes = borrow_plan_region_params(ctx.borrows, rid);
+      tracked = collect_tracked_outer(ctx, rid);
+      moved_child_uses = child_uses_map(liveness_collect_child_uses_for_tracked(ctx.liveness, rid, tracked));
+      outer_last = compute_local_outer_last_use(ctx.module, rid, ctx.liveness, tracked, moved_child_uses);
+      step = RegionStep(rid:, param_modes:, outer_last:, moved_child_uses:);
+      entry_ops = build_region_entry_ops(ctx, step, region.params);
+      match plan_region_nodes(ctx, step, reg_live.node_order, bufs) {
+        #err(e) -> #err(e),
+        #ok(b) -> {
+          (pre_map, post_map, sc) = b;
+          (exit_ops, sc_out) = plan_region_exit(ctx, step, region.results, sc);
+          plan = RegionRcPlan(
+            region: rid,
+            node_order: reg_live.node_order,
+            param_modes:,
+            entry_ops:,
+            exit_ops:,
+          );
+          #ok((plan, (pre_map, post_map, sc_out)))
+        },
+      }
+    },
+  },
+};

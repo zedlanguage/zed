@@ -1,0 +1,473 @@
+//! Structural keypath moves, bijection validation, static BLAKE3 addressing, equality, and diagnostic display
+//! helpers for `zir.keypath`.
+//!
+//! Split from `crates/zed-zir/src/keypath.rs` so every module stays strictly `<= 500` LOC in pure
+//! `SyntaxMode::DotAssign`.
+//!
+//! Mirrors: crates/zed-zir/src/keypath.rs
+
+import zir.ir_ops.{ConstVal};
+
+import zir.keypath_hash_diag.{write_const_diag};
+
+import zir.keypath.{FactAddr, KeyPath, KeyStep, OriginDescriptor, key_step_dynamic_value};
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id_eq};
+
+import num.error.{int_dec_str};
+
+import zir.bytes.{int_to_signed_bytes_be};
+
+import num.int.{int_eq, int_to_zed};
+
+/// Domain tag for static keypath digests (`0x61`).
+local tag_static_keypath() -> int {
+  97
+}
+
+/// Domain tag for static fact-address digests (`0x62`).
+local tag_static_fact_addr() -> int {
+  98
+}
+
+/// Formats a constant literal [val] for human-readable keypath diagnostics.
+///
+/// ## Params
+/// - [val]: Constant value.
+/// - [interner]: String interner for atom resolution.
+///
+/// ## Returns
+/// Compact diagnostic string representation.
+key_const_show(val: ConstVal, interner: StringInterner) -> Utf8String {
+  // Rust `KeyStep::write_diag` calls `write_const_diag` directly, so share that formatter.
+  write_const_diag(val, interner)
+}
+
+/// Formats [step] for human-readable diagnostics using [interner].
+///
+/// ## Params
+/// - [step]: Coordinate step.
+/// - [interner]: String interner for field and atom names.
+///
+/// ## Returns
+/// Diagnostic segment string (e.g. `"key:1"`, `"@0"`, `".x"`).
+key_step_show(step: KeyStep, interner: StringInterner) -> Utf8String {
+  key_step_write_diag("", step, interner)
+}
+
+/// Appends the diagnostic text of [step] to [out].
+///
+/// Mirrors `crates/zed-zir/src/keypath.rs::KeyStep::write_diag`.
+///
+/// ## Params
+/// - [out]: Output text so far.
+/// - [step]: Coordinate step.
+/// - [interner]: String interner for field and atom names.
+key_step_write_diag(out: Utf8String, step: KeyStep, interner: StringInterner) -> Utf8String {
+  out
+    ++ match step {
+      #constKey(val) -> "key:" ++ key_const_show(val, interner),
+      #dynamicKey(vid) -> "dyn:v" ++ int_dec_str(vid),
+      #rank(r) -> "@" ++ int_dec_str(r),
+      #gen(g) -> "gen:" ++ int_dec_str(g),
+      #wave(epoch, coords) -> {
+        // Join comma-separated wave axis coordinates inside brackets.
+        body = loop i {
+          initial .acc = "";
+          while i < coords.len;
+          sep = if i > 0 then "," else "";
+          acc' = acc ++ sep ++ int_dec_str(coords[i] else #outOfBounds -> 0);
+        }.acc;
+        "wave:" ++ int_dec_str(epoch) ++ "[" ++ body ++ "]"
+      },
+      #field(sym) -> "." ++ interner_resolve_or_empty(interner, sym),
+      #siteRank(r) -> "site:" ++ int_dec_str(r),
+      #seqKey(idx) -> "seq:" ++ int_dec_str(idx),
+    }
+}
+
+/// Hashes a [ConstVal] into [h] matching `hash_const` / `keypath_hash` tags.
+///
+/// ## Params
+/// - [h]: Structured hasher.
+/// - [val]: Constant value.
+/// - [interner]: StringInterner for atom text hashing.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+key_hash_const(h: FramedHasher, val: ConstVal, interner: StringInterner) -> FramedHasher {
+  match val {
+    #unit -> h.write_tag(0),
+    #bool(b) -> h.write_tag(1).write_bool(b),
+    #int(n) -> h.write_tag(2).write_bytes(int_to_signed_bytes_be(n)),
+    #rat(r) -> {
+      h1 = h.write_tag(3).write_bytes(int_to_signed_bytes_be(int_to_zed(r.num)));
+      h1.write_bytes(int_to_signed_bytes_be(int_to_zed(r.den)))
+    },
+    #f64(f) -> h.write_tag(4).write_u64(f.bits),
+    #f32(f) -> h.write_tag(5).write_u32(f.bits),
+    #str(s) -> h.write_tag(6).write_str(s),
+    #bytes(bs) -> h.write_tag(7).write_bytes(bs),
+    #atom(sym) -> h.write_tag(8).write_str(interner_resolve_or_empty(interner, sym)),
+  }
+}
+
+/// Hashes a static [KeyStep] into [h], returning `#dynamic` if [step] is `#dynamicKey`.
+///
+/// ## Params
+/// - [h]: Structured hasher.
+/// - [step]: Keypath step to hash.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Updated [FramedHasher], or `#dynamic` for dynamic SSA key steps.
+key_hash_static_step(h: FramedHasher, step: KeyStep, interner: StringInterner) -> FramedHasher | #dynamic {
+  match step {
+    #constKey(val) -> key_hash_const(h.write_tag(0), val, interner),
+    #dynamicKey(_) -> #dynamic,
+    #rank(r) -> h.write_tag(2).write_u64(r),
+    #gen(g) -> h.write_tag(3).write_i64(g),
+    #wave(epoch, coords) -> {
+      h0 = h.write_tag(4).write_u64(epoch).write_u64(coords.len);
+      loop i {
+        initial .cur = h0;
+        while i < coords.len;
+        cur' = cur.write_u64(coords[i] else #outOfBounds -> 0);
+      }.cur
+    },
+    #field(sym) -> h.write_tag(5).write_str(interner_resolve_or_empty(interner, sym)),
+    #siteRank(r) -> h.write_tag(6).write_u32(r),
+    #seqKey(idx) -> h.write_tag(7).write_u64(idx),
+  }
+}
+
+/// Returns `true` iff two [ConstVal] values are structurally identical.
+///
+/// ## Params
+/// - [a]: Left constant.
+/// - [b]: Right constant.
+///
+/// ## Returns
+/// Exact structural equality boolean.
+const_val_eq(a: ConstVal, b: ConstVal) -> bool {
+  match a {
+    #unit -> match b { #unit -> true, _ -> false },
+    #bool(x) -> match b { #bool(y) -> x == y, _ -> false },
+    #int(x) -> match b { #int(y) -> x == y, _ -> false },
+    #rat(x) -> match b { #rat(y) -> int_eq(x.num, y.num) && int_eq(x.den, y.den), _ -> false },
+    #f64(x) -> match b { #f64(y) -> x.bits == y.bits, _ -> false },
+    #f32(x) -> match b { #f32(y) -> x.bits == y.bits, _ -> false },
+    #str(x) -> match b { #str(y) -> x == y, _ -> false },
+    #atom(x) -> match b { #atom(y) -> sym_id_eq(x, y), _ -> false },
+    #bytes(xs) -> match b {
+      #bytes(ys) -> if xs.len != ys.len { false } else {
+        loop i {
+          initial .ok = true;
+          while i < xs.len && ok;
+          if (xs[i] else #outOfBounds -> 0) != (ys[i] else #outOfBounds -> 0) {
+            ok' = false;
+          };
+        }.ok
+      },
+      _ -> false,
+    },
+  }
+}
+
+/// Returns `true` iff two [KeyStep] values are structurally equal.
+///
+/// ## Params
+/// - [a]: Left step.
+/// - [b]: Right step.
+///
+/// ## Returns
+/// `true` when variants and payloads match exactly.
+key_step_eq(a: KeyStep, b: KeyStep) -> bool {
+  match a {
+    #constKey(x) -> match b { #constKey(y) -> const_val_eq(x, y), _ -> false },
+    #dynamicKey(x) -> match b { #dynamicKey(y) -> x == y, _ -> false },
+    #rank(x) -> match b { #rank(y) -> x == y, _ -> false },
+    #gen(x) -> match b { #gen(y) -> x == y, _ -> false },
+    #field(x) -> match b { #field(y) -> sym_id_eq(x, y), _ -> false },
+    #siteRank(x) -> match b { #siteRank(y) -> x == y, _ -> false },
+    #seqKey(x) -> match b { #seqKey(y) -> x == y, _ -> false },
+    #wave(ea, ca) -> match b {
+      #wave(eb, cb) -> if ea != eb || ca.len != cb.len { false } else {
+        loop i {
+          initial .ok = true;
+          while i < ca.len && ok;
+          if (ca[i] else #outOfBounds -> 0) != (cb[i] else #outOfBounds -> 0) {
+            ok' = false;
+          };
+        }.ok
+      },
+      _ -> false,
+    },
+  }
+}
+
+/// Appends [step] onto [kp].
+keypath_child(kp: KeyPath, step: KeyStep) -> KeyPath {
+  KeyPath(steps: kp.steps.push(step))
+}
+
+/// Concatenates [suffix] onto [kp].
+keypath_concat(kp: KeyPath, suffix: KeyPath) -> KeyPath {
+  out = loop i {
+    initial .acc = kp.steps;
+    while i < suffix.steps.len;
+    acc' = acc.push(suffix.steps[i] else #outOfBounds -> #rank(0));
+  }.acc;
+  KeyPath(steps: out)
+}
+
+/// Returns the prefix containing at most [depth] leading steps of [kp].
+keypath_prefix(kp: KeyPath, depth: int) -> KeyPath {
+  end = if depth < 0 then 0 else if depth > kp.steps.len then kp.steps.len else depth;
+  out = loop i {
+    initial .acc: [KeyStep] = [];
+    while i < end;
+    acc' = acc.push(kp.steps[i] else #outOfBounds -> #rank(0));
+  }.acc;
+  KeyPath(steps: out)
+}
+
+/// Returns the parent keypath with the final step removed, or `#none` at root.
+keypath_parent(kp: KeyPath) -> KeyPath | #none {
+  if kp.steps.len == 0 { #none } else { keypath_prefix(kp, kp.steps.len - 1) }
+}
+
+/// Returns `true` iff [prefix] is a leading prefix of [kp].
+///
+/// ## Params
+/// - [kp]: Full keypath.
+/// - [prefix]: Candidate leading prefix.
+///
+/// ## Returns
+/// `true` when every step of [prefix] matches the start of [kp].
+keypath_starts_with(kp: KeyPath, prefix: KeyPath) -> bool {
+  if prefix.steps.len > kp.steps.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < prefix.steps.len && ok;
+      a = kp.steps[i] else #outOfBounds -> #rank(0);
+      b = prefix.steps[i] else #outOfBounds -> #rank(0);
+      if !key_step_eq(a, b) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Strips a leading [prefix] from [kp], returning the remainder or `#none`.
+///
+/// ## Params
+/// - [kp]: Full keypath.
+/// - [prefix]: Leading prefix to remove.
+///
+/// ## Returns
+/// Relative remainder [KeyPath], or `#none` if [prefix] does not match.
+keypath_strip_prefix(kp: KeyPath, prefix: KeyPath) -> KeyPath | #none {
+  if !keypath_starts_with(kp, prefix) { #none } else {
+    rem_len = kp.steps.len - prefix.steps.len;
+    out = loop i {
+      initial .acc: [KeyStep] = [];
+      while i < rem_len;
+      acc' = acc.push(kp.steps[prefix.steps.len + i] else #outOfBounds -> #rank(0));
+    }.acc;
+    KeyPath(steps: out)
+  }
+}
+
+/// Structural widen move: prepends [outer] while retaining [kp] as inner residue.
+///
+/// ## Params
+/// - [kp]: Inner residue keypath.
+/// - [outer]: Derived outer key step.
+///
+/// ## Returns
+/// Widened [KeyPath].
+keypath_widen(kp: KeyPath, outer: KeyStep) -> KeyPath {
+  out = loop i {
+    initial .acc: [KeyStep] = [outer];
+    while i < kp.steps.len;
+    acc' = acc.push(kp.steps[i] else #outOfBounds -> #rank(0));
+  }.acc;
+  KeyPath(steps: out)
+}
+
+/// Returns `true` iff [perm] is a strict bijection on `0..perm.len`.
+///
+/// ## Params
+/// - [perm]: Permutation index array.
+///
+/// ## Returns
+/// `true` when every integer `0..<perm.len` appears exactly once.
+lineage_is_valid_bijection(perm: [int]) -> bool {
+  n = perm.len;
+  loop i {
+    initial seen = fill_bools(n, false);
+    initial .ok = true;
+    while i < n && ok;
+    slot = perm[i] else #outOfBounds -> -1;
+    if slot < 0 || slot >= n || (seen[slot] else #outOfBounds -> false) {
+      ok' = false;
+    } else {
+      seen' = set_bool(seen, slot, true);
+    };
+  }.ok
+}
+
+/// Structural repack move: permutes steps of [kp] by bijection [perm].
+///
+/// ## Params
+/// - [kp]: Source keypath.
+/// - [perm]: Bijection on `0..kp.steps.len`.
+///
+/// ## Returns
+/// Repacked [KeyPath], or `#none` when [perm] is not a valid bijection.
+keypath_repack(kp: KeyPath, perm: [int]) -> KeyPath | #none {
+  if perm.len != kp.steps.len || !lineage_is_valid_bijection(perm) { #none } else {
+    out = loop i {
+      initial .acc: [KeyStep] = [];
+      while i < perm.len;
+      src = perm[i] else #outOfBounds -> 0;
+      acc' = acc.push(kp.steps[src] else #outOfBounds -> #rank(0));
+    }.acc;
+    KeyPath(steps: out)
+  }
+}
+
+/// Structural truncate move: retains only the leading [kept_levels] steps.
+///
+/// ## Params
+/// - [kp]: Source keypath.
+/// - [kept_levels]: Number of leading levels kept.
+///
+/// ## Returns
+/// Truncated [KeyPath].
+keypath_truncate(kp: KeyPath, kept_levels: int) -> KeyPath {
+  keypath_prefix(kp, kept_levels)
+}
+
+/// Returns `true` iff any step in [kp] references a dynamic SSA value.
+///
+/// ## Params
+/// - [kp]: Keypath to inspect.
+///
+/// ## Returns
+/// `true` when at least one step is `#dynamicKey`.
+keypath_has_dynamic_steps(kp: KeyPath) -> bool {
+  loop i {
+    initial .found = false;
+    while i < kp.steps.len && !found;
+    st = kp.steps[i] else #outOfBounds -> #rank(0);
+    is_dyn = match key_step_dynamic_value(st) { #some(_) -> true, #none -> false };
+    if is_dyn {
+      found' = true;
+    };
+  }.found
+}
+
+/// Computes the deterministic BLAKE3 digest of a fully static [kp], or `#none` if [kp] contains any
+/// `#dynamicKey` step.
+///
+/// ## Params
+/// - [kp]: Keypath to address.
+/// - [interner]: String interner for field/atom text hashing.
+///
+/// ## Returns
+/// 32-byte [Digest], or `#none` when dynamic steps are present.
+keypath_static_digest(kp: KeyPath, interner: StringInterner) -> Digest | #none {
+  h0 = hasher_new(#zir).write_tag(tag_static_keypath()).write_u64(kp.steps.len);
+  res = loop i {
+    initial .h = h0;
+    initial .ok = true;
+    while i < kp.steps.len && ok;
+    st = kp.steps[i] else #outOfBounds -> #rank(0);
+    match key_hash_static_step(h, st, interner) {
+      #dynamic -> {
+        ok' = false;
+      },
+      next_h -> {
+        h' = next_h;
+      },
+    };
+  };
+  if res.ok { res.h.finish } else { #none }
+}
+
+/// Formats [kp] for diagnostic display (e.g. `"/"` or `"/key:1/@0/.x"`).
+///
+/// ## Params
+/// - [kp]: Keypath to render.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Human-readable slash-separated keypath string.
+keypath_show(kp: KeyPath, interner: StringInterner) -> Utf8String {
+  if kp.steps.len == 0 { "/" } else {
+    loop i {
+      initial .out = "";
+      while i < kp.steps.len;
+      st = kp.steps[i] else #outOfBounds -> #rank(0);
+      out' = out ++ "/" ++ key_step_show(st, interner);
+    }.out
+  }
+}
+
+/// Computes a combined BLAKE3 digest for [fa] when its keypath is fully static.
+///
+/// ## Params
+/// - [fa]: Fact address.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Combined [Digest], or `#none` if dynamic steps exist.
+fact_addr_digest(fa: FactAddr, interner: StringInterner) -> Digest | #none {
+  match keypath_static_digest(fa.dynamic_keypath, interner) {
+    #none -> #none,
+    kp_dig -> {
+      h0 = hasher_new(#zir).write_tag(tag_static_fact_addr());
+      h1 = h0.write_digest(fa.static_node_addr);
+      h1.write_digest(kp_dig).finish
+    },
+  }
+}
+
+/// Formats [fa] for diagnostic display (`"zir:<16-hex-chars><keypath>"`).
+///
+/// ## Params
+/// - [fa]: Fact address.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Diagnostic display string.
+fact_addr_show(fa: FactAddr, interner: StringInterner) -> Utf8String {
+  hex = fa.static_node_addr.to_hex;
+  "zir:" ++ hex.slice(0, 16) ++ keypath_show(fa.dynamic_keypath, interner)
+}
+
+/// Formats [od] for human-readable diagnostics (`<label>@synthetic` or `<label>@f<file>:<start>..<end>`).
+///
+/// ## Params
+/// - [od]: Origin descriptor.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Formatted diagnostic origin string.
+origin_show(od: OriginDescriptor, interner: StringInterner) -> Utf8String {
+  lbl = match od.label { #none -> "<unnamed>", #some(sym) -> interner_resolve_or_empty(interner, sym) };
+  if od.span.file.is_synthetic { lbl ++ "@synthetic" } else {
+    f = int_dec_str(od.span.file.raw);
+    s = int_dec_str(od.span.start.raw);
+    e = int_dec_str(od.span.end.raw);
+    lbl ++ "@f" ++ f ++ ":" ++ s ++ ".." ++ e
+  }
+}

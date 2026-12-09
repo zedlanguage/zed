@@ -1,0 +1,197 @@
+//! Static Perceus RC balance and ownership-conservation verifier, mirroring
+//! `crates/zed-zir/src/rc_verify.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify.rs
+//!
+//! Verifies that a `ModuleRcPlan` conserves ownership on every region and path of a module: no leaks, no
+//! double frees, no use after drop, exact `LoadParam` transfers, rejection of uncaptured `Lambda` outer
+//! references, a valid region `node_order`, scalar RC elision, cross-region mode agreement, sound `TryReuse`
+//! layout and aliasing, §2.4.1 `Restitute`, and §2.4.2 residual-shell bitmask conservation.
+//!
+//! The per-region pass lives in `zir.rc_verify.region`, the per-node step in `zir.rc_verify.node`, and the
+//! published-table checks in `zir.rc_verify.tables`.
+
+import zir.ir.{ZirModule};
+
+import zir.rc_borrow.{infer_borrows_with_liveness};
+
+import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_outcomes.{analyze_outcomes};
+
+import zir.rc_reuse.layout.{ReuseLayout};
+
+import zir.rc_reuse.layout_infer.{infer_value_layouts};
+
+import zir.rc_verify.base.{RcCheck};
+
+import zir.rc_verify.ctx.{VerifyCtx};
+
+import zir.rc_verify.indep_check.{indep_check_no_uncaptured_lambda_refs, indep_cross_check_liveness};
+
+import zir.rc_verify.indep_layout.{compute_independent_layouts, cross_check_reuse_layouts};
+
+import zir.rc_verify.indep_liveness.{IndepLiveness, indep_liveness_compute, indep_region_postorder};
+
+import zir.rc_verify.region.{verify_region};
+
+import zir.rc_verify.state.{VerifyState, verify_state_new};
+
+import zir.rc_verify.tables.{verify_published_tables};
+
+import zir.rc_verify_ext.{build_verify_ext};
+
+import zir.rc_verify_modes.{verify_cross_region_modes};
+
+import zir.validate.{validate_module};
+
+import ds.id.{fill_ints};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId};
+
+/// Verifies ownership conservation, mode agreement, scalar elision, schedule topology, reuse soundness,
+/// §2.4.1 restitution, and §2.4.2 residual shells (Rust `verify_rc_balance`).
+///
+/// Outer-reference liveness and verified reuse layouts are derived again from [m] rather than taken only from
+/// the planner's analyses.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan to verify.
+///
+/// ## Returns
+/// `#ok` when [plan] is sound for [m].
+///
+/// ## Fails
+/// - `#invalidZir` if [m] fails validation or liveness analysis.
+/// - Any error of the checked verifier.
+verify_rc_balance(m: ZirModule, plan: ModuleRcPlan) -> RcCheck {
+  match validate_module(m) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok -> match analyze_liveness(m) {
+      #err(e) -> #err(#invalidZir(e)),
+      // The planner's own layouts become the assumed layouts that are cross-checked later.
+      liveness -> verify_rc_balance_checked(m, plan, liveness, infer_value_layouts(m, liveness)),
+    },
+  }
+}
+
+/// Verifies [plan] while cross-checking caller-supplied liveness and layouts against the verifier's own
+/// derivations (Rust `verify_rc_balance_with_assumptions`, `S4-13`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan to verify.
+/// - [assumed_liveness]: Liveness the plan was built from.
+/// - [assumed_layouts]: Reuse layouts the plan was built from, keyed by value.
+///
+/// ## Returns
+/// `#ok` when [plan] is sound for [m] and the assumptions agree with the independent derivations.
+///
+/// ## Fails
+/// - `#invalidZir` if [m] fails validation.
+/// - Any error of the checked verifier.
+verify_rc_balance_with_assumptions(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  assumed_liveness: ModuleLiveness,
+  assumed_layouts: Map(int, ReuseLayout),
+) -> RcCheck = match validate_module(m) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> verify_rc_balance_checked(m, plan, assumed_liveness, assumed_layouts),
+};
+
+/// Runs [verify_region](rc_verify/region.zed) on every region in independent postorder.
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [post]: Region postorder.
+///
+/// ## Returns
+/// `#ok` when every region passes.
+///
+/// ## Fails
+/// The first region error.
+local verify_all_regions(ctx: VerifyCtx, post: [RegionId]) -> RcCheck {
+  // One state and one position table are reused across regions; each region resets the state on success.
+  st0: VerifyState = verify_state_new(ctx.m.values.len);
+  (bad, _) = loop i {
+    initial res: RcCheck = #ok;
+    initial cur = (st0, fill_ints(ctx.m.nodes.len, -1));
+    while i < post.len && match res { #ok -> true, #err(_) -> false };
+    (st, pos) = cur;
+    step = verify_region(ctx, get_int(post, i, -1), st, pos);
+    res' = match step { #ok(_) -> res, #err(e) -> #err(e) };
+    cur' = match step { #ok(next) -> next, #err(_) -> cur };
+    (res, cur)
+  };
+  bad
+}
+
+/// Runs every check after module validation (Rust `verify_rc_balance_checked`).
+///
+/// ## Params
+/// - [m]: Validated module.
+/// - [plan]: RC plan to verify.
+/// - [assumed_liveness]: Liveness the plan was built from.
+/// - [assumed_layouts]: Reuse layouts the plan was built from.
+///
+/// ## Returns
+/// `#ok` when every check passes.
+///
+/// ## Fails
+/// In order: an uncaptured lambda reference, a liveness disagreement, a borrow or outcome analysis error (as
+/// `#invalidZir`), a verifier-table error, a region error, a reuse-layout disagreement, a cross-region mode
+/// mismatch, then a published-table mismatch.
+local verify_rc_balance_checked(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  assumed_liveness: ModuleLiveness,
+  assumed_layouts: Map(int, ReuseLayout),
+) -> RcCheck {
+  indep_live: IndepLiveness = indep_liveness_compute(m);
+  match indep_check_no_uncaptured_lambda_refs(indep_live, m) {
+    #err(e) -> #err(e),
+    #ok -> match indep_cross_check_liveness(indep_live, assumed_liveness) {
+      #err(e) -> #err(e),
+      #ok -> match infer_borrows_with_liveness(m, assumed_liveness) {
+        #err(e) -> #err(#invalidZir(e)),
+        borrows -> match analyze_outcomes(m, assumed_liveness, borrows) {
+          #err(e) -> #err(#invalidZir(e)),
+          outcomes -> {
+            // Layouts derived only from verified edge facts, not from the planner.
+            indep_layouts = compute_independent_layouts(m, indep_live);
+            match build_verify_ext(m, plan, assumed_liveness, borrows, outcomes) {
+              #err(e) -> #err(e),
+              #ok(ext) -> {
+                ctx = VerifyCtx(
+                  m:,
+                  plan:,
+                  liveness: assumed_liveness,
+                  indep_live:,
+                  outcomes:,
+                  layouts: indep_layouts,
+                  ext:,
+                );
+                match verify_all_regions(ctx, indep_region_postorder(indep_live)) {
+                  #err(e) -> #err(e),
+                  #ok -> match cross_check_reuse_layouts(m, plan, indep_layouts, assumed_layouts) {
+                    #err(e) -> #err(e),
+                    #ok -> match verify_cross_region_modes(m, plan) {
+                      #err(e) -> #err(e),
+                      #ok -> verify_published_tables(m, plan, outcomes, ext),
+                    },
+                  },
+                }
+              },
+            }
+          },
+        },
+      },
+    },
+  }
+}

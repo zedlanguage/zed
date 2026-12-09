@@ -1,0 +1,454 @@
+//! Leaf binary wire framing primitives, format header constants, local symbol table encoder [SymEncoder], and
+//! iterative [ZirType] / [ConstVal] binary serializers for `zed-zir`.
+//!
+//! Extracts the leaf wire writers from `crates/zed-zir/src/codec_bin.rs` and
+//! `crates/zed-zir/src/codec_bin_nodes.rs` so `keypath_codec`, `par_fork_codec`, `ddg_codec`, `remap_codec`,
+//! and `codec_bin` share one acyclic binary layer.
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin.rs
+
+import zir.error.{CodecError};
+
+import zir.facts.{OptInt, ZirRecordField, ZirType};
+
+import zir.ir_ops.{ConstVal};
+
+import ds.id.{reverse_ints};
+
+import intern.interner.{SymId, sym_id};
+
+import span.types.{Span, u32_max};
+
+import zir.arr.{concat_ints};
+
+import zir.bytes.{int_fits_i64, int_to_le_bytes, int_to_signed_bytes_be, str_to_byte_list};
+
+import num.int.{int_to_zed};
+
+/// Four-byte binary magic prefix (`ZIR\0` = `[90, 73, 82, 0]`).
+BINARY_MAGIC = [90, 73, 82, 0];
+
+/// Current versioned ZIR binary format version (`1`).
+BINARY_VERSION = 1;
+
+/// Flags value indicating full ZIR with all edge facts and spans preserved (`0`).
+BINARY_FLAGS_FULL = 0;
+
+/// Flags bit indicating an appended keypath provenance section (`0x0002`).
+BINARY_FLAGS_KEYPATHS = 2;
+
+/// Flags bit indicating an appended remap and injectivity certificate section (`0x0004`).
+BINARY_FLAGS_REMAPS = 4;
+
+/// Flags bit indicating an appended DDG rank metadata section (`0x0020`).
+BINARY_FLAGS_DDG_RANKS = 32;
+
+/// Flags bit indicating an appended specialized ZIR plans section (`0x0040`).
+BINARY_FLAGS_PLANS = 64;
+
+/// Flags bit indicating an appended `ParFork` / `DagSchedule` plans section (`0x0080`).
+BINARY_FLAGS_PAR_FORK = 128;
+
+/// Checks that [val] fits within `0..=u32::MAX`, returning `#err(#validation(#capacityOverflow))` otherwise.
+///
+/// Mirrors `crates/zed-zir/src/ir.rs::checked_u32` wrapped in [CodecError].
+///
+/// ## Params
+/// - [val]: Candidate handle or pool offset count.
+/// - [what]: Arena or pool name for diagnostics.
+///
+/// ## Returns
+/// Checked `u32` integer value, or `#err(CodecError)` on overflow.
+checked_u32(val: int, what: Utf8String) -> int | #err(CodecError) {
+  // Reject negative values or counts exceeding `2^32 - 1`.
+  if val < 0 || val > u32_max() { #err(#validation(#capacityOverflow(what))) } else { val }
+}
+
+/// Deterministic local symbol table builder mapping interner `SymId`s to compact sequential wire indices
+/// (`0..order.len`), mirroring `codec_bin::SymEncoder`.
+///
+/// ## Fields
+/// - [map]: Dense lookup from global `SymId` to local wire index.
+/// - [order]: Insertion-ordered global `SymId`s emitted in the binary header table.
+struct SymEncoder { map: int ->? int, order: [SymId] }
+
+/// Creates an empty [SymEncoder].
+///
+/// ## Returns
+/// Empty [SymEncoder] with no recorded symbols.
+sym_encoder_new() -> SymEncoder {
+  SymEncoder(map: Map(), order: [])
+}
+
+/// Records [sym] into [syms] if not already present, assigning the next wire index.
+///
+/// ## Params
+/// - [syms]: Owned symbol encoder.
+/// - [sym]: Global interned symbol handle.
+///
+/// ## Returns
+/// Updated [SymEncoder].
+sym_encoder_record(syms: SymEncoder, sym: SymId) -> SymEncoder {
+  // Preserve first-seen insertion order identically to Rust `SymEncoder::record`.
+  existing = syms.map.get(sym.raw) else #notFound -> -1;
+  if existing >= 0 { syms } else {
+    raw_idx = syms.order.len;
+    idx = if raw_idx > u32_max() then u32_max() else raw_idx;
+    SymEncoder(map: syms.map.set(sym.raw, idx), order: syms.order.push(sym))
+  }
+}
+
+/// Looks up the local wire index assigned to [sym], defaulting to `0` if absent.
+///
+/// ## Params
+/// - [syms]: Populated symbol encoder.
+/// - [sym]: Global symbol handle.
+///
+/// ## Returns
+/// Local wire index (`0..=u32::MAX`).
+sym_encoder_lookup(syms: SymEncoder, sym: SymId) -> int {
+  syms.map.get(sym.raw) else #notFound -> 0
+}
+
+/// Appends one unsigned byte (`v & 0xff`) onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [v]: Byte value.
+write_u8(out: [int], v: int) -> [int] {
+  out.push(bitAnd(v, 255))
+}
+
+/// Appends one boolean wire byte (`0` for `false`, `1` for `true`) onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [v]: Boolean flag.
+write_bool(out: [int], v: bool) -> [int] {
+  out.push(if v then 1 else 0)
+}
+
+/// Appends a 16-bit unsigned little-endian integer onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [v]: Unsigned 16-bit integer.
+write_u16(out: [int], v: int) -> [int] {
+  // Emit low byte then high byte.
+  out.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255))
+}
+
+/// Appends a 32-bit unsigned little-endian integer onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [v]: Unsigned 32-bit integer.
+write_u32(out: [int], v: int) -> [int] {
+  // Emit four 8-bit little-endian lanes.
+  b1 = out.push(bitAnd(v, 255));
+  b2 = b1.push(bitAnd(shr(v, 8), 255));
+  b3 = b2.push(bitAnd(shr(v, 16), 255));
+  b3.push(bitAnd(shr(v, 24), 255))
+}
+
+/// Appends a 64-bit unsigned little-endian integer onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [v]: Unsigned 64-bit integer.
+write_u64(out: [int], v: int) -> [int] {
+  concat_ints(out, int_to_le_bytes(v, 8))
+}
+
+/// Appends a 64-bit signed two's-complement little-endian integer onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [v]: Signed 64-bit integer.
+write_i64(out: [int], v: int) -> [int] {
+  concat_ints(out, int_to_le_bytes(v, 8))
+}
+
+/// Appends a `u32`-clamped sequence length prefix onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [len]: Non-negative element count.
+write_len(out: [int], len: int) -> [int] {
+  // Clamp to `u32::MAX` matching `u32::try_from(len).unwrap_or(u32::MAX)`.
+  clamped = if len < 0 then 0 else if len > u32_max() then u32_max() else len;
+  write_u32(out, clamped)
+}
+
+/// Appends an optional `u32` (`0` for `#none`, `1` followed by LE `u32` for `#some`).
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [val]: Optional unsigned 32-bit integer.
+write_opt_u32(out: [int], val: #none | #some(int)) -> [int] {
+  match val { #none -> out.push(0), #some(v) -> write_u32(out.push(1), v) }
+}
+
+/// Appends raw unsigned bytes [bs] onto [out] without a length prefix.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [bs]: Raw byte sequence.
+write_bytes_raw(out: [int], bs: [int]) -> [int] {
+  concat_ints(out, bs)
+}
+
+/// Appends a `u32`-length-prefixed raw byte sequence onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [bs]: Raw byte sequence.
+write_bytes_prefixed(out: [int], bs: [int]) -> [int] {
+  concat_ints(write_len(out, bs.len), bs)
+}
+
+/// Appends a `u32`-length-prefixed UTF-8 string onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [s]: UTF-8 string.
+write_str_prefixed(out: [int], s: Utf8String) -> [int] {
+  write_bytes_prefixed(out, str_to_byte_list(s))
+}
+
+/// Appends an arbitrary-precision integer [val] using `zed-zir`'s small/big wire tag.
+///
+/// Tag `0` encodes `i64` in 8 little-endian bytes; tag `1` encodes big integers as a length-prefixed signed
+/// two's-complement little-endian byte vector.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [val]: Arbitrary-precision signed integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_int(out: [int], val: int) -> [int] {
+  // Match `Int::as_small` fast path for values in `i64::MIN..=i64::MAX`.
+  if int_fits_i64(val) { write_i64(out.push(0), val) } else {
+    // Reverse minimal signed big-endian bytes to obtain `BigInt::to_signed_bytes_le`.
+    le_bytes = reverse_ints(int_to_signed_bytes_be(val));
+    write_bytes_prefixed(out.push(1), le_bytes)
+  }
+}
+
+/// Appends an optional integer [val] (`0` for `#none`, `1` + [write_int] for `#some`).
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [val]: Optional arbitrary-precision integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_opt_int(out: [int], val: OptInt) -> [int] {
+  match val { #none -> out.push(0), #some(v) -> write_int(out.push(1), v) }
+}
+
+/// Appends a source [Span] (`0` for synthetic, `1` + `file/start/end` LE `u32`s).
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [sp]: Source byte span.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_span(out: [int], sp: Span) -> [int] {
+  // Synthetic spans emit a single zero tag byte; concrete spans emit 13 bytes.
+  if sp.file.is_synthetic { out.push(0) } else {
+    write_u32(write_u32(write_u32(out.push(1), sp.file.raw), sp.start.raw), sp.end.raw)
+  }
+}
+
+/// Appends a tagged [ConstVal] literal payload onto [out], resolving atom symbols via [syms].
+///
+/// Mirrors `crates/zed-zir/src/codec_bin.rs::write_const_val` byte-for-byte.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [val]: Constant literal value.
+/// - [syms]: Populated local symbol encoder.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_const_val(out: [int], val: ConstVal, syms: SymEncoder) -> [int] {
+  match val {
+    #unit -> out.push(0),
+    #bool(b) -> write_bool(out.push(1), b),
+    #int(n) -> write_int(out.push(2), n),
+    #rat(r) -> write_int(write_int(out.push(3), int_to_zed(r.num)), int_to_zed(r.den)),
+    #f64(f) -> write_u64(out.push(4), f.bits),
+    #f32(f) -> write_u32(out.push(5), f.bits),
+    #str(s) -> write_str_prefixed(out.push(6), s),
+    #bytes(bs) -> write_bytes_prefixed(out.push(7), bs),
+    #atom(sym) -> write_u32(out.push(8), sym_encoder_lookup(syms, sym)),
+  }
+}
+
+/// Pushes every element of [xs] in reverse order onto type traversal stack [stk].
+///
+/// ## Params
+/// - [stk]: Explicit LIFO traversal stack.
+/// - [xs]: Child type array to visit left-to-right.
+///
+/// ## Returns
+/// Stack with elements pushed from tail to head.
+local push_types_rev(stk: [ZirType], xs: [ZirType]) -> [ZirType] {
+  // Push backwards so popping processes children in original order.
+  n = xs.len;
+  loop i {
+    initial .acc = stk;
+    while i < n;
+    t: ZirType = xs[n - 1 - i] else #outOfBounds -> #unknown;
+    acc' = acc.push(t);
+  }.acc
+}
+
+/// Iteratively records all `SymId`s referenced inside [root] into [syms] in exact pre-order matching
+/// `codec_bin::collect_type_syms` (zero native recursion).
+///
+/// ## Params
+/// - [root]: Root static ZIR type.
+/// - [syms]: Owned local symbol encoder.
+///
+/// ## Returns
+/// Updated [SymEncoder] containing every atom, state, and record-field symbol in [root].
+collect_type_syms(root: ZirType, syms: SymEncoder) -> SymEncoder {
+  empty_stk: [ZirType] = [];
+  def_fld: ZirRecordField = ZirRecordField(field: sym_id(0), ty: #unknown);
+  loop {
+    initial stk: [ZirType] = [root];
+    initial .enc = syms;
+    while stk.len > 0;
+    (rest, ty) = stk.pop() else #empty -> (empty_stk, #unknown);
+    match ty {
+      #atomSym(s) -> {
+        enc' = sym_encoder_record(enc, s);
+        stk' = rest;
+      },
+      #state(s) -> {
+        enc' = sym_encoder_record(enc, s);
+        stk' = rest;
+      },
+      #tuple(xs) -> {
+        stk' = push_types_rev(rest, xs);
+      },
+      #union(xs) -> {
+        stk' = push_types_rev(rest, xs);
+      },
+      #record(fields) -> {
+        // Match Rust `for (name, fty) in fields.iter().rev()` order strictly.
+        n = fields.len;
+        res = loop i {
+          initial .e = enc;
+          initial .s = rest;
+          while i < n;
+          fld = fields[n - 1 - i] else #outOfBounds -> def_fld;
+          e' = sym_encoder_record(e, fld.field);
+          s' = s.push(fld.ty);
+        };
+        enc' = res.e;
+        stk' = res.s;
+      },
+      #array(elem) -> {
+        stk' = rest.push(elem);
+      },
+      #set(elem) -> {
+        stk' = rest.push(elem);
+      },
+      #range(elem) -> {
+        stk' = rest.push(elem);
+      },
+      #map(k, v) -> {
+        stk' = rest.push(v).push(k);
+      },
+      #func(params, results) -> {
+        stk' = push_types_rev(push_types_rev(rest, results), params);
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.enc
+}
+
+/// Emits one [ZirType] node tag, immediate metadata, and pushes its child types onto [stk].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [stk]: Explicit LIFO traversal stack.
+/// - [ty]: Current type node to emit.
+/// - [syms]: Populated local symbol encoder.
+///
+/// ## Returns
+/// Tuple `(updated_out, updated_stk)`.
+local emit_type_step(out: [int], stk: [ZirType], ty: ZirType, syms: SymEncoder) -> ([int], [ZirType]) {
+  def_fld: ZirRecordField = ZirRecordField(field: sym_id(0), ty: #unknown);
+  match ty {
+    #unknown -> (out.push(0), stk),
+    #unit -> (out.push(1), stk),
+    #bool -> (out.push(2), stk),
+    #int -> (out.push(3), stk),
+    #rat -> (out.push(4), stk),
+    #f64 -> (out.push(5), stk),
+    #f32 -> (out.push(6), stk),
+    #str -> (out.push(7), stk),
+    #bytes -> (out.push(8), stk),
+    #atomAny -> (write_opt_u32(out.push(9), #none), stk),
+    #atomSym(s) -> (write_opt_u32(out.push(9), #some(sym_encoder_lookup(syms, s))), stk),
+    #state(s) -> (write_u32(out.push(10), sym_encoder_lookup(syms, s)), stk),
+    #tuple(xs) -> (write_len(out.push(11), xs.len), push_types_rev(stk, xs)),
+    #array(elem) -> (out.push(12), stk.push(elem)),
+    #func(params, results) -> (
+      write_len(write_len(out.push(13), params.len), results.len),
+      push_types_rev(push_types_rev(stk, results), params),
+    ),
+    #union(xs) -> (write_len(out.push(14), xs.len), push_types_rev(stk, xs)),
+    #record(fields) -> {
+      // Emit field count + all field symbol indices forward, then push field types reversed.
+      out1 = loop i {
+        initial .acc = write_len(out.push(15), fields.len);
+        while i < fields.len;
+        fld = fields[i] else #outOfBounds -> def_fld;
+        acc' = write_u32(acc, sym_encoder_lookup(syms, fld.field));
+      }.acc;
+      n = fields.len;
+      stk1 = loop i {
+        initial .s = stk;
+        while i < n;
+        fld = fields[n - 1 - i] else #outOfBounds -> def_fld;
+        s' = s.push(fld.ty);
+      }.s;
+      (out1, stk1)
+    },
+    #map(k, v) -> (out.push(16), stk.push(v).push(k)),
+    #set(elem) -> (out.push(17), stk.push(elem)),
+    #range(elem) -> (out.push(18), stk.push(elem)),
+  }
+}
+
+/// Iteratively serializes [root] into binary pre-order wire format onto [out] (zero native recursion),
+/// mirroring `crates/zed-zir/src/codec_bin.rs::write_type`.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [root]: Static ZIR type tree to serialize.
+/// - [syms]: Populated local symbol encoder.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_type(out: [int], root: ZirType, syms: SymEncoder) -> [int] {
+  empty_stk: [ZirType] = [];
+  loop {
+    initial .buf = out;
+    initial stk: [ZirType] = [root];
+    while stk.len > 0;
+    (rest, ty) = stk.pop() else #empty -> (empty_stk, #unknown);
+    (buf1, stk1) = emit_type_step(buf, rest, ty, syms);
+    buf' = buf1;
+    stk' = stk1;
+  }.buf
+}

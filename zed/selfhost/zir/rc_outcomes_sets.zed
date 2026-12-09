@@ -1,0 +1,460 @@
+//! Bottom-up least-fixed-point solver for the atoms each region may return, condensed over call-graph SCCs.
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes_atoms.rs
+//!
+//! Holds `compute_region_atom_sets` and its helpers; the lattice, call graph, and worklist they use live in
+//! `rc_outcomes_atoms`. Region and function tables are dense arrays indexed by id, like Rust `DenseMap`.
+
+import intern.interner.{SymId, sym_id};
+
+import zir.arr.{get_int};
+
+import zir.ir.{
+  FuncDef,
+  ValueDef,
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_outcomes_atoms.{
+  AtomSet,
+  CallGraphSccs,
+  SccWorklist,
+  atom_set_empty,
+  atom_set_exact,
+  atom_set_merge_from,
+  atom_set_unknown,
+  call_graph_sccs_enqueue_intra_scc_callers,
+  call_graph_sccs_is_component_recursive,
+  push_control_children,
+  scc_worklist_pop,
+  scc_worklist_push,
+  scc_worklist_with_capacity,
+  sym_set_contains,
+  sym_set_from,
+};
+
+import zir.rc_outcomes_prim.{extract_prim_untouched, zir_type_is_non_atom};
+
+import ds.id.{fill_ints, set_int};
+
+import span.types.{span_synthetic};
+
+/// Region and function atom tables threaded through the solver.
+///
+/// ## Fields
+/// - [reg]: [AtomSet] of every region, indexed by region id.
+/// - [func]: [AtomSet] of every function body, indexed by function id.
+struct AtomTables { reg: [AtomSet], func: [AtomSet] }
+
+/// Returns [n] copies of the empty [AtomSet].
+///
+/// ## Params
+/// - [n]: Table length.
+///
+/// ## Returns
+/// Array of [n] empty atom sets.
+local fill_atom_sets(n: int) -> [AtomSet] = loop i {
+  initial .acc: [AtomSet] = [];
+  while i < n;
+  acc' = acc.push(atom_set_empty());
+}.acc;
+
+/// Replaces `xs[i]` with [v] when [i] is in bounds.
+///
+/// ## Params
+/// - [xs]: Atom-set table.
+/// - [i]: Slot index.
+/// - [v]: New value.
+///
+/// ## Returns
+/// Updated table, or [xs] unchanged when [i] is out of bounds.
+local set_atom_set(xs: [AtomSet], i: int, v: AtomSet) -> [AtomSet] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
+/// Computes the atoms every region of [m] may return, solving recursive SCCs to a least fixed point.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [cs]: Condensed [CallGraphSccs].
+///
+/// ## Returns
+/// [AtomSet] of every region, indexed by region id.
+compute_region_atom_sets(m: ZirModule, liveness: ModuleLiveness, cs: CallGraphSccs) -> [AtomSet] {
+  (func_regions, non_func_regions) = partition_regions_by_func(m, liveness);
+  empty_r: [RegionId] = [];
+  solved = loop scc_idx {
+    initial .t = AtomTables(reg: fill_atom_sets(m.regions.len), func: fill_atom_sets(m.funcs.len));
+    initial wl = scc_worklist_with_capacity(m.funcs.len);
+    while scc_idx < cs.components.len;
+    comp = cs.components[scc_idx] else #outOfBounds -> empty_r;
+    if call_graph_sccs_is_component_recursive(cs, comp) {
+      (wl2, t2) = solve_cyclic_atom_scc(m, cs, scc_idx, comp, func_regions, wl, t);
+      wl' = wl2;
+      t' = t2;
+    } else {
+      t' = loop k {
+        initial .tt = t;
+        while k < comp.len;
+        fid = get_int(comp, k, -1);
+        regs = func_regions[fid] else #outOfBounds -> empty_r;
+        evald = AtomTables(reg: eval_func_atom_regions(m, regs, tt.reg, tt.func), func: tt.func);
+        (tt2, _) = update_func_atom_set(m, fid, evald);
+        tt' = tt2;
+      }.tt;
+    };
+  }.t;
+  eval_func_atom_regions(m, non_func_regions, solved.reg, solved.func)
+}
+
+/// Iterates one recursive SCC to its least fixed point.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [cs]: Condensed [CallGraphSccs].
+/// - [scc_id]: SCC index.
+/// - [comp]: SCC member function ids.
+/// - [func_regions]: Regions owned by each function, in liveness postorder.
+/// - [wl]: Empty [SccWorklist].
+/// - [t]: Current [AtomTables].
+///
+/// ## Returns
+/// `(worklist, tables)` after the SCC converges.
+local solve_cyclic_atom_scc(
+  m: ZirModule,
+  cs: CallGraphSccs,
+  scc_id: int,
+  comp: [FuncId],
+  func_regions: [[RegionId]],
+  wl: SccWorklist,
+  t: AtomTables,
+) -> (SccWorklist, AtomTables) {
+  seeded = loop k {
+    initial .w = wl;
+    while k < comp.len;
+    w' = scc_worklist_push(w, get_int(comp, k, -1));
+  }.w;
+  empty_r: [RegionId] = [];
+  res = loop {
+    initial .w = seeded;
+    initial .tt = t;
+    initial busy = true;
+    while busy;
+    (w1, popped) = scc_worklist_pop(w);
+    match popped {
+      #none -> {
+        busy' = false;
+        w' = w1;
+      },
+      #some(fid) -> {
+        regs = func_regions[fid] else #outOfBounds -> empty_r;
+        evald = AtomTables(reg: eval_func_atom_regions(m, regs, tt.reg, tt.func), func: tt.func);
+        (tt2, changed) = update_func_atom_set(m, fid, evald);
+        tt' = tt2;
+        w' = if changed then call_graph_sccs_enqueue_intra_scc_callers(cs, fid, scc_id, w1) else w1;
+      },
+    };
+  };
+  (res.w, res.tt)
+}
+
+/// Re-evaluates [regions] in order, storing each result in [reg_atoms].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [regions]: Regions in bottom-up order.
+/// - [reg_atoms]: Region atom table.
+/// - [func_atoms]: Function atom table.
+///
+/// ## Returns
+/// Updated region atom table.
+eval_func_atom_regions(
+  m: ZirModule,
+  regions: [RegionId],
+  reg_atoms: [AtomSet],
+  func_atoms: [AtomSet],
+) -> [AtomSet] = loop i {
+  initial .ra = reg_atoms;
+  while i < regions.len;
+  rid = get_int(regions, i, -1);
+  next = eval_region_atom_set(m, rid, ra, func_atoms);
+  ra' = set_atom_set(ra, rid, next);
+}.ra;
+
+/// Merges the body atom set of [fid] into its function atom set.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [fid]: Function id.
+/// - [t]: Current [AtomTables].
+///
+/// ## Returns
+/// `(tables, changed)`; `changed` is `true` iff the function atom set grew.
+local update_func_atom_set(m: ZirModule, fid: FuncId, t: AtomTables) -> (AtomTables, bool) {
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  if fid < 0 || fid >= m.funcs.len || fid >= t.func.len { (t, false) } else {
+    func = m.funcs[fid] else #outOfBounds -> def_f;
+    if func.body < 0 || func.body >= t.reg.len { (t, false) } else {
+      body_a = t.reg[func.body] else #outOfBounds -> atom_set_empty();
+      cur = t.func[fid] else #outOfBounds -> atom_set_empty();
+      (merged, changed) = atom_set_merge_from(cur, body_a);
+      (AtomTables(reg: t.reg, func: set_atom_set(t.func, fid, merged)), changed)
+    }
+  }
+}
+
+/// Splits liveness postorder regions into those reachable from each function body without crossing a
+/// `#lambda`, and the rest.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+///
+/// ## Returns
+/// `(func_regions, non_func_regions)`, both in liveness postorder.
+local partition_regions_by_func(m: ZirModule, liveness: ModuleLiveness) -> ([[RegionId]], [RegionId]) {
+  r_count = m.regions.len;
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  empty_r: [RegionId] = [];
+  owner = loop fid {
+    initial .own = fill_ints(r_count, -1);
+    while fid < m.funcs.len;
+    func = m.funcs[fid] else #outOfBounds -> def_f;
+    own' = loop {
+      initial stk: [RegionId] = [func.body];
+      initial .o = own;
+      while stk.len > 0;
+      (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+      if rid >= 0 && rid < r_count && get_int(o, rid, 0) < 0 {
+        o' = set_int(o, rid, fid);
+        reg = m.regions[rid] else #outOfBounds -> def_empty_region();
+        stk' = loop ni {
+          initial .s = rest;
+          while ni < reg.nodes.len;
+          node = m.nodes[get_int(reg.nodes, ni, -1)] else #outOfBounds -> def_empty_node();
+          s' = push_control_children(m, node.kind, s);
+        }.s;
+      } else {
+        stk' = rest;
+      };
+    }.o;
+  }.own;
+  empty_lists = loop i {
+    initial .acc: [[RegionId]] = [];
+    while i < m.funcs.len;
+    acc' = acc.push(empty_r);
+  }.acc;
+  po = liveness.region_postorder;
+  res = loop i {
+    initial .fr = empty_lists;
+    initial .nf: [RegionId] = [];
+    while i < po.len;
+    rid = get_int(po, i, -1);
+    f = if rid >= 0 && rid < r_count then get_int(owner, rid, -1) else -1;
+    if f >= 0 {
+      cur = fr[f] else #outOfBounds -> empty_r;
+      // Clear the slot first so `cur` is uniquely owned and the push below runs in place.
+      cleared: [[RegionId]] = fr.set(f, empty_r) else #outOfBounds -> [];
+      fr' = cleared.set(f, cur.push(rid)) else #outOfBounds -> [];
+    } else {
+      nf' = nf.push(rid);
+    };
+  };
+  (res.fr, res.nf)
+}
+
+/// Evaluates the atom set of region [rid] from its sole result's producer.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [rid]: Region id.
+/// - [reg_atoms]: Region atom table.
+/// - [func_atoms]: Function atom table.
+///
+/// ## Returns
+/// [AtomSet] the region may return.
+eval_region_atom_set(m: ZirModule, rid: RegionId, reg_atoms: [AtomSet], func_atoms: [AtomSet]) -> AtomSet {
+  if rid < 0 || rid >= m.regions.len { atom_set_unknown() } else {
+    region = m.regions[rid] else #outOfBounds -> def_empty_region();
+    res = get_int(region.results, 0, -1);
+    if region.results.len != 1 || res < 0 || res >= m.values.len { atom_set_unknown() } else {
+      def = m.values[res] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+      match def.origin {
+        #nodeOutput(nid, 0) -> if def.region != rid { fallback_value_atom_set(m, res) } else {
+          eval_producer_atom_set(m, nid, res, reg_atoms, func_atoms)
+        },
+        #nodeOutput(_, _) -> fallback_value_atom_set(m, res),
+        #regionParam(_, _) -> fallback_value_atom_set(m, res),
+      }
+    }
+  }
+}
+
+/// Evaluates the atom set of result [res] produced as output `0` of node [nid].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [nid]: Producer node id.
+/// - [res]: Region result value.
+/// - [reg_atoms]: Region atom table.
+/// - [func_atoms]: Function atom table.
+///
+/// ## Returns
+/// [AtomSet] the producer may return.
+local eval_producer_atom_set(
+  m: ZirModule,
+  nid: NodeId,
+  res: ValueId,
+  reg_atoms: [AtomSet],
+  func_atoms: [AtomSet],
+) -> AtomSet {
+  if nid < 0 || nid >= m.nodes.len { atom_set_unknown() } else {
+    node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+    match node.kind {
+      #constVal(cid) -> match zir_const_val(m, cid) {
+        #some(#atom(sym)) -> atom_set_exact(sym),
+        #some(_) -> atom_set_empty(),
+        #none -> atom_set_unknown(),
+      },
+      #prim(#atomWrap(sym)) -> atom_set_exact(sym),
+      #prim(_) -> match extract_prim_untouched(m, nid) {
+        #some((sym, _)) -> atom_set_exact(sym),
+        #none -> fallback_value_atom_set(m, res),
+      },
+      #lambda(_, _, _) -> atom_set_empty(),
+      #apply(#direct(fid)) -> func_atoms[fid] else #outOfBounds -> atom_set_unknown(),
+      #gamma(sp) -> merge_branch_atoms(m, sp, reg_atoms),
+      #parBool(_, _, sp) -> merge_branch_atoms(m, sp, reg_atoms),
+      #parFork(_, _, _, sp) -> merge_branch_atoms(m, sp, reg_atoms),
+      #dagSchedule(_, sp, _) -> merge_branch_atoms(m, sp, reg_atoms),
+      #elseHandle(body, arms, default_arm) -> eval_else_atom_set(m, body, arms, default_arm, reg_atoms),
+      #apply(_) -> fallback_value_atom_set(m, res),
+      #theta(_) -> fallback_value_atom_set(m, res),
+      #portCall(_, _) -> fallback_value_atom_set(m, res),
+      #loadParam(_) -> fallback_value_atom_set(m, res),
+      #returnNode -> fallback_value_atom_set(m, res),
+    }
+  }
+}
+
+/// Joins the atom sets of every branch region in pool span [sp].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [sp]: Branch region pool span.
+/// - [reg_atoms]: Region atom table.
+///
+/// ## Returns
+/// Union of the branch atom sets; unknown when any branch has no entry.
+local merge_branch_atoms(m: ZirModule, sp: IdSpan, reg_atoms: [AtomSet]) -> AtomSet {
+  empty_r: [RegionId] = [];
+  brs = match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r };
+  loop i {
+    initial .acc = atom_set_empty();
+    while i < brs.len;
+    acc' = merge_region_atoms(acc, get_int(brs, i, -1), reg_atoms);
+  }.acc
+}
+
+/// Merges the atom set of region [rid] into [acc], or marks [acc] unknown when [rid] has no entry.
+///
+/// ## Params
+/// - [acc]: Running [AtomSet].
+/// - [rid]: Region id.
+/// - [reg_atoms]: Region atom table.
+///
+/// ## Returns
+/// Updated [AtomSet].
+local merge_region_atoms(acc: AtomSet, rid: RegionId, reg_atoms: [AtomSet]) -> AtomSet {
+  if rid >= 0 && rid < reg_atoms.len {
+    ra = reg_atoms[rid] else #outOfBounds -> atom_set_unknown();
+    (merged, _) = atom_set_merge_from(acc, ra);
+    merged
+  } else { acc with { unknown = true } }
+}
+
+/// Evaluates the atom set of an `ElseHandle`: uncaught body atoms (without a default arm), every handler arm,
+/// and the default arm.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [body]: `ElseBody` region.
+/// - [arms]: Handler arm pool span.
+/// - [default_arm]: Optional default arm region.
+/// - [reg_atoms]: Region atom table.
+///
+/// ## Returns
+/// [AtomSet] the `ElseHandle` may return.
+local eval_else_atom_set(
+  m: ZirModule,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  reg_atoms: [AtomSet],
+) -> AtomSet {
+  empty_a: [ElseArm] = [];
+  arm_slice = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a };
+  acc0 = match default_arm {
+    #some(_) -> atom_set_empty(),
+    #none -> if body >= 0 && body < reg_atoms.len {
+      ba = reg_atoms[body] else #outOfBounds -> atom_set_unknown();
+      kept = loop i {
+        initial .acc: [SymId] = [];
+        while i < ba.atoms.len;
+        sym = ba.atoms[i] else #outOfBounds -> sym_id(0);
+        if !arms_catch(arm_slice, sym) {
+          acc' = acc.push(sym);
+        };
+      }.acc;
+      AtomSet(atoms: sym_set_from(kept), unknown: ba.unknown)
+    } else { atom_set_unknown() },
+  };
+  acc1 = loop i {
+    initial .acc = acc0;
+    while i < arm_slice.len;
+    arm = arm_slice[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+    acc' = merge_region_atoms(acc, arm.handler, reg_atoms);
+  }.acc;
+  match default_arm { #some(def_rid) -> merge_region_atoms(acc1, def_rid, reg_atoms), #none -> acc1 }
+}
+
+/// Returns `true` iff some arm in [arm_slice] catches atom [sym].
+///
+/// ## Params
+/// - [arm_slice]: Handler arms.
+/// - [sym]: Atom symbol.
+///
+/// ## Returns
+/// `true` iff an arm's atom equals [sym].
+local arms_catch(arm_slice: [ElseArm], sym: SymId) -> bool = loop i {
+  initial .hit = false;
+  while i < arm_slice.len && !hit;
+  arm = arm_slice[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+  hit' = arm.atom.raw == sym.raw;
+}.hit;
+
+/// Returns the empty set when [vid] is typed as a non-atom, else the unknown set.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [vid]: Value id.
+///
+/// ## Returns
+/// Empty [AtomSet] for a proven non-atom, else unknown.
+local fallback_value_atom_set(m: ZirModule, vid: ValueId) -> AtomSet = match zir_edge_fact(m, vid) {
+  #some(f) -> if zir_type_is_non_atom(f.ty) { atom_set_empty() } else { atom_set_unknown() },
+  #none -> atom_set_unknown(),
+};

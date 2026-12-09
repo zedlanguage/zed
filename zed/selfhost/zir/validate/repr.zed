@@ -1,0 +1,402 @@
+//! Boundary runtime-representation soundness validation (`ValueRepr`) for `ZirModule`: no region or call
+//! boundary may pair an unboxed scalar directly with a heap RC object. `#mixed` is compatible with both.
+//!
+//! Mirrors: crates/zed-zir/src/validate/repr.rs (`check_boundary_reprs`, `check_node_boundary`,
+//! `check_apply_reprs`, `check_indirect_apply_reprs`, `check_theta_reprs`). The pair checks and the
+//! else-handle, parallel-fork, and DAG-schedule checks live in `zir.validate.repr_par`.
+
+import zir.error.{ZirError};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  ZirModule,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ApplyTarget, IdSpan, NodeKind};
+
+import zir.validate.repr_par.{
+  check_dag_reprs,
+  check_else_reprs,
+  check_par_fork_reprs,
+  check_repr_pair,
+  check_val_slices,
+  region_at,
+  val_repr,
+};
+
+import zir.validate_arena.{get_value};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+/// Empty node returned for an out-of-range read that the bounds check already excludes.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Returns node [nid] of [m], or `#none` when out of range (Rust `module.nodes.get(nid)`).
+local node_at(m: ZirModule, nid: NodeId) -> #none | #some(Node) = if nid >= 0 && nid < m.nodes.len {
+  #some(m.nodes[nid] else #outOfBounds -> empty_node())
+} else { #none };
+
+/// Returns function [fid] of [m], or `#none` when out of range (Rust `module.funcs.get(fid)`).
+local func_at(m: ZirModule, fid: int) -> #none | #some(FuncDef) = if fid >= 0 && fid < m.funcs.len {
+  #some(
+    m.funcs[fid]
+      else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic()),
+  )
+} else { #none };
+
+/// Verifies boundary `ValueRepr` compatibility across every call and structural region boundary in [m], in
+/// `O(V + E)` time without recursion.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok`, or the first `#err(#boundaryReprMismatch(...))`.
+check_boundary_reprs(m: ZirModule) -> #ok | #err(ZirError) {
+  empty_v: [ValueId] = [];
+  loop rid {
+    initial .res: #ok | #err(ZirError) = #ok;
+    while rid < m.regions.len && match res { #ok -> true, _ -> false };
+    nodes: [NodeId] = match region_at(m, rid) { #some(reg) -> reg.nodes, #none -> empty_v };
+    res' = loop ni {
+      initial .r2: #ok | #err(ZirError) = #ok;
+      while ni < nodes.len && match r2 { #ok -> true, _ -> false };
+      nid = get_int(nodes, ni, 0);
+      r2' = match node_at(m, nid) {
+        #none -> #ok,
+        #some(nd) -> {
+          ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+          outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+          check_node_boundary(m, rid, nid, nd.kind, ins, outs)
+        },
+      };
+    }.r2;
+  }.res
+}
+
+/// Dispatches boundary `ValueRepr` verification for one node by kind.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Target `NodeId`.
+/// - [kind]: Node kind.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+local check_node_boundary(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) = match kind {
+  #apply(target) -> check_apply_reprs(m, rid, nid, target, inputs, outputs),
+  #lambda(body, param_count, _) -> match region_at(m, body) {
+    #none -> #ok,
+    #some(breg) -> {
+      cap_params = slice_ints(breg.params, param_count, breg.params.len);
+      check_val_slices(m, rid, nid, "lambda-capture", inputs, cap_params)
+    },
+  },
+  #gamma(branches) -> check_branch_slices(
+    m,
+    rid,
+    nid,
+    branches,
+    slice_ints(inputs, 1, inputs.len),
+    outputs,
+    "gamma-param",
+    "gamma-result",
+  ),
+  #theta(body) -> check_theta_reprs(m, rid, nid, body, inputs, outputs),
+  #elseHandle(body, arms, default_arm) -> check_else_reprs(
+    m,
+    rid,
+    nid,
+    body,
+    arms,
+    default_arm,
+    inputs,
+    outputs,
+  ),
+  #parBool(_, _, branches) -> check_branch_slices(
+    m,
+    rid,
+    nid,
+    branches,
+    inputs,
+    outputs,
+    "par-bool-param",
+    "par-bool-result",
+  ),
+  #parFork(join_mode, fork_mode, _, branches) -> check_par_fork_reprs(
+    m,
+    rid,
+    nid,
+    join_mode,
+    fork_mode,
+    branches,
+    inputs,
+    outputs,
+  ),
+  #dagSchedule(fork_mode, _, schedule_idx) -> check_dag_reprs(
+    m,
+    rid,
+    nid,
+    fork_mode,
+    schedule_idx,
+    inputs,
+    outputs,
+  ),
+  #constVal(_) -> #ok,
+  #prim(_) -> #ok,
+  #portCall(_, _) -> #ok,
+  #loadParam(_) -> #ok,
+  #returnNode -> #ok,
+};
+
+/// Checks forwarded params and results of every branch region in `region_pool[branches]` (the `#gamma` and
+/// `#parBool` arms of Rust `check_node_boundary`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Boundary `NodeId`.
+/// - [branches]: Branch pool `IdSpan`.
+/// - [fwd]: Forwarded outer inputs.
+/// - [outputs]: Node outputs.
+/// - [p_role]: Param role label.
+/// - [r_role]: Result role label.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+local check_branch_slices(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  branches: IdSpan,
+  fwd: [ValueId],
+  outputs: [ValueId],
+  p_role: Utf8String,
+  r_role: Utf8String,
+) -> #ok | #err(ZirError) {
+  empty_r: [RegionId] = [];
+  br_ids: [RegionId] = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_r };
+  loop i {
+    initial .res: #ok | #err(ZirError) = #ok;
+    while i < br_ids.len && match res { #ok -> true, _ -> false };
+    res' = match region_at(m, get_int(br_ids, i, 0)) {
+      #none -> #ok,
+      #some(breg) -> match check_val_slices(m, rid, nid, p_role, fwd, breg.params) {
+        #err(e) -> #err(e),
+        #ok -> check_val_slices(m, rid, nid, r_role, outputs, breg.results),
+      },
+    };
+  }.res
+}
+
+/// Verifies direct and indirect `#apply` call boundary representations.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Call `NodeId`.
+/// - [target]: Direct or indirect `ApplyTarget`.
+/// - [inputs]: Call inputs (callee first for `#indirect`).
+/// - [outputs]: Call outputs.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+local check_apply_reprs(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  target: ApplyTarget,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) = match target {
+  #direct(fid) -> match func_at(m, fid) {
+    #none -> #ok,
+    #some(f) -> match region_at(m, f.body) {
+      #none -> #ok,
+      #some(breg) -> match check_val_slices(m, rid, nid, "apply-arg", inputs, breg.params) {
+        #err(e) -> #err(e),
+        #ok -> check_val_slices(m, rid, nid, "apply-result", outputs, breg.results),
+      },
+    },
+  },
+  #indirect -> if inputs.len == 0 { #ok } else {
+    check_indirect_apply_reprs(m, rid, nid, get_int(inputs, 0, 0), slice_ints(inputs, 1, inputs.len), outputs)
+  },
+};
+
+/// Verifies indirect call args and results against the callee's declared function type, then against the body
+/// of the `#lambda` that produced the callee when it is known.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Call `NodeId`.
+/// - [callee_val]: Callee closure value.
+/// - [args]: Argument values.
+/// - [outputs]: Result values.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+local check_indirect_apply_reprs(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  callee_val: ValueId,
+  args: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) {
+  fn_res = match zir_edge_fact(m, callee_val) {
+    #none -> #ok,
+    #some(fact) -> match fact.ty {
+      #func(params, results) -> match check_vals_against_types(
+        m,
+        rid,
+        nid,
+        "indirect-apply-arg",
+        args,
+        params,
+      ) {
+        #err(e) -> #err(e),
+        #ok -> check_vals_against_types(m, rid, nid, "indirect-apply-result", outputs, results),
+      },
+      _ -> #ok,
+    },
+  };
+  match fn_res {
+    #err(e) -> #err(e),
+    #ok -> match lambda_of_value(m, callee_val) {
+      #none -> #ok,
+      #some((body, param_count)) -> match region_at(m, body) {
+        #none -> #ok,
+        #some(breg) -> {
+          // Rust `params.get(..param_count).unwrap_or(&[])`: empty when the count exceeds the params.
+          empty_v: [ValueId] = [];
+          call_params = if param_count <= breg.params.len { slice_ints(breg.params, 0, param_count) } else {
+            empty_v
+          };
+          match check_val_slices(m, rid, nid, "indirect-apply-arg", args, call_params) {
+            #err(e) -> #err(e),
+            #ok -> check_val_slices(m, rid, nid, "indirect-apply-result", outputs, breg.results),
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Returns `(body, param_count)` of the `#lambda` node whose output is [vid], or `#none`.
+local lambda_of_value(m: ZirModule, vid: ValueId) -> #none | #some((RegionId, int)) = match get_value(
+  m,
+  vid,
+) {
+  #err(_) -> #none,
+  #ok(def) -> match def.origin {
+    #nodeOutput(lam_nid, _) -> match node_at(m, lam_nid) {
+      #none -> #none,
+      #some(lnd) -> match lnd.kind {
+        #lambda(body, param_count, _) -> #some((body, param_count)),
+        _ -> #none,
+      },
+    },
+    #regionParam(_, _) -> #none,
+  },
+};
+
+/// Checks each value's representation against the representation of the declared type in the same slot.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Call `NodeId`.
+/// - [role]: Role label.
+/// - [vals]: Actual values.
+/// - [tys]: Declared slot types (pairs past the shorter slice are skipped).
+///
+/// ## Returns
+/// `#ok`, or `#err(ZirError)` for the first conflicting slot.
+local check_vals_against_types(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  role: Utf8String,
+  vals: [ValueId],
+  tys: [ZirType],
+) -> #ok | #err(ZirError) = loop slot {
+  initial .res: #ok | #err(ZirError) = #ok;
+  while slot < min(vals.len, tys.len) && match res { #ok -> true, _ -> false };
+  ty = tys[slot] else #outOfBounds -> #unknown;
+  // Rust `ty.value_repr(None)`. `edge_fact_typed` sets `domain = #none`, so this equals
+  // `zir_type_value_repr(ty, #none)`; the direct call with a literal `#none` makes zedc fail in staging with
+  // a boundary representation mismatch (outer UnboxedScalar vs inner HeapRc).
+  res' = check_repr_pair(
+    rid,
+    nid,
+    role,
+    slot,
+    val_repr(m, get_int(vals, slot, 0)),
+    edge_fact_value_repr(edge_fact_typed(ty)),
+  );
+}.res;
+
+/// Verifies `#theta` init, backedge, and result representations.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Theta `NodeId`.
+/// - [body]: Loop body `RegionId`.
+/// - [inputs]: Initial carried values.
+/// - [outputs]: Final carried values.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+local check_theta_reprs(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  body: RegionId,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) = match region_at(m, body) {
+  #none -> #ok,
+  #some(breg) -> {
+    carried_res = slice_ints(breg.results, 1, breg.results.len);
+    match check_val_slices(m, rid, nid, "theta-init", inputs, breg.params) {
+      #err(e) -> #err(e),
+      #ok -> match check_val_slices(m, rid, nid, "theta-backedge", carried_res, breg.params) {
+        #err(e) -> #err(e),
+        #ok -> check_val_slices(m, rid, nid, "theta-result", outputs, carried_res),
+      },
+    }
+  },
+};

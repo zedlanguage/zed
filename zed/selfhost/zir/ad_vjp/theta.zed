@@ -1,0 +1,329 @@
+//! Reverse-mode `Theta` loop dispatcher and discrete-loop lowering (`zed/selfhost/zir/ad_vjp/theta.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/theta.rs (`has_discrete_theta`, `fwd_theta`, `rev_theta`, and
+//! `fwd_theta_discrete`); the `#linearTape` lowering lives in [zir.ad_vjp.theta_linear] and body translators
+//! that invoke `run_forward_nodes` live in [zir.ad_vjp.theta_step] to keep the module graph strictly acyclic.
+
+import zir.ad_jvp.shared.{is_differentiable_zir_type};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_unknown};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.ad_vjp.builder.{vb_create_region, vb_emit_theta};
+
+import zir.ad_vjp.cotan.{CotanMap};
+
+import zir.ad_vjp.ctrl_flow.{vjp_primal_zir_type};
+
+import zir.ad_vjp.lift_outer_scan.{direct_child_regions, region_needs_vjp_fn_types};
+
+import zir.ad_vjp.maps.{iimap_contains, iimap_new, iimap_set};
+
+import zir.ad_vjp.state.{
+  FwdRegionState,
+  RevCtx,
+  ThetaDiscreteFwdJob,
+  VerbatimJob,
+  VjpState,
+  fwd_primal,
+  fwd_record_primal,
+  rev_ctx_pullback,
+  theta_info_map_get,
+  theta_info_map_set,
+  vjp_orig_ty,
+  vjp_push_job,
+};
+
+import zir.ad_vjp.theta_ckpt.{fwd_theta_checkpointed};
+
+import zir.ad_vjp.theta_ckpt_rev.{rev_theta_checkpointed};
+
+import zir.ad_vjp.theta_linear.{fwd_theta_linear, rev_theta_linear};
+
+import zir.ad_vjp.types.{vjp_config_not_diff_atom};
+
+import span.types.{Span, span_synthetic};
+
+import intern.interner.{sym_id};
+
+/// Sentinel [Region] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty `#function` [Region].
+local empty_reg() -> Region {
+  emp: [int] = [];
+  Region(kind: #function, params: emp, nodes: emp, results: emp)
+}
+
+/// Sentinel [FuncDef] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty [FuncDef].
+local empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+
+/// Sentinel [Node] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Default `#returnNode` [Node] used as a bounds-check fallback value.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Pops the top integer `RegionId` from [xs], returning `(rest, top)`.
+///
+/// ## Params
+/// - [xs]: traversal stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_rid)`.
+local pop_int(xs: [int]) -> ([int], int) {
+  emp: [int] = [];
+  xs.pop() else #empty -> (emp, -1)
+}
+
+/// Returns `true` iff any function in [target_funcs] contains a discrete-only `Theta` loop (which lowers via
+/// `#verbatim` and may call cloned primal helpers).
+///
+/// ## Params
+/// - [src]: effective source [ZirModule].
+/// - [target_funcs]: list of target `FuncId`s.
+///
+/// ## Returns
+/// `true` when at least one discrete-only `Theta` loop exists.
+has_discrete_theta(src: ZirModule, target_funcs: [int]) -> bool {
+  init_stk = loop i {
+    initial .stk: [int] = [];
+    while i < target_funcs.len;
+    fid = target_funcs[i] else #outOfBounds -> -1;
+    stk' = if fid >= 0 && fid < src.funcs.len {
+      fdef = src.funcs[fid] else #outOfBounds -> empty_func();
+      stk.push(fdef.body)
+    } else { stk };
+  }.stk;
+  loop {
+    initial vis = iimap_new();
+    initial stk = init_stk;
+    initial .found = false;
+    while stk.len > 0 && !found;
+    popped = pop_int(stk);
+    s0 = popped[0];
+    rid = popped[1];
+    if rid < 0 || rid >= src.regions.len || iimap_contains(vis, rid) {
+      stk' = s0;
+    } else {
+      vis' = iimap_set(vis, rid, 1);
+      reg = src.regions[rid] else #outOfBounds -> empty_reg();
+      scan = loop i {
+        initial .cur_s = s0;
+        initial .hit = false;
+        while i < reg.nodes.len && !hit;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        nd = src.nodes[nid] else #outOfBounds -> empty_node();
+        nxt = match nd.kind {
+          #theta(body) -> {
+            ins: [int] = match zir_node_inputs(src, nid) { #some(xs) -> xs, #none -> [] };
+            any_diff = loop j {
+              initial .d = false;
+              while j < ins.len && !d;
+              iv = ins[j] else #outOfBounds -> -1;
+              d' = match zir_edge_fact(src, iv) {
+                #some(ef) -> is_differentiable_zir_type(ef.ty),
+                #none -> false,
+              };
+            }.d;
+            if !any_diff then (cur_s, true) else (cur_s.push(body), false)
+          },
+          other -> {
+            kids = direct_child_regions(src, other);
+            s2 = loop j {
+              initial .acc = cur_s;
+              while j < kids.len;
+              acc' = acc.push(kids[j] else #outOfBounds -> -1);
+            }.acc;
+            (s2, false)
+          },
+        };
+        cur_s' = nxt[0];
+        hit' = nxt[1];
+      };
+      found' = scan.hit;
+      stk' = scan.cur_s;
+    };
+  }.found
+}
+
+/// Forward pass for `Theta`: skips tape on discrete-only loops, otherwise dispatches to `#linearTape`
+/// pure-data tape or `#checkpointed` bounded-slot Revolve checkpointing.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [fwd]: active [FwdRegionState].
+/// - [nid]: original `Theta` `NodeId`.
+/// - [orig_body]: original `ThetaBody` `RegionId`.
+/// - [inputs]: original loop-carried input `ValueId`s.
+/// - [outputs]: original loop-carried output `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, FwdRegionState)`.
+fwd_theta(
+  st: VjpState,
+  fwd: FwdRegionState,
+  nid: int,
+  orig_body: int,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> (VjpState, FwdRegionState) {
+  any_diff = loop i {
+    initial .d = false;
+    while i < inputs.len && !d;
+    d' = is_differentiable_zir_type(vjp_orig_ty(st, inputs[i] else #outOfBounds -> 0));
+  }.d;
+  if !any_diff { fwd_theta_discrete(st, fwd, nid, orig_body, inputs, outputs, span) } else {
+    match st.config.tape_policy {
+      #linearTape -> fwd_theta_linear(st, fwd, nid, orig_body, inputs, outputs, span),
+      #checkpointed(cp) -> fwd_theta_checkpointed(
+        st,
+        fwd,
+        nid,
+        orig_body,
+        inputs,
+        outputs,
+        cp.max_slots,
+        cp.step_hint,
+        span,
+      ),
+    }
+  }
+}
+
+/// Reverse pass for `Theta`: unwinds either linear state tape or Revolve checkpoints.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rcx]: active [RevCtx].
+/// - [nid]: original `Theta` `NodeId`.
+/// - [inputs]: original loop-carried input `ValueId`s.
+/// - [outputs]: original loop-carried output `ValueId`s.
+/// - [cotans]: active [CotanMap].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+rev_theta(
+  st: VjpState,
+  rcx: RevCtx,
+  nid: int,
+  inputs: [int],
+  outputs: [int],
+  cotans: CotanMap,
+  span: Span,
+) -> (VjpState, CotanMap) = match theta_info_map_get(st.theta_infos, nid) {
+  #none -> (st, cotans),
+  #some(info) -> match info {
+    #discrete -> (st, cotans),
+    #linear(li) -> {
+      tape = rev_ctx_pullback(rcx, nid);
+      rev_theta_linear(st, rcx, nid, inputs, outputs, tape, li.state_ty, li.step_vjp_fid, cotans, span)
+    },
+    #checkpointed(ci) -> {
+      bundle = rev_ctx_pullback(rcx, nid);
+      rev_theta_checkpointed(
+        st,
+        rcx,
+        nid,
+        inputs,
+        outputs,
+        bundle,
+        ci.max_slots,
+        ci.state_ty,
+        ci.step_primal_fid,
+        ci.step_vjp_fid,
+        cotans,
+        span,
+      )
+    },
+  },
+};
+
+/// Forward pass for a discrete-only `Theta` loop carrying zero differentiable state.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [fwd]: active [FwdRegionState].
+/// - [nid]: original `Theta` `NodeId`.
+/// - [orig_body]: original `ThetaBody` `RegionId`.
+/// - [inputs]: loop-carried input `ValueId`s.
+/// - [outputs]: loop-carried output `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, FwdRegionState)`.
+local fwd_theta_discrete(
+  st: VjpState,
+  fwd: FwdRegionState,
+  nid: int,
+  orig_body: int,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> (VjpState, FwdRegionState) {
+  state_orig_tys = loop i {
+    initial .out: [ZirType] = [];
+    while i < inputs.len;
+    out' = out.push(vjp_orig_ty(st, inputs[i] else #outOfBounds -> 0));
+  }.out;
+  use_fwd = region_needs_vjp_fn_types(st.src, orig_body, state_orig_tys);
+  nd = vjp_config_not_diff_atom(st.config);
+  specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < inputs.len;
+    iv = inputs[i] else #outOfBounds -> 0;
+    ef0 = match zir_edge_fact(st.src, iv) { #some(f) -> f, #none -> edge_fact_unknown() };
+    ef1 = if use_fwd { ef0 with { ty = vjp_primal_zir_type(ef0.ty, st.slice_has_kinks, nd) } } else { ef0 };
+    out' = out.push(param_spec_new(ef1));
+  }.out;
+  rb = vb_create_region(st.builder, #thetaBody, specs);
+  job = if use_fwd {
+    #theta(#discreteFwd(ThetaDiscreteFwdJob(orig_rid: orig_body, dst_rid: rb.rid, dst_params: rb.params)))
+  } else { #verbatim(VerbatimJob(orig_rid: orig_body, dst_rid: rb.rid, dst_params: rb.params)) };
+  st1 = vjp_push_job(st with { builder = rb.b }, job);
+  inits = loop i {
+    initial .out: [int] = [];
+    while i < inputs.len;
+    out' = out.push(fwd_primal(fwd, inputs[i] else #outOfBounds -> 0));
+  }.out;
+  out_facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < outputs.len;
+    ov = outputs[i] else #outOfBounds -> 0;
+    ef0 = match zir_edge_fact(st.src, ov) { #some(f) -> f, #none -> edge_fact_unknown() };
+    ef1 = if use_fwd { ef0 with { ty = vjp_primal_zir_type(ef0.ty, st.slice_has_kinks, nd) } } else { ef0 };
+    fs' = fs.push(ef1);
+  }.fs;
+  th = vb_emit_theta(st1.builder, fwd.dst_rid, rb.rid, inits, out_facts, span);
+  rec = loop i {
+    initial .cur_st = st1 with { builder = th.b };
+    initial .cur_fwd = fwd;
+    while i < outputs.len && i < th.vals.len;
+    p = fwd_record_primal(
+      cur_st,
+      cur_fwd,
+      outputs[i] else #outOfBounds -> 0,
+      th.vals[i] else #outOfBounds -> 0,
+    );
+    cur_st' = p[0];
+    cur_fwd' = p[1];
+  };
+  st2 = rec.cur_st with { theta_infos = theta_info_map_set(rec.cur_st.theta_infos, nid, #discrete) };
+  (st2, rec.cur_fwd)
+}

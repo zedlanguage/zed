@@ -1,0 +1,192 @@
+//! Enclosing `ReuseScope` classification of every region for `zir.reuse_loop_pair`.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_pair_wire.rs (`compute_region_scopes`). A depth-first walk from
+//! every function body assigns each region its owning function and whether it lies inside a `Theta` body; a
+//! Tarjan SCC pass over the direct-call graph then finds the recursive functions. The whole pass is
+//! `O(V + E)`.
+
+import zir.arr.{OptInt, fill_opt_ints, get_bool, set_opt_int};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_liveness.{collect_child_regions};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.reuse_loop_types.{ReuseScope};
+
+import ds.graph.{
+  DiGraph,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id as dsid;
+
+import ds.id.{fill_bools, node_id, set_bool};
+
+import ds.scc.{tarjan_scc};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+/// Computes the enclosing [ReuseScope] of every region of [m] (Rust `compute_region_scopes`).
+///
+/// A region inside a `Theta` body is `#thetaLoop`; otherwise a region owned by a recursive function is
+/// `#recursiveFunc`; every other region, including one no function reaches, is `#acyclicRegion`.
+///
+/// ## Params
+/// - [m]: Module.
+///
+/// ## Returns
+/// One scope per region, indexed by region id.
+compute_region_scopes(m: ZirModule) -> [ReuseScope] {
+  (owner, in_theta) = assign_region_owners(m);
+  func_rec = recursive_funcs(m, owner);
+  loop idx {
+    initial .out: [ReuseScope] = [];
+    while idx < m.regions.len;
+    own = owner[idx] else #outOfBounds -> #none;
+    scope: ReuseScope = if get_bool(in_theta, idx, false) { #thetaLoop } else {
+      match own {
+        #some(fid) -> if get_bool(func_rec, fid, false) then #recursiveFunc else #acyclicRegion,
+        #none -> #acyclicRegion,
+      }
+    };
+    out' = out.push(scope);
+  }.out
+}
+
+/// Assigns every reachable region its owning function and its `Theta` nesting flag by a depth-first walk from
+/// the function bodies (the first loop of Rust `compute_region_scopes`).
+///
+/// The function bodies are pushed in function order and popped last first, so a region shared by two
+/// functions is owned by the one Rust visits first.
+///
+/// ## Params
+/// - [m]: Module.
+///
+/// ## Returns
+/// The per-region owning function (`#none` when unreached) and the per-region `Theta` flag.
+local assign_region_owners(m: ZirModule) -> ([OptInt], [bool]) {
+  r_len = m.regions.len;
+  seeded = loop fid {
+    initial .stk: [(RegionId, FuncId, bool)] = [];
+    while fid < m.funcs.len;
+    stk' = match m.funcs[fid] { #outOfBounds -> stk, f -> stk.push((f.body, fid, false)) };
+  }.stk;
+  empty_stk: [(RegionId, FuncId, bool)] = [];
+  (_, owner_out, theta_out) = loop {
+    initial stk = seeded;
+    initial owner = fill_opt_ints(r_len);
+    initial th = fill_bools(r_len, false);
+    while stk.len > 0;
+    (rest, top) = stk.pop() else #empty -> (empty_stk, (-1, -1, false));
+    (rid, fid, inside_theta) = top;
+    unvisited = rid >= 0
+      && rid < r_len
+      && match owner[rid] { #outOfBounds -> false, #none -> true, #some(_) -> false };
+    if unvisited {
+      reg = m.regions[rid] else #outOfBounds -> def_empty_region();
+      is_theta = inside_theta || match reg.kind { #thetaBody -> true, _ -> false };
+      owner' = set_opt_int(owner, rid, #some(fid));
+      th' = set_bool(th, rid, is_theta);
+      stk' = push_child_regions(m, reg.nodes, fid, is_theta, rest);
+    } else {
+      stk' = rest;
+    };
+    (stk, owner, th)
+  };
+  (owner_out, theta_out)
+}
+
+/// Pushes the child regions of every node of [nodes] onto [stk], each tagged with [fid] and [is_theta] (the
+/// inner loops of Rust `compute_region_scopes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nodes]: Nodes of the region being visited.
+/// - [fid]: Owning function.
+/// - [is_theta]: Whether the visited region lies inside a `Theta` body.
+/// - [stk]: Walk stack.
+///
+/// ## Returns
+/// [stk] with every child region pushed in node order.
+local push_child_regions(
+  m: ZirModule,
+  nodes: [NodeId],
+  fid: FuncId,
+  is_theta: bool,
+  stk: [(RegionId, FuncId, bool)],
+) -> [(RegionId, FuncId, bool)] = loop k {
+  initial .acc = stk;
+  while k < nodes.len;
+  nid = nodes[k] else #outOfBounds -> -1;
+  acc' = if nid >= 0 && nid < m.nodes.len {
+    node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+    kids: [RegionId] = match collect_child_regions(m, node.kind) { #err(_) -> [], rs -> rs };
+    loop c {
+      initial .a = acc;
+      while c < kids.len;
+      a' = a.push((kids[c] else #outOfBounds -> -1, fid, is_theta));
+    }.a
+  } else { acc };
+}.acc;
+
+/// Returns which functions are recursive: members of a call-graph SCC with more than one function, or with a
+/// direct self call (the call-graph part of Rust `compute_region_scopes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [owner]: Per-region owning function.
+///
+/// ## Returns
+/// One flag per function.
+local recursive_funcs(m: ZirModule, owner: [OptInt]) -> [bool] {
+  f_len = m.funcs.len;
+  b = loop nid {
+    initial .b = digraph_builder_with_nodes(f_len);
+    while nid < m.nodes.len;
+    node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+    caller = match owner[node.region] { #some(c) -> c, #none -> -1, #outOfBounds -> -1 };
+    b' = match node.kind {
+      #apply(#direct(callee)) -> if caller >= 0 && callee >= 0 && callee < f_len {
+        digraph_builder_add_edge(b, node_id(caller), node_id(callee))
+      } else { b },
+      _ -> b,
+    };
+  }.b;
+  cg = digraph_builder_build(b);
+  sccs = tarjan_scc(cg);
+  loop ci {
+    initial .rec = fill_bools(f_len, false);
+    while ci < sccs.components.len;
+    comp: [dsid.NodeId] = sccs.components[ci] else #outOfBounds -> [];
+    is_rec = comp.len > 1 || comp.len > 0 && has_self_loop(cg, comp[0] else #outOfBounds -> node_id(-1));
+    rec' = if is_rec {
+      loop j {
+        initial .r = rec;
+        while j < comp.len;
+        r' = set_bool(r, (comp[j] else #outOfBounds -> node_id(-1)).raw, true);
+      }.r
+    } else { rec };
+  }.rec
+}
+
+/// Returns whether vertex [u] of [g] has an edge to itself.
+///
+/// ## Params
+/// - [g]: Call graph.
+/// - [u]: Vertex.
+///
+/// ## Returns
+/// `true` when `u -> u` is an edge.
+local has_self_loop(g: DiGraph, u: dsid.NodeId) -> bool {
+  succ = digraph_successors(g, u);
+  loop i {
+    initial .found = false;
+    while !found && i < succ.len;
+    found' = (succ[i] else #outOfBounds -> node_id(-1)).raw == u.raw;
+  }.found
+}

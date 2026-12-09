@@ -1,0 +1,443 @@
+//! Per-region memoized aggregate layout resolution and linear-time `RecordWith` chain refill-mask tracing.
+//!
+//! Mirrors: crates/zed-zir/src/rc_dismantle_layout.rs (`resolve_region_ownership_layouts`,
+//! `RecordWithRefillIndex`).
+
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_dismantle_layout.{
+  AggregateOwnershipLayout,
+  OptAggregateLayout,
+  SlotMask,
+  ValueLayoutEntry,
+  aggregate_layout_field_for_op,
+  aggregate_layout_is_dismantle_eligible,
+  compute_ownership_layout,
+  field_slot_info_empty,
+  record_with_base,
+};
+
+import zir.rc_liveness.{ModuleLiveness, collect_child_regions, liveness_top_captures};
+
+import intern.interner.{SymId};
+
+import num.error.{int_dec_str};
+
+import span.types.{u32_max};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Optional 64-bit [SlotMask] cached in [RecordWithRefillIndex].
+type OptSlotMask = #none | #some(SlotMask);
+
+/// Resolves one candidate [root] against memo table [cache], populating [cache] for every node traversed
+/// along its `#recordWith` chain.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [root]: Root `ValueId` to resolve.
+/// - [cache]: Memo map `ValueId -> OptAggregateLayout`.
+///
+/// ## Returns
+/// Tuple `(updated_cache, resolved_layout)`.
+local resolve_one_cached(m: ZirModule, root: ValueId, cache: int ->? OptAggregateLayout) -> (
+  int ->? OptAggregateLayout,
+  OptAggregateLayout,
+) {
+  max_steps = m.values.len;
+  // Walk up `RecordWith` base pointers until a cached entry, typed layout, or chain end.
+  walk = loop {
+    initial cur = root;
+    initial .path: [ValueId] = [];
+    initial .done = false;
+    initial .resolved: OptAggregateLayout = #none;
+    initial .last_cur = root;
+    while !done;
+    if cache.contains(cur) {
+      def_opt: OptAggregateLayout = #none;
+      cached = cache.get(cur) else #notFound -> def_opt;
+      done' = true;
+      resolved' = cached;
+      last_cur' = cur;
+    } else {
+      direct: OptAggregateLayout = match zir_edge_fact(m, cur) {
+        #none -> #none,
+        #some(fact) -> compute_ownership_layout(fact.ty),
+      };
+      match direct {
+        #some(layout) -> {
+          done' = true;
+          resolved' = if aggregate_layout_is_dismantle_eligible(layout) then #some(layout) else #none;
+          last_cur' = cur;
+        },
+        #none -> {
+          p1 = path.push(cur);
+          path' = p1;
+          base = if p1.len <= max_steps then record_with_base(m, cur) else -1;
+          if base < 0 {
+            done' = true;
+            last_cur' = cur;
+          } else {
+            cur' = base;
+          };
+        },
+      };
+    };
+  };
+  // Memoize both the terminal value and every visited value along `path`.
+  c1 = cache.set(walk.last_cur, walk.resolved);
+  c2 = loop i {
+    initial .cm = c1;
+    while i < walk.path.len;
+    pv = walk.path[i] else #outOfBounds -> -1;
+    if pv >= 0 {
+      cm' = cm.set(pv, walk.resolved);
+    };
+  }.cm;
+  (c2, walk.resolved)
+}
+
+/// Resolves dismantle-eligible [AggregateOwnershipLayout]s for all sorted [owned_set] values in a region in
+/// $O(V \log V)$ time via `RecordWith` memoization.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [owned_set]: Sorted, deduplicated candidate aggregate `ValueId`s in a region.
+///
+/// ## Returns
+/// Sorted list of [ValueLayoutEntry] entries for every dismantle-eligible value.
+resolve_region_ownership_layouts(m: ZirModule, owned_set: [ValueId]) -> [ValueLayoutEntry] {
+  empty_cache: int ->? OptAggregateLayout = Map();
+  loop i {
+    initial cache = empty_cache;
+    initial .out: [ValueLayoutEntry] = [];
+    while i < owned_set.len;
+    root = owned_set[i] else #outOfBounds -> -1;
+    if root >= 0 {
+      (next_cache, resolved) = resolve_one_cached(m, root, cache);
+      cache' = next_cache;
+      out' = match resolved {
+        #some(layout) -> out.push(ValueLayoutEntry(value: root, layout:)),
+        #none -> out,
+      };
+    };
+  }.out
+}
+
+/// Single-use `RecordWith` successor classification for one value in a region.
+///
+/// ## Variants
+/// - [#singleWith]: Value is used solely as base of `#recordWith(sym)` at `nid`.
+/// - [#blocked]: Value escapes to region results, child captures, non-base operand, or multiple uses.
+type NextWithUse = #singleWith(NodeId, SymId) | #blocked;
+
+/// Hop entry `(node, hop_mask)` accumulated while tracing a `RecordWith` chain.
+///
+/// ## Fields
+/// - [nid]: `RecordWith` node along the active chain.
+/// - [hop_mask]: Ownership slot mask refilled by the successor `RecordWith` hop.
+local struct WithChainHop { nid: NodeId, hop_mask: SlotMask }
+
+/// Per-region value-use index and suffix refill-mask memo for linear-time `RecordWith` chain tracing
+/// ($O((V + E) \log V)$ per region).
+///
+/// ## Fields
+/// - [uses]: Map from `ValueId` to its unique `#recordWith` consumer or `#blocked`.
+/// - [use_count]: Total number of entries inserted in [uses] (chain-length bound).
+/// - [layout_ids]: Interning map from canonical layout key string to integer layout ID.
+/// - [next_layout_id]: Counter of interned layout IDs.
+/// - [after_memo]: Memo map keyed by `(lid, nid)` storing suffix refill masks.
+struct RecordWithRefillIndex {
+  uses: int ->? NextWithUse,
+  use_count: int,
+  layout_ids: Utf8String ->? int,
+  next_layout_id: int,
+  after_memo: int ->? OptSlotMask,
+}
+
+/// Marks [vid] as `#blocked` in `(uses, count)`.
+local mark_blocked(uses: int ->? NextWithUse, cnt: int, vid: ValueId) -> (int ->? NextWithUse, int) {
+  if vid < 0 { (uses, cnt) } else {
+    has = uses.contains(vid);
+    blk: NextWithUse = #blocked;
+    (uses.set(vid, blk), if has then cnt else cnt + 1)
+  }
+}
+
+/// Marks all values in [vals] as `#blocked` starting at [start_idx].
+local mark_slice_blocked(uses: int ->? NextWithUse, cnt: int, vals: [ValueId], start_idx: int) -> (
+  int ->? NextWithUse,
+  int,
+) {
+  res = loop i {
+    initial .u = uses;
+    initial .c = cnt;
+    while start_idx + i < vals.len;
+    v = vals[start_idx + i] else #outOfBounds -> -1;
+    (u1, c1) = mark_blocked(u, c, v);
+    u' = u1;
+    c' = c1;
+  };
+  (res.u, res.c)
+}
+
+/// Records one node [nid]'s inputs and direct child-region captures in `(uses, cnt)`.
+local index_node_with_uses(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  nid: NodeId,
+  uses: int ->? NextWithUse,
+  cnt: int,
+) -> (int ->? NextWithUse, int) {
+  if nid < 0 || nid >= m.nodes.len { (uses, cnt) } else {
+    sp0 = IdSpan(start: 0, len: 0);
+    def_nd = Node(region: 0, kind: #returnNode, inputs: sp0, outputs: sp0);
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    // Block every outer capture entering direct child regions of `nid`.
+    empty_rs: [RegionId] = [];
+    kids = match collect_child_regions(m, nd.kind) { #err(_) -> empty_rs, rs -> rs };
+    after_kids = loop ki {
+      initial .u = uses;
+      initial .c = cnt;
+      while ki < kids.len;
+      ch = kids[ki] else #outOfBounds -> -1;
+      caps = liveness_top_captures(lv, ch);
+      (u1, c1) = mark_slice_blocked(u, c, caps, 0);
+      u' = u1;
+      c' = c1;
+    };
+    empty_vs: [ValueId] = [];
+    ins = match zir_node_inputs(m, nid) { #none -> empty_vs, #some(xs) -> xs };
+    match nd.kind {
+      #prim(#recordWith(sym)) -> {
+        (u2, c2) = if ins.len > 0 {
+          base = ins[0] else #outOfBounds -> -1;
+          if base < 0 { (after_kids.u, after_kids.c) } else if after_kids.u.contains(base) {
+            blk: NextWithUse = #blocked;
+            (after_kids.u.set(base, blk), after_kids.c)
+          } else {
+            sw: NextWithUse = #singleWith(nid, sym);
+            (after_kids.u.set(base, sw), after_kids.c + 1)
+          }
+        } else { (after_kids.u, after_kids.c) };
+        mark_slice_blocked(u2, c2, ins, 1)
+      },
+      _ -> mark_slice_blocked(after_kids.u, after_kids.c, ins, 0),
+    }
+  }
+}
+
+/// Builds the single-use `RecordWith` successor index for region [rid] in one pass.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [lv]: Precomputed [ModuleLiveness].
+/// - [rid]: Target region ID.
+/// - [node_order]: Deterministic topological node order of [rid].
+///
+/// ## Returns
+/// Populated [RecordWithRefillIndex].
+rw_index_build(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  rid: RegionId,
+  node_order: [NodeId],
+) -> RecordWithRefillIndex {
+  empty_vs: [ValueId] = [];
+  empty_ns: [NodeId] = [];
+  def_reg = Region(kind: #function, params: empty_vs, nodes: empty_ns, results: empty_vs);
+  empty_u: int ->? NextWithUse = Map();
+  // Region results escape and cannot continue an in-region `RecordWith` chain.
+  r_res = if rid >= 0 && rid < m.regions.len {
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    mark_slice_blocked(empty_u, 0, reg.results, 0)
+  } else { (empty_u, 0) };
+  (u0, c0) = r_res;
+  built = loop i {
+    initial .u = u0;
+    initial .c = c0;
+    while i < node_order.len;
+    nid = node_order[i] else #outOfBounds -> -1;
+    (u1, c1) = index_node_with_uses(m, lv, nid, u, c);
+    u' = u1;
+    c' = c1;
+  };
+  RecordWithRefillIndex(
+    uses: built.u,
+    use_count: built.c,
+    layout_ids: Map(),
+    next_layout_id: 0,
+    after_memo: Map(),
+  )
+}
+
+/// Encodes [layout]'s field names, indices, and masks injectively into a map key string.
+local layout_intern_key(layout: AggregateOwnershipLayout) -> Utf8String {
+  def_f = field_slot_info_empty();
+  loop i {
+    initial .s = "";
+    while i < layout.fields.len;
+    f = layout.fields[i] else #outOfBounds -> def_f;
+    nm = match f.field_name { #some(sym) -> "s" ++ int_dec_str(sym.raw), #none -> "n" };
+    s' = s ++ nm ++ ":" ++ int_dec_str(f.field_index) ++ ":" ++ int_dec_str(f.mask) ++ ";";
+  }.s
+}
+
+/// Interns [layout] in [idx], returning `(updated_idx, layout_id)`.
+local intern_layout(idx: RecordWithRefillIndex, layout: AggregateOwnershipLayout) -> (
+  RecordWithRefillIndex,
+  int,
+) {
+  key = layout_intern_key(layout);
+  if idx.layout_ids.contains(key) {
+    id = idx.layout_ids.get(key) else #notFound -> 0;
+    (idx, id)
+  } else {
+    cap = u32_max();
+    id = if idx.next_layout_id > cap then cap else idx.next_layout_id;
+    idx1 = idx with { layout_ids = idx.layout_ids.set(key, id), next_layout_id = idx.next_layout_id + 1 };
+    (idx1, id)
+  }
+}
+
+/// Encodes `(lid, nid)` injectively into a single `int` key for `after_memo`.
+local memo_key(lid: int, nid: NodeId) -> int {
+  lid * 4294967296 + nid
+}
+
+/// Traces and memoizes the suffix refill mask strictly after `RecordWith` node [start_nid].
+local trace_after_mask(
+  idx: RecordWithRefillIndex,
+  m: ZirModule,
+  layout: AggregateOwnershipLayout,
+  lid: int,
+  start_nid: NodeId,
+) -> (RecordWithRefillIndex, OptSlotMask) {
+  // Detach the memo map from the index so updates below do not copy it.
+  memo0 = idx.after_memo;
+  empty_memo: int ->? OptSlotMask = Map();
+  idx0 = idx with { after_memo = empty_memo };
+  max_hops = idx0.use_count;
+  def_opt: OptSlotMask = #none;
+  def_nu: NextWithUse = #blocked;
+  walk = loop {
+    initial cur_nid = start_nid;
+    initial .path: [WithChainHop] = [];
+    initial .memo = memo0;
+    initial .done = false;
+    initial .tail: OptSlotMask = #none;
+    while !done;
+    mk = memo_key(lid, cur_nid);
+    if memo.contains(mk) {
+      tail' = memo.get(mk) else #notFound -> def_opt;
+      done' = true;
+    } else {
+      out0 = match zir_node_outputs(m, cur_nid) {
+        #none -> -1,
+        #some(os) -> if os.len > 0 then (os[0] else #outOfBounds -> -1) else -1,
+      };
+      next_use = if out0 >= 0 && path.len < max_hops && idx0.uses.contains(out0) {
+        idx0.uses.get(out0) else #notFound -> def_nu
+      } else { def_nu };
+      match next_use {
+        #singleWith(nx_nid, nx_sym) -> match aggregate_layout_field_for_op(layout, #recordWith(nx_sym)) {
+          #none -> {
+            none_m: OptSlotMask = #none;
+            memo' = memo.set(mk, none_m);
+            tail' = none_m;
+            done' = true;
+          },
+          #some(info) -> {
+            path' = path.push(WithChainHop(nid: cur_nid, hop_mask: info.mask));
+            cur_nid' = nx_nid;
+          },
+        },
+        #blocked -> {
+          zero_m: OptSlotMask = #some(0);
+          memo' = memo.set(mk, zero_m);
+          tail' = zero_m;
+          done' = true;
+        },
+      };
+    };
+  };
+  (memo1, res) = propagate_after_mask(walk.memo, walk.path, lid, walk.tail);
+  (idx0 with { after_memo = memo1 }, res)
+}
+
+/// Propagates the resolved suffix mask [tail] backward along every hop in [path], memoizing each hop.
+///
+/// ## Params
+/// - [memo]: Owned `after_memo` map.
+/// - [path]: `RecordWith` hops walked before the suffix mask resolved.
+/// - [lid]: Interned layout ID.
+/// - [tail]: Resolved suffix mask, or `#none` when the chain is not refillable.
+///
+/// ## Returns
+/// Tuple `(updated_memo, mask after the first hop)`.
+local propagate_after_mask(memo: int ->? OptSlotMask, path: [WithChainHop], lid: int, tail: OptSlotMask) -> (
+  int ->? OptSlotMask,
+  OptSlotMask,
+) {
+  def_hop = WithChainHop(nid: -1, hop_mask: 0);
+  match tail {
+    #some(tail_mask) -> {
+      plen = path.len;
+      fin = loop i {
+        initial .acc = tail_mask;
+        initial .m1 = memo;
+        while i < plen;
+        hop = path[plen - 1 - i] else #outOfBounds -> def_hop;
+        next_acc = bitOr(acc, hop.hop_mask);
+        acc' = next_acc;
+        v_opt: OptSlotMask = #some(next_acc);
+        m1' = m1.set(memo_key(lid, hop.nid), v_opt);
+      };
+      (fin.m1, #some(fin.acc))
+    },
+    #none -> {
+      none_m: OptSlotMask = #none;
+      m1 = loop i {
+        initial .cm = memo;
+        while i < path.len;
+        hop = path[i] else #outOfBounds -> def_hop;
+        cm' = cm.set(memo_key(lid, hop.nid), none_m);
+      }.cm;
+      (m1, none_m)
+    },
+  }
+}
+
+/// Traces a linear chain `agg -> RecordWith(s1) -> ... -> RecordWith(sk)` in amortized $O(\log V)$ time per
+/// hop using memoized suffix refill masks.
+///
+/// ## Params
+/// - [idx]: Owned [RecordWithRefillIndex].
+/// - [m]: Enclosing [ZirModule].
+/// - [layout]: Aggregate ownership layout of the root record.
+/// - [first_nid]: First `RecordWith` node consuming the aggregate.
+/// - [first_sym]: Field updated by [first_nid].
+///
+/// ## Returns
+/// Tuple `(updated_index, #some(total_refill_mask) | #none)`.
+rw_index_trace_refill_mask(
+  idx: RecordWithRefillIndex,
+  m: ZirModule,
+  layout: AggregateOwnershipLayout,
+  first_nid: NodeId,
+  first_sym: SymId,
+) -> (RecordWithRefillIndex, OptSlotMask) {
+  if !layout.is_record { (idx, #none) } else {
+    match aggregate_layout_field_for_op(layout, #recordWith(first_sym)) {
+      #none -> (idx, #none),
+      #some(info) -> {
+        (idx1, lid) = intern_layout(idx, layout);
+        (idx2, after) = trace_after_mask(idx1, m, layout, lid, first_nid);
+        res: OptSlotMask = match after { #none -> #none, #some(am) -> #some(bitOr(info.mask, am)) };
+        (idx2, res)
+      },
+    }
+  }
+}

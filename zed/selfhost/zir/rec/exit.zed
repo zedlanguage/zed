@@ -1,0 +1,294 @@
+//! Constant-stack Euler-tour exit contraction emitter (`build_exit_fn`), dispatching on
+//! [EulerOpKind](types.zed) with indirect calls to member algebras and mapped-parameter callbacks.
+//!
+//! Mirrors: crates/zed-zir/src/rec/exit.rs (`build_exit_fn` through `pop_recursive_children`)
+//!
+//! Direct output indexing in Rust (`p[0]`, `mp[3]`, `out[0]`, `applied[0]`) reads with a `0` fallback here,
+//! so a builder error surfaces from [rec_emitter_finish](emitter.zed) instead of a panic.
+
+import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.rec.driver.{rec_tail_from};
+
+import zir.rec.exit_slots.{build_variant_tagged_val};
+
+import zir.rec.emit_types.{EulerTypes, callable_facts, callable_param_specs, pure_fact};
+
+import zir.rec.emitter.{
+  RecEmitter,
+  rec_begin_function,
+  rec_create_region,
+  rec_emit_apply,
+  rec_emit_const,
+  rec_emit_gamma,
+  rec_emit_prim,
+  rec_set_region_results,
+};
+
+import zir.rec.types.{EulerMemberSpec, EulerTourPlan, EulerVariantSpec, euler_variant_recursive_child_count};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Wraps each fact in an unnamed parameter spec.
+///
+/// ## Params
+/// - [facts]: Edge facts.
+///
+/// ## Returns
+/// One `ParamSpec` per fact.
+rec_specs_of(facts: [EdgeFact]) -> [ParamSpec] = loop i {
+  initial acc: [ParamSpec] = [];
+  while i < facts.len;
+  acc' = match facts[i] { #outOfBounds -> acc, f -> acc.push(param_spec_new(f)) };
+  acc
+};
+
+/// Emits `exit_fn(res, node, member_idx, tag_idx, callables...) -> res` (Rust `build_exit_fn`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [plan]: Plan.
+/// - [tys]: Carrier facts.
+/// - [it]: StringInterner.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, interner, exit_fn)`.
+build_exit_fn(em: RecEmitter, plan: EulerTourPlan, tys: EulerTypes, it: StringInterner, span: Span) -> (
+  RecEmitter,
+  StringInterner,
+  FuncId,
+) {
+  // Intern in Rust order: function name, then the four fixed parameters, then the callables.
+  (it1, fname) = interner_intern(it, "__zed_rec_euler_exit");
+  (it2, s_res) = interner_intern(it1, "res");
+  (it3, s_node) = interner_intern(it2, "node");
+  (it4, s_mid) = interner_intern(it3, "member_idx");
+  (it5, s_tag) = interner_intern(it4, "tag_idx");
+  (cspecs, it6) = callable_param_specs(plan.op_kind, tys, it5);
+  params = [
+    param_spec_named(s_res, tys.res_stack_f),
+    param_spec_named(s_node, tys.node_f),
+    param_spec_named(s_mid, tys.int_f),
+    param_spec_named(s_tag, tys.int_f),
+  ].concat(cspecs);
+  (e0, fid, body, p) = rec_begin_function(em, fname, params, false, span);
+  callables = rec_tail_from(p, 4);
+  br_specs = rec_specs_of([tys.res_stack_f, tys.node_f, tys.int_f].concat(callable_facts(plan.op_kind, tys)));
+  // One Gamma branch per member, selected by member_idx.
+  (e1, member_branches) = loop m_idx {
+    initial e = e0;
+    initial brs: [RegionId] = [];
+    while m_idx < plan.members.len;
+    (e', brs') = match plan.members[m_idx] {
+      #outOfBounds -> (e, brs),
+      member -> {
+        (ea, mbr, mp) = rec_create_region(e, #gammaBranch, br_specs);
+        (eb, next_res) = emit_member_exit(ea, mbr, plan, m_idx, member, mp, tys, span);
+        (rec_set_region_results(eb, mbr, [next_res]), brs.push(mbr))
+      },
+    };
+    (e, brs)
+  };
+  forwarded = [get_int(p, 0, 0), get_int(p, 1, 0), get_int(p, 3, 0)].concat(callables);
+  (e2, out) = rec_emit_gamma(e1, body, get_int(p, 2, 0), forwarded, member_branches, [tys.res_stack_f], span);
+  (rec_set_region_results(e2, body, [get_int(out, 0, 0)]), it6, fid)
+}
+
+/// Emits one member's exit: fetch its algebra once, then dispatch on the cached variant index.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Member branch region.
+/// - [plan]: Plan.
+/// - [member_idx]: Member index.
+/// - [member]: Member.
+/// - [mp]: Branch parameters `[res, node, tag_idx, callables...]`.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, next_res_stack)`.
+local emit_member_exit(
+  em: RecEmitter,
+  region: RegionId,
+  plan: EulerTourPlan,
+  member_idx: int,
+  member: EulerMemberSpec,
+  mp: [ValueId],
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  alg_fn_f = pure_fact(#func([#unknown], [member.result_ty]), #constant(1));
+  base_specs = [param_spec_new(tys.res_stack_f), param_spec_new(tys.node_f)];
+  base_fwd = [get_int(mp, 0, 0), get_int(mp, 1, 0)];
+  // Variant branches receive the algebra and/or mapper table this op needs.
+  (e0, var_specs, var_fwd) = match plan.op_kind {
+    #fold -> {
+      (ea, alg_fn) = fetch_member_alg(em, region, get_int(mp, 3, 0), member_idx, alg_fn_f, tys, span);
+      (ea, base_specs.push(param_spec_new(alg_fn_f)), base_fwd.push(alg_fn))
+    },
+    #map -> (em, base_specs.push(param_spec_new(tys.mappers_f)), base_fwd.push(get_int(mp, 3, 0))),
+    #fusedMapFold -> {
+      (ea, alg_fn) = fetch_member_alg(em, region, get_int(mp, 4, 0), member_idx, alg_fn_f, tys, span);
+      (
+        ea,
+        base_specs.push(param_spec_new(tys.mappers_f)).push(param_spec_new(alg_fn_f)),
+        base_fwd.push(get_int(mp, 3, 0)).push(alg_fn),
+      )
+    },
+  };
+  (e1, var_branches) = loop vi {
+    initial e = e0;
+    initial brs: [RegionId] = [];
+    while vi < member.variants.len;
+    (e', brs') = match member.variants[vi] {
+      #outOfBounds -> (e, brs),
+      variant -> {
+        (ea, vbr, vp) = rec_create_region(e, #gammaBranch, var_specs);
+        (eb, next_res) = emit_variant_exit(ea, vbr, plan, member, variant, vp, tys, span);
+        (rec_set_region_results(eb, vbr, [next_res]), brs.push(vbr))
+      },
+    };
+    (e, brs)
+  };
+  (e2, out) = rec_emit_gamma(e1, region, get_int(mp, 2, 0), var_fwd, var_branches, [tys.res_stack_f], span);
+  (e2, get_int(out, 0, 0))
+}
+
+/// Loads `algs[member_idx]` (Rust `fetch_member_alg`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [algs]: Algebra table value.
+/// - [member_idx]: Member index.
+/// - [alg_fn_f]: Algebra function fact.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, algebra_value)`.
+local fetch_member_alg(
+  em: RecEmitter,
+  region: RegionId,
+  algs: ValueId,
+  member_idx: int,
+  alg_fn_f: EdgeFact,
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  (e1, m_c) = rec_emit_const(em, region, #int(member_idx), tys.int_f, span);
+  rec_emit_prim(e1, region, #arrayGet, [algs, m_c], alg_fn_f, span)
+}
+
+/// Emits one variant's exit: pop its children, rebuild the tagged value, apply the algebra, push the result.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Variant branch region.
+/// - [plan]: Plan.
+/// - [member]: Member.
+/// - [variant]: Variant.
+/// - [vp]: Branch parameters `[res, node, mappers?/alg?, alg?]`.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, next_res_stack)`.
+local emit_variant_exit(
+  em: RecEmitter,
+  region: RegionId,
+  plan: EulerTourPlan,
+  member: EulerMemberSpec,
+  variant: EulerVariantSpec,
+  vp: [ValueId],
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  child_count = euler_variant_recursive_child_count(variant);
+  (e0, cur_res, popped) = pop_recursive_children(em, region, get_int(vp, 0, 0), child_count, tys, span);
+  // Mapper table and algebra positions depend on the op kind.
+  mappers: #none | #some(ValueId) = match plan.op_kind {
+    #map -> #some(get_int(vp, 2, 0)),
+    #fusedMapFold -> #some(get_int(vp, 2, 0)),
+    #fold -> #none,
+  };
+  alg_fn: #none | #some(ValueId) = match plan.op_kind {
+    #fold -> #some(get_int(vp, 2, 0)),
+    #fusedMapFold -> #some(get_int(vp, 3, 0)),
+    #map -> #none,
+  };
+  (e1, tagged_val) = build_variant_tagged_val(
+    e0,
+    region,
+    plan,
+    variant,
+    get_int(vp, 1, 0),
+    mappers,
+    popped,
+    tys,
+    span,
+  );
+  (e2, contracted) = match alg_fn {
+    #some(alg) -> {
+      out_f = pure_fact(member.result_ty, #constant(1));
+      (ea, applied) = rec_emit_apply(e1, region, #indirect, [alg, tagged_val], [out_f], span);
+      (ea, get_int(applied, 0, 0))
+    },
+    #none -> (e1, tagged_val),
+  };
+  rec_emit_prim(e2, region, #arrayPush, [cur_res, contracted], tys.res_stack_f, span)
+}
+
+/// Pops [child_count] child results and returns them in slot order (Rust `pop_recursive_children`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [res]: Result stack value.
+/// - [child_count]: Number of children to pop.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, remaining_stack, children)`.
+local pop_recursive_children(
+  em: RecEmitter,
+  region: RegionId,
+  res: ValueId,
+  child_count: int,
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId, [ValueId]) {
+  pop_pair_f = pure_fact(#tuple([tys.res_stack_f.ty, tys.res_elem_f.ty]), #constant(1));
+  (e_out, res_out, rev) = loop _k {
+    initial e = em;
+    initial cur = res;
+    initial acc: [ValueId] = [];
+    while _k < child_count;
+    (e1, popped) = rec_emit_prim(e, region, #arrayPop, [cur], pop_pair_f, span);
+    (e2, rest) = rec_emit_prim(e1, region, #tupleGet(0), [popped], tys.res_stack_f, span);
+    (e3, child_val) = rec_emit_prim(e2, region, #tupleGet(1), [popped], tys.res_elem_f, span);
+    e' = e3;
+    cur' = rest;
+    acc' = acc.push(child_val);
+    (e, cur, acc)
+  };
+  // The last child was pushed last, so it pops first; reverse into slot order.
+  children = loop i {
+    initial out: [ValueId] = [];
+    while i < rev.len;
+    out' = out.push(get_int(rev, rev.len - 1 - i, 0));
+    out
+  };
+  (e_out, res_out, children)
+}

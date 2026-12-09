@@ -1,0 +1,282 @@
+//! Theta-local closure escapes of the Frame Callables escape analysis: a `Lambda` defined inside a
+//! `ThetaBody` that flows into that body's loop-carried results escapes, while outer loop-invariant lambdas
+//! threaded through the body params do not.
+//!
+//! Theta bodies are grouped by nesting depth with one stable radix pass, and depths are processed in
+//! ascending order, so every value is visited at most once over all depths (`O(V + E)` time).
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_escape.rs
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.rc_liveness.{collect_child_regions};
+
+import ds.graph.{DiGraph, digraph_successors};
+
+import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
+
+import ds.radix.{radix_sort_order_u64};
+
+import span.types.{u32_max};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Marks [v] as escaping and queues it when it was not marked before.
+///
+/// ## Params
+/// - [v]: Value to mark.
+/// - [escapes]: Escape flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue; an out-of-range [v] is ignored.
+mark_escaping(v: ValueId, escapes: [bool], queue: [ValueId]) -> ([bool], [ValueId]) = match escapes[v] {
+  #outOfBounds -> (escapes, queue),
+  seen -> if seen then (escapes, queue) else (set_bool(escapes, v, true), queue.push(v)),
+};
+
+/// Returns an empty `#function` region used as the fallback of a bounds-checked region read.
+///
+/// ## Returns
+/// A region with no params, nodes or results.
+local theta_empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Marks every `Lambda` value that flows into the loop-carried results `results[1..]` of an enclosing
+/// `ThetaBody` at the same or a deeper loop level as escaping.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rev]: Reverse flow graph; the successors of a value are the values flowing into it.
+/// - [escapes]: Escape flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue.
+propagate_theta_local_escapes(m: ZirModule, rev: DiGraph, escapes: [bool], queue: [ValueId]) -> (
+  [bool],
+  [ValueId],
+) {
+  (theta_depth, max_depth) = compute_theta_depths(m);
+  // Theta bodies in region order with their depths, then stably ordered by depth.
+  thetas = loop rid {
+    initial .ids: [RegionId] = [];
+    initial .ds: [int] = [];
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> theta_empty_region();
+    d = get_int(theta_depth, rid, 0);
+    if match reg.kind { #thetaBody -> d > 0 && d <= max_depth, _ -> false } {
+      ids' = ids.push(rid);
+      ds' = ds.push(d);
+    }
+  };
+  perm = radix_sort_order_u64(thetas.ds);
+  st = loop k {
+    initial .reach = fill_ints(m.values.len, u32_max());
+    initial .esc = escapes;
+    initial .q = queue;
+    initial .cursor = 0;
+    while k < max_depth;
+    d = k + 1;
+    seeded = seed_theta_depth(m, thetas.ids, thetas.ds, perm, cursor, d, reach);
+    (reach', esc', q') = drain_theta_depth_work(m, d, theta_depth, rev, seeded.reach, seeded.work, esc, q);
+    cursor' = seeded.cursor;
+  };
+  (st.esc, st.q)
+}
+
+/// Seeds the depth-[d] worklist with the loop-carried results of every theta body at depth [d].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [ids]: Theta body ids in region order.
+/// - [ds]: Depth of each entry of [ids].
+/// - [perm]: Stable ascending depth order of [ids].
+/// - [cursor]: First entry of [perm] not yet seeded.
+/// - [d]: Current depth.
+/// - [reach]: Lowest depth at which each value was reached.
+///
+/// ## Returns
+/// The advanced cursor, the updated reach depths and the seeded worklist.
+local seed_theta_depth(
+  m: ZirModule,
+  ids: [RegionId],
+  ds: [int],
+  perm: [int],
+  cursor: int,
+  d: int,
+  reach: [int],
+) -> { cursor: int, reach: [int], work: [ValueId] } = loop _seed {
+  initial .cursor = cursor;
+  initial .reach = reach;
+  initial .work: [ValueId] = [];
+  while cursor < perm.len && get_int(ds, get_int(perm, cursor, 0), 0) == d;
+  tb = get_int(ids, get_int(perm, cursor, 0), -1);
+  results: [ValueId] = match m.regions[tb] { #outOfBounds -> [], reg -> reg.results };
+  (reach', work') = loop j {
+    initial r = reach;
+    initial w = work;
+    while j + 1 < results.len;
+    next = results[j + 1] else #outOfBounds -> -1;
+    if get_int(r, next, 0) > d {
+      r' = set_int(r, next, d);
+      w' = w.push(next);
+    };
+    (r, w)
+  };
+  cursor' = cursor + 1;
+};
+
+/// Walks backward from the depth-[d] worklist, marking `Lambda` outputs as escaping.
+///
+/// The walk stops at values defined outside depth [d] and at the params of the depth-[d] theta bodies.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [d]: Current depth.
+/// - [theta_depth]: Depth of every region.
+/// - [rev]: Reverse flow graph.
+/// - [reach]: Lowest depth at which each value was reached.
+/// - [work]: Worklist.
+/// - [escapes]: Escape flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated reach depths, flags and queue.
+drain_theta_depth_work(
+  m: ZirModule,
+  d: int,
+  theta_depth: [int],
+  rev: DiGraph,
+  reach: [int],
+  work: [ValueId],
+  escapes: [bool],
+  queue: [ValueId],
+) -> ([int], [bool], [ValueId]) {
+  st = loop _drain {
+    initial .reach = reach;
+    initial .work = work;
+    initial .esc = escapes;
+    initial .q = queue;
+    while work.len > 0;
+    (rest, v) = work.pop() else #empty -> ([], -1);
+    (active, is_lambda) = match m.values[v] {
+      #outOfBounds -> (false, false),
+      vdef -> {
+        v_td = get_int(theta_depth, vdef.region, 0);
+        own_theta_param = match vdef.origin {
+          #regionParam(_, _) -> v_td == d
+            && match m.regions[vdef.region] {
+              #outOfBounds -> false,
+              r -> match r.kind { #thetaBody -> true, _ -> false },
+            },
+          #nodeOutput(_, _) -> false,
+        };
+        lam = match vdef.origin {
+          #regionParam(_, _) -> false,
+          #nodeOutput(node, _) -> match m.nodes[node] {
+            #outOfBounds -> false,
+            n -> match n.kind { #lambda(_, _, _) -> true, _ -> false },
+          },
+        };
+        (v_td >= d && !own_theta_param, lam)
+      },
+    };
+    (esc', q') = if active && is_lambda then mark_escaping(v, esc, q) else (esc, q);
+    (reach', work') = if active then push_reached_sources(rev, v, d, reach, rest) else (reach, rest);
+  };
+  (st.reach, st.esc, st.q)
+}
+
+/// Queues every value flowing into [v] that was not yet reached at depth [d] or lower.
+///
+/// ## Params
+/// - [rev]: Reverse flow graph.
+/// - [v]: Visited value.
+/// - [d]: Current depth.
+/// - [reach]: Lowest depth at which each value was reached.
+/// - [work]: Worklist.
+///
+/// ## Returns
+/// The updated reach depths and worklist.
+local push_reached_sources(rev: DiGraph, v: ValueId, d: int, reach: [int], work: [ValueId]) -> (
+  [int],
+  [ValueId],
+) {
+  srcs = digraph_successors(rev, node_id(v));
+  loop j {
+    initial r = reach;
+    initial w = work;
+    while j < srcs.len;
+    src = (srcs[j] else #outOfBounds -> node_id(-1)).raw;
+    if get_int(r, src, 0) > d {
+      r' = set_int(r, src, d);
+      w' = w.push(src);
+    };
+    (r, w)
+  }
+}
+
+/// Computes the `Theta` nesting depth of every region reachable from a function body.
+///
+/// A `ThetaBody` is one deeper than its parent, a `Lambda` body restarts at `0`, and every other region keeps
+/// its parent's depth. Regions are visited once each with an explicit stack.
+///
+/// ## Params
+/// - [m]: Module.
+///
+/// ## Returns
+/// The depth of each region (`0` when unreached) and the largest depth.
+compute_theta_depths(m: ZirModule) -> ([int], int) {
+  r_len = m.regions.len;
+  seeds = loop f {
+    initial .stack: [(RegionId, int)] = [];
+    while f < m.funcs.len;
+    stack' = match m.funcs[f] { #outOfBounds -> stack, func -> stack.push((func.body, 0)) };
+  }.stack;
+  st = loop _walk {
+    initial .stack = seeds;
+    initial .depths = fill_ints(r_len, 0);
+    initial .visited = fill_bools(r_len, false);
+    initial .max_depth = 0;
+    while stack.len > 0;
+    (rest, top) = stack.pop() else #empty -> ([], (-1, 0));
+    (rid, parent_depth) = top;
+    fresh = rid >= 0 && rid < r_len && !get_bool(visited, rid, true);
+    reg = if fresh then (m.regions[rid] else #outOfBounds -> theta_empty_region()) else theta_empty_region();
+    cur_depth = match reg.kind { #thetaBody -> parent_depth + 1, #lambda -> 0, _ -> parent_depth };
+    stack' = if fresh then push_child_regions(m, reg, cur_depth, rest) else rest;
+    visited' = if fresh then set_bool(visited, rid, true) else visited;
+    depths' = if fresh then set_int(depths, rid, cur_depth) else depths;
+    max_depth' = if fresh && cur_depth > max_depth then cur_depth else max_depth;
+  };
+  (st.depths, st.max_depth)
+}
+
+/// Pushes every child region of every node of [reg] with the depth of [reg].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [reg]: Visited region.
+/// - [depth]: Depth of [reg].
+/// - [stack]: Walk stack.
+///
+/// ## Returns
+/// The extended stack.
+local push_child_regions(m: ZirModule, reg: Region, depth: int, stack: [(RegionId, int)]) -> [(
+  RegionId,
+  int,
+)] = loop k {
+  initial .acc = stack;
+  while k < reg.nodes.len;
+  children: [RegionId] = match m.nodes[reg.nodes[k] else #outOfBounds -> -1] {
+    #outOfBounds -> [],
+    node -> match collect_child_regions(m, node.kind) { #err(_) -> [], xs -> xs },
+  };
+  acc' = loop j {
+    initial .s = acc;
+    while j < children.len;
+    s' = s.push((children[j] else #outOfBounds -> -1, depth));
+  }.s;
+}.acc;

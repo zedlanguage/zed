@@ -1,0 +1,210 @@
+//! Typed streaming stage operators and effect barriers for `stream_ir`
+//! (`zed/selfhost/zir/stream_ir_ops.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/stream_ir_ops.rs` (`R5-02a/stream-fuse`) plus the pure [StreamEffect] enum so
+//! `stream_ir.zed` and `stream_ir_ops.zed` remain strictly acyclic.
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_ops.rs
+
+import hash.digest.{Digest};
+
+/// Default failure atom tag emitted on checked `i64` arithmetic overflow (`1`).
+stream_default_overflow_atom() -> int = 1;
+
+/// Purity and failure-atom effect classification for push-pull fusion barriers.
+///
+/// ## Variants
+/// - [#pure]: Total deterministic stage with zero failure atoms or port calls.
+/// - [#mayFailPure]: Pure stage that may short-circuit with canonical `failure_tag`.
+/// - [#impure]: External port barrier identified by `port_id`; fusion never crosses it.
+type StreamEffect = #pure | #mayFailPure(int) | #impure(int);
+
+/// Returns `true` iff [eff] is an `#impure` external port barrier.
+///
+/// ## Params
+/// - [eff]: Target [StreamEffect].
+///
+/// ## Returns
+/// `true` iff `#impure(_)`.
+stream_effect_is_impure(eff: StreamEffect) -> bool = match eff { #impure(_) -> true, _ -> false };
+
+/// Returns `true` iff [eff] is `#mayFailPure`.
+///
+/// ## Params
+/// - [eff]: Target [StreamEffect].
+///
+/// ## Returns
+/// `true` iff `#mayFailPure(_)`.
+stream_effect_may_fail(eff: StreamEffect) -> bool = match eff { #mayFailPure(_) -> true, _ -> false };
+
+/// Typed key extractor for an indexed `Arrangement` stage.
+///
+/// ## Variants
+/// - [#identityKey]: Preserves existing key `(k, v) -> k`.
+/// - [#affineKey]: Affine key projection `(slope, offset)` (`k -> slope * k + offset`).
+/// - [#modBucket]: Euclidean modulo bucket (`k -> k mod modulus`, `modulus >= 1`).
+/// - [#valueAsKey]: Promotes entry value to index key `(k, v) -> v`.
+/// - [#customKey]: External custom key extractor committed by α-invariant `Digest`.
+type KeyExtractorOp = #identityKey
+  | #affineKey(int, int)
+  | #modBucket(int)
+  | #valueAsKey
+  | #customKey(Digest);
+
+/// Typed per-entry transformation for streaming `Map` and `FlatMap` stages.
+///
+/// ## Variants
+/// - [#identity]: Identity `(k, v) -> (k, v)`.
+/// - [#addConst]: Checked value shift `(k, v) -> (k, v + delta)`.
+/// - [#mulConst]: Checked value scale `(k, v) -> (k, v * factor)`.
+/// - [#checkedDivConst]: Checked integer division failing on `divisor == 0`.
+/// - [#keyAffine]: Key remap `(slope, offset)` (key-injective iff `slope != 0`).
+/// - [#keyMod]: Many-to-one key bucket remap `(k mod modulus, v)` (never injective).
+/// - [#tagValue]: Deterministic tag mix preserving keys.
+/// - [#externalPort]: Impure port-mediated transform (`port_id`).
+type StreamMapOp = #identity
+  | #addConst(int)
+  | #mulConst(int)
+  | #checkedDivConst(int)
+  | #keyAffine(int, int)
+  | #keyMod(int)
+  | #tagValue(int)
+  | #externalPort(int);
+
+/// Returns `true` iff [op] provably preserves key uniqueness across distinct keys.
+///
+/// ## Params
+/// - [op]: Target [StreamMapOp].
+///
+/// ## Returns
+/// `true` for value-only ops or `#keyAffine` with non-zero slope.
+stream_map_is_provably_key_injective(op: StreamMapOp) -> bool = match op {
+  #identity -> true,
+  #addConst(_) -> true,
+  #mulConst(_) -> true,
+  #checkedDivConst(_) -> true,
+  #tagValue(_) -> true,
+  #keyAffine(slope, _) -> slope != 0,
+  #keyMod(_) -> false,
+  #externalPort(_) -> false,
+};
+
+/// Returns `true` iff `(k1, v1) != (k2, v2)` implies `op(k1, v1) != op(k2, v2)`.
+///
+/// ## Params
+/// - [op]: Target [StreamMapOp].
+///
+/// ## Returns
+/// `true` iff no two distinct Z-set entries can collide under [op].
+stream_map_is_pair_injective(op: StreamMapOp) -> bool = match op {
+  #identity -> true,
+  #addConst(_) -> true,
+  #tagValue(_) -> true,
+  #mulConst(c) -> c != 0,
+  #keyAffine(slope, _) -> slope != 0,
+  #checkedDivConst(_) -> false,
+  #keyMod(_) -> false,
+  #externalPort(_) -> false,
+};
+
+/// Returns `true` iff [op] executes per-row checked arithmetic or port calls that can emit a failure atom
+/// even on a `#pure` stage.
+///
+/// ## Params
+/// - [op]: Target [StreamMapOp].
+///
+/// ## Returns
+/// `true` iff per-row failure is possible.
+stream_map_can_fail(op: StreamMapOp) -> bool = match op {
+  #addConst(_) -> true,
+  #mulConst(_) -> true,
+  #checkedDivConst(_) -> true,
+  #keyAffine(_, _) -> true,
+  #externalPort(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff evaluating a `Map` stage with [op] can emit a failure atom either per-row or during
+/// batch Z-set consolidation of colliding keys.
+///
+/// ## Params
+/// - [op]: Target [StreamMapOp].
+///
+/// ## Returns
+/// `stream_map_can_fail(op) || !stream_map_is_pair_injective(op)`.
+stream_map_can_fail_stage(op: StreamMapOp) -> bool = stream_map_can_fail(op)
+  || !stream_map_is_pair_injective(op);
+
+/// Typed per-entry predicate for streaming `Where` stages.
+///
+/// ## Variants
+/// - [#alwaysTrue]: Passes every entry unchanged.
+/// - [#valueGt]: Retains entries with `val > threshold`.
+/// - [#valueLt]: Retains entries with `val < threshold`.
+/// - [#valueModEq]: Retains entries with `val mod modulus == rem`.
+/// - [#keyGe]: Retains entries with `key >= threshold`.
+/// - [#keyLt]: Retains entries with `key < threshold`.
+type StreamPredOp = #alwaysTrue
+  | #valueGt(int)
+  | #valueLt(int)
+  | #valueModEq(int, int)
+  | #keyGe(int)
+  | #keyLt(int);
+
+/// Returns `true` iff [pred] can emit a failure atom (`#valueModEq`).
+///
+/// ## Params
+/// - [pred]: Target [StreamPredOp].
+///
+/// ## Returns
+/// `true` iff `#valueModEq`.
+stream_pred_can_fail(pred: StreamPredOp) -> bool = match pred { #valueModEq(_, _) -> true, _ -> false };
+
+/// Typed associative/monotone terminal fold operator for streaming `Fold` stages.
+///
+/// ## Variants
+/// - [#sumWeighted]: Checked weighted sum $\sum (\text{val} \cdot \text{weight})$.
+/// - [#countWeighted]: Checked total signed multiplicity $\sum \text{weight}$.
+/// - [#minValue]: Minimum value across positive-weight entries (`0` if empty).
+/// - [#maxValue]: Maximum value across positive-weight entries (`0` if empty).
+type StreamFoldOp = #sumWeighted | #countWeighted | #minValue | #maxValue;
+
+/// Returns `true` iff [op] can emit an overflow failure atom on `i64` conversion.
+///
+/// ## Params
+/// - [op]: Target [StreamFoldOp].
+///
+/// ## Returns
+/// `true` for `#sumWeighted` and `#countWeighted`.
+stream_fold_can_fail(op: StreamFoldOp) -> bool = match op {
+  #sumWeighted -> true,
+  #countWeighted -> true,
+  #minValue -> false,
+  #maxValue -> false,
+};
+
+/// One strictly ordered stage inside a fused `FusedPushPull` pipeline.
+///
+/// ## Variants
+/// - [#mapStep]: Fused per-entry `Map` `(op, effect)`.
+/// - [#whereStep]: Fused per-entry `Where` `(pred, effect)`.
+type FusedChainStep = #mapStep(StreamMapOp, StreamEffect) | #whereStep(StreamPredOp, StreamEffect);
+
+/// Returns the [StreamEffect] carried by [step].
+///
+/// ## Params
+/// - [step]: Target [FusedChainStep].
+///
+/// ## Returns
+/// Attached [StreamEffect].
+fused_chain_step_effect(step: FusedChainStep) -> StreamEffect = match step {
+  #mapStep(_, eff) -> eff,
+  #whereStep(_, eff) -> eff,
+};
+
+/// Fused terminal fold operator paired with its original stage effect.
+///
+/// ## Fields
+/// - [op]: Fold reduction [StreamFoldOp].
+/// - [effect]: Original `Fold` stage [StreamEffect] (never `#impure`).
+struct FusedTerminalFold { op: StreamFoldOp, effect: StreamEffect }

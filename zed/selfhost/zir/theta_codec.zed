@@ -1,0 +1,255 @@
+//! Encodes and decodes a [ThetaLoopPlan] in the `ZTHP` v1 binary format. Decoding requires exact EOF,
+//! recomputes the plan digest and runs [validate_theta_plan]. The table decoders live in
+//! [zir.theta_codec_dec].
+//!
+//! Mirrors: crates/zed-zir/src/theta_codec.rs
+
+import zir.theta_codec_dec.{
+  decode_checkpoints,
+  decode_gen_vars,
+  decode_key_only_split,
+  decode_step_count,
+  decode_step_locals,
+  decode_stops,
+  encode_retention,
+  encode_step_count,
+};
+
+import zir.theta_validate.{ThetaError, validate_theta_plan};
+
+import zir.theta_hash.{compute_theta_plan_digest};
+
+import zir.theta_codec_ty_zir.{encode_zir_type};
+
+import zir.theta_codec_ty.{
+  Reader,
+  push_bool,
+  push_opt_u32,
+  push_u16,
+  push_u32,
+  push_u32_len,
+  push_u32_vec,
+  push_u64,
+  push_u8,
+  reader_is_eof,
+  reader_new,
+  reader_read_bool,
+  reader_read_bytes,
+  reader_read_opt_u32,
+  reader_read_u16,
+  reader_read_u8,
+};
+
+import zir.theta.{
+  ThetaCheckpointSlot,
+  ThetaGenVarSpec,
+  ThetaLoopKind,
+  ThetaLoopPlan,
+  ThetaStepLocalSpec,
+  ThetaStopSpec,
+  theta_loop_kind_from_tag,
+  theta_loop_kind_tag,
+  theta_stop_kind_tag,
+};
+
+import zir.arr.{concat_ints};
+
+import zir.bytes.{bytes_eq4};
+
+import hash.digest.{digest_eq, digest_from_bytes};
+
+import intern.interner.{StringInterner};
+
+import span.types.{span_synthetic};
+
+/// Magic header of an encoded Theta plan: ASCII `"ZTHP"`.
+THETA_CODEC_MAGIC = [90, 84, 72, 80];
+
+/// Binary format version of an encoded Theta plan.
+THETA_CODEC_VERSION = 1;
+
+/// Encodes `gen_vars` and `step_locals` tables onto [buf].
+local encode_theta_vars_and_locals(buf: [int], plan: ThetaLoopPlan, interner: StringInterner) -> [int] {
+  def_gv = ThetaGenVarSpec(
+    slot: 0,
+    ty: #unknown,
+    local_var: false,
+    carry_forward: false,
+    max_lookback: 0,
+    retention: #inPlaceZero,
+    may_carry_skipped_sentinel: false,
+    debug_name: #none,
+  );
+  b1 = loop i {
+    initial .acc = push_u32_len(buf, plan.gen_vars.len);
+    while i < plan.gen_vars.len;
+    gv = plan.gen_vars[i] else #outOfBounds -> def_gv;
+    a1 = encode_zir_type(push_u32(acc, gv.slot), gv.ty, interner);
+    a2 = push_u32(push_bool(push_bool(a1, gv.local_var), gv.carry_forward), gv.max_lookback);
+    acc' = push_bool(encode_retention(a2, gv.retention), gv.may_carry_skipped_sentinel);
+  }.acc;
+  def_sl = ThetaStepLocalSpec(
+    slot: 0,
+    ty: #unknown,
+    local_var: false,
+    checkpoint_level: #none,
+    skippable: false,
+    skipped_sentinel_atom: #none,
+    key_only: false,
+    debug_name: #none,
+  );
+  loop i {
+    initial .acc = push_u32_len(b1, plan.step_locals.len);
+    while i < plan.step_locals.len;
+    sl = plan.step_locals[i] else #outOfBounds -> def_sl;
+    a1 = encode_zir_type(push_u32(acc, sl.slot), sl.ty, interner);
+    a2 = push_opt_u32(push_bool(a1, sl.local_var), sl.checkpoint_level);
+    acc' = push_bool(push_bool(a2, sl.skippable), sl.key_only);
+  }.acc
+}
+
+/// Encodes [plan] into canonical `ZTHP` v1 binary bytes (strictly iterative).
+///
+/// ## Params
+/// - [plan]: Theta loop plan.
+/// - [interner]: String interner resolving type symbol names.
+///
+/// ## Returns
+/// Canonical byte array.
+encode_theta_plan(plan: ThetaLoopPlan, interner: StringInterner) -> [int] {
+  b0 = push_u16(THETA_CODEC_MAGIC, THETA_CODEC_VERSION);
+  b_k = push_bool(push_u8(b0, theta_loop_kind_tag(plan.kind)), plan.has_step_index);
+  b1 = push_opt_u32(b_k, plan.demanded_bound);
+  b2 = encode_theta_vars_and_locals(b1, plan, interner);
+  def_s = ThetaStopSpec(kind: #whileBefore, is_presburger: true, can_bubble_atom: false, reads_primed: false);
+  b3 = loop i {
+    initial .acc = push_u32_len(b2, plan.stops.len);
+    while i < plan.stops.len;
+    st = plan.stops[i] else #outOfBounds -> def_s;
+    a1 = push_bool(push_u8(acc, theta_stop_kind_tag(st.kind)), st.is_presburger);
+    acc' = push_bool(push_bool(a1, st.can_bubble_atom), st.reads_primed);
+  }.acc;
+  def_cp = ThetaCheckpointSlot(
+    level: 0,
+    break_count: 0,
+    new_step_locals: [],
+    depends_on_levels: [],
+    reads_primed: false,
+  );
+  b4 = loop i {
+    initial .acc = push_u32_len(b3, plan.checkpoints.len);
+    while i < plan.checkpoints.len;
+    cp = plan.checkpoints[i] else #outOfBounds -> def_cp;
+    a1 = push_bool(push_u32(push_u32(acc, cp.level), cp.break_count), cp.reads_primed);
+    acc' = push_u32_vec(push_u32_vec(a1, cp.new_step_locals), cp.depends_on_levels);
+  }.acc;
+  b5 = encode_step_count(b4, plan.step_count);
+  b6 = push_u32_vec(push_bool(b5, plan.key_only_split.enabled), plan.key_only_split.key_only_slots);
+  b7 = match plan.key_only_split.cryptosafe_padded_bound {
+    #none -> push_u8(b6, 0),
+    #some(pad) -> push_u64(push_u8(b6, 1), pad),
+  };
+  concat_ints(b7, plan.digest.as_bytes)
+}
+
+/// Decodes body fields after magic/version checks and validates digest + structure fail-closed.
+local decode_theta_plan_body(r: Reader, interner: StringInterner) -> (StringInterner, ThetaLoopPlan)
+  | #err(ThetaError) {
+  match reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, ktag) -> match theta_loop_kind_from_tag(ktag) {
+      #none -> #err(#codec("invalid loop kind tag")),
+      #some(kind) -> match reader_read_bool(r1) {
+        #err(e) -> #err(e),
+        (r2, has_step_index) -> match reader_read_opt_u32(r2) {
+          #err(e) -> #err(e),
+          (r3, demanded_bound) -> match decode_gen_vars(r3, interner) {
+            #err(e) -> #err(e),
+            (r4, it1, gen_vars) -> match decode_step_locals(r4, it1) {
+              #err(e) -> #err(e),
+              (r5, it2, step_locals) -> decode_theta_tail(
+                r5,
+                it2,
+                kind,
+                has_step_index,
+                demanded_bound,
+                gen_vars,
+                step_locals,
+              ),
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Decodes `stops`, `checkpoints`, `step_count`, `key_only_split`, and trailing digest.
+local decode_theta_tail(
+  r: Reader,
+  it: StringInterner,
+  kind: ThetaLoopKind,
+  has_step_index: bool,
+  demanded_bound: #none | #some(int),
+  gen_vars: [ThetaGenVarSpec],
+  step_locals: [ThetaStepLocalSpec],
+) -> (StringInterner, ThetaLoopPlan) | #err(ThetaError) {
+  match decode_stops(r) {
+    #err(e) -> #err(e),
+    (r1, stops) -> match decode_checkpoints(r1) {
+      #err(e) -> #err(e),
+      (r2, checkpoints) -> match decode_step_count(r2) {
+        #err(e) -> #err(e),
+        (r3, step_count) -> match decode_key_only_split(r3) {
+          #err(e) -> #err(e),
+          (r4, key_only_split) -> match reader_read_bytes(r4, 32) {
+            #err(e) -> #err(e),
+            (r5, dbytes) -> if !reader_is_eof(r5) { #err(#codec("trailing bytes after payload")) } else {
+              plan = ThetaLoopPlan(
+                kind:,
+                gen_vars:,
+                step_locals:,
+                stops:,
+                checkpoints:,
+                step_count:,
+                demanded_bound:,
+                key_only_split:,
+                has_step_index:,
+                loop_debug_name: #none,
+                span: span_synthetic(),
+                digest: digest_from_bytes(dbytes),
+              );
+              if !digest_eq(compute_theta_plan_digest(plan, it), plan.digest) { #err(#digestMismatch) } else {
+                match validate_theta_plan(plan) { #err(e) -> #err(e), #ok -> (it, plan) }
+              }
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Decodes, digest-checks, and validates a [ThetaLoopPlan] from `ZTHP` v1 bytes.
+///
+/// ## Params
+/// - [bytes]: Raw binary payload.
+/// - [interner]: String interner updated with decoded type symbols.
+///
+/// ## Returns
+/// Tuple `(StringInterner, ThetaLoopPlan)`, or `#err(ThetaError)`.
+decode_theta_plan(bytes: [int], interner: StringInterner) -> (StringInterner, ThetaLoopPlan)
+  | #err(ThetaError) {
+  r0 = reader_new(bytes);
+  match reader_read_bytes(r0, 4) {
+    #err(e) -> #err(e),
+    (r1, magic) -> if !bytes_eq4(magic, 90, 84, 72, 80) { #err(#codec("bad magic header")) } else {
+      match reader_read_u16(r1) {
+        #err(e) -> #err(e),
+        (r2, ver) -> if ver != THETA_CODEC_VERSION { #err(#codec("unsupported version")) } else {
+          decode_theta_plan_body(r2, interner)
+        },
+      }
+    },
+  }
+}

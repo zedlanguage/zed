@@ -1,0 +1,441 @@
+//! Deterministic, lossless S-expression text serializer for [ZirModule].
+//!
+//! Mirrors: crates/zed-zir/src/codec_text.rs
+//!
+//! Covers all RVSDG nodes, explicit [EdgeFact]s, escaped strings, `#x` byte literals, arbitrary-precision
+//! integers and rationals, and canonical `f64`/`f32` tokens. Strictly iterative (no native recursion).
+//! [decode_text] delegates to `zir.codec_text_parse.decode_text_impl`.
+
+import zir.codec_text_lit.{
+  format_const_val,
+  format_escaped_str,
+  format_int_text,
+  format_span,
+  format_zir_type,
+};
+
+import zir.codec_text_nodes.{write_node_kind};
+
+import zir.codec_text_parse.{decode_text_impl};
+
+import zir.codec_text_parse.sections.{TEXT_FORMAT_VERSION};
+
+import zir.ddg_text_plans.{write_attached_plans_section};
+
+import zir.ddg_text.{write_ddg_ranks_section};
+
+import zir.error.{CodecError};
+
+import zir.facts.{DomainSummary, EdgeFact};
+
+import zir.ir.{ValueDef, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
+
+import zir.keypath_text_write.{write_keypaths_section};
+
+import zir.remap_text.{write_remaps_section};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import num.error.{int_dec_str};
+
+import span.types.{span_synthetic};
+
+/// Parses canonical ZIR text back into a [ZirModule], interning symbol names into [interner].
+///
+/// ## Params
+/// - [input]: Text produced by [encode_text].
+/// - [interner]: StringInterner receiving the decoded symbol names.
+///
+/// ## Returns
+/// The updated interner and the decoded, validated module.
+///
+/// ## Fails
+/// `#text(...)` on malformed input, `#typeTooDeep(...)` on over-deep type nesting, and `#validation(e)` when
+/// the decoded module fails `zir.validate.validate_module`.
+decode_text(input: Utf8String, interner: StringInterner) -> (StringInterner, ZirModule) | #err(CodecError) {
+  decode_text_impl(input, interner)
+}
+
+/// Serializes [m] into its canonical deterministic S-expression text representation.
+///
+/// ## Params
+/// - [m]: Module to serialize.
+/// - [interner]: StringInterner resolving symbol names.
+///
+/// ## Returns
+/// The module text, ending with `)\n`.
+///
+/// ## Fails
+/// `#validation(#edgeFactTableMismatch(values, facts))` or
+/// `#validation(#nodeSpanTableMismatch(nodes, spans))` when side tables are misaligned; pool range and
+/// node-kind errors from the nodes section.
+encode_text(m: ZirModule, interner: StringInterner) -> Utf8String | #err(CodecError) {
+  if m.edge_facts.len != m.values.len {
+    #err(#validation(#edgeFactTableMismatch(m.values.len, m.edge_facts.len)))
+  } else if m.node_spans.len != m.nodes.len {
+    #err(#validation(#nodeSpanTableMismatch(m.nodes.len, m.node_spans.len)))
+  } else {
+    match write_nodes_section(m, interner) {
+      #err(e) -> #err(e),
+      nodes -> {
+        // Header, then sections in the fixed canonical order.
+        entry = match m.entry {
+          #some(fid) -> "  (entry f" ++ int_dec_str(fid) ++ ")\n",
+          #none -> "  (entry none)\n",
+        };
+        head = "(zir-module (version " ++ int_dec_str(TEXT_FORMAT_VERSION) ++ ")\n" ++ entry;
+        core = head ++ write_consts_section(m, interner) ++ write_values_section(m, interner) ++ nodes;
+        tail = write_keypaths_section(m, interner)
+          ++ write_remaps_section(m, interner)
+          ++ write_ddg_ranks_section(m);
+        core
+          ++ write_regions_section(m)
+          ++ write_funcs_section(m, interner)
+          ++ tail
+          ++ write_attached_plans_section(m, interner)
+          ++ ")\n"
+      },
+    }
+  }
+}
+
+/// Renders the `(consts ...)` section.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [it]: StringInterner resolving symbols inside constants.
+///
+/// ## Returns
+/// Section text with trailing newline.
+local write_consts_section(m: ZirModule, it: StringInterner) -> Utf8String {
+  body = loop i {
+    initial .out = "  (consts";
+    while i < m.consts.len;
+    out' = match m.consts[i] {
+      #outOfBounds -> out,
+      val -> out ++ "\n    (c" ++ int_dec_str(i) ++ " " ++ format_const_val(val, it) ++ ")",
+    };
+  }.out;
+  body ++ ")\n"
+}
+
+/// Renders the `(values ...)` section, one `(vN <def> <fact>)` entry per value.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [it]: StringInterner resolving value names and fact types.
+///
+/// ## Returns
+/// Section text with trailing newline.
+local write_values_section(m: ZirModule, it: StringInterner) -> Utf8String {
+  body = loop i {
+    initial .out = "  (values";
+    while i < m.values.len;
+    out' = match m.values[i] {
+      #outOfBounds -> out,
+      def -> {
+        // A value without a fact leaves an empty slot after the separating space.
+        fact = match zir_edge_fact(m, i) { #some(f) -> write_edge_fact(f, it), #none -> "" };
+        out ++ "\n    (v" ++ int_dec_str(i) ++ " " ++ write_value_def(def, it) ++ " " ++ fact ++ ")"
+      },
+    };
+  }.out;
+  body ++ ")\n"
+}
+
+/// Renders the region, origin, and name clauses of a [ValueDef].
+///
+/// ## Params
+/// - [def]: Value definition.
+/// - [it]: StringInterner resolving the optional debug name.
+///
+/// ## Returns
+/// `(region rN) (origin ...) (name ...)`.
+local write_value_def(def: ValueDef, it: StringInterner) -> Utf8String {
+  origin = match def.origin {
+    #regionParam(region, index) -> "(origin param r"
+      ++ int_dec_str(region)
+      ++ " "
+      ++ int_dec_str(index)
+      ++ ")",
+    #nodeOutput(node, index) -> "(origin output n" ++ int_dec_str(node) ++ " " ++ int_dec_str(index) ++ ")",
+  };
+  name = match def.name {
+    #some(sym) -> " (name " ++ format_escaped_str(interner_resolve_or_empty(it, sym)) ++ ")",
+    #none -> " (name none)",
+  };
+  "(region r" ++ int_dec_str(def.region) ++ ") " ++ origin ++ name
+}
+
+/// Renders the `(cost ...)` payload keyword or form of an [EdgeFact].
+///
+/// ## Params
+/// - [fact]: Edge fact.
+///
+/// ## Returns
+/// Cost text without the surrounding `(cost ...)`.
+local write_cost(fact: EdgeFact) -> Utf8String {
+  match fact.cost {
+    #unknown -> "unknown",
+    #constant(c) -> "(const " ++ int_dec_str(c) ++ ")",
+    #linear -> "linear",
+    #linearLog -> "linear-log",
+    #bounded(work, alloc) -> "(bounded " ++ int_dec_str(work) ++ " " ++ int_dec_str(alloc) ++ ")",
+    #workSpan(lb, ub, depth, alloc, sc) -> {
+      // `super_constant` is written as `u8::from(bool)`.
+      nums = int_dec_str(lb)
+        ++ " "
+        ++ int_dec_str(ub)
+        ++ " "
+        ++ int_dec_str(depth)
+        ++ " "
+        ++ int_dec_str(alloc);
+      "(work-span " ++ nums ++ " " ++ (if sc then "1" else "0") ++ ")"
+    },
+  }
+}
+
+/// Renders one `(fact (ty ...) [domain] (alias ...) (purity ...) (cost ...) [(addr "...")])` form.
+///
+/// ## Params
+/// - [fact]: Edge fact.
+/// - [it]: StringInterner resolving symbols inside the type.
+///
+/// ## Returns
+/// Fact text.
+local write_edge_fact(fact: EdgeFact, it: StringInterner) -> Utf8String {
+  dom = match fact.domain { #none -> "", d -> " " ++ write_domain(d) };
+  alias = match fact.alias {
+    #unknown -> "unknown",
+    #unique -> "unique",
+    #shared -> "shared",
+    #borrowed -> "borrowed",
+    #region(rid) -> "(region r" ++ int_dec_str(rid) ++ ")",
+  };
+  purity = match fact.purity { #pure -> "pure", #readOnly -> "read-only", #impure -> "impure" };
+  addr = match fact.fact_addr { #none -> "", a -> " (addr \"" ++ a.digest.to_hex ++ "\")" };
+  head = "(fact (ty " ++ format_zir_type(fact.ty, it) ++ ")" ++ dom;
+  head
+    ++ " (alias "
+    ++ alias
+    ++ ") (purity "
+    ++ purity
+    ++ ") (cost "
+    ++ write_cost(fact)
+    ++ ")"
+    ++ addr
+    ++ ")"
+}
+
+/// Renders an optional integer bound (`none` when absent).
+///
+/// ## Params
+/// - [v]: Optional bound.
+///
+/// ## Returns
+/// Integer text or `none`.
+local opt_int_text(v: #none | #some(int)) -> Utf8String {
+  match v { #some(n) -> format_int_text(n), #none -> "none" }
+}
+
+/// Renders a `(domain [bottom] [(interval lo hi)] [(congruence rem mod)] [(set ...)])` form.
+///
+/// ## Params
+/// - [dom]: Domain summary.
+///
+/// ## Returns
+/// Domain text.
+local write_domain(dom: DomainSummary) -> Utf8String {
+  bottom = if dom.is_bottom then " bottom" else "";
+  interval = match dom.interval {
+    #none -> "",
+    iv -> " (interval " ++ opt_int_text(iv.lo) ++ " " ++ opt_int_text(iv.hi) ++ ")",
+  };
+  congruence = match dom.congruence {
+    #none -> "",
+    c -> " (congruence " ++ format_int_text(c.rem) ++ " " ++ format_int_text(c.modulus) ++ ")",
+  };
+  set = match dom.finite_set {
+    #none -> "",
+    #some(items) -> {
+      // Each member is preceded by one space.
+      members = loop i {
+        initial .out = "";
+        while i < items.len;
+        out' = match items[i] { #outOfBounds -> out, item -> out ++ " " ++ format_int_text(item) };
+      }.out;
+      " (set" ++ members ++ ")"
+    },
+  };
+  "(domain" ++ bottom ++ interval ++ congruence ++ set ++ ")"
+}
+
+/// Renders a space-prefixed list of handles `<prefix><id>`.
+///
+/// ## Params
+/// - [prefix]: Handle letter (`v`, `n`).
+/// - [ids]: Handle indices.
+///
+/// ## Returns
+/// For example ` v1 v2`, or `""` for an empty list.
+local id_list(prefix: Utf8String, ids: [int]) -> Utf8String {
+  loop i {
+    initial .out = "";
+    while i < ids.len;
+    out' = match ids[i] { #outOfBounds -> out, id -> out ++ " " ++ prefix ++ int_dec_str(id) };
+  }.out
+}
+
+/// Renders one `(nN (region rR) (span ...) (inputs ...) (outputs ...) <kind>)` node entry.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Node index.
+/// - [it]: StringInterner for node-kind payloads.
+///
+/// ## Returns
+/// Entry text preceded by a newline and indent.
+///
+/// ## Fails
+/// `#validation(#poolRangeOutOfBounds("value_pool", start, len, pool_len))` for a bad input or output span;
+/// node-kind errors.
+local write_node_entry(m: ZirModule, nid: int, it: StringInterner) -> Utf8String | #err(CodecError) {
+  match m.nodes[nid] {
+    #outOfBounds -> #err(#validation(#poolRangeOutOfBounds("value_pool", 0, 0, m.value_pool.len))),
+    node -> {
+      span = match zir_node_span(m, nid) { #some(sp) -> sp, #none -> span_synthetic() };
+      pool_len = m.value_pool.len;
+      match zir_node_inputs(m, nid) {
+        #none -> #err(
+          #validation(#poolRangeOutOfBounds("value_pool", node.inputs.start, node.inputs.len, pool_len)),
+        ),
+        #some(inputs) -> match zir_node_outputs(m, nid) {
+          #none -> #err(
+            #validation(#poolRangeOutOfBounds("value_pool", node.outputs.start, node.outputs.len, pool_len)),
+          ),
+          #some(outputs) -> match write_node_kind(m, node.kind, it) {
+            #err(e) -> #err(e),
+            kind_text -> {
+              // Region and span, then the input and output value lists, then the kind form.
+              head = "\n    (n"
+                ++ int_dec_str(nid)
+                ++ " (region r"
+                ++ int_dec_str(node.region)
+                ++ ") "
+                ++ format_span(span);
+              head
+                ++ " (inputs"
+                ++ id_list("v", inputs)
+                ++ ") (outputs"
+                ++ id_list("v", outputs)
+                ++ ") "
+                ++ kind_text
+                ++ ")"
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Renders the `(nodes ...)` section.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [it]: StringInterner for node-kind payloads.
+///
+/// ## Returns
+/// Section text with trailing newline.
+///
+/// ## Fails
+/// The first node entry error.
+local write_nodes_section(m: ZirModule, it: StringInterner) -> Utf8String | #err(CodecError) {
+  res = loop i {
+    initial .out = "  (nodes";
+    initial .ok = true;
+    initial .err_v: CodecError = #invalidMagic;
+    while i < m.nodes.len && ok;
+    match write_node_entry(m, i, it) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = e;
+      },
+      entry -> {
+        out' = out ++ entry;
+      },
+    };
+  };
+  if res.ok { res.out ++ ")\n" } else { #err(res.err_v) }
+}
+
+/// Renders the `(regions ...)` section.
+///
+/// ## Params
+/// - [m]: Module.
+///
+/// ## Returns
+/// Section text with trailing newline.
+local write_regions_section(m: ZirModule) -> Utf8String {
+  body = loop i {
+    initial .out = "  (regions";
+    while i < m.regions.len;
+    out' = match m.regions[i] {
+      #outOfBounds -> out,
+      reg -> {
+        kind_name = match reg.kind {
+          #function -> "function",
+          #lambda -> "lambda",
+          #gammaBranch -> "gamma-branch",
+          #thetaBody -> "theta-body",
+          #elseBody -> "else-body",
+          #elseHandler -> "else-handler",
+          #parBoolBranch -> "par-bool-branch",
+          #parForkBranch -> "par-fork-branch",
+          #dagChunk -> "dag-chunk",
+        };
+        // Params, nodes, and results lists in that order.
+        lists = "(params"
+          ++ id_list("v", reg.params)
+          ++ ") (nodes"
+          ++ id_list("n", reg.nodes)
+          ++ ") (results"
+          ++ id_list("v", reg.results)
+          ++ "))";
+        out ++ "\n    (r" ++ int_dec_str(i) ++ " (kind " ++ kind_name ++ ") " ++ lists
+      },
+    };
+  }.out;
+  body ++ ")\n"
+}
+
+/// Renders the `(funcs ...)` section.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [it]: StringInterner resolving function names.
+///
+/// ## Returns
+/// Section text with trailing newline.
+local write_funcs_section(m: ZirModule, it: StringInterner) -> Utf8String {
+  body = loop i {
+    initial .out = "  (funcs";
+    while i < m.funcs.len;
+    out' = match m.funcs[i] {
+      #outOfBounds -> out,
+      func -> {
+        name = format_escaped_str(interner_resolve_or_empty(it, func.name));
+        exported = if func.exported then "true" else "false";
+        rest = ") (body r"
+          ++ int_dec_str(func.body)
+          ++ ") (exported "
+          ++ exported
+          ++ ") "
+          ++ format_span(func.span)
+          ++ ")";
+        out ++ "\n    (f" ++ int_dec_str(i) ++ " (name " ++ name ++ rest
+      },
+    };
+  }.out;
+  body ++ ")\n"
+}

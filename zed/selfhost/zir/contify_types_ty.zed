@@ -1,0 +1,297 @@
+//! Iterative structural equality and hashing of [ZirType] used for union-member deduplication.
+//!
+//! Mirrors: crates/zed-zir/src/contify.rs (`ZirTypeRef` `PartialEq` and `Hash`). Both walks use an explicit
+//! stack, so deeply nested types never recurse.
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{sym_id};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+/// Pair of [ZirType] nodes queued for iterative structural comparison.
+///
+/// ## Fields
+/// - [left]: First type operand.
+/// - [right]: Second type operand.
+local struct ZirTypePair { left: ZirType, right: ZirType }
+
+/// Returns `true` iff [ty] is `#unknown`.
+///
+/// ## Params
+/// - [ty]: Type to inspect.
+///
+/// ## Returns
+/// `true` for `#unknown`.
+zir_type_is_unknown(ty: ZirType) -> bool {
+  match ty {
+    #unknown -> true,
+    (#unit | #bool | #int | #rat | #f64 | #f32 | #str | #bytes | #atomAny) -> false,
+    (#atomSym(_) | #state(_) | #tuple(_) | #record(_) | #array(_) | #map(_, _)) -> false,
+    (#set(_) | #range(_) | #func(_, _) | #union(_)) -> false,
+  }
+}
+
+/// Maps each [ZirType] variant to its discriminant tag.
+///
+/// Tags follow the Rust `ZirTypeRef::hash` order. `#atomAny` and `#atomSym` share tag `9` because both are
+/// the Rust `Atom(Option<SymId>)` variant.
+///
+/// ## Params
+/// - [ty]: Type to classify.
+///
+/// ## Returns
+/// Discriminant tag in `0..=18`.
+local zir_type_tag(ty: ZirType) -> int {
+  match ty {
+    #unknown -> 0,
+    #unit -> 1,
+    #bool -> 2,
+    #int -> 3,
+    #rat -> 4,
+    #f64 -> 5,
+    #f32 -> 6,
+    #str -> 7,
+    #bytes -> 8,
+    #atomAny -> 9,
+    #atomSym(_) -> 9,
+    #state(_) -> 10,
+    #tuple(_) -> 11,
+    #record(_) -> 12,
+    #array(_) -> 13,
+    #map(_, _) -> 14,
+    #set(_) -> 15,
+    #range(_) -> 16,
+    #func(_, _) -> 17,
+    #union(_) -> 18,
+  }
+}
+
+/// Pushes the element-wise pairs of equal-length lists [xs] and [ys] onto [stk].
+///
+/// ## Params
+/// - [stk]: Comparison stack.
+/// - [xs]: Left child types.
+/// - [ys]: Right child types.
+///
+/// ## Returns
+/// Stack extended with every `(xs[i], ys[i])`.
+local push_type_pairs(stk: [ZirTypePair], xs: [ZirType], ys: [ZirType]) -> [ZirTypePair] {
+  def_ty: ZirType = #unknown;
+  loop i {
+    initial .out = stk;
+    while i < xs.len;
+    lt = xs[i] else #outOfBounds -> def_ty;
+    rt = ys[i] else #outOfBounds -> def_ty;
+    out' = out.push(ZirTypePair(left: lt, right: rt));
+  }.out
+}
+
+/// Compares the field names of equal-length record field lists and pushes their type pairs onto [stk].
+///
+/// ## Params
+/// - [stk]: Comparison stack.
+/// - [xs]: Left record fields.
+/// - [ys]: Right record fields.
+///
+/// ## Returns
+/// `(next_stk, names_match)`.
+local push_record_pairs(stk: [ZirTypePair], xs: [ZirRecordField], ys: [ZirRecordField]) -> (
+  [ZirTypePair],
+  bool,
+) {
+  def_rf: ZirRecordField = ZirRecordField(field: sym_id(0), ty: #unknown);
+  res = loop i {
+    initial .out = stk;
+    initial .ok = true;
+    while i < xs.len && ok;
+    lf = xs[i] else #outOfBounds -> def_rf;
+    rf = ys[i] else #outOfBounds -> def_rf;
+    if lf.field.raw != rf.field.raw {
+      ok' = false;
+    } else {
+      out' = out.push(ZirTypePair(left: lf.ty, right: rf.ty));
+    };
+  };
+  (res.out, res.ok)
+}
+
+/// Compares the payloads of two types with the same tag and pushes their child pairs onto [rest].
+///
+/// ## Params
+/// - [rest]: Comparison stack after popping the pair.
+/// - [lt]: Left type.
+/// - [rt]: Right type, with the same tag as [lt].
+///
+/// ## Returns
+/// `(next_stk, ok)`, where `ok` is `false` when payloads or arities differ.
+local eq_step_same_tag(rest: [ZirTypePair], lt: ZirType, rt: ZirType) -> ([ZirTypePair], bool) {
+  match lt {
+    #atomAny -> match rt { #atomAny -> (rest, true), _ -> (rest, false) },
+    #atomSym(sa) -> match rt { #atomSym(sb) -> (rest, sa.raw == sb.raw), _ -> (rest, false) },
+    #state(sa) -> match rt { #state(sb) -> (rest, sa.raw == sb.raw), _ -> (rest, false) },
+    #array(ea) -> match rt {
+      #array(eb) -> (rest.push(ZirTypePair(left: ea, right: eb)), true),
+      _ -> (rest, false),
+    },
+    #set(ea) -> match rt {
+      #set(eb) -> (rest.push(ZirTypePair(left: ea, right: eb)), true),
+      _ -> (rest, false),
+    },
+    #range(ea) -> match rt {
+      #range(eb) -> (rest.push(ZirTypePair(left: ea, right: eb)), true),
+      _ -> (rest, false),
+    },
+    #map(ka, va) -> match rt {
+      #map(kb, vb) -> (
+        rest.push(ZirTypePair(left: ka, right: kb)).push(ZirTypePair(left: va, right: vb)),
+        true,
+      ),
+      _ -> (rest, false),
+    },
+    #tuple(xa) -> match rt {
+      #tuple(xb) -> if xa.len != xb.len { (rest, false) } else { (push_type_pairs(rest, xa, xb), true) },
+      _ -> (rest, false),
+    },
+    #union(xa) -> match rt {
+      #union(xb) -> if xa.len != xb.len { (rest, false) } else { (push_type_pairs(rest, xa, xb), true) },
+      _ -> (rest, false),
+    },
+    #record(fa) -> match rt {
+      #record(fb) -> if fa.len != fb.len { (rest, false) } else { push_record_pairs(rest, fa, fb) },
+      _ -> (rest, false),
+    },
+    #func(pa, ra) -> match rt {
+      #func(pb, rb) -> if pa.len != pb.len || ra.len != rb.len { (rest, false) } else {
+        (push_type_pairs(push_type_pairs(rest, pa, pb), ra, rb), true)
+      },
+      _ -> (rest, false),
+    },
+    (#unknown | #unit | #bool | #int | #rat | #f64 | #f32 | #str | #bytes) -> (rest, true),
+  }
+}
+
+/// Returns `true` iff [a] and [b] are structurally identical types.
+///
+/// Mirrors `ZirTypeRef::eq` (the derived `ZirType` equality). Runs in `O(min(|a|, |b|))` with an explicit
+/// stack.
+///
+/// ## Params
+/// - [a]: Left type.
+/// - [b]: Right type.
+///
+/// ## Returns
+/// `true` iff [a] equals [b].
+zir_type_ref_eq(a: ZirType, b: ZirType) -> bool {
+  empty_stk: [ZirTypePair] = [];
+  def_pair: ZirTypePair = ZirTypePair(left: #unknown, right: #unknown);
+  loop {
+    initial stk: [ZirTypePair] = [ZirTypePair(left: a, right: b)];
+    initial .eq = true;
+    while stk.len > 0 && eq;
+    (rest, pair) = stk.pop() else #empty -> (empty_stk, def_pair);
+    if zir_type_tag(pair.left) != zir_type_tag(pair.right) {
+      eq' = false;
+      stk' = rest;
+    } else {
+      (next_stk, step_ok) = eq_step_same_tag(rest, pair.left, pair.right);
+      stk' = next_stk;
+      eq' = step_ok;
+    };
+  }.eq
+}
+
+/// Pushes [items] onto [stk] in reverse order, so popping visits them left to right.
+///
+/// ## Params
+/// - [stk]: Hashing stack.
+/// - [items]: Child types in forward order.
+///
+/// ## Returns
+/// Extended stack.
+local push_rev(stk: [ZirType], items: [ZirType]) -> [ZirType] {
+  def_ty: ZirType = #unknown;
+  n = items.len;
+  loop i {
+    initial .out = stk;
+    while i < n;
+    t = items[n - 1 - i] else #outOfBounds -> def_ty;
+    out' = out.push(t);
+  }.out
+}
+
+/// Hashes the field names of [fields] in reverse order and pushes each field type onto [stk].
+///
+/// Mirrors the `Record` arm of `ZirTypeRef::hash`, which hashes each name as it pushes the field type.
+///
+/// ## Params
+/// - [h]: Running hasher.
+/// - [stk]: Hashing stack.
+/// - [fields]: Record fields in forward order.
+///
+/// ## Returns
+/// `(next_hasher, next_stk)`.
+local hash_record_fields(h: Hasher, stk: [ZirType], fields: [ZirRecordField]) -> (Hasher, [ZirType]) {
+  def_rf: ZirRecordField = ZirRecordField(field: sym_id(0), ty: #unknown);
+  n = fields.len;
+  res = loop i {
+    initial .hh = h;
+    initial .out = stk;
+    while i < n;
+    rf = fields[n - 1 - i] else #outOfBounds -> def_rf;
+    hh' = hh.write_u64(rf.field.raw);
+    out' = out.push(rf.ty);
+  };
+  (res.hh, res.out)
+}
+
+/// Feeds one type node into [h] and pushes its children onto [stk].
+///
+/// ## Params
+/// - [h]: Running hasher.
+/// - [stk]: Hashing stack after popping [cur].
+/// - [cur]: Current type node.
+///
+/// ## Returns
+/// `(next_hasher, next_stk)`.
+local hash_step(h: Hasher, stk: [ZirType], cur: ZirType) -> (Hasher, [ZirType]) {
+  h0 = h.write_tag(zir_type_tag(cur));
+  match cur {
+    #atomAny -> (h0.write_tag(0), stk),
+    #atomSym(s) -> (h0.write_tag(1).write_u64(s.raw), stk),
+    #state(s) -> (h0.write_u64(s.raw), stk),
+    #tuple(xs) -> (h0.write_u64(xs.len), push_rev(stk, xs)),
+    #record(fs) -> hash_record_fields(h0.write_u64(fs.len), stk, fs),
+    #array(e) -> (h0, stk.push(e)),
+    #map(k, v) -> (h0, stk.push(v).push(k)),
+    #set(e) -> (h0, stk.push(e)),
+    #range(e) -> (h0, stk.push(e)),
+    #func(ps, rs) -> (h0.write_u64(ps.len).write_u64(rs.len), push_rev(push_rev(stk, rs), ps)),
+    #union(xs) -> (h0.write_u64(xs.len), push_rev(stk, xs)),
+    (#unknown | #unit | #bool | #int | #rat | #f64 | #f32 | #str | #bytes) -> (h0, stk),
+  }
+}
+
+/// Computes the structural hash of [ty] as a hex string, usable as a map key.
+///
+/// Mirrors `ZirTypeRef::hash`. Types equal under [zir_type_ref_eq] always get the same key.
+///
+/// ## Params
+/// - [ty]: Type to hash.
+///
+/// ## Returns
+/// Lowercase hex digest of the structural walk.
+zir_type_ref_hash(ty: ZirType) -> Utf8String {
+  empty_stk: [ZirType] = [];
+  def_ty: ZirType = #unknown;
+  fin = loop {
+    initial .h = hasher_new(#type);
+    initial stk: [ZirType] = [ty];
+    while stk.len > 0;
+    (rest, cur) = stk.pop() else #empty -> (empty_stk, def_ty);
+    (nh, ns) = hash_step(h, rest, cur);
+    h' = nh;
+    stk' = ns;
+  }.h;
+  fin.finish.to_hex
+}

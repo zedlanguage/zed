@@ -1,0 +1,306 @@
+//! Type-aware `PrimOp` aliasing and failure-atom forwarding predicates shared by `zir.share_analyze` and
+//! `zir.share_verify_nodes`.
+//!
+//! Mirrors: crates/zed-zir/src/share_prim.rs
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{ValueId};
+
+/// Classifies whether operand [slot] of [op] statically aliases with, or stores values into or out of, [op]'s
+/// output.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+/// - [slot]: Zero-based operand slot.
+///
+/// ## Returns
+/// `true` when the operand can alias the output.
+prim_aliases_slot(op: PrimOp, slot: int) -> bool = if prim_is_non_aliasing_scalar(op) { false } else {
+  match op {
+    // Persistent updates alias the base container and the stored element.
+    #arraySet -> slot == 0 || slot == 2,
+    #writeHoleSlot -> slot == 0 || slot == 2,
+    #boxAllocZeroed -> slot >= 1,
+    #joinDiff -> slot == 0 || slot == 1,
+    #seqSort -> slot == 0 || slot >= 2,
+    #seqSliceByKey -> slot == 0 || slot >= 4,
+    // Projections alias only their base operand.
+    #arrayGet -> slot == 0,
+    #arraySlice -> slot == 0,
+    #seqSlice -> slot == 0,
+    #mapGet -> slot == 0,
+    #mapRemove -> slot == 0,
+    #setRemove -> slot == 0,
+    #setDiff -> slot == 0,
+    #bytesSlice -> slot == 0,
+    #strSlice -> slot == 0,
+    _ -> prim_aliases_every_slot(op),
+  }
+};
+
+/// Returns `true` for constructors, wrappers, and combinators whose every operand aliases the output.
+///
+/// ## Params
+/// - [op]: Primitive operation (not covered by the per-slot arms of [prim_aliases_slot]).
+///
+/// ## Returns
+/// `true` when every operand can alias the output.
+local prim_aliases_every_slot(op: PrimOp) -> bool = match op {
+  #tupleMake -> true,
+  #tupleGet(_) -> true,
+  #arrayMake -> true,
+  #arrayPush -> true,
+  #arrayPop -> true,
+  #arrayConcat -> true,
+  #recordMake -> true,
+  #recordGet(_) -> true,
+  #recordWith(_) -> true,
+  #mapMake -> true,
+  #mapSet -> true,
+  #mapKeys -> true,
+  #mapValues -> true,
+  #mapInverse -> true,
+  #mapImage -> true,
+  #setMake -> true,
+  #setInsert -> true,
+  #setUnion -> true,
+  #setInter -> true,
+  #atomWrap(_) -> true,
+  #atomPayload -> true,
+  #bytesConcat -> true,
+  #reindex -> true,
+  #group -> true,
+  #discard -> true,
+  #classes -> true,
+  #seqMake -> true,
+  #seqConcat -> true,
+  #seqChunkBy -> true,
+  #seqOrderedValues -> true,
+  #prefixScan -> true,
+  #join3 -> true,
+  #joinNWay -> true,
+  _ -> false,
+};
+
+/// Returns `true` for scalar, comparison, length, and query primitives that never alias.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// `true` when no operand can alias the output.
+local prim_is_non_aliasing_scalar(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #div -> true,
+  #mod -> true,
+  #neg -> true,
+  #abs -> true,
+  #pow -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #shl -> true,
+  #shr -> true,
+  _ -> prim_is_non_aliasing_query(op),
+};
+
+/// Returns `true` for the length, membership, byte/string, range, and atom-test primitives (second half of
+/// [prim_is_non_aliasing_scalar]).
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// `true` when no operand can alias the output.
+local prim_is_non_aliasing_query(op: PrimOp) -> bool = match op {
+  #arrayLen -> true,
+  #mapLen -> true,
+  #mapContains -> true,
+  #setLen -> true,
+  #setContains -> true,
+  #bytesMake -> true,
+  #bytesLen -> true,
+  #bytesGet -> true,
+  #strFromCodepoint -> true,
+  #strCharAt -> true,
+  #strByteAt -> true,
+  #strLen -> true,
+  #strByteLen -> true,
+  #strBytes -> true,
+  #strFromBytes -> true,
+  #castToF64 -> true,
+  #castToF32 -> true,
+  #castF32ToStr -> true,
+  #strCodepoints -> true,
+  #strSplit -> true,
+  #strLower -> true,
+  #strUpper -> true,
+  #strTrim -> true,
+  #rangeMake(_) -> true,
+  #rangeMakeOpen -> true,
+  #rangeLen -> true,
+  #rangeGet -> true,
+  #rangeContains -> true,
+  #rangeSlice -> true,
+  #seqRangeSummary -> true,
+  #atomTag -> true,
+  #atomIs(_) -> true,
+  #isAnyAtom -> true,
+  _ -> false,
+};
+
+/// Checks whether [val]'s static `ZirType`, with nested `#union` arms flattened iteratively, matches [pred].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [val]: Value whose edge fact is inspected (a missing fact yields `false`).
+/// - [pred]: Predicate on non-union types.
+///
+/// ## Returns
+/// `true` iff some flattened arm satisfies [pred].
+local value_type_any(m: ZirModule, val: ValueId, pred: ZirType -> bool) -> bool {
+  start: [ZirType] = match zir_edge_fact(m, val) { #some(f) -> [f.ty], #none -> [] };
+  (hit, _stack) = loop step {
+    initial found = false;
+    initial stack = start;
+    while !found && stack.len > 0;
+    // Pop the last type; unions push their arms, other types are tested against the predicate.
+    empty_t: [ZirType] = [];
+    (rest, cur) = stack.pop() else #empty -> (empty_t, #unit);
+    (f2, s2) = match cur {
+      #union(arms) -> (
+        false,
+        loop j {
+          initial acc = rest;
+          while j < arms.len;
+          acc' = acc.push(arms[j] else #outOfBounds -> #unit);
+          acc
+        },
+      ),
+      _ -> (pred(cur), rest),
+    };
+    found' = f2;
+    stack' = s2;
+    (found, stack)
+  };
+  hit
+}
+
+/// Returns `true` when [val] may hold a heap-allocated string (`#str`, `#unknown`, or a union).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [val]: Value to inspect.
+///
+/// ## Returns
+/// `true` iff some type arm is `#str` or `#unknown`.
+value_may_be_str(m: ZirModule, val: ValueId) -> bool = value_type_any(
+  m,
+  val,
+  ty -> match ty { #str -> true, #unknown -> true, _ -> false },
+);
+
+/// Returns `true` when [val] may hold a persistent set (`#set(_)`, `#unknown`, or a union).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [val]: Value to inspect.
+///
+/// ## Returns
+/// `true` iff some type arm is `#set` or `#unknown`.
+value_may_be_set(m: ZirModule, val: ValueId) -> bool = value_type_any(
+  m,
+  val,
+  ty -> match ty { #set(_) -> true, #unknown -> true, _ -> false },
+);
+
+/// Returns `true` when [val] may hold a payload-bearing failure atom (`#atomAny`, `#unknown`, or a union
+/// containing either).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [val]: Value to inspect.
+///
+/// ## Returns
+/// `true` iff some type arm is the wildcard atom or `#unknown`.
+value_may_hold_payload_atom(m: ZirModule, val: ValueId) -> bool = value_type_any(
+  m,
+  val,
+  ty -> match ty { #atomAny -> true, #unknown -> true, _ -> false },
+);
+
+/// Returns `true` when [val] may hold a callback closure (`#func`, `#unknown`, or a union).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [val]: Value to inspect.
+///
+/// ## Returns
+/// `true` iff some type arm is `#func` or `#unknown`.
+value_may_be_function(m: ZirModule, val: ValueId) -> bool = value_type_any(
+  m,
+  val,
+  ty -> match ty { #func(_, _) -> true, #unknown -> true, _ -> false },
+);
+
+/// Type-aware aliasing check for operand [slot] of [op] with output [out].
+///
+/// Covers static aliasing ([prim_aliases_slot]), `#add` rope concatenation on strings, `#mapGet` on a set
+/// returning the key, callback operands of `#seqSort`/`#seqSliceByKey`/`#joinDiff`, and failure-atom
+/// forwarding on every primitive except the five atom predicates.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [op]: Primitive operation.
+/// - [inputs]: Node input values.
+/// - [out]: Node output value.
+/// - [slot]: Operand slot.
+///
+/// ## Returns
+/// `true` when operand [slot] may alias [out].
+prim_slot_aliases(
+  m: ZirModule,
+  op: PrimOp,
+  inputs: [ValueId],
+  out: ValueId,
+  slot: int,
+) -> bool = if prim_aliases_slot(op, slot) { true } else if slot < 0 || slot >= inputs.len { false } else {
+  inp = get_int(inputs, slot, -1);
+  is_add = match op { #add -> true, _ -> false };
+  is_map_get = match op { #mapGet -> true, _ -> false };
+  takes_callback = match op { #seqSort -> true, #seqSliceByKey -> true, #joinDiff -> true, _ -> false };
+  // The five atom predicates inspect a failure atom without forwarding it.
+  is_atom_pred = match op {
+    #eq -> true,
+    #ne -> true,
+    #atomTag -> true,
+    #atomIs(_) -> true,
+    #isAnyAtom -> true,
+    _ -> false,
+  };
+  if is_add && (value_may_be_str(m, inp) || value_may_be_str(m, out)) { true } else if is_map_get
+    && slot == 1
+    && inputs.len > 0
+    && value_may_be_set(m, get_int(inputs, 0, -1)) { true } else if takes_callback
+    && value_may_be_function(m, inp) { true } else { !is_atom_pred && value_may_hold_payload_atom(m, inp) }
+};

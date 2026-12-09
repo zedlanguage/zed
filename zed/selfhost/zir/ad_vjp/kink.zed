@@ -1,0 +1,276 @@
+//! Reverse-mode non-smooth kink rules for `Abs`, `Min`, and `Max` with exact 4-case IEEE `NaN` propagation
+//! and `#notDifferentiable` / `#zeroSubgradient` handling (`zed/selfhost/zir/ad_vjp/kink.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/kink.rs 1-to-1, delegating `min`/`max` rules to
+//! [zir.ad_vjp.kink_minmax].
+
+import zir.ad_jvp.shared.{
+  ScalarCarrier,
+  scalar_carrier_is_float,
+  scalar_carrier_to_zir_type,
+  scalar_carrier_zero_const,
+};
+
+import zir.builder.{param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ad_vjp.builder.{
+  vb_create_region,
+  vb_emit_const_ty,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_expect_1,
+  vb_expect_2,
+  vb_set_region_results,
+};
+
+import zir.ad_vjp.cotan.{
+  CotanMap,
+  cotan_is_zero_or_unit,
+  cotan_map_add_contrib,
+  cotan_map_get_with_ty,
+  materialize_cotan,
+};
+
+import zir.ad_vjp.kink_minmax.{
+  MinMaxVjpOut,
+  emit_kink_val,
+  emit_minmax_vjp_raw,
+  emit_primal_minmax,
+  kink_out_ty,
+};
+
+import zir.ad_vjp.op_ctx.{VjpCotanRes, require_diff_input};
+
+import zir.ad_vjp.state.{RevCtx, VjpState, rev_ctx_primal};
+
+import span.types.{Span};
+
+/// Emits reverse-mode `Abs(x)` preserving IEEE `NaN` and `#notDifferentiable` at `x == 0`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rcx]: active [RevCtx].
+/// - [orig_nid]: original `Abs` `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_inputs]: original operand `ValueId` slice (expects 1 input).
+/// - [orig_out]: original `Abs` output `ValueId`.
+/// - [cotans]: active [CotanMap].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+emit_abs_vjp(
+  st: VjpState,
+  rcx: RevCtx,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  orig_inputs: [int],
+  orig_out: int,
+  cotans: CotanMap,
+  span: Span,
+) -> VjpCotanRes {
+  ex = vb_expect_1(st.builder, orig_inputs, orig_nid, "Abs expects 1 input");
+  st0 = st with { builder = ex.b };
+  orig_x = ex.val;
+  match require_diff_input(st0, orig_x, orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> {
+      got = cotan_map_get_with_ty(cotans, st0, orig_out, scalar_carrier_to_zir_type(carrier));
+      u = got[0];
+      u_ty = got[1];
+      if cotan_is_zero_or_unit(u) {
+        st1 = st0 with {
+          stats = st0.stats with { zero_cotangents_elided = st0.stats.zero_cotangents_elided + 1 },
+        };
+        #ok((st1, cotans))
+      } else {
+        px = rev_ctx_primal(rcx, orig_x);
+        mat = materialize_cotan(st0.builder, rcx.rev_rid, u, u_ty, span);
+        uv = mat.val;
+        out_ty = kink_out_ty(st0, carrier, u_ty);
+        st1 = st0 with {
+          builder = mat.b,
+          stats = st0.stats with { kinks_guarded = st0.stats.kinks_guarded + 1 },
+        };
+        base_ty = scalar_carrier_to_zir_type(carrier);
+        zero = vb_emit_const_ty(st1.builder, rcx.rev_rid, scalar_carrier_zero_const(carrier), base_ty, span);
+        is_pos = vb_emit_prim_ty(zero.b, rcx.rev_rid, #gt, [px, zero.val], #bool, span);
+        specs = [param_spec_typed(#none, base_ty), param_spec_typed(#none, u_ty)];
+        r_np = vb_create_region(is_pos.b, #gammaBranch, specs);
+        r_pos = vb_create_region(r_np.b, #gammaBranch, specs);
+        np_p = vb_expect_2(r_pos.b, r_np.params, orig_nid, "Abs nonpos params");
+        pos_p = vb_expect_2(np_p[0], r_pos.params, orig_nid, "Abs pos params");
+        // For `x > 0`, `d(|x|)/dx = +1`, forwarding `u` directly.
+        b1 = vb_set_region_results(pos_p[0], r_pos.rid, [pos_p[2]]);
+        st2 = st1 with { builder = b1 };
+        np_res = emit_abs_nonpos(st2, r_np.rid, orig_nid, carrier, np_p[1], np_p[2], u_ty, out_ty, span);
+        b2 = vb_set_region_results(np_res[0].builder, r_np.rid, [np_res[1]]);
+        g = vb_emit_gamma(
+          b2,
+          rcx.rev_rid,
+          is_pos.val,
+          [px, uv],
+          [r_np.rid, r_pos.rid],
+          [edge_fact_typed(out_ty)],
+          span,
+        );
+        dx_out = vb_expect_1(g.b, g.vals, orig_nid, "Abs gamma output");
+        st3 = np_res[0] with { builder = dx_out.b };
+        #ok(cotan_map_add_contrib(cotans, st3, rcx.rev_rid, orig_x, #val(dx_out.val), out_ty, span))
+      }
+    },
+  }
+}
+
+/// Emits the `x < 0` (`-u`) vs `x == 0` / `NaN` nested `Gamma` for reverse `Abs`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [parent]: enclosing non-positive branch `RegionId`.
+/// - [orig_nid]: original `Abs` `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [px]: primal input `ValueId`.
+/// - [uv]: output cotangent `ValueId`.
+/// - [u_ty]: output cotangent [ZirType].
+/// - [out_ty]: kink output [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, branch_result_val)`.
+local emit_abs_nonpos(
+  st: VjpState,
+  parent: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  px: int,
+  uv: int,
+  u_ty: ZirType,
+  out_ty: ZirType,
+  span: Span,
+) -> (VjpState, int) {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  zero = vb_emit_const_ty(st.builder, parent, scalar_carrier_zero_const(carrier), base_ty, span);
+  is_neg = vb_emit_prim_ty(zero.b, parent, #lt, [px, zero.val], #bool, span);
+  specs = [param_spec_typed(#none, base_ty), param_spec_typed(#none, u_ty)];
+  r_zn = vb_create_region(is_neg.b, #gammaBranch, specs);
+  r_neg = vb_create_region(r_zn.b, #gammaBranch, specs);
+  zn_p = vb_expect_2(r_neg.b, r_zn.params, orig_nid, "Abs zn params");
+  neg_p = vb_expect_2(zn_p[0], r_neg.params, orig_nid, "Abs neg params");
+  // For `x < 0`, `d(|x|)/dx = -1`, negating `u`.
+  neg_v = vb_emit_prim_ty(neg_p[0], r_neg.rid, #neg, [neg_p[2]], out_ty, span);
+  b1 = vb_set_region_results(neg_v.b, r_neg.rid, [neg_v.val]);
+  st1 = st with { builder = b1 };
+  zn_res = emit_abs_zero_or_nan(st1, r_zn.rid, orig_nid, carrier, zn_p[1], zn_p[2], u_ty, out_ty, span);
+  b2 = vb_set_region_results(zn_res[0].builder, r_zn.rid, [zn_res[1]]);
+  g = vb_emit_gamma(b2, parent, is_neg.val, [px, uv], [r_zn.rid, r_neg.rid], [edge_fact_typed(out_ty)], span);
+  (zn_res[0] with { builder = g.b }, g.vals[0] else #outOfBounds -> uv)
+}
+
+/// Distinguishes `x == 0` (kink) from IEEE `NaN` (`x + u`) for reverse `Abs`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [parent]: enclosing zero/NaN branch `RegionId`.
+/// - [orig_nid]: original `Abs` `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [px]: primal input `ValueId`.
+/// - [uv]: output cotangent `ValueId`.
+/// - [u_ty]: output cotangent [ZirType].
+/// - [out_ty]: kink output [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, leaf_result_val)`.
+local emit_abs_zero_or_nan(
+  st: VjpState,
+  parent: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  px: int,
+  uv: int,
+  u_ty: ZirType,
+  out_ty: ZirType,
+  span: Span,
+) -> (VjpState, int) = if !scalar_carrier_is_float(carrier) {
+  emit_kink_val(st, parent, carrier, out_ty, span)
+} else {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  zero = vb_emit_const_ty(st.builder, parent, scalar_carrier_zero_const(carrier), base_ty, span);
+  is_zero = vb_emit_prim_ty(zero.b, parent, #eq, [px, zero.val], #bool, span);
+  specs = [param_spec_typed(#none, base_ty), param_spec_typed(#none, u_ty)];
+  r_nan = vb_create_region(is_zero.b, #gammaBranch, specs);
+  r_zero = vb_create_region(r_nan.b, #gammaBranch, specs);
+  nan_p = vb_expect_2(r_zero.b, r_nan.params, orig_nid, "Abs NaN params");
+  // For IEEE `NaN`, preserve `NaN` payload via `x + u`.
+  nan_v = vb_emit_prim_ty(nan_p[0], r_nan.rid, #add, [nan_p[1], nan_p[2]], out_ty, span);
+  b1 = vb_set_region_results(nan_v.b, r_nan.rid, [nan_v.val]);
+  st1 = st with { builder = b1 };
+  kv = emit_kink_val(st1, r_zero.rid, carrier, out_ty, span);
+  b2 = vb_set_region_results(kv[0].builder, r_zero.rid, [kv[1]]);
+  g = vb_emit_gamma(
+    b2,
+    parent,
+    is_zero.val,
+    [px, uv],
+    [r_nan.rid, r_zero.rid],
+    [edge_fact_typed(out_ty)],
+    span,
+  );
+  (kv[0] with { builder = g.b }, g.vals[0] else #outOfBounds -> uv)
+};
+
+/// Re-exports [emit_minmax_vjp_raw] from [zir.ad_vjp.kink_minmax].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rev_rid]: destination reverse `RegionId`.
+/// - [orig_nid]: original `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [pa]: primal left operand.
+/// - [pb]: primal right operand.
+/// - [uv]: output cotangent `ValueId`.
+/// - [u_ty]: output cotangent [ZirType].
+/// - [is_max]: `true` for `max`, `false` for `min`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [MinMaxVjpOut] carrying `(st, da, db, out_ty)`.
+kink_emit_minmax_vjp_raw(
+  st: VjpState,
+  rev_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  pa: int,
+  pb: int,
+  uv: int,
+  u_ty: ZirType,
+  is_max: bool,
+  span: Span,
+) -> MinMaxVjpOut = emit_minmax_vjp_raw(st, rev_rid, orig_nid, carrier, pa, pb, uv, u_ty, is_max, span);
+
+/// Re-exports [emit_primal_minmax] from [zir.ad_vjp.kink_minmax].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [region]: enclosing `RegionId`.
+/// - [orig_nid]: original `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [pa]: primal left operand.
+/// - [pb]: primal right operand.
+/// - [is_max]: `true` for `max`, `false` for `min`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, primal_result_val)`.
+kink_emit_primal_minmax(
+  st: VjpState,
+  region: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  pa: int,
+  pb: int,
+  is_max: bool,
+  span: Span,
+) -> (VjpState, int) = emit_primal_minmax(st, region, orig_nid, carrier, pa, pb, is_max, span);

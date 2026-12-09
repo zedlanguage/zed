@@ -1,0 +1,214 @@
+//! Module-wide §2.4.1 outcome-conditioned argument restitution analysis and summary queries.
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes.rs
+//!
+//! [analyze_outcomes] solves independent two-point per-parameter rows (`Present < Spent`) over
+//! `(region, return_discriminant)` in `O(P · (V + E))` time, never enumerating the `2^P` parameter subsets,
+//! and publishes one [FuncOutcomeSummary] per function. The per-SCC solver lives in `rc_outcomes_scc`, the
+//! callee restitution map in `rc_outcomes_map`, and the types in `rc_outcomes_types`.
+
+import ds.bitset.{BitSet};
+
+import intern.interner.{SymId, sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.error.{ZirError};
+
+import zir.ir.{FuncDef, ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.ir_ids.{NodeId};
+
+import zir.rc_borrow.{BorrowPlan};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_liveness.tree_build.{def_empty_node};
+
+import zir.rc_outcomes_atoms.{AtomSet, build_call_graph_sccs, scc_worklist_with_capacity};
+
+import zir.rc_outcomes_prim.{extract_prim_untouched, zir_type_is_non_atom};
+
+import zir.rc_outcomes_scc.{OutcomeCtx, solve_scc_outcomes};
+
+import zir.rc_outcomes_sets.{compute_region_atom_sets};
+
+import zir.rc_outcomes_types.{
+  FuncOutcomeSummary,
+  ModuleOutcomes,
+  func_outcome_is_param_untouched,
+  func_outcome_untouched_tags_for_param,
+  module_outcomes_func_summary,
+};
+
+/// Returns `true` when bit [slot] is set in a 64-bit primitive untouched [mask].
+///
+/// ## Params
+/// - [mask]: Primitive untouched-operand bitmask.
+/// - [slot]: Operand slot.
+///
+/// ## Returns
+/// `true` iff `0 <= slot < 64` and the bit is set.
+local mask_has_slot(mask: int, slot: int) -> bool = slot >= 0 && slot < 64 && bitAnd(mask, shl(1, slot)) != 0;
+
+/// Returns `true` when operand [slot] of call or primitive [nid] is untouched whenever [nid] returns [tag].
+///
+/// Mirrors `ModuleOutcomes::is_node_slot_untouched`.
+///
+/// ## Params
+/// - [mo]: Computed [ModuleOutcomes].
+/// - [m]: Target [ZirModule].
+/// - [nid]: Call or primitive node.
+/// - [slot]: Operand slot index.
+/// - [tag]: Failure atom symbol.
+///
+/// ## Returns
+/// `true` iff the slot is proven untouched on [tag]; `false` for any other node kind.
+module_outcomes_is_node_slot_untouched(
+  mo: ModuleOutcomes,
+  m: ZirModule,
+  nid: NodeId,
+  slot: int,
+  tag: SymId,
+) -> bool {
+  node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+  if nid < 0 || nid >= m.nodes.len { false } else {
+    match node.kind {
+      #prim(_) -> match extract_prim_untouched(m, nid) {
+        #some((prim_tag, mask)) -> prim_tag.raw == tag.raw && mask_has_slot(mask, slot),
+        #none -> false,
+      },
+      #apply(#direct(fid)) -> match module_outcomes_func_summary(mo, fid) {
+        #some(s) -> func_outcome_is_param_untouched(s, slot, tag),
+        #none -> false,
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Returns every failure atom tag on which operand [slot] of [nid] is proven untouched.
+///
+/// Mirrors `ModuleOutcomes::node_untouched_tags`.
+///
+/// ## Params
+/// - [mo]: Computed [ModuleOutcomes].
+/// - [m]: Target [ZirModule].
+/// - [nid]: Call or primitive node.
+/// - [slot]: Operand slot index.
+///
+/// ## Returns
+/// Tags sorted by `raw`; empty for any other node kind.
+module_outcomes_node_untouched_tags(mo: ModuleOutcomes, m: ZirModule, nid: NodeId, slot: int) -> [SymId] {
+  empty_s: [SymId] = [];
+  node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+  if nid < 0 || nid >= m.nodes.len { empty_s } else {
+    match node.kind {
+      #prim(_) -> match extract_prim_untouched(m, nid) {
+        #some((prim_tag, mask)) -> if mask_has_slot(mask, slot) { [prim_tag] } else { empty_s },
+        #none -> empty_s,
+      },
+      #apply(#direct(fid)) -> match module_outcomes_func_summary(mo, fid) {
+        #some(s) -> func_outcome_untouched_tags_for_param(s, slot),
+        #none -> empty_s,
+      },
+      _ -> empty_s,
+    }
+  }
+}
+
+/// Returns `(possible_atoms, may_return_unknown_atom)` for node [nid].
+///
+/// Mirrors `ModuleOutcomes::node_possible_atoms`. A primitive that is not a built-in fallible primitive may
+/// still return an unknown atom unless the type of its first output excludes atoms. Missing nodes and other
+/// node kinds report an unknown atom.
+///
+/// ## Params
+/// - [mo]: Computed [ModuleOutcomes].
+/// - [m]: Target [ZirModule].
+/// - [nid]: Node id.
+///
+/// ## Returns
+/// Pair `(atoms_sorted_by_raw, may_return_unknown_atom)`.
+module_outcomes_node_possible_atoms(mo: ModuleOutcomes, m: ZirModule, nid: NodeId) -> ([SymId], bool) {
+  empty_s: [SymId] = [];
+  node = m.nodes[nid] else #outOfBounds -> def_empty_node();
+  if nid < 0 || nid >= m.nodes.len { (empty_s, true) } else {
+    match node.kind {
+      #prim(_) -> match extract_prim_untouched(m, nid) {
+        #some((prim_tag, _)) -> ([prim_tag], false),
+        #none -> {
+          out_non_atom = match zir_node_outputs(m, nid) {
+            #some(outs) -> outs.len > 0
+              && match zir_edge_fact(m, get_int(outs, 0, -1)) {
+                #some(f) -> zir_type_is_non_atom(f.ty),
+                #none -> false,
+              },
+            #none -> false,
+          };
+          (empty_s, !out_non_atom)
+        },
+      },
+      #apply(#direct(fid)) -> match module_outcomes_func_summary(mo, fid) {
+        #some(s) -> (s.possible_atoms, s.may_return_unknown_atom),
+        #none -> (empty_s, true),
+      },
+      _ -> (empty_s, true),
+    }
+  }
+}
+
+/// Computes module-wide §2.4.1 untouched-parameter summaries in `O(P · (V + E))` time.
+///
+/// Builds the call-graph SCC condensation, computes bottom-up region atom sets, publishes each function's
+/// possible atoms with an empty `untouched_by_tag` table, then solves every SCC in callee-first order.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [borrows]: Inferred [BorrowPlan].
+///
+/// ## Returns
+/// [ModuleOutcomes] with one summary per function.
+///
+/// ## Fails
+/// - [#err]: Kept for the Rust `Result` signature; no current path returns an error.
+analyze_outcomes(m: ZirModule, liveness: ModuleLiveness, borrows: BorrowPlan) -> ModuleOutcomes
+  | #err(ZirError) {
+  call_sccs = build_call_graph_sccs(m);
+  region_atoms = compute_region_atom_sets(m, liveness, call_sccs);
+  funcs0 = loop fid {
+    initial .fs: [FuncOutcomeSummary] = [];
+    while fid < m.funcs.len;
+    func = m.funcs[fid]
+      else #outOfBounds -> FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    ra = region_atoms[func.body] else #outOfBounds -> AtomSet(atoms: [], unknown: true);
+    by_tag: Map(int, BitSet) = {};
+    fs' = fs.push(
+      FuncOutcomeSummary(
+        possible_atoms: ra.atoms,
+        may_return_unknown_atom: ra.unknown,
+        untouched_by_tag: by_tag,
+      ),
+    );
+  }.fs;
+  ctx = OutcomeCtx(m:, liveness:, borrows:, region_atoms:, call_sccs:);
+  solved = loop scc_idx {
+    initial .wl = scc_worklist_with_capacity(m.funcs.len);
+    initial .fs = funcs0;
+    while scc_idx < call_sccs.components.len;
+    empty_c: [int] = [];
+    comp = call_sccs.components[scc_idx] else #outOfBounds -> empty_c;
+    (w2, f2) = solve_scc_outcomes(ctx, scc_idx, comp, wl, fs);
+    wl' = w2;
+    fs' = f2;
+  };
+  present = loop i {
+    initial .acc: [bool] = [];
+    while i < solved.fs.len;
+    acc' = acc.push(true);
+  }.acc;
+  ModuleOutcomes(funcs: solved.fs, present:)
+}

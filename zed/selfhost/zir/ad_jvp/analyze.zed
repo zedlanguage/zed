@@ -1,0 +1,377 @@
+//! Strictly iterative $O(V + E)$ reachability pre-passes for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/analyze.zed`).
+//!
+//! Mirrors `collect_target_funcs`, `scan_region_callees`, and `collect_reachable_regions` from
+//! `crates/zed-zir/src/ad_jvp/analyze.rs` 1-to-1. Port/state rejection lives in `zir.ad_jvp.analyze_state`
+//! and interprocedural kink analysis lives in `zir.ad_jvp.analyze_kink`.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/analyze.rs.
+
+import zir.ad_jvp.shared.{jvp_math_catalog_lookup_func};
+
+import zir.ad_jvp.types.{JvpConfig};
+
+import zir.arr.{OptInt, concat_ints};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import zir.par_bool.{zir_par_bool_branches};
+
+import zir.par_fork_io.{zir_dag_schedule_chunks};
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+/// Returns an empty sentinel [Region] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Empty `#function` [Region].
+local empty_reg() -> Region {
+  e: [int] = [];
+  Region(kind: #function, params: e, nodes: e, results: e)
+}
+
+/// Returns a sentinel [FuncDef] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Synthetic empty [FuncDef].
+local empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+
+/// Returns a sentinel [Node] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Synthetic `#returnNode` [Node].
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Pushes every `ElseArm.handler` `RegionId` from [arms] onto [stack].
+///
+/// ## Params
+/// - [stack]: active region stack.
+/// - [arms]: failure handler arms.
+///
+/// ## Returns
+/// Extended region stack.
+local push_else_arm_handlers(stack: [int], arms: [ElseArm]) -> [int] = loop i {
+  initial .out = stack;
+  while i < arms.len;
+  a = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+  out' = out.push(a.handler);
+}.out;
+
+/// Returns every direct child `RegionId` of a node of kind [kind], in the visit order of Rust.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/analyze.rs::for_each_child_region` 1-to-1, returning the children as an
+/// array instead of calling a closure on each.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [kind]: inspected [NodeKind].
+///
+/// ## Returns
+/// Child `RegionId`s; empty for node kinds without child regions or with out-of-range pool spans.
+for_each_child_region(src: ZirModule, kind: NodeKind) -> [int] = match kind {
+  #gamma(branches) -> match zir_region_pool_slice(src, branches) { #none -> [], #some(xs) -> xs },
+  #parBool(_, _, branches) -> match zir_par_bool_branches(src, branches) { #none -> [], #some(xs) -> xs },
+  #parFork(_, _, _, branches) -> match zir_region_pool_slice(src, branches) { #none -> [], #some(xs) -> xs },
+  #dagSchedule(_, chunks, _) -> match zir_dag_schedule_chunks(src, chunks) { #none -> [], #some(xs) -> xs },
+  #theta(body) -> [body],
+  #lambda(ld_body, _, _) -> [ld_body],
+  #elseHandle(ed_body, ed_arms, ed_default) -> {
+    arms: [ElseArm] = match zir_else_arms(src, ed_arms) { #none -> [], #some(xs) -> xs };
+    with_arms = push_else_arm_handlers([ed_body], arms);
+    match ed_default { #none -> with_arms, #some(def_r) -> with_arms.push(def_r) }
+  },
+  _ -> [],
+};
+
+/// Collects functions to differentiate in deterministic ascending `FuncId` order.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/analyze.rs::collect_target_funcs` 1-to-1.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [root]: optional root `FuncId` (`#none` for whole-module JVP).
+/// - [config]: active [JvpConfig].
+///
+/// ## Returns
+/// Sorted dense array of target `FuncId`s.
+collect_target_funcs(src: ZirModule, root: OptInt, config: JvpConfig) -> [int] = match root {
+  #none -> loop i {
+    initial .out: [int] = [];
+    while i < src.funcs.len;
+    out' = out.push(i);
+  }.out,
+  #some(root_fid) -> {
+    vis0 = set_bool(fill_bools(src.funcs.len, false), root_fid, true);
+    // Drain function queue iteratively, scanning each non-catalog function body.
+    st = loop {
+      initial .visited = vis0;
+      initial fqueue: [int] = [root_fid];
+      while fqueue.len > 0;
+      popped = match fqueue.pop() { #empty -> (fqueue, -1), pair -> pair };
+      fid = popped[1];
+      fq1 = popped[0];
+      is_catalog = match jvp_math_catalog_lookup_func(config.math, fid) { #none -> false, #some(_) -> true };
+      if fid >= 0 && fid < src.funcs.len && !is_catalog {
+        fdef = src.funcs[fid] else #outOfBounds -> empty_func();
+        step = drain_func_regions(src, fdef.body, config, visited, fq1);
+        visited' = step[0];
+        fqueue' = step[1];
+      } else {
+        fqueue' = fq1;
+      };
+    };
+    // Collect marked FuncIds in deterministic ascending order.
+    loop i {
+      initial .out: [int] = [];
+      while i < st.visited.len;
+      keep = st.visited[i] else #outOfBounds -> false;
+      out' = if keep then out.push(i) else out;
+    }.out
+  },
+};
+
+/// Drains all nested regions reachable from [body_rid] collecting direct non-catalog callees.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [body_rid]: entry region of a reachable function.
+/// - [config]: active [JvpConfig].
+/// - [visited]: visited-function bitmap.
+/// - [fqueue]: pending function queue.
+///
+/// ## Returns
+/// Updated `(visited, fqueue)` pair.
+local drain_func_regions(
+  src: ZirModule,
+  body_rid: int,
+  config: JvpConfig,
+  visited: [bool],
+  fqueue: [int],
+) -> ([bool], [int]) {
+  st = loop {
+    initial .vis = visited;
+    initial .fq = fqueue;
+    initial rstack: [int] = [body_rid];
+    while rstack.len > 0;
+    popped = match rstack.pop() { #empty -> (rstack, -1), pair -> pair };
+    step = scan_region_callees(src, popped[1], config, vis, fq, popped[0]);
+    vis' = step[0];
+    fq' = step[1];
+    rstack' = step[2];
+  };
+  (st.vis, st.fq)
+}
+
+/// Scans all nodes inside [rid] pushing child regions and newly discovered direct callees.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [rid]: current `RegionId`.
+/// - [config]: active [JvpConfig].
+/// - [visited]: visited-function bitmap.
+/// - [fqueue]: function BFS queue.
+/// - [rstack]: nested region traversal stack.
+///
+/// ## Returns
+/// Updated `(visited, fqueue, rstack)` triple.
+local scan_region_callees(
+  src: ZirModule,
+  rid: int,
+  config: JvpConfig,
+  visited: [bool],
+  fqueue: [int],
+  rstack: [int],
+) -> ([bool], [int], [int]) = if rid < 0 || rid >= src.regions.len { (visited, fqueue, rstack) } else {
+  reg = src.regions[rid] else #outOfBounds -> empty_reg();
+  st = loop i {
+    initial .vis = visited;
+    initial .fq = fqueue;
+    initial .rs = rstack;
+    while i < reg.nodes.len;
+    nid = reg.nodes[i] else #outOfBounds -> -1;
+    if nid >= 0 && nid < src.nodes.len {
+      n = src.nodes[nid] else #outOfBounds -> empty_node();
+      next = scan_one_node_callees(src, n, config, vis, fq, rs);
+      vis' = next[0];
+      fq' = next[1];
+      rs' = next[2];
+    };
+  };
+  (st.vis, st.fq, st.rs)
+};
+
+/// Inspects a single [Node] for direct non-catalog callees and child regions.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [n]: inspected [Node].
+/// - [config]: active [JvpConfig].
+/// - [vis]: visited-function bitmap.
+/// - [fq]: function queue.
+/// - [rs]: region stack.
+///
+/// ## Returns
+/// Updated `(vis, fq, rs)` triple.
+local scan_one_node_callees(
+  src: ZirModule,
+  n: Node,
+  config: JvpConfig,
+  vis: [bool],
+  fq: [int],
+  rs: [int],
+) -> ([bool], [int], [int]) = match n.kind {
+  #apply(target) -> match target {
+    #direct(callee) -> {
+      is_cat = match jvp_math_catalog_lookup_func(config.math, callee) { #none -> false, #some(_) -> true };
+      seen = vis[callee] else #outOfBounds -> true;
+      if !is_cat && callee >= 0 && callee < vis.len && !seen {
+        (set_bool(vis, callee, true), fq.push(callee), rs)
+      } else { (vis, fq, rs) }
+    },
+    #indirect -> (vis, fq, rs),
+  },
+  _ -> (vis, fq, concat_ints(rs, for_each_child_region(src, n.kind))),
+};
+
+/// Marks [rid] visited in [visited] and pushes onto [stack] iff unvisited and in bounds.
+///
+/// ## Params
+/// - [rid]: candidate `RegionId`.
+/// - [visited]: visited bitmap.
+/// - [stack]: traversal stack.
+///
+/// ## Returns
+/// Updated `(visited, stack)` pair.
+local push_region_once(rid: int, visited: [bool], stack: [int]) -> ([bool], [int]) = if rid >= 0
+  && rid < visited.len
+  && !(visited[rid] else #outOfBounds -> true) { (set_bool(visited, rid, true), stack.push(rid)) } else {
+  (visited, stack)
+};
+
+/// Marks every `RegionId` in [rids] via [push_region_once].
+///
+/// ## Params
+/// - [rids]: candidate regions.
+/// - [visited]: visited bitmap.
+/// - [stack]: traversal stack.
+///
+/// ## Returns
+/// Updated `(visited, stack)` pair.
+local push_regions_once(rids: [int], visited: [bool], stack: [int]) -> ([bool], [int]) {
+  st = loop i {
+    initial .vis = visited;
+    initial .stk = stack;
+    while i < rids.len;
+    rid = rids[i] else #outOfBounds -> -1;
+    next = push_region_once(rid, vis, stk);
+    vis' = next[0];
+    stk' = next[1];
+  };
+  (st.vis, st.stk)
+}
+
+/// Collects a boolean bitmap of all regions reachable from [target_funcs] and called math catalog helpers in
+/// $O(V + E)$ iterative time.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/analyze.rs::collect_reachable_regions` 1-to-1.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [target_funcs]: differentiated target functions.
+/// - [config]: active [JvpConfig].
+///
+/// ## Returns
+/// Boolean bitmap of length `src.regions.len`.
+collect_reachable_regions(src: ZirModule, target_funcs: [int], config: JvpConfig) -> [bool] {
+  seeded = loop i {
+    initial .vis = fill_bools(src.regions.len, false);
+    initial .stk: [int] = [];
+    while i < target_funcs.len;
+    fid = target_funcs[i] else #outOfBounds -> -1;
+    if fid >= 0 && fid < src.funcs.len {
+      fdef = src.funcs[fid] else #outOfBounds -> empty_func();
+      next = push_region_once(fdef.body, vis, stk);
+      vis' = next[0];
+      stk' = next[1];
+    };
+  };
+  loop {
+    initial .vis = seeded.vis;
+    initial stk = seeded.stk;
+    while stk.len > 0;
+    popped = match stk.pop() { #empty -> (stk, -1), pair -> pair };
+    step = expand_reachable_region(src, popped[1], config, vis, popped[0]);
+    vis' = step[0];
+    stk' = step[1];
+  }.vis
+}
+
+/// Expands all child regions referenced by nodes in [rid].
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [rid]: active `RegionId`.
+/// - [config]: active [JvpConfig].
+/// - [visited]: visited-region bitmap.
+/// - [stack]: remaining traversal stack.
+///
+/// ## Returns
+/// Updated `(visited, stack)` pair.
+local expand_reachable_region(src: ZirModule, rid: int, config: JvpConfig, visited: [bool], stack: [int]) -> (
+  [bool],
+  [int],
+) = if rid < 0 || rid >= src.regions.len { (visited, stack) } else {
+  reg = src.regions[rid] else #outOfBounds -> empty_reg();
+  st = loop i {
+    initial .vis = visited;
+    initial .stk = stack;
+    while i < reg.nodes.len;
+    nid = reg.nodes[i] else #outOfBounds -> -1;
+    if nid >= 0 && nid < src.nodes.len {
+      n = src.nodes[nid] else #outOfBounds -> empty_node();
+      next = expand_reachable_node(src, n, config, vis, stk);
+      vis' = next[0];
+      stk' = next[1];
+    };
+  };
+  (st.vis, st.stk)
+};
+
+/// Pushes child regions referenced by a single [Node] during reachability expansion.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [n]: inspected [Node].
+/// - [config]: active [JvpConfig].
+/// - [vis]: visited-region bitmap.
+/// - [stk]: active region stack.
+///
+/// ## Returns
+/// Updated `(vis, stk)` pair.
+local expand_reachable_node(src: ZirModule, n: Node, config: JvpConfig, vis: [bool], stk: [int]) -> (
+  [bool],
+  [int],
+) = match n.kind {
+  #apply(target) -> match target {
+    #direct(callee) -> match jvp_math_catalog_lookup_func(config.math, callee) {
+      #none -> (vis, stk),
+      #some(_) -> if callee >= 0 && callee < src.funcs.len {
+        fdef = src.funcs[callee] else #outOfBounds -> empty_func();
+        push_region_once(fdef.body, vis, stk)
+      } else { (vis, stk) },
+    },
+    #indirect -> (vis, stk),
+  },
+  _ -> push_regions_once(for_each_child_region(src, n.kind), vis, stk),
+};

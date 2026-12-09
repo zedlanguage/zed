@@ -1,0 +1,103 @@
+//! Mirrors: crates/zed-zir/src/layout.rs
+//!
+//! Core [ZirLayout] descriptor struct and primitive builders/accessors.
+//!
+//! Mirrors `ZirLayout`'s struct definition and leaf methods (`new`, `with_swizzle`, `with_offset`,
+//! `is_affine`, `rank`, `PartialEq`) from `crates/zed-zir/src/layout.rs` in pure `SyntaxMode::DotAssign`.
+//! Placed below `eval`, `witness`, `combinators`, `product`, and `layout` so the entire `zir.layout` module
+//! graph is strictly acyclic.
+
+import zir.layout.dim.{LayoutDim, layout_dim_eq, layout_dim_zero};
+
+import zir.layout.mode.{LayoutMode, layout_mode_eq};
+
+import zir.layout.swizzle.{LayoutSwizzle, layout_swizzle_eq, layout_swizzle_is_affine};
+
+/// Optional verified $\mathrm{GF}(2)$ [LayoutSwizzle] attached to a [ZirLayout].
+type OptSwizzle = #none | #some(LayoutSwizzle);
+
+/// Canonical ZIR hierarchical mixed static/dynamic layout descriptor optionally composed with a verified
+/// $\mathrm{GF}(2)$ bit-swizzle (`design/04-05 §8.4`).
+///
+/// ## Fields
+/// - [mode]: Hierarchical `(Shape, Stride)` tree.
+/// - [offset]: Base linear address offset (`0` by default).
+/// - [swizzle]: Optional bank-conflict-free $\mathrm{GF}(2)$ bit-swizzle over the low `width_bits` address
+///   bits.
+struct ZirLayout { mode: LayoutMode, offset: LayoutDim, swizzle: OptSwizzle }
+
+/// Constructs an unswizzled [ZirLayout] with base linear offset `0`.
+///
+/// ## Params
+/// - [mode]: Hierarchical `(Shape, Stride)` tree.
+///
+/// ## Returns
+/// Unswizzled [ZirLayout] with `offset = 0` and `swizzle = #none`.
+zir_layout_new(mode: LayoutMode) -> ZirLayout {
+  ZirLayout(mode:, offset: layout_dim_zero(), swizzle: #none)
+}
+
+/// Attaches a verified $\mathrm{GF}(2)$ [swizzle] to [layout].
+///
+/// ## Params
+/// - [layout]: Base layout descriptor.
+/// - [swizzle]: Verified [LayoutSwizzle].
+///
+/// ## Returns
+/// Updated [ZirLayout] carrying `#some(swizzle)`.
+zir_layout_with_swizzle(layout: ZirLayout, swizzle: LayoutSwizzle) -> ZirLayout {
+  layout with { swizzle = #some(swizzle) }
+}
+
+/// Sets the base linear address [offset] on [layout].
+///
+/// ## Params
+/// - [layout]: Base layout descriptor.
+/// - [offset]: Static or symbolic linear base offset.
+///
+/// ## Returns
+/// Updated [ZirLayout] carrying `offset`.
+zir_layout_with_offset(layout: ZirLayout, offset: LayoutDim) -> ZirLayout {
+  layout with { offset = offset }
+}
+
+/// Returns `true` iff [layout] is purely integer-affine (no non-diagonal XOR swizzle).
+///
+/// Downstream fusion, vectorization, and linear stride-stepping passes must reject linear stride assumptions
+/// whenever `zir_layout_is_affine(layout) == false` (`design/03-03 §3.2`).
+///
+/// ## Params
+/// - [layout]: Layout descriptor to classify.
+///
+/// ## Returns
+/// `true` when `swizzle` is `#none` or diagonal identity.
+zir_layout_is_affine(layout: ZirLayout) -> bool {
+  match layout.swizzle { #none -> true, #some(sw) -> layout_swizzle_is_affine(sw) }
+}
+
+/// Returns the number of top-level modes of [layout] (`1` for a bare leaf, `children.len` for a tuple).
+///
+/// ## Params
+/// - [layout]: Layout descriptor.
+///
+/// ## Returns
+/// Top-level mode rank.
+zir_layout_rank(layout: ZirLayout) -> int {
+  match layout.mode { #leaf(_, _, _) -> 1, #tuple(_, children) -> children.len }
+}
+
+/// Checks structural equality between two [ZirLayout] descriptors.
+///
+/// ## Params
+/// - [a]: Left layout descriptor.
+/// - [b]: Right layout descriptor.
+///
+/// ## Returns
+/// `true` iff `mode`, `offset`, and `swizzle` are structurally identical.
+zir_layout_eq(a: ZirLayout, b: ZirLayout) -> bool {
+  sw_same = match a.swizzle {
+    #none -> match b.swizzle { #none -> true, #some(_) -> false },
+    #some(sa) -> match b.swizzle { #none -> false, #some(sb) -> layout_swizzle_eq(sa, sb) },
+  };
+  sw_same && layout_dim_eq(a.offset, b.offset) && layout_mode_eq(a.mode, b.mode)
+}

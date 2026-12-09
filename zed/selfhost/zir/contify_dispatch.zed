@@ -1,0 +1,230 @@
+//! Region finish application and multi-call host-group dispatch for the contification rewriter: the join
+//! dispatch `Gamma` over group members and the routing of a group entry to its `Gamma` or `Theta` lowering.
+//!
+//! Mirrors: crates/zed-zir/src/contify_dispatch.rs (the `impl Rewriter` methods `apply_region_finish`,
+//! `dispatch_host_group`, `emit_join_dispatch_gamma`). The `Theta` loop methods live in
+//! `zir.contify_dispatch_loop`.
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.contify_ctrl.{rewriter_collect_lambda_real_bindings};
+
+import zir.contify_dispatch_loop.{rewriter_emit_guarded_loop_entry, rewriter_push_theta_loop};
+
+import zir.contify_lower.{ExitId, enter_tag_fact, exit_table_exit_facts, exit_table_widened_facts};
+
+import zir.contify_lower_emit.{rewriter_emit_exit_for_direct, rewriter_wrap_direct_chain};
+
+import zir.contify_meta_rw.{
+  region_finish_wrap_if_needed,
+  rewriter_peel_exit_for_group,
+  rewriter_peel_exit_for_region,
+};
+
+import zir.contify_region_ops.{rewriter_deliver_to_parent_tail, rewriter_member_branch_specs};
+
+import zir.contify_rewrite_types.{
+  DeliverTarget,
+  GammaFinish,
+  RegionFinish,
+  Rewriter,
+  rewriter_create_region,
+  rewriter_group,
+  rewriter_lambda,
+  rewriter_push_region_frame,
+  rewriter_push_work,
+  rewriter_set_region_results,
+};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.arr.{concat_ints, slice_ints};
+
+import span.types.{Span};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Applies [finish] to the lowered outputs [vals] of a region.
+rewriter_apply_region_finish(rw: Rewriter, finish: RegionFinish, vals: [ValueId]) -> Rewriter = match finish {
+  #setResults(dst_region) -> rewriter_set_region_results(rw, dst_region, vals),
+  #setElseBodyResults(dst_region, wrap_exit, span) -> {
+    (rw1, wrapped) = rewriter_emit_exit_for_direct(rw, dst_region, vals, wrap_exit, span);
+    rewriter_set_region_results(rw1, dst_region, wrapped)
+  },
+  #wrapExit(dst_region, wrap_steps, span, next) -> {
+    (rw1, wrapped) = rewriter_wrap_direct_chain(rw, dst_region, vals, wrap_steps, span);
+    rewriter_apply_region_finish(rw1, next, wrapped)
+  },
+  #rotateThetaBodyResults(theta_body, outer_count) -> rewriter_set_region_results(
+    rw,
+    theta_body,
+    concat_ints(slice_ints(vals, outer_count, vals.len), slice_ints(vals, 0, outer_count)),
+  ),
+  #returnToParent -> rewriter_deliver_to_parent_tail(rw, vals),
+  #dispatchHostGroup(group_id, dst_region, outer_exit, span, next) -> rewriter_dispatch_host_group(
+    rw,
+    group_id,
+    dst_region,
+    outer_exit,
+    vals,
+    span,
+    next,
+  ),
+};
+
+/// Splits the entry values [enter_vals] of host group [group_id] into direct values, the optional state tag,
+/// and slot values, then lowers the entry as a single inlined member, a join `Gamma`, a `Theta` loop, or a
+/// guarded loop entry.
+local rewriter_dispatch_host_group(
+  rw: Rewriter,
+  group_id: int,
+  dst_region: RegionId,
+  outer_exit: ExitId,
+  enter_vals: [ValueId],
+  span: Span,
+  next: RegionFinish,
+) -> Rewriter {
+  g = rewriter_group(rw, group_id);
+  has_direct = g.has_direct_exit;
+  outer_len = if has_direct { exit_table_widened_facts(rw.exits, outer_exit, rw.planned.groups).len } else {
+    0
+  };
+  has_tag = match enter_tag_fact(g) { #some(_) -> true, #none -> false };
+  direct_vals = slice_ints(enter_vals, 0, outer_len);
+  tag_raw = enter_vals[outer_len] else #outOfBounds -> 0;
+  tag_val = if has_tag { #some(tag_raw) } else { #none };
+  slot_vals = slice_ints(enter_vals, outer_len + if has_tag { 1 } else { 0 }, enter_vals.len);
+  members = g.members;
+  match g.kind {
+    #gammaJoin -> if !has_direct && members.len == 1 {
+      target = members[0] else #outOfBounds -> 0;
+      lam = rewriter_lambda(rw, target);
+      (rw1, bindings) = rewriter_collect_lambda_real_bindings(rw, target, slot_vals);
+      (m_exit, wrap_steps) = rewriter_peel_exit_for_region(rw1, lam.body, outer_exit);
+      fin = region_finish_wrap_if_needed(dst_region, wrap_steps, span, next);
+      rewriter_push_region_frame(rw1, lam.body, dst_region, true, m_exit, bindings, fin)
+    } else {
+      rewriter_emit_join_dispatch_gamma(
+        rw,
+        group_id,
+        dst_region,
+        outer_exit,
+        tag_raw,
+        direct_vals,
+        slot_vals,
+        span,
+        next,
+      )
+    },
+    #thetaLoop -> if !has_direct {
+      (p_exit, wrap_steps) = rewriter_peel_exit_for_group(rw, group_id, outer_exit);
+      fin = region_finish_wrap_if_needed(dst_region, wrap_steps, span, next);
+      rewriter_push_theta_loop(rw, group_id, dst_region, tag_val, 0, slot_vals, p_exit, span, #finish(fin))
+    } else {
+      rewriter_emit_guarded_loop_entry(
+        rw,
+        group_id,
+        dst_region,
+        outer_exit,
+        tag_raw,
+        direct_vals,
+        slot_vals,
+        span,
+        next,
+      )
+    },
+  }
+}
+
+/// Returns unnamed param specs for [direct_facts] followed by [slot_facts].
+local unnamed_specs(direct_facts: [EdgeFact], slot_facts: [EdgeFact]) -> [ParamSpec] {
+  def_ef: EdgeFact = edge_fact_unknown();
+  head = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < direct_facts.len;
+    out' = out.push(param_spec_new(direct_facts[i] else #outOfBounds -> def_ef));
+  }.out;
+  loop i {
+    initial .out = head;
+    while i < slot_facts.len;
+    out' = out.push(param_spec_new(slot_facts[i] else #outOfBounds -> def_ef));
+  }.out
+}
+
+/// Emits the join dispatch `Gamma` selecting a group member by [tag_val]: an optional direct branch first,
+/// then one branch per member whose body inlines that member.
+local rewriter_emit_join_dispatch_gamma(
+  rw: Rewriter,
+  group_id: int,
+  dst_region: RegionId,
+  outer_exit: ExitId,
+  tag_val: ValueId,
+  direct_vals: [ValueId],
+  slot_vals: [ValueId],
+  span: Span,
+  next: RegionFinish,
+) -> Rewriter {
+  empty_facts: [EdgeFact] = [];
+  empty_vals: [ValueId] = [];
+  empty_regions: [RegionId] = [];
+  g = rewriter_group(rw, group_id);
+  has_direct = g.has_direct_exit;
+  members = g.members;
+  slot_facts = g.slot_facts;
+  direct_facts = if has_direct { exit_table_widened_facts(rw.exits, outer_exit, rw.planned.groups) } else {
+    empty_facts
+  };
+  out_facts = exit_table_exit_facts(rw.exits, outer_exit, rw.planned.groups);
+  forwarded = concat_ints(direct_vals, slot_vals);
+  (rw1, branches0, direct_br) = if has_direct {
+    (rw_d, br0, p0) = rewriter_create_region(rw, #gammaBranch, unnamed_specs(direct_facts, slot_facts));
+    (rw_d, empty_regions.push(br0), #some((br0, slice_ints(p0, 0, direct_vals.len))))
+  } else { (rw, empty_regions, #none) };
+  made = loop i {
+    initial .cur = rw1;
+    initial .branches = branches0;
+    initial .member_brs: [RegionId] = [];
+    initial .member_ps: [[ValueId]] = [];
+    while i < members.len;
+    specs = rewriter_member_branch_specs(
+      cur,
+      members[i] else #outOfBounds -> 0,
+      direct_facts,
+      slot_facts,
+      dst_region,
+    );
+    (cur1, br, ps) = rewriter_create_region(cur, #gammaBranch, specs);
+    cur' = cur1;
+    branches' = branches.push(br);
+    member_brs' = member_brs.push(br);
+    member_ps' = member_ps.push(slice_ints(ps, direct_vals.len, ps.len));
+  };
+  deliver: DeliverTarget = #finish(next);
+  gf = GammaFinish(
+    dst_region:,
+    pred: tag_val,
+    forwarded:,
+    branches: made.branches,
+    out_facts:,
+    span:,
+    deliver:,
+  );
+  rw2 = rewriter_push_work(made.cur, #finish(#gamma(gf)));
+  n = members.len;
+  rw3 = loop k {
+    initial .cur = rw2;
+    while k < n;
+    m = members[n - 1 - k] else #outOfBounds -> 0;
+    br = made.member_brs[n - 1 - k] else #outOfBounds -> 0;
+    m_slots = made.member_ps[n - 1 - k] else #outOfBounds -> empty_vals;
+    lam = rewriter_lambda(cur, m);
+    (cur1, bindings) = rewriter_collect_lambda_real_bindings(cur, m, m_slots);
+    (m_exit, wrap_steps) = rewriter_peel_exit_for_region(cur1, lam.body, outer_exit);
+    fin = region_finish_wrap_if_needed(br, wrap_steps, span, #setResults(br));
+    cur' = rewriter_push_region_frame(cur1, lam.body, br, true, m_exit, bindings, fin);
+  }.cur;
+  match direct_br {
+    #some((br0, ret_vals)) -> rewriter_push_work(rw3, #finish(#deliverDirectBranch(br0, ret_vals))),
+    #none -> rw3,
+  }
+}

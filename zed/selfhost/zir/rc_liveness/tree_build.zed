@@ -1,0 +1,304 @@
+//! Euler-tour, binary-lifting table, and direct region-use scanning helpers for [zir.rc_liveness.tree].
+//!
+//! Mirrors: crates/zed-zir/src/rc_liveness/tree.rs
+//!
+//! Split from `crates/zed-zir/src/rc_liveness/tree.rs` (`build_euler_and_depth`, `build_binary_lifting`,
+//! `collect_region_direct_uses`) so every file stays strictly `<= 500` LOC and every function `<= 80` LOC.
+
+import zir.ir.{Node, Region, ZirModule, zir_node_inputs};
+
+import zir.ir_ops.{id_span_empty};
+
+import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
+
+import ds.id.{fill_ints, iota_ints, set_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Intermediate Euler-tour and nearest-enclosing-lambda tables produced during region-tree construction.
+///
+/// ## Fields
+/// - [parent]: Direct parent region per `RegionId` (`-1` for roots).
+/// - [depth]: Nesting depth per `RegionId` (`0` for roots).
+/// - [tin]: Inclusive Euler-tour entry timestamp per `RegionId`.
+/// - [tout]: Exclusive Euler-tour exit timestamp per `RegionId`.
+/// - [nearest_lam]: Nearest enclosing `#lambda` region per `RegionId` (`-1` if none).
+struct EulerTables { parent: [int], depth: [int], tin: [int], tout: [int], nearest_lam: [int] }
+
+/// Returns a typed sentinel [Region] for total array fallback paths.
+///
+/// ## Returns
+/// Empty `#function` [Region] with typed `[ValueId]` and `[NodeId]` arrays.
+def_empty_region() -> Region {
+  Region(kind: #function, params: [], nodes: [], results: [])
+}
+
+/// Returns a typed sentinel [Node] for total array fallback paths.
+///
+/// ## Returns
+/// Synthetic `#returnNode` [Node] with empty spans.
+def_empty_node() -> Node {
+  Node(region: 0, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty())
+}
+
+/// Inserts every in-bounds `ValueId` from [vals] into `(seen, touched)` once.
+///
+/// ## Params
+/// - [vals]: Candidate value IDs.
+/// - [v_len]: Total value count in `ZirModule.values`.
+/// - [seen]: Reusable seen-value bitset.
+/// - [touched]: Running unique direct-use list.
+///
+/// ## Returns
+/// Updated `(seen, touched)` pair.
+local record_direct_list(vals: [ValueId], v_len: int, seen: BitSet, touched: [ValueId]) -> (
+  BitSet,
+  [ValueId],
+) {
+  res = loop i {
+    initial .s = seen;
+    initial .t: [ValueId] = touched;
+    while i < vals.len;
+    v = vals[i] else #outOfBounds -> -1;
+    if v >= 0 && v < v_len {
+      (s2, added) = bitset_insert(s, v);
+      s' = s2;
+      if added {
+        t' = t.push(v);
+      };
+    };
+  };
+  (res.s, res.t)
+}
+
+/// Collects every distinct in-bounds `ValueId` directly referenced by [rid]'s results, node inputs, and
+/// `#loadParam` nodes.
+///
+/// Mirrors `crates/zed-zir/src/rc_liveness/tree.rs::collect_region_direct_uses`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rid]: Region being scanned.
+/// - [seen]: Reusable bitset cleared by caller after draining `touched`.
+///
+/// ## Returns
+/// Tuple `(updated_seen, touched)` with unique direct-use value IDs.
+collect_region_direct_uses(m: ZirModule, rid: RegionId, seen: BitSet) -> (BitSet, [ValueId]) {
+  def_reg: Region = def_empty_region();
+  def_nd: Node = def_empty_node();
+  reg = m.regions[rid] else #outOfBounds -> def_reg;
+  v_len = m.values.len;
+  // Record all values yielded in `region.results` first.
+  empty_v: [ValueId] = [];
+  (s1, t1) = record_direct_list(reg.results, v_len, seen, empty_v);
+  // Scan each node's direct inputs and optional `#loadParam` parameter edge.
+  r2 = loop ni {
+    initial .s = s1;
+    initial .t: [ValueId] = t1;
+    while ni < reg.nodes.len;
+    nid = reg.nodes[ni] else #outOfBounds -> -1;
+    ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(vs) -> vs };
+    (s_mid, t_mid) = record_direct_list(ins, v_len, s, t);
+    // Extract `#loadParam(idx)` value if present and in bounds.
+    lp_vid = if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> def_nd;
+      match nd.kind { #loadParam(idx) -> reg.params[idx] else #outOfBounds -> -1, _ -> -1 }
+    } else { -1 };
+    if lp_vid >= 0 && lp_vid < v_len {
+      (s3, added) = bitset_insert(s_mid, lp_vid);
+      s' = s3;
+      t' = if added then t_mid.push(lp_vid) else t_mid;
+    } else {
+      s' = s_mid;
+      t' = t_mid;
+    };
+  };
+  (r2.s, r2.t)
+}
+
+/// Runs iterative Euler-tour DFS from one unvisited [root] region.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [parent]: Precomputed direct parent array (`-1` for roots).
+/// - [child_links]: Direct child adjacency list per `RegionId`.
+/// - [root]: Unvisited root region handle.
+/// - [et]: Running [EulerTables] mutated linearly.
+/// - [vis]: Visited bitset (with [root] already marked).
+/// - [timer]: Running Euler timestamp counter.
+///
+/// ## Returns
+/// Updated `(EulerTables, visited_bitset, next_timer)`.
+local euler_visit_root(
+  m: ZirModule,
+  parent: [int],
+  child_links: [[RegionId]],
+  root: RegionId,
+  et: EulerTables,
+  vis: BitSet,
+  timer: int,
+) -> (EulerTables, BitSet, int) {
+  def_reg: Region = def_empty_region();
+  empty_cl: [RegionId] = [];
+  empty_i: [int] = [];
+  empty_b: [bool] = [];
+  dfs = loop {
+    initial .d = et.depth;
+    initial .ti = et.tin;
+    initial .to = et.tout;
+    initial .nl = et.nearest_lam;
+    initial .v = vis;
+    initial .tm = timer;
+    initial sr: [int] = [root];
+    initial sx: [bool] = [false];
+    while sr.len > 0;
+    (sr1, rid) = sr.pop() else #empty -> (empty_i, 0);
+    (sx1, exiting) = sx.pop() else #empty -> (empty_b, true);
+    if exiting {
+      // Exiting `rid`: record exclusive `tout` timestamp.
+      to' = set_int(to, rid, tm);
+      sr' = sr1;
+      sx' = sx1;
+    } else {
+      // Entering `rid`: stamp `tin`, propagate `nearest_lam`, push children in reverse.
+      ti' = set_int(ti, rid, tm);
+      tm' = tm + 1;
+      reg = m.regions[rid] else #outOfBounds -> def_reg;
+      pr = parent[rid] else #outOfBounds -> -1;
+      lam_val = if reg.kind == #lambda { rid } else if pr >= 0 { nl[pr] else #outOfBounds -> -1 } else { -1 };
+      nl' = set_int(nl, rid, lam_val);
+      cl = child_links[rid] else #outOfBounds -> empty_cl;
+      d_rid = d[rid] else #outOfBounds -> 0;
+      pushed = loop k {
+        initial .psr = sr1.push(rid);
+        initial .psx = sx1.push(true);
+        initial .psv = v;
+        initial .psd = d;
+        while k < cl.len;
+        ch = cl[cl.len - 1 - k] else #outOfBounds -> -1;
+        (pv2, ins_c) = bitset_insert(psv, ch);
+        psv' = pv2;
+        if ins_c {
+          psd' = set_int(psd, ch, d_rid + 1);
+          psr' = psr.push(ch);
+          psx' = psx.push(false);
+        };
+      };
+      sr' = pushed.psr;
+      sx' = pushed.psx;
+      v' = pushed.psv;
+      d' = pushed.psd;
+    };
+  };
+  (EulerTables(parent:, depth: dfs.d, tin: dfs.ti, tout: dfs.to, nearest_lam: dfs.nl), dfs.v, dfs.tm)
+}
+
+/// Computes `parent`, `depth`, Euler timestamps `tin`/`tout`, and `nearest_lam` iteratively across all
+/// [roots] in $O(R)$.
+///
+/// Mirrors `crates/zed-zir/src/rc_liveness/tree.rs::build_euler_and_depth`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [region_owner]: Per-region owning structural node ID (`-1` for roots).
+/// - [child_links]: Direct child region adjacency list per `RegionId`.
+/// - [roots]: Deterministic root traversal order.
+///
+/// ## Returns
+/// Populated [EulerTables].
+build_euler_and_depth(
+  m: ZirModule,
+  region_owner: [int],
+  child_links: [[RegionId]],
+  roots: [RegionId],
+) -> EulerTables {
+  r_count = m.regions.len;
+  def_nd: Node = def_empty_node();
+  // Derive direct parent region from each region's owning structural node.
+  parent = loop rid {
+    initial .par = fill_ints(r_count, -1);
+    while rid < r_count;
+    owner_nid = region_owner[rid] else #outOfBounds -> -1;
+    if owner_nid >= 0 && owner_nid < m.nodes.len {
+      nd = m.nodes[owner_nid] else #outOfBounds -> def_nd;
+      par' = set_int(par, rid, nd.region);
+    };
+  }.par;
+  et0 = EulerTables(
+    parent:,
+    depth: fill_ints(r_count, 0),
+    tin: fill_ints(r_count, 0),
+    tout: fill_ints(r_count, 0),
+    nearest_lam: fill_ints(r_count, -1),
+  );
+  loop ri {
+    initial .et = et0;
+    initial vis = bitset_with_capacity(r_count);
+    initial timer = 0;
+    while ri < roots.len;
+    root = roots[ri] else #outOfBounds -> -1;
+    (vis1, ins) = bitset_insert(vis, root);
+    if ins {
+      (et2, vis2, tm2) = euler_visit_root(m, parent, child_links, root, et, vis1, timer);
+      et' = et2;
+      vis' = vis2;
+      timer' = tm2;
+    } else {
+      vis' = vis1;
+    };
+  }.et
+}
+
+/// Builds the $O(R \log R)$ binary-lifting ancestor table `up[k][r]`.
+///
+/// Mirrors `crates/zed-zir/src/rc_liveness/tree.rs::build_binary_lifting`.
+///
+/// ## Params
+/// - [parent]: Direct parent array (`-1` for roots).
+/// - [depth]: Nesting depth array.
+///
+/// ## Returns
+/// Binary-lifting table `[[int]]` (empty when `r_count == 0` or `max_depth == 0`).
+build_binary_lifting(parent: [int], depth: [int]) -> [[int]] {
+  r_count = parent.len;
+  max_d = loop i {
+    initial .mx = 0;
+    while i < depth.len;
+    d = depth[i] else #outOfBounds -> 0;
+    if d > mx {
+      mx' = d;
+    };
+  }.mx;
+  if r_count == 0 || max_d == 0 { [] } else {
+    // Compute `levels = floor(log2(max_d)) + 1` matching `32 - max_d.leading_zeros()`.
+    levels = loop {
+      initial rem = max_d;
+      initial .lv = 0;
+      while rem > 0;
+      rem' = shr(rem, 1);
+      lv' = lv + 1;
+    }.lv;
+    // Level 0 maps each region to its direct parent (roots self-loop).
+    level0 = loop i {
+      initial .row = iota_ints(r_count);
+      while i < r_count;
+      p = parent[i] else #outOfBounds -> -1;
+      if p >= 0 {
+        row' = set_int(row, i, p);
+      };
+    }.row;
+    empty_row: [int] = [];
+    loop k {
+      initial .up: [[int]] = [level0];
+      while k + 1 < levels;
+      prev = up[k] else #outOfBounds -> empty_row;
+      cur = loop i {
+        initial .row: [int] = [];
+        while i < r_count;
+        anc = prev[i] else #outOfBounds -> i;
+        row' = row.push(prev[anc] else #outOfBounds -> anc);
+      }.row;
+      up' = up.push(cur);
+    }.up
+  }
+}

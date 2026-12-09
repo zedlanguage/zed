@@ -1,0 +1,184 @@
+//! ZIR module-level intrinsic side-table validation, BLAKE3 digest mixing, and tree-shake remapping
+//! (`R9-04b/target-intrinsics-rust`).
+//!
+//! Mirrors: crates/zed-zir/src/intrinsics_tiers.rs lines 392..486 in pure `SyntaxMode::DotAssign`. Split from
+//! `zir.intrinsics_tiers` so `zir.ir` can depend on `CpuTierSpec`/`IntrinsicTag`/`TierVariantEntry`
+//! acyclically.
+
+import zir.arr.{OptInt};
+
+import zir.error.{ZirError};
+
+import zir.intrinsics.{intrinsic_to_u16};
+
+import zir.intrinsics_tiers.{CpuTierSpec, IntrinsicTag, TierVariantEntry};
+
+import zir.ir.{ZirModule};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+/// Validates that every `FuncId` in `intrinsics`, `cryptosafe_funcs`, and `tier_variants` lies within
+/// `0..<m.funcs.len`.
+///
+/// ## Params
+/// - [m]: Module whose intrinsic side-tables are checked.
+///
+/// ## Returns
+/// `#ok` when all references are in bounds, else `#err(#funcOutOfBounds(fid, count))`.
+validate_intrinsics_metadata(m: ZirModule) -> #ok | #err(ZirError) {
+  fcnt = m.funcs.len;
+  // Pass 1: validate `@intrinsic` tags.
+  bad1 = loop i {
+    initial .bad = -1;
+    while i < m.intrinsics.len && bad < 0;
+    t = m.intrinsics[i] else #outOfBounds -> IntrinsicTag(func: -1, id: #bitPopcount);
+    if t.func < 0 || t.func >= fcnt {
+      bad' = t.func;
+    };
+  }.bad;
+  if bad1 >= 0 { #err(#funcOutOfBounds(bad1, fcnt)) } else {
+    // Pass 2: validate `@cryptosafe` function IDs.
+    bad2 = loop i {
+      initial .bad = -1;
+      while i < m.cryptosafe_funcs.len && bad < 0;
+      fid = m.cryptosafe_funcs[i] else #outOfBounds -> -1;
+      if fid < 0 || fid >= fcnt {
+        bad' = fid;
+      };
+    }.bad;
+    if bad2 >= 0 { #err(#funcOutOfBounds(bad2, fcnt)) } else {
+      // Pass 3: validate `(base_func, variant_func)` pairs in `tier_variants`.
+      bad3 = loop i {
+        initial .bad = -1;
+        while i < m.tier_variants.len && bad < 0;
+        tv = m.tier_variants[i]
+          else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+        if tv.base_func < 0 || tv.base_func >= fcnt {
+          bad' = tv.base_func;
+        } else if tv.variant_func < 0 || tv.variant_func >= fcnt {
+          bad' = tv.variant_func;
+        };
+      }.bad;
+      if bad3 >= 0 { #err(#funcOutOfBounds(bad3, fcnt)) } else { #ok }
+    }
+  }
+}
+
+/// Mixes `intrinsics`, `cryptosafe_funcs`, `cpu_tiers`, and `tier_variants` into [base] digest under tag
+/// `0xA7`, returning [base] unchanged when all four tables are empty.
+///
+/// ## Params
+/// - [base]: Core module α-invariant digest.
+/// - [m]: Module carrying optional intrinsic side-tables.
+///
+/// ## Returns
+/// Exact mixed BLAKE3-256 [Digest] matching `mix_intrinsics_digest`.
+mix_intrinsics_digest(base: Digest, m: ZirModule) -> Digest {
+  if m.intrinsics.len == 0
+    && m.cryptosafe_funcs.len == 0
+    && m.cpu_tiers.len == 0
+    && m.tier_variants.len == 0 { base } else {
+    // Domain tag `0xA7 = 167` followed by base digest and all 4 side-tables.
+    h0 = hasher_new(#zir).write_tag(167).write_digest(base);
+    h1 = loop i {
+      initial .h = h0.write_u64(m.intrinsics.len);
+      while i < m.intrinsics.len;
+      t = m.intrinsics[i] else #outOfBounds -> IntrinsicTag(func: 0, id: #bitPopcount);
+      h' = h.write_u32(t.func).write_u32(intrinsic_to_u16(t.id));
+    }.h;
+    h2 = loop i {
+      initial .h = h1.write_u64(m.cryptosafe_funcs.len);
+      while i < m.cryptosafe_funcs.len;
+      h' = h.write_u32(m.cryptosafe_funcs[i] else #outOfBounds -> 0);
+    }.h;
+    h3 = loop i {
+      initial .h = h2.write_u64(m.cpu_tiers.len);
+      while i < m.cpu_tiers.len;
+      tier = m.cpu_tiers[i]
+        else #outOfBounds -> CpuTierSpec(
+          name: "",
+          arch: #x86_64,
+          req_mask: 0,
+          vector_width_bits: 0,
+          ct_dit_active: false,
+        );
+      ha = h.write_str(tier.name);
+      hb = ha.write_u64(tier.req_mask);
+      hc = hb.write_u32(tier.vector_width_bits);
+      h' = hc.write_bool(tier.ct_dit_active);
+    }.h;
+    h4 = loop i {
+      initial .h = h3.write_u64(m.tier_variants.len);
+      while i < m.tier_variants.len;
+      tv = m.tier_variants[i]
+        else #outOfBounds -> TierVariantEntry(base_func: 0, tier_idx: 0, variant_func: 0);
+      ha = h.write_u32(tv.base_func);
+      hb = ha.write_u32(tv.tier_idx);
+      h' = hb.write_u32(tv.variant_func);
+    }.h;
+    h4.finish
+  }
+}
+
+/// Compacts and remaps intrinsic, `@cryptosafe`, and multi-tier dispatch side-tables across tree-shaking
+/// using `func_remap` (`#none` = pruned).
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [func_remap]: Dense remap table mapping old `FuncId` -> `#some(new FuncId)` or `#none`.
+/// - [shaken]: Target compacted module.
+///
+/// ## Returns
+/// Updated [ZirModule] with live remapped intrinsic metadata.
+remap_intrinsics_metadata(m: ZirModule, func_remap: [OptInt], shaken: ZirModule) -> ZirModule {
+  // Remap `@intrinsic` tags keeping only surviving functions.
+  new_intr = loop i {
+    initial .acc = shaken.intrinsics;
+    while i < m.intrinsics.len;
+    t = m.intrinsics[i] else #outOfBounds -> IntrinsicTag(func: -1, id: #bitPopcount);
+    acc' = match remapped_func(func_remap, t.func) {
+      #some(nf) -> acc.push(IntrinsicTag(func: nf, id: t.id)),
+      #none -> acc,
+    };
+  }.acc;
+  // Remap `@cryptosafe` tags.
+  new_cs = loop i {
+    initial .acc = shaken.cryptosafe_funcs;
+    while i < m.cryptosafe_funcs.len;
+    fid = m.cryptosafe_funcs[i] else #outOfBounds -> -1;
+    acc' = match remapped_func(func_remap, fid) { #some(nf) -> acc.push(nf), #none -> acc };
+  }.acc;
+  // Remap `tier_variants` keeping entries where both base and variant survive.
+  new_tv = loop i {
+    initial .acc = shaken.tier_variants;
+    while i < m.tier_variants.len;
+    tv = m.tier_variants[i]
+      else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+    acc' = match (remapped_func(func_remap, tv.base_func), remapped_func(func_remap, tv.variant_func)) {
+      (#some(nb), #some(nv)) -> acc.push(
+        TierVariantEntry(base_func: nb, tier_idx: tv.tier_idx, variant_func: nv),
+      ),
+      _ -> acc,
+    };
+  }.acc;
+  shaken with {
+    intrinsics = new_intr,
+    cryptosafe_funcs = new_cs,
+    cpu_tiers = m.cpu_tiers,
+    tier_variants = new_tv,
+  }
+}
+
+/// Returns the new id of [fid] under [func_remap], or `#none` when it was pruned or is out of range.
+///
+/// ## Params
+/// - [func_remap]: Dense remap table mapping old `FuncId` -> `#some(new FuncId)` or `#none`.
+/// - [fid]: Old function id.
+///
+/// ## Returns
+/// `#some(new_id)` for a surviving function, else `#none`.
+local remapped_func(func_remap: [OptInt], fid: int) -> OptInt = if fid < 0 { #none } else {
+  func_remap[fid] else #outOfBounds -> #none
+};

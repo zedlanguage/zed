@@ -1,0 +1,469 @@
+//! Region dominance tree and intra-region acyclicity checks of module validation.
+//!
+//! Mirrors: crates/zed-zir/src/validate_scope.rs (`build_region_dominators`, `check_intra_region_acyclicity`,
+//! `record_region_node_deps`, `record_node_dep`). Keypath dependency collection lives in
+//! `zir.validate_scope_deps`; the Euler-tour scoping check in `zir.validate_scope_tour`.
+
+import zir.error.{ZirError};
+
+import zir.hash.captures.{build_control_capture_deps};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_node_inputs};
+
+import zir.validate_arena.{ChildRegionRef, child_region_list, get_node, get_region, get_value};
+
+import zir.validate_scope_deps.{build_node_keypath_deps};
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.dom.{Dominators, dom_compute, dom_dominates};
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{fill_ints, node_id, set_int};
+
+import ds.topo.{topo_sort};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Per-node dependency tables shared by every region of [check_intra_region_acyclicity].
+///
+/// ## Fields
+/// - [local_pos]: Position of each node inside its owning region, `-1` when unowned.
+/// - [kp_off]: CSR offsets (length `nodes.len + 1`) into [kp_vals] per producer node.
+/// - [kp_vals]: Keypath dependency values of every node output, grouped by producer node.
+/// - [ctrl]: Control-capture producer nodes per control node.
+local struct NodeDepTables { local_pos: [int], kp_off: [int], kp_vals: [ValueId], ctrl: int ->? [NodeId] }
+
+/// Builds the region containment graph, checks function-body kinds, single ownership, acyclicity, and the
+/// absence of orphan regions, then computes the region dominator tree rooted at a synthetic root.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok((dominators, root_regions))`; the synthetic root is node `m.regions.len`.
+///
+/// ## Fails
+/// `#regionOutOfBounds`, `#regionKindMismatch`, `#duplicateRegionOwnership`, `#nodeOutOfBounds`,
+/// `#regionCycle`, `#orphanRegion`, or `#capacityOverflow("region dominators")`.
+build_region_dominators(m: ZirModule) -> #ok((Dominators, [RegionId])) | #err(ZirError) {
+  match link_function_roots(m) {
+    #err(e) -> #err(e),
+    #ok((gb, owned, roots)) -> match link_node_children(m, gb, owned) {
+      #err(e) -> #err(e),
+      #ok((gb2, owned2)) -> finish_region_dominators(m, gb2, owned2, roots),
+    },
+  }
+}
+
+/// Links the synthetic root to every function body, checking that each body is a `#function` region owned
+/// once.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok((builder, owned, root_regions))`.
+local link_function_roots(m: ZirModule) -> #ok((DiGraphBuilder, BitSet, [RegionId])) | #err(ZirError) {
+  rc = m.regions.len;
+  def_fn: FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  res = loop fi {
+    initial .gb = digraph_builder_with_nodes(rc + 1);
+    initial .owned = bitset_with_capacity(rc);
+    initial .roots: [RegionId] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while fi < m.funcs.len && is_none(err);
+    func = m.funcs[fi] else #outOfBounds -> def_fn;
+    match get_region(m, func.body) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok(reg) -> if reg.kind != #function {
+        err' = #some(#regionKindMismatch(func.body, #function, reg.kind));
+      } else {
+        (o2, fresh) = bitset_insert(owned, func.body);
+        owned' = o2;
+        if fresh {
+          gb' = digraph_builder_add_edge(gb, node_id(rc), node_id(func.body));
+          roots' = roots.push(func.body);
+        } else {
+          err' = #some(#duplicateRegionOwnership(func.body));
+        };
+      },
+    };
+  };
+  match res.err { #some(e) -> #err(e), #none -> #ok((res.gb, res.owned, res.roots)) }
+}
+
+/// Links every region to the child regions of its nodes, checking node bounds, child kinds, and single
+/// ownership.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [gb0]: Builder holding the root-to-body edges.
+/// - [owned0]: Regions owned so far.
+///
+/// ## Returns
+/// `#ok((builder, owned))`.
+local link_node_children(m: ZirModule, gb0: DiGraphBuilder, owned0: BitSet) -> #ok((DiGraphBuilder, BitSet))
+  | #err(ZirError) {
+  def_r: Region = empty_region();
+  def_c: ChildRegionRef = ChildRegionRef(region: -1, expected_kind: #function);
+  res = loop rid {
+    initial .gb = gb0;
+    initial .owned = owned0;
+    initial .err: #none | #some(ZirError) = #none;
+    while rid < m.regions.len && is_none(err);
+    reg = m.regions[rid] else #outOfBounds -> def_r;
+    per_node = loop ni {
+      initial .g = gb;
+      initial .o = owned;
+      initial .e: #none | #some(ZirError) = #none;
+      while ni < reg.nodes.len && is_none(e);
+      match get_node(m, get_int(reg.nodes, ni, -1)) {
+        #err(ne) -> {
+          e' = #some(ne);
+        },
+        #ok(nd) -> {
+          kids = child_region_list(m, nd.kind);
+          per_kid = loop ki {
+            initial .g2 = g;
+            initial .o2 = o;
+            initial .e2: #none | #some(ZirError) = #none;
+            while ki < kids.len && is_none(e2);
+            ch = kids[ki] else #outOfBounds -> def_c;
+            match get_region(m, ch.region) {
+              #err(re) -> {
+                e2' = #some(re);
+              },
+              #ok(creg) -> if creg.kind != ch.expected_kind {
+                e2' = #some(#regionKindMismatch(ch.region, ch.expected_kind, creg.kind));
+              } else {
+                (o3, fresh) = bitset_insert(o2, ch.region);
+                o2' = o3;
+                if fresh {
+                  g2' = digraph_builder_add_edge(g2, node_id(rid), node_id(ch.region));
+                } else {
+                  e2' = #some(#duplicateRegionOwnership(ch.region));
+                };
+              },
+            };
+          };
+          g' = per_kid.g2;
+          o' = per_kid.o2;
+          e' = per_kid.e2;
+        },
+      };
+    };
+    gb' = per_node.g;
+    owned' = per_node.o;
+    err' = per_node.e;
+  };
+  match res.err { #some(e) -> #err(e), #none -> #ok((res.gb, res.owned)) }
+}
+
+/// Checks the containment graph for cycles and orphan regions, then computes its dominator tree.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [gb]: Complete containment graph builder.
+/// - [owned]: Regions owned by a function or a structural node.
+/// - [roots]: Function body regions in function order.
+///
+/// ## Returns
+/// `#ok((dominators, roots))`.
+local finish_region_dominators(m: ZirModule, gb: DiGraphBuilder, owned: BitSet, roots: [RegionId]) -> #ok(
+  (Dominators, [RegionId]),
+)
+  | #err(ZirError) {
+  g = digraph_builder_build(gb);
+  match topo_sort(g) {
+    #cycle(cyc) -> #err(
+      #regionCycle(
+        loop i {
+          initial .regions: [RegionId] = [];
+          while i < cyc.len;
+          regions' = regions.push((cyc[i] else #outOfBounds -> node_id(-1)).raw);
+        }.regions,
+      ),
+    ),
+    #ok(_) -> {
+      orphan = loop rid {
+        initial .bad = -1;
+        while rid < m.regions.len && bad < 0;
+        if !bitset_contains(owned, rid) {
+          bad' = rid;
+        };
+      }.bad;
+      if orphan >= 0 { #err(#orphanRegion(orphan)) } else {
+        match dom_compute(g, node_id(m.regions.len)) {
+          #capacityOverflow(_) -> #err(#capacityOverflow("region dominators")),
+          #nodeOutOfBounds(_, _) -> #err(#capacityOverflow("region dominators")),
+          dom -> #ok((dom, roots)),
+        }
+      }
+    },
+  }
+}
+
+/// Checks that every node input, keypath dependency, and control capture is in scope and that each region's
+/// intra-region dependency graph is acyclic, returning a topological node order per region.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [dom]: Region dominator tree from [build_region_dominators].
+///
+/// ## Returns
+/// `#ok(orders)` indexed by `RegionId`; a region already in dependency order keeps its node order.
+///
+/// ## Fails
+/// `#valueOutOfBounds`, `#scopeViolation` with the using node, or `#valueCycle(region, nodes)`.
+check_intra_region_acyclicity(m: ZirModule, dom: Dominators) -> #ok([[NodeId]]) | #err(ZirError) {
+  def_r: Region = empty_region();
+  local_pos = loop rid {
+    initial .lp = fill_ints(m.nodes.len, -1);
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_r;
+    lp' = loop pos {
+      initial .a = lp;
+      while pos < reg.nodes.len;
+      a' = set_int(a, get_int(reg.nodes, pos, -1), pos);
+    }.a;
+  }.lp;
+  match build_node_keypath_deps(m) {
+    #err(e) -> #err(e),
+    #ok((kp_off, kp_vals)) -> {
+      t = NodeDepTables(local_pos:, kp_off:, kp_vals:, ctrl: build_control_capture_deps(m));
+      res = loop rid {
+        initial .orders: [[NodeId]] = [];
+        initial .err: #none | #some(ZirError) = #none;
+        while rid < m.regions.len && is_none(err);
+        match order_region(m, dom, rid, t) {
+          #err(e) -> {
+            err' = #some(e);
+          },
+          #ok(ord) -> {
+            orders' = orders.push(ord);
+          },
+        };
+      };
+      match res.err { #some(e) -> #err(e), #none -> #ok(res.orders) }
+    },
+  }
+}
+
+/// Records the dependency edges of every node in region [rid] and sorts the region's nodes.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [dom]: Region dominator tree.
+/// - [rid]: Region to order.
+/// - [t]: Shared per-node dependency tables.
+///
+/// ## Returns
+/// `#ok(order)`: the region's own node list when already ordered, else the topological order.
+local order_region(m: ZirModule, dom: Dominators, rid: RegionId, t: NodeDepTables) -> #ok([NodeId])
+  | #err(ZirError) {
+  reg = m.regions[rid] else #outOfBounds -> empty_region();
+  built = loop u_pos {
+    initial .gb = digraph_builder_with_nodes(reg.nodes.len);
+    initial .already = true;
+    initial .err: #none | #some(ZirError) = #none;
+    while u_pos < reg.nodes.len && is_none(err);
+    match record_region_node_deps(m, dom, rid, get_int(reg.nodes, u_pos, -1), u_pos, t, already, gb) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok((al, g)) -> {
+        already' = al;
+        gb' = g;
+      },
+    };
+  };
+  match built.err {
+    #some(e) -> #err(e),
+    #none -> {
+      sorted = topo_sort(digraph_builder_build(built.gb));
+      (is_cycle, ids) = match sorted { #ok(xs) -> (false, xs), #cycle(xs) -> (true, xs) };
+      mapped = if !is_cycle && built.already { reg.nodes } else {
+        loop i {
+          initial .acc: [NodeId] = [];
+          while i < ids.len;
+          acc' = acc.push(get_int(reg.nodes, (ids[i] else #outOfBounds -> node_id(-1)).raw, -1));
+        }.acc
+      };
+      if is_cycle { #err(#valueCycle(rid, mapped)) } else { #ok(mapped) }
+    },
+  }
+}
+
+/// Records the input, keypath, and control-capture dependency edges of node [nid], mirroring
+/// `record_region_node_deps`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [dom]: Region dominator tree.
+/// - [rid]: Region owning [nid].
+/// - [nid]: Using node.
+/// - [u_pos]: Position of [nid] inside [rid].
+/// - [t]: Shared per-node dependency tables.
+/// - [already0]: Whether every edge so far points forward in the region's node order.
+/// - [gb0]: Region dependency graph builder.
+///
+/// ## Returns
+/// `#ok((already, builder))`.
+local record_region_node_deps(
+  m: ZirModule,
+  dom: Dominators,
+  rid: RegionId,
+  nid: NodeId,
+  u_pos: int,
+  t: NodeDepTables,
+  already0: bool,
+  gb0: DiGraphBuilder,
+) -> #ok((bool, DiGraphBuilder)) | #err(ZirError) {
+  ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+  at = DepSite(rid:, nid:, u_pos:);
+  match record_node_deps(m, dom, at, t.local_pos, ins, 0, ins.len, already0, gb0) {
+    #err(e) -> #err(e),
+    #ok((al1, g1)) -> {
+      lo = get_int(t.kp_off, nid, 0);
+      hi = get_int(t.kp_off, nid + 1, lo);
+      match record_node_deps(m, dom, at, t.local_pos, t.kp_vals, lo, hi, al1, g1) {
+        #err(e) -> #err(e),
+        #ok((al2, g2)) -> {
+          prods: [NodeId] = t.ctrl.get(nid) else #notFound -> [];
+          r = loop pi {
+            initial .al = al2;
+            initial .g = g2;
+            while pi < prods.len;
+            d_pos = get_int(t.local_pos, get_int(prods, pi, -1), -1);
+            if d_pos >= 0 {
+              if d_pos >= u_pos {
+                al' = false;
+              };
+              g' = digraph_builder_add_edge(g, node_id(d_pos), node_id(u_pos));
+            };
+          };
+          #ok((r.al, r.g))
+        },
+      }
+    },
+  }
+}
+
+/// The using node of a dependency check.
+///
+/// ## Fields
+/// - [rid]: Region owning the node.
+/// - [nid]: Using node.
+/// - [u_pos]: Position of [nid] inside [rid].
+local struct DepSite { rid: RegionId, nid: NodeId, u_pos: int }
+
+/// Runs [record_node_dep] on each dependency `vals[lo..hi]` of a node in order, stopping at the first error.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [dom]: Region dominator tree.
+/// - [at]: Using node and its position.
+/// - [local_pos]: Position of each node inside its owning region.
+/// - [vals]: Dependency value list.
+/// - [lo]: First index of the dependencies in [vals].
+/// - [hi]: End index (exclusive) of the dependencies in [vals].
+/// - [al0]: Whether every edge so far points forward in the region's node order.
+/// - [g0]: Region dependency graph builder.
+///
+/// ## Returns
+/// `#ok((already, builder))`.
+local record_node_deps(
+  m: ZirModule,
+  dom: Dominators,
+  at: DepSite,
+  local_pos: [int],
+  vals: [ValueId],
+  lo: int,
+  hi: int,
+  al0: bool,
+  g0: DiGraphBuilder,
+) -> #ok((bool, DiGraphBuilder)) | #err(ZirError) {
+  res = loop i {
+    initial .al = al0;
+    initial .g = g0;
+    initial .err: #none | #some(ZirError) = #none;
+    while lo + i < hi && is_none(err);
+    match record_node_dep(m, dom, at, get_int(vals, lo + i, -1), local_pos, al, g) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok((al1, g1)) -> {
+        al' = al1;
+        g' = g1;
+      },
+    };
+  };
+  match res.err { #some(e) -> #err(e), #none -> #ok((res.al, res.g)) }
+}
+
+/// Checks that the region defining [dep] dominates the using region and, when [dep] is produced by a node of
+/// the same region, records the producer-to-user edge, mirroring `record_node_dep`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [dom]: Region dominator tree.
+/// - [at]: Using node and its position.
+/// - [dep]: Dependency value.
+/// - [local_pos]: Position of each node inside its owning region.
+/// - [already]: Whether every edge so far points forward in the region's node order.
+/// - [gb]: Region dependency graph builder.
+///
+/// ## Returns
+/// `#ok((already, builder))`.
+///
+/// ## Fails
+/// `#valueOutOfBounds`, or `#scopeViolation` when the defining region does not dominate the using region.
+local record_node_dep(
+  m: ZirModule,
+  dom: Dominators,
+  at: DepSite,
+  dep: ValueId,
+  local_pos: [int],
+  already: bool,
+  gb: DiGraphBuilder,
+) -> #ok((bool, DiGraphBuilder)) | #err(ZirError) = match get_value(m, dep) {
+  #err(e) -> #err(e),
+  #ok(def) -> if !dom_dominates(dom, node_id(def.region), node_id(at.rid)) {
+    #err(#scopeViolation(dep, def.region, at.rid, #some(at.nid)))
+  } else {
+    match def.origin {
+      #nodeOutput(def_nid, _) -> if def.region == at.rid {
+        // An unplaced producer reads as position `-1` and, like Rust's `u32::MAX`, breaks the order.
+        d_pos = get_int(local_pos, def_nid, -1);
+        al = already && d_pos >= 0 && d_pos < at.u_pos;
+        #ok((al, digraph_builder_add_edge(gb, node_id(d_pos), node_id(at.u_pos))))
+      } else { #ok((already, gb)) },
+      #regionParam(_, _) -> #ok((already, gb)),
+    }
+  },
+};
+
+/// Returns `true` when no error has been recorded.
+///
+/// ## Params
+/// - [err]: Running error slot.
+///
+/// ## Returns
+/// `true` for `#none`.
+local is_none(err: #none | #some(ZirError)) -> bool = match err { #none -> true, #some(_) -> false };
+
+/// Returns the empty region used as the default of an already bounds-checked read.
+///
+/// ## Returns
+/// A `#function` region with no parameters, nodes, or results.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);

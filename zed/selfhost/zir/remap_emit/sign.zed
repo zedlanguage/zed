@@ -1,0 +1,469 @@
+//! Domain evidence for even powers in remap certificates (`zed/selfhost/zir/remap_emit/sign.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/remap_emit/sign.rs
+
+import span.types.{u32_max};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.ir.{Region, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.remap.{ZirInjectivityCert};
+
+/// Optional `(group_index, group_count)` inherited from an enclosing `#componentProduct`.
+type OptGroup = #none | #some((int, int));
+
+/// Dependency provenance tracked for each SSA value during key-body postorder analysis.
+///
+/// ## Variants
+/// - [#constant]: Depends only on compile-time literals.
+/// - [#coordinate]: Depends exclusively on the single input tuple coordinate `i`.
+/// - [#other]: Depends on multiple coordinates or an opaque value.
+type PowerSource = #constant | #coordinate(int) | #other;
+
+/// Per-coordinate one-signed domain and even-power base evidence collected from a tuple key lambda body.
+///
+/// ## Fields
+/// - [active]: Sorted deduplicated indices of non-singleton projected tuple coordinates.
+/// - [domains]: Map from coordinate index to whether every projection of that coordinate is one-signed.
+/// - [powers]: Map from packed `(coord, exp)` key to whether every `Pow(base, exp)` using `coord` is safe.
+/// - [all_bases]: Map from exponent `exp` to whether every `Pow(base, exp)` in the body has a safe base.
+struct TupleEvidence {
+  active: [int],
+  domains: Map(int, bool),
+  powers: Map(int, bool),
+  all_bases: Map(int, bool),
+}
+
+/// Packs `(coord, exp)` (`0 <= exp <= u32::MAX`) into a unique non-negative map key.
+local pow_key(coord: int, exp: int) -> int = coord * (u32_max() + 1) + exp;
+
+/// Returns the producing `(node_id, node_kind)` of [value] when it is a node output.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [value]: Queried `ValueId`.
+///
+/// ## Returns
+/// `#some((node, kind))`, or `#none` for region parameters or out-of-bounds handles.
+power_producer(m: ZirModule, value: ValueId) -> #none | #some((NodeId, NodeKind)) = match m.values[value] {
+  #outOfBounds -> #none,
+  vd -> match vd.origin {
+    #regionParam(_, _) -> #none,
+    #nodeOutput(node, _) -> match m.nodes[node] { #outOfBounds -> #none, nd -> #some((node, nd.kind)) },
+  },
+};
+
+/// Extracts a `u32`-range integer literal from [value] if produced by `#constVal(#int(n))`.
+power_literal(m: ZirModule, value: ValueId) -> #none | #some(int) = match power_producer(m, value) {
+  #none -> #none,
+  #some((_, kind)) -> match kind {
+    #constVal(cid) -> match zir_const_val(m, cid) {
+      #some(#int(n)) -> if n >= 0 && n <= u32_max() then #some(n) else #none,
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+};
+
+/// Returns the projected coordinate index when [value] is `TupleGet(i)(key)` or `ArrayGet(key, const_i)`.
+power_projection(m: ZirModule, value: ValueId, key: ValueId) -> #none | #some(int) = match power_producer(
+  m,
+  value,
+) {
+  #none -> #none,
+  #some((node, op)) -> match zir_node_inputs(m, node) {
+    #none -> #none,
+    #some(ins) -> match op {
+      #prim(#tupleGet(i)) -> if ins.len == 1 && get_int(ins, 0, -1) == key then #some(i) else #none,
+      #prim(#arrayGet) -> if ins.len == 2 && get_int(ins, 0, -1) == key {
+        power_literal(m, get_int(ins, 1, -1))
+      } else { #none },
+      _ -> #none,
+    },
+  },
+};
+
+/// Returns `true` iff every integer in [vals] is non-negative or every integer is non-positive.
+local finite_set_one_signed(vals: [int]) -> bool {
+  res = loop i {
+    initial .all_nonneg = true;
+    initial .all_nonpos = true;
+    while i < vals.len && (all_nonneg || all_nonpos);
+    v = get_int(vals, i, 0);
+    if v < 0 {
+      all_nonneg' = false;
+    };
+    if v > 0 {
+      all_nonpos' = false;
+    };
+  };
+  res.all_nonneg || res.all_nonpos
+}
+
+/// Returns `true` iff [fact] is an integer edge whose domain is bottom, entirely `>= 0`, or entirely `<= 0`.
+///
+/// ## Params
+/// - [fact]: Value [EdgeFact] to test.
+///
+/// ## Returns
+/// `true` when [fact] certifies a one-signed integer domain.
+power_one_signed(fact: EdgeFact) -> bool = match fact.ty {
+  #int -> match fact.domain {
+    #none -> false,
+    dom -> if dom.is_bottom { true } else {
+      iv_ok = match dom.interval {
+        #none -> false,
+        iv -> match iv.lo { #some(lo) -> lo >= 0, #none -> false }
+          || match iv.hi { #some(hi) -> hi <= 0, #none -> false },
+      };
+      if iv_ok { true } else {
+        match dom.finite_set { #none -> false, #some(vals) -> finite_set_one_signed(vals) }
+      }
+    },
+  },
+  _ -> false,
+};
+
+/// Joins two [PowerSource] dependencies across an operator's inputs.
+local source_join(lhs: PowerSource, rhs: PowerSource) -> PowerSource = match lhs {
+  #constant -> rhs,
+  #coordinate(a) -> match rhs {
+    #constant -> #coordinate(a),
+    #coordinate(b) -> if a == b then #coordinate(a) else #other,
+    #other -> #other,
+  },
+  #other -> match rhs { #constant -> #other, _ -> #other },
+};
+
+/// Constructs an empty [TupleEvidence] record.
+///
+/// ## Returns
+/// Empty [TupleEvidence].
+tuple_evidence_new() -> TupleEvidence = TupleEvidence(
+  active: [],
+  domains: Map(),
+  powers: Map(),
+  all_bases: Map(),
+);
+
+/// Records one projected coordinate [index] with its edge [fact] into [ev].
+///
+/// ## Params
+/// - [ev]: Accumulated evidence.
+/// - [index]: Projected coordinate ordinal.
+/// - [fact]: Edge fact on the projection output.
+///
+/// ## Returns
+/// Updated [TupleEvidence].
+tuple_evidence_projection(ev: TupleEvidence, index: int, fact: EdgeFact) -> TupleEvidence {
+  prev = match ev.domains.get(index) { #notFound -> true, b -> b };
+  domains = ev.domains.set(index, prev && power_one_signed(fact));
+  is_singleton = match fact.domain {
+    #none -> false,
+    d -> match d.interval {
+      #none -> false,
+      iv -> match iv.lo {
+        #none -> false,
+        #some(lo) -> match iv.hi { #none -> false, #some(hi) -> lo == hi },
+      },
+    },
+  };
+  active = if is_singleton then ev.active else ev.active.push(index);
+  ev with { active = active, domains = domains }
+}
+
+/// Inserts a boolean power-evidence flag for `(coord, exp)` into [ev].
+tuple_evidence_record_power(ev: TupleEvidence, coord: int, exp: int, ok: bool) -> TupleEvidence {
+  k = pow_key(coord, exp);
+  prev = match ev.powers.get(k) { #notFound -> true, b -> b };
+  ev with { powers = ev.powers.set(k, prev && ok) }
+}
+
+/// Inserts a boolean fallback base flag for exponent [exp] into [ev].
+tuple_evidence_record_all_bases(ev: TupleEvidence, exp: int, ok: bool) -> TupleEvidence {
+  prev = match ev.all_bases.get(exp) { #notFound -> true, b -> b };
+  ev with { all_bases = ev.all_bases.set(exp, prev && ok) }
+}
+
+/// Checks whether [ev] proves that the coordinate(s) for [group] and exponent [exp] have one-signed domains.
+///
+/// ## Params
+/// - [ev]: Collected [TupleEvidence] for the tuple key lambda.
+/// - [arity]: Tuple arity of the key parameter.
+/// - [exp]: Even exponent `>= 2`.
+/// - [group]: Optional `(group_idx, group_count)` from an enclosing `#componentProduct`.
+///
+/// ## Returns
+/// `true` iff every applicable base is proven one-signed.
+tuple_evidence_proves(ev: TupleEvidence, arity: int, exp: int, group: OptGroup) -> bool {
+  too_many = match group { #some((_, n)) -> n > arity, #none -> false };
+  if too_many { false } else {
+    coord: #none | #some(int) = match group {
+      #some((i, n)) -> if n == arity { #some(i) } else if n == ev.active.len {
+        #some(get_int(ev.active, i, -1))
+      } else { #none },
+      #none -> if ev.active.len == 1 then #some(get_int(ev.active, 0, -1)) else #none,
+    };
+    match coord {
+      #some(index) -> {
+        dom_ok = match ev.domains.get(index) { #notFound -> false, b -> b };
+        pow_ok = match ev.powers.get(pow_key(index, exp)) { #notFound -> false, b -> b };
+        dom_ok && pow_ok
+      },
+      #none -> match ev.all_bases.get(exp) { #notFound -> false, b -> b },
+    }
+  }
+}
+
+/// Evaluates the exit step of postorder DAG traversal on a non-projection, non-const node.
+local step_postorder_exit(
+  m: ZirModule,
+  value: ValueId,
+  kind: NodeKind,
+  args: [ValueId],
+  ev: TupleEvidence,
+  sources: Map(int, PowerSource),
+) -> (TupleEvidence, Map(int, PowerSource)) {
+  ev1 = match kind {
+    #prim(#pow) -> if args.len == 2 {
+      base = get_int(args, 0, -1);
+      exp_v = get_int(args, 1, -1);
+      match power_literal(m, exp_v) {
+        #none -> ev,
+        #some(exp) -> {
+          bsrc = match sources.get(base) { #notFound -> #other, s -> s };
+          (signed, ev_p) = match bsrc {
+            #coordinate(i) -> {
+              dom_ok = match ev.domains.get(i) { #notFound -> false, b -> b };
+              base_ok = match zir_edge_fact(m, base) { #none -> false, #some(f) -> power_one_signed(f) };
+              ok = dom_ok && base_ok;
+              (ok, tuple_evidence_record_power(ev, i, exp, ok))
+            },
+            _ -> (false, ev),
+          };
+          tuple_evidence_record_all_bases(ev_p, exp, signed)
+        },
+      }
+    } else { ev },
+    _ -> ev,
+  };
+  deps = loop i {
+    initial .acc: PowerSource = #constant;
+    while i < args.len;
+    a = get_int(args, i, -1);
+    s = match sources.get(a) { #notFound -> #other, found -> found };
+    acc' = source_join(acc, s);
+  }.acc;
+  (ev1, sources.set(value, deps))
+}
+
+/// Walks the returned key DAG of [body] in iterative postorder to collect per-coordinate domain evidence.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [body]: Key lambda body [Region].
+/// - [key]: Key parameter `ValueId`.
+/// - [arity]: Tuple arity of [key].
+///
+/// ## Returns
+/// Populated [TupleEvidence] with sorted deduplicated `active` coordinates.
+power_tuple_evidence(m: ZirModule, body: Region, key: ValueId, arity: int) -> TupleEvidence {
+  init_work = loop i {
+    initial .w: [(int, bool)] = [];
+    while i < body.results.len;
+    w' = w.push((get_int(body.results, i, -1), false));
+  }.w;
+  empty_w: [(int, bool)] = [];
+  st = loop {
+    initial .ev = tuple_evidence_new();
+    initial .sources: Map(int, PowerSource) = Map();
+    initial work = init_work;
+    while work.len > 0;
+    (rest, item) = work.pop() else #empty -> (empty_w, (-1, false));
+    (value, exit) = item;
+    if !exit && sources.contains(value) {
+      work' = rest;
+    } else {
+      src0 = if exit then sources else sources.set(value, #other);
+      match power_producer(m, value) {
+        #none -> {
+          sources' = src0;
+          work' = rest;
+        },
+        #some((node, kind)) -> match zir_node_inputs(m, node) {
+          #none -> {
+            sources' = src0;
+            work' = rest;
+          },
+          #some(args) -> match power_projection(m, value, key) {
+            #some(index) -> {
+              if index >= 0 && index < arity {
+                match zir_edge_fact(m, value) {
+                  #some(fact) -> {
+                    ev' = tuple_evidence_projection(ev, index, fact);
+                    sources' = src0.set(value, #coordinate(index));
+                  },
+                  #none -> {
+                    sources' = src0;
+                  },
+                };
+              } else {
+                sources' = src0;
+              };
+              work' = rest;
+            },
+            #none -> match kind {
+              #constVal(_) -> {
+                sources' = src0.set(value, #constant);
+                work' = rest;
+              },
+              _ -> if exit {
+                (ev2, src2) = step_postorder_exit(m, value, kind, args, ev, src0);
+                ev' = ev2;
+                sources' = src2;
+                work' = rest;
+              } else {
+                w1 = rest.push((value, true));
+                w2 = loop j {
+                  initial .acc = w1;
+                  while j < args.len;
+                  acc' = acc.push((get_int(args, j, -1), false));
+                }.acc;
+                sources' = src0;
+                work' = w2;
+              },
+            },
+          },
+        },
+      };
+    };
+  };
+  st.ev with { active = sort_dedup_ints(st.ev.active) }
+}
+
+/// Extracts `(body_region, key_param_id, key_edge_fact)` from the key-function lambda of remap [node].
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [node]: Annotated remap `NodeId`.
+///
+/// ## Returns
+/// `#some((body, key, fact))` or `#none`.
+power_lambda_key(m: ZirModule, node: NodeId) -> #none
+  | #some((Region, ValueId, EdgeFact)) = match zir_node_inputs(m, node) {
+  #none -> #none,
+  #some(ins) -> match ins[1] {
+    #outOfBounds -> #none,
+    lam -> match power_producer(m, lam) {
+      #none -> #none,
+      #some((_, kind)) -> match kind {
+        #lambda(body_id, _, _) -> match m.regions[body_id] {
+          #outOfBounds -> #none,
+          body -> match body.params[0] {
+            #outOfBounds -> #none,
+            key -> match zir_edge_fact(m, key) { #none -> #none, #some(fact) -> #some((body, key, fact)) },
+          },
+        },
+        _ -> #none,
+      },
+    },
+  },
+};
+
+/// Returns the shared tuple arity of [ty] when it is a tuple or a non-empty union of uniform-arity tuples.
+///
+/// ## Params
+/// - [ty]: Key parameter [ZirType].
+///
+/// ## Returns
+/// `#some(arity)` or `#none`.
+power_tuple_arity(ty: ZirType) -> #none | #some(int) = match ty {
+  #tuple(items) -> #some(items.len),
+  #union(arms) -> match arms[0] {
+    #outOfBounds -> #none,
+    first -> match first {
+      #tuple(f_items) -> {
+        n = f_items.len;
+        ok = loop i {
+          initial .all_match = true;
+          while i < arms.len && all_match;
+          all_match' = match arms[i] { #tuple(its) -> its.len == n, _ -> false };
+        }.all_match;
+        if ok then #some(n) else #none
+      },
+      _ -> #none,
+    },
+  },
+  _ -> #none,
+};
+
+/// Collects every even-power `(exp, group)` requirement across [cert] and its `sub_witnesses`.
+local collect_even_power_reqs(cert: ZirInjectivityCert) -> [(int, OptGroup)] {
+  empty_s: [(ZirInjectivityCert, OptGroup)] = [];
+  loop {
+    initial stack: [(ZirInjectivityCert, OptGroup)] = [(cert, #none)];
+    initial .req: [(int, OptGroup)] = [];
+    while stack.len > 0;
+    (rest, cur_pair) = stack.pop() else #empty -> (empty_s, (cert, #none));
+    (cur, grp) = cur_pair;
+    req' = match cur.detail {
+      #monotonePower(exp) -> if exp >= 2 && exp mod 2 == 0 then req.push((exp, grp)) else req,
+      _ -> req,
+    };
+    stack' = loop i {
+      initial .s = rest;
+      while i < cur.sub_witnesses.len;
+      child = cur.sub_witnesses[i] else #outOfBounds -> cert;
+      coord: OptGroup = match cur.detail { #componentProduct(groups) -> #some((i, groups)), _ -> grp };
+      s' = s.push((child, coord));
+    }.s;
+  }.req
+}
+
+/// Validates that every even monotone power witness inside [cert] is backed by a proven one-signed key
+/// domain.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [node]: Annotated remap `NodeId`.
+/// - [cert]: Candidate [ZirInjectivityCert].
+///
+/// ## Returns
+/// `true` iff [cert] contains no even powers or every required coordinate has one-signed domain evidence.
+validate_power_domains(m: ZirModule, node: NodeId, cert: ZirInjectivityCert) -> bool {
+  reqs = collect_even_power_reqs(cert);
+  if reqs.len == 0 { true } else {
+    match power_lambda_key(m, node) {
+      #none -> false,
+      #some((body, key, fact)) -> match fact.ty {
+        #int -> if !power_one_signed(fact) { false } else {
+          loop i {
+            initial .ok = true;
+            while i < reqs.len && ok;
+            (_, grp) = reqs[i] else #outOfBounds -> (0, #none);
+            ok' = match grp { #none -> true, #some((idx, n)) -> idx == 0 && n == 1 };
+          }.ok
+        },
+        _ -> match power_tuple_arity(fact.ty) {
+          #none -> false,
+          #some(arity) -> {
+            ev = power_tuple_evidence(m, body, key, arity);
+            loop i {
+              initial .ok = true;
+              while i < reqs.len && ok;
+              (exp, grp) = reqs[i] else #outOfBounds -> (0, #none);
+              ok' = tuple_evidence_proves(ev, arity, exp, grp);
+            }.ok
+          },
+        },
+      },
+    }
+  }
+}

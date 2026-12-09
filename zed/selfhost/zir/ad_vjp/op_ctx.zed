@@ -1,0 +1,174 @@
+//! Shared reverse-mode operation contexts and scalar adjoint helpers (`zed/selfhost/zir/ad_vjp/op_ctx.zed`).
+//!
+//! Exports `ScalarVjpCtx`, `PrimVjpCtx`, `require_diff_input`, `take_out_cotan`, and `emit_mul_term` in a
+//! clean intermediate layer so `arith`, `arith_pow`, `kink`, `math`, `array_ops`, `array_ops_seq`,
+//! `record_ops`, and `struct_ops` compose strictly acyclically.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/arith.rs (`ScalarVjpCtx`, `require_diff_input`, `take_out_cotan`,
+//! `emit_mul_term`), crates/zed-zir/src/ad_vjp/struct_ops.rs (`PrimVjpCtx`)
+
+import zir.ad_jvp.shared.{
+  ScalarCarrier,
+  is_differentiable_zir_type,
+  join_scalar_tangent_ty,
+  scalar_carrier_to_zir_type,
+};
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ad_vjp.builder.{vb_emit_prim_ty};
+
+import zir.ad_jvp.zero.{is_positive_finite_const};
+
+import zir.ad_vjp.cotan.{
+  CotanMap,
+  CotanVal,
+  can_elide_zero_cotan,
+  cotan_map_add_contrib,
+  cotan_map_get,
+  materialize_cotan,
+};
+
+import zir.ad_vjp.state.{RevCtx, VjpState};
+
+import zir.ad_vjp.types.{MalformedOpErr, VjpCheckRes, VjpError, vjp_config_not_diff_atom};
+
+import span.types.{Span};
+
+/// Shared context passed to scalar arithmetic reverse adjoint emitters.
+///
+/// ## Fields
+/// - [rcx]: active [RevCtx].
+/// - [orig_nid]: original `NodeId`.
+/// - [carrier]: continuous [ScalarCarrier] of the operation.
+/// - [orig_inputs]: original operand `ValueId` slice.
+/// - [orig_out]: original scalar output `ValueId`.
+/// - [span]: source [Span].
+struct ScalarVjpCtx {
+  rcx: RevCtx,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  orig_inputs: [int],
+  orig_out: int,
+  span: Span,
+}
+
+/// Shared context passed to general primitive reverse-mode adjoint emitters.
+///
+/// ## Fields
+/// - [rcx]: active [RevCtx].
+/// - [orig_nid]: original `NodeId`.
+/// - [orig_inputs]: original operand `ValueId` slice.
+/// - [orig_out]: original output `ValueId`.
+/// - [orig_out_fact]: explicit [EdgeFact] attached to [orig_out].
+/// - [span]: source [Span].
+struct PrimVjpCtx {
+  rcx: RevCtx,
+  orig_nid: int,
+  orig_inputs: [int],
+  orig_out: int,
+  orig_out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Fallible transition returning updated `(VjpState, CotanMap)` or [VjpError].
+///
+/// ## Variants
+/// - [#ok]: updated `(state, cotans)`.
+/// - [#err]: typed [VjpError].
+type VjpCotanRes = #ok((VjpState, CotanMap)) | #err(VjpError);
+
+/// Fallible transition returning `(VjpState, CotanMap, handled)` for primitive dispatchers.
+///
+/// ## Variants
+/// - [#ok]: triple `(state, cotans, handled)`.
+/// - [#err]: typed [VjpError].
+type VjpTryCotanRes = #ok((VjpState, CotanMap, bool)) | #err(VjpError);
+
+/// Rejects discrete non-differentiable operands fed into continuous scalar arithmetic.
+///
+/// Mirrors `arith::require_diff_input` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_val]: operand source `ValueId`.
+/// - [node]: owning `NodeId` for error reporting.
+///
+/// ## Returns
+/// `#ok(())` when differentiable, else `#err(#malformedOperand(...))`.
+require_diff_input(st: VjpState, orig_val: int, node: int) -> VjpCheckRes {
+  ty = match zir_edge_fact(st.src, orig_val) { #some(f) -> f.ty, #none -> #unknown };
+  if !is_differentiable_zir_type(ty) {
+    #err(
+      #malformedOperand(
+        MalformedOpErr(
+          node:,
+          reason: "discrete non-differentiable operand used in continuous scalar arithmetic",
+        ),
+      ),
+    )
+  } else { #ok(()) }
+}
+
+/// Reads the output cotangent for [orig_out], defaulting its static type to [carrier].
+///
+/// Mirrors `arith::take_out_cotan` 1-to-1.
+///
+/// ## Params
+/// - [cotans]: active [CotanMap].
+/// - [orig_out]: source output `ValueId`.
+/// - [carrier]: scalar [ScalarCarrier].
+///
+/// ## Returns
+/// Pair `(cotan_val, cotan_ty)`.
+take_out_cotan(cotans: CotanMap, orig_out: int, carrier: ScalarCarrier) -> (CotanVal, ZirType) {
+  got = cotan_map_get(cotans, orig_out);
+  ty = match got[1] { #some(t) -> t, #none -> scalar_carrier_to_zir_type(carrier) };
+  (got[0], ty)
+}
+
+/// Emits one reverse product term $\bar{x} \mathrel{+}= u \cdot p_{\text{other}}$ for `Mul`/`Fma`.
+///
+/// Elides zero cotangents whenever exact/reals mode permits OR [other_orig] is a statically known strictly
+/// positive finite constant.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rev_rid]: destination reverse `RegionId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [target_orig]: source `ValueId` receiving the contribution.
+/// - [other_orig]: sibling factor source `ValueId` (inspected for positive finite constant).
+/// - [other_primal]: sibling factor in-scope primal `ValueId`.
+/// - [u]: output cotangent [CotanVal].
+/// - [u_ty]: output cotangent [ZirType].
+/// - [cotans]: active [CotanMap].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+emit_mul_term(
+  st: VjpState,
+  rev_rid: int,
+  carrier: ScalarCarrier,
+  target_orig: int,
+  other_orig: int,
+  other_primal: int,
+  u: CotanVal,
+  u_ty: ZirType,
+  cotans: CotanMap,
+  span: Span,
+) -> (VjpState, CotanMap) {
+  is_zero = match u { #zero -> true, _ -> false };
+  if is_zero && (can_elide_zero_cotan(st, carrier) || is_positive_finite_const(st.src, other_orig)) {
+    st2 = st with { stats = st.stats with { zero_cotangents_elided = st.stats.zero_cotangents_elided + 1 } };
+    (st2, cotans)
+  } else {
+    mat = materialize_cotan(st.builder, rev_rid, u, u_ty, span);
+    out_ty = join_scalar_tangent_ty(carrier, #some(u_ty), #none, vjp_config_not_diff_atom(st.config));
+    prod = vb_emit_prim_ty(mat.b, rev_rid, #mul, [mat.val, other_primal], out_ty, span);
+    st1 = st with { builder = prod.b };
+    cotan_map_add_contrib(cotans, st1, rev_rid, target_orig, #val(prod.val), out_ty, span)
+  }
+}

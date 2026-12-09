@@ -1,0 +1,323 @@
+//! Single-pass explicit-stack iterative RVSDG [ZirModule] rewriter for dominator-based tail-lambda
+//! contification: the entry point, rewriter construction, the work-stack driver, and per-node dispatch.
+//!
+//! Mirrors: crates/zed-zir/src/contify_rewrite.rs (`rewrite_module` and the `impl Rewriter` methods `new`,
+//! `rewrite_all_functions`, `drain_stack`, `step_region`, `dispatch_node`). The rewriter state, its frame
+//! types, and its small accessor methods live in `zir.contify_rewrite_types`.
+
+import zir.builder.{builder_begin_function, builder_finish, builder_new, builder_set_entry};
+
+import zir.contify_ctrl.{rewriter_emit_simple_node};
+
+import zir.contify_ctrl_finish.{rewriter_finish_work_frame};
+
+import zir.contify_ctrl_step.{
+  rewriter_step_lambda,
+  rewriter_step_load_param,
+  rewriter_step_return,
+  rewriter_step_tail_indirect_apply,
+};
+
+import zir.contify_dispatch.{rewriter_apply_region_finish};
+
+import zir.contify_lower.{exit_table_new};
+
+import zir.contify_lower_emit.{rewriter_emit_exit_for_direct};
+
+import zir.contify_meta.{meta_index_build, tail_reach_build};
+
+import zir.contify_meta_rw.{rewriter_flush_keypaths_since, rewriter_queue_keypath_if_present};
+
+import zir.contify_region_ops.{make_param_specs, pair_params, rewriter_direct_exit_for_region};
+
+import zir.contify_region_ops_step.{rewriter_step_else_handle, rewriter_step_gamma, rewriter_step_theta};
+
+import zir.contify_rewrite_types.{
+  RegionFrame,
+  Rewriter,
+  WorkFrame,
+  rewriter_bind_val,
+  rewriter_dst_region_params,
+  rewriter_map_val,
+  rewriter_node_span,
+  rewriter_push_region_frame,
+  rewriter_push_work,
+  rewriter_restore_to,
+  rewriter_src_node,
+  rewriter_src_region,
+  rewriter_tail_node,
+};
+
+import zir.contify_types.{PlannedContify};
+
+import zir.error.{ZirError};
+
+import zir.ir.{FuncDef, ZirModule};
+
+import zir.ir_ops.{NodeKind};
+
+import intern.interner.{sym_id};
+
+import zir.arr.{fill_opt_ints, set_opt_int};
+
+import span.types.{Span, span_synthetic};
+
+import zir.ir_ids.{FuncId, NodeId, ValueId};
+
+/// Rewrites [module] according to [planned] in a single iterative `O(V + E)` pass, returning the first
+/// recorded error if any.
+rewrite_module(module: ZirModule, planned: PlannedContify) -> ZirModule | #err(ZirError) = match rewriter_new(
+  module,
+  planned,
+) {
+  #err(e) -> #err(e),
+  rw -> {
+    rw1 = rewriter_rewrite_all_functions(rw);
+    match rw1.first_err { #some(e) -> #err(e), #none -> builder_finish(rw1.builder) }
+  },
+};
+
+/// Returns the empty function definition used for out-of-range reads.
+local empty_func_def() -> FuncDef = FuncDef(
+  name: sym_id(0),
+  body: 0,
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Builds a [Rewriter] for [src]: begins one destination function per source function (mapping each body
+/// region) and sets the entry function.
+rewriter_new(src: ZirModule, planned: PlannedContify) -> Rewriter | #err(ZirError) {
+  def_fn = empty_func_def();
+  fin = loop i {
+    initial .b = builder_new();
+    initial .func_map: [FuncId] = [];
+    initial .region_map = fill_opt_ints(src.regions.len);
+    initial .err: #none | #some(ZirError) = #none;
+    while i < src.funcs.len && match err { #none -> true, #some(_) -> false };
+    func = src.funcs[i] else #outOfBounds -> def_fn;
+    match src.regions[func.body] {
+      #outOfBounds -> {
+        err' = #some(#regionOutOfBounds(func.body, src.regions.len));
+      },
+      body -> {
+        next_rid = b.module.regions.len;
+        rm1 = set_opt_int(region_map, func.body, #some(next_rid));
+        specs = make_param_specs(src, body.params, rm1, next_rid);
+        match builder_begin_function(b, func.name, specs, func.exported, func.span) {
+          #err(e) -> {
+            err' = #some(e);
+            region_map' = rm1;
+          },
+          (b1, new_fid, new_body, _ps) -> {
+            b' = b1;
+            func_map' = func_map.push(new_fid);
+            region_map' = set_opt_int(rm1, func.body, #some(new_body));
+          },
+        };
+      },
+    };
+  };
+  empty_undo: [(ValueId, #none | #some(ValueId))] = [];
+  empty_stack: [WorkFrame] = [];
+  empty_kps: [(int, ValueId)] = [];
+  match fin.err {
+    #some(e) -> #err(e),
+    #none -> {
+      b2 = match src.entry {
+        #some(e) -> builder_set_entry(fin.b, fin.func_map[e] else #outOfBounds -> 0),
+        #none -> fin.b,
+      };
+      Rewriter(
+        src:,
+        planned:,
+        builder: b2,
+        first_err: #none,
+        exits: exit_table_new(),
+        func_map: fin.func_map,
+        region_map: fin.region_map,
+        val_map: fill_opt_ints(src.values.len),
+        undo: empty_undo,
+        stack: empty_stack,
+        meta: meta_index_build(src),
+        tail_reach: tail_reach_build(src, planned),
+        pending_kps: empty_kps,
+      )
+    },
+  }
+}
+
+/// Lowers every source function body into its destination body, draining the work stack after each.
+local rewriter_rewrite_all_functions(rw: Rewriter) -> Rewriter {
+  def_fn = empty_func_def();
+  loop fid {
+    initial .cur = rw;
+    while fid < rw.src.funcs.len;
+    func = cur.src.funcs[fid] else #outOfBounds -> def_fn;
+    new_fid = cur.func_map[fid] else #outOfBounds -> -1;
+    cur' = match cur.builder.module.funcs[new_fid] {
+      #outOfBounds -> cur,
+      nf -> match rewriter_src_region(cur, func.body) {
+        #none -> cur,
+        #some(src_reg) -> {
+          bindings = pair_params(src_reg.params, rewriter_dst_region_params(cur, nf.body));
+          (c1, direct_exit) = rewriter_direct_exit_for_region(cur, func.body, nf.body);
+          c2 = rewriter_push_region_frame(
+            c1,
+            func.body,
+            nf.body,
+            false,
+            direct_exit,
+            bindings,
+            #setResults(nf.body),
+          );
+          rewriter_drain_stack(c2)
+        },
+      },
+    };
+  }.cur
+}
+
+/// Pops and runs work frames until the stack is empty.
+local rewriter_drain_stack(rw: Rewriter) -> Rewriter = loop {
+  initial .cur = rw;
+  while cur.stack.len > 0;
+  cur' = match cur.stack.pop() {
+    #empty -> cur,
+    (rest, frame) -> match frame {
+      #lowerRegion(rf) -> rewriter_step_region(cur with { stack = rest }, rf),
+      #finish(ff) -> rewriter_finish_work_frame(cur with { stack = rest }, ff),
+    },
+  };
+}.cur;
+
+/// On first entry to [rf], records the undo and keypath marks and applies the initial bindings (queueing
+/// their keypaths unless the region is inlined).
+local rewriter_enter_region(rw: Rewriter, rf: RegionFrame) -> (Rewriter, RegionFrame) {
+  empty_bindings: [(ValueId, ValueId)] = [];
+  if rf.entered { (rw, rf) } else {
+    bound = loop i {
+      initial .cur = rw;
+      while i < rf.init_bindings.len;
+      (old_v, new_v) = rf.init_bindings[i] else #outOfBounds -> (0, 0);
+      c1 = rewriter_bind_val(cur, old_v, new_v);
+      cur' = if rf.inlined { c1 } else { rewriter_queue_keypath_if_present(c1, old_v, new_v) };
+    }.cur;
+    marked = rf with {
+      entered = true,
+      undo_mark = rw.undo.len,
+      kp_mark = rw.pending_kps.len,
+      init_bindings = empty_bindings,
+    };
+    (bound, marked)
+  }
+}
+
+/// Completes region frame [rf]: flushes its keypaths, computes its exit values, unwinds its bindings
+/// (deferred under a host-group dispatch), and applies its finish.
+local rewriter_finish_region(rw: Rewriter, rf: RegionFrame) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  rw1 = rewriter_flush_keypaths_since(rw, rf.kp_mark);
+  (rw2, final_vals) = if rf.tail_handled {
+    (rw1, match rf.produced_exit { #some(vs) -> vs, #none -> empty_vals })
+  } else {
+    results = match rewriter_src_region(rw1, rf.src_region) { #none -> empty_vals, #some(r) -> r.results };
+    mapped = loop i {
+      initial .cur = rw1;
+      initial .out: [ValueId] = [];
+      while i < results.len;
+      (c1, v) = rewriter_map_val(cur, results[i] else #outOfBounds -> 0);
+      cur' = c1;
+      out' = out.push(v);
+    };
+    span: Span = if rf.nodes.len == 0 { span_synthetic() } else {
+      rewriter_node_span(mapped.cur, rf.nodes[rf.nodes.len - 1] else #outOfBounds -> 0)
+    };
+    rewriter_emit_exit_for_direct(mapped.cur, rf.dst_region, mapped.out, rf.exit_id, span)
+  };
+  is_dispatch = match rf.finish {
+    #dispatchHostGroup(_, _, _, _, _) -> true,
+    (#setResults(_)
+    | #setElseBodyResults(_, _, _)
+    | #wrapExit(_, _, _, _)
+    | #rotateThetaBodyResults(_, _)
+    | #returnToParent) -> false,
+  };
+  rw3 = if is_dispatch { rewriter_push_work(rw2, #finish(#restoreUndo(rf.undo_mark))) } else {
+    rewriter_restore_to(rw2, rf.undo_mark)
+  };
+  rewriter_apply_region_finish(rw3, rf.finish, final_vals)
+}
+
+/// Advances region frame `rf` by one node, or completes it once every node is lowered. A missing source node
+/// drops the frame, as the Rust source does.
+local rewriter_step_region(rw: Rewriter, rf0: RegionFrame) -> Rewriter {
+  (rw1, rf) = rewriter_enter_region(rw, rf0);
+  if rf.cursor >= rf.nodes.len { rewriter_finish_region(rw1, rf) } else {
+    nid = rf.nodes[rf.cursor] else #outOfBounds -> 0;
+    is_tail = match rewriter_tail_node(rw1, rf.src_region) { #some(t) -> t == nid, #none -> false };
+    match rewriter_src_node(rw1, nid) {
+      #none -> rw1,
+      #some(node) -> rewriter_dispatch_node(
+        rw1,
+        rf with { cursor = rf.cursor + 1 },
+        nid,
+        node.kind,
+        is_tail,
+        rewriter_node_span(rw1, nid),
+      ),
+    }
+  }
+}
+
+/// Copies leaf node [nid] of [kind] into the destination region and resumes [rf].
+local rewriter_copy_leaf(
+  rw: Rewriter,
+  rf: RegionFrame,
+  nid: NodeId,
+  kind: NodeKind,
+  span: Span,
+) -> Rewriter = rewriter_push_work(
+  rewriter_emit_simple_node(rw, nid, kind, rf.dst_region, span),
+  #lowerRegion(rf),
+);
+
+/// Routes source node [nid] of [kind] to its lowering step; leaf nodes are copied and the frame resumes.
+local rewriter_dispatch_node(
+  rw: Rewriter,
+  rf: RegionFrame,
+  nid: NodeId,
+  kind: NodeKind,
+  is_tail: bool,
+  span: Span,
+) -> Rewriter {
+  match kind {
+    #lambda(body, param_count, result_count) -> rewriter_step_lambda(
+      rw,
+      rf,
+      nid,
+      body,
+      param_count,
+      result_count,
+      span,
+    ),
+    #apply(#indirect) -> if is_tail { rewriter_step_tail_indirect_apply(rw, rf, nid, span) } else {
+      rewriter_copy_leaf(rw, rf, nid, kind, span)
+    },
+    #gamma(branches) -> rewriter_step_gamma(rw, rf, nid, branches, is_tail, span),
+    #elseHandle(body, arms, default_arm) -> rewriter_step_else_handle(
+      rw,
+      rf,
+      nid,
+      body,
+      arms,
+      default_arm,
+      is_tail,
+      span,
+    ),
+    #theta(body) -> rewriter_step_theta(rw, rf, nid, body, span),
+    #loadParam(index) -> rewriter_step_load_param(rw, rf, nid, index, span),
+    #returnNode -> rewriter_step_return(rw, rf, nid, span),
+    _ -> rewriter_copy_leaf(rw, rf, nid, kind, span),
+  }
+}

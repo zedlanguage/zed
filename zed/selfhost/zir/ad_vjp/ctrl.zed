@@ -1,0 +1,405 @@
+//! Strictly iterative $O(V + E)$ reverse-mode VJP and gradient driver and worklist scheduler
+//! (`zed/selfhost/zir/ad_vjp/ctrl.zed`).
+//!
+//! Mirrors `run_vjp`, `remap_lifted_vjp_maps`, `init_state`, `drain_worklist`, `dispatch_region_job`,
+//! `dispatch_theta_job`, and `finalize_vjp_result` from `crates/zed-zir/src/ad_vjp/ctrl.rs` 1-to-1. The
+//! shared state types live in `zir.ad_vjp.state`; pre-declaration lives in `zir.ad_vjp.ctrl_predecl`.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl.rs.
+
+import zir.ad_jvp.analyze.{collect_target_funcs};
+
+import zir.ad_jvp.analyze_kink.{analyze_kink_propagation};
+
+import zir.ad_jvp.analyze_state.{check_no_state_tokens};
+
+import zir.ad_jvp.shared.{
+  JvpMathCatalog,
+  MathCatalogEntry,
+  OptZirType,
+  jvp_math_catalog_new,
+  jvp_math_catalog_register,
+};
+
+import zir.ir.{FuncDef, ZirModule, zir_edge_fact};
+
+import zir.validate.{validate_module};
+
+import zir.ad_jvp.types.{jvp_math_catalog_iter_funcs};
+
+import zir.ad_vjp.builder.{vb_finish, vb_new, vb_set_entry};
+
+import zir.ad_vjp.cotan.{cotan_type_for};
+
+import zir.ad_vjp.ctrl_clone.{clone_region_verbatim};
+
+import zir.ad_vjp.ctrl_clone_scan.{collect_direct_helper_callees, validate_gradient_returns};
+
+import zir.ad_vjp.ctrl_predecl.{predeclare_fwd_pb_helpers, predeclare_primal_clones, predeclare_top_funcs};
+
+import zir.ad_vjp.ctrl_region.{translate_flat_top, translate_fwd_with_pullback};
+
+import zir.ad_vjp.lift_outer.{lift_lexical_outer_refs};
+
+import zir.ad_vjp.maps.{IntIntMap, fill_none_ty, iimap_new, iimap_set, set_opt_ty};
+
+import zir.ad_vjp.state.{MathCloneEntry, RegionJob, ThetaJob, VjpState, VjpStateRes, theta_info_map_new};
+
+import zir.ad_vjp.theta.{has_discrete_theta};
+
+import zir.ad_vjp.theta_step.{
+  translate_theta_discrete_fwd,
+  translate_theta_linear_body,
+  translate_theta_primal_step,
+  translate_theta_vjp_step,
+};
+
+import zir.ad_vjp.types.{
+  VjpConfig,
+  VjpRes,
+  VjpResult,
+  vjp_config_as_jvp_config,
+  vjp_config_not_diff_atom,
+  vjp_error_from_jvp,
+  vjp_stats_default,
+};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
+
+import intern.interner.{sym_id};
+
+/// Builds the set of functions lifted by `lift_lexical_outer_refs`: every target plus every math callee.
+///
+/// ## Params
+/// - [cfg]: active [VjpConfig].
+/// - [target_funcs]: target `FuncId`s.
+///
+/// ## Returns
+/// Integer set encoded as an [IntIntMap] with value `1`.
+local lift_func_set(cfg: VjpConfig, target_funcs: [int]) -> IntIntMap {
+  s0 = loop i {
+    initial .m = iimap_new();
+    while i < target_funcs.len;
+    f = target_funcs[i] else #outOfBounds -> -1;
+    m' = iimap_set(m, f, 1);
+  }.m;
+  // Add every catalog function, deduplicated by `FuncId` like `iter_funcs`.
+  ents: [MathCatalogEntry] = jvp_math_catalog_iter_funcs(cfg.math);
+  loop i {
+    initial .m = s0;
+    while i < ents.len;
+    e = ents[i] else #outOfBounds -> MathCatalogEntry(func: -1, op: #sin);
+    m' = iimap_set(m, e.func, 1);
+  }.m
+}
+
+/// Runs the analysis passes and the translation on the effective (possibly lifted) source [eff_src].
+///
+/// Covers the part of `run_vjp` between lexical lifting and the entry-point remap.
+///
+/// ## Params
+/// - [eff_src]: effective source [ZirModule].
+/// - [root]: optional root `FuncId`.
+/// - [target_funcs]: target `FuncId`s.
+/// - [is_gradient]: `true` for a gradient run.
+/// - [cfg]: active [VjpConfig].
+///
+/// ## Returns
+/// [VjpRes] before the lifted-value remap.
+local run_vjp_on(
+  eff_src: ZirModule,
+  root: OptInt,
+  target_funcs: [int],
+  is_gradient: bool,
+  cfg: VjpConfig,
+) -> VjpRes {
+  jcfg = vjp_config_as_jvp_config(cfg);
+  match check_no_state_tokens(eff_src, root, target_funcs, jcfg) {
+    #err(je) -> #err(vjp_error_from_jvp(je)),
+    #ok(_) -> match if is_gradient { validate_gradient_returns(eff_src, root, target_funcs, cfg) } else {
+      #ok(())
+    } {
+      #err(e) -> #err(e),
+      #ok(_) -> {
+        kink_info = analyze_kink_propagation(eff_src, target_funcs, jcfg);
+        st0 = init_state(eff_src, cfg, kink_info.slice_has_kinks);
+        called_helpers = collect_direct_helper_callees(eff_src, target_funcs, cfg);
+        // Helper clones are needed for checkpointed tapes and for discrete `Theta` bodies.
+        need_helper_clones = match cfg.tape_policy { #checkpointed(_) -> true, #linearTape -> false }
+          || has_discrete_theta(eff_src, target_funcs);
+        st1 = predeclare_primal_clones(st0, called_helpers, need_helper_clones);
+        st2 = predeclare_fwd_pb_helpers(st1, called_helpers);
+        match predeclare_top_funcs(st2, root, target_funcs, is_gradient) {
+          #err(e) -> #err(e),
+          #ok(st3) -> match drain_worklist(st3) {
+            #err(e) -> #err(e),
+            #ok(st4) -> {
+              entry_orig: OptInt = match root { #some(r) -> #some(r), #none -> eff_src.entry };
+              finalize_vjp_result(set_vjp_entry(st4, entry_orig))
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Shared entry point for `vjp_module`, `vjp_function`, `gradient_module`, and `gradient_function`.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/ctrl.rs::run_vjp` 1-to-1.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [root]: optional root `FuncId` (`#none` for whole-module runs).
+/// - [is_gradient]: `true` for unit-cotangent `gradient(f)`.
+/// - [cfg]: active [VjpConfig].
+///
+/// ## Returns
+/// [VjpRes].
+run_vjp(src: ZirModule, root: OptInt, is_gradient: bool, cfg: VjpConfig) -> VjpRes {
+  zero_budget = match cfg.tape_policy { #checkpointed(p) -> p.max_slots == 0, #linearTape -> false };
+  if zero_budget { #err(#invalidCheckpointBudget(0)) } else {
+    match validate_module(src) {
+      #err(ze) -> #err(#invalidZir(ze)),
+      #ok -> {
+        target_funcs = collect_target_funcs(src, root, vjp_config_as_jvp_config(cfg));
+        match lift_lexical_outer_refs(src, lift_func_set(cfg, target_funcs)) {
+          #err(e) -> #err(e),
+          #ok(lifted_opt) -> {
+            eff_src = match lifted_opt { #none -> src, #some(l) -> l.module };
+            match run_vjp_on(eff_src, root, target_funcs, is_gradient, cfg) {
+              #err(e) -> #err(e),
+              #ok(res) -> match lifted_opt {
+                #none -> #ok(res),
+                #some(l) -> #ok(remap_lifted_vjp_maps(src, l.orig_to_lifted, res)),
+              },
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Points the output entry of [st] at the transformed copy of [entry_orig], when one exists.
+///
+/// Part of `crates/zed-zir/src/ad_vjp/ctrl.rs::run_vjp_on`, split out as its own function.
+///
+/// ## Params
+/// - [st]: state after the worklist has drained.
+/// - [entry_orig]: source entry `FuncId`, if any.
+///
+/// ## Returns
+/// [st] with the builder entry set, or [st] unchanged when no transformed entry exists.
+local set_vjp_entry(st: VjpState, entry_orig: OptInt) -> VjpState {
+  vjp_entry: OptInt = match entry_orig {
+    #none -> #none,
+    #some(ef) -> st.func_map[ef] else #outOfBounds -> #none,
+  };
+  match vjp_entry { #none -> st, #some(vf) -> st with { builder = vb_set_entry(st.builder, vf) } }
+}
+
+/// Re-keys `primal_values` and `cotangent_types` of [res] from lifted `ValueId`s back to source `ValueId`s.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/ctrl.rs::remap_lifted_vjp_maps` 1-to-1.
+///
+/// ## Params
+/// - [src]: original source [ZirModule].
+/// - [orig_to_lifted]: dense map from source `ValueId` to lifted `ValueId`.
+/// - [res]: result computed over the lifted module.
+///
+/// ## Returns
+/// [VjpResult] with both maps keyed by source `ValueId`.
+local remap_lifted_vjp_maps(src: ZirModule, orig_to_lifted: [OptInt], res: VjpResult) -> VjpResult {
+  out = loop orig_v {
+    initial .pv: [OptInt] = fill_opt_ints(src.values.len);
+    initial .ct: [OptZirType] = fill_none_ty(src.values.len);
+    while orig_v < orig_to_lifted.len;
+    slot = orig_to_lifted[orig_v] else #outOfBounds -> #none;
+    lv = match slot { #some(x) -> x, #none -> -1 };
+    // Absent lifted primals stay absent; absent cotangent types become `#unknown`.
+    p: OptInt = if lv < 0 { #none } else { res.primal_values[lv] else #outOfBounds -> #none };
+    pv' = match p { #none -> pv, #some(x) -> set_opt_int(pv, orig_v, #some(x)) };
+    c: OptZirType = if lv < 0 { #none } else { res.cotangent_types[lv] else #outOfBounds -> #none };
+    ct' = if lv < 0 then ct else set_opt_ty(
+      ct,
+      orig_v,
+      match c { #some(t) -> #some(t), #none -> #some(#unknown) },
+    );
+  };
+  res with { primal_values = out.pv, cotangent_types = out.ct }
+}
+
+/// Creates the initial [VjpState] for effective source [src].
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/ctrl.rs::init_state` 1-to-1.
+///
+/// ## Params
+/// - [src]: effective source [ZirModule].
+/// - [cfg]: active [VjpConfig].
+/// - [slice_has_kinks]: result of kink analysis.
+///
+/// ## Returns
+/// Fresh [VjpState] with a cotangent type recorded for every source value.
+local init_state(src: ZirModule, cfg: VjpConfig, slice_has_kinks: bool) -> VjpState {
+  // Synthetic helper symbols start above every function name symbol.
+  max_name = loop f {
+    initial .mx = 0;
+    while f < src.funcs.len;
+    fd = src.funcs[f]
+      else #outOfBounds -> FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    mx' = if fd.name.raw > mx then fd.name.raw else mx;
+  }.mx;
+  nd = vjp_config_not_diff_atom(cfg);
+  cts = loop vid {
+    initial .out: [OptZirType] = [];
+    while vid < src.values.len;
+    ty = match zir_edge_fact(src, vid) { #some(f) -> f.ty, #none -> #unknown };
+    out' = out.push(#some(cotan_type_for(ty, slice_has_kinks, nd)));
+  }.out;
+  VjpState(
+    src:,
+    config: cfg,
+    builder: vb_new(),
+    func_map: fill_opt_ints(src.funcs.len),
+    fwd_pb_func_map: fill_opt_ints(src.funcs.len),
+    primal_func_map: iimap_new(),
+    math_primal_clones: [],
+    primal_values: fill_opt_ints(src.values.len),
+    cotangent_types: cts,
+    theta_infos: theta_info_map_new(),
+    revolve_helpers: #none,
+    slice_has_kinks:,
+    worklist: [],
+    stats: vjp_stats_default(),
+    next_helper_sym: max_name + 10000,
+  )
+}
+
+/// Pops and dispatches jobs from `st.worklist` until it is empty or a job fails.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/ctrl.rs::drain_worklist` 1-to-1. Builder errors stay latched inside the
+/// builder and surface in [finalize_vjp_result], as in Rust.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+///
+/// ## Returns
+/// [VjpStateRes].
+local drain_worklist(st: VjpState) -> VjpStateRes = loop {
+  initial .res: VjpStateRes = #ok(st);
+  while match res { #ok(cur) -> cur.worklist.len > 0, #err(_) -> false };
+  res' = match res {
+    #err(e) -> #err(e),
+    #ok(cur) -> match cur.worklist.pop() {
+      // The loop condition guarantees a non-empty worklist here.
+      #empty -> #ok(cur),
+      popped -> dispatch_region_job(cur with { worklist = popped[0] }, popped[1]),
+    },
+  };
+}.res;
+
+/// Dispatches one [RegionJob] to its translator.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/ctrl.rs::dispatch_region_job` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [job]: popped [RegionJob].
+///
+/// ## Returns
+/// [VjpStateRes].
+local dispatch_region_job(st: VjpState, job: RegionJob) -> VjpStateRes = match job {
+  #flatTop(j) -> {
+    st1 = st with { stats = st.stats with { regions_transformed = st.stats.regions_transformed + 1 } };
+    translate_flat_top(st1, j.orig_rid, j.dst_rid, j.dst_params, j.is_gradient)
+  },
+  #fwdWithPullback(j) -> {
+    // One forward region plus one pullback region.
+    st1 = st with { stats = st.stats with { regions_transformed = st.stats.regions_transformed + 2 } };
+    translate_fwd_with_pullback(
+      st1,
+      j.orig_rid,
+      j.dst_rid,
+      j.dst_params,
+      j.param_offset,
+      j.pack_result_tuple,
+      j.pb_in_tys,
+      j.pb_out_tys,
+    )
+  },
+  #verbatim(j) -> clone_region_verbatim(st, j.orig_rid, j.dst_rid, j.dst_params),
+  #theta(tj) -> dispatch_theta_job(st, tj),
+};
+
+/// Dispatches one [ThetaJob] to its `Theta` translator.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/ctrl.rs::dispatch_theta_job` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [job]: popped [ThetaJob].
+///
+/// ## Returns
+/// [VjpStateRes].
+local dispatch_theta_job(st: VjpState, job: ThetaJob) -> VjpStateRes {
+  st1 = st with { stats = st.stats with { regions_transformed = st.stats.regions_transformed + 1 } };
+  match job {
+    #linearBody(j) -> translate_theta_linear_body(st1, j.orig_rid, j.dst_rid, j.dst_params, j.state_vjp_tys),
+    #primalStep(j) -> translate_theta_primal_step(
+      st1,
+      j.orig_rid,
+      j.dst_rid,
+      j.packed_param,
+      j.state_orig_tys,
+      j.state_vjp_tys,
+    ),
+    #discreteFwd(j) -> translate_theta_discrete_fwd(st1, j.orig_rid, j.dst_rid, j.dst_params),
+    #vjpStep(j) -> translate_theta_vjp_step(
+      st1,
+      j.orig_rid,
+      j.dst_rid,
+      j.s_packed_param,
+      j.bar_packed_param,
+      j.state_orig_tys,
+      j.state_vjp_tys,
+    ),
+  }
+}
+
+/// Finishes the builder, validates the output module, and packs the [VjpResult].
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/ctrl.rs::finalize_vjp_result` 1-to-1.
+///
+/// ## Params
+/// - [st]: completed [VjpState].
+///
+/// ## Returns
+/// [VjpRes].
+local finalize_vjp_result(st: VjpState) -> VjpRes = match vb_finish(st.builder) {
+  #err(e) -> #err(e),
+  #ok(out_module) -> match validate_module(out_module) {
+    #err(ze) -> #err(#invalidZir(ze)),
+    #ok -> {
+      // `math_primal_clones` holds one entry per operation, like the Rust hash map.
+      catalog = loop i {
+        initial .cat: JvpMathCatalog = jvp_math_catalog_new();
+        while i < st.math_primal_clones.len;
+        e = st.math_primal_clones[i] else #outOfBounds -> MathCloneEntry(op: #sin, fid: -1);
+        cat' = jvp_math_catalog_register(cat, e.op, e.fid);
+      }.cat;
+      #ok(
+        VjpResult(
+          module: out_module,
+          func_map: st.func_map,
+          primal_values: st.primal_values,
+          cotangent_types: st.cotangent_types,
+          primal_math_catalog: catalog,
+          stats: st.stats with { nodes_emitted = out_module.nodes.len },
+        ),
+      )
+    },
+  },
+};

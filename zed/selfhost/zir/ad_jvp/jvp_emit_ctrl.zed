@@ -1,0 +1,198 @@
+//! Structured control-flow node emission wrappers on [JvpBuilder]
+//! (`zed/selfhost/zir/ad_jvp/jvp_emit_ctrl.zed`).
+//!
+//! Mirrors `emit_apply`, `emit_lambda`, `emit_gamma`, `emit_theta`, `emit_else_handle`, and `emit_return`
+//! from `crates/zed-zir/src/ad_jvp/emit.rs` 1-to-1 with first-error-wins latching.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/emit.rs.
+
+import zir.ad_jvp.jvp_emit.{JvpBuilder, jb_latch_err};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_return,
+  builder_emit_theta,
+};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ops.{ApplyTarget, ElseArm};
+
+import span.types.{Span};
+
+import zir.arr.{OptInt};
+
+/// Emits a direct or indirect `Apply` node into [region], latching any `ZirError`.
+///
+/// ## Params
+/// - [b]: active [JvpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [target]: direct or indirect [ApplyTarget].
+/// - [inputs]: call argument (plus callee if indirect) `ValueId`s.
+/// - [out_facts]: result [EdgeFact] slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, out_vals)`.
+jb_emit_apply(
+  b: JvpBuilder,
+  region: int,
+  target: ApplyTarget,
+  inputs: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (JvpBuilder, [int]) = match builder_emit_apply(b.inner, region, target, inputs, out_facts, span) {
+  #err(e) -> (jb_latch_err(b, #invalidZir(e)), []),
+  (inner, _, outs) -> (b with { inner = inner }, outs),
+};
+
+/// Emits a `Lambda` closure node into [region], latching any `ZirError`.
+///
+/// ## Params
+/// - [b]: active [JvpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [body]: lambda body `RegionId`.
+/// - [param_count]: call parameter count excluding captures.
+/// - [result_count]: result count yielded by [body].
+/// - [captures]: captured outer `ValueId`s.
+/// - [fact]: closure [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, closure_val)`.
+jb_emit_lambda(
+  b: JvpBuilder,
+  region: int,
+  body: int,
+  param_count: int,
+  result_count: int,
+  captures: [int],
+  fact: EdgeFact,
+  span: Span,
+) -> (JvpBuilder, int) = match builder_emit_lambda(
+  b.inner,
+  region,
+  body,
+  param_count,
+  result_count,
+  captures,
+  fact,
+  span,
+) {
+  #err(e) -> (jb_latch_err(b, #invalidZir(e)), 0),
+  (inner, _, out) -> (b with { inner = inner }, out),
+};
+
+/// Emits a `Gamma` structured conditional node into [region], latching any `ZirError`.
+///
+/// ## Params
+/// - [b]: active [JvpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [pred]: predicate selector `ValueId`.
+/// - [inputs]: forwarded `ValueId`s.
+/// - [branches]: branch `RegionId`s.
+/// - [out_facts]: output [EdgeFact] slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, out_vals)`.
+jb_emit_gamma(
+  b: JvpBuilder,
+  region: int,
+  pred: int,
+  inputs: [int],
+  branches: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (JvpBuilder, [int]) = match builder_emit_gamma(
+  b.inner,
+  region,
+  pred,
+  inputs,
+  branches,
+  out_facts,
+  span,
+) {
+  #err(e) -> (jb_latch_err(b, #invalidZir(e)), []),
+  (inner, _, outs) -> (b with { inner = inner }, outs),
+};
+
+/// Emits a `Theta` structured loop node into [region], latching any `ZirError`.
+///
+/// ## Params
+/// - [b]: active [JvpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [body]: loop body `RegionId`.
+/// - [inputs]: initial loop-carried `ValueId`s.
+/// - [out_facts]: output [EdgeFact] slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, out_vals)`.
+jb_emit_theta(b: JvpBuilder, region: int, body: int, inputs: [int], out_facts: [EdgeFact], span: Span) -> (
+  JvpBuilder,
+  [int],
+) = match builder_emit_theta(b.inner, region, body, inputs, out_facts, span) {
+  #err(e) -> (jb_latch_err(b, #invalidZir(e)), []),
+  (inner, _, outs) -> (b with { inner = inner }, outs),
+};
+
+/// Emits an `ElseHandle` failure-atom dispatch node into [region], latching any `ZirError`.
+///
+/// ## Params
+/// - [b]: active [JvpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [body]: guarded body `RegionId`.
+/// - [arms]: handler [ElseArm] list.
+/// - [default_arm]: optional fallback handler `RegionId`.
+/// - [inputs]: forwarded `ValueId`s.
+/// - [out_facts]: output [EdgeFact] slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, out_vals)`.
+jb_emit_else_handle(
+  b: JvpBuilder,
+  region: int,
+  body: int,
+  arms: [ElseArm],
+  default_arm: OptInt,
+  inputs: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (JvpBuilder, [int]) = match builder_emit_else_handle(
+  b.inner,
+  region,
+  body,
+  arms,
+  default_arm,
+  inputs,
+  out_facts,
+  span,
+) {
+  #err(e) -> (jb_latch_err(b, #invalidZir(e)), []),
+  (inner, _, outs) -> (b with { inner = inner }, outs),
+};
+
+/// Emits an explicit `Return` node into [region], latching any `ZirError`.
+///
+/// ## Params
+/// - [b]: active [JvpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [values]: returned `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [JvpBuilder].
+jb_emit_return(
+  b: JvpBuilder,
+  region: int,
+  values: [int],
+  span: Span,
+) -> JvpBuilder = match builder_emit_return(b.inner, region, values, span) {
+  #err(e) -> jb_latch_err(b, #invalidZir(e)),
+  (inner, _) -> b with { inner = inner },
+};

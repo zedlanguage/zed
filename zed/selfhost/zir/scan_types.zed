@@ -1,0 +1,165 @@
+//! Scalar carriers, binary operators, semirings, execution strategies and lowering phases for prefix scans.
+//! Wire tags are stable and each lookup takes constant time.
+//!
+//! Mirrors: crates/zed-zir/src/scan.rs (enums and their `tag` methods) and crates/zed-zir/src/scan_lower.rs
+//! (`BlellochPhase`).
+
+/// Prefix-scan output alignment (`Inclusive` vs `Exclusive`).
+///
+/// ## Variants
+/// - [#inclusive]: `y[i] = z (+) x[0] (+) ... (+) x[i]` (`len(y) == n`).
+/// - [#exclusive]: `y[i] = z (+) x[0] (+) ... (+) x[i - 1]` (`len(y) == n`, `y[0] = z`).
+type ScanDirection = #inclusive | #exclusive;
+
+/// Returns the stable wire discriminant of [value].
+///
+/// ## Params
+/// - [value]: Descriptor to encode.
+///
+/// ## Returns
+/// Its one-based tag in the canonical representation.
+scan_direction_tag(value: ScanDirection) -> int = match value { #inclusive -> 1, #exclusive -> 2 };
+
+/// Scalar/collection carrier of a single scan accumulator slot.
+///
+/// ## Variants
+/// - [#int]: Arbitrary-precision exact integer.
+/// - [#rat]: Exact canonical rational.
+/// - [#bool]: Boolean.
+/// - [#f64]: IEEE 754 binary64 (non-associative for `+`/`*`).
+/// - [#f32]: IEEE 754 binary32 (non-associative for `+`/`*`).
+/// - [#str]: UTF-8 string (`++`).
+/// - [#bytes]: Raw byte sequence (`++`).
+/// - [#array]: Persistent homogeneous array (`++`).
+type ScanScalarCarrier = #int | #rat | #bool | #f64 | #f32 | #str | #bytes | #array;
+
+/// Returns the stable wire discriminant of [value].
+///
+/// ## Params
+/// - [value]: Descriptor to encode.
+///
+/// ## Returns
+/// Its one-based tag in the canonical representation.
+scan_scalar_carrier_tag(value: ScanScalarCarrier) -> int = match value {
+  #int -> 1,
+  #rat -> 2,
+  #bool -> 3,
+  #f64 -> 4,
+  #f32 -> 5,
+  #str -> 6,
+  #bytes -> 7,
+  #array -> 8,
+};
+
+/// Binary monoid operator over a `ScanScalarCarrier`.
+///
+/// ## Variants
+/// - [#add]: Addition (`+`).
+/// - [#mul]: Multiplication (`*`).
+/// - [#min]: Minimum (`min`).
+/// - [#max]: Maximum (`max`).
+/// - [#and]: Logical conjunction (`&&`).
+/// - [#or]: Logical disjunction (`||`).
+/// - [#xor]: Logical exclusive-or (`xor`).
+/// - [#bitAnd]: Two's-complement bitwise AND (`&`, identity `-1`).
+/// - [#bitOr]: Bitwise OR (`|`, identity `0`).
+/// - [#bitXor]: Bitwise XOR (`^`, identity `0`).
+/// - [#concat]: Sequence concatenation (`++`).
+type ScanMonoidOp = #add | #mul | #min | #max | #and | #or | #xor | #bitAnd | #bitOr | #bitXor | #concat;
+
+/// Returns the stable wire discriminant of [value].
+///
+/// ## Params
+/// - [value]: Descriptor to encode.
+///
+/// ## Returns
+/// Its one-based tag in the canonical representation.
+scan_monoid_op_tag(value: ScanMonoidOp) -> int = match value {
+  #add -> 1,
+  #mul -> 2,
+  #min -> 3,
+  #max -> 4,
+  #and -> 5,
+  #or -> 6,
+  #xor -> 7,
+  #bitAnd -> 8,
+  #bitOr -> 9,
+  #bitXor -> 10,
+  #concat -> 11,
+};
+
+/// Closed exact semiring `(oplus, otimes)` supporting affine and matrix prefix scans
+/// (`design/03-core-calculus-and-semantics/03-collections-and-remapping.md` §3.4).
+///
+/// ## Variants
+/// - [#addMul]: Standard arithmetic semiring `(+, *)` over exact `Int` or `Rat`.
+/// - [#maxAdd]: Tropical max-plus semiring `(max, +)` (Kadane's maximum subarray).
+/// - [#minAdd]: Tropical min-plus semiring `(min, +)` (shortest-path / min prefix).
+/// - [#maxMin]: Bottleneck lattice semiring `(max, min)`.
+/// - [#orAnd]: Boolean semiring `(||, &&)`.
+type ScanSemiring = #addMul | #maxAdd | #minAdd | #maxMin | #orAnd;
+
+/// Returns the stable wire discriminant of [value].
+///
+/// ## Params
+/// - [value]: Descriptor to encode.
+///
+/// ## Returns
+/// Its one-based tag in the canonical representation.
+scan_semiring_tag(value: ScanSemiring) -> int = match value {
+  #addMul -> 1,
+  #maxAdd -> 2,
+  #minAdd -> 3,
+  #maxMin -> 4,
+  #orAnd -> 5,
+};
+
+/// Lowering and execution strategy selected for a `ScanPlan`.
+///
+/// ## Variants
+/// - [#blellochParallel]: Two-pass parallel Blelloch up-sweep/down-sweep prefix scan (`O(n)` work, `O(log n)`
+///   span).
+/// - [#canonicalTreeScan]: Deterministic canonical balanced binary-decomposition prefix tree (bit-identical
+///   floats).
+/// - [#sequentialLeftToRight]: Strict sequential left-to-right scan (`O(n)` work, `O(n)` span).
+type ScanExecutionStrategy = #blellochParallel | #canonicalTreeScan | #sequentialLeftToRight;
+
+/// Returns the stable wire discriminant of [value].
+///
+/// ## Params
+/// - [value]: Descriptor to encode.
+///
+/// ## Returns
+/// Its one-based tag in the canonical representation.
+scan_execution_strategy_tag(value: ScanExecutionStrategy) -> int = match value {
+  #blellochParallel -> 1,
+  #canonicalTreeScan -> 2,
+  #sequentialLeftToRight -> 3,
+};
+
+/// Ordered execution phase emitted by Blelloch / canonical-tree / sequential lowering.
+///
+/// ## Variants
+/// - [#lift]: Elementwise map lifting each element `x_i` into the monoid carrier.
+/// - [#upsweep]: Parallel Blelloch up-sweep reduction pass (`O(n)` work, `O(log n)` span).
+/// - [#downsweep]: Parallel Blelloch down-sweep prefix distribution pass (`O(n)` work, `O(log n)` span).
+/// - [#project]: Elementwise projection applying each lifted prefix to the initial seed.
+/// - [#treeReduce]: Deterministic balanced binary-decomposition canonical prefix tree.
+/// - [#sequentialStep]: Strict left-to-right sequential recurrence loop.
+type BlellochPhase = #lift | #upsweep | #downsweep | #project | #treeReduce | #sequentialStep;
+
+/// Returns the stable wire discriminant of [value].
+///
+/// ## Params
+/// - [value]: Descriptor to encode.
+///
+/// ## Returns
+/// Its one-based tag in the canonical representation.
+blelloch_phase_tag(value: BlellochPhase) -> int = match value {
+  #lift -> 1,
+  #upsweep -> 2,
+  #downsweep -> 3,
+  #project -> 4,
+  #treeReduce -> 5,
+  #sequentialStep -> 6,
+};

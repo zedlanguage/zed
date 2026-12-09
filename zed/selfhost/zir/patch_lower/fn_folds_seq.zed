@@ -1,0 +1,195 @@
+//! Out-of-band `deleted_ranks` entry update for `Seq` patch lowering, without in-band value sentinels
+//! (`zed/selfhost/zir/patch_lower/fn_folds_seq.zed`).
+//!
+//! Mirrors `SeqEntryUpdateOut`, `emit_seq_entry_update_at_rank`, and `emit_seq_rank_gamma` in
+//! `crates/zed-zir/src/patch_lower/fn_folds.rs` 1-to-1; split out of `fn_folds.zed` to keep each file under
+//! the size limit.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower/fn_folds.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.patch.{PatchEditSpec};
+
+import zir.theta_lower.{
+  ZirAppender,
+  pure_bool_fact,
+  pure_int_fact,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma,
+  appender_emit_prim,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.slot_folds.{fold_slot_edits_zir};
+
+import zir.patch_lower.types.{LowerAtoms};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+/// Result bundle for [emit_seq_entry_update_at_rank] threading updated sequence state.
+///
+/// ## Fields
+/// - [app]: updated [ZirAppender].
+/// - [atoms]: updated [LowerAtoms].
+/// - [interner]: updated [StringInterner].
+/// - [entries]: updated `(origin_key, val)` array `ValueId`.
+/// - [deleted_ranks]: updated out-of-band `Map(Int, Bool)` deleted-ranks `ValueId`.
+struct SeqEntryUpdateOut {
+  app: ZirAppender,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  entries: int,
+  deleted_ranks: int,
+}
+
+/// Updates `(cur_entries, deleted_ranks)` at [rank] by folding `ops[start..end]`.
+///
+/// Extracts `cur_entries[rank].1`, folds entry edits via [fold_slot_edits_zir] starting from
+/// `present = true`, and delegates to `emit_seq_rank_gamma` so deleted entries are recorded out-of-band in
+/// `deleted_ranks`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur_entries]: current `(origin_key, val)` array `ValueId`.
+/// - [deleted_ranks]: out-of-band `Map(Int, Bool)` deleted-ranks `ValueId`.
+/// - [rank]: 0-based rank `ValueId` of the target entry.
+/// - [key_v]: origin key `ValueId` of the target entry.
+/// - [ops]: plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [del_fact]: deleted-ranks map [EdgeFact].
+/// - [pair_fact]: `(origin_key, elem_val)` tuple [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [SeqEntryUpdateOut] holding updated `(entries, deleted_ranks)` and builder state.
+emit_seq_entry_update_at_rank(
+  a: ZirAppender,
+  reg: int,
+  cur_entries: int,
+  deleted_ranks: int,
+  rank: int,
+  key_v: int,
+  ops: [PatchEditSpec],
+  start: int,
+  end: int,
+  coll_fact: EdgeFact,
+  del_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  val_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  span: Span,
+) -> SeqEntryUpdateOut {
+  // Fetch the existing `(origin_key, val)` tuple and unpack its value slot.
+  a1, old_pair = appender_emit_prim(a, reg, #arrayGet, [cur_entries, rank], pair_fact, span);
+  a2, old_v = appender_emit_prim(a1, reg, #tupleGet(1), [old_pair], val_fact, span);
+  a3, init_t = appender_emit_const(a2, reg, #bool(true), pure_bool_fact(), span);
+  folded = fold_slot_edits_zir(a3, reg, init_t, old_v, ops, start, end, val_fact, atoms, interner, span);
+  a4, next_entries, next_del = emit_seq_rank_gamma(
+    folded.app,
+    reg,
+    folded.present,
+    cur_entries,
+    deleted_ranks,
+    rank,
+    key_v,
+    folded.val,
+    coll_fact,
+    del_fact,
+    pair_fact,
+    val_fact,
+    span,
+  );
+  SeqEntryUpdateOut(
+    app: a4,
+    atoms: folded.atoms,
+    interner: folded.interner,
+    entries: next_entries,
+    deleted_ranks: next_del,
+  )
+}
+
+/// Emits the rank-update `Gamma` marking [deleted_ranks] on deletion or storing `(key_v, fv)`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [fp]: final presence boolean `ValueId`.
+/// - [cur_entries]: current entry array `ValueId`.
+/// - [deleted_ranks]: current deleted-ranks map `ValueId`.
+/// - [rank]: rank index `ValueId`.
+/// - [key_v]: origin key `ValueId`.
+/// - [fv]: final folded value `ValueId`.
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [del_fact]: deleted-ranks map [EdgeFact].
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(next_appender, next_entries, next_deleted_ranks)`.
+local emit_seq_rank_gamma(
+  a: ZirAppender,
+  reg: int,
+  fp: int,
+  cur_entries: int,
+  deleted_ranks: int,
+  rank: int,
+  key_v: int,
+  fv: int,
+  coll_fact: EdgeFact,
+  del_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  val_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, int, int) {
+  int_f = pure_int_fact();
+  specs: [ParamSpec] = [
+    param_spec_new(coll_fact),
+    param_spec_new(del_fact),
+    param_spec_new(int_f),
+    param_spec_new(int_f),
+    param_spec_new(val_fact),
+  ];
+  out_facts: [EdgeFact] = [coll_fact, del_fact];
+  // Deleted branch (`false`): mark `rank` in out-of-band `deleted_ranks`, keep `entries`.
+  a1, br_del, pd = appender_create_region(a, #gammaBranch, specs);
+  a2, t_b = appender_emit_const(a1, br_del, #bool(true), pure_bool_fact(), span);
+  pd0 = pd[0] else #outOfBounds -> 0;
+  pd1 = pd[1] else #outOfBounds -> 0;
+  pd2 = pd[2] else #outOfBounds -> 0;
+  a3, marked = appender_emit_prim(a2, br_del, #mapSet, [pd1, pd2, t_b], del_fact, span);
+  a4 = appender_set_region_results(a3, br_del, [pd0, marked]);
+  // Retained branch (`true`): write updated `(key_v, fv)` pair back at `rank`.
+  a5, br_keep, pk = appender_create_region(a4, #gammaBranch, specs);
+  pk0 = pk[0] else #outOfBounds -> 0;
+  pk1 = pk[1] else #outOfBounds -> 0;
+  pk2 = pk[2] else #outOfBounds -> 0;
+  pk3 = pk[3] else #outOfBounds -> 0;
+  pk4 = pk[4] else #outOfBounds -> 0;
+  a6, new_pair = appender_emit_prim(a5, br_keep, #tupleMake, [pk3, pk4], pair_fact, span);
+  a7, updated = appender_emit_prim(a6, br_keep, #arraySet, [pk0, pk2, new_pair], coll_fact, span);
+  a8 = appender_set_region_results(a7, br_keep, [updated, pk1]);
+  a9, outs = appender_emit_gamma(
+    a8,
+    reg,
+    fp,
+    [cur_entries, deleted_ranks, rank, key_v, fv],
+    [br_del, br_keep],
+    out_facts,
+    span,
+  );
+  (a9, outs[0] else #outOfBounds -> cur_entries, outs[1] else #outOfBounds -> deleted_ranks)
+}

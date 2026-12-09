@@ -1,0 +1,421 @@
+//! Bounds-checked binary decoder for [ZirModule].
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin_dec.rs
+//!
+//! The header, symbol table, and core tables are read in their fixed order, then each optional section whose
+//! flag bit is set. Decoding ends with a trailing-byte check and the full structural validator
+//! `zir.validate.validate_module`. `read_const_val` lives in `codec_bin_dec_reader`; the edge-fact readers
+//! live in `codec_bin_dec_facts`.
+
+import zir.codec_bin_dec_facts.{read_edge_fact};
+
+import zir.codec_bin_dec_nodes.{read_nodes};
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_new,
+  bin_reader_read_count,
+  bin_reader_read_opt_u32,
+  bin_reader_read_slice,
+  bin_reader_read_str,
+  bin_reader_read_u16,
+  bin_reader_read_u32,
+  bin_reader_read_u8,
+  bin_reader_remaining,
+  read_const_val,
+};
+
+import zir.codec_bin_dec_regions.{read_funcs, read_regions};
+
+import zir.codec_bin_wire.{
+  BINARY_FLAGS_DDG_RANKS,
+  BINARY_FLAGS_KEYPATHS,
+  BINARY_FLAGS_PAR_FORK,
+  BINARY_FLAGS_PLANS,
+  BINARY_FLAGS_REMAPS,
+  BINARY_MAGIC,
+  BINARY_VERSION,
+};
+
+import zir.ddg_codec.{read_attached_plans, read_ddg_ranks};
+
+import zir.error.{CodecError};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ValueDef, ValueOrigin, ZirModule, zir_module_new};
+
+import zir.keypath_codec.{read_keypaths};
+
+import zir.par_fork_codec.{read_par_fork_section_bin};
+
+import zir.remap_codec_dec.{read_remaps};
+
+import zir.validate.{validate_module};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+/// Decoder state threaded through the optional sections.
+///
+/// ## Fields
+/// - [reader]: Current reader.
+/// - [interner]: StringInterner that grows when attached plans are decoded.
+/// - [module]: Module under construction.
+struct DecodeStep { reader: BinReader, interner: StringInterner, module: ZirModule }
+
+/// Reads and checks the magic, version, and flags header.
+///
+/// ## Params
+/// - [r]: Reader at offset `0`.
+///
+/// ## Returns
+/// `(reader, flags)`.
+///
+/// ## Fails
+/// `#invalidMagic`, `#unsupportedVersion(v)`, `#unsupportedFlags(f)`, or truncation errors.
+local read_header(r: BinReader) -> (BinReader, int) | #err(CodecError) {
+  known = BINARY_FLAGS_KEYPATHS
+    + BINARY_FLAGS_REMAPS
+    + BINARY_FLAGS_DDG_RANKS
+    + BINARY_FLAGS_PLANS
+    + BINARY_FLAGS_PAR_FORK;
+  match bin_reader_read_slice(r, 4) {
+    #err(e) -> #err(e),
+    (r1, magic) -> if magic != BINARY_MAGIC { #err(#invalidMagic) } else {
+      match bin_reader_read_u16(r1) {
+        #err(e) -> #err(e),
+        (r2, version) -> if version != BINARY_VERSION { #err(#unsupportedVersion(version)) } else {
+          match bin_reader_read_u16(r2) {
+            #err(e) -> #err(e),
+            // Any bit outside the known section flags is rejected.
+            (r3, flags) -> if bitAnd(flags, known) != flags { #err(#unsupportedFlags(flags)) } else {
+              (r3, flags)
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Reads the optional section selected by [bit] when that bit is set in [flags].
+///
+/// ## Params
+/// - [st]: Current decoder state.
+/// - [syms]: Local symbol table.
+/// - [flags]: Header flags.
+/// - [bit]: Section flag bit.
+///
+/// ## Returns
+/// The advanced state; unchanged when [bit] is clear.
+///
+/// ## Fails
+/// Errors from the section reader.
+local read_section(st: DecodeStep, syms: [SymId], flags: int, bit: int) -> DecodeStep | #err(CodecError) {
+  r = st.reader;
+  m = st.module;
+  if bitAnd(flags, bit) == 0 { st } else if bit == BINARY_FLAGS_KEYPATHS {
+    match read_keypaths(r, syms, m) { #err(e) -> #err(e), (r1, m1) -> st with { reader = r1, module = m1 } }
+  } else if bit == BINARY_FLAGS_REMAPS {
+    match read_remaps(r, syms, m) { #err(e) -> #err(e), (r1, m1) -> st with { reader = r1, module = m1 } }
+  } else if bit == BINARY_FLAGS_DDG_RANKS {
+    match read_ddg_ranks(r, m) { #err(e) -> #err(e), (r1, m1) -> st with { reader = r1, module = m1 } }
+  } else if bit == BINARY_FLAGS_PLANS {
+    match read_attached_plans(r, st.interner, m) {
+      #err(e) -> #err(e),
+      (r1, it1, m1) -> DecodeStep(reader: r1, interner: it1, module: m1),
+    }
+  } else {
+    match read_par_fork_section_bin(r, m) {
+      #err(e) -> #err(e),
+      (r1, m1) -> st with { reader = r1, module = m1 },
+    }
+  }
+}
+
+/// Reads the entry handle and the const, value, node, region, and function tables.
+///
+/// ## Params
+/// - [r]: Reader positioned after the symbol table.
+/// - [syms]: Local symbol table.
+///
+/// ## Returns
+/// `(reader, module)`.
+///
+/// ## Fails
+/// Errors from any core table reader.
+local read_core_tables(r: BinReader, syms: [SymId]) -> (BinReader, ZirModule) | #err(CodecError) {
+  match bin_reader_read_opt_u32(r) {
+    #err(e) -> #err(e),
+    (r1, entry) -> {
+      m0 = zir_module_new() with { entry = entry };
+      match read_consts(r1, syms, m0) {
+        #err(e) -> #err(e),
+        (r2, m1) -> match read_values(r2, syms, m1) {
+          #err(e) -> #err(e),
+          (r3, m2) -> match read_nodes(r3, syms, m2) {
+            #err(e) -> #err(e),
+            (r4, m3) -> match read_regions(r4, m3) {
+              #err(e) -> #err(e),
+              (r5, m4) -> read_funcs(r5, syms, m4),
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Decodes and structurally validates a [ZirModule] from a versioned binary stream.
+///
+/// ## Params
+/// - [bytes]: Encoded bytes (`0..=255` each).
+/// - [interner]: StringInterner that receives every decoded symbol.
+///
+/// ## Returns
+/// `(interner, module)`.
+///
+/// ## Fails
+/// Header, table, section, `#trailingBytes(n)`, and `#validation(e)` errors.
+decode_binary_impl(bytes: [int], interner: StringInterner) -> (StringInterner, ZirModule) | #err(CodecError) {
+  match read_header(bin_reader_new(bytes)) {
+    #err(e) -> #err(e),
+    (r1, flags) -> match read_sym_table(r1, interner) {
+      #err(e) -> #err(e),
+      (r2, it, syms) -> match read_core_tables(r2, syms) {
+        #err(e) -> #err(e),
+        (r3, m) -> {
+          // Optional sections follow in ascending flag-bit order.
+          bits = [
+            BINARY_FLAGS_KEYPATHS,
+            BINARY_FLAGS_REMAPS,
+            BINARY_FLAGS_DDG_RANKS,
+            BINARY_FLAGS_PLANS,
+            BINARY_FLAGS_PAR_FORK,
+          ];
+          res = loop i {
+            initial .st = DecodeStep(reader: r3, interner: it, module: m);
+            initial .ok = true;
+            initial .err_v: CodecError = #invalidMagic;
+            while i < bits.len && ok;
+            match read_section(st, syms, flags, bits[i] else #outOfBounds -> 0) {
+              #err(e) -> {
+                ok' = false;
+                err_v' = e;
+              },
+              st2 -> {
+                st' = st2;
+              },
+            };
+          };
+          if !res.ok { #err(res.err_v) } else {
+            fin = res.st;
+            rem = bin_reader_remaining(fin.reader);
+            if rem != 0 { #err(#trailingBytes(rem)) } else {
+              match validate_module(fin.module) {
+                #err(e) -> #err(#validation(e)),
+                #ok -> (fin.interner, fin.module),
+              }
+            }
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Reads the local symbol table, interning each string.
+///
+/// ## Params
+/// - [r]: Reader positioned at the symbol count.
+/// - [interner]: StringInterner that receives the symbols.
+///
+/// ## Returns
+/// `(reader, interner, syms)` where `syms[i]` is the global id of wire index `i`.
+///
+/// ## Fails
+/// Count bound (4 bytes per symbol), truncation, and UTF-8 errors.
+read_sym_table(r: BinReader, interner: StringInterner) -> (BinReader, StringInterner, [SymId])
+  | #err(CodecError) {
+  match bin_reader_read_count(r, 4) {
+    #err(e) -> #err(e),
+    (r1, count) -> {
+      res = loop i {
+        initial .rd = r1;
+        initial .it = interner;
+        initial .syms: [SymId] = [];
+        initial .ok = true;
+        initial .err_v: CodecError = #invalidMagic;
+        while i < count && ok;
+        match bin_reader_read_str(rd) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          (r2, text) -> {
+            // Interning is idempotent, so repeated strings map to one id.
+            (it2, sym) = interner_intern(it, text);
+            rd' = r2;
+            it' = it2;
+            syms' = syms.push(sym);
+          },
+        };
+      };
+      if res.ok { (res.rd, res.it, res.syms) } else { #err(res.err_v) }
+    },
+  }
+}
+
+/// Reads the constant table and appends it to [m].
+///
+/// ## Params
+/// - [r]: Reader positioned at the const count.
+/// - [syms]: Local symbol table.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, module)`.
+///
+/// ## Fails
+/// Count bound (1 byte per const) and constant decoding errors.
+read_consts(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule) | #err(CodecError) {
+  match bin_reader_read_count(r, 1) {
+    #err(e) -> #err(e),
+    (r1, count) -> {
+      res = loop i {
+        initial .rd = r1;
+        initial .consts = m.consts;
+        initial .ok = true;
+        initial .err_v: CodecError = #invalidMagic;
+        while i < count && ok;
+        match read_const_val(rd, syms) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          (r2, c) -> {
+            rd' = r2;
+            consts' = consts.push(c);
+          },
+        };
+      };
+      if res.ok { (res.rd, m with { consts = res.consts }) } else { #err(res.err_v) }
+    },
+  }
+}
+
+/// Reads a value origin: tag `0` region parameter or tag `1` node output, each with two `u32`s.
+///
+/// ## Params
+/// - [r]: Reader positioned at the origin tag.
+///
+/// ## Returns
+/// `(reader, origin)`.
+///
+/// ## Fails
+/// `#unknownTag(offset, "value_origin", tag)`; truncation errors.
+local read_value_origin(r: BinReader) -> (BinReader, ValueOrigin) | #err(CodecError) {
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> if tag != 0 && tag != 1 { #err(#unknownTag(r.pos, "value_origin", tag)) } else {
+      match bin_reader_read_u32(r1) {
+        #err(e) -> #err(e),
+        (r2, owner) -> match bin_reader_read_u32(r2) {
+          #err(e) -> #err(e),
+          (r3, index) -> if tag == 0 { (r3, #regionParam(owner, index)) } else {
+            (r3, #nodeOutput(owner, index))
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Reads an optional value-name symbol index.
+///
+/// ## Params
+/// - [r]: Reader positioned at the option tag.
+/// - [syms]: Local symbol table.
+///
+/// ## Returns
+/// `(reader, name)`.
+///
+/// ## Fails
+/// `#symbolOutOfBounds(offset, index, len)` with the offset of the index; truncation errors.
+local read_value_name(r: BinReader, syms: [SymId]) -> (BinReader, #none | #some(SymId)) | #err(CodecError) {
+  match bin_reader_read_opt_u32(r) {
+    #err(e) -> #err(e),
+    (r1, #none) -> (r1, #none),
+    (r1, #some(idx)) -> match syms[idx] {
+      // The index occupies the four bytes just before the reader position.
+      #outOfBounds -> #err(#symbolOutOfBounds(if r1.pos < 4 then 0 else r1.pos - 4, idx, syms.len)),
+      s -> (r1, #some(s)),
+    },
+  }
+}
+
+/// Reads one value entry and its edge fact.
+///
+/// ## Params
+/// - [r]: Reader positioned at the entry.
+/// - [syms]: Local symbol table.
+///
+/// ## Returns
+/// `(reader, def, fact)`.
+///
+/// ## Fails
+/// Origin, name, edge-fact, and truncation errors.
+local read_value(r: BinReader, syms: [SymId]) -> (BinReader, ValueDef, EdgeFact) | #err(CodecError) {
+  match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, region) -> match read_value_origin(r1) {
+      #err(e) -> #err(e),
+      (r2, origin) -> match read_value_name(r2, syms) {
+        #err(e) -> #err(e),
+        (r3, name) -> match read_edge_fact(r3, syms) {
+          #err(e) -> #err(e),
+          (r4, fact) -> (r4, ValueDef(region:, origin:, name:), fact),
+        },
+      },
+    },
+  }
+}
+
+/// Reads the value table and appends values and edge facts to [m].
+///
+/// ## Params
+/// - [r]: Reader positioned at the value count.
+/// - [syms]: Local symbol table.
+/// - [m]: Module under construction.
+///
+/// ## Returns
+/// `(reader, module)`.
+///
+/// ## Fails
+/// Count bound (15 bytes per value) and value entry errors.
+read_values(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule) | #err(CodecError) {
+  match bin_reader_read_count(r, 15) {
+    #err(e) -> #err(e),
+    (r1, count) -> {
+      res = loop i {
+        initial .rd = r1;
+        initial .mm = m;
+        initial .ok = true;
+        initial .err_v: CodecError = #invalidMagic;
+        while i < count && ok;
+        match read_value(rd, syms) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          (r2, def, fact) -> {
+            // Value and edge-fact tables stay aligned one-to-one.
+            rd' = r2;
+            mm' = mm with { values = mm.values.push(def), edge_facts = mm.edge_facts.push(fact) };
+          },
+        };
+      };
+      if res.ok { (res.rd, res.mm) } else { #err(res.err_v) }
+    },
+  }
+}

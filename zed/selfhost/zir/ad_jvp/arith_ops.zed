@@ -1,0 +1,424 @@
+//! Dual-number linear and bilinear scalar arithmetic emitters (`Neg`, `Add`, `Sub`, `Mul`, `Div`) with strict
+//! IEEE-754 vs `#reals` zero-tangent folding (`zed/selfhost/zir/ad_jvp/arith_ops.zed`).
+//!
+//! Mirrors the scalar arithmetic helpers in `crates/zed-zir/src/ad_jvp/arith.rs` 1-to-1 so `abs_pow.zed`,
+//! `pow.zed`, and `math.zed` import `require_diff_tan`, `can_elide_zero`, and `emit_tan_add_sub` without
+//! circular dependencies.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/arith.rs.
+
+import zir.ad_jvp.jvp_emit.{jb_emit_prim_ty, jb_expect_1, jb_expect_2};
+
+import zir.ad_jvp.shared.{
+  ScalarCarrier,
+  join_scalar_tangent_ty,
+  scalar_carrier_is_float,
+  scalar_carrier_to_zir_type,
+};
+
+import zir.ad_jvp.state.{DualOut, DualRes, JvpState, jvp_inc_zero_elided, jvp_lookup_dual};
+
+import zir.ad_jvp.types.{
+  JvpUnitRes,
+  MalformedOperandErr,
+  TangentVal,
+  jvp_config_not_diff_atom,
+  tangent_val_is_unit,
+  tangent_val_is_zero,
+};
+
+import zir.ad_jvp.zero.{is_finite_scalar_const, is_positive_finite_const, materialize_tangent};
+
+import zir.facts.{ZirType};
+
+import zir.ir_ops.{PrimOp};
+
+import span.types.{Span};
+
+/// Rejects discrete `TangentVal::#unit` operands passed to continuous scalar arithmetic.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/arith.rs::require_diff_tan` 1-to-1.
+///
+/// ## Params
+/// - [tan]: operand [TangentVal].
+/// - [node]: offending `NodeId`.
+///
+/// ## Returns
+/// `#ok(())` when differentiable, or `#err(#malformedOperand(...))`.
+require_diff_tan(tan: TangentVal, node: int) -> JvpUnitRes = if tangent_val_is_unit(tan) {
+  #err(
+    #malformedOperand(
+      MalformedOperandErr(
+        node:,
+        reason: "discrete non-differentiable operand used in continuous scalar arithmetic",
+      ),
+    ),
+  )
+} else { #ok(()) };
+
+/// Returns `true` when zero tangents on [carrier] may be elided algebraically.
+///
+/// Exact `#rat` always elides zero tangents; floating-point `#f64`/`#f32` elide only under `JvpMode::#reals`
+/// so strict IEEE `NaN` and signed-zero semantics hold.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [carrier]: scalar [ScalarCarrier].
+///
+/// ## Returns
+/// `true` iff zero folding is permitted.
+can_elide_zero(st: JvpState, carrier: ScalarCarrier) -> bool = !scalar_carrier_is_float(carrier)
+  || st.config.mode == #reals;
+
+/// Emits dual-number negation `(-x, -dx)` with zero-tangent elision when permitted.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/arith.rs::emit_neg_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_inputs]: source operand `ValueId` list.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_neg_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  orig_inputs: [int],
+  span: Span,
+) -> DualRes {
+  ex = jb_expect_1(st.builder, orig_inputs, orig_nid, "Neg expects 1 input");
+  st1 = st with { builder = ex[0] };
+  d = jvp_lookup_dual(st1, ex[1]);
+  px = d[0];
+  tx = d[1];
+  tx_ty = d[2];
+  match require_diff_tan(tx, orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> {
+      base_ty = scalar_carrier_to_zir_type(carrier);
+      p_em = jb_emit_prim_ty(st1.builder, jvp_rid, #neg, [px], base_ty, span);
+      st2 = st1 with { builder = p_em[0] };
+      py = p_em[1];
+      if tangent_val_is_zero(tx) && can_elide_zero(st2, carrier) {
+        #ok(DualOut(st: jvp_inc_zero_elided(st2), primal: py, tan: #zero, tan_ty: base_ty))
+      } else {
+        mat = materialize_tangent(st2.builder, jvp_rid, tx, tx_ty, span);
+        nd = jvp_config_not_diff_atom(st2.config);
+        dy_ty = join_scalar_tangent_ty(carrier, #some(tx_ty), #none, nd);
+        d_em = jb_emit_prim_ty(mat[0], jvp_rid, #neg, [mat[1]], dy_ty, span);
+        #ok(DualOut(st: st2 with { builder = d_em[0] }, primal: py, tan: #val(d_em[1]), tan_ty: dy_ty))
+      }
+    },
+  }
+}
+
+/// Emits dual-number addition (`is_sub == false`) or subtraction (`is_sub == true`).
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/arith.rs::emit_add_sub_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_inputs]: source operand `ValueId` list.
+/// - [is_sub]: `true` for `#sub`, `false` for `#add`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_add_sub_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  orig_inputs: [int],
+  is_sub: bool,
+  span: Span,
+) -> DualRes {
+  ex = jb_expect_2(st.builder, orig_inputs, orig_nid, "Add/Sub expects 2 inputs");
+  st1 = st with { builder = ex[0] };
+  da = jvp_lookup_dual(st1, ex[1]);
+  db = jvp_lookup_dual(st1, ex[2]);
+  match require_diff_tan(da[1], orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> match require_diff_tan(db[1], orig_nid) {
+      #err(e) -> #err(e),
+      #ok(_) -> {
+        op: PrimOp = if is_sub then #sub else #add;
+        base_ty = scalar_carrier_to_zir_type(carrier);
+        p_em = jb_emit_prim_ty(st1.builder, jvp_rid, op, [da[0], db[0]], base_ty, span);
+        st2 = st1 with { builder = p_em[0] };
+        t_res = emit_tan_add_sub(st2, jvp_rid, carrier, da[1], da[2], db[1], db[2], is_sub, span);
+        #ok(DualOut(st: t_res[0], primal: p_em[1], tan: t_res[1], tan_ty: t_res[2]))
+      },
+    },
+  }
+}
+
+/// Combines two scalar tangents via addition or subtraction with zero-tangent folding.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/arith.rs::emit_tan_add_sub` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [ta]: left [TangentVal].
+/// - [ta_ty]: left tangent [ZirType].
+/// - [tb]: right [TangentVal].
+/// - [tb_ty]: right tangent [ZirType].
+/// - [is_sub]: `true` for subtraction, `false` for addition.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(state, tangent_val, tangent_ty)`.
+emit_tan_add_sub(
+  st: JvpState,
+  jvp_rid: int,
+  carrier: ScalarCarrier,
+  ta: TangentVal,
+  ta_ty: ZirType,
+  tb: TangentVal,
+  tb_ty: ZirType,
+  is_sub: bool,
+  span: Span,
+) -> (JvpState, TangentVal, ZirType) {
+  fold = can_elide_zero(st, carrier);
+  nd = jvp_config_not_diff_atom(st.config);
+  dy_ty = join_scalar_tangent_ty(carrier, #some(ta_ty), #some(tb_ty), nd);
+  if tangent_val_is_zero(ta) && tangent_val_is_zero(tb) {
+    (jvp_inc_zero_elided(st), #zero, scalar_carrier_to_zir_type(carrier))
+  } else if fold && tangent_val_is_zero(tb) {
+    match ta {
+      #val(da) -> (jvp_inc_zero_elided(st), #val(da), ta_ty),
+      _ -> emit_tan_add_sub_mat(st, jvp_rid, ta, ta_ty, tb, tb_ty, dy_ty, is_sub, span),
+    }
+  } else if fold && tangent_val_is_zero(ta) {
+    match tb {
+      #val(db) -> {
+        st1 = jvp_inc_zero_elided(st);
+        if is_sub {
+          em = jb_emit_prim_ty(st1.builder, jvp_rid, #neg, [db], tb_ty, span);
+          (st1 with { builder = em[0] }, #val(em[1]), tb_ty)
+        } else { (st1, #val(db), tb_ty) }
+      },
+      _ -> emit_tan_add_sub_mat(st, jvp_rid, ta, ta_ty, tb, tb_ty, dy_ty, is_sub, span),
+    }
+  } else { emit_tan_add_sub_mat(st, jvp_rid, ta, ta_ty, tb, tb_ty, dy_ty, is_sub, span) }
+}
+
+/// Materializes both tangents and emits `Add`/`Sub` when zero folding does not apply.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [ta]: left [TangentVal].
+/// - [ta_ty]: left tangent [ZirType].
+/// - [tb]: right [TangentVal].
+/// - [tb_ty]: right tangent [ZirType].
+/// - [dy_ty]: joined output tangent [ZirType].
+/// - [is_sub]: `true` for `#sub`, `false` for `#add`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(state, #val(dy), dy_ty)`.
+local emit_tan_add_sub_mat(
+  st: JvpState,
+  jvp_rid: int,
+  ta: TangentVal,
+  ta_ty: ZirType,
+  tb: TangentVal,
+  tb_ty: ZirType,
+  dy_ty: ZirType,
+  is_sub: bool,
+  span: Span,
+) -> (JvpState, TangentVal, ZirType) {
+  m1 = materialize_tangent(st.builder, jvp_rid, ta, ta_ty, span);
+  m2 = materialize_tangent(m1[0], jvp_rid, tb, tb_ty, span);
+  op: PrimOp = if is_sub then #sub else #add;
+  em = jb_emit_prim_ty(m2[0], jvp_rid, op, [m1[1], m2[1]], dy_ty, span);
+  (st with { builder = em[0] }, #val(em[1]), dy_ty)
+}
+
+/// Emits dual-number product rule $d(a \cdot b) = b\,da + a\,db$.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/arith.rs::emit_mul_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_inputs]: source operand `ValueId` list.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_mul_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  orig_inputs: [int],
+  span: Span,
+) -> DualRes {
+  ex = jb_expect_2(st.builder, orig_inputs, orig_nid, "Mul expects 2 inputs");
+  st1 = st with { builder = ex[0] };
+  orig_a = ex[1];
+  orig_b = ex[2];
+  da = jvp_lookup_dual(st1, orig_a);
+  db = jvp_lookup_dual(st1, orig_b);
+  match require_diff_tan(da[1], orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> match require_diff_tan(db[1], orig_nid) {
+      #err(e) -> #err(e),
+      #ok(_) -> {
+        base_ty = scalar_carrier_to_zir_type(carrier);
+        p_em = jb_emit_prim_ty(st1.builder, jvp_rid, #mul, [da[0], db[0]], base_ty, span);
+        st2 = st1 with { builder = p_em[0] };
+        t1 = emit_primal_times_tan(st2, jvp_rid, carrier, orig_b, db[0], da[1], da[2], span);
+        t2 = emit_primal_times_tan(t1[0], jvp_rid, carrier, orig_a, da[0], db[1], db[2], span);
+        sum = emit_tan_add_sub(t2[0], jvp_rid, carrier, t1[1], t1[2], t2[1], t2[2], false, span);
+        #ok(DualOut(st: sum[0], primal: p_em[1], tan: sum[1], tan_ty: sum[2]))
+      },
+    },
+  }
+}
+
+/// Emits product term `primal * tan` eliding `0` when permitted or when primal is positive finite const.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/arith.rs::emit_primal_times_tan` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_primal]: source primal `ValueId` for constant inspection.
+/// - [primal]: translated primal `ValueId`.
+/// - [tan]: operand [TangentVal].
+/// - [tan_ty]: operand tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(state, tangent_val, tangent_ty)`.
+emit_primal_times_tan(
+  st: JvpState,
+  jvp_rid: int,
+  carrier: ScalarCarrier,
+  orig_primal: int,
+  primal: int,
+  tan: TangentVal,
+  tan_ty: ZirType,
+  span: Span,
+) -> (JvpState, TangentVal, ZirType) = if tangent_val_is_zero(tan)
+  && (can_elide_zero(st, carrier) || is_positive_finite_const(st.src, orig_primal)) {
+  (jvp_inc_zero_elided(st), #zero, scalar_carrier_to_zir_type(carrier))
+} else {
+  mat = materialize_tangent(st.builder, jvp_rid, tan, tan_ty, span);
+  nd = jvp_config_not_diff_atom(st.config);
+  out_ty = join_scalar_tangent_ty(carrier, #some(tan_ty), #none, nd);
+  em = jb_emit_prim_ty(mat[0], jvp_rid, #mul, [primal, mat[1]], out_ty, span);
+  (st with { builder = em[0] }, #val(em[1]), out_ty)
+};
+
+/// Emits dual-number quotient rule $d(a / b) = (b\,da - a\,db) / b^2$ with const-denom fast path.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/arith.rs::emit_div_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_inputs]: source operand `ValueId` list.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_div_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  orig_inputs: [int],
+  span: Span,
+) -> DualRes {
+  ex = jb_expect_2(st.builder, orig_inputs, orig_nid, "Div expects 2 inputs");
+  st1 = st with { builder = ex[0] };
+  orig_a = ex[1];
+  orig_b = ex[2];
+  da = jvp_lookup_dual(st1, orig_a);
+  db = jvp_lookup_dual(st1, orig_b);
+  match require_diff_tan(da[1], orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> match require_diff_tan(db[1], orig_nid) {
+      #err(e) -> #err(e),
+      #ok(_) -> {
+        base_ty = scalar_carrier_to_zir_type(carrier);
+        p_em = jb_emit_prim_ty(st1.builder, jvp_rid, #div, [da[0], db[0]], base_ty, span);
+        st2 = st1 with { builder = p_em[0] };
+        py = p_em[1];
+        if tangent_val_is_zero(db[1])
+          && (can_elide_zero(st2, carrier) || is_finite_scalar_const(st2.src, orig_a)) {
+          #ok(emit_div_const_denom_jvp(st2, jvp_rid, carrier, orig_b, db[0], da[1], da[2], py, span))
+        } else {
+          nl = emit_primal_times_tan(st2, jvp_rid, carrier, orig_b, db[0], da[1], da[2], span);
+          nr = emit_primal_times_tan(nl[0], jvp_rid, carrier, orig_a, da[0], db[1], db[2], span);
+          num = emit_tan_add_sub(nr[0], jvp_rid, carrier, nl[1], nl[2], nr[1], nr[2], true, span);
+          mat = materialize_tangent(num[0].builder, jvp_rid, num[1], num[2], span);
+          sq = jb_emit_prim_ty(mat[0], jvp_rid, #mul, [db[0], db[0]], base_ty, span);
+          nd = jvp_config_not_diff_atom(num[0].config);
+          dy_ty = join_scalar_tangent_ty(carrier, #some(num[2]), #none, nd);
+          d_em = jb_emit_prim_ty(sq[0], jvp_rid, #div, [mat[1], sq[1]], dy_ty, span);
+          #ok(DualOut(st: num[0] with { builder = d_em[0] }, primal: py, tan: #val(d_em[1]), tan_ty: dy_ty))
+        }
+      },
+    },
+  }
+}
+
+/// Fast path for $d(a / b) = da / b$ when denominator tangent is statically zero.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/arith.rs::emit_div_const_denom_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_b]: source denominator `ValueId`.
+/// - [pb]: translated denominator primal `ValueId`.
+/// - [ta]: numerator [TangentVal].
+/// - [ta_ty]: numerator tangent [ZirType].
+/// - [py]: emitted primal quotient `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_div_const_denom_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  carrier: ScalarCarrier,
+  orig_b: int,
+  pb: int,
+  ta: TangentVal,
+  ta_ty: ZirType,
+  py: int,
+  span: Span,
+) -> DualOut = if tangent_val_is_zero(ta)
+  && (can_elide_zero(st, carrier) || is_positive_finite_const(st.src, orig_b)) {
+  DualOut(st: jvp_inc_zero_elided(st), primal: py, tan: #zero, tan_ty: scalar_carrier_to_zir_type(carrier))
+} else {
+  mat = materialize_tangent(st.builder, jvp_rid, ta, ta_ty, span);
+  nd = jvp_config_not_diff_atom(st.config);
+  out_ty = join_scalar_tangent_ty(carrier, #some(ta_ty), #none, nd);
+  d_em = jb_emit_prim_ty(mat[0], jvp_rid, #div, [mat[1], pb], out_ty, span);
+  st1 = jvp_inc_zero_elided(st with { builder = d_em[0] });
+  DualOut(st: st1, primal: py, tan: #val(d_em[1]), tan_ty: out_ty)
+};

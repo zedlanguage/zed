@@ -1,0 +1,316 @@
+//! Structured `Theta` loop lowering for contified loop groups: initial carried tuple, state-machine dispatch
+//! inside the loop body, and the guarded direct-versus-loop entry.
+//!
+//! Mirrors: crates/zed-zir/src/contify_dispatch.rs (the `impl Rewriter` methods `push_theta_loop`,
+//! `build_theta_init`, `push_theta_state_dispatch`, `emit_guarded_loop_entry`, `emit_loop_state_sub1`,
+//! `emit_loop_entry_pred`). `apply_region_finish`, `dispatch_host_group`, and `emit_join_dispatch_gamma` live
+//! in `zir.contify_dispatch`.
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.contify_ctrl.{rewriter_collect_lambda_real_bindings, rewriter_emit_prim};
+
+import zir.contify_lower.{ExitId, exit_table_exit_facts, exit_table_push, exit_table_widened_facts};
+
+import zir.contify_lower_emit.{rewriter_emit_sentinel_const};
+
+import zir.contify_meta_rw.{region_finish_wrap_if_needed, rewriter_peel_exit_for_group};
+
+import zir.contify_region_ops.{build_guarded_entry_inputs, rewriter_member_branch_specs};
+
+import zir.contify_rewrite_types.{
+  GammaFinish,
+  DeliverTarget,
+  RegionFinish,
+  Rewriter,
+  ThetaLoopFinish,
+  rewriter_create_region,
+  rewriter_emit_const,
+  rewriter_group,
+  rewriter_lambda,
+  rewriter_push_region_frame,
+  rewriter_push_work,
+};
+
+import zir.contify_types.{OptValueId};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.arr.{slice_ints};
+
+import span.types.{Span};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Returns `raw - 1` emitted into [br_loop] (the loop branch receives the dispatch tag shifted by one).
+local rewriter_emit_loop_state_sub1(rw: Rewriter, br_loop: RegionId, raw: ValueId, span: Span) -> (
+  Rewriter,
+  ValueId,
+) {
+  empty_vals: [ValueId] = [];
+  (rw1, one) = rewriter_emit_const(rw, br_loop, #int(1), edge_fact_typed(#int), span);
+  rewriter_emit_prim(rw1, br_loop, #sub, empty_vals.push(raw).push(one), edge_fact_typed(#int), span)
+}
+
+/// Returns the guarded-entry predicate: [tag_val] itself for a single-state group, else `tag_val != 0`.
+local rewriter_emit_loop_entry_pred(
+  rw: Rewriter,
+  dst_region: RegionId,
+  tag_val: ValueId,
+  multi_state: bool,
+  span: Span,
+) -> (Rewriter, ValueId) {
+  empty_vals: [ValueId] = [];
+  if !multi_state { (rw, tag_val) } else {
+    (rw1, z) = rewriter_emit_const(rw, dst_region, #int(0), edge_fact_typed(#int), span);
+    rewriter_emit_prim(rw1, dst_region, #ne, empty_vals.push(tag_val).push(z), edge_fact_typed(#bool), span)
+  }
+}
+
+/// Appends one sentinel per fact of [facts] to `(vals, val_facts)`, or the given value of [given] at the same
+/// index when present.
+local push_carried(
+  rw: Rewriter,
+  dst_region: RegionId,
+  facts: [EdgeFact],
+  given: [ValueId],
+  span: Span,
+  vals: [ValueId],
+  val_facts: [EdgeFact],
+) -> (Rewriter, [ValueId], [EdgeFact]) {
+  def_ef: EdgeFact = edge_fact_unknown();
+  fin = loop idx {
+    initial .cur = rw;
+    initial .out_v = vals;
+    initial .out_f = val_facts;
+    while idx < facts.len;
+    f = facts[idx] else #outOfBounds -> def_ef;
+    if idx < given.len {
+      out_v' = out_v.push(given[idx] else #outOfBounds -> 0);
+    } else {
+      (cur1, s) = rewriter_emit_sentinel_const(cur, dst_region, f, span);
+      cur' = cur1;
+      out_v' = out_v.push(s);
+    };
+    out_f' = out_f.push(f);
+  };
+  (fin.cur, fin.out_v, fin.out_f)
+}
+
+/// Builds the initial carried tuple `[state?, slots..., outer sentinels...]` and its facts.
+local rewriter_build_theta_init(
+  rw: Rewriter,
+  dst_region: RegionId,
+  has_state: bool,
+  dynamic_state: OptValueId,
+  const_state: int,
+  slot_facts: [EdgeFact],
+  init_slots: [ValueId],
+  outer_facts: [EdgeFact],
+  span: Span,
+) -> (Rewriter, [ValueId], [EdgeFact]) {
+  empty_vals: [ValueId] = [];
+  empty_facts: [EdgeFact] = [];
+  (rw1, v0, f0) = if has_state {
+    (rw_s, st_v) = match dynamic_state {
+      #some(v) -> (rw, v),
+      #none -> rewriter_emit_const(rw, dst_region, #int(const_state), edge_fact_typed(#int), span),
+    };
+    (rw_s, empty_vals.push(st_v), empty_facts.push(edge_fact_typed(#int)))
+  } else { (rw, empty_vals, empty_facts) };
+  (rw2, v1, f1) = push_carried(rw1, dst_region, slot_facts, init_slots, span, v0, f0);
+  push_carried(rw2, dst_region, outer_facts, empty_vals, span, v1, f1)
+}
+
+/// Lowers a tail entry into loop group [group_id] as a `Theta` whose body runs the group members, delivering
+/// the outer-exit part of the loop outputs to [deliver].
+rewriter_push_theta_loop(
+  rw: Rewriter,
+  group_id: int,
+  dst_region: RegionId,
+  dynamic_state: OptValueId,
+  const_state: int,
+  init_slots: [ValueId],
+  outer_exit: ExitId,
+  span: Span,
+  deliver: DeliverTarget,
+) -> Rewriter {
+  def_ef: EdgeFact = edge_fact_unknown();
+  g = rewriter_group(rw, group_id);
+  members = g.members;
+  slot_facts = g.slot_facts;
+  has_state = members.len > 1;
+  outer_facts = exit_table_widened_facts(rw.exits, outer_exit, rw.planned.groups);
+  outer_count = outer_facts.len;
+  (rw1, init_carried, carried_facts) = rewriter_build_theta_init(
+    rw,
+    dst_region,
+    has_state,
+    dynamic_state,
+    const_state,
+    slot_facts,
+    init_slots,
+    outer_facts,
+    span,
+  );
+  body_specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < carried_facts.len;
+    out' = out.push(param_spec_new(carried_facts[i] else #outOfBounds -> def_ef));
+  }.out;
+  (rw2, theta_body, body_params) = rewriter_create_region(rw1, #thetaBody, body_specs);
+  (ex1, loop_exit) = exit_table_push(rw2.exits, #loopBody(group_id, outer_exit));
+  tl = ThetaLoopFinish(
+    dst_region:,
+    theta_body:,
+    init_carried:,
+    carried_facts:,
+    outer_count:,
+    span:,
+    deliver:,
+  );
+  rw3 = rewriter_push_work(rw2 with { exits = ex1 }, #finish(#thetaLoop(tl)));
+  rotate_fin: RegionFinish = #rotateThetaBodyResults(theta_body, outer_count);
+  if !has_state {
+    lam = rewriter_lambda(rw3, members[0] else #outOfBounds -> 0);
+    p_slots = slice_ints(body_params, 0, slot_facts.len);
+    (rw4, bindings) = rewriter_collect_lambda_real_bindings(rw3, members[0] else #outOfBounds -> 0, p_slots);
+    rewriter_push_region_frame(rw4, lam.body, theta_body, true, loop_exit, bindings, rotate_fin)
+  } else {
+    state_param = body_params[0] else #outOfBounds -> 0;
+    p_slots = slice_ints(body_params, 1, 1 + slot_facts.len);
+    rewriter_push_theta_state_dispatch(
+      rw3,
+      theta_body,
+      members,
+      slot_facts,
+      state_param,
+      p_slots,
+      loop_exit,
+      span,
+      rotate_fin,
+    )
+  }
+}
+
+/// Emits the member-dispatch `Gamma` inside a multi-state loop body, selecting the member by [state_param].
+local rewriter_push_theta_state_dispatch(
+  rw: Rewriter,
+  theta_body: RegionId,
+  members: [int],
+  slot_facts: [EdgeFact],
+  state_param: ValueId,
+  p_slots: [ValueId],
+  loop_exit: ExitId,
+  span: Span,
+  rotate_fin: RegionFinish,
+) -> Rewriter {
+  empty_facts: [EdgeFact] = [];
+  empty_vals: [ValueId] = [];
+  loop_out_facts = exit_table_exit_facts(rw.exits, loop_exit, rw.planned.groups);
+  made = loop i {
+    initial .cur = rw;
+    initial .branches: [RegionId] = [];
+    initial .member_ps: [[ValueId]] = [];
+    while i < members.len;
+    specs = rewriter_member_branch_specs(
+      cur,
+      members[i] else #outOfBounds -> 0,
+      empty_facts,
+      slot_facts,
+      theta_body,
+    );
+    (cur1, br, ps) = rewriter_create_region(cur, #gammaBranch, specs);
+    cur' = cur1;
+    branches' = branches.push(br);
+    member_ps' = member_ps.push(ps);
+  };
+  deliver: DeliverTarget = #finish(rotate_fin);
+  gf = GammaFinish(
+    dst_region: theta_body,
+    pred: state_param,
+    forwarded: p_slots,
+    branches: made.branches,
+    out_facts: loop_out_facts,
+    span:,
+    deliver:,
+  );
+  rw1 = rewriter_push_work(made.cur, #finish(#gamma(gf)));
+  n = members.len;
+  loop k {
+    initial .cur = rw1;
+    while k < n;
+    m = members[n - 1 - k] else #outOfBounds -> 0;
+    br = made.branches[n - 1 - k] else #outOfBounds -> 0;
+    m_slots = made.member_ps[n - 1 - k] else #outOfBounds -> empty_vals;
+    lam = rewriter_lambda(cur, m);
+    (cur1, bindings) = rewriter_collect_lambda_real_bindings(cur, m, m_slots);
+    cur' = rewriter_push_region_frame(cur1, lam.body, br, true, loop_exit, bindings, #setResults(br));
+  }.cur
+}
+
+/// Emits the guarded entry into loop group [group_id] that may also exit directly: a two-way `Gamma` whose
+/// direct branch forwards the outer-exit values and whose loop branch runs the `Theta` loop.
+rewriter_emit_guarded_loop_entry(
+  rw: Rewriter,
+  group_id: int,
+  dst_region: RegionId,
+  outer_exit: ExitId,
+  tag_val: ValueId,
+  direct_vals: [ValueId],
+  slot_vals: [ValueId],
+  span: Span,
+  next: RegionFinish,
+) -> Rewriter {
+  empty_regions: [RegionId] = [];
+  g = rewriter_group(rw, group_id);
+  multi_state = g.members.len > 1;
+  (rw1, pred) = rewriter_emit_loop_entry_pred(rw, dst_region, tag_val, multi_state, span);
+  direct_facts = exit_table_widened_facts(rw1.exits, outer_exit, rw1.planned.groups);
+  out_facts = exit_table_exit_facts(rw1.exits, outer_exit, rw1.planned.groups);
+  (forwarded, specs) = build_guarded_entry_inputs(
+    direct_vals,
+    direct_facts,
+    tag_val,
+    multi_state,
+    slot_vals,
+    g.slot_facts,
+  );
+  (rw2, br_direct, p_direct) = rewriter_create_region(rw1, #gammaBranch, specs);
+  (rw3, br_loop, p_loop) = rewriter_create_region(rw2, #gammaBranch, specs);
+  deliver: DeliverTarget = #finish(next);
+  gf = GammaFinish(
+    dst_region:,
+    pred:,
+    forwarded:,
+    branches: empty_regions.push(br_direct).push(br_loop),
+    out_facts:,
+    span:,
+    deliver:,
+  );
+  rw4 = rewriter_push_work(rw3, #finish(#gamma(gf)));
+  (rw5, loop_state_val) = if multi_state {
+    (rw_s, sv) = rewriter_emit_loop_state_sub1(
+      rw4,
+      br_loop,
+      p_loop[direct_vals.len] else #outOfBounds -> 0,
+      span,
+    );
+    (rw_s, #some(sv))
+  } else { (rw4, #none) };
+  slot_offset = direct_vals.len + if multi_state { 1 } else { 0 };
+  (p_exit, wrap_steps) = rewriter_peel_exit_for_group(rw5, group_id, outer_exit);
+  loop_fin = region_finish_wrap_if_needed(br_loop, wrap_steps, span, #setResults(br_loop));
+  rw6 = rewriter_push_theta_loop(
+    rw5,
+    group_id,
+    br_loop,
+    loop_state_val,
+    0,
+    slice_ints(p_loop, slot_offset, p_loop.len),
+    p_exit,
+    span,
+    #finish(loop_fin),
+  );
+  rewriter_push_work(rw6, #finish(#deliverDirectBranch(br_direct, slice_ints(p_direct, 0, direct_vals.len))))
+}

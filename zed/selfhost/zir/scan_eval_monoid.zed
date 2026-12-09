@@ -1,0 +1,193 @@
+//! Two-pass Blelloch parallel prefix-scan reference evaluator and the sequential left-to-right scan it is
+//! tested against.
+//!
+//! Mirrors: crates/zed-zir/src/scan_eval.rs (`blelloch_scan_monoid`, `sequential_scan_monoid`)
+//!
+//! Rust's evaluators are generic over the element type `T`. Zed has no generic functions, so this port runs
+//! over [ScanEvalValue], a union of the element types the Rust callers use: machine integers, strings,
+//! extended integers, affine elements, semiring matrices, and FSM maps.
+
+import zir.scan_eval.{AffineElem, ExtInt};
+
+import zir.scan_eval_matrix.{FsmMap, SemiringMatrix};
+
+import zir.scan_types.{ScanDirection};
+
+/// Element of a reference scan.
+///
+/// ## Variants
+/// - [#int]: Machine integer.
+/// - [#str]: String (concatenation monoid).
+/// - [#ext]: Extended integer.
+/// - [#affine]: Affine function.
+/// - [#matrix]: Semiring matrix.
+/// - [#fsm]: Finite-state transition map.
+type ScanEvalValue = #int(int)
+  | #str(Utf8String)
+  | #ext(ExtInt)
+  | #affine(AffineElem)
+  | #matrix(SemiringMatrix)
+  | #fsm(FsmMap);
+
+/// Associative combiner over [ScanEvalValue].
+type ScanEvalCombine = (ScanEvalValue, ScanEvalValue) -> ScanEvalValue;
+
+/// Iterative two-pass Blelloch prefix scan, for any sequence length (the buffer is padded with [identity] to
+/// the next power of two).
+///
+/// ## Params
+/// - [direction]: Inclusive or exclusive prefixes.
+/// - [elems]: Input sequence.
+/// - [identity]: Identity of [combine].
+/// - [combine]: Associative combiner.
+///
+/// ## Returns
+/// `(prefixes, total)` with `prefixes.len == elems.len`.
+blelloch_scan_monoid(
+  direction: ScanDirection,
+  elems: [ScanEvalValue],
+  identity: ScanEvalValue,
+  combine: ScanEvalCombine,
+) -> ([ScanEvalValue], ScanEvalValue) {
+  n = elems.len;
+  if n == 0 { ([], identity) } else {
+    m = loop {
+      initial .p = 1;
+      while p < n;
+      p' = p * 2;
+    }.p;
+    padded = loop {
+      initial .buf = elems;
+      while buf.len < m;
+      buf' = buf.push(identity);
+    }.buf;
+    reduced = blelloch_upsweep(padded, m, identity, combine);
+    total = reduced[m - 1] else #outOfBounds -> identity;
+    swept = blelloch_downsweep(eval_set(reduced, m - 1, identity), m, identity, combine);
+    prefixes = loop i {
+      initial .out: [ScanEvalValue] = [];
+      while i < n;
+      out' = out.push(swept[i] else #outOfBounds -> identity);
+    }.out;
+    match direction {
+      #exclusive -> (prefixes, total),
+      #inclusive -> {
+        inc = loop i {
+          initial .out: [ScanEvalValue] = [];
+          while i < n;
+          prefix = prefixes[i] else #outOfBounds -> identity;
+          elem = elems[i] else #outOfBounds -> identity;
+          out' = out.push(combine(prefix, elem));
+        }.out;
+        (inc, total)
+      },
+    }
+  }
+}
+
+/// Up-sweep (reduction) phase: for `step = 1, 2, 4, ...`, `buf[i] = combine(buf[i - step], buf[i])` at every
+/// `i ≡ 2·step - 1 (mod 2·step)`.
+///
+/// ## Params
+/// - [buf0]: Padded buffer of length [m].
+/// - [m]: Power-of-two length.
+/// - [identity]: Identity, read for out-of-range slots.
+/// - [combine]: Associative combiner.
+///
+/// ## Returns
+/// The reduced buffer; its last slot holds the total.
+local blelloch_upsweep(
+  buf0: [ScanEvalValue],
+  m: int,
+  identity: ScanEvalValue,
+  combine: ScanEvalCombine,
+) -> [ScanEvalValue] = loop {
+  initial step = 1;
+  initial .buf = buf0;
+  while step < m;
+  stride = step * 2;
+  buf' = loop {
+    initial i = stride - 1;
+    initial .row = buf;
+    while i < m;
+    merged = combine(row[i - step] else #outOfBounds -> identity, row[i] else #outOfBounds -> identity);
+    row' = eval_set(row, i, merged);
+    i' = i + stride;
+  }.row;
+  step' = stride;
+}.buf;
+
+/// Down-sweep (prefix distribution) phase: for `step = m/2, ..., 1`, the left child takes the parent and the
+/// parent becomes `combine(parent, left)`.
+///
+/// ## Params
+/// - [buf0]: Reduced buffer with the identity in its last slot.
+/// - [m]: Power-of-two length.
+/// - [identity]: Identity, read for out-of-range slots.
+/// - [combine]: Associative combiner.
+///
+/// ## Returns
+/// The exclusive prefixes, padded to [m].
+local blelloch_downsweep(
+  buf0: [ScanEvalValue],
+  m: int,
+  identity: ScanEvalValue,
+  combine: ScanEvalCombine,
+) -> [ScanEvalValue] = loop {
+  initial step = m / 2;
+  initial .buf = buf0;
+  while step >= 1;
+  stride = step * 2;
+  buf' = loop {
+    initial i = stride - 1;
+    initial .row = buf;
+    while i < m;
+    left = row[i - step] else #outOfBounds -> identity;
+    parent = row[i] else #outOfBounds -> identity;
+    row' = eval_set(eval_set(row, i - step, parent), i, combine(parent, left));
+    i' = i + stride;
+  }.row;
+  step' = step / 2;
+}.buf;
+
+/// Replaces slot [idx] of [xs] with [val]; an out-of-range index leaves [xs] unchanged.
+///
+/// ## Params
+/// - [xs]: Buffer.
+/// - [idx]: Slot index.
+/// - [val]: New value.
+///
+/// ## Returns
+/// The updated buffer.
+local eval_set(xs: [ScanEvalValue], idx: int, val: ScanEvalValue) -> [ScanEvalValue] = if idx < 0
+  || idx >= xs.len { xs } else { xs.set(idx, val) else #outOfBounds -> [] };
+
+/// Strict left-to-right prefix scan, used as the reference for [blelloch_scan_monoid].
+///
+/// ## Params
+/// - [direction]: Inclusive or exclusive prefixes.
+/// - [elems]: Input sequence.
+/// - [identity]: Identity of [combine].
+/// - [combine]: Associative combiner.
+///
+/// ## Returns
+/// `(prefixes, total)`.
+sequential_scan_monoid(
+  direction: ScanDirection,
+  elems: [ScanEvalValue],
+  identity: ScanEvalValue,
+  combine: ScanEvalCombine,
+) -> ([ScanEvalValue], ScanEvalValue) = loop i {
+  initial acc = identity;
+  initial out: [ScanEvalValue] = [];
+  while i < elems.len;
+  elem = elems[i] else #outOfBounds -> identity;
+  (acc', out') = match direction {
+    #exclusive -> (combine(acc, elem), out.push(acc)),
+    #inclusive -> {
+      next = combine(acc, elem);
+      (next, out.push(next))
+    },
+  };
+  (out, acc)
+};

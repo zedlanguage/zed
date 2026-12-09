@@ -1,0 +1,292 @@
+//! Strictly iterative zero-tangent materialization and constant inspection helpers for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/zero.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/zero.rs 1-to-1: `emit_zero_for_type`, `materialize_tangent`,
+//! `lookup_const_val`, `is_finite_scalar_const`, and `is_positive_finite_const`.
+
+import zir.ad_jvp.jvp_emit.{JvpBuilder, jb_emit_const_ty, jb_emit_prim_ty};
+
+import zir.ad_jvp.shared.{scalar_carrier_of, scalar_carrier_zero_const};
+
+import zir.ad_jvp.types.{TangentVal};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_const_val};
+
+import zir.ir_ops.{ConstVal, IdSpan};
+
+import num.float.{canon_f64_get, canon_f64_is_finite};
+
+import num.float32.{canon_f32_is_finite, canon_f32_to_f64};
+
+import num.rat.{rat_is_positive};
+
+import intern.interner.{SymId, sym_id};
+
+import span.types.{Span};
+
+/// Explicit work frame for strictly iterative [emit_zero_for_type] construction.
+///
+/// ## Variants
+/// - [#enter]: emit or expand a zero value for [ZirType].
+/// - [#makeTuple]: emit `PrimOp::#tupleMake` from top `len` built `ValueId`s with target type.
+/// - [#makeRecord]: emit `PrimOp::#recordMake` from saved field names and top built `ValueId`s.
+local type ZeroStep = #enter(ZirType) | #makeTuple((int, ZirType)) | #makeRecord(([SymId], ZirType));
+
+/// Splits the last [count] `ValueId`s off [built], returning `(prefix, tail)`.
+///
+/// ## Params
+/// - [built]: built value stack.
+/// - [count]: number of trailing elements to pop.
+///
+/// ## Returns
+/// Tuple `(remaining_prefix, popped_tail)` preserving element order.
+local split_tail_ids(built: [int], count: int) -> ([int], [int]) {
+  start = if built.len >= count then built.len - count else 0;
+  prefix = loop i {
+    initial .out: [int] = [];
+    while i < start;
+    v = built[i] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out;
+  tail = loop i {
+    initial .out: [int] = [];
+    while start + i < built.len;
+    v = built[start + i] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out;
+  (prefix, tail)
+}
+
+/// Emits a zero tangent value matching [tan_ty] into [region] iteratively (zero recursion).
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/zero.rs::emit_zero_for_type` 1-to-1.
+///
+/// ## Params
+/// - [b]: active [JvpBuilder].
+/// - [region]: target `RegionId`.
+/// - [tan_ty]: static tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, zero_vid)`.
+emit_zero_for_type(b: JvpBuilder, region: int, tan_ty: ZirType, span: Span) -> (JvpBuilder, int) {
+  st = loop {
+    initial .jb = b;
+    initial steps: [ZeroStep] = [#enter(tan_ty)];
+    initial .built: [int] = [];
+    while steps.len > 0;
+    popped = match steps.pop() { #empty -> (steps, #enter(#unit)), pair -> pair };
+    next = run_zero_step(jb, region, popped[1], popped[0], built, span);
+    jb' = next[0];
+    steps' = next[1];
+    built' = next[2];
+  };
+  vid = if st.built.len > 0 then (st.built[st.built.len - 1] else #outOfBounds -> 0) else 0;
+  (st.jb, vid)
+}
+
+/// Executes one step of the iterative [emit_zero_for_type] work stack.
+///
+/// ## Params
+/// - [b]: active [JvpBuilder].
+/// - [region]: target `RegionId`.
+/// - [step]: popped [ZeroStep].
+/// - [steps]: remaining step stack.
+/// - [built]: built value ID stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(builder, steps, built)`.
+local run_zero_step(
+  b: JvpBuilder,
+  region: int,
+  step: ZeroStep,
+  steps: [ZeroStep],
+  built: [int],
+  span: Span,
+) -> (JvpBuilder, [ZeroStep], [int]) = match step {
+  #enter(cur) -> enter_zero_type(b, region, cur, steps, built, span),
+  #makeTuple(info) -> {
+    sp = split_tail_ids(built, info[0]);
+    em = jb_emit_prim_ty(b, region, #tupleMake, sp[1], info[1], span);
+    (em[0], steps, sp[0].push(em[1]))
+  },
+  #makeRecord(info) -> {
+    names = info[0];
+    ty = info[1];
+    sp = split_tail_ids(built, names.len);
+    vals = sp[1];
+    // Pair each field atom key constant with its built zero field value.
+    acc = loop i {
+      initial .jb = b;
+      initial .args: [int] = [];
+      while i < names.len && i < vals.len;
+      nm = names[i] else #outOfBounds -> sym_id(0);
+      vl = vals[i] else #outOfBounds -> 0;
+      ek = jb_emit_const_ty(jb, region, #atom(nm), #atomSym(nm), span);
+      jb' = ek[0];
+      args' = args.push(ek[1]).push(vl);
+    };
+    em = jb_emit_prim_ty(acc.jb, region, #recordMake, acc.args, ty, span);
+    (em[0], steps, sp[0].push(em[1]))
+  },
+};
+
+/// Expands one `#enter(cur)` zero-value frame into scalar constants or aggregate steps.
+///
+/// ## Params
+/// - [b]: active [JvpBuilder].
+/// - [region]: target `RegionId`.
+/// - [cur]: tangent [ZirType] to materialize as zero.
+/// - [steps]: active step stack.
+/// - [built]: built value ID stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(builder, steps, built)`.
+local enter_zero_type(
+  b: JvpBuilder,
+  region: int,
+  cur: ZirType,
+  steps: [ZeroStep],
+  built: [int],
+  span: Span,
+) -> (JvpBuilder, [ZeroStep], [int]) = match scalar_carrier_of(cur) {
+  #some(carrier) -> {
+    em = jb_emit_const_ty(b, region, scalar_carrier_zero_const(carrier), cur, span);
+    (em[0], steps, built.push(em[1]))
+  },
+  #none -> match cur {
+    #tuple(elems) -> {
+      s1 = steps.push(#makeTuple((elems.len, cur)));
+      s2 = loop i {
+        initial .out = s1;
+        while i < elems.len;
+        e = elems[elems.len - 1 - i] else #outOfBounds -> #unit;
+        out' = out.push(#enter(e));
+      }.out;
+      (b, s2, built)
+    },
+    #record(fields) -> {
+      names = loop i {
+        initial .out: [SymId] = [];
+        while i < fields.len;
+        f = fields[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+        out' = out.push(f.field);
+      }.out;
+      s1 = steps.push(#makeRecord((names, cur)));
+      s2 = loop i {
+        initial .out = s1;
+        while i < fields.len;
+        f = fields[fields.len - 1 - i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+        out' = out.push(#enter(f.ty));
+      }.out;
+      (b, s2, built)
+    },
+    #array(_) -> {
+      em = jb_emit_prim_ty(b, region, #arrayMake, [], cur, span);
+      (em[0], steps, built.push(em[1]))
+    },
+    _ -> {
+      em = jb_emit_const_ty(b, region, #unit, #unit, span);
+      (em[0], steps, built.push(em[1]))
+    },
+  },
+};
+
+/// Materializes [tan] into a concrete SSA `ValueId` of type [tan_ty].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/zero.rs::materialize_tangent` 1-to-1.
+///
+/// ## Params
+/// - [b]: active [JvpBuilder].
+/// - [region]: target `RegionId`.
+/// - [tan]: abstract [TangentVal] (`#val`, `#unit`, or `#zero`).
+/// - [tan_ty]: static tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, materialized_vid)`.
+materialize_tangent(b: JvpBuilder, region: int, tan: TangentVal, tan_ty: ZirType, span: Span) -> (
+  JvpBuilder,
+  int,
+) = match tan {
+  #val(v) -> (b, v),
+  #unit -> jb_emit_const_ty(b, region, #unit, #unit, span),
+  #zero -> emit_zero_for_type(b, region, tan_ty, span),
+};
+
+/// Returns the pooled [ConstVal] if [vid] in [m] is defined directly by `#constNode`.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/zero.rs::lookup_const_val` 1-to-1.
+///
+/// ## Params
+/// - [m]: source [ZirModule].
+/// - [vid]: candidate `ValueId`.
+///
+/// ## Returns
+/// `#some(ConstVal)` when directly defined by a constant node, or `#none`.
+lookup_const_val(m: ZirModule, vid: int) -> #none | #some(ConstVal) = if vid < 0 || vid >= m.values.len {
+  #none
+} else {
+  vdef = m.values[vid] else #outOfBounds -> ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+  match vdef.origin {
+    #regionParam(_) -> #none,
+    #nodeOutput(pair) -> {
+      nid = pair[0];
+      if nid < 0 || nid >= m.nodes.len { #none } else {
+        n = m.nodes[nid]
+          else #outOfBounds -> Node(
+            region: 0,
+            kind: #returnNode,
+            inputs: IdSpan(start: 0, len: 0),
+            outputs: IdSpan(start: 0, len: 0),
+          );
+        match n.kind { #constVal(cid) -> zir_const_val(m, cid), _ -> #none }
+      }
+    },
+  }
+};
+
+/// Returns `true` iff [vid] in [src] is a statically known finite scalar constant.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/zero.rs::is_finite_scalar_const` 1-to-1.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [vid]: candidate `ValueId`.
+///
+/// ## Returns
+/// `true` for finite `#f64`/`#f32` or any exact `#rat`/`#int` constant.
+is_finite_scalar_const(src: ZirModule, vid: int) -> bool = match lookup_const_val(src, vid) {
+  #some(cv) -> match cv {
+    #f64(f) -> canon_f64_is_finite(f),
+    #f32(f) -> canon_f32_is_finite(f),
+    #rat(_) -> true,
+    #int(_) -> true,
+    _ -> false,
+  },
+  #none -> false,
+};
+
+/// Returns `true` iff [vid] in [src] is a statically known strictly positive finite constant.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/zero.rs::is_positive_finite_const` 1-to-1.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [vid]: candidate `ValueId`.
+///
+/// ## Returns
+/// `true` for strictly positive finite `#f64`/`#f32` or strictly positive `#rat`.
+is_positive_finite_const(src: ZirModule, vid: int) -> bool = match lookup_const_val(src, vid) {
+  #some(cv) -> match cv {
+    #f64(f) -> canon_f64_is_finite(f) && canon_f64_get(f) > 0.0,
+    #f32(f) -> canon_f32_is_finite(f) && canon_f32_to_f64(f) > 0.0,
+    #rat(r) -> rat_is_positive(r),
+    _ -> false,
+  },
+  #none -> false,
+};

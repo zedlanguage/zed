@@ -1,0 +1,318 @@
+//! Exact combiner algebra for the scan reference evaluator: extended integers with tropical infinities and
+//! the semiring-affine function monoid.
+//!
+//! Mirrors: crates/zed-zir/src/scan_eval.rs (`ExtInt`, `AffineElem`, `affine_identity`, `compose_affine`,
+//! `apply_affine`)
+//!
+//! Rust's `AffineElem<T>` is generic, but every Rust use has `T = ExtInt`, so this port makes it concrete.
+//! Semiring matrices and FSM maps are in [scan_eval_matrix](scan_eval_matrix.zed); the Blelloch and
+//! sequential evaluators are in [scan_eval_monoid](scan_eval_monoid.zed).
+
+import num.error.{Ord};
+
+import num.int.{Int, int_add, int_cmp, int_from_zed, int_is_negative, int_is_zero, int_mul};
+
+import zir.scan_types.{ScanSemiring};
+
+/// Extended arbitrary-precision integer with the tropical identities `-inf` (for `max`) and `+inf` (for
+/// `min`).
+///
+/// ## Variants
+/// - [#negInf]: Negative infinity.
+/// - [#finite]: Exact integer value.
+/// - [#posInf]: Positive infinity.
+type ExtInt = #negInf | #finite(Int) | #posInf;
+
+/// Wraps a machine integer as `#finite`.
+///
+/// ## Params
+/// - [v]: Signed 64-bit value.
+///
+/// ## Returns
+/// `#finite(v)`.
+ext_int_finite(v: int) -> ExtInt = #finite(int_from_zed(v));
+
+/// Returns the finite value when [x] is not infinite.
+///
+/// ## Params
+/// - [x]: Extended integer.
+///
+/// ## Returns
+/// `#some(v)` for `#finite(v)`, else `#none`.
+ext_int_as_finite(x: ExtInt) -> #none | #some(Int) = match x {
+  #finite(v) -> #some(v),
+  #negInf -> #none,
+  #posInf -> #none,
+};
+
+/// Semiring addition `x ⊕ other` under [semiring].
+///
+/// ## Params
+/// - [x]: Left operand.
+/// - [other]: Right operand.
+/// - [semiring]: Semiring.
+///
+/// ## Returns
+/// The sum.
+ext_int_semiring_add(x: ExtInt, other: ExtInt, semiring: ScanSemiring) -> ExtInt = match semiring {
+  #addMul -> ext_add_standard(x, other),
+  #maxAdd -> if ext_int_ge(x, other) then x else other,
+  #maxMin -> if ext_int_ge(x, other) then x else other,
+  #minAdd -> if ext_int_le(x, other) then x else other,
+  #orAnd -> ext_int_finite(if ext_int_as_bool(x) || ext_int_as_bool(other) then 1 else 0),
+};
+
+/// Semiring multiplication `x ⊗ other` under [semiring].
+///
+/// ## Params
+/// - [x]: Left operand.
+/// - [other]: Right operand.
+/// - [semiring]: Semiring.
+///
+/// ## Returns
+/// The product.
+ext_int_semiring_mul(x: ExtInt, other: ExtInt, semiring: ScanSemiring) -> ExtInt = match semiring {
+  #addMul -> ext_mul_standard(x, other),
+  // Both are finite in the last branch, where `ext_add_standard` is the finite sum.
+  #maxAdd -> if ext_is_neg_inf(x) || ext_is_neg_inf(other) { #negInf } else if ext_is_pos_inf(x)
+    || ext_is_pos_inf(other) { #posInf } else { ext_add_standard(x, other) },
+  #minAdd -> if ext_is_pos_inf(x) || ext_is_pos_inf(other) { #posInf } else if ext_is_neg_inf(x)
+    || ext_is_neg_inf(other) { #negInf } else { ext_add_standard(x, other) },
+  #maxMin -> if ext_int_le(x, other) then x else other,
+  #orAnd -> ext_int_finite(if ext_int_as_bool(x) && ext_int_as_bool(other) then 1 else 0),
+};
+
+/// Additive identity `0_⊕` of [semiring].
+///
+/// ## Params
+/// - [semiring]: Semiring.
+///
+/// ## Returns
+/// `0` for `addMul`/`orAnd`, `-inf` for `maxAdd`/`maxMin`, `+inf` for `minAdd`.
+ext_int_semiring_zero(semiring: ScanSemiring) -> ExtInt = match semiring {
+  #addMul -> ext_int_finite(0),
+  #orAnd -> ext_int_finite(0),
+  #maxAdd -> #negInf,
+  #maxMin -> #negInf,
+  #minAdd -> #posInf,
+};
+
+/// Multiplicative identity `1_⊗` of [semiring].
+///
+/// ## Params
+/// - [semiring]: Semiring.
+///
+/// ## Returns
+/// `1` for `addMul`/`orAnd`, `0` for `maxAdd`/`minAdd`, `+inf` for `maxMin`.
+ext_int_semiring_one(semiring: ScanSemiring) -> ExtInt = match semiring {
+  #addMul -> ext_int_finite(1),
+  #orAnd -> ext_int_finite(1),
+  #maxAdd -> ext_int_finite(0),
+  #minAdd -> ext_int_finite(0),
+  #maxMin -> #posInf,
+};
+
+/// Truth value of [x] for the boolean semiring: nonzero finite values and `+inf` are true.
+///
+/// ## Params
+/// - [x]: Extended integer.
+///
+/// ## Returns
+/// The truth value.
+local ext_int_as_bool(x: ExtInt) -> bool = match x {
+  #finite(v) -> !int_is_zero(v),
+  #posInf -> true,
+  #negInf -> false,
+};
+
+/// Total order `-inf < finite < +inf`, with finite values ordered as integers.
+///
+/// ## Params
+/// - [x]: Left operand.
+/// - [other]: Right operand.
+///
+/// ## Returns
+/// The ordering of [x] relative to [other].
+ext_int_cmp(x: ExtInt, other: ExtInt) -> Ord = match x {
+  #negInf -> match other { #negInf -> #eq, #finite(_) -> #lt, #posInf -> #lt },
+  #posInf -> match other { #posInf -> #eq, #finite(_) -> #gt, #negInf -> #gt },
+  #finite(a) -> match other { #negInf -> #gt, #posInf -> #lt, #finite(b) -> int_cmp(a, b) },
+};
+
+/// Partial order, which is always defined and equal to [ext_int_cmp].
+///
+/// ## Params
+/// - [x]: Left operand.
+/// - [other]: Right operand.
+///
+/// ## Returns
+/// `#some(ext_int_cmp(x, other))`.
+ext_int_partial_cmp(x: ExtInt, other: ExtInt) -> #none | #some(Ord) = #some(ext_int_cmp(x, other));
+
+/// `x >= other` under [ext_int_cmp].
+///
+/// ## Params
+/// - [x]: Left operand.
+/// - [other]: Right operand.
+///
+/// ## Returns
+/// True unless [x] is less than [other].
+local ext_int_ge(x: ExtInt, other: ExtInt) -> bool = match ext_int_cmp(x, other) {
+  #lt -> false,
+  #eq -> true,
+  #gt -> true,
+};
+
+/// `x <= other` under [ext_int_cmp].
+///
+/// ## Params
+/// - [x]: Left operand.
+/// - [other]: Right operand.
+///
+/// ## Returns
+/// True unless [x] is greater than [other].
+local ext_int_le(x: ExtInt, other: ExtInt) -> bool = match ext_int_cmp(x, other) {
+  #lt -> true,
+  #eq -> true,
+  #gt -> false,
+};
+
+/// True when [x] is `-inf`.
+///
+/// ## Params
+/// - [x]: Extended integer.
+///
+/// ## Returns
+/// Whether [x] is `#negInf`.
+local ext_is_neg_inf(x: ExtInt) -> bool = match x { #negInf -> true, #finite(_) -> false, #posInf -> false };
+
+/// True when [x] is `+inf`.
+///
+/// ## Params
+/// - [x]: Extended integer.
+///
+/// ## Returns
+/// Whether [x] is `#posInf`.
+local ext_is_pos_inf(x: ExtInt) -> bool = match x { #posInf -> true, #finite(_) -> false, #negInf -> false };
+
+/// Standard addition: finite sums are exact; otherwise `-inf` wins over `+inf`.
+///
+/// ## Params
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// The sum.
+local ext_add_standard(lhs: ExtInt, rhs: ExtInt) -> ExtInt = match lhs {
+  #finite(a) -> match rhs { #finite(b) -> #finite(int_add(a, b)), #negInf -> #negInf, #posInf -> #posInf },
+  #negInf -> #negInf,
+  #posInf -> match rhs { #negInf -> #negInf, #finite(_) -> #posInf, #posInf -> #posInf },
+};
+
+/// Standard multiplication: finite products are exact, a finite zero absorbs infinity, and otherwise the
+/// result is the infinity with the product's sign.
+///
+/// ## Params
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// The product.
+local ext_mul_standard(lhs: ExtInt, rhs: ExtInt) -> ExtInt {
+  prod: #none | #some(Int) = match lhs {
+    #finite(a) -> match rhs { #finite(b) -> #some(int_mul(a, b)), #negInf -> #none, #posInf -> #none },
+    #negInf -> #none,
+    #posInf -> #none,
+  };
+  match prod {
+    #some(p) -> #finite(p),
+    #none -> if ext_is_finite_zero(lhs) || ext_is_finite_zero(rhs) {
+      ext_int_finite(0)
+    } else if ext_is_negative(lhs) != ext_is_negative(rhs) { #negInf } else { #posInf },
+  }
+}
+
+/// True when [x] is a finite zero.
+///
+/// ## Params
+/// - [x]: Extended integer.
+///
+/// ## Returns
+/// Whether [x] is `#finite(0)`.
+local ext_is_finite_zero(x: ExtInt) -> bool = match x {
+  #finite(v) -> int_is_zero(v),
+  #negInf -> false,
+  #posInf -> false,
+};
+
+/// True when [x] is `-inf` or a negative finite value.
+///
+/// ## Params
+/// - [x]: Extended integer.
+///
+/// ## Returns
+/// Whether [x] is below zero.
+local ext_is_negative(x: ExtInt) -> bool = match x {
+  #negInf -> true,
+  #finite(v) -> int_is_negative(v),
+  #posInf -> false,
+};
+
+/// Element `(a, b)` of the semiring-affine function monoid `f(s) = (a ⊗ s) ⊕ b`.
+///
+/// ## Fields
+/// - [a]: Multiplicative coefficient.
+/// - [b]: Additive offset.
+struct AffineElem { a: ExtInt, b: ExtInt }
+
+/// Constructs the affine pair `(a, b)`.
+///
+/// ## Params
+/// - [a]: Multiplicative coefficient.
+/// - [b]: Additive offset.
+///
+/// ## Returns
+/// The affine element.
+affine_elem_new(a: ExtInt, b: ExtInt) -> AffineElem = AffineElem(a:, b:);
+
+/// Identity affine element `(1_⊗, 0_⊕)` for [semiring].
+///
+/// ## Params
+/// - [semiring]: Semiring.
+///
+/// ## Returns
+/// The identity element.
+affine_identity(semiring: ScanSemiring) -> AffineElem = AffineElem(
+  a: ext_int_semiring_one(semiring),
+  b: ext_int_semiring_zero(semiring),
+);
+
+/// Left-to-right composition `second ∘ first`: `(a2, b2) ∘ (a1, b1) = (a2 ⊗ a1, (a2 ⊗ b1) ⊕ b2)`.
+///
+/// ## Params
+/// - [semiring]: Semiring.
+/// - [first]: Function applied first.
+/// - [second]: Function applied second.
+///
+/// ## Returns
+/// The composed element.
+compose_affine(semiring: ScanSemiring, first: AffineElem, second: AffineElem) -> AffineElem {
+  a = ext_int_semiring_mul(second.a, first.a, semiring);
+  b = ext_int_semiring_add(ext_int_semiring_mul(second.a, first.b, semiring), second.b, semiring);
+  AffineElem(a:, b:)
+}
+
+/// Evaluates the affine function [elem] on [seed]: `(a ⊗ seed) ⊕ b`.
+///
+/// ## Params
+/// - [semiring]: Semiring.
+/// - [elem]: Affine element.
+/// - [seed]: Initial state.
+///
+/// ## Returns
+/// The image of [seed].
+apply_affine(semiring: ScanSemiring, elem: AffineElem, seed: ExtInt) -> ExtInt = ext_int_semiring_add(
+  ext_int_semiring_mul(elem.a, seed, semiring),
+  elem.b,
+  semiring,
+);

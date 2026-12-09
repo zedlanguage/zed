@@ -1,0 +1,388 @@
+//! Reference interpreter for lowered `Theta` ZIR (`eval_lowered_theta_zir`). It runs the driver function
+//! built by [zir.theta_lower_plan] on an explicit heap stack of [Frame]s, so nested `Gamma`/`Theta` regions
+//! never grow the native call stack, and unpacks the result into the same [ThetaEvalResult] shape that the
+//! plan reference evaluator in [zir.theta_eval] returns.
+//!
+//! Mirrors: crates/zed-zir/src/theta_interp.rs
+
+import zir.theta_interp_ops.{RtVal, rt_items_to_theta, theta_to_rt, unpack_gen_state, unpack_locals_buf};
+
+import zir.theta_interp_node.{
+  Frame,
+  OptRtVal,
+  bind_node_outputs,
+  bind_region_params,
+  read_region_results,
+  region_at,
+  step_node,
+};
+
+import zir.theta_lower_ir.{ThetaLoweredIr};
+
+import zir.theta.{theta_plan_max_checkpoint_level};
+
+import zir.theta_eval_types.{ThetaBreakTrigger, ThetaEvalInput, ThetaEvalResult, ThetaVal};
+
+import zir.theta_validate.{ThetaError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import num.int.{I64_MAX};
+
+/// Result of finishing a frame: continue with the new values and stack, or return the function result.
+type FinishRes = #cont([OptRtVal], [Frame]) | #done(RtVal) | #err(ThetaError);
+
+/// Builds `ThetaError::Eval { reason }`.
+///
+/// ## Params
+/// - [reason]: Error text.
+///
+/// ## Returns
+/// `#eval(reason)`.
+local eval_err(reason: Utf8String) -> ThetaError = #eval(reason);
+
+/// Executes a lowered `Theta` driver on [input] and decodes the result (`eval_lowered_theta_zir`). The
+/// lowered driver does not model retention windows, exit reasons or atom bubbling, so those fields are always
+/// `[]`, `#stepBound` and `#none`.
+///
+/// ## Params
+/// - [module]: Module holding the lowered driver.
+/// - [lowered]: Lowering bundle from `lower_theta_plan_to_zir`.
+/// - [input]: Evaluation input.
+///
+/// ## Returns
+/// The evaluation result, or `#err(ThetaError)` when the driver fails or returns a malformed value.
+eval_lowered_theta_zir(module: ZirModule, lowered: ThetaLoweredIr, input: ThetaEvalInput) -> ThetaEvalResult
+  | #err(ThetaError) {
+  if input.init_gen_vars.len != lowered.plan.gen_vars.len {
+    #err(eval_err("init_gen_vars length does not match lowered plan"))
+  } else {
+    match run_zir_func(module, lowered.driver_fn, build_driver_args(lowered, input), input.max_steps) {
+      #err(e) -> #err(e),
+      #tuple(parts) -> if parts.len != 3 { #err(eval_err("driver_fn tuple arity mismatch")) } else {
+        match parts[0] {
+          #int(steps_i) -> decode_driver_result(
+            module,
+            lowered,
+            input,
+            if steps_i < 0 then 0 else steps_i,
+            parts,
+          ),
+          _ -> #err(eval_err("driver_fn steps output is not Int")),
+        }
+      },
+      _ -> #err(eval_err("driver_fn did not return (steps, gen_state, locals_buf) tuple")),
+    }
+  }
+}
+
+/// Unpacks the driver's `(steps, gen_state, locals_buf)` tuple and evaluates the key-only `fam` rows.
+///
+/// ## Params
+/// - [module]: Module holding the lowered driver.
+/// - [lowered]: Lowering bundle.
+/// - [input]: Evaluation input.
+/// - [steps]: Executed step count (`>= 0`).
+/// - [parts]: The three driver outputs.
+///
+/// ## Returns
+/// The evaluation result, or `#err(ThetaError)`.
+local decode_driver_result(
+  module: ZirModule,
+  lowered: ThetaLoweredIr,
+  input: ThetaEvalInput,
+  steps: int,
+  parts: [RtVal],
+) -> ThetaEvalResult | #err(ThetaError) {
+  sk = lowered.skipped_atom;
+  oob = lowered.oob_atom;
+  gen_val = parts[1] else #outOfBounds -> #unit;
+  locals_val = parts[2] else #outOfBounds -> #unit;
+  match unpack_gen_state(gen_val, lowered.plan.gen_vars.len, sk, oob) {
+    #err(e) -> #err(e),
+    final_gen_vars -> match unpack_locals_buf(locals_val, lowered.plan.step_locals.len, sk, oob) {
+      #err(e) -> #err(e),
+      final_step_locals -> match eval_key_only_fam_rows(module, lowered, steps, input.max_steps) {
+        #err(e) -> #err(e),
+        key_only_fam_outputs -> ThetaEvalResult(
+          steps_executed: steps,
+          final_gen_vars:,
+          final_step_locals:,
+          retained_frames: [],
+          exited_via: #stepBound,
+          bubbled_atom: #none,
+          key_only_fam_outputs:,
+        ),
+      },
+    },
+  }
+}
+
+/// Builds the driver arguments `(bound, while_limit, until_limit, break_step, break_level, gen_vars..)`
+/// (`build_driver_args`). Absent limits become `-1`.
+///
+/// ## Params
+/// - [lowered]: Lowering bundle.
+/// - [input]: Evaluation input.
+///
+/// ## Returns
+/// The argument list.
+build_driver_args(lowered: ThetaLoweredIr, input: ThetaEvalInput) -> [RtVal] {
+  while_limit = match input.while_limit { #none -> -1, #some(v) -> if v > I64_MAX then I64_MAX else v };
+  until_limit = match input.until_limit { #none -> -1, #some(v) -> if v > I64_MAX then I64_MAX else v };
+  (break_step, break_level) = select_effective_break(input, theta_plan_max_checkpoint_level(lowered.plan));
+  head: [RtVal] = [
+    #int(input.bound),
+    #int(while_limit),
+    #int(until_limit),
+    #int(break_step),
+    #int(break_level),
+  ];
+  loop i {
+    initial .acc = head;
+    while i < input.init_gen_vars.len;
+    acc' = match input.init_gen_vars[i] {
+      #outOfBounds -> acc,
+      v -> acc.push(theta_to_rt(v, lowered.skipped_atom, lowered.oob_atom)),
+    };
+  }.acc
+}
+
+/// Runs the key-only `fam` function once per executed step (`eval_key_only_fam_rows`).
+///
+/// ## Params
+/// - [module]: Module holding the lowered functions.
+/// - [lowered]: Lowering bundle.
+/// - [steps]: Executed step count.
+/// - [max_steps]: `Theta` iteration limit for each call.
+///
+/// ## Returns
+/// `#none` without a `fam` function, `#some(rows)` with one row per step, or `#err(ThetaError)`.
+eval_key_only_fam_rows(module: ZirModule, lowered: ThetaLoweredIr, steps: int, max_steps: int) -> #none
+  | #some([[ThetaVal]])
+  | #err(ThetaError) {
+  match lowered.key_only_fam_fn {
+    #none -> #none,
+    #some(fam_fn) -> {
+      res = loop step {
+        initial .rows: [[ThetaVal]] = [];
+        initial .failed = false;
+        initial .err: ThetaError = eval_err("");
+        while step < steps && !failed;
+        fam_args: [RtVal] = [#int(if step > I64_MAX then I64_MAX else step)];
+        match run_zir_func(module, fam_fn, fam_args, max_steps) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          #array(items) -> match rt_items_to_theta(items, lowered.skipped_atom, lowered.oob_atom) {
+            #err(e) -> {
+              failed' = true;
+              err' = e;
+            },
+            row -> {
+              rows' = rows.push(row);
+            },
+          },
+          _ -> {
+            failed' = true;
+            err' = eval_err("key_only_fam_fn did not return an Array");
+          },
+        };
+      };
+      if res.failed then #err(res.err) else #some(res.rows)
+    },
+  }
+}
+
+/// Selects the break trigger the driver honors (`select_effective_break`): among triggers with level in
+/// `1..=max_level`, the lexicographically smallest `(step, level)`.
+///
+/// ## Params
+/// - [input]: Evaluation input.
+/// - [max_level]: Highest checkpoint level of the plan.
+///
+/// ## Returns
+/// `(step, level)`, or `(-1, -1)` when no trigger applies.
+select_effective_break(input: ThetaEvalInput, max_level: int) -> (int, int) {
+  best = loop i {
+    initial .found = false;
+    initial .step = 0;
+    initial .level = 0;
+    while i < input.break_triggers.len;
+    tr = input.break_triggers[i] else #outOfBounds -> ThetaBreakTrigger(step: 0, level: 0);
+    take = tr.level != 0
+      && tr.level <= max_level
+      && (!found || tr.step < step || tr.step == step && tr.level < level);
+    found' = found || take;
+    step' = if take then tr.step else step;
+    level' = if take then tr.level else level;
+  };
+  if best.found then (if best.step > I64_MAX then I64_MAX else best.step, best.level) else (-1, -1)
+}
+
+/// Executes function [fid] of [module] on [args] (`run_zir_func`).
+///
+/// ## Params
+/// - [module]: Module holding the function.
+/// - [fid]: Function to run.
+/// - [args]: Argument values in parameter order.
+/// - [max_steps]: Iteration limit for each `Theta` loop.
+///
+/// ## Returns
+/// The first result of the function body, or `#err(ThetaError)`.
+run_zir_func(module: ZirModule, fid: FuncId, args: [RtVal], max_steps: int) -> RtVal | #err(ThetaError) {
+  if fid < 0 || fid >= module.funcs.len { #err(eval_err("invalid FuncId")) } else {
+    match module.funcs[fid] {
+      #outOfBounds -> #err(eval_err("invalid FuncId")),
+      func -> {
+        empty_vals = loop i {
+          initial .acc: [OptRtVal] = [];
+          while i < module.values.len;
+          acc' = acc.push(#none);
+        }.acc;
+        match bind_region_params(module, func.body, args, empty_vals) {
+          #err(e) -> #err(e),
+          vals -> run_frames(module, func.body, vals, max_steps),
+        }
+      },
+    }
+  }
+}
+
+/// Runs the frame loop of [run_zir_func] from the function body region [body].
+///
+/// ## Params
+/// - [module]: Module holding the function.
+/// - [body]: Function body region.
+/// - [vals0]: Value slots with the body parameters bound.
+/// - [max_steps]: Iteration limit for each `Theta` loop.
+///
+/// ## Returns
+/// The function result, or `#err(ThetaError)`.
+local run_frames(module: ZirModule, body: RegionId, vals0: [OptRtVal], max_steps: int) -> RtVal
+  | #err(ThetaError) {
+  res = loop {
+    initial .vals = vals0;
+    initial .stk: [Frame] = [Frame(region: body, cursor: 0, dest_node: #none, theta_loop: #none)];
+    initial .finished = false;
+    initial .failed = false;
+    initial .err: ThetaError = eval_err("");
+    initial .result: RtVal = #unit;
+    while stk.len > 0 && !finished;
+    match run_step(module, vals, stk, max_steps) {
+      #cont(nv, ns) -> {
+        vals' = nv;
+        stk' = ns;
+      },
+      #done(v) -> {
+        finished' = true;
+        result' = v;
+      },
+      #err(e) -> {
+        finished' = true;
+        failed' = true;
+        err' = e;
+      },
+    };
+  };
+  if res.failed { #err(res.err) } else if res.finished { res.result } else {
+    #err(eval_err("interpreter exited without function result"))
+  }
+}
+
+/// Executes one step of the top frame: runs its next node, or finishes the frame when its region is done.
+///
+/// ## Params
+/// - [module]: Module being run.
+/// - [vals]: Value slots.
+/// - [stk]: Frame stack (non-empty).
+/// - [max_steps]: Iteration limit for each `Theta` loop.
+///
+/// ## Returns
+/// `#cont(vals, stack)`, `#done(result)` or `#err(ThetaError)`.
+local run_step(module: ZirModule, vals: [OptRtVal], stk: [Frame], max_steps: int) -> FinishRes {
+  match stk.pop() {
+    #empty -> #err(eval_err("frame stack underflow")),
+    (rest, frame) -> match region_at(module, frame.region) {
+      #err(e) -> #err(e),
+      reg -> if frame.cursor < reg.nodes.len {
+        nid = reg.nodes[frame.cursor] else #outOfBounds -> -1;
+        match step_node(module, nid, vals, rest.push(frame with { cursor = frame.cursor + 1 })) {
+          #err(e) -> #err(e),
+          (nv, ns) -> #cont(nv, ns),
+        }
+      } else {
+        match read_region_results(vals, reg.results) {
+          #err(e) -> #err(e),
+          results -> finish_frame(module, frame, results, max_steps, vals, rest),
+        }
+      },
+    },
+  }
+}
+
+/// Completes a frame whose region has run to the end (`finish_frame`). A `Theta` body either re-enters with
+/// `results[1..]` or binds them to the `Theta` node outputs; a `Gamma` branch binds the node outputs; the
+/// function body returns its first result.
+///
+/// ## Params
+/// - [module]: Module being run.
+/// - [finished]: The completed frame (already popped).
+/// - [results]: Region result values.
+/// - [max_steps]: Iteration limit for each `Theta` loop.
+/// - [vals]: Value slots.
+/// - [stack]: Remaining frame stack.
+///
+/// ## Returns
+/// `#cont(vals, stack)`, `#done(result)` or `#err(ThetaError)`.
+finish_frame(
+  module: ZirModule,
+  finished: Frame,
+  results: [RtVal],
+  max_steps: int,
+  vals: [OptRtVal],
+  stack: [Frame],
+) -> FinishRes {
+  match finished.theta_loop {
+    #some(th) -> match results[0] {
+      #bool(cont) -> {
+        carried = results.slice(1, results.len);
+        if !cont {
+          match bind_node_outputs(module, th.node, carried, vals) {
+            #err(e) -> #err(e),
+            nv -> #cont(nv, stack),
+          }
+        } else if th.iters + 1 > max_steps { #err(eval_err("max_steps exceeded in lowered Theta")) } else {
+          match bind_region_params(module, th.body, carried, vals) {
+            #err(e) -> #err(e),
+            nv -> #cont(
+              nv,
+              stack.push(
+                Frame(
+                  region: th.body,
+                  cursor: 0,
+                  dest_node: #some(th.node),
+                  theta_loop: #some(th with { iters = th.iters + 1 }),
+                ),
+              ),
+            ),
+          }
+        }
+      },
+      _ -> #err(eval_err("ThetaBody result[0] is not Bool")),
+    },
+    #none -> match finished.dest_node {
+      #some(dest) -> match bind_node_outputs(module, dest, results, vals) {
+        #err(e) -> #err(e),
+        nv -> #cont(nv, stack),
+      },
+      #none -> match results[0] {
+        #outOfBounds -> #err(eval_err("function returned zero values")),
+        v -> #done(v),
+      },
+    },
+  }
+}

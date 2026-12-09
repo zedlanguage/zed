@@ -1,0 +1,481 @@
+//! Iterative $O(V + E)$ `mustConsume` resource-tag propagation, mirroring `propagate_must_consume_tags`,
+//! `collect_node_tag_edges`, and `add_tag_edges` from `crates/zed-zir/src/validate_ports/consume_graph.rs`,
+//! plus `add_par_or_dag_tag_edges` and `add_dag_hub_tag_edges` from
+//! `crates/zed-zir/src/validate_ports/par_fork_consume.rs`.
+//!
+//! Rust pushes edges into per-node `Vec`s. This port collects the same edges in the same order into one list
+//! and builds a compressed adjacency array with a stable counting sort, so each node visits its edges in the
+//! Rust push order and the propagated spec indices match exactly.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/consume_graph.rs,
+//! crates/zed-zir/src/validate_ports/par_fork_consume.rs.
+
+import zir.validate_ports.consume_hubs.{
+  HubLayout,
+  TagEdges,
+  add_par_or_dag_tag_edges,
+  hub_layout_build,
+  hub_len,
+  hub_slot,
+  is_unknown_ty,
+  tag_edge,
+};
+
+import zir.validate_ports.consume_types.{MustConsumeSpec, ValSet};
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{sym_id};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir.{
+  Region,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.hash.util.{default_region};
+
+import zir.validate_ports.state_graph_ext.{func_get, node_get, region_get};
+
+import zir.par_fork_io.{par_node_fwd_inputs};
+
+import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, OptRegionId};
+
+/// Forwarding layout of one child region, mirroring the Rust `(p_off, r_off, back, blocker)` tuple.
+///
+/// ## Fields
+/// - [p_off]: First child parameter fed by forwarded value 0.
+/// - [r_off]: First child result slot mapped to node output 0.
+/// - [back]: `true` when result slot `j` also feeds child parameter `j` (loop back edge).
+/// - [blocker]: Raw callee symbol of a direct call (`-1` = none).
+local struct TagCfg { p_off: int, r_off: int, back: bool, blocker: int }
+
+/// Adds forwarding edges into [child] and hub edges out of it, mirroring `add_tag_edges`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [hubs]: Active [HubLayout](consume_hubs.zed).
+/// - [e0]: Edge list.
+/// - [child]: Child region.
+/// - [fwd]: Forwarded node inputs.
+/// - [outs]: Node outputs.
+/// - [cfg]: Forwarding layout.
+///
+/// ## Returns
+/// The extended edge list.
+local add_tag_edges(
+  m: ZirModule,
+  hubs: HubLayout,
+  e0: TagEdges,
+  child: RegionId,
+  fwd: [ValueId],
+  outs: [ValueId],
+  cfg: TagCfg,
+) -> TagEdges {
+  creg = match region_get(m, child) { #some(r) -> r, #none -> default_region() };
+  // Forwarded inputs feed child parameters; an untyped input also learns from its parameter.
+  e1 = loop i {
+    initial e = e0;
+    while i < fwd.len;
+    fv = get_int(fwd, i, -1);
+    pv = get_int(creg.params, cfg.p_off + i, -1);
+    if pv >= 0 {
+      ea = tag_edge(e, fv, pv, cfg.blocker);
+      e' = if is_unknown_ty(m, fv) then tag_edge(ea, pv, fv, -1) else ea;
+    };
+    e
+  };
+  slot_count = max(0, hub_len(hubs, child) - cfg.r_off);
+  loop j {
+    initial e = e1;
+    while j < slot_count;
+    hub = hub_slot(hubs, child, cfg.r_off + j);
+    if hub >= 0 {
+      eo = if j < outs.len then tag_edge(e, hub, get_int(outs, j, -1), -1) else e;
+      // A loop result also flows back into the next iteration's parameter.
+      e' = if cfg.back && j < creg.params.len then tag_edge(eo, hub, get_int(creg.params, j, -1), -1) else eo;
+    };
+    e
+  }
+}
+
+/// Adds the edges of every region in a pool span with one shared layout.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [hubs]: Active [HubLayout](consume_hubs.zed).
+/// - [e0]: Edge list.
+/// - [rids]: Child regions.
+/// - [fwd]: Forwarded node inputs.
+/// - [outs]: Node outputs.
+/// - [cfg]: Forwarding layout.
+///
+/// ## Returns
+/// The extended edge list.
+local add_tag_edges_all(
+  m: ZirModule,
+  hubs: HubLayout,
+  e0: TagEdges,
+  rids: [RegionId],
+  fwd: [ValueId],
+  outs: [ValueId],
+  cfg: TagCfg,
+) -> TagEdges = loop i {
+  initial e = e0;
+  while i < rids.len;
+  e' = add_tag_edges(m, hubs, e, get_int(rids, i, -1), fwd, outs, cfg);
+  e
+};
+
+/// Adds the edges of an `elseHandle` node: its body, then every handler region.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [hubs]: Active [HubLayout](consume_hubs.zed).
+/// - [e]: Edge list.
+/// - [body]: Protected body region.
+/// - [arm_span]: Span of the node's `ElseArm` entries.
+/// - [default_arm]: Optional default handler region.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// The extended edge list.
+local add_else_tag_edges(
+  m: ZirModule,
+  hubs: HubLayout,
+  e: TagEdges,
+  body: RegionId,
+  arm_span: IdSpan,
+  default_arm: OptRegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> TagEdges {
+  plain = TagCfg(p_off: 0, r_off: 0, back: false, blocker: -1);
+  arms: [ElseArm] = match zir_else_arms(m, arm_span) { #some(a) -> a, #none -> [] };
+  handlers = loop i {
+    initial hs: [RegionId] = [];
+    while i < arms.len;
+    arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
+    hs' = hs.push(arm.handler);
+    hs
+  };
+  all_h = match default_arm { #some(d) -> handlers.push(d), #none -> handlers };
+  eb = add_tag_edges(m, hubs, e, body, ins, outs, plain);
+  // Handlers receive the caught failure in parameter 0, so forwarded values start at 1.
+  add_tag_edges_all(m, hubs, eb, all_h, ins, outs, plain with { p_off = 1 })
+}
+
+/// Adds the edges of an `apply` node. A direct call links its arguments to the callee's parameters and its
+/// results to the call outputs; an indirect call adds nothing.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [hubs]: Active [HubLayout](consume_hubs.zed).
+/// - [e]: Edge list.
+/// - [target]: `ApplyTarget` of the node.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// The extended edge list.
+local add_apply_tag_edges(
+  m: ZirModule,
+  hubs: HubLayout,
+  e: TagEdges,
+  target: ApplyTarget,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> TagEdges = match target {
+  // A direct call's parameters are blocked for specs the callee is allowed to consume.
+  #direct(callee) -> match func_get(m, callee) {
+    #some(fdef) -> add_tag_edges(
+      m,
+      hubs,
+      e,
+      fdef.body,
+      ins,
+      outs,
+      TagCfg(p_off: 0, r_off: 0, back: false, blocker: fdef.name.raw),
+    ),
+    #none -> e,
+  },
+  #indirect -> e,
+};
+
+/// Adds the edges of one node, mirroring `collect_node_tag_edges`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [hubs]: Active [HubLayout](consume_hubs.zed).
+/// - [e]: Edge list.
+/// - [rid]: Enclosing region.
+/// - [reg]: Enclosing region record.
+/// - [nid]: Node handle.
+///
+/// ## Returns
+/// The extended edge list.
+local collect_node_tag_edges(
+  m: ZirModule,
+  hubs: HubLayout,
+  e: TagEdges,
+  rid: RegionId,
+  reg: Region,
+  nid: int,
+) -> TagEdges {
+  empty_v: [ValueId] = [];
+  empty_r: [RegionId] = [];
+  ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+  plain = TagCfg(p_off: 0, r_off: 0, back: false, blocker: -1);
+  match node_get(m, nid) {
+    #none -> e,
+    #some(n) -> match n.kind {
+      #loadParam(index) -> {
+        // A parameter and its load are the same token in both directions.
+        pv = get_int(reg.params, index, -1);
+        out = get_int(outs, 0, -1);
+        if pv >= 0 && out >= 0 then tag_edge(tag_edge(e, pv, out, -1), out, pv, -1) else e
+      },
+      #returnNode -> loop j {
+        initial acc = e;
+        while j < ins.len;
+        h = hub_slot(hubs, rid, j);
+        acc' = if h >= 0 then tag_edge(acc, get_int(ins, j, -1), h, -1) else acc;
+        acc
+      },
+      #apply(target) -> add_apply_tag_edges(m, hubs, e, target, ins, outs),
+      #gamma(branches) -> {
+        brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(s) -> s, #none -> empty_r };
+        add_tag_edges_all(m, hubs, e, brs, par_node_fwd_inputs(n.kind, ins), outs, plain)
+      },
+      #parBool(_, _, branches) -> {
+        brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(s) -> s, #none -> empty_r };
+        add_tag_edges_all(m, hubs, e, brs, par_node_fwd_inputs(n.kind, ins), outs, plain)
+      },
+      #parFork(_, _, _, _) -> add_par_or_dag_tag_edges(m, hubs, e, n.kind, ins, outs),
+      #dagSchedule(_, _, _) -> add_par_or_dag_tag_edges(m, hubs, e, n.kind, ins, outs),
+      #theta(body) -> add_tag_edges(
+        m,
+        hubs,
+        e,
+        body,
+        ins,
+        outs,
+        TagCfg(p_off: 0, r_off: 1, back: true, blocker: -1),
+      ),
+      #elseHandle(body, arm_span, default_arm) -> add_else_tag_edges(
+        m,
+        hubs,
+        e,
+        body,
+        arm_span,
+        default_arm,
+        ins,
+        outs,
+      ),
+      #lambda(body, param_count, _) -> add_tag_edges(
+        m,
+        hubs,
+        e,
+        body,
+        ins,
+        empty_v,
+        plain with { p_off = param_count },
+      ),
+      _ -> e,
+    },
+  }
+}
+
+/// Tests whether an edge blocked by [g] is closed for spec [spec_idx] (the callee consumes or aborts it).
+///
+/// ## Params
+/// - [specs]: Declared specs.
+/// - [consumer_sets]: Consumer symbol set per spec.
+/// - [spec_idx]: Spec carried by the source node.
+/// - [g]: Raw edge blocker symbol (`-1` = none).
+///
+/// ## Returns
+/// `true` iff the edge must not carry the tag.
+local blocker_consumes(
+  specs: [MustConsumeSpec],
+  consumer_sets: [ValSet],
+  spec_idx: int,
+  g: int,
+) -> bool = if g < 0 { false } else {
+  set: ValSet = consumer_sets[spec_idx] else #outOfBounds -> Map();
+  spec = specs[spec_idx]
+    else #outOfBounds -> MustConsumeSpec(
+      resource_tag: sym_id(-1),
+      consumers: [],
+      else_msg: "",
+      on_abort: #none,
+    );
+  aborts = match spec.on_abort { #some(h) -> h.raw == g, #none -> false };
+  set.contains(g) || aborts
+};
+
+/// Collects every tag edge of [m] in the Rust push order: region result hubs first, then each node's edges.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [hubs]: Active [HubLayout](consume_hubs.zed).
+///
+/// ## Returns
+/// The full edge list.
+local collect_all_tag_edges(m: ZirModule, hubs: HubLayout) -> TagEdges = loop ri {
+  initial e = TagEdges(src: [], dst: [], blocker: []);
+  while ri < m.regions.len;
+  reg = m.regions[ri] else #outOfBounds -> default_region();
+  er = loop j {
+    initial acc = e;
+    while j < reg.results.len;
+    h = hub_slot(hubs, ri, j);
+    acc' = if h >= 0 then tag_edge(acc, get_int(reg.results, j, -1), h, -1) else acc;
+    acc
+  };
+  e' = loop ni {
+    initial acc = er;
+    while ni < reg.nodes.len;
+    acc' = collect_node_tag_edges(m, hubs, acc, ri, reg, get_int(reg.nodes, ni, -1));
+    acc
+  };
+  e
+};
+
+/// Compressed adjacency arrays: the edges of node `u` are `tgt[off[u]..off[u + 1]]` with blockers
+/// `blockers[...]`.
+///
+/// ## Fields
+/// - [off]: Edge offset per node (length `total + 1`).
+/// - [tgt]: Edge targets grouped by source.
+/// - [blockers]: Edge blockers grouped by source.
+local struct TagAdj { off: [int], tgt: [int], blockers: [int] }
+
+/// Tests whether both endpoints lie in `0..total` (Rust would panic on an out-of-range index).
+///
+/// ## Params
+/// - [s]: Source node.
+/// - [d]: Target node.
+/// - [total]: Node count.
+///
+/// ## Returns
+/// `true` iff both endpoints are valid.
+local edge_in_range(s: int, d: int, total: int) -> bool = s >= 0 && s < total && d >= 0 && d < total;
+
+/// Groups [e] by source with a stable counting sort, dropping edges with an endpoint outside `0..total`.
+///
+/// ## Params
+/// - [e]: Edge list in push order.
+/// - [total]: Node count.
+///
+/// ## Returns
+/// The [TagAdj] arrays; each node keeps its edges in push order.
+local build_tag_adj(e: TagEdges, total: int) -> TagAdj {
+  counts = loop k {
+    initial c = fill_ints(total + 1, 0);
+    while k < e.src.len;
+    s = get_int(e.src, k, -1);
+    c' = if edge_in_range(s, get_int(e.dst, k, -1), total) then set_int(
+      c,
+      s + 1,
+      get_int(c, s + 1, 0) + 1,
+    ) else c;
+    c
+  };
+  off = loop u {
+    initial o = counts;
+    while u < total;
+    o' = set_int(o, u + 1, get_int(o, u + 1, 0) + get_int(o, u, 0));
+    o
+  };
+  n_ok = get_int(off, total, 0);
+  (tgt, blockers, _cur) = loop k {
+    initial tgt = fill_ints(n_ok, -1);
+    initial blockers = fill_ints(n_ok, -1);
+    initial cur = off;
+    while k < e.src.len;
+    s = get_int(e.src, k, -1);
+    d = get_int(e.dst, k, -1);
+    if edge_in_range(s, d, total) {
+      pos = get_int(cur, s, 0);
+      (tgt', blockers', cur') = (
+        set_int(tgt, pos, d),
+        set_int(blockers, pos, get_int(e.blocker, k, -1)),
+        set_int(cur, s, pos + 1),
+      );
+    };
+    (tgt, blockers, cur)
+  };
+  TagAdj(off:, tgt:, blockers:)
+}
+
+/// Propagates spec indices along every value-forwarding edge in $O(V + E)$ without recursion, never carrying
+/// a tag into the body of a callee that may consume it, mirroring `propagate_must_consume_tags`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [spec_by_tag]: Spec index keyed by resource tag (specs with consumers only).
+/// - [specs]: Declared specs.
+/// - [consumer_sets]: Consumer symbol set per spec.
+///
+/// ## Returns
+/// Spec index per value (`-1` = untagged), of length `m.values.len`.
+propagate_must_consume_tags(
+  m: ZirModule,
+  spec_by_tag: Map(int, int),
+  specs: [MustConsumeSpec],
+  consumer_sets: [ValSet],
+) -> [int] {
+  hubs = hub_layout_build(m);
+  total = hubs.total_nodes;
+  // Seed every value whose edge fact is a declared `#state(tag)`.
+  seeds = loop i {
+    initial ns = fill_ints(total, -1);
+    while i < m.edge_facts.len;
+    sp = match zir_edge_fact(m, i) {
+      #some(f) -> match f.ty { #state(tag) -> spec_by_tag.get(tag.raw) else #notFound -> -1, _ -> -1 },
+      #none -> -1,
+    };
+    ns' = if sp >= 0 then set_int(ns, i, sp) else ns;
+    ns
+  };
+  adj = build_tag_adj(collect_all_tag_edges(m, hubs), total);
+  work0 = loop i {
+    initial w: [int] = [];
+    while i < total;
+    w' = if get_int(seeds, i, -1) >= 0 then w.push(i) else w;
+    w
+  };
+  node_spec = loop _step {
+    initial ns = seeds;
+    initial work = work0;
+    while work.len > 0;
+    // Pop from the end, exactly as `Vec::pop`.
+    (rest, u) = work.pop() else #empty -> (work, -1);
+    sp = get_int(ns, u, -1);
+    (ns', work') = loop k {
+      initial ns2 = ns;
+      initial w2 = rest;
+      while sp >= 0 && k < get_int(adj.off, u + 1, 0) - get_int(adj.off, u, 0);
+      at = get_int(adj.off, u, 0) + k;
+      v = get_int(adj.tgt, at, -1);
+      if !blocker_consumes(specs, consumer_sets, sp, get_int(adj.blockers, at, -1))
+        && get_int(ns2, v, 0) < 0 {
+        (ns2', w2') = (set_int(ns2, v, sp), w2.push(v));
+      };
+      (ns2, w2)
+    };
+    ns
+  };
+  node_spec.slice(0, min(m.values.len, node_spec.len))
+}

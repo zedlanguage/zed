@@ -1,0 +1,272 @@
+//! Function-override encoding, closure overlay decoding, deferred group collection, and ZIR-backed overlay
+//! execution entrypoints (`zed/selfhost/zir/patch_interp/fn_vm.zed`).
+//!
+//! Mirrors `LoweredFnOverlayExec::eval_at`, `encode_fn_input`, `decode_fn_overlay`, and
+//! `collect_deferred_groups` from `crates/zed-zir/src/patch_interp/fn_vm.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/patch_interp/fn_vm.rs
+
+import zir.ir.{ZirModule};
+
+import zir.patch.{PatchEditSpec};
+
+import zir.patch_eval.ordered.{ordered_divergent_keys, ordered_map_entries};
+
+import zir.patch_eval.{PatchEvalInput, PatchEvalRes};
+
+import zir.patch_eval.fn_overlay.{
+  EvalFnAtRes,
+  EvalFnOverrideEntry,
+  EvalFunctionOverlay,
+  EvalFunctionSlot,
+  eval_fn_override_insert,
+  eval_lowered_fn_exec_at,
+};
+
+import zir.patch_eval.seq.{next_key_group};
+
+import zir.patch_eval.val.{EvalMapEntry, PatchEvalAtoms};
+
+import zir.patch_interp.types.{
+  InterpAtomMap,
+  LoweredFnOverlayExec,
+  VmHostBaseFn,
+  VmMapEntry,
+  VmVal,
+  eval_val_to_vm,
+  vm_map_insert,
+  vm_to_eval_val,
+  vm_val_sentinel,
+};
+
+import zir.patch_lower.types.{PatchLoweredIr};
+
+import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
+
+/// Result of decoding eager `(Bool, val)` entries from a closure's capture map.
+local type DecodeOverridesRes = #ok([EvalFnOverrideEntry]) | #err(PatchPlanError);
+
+/// Returns a sentinel [EvalMapEntry] for unreachable bounds-check fallbacks.
+local fn_vm_map_sentinel() -> EvalMapEntry = EvalMapEntry(key: 0, val: #intVal(0));
+
+/// Returns a sentinel [VmMapEntry] for unreachable bounds-check fallbacks.
+local fn_vm_vm_entry_sentinel() -> VmMapEntry = VmMapEntry(key: 0, val: #intVal(0));
+
+/// Returns a sentinel [EvalFnOverrideEntry] for unreachable bounds-check fallbacks.
+local fn_vm_ov_sentinel() -> EvalFnOverrideEntry = EvalFnOverrideEntry(key: 0, slot: #tombstone);
+
+/// Returns a sentinel [PatchEditSpec] for unreachable bounds-check fallbacks.
+local fn_vm_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Executes a captured ZIR overlay closure [exec] at [key].
+///
+/// Mirrors `LoweredFnOverlayExec::eval_at` in `crates/zed-zir/src/patch_interp/fn_vm.rs` 1-to-1.
+///
+/// ## Params
+/// - [exec]: lowered RVSDG closure execution descriptor.
+/// - [key]: integer lookup key passed as argument `0`.
+///
+/// ## Returns
+/// `#ok(#some(val))`, `#ok(#none)`, or `#err(PatchPlanError)`.
+lowered_fn_overlay_eval_at(exec: LoweredFnOverlayExec, key: int) -> EvalFnAtRes = eval_lowered_fn_exec_at(
+  exec,
+  key,
+);
+
+/// Encodes a `FunctionOverride` base table and divergent-key set into a `VmVal::#hostBaseFn`.
+///
+/// Mirrors `patch_interp::fn_vm::encode_fn_input` 1-to-1.
+///
+/// ## Params
+/// - [base]: sorted ascending `[EvalMapEntry]` base function outputs.
+/// - [divergent_keys]: sorted ascending keys that must error if forced.
+/// - [missing_atom]: interned `SymId` used as the default atom on absent base lookup.
+/// - [atom_map]: active `InterpAtomMap` threaded through value encoding.
+///
+/// ## Returns
+/// Pair `(updated_atom_map, #hostBaseFn(...))`.
+encode_fn_input(base: [EvalMapEntry], divergent_keys: [int], missing_atom: int, atom_map: InterpAtomMap) -> (
+  InterpAtomMap,
+  VmVal,
+) {
+  // Encode each `(key, val)` pair in `base` into the VM map, interning user atoms.
+  ordered = ordered_map_entries(base);
+  st = loop i {
+    initial .am = atom_map;
+    initial .vm_base: [VmMapEntry] = [];
+    while i < ordered.len;
+    entry = ordered[i] else #outOfBounds -> fn_vm_map_sentinel();
+    ev = eval_val_to_vm(entry.val, am);
+    am' = ev[0];
+    vm_base' = vm_map_insert(vm_base, entry.key, ev[1]);
+  };
+  (
+    st.am,
+    #hostBaseFn(
+      VmHostBaseFn(
+        base: st.vm_base,
+        divergent_keys: ordered_divergent_keys(divergent_keys),
+        dummy_atom: missing_atom,
+      ),
+    ),
+  )
+}
+
+/// Inserts `#deferred(group)` slots for every key group in [edits] absent from [overrides].
+///
+/// Mirrors `patch_interp::fn_vm::collect_deferred_groups` 1-to-1.
+///
+/// ## Params
+/// - [edits]: canonical sorted `[PatchEditSpec]` slice from `lowered.plan.edits`.
+/// - [overrides]: eager override table already populated from closure capture `[1]`.
+///
+/// ## Returns
+/// Combined sorted `[EvalFnOverrideEntry]` table with deferred groups filled in.
+collect_deferred_groups(edits: [PatchEditSpec], overrides: [EvalFnOverrideEntry]) -> [EvalFnOverrideEntry] {
+  // One `#deferred` entry per key group, ascending because [edits] is key-sorted.
+  groups = loop {
+    initial ei = 0;
+    initial .acc: [EvalFnOverrideEntry] = [];
+    while ei < edits.len;
+    end_i = next_key_group(edits, ei);
+    key = (edits[ei] else #outOfBounds -> fn_vm_edit_sentinel()).key;
+    group = loop j {
+      initial .g: [PatchEditSpec] = [];
+      while ei + j < end_i;
+      g' = g.push(edits[ei + j] else #outOfBounds -> fn_vm_edit_sentinel());
+    }.g;
+    acc' = acc.push(EvalFnOverrideEntry(key:, slot: #deferred(group)));
+    ei' = end_i;
+  }.acc;
+  // Linear merge of two ascending tables; an existing override wins on equal keys (`or_insert`).
+  loop {
+    initial gi = 0;
+    initial oi = 0;
+    initial .out: [EvalFnOverrideEntry] = [];
+    while gi < groups.len || oi < overrides.len;
+    g = groups[gi] else #outOfBounds -> fn_vm_ov_sentinel();
+    o = overrides[oi] else #outOfBounds -> fn_vm_ov_sentinel();
+    if gi >= groups.len || oi < overrides.len && o.key <= g.key {
+      out' = out.push(o);
+      oi' = oi + 1;
+      gi' = if gi < groups.len && g.key == o.key then gi + 1 else gi;
+    } else {
+      out' = out.push(g);
+      gi' = gi + 1;
+    };
+  }.out
+}
+
+/// Decodes the eager override map entries captured in closure capture slot `1`.
+local decode_eager_overrides(eager_vm: [VmMapEntry], atom_map: InterpAtomMap) -> DecodeOverridesRes {
+  st = loop i {
+    initial .ov: [EvalFnOverrideEntry] = [];
+    initial .failed = false;
+    initial .err: PatchPlanError = patch_eval_err("malformed eager override tuple");
+    while i < eager_vm.len && !failed;
+    entry = eager_vm[i] else #outOfBounds -> fn_vm_vm_entry_sentinel();
+    match entry.val {
+      #tupleVal(parts) -> if parts.len != 2 {
+        failed' = true;
+        err' = patch_eval_err("malformed eager override tuple");
+      } else {
+        match parts[0] else #outOfBounds -> vm_val_sentinel() {
+          #boolVal(fp) -> if fp {
+            fv = parts[1] else #outOfBounds -> vm_val_sentinel();
+            match vm_to_eval_val(fv, atom_map) {
+              #err(e) -> {
+                failed' = true;
+                err' = e;
+              },
+              #ok(ev) -> {
+                ov' = eval_fn_override_insert(ov, entry.key, #value(ev));
+              },
+            };
+          } else {
+            ov' = eval_fn_override_insert(ov, entry.key, #tombstone);
+          },
+          _ -> {
+            failed' = true;
+            err' = patch_eval_err("malformed eager override tuple");
+          },
+        };
+      },
+      _ -> {
+        failed' = true;
+        err' = patch_eval_err("expected (Bool, val) tuple in eager override Map");
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(st.ov)
+}
+
+/// Decodes a `FunctionOverride` driver's returned `#closure(...)` into a ZIR-backed overlay.
+///
+/// Mirrors `patch_interp::fn_vm::decode_fn_overlay` 1-to-1.
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [lowered]: lowered patch bundle.
+/// - [input]: original `PatchEvalInput` (must be `#functionOverride`).
+/// - [out]: VM output value (must be `#closure` capturing eager overrides at index `1`).
+/// - [atom_map]: bijective `InterpAtomMap`.
+/// - [atoms]: caller-configured failure atom IDs.
+///
+/// ## Returns
+/// `#ok(#functionOverlay(...))` with `zir_exec = #some(...)`, or `#err(PatchPlanError)`.
+decode_fn_overlay(
+  module: ZirModule,
+  lowered: PatchLoweredIr,
+  input: PatchEvalInput,
+  out: VmVal,
+  atom_map: InterpAtomMap,
+  atoms: PatchEvalAtoms,
+) -> PatchEvalRes = match input {
+  #functionOverride(fn_in) -> match out {
+    #closure(clo) -> if clo.captures.len <= 1 {
+      #err(patch_eval_err("expected eager override Map in Closure capture[1]"))
+    } else {
+      match clo.captures[1] else #outOfBounds -> vm_val_sentinel() {
+        #mapVal(eager_vm) -> match decode_eager_overrides(eager_vm, atom_map) {
+          #err(e) -> #err(e),
+          #ok(eager_ov) -> {
+            // Merge deferred non-`#set` edit groups onto the eager override map.
+            full_ov = collect_deferred_groups(lowered.plan.edits, eager_ov);
+            exec = LoweredFnOverlayExec(
+              module:,
+              closure_body: clo.body,
+              param_count: clo.param_count,
+              captures: clo.captures,
+              atom_map:,
+            );
+            #ok(
+              #functionOverlay(
+                EvalFunctionOverlay(
+                  overrides: full_ov,
+                  base: ordered_map_entries(fn_in.base),
+                  divergent_keys: ordered_divergent_keys(fn_in.divergent_keys),
+                  atoms:,
+                  zir_exec: #some(exec),
+                ),
+              ),
+            )
+          },
+        },
+        _ -> #err(patch_eval_err("expected eager override Map in Closure capture[1]")),
+      }
+    },
+    _ -> #err(patch_eval_err("expected Closure output from FunctionOverride driver")),
+  },
+  _ -> #err(patch_eval_err("expected FunctionOverride input")),
+};

@@ -1,0 +1,141 @@
+//! `Gamma` branch builders for the checkpointed `Theta` update step
+//! (`zed/selfhost/zir/ad_vjp/theta_ckpt_branch.zed`).
+//!
+//! Mirrors `build_hint_step_branch`, `build_hint_save_push_branch`, and `build_online_step_branch` in
+//! `crates/zed-zir/src/ad_vjp/theta_ckpt.rs` 1-to-1; split out of `theta_ckpt.zed` to keep each file under
+//! the size limit.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/theta_ckpt.rs.
+
+import zir.builder.{ParamSpec};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ad_vjp.builder.{
+  vb_create_region,
+  vb_emit_apply,
+  vb_emit_const_ty,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_set_region_results,
+};
+
+import zir.ad_vjp.state.{VjpState};
+
+import zir.ad_vjp.theta_ckpt_online.{emit_online_binomial_update};
+
+import zir.ad_vjp.theta_revolve.{CkptTypes, emit_select_int};
+
+import span.types.{Span};
+
+/// Builds the static-Revolve branch saving `(t, s)` when `t == next_save && len < max_slots`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [g_specs]: 4-element parameter specs.
+/// - [out_facts]: 2-element output edge facts.
+/// - [t_hint]: static trip-count hint.
+/// - [cty]: immutable [CkptTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, branch_rid)`.
+build_hint_step_branch(
+  st: VjpState,
+  g_specs: [ParamSpec],
+  out_facts: [EdgeFact],
+  t_hint: int,
+  cty: CkptTypes,
+  span: Span,
+) -> (VjpState, int) {
+  rb = vb_create_region(st.builder, #gammaBranch, g_specs);
+  p0 = rb.params[0] else #outOfBounds -> 0;
+  p2 = rb.params[2] else #outOfBounds -> 0;
+  p3 = rb.params[3] else #outOfBounds -> 0;
+  is_t = vb_emit_prim_ty(rb.b, rb.rid, #eq, [p0, p2], #bool, span);
+  len = vb_emit_prim_ty(is_t.b, rb.rid, #arrayLen, [p3], #int, span);
+  cap = vb_emit_const_ty(len.b, rb.rid, #int(cty.max_slots), #int, span);
+  room = vb_emit_prim_ty(cap.b, rb.rid, #lt, [len.val, cap.val], #bool, span);
+  do_s = vb_emit_prim_ty(room.b, rb.rid, #and, [is_t.val, room.val], #bool, span);
+  r_no = vb_create_region(do_s.b, #gammaBranch, g_specs);
+  b1 = vb_set_region_results(
+    r_no.b,
+    r_no.rid,
+    [r_no.params[2] else #outOfBounds -> 0, r_no.params[3] else #outOfBounds -> 0],
+  );
+  yes = build_hint_save_push_branch(st with { builder = b1 }, g_specs, t_hint, cty, span);
+  g = vb_emit_gamma(yes[0].builder, rb.rid, do_s.val, rb.params, [r_no.rid, yes[1]], out_facts, span);
+  b2 = vb_set_region_results(g.b, rb.rid, g.vals);
+  (yes[0] with { builder = b2 }, rb.rid)
+}
+
+/// Builds the hint-save branch pushing `(t, s)` and scheduling the next Revolve split target.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [g_specs]: 4-element parameter specs.
+/// - [t_hint]: static trip-count hint.
+/// - [cty]: immutable [CkptTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, br_yes_rid)`.
+local build_hint_save_push_branch(
+  st: VjpState,
+  g_specs: [ParamSpec],
+  t_hint: int,
+  cty: CkptTypes,
+  span: Span,
+) -> (VjpState, int) {
+  ry = vb_create_region(st.builder, #gammaBranch, g_specs);
+  yp0 = ry.params[0] else #outOfBounds -> 0;
+  yp1 = ry.params[1] else #outOfBounds -> 0;
+  yp3 = ry.params[3] else #outOfBounds -> 0;
+  entry = vb_emit_prim_ty(ry.b, ry.rid, #tupleMake, [yp0, yp1], cty.ckpt_ty, span);
+  pushed = vb_emit_prim_ty(entry.b, ry.rid, #arrayPush, [yp3, entry.val], cty.ckpts_ty, span);
+  nlen = vb_emit_prim_ty(pushed.b, ry.rid, #arrayLen, [pushed.val], #int, span);
+  cap_y = vb_emit_const_ty(nlen.b, ry.rid, #int(cty.max_slots), #int, span);
+  th_y = vb_emit_const_ty(cap_y.b, ry.rid, #int(t_hint), #int, span);
+  k1 = vb_emit_const_ty(th_y.b, ry.rid, #int(1), #int, span);
+  free = vb_emit_prim_ty(k1.b, ry.rid, #sub, [cap_y.val, nlen.val], #int, span);
+  fp1 = vb_emit_prim_ty(free.b, ry.rid, #add, [free.val, k1.val], #int, span);
+  rem = vb_emit_prim_ty(fp1.b, ry.rid, #sub, [th_y.val, yp0], #int, span);
+  more = vb_emit_prim_ty(rem.b, ry.rid, #lt, [nlen.val, cap_y.val], #bool, span);
+  dc = vb_emit_apply(
+    more.b,
+    ry.rid,
+    #direct(cty.revolve.delta_fn),
+    [rem.val, fp1.val],
+    [edge_fact_typed(#int)],
+    span,
+  );
+  cand = vb_emit_prim_ty(dc.b, ry.rid, #add, [yp0, dc.vals[0] else #outOfBounds -> 0], #int, span);
+  sel = emit_select_int(st with { builder = cand.b }, ry.rid, more.val, cand.val, th_y.val, span);
+  b1 = vb_set_region_results(sel[0].builder, ry.rid, [sel[1], pushed.val]);
+  (sel[0] with { builder = b1 }, ry.rid)
+}
+
+/// Builds the online-fallback branch executed when trip count exceeds `step_hint`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [g_specs]: 4-element parameter specs.
+/// - [cty]: immutable [CkptTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, branch_rid)`.
+build_online_step_branch(st: VjpState, g_specs: [ParamSpec], cty: CkptTypes, span: Span) -> (VjpState, int) {
+  rb = vb_create_region(st.builder, #gammaBranch, g_specs);
+  nc = emit_online_binomial_update(
+    st with { builder = rb.b },
+    rb.rid,
+    rb.params[0] else #outOfBounds -> 0,
+    rb.params[1] else #outOfBounds -> 0,
+    rb.params[3] else #outOfBounds -> 0,
+    cty,
+    span,
+  );
+  b1 = vb_set_region_results(nc[0].builder, rb.rid, [rb.params[2] else #outOfBounds -> 0, nc[1]]);
+  (nc[0] with { builder = b1 }, rb.rid)
+}

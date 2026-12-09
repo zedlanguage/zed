@@ -1,0 +1,413 @@
+//! Flattened ownership-slot bitmask layouts for heap aggregates (`Record` and `Tuple`)
+//! (`design/05-compilation-and-runtime/01-zir-and-memory.md` §2.4.2).
+//!
+//! Mirrors: crates/zed-zir/src/rc_dismantle_layout.rs (layout computation and single-value lookup). Region
+//! layout resolution and `RecordWithRefillIndex` live in `zir.rc_dismantle_layout_rw`.
+
+import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ops.{IdSpan, PrimOp};
+
+import intern.interner.{SymId, sym_id, sym_id_eq};
+
+import num.int.convert.{U64_MAX};
+
+import zir.ir_ids.{ValueId};
+
+/// Bitmask of refcounted ownership slots inside a heap aggregate (`Record` or `Tuple`).
+///
+/// Supports up to 64 flattened refcounted slots per aggregate (`0 <= mask <= 2^64 - 1`); unboxed scalars and
+/// bare union discriminants carry zero ownership bits (`0`).
+type SlotMask = int;
+
+/// Optional interned field symbol (`#some(sym)` for `Record`, `#none` for `Tuple`).
+type OptFieldName = #none | #some(SymId);
+
+/// Contiguous flattened ownership-slot descriptor for one direct field of an aggregate.
+///
+/// ## Fields
+/// - [field_index]: Canonical zero-based field index (`Tuple` position or `Record` index).
+/// - [field_name]: Field symbol name (`#some(sym)` for `Record`, `#none` for `Tuple`).
+/// - [slot_offset]: Starting bit offset in the aggregate's flattened `ownership_slots`.
+/// - [slot_count]: Number of flattened ownership bits occupied by this field (`0` for scalars).
+/// - [mask]: Bitmask covering `[slot_offset .. slot_offset + slot_count)` (`0` for scalars).
+struct FieldSlotInfo {
+  field_index: int,
+  field_name: OptFieldName,
+  slot_offset: int,
+  slot_count: int,
+  mask: SlotMask,
+}
+
+/// Optional [FieldSlotInfo] lookup result.
+type OptFieldSlotInfo = #none | #some(FieldSlotInfo);
+
+/// Flattened ownership-slot layout of a `#record` or `#tuple` [ZirType].
+///
+/// ## Fields
+/// - [ownership_slots]: Total count of flattened refcounted ownership slots across all fields.
+/// - [full_mask]: Bitmask with the low `ownership_slots` bits set (`0` when `ownership_slots == 0`).
+/// - [is_record]: `true` for `#record`, `false` for `#tuple`.
+/// - [fields]: Direct per-field ownership descriptors in canonical field order.
+struct AggregateOwnershipLayout {
+  ownership_slots: int,
+  full_mask: SlotMask,
+  is_record: bool,
+  fields: [FieldSlotInfo],
+}
+
+/// Optional [AggregateOwnershipLayout] result.
+type OptAggregateLayout = #none | #some(AggregateOwnershipLayout);
+
+/// Sorted association entry mapping an owned aggregate [value] to its [layout].
+///
+/// ## Fields
+/// - [value]: Dismantle-eligible aggregate `ValueId`.
+/// - [layout]: Resolved flattened [AggregateOwnershipLayout].
+struct ValueLayoutEntry { value: ValueId, layout: AggregateOwnershipLayout }
+
+/// Returns a sentinel empty [FieldSlotInfo] used for total array indexing defaults.
+///
+/// ## Returns
+/// Zeroed [FieldSlotInfo].
+field_slot_info_empty() -> FieldSlotInfo {
+  FieldSlotInfo(field_index: 0, field_name: #none, slot_offset: 0, slot_count: 0, mask: 0)
+}
+
+/// Returns a sentinel empty [AggregateOwnershipLayout] used for total indexing defaults.
+///
+/// ## Returns
+/// Empty [AggregateOwnershipLayout].
+aggregate_layout_empty() -> AggregateOwnershipLayout {
+  empty_fs: [FieldSlotInfo] = [];
+  AggregateOwnershipLayout(ownership_slots: 0, full_mask: 0, is_record: false, fields: empty_fs)
+}
+
+/// Computes `mask_a & !clear_bits` exactly on non-negative 64-bit [SlotMask] values without relying on signed
+/// arbitrary-precision `bitNot`.
+///
+/// Uses the exact identity $a \land \lnot b = a \oplus (a \land b)$.
+///
+/// ## Params
+/// - [mask_a]: Base ownership bitmask (`full_mask`).
+/// - [clear_bits]: Bits to clear (`taken_mask`).
+///
+/// ## Returns
+/// Exact residual ownership mask `mask_a & !clear_bits`.
+slot_mask_clear(mask_a: SlotMask, clear_bits: SlotMask) -> SlotMask {
+  // Clearing via `a ^ (a & b)` stays strictly non-negative for all 64-bit masks.
+  bitXor(mask_a, bitAnd(mask_a, clear_bits))
+}
+
+/// Looks up the [FieldSlotInfo] in [layout] matching a `#recordGet`, `#recordWith`, or `#tupleGet` operation
+/// [op].
+///
+/// ## Params
+/// - [layout]: Aggregate ownership layout.
+/// - [op]: Primitive field-access or field-update operation.
+///
+/// ## Returns
+/// `#some(info)` when [op] matches [layout]'s kind and identifies an existing field, else `#none`.
+aggregate_layout_field_for_op(layout: AggregateOwnershipLayout, op: PrimOp) -> OptFieldSlotInfo {
+  def_f = field_slot_info_empty();
+  match op {
+    #recordGet(sym) -> if !layout.is_record { #none } else { find_record_field(layout.fields, sym) },
+    #recordWith(sym) -> if !layout.is_record { #none } else { find_record_field(layout.fields, sym) },
+    #tupleGet(idx) -> if layout.is_record || idx < 0 || idx >= layout.fields.len { #none } else {
+      #some(layout.fields[idx] else #outOfBounds -> def_f)
+    },
+    _ -> #none,
+  }
+}
+
+/// Linearly locates the direct record field descriptor named [sym] in [fields].
+///
+/// ## Params
+/// - [fields]: Direct field descriptors of a `#record` layout.
+/// - [sym]: Interned target field symbol.
+///
+/// ## Returns
+/// `#some(info)` on match, or `#none`.
+local find_record_field(fields: [FieldSlotInfo], sym: SymId) -> OptFieldSlotInfo {
+  def_f = field_slot_info_empty();
+  hit = loop i {
+    initial .idx = -1;
+    while i < fields.len && idx < 0;
+    f = fields[i] else #outOfBounds -> def_f;
+    is_match = match f.field_name { #some(s) -> sym_id_eq(s, sym), #none -> false };
+    if is_match {
+      idx' = i;
+    };
+  }.idx;
+  if hit < 0 { #none } else { #some(fields[hit] else #outOfBounds -> def_f) }
+}
+
+/// Returns `true` when [layout] has `1..=64` refcounted ownership slots eligible for `u64` bitmask
+/// residual-shell dismantling.
+///
+/// ## Params
+/// - [layout]: Aggregate ownership layout.
+///
+/// ## Returns
+/// `true` iff `1 <= layout.ownership_slots <= 64`.
+aggregate_layout_is_dismantle_eligible(layout: AggregateOwnershipLayout) -> bool {
+  layout.ownership_slots >= 1 && layout.ownership_slots <= 64
+}
+
+/// Constructs an exact 64-bit bitmask covering bits `[offset .. offset + count)`.
+///
+/// Matches Rust `bitmask_range`: returns `0` when `count == 0` or `offset >= 64`, and masks the shifted
+/// result to 64 unsigned bits (`[0 .. 2^64 - 1]`).
+///
+/// ## Params
+/// - [offset]: Starting bit offset.
+/// - [count]: Number of contiguous bits to set.
+///
+/// ## Returns
+/// Non-negative 64-bit [SlotMask].
+local bitmask_range(offset: int, count: int) -> SlotMask {
+  if count <= 0 || offset < 0 || offset >= 64 { 0 } else {
+    width_mask = if count >= 64 then U64_MAX else shl(1, count) - 1;
+    bitAnd(shl(width_mask, offset), U64_MAX)
+  }
+}
+
+/// Pushes every child field type of a `#record` onto iterative DFS stack [stk].
+///
+/// ## Params
+/// - [stk]: Current type worklist stack.
+/// - [fs]: Record field definitions.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_record_types(stk: [ZirType], fs: [ZirRecordField]) -> [ZirType] {
+  def_rf = ZirRecordField(field: sym_id(0), ty: #unknown);
+  loop i {
+    initial .out = stk;
+    while i < fs.len;
+    rf = fs[i] else #outOfBounds -> def_rf;
+    out' = out.push(rf.ty);
+  }.out
+}
+
+/// Pushes every child element type of a `#tuple` onto iterative DFS stack [stk].
+///
+/// ## Params
+/// - [stk]: Current type worklist stack.
+/// - [es]: Tuple element types.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_tuple_types(stk: [ZirType], es: [ZirType]) -> [ZirType] {
+  loop i {
+    initial .out = stk;
+    while i < es.len;
+    et = es[i] else #outOfBounds -> #unknown;
+    out' = out.push(et);
+  }.out
+}
+
+/// Counts flattened refcounted ownership slots of field type [root] iteratively (zero native recursion).
+///
+/// Unboxed scalars occupy `0` bits; nested `#record`/`#tuple` aggregates flatten their RC children with a
+/// minimum of `1` bit for their own heap header. Returns `-1` when the flattened count exceeds `64`.
+///
+/// ## Params
+/// - [root]: Direct field static [ZirType].
+///
+/// ## Returns
+/// Flattened slot count in `0..=64`, or `-1` on overflow (`> 64`).
+local flattened_slot_count(root: ZirType) -> int {
+  if !edge_fact_needs_rc(edge_fact_typed(root)) { 0 } else {
+    is_nested_agg = match root { #record(_) -> true, #tuple(_) -> true, _ -> false };
+    if !is_nested_agg { 1 } else {
+      // Iterative DFS flattening nested Record/Tuple leaves, aborting past 64 slots.
+      empty_stk: [ZirType] = [];
+      res = loop {
+        initial stk: [ZirType] = [root];
+        initial .total = 0;
+        initial .overflow = false;
+        while stk.len > 0 && !overflow;
+        (rest, cur) = stk.pop() else #empty -> (empty_stk, #unknown);
+        if !edge_fact_needs_rc(edge_fact_typed(cur)) {
+          stk' = rest;
+        } else {
+          match cur {
+            #record(fs) -> {
+              stk' = push_record_types(rest, fs);
+            },
+            #tuple(es) -> {
+              stk' = push_tuple_types(rest, es);
+            },
+            _ -> {
+              stk' = rest;
+              next_tot = total + 1;
+              total' = next_tot;
+              if next_tot > 64 {
+                overflow' = true;
+              };
+            },
+          };
+        };
+      };
+      if res.overflow { -1 } else if res.total < 1 { 1 } else { res.total }
+    }
+  }
+}
+
+/// Builds a flattened [AggregateOwnershipLayout] from parallel field names and types.
+///
+/// ## Params
+/// - [is_record]: `true` for `#record`, `false` for `#tuple`.
+/// - [names]: Optional field names aligned 1-to-1 with [tys].
+/// - [tys]: Field static types in canonical order.
+///
+/// ## Returns
+/// `#some(layout)` when total flattened slots `<= 64`, else `#none`.
+local build_layout_from_entries(
+  is_record: bool,
+  names: [OptFieldName],
+  tys: [ZirType],
+) -> OptAggregateLayout {
+  def_nm: OptFieldName = #none;
+  res = loop idx {
+    initial .fields: [FieldSlotInfo] = [];
+    initial .offset = 0;
+    initial .failed = false;
+    while idx < tys.len && !failed;
+    fty = tys[idx] else #outOfBounds -> #unknown;
+    cnt = flattened_slot_count(fty);
+    if cnt < 0 || offset + cnt > 64 {
+      failed' = true;
+    } else {
+      nm = names[idx] else #outOfBounds -> def_nm;
+      msk = bitmask_range(offset, cnt);
+      info = FieldSlotInfo(field_index: idx, field_name: nm, slot_offset: offset, slot_count: cnt, mask: msk);
+      fields' = fields.push(info);
+      offset' = offset + cnt;
+    };
+  };
+  if res.failed { #none } else {
+    #some(
+      AggregateOwnershipLayout(
+        ownership_slots: res.offset,
+        full_mask: bitmask_range(0, res.offset),
+        is_record:,
+        fields: res.fields,
+      ),
+    )
+  }
+}
+
+/// Computes the flattened [AggregateOwnershipLayout] for `#record` or `#tuple` iteratively (zero native
+/// recursion).
+///
+/// Returns `#none` for non-aggregates or aggregates whose flattened refcounted ownership slots exceed `64`.
+///
+/// ## Params
+/// - [ty]: Static [ZirType] to analyze.
+///
+/// ## Returns
+/// `#some(layout)` when [ty] is a `#record` or `#tuple` with `<= 64` RC slots, else `#none`.
+compute_ownership_layout(ty: ZirType) -> OptAggregateLayout {
+  match ty {
+    #record(fs) -> {
+      def_rf = ZirRecordField(field: sym_id(0), ty: #unknown);
+      extracted = loop i {
+        initial .names: [OptFieldName] = [];
+        initial .tys: [ZirType] = [];
+        while i < fs.len;
+        rf = fs[i] else #outOfBounds -> def_rf;
+        nm: OptFieldName = #some(rf.field);
+        names' = names.push(nm);
+        tys' = tys.push(rf.ty);
+      };
+      build_layout_from_entries(true, extracted.names, extracted.tys)
+    },
+    #tuple(es) -> {
+      names = loop i {
+        initial .acc: [OptFieldName] = [];
+        while i < es.len;
+        nm: OptFieldName = #none;
+        acc' = acc.push(nm);
+      }.acc;
+      build_layout_from_entries(false, names, es)
+    },
+    _ -> #none,
+  }
+}
+
+/// Returns the base aggregate `ValueId` of a `#recordWith(_)` producer for [vid], or `-1` when [vid] is not a
+/// distinct `#recordWith(_)` output.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [vid]: Candidate aggregate value.
+///
+/// ## Returns
+/// Distinct base `ValueId >= 0`, or `-1` if none.
+record_with_base(m: ZirModule, vid: ValueId) -> int {
+  if vid < 0 || vid >= m.values.len { -1 } else {
+    sp0 = IdSpan(start: 0, len: 0);
+    def_vd = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+    def_nd = Node(region: 0, kind: #returnNode, inputs: sp0, outputs: sp0);
+    vdef = m.values[vid] else #outOfBounds -> def_vd;
+    match vdef.origin {
+      #nodeOutput(nid, idx) -> if idx != 0 || nid < 0 || nid >= m.nodes.len { -1 } else {
+        nd = m.nodes[nid] else #outOfBounds -> def_nd;
+        is_rw = match nd.kind { #prim(#recordWith(_)) -> true, _ -> false };
+        if !is_rw { -1 } else {
+          match zir_node_inputs(m, nid) {
+            #none -> -1,
+            #some(ins) -> if ins.len == 0 { -1 } else {
+              base = ins[0] else #outOfBounds -> -1;
+              if base >= 0 && base != vid then base else -1
+            },
+          }
+        }
+      },
+      _ -> -1,
+    }
+  }
+}
+
+/// Looks up the dismantle-eligible [AggregateOwnershipLayout] (`1..=64` slots) for [vid]'s edge fact,
+/// following `#recordWith(_)` base chains when an intermediate output carries an erased/unknown type.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [vid]: Target aggregate `ValueId`.
+///
+/// ## Returns
+/// `#some(layout)` when dismantle-eligible, else `#none`.
+value_ownership_layout(m: ZirModule, vid: ValueId) -> OptAggregateLayout {
+  max_steps = m.values.len + 1;
+  loop step {
+    initial cur = vid;
+    initial .done = false;
+    initial .res: OptAggregateLayout = #none;
+    while step < max_steps && !done;
+    direct: OptAggregateLayout = match zir_edge_fact(m, cur) {
+      #none -> #none,
+      #some(fact) -> compute_ownership_layout(fact.ty),
+    };
+    match direct {
+      #some(layout) -> {
+        done' = true;
+        res' = if aggregate_layout_is_dismantle_eligible(layout) then #some(layout) else #none;
+      },
+      #none -> {
+        base = record_with_base(m, cur);
+        if base < 0 {
+          done' = true;
+        } else {
+          cur' = base;
+        };
+      },
+    };
+  }.res
+}

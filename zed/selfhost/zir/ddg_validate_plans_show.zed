@@ -1,0 +1,127 @@
+//! Rust `Display` formatting for [PatchPlanError](patch_validate/error.zed) (the `#[error(...)]` attributes),
+//! used when attached patch and splice plans are reported through `ZirError::InvalidAttachedPlan`.
+//!
+//! Mirrors: crates/zed-zir/src/patch_validate.rs
+
+import zir.error_show.{zir_error_show};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+import zir.patch.{PatchEditKind, PatchKeyPresence, PatchTargetKind};
+
+import zir.patch_validate.error.{PatchPlanError};
+
+import zir.arr.{OptInt};
+
+import num.error.{int_dec_str};
+
+/// Formats [target] in Rust `Debug` style.
+///
+/// ## Returns
+/// `"Map"`, `"RankArray"`, `"Seq"`, or `"FunctionOverride"`.
+local show_target_kind(target: PatchTargetKind) -> Utf8String = match target {
+  #map -> "Map",
+  #rankArray -> "RankArray",
+  #seq -> "Seq",
+  #functionOverride -> "FunctionOverride",
+};
+
+/// Formats [kind] in Rust `Debug` style.
+///
+/// ## Returns
+/// `"Set"`, `"Insert"`, `"Delete"`, or `"Update"`.
+local show_edit_kind(kind: PatchEditKind) -> Utf8String = match kind {
+  #set -> "Set",
+  #insert -> "Insert",
+  #delete -> "Delete",
+  #update -> "Update",
+};
+
+/// Formats [presence] in Rust `Debug` style.
+///
+/// ## Returns
+/// `"GuaranteedPresent"`, `"GuaranteedAbsent"`, or `"Dynamic"`.
+local show_key_presence(presence: PatchKeyPresence) -> Utf8String = match presence {
+  #guaranteedPresent -> "GuaranteedPresent",
+  #guaranteedAbsent -> "GuaranteedAbsent",
+  #dynamic -> "Dynamic",
+};
+
+/// Formats [opt] in Rust `Debug` style.
+///
+/// ## Returns
+/// `"None"` or `"Some(n)"`.
+local show_opt_int(opt: OptInt) -> Utf8String = match opt {
+  #none -> "None",
+  #some(v) -> "Some(" ++ int_dec_str(v) ++ ")",
+};
+
+/// Formats [err] as the Rust `PatchPlanError` `Display` text.
+///
+/// ## Params
+/// - [err]: Patch or splice plan error.
+///
+/// ## Returns
+/// The diagnostic string, character for character.
+patch_error_show(err: PatchPlanError) -> Utf8String = match err {
+  #invalidEditSlot(p) -> "invalid edit slot: expected "
+    ++ int_dec_str(p.expected)
+    ++ ", got "
+    ++ int_dec_str(p.got),
+  #unsortedOrDuplicateEdit(slot) -> "edit at slot "
+    ++ int_dec_str(slot)
+    ++ " violates strict ascending (is_seq_end, key, rank) order",
+  #rankLevelInsertDelete(slot) -> "rank-level patch at slot "
+    ++ int_dec_str(slot)
+    ++ " forbids #insert and #delete; use splice",
+  #seqPatchInsertRejected(slot) -> "Seq patch at slot "
+    ++ int_dec_str(slot)
+    ++ " forbids #insert; use splice",
+  #seqEndOutsideSeqSplice(slot) -> "edit at slot " ++ int_dec_str(slot) ++ " uses #end outside Seq splice",
+  #seqEndNonZeroKey(p) -> "Seq splice #end at slot "
+    ++ int_dec_str(p.slot)
+    ++ " must use canonical key 0, got "
+    ++ int_dec_str(p.key),
+  #seqEndEntryEdit(slot) -> "Seq splice at #end (slot " ++ int_dec_str(slot) ++ ") allows only #insert",
+  #missingInsertOriginKey(slot) -> "Seq splice #insert at slot "
+    ++ int_dec_str(slot)
+    ++ " is missing insert_origin_key",
+  #unexpectedInsertOriginKey(slot) -> "edit at slot "
+    ++ int_dec_str(slot)
+    ++ " unexpectedly sets insert_origin_key",
+  #duplicateInsertOriginKey(p) -> "duplicate Seq splice insert_origin_key "
+    ++ int_dec_str(p.key)
+    ++ " at slot "
+    ++ int_dec_str(p.slot),
+  #malformedEditPayload(p) -> "edit at slot "
+    ++ int_dec_str(p.slot)
+    ++ " has malformed operand payload for kind "
+    ++ show_edit_kind(p.kind),
+  #inconsistentKeyPresence(p) -> "contradictory key presence at slot "
+    ++ int_dec_str(p.slot)
+    ++ ": expected "
+    ++ show_key_presence(p.expected)
+    ++ ", got "
+    ++ show_key_presence(p.got),
+  #staticOutOfBounds(p) -> "edit at slot "
+    ++ int_dec_str(p.slot)
+    ++ " index "
+    ++ int_dec_str(p.key)
+    ++ " is statically out of bounds for len "
+    ++ show_opt_int(p.len),
+  #staticallyAlwaysFailingEdit(p) -> "edit at slot "
+    ++ int_dec_str(p.slot)
+    ++ " ("
+    ++ show_edit_kind(p.kind)
+    ++ ") is statically guaranteed to fail",
+  #spliceUnsupportedTarget(target) -> "splice is unsupported on target kind " ++ show_target_kind(target),
+  #expectedSpliceOp -> "SplicePlan requires PatchOpKind::Splice",
+  #invalidDomainPrune(reason) -> "invalid PatchDomainPrune metadata: " ++ reason,
+  #invalidDynamicPatch(reason) -> "invalid dynamic patch specification: " ++ reason,
+  #versionEdgeAliasing(reason) -> "dynamic patch version edge aliasing violation: " ++ reason,
+  #digestMismatch -> "PatchPlan digest mismatch",
+  #codec(reason) -> "invalid PatchPlan binary payload: " ++ reason,
+  #eval(reason) -> "PatchPlan evaluation error: " ++ reason,
+  #zir(ze) -> "ZIR error during patch lowering: " ++ zir_error_show(ze),
+  #rcPlan(rce) -> "RC verification error during patch lowering: " ++ rc_plan_error_show(rce),
+};

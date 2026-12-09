@@ -1,0 +1,405 @@
+//! Strictly iterative sparse empty-array cotangent normalizer for top-level and nested
+//! `Tuple`/`Record`/`Array` reverse outputs (`zed/selfhost/zir/ad_vjp/cotan_norm.zed`).
+//!
+//! Mirrors the sparse-array normalization routines (`type_contains_array`, `normalize_sparse_array_cotan`,
+//! `push_norm_tuple`, `push_norm_record`, `pack_norm_tuple`, `pack_norm_record`, and
+//! `expand_empty_arr_cotan`) from `crates/zed-zir/src/ad_vjp/cotan.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/cotan.rs.
+
+import zir.builder.{param_spec_typed};
+
+import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
+
+import intern.interner.{SymId, sym_id};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ad_vjp.builder.{
+  VbValOut,
+  VjpBuilder,
+  vb_create_region,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_module,
+  vb_set_region_results,
+};
+
+import zir.ad_jvp.shared_ty.{record_field_names};
+
+import zir.ad_vjp.zero_emit.{
+  emit_is_nonempty_arr,
+  emit_record_make_from_fields,
+  emit_zero_array_by_len,
+  split_tail_vals,
+};
+
+import span.types.{Span};
+
+/// Payload for a `#visit` frame during sparse-array cotangent normalization.
+///
+/// ## Fields
+/// - [cv]: current cotangent `ValueId`.
+/// - [cur_ty]: current cotangent [ZirType].
+/// - [pv]: aligned primal `ValueId`.
+/// - [cur_pty]: aligned primal [ZirType].
+struct NormVisit { cv: int, cur_ty: ZirType, pv: int, cur_pty: ZirType }
+
+/// Explicit stack frame for strictly iterative [normalize_sparse_array_cotan].
+///
+/// ## Variants
+/// - [#visit]: inspect cotangent subtree against aligned primal value.
+/// - [#packTuple]: repack normalized tuple elements.
+/// - [#packRecord]: repack normalized record fields.
+type NormFrame = #visit(NormVisit) | #packTuple([ZirType]) | #packRecord([ZirRecordField]);
+
+/// Pops the top [ZirType] from [xs], returning `(rest, top)`.
+///
+/// ## Params
+/// - [xs]: type stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_type)`.
+local pop_ty(xs: [ZirType]) -> ([ZirType], ZirType) {
+  emp: [ZirType] = [];
+  xs.pop() else #empty -> (emp, #unit)
+}
+
+/// Returns `true` iff [ty] is or contains an `#array` inside tuples or records.
+///
+/// ## Params
+/// - [ty]: static [ZirType] to inspect.
+///
+/// ## Returns
+/// `true` when any `#array` is reachable.
+type_contains_array(ty: ZirType) -> bool = loop {
+  initial stk: [ZirType] = [ty];
+  initial .found = false;
+  while stk.len > 0 && !found;
+  popped = pop_ty(stk);
+  s0 = popped[0];
+  match popped[1] {
+    #array(_) -> {
+      found' = true;
+      stk' = s0;
+    },
+    #tuple(es) -> {
+      stk' = loop i {
+        initial .cur = s0;
+        while i < es.len;
+        cur' = cur.push(es[i] else #outOfBounds -> #unit);
+      }.cur;
+    },
+    #record(fs) -> {
+      stk' = loop i {
+        initial .cur = s0;
+        while i < fs.len;
+        f = fs[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+        cur' = cur.push(f.ty);
+      }.cur;
+    },
+    _ -> {
+      stk' = s0;
+    },
+  };
+}.found;
+
+/// Pops the top [NormFrame] from [xs], returning `(rest, frame)`.
+///
+/// ## Params
+/// - [xs]: normalizer stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_frame)`.
+local pop_norm_frame(xs: [NormFrame]) -> ([NormFrame], NormFrame) {
+  emp: [NormFrame] = [];
+  xs.pop() else #empty -> (emp, #packTuple([]))
+}
+
+/// Dynamically expands any sparse empty `Array` cotangent `[]` inside [cotan_v] (top-level or nested in
+/// `Tuple`/`Record`) to match the length of [primal_v].
+///
+/// ## Params
+/// - [b]: active [VjpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [cotan_v]: materialized cotangent `ValueId`.
+/// - [ty]: cotangent [ZirType].
+/// - [primal_v]: aligned live primal `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] containing the normalized cotangent `ValueId`.
+normalize_sparse_array_cotan(
+  b: VjpBuilder,
+  region: int,
+  cotan_v: int,
+  ty: ZirType,
+  primal_v: int,
+  span: Span,
+) -> VbValOut {
+  primal_ty = match zir_edge_fact(vb_module(b), primal_v) { #some(f) -> f.ty, #none -> ty };
+  init_frame: NormFrame = #visit(NormVisit(cv: cotan_v, cur_ty: ty, pv: primal_v, cur_pty: primal_ty));
+  res = loop {
+    initial .cur_b = b;
+    initial stk: [NormFrame] = [init_frame];
+    initial .vals: [int] = [];
+    while stk.len > 0;
+    popped = pop_norm_frame(stk);
+    s0 = popped[0];
+    match popped[1] {
+      #visit(nv) -> {
+        step = step_norm_visit(cur_b, region, nv, s0, vals, span);
+        cur_b' = step[0];
+        stk' = step[1];
+        vals' = step[2];
+      },
+      #packTuple(es) -> {
+        pk = pack_norm_tuple(cur_b, region, es, vals, span);
+        cur_b' = pk[0];
+        stk' = s0;
+        vals' = pk[1];
+      },
+      #packRecord(fs) -> {
+        pk = pack_norm_record(cur_b, region, fs, vals, span);
+        cur_b' = pk[0];
+        stk' = s0;
+        vals' = pk[1];
+      },
+    };
+  };
+  VbValOut(b: res.cur_b, val: res.vals[res.vals.len - 1] else #outOfBounds -> cotan_v)
+}
+
+/// Replaces the last `es.len` values of [vals] with one `TupleMake` of type `#tuple(es)`.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/cotan.rs::pack_norm_tuple` 1-to-1.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [es]: normalized tuple element types.
+/// - [vals]: completed value stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(builder, vals)` pair.
+local pack_norm_tuple(b: VjpBuilder, region: int, es: [ZirType], vals: [int], span: Span) -> (
+  VjpBuilder,
+  [int],
+) {
+  sp = split_tail_vals(vals, es.len);
+  out = vb_emit_prim_ty(b, region, #tupleMake, sp[1], #tuple(es), span);
+  (out.b, sp[0].push(out.val))
+}
+
+/// Replaces the last `fs.len` values of [vals] with one `RecordMake` of type `#record(fs)`.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp/cotan.rs::pack_norm_record` 1-to-1.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [fs]: normalized record fields.
+/// - [vals]: completed value stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(builder, vals)` pair.
+local pack_norm_record(b: VjpBuilder, region: int, fs: [ZirRecordField], vals: [int], span: Span) -> (
+  VjpBuilder,
+  [int],
+) {
+  sp = split_tail_vals(vals, fs.len);
+  out = emit_record_make_from_fields(b, region, record_field_names(fs), sp[1], #record(fs), span);
+  (out.b, sp[0].push(out.val))
+}
+
+/// Executes one `#visit` frame of [normalize_sparse_array_cotan].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [nv]: [NormVisit] payload.
+/// - [stk]: remaining stack.
+/// - [vals]: completed value stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(builder, stack, vals)`.
+local step_norm_visit(
+  b: VjpBuilder,
+  region: int,
+  nv: NormVisit,
+  stk: [NormFrame],
+  vals: [int],
+  span: Span,
+) -> (VjpBuilder, [NormFrame], [int]) = if !type_contains_array(nv.cur_ty) {
+  (b, stk, vals.push(nv.cv))
+} else {
+  match nv.cur_ty {
+    #array(elem_ty) -> {
+      out = expand_empty_arr_cotan(b, region, nv.cv, elem_ty, nv.pv, span);
+      (out.b, stk, vals.push(out.val))
+    },
+    #tuple(es) -> match nv.cur_pty {
+      #tuple(pes) -> {
+        step = push_norm_tuple(b, region, nv.cv, es, nv.pv, pes, nv.cur_pty, stk, span);
+        (step[0], step[1], vals)
+      },
+      _ -> (b, stk, vals.push(nv.cv)),
+    },
+    #record(fs) -> match nv.cur_pty {
+      #record(pfs) -> {
+        step = push_norm_record(b, region, nv.cv, fs, nv.pv, pfs, nv.cur_pty, stk, span);
+        (step[0], step[1], vals)
+      },
+      _ -> (b, stk, vals.push(nv.cv)),
+    },
+    _ -> (b, stk, vals.push(nv.cv)),
+  }
+};
+
+/// Projects elements of a tuple cotangent and aligned primal tuple for normalization.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [cv]: tuple cotangent `ValueId`.
+/// - [es]: cotangent element types.
+/// - [pv]: aligned primal tuple `ValueId`.
+/// - [pes]: primal element types.
+/// - [cur_pty]: enclosing primal type fallback.
+/// - [stk]: active normalizer stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, stack)`.
+local push_norm_tuple(
+  b: VjpBuilder,
+  region: int,
+  cv: int,
+  es: [ZirType],
+  pv: int,
+  pes: [ZirType],
+  cur_pty: ZirType,
+  stk: [NormFrame],
+  span: Span,
+) -> (VjpBuilder, [NormFrame]) {
+  s1 = stk.push(#packTuple(es));
+  res = loop i {
+    initial .cur_b = b;
+    initial .cur_s = s1;
+    while i < es.len;
+    idx = es.len - 1 - i;
+    et = es[idx] else #outOfBounds -> #unit;
+    ce = vb_emit_prim_ty(cur_b, region, #tupleGet(idx), [cv], et, span);
+    if type_contains_array(et) {
+      pet = pes[idx] else #outOfBounds -> et;
+      pe = vb_emit_prim_ty(ce.b, region, #tupleGet(idx), [pv], pet, span);
+      cur_b' = pe.b;
+      cur_s' = cur_s.push(#visit(NormVisit(cv: ce.val, cur_ty: et, pv: pe.val, cur_pty: pet)));
+    } else {
+      cur_b' = ce.b;
+      cur_s' = cur_s.push(#visit(NormVisit(cv: ce.val, cur_ty: et, pv:, cur_pty:)));
+    };
+  };
+  (res.cur_b, res.cur_s)
+}
+
+/// Finds field [key] inside record field slice [pfs], returning [fallback] if absent.
+///
+/// ## Params
+/// - [pfs]: primal record fields.
+/// - [key]: interned field `SymId`.
+/// - [fallback]: default [ZirType].
+///
+/// ## Returns
+/// Matched field [ZirType] or [fallback].
+local lookup_rec_field_ty(pfs: [ZirRecordField], key: SymId, fallback: ZirType) -> ZirType = loop i {
+  initial .found = fallback;
+  initial done = false;
+  while i < pfs.len && !done;
+  f = pfs[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: fallback);
+  found' = if f.field.raw == key.raw then f.ty else found;
+  done' = f.field.raw == key.raw;
+}.found;
+
+/// Projects fields of a record cotangent and aligned primal record for normalization.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [cv]: record cotangent `ValueId`.
+/// - [fs]: cotangent record fields.
+/// - [pv]: aligned primal record `ValueId`.
+/// - [pfs]: primal record fields.
+/// - [cur_pty]: enclosing primal type fallback.
+/// - [stk]: active normalizer stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(builder, stack)`.
+local push_norm_record(
+  b: VjpBuilder,
+  region: int,
+  cv: int,
+  fs: [ZirRecordField],
+  pv: int,
+  pfs: [ZirRecordField],
+  cur_pty: ZirType,
+  stk: [NormFrame],
+  span: Span,
+) -> (VjpBuilder, [NormFrame]) {
+  s1 = stk.push(#packRecord(fs));
+  res = loop i {
+    initial .cur_b = b;
+    initial .cur_s = s1;
+    while i < fs.len;
+    idx = fs.len - 1 - i;
+    fld = fs[idx] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+    cf = vb_emit_prim_ty(cur_b, region, #recordGet(fld.field), [cv], fld.ty, span);
+    if type_contains_array(fld.ty) {
+      pft = lookup_rec_field_ty(pfs, fld.field, fld.ty);
+      pf = vb_emit_prim_ty(cf.b, region, #recordGet(fld.field), [pv], pft, span);
+      cur_b' = pf.b;
+      cur_s' = cur_s.push(#visit(NormVisit(cv: cf.val, cur_ty: fld.ty, pv: pf.val, cur_pty: pft)));
+    } else {
+      cur_b' = cf.b;
+      cur_s' = cur_s.push(#visit(NormVisit(cv: cf.val, cur_ty: fld.ty, pv:, cur_pty:)));
+    };
+  };
+  (res.cur_b, res.cur_s)
+}
+
+/// Expands a sparse empty array cotangent `[]` to `ArrayLen(pv)` zeros via a `Gamma` guard.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [cv]: array cotangent `ValueId`.
+/// - [elem_ty]: element cotangent [ZirType].
+/// - [pv]: aligned primal array `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] holding the length-matched array cotangent `ValueId`.
+local expand_empty_arr_cotan(
+  b: VjpBuilder,
+  region: int,
+  cv: int,
+  elem_ty: ZirType,
+  pv: int,
+  span: Span,
+) -> VbValOut {
+  arr_ty: ZirType = #array(elem_ty);
+  lp = vb_emit_prim_ty(b, region, #arrayLen, [pv], #int, span);
+  ne = emit_is_nonempty_arr(lp.b, region, cv, span);
+  specs = [param_spec_typed(#none, arr_ty), param_spec_typed(#none, #int)];
+  r_z = vb_create_region(ne.b, #gammaBranch, specs);
+  za = emit_zero_array_by_len(r_z.b, r_z.rid, r_z.params[1] else #outOfBounds -> 0, elem_ty, span);
+  b1 = vb_set_region_results(za.b, r_z.rid, [za.val]);
+  r_l = vb_create_region(b1, #gammaBranch, specs);
+  b2 = vb_set_region_results(r_l.b, r_l.rid, [r_l.params[0] else #outOfBounds -> 0]);
+  g = vb_emit_gamma(b2, region, ne.val, [cv, lp.val], [r_z.rid, r_l.rid], [edge_fact_typed(arr_ty)], span);
+  VbValOut(b: g.b, val: g.vals[0] else #outOfBounds -> cv)
+}

@@ -1,0 +1,296 @@
+//! Verbatim iterative region cloner preserving primal helper functions registered in `JvpMathCatalog` inside
+//! the output JVP module (`zed/selfhost/zir/ad_jvp/clone_math.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/clone_math.rs 1-to-1 using the shared iterative `JvpState.worklist`.
+
+import zir.ad_jvp.jvp_emit.{
+  jb_create_region,
+  jb_emit_const,
+  jb_emit_load_param,
+  jb_emit_prim,
+  jb_set_region_results,
+};
+
+import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_apply, jb_emit_gamma, jb_emit_return, jb_emit_theta};
+
+import zir.ad_jvp.state.{
+  JvpState,
+  StateRes,
+  StateValsRes,
+  VerbatimRegionJob,
+  jvp_lookup_clone_val,
+  jvp_record_clone_val,
+  jvp_region_kind_of,
+};
+
+import zir.ad_jvp.types.{JvpError, MalformedOperandErr};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{
+  Node,
+  Region,
+  zir_const_val,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import span.types.{Span, span_synthetic};
+
+/// Clones [orig_rid] verbatim into [dst_rid] using the shared iterative worklist.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/clone_math.rs::clone_region_verbatim` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_rid]: source `RegionId`.
+/// - [dst_rid]: destination cloned `RegionId`.
+///
+/// ## Returns
+/// [StateRes].
+clone_region_verbatim(st: JvpState, orig_rid: int, dst_rid: int) -> StateRes {
+  reg: Region = if orig_rid >= 0 && orig_rid < st.src.regions.len {
+    st.src.regions[orig_rid] else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: [])
+  } else { Region(kind: #function, params: [], nodes: [], results: []) };
+  // Translate every non-Return node verbatim, recording any explicit Return span.
+  step = loop i {
+    initial .cur = st;
+    initial .had_return = false;
+    initial .ret_span = span_synthetic();
+    initial .failed = false;
+    initial .err: JvpError = #malformedOperand(MalformedOperandErr(node: 0, reason: "verbatim clone error"));
+    while i < reg.nodes.len && !failed;
+    nid = reg.nodes[i] else #outOfBounds -> -1;
+    kind: NodeKind = if nid >= 0 && nid < cur.src.nodes.len {
+      n = cur.src.nodes[nid]
+        else #outOfBounds -> Node(
+          region: 0,
+          kind: #returnNode,
+          inputs: IdSpan(start: 0, len: 0),
+          outputs: IdSpan(start: 0, len: 0),
+        );
+      n.kind
+    } else { #returnNode };
+    span = cur.src.node_spans[nid] else #outOfBounds -> span_synthetic();
+    match kind {
+      #returnNode -> {
+        had_return' = true;
+        ret_span' = span;
+      },
+      other_kind -> match clone_node_verbatim(cur, dst_rid, nid, other_kind, span) {
+        #ok(next_st) -> {
+          cur' = next_st;
+        },
+        #err(e) -> {
+          failed' = true;
+          err' = e;
+        },
+      },
+    };
+  };
+  if step.failed { #err(step.err) } else {
+    dst_results = loop i {
+      initial .out: [int] = [];
+      while i < reg.results.len;
+      ov = reg.results[i] else #outOfBounds -> 0;
+      out' = out.push(jvp_lookup_clone_val(step.cur, ov));
+    }.out;
+    jb1 = jb_set_region_results(step.cur.builder, dst_rid, dst_results);
+    jb2 = if step.had_return { jb_emit_return(jb1, dst_rid, dst_results, step.ret_span) } else { jb1 };
+    #ok(step.cur with { builder = jb2 })
+  }
+}
+
+/// Clones a single node [nid] verbatim into [dst_rid] and records output mappings.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [dst_rid]: destination `RegionId`.
+/// - [nid]: source `NodeId`.
+/// - [kind]: node [NodeKind].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [StateRes].
+local clone_node_verbatim(st: JvpState, dst_rid: int, nid: int, kind: NodeKind, span: Span) -> StateRes {
+  orig_in: [int] = match zir_node_inputs(st.src, nid) { #none -> [], #some(xs) -> xs };
+  orig_out: [int] = match zir_node_outputs(st.src, nid) { #none -> [], #some(xs) -> xs };
+  mapped_in = loop i {
+    initial .out: [int] = [];
+    while i < orig_in.len;
+    iv = orig_in[i] else #outOfBounds -> 0;
+    out' = out.push(jvp_lookup_clone_val(st, iv));
+  }.out;
+  out_facts = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < orig_out.len;
+    v = orig_out[i] else #outOfBounds -> 0;
+    f = match zir_edge_fact(st.src, v) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    out' = out.push(f);
+  }.out;
+  match emit_verbatim_kind(st, dst_rid, nid, kind, mapped_in, out_facts, span) {
+    #err(e) -> #err(e),
+    #ok(res) -> {
+      st1 = res[0];
+      dst_outs = res[1];
+      st2 = loop i {
+        initial .cur = st1;
+        while i < orig_out.len && i < dst_outs.len;
+        ov = orig_out[i] else #outOfBounds -> 0;
+        dv = dst_outs[i] else #outOfBounds -> 0;
+        cur' = jvp_record_clone_val(cur, ov, dv);
+      }.cur;
+      #ok(st2)
+    },
+  }
+}
+
+/// Emits one verbatim node inside a cloned math helper region.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [dst_rid]: destination `RegionId`.
+/// - [nid]: source `NodeId`.
+/// - [kind]: source [NodeKind].
+/// - [mapped_in]: mapped input `ValueId`s.
+/// - [out_facts]: output [EdgeFact] slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [StateValsRes].
+local emit_verbatim_kind(
+  st: JvpState,
+  dst_rid: int,
+  nid: int,
+  kind: NodeKind,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> StateValsRes {
+  first_fact = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+  match kind {
+    #constVal(cid) -> {
+      cv = match zir_const_val(st.src, cid) { #none -> #unit, #some(v) -> v };
+      em = jb_emit_const(st.builder, dst_rid, cv, first_fact, span);
+      #ok((st with { builder = em[0] }, [em[1]]))
+    },
+    #prim(op) -> {
+      em = jb_emit_prim(st.builder, dst_rid, op, mapped_in, first_fact, span);
+      #ok((st with { builder = em[0] }, [em[1]]))
+    },
+    #loadParam(index) -> {
+      em = jb_emit_load_param(st.builder, dst_rid, index, first_fact, span);
+      #ok((st with { builder = em[0] }, [em[1]]))
+    },
+    #apply(target) -> match target {
+      #direct(fid) -> match st.math_orig_to_clone[fid] else #outOfBounds -> #none {
+        #none -> #err(
+          #malformedOperand(MalformedOperandErr(node: nid, reason: "math helper calls non-catalog function")),
+        ),
+        #some(target_fid) -> {
+          em = jb_emit_apply(st.builder, dst_rid, #direct(target_fid), mapped_in, out_facts, span);
+          #ok((st with { builder = em[0] }, em[1]))
+        },
+      },
+      #indirect -> #err(
+        #malformedOperand(
+          MalformedOperandErr(node: nid, reason: "unsupported node inside math catalog helper function"),
+        ),
+      ),
+    },
+    #gamma(branches) -> #ok(emit_verbatim_gamma(st, dst_rid, branches, mapped_in, out_facts, span)),
+    #theta(body) -> {
+      al = alloc_verbatim_child_region(st, body);
+      em = jb_emit_theta(al[0].builder, dst_rid, al[1], mapped_in, out_facts, span);
+      #ok((al[0] with { builder = em[0] }, em[1]))
+    },
+    _ -> #err(
+      #malformedOperand(
+        MalformedOperandErr(node: nid, reason: "unsupported node inside math catalog helper function"),
+      ),
+    ),
+  }
+}
+
+/// Clones a `Gamma` node and queues all of its branch regions verbatim.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [dst_rid]: destination `RegionId`.
+/// - [branches]: source branch pool [IdSpan].
+/// - [mapped_in]: mapped `[predicate, forwarded...]` inputs.
+/// - [out_facts]: output [EdgeFact] slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(state, out_vals)`.
+local emit_verbatim_gamma(
+  st: JvpState,
+  dst_rid: int,
+  branches: IdSpan,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (JvpState, [int]) {
+  orig_brs: [int] = match zir_region_pool_slice(st.src, branches) { #none -> [], #some(xs) -> xs };
+  sel = mapped_in[0] else #outOfBounds -> 0;
+  fwd = loop i {
+    initial .out: [int] = [];
+    while i + 1 < mapped_in.len;
+    v = mapped_in[i + 1] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out;
+  built = loop i {
+    initial .cur = st;
+    initial .dst_brs: [int] = [];
+    while i < orig_brs.len;
+    ob = orig_brs[i] else #outOfBounds -> 0;
+    al = alloc_verbatim_child_region(cur, ob);
+    cur' = al[0];
+    dst_brs' = dst_brs.push(al[1]);
+  };
+  em = jb_emit_gamma(built.cur.builder, dst_rid, sel, fwd, built.dst_brs, out_facts, span);
+  (built.cur with { builder = em[0] }, em[1])
+}
+
+/// Allocates a verbatim child region, binds its parameter map, and pushes it on `worklist`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_rid]: source child `RegionId`.
+///
+/// ## Returns
+/// Pair `(state, dst_rid)`.
+local alloc_verbatim_child_region(st: JvpState, orig_rid: int) -> (JvpState, int) {
+  orig_params: [int] = if orig_rid >= 0 && orig_rid < st.src.regions.len {
+    r: Region = st.src.regions[orig_rid]
+      else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
+    r.params
+  } else { [] };
+  specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < orig_params.len;
+    pv = orig_params[i] else #outOfBounds -> 0;
+    f = match zir_edge_fact(st.src, pv) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    out' = out.push(param_spec_new(f));
+  }.out;
+  cr = jb_create_region(st.builder, jvp_region_kind_of(st.src, orig_rid), specs);
+  dst_rid = cr[1];
+  dst_params = cr[2];
+  st1 = st with { builder = cr[0] };
+  st2 = loop i {
+    initial .cur = st1;
+    while i < orig_params.len && i < dst_params.len;
+    op = orig_params[i] else #outOfBounds -> 0;
+    dp = dst_params[i] else #outOfBounds -> 0;
+    cur' = jvp_record_clone_val(cur, op, dp);
+  }.cur;
+  st3 = st2 with { worklist = st2.worklist.push(#verbatim(VerbatimRegionJob(orig_rid:, dst_rid:))) };
+  (st3, dst_rid)
+}

@@ -1,0 +1,341 @@
+//! Pullback closure (`Lambda`) synthesis and minimal capture collection for structured child regions
+//! (`Gamma`, `ElseHandle`, `Lambda`, helper `Apply`) (`zed/selfhost/zir/ad_vjp/ctrl_pb.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_pb.rs 1-to-1.
+
+import zir.ad_jvp.shared.{is_differentiable_zir_type, jvp_math_catalog_lookup_func};
+
+import zir.builder.{ParamSpec, param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir.{Node, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{IdSpan, PrimOp};
+
+import zir.ad_vjp.builder.{vb_create_region, vb_emit_lambda, vb_module, vb_set_region_results};
+
+import zir.ad_vjp.cotan.{
+  CotanVal,
+  cotan_map_get,
+  cotan_map_new,
+  cotan_map_seed,
+  cotan_type_for,
+  materialize_cotan,
+  pack_tuple_values,
+};
+
+import zir.ad_vjp.ctrl_flow.{pullback_fn_type};
+
+import zir.ad_vjp.ctrl_sweep.{run_reverse_nodes};
+
+import zir.ad_vjp.maps.{IntIntMap, iimap_contains, iimap_get, iimap_new, iimap_set};
+
+import zir.ad_vjp.state.{FwdRegionState, RevCtx, VjpState, fwd_primal, vjp_orig_ty};
+
+import zir.ad_vjp.types.{VjpError, vjp_config_not_diff_atom};
+
+import span.types.{Span};
+
+/// Fallible result pairing updated [VjpState] with the emitted pullback closure `ValueId`.
+///
+/// ## Variants
+/// - [#ok]: pair `(state, pb_lambda_val)`.
+/// - [#err]: typed [VjpError].
+type EmitPbRes = #ok((VjpState, int)) | #err(VjpError);
+
+/// Result of minimal capture collection for a pullback closure.
+///
+/// ## Fields
+/// - [cap_vals]: deduplicated forward `ValueId`s captured by the pullback `Lambda`.
+/// - [primal_keys]: source `ValueId`s whose primals must be mapped into `RevCtx.primal_map`.
+/// - [pb_keys]: source `NodeId`s whose pullbacks/tapes must be mapped into `RevCtx.pb_map`.
+struct PbCaptures { cap_vals: [int], primal_keys: [int], pb_keys: [int] }
+
+/// Sentinel [Node] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Default `#returnNode` [Node] used as a bounds-check fallback value.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Synthesizes a pullback `Lambda` capturing only the forward primals and child pullbacks actually required
+/// by the reverse pass of [orig_nodes].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [dst_rid]: destination forward `RegionId` where the `Lambda` is emitted.
+/// - [orig_nodes]: original region `NodeId` list.
+/// - [orig_results]: original region result `ValueId`s.
+/// - [pb_targets]: original parameter `ValueId`s whose cotangents are returned.
+/// - [pb_in_tys]: original types of [pb_targets].
+/// - [pb_out_tys]: original types of [orig_results].
+/// - [fwd]: completed [FwdRegionState] for the forward pass.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// `#ok((updated_state, pb_lambda_val))` or `#err(VjpError)`.
+emit_pullback_lambda(
+  st: VjpState,
+  dst_rid: int,
+  orig_nodes: [int],
+  orig_results: [int],
+  pb_targets: [int],
+  pb_in_tys: [ZirType],
+  pb_out_tys: [ZirType],
+  fwd: FwdRegionState,
+  span: Span,
+) -> EmitPbRes {
+  nd = vjp_config_not_diff_atom(st.config);
+  caps = collect_pb_captures(st, orig_nodes, fwd);
+  out_ctys = loop i {
+    initial .out: [ZirType] = [];
+    while i < pb_out_tys.len;
+    t = pb_out_tys[i] else #outOfBounds -> #unit;
+    out' = out.push(cotan_type_for(t, st.slice_has_kinks, nd));
+  }.out;
+  ctx_out = build_pb_rev_ctx(st, out_ctys, caps, fwd);
+  st1 = ctx_out[0];
+  pb_rid = ctx_out[1];
+  pb_params = ctx_out[2];
+  rcx = ctx_out[3];
+  // Seed region output cotangents from the pullback closure's call parameters.
+  cotans0 = loop i {
+    initial .c = cotan_map_new();
+    while i < orig_results.len;
+    rv = orig_results[i] else #outOfBounds -> 0;
+    cty = out_ctys[i] else #outOfBounds -> #unit;
+    cv: CotanVal = if is_differentiable_zir_type(vjp_orig_ty(st1, rv)) {
+      #val(pb_params[i] else #outOfBounds -> 0)
+    } else { #unit };
+    c' = cotan_map_seed(c, rv, cv, cty);
+  }.c;
+  match run_reverse_nodes(st1, rcx, orig_nodes, fwd.local_cap_lambdas, cotans0) {
+    #err(e) -> #err(e),
+    #ok(rev) -> {
+      built = loop i {
+        initial .cur_b = rev[0].builder;
+        initial .dx_vals: [int] = [];
+        initial .dx_tys: [ZirType] = [];
+        while i < pb_targets.len && i < pb_in_tys.len;
+        tv = pb_targets[i] else #outOfBounds -> 0;
+        ot = pb_in_tys[i] else #outOfBounds -> #unit;
+        cty = cotan_type_for(ot, rev[0].slice_has_kinks, nd);
+        got = cotan_map_get(rev[1], tv);
+        m = materialize_cotan(cur_b, pb_rid, got[0], cty, span);
+        cur_b' = m.b;
+        dx_vals' = dx_vals.push(m.val);
+        dx_tys' = dx_tys.push(cty);
+      };
+      pk = pack_tuple_values(built.cur_b, pb_rid, built.dx_vals, built.dx_tys, span);
+      b1 = vb_set_region_results(pk.b, pb_rid, [pk.val]);
+      pb_fn_ty = pullback_fn_type(pb_in_tys, pb_out_tys, rev[0].slice_has_kinks, nd);
+      lam = vb_emit_lambda(
+        b1,
+        dst_rid,
+        pb_rid,
+        out_ctys.len,
+        1,
+        caps.cap_vals,
+        edge_fact_typed(pb_fn_ty),
+        span,
+      );
+      #ok((rev[0] with { builder = lam.b }, lam.val))
+    },
+  }
+}
+
+/// Allocates the pullback `#lambda` region and constructs its capture-remapped [RevCtx].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [out_ctys]: pullback call parameter cotangent [ZirType]s.
+/// - [caps]: collected [PbCaptures].
+/// - [fwd]: forward region state.
+///
+/// ## Returns
+/// 4-tuple `(updated_state, pb_rid, pb_params, rev_ctx)`.
+local build_pb_rev_ctx(st: VjpState, out_ctys: [ZirType], caps: PbCaptures, fwd: FwdRegionState) -> (
+  VjpState,
+  int,
+  [int],
+  RevCtx,
+) {
+  s0 = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < out_ctys.len;
+    out' = out.push(param_spec_typed(#none, out_ctys[i] else #outOfBounds -> #unit));
+  }.out;
+  m = vb_module(st.builder);
+  specs = loop i {
+    initial .out = s0;
+    while i < caps.cap_vals.len;
+    cv = caps.cap_vals[i] else #outOfBounds -> 0;
+    ty = match zir_edge_fact(m, cv) { #some(f) -> f.ty, #none -> #unknown };
+    out' = out.push(param_spec_typed(#none, ty));
+  }.out;
+  ro = vb_create_region(st.builder, #lambda, specs);
+  q = out_ctys.len;
+  dst_to_cap = loop i {
+    initial .dm = iimap_new();
+    while i < caps.cap_vals.len && q + i < ro.params.len;
+    dm' = iimap_set(dm, caps.cap_vals[i] else #outOfBounds -> 0, ro.params[q + i] else #outOfBounds -> 0);
+  }.dm;
+  primal_map = loop i {
+    initial .pm = iimap_new();
+    while i < caps.primal_keys.len;
+    ov = caps.primal_keys[i] else #outOfBounds -> 0;
+    pm' = match iimap_get(dst_to_cap, fwd_primal(fwd, ov)) {
+      #some(cp) -> iimap_set(pm, ov, cp),
+      #none -> pm,
+    };
+  }.pm;
+  pb_map = loop i {
+    initial .pbm = iimap_new();
+    while i < caps.pb_keys.len;
+    nid = caps.pb_keys[i] else #outOfBounds -> 0;
+    pbm' = match iimap_get(fwd.node_pullbacks, nid) {
+      #none -> pbm,
+      #some(dpb) -> match iimap_get(dst_to_cap, dpb) { #some(cp) -> iimap_set(pbm, nid, cp), #none -> pbm },
+    };
+  }.pbm;
+  (st with { builder = ro.b }, ro.rid, ro.params, RevCtx(rev_rid: ro.rid, primal_map:, pb_map:))
+}
+
+/// Records one source primal `orig_v` into the minimal capture set when defined in [fwd].
+///
+/// ## Params
+/// - [fwd]: forward region state.
+/// - [orig_v]: source `ValueId`.
+/// - [seen]: deduplication set over destination `ValueId`s.
+/// - [cap_vals]: capture `ValueId` list.
+/// - [primal_keys]: source primal key list.
+///
+/// ## Returns
+/// Updated `(seen, cap_vals, primal_keys)`.
+local push_primal_cap(
+  fwd: FwdRegionState,
+  orig_v: int,
+  seen: IntIntMap,
+  cap_vals: [int],
+  primal_keys: [int],
+) -> (IntIntMap, [int], [int]) = match iimap_get(fwd.local_primals, orig_v) {
+  #none -> (seen, cap_vals, primal_keys),
+  #some(dst_v) -> {
+    pk2 = primal_keys.push(orig_v);
+    if iimap_contains(seen, dst_v) { (seen, cap_vals, pk2) } else {
+      (iimap_set(seen, dst_v, 1), cap_vals.push(dst_v), pk2)
+    }
+  },
+};
+
+/// Applies [push_primal_cap] to every value in [vids], in order.
+///
+/// ## Params
+/// - [fwd]: completed forward state.
+/// - [vids]: original `ValueId`s whose primals may be captured.
+/// - [seen]: forward `ValueId`s already captured.
+/// - [cap_vals]: captured forward `ValueId`s so far.
+/// - [primal_keys]: original `ValueId`s with a captured primal so far.
+///
+/// ## Returns
+/// Updated `(seen, cap_vals, primal_keys)`.
+local push_primal_caps(
+  fwd: FwdRegionState,
+  vids: [int],
+  seen: IntIntMap,
+  cap_vals: [int],
+  primal_keys: [int],
+) -> (IntIntMap, [int], [int]) {
+  res = loop j {
+    initial .se = seen;
+    initial .cv = cap_vals;
+    initial .pk = primal_keys;
+    while j < vids.len;
+    step = push_primal_cap(fwd, vids[j] else #outOfBounds -> 0, se, cv, pk);
+    se' = step[0];
+    cv' = step[1];
+    pk' = step[2];
+  };
+  (res.se, res.cv, res.pk)
+}
+
+/// Collects the minimal set of forward primals and child pullbacks needed by reverse rules.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_nodes]: original region `NodeId` slice.
+/// - [fwd]: completed forward state.
+///
+/// ## Returns
+/// Deduplicated [PbCaptures].
+local collect_pb_captures(st: VjpState, orig_nodes: [int], fwd: FwdRegionState) -> PbCaptures {
+  res = loop i {
+    initial seen = iimap_new();
+    initial .cap_vals: [int] = [];
+    initial .primal_keys: [int] = [];
+    initial .pb_keys: [int] = [];
+    while i < orig_nodes.len;
+    nid = orig_nodes[i] else #outOfBounds -> 0;
+    // Capture any child pullback or tape produced for `nid`.
+    p1 = match iimap_get(fwd.node_pullbacks, nid) {
+      #none -> (seen, cap_vals, pb_keys),
+      #some(dpb) -> {
+        pk = pb_keys.push(nid);
+        if iimap_contains(seen, dpb) { (seen, cap_vals, pk) } else {
+          (iimap_set(seen, dpb, 1), cap_vals.push(dpb), pk)
+        }
+      },
+    };
+    nd = st.src.nodes[nid] else #outOfBounds -> empty_node();
+    ins: [int] = match zir_node_inputs(st.src, nid) { #some(xs) -> xs, #none -> [] };
+    outs: [int] = match zir_node_outputs(st.src, nid) { #some(xs) -> xs, #none -> [] };
+    // Capture primal inputs (and outputs for `Pow`/math calls) only when reverse rules need them.
+    p2 = match nd.kind {
+      #prim(op) -> if prim_needs_primal_inputs(op) {
+        s_in = push_primal_caps(fwd, ins, p1[0], p1[1], primal_keys);
+        match op { #pow -> push_primal_caps(fwd, outs, s_in[0], s_in[1], s_in[2]), _ -> s_in }
+      } else { (p1[0], p1[1], primal_keys) },
+      #apply(target) -> match target {
+        #direct(fid) -> match jvp_math_catalog_lookup_func(st.config.math, fid) {
+          #some(_) -> {
+            s_in = push_primal_caps(fwd, ins, p1[0], p1[1], primal_keys);
+            push_primal_caps(fwd, outs, s_in[0], s_in[1], s_in[2])
+          },
+          #none -> (p1[0], p1[1], primal_keys),
+        },
+        #indirect -> (p1[0], p1[1], primal_keys),
+      },
+      _ -> (p1[0], p1[1], primal_keys),
+    };
+    seen' = p2[0];
+    cap_vals' = p2[1];
+    primal_keys' = p2[2];
+    pb_keys' = p1[2];
+  };
+  PbCaptures(cap_vals: res.cap_vals, primal_keys: res.primal_keys, pb_keys: res.pb_keys)
+}
+
+/// Returns `true` iff reverse-mode adjoint emission for [op] reads primal input values.
+///
+/// ## Params
+/// - [op]: primitive opcode.
+///
+/// ## Returns
+/// `true` for `Mul`, `Div`, `Pow`, `Abs`, and primal-shape-dependent array ops.
+local prim_needs_primal_inputs(op: PrimOp) -> bool = match op {
+  #mul -> true,
+  #div -> true,
+  #pow -> true,
+  #abs -> true,
+  #arrayGet -> true,
+  #arraySet -> true,
+  #arrayPop -> true,
+  #arrayConcat -> true,
+  #arraySlice -> true,
+  _ -> false,
+};

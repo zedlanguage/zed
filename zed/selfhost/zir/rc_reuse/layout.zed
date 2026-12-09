@@ -1,0 +1,95 @@
+//! Static heap allocation layout classes for Perceus in-place reuse: `ReuseSizeClass`, `ReuseLayout`, and
+//! their size-class and compatibility helpers.
+//!
+//! Mirrors: crates/zed-zir/src/rc_reuse.rs (`ReuseSizeClass`, `ReuseLayout`, `impl ReuseLayout`).
+//!
+//! Reference: A. Reinking, N. Xie, L. de Moura, and D. Leijen, "Perceus: Garbage Free Reference Counting with
+//! Reuse", PLDI 2021, DOI `10.1145/3453483.3454032`, Section 2.3.
+//!
+//! This unit imports nothing, so `zir.prim_meta_reuse` can use [ReuseLayout] while
+//! `zir.rc_reuse.layout_infer` uses `zir.prim_meta_reuse`.
+
+/// Runtime byte-layout equivalence class matching the runtime's `object_layout`.
+///
+/// ## Variants
+/// - [#wordSeq]: Contiguous header plus `n` words (`Tuple`, `Array`, 1-word `AtomPayload`).
+/// - [#closureWords]: Contiguous header, function pointer, and `n` capture words (`Closure`).
+/// - [#range]: Fixed header plus range body (`ObjTag::Range`).
+type ReuseSizeClass = #wordSeq(int) | #closureWords(int) | #range;
+
+/// Statically known heap allocation layout for Perceus reuse pairing.
+///
+/// ## Variants
+/// - [#tuple]: Fixed-arity tuple of `arity` words (`ObjTag::Tuple`).
+/// - [#array]: Fixed-length array allocation of `len` words (`ObjTag::Array`).
+/// - [#atomPayload]: Single-payload failure or variant atom (`ObjTag::AtomPayload`, `cap = 1`).
+/// - [#closure]: Closure carrying `capture_count` environment words (`ObjTag::Closure`).
+/// - [#range]: Fixed-size integer range allocation (`ObjTag::Range`).
+type ReuseLayout = #tuple(int) | #array(int) | #atomPayload | #closure(int) | #range;
+
+/// Returns the runtime allocation size class of [layout] (Rust `ReuseLayout::size_class`).
+///
+/// ## Params
+/// - [layout]: Allocation layout.
+///
+/// ## Returns
+/// The [ReuseSizeClass] the runtime allocator uses for [layout].
+reuse_size_class(layout: ReuseLayout) -> ReuseSizeClass = match layout {
+  // Tuples and arrays share the plain word-sequence body.
+  #tuple(n) -> #wordSeq(n),
+  #array(n) -> #wordSeq(n),
+  // A payload atom stores exactly one word.
+  #atomPayload -> #wordSeq(1),
+  #closure(n) -> #closureWords(n),
+  #range -> #range,
+};
+
+/// Encodes [layout] as a distinct integer, used for equality tests and as a map key in place of the Rust
+/// derived `Ord` (only lookups by key are needed, never ordered iteration).
+///
+/// ## Params
+/// - [layout]: Allocation layout.
+///
+/// ## Returns
+/// `8 * n + tag` for the sized variants, and a fixed small code for the unsized ones.
+reuse_layout_key(layout: ReuseLayout) -> int = match layout {
+  // The low three bits hold the variant; sizes are non-negative, so the code is one-to-one.
+  #tuple(n) -> n * 8,
+  #array(n) -> n * 8 + 1,
+  #atomPayload -> 2,
+  #closure(n) -> n * 8 + 3,
+  #range -> 4,
+};
+
+/// Encodes [sc] as a distinct integer map key (Rust derived `Ord` on [ReuseSizeClass]).
+///
+/// ## Params
+/// - [sc]: Size class.
+///
+/// ## Returns
+/// `4 * n + tag` for the sized variants, `2` for `#range`.
+reuse_size_class_key(sc: ReuseSizeClass) -> int = match sc {
+  #wordSeq(n) -> n * 4,
+  #closureWords(n) -> n * 4 + 1,
+  #range -> 2,
+};
+
+/// Returns `true` when [a] and [b] have the same runtime allocation layout (Rust
+/// `ReuseLayout::is_compatible`).
+///
+/// ## Params
+/// - [a]: First layout.
+/// - [b]: Second layout.
+///
+/// ## Returns
+/// `true` iff both size classes are equal word sequences, equal closure sizes, or both ranges.
+reuse_layout_is_compatible(a: ReuseLayout, b: ReuseLayout) -> bool = match (
+  reuse_size_class(a),
+  reuse_size_class(b),
+) {
+  (#wordSeq(x), #wordSeq(y)) -> x == y,
+  (#closureWords(x), #closureWords(y)) -> x == y,
+  (#range, #range) -> true,
+  // Mixed classes never share an allocation.
+  _ -> false,
+};

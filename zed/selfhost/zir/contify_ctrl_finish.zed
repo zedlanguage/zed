@@ -1,0 +1,136 @@
+//! Finish-frame handling for the contification rewriter: emits the deferred `Lambda`, `Gamma`, `Theta`,
+//! `ElseHandle`, and loop `Theta` nodes once their child regions are lowered, and delivers their outputs.
+//!
+//! Mirrors: crates/zed-zir/src/contify_ctrl.rs (the `impl Rewriter` methods `finish_work_frame`,
+//! `finish_else_handle`, `finish_theta_loop`) and crates/zed-zir/src/contify_region_ops.rs
+//! (`deliver_outputs`, placed here because it calls `apply_region_finish`).
+
+import zir.builder_emit.{
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_theta,
+};
+
+import zir.contify_dispatch.{rewriter_apply_region_finish};
+
+import zir.contify_region_ops.{rewriter_bind_old_outputs, rewriter_deliver_to_parent_tail};
+
+import zir.contify_rewrite_types.{
+  DeliverTarget,
+  ElseHandleFinish,
+  FinishFrame,
+  Rewriter,
+  ThetaLoopFinish,
+  rewriter_record,
+  rewriter_restore_to,
+  rewriter_set_region_results,
+};
+
+import zir.arr.{slice_ints};
+
+import zir.ir_ids.{ValueId};
+
+/// Routes the outputs [vals] of a finished node to [deliver].
+rewriter_deliver_outputs(rw: Rewriter, deliver: DeliverTarget, vals: [ValueId]) -> Rewriter = match deliver {
+  #bindOldNode(nid) -> rewriter_bind_old_outputs(rw, nid, vals),
+  #parentTail -> rewriter_deliver_to_parent_tail(rw, vals),
+  #finish(fin) -> rewriter_apply_region_finish(rw, fin, vals),
+};
+
+/// Emits the node deferred by [frame] and delivers or binds its outputs; failures are recorded and yield
+/// empty outputs.
+rewriter_finish_work_frame(rw: Rewriter, frame: FinishFrame) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  match frame {
+    #lambda(lf) -> {
+      (rw1, out) = match builder_emit_lambda(
+        rw.builder,
+        lf.dst_region,
+        lf.body_rid,
+        lf.param_count,
+        lf.result_count,
+        lf.captures,
+        lf.fact,
+        lf.span,
+      ) {
+        #err(e) -> (rewriter_record(rw, e), 0),
+        (b1, _nid, v) -> (rw with { builder = b1 }, v),
+      };
+      rewriter_bind_old_outputs(rw1, lf.old_node, empty_vals.push(out))
+    },
+    #gamma(gf) -> {
+      (rw1, outs) = match builder_emit_gamma(
+        rw.builder,
+        gf.dst_region,
+        gf.pred,
+        gf.forwarded,
+        gf.branches,
+        gf.out_facts,
+        gf.span,
+      ) {
+        #err(e) -> (rewriter_record(rw, e), empty_vals),
+        (b1, _nid, vs) -> (rw with { builder = b1 }, vs),
+      };
+      rewriter_deliver_outputs(rw1, gf.deliver, outs)
+    },
+    #theta(tf) -> {
+      (rw1, outs) = match builder_emit_theta(
+        rw.builder,
+        tf.dst_region,
+        tf.body_rid,
+        tf.carried,
+        tf.out_facts,
+        tf.span,
+      ) {
+        #err(e) -> (rewriter_record(rw, e), empty_vals),
+        (b1, _nid, vs) -> (rw with { builder = b1 }, vs),
+      };
+      rewriter_bind_old_outputs(rw1, tf.old_node, outs)
+    },
+    #elseHandle(eh) -> rewriter_finish_else_handle(rw, eh),
+    #thetaLoop(tl) -> rewriter_finish_theta_loop(rw, tl),
+    #deliverDirectBranch(dst_region, vals) -> rewriter_set_region_results(rw, dst_region, vals),
+    #restoreUndo(mark) -> rewriter_restore_to(rw, mark),
+  }
+}
+
+/// Emits a deferred `ElseHandle`; a tail-capturing one delivers its outputs to the parent tail, any other
+/// binds them to the source node's outputs.
+local rewriter_finish_else_handle(rw: Rewriter, eh: ElseHandleFinish) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  (rw1, outs) = match builder_emit_else_handle(
+    rw.builder,
+    eh.dst_region,
+    eh.body_rid,
+    eh.arms,
+    eh.default_arm,
+    eh.forwarded,
+    eh.out_facts,
+    eh.span,
+  ) {
+    #err(e) -> (rewriter_record(rw, e), empty_vals),
+    (b1, _nid, vs) -> (rw with { builder = b1 }, vs),
+  };
+  if eh.is_tail_capture { rewriter_deliver_to_parent_tail(rw1, outs) } else {
+    rewriter_bind_old_outputs(rw1, eh.old_node, outs)
+  }
+}
+
+/// Emits a deferred loop `Theta` and delivers its trailing `tl.outer_count` outputs (the outer-exit part).
+local rewriter_finish_theta_loop(rw: Rewriter, tl: ThetaLoopFinish) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  (rw1, outs) = match builder_emit_theta(
+    rw.builder,
+    tl.dst_region,
+    tl.theta_body,
+    tl.init_carried,
+    tl.carried_facts,
+    tl.span,
+  ) {
+    #err(e) -> (rewriter_record(rw, e), empty_vals),
+    (b1, _nid, vs) -> (rw with { builder = b1 }, vs),
+  };
+  offset = if outs.len > tl.outer_count { outs.len - tl.outer_count } else { 0 };
+  rewriter_deliver_outputs(rw1, tl.deliver, slice_ints(outs, offset, outs.len))
+}

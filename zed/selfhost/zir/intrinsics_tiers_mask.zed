@@ -1,0 +1,271 @@
+//! Exhaustive required-feature bitmasks per `(TargetArch, IntrinsicId)` (`zir.intrinsics_tiers_mask`).
+//!
+//! Mirrors: crates/zed-zir/src/intrinsics_tiers.rs (`required_feature_mask`, the five `required_<arch>_mask`
+//! functions, and `CpuTierSpec::supports_intrinsic`) in pure `SyntaxMode::DotAssign`, with one wildcard-free
+//! `match` arm per intrinsic exactly as in Rust.
+
+import zir.intrinsics.{
+  IntrinsicId,
+  cpu_feat_aes,
+  cpu_feat_arm_aes,
+  cpu_feat_arm_crc32,
+  cpu_feat_arm_dotprod,
+  cpu_feat_arm_pmull,
+  cpu_feat_arm_sha2,
+  cpu_feat_arm_vfpv4_neon,
+  cpu_feat_avx2,
+  cpu_feat_bmi1,
+  cpu_feat_fma,
+  cpu_feat_lzcnt,
+  cpu_feat_neon,
+  cpu_feat_pclmulqdq,
+  cpu_feat_popcnt,
+  cpu_feat_rv_fpu,
+  cpu_feat_rv_zbb,
+  cpu_feat_sha,
+  cpu_feat_sse2,
+  cpu_feat_sse41,
+  cpu_feat_sse42,
+  cpu_feat_wasm_simd128,
+};
+
+import zir.intrinsics_tiers.{CpuTierSpec, TargetArch};
+
+import num.int.convert.{U64_MAX};
+
+/// Required x86-64 capability bitmask for [id].
+///
+/// Mirrors `intrinsics_tiers.rs::required_x86_64_mask` arm for arm (`U64_MAX` marks no native lowering).
+///
+/// ## Params
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// `cpu_feat` bitmask, `0` when always available, or `U64_MAX` when unsupported.
+local required_x86_64_mask(id: IntrinsicId) -> int {
+  match id {
+    #bitPopcount -> cpu_feat_popcnt(),
+    #bitClz -> cpu_feat_lzcnt(),
+    #bitCtz -> cpu_feat_bmi1(),
+    #bitRotl -> 0,
+    #bitRotr -> 0,
+    #bitBswap -> 0,
+    #bitBitreverse -> 0,
+    #mathSqrt -> cpu_feat_sse2(),
+    #mathFma -> cpu_feat_fma(),
+    #mathAbs -> cpu_feat_sse2(),
+    #mathFloor -> cpu_feat_sse41(),
+    #mathCeil -> cpu_feat_sse41(),
+    #mathTrunc -> cpu_feat_sse41(),
+    #mathRoundEven -> cpu_feat_sse41(),
+    #mathCopysign -> cpu_feat_sse2(),
+    #mathMinIeee -> cpu_feat_sse2(),
+    #mathMaxIeee -> cpu_feat_sse2(),
+    #cryptoCrc32cStep -> cpu_feat_sse42(),
+    #cryptoAesEncRound -> cpu_feat_aes(),
+    #cryptoAesDecRound -> cpu_feat_aes(),
+    #cryptoSha256Compress -> cpu_feat_sha(),
+    #cryptoClmul -> cpu_feat_pclmulqdq(),
+    #bytesMemchr -> cpu_feat_avx2(),
+    #bytesUtf8Validate -> cpu_feat_avx2(),
+    #simdSwizzleU8x16 -> cpu_feat_sse41(),
+    #simdDotI8 -> cpu_feat_avx2(),
+  }
+}
+
+/// Required AArch64 capability bitmask for [id].
+///
+/// Mirrors `intrinsics_tiers.rs::required_aarch64_mask` arm for arm (`U64_MAX` marks no native lowering).
+///
+/// ## Params
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// `cpu_feat` bitmask, `0` when always available, or `U64_MAX` when unsupported.
+local required_aarch64_mask(id: IntrinsicId) -> int {
+  match id {
+    #bitPopcount -> cpu_feat_neon(),
+    #bitClz -> cpu_feat_neon(),
+    #bitCtz -> cpu_feat_neon(),
+    #bitRotl -> cpu_feat_neon(),
+    #bitRotr -> cpu_feat_neon(),
+    #bitBswap -> cpu_feat_neon(),
+    #bitBitreverse -> cpu_feat_neon(),
+    #mathSqrt -> cpu_feat_neon(),
+    #mathFma -> cpu_feat_neon(),
+    #mathAbs -> cpu_feat_neon(),
+    #mathFloor -> cpu_feat_neon(),
+    #mathCeil -> cpu_feat_neon(),
+    #mathTrunc -> cpu_feat_neon(),
+    #mathRoundEven -> cpu_feat_neon(),
+    #mathCopysign -> cpu_feat_neon(),
+    #mathMinIeee -> cpu_feat_neon(),
+    #mathMaxIeee -> cpu_feat_neon(),
+    #cryptoCrc32cStep -> cpu_feat_arm_crc32(),
+    #cryptoAesEncRound -> cpu_feat_arm_aes(),
+    #cryptoAesDecRound -> cpu_feat_arm_aes(),
+    #cryptoSha256Compress -> cpu_feat_arm_sha2(),
+    #cryptoClmul -> cpu_feat_arm_pmull(),
+    #bytesMemchr -> cpu_feat_neon(),
+    #bytesUtf8Validate -> cpu_feat_neon(),
+    #simdSwizzleU8x16 -> cpu_feat_neon(),
+    #simdDotI8 -> cpu_feat_arm_dotprod(),
+  }
+}
+
+/// Required soft-float ARM capability bitmask for [id].
+///
+/// Mirrors `intrinsics_tiers.rs::required_arm_softfp_mask` arm for arm (`U64_MAX` marks no native lowering).
+///
+/// ## Params
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// `cpu_feat` bitmask, `0` when always available, or `U64_MAX` when unsupported.
+local required_arm_softfp_mask(id: IntrinsicId) -> int {
+  match id {
+    #bitPopcount -> cpu_feat_arm_vfpv4_neon(),
+    #bitClz -> 0,
+    #bitCtz -> 0,
+    #bitRotl -> 0,
+    #bitRotr -> 0,
+    #bitBswap -> 0,
+    #bitBitreverse -> 0,
+    #mathSqrt -> cpu_feat_arm_vfpv4_neon(),
+    #mathFma -> cpu_feat_arm_vfpv4_neon(),
+    #mathAbs -> cpu_feat_arm_vfpv4_neon(),
+    #mathFloor -> cpu_feat_arm_vfpv4_neon(),
+    #mathCeil -> cpu_feat_arm_vfpv4_neon(),
+    #mathTrunc -> cpu_feat_arm_vfpv4_neon(),
+    #mathRoundEven -> cpu_feat_arm_vfpv4_neon(),
+    #mathCopysign -> cpu_feat_arm_vfpv4_neon(),
+    #mathMinIeee -> cpu_feat_arm_vfpv4_neon(),
+    #mathMaxIeee -> cpu_feat_arm_vfpv4_neon(),
+    #cryptoCrc32cStep -> U64_MAX,
+    #cryptoAesEncRound -> U64_MAX,
+    #cryptoAesDecRound -> U64_MAX,
+    #cryptoSha256Compress -> U64_MAX,
+    #cryptoClmul -> U64_MAX,
+    #bytesMemchr -> cpu_feat_arm_vfpv4_neon(),
+    #bytesUtf8Validate -> cpu_feat_arm_vfpv4_neon(),
+    #simdSwizzleU8x16 -> cpu_feat_arm_vfpv4_neon(),
+    #simdDotI8 -> cpu_feat_arm_vfpv4_neon(),
+  }
+}
+
+/// Required wasm32 capability bitmask for [id].
+///
+/// Mirrors `intrinsics_tiers.rs::required_wasm32_mask` arm for arm (`U64_MAX` marks no native lowering).
+///
+/// ## Params
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// `cpu_feat` bitmask, `0` when always available, or `U64_MAX` when unsupported.
+local required_wasm32_mask(id: IntrinsicId) -> int {
+  match id {
+    #bitPopcount -> 0,
+    #bitClz -> 0,
+    #bitCtz -> 0,
+    #bitRotl -> 0,
+    #bitRotr -> 0,
+    #bitBswap -> U64_MAX,
+    #bitBitreverse -> U64_MAX,
+    #mathSqrt -> 0,
+    #mathFma -> U64_MAX,
+    #mathAbs -> 0,
+    #mathFloor -> 0,
+    #mathCeil -> 0,
+    #mathTrunc -> 0,
+    #mathRoundEven -> 0,
+    #mathCopysign -> 0,
+    #mathMinIeee -> 0,
+    #mathMaxIeee -> 0,
+    #cryptoCrc32cStep -> U64_MAX,
+    #cryptoAesEncRound -> U64_MAX,
+    #cryptoAesDecRound -> U64_MAX,
+    #cryptoSha256Compress -> U64_MAX,
+    #cryptoClmul -> U64_MAX,
+    #bytesMemchr -> cpu_feat_wasm_simd128(),
+    #bytesUtf8Validate -> cpu_feat_wasm_simd128(),
+    #simdSwizzleU8x16 -> cpu_feat_wasm_simd128(),
+    #simdDotI8 -> cpu_feat_wasm_simd128(),
+  }
+}
+
+/// Required RISC-V 64 capability bitmask for [id].
+///
+/// Mirrors `intrinsics_tiers.rs::required_riscv64_mask` arm for arm (`U64_MAX` marks no native lowering).
+///
+/// ## Params
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// `cpu_feat` bitmask, `0` when always available, or `U64_MAX` when unsupported.
+local required_riscv64_mask(id: IntrinsicId) -> int {
+  match id {
+    #bitPopcount -> cpu_feat_rv_zbb(),
+    #bitClz -> cpu_feat_rv_zbb(),
+    #bitCtz -> cpu_feat_rv_zbb(),
+    #bitRotl -> cpu_feat_rv_zbb(),
+    #bitRotr -> cpu_feat_rv_zbb(),
+    #bitBswap -> cpu_feat_rv_zbb(),
+    #bitBitreverse -> cpu_feat_rv_zbb(),
+    #mathSqrt -> cpu_feat_rv_fpu(),
+    #mathFma -> cpu_feat_rv_fpu(),
+    #mathAbs -> cpu_feat_rv_fpu(),
+    #mathFloor -> U64_MAX,
+    #mathCeil -> U64_MAX,
+    #mathTrunc -> U64_MAX,
+    #mathRoundEven -> U64_MAX,
+    #mathCopysign -> cpu_feat_rv_fpu(),
+    #mathMinIeee -> cpu_feat_rv_fpu(),
+    #mathMaxIeee -> cpu_feat_rv_fpu(),
+    #cryptoCrc32cStep -> U64_MAX,
+    #cryptoAesEncRound -> U64_MAX,
+    #cryptoAesDecRound -> U64_MAX,
+    #cryptoSha256Compress -> U64_MAX,
+    #cryptoClmul -> U64_MAX,
+    #bytesMemchr -> U64_MAX,
+    #bytesUtf8Validate -> U64_MAX,
+    #simdSwizzleU8x16 -> U64_MAX,
+    #simdDotI8 -> U64_MAX,
+  }
+}
+
+/// Exhaustive wildcard-free required feature bitmask per `(TargetArch, IntrinsicId)`.
+///
+/// Returns `U64_MAX` when [arch] has no native instruction lowering and must fall back to the pure-Zed
+/// implementation body. Mirrors `intrinsics_tiers.rs::required_feature_mask`.
+///
+/// ## Params
+/// - [arch]: Target ISA family.
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// Required ISA capability bitmask, or `U64_MAX` when unsupported natively.
+required_feature_mask(arch: TargetArch, id: IntrinsicId) -> int {
+  // Dispatch to the per-ISA table, exactly as Rust's `match arch`.
+  match arch {
+    #x86_64 -> required_x86_64_mask(id),
+    #aarch64 -> required_aarch64_mask(id),
+    #armSoftfp -> required_arm_softfp_mask(id),
+    #wasm32 -> required_wasm32_mask(id),
+    #riscv64 -> required_riscv64_mask(id),
+  }
+}
+
+/// Returns `true` iff [tier]'s ISA and feature mask natively support [id].
+///
+/// Mirrors `CpuTierSpec::supports_intrinsic`.
+///
+/// ## Params
+/// - [tier]: Compiled CPU tier specification.
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// `true` iff `req != U64_MAX` and `(tier.req_mask & req) == req`.
+cpu_tier_supports_intrinsic(tier: CpuTierSpec, id: IntrinsicId) -> bool {
+  req = required_feature_mask(tier.arch, id);
+  req != U64_MAX && bitAnd(tier.req_mask, req) == req
+}

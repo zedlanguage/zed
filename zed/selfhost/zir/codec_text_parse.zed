@@ -1,0 +1,364 @@
+//! Iterative streaming S-expression parser for the canonical [ZirModule] text format.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_parse.rs (`decode_text_impl`, `parse_consts_section`,
+//! `parse_values_section`). Edge facts are parsed by `zir.codec_text_parse.facts_parse`, types by
+//! `zir.codec_text_parse.type_parse`, nodes by `zir.codec_text_parse_nodes`, regions and functions by
+//! `zir.codec_text_parse.regions_funcs`, and the module header and trailing sections by
+//! `zir.codec_text_parse.sections`.
+
+import zir.codec_text_lex.{
+  TextLexer,
+  text_lexer_ensure_eof,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_new,
+  text_lexer_next_atom,
+  text_lexer_parse_prefixed_id,
+  text_lexer_parse_u32,
+  text_lexer_peek_byte,
+  text_lexer_peek_rparen,
+};
+
+import zir.codec_text_lex_ext.{parse_const_val, text_lexer_next_string};
+
+import zir.codec_text_parse.facts_parse.{parse_edge_fact};
+
+import zir.codec_text_parse.frames.{expect_head};
+
+import zir.codec_text_parse.regions_funcs.{parse_funcs_section, parse_regions_section};
+
+import zir.codec_text_parse.sections.{parse_module_header, parse_trailing_sections};
+
+import zir.codec_text_parse_nodes.{parse_nodes_section};
+
+import zir.error.{CodecError};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ValueDef, ValueOrigin, ZirModule, zir_module_new};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.validate.{validate_module};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import num.error.{int_dec_str};
+
+/// Parses `(consts (c0 <const>) (c1 <const>) ...)` and appends the constants to [m]; ids must be dense.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(consts`.
+/// - [m]: Module receiving the constants.
+/// - [it]: Interner receiving atom and string names.
+///
+/// ## Returns
+/// `(lexer, module, interner)`, or `#err(CodecError)` with "expected const id cE, got cG" on a gap.
+local parse_consts_section(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  match expect_head(lex, "consts") {
+    #err(e) -> #err(e),
+    l1 -> {
+      st = loop {
+        initial .cur = l1;
+        initial .ints = it;
+        initial .consts = m.consts;
+        initial .expected = 0;
+        initial .done = false;
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while !done && ok;
+        (l2, is_rp) = text_lexer_peek_rparen(cur);
+        if is_rp {
+          cur' = l2;
+          done' = true;
+        } else {
+          one: (TextLexer, StringInterner, ConstVal) | #err(CodecError) = match text_lexer_expect_lparen(l2) {
+            #err(e) -> #err(e),
+            l3 -> match text_lexer_parse_prefixed_id(l3, "c") {
+              #err(e) -> #err(e),
+              (l4, got) -> if got != expected {
+                #err(
+                  text_lexer_err(
+                    l4,
+                    "expected const id c" ++ int_dec_str(expected) ++ ", got c" ++ int_dec_str(got),
+                  ),
+                )
+              } else {
+                match parse_const_val(l4, ints) {
+                  #err(e) -> #err(e),
+                  (l5, i5, val) -> match text_lexer_expect_rparen(l5) {
+                    #err(e) -> #err(e),
+                    l6 -> (l6, i5, val),
+                  },
+                }
+              },
+            },
+          };
+          match one {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (l7, i7, val) -> {
+              cur' = l7;
+              ints' = i7;
+              consts' = consts.push(val);
+              expected' = expected + 1;
+            },
+          };
+        };
+      };
+      if !st.ok { #err(st.err_val) } else {
+        match text_lexer_expect_rparen(st.cur) {
+          #err(e) -> #err(e),
+          l8 -> (l8, m with { consts = st.consts }, st.ints),
+        }
+      }
+    },
+  }
+}
+
+/// Parses `(origin param rN idx)` or `(origin output nN idx)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(origin`.
+///
+/// ## Returns
+/// `(lexer, origin)`, or `#err(CodecError)` with "unknown value origin `tok`" for another keyword.
+local parse_value_origin(lex: TextLexer) -> (TextLexer, ValueOrigin) | #err(CodecError) {
+  match expect_head(lex, "origin") {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_next_atom(l1) {
+      #err(e) -> #err(e),
+      (l2, kind) -> {
+        prefix = if kind == "param" { "r" } else { "n" };
+        if kind != "param" && kind != "output" {
+          #err(text_lexer_err(l2, "unknown value origin `" ++ kind ++ "`"))
+        } else {
+          match text_lexer_parse_prefixed_id(l2, prefix) {
+            #err(e) -> #err(e),
+            (l3, id) -> match text_lexer_parse_u32(l3) {
+              #err(e) -> #err(e),
+              (l4, index) -> match text_lexer_expect_rparen(l4) {
+                #err(e) -> #err(e),
+                l5 -> (l5, if kind == "param" { #regionParam(id, index) } else { #nodeOutput(id, index) }),
+              },
+            },
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Parses `(name "s")` or `(name none)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(name`.
+/// - [it]: Interner receiving the name.
+///
+/// ## Returns
+/// `(lexer, interner, name)`, or `#err(CodecError)`.
+local parse_value_name(lex: TextLexer, it: StringInterner) -> (
+  TextLexer,
+  StringInterner,
+  #none | #some(SymId),
+)
+  | #err(CodecError) {
+  match expect_head(lex, "name") {
+    #err(e) -> #err(e),
+    l1 -> {
+      (l2, pb) = text_lexer_peek_byte(l1);
+      got: (TextLexer, StringInterner, #none | #some(SymId)) | #err(CodecError) = if pb == #some(34) {
+        match text_lexer_next_string(l2) {
+          #err(e) -> #err(e),
+          (l3, s) -> {
+            (i3, sym) = interner_intern(it, s);
+            (l3, i3, #some(sym))
+          },
+        }
+      } else { match text_lexer_expect_kw(l2, "none") { #err(e) -> #err(e), l3 -> (l3, it, #none) } };
+      match got {
+        #err(e) -> #err(e),
+        (l4, i4, name) -> match text_lexer_expect_rparen(l4) { #err(e) -> #err(e), l5 -> (l5, i4, name) },
+      }
+    },
+  }
+}
+
+/// Parses one `(vK (region rN) (origin ...) (name ...) (fact ...))` entry; `K` must equal [expected].
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the entry's `(`.
+/// - [it]: Interner.
+/// - [expected]: Required value id.
+///
+/// ## Returns
+/// `(lexer, interner, value, fact)`, or `#err(CodecError)`.
+local parse_one_value(lex: TextLexer, it: StringInterner, expected: int) -> (
+  TextLexer,
+  StringInterner,
+  ValueDef,
+  EdgeFact,
+)
+  | #err(CodecError) {
+  head: (TextLexer, int) | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_parse_prefixed_id(l1, "v") {
+      #err(e) -> #err(e),
+      (l2, got) -> if got != expected {
+        #err(
+          text_lexer_err(l2, "expected value id v" ++ int_dec_str(expected) ++ ", got v" ++ int_dec_str(got)),
+        )
+      } else {
+        match expect_head(l2, "region") {
+          #err(e) -> #err(e),
+          l3 -> match text_lexer_parse_prefixed_id(l3, "r") {
+            #err(e) -> #err(e),
+            (l4, region) -> match text_lexer_expect_rparen(l4) { #err(e) -> #err(e), l5 -> (l5, region) },
+          },
+        }
+      },
+    },
+  };
+  match head {
+    #err(e) -> #err(e),
+    (l6, region) -> match parse_value_origin(l6) {
+      #err(e) -> #err(e),
+      (l7, origin) -> match parse_value_name(l7, it) {
+        #err(e) -> #err(e),
+        (l8, i8, name) -> match parse_edge_fact(l8, i8) {
+          #err(e) -> #err(e),
+          (l9, i9, fact) -> match text_lexer_expect_rparen(l9) {
+            #err(e) -> #err(e),
+            l10 -> (l10, i9, ValueDef(region:, origin:, name:), fact),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses `(values ...)` and appends the value definitions and their edge facts to [m]; ids must be dense.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(values`.
+/// - [m]: Module receiving the values.
+/// - [it]: Interner.
+///
+/// ## Returns
+/// `(lexer, module, interner)`, or `#err(CodecError)`.
+local parse_values_section(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  match expect_head(lex, "values") {
+    #err(e) -> #err(e),
+    l1 -> {
+      st = loop {
+        initial .cur = l1;
+        initial .ints = it;
+        initial .values = m.values;
+        initial .facts = m.edge_facts;
+        initial .expected = 0;
+        initial .done = false;
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while !done && ok;
+        (l2, is_rp) = text_lexer_peek_rparen(cur);
+        if is_rp {
+          cur' = l2;
+          done' = true;
+        } else {
+          match parse_one_value(l2, ints, expected) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (l3, i3, vd, fact) -> {
+              cur' = l3;
+              ints' = i3;
+              values' = values.push(vd);
+              facts' = facts.push(fact);
+              expected' = expected + 1;
+            },
+          };
+        };
+      };
+      if !st.ok { #err(st.err_val) } else {
+        match text_lexer_expect_rparen(st.cur) {
+          #err(e) -> #err(e),
+          l4 -> (l4, m with { values = st.values, edge_facts = st.facts }, st.ints),
+        }
+      }
+    },
+  }
+}
+
+/// Parses the module body sections in order: consts, values, nodes, regions, funcs, then trailing sections.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after the entry clause.
+/// - [m]: Module holding the entry.
+/// - [it]: Interner.
+///
+/// ## Returns
+/// `(lexer, module, interner)`, or `#err(CodecError)`.
+local parse_module_body(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  match parse_consts_section(lex, m, it) {
+    #err(e) -> #err(e),
+    (l1, m1, i1) -> match parse_values_section(l1, m1, i1) {
+      #err(e) -> #err(e),
+      (l2, m2, i2) -> match parse_nodes_section(l2, m2, i2) {
+        #err(e) -> #err(e),
+        (l3, m3, i3) -> match parse_regions_section(l3, m3) {
+          #err(e) -> #err(e),
+          (l4, m4) -> match parse_funcs_section(l4, m4, i3) {
+            #err(e) -> #err(e),
+            (l5, m5, i5) -> parse_trailing_sections(l5, m5, i5),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Decodes canonical ZIR text into a validated module.
+///
+/// ## Params
+/// - [input]: Whole text document.
+/// - [interner]: Interner receiving every decoded name.
+///
+/// ## Returns
+/// `(interner, module)`, or `#err(CodecError)` for a syntax error, trailing input, or `#validation(e)` when
+/// `zir.validate.validate_module` rejects the decoded module.
+decode_text_impl(input: Utf8String, interner: StringInterner) -> (StringInterner, ZirModule)
+  | #err(CodecError) {
+  match parse_module_header(text_lexer_new(input)) {
+    #err(e) -> #err(e),
+    (l1, entry) -> match parse_module_body(l1, zir_module_new() with { entry = entry }, interner) {
+      #err(e) -> #err(e),
+      (l2, m2, i2) -> match text_lexer_expect_rparen(l2) {
+        #err(e) -> #err(e),
+        l3 -> match text_lexer_ensure_eof(l3) {
+          #err(e) -> #err(e),
+          _ -> match validate_module(m2) { #err(ze) -> #err(#validation(ze)), #ok -> (i2, m2) },
+        },
+      },
+    },
+  }
+}

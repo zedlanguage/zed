@@ -1,0 +1,353 @@
+//! Region-frame entry and per-node digest computation for the iterative region-tree hasher.
+//!
+//! Mirrors `push_region_frame` and `hash_node` of `crates/zed-zir/src/hash_region.rs` in pure
+//! `SyntaxMode::DotAssign`. Each helper takes the [RegionHasher] by value and returns the updated state.
+//!
+//! Mirrors: crates/zed-zir/src/hash_region.rs.
+
+import zir.error.{ZirError};
+
+import zir.hash.captures_topo.{topo_order_region};
+
+import zir.hash.util.{module_fact, module_inputs, module_outputs};
+
+import zir.hash_facts.{NodeHashCtx, hash_node_kind};
+
+import zir.hash_facts_core.{hash_edge_fact};
+
+import zir.hash_region_state.{
+  HashFrame,
+  LiveTag,
+  RegionHasher,
+  TreeHashArgs,
+  hash_opt_keypath,
+  lookup_scoped_value,
+};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.remap_hash.{hash_node_remap};
+
+import ds.id.{set_bool};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Domain tag opening every region-parameter value digest (`TAG_PARAM`).
+///
+/// ## Returns
+/// Constant `0x30`.
+local tag_param() -> int {
+  48
+}
+
+/// Domain tag opening every node digest (`TAG_NODE`).
+///
+/// ## Returns
+/// Constant `0x40`.
+local tag_node() -> int {
+  64
+}
+
+/// Domain tag opening every node-output value digest (`TAG_OUTPUT`).
+///
+/// ## Returns
+/// Constant `0x50`.
+local tag_output() -> int {
+  80
+}
+
+/// Hashes and memoizes the parameter digests of the active region, then returns the updated value-digest map.
+///
+/// ## Params
+/// - [rh]: Hasher state with the active region already marked active at [depth].
+/// - [params]: Parameter `ValueId`s of the active region.
+/// - [depth]: Canonical nesting depth of the active region.
+///
+/// ## Returns
+/// Hasher with every parameter digest recorded.
+///
+/// ## Fails
+/// - `#valueOutOfBounds` or `#scopeViolation` from fact lookup or keypath hashing.
+local hash_region_params(rh: RegionHasher, params: [ValueId], depth: int) -> RegionHasher | #err(ZirError) {
+  res = loop idx {
+    initial .st = rh;
+    initial .ok = true;
+    initial .err_v: ZirError = #regionCycle([]);
+    while ok && idx < params.len;
+    param_vid = params[idx] else #outOfBounds -> -1;
+    match module_fact(st.module, param_vid) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = e;
+      },
+      fact -> {
+        h0 = hasher_new(#zir).write_tag(tag_param()).write_u32(depth).write_u32(idx);
+        h1 = hash_edge_fact(h0, fact, st.interner, st.region_depths);
+        match hash_opt_keypath(st, h1, param_vid) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          h2 -> {
+            st' = st with { value_digests = st.value_digests.set(param_vid, h2.finish) };
+          },
+        };
+      },
+    };
+  };
+  if res.ok { res.st } else { #err(res.err_v) }
+}
+
+/// Opens region [rid] at [depth]: marks it active, hashes its parameters, orders its nodes, and pushes a
+/// [HashFrame].
+///
+/// Mirrors `crates/zed-zir/src/hash_region.rs::RegionHasher::push_region_frame`.
+///
+/// ## Params
+/// - [rh]: Hasher state.
+/// - [rid]: Region to open.
+/// - [depth]: Canonical nesting depth of [rid].
+/// - [stack]: Current frame stack.
+///
+/// ## Returns
+/// `(updated hasher, stack with the new frame on top)`.
+///
+/// ## Fails
+/// - `#regionOutOfBounds` when [rid] is not a module region.
+/// - `#regionCycle` when [rid] is already open.
+/// - Any error from parameter hashing or topological ordering.
+push_region_frame(rh: RegionHasher, rid: RegionId, depth: int, stack: [HashFrame]) -> (
+  RegionHasher,
+  [HashFrame],
+)
+  | #err(ZirError) {
+  match rh.module.regions[rid] {
+    #outOfBounds -> #err(#regionOutOfBounds(rid, rh.module.regions.len)),
+    reg -> {
+      active = rh.active_region[rid] else #outOfBounds -> false;
+      if active { #err(#regionCycle([rid])) } else {
+        // Mark the region open before hashing parameters so their facts see its depth.
+        opened = rh with {
+          active_region = set_bool(rh.active_region, rid, true),
+          region_depths = rh.region_depths.set(rid, depth),
+        };
+        match hash_region_params(opened, reg.params, depth) {
+          #err(e) -> #err(e),
+          st -> match topo_order_region(
+            st.module,
+            rid,
+            reg,
+            st.keypath_index,
+            st.control_capture_deps,
+            st.local_pos,
+          ) {
+            #err(e) -> #err(e),
+            (order, lp) -> (
+              st with { local_pos = lp },
+              stack.push(HashFrame(rid:, depth:, order:, cursor: 0, child_idx: 0)),
+            ),
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Writes the optional live-walk slot of [nid] into [h].
+///
+/// ## Params
+/// - [h]: Hasher to extend.
+/// - [live_tag]: Optional live-walk tags.
+/// - [nid]: Node being hashed.
+///
+/// ## Returns
+/// [h] unchanged when [live_tag] is `#none`, otherwise extended with an option-framed slot.
+local hash_live_slot(h: FramedHasher, live_tag: #none | #some(LiveTag), nid: NodeId) -> FramedHasher {
+  match live_tag {
+    #none -> h,
+    #some(tag) -> {
+      seen = tag.visited[nid] else #outOfBounds -> -1;
+      // Only nodes stamped by the current live walk carry a slot; all others hash as `None`.
+      if seen == tag.stamp {
+        slot = tag.slots[nid] else #outOfBounds -> 0;
+        h.write_option(true, hh -> hh.write_u32(slot))
+      } else { h.write_option(false, hn -> hn) }
+    },
+  }
+}
+
+/// Writes the in-scope digests of [inputs] into [h].
+///
+/// ## Params
+/// - [rh]: Hasher state.
+/// - [h]: Hasher to extend.
+/// - [inputs]: Input `ValueId`s of [nid].
+/// - [nid]: Node being hashed.
+/// - [node_region]: Region containing [nid].
+///
+/// ## Returns
+/// Extended [FramedHasher].
+///
+/// ## Fails
+/// - `#scopeViolation` when an input is not in scope.
+local hash_node_inputs(
+  rh: RegionHasher,
+  h: FramedHasher,
+  inputs: [ValueId],
+  nid: NodeId,
+  node_region: RegionId,
+) -> FramedHasher | #err(ZirError) {
+  res = loop i {
+    initial .hh = h.write_u64(inputs.len);
+    initial .bad = -1;
+    while bad < 0 && i < inputs.len;
+    inp = inputs[i] else #outOfBounds -> -1;
+    match lookup_scoped_value(rh, inp) {
+      #none -> {
+        bad' = i;
+      },
+      #some(d) -> {
+        hh' = hh.write_digest(d);
+      },
+    };
+  };
+  if res.bad < 0 { res.hh } else {
+    inp = inputs[res.bad] else #outOfBounds -> -1;
+    def_region = match rh.module.values[inp] { #outOfBounds -> node_region, v -> v.region };
+    #err(#scopeViolation(inp, def_region, node_region, #some(nid)))
+  }
+}
+
+/// Writes the facts and keypaths of [outputs] into [h].
+///
+/// ## Params
+/// - [rh]: Hasher state.
+/// - [h]: Hasher to extend.
+/// - [outputs]: Output `ValueId`s of the node.
+///
+/// ## Returns
+/// Extended [FramedHasher].
+///
+/// ## Fails
+/// - `#valueOutOfBounds` or `#scopeViolation` from fact lookup or keypath hashing.
+local hash_node_output_facts(rh: RegionHasher, h: FramedHasher, outputs: [ValueId]) -> FramedHasher
+  | #err(ZirError) {
+  res = loop i {
+    initial .hh = h.write_u64(outputs.len);
+    initial .ok = true;
+    initial .err_v: ZirError = #regionCycle([]);
+    while ok && i < outputs.len;
+    out_vid = outputs[i] else #outOfBounds -> -1;
+    match module_fact(rh.module, out_vid) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = e;
+      },
+      fact -> match hash_opt_keypath(rh, hash_edge_fact(hh, fact, rh.interner, rh.region_depths), out_vid) {
+        #err(e) -> {
+          ok' = false;
+          err_v' = e;
+        },
+        h2 -> {
+          hh' = h2;
+        },
+      },
+    };
+  };
+  if res.ok { res.hh } else { #err(res.err_v) }
+}
+
+/// Records the per-output value digests derived from node digest [nd].
+///
+/// ## Params
+/// - [rh]: Hasher state.
+/// - [nd]: Finished node digest.
+/// - [outputs]: Output `ValueId`s of the node.
+///
+/// ## Returns
+/// Hasher with every output digest recorded.
+local record_output_digests(rh: RegionHasher, nd: Digest, outputs: [ValueId]) -> RegionHasher {
+  vd = loop slot {
+    initial .acc = rh.value_digests;
+    while slot < outputs.len;
+    out_vid = outputs[slot] else #outOfBounds -> -1;
+    vh0 = hasher_new(#zir).write_tag(tag_output()).write_digest(nd).write_u32(slot);
+    // Outputs without a fact record hash only their producer digest and slot.
+    vh1 = match zir_edge_fact(rh.module, out_vid) {
+      #none -> vh0,
+      #some(fact) -> hash_edge_fact(vh0, fact, rh.interner, rh.region_depths),
+    };
+    acc' = acc.set(out_vid, vh1.finish);
+  }.acc;
+  rh with { value_digests = vd }
+}
+
+/// Hashes node [nid] and memoizes its node digest and the digests of its outputs.
+///
+/// Mirrors `crates/zed-zir/src/hash_region.rs::RegionHasher::hash_node`.
+///
+/// ## Params
+/// - [rh]: Hasher state; every child region of [nid] is already hashed.
+/// - [nid]: Node to hash.
+/// - [args]: Per-walk hashing context.
+///
+/// ## Returns
+/// Updated hasher.
+///
+/// ## Fails
+/// - `#nodeOutOfBounds` when [nid] is not a module node.
+/// - `#scopeViolation` and any error from node-kind, fact, or keypath hashing.
+hash_node(rh: RegionHasher, nid: NodeId, args: TreeHashArgs) -> RegionHasher | #err(ZirError) {
+  m = rh.module;
+  match m.nodes[nid] {
+    #outOfBounds -> #err(#nodeOutOfBounds(nid, m.nodes.len)),
+    node -> match module_inputs(m, nid) {
+      #err(e) -> #err(e),
+      inputs -> match module_outputs(m, nid) {
+        #err(e) -> #err(e),
+        outputs -> {
+          h0 = hash_live_slot(hasher_new(#zir).write_tag(tag_node()), args.live_tag, nid);
+          ctx = NodeHashCtx(
+            module: m,
+            interner: rh.interner,
+            region_digests: rh.region_digests,
+            value_digests: rh.value_digests,
+            func_digests: args.func_digests,
+            has_scc_ranks: args.has_scc_ranks,
+            scc_ranks: args.scc_ranks,
+            current_func: args.current_func,
+          );
+          match hash_node_kind(h0, ctx, nid, node) {
+            #err(e) -> #err(e),
+            h1 -> {
+              // Mix in the optional remap metadata attached to this node.
+              r_idx = rh.remap_index.get(nid) else #notFound -> -1;
+              h2 = match m.remaps[r_idx] {
+                #outOfBounds -> h1,
+                info -> hash_node_remap(h1, info, rh.interner),
+              };
+              match hash_node_inputs(rh, h2, inputs, nid, node.region) {
+                #err(e) -> #err(e),
+                h3 -> match hash_node_output_facts(rh, h3, outputs) {
+                  #err(e) -> #err(e),
+                  h4 -> {
+                    nd = h4.finish;
+                    record_output_digests(
+                      rh with { node_digests = rh.node_digests.set(nid, nd) },
+                      nd,
+                      outputs,
+                    )
+                  },
+                },
+              }
+            },
+          }
+        },
+      },
+    },
+  }
+}

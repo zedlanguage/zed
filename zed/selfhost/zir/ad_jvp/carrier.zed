@@ -1,0 +1,246 @@
+//! Strictly iterative tangent-type projection and dual function/result signature builders.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/carrier.rs (`tangent_zir_type`, `collapse_union_types`,
+//! `dual_function_zir_type`, `dual_result_types`). `is_differentiable_zir_type` lives in `zir.ad_jvp.shared`
+//! so the reverse-mode pass can share it.
+
+import zir.ad_jvp.shared.{attach_not_diff_atom};
+
+import zir.ad_jvp.shared_ty.{record_field_names, split_tail_types, zip_rec_fields, zir_type_eq};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import intern.interner.{SymId, sym_id};
+
+/// Explicit work frame for strictly iterative [tangent_zir_type] projection.
+///
+/// ## Variants
+/// - [#enter]: descend into primal [ZirType].
+/// - [#buildTuple]: assemble a `#tuple` from the top `len` projected element types.
+/// - [#buildRecord]: assemble a `#record` pairing saved field names with projected types.
+/// - [#buildArray]: wrap the top projected element type in `#array`.
+/// - [#buildUnion]: collapse the top `len` projected arms via [collapse_union_types].
+local type TanFrame = #enter(ZirType)
+  | #buildTuple(int)
+  | #buildRecord([SymId])
+  | #buildArray
+  | #buildUnion(int);
+
+/// Computes the canonical tangent [ZirType] corresponding to primal type [ty] using an explicit iterative
+/// stack (zero native recursion).
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/carrier.rs::tangent_zir_type` 1-to-1.
+///
+/// ## Params
+/// - [ty]: primal [ZirType].
+///
+/// ## Returns
+/// Projected tangent [ZirType].
+tangent_zir_type(ty: ZirType) -> ZirType {
+  st = loop {
+    initial frames: [TanFrame] = [#enter(ty)];
+    initial .vals: [ZirType] = [];
+    while frames.len > 0;
+    popped = match frames.pop() { #empty -> (frames, #buildArray), pair -> pair };
+    step = step_tangent_zir_type(popped[1], popped[0], vals);
+    frames' = step[0];
+    vals' = step[1];
+  };
+  if st.vals.len > 0 then (st.vals[st.vals.len - 1] else #outOfBounds -> #unit) else #unit
+}
+
+/// Executes one state transition of the iterative [tangent_zir_type] stack machine.
+///
+/// ## Params
+/// - [frame]: popped [TanFrame].
+/// - [frames]: remaining frame stack.
+/// - [vals]: output type value stack.
+///
+/// ## Returns
+/// Updated `(frames, vals)` pair.
+local step_tangent_zir_type(frame: TanFrame, frames: [TanFrame], vals: [ZirType]) -> (
+  [TanFrame],
+  [ZirType],
+) = match frame {
+  #enter(cur) -> enter_tangent_type(cur, frames, vals),
+  #buildTuple(len) -> {
+    sp = split_tail_types(vals, len);
+    (frames, sp[0].push(#tuple(sp[1])))
+  },
+  #buildRecord(names) -> {
+    sp = split_tail_types(vals, names.len);
+    (frames, sp[0].push(#record(zip_rec_fields(names, sp[1]))))
+  },
+  #buildArray -> {
+    popped = match vals.pop() { #empty -> (vals, #unit), pair -> pair };
+    (frames, popped[0].push(#array(popped[1])))
+  },
+  #buildUnion(len) -> {
+    sp = split_tail_types(vals, len);
+    (frames, sp[0].push(collapse_union_types(sp[1])))
+  },
+};
+
+/// Pushes child `#enter` frames in reverse order for compound primal types.
+///
+/// ## Params
+/// - [cur]: primal [ZirType] being projected.
+/// - [frames]: active frame stack.
+/// - [vals]: active value stack.
+///
+/// ## Returns
+/// Updated `(frames, vals)` pair.
+local enter_tangent_type(cur: ZirType, frames: [TanFrame], vals: [ZirType]) -> (
+  [TanFrame],
+  [ZirType],
+) = match cur {
+  #f64 -> (frames, vals.push(#f64)),
+  #f32 -> (frames, vals.push(#f32)),
+  #rat -> (frames, vals.push(#rat)),
+  #unknown -> (frames, vals.push(#unknown)),
+  #tuple(elems) -> (push_enter_rev(frames.push(#buildTuple(elems.len)), elems), vals),
+  #record(fields) -> {
+    f1 = frames.push(#buildRecord(record_field_names(fields)));
+    f2 = loop i {
+      initial .out = f1;
+      while i < fields.len;
+      f = fields[fields.len - 1 - i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+      out' = out.push(#enter(f.ty));
+    }.out;
+    (f2, vals)
+  },
+  #array(elem) -> (frames.push(#buildArray).push(#enter(elem)), vals),
+  #union(arms) -> (push_enter_rev(frames.push(#buildUnion(arms.len)), arms), vals),
+  _ -> (frames, vals.push(#unit)),
+};
+
+/// Pushes `#enter(t)` frames in reverse order so left-to-right popping order is preserved.
+///
+/// ## Params
+/// - [frames]: frame stack already holding the parent build frame.
+/// - [xs]: child types in forward order.
+///
+/// ## Returns
+/// Frame stack with reversed `#enter` entries appended.
+local push_enter_rev(frames: [TanFrame], xs: [ZirType]) -> [TanFrame] = loop i {
+  initial .out = frames;
+  while i < xs.len;
+  t = xs[xs.len - 1 - i] else #outOfBounds -> #unit;
+  out' = out.push(#enter(t));
+}.out;
+
+/// Flattens nested `#union` arms and deduplicates structurally via [zir_type_eq].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/carrier.rs::collapse_union_types` 1-to-1.
+///
+/// ## Params
+/// - [raw]: candidate union arms.
+///
+/// ## Returns
+/// `#unit` if empty, single arm if length 1, or deduplicated `#union`.
+collapse_union_types(raw: [ZirType]) -> ZirType {
+  dedup = loop i {
+    initial .acc: [ZirType] = [];
+    while i < raw.len;
+    ty = raw[i] else #outOfBounds -> #unit;
+    acc' = match ty { #union(inner) -> push_unique_types(acc, inner), other -> push_unique_type(acc, other) };
+  }.acc;
+  if dedup.len == 0 { #unit } else if dedup.len == 1 { dedup[0] else #outOfBounds -> #unit } else {
+    #union(dedup)
+  }
+}
+
+/// Appends [ty] to [acc] only if not structurally present according to [zir_type_eq].
+///
+/// ## Params
+/// - [acc]: deduplicated type list.
+/// - [ty]: candidate type.
+///
+/// ## Returns
+/// Deduplicated type list.
+local push_unique_type(acc: [ZirType], ty: ZirType) -> [ZirType] {
+  seen = loop i {
+    initial .ok = false;
+    while i < acc.len && !ok;
+    cur = acc[i] else #outOfBounds -> #unit;
+    ok' = zir_type_eq(cur, ty);
+  }.ok;
+  if seen then acc else acc.push(ty)
+}
+
+/// Appends every element of [xs] into [acc] without duplicates.
+///
+/// ## Params
+/// - [acc]: deduplicated accumulator.
+/// - [xs]: elements to merge.
+///
+/// ## Returns
+/// Merged deduplicated type list.
+local push_unique_types(acc: [ZirType], xs: [ZirType]) -> [ZirType] = loop i {
+  initial .out = acc;
+  while i < xs.len;
+  t = xs[i] else #outOfBounds -> #unit;
+  out' = push_unique_type(out, t);
+}.out;
+
+/// Computes the dual-closure `#func(params, results)` signature for a `Lambda` or function value.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/carrier.rs::dual_function_zir_type` 1-to-1.
+///
+/// ## Params
+/// - [orig_params]: primal parameter types.
+/// - [orig_results]: primal result types.
+/// - [may_kink]: `true` when `#notDifferentiable` may flow through tangents.
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol ID.
+///
+/// ## Returns
+/// Dual `#func(dual_params, dual_results)` [ZirType].
+dual_function_zir_type(
+  orig_params: [ZirType],
+  orig_results: [ZirType],
+  may_kink: bool,
+  not_diff_atom: #none | #some(SymId),
+) -> ZirType {
+  params = loop i {
+    initial .out = orig_params;
+    while i < orig_params.len;
+    pty = orig_params[i] else #outOfBounds -> #unknown;
+    dt0 = tangent_zir_type(pty);
+    dt = if may_kink then attach_not_diff_atom(dt0, not_diff_atom) else dt0;
+    out' = out.push(dt);
+  }.out;
+  results = dual_result_types(orig_results, may_kink, not_diff_atom);
+  #func(params, results)
+}
+
+/// Computes top-level or closure dual return types.
+///
+/// Returns `[]` for 0 results, `[#tuple([R, dR])]` for 1 result, and `[R_0..R_{r-1}, dR_0..dR_{r-1}]` for
+/// multi-result regions.
+///
+/// ## Params
+/// - [orig_results]: primal result types.
+/// - [may_kink]: `true` when `#notDifferentiable` may flow out.
+/// - [not_diff_atom]: optional `#notDifferentiable` symbol ID.
+///
+/// ## Returns
+/// Dual result [ZirType] array.
+dual_result_types(
+  orig_results: [ZirType],
+  may_kink: bool,
+  not_diff_atom: #none | #some(SymId),
+) -> [ZirType] = if orig_results.len == 0 { [] } else if orig_results.len == 1 {
+  single = orig_results[0] else #outOfBounds -> #unknown;
+  dt0 = tangent_zir_type(single);
+  dt = if may_kink then attach_not_diff_atom(dt0, not_diff_atom) else dt0;
+  [#tuple([single, dt])]
+} else {
+  loop i {
+    initial .out = orig_results;
+    while i < orig_results.len;
+    r = orig_results[i] else #outOfBounds -> #unknown;
+    dt0 = tangent_zir_type(r);
+    dt = if may_kink then attach_not_diff_atom(dt0, not_diff_atom) else dt0;
+    out' = out.push(dt);
+  }.out
+};

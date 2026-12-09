@@ -1,0 +1,220 @@
+//! Registration of `ElseHandle` outer residual shells for the RC verifier: `record_else_outer_shell` and
+//! `register_else_shells`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_dismantle.rs
+//!
+//! An `ElseHandle` body may dismantle an aggregate defined outside the body. Each such shell is keyed by
+//! aggregate and copied to the body (as the body) and to every handler arm and the default arm (as a
+//! handler), so the handler can refill the taken field.
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.rc_dismantle_layout.{value_ownership_layout};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, RcPlanError, rc_plan_node};
+
+import zir.rc_verify.base.{
+  ElseShellInfo,
+  VerifyExt,
+  dis_err,
+  int_list_contains,
+  verify_ext_is_moved_outer_in,
+};
+
+import zir.rc_verify.query.{else_body_result_node};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Copies the shell map [found] to the `ElseHandle` node, its body, and its handlers (Rust
+/// `register_else_shells`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: `ElseHandle` node.
+/// - [body]: Body region.
+/// - [arms]: Handler arm span.
+/// - [default_arm]: Default handler region, if any.
+/// - [found]: `agg -> ElseShellInfo`.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables.
+local register_else_shells(
+  m: ZirModule,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  found: Map(int, ElseShellInfo),
+  ext: VerifyExt,
+) -> VerifyExt {
+  empty_a: [ElseArm] = [];
+  arm_list = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a };
+  base = ext.region_else_shells.set(body, (found, true));
+  with_arms = loop i {
+    initial res = base;
+    while i < arm_list.len;
+    res' = match arm_list[i] { #outOfBounds -> res, arm -> res.set(arm.handler, (found, false)) };
+    res
+  };
+  // The default arm, when present, is a handler like the explicit arms.
+  res_shells = match default_arm {
+    #some(def_rid) -> with_arms.set(def_rid, (found, false)),
+    #none -> with_arms,
+  };
+  ext with { else_shells = ext.else_shells.set(nid, found), region_else_shells = res_shells }
+}
+
+/// Records one body `DismantleTake` of an outer aggregate into [found].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: `ElseHandle` node.
+/// - [body]: Body region.
+/// - [call_nid]: Body result call node, if any.
+/// - [bnid]: Body node carrying the op.
+/// - [d]: The op's `(agg, field_index, slot_mask, dst)` payload.
+/// - [found]: Shells so far.
+///
+/// ## Returns
+/// The extended map.
+///
+/// ## Fails
+/// - `#invalidDismantle`: No layout, no result call, or a duplicate or forwarded aggregate.
+local record_one_shell(
+  m: ZirModule,
+  nid: NodeId,
+  body: RegionId,
+  call_nid: #none | #some(NodeId),
+  bnid: NodeId,
+  d: (ValueId, int, int, ValueId),
+  found: Map(int, ElseShellInfo),
+) -> #ok(Map(int, ElseShellInfo)) | #err(RcPlanError) {
+  empty_v: [ValueId] = [];
+  (agg, field_index, slot_mask, dst) = d;
+  no_call = match call_nid { #none -> true, #some(_) -> false };
+  forwarded = int_list_contains(match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v }, agg);
+  match value_ownership_layout(m, agg) {
+    #none -> #err(
+      dis_err(body, #some(bnid), agg, "ElseBody DismantleTake target has no aggregate ownership layout"),
+    ),
+    #some(layout) -> if no_call {
+      #err(dis_err(body, #some(bnid), agg, "ElseBody outer DismantleTake requires a result call node"))
+    } else if found.contains(agg) || forwarded {
+      #err(
+        dis_err(
+          body,
+          #some(bnid),
+          agg,
+          "duplicate or forwarded outer DismantleTake for aggregate in ElseBody",
+        ),
+      )
+    } else {
+      info = ElseShellInfo(
+        agg:,
+        field_index:,
+        taken_mask: slot_mask,
+        full_mask: layout.full_mask,
+        body_dst: dst,
+      );
+      #ok(found.set(agg, info))
+    },
+  }
+}
+
+/// Scans the pre-ops of one body node for outer-aggregate `DismantleTake`s.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [ext]: Verifier tables.
+/// - [nid]: `ElseHandle` node.
+/// - [body]: Body region.
+/// - [call_nid]: Body result call node, if any.
+/// - [bnid]: Body node.
+/// - [found]: Shells so far.
+///
+/// ## Returns
+/// The extended map, or the first error.
+local scan_body_node(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  ext: VerifyExt,
+  nid: NodeId,
+  body: RegionId,
+  call_nid: #none | #some(NodeId),
+  bnid: NodeId,
+  found: Map(int, ElseShellInfo),
+) -> #ok(Map(int, ElseShellInfo)) | #err(RcPlanError) {
+  empty_ops: [RcOp] = [];
+  pre = match rc_plan_node(plan, bnid) { #some(n) -> n.pre, #none -> empty_ops };
+  loop i {
+    initial res: #ok(Map(int, ElseShellInfo)) | #err(RcPlanError) = #ok(found);
+    while i < pre.len && match res { #ok(_) -> true, #err(_) -> false };
+    res' = match pre[i] {
+      #outOfBounds -> res,
+      op -> match (op, res) {
+        (#dismantleTake(agg, field_index, slot_mask, dst), #ok(f)) -> {
+          // Only an aggregate defined outside the body and not moved into it is an outer shell.
+          outer = match m.values[agg] { #outOfBounds -> false, vd -> vd.region != body };
+          if outer && !verify_ext_is_moved_outer_in(ext, body, agg) {
+            record_one_shell(m, nid, body, call_nid, bnid, (agg, field_index, slot_mask, dst), f)
+          } else { res }
+        },
+        _ -> res,
+      },
+    };
+    res
+  }
+}
+
+/// Records every outer-aggregate `DismantleTake` in an `ElseHandle` body and propagates the shells to the
+/// body and its handlers (Rust `record_else_outer_shell`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [nid]: `ElseHandle` node.
+/// - [body]: Body region.
+/// - [arms]: Handler arm span.
+/// - [default_arm]: Default handler region, if any.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables; unchanged when the body is missing or dismantles no outer aggregate.
+///
+/// ## Fails
+/// - `#invalidDismantle`: See [record_one_shell].
+record_else_outer_shell(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  ext: VerifyExt,
+) -> #ok(VerifyExt) | #err(RcPlanError) = match m.regions[body] {
+  #outOfBounds -> #ok(ext),
+  breg -> {
+    call_nid = else_body_result_node(m, body);
+    scanned = loop j {
+      initial res: #ok(Map(int, ElseShellInfo)) | #err(RcPlanError) = #ok(Map());
+      while j < breg.nodes.len && match res { #ok(_) -> true, #err(_) -> false };
+      res' = match res {
+        #ok(f) -> scan_body_node(m, plan, ext, nid, body, call_nid, get_int(breg.nodes, j, -1), f),
+        e -> e,
+      };
+      res
+    };
+    match scanned {
+      #err(e) -> #err(e),
+      #ok(found) -> if found.len == 0 { #ok(ext) } else {
+        #ok(register_else_shells(m, nid, body, arms, default_arm, found, ext))
+      },
+    }
+  },
+};

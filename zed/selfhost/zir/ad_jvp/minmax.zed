@@ -1,0 +1,318 @@
+//! Kink-aware, IEEE-`NaN`-preserving forward-mode JVP emitters for `min` and `max`
+//! (`zed/selfhost/zir/ad_jvp/minmax.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/minmax.rs 1-to-1: constructs a 3-way `Gamma` decision tree
+//! distinguishing `a` wins, `b` wins, tie (`a == b` kink), and IEEE `NaN` propagation
+//! (`!(a < b) && !(b < a) && !(a == b)`).
+
+import zir.ad_jvp.abs_pow.{emit_kink_value};
+
+import zir.ad_jvp.jvp_emit.{
+  jb_create_region,
+  jb_emit_prim_ty,
+  jb_expect_2,
+  jb_expect_4,
+  jb_set_region_results,
+};
+
+import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_gamma};
+
+import zir.ad_jvp.shared.{
+  ScalarCarrier,
+  attach_not_diff_atom,
+  join_scalar_tangent_ty,
+  scalar_carrier_is_float,
+  scalar_carrier_to_zir_type,
+};
+
+import zir.ad_jvp.state.{DualOut, JvpState, jvp_inc_kinks_guarded};
+
+import zir.ad_jvp.types.{TangentVal, jvp_config_not_diff_atom};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.builder.{ParamSpec, param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir_ops.{PrimOp};
+
+import span.types.{Span};
+
+/// Emits 3-way `Gamma` dual `min(a, b)` or `max(a, b)` with tie kink and `NaN` handling.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/minmax.rs::emit_minmax_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [primals]: two primal operand `ValueId`s.
+/// - [tangents]: two operand [TangentVal]s.
+/// - [tan_tys]: two operand tangent [ZirType]s.
+/// - [is_max]: `true` for `max`, `false` for `min`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+emit_minmax_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  primals: [int],
+  tangents: [TangentVal],
+  tan_tys: [ZirType],
+  is_max: bool,
+  span: Span,
+) -> DualOut {
+  ex = jb_expect_2(st.builder, primals, orig_nid, "min/max expects 2 primals");
+  pa = ex[1];
+  pb = ex[2];
+  ta = tangents[0] else #outOfBounds -> #zero;
+  tb = tangents[1] else #outOfBounds -> #zero;
+  ta_ty = tan_tys[0] else #outOfBounds -> #unit;
+  tb_ty = tan_tys[1] else #outOfBounds -> #unit;
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  m1 = materialize_tangent(ex[0], jvp_rid, ta, ta_ty, span);
+  m2 = materialize_tangent(m1[0], jvp_rid, tb, tb_ty, span);
+  da = m1[1];
+  db = m2[1];
+  dy_ty = minmax_dy_ty(st, carrier, ta_ty, tb_ty);
+  cmp_op: PrimOp = if is_max then #gt else #lt;
+  aw = jb_emit_prim_ty(m2[0], jvp_rid, cmp_op, [pa, pb], #bool, span);
+  specs = minmax_specs(base_ty, ta_ty, tb_ty);
+  r_other = jb_create_region(aw[0], #gammaBranch, specs);
+  r_a = jb_create_region(r_other[0], #gammaBranch, specs);
+  ex_a = jb_expect_4(r_a[0], r_a[2], orig_nid, "min/max win params");
+  jb_a = jb_set_region_results(ex_a[0], r_a[1], [ex_a[1], ex_a[3]]);
+  st1 = jvp_inc_kinks_guarded(st with { builder = jb_a });
+  o_res = emit_minmax_else_branch(
+    st1,
+    r_other[1],
+    orig_nid,
+    carrier,
+    r_other[2],
+    cmp_op,
+    ta_ty,
+    tb_ty,
+    dy_ty,
+    span,
+  );
+  jb_o = jb_set_region_results(o_res[0].builder, r_other[1], [o_res[1], o_res[2]]);
+  g_em = jb_emit_gamma(
+    jb_o,
+    jvp_rid,
+    aw[1],
+    [pa, pb, da, db],
+    [r_other[1], r_a[1]],
+    [edge_fact_typed(base_ty), edge_fact_typed(dy_ty)],
+    span,
+  );
+  ex_out = jb_expect_2(g_em[0], g_em[1], orig_nid, "min/max gamma outputs");
+  DualOut(st: o_res[0] with { builder = ex_out[0] }, primal: ex_out[1], tan: #val(ex_out[2]), tan_ty: dy_ty)
+}
+
+/// Computes the output tangent [ZirType] for `min`/`max` under the active `kink_policy`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [ta_ty]: left tangent [ZirType].
+/// - [tb_ty]: right tangent [ZirType].
+///
+/// ## Returns
+/// Output tangent [ZirType].
+local minmax_dy_ty(
+  st: JvpState,
+  carrier: ScalarCarrier,
+  ta_ty: ZirType,
+  tb_ty: ZirType,
+) -> ZirType = match st.config.kink_policy {
+  #notDifferentiableAtom(sym) -> attach_not_diff_atom(scalar_carrier_to_zir_type(carrier), #some(sym)),
+  #zeroSubgradient -> join_scalar_tangent_ty(
+    carrier,
+    #some(ta_ty),
+    #some(tb_ty),
+    jvp_config_not_diff_atom(st.config),
+  ),
+};
+
+/// Builds the 4 forwarded `[ParamSpec]` descriptors `(a, b, da, db)` for `min`/`max` branches.
+///
+/// ## Params
+/// - [base_ty]: scalar primal [ZirType].
+/// - [ta_ty]: left tangent [ZirType].
+/// - [tb_ty]: right tangent [ZirType].
+///
+/// ## Returns
+/// 4-element `[ParamSpec]` array.
+local minmax_specs(base_ty: ZirType, ta_ty: ZirType, tb_ty: ZirType) -> [ParamSpec] = [
+  param_spec_typed(#none, base_ty),
+  param_spec_typed(#none, base_ty),
+  param_spec_typed(#none, ta_ty),
+  param_spec_typed(#none, tb_ty),
+];
+
+/// Emits secondary `min`/`max` branch distinguishing `b` wins from tie kink or IEEE `NaN`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [parent]: else branch `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [params]: 4 branch-local parameter `ValueId`s `(a, b, da, db)`.
+/// - [cmp_op]: `#gt` for `max`, `#lt` for `min`.
+/// - [ta_ty]: left tangent [ZirType].
+/// - [tb_ty]: right tangent [ZirType].
+/// - [dy_ty]: joined output tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(state, primal_vid, tan_vid)`.
+local emit_minmax_else_branch(
+  st: JvpState,
+  parent: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  params: [int],
+  cmp_op: PrimOp,
+  ta_ty: ZirType,
+  tb_ty: ZirType,
+  dy_ty: ZirType,
+  span: Span,
+) -> (JvpState, int, int) {
+  ex = jb_expect_4(st.builder, params, orig_nid, "min/max else params");
+  pa = ex[1];
+  pb = ex[2];
+  da = ex[3];
+  db = ex[4];
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  bw = jb_emit_prim_ty(ex[0], parent, cmp_op, [pb, pa], #bool, span);
+  specs = minmax_specs(base_ty, ta_ty, tb_ty);
+  r_tn = jb_create_region(bw[0], #gammaBranch, specs);
+  r_b = jb_create_region(r_tn[0], #gammaBranch, specs);
+  ex_b = jb_expect_4(r_b[0], r_b[2], orig_nid, "min/max b-wins params");
+  jb_b = jb_set_region_results(ex_b[0], r_b[1], [ex_b[2], ex_b[4]]);
+  tn_res = emit_minmax_tie_or_nan(
+    st with { builder = jb_b },
+    r_tn[1],
+    orig_nid,
+    carrier,
+    r_tn[2],
+    ta_ty,
+    tb_ty,
+    dy_ty,
+    span,
+  );
+  jb_tn = jb_set_region_results(tn_res[0].builder, r_tn[1], [tn_res[1], tn_res[2]]);
+  g_em = jb_emit_gamma(
+    jb_tn,
+    parent,
+    bw[1],
+    [pa, pb, da, db],
+    [r_tn[1], r_b[1]],
+    [edge_fact_typed(base_ty), edge_fact_typed(dy_ty)],
+    span,
+  );
+  ex_out = jb_expect_2(g_em[0], g_em[1], orig_nid, "min/max inner gamma outputs");
+  (tn_res[0] with { builder = ex_out[0] }, ex_out[1], ex_out[2])
+}
+
+/// Emits leaf `min`/`max` dispatch separating `a == b` (kink) from IEEE `NaN`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [parent]: tie-or-NaN `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [params]: 4 branch-local parameter `ValueId`s `(a, b, da, db)`.
+/// - [ta_ty]: left tangent [ZirType].
+/// - [tb_ty]: right tangent [ZirType].
+/// - [dy_ty]: joined output tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(state, primal_vid, tan_vid)`.
+local emit_minmax_tie_or_nan(
+  st: JvpState,
+  parent: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  params: [int],
+  ta_ty: ZirType,
+  tb_ty: ZirType,
+  dy_ty: ZirType,
+  span: Span,
+) -> (JvpState, int, int) {
+  ex = jb_expect_4(st.builder, params, orig_nid, "min/max tie params");
+  pa = ex[1];
+  pb = ex[2];
+  da = ex[3];
+  db = ex[4];
+  st1 = st with { builder = ex[0] };
+  if !scalar_carrier_is_float(carrier) {
+    k_res = emit_kink_value(st1, parent, carrier, dy_ty, span);
+    (k_res[0], pa, k_res[1])
+  } else {
+    base_ty = scalar_carrier_to_zir_type(carrier);
+    eq_em = jb_emit_prim_ty(st1.builder, parent, #eq, [pa, pb], #bool, span);
+    specs = minmax_specs(base_ty, ta_ty, tb_ty);
+    r_nan = jb_create_region(eq_em[0], #gammaBranch, specs);
+    r_tie = jb_create_region(r_nan[0], #gammaBranch, specs);
+    nan_res = emit_minmax_nan_arm(
+      st1 with { builder = r_tie[0] },
+      r_nan[1],
+      orig_nid,
+      r_nan[2],
+      base_ty,
+      dy_ty,
+      span,
+    );
+    jb_nan = jb_set_region_results(nan_res[0].builder, r_nan[1], [nan_res[1], nan_res[2]]);
+    ex_tie = jb_expect_4(jb_nan, r_tie[2], orig_nid, "min/max tie arm params");
+    k_res = emit_kink_value(nan_res[0] with { builder = ex_tie[0] }, r_tie[1], carrier, dy_ty, span);
+    jb_tie = jb_set_region_results(k_res[0].builder, r_tie[1], [ex_tie[1], k_res[1]]);
+    g_em = jb_emit_gamma(
+      jb_tie,
+      parent,
+      eq_em[1],
+      [pa, pb, da, db],
+      [r_nan[1], r_tie[1]],
+      [edge_fact_typed(base_ty), edge_fact_typed(dy_ty)],
+      span,
+    );
+    ex_out = jb_expect_2(g_em[0], g_em[1], orig_nid, "min/max tie-or-NaN gamma outputs");
+    (k_res[0] with { builder = ex_out[0] }, ex_out[1], ex_out[2])
+  }
+}
+
+/// Emits the IEEE `NaN` propagation arm (`a + b`, `py + da + db`) for `min`/`max`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [br_nan]: `NaN` branch `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [nan_p]: 4 branch-local parameter `ValueId`s `(a, b, da, db)`.
+/// - [base_ty]: scalar primal [ZirType].
+/// - [dy_ty]: joined output tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(state, nan_py, nan_dy)`.
+local emit_minmax_nan_arm(
+  st: JvpState,
+  br_nan: int,
+  orig_nid: int,
+  nan_p: [int],
+  base_ty: ZirType,
+  dy_ty: ZirType,
+  span: Span,
+) -> (JvpState, int, int) {
+  ex = jb_expect_4(st.builder, nan_p, orig_nid, "min/max NaN branch params");
+  p1 = jb_emit_prim_ty(ex[0], br_nan, #add, [ex[1], ex[2]], base_ty, span);
+  d1 = jb_emit_prim_ty(p1[0], br_nan, #add, [p1[1], ex[3]], dy_ty, span);
+  d2 = jb_emit_prim_ty(d1[0], br_nan, #add, [d1[1], ex[4]], dy_ty, span);
+  (st with { builder = d2[0] }, p1[1], d2[1])
+}

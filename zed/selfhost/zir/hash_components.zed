@@ -1,0 +1,444 @@
+//! Component-wise function digest refinement. Mirrors `crates/zed-zir/src/hash.rs`. Finalized callees precede
+//! callers, and recursive peers share ranks until refinement separates them.
+//!
+//! Mirrors: crates/zed-zir/src/hash.rs.
+
+import zir.error.{ZirError};
+
+import zir.hash.scc.{canonicalize_tied_scc};
+
+import zir.hash.scc_types.{RoundEntry, TiedSccScratch, sort_round_entries, tied_scc_scratch_default};
+
+import zir.hash.util.{func_body};
+
+import zir.hash_calls.{build_call_graph};
+
+import zir.hash_region.{hash_region_tree, hash_region_tree_fresh};
+
+import zir.hash_region_state.{RegionHasher, region_hasher_new};
+
+import zir.ir.{ZirModule};
+
+import ds.graph.{DiGraph};
+
+import ds.id.{NodeId, node_id};
+
+import ds.scc.{tarjan_scc};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+/// Domain tag of the recursive SCC group digest.
+///
+/// ## Returns
+/// `0x11`.
+local tag_scc_group() -> int {
+  17
+}
+
+/// Domain tag of one recursive SCC member digest.
+///
+/// ## Returns
+/// `0x12`.
+local tag_scc_member() -> int {
+  18
+}
+
+/// State threaded across the SCCs of one module hash pass.
+///
+/// ## Fields
+/// - [rh]: Region hasher.
+/// - [digests]: Finalized `FuncId -> Digest` map.
+/// - [ranks]: `FuncId -> rank` map of the SCC being refined.
+/// - [scratch]: Reusable tied-SCC scratch tables.
+local struct SccPass {
+  rh: RegionHasher,
+  digests: int ->? Digest,
+  ranks: int ->? int,
+  scratch: TiedSccScratch,
+}
+
+/// Computes the digest of every function of [m] and returns the hasher that holds the value digests.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::compute_all_func_digests_with_hasher`.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `(FuncId -> Digest map, finished hasher)`.
+///
+/// ## Fails
+/// - Any error from [build_call_graph] or from hashing a function body.
+compute_all_func_digests_with_hasher(m: ZirModule, interner: StringInterner) -> (int ->? Digest, RegionHasher)
+  | #err(ZirError) {
+  rh0 = region_hasher_new(m, interner);
+  no_digests: int ->? Digest = Map();
+  if m.funcs.len == 0 { (no_digests, rh0) } else {
+    match build_call_graph(m) {
+      #err(e) -> #err(e),
+      g -> hash_components(m, interner, g, tarjan_scc(g).components, rh0),
+    }
+  }
+}
+
+/// Hashes every call-graph SCC in reverse topological order.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [interner]: String interner.
+/// - [g]: Call graph.
+/// - [comps]: SCCs of [g], callees first.
+/// - [rh0]: Fresh hasher.
+///
+/// ## Returns
+/// `(FuncId -> Digest map, finished hasher)`.
+///
+/// ## Fails
+/// - Any error from [hash_component].
+local hash_components(
+  m: ZirModule,
+  interner: StringInterner,
+  g: DiGraph,
+  comps: [[NodeId]],
+  rh0: RegionHasher,
+) -> (int ->? Digest, RegionHasher) | #err(ZirError) {
+  no_comp: [NodeId] = [];
+  st = loop ci {
+    initial .ok = true;
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .pass = SccPass(rh: rh0, digests: Map(), ranks: Map(), scratch: tied_scc_scratch_default());
+    while ok && ci < comps.len;
+    members = comps[ci] else #outOfBounds -> no_comp;
+    comp = loop k {
+      initial .ids: [int] = [];
+      while k < members.len;
+      ids' = ids.push((members[k] else #outOfBounds -> node_id(-1)).raw);
+    }.ids;
+    match hash_component(m, interner, g, comp, pass) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = #some(e);
+      },
+      p2 -> {
+        pass' = p2;
+      },
+    };
+  };
+  match st.err_v { #some(e) -> #err(e), #none -> (st.pass.digests, st.pass.rh) }
+}
+
+/// Returns `true` when vertex [u] of [g] has an edge to itself.
+///
+/// ## Params
+/// - [g]: Call graph.
+/// - [u]: Vertex.
+///
+/// ## Returns
+/// `true` for a self-call.
+local has_self_edge(g: DiGraph, u: int) -> bool {
+  lo = g.offsets[u] else #outOfBounds -> 0;
+  hi = g.offsets[u + 1] else #outOfBounds -> 0;
+  loop i {
+    initial .found = false;
+    while !found && lo + i < hi;
+    v = g.targets[lo + i] else #outOfBounds -> node_id(-1);
+    if v.raw == u {
+      found' = true;
+    };
+  }.found
+}
+
+/// Hashes one call-graph SCC.
+///
+/// A non-recursive SCC holds one function whose callees are all final, so its body is hashed once.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [interner]: String interner.
+/// - [g]: Call graph.
+/// - [comp]: SCC members.
+/// - [pass]: Pass state.
+///
+/// ## Returns
+/// Updated pass state.
+///
+/// ## Fails
+/// - Any error from [func_body], [hash_region_tree] or [hash_recursive_scc].
+local hash_component(
+  m: ZirModule,
+  interner: StringInterner,
+  g: DiGraph,
+  comp: [int],
+  pass: SccPass,
+) -> SccPass | #err(ZirError) {
+  first = comp[0] else #outOfBounds -> -1;
+  is_recursive = comp.len > 1 || first >= 0 && has_self_edge(g, first);
+  if is_recursive { hash_recursive_scc(m, interner, comp, pass) } else {
+    no_ranks: int ->? int = Map();
+    match func_body(m, first) {
+      #err(e) -> #err(e),
+      body -> match hash_region_tree(pass.rh, body, pass.digests, false, no_ranks, #some(first)) {
+        #err(e) -> #err(e),
+        (rh2, d) -> pass with { rh = rh2, digests = pass.digests.set(first, d) },
+      },
+    }
+  }
+}
+
+/// Hashes every member body of [comp] with fresh memo tables under the current peer ranks.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [comp]: SCC members.
+/// - [p]: Pass state.
+///
+/// ## Returns
+/// `(updated hasher, round sorted by digest)`.
+///
+/// ## Fails
+/// - Any error from [func_body] or [hash_region_tree_fresh].
+local hash_round(m: ZirModule, comp: [int], p: SccPass) -> (RegionHasher, [RoundEntry]) | #err(ZirError) {
+  st = loop i {
+    initial .ok = true;
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .rh = p.rh;
+    initial .round: [RoundEntry] = [];
+    while ok && i < comp.len;
+    fid = comp[i] else #outOfBounds -> -1;
+    match func_body(m, fid) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = #some(e);
+      },
+      body -> match hash_region_tree_fresh(rh, body, p.digests, true, p.ranks, #some(fid)) {
+        #err(e) -> {
+          ok' = false;
+          err_v' = #some(e);
+        },
+        (rh2, d) -> {
+          rh' = rh2;
+          round' = round.push(RoundEntry(digest: d, fid:, body:));
+        },
+      },
+    };
+  };
+  match st.err_v { #some(e) -> #err(e), #none -> (st.rh, sort_round_entries(st.round)) }
+}
+
+/// Assigns dense ranks to a digest-sorted round; equal digests share one rank.
+///
+/// ## Params
+/// - [ranks]: `FuncId -> rank` map.
+/// - [round]: Round sorted by digest.
+///
+/// ## Returns
+/// `(updated ranks, number of distinct digests)`.
+local assign_ranks(ranks: int ->? int, round: [RoundEntry]) -> (int ->? int, int) {
+  st = loop i {
+    initial .r = ranks;
+    initial .distinct = 0;
+    initial has_prev = false;
+    initial prev = digest_zero();
+    initial cur_rank = 0;
+    while i < round.len;
+    match round[i] {
+      #outOfBounds -> {
+        has_prev' = false;
+      },
+      e -> {
+        // A new digest opens the next rank class.
+        fresh = !has_prev || !digest_eq(prev, e.digest);
+        rank = if fresh then distinct else cur_rank;
+        if fresh {
+          distinct' = distinct + 1;
+          has_prev' = true;
+          prev' = e.digest;
+          cur_rank' = distinct;
+        };
+        r' = r.set(e.fid, rank);
+      },
+    };
+  };
+  (st.r, st.distinct)
+}
+
+/// Refines the ranks of a recursive SCC until the number of distinct digests stops growing, then finalizes
+/// every member digest.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::hash_recursive_scc`. Self-calls use a dedicated self tag and peer
+/// calls use rank classes; tied peers left after refinement are ordered by canonical peer labeling, so raw
+/// function handle numbers and independent pure node order never reach a digest.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [interner]: String interner.
+/// - [comp]: SCC members.
+/// - [pass]: Pass state.
+///
+/// ## Returns
+/// Updated pass state with every member digest final.
+///
+/// ## Fails
+/// - Any error from [hash_round], [canonicalize_tied_scc] or [finalize_scc_digests].
+local hash_recursive_scc(m: ZirModule, interner: StringInterner, comp: [int], pass: SccPass) -> SccPass
+  | #err(ZirError) {
+  ranks0 = loop i {
+    initial .r = pass.ranks;
+    while i < comp.len;
+    r' = r.set(comp[i] else #outOfBounds -> -1, 0);
+  }.r;
+  st = loop {
+    initial .ok = true;
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .done = false;
+    initial .p = pass with { ranks = ranks0 };
+    initial prev_distinct = 1;
+    while ok && !done;
+    match hash_round(m, comp, p) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = #some(e);
+      },
+      (rh2, round) -> {
+        (ranks2, new_distinct) = assign_ranks(p.ranks, round);
+        p2 = p with { rh = rh2, ranks = ranks2 };
+        // Refinement has converged once the class count stops growing.
+        if new_distinct <= prev_distinct {
+          match settle_scc(m, interner, comp, p2, round, new_distinct) {
+            #err(e) -> {
+              ok' = false;
+              err_v' = #some(e);
+            },
+            p3 -> {
+              p' = p3;
+              done' = true;
+            },
+          };
+        } else {
+          p' = p2;
+          prev_distinct' = new_distinct;
+        };
+      },
+    };
+  };
+  match st.err_v { #some(e) -> #err(e), #none -> st.p }
+}
+
+/// Breaks remaining ties, finalizes every member digest and drops the SCC ranks.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [interner]: String interner.
+/// - [comp]: SCC members.
+/// - [p]: Pass state after the last refinement round.
+/// - [round]: Last round sorted by digest.
+/// - [distinct]: Number of distinct digests in [round].
+///
+/// ## Returns
+/// Updated pass state.
+///
+/// ## Fails
+/// - Any error from [canonicalize_tied_scc] or [finalize_scc_digests].
+local settle_scc(
+  m: ZirModule,
+  interner: StringInterner,
+  comp: [int],
+  p: SccPass,
+  round: [RoundEntry],
+  distinct: int,
+) -> SccPass | #err(ZirError) {
+  // Tied peers get canonical labels; `#none` keeps the refined round unchanged.
+  canon: (SccPass, [RoundEntry]) | #err(ZirError) = if distinct < comp.len {
+    match canonicalize_tied_scc(m, interner, comp, p.ranks, p.rh, p.digests, p.scratch) {
+      #err(e) -> #err(e),
+      (rh2, sc2, #some(r2)) -> (p with { rh = rh2, scratch = sc2 }, r2),
+      (rh2, sc2, #none) -> (p with { rh = rh2, scratch = sc2 }, round),
+    }
+  } else { (p, round) };
+  match canon {
+    #err(e) -> #err(e),
+    (p2, final_round) -> match finalize_scc_digests(final_round, p2.rh, p2.digests) {
+      #err(e) -> #err(e),
+      (rh3, digests3) -> {
+        ranks3 = loop i {
+          initial .r = p2.ranks;
+          while i < comp.len;
+          r' = r.remove(comp[i] else #outOfBounds -> -1);
+        }.r;
+        p2 with { rh = rh3, digests = digests3, ranks = ranks3 }
+      },
+    },
+  }
+}
+
+/// Mixes the SCC group digest into one member digest.
+///
+/// ## Params
+/// - [group]: SCC group digest.
+/// - [d]: Member round digest.
+///
+/// ## Returns
+/// Final member [Digest].
+local member_digest(group: Digest, d: Digest) -> Digest {
+  h = hasher_new(#zir).write_tag(tag_scc_member());
+  h.write_digest(group).write_digest(d).finish
+}
+
+/// Finalizes the digest of every member of a recursive SCC and re-hashes their bodies.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::finalize_scc_digests`. Every member digest mixes the group digest, so
+/// editing any peer body changes every member digest and every caller digest.
+///
+/// ## Params
+/// - [round]: Final round sorted by digest.
+/// - [rh]: Hasher.
+/// - [digests]: `FuncId -> Digest` map.
+///
+/// ## Returns
+/// `(updated hasher, updated digests)`.
+///
+/// ## Fails
+/// - Any error from [hash_region_tree].
+local finalize_scc_digests(round: [RoundEntry], rh: RegionHasher, digests: int ->? Digest) -> (
+  RegionHasher,
+  int ->? Digest,
+)
+  | #err(ZirError) {
+  gh0 = hasher_new(#zir).write_tag(tag_scc_group()).write_u64(round.len);
+  gh = loop i {
+    initial .h = gh0;
+    while i < round.len;
+    h' = match round[i] { #outOfBounds -> h, e -> h.write_digest(e.digest) };
+  }.h;
+  group = gh.finish;
+  final_digests = loop i {
+    initial .acc = digests;
+    while i < round.len;
+    acc' = match round[i] { #outOfBounds -> acc, e -> acc.set(e.fid, member_digest(group, e.digest)) };
+  }.acc;
+  // Re-hash every member tree with the final digests so value and nested region digests tell recursive calls
+  // into distinct SCCs apart.
+  no_ranks: int ->? int = Map();
+  st = loop i {
+    initial .ok = true;
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .h = rh;
+    while ok && i < round.len;
+    body = match round[i] { #outOfBounds -> -1, e -> e.body };
+    match hash_region_tree(h, body, final_digests, false, no_ranks, #none) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = #some(e);
+      },
+      (h2, _) -> {
+        h' = h2;
+      },
+    };
+  };
+  match st.err_v { #some(e) -> #err(e), #none -> (st.h, final_digests) }
+}

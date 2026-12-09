@@ -1,0 +1,424 @@
+//! Control-flow, parallel, else-handler, and port checks for `zir.share_verify`, mirroring `verify_gamma`,
+//! `verify_par_bool`, `verify_theta`, `verify_else_handle`, `verify_port_call`, and the `ParFork` and
+//! `DagSchedule` arm of `verify_node` in `crates/zed-zir/src/share_verify_nodes.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/share_verify_nodes.rs
+
+import zir.ir.{Region, ZirModule, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan, NodeKind, OptRegionId, PortOp};
+
+import zir.par_fork_io.{
+  ParBoundaryVal,
+  ParEdge,
+  try_for_each_par_boundary_val,
+  try_for_each_par_or_dag_io_edge,
+};
+
+import zir.arr.{get_int};
+
+import zir.share_else.{else_catch_hub, else_handler_regions};
+
+import zir.share_graph_walk.{OptNodeId};
+
+import zir.share_prim.{value_may_hold_payload_atom};
+
+import zir.share_verify_ctx.{
+  ShareCheck,
+  VerifyCtx,
+  verify_ctrl_eq_each,
+  verify_ctrl_eq_zip,
+  verify_is_ok,
+  verify_require_ctrl_eq,
+  verify_require_shared,
+  verify_shared_each,
+  verify_tail_from,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Returns region [r] of [m], or `#none` when [r] is out of range (Rust `module.regions.get(r)`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [r]: Region handle.
+///
+/// ## Returns
+/// `#some(region)` or `#none`.
+verify_region_at(m: ZirModule, r: RegionId) -> #none | #some(Region) = match m.regions[r] {
+  #outOfBounds -> #none,
+  reg -> #some(reg),
+};
+
+/// Checks values passed into each branch against its parameters and outputs against its results (the branch
+/// loops shared by `verify_gamma` and `verify_par_bool`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Node handle.
+/// - [rid]: Region containing the node.
+/// - [branches]: Branch span.
+/// - [fwd]: Values passed into every branch.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` when every pair agrees.
+///
+/// ## Fails
+/// The first `#controlFlowShareMismatch`.
+local verify_branch_io(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  branches: IdSpan,
+  fwd: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck {
+  empty_r: [RegionId] = [];
+  brs = match zir_region_pool_slice(c.m, branches) { #some(b) -> b, #none -> empty_r };
+  loop i {
+    initial r: ShareCheck = #ok;
+    while i < brs.len && verify_is_ok(r);
+    r' = match verify_region_at(c.m, get_int(brs, i, -1)) {
+      #none -> #ok,
+      #some(breg) -> match verify_ctrl_eq_zip(c, nid, rid, fwd, breg.params) {
+        #err(e) -> #err(e),
+        #ok -> verify_ctrl_eq_zip(c, nid, rid, outs, breg.results),
+      },
+    };
+    r
+  }
+}
+
+/// Checks a `Gamma`'s selector against its outputs when the selector may hold a payload atom, then every
+/// branch's IO (Rust `verify_gamma`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: `Gamma` node.
+/// - [rid]: Region containing the node.
+/// - [branches]: Branch span.
+/// - [ins]: Selector then forwarded inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` when the node is sound.
+///
+/// ## Fails
+/// The first `#controlFlowShareMismatch`.
+verify_gamma(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  branches: IdSpan,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck {
+  sel = get_int(ins, 0, -1);
+  r1 = if ins.len > 0 && value_may_hold_payload_atom(c.m, sel) then verify_ctrl_eq_each(
+    c,
+    nid,
+    rid,
+    sel,
+    outs,
+  ) else #ok;
+  if verify_is_ok(r1) then verify_branch_io(c, nid, rid, branches, verify_tail_from(ins, 1), outs) else r1
+}
+
+/// Requires the inputs and outputs of a parallel `ParBool` to be shared, then checks every branch's IO (Rust
+/// `verify_par_bool`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: `ParBool` node.
+/// - [rid]: Region containing the node.
+/// - [full_scan]: Whether every branch runs to completion in order.
+/// - [branches]: Branch span.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` when the node is sound.
+///
+/// ## Fails
+/// `#unpromotedEscape`, then `#controlFlowShareMismatch`.
+verify_par_bool(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  full_scan: bool,
+  branches: IdSpan,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck {
+  r1 = if full_scan { #ok } else {
+    match verify_shared_each(c, rid, nid, ins, "ParBool captured input") {
+      #err(e) -> #err(e),
+      #ok -> verify_shared_each(c, rid, nid, outs, "ParBool parallel output"),
+    }
+  };
+  if verify_is_ok(r1) then verify_branch_io(c, nid, rid, branches, ins, outs) else r1
+}
+
+/// Checks the boundary values and IO edges of a `ParFork` or `DagSchedule` (the `verify_node` arm).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Node handle.
+/// - [rid]: Region containing the node.
+/// - [kind]: Node kind.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` when the node is sound.
+///
+/// ## Fails
+/// `#unpromotedEscape` for a `#local` boundary value, then `#controlFlowShareMismatch` for an IO edge.
+verify_par_or_dag(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck {
+  bvals = try_for_each_par_boundary_val(c.m, kind, ins, outs);
+  r1 = loop i {
+    initial r: ShareCheck = #ok;
+    while i < bvals.len && verify_is_ok(r);
+    b = bvals[i] else #outOfBounds -> ParBoundaryVal(value: -1, role: "");
+    r' = verify_require_shared(c, rid, #some(nid), b.value, b.role);
+    r
+  };
+  edges = try_for_each_par_or_dag_io_edge(c.m, kind, ins, outs);
+  loop i {
+    initial r = r1;
+    while i < edges.len && verify_is_ok(r);
+    e = edges[i] else #outOfBounds -> ParEdge(first: -1, second: -1);
+    r' = verify_require_ctrl_eq(c, nid, rid, e.first, e.second);
+    r
+  }
+}
+
+/// Checks a `Theta` loop's payload-atom condition and every `init, param, next, out` chain (Rust
+/// `verify_theta`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Loop node.
+/// - [rid]: Region containing the node.
+/// - [body]: Loop body.
+/// - [ins]: Initial values.
+/// - [outs]: Loop outputs.
+///
+/// ## Returns
+/// `#ok` when every pair agrees.
+///
+/// ## Fails
+/// The first `#controlFlowShareMismatch`.
+verify_theta(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  body: RegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck = match verify_region_at(c.m, body) {
+  #none -> #ok,
+  #some(breg) -> {
+    cond = get_int(breg.results, 0, -1);
+    r1 = if breg.results.len > 0 && value_may_hold_payload_atom(c.m, cond) then verify_ctrl_eq_each(
+      c,
+      nid,
+      rid,
+      cond,
+      outs,
+    ) else #ok;
+    nexts = verify_tail_from(breg.results, 1);
+    loop k {
+      initial r = r1;
+      while k < ins.len && k < breg.params.len && k < nexts.len && k < outs.len && verify_is_ok(r);
+      param = get_int(breg.params, k, -1);
+      next = get_int(nexts, k, -1);
+      r' = match verify_require_ctrl_eq(c, nid, rid, get_int(ins, k, -1), param) {
+        #err(e) -> #err(e),
+        #ok -> match verify_require_ctrl_eq(c, nid, rid, param, next) {
+          #err(e) -> #err(e),
+          #ok -> verify_require_ctrl_eq(c, nid, rid, next, get_int(outs, k, -1)),
+        },
+      };
+      r
+    }
+  },
+};
+
+/// Checks an `ElseHandle`'s catch hub: sharing in parallel scopes, the link to an enclosing handler when
+/// there is no default arm, and every body result (the `if let Some(h0) = hub` block of
+/// `verify_else_handle`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: `ElseHandle` node.
+/// - [rid]: Region containing the node.
+/// - [body]: Guarded body region.
+/// - [default_arm]: Optional default handler.
+/// - [h0]: Catch hub of [nid].
+///
+/// ## Returns
+/// `#ok` when the hub is sound.
+///
+/// ## Fails
+/// `#unpromotedEscape` or `#controlFlowShareMismatch`.
+local verify_else_hub(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  body: RegionId,
+  default_arm: OptRegionId,
+  h0: ValueId,
+) -> ShareCheck {
+  par_catch = c.roots.parallel_nodes.contains(nid) || c.roots.parallel_regions.contains(body);
+  p1 = if par_catch then verify_require_shared(
+    c,
+    rid,
+    #some(nid),
+    h0,
+    "parallel ElseHandle catch parameter",
+  ) else #ok;
+  outer_eh: OptNodeId = match default_arm {
+    #some(_) -> #none,
+    #none -> c.meta.enclosing_else[rid] else #outOfBounds -> #none,
+  };
+  outer_hub: #none | #some(ValueId) = match outer_eh { #some(oe) -> else_catch_hub(c.m, oe), #none -> #none };
+  p2 = match outer_hub {
+    #some(oh) -> if verify_is_ok(p1) then verify_require_ctrl_eq(c, nid, rid, h0, oh) else p1,
+    #none -> p1,
+  };
+  match verify_region_at(c.m, body) {
+    #some(breg) -> if verify_is_ok(p2) {
+      loop k {
+        initial r: ShareCheck = #ok;
+        while k < breg.results.len && verify_is_ok(r);
+        r' = verify_require_ctrl_eq(c, nid, rid, get_int(breg.results, k, -1), h0);
+        r
+      }
+    } else { p2 },
+    #none -> p2,
+  }
+}
+
+/// Checks an `ElseHandle`'s body IO, catch hub, and every handler's IO (Rust `verify_else_handle`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: `ElseHandle` node.
+/// - [rid]: Region containing the node.
+/// - [body]: Guarded body region.
+/// - [arms]: Handler arm span.
+/// - [default_arm]: Optional default handler.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` when the node is sound.
+///
+/// ## Fails
+/// `#controlFlowShareMismatch` or `#unpromotedEscape`.
+verify_else_handle(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck {
+  r1 = match verify_region_at(c.m, body) {
+    #some(breg) -> match verify_ctrl_eq_zip(c, nid, rid, ins, breg.params) {
+      #err(e) -> #err(e),
+      #ok -> verify_ctrl_eq_zip(c, nid, rid, outs, breg.results),
+    },
+    #none -> #ok,
+  };
+  hub = else_catch_hub(c.m, nid);
+  r2 = match hub {
+    #some(h0) -> if verify_is_ok(r1) then verify_else_hub(c, nid, rid, body, default_arm, h0) else r1,
+    #none -> r1,
+  };
+  handlers = else_handler_regions(c.m, arms, default_arm);
+  loop i {
+    initial r = r2;
+    while i < handlers.len && verify_is_ok(r);
+    r' = match verify_region_at(c.m, get_int(handlers, i, -1)) {
+      #none -> #ok,
+      #some(hreg) -> {
+        h1 = match hub {
+          #some(h0) -> if hreg.params.len > 0 then verify_require_ctrl_eq(
+            c,
+            nid,
+            rid,
+            h0,
+            get_int(hreg.params, 0, -1),
+          ) else #ok,
+          #none -> #ok,
+        };
+        h2 = if verify_is_ok(h1) then verify_ctrl_eq_zip(
+          c,
+          nid,
+          rid,
+          ins,
+          verify_tail_from(hreg.params, 1),
+        ) else h1;
+        if verify_is_ok(h2) then verify_ctrl_eq_zip(c, nid, rid, outs, hreg.results) else h2
+      },
+    };
+    r
+  }
+}
+
+/// Requires port-call values that cross a channel boundary to be shared (Rust `verify_port_call`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Port-call node.
+/// - [rid]: Region containing the node.
+/// - [op]: Port operation.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` when ports do not share values, or every crossing value is shared.
+///
+/// ## Fails
+/// The first `#unpromotedEscape`.
+verify_port_call(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  op: PortOp,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck = if !c.roots.ports_share_values { #ok } else {
+  match op {
+    #read -> if outs.len > 0 then verify_require_shared(
+      c,
+      rid,
+      #some(nid),
+      get_int(outs, 0, -1),
+      "PortCall::Read output",
+    ) else #ok,
+    #push -> if ins.len > 1 then verify_require_shared(
+      c,
+      rid,
+      #some(nid),
+      get_int(ins, 1, -1),
+      "PortCall::Push payload",
+    ) else #ok,
+    #sync -> match verify_shared_each(c, rid, nid, verify_tail_from(ins, 1), "PortCall::Sync argument") {
+      #err(e) -> #err(e),
+      #ok -> verify_shared_each(c, rid, nid, verify_tail_from(outs, 1), "PortCall::Sync result"),
+    },
+  }
+};

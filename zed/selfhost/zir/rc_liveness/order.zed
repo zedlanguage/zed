@@ -1,0 +1,451 @@
+//! Region postorder traversal and per-region topological node scheduling for [zir.rc_liveness].
+//!
+//! Mirrors: crates/zed-zir/src/rc_liveness.rs (`collect_child_regions`, `compute_region_postorder`,
+//! `compute_region_order`, `for_each_local_producer_tree`).
+
+import zir.error.{ZirError};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_node_inputs};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.rc_liveness.topo.{local_graph, topo_sort_lex};
+
+import zir.rc_liveness.tree.{RegionTreeIndex, region_tree_top_captures};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.validate_arena.{ChildRegionRef, child_region_list};
+
+import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
+
+import ds.id.{fill_ints, set_int};
+
+import span.types.{span_synthetic};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+/// Result of bottom-up region hierarchy discovery over a [ZirModule].
+///
+/// ## Fields
+/// - [postorder]: All reachable regions ordered children strictly before parents.
+/// - [region_owner]: Per-region owning structural node ID (`-1` for root regions).
+/// - [child_links]: Direct child region lists indexed by parent `RegionId`.
+/// - [roots]: Deterministic root traversal order (function bodies then unowned regions).
+struct RegionPostorderResult {
+  postorder: [RegionId],
+  region_owner: [int],
+  child_links: [[RegionId]],
+  roots: [RegionId],
+}
+
+/// Returns every direct child `RegionId` owned by [kind] in deterministic order.
+///
+/// Mirrors `crates/zed-zir/src/rc_liveness.rs::collect_child_regions`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [kind]: Structural node kind.
+///
+/// ## Returns
+/// Ordered `[RegionId]`. The `#err(ZirError)` case of the Rust `Result` never occurs: a dangling pool span
+/// lists no children, as `for_each_child_region` does.
+collect_child_regions_raw(m: ZirModule, kind: NodeKind) -> [RegionId] | #err(ZirError) {
+  edges = child_region_list(m, kind);
+  def_e: ChildRegionRef = ChildRegionRef(region: 0, expected_kind: #function);
+  loop i {
+    initial .out: [RegionId] = [];
+    while i < edges.len;
+    e = edges[i] else #outOfBounds -> def_e;
+    out' = out.push(e.region);
+  }.out
+}
+
+/// Collects direct ownership links and child adjacency lists for all regions.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+///
+/// ## Returns
+/// `(region_owner, child_links)` or `#err(ZirError)` on invalid node/region handles.
+local collect_region_links(m: ZirModule) -> ([int], [[RegionId]]) | #err(ZirError) {
+  r_count = m.regions.len;
+  n_count = m.nodes.len;
+  def_reg: Region = def_empty_region();
+  def_nd: Node = def_empty_node();
+  res = loop rid {
+    initial .owner = fill_ints(r_count, -1);
+    initial .links: [[RegionId]] = [];
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while rid < r_count && !failed;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    nstep = loop ni {
+      initial .ow: [int] = owner;
+      initial .cl: [RegionId] = [];
+      initial .nf = false;
+      initial .ne: ZirError = #emptyGraph;
+      while ni < reg.nodes.len && !nf;
+      nid = reg.nodes[ni] else #outOfBounds -> -1;
+      if nid < 0 || nid >= n_count {
+        nf' = true;
+        ne' = #nodeOutOfBounds(nid, n_count);
+      } else {
+        nd = m.nodes[nid] else #outOfBounds -> def_nd;
+        match collect_child_regions_raw(m, nd.kind) {
+          #err(e) -> {
+            nf' = true;
+            ne' = e;
+          },
+          kids -> {
+            kstep = loop ki {
+              initial .kow: [int] = ow;
+              initial .kcl: [RegionId] = cl;
+              initial .kf = false;
+              initial .ke: ZirError = #emptyGraph;
+              while ki < kids.len && !kf;
+              ch = kids[ki] else #outOfBounds -> -1;
+              if ch < 0 || ch >= r_count {
+                kf' = true;
+                ke' = #regionOutOfBounds(ch, r_count);
+              } else {
+                kow' = set_int(kow, ch, nid);
+                kcl' = kcl.push(ch);
+              };
+            };
+            ow' = kstep.kow;
+            cl' = kstep.kcl;
+            if kstep.kf {
+              nf' = true;
+              ne' = kstep.ke;
+            };
+          },
+        };
+      };
+    };
+    owner' = nstep.ow;
+    links' = links.push(nstep.cl);
+    if nstep.nf {
+      failed' = true;
+      err' = nstep.ne;
+    };
+  };
+  if res.failed then #err(res.err) else (res.owner, res.links)
+}
+
+/// Runs iterative postorder DFS from one unvisited [root] region.
+///
+/// ## Params
+/// - [child_links]: Direct child lists per region.
+/// - [root]: Unvisited root region handle.
+/// - [po]: Running postorder output vector.
+/// - [vis]: Visited bitset with [root] already marked.
+///
+/// ## Returns
+/// Updated `(postorder, visited)`.
+local postorder_visit_root(child_links: [[RegionId]], root: RegionId, po: [RegionId], vis: BitSet) -> (
+  [RegionId],
+  BitSet,
+) {
+  empty_cl: [RegionId] = [];
+  empty_i: [int] = [];
+  empty_b: [bool] = [];
+  dfs = loop {
+    initial .p: [RegionId] = po;
+    initial .v = vis;
+    initial sr: [int] = [root];
+    initial sx: [bool] = [false];
+    while sr.len > 0;
+    (sr1, rid) = sr.pop() else #empty -> (empty_i, 0);
+    (sx1, expanded) = sx.pop() else #empty -> (empty_b, true);
+    if expanded {
+      p' = p.push(rid);
+      sr' = sr1;
+      sx' = sx1;
+    } else {
+      // Push children in reverse so deterministic left-to-right child order runs first.
+      cl = child_links[rid] else #outOfBounds -> empty_cl;
+      pushed = loop k {
+        initial .psr = sr1.push(rid);
+        initial .psx = sx1.push(true);
+        initial .psv = v;
+        while k < cl.len;
+        ch = cl[cl.len - 1 - k] else #outOfBounds -> -1;
+        (pv2, ins_c) = bitset_insert(psv, ch);
+        psv' = pv2;
+        if ins_c {
+          psr' = psr.push(ch);
+          psx' = psx.push(false);
+        };
+      };
+      sr' = pushed.psr;
+      sx' = pushed.psx;
+      v' = pushed.psv;
+    };
+  };
+  (dfs.p, dfs.v)
+}
+
+/// Computes deterministic bottom-up region postorder, owner map, child links, and root list iteratively in
+/// $O(R + N)$.
+///
+/// Mirrors `crates/zed-zir/src/rc_liveness.rs::compute_region_postorder`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+///
+/// ## Returns
+/// [RegionPostorderResult] or `#err(ZirError)`.
+compute_region_postorder(m: ZirModule) -> RegionPostorderResult | #err(ZirError) {
+  match collect_region_links(m) {
+    #err(e) -> #err(e),
+    (region_owner, child_links) -> {
+      r_count = m.regions.len;
+      def_f: FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+      // Queue function body regions first, then remaining unowned regions.
+      r1 = loop fi {
+        initial .roots: [RegionId] = [];
+        initial .queued = bitset_with_capacity(r_count);
+        while fi < m.funcs.len;
+        f = m.funcs[fi] else #outOfBounds -> def_f;
+        (q2, ins) = bitset_insert(queued, f.body);
+        queued' = q2;
+        if ins {
+          roots' = roots.push(f.body);
+        };
+      };
+      roots = loop rid {
+        initial .rs: [RegionId] = r1.roots;
+        initial .queued = r1.queued;
+        while rid < r_count;
+        if (region_owner[rid] else #outOfBounds -> -1) < 0 {
+          (q2, ins) = bitset_insert(queued, rid);
+          queued' = q2;
+          if ins {
+            rs' = rs.push(rid);
+          };
+        };
+      }.rs;
+      // Iterative postorder DFS across all roots.
+      postorder = loop ri {
+        initial .po: [RegionId] = [];
+        initial vis = bitset_with_capacity(r_count);
+        while ri < roots.len;
+        root = roots[ri] else #outOfBounds -> -1;
+        (v1, ins) = bitset_insert(vis, root);
+        if ins {
+          (po2, v2) = postorder_visit_root(child_links, root, po, v1);
+          po' = po2;
+          vis' = v2;
+        } else {
+          vis' = v1;
+        };
+      }.po;
+      RegionPostorderResult(postorder:, region_owner:, child_links:, roots:)
+    },
+  }
+}
+
+/// Appends every local producer `NodeId` in [rid] for values in [vals] onto [acc].
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rid]: Current region ID.
+/// - [vals]: Referenced value IDs.
+/// - [acc]: Output producer list.
+///
+/// ## Returns
+/// Extended `[NodeId]` list.
+local append_local_producers(m: ZirModule, rid: RegionId, vals: [ValueId], acc: [NodeId]) -> [NodeId] {
+  def_v: ValueDef = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  loop i {
+    initial .out: [NodeId] = acc;
+    while i < vals.len;
+    iv = vals[i] else #outOfBounds -> -1;
+    if iv >= 0 && iv < m.values.len {
+      vdef = m.values[iv] else #outOfBounds -> def_v;
+      if vdef.region == rid {
+        out' = match vdef.origin { #nodeOutput(def_nid, _) -> out.push(def_nid), _ -> out };
+      };
+    };
+  }.out
+}
+
+/// Collects every local producer `NodeId` in [rid] referenced by [nid] directly via `node_inputs` or
+/// indirectly via direct child-region `top_captures`.
+///
+/// Mirrors `crates/zed-zir/src/rc_liveness.rs::for_each_local_producer_tree`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rid]: Current region ID.
+/// - [nid]: Consumer node ID.
+/// - [tree]: Precomputed [RegionTreeIndex].
+///
+/// ## Returns
+/// List of local producer `NodeId`s, or `#err(ZirError)`.
+for_each_local_producer_tree(m: ZirModule, rid: RegionId, nid: NodeId, tree: RegionTreeIndex) -> [NodeId]
+  | #err(ZirError) {
+  def_nd: Node = def_empty_node();
+  empty_v: [ValueId] = [];
+  empty_n: [NodeId] = [];
+  ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(vs) -> vs };
+  acc0 = append_local_producers(m, rid, ins, empty_n);
+  if nid < 0 || nid >= m.nodes.len { acc0 } else {
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    match collect_child_regions_raw(m, nd.kind) {
+      #err(e) -> #err(e),
+      kids -> loop ki {
+        initial .out: [NodeId] = acc0;
+        while ki < kids.len;
+        ch = kids[ki] else #outOfBounds -> -1;
+        caps = region_tree_top_captures(tree, ch);
+        out' = append_local_producers(m, rid, caps, out);
+      }.out,
+    }
+  }
+}
+
+/// Slow path for [compute_region_order] when `region.nodes` is not already in topological order: builds the
+/// intra-region DAG and runs [topo_sort_lex].
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rid]: Region ID.
+/// - [reg]: Region record.
+/// - [tree]: Precomputed [RegionTreeIndex].
+/// - [lp1]: Populated `local_pos` mapping `NodeId -> pos`.
+///
+/// ## Returns
+/// Sorted `[NodeId]` or `#err(ZirError)`.
+local order_region_slow(
+  m: ZirModule,
+  rid: RegionId,
+  reg: Region,
+  tree: RegionTreeIndex,
+  lp1: [int],
+) -> [NodeId] | #err(ZirError) {
+  n = reg.nodes.len;
+  edges = loop u_pos {
+    initial .ef: [int] = [];
+    initial .et: [int] = [];
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while u_pos < n && !failed;
+    nid = reg.nodes[u_pos] else #outOfBounds -> -1;
+    match for_each_local_producer_tree(m, rid, nid, tree) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      prods -> {
+        step = loop pi {
+          initial .f: [int] = ef;
+          initial .t: [int] = et;
+          while pi < prods.len;
+          dn = prods[pi] else #outOfBounds -> -1;
+          dpos = lp1[dn] else #outOfBounds -> -1;
+          if dpos >= 0 && dpos < n {
+            f' = f.push(dpos);
+            t' = t.push(u_pos);
+          };
+        };
+        ef' = step.f;
+        et' = step.t;
+      },
+    };
+  };
+  if edges.failed { #err(edges.err) } else {
+    g = local_graph(n, edges.ef, edges.et);
+    match topo_sort_lex(g) {
+      #cycle(cyc) -> {
+        c_nodes = loop i {
+          initial .out: [NodeId] = [];
+          while i < cyc.len;
+          c = cyc[i] else #outOfBounds -> 0;
+          out' = out.push(reg.nodes[c] else #outOfBounds -> 0);
+        }.out;
+        #err(#valueCycle(rid, c_nodes))
+      },
+      #ok(sorted) -> loop i {
+        initial .out: [NodeId] = [];
+        while i < sorted.len;
+        c = sorted[i] else #outOfBounds -> 0;
+        out' = out.push(reg.nodes[c] else #outOfBounds -> 0);
+      }.out,
+    }
+  }
+}
+
+/// Computes the deterministic topological node schedule of [rid], taking the $O(V + E)$ fast path when
+/// `region.nodes` is already topologically ordered.
+///
+/// Mirrors `crates/zed-zir/src/rc_liveness.rs::compute_region_order`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rid]: Region to schedule.
+/// - [tree]: Precomputed [RegionTreeIndex].
+/// - [local_pos]: Reusable scratch table (`-1` outside `rid`), cleared before return.
+///
+/// ## Returns
+/// `(node_order, cleared_local_pos)` or `#err(ZirError)`.
+compute_region_order(m: ZirModule, rid: RegionId, tree: RegionTreeIndex, local_pos: [int]) -> (
+  [NodeId],
+  [int],
+)
+  | #err(ZirError) {
+  if rid < 0 || rid >= m.regions.len { #err(#regionOutOfBounds(rid, m.regions.len)) } else {
+    def_reg: Region = def_empty_region();
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    n = reg.nodes.len;
+    // Populate `local_pos[nid] = pos` for O(1) intra-region producer lookup.
+    lp1 = loop pos {
+      initial .lp: [int] = local_pos;
+      while pos < n;
+      nid = reg.nodes[pos] else #outOfBounds -> -1;
+      lp' = set_int(lp, nid, pos);
+    }.lp;
+    // Fast-path check: verify whether every local producer precedes its consumer.
+    chk = loop u_pos {
+      initial .ordered = true;
+      initial .failed = false;
+      initial .err: ZirError = #emptyGraph;
+      while u_pos < n && ordered && !failed;
+      nid = reg.nodes[u_pos] else #outOfBounds -> -1;
+      match for_each_local_producer_tree(m, rid, nid, tree) {
+        #err(e) -> {
+          failed' = true;
+          err' = e;
+        },
+        prods -> {
+          bad = loop pi {
+            initial .hit = false;
+            while pi < prods.len && !hit;
+            dn = prods[pi] else #outOfBounds -> -1;
+            dpos = lp1[dn] else #outOfBounds -> -1;
+            if dpos < 0 || dpos >= u_pos {
+              hit' = true;
+            };
+          }.hit;
+          if bad {
+            ordered' = false;
+          };
+        },
+      };
+    };
+    ord_res = if chk.failed { #err(chk.err) } else if chk.ordered { reg.nodes } else {
+      order_region_slow(m, rid, reg, tree, lp1)
+    };
+    // Clear `local_pos` entries for `rid` in `O(|region.nodes|)` before returning.
+    lp_clear = loop pos {
+      initial .lp: [int] = lp1;
+      while pos < n;
+      nid = reg.nodes[pos] else #outOfBounds -> -1;
+      lp' = set_int(lp, nid, -1);
+    }.lp;
+    match ord_res { #err(e) -> #err(e), ord -> (ord, lp_clear) }
+  }
+}

@@ -1,0 +1,436 @@
+//! Shared IO-edge iterators and boundary-sharing helpers for `#parFork` and `#dagSchedule` nodes
+//! (`R7-02b/par-fork-plan`).
+//!
+//! Mirrors the edge-traversal and boundary-value visitors of `crates/zed-zir/src/par_fork_io.rs` in pure
+//! `SyntaxMode::DotAssign`. Each Rust `for_each_*` / `try_for_each_*` visitor keeps its Rust name and returns
+//! the visited items in visit order; the caller folds over that list and stops at its first error, which
+//! gives the same result as the Rust closure returning `Err`. DAG acyclicity, transitive-reduction bitset
+//! verification, and `VersionRank` monotonicity live in `zir.par_fork_io_dag`.
+//!
+//! Mirrors: crates/zed-zir/src/par_fork_io.rs
+
+import zir.ir.{Region, ZirModule, zir_dag_schedule_plan, zir_region_pool_slice};
+
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind};
+
+import zir.par_fork.{DagChunkMeta, DagInputSource, DagOutputSource, work_quantum_zero};
+
+import zir.arr.{slice_ints};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Directed value-transfer edge `(src, dst, is_output_edge)` across a `#parFork` or `#dagSchedule` boundary.
+///
+/// ## Fields
+/// - [src]: Source SSA value (outer input, predecessor result, or child result).
+/// - [dst]: Destination SSA value (branch/chunk param or outer node output).
+/// - [is_output_edge]: `true` when transferring a child result to a node output.
+struct ParDirectedEdge { src: ValueId, dst: ValueId, is_output_edge: bool }
+
+/// Ordered pair of SSA values representing either an `(outer, inner)` IO edge or a `(producer, consumer)`
+/// dataflow/control edge.
+///
+/// ## Fields
+/// - [first]: First SSA value endpoint.
+/// - [second]: Second SSA value endpoint.
+struct ParEdge { first: ValueId, second: ValueId }
+
+/// Boundary value that MUST be `MaybeShared` when a `#parFork` or `#dagSchedule` node runs in parallel
+/// (`#always` or `#guarded`).
+///
+/// ## Fields
+/// - [value]: Boundary SSA value ID.
+/// - [role]: Human-readable diagnostic role label.
+struct ParBoundaryVal { value: ValueId, role: Utf8String }
+
+/// Returns a sentinel [DagChunkMeta] for bounds-checked indexing fallbacks.
+local default_chunk_meta() -> DagChunkMeta {
+  DagChunkMeta(
+    region: -1,
+    quantum: work_quantum_zero(),
+    heft_rank: 0,
+    lpt_rank: 0,
+    heft_lane: 0,
+    input_sources: [],
+    result_count: 0,
+  )
+}
+
+/// Appends a [ParDirectedEdge] to [acc] iff [opt_src] is `#some(sv)`.
+local push_opt_directed(
+  acc: [ParDirectedEdge],
+  opt_src: #none | #some(ValueId),
+  dst: ValueId,
+  is_output_edge: bool,
+) -> [ParDirectedEdge] {
+  match opt_src { #some(sv) -> acc.push(ParDirectedEdge(src: sv, dst:, is_output_edge:)), #none -> acc }
+}
+
+/// Returns forwarded outer inputs, stripping the leading `Bool` predicate on `#gamma` or `#guarded`
+/// `#parFork`/`#dagSchedule` nodes.
+///
+/// ## Params
+/// - [kind]: Structural node kind.
+/// - [inputs]: Full node input value slice.
+///
+/// ## Returns
+/// Forwarded outer input values (empty if guarded with zero inputs).
+par_node_fwd_inputs(kind: NodeKind, inputs: [ValueId]) -> [ValueId] {
+  strip_pred = match kind {
+    #gamma(_) -> true,
+    #parFork(_, fork_mode, _, _) -> fork_mode == #guarded,
+    #dagSchedule(fork_mode, _, _) -> fork_mode == #guarded,
+    _ -> false,
+  };
+  if strip_pred { slice_ints(inputs, 1, inputs.len) } else { inputs }
+}
+
+/// Resolves the target outer output slot for branch [br_idx] under [join_mode].
+local par_fork_target_output(join_mode: JoinMode, br_idx: int, outputs: [ValueId]) -> #none | #some(ValueId) {
+  match join_mode {
+    #all -> if br_idx >= 0 && br_idx < outputs.len { #some(outputs[br_idx] else #outOfBounds -> -1) } else {
+      #none
+    },
+    #cancelOnFalse -> if outputs.len > 0 { #some(outputs[0] else #outOfBounds -> -1) } else { #none },
+    #cancelOnTrue -> if outputs.len > 0 { #some(outputs[0] else #outOfBounds -> -1) } else { #none },
+    #speculativeSelect -> if br_idx >= 1 && outputs.len > 0 {
+      #some(outputs[0] else #outOfBounds -> -1)
+    } else { #none },
+  }
+}
+
+/// Returns every directed `(src, dst, is_output_edge)` value-transfer edge of a `#parFork` node in visit
+/// order.
+local try_for_each_par_fork_directed(
+  m: ZirModule,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  branches: IdSpan,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> [ParDirectedEdge] {
+  fwd = if fork_mode == #guarded then slice_ints(inputs, 1, inputs.len) else inputs;
+  empty_ints: [int] = [];
+  def_reg: Region = Region(kind: #parForkBranch, params: [], nodes: [], results: []);
+  br_ids = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_ints };
+  loop br_idx {
+    initial .out: [ParDirectedEdge] = [];
+    while br_idx < br_ids.len;
+    br = br_ids[br_idx] else #outOfBounds -> -1;
+    if br >= 0 && br < m.regions.len {
+      breg = m.regions[br] else #outOfBounds -> def_reg;
+      // Forward outer inputs to zipped branch parameters.
+      lim = if fwd.len < breg.params.len then fwd.len else breg.params.len;
+      after_in = loop k {
+        initial .acc = out;
+        while k < lim;
+        inp = fwd[k] else #outOfBounds -> -1;
+        bp = breg.params[k] else #outOfBounds -> -1;
+        acc' = acc.push(ParDirectedEdge(src: inp, dst: bp, is_output_edge: false));
+      }.acc;
+      // Connect first branch result to its target output slot when applicable.
+      if breg.results.len > 0 {
+        bres = breg.results[0] else #outOfBounds -> -1;
+        out' = match par_fork_target_output(join_mode, br_idx, outputs) {
+          #some(ov) -> after_in.push(ParDirectedEdge(src: bres, dst: ov, is_output_edge: true)),
+          #none -> after_in,
+        };
+      } else {
+        out' = after_in;
+      };
+    };
+  }.out
+}
+
+/// Resolves the SSA result value of `(chunk, result_idx)` inside [chunks] and [m].
+local resolve_chunk_result(m: ZirModule, chunks: [DagChunkMeta], chunk: int, result_idx: int) -> #none
+  | #some(ValueId) {
+  def_reg: Region = Region(kind: #dagChunk, params: [], nodes: [], results: []);
+  def_meta: DagChunkMeta = default_chunk_meta();
+  if chunk < 0 || chunk >= chunks.len { #none } else {
+    cm = chunks[chunk] else #outOfBounds -> def_meta;
+    if cm.region < 0 || cm.region >= m.regions.len { #none } else {
+      reg = m.regions[cm.region] else #outOfBounds -> def_reg;
+      if result_idx < 0 || result_idx >= reg.results.len { #none } else {
+        #some(reg.results[result_idx] else #outOfBounds -> -1)
+      }
+    }
+  }
+}
+
+/// Returns every directed `(src, dst, is_output_edge)` value-transfer edge of a `#dagSchedule` node in visit
+/// order.
+local try_for_each_dag_schedule_directed(
+  m: ZirModule,
+  fork_mode: ForkMode,
+  schedule_idx: int,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> [ParDirectedEdge] {
+  match zir_dag_schedule_plan(m, schedule_idx) {
+    #none -> [],
+    #some(plan) -> {
+      outer = if fork_mode == #guarded then slice_ints(inputs, 1, inputs.len) else inputs;
+      def_reg: Region = Region(kind: #dagChunk, params: [], nodes: [], results: []);
+      def_meta: DagChunkMeta = default_chunk_meta();
+      def_out: DagOutputSource = DagOutputSource(chunk_idx: -1, result_idx: -1);
+      // Emit chunk input edges (outer input or predecessor chunk output -> chunk param).
+      after_chunks = loop i {
+        initial .acc: [ParDirectedEdge] = [];
+        while i < plan.chunks.len;
+        meta = plan.chunks[i] else #outOfBounds -> def_meta;
+        if meta.region >= 0 && meta.region < m.regions.len {
+          creg = m.regions[meta.region] else #outOfBounds -> def_reg;
+          lim = if meta.input_sources.len < creg.params.len { meta.input_sources.len } else {
+            creg.params.len
+          };
+          acc' = loop j {
+            initial .inner = acc;
+            while j < lim;
+            src: DagInputSource = meta.input_sources[j] else #outOfBounds -> #outerInput(-1);
+            param = creg.params[j] else #outOfBounds -> -1;
+            src_val = match src {
+              #outerInput(slot) -> if slot >= 0 && slot < outer.len {
+                #some(outer[slot] else #outOfBounds -> -1)
+              } else { #none },
+              #chunkOutput(chunk, ridx) -> resolve_chunk_result(m, plan.chunks, chunk, ridx),
+            };
+            inner' = push_opt_directed(inner, src_val, param, false);
+          }.inner;
+        };
+      }.acc;
+      // Emit schedule output edges (chunk result -> node output).
+      out_lim = if outputs.len < plan.output_sources.len then outputs.len else plan.output_sources.len;
+      loop i {
+        initial .acc = after_chunks;
+        while i < out_lim;
+        ov = outputs[i] else #outOfBounds -> -1;
+        os = plan.output_sources[i] else #outOfBounds -> def_out;
+        res_opt = resolve_chunk_result(m, plan.chunks, os.chunk_idx, os.result_idx);
+        acc' = push_opt_directed(acc, res_opt, ov, true);
+      }.acc
+    },
+  }
+}
+
+/// Returns every directed `(src, dst, is_output_edge)` value-transfer edge of a `#parFork` or `#dagSchedule`
+/// node in visit order (empty for all other node kinds).
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [kind]: Node kind.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// Ordered `[ParDirectedEdge]`.
+try_for_each_par_or_dag_directed_edge(
+  m: ZirModule,
+  kind: NodeKind,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> [ParDirectedEdge] {
+  match kind {
+    #parFork(join_mode, fork_mode, _, branches) -> try_for_each_par_fork_directed(
+      m,
+      join_mode,
+      fork_mode,
+      branches,
+      inputs,
+      outputs,
+    ),
+    #dagSchedule(fork_mode, _, schedule_idx) -> try_for_each_dag_schedule_directed(
+      m,
+      fork_mode,
+      schedule_idx,
+      inputs,
+      outputs,
+    ),
+    _ -> [],
+  }
+}
+
+/// Returns the unified `(outer, inner)` IO edges of a `#parFork` or `#dagSchedule` node in visit order.
+///
+/// Output edges flip `(src, dst)` to `(dst, src)` so the outer value is always [ParEdge::first].
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [kind]: Node kind.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// Ordered `[ParEdge]` pairs.
+try_for_each_par_or_dag_io_edge(
+  m: ZirModule,
+  kind: NodeKind,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> [ParEdge] {
+  def_e: ParDirectedEdge = ParDirectedEdge(src: -1, dst: -1, is_output_edge: false);
+  directed = try_for_each_par_or_dag_directed_edge(m, kind, inputs, outputs);
+  loop i {
+    initial .out: [ParEdge] = [];
+    while i < directed.len;
+    e = directed[i] else #outOfBounds -> def_e;
+    pair = if e.is_output_edge { ParEdge(first: e.dst, second: e.src) } else {
+      ParEdge(first: e.src, second: e.dst)
+    };
+    out' = out.push(pair);
+  }.out
+}
+
+/// Appends control-dependency edges `(ctrl, ov)` for every `ov` in [outputs].
+local push_ctrl_edges(base: [ParEdge], ctrl: ValueId, outputs: [ValueId]) -> [ParEdge] {
+  loop i {
+    initial .acc = base;
+    while i < outputs.len;
+    ov = outputs[i] else #outOfBounds -> -1;
+    acc' = acc.push(ParEdge(first: ctrl, second: ov));
+  }.acc
+}
+
+/// Returns every directed `(producer, consumer)` dataflow and control-dependency edge of a `#parFork` or
+/// `#dagSchedule` node (forwarded outer inputs, inter-chunk dependencies, guard/condition control edges, and
+/// node outputs).
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [kind]: Node kind.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// Ordered `[ParEdge]` `(producer, consumer)` dependency pairs.
+for_each_par_node_dataflow_edge(
+  m: ZirModule,
+  kind: NodeKind,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> [ParEdge] {
+  def_e: ParDirectedEdge = ParDirectedEdge(src: -1, dst: -1, is_output_edge: false);
+  def_reg: Region = Region(kind: #parForkBranch, params: [], nodes: [], results: []);
+  directed = try_for_each_par_or_dag_directed_edge(m, kind, inputs, outputs);
+  // Start with all value-transfer dataflow edges.
+  base = loop i {
+    initial .out: [ParEdge] = [];
+    while i < directed.len;
+    e = directed[i] else #outOfBounds -> def_e;
+    out' = out.push(ParEdge(first: e.src, second: e.dst));
+  }.out;
+  // Add guard control edges `(inputs[0], ov)` when `ForkMode::Guarded`.
+  guarded = match kind {
+    #parFork(_, fm, _, _) -> fm == #guarded,
+    #dagSchedule(fm, _, _) -> fm == #guarded,
+    _ -> false,
+  };
+  with_guard = if guarded && inputs.len > 0 {
+    push_ctrl_edges(base, inputs[0] else #outOfBounds -> -1, outputs)
+  } else { base };
+  // Add speculative condition control edges `(branch0.results[0], ov)`.
+  match kind {
+    #parFork(#speculativeSelect, _, _, branches) -> match zir_region_pool_slice(m, branches) {
+      #none -> with_guard,
+      #some(brs) -> if brs.len == 0 { with_guard } else {
+        cond_br = brs[0] else #outOfBounds -> -1;
+        if cond_br < 0 || cond_br >= m.regions.len { with_guard } else {
+          creg = m.regions[cond_br] else #outOfBounds -> def_reg;
+          if creg.results.len == 0 { with_guard } else {
+            push_ctrl_edges(with_guard, creg.results[0] else #outOfBounds -> -1, outputs)
+          }
+        }
+      },
+    },
+    _ -> with_guard,
+  }
+}
+
+/// Appends every value in [vals] to [acc] tagged with [role].
+local push_boundary_role(acc: [ParBoundaryVal], vals: [ValueId], role: Utf8String) -> [ParBoundaryVal] {
+  loop i {
+    initial .out = acc;
+    while i < vals.len;
+    out' = out.push(ParBoundaryVal(value: vals[i] else #outOfBounds -> -1, role:));
+  }.out
+}
+
+/// Returns the bounds-checked chunk `RegionId` slice of a `#dagSchedule` node, mirroring
+/// `ZirModule::dag_schedule_chunks` of `crates/zed-zir/src/par_fork.rs`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [chunks]: Chunk region pool span.
+///
+/// ## Returns
+/// `#some(chunk_ids)`, or `#none` when [chunks] lies outside the region pool.
+zir_dag_schedule_chunks(m: ZirModule, chunks: IdSpan) -> #none | #some([RegionId]) = zir_region_pool_slice(
+  m,
+  chunks,
+);
+
+/// Returns every boundary value that MUST be `MaybeShared` when a `#parFork` or `#dagSchedule` runs in
+/// parallel (`#always` or `#guarded`), in visit order.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [kind]: Node kind.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// Ordered `[ParBoundaryVal]` records (empty for inline or non-parallel nodes).
+try_for_each_par_boundary_val(
+  m: ZirModule,
+  kind: NodeKind,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> [ParBoundaryVal] {
+  is_par = match kind {
+    #parFork(_, fm, _, _) -> fm != #inline,
+    #dagSchedule(fm, _, _) -> fm != #inline,
+    _ -> false,
+  };
+  if !is_par { [] } else {
+    // Emit forwarded outer inputs and outer outputs.
+    empty_bv: [ParBoundaryVal] = [];
+    fwd = par_node_fwd_inputs(kind, inputs);
+    after_in = push_boundary_role(empty_bv, fwd, "parallel fork captured input");
+    after_out = push_boundary_role(after_in, outputs, "parallel fork output");
+    // For `#dagSchedule`, also mark all chunk region parameters and results.
+    match kind {
+      #dagSchedule(_, chunks, _) -> match zir_dag_schedule_chunks(m, chunks) {
+        #none -> after_out,
+        #some(ch_ids) -> {
+          def_reg: Region = Region(kind: #dagChunk, params: [], nodes: [], results: []);
+          loop i {
+            initial .acc = after_out;
+            while i < ch_ids.len;
+            ch = ch_ids[i] else #outOfBounds -> -1;
+            if ch >= 0 && ch < m.regions.len {
+              reg = m.regions[ch] else #outOfBounds -> def_reg;
+              with_p = push_boundary_role(acc, reg.params, "DagSchedule inter-chunk value");
+              acc' = push_boundary_role(with_p, reg.results, "DagSchedule inter-chunk value");
+            };
+          }.acc
+        },
+      },
+      _ -> after_out,
+    }
+  }
+}
+
+/// Same result as [try_for_each_par_or_dag_directed_edge]; the name used by existing callers.
+par_or_dag_directed_edges(
+  m: ZirModule,
+  kind: NodeKind,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> [ParDirectedEdge] {
+  try_for_each_par_or_dag_directed_edge(m, kind, inputs, outputs)
+}
+
+/// Same result as [try_for_each_par_boundary_val]; the name used by existing callers.
+par_boundary_vals(m: ZirModule, kind: NodeKind, inputs: [ValueId], outputs: [ValueId]) -> [ParBoundaryVal] {
+  try_for_each_par_boundary_val(m, kind, inputs, outputs)
+}

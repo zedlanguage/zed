@@ -1,0 +1,210 @@
+//! Tail-node classification of regions for contification.
+//!
+//! Mirrors: crates/zed-zir/src/contify_hierarchy.rs (`find_tail_node`, `node_is_pure_total_leaf`,
+//! `prim_is_pure_total`, and the `used_by_non_return` scan of `build_region_hierarchy`).
+
+import zir.contify_types.{OptNodeId};
+
+import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import zir.validate_arena.{get_node};
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.id.{ints_eq};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Marks every value used as an input of a node that is not `#returnNode`.
+///
+/// Mirrors the `used_by_non_return` loop of `build_region_hierarchy`.
+///
+/// ## Params
+/// - [m]: Module to scan.
+///
+/// ## Returns
+/// Bit set over `ValueId` indices.
+used_by_non_return_set(m: ZirModule) -> BitSet {
+  loop nid {
+    initial .used = bitset_with_capacity(m.values.len);
+    while nid < m.nodes.len;
+    is_ret = match get_node(m, nid) {
+      #ok(nd) -> match nd.kind { #returnNode -> true, _ -> false },
+      #err(_) -> true,
+    };
+    if !is_ret {
+      ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+      used' = loop k {
+        initial .u = used;
+        while k < ins.len;
+        (u2, _) = bitset_insert(u, ins[k] else #outOfBounds -> -1);
+        u' = u2;
+      }.u;
+    };
+  }.used
+}
+
+/// Returns `true` iff node [nid] exists and is a `#returnNode`.
+///
+/// ## Params
+/// - [m]: Enclosing module.
+/// - [nid]: Node to inspect.
+///
+/// ## Returns
+/// `true` for an existing `#returnNode`.
+local node_is_return(m: ZirModule, nid: NodeId) -> bool {
+  match get_node(m, nid) { #ok(nd) -> match nd.kind { #returnNode -> true, _ -> false }, #err(_) -> false }
+}
+
+/// Picks the tail candidate of [region]: the producer of output 0 of its first result, or else the last
+/// non-return node of [node_order].
+///
+/// ## Params
+/// - [m]: Enclosing module.
+/// - [rid]: Region handle.
+/// - [region]: Region record.
+/// - [node_order]: Topological node order of [region].
+///
+/// ## Returns
+/// `#some(candidate)` or `#none`.
+local tail_candidate(m: ZirModule, rid: RegionId, region: Region, node_order: [NodeId]) -> OptNodeId {
+  if region.results.len > 0 {
+    first_res = region.results[0] else #outOfBounds -> -1;
+    if first_res < 0 || first_res >= m.values.len { #none } else {
+      def_vd: ValueDef = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+      def = m.values[first_res] else #outOfBounds -> def_vd;
+      match def.origin {
+        #nodeOutput(node, index) -> if index == 0 && def.region == rid then #some(node) else #none,
+        #regionParam(_, _) -> #none,
+      }
+    }
+  } else {
+    found = loop k {
+      initial .hit = -1;
+      while k < node_order.len && hit < 0;
+      n = node_order[node_order.len - 1 - k] else #outOfBounds -> -1;
+      if !node_is_return(m, n) {
+        hit' = n;
+      };
+    }.hit;
+    if found < 0 then #none else #some(found)
+  }
+}
+
+/// Returns `true` iff every node after position [pos] of [node_order] exists and is a `#returnNode` or a
+/// pure, total leaf.
+///
+/// ## Params
+/// - [m]: Enclosing module.
+/// - [node_order]: Topological node order.
+/// - [pos]: Position of the tail candidate.
+///
+/// ## Returns
+/// `true` iff no later node has an effect.
+local later_nodes_are_leaves(m: ZirModule, node_order: [NodeId], pos: int) -> bool {
+  loop k {
+    initial .ok = true;
+    while pos + 1 + k < node_order.len && ok;
+    later = node_order[pos + 1 + k] else #outOfBounds -> -1;
+    ok' = match get_node(m, later) {
+      #ok(nd) -> match nd.kind { #returnNode -> true, _ -> node_is_pure_total_leaf(nd.kind) },
+      #err(_) -> false,
+    };
+  }.ok
+}
+
+/// Identifies the unique tail node of [region] in topological [node_order] in `O(|nodes|)`.
+///
+/// Mirrors `contify_hierarchy::find_tail_node`.
+///
+/// ## Params
+/// - [m]: Enclosing module.
+/// - [rid]: Region handle.
+/// - [region]: Region record.
+/// - [node_order]: Topological node order of [region].
+/// - [used_by_non_return]: Values used as inputs of non-return nodes.
+///
+/// ## Returns
+/// `#some(tail_node)` or `#none`.
+find_tail_node(
+  m: ZirModule,
+  rid: RegionId,
+  region: Region,
+  node_order: [NodeId],
+  used_by_non_return: BitSet,
+) -> OptNodeId {
+  match tail_candidate(m, rid, region, node_order) {
+    #none -> #none,
+    #some(candidate) -> match zir_node_outputs(m, candidate) {
+      #none -> #none,
+      #some(outs) -> if !ints_eq(outs, region.results) { #none } else {
+        pos = loop k {
+          initial .p = -1;
+          while k < node_order.len && p < 0;
+          if (node_order[k] else #outOfBounds -> -1) == candidate {
+            p' = k;
+          };
+        }.p;
+        used = loop k {
+          initial .any = false;
+          while k < outs.len && !any;
+          any' = bitset_contains(used_by_non_return, outs[k] else #outOfBounds -> -1);
+        }.any;
+        if pos < 0 || !later_nodes_are_leaves(m, node_order, pos) || used { #none } else { #some(candidate) }
+      },
+    },
+  }
+}
+
+/// Returns `true` iff a node of [kind] is a pure, total leaf with no child regions.
+///
+/// Mirrors `contify_hierarchy::node_is_pure_total_leaf`.
+///
+/// ## Params
+/// - [kind]: Node kind.
+///
+/// ## Returns
+/// `true` for constants, parameter loads, lambdas, and pure total primitives.
+node_is_pure_total_leaf(kind: NodeKind) -> bool {
+  match kind {
+    #constVal(_) -> true,
+    #loadParam(_) -> true,
+    #lambda(_, _, _) -> true,
+    #prim(op) -> prim_is_pure_total(op),
+    #apply(_) -> false,
+    #gamma(_) -> false,
+    #parBool(_, _, _) -> false,
+    #parFork(_, _, _, _) -> false,
+    #dagSchedule(_, _, _) -> false,
+    #theta(_) -> false,
+    #elseHandle(_, _, _) -> false,
+    #portCall(_, _) -> false,
+    #returnNode -> false,
+  }
+}
+
+/// Returns `true` iff [op] can neither fail nor have an effect.
+///
+/// Mirrors `contify_hierarchy::prim_is_pure_total`.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// `true` for the listed pure, total primitives.
+prim_is_pure_total(op: PrimOp) -> bool {
+  match op {
+    (#add | #sub | #mul | #neg | #abs | #eq | #ne | #lt | #le | #gt | #ge) -> true,
+    (#and | #or | #not | #xor | #bitAnd | #bitOr | #bitXor | #bitNot) -> true,
+    (#tupleMake | #tupleGet(_) | #arrayMake | #arrayLen | #arrayPush | #arrayConcat) -> true,
+    (#atomWrap(_) | #atomTag | #atomIs(_) | #isAnyAtom | #recordMake) -> true,
+    (#mapMake | #mapSet | #mapRemove | #mapLen | #mapContains | #mapKeys | #mapValues | #mapImage) -> true,
+    (#setMake | #setInsert | #setRemove | #setContains | #setLen | #setUnion | #setInter | #setDiff) -> true,
+    (#bytesMake | #bytesLen | #bytesConcat) -> true,
+    (#strLen | #strByteLen | #strBytes | #strSlice) -> true,
+    (#rangeMake(_) | #rangeMakeOpen | #rangeContains) -> true,
+    _ -> false,
+  }
+}

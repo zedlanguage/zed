@@ -1,0 +1,262 @@
+//! Rebuilds a compact `ZirModule` that holds only the live functions, regions, nodes and values.
+//!
+//! Mirrors: crates/zed-zir/src/tree_shake/rebuild.rs (rebuild_shaken_module, rebuild_funcs, rebuild_regions,
+//! rebuild_values_and_facts)
+//!
+//! Node rebuilding (`rebuild_nodes` and its helpers) is in `tree_shake/rebuild_nodes.zed`.
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{FuncDef, Region, ValueDef, ValueOrigin, ZirModule, zir_module_new};
+
+import zir.ir_ids.{ValueId};
+
+import zir.tree_shake.meta.{remap_dag_schedules, remap_metadata_and_plans};
+
+import zir.tree_shake.rebuild_nodes.{rebuild_nodes};
+
+import zir.tree_shake.tables.{
+  RemapTables,
+  remap_region,
+  remap_tables_build,
+  remap_tables_live_node,
+  remap_tables_live_region,
+  remap_value,
+};
+
+import zir.tree_shake.types.{Reachability, TreeShakeRes, TreeShakeStats};
+
+/// Rebuilds a compact `ZirModule` that holds only the entities marked live in [reach] (Rust
+/// `rebuild_shaken_module`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [reach]: Reachability flags.
+///
+/// ## Returns
+/// `#ok((shaken_module, stats))` or `#err(ZirError)`.
+rebuild_shaken_module(m: ZirModule, reach: Reachability) -> TreeShakeRes = match remap_tables_build(
+  m,
+  reach,
+) {
+  #err(e) -> #err(e),
+  #ok(maps0) -> match remap_dag_schedules(m, maps0) {
+    #err(e) -> #err(e),
+    #ok(dag_out) -> {
+      maps = maps0 with { dag_schedules = dag_out[1] };
+      new_entry: #none | #some(int) = match m.entry {
+        #none -> #none,
+        #some(e) -> maps.funcs[e] else #outOfBounds -> #none,
+      };
+      s0 = zir_module_new() with {
+        entry = new_entry,
+        dag_schedules = dag_out[0],
+        funcs = rebuild_funcs(m, maps),
+      };
+      match rebuild_regions(m, maps, s0) {
+        #err(e) -> #err(e),
+        #ok(s1) -> match rebuild_nodes(m, maps, s1) {
+          #err(e) -> #err(e),
+          #ok(s2) -> match rebuild_values_and_facts(m, maps, s2) {
+            #err(e) -> #err(e),
+            #ok(s3) -> match remap_metadata_and_plans(m, maps, s3) {
+              #err(e) -> #err(e),
+              #ok(shaken) -> #ok((shaken, shake_stats(m, shaken, maps))),
+            },
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Builds the statistics of one shake; the removed counts saturate at zero as in Rust.
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [shaken]: Rebuilt module.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// The `TreeShakeStats`.
+local shake_stats(m: ZirModule, shaken: ZirModule, maps: RemapTables) -> TreeShakeStats = TreeShakeStats(
+  funcs_before: m.funcs.len,
+  funcs_after: shaken.funcs.len,
+  funcs_removed: max(m.funcs.len - shaken.funcs.len, 0),
+  regions_removed: max(m.regions.len - shaken.regions.len, 0),
+  nodes_removed: max(m.nodes.len - shaken.nodes.len, 0),
+  func_remap: maps.funcs,
+);
+
+/// Keeps the live `FuncDef` entries and remaps each `body` (Rust `rebuild_funcs`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// The compacted `FuncDef` table.
+local rebuild_funcs(m: ZirModule, maps: RemapTables) -> [FuncDef] = loop fid {
+  initial .out: [FuncDef] = [];
+  while fid < m.funcs.len;
+  out' = match maps.funcs[fid] {
+    #some(_) -> match m.funcs[fid] {
+      #outOfBounds -> out,
+      fdef -> out.push(fdef with { body = remap_tables_live_region(maps, fdef.body) }),
+    },
+    _ -> out,
+  };
+}.out;
+
+/// Keeps the live `Region` entries and remaps their `params`, `nodes` and `results` (Rust `rebuild_regions`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+/// - [shaken]: Target module.
+///
+/// ## Returns
+/// `#ok(updated_shaken)` or `#err(ZirError)`.
+local rebuild_regions(m: ZirModule, maps: RemapTables, shaken: ZirModule) -> #ok(ZirModule) | #err(ZirError) {
+  st = loop rid {
+    initial .regs: [Region] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while rid < m.regions.len && match err { #none -> true, #some(_) -> false };
+    (regs', err') = match maps.regions[rid] {
+      #some(_) -> match m.regions[rid] {
+        #outOfBounds -> (regs, err),
+        reg -> match rebuild_one_region(reg, maps) {
+          #err(e) -> (regs, #some(e)),
+          #ok(nr) -> (regs.push(nr), err),
+        },
+      },
+      _ -> (regs, err),
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(shaken with { regions = shaken.regions.concat(st.regs) }) }
+}
+
+/// Remaps one live `Region`, in the Rust order `params`, `nodes`, `results`.
+///
+/// ## Params
+/// - [reg]: Original region.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(region)` or `#err(ZirError)`.
+local rebuild_one_region(reg: Region, maps: RemapTables) -> #ok(Region)
+  | #err(ZirError) = match remap_value_list(reg.params, maps) {
+  #err(e) -> #err(e),
+  #ok(params) -> {
+    nodes = loop j {
+      initial .ns: [int] = [];
+      while j < reg.nodes.len;
+      ns' = match reg.nodes[j] { #outOfBounds -> ns, nid -> ns.push(remap_tables_live_node(maps, nid)) };
+    }.ns;
+    match remap_value_list(reg.results, maps) {
+      #err(e) -> #err(e),
+      #ok(results) -> #ok(Region(kind: reg.kind, params:, nodes:, results:)),
+    }
+  },
+};
+
+/// Remaps every `ValueId` in [vals] through `maps.values`.
+///
+/// ## Params
+/// - [vals]: Original values.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(remapped_vals)` or `#err(ZirError)` at the first pruned or out-of-bounds value.
+local remap_value_list(vals: [ValueId], maps: RemapTables) -> #ok([ValueId]) | #err(ZirError) {
+  st = loop i {
+    initial .out: [ValueId] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while i < vals.len && match err { #none -> true, #some(_) -> false };
+    (out', err') = match vals[i] {
+      #outOfBounds -> (out, err),
+      vid -> match remap_value(maps, vid) { #err(e) -> (out, #some(e)), #ok(nv) -> (out.push(nv), err) },
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(st.out) }
+}
+
+/// Keeps the live `ValueDef` and `EdgeFact` entries, remapping `AliasClass` `#region` references (Rust
+/// `rebuild_values_and_facts`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+/// - [shaken]: Target module.
+///
+/// ## Returns
+/// `#ok(updated_shaken)` or `#err(ZirError)`.
+local rebuild_values_and_facts(m: ZirModule, maps: RemapTables, shaken: ZirModule) -> #ok(ZirModule)
+  | #err(ZirError) {
+  st = loop vid {
+    initial .vals: [ValueDef] = [];
+    initial .facts: [EdgeFact] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while vid < m.values.len && match err { #none -> true, #some(_) -> false };
+    (vals', facts', err') = match maps.values[vid] {
+      #some(_) -> match m.values[vid] {
+        #outOfBounds -> (vals, facts, err),
+        def -> match m.edge_facts[vid] {
+          #outOfBounds -> (vals, facts, err),
+          fact -> match rebuild_one_value(m, vid, def, fact, maps) {
+            #err(e) -> (vals, facts, #some(e)),
+            #ok(pair) -> (vals.push(pair[0]), facts.push(pair[1]), err),
+          },
+        },
+      },
+      _ -> (vals, facts, err),
+    };
+  };
+  match st.err {
+    #some(e) -> #err(e),
+    #none -> #ok(
+      shaken with { values = shaken.values.concat(st.vals), edge_facts = shaken.edge_facts.concat(st.facts) },
+    ),
+  }
+}
+
+/// Remaps one live `ValueDef` and its `EdgeFact`.
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [vid]: Original `ValueId`.
+/// - [def]: Its value definition.
+/// - [fact]: Its edge fact.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok((value_def, edge_fact))` or `#err(ZirError)`.
+local rebuild_one_value(m: ZirModule, vid: ValueId, def: ValueDef, fact: EdgeFact, maps: RemapTables) -> #ok(
+  (ValueDef, EdgeFact),
+)
+  | #err(ZirError) {
+  origin_res: #ok(ValueOrigin) | #err(ZirError) = match def.origin {
+    #regionParam(r, index) -> match remap_region(maps, r) {
+      #err(e) -> #err(e),
+      #ok(nr) -> #ok(#regionParam(nr, index)),
+    },
+    #nodeOutput(node, index) -> #ok(#nodeOutput(remap_tables_live_node(maps, node), index)),
+  };
+  match origin_res {
+    #err(e) -> #err(e),
+    #ok(origin) -> {
+      new_def = ValueDef(region: remap_tables_live_region(maps, def.region), origin:, name: def.name);
+      fact_res: #ok(EdgeFact) | #err(ZirError) = match fact.alias {
+        #region(old_rid) -> match maps.regions[old_rid] {
+          #outOfBounds -> #err(#regionOutOfBounds(old_rid, m.regions.len)),
+          #none -> #err(#invalidEdgeFact(vid, "AliasClass::Region references unreachable region")),
+          #some(nr) -> #ok(fact with { alias = #region(nr) }),
+        },
+        _ -> #ok(fact),
+      };
+      match fact_res { #err(e) -> #err(e), #ok(new_fact) -> #ok((new_def, new_fact)) }
+    },
+  }
+}

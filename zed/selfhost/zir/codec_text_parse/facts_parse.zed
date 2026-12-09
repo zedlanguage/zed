@@ -1,0 +1,429 @@
+//! S-expression parsers for [EdgeFact], [DomainSummary], [AliasClass], and [CostHint] clauses.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_parse.rs (`parse_edge_fact`, `parse_domain_body`, `parse_opt_int`,
+//! `parse_alias`, `parse_cost`).
+
+import zir.codec_text_lex.{
+  TextLexer,
+  parse_int_checked,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_int,
+  text_lexer_parse_prefixed_id,
+  text_lexer_parse_u64,
+  text_lexer_peek_lparen,
+  text_lexer_peek_rparen,
+};
+
+import zir.codec_text_lex_ext.{text_lexer_next_string};
+
+import zir.codec_text_parse.frames.{expect_head};
+
+import zir.codec_text_parse.type_parse.{parse_zir_type};
+
+import zir.error.{CodecError};
+
+import zir.facts.{
+  AliasClass,
+  Congruence,
+  CostHint,
+  DomainSummary,
+  EdgeFact,
+  FactAddress,
+  IntInterval,
+  OptInt,
+  Purity,
+  domain_summary_default,
+  edge_fact_unknown,
+};
+
+import hash.digest.{digest_from_hex};
+
+import hash.error.{digest_parse_error_display};
+
+import intern.interner.{StringInterner};
+
+/// Parses `(fact (clause ...) ...)` into an [EdgeFact]; clauses not present keep their unknown defaults.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(fact`.
+/// - [it]: Interner receiving type names.
+///
+/// ## Returns
+/// `(lexer, interner, fact)`, or `#err(CodecError)`.
+parse_edge_fact(lex: TextLexer, it: StringInterner) -> (TextLexer, StringInterner, EdgeFact)
+  | #err(CodecError) {
+  match expect_head(lex, "fact") {
+    #err(e) -> #err(e),
+    l0 -> {
+      st = loop {
+        initial .cur = l0;
+        initial .ints = it;
+        initial .fact = edge_fact_unknown();
+        initial .done = false;
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while !done && ok;
+        (l1, is_rp) = text_lexer_peek_rparen(cur);
+        if is_rp {
+          cur' = l1;
+          done' = true;
+        } else {
+          match parse_edge_fact_clause(l1, ints, fact) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (l2, i2, f2) -> {
+              cur' = l2;
+              ints' = i2;
+              fact' = f2;
+            },
+          };
+        };
+      };
+      if !st.ok { #err(st.err_val) } else {
+        match text_lexer_expect_rparen(st.cur) { #err(e) -> #err(e), l3 -> (l3, st.ints, st.fact) }
+      }
+    },
+  }
+}
+
+/// Parses one `(name ...)` clause of an edge fact, including its closing `)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the clause's `(`.
+/// - [it]: Interner.
+/// - [fact]: Fact built so far.
+local parse_edge_fact_clause(lex: TextLexer, it: StringInterner, fact: EdgeFact) -> (
+  TextLexer,
+  StringInterner,
+  EdgeFact,
+)
+  | #err(CodecError) {
+  parsed: (TextLexer, StringInterner, EdgeFact) | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l0 -> match text_lexer_next_atom(l0) {
+      #err(e) -> #err(e),
+      (l1, head) -> match head {
+        "ty" -> match parse_zir_type(l1, it) {
+          #err(e) -> #err(e),
+          (l2, i2, ty) -> (l2, i2, fact with { ty = ty }),
+        },
+        "domain" -> match parse_domain_body(l1) {
+          #err(e) -> #err(e),
+          (l2, dom) -> (l2, it, fact with { domain = dom }),
+        },
+        "alias" -> match parse_alias(l1) { #err(e) -> #err(e), (l2, a) -> (l2, it, fact with { alias = a }) },
+        "purity" -> match parse_purity(l1) {
+          #err(e) -> #err(e),
+          (l2, p) -> (l2, it, fact with { purity = p }),
+        },
+        "cost" -> match parse_cost(l1) { #err(e) -> #err(e), (l2, c) -> (l2, it, fact with { cost = c }) },
+        "addr" -> match parse_fact_addr(l1) {
+          #err(e) -> #err(e),
+          (l2, addr) -> (l2, it, fact with { fact_addr = addr }),
+        },
+        other -> #err(text_lexer_err(l1, "unknown edge-fact clause `" ++ other ++ "`")),
+      },
+    },
+  };
+  match parsed {
+    #err(e) -> #err(e),
+    (l3, i3, f3) -> match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, i3, f3) },
+  }
+}
+
+/// Parses the purity atom of a `(purity ...)` clause.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after `purity`.
+local parse_purity(lex: TextLexer) -> (TextLexer, Purity) | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, tok) -> match tok {
+      "pure" -> (l1, #pure),
+      "read-only" -> (l1, #readOnly),
+      "impure" -> (l1, #impure),
+      other -> #err(text_lexer_err(l1, "unknown purity `" ++ other ++ "`")),
+    },
+  }
+}
+
+/// Parses the quoted hex digest of an `(addr "...")` clause.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after `addr`.
+local parse_fact_addr(lex: TextLexer) -> (TextLexer, FactAddress) | #err(CodecError) {
+  match text_lexer_next_string(lex) {
+    #err(e) -> #err(e),
+    (l1, hex) -> match digest_from_hex(hex) {
+      #invalidLength(n) -> #err(
+        text_lexer_err(
+          l1,
+          "invalid fact address hex: " ++ digest_parse_error_display(#invalidLength(actual: n)),
+        ),
+      ),
+      #invalidHexByte(i, b) -> #err(
+        text_lexer_err(
+          l1,
+          "invalid fact address hex: " ++ digest_parse_error_display(#invalidHexByte(index: i, byte: b)),
+        ),
+      ),
+      d -> (l1, FactAddress(digest: d)),
+    },
+  }
+}
+
+/// Parses the clauses of a `(domain ...)` body up to, but not including, its closing `)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after `domain`.
+///
+/// ## Returns
+/// `(lexer, domain)`, or `#err(CodecError)`.
+parse_domain_body(lex: TextLexer) -> (TextLexer, DomainSummary) | #err(CodecError) {
+  st = loop {
+    initial .cur = lex;
+    initial .dom = domain_summary_default();
+    initial .done = false;
+    initial .ok = true;
+    initial .err_val: CodecError = #invalidMagic;
+    while !done && ok;
+    (l1, is_rp) = text_lexer_peek_rparen(cur);
+    if is_rp {
+      cur' = l1;
+      done' = true;
+    } else {
+      match parse_domain_clause(l1, dom) {
+        #err(e) -> {
+          ok' = false;
+          err_val' = e;
+        },
+        (l2, d2) -> {
+          cur' = l2;
+          dom' = d2;
+        },
+      };
+    };
+  };
+  if st.ok { (st.cur, st.dom) } else { #err(st.err_val) }
+}
+
+/// Parses one domain clause: bare `bottom`, or `(interval ...)`, `(congruence ...)`, `(set ...)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the clause.
+/// - [dom]: Domain built so far.
+local parse_domain_clause(lex: TextLexer, dom: DomainSummary) -> (TextLexer, DomainSummary)
+  | #err(CodecError) {
+  (l0, is_lp) = text_lexer_peek_lparen(lex);
+  if !is_lp {
+    match text_lexer_expect_kw(l0, "bottom") { #err(e) -> #err(e), l1 -> (l1, dom with { is_bottom = true }) }
+  } else {
+    parsed: (TextLexer, DomainSummary) | #err(CodecError) = match text_lexer_expect_lparen(l0) {
+      #err(e) -> #err(e),
+      l1 -> match text_lexer_next_atom(l1) {
+        #err(e) -> #err(e),
+        (l2, head) -> match head {
+          "interval" -> match parse_opt_int(l2) {
+            #err(e) -> #err(e),
+            (l3, lo) -> match parse_opt_int(l3) {
+              #err(e) -> #err(e),
+              (l4, hi) -> (l4, dom with { interval = IntInterval(lo:, hi:) }),
+            },
+          },
+          "congruence" -> match text_lexer_parse_int(l2) {
+            #err(e) -> #err(e),
+            (l3, rem) -> match text_lexer_parse_int(l3) {
+              #err(e) -> #err(e),
+              (l4, modulus) -> (l4, dom with { congruence = Congruence(rem:, modulus:) }),
+            },
+          },
+          "set" -> match parse_int_items(l2) {
+            #err(e) -> #err(e),
+            (l3, items) -> (l3, dom with { finite_set = #some(items) }),
+          },
+          other -> #err(text_lexer_err(l2, "unknown domain clause `" ++ other ++ "`")),
+        },
+      },
+    };
+    match parsed {
+      #err(e) -> #err(e),
+      (l5, d5) -> match text_lexer_expect_rparen(l5) { #err(e) -> #err(e), l6 -> (l6, d5) },
+    }
+  }
+}
+
+/// Parses integers up to, but not including, the next `)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the first integer or `)`.
+local parse_int_items(lex: TextLexer) -> (TextLexer, [int]) | #err(CodecError) {
+  st = loop {
+    initial .cur = lex;
+    initial .items: [int] = [];
+    initial .done = false;
+    initial .ok = true;
+    initial .err_val: CodecError = #invalidMagic;
+    while !done && ok;
+    (l1, is_rp) = text_lexer_peek_rparen(cur);
+    if is_rp {
+      cur' = l1;
+      done' = true;
+    } else {
+      match text_lexer_parse_int(l1) {
+        #err(e) -> {
+          ok' = false;
+          err_val' = e;
+        },
+        (l2, v) -> {
+          cur' = l2;
+          items' = items.push(v);
+        },
+      };
+    };
+  };
+  if st.ok { (st.cur, st.items) } else { #err(st.err_val) }
+}
+
+/// Parses `none` or an integer bound inside `(interval lo hi)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the bound.
+///
+/// ## Returns
+/// `(lexer, bound)`, or `#err(CodecError)`.
+parse_opt_int(lex: TextLexer) -> (TextLexer, OptInt) | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, tok) -> if tok == "none" { (l1, #none) } else {
+      match parse_int_checked(l1, tok) { #err(e) -> #err(e), v -> (l1, #some(v)) }
+    },
+  }
+}
+
+/// Parses an alias class: `(region rN)`, `unknown`, `unique`, `shared`, or `borrowed`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the alias class.
+///
+/// ## Returns
+/// `(lexer, alias)`, or `#err(CodecError)`.
+parse_alias(lex: TextLexer) -> (TextLexer, AliasClass) | #err(CodecError) {
+  (l0, is_lp) = text_lexer_peek_lparen(lex);
+  if is_lp {
+    match expect_head(l0, "region") {
+      #err(e) -> #err(e),
+      l1 -> match text_lexer_parse_prefixed_id(l1, "r") {
+        #err(e) -> #err(e),
+        (l2, rid) -> match text_lexer_expect_rparen(l2) { #err(e) -> #err(e), l3 -> (l3, #region(rid)) },
+      },
+    }
+  } else {
+    match text_lexer_next_atom(l0) {
+      #err(e) -> #err(e),
+      (l1, tok) -> match tok {
+        "unknown" -> (l1, #unknown),
+        "unique" -> (l1, #unique),
+        "shared" -> (l1, #shared),
+        "borrowed" -> (l1, #borrowed),
+        other -> #err(text_lexer_err(l1, "unknown alias class `" ++ other ++ "`")),
+      },
+    }
+  }
+}
+
+/// Parses a cost hint: `(const n)`, `(bounded w a)`, `(work-span ...)`, `unknown`, `linear`, or `linear-log`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the cost hint.
+///
+/// ## Returns
+/// `(lexer, cost)`, or `#err(CodecError)`.
+parse_cost(lex: TextLexer) -> (TextLexer, CostHint) | #err(CodecError) {
+  (l0, is_lp) = text_lexer_peek_lparen(lex);
+  if is_lp {
+    match text_lexer_expect_lparen(l0) {
+      #err(e) -> #err(e),
+      l1 -> match text_lexer_next_atom(l1) {
+        #err(e) -> #err(e),
+        (l2, head) -> match parse_cost_compound(l2, head) {
+          #err(e) -> #err(e),
+          (l3, hint) -> match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, hint) },
+        },
+      },
+    }
+  } else {
+    match text_lexer_next_atom(l0) {
+      #err(e) -> #err(e),
+      (l1, tok) -> match tok {
+        "unknown" -> (l1, #unknown),
+        "linear" -> (l1, #linear),
+        "linear-log" -> (l1, #linearLog),
+        other -> #err(text_lexer_err(l1, "unknown cost hint `" ++ other ++ "`")),
+      },
+    }
+  }
+}
+
+/// Parses the arguments of a compound cost hint after its head keyword.
+///
+/// ## Params
+/// - [lex]: Lexer after the head keyword.
+/// - [head]: `const`, `bounded`, or `work-span`.
+local parse_cost_compound(lex: TextLexer, head: Utf8String) -> (TextLexer, CostHint) | #err(CodecError) {
+  match head {
+    "const" -> match text_lexer_parse_u64(lex) { #err(e) -> #err(e), (l1, n) -> (l1, #constant(n)) },
+    "bounded" -> match text_lexer_parse_u64(lex) {
+      #err(e) -> #err(e),
+      (l1, work) -> match text_lexer_parse_u64(l1) {
+        #err(e) -> #err(e),
+        (l2, alloc_bytes) -> (l2, #bounded(work, alloc_bytes)),
+      },
+    },
+    "work-span" -> match parse_u64_items(lex, 5) {
+      #err(e) -> #err(e),
+      (l1, vs) -> {
+        v0 = vs[0] else #outOfBounds -> 0;
+        v1 = vs[1] else #outOfBounds -> 0;
+        v2 = vs[2] else #outOfBounds -> 0;
+        v3 = vs[3] else #outOfBounds -> 0;
+        v4 = vs[4] else #outOfBounds -> 0;
+        if v0 > v1 || v2 > v1 || v4 > 1 { #err(text_lexer_err(l1, "invalid work-span cost hint")) } else {
+          (l1, #workSpan(v0, v1, v2, v3, v4 == 1))
+        }
+      },
+    },
+    other -> #err(text_lexer_err(lex, "unknown cost hint `" ++ other ++ "`")),
+  }
+}
+
+/// Parses exactly [count] unsigned 64-bit integers.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the first integer.
+/// - [count]: Number of integers to read.
+local parse_u64_items(lex: TextLexer, count: int) -> (TextLexer, [int]) | #err(CodecError) {
+  st = loop {
+    initial .cur = lex;
+    initial .items: [int] = [];
+    initial .ok = true;
+    initial .err_val: CodecError = #invalidMagic;
+    while ok && items.len < count;
+    match text_lexer_parse_u64(cur) {
+      #err(e) -> {
+        ok' = false;
+        err_val' = e;
+      },
+      (l1, v) -> {
+        cur' = l1;
+        items' = items.push(v);
+      },
+    };
+  };
+  if st.ok { (st.cur, st.items) } else { #err(st.err_val) }
+}

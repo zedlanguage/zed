@@ -1,0 +1,396 @@
+//! Verification of the published outcome and callee-restitution tables (`ModuleRcPlan.outcomes`,
+//! `ModuleRcPlan.callee_restitute`) against independently derived analyses, mirroring
+//! `crates/zed-zir/src/rc_verify/tables.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify/tables.rs
+//!
+//! Zed has no structural `==` on records or maps, so the derived Rust `PartialEq` impls are written out here:
+//! maps compare key sets and values, and bit sets compare with trailing zero words ignored, as the Rust
+//! `BitSet` does.
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_outcomes_types.{
+  CalleeRestituteMap,
+  FuncOutcomeSummary,
+  ModuleOutcomes,
+  module_outcomes_func_summary,
+};
+
+import zir.rc_verify.base.{RcCheck, VerifyExt, node_region, rest_err};
+
+import zir.rc_verify.calls.{node_slot_val, verify_published_restituted_calls};
+
+import ds.bitset.{BitSet};
+
+import intern.interner.{SymId, sym_id_eq};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Tests two int lists for element-wise equality.
+///
+/// ## Params
+/// - [a]: First list.
+/// - [b]: Second list.
+///
+/// ## Returns
+/// `true` iff the lengths and every element match.
+local ints_equal(a: [int], b: [int]) -> bool = a.len == b.len
+  && loop i {
+    initial ok = true;
+    while i < a.len && ok;
+    ok' = get_int(a, i, -1) == get_int(b, i, -1);
+    ok
+  };
+
+/// Tests two symbol lists for element-wise equality.
+///
+/// ## Params
+/// - [a]: First list.
+/// - [b]: Second list.
+///
+/// ## Returns
+/// `true` iff the lengths and every symbol match.
+local syms_equal(a: [SymId], b: [SymId]) -> bool = a.len == b.len
+  && loop i {
+    initial ok = true;
+    while i < a.len && ok;
+    ok' = match a[i] {
+      #outOfBounds -> false,
+      x -> match b[i] { #outOfBounds -> false, y -> sym_id_eq(x, y) },
+    };
+    ok
+  };
+
+/// Tests two bit sets for equality with trailing zero words ignored (Rust `BitSet::eq`).
+///
+/// ## Params
+/// - [a]: First set.
+/// - [b]: Second set.
+///
+/// ## Returns
+/// `true` iff every word matches, counting a missing word as zero.
+local bitsets_equal(a: BitSet, b: BitSet) -> bool {
+  n = if a.words.len > b.words.len then a.words.len else b.words.len;
+  loop i {
+    initial ok = true;
+    while i < n && ok;
+    ok' = get_int(a.words, i, 0) == get_int(b.words, i, 0);
+    ok
+  }
+}
+
+/// Tests two per-function outcome summaries for equality (derived Rust `FuncOutcomeSummary::eq`).
+///
+/// ## Params
+/// - [a]: First summary.
+/// - [b]: Second summary.
+///
+/// ## Returns
+/// `true` iff the atom sets, the unknown-atom flags, and the per-tag untouched sets all match.
+local summaries_equal(a: FuncOutcomeSummary, b: FuncOutcomeSummary) -> bool {
+  ka = a.untouched_by_tag.keys();
+  syms_equal(a.possible_atoms, b.possible_atoms)
+    && a.may_return_unknown_atom == b.may_return_unknown_atom
+    && ints_equal(ka, b.untouched_by_tag.keys())
+    && loop i {
+      initial ok = true;
+      while i < ka.len && ok;
+      tag = get_int(ka, i, -1);
+      ok' = match a.untouched_by_tag.get(tag) {
+        #notFound -> false,
+        x -> match b.untouched_by_tag.get(tag) { #notFound -> false, y -> bitsets_equal(x, y) },
+      };
+      ok
+    }
+}
+
+/// Tests whether [actual] holds a summary for [fid] equal to [exp] (Rust `func_summary(fid) == Some(exp)`).
+///
+/// ## Params
+/// - [actual]: Published outcomes.
+/// - [fid]: Function.
+/// - [exp]: Derived summary.
+///
+/// ## Returns
+/// `true` iff the published summary exists and matches.
+local summary_matches(
+  actual: ModuleOutcomes,
+  fid: int,
+  exp: FuncOutcomeSummary,
+) -> bool = match module_outcomes_func_summary(actual, fid) {
+  #none -> false,
+  #some(s) -> summaries_equal(s, exp),
+};
+
+/// Lists the function ids that hold a summary, in ascending order (the keys of the Rust `DenseMap`).
+///
+/// ## Params
+/// - [mo]: Outcomes.
+///
+/// ## Returns
+/// The present function ids.
+local present_fids(mo: ModuleOutcomes) -> [int] = loop fid {
+  initial .out: [int] = [];
+  while fid < mo.funcs.len;
+  has = mo.present[fid] else #outOfBounds -> false;
+  if has {
+    out' = out.push(fid);
+  };
+}.out;
+
+/// Returns the first derived function whose published summary differs (the Rust `find` over
+/// `expected.funcs`).
+///
+/// ## Params
+/// - [actual]: Published outcomes.
+/// - [expected]: Derived outcomes.
+///
+/// ## Returns
+/// `#some(fid)`, or `#none` when every derived summary is published unchanged.
+local first_outcome_diff(actual: ModuleOutcomes, expected: ModuleOutcomes) -> #none | #some(int) {
+  fids = present_fids(expected);
+  loop i {
+    initial found: #none | #some(int) = #none;
+    while i < fids.len && match found { #none -> true, #some(_) -> false };
+    fid = get_int(fids, i, -1);
+    found' = match module_outcomes_func_summary(expected, fid) {
+      #none -> #none,
+      #some(exp) -> if summary_matches(actual, fid, exp) then #none else #some(fid),
+    };
+    found
+  }
+}
+
+/// Checks `plan.outcomes` against the derived outcomes (Rust `verify_published_outcomes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [expected]: Derived outcomes.
+///
+/// ## Returns
+/// `#ok` when both maps hold the same functions with equal summaries.
+///
+/// ## Fails
+/// `#invalidRestitution` at the body of the first differing derived function, or region `0` when only the
+/// published table has extra entries.
+local verify_published_outcomes(m: ZirModule, plan: ModuleRcPlan, expected: ModuleOutcomes) -> RcCheck {
+  diff = first_outcome_diff(plan.outcomes, expected);
+  same = match diff {
+    #none -> ints_equal(present_fids(plan.outcomes), present_fids(expected)),
+    #some(_) -> false,
+  };
+  if same { #ok } else {
+    region = match diff { #none -> 0, #some(fid) -> match m.funcs[fid] { #outOfBounds -> 0, f -> f.body } };
+    #err(rest_err(region, #none, 0, "published plan.outcomes disagrees with independently derived outcomes"))
+  }
+}
+
+/// Re-keys a pair-keyed table by triples with a `0` third component, keeping its order.
+///
+/// ## Params
+/// - [t]: Table keyed by pairs.
+///
+/// ## Returns
+/// The same entries keyed by `(a, b, 0)`.
+local widen_keys(t: Map((int, int), int)) -> Map((int, int, int), int) {
+  ks = t.keys();
+  loop i {
+    initial acc: Map((int, int, int), int) = Map();
+    while i < ks.len;
+    acc' = match ks[i] {
+      #outOfBounds -> acc,
+      (a, b) -> match t.get((a, b)) { #notFound -> acc, v -> acc.set((a, b, 0), v) },
+    };
+    acc
+  }
+}
+
+/// Returns the first key of [a] whose entry [b] lacks or holds a different value, else the first key of [b]
+/// missing from [a] (Rust `first_map_diff_key`).
+///
+/// ## Params
+/// - [a]: Published table.
+/// - [b]: Derived table.
+///
+/// ## Returns
+/// `#some(key)`, or `#none` when the tables are equal.
+local first_map_diff_key(a: Map((int, int, int), int), b: Map((int, int, int), int)) -> #some((int, int, int))
+  | #none {
+  ka = a.keys();
+  in_a = loop i {
+    initial hit: #some((int, int, int)) | #none = #none;
+    while i < ka.len && match hit { #none -> true, #some(_) -> false };
+    hit' = match ka[i] {
+      #outOfBounds -> #none,
+      // A key of [a] differs when [b] lacks it or maps it to another value.
+      k -> match b.get(k) {
+        #notFound -> #some(k),
+        y -> match a.get(k) { #notFound -> #some(k), x -> if x == y then #none else #some(k) },
+      },
+    };
+    hit
+  };
+  kb = b.keys();
+  match in_a {
+    #some(k) -> #some(k),
+    #none -> loop i {
+      initial hit: #some((int, int, int)) | #none = #none;
+      while i < kb.len && match hit { #none -> true, #some(_) -> false };
+      hit' = match kb[i] { #outOfBounds -> #none, k -> if a.contains(k) then #none else #some(k) };
+      hit
+    },
+  }
+}
+
+/// Returns the first key of [a] that [b] lacks.
+///
+/// ## Params
+/// - [a]: Set scanned in ascending order.
+/// - [b]: Set probed.
+///
+/// ## Returns
+/// `#some(key)`, or `#none`.
+local first_missing(a: Map((RegionId, ValueId), bool), b: Map((RegionId, ValueId), bool)) -> #some((int, int))
+  | #none {
+  ka = a.keys();
+  loop i {
+    initial hit: #some((int, int)) | #none = #none;
+    while i < ka.len && match hit { #none -> true, #some(_) -> false };
+    hit' = match ka[i] { #outOfBounds -> #none, k -> if b.contains(k) then #none else #some(k) };
+    hit
+  }
+}
+
+/// Returns the smallest pair in the symmetric difference of [a] and [b] (Rust
+/// `symmetric_difference(..).next()`).
+///
+/// ## Params
+/// - [a]: First set.
+/// - [b]: Second set.
+///
+/// ## Returns
+/// `#some(pair)`, or `#none` when the sets are equal.
+local first_sym_diff(a: Map((RegionId, ValueId), bool), b: Map((RegionId, ValueId), bool)) -> #some(
+  (int, int),
+)
+  | #none = match (first_missing(a, b), first_missing(b, a)) {
+  (#none, y) -> y,
+  (x, #none) -> x,
+  // Both sides have a candidate: keep the lexicographically smaller one.
+  (#some((r1, v1)), #some((r2, v2))) -> if r1 < r2 || r1 == r2 && v1 < v2 { #some((r1, v1)) } else {
+    #some((r2, v2))
+  },
+};
+
+/// Builds the error for a differing node-keyed table entry, reporting the node's region and its input at
+/// [slot].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Node.
+/// - [slot]: Input slot.
+/// - [reason]: Violated invariant.
+///
+/// ## Returns
+/// The `#invalidRestitution` failure.
+local node_fail(m: ZirModule, nid: int, slot: int, reason: Utf8String) -> RcCheck = #err(
+  rest_err(node_region(m, nid), #some(nid), node_slot_val(m, nid, slot), reason),
+);
+
+/// Checks `plan.callee_restitute` against the derived map (Rust `verify_published_callee_restitute`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [expected]: Derived map.
+///
+/// ## Returns
+/// `#ok` when all five tables match.
+///
+/// ## Fails
+/// `#invalidRestitution` naming the first differing key of the first differing table, in Rust field order.
+local verify_published_callee_restitute(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  expected: CalleeRestituteMap,
+) -> RcCheck {
+  actual = plan.callee_restitute;
+  match first_map_diff_key(widen_keys(actual.guarded_drops), widen_keys(expected.guarded_drops)) {
+    #some((rid, vid, _)) -> #err(
+      rest_err(rid, #none, vid, "published callee_restitute.guarded_drops disagrees with derived table"),
+    ),
+    #none -> match first_map_diff_key(actual.guarded_unhandled_drops, expected.guarded_unhandled_drops) {
+      #some((rid, vid, _)) -> #err(
+        rest_err(
+          rid,
+          #none,
+          vid,
+          "published callee_restitute.guarded_unhandled_drops disagrees with derived table",
+        ),
+      ),
+      #none -> match first_map_diff_key(
+        widen_keys(actual.propagated_calls),
+        widen_keys(expected.propagated_calls),
+      ) {
+        #some((nid, slot, _)) -> node_fail(
+          m,
+          nid,
+          slot,
+          "published callee_restitute.propagated_calls disagrees with derived table",
+        ),
+        #none -> match first_map_diff_key(actual.extra_callee_tag_drops, expected.extra_callee_tag_drops) {
+          #some((nid, slot, _)) -> node_fail(
+            m,
+            nid,
+            slot,
+            "published callee_restitute.extra_callee_tag_drops disagrees with derived table",
+          ),
+          #none -> match first_sym_diff(actual.restitutable_values, expected.restitutable_values) {
+            #some((rid, vid)) -> #err(
+              rest_err(
+                rid,
+                #none,
+                vid,
+                "published callee_restitute.restitutable_values disagrees with derived table",
+              ),
+            ),
+            #none -> #ok,
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Verifies that `plan.outcomes`, `plan.restituted_calls`, and `plan.callee_restitute` match the
+/// independently derived tables and verified restitution ops (Rust `verify_published_tables`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [outcomes]: Derived outcomes.
+/// - [ext]: Verifier tables, holding the derived callee-restitute map.
+///
+/// ## Returns
+/// `#ok` when all three tables agree.
+///
+/// ## Fails
+/// `#invalidRestitution` from the first failing table check.
+verify_published_tables(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  outcomes: ModuleOutcomes,
+  ext: VerifyExt,
+) -> RcCheck = match verify_published_outcomes(m, plan, outcomes) {
+  #err(e) -> #err(e),
+  #ok -> match verify_published_restituted_calls(m, plan, outcomes, ext) {
+    #err(e) -> #err(e),
+    #ok -> verify_published_callee_restitute(m, plan, ext.callee_restitute),
+  },
+};

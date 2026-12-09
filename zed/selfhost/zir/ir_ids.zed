@@ -1,0 +1,20 @@
+//! Compact `u32` arena handles of the flat RVSDG ZIR module (`RegionId`, `NodeId`, `ValueId`, `FuncId`,
+//! `ConstId`).
+//!
+//! Mirrors: crates/zed-zir/src/ir.rs (the id newtypes). They live in this leaf unit so that every ZIR unit,
+//! including the attached-plan units that `zir.ir` itself imports, can name them without an import cycle.
+
+/// Compact handle for a `Region` in a `ZirModule` (mirrors `RegionId(pub u32)`).
+type RegionId = int;
+
+/// Compact handle for a `Node` in a `ZirModule` (mirrors `NodeId(pub u32)`).
+type NodeId = int;
+
+/// Compact handle for a `ValueDef` and its parallel `EdgeFact` (mirrors `ValueId(pub u32)`).
+type ValueId = int;
+
+/// Compact handle for a top-level `FuncDef` in a `ZirModule` (mirrors `FuncId(pub u32)`).
+type FuncId = int;
+
+/// Compact handle for a `ConstVal` in a `ZirModule` constant pool (mirrors `ConstId(pub u32)`).
+type ConstId = int;

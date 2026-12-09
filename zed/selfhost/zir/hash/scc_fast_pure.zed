@@ -1,0 +1,421 @@
+//! Pure algebraic helpers for tied-SCC canonicalization: KMP minimal period, Duval/Shiloach minimal cyclic
+//! rotation, exact structural twin checking, automorphism construction, path divergence, and orbit digest
+//! finalization.
+//!
+//! Mirrors the pure half of `crates/zed-zir/src/hash/scc_fast.rs` in pure `SyntaxMode::DotAssign`. The
+//! `RegionHasher`-calling fast paths (`try_canonicalize_simple_cycle`, `hash_perm_bodies`) live in
+//! `zir.hash.scc_fast`.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc_fast.rs.
+
+import zir.hash.scc_types.{
+  EdgeLabel,
+  PeerEdge,
+  PeerGraph,
+  RoundEntry,
+  edge_label_eq,
+  peer_edge_eq,
+  sort_round_entries,
+};
+
+import ds.union_find.{UnionFind, uf_find};
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+/// Domain tag for canonical multi-edge SCC digest (`0x13`).
+///
+/// ## Returns
+/// `19`.
+tag_scc_canon() -> int {
+  19
+}
+
+/// Domain tag for canonical Hamilton-cycle SCC digest (`0x14`).
+///
+/// ## Returns
+/// `20`.
+tag_scc_cycle() -> int {
+  20
+}
+
+/// Domain tag for per-phase Hamilton-cycle member view digest (`0x15`).
+///
+/// ## Returns
+/// `21`.
+tag_scc_cycle_view() -> int {
+  21
+}
+
+/// Domain tag for per-orbit SCC member view digest (`0x16`).
+///
+/// ## Returns
+/// `22`.
+tag_scc_orbit_view() -> int {
+  22
+}
+
+/// Decomposed incident edges of one vertex inside a candidate structural twin cell.
+///
+/// ## Fields
+/// - [ext]: Incident edges to/from vertices strictly outside the cell.
+/// - [self_lbls]: Self-loop edge labels (`nbr == self_v`).
+/// - [has_int]: `true` when vertex has uniform dead internal edges to all `cell_len - 1` peers.
+/// - [int_lbl]: Uniform dead internal edge label (valid iff [has_int] is `true`).
+local struct TwinEdges { ext: [PeerEdge], self_lbls: [EdgeLabel], has_int: bool, int_lbl: EdgeLabel }
+
+/// Computes the minimal repeating period of [s] in $O(k)$ via KMP prefix function.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_fast.rs::kmp_minimal_period`.
+///
+/// ## Params
+/// - [s]: Non-empty array of cycle body digests.
+///
+/// ## Returns
+/// Minimal divisor period `p` (`1 <= p <= s.len`), or `0` when [s] is empty.
+kmp_minimal_period(s: [Digest]) -> int {
+  n = s.len;
+  if n == 0 { 0 } else {
+    dz: Digest = digest_zero();
+    pi_fin = loop i {
+      initial .pi = fill_ints(n, 0);
+      initial matched = 0;
+      while i + 1 < n;
+      idx = i + 1;
+      si = s[idx] else #outOfBounds -> dz;
+      // Fall back along KMP borders until `s[idx] == s[m]` or `m == 0`.
+      m0 = loop {
+        initial .m = matched;
+        while m > 0 && !digest_eq(si, s[m] else #outOfBounds -> dz);
+        m' = pi[m - 1] else #outOfBounds -> 0;
+      }.m;
+      m1 = if digest_eq(si, s[m0] else #outOfBounds -> dz) then m0 + 1 else m0;
+      pi' = set_int(pi, idx, m1);
+      matched' = m1;
+    }.pi;
+    cand = n - (pi_fin[n - 1] else #outOfBounds -> 0);
+    if cand > 0 && n mod cand == 0 { cand } else { n }
+  }
+}
+
+/// Returns the starting index of the lexicographically minimal rotation of [s] in $O(k)$ worst-case time and
+/// $O(1)$ extra space (Duval / Shiloach).
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_fast.rs::minimal_rotation_start`.
+///
+/// ## Params
+/// - [s]: Non-empty array of cycle body digests.
+///
+/// ## Returns
+/// Start index `s0` in `0..<s.len` achieving the minimal cyclic rotation.
+minimal_rotation_start(s: [Digest]) -> int {
+  n = s.len;
+  if n <= 1 { 0 } else {
+    dz: Digest = digest_zero();
+    res = loop {
+      initial .i = 0;
+      initial .j = 1;
+      initial l = 0;
+      while i < n && j < n && l < n;
+      ia = (i + l) mod n;
+      ib = (j + l) mod n;
+      a = s[ia] else #outOfBounds -> dz;
+      b = s[ib] else #outOfBounds -> dz;
+      ord = digest_cmp(a, b);
+      if ord == 0 {
+        l' = l + 1;
+      } else {
+        ni = if ord > 0 then i + l + 1 else i;
+        nj0 = if ord > 0 then j else j + l + 1;
+        nj = if ni == nj0 then nj0 + 1 else nj0;
+        i' = ni;
+        j' = nj;
+        l' = 0;
+      };
+    };
+    if res.i < res.j then res.i else res.j
+  }
+}
+
+/// Splits incident [edges] of vertex [self_v] into external, self-loop, and uniform dead internal components,
+/// returning `#none` if any structural twin precondition fails.
+///
+/// Mirrors `scc_fast.rs::split_vertex_edges`.
+///
+/// ## Params
+/// - [self_v]: Vertex index being inspected.
+/// - [edges]: Sorted outgoing or incoming `[PeerEdge]` list of [self_v].
+/// - [in_cell]: Per-vertex membership mask for the candidate cell.
+/// - [cell_len]: Size of the candidate cell (`>= 2`).
+///
+/// ## Returns
+/// `#some(TwinEdges)` when valid, or `#none` on live internal edge, duplicate internal target, non-uniform
+/// internal label, or partial internal degree.
+local split_vertex_edges(self_v: int, edges: [PeerEdge], in_cell: [bool], cell_len: int) -> #none
+  | #some(TwinEdges) {
+  def_pe: PeerEdge = PeerEdge(target: 0, label: #live(0));
+  res = loop i {
+    initial .ext: [PeerEdge] = [];
+    initial .self_lbls: [EdgeLabel] = [];
+    initial .has_int = false;
+    initial .int_lbl: EdgeLabel = #live(0);
+    initial .int_count = 0;
+    initial prev_int_target = -1;
+    initial .ok = true;
+    while i < edges.len && ok;
+    e = edges[i] else #outOfBounds -> def_pe;
+    nbr = e.target;
+    lbl = e.label;
+    if nbr == self_v {
+      self_lbls' = self_lbls.push(lbl);
+    } else if in_cell[nbr] else #outOfBounds -> false {
+      is_live = match lbl { #live(_) -> true, #dead(_, _) -> false };
+      if is_live || nbr == prev_int_target {
+        ok' = false;
+      } else {
+        prev_int_target' = nbr;
+        if !has_int {
+          has_int' = true;
+          int_lbl' = lbl;
+          int_count' = int_count + 1;
+        } else if !edge_label_eq(int_lbl, lbl) {
+          ok' = false;
+        } else {
+          int_count' = int_count + 1;
+        };
+      };
+    } else {
+      ext' = ext.push(e);
+    };
+  };
+  if !res.ok || res.int_count != 0 && res.int_count != cell_len - 1 { #none } else {
+    #some(TwinEdges(ext: res.ext, self_lbls: res.self_lbls, has_int: res.has_int, int_lbl: res.int_lbl))
+  }
+}
+
+/// Returns `true` iff two `[PeerEdge]` slices are element-wise identical.
+///
+/// ## Params
+/// - [a]: Left edge list.
+/// - [b]: Right edge list.
+///
+/// ## Returns
+/// Structural equality boolean.
+local peer_edge_list_eq(a: [PeerEdge], b: [PeerEdge]) -> bool {
+  if a.len != b.len { false } else {
+    def_pe: PeerEdge = PeerEdge(target: 0, label: #live(0));
+    loop i {
+      initial .same = true;
+      while i < a.len && same;
+      ea = a[i] else #outOfBounds -> def_pe;
+      eb = b[i] else #outOfBounds -> def_pe;
+      if !peer_edge_eq(ea, eb) {
+        same' = false;
+      };
+    }.same
+  }
+}
+
+/// Returns `true` iff two `[EdgeLabel]` slices are element-wise identical.
+///
+/// ## Params
+/// - [a]: Left label list.
+/// - [b]: Right label list.
+///
+/// ## Returns
+/// Structural equality boolean.
+local edge_label_list_eq(a: [EdgeLabel], b: [EdgeLabel]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .same = true;
+      while i < a.len && same;
+      la = a[i] else #outOfBounds -> #live(0);
+      lb = b[i] else #outOfBounds -> #live(0);
+      if !edge_label_eq(la, lb) {
+        same' = false;
+      };
+    }.same
+  }
+}
+
+/// Returns `true` iff optional internal labels `(ha, la)` and `(hb, lb)` match.
+///
+/// ## Params
+/// - [ha]: Left presence flag.
+/// - [la]: Left label.
+/// - [hb]: Right presence flag.
+/// - [lb]: Right label.
+///
+/// ## Returns
+/// `true` iff both absent or both present with equal labels.
+local opt_edge_label_eq(ha: bool, la: EdgeLabel, hb: bool, lb: EdgeLabel) -> bool {
+  if ha != hb { false } else if !ha { true } else { edge_label_eq(la, lb) }
+}
+
+/// Returns `true` iff every pair of vertices in [verts] is an exact structural twin.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_fast.rs::check_twin_signatures`: identical `base_rank`, identical
+/// external out/in edges, identical self-loop multisets, and uniform dead-only internal adjacency of degree
+/// `0` or `verts.len - 1`.
+///
+/// ## Params
+/// - [graph]: Pre-extracted SCC [PeerGraph].
+/// - [verts]: Vertices belonging to the candidate cell (`verts.len >= 2`).
+/// - [in_cell]: Boolean membership mask marking vertices in [verts].
+///
+/// ## Returns
+/// `true` iff [verts] is a mathematically exact structural twin cell.
+check_twin_signatures(graph: PeerGraph, verts: [int], in_cell: [bool]) -> bool {
+  if verts.len == 0 { false } else {
+    empty_pe: [PeerEdge] = [];
+    v0 = verts[0] else #outOfBounds -> 0;
+    rank0 = graph.base_ranks[v0] else #outOfBounds -> 0;
+    out0 = split_vertex_edges(v0, graph.out_edges[v0] else #outOfBounds -> empty_pe, in_cell, verts.len);
+    in0 = split_vertex_edges(v0, graph.in_edges[v0] else #outOfBounds -> empty_pe, in_cell, verts.len);
+    match out0 {
+      #none -> false,
+      #some(to0) -> match in0 {
+        #none -> false,
+        #some(ti0) -> if !opt_edge_label_eq(to0.has_int, to0.int_lbl, ti0.has_int, ti0.int_lbl)
+          || !edge_label_list_eq(to0.self_lbls, ti0.self_lbls) { false } else {
+          // Verify every remaining member matches `v0`'s rank and all six edge components.
+          loop i {
+            initial .ok = true;
+            while i + 1 < verts.len && ok;
+            v = verts[i + 1] else #outOfBounds -> 0;
+            if (graph.base_ranks[v] else #outOfBounds -> -1) != rank0 {
+              ok' = false;
+            } else {
+              ov = split_vertex_edges(
+                v,
+                graph.out_edges[v] else #outOfBounds -> empty_pe,
+                in_cell,
+                verts.len,
+              );
+              iv = split_vertex_edges(v, graph.in_edges[v] else #outOfBounds -> empty_pe, in_cell, verts.len);
+              matched = match ov {
+                #none -> false,
+                #some(tov) -> match iv {
+                  #none -> false,
+                  #some(tiv) -> peer_edge_list_eq(tov.ext, to0.ext)
+                    && edge_label_list_eq(tov.self_lbls, to0.self_lbls)
+                    && opt_edge_label_eq(tov.has_int, tov.int_lbl, to0.has_int, to0.int_lbl)
+                    && peer_edge_list_eq(tiv.ext, ti0.ext)
+                    && edge_label_list_eq(tiv.self_lbls, ti0.self_lbls)
+                    && opt_edge_label_eq(tiv.has_int, tiv.int_lbl, to0.has_int, to0.int_lbl),
+                },
+              };
+              if !matched {
+                ok' = false;
+              };
+            };
+          }.ok
+        },
+      },
+    }
+  }
+}
+
+/// Builds vertex permutation $\sigma$ mapping `from_perm[i] -> to_perm[i]`.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_fast.rs::build_automorphism`.
+///
+/// ## Params
+/// - [from_perm]: Source leaf vertex ordering.
+/// - [to_perm]: Equivalent target leaf vertex ordering.
+///
+/// ## Returns
+/// Automorphism map `sigma` of length `from_perm.len`.
+build_automorphism(from_perm: [int], to_perm: [int]) -> [int] {
+  n = from_perm.len;
+  loop i {
+    initial .sigma = fill_ints(n, 0);
+    while i < n;
+    u = from_perm[i] else #outOfBounds -> 0;
+    v = to_perm[i] else #outOfBounds -> 0;
+    sigma' = set_int(sigma, u, v);
+  }.sigma
+}
+
+/// Returns the first index where search paths [a] and [b] diverge (or `min(|a|, |b|)`).
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_fast.rs::first_divergence`.
+///
+/// ## Params
+/// - [a]: First individualization path.
+/// - [b]: Second individualization path.
+///
+/// ## Returns
+/// Zero-based first divergence index.
+first_divergence(a: [int], b: [int]) -> int {
+  min_len = if a.len < b.len then a.len else b.len;
+  loop i {
+    initial .pos = min_len;
+    while i < min_len && pos == min_len;
+    xa = a[i] else #outOfBounds -> -1;
+    xb = b[i] else #outOfBounds -> -2;
+    if xa != xb {
+      pos' = i;
+    };
+  }.pos
+}
+
+/// Computes canonical orbit-view digests for all members of [graph] from the winning canonical labeling
+/// `(best_perm, best_bodies)` and exact `Aut(SCC)` [orbits].
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_fast.rs::emit_orbit_digests` byte-for-bit.
+///
+/// ## Params
+/// - [graph]: Pre-extracted SCC [PeerGraph].
+/// - [best_perm]: Lexicographically minimal canonical vertex ordering.
+/// - [best_bodies]: Body digests corresponding to [best_perm].
+/// - [orbits]: Union-find partition of exact `Aut(SCC)` orbits.
+///
+/// ## Returns
+/// Tuple `(updated_orbits, sorted_round_entries)` sorted ascending by canonical digest.
+emit_orbit_digests(graph: PeerGraph, best_perm: [int], best_bodies: [Digest], orbits: UnionFind) -> (
+  UnionFind,
+  [RoundEntry],
+) {
+  k = graph.fids.len;
+  dz: Digest = digest_zero();
+  // Mix `TAG_SCC_CANON`, `k`, and every ordered canonical body digest.
+  ch0 = hasher_new(#zir).write_tag(tag_scc_canon()).write_u64(k);
+  ch_fin = loop i {
+    initial .h = ch0;
+    while i < best_bodies.len;
+    h' = h.write_digest(best_bodies[i] else #outOfBounds -> dz);
+  }.h;
+  canon_scc_digest = ch_fin.finish;
+  // Assign each orbit its minimum canonical position in `best_perm`.
+  min_res = loop pos {
+    initial .uf = orbits;
+    initial .omp = fill_ints(k, k + 1);
+    while pos < best_perm.len;
+    u = best_perm[pos] else #outOfBounds -> 0;
+    (uf1, r) = uf_find(uf, u);
+    uf' = uf1;
+    cur_min = omp[r] else #outOfBounds -> k + 1;
+    if pos < cur_min {
+      omp' = set_int(omp, r, pos);
+    };
+  };
+  // Emit one orbit-view digest per SCC member and sort ascending by digest.
+  emitted = loop u {
+    initial .uf = min_res.uf;
+    initial .round: [RoundEntry] = [];
+    while u < k;
+    (uf1, r) = uf_find(uf, u);
+    uf' = uf1;
+    orb_id = min_res.omp[r] else #outOfBounds -> 0;
+    vh0 = hasher_new(#zir).write_tag(tag_scc_orbit_view()).write_digest(canon_scc_digest);
+    vh = vh0.write_u64(orb_id);
+    fid = graph.fids[u] else #outOfBounds -> 0;
+    body = graph.bodies[u] else #outOfBounds -> 0;
+    round' = round.push(RoundEntry(digest: vh.finish, fid:, body:));
+  };
+  (emitted.uf, sort_round_entries(emitted.round))
+}

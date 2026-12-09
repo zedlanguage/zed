@@ -1,0 +1,320 @@
+//! Lowers a validated scan plan to a content-addressed RVSDG module with four functions: lift, combine,
+//! project, and the exported driver.
+//!
+//! Mirrors: crates/zed-zir/src/scan_lower.rs (`ScanLoweredIr`, `lower_scan_plan_to_zir`, `build_lift_fn`,
+//! `build_combine_fn`, `build_project_fn`, `phases_for_strategy`)
+//!
+//! `BlellochPhase` and its tag are in [scan_types](scan_types.zed). The Rust lowering takes `&mut Interner`;
+//! this port threads the interner and returns it next to the result, so names interned before an error are
+//! kept, as in Rust.
+
+import hash.digest.{Digest, digest_eq};
+
+import zir.builder.{param_spec_named};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.scan.{scan_plan_verify_digest};
+
+import zir.scan_hash.{compute_scan_lowered_digest};
+
+import zir.scan_types.{BlellochPhase, ScanExecutionStrategy};
+
+import zir.scan_plan.{ScanPlan};
+
+import zir.scan_lower_emitter.{
+  ScanEmitter,
+  pure_fact,
+  scan_emitter_begin_function,
+  scan_emitter_emit_prim,
+  scan_emitter_finish,
+  scan_emitter_new,
+  scan_emitter_set_entry,
+  scan_emitter_set_region_results,
+};
+
+import zir.scan_lower_driver.{build_driver_fn};
+
+import zir.scan_lower_ext_types.{
+  atomic_lifted_type,
+  atomic_state_type,
+  combiner_lifted_type,
+  combiner_state_type,
+};
+
+import zir.scan_lower_ops_atomic.{emit_atomic_combine, emit_atomic_lift, emit_atomic_project};
+
+import zir.scan_validate.{validate_scan_plan};
+
+import zir.scan_validate_types.{ScanError};
+
+import zir.validate.{validate_module};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+/// A scan plan lowered to ZIR, with its function handles and content digest.
+///
+/// ## Fields
+/// - [plan]: Source plan.
+/// - [phases]: Lowering phases for the plan's strategy.
+/// - [module]: Validated module (entry is [driver_fn]).
+/// - [lift_fn]: `__zed_scan_lift`.
+/// - [combine_fn]: `__zed_scan_combine`.
+/// - [project_fn]: `__zed_scan_project`.
+/// - [driver_fn]: `__zed_scan_driver` (exported).
+/// - [digest]: Digest over the plan digest, phases, function ids, and module alpha hash.
+struct ScanLoweredIr {
+  plan: ScanPlan,
+  phases: [BlellochPhase],
+  module: ZirModule,
+  lift_fn: FuncId,
+  combine_fn: FuncId,
+  project_fn: FuncId,
+  driver_fn: FuncId,
+  digest: Digest,
+}
+
+/// Recomputes the plan digest and the lowered digest and compares both with the stored ones.
+///
+/// ## Params
+/// - [ir]: Lowered scan.
+/// - [interner]: StringInterner used for the module alpha hash.
+///
+/// ## Returns
+/// True when both digests match and the module hashes without error.
+scan_lowered_ir_verify_digest(ir: ScanLoweredIr, interner: StringInterner) -> bool = scan_plan_verify_digest(
+  ir.plan,
+)
+  && match alpha_hash_module(ir.module, interner) {
+    #err(_) -> false,
+    h -> digest_eq(
+      ir.digest,
+      compute_scan_lowered_digest(
+        ir.plan.digest,
+        ir.phases,
+        (ir.lift_fn, ir.combine_fn, ir.project_fn, ir.driver_fn),
+        h,
+      ),
+    ),
+  };
+
+/// Lowers [plan] to ZIR: validate, emit lift/combine/project/driver, finish, validate the module, and hash
+/// it.
+///
+/// ## Params
+/// - [plan]: Scan plan.
+/// - [interner]: StringInterner (gains function and parameter names).
+///
+/// ## Returns
+/// `(#ok(lowered) | #err(scan_error), interner)`; builder, validation, and hash errors are
+/// `#loweringModuleInvalid`.
+lower_scan_plan_to_zir(plan: ScanPlan, interner: StringInterner) -> (
+  #ok(ScanLoweredIr) | #err(ScanError),
+  StringInterner,
+) = match validate_scan_plan(plan) {
+  #err(err) -> (#err(err), interner),
+  #ok -> {
+    phases = phases_for_strategy(plan.strategy);
+    span = span_synthetic();
+    state_ty = combiner_state_type(plan.combiner);
+    lifted_ty = combiner_lifted_type(plan.combiner);
+    (e1, it1, lift_fn) = build_lift_fn(scan_emitter_new(), plan, state_ty, interner, span);
+    (e2, it2, combine_fn) = build_combine_fn(e1, plan, lifted_ty, it1, span);
+    (e3, it3, project_fn) = build_project_fn(e2, plan, state_ty, lifted_ty, it2, span);
+    kernels = (lift_fn, combine_fn, project_fn);
+    (e4, it4, driver_fn) = build_driver_fn(e3, plan, state_ty, lifted_ty, kernels, it3, span);
+    res = match scan_emitter_finish(scan_emitter_set_entry(e4, driver_fn)) {
+      #err(err) -> #err(#loweringModuleInvalid(err)),
+      #ok(module) -> match validate_module(module) {
+        #err(err) -> #err(#loweringModuleInvalid(err)),
+        #ok -> match alpha_hash_module(module, it4) {
+          #err(err) -> #err(#loweringModuleInvalid(err)),
+          mod_hash -> {
+            funcs = (lift_fn, combine_fn, project_fn, driver_fn);
+            digest = compute_scan_lowered_digest(plan.digest, phases, funcs, mod_hash);
+            #ok(
+              ScanLoweredIr(plan:, phases:, module:, lift_fn:, combine_fn:, project_fn:, driver_fn:, digest:),
+            )
+          },
+        },
+      },
+    };
+    (res, it4)
+  },
+};
+
+/// Phase list recorded for each execution strategy.
+///
+/// ## Params
+/// - [strategy]: Execution strategy.
+///
+/// ## Returns
+/// The ordered phases.
+local phases_for_strategy(strategy: ScanExecutionStrategy) -> [BlellochPhase] = match strategy {
+  #blellochParallel -> [#lift, #upsweep, #downsweep, #project],
+  #canonicalTreeScan -> [#lift, #treeReduce, #project],
+  #sequentialLeftToRight -> [#sequentialStep],
+};
+
+/// Emits `__zed_scan_lift(elem)`, lifting each tuple slot separately for tupled combiners.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [plan]: Scan plan.
+/// - [state_ty]: User state type.
+/// - [it]: StringInterner.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, interner, lift_fn)`.
+local build_lift_fn(e: ScanEmitter, plan: ScanPlan, state_ty: ZirType, it: StringInterner, span: Span) -> (
+  ScanEmitter,
+  StringInterner,
+  FuncId,
+) {
+  (it1, name) = interner_intern(it, "__zed_scan_lift");
+  (it2, elem_name) = interner_intern(it1, "elem");
+  params = [param_spec_named(elem_name, pure_fact(state_ty, #constant(1)))];
+  (e1, fid, body, pvals) = scan_emitter_begin_function(e, name, params, false, span);
+  elem = get_int(pvals, 0, 0);
+  (e2, out) = match plan.combiner {
+    #single(atom) -> emit_atomic_lift(e1, body, atom, elem, span),
+    #tupled(slots) -> {
+      (e_n, lifted_slots) = loop i {
+        initial em = e1;
+        initial acc: [ValueId] = [];
+        while i < slots.len;
+        (em', acc') = match slots[i] {
+          #outOfBounds -> (em, acc),
+          slot -> {
+            sf = edge_fact_typed(atomic_state_type(slot.combiner));
+            (ea, sv) = scan_emitter_emit_prim(em, body, #tupleGet(slot.slot_index), [elem], sf, span);
+            (eb, v) = emit_atomic_lift(ea, body, slot.combiner, sv, span);
+            (eb, acc.push(v))
+          },
+        };
+        (em, acc)
+      };
+      tf = pure_fact(combiner_lifted_type(plan.combiner), #constant(1));
+      scan_emitter_emit_prim(e_n, body, #tupleMake, lifted_slots, tf, span)
+    },
+  };
+  (scan_emitter_set_region_results(e2, body, [out]), it2, fid)
+}
+
+/// Emits `__zed_scan_combine(lhs, rhs)`, combining each tuple slot separately for tupled combiners.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [plan]: Scan plan.
+/// - [lifted_ty]: Lifted type.
+/// - [it]: StringInterner.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, interner, combine_fn)`.
+local build_combine_fn(
+  e: ScanEmitter,
+  plan: ScanPlan,
+  lifted_ty: ZirType,
+  it: StringInterner,
+  span: Span,
+) -> (ScanEmitter, StringInterner, FuncId) {
+  (it1, name) = interner_intern(it, "__zed_scan_combine");
+  (it2, lhs_name) = interner_intern(it1, "lhs");
+  (it3, rhs_name) = interner_intern(it2, "rhs");
+  lf_all = pure_fact(lifted_ty, #constant(1));
+  params = [param_spec_named(lhs_name, lf_all), param_spec_named(rhs_name, lf_all)];
+  (e1, fid, body, pvals) = scan_emitter_begin_function(e, name, params, false, span);
+  lhs = get_int(pvals, 0, 0);
+  rhs = get_int(pvals, 1, 0);
+  (e2, out) = match plan.combiner {
+    #single(atom) -> emit_atomic_combine(e1, body, atom, lhs, rhs, span),
+    #tupled(slots) -> {
+      (e_n, merged) = loop i {
+        initial em = e1;
+        initial acc: [ValueId] = [];
+        while i < slots.len;
+        (em', acc') = match slots[i] {
+          #outOfBounds -> (em, acc),
+          slot -> {
+            lf = edge_fact_typed(atomic_lifted_type(slot.combiner));
+            (ea, lv) = scan_emitter_emit_prim(em, body, #tupleGet(slot.slot_index), [lhs], lf, span);
+            (eb, rv) = scan_emitter_emit_prim(ea, body, #tupleGet(slot.slot_index), [rhs], lf, span);
+            (ec, v) = emit_atomic_combine(eb, body, slot.combiner, lv, rv, span);
+            (ec, acc.push(v))
+          },
+        };
+        (em, acc)
+      };
+      scan_emitter_emit_prim(e_n, body, #tupleMake, merged, pure_fact(lifted_ty, #constant(1)), span)
+    },
+  };
+  (scan_emitter_set_region_results(e2, body, [out]), it3, fid)
+}
+
+/// Emits `__zed_scan_project(seed, lifted)`, projecting each tuple slot separately for tupled combiners.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [plan]: Scan plan.
+/// - [state_ty]: User state type.
+/// - [lifted_ty]: Lifted type.
+/// - [it]: StringInterner.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, interner, project_fn)`.
+local build_project_fn(
+  e: ScanEmitter,
+  plan: ScanPlan,
+  state_ty: ZirType,
+  lifted_ty: ZirType,
+  it: StringInterner,
+  span: Span,
+) -> (ScanEmitter, StringInterner, FuncId) {
+  (it1, name) = interner_intern(it, "__zed_scan_project");
+  (it2, seed_name) = interner_intern(it1, "seed");
+  (it3, acc_name) = interner_intern(it2, "lifted");
+  params = [
+    param_spec_named(seed_name, pure_fact(state_ty, #constant(1))),
+    param_spec_named(acc_name, pure_fact(lifted_ty, #constant(1))),
+  ];
+  (e1, fid, body, pvals) = scan_emitter_begin_function(e, name, params, false, span);
+  seed = get_int(pvals, 0, 0);
+  lifted = get_int(pvals, 1, 0);
+  (e2, out) = match plan.combiner {
+    #single(atom) -> emit_atomic_project(e1, body, atom, seed, lifted, span),
+    #tupled(slots) -> {
+      (e_n, projected) = loop i {
+        initial em = e1;
+        initial acc: [ValueId] = [];
+        while i < slots.len;
+        (em', acc') = match slots[i] {
+          #outOfBounds -> (em, acc),
+          slot -> {
+            sf = edge_fact_typed(atomic_state_type(slot.combiner));
+            lf = edge_fact_typed(atomic_lifted_type(slot.combiner));
+            (ea, sv) = scan_emitter_emit_prim(em, body, #tupleGet(slot.slot_index), [seed], sf, span);
+            (eb, lv) = scan_emitter_emit_prim(ea, body, #tupleGet(slot.slot_index), [lifted], lf, span);
+            (ec, v) = emit_atomic_project(eb, body, slot.combiner, sv, lv, span);
+            (ec, acc.push(v))
+          },
+        };
+        (em, acc)
+      };
+      scan_emitter_emit_prim(e_n, body, #tupleMake, projected, pure_fact(state_ty, #constant(1)), span)
+    },
+  };
+  (scan_emitter_set_region_results(e2, body, [out]), it3, fid)
+}

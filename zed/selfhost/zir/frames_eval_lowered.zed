@@ -1,0 +1,229 @@
+//! Executes emitted step, access and snapshot functions. The VM owns loop execution. The adapter visits each
+//! access site and each retained history in order.
+//!
+//! Mirrors: crates/zed-zir/src/frames_eval.rs
+
+import zir.frames.{FrameWindowPlan};
+
+import zir.frames_eval.{
+  FrameEvalInput,
+  FrameEvalResult,
+  FrameEvalVal,
+  clamp_to_i64,
+  sentinel_row,
+  validate_eval_input,
+};
+
+import zir.frames_eval_vm.{ZVal, eval_err, zval_as_int, zval_as_int_vec};
+
+import zir.frames_eval_vm_step.{run_zir_func};
+
+import zir.frames_lower.{FrameLoweredIr};
+
+import zir.frames_validate_err.{FramePlanError};
+
+import zir.ir.{ZirModule};
+
+/// Decoded return value of the step function.
+///
+/// ## Fields
+/// - [committed]: Number of committed updates.
+/// - [frames]: Frame count, which may include a final break frame.
+/// - [latest]: Most recent value of each variable.
+/// - [rings]: VM values passed directly to the generated access and snapshot functions.
+local struct StepOutput { committed: int, frames: int, latest: [int], rings: [ZVal] }
+
+/// Unpacks [value] in both the current four-field and earlier three-field layouts.
+///
+/// ## Returns
+/// In the earlier layout the committed count also serves as the frame count.
+local unpack_step_tuple(value: ZVal) -> StepOutput | #err(FramePlanError) {
+  match value {
+    #tuple(parts) -> if parts.len != 3 && parts.len != 4 {
+      #err(eval_err("step_fn tuple arity mismatch"))
+    } else {
+      offset = parts.len - 3;
+      tot = parts[0] else #outOfBounds -> #int(0);
+      count = parts[offset] else #outOfBounds -> #int(0);
+      last = parts[offset + 1] else #outOfBounds -> #int(0);
+      ring = parts[offset + 2] else #outOfBounds -> #int(0);
+      // Check the rings slot before converting scalar and array fields, preserving error order.
+      match ring {
+        #array(rs) -> match zval_as_int(tot) {
+          #err(e) -> #err(e),
+          n -> match zval_as_int(count) {
+            #err(e) -> #err(e),
+            f -> match zval_as_int_vec(last) {
+              #err(e) -> #err(e),
+              latest -> StepOutput(committed: n, frames: f, latest:, rings: rs),
+            },
+          },
+        },
+        _ -> #err(eval_err("step_fn rings slot not Array")),
+      }
+    },
+    _ -> #err(eval_err("step_fn did not return tuple")),
+  }
+}
+
+/// Calls an access function with the retained ring and preloaded sentinel values.
+///
+/// ## Returns
+/// The scalar, slice or explicit out-of-bounds result produced by the emitted function.
+local eval_lowered_access_site(
+  m: ZirModule,
+  bundle: FrameLoweredIr,
+  idx: int,
+  count: int,
+  ring: ZVal,
+  sents: [int],
+) -> #ok(FrameEvalVal) | #err(FramePlanError) {
+  arr = loop i {
+    initial .out: [ZVal] = [];
+    while i < sents.len;
+    out' = out.push(#int(sents[i] else #outOfBounds -> 0));
+  }.out;
+  match bundle.access_fns[idx] {
+    #outOfBounds -> #err(eval_err("access function index out of bounds")),
+    fid -> match run_zir_func(m, fid, [#int(count), ring, #array(arr)], 0) {
+      #err(e) -> #err(e),
+      #int(n) -> #ok(#int(n)),
+      #array(xs) -> match zval_as_int_vec(#array(xs)) { #err(e) -> #err(e), ns -> #ok(#slice(ns)) },
+      #atom(sym) -> if sym.raw == bundle.oob_atom.raw { #ok(#outOfBounds) } else {
+        #err(eval_err("unexpected access_fn return value"))
+      },
+      _ -> #err(eval_err("unexpected access_fn return value")),
+    },
+  }
+}
+
+/// Reports whether a loop status is still `#ok`.
+///
+/// ## Params
+/// - [s]: Loop status.
+///
+/// ## Returns
+/// `true` for `#ok`, `false` for `#err(_)`.
+local status_ok(s: #ok | #err(FramePlanError)) -> bool = match s { #ok -> true, #err(_) -> false };
+
+/// Calls each generated accessor with the ring and sentinel row of its variable.
+///
+/// ## Returns
+/// Results in access-site order. A mismatched plan produces a diagnostic for an invalid slot.
+local access_results(
+  m: ZirModule,
+  bundle: FrameLoweredIr,
+  plan: FrameWindowPlan,
+  step: StepOutput,
+  input: FrameEvalInput,
+) -> [FrameEvalVal] | #err(FramePlanError) {
+  st = loop i {
+    initial .out: [FrameEvalVal] = [];
+    initial .status: #ok | #err(FramePlanError) = #ok;
+    while i < plan.access_sites.len && status_ok(status);
+    match plan.access_sites[i] {
+      #outOfBounds -> {
+        status' = #err(eval_err("access site index out of bounds"));
+      },
+      site -> match step.rings[site.var_slot] {
+        #outOfBounds -> {
+          status' = #err(eval_err("ring slot out of bounds"));
+        },
+        ring -> match eval_lowered_access_site(
+          m,
+          bundle,
+          i,
+          step.frames,
+          ring,
+          sentinel_row(input.sentinels, site.var_slot),
+        ) {
+          #err(e) -> {
+            status' = #err(e);
+          },
+          #ok(v) -> {
+            out' = out.push(v);
+          },
+        },
+      },
+    };
+  };
+  match st.status { #ok -> st.out, #err(e) -> #err(e) }
+}
+
+/// Reads each retained history, optionally invoking the snapshot function first.
+///
+/// ## Params
+/// - [m]: Module containing the emitted functions.
+/// - [bundle]: Lowered entry handles.
+/// - [rings]: VM ring arrays from the step result.
+/// - [k]: Requested snapshot size, or the empty option to read the complete histories.
+local collect_rings(m: ZirModule, bundle: FrameLoweredIr, rings: [ZVal], k: #none | #some(int)) -> [[int]]
+  | #err(FramePlanError) {
+  st = loop i {
+    initial .out: [[int]] = [];
+    initial .status: #ok | #err(FramePlanError) = #ok;
+    while i < rings.len && status_ok(status);
+    rv: ZVal = rings[i] else #outOfBounds -> #int(0);
+    val = match k { #none -> rv, #some(n) -> run_zir_func(m, bundle.snapshot_fn, [rv, #int(n)], 0) };
+    match val {
+      #err(e) -> {
+        status' = #err(e);
+      },
+      x -> match zval_as_int_vec(x) {
+        #err(e) -> {
+          status' = #err(e);
+        },
+        ns -> {
+          out' = out.push(ns);
+        },
+      },
+    };
+  };
+  match st.status { #ok -> st.out, #err(e) -> #err(e) }
+}
+
+/// Calls the step driver and converts its versioned return tuple.
+///
+/// ## Returns
+/// A missing break point becomes the driver's signed sentinel.
+local run_steps(m: ZirModule, bundle: FrameLoweredIr, input: FrameEvalInput) -> StepOutput
+  | #err(FramePlanError) {
+  stop = match input.break_at { #none -> -1, #some(n) -> clamp_to_i64(n) };
+  args: [ZVal] = [#int(clamp_to_i64(input.n_steps)), #int(input.init_seed), #int(stop)];
+  match run_zir_func(m, bundle.step_fn, args, input.n_steps) { #err(e) -> #err(e), v -> unpack_step_tuple(v) }
+}
+
+/// Executes the frame functions of [bundle] in [m] on [input] for the requested [plan].
+///
+/// ## Returns
+/// Histories, access results and snapshots from emitted code. Negative result counts map to zero.
+eval_lowered_frame_zir(
+  m: ZirModule,
+  bundle: FrameLoweredIr,
+  plan: FrameWindowPlan,
+  input: FrameEvalInput,
+) -> FrameEvalResult | #err(FramePlanError) {
+  match validate_eval_input(plan, input) {
+    #err(e) -> #err(e),
+    #ok -> match run_steps(m, bundle, input) {
+      #err(e) -> #err(e),
+      step -> match collect_rings(m, bundle, step.rings, #none) {
+        #err(e) -> #err(e),
+        retained_histories -> match access_results(m, bundle, plan, step, input) {
+          #err(e) -> #err(e),
+          results -> match collect_rings(m, bundle, step.rings, #some(input.slice_k)) {
+            #err(e) -> #err(e),
+            snapshot_slices -> FrameEvalResult(
+              total_committed: if step.committed < 0 then 0 else step.committed,
+              frames_len: if step.frames < 0 then 0 else step.frames,
+              latest: step.latest,
+              retained_histories:,
+              access_results: results,
+              snapshot_slices:,
+            ),
+          },
+        },
+      },
+    },
+  }
+}

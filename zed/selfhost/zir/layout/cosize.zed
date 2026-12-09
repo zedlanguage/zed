@@ -1,0 +1,189 @@
+//! Mirrors: crates/zed-zir/src/layout/product.rs
+//!
+//! Deterministic $O(k \log k)$ stride sorting and exact static/symbolic cosize computation for flattened
+//! layout leaves.
+//!
+//! Mirrors `compute_cosize_from_leaves` from `crates/zed-zir/src/layout/product.rs` verbatim in pure
+//! `SyntaxMode::DotAssign` and provides the shared iterative bottom-up merge sort `sort_leaves_by_stride`
+//! (ordered by `topo_cmp_dim`) used across `witness`, `combinators`, `product`, and `layout` without cycles.
+
+import zir.layout.dim.{
+  LayoutDim,
+  layout_dim_as_static,
+  layout_dim_is_one,
+  layout_dim_is_zero,
+  layout_dim_one,
+  layout_dim_show,
+  layout_dim_zero,
+};
+
+import zir.layout.dim_arith.{layout_dim_dominates, layout_dim_mul, topo_cmp_dim};
+
+import zir.layout.error.{LayoutError};
+
+import zir.layout.eval.{FlatLeaf};
+
+/// Returns a sentinel [FlatLeaf] used only as a total out-of-bounds fallback.
+///
+/// ## Returns
+/// Sentinel `FlatLeaf(name: #none, shape: 1, stride: 0)`.
+local dummy_leaf() -> FlatLeaf {
+  FlatLeaf(name: #none, shape: layout_dim_one(), stride: layout_dim_zero())
+}
+
+/// Appends the stable merge of the sorted runs `src[lo..mid]` and `src[mid..hi]` to [out], ordered by
+/// `topo_cmp_dim(x.stride, y.stride)` and taking the left run on ties.
+///
+/// ## Params
+/// - [out]: Accumulator the merged run is appended to.
+/// - [src]: Source array holding both runs.
+/// - [lo]: Start of the left run.
+/// - [mid]: End of the left run and start of the right run.
+/// - [hi]: End of the right run.
+///
+/// ## Returns
+/// [out] extended by the $hi - lo$ merged leaves.
+local merge_leaf_runs(out: [FlatLeaf], src: [FlatLeaf], lo: int, mid: int, hi: int) -> [FlatLeaf] {
+  def_lf = dummy_leaf();
+  loop step {
+    initial ia = lo;
+    initial ib = mid;
+    initial .acc = out;
+    while step < hi - lo;
+    take_a = if ia < mid && ib < hi {
+      va = src[ia] else #outOfBounds -> def_lf;
+      vb = src[ib] else #outOfBounds -> def_lf;
+      topo_cmp_dim(va.stride, vb.stride) <= 0
+    } else { ia < mid };
+    if take_a {
+      acc' = acc.push(src[ia] else #outOfBounds -> def_lf);
+      ia' = ia + 1;
+    } else {
+      acc' = acc.push(src[ib] else #outOfBounds -> def_lf);
+      ib' = ib + 1;
+    };
+  }.acc
+}
+
+/// Deterministically sorts [leaves] in ascending `topo_cmp_dim(&a.stride, &b.stride)` order using iterative
+/// bottom-up merge sort ($O(k \log k)$, stable, zero recursion).
+///
+/// ## Params
+/// - [leaves]: Unsorted flattened leaf list.
+///
+/// ## Returns
+/// Stably sorted `[FlatLeaf]` ordered by `topo_cmp_dim` on `stride`.
+sort_leaves_by_stride(leaves: [FlatLeaf]) -> [FlatLeaf] {
+  // Double run width `w = 1, 2, 4, ...` until one sorted run spans `leaves`.
+  n = leaves.len;
+  if n <= 1 { leaves } else {
+    loop {
+      initial width = 1;
+      initial .cur = leaves;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [FlatLeaf] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        acc' = merge_leaf_runs(acc, cur, pos, mid, hi);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Computes sound symbolic cosize $\text{shape}_{\max} \cdot \text{stride}_{\max}$ over radix-ordered active
+/// leaves when at least one leaf is symbolic.
+///
+/// ## Params
+/// - [leaves]: Non-empty leaf array containing no zero-extent modes.
+///
+/// ## Returns
+/// Sound outer span [LayoutDim], or `#err(#incompatibleComposition(...))`.
+local compute_symbolic_cosize(leaves: [FlatLeaf]) -> LayoutDim | #err(LayoutError) {
+  // Drop unit-extent leaves, sort by topological stride, and verify radix dominance.
+  def_lf = dummy_leaf();
+  active = loop i {
+    initial .out: [FlatLeaf] = [];
+    while i < leaves.len;
+    lf = leaves[i] else #outOfBounds -> def_lf;
+    if !layout_dim_is_one(lf.shape) {
+      out' = out.push(lf);
+    };
+  }.out;
+  if active.len == 0 { layout_dim_one() } else {
+    ordered = sort_leaves_by_stride(active);
+    sym_res = loop i {
+      initial .outer_span: LayoutDim = layout_dim_one();
+      initial .failed = false;
+      initial .err: LayoutError = #negativeDimension(0);
+      while i < ordered.len && !failed;
+      lf = ordered[i] else #outOfBounds -> def_lf;
+      if !layout_dim_dominates(lf.stride, outer_span) {
+        failed' = true;
+        err' = #incompatibleComposition(
+          "symbolic cosize requires non-overlapping radix strides; `"
+            ++ layout_dim_show(lf.stride)
+            ++ "` does not dominate `"
+            ++ layout_dim_show(outer_span)
+            ++ "`",
+        );
+      } else {
+        outer_span' = layout_dim_mul(lf.shape, lf.stride);
+      };
+    };
+    if sym_res.failed then #err(sym_res.err) else sym_res.outer_span
+  }
+}
+
+/// Computes exact static cosize $1 + \sum_i (\text{shape}_i - 1) \cdot \text{stride}_i$ (or `0` on empty
+/// domains), and for symbolic radix-ordered layouts returns the sound outer span
+/// $\text{shape}_{\max} \cdot \text{stride}_{\max}$ (failing closed if symbolic strides are not provably
+/// non-overlapping).
+///
+/// Mirrors `product::compute_cosize_from_leaves` verbatim.
+///
+/// ## Params
+/// - [leaves]: Flattened leaf `(shape, stride)` array.
+///
+/// ## Returns
+/// Exact static or sound symbolic cosize [LayoutDim], or `#err(#incompatibleComposition(...))`.
+compute_cosize_from_leaves(leaves: [FlatLeaf]) -> LayoutDim | #err(LayoutError) {
+  // Empty leaf list or any zero-extent leaf yields cosize `0`.
+  def_lf = dummy_leaf();
+  has_zero = loop i {
+    initial .z = leaves.len == 0;
+    while i < leaves.len && !z;
+    lf = leaves[i] else #outOfBounds -> def_lf;
+    if layout_dim_is_zero(lf.shape) {
+      z' = true;
+    };
+  }.z;
+  if has_zero { layout_dim_zero() } else {
+    // Fast static path: accumulate `max_off = sum (s_i - 1) * d_i` if every leaf is static.
+    st_scan = loop i {
+      initial .all_static = true;
+      initial .max_off = 0;
+      while i < leaves.len && all_static;
+      lf = leaves[i] else #outOfBounds -> def_lf;
+      match layout_dim_as_static(lf.shape) {
+        #some(s) -> match layout_dim_as_static(lf.stride) {
+          #some(d) -> {
+            max_off' = max_off + (s - 1) * d;
+          },
+          #none -> {
+            all_static' = false;
+          },
+        },
+        #none -> {
+          all_static' = false;
+        },
+      };
+    };
+    if st_scan.all_static { #staticDim(st_scan.max_off + 1) } else { compute_symbolic_cosize(leaves) }
+  }
+}

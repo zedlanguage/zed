@@ -1,0 +1,440 @@
+//! Canonical `@intrinsic` registry and CPU ISA feature bitmasks.
+//!
+//! Mirrors: crates/zed-zir/src/intrinsics.rs (`R9-04b/target-intrinsics-rust`, `design/05-04 §5b.1–§5b.5`) in
+//! pure `SyntaxMode::DotAssign`. All 26 canonical intrinsics, signature contracts, constant-time flags, and
+//! ISA capability bitmasks match Rust `zed-zir` bit-for-bit.
+
+/// Target-independent ISA feature capability bit: x86-64 baseline SSE2 (`1 << 0`).
+cpu_feat_sse2() -> int {
+  1
+}
+
+/// x86-64 SSE4.1 (`roundsd`, `pshufb`, `1 << 1`).
+cpu_feat_sse41() -> int {
+  2
+}
+
+/// x86-64 SSE4.2 (`crc32`, `1 << 2`).
+cpu_feat_sse42() -> int {
+  4
+}
+
+/// x86-64 hardware `popcnt` (`1 << 3`).
+cpu_feat_popcnt() -> int {
+  8
+}
+
+/// x86-64 hardware `lzcnt` / ABM (`1 << 4`).
+cpu_feat_lzcnt() -> int {
+  16
+}
+
+/// x86-64 BMI1 (`tzcnt`, `1 << 5`).
+cpu_feat_bmi1() -> int {
+  32
+}
+
+/// x86-64 BMI2 (`rorx`, `1 << 6`).
+cpu_feat_bmi2() -> int {
+  64
+}
+
+/// x86-64 AVX (`1 << 7`).
+cpu_feat_avx() -> int {
+  128
+}
+
+/// x86-64 AVX2 256-bit integer SIMD (`1 << 8`).
+cpu_feat_avx2() -> int {
+  256
+}
+
+/// x86-64 FMA3 (`vfmadd*`, `1 << 9`).
+cpu_feat_fma() -> int {
+  512
+}
+
+/// x86-64 AVX-512 Foundation (`1 << 10`).
+cpu_feat_avx512f() -> int {
+  1024
+}
+
+/// x86-64 AES-NI (`aesenc`/`aesdec`, `1 << 11`).
+cpu_feat_aes() -> int {
+  2048
+}
+
+/// x86-64 SHA extensions (`sha256rnds2`, `1 << 12`).
+cpu_feat_sha() -> int {
+  4096
+}
+
+/// x86-64 carry-less multiply (`pclmulqdq`, `1 << 13`).
+cpu_feat_pclmulqdq() -> int {
+  8192
+}
+
+/// ARM / AArch64 NEON / ASIMD 128-bit SIMD (`1 << 14`).
+cpu_feat_neon() -> int {
+  16384
+}
+
+/// ARMv8 CRC32 extension (`1 << 15`).
+cpu_feat_arm_crc32() -> int {
+  32768
+}
+
+/// ARMv8 AES crypto extension (`1 << 16`).
+cpu_feat_arm_aes() -> int {
+  65536
+}
+
+/// ARMv8 SHA2 crypto extension (`1 << 17`).
+cpu_feat_arm_sha2() -> int {
+  131072
+}
+
+/// ARMv8 PMULL polynomial multiply (`1 << 18`).
+cpu_feat_arm_pmull() -> int {
+  262144
+}
+
+/// ARMv8.2 DOTPROD (`sdot`/`udot`, `1 << 19`).
+cpu_feat_arm_dotprod() -> int {
+  524288
+}
+
+/// WebAssembly SIMD128 (`i8x16.swizzle`, `1 << 20`).
+cpu_feat_wasm_simd128() -> int {
+  1048576
+}
+
+/// RISC-V F/D hardware floating-point extension (`1 << 21`).
+cpu_feat_rv_fpu() -> int {
+  2097152
+}
+
+/// RISC-V `Zbb` basic bit-manipulation extension (`1 << 22`).
+cpu_feat_rv_zbb() -> int {
+  4194304
+}
+
+/// RISC-V `Zkt` data-independent execution latency extension (`1 << 23`).
+cpu_feat_rv_zkt() -> int {
+  8388608
+}
+
+/// Active hardware Data-Independent Timing contract (`1 << 24`).
+cpu_feat_dit_doit() -> int {
+  16777216
+}
+
+/// Composite capability mask for x86-64-v3 (SSE2..FMA3).
+cpu_feat_x86_v3() -> int {
+  // Bits 0..=9: SSE2 | SSE41 | SSE42 | POPCNT | LZCNT | BMI1 | BMI2 | AVX | AVX2 | FMA.
+  1023
+}
+
+/// Composite capability mask for x86-64-v4 (v3 + AVX-512F + AES + SHA + PCLMULQDQ).
+cpu_feat_x86_v4() -> int {
+  16383
+}
+
+/// Composite capability mask for x86-64 crypto tier (v3 + AES + SHA + PCLMULQDQ, no AVX-512).
+cpu_feat_x86_crypto() -> int {
+  15359
+}
+
+/// Composite capability mask for AArch64 crypto tier (NEON..ARM_DOTPROD).
+cpu_feat_aarch64_crypto() -> int {
+  1032192
+}
+
+/// Composite capability mask for ARMv7 `vfpv4-neon` (NEON | FMA).
+cpu_feat_arm_vfpv4_neon() -> int {
+  16896
+}
+
+/// Composite capability mask for RISC-V `rv64gc_zbb_zkt` (FPU | Zbb | Zkt | DIT).
+cpu_feat_rv64gc_zbb_zkt() -> int {
+  31457280
+}
+
+/// Normative category of a canonical `@intrinsic("<id>")`.
+///
+/// ## Variants
+/// - [#bitwise]: Bitwise scalar integer instructions (`bit.*`).
+/// - [#exactFpMath]: Exact IEEE-754 floating-point math instructions (`math.*`).
+/// - [#cryptoIntegrity]: Hardware cryptographic and integrity primitives (`crypto.*`).
+/// - [#bytesSimd]: Byte-scanning and vector primitives (`bytes.*`, `simd.*`).
+type IntrinsicCategory = #bitwise | #exactFpMath | #cryptoIntegrity | #bytesSimd;
+
+/// Canonical parameter/return value type inside [IntrinsicSig].
+///
+/// ## Variants
+/// - [#intTy]: 64-bit integer (`int`).
+/// - [#f64Ty]: IEEE-754 binary64 float (`f64`).
+/// - [#boolTy]: Boolean (`bool`).
+/// - [#bytesTy]: Immutable byte buffer (`Bytes`).
+type IntrinsicTy = #intTy | #f64Ty | #boolTy | #bytesTy;
+
+/// Canonical signature and constant-time contract for an [IntrinsicId].
+///
+/// ## Fields
+/// - [params]: Required parameter types in argument order.
+/// - [ret]: Required return type.
+/// - [const_time_safe]: `true` iff native latency is data-independent under DIT/DOIT/`Zkt`.
+struct IntrinsicSig { params: [IntrinsicTy], ret: IntrinsicTy, const_time_safe: bool }
+
+/// Exhaustive registry of all 26 canonical `@intrinsic("<id>")` identifiers.
+///
+/// Discriminants `0..=25` match `zed_zir::IntrinsicId::to_u16` identically.
+///
+/// ## Variants
+/// - [#bitPopcount]: `0` (`bit.popcount`).
+/// - [#bitClz]: `1` (`bit.clz`).
+/// - [#bitCtz]: `2` (`bit.ctz`).
+/// - [#bitRotl]: `3` (`bit.rotl`).
+/// - [#bitRotr]: `4` (`bit.rotr`).
+/// - [#bitBswap]: `5` (`bit.bswap`).
+/// - [#bitBitreverse]: `6` (`bit.bitreverse`).
+/// - [#mathSqrt]: `7` (`math.sqrt`).
+/// - [#mathFma]: `8` (`math.fma`).
+/// - [#mathAbs]: `9` (`math.abs`).
+/// - [#mathFloor]: `10` (`math.floor`).
+/// - [#mathCeil]: `11` (`math.ceil`).
+/// - [#mathTrunc]: `12` (`math.trunc`).
+/// - [#mathRoundEven]: `13` (`math.round_even`).
+/// - [#mathCopysign]: `14` (`math.copysign`).
+/// - [#mathMinIeee]: `15` (`math.min_ieee`).
+/// - [#mathMaxIeee]: `16` (`math.max_ieee`).
+/// - [#cryptoCrc32cStep]: `17` (`crypto.crc32c_step`).
+/// - [#cryptoAesEncRound]: `18` (`crypto.aes_enc_round`).
+/// - [#cryptoAesDecRound]: `19` (`crypto.aes_dec_round`).
+/// - [#cryptoSha256Compress]: `20` (`crypto.sha256_compress`).
+/// - [#cryptoClmul]: `21` (`crypto.clmul`).
+/// - [#bytesMemchr]: `22` (`bytes.memchr`).
+/// - [#bytesUtf8Validate]: `23` (`bytes.utf8_validate`).
+/// - [#simdSwizzleU8x16]: `24` (`simd.swizzle_u8x16`).
+/// - [#simdDotI8]: `25` (`simd.dot_i8`).
+type IntrinsicId = #bitPopcount
+  | #bitClz
+  | #bitCtz
+  | #bitRotl
+  | #bitRotr
+  | #bitBswap
+  | #bitBitreverse
+  | #mathSqrt
+  | #mathFma
+  | #mathAbs
+  | #mathFloor
+  | #mathCeil
+  | #mathTrunc
+  | #mathRoundEven
+  | #mathCopysign
+  | #mathMinIeee
+  | #mathMaxIeee
+  | #cryptoCrc32cStep
+  | #cryptoAesEncRound
+  | #cryptoAesDecRound
+  | #cryptoSha256Compress
+  | #cryptoClmul
+  | #bytesMemchr
+  | #bytesUtf8Validate
+  | #simdSwizzleU8x16
+  | #simdDotI8;
+
+/// Returns the complete ordered array of all 26 canonical [IntrinsicId] values.
+///
+/// ## Returns
+/// 26-element array indexed `0..=25` by wire discriminant.
+intrinsic_all() -> [IntrinsicId] {
+  [
+    #bitPopcount,
+    #bitClz,
+    #bitCtz,
+    #bitRotl,
+    #bitRotr,
+    #bitBswap,
+    #bitBitreverse,
+    #mathSqrt,
+    #mathFma,
+    #mathAbs,
+    #mathFloor,
+    #mathCeil,
+    #mathTrunc,
+    #mathRoundEven,
+    #mathCopysign,
+    #mathMinIeee,
+    #mathMaxIeee,
+    #cryptoCrc32cStep,
+    #cryptoAesEncRound,
+    #cryptoAesDecRound,
+    #cryptoSha256Compress,
+    #cryptoClmul,
+    #bytesMemchr,
+    #bytesUtf8Validate,
+    #simdSwizzleU8x16,
+    #simdDotI8,
+  ]
+}
+
+/// Returns the table of canonical `@intrinsic("<id>")` string names ordered by `0..=25`.
+///
+/// ## Returns
+/// 26-element string table aligned with [intrinsic_all].
+local intrinsic_names() -> [Utf8String] {
+  [
+    "bit.popcount",
+    "bit.clz",
+    "bit.ctz",
+    "bit.rotl",
+    "bit.rotr",
+    "bit.bswap",
+    "bit.bitreverse",
+    "math.sqrt",
+    "math.fma",
+    "math.abs",
+    "math.floor",
+    "math.ceil",
+    "math.trunc",
+    "math.round_even",
+    "math.copysign",
+    "math.min_ieee",
+    "math.max_ieee",
+    "crypto.crc32c_step",
+    "crypto.aes_enc_round",
+    "crypto.aes_dec_round",
+    "crypto.sha256_compress",
+    "crypto.clmul",
+    "bytes.memchr",
+    "bytes.utf8_validate",
+    "simd.swizzle_u8x16",
+    "simd.dot_i8",
+  ]
+}
+
+/// Encodes [id] into its stable `u16` wire discriminant (`0..=25`).
+///
+/// ## Params
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// Wire discriminant in `0..=25`.
+intrinsic_to_u16(id: IntrinsicId) -> int {
+  match id {
+    #bitPopcount -> 0,
+    #bitClz -> 1,
+    #bitCtz -> 2,
+    #bitRotl -> 3,
+    #bitRotr -> 4,
+    #bitBswap -> 5,
+    #bitBitreverse -> 6,
+    #mathSqrt -> 7,
+    #mathFma -> 8,
+    #mathAbs -> 9,
+    #mathFloor -> 10,
+    #mathCeil -> 11,
+    #mathTrunc -> 12,
+    #mathRoundEven -> 13,
+    #mathCopysign -> 14,
+    #mathMinIeee -> 15,
+    #mathMaxIeee -> 16,
+    #cryptoCrc32cStep -> 17,
+    #cryptoAesEncRound -> 18,
+    #cryptoAesDecRound -> 19,
+    #cryptoSha256Compress -> 20,
+    #cryptoClmul -> 21,
+    #bytesMemchr -> 22,
+    #bytesUtf8Validate -> 23,
+    #simdSwizzleU8x16 -> 24,
+    #simdDotI8 -> 25,
+  }
+}
+
+/// Decodes wire discriminant [raw] (`0..=25`) back into an [IntrinsicId].
+///
+/// ## Params
+/// - [raw]: Candidate `u16` wire tag.
+///
+/// ## Returns
+/// Matching [IntrinsicId], or `#none` when out of range.
+intrinsic_from_u16(raw: int) -> IntrinsicId | #none {
+  // Direct `O(1)` table index lookup over the 26-element registry (catch `#outOfBounds` only!).
+  all = intrinsic_all();
+  if raw < 0 || raw >= all.len { #none } else { all[raw] else #outOfBounds -> #none }
+}
+
+/// Returns the canonical string identifier for [id] (e.g. `"bit.popcount"`).
+///
+/// ## Params
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// Canonical dot-separated name.
+intrinsic_canonical_name(id: IntrinsicId) -> Utf8String {
+  // Direct `O(1)` table lookup indexed by wire discriminant.
+  names = intrinsic_names();
+  names[intrinsic_to_u16(id)] else #outOfBounds -> ""
+}
+
+/// Parses a canonical `@intrinsic("<id>")` string identifier into an [IntrinsicId].
+///
+/// ## Params
+/// - [name]: Candidate canonical string.
+///
+/// ## Returns
+/// Matching [IntrinsicId], or `#none` if unrecognized.
+intrinsic_from_canonical(name: Utf8String) -> IntrinsicId | #none {
+  // Scan the 26-entry canonical name table to locate an exact string match.
+  names = intrinsic_names();
+  idx = loop i {
+    initial .found = -1;
+    while i < names.len && found < 0;
+    if (names[i] else #outOfBounds -> "") == name {
+      found' = i;
+    };
+  }.found;
+  if idx < 0 { #none } else { intrinsic_from_u16(idx) }
+}
+
+/// Returns the normative [IntrinsicCategory] for [id] in `O(1)`.
+///
+/// ## Params
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// Category (`#bitwise`, `#exactFpMath`, `#cryptoIntegrity`, or `#bytesSimd`).
+intrinsic_category(id: IntrinsicId) -> IntrinsicCategory {
+  // Partition directly by contiguous wire-discriminant bands (`0..6`, `7..16`, `17..21`, `22..25`).
+  code = intrinsic_to_u16(id);
+  if code <= 6 { #bitwise } else if code <= 16 { #exactFpMath } else if code <= 21 { #cryptoIntegrity } else {
+    #bytesSimd
+  }
+}
+
+/// Returns the canonical signature and constant-time safety contract for [id].
+///
+/// ## Params
+/// - [id]: Canonical intrinsic identifier.
+///
+/// ## Returns
+/// [IntrinsicSig] detailing parameter types, return type, and `const_time_safe`.
+intrinsic_signature(id: IntrinsicId) -> IntrinsicSig {
+  // Dispatch by compact signature-class LUT indexed by wire discriminant `0..=25` (zero match ladder).
+  // Classes: 0=(int)->int CT, 1=(int,int)->int CT, 2=(f64)->f64, 3=(f64,f64)->f64, 4=(f64,f64,f64)->f64,
+  // 5=(Bytes,Bytes)->Bytes CT, 6=(Bytes,int)->int, 7=(Bytes)->bool, 8=(Bytes,Bytes)->int CT.
+  cls_tbl = [0, 0, 0, 1, 1, 0, 0, 2, 4, 2, 2, 2, 2, 2, 3, 3, 3, 1, 5, 5, 5, 1, 6, 7, 5, 8];
+  cls = cls_tbl[intrinsic_to_u16(id)] else #outOfBounds -> 0;
+  match cls {
+    0 -> IntrinsicSig(params: [#intTy], ret: #intTy, const_time_safe: true),
+    1 -> IntrinsicSig(params: [#intTy, #intTy], ret: #intTy, const_time_safe: true),
+    2 -> IntrinsicSig(params: [#f64Ty], ret: #f64Ty, const_time_safe: false),
+    3 -> IntrinsicSig(params: [#f64Ty, #f64Ty], ret: #f64Ty, const_time_safe: false),
+    4 -> IntrinsicSig(params: [#f64Ty, #f64Ty, #f64Ty], ret: #f64Ty, const_time_safe: false),
+    5 -> IntrinsicSig(params: [#bytesTy, #bytesTy], ret: #bytesTy, const_time_safe: true),
+    6 -> IntrinsicSig(params: [#bytesTy, #intTy], ret: #intTy, const_time_safe: false),
+    7 -> IntrinsicSig(params: [#bytesTy], ret: #boolTy, const_time_safe: false),
+    _ -> IntrinsicSig(params: [#bytesTy, #bytesTy], ret: #intTy, const_time_safe: true),
+  }
+}

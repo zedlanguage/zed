@@ -1,0 +1,264 @@
+//! Leaf lowering types, atom registry, `PatchLoweredIr` bundle, and canonical ZIR `EdgeFact` / `ZirType`
+//! constructors for patch and splice lowering.
+//!
+//! Ports `LowerAtoms`, `PatchLoweredIr`, `elem_val_fact`, `collection_type`, `result_fact`, `pure_fact`,
+//! `seq_pair_fact`, `seq_index_fact`, and `deleted_ranks_fact` from `patch_lower.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower.rs
+
+import zir.facts.{CostHint, EdgeFact, ZirType, edge_fact_typed, edge_fact_with_cost, edge_fact_with_purity};
+
+import hash.digest.{Digest, digest_eq};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.patch.{PatchPlan};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.patch_hash.{compute_patch_lowered_digest, patch_plan_verify_digest};
+
+import zir.arr.{sort_ints};
+
+import intern.interner.{StringInterner, SymId, interner_intern, sym_id};
+
+/// Sorted entry mapping a custom `EmitFailureAtom(atom_id)` to its interned `SymId`.
+///
+/// ## Fields
+/// - [atom_id]: 32-bit custom failure atom identifier.
+/// - [sym]: interned `SymId` for `"patch_fail_<atom_id>"`.
+struct CustomAtomEntry { atom_id: int, sym: SymId }
+
+/// Interned failure atoms threaded through patch/splice RVSDG lowering.
+///
+/// The Rust `BTreeMap<u32, SymId>` is held as a hash map plus the list of its keys;
+/// `lower_atoms_custom_sorted` sorts the keys once to produce the ascending table.
+///
+/// ## Fields
+/// - [exists]: interned `SymId` for `"exists"`.
+/// - [missing]: interned `SymId` for `"missing"`.
+/// - [oob]: interned `SymId` for `"outOfBounds"`.
+/// - [custom]: custom `EmitFailureAtom` id to interned `SymId`.
+/// - [custom_ids]: keys of [custom] in insertion order.
+struct LowerAtoms { exists: SymId, missing: SymId, oob: SymId, custom: int ->? SymId, custom_ids: [int] }
+
+/// Complete lowered and Perceus-RC-verified RVSDG bundle for a [PatchPlan] or `SplicePlan`.
+///
+/// ## Fields
+/// - [plan]: original validated [PatchPlan].
+/// - [driver_fn]: emitted driver `FuncId` executing the structured `patch`/`splice`.
+/// - [exists_atom]: interned `#exists` symbol.
+/// - [missing_atom]: interned `#missing` symbol.
+/// - [oob_atom]: interned `#outOfBounds` symbol.
+/// - [custom_atoms]: sorted `(atom_id, sym)` table for custom failure atoms.
+/// - [rc_plan]: verified [ModuleRcPlan].
+/// - [digest]: framed BLAKE3-256 digest over `(plan.digest, driver_fn, alpha_hash_module)`.
+struct PatchLoweredIr {
+  plan: PatchPlan,
+  driver_fn: FuncId,
+  exists_atom: SymId,
+  missing_atom: SymId,
+  oob_atom: SymId,
+  custom_atoms: [CustomAtomEntry],
+  rc_plan: ModuleRcPlan,
+  digest: Digest,
+}
+
+/// Formats a non-negative integer as base-10 decimal text for custom atom names.
+///
+/// ## Params
+/// - [n]: non-negative atom identifier.
+///
+/// ## Returns
+/// Decimal string representation matching Rust `format!("{id}")`.
+local uint_to_dec(n: int) -> Utf8String = if n <= 0 { "0" } else {
+  digits = loop {
+    initial cur = n;
+    initial .rev: [int] = [];
+    while cur > 0;
+    d = cur mod 10;
+    rev' = rev.push(d);
+    cur' = cur div 10;
+  }.rev;
+  loop i {
+    initial .out = "";
+    while i < digits.len;
+    d = digits[digits.len - 1 - i] else #outOfBounds -> 0;
+    ch = "0123456789".char_at(d) else #outOfBounds -> "0";
+    out' = out ++ ch;
+  }.out
+};
+
+/// Interns `"exists"`, `"missing"`, and `"outOfBounds"` to initialize [LowerAtoms].
+///
+/// ## Params
+/// - [interner]: active string interner.
+///
+/// ## Returns
+/// Pair `(next_interner, lower_atoms)`.
+lower_atoms_new(interner: StringInterner) -> (StringInterner, LowerAtoms) {
+  it1, exists = interner_intern(interner, "exists");
+  it2, missing = interner_intern(it1, "missing");
+  it3, oob = interner_intern(it2, "outOfBounds");
+  (it3, LowerAtoms(exists:, missing:, oob:, custom: Map(), custom_ids: []))
+}
+
+/// Interns or retrieves the deterministic `"patch_fail_<id>"` symbol for [id] (`LowerAtoms::intern_custom`).
+///
+/// ## Params
+/// - [atoms]: active atom registry.
+/// - [id]: custom failure atom ID.
+/// - [interner]: active string interner.
+///
+/// ## Returns
+/// Triple `(next_atoms, next_interner, sym_id)`.
+lower_atoms_intern_custom(atoms: LowerAtoms, id: int, interner: StringInterner) -> (
+  LowerAtoms,
+  StringInterner,
+  SymId,
+) = match atoms.custom.get(id) {
+  #notFound -> {
+    it1, sym = interner_intern(interner, "patch_fail_" ++ uint_to_dec(id));
+    (atoms with { custom = atoms.custom.set(id, sym), custom_ids = atoms.custom_ids.push(id) }, it1, sym)
+  },
+  sym -> (atoms, interner, sym),
+};
+
+/// Returns the custom atom table in ascending `atom_id` order (`BTreeMap::into_iter().collect()`).
+///
+/// ## Params
+/// - [atoms]: completed atom registry.
+///
+/// ## Returns
+/// Ascending `[CustomAtomEntry]`, built in $O(k \log k)$.
+lower_atoms_custom_sorted(atoms: LowerAtoms) -> [CustomAtomEntry] {
+  ids = sort_ints(atoms.custom_ids);
+  loop i {
+    initial .out: [CustomAtomEntry] = [];
+    while i < ids.len;
+    id = ids[i] else #outOfBounds -> 0;
+    sym = match atoms.custom.get(id) { #notFound -> sym_id(0), v -> v };
+    out' = out.push(CustomAtomEntry(atom_id: id, sym:));
+  }.out
+}
+
+/// Returns `true` iff both `lowered.plan` and `lowered.digest` match recomputed hashes.
+///
+/// ## Params
+/// - [lowered]: lowered IR bundle.
+/// - [module]: containing [ZirModule].
+/// - [interner]: string interner for symbol-text hashing.
+///
+/// ## Returns
+/// `true` on exact digest verification.
+patch_lowered_ir_verify_digest(
+  lowered: PatchLoweredIr,
+  module: ZirModule,
+  interner: StringInterner,
+) -> bool = if !patch_plan_verify_digest(lowered.plan, interner) { false } else {
+  match alpha_hash_module(module, interner) {
+    #err(_) -> false,
+    mod_h -> digest_eq(
+      lowered.digest,
+      compute_patch_lowered_digest(lowered.plan.digest, lowered.driver_fn, mod_h),
+    ),
+  }
+};
+
+/// Constructs a `#pure` [EdgeFact] with static type [ty] and cost hint [cost].
+///
+/// ## Params
+/// - [ty]: static [ZirType].
+/// - [cost]: asymptotic or bounded [CostHint].
+///
+/// ## Returns
+/// Pure [EdgeFact].
+pure_fact(ty: ZirType, cost: CostHint) -> EdgeFact = edge_fact_with_cost(
+  edge_fact_with_purity(edge_fact_typed(ty), #pure),
+  cost,
+);
+
+/// Builds the element value [EdgeFact] for [plan], unioning `#exists` / `#missing` as unpruned.
+///
+/// ## Params
+/// - [plan]: target [PatchPlan].
+/// - [atoms]: interned lowering atoms.
+///
+/// ## Returns
+/// Element value [EdgeFact] matching `patch_lower::elem_val_fact`.
+elem_val_fact(plan: PatchPlan, atoms: LowerAtoms) -> EdgeFact {
+  m0: [ZirType] = [plan.val_ty];
+  m1: [ZirType] = if plan.domain_prune.may_emit_exists then m0.push(#atomSym(atoms.exists)) else m0;
+  m2: [ZirType] = if plan.domain_prune.may_emit_missing then m1.push(#atomSym(atoms.missing)) else m1;
+  ty = if m2.len == 1 then plan.val_ty else #union(m2);
+  pure_fact(ty, #constant(1))
+}
+
+/// Builds the canonical collection [ZirType] for `plan.target_kind`.
+///
+/// ## Params
+/// - [plan]: target [PatchPlan].
+/// - [atoms]: interned lowering atoms.
+///
+/// ## Returns
+/// Collection [ZirType] (`Map`, `Function`, `Array`, or `Array(Tuple(K, elem))`).
+collection_type(plan: PatchPlan, atoms: LowerAtoms) -> ZirType {
+  elem = elem_val_fact(plan, atoms).ty;
+  match plan.target_kind {
+    #map -> #map(plan.key_ty, elem),
+    #functionOverride -> #func([plan.key_ty], [#tuple([#bool, elem])]),
+    #rankArray -> #array(elem),
+    #seq -> #array(#tuple([plan.key_ty, elem])),
+  }
+}
+
+/// Builds the driver return [EdgeFact] unioning `#outOfBounds` and `Seq` splice `#missing`.
+///
+/// ## Params
+/// - [plan]: target [PatchPlan].
+/// - [coll_ty]: base collection [ZirType].
+/// - [atoms]: interned lowering atoms.
+///
+/// ## Returns
+/// Driver output [EdgeFact] matching `patch_lower::result_fact`.
+result_fact(plan: PatchPlan, coll_ty: ZirType, atoms: LowerAtoms) -> EdgeFact {
+  m0: [ZirType] = [coll_ty];
+  m1: [ZirType] = if plan.domain_prune.may_emit_oob then m0.push(#atomSym(atoms.oob)) else m0;
+  m2: [ZirType] = if plan.op_kind == #splice
+    && plan.target_kind == #seq
+    && plan.domain_prune.may_emit_missing { m1.push(#atomSym(atoms.missing)) } else { m1 };
+  ty = if m2.len == 1 then coll_ty else #union(m2);
+  pure_fact(ty, #linear)
+}
+
+/// Builds the `(origin_key, elem_val)` tuple [EdgeFact] for `Seq` entries.
+///
+/// ## Params
+/// - [plan]: target [PatchPlan].
+/// - [val_fact]: element value [EdgeFact].
+///
+/// ## Returns
+/// Tuple [EdgeFact] matching `patch_lower::seq_pair_fact`.
+seq_pair_fact(plan: PatchPlan, val_fact: EdgeFact) -> EdgeFact = pure_fact(
+  #tuple([plan.key_ty, val_fact.ty]),
+  #constant(1),
+);
+
+/// Builds the `Map(key_ty, Int)` origin-to-rank index [EdgeFact] for `Seq` plans.
+///
+/// ## Params
+/// - [plan]: target [PatchPlan].
+///
+/// ## Returns
+/// Map [EdgeFact] matching `patch_lower::seq_index_fact`.
+seq_index_fact(plan: PatchPlan) -> EdgeFact = pure_fact(#map(plan.key_ty, #int), #linear);
+
+/// Builds the out-of-band `Map(Int, Bool)` deleted-ranks [EdgeFact] for `Seq` plans.
+///
+/// ## Returns
+/// Map [EdgeFact] matching `patch_lower::deleted_ranks_fact`.
+deleted_ranks_fact() -> EdgeFact = pure_fact(#map(#int, #bool), #linear);

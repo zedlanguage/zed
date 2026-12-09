@@ -1,0 +1,142 @@
+//! Bounds-checked byte cursor and little-endian readers of the `ReuseLoopPlan` binary decoder.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_codec.rs
+
+import zir.arr.{slice_ints};
+
+import zir.bytes.{le_bytes_to_uint};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+/// Reads a little-endian `u32` at byte offset [off] of [b] (Rust `le_u32`).
+///
+/// ## Params
+/// - [b]: Bytes.
+/// - [off]: Offset of the first byte.
+///
+/// ## Returns
+/// The unsigned value.
+reuse_loop_le_u32(b: [int], off: int) -> int = le_bytes_to_uint(b, off, 4);
+
+/// Reads a little-endian `u64` at byte offset [off] of [b] (Rust `le_u64`).
+///
+/// ## Params
+/// - [b]: Bytes.
+/// - [off]: Offset of the first byte.
+///
+/// ## Returns
+/// The unsigned value.
+reuse_loop_le_u64(b: [int], off: int) -> int = le_bytes_to_uint(b, off, 8);
+
+/// Builds a `#codec` error.
+///
+/// ## Params
+/// - [reason]: Rust reason text.
+///
+/// ## Returns
+/// The error.
+codec_err(reason: Utf8String) -> ReuseLoopError = #codec(reason);
+
+/// Byte cursor over an encoded plan.
+///
+/// ## Fields
+/// - [bytes]: Input bytes.
+/// - [pos]: Offset of the next unread byte.
+struct ReuseLoopBinReader { bytes: [int], pos: int }
+
+/// Creates a reader at offset `0` (Rust `BinReader::new`).
+///
+/// ## Params
+/// - [bytes]: Input bytes.
+///
+/// ## Returns
+/// The reader.
+reuse_loop_reader_new(bytes: [int]) -> ReuseLoopBinReader = ReuseLoopBinReader(bytes:, pos: 0);
+
+/// Returns the number of unread bytes (Rust `BinReader::remaining`).
+///
+/// ## Params
+/// - [r]: Reader.
+///
+/// ## Returns
+/// `max(0, bytes.len - pos)`.
+local reuse_loop_reader_remaining(r: ReuseLoopBinReader) -> int = if r.pos
+  >= r.bytes.len then 0 else r.bytes.len - r.pos;
+
+/// Tests whether every byte was read (Rust `BinReader::is_eof`).
+///
+/// ## Params
+/// - [r]: Reader.
+///
+/// ## Returns
+/// `true` when `pos == bytes.len`.
+reuse_loop_reader_is_eof(r: ReuseLoopBinReader) -> bool = r.pos == r.bytes.len;
+
+/// Reads the next [n] bytes (Rust `BinReader::read_bytes`).
+///
+/// ## Params
+/// - [r]: Reader.
+/// - [n]: Byte count.
+///
+/// ## Returns
+/// The advanced reader and the bytes.
+///
+/// ## Fails
+/// - `#codec("unexpected end of buffer")` when fewer than [n] bytes remain.
+reuse_loop_reader_read_bytes(r: ReuseLoopBinReader, n: int) -> (ReuseLoopBinReader, [int])
+  | #err(ReuseLoopError) = if n < 0 || r.pos + n > r.bytes.len {
+  #err(codec_err("unexpected end of buffer"))
+} else { (r with { pos = r.pos + n }, slice_ints(r.bytes, r.pos, r.pos + n)) };
+
+/// Reads a little-endian `u16` (Rust `BinReader::read_u16`).
+///
+/// ## Params
+/// - [r]: Reader.
+///
+/// ## Returns
+/// The advanced reader and the value.
+///
+/// ## Fails
+/// - `#codec("unexpected end of buffer")` when fewer than 2 bytes remain.
+reuse_loop_reader_read_u16(r: ReuseLoopBinReader) -> (ReuseLoopBinReader, int)
+  | #err(ReuseLoopError) = match reuse_loop_reader_read_bytes(r, 2) {
+  #err(e) -> #err(e),
+  (r1, b) -> (r1, le_bytes_to_uint(b, 0, 2)),
+};
+
+/// Reads a little-endian `u32` (Rust `BinReader::read_u32`).
+///
+/// ## Params
+/// - [r]: Reader.
+///
+/// ## Returns
+/// The advanced reader and the value.
+///
+/// ## Fails
+/// - `#codec("unexpected end of buffer")` when fewer than 4 bytes remain.
+reuse_loop_reader_read_u32(r: ReuseLoopBinReader) -> (ReuseLoopBinReader, int)
+  | #err(ReuseLoopError) = match reuse_loop_reader_read_bytes(r, 4) {
+  #err(e) -> #err(e),
+  (r1, b) -> (r1, reuse_loop_le_u32(b, 0)),
+};
+
+/// Reads a `u32` element count and checks that the remaining bytes can hold that many records (Rust
+/// `BinReader::read_bounded_len`).
+///
+/// ## Params
+/// - [r]: Reader.
+/// - [min_item_bytes]: Encoded size of one record.
+///
+/// ## Returns
+/// The advanced reader and the count.
+///
+/// ## Fails
+/// - `#codec("unexpected end of buffer")` when fewer than 4 bytes remain.
+/// - `#codec("declared element count exceeds remaining bytes")` when the records cannot fit.
+reuse_loop_reader_read_bounded_len(r: ReuseLoopBinReader, min_item_bytes: int) -> (ReuseLoopBinReader, int)
+  | #err(ReuseLoopError) = match reuse_loop_reader_read_u32(r) {
+  #err(e) -> #err(e),
+  (r1, count) -> if count * min_item_bytes > reuse_loop_reader_remaining(r1) {
+    #err(codec_err("declared element count exceeds remaining bytes"))
+  } else { (r1, count) },
+};

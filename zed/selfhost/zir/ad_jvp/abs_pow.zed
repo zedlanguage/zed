@@ -1,0 +1,270 @@
+//! Dual-number rules for `Abs` (4-case IEEE `NaN` + kink dispatch) and shared kink emitter
+//! (`zed/selfhost/zir/ad_jvp/abs_pow.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/abs_pow.rs 1-to-1: preserves IEEE `NaN` propagation when
+//! `!(x > 0) && !(x < 0) && !(x == 0)`, negates `dx` on `x < 0`, forwards `dx` on `x > 0`, and emits
+//! `#notDifferentiable` (or `0` under `#zeroSubgradient`) at `x == 0`.
+
+import zir.ad_jvp.arith_ops.{require_diff_tan};
+
+import zir.ad_jvp.jvp_emit.{
+  jb_create_region,
+  jb_emit_const_ty,
+  jb_emit_prim_ty,
+  jb_expect_1,
+  jb_expect_2,
+  jb_set_region_results,
+};
+
+import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_gamma};
+
+import zir.ad_jvp.shared.{
+  ScalarCarrier,
+  attach_not_diff_atom,
+  join_scalar_tangent_ty,
+  scalar_carrier_is_float,
+  scalar_carrier_to_zir_type,
+  scalar_carrier_zero_const,
+};
+
+import zir.ad_jvp.state.{DualOut, DualRes, JvpState, jvp_inc_kinks_guarded, jvp_lookup_dual};
+
+import zir.ad_jvp.types.{jvp_config_not_diff_atom};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.builder.{ParamSpec, param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import span.types.{Span};
+
+/// Emits dual-number `Abs(x)` preserving IEEE `NaN` propagation and `#notDifferentiable` at `x == 0`.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/abs_pow.rs::emit_abs_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_inputs]: source operand `ValueId` list.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_abs_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  orig_inputs: [int],
+  span: Span,
+) -> DualRes {
+  ex = jb_expect_1(st.builder, orig_inputs, orig_nid, "Abs expects 1 input");
+  st1 = st with { builder = ex[0] };
+  d = jvp_lookup_dual(st1, ex[1]);
+  px = d[0];
+  tx = d[1];
+  tx_ty = d[2];
+  match require_diff_tan(tx, orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> {
+      base_ty = scalar_carrier_to_zir_type(carrier);
+      p_em = jb_emit_prim_ty(st1.builder, jvp_rid, #abs, [px], base_ty, span);
+      py = p_em[1];
+      mat = materialize_tangent(p_em[0], jvp_rid, tx, tx_ty, span);
+      dx = mat[1];
+      out_ty = abs_out_tangent_ty(st1, carrier, tx_ty);
+      z_em = jb_emit_const_ty(mat[0], jvp_rid, scalar_carrier_zero_const(carrier), base_ty, span);
+      gt_em = jb_emit_prim_ty(z_em[0], jvp_rid, #gt, [px, z_em[1]], #bool, span);
+      fwd_specs: [ParamSpec] = [param_spec_typed(#none, base_ty), param_spec_typed(#none, tx_ty)];
+      r_np = jb_create_region(gt_em[0], #gammaBranch, fwd_specs);
+      r_pos = jb_create_region(r_np[0], #gammaBranch, fwd_specs);
+      ex_np = jb_expect_2(r_pos[0], r_np[2], orig_nid, "Abs branch params");
+      ex_pos = jb_expect_2(ex_np[0], r_pos[2], orig_nid, "Abs branch params");
+      jb_pos = jb_set_region_results(ex_pos[0], r_pos[1], [ex_pos[2]]);
+      st2 = jvp_inc_kinks_guarded(st1 with { builder = jb_pos });
+      np_res = emit_abs_nonpos_branch(
+        st2,
+        r_np[1],
+        orig_nid,
+        carrier,
+        ex_np[1],
+        ex_np[2],
+        tx_ty,
+        out_ty,
+        span,
+      );
+      jb_np = jb_set_region_results(np_res[0].builder, r_np[1], [np_res[1]]);
+      g_em = jb_emit_gamma(
+        jb_np,
+        jvp_rid,
+        gt_em[1],
+        [px, dx],
+        [r_np[1], r_pos[1]],
+        [edge_fact_typed(out_ty)],
+        span,
+      );
+      ex_out = jb_expect_1(g_em[0], g_em[1], orig_nid, "Abs gamma output");
+      #ok(
+        DualOut(st: np_res[0] with { builder = ex_out[0] }, primal: py, tan: #val(ex_out[1]), tan_ty: out_ty),
+      )
+    },
+  }
+}
+
+/// Computes the output tangent [ZirType] for `Abs` under the active `kink_policy`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [tx_ty]: input tangent [ZirType].
+///
+/// ## Returns
+/// Output tangent [ZirType].
+local abs_out_tangent_ty(
+  st: JvpState,
+  carrier: ScalarCarrier,
+  tx_ty: ZirType,
+) -> ZirType = match st.config.kink_policy {
+  #notDifferentiableAtom(sym) -> attach_not_diff_atom(scalar_carrier_to_zir_type(carrier), #some(sym)),
+  #zeroSubgradient -> join_scalar_tangent_ty(
+    carrier,
+    #some(tx_ty),
+    #none,
+    jvp_config_not_diff_atom(st.config),
+  ),
+};
+
+/// Builds the nested `x < 0` vs `x == 0 / NaN` branch inside `emit_abs_jvp`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [parent]: non-positive branch `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [px]: branch-local primal `x`.
+/// - [dx]: branch-local tangent `dx`.
+/// - [dx_ty]: tangent input [ZirType].
+/// - [out_ty]: joined output tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(state, branch_result_vid)`.
+local emit_abs_nonpos_branch(
+  st: JvpState,
+  parent: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  px: int,
+  dx: int,
+  dx_ty: ZirType,
+  out_ty: ZirType,
+  span: Span,
+) -> (JvpState, int) {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  z_em = jb_emit_const_ty(st.builder, parent, scalar_carrier_zero_const(carrier), base_ty, span);
+  lt_em = jb_emit_prim_ty(z_em[0], parent, #lt, [px, z_em[1]], #bool, span);
+  specs: [ParamSpec] = [param_spec_typed(#none, base_ty), param_spec_typed(#none, dx_ty)];
+  r_zn = jb_create_region(lt_em[0], #gammaBranch, specs);
+  r_neg = jb_create_region(r_zn[0], #gammaBranch, specs);
+  ex_zn = jb_expect_2(r_neg[0], r_zn[2], orig_nid, "Abs inner branch params");
+  ex_neg = jb_expect_2(ex_zn[0], r_neg[2], orig_nid, "Abs inner branch params");
+  neg_em = jb_emit_prim_ty(ex_neg[0], r_neg[1], #neg, [ex_neg[2]], out_ty, span);
+  jb_neg = jb_set_region_results(neg_em[0], r_neg[1], [neg_em[1]]);
+  st1 = st with { builder = jb_neg };
+  zn_res = emit_kink_or_nan_branch(st1, r_zn[1], orig_nid, carrier, ex_zn[1], ex_zn[2], dx_ty, out_ty, span);
+  jb_zn = jb_set_region_results(zn_res[0].builder, r_zn[1], [zn_res[1]]);
+  g_em = jb_emit_gamma(
+    jb_zn,
+    parent,
+    lt_em[1],
+    [px, dx],
+    [r_zn[1], r_neg[1]],
+    [edge_fact_typed(out_ty)],
+    span,
+  );
+  out_vid = g_em[1][0] else #outOfBounds -> dx;
+  (zn_res[0] with { builder = g_em[0] }, out_vid)
+}
+
+/// Distinguishes `x == 0` (kink) from IEEE `NaN` (`!(x == 0)`, propagating `x + dx`).
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [parent]: zero-or-NaN branch `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [px]: branch-local primal `x`.
+/// - [dx]: branch-local tangent `dx`.
+/// - [dx_ty]: input tangent [ZirType].
+/// - [out_ty]: output tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(state, leaf_vid)`.
+local emit_kink_or_nan_branch(
+  st: JvpState,
+  parent: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  px: int,
+  dx: int,
+  dx_ty: ZirType,
+  out_ty: ZirType,
+  span: Span,
+) -> (JvpState, int) = if !scalar_carrier_is_float(carrier) {
+  // Exact rationals have no NaN; reaching here proves `x == 0`.
+  emit_kink_value(st, parent, carrier, out_ty, span)
+} else {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  z_em = jb_emit_const_ty(st.builder, parent, scalar_carrier_zero_const(carrier), base_ty, span);
+  eq_em = jb_emit_prim_ty(z_em[0], parent, #eq, [px, z_em[1]], #bool, span);
+  specs: [ParamSpec] = [param_spec_typed(#none, base_ty), param_spec_typed(#none, dx_ty)];
+  r_nan = jb_create_region(eq_em[0], #gammaBranch, specs);
+  r_zero = jb_create_region(r_nan[0], #gammaBranch, specs);
+  ex_nan = jb_expect_2(r_zero[0], r_nan[2], orig_nid, "Abs NaN branch params");
+  nan_em = jb_emit_prim_ty(ex_nan[0], r_nan[1], #add, [ex_nan[1], ex_nan[2]], out_ty, span);
+  jb_nan = jb_set_region_results(nan_em[0], r_nan[1], [nan_em[1]]);
+  k_res = emit_kink_value(st with { builder = jb_nan }, r_zero[1], carrier, out_ty, span);
+  jb_zero = jb_set_region_results(k_res[0].builder, r_zero[1], [k_res[1]]);
+  g_em = jb_emit_gamma(
+    jb_zero,
+    parent,
+    eq_em[1],
+    [px, dx],
+    [r_nan[1], r_zero[1]],
+    [edge_fact_typed(out_ty)],
+    span,
+  );
+  out_vid = g_em[1][0] else #outOfBounds -> dx;
+  (k_res[0] with { builder = g_em[0] }, out_vid)
+};
+
+/// Emits either `#notDifferentiable` or scalar `0` according to `st.config.kink_policy`.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/abs_pow.rs::emit_kink_value` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [region]: target `RegionId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [out_ty]: output tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(state, kink_vid)`.
+emit_kink_value(st: JvpState, region: int, carrier: ScalarCarrier, out_ty: ZirType, span: Span) -> (
+  JvpState,
+  int,
+) = match st.config.kink_policy {
+  #notDifferentiableAtom(sym) -> {
+    em = jb_emit_const_ty(st.builder, region, #atom(sym), #atomSym(sym), span);
+    (st with { builder = em[0] }, em[1])
+  },
+  #zeroSubgradient -> {
+    em = jb_emit_const_ty(st.builder, region, scalar_carrier_zero_const(carrier), out_ty, span);
+    (st with { builder = em[0] }, em[1])
+  },
+};

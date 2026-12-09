@@ -1,0 +1,340 @@
+//! α-invariant BLAKE3 content-addressing for attached [ParForkPlan] and [DagSchedulePlan] tables
+//! (`R7-02b/par-fork-plan`).
+//!
+//! Split from `crates/zed-zir/src/par_fork_hash.rs` so every module stays strictly `<= 500` LOC in pure
+//! `SyntaxMode::DotAssign`.
+//!
+//! Mirrors: crates/zed-zir/src/par_fork_hash.rs
+
+import zir.ir.{ZirModule};
+
+import zir.par_fork.{
+  DagChunkEdge,
+  DagChunkMeta,
+  DagInputSource,
+  DagOutputSource,
+  DagSchedulePlan,
+  ParForkPlan,
+  WorkQuantum,
+  fork_mode_to_tag,
+  work_quantum_zero,
+};
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+/// Domain tag for [ParForkPlan] digests (`0x5A`).
+local tag_par_fork_plan() -> int {
+  90
+}
+
+/// Domain tag for [DagSchedulePlan] digests (`0x5B`).
+local tag_dag_schedule_plan() -> int {
+  91
+}
+
+/// Domain tag for mixing module-level `par_fork_plans`/`dag_schedules` (`0x16`).
+local tag_par_fork_plans_mod() -> int {
+  22
+}
+
+/// Slices `[DagChunkEdge]` over `[start..end)`.
+local slice_edges(xs: [DagChunkEdge], start: int, end: int) -> [DagChunkEdge] {
+  def_e: DagChunkEdge = DagChunkEdge(from_chunk: 0, to_chunk: 0);
+  len = if end > start then end - start else 0;
+  loop i {
+    initial .out: [DagChunkEdge] = [];
+    while i < len;
+    out' = out.push(xs[start + i] else #outOfBounds -> def_e);
+  }.out
+}
+
+/// Concatenates two `[DagChunkEdge]` slices.
+local concat_edges(a: [DagChunkEdge], b: [DagChunkEdge]) -> [DagChunkEdge] {
+  def_e: DagChunkEdge = DagChunkEdge(from_chunk: 0, to_chunk: 0);
+  loop i {
+    initial .out = a;
+    while i < b.len;
+    out' = out.push(b[i] else #outOfBounds -> def_e);
+  }.out
+}
+
+/// Merges two lexicographically sorted `[DagChunkEdge]` runs.
+local merge_edges(a: [DagChunkEdge], b: [DagChunkEdge]) -> [DagChunkEdge] {
+  def_e: DagChunkEdge = DagChunkEdge(from_chunk: 0, to_chunk: 0);
+  total = a.len + b.len;
+  loop step {
+    initial ia = 0;
+    initial ib = 0;
+    initial .out: [DagChunkEdge] = [];
+    while step < total;
+    if ia < a.len && ib < b.len {
+      ea = a[ia] else #outOfBounds -> def_e;
+      eb = b[ib] else #outOfBounds -> def_e;
+      le = ea.from_chunk < eb.from_chunk || ea.from_chunk == eb.from_chunk && ea.to_chunk <= eb.to_chunk;
+      if le {
+        ia' = ia + 1;
+        out' = out.push(ea);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(eb);
+      };
+    } else if ia < a.len {
+      ia' = ia + 1;
+      out' = out.push(a[ia] else #outOfBounds -> def_e);
+    } else {
+      ib' = ib + 1;
+      out' = out.push(b[ib] else #outOfBounds -> def_e);
+    };
+  }.out
+}
+
+/// Deterministically sorts [edges] by `(from_chunk, to_chunk)` via iterative merge sort.
+local sort_dag_edges(edges: [DagChunkEdge]) -> [DagChunkEdge] {
+  n = edges.len;
+  if n <= 1 { edges } else {
+    loop {
+      initial width = 1;
+      initial .cur = edges;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [DagChunkEdge] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        merged = merge_edges(slice_edges(cur, pos, mid), slice_edges(cur, mid, hi));
+        acc' = concat_edges(acc, merged);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Slices `[Digest]` over `[start..end)`.
+local slice_digests(xs: [Digest], start: int, end: int) -> [Digest] {
+  def_d: Digest = digest_zero();
+  len = if end > start then end - start else 0;
+  loop i {
+    initial .out: [Digest] = [];
+    while i < len;
+    out' = out.push(xs[start + i] else #outOfBounds -> def_d);
+  }.out
+}
+
+/// Concatenates two `[Digest]` arrays.
+local concat_digests(a: [Digest], b: [Digest]) -> [Digest] {
+  def_d: Digest = digest_zero();
+  loop i {
+    initial .out = a;
+    while i < b.len;
+    out' = out.push(b[i] else #outOfBounds -> def_d);
+  }.out
+}
+
+/// Merges two ascending [Digest] runs using [digest_cmp].
+local merge_digests(a: [Digest], b: [Digest]) -> [Digest] {
+  def_d: Digest = digest_zero();
+  total = a.len + b.len;
+  loop step {
+    initial ia = 0;
+    initial ib = 0;
+    initial .out: [Digest] = [];
+    while step < total;
+    if ia < a.len && ib < b.len {
+      da = a[ia] else #outOfBounds -> def_d;
+      db = b[ib] else #outOfBounds -> def_d;
+      if digest_cmp(da, db) <= 0 {
+        ia' = ia + 1;
+        out' = out.push(da);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(db);
+      };
+    } else if ia < a.len {
+      ia' = ia + 1;
+      out' = out.push(a[ia] else #outOfBounds -> def_d);
+    } else {
+      ib' = ib + 1;
+      out' = out.push(b[ib] else #outOfBounds -> def_d);
+    };
+  }.out
+}
+
+/// Deterministically sorts `[Digest]` in ascending byte order via iterative merge sort.
+local sort_digests(ds: [Digest]) -> [Digest] {
+  n = ds.len;
+  if n <= 1 { ds } else {
+    loop {
+      initial width = 1;
+      initial .cur = ds;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [Digest] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        merged = merge_digests(slice_digests(cur, pos, mid), slice_digests(cur, mid, hi));
+        acc' = concat_digests(acc, merged);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Appends a [WorkQuantum] record to [h] in canonical field order.
+local hash_quantum(h: FramedHasher, q: WorkQuantum) -> FramedHasher {
+  h1 = h.write_u32(q.work_lb_us).write_u32(q.work_ub_us);
+  h2 = h1.write_u32(q.depth_ub_us).write_u64(q.alloc_bytes_ub);
+  h2.write_bool(q.super_constant)
+}
+
+/// Computes an α-invariant BLAKE3 digest of a [ParForkPlan] (independent of raw arena IDs).
+///
+/// ## Params
+/// - [plan]: Attached parallel fork plan.
+/// - [value_digests]: Precomputed `ValueId -> Digest` map for optional guard resolution.
+///
+/// ## Returns
+/// 32-byte BLAKE3 [Digest].
+compute_par_fork_plan_digest_impl(plan: ParForkPlan, value_digests: int ->? Digest) -> Digest {
+  def_q: WorkQuantum = work_quantum_zero();
+  h0 = hasher_new(#zir).write_tag(tag_par_fork_plan()).write_u64(plan.branch_quanta.len);
+  h1 = loop i {
+    initial .cur = h0;
+    while i < plan.branch_quanta.len;
+    q = plan.branch_quanta[i] else #outOfBounds -> def_q;
+    cur' = hash_quantum(cur, q);
+  }.cur;
+  // Frame optional guard value digest via `write_option` (`0x0d 0` or `0x0d 1 <digest> 0x0f`).
+  h2 = match plan.guard {
+    #none -> h1.write_option(false, hn -> hn),
+    #some(v) -> match value_digests.get(v) {
+      #notFound -> h1.write_option(false, hn -> hn),
+      d -> h1.write_option(true, hh -> hh.write_digest(d)),
+    },
+  };
+  h3 = h2.write_tag(plan.spec_mem_headroom_pct).write_bool(plan.cryptosafe);
+  h3.finish
+}
+
+/// Computes an α-invariant BLAKE3 digest of a [DagSchedulePlan] (independent of raw arena IDs).
+///
+/// ## Params
+/// - [plan]: Attached coarsened DAG schedule plan.
+///
+/// ## Returns
+/// 32-byte BLAKE3 [Digest].
+compute_dag_schedule_plan_digest_impl(plan: DagSchedulePlan) -> Digest {
+  def_meta: DagChunkMeta = DagChunkMeta(
+    region: 0,
+    quantum: work_quantum_zero(),
+    heft_rank: 0,
+    lpt_rank: 0,
+    heft_lane: 0,
+    input_sources: [],
+    result_count: 0,
+  );
+  def_e: DagChunkEdge = DagChunkEdge(from_chunk: 0, to_chunk: 0);
+  def_out: DagOutputSource = DagOutputSource(chunk_idx: 0, result_idx: 0);
+  h0 = hasher_new(#zir)
+    .write_tag(tag_dag_schedule_plan())
+    .write_tag(fork_mode_to_tag(plan.fork_mode))
+    .write_u64(plan.chunks.len);
+  // Hash each chunk descriptor and its ordered input sources.
+  h1 = loop i {
+    initial .cur = h0;
+    while i < plan.chunks.len;
+    ch = plan.chunks[i] else #outOfBounds -> def_meta;
+    c1 = hash_quantum(cur, ch.quantum).write_u64(ch.heft_rank).write_u64(ch.lpt_rank);
+    c2 = c1.write_u32(ch.heft_lane).write_u32(ch.result_count).write_u64(ch.input_sources.len);
+    cur' = loop j {
+      initial .ih = c2;
+      while j < ch.input_sources.len;
+      src: DagInputSource = ch.input_sources[j] else #outOfBounds -> #outerInput(0);
+      ih' = match src {
+        #outerInput(slot) -> ih.write_tag(0).write_u32(slot),
+        #chunkOutput(chunk, ridx) -> ih.write_tag(1).write_u32(chunk).write_u32(ridx),
+      };
+    }.ih;
+  }.cur;
+  // Hash edges in canonical sorted `(from_chunk, to_chunk)` order.
+  sorted_edges = sort_dag_edges(plan.edges);
+  h2 = loop i {
+    initial .cur = h1.write_u64(sorted_edges.len);
+    while i < sorted_edges.len;
+    e = sorted_edges[i] else #outOfBounds -> def_e;
+    cur' = cur.write_u32(e.from_chunk).write_u32(e.to_chunk);
+  }.cur;
+  // Hash output sources in exact node output order.
+  h3 = loop i {
+    initial .cur = h2.write_u64(plan.output_sources.len);
+    while i < plan.output_sources.len;
+    os = plan.output_sources[i] else #outOfBounds -> def_out;
+    cur' = cur.write_u32(os.chunk_idx).write_u32(os.result_idx);
+  }.cur;
+  h3.finish
+}
+
+/// Mixes `par_fork_plans` and `dag_schedules` into [base] digest only when non-empty.
+///
+/// ## Params
+/// - [base]: Base module digest before mixing parallel fork plans.
+/// - [m]: Enclosing [ZirModule].
+/// - [value_digests]: Precomputed `ValueId -> Digest` map.
+///
+/// ## Returns
+/// Unchanged [base] when both tables are empty; otherwise combined BLAKE3 [Digest].
+mix_par_fork_plans_digest_impl(base: Digest, m: ZirModule, value_digests: int ->? Digest) -> Digest {
+  if m.par_fork_plans.len == 0 && m.dag_schedules.len == 0 { base } else {
+    def_pf: ParForkPlan = ParForkPlan(
+      node: 0,
+      branch_quanta: [],
+      guard: #none,
+      spec_mem_headroom_pct: 0,
+      cryptosafe: false,
+    );
+    def_ds: DagSchedulePlan = DagSchedulePlan(
+      node: 0,
+      fork_mode: #inline,
+      chunks: [],
+      edges: [],
+      output_sources: [],
+    );
+    def_d: Digest = digest_zero();
+    h0 = hasher_new(#zir).write_tag(tag_par_fork_plans_mod()).write_digest(base);
+    // Compute and canonically sort `ParForkPlan` digests.
+    pf_raw = loop i {
+      initial .acc: [Digest] = [];
+      while i < m.par_fork_plans.len;
+      p = m.par_fork_plans[i] else #outOfBounds -> def_pf;
+      acc' = acc.push(compute_par_fork_plan_digest_impl(p, value_digests));
+    }.acc;
+    pf = sort_digests(pf_raw);
+    h1 = loop i {
+      initial .cur = h0.write_u64(pf.len);
+      while i < pf.len;
+      cur' = cur.write_digest(pf[i] else #outOfBounds -> def_d);
+    }.cur;
+    // Compute and canonically sort `DagSchedulePlan` digests.
+    ds_raw = loop i {
+      initial .acc: [Digest] = [];
+      while i < m.dag_schedules.len;
+      p = m.dag_schedules[i] else #outOfBounds -> def_ds;
+      acc' = acc.push(compute_dag_schedule_plan_digest_impl(p));
+    }.acc;
+    ds = sort_digests(ds_raw);
+    h2 = loop i {
+      initial .cur = h1.write_u64(ds.len);
+      while i < ds.len;
+      cur' = cur.write_digest(ds[i] else #outOfBounds -> def_d);
+    }.cur;
+    h2.finish
+  }
+}

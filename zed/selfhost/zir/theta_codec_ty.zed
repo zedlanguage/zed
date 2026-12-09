@@ -1,0 +1,363 @@
+//! Primitive little-endian byte writers and the bounds-checked, anti-OOM [Reader] shared by the theta,
+//! frames, and patch plan codecs.
+//!
+//! Mirrors: crates/zed-zir/src/theta_codec_ty.rs
+
+import zir.theta_validate.{ThetaError};
+
+import zir.arr.{concat_ints, slice_ints};
+
+import zir.bytes.{byte_list_to_str, int_to_le_bytes, le_bytes_to_uint, str_to_byte_list};
+
+import span.types.{u32_max};
+
+/// Maximum item count accepted by [reader_read_count] (`1 << 20 = 1,048,576`).
+///
+/// Mirrors `theta_codec_ty::MAX_DECODE_ITEMS`.
+///
+/// ## Returns
+/// `1048576`.
+max_decode_items() -> int {
+  1048576
+}
+
+/// Appends one unsigned byte (`v & 0xff`) onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [v]: Byte integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u8(buf: [int], v: int) -> [int] {
+  buf.push(bitAnd(v, 255))
+}
+
+/// Appends a boolean byte (`0` or `1`) onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [b]: Boolean value.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_bool(buf: [int], b: bool) -> [int] {
+  buf.push(if b then 1 else 0)
+}
+
+/// Appends 2 little-endian bytes for unsigned 16-bit [v] onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [v]: Unsigned 16-bit integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u16(buf: [int], v: int) -> [int] {
+  concat_ints(buf, int_to_le_bytes(v, 2))
+}
+
+/// Appends 4 little-endian bytes for unsigned 32-bit [v] onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [v]: Unsigned 32-bit integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u32(buf: [int], v: int) -> [int] {
+  concat_ints(buf, int_to_le_bytes(v, 4))
+}
+
+/// Appends 8 little-endian bytes for 64-bit [v] (signed or unsigned) onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [v]: 64-bit integer value.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u64(buf: [int], v: int) -> [int] {
+  concat_ints(buf, int_to_le_bytes(v, 8))
+}
+
+/// Appends a clamped `u32` vector length (`min(n, u32::MAX)`) onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [n]: Length integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u32_len(buf: [int], n: int) -> [int] {
+  m = u32_max();
+  clamped = if n > m then m else n;
+  push_u32(buf, clamped)
+}
+
+/// Appends an optional `u32` (`0` for `#none`, `1` + `u32` for `#some`) onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [opt]: Optional 32-bit unsigned integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_opt_u32(buf: [int], opt: #none | #some(int)) -> [int] {
+  match opt { #none -> buf.push(0), #some(x) -> push_u32(buf.push(1), x) }
+}
+
+/// Appends a length-prefixed `[u32]` array onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [xs]: Array of 32-bit unsigned integers.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u32_vec(buf: [int], xs: [int]) -> [int] {
+  b0 = push_u32_len(buf, xs.len);
+  loop i {
+    initial .acc = b0;
+    while i < xs.len;
+    acc' = push_u32(acc, xs[i] else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Appends a `u32`-length-prefixed UTF-8 string onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [s]: UTF-8 text string.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_str(buf: [int], s: Utf8String) -> [int] {
+  raw = str_to_byte_list(s);
+  concat_ints(push_u32_len(buf, raw.len), raw)
+}
+
+/// Bounds-checked sequential byte cursor mirroring `theta_codec_ty::Reader`.
+///
+/// ## Fields
+/// - [bytes]: Backing byte slice (`0..=255` elements).
+/// - [pos]: Current read cursor offset (`0..=bytes.len`).
+struct Reader { bytes: [int], pos: int }
+
+/// Creates a [Reader] positioned at byte `0` of [bytes].
+///
+/// ## Params
+/// - [bytes]: Input byte payload.
+///
+/// ## Returns
+/// Fresh [Reader].
+reader_new(bytes: [int]) -> Reader {
+  Reader(bytes:, pos: 0)
+}
+
+/// Returns `true` iff [r] has consumed every byte of its buffer.
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// `true` when `r.pos == r.bytes.len`.
+reader_is_eof(r: Reader) -> bool {
+  r.pos == r.bytes.len
+}
+
+/// Reads exactly [n] bytes from [r], returning `(updated_reader, slice)` or `#err`.
+///
+/// ## Params
+/// - [r]: Reader cursor.
+/// - [n]: Exact byte count to consume.
+///
+/// ## Returns
+/// Tuple `(Reader, [int])`, or `#err(#codec(...))` on overflow or EOF.
+reader_read_bytes(r: Reader, n: int) -> (Reader, [int]) | #err(ThetaError) {
+  if n < 0 { #err(#codec("length overflow")) } else {
+    end = r.pos + n;
+    if end > r.bytes.len { #err(#codec("unexpected EOF")) } else {
+      sl = slice_ints(r.bytes, r.pos, end);
+      (r with { pos = end }, sl)
+    }
+  }
+}
+
+/// Reads a single unsigned byte from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, int)` (`0..=255`), or `#err`.
+reader_read_u8(r: Reader) -> (Reader, int) | #err(ThetaError) {
+  if r.pos >= r.bytes.len { #err(#codec("unexpected EOF")) } else {
+    b = bitAnd(r.bytes[r.pos] else #outOfBounds -> 0, 255);
+    (r with { pos = r.pos + 1 }, b)
+  }
+}
+
+/// Reads a strict canonical boolean byte (`0` = `false`, `1` = `true`) from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, bool)`, or `#err(#codec("invalid bool byte"))`.
+reader_read_bool(r: Reader) -> (Reader, bool) | #err(ThetaError) {
+  match reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, b) -> if b == 0 { (r1, false) } else if b == 1 { (r1, true) } else {
+      #err(#codec("invalid bool byte"))
+    },
+  }
+}
+
+/// Reads an unsigned 16-bit little-endian integer from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, int)` (`0..=65535`), or `#err`.
+reader_read_u16(r: Reader) -> (Reader, int) | #err(ThetaError) {
+  if r.pos + 2 > r.bytes.len { #err(#codec("unexpected EOF")) } else {
+    v = le_bytes_to_uint(r.bytes, r.pos, 2);
+    (r with { pos = r.pos + 2 }, v)
+  }
+}
+
+/// Reads an unsigned 32-bit little-endian integer from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, int)` (`0..=u32::MAX`), or `#err`.
+reader_read_u32(r: Reader) -> (Reader, int) | #err(ThetaError) {
+  if r.pos + 4 > r.bytes.len { #err(#codec("unexpected EOF")) } else {
+    v = le_bytes_to_uint(r.bytes, r.pos, 4);
+    (r with { pos = r.pos + 4 }, v)
+  }
+}
+
+/// Reads an unsigned 64-bit little-endian integer from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, int)` (`0..=u64::MAX`), or `#err`.
+reader_read_u64(r: Reader) -> (Reader, int) | #err(ThetaError) {
+  if r.pos + 8 > r.bytes.len { #err(#codec("unexpected EOF")) } else {
+    v = le_bytes_to_uint(r.bytes, r.pos, 8);
+    (r with { pos = r.pos + 8 }, v)
+  }
+}
+
+/// Reads a signed 64-bit two's-complement little-endian integer from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, int)` (`i64::MIN..=i64::MAX`), or `#err`.
+reader_read_i64(r: Reader) -> (Reader, int) | #err(ThetaError) {
+  match reader_read_u64(r) {
+    #err(e) -> #err(e),
+    (r1, u) -> {
+      sign_bit = shl(1, 63);
+      v = if u >= sign_bit then u - shl(1, 64) else u;
+      (r1, v)
+    },
+  }
+}
+
+/// Reads an optional `u32` (`0` -> `#none`, `1` -> `#some(u32)`) from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, #none | #some(int))`, or `#err`.
+reader_read_opt_u32(r: Reader) -> (Reader, #none | #some(int)) | #err(ThetaError) {
+  match reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> if tag == 0 { (r1, #none) } else if tag == 1 {
+      match reader_read_u32(r1) { #err(e) -> #err(e), (r2, v) -> (r2, #some(v)) }
+    } else { #err(#codec("invalid option tag")) },
+  }
+}
+
+/// Reads an anti-OOM-bounded `u32` count (`<= MAX_DECODE_ITEMS` and `<= remaining`).
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, int)`, or `#err(#codec("count exceeds remaining payload"))`.
+reader_read_count(r: Reader) -> (Reader, int) | #err(ThetaError) {
+  match reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, n) -> {
+      rem = r1.bytes.len - r1.pos;
+      if n > max_decode_items() || n > rem { #err(#codec("count exceeds remaining payload")) } else {
+        (r1, n)
+      }
+    },
+  }
+}
+
+/// Reads a length-prefixed `[u32]` array with anti-OOM bounds checking.
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, [int])`, or `#err`.
+reader_read_u32_vec(r: Reader) -> (Reader, [int]) | #err(ThetaError) {
+  match reader_read_count(r) {
+    #err(e) -> #err(e),
+    (r1, n) -> {
+      res = loop i {
+        initial .cur = r1;
+        initial .out: [int] = [];
+        initial .failed = false;
+        initial .err: ThetaError = #codec("unexpected EOF");
+        while i < n && !failed;
+        match reader_read_u32(cur) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          (nxt, v) -> {
+            cur' = nxt;
+            out' = out.push(v);
+          },
+        };
+      };
+      if res.failed { #err(res.err) } else { (res.cur, res.out) }
+    },
+  }
+}
+
+/// Reads a `u32`-length-prefixed strict UTF-8 string from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, Utf8String)`, or `#err(#codec("invalid UTF-8 string"))`.
+reader_read_str(r: Reader) -> (Reader, Utf8String) | #err(ThetaError) {
+  match reader_read_count(r) {
+    #err(e) -> #err(e),
+    (r1, n) -> match reader_read_bytes(r1, n) {
+      #err(e) -> #err(e),
+      (r2, raw) -> match byte_list_to_str(raw) {
+        #badEncoding -> #err(#codec("invalid UTF-8 string")),
+        txt -> (r2, txt),
+      },
+    },
+  }
+}

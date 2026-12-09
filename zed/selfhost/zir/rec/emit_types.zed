@@ -1,0 +1,149 @@
+//! Carrier edge facts and callable-table parameter specs for the Euler-tour driver (Rust `EulerTypes`,
+//! `pure_fact`, `callable_param_specs`, and `callable_facts`).
+//!
+//! Mirrors: crates/zed-zir/src/rec/emit.rs (carrier types and callable tables)
+
+import zir.builder.{ParamSpec, param_spec_named};
+
+import zir.facts.{CostHint, EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.rec.types.{EulerOpKind, EulerTourPlan};
+
+import intern.interner.{StringInterner, interner_intern};
+
+/// Pure edge facts for every carrier value of the Euler-tour driver.
+///
+/// ## Fields
+/// - [node_f]: Recursive node value (`#unknown`).
+/// - [res_elem_f]: One result-stack element (uniform member result type).
+/// - [frame_f]: Work frame `(phase, member_idx, node, tag_idx)`.
+/// - [work_f]: Work stack (array of frames).
+/// - [res_stack_f]: Result stack.
+/// - [int_f]: Integer scalar.
+/// - [bool_f]: Boolean scalar.
+/// - [tag_map_f]: One member's `atom -> variant index` map.
+/// - [tag_maps_f]: Array of tag maps, one per member.
+/// - [algs_f]: Fold algebra table.
+/// - [mappers_f]: Map function table.
+struct EulerTypes {
+  node_f: EdgeFact,
+  res_elem_f: EdgeFact,
+  frame_f: EdgeFact,
+  work_f: EdgeFact,
+  res_stack_f: EdgeFact,
+  int_f: EdgeFact,
+  bool_f: EdgeFact,
+  tag_map_f: EdgeFact,
+  tag_maps_f: EdgeFact,
+  algs_f: EdgeFact,
+  mappers_f: EdgeFact,
+}
+
+/// Creates a pure edge fact with the given type and cost (Rust `pure_fact`).
+///
+/// ## Params
+/// - [ty]: Static type.
+/// - [cost]: Cost hint.
+///
+/// ## Returns
+/// The pure `EdgeFact`.
+pure_fact(ty: ZirType, cost: CostHint) -> EdgeFact = edge_fact_typed(ty) with { purity = #pure, cost = cost };
+
+/// Returns the shared member result type, or `#unknown` when members disagree or there are none.
+///
+/// ## Params
+/// - [plan]: Plan.
+///
+/// ## Returns
+/// The uniform result type.
+local uniform_result_ty(plan: EulerTourPlan) -> ZirType = match plan.members[0] {
+  #outOfBounds -> #unknown,
+  first -> {
+    // Every member must carry exactly the first member's result type.
+    all_same = loop i {
+      initial ok = true;
+      while i < plan.members.len && ok;
+      ok' = match plan.members[i] { #outOfBounds -> ok, m -> zir_type_eq(m.result_ty, first.result_ty) };
+      ok
+    };
+    if all_same then first.result_ty else #unknown
+  },
+};
+
+/// Builds the carrier facts for [plan] (Rust `EulerTypes::for_plan`).
+///
+/// ## Params
+/// - [plan]: Plan.
+///
+/// ## Returns
+/// The [EulerTypes].
+euler_types_for_plan(plan: EulerTourPlan) -> EulerTypes {
+  node_ty: ZirType = #unknown;
+  uniform_res = uniform_result_ty(plan);
+  // Frame layout: (phase, member_idx, node, cached tag_idx).
+  frame_ty: ZirType = #tuple([#int, #int, node_ty, #int]);
+  work_ty: ZirType = #array(frame_ty);
+  res_stack_ty: ZirType = #array(uniform_res);
+  tag_map_ty: ZirType = #map(#atomAny, #int);
+  tag_maps_ty: ZirType = #array(tag_map_ty);
+  alg_fn_ty: ZirType = #func([#unknown], [uniform_res]);
+  map_fn_ty: ZirType = #func([#unknown], [#unknown]);
+  EulerTypes(
+    node_f: pure_fact(node_ty, #constant(1)),
+    res_elem_f: pure_fact(uniform_res, #constant(1)),
+    frame_f: pure_fact(frame_ty, #constant(1)),
+    work_f: pure_fact(work_ty, #linear),
+    res_stack_f: pure_fact(res_stack_ty, #linear),
+    int_f: pure_fact(#int, #constant(1)),
+    bool_f: pure_fact(#bool, #constant(1)),
+    tag_map_f: pure_fact(tag_map_ty, #linear),
+    tag_maps_f: pure_fact(tag_maps_ty, #constant(1)),
+    algs_f: pure_fact(#array(alg_fn_ty), #constant(1)),
+    mappers_f: pure_fact(#array(map_fn_ty), #constant(1)),
+  )
+}
+
+/// Named callable-table parameter specs carried into `driver_fn` and `exit_fn` (Rust `callable_param_specs`).
+///
+/// ## Params
+/// - [op]: Operation kind.
+/// - [tys]: Carrier facts.
+/// - [it]: StringInterner (gains `"algs"` and/or `"mappers"`).
+///
+/// ## Returns
+/// `(specs, interner)`.
+callable_param_specs(op: EulerOpKind, tys: EulerTypes, it: StringInterner) -> (
+  [ParamSpec],
+  StringInterner,
+) = match op {
+  #fold -> {
+    (it1, algs) = interner_intern(it, "algs");
+    ([param_spec_named(algs, tys.algs_f)], it1)
+  },
+  #map -> {
+    (it1, mappers) = interner_intern(it, "mappers");
+    ([param_spec_named(mappers, tys.mappers_f)], it1)
+  },
+  #fusedMapFold -> {
+    // Mappers first, then algebras, interned in that order.
+    (it1, mappers) = interner_intern(it, "mappers");
+    (it2, algs) = interner_intern(it1, "algs");
+    ([param_spec_named(mappers, tys.mappers_f), param_spec_named(algs, tys.algs_f)], it2)
+  },
+};
+
+/// Anonymous callable-table edge facts carried through `Theta` and `Gamma` regions (Rust `callable_facts`).
+///
+/// ## Params
+/// - [op]: Operation kind.
+/// - [tys]: Carrier facts.
+///
+/// ## Returns
+/// The callable facts in parameter order.
+callable_facts(op: EulerOpKind, tys: EulerTypes) -> [EdgeFact] = match op {
+  #fold -> [tys.algs_f],
+  #map -> [tys.mappers_f],
+  #fusedMapFold -> [tys.mappers_f, tys.algs_f],
+};

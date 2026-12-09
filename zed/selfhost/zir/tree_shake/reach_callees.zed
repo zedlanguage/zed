@@ -1,0 +1,201 @@
+//! Table-invariant checks and auxiliary callee lists (`tier_variants` and dynamic `patch`/`splice`
+//! `update_lambda` handles) for post-specialization IR tree-shaking.
+//!
+//! Mirrors: crates/zed-zir/src/tree_shake.rs (`check_table_invariants`, `build_tier_variant_callees`,
+//! `build_region_patch_callees`, `record_dynamic_patch_callee`)
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.patch.{DynamicPatchSpec};
+
+/// Validates parallel table lengths and `module.entry` bounds before traversal.
+///
+/// ## Params
+/// - [m]: module to check.
+///
+/// ## Returns
+/// `#ok` when every invariant holds.
+///
+/// ## Fails
+/// - `#edgeFactTableMismatch(values, facts)` when `edge_facts` and `values` differ in length.
+/// - `#nodeSpanTableMismatch(nodes, spans)` when `node_spans` and `nodes` differ in length.
+/// - `#funcOutOfBounds` when `entry` names a missing function.
+check_table_invariants(m: ZirModule) -> #ok | #err(ZirError) = if m.edge_facts.len != m.values.len {
+  #err(#edgeFactTableMismatch(m.values.len, m.edge_facts.len))
+} else if m.node_spans.len != m.nodes.len {
+  #err(#nodeSpanTableMismatch(m.nodes.len, m.node_spans.len))
+} else {
+  match m.entry {
+    #none -> #ok,
+    #some(entry) -> if entry >= m.funcs.len then #err(#funcOutOfBounds(entry, m.funcs.len)) else #ok,
+  }
+};
+
+/// Appends [item] to bucket [idx] of [buckets] in place (the bucket is taken out first so it is not shared).
+///
+/// ## Params
+/// - [buckets]: per-handle callee lists.
+/// - [idx]: bucket index (must be in bounds).
+/// - [item]: callee `FuncId` to append.
+///
+/// ## Returns
+/// Updated buckets.
+local bucket_push(buckets: [[FuncId]], idx: int, item: FuncId) -> [[FuncId]] {
+  row: [FuncId] = buckets[idx] else #outOfBounds -> [];
+  empty: [FuncId] = [];
+  taken = buckets.set(idx, empty) else #outOfBounds -> buckets;
+  taken.set(idx, row.push(item)) else #outOfBounds -> taken
+}
+
+/// Builds `n` empty callee buckets.
+///
+/// ## Params
+/// - [n]: bucket count.
+///
+/// ## Returns
+/// `n` empty lists.
+local empty_buckets(n: int) -> [[FuncId]] = loop i {
+  initial .out: [[FuncId]] = [];
+  while i < n;
+  empty: [FuncId] = [];
+  out' = out.push(empty);
+}.out;
+
+/// Builds the `base_func -> [variant_func]` lists from `m.tier_variants`.
+///
+/// ## Params
+/// - [m]: source module.
+///
+/// ## Returns
+/// `#ok(by_base)` (empty when the module has no tier variants).
+///
+/// ## Fails
+/// - `#funcOutOfBounds` when an entry names a missing base or variant function.
+build_tier_variant_callees(m: ZirModule) -> #ok([[FuncId]]) | #err(ZirError) = if m.tier_variants.len == 0 {
+  #ok([])
+} else {
+  f_count = m.funcs.len;
+  st = loop i {
+    initial .by_base = empty_buckets(f_count);
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while i < m.tier_variants.len && !failed;
+    match m.tier_variants[i] {
+      #outOfBounds -> {
+        failed' = false;
+      },
+      tv -> if tv.base_func >= f_count {
+        failed' = true;
+        err' = #funcOutOfBounds(tv.base_func, f_count);
+      } else if tv.variant_func >= f_count {
+        failed' = true;
+        err' = #funcOutOfBounds(tv.variant_func, f_count);
+      } else {
+        by_base' = bucket_push(by_base, tv.base_func, tv.variant_func);
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(st.by_base)
+};
+
+/// Returns the first of the optional [base] and [post] version edges that is out of bounds for [count].
+///
+/// ## Params
+/// - [base]: optional base version edge.
+/// - [post]: optional post version edge.
+/// - [count]: value arena length.
+///
+/// ## Returns
+/// `#some(value)` for the first out-of-bounds edge, else `#none`.
+local first_bad_version_edge(base: #none | #some(int), post: #none | #some(int), count: int) -> #none
+  | #some(int) = match base {
+  #some(b) -> if b >= count { #some(b) } else {
+    match post { #some(p) -> if p >= count then #some(p) else #none, #none -> #none }
+  },
+  #none -> match post { #some(p) -> if p >= count then #some(p) else #none, #none -> #none },
+};
+
+/// Validates one `DynamicPatchSpec` and records its `update_lambda` under the region of `delta_src`.
+///
+/// ## Params
+/// - [m]: source module.
+/// - [spec]: attached dynamic patch specification.
+/// - [by_region]: per-region callee lists (empty until the first callee is recorded).
+///
+/// ## Returns
+/// `#ok(next_by_region)`.
+///
+/// ## Fails
+/// - `#valueOutOfBounds` for an out-of-bounds `delta_src`, `base_version_edge`, or `post_version_edge`.
+/// - `#funcOutOfBounds` for an out-of-bounds `update_lambda`.
+/// - `#regionOutOfBounds` when the region of `delta_src` is out of bounds.
+local record_dynamic_patch_callee(m: ZirModule, spec: DynamicPatchSpec, by_region: [[FuncId]]) -> #ok(
+  [[FuncId]],
+)
+  | #err(ZirError) {
+  val_count = m.values.len;
+  match m.values[spec.delta_src] {
+    #outOfBounds -> #err(#valueOutOfBounds(spec.delta_src, val_count)),
+    def -> match first_bad_version_edge(spec.base_version_edge, spec.post_version_edge, val_count) {
+      #some(bad) -> #err(#valueOutOfBounds(bad, val_count)),
+      #none -> match spec.update_lambda {
+        #none -> #ok(by_region),
+        #some(callee) -> if callee >= m.funcs.len {
+          #err(#funcOutOfBounds(callee, m.funcs.len))
+        } else if def.region >= m.regions.len { #err(#regionOutOfBounds(def.region, m.regions.len)) } else {
+          buckets = if by_region.len == 0 then empty_buckets(m.regions.len) else by_region;
+          #ok(bucket_push(buckets, def.region, callee))
+        },
+      },
+    },
+  }
+}
+
+/// Collects per-region `update_lambda` callees from the dynamic specs of `patch_plans` and `splice_plans`.
+///
+/// ## Params
+/// - [m]: source module.
+///
+/// ## Returns
+/// `#ok(by_region)`, empty when no dynamic spec names a callee.
+///
+/// ## Fails
+/// Any error of [record_dynamic_patch_callee].
+build_region_patch_callees(m: ZirModule) -> #ok([[FuncId]]) | #err(ZirError) {
+  // The patch plans come first, then the splice plans, each in table order.
+  specs = loop i {
+    initial .out: [DynamicPatchSpec] = [];
+    while i < m.patch_plans.len + m.splice_plans.len;
+    delta = if i < m.patch_plans.len {
+      match m.patch_plans[i] { #outOfBounds -> #none, plan -> plan.dynamic_delta }
+    } else {
+      match m.splice_plans[i - m.patch_plans.len] { #outOfBounds -> #none, plan -> plan.inner.dynamic_delta }
+    };
+    out' = match delta { #none -> out, #some(spec) -> out.push(spec) };
+  }.out;
+  st = loop i {
+    initial .by_region: [[FuncId]] = [];
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while i < specs.len && !failed;
+    match specs[i] {
+      #outOfBounds -> {
+        failed' = false;
+      },
+      spec -> match record_dynamic_patch_callee(m, spec, by_region) {
+        #err(e) -> {
+          failed' = true;
+          err' = e;
+        },
+        #ok(next) -> {
+          by_region' = next;
+        },
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(st.by_region)
+}

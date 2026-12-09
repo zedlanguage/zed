@@ -1,0 +1,266 @@
+//! Deterministic lossless S-expression text serializer for `ZirModule.remaps` (the write half of the remap
+//! text codec; the parser is `remap_text_parse.zed` and `remap_text_detail.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/remap_text.rs
+
+import zir.remap.{
+  NodeRemapInfo,
+  ZirEdgeInvertibility,
+  ZirInjectivityCert,
+  ZirProofGrade,
+  ZirRemapOp,
+  ZirWitnessDetail,
+  zir_catalog_entry_number,
+};
+
+import zir.remap_codec_tags.{write_bit_swizzle_text};
+
+import zir.codec_text_lit.{format_escaped_str};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath_text_write.{write_transform_text};
+
+import num.error.{int_dec_str};
+
+import num.int.{int_to_zed};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import num.rat.{Rat};
+
+import zir.arr.{get_int};
+
+/// Formats a boolean as `"true"` or `"false"`.
+///
+/// ## Params
+/// - [v]: Boolean flag.
+///
+/// ## Returns
+/// `"true"` or `"false"`.
+local bool_str(v: bool) -> Utf8String = if v then "true" else "false";
+
+/// Formats the optional `(remaps ...)` S-expression section when `m.remaps` is non-empty.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [interner]: Module string `StringInterner`.
+///
+/// ## Returns
+/// Empty string when `m.remaps` is empty, otherwise the canonical `(remaps ...)\n` section.
+write_remaps_section(m: ZirModule, interner: StringInterner) -> Utf8String {
+  if m.remaps.len == 0 { "" } else {
+    body = loop i {
+      initial out = "  (remaps";
+      while i < m.remaps.len;
+      out' = match m.remaps[i] { #outOfBounds -> out, info -> out ++ write_remap_text(info, interner) };
+      out
+    };
+    body ++ ")\n"
+  }
+}
+
+/// Formats one `(remap n<id> (op ...) <lineage> (empty ...) (collide ...) (cert ...))` record.
+///
+/// ## Params
+/// - [info]: Remap record.
+/// - [interner]: Module string `StringInterner`.
+///
+/// ## Returns
+/// The record text, starting with a newline and its indentation.
+local write_remap_text(info: NodeRemapInfo, interner: StringInterner) -> Utf8String {
+  pol = match info.empty_level_policy {
+    #preserveEmpty -> "preserve-empty",
+    #dropExplicit -> "drop-explicit",
+  };
+  cert_s = match info.cert { #none -> "(cert none)", #some(c) -> write_cert_text_iter(c, interner) };
+  "\n    (remap n"
+    ++ int_dec_str(info.node)
+    ++ " "
+    ++ write_remap_op_text(info.op)
+    ++ " "
+    ++ write_transform_text(info.lineage)
+    ++ " (empty "
+    ++ pol
+    ++ ") (collide "
+    ++ bool_str(info.may_collide)
+    ++ ") "
+    ++ cert_s
+    ++ ")"
+}
+
+/// Formats one [ZirRemapOp](remap.zed) S-expression clause.
+///
+/// ## Params
+/// - [op]: Target [ZirRemapOp](remap.zed).
+///
+/// ## Returns
+/// Canonical `(op ...)` S-expression string.
+local write_remap_op_text(op: ZirRemapOp) -> Utf8String = match op {
+  #reindex(rm) -> {
+    mk = match rm.move_kind {
+      #repack -> "repack",
+      #widen -> "widen",
+      #truncate(red) -> "(truncate " ++ bool_str(red) ++ ")",
+    };
+    "(op reindex " ++ mk ++ " " ++ bool_str(rm.has_val_fn) ++ ")"
+  },
+  #group -> "(op group)",
+  #discard(td) -> "(op discard " ++ bool_str(td) ++ ")",
+  #inverse -> "(op inverse)",
+  #image -> "(op image)",
+  #classes(mode) -> {
+    ms = match mode {
+      #pairSeq -> "pair-seq",
+      #pairSet -> "pair-set",
+      #linkMap -> "link-map",
+      #adjMap -> "adj-map",
+    };
+    "(op classes " ++ ms ++ ")"
+  },
+};
+
+/// Iterative serialization frame (`#open(cert)` or `#close`).
+local type CertWriteStep = #open(ZirInjectivityCert) | #close;
+
+/// Iteratively formats [root] and all nested `sub_witnesses` into canonical S-expression text.
+///
+/// ## Params
+/// - [root]: Root [ZirInjectivityCert](remap.zed).
+/// - [interner]: Module string `StringInterner`.
+///
+/// ## Returns
+/// Canonical `(cert ... (subs ...))` S-expression string.
+write_cert_text_iter(root: ZirInjectivityCert, interner: StringInterner) -> Utf8String {
+  empty_stk: [CertWriteStep] = [];
+  loop {
+    initial stk: [CertWriteStep] = [#open(root)];
+    initial out = "";
+    while stk.len > 0;
+    (rest, step) = stk.pop() else #empty -> (empty_stk, #close);
+    (o1, s1) = match step {
+      #open(cert) -> {
+        hdr = "(cert "
+          ++ int_dec_str(cert.catalog_version)
+          ++ " "
+          ++ int_dec_str(zir_catalog_entry_number(cert.entry))
+          ++ " "
+          ++ inv_str(cert.invertibility)
+          ++ " "
+          ++ bool_str(cert.requires_collision_atom)
+          ++ " \""
+          ++ cert.digest.to_hex
+          ++ "\" "
+          ++ write_detail_text(cert.detail, interner)
+          ++ " (subs";
+        with_close = rest.push(#close);
+        pushed = loop i {
+          initial st = with_close;
+          while i < cert.sub_witnesses.len;
+          idx = cert.sub_witnesses.len - 1 - i;
+          st' = match cert.sub_witnesses[idx] { #outOfBounds -> st, c -> st.push(#open(c)) };
+          st
+        };
+        (out ++ hdr, pushed)
+      },
+      #close -> (out ++ "))", rest),
+    };
+    // Emit separating space whenever another sibling `#open` immediately follows on stack.
+    sep = if s1.len > 0 {
+      nxt = s1[s1.len - 1] else #outOfBounds -> #close;
+      match nxt { #open(_) -> " ", #close -> "" }
+    } else { "" };
+    out' = o1 ++ sep;
+    stk' = s1;
+    out
+  }
+}
+
+/// Formats one [ZirWitnessDetail](remap.zed) inside `(detail ...)`.
+///
+/// ## Params
+/// - [detail]: Target [ZirWitnessDetail](remap.zed).
+/// - [interner]: Module string `StringInterner`.
+///
+/// ## Returns
+/// Canonical `(detail ...)` S-expression string.
+local write_detail_text(detail: ZirWitnessDetail, interner: StringInterner) -> Utf8String {
+  body = match detail {
+    #identity -> "identity",
+    #tagged(s) -> "tagged " ++ format_escaped_str(interner_resolve_or_empty(interner, s)),
+    #permutation(order) -> loop i {
+      initial acc = "perm";
+      while i < order.len;
+      acc' = acc ++ " " ++ int_dec_str(get_int(order, i, 0));
+      acc
+    },
+    #componentProduct(g) -> "product " ++ int_dec_str(g),
+    #residue(a) -> "residue " ++ int_dec_str(a),
+    #monotoneIntAffine(sl, off) -> "int-affine " ++ int_dec_str(sl) ++ " " ++ int_dec_str(off),
+    #monotoneRatAffine(sl, off) -> write_rat_affine_text(sl, off),
+    #monotonePower(e) -> "power " ++ int_dec_str(e),
+    #piecewiseMonotone(bc) -> "piecewise " ++ int_dec_str(bc),
+    #contiguousMod(m) -> "mod " ++ int_dec_str(m),
+    #euclideanStride(s) -> "stride " ++ int_dec_str(s),
+    #euclideanUnpack(d) -> "unpack " ++ int_dec_str(d),
+    #affineRank(rk, rw) -> "affine-rank " ++ int_dec_str(rk) ++ " " ++ int_dec_str(rw),
+    #verifiedCall(tid, g) -> "verified-call " ++ int_dec_str(tid) ++ " " ++ grade_str(g),
+    #uniqueField(uf) -> "unique-field "
+      ++ format_escaped_str(interner_resolve_or_empty(interner, uf.field))
+      ++ " "
+      ++ grade_str(uf.grade)
+      ++ " "
+      ++ bool_str(uf.transactional),
+    #exhaustiveLiteral(ec) -> "exhaustive-literal " ++ int_dec_str(ec),
+    #bitSwizzle(bs) -> write_bit_swizzle_text(bs),
+  };
+  "(detail " ++ body ++ ")"
+}
+
+/// Formats a `#monotoneRatAffine` detail body (`rat-affine <sn> <sd> <on> <od>`).
+///
+/// ## Params
+/// - [slope]: Rational slope.
+/// - [offset]: Rational offset.
+///
+/// ## Returns
+/// Formatted detail payload string.
+local write_rat_affine_text(slope: Rat, offset: Rat) -> Utf8String = "rat-affine "
+  ++ int_dec_str(int_to_zed(slope.num))
+  ++ " "
+  ++ int_dec_str(int_to_zed(slope.den))
+  ++ " "
+  ++ int_dec_str(int_to_zed(offset.num))
+  ++ " "
+  ++ int_dec_str(int_to_zed(offset.den));
+
+/// Formats [inv] as its canonical kebab-case S-expression keyword.
+///
+/// ## Params
+/// - [inv]: [ZirEdgeInvertibility](remap.zed) tier.
+///
+/// ## Returns
+/// Canonical string slug.
+inv_str(inv: ZirEdgeInvertibility) -> Utf8String = match inv {
+  #bijective -> "bijective",
+  #injective -> "injective",
+  #finitelyInvertible -> "finitely-invertible",
+  #backlinked -> "backlinked",
+};
+
+/// Formats [g] as its canonical kebab-case S-expression keyword.
+///
+/// ## Params
+/// - [g]: [ZirProofGrade](remap.zed) variant.
+///
+/// ## Returns
+/// Canonical string slug.
+grade_str(g: ZirProofGrade) -> Utf8String = match g {
+  #axiom -> "axiom",
+  #checkedExhaustive -> "checked-exhaustive",
+  #proved -> "proved",
+  #bounded -> "bounded",
+  #obligated -> "obligated",
+  #assumed -> "assumed",
+  #unknown -> "unknown",
+};

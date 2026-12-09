@@ -1,0 +1,406 @@
+//! Search state, twin-cell collapse, automorphism registration, and leaf handling for the exact
+//! individualization-refinement canonicalizer of tied SCCs.
+//!
+//! Mirrors the `CanonSearch` methods of `crates/zed-zir/src/hash/scc_canon.rs` other than `run_dfs` and
+//! `maybe_reorder_root_next`, which live in `zir.hash.scc_canon`. Every method takes the search state by
+//! value and returns the updated state.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc_canon.rs.
+
+import zir.error.{ZirError};
+
+import zir.hash.scc_canon_frame.{
+  LeafCert,
+  SearchFrame,
+  digest_prefix,
+  empty_search_frame,
+  int_prefix,
+  prune_with_stabilizer,
+};
+
+import zir.hash.scc_fast.{hash_perm_bodies, uf_id};
+
+import zir.hash.scc_fast_pure.{build_automorphism, check_twin_signatures, first_divergence};
+
+import zir.hash.scc_part_core.{
+  Partition,
+  partition_split_cell_into_singletons,
+  partition_target_cell,
+  partition_undo_to,
+};
+
+import zir.hash.scc_types.{PeerGraph, TiedSccScratch};
+
+import zir.hash.sort_util.{digest_slice_cmp, digest_slice_eq};
+
+import zir.hash_region_state.{RegionHasher};
+
+import ds.union_find.{UnionFind, uf_union};
+
+import ds.id.{set_bool};
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
+
+import zir.arr.{slice_ints};
+
+/// State of one canonical search (Rust `CanonSearch`).
+///
+/// ## Fields
+/// - [graph]: SCC peer graph.
+/// - [hasher]: Region hasher used to hash bodies at leaves.
+/// - [digests]: Already finalized function digests.
+/// - [scratch]: Tied-SCC scratch (base local-rank map).
+/// - [part]: Current ordered partition.
+/// - [orbits]: Union-find over vertices joined by discovered automorphisms.
+/// - [gens]: Discovered automorphism generators.
+/// - [first_leaf]: Certificate of the first discrete leaf.
+/// - [best_leaf]: Certificate of the smallest discrete leaf so far.
+/// - [stack]: Depth-first search frames.
+/// - [cur_path]: Individualized vertices along the current branch.
+/// - [cur_traces]: Refinement traces along the current branch.
+/// - [in_cell_buf]: Per-vertex membership scratch for twin checks (all `false` between uses).
+struct CanonSearch {
+  graph: PeerGraph,
+  hasher: RegionHasher,
+  digests: int ->? Digest,
+  scratch: TiedSccScratch,
+  part: Partition,
+  orbits: UnionFind,
+  gens: [[int]],
+  first_leaf: #none | #some(LeafCert),
+  best_leaf: #none | #some(LeafCert),
+  stack: [SearchFrame],
+  cur_path: [int],
+  cur_traces: [Digest],
+  in_cell_buf: [bool],
+}
+
+/// Returns the smaller of two integers.
+///
+/// ## Params
+/// - [a]: First value.
+/// - [b]: Second value.
+///
+/// ## Returns
+/// `min(a, b)`.
+min_int(a: int, b: int) -> int {
+  if a < b { a } else { b }
+}
+
+/// Returns `-1`, `0`, or `1` as [a] is less than, equal to, or greater than [b].
+///
+/// ## Params
+/// - [a]: Left value.
+/// - [b]: Right value.
+///
+/// ## Returns
+/// Three-way comparison result.
+local int_cmp(a: int, b: int) -> int {
+  if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+/// Returns `true` when the vertices of cell [cid] are exact structural twins.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_canon.rs::CanonSearch::is_exact_twin_cell`.
+///
+/// ## Params
+/// - [s]: Search state.
+/// - [cid]: Cell id.
+///
+/// ## Returns
+/// `(state with the membership scratch cleared, twin flag)`.
+local is_exact_twin_cell(s: CanonSearch, cid: int) -> (CanonSearch, bool) {
+  start = s.part.cell_start[cid] else #outOfBounds -> 0;
+  len = s.part.cell_len[cid] else #outOfBounds -> 0;
+  if len < 2 { (s, false) } else {
+    verts = slice_ints(s.part.perm, start, start + len);
+    // Set the membership flags, run the check, then clear the same flags.
+    marked = loop i {
+      initial .acc = s.in_cell_buf;
+      while i < verts.len;
+      acc' = set_bool(acc, verts[i] else #outOfBounds -> -1, true);
+    }.acc;
+    ok = check_twin_signatures(s.graph, verts, marked);
+    cleared = loop i {
+      initial .acc = marked;
+      while i < verts.len;
+      acc' = set_bool(acc, verts[i] else #outOfBounds -> -1, false);
+    }.acc;
+    (s with { in_cell_buf = cleared }, ok)
+  }
+}
+
+/// Joins every vertex of cell [cid] into one orbit and splits the cell into singletons.
+///
+/// ## Params
+/// - [s]: Search state.
+/// - [cid]: Twin cell id.
+///
+/// ## Returns
+/// Updated state.
+local collapse_cell(s: CanonSearch, cid: int) -> CanonSearch {
+  start = s.part.cell_start[cid] else #outOfBounds -> 0;
+  len = s.part.cell_len[cid] else #outOfBounds -> 0;
+  rep = uf_id(s.part.perm[start] else #outOfBounds -> 0);
+  uf = loop off {
+    initial .acc = s.orbits;
+    while off + 1 < len;
+    (a2, _) = uf_union(acc, rep, uf_id(s.part.perm[start + off + 1] else #outOfBounds -> 0));
+    acc' = a2;
+  }.acc;
+  s with { orbits = uf, part = partition_split_cell_into_singletons(s.part, cid) }
+}
+
+/// Collapses each minimum-size target cell whose members are exact structural twins (same base rank,
+/// identical external neighbor signatures, uniform dead-only internal edges, no complex dead calls).
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_canon.rs::CanonSearch::collapse_twin_cells`.
+///
+/// ## Params
+/// - [s]: Search state.
+///
+/// ## Returns
+/// Updated state.
+collapse_twin_cells(s: CanonSearch) -> CanonSearch {
+  if s.graph.has_complex_dead { s } else {
+    loop {
+      initial .st = s;
+      initial .more = true;
+      while more;
+      match partition_target_cell(st.part) {
+        #none -> {
+          more' = false;
+        },
+        #some(cid) -> {
+          (st2, twin) = is_exact_twin_cell(st, cid);
+          if twin {
+            st' = collapse_cell(st2, cid);
+          } else {
+            st' = st2;
+            more' = false;
+          };
+        },
+      }
+    }.st
+  }
+}
+
+/// Pops the top frame, the matching path entry, and restores the partition to the frame's undo mark.
+///
+/// ## Params
+/// - [s]: Search state with a non-empty stack.
+///
+/// ## Returns
+/// Updated state.
+pop_frame(s: CanonSearch) -> CanonSearch {
+  no_frames: [SearchFrame] = [];
+  no_ints: [int] = [];
+  no_digests: [Digest] = [];
+  (rest, popped) = s.stack.pop() else #empty -> (no_frames, empty_search_frame());
+  has_path = s.cur_path.len > 0;
+  (path2, _) = if has_path { s.cur_path.pop() else #empty -> (no_ints, 0) } else { (s.cur_path, 0) };
+  (traces2, _) = if has_path { s.cur_traces.pop() else #empty -> (no_digests, digest_zero()) } else {
+    (s.cur_traces, digest_zero())
+  };
+  s with {
+    stack = rest,
+    cur_path = path2,
+    cur_traces = traces2,
+    part = partition_undo_to(s.part, popped.undo_mark),
+  }
+}
+
+/// Restores the partition to [step_mark] and pops frames until the stack has depth `fca + 1`.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_canon.rs::CanonSearch::jump_back_to`.
+///
+/// ## Params
+/// - [s]: Search state.
+/// - [fca]: Depth of the first common ancestor.
+/// - [step_mark]: Undo mark taken before the current step.
+///
+/// ## Returns
+/// Updated state.
+local jump_back_to(s: CanonSearch, fca: int, step_mark: int) -> CanonSearch {
+  s1 = s with { part = partition_undo_to(s.part, step_mark) };
+  loop {
+    initial .st = s1;
+    while st.stack.len > fca + 1;
+    st' = pop_frame(st);
+  }.st
+}
+
+/// Records automorphism [sigma], merges its orbits, and re-prunes frames up to depth [fca].
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_canon.rs::CanonSearch::register_automorphism`.
+///
+/// ## Params
+/// - [s]: Search state.
+/// - [sigma]: Automorphism as a vertex map.
+/// - [fca]: Depth of the first common ancestor of the two equivalent leaves.
+///
+/// ## Returns
+/// Updated state.
+local register_automorphism(s: CanonSearch, sigma: [int], fca: int) -> CanonSearch {
+  k = s.graph.fids.len;
+  no_frames: [SearchFrame] = [];
+  uf = loop u {
+    initial .acc = s.orbits;
+    while u < sigma.len;
+    (a2, _) = uf_union(acc, uf_id(u), uf_id(sigma[u] else #outOfBounds -> 0));
+    acc' = a2;
+  }.acc;
+  gens = s.gens.push(sigma);
+  // Rust `saturating_sub(1)`: an empty stack still visits level 0, which the length bound skips.
+  top = min_int(fca, if s.stack.len > 0 { s.stack.len - 1 } else { 0 });
+  stack2 = loop lvl {
+    initial .stk = s.stack;
+    while lvl <= top && lvl < stk.len;
+    prefix = int_prefix(s.cur_path, min_int(lvl, s.cur_path.len));
+    f = stk[lvl] else #outOfBounds -> empty_search_frame();
+    stk' = stk.set(lvl, prune_with_stabilizer(f, gens, prefix, k)) else #outOfBounds -> no_frames;
+  }.stk;
+  s with { orbits = uf, gens = gens, stack = stack2 }
+}
+
+/// Compares the current branch trace with the first and the best leaf.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_canon.rs::CanonSearch::compare_branch_trace`.
+///
+/// ## Params
+/// - [s]: Search state.
+/// - [depth]: Current depth.
+/// - [step_trace]: Trace of the step just taken.
+///
+/// ## Returns
+/// `(trace matches the first leaf, three-way comparison with the best leaf)`.
+compare_branch_trace(s: CanonSearch, depth: int, step_trace: Digest) -> (bool, int) {
+  matches_first = match s.first_leaf {
+    #none -> false,
+    #some(f) -> if depth < f.traces.len {
+      ft = f.traces[depth] else #outOfBounds -> digest_zero();
+      digest_slice_eq(s.cur_traces, digest_prefix(f.traces, depth)) && digest_eq(step_trace, ft)
+    } else { false },
+  };
+  cmp_best = match s.best_leaf {
+    // With no best leaf yet every branch counts as smaller.
+    #none -> -1,
+    #some(best) -> {
+      cmp_len = min_int(depth, best.traces.len);
+      ord = digest_slice_cmp(digest_prefix(s.cur_traces, cmp_len), digest_prefix(best.traces, cmp_len));
+      if ord != 0 { ord } else if depth < best.traces.len {
+        digest_cmp(step_trace, best.traces[depth] else #outOfBounds -> digest_zero())
+      } else { 1 }
+    },
+  };
+  (matches_first, cmp_best)
+}
+
+/// Registers the automorphism mapping leaf [other] onto the current leaf, then backtracks.
+///
+/// ## Params
+/// - [s]: Search state at a discrete leaf.
+/// - [other]: Equivalent earlier leaf.
+/// - [path]: Full path of the current leaf.
+/// - [depth]: Current depth.
+/// - [step_mark]: Undo mark taken before the current step.
+///
+/// ## Returns
+/// Updated state.
+local record_equal_leaf(
+  s: CanonSearch,
+  other: LeafCert,
+  path: [int],
+  depth: int,
+  step_mark: int,
+) -> CanonSearch {
+  sigma = build_automorphism(other.perm, s.part.perm);
+  fca = min_int(first_divergence(other.path, path), depth);
+  jump_back_to(register_automorphism(s, sigma, fca), fca, step_mark)
+}
+
+/// Compares a new leaf with the best leaf and keeps the smaller, or records an automorphism on a tie.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_canon.rs::CanonSearch::compare_and_update_best`.
+///
+/// ## Params
+/// - [s]: Search state at a discrete leaf.
+/// - [depth]: Current depth.
+/// - [leaf]: Certificate of the new leaf.
+/// - [step_mark]: Undo mark taken before the current step.
+/// - [cmp_best]: Trace comparison with the best leaf.
+///
+/// ## Returns
+/// Updated state.
+local compare_and_update_best(
+  s: CanonSearch,
+  depth: int,
+  leaf: LeafCert,
+  step_mark: int,
+  cmp_best: int,
+) -> CanonSearch {
+  match s.best_leaf {
+    #none -> s with { part = partition_undo_to(s.part, step_mark) },
+    #some(best) -> {
+      // Order by trace (shorter first on a tied prefix), then by body digests.
+      trace_ord = if cmp_best == 0 { int_cmp(leaf.traces.len, best.traces.len) } else { cmp_best };
+      ord = if trace_ord == 0 { digest_slice_cmp(leaf.bodies, best.bodies) } else { trace_ord };
+      if ord < 0 {
+        s with { best_leaf = #some(leaf), part = partition_undo_to(s.part, step_mark) }
+      } else if ord == 0 { record_equal_leaf(s, best, leaf.path, depth, step_mark) } else {
+        s with { part = partition_undo_to(s.part, step_mark) }
+      }
+    },
+  }
+}
+
+/// Hashes the bodies at a discrete leaf and records it as first leaf, an automorphic copy, or a best-leaf
+/// candidate.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_canon.rs::CanonSearch::handle_discrete_leaf`.
+///
+/// ## Params
+/// - [s]: Search state at a discrete leaf.
+/// - [depth]: Current depth.
+/// - [choice]: Vertex individualized by the last step.
+/// - [step_trace]: Trace of the last step.
+/// - [step_mark]: Undo mark taken before the last step.
+/// - [cmp_best]: Trace comparison with the best leaf.
+///
+/// ## Returns
+/// Updated state.
+///
+/// ## Fails
+/// - Any error of `hash_perm_bodies`.
+handle_discrete_leaf(
+  s: CanonSearch,
+  depth: int,
+  choice: int,
+  step_trace: Digest,
+  step_mark: int,
+  cmp_best: int,
+) -> CanonSearch | #err(ZirError) {
+  match hash_perm_bodies(s.graph, s.part.perm, s.hasher, s.digests, s.scratch) {
+    #err(e) -> #err(e),
+    (rh, bodies) -> {
+      s1 = s with { hasher = rh };
+      leaf = LeafCert(
+        perm: s1.part.perm,
+        bodies:,
+        path: s1.cur_path.push(choice),
+        traces: s1.cur_traces.push(step_trace),
+      );
+      match s1.first_leaf {
+        // The first leaf is also the initial best leaf.
+        #none -> s1 with {
+          first_leaf = #some(leaf),
+          best_leaf = #some(leaf),
+          part = partition_undo_to(s1.part, step_mark),
+        },
+        #some(first) -> if digest_slice_eq(first.bodies, bodies) {
+          record_equal_leaf(s1, first, leaf.path, depth, step_mark)
+        } else { compare_and_update_best(s1, depth, leaf, step_mark, cmp_best) },
+      }
+    },
+  }
+}

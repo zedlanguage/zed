@@ -1,0 +1,267 @@
+//! `ElseHandle` coverage checks for published restituted call slots (the `ElseHandle` half of Rust
+//! `rc_verify/calls.rs`).
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify/calls.rs
+//!
+//! A restituted call slot whose call is the result of an `ElseHandle` body must be handed back on every
+//! untouched failure tag: by a `Restitute` in each arm that matches the tag, by the default arm, or, when
+//! there is no default arm, by an unhandled-drop entry in the published call site.
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError, rc_plan_moved_outer_values, rc_plan_region};
+
+import zir.rc_verify.base.{RcCheck, VerifyExt, int_list_contains, rest_err, verify_ext_is_else_owned_fwd};
+
+import zir.rc_verify.query.{else_shell_body_dst_is};
+
+import intern.interner.{SymId, sym_id, sym_id_eq};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// The `ElseHandle` whose body result is a restituted call (Rust `ElseCallOwner`).
+///
+/// ## Fields
+/// - [eh_nid]: The `ElseHandle` node.
+/// - [body]: Its body region.
+/// - [arms]: Its explicit arm span.
+/// - [default_arm]: Its default handler region, if any.
+struct ElseCallOwner { eh_nid: NodeId, body: RegionId, arms: IdSpan, default_arm: OptRegionId }
+
+/// How a restituted body value reaches the handlers (Rust `ElseSlotKind`).
+///
+/// ## Variants
+/// - `#direct(v)`: A moved outer value or dismantled shell field, visible as `v` in every handler.
+/// - `#forwarded(slot, parent_val)`: Body parameter `slot` forwarded owned; handlers see it as parameter
+///   `slot + 1`, and the parent sees `parent_val`.
+local type ElseSlotKind = #direct(ValueId) | #forwarded(int, ValueId);
+
+/// Returns the value a handler region must restitute for [kind] (Rust `ElseSlotKind::handler_value`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [kind]: Slot classification.
+/// - [h_rid]: Handler region.
+///
+/// ## Returns
+/// The direct value, the handler's parameter `slot + 1`, or the parent value when that parameter is absent.
+local handler_value(m: ZirModule, kind: ElseSlotKind, h_rid: RegionId) -> ValueId = match kind {
+  #direct(v) -> v,
+  #forwarded(slot, parent_val) -> match m.regions[h_rid] {
+    #outOfBounds -> parent_val,
+    hr -> get_int(hr.params, slot + 1, parent_val),
+  },
+};
+
+/// Returns the parent-visible value dropped on an unmatched tag (Rust `ElseSlotKind::unhandled_value`).
+///
+/// ## Params
+/// - [kind]: Slot classification.
+///
+/// ## Returns
+/// The direct value or the forwarded parent value.
+local unhandled_value(kind: ElseSlotKind) -> ValueId = match kind {
+  #direct(v) -> v,
+  #forwarded(_, pv) -> pv,
+};
+
+/// Tests whether handler [h_rid] restitutes [expected_val] from [call_nid] (Rust `handler_has_restitute`).
+///
+/// ## Params
+/// - [plan]: RC plan.
+/// - [h_rid]: Handler region.
+/// - [expected_val]: Value that must be restituted.
+/// - [call_nid]: Restituted call.
+/// - [exact_tag]: Required tag, or `#none` for any tag (default arm).
+///
+/// ## Returns
+/// `true` iff the handler's entry ops hold a matching `Restitute`.
+local handler_has_restitute(
+  plan: ModuleRcPlan,
+  h_rid: RegionId,
+  expected_val: ValueId,
+  call_nid: NodeId,
+  exact_tag: #none | #some(SymId),
+) -> bool = match rc_plan_region(plan, h_rid) {
+  #none -> false,
+  #some(rp) -> loop i {
+    initial hit = false;
+    while i < rp.entry_ops.len && !hit;
+    hit' = match rp.entry_ops[i] {
+      #outOfBounds -> false,
+      op -> match op {
+        #restitute(value, source_node, tag) -> value == expected_val
+          && source_node == call_nid
+          && match exact_tag { #none -> true, #some(t) -> sym_id_eq(t, tag) },
+        _ -> false,
+      },
+    };
+    hit
+  },
+};
+
+/// Classifies the body value [v_body] of a restituted call slot (Rust `classify_else_body_slot`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [ext]: Verifier tables.
+/// - [owner]: Enclosing `ElseHandle`.
+/// - [v_body]: Call argument in the body.
+///
+/// ## Returns
+/// `#direct` for a moved outer value or shell field, `#forwarded` for an owned forwarded body parameter that
+/// the parent supplies, else `#none`.
+local classify_else_body_slot(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  ext: VerifyExt,
+  owner: ElseCallOwner,
+  v_body: ValueId,
+) -> #some(ElseSlotKind) | #none = if int_list_contains(
+  rc_plan_moved_outer_values(plan, owner.eh_nid),
+  v_body,
+)
+  || else_shell_body_dst_is(ext, owner.eh_nid, v_body) { #some(#direct(v_body)) } else {
+  match m.values[v_body] {
+    #outOfBounds -> #none,
+    def -> match def.origin {
+      // Only a body parameter whose slot is a verified owned forward qualifies.
+      #regionParam(_, index) -> if def.region != owner.body
+        || !verify_ext_is_else_owned_fwd(ext, owner.eh_nid, index) { #none } else {
+        match zir_node_inputs(m, owner.eh_nid) {
+          #none -> #none,
+          #some(ins) -> if index >= 0 && index < ins.len {
+            #some(#forwarded(index, get_int(ins, index, -1)))
+          } else { #none },
+        }
+      },
+      _ -> #none,
+    },
+  }
+};
+
+/// Checks one untouched [tag] against the arms that match it (the inner arm loop of Rust
+/// `verify_else_call_slot_coverage`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [arm_slice]: Explicit arms.
+/// - [kind]: Slot classification.
+/// - [call_nid]: Restituted call.
+/// - [tag]: Untouched failure tag.
+///
+/// ## Returns
+/// `#ok(true)` when at least one arm matches [tag], `#ok(false)` when none does.
+///
+/// ## Fails
+/// `#invalidRestitution` when a matching arm omits the `Restitute`.
+local check_matching_arms(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  arm_slice: [ElseArm],
+  kind: ElseSlotKind,
+  call_nid: NodeId,
+  tag: SymId,
+) -> #ok(bool) | #err(RcPlanError) = loop k {
+  initial res: #ok(bool) | #err(RcPlanError) = #ok(false);
+  while k < arm_slice.len && match res { #ok(_) -> true, #err(_) -> false };
+  res' = match arm_slice[k] {
+    #outOfBounds -> res,
+    arm -> if !sym_id_eq(arm.atom, tag) { res } else {
+      expected_val = handler_value(m, kind, arm.handler);
+      if handler_has_restitute(plan, arm.handler, expected_val, call_nid, #some(tag)) { #ok(true) } else {
+        #err(
+          rest_err(
+            arm.handler,
+            #some(call_nid),
+            expected_val,
+            "ElseHandle arm omits Restitute for active restituted_calls slot",
+          ),
+        )
+      }
+    },
+  };
+  res
+};
+
+/// Checks that every tag in [slot_tags] is restituted by the arms or default arm, or recorded as an unhandled
+/// drop (Rust `verify_else_call_slot_coverage`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [ext]: Verifier tables.
+/// - [owner]: Enclosing `ElseHandle`.
+/// - [call_nid]: Restituted call.
+/// - [v_body]: Call argument in the body.
+/// - [slot_tags]: Untouched failure tags of the slot.
+/// - [unhandled]: Expected unhandled drops so far, as a set of `(value, raw tag id)`.
+///
+/// ## Returns
+/// [unhandled] plus the drops this slot requires.
+///
+/// ## Fails
+/// `#invalidRestitution` when [v_body] is not restitutable or a handler omits its `Restitute`.
+verify_else_call_slot_coverage(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  ext: VerifyExt,
+  owner: ElseCallOwner,
+  call_nid: NodeId,
+  v_body: ValueId,
+  slot_tags: [SymId],
+  unhandled: Map((ValueId, int), bool),
+) -> #ok(Map((ValueId, int), bool)) | #err(RcPlanError) = match classify_else_body_slot(
+  m,
+  plan,
+  ext,
+  owner,
+  v_body,
+) {
+  #none -> #err(
+    rest_err(
+      owner.body,
+      #some(call_nid),
+      v_body,
+      "published restituted_calls slot is not a restitutable ElseHandle input or shell",
+    ),
+  ),
+  #some(kind) -> {
+    empty_a: [ElseArm] = [];
+    arm_slice = match zir_else_arms(m, owner.arms) { #some(xs) -> xs, #none -> empty_a };
+    loop t {
+      initial res: #ok(Map((ValueId, int), bool)) | #err(RcPlanError) = #ok(unhandled);
+      while t < slot_tags.len && match res { #ok(_) -> true, #err(_) -> false };
+      tag = slot_tags[t] else #outOfBounds -> sym_id(0);
+      res' = match (res, check_matching_arms(m, plan, arm_slice, kind, call_nid, tag)) {
+        (#err(e), _) -> #err(e),
+        (_, #err(e)) -> #err(e),
+        (#ok(acc), #ok(true)) -> #ok(acc),
+        // No explicit arm matched: the default arm must restitute, or the tag falls through unhandled.
+        (#ok(acc), #ok(false)) -> match owner.default_arm {
+          #none -> #ok(acc.set((unhandled_value(kind), tag.raw), true)),
+          #some(def_rid) -> {
+            expected_val = handler_value(m, kind, def_rid);
+            if handler_has_restitute(plan, def_rid, expected_val, call_nid, #none) { #ok(acc) } else {
+              #err(
+                rest_err(
+                  def_rid,
+                  #some(call_nid),
+                  expected_val,
+                  "ElseHandle default_arm omits Restitute for active restituted_calls slot",
+                ),
+              )
+            }
+          },
+        },
+      };
+      res
+    }
+  },
+};

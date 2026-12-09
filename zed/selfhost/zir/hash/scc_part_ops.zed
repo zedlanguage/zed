@@ -1,0 +1,343 @@
+//! Auxiliary records, directional signature comparison/sorting, and rank-vertex sorting utilities for
+//! `zir.hash.scc_part_core` and `zir.hash.scc_part`.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc_part.rs.
+
+import zir.hash.scc_types.{EdgeLabel, edge_label_cmp};
+
+import hash.hasher.{FramedHasher};
+
+/// Directional neighbor signature element `(dir, label)` (`0` = outgoing, `1` = incoming).
+///
+/// ## Fields
+/// - [dir]: Edge direction (`0` for outgoing from splitter, `1` for incoming to splitter).
+/// - [label]: Typed [EdgeLabel].
+struct DirEdge { dir: int, label: EdgeLabel }
+
+/// Undo record capturing one cell split for $O(\text{smaller subcells})$ rollback.
+///
+/// ## Fields
+/// - [old_id]: Original cell ID retained by the largest (or prefix) subcell.
+/// - [old_start]: Original cell start offset in `perm`.
+/// - [old_len]: Original cell length in `perm`.
+/// - [first_new_id]: First newly allocated cell ID created by this split.
+/// - [num_new]: Count of newly allocated cells created by this split.
+struct SplitRecord { old_id: int, old_start: int, old_len: int, first_new_id: int, num_new: int }
+
+/// Subcell slice `(start, len)` produced during one touched-cell refinement split.
+///
+/// ## Fields
+/// - [start]: Start offset inside `perm`.
+/// - [len]: Vertex count in this subcell.
+struct SubcellSpan { start: int, len: int }
+
+/// `(rank, vertex)` pair used to build the initial ordered partition from `base_ranks`.
+///
+/// ## Fields
+/// - [rank]: 1-WL color class rank.
+/// - [vertex]: SCC local vertex index (`0..<k`).
+struct RankVertex { rank: int, vertex: int }
+
+/// Compares two [DirEdge] entries lexicographically by `(dir, label)`.
+///
+/// ## Params
+/// - [a]: Left directional edge.
+/// - [b]: Right directional edge.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+dir_edge_cmp(a: DirEdge, b: DirEdge) -> int {
+  if a.dir < b.dir { -1 } else if a.dir > b.dir { 1 } else { edge_label_cmp(a.label, b.label) }
+}
+
+/// Lexicographically compares two `[DirEdge]` vertex signatures (`-1`, `0`, `1`).
+///
+/// ## Params
+/// - [a]: Left signature list.
+/// - [b]: Right signature list.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+dir_edge_list_cmp(a: [DirEdge], b: [DirEdge]) -> int {
+  def_de: DirEdge = DirEdge(dir: 0, label: #live(0));
+  min_len = if a.len < b.len then a.len else b.len;
+  ord = loop i {
+    initial .res = 0;
+    while i < min_len && res == 0;
+    da = a[i] else #outOfBounds -> def_de;
+    db = b[i] else #outOfBounds -> def_de;
+    c = dir_edge_cmp(da, db);
+    if c != 0 {
+      res' = c;
+    };
+  }.res;
+  if ord != 0 { ord } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Returns `true` iff two `[DirEdge]` vertex signatures are identical.
+///
+/// ## Params
+/// - [a]: Left signature.
+/// - [b]: Right signature.
+///
+/// ## Returns
+/// Exact equality boolean.
+dir_edge_list_eq(a: [DirEdge], b: [DirEdge]) -> bool {
+  dir_edge_list_cmp(a, b) == 0
+}
+
+/// Allocates [n] empty `[DirEdge]` rows.
+///
+/// ## Params
+/// - [n]: Vertex count.
+///
+/// ## Returns
+/// `[[DirEdge]]` of length `max(0, n)`.
+empty_dir_edge_rows(n: int) -> [[DirEdge]] {
+  empty_row: [DirEdge] = [];
+  loop i {
+    initial .out: [[DirEdge]] = [];
+    while i < n;
+    out' = out.push(empty_row);
+  }.out
+}
+
+/// Updates slot [idx] of `[[DirEdge]]` without an `RC=2` fallback copy.
+///
+/// ## Params
+/// - [rows]: Owned signature matrix.
+/// - [idx]: Vertex index.
+/// - [val]: Replacement signature vector.
+///
+/// ## Returns
+/// Updated `[[DirEdge]]`.
+set_dir_edge_row(rows: [[DirEdge]], idx: int, val: [DirEdge]) -> [[DirEdge]] {
+  empty_rows: [[DirEdge]] = [];
+  if idx < 0 || idx >= rows.len { rows } else { rows.set(idx, val) else #outOfBounds -> empty_rows }
+}
+
+/// Returns the clamped half-open slice `xs[start..end]` of a `[bool]` array.
+///
+/// ## Params
+/// - [xs]: Source boolean array.
+/// - [start]: Inclusive lower bound.
+/// - [end]: Exclusive upper bound.
+///
+/// ## Returns
+/// Sliced `[bool]`.
+slice_bools(xs: [bool], start: int, end: int) -> [bool] {
+  lo = if start < 0 then 0 else start;
+  hi = if end > xs.len then xs.len else end;
+  len = if hi > lo then hi - lo else 0;
+  loop i {
+    initial .out: [bool] = [];
+    while i < len;
+    out' = out.push(xs[lo + i] else #outOfBounds -> false);
+  }.out
+}
+
+/// Merges two adjacent ascending [DirEdge] runs `cur[pos..mid)` and `cur[mid..hi)` onto [acc].
+///
+/// ## Params
+/// - [cur]: Source directional-edge slice.
+/// - [acc]: Output accumulator.
+/// - [pos]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+///
+/// ## Returns
+/// Extended `[DirEdge]` array.
+local merge_dir_edge_runs(cur: [DirEdge], acc: [DirEdge], pos: int, mid: int, hi: int) -> [DirEdge] {
+  def_de: DirEdge = DirEdge(dir: 0, label: #live(0));
+  total = hi - pos;
+  loop step {
+    initial ia = pos;
+    initial ib = mid;
+    initial .out = acc;
+    while step < total;
+    if ia < mid && ib < hi {
+      va = cur[ia] else #outOfBounds -> def_de;
+      vb = cur[ib] else #outOfBounds -> def_de;
+      if dir_edge_cmp(va, vb) <= 0 {
+        ia' = ia + 1;
+        out' = out.push(va);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(vb);
+      };
+    } else if ia < mid {
+      va = cur[ia] else #outOfBounds -> def_de;
+      ia' = ia + 1;
+      out' = out.push(va);
+    } else {
+      vb = cur[ib] else #outOfBounds -> def_de;
+      ib' = ib + 1;
+      out' = out.push(vb);
+    };
+  }.out
+}
+
+/// Sorts a vertex's `[DirEdge]` signature ascending via iterative merge sort.
+///
+/// ## Params
+/// - [xs]: Unsorted directional edge signature.
+///
+/// ## Returns
+/// Ascending sorted `[DirEdge]`.
+sort_dir_edges(xs: [DirEdge]) -> [DirEdge] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [DirEdge] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        acc' = merge_dir_edge_runs(cur, acc, pos, mid, hi);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Merges two adjacent ascending [RankVertex] runs by `rank` onto [acc].
+///
+/// ## Params
+/// - [cur]: Source array.
+/// - [acc]: Output accumulator.
+/// - [pos]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+///
+/// ## Returns
+/// Extended `[RankVertex]` array.
+local merge_rank_vertex_runs(
+  cur: [RankVertex],
+  acc: [RankVertex],
+  pos: int,
+  mid: int,
+  hi: int,
+) -> [RankVertex] {
+  def_rv: RankVertex = RankVertex(rank: 0, vertex: 0);
+  total = hi - pos;
+  loop step {
+    initial ia = pos;
+    initial ib = mid;
+    initial .out = acc;
+    while step < total;
+    if ia < mid && ib < hi {
+      va = cur[ia] else #outOfBounds -> def_rv;
+      vb = cur[ib] else #outOfBounds -> def_rv;
+      if va.rank <= vb.rank {
+        ia' = ia + 1;
+        out' = out.push(va);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(vb);
+      };
+    } else if ia < mid {
+      va = cur[ia] else #outOfBounds -> def_rv;
+      ia' = ia + 1;
+      out' = out.push(va);
+    } else {
+      vb = cur[ib] else #outOfBounds -> def_rv;
+      ib' = ib + 1;
+      out' = out.push(vb);
+    };
+  }.out
+}
+
+/// Sorts [xs] ascending by `rank` via iterative bottom-up merge sort.
+///
+/// ## Params
+/// - [xs]: Unsorted `[RankVertex]` entries.
+///
+/// ## Returns
+/// Rank-sorted `[RankVertex]` array.
+sort_rank_vertices(xs: [RankVertex]) -> [RankVertex] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [RankVertex] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        acc' = merge_rank_vertex_runs(cur, acc, pos, mid, hi);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Mixes one canonical split event into the refinement [trace] hasher.
+///
+/// Mirrors `Partition::write_split_trace` byte-for-byte.
+///
+/// ## Params
+/// - [touched_verts]: Sorted touched vertex list for the current splitter.
+/// - [vert_sigs]: Per-vertex sorted `[DirEdge]` signature rows.
+/// - [w_start]: Canonical start position of splitter cell.
+/// - [start]: Canonical start position of split target cell.
+/// - [untouched]: Number of untouched vertices remaining at the front of the cell.
+/// - [idx]: Start offset of target cell's touched vertices in [touched_verts].
+/// - [end]: Exclusive end offset in [touched_verts].
+/// - [trace]: Owned refinement trace [FramedHasher].
+///
+/// ## Returns
+/// Updated [FramedHasher].
+write_split_trace(
+  touched_verts: [int],
+  vert_sigs: [[DirEdge]],
+  w_start: int,
+  start: int,
+  untouched: int,
+  idx: int,
+  end: int,
+  trace: FramedHasher,
+) -> FramedHasher {
+  empty_de: [DirEdge] = [];
+  def_de: DirEdge = DirEdge(dir: 0, label: #live(0));
+  h0 = trace.write_u64(w_start).write_u64(start).write_u64(untouched);
+  loop {
+    initial g_cur = idx;
+    initial .h = h0;
+    while g_cur < end;
+    rep = touched_verts[g_cur] else #outOfBounds -> 0;
+    rep_sig = vert_sigs[rep] else #outOfBounds -> empty_de;
+    // Advance `g_next` across all vertices sharing `rep_sig`.
+    g_next = loop {
+      initial .gn = g_cur + 1;
+      while gn < end
+        && dir_edge_list_eq(
+          vert_sigs[touched_verts[gn] else #outOfBounds -> 0] else #outOfBounds -> empty_de,
+          rep_sig,
+        );
+      gn' = gn + 1;
+    }.gn;
+    h1 = h.write_u64(g_next - g_cur).write_u64(rep_sig.len);
+    h' = loop i {
+      initial .cur = h1;
+      while i < rep_sig.len;
+      de = rep_sig[i] else #outOfBounds -> def_de;
+      hd = cur.write_u8(de.dir);
+      cur' = match de.label {
+        #live(slot) -> hd.write_u8(0).write_u32(slot),
+        #dead(cnt, sig) -> hd.write_u8(1).write_u32(cnt).write_u64(sig),
+      };
+    }.cur;
+    g_cur' = g_next;
+  }.h
+}

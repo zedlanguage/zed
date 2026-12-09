@@ -1,0 +1,282 @@
+//! Leaf certificates, search frames, and stabilizer orbit pruning for the exact individualization-refinement
+//! canonicalizer of tied SCCs.
+//!
+//! Mirrors `LeafCert`, `SearchFrame`, `SearchFrame::new`, `SearchFrame::prune_with_stabilizer`, and the root
+//! reordering step of `CanonSearch::maybe_reorder_root_next` in `crates/zed-zir/src/hash/scc_canon.rs`, in
+//! pure `SyntaxMode::DotAssign`. Orbit pruning runs a breadth-first closure in $O(k \cdot |\text{gens}|)$ per
+//! call.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc_canon.rs.
+
+import ds.id.{fill_bools, set_bool, set_int};
+
+import hash.digest.{Digest, digest_zero};
+
+/// Certificate of one discrete leaf of the search tree.
+///
+/// ## Fields
+/// - [perm]: Vertex order at the leaf.
+/// - [bodies]: Body digests in [perm] order.
+/// - [path]: Individualized vertices from the root to the leaf.
+/// - [traces]: Refinement trace digests along [path].
+struct LeafCert { perm: [int], bodies: [Digest], path: [int], traces: [Digest] }
+
+/// One level of the explicit depth-first search stack.
+///
+/// ## Fields
+/// - [undo_mark]: Partition undo mark to restore when the frame is popped.
+/// - [choices]: Vertices of the target cell to individualize.
+/// - [pruned]: Per-choice flag set when the choice lies in an explored orbit.
+/// - [cursor]: Index of the next choice to try.
+/// - [explored]: Choices already tried.
+/// - [reordered]: `true` once the root frame has been reordered.
+/// - [last_gen_count]: Generator count at the last pruning pass.
+/// - [last_explored_len]: Explored count at the last pruning pass.
+struct SearchFrame {
+  undo_mark: int,
+  choices: [int],
+  pruned: [bool],
+  cursor: int,
+  explored: [int],
+  reordered: bool,
+  last_gen_count: int,
+  last_explored_len: int,
+}
+
+/// Creates a fresh frame over [choices].
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_canon.rs::SearchFrame::new`.
+///
+/// ## Params
+/// - [undo_mark]: Partition undo mark of the frame.
+/// - [choices]: Vertices of the target cell.
+///
+/// ## Returns
+/// Frame with no pruned or explored choices.
+search_frame_new(undo_mark: int, choices: [int]) -> SearchFrame {
+  SearchFrame(
+    undo_mark:,
+    choices:,
+    pruned: fill_bools(choices.len, false),
+    cursor: 0,
+    explored: [],
+    reordered: false,
+    last_gen_count: 0,
+    last_explored_len: 0,
+  )
+}
+
+/// Returns an empty frame used only as an out-of-range default.
+///
+/// ## Returns
+/// Frame with no choices.
+empty_search_frame() -> SearchFrame {
+  search_frame_new(0, [])
+}
+
+/// Returns the first [n] entries of [xs] (all of [xs] when shorter).
+///
+/// ## Params
+/// - [xs]: Source list.
+/// - [n]: Prefix length.
+///
+/// ## Returns
+/// Prefix of [xs].
+int_prefix(xs: [int], n: int) -> [int] {
+  loop i {
+    initial .acc: [int] = [];
+    while i < n && i < xs.len;
+    acc' = acc.push(xs[i] else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Returns the first [n] digests of [xs] (all of [xs] when shorter).
+///
+/// ## Params
+/// - [xs]: Source list.
+/// - [n]: Prefix length.
+///
+/// ## Returns
+/// Prefix of [xs].
+digest_prefix(xs: [Digest], n: int) -> [Digest] {
+  loop i {
+    initial .acc: [Digest] = [];
+    while i < n && i < xs.len;
+    acc' = acc.push(xs[i] else #outOfBounds -> digest_zero());
+  }.acc
+}
+
+/// Returns `true` when generator [g] fixes every vertex of [prefix].
+///
+/// ## Params
+/// - [g]: Permutation of the SCC vertices.
+/// - [prefix]: Individualized vertices.
+///
+/// ## Returns
+/// `true` when `g[f] == f` for all `f` in [prefix].
+local fixes_prefix(g: [int], prefix: [int]) -> bool {
+  loop i {
+    initial .ok = true;
+    while ok && i < prefix.len;
+    f = prefix[i] else #outOfBounds -> -1;
+    img = g[f] else #outOfBounds -> -2;
+    ok' = img == f;
+  }.ok
+}
+
+/// Returns the generators of [gens] that fix every vertex of [prefix].
+///
+/// ## Params
+/// - [gens]: Automorphism generators found so far.
+/// - [prefix]: Individualized vertices.
+///
+/// ## Returns
+/// Point-stabilizer generators.
+local stabilizer_gens(gens: [[int]], prefix: [int]) -> [[int]] {
+  no_ints: [int] = [];
+  loop i {
+    initial .acc: [[int]] = [];
+    while i < gens.len;
+    g = gens[i] else #outOfBounds -> no_ints;
+    if fixes_prefix(g, prefix) {
+      acc' = acc.push(g);
+    };
+  }.acc
+}
+
+/// Adds the image of [x] under each generator to the orbit flags and the queue.
+///
+/// ## Params
+/// - [stab]: Stabilizer generators.
+/// - [x]: Vertex being expanded.
+/// - [orb]: Orbit membership flags.
+/// - [queue]: Breadth-first queue.
+///
+/// ## Returns
+/// `(orbit flags, queue)` after the expansion.
+local expand_orbit(stab: [[int]], x: int, orb: [bool], queue: [int]) -> ([bool], [int]) {
+  no_ints: [int] = [];
+  st = loop i {
+    initial .o = orb;
+    initial .q = queue;
+    while i < stab.len;
+    g = stab[i] else #outOfBounds -> no_ints;
+    y = g[x] else #outOfBounds -> -1;
+    // An out-of-range image counts as already present.
+    seen = o[y] else #outOfBounds -> true;
+    if !seen {
+      o' = set_bool(o, y, true);
+      q' = q.push(y);
+    };
+  };
+  (st.o, st.q)
+}
+
+/// Computes the orbit of [seeds] under the group generated by [stab].
+///
+/// ## Params
+/// - [seeds]: Starting vertices.
+/// - [stab]: Generators.
+/// - [k]: Number of SCC vertices.
+///
+/// ## Returns
+/// Per-vertex orbit membership flags.
+local orbit_closure(seeds: [int], stab: [[int]], k: int) -> [bool] {
+  init = loop i {
+    initial .orb = fill_bools(k, false);
+    initial .q: [int] = [];
+    while i < seeds.len;
+    u = seeds[i] else #outOfBounds -> -1;
+    seen = orb[u] else #outOfBounds -> true;
+    if !seen {
+      orb' = set_bool(orb, u, true);
+      q' = q.push(u);
+    };
+  };
+  loop {
+    initial .orb = init.orb;
+    initial .q = init.q;
+    initial .head = 0;
+    while head < q.len;
+    x = q[head] else #outOfBounds -> -1;
+    (orb2, q2) = expand_orbit(stab, x, orb, q);
+    orb' = orb2;
+    q' = q2;
+    head' = head + 1;
+  }.orb
+}
+
+/// Marks as pruned every choice in the orbit of the explored choices under the generators that fix
+/// [fixed_prefix].
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_canon.rs::SearchFrame::prune_with_stabilizer`. The pass is skipped
+/// when neither the generator count nor the explored count changed since the last pass.
+///
+/// ## Params
+/// - [frame]: Search frame.
+/// - [gens]: Automorphism generators found so far.
+/// - [fixed_prefix]: Individualized vertices above [frame].
+/// - [k]: Number of SCC vertices.
+///
+/// ## Returns
+/// Updated frame.
+prune_with_stabilizer(frame: SearchFrame, gens: [[int]], fixed_prefix: [int], k: int) -> SearchFrame {
+  if frame.explored.len == 0 || gens.len == 0 { frame } else if frame.last_gen_count == gens.len
+    && frame.last_explored_len == frame.explored.len { frame } else {
+    f1 = frame with { last_gen_count = gens.len, last_explored_len = frame.explored.len };
+    stab = stabilizer_gens(gens, fixed_prefix);
+    if stab.len == 0 { f1 } else {
+      in_orb = orbit_closure(f1.explored, stab, k);
+      pruned = loop i {
+        initial .acc = f1.pruned;
+        while i < f1.choices.len;
+        c = f1.choices[i] else #outOfBounds -> -1;
+        hit = in_orb[c] else #outOfBounds -> false;
+        if hit {
+          acc' = set_bool(acc, i, true);
+        };
+      }.acc;
+      f1 with { pruned = pruned }
+    }
+  }
+}
+
+/// Moves the first vertex of [perm] after position `0` that also appears in `frame.choices[1..]` to choice
+/// position `1`, and marks the frame reordered.
+///
+/// Mirrors the swap loop of `crates/zed-zir/src/hash/scc_canon.rs::CanonSearch::maybe_reorder_root_next`.
+/// Putting the first refinement neighbor of `choices[0]` next lets cyclic symmetries find the `+1` rotation
+/// generator on the second leaf.
+///
+/// ## Params
+/// - [frame]: Root frame.
+/// - [perm]: Vertex order of the first leaf.
+///
+/// ## Returns
+/// Reordered frame.
+reorder_after_first(frame: SearchFrame, perm: [int]) -> SearchFrame {
+  ch = frame.choices;
+  // Find the position in `choices[1..]` of the earliest matching `perm[1..]` vertex.
+  found = loop j {
+    initial .pos = -1;
+    while pos < 0 && j + 1 < perm.len;
+    cand = perm[j + 1] else #outOfBounds -> -1;
+    pos' = loop c {
+      initial .at = -1;
+      while at < 0 && c + 1 < ch.len;
+      x = ch[c + 1] else #outOfBounds -> -1;
+      if x == cand {
+        at' = c + 1;
+      };
+    }.at;
+  }.pos;
+  if found < 0 { frame with { reordered = true } } else {
+    c1 = ch[1] else #outOfBounds -> 0;
+    cf = ch[found] else #outOfBounds -> 0;
+    p1 = frame.pruned[1] else #outOfBounds -> false;
+    pf = frame.pruned[found] else #outOfBounds -> false;
+    new_ch = set_int(set_int(ch, 1, cf), found, c1);
+    new_pr = set_bool(set_bool(frame.pruned, 1, pf), found, p1);
+    frame with { choices = new_ch, pruned = new_pr, reordered = true }
+  }
+}

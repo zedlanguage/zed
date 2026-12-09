@@ -1,0 +1,369 @@
+//! Per-node soundness checks for `zir.share_verify`, mirroring `verify_node`, `verify_prim`, `verify_lambda`,
+//! `verify_direct_apply`, and `verify_indirect_apply` in `crates/zed-zir/src/share_verify_nodes.rs`. The
+//! control-flow checks live in `zir.share_verify_ctrl` and the context in `zir.share_verify_ctx`.
+//!
+//! Every check returns the first [ShareError](share_error.zed) it finds, in the Rust visiting order.
+//!
+//! Mirrors: crates/zed-zir/src/share_verify_nodes.rs
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import zir.share.{share_mode_is_local, share_mode_is_shared};
+
+import zir.share_else.{else_catch_hub};
+
+import zir.share_error.{CallShareErr, ClosureShareErr, ContainerShareErr, ControlFlowShareErr, ShareError};
+
+import zir.share_graph_walk.{OptLambdaIdx, OptNodeId};
+
+import zir.share_prim.{prim_slot_aliases};
+
+import zir.share_verify_ctx.{
+  ShareCheck,
+  VerifyCtx,
+  verify_is_ok,
+  verify_mode,
+  verify_require_ctrl_eq,
+  verify_require_shared,
+  verify_same_mode,
+  verify_tail_from,
+};
+
+import zir.share_verify_ctrl.{
+  verify_else_handle,
+  verify_gamma,
+  verify_par_bool,
+  verify_par_or_dag,
+  verify_port_call,
+  verify_region_at,
+  verify_theta,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Dispatches one node to its kind-specific check (Rust `verify_node`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Node handle.
+/// - [rid]: Region containing the node.
+/// - [kind]: Node kind.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` when the node is sound.
+///
+/// ## Fails
+/// The first [ShareError](share_error.zed) for this node.
+verify_node(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck = match kind {
+  #prim(op) -> verify_prim(c, nid, rid, op, ins, outs),
+  #loadParam(index) -> match verify_region_at(c.m, rid) {
+    #some(reg) -> if index >= 0 && index < reg.params.len && outs.len > 0 {
+      verify_require_ctrl_eq(c, nid, rid, get_int(reg.params, index, -1), get_int(outs, 0, -1))
+    } else { #ok },
+    #none -> #ok,
+  },
+  #lambda(body, param_count, _) -> verify_lambda(c, nid, rid, body, param_count, ins, outs),
+  #apply(target) -> match target {
+    #direct(fid) -> verify_direct_apply(c, nid, fid, ins, outs),
+    #indirect -> verify_indirect_apply(c, nid, ins, outs),
+  },
+  #gamma(branches) -> verify_gamma(c, nid, rid, branches, ins, outs),
+  #parBool(_, full_scan, branches) -> verify_par_bool(c, nid, rid, full_scan, branches, ins, outs),
+  #parFork(_, _, _, _) -> verify_par_or_dag(c, nid, rid, kind, ins, outs),
+  #dagSchedule(_, _, _) -> verify_par_or_dag(c, nid, rid, kind, ins, outs),
+  #theta(body) -> verify_theta(c, nid, rid, body, ins, outs),
+  #elseHandle(body, arms, default_arm) -> verify_else_handle(c, nid, rid, body, arms, default_arm, ins, outs),
+  #portCall(_, op) -> verify_port_call(c, nid, rid, op, ins, outs),
+  #constVal(_) -> #ok,
+  #returnNode -> #ok,
+};
+
+/// Checks primitive slot aliasing and the `atomWrap` catch-hub link (Rust `verify_prim`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Node handle.
+/// - [rid]: Region containing the node.
+/// - [op]: Primitive operation.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// `#ok` when the node is sound.
+///
+/// ## Fails
+/// `#containerShareMismatch` for the first aliasing slot with a different mode, then
+/// `#controlFlowShareMismatch` against the enclosing catch hub.
+local verify_prim(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  op: PrimOp,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck = if outs.len == 0 { #ok } else {
+  out = get_int(outs, 0, -1);
+  r1 = loop slot {
+    initial r: ShareCheck = #ok;
+    while slot < ins.len && verify_is_ok(r);
+    inp = get_int(ins, slot, -1);
+    if prim_slot_aliases(c.m, op, ins, out, slot) && !verify_same_mode(c, inp, out) {
+      r' = #err(#containerShareMismatch(ContainerShareErr(node: nid, slot:, input: inp, output: out)));
+    };
+    r
+  };
+  is_wrap = match op { #atomWrap(_) -> true, _ -> false };
+  eh: OptNodeId = if is_wrap then (c.meta.enclosing_else[rid] else #outOfBounds -> #none) else #none;
+  // The reported node is the enclosing `ElseHandle`, as in the Rust code.
+  if !verify_is_ok(r1) { r1 } else {
+    match eh {
+      #none -> #ok,
+      #some(eh_nid) -> match else_catch_hub(c.m, eh_nid) {
+        #none -> #ok,
+        #some(hub) -> if verify_same_mode(c, out, hub) { #ok } else {
+          #err(#controlFlowShareMismatch(ControlFlowShareErr(node: eh_nid, region: rid, lhs: out, rhs: hub)))
+        },
+      },
+    }
+  }
+};
+
+/// Builds a closure mismatch error.
+///
+/// ## Params
+/// - [nid]: Lambda node.
+/// - [lhs]: First value.
+/// - [rhs]: Second value.
+/// - [reason]: Failure reason.
+///
+/// ## Returns
+/// `#err(#closureShareMismatch(..))`.
+local closure_err(nid: NodeId, lhs: ValueId, rhs: ValueId, reason: Utf8String) -> ShareCheck = #err(
+  #closureShareMismatch(ClosureShareErr(node: nid, lhs:, rhs:, reason:)),
+);
+
+/// Checks a lambda against its enclosing lambda, parallel body, formal parameters, captures, and results
+/// (Rust `verify_lambda`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Lambda node.
+/// - [rid]: Region containing the node.
+/// - [body]: Lambda body.
+/// - [param_count]: Formal parameter count.
+/// - [ins]: Captured values.
+/// - [outs]: Node outputs (closure value first).
+///
+/// ## Returns
+/// `#ok` when the closure is sound.
+///
+/// ## Fails
+/// `#closureShareMismatch` or `#unpromotedEscape`.
+local verify_lambda(
+  c: VerifyCtx,
+  nid: NodeId,
+  rid: RegionId,
+  body: RegionId,
+  param_count: int,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck = match verify_region_at(c.m, body) {
+  #none -> #ok,
+  #some(breg) -> if outs.len == 0 { #ok } else {
+    lam_val = get_int(outs, 0, -1);
+    parent_idx: OptLambdaIdx = c.meta.region_lambda[rid] else #outOfBounds -> #none;
+    parent_val: #none | #some(ValueId) = match parent_idx {
+      #some(pi) -> match c.meta.lambdas[pi] { #outOfBounds -> #none, p -> p.val },
+      #none -> #none,
+    };
+    nested_local = match parent_val {
+      #some(pv) -> share_mode_is_shared(verify_mode(c, pv)) && share_mode_is_local(verify_mode(c, lam_val)),
+      #none -> false,
+    };
+    pv0 = match parent_val { #some(pv) -> pv, #none -> -1 };
+    if nested_local {
+      closure_err(nid, pv0, lam_val, "shared enclosing lambda contains Local nested lambda")
+    } else {
+      r1 = if c.roots.parallel_regions.contains(body) {
+        verify_require_shared(c, body, #some(nid), lam_val, "lambda with parallel body")
+      } else { #ok };
+      if !verify_is_ok(r1) then r1 else verify_lambda_slots(
+        c,
+        nid,
+        lam_val,
+        breg.params,
+        breg.results,
+        param_count,
+        ins,
+      )
+    }
+  },
+};
+
+/// Checks a closure value against its formal parameters, captures, and results (the loops of
+/// `verify_lambda`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Lambda node.
+/// - [lam_val]: Closure value.
+/// - [params]: Body parameters (formals then captures).
+/// - [results]: Body results.
+/// - [param_count]: Formal parameter count.
+/// - [ins]: Captured values.
+///
+/// ## Returns
+/// `#ok` when every slot agrees.
+///
+/// ## Fails
+/// The first `#closureShareMismatch`.
+local verify_lambda_slots(
+  c: VerifyCtx,
+  nid: NodeId,
+  lam_val: ValueId,
+  params: [ValueId],
+  results: [ValueId],
+  param_count: int,
+  ins: [ValueId],
+) -> ShareCheck {
+  formals = loop k {
+    initial r: ShareCheck = #ok;
+    while k < param_count && k < params.len && verify_is_ok(r);
+    fp = get_int(params, k, -1);
+    if !verify_same_mode(c, lam_val, fp) {
+      r' = closure_err(nid, lam_val, fp, "lambda closure and formal parameter share modes disagree");
+    };
+    r
+  };
+  caps = loop j {
+    initial r = formals;
+    while j < ins.len && verify_is_ok(r);
+    cap = get_int(ins, j, -1);
+    cp = get_int(params, param_count + j, -1);
+    r' = if share_mode_is_shared(verify_mode(c, lam_val)) && share_mode_is_local(verify_mode(c, cap)) {
+      closure_err(nid, lam_val, cap, "shared lambda captures Local value")
+    } else if param_count + j < params.len && !verify_same_mode(c, cap, cp) {
+      closure_err(nid, cap, cp, "lambda capture input and body param share modes disagree")
+    } else { #ok };
+    r
+  };
+  loop k {
+    initial r = caps;
+    while k < results.len && verify_is_ok(r);
+    res = get_int(results, k, -1);
+    if !verify_same_mode(c, lam_val, res) {
+      r' = closure_err(nid, lam_val, res, "lambda closure and result share modes disagree");
+    };
+    r
+  }
+}
+
+/// Checks a direct call's arguments against callee parameters, then outputs against callee results (Rust
+/// `verify_direct_apply`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Call node.
+/// - [fid]: Callee.
+/// - [ins]: Arguments.
+/// - [outs]: Call outputs.
+///
+/// ## Returns
+/// `#ok` when every pair agrees.
+///
+/// ## Fails
+/// The first `#callShareMismatch`.
+local verify_direct_apply(
+  c: VerifyCtx,
+  nid: NodeId,
+  fid: int,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck {
+  body = match c.m.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+  match verify_region_at(c.m, body) {
+    #none -> #ok,
+    #some(fbody) -> match call_zip(c, nid, fid, ins, fbody.params) {
+      #err(e) -> #err(e),
+      #ok -> call_zip(c, nid, fid, outs, fbody.results),
+    },
+  }
+}
+
+/// Checks caller and callee values pairwise for equal modes.
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Call node.
+/// - [fid]: Callee.
+/// - [xs]: Caller values.
+/// - [ys]: Callee values.
+///
+/// ## Returns
+/// `#ok` when every pair agrees.
+///
+/// ## Fails
+/// The first `#callShareMismatch`.
+local call_zip(c: VerifyCtx, nid: NodeId, fid: int, xs: [ValueId], ys: [ValueId]) -> ShareCheck = loop k {
+  initial r: ShareCheck = #ok;
+  while k < xs.len && k < ys.len && verify_is_ok(r);
+  a = get_int(xs, k, -1);
+  b = get_int(ys, k, -1);
+  if !verify_same_mode(c, a, b) {
+    r' = #err(#callShareMismatch(CallShareErr(node: nid, callee: fid, caller_val: a, callee_val: b)));
+  };
+  r
+};
+
+/// Checks that an indirect call's callee value has the mode of every argument and output (Rust
+/// `verify_indirect_apply`).
+///
+/// ## Params
+/// - [c]: Verification context.
+/// - [nid]: Call node.
+/// - [ins]: Callee then arguments.
+/// - [outs]: Call outputs.
+///
+/// ## Returns
+/// `#ok` when all modes agree.
+///
+/// ## Fails
+/// The first `#closureShareMismatch`.
+local verify_indirect_apply(
+  c: VerifyCtx,
+  nid: NodeId,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareCheck = if ins.len == 0 { #ok } else {
+  callee = get_int(ins, 0, -1);
+  args = verify_tail_from(ins, 1);
+  r1 = loop k {
+    initial r: ShareCheck = #ok;
+    while k < args.len && verify_is_ok(r);
+    arg = get_int(args, k, -1);
+    if !verify_same_mode(c, arg, callee) {
+      r' = closure_err(nid, callee, arg, "indirect apply callee and argument share modes disagree");
+    };
+    r
+  };
+  loop k {
+    initial r = r1;
+    while k < outs.len && verify_is_ok(r);
+    out = get_int(outs, k, -1);
+    if !verify_same_mode(c, out, callee) {
+      r' = closure_err(nid, callee, out, "indirect apply callee and result share modes disagree");
+    };
+    r
+  }
+};

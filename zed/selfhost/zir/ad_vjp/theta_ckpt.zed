@@ -1,0 +1,393 @@
+//! Bounded-slot (`<= max_slots`) Griewank-Walther binomial Revolve (`step_hint`) and Stumm-Walther online
+//! binomial forward checkpointing for RVSDG `Theta` loops, plus direct `step_vjp` helper allocation
+//! (`zed/selfhost/zir/ad_vjp/theta_ckpt.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/theta_ckpt.rs 1-to-1; the update-step `Gamma` branch builders live in
+//! [zir.ad_vjp.theta_ckpt_branch].
+
+import zir.builder.{ParamSpec, param_spec_typed};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ad_vjp.builder.{
+  vb_begin_function,
+  vb_create_region,
+  vb_emit_apply,
+  vb_emit_const_ty,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_emit_theta,
+  vb_set_region_results,
+};
+
+import zir.ad_vjp.cotan.{cotan_type_for, pack_tuple_values, packed_tuple_type, unpack_tuple_values};
+
+import zir.ad_vjp.ctrl_flow.{vjp_primal_zir_type};
+
+import zir.ad_vjp.state.{
+  FwdRegionState,
+  ThetaCkptInfo,
+  ThetaPrimalStepJob,
+  ThetaVjpStepJob,
+  VjpState,
+  fwd_primal,
+  fwd_record_pb,
+  fwd_record_primal,
+  theta_info_map_set,
+  vjp_fresh_helper_sym,
+  vjp_orig_ty,
+  vjp_push_job,
+};
+
+import zir.ad_vjp.theta_ckpt_online.{emit_online_binomial_update};
+
+import zir.ad_vjp.theta_ckpt_branch.{build_hint_step_branch, build_online_step_branch};
+
+import zir.ad_vjp.theta_revolve.{CkptTypes, ensure_revolve_helpers};
+
+import zir.ad_vjp.types.{vjp_config_not_diff_atom};
+
+import span.types.{Span};
+
+import zir.arr.{OptInt};
+
+/// Allocates the direct `step_vjp(s_packed, bar_packed) -> next_bar_packed` helper and schedules its
+/// `#vjpStep` worklist job.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_body]: original `ThetaBody` `RegionId`.
+/// - [state_orig_tys]: original loop-carried state [ZirType]s.
+/// - [state_vjp_tys]: VJP-lowered loop-carried state [ZirType]s.
+/// - [state_ty]: packed state [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, step_vjp_fid)`.
+alloc_theta_vjp_helper(
+  st: VjpState,
+  orig_body: int,
+  state_orig_tys: [ZirType],
+  state_vjp_tys: [ZirType],
+  state_ty: ZirType,
+  span: Span,
+) -> (VjpState, int) {
+  nd = vjp_config_not_diff_atom(st.config);
+  state_ctys = loop i {
+    initial .out: [ZirType] = [];
+    while i < state_orig_tys.len;
+    t = state_orig_tys[i] else #outOfBounds -> #unit;
+    out' = out.push(cotan_type_for(t, st.slice_has_kinks, nd));
+  }.out;
+  bar_ty = packed_tuple_type(state_ctys);
+  sn = vjp_fresh_helper_sym(st);
+  fo = vb_begin_function(
+    sn[0].builder,
+    sn[1],
+    [param_spec_typed(#none, state_ty), param_spec_typed(#none, bar_ty)],
+    false,
+    span,
+  );
+  job = #theta(
+    #vjpStep(
+      ThetaVjpStepJob(
+        orig_rid: orig_body,
+        dst_rid: fo.body,
+        s_packed_param: fo.params[0] else #outOfBounds -> 0,
+        bar_packed_param: fo.params[1] else #outOfBounds -> 0,
+        state_orig_tys:,
+        state_vjp_tys:,
+      ),
+    ),
+  );
+  (vjp_push_job(sn[0] with { builder = fo.b }, job), fo.fid)
+}
+
+/// Allocates `step_primal` + `step_vjp` helpers and emits the bounded-slot binomial checkpointing forward
+/// `Theta` loop.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [fwd]: active [FwdRegionState].
+/// - [nid]: original `Theta` `NodeId`.
+/// - [orig_body]: original `ThetaBody` `RegionId`.
+/// - [inputs]: original loop-carried input `ValueId`s.
+/// - [outputs]: original loop-carried output `ValueId`s.
+/// - [max_slots]: maximum simultaneous checkpoints (`>= 1`).
+/// - [step_hint]: optional static trip-count hint.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, FwdRegionState)`.
+fwd_theta_checkpointed(
+  st: VjpState,
+  fwd: FwdRegionState,
+  nid: int,
+  orig_body: int,
+  inputs: [int],
+  outputs: [int],
+  max_slots: int,
+  step_hint: OptInt,
+  span: Span,
+) -> (VjpState, FwdRegionState) {
+  nd = vjp_config_not_diff_atom(st.config);
+  state_orig_tys = loop i {
+    initial .out: [ZirType] = [];
+    while i < inputs.len;
+    out' = out.push(vjp_orig_ty(st, inputs[i] else #outOfBounds -> 0));
+  }.out;
+  state_vjp_tys = loop i {
+    initial .out: [ZirType] = [];
+    while i < state_orig_tys.len;
+    t = state_orig_tys[i] else #outOfBounds -> #unit;
+    out' = out.push(vjp_primal_zir_type(t, st.slice_has_kinks, nd));
+  }.out;
+  state_ty = packed_tuple_type(state_vjp_tys);
+  hlp = alloc_ckpt_helpers(st, orig_body, state_orig_tys, state_vjp_tys, state_ty, span);
+  rev_pair = ensure_revolve_helpers(hlp[0], span);
+  ckpt_ty: ZirType = #tuple([#int, state_ty]);
+  ckpts_ty: ZirType = #array(ckpt_ty);
+  eff_hint: OptInt = match step_hint { #some(t) -> if t >= 2 then #some(t) else #none, #none -> #none };
+  cty = CkptTypes(state_ty:, ckpt_ty:, ckpts_ty:, max_slots:, step_hint: eff_hint, revolve: rev_pair[1]);
+  init_vals = loop i {
+    initial .out: [int] = [];
+    while i < inputs.len;
+    out' = out.push(fwd_primal(fwd, inputs[i] else #outOfBounds -> 0));
+  }.out;
+  pk = pack_tuple_values(rev_pair[0].builder, fwd.dst_rid, init_vals, state_vjp_tys, span);
+  th = emit_ckpt_fwd_theta(rev_pair[0] with { builder = pk.b }, fwd.dst_rid, pk.val, cty, hlp[1], span);
+  th_outs = th[1];
+  unp = unpack_tuple_values(
+    th[0].builder,
+    fwd.dst_rid,
+    th_outs[0] else #outOfBounds -> 0,
+    state_vjp_tys,
+    span,
+  );
+  rec = loop i {
+    initial .cur_st = th[0] with { builder = unp.b };
+    initial .cur_fwd = fwd;
+    while i < outputs.len && i < unp.vals.len;
+    p = fwd_record_primal(
+      cur_st,
+      cur_fwd,
+      outputs[i] else #outOfBounds -> 0,
+      unp.vals[i] else #outOfBounds -> 0,
+    );
+    cur_st' = p[0];
+    cur_fwd' = p[1];
+  };
+  bundle_ty: ZirType = #tuple([#int, ckpts_ty]);
+  bundle = vb_emit_prim_ty(
+    rec.cur_st.builder,
+    fwd.dst_rid,
+    #tupleMake,
+    [th_outs[1] else #outOfBounds -> 0, th_outs[3] else #outOfBounds -> 0],
+    bundle_ty,
+    span,
+  );
+  fwd2 = fwd_record_pb(rec.cur_fwd, nid, bundle.val);
+  info = #checkpointed(ThetaCkptInfo(max_slots:, state_ty:, step_primal_fid: hlp[1], step_vjp_fid: hlp[2]));
+  st2 = rec.cur_st with {
+    builder = bundle.b,
+    theta_infos = theta_info_map_set(rec.cur_st.theta_infos, nid, info),
+    stats = rec.cur_st.stats with {
+      theta_loops_checkpointed = rec.cur_st.stats.theta_loops_checkpointed + 1,
+    },
+  };
+  (st2, fwd2)
+}
+
+/// Allocates both `step_primal` and `step_vjp` helpers for a checkpointed `Theta` loop.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_body]: original `ThetaBody` `RegionId`.
+/// - [state_orig_tys]: original state types.
+/// - [state_vjp_tys]: VJP-lowered state types.
+/// - [state_ty]: packed state type.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(updated_state, step_primal_fid, step_vjp_fid)`.
+local alloc_ckpt_helpers(
+  st: VjpState,
+  orig_body: int,
+  state_orig_tys: [ZirType],
+  state_vjp_tys: [ZirType],
+  state_ty: ZirType,
+  span: Span,
+) -> (VjpState, int, int) {
+  sn = vjp_fresh_helper_sym(st);
+  fo = vb_begin_function(sn[0].builder, sn[1], [param_spec_typed(#none, state_ty)], false, span);
+  pjob = #theta(
+    #primalStep(
+      ThetaPrimalStepJob(
+        orig_rid: orig_body,
+        dst_rid: fo.body,
+        packed_param: fo.params[0] else #outOfBounds -> 0,
+        state_orig_tys:,
+        state_vjp_tys:,
+      ),
+    ),
+  );
+  st1 = vjp_push_job(sn[0] with { builder = fo.b }, pjob);
+  vjp = alloc_theta_vjp_helper(st1, orig_body, state_orig_tys, state_vjp_tys, state_ty, span);
+  (vjp[0], fo.fid, vjp[1])
+}
+
+/// Emits the forward `Theta` loop maintaining `(state, t, next_save, ckpts)` with `ckpts.len <= max_slots`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [dst_rid]: destination enclosing `RegionId`.
+/// - [s_init]: initial packed loop state `ValueId`.
+/// - [cty]: immutable [CkptTypes].
+/// - [step_primal_fid]: pure-primal step helper `FuncId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, theta_outputs)`.
+local emit_ckpt_fwd_theta(
+  st: VjpState,
+  dst_rid: int,
+  s_init: int,
+  cty: CkptTypes,
+  step_primal_fid: int,
+  span: Span,
+) -> (VjpState, [int]) {
+  z0 = vb_emit_const_ty(st.builder, dst_rid, #int(0), #int, span);
+  ns_pair = match cty.step_hint {
+    #some(t_hint) -> if cty.max_slots >= 2 {
+      th_v = vb_emit_const_ty(z0.b, dst_rid, #int(t_hint), #int, span);
+      c_v = vb_emit_const_ty(th_v.b, dst_rid, #int(cty.max_slots), #int, span);
+      dc = vb_emit_apply(
+        c_v.b,
+        dst_rid,
+        #direct(cty.revolve.delta_fn),
+        [th_v.val, c_v.val],
+        [edge_fact_typed(#int)],
+        span,
+      );
+      (dc.b, dc.vals[0] else #outOfBounds -> z0.val)
+    } else { (z0.b, z0.val) },
+    #none -> (z0.b, z0.val),
+  };
+  ckpt0 = vb_emit_prim_ty(ns_pair[0], dst_rid, #tupleMake, [z0.val, s_init], cty.ckpt_ty, span);
+  ckpts0 = vb_emit_prim_ty(ckpt0.b, dst_rid, #arrayMake, [ckpt0.val], cty.ckpts_ty, span);
+  fb = build_ckpt_fwd_body(st with { builder = ckpts0.b }, cty, step_primal_fid, span);
+  th = vb_emit_theta(
+    fb[0].builder,
+    dst_rid,
+    fb[1],
+    [s_init, z0.val, ns_pair[1], ckpts0.val],
+    [
+      edge_fact_typed(cty.state_ty),
+      edge_fact_typed(#int),
+      edge_fact_typed(#int),
+      edge_fact_typed(cty.ckpts_ty),
+    ],
+    span,
+  );
+  (fb[0] with { builder = th.b }, th.vals)
+}
+
+/// Builds the forward `ThetaBody` stepping primal state and conditionally updating checkpoints.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [cty]: immutable [CkptTypes].
+/// - [step_primal_fid]: pure-primal step helper `FuncId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, fwd_body_rid)`.
+local build_ckpt_fwd_body(st: VjpState, cty: CkptTypes, step_primal_fid: int, span: Span) -> (VjpState, int) {
+  specs = [
+    param_spec_typed(#none, cty.state_ty),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, cty.ckpts_ty),
+  ];
+  rb = vb_create_region(st.builder, #thetaBody, specs);
+  bp0 = rb.params[0] else #outOfBounds -> 0;
+  bp1 = rb.params[1] else #outOfBounds -> 0;
+  bp2 = rb.params[2] else #outOfBounds -> 0;
+  bp3 = rb.params[3] else #outOfBounds -> 0;
+  step_ret_ty: ZirType = #tuple([#bool, cty.state_ty]);
+  so = vb_emit_apply(rb.b, rb.rid, #direct(step_primal_fid), [bp0], [edge_fact_typed(step_ret_ty)], span);
+  so0 = so.vals[0] else #outOfBounds -> 0;
+  pred = vb_emit_prim_ty(so.b, rb.rid, #tupleGet(0), [so0], #bool, span);
+  next_s = vb_emit_prim_ty(pred.b, rb.rid, #tupleGet(1), [so0], cty.state_ty, span);
+  one = vb_emit_const_ty(next_s.b, rb.rid, #int(1), #int, span);
+  next_t = vb_emit_prim_ty(one.b, rb.rid, #add, [bp1, one.val], #int, span);
+  upd = if cty.max_slots <= 1 { (st with { builder = next_t.b }, bp2, bp3) } else {
+    emit_ckpt_update_if_cont(
+      st with { builder = next_t.b },
+      rb.rid,
+      pred.val,
+      [next_t.val, next_s.val, bp2, bp3],
+      cty,
+      span,
+    )
+  };
+  b1 = vb_set_region_results(upd[0].builder, rb.rid, [pred.val, next_s.val, next_t.val, upd[1], upd[2]]);
+  (upd[0] with { builder = b1 }, rb.rid)
+}
+
+/// Guards checkpoint insertion on `pred == true` so the final exit state is not needlessly stored.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [parent]: enclosing `ThetaBody` `RegionId`.
+/// - [pred]: continue predicate `ValueId`.
+/// - [fwd_args]: `[next_t, next_s, next_save, ckpts]` values.
+/// - [cty]: immutable [CkptTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(updated_state, next_save, next_ckpts)`.
+local emit_ckpt_update_if_cont(
+  st: VjpState,
+  parent: int,
+  pred: int,
+  fwd_args: [int],
+  cty: CkptTypes,
+  span: Span,
+) -> (VjpState, int, int) {
+  g_specs: [ParamSpec] = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, cty.state_ty),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, cty.ckpts_ty),
+  ];
+  out_facts: [EdgeFact] = [edge_fact_typed(#int), edge_fact_typed(cty.ckpts_ty)];
+  r_skip = vb_create_region(st.builder, #gammaBranch, g_specs);
+  b1 = vb_set_region_results(
+    r_skip.b,
+    r_skip.rid,
+    [r_skip.params[2] else #outOfBounds -> 0, r_skip.params[3] else #outOfBounds -> 0],
+  );
+  r_do = vb_create_region(b1, #gammaBranch, g_specs);
+  dp0 = r_do.params[0] else #outOfBounds -> 0;
+  dp1 = r_do.params[1] else #outOfBounds -> 0;
+  dp2 = r_do.params[2] else #outOfBounds -> 0;
+  dp3 = r_do.params[3] else #outOfBounds -> 0;
+  do_res: (VjpState, [int]) = match cty.step_hint {
+    #some(t_hint) -> {
+      th_v = vb_emit_const_ty(r_do.b, r_do.rid, #int(t_hint), #int, span);
+      in_h = vb_emit_prim_ty(th_v.b, r_do.rid, #lt, [dp0, th_v.val], #bool, span);
+      onl = build_online_step_branch(st with { builder = in_h.b }, g_specs, cty, span);
+      hnt = build_hint_step_branch(onl[0], g_specs, out_facts, t_hint, cty, span);
+      ig = vb_emit_gamma(hnt[0].builder, r_do.rid, in_h.val, r_do.params, [onl[1], hnt[1]], out_facts, span);
+      (hnt[0] with { builder = ig.b }, ig.vals)
+    },
+    #none -> {
+      nc = emit_online_binomial_update(st with { builder = r_do.b }, r_do.rid, dp0, dp1, dp3, cty, span);
+      (nc[0], [dp2, nc[1]])
+    },
+  };
+  b2 = vb_set_region_results(do_res[0].builder, r_do.rid, do_res[1]);
+  g = vb_emit_gamma(b2, parent, pred, fwd_args, [r_skip.rid, r_do.rid], out_facts, span);
+  (do_res[0] with { builder = g.b }, g.vals[0] else #outOfBounds -> 0, g.vals[1] else #outOfBounds -> 0)
+}

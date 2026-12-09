@@ -1,0 +1,244 @@
+//! Function and primal math-helper pre-declaration passes for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/ctrl_predeclare.zed`).
+//!
+//! Mirrors `predeclare_math_clones` and `predeclare_jvp_funcs` from `crates/zed-zir/src/ad_jvp/ctrl.rs`
+//! 1-to-1, allocating every cloned helper and differentiated top-level JVP function signature before draining
+//! the region worklist so mutually recursive or out-of-order direct calls resolve in a single pass.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/ctrl.rs.
+
+import zir.ad_jvp.carrier.{tangent_zir_type};
+
+import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
+
+import zir.ad_jvp.jvp_emit.{jb_begin_function};
+
+import zir.ad_jvp.math_wrap.{populate_math_wrapper_func};
+
+import zir.ad_jvp.shared.{
+  MathCatalogEntry,
+  attach_not_diff_atom,
+  is_differentiable_zir_type,
+  jvp_math_catalog_lookup_func,
+  jvp_math_op_idx,
+};
+
+import zir.ad_jvp.state.{
+  DualRegionJob,
+  JvpState,
+  StateRes,
+  VerbatimRegionJob,
+  jvp_is_func_in_kinky,
+  jvp_is_func_kinky,
+  jvp_record_clone_val,
+  jvp_record_dual,
+};
+
+import zir.ad_jvp.types.{
+  ImpureNodeErr,
+  JvpError,
+  TangentVal,
+  jvp_config_not_diff_atom,
+  jvp_math_catalog_iter_funcs,
+};
+
+import zir.arr.{OptInt, set_opt_int};
+
+import zir.builder.{ParamSpec, param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{FuncDef, Region, ValueDef, ZirModule, zir_edge_fact};
+
+import intern.interner.{SymId, sym_id};
+
+import span.types.{span_synthetic};
+
+/// Returns the optional debug name `SymId` of SSA value [vid] in [src].
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [vid]: candidate `ValueId`.
+///
+/// ## Returns
+/// `ValueDef.name` or `#none` when out of bounds.
+local value_debug_name(src: ZirModule, vid: int) -> #none | #some(SymId) = if vid >= 0
+  && vid < src.values.len {
+  vd = src.values[vid] else #outOfBounds -> ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+  vd.name
+} else { #none };
+
+/// Predeclares one non-`min`/`max` math helper clone and queues its verbatim body.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [entry]: sorted [MathCatalogEntry].
+///
+/// ## Returns
+/// Updated [JvpState].
+local predeclare_one_math_clone(st: JvpState, entry: MathCatalogEntry) -> JvpState {
+  is_mm = match entry.op { #min -> true, #max -> true, _ -> false };
+  if is_mm || entry.func < 0 || entry.func >= st.src.funcs.len { st } else {
+    fdef = st.src.funcs[entry.func]
+      else #outOfBounds -> FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    if fdef.body < 0 || fdef.body >= st.src.regions.len { st } else {
+      body_reg: Region = st.src.regions[fdef.body]
+        else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
+      specs = loop j {
+        initial .out: [ParamSpec] = [];
+        while j < body_reg.params.len;
+        pv = body_reg.params[j] else #outOfBounds -> 0;
+        ef = match zir_edge_fact(st.src, pv) { #none -> edge_fact_unknown(), #some(f) -> f };
+        out' = out.push(ParamSpec(name: value_debug_name(st.src, pv), fact: ef));
+      }.out;
+      bf = jb_begin_function(st.builder, fdef.name, specs, false, fdef.span);
+      clone_fid = bf[1];
+      clone_body = bf[2];
+      clone_params = bf[3];
+      st1 = st with {
+        builder = bf[0],
+        math_primal_clones = set_opt_int(st.math_primal_clones, jvp_math_op_idx(entry.op), #some(clone_fid)),
+        math_orig_to_clone = set_opt_int(st.math_orig_to_clone, entry.func, #some(clone_fid)),
+      };
+      st2 = loop j {
+        initial .cur = st1;
+        while j < body_reg.params.len && j < clone_params.len;
+        op = body_reg.params[j] else #outOfBounds -> 0;
+        dp = clone_params[j] else #outOfBounds -> 0;
+        cur' = jvp_record_clone_val(cur, op, dp);
+      }.cur;
+      job = VerbatimRegionJob(orig_rid: fdef.body, dst_rid: clone_body);
+      st2 with { worklist = st2.worklist.push(#verbatim(job)) }
+    }
+  }
+}
+
+/// Predeclares verbatim primal clones for non-`min`/`max` elementary math helpers.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl.rs::predeclare_math_clones` 1-to-1.
+///
+/// ## Params
+/// - [st]: initial [JvpState].
+///
+/// ## Returns
+/// Updated [JvpState] with math helper clones queued on `worklist`.
+predeclare_math_clones(st: JvpState) -> JvpState {
+  entries = jvp_math_catalog_iter_funcs(st.config.math);
+  loop i {
+    initial .cur = st;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> MathCatalogEntry(func: -1, op: #sin);
+    cur' = predeclare_one_math_clone(cur, e);
+  }.cur
+}
+
+/// Builds `[primal_specs.., tangent_specs..]` and per-param tangent types for one function.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_params]: original function parameter `ValueId`s.
+/// - [in_kinky]: `true` when caller kinks may enter this function.
+///
+/// ## Returns
+/// Pair `(all_specs, param_tan_tys)`.
+local build_jvp_func_specs(st: JvpState, orig_params: [int], in_kinky: bool) -> ([ParamSpec], [ZirType]) {
+  nd = jvp_config_not_diff_atom(st.config);
+  p_specs = loop j {
+    initial .out: [ParamSpec] = [];
+    while j < orig_params.len;
+    pv = orig_params[j] else #outOfBounds -> 0;
+    f0 = match zir_edge_fact(st.src, pv) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    fact = f0 with { ty = dualize_primal_zir_type(f0.ty, st.slice_has_kinks, nd) };
+    out' = out.push(ParamSpec(name: value_debug_name(st.src, pv), fact:));
+  }.out;
+  built = loop j {
+    initial .specs = p_specs;
+    initial .param_tan_tys: [ZirType] = [];
+    while j < orig_params.len;
+    pv = orig_params[j] else #outOfBounds -> 0;
+    ty = match zir_edge_fact(st.src, pv) { #none -> #unknown, #some(ef) -> ef.ty };
+    tty0 = tangent_zir_type(ty);
+    tty = if in_kinky then attach_not_diff_atom(tty0, nd) else tty0;
+    param_tan_tys' = param_tan_tys.push(tty);
+    specs' = specs.push(param_spec_typed(#none, tty));
+  };
+  (built.specs, built.param_tan_tys)
+}
+
+/// Predeclares dual JVP functions for every `FuncId` in [target_funcs].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl.rs::predeclare_jvp_funcs` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [target_funcs]: sorted target `FuncId`s.
+///
+/// ## Returns
+/// [StateRes].
+predeclare_jvp_funcs(st: JvpState, target_funcs: [int]) -> StateRes {
+  res = loop i {
+    initial .cur = st;
+    initial .failed = false;
+    initial .err: JvpError = #impureNode(ImpureNodeErr(node: 0, purity: #impure));
+    while i < target_funcs.len && !failed;
+    orig_fid = target_funcs[i] else #outOfBounds -> -1;
+    match predeclare_one_jvp_func(cur, orig_fid) {
+      #ok(next_st) -> {
+        cur' = next_st;
+      },
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+    };
+  };
+  if res.failed then #err(res.err) else #ok(res.cur)
+}
+
+/// Predeclares one top-level JVP function, binds its dual parameters, and schedules its body.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_fid]: source `FuncId`.
+///
+/// ## Returns
+/// [StateRes].
+local predeclare_one_jvp_func(st: JvpState, orig_fid: int) -> StateRes = if orig_fid < 0
+  || orig_fid >= st.src.funcs.len { #ok(st) } else {
+  fdef = st.src.funcs[orig_fid]
+    else #outOfBounds -> FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  if fdef.body < 0 || fdef.body >= st.src.regions.len { #ok(st) } else {
+    orig_body: Region = st.src.regions[fdef.body]
+      else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
+    built = build_jvp_func_specs(st, orig_body.params, jvp_is_func_in_kinky(st, orig_fid));
+    bf = jb_begin_function(st.builder, fdef.name, built[0], fdef.exported, fdef.span);
+    jvp_fid = bf[1];
+    jvp_body = bf[2];
+    jvp_params = bf[3];
+    st1 = st with {
+      builder = bf[0],
+      func_map = set_opt_int(st.func_map, orig_fid, #some(jvp_fid)),
+      stats = st.stats with { funcs_transformed = st.stats.funcs_transformed + 1 },
+    };
+    m = orig_body.params.len;
+    st2 = loop j {
+      initial .cur = st1;
+      while j < m && m + j < jvp_params.len;
+      orig_p = orig_body.params[j] else #outOfBounds -> 0;
+      orig_ty = match zir_edge_fact(cur.src, orig_p) { #none -> #unknown, #some(ef) -> ef.ty };
+      tan_ty = built[1][j] else #outOfBounds -> #unit;
+      p_vid = jvp_params[j] else #outOfBounds -> 0;
+      t_vid = jvp_params[m + j] else #outOfBounds -> 0;
+      tan: TangentVal = if is_differentiable_zir_type(orig_ty) then #val(t_vid) else #unit;
+      cur' = jvp_record_dual(cur, orig_p, p_vid, tan, tan_ty);
+    }.cur;
+    match jvp_math_catalog_lookup_func(st2.config.math, orig_fid) {
+      #some(math_op) -> populate_math_wrapper_func(st2, orig_fid, math_op, jvp_body, jvp_params, fdef.span),
+      #none -> {
+        may_kink = jvp_is_func_kinky(st2, orig_fid);
+        job = DualRegionJob(orig_rid: fdef.body, jvp_rid: jvp_body, mode: #function(may_kink));
+        #ok(st2 with { worklist = st2.worklist.push(#dual(job)) })
+      },
+    }
+  }
+};

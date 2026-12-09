@@ -1,0 +1,260 @@
+//! Reverse-mode `#linearTape` lowering for `Theta` loops (`zed/selfhost/zir/ad_vjp/theta_linear.zed`).
+//!
+//! Mirrors `fwd_theta_linear`, `rev_theta_linear`, and `build_linear_rev_body` in
+//! `crates/zed-zir/src/ad_vjp/theta.rs` 1-to-1; split out of `theta.zed` to keep each file under the size
+//! limit.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/theta.rs.
+
+import zir.builder.{ParamSpec, param_spec_typed};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ad_vjp.builder.{
+  vb_create_region,
+  vb_emit_apply,
+  vb_emit_const_ty,
+  vb_emit_prim_ty,
+  vb_emit_theta,
+  vb_expect_1,
+  vb_set_region_results,
+};
+
+import zir.ad_vjp.cotan.{
+  CotanMap,
+  cotan_map_add_contrib,
+  cotan_map_get,
+  cotan_type_for,
+  materialize_cotan,
+  pack_tuple_values,
+  packed_tuple_type,
+  unpack_tuple_values,
+};
+
+import zir.ad_vjp.ctrl_flow.{vjp_primal_zir_type};
+
+import zir.ad_vjp.state.{
+  FwdRegionState,
+  RevCtx,
+  ThetaLinearBodyJob,
+  ThetaLinearInfo,
+  VjpState,
+  fwd_primal,
+  fwd_record_pb,
+  fwd_record_primal,
+  theta_info_map_set,
+  vjp_orig_ty,
+  vjp_push_job,
+};
+
+import zir.ad_vjp.theta_ckpt.{alloc_theta_vjp_helper};
+
+import zir.ad_vjp.types.{vjp_config_not_diff_atom};
+
+import span.types.{Span};
+
+/// Forward pass for `#linearTape` `Theta`: appends packed input states to a persistent array tape.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [fwd]: active [FwdRegionState].
+/// - [nid]: original `Theta` `NodeId`.
+/// - [orig_body]: original `ThetaBody` `RegionId`.
+/// - [inputs]: loop-carried input `ValueId`s.
+/// - [outputs]: loop-carried output `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, FwdRegionState)`.
+fwd_theta_linear(
+  st: VjpState,
+  fwd: FwdRegionState,
+  nid: int,
+  orig_body: int,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> (VjpState, FwdRegionState) {
+  nd = vjp_config_not_diff_atom(st.config);
+  state_orig_tys = loop i {
+    initial .out: [ZirType] = [];
+    while i < inputs.len;
+    out' = out.push(vjp_orig_ty(st, inputs[i] else #outOfBounds -> 0));
+  }.out;
+  state_vjp_tys = loop i {
+    initial .out: [ZirType] = [];
+    while i < state_orig_tys.len;
+    t = state_orig_tys[i] else #outOfBounds -> #unit;
+    out' = out.push(vjp_primal_zir_type(t, st.slice_has_kinks, nd));
+  }.out;
+  state_ty = packed_tuple_type(state_vjp_tys);
+  tape_ty: ZirType = #array(state_ty);
+  vjp_h = alloc_theta_vjp_helper(st, orig_body, state_orig_tys, state_vjp_tys, state_ty, span);
+  specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < state_vjp_tys.len;
+    t = state_vjp_tys[i] else #outOfBounds -> #unit;
+    out' = out.push(param_spec_typed(#none, t));
+  }.out.push(param_spec_typed(#none, tape_ty));
+  rb = vb_create_region(vjp_h[0].builder, #thetaBody, specs);
+  job = #theta(
+    #linearBody(
+      ThetaLinearBodyJob(orig_rid: orig_body, dst_rid: rb.rid, dst_params: rb.params, state_vjp_tys:),
+    ),
+  );
+  st1 = vjp_push_job(vjp_h[0] with { builder = rb.b }, job);
+  init_tape = vb_emit_prim_ty(st1.builder, fwd.dst_rid, #arrayMake, [], tape_ty, span);
+  inits = loop i {
+    initial .out: [int] = [];
+    while i < inputs.len;
+    out' = out.push(fwd_primal(fwd, inputs[i] else #outOfBounds -> 0));
+  }.out.push(init_tape.val);
+  out_facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < state_vjp_tys.len;
+    t = state_vjp_tys[i] else #outOfBounds -> #unit;
+    fs' = fs.push(edge_fact_typed(t));
+  }.fs.push(edge_fact_typed(tape_ty));
+  th = vb_emit_theta(init_tape.b, fwd.dst_rid, rb.rid, inits, out_facts, span);
+  k = outputs.len;
+  rec = loop i {
+    initial .cur_st = st1 with { builder = th.b };
+    initial .cur_fwd = fwd;
+    while i < k && i < th.vals.len;
+    p = fwd_record_primal(
+      cur_st,
+      cur_fwd,
+      outputs[i] else #outOfBounds -> 0,
+      th.vals[i] else #outOfBounds -> 0,
+    );
+    cur_st' = p[0];
+    cur_fwd' = p[1];
+  };
+  fwd2 = if k < th.vals.len { fwd_record_pb(rec.cur_fwd, nid, th.vals[k] else #outOfBounds -> 0) } else {
+    rec.cur_fwd
+  };
+  info = #linear(ThetaLinearInfo(state_ty:, step_vjp_fid: vjp_h[1]));
+  st2 = rec.cur_st with {
+    theta_infos = theta_info_map_set(rec.cur_st.theta_infos, nid, info),
+    stats = rec.cur_st.stats with { theta_loops_linear = rec.cur_st.stats.theta_loops_linear + 1 },
+  };
+  (st2, fwd2)
+}
+
+/// Reverse pass for `#linearTape` `Theta`: pops saved step states in LIFO order calling `step_vjp`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rcx]: active [RevCtx].
+/// - [nid]: original `Theta` `NodeId`.
+/// - [inputs]: original loop-carried input `ValueId`s.
+/// - [outputs]: original loop-carried output `ValueId`s.
+/// - [tape_in]: recorded persistent array tape `ValueId`.
+/// - [state_ty]: packed state [ZirType].
+/// - [step_vjp_fid]: direct `step_vjp` helper `FuncId`.
+/// - [cotans]: active [CotanMap].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+rev_theta_linear(
+  st: VjpState,
+  rcx: RevCtx,
+  nid: int,
+  inputs: [int],
+  outputs: [int],
+  tape_in: int,
+  state_ty: ZirType,
+  step_vjp_fid: int,
+  cotans: CotanMap,
+  span: Span,
+) -> (VjpState, CotanMap) {
+  nd = vjp_config_not_diff_atom(st.config);
+  state_ctys = loop i {
+    initial .out: [ZirType] = [];
+    while i < inputs.len;
+    out' = out.push(
+      cotan_type_for(vjp_orig_ty(st, inputs[i] else #outOfBounds -> 0), st.slice_has_kinks, nd),
+    );
+  }.out;
+  bar_ty = packed_tuple_type(state_ctys);
+  tape_ty: ZirType = #array(state_ty);
+  mat_bars = loop i {
+    initial .cur_b = st.builder;
+    initial .out: [int] = [];
+    while i < outputs.len && i < state_ctys.len;
+    ov = outputs[i] else #outOfBounds -> 0;
+    cty = state_ctys[i] else #outOfBounds -> #unit;
+    got = cotan_map_get(cotans, ov);
+    m = materialize_cotan(cur_b, rcx.rev_rid, got[0], cty, span);
+    cur_b' = m.b;
+    out' = out.push(m.val);
+  };
+  pk = pack_tuple_values(mat_bars.cur_b, rcx.rev_rid, mat_bars.out, state_ctys, span);
+  rb = build_linear_rev_body(st with { builder = pk.b }, nid, state_ty, bar_ty, tape_ty, step_vjp_fid, span);
+  th = vb_emit_theta(
+    rb[0].builder,
+    rcx.rev_rid,
+    rb[1],
+    [pk.val, tape_in],
+    [edge_fact_typed(bar_ty), edge_fact_typed(tape_ty)],
+    span,
+  );
+  unp = unpack_tuple_values(th.b, rcx.rev_rid, th.vals[0] else #outOfBounds -> pk.val, state_ctys, span);
+  acc = loop i {
+    initial .cur_st = rb[0] with { builder = unp.b };
+    initial .cur_c = cotans;
+    while i < inputs.len && i < unp.vals.len && i < state_ctys.len;
+    step = cotan_map_add_contrib(
+      cur_c,
+      cur_st,
+      rcx.rev_rid,
+      inputs[i] else #outOfBounds -> 0,
+      #val(unp.vals[i] else #outOfBounds -> 0),
+      state_ctys[i] else #outOfBounds -> #unit,
+      span,
+    );
+    cur_st' = step[0];
+    cur_c' = step[1];
+  };
+  (acc.cur_st, acc.cur_c)
+}
+
+/// Builds the linear reverse `ThetaBody` popping one `s_t` per iteration until `tape` is empty.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [nid]: original `Theta` `NodeId`.
+/// - [state_ty]: packed state [ZirType].
+/// - [bar_ty]: packed cotangent [ZirType].
+/// - [tape_ty]: `#array(state_ty)`.
+/// - [step_vjp_fid]: direct `step_vjp` helper `FuncId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, rev_body_rid)`.
+local build_linear_rev_body(
+  st: VjpState,
+  nid: int,
+  state_ty: ZirType,
+  bar_ty: ZirType,
+  tape_ty: ZirType,
+  step_vjp_fid: int,
+  span: Span,
+) -> (VjpState, int) {
+  specs = [param_spec_typed(#none, bar_ty), param_spec_typed(#none, tape_ty)];
+  rb = vb_create_region(st.builder, #thetaBody, specs);
+  bp0 = rb.params[0] else #outOfBounds -> 0;
+  bp1 = rb.params[1] else #outOfBounds -> 0;
+  pop_ty: ZirType = #tuple([tape_ty, state_ty]);
+  popped = vb_emit_prim_ty(rb.b, rb.rid, #arrayPop, [bp1], pop_ty, span);
+  tp_prev = vb_emit_prim_ty(popped.b, rb.rid, #tupleGet(0), [popped.val], tape_ty, span);
+  s_t = vb_emit_prim_ty(tp_prev.b, rb.rid, #tupleGet(1), [popped.val], state_ty, span);
+  call = vb_emit_apply(s_t.b, rb.rid, #direct(step_vjp_fid), [s_t.val, bp0], [edge_fact_typed(bar_ty)], span);
+  nb = vb_expect_1(call.b, call.vals, nid, "theta linear step_vjp output");
+  rem_len = vb_emit_prim_ty(nb.b, rb.rid, #arrayLen, [tp_prev.val], #int, span);
+  z0 = vb_emit_const_ty(rem_len.b, rb.rid, #int(0), #int, span);
+  cont = vb_emit_prim_ty(z0.b, rb.rid, #gt, [rem_len.val, z0.val], #bool, span);
+  b1 = vb_set_region_results(cont.b, rb.rid, [cont.val, nb.val, tp_prev.val]);
+  (st with { builder = b1 }, rb.rid)
+}

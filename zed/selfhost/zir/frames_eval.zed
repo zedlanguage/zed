@@ -1,0 +1,485 @@
+//! Pure reference evaluator for [FrameWindowPlan] (`R4-01b/frame-ring`).
+//!
+//! Mirrors the reference half of `crates/zed-zir/src/frames_eval.rs` in pure `SyntaxMode::DotAssign`: the
+//! shared input/output records, the sentinel and step-bound checks, and the exact mathematical evaluator
+//! [eval_frame_plan_ref]. The lowered-ZIR parity runner lives in `zir.frames_eval_lowered`.
+//!
+//! Mirrors: crates/zed-zir/src/frames_eval.rs
+
+import zir.frames.{FrameAccessSite, FrameWindowPlan};
+
+import zir.frames_eval_vm.{eval_err, wrap_i64};
+
+import zir.frames_validate_err.{FramePlanError};
+
+import zir.theta.{ThetaRetentionSpec, theta_retention_covers_lookback, theta_step_count_min_steps};
+
+import ds.id.{set_int};
+
+import num.int.{I64_MAX};
+
+import zir.arr.{slice_ints};
+
+/// Execution input shared by [eval_frame_plan_ref] and `eval_lowered_frame_zir`.
+///
+/// ## Fields
+/// - [n_steps]: Total loop iterations requested.
+/// - [init_seed]: Initial integer seed (`var[v]` starts at `init_seed + v`).
+/// - [break_at]: Optional 0-based step index at which a `break;` checkpoint fires before committing.
+/// - [sentinels]: Preloaded negative boundary sentinels per variable, oldest first, ending at frame `-1`.
+/// - [slice_k]: Trailing slice count evaluated via `snapshot_fn`.
+struct FrameEvalInput {
+  n_steps: int,
+  init_seed: int,
+  break_at: #none | #some(int),
+  sentinels: [[int]],
+  slice_k: int,
+}
+
+/// Scalar, slice, or `#outOfBounds` outcome returned by one [FrameAccessSite].
+///
+/// ## Variants
+/// - [#int]: Integer loaded from the frame window or sentinel store.
+/// - [#slice]: Bounded trailing history slice (`#sliceLastK`).
+/// - [#outOfBounds]: Out-of-window access.
+type FrameEvalVal = #int(int) | #slice([int]) | #outOfBounds;
+
+/// Deterministic parity output produced by both evaluators.
+///
+/// ## Fields
+/// - [total_committed]: Count of unbroken step-body updates committed before loop exit.
+/// - [frames_len]: Total frame count, including the final broken frame when `break;` fires.
+/// - [latest]: Latest committed value per variable (initial seed values if nothing committed).
+/// - [retained_histories]: Retained chronological history per variable (empty for `#inPlaceZero`).
+/// - [access_results]: Output for every planned [FrameAccessSite].
+/// - [snapshot_slices]: Trailing `slice_k` slice per variable.
+struct FrameEvalResult {
+  total_committed: int,
+  frames_len: int,
+  latest: [int],
+  retained_histories: [[int]],
+  access_results: [FrameEvalVal],
+  snapshot_slices: [[int]],
+}
+
+/// Clamps [n] to `i64::MAX`, matching Rust `i64::try_from(n).unwrap_or(i64::MAX)`.
+///
+/// ## Params
+/// - [n]: Non-negative integer.
+///
+/// ## Returns
+/// `min(n, i64::MAX)`.
+clamp_to_i64(n: int) -> int {
+  if n > I64_MAX then I64_MAX else n
+}
+
+/// Returns the sentinel row for variable [v], or an empty row when absent.
+///
+/// ## Params
+/// - [sentinels]: Per-variable sentinel table.
+/// - [v]: Variable slot.
+///
+/// ## Returns
+/// `sentinels[v]`, or `[]`.
+sentinel_row(sentinels: [[int]], v: int) -> [int] {
+  empty: [int] = [];
+  sentinels[v] else #outOfBounds -> empty
+}
+
+/// Returns the lookback distance an elided static guard must cover for [site], if any.
+///
+/// ## Params
+/// - [site]: Planned access site.
+///
+/// ## Returns
+/// `#some(dist)` for statically proved lookbacks, otherwise `#none`.
+local required_sentinel_dist(site: FrameAccessSite) -> #none | #some(int) {
+  match site.bounds {
+    #runtimeGuarded -> #none,
+    #staticallyProved -> match site.kind {
+      #relativeLookback(dist) -> #some(dist),
+      #dynamicLookback(max_window) -> #some(max_window),
+      #absoluteIndex(_) -> #none,
+      #sliceLastK(_) -> #none,
+    },
+  }
+}
+
+/// Checks that every statically elided lookback has enough preloaded boundary sentinels.
+///
+/// ## Params
+/// - [plan]: Frame window plan.
+/// - [input]: Execution input.
+///
+/// ## Returns
+/// `#ok` when every elided lookback is covered.
+///
+/// ## Fails
+/// - `#err(#eval(..))` when some variable has fewer sentinels than an elided lookback needs.
+validate_eval_sentinels(plan: FrameWindowPlan, input: FrameEvalInput) -> #ok | #err(FramePlanError) {
+  def_site = plan.access_sites[0]
+    else #outOfBounds -> FrameAccessSite(
+      var_slot: 0,
+      kind: #absoluteIndex(0),
+      bounds: #runtimeGuarded,
+      min_step_at_site: 0,
+      span: plan.span,
+    );
+  short = loop i {
+    initial .bad = false;
+    while i < plan.access_sites.len && !bad;
+    site = plan.access_sites[i] else #outOfBounds -> def_site;
+    match required_sentinel_dist(site) {
+      #none -> {
+        bad' = false;
+      },
+      #some(dist) -> {
+        // Saturating `dist - min_step_at_site`.
+        need = if dist > site.min_step_at_site then dist - site.min_step_at_site else 0;
+        provided = sentinel_row(input.sentinels, site.var_slot).len;
+        bad' = provided < need;
+      },
+    };
+  }.bad;
+  if short { #err(eval_err("insufficient preloaded boundary sentinels for elided lookback")) } else { #ok }
+}
+
+/// Checks [input] against the plan's guaranteed minimum and exact constant step counts.
+///
+/// ## Params
+/// - [plan]: Frame window plan.
+/// - [input]: Execution input.
+///
+/// ## Returns
+/// `#ok` when `n_steps` lies in the plan's admissible range.
+///
+/// ## Fails
+/// - `#err(#eval(..))` when `n_steps` is below the guaranteed minimum or above an exact constant count.
+validate_eval_step_bound(plan: FrameWindowPlan, input: FrameEvalInput) -> #ok | #err(FramePlanError) {
+  if !plan.has_break_checkpoints && input.n_steps < theta_step_count_min_steps(plan.step_count) {
+    #err(eval_err("n_steps is below plan guaranteed minimum steps"))
+  } else if plan.has_break_checkpoints { #ok } else {
+    match plan.step_count {
+      #exactConst(exact) -> if input.n_steps > exact {
+        #err(eval_err("n_steps exceeds plan exact constant step count"))
+      } else { #ok },
+      _ -> #ok,
+    }
+  }
+}
+
+/// Runs both input checks in order (sentinels first, then step bound).
+///
+/// ## Params
+/// - [plan]: Frame window plan.
+/// - [input]: Execution input.
+///
+/// ## Returns
+/// `#ok` when both checks pass.
+///
+/// ## Fails
+/// - The first `#err(FramePlanError)` from [validate_eval_sentinels] or [validate_eval_step_bound].
+validate_eval_input(plan: FrameWindowPlan, input: FrameEvalInput) -> #ok | #err(FramePlanError) {
+  match validate_eval_sentinels(plan, input) {
+    #err(e) -> #err(e),
+    #ok -> validate_eval_step_bound(plan, input),
+  }
+}
+
+/// Returns the last `min(k, xs.len)` elements of [xs].
+///
+/// ## Params
+/// - [xs]: Chronological history.
+/// - [k]: Requested trailing count.
+///
+/// ## Returns
+/// Trailing slice of [xs].
+trailing_slice(xs: [int], k: int) -> [int] {
+  take = if k < xs.len then k else xs.len;
+  slice_ints(xs, xs.len - take, xs.len)
+}
+
+/// Pure mathematical reference evaluator implementing exact [FrameWindowPlan] semantics.
+///
+/// ## Params
+/// - [plan]: Frame window plan.
+/// - [input]: Execution input.
+///
+/// ## Returns
+/// Reference [FrameEvalResult].
+///
+/// ## Fails
+/// - `#err(FramePlanError)` from [validate_eval_input].
+eval_frame_plan_ref(plan: FrameWindowPlan, input: FrameEvalInput) -> FrameEvalResult | #err(FramePlanError) {
+  match validate_eval_input(plan, input) {
+    #err(e) -> #err(e),
+    #ok -> {
+      st = run_ref_steps(plan, input);
+      def_site = FrameAccessSite(
+        var_slot: 0,
+        kind: #absoluteIndex(0),
+        bounds: #runtimeGuarded,
+        min_step_at_site: 0,
+        span: plan.span,
+      );
+      // Evaluate every planned site against the final frame count.
+      access_results = loop i {
+        initial .out: [FrameEvalVal] = [];
+        while i < plan.access_sites.len;
+        site = plan.access_sites[i] else #outOfBounds -> def_site;
+        out' = out.push(eval_ref_access_site(plan, site, st.frames_len, st.rings, input.sentinels));
+      }.out;
+      empty: [int] = [];
+      snapshot_slices = loop v {
+        initial .out: [[int]] = [];
+        while v < st.rings.len;
+        ring = st.rings[v] else #outOfBounds -> empty;
+        out' = out.push(trailing_slice(ring, input.slice_k));
+      }.out;
+      FrameEvalResult(
+        total_committed: st.total_committed,
+        frames_len: st.frames_len,
+        latest: st.latest,
+        retained_histories: st.rings,
+        access_results:,
+        snapshot_slices:,
+      )
+    },
+  }
+}
+
+/// Appends [val] to [ring] under [retention], trimming bounded rings to their capacity.
+///
+/// ## Params
+/// - [ring]: Owned chronological history.
+/// - [val]: Newly committed value.
+/// - [retention]: Variable retention policy.
+///
+/// ## Returns
+/// Updated history.
+push_var_ring(ring: [int], val: int, retention: ThetaRetentionSpec) -> [int] {
+  match retention {
+    #inPlaceZero -> ring,
+    #fullHistory -> ring.push(val),
+    #fixedRing(cap) -> trim_ring(ring.push(val), cap),
+    #boundedHistory(cap) -> trim_ring(ring.push(val), cap),
+  }
+}
+
+/// Drops the oldest entries of [ring] until at most [cap] remain.
+///
+/// ## Params
+/// - [ring]: Chronological history.
+/// - [cap]: Retained frame capacity.
+///
+/// ## Returns
+/// [ring] when `ring.len <= cap`, else its last [cap] entries.
+local trim_ring(ring: [int], cap: int) -> [int] {
+  if ring.len > cap { slice_ints(ring, ring.len - cap, ring.len) } else { ring }
+}
+
+/// Replaces row [idx] of [tbl] with [row] without an `RC=2` copy.
+///
+/// ## Params
+/// - [tbl]: Owned per-variable history table.
+/// - [idx]: Row index.
+/// - [row]: Replacement row.
+///
+/// ## Returns
+/// Updated table, or [tbl] unchanged when [idx] is out of range.
+local set_ring(tbl: [[int]], idx: int, row: [int]) -> [[int]] {
+  empty_tbl: [[int]] = [];
+  if idx < 0 || idx >= tbl.len { tbl } else { tbl.set(idx, row) else #outOfBounds -> empty_tbl }
+}
+
+/// Carried reference-evaluator state `(total_committed, frames_len, latest, rings)`.
+///
+/// ## Fields
+/// - [total_committed]: Committed step count.
+/// - [frames_len]: Frame count including a final broken frame.
+/// - [latest]: Latest value per variable.
+/// - [rings]: Retained history per variable.
+struct RefSteps { total_committed: int, frames_len: int, latest: [int], rings: [[int]] }
+
+/// Pushes the current latest value of every variable into its ring (the final broken frame).
+///
+/// ## Params
+/// - [plan]: Frame window plan.
+/// - [latest]: Latest value per variable.
+/// - [rings]: Owned history table.
+///
+/// ## Returns
+/// Updated history table.
+local push_break_frame(plan: FrameWindowPlan, latest: [int], rings: [[int]]) -> [[int]] {
+  empty: [int] = [];
+  loop v {
+    initial .rs = rings;
+    while v < plan.vars.len;
+    // `v < vars.len`, so the fallback retention is never used.
+    ret: ThetaRetentionSpec = match plan.vars[v] { #outOfBounds -> #inPlaceZero, var -> var.retention };
+    lat = latest[v] else #outOfBounds -> 0;
+    row = rs[v] else #outOfBounds -> empty;
+    // Clear the slot first so `row` is uniquely held when pushed.
+    cleared = set_ring(rs, v, empty);
+    rs' = set_ring(cleared, v, push_var_ring(row, lat, ret));
+  }.rs
+}
+
+/// Commits one unbroken step `t`, advancing every variable by `(t + 1) + (v + 1)` with wrapping.
+///
+/// ## Params
+/// - [plan]: Frame window plan.
+/// - [t]: 0-based step index.
+/// - [st]: Owned carried state.
+///
+/// ## Returns
+/// State after the step body; counters are updated by the caller.
+local commit_ref_step(plan: FrameWindowPlan, t: int, st: RefSteps) -> RefSteps {
+  empty: [int] = [];
+  next_t = clamp_to_i64(t + 1);
+  res = loop v {
+    initial .lat = st.latest;
+    initial .rs = st.rings;
+    while v < plan.vars.len;
+    ret: ThetaRetentionSpec = match plan.vars[v] { #outOfBounds -> #inPlaceZero, var -> var.retention };
+    delta = wrap_i64(next_t + clamp_to_i64(v + 1));
+    old_v = lat[v] else #outOfBounds -> 0;
+    next_v = wrap_i64(old_v + delta);
+    lat' = set_int(lat, v, next_v);
+    row = rs[v] else #outOfBounds -> empty;
+    cleared = set_ring(rs, v, empty);
+    rs' = set_ring(cleared, v, push_var_ring(row, next_v, ret));
+  };
+  st with { latest = res.lat, rings = res.rs }
+}
+
+/// Runs the reference step loop, honoring an optional `break;` checkpoint.
+///
+/// ## Params
+/// - [plan]: Frame window plan.
+/// - [input]: Execution input.
+///
+/// ## Returns
+/// Final [RefSteps].
+run_ref_steps(plan: FrameWindowPlan, input: FrameEvalInput) -> RefSteps {
+  v_count = plan.vars.len;
+  latest0 = loop v {
+    initial .out: [int] = [];
+    while v < v_count;
+    out' = out.push(wrap_i64(input.init_seed + clamp_to_i64(v)));
+  }.out;
+  rings0 = loop v {
+    initial .out: [[int]] = [];
+    while v < v_count;
+    empty: [int] = [];
+    out' = out.push(empty);
+  }.out;
+  init = RefSteps(total_committed: 0, frames_len: 0, latest: latest0, rings: rings0);
+  loop t {
+    initial .st = init;
+    initial .stop = false;
+    while t < input.n_steps && !stop;
+    hit = match input.break_at { #none -> false, #some(b) -> plan.has_break_checkpoints && b == t };
+    if hit {
+      // Record the final broken frame carrying pre-step values, then exit.
+      rs = push_break_frame(plan, st.latest, st.rings);
+      st' = st with { rings = rs, frames_len = st.total_committed + 1 };
+      stop' = true;
+    } else {
+      stepped = commit_ref_step(plan, t, st);
+      st' = stepped with {
+        total_committed = stepped.total_committed + 1,
+        frames_len = stepped.total_committed + 1,
+      };
+    };
+  }.st
+}
+
+/// Loads a negative-frame sentinel `neg` frames before frame `0`, or `#outOfBounds`.
+///
+/// ## Params
+/// - [sents]: Variable sentinel row, oldest first.
+/// - [neg]: Distance before frame `0` (`1` is frame `-1`).
+///
+/// ## Returns
+/// `#int(sents[len - neg])` when `0 < neg <= len`, else `#outOfBounds`.
+local load_sentinel(sents: [int], neg: int) -> FrameEvalVal {
+  if neg > 0 && neg <= sents.len {
+    v = sents[sents.len - neg] else #outOfBounds -> 0;
+    #int(v)
+  } else { #outOfBounds }
+}
+
+/// Resolves a lookback of [dist] frames against [ring] and the sentinel row.
+///
+/// ## Params
+/// - [covers]: Whether the retention policy keeps [dist] frames.
+/// - [ring]: Retained history.
+/// - [dist]: Lookback distance.
+/// - [total]: Total frame count.
+/// - [sents]: Sentinel row.
+///
+/// ## Returns
+/// The loaded value or `#outOfBounds`.
+local lookback_value(covers: bool, ring: [int], dist: int, total: int, sents: [int]) -> FrameEvalVal {
+  if covers && ring.len >= dist {
+    v = ring[ring.len - dist] else #outOfBounds -> 0;
+    #int(v)
+  } else if total < dist { load_sentinel(sents, dist - total) } else { #outOfBounds }
+}
+
+/// Evaluates one planned access site against the reference histories.
+///
+/// ## Params
+/// - [plan]: Frame window plan.
+/// - [site]: Access site.
+/// - [total_committed]: Total frame count (`frames_len`).
+/// - [rings]: Retained histories.
+/// - [sentinels]: Sentinel table.
+///
+/// ## Returns
+/// The site's [FrameEvalVal].
+eval_ref_access_site(
+  plan: FrameWindowPlan,
+  site: FrameAccessSite,
+  total_committed: int,
+  rings: [[int]],
+  sentinels: [[int]],
+) -> FrameEvalVal {
+  v = site.var_slot;
+  empty: [int] = [];
+  ring = rings[v] else #outOfBounds -> empty;
+  sents = sentinel_row(sentinels, v);
+  match plan.vars[v] {
+    #outOfBounds -> #outOfBounds,
+    var -> match site.kind {
+      #relativeLookback(dist) -> lookback_value(
+        theta_retention_covers_lookback(var.retention, dist),
+        ring,
+        dist,
+        total_committed,
+        sents,
+      ),
+      #absoluteIndex(gen_index) -> {
+        // Saturating window start `total - ring.len`.
+        win_start = if total_committed > ring.len then total_committed - ring.len else 0;
+        if gen_index >= win_start && gen_index < total_committed {
+          x = ring[gen_index - win_start] else #outOfBounds -> 0;
+          #int(x)
+        } else { #outOfBounds }
+      },
+      #sliceLastK(k) -> #slice(trailing_slice(ring, k)),
+      #dynamicLookback(max_window) -> {
+        rem = total_committed mod max_window else #divByZero -> 0;
+        dyn_k = 1 + rem;
+        lookback_value(
+          theta_retention_covers_lookback(var.retention, dyn_k),
+          ring,
+          dyn_k,
+          total_committed,
+          sents,
+        )
+      },
+    },
+  }
+}

@@ -1,0 +1,329 @@
+//! Per-SCC solver of §2.4.1 untouched-parameter summaries.
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes.rs
+//!
+//! Holds `OutcomeCtx`, `solve_scc_outcomes`, `intersect_untouched`, `seed_recursive_scc`,
+//! `is_owned_rc_param`, and `compute_func_untouched`; `analyze_outcomes` and the summary queries live in
+//! `rc_outcomes`. Function summaries are a dense array indexed by function id, like Rust `DenseMap`.
+
+import ds.bitset.{BitSet, bitset_insert, bitset_intersect_with, bitset_is_empty, bitset_with_capacity};
+
+import intern.interner.{SymId, sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.ir.{FuncDef, ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.rc_borrow.{BorrowPlan, borrow_plan_func_params, value_needs_rc};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_liveness.tree_build.{def_empty_region};
+
+import zir.rc_outcomes_atoms.{
+  AtomSet,
+  CallGraphSccs,
+  SccWorklist,
+  call_graph_sccs_enqueue_intra_scc_callers,
+  call_graph_sccs_is_component_recursive,
+  scc_worklist_pop,
+  scc_worklist_push,
+};
+
+import zir.rc_outcomes_row.{eval_param_row_region};
+
+import zir.rc_outcomes_row_steps.{RowEvalCtx};
+
+import zir.rc_outcomes_types.{FuncOutcomeSummary, func_outcome_summary_empty};
+
+import zir.rc_restitute_plan.core.{modes_slot_owned};
+
+/// Read-only inputs shared by every SCC solve.
+///
+/// ## Fields
+/// - [m]: Target [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [borrows]: Inferred [BorrowPlan].
+/// - [region_atoms]: Region atom table, indexed by region id.
+/// - [call_sccs]: Condensed [CallGraphSccs].
+struct OutcomeCtx {
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  borrows: BorrowPlan,
+  region_atoms: [AtomSet],
+  call_sccs: CallGraphSccs,
+}
+
+/// Solves the untouched-parameter summaries of one SCC.
+///
+/// A non-recursive SCC is evaluated once per member. A recursive SCC is seeded optimistically and then shrunk
+/// by a monotone greatest-fixed-point worklist: each update only clears `(tag, param)` bits of the finite
+/// seed, so it terminates without an iteration cap.
+///
+/// ## Params
+/// - [ctx]: Shared [OutcomeCtx].
+/// - [scc_id]: SCC index.
+/// - [comp]: SCC member function ids.
+/// - [worklist]: Reusable [SccWorklist].
+/// - [funcs]: Function summaries, indexed by function id.
+///
+/// ## Returns
+/// Updated `(worklist, funcs)`.
+solve_scc_outcomes(
+  ctx: OutcomeCtx,
+  scc_id: int,
+  comp: [FuncId],
+  worklist: SccWorklist,
+  funcs: [FuncOutcomeSummary],
+) -> (SccWorklist, [FuncOutcomeSummary]) {
+  if !call_graph_sccs_is_component_recursive(ctx.call_sccs, comp) {
+    out = loop k {
+      initial .fs = funcs;
+      while k < comp.len;
+      fid = get_int(comp, k, -1);
+      next_map = compute_func_untouched(ctx, fs, fid);
+      if fid >= 0 && fid < fs.len {
+        cur = fs[fid] else #outOfBounds -> func_outcome_summary_empty();
+        fs' = fs.set(fid, cur with { untouched_by_tag = next_map }) else #outOfBounds -> [];
+      };
+    }.fs;
+    (worklist, out)
+  } else {
+    seeded = seed_recursive_scc(ctx.m, ctx.borrows, comp, funcs);
+    wl0 = loop k {
+      initial .w = worklist;
+      while k < comp.len;
+      w' = scc_worklist_push(w, get_int(comp, k, -1));
+    }.w;
+    res = loop {
+      initial .w = wl0;
+      initial .fs = seeded;
+      initial busy = true;
+      while busy;
+      (w1, popped) = scc_worklist_pop(w);
+      match popped {
+        #none -> {
+          busy' = false;
+          w' = w1;
+        },
+        #some(fid) -> {
+          next_map = compute_func_untouched(ctx, fs, fid);
+          (fs2, changed) = intersect_func_untouched(fs, fid, next_map);
+          fs' = fs2;
+          w' = if changed then call_graph_sccs_enqueue_intra_scc_callers(
+            ctx.call_sccs,
+            fid,
+            scc_id,
+            w1,
+          ) else w1;
+        },
+      };
+    };
+    (res.w, res.fs)
+  }
+}
+
+/// Intersects the stored `untouched_by_tag` of [fid] with [next_map] (Rust `funcs.get_mut(fid)` followed by
+/// [intersect_untouched]).
+///
+/// ## Params
+/// - [funcs]: Function summaries.
+/// - [fid]: Function id.
+/// - [next_map]: Freshly computed table.
+///
+/// ## Returns
+/// `(funcs, changed)`; [funcs] is unchanged and `changed` is `false` when [fid] is out of range.
+local intersect_func_untouched(funcs: [FuncOutcomeSummary], fid: FuncId, next_map: Map(int, BitSet)) -> (
+  [FuncOutcomeSummary],
+  bool,
+) {
+  if fid < 0 || fid >= funcs.len { (funcs, false) } else {
+    cur = funcs[fid] else #outOfBounds -> func_outcome_summary_empty();
+    (kept, changed) = intersect_untouched(cur.untouched_by_tag, next_map);
+    (funcs.set(fid, cur with { untouched_by_tag = kept }) else #outOfBounds -> [], changed)
+  }
+}
+
+/// Intersects [cur] with [next_map] tag by tag, dropping tags absent from [next_map] or left empty.
+///
+/// ## Params
+/// - [cur]: Current table, keyed by tag `raw`.
+/// - [next_map]: Freshly computed table.
+///
+/// ## Returns
+/// `(table, changed)`; `changed` is `true` iff any tag was dropped or any bit cleared.
+local intersect_untouched(cur: Map(int, BitSet), next_map: Map(int, BitSet)) -> (Map(int, BitSet), bool) {
+  keys = cur.keys();
+  empty_map: Map(int, BitSet) = {};
+  r = loop i {
+    initial .out = empty_map;
+    initial .changed = false;
+    while i < keys.len;
+    tag = get_int(keys, i, -1);
+    match next_map.get(tag) {
+      #notFound -> {
+        changed' = true;
+      },
+      next_bits -> match cur.get(tag) {
+        #notFound -> {
+          changed' = true;
+        },
+        cur_bits -> {
+          (bits, ch) = bitset_intersect_with(cur_bits, next_bits);
+          if ch {
+            changed' = true;
+          };
+          if !bitset_is_empty(bits) {
+            out' = out.set(tag, bits);
+          };
+        },
+      },
+    };
+  };
+  (r.out, r.changed)
+}
+
+/// Seeds every member of a recursive SCC with all owned RC parameters untouched on every possible atom.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [borrows]: Inferred [BorrowPlan].
+/// - [comp]: SCC member function ids.
+/// - [funcs]: Function summaries.
+///
+/// ## Returns
+/// Updated function summaries.
+local seed_recursive_scc(
+  m: ZirModule,
+  borrows: BorrowPlan,
+  comp: [FuncId],
+  funcs: [FuncOutcomeSummary],
+) -> [FuncOutcomeSummary] = loop k {
+  initial .fs = funcs;
+  while k < comp.len;
+  fid = get_int(comp, k, -1);
+  func = m.funcs[fid] else #outOfBounds -> def_func();
+  breg = m.regions[func.body] else #outOfBounds -> def_empty_region();
+  p_count = if fid >= 0
+    && fid < m.funcs.len
+    && func.body >= 0
+    && func.body < m.regions.len then breg.params.len else 0;
+  if fid >= 0 && fid < fs.len {
+    summary = fs[fid] else #outOfBounds -> func_outcome_summary_empty();
+    all_owned = loop p {
+      initial .bits = bitset_with_capacity(p_count);
+      while p < p_count;
+      if is_owned_rc_param(m, borrows, fid, p) {
+        (b2, _) = bitset_insert(bits, p);
+        bits' = b2;
+      };
+    }.bits;
+    if !bitset_is_empty(all_owned) {
+      tags = summary.possible_atoms;
+      by_tag = loop t {
+        initial .mp = summary.untouched_by_tag;
+        while t < tags.len;
+        tag = tags[t] else #outOfBounds -> sym_id(0);
+        mp' = mp.set(tag.raw, all_owned);
+      }.mp;
+      fs' = fs.set(fid, summary with { untouched_by_tag = by_tag }) else #outOfBounds -> [];
+    };
+  };
+}.fs;
+
+/// Returns `true` when formal parameter [param_idx] of [fid] needs RC and is passed `#owned`.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [borrows]: Inferred [BorrowPlan].
+/// - [fid]: Function id.
+/// - [param_idx]: Zero-based formal parameter slot.
+///
+/// ## Returns
+/// `true` iff the parameter exists, needs RC, and has mode `#owned`.
+is_owned_rc_param(m: ZirModule, borrows: BorrowPlan, fid: FuncId, param_idx: int) -> bool {
+  func = m.funcs[fid] else #outOfBounds -> def_func();
+  breg = m.regions[func.body] else #outOfBounds -> def_empty_region();
+  in_range = fid >= 0
+    && fid < m.funcs.len
+    && func.body >= 0
+    && func.body < m.regions.len
+    && param_idx >= 0
+    && param_idx < breg.params.len;
+  in_range
+    && value_needs_rc(m, get_int(breg.params, param_idx, -1))
+    && modes_slot_owned(borrow_plan_func_params(borrows, fid), param_idx)
+}
+
+/// Computes the `untouched_by_tag` table of [fid] by evaluating one row per owned RC parameter.
+///
+/// ## Params
+/// - [ctx]: Shared [OutcomeCtx].
+/// - [funcs]: Current function summaries.
+/// - [fid]: Function id.
+///
+/// ## Returns
+/// Table from tag `raw` to the set of parameters untouched on that tag; empty when the body has no single
+/// result or cannot return a known atom.
+compute_func_untouched(ctx: OutcomeCtx, funcs: [FuncOutcomeSummary], fid: FuncId) -> Map(int, BitSet) {
+  empty_map: Map(int, BitSet) = {};
+  func = ctx.m.funcs[fid] else #outOfBounds -> def_func();
+  body = func.body;
+  body_reg = ctx.m.regions[body] else #outOfBounds -> def_empty_region();
+  body_a = ctx.region_atoms[body] else #outOfBounds -> AtomSet(atoms: [], unknown: true);
+  missing = fid < 0 || fid >= ctx.m.funcs.len || body < 0 || body >= ctx.m.regions.len;
+  if missing
+    || body_reg.results.len != 1
+    || body < 0
+    || body >= ctx.region_atoms.len
+    || body_a.atoms.len == 0 { empty_map } else {
+    p_count = body_reg.params.len;
+    row_ctx = RowEvalCtx(
+      m: ctx.m,
+      liveness: ctx.liveness,
+      borrows: ctx.borrows,
+      region_atoms: ctx.region_atoms,
+      funcs:,
+    );
+    loop p_idx {
+      initial .by_tag = empty_map;
+      while p_idx < p_count;
+      if is_owned_rc_param(ctx.m, ctx.borrows, fid, p_idx) {
+        tags = eval_param_row_region(row_ctx, body, get_int(body_reg.params, p_idx, -1));
+        by_tag' = add_param_to_tags(by_tag, tags, p_idx, p_count);
+      };
+    }.by_tag
+  }
+}
+
+/// Inserts [p_idx] into the bit set of every tag in [tags].
+///
+/// ## Params
+/// - [by_tag]: Table from tag `raw` to parameter bits.
+/// - [tags]: Tags on which [p_idx] is untouched.
+/// - [p_idx]: Parameter index.
+/// - [p_count]: Parameter count, the capacity of new bit sets.
+///
+/// ## Returns
+/// Updated table.
+local add_param_to_tags(by_tag: Map(int, BitSet), tags: [SymId], p_idx: int, p_count: int) -> Map(
+  int,
+  BitSet,
+) = loop t {
+  initial .mp = by_tag;
+  while t < tags.len;
+  tag = tags[t] else #outOfBounds -> sym_id(0);
+  bits = match mp.get(tag.raw) { #notFound -> bitset_with_capacity(p_count), b -> b };
+  (b2, _) = bitset_insert(bits, p_idx);
+  mp' = mp.set(tag.raw, b2);
+}.mp;
+
+/// Returns the sentinel [FuncDef] used for an out-of-range function id.
+///
+/// ## Returns
+/// A [FuncDef] whose body is `-1`.
+local def_func() -> FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());

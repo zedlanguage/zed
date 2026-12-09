@@ -1,0 +1,372 @@
+//! `mustConsume` checks for `#parFork` and `#dagSchedule` nodes, mirroring `check_par_or_dag_consume`,
+//! `check_spec_select_consume`, `check_all_par_fork_consume`, `check_dag_schedule_consume`,
+//! `collect_dag_chunk_consume`, `check_dag_schedule_outputs`, and `chunk_ret_spec` from
+//! `crates/zed-zir/src/validate_ports/par_fork_consume.rs`.
+//!
+//! Every fork branch and every schedule chunk runs, so each one's moves are added to the enclosing region's
+//! consumed set; a speculative-select join behaves like a gamma over its arms after the condition branch.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/par_fork_consume.rs.
+
+import zir.validate_ports.consume_ctrl.{
+  check_branch_slots,
+  child_consumed_and_returned,
+  children_consumed_and_returned,
+  merge_gamma_branch_sets,
+  region_results,
+  site_outputs,
+  take_moved_sets,
+};
+
+import zir.validate_ports.consume_types.{
+  ConsumeState,
+  ConsumeViolation,
+  ReadCtx,
+  Site,
+  ValSet,
+  consume_sum_of,
+  mark_all_once,
+  mark_once,
+  read_ctx_record,
+  read_ctx_spec_of,
+  union_val_sets,
+};
+
+import zir.validate_ports.par_fork.{is_guarded_par_node};
+
+import zir.validate_ports.par_fork_dag.{dag_chunk_result_val, empty_chunk_meta};
+
+import zir.validate_ports.state_graph_ext.{canon_val};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir.{zir_dag_schedule_plan, zir_region_pool_slice};
+
+import zir.par_fork_io.{par_node_fwd_inputs};
+
+import zir.ir_ops.{JoinMode, NodeKind};
+
+import zir.par_fork.{DagChunkMeta, DagOutputSource, DagSchedulePlan};
+
+/// Multiplier packing a `(chunk, result_idx)` pair of `u32` values into one `int` key.
+PAIR_KEY_RADIX = 4294967296;
+
+/// Packs `(chunk, ridx)` into one key; both are `u32` in Rust, so the packing is one-to-one.
+///
+/// ## Params
+/// - [chunk]: Chunk index.
+/// - [ridx]: Result index.
+///
+/// ## Returns
+/// `chunk * 2^32 + ridx`.
+local pair_key(chunk: int, ridx: int) -> int = chunk * PAIR_KEY_RADIX + ridx;
+
+/// Checks a `#parFork` or `#dagSchedule` node, mirroring `check_par_or_dag_consume`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st0]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Fork or schedule node.
+/// - [kind]: Node kind.
+/// - [ins]: Node inputs.
+/// - [consumed]: Values consumed in the enclosing region.
+///
+/// ## Returns
+/// Pair `(next_state, next_consumed)`.
+check_par_or_dag_consume(
+  c: ReadCtx,
+  st0: ConsumeState,
+  site: Site,
+  kind: NodeKind,
+  ins: [ValueId],
+  consumed: ValSet,
+) -> (ConsumeState, ValSet) {
+  // A runtime fork guard is a primitive operand; a tagged guard is packed away.
+  guard = get_int(ins, 0, -1);
+  gs = if guard >= 0 then read_ctx_spec_of(c, guard) else -1;
+  vs0 = if is_guarded_par_node(kind) && gs >= 0 then read_ctx_record(
+    c,
+    st0.viols,
+    gs,
+    #packedIntoPrimitive,
+    site,
+    guard,
+  ) else st0.viols;
+  st = st0 with { viols = vs0 };
+  fwd = par_node_fwd_inputs(kind, ins);
+  match kind {
+    #parFork(join_mode, _, _, branches) -> {
+      brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(s) -> s, #none -> [] };
+      match join_mode {
+        #speculativeSelect -> check_spec_select_consume(c, st, site, brs, fwd, consumed),
+        _ -> check_all_par_fork_consume(c, st, site, join_mode, brs, fwd, consumed),
+      }
+    },
+    #dagSchedule(_, _, schedule_idx) -> check_dag_schedule_consume(c, st, site, schedule_idx, fwd, consumed),
+    _ -> (st, consumed),
+  }
+}
+
+/// Checks a speculative-select fork: the condition branch must not return a tagged slot 0, and the arms are
+/// checked like gamma branches, mirroring `check_spec_select_consume`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st0]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Fork node.
+/// - [brs]: Condition branch followed by the arms.
+/// - [fwd]: Forwarded node inputs.
+/// - [consumed]: Values consumed in the enclosing region.
+///
+/// ## Returns
+/// Pair `(next_state, next_consumed)`.
+local check_spec_select_consume(
+  c: ReadCtx,
+  st0: ConsumeState,
+  site: Site,
+  brs: [RegionId],
+  fwd: [ValueId],
+  consumed: ValSet,
+) -> (ConsumeState, ValSet) = if brs.len == 0 { (st0, consumed) } else {
+  cond_br = get_int(brs, 0, -1);
+  arms = brs.slice(1, brs.len);
+  fb = get_int(fwd, 0, 0);
+  (st1, cond_moved, cond_r) = child_consumed_and_returned(c, st0, site, cond_br, fwd, 0);
+  // The condition's boolean slot cannot carry a resource out of the join.
+  s0 = get_int(consume_sum_of(st1, cond_br).ret_slot_specs, 0, -1);
+  cv = get_int(region_results(c.m, cond_br), 0, fb);
+  vs1 = if s0 >= 0 then read_ctx_record(c, st1.viols, s0, #unconsumedAtExit, site, cv) else st1.viols;
+  (consumed1, vs2) = mark_all_once(c, site, union_val_sets(cond_moved, cond_r), consumed, vs1);
+  (st2, arm_c, arm_r) = children_consumed_and_returned(c, st1 with { viols = vs2 }, site, arms, fwd, 0);
+  (all_arm, vs3) = merge_gamma_branch_sets(c, site, arm_c, st2.viols);
+  (ret_arm, vs4) = merge_gamma_branch_sets(c, site, arm_r, vs3);
+  vs5 = check_branch_slots(c, st2 with { viols = vs4 }, site, arms, fwd);
+  (next, vs6) = mark_all_once(c, site, union_val_sets(all_arm, ret_arm), consumed1, vs5);
+  (st2 with { viols = vs6 }, next)
+};
+
+/// Checks an all / cancel-on-false / cancel-on-true fork: every branch's moves count, and a tagged slot 0
+/// must reach output `idx` (only an all-join exposes branch results), mirroring `check_all_par_fork_consume`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st0]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Fork node.
+/// - [join_mode]: Join mode.
+/// - [brs]: Branch regions.
+/// - [fwd]: Forwarded node inputs.
+/// - [consumed0]: Values consumed in the enclosing region.
+///
+/// ## Returns
+/// Pair `(next_state, next_consumed)`.
+local check_all_par_fork_consume(
+  c: ReadCtx,
+  st0: ConsumeState,
+  site: Site,
+  join_mode: JoinMode,
+  brs: [RegionId],
+  fwd: [ValueId],
+  consumed0: ValSet,
+) -> (ConsumeState, ValSet) {
+  outs = site_outputs(c.m, site);
+  fb = get_int(fwd, 0, 0);
+  is_all = match join_mode { #all -> true, _ -> false };
+  loop idx {
+    initial st = st0;
+    initial consumed = consumed0;
+    while idx < brs.len;
+    br = get_int(brs, idx, -1);
+    (st1, moved, rset) = child_consumed_and_returned(c, st, site, br, fwd, 0);
+    (consumed', vs1) = mark_all_once(c, site, union_val_sets(moved, rset), consumed, st1.viols);
+    sp = get_int(consume_sum_of(st1, br).ret_slot_specs, 0, -1);
+    target = if is_all then get_int(outs, idx, -1) else -1;
+    got = if target >= 0 then read_ctx_spec_of(c, target) else -1;
+    bad = sp >= 0 && got != sp;
+    vs2 = if bad then read_ctx_record(
+      c,
+      vs1,
+      sp,
+      #unconsumedAtExit,
+      site,
+      if target >= 0 then target else fb,
+    ) else vs1;
+    st' = st1 with { viols = vs2 };
+    (st, consumed)
+  }
+}
+
+/// Checks a `#dagSchedule` node chunk by chunk, then its outputs, mirroring `check_dag_schedule_consume`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st0]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Schedule node.
+/// - [schedule_idx]: Attached schedule index.
+/// - [outer]: Forwarded node inputs.
+/// - [consumed0]: Values consumed in the enclosing region.
+///
+/// ## Returns
+/// Pair `(next_state, next_consumed)`.
+local check_dag_schedule_consume(
+  c: ReadCtx,
+  st0: ConsumeState,
+  site: Site,
+  schedule_idx: int,
+  outer: [ValueId],
+  consumed0: ValSet,
+) -> (ConsumeState, ValSet) = match zir_dag_schedule_plan(c.m, schedule_idx) {
+  #none -> (st0, consumed0),
+  #some(plan) -> {
+    fb = get_int(outer, 0, 0);
+    (st1, consumed1, inter_used) = loop ci {
+      initial st = st0;
+      initial consumed = consumed0;
+      initial used: ValSet = Map();
+      while ci < plan.chunks.len;
+      meta = plan.chunks[ci] else #outOfBounds -> empty_chunk_meta();
+      (st_a, moved, used') = collect_dag_chunk_consume(c, st, site, plan, meta, outer, fb, used);
+      (consumed', vs) = mark_all_once(c, site, moved, consumed, st_a.viols);
+      st' = st_a with { viols = vs };
+      (st, consumed, used)
+    };
+    (st1 with { viols = check_dag_schedule_outputs(c, st1, site, plan, fb, inter_used) }, consumed1)
+  },
+};
+
+/// Collects one chunk's moved outer values and flags chunk outputs read by two consumers, mirroring
+/// `collect_dag_chunk_consume`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st0]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Schedule node.
+/// - [plan]: Schedule plan.
+/// - [meta]: Chunk being collected.
+/// - [outer]: Forwarded node inputs.
+/// - [fb]: Fallback value.
+/// - [used0]: Chunk outputs already read (packed `(chunk, result_idx)` keys).
+///
+/// ## Returns
+/// Triple `(next_state, moved_values, next_used)`.
+local collect_dag_chunk_consume(
+  c: ReadCtx,
+  st0: ConsumeState,
+  site: Site,
+  plan: DagSchedulePlan,
+  meta: DagChunkMeta,
+  outer: [ValueId],
+  fb: ValueId,
+  used0: ValSet,
+) -> (ConsumeState, ValSet, ValSet) {
+  s = consume_sum_of(st0, meta.region);
+  st1 = take_moved_sets(st0, meta.region);
+  pk = union_val_sets(s.consumed_params, s.returned_params).keys();
+  (mv, us, vsx) = loop i {
+    initial moved = union_val_sets(s.consumed_outer, s.returned_outer);
+    initial used = used0;
+    initial vs = st1.viols;
+    while i < pk.len;
+    pidx = get_int(pk, i, -1);
+    src = meta.input_sources[pidx] else #outOfBounds -> #outerInput(-1);
+    match src {
+      // A moved parameter fed by the node input is a move of that input.
+      #outerInput(slot) -> {
+        if slot >= 0 && slot < outer.len {
+          (moved', vs') = mark_once(c, site, canon_val(c.m, get_int(outer, slot, -1)), moved, vs);
+        };
+      },
+      // A chunk output may be read by only one consumer.
+      #chunkOutput(chunk, ridx) -> {
+        key = pair_key(chunk, ridx);
+        sp = chunk_ret_spec(st1, plan, chunk, ridx);
+        if used.contains(key) && sp >= 0 {
+          rv = dag_chunk_result_val(c.m, plan, chunk, ridx);
+          vs' = read_ctx_record(c, vs, sp, #doubleConsumed, site, if rv >= 0 then rv else fb);
+        };
+        used' = used.set(key, true);
+      },
+    };
+    (moved, used, vs)
+  };
+  (st1 with { viols = vsx }, mv, us)
+}
+
+/// Checks schedule outputs and unread chunk results, mirroring `check_dag_schedule_outputs`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Schedule node.
+/// - [plan]: Schedule plan.
+/// - [fb]: Fallback value.
+/// - [used0]: Chunk outputs already read.
+///
+/// ## Returns
+/// The updated violations.
+local check_dag_schedule_outputs(
+  c: ReadCtx,
+  st: ConsumeState,
+  site: Site,
+  plan: DagSchedulePlan,
+  fb: ValueId,
+  used0: ValSet,
+) -> [ConsumeViolation] {
+  outs = site_outputs(c.m, site);
+  (vs1, used) = loop oi {
+    initial vs = st.viols;
+    initial used = used0;
+    while oi < plan.output_sources.len;
+    src = plan.output_sources[oi] else #outOfBounds -> DagOutputSource(chunk_idx: -1, result_idx: -1);
+    (chunk, ridx) = (src.chunk_idx, src.result_idx);
+    sp = chunk_ret_spec(st, plan, chunk, ridx);
+    if sp >= 0 {
+      ov = get_int(outs, oi, -1);
+      v = if ov >= 0 then ov else fb;
+      key = pair_key(chunk, ridx);
+      va = if used.contains(key) then read_ctx_record(c, vs, sp, #doubleConsumed, site, v) else vs;
+      got = if ov >= 0 then read_ctx_spec_of(c, ov) else -1;
+      (vs', used') = (
+        if got != sp then read_ctx_record(c, va, sp, #unconsumedAtExit, site, v) else va,
+        used.set(key, true),
+      );
+    };
+    (vs, used)
+  };
+  // Every tagged chunk result must be read by a later chunk or exposed as an output.
+  loop ci {
+    initial vs = vs1;
+    while ci < plan.chunks.len;
+    meta = plan.chunks[ci] else #outOfBounds -> empty_chunk_meta();
+    specs = consume_sum_of(st, meta.region).ret_slot_specs;
+    res = region_results(c.m, meta.region);
+    vs' = loop ri {
+      initial v2 = vs;
+      while ri < specs.len;
+      sp = get_int(specs, ri, -1);
+      v2' = if sp >= 0 && !used.contains(pair_key(ci, ri)) {
+        read_ctx_record(c, v2, sp, #unconsumedAtExit, site, get_int(res, ri, fb))
+      } else { v2 };
+      v2
+    };
+    vs
+  }
+}
+
+/// Returns the spec of result [result_idx] of chunk [chunk], mirroring `chunk_ret_spec`.
+///
+/// ## Params
+/// - [st]: Current [ConsumeState](consume_types.zed).
+/// - [plan]: Schedule plan.
+/// - [chunk]: Chunk index.
+/// - [result_idx]: Result index.
+///
+/// ## Returns
+/// Spec index, or `-1` when untagged or out of range.
+local chunk_ret_spec(st: ConsumeState, plan: DagSchedulePlan, chunk: int, result_idx: int) -> int = if chunk
+  >= 0
+  && chunk < plan.chunks.len {
+  meta = plan.chunks[chunk] else #outOfBounds -> empty_chunk_meta();
+  get_int(consume_sum_of(st, meta.region).ret_slot_specs, result_idx, -1)
+} else { -1 };

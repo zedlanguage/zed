@@ -1,0 +1,371 @@
+//! Strictly iterative RVSDG interpreter executing lowered `PatchLoweredIr` static and dynamic driver
+//! functions (`zed/selfhost/zir/patch_interp.zed`).
+//!
+//! Mirrors the top-level API of `crates/zed-zir/src/patch_interp.rs` (lines 61-230) 1-to-1:
+//! `eval_lowered_patch_zir`, `eval_lowered_dynamic_patch_zir`, `encode_eval_input`, `decode_eval_output`, and
+//! `run_driver`, delegating VM execution to `zir.patch_interp.vm_run` and function overlays to
+//! `zir.patch_interp.fn_vm`.
+//!
+//! Mirrors: crates/zed-zir/src/patch_interp.rs
+
+import zir.ir.{FuncDef, ZirModule};
+
+import zir.patch.{patch_edit_kind_tag};
+
+import zir.patch_dynamic.{DynamicDeltaEntry, dynamic_patch_spec_validate_delta_len};
+
+import zir.patch_eval.ordered.{ordered_map_entries};
+
+import zir.patch_eval.{PatchEvalInput, PatchEvalRes};
+
+import zir.patch_eval.val.{EvalMapEntry, EvalSeqEntry, PatchEvalAtoms, PatchEvalVal, eval_map_insert};
+
+import zir.patch_interp.fn_vm.{decode_fn_overlay, encode_fn_input};
+
+import zir.patch_interp.types.{
+  InterpAtomMap,
+  VmMapEntry,
+  VmVal,
+  VmValRes,
+  eval_val_to_vm,
+  interp_atom_map_new,
+  vm_map_insert,
+  vm_to_eval_val,
+  vm_val_sentinel,
+};
+
+import zir.patch_interp.vm_run.{run_region};
+
+import zir.patch_lower.types.{PatchLoweredIr};
+
+import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
+
+import span.types.{span_synthetic};
+
+import intern.interner.{sym_id};
+
+/// Result of encoding a `PatchEvalInput` into a VM `VmVal` while threading `InterpAtomMap`.
+type EncodeInputRes = #ok((InterpAtomMap, VmVal)) | #err(PatchPlanError);
+
+/// Returns a sentinel [FuncDef] for unreachable bounds-check fallbacks.
+local driver_func_sentinel() -> FuncDef = FuncDef(
+  name: sym_id(0),
+  body: 0,
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Returns a sentinel [EvalMapEntry] for unreachable bounds-check fallbacks.
+local interp_map_sentinel() -> EvalMapEntry = EvalMapEntry(key: 0, val: #intVal(0));
+
+/// Returns a sentinel [EvalSeqEntry] for unreachable bounds-check fallbacks.
+local interp_seq_sentinel() -> EvalSeqEntry = EvalSeqEntry(origin_key: 0, val: #intVal(0));
+
+/// Returns a sentinel [VmMapEntry] for unreachable bounds-check fallbacks.
+local interp_vm_map_sentinel() -> VmMapEntry = VmMapEntry(key: 0, val: #intVal(0));
+
+/// Returns a sentinel [DynamicDeltaEntry] for unreachable bounds-check fallbacks.
+local interp_delta_sentinel() -> DynamicDeltaEntry = DynamicDeltaEntry(key: 0, kind: #delete, value: 0);
+
+/// Encodes a runtime `PatchEvalInput` into a VM `VmVal` matching `lowered.plan.target_kind`.
+///
+/// Mirrors `patch_interp::encode_eval_input` 1-to-1.
+///
+/// ## Params
+/// - [lowered]: lowered patch bundle supplying `plan.target_kind` and `missing_atom`.
+/// - [input]: runtime input collection.
+/// - [atom_map]: active `InterpAtomMap`.
+///
+/// ## Returns
+/// `#ok((updated_atom_map, vm_val))` or `#err(PatchPlanError)` on target-kind mismatch.
+encode_eval_input(
+  lowered: PatchLoweredIr,
+  input: PatchEvalInput,
+  atom_map: InterpAtomMap,
+) -> EncodeInputRes = match lowered.plan.target_kind {
+  #map -> match input {
+    #map(entries) -> {
+      m = ordered_map_entries(entries);
+      st = loop i {
+        initial .am = atom_map;
+        initial .vm_m: [VmMapEntry] = [];
+        while i < m.len;
+        entry = m[i] else #outOfBounds -> interp_map_sentinel();
+        ev = eval_val_to_vm(entry.val, am);
+        am' = ev[0];
+        vm_m' = vm_map_insert(vm_m, entry.key, ev[1]);
+      };
+      #ok((st.am, #mapVal(st.vm_m)))
+    },
+    _ -> #err(patch_eval_err("lowered patch VM input does not match target_kind")),
+  },
+  #functionOverride -> match input {
+    #functionOverride(fn_in) -> #ok(
+      encode_fn_input(fn_in.base, fn_in.divergent_keys, lowered.missing_atom.raw, atom_map),
+    ),
+    _ -> #err(patch_eval_err("lowered patch VM input does not match target_kind")),
+  },
+  #rankArray -> match input {
+    #rankArray(xs) -> {
+      st = loop i {
+        initial .am = atom_map;
+        initial .out: [VmVal] = [];
+        while i < xs.len;
+        ev = eval_val_to_vm(xs[i] else #outOfBounds -> #intVal(0), am);
+        am' = ev[0];
+        out' = out.push(ev[1]);
+      };
+      #ok((st.am, #arrayVal(st.out)))
+    },
+    _ -> #err(patch_eval_err("lowered patch VM input does not match target_kind")),
+  },
+  #seq -> match input {
+    #seq(items) -> {
+      st = loop i {
+        initial .am = atom_map;
+        initial .out: [VmVal] = [];
+        while i < items.len;
+        item = items[i] else #outOfBounds -> interp_seq_sentinel();
+        ev = eval_val_to_vm(item.val, am);
+        am' = ev[0];
+        out' = out.push(#tupleVal([#intVal(item.origin_key), ev[1]]));
+      };
+      #ok((st.am, #arrayVal(st.out)))
+    },
+    _ -> #err(patch_eval_err("lowered patch VM input does not match target_kind")),
+  },
+};
+
+/// Decodes a `VmVal::#mapVal` output back into `PatchEvalResult::#map`.
+local decode_map_output(m: [VmMapEntry], atom_map: InterpAtomMap) -> PatchEvalRes {
+  st = loop i {
+    initial .decoded: [EvalMapEntry] = [];
+    initial .failed = false;
+    initial .err: PatchPlanError = patch_eval_err("expected Int or Atom value in lowered patch VM output");
+    while i < m.len && !failed;
+    entry = m[i] else #outOfBounds -> interp_vm_map_sentinel();
+    match vm_to_eval_val(entry.val, atom_map) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      #ok(ev) -> {
+        decoded' = eval_map_insert(decoded, entry.key, ev);
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(#map(st.decoded))
+}
+
+/// Decodes a `VmVal::#arrayVal` output back into `PatchEvalResult::#rankArray`.
+local decode_rank_output(xs: [VmVal], atom_map: InterpAtomMap) -> PatchEvalRes {
+  st = loop i {
+    initial .decoded: [PatchEvalVal] = [];
+    initial .failed = false;
+    initial .err: PatchPlanError = patch_eval_err("expected Int or Atom value in lowered patch VM output");
+    while i < xs.len && !failed;
+    v = xs[i] else #outOfBounds -> vm_val_sentinel();
+    match vm_to_eval_val(v, atom_map) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      #ok(ev) -> {
+        decoded' = decoded.push(ev);
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(#rankArray(st.decoded))
+}
+
+/// Decodes a `VmVal::#arrayVal` of `(Int, val)` tuples back into `PatchEvalResult::#seq`.
+local decode_seq_output(xs: [VmVal], atom_map: InterpAtomMap) -> PatchEvalRes {
+  st = loop i {
+    initial .decoded: [EvalSeqEntry] = [];
+    initial .failed = false;
+    initial .err: PatchPlanError = patch_eval_err("expected (key, val) tuple in Seq driver output");
+    while i < xs.len && !failed;
+    item = xs[i] else #outOfBounds -> vm_val_sentinel();
+    match item {
+      #tupleVal(parts) -> if parts.len != 2 {
+        failed' = true;
+        err' = patch_eval_err("expected (Int, val) 2-tuple in Seq driver output");
+      } else {
+        match parts[0] else #outOfBounds -> vm_val_sentinel() {
+          #intVal(k) -> match vm_to_eval_val(parts[1] else #outOfBounds -> vm_val_sentinel(), atom_map) {
+            #err(e) -> {
+              failed' = true;
+              err' = e;
+            },
+            #ok(v) -> {
+              decoded' = decoded.push(EvalSeqEntry(origin_key: k, val: v));
+            },
+          },
+          _ -> {
+            failed' = true;
+            err' = patch_eval_err("expected (Int, val) 2-tuple in Seq driver output");
+          },
+        };
+      },
+      _ -> {
+        failed' = true;
+        err' = patch_eval_err("expected (key, val) tuple in Seq driver output");
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(#seq(st.decoded))
+}
+
+/// Decodes a lowered patch driver's `VmVal` output back into `PatchEvalResult`.
+///
+/// Mirrors `patch_interp::decode_eval_output` 1-to-1, checking top-level `#outOfBounds` and `#missing` atoms
+/// before target-specific decoding.
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [out]: raw VM output value.
+/// - [lowered]: lowered patch bundle.
+/// - [input]: original `PatchEvalInput`.
+/// - [atom_map]: bijective `InterpAtomMap`.
+/// - [atoms]: caller-configured failure atom IDs.
+///
+/// ## Returns
+/// `#ok(PatchEvalResult)` or `#err(PatchPlanError)`.
+decode_eval_output(
+  module: ZirModule,
+  out: VmVal,
+  lowered: PatchLoweredIr,
+  input: PatchEvalInput,
+  atom_map: InterpAtomMap,
+  atoms: PatchEvalAtoms,
+) -> PatchEvalRes = match out {
+  // Top-level `#outOfBounds` and `#missing` atoms short-circuit before collection decoding.
+  #atomVal(sym) -> if sym == lowered.oob_atom.raw { #ok(#outOfBounds(atoms.out_of_bounds)) } else if sym
+    == lowered.missing_atom.raw { #ok(#missingOrigin(atoms.missing)) } else {
+    #err(patch_eval_err("unexpected top-level atom from lowered patch driver"))
+  },
+  _ -> match lowered.plan.target_kind {
+    #map -> match out {
+      #mapVal(m) -> decode_map_output(m, atom_map),
+      _ -> #err(patch_eval_err("lowered patch driver output kind mismatch")),
+    },
+    #functionOverride -> decode_fn_overlay(module, lowered, input, out, atom_map, atoms),
+    #rankArray -> match out {
+      #arrayVal(xs) -> decode_rank_output(xs, atom_map),
+      _ -> #err(patch_eval_err("lowered patch driver output kind mismatch")),
+    },
+    #seq -> match out {
+      #arrayVal(xs) -> decode_seq_output(xs, atom_map),
+      _ -> #err(patch_eval_err("lowered patch driver output kind mismatch")),
+    },
+  },
+};
+
+/// Executes a unary lowered driver function [fid] inside [module] on [arg].
+///
+/// Mirrors `patch_interp::run_driver` 1-to-1.
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [fid]: driver `FuncId`.
+/// - [arg]: single encoded collection argument.
+/// - [atom_map]: bijective `InterpAtomMap`.
+///
+/// ## Returns
+/// `#ok(VmVal)` returned by `func.body`, or `#err(PatchPlanError)`.
+run_driver(module: ZirModule, fid: int, arg: VmVal, atom_map: InterpAtomMap) -> VmValRes = if fid < 0
+  || fid >= module.funcs.len { #err(patch_eval_err("invalid driver FuncId")) } else {
+  func = module.funcs[fid] else #outOfBounds -> driver_func_sentinel();
+  run_region(module, func.body, [arg], atom_map)
+};
+
+/// Executes `lowered.driver_fn` inside [module] on [input] and decodes the result.
+///
+/// Mirrors `patch_interp::eval_lowered_patch_zir` 1-to-1.
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [lowered]: lowered static patch bundle.
+/// - [input]: runtime input collection matching `lowered.plan.target_kind`.
+/// - [atoms]: caller-configured failure atom IDs.
+///
+/// ## Returns
+/// `#ok(PatchEvalResult)` or `#err(PatchPlanError)`.
+eval_lowered_patch_zir(
+  module: ZirModule,
+  lowered: PatchLoweredIr,
+  input: PatchEvalInput,
+  atoms: PatchEvalAtoms,
+) -> PatchEvalRes {
+  atom_map0 = interp_atom_map_new(module, lowered, atoms);
+  match encode_eval_input(lowered, input, atom_map0) {
+    #err(e) -> #err(e),
+    #ok(enc) -> {
+      atom_map = enc[0];
+      arg = enc[1];
+      match run_driver(module, lowered.driver_fn, arg, atom_map) {
+        #err(e) -> #err(e),
+        #ok(out) -> decode_eval_output(module, out, lowered, input, atom_map, atoms),
+      }
+    },
+  }
+}
+
+/// Encodes a dynamic delta batch into `VmVal::#arrayVal` of `(key, tag - 1, value)` 3-tuples.
+local encode_delta_batch_vm(delta: [DynamicDeltaEntry]) -> VmVal {
+  items = loop i {
+    initial .out: [VmVal] = [];
+    while i < delta.len;
+    e = delta[i] else #outOfBounds -> interp_delta_sentinel();
+    // Wire tags are `1..=4`; lowered dynamic ZIR dispatches zero-based tags `0..=3`.
+    tag0 = patch_edit_kind_tag(e.kind) - 1;
+    out' = out.push(#tupleVal([#intVal(e.key), #intVal(tag0), #intVal(e.value)]));
+  }.out;
+  #arrayVal(items)
+}
+
+/// Executes a lowered dynamic `PatchPlan` / `SplicePlan` RVSDG driver taking `(target, delta)`.
+///
+/// Mirrors `patch_interp::eval_lowered_dynamic_patch_zir` 1-to-1.
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [lowered]: lowered dynamic patch bundle (`plan.dynamic_delta` must be `#some`).
+/// - [input]: runtime input collection matching `lowered.plan.target_kind`.
+/// - [delta]: runtime dynamic delta batch.
+/// - [atoms]: caller-configured failure atom IDs.
+///
+/// ## Returns
+/// `#ok(PatchEvalResult)` or `#err(PatchPlanError)`.
+eval_lowered_dynamic_patch_zir(
+  module: ZirModule,
+  lowered: PatchLoweredIr,
+  input: PatchEvalInput,
+  delta: [DynamicDeltaEntry],
+  atoms: PatchEvalAtoms,
+) -> PatchEvalRes = match lowered.plan.dynamic_delta {
+  #none -> #err(#invalidDynamicPatch("eval_lowered_dynamic_patch_zir requires a dynamic patch plan")),
+  #some(spec) -> match dynamic_patch_spec_validate_delta_len(spec, delta.len) {
+    #err(e) -> #err(e),
+    #ok(_) -> {
+      atom_map0 = interp_atom_map_new(module, lowered, atoms);
+      match encode_eval_input(lowered, input, atom_map0) {
+        #err(e) -> #err(e),
+        #ok(enc) -> {
+          atom_map = enc[0];
+          arg = enc[1];
+          delta_vm = encode_delta_batch_vm(delta);
+          if lowered.driver_fn < 0 || lowered.driver_fn >= module.funcs.len {
+            #err(patch_eval_err("invalid driver FuncId"))
+          } else {
+            func = module.funcs[lowered.driver_fn] else #outOfBounds -> driver_func_sentinel();
+            match run_region(module, func.body, [arg, delta_vm], atom_map) {
+              #err(e) -> #err(e),
+              #ok(out) -> decode_eval_output(module, out, lowered, input, atom_map, atoms),
+            }
+          }
+        },
+      }
+    },
+  },
+};

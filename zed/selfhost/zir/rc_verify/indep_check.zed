@@ -1,0 +1,131 @@
+//! Whole-module checks built on the verifier's independent liveness walk, mirroring
+//! `IndepLiveness::check_no_uncaptured_lambda_refs`, `IndepLiveness::cross_check_liveness` and
+//! `first_sorted_diff` in `crates/zed-zir/src/rc_verify/indep_liveness.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify/indep_liveness.rs
+
+import zir.ir.{ZirModule};
+
+import zir.rc_liveness.{ModuleLiveness, liveness_region};
+
+import zir.rc_model.{RcPlanError};
+
+import zir.rc_verify.base.{RcCheck, int_list_contains};
+
+import zir.rc_verify.indep_liveness.{IndepLiveness, indep_outer_live_in};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Rejects a `Lambda` whose body subtree references an outer value it does not capture (Rust
+/// `check_no_uncaptured_lambda_refs`).
+///
+/// ## Params
+/// - [live]: Independent liveness.
+/// - [m]: Module.
+///
+/// ## Returns
+/// `#ok`, or the first offending lambda.
+///
+/// ## Fails
+/// - `#uncapturedLambdaOuterRef`: The body has a non-empty outer capture set.
+indep_check_no_uncaptured_lambda_refs(live: IndepLiveness, m: ZirModule) -> RcCheck = loop nid {
+  initial res: RcCheck = #ok;
+  while nid < m.nodes.len && match res { #ok -> true, #err(_) -> false };
+  res' = match m.nodes[nid] {
+    #outOfBounds -> res,
+    nd -> match nd.kind {
+      #lambda(body, _, _) -> {
+        outer = indep_outer_live_in(live, body);
+        match outer[0] { #outOfBounds -> res, v -> #err(#uncapturedLambdaOuterRef(body, nid, v)) }
+      },
+      _ -> res,
+    },
+  };
+  res
+};
+
+/// Returns the smaller of the first differing pair of two sorted lists, or the first extra element (Rust
+/// `first_sorted_diff`).
+///
+/// ## Params
+/// - [a]: First list.
+/// - [b]: Second list.
+///
+/// ## Returns
+/// The differing value; `-1` for equal lists (Rust indexes out of bounds and panics there).
+local first_sorted_diff(a: [ValueId], b: [ValueId]) -> ValueId {
+  (found, _) = loop i {
+    initial found = -1;
+    initial done = false;
+    while !done && i < a.len && i < b.len;
+    x = get_int(a, i, -1);
+    y = get_int(b, i, -1);
+    if x != y {
+      found' = if x < y then x else y;
+      done' = true;
+    };
+    (found, done)
+  };
+  if found >= 0 { found } else if a.len > b.len { get_int(a, b.len, -1) } else { get_int(b, a.len, -1) }
+}
+
+/// Tests two integer lists for element-wise equality.
+///
+/// ## Params
+/// - [a]: First list.
+/// - [b]: Second list.
+///
+/// ## Returns
+/// `true` when equal.
+local int_lists_equal(a: [int], b: [int]) -> bool = a.len == b.len
+  && loop i {
+    initial same = true;
+    while same && i < a.len;
+    same' = get_int(a, i, -1) == get_int(b, i, -1);
+    same
+  };
+
+/// Cross-checks a planner-supplied liveness against the independent walk (Rust `cross_check_liveness`).
+///
+/// ## Params
+/// - [live]: Independent liveness.
+/// - [assumed]: Planner liveness.
+///
+/// ## Returns
+/// `#ok`, or the first mismatch.
+///
+/// ## Fails
+/// - `#missingRegionPlan`: The postorders differ in length, or a region has no liveness entry.
+/// - `#useAfterDrop`: A region's outer capture set differs (no node).
+indep_cross_check_liveness(live: IndepLiveness, assumed: ModuleLiveness) -> RcCheck {
+  post = live.tree.postorder;
+  if assumed.region_postorder.len != post.len {
+    // Name the first independently reached region the planner lost, or region 0.
+    missing = loop i {
+      initial found = -1;
+      while found < 0 && i < post.len;
+      rid = get_int(post, i, -1);
+      if !int_list_contains(assumed.region_postorder, rid) {
+        found' = rid;
+      };
+      found
+    };
+    #err(#missingRegionPlan(if missing >= 0 then missing else 0))
+  } else {
+    loop i {
+      initial res: RcCheck = #ok;
+      while i < post.len && match res { #ok -> true, #err(_) -> false };
+      rid = get_int(post, i, -1);
+      expected = indep_outer_live_in(live, rid);
+      res' = match liveness_region(assumed, rid) {
+        #none -> #err(#missingRegionPlan(rid)),
+        #some(reg) -> if int_lists_equal(reg.outer_live_in, expected) { res } else {
+          #err(#useAfterDrop(rid, first_sorted_diff(expected, reg.outer_live_in), #none))
+        },
+      };
+      res
+    }
+  }
+}

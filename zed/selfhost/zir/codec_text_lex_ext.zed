@@ -1,0 +1,392 @@
+//! Extended ZIR S-expression literal parsers (`next_string`, `parse_rat`, `parse_f64`, `parse_f32`,
+//! `parse_hex_bytes`, `parse_span`, `parse_const_val`).
+//!
+//! Completes `crates/zed-zir/src/codec_text_lex.rs` and exports leaf `parse_const_val` / `parse_span` from
+//! `codec_text_parse_nodes.rs` so `keypath_text`, `ddg_text`, `remap_text`, and `codec_text_parse` share one
+//! acyclic parser layer.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_lex.rs
+
+import zir.codec_text_float_parse.{parse_f32_token, parse_f64_token};
+
+import zir.codec_text_lex.{
+  TextLexer,
+  decode_nibble,
+  parse_int_checked,
+  parse_uint_bounded,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_bool,
+  text_lexer_parse_int,
+  text_lexer_parse_u32,
+  text_lexer_peek_byte,
+  text_lexer_peek_lparen,
+};
+
+import zir.error.{CodecError};
+
+import zir.ir_ops.{ConstVal};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import num.rat.{Rat};
+
+import zir.bytes.{rat_from_ints};
+
+import span.types.{Span, byte_pos_new, file_id_new, span_new, span_synthetic, u32_max};
+
+/// Decodes one UTF-8 Unicode scalar value starting at `lex.pos`, advancing `pos`/`line`/`col`.
+///
+/// ## Params
+/// - [lex]: Text lexer cursor.
+text_lexer_next_char(lex: TextLexer) -> (TextLexer, int) | #err(CodecError) {
+  n = lex.bytes.len;
+  if lex.pos >= n { #err(text_lexer_err(lex, "unexpected end of input")) } else {
+    b0 = bitAnd(lex.bytes[lex.pos] else #outOfBounds -> 0, 255);
+    (cp, width) = if b0 < 128 { (b0, 1) } else if b0 < 224 && lex.pos + 1 < n {
+      b1 = bitAnd(lex.bytes[lex.pos + 1] else #outOfBounds -> 0, 63);
+      (shl(bitAnd(b0, 31), 6) + b1, 2)
+    } else if b0 < 240 && lex.pos + 2 < n {
+      b1 = bitAnd(lex.bytes[lex.pos + 1] else #outOfBounds -> 0, 63);
+      b2 = bitAnd(lex.bytes[lex.pos + 2] else #outOfBounds -> 0, 63);
+      (shl(bitAnd(b0, 15), 12) + shl(b1, 6) + b2, 3)
+    } else if lex.pos + 3 < n {
+      b1 = bitAnd(lex.bytes[lex.pos + 1] else #outOfBounds -> 0, 63);
+      b2 = bitAnd(lex.bytes[lex.pos + 2] else #outOfBounds -> 0, 63);
+      b3 = bitAnd(lex.bytes[lex.pos + 3] else #outOfBounds -> 0, 63);
+      (shl(bitAnd(b0, 7), 18) + shl(b1, 12) + shl(b2, 6) + b3, 4)
+    } else { (-1, 0) };
+    if cp < 0 { #err(text_lexer_err(lex, "unexpected end of input")) } else if cp == 10 {
+      (TextLexer(bytes: lex.bytes, pos: lex.pos + width, line: lex.line + 1, col: 1), cp)
+    } else { (TextLexer(bytes: lex.bytes, pos: lex.pos + width, line: lex.line, col: lex.col + 1), cp) }
+  }
+}
+
+/// Converts a verified Unicode scalar value [cp] to a single-character `Utf8String`.
+///
+/// ## Params
+/// - [cp]: Candidate Unicode codepoint.
+local cp_to_str(cp: int) -> Utf8String | #invalid {
+  if cp >= 0 && cp <= 55295 || cp >= 57344 && cp <= 1114111 { from_codepoint(cp) } else { #invalid }
+}
+
+/// Parses a `\u{...}` Unicode escape payload immediately after `\u`.
+///
+/// ## Params
+/// - [lex]: Text lexer positioned right after `\u`.
+local parse_unicode_escape(lex: TextLexer) -> (TextLexer, Utf8String) | #err(CodecError) {
+  match text_lexer_next_char(lex) {
+    #err(e) -> #err(e),
+    (l1, open_cp) -> if open_cp != 123 { #err(text_lexer_err(l1, "expected `{` after `\\u`")) } else {
+      res = loop {
+        initial .cur = l1;
+        initial .val = 0;
+        initial .digits = 0;
+        initial .done = false;
+        initial .has_err = false;
+        initial .err_v: CodecError = #invalidMagic;
+        while !done && !has_err;
+        match text_lexer_next_char(cur) {
+          #err(e) -> {
+            has_err' = true;
+            err_v' = e;
+          },
+          (l_nxt, cp) -> if cp == 125 {
+            cur' = l_nxt;
+            done' = true;
+          } else {
+            nib = if cp <= 255 then decode_nibble(cp) else -1;
+            if nib < 0 {
+              has_err' = true;
+              err_v' = text_lexer_err(l_nxt, "invalid hex digit in `\\u{...}` escape");
+            } else if digits + 1 > 6 {
+              has_err' = true;
+              err_v' = text_lexer_err(l_nxt, "too many hex digits in `\\u{...}` escape");
+            } else {
+              cur' = l_nxt;
+              val' = shl(val, 4) + nib;
+              digits' = digits + 1;
+            };
+          },
+        };
+      };
+      if res.has_err { #err(res.err_v) } else if res.digits == 0 {
+        #err(text_lexer_err(res.cur, "empty `\\u{}` escape"))
+      } else {
+        match cp_to_str(res.val) {
+          #invalid -> #err(text_lexer_err(res.cur, "invalid Unicode scalar value")),
+          ch -> (res.cur, ch),
+        }
+      }
+    },
+  }
+}
+
+/// Parses one string escape sequence immediately after `\` in [lex].
+///
+/// ## Params
+/// - [lex]: Text lexer positioned right after `\`.
+local parse_escape(lex: TextLexer) -> (TextLexer, Utf8String) | #err(CodecError) {
+  match text_lexer_next_char(lex) {
+    #err(e) -> #err(e),
+    (l1, esc) -> match esc {
+      92 -> (l1, "\\"),
+      34 -> (l1, "\""),
+      110 -> (l1, "\n"),
+      114 -> (l1, "\r"),
+      116 -> (l1, "\t"),
+      48 -> (l1, from_codepoint(0)),
+      117 -> parse_unicode_escape(l1),
+      other -> {
+        ch = cp_to_str(other) else #invalid -> "?";
+        #err(text_lexer_err(l1, "unknown string escape `\\" ++ ch ++ "`"))
+      },
+    },
+  }
+}
+
+/// Parses a double-quoted escaped UTF-8 string literal from [lex].
+///
+/// Mirrors `crates/zed-zir/src/codec_text_lex.rs::TextLexer::next_string`.
+///
+/// ## Params
+/// - [lex]: Text lexer cursor.
+text_lexer_next_string(lex: TextLexer) -> (TextLexer, Utf8String) | #err(CodecError) {
+  (l1, ob) = text_lexer_peek_byte(lex);
+  is_quote = match ob { #some(b) -> b == 34, #none -> false };
+  if !is_quote { #err(text_lexer_err(l1, "expected string literal")) } else {
+    l2 = TextLexer(bytes: l1.bytes, pos: l1.pos + 1, line: l1.line, col: l1.col + 1);
+    res = loop {
+      initial .cur = l2;
+      initial .out = "";
+      initial .done = false;
+      initial .has_err = false;
+      initial .err_v: CodecError = #invalidMagic;
+      while cur.pos < cur.bytes.len && !done && !has_err;
+      match text_lexer_next_char(cur) {
+        #err(e) -> {
+          has_err' = true;
+          err_v' = e;
+        },
+        (l_nxt, cp) -> if cp == 34 {
+          cur' = l_nxt;
+          done' = true;
+        } else if cp == 92 {
+          match parse_escape(l_nxt) {
+            #err(e) -> {
+              has_err' = true;
+              err_v' = e;
+            },
+            (l_esc, ch) -> {
+              cur' = l_esc;
+              out' = out ++ ch;
+            },
+          };
+        } else {
+          ch = cp_to_str(cp) else #invalid -> "";
+          cur' = l_nxt;
+          out' = out ++ ch;
+        },
+      };
+    };
+    if res.has_err { #err(res.err_v) } else if !res.done {
+      #err(text_lexer_err(res.cur, "unterminated string literal"))
+    } else { (res.cur, res.out) }
+  }
+}
+
+/// Strips one trailing `'r'` byte from [s] when present.
+///
+/// ## Params
+/// - [s]: Rational token or numerator slice.
+local strip_r_suffix(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  if n > 0 && (s.byte_at(n - 1) else #outOfBounds -> 0) == 114 { s.slice(0, s.len - 1) } else { s }
+}
+
+/// Parses an exact rational atom (`n/d`, `nr/d`, `nr`, or `n`) from [lex].
+///
+/// ## Params
+/// - [lex]: Text lexer cursor.
+text_lexer_parse_rat(lex: TextLexer) -> (TextLexer, Rat) | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, tok) -> {
+      trimmed = strip_r_suffix(tok);
+      slash = loop i {
+        initial .found = -1;
+        while i < trimmed.len && found < 0;
+        if (trimmed.char_at(i) else #outOfBounds -> "") == "/" {
+          found' = i;
+        };
+      }.found;
+      (num_s, den_s) = if slash >= 0 {
+        (strip_r_suffix(trimmed.slice(0, slash)), trimmed.slice(slash + 1, trimmed.len))
+      } else { (trimmed, "1") };
+      match parse_int_checked(l1, num_s) {
+        #err(e) -> #err(e),
+        num -> match parse_int_checked(l1, den_s) {
+          #err(e) -> #err(e),
+          den -> match rat_from_ints(num, den) {
+            #zeroDen -> #err(text_lexer_err(l1, "zero denominator in rational `" ++ tok ++ "`")),
+            r -> (l1, r),
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Parses a canonical `f64` atom from [lex].
+///
+/// ## Params
+/// - [lex]: Text lexer cursor.
+text_lexer_parse_f64(lex: TextLexer) -> (TextLexer, CanonF64) | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, tok) -> match parse_f64_token(tok) {
+      #invalid -> #err(text_lexer_err(l1, "invalid f64 literal `" ++ tok ++ "`")),
+      f -> (l1, f),
+    },
+  }
+}
+
+/// Parses a canonical `f32` atom from [lex].
+///
+/// ## Params
+/// - [lex]: Text lexer cursor.
+text_lexer_parse_f32(lex: TextLexer) -> (TextLexer, CanonF32) | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, tok) -> match parse_f32_token(tok) {
+      #invalid -> #err(text_lexer_err(l1, "invalid f32 literal `" ++ tok ++ "`")),
+      f -> (l1, f),
+    },
+  }
+}
+
+/// Parses a `#x<hex>` even-length byte sequence atom from [lex].
+///
+/// ## Params
+/// - [lex]: Text lexer cursor.
+text_lexer_parse_hex_bytes(lex: TextLexer) -> (TextLexer, [int]) | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, tok) -> {
+      n = tok.byte_len;
+      // `#x` prefix: bytes 35 (`#`) then 120 (`x`).
+      p0 = tok.byte_at(0) else #outOfBounds -> 0;
+      p1 = tok.byte_at(1) else #outOfBounds -> 0;
+      if n < 2 || p0 != 35 || p1 != 120 {
+        #err(text_lexer_err(l1, "expected `#x<hex>` bytes literal, got `" ++ tok ++ "`"))
+      } else {
+        hex_len = n - 2;
+        if bitAnd(hex_len, 1) != 0 {
+          #err(text_lexer_err(l1, "odd hex digit count in `" ++ tok ++ "`"))
+        } else {
+          pairs = shr(hex_len, 1);
+          res = loop i {
+            initial .out: [int] = [];
+            initial .ok = true;
+            while i < pairs && ok;
+            hi = decode_nibble(tok.byte_at(2 + i * 2) else #outOfBounds -> 0);
+            lo = decode_nibble(tok.byte_at(2 + i * 2 + 1) else #outOfBounds -> 0);
+            if hi < 0 || lo < 0 {
+              ok' = false;
+            } else {
+              out' = out.push(shl(hi, 4) + lo);
+            };
+          };
+          if res.ok { (l1, res.out) } else { #err(text_lexer_err(l1, "invalid hex byte")) }
+        }
+      }
+    },
+  }
+}
+
+/// Parses a [Span] S-expression (`(span synthetic)` or `(span file start end)`).
+///
+/// ## Params
+/// - [lex]: Text lexer cursor.
+parse_span(lex: TextLexer) -> (TextLexer, Span) | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_expect_kw(l1, "span") {
+      #err(e) -> #err(e),
+      l2 -> match text_lexer_next_atom(l2) {
+        #err(e) -> #err(e),
+        (l3, first) -> if first == "synthetic" {
+          match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, span_synthetic()) }
+        } else {
+          match parse_uint_bounded(first, u32_max()) {
+            #invalid -> #err(text_lexer_err(l3, "invalid span file id `" ++ first ++ "`")),
+            file -> match text_lexer_parse_u32(l3) {
+              #err(e) -> #err(e),
+              (l4, start) -> match text_lexer_parse_u32(l4) {
+                #err(e) -> #err(e),
+                (l5, end) -> match text_lexer_expect_rparen(l5) {
+                  #err(e) -> #err(e),
+                  l6 -> (l6, span_new(file_id_new(file), byte_pos_new(start), byte_pos_new(end))),
+                },
+              },
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Parses a [ConstVal] S-expression (`unit` or `(bool|int|rat|f64|f32|str|bytes|atom ...)`).
+///
+/// ## Params
+/// - [lex]: Text lexer cursor.
+/// - [it]: Owned string interner (updated when interning `#atom`).
+parse_const_val(lex: TextLexer, it: StringInterner) -> (TextLexer, StringInterner, ConstVal)
+  | #err(CodecError) {
+  (l0, is_lp) = text_lexer_peek_lparen(lex);
+  if !is_lp { match text_lexer_expect_kw(l0, "unit") { #err(e) -> #err(e), l1 -> (l1, it, #unit) } } else {
+    match text_lexer_expect_lparen(l0) {
+      #err(e) -> #err(e),
+      l1 -> match text_lexer_next_atom(l1) {
+        #err(e) -> #err(e),
+        (l2, tag) -> {
+          parsed: (TextLexer, StringInterner, ConstVal) | #err(CodecError) = if tag == "bool" {
+            match text_lexer_parse_bool(l2) { #err(e) -> #err(e), (l3, b) -> (l3, it, #bool(b)) }
+          } else if tag == "int" {
+            match text_lexer_parse_int(l2) { #err(e) -> #err(e), (l3, v) -> (l3, it, #int(v)) }
+          } else if tag == "rat" {
+            match text_lexer_parse_rat(l2) { #err(e) -> #err(e), (l3, r) -> (l3, it, #rat(r)) }
+          } else if tag == "f64" {
+            match text_lexer_parse_f64(l2) { #err(e) -> #err(e), (l3, f) -> (l3, it, #f64(f)) }
+          } else if tag == "f32" {
+            match text_lexer_parse_f32(l2) { #err(e) -> #err(e), (l3, f) -> (l3, it, #f32(f)) }
+          } else if tag == "str" {
+            match text_lexer_next_string(l2) { #err(e) -> #err(e), (l3, s) -> (l3, it, #str(s)) }
+          } else if tag == "bytes" {
+            match text_lexer_parse_hex_bytes(l2) { #err(e) -> #err(e), (l3, bs) -> (l3, it, #bytes(bs)) }
+          } else if tag == "atom" {
+            match text_lexer_next_string(l2) {
+              #err(e) -> #err(e),
+              (l3, s) -> {
+                (it1, sym) = interner_intern(it, s);
+                (l3, it1, #atom(sym))
+              },
+            }
+          } else { #err(text_lexer_err(l2, "unknown const tag `" ++ tag ++ "`")) };
+          match parsed {
+            #err(e) -> #err(e),
+            (l3, it1, cv) -> match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, it1, cv) },
+          }
+        },
+      },
+    }
+  }
+}

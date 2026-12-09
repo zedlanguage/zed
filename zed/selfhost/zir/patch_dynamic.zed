@@ -1,0 +1,466 @@
+//! Dynamic RVSDG-keyed batch specification, validation, hashing, and binary codec for Tier-2 versioned
+//! `patch` / `splice` plans. Imports stay acyclic through [zir.patch_validate.error].
+//!
+//! Mirrors: crates/zed-zir/src/patch_dynamic.rs
+
+import zir.theta_codec_ty.{
+  Reader,
+  push_opt_u32,
+  push_u32,
+  push_u64,
+  reader_read_bool,
+  reader_read_opt_u32,
+  reader_read_u32,
+  reader_read_u64,
+  reader_read_u8,
+};
+
+import zir.theta_validate.{ThetaError};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher};
+
+import zir.patch.{DynamicPatchSpec, PatchEditKind, PatchPlan};
+
+import zir.patch_validate.error.{PatchPlanError, PatchUnitRes};
+
+import zir.arr.{OptInt};
+
+/// Optional per-entity alpha digest (`Option<Digest>`).
+type OptDigest = #none | #some(Digest);
+
+/// One runtime edit entry in a dynamic delta batch.
+///
+/// ## Fields
+/// - [key]: target map key, rank index, or `Seq` origin key.
+/// - [kind]: edit operator (`#set`, `#insert`, `#delete`, `#update`).
+/// - [value]: payload value (new value for `#set`/`#insert`, operand for `#update`, `0` for `#delete`).
+struct DynamicDeltaEntry { key: int, kind: PatchEditKind, value: int }
+
+/// Result of decoding a [DynamicPatchSpec] from a [Reader].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_reader, spec)`.
+/// - [#err]: [PatchPlanError] codec error.
+type DecodeDynSpecRes = #ok((Reader, DynamicPatchSpec)) | #err(PatchPlanError);
+
+/// Result of reading a boolean byte from a [Reader].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_reader, flag)`.
+/// - [#err]: [PatchPlanError] codec error.
+type ReadBoolRes = #ok((Reader, bool)) | #err(PatchPlanError);
+
+/// Result of reading an optional unsigned 64-bit integer from a [Reader].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_reader, opt_u64)`.
+/// - [#err]: [PatchPlanError] codec error.
+type ReadOptU64Res = #ok((Reader, OptInt)) | #err(PatchPlanError);
+
+/// Checks that runtime delta batch length [len] does not exceed `spec.max_dynamic_edits`.
+///
+/// ## Params
+/// - [spec]: dynamic batch descriptor.
+/// - [len]: runtime delta batch length.
+///
+/// ## Returns
+/// `#ok(())` when within bound or unbounded, else `#err(#invalidDynamicPatch(...))`.
+dynamic_patch_spec_validate_delta_len(
+  spec: DynamicPatchSpec,
+  len: int,
+) -> PatchUnitRes = match spec.max_dynamic_edits {
+  #none -> #ok(()),
+  #some(max_n) -> if len > max_n {
+    #err(#invalidDynamicPatch("runtime delta length exceeds declared max_dynamic_edits"))
+  } else { #ok(()) },
+};
+
+/// Creates a minimal [DynamicPatchSpec] over [delta_src] with conservative flags.
+///
+/// ## Params
+/// - [delta_src]: RVSDG `ValueId` supplying runtime delta entries.
+///
+/// ## Returns
+/// Default [DynamicPatchSpec] with no version edges or update lambda attached.
+dynamic_patch_spec_new(delta_src: int) -> DynamicPatchSpec = DynamicPatchSpec(
+  delta_src:,
+  update_lambda: #none,
+  base_version_edge: #none,
+  post_version_edge: #none,
+  max_dynamic_edits: #none,
+  may_contain_insert: false,
+  may_contain_delete: false,
+  may_contain_update: false,
+  keys_statically_in_domain: false,
+);
+
+/// Attaches explicit immutable `(base_version_edge, post_version_edge)` separation to [spec].
+///
+/// ## Params
+/// - [spec]: base dynamic specification.
+/// - [base]: pre-patch collection version `ValueId`.
+/// - [post]: post-patch collection version `ValueId`.
+///
+/// ## Returns
+/// Updated [DynamicPatchSpec].
+dynamic_patch_spec_with_version_edges(
+  spec: DynamicPatchSpec,
+  base: int,
+  post: int,
+) -> DynamicPatchSpec = spec with { base_version_edge = #some(base), post_version_edge = #some(post) };
+
+/// Attaches a ZIR `update_lambda` `FuncId` and sets `may_contain_update = true`.
+///
+/// ## Params
+/// - [spec]: base dynamic specification.
+/// - [func]: ZIR function `FuncId` `(old_val, payload) -> new_val`.
+///
+/// ## Returns
+/// Updated [DynamicPatchSpec].
+dynamic_patch_spec_with_update_lambda(spec: DynamicPatchSpec, func: int) -> DynamicPatchSpec = spec with {
+  update_lambda = #some(func),
+  may_contain_update = true,
+};
+
+/// Maps a [ThetaError] from [Reader] primitives into a `#codec` [PatchPlanError].
+///
+/// ## Params
+/// - [err]: underlying reader error.
+///
+/// ## Returns
+/// Mapped `#codec(reason)` [PatchPlanError].
+map_theta_codec_err(err: ThetaError) -> PatchPlanError = match err {
+  #codec(reason) -> #codec(reason),
+  _ -> #codec("unexpected reader failure"),
+};
+
+/// Reads one canonical boolean byte (`0` -> `false`, `1` -> `true`) from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok((next_reader, flag))` or `#err(#codec(...))`.
+read_bin_bool(r: Reader) -> ReadBoolRes = match reader_read_bool(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, b) -> #ok((r1, b)),
+};
+
+/// Validates a [PatchPlan] carrying `dynamic_delta = #some(spec)` in $O(1)$ time.
+///
+/// ## Params
+/// - [plan]: candidate dynamic [PatchPlan].
+/// - [spec]: attached [DynamicPatchSpec].
+///
+/// ## Returns
+/// `#ok(())` when valid, or the first [PatchPlanError] detected.
+validate_dynamic_patch_plan(plan: PatchPlan, spec: DynamicPatchSpec) -> PatchUnitRes = if plan.edits.len > 0 {
+  #err(#invalidDynamicPatch("dynamic patch plan must not mix static literal edits"))
+} else {
+  match validate_dynamic_version_separation(spec) {
+    #err(e) -> #err(e),
+    #ok(_) -> match validate_dynamic_target_ops(plan, spec) {
+      #err(e) -> #err(e),
+      #ok(_) -> validate_dynamic_domain_prune(plan, spec),
+    },
+  }
+};
+
+/// Checks version-edge pairing, non-aliasing, and `update_lambda` consistency on [spec].
+///
+/// ## Params
+/// - [spec]: dynamic batch descriptor.
+///
+/// ## Returns
+/// `#ok(())` or `#err(PatchPlanError)`.
+local validate_dynamic_version_separation(spec: DynamicPatchSpec) -> PatchUnitRes {
+  ver_res: PatchUnitRes = match spec.base_version_edge {
+    #some(base) -> match spec.post_version_edge {
+      #some(post) -> if base == post {
+        #err(#versionEdgeAliasing("base_version_edge and post_version_edge must be distinct"))
+      } else if base == spec.delta_src || post == spec.delta_src {
+        #err(#versionEdgeAliasing("version edges must not alias delta_src"))
+      } else { #ok(()) },
+      #none -> #err(
+        #invalidDynamicPatch("base_version_edge and post_version_edge must both be set or both None"),
+      ),
+    },
+    #none -> match spec.post_version_edge {
+      #some(_) -> #err(
+        #invalidDynamicPatch("base_version_edge and post_version_edge must both be set or both None"),
+      ),
+      #none -> #ok(()),
+    },
+  };
+  match ver_res {
+    #err(e) -> #err(e),
+    #ok(_) -> match spec.update_lambda {
+      #some(_) -> if !spec.may_contain_update {
+        #err(#invalidDynamicPatch("update_lambda requires may_contain_update = true"))
+      } else { #ok(()) },
+      #none -> #ok(()),
+    },
+  }
+}
+
+/// Validates target-kind operation restrictions on a dynamic [PatchPlan].
+///
+/// ## Params
+/// - [plan]: enclosing plan.
+/// - [spec]: dynamic batch descriptor.
+///
+/// ## Returns
+/// `#ok(())` or `#err(#invalidDynamicPatch(...))`.
+local validate_dynamic_target_ops(plan: PatchPlan, spec: DynamicPatchSpec) -> PatchUnitRes = if plan.op_kind
+  == #patch
+  && plan.target_kind == #rankArray
+  && (spec.may_contain_insert || spec.may_contain_delete) {
+  #err(#invalidDynamicPatch("rank-level dynamic patch forbids #insert and #delete; use splice"))
+} else if plan.op_kind == #patch && plan.target_kind == #seq && spec.may_contain_insert {
+  #err(#invalidDynamicPatch("Seq dynamic patch forbids #insert; use splice"))
+} else { #ok(()) };
+
+/// Validates `domain_prune` soundness flags for a dynamic [PatchPlan].
+///
+/// ## Params
+/// - [plan]: enclosing plan.
+/// - [spec]: dynamic batch descriptor.
+///
+/// ## Returns
+/// `#ok(())` or `#err(#invalidDomainPrune(...))`.
+local validate_dynamic_domain_prune(plan: PatchPlan, spec: DynamicPatchSpec) -> PatchUnitRes {
+  dp = plan.domain_prune;
+  is_map_or_fn = plan.target_kind == #map || plan.target_kind == #functionOverride;
+  need_exists = plan.op_kind == #patch && spec.may_contain_insert && is_map_or_fn;
+  if (plan.op_kind == #splice || plan.target_kind == #rankArray) && dp.may_emit_exists {
+    #err(#invalidDomainPrune("#exists is impossible for splice or rank-array targets"))
+  } else if is_map_or_fn && dp.may_emit_oob {
+    #err(#invalidDomainPrune("#outOfBounds is impossible for Map or FunctionOverride targets"))
+  } else if need_exists && !dp.may_emit_exists {
+    #err(#invalidDomainPrune("cannot prune undischarged #exists atom on dynamic patch"))
+  } else if !spec.keys_statically_in_domain {
+    need_missing = plan.op_kind == #splice && plan.target_kind == #seq
+      || (spec.may_contain_delete || spec.may_contain_update) && plan.target_kind != #rankArray;
+    if need_missing && !dp.may_emit_missing {
+      #err(#invalidDomainPrune("cannot prune undischarged #missing atom on dynamic patch"))
+    } else if plan.target_kind == #rankArray && !dp.may_emit_oob {
+      #err(#invalidDomainPrune("cannot prune undischarged #outOfBounds atom on dynamic rank patch"))
+    } else { #ok(()) }
+  } else { #ok(()) }
+}
+
+/// Writes an optional `u32` handle into framed [Hasher] matching `Hasher::write_option`.
+///
+/// ## Params
+/// - [h]: active hasher.
+/// - [opt]: optional 32-bit handle.
+///
+/// ## Returns
+/// Updated [Hasher].
+local hash_opt_u32(h: Hasher, opt: OptInt) -> Hasher = match opt {
+  #none -> h.write_option(false, hn -> hn),
+  #some(v) -> h.write_option(true, hh -> hh.write_u32(v)),
+};
+
+/// Writes an optional `u64` integer into framed [Hasher] matching `Hasher::write_option`.
+///
+/// ## Params
+/// - [h]: active hasher.
+/// - [opt]: optional 64-bit integer.
+///
+/// ## Returns
+/// Updated [Hasher].
+local hash_opt_u64(h: Hasher, opt: OptInt) -> Hasher = match opt {
+  #none -> h.write_option(false, hn -> hn),
+  #some(v) -> h.write_option(true, hh -> hh.write_u64(v)),
+};
+
+/// Writes an optional nested [Digest] into framed [Hasher] matching `Hasher::write_option`.
+///
+/// ## Params
+/// - [h]: active hasher.
+/// - [opt]: optional 32-byte digest.
+///
+/// ## Returns
+/// Updated [Hasher].
+local hash_opt_digest(h: Hasher, opt: OptDigest) -> Hasher = match opt {
+  #none -> h.write_option(false, hn -> hn),
+  #some(d) -> h.write_option(true, hh -> hh.write_digest(d)),
+};
+
+/// Looks up an optional handle's digest inside dense table [table].
+///
+/// ## Params
+/// - [opt]: optional handle index.
+/// - [table]: finalized digest map keyed by handle ID.
+///
+/// ## Returns
+/// `#some(digest)` when handle is present and mapped, otherwise `#none`.
+local lookup_opt_digest(opt: OptInt, table: int ->? Digest) -> OptDigest = match opt {
+  #none -> #none,
+  #some(idx) -> match table.get(idx) { #notFound -> #none, d -> #some(d) },
+};
+
+/// Writes the shared cardinality bound and boolean flags of [spec] into [h].
+///
+/// ## Params
+/// - [h]: active hasher.
+/// - [spec]: dynamic batch descriptor.
+///
+/// ## Returns
+/// Updated [Hasher].
+local write_dynamic_patch_flags(h: Hasher, spec: DynamicPatchSpec) -> Hasher {
+  h1 = hash_opt_u64(h, spec.max_dynamic_edits);
+  h2 = h1.write_u8(if spec.may_contain_insert then 1 else 0);
+  h3 = h2.write_u8(if spec.may_contain_delete then 1 else 0);
+  h4 = h3.write_u8(if spec.may_contain_update then 1 else 0);
+  h4.write_u8(if spec.keys_statically_in_domain then 1 else 0)
+}
+
+/// Mixes [spec] into a standalone `PatchPlan` BLAKE3 [Hasher] bit-for-bit identically to Rust.
+///
+/// ## Params
+/// - [h]: active hasher.
+/// - [spec]: dynamic batch descriptor.
+///
+/// ## Returns
+/// Updated [Hasher].
+write_dynamic_patch_hash(h: Hasher, spec: DynamicPatchSpec) -> Hasher {
+  h1 = h.write_u8(1);
+  h2 = h1.write_u32(spec.delta_src);
+  h3 = hash_opt_u32(h2, spec.update_lambda);
+  h4 = hash_opt_u32(h3, spec.base_version_edge);
+  h5 = hash_opt_u32(h4, spec.post_version_edge);
+  write_dynamic_patch_flags(h5, spec)
+}
+
+/// Mixes [spec] into a module-scoped α-invariant BLAKE3 [Hasher] committing handles via digests.
+///
+/// ## Params
+/// - [h]: active hasher.
+/// - [spec]: dynamic batch descriptor.
+/// - [value_digests]: finalized `ValueId -> Digest` map.
+/// - [func_digests]: finalized `FuncId -> Digest` map.
+///
+/// ## Returns
+/// Updated [Hasher].
+write_dynamic_patch_alpha_hash(
+  h: Hasher,
+  spec: DynamicPatchSpec,
+  value_digests: int ->? Digest,
+  func_digests: int ->? Digest,
+) -> Hasher {
+  h1 = h.write_u8(2);
+  delta_d = lookup_opt_digest(#some(spec.delta_src), value_digests);
+  h2 = hash_opt_digest(h1, delta_d);
+  h3 = hash_opt_digest(h2, lookup_opt_digest(spec.update_lambda, func_digests));
+  h4 = hash_opt_digest(h3, lookup_opt_digest(spec.base_version_edge, value_digests));
+  h5 = hash_opt_digest(h4, lookup_opt_digest(spec.post_version_edge, value_digests));
+  write_dynamic_patch_flags(h5, spec)
+}
+
+/// Encodes [spec] into canonical binary wire bytes matching Rust `encode_dynamic_patch_spec`.
+///
+/// ## Params
+/// - [buf]: destination byte array.
+/// - [spec]: dynamic batch descriptor.
+///
+/// ## Returns
+/// Extended byte array.
+encode_dynamic_patch_spec(buf: [int], spec: DynamicPatchSpec) -> [int] {
+  b1 = push_u32(buf, spec.delta_src);
+  b2 = push_opt_u32(b1, spec.update_lambda);
+  b3 = push_opt_u32(b2, spec.base_version_edge);
+  b4 = push_opt_u32(b3, spec.post_version_edge);
+  b5 = match spec.max_dynamic_edits { #none -> b4.push(0), #some(n) -> push_u64(b4.push(1), n) };
+  b6 = b5.push(if spec.may_contain_insert then 1 else 0);
+  b7 = b6.push(if spec.may_contain_delete then 1 else 0);
+  b8 = b7.push(if spec.may_contain_update then 1 else 0);
+  b8.push(if spec.keys_statically_in_domain then 1 else 0)
+}
+
+/// Decodes a tagged optional `u64` dynamic edit bound from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok((next_reader, opt_u64))` or `#err(PatchPlanError)`.
+local read_dyn_opt_u64(r: Reader) -> ReadOptU64Res = match reader_read_u8(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, tag) -> if tag == 0 { #ok((r1, #none)) } else if tag == 1 {
+    match reader_read_u64(r1) { #err(e) -> #err(map_theta_codec_err(e)), (r2, v) -> #ok((r2, #some(v))) }
+  } else { #err(#codec("invalid dynamic edit bound tag")) },
+};
+
+/// Decodes a [DynamicPatchSpec] from canonical binary wire bytes.
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok((next_reader, spec))` or `#err(PatchPlanError)`.
+decode_dynamic_patch_spec(r: Reader) -> DecodeDynSpecRes = match reader_read_u32(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, delta_src) -> match reader_read_opt_u32(r1) {
+    #err(e) -> #err(map_theta_codec_err(e)),
+    (r2, upd) -> match reader_read_opt_u32(r2) {
+      #err(e) -> #err(map_theta_codec_err(e)),
+      (r3, base) -> match reader_read_opt_u32(r3) {
+        #err(e) -> #err(map_theta_codec_err(e)),
+        (r4, post) -> decode_dynamic_tail(r4, delta_src, upd, base, post),
+      },
+    },
+  },
+};
+
+/// Decodes the trailing cardinality bound and 4 boolean flags of [DynamicPatchSpec].
+///
+/// ## Params
+/// - [r]: reader positioned after `post_version_edge`.
+/// - [delta_src]: decoded `delta_src` handle.
+/// - [update_lambda]: decoded optional `update_lambda`.
+/// - [base_version_edge]: decoded optional `base_version_edge`.
+/// - [post_version_edge]: decoded optional `post_version_edge`.
+///
+/// ## Returns
+/// `#ok((next_reader, spec))` or `#err(PatchPlanError)`.
+local decode_dynamic_tail(
+  r: Reader,
+  delta_src: int,
+  update_lambda: OptInt,
+  base_version_edge: OptInt,
+  post_version_edge: OptInt,
+) -> DecodeDynSpecRes = match read_dyn_opt_u64(r) {
+  #err(e) -> #err(e),
+  #ok(m_res) -> match read_bin_bool(m_res[0]) {
+    #err(e) -> #err(e),
+    #ok(i_res) -> match read_bin_bool(i_res[0]) {
+      #err(e) -> #err(e),
+      #ok(del_res) -> match read_bin_bool(del_res[0]) {
+        #err(e) -> #err(e),
+        #ok(upd_res) -> match read_bin_bool(upd_res[0]) {
+          #err(e) -> #err(e),
+          #ok(dom_res) -> #ok(
+            (
+              dom_res[0],
+              DynamicPatchSpec(
+                delta_src:,
+                update_lambda:,
+                base_version_edge:,
+                post_version_edge:,
+                max_dynamic_edits: m_res[1],
+                may_contain_insert: i_res[1],
+                may_contain_delete: del_res[1],
+                may_contain_update: upd_res[1],
+                keys_statically_in_domain: dom_res[1],
+              ),
+            ),
+          ),
+        },
+      },
+    },
+  },
+};

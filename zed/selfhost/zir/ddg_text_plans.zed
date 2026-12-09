@@ -1,0 +1,282 @@
+//! Attached-plan sections of the ZIR text codec. Mirrors `crates/zed-zir/src/ddg_text.rs`. Entries preserve
+//! table order and encode each plan with its binary codec in linear output space.
+//!
+//! Mirrors: crates/zed-zir/src/ddg_text.rs
+
+import zir.codec_text_lex.{
+  TextLexer,
+  text_lexer_err,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_peek_rparen,
+};
+
+import zir.codec_text_lex_ext.{text_lexer_parse_hex_bytes};
+
+import zir.codec_text_lit.{format_hex_bytes};
+
+import zir.error.{CodecError};
+
+import zir.frames_codec.{decode_frame_window_plan, encode_frame_window_plan};
+
+import zir.frames_validate_err.{frame_plan_error_show};
+
+import zir.ir.{ZirModule, zir_has_attached_plans, zir_has_par_fork_plans};
+
+import zir.par_fork_codec.{
+  decode_dag_schedule_plan,
+  decode_par_fork_plan,
+  encode_dag_schedule_plan,
+  encode_par_fork_plan,
+};
+
+import zir.ddg_validate_plans_show.{patch_error_show};
+
+import zir.patch_codec.{decode_patch_plan, decode_splice_plan, encode_patch_plan, encode_splice_plan};
+
+import zir.stream_ir_codec.{decode_stream_plan, encode_stream_plan};
+
+import zir.theta_codec.{decode_theta_plan, encode_theta_plan};
+
+import zir.theta_validate_show.{theta_error_show};
+
+import intern.interner.{StringInterner};
+
+/// Renders one `(kind #x<hex>)` attached-plan entry.
+///
+/// ## Params
+/// - [kind]: Plan kind keyword.
+/// - [bytes]: Canonical binary plan encoding.
+///
+/// ## Returns
+/// Entry text preceded by a newline and four-space indent.
+local write_plan_entry(kind: Utf8String, bytes: [int]) -> Utf8String {
+  "\n    (" ++ kind ++ " #x" ++ format_hex_bytes(bytes) ++ ")"
+}
+
+/// Renders the theta, frame, patch, and splice plan entries of [m] in table order.
+///
+/// ## Params
+/// - [m]: Module with attached plans.
+/// - [it]: StringInterner used to encode plan types.
+///
+/// ## Returns
+/// Concatenated entry text.
+local write_interned_plans(m: ZirModule, it: StringInterner) -> Utf8String {
+  thetas = loop i {
+    initial .out = "";
+    while i < m.theta_plans.len;
+    out' = match m.theta_plans[i] {
+      #outOfBounds -> out,
+      p -> out ++ write_plan_entry("theta", encode_theta_plan(p, it)),
+    };
+  }.out;
+  frames = loop i {
+    initial .out = thetas;
+    while i < m.frame_plans.len;
+    out' = match m.frame_plans[i] {
+      #outOfBounds -> out,
+      p -> out ++ write_plan_entry("frame", encode_frame_window_plan(p, it)),
+    };
+  }.out;
+  patches = loop i {
+    initial .out = frames;
+    while i < m.patch_plans.len;
+    out' = match m.patch_plans[i] {
+      #outOfBounds -> out,
+      p -> out ++ write_plan_entry("patch", encode_patch_plan(p, it)),
+    };
+  }.out;
+  loop i {
+    initial .out = patches;
+    while i < m.splice_plans.len;
+    out' = match m.splice_plans[i] {
+      #outOfBounds -> out,
+      p -> out ++ write_plan_entry("splice", encode_splice_plan(p, it)),
+    };
+  }.out
+}
+
+/// Renders the stream, par-fork, and DAG-schedule plan entries of [m] in table order.
+///
+/// ## Params
+/// - [m]: Module with attached plans.
+///
+/// ## Returns
+/// Concatenated entry text.
+local write_plain_plans(m: ZirModule) -> Utf8String {
+  streams = loop i {
+    initial .out = "";
+    while i < m.stream_plans.len;
+    out' = match m.stream_plans[i] {
+      #outOfBounds -> out,
+      p -> out ++ write_plan_entry("stream", encode_stream_plan(p)),
+    };
+  }.out;
+  forks = loop i {
+    initial .out = streams;
+    while i < m.par_fork_plans.len;
+    out' = match m.par_fork_plans[i] {
+      #outOfBounds -> out,
+      p -> out ++ write_plan_entry("par-fork", encode_par_fork_plan(p)),
+    };
+  }.out;
+  loop i {
+    initial .out = forks;
+    while i < m.dag_schedules.len;
+    out' = match m.dag_schedules[i] {
+      #outOfBounds -> out,
+      p -> out ++ write_plan_entry("dag-schedule", encode_dag_schedule_plan(p)),
+    };
+  }.out
+}
+
+/// Renders the optional `(attached-plans ...)` S-expression section of [m].
+///
+/// ## Params
+/// - [m]: Module whose attached plan tables are rendered.
+/// - [it]: StringInterner used to encode plan types.
+///
+/// ## Returns
+/// The section text with trailing newline, or `""` when no plan is attached.
+write_attached_plans_section(m: ZirModule, it: StringInterner) -> Utf8String {
+  if !zir_has_attached_plans(m) && !zir_has_par_fork_plans(m) { "" } else {
+    "  (attached-plans" ++ write_interned_plans(m, it) ++ write_plain_plans(m) ++ ")\n"
+  }
+}
+
+/// Decodes one attached plan of [kind] from [raw] and appends it to the matching table of [m].
+///
+/// ## Params
+/// - [lex]: Lexer after the entry's closing `)` (error position).
+/// - [m]: Module receiving the plan.
+/// - [it]: StringInterner updated by interned plan decoders.
+/// - [kind]: Plan kind keyword.
+/// - [raw]: Decoded hex payload.
+///
+/// ## Returns
+/// `(module, interner)`.
+///
+/// ## Fails
+/// `#text` error for an invalid interned plan or unknown kind; codec errors from plain plan decoders.
+local attach_plan(lex: TextLexer, m: ZirModule, it: StringInterner, kind: Utf8String, raw: [int]) -> (
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  match kind {
+    "theta" -> match decode_theta_plan(raw, it) {
+      #err(e) -> #err(text_lexer_err(lex, "invalid attached theta plan: " ++ theta_error_show(e))),
+      (it2, p) -> (m with { theta_plans = m.theta_plans.push(p) }, it2),
+    },
+    "frame" -> match decode_frame_window_plan(raw, it) {
+      #err(e) -> #err(text_lexer_err(lex, "invalid attached frame plan: " ++ frame_plan_error_show(e))),
+      (it2, p) -> (m with { frame_plans = m.frame_plans.push(p) }, it2),
+    },
+    "patch" -> match decode_patch_plan(raw, it) {
+      #err(e) -> #err(text_lexer_err(lex, "invalid attached patch plan: " ++ patch_error_show(e))),
+      #ok((it2, p)) -> (m with { patch_plans = m.patch_plans.push(p) }, it2),
+    },
+    "splice" -> match decode_splice_plan(raw, it) {
+      #err(e) -> #err(text_lexer_err(lex, "invalid attached splice plan: " ++ patch_error_show(e))),
+      #ok((it2, p)) -> (m with { splice_plans = m.splice_plans.push(p) }, it2),
+    },
+    // Plain plan decoders return `CodecError` directly, propagated unchanged.
+    "stream" -> match decode_stream_plan(raw) {
+      #err(e) -> #err(e),
+      #ok(p) -> (m with { stream_plans = m.stream_plans.push(p) }, it),
+    },
+    "par-fork" -> match decode_par_fork_plan(raw) {
+      #err(e) -> #err(e),
+      p -> (m with { par_fork_plans = m.par_fork_plans.push(p) }, it),
+    },
+    "dag-schedule" -> match decode_dag_schedule_plan(raw) {
+      #err(e) -> #err(e),
+      p -> (m with { dag_schedules = m.dag_schedules.push(p) }, it),
+    },
+    other -> #err(text_lexer_err(lex, "unknown attached plan kind `" ++ other ++ "`")),
+  }
+}
+
+/// Parses one `(kind #x<hex>)` entry and attaches the decoded plan.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the entry's `(`.
+/// - [m]: Module receiving the plan.
+/// - [it]: StringInterner updated by interned plan decoders.
+///
+/// ## Returns
+/// `(lexer, module, interner)`.
+///
+/// ## Fails
+/// `#text` error for malformed entries; decoder errors from [attach_plan].
+local parse_plan_entry(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_next_atom(l1) {
+      #err(e) -> #err(e),
+      (l2, kind) -> match text_lexer_parse_hex_bytes(l2) {
+        #err(e) -> #err(e),
+        (l3, raw) -> match text_lexer_expect_rparen(l3) {
+          #err(e) -> #err(e),
+          l4 -> match attach_plan(l4, m, it, kind, raw) { #err(e) -> #err(e), (m2, it2) -> (l4, m2, it2) },
+        },
+      },
+    },
+  }
+}
+
+/// Parses the body of an `(attached-plans ...)` section (after `(attached-plans` has been consumed).
+///
+/// ## Params
+/// - [lex]: Lexer positioned after the section keyword.
+/// - [m]: Module receiving the decoded plans.
+/// - [interner]: StringInterner updated by interned plan decoders.
+///
+/// ## Returns
+/// `(lexer, module, interner)` with the closing `)` consumed.
+///
+/// ## Fails
+/// The first entry error, or a missing closing `)`.
+parse_attached_plans_body(lex: TextLexer, m: ZirModule, interner: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  res = loop {
+    initial .lx = lex;
+    initial .mm = m;
+    initial .it = interner;
+    initial .ok = true;
+    initial .done = false;
+    initial .err_v: CodecError = #invalidMagic;
+    while ok && !done;
+    (l1, at_end) = text_lexer_peek_rparen(lx);
+    if at_end {
+      lx' = l1;
+      done' = true;
+    } else {
+      match parse_plan_entry(l1, mm, it) {
+        #err(e) -> {
+          ok' = false;
+          err_v' = e;
+        },
+        (l2, m2, it2) -> {
+          lx' = l2;
+          mm' = m2;
+          it' = it2;
+        },
+      };
+    };
+  };
+  if !res.ok { #err(res.err_v) } else {
+    match text_lexer_expect_rparen(res.lx) { #err(e) -> #err(e), l3 -> (l3, res.mm, res.it) }
+  }
+}

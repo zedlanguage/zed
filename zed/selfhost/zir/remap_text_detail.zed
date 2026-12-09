@@ -1,0 +1,254 @@
+//! S-expression witness-detail and enum-slug parsers used by the remap text parser (`remap_text_parse.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/remap_text.rs
+
+import zir.remap.{UniqueFieldDetail, ZirEdgeInvertibility, ZirProofGrade, ZirWitnessDetail};
+
+import zir.remap_codec_tags.{parse_bit_swizzle_text};
+
+import zir.codec_text_lex.{
+  TextLexer,
+  parse_int_str,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_bool,
+  text_lexer_parse_u32,
+  text_lexer_peek_rparen,
+};
+
+import zir.codec_text_lex_ext.{text_lexer_next_string};
+
+import zir.error.{CodecError};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import zir.bytes.{rat_from_ints};
+
+/// Parses `(detail ...)` into a [ZirWitnessDetail](remap.zed).
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+/// - [interner]: String `StringInterner`.
+///
+/// ## Returns
+/// Triple `(next_lexer, ZirWitnessDetail, updated_interner)` or `#err(CodecError)`.
+parse_detail_text(lex: TextLexer, interner: StringInterner) -> (TextLexer, ZirWitnessDetail, StringInterner)
+  | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+  #err(e) -> #err(e),
+  l1 -> match text_lexer_expect_kw(l1, "detail") {
+    #err(e) -> #err(e),
+    l2 -> match text_lexer_next_atom(l2) {
+      #err(e) -> #err(e),
+      (l3, tag) -> match parse_detail_body_text(l3, tag, interner) {
+        #err(e) -> #err(e),
+        (l4, detail, it2) -> match text_lexer_expect_rparen(l4) {
+          #err(e) -> #err(e),
+          l5 -> (l5, detail, it2),
+        },
+      },
+    },
+  },
+};
+
+/// Dispatches the body of `(detail <tag> ...)` by keyword [tag].
+///
+/// ## Params
+/// - [lex]: Lexer positioned right after `tag`.
+/// - [tag]: Detail keyword atom.
+/// - [interner]: String `StringInterner`.
+///
+/// ## Returns
+/// Triple `(next_lexer, ZirWitnessDetail, updated_interner)` or `#err(CodecError)`.
+local parse_detail_body_text(lex: TextLexer, tag: Utf8String, interner: StringInterner) -> (
+  TextLexer,
+  ZirWitnessDetail,
+  StringInterner,
+)
+  | #err(CodecError) = if tag == "identity" { (lex, #identity, interner) } else if tag == "tagged" {
+  match text_lexer_next_string(lex) {
+    #err(e) -> #err(e),
+    (l1, s) -> {
+      (it2, sym) = interner_intern(interner, s);
+      (l1, #tagged(sym), it2)
+    },
+  }
+} else if tag == "perm" {
+  match parse_perm_text(lex) { #err(e) -> #err(e), (l1, d) -> (l1, d, interner) }
+} else if tag == "product" {
+  match text_lexer_parse_u32(lex) { #err(e) -> #err(e), (l1, g) -> (l1, #componentProduct(g), interner) }
+} else if tag == "residue" {
+  match text_lexer_parse_u32(lex) { #err(e) -> #err(e), (l1, a) -> (l1, #residue(a), interner) }
+} else if tag == "int-affine" {
+  match parse_int_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, sl) -> match parse_int_atom(l1) {
+      #err(e) -> #err(e),
+      (l2, off) -> (l2, #monotoneIntAffine(sl, off), interner),
+    },
+  }
+} else if tag == "rat-affine" {
+  match parse_rat_affine_text(lex) { #err(e) -> #err(e), (l1, d) -> (l1, d, interner) }
+} else if tag == "power" {
+  match text_lexer_parse_u32(lex) { #err(e) -> #err(e), (l1, e) -> (l1, #monotonePower(e), interner) }
+} else if tag == "piecewise" {
+  match text_lexer_parse_u32(lex) { #err(e) -> #err(e), (l1, bc) -> (l1, #piecewiseMonotone(bc), interner) }
+} else if tag == "mod" {
+  match parse_int_atom(lex) { #err(e) -> #err(e), (l1, m) -> (l1, #contiguousMod(m), interner) }
+} else if tag == "stride" {
+  match parse_int_atom(lex) { #err(e) -> #err(e), (l1, s) -> (l1, #euclideanStride(s), interner) }
+} else if tag == "unpack" {
+  match parse_int_atom(lex) { #err(e) -> #err(e), (l1, d) -> (l1, #euclideanUnpack(d), interner) }
+} else if tag == "affine-rank" {
+  match text_lexer_parse_u32(lex) {
+    #err(e) -> #err(e),
+    (l1, rk) -> match text_lexer_parse_u32(l1) {
+      #err(e) -> #err(e),
+      (l2, rw) -> (l2, #affineRank(rk, rw), interner),
+    },
+  }
+} else if tag == "verified-call" {
+  match text_lexer_parse_u32(lex) {
+    #err(e) -> #err(e),
+    (l1, tid) -> match parse_grade_str(l1) {
+      #err(e) -> #err(e),
+      (l2, g) -> (l2, #verifiedCall(tid, g), interner),
+    },
+  }
+} else if tag == "unique-field" {
+  match text_lexer_next_string(lex) {
+    #err(e) -> #err(e),
+    (l1, s) -> match parse_grade_str(l1) {
+      #err(e) -> #err(e),
+      (l2, grade) -> match text_lexer_parse_bool(l2) {
+        #err(e) -> #err(e),
+        (l3, transactional) -> {
+          (it2, field) = interner_intern(interner, s);
+          (l3, #uniqueField(UniqueFieldDetail(field:, grade:, transactional:)), it2)
+        },
+      },
+    },
+  }
+} else if tag == "exhaustive-literal" {
+  match text_lexer_parse_u32(lex) { #err(e) -> #err(e), (l1, ec) -> (l1, #exhaustiveLiteral(ec), interner) }
+} else if tag == "bit-swizzle" {
+  match parse_bit_swizzle_text(lex) { #err(e) -> #err(e), (l1, d) -> (l1, d, interner) }
+} else { #err(text_lexer_err(lex, "unknown witness detail `" ++ tag ++ "`")) };
+
+/// Parses zero or more `u32` permutation indices up to `')'`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after `"perm"`.
+///
+/// ## Returns
+/// Pair `(next_lexer, ZirWitnessDetail)` or `#err(CodecError)`.
+local parse_perm_text(lex: TextLexer) -> (TextLexer, ZirWitnessDetail) | #err(CodecError) {
+  res = loop _step {
+    initial cur = lex;
+    initial xs: [int] = [];
+    initial done = false;
+    initial err: #none | #some(CodecError) = #none;
+    while !done && match err { #none -> true, _ -> false };
+    (c1, is_r) = text_lexer_peek_rparen(cur);
+    if is_r {
+      cur' = c1;
+      done' = true;
+    } else {
+      match text_lexer_parse_u32(c1) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        (c2, v) -> {
+          cur' = c2;
+          xs' = xs.push(v);
+        },
+      };
+    };
+    (cur, xs, err)
+  };
+  (l_end, xs, err_opt) = res;
+  match err_opt { #some(e) -> #err(e), #none -> (l_end, #permutation(xs)) }
+}
+
+/// Parses an arbitrary-precision signed integer atom from [lex].
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+///
+/// ## Returns
+/// Pair `(next_lexer, int)` or `#err(CodecError)`.
+local parse_int_atom(lex: TextLexer) -> (TextLexer, int) | #err(CodecError) = match text_lexer_next_atom(
+  lex,
+) {
+  #err(e) -> #err(e),
+  (l1, tok) -> match parse_int_str(tok) {
+    #invalid -> #err(text_lexer_err(l1, "invalid integer `" ++ tok ++ "`")),
+    v -> (l1, v),
+  },
+};
+
+/// Parses four integers `(sn sd on od)` into `#monotoneRatAffine(slope, offset)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after `"rat-affine"`.
+///
+/// ## Returns
+/// Pair `(next_lexer, ZirWitnessDetail)` or `#err(CodecError)`.
+local parse_rat_affine_text(lex: TextLexer) -> (TextLexer, ZirWitnessDetail)
+  | #err(CodecError) = match parse_int_atom(lex) {
+  #err(e) -> #err(e),
+  (l1, sn) -> match parse_int_atom(l1) {
+    #err(e) -> #err(e),
+    (l2, sd) -> match rat_from_ints(sn, sd) {
+      #zeroDen -> #err(text_lexer_err(l2, "zero denominator in rational slope")),
+      slope -> match parse_int_atom(l2) {
+        #err(e) -> #err(e),
+        (l3, on) -> match parse_int_atom(l3) {
+          #err(e) -> #err(e),
+          (l4, od) -> match rat_from_ints(on, od) {
+            #zeroDen -> #err(text_lexer_err(l4, "zero denominator in rational offset")),
+            offset -> (l4, #monotoneRatAffine(slope, offset)),
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Parses a [ZirEdgeInvertibility](remap.zed) slug from [lex].
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+///
+/// ## Returns
+/// Pair `(next_lexer, ZirEdgeInvertibility)` or `#err(CodecError)`.
+parse_inv_str(lex: TextLexer) -> (TextLexer, ZirEdgeInvertibility)
+  | #err(CodecError) = match text_lexer_next_atom(lex) {
+  #err(e) -> #err(e),
+  (l1, tok) -> if tok == "bijective" { (l1, #bijective) } else if tok == "injective" {
+    (l1, #injective)
+  } else if tok == "finitely-invertible" { (l1, #finitelyInvertible) } else if tok == "backlinked" {
+    (l1, #backlinked)
+  } else { #err(text_lexer_err(l1, "unknown invertibility `" ++ tok ++ "`")) },
+};
+
+/// Parses a [ZirProofGrade](remap.zed) slug from [lex].
+///
+/// ## Params
+/// - [lex]: Active `TextLexer`.
+///
+/// ## Returns
+/// Pair `(next_lexer, ZirProofGrade)` or `#err(CodecError)`.
+parse_grade_str(lex: TextLexer) -> (TextLexer, ZirProofGrade) | #err(CodecError) = match text_lexer_next_atom(
+  lex,
+) {
+  #err(e) -> #err(e),
+  (l1, tok) -> if tok == "axiom" { (l1, #axiom) } else if tok == "checked-exhaustive" {
+    (l1, #checkedExhaustive)
+  } else if tok == "proved" { (l1, #proved) } else if tok == "bounded" { (l1, #bounded) } else if tok
+    == "obligated" { (l1, #obligated) } else if tok == "assumed" { (l1, #assumed) } else if tok == "unknown" {
+    (l1, #unknown)
+  } else { #err(text_lexer_err(l1, "unknown proof grade `" ++ tok ++ "`")) },
+};

@@ -1,0 +1,363 @@
+//! Constant emission, `Gamma`-based selection, and extended-integer arithmetic for the scan lowering.
+//!
+//! Mirrors: crates/zed-zir/src/scan_lower_ext.rs, crates/zed-zir/src/scan_lower_ops.rs
+//! (`emit_semiring_const`)
+//!
+//! Extended carriers encode `{-inf, finite, +inf}` as a `(kind, value)` tuple with kind `-1`, `0`, or `1`.
+//! [emit_semiring_const] lives here rather than in [scan_lower_ops](scan_lower_ops.zed) because this file
+//! needs it and the ops file imports this one; Zed imports cannot form a cycle. The lifted-identity emitters
+//! are in [scan_lower_ext_identity](scan_lower_ext_identity.zed); the carrier types are in
+//! [scan_lower_ext_types](scan_lower_ext_types.zed).
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir.{RegionKind};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.builder.{param_spec_new};
+
+import zir.scan_types.{ScanScalarCarrier, ScanSemiring};
+
+import zir.scan_plan.{AssociativeCombiner, AtomicCombiner};
+
+import zir.scan_lower_ext_types.{scalar_zir_type, uses_extended_carrier};
+
+import zir.scan_lower_emitter.{
+  ScanEmitter,
+  scan_emitter_create_region,
+  scan_emitter_emit_const,
+  scan_emitter_emit_gamma,
+  scan_emitter_emit_prim,
+  scan_emitter_set_region_results,
+};
+
+import zir.arr.{get_int};
+
+import num.convert_cast.{int_to_f32_round_bits, int_to_f64_round};
+
+import num.float.{F64_SIGN_MASK, canon_f64_from_bits, f64_to_bits};
+
+import num.float32.{canon_f32_from_bits};
+
+import num.int.{int_from_zed};
+
+import num.rat.{rat_from_int};
+
+import span.types.{Span};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Bit pattern of `-0.0f32`.
+F32_NEG_ZERO_BITS = 2147483648;
+
+/// Emits the scalar constant [val] of [carrier]; `0` is `-0.0` for floats (the identity of float `+`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [carrier]: Scalar carrier.
+/// - [val]: Small integer value (`-1`, `0`, or `1` at every call site).
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, value)`; strings, bytes, and arrays emit the empty value.
+emit_semiring_const(e: ScanEmitter, region: RegionId, carrier: ScanScalarCarrier, val: int, span: Span) -> (
+  ScanEmitter,
+  ValueId,
+) {
+  fact = edge_fact_typed(scalar_zir_type(carrier));
+  f64_bits = if val == 0 then F64_SIGN_MASK else f64_to_bits(int_to_f64_round(int_from_zed(val)));
+  f32_bits = if val == 0 then F32_NEG_ZERO_BITS else int_to_f32_round_bits(int_from_zed(val));
+  cv: ConstVal | #arrayMake = match carrier {
+    #int -> #int(val),
+    #rat -> #rat(rat_from_int(int_from_zed(val))),
+    #bool -> #bool(val != 0),
+    #f64 -> #f64(canon_f64_from_bits(f64_bits)),
+    #f32 -> #f32(canon_f32_from_bits(f32_bits)),
+    #str -> #str(""),
+    #bytes -> #bytes([]),
+    #array -> #arrayMake,
+  };
+  match cv {
+    #arrayMake -> scan_emitter_emit_prim(e, region, #arrayMake, [], fact, span),
+    c -> scan_emitter_emit_const(e, region, c, fact, span),
+  }
+}
+
+/// Emits `pred ? on_true : on_false` as a two-branch `Gamma` (branch 0 is the false arm).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [pred]: Boolean selector.
+/// - [on_true]: Value when true.
+/// - [on_false]: Value when false.
+/// - [fact]: Fact of both values and the result.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, selected_value)`.
+emit_gamma_select(
+  e: ScanEmitter,
+  region: RegionId,
+  pred: ValueId,
+  on_true: ValueId,
+  on_false: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  specs = [param_spec_new(fact), param_spec_new(fact)];
+  (e1, br_false, pf) = scan_emitter_create_region(e, #gammaBranch, specs);
+  e2 = scan_emitter_set_region_results(e1, br_false, [get_int(pf, 1, 0)]);
+  (e3, br_true, pt) = scan_emitter_create_region(e2, #gammaBranch, specs);
+  e4 = scan_emitter_set_region_results(e3, br_true, [get_int(pt, 0, 0)]);
+  (e5, outs) = scan_emitter_emit_gamma(
+    e4,
+    region,
+    pred,
+    [on_true, on_false],
+    [br_false, br_true],
+    [fact],
+    span,
+  );
+  (e5, get_int(outs, 0, 0))
+}
+
+/// Emits IEEE `min`/`max` with NaN propagation and signed-zero handling (`min(-0, +0) = -0`,
+/// `max(-0, +0) = +0`).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [carrier]: `#f64` or `#f32`.
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+/// - [pick_min]: True for `min`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, result)`.
+emit_float_extremum(
+  e: ScanEmitter,
+  region: RegionId,
+  carrier: ScanScalarCarrier,
+  lhs: ValueId,
+  rhs: ValueId,
+  pick_min: bool,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  f = edge_fact_typed(scalar_zir_type(carrier));
+  bf = edge_fact_typed(#bool);
+  zero_cv: ConstVal = if carrier == #f32 then #f32(canon_f32_from_bits(0)) else #f64(canon_f64_from_bits(0));
+  (e1, zero) = scan_emitter_emit_const(e, region, zero_cv, f, span);
+  (e2, lhs_nan) = scan_emitter_emit_prim(e1, region, #ne, [lhs, lhs], bf, span);
+  (e3, rhs_nan) = scan_emitter_emit_prim(e2, region, #ne, [rhs, rhs], bf, span);
+  (e4, lhs_z) = scan_emitter_emit_prim(e3, region, #eq, [lhs, zero], bf, span);
+  (e5, rhs_z) = scan_emitter_emit_prim(e4, region, #eq, [rhs, zero], bf, span);
+  (e6, both_z) = scan_emitter_emit_prim(e5, region, #and, [lhs_z, rhs_z], bf, span);
+  // Zero sign rule: -(-l + -r) keeps -0 for min, l + r keeps +0 for max.
+  (e7, zero_res) = if pick_min {
+    (ea, nl) = scan_emitter_emit_prim(e6, region, #neg, [lhs], f, span);
+    (eb, nr) = scan_emitter_emit_prim(ea, region, #neg, [rhs], f, span);
+    (ec, sum) = scan_emitter_emit_prim(eb, region, #add, [nl, nr], f, span);
+    scan_emitter_emit_prim(ec, region, #neg, [sum], f, span)
+  } else { scan_emitter_emit_prim(e6, region, #add, [lhs, rhs], f, span) };
+  (e8, cmp) = scan_emitter_emit_prim(e7, region, if pick_min then #lt else #gt, [lhs, rhs], bf, span);
+  (e9, ord_res) = emit_gamma_select(e8, region, cmp, lhs, rhs, f, span);
+  (e10, nz_res) = emit_gamma_select(e9, region, both_z, zero_res, ord_res, f, span);
+  (e11, r_checked) = emit_gamma_select(e10, region, rhs_nan, rhs, nz_res, f, span);
+  emit_gamma_select(e11, region, lhs_nan, lhs, r_checked, f, span)
+}
+
+/// Emits the extended pair `(kind, val)`.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [carrier]: Scalar carrier.
+/// - [kind]: `-1`, `0`, or `1`.
+/// - [val]: Scalar value.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, pair)`.
+local emit_ext_pair(
+  e: ScanEmitter,
+  region: RegionId,
+  carrier: ScanScalarCarrier,
+  kind: int,
+  val: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  (e1, k) = scan_emitter_emit_const(e, region, #int(kind), edge_fact_typed(#int), span);
+  fact = edge_fact_typed(#tuple([#int, scalar_zir_type(carrier)]));
+  scan_emitter_emit_prim(e1, region, #tupleMake, [k, val], fact, span)
+}
+
+/// Wraps a scalar as a finite semiring entry (`(0, val)` when extended, else [val] unchanged).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [semiring]: Semiring.
+/// - [carrier]: Scalar carrier.
+/// - [val]: Scalar value.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, entry)`.
+emit_semiring_finite(
+  e: ScanEmitter,
+  region: RegionId,
+  semiring: ScanSemiring,
+  carrier: ScanScalarCarrier,
+  val: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) = if uses_extended_carrier(semiring, carrier) then emit_ext_pair(
+  e,
+  region,
+  carrier,
+  0,
+  val,
+  span,
+) else (e, val);
+
+/// Emits the semiring additive identity `0̄` (`-inf` for max-based, `+inf` for min-plus when extended).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [semiring]: Semiring.
+/// - [carrier]: Scalar carrier.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, zero_entry)`.
+emit_semiring_zero(
+  e: ScanEmitter,
+  region: RegionId,
+  semiring: ScanSemiring,
+  carrier: ScanScalarCarrier,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  (e1, zero_s) = emit_semiring_const(e, region, carrier, 0, span);
+  if !uses_extended_carrier(semiring, carrier) then (e1, zero_s) else emit_ext_pair(
+    e1,
+    region,
+    carrier,
+    if semiring == #minAdd then 1 else -1,
+    zero_s,
+    span,
+  )
+}
+
+/// Emits the semiring multiplicative identity `1̄` (`+inf` for max-min, finite `0` for tropical plus).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [semiring]: Semiring.
+/// - [carrier]: Scalar carrier.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, one_entry)`.
+emit_semiring_one(
+  e: ScanEmitter,
+  region: RegionId,
+  semiring: ScanSemiring,
+  carrier: ScanScalarCarrier,
+  span: Span,
+) -> (ScanEmitter, ValueId) = if !uses_extended_carrier(semiring, carrier) {
+  emit_semiring_const(e, region, carrier, 1, span)
+} else {
+  (e1, zero_s) = emit_semiring_const(e, region, carrier, 0, span);
+  emit_ext_pair(e1, region, carrier, if semiring == #maxMin then 1 else 0, zero_s, span)
+};
+
+/// Emits the extended-carrier `min`/`max`: order by kind, then by value when kinds tie.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [carrier]: Scalar carrier.
+/// - [lhs]: Left pair.
+/// - [rhs]: Right pair.
+/// - [pick_min]: True for `min`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, selected_pair)`.
+emit_ext_extremum(
+  e: ScanEmitter,
+  region: RegionId,
+  carrier: ScanScalarCarrier,
+  lhs: ValueId,
+  rhs: ValueId,
+  pick_min: bool,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  int_f = edge_fact_typed(#int);
+  sf = edge_fact_typed(scalar_zir_type(carrier));
+  bf = edge_fact_typed(#bool);
+  (e1, lk) = scan_emitter_emit_prim(e, region, #tupleGet(0), [lhs], int_f, span);
+  (e2, lv) = scan_emitter_emit_prim(e1, region, #tupleGet(1), [lhs], sf, span);
+  (e3, rk) = scan_emitter_emit_prim(e2, region, #tupleGet(0), [rhs], int_f, span);
+  (e4, rv) = scan_emitter_emit_prim(e3, region, #tupleGet(1), [rhs], sf, span);
+  cmp_op = if pick_min then #lt else #gt;
+  (e5, k_cmp) = scan_emitter_emit_prim(e4, region, cmp_op, [lk, rk], bf, span);
+  (e6, k_eq) = scan_emitter_emit_prim(e5, region, #eq, [lk, rk], bf, span);
+  (e7, v_cmp) = scan_emitter_emit_prim(e6, region, cmp_op, [lv, rv], bf, span);
+  (e8, tie) = scan_emitter_emit_prim(e7, region, #and, [k_eq, v_cmp], bf, span);
+  (e9, pick_lhs) = scan_emitter_emit_prim(e8, region, #or, [k_cmp, tie], bf, span);
+  ext_f = edge_fact_typed(#tuple([#int, scalar_zir_type(carrier)]));
+  emit_gamma_select(e9, region, pick_lhs, lhs, rhs, ext_f, span)
+}
+
+/// Emits extended-carrier `+` where kind [absorb_kind] absorbs (`-inf` for max-plus, `+inf` for min-plus).
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [carrier]: Scalar carrier.
+/// - [lhs]: Left pair.
+/// - [rhs]: Right pair.
+/// - [absorb_kind]: Absorbing kind (`-1` or `1`).
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, sum_pair)`.
+emit_ext_add(
+  e: ScanEmitter,
+  region: RegionId,
+  carrier: ScanScalarCarrier,
+  lhs: ValueId,
+  rhs: ValueId,
+  absorb_kind: int,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  int_f = edge_fact_typed(#int);
+  sf = edge_fact_typed(scalar_zir_type(carrier));
+  bf = edge_fact_typed(#bool);
+  (e1, lk) = scan_emitter_emit_prim(e, region, #tupleGet(0), [lhs], int_f, span);
+  (e2, lv) = scan_emitter_emit_prim(e1, region, #tupleGet(1), [lhs], sf, span);
+  (e3, rk) = scan_emitter_emit_prim(e2, region, #tupleGet(0), [rhs], int_f, span);
+  (e4, rv) = scan_emitter_emit_prim(e3, region, #tupleGet(1), [rhs], sf, span);
+  (e5, abs_c) = scan_emitter_emit_const(e4, region, #int(absorb_kind), int_f, span);
+  (e6, oth_c) = scan_emitter_emit_const(e5, region, #int(-absorb_kind), int_f, span);
+  (e7, l_abs) = scan_emitter_emit_prim(e6, region, #eq, [lk, abs_c], bf, span);
+  (e8, r_abs) = scan_emitter_emit_prim(e7, region, #eq, [rk, abs_c], bf, span);
+  (e9, is_abs) = scan_emitter_emit_prim(e8, region, #or, [l_abs, r_abs], bf, span);
+  (e10, l_oth) = scan_emitter_emit_prim(e9, region, #eq, [lk, oth_c], bf, span);
+  (e11, r_oth) = scan_emitter_emit_prim(e10, region, #eq, [rk, oth_c], bf, span);
+  (e12, is_oth) = scan_emitter_emit_prim(e11, region, #or, [l_oth, r_oth], bf, span);
+  (e13, zero_s) = emit_semiring_const(e12, region, carrier, 0, span);
+  (e14, sum_v) = scan_emitter_emit_prim(e13, region, #add, [lv, rv], sf, span);
+  (e15, abs_pair) = emit_ext_pair(e14, region, carrier, absorb_kind, zero_s, span);
+  (e16, oth_pair) = emit_ext_pair(e15, region, carrier, -absorb_kind, zero_s, span);
+  (e17, fin_pair) = emit_ext_pair(e16, region, carrier, 0, sum_v, span);
+  ext_f = edge_fact_typed(#tuple([#int, scalar_zir_type(carrier)]));
+  (e18, non_abs) = emit_gamma_select(e17, region, is_oth, oth_pair, fin_pair, ext_f, span);
+  emit_gamma_select(e18, region, is_abs, abs_pair, non_abs, ext_f, span)
+}

@@ -1,0 +1,275 @@
+//! Allocation layouts of reuse-eligible nodes and the module-wide value layout inference for Perceus in-place
+//! reuse.
+//!
+//! Mirrors: crates/zed-zir/src/rc_reuse.rs (`alloc_layout`, `infer_value_layouts`, `direct_value_layout`,
+//! `propagate_child_param_layouts`, `fill_if_unknown`).
+//!
+//! A value's layout is known either directly (it is output 0 of an allocation node, or its edge fact is a
+//! tuple or range type) or by forwarding: a `Gamma` input with a known layout fills the matching param of
+//! every branch, and a `Theta` init fills the body param when the loop carries the same layout around. The
+//! Rust dense map `ValueId -> Option<ReuseLayout>` becomes a `Map(int, ReuseLayout)` in which an absent key
+//! means "no known layout".
+
+import zir.ir.{
+  Region,
+  ValueDef,
+  ValueOrigin,
+  ZirModule,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_region_pool_slice,
+};
+
+import zir.prim_meta_reuse.{
+  box_alloc_zeroed_layout,
+  range_fact_layout,
+  range_node_has_atom_edge,
+  value_may_be_atom,
+};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_key};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+/// Returns the static heap allocation layout produced by [nid], if it is a reuse-eligible allocation node
+/// (`TupleMake`, `ArrayMake`, 1-arg `AtomWrap`, `BoxAllocZeroed`, `Lambda`, range constructors).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [nid]: Candidate allocation node.
+///
+/// ## Returns
+/// The layout for an allocation node, `#none` otherwise or when [nid] is out of range.
+alloc_layout(m: ZirModule, nid: NodeId) -> ReuseLayout | #none {
+  if nid < 0 || nid >= m.nodes.len { #none } else {
+    nd = m.nodes[nid] else #outOfBounds -> def_empty_node();
+    // Input count fixes the word count of every sized layout.
+    in_len = match zir_node_inputs(m, nid) { #some(xs) -> xs.len, #none -> 0 };
+    match nd.kind {
+      #prim(#tupleMake) -> #tuple(in_len),
+      #prim(#arrayMake) -> #array(in_len),
+      #prim(#atomWrap(_)) -> if in_len == 1 { #atomPayload } else { #none },
+      #prim(#boxAllocZeroed) -> box_alloc_zeroed_layout(m, nid, in_len),
+      // A range node with any atom-typed edge may produce a failure atom instead of a range.
+      #prim(#rangeMake(_)) -> if range_node_has_atom_edge(m, nid) { #none } else { #range },
+      #prim(#rangeMakeOpen) -> if range_node_has_atom_edge(m, nid) { #none } else { #range },
+      #prim(#rangeSlice) -> if range_node_has_atom_edge(m, nid) { #none } else { #range },
+      #lambda(_, _, _) -> #closure(in_len),
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns the layout a value has without forwarding: output 0 of an allocation node, else a tuple or range
+/// edge fact (Rust `direct_value_layout`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [vid]: Value to classify.
+/// - [origin]: Producer of [vid].
+///
+/// ## Returns
+/// The layout when known, `#none` otherwise.
+local direct_value_layout(m: ZirModule, vid: ValueId, origin: ValueOrigin) -> ReuseLayout | #none {
+  // Allocation result: the node fixes the layout.
+  from_node: ReuseLayout | #none = match origin { #nodeOutput(nid, 0) -> alloc_layout(m, nid), _ -> #none };
+  match from_node {
+    #none -> match zir_edge_fact(m, vid) {
+      #none -> #none,
+      #some(fact) -> match fact.ty {
+        #tuple(elems) -> #tuple(elems.len),
+        #range(_) -> range_fact_layout(m, origin),
+        _ -> #none,
+      },
+    },
+    l -> l,
+  }
+}
+
+/// Infers static layouts for all values of [m] in one top-down pass over the region forest (Rust
+/// `infer_value_layouts`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [liveness]: Module liveness supplying `region_postorder`.
+///
+/// ## Returns
+/// Map `ValueId -> ReuseLayout`; values with no known layout are absent.
+infer_value_layouts(m: ZirModule, liveness: ModuleLiveness) -> Map(int, ReuseLayout) {
+  // Direct layouts for every value.
+  base = loop vid {
+    initial .acc: Map(int, ReuseLayout) = Map();
+    while vid < m.values.len;
+    // `vid < m.values.len`, so the fallback origin is never used.
+    def_vd = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+    origin = (m.values[vid] else #outOfBounds -> def_vd).origin;
+    acc' = match direct_value_layout(m, vid, origin) { #none -> acc, l -> acc.set(vid, l) };
+  }.acc;
+  // Reverse postorder visits parents before children, so a forwarded layout reaches nested params.
+  order = liveness.region_postorder;
+  def_reg: Region = def_empty_region();
+  loop k {
+    initial .lay = base;
+    while k < order.len;
+    rid = order[order.len - 1 - k] else #outOfBounds -> -1;
+    nodes = if rid < 0 || rid >= m.regions.len { def_reg.nodes } else {
+      (m.regions[rid] else #outOfBounds -> def_reg).nodes
+    };
+    lay' = loop j {
+      initial .cur = lay;
+      while j < nodes.len;
+      nid = nodes[j] else #outOfBounds -> -1;
+      cur' = propagate_child_param_layouts(m, nid, cur);
+    }.cur;
+  }.lay
+}
+
+/// Returns region [rid] of [m], or an empty region when out of range.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region handle.
+///
+/// ## Returns
+/// The region or an empty `#function` region.
+local region_or_empty(m: ZirModule, rid: int) -> Region {
+  def_reg: Region = def_empty_region();
+  if rid < 0 || rid >= m.regions.len { def_reg } else { m.regions[rid] else #outOfBounds -> def_reg }
+}
+
+/// Forwards known input layouts of a `Gamma` or `Theta` node [nid] to its child region params (Rust
+/// `propagate_child_param_layouts`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [nid]: Node to inspect.
+/// - [layouts]: Current layout map.
+///
+/// ## Returns
+/// [layouts] with newly filled child params.
+local propagate_child_param_layouts(m: ZirModule, nid: NodeId, layouts: Map(int, ReuseLayout)) -> Map(
+  int,
+  ReuseLayout,
+) {
+  // Typed empty list for absent inputs and branches.
+  empty: [int] = [];
+  if nid < 0 || nid >= m.nodes.len { layouts } else {
+    nd = m.nodes[nid] else #outOfBounds -> def_empty_node();
+    inputs = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty };
+    match nd.kind {
+      #gamma(span) -> {
+        brs = match zir_region_pool_slice(m, span) { #some(xs) -> xs, #none -> empty };
+        // Input 0 is the selector; input `slot + 1` feeds param `slot` of every branch.
+        loop s {
+          initial .lay = layouts;
+          while s + 1 < inputs.len;
+          fwd = inputs[s + 1] else #outOfBounds -> -1;
+          lay' = match lay.get(fwd) {
+            #notFound -> lay,
+            layout -> fill_branch_params(m, brs, s, layout, lay),
+          };
+        }.lay
+      },
+      #theta(body) -> if body < 0 || body >= m.regions.len { layouts } else {
+        reg = region_or_empty(m, body);
+        propagate_theta(m, inputs, reg.params, reg.results, layouts)
+      },
+      _ -> layouts,
+    }
+  }
+}
+
+/// Fills param [slot] of every branch region in [brs] with [layout].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [brs]: Branch regions of a `Gamma`.
+/// - [slot]: Param index.
+/// - [layout]: Layout of the forwarded input.
+/// - [layouts]: Current layout map.
+///
+/// ## Returns
+/// [layouts] after [fill_if_unknown] on each existing branch param.
+local fill_branch_params(
+  m: ZirModule,
+  brs: [int],
+  slot: int,
+  layout: ReuseLayout,
+  layouts: Map(int, ReuseLayout),
+) -> Map(int, ReuseLayout) {
+  loop b {
+    initial .lay = layouts;
+    while b < brs.len;
+    br = brs[b] else #outOfBounds -> -1;
+    params = region_or_empty(m, br).params;
+    // A branch with fewer params than forwarded inputs is skipped, as in Rust's `params.get(slot)`.
+    if slot < params.len {
+      p = params[slot] else #outOfBounds -> -1;
+      lay' = fill_if_unknown(m, lay, p, layout);
+    };
+  }.lay
+}
+
+/// Fills `Theta` body params whose init layout is preserved around the loop.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [inputs]: `Theta` inputs (loop inits).
+/// - [params]: Body region params.
+/// - [results]: Body region results; result 0 is the continue predicate, result `slot + 1` the next value.
+/// - [layouts]: Current layout map.
+///
+/// ## Returns
+/// [layouts] with every layout-invariant param filled.
+local propagate_theta(
+  m: ZirModule,
+  inputs: [int],
+  params: [int],
+  results: [int],
+  layouts: Map(int, ReuseLayout),
+) -> Map(int, ReuseLayout) {
+  loop s {
+    initial .lay = layouts;
+    while s < inputs.len;
+    init = inputs[s] else #outOfBounds -> -1;
+    // A missing param or next-value result leaves the slot unfilled, as Rust's `get(..)` chain does.
+    lay' = match lay.get(init) {
+      #notFound -> lay,
+      init_layout -> if s < params.len && s + 1 < results.len {
+        param = params[s] else #outOfBounds -> -1;
+        next = results[s + 1] else #outOfBounds -> -1;
+        // The param keeps the init layout when the loop passes it through or rebuilds the same layout (layout
+        // keys are injective, so equal keys mean equal layouts).
+        same = match lay.get(next) {
+          #notFound -> false,
+          nl -> reuse_layout_key(nl) == reuse_layout_key(init_layout),
+        };
+        if next == param || same { fill_if_unknown(m, lay, param, init_layout) } else { lay }
+      } else { lay },
+    };
+  }.lay
+}
+
+/// Records [layout] for forwarded param [vid] unless it already has one; a `#range` layout is withheld when
+/// the param's own fact admits an atom, matching `rc_verify::indep_layout` (Rust `fill_if_unknown`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [layouts]: Current layout map.
+/// - [vid]: Forwarded param.
+/// - [layout]: Candidate layout.
+///
+/// ## Returns
+/// [layouts], possibly with [vid] set to [layout].
+local fill_if_unknown(m: ZirModule, layouts: Map(int, ReuseLayout), vid: ValueId, layout: ReuseLayout) -> Map(
+  int,
+  ReuseLayout,
+) {
+  atom_range = match layout { #range -> value_may_be_atom(m, vid), _ -> false };
+  known = layouts.contains(vid);
+  if !known && !atom_range { layouts.set(vid, layout) } else { layouts }
+}

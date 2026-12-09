@@ -1,0 +1,424 @@
+//! `#apply` state-type checks for the parametric solver, mirroring the call-site half of
+//! `crates/zed-zir/src/validate_ports/summary_check.rs`.
+//!
+//! A call into the current SCC compares arguments and results with the callee's own parameters and results; a
+//! call into an already solved SCC compares them with the callee's [CallableSummary](types.zed); an
+//! unresolved indirect call compares them with the callee value's `#function` type, if any.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/summary_check.rs.
+
+import zir.validate_ports.state_graph.{
+  callable_index_resolve_apply_callable,
+  empty_callable_info,
+  is_concrete_non_state,
+  is_state_value_ty,
+};
+
+import zir.validate_ports.state_graph_ext.{CallableInfo};
+
+import zir.validate_ports.type_check.{fn_state_types_compatible, fn_type_has_state, state_slot_type_mismatch};
+
+import zir.validate_ports.type_check_ext.{
+  solver_check_fn_state_transfer,
+  solver_is_bad_concrete_val,
+  solver_is_pair_state_err,
+  solver_is_slot_ty_mismatch,
+};
+
+import zir.validate_ports.types.{
+  MSG_BAD_IN,
+  MSG_BAD_OUT,
+  MSG_ESC_LAM_SIG,
+  MSG_OPAQUE_FN_STATE,
+  OptZirType,
+  ParametricSolver,
+  PolyViolTable,
+  SlotClass,
+  empty_callable_summary,
+  poly_viol_table_empty,
+  port_err,
+  port_violation_into_err,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.error.{ZirError};
+
+import zir.facts.{ZirType};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ops.{ApplyTarget};
+
+/// Returns the edge-fact type of [v], or `#none` when it has no fact.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [v]: Value to look up.
+///
+/// ## Returns
+/// The optional `ZirType`.
+local fact_ty(s: ParametricSolver, v: ValueId) -> OptZirType = match zir_edge_fact(s.m, v) {
+  #some(f) -> #some(f.ty),
+  #none -> #none,
+};
+
+/// Checks the arguments and results of an `#apply` against its callee, mirroring
+/// `ParametricSolver::check_apply_state_types`.
+///
+/// ## Params
+/// - [s]: Solver after the SCC's state materialization.
+/// - [scc_idx]: SCC currently being solved.
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [target]: Direct callee or indirect call.
+/// - [ins]: Node input values; input 0 is the callee for indirect calls.
+/// - [outs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when every argument and result is compatible.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_BAD_IN`, `MSG_BAD_OUT`, `MSG_ESC_LAM_SIG`, `MSG_OPAQUE_FN_STATE`, or an
+/// inherited polymorphic violation.
+solver_check_apply_state_types(
+  s: ParametricSolver,
+  scc_idx: int,
+  rid: RegionId,
+  nid: NodeId,
+  target: ApplyTarget,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> #ok | #err(ZirError) {
+  is_indirect = match target { #indirect -> true, #direct(_) -> false };
+  args = if is_indirect && ins.len > 0 then ins.slice(1, ins.len) else if is_indirect then [] else ins;
+  callee_ty = if is_indirect && ins.len > 0 then fact_ty(s, get_int(ins, 0, -1)) else #none;
+  match callable_index_resolve_apply_callable(s.idx, s.m, target, ins) {
+    #some(cid) -> {
+      same_scc = get_int(s.idx.sccs.component_of, cid, -1) == scc_idx;
+      first = if same_scc then check_apply_same_scc(s, rid, nid, cid, args, outs) else check_apply_summary(
+        s,
+        rid,
+        nid,
+        cid,
+        args,
+        outs,
+      );
+      match first {
+        #err(e) -> #err(e),
+        // A resolved indirect call must also agree with the callee value's declared signature.
+        #ok -> match callee_ty {
+          #some(#func(ft_params, ft_results)) -> check_apply_fn_sig(
+            s,
+            rid,
+            nid,
+            args,
+            outs,
+            ft_params,
+            ft_results,
+            false,
+          ),
+          _ -> #ok,
+        },
+      }
+    },
+    #none -> if !is_indirect { #ok } else {
+      cv = get_int(ins, 0, -1);
+      if cv >= 0 && get_bool(s.state, cv, false) { #err(port_err(rid, nid, cv, MSG_OPAQUE_FN_STATE)) } else {
+        match callee_ty {
+          #some(#func(ft_params, ft_results)) -> check_apply_fn_sig(
+            s,
+            rid,
+            nid,
+            args,
+            outs,
+            ft_params,
+            ft_results,
+            true,
+          ),
+          #some(ty) -> if fn_type_has_state(ty) { #err(port_err(rid, nid, cv, MSG_OPAQUE_FN_STATE)) } else {
+            check_apply_fn_sig(s, rid, nid, args, outs, [], [], true)
+          },
+          #none -> check_apply_fn_sig(s, rid, nid, args, outs, [], [], true),
+        }
+      }
+    },
+  }
+}
+
+/// Checks a call into the SCC being solved against the callee's own parameters and results, mirroring
+/// `ParametricSolver::check_apply_same_scc`.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [cid]: Callee callable index.
+/// - [args]: Call arguments.
+/// - [outs]: Call outputs.
+///
+/// ## Returns
+/// `#ok` when every pair is compatible.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_ESC_LAM_SIG`, `MSG_BAD_IN`, or `MSG_BAD_OUT`.
+local check_apply_same_scc(
+  s: ParametricSolver,
+  rid: RegionId,
+  nid: NodeId,
+  cid: int,
+  args: [ValueId],
+  outs: [ValueId],
+) -> #ok | #err(ZirError) {
+  cinfo = s.idx.callables[cid] else #outOfBounds -> empty_callable_info();
+  creg = s.m.regions[cinfo.body] else #outOfBounds -> default_region();
+  n_in = min(args.len, min(cinfo.call_param_count, creg.params.len));
+  in_err = loop i {
+    initial err: #none | #some(ZirError) = #none;
+    while i < n_in && match err { #none -> true, _ -> false };
+    arg = get_int(args, i, -1);
+    pv = get_int(creg.params, i, -1);
+    err' = match solver_check_fn_state_transfer(s, rid, nid, arg, pv) {
+      #err(e) -> #some(e),
+      #ok -> if solver_is_pair_state_err(s, arg, pv) then #some(
+        port_err(rid, nid, arg, MSG_BAD_IN),
+      ) else #none,
+    };
+    err
+  };
+  n_out = min(outs.len, min(cinfo.result_count, creg.results.len));
+  match in_err {
+    #some(e) -> #err(e),
+    #none -> {
+      out_err = loop j {
+        initial err: #none | #some(ZirError) = #none;
+        while j < n_out && match err { #none -> true, _ -> false };
+        rv = get_int(creg.results, j, -1);
+        ov = get_int(outs, j, -1);
+        err' = match solver_check_fn_state_transfer(s, rid, nid, rv, ov) {
+          #err(e) -> #some(e),
+          #ok -> if solver_is_pair_state_err(s, rv, ov) {
+            // Blame the call output when it is the concrete non-state side.
+            #some(port_err(rid, nid, if solver_is_bad_concrete_val(s, ov) then ov else rv, MSG_BAD_OUT))
+          } else { #none },
+        };
+        err
+      };
+      match out_err { #some(e) -> #err(e), #none -> #ok }
+    },
+  }
+}
+
+/// Checks a call into an already solved SCC against the callee's slot summary, mirroring
+/// `ParametricSolver::check_apply_summary`.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [cid]: Callee callable index.
+/// - [args]: Call arguments.
+/// - [outs]: Call outputs.
+///
+/// ## Returns
+/// `#ok` when every slot is compatible.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_ESC_LAM_SIG`, `MSG_BAD_IN`, `MSG_BAD_OUT`, or the callee's inherited
+/// polymorphic violation.
+local check_apply_summary(
+  s: ParametricSolver,
+  rid: RegionId,
+  nid: NodeId,
+  cid: int,
+  args: [ValueId],
+  outs: [ValueId],
+) -> #ok | #err(ZirError) {
+  cinfo = s.idx.callables[cid] else #outOfBounds -> empty_callable_info();
+  creg = s.m.regions[cinfo.body] else #outOfBounds -> default_region();
+  sum = match s.summaries.get(cid) { #notFound -> empty_callable_summary(), x -> x };
+  viols = match s.scc_poly_violations.get(get_int(s.idx.sccs.component_of, cid, -1)) {
+    #notFound -> poly_viol_table_empty(),
+    t -> t,
+  };
+  n_in = min(min(args.len, sum.param_slots.len), min(cinfo.call_param_count, creg.params.len));
+  in_err = loop i {
+    initial err: #none | #some(ZirError) = #none;
+    while i < n_in && match err { #none -> true, _ -> false };
+    arg = get_int(args, i, -1);
+    slot = sum.param_slots[i] else #outOfBounds -> #concreteNonState;
+    // For a parameter the argument is both the probe and the value blamed.
+    err' = check_summary_slot(s, rid, nid, arg, get_int(creg.params, i, -1), arg, slot, viols, MSG_BAD_IN);
+    err
+  };
+  n_out = min(min(outs.len, sum.result_slots.len), min(cinfo.result_count, creg.results.len));
+  match in_err {
+    #some(e) -> #err(e),
+    #none -> {
+      out_err = loop j {
+        initial err: #none | #some(ZirError) = #none;
+        while j < n_out && match err { #none -> true, _ -> false };
+        ov = get_int(outs, j, -1);
+        slot = sum.result_slots[j] else #outOfBounds -> #concreteNonState;
+        // For a result the call output is the probe and the value blamed.
+        err' = check_summary_slot(
+          s,
+          rid,
+          nid,
+          get_int(creg.results, j, -1),
+          ov,
+          ov,
+          slot,
+          viols,
+          MSG_BAD_OUT,
+        );
+        err
+      };
+      match out_err { #some(e) -> #err(e), #none -> #ok }
+    },
+  }
+}
+
+/// Checks one argument or result against a summary slot. This is the shared loop body of
+/// `check_apply_summary`.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [src]: Source value of the transfer (argument, or callee result).
+/// - [dst]: Destination value of the transfer (callee parameter, or call output).
+/// - [probe]: Caller-side value whose state flag is tested and blamed.
+/// - [slot]: The callee's [SlotClass](types.zed) for this position.
+/// - [viols]: The callee SCC's polymorphic violation table.
+/// - [msg]: `MSG_BAD_IN` or `MSG_BAD_OUT`.
+///
+/// ## Returns
+/// `#some(error)` for the first failed check, or `#none`.
+local check_summary_slot(
+  s: ParametricSolver,
+  rid: RegionId,
+  nid: NodeId,
+  src: ValueId,
+  dst: ValueId,
+  probe: ValueId,
+  slot: SlotClass,
+  viols: PolyViolTable,
+  msg: Utf8String,
+) -> #none | #some(ZirError) = match solver_check_fn_state_transfer(s, rid, nid, src, dst) {
+  #err(e) -> #some(e),
+  #ok -> {
+    st = get_bool(s.state, probe, false);
+    bad = solver_is_bad_concrete_val(s, probe);
+    is_cns = match slot { #concreteNonState -> true, _ -> false };
+    is_fixed = match slot { #fixedState(_) -> true, _ -> false };
+    if st && is_cns || is_fixed && bad || st && bad || solver_is_slot_ty_mismatch(s, src, dst) {
+      #some(port_err(rid, nid, probe, msg))
+    } else {
+      // A state value bound to a polymorphic slot inherits that slot's recorded violation.
+      match slot {
+        #poly(k) -> if !st { #none } else {
+          match viols.map.get(k) { #notFound -> #none, viol -> #some(port_violation_into_err(viol)) }
+        },
+        _ -> #none,
+      }
+    }
+  },
+};
+
+/// Checks each argument and output against a `#function` signature, mirroring
+/// `ParametricSolver::check_apply_fn_sig`.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [args]: Call arguments.
+/// - [outs]: Call outputs.
+/// - [params]: Declared parameter types.
+/// - [results]: Declared result types.
+/// - [opaque]: `true` when the callee is unresolved.
+///
+/// ## Returns
+/// `#ok` when every slot passes [solver_check_fn_sig_slot].
+///
+/// ## Fails
+/// The first slot error.
+local check_apply_fn_sig(
+  s: ParametricSolver,
+  rid: RegionId,
+  nid: NodeId,
+  args: [ValueId],
+  outs: [ValueId],
+  params: [ZirType],
+  results: [ZirType],
+  opaque: bool,
+) -> #ok | #err(ZirError) {
+  // Arguments come first, then outputs, as in Rust.
+  vals = args.concat(outs);
+  first_err = loop i {
+    initial err: #none | #some(ZirError) = #none;
+    while i < vals.len && match err { #none -> true, _ -> false };
+    is_arg = i < args.len;
+    k = if is_arg then i else i - args.len;
+    tys = if is_arg then params else results;
+    slot_ty: OptZirType = if k < tys.len { #some(tys[k] else #outOfBounds -> #unknown) } else { #none };
+    msg = if is_arg then MSG_BAD_IN else MSG_BAD_OUT;
+    err' = match solver_check_fn_sig_slot(s, rid, nid, get_int(vals, i, -1), slot_ty, opaque, msg) {
+      #err(e) -> #some(e),
+      #ok -> #none,
+    };
+    err
+  };
+  match first_err { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Checks one value against one declared signature slot, mirroring `ParametricSolver::check_fn_sig_slot`.
+///
+/// ## Params
+/// - [s]: Active [ParametricSolver](types.zed).
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [val]: Value flowing into or out of the slot.
+/// - [slot_ty]: Declared slot type, `#none` when the signature is shorter.
+/// - [opaque]: `true` when the callee is unresolved.
+/// - [bad_msg]: Diagnostic for a state/non-state conflict.
+///
+/// ## Returns
+/// `#ok` when the value fits the slot.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_OPAQUE_FN_STATE`, [bad_msg], or `MSG_ESC_LAM_SIG`.
+solver_check_fn_sig_slot(
+  s: ParametricSolver,
+  rid: RegionId,
+  nid: NodeId,
+  val: ValueId,
+  slot_ty: OptZirType,
+  opaque: bool,
+  bad_msg: Utf8String,
+) -> #ok | #err(ZirError) {
+  decl_state = match slot_ty { #some(t) -> is_state_value_ty(t), #none -> false };
+  st = get_bool(s.state, val, false);
+  val_ty = fact_ty(s, val);
+  slot_bad = match slot_ty {
+    #some(t) -> is_concrete_non_state(t) || state_slot_type_mismatch(val_ty, t),
+    #none -> false,
+  };
+  val_has_fn_state = match val_ty { #some(t) -> fn_type_has_state(t), #none -> false };
+  // With no declared slot, only a state-carrying function value escapes; otherwise both sides must agree.
+  esc = match slot_ty {
+    #none -> val_has_fn_state,
+    #some(t) -> (fn_type_has_state(t) || val_has_fn_state)
+      && !match val_ty { #some(vt) -> fn_state_types_compatible(vt, t), #none -> false },
+  };
+  if opaque && st && !decl_state { #err(port_err(rid, nid, val, MSG_OPAQUE_FN_STATE)) } else if (st
+    || decl_state)
+    && (solver_is_bad_concrete_val(s, val) || slot_bad) {
+    #err(port_err(rid, nid, val, bad_msg))
+  } else if esc { #err(port_err(rid, nid, val, MSG_ESC_LAM_SIG)) } else { #ok }
+}

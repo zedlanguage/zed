@@ -1,0 +1,453 @@
+//! Perceus reuse-site layouts, TRMC witnesses, closure classifications and plan summary counts. Every wire
+//! discriminant is stable and independent of arena order. Tag encoding is constant time.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop.rs
+
+import hash.digest.{Digest};
+
+import num.error.{int_dec_str};
+
+import zir.rc_reuse.layout.{ReuseLayout, ReuseSizeClass};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Reference-count header value of a stack-allocated `FrameCallable` closure (`u64::MAX` as a signed word).
+/// Dup and Drop leave a header with this value unchanged, so a frame closure is never freed or reused.
+REFCOUNT_FRAME = -1;
+
+/// Number of formal parameters covered by the `nonescaping_fn_params` bitmask. Parameters at this index or
+/// higher are treated as escaping.
+MAX_NONESCAPING_PARAM_BITS = 64;
+
+/// Structural scope in which a Perceus reuse pair fires.
+///
+/// ## Variants
+/// - [#acyclicRegion]: Reuse inside an acyclic function or branch region.
+/// - [#thetaLoop]: Whole-loop reuse inside a `ThetaBody` region (carried across iterations).
+/// - [#recursiveFunc]: Reuse inside a self- or mutually-recursive function SCC.
+type ReuseScope = #acyclicRegion | #thetaLoop | #recursiveFunc;
+
+/// Returns the stable wire discriminant of [value].
+///
+/// ## Params
+/// - [value]: Descriptor to encode.
+///
+/// ## Returns
+/// Its one-based tag in the canonical representation.
+reuse_scope_tag(value: ReuseScope) -> int = match value {
+  #acyclicRegion -> 1,
+  #thetaLoop -> 2,
+  #recursiveFunc -> 3,
+};
+
+/// Looks up the variant encoded by [tag].
+///
+/// ## Params
+/// - [tag]: Wire discriminant.
+///
+/// ## Returns
+/// The decoded descriptor, or `#none` for an unknown tag.
+reuse_scope_from_tag(tag: int) -> #none | #some(ReuseScope) = match tag {
+  1 -> #some(#acyclicRegion),
+  2 -> #some(#thetaLoop),
+  3 -> #some(#recursiveFunc),
+  _ -> #none,
+};
+
+/// Dispatch specialization for a paired Perceus reuse site.
+///
+/// ## Variants
+/// - [#dynamicCheckRcOne]: Runtime `if rc == 1 { overwrite } else { drop + alloc }` check.
+/// - [#staticUnconditionalInPlace]: Runtime `rc == 1` branch elided: statically proved `AliasClass::Unique`
+///   across all callers and loop iterations (unconditional in-place write).
+type ReuseDispatchKind = #dynamicCheckRcOne | #staticUnconditionalInPlace;
+
+/// Returns the stable wire discriminant of [value].
+///
+/// ## Params
+/// - [value]: Descriptor to encode.
+///
+/// ## Returns
+/// Its one-based tag in the canonical representation.
+reuse_dispatch_kind_tag(value: ReuseDispatchKind) -> int = match value {
+  #dynamicCheckRcOne -> 1,
+  #staticUnconditionalInPlace -> 2,
+};
+
+/// Looks up the variant encoded by [tag].
+///
+/// ## Params
+/// - [tag]: Wire discriminant.
+///
+/// ## Returns
+/// The decoded descriptor, or `#none` for an unknown tag.
+reuse_dispatch_kind_from_tag(tag: int) -> #none | #some(ReuseDispatchKind) = match tag {
+  1 -> #some(#dynamicCheckRcOne),
+  2 -> #some(#staticUnconditionalInPlace),
+  _ -> #none,
+};
+
+/// Low-level TRMC cell initialization / linking operations (`design/05-01 §2.4.3(1)`).
+///
+/// ## Variants
+/// - [#boxAllocZeroed]: Native codegen: allocates a zero-initialized constructor cell (`null` hole slot is
+///   RC-drop no-op).
+/// - [#writeHoleSlot]: Native codegen: writes the next constructor cell or terminal base value into the
+///   threaded hole slot.
+/// - [#frameStackCapture]: Pure-SSA ZIR lowering: captures sibling constructor fields into a Phase-1
+///   `ArrayPush` frame stack.
+/// - [#reverseReconstruct]: Pure-SSA ZIR lowering: reconstructs constructor cells bottom-up in a drop-safe
+///   Phase-2 `Theta`.
+type TrmcHoleOp = #boxAllocZeroed | #writeHoleSlot | #frameStackCapture | #reverseReconstruct;
+
+/// Returns the stable wire discriminant of [value].
+///
+/// ## Params
+/// - [value]: Descriptor to encode.
+///
+/// ## Returns
+/// Its one-based tag in the canonical representation.
+trmc_hole_op_tag(value: TrmcHoleOp) -> int = match value {
+  #boxAllocZeroed -> 1,
+  #writeHoleSlot -> 2,
+  #frameStackCapture -> 3,
+  #reverseReconstruct -> 4,
+};
+
+/// Looks up the variant encoded by [tag].
+///
+/// ## Params
+/// - [tag]: Wire discriminant.
+///
+/// ## Returns
+/// The decoded descriptor, or `#none` for an unknown tag.
+trmc_hole_op_from_tag(tag: int) -> #none | #some(TrmcHoleOp) = match tag {
+  1 -> #some(#boxAllocZeroed),
+  2 -> #some(#writeHoleSlot),
+  3 -> #some(#frameStackCapture),
+  4 -> #some(#reverseReconstruct),
+  _ -> #none,
+};
+
+/// Allocation strategy for one `NodeKind::Lambda` closure site (§2.4.3(2)).
+///
+/// ## Variants
+/// - [#heapRc]: Heap-allocated closure with standard reference-counted header.
+/// - [#frameCallable]: Stack-allocated frame callable with `REFCOUNT_FRAME = -1` (`u64::MAX`) header.
+type ClosureAllocMode = #heapRc | #frameCallable;
+
+/// Returns the stable wire discriminant of [value].
+///
+/// ## Params
+/// - [value]: Descriptor to encode.
+///
+/// ## Returns
+/// Its one-based tag in the canonical representation.
+closure_alloc_mode_tag(value: ClosureAllocMode) -> int = match value { #heapRc -> 1, #frameCallable -> 2 };
+
+/// Looks up the variant encoded by [tag].
+///
+/// ## Params
+/// - [tag]: Wire discriminant.
+///
+/// ## Returns
+/// The decoded descriptor, or `#none` for an unknown tag.
+closure_alloc_mode_from_tag(tag: int) -> #none | #some(ClosureAllocMode) = match tag {
+  1 -> #some(#heapRc),
+  2 -> #some(#frameCallable),
+  _ -> #none,
+};
+
+/// Planned Perceus reuse specialization for one `(from -> target_node)` pair.
+///
+/// ## Fields
+/// - [region]: Owning region where the reuse executes.
+/// - [from]: Dying owned value whose backing slot is reused.
+/// - [target_node]: Layout-compatible allocation node reusing `from`.
+/// - [from_layout]: Static heap layout of `from`.
+/// - [target_layout]: Static heap layout of `target_node`.
+/// - [size_class]: Shared runtime allocation size class (`from_layout.size_class()`).
+/// - [scope]: Enclosing structural scope (`AcyclicRegion`, `ThetaLoop`, `RecursiveFunc`).
+/// - [dispatch]: Dynamic `rc == 1` check vs static unconditional in-place overwrite.
+/// - [composes_with_dismantle]: `true` when paired with a §2.4.2 `DismantleTake` / `DropResidual` shell.
+/// - [respects_restitution]: `true` when `region` contains §2.4.1 outcome-restituted calls guarded from
+///   reuse.
+struct ReuseSitePlan {
+  region: RegionId,
+  from: ValueId,
+  target_node: NodeId,
+  from_layout: ReuseLayout,
+  target_layout: ReuseLayout,
+  size_class: ReuseSizeClass,
+  scope: ReuseScope,
+  dispatch: ReuseDispatchKind,
+  composes_with_dismantle: bool,
+  respects_restitution: bool,
+}
+
+/// Detected self-recursive constructor-tail candidate eligible for Value-Hole TRMC.
+///
+/// ## Fields
+/// - [func]: Self-recursive top-level function eligible for Value-Hole TRMC.
+/// - [gamma_node]: Dispatch `Gamma` node separating base and recursive arms.
+/// - [recursive_branch_index]: Branch index inside `gamma_node` holding the constructor-tail recursion.
+/// - [recursive_call_node]: Self-call `Apply { target: Direct(func) }` inside the recursive branch.
+/// - [constructor_node]: Enclosing constructor node (`TupleMake` / `ArrayMake` / `AtomWrap`).
+/// - [constructor_layout]: Allocation layout of the constructor cell.
+/// - [hole_field_index]: Zero-based operand slot receiving the recursive call result (the value hole).
+struct TrmcCandidate {
+  func: FuncId,
+  gamma_node: NodeId,
+  recursive_branch_index: int,
+  recursive_call_node: NodeId,
+  constructor_node: NodeId,
+  constructor_layout: ReuseLayout,
+  hole_field_index: int,
+}
+
+/// Verified metadata for a function lowered via Value-Hole TRMC into an `O(1)`-stack RVSDG `Theta` loop.
+///
+/// ## Fields
+/// - [func]: Function rewritten from self-recursion into a `Theta` value-hole loop.
+/// - [theta_node]: Synthesized `Theta` loop node in `func.body`.
+/// - [constructor_layout]: Constructor cell layout allocated per iteration.
+/// - [hole_field_index]: Zero-based hole field index filled linearly along the loop.
+/// - [zero_init_op]: Zero-initialization op for partially populated constructor cells.
+/// - [write_hole_op]: Hole-linking op writing each successor or base value into the hole.
+/// - [abort_drop_safe]: Proved `true` iff early abort / failure drops partial cells with zero leaks.
+struct TrmcLoweredFunc {
+  func: FuncId,
+  theta_node: NodeId,
+  constructor_layout: ReuseLayout,
+  hole_field_index: int,
+  zero_init_op: TrmcHoleOp,
+  write_hole_op: TrmcHoleOp,
+  abort_drop_safe: bool,
+}
+
+/// Closure allocation classification for one `NodeKind::Lambda` node.
+///
+/// ## Fields
+/// - [region]: Owning region of the `Lambda` node.
+/// - [lambda_node]: The `NodeKind::Lambda` node being classified.
+/// - [lambda_value]: Output `ValueId` produced by `lambda_node`.
+/// - [alloc_mode]: Selected allocation mode (`FrameCallable` vs `HeapRc`).
+/// - [refcount_sentinel]: `Some(REFCOUNT_FRAME)` for `FrameCallable`, `None` for `HeapRc`.
+struct FrameCallableSite {
+  region: RegionId,
+  lambda_node: NodeId,
+  lambda_value: ValueId,
+  alloc_mode: ClosureAllocMode,
+  refcount_sentinel: #none | #some(int),
+}
+
+/// Published 64-bit non-escaping parameter summary for one top-level function.
+///
+/// ## Fields
+/// - [func]: Top-level function identifier.
+/// - [param_count]: Total formal parameters of `func`.
+/// - [nonescaping_fn_params]: Bit `i` (`0 <= i < 64`) is `1` iff parameter `i` never escapes `func`.
+///   Parameter indices `>= 64` are conservatively treated as escaping.
+struct FuncEscapeSummary { func: FuncId, param_count: int, nonescaping_fn_params: int }
+
+/// Tests whether parameter [index] of the summarized function is proved non-escaping (Rust
+/// `FuncEscapeSummary::param_is_nonescaping`).
+///
+/// ## Params
+/// - [s]: Escape summary of one function.
+/// - [index]: Zero-based parameter index.
+///
+/// ## Returns
+/// `true` when [index] is below both `MAX_NONESCAPING_PARAM_BITS` and `param_count` and its mask bit is set.
+func_escape_summary_param_is_nonescaping(s: FuncEscapeSummary, index: int) -> bool = index >= 0
+  && index < MAX_NONESCAPING_PARAM_BITS
+  && index < s.param_count
+  && bitAnd(shr(s.nonescaping_fn_params, index), 1) != 0;
+
+/// Deterministic summary counts for a `ReuseLoopPlan`.
+///
+/// ## Fields
+/// - [total_reuse_sites]: Total paired reuse sites across the module.
+/// - [theta_loop_reuses]: Reuse sites inside `Theta` loop bodies.
+/// - [recursive_func_reuses]: Reuse sites inside self- or mutually-recursive functions.
+/// - [static_unique_reuses]: Reuse sites with elided `rc == 1` branch (`StaticUnconditionalInPlace`).
+/// - [dynamic_rc_reuses]: Reuse sites retaining dynamic `rc == 1` check (`DynamicCheckRcOne`).
+/// - [dismantle_composed_reuses]: Reuse sites composing with §2.4.2 residual-shell dismantling.
+/// - [trmc_lowered_funcs]: Functions lowered via Value-Hole TRMC into `O(1)`-stack `Theta` loops.
+/// - [frame_callable_closures]: Closures specialized to stack-allocated `FrameCallable` (`REFCOUNT_FRAME`).
+/// - [heap_rc_closures]: Closures retained as heap-allocated `HeapRc`.
+struct ReuseLoopStats {
+  total_reuse_sites: int,
+  theta_loop_reuses: int,
+  recursive_func_reuses: int,
+  static_unique_reuses: int,
+  dynamic_rc_reuses: int,
+  dismantle_composed_reuses: int,
+  trmc_lowered_funcs: int,
+  frame_callable_closures: int,
+  heap_rc_closures: int,
+}
+
+/// Complete whole-loop reuse, TRMC, and Frame Callables plan for a `ZirModule`.
+///
+/// ## Fields
+/// - [reuse_sites]: Ordered Perceus reuse specialization sites across all regions.
+/// - [trmc_funcs]: Verified Value-Hole TRMC functions present in the module.
+/// - [func_escapes]: Per-function 64-bit `nonescaping_fn_params` interface bitmasks.
+/// - [closure_sites]: Per-`Lambda` closure allocation classifications (`FrameCallable` vs `HeapRc`).
+/// - [stats]: Aggregate summary counts matching the vectors above.
+/// - [digest]: Framed `Domain::Zir` α-invariant BLAKE3-256 digest of this plan.
+struct ReuseLoopPlan {
+  reuse_sites: [ReuseSitePlan],
+  trmc_funcs: [TrmcLoweredFunc],
+  func_escapes: [FuncEscapeSummary],
+  closure_sites: [FrameCallableSite],
+  stats: ReuseLoopStats,
+  digest: Digest,
+}
+
+/// Looks up the published 64-bit `nonescaping_fn_params` bitmask for [func] (Rust
+/// `ReuseLoopPlan::nonescaping_mask`).
+///
+/// ## Params
+/// - [plan]: Reuse-loop plan.
+/// - [func]: Function to look up.
+///
+/// ## Returns
+/// The mask of the first summary for [func], or `0` when there is none.
+reuse_loop_plan_nonescaping_mask(plan: ReuseLoopPlan, func: FuncId) -> int = loop i {
+  initial .mask = 0;
+  initial .found = false;
+  while !found && i < plan.func_escapes.len;
+  s = plan.func_escapes[i]
+    else #outOfBounds -> FuncEscapeSummary(func: -1, param_count: 0, nonescaping_fn_params: 0);
+  if s.func == func {
+    mask' = s.nonescaping_fn_params;
+    found' = true;
+  }
+}.mask;
+
+/// Looks up the `ClosureAllocMode` selected for [lambda_node] (Rust `ReuseLoopPlan::closure_mode`).
+///
+/// ## Params
+/// - [plan]: Reuse-loop plan.
+/// - [lambda_node]: `Lambda` node to look up.
+///
+/// ## Returns
+/// The mode of the first closure site for [lambda_node], or `#none` when there is none.
+reuse_loop_plan_closure_mode(plan: ReuseLoopPlan, lambda_node: NodeId) -> #none
+  | #some(ClosureAllocMode) = loop i {
+  initial .mode: #none | #some(ClosureAllocMode) = #none;
+  while match mode { #none -> true, #some(_) -> false } && i < plan.closure_sites.len;
+  mode' = match plan.closure_sites[i] {
+    #outOfBounds -> #none,
+    c -> if c.lambda_node == lambda_node then #some(c.alloc_mode) else #none,
+  };
+}.mode;
+
+/// Adds the scope, dispatch and dismantle counts of one reuse site to [st].
+///
+/// ## Params
+/// - [st]: Running counts.
+/// - [site]: Reuse site to count.
+///
+/// ## Returns
+/// The updated counts.
+local count_reuse_site(st: ReuseLoopStats, site: ReuseSitePlan) -> ReuseLoopStats {
+  by_scope = match site.scope {
+    #thetaLoop -> st with { theta_loop_reuses = st.theta_loop_reuses + 1 },
+    #recursiveFunc -> st with { recursive_func_reuses = st.recursive_func_reuses + 1 },
+    #acyclicRegion -> st,
+  };
+  by_dispatch = match site.dispatch {
+    #staticUnconditionalInPlace -> by_scope with { static_unique_reuses = by_scope.static_unique_reuses + 1 },
+    #dynamicCheckRcOne -> by_scope with { dynamic_rc_reuses = by_scope.dynamic_rc_reuses + 1 },
+  };
+  if site.composes_with_dismantle {
+    by_dispatch with { dismantle_composed_reuses = by_dispatch.dismantle_composed_reuses + 1 }
+  } else { by_dispatch }
+}
+
+/// Computes the summary counts of a plan from its witness vectors (Rust `compute_stats`).
+///
+/// ## Params
+/// - [reuse_sites]: Paired reuse sites.
+/// - [trmc_funcs]: TRMC-lowered functions.
+/// - [closure_sites]: Closure classifications.
+///
+/// ## Returns
+/// Counts matching the three vectors.
+compute_stats(
+  reuse_sites: [ReuseSitePlan],
+  trmc_funcs: [TrmcLoweredFunc],
+  closure_sites: [FrameCallableSite],
+) -> ReuseLoopStats {
+  base = ReuseLoopStats(
+    total_reuse_sites: reuse_sites.len,
+    theta_loop_reuses: 0,
+    recursive_func_reuses: 0,
+    static_unique_reuses: 0,
+    dynamic_rc_reuses: 0,
+    dismantle_composed_reuses: 0,
+    trmc_lowered_funcs: trmc_funcs.len,
+    frame_callable_closures: 0,
+    heap_rc_closures: 0,
+  );
+  with_sites = loop i {
+    initial .st = base;
+    while i < reuse_sites.len;
+    st' = match reuse_sites[i] { #outOfBounds -> st, s -> count_reuse_site(st, s) };
+  }.st;
+  loop i {
+    initial .st = with_sites;
+    while i < closure_sites.len;
+    st' = match closure_sites[i] {
+      #outOfBounds -> st,
+      c -> match c.alloc_mode {
+        #frameCallable -> st with { frame_callable_closures = st.frame_callable_closures + 1 },
+        #heapRc -> st with { heap_rc_closures = st.heap_rc_closures + 1 },
+      },
+    };
+  }.st
+}
+
+/// Returns the number of payload slots of a reuse layout (Rust `layout_arity`).
+///
+/// ## Params
+/// - [layout]: Heap layout.
+///
+/// ## Returns
+/// `n` for `Tuple(n)`, `Array(n)` and `Closure(n)`, `1` for `AtomPayload`, `2` for `Range`.
+layout_arity(layout: ReuseLayout) -> int = match layout {
+  #tuple(n) -> n,
+  #array(n) -> n,
+  #closure(n) -> n,
+  #atomPayload -> 1,
+  #range -> 2,
+};
+
+/// Formats a compact summary of [stats] (Rust `impl Display for ReuseLoopStats`).
+///
+/// ## Params
+/// - [stats]: Summary counts.
+///
+/// ## Returns
+/// The text of Rust `Display`: `reuses=` with the scope, dispatch, TRMC and closure counts.
+reuse_loop_stats_show(stats: ReuseLoopStats) -> Utf8String = "reuses="
+  ++ int_dec_str(stats.total_reuse_sites)
+  ++ " (theta="
+  ++ int_dec_str(stats.theta_loop_reuses)
+  ++ ", rec="
+  ++ int_dec_str(stats.recursive_func_reuses)
+  ++ ", static_unique="
+  ++ int_dec_str(stats.static_unique_reuses)
+  ++ ", dynamic="
+  ++ int_dec_str(stats.dynamic_rc_reuses)
+  ++ ", dismantle="
+  ++ int_dec_str(stats.dismantle_composed_reuses)
+  ++ "), trmc="
+  ++ int_dec_str(stats.trmc_lowered_funcs)
+  ++ ", frame_callables="
+  ++ int_dec_str(stats.frame_callable_closures)
+  ++ ", heap_closures="
+  ++ int_dec_str(stats.heap_rc_closures);

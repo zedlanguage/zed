@@ -1,0 +1,424 @@
+//! Node operand, node result, and child-region parameter and result arity checks used by module validation.
+//! The structured node kinds live in `zir.validate_arity_nodes`.
+//!
+//! Mirrors: crates/zed-zir/src/validate_arity.rs (`validate_all_arities`, `validate_node_arity`,
+//! `check_prim_arity`, `check_port_call`, `check_gamma`).
+
+import zir.error.{ZirError};
+
+import zir.ir.{Node, Region, ZirModule, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan, PortOp, PrimOp, prim_arity_expected_count, prim_arity_matches, prim_op_arity};
+
+import zir.par_bool.{check_par_bool_arity};
+
+import zir.par_fork_validate.{check_par_fork_or_dag_arity};
+
+import zir.validate_arena.{check_value_span, get_node, get_region};
+
+import zir.validate_ports.types.{check_port_call_types};
+
+import zir.validate_arity_nodes.{
+  arity_err,
+  check_apply,
+  check_else_handle,
+  check_reg_arity,
+  check_lambda,
+  check_theta,
+  expect_in,
+  expect_out,
+};
+
+import intern.interner.{SymId};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Validates operand counts, output counts, and child-region parameter/result arities for every node of every
+/// region, mirroring `validate_all_arities`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok` when every node in every region has a consistent arity.
+///
+/// ## Fails
+/// The first arity, bounds, or duplicate-return `ZirError` in region order, then node order.
+validate_all_arities(m: ZirModule) -> #ok | #err(ZirError) {
+  first_err = loop rid {
+    initial err: #none | #some(ZirError) = #none;
+    while rid < m.regions.len && is_none(err);
+    // A region handle below `regions.len` always resolves.
+    err' = match get_region(m, rid) {
+      #err(e) -> #some(e),
+      #ok(reg) -> match validate_region_arities(m, rid, reg) { #err(e) -> #some(e), #ok -> #none },
+    };
+    err
+  };
+  match first_err { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Checks every node one region lists, tracking whether a `#returnNode` was already seen. This is the body of
+/// the per-region loop in `validate_all_arities`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region handle.
+/// - [reg]: The `Region` itself.
+///
+/// ## Returns
+/// `#ok` when every listed node passes.
+///
+/// ## Fails
+/// `#nodeOutOfBounds`, `#duplicateReturn`, `#poolRangeOutOfBounds`, or a [validate_node_arity] error.
+local validate_region_arities(m: ZirModule, rid: RegionId, reg: Region) -> #ok | #err(ZirError) {
+  (first_err, _seen) = loop ni {
+    initial err: #none | #some(ZirError) = #none;
+    initial seen_return = false;
+    while ni < reg.nodes.len && is_none(err);
+    nid = get_int(reg.nodes, ni, -1);
+    match get_node(m, nid) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok(node) -> {
+        is_ret = match node.kind { #returnNode -> true, _ -> false };
+        // A second return node in the same region is rejected before its operands are read.
+        err' = if is_ret && seen_return { #some(#duplicateReturn(rid, nid)) } else {
+          match check_listed_node(m, rid, reg, nid, node) { #err(e) -> #some(e), #ok -> #none }
+        };
+        seen_return' = seen_return || is_ret;
+      },
+    };
+    (err, seen_return)
+  };
+  match first_err { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Resolves the input and output slices of one listed node and runs [validate_node_arity] on them.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Owning region handle.
+/// - [reg]: Owning `Region`.
+/// - [nid]: Node handle.
+/// - [node]: The `Node` itself.
+///
+/// ## Returns
+/// `#ok` when both spans are in bounds and the arity check passes.
+///
+/// ## Fails
+/// `#poolRangeOutOfBounds` on `value_pool`, or a [validate_node_arity] error.
+local check_listed_node(m: ZirModule, rid: RegionId, reg: Region, nid: NodeId, node: Node) -> #ok
+  | #err(ZirError) = match check_value_span(m, node.inputs) {
+  #err(e) -> #err(e),
+  #ok(inputs) -> match check_value_span(m, node.outputs) {
+    #err(e) -> #err(e),
+    #ok(outputs) -> validate_node_arity(m, rid, reg, nid, node, inputs, outputs),
+  },
+};
+
+/// Dispatches the arity check for one node by its kind, mirroring `validate_node_arity`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Owning region handle.
+/// - [reg]: Owning `Region`.
+/// - [nid]: Node handle.
+/// - [node]: The `Node` itself.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when the node's arity is consistent.
+///
+/// ## Fails
+/// The kind-specific arity `ZirError`.
+local validate_node_arity(
+  m: ZirModule,
+  rid: RegionId,
+  reg: Region,
+  nid: NodeId,
+  node: Node,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) = match node.kind {
+  // A constant takes nothing and yields one value.
+  #constVal(_cid) -> match expect_in(rid, nid, 0, inputs.len) {
+    #err(e) -> #err(e),
+    #ok -> expect_out(rid, nid, 1, outputs.len),
+  },
+  #prim(op) -> check_prim_arity(rid, nid, op, inputs, outputs),
+  #loadParam(index) -> check_load_param(rid, reg, nid, index, inputs, outputs),
+  #returnNode -> check_return(rid, reg, nid, inputs, outputs),
+  #lambda(body, param_count, result_count) -> check_lambda(
+    m,
+    rid,
+    nid,
+    body,
+    param_count,
+    result_count,
+    inputs,
+    outputs,
+  ),
+  #apply(target) -> check_apply(m, rid, nid, target, inputs, outputs),
+  #gamma(branches) -> check_gamma(m, rid, nid, branches, inputs, outputs),
+  #parBool(_, _, branches) -> check_par_bool_arity(m, rid, nid, branches, inputs, outputs),
+  // Parallel fork and DAG schedule nodes share one checker.
+  #parFork(_, _, _, _) -> check_par_fork_or_dag_arity(m, rid, nid, node.kind, inputs, outputs),
+  #dagSchedule(_, _, _) -> check_par_fork_or_dag_arity(m, rid, nid, node.kind, inputs, outputs),
+  #theta(body) -> check_theta(m, rid, nid, body, inputs, outputs),
+  #elseHandle(body, arms, default_arm) -> check_else_handle(
+    m,
+    rid,
+    nid,
+    body,
+    arms,
+    default_arm,
+    inputs,
+    outputs,
+  ),
+  #portCall(port, op) -> check_port_call(m, rid, nid, port, op, inputs, outputs),
+};
+
+/// Checks a `#loadParam` node: no inputs, one output, and an index below the region's parameter count. This
+/// is the `LoadParam` arm of `validate_node_arity`.
+///
+/// ## Params
+/// - [rid]: Owning region handle.
+/// - [reg]: Owning `Region`.
+/// - [nid]: Node handle.
+/// - [index]: Parameter index the node loads.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when the counts and the index are valid.
+///
+/// ## Fails
+/// `#arityMismatch`, `#outputArityMismatch`, or `#paramIndexOutOfBounds`.
+local check_load_param(
+  rid: RegionId,
+  reg: Region,
+  nid: NodeId,
+  index: int,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) = match expect_in(rid, nid, 0, inputs.len) {
+  #err(e) -> #err(e),
+  #ok -> match expect_out(rid, nid, 1, outputs.len) {
+    #err(e) -> #err(e),
+    // Rust compares `index as usize`, so a negative index can never be in range.
+    #ok -> if index < 0 || index >= reg.params.len {
+      #err(#paramIndexOutOfBounds(rid, nid, index, reg.params.len))
+    } else { #ok },
+  },
+};
+
+/// Checks a `#returnNode`: no outputs, one input per region result, and each input equal to the result in the
+/// same slot. This is the `Return` arm of `validate_node_arity`.
+///
+/// ## Params
+/// - [rid]: Owning region handle.
+/// - [reg]: Owning `Region`.
+/// - [nid]: Node handle.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when the return node matches the region results.
+///
+/// ## Fails
+/// `#outputArityMismatch`, `#arityMismatch`, or `#returnResultMismatch` for the first differing slot.
+local check_return(rid: RegionId, reg: Region, nid: NodeId, inputs: [ValueId], outputs: [ValueId]) -> #ok
+  | #err(ZirError) = match expect_out(rid, nid, 0, outputs.len) {
+  #err(e) -> #err(e),
+  #ok -> match expect_in(rid, nid, reg.results.len, inputs.len) {
+    #err(e) -> #err(e),
+    #ok -> {
+      // The counts agree here, so the zip in Rust covers every slot.
+      bad_slot = loop slot {
+        initial bad = -1;
+        while bad < 0 && slot < inputs.len;
+        bad' = if get_int(inputs, slot, -1) != get_int(reg.results, slot, -1) then slot else -1;
+        bad
+      };
+      if bad_slot >= 0 {
+        #err(
+          #returnResultMismatch(
+            rid,
+            nid,
+            bad_slot,
+            get_int(reg.results, bad_slot, -1),
+            get_int(inputs, bad_slot, -1),
+          ),
+        )
+      } else { #ok }
+    },
+  },
+};
+
+/// Checks a primitive node against its operator arity, the even-count rule for `#mapMake`, and the
+/// three-operand cap for `#reindex`, mirroring `check_prim_arity`.
+///
+/// ## Params
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [op]: The `PrimOp`.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when the operand count fits the operator and there is exactly one output.
+///
+/// ## Fails
+/// `#arityMismatch` or `#outputArityMismatch`.
+local check_prim_arity(rid: RegionId, nid: NodeId, op: PrimOp, inputs: [ValueId], outputs: [ValueId]) -> #ok
+  | #err(ZirError) {
+  arity = prim_op_arity(op);
+  is_map_make = match op { #mapMake -> true, _ -> false };
+  is_reindex = match op { #reindex -> true, _ -> false };
+  if !prim_arity_matches(arity, inputs.len) {
+    #err(arity_err(rid, nid, prim_arity_expected_count(arity), inputs.len))
+  } else if is_map_make && inputs.len mod 2 != 0 {
+    // Map construction takes key/value pairs; report the next even count.
+    #err(arity_err(rid, nid, inputs.len + 1, inputs.len))
+  } else if is_reindex && inputs.len > 3 { #err(arity_err(rid, nid, 3, inputs.len)) } else {
+    expect_out(rid, nid, 1, outputs.len)
+  }
+}
+
+/// Checks a `#portCall` node's operand and result counts by operation, then its state types, mirroring
+/// `check_port_call`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [port]: Port symbol.
+/// - [op]: Port operation.
+/// - [inputs]: Node input values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when the counts and state types are valid.
+///
+/// ## Fails
+/// `#arityMismatch`, `#outputArityMismatch`, or a [check_port_call_types](validate_ports/types.zed) error.
+local check_port_call(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  port: SymId,
+  op: PortOp,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) {
+  // Read: (state) -> (data, state); push: (state, data) -> (state); sync: (state, ...) -> (state, ...).
+  counts = match op {
+    #read -> match expect_in(rid, nid, 1, inputs.len) {
+      #err(e) -> #err(e),
+      #ok -> expect_out(rid, nid, 2, outputs.len),
+    },
+    #push -> match expect_in(rid, nid, 2, inputs.len) {
+      #err(e) -> #err(e),
+      #ok -> expect_out(rid, nid, 1, outputs.len),
+    },
+    #sync -> if inputs.len == 0 { #err(arity_err(rid, nid, 1, 0)) } else if outputs.len == 0 {
+      #err(#outputArityMismatch(rid, nid, 1, 0))
+    } else { #ok },
+  };
+  match counts { #err(e) -> #err(e), #ok -> check_port_call_types(m, rid, nid, port, op, inputs, outputs) }
+}
+
+/// Checks a `#gamma` node: a predicate input, at least one branch, and every branch taking the forwarded
+/// inputs and yielding the node's outputs, mirroring `check_gamma`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Owning region handle.
+/// - [nid]: Node handle.
+/// - [branches]: Span into `m.region_pool`.
+/// - [inputs]: Predicate followed by forwarded values.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` when every branch matches.
+///
+/// ## Fails
+/// `#arityMismatch`, `#poolRangeOutOfBounds`, `#regionArityMismatch`, or `#regionOutOfBounds`.
+local check_gamma(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  branches: IdSpan,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok | #err(ZirError) = if inputs.len == 0 { #err(arity_err(rid, nid, 1, 0)) } else {
+  match zir_region_pool_slice(m, branches) {
+    #none -> #err(region_pool_err(m, branches)),
+    #some(br_ids) -> if br_ids.len == 0 { #err(#regionArityMismatch(rid, "gamma branches", 1, 0)) } else {
+      check_gamma_branches(m, br_ids, inputs.len - 1, outputs.len)
+    },
+  }
+};
+
+/// Checks every gamma branch's parameter and result counts. This is the branch loop of `check_gamma`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [br_ids]: Branch region handles.
+/// - [forwarded]: Number of forwarded inputs (all inputs after the predicate).
+/// - [out_count]: Number of node outputs.
+///
+/// ## Returns
+/// `#ok` when every branch matches.
+///
+/// ## Fails
+/// `#regionOutOfBounds` or `#regionArityMismatch` for the first failing branch.
+local check_gamma_branches(m: ZirModule, br_ids: [RegionId], forwarded: int, out_count: int) -> #ok
+  | #err(ZirError) {
+  first_err = loop bi {
+    initial err: #none | #some(ZirError) = #none;
+    while bi < br_ids.len && is_none(err);
+    br_id = get_int(br_ids, bi, -1);
+    err' = match get_region(m, br_id) {
+      #err(e) -> #some(e),
+      #ok(br) -> match check_reg_arity(br_id, "gamma branch params", forwarded, br.params.len) {
+        #err(e) -> #some(e),
+        #ok -> match check_reg_arity(br_id, "gamma branch results", out_count, br.results.len) {
+          #err(e) -> #some(e),
+          #ok -> #none,
+        },
+      },
+    };
+    err
+  };
+  match first_err { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Builds the `#poolRangeOutOfBounds` error for a dangling `region_pool` span.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [span]: The dangling span.
+///
+/// ## Returns
+/// The `ZirError`.
+local region_pool_err(m: ZirModule, span: IdSpan) -> ZirError = #poolRangeOutOfBounds(
+  "region_pool",
+  span.start,
+  span.len,
+  m.region_pool.len,
+);
+
+/// Returns `true` when [err] holds no error.
+///
+/// ## Params
+/// - [err]: Optional first error.
+///
+/// ## Returns
+/// `true` for `#none`.
+local is_none(err: #none | #some(ZirError)) -> bool = match err { #none -> true, #some(_) -> false };

@@ -1,0 +1,339 @@
+//! Step-driver RVSDG emitters for frame-window lowering (`R4-01b/frame-ring`).
+//!
+//! Mirrors the private emitters of `crates/zed-zir/src/frames_lower.rs` (`emit_step_driver_fn`,
+//! `emit_init_latest`, `emit_init_rings`, `emit_theta_body_region`, `emit_break_final_frame`,
+//! `emit_step_updates`, `emit_var_ring_push`) in pure `SyntaxMode::DotAssign`. The step function has
+//! signature `(n_steps, init_seed, break_at) -> (total, frames_len, latest, rings)` and carries the `Theta`
+//! state `[t, frames_len, n, break_at, latest, rings]`.
+//!
+//! Mirrors: crates/zed-zir/src/frames_lower.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.frames.{FrameWindowPlan};
+
+import zir.frames_lower_access.{arr_int_fact, bool_fact, emit_slice_last_k_zir, int_fact, rings_arr_fact};
+
+import zir.theta_lower.{
+  ZirAppender,
+  appender_begin_function,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_emit_theta,
+  appender_set_region_results,
+};
+
+import zir.theta.{ThetaRetentionSpec};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Returns element [i] of an SSA value list, or `0` when absent.
+///
+/// ## Params
+/// - [xs]: Value list.
+/// - [i]: Index.
+///
+/// ## Returns
+/// `xs[i]`, or `0`.
+local vat(xs: [ValueId], i: int) -> ValueId {
+  xs[i] else #outOfBounds -> 0
+}
+
+/// Emits the step driver function `(n_steps, init_seed, break_at) -> (total, frames_len, latest, rings)`.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [plan]: Validated frame window plan.
+/// - [name]: Interned function symbol.
+///
+/// ## Returns
+/// Tuple `(updated_appender, FuncId)`.
+emit_step_driver_fn(a: ZirAppender, plan: FrameWindowPlan, name: SymId) -> (ZirAppender, FuncId) {
+  sp = plan.span;
+  specs: [ParamSpec] = [param_spec_new(int_fact()), param_spec_new(int_fact()), param_spec_new(int_fact())];
+  (a1, fid, fn_reg, p) = appender_begin_function(a, name, specs, true, sp);
+  n_steps = vat(p, 0);
+  init_seed = vat(p, 1);
+  break_at = vat(p, 2);
+  (a2, zero) = appender_emit_int(a1, fn_reg, 0, sp);
+  (a3, init_lat) = emit_init_latest(a2, fn_reg, init_seed, plan.vars.len, sp);
+  (a4, init_rng) = emit_init_rings(a3, fn_reg, plan.vars.len, sp);
+  (a5, enter_pred) = appender_emit_prim(a4, fn_reg, #gt, [n_steps, zero], bool_fact(), sp);
+  // Carried state `[t, frames_len, n, break_at, latest, rings]`.
+  carried_facts: [EdgeFact] = [
+    int_fact(),
+    int_fact(),
+    int_fact(),
+    int_fact(),
+    arr_int_fact(),
+    rings_arr_fact(),
+  ];
+  carried_specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < carried_facts.len;
+    f = carried_facts[i] else #outOfBounds -> int_fact();
+    out' = out.push(param_spec_new(f));
+  }.out;
+  // Zero-step branch forwards the initial state unchanged.
+  (a6, br_zero, pz) = appender_create_region(a5, #gammaBranch, carried_specs);
+  a7 = appender_set_region_results(a6, br_zero, [vat(pz, 0), vat(pz, 1), vat(pz, 4), vat(pz, 5)]);
+  (a8, br_run, pr) = appender_create_region(a7, #gammaBranch, carried_specs);
+  (a9, theta_body) = emit_theta_body_region(a8, plan, carried_specs, carried_facts);
+  (a10, _, touts) = appender_emit_theta(a9, br_run, theta_body, pr, carried_facts, sp);
+  a11 = appender_set_region_results(
+    a10,
+    br_run,
+    [vat(touts, 0), vat(touts, 1), vat(touts, 4), vat(touts, 5)],
+  );
+  out_facts: [EdgeFact] = [int_fact(), int_fact(), arr_int_fact(), rings_arr_fact()];
+  (a12, outs) = appender_emit_gamma(
+    a11,
+    fn_reg,
+    enter_pred,
+    [zero, zero, n_steps, break_at, init_lat, init_rng],
+    [br_zero, br_run],
+    out_facts,
+    sp,
+  );
+  tup_fact = edge_fact_typed(#tuple([#int, #int, arr_int_fact().ty, rings_arr_fact().ty]));
+  (a13, res) = appender_emit_prim(a12, fn_reg, #tupleMake, outs, tup_fact, sp);
+  (appender_set_region_results(a13, fn_reg, [res]), fid)
+}
+
+/// Emits `latest = [seed + 0, seed + 1, ...]` with one entry per variable.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [reg]: Target region.
+/// - [seed]: Initial seed value.
+/// - [var_count]: Variable count.
+/// - [sp]: Source span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, latest_array_value)`.
+emit_init_latest(a: ZirAppender, reg: RegionId, seed: ValueId, var_count: int, sp: Span) -> (
+  ZirAppender,
+  ValueId,
+) {
+  res = loop v {
+    initial .ap = a;
+    initial .items: [ValueId] = [];
+    while v < var_count;
+    (a1, off) = appender_emit_int(ap, reg, v, sp);
+    (a2, item) = appender_emit_prim(a1, reg, #add, [seed, off], int_fact(), sp);
+    ap' = a2;
+    items' = items.push(item);
+  };
+  appender_emit_prim(res.ap, reg, #arrayMake, res.items, arr_int_fact(), sp)
+}
+
+/// Emits the initial ring table: one empty `Array(Int)` per variable.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [reg]: Target region.
+/// - [var_count]: Variable count.
+/// - [sp]: Source span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, rings_value)`.
+emit_init_rings(a: ZirAppender, reg: RegionId, var_count: int, sp: Span) -> (ZirAppender, ValueId) {
+  res = loop v {
+    initial .ap = a;
+    initial .rings: [ValueId] = [];
+    while v < var_count;
+    (a1, r) = appender_emit_prim(ap, reg, #arrayMake, [], arr_int_fact(), sp);
+    ap' = a1;
+    rings' = rings.push(r);
+  };
+  appender_emit_prim(res.ap, reg, #arrayMake, res.rings, rings_arr_fact(), sp)
+}
+
+/// Emits the `Theta` body region, with a `break;` checkpoint `Gamma` when the plan has breaks.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [plan]: Validated frame window plan.
+/// - [carried_specs]: Parameter specs of the carried state.
+/// - [carried_facts]: Edge facts of the carried state.
+///
+/// ## Returns
+/// Tuple `(updated_appender, body_region)`.
+emit_theta_body_region(
+  a: ZirAppender,
+  plan: FrameWindowPlan,
+  carried_specs: [ParamSpec],
+  carried_facts: [EdgeFact],
+) -> (ZirAppender, RegionId) {
+  sp = plan.span;
+  (a1, body, p) = appender_create_region(a, #thetaBody, carried_specs);
+  if !plan.has_break_checkpoints {
+    (a2, res) = emit_step_updates(a1, body, plan, p);
+    (appender_set_region_results(a2, body, res), body)
+  } else {
+    // `hit_brk = break_at >= 0 && t == break_at`.
+    (a2, zero) = appender_emit_int(a1, body, 0, sp);
+    (a3, brk_on) = appender_emit_prim(a2, body, #ge, [vat(p, 3), zero], bool_fact(), sp);
+    (a4, brk_eq) = appender_emit_prim(a3, body, #eq, [vat(p, 0), vat(p, 3)], bool_fact(), sp);
+    (a5, hit_brk) = appender_emit_prim(a4, body, #and, [brk_on, brk_eq], bool_fact(), sp);
+    (a6, cont_br, pc) = appender_create_region(a5, #gammaBranch, carried_specs);
+    (a7, cont_res) = emit_step_updates(a6, cont_br, plan, pc);
+    a8 = appender_set_region_results(a7, cont_br, cont_res);
+    (a9, brk_br, pb) = appender_create_region(a8, #gammaBranch, carried_specs);
+    (a10, brk_res) = emit_break_final_frame(a9, brk_br, plan, pb);
+    a11 = appender_set_region_results(a10, brk_br, brk_res);
+    // Gamma outputs are `[continue_pred, carried...]`.
+    res_facts = loop i {
+      initial .out: [EdgeFact] = [bool_fact()];
+      while i < carried_facts.len;
+      f = carried_facts[i] else #outOfBounds -> int_fact();
+      out' = out.push(f);
+    }.out;
+    (a12, g_outs) = appender_emit_gamma(a11, body, hit_brk, p, [cont_br, brk_br], res_facts, sp);
+    (appender_set_region_results(a12, body, g_outs), body)
+  }
+}
+
+/// Emits the final broken frame: stop the loop, bump `frames_len`, and push pre-step values to the rings.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [reg]: Break branch region.
+/// - [plan]: Validated frame window plan.
+/// - [pb]: Branch parameters (carried state).
+///
+/// ## Returns
+/// Tuple `(updated_appender, [stop, t, frames_len + 1, n, break_at, latest, rings])`.
+emit_break_final_frame(a: ZirAppender, reg: RegionId, plan: FrameWindowPlan, pb: [ValueId]) -> (
+  ZirAppender,
+  [ValueId],
+) {
+  sp = plan.span;
+  (a1, stop_f) = appender_emit_const(a, reg, #bool(false), bool_fact(), sp);
+  (a2, one) = appender_emit_int(a1, reg, 1, sp);
+  (a3, next_flen) = appender_emit_prim(a2, reg, #add, [vat(pb, 0), one], int_fact(), sp);
+  res = loop v {
+    initial .ap = a3;
+    initial .cur_rng = vat(pb, 5);
+    while v < plan.vars.len;
+    ret: ThetaRetentionSpec = match plan.vars[v] { #outOfBounds -> #inPlaceZero, var -> var.retention };
+    (b1, v_idx) = appender_emit_int(ap, reg, v, sp);
+    (b2, kept_v) = appender_emit_prim(b1, reg, #arrayGet, [vat(pb, 4), v_idx], int_fact(), sp);
+    (b3, rng) = emit_var_ring_push(b2, reg, cur_rng, v_idx, kept_v, ret, sp);
+    ap' = b3;
+    cur_rng' = rng;
+  };
+  (res.ap, [stop_f, vat(pb, 0), next_flen, vat(pb, 2), vat(pb, 3), vat(pb, 4), res.cur_rng])
+}
+
+/// Emits one committed step: `latest[v] += (t + 1) + (v + 1)` and a ring push per variable.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [reg]: Target region.
+/// - [plan]: Validated frame window plan.
+/// - [p]: Carried state values.
+///
+/// ## Returns
+/// Tuple `(updated_appender, [t + 1 < n, t + 1, t + 1, n, break_at, latest, rings])`.
+emit_step_updates(a: ZirAppender, reg: RegionId, plan: FrameWindowPlan, p: [ValueId]) -> (
+  ZirAppender,
+  [ValueId],
+) {
+  sp = plan.span;
+  (a1, one) = appender_emit_int(a, reg, 1, sp);
+  (a2, next_t) = appender_emit_prim(a1, reg, #add, [vat(p, 0), one], int_fact(), sp);
+  res = loop v {
+    initial .ap = a2;
+    initial .cur_lat = vat(p, 4);
+    initial .cur_rng = vat(p, 5);
+    while v < plan.vars.len;
+    ret: ThetaRetentionSpec = match plan.vars[v] { #outOfBounds -> #inPlaceZero, var -> var.retention };
+    (b1, v_idx) = appender_emit_int(ap, reg, v, sp);
+    (b2, v_plus1) = appender_emit_int(b1, reg, v + 1, sp);
+    (b3, old_v) = appender_emit_prim(b2, reg, #arrayGet, [cur_lat, v_idx], int_fact(), sp);
+    (b4, delta) = appender_emit_prim(b3, reg, #add, [next_t, v_plus1], int_fact(), sp);
+    (b5, next_v) = appender_emit_prim(b4, reg, #add, [old_v, delta], int_fact(), sp);
+    (b6, lat) = appender_emit_prim(b5, reg, #arraySet, [cur_lat, v_idx, next_v], arr_int_fact(), sp);
+    (b7, rng) = emit_var_ring_push(b6, reg, cur_rng, v_idx, next_v, ret, sp);
+    ap' = b7;
+    cur_lat' = lat;
+    cur_rng' = rng;
+  };
+  (a3, cont) = appender_emit_prim(res.ap, reg, #lt, [next_t, vat(p, 2)], bool_fact(), sp);
+  (a3, [cont, next_t, next_t, vat(p, 2), vat(p, 3), res.cur_lat, res.cur_rng])
+}
+
+/// Emits the ring push for one variable under its retention policy.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [reg]: Target region.
+/// - [cur_rng]: Current ring table value.
+/// - [v_idx]: Variable index value.
+/// - [next_v]: Value to append.
+/// - [retention]: Retention policy.
+/// - [sp]: Source span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, new_ring_table)`; [cur_rng] unchanged for `#inPlaceZero`.
+emit_var_ring_push(
+  a: ZirAppender,
+  reg: RegionId,
+  cur_rng: ValueId,
+  v_idx: ValueId,
+  next_v: ValueId,
+  retention: ThetaRetentionSpec,
+  sp: Span,
+) -> (ZirAppender, ValueId) {
+  af = arr_int_fact();
+  match retention {
+    #inPlaceZero -> (a, cur_rng),
+    #fullHistory -> {
+      (a1, r_v) = appender_emit_prim(a, reg, #arrayGet, [cur_rng, v_idx], af, sp);
+      (a2, pushed) = appender_emit_prim(a1, reg, #arrayPush, [r_v, next_v], af, sp);
+      appender_emit_prim(a2, reg, #arraySet, [cur_rng, v_idx, pushed], rings_arr_fact(), sp)
+    },
+    #fixedRing(cap) -> emit_capped_ring_push(a, reg, cur_rng, v_idx, next_v, cap, sp),
+    #boundedHistory(cap) -> emit_capped_ring_push(a, reg, cur_rng, v_idx, next_v, cap, sp),
+  }
+}
+
+/// Emits a capped ring push: append, keep the last [cap] entries, and store back.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [reg]: Target region.
+/// - [cur_rng]: Current ring table value.
+/// - [v_idx]: Variable index value.
+/// - [next_v]: Value to append.
+/// - [cap]: Retained frame capacity.
+/// - [sp]: Source span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, new_ring_table)`.
+local emit_capped_ring_push(
+  a: ZirAppender,
+  reg: RegionId,
+  cur_rng: ValueId,
+  v_idx: ValueId,
+  next_v: ValueId,
+  cap: int,
+  sp: Span,
+) -> (ZirAppender, ValueId) {
+  af = arr_int_fact();
+  (a1, r_v) = appender_emit_prim(a, reg, #arrayGet, [cur_rng, v_idx], af, sp);
+  (a2, pushed) = appender_emit_prim(a1, reg, #arrayPush, [r_v, next_v], af, sp);
+  (a3, cap_v) = appender_emit_int(a2, reg, cap, sp);
+  (a4, trimmed) = emit_slice_last_k_zir(a3, reg, pushed, cap_v, af, sp);
+  appender_emit_prim(a4, reg, #arraySet, [cur_rng, v_idx, trimmed], rings_arr_fact(), sp)
+}

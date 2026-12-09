@@ -1,0 +1,122 @@
+//! Typed structural validation and codec error definitions for `zed-zir`.
+//!
+//! Mirrors: crates/zed-zir/src/error.rs (type definitions), in pure `SyntaxMode::DotAssign`, preserving all
+//! 36 `ZirError` variants and all 14 `CodecError` variants. The `Display` renderers live in `zir.error_show`.
+
+import zir.facts.{ValueRepr};
+
+import zir.ir.{RegionKind};
+
+import intern.interner.{SymId};
+
+import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
+
+/// Structural validation errors for legacy `ZirGraph` and canonical `ZirModule`.
+///
+/// Covers every single variant of `crates/zed-zir/src/error.rs::ZirError`.
+///
+/// ## Variants
+/// - [#emptyGraph]: Graph has no root region.
+/// - [#nonTopologicalInput]: `(region, node, input)` violates topological order.
+/// - [#invalidResult]: `(region, result)` out of bounds.
+/// - [#arityMismatch]: `(region, node, expected, got)` input arity mismatch.
+/// - [#outputArityMismatch]: `(region, node, expected, got)` output arity mismatch.
+/// - [#regionOutOfBounds]: `(region, count)` out of bounds.
+/// - [#nodeOutOfBounds]: `(node, count)` out of bounds.
+/// - [#valueOutOfBounds]: `(value, count)` out of bounds.
+/// - [#funcOutOfBounds]: `(func, count)` out of bounds.
+/// - [#constOutOfBounds]: `(constant, count)` out of bounds.
+/// - [#poolRangeOutOfBounds]: `(pool, start, len, pool_len)` out of bounds.
+/// - [#edgeFactTableMismatch]: `(values, facts)` table length mismatch.
+/// - [#nodeSpanTableMismatch]: `(nodes, spans)` table length mismatch.
+/// - [#invalidEdgeFact]: `(value, reason)` malformed edge fact.
+/// - [#invalidKeyPath]: `(value, reason)` malformed keypath attachment.
+/// - [#invalidRemap]: `(node, reason)` malformed remap metadata.
+/// - [#invalidDdgRank]: `(value, reason)` malformed DDG rank.
+/// - [#invalidAttachedPlan]: `(kind, index, detail)` failed specialized plan validator.
+/// - [#duplicateRegionOwnership]: `(region)` owned by multiple parents.
+/// - [#duplicateNodeOwnership]: `(node)` listed in multiple region slots.
+/// - [#orphanNode]: `(node, region)` not listed in any region.
+/// - [#orphanRegion]: `(region)` neither function body nor owned by structural node.
+/// - [#duplicateReturn]: `(region, node)` multiple return nodes in region.
+/// - [#returnResultMismatch]: `(region, node, slot, expected, got)` return mismatch.
+/// - [#regionCycle]: `(regions)` cyclic region containment.
+/// - [#valueCycle]: `(region, nodes)` intra-region value dependency cycle.
+/// - [#scopeViolation]: `(value, def_region, use_region, use_node)` out-of-scope use.
+/// - [#regionKindMismatch]: `(region, expected, got)` mismatched region kind.
+/// - [#nodeRegionMismatch]: `(node, expected, got)` mismatched node parent region.
+/// - [#valueOriginMismatch]: `(value, region)` origin metadata mismatch.
+/// - [#regionArityMismatch]: `(region, role, expected, got)` child region arity mismatch.
+/// - [#duplicateElseAtom]: `(region, node, atom)` duplicate `ElseHandle` atom.
+/// - [#paramIndexOutOfBounds]: `(region, node, index, param_count)` invalid `LoadParam`.
+/// - [#portStateViolation]: `(region, node, value, reason)` linear port state violation.
+/// - [#boundaryReprMismatch]: `(region, node, role, slot, outer, inner)` boundary repr mismatch.
+/// - [#capacityOverflow]: `(what)` handle arena exceeded `u32` capacity.
+type ZirError = #emptyGraph
+  | #nonTopologicalInput(RegionId, NodeId, NodeId)
+  | #invalidResult(RegionId, NodeId)
+  | #arityMismatch(RegionId, NodeId, int, int)
+  | #outputArityMismatch(RegionId, NodeId, int, int)
+  | #regionOutOfBounds(RegionId, int)
+  | #nodeOutOfBounds(NodeId, int)
+  | #valueOutOfBounds(ValueId, int)
+  | #funcOutOfBounds(FuncId, int)
+  | #constOutOfBounds(ConstId, int)
+  | #poolRangeOutOfBounds(Utf8String, int, int, int)
+  | #edgeFactTableMismatch(int, int)
+  | #nodeSpanTableMismatch(int, int)
+  | #invalidEdgeFact(ValueId, Utf8String)
+  | #invalidKeyPath(ValueId, Utf8String)
+  | #invalidRemap(NodeId, Utf8String)
+  | #invalidDdgRank(ValueId, Utf8String)
+  | #invalidAttachedPlan(Utf8String, int, Utf8String)
+  | #duplicateRegionOwnership(RegionId)
+  | #duplicateNodeOwnership(NodeId)
+  | #orphanNode(NodeId, RegionId)
+  | #orphanRegion(RegionId)
+  | #duplicateReturn(RegionId, NodeId)
+  | #returnResultMismatch(RegionId, NodeId, int, ValueId, ValueId)
+  | #regionCycle([RegionId])
+  | #valueCycle(RegionId, [NodeId])
+  | #scopeViolation(ValueId, RegionId, RegionId, #none | #some(NodeId))
+  | #regionKindMismatch(RegionId, RegionKind, RegionKind)
+  | #nodeRegionMismatch(NodeId, RegionId, RegionId)
+  | #valueOriginMismatch(ValueId, RegionId)
+  | #regionArityMismatch(RegionId, Utf8String, int, int)
+  | #duplicateElseAtom(RegionId, NodeId, SymId)
+  | #paramIndexOutOfBounds(RegionId, NodeId, int, int)
+  | #portStateViolation(RegionId, NodeId, ValueId, Utf8String)
+  | #boundaryReprMismatch(RegionId, NodeId, Utf8String, int, ValueRepr, ValueRepr)
+  | #capacityOverflow(Utf8String);
+
+/// Errors returned by ZIR text and binary codecs mirroring `zed_zir::CodecError`.
+///
+/// ## Variants
+/// - [#text]: Text decode error at 1-based `(line, col, message)`.
+/// - [#invalidMagic]: Binary stream missing `ZIR\0` magic header.
+/// - [#unsupportedVersion]: Unsupported binary format `(version)`.
+/// - [#unsupportedFlags]: Unsupported binary header `(flags)`.
+/// - [#truncated]: Truncated stream `(offset, needed, remaining)`.
+/// - [#unknownTag]: Unknown discriminant `(offset, what, tag)`.
+/// - [#invalidUtf8]: Invalid UTF-8 sequence at `(offset)`.
+/// - [#invalidBool]: Invalid boolean byte `(offset, byte)`.
+/// - [#invalidRatDenominator]: Zero denominator in rational literal at `(offset)`.
+/// - [#symbolOutOfBounds]: Local symbol table OOB `(offset, index, table_len)`.
+/// - [#trailingBytes]: Unexpected trailing bytes `(remaining)`.
+/// - [#malformedNested]: Malformed nested entity `(what)`.
+/// - [#typeTooDeep]: Nesting exceeded depth limit `(offset, max)`.
+/// - [#validation]: Decoded module failed structural validation `(err)`.
+type CodecError = #text(int, int, Utf8String)
+  | #invalidMagic
+  | #unsupportedVersion(int)
+  | #unsupportedFlags(int)
+  | #truncated(int, int, int)
+  | #unknownTag(int, Utf8String, int)
+  | #invalidUtf8(int)
+  | #invalidBool(int, int)
+  | #invalidRatDenominator(int)
+  | #symbolOutOfBounds(int, int, int)
+  | #trailingBytes(int)
+  | #malformedNested(Utf8String)
+  | #typeTooDeep(int, int)
+  | #validation(ZirError);

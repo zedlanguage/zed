@@ -1,0 +1,415 @@
+//! Canonical RVSDG `Theta`-loop plan data model and structural predicates (`zed/selfhost/zir/theta.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/theta.rs` (`design/03-04 §§4.1–4.6`, `R4-01a`). Defines generation variables,
+//! step-local bindings, pre/post stop guards, break-checkpoint barriers, Presburger step-count specs, and
+//! key-only `fam` split descriptors cleanly without importing `ZirModule` (acyclic layering).
+//!
+//! Mirrors: crates/zed-zir/src/theta.rs
+
+import zir.facts.{ZirType};
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+/// High-level source construct represented by a [ThetaLoopPlan].
+///
+/// ## Variants
+/// - [#genLoop]: Time-ordered generation `loop` (`Gen -> T`).
+/// - [#forWithStops]: Sequential `for` loop with `while`, `until`, or `break;` stops.
+/// - [#forParallelFam]: Stop-free or Presburger-counted `for` loop eligible for `fam`.
+type ThetaLoopKind = #genLoop | #forWithStops | #forParallelFam;
+
+/// Encodes [kind] into its canonical binary/hash tag byte (`1..=3`).
+///
+/// ## Params
+/// - [kind]: Target [ThetaLoopKind].
+///
+/// ## Returns
+/// Tag byte `1`, `2`, or `3`.
+theta_loop_kind_tag(kind: ThetaLoopKind) -> int = match kind {
+  #genLoop -> 1,
+  #forWithStops -> 2,
+  #forParallelFam -> 3,
+};
+
+/// Decodes a wire tag byte (`1..=3`) into a [ThetaLoopKind].
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// `#some(ThetaLoopKind)` or `#none`.
+theta_loop_kind_from_tag(tag: int) -> #some(ThetaLoopKind) | #none = match tag {
+  1 -> #some(#genLoop),
+  2 -> #some(#forWithStops),
+  3 -> #some(#forParallelFam),
+  _ -> #none,
+};
+
+/// Physical retention window backing one generation variable (`design/03-04 §4.6`).
+///
+/// ## Variants
+/// - [#inPlaceZero]: Window `0`; static in-place overwrite.
+/// - [#fixedRing]: Fixed ring buffer retaining `k >= 1` historical frames.
+/// - [#boundedHistory]: Explicit `with bound(n)` retaining last `n` frames.
+/// - [#fullHistory]: Full history retained across all iterations (requires proven upper bound).
+type ThetaRetentionSpec = #inPlaceZero | #fixedRing(int) | #boundedHistory(int) | #fullHistory;
+
+/// Returns the finite retained frame count of [ret], or `#none` for `#fullHistory`.
+///
+/// ## Params
+/// - [ret]: Target [ThetaRetentionSpec].
+///
+/// ## Returns
+/// `#some(frames)` for bounded strategies, `#none` when unbounded.
+theta_retention_frames(ret: ThetaRetentionSpec) -> #none | #some(int) = match ret {
+  #inPlaceZero -> #some(0),
+  #fixedRing(k) -> #some(k),
+  #boundedHistory(k) -> #some(k),
+  #fullHistory -> #none,
+};
+
+/// Returns `true` iff [ret] covers static lookback distance [dist].
+///
+/// ## Params
+/// - [ret]: Retention window strategy.
+/// - [dist]: Required static lookback distance.
+///
+/// ## Returns
+/// `true` iff `#fullHistory` or `retained_frames >= dist`.
+theta_retention_covers_lookback(ret: ThetaRetentionSpec, dist: int) -> bool {
+  match theta_retention_frames(ret) { #none -> true, #some(cap) -> cap >= dist }
+}
+
+/// Encodes [ret] into its canonical tag byte (`1..=4`).
+///
+/// ## Params
+/// - [ret]: Target [ThetaRetentionSpec].
+///
+/// ## Returns
+/// Tag byte `1..=4`.
+theta_retention_tag(ret: ThetaRetentionSpec) -> int = match ret {
+  #inPlaceZero -> 1,
+  #fixedRing(_) -> 2,
+  #boundedHistory(_) -> 3,
+  #fullHistory -> 4,
+};
+
+/// Generation-variable slot descriptor inside a [ThetaLoopPlan].
+///
+/// ## Fields
+/// - [slot]: Zero-based dense slot index (`0..gen_vars.len`).
+/// - [ty]: Committed un-skipped ZIR value type.
+/// - [local_var]: `true` when hidden from frames and loop results via `local`.
+/// - [carry_forward]: `true` when declared `with carryForward`.
+/// - [max_lookback]: Maximum static lookback distance.
+/// - [retention]: Physical [ThetaRetentionSpec] strategy.
+/// - [may_carry_skipped_sentinel]: Must always be `false`.
+/// - [debug_name]: Optional debug symbol (ignored by hashing).
+struct ThetaGenVarSpec {
+  slot: int,
+  ty: ZirType,
+  local_var: bool,
+  carry_forward: bool,
+  max_lookback: int,
+  retention: ThetaRetentionSpec,
+  may_carry_skipped_sentinel: bool,
+  debug_name: #none | #some(SymId),
+}
+
+/// Step-local binding slot descriptor inside a [ThetaLoopPlan].
+///
+/// ## Fields
+/// - [slot]: Zero-based dense slot index (`0..step_locals.len`).
+/// - [ty]: Base computed ZIR type.
+/// - [local_var]: `true` when hidden from frames and loop results via `local`.
+/// - [checkpoint_level]: Earliest checkpoint level `>= 1`, or `#none` when outside all `U_k`.
+/// - [skippable]: `true` iff an earlier `break;` can skip this binding.
+/// - [skipped_sentinel_atom]: Optional `#skippedByBreak` symbol.
+/// - [key_only]: `true` iff binding depends only on `t` and outer scope.
+/// - [debug_name]: Optional debug symbol (ignored by hashing).
+struct ThetaStepLocalSpec {
+  slot: int,
+  ty: ZirType,
+  local_var: bool,
+  checkpoint_level: #none | #some(int),
+  skippable: bool,
+  skipped_sentinel_atom: #none | #some(SymId),
+  key_only: bool,
+  debug_name: #none | #some(SymId),
+}
+
+/// Execution timing of a loop stop guard (`design/03-04 §4.3`).
+///
+/// ## Variants
+/// - [#whileBefore]: Pre-step `while` guard (may stop at `t = 0`).
+/// - [#untilAfter]: Post-step `until` guard (runs `>= 1` step if no `while`).
+type ThetaStopKind = #whileBefore | #untilAfter;
+
+/// Encodes [kind] into its canonical tag byte (`1` or `2`).
+///
+/// ## Params
+/// - [kind]: Target [ThetaStopKind].
+///
+/// ## Returns
+/// `1` for `#whileBefore`, `2` for `#untilAfter`.
+theta_stop_kind_tag(kind: ThetaStopKind) -> int = match kind { #whileBefore -> 1, #untilAfter -> 2 };
+
+/// Decodes wire tag byte (`1` or `2`) into a [ThetaStopKind].
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// `#some(ThetaStopKind)` or `#none`.
+theta_stop_kind_from_tag(tag: int) -> #some(ThetaStopKind) | #none = match tag {
+  1 -> #some(#whileBefore),
+  2 -> #some(#untilAfter),
+  _ -> #none,
+};
+
+/// Stop guard descriptor inside a [ThetaLoopPlan].
+///
+/// ## Fields
+/// - [kind]: Pre-step (`#whileBefore`) vs post-step (`#untilAfter`).
+/// - [is_presburger]: `true` when this stop lies in Presburger arithmetic.
+/// - [can_bubble_atom]: `true` when this guard may evaluate to a failure atom.
+/// - [reads_primed]: `true` when reading primed frame-`t` variables (legal only on `#untilAfter`).
+struct ThetaStopSpec { kind: ThetaStopKind, is_presburger: bool, can_bubble_atom: bool, reads_primed: bool }
+
+/// Ordered break-checkpoint barrier level `k` (`1..=max_level`) representing `U_k \ U_{k-1}`.
+///
+/// ## Fields
+/// - [level]: 1-based strictly monotone checkpoint barrier level.
+/// - [break_count]: Number of `break;` statements firing at this barrier (`>= 1`).
+/// - [new_step_locals]: Ordered step-local slots entering `U_level \ U_{level - 1}`.
+/// - [depends_on_levels]: Earlier checkpoint levels (`< level`) depended upon.
+/// - [reads_primed]: Must be `false` (Theorem 1 forbids primed reads in break closures).
+struct ThetaCheckpointSlot {
+  level: int,
+  break_count: int,
+  new_step_locals: [int],
+  depends_on_levels: [int],
+  reads_primed: bool,
+}
+
+/// Presburger closed-form or runtime-tested step-count descriptor (`design/03-04 §4.4`).
+///
+/// ## Variants
+/// - [#exactConst]: Exact compile-time constant step count `c >= 0`.
+/// - [#presburgerSymbolic]: `(min_steps, has_upper_bound)` piecewise-linear closed form.
+/// - [#domainLen]: Exact cardinality of stop-free `for` generator domain with `min_steps`.
+/// - [#runtimeTested]: Data-dependent runtime stop with guaranteed `min_steps`.
+type ThetaStepCountSpec = #exactConst(int)
+  | #presburgerSymbolic(int, bool)
+  | #domainLen(int)
+  | #runtimeTested(int);
+
+/// Returns `true` iff [sc] has runtime-tested stops preventing speculative execution.
+///
+/// ## Params
+/// - [sc]: Target [ThetaStepCountSpec].
+///
+/// ## Returns
+/// `true` iff `#runtimeTested`.
+theta_step_count_has_runtime_stops(sc: ThetaStepCountSpec) -> bool = match sc {
+  #runtimeTested(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [sc] is statically counted (no runtime-tested stops).
+///
+/// ## Params
+/// - [sc]: Target [ThetaStepCountSpec].
+///
+/// ## Returns
+/// `!theta_step_count_has_runtime_stops(sc)`.
+theta_step_count_is_statically_counted(sc: ThetaStepCountSpec) -> bool = !theta_step_count_has_runtime_stops(
+  sc,
+);
+
+/// Returns `true` iff [sc] carries a proven static upper bound (allowing `#fullHistory`).
+///
+/// ## Params
+/// - [sc]: Target [ThetaStepCountSpec].
+///
+/// ## Returns
+/// `true` for `#exactConst`, `#domainLen`, or `#presburgerSymbolic(_, true)`.
+theta_step_count_has_proven_upper_bound(sc: ThetaStepCountSpec) -> bool = match sc {
+  #exactConst(_) -> true,
+  #domainLen(_) -> true,
+  #presburgerSymbolic(_, has_ub) -> has_ub,
+  #runtimeTested(_) -> false,
+};
+
+/// Returns the guaranteed minimum step count of [sc].
+///
+/// ## Params
+/// - [sc]: Target [ThetaStepCountSpec].
+///
+/// ## Returns
+/// Minimum executed steps (`>= 0`).
+theta_step_count_min_steps(sc: ThetaStepCountSpec) -> int = match sc {
+  #exactConst(c) -> c,
+  #presburgerSymbolic(m, _) -> m,
+  #domainLen(m) -> m,
+  #runtimeTested(m) -> m,
+};
+
+/// Returns `true` when [sc] permits zero executed iterations.
+///
+/// ## Params
+/// - [sc]: Target [ThetaStepCountSpec].
+///
+/// ## Returns
+/// `true` iff `min_steps == 0`.
+theta_step_count_may_be_zero(sc: ThetaStepCountSpec) -> bool = theta_step_count_min_steps(sc) == 0;
+
+/// Encodes [sc] into its canonical tag byte (`1..=4`).
+///
+/// ## Params
+/// - [sc]: Target [ThetaStepCountSpec].
+///
+/// ## Returns
+/// Tag byte `1..=4`.
+theta_step_count_tag(sc: ThetaStepCountSpec) -> int = match sc {
+  #exactConst(_) -> 1,
+  #presburgerSymbolic(_, _) -> 2,
+  #domainLen(_) -> 3,
+  #runtimeTested(_) -> 4,
+};
+
+/// Key-only parallel `fam` split metadata (`design/03-04 §4.4`, Law 15).
+///
+/// ## Fields
+/// - [enabled]: `true` iff key-only step-locals run concurrently as a `fam`.
+/// - [key_only_slots]: Ordered step-local slot indices in the parallel phase.
+/// - [cryptosafe_padded_bound]: Optional public padded bound.
+struct ThetaKeyOnlySplit { enabled: bool, key_only_slots: [int], cryptosafe_padded_bound: #none | #some(int) }
+
+/// Returns the default disabled [ThetaKeyOnlySplit].
+///
+/// ## Returns
+/// Disabled [ThetaKeyOnlySplit] with empty slot list and no padded bound.
+theta_key_only_split_default() -> ThetaKeyOnlySplit = ThetaKeyOnlySplit(
+  enabled: false,
+  key_only_slots: [],
+  cryptosafe_padded_bound: #none,
+);
+
+/// Complete canonical RVSDG `Theta`-loop plan descriptor with α-invariant digest.
+///
+/// ## Fields
+/// - [kind]: Source [ThetaLoopKind].
+/// - [gen_vars]: Ordered generation-variable slots.
+/// - [step_locals]: Ordered top-level step-local slots.
+/// - [stops]: Pre-step `while` and post-step `until` stop descriptors.
+/// - [checkpoints]: Ordered break-checkpoint barriers `U_1 ⊆ ... ⊆ U_k`.
+/// - [step_count]: Step-count specification.
+/// - [demanded_bound]: Explicit runtime `with bound(n)`, if any.
+/// - [key_only_split]: Law 15 parallel `fam` split metadata.
+/// - [has_step_index]: `true` when the loop binds an explicit step index `t`.
+/// - [loop_debug_name]: Optional debug loop name.
+/// - [span]: Source byte span.
+/// - [digest]: α-invariant framed BLAKE3-256 digest (`#zir` domain).
+struct ThetaLoopPlan {
+  kind: ThetaLoopKind,
+  gen_vars: [ThetaGenVarSpec],
+  step_locals: [ThetaStepLocalSpec],
+  stops: [ThetaStopSpec],
+  checkpoints: [ThetaCheckpointSlot],
+  step_count: ThetaStepCountSpec,
+  demanded_bound: #none | #some(int),
+  key_only_split: ThetaKeyOnlySplit,
+  has_step_index: bool,
+  loop_debug_name: #none | #some(SymId),
+  span: Span,
+  digest: Digest,
+}
+
+/// Returns the maximum checkpoint level `k` (`0` when no `break;` exists).
+///
+/// ## Params
+/// - [plan]: Target [ThetaLoopPlan].
+///
+/// ## Returns
+/// Highest checkpoint barrier level or `0`.
+theta_plan_max_checkpoint_level(plan: ThetaLoopPlan) -> int = if plan.checkpoints.len == 0 { 0 } else {
+  last = plan.checkpoints[plan.checkpoints.len - 1]
+    else #outOfBounds -> ThetaCheckpointSlot(
+      level: 0,
+      break_count: 0,
+      new_step_locals: [],
+      depends_on_levels: [],
+      reads_primed: false,
+    );
+  last.level
+};
+
+/// Returns `true` iff [plan] contains at least one pre-step `#whileBefore` guard.
+///
+/// ## Params
+/// - [plan]: Target [ThetaLoopPlan].
+///
+/// ## Returns
+/// `true` iff any stop in `plan.stops` has `kind == #whileBefore`.
+theta_plan_has_while_guards(plan: ThetaLoopPlan) -> bool {
+  loop i {
+    initial found = false;
+    while i < plan.stops.len && !found;
+    s = plan.stops[i]
+      else #outOfBounds -> ThetaStopSpec(
+        kind: #untilAfter,
+        is_presburger: false,
+        can_bubble_atom: false,
+        reads_primed: false,
+      );
+    found' = match s.kind { #whileBefore -> true, #untilAfter -> false };
+    found
+  }
+}
+
+/// Returns `true` iff [plan] contains at least one post-step `#untilAfter` guard.
+///
+/// ## Params
+/// - [plan]: Target [ThetaLoopPlan].
+///
+/// ## Returns
+/// `true` iff any stop in `plan.stops` has `kind == #untilAfter`.
+theta_plan_has_until_guards(plan: ThetaLoopPlan) -> bool {
+  loop i {
+    initial found = false;
+    while i < plan.stops.len && !found;
+    s = plan.stops[i]
+      else #outOfBounds -> ThetaStopSpec(
+        kind: #whileBefore,
+        is_presburger: false,
+        can_bubble_atom: false,
+        reads_primed: false,
+      );
+    found' = match s.kind { #untilAfter -> true, #whileBefore -> false };
+    found
+  }
+}
+
+/// Returns `true` iff [plan] declares at least one break checkpoint barrier.
+///
+/// ## Params
+/// - [plan]: Target [ThetaLoopPlan].
+///
+/// ## Returns
+/// `true` iff `plan.checkpoints.len > 0`.
+theta_plan_has_breaks(plan: ThetaLoopPlan) -> bool = plan.checkpoints.len > 0;
+
+/// Returns `true` iff [plan] may execute zero iterations (`::len == 0`).
+///
+/// ## Params
+/// - [plan]: Target [ThetaLoopPlan].
+///
+/// ## Returns
+/// `true` iff pre-step `while` guards exist or `step_count` permits zero steps.
+theta_plan_may_run_zero_steps(plan: ThetaLoopPlan) -> bool = theta_plan_has_while_guards(plan)
+  || theta_step_count_may_be_zero(plan.step_count);

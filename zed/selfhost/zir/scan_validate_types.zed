@@ -1,0 +1,72 @@
+//! Errors, size limits and inferred algebraic laws for scan validation. Diagnostics preserve both sides of
+//! failed equality checks.
+//!
+//! Mirrors: crates/zed-zir/src/scan_validate.rs (`ScanError`, `ValidatedCombinerProps`, limits).
+
+import hash.digest.{Digest};
+
+import zir.error.{ZirError};
+
+import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
+
+import zir.scan_plan.{ScanIdentity};
+
+/// Inclusive upper bound on the state count of a finite-state image table.
+MAX_FSM_STATES = 64;
+
+/// Inclusive upper bound on the dimension of a coupled matrix-affine recurrence.
+MAX_MATRIX_DIM = 8;
+
+/// Validation or lowering error for a ZIR prefix scan plan.
+///
+/// ## Variants
+/// - [#digestMismatch]: Stored framed BLAKE3 digest does not match recomputed plan content.
+/// - [#invalidCarrierOp]: Monoid operator is not defined over the declared scalar carrier.
+/// - [#invalidSemiringCarrier]: Semiring is not exact-associative over the declared scalar carrier.
+/// - [#nonAssociativeParallelStrategy]: `BlellochParallel` requires an exact bit-for-bit associative
+///   combiner.
+/// - [#fallbackRequiresSequentialStrategy]: `CanonicalTreeScan` cannot execute an opaque sequential fallback
+///   without a binary combiner.
+/// - [#slotCarrierMismatch]: Tupled slot declared a carrier that disagrees with its atomic combiner's
+///   carrier.
+/// - [#invalidAlgebraicProof]: Proof flags disagree with combiner algebraic laws.
+/// - [#invalidIdentity]: Declared identity element does not match the combiner's algebraic identity.
+/// - [#emptyTupleCombiner]: Tupled combiner must contain at least one accumulator slot.
+/// - [#slotIndexMismatch]: Slot index does not match its position in `Tupled(slots)`.
+/// - [#dependencyOutOfRange]: Slot dependency references an out-of-range slot index.
+/// - [#cyclicSlotDependency]: Tupled slot dependency graph contains a cycle (must lift coupled cycles to
+///   `MatrixAffine`).
+/// - [#invalidMatrixDim]: Matrix affine dimension out of `1..=MAX_MATRIX_DIM`.
+/// - [#invalidFsmStates]: Finite-state accumulator state count out of `1..=MAX_FSM_STATES`.
+/// - [#loweringModuleInvalid]: Generated ZIR module failed structural validation.
+type ScanError = #digestMismatch(Digest, Digest)
+  | #invalidCarrierOp(ScanMonoidOp, ScanScalarCarrier)
+  | #invalidSemiringCarrier(ScanSemiring, ScanScalarCarrier)
+  | #nonAssociativeParallelStrategy
+  | #fallbackRequiresSequentialStrategy
+  | #slotCarrierMismatch(int, ScanScalarCarrier, ScanScalarCarrier)
+  | #invalidAlgebraicProof(Utf8String)
+  | #invalidIdentity(ScanIdentity, ScanIdentity)
+  | #emptyTupleCombiner
+  | #slotIndexMismatch(int, int)
+  | #dependencyOutOfRange(int, int, int)
+  | #cyclicSlotDependency
+  | #invalidMatrixDim(int)
+  | #invalidFsmStates(int)
+  | #loweringModuleInvalid(ZirError);
+
+/// Algebraic facts inferred from an atomic combiner or component-wise product.
+///
+/// ## Fields
+/// - [exact_assoc]: Every reassociation is bit-exact.
+/// - [commutative]: Arguments can be exchanged.
+/// - [idempotent]: Repeating an argument preserves its value.
+/// - [has_fallback]: At least one component requires sequential evaluation.
+/// - [expected_id]: Canonical identity of the complete combiner.
+struct ValidatedCombinerProps {
+  exact_assoc: bool,
+  commutative: bool,
+  idempotent: bool,
+  has_fallback: bool,
+  expected_id: ScanIdentity,
+}

@@ -1,0 +1,132 @@
+//! Mirrors: crates/zed-zir/src/layout/dim.rs
+//!
+//! Canonical dynamic dimension variable handles ([LayoutDimVar]) and deterministic layout error diagnostics
+//! ([LayoutError]) for `zir.layout`.
+//!
+//! Mirrors `LayoutDimVar` from `crates/zed-zir/src/layout/dim.rs` and `LayoutError` from
+//! `crates/zed-zir/src/layout.rs` verbatim in pure `SyntaxMode::DotAssign`. Placed at the leaf of the
+//! `zir.layout` module DAG so `dim`, `swizzle`, `eval`, `witness`, `combinators`, `product`, and `layout` all
+//! share one acyclic error type.
+
+import num.error.{int_dec_str};
+
+/// Canonical zero-based dynamic size/stride variable identifier (`SizeVarId` parity).
+///
+/// Displayed as `"d<id>"` (e.g. `d0`, `d1`).
+type LayoutDimVar = int;
+
+/// Formats a [LayoutDimVar] as `"d<id>"`, matching `fmt::Display for LayoutDimVar`.
+///
+/// ## Params
+/// - [v]: Zero-based dynamic dimension variable identifier.
+///
+/// ## Returns
+/// Canonical string `"d" ++ int_dec_str(v)`.
+layout_dim_var_show(v: LayoutDimVar) -> Utf8String {
+  "d" ++ int_dec_str(v)
+}
+
+/// Formats a non-negative integer [n] in lowercase hexadecimal without `"0x"` prefix.
+///
+/// Matches Rust `format!("{n:x}")` for `u64` kernel collision vectors.
+///
+/// ## Params
+/// - [n]: Non-negative integer value.
+///
+/// ## Returns
+/// Canonical lowercase hexadecimal string (`"0"` for `n <= 0`).
+local uint_to_hex_lower(n: int) -> Utf8String {
+  // Handle zero directly; otherwise extract base-16 nibbles right-to-left.
+  if n <= 0 { "0" } else {
+    loop {
+      initial rem = n;
+      initial .acc = "";
+      while rem > 0;
+      nib = bitAnd(rem, 15);
+      ch = from_codepoint(if nib < 10 then 48 + nib else 87 + nib);
+      acc' = ch ++ acc;
+      rem' = shr(rem, 4);
+    }.acc
+  }
+}
+
+/// Deterministic errors emitted by ZIR layout construction, combinators, evaluation, and Witness Catalog
+/// certification.
+///
+/// Covers all 12 variants of `crates/zed-zir/src/layout.rs::LayoutError` verbatim.
+///
+/// ## Variants
+/// - [#negativeDimension]: `(value)` — negative static extent, stride, or dynamic binding.
+/// - [#invalidSpec]: `(reason)` — malformed hierarchical layout specification.
+/// - [#rankMismatch]: `(expected, actual, context)` — mismatched mode rank in combinator.
+/// - [#invalidPermutation]: `(reason)` — duplicate, missing, or out-of-range axis index.
+/// - [#nonInjectiveStride]: `(detail)` — overlapping or broadcast strides violating injectivity.
+/// - [#invalidSwizzle]: `(reason)` — malformed GF(2) bit-swizzle parameters or replay failure.
+/// - [#rankDeficientSwizzle]: `(width_bits, rank, kernel_vec)` — non-invertible GF(2) matrix with nonzero
+///   collision kernel vector $v$ satisfying $M \cdot v = 0$.
+/// - [#incompatibleComposition]: `(reason)` — exact divisibility or boundary mismatch.
+/// - [#nonAffineComposition]: `(reason)` — forbidden affine composition over XOR swizzle.
+/// - [#coordinateArityMismatch]: `(expected, actual)` — wrong coordinate count at evaluation.
+/// - [#coordinateOutOfBounds]: `(axis, coord, extent)` — coordinate outside $[0, \text{extent})$.
+/// - [#unboundDynamicVar]: `(var)` — dynamic variable absent from evaluation environment.
+type LayoutError = #negativeDimension(int)
+  | #invalidSpec(Utf8String)
+  | #rankMismatch(int, int, Utf8String)
+  | #invalidPermutation(Utf8String)
+  | #nonInjectiveStride(Utf8String)
+  | #invalidSwizzle(Utf8String)
+  | #rankDeficientSwizzle(int, int, int)
+  | #incompatibleComposition(Utf8String)
+  | #nonAffineComposition(Utf8String)
+  | #coordinateArityMismatch(int, int)
+  | #coordinateOutOfBounds(int, int, int)
+  | #unboundDynamicVar(LayoutDimVar);
+
+/// Formats a [LayoutError] into its exact human-readable diagnostic message.
+///
+/// Matches every `#[error("...")]` format string of Rust `zed_zir::layout::LayoutError`.
+///
+/// ## Params
+/// - [err]: Layout error value.
+///
+/// ## Returns
+/// Formatted UTF-8 diagnostic string.
+layout_error_show(err: LayoutError) -> Utf8String {
+  match err {
+    #negativeDimension(val) -> "layout extent or stride must be non-negative, found `"
+      ++ int_dec_str(val)
+      ++ "`",
+    #invalidSpec(reason) -> "invalid layout specification: " ++ reason,
+    #rankMismatch(expected, actual, context) -> context
+      ++ ": layout rank mismatch (expected `"
+      ++ int_dec_str(expected)
+      ++ "`, got `"
+      ++ int_dec_str(actual)
+      ++ "`)",
+    #invalidPermutation(reason) -> "invalid axis permutation: " ++ reason,
+    #nonInjectiveStride(detail) -> "non-injective layout strides: " ++ detail,
+    #invalidSwizzle(reason) -> "invalid GF(2) bit-swizzle: " ++ reason,
+    #rankDeficientSwizzle(width_bits, rank, kernel_vec) -> "rank-deficient GF(2) bit-swizzle: rank `"
+      ++ int_dec_str(rank)
+      ++ "` < width `"
+      ++ int_dec_str(width_bits)
+      ++ "` (collision kernel `0x"
+      ++ uint_to_hex_lower(kernel_vec)
+      ++ "`)",
+    #incompatibleComposition(reason) -> "incompatible layout composition: " ++ reason,
+    #nonAffineComposition(reason) -> "non-affine layout composition forbidden: " ++ reason,
+    #coordinateArityMismatch(expected, actual) -> "coordinate arity mismatch (expected `"
+      ++ int_dec_str(expected)
+      ++ "`, got `"
+      ++ int_dec_str(actual)
+      ++ "`)",
+    #coordinateOutOfBounds(axis, coord, extent) -> "coordinate `"
+      ++ int_dec_str(coord)
+      ++ "` out of bounds for axis "
+      ++ int_dec_str(axis)
+      ++ " extent `"
+      ++ int_dec_str(extent)
+      ++ "`",
+    #unboundDynamicVar(v) -> "unbound dynamic layout variable `" ++ layout_dim_var_show(v) ++ "`",
+  }
+}

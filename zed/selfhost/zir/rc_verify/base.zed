@@ -1,0 +1,360 @@
+//! Shared tables, error builders, and plan lookups for the RC balance verifier, mirroring `VerifyExt` and
+//! `ElseShellInfo` in `crates/zed-zir/src/rc_verify_ext.rs`, the error constructors `rest_err`, `reuse_err`,
+//! `dis_err`, and `mode_err`, `check_rc_target` in `rc_verify_modes.rs`, and the `ModuleRcPlan` lookups the
+//! verifier uses.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_ext.rs, crates/zed-zir/src/rc_verify_ops.rs,
+//! crates/zed-zir/src/rc_verify_dismantle.rs, crates/zed-zir/src/rc_verify_modes.rs
+//!
+//! The Rust verifier modules import each other in a cycle (`rc_verify_ext` calls into `rc_verify_dismantle`
+//! and `rc_verify_restitute`, which read `VerifyExt`). Zed rejects unit import cycles, so the shared items
+//! live in this leaf unit and every verifier unit imports them from here.
+
+import zir.ir.{ZirModule};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_model.{RcOp, RcPlanError};
+
+import zir.rc_outcomes_types.{CalleeRestituteMap};
+
+import zir.rc_plan.{OwnershipMode};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Result of a verifier check that carries no value (Rust `Result<(), RcPlanError>`).
+///
+/// ## Variants
+/// - [#ok]: Check passed.
+/// - [#err]: First violated invariant.
+type RcCheck = #ok | #err(RcPlanError);
+
+/// Verified outer-shell dismantle state carried across an `ElseHandle` node (Rust `ElseShellInfo`).
+///
+/// ## Fields
+/// - [agg]: Outer aggregate dismantled inside the `ElseHandle` body.
+/// - [field_index]: Canonical field index taken from [agg].
+/// - [taken_mask]: Ownership slots the body takes.
+/// - [full_mask]: All ownership slots of [agg].
+/// - [body_dst]: Body value that receives the taken field.
+struct ElseShellInfo { agg: ValueId, field_index: int, taken_mask: int, full_mask: int, body_dst: ValueId }
+
+/// Independently verified restitution and residual-shell tables (Rust `VerifyExt`).
+///
+/// Rust keeps `BTreeSet` values per key; the sets here are flattened into maps keyed by `(owner, member)`
+/// pairs, since the verifier only ever tests membership.
+///
+/// ## Fields
+/// - [region_moved_outer]: `RegionId -> [ValueId]` outer values moved into each child region.
+/// - [dead_on_entry]: `(RegionId, ValueId)` pairs whose ownership is withheld on region entry.
+/// - [gamma_consumed]: `(NodeId, ValueId)` pairs a `Gamma` consumes through a tag-guard restitution.
+/// - [else_shells]: `NodeId -> (ValueId -> ElseShellInfo)` outer shells dismantled per `ElseHandle`.
+/// - [region_else_shells]: `RegionId -> (shell map, is_body)` shell maps propagated to body and handlers.
+/// - [else_owned_fwd]: `(NodeId, slot)` pairs of verified owned forwarded `ElseHandle` inputs.
+/// - [callee_restitute]: Callee restitution map computed from the published `restituted_calls`.
+struct VerifyExt {
+  region_moved_outer: Map(int, [ValueId]),
+  dead_on_entry: Map((RegionId, ValueId), bool),
+  gamma_consumed: Map((NodeId, ValueId), bool),
+  else_shells: Map(int, Map(int, ElseShellInfo)),
+  region_else_shells: Map(int, (Map(int, ElseShellInfo), bool)),
+  else_owned_fwd: Map((NodeId, int), bool),
+  callee_restitute: CalleeRestituteMap,
+}
+
+/// Tests whether [xs] contains [x] by linear scan (Rust `slice::contains`).
+///
+/// ## Params
+/// - [xs]: Values to search.
+/// - [x]: Probe value.
+///
+/// ## Returns
+/// `true` iff some element equals [x].
+int_list_contains(xs: [int], x: int) -> bool = loop i {
+  initial hit = false;
+  while i < xs.len && !hit;
+  hit' = get_int(xs, i, -1) == x;
+  hit
+};
+
+/// Returns the outer values moved into [rid] (Rust `VerifyExt::moved_outer_for`).
+///
+/// ## Params
+/// - [ext]: Verifier tables.
+/// - [rid]: Child region.
+///
+/// ## Returns
+/// The moved values, or an empty list.
+verify_ext_moved_outer_for(ext: VerifyExt, rid: RegionId) -> [ValueId] {
+  empty_v: [ValueId] = [];
+  match ext.region_moved_outer.get(rid) { #notFound -> empty_v, vs -> vs }
+}
+
+/// Tests whether [vid] is moved into [rid] (Rust `VerifyExt::is_moved_outer_in`).
+///
+/// ## Params
+/// - [ext]: Verifier tables.
+/// - [rid]: Child region.
+/// - [vid]: Outer value.
+///
+/// ## Returns
+/// `true` iff [vid] is in the moved list of [rid].
+verify_ext_is_moved_outer_in(ext: VerifyExt, rid: RegionId, vid: ValueId) -> bool = int_list_contains(
+  verify_ext_moved_outer_for(ext, rid),
+  vid,
+);
+
+/// Tests whether [vid] is withheld on entry to [rid] (Rust `VerifyExt::is_dead_on_entry`).
+///
+/// ## Params
+/// - [ext]: Verifier tables.
+/// - [rid]: Region.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// `true` iff the pair was recorded.
+verify_ext_is_dead_on_entry(ext: VerifyExt, rid: RegionId, vid: ValueId) -> bool = ext.dead_on_entry.contains(
+  (rid, vid),
+);
+
+/// Tests whether the `Gamma` [nid] consumes [vid] (Rust `VerifyExt::is_gamma_consumed`).
+///
+/// ## Params
+/// - [ext]: Verifier tables.
+/// - [nid]: `Gamma` node.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// `true` iff the pair was recorded.
+verify_ext_is_gamma_consumed(ext: VerifyExt, nid: NodeId, vid: ValueId) -> bool = ext.gamma_consumed.contains(
+  (nid, vid),
+);
+
+/// Returns the outer shells dismantled by the `ElseHandle` [nid] (Rust `VerifyExt::else_shells_for_node`).
+///
+/// ## Params
+/// - [ext]: Verifier tables.
+/// - [nid]: `ElseHandle` node.
+///
+/// ## Returns
+/// `#some(shells)` keyed by aggregate, or `#none`.
+verify_ext_else_shells_for_node(ext: VerifyExt, nid: NodeId) -> #some(Map(int, ElseShellInfo))
+  | #none = match ext.else_shells.get(nid) { #notFound -> #none, shs -> #some(shs) };
+
+/// Returns the shell map propagated to [rid] and whether [rid] is the body (Rust
+/// `VerifyExt::else_shells_for_region`).
+///
+/// ## Params
+/// - [ext]: Verifier tables.
+/// - [rid]: Body or handler region.
+///
+/// ## Returns
+/// `#some((shells, is_body))`, or `#none`.
+verify_ext_else_shells_for_region(ext: VerifyExt, rid: RegionId) -> #some((Map(int, ElseShellInfo), bool))
+  | #none = match ext.region_else_shells.get(rid) { #notFound -> #none, entry -> #some(entry) };
+
+/// Returns the shell map of [rid] only when [rid] is a handler, not the body (Rust `Some((shells, false))`).
+///
+/// ## Params
+/// - [ext]: Verifier tables.
+/// - [rid]: Region.
+///
+/// ## Returns
+/// `#some(shells)` for a handler region, otherwise `#none`.
+verify_ext_handler_shells(ext: VerifyExt, rid: RegionId) -> #some(Map(int, ElseShellInfo))
+  | #none = match verify_ext_else_shells_for_region(ext, rid) {
+  #some((shs, false)) -> #some(shs),
+  _ -> #none,
+};
+
+/// Tests whether input [slot] of the `ElseHandle` [nid] is a verified owned forward (Rust
+/// `VerifyExt::is_else_owned_fwd`).
+///
+/// ## Params
+/// - [ext]: Verifier tables.
+/// - [nid]: `ElseHandle` node.
+/// - [slot]: Input slot.
+///
+/// ## Returns
+/// `true` iff the pair was recorded.
+verify_ext_is_else_owned_fwd(ext: VerifyExt, nid: NodeId, slot: int) -> bool = ext.else_owned_fwd.contains(
+  (nid, slot),
+);
+
+/// Returns the region that holds [nid], or region `0` (Rust `node_region`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Node.
+///
+/// ## Returns
+/// The enclosing region.
+node_region(m: ZirModule, nid: NodeId) -> RegionId = match m.nodes[nid] {
+  #outOfBounds -> 0,
+  nd -> nd.region,
+};
+
+/// Builds an `#invalidRestitution` error (Rust `rest_err`).
+///
+/// ## Params
+/// - [region]: Region of the violation.
+/// - [node]: Offending node, if any.
+/// - [value]: Restituted value.
+/// - [reason]: Violated invariant.
+///
+/// ## Returns
+/// The error.
+rest_err(
+  region: RegionId,
+  node: #none | #some(NodeId),
+  value: ValueId,
+  reason: Utf8String,
+) -> RcPlanError = #invalidRestitution(region, node, value, reason);
+
+/// Builds an `#invalidDismantle` error (Rust `dis_err`).
+///
+/// ## Params
+/// - [region]: Region of the violation.
+/// - [node]: Offending node, if any.
+/// - [agg]: Dismantled aggregate.
+/// - [reason]: Violated invariant.
+///
+/// ## Returns
+/// The error.
+dis_err(
+  region: RegionId,
+  node: #none | #some(NodeId),
+  agg: ValueId,
+  reason: Utf8String,
+) -> RcPlanError = #invalidDismantle(region, node, agg, reason);
+
+/// Builds an `#invalidReuse` error (Rust `reuse_err`).
+///
+/// ## Params
+/// - [region]: Region of the violation.
+/// - [node]: Target allocation node.
+/// - [from]: Offered value.
+/// - [reason]: Violated invariant.
+///
+/// ## Returns
+/// The error.
+reuse_err(region: RegionId, node: NodeId, from: ValueId, reason: Utf8String) -> RcPlanError = #invalidReuse(
+  region,
+  node,
+  from,
+  reason,
+);
+
+/// Builds a `#modeMismatch` error.
+///
+/// ## Params
+/// - [region]: Region of the violation.
+/// - [node]: Offending node.
+/// - [slot]: Input or parameter slot.
+/// - [expected]: Required mode.
+/// - [got]: Planned mode.
+///
+/// ## Returns
+/// The error.
+mode_mismatch(
+  region: RegionId,
+  node: NodeId,
+  slot: int,
+  expected: OwnershipMode,
+  got: OwnershipMode,
+) -> RcPlanError = #modeMismatch(region, node, slot, expected, got);
+
+/// Builds the borrowed-expected, owned-got mismatch the `ElseHandle` checks report (Rust `mode_err`).
+///
+/// ## Params
+/// - [region]: Region of the violation.
+/// - [node]: `ElseHandle` node.
+/// - [slot]: Input slot.
+///
+/// ## Returns
+/// The error.
+mode_err(region: RegionId, node: NodeId, slot: int) -> RcPlanError = mode_mismatch(
+  region,
+  node,
+  slot,
+  #borrowed,
+  #owned,
+);
+
+/// Tests two ownership modes for equality.
+///
+/// ## Params
+/// - [a]: Left mode.
+/// - [b]: Right mode.
+///
+/// ## Returns
+/// `true` iff both are owned or both are borrowed.
+mode_eq(a: OwnershipMode, b: OwnershipMode) -> bool = match (a, b) {
+  (#owned, #owned) -> true,
+  (#borrowed, #borrowed) -> true,
+  _ -> false,
+};
+
+/// Returns slot [i] of [modes], or [def] when out of range.
+///
+/// ## Params
+/// - [modes]: Mode list.
+/// - [i]: Slot.
+/// - [def]: Fallback mode.
+///
+/// ## Returns
+/// The mode.
+mode_at(modes: [OwnershipMode], i: int, def: OwnershipMode) -> OwnershipMode = modes[i]
+  else #outOfBounds -> def;
+
+/// Tests whether slot [i] of [modes] is present and owned (Rust `modes.get(i) == Some(&Owned)`).
+///
+/// ## Params
+/// - [modes]: Mode list.
+/// - [i]: Slot.
+///
+/// ## Returns
+/// `true` iff the slot exists and is owned.
+mode_is_owned_at(modes: [OwnershipMode], i: int) -> bool = i >= 0
+  && i < modes.len
+  && mode_eq(mode_at(modes, i, #borrowed), #owned);
+
+/// Validates that an RC op targets an in-range, RC-tracked value (Rust `check_rc_target`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region of the op.
+/// - [vid]: Target value.
+/// - [op]: The op, for the error witness.
+///
+/// ## Returns
+/// `#ok` when [vid] is in range and needs RC.
+///
+/// ## Fails
+/// `#invalidZir(#valueOutOfBounds)` or `#rcOpOnScalar`.
+check_rc_target(m: ZirModule, rid: RegionId, vid: ValueId, op: RcOp) -> RcCheck = if vid < 0
+  || vid >= m.values.len { #err(#invalidZir(#valueOutOfBounds(vid, m.values.len))) } else if !value_needs_rc(
+  m,
+  vid,
+) { #err(#rcOpOnScalar(rid, vid, op)) } else { #ok };
+
+/// Tests whether an [RcCheck] passed.
+///
+/// ## Params
+/// - [r]: Check result.
+///
+/// ## Returns
+/// `true` iff [r] is `#ok`.
+rc_check_ok(r: RcCheck) -> bool = match r { #ok -> true, #err(_) -> false };
+
+/// Runs [next] only when [r] passed, mirroring Rust's `?` between two checks.
+///
+/// ## Params
+/// - [r]: First check.
+/// - [next]: Second check, evaluated lazily.
+///
+/// ## Returns
+/// The first failure, or the second check's result.
+rc_check_then(r: RcCheck, next: () -> RcCheck) -> RcCheck = match r { #ok -> next(), e -> e };

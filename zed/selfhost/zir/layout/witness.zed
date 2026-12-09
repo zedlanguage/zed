@@ -1,0 +1,486 @@
+//! $O(k \log k)$ static/symbolic layout injectivity verification and Witness Catalog certification (Entries
+//! 1, 2, 7, 8, and 10) for [ZirLayout] (`design/03-03 §3.2`, `design/04-05 §8.4`).
+//!
+//! Mirrors: crates/zed-zir/src/layout/witness.rs
+
+import zir.layout.core.{ZirLayout, zir_layout_rank};
+
+import zir.layout.cosize.{sort_leaves_by_stride};
+
+import zir.layout.dim.{
+  LayoutDim,
+  layout_dim_as_static,
+  layout_dim_is_one,
+  layout_dim_is_zero,
+  layout_dim_one,
+  layout_dim_show,
+  layout_dim_validate,
+  layout_dim_zero,
+};
+
+import zir.layout.dim_arith.{layout_dim_dominates, layout_dim_mul};
+
+import zir.layout.error.{LayoutError};
+
+import zir.layout.eval.{FlatLeaf, flatten_leaves};
+
+import zir.layout.swizzle.{layout_swizzle_to_injectivity_cert, layout_swizzle_validate};
+
+import zir.remap_hash.{hash_cert_canonical};
+
+import zir.remap.{
+  OptOuterAffine,
+  ZirCatalogEntry,
+  ZirInjectivityCert,
+  ZirWitnessDetail,
+  zir_injectivity_catalog_version,
+};
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{interner_new};
+
+import num.error.{int_dec_str};
+
+import span.types.{u32_max};
+
+/// Kind of layout transformation being certified against the Witness Catalog.
+///
+/// ## Variants
+/// - [#storageLayout]: Standalone layout storage mapping (Entry 1/7/8, or 10 when swizzled).
+/// - [#axisPermutation]: Zero-copy axis permutation `remap_transpose` (Entry 2 `TuplePermute`).
+/// - [#hierarchicalCombinator]: Hierarchical tiling/blocking/composition/distribution (Entry 7/8/10).
+type LayoutTransformKind = #storageLayout | #axisPermutation([int]) | #hierarchicalCombinator;
+
+/// Sentinel [FlatLeaf] for total bounds-checked array defaults.
+local dummy_leaf() -> FlatLeaf {
+  FlatLeaf(name: #none, shape: layout_dim_one(), stride: layout_dim_zero())
+}
+
+/// Validates structural well-formedness: non-empty leaf set, valid non-negative/canonical
+/// `offset`/`shape`/`stride` dimensions, and full $\mathrm{GF}(2)$ swizzle integrity.
+///
+/// ## Params
+/// - [layout]: Layout descriptor to validate.
+///
+/// ## Returns
+/// Flattened `[FlatLeaf]` array on success, or `#err(LayoutError)`.
+validate_layout_structure(layout: ZirLayout) -> [FlatLeaf] | #err(LayoutError) {
+  match layout_dim_validate(layout.offset) {
+    #err(e) -> #err(e),
+    #ok -> {
+      leaves = flatten_leaves(layout.mode);
+      if leaves.len == 0 { #err(#invalidSpec("layout must contain at least one leaf mode")) } else {
+        def_lf = dummy_leaf();
+        leaf_chk = loop i {
+          initial .failed = false;
+          initial .err: LayoutError = #negativeDimension(0);
+          while i < leaves.len && !failed;
+          lf = leaves[i] else #outOfBounds -> def_lf;
+          match layout_dim_validate(lf.shape) {
+            #err(e) -> {
+              failed' = true;
+              err' = e;
+            },
+            #ok -> match layout_dim_validate(lf.stride) {
+              #err(e) -> {
+                failed' = true;
+                err' = e;
+              },
+              #ok -> {
+                failed' = false;
+              },
+            },
+          };
+        };
+        if leaf_chk.failed { #err(leaf_chk.err) } else {
+          match layout.swizzle {
+            #none -> leaves,
+            #some(sw) -> match layout_swizzle_validate(sw) { #err(e) -> #err(e), #ok -> leaves },
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Static active leaf triple `(axis, shape, stride)` for $O(k \log k)$ stride-span checks.
+///
+/// ## Fields
+/// - [axis]: Original 0-based leaf axis index for diagnostics.
+/// - [shape]: Static extent ($s > 1$).
+/// - [stride]: Static positive stride ($d \ge 1$).
+local struct StaticActiveLeaf { axis: int, shape: int, stride: int }
+
+/// Merges the adjacent ascending-stride runs `src[lo..mid]` and `src[mid..hi]` stably onto [out] in
+/// $O(hi - lo)$.
+local merge_static_runs(
+  out: [StaticActiveLeaf],
+  src: [StaticActiveLeaf],
+  lo: int,
+  mid: int,
+  hi: int,
+) -> [StaticActiveLeaf] {
+  def_sa = StaticActiveLeaf(axis: 0, shape: 1, stride: 0);
+  loop step {
+    initial ia = lo;
+    initial ib = mid;
+    initial .acc = out;
+    while step < hi - lo;
+    take_a = if ia < mid && ib < hi {
+      va = src[ia] else #outOfBounds -> def_sa;
+      vb = src[ib] else #outOfBounds -> def_sa;
+      va.stride <= vb.stride
+    } else { ia < mid };
+    if take_a {
+      acc' = acc.push(src[ia] else #outOfBounds -> def_sa);
+      ia' = ia + 1;
+    } else {
+      acc' = acc.push(src[ib] else #outOfBounds -> def_sa);
+      ib' = ib + 1;
+    };
+  }.acc
+}
+
+/// Sorts [items] stably by ascending static `stride` via iterative bottom-up merge sort ($O(k \log k)$).
+local sort_static_active(items: [StaticActiveLeaf]) -> [StaticActiveLeaf] {
+  n = items.len;
+  if n <= 1 { items } else {
+    loop {
+      initial width = 1;
+      initial .cur = items;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [StaticActiveLeaf] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        acc' = merge_static_runs(acc, cur, pos, mid, hi);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Verifies that all static active modes satisfy $d_k \ge 1 + \sum_{j < k} (s_j - 1) d_j$.
+local verify_static_active(static_active: [StaticActiveLeaf]) -> #ok | #err(LayoutError) {
+  if static_active.len == 0 { #ok } else {
+    sorted = sort_static_active(static_active);
+    def_sa = StaticActiveLeaf(axis: 0, shape: 1, stride: 0);
+    res = loop i {
+      initial running_span = 1;
+      initial .failed = false;
+      initial .err: LayoutError = #negativeDimension(0);
+      while i < sorted.len && !failed;
+      sa = sorted[i] else #outOfBounds -> def_sa;
+      if sa.stride < running_span {
+        failed' = true;
+        err' = #nonInjectiveStride(
+          "overlapping stride `"
+            ++ int_dec_str(sa.stride)
+            ++ "` on axis "
+            ++ int_dec_str(sa.axis)
+            ++ " lies strictly below lower-mode span `"
+            ++ int_dec_str(running_span)
+            ++ "`",
+        );
+      } else {
+        running_span' = running_span + (sa.shape - 1) * sa.stride;
+      };
+    };
+    if res.failed then #err(res.err) else #ok
+  }
+}
+
+/// Verifies that active leaves containing symbolic dims form a non-overlapping radix chain.
+///
+/// Mirrors `witness::verify_symbolic_chain` verbatim.
+///
+/// ## Params
+/// - [active]: Filtered leaves with `shape != 0` and `shape != 1`.
+///
+/// ## Returns
+/// `#ok` iff every mode's stride dominates the cumulative lower-mode span.
+local verify_symbolic_chain(active: [FlatLeaf]) -> #ok | #err(LayoutError) {
+  if active.len <= 1 { #ok } else {
+    ordered = sort_leaves_by_stride(active);
+    def_lf = dummy_leaf();
+    res = loop i {
+      initial span: LayoutDim = layout_dim_one();
+      initial .failed = false;
+      initial .err: LayoutError = #negativeDimension(0);
+      while i < ordered.len && !failed;
+      lf = ordered[i] else #outOfBounds -> def_lf;
+      if !layout_dim_dominates(lf.stride, span) {
+        failed' = true;
+        err' = #nonInjectiveStride(
+          "symbolic stride `"
+            ++ layout_dim_show(lf.stride)
+            ++ "` is not provably disjoint from prior span `"
+            ++ layout_dim_show(span)
+            ++ "`",
+        );
+      } else {
+        // Use exact span for static prefix, switching to sound product once symbolic.
+        next_span: LayoutDim = match layout_dim_as_static(lf.shape) {
+          #some(s) -> match layout_dim_as_static(lf.stride) {
+            #some(d) -> match layout_dim_as_static(span) {
+              #some(prev) -> #staticDim(prev + (s - 1) * d),
+              #none -> layout_dim_mul(lf.stride, lf.shape),
+            },
+            #none -> layout_dim_mul(lf.stride, lf.shape),
+          },
+          #none -> layout_dim_mul(lf.stride, lf.shape),
+        };
+        span' = next_span;
+      };
+    };
+    if res.failed then #err(res.err) else #ok
+  }
+}
+
+/// Collects all symbolic dimension variable IDs appearing in any leaf shape of [leaves].
+local collect_extent_vars(leaves: [FlatLeaf]) -> int ->? bool {
+  def_lf = dummy_leaf();
+  loop i {
+    initial .vars: int ->? bool = Map();
+    while i < leaves.len;
+    lf = leaves[i] else #outOfBounds -> def_lf;
+    vars' = match lf.shape {
+      #staticDim(_) -> vars,
+      #symbolicDim(_, vs) -> loop j {
+        initial .acc = vars;
+        while j < vs.len;
+        v = vs[j] else #outOfBounds -> 0;
+        acc' = acc.set(v, true);
+      }.acc,
+    };
+  }.vars
+}
+
+/// Returns `true` iff [stride] is symbolic and contains a variable absent from [extent_vars].
+local stride_can_vanish(stride: LayoutDim, extent_vars: int ->? bool) -> bool = match stride {
+  #staticDim(_) -> false,
+  #symbolicDim(_, vs) -> loop j {
+    initial .vanishes = false;
+    while j < vs.len && !vanishes;
+    v = vs[j] else #outOfBounds -> 0;
+    if !extent_vars.contains(v) {
+      vanishes' = true;
+    };
+  }.vanishes,
+};
+
+/// Checks in $O(k \log k)$ that all active leaf modes (`shape > 1`) have strictly non-overlapping strides
+/// (static radix-span check or symbolic radix dominance).
+///
+/// ## Params
+/// - [leaves]: Flattened leaf `(shape, stride)` array.
+///
+/// ## Returns
+/// `#ok` when provably injective, or `#err(#nonInjectiveStride(...))`.
+verify_leaves_injective(leaves: [FlatLeaf]) -> #ok | #err(LayoutError) {
+  // On a nonempty grid every variable dividing an extent is >= 1; other stride factors can vanish.
+  extent_vars = collect_extent_vars(leaves);
+  def_lf = dummy_leaf();
+  part = loop idx {
+    initial .static_active: [StaticActiveLeaf] = [];
+    initial .all_active: [FlatLeaf] = [];
+    initial .has_symbolic = false;
+    initial .failed = false;
+    initial .err: LayoutError = #negativeDimension(0);
+    while idx < leaves.len && !failed;
+    lf = leaves[idx] else #outOfBounds -> def_lf;
+    if !layout_dim_is_zero(lf.shape) && !layout_dim_is_one(lf.shape) {
+      if stride_can_vanish(lf.stride, extent_vars) {
+        failed' = true;
+        err' = #nonInjectiveStride("axis " ++ int_dec_str(idx) ++ " stride can vanish on a nonempty domain");
+      } else if layout_dim_is_zero(lf.stride) {
+        failed' = true;
+        err' = #nonInjectiveStride(
+          "axis "
+            ++ int_dec_str(idx)
+            ++ " has extent `"
+            ++ layout_dim_show(lf.shape)
+            ++ "` > 1 with zero broadcast stride (collides at offset 0)",
+        );
+      } else {
+        all_active' = all_active.push(lf);
+        match layout_dim_as_static(lf.shape) {
+          #some(s) -> match layout_dim_as_static(lf.stride) {
+            #some(d) -> {
+              static_active' = static_active.push(StaticActiveLeaf(axis: idx, shape: s, stride: d));
+            },
+            #none -> {
+              has_symbolic' = true;
+            },
+          },
+          #none -> {
+            has_symbolic' = true;
+          },
+        };
+      };
+    };
+  };
+  if part.failed { #err(part.err) } else {
+    match verify_static_active(part.static_active) {
+      #err(e) -> #err(e),
+      #ok -> if part.has_symbolic then verify_symbolic_chain(part.all_active) else #ok,
+    }
+  }
+}
+
+/// Validates that [perm] is a bijection over `0..<rank`.
+local validate_permutation_for_rank(perm: [int], rank: int) -> #ok | #err(LayoutError) {
+  if perm.len != rank {
+    #err(
+      #invalidPermutation(
+        "permutation length `" ++ int_dec_str(perm.len) ++ "` != layout rank `" ++ int_dec_str(rank) ++ "`",
+      ),
+    )
+  } else {
+    res = loop i {
+      initial seen = fill_bools(rank, false);
+      initial .failed = false;
+      initial .err: LayoutError = #negativeDimension(0);
+      while i < perm.len && !failed;
+      p = perm[i] else #outOfBounds -> -1;
+      already = if p >= 0 && p < rank then (seen[p] else #outOfBounds -> true) else true;
+      if p < 0 || p >= rank || already {
+        failed' = true;
+        err' = #invalidPermutation(
+          "invalid permutation entry `" ++ int_dec_str(p) ++ "` for rank `" ++ int_dec_str(rank) ++ "`",
+        );
+      } else {
+        seen' = set_bool(seen, p, true);
+      };
+    };
+    if res.failed then #err(res.err) else #ok
+  }
+}
+
+/// Returns the maximum static stride across [active], or `#none` if any stride is symbolic.
+local max_static_stride(active: [FlatLeaf]) -> #none | #some(int) {
+  def_lf = dummy_leaf();
+  scan = loop i {
+    initial .has_best = false;
+    initial .best = 0;
+    initial .all_static = true;
+    while i < active.len && all_static;
+    lf = active[i] else #outOfBounds -> def_lf;
+    match layout_dim_as_static(lf.stride) {
+      #none -> {
+        all_static' = false;
+      },
+      #some(d) -> {
+        if !has_best || d > best {
+          has_best' = true;
+          best' = d;
+        };
+      },
+    };
+  };
+  if scan.all_static && scan.has_best then #some(scan.best) else #none
+}
+
+/// Builds a bijective [ZirInjectivityCert] and stamps its canonical BLAKE3 digest.
+local build_cert(entry: ZirCatalogEntry, detail: ZirWitnessDetail) -> ZirInjectivityCert {
+  cert0 = ZirInjectivityCert(
+    catalog_version: zir_injectivity_catalog_version(),
+    entry:,
+    invertibility: #bijective,
+    requires_collision_atom: false,
+    digest: digest_zero(),
+    detail:,
+    sub_witnesses: [],
+  );
+  d = hash_cert_canonical(cert0, interner_new());
+  cert0 with { digest = d }
+}
+
+/// Certifies an unswizzled affine layout against Catalog Entries 1, 7, or 8.
+local certify_affine_leaves(leaves: [FlatLeaf]) -> ZirInjectivityCert {
+  def_lf = dummy_leaf();
+  active = loop i {
+    initial .out: [FlatLeaf] = [];
+    while i < leaves.len;
+    lf = leaves[i] else #outOfBounds -> def_lf;
+    if !layout_dim_is_one(lf.shape) {
+      out' = out.push(lf);
+    };
+  }.out;
+  if active.len == 0 { build_cert(#identity, #identity) } else if active.len == 1 {
+    only = active[0] else #outOfBounds -> def_lf;
+    match layout_dim_as_static(only.stride) {
+      #some(d) -> if d == 1 { build_cert(#identity, #identity) } else {
+        build_cert(#euclideanPackUnpack, #euclideanStride(d))
+      },
+      #none -> build_cert(#fullColumnRankAffine, #affineRank(1, 1)),
+    }
+  } else if active.len == 2 {
+    match max_static_stride(active) {
+      #some(hi_stride) -> build_cert(#euclideanPackUnpack, #euclideanStride(hi_stride)),
+      #none -> build_cert(#fullColumnRankAffine, #affineRank(2, 2)),
+    }
+  } else {
+    rank = if active.len > u32_max() then u32_max() else active.len;
+    build_cert(#fullColumnRankAffine, #affineRank(rank, rank))
+  }
+}
+
+/// Validates layout invariants and certifies injectivity in $O(k \log k)$, emitting a content-addressed
+/// [ZirInjectivityCert] (Catalog Entries 1, 2, 7, 8, or 10).
+///
+/// Rejects negative/malformed dimensions, empty layouts, broadcast zero-strides (`shape > 1, stride == 0`),
+/// overlapping static/symbolic strides, rank-mismatched or non-bijective permutations, and
+/// forged/rank-deficient swizzles.
+///
+/// ## Params
+/// - [layout]: Layout descriptor to certify.
+/// - [kind]: Transformation category ([LayoutTransformKind]).
+///
+/// ## Returns
+/// Content-addressed [ZirInjectivityCert], or `#err(LayoutError)`.
+certify_layout(layout: ZirLayout, kind: LayoutTransformKind) -> ZirInjectivityCert | #err(LayoutError) {
+  match validate_layout_structure(layout) {
+    #err(e) -> #err(e),
+    leaves -> match verify_leaves_injective(leaves) {
+      #err(e) -> #err(e),
+      #ok -> {
+        perm_chk: #ok | #err(LayoutError) = match kind {
+          #axisPermutation(perm) -> validate_permutation_for_rank(perm, zir_layout_rank(layout)),
+          #storageLayout -> #ok,
+          #hierarchicalCombinator -> #ok,
+        };
+        match perm_chk {
+          #err(e) -> #err(e),
+          #ok -> match layout.swizzle {
+            #some(sw) -> {
+              // Emit Entry 10 with optional outer affine `(2^W, offset)` when static non-zero.
+              w_raw = sw.width_bits;
+              w_s = if w_raw < 0 then 0 else w_raw;
+              outer_stride = shl(1, w_s);
+              outer_affine: OptOuterAffine = if !layout_dim_is_zero(layout.offset) {
+                match layout_dim_as_static(layout.offset) {
+                  #some(off) -> #some(outer_stride, off),
+                  #none -> #none,
+                }
+              } else { #none };
+              layout_swizzle_to_injectivity_cert(sw, outer_affine)
+            },
+            #none -> match kind {
+              #axisPermutation(perm) -> build_cert(#tuplePermute, #permutation(perm)),
+              #storageLayout -> certify_affine_leaves(leaves),
+              #hierarchicalCombinator -> certify_affine_leaves(leaves),
+            },
+          },
+        }
+      },
+    },
+  }
+}

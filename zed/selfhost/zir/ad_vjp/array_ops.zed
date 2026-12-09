@@ -1,0 +1,322 @@
+//! Reverse-mode persistent array adjoints (`ArrayMake`, `ArrayGet`, `ArraySet`) and dispatcher delegating
+//! sequence ops to [zir.ad_vjp.array_ops_seq] (`zed/selfhost/zir/ad_vjp/array_ops.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/array_ops.rs 1-to-1.
+
+import zir.ad_jvp.shared.{is_differentiable_zir_type};
+
+import zir.builder.{param_spec_typed};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.ad_vjp.array_ops_seq.{
+  emit_array_concat_vjp,
+  emit_array_pop_vjp,
+  emit_array_push_vjp,
+  emit_array_slice_vjp,
+};
+
+import zir.ad_vjp.builder.{
+  VbValOut,
+  VjpBuilder,
+  vb_create_region,
+  vb_emit_const_ty,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_expect_2,
+  vb_expect_3,
+  vb_set_region_results,
+};
+
+import zir.ad_jvp.carrier_kink.{join_tangent_types};
+
+import zir.ad_vjp.cotan.{
+  CotanMap,
+  cotan_is_zero_or_unit,
+  cotan_map_add_contrib,
+  cotan_map_get_with_ty,
+  cotan_type_for,
+  materialize_cotan,
+};
+
+import zir.ad_vjp.op_ctx.{PrimVjpCtx, VjpTryCotanRes};
+
+import zir.ad_vjp.state.{VjpState, rev_ctx_primal, vjp_orig_ty};
+
+import zir.ad_vjp.types.{vjp_config_not_diff_atom};
+
+import zir.ad_vjp.zero_emit.{elem_ty_of, emit_is_nonempty_arr, emit_zero_array_by_len, emit_zero_for_type};
+
+import span.types.{Span};
+
+/// Re-exports [emit_is_nonempty_arr] from [zir.ad_vjp.zero_emit].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [arr]: array `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] holding `ArrayLen(arr) > 0`.
+array_emit_is_nonempty(b: VjpBuilder, region: int, arr: int, span: Span) -> VbValOut = emit_is_nonempty_arr(
+  b,
+  region,
+  arr,
+  span,
+);
+
+/// Re-exports [emit_zero_array_by_len] from [zir.ad_vjp.zero_emit].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [len_v]: dynamic length `ValueId`.
+/// - [elem_ty]: element [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] holding the zero-filled `#array(elem_ty)`.
+array_emit_zero_by_len(
+  b: VjpBuilder,
+  region: int,
+  len_v: int,
+  elem_ty: ZirType,
+  span: Span,
+) -> VbValOut = emit_zero_array_by_len(b, region, len_v, elem_ty, span);
+
+/// Dispatches reverse-mode cotangent propagation for persistent array primitives, returning `handled = false`
+/// for non-array primitives.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [PrimVjpCtx].
+/// - [op]: candidate [PrimOp].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((state, cotans, handled))`.
+try_emit_array_prim_vjp(
+  st: VjpState,
+  ctx: PrimVjpCtx,
+  op: PrimOp,
+  cotans: CotanMap,
+) -> VjpTryCotanRes = match op {
+  #arrayMake -> {
+    r = emit_array_make_vjp(st, ctx, cotans);
+    #ok((r[0], r[1], true))
+  },
+  #arrayGet -> {
+    r = emit_array_get_vjp(st, ctx, cotans);
+    #ok((r[0], r[1], true))
+  },
+  #arraySet -> {
+    r = emit_array_set_vjp(st, ctx, cotans);
+    #ok((r[0], r[1], true))
+  },
+  #arrayPush -> {
+    r = emit_array_push_vjp(st, ctx, cotans);
+    #ok((r[0], r[1], true))
+  },
+  #arrayPop -> {
+    r = emit_array_pop_vjp(st, ctx, cotans);
+    #ok((r[0], r[1], true))
+  },
+  #arrayConcat -> {
+    r = emit_array_concat_vjp(st, ctx, cotans);
+    #ok((r[0], r[1], true))
+  },
+  #arraySlice -> {
+    r = emit_array_slice_vjp(st, ctx, cotans);
+    #ok((r[0], r[1], true))
+  },
+  _ -> #ok((st, cotans, false)),
+};
+
+/// Emits reverse-mode cotangent propagation for `ArrayMake(e_0, ..., e_{n-1})`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [PrimVjpCtx].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+local emit_array_make_vjp(st: VjpState, ctx: PrimVjpCtx, cotans: CotanMap) -> (VjpState, CotanMap) {
+  got = cotan_map_get_with_ty(cotans, st, ctx.orig_out, ctx.orig_out_fact.ty);
+  if cotan_is_zero_or_unit(got[0]) {
+    st1 = st with { stats = st.stats with { zero_cotangents_elided = st.stats.zero_cotangents_elided + 1 } };
+    (st1, cotans)
+  } else {
+    // Filter element positions whose source type is differentiable.
+    diff_elems = loop i {
+      initial .out: [(int, int)] = [];
+      while i < ctx.orig_inputs.len;
+      inp = ctx.orig_inputs[i] else #outOfBounds -> 0;
+      out' = if is_differentiable_zir_type(vjp_orig_ty(st, inp)) { out.push((i, inp)) } else { out };
+    }.out;
+    if diff_elems.len == 0 { (st, cotans) } else {
+      arr_cty = got[1];
+      el_cty = elem_ty_of(arr_cty, #unit);
+      mat = materialize_cotan(st.builder, ctx.rcx.rev_rid, got[0], arr_cty, ctx.span);
+      ne = emit_is_nonempty_arr(mat.b, ctx.rcx.rev_rid, mat.val, ctx.span);
+      specs = [param_spec_typed(#none, arr_cty)];
+      // Sparse empty array `[]` yields zero for every differentiable element.
+      rz = vb_create_region(ne.b, #gammaBranch, specs);
+      ze = emit_zero_for_type(rz.b, rz.rid, el_cty, ctx.span);
+      zero_res = loop i {
+        initial .out: [int] = [];
+        while i < diff_elems.len;
+        out' = out.push(ze.val);
+      }.out;
+      b1 = vb_set_region_results(ze.b, rz.rid, zero_res);
+      // Non-empty array extracts `u[i]` for each differentiable element `i`.
+      rl = vb_create_region(b1, #gammaBranch, specs);
+      lp0 = rl.params[0] else #outOfBounds -> 0;
+      live = loop i {
+        initial .cur_b = rl.b;
+        initial .res: [int] = [];
+        while i < diff_elems.len;
+        pair = diff_elems[i] else #outOfBounds -> (0, 0);
+        idx_v = vb_emit_const_ty(cur_b, rl.rid, #int(pair[0]), #int, ctx.span);
+        el_v = vb_emit_prim_ty(idx_v.b, rl.rid, #arrayGet, [lp0, idx_v.val], el_cty, ctx.span);
+        cur_b' = el_v.b;
+        res' = res.push(el_v.val);
+      };
+      b2 = vb_set_region_results(live.cur_b, rl.rid, live.res);
+      out_facts = loop i {
+        initial .fs: [EdgeFact] = [];
+        while i < diff_elems.len;
+        fs' = fs.push(edge_fact_typed(el_cty));
+      }.fs;
+      g = vb_emit_gamma(b2, ctx.rcx.rev_rid, ne.val, [mat.val], [rz.rid, rl.rid], out_facts, ctx.span);
+      acc = loop i {
+        initial .cur_st = st with { builder = g.b };
+        initial .cur_c = cotans;
+        while i < diff_elems.len && i < g.vals.len;
+        pair = diff_elems[i] else #outOfBounds -> (0, 0);
+        dv = g.vals[i] else #outOfBounds -> 0;
+        step = cotan_map_add_contrib(cur_c, cur_st, ctx.rcx.rev_rid, pair[1], #val(dv), el_cty, ctx.span);
+        cur_st' = step[0];
+        cur_c' = step[1];
+      };
+      (acc.cur_st, acc.cur_c)
+    }
+  }
+}
+
+/// Emits reverse-mode cotangent propagation for `ArrayGet(arr, idx)` scattering `u` at `idx`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [PrimVjpCtx].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+local emit_array_get_vjp(st: VjpState, ctx: PrimVjpCtx, cotans: CotanMap) -> (VjpState, CotanMap) {
+  ex = vb_expect_2(st.builder, ctx.orig_inputs, ctx.orig_nid, "ArrayGet expects 2 inputs");
+  st0 = st with { builder = ex[0] };
+  orig_arr = ex[1];
+  orig_idx = ex[2];
+  got = cotan_map_get_with_ty(cotans, st0, ctx.orig_out, ctx.orig_out_fact.ty);
+  if cotan_is_zero_or_unit(got[0]) {
+    st1 = st0 with {
+      stats = st0.stats with { zero_cotangents_elided = st0.stats.zero_cotangents_elided + 1 },
+    };
+    (st1, cotans)
+  } else {
+    el_cty = got[1];
+    nd = vjp_config_not_diff_atom(st0.config);
+    base_arr_cty = cotan_type_for(vjp_orig_ty(st0, orig_arr), st0.slice_has_kinks, nd);
+    arr_cty = join_tangent_types(base_arr_cty, #array(el_cty), nd);
+    final_el_ty = elem_ty_of(arr_cty, el_cty);
+    p_arr = rev_ctx_primal(ctx.rcx, orig_arr);
+    p_idx = rev_ctx_primal(ctx.rcx, orig_idx);
+    lv = vb_emit_prim_ty(st0.builder, ctx.rcx.rev_rid, #arrayLen, [p_arr], #int, ctx.span);
+    za = emit_zero_array_by_len(lv.b, ctx.rcx.rev_rid, lv.val, final_el_ty, ctx.span);
+    mat = materialize_cotan(za.b, ctx.rcx.rev_rid, got[0], final_el_ty, ctx.span);
+    darr = vb_emit_prim_ty(mat.b, ctx.rcx.rev_rid, #arraySet, [za.val, p_idx, mat.val], arr_cty, ctx.span);
+    cotan_map_add_contrib(
+      cotans,
+      st0 with { builder = darr.b },
+      ctx.rcx.rev_rid,
+      orig_arr,
+      #val(darr.val),
+      arr_cty,
+      ctx.span,
+    )
+  }
+}
+
+/// Emits reverse-mode cotangent propagation for `ArraySet(arr, idx, val)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [PrimVjpCtx].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+local emit_array_set_vjp(st: VjpState, ctx: PrimVjpCtx, cotans: CotanMap) -> (VjpState, CotanMap) {
+  ex = vb_expect_3(st.builder, ctx.orig_inputs, ctx.orig_nid, "ArraySet expects 3 inputs");
+  st0 = st with { builder = ex[0] };
+  orig_arr = ex[1];
+  orig_idx = ex[2];
+  orig_val = ex[3];
+  got = cotan_map_get_with_ty(cotans, st0, ctx.orig_out, ctx.orig_out_fact.ty);
+  if cotan_is_zero_or_unit(got[0]) {
+    st1 = st0 with {
+      stats = st0.stats with { zero_cotangents_elided = st0.stats.zero_cotangents_elided + 1 },
+    };
+    (st1, cotans)
+  } else {
+    arr_cty = got[1];
+    el_cty = elem_ty_of(arr_cty, #unit);
+    mat = materialize_cotan(st0.builder, ctx.rcx.rev_rid, got[0], arr_cty, ctx.span);
+    p_idx = rev_ctx_primal(ctx.rcx, orig_idx);
+    ne = emit_is_nonempty_arr(mat.b, ctx.rcx.rev_rid, mat.val, ctx.span);
+    specs = [param_spec_typed(#none, arr_cty), param_spec_typed(#none, #int)];
+    // Sparse empty array `[]` yields `(dv = 0, darr = [])`.
+    rz = vb_create_region(ne.b, #gammaBranch, specs);
+    zdv = emit_zero_for_type(rz.b, rz.rid, el_cty, ctx.span);
+    b1 = vb_set_region_results(zdv.b, rz.rid, [zdv.val, rz.params[0] else #outOfBounds -> 0]);
+    // Non-empty array reads `dv = u[idx]` and zeroes slot `idx` in `darr`.
+    rl = vb_create_region(b1, #gammaBranch, specs);
+    lp0 = rl.params[0] else #outOfBounds -> 0;
+    lp1 = rl.params[1] else #outOfBounds -> 0;
+    dv = vb_emit_prim_ty(rl.b, rl.rid, #arrayGet, [lp0, lp1], el_cty, ctx.span);
+    zel = emit_zero_for_type(dv.b, rl.rid, el_cty, ctx.span);
+    darr = vb_emit_prim_ty(zel.b, rl.rid, #arraySet, [lp0, lp1, zel.val], arr_cty, ctx.span);
+    b2 = vb_set_region_results(darr.b, rl.rid, [dv.val, darr.val]);
+    g = vb_emit_gamma(
+      b2,
+      ctx.rcx.rev_rid,
+      ne.val,
+      [mat.val, p_idx],
+      [rz.rid, rl.rid],
+      [edge_fact_typed(el_cty), edge_fact_typed(arr_cty)],
+      ctx.span,
+    );
+    r1 = cotan_map_add_contrib(
+      cotans,
+      st0 with { builder = g.b },
+      ctx.rcx.rev_rid,
+      orig_val,
+      #val(g.vals[0] else #outOfBounds -> 0),
+      el_cty,
+      ctx.span,
+    );
+    cotan_map_add_contrib(
+      r1[1],
+      r1[0],
+      ctx.rcx.rev_rid,
+      orig_arr,
+      #val(g.vals[1] else #outOfBounds -> 0),
+      arr_cty,
+      ctx.span,
+    )
+  }
+}

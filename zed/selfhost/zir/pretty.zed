@@ -1,0 +1,91 @@
+//! Deterministic human-readable ZIR printer and round-trip parser facade.
+//!
+//! Mirrors: crates/zed-zir/src/pretty.rs
+//!
+//! Delegates canonical lossless formatting and parsing to `zir.codec_text` and produces short inspection
+//! summaries for diagnostics and tooling.
+
+import zir.codec_text.{decode_text, encode_text};
+
+import zir.error.{CodecError};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{FuncDef, ZirModule};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import num.error.{int_dec_str};
+
+import span.types.{span_synthetic};
+
+/// Formats [m] in deterministic canonical S-expression ZIR text form.
+///
+/// ## Params
+/// - [m]: Module to print.
+/// - [interner]: Interner resolving symbol names.
+format_module(m: ZirModule, interner: StringInterner) -> Utf8String | #err(CodecError) {
+  encode_text(m, interner)
+}
+
+/// Parses and validates a [ZirModule] from canonical S-expression ZIR text form.
+///
+/// ## Params
+/// - [input]: Canonical ZIR text.
+/// - [interner]: Interner receiving every decoded name.
+///
+/// ## Returns
+/// `(interner, module)`, or `#err(CodecError)`.
+parse_module(input: Utf8String, interner: StringInterner) -> (StringInterner, ZirModule) | #err(CodecError) {
+  decode_text(input, interner)
+}
+
+/// Produces a short module summary: one header line with the α-invariant digest and table sizes, then one
+/// line per function.
+///
+/// ## Params
+/// - [m]: Module to summarize.
+/// - [interner]: Interner resolving function names.
+///
+/// ## Returns
+/// The summary text, or `#err(#validation(e))` when hashing fails.
+format_summary(m: ZirModule, interner: StringInterner) -> Utf8String | #err(CodecError) {
+  match alpha_hash_module(m, interner) {
+    #err(e) -> #err(#validation(e)),
+    digest -> {
+      head = "zir-module digest="
+        ++ digest.to_short_hex
+        ++ " funcs="
+        ++ int_dec_str(m.funcs.len)
+        ++ " regions="
+        ++ int_dec_str(m.regions.len)
+        ++ " nodes="
+        ++ int_dec_str(m.nodes.len)
+        ++ " values="
+        ++ int_dec_str(m.values.len)
+        ++ " consts="
+        ++ int_dec_str(m.consts.len)
+        ++ "\n";
+      def_fn = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+      loop fid {
+        initial .out = head;
+        while fid < m.funcs.len;
+        func = m.funcs[fid] else #outOfBounds -> def_fn;
+        name = interner_resolve_or_empty(interner, func.name);
+        vis = if func.exported then "export" else "local";
+        is_entry = if m.entry == #some(fid) then " [entry]" else "";
+        out' = out
+          ++ "  f"
+          ++ int_dec_str(fid)
+          ++ " "
+          ++ vis
+          ++ " `"
+          ++ name
+          ++ "` body=r"
+          ++ int_dec_str(func.body)
+          ++ is_entry
+          ++ "\n";
+      }.out
+    },
+  }
+}

@@ -1,0 +1,279 @@
+//! Leaf S-expression text formatters for integers, strings, hex bytes, spans, constants, and iterative
+//! [ZirType] trees.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_ops.rs
+//!
+//! Extracts the leaf S-expression formatting helpers from `crates/zed-zir/src/codec_text_ops.rs` and
+//! `crates/zed-zir/src/codec_text.rs` so `keypath_text`, `ddg_text`, `remap_text`, and `codec_text*` share
+//! one acyclic formatting layer.
+
+import zir.codec_text_float.{format_f32_token, format_f64_token};
+
+import zir.codec_text_float_parse.{int_bit_len, int_to_hex_mag};
+
+import zir.codec_text_lex.{TextLexer};
+
+import zir.codec_text_lex_ext.{text_lexer_next_char};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.ir_ops.{ConstVal};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty, sym_id};
+
+import num.error.{int_dec_str};
+
+import num.int.{int_to_zed};
+
+import span.types.{Span};
+
+import zir.bytes.{str_to_byte_list};
+
+/// Formats [val] in decimal when `bit_len <= 13_600` or linear-time `#x<hex>` / `-#x<hex>`.
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_int_text`.
+///
+/// ## Params
+/// - [val]: Arbitrary-precision signed integer.
+format_int_text(val: int) -> Utf8String {
+  if int_bit_len(val) > 13600 {
+    pfx = if val < 0 then "-#x" else "#x";
+    pfx ++ int_to_hex_mag(val)
+  } else { int_dec_str(val) }
+}
+
+/// Formats [text] as a double-quoted escaped ZIR S-expression string literal.
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_escaped_str`.
+///
+/// ## Params
+/// - [text]: Raw UTF-8 string.
+format_escaped_str(text: Utf8String) -> Utf8String {
+  lex0 = TextLexer(bytes: str_to_byte_list(text), pos: 0, line: 1, col: 1);
+  body = loop {
+    initial cur = lex0;
+    initial .out = "\"";
+    while cur.pos < cur.bytes.len;
+    match text_lexer_next_char(cur) {
+      #err(_) -> {
+        cur' = TextLexer(bytes: cur.bytes, pos: cur.bytes.len, line: cur.line, col: cur.col);
+      },
+      (nxt, cp) -> {
+        piece = if cp == 92 { "\\\\" } else if cp == 34 { "\\\"" } else if cp == 10 { "\\n" } else if cp
+          == 13 { "\\r" } else if cp == 9 { "\\t" } else if cp == 0 { "\\0" } else if cp >= 32 && cp <= 126 {
+          from_codepoint(cp)
+        } else { "\\u{" ++ int_to_hex_mag(cp) ++ "}" };
+        cur' = nxt;
+        out' = out ++ piece;
+      },
+    };
+  }.out;
+  body ++ "\""
+}
+
+/// Formats raw byte sequence [bs] as lowercase hexadecimal digits without prefix.
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_hex_bytes`.
+///
+/// ## Params
+/// - [bs]: Raw unsigned byte list (`0..=255`).
+format_hex_bytes(bs: [int]) -> Utf8String {
+  loop i {
+    initial .out = "";
+    while i < bs.len;
+    b = bitAnd(bs[i] else #outOfBounds -> 0, 255);
+    hi = shr(b, 4);
+    lo = bitAnd(b, 15);
+    c1 = from_codepoint(if hi < 10 then 48 + hi else 87 + hi);
+    c2 = from_codepoint(if lo < 10 then 48 + lo else 87 + lo);
+    out' = out ++ c1 ++ c2;
+  }.out
+}
+
+/// Formats a source [Span] as `"(span synthetic)"` or `"(span file start end)"`.
+///
+/// Mirrors `crates/zed-zir/src/codec_text.rs::write_span`.
+///
+/// ## Params
+/// - [sp]: Source byte span.
+format_span(sp: Span) -> Utf8String {
+  if sp.file.is_synthetic { "(span synthetic)" } else {
+    "(span "
+      ++ int_dec_str(sp.file.raw)
+      ++ " "
+      ++ int_dec_str(sp.start.raw)
+      ++ " "
+      ++ int_dec_str(sp.end.raw)
+      ++ ")"
+  }
+}
+
+/// Formats a [ConstVal] literal as its canonical ZIR S-expression.
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_const_val`.
+///
+/// ## Params
+/// - [val]: Constant literal value.
+/// - [it]: String interner for resolving `#atom` symbols.
+format_const_val(val: ConstVal, it: StringInterner) -> Utf8String {
+  match val {
+    #unit -> "unit",
+    #bool(b) -> if b then "(bool true)" else "(bool false)",
+    #int(n) -> "(int " ++ format_int_text(n) ++ ")",
+    #rat(r) -> {
+      "(rat " ++ format_int_text(int_to_zed(r.num)) ++ "/" ++ format_int_text(int_to_zed(r.den)) ++ ")"
+    },
+    #f64(f) -> "(f64 " ++ format_f64_token(f) ++ ")",
+    #f32(f) -> "(f32 " ++ format_f32_token(f) ++ ")",
+    #str(s) -> "(str " ++ format_escaped_str(s) ++ ")",
+    #bytes(bs) -> "(bytes #x" ++ format_hex_bytes(bs) ++ ")",
+    #atom(sym) -> "(atom " ++ format_escaped_str(interner_resolve_or_empty(it, sym)) ++ ")",
+  }
+}
+
+/// Worklist item for iterative [ZirType] S-expression serialization.
+///
+/// ## Variants
+/// - [#ty]: Emit a nested [ZirType].
+/// - [#raw]: Emit a literal syntax fragment (`")"`, `" "`, etc.).
+/// - [#fieldName]: Emit `" (\"<field>\" "` before a record field type.
+local type TypeEmitItem = #ty(ZirType) | #raw(Utf8String) | #fieldName(SymId);
+
+/// Pushes space-prefixed child types onto [stk] in reverse order.
+///
+/// ## Params
+/// - [stk]: Explicit LIFO formatting stack.
+/// - [items]: Child type list.
+local push_spaced_types(stk: [TypeEmitItem], items: [ZirType]) -> [TypeEmitItem] {
+  n = items.len;
+  loop i {
+    initial .acc = stk;
+    while i < n;
+    t: ZirType = items[n - 1 - i] else #outOfBounds -> #unknown;
+    acc' = acc.push(#ty(t)).push(#raw(" "));
+  }.acc
+}
+
+/// Emits one [ZirType] step onto [out] and pushes child worklist items onto [stk].
+///
+/// ## Params
+/// - [out]: Accumulated S-expression output string.
+/// - [stk]: Remaining formatting worklist stack.
+/// - [ty]: Current type node.
+/// - [it]: String interner.
+local push_type_emit(out: Utf8String, stk: [TypeEmitItem], ty: ZirType, it: StringInterner) -> (
+  Utf8String,
+  [TypeEmitItem],
+) {
+  def_fld: ZirRecordField = ZirRecordField(field: sym_id(0), ty: #unknown);
+  match ty {
+    #unknown -> (out ++ "unknown", stk),
+    #unit -> (out ++ "unit", stk),
+    #bool -> (out ++ "bool", stk),
+    #int -> (out ++ "int", stk),
+    #rat -> (out ++ "rat", stk),
+    #f64 -> (out ++ "f64", stk),
+    #f32 -> (out ++ "f32", stk),
+    #str -> (out ++ "str", stk),
+    #bytes -> (out ++ "bytes", stk),
+    #atomAny -> (out ++ "(atom any)", stk),
+    #atomSym(s) -> (out ++ "(atom " ++ format_escaped_str(interner_resolve_or_empty(it, s)) ++ ")", stk),
+    #state(s) -> (out ++ "(state " ++ format_escaped_str(interner_resolve_or_empty(it, s)) ++ ")", stk),
+    #tuple(xs) -> (out ++ "(tuple", push_spaced_types(stk.push(#raw(")")), xs)),
+    #union(xs) -> (out ++ "(union", push_spaced_types(stk.push(#raw(")")), xs)),
+    #array(e) -> (out ++ "(array ", stk.push(#raw(")")).push(#ty(e))),
+    #set(e) -> (out ++ "(set ", stk.push(#raw(")")).push(#ty(e))),
+    #range(e) -> (out ++ "(range ", stk.push(#raw(")")).push(#ty(e))),
+    #map(k, v) -> (out ++ "(map ", stk.push(#raw(")")).push(#ty(v)).push(#raw(" ")).push(#ty(k))),
+    #func(ps, rs) -> {
+      s1 = push_spaced_types(stk.push(#raw("))")), rs);
+      (out ++ "(fn (params", push_spaced_types(s1.push(#raw(") (results")), ps))
+    },
+    #record(flds) -> {
+      n = flds.len;
+      stk1 = loop i {
+        initial .acc = stk.push(#raw(")"));
+        while i < n;
+        fld = flds[n - 1 - i] else #outOfBounds -> def_fld;
+        acc' = acc.push(#raw(")")).push(#ty(fld.ty)).push(#fieldName(fld.field));
+      }.acc;
+      (out ++ "(record", stk1)
+    },
+  }
+}
+
+/// Iteratively formats [root] into its canonical ZIR S-expression representation (zero native recursion),
+/// mirroring `codec_text_ops::write_zir_type`.
+///
+/// ## Params
+/// - [root]: Static ZIR type tree.
+/// - [it]: String interner for atom, state, and record field names.
+format_zir_type(root: ZirType, it: StringInterner) -> Utf8String {
+  empty_stk: [TypeEmitItem] = [];
+  loop {
+    initial stk: [TypeEmitItem] = [#ty(root)];
+    initial .out = "";
+    while stk.len > 0;
+    (rest, item) = stk.pop() else #empty -> (empty_stk, #raw(""));
+    match item {
+      #raw(s) -> {
+        out' = out ++ s;
+        stk' = rest;
+      },
+      #fieldName(sym) -> {
+        out' = out ++ " (" ++ format_escaped_str(interner_resolve_or_empty(it, sym)) ++ " ";
+        stk' = rest;
+      },
+      #ty(ty) -> {
+        (o1, s1) = push_type_emit(out, rest, ty, it);
+        out' = o1;
+        stk' = s1;
+      },
+    };
+  }.out
+}
+
+/// Appends the text of [val] to [out]; the Rust-named form of [format_int_text].
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_int_text`.
+///
+/// ## Params
+/// - [out]: Output text so far.
+/// - [val]: Arbitrary-precision signed integer.
+write_int_text(out: Utf8String, val: int) -> Utf8String {
+  out ++ format_int_text(val)
+}
+
+/// Appends [text] as an escaped string literal to [out]; the Rust-named form of [format_escaped_str].
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_escaped_str`.
+///
+/// ## Params
+/// - [out]: Output text so far.
+/// - [text]: Raw UTF-8 string.
+write_escaped_str(out: Utf8String, text: Utf8String) -> Utf8String {
+  out ++ format_escaped_str(text)
+}
+
+/// Appends [bs] as lowercase hex digits to [out]; the Rust-named form of [format_hex_bytes].
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_hex_bytes`.
+///
+/// ## Params
+/// - [out]: Output text so far.
+/// - [bs]: Byte values `0..=255`.
+write_hex_bytes(out: Utf8String, bs: [int]) -> Utf8String {
+  out ++ format_hex_bytes(bs)
+}
+
+/// Appends the S-expression of [root] to [out]; the Rust-named form of [format_zir_type].
+///
+/// Mirrors `crates/zed-zir/src/codec_text_ops.rs::write_zir_type`.
+///
+/// ## Params
+/// - [out]: Output text so far.
+/// - [root]: Static ZIR type tree.
+/// - [it]: String interner for atom, state, and record field names.
+write_zir_type(out: Utf8String, root: ZirType, it: StringInterner) -> Utf8String {
+  out ++ format_zir_type(root, it)
+}

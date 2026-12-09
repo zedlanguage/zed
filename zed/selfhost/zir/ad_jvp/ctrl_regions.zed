@@ -1,0 +1,334 @@
+//! Structured RVSDG control-flow region translators (`Gamma`, `Theta`, `ElseHandle`) for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/ctrl_regions.zed`).
+//!
+//! Mirrors `translate_gamma`, `translate_theta`, `translate_else_handle`, and `alloc_else_handler` from
+//! `crates/zed-zir/src/ad_jvp/ctrl_regions.rs` 1-to-1. Shared forwarded-parameter and paired-output helpers
+//! live in `zir.ad_jvp.ctrl_regions_util`.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/ctrl_regions.rs.
+
+import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
+
+import zir.ad_jvp.ctrl_regions_util.{
+  bind_forwarded_region_params,
+  build_paired_out_facts,
+  collect_forwarded_duals,
+  record_paired_outputs,
+};
+
+import zir.ad_jvp.jvp_emit.{jb_create_region, jb_latch_err};
+
+import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_else_handle, jb_emit_gamma, jb_emit_theta};
+
+import zir.ad_jvp.shared.{attach_not_diff_atom, type_has_atom_union};
+
+import zir.ad_jvp.state.{DualRegionJob, JvpState, jvp_is_region_kinky, jvp_lookup_dual, jvp_record_dual};
+
+import zir.ad_jvp.types.{MalformedOperandErr, jvp_config_not_diff_atom};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.arr.{OptInt, concat_ints};
+
+import zir.builder.{ParamSpec, param_spec_new, param_spec_typed};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{Region, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+import intern.interner.{sym_id};
+
+import span.types.{Span};
+
+/// Returns `true` iff any [ZirType] in [tys] carries a kink/failure atom union.
+///
+/// ## Params
+/// - [tys]: tangent type list.
+///
+/// ## Returns
+/// `true` when any element satisfies [type_has_atom_union].
+local any_tan_has_atom(tys: [ZirType]) -> bool = loop i {
+  initial .found = false;
+  while i < tys.len && !found;
+  t = tys[i] else #outOfBounds -> #unit;
+  found' = type_has_atom_union(t);
+}.found;
+
+/// Translates a structured `Gamma` multi-way conditional into dual-number ZIR.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_regions.rs::translate_gamma` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: enclosing JVP `RegionId`.
+/// - [nid]: source `Gamma` `NodeId`.
+/// - [branches]: source branch pool [IdSpan].
+/// - [inputs]: `[predicate, forwarded...]` source `ValueId`s.
+/// - [outputs]: source output `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [JvpState].
+translate_gamma(
+  st: JvpState,
+  jvp_rid: int,
+  nid: int,
+  branches: IdSpan,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> JvpState = if inputs.len == 0 {
+  jb1 = jb_latch_err(
+    st.builder,
+    #malformedOperand(MalformedOperandErr(node: nid, reason: "Gamma missing predicate input")),
+  );
+  st with { builder = jb1 }
+} else {
+  orig_sel = inputs[0] else #outOfBounds -> 0;
+  orig_fwd = loop i {
+    initial .out: [int] = [];
+    while i + 1 < inputs.len;
+    v = inputs[i + 1] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out;
+  p_sel = jvp_lookup_dual(st, orig_sel)[0];
+  orig_brs: [int] = match zir_region_pool_slice(st.src, branches) { #none -> [], #some(xs) -> xs };
+  fwd = collect_forwarded_duals(st, jvp_rid, orig_fwd, span);
+  br_kink = loop i {
+    initial .found = false;
+    while i < orig_brs.len && !found;
+    b = orig_brs[i] else #outOfBounds -> -1;
+    found' = jvp_is_region_kinky(fwd.st, b);
+  }.found;
+  any_kink = br_kink || any_tan_has_atom(fwd.tan_tys);
+  paired = build_paired_out_facts(fwd.st, outputs, any_kink);
+  out_facts = paired[0];
+  out_tan_tys = paired[1];
+  // Allocate each JVP GammaBranch, bind forwarded dual params, and enqueue work.
+  built = loop i {
+    initial .cur = fwd.st;
+    initial .jvp_brs: [int] = [];
+    while i < orig_brs.len;
+    orig_br = orig_brs[i] else #outOfBounds -> 0;
+    cr = jb_create_region(cur.builder, #gammaBranch, fwd.specs);
+    jvp_br = cr[1];
+    st1 = bind_forwarded_region_params(cur with { builder = cr[0] }, orig_br, cr[2], fwd.tan_tys, 0);
+    job = DualRegionJob(orig_rid: orig_br, jvp_rid: jvp_br, mode: #forwarded(out_tan_tys));
+    cur' = st1 with { worklist = st1.worklist.push(#dual(job)) };
+    jvp_brs' = jvp_brs.push(jvp_br);
+  };
+  em = jb_emit_gamma(built.cur.builder, jvp_rid, p_sel, fwd.vals, built.jvp_brs, out_facts, span);
+  record_paired_outputs(built.cur with { builder = em[0] }, outputs, em[1], out_tan_tys)
+};
+
+/// Translates a structured `Theta` tail-controlled loop into dual-number ZIR.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_regions.rs::translate_theta` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: enclosing JVP `RegionId`.
+/// - [_nid]: source `Theta` `NodeId`.
+/// - [body]: source loop body `RegionId`.
+/// - [inputs]: initial loop-carried `ValueId`s.
+/// - [outputs]: exit loop-carried `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [JvpState].
+translate_theta(
+  st: JvpState,
+  jvp_rid: int,
+  _nid: int,
+  body: int,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> JvpState {
+  body_may_kink = jvp_is_region_kinky(st, body);
+  nd = jvp_config_not_diff_atom(st.config);
+  built = loop i {
+    initial .jb = st.builder;
+    initial .init_p: [int] = [];
+    initial .init_t: [int] = [];
+    initial .p_specs: [ParamSpec] = [];
+    initial .carried_tan_tys: [ZirType] = [];
+    while i < inputs.len;
+    inp = inputs[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, inp);
+    pf0 = match zir_edge_fact(st.src, inp) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    pf = pf0 with { ty = dualize_primal_zir_type(pf0.ty, st.slice_has_kinks, nd) };
+    tty = if body_may_kink then attach_not_diff_atom(d[2], nd) else d[2];
+    mat = materialize_tangent(jb, jvp_rid, d[1], tty, span);
+    jb' = mat[0];
+    init_p' = init_p.push(d[0]);
+    init_t' = init_t.push(mat[1]);
+    p_specs' = p_specs.push(param_spec_new(pf));
+    carried_tan_tys' = carried_tan_tys.push(tty);
+  };
+  specs = loop i {
+    initial .out = built.p_specs;
+    while i < built.carried_tan_tys.len;
+    tty = built.carried_tan_tys[i] else #outOfBounds -> #unit;
+    out' = out.push(param_spec_typed(#none, tty));
+  }.out;
+  cr = jb_create_region(built.jb, #thetaBody, specs);
+  jvp_body = cr[1];
+  st1 = bind_forwarded_region_params(st with { builder = cr[0] }, body, cr[2], built.carried_tan_tys, 0);
+  all_inits = concat_ints(built.init_p, built.init_t);
+  out_facts = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < specs.len;
+    s = specs[i] else #outOfBounds -> param_spec_new(edge_fact_unknown());
+    out' = out.push(s.fact);
+  }.out;
+  em = jb_emit_theta(st1.builder, jvp_rid, jvp_body, all_inits, out_facts, span);
+  st2 = record_paired_outputs(st1 with { builder = em[0] }, outputs, em[1], built.carried_tan_tys);
+  job = DualRegionJob(orig_rid: body, jvp_rid: jvp_body, mode: #thetaBody(built.carried_tan_tys));
+  st2 with { worklist = st2.worklist.push(#dual(job)) }
+}
+
+/// Allocates all named `ElseArm` handler regions and optional default handler arm.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_arms]: source handler [ElseArm] list.
+/// - [default_arm]: optional fallback handler `RegionId`.
+/// - [fwd_specs]: forwarded `[p.., t..]` specs.
+/// - [fwd_tan_tys]: forwarded tangent types.
+/// - [out_tan_tys]: output tangent types.
+///
+/// ## Returns
+/// Triple `(state, jvp_arms, jvp_default_arm)`.
+local alloc_else_arms(
+  st: JvpState,
+  orig_arms: [ElseArm],
+  default_arm: OptInt,
+  fwd_specs: [ParamSpec],
+  fwd_tan_tys: [ZirType],
+  out_tan_tys: [ZirType],
+) -> (JvpState, [ElseArm], OptInt) {
+  built_arms = loop i {
+    initial .cur = st;
+    initial .jvp_arms: [ElseArm] = [];
+    while i < orig_arms.len;
+    arm = orig_arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+    al = alloc_else_handler(cur, arm.handler, #atomSym(arm.atom), fwd_specs, fwd_tan_tys, out_tan_tys);
+    cur' = al[0];
+    jvp_arms' = jvp_arms.push(ElseArm(atom: arm.atom, handler: al[1]));
+  };
+  match default_arm {
+    #none -> (built_arms.cur, built_arms.jvp_arms, #none),
+    #some(def_rid) -> {
+      al = alloc_else_handler(built_arms.cur, def_rid, #atomAny, fwd_specs, fwd_tan_tys, out_tan_tys);
+      (al[0], built_arms.jvp_arms, #some(al[1]))
+    },
+  }
+}
+
+/// Translates a failure-atom `ElseHandle` dispatch node into dual-number ZIR.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_regions.rs::translate_else_handle` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: enclosing JVP `RegionId`.
+/// - [_nid]: source `ElseHandle` `NodeId`.
+/// - [body]: guarded body `RegionId`.
+/// - [arms]: source [ElseArm] pool [IdSpan].
+/// - [default_arm]: optional fallback handler `RegionId`.
+/// - [inputs]: forwarded source `ValueId`s.
+/// - [outputs]: source output `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [JvpState].
+translate_else_handle(
+  st: JvpState,
+  jvp_rid: int,
+  _nid: int,
+  body: int,
+  arms: IdSpan,
+  default_arm: OptInt,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> JvpState {
+  orig_arms: [ElseArm] = match zir_else_arms(st.src, arms) { #none -> [], #some(xs) -> xs };
+  fwd = collect_forwarded_duals(st, jvp_rid, inputs, span);
+  arm_kink = loop i {
+    initial .found = false;
+    while i < orig_arms.len && !found;
+    a = orig_arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+    found' = jvp_is_region_kinky(fwd.st, a.handler);
+  }.found;
+  def_kink = match default_arm { #none -> false, #some(d) -> jvp_is_region_kinky(fwd.st, d) };
+  any_kink = jvp_is_region_kinky(fwd.st, body) || arm_kink || def_kink || any_tan_has_atom(fwd.tan_tys);
+  paired = build_paired_out_facts(fwd.st, outputs, any_kink);
+  out_facts = paired[0];
+  out_tan_tys = paired[1];
+  cr_b = jb_create_region(fwd.st.builder, #elseBody, fwd.specs);
+  jvp_body = cr_b[1];
+  st1 = bind_forwarded_region_params(fwd.st with { builder = cr_b[0] }, body, cr_b[2], fwd.tan_tys, 0);
+  body_job = DualRegionJob(orig_rid: body, jvp_rid: jvp_body, mode: #forwarded(out_tan_tys));
+  st2 = st1 with { worklist = st1.worklist.push(#dual(body_job)) };
+  arm_res = alloc_else_arms(st2, orig_arms, default_arm, fwd.specs, fwd.tan_tys, out_tan_tys);
+  em = jb_emit_else_handle(
+    arm_res[0].builder,
+    jvp_rid,
+    jvp_body,
+    arm_res[1],
+    arm_res[2],
+    fwd.vals,
+    out_facts,
+    span,
+  );
+  record_paired_outputs(arm_res[0] with { builder = em[0] }, outputs, em[1], out_tan_tys)
+}
+
+/// Allocates one `ElseHandler` region `[atom, fwd_p.., fwd_t..]`, binds params, and enqueues it.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_handler]: source handler `RegionId`.
+/// - [atom_ty]: caught atom parameter type (`#atomSym(sym)` or `#atomAny`).
+/// - [fwd_specs]: forwarded `[p.., t..]` specs.
+/// - [fwd_tan_tys]: forwarded tangent types.
+/// - [out_tan_tys]: output tangent types.
+///
+/// ## Returns
+/// Pair `(state, jvp_handler_rid)`.
+local alloc_else_handler(
+  st: JvpState,
+  orig_handler: int,
+  atom_ty: ZirType,
+  fwd_specs: [ParamSpec],
+  fwd_tan_tys: [ZirType],
+  out_tan_tys: [ZirType],
+) -> (JvpState, int) {
+  h_specs = loop i {
+    initial .out: [ParamSpec] = [param_spec_typed(#none, atom_ty)];
+    while i < fwd_specs.len;
+    s = fwd_specs[i] else #outOfBounds -> param_spec_new(edge_fact_unknown());
+    out' = out.push(s);
+  }.out;
+  cr = jb_create_region(st.builder, #elseHandler, h_specs);
+  jvp_h = cr[1];
+  h_params = cr[2];
+  st1 = st with { builder = cr[0] };
+  orig_params: [int] = if orig_handler >= 0 && orig_handler < st1.src.regions.len {
+    r: Region = st1.src.regions[orig_handler]
+      else #outOfBounds -> Region(kind: #elseHandler, params: [], nodes: [], results: []);
+    r.params
+  } else { [] };
+  st2 = if orig_params.len > 0 && h_params.len > 0 {
+    orig_atom = orig_params[0] else #outOfBounds -> 0;
+    jvp_atom = h_params[0] else #outOfBounds -> 0;
+    jvp_record_dual(st1, orig_atom, jvp_atom, #unit, #unit)
+  } else { st1 };
+  st3 = bind_forwarded_region_params(st2, orig_handler, h_params, fwd_tan_tys, 1);
+  job = DualRegionJob(orig_rid: orig_handler, jvp_rid: jvp_h, mode: #elseHandler(out_tan_tys));
+  (st3 with { worklist = st3.worklist.push(#dual(job)) }, jvp_h)
+}

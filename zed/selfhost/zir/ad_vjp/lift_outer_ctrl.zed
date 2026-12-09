@@ -1,0 +1,263 @@
+//! Control-flow boundary lifting helpers (`Gamma`, `Theta`, `Lambda`, `ElseHandle`) for
+//! [zir.ad_vjp.lift_outer] (`zed/selfhost/zir/ad_vjp/lift_outer_ctrl.zed`).
+//!
+//! Splits structured control-flow lifting and child job scheduling from
+//! `crates/zed-zir/src/ad_vjp/lift_outer.rs` so every module stays strictly under `500` LOC.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/lift_outer.rs.
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{Region, ZirModule, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import zir.ad_vjp.builder.{VjpBuilder, vb_create_region, vb_emit_gamma, vb_emit_lambda, vb_emit_theta};
+
+import zir.ad_vjp.builder_else.{vb_emit_else_handle};
+
+import zir.ad_vjp.lift_outer_scan.{region_specs_with_extra, union_child_free};
+
+import zir.ad_vjp.maps.{IntIntMap, iimap_get};
+
+import span.types.{Span};
+
+import zir.arr.{OptInt, concat_ints, opt_int_or, slice_ints};
+
+import intern.interner.{sym_id};
+
+/// Single deferred region lifting task on the iterative worklist.
+///
+/// ## Fields
+/// - [orig_rid]: source `RegionId`.
+/// - [dst_rid]: allocated destination `RegionId`.
+/// - [dst_params]: destination parameter `ValueId`s (original + appended extra).
+/// - [extra_orig]: original outer `ValueId`s lifted into this region.
+/// - [extra_dst]: corresponding destination parameter `ValueId`s.
+/// - [theta_extra_params]: extra parameter `ValueId`s echoed as invariant `Theta` results.
+struct LiftJob {
+  orig_rid: int,
+  dst_rid: int,
+  dst_params: [int],
+  extra_orig: [int],
+  extra_dst: [int],
+  theta_extra_params: [int],
+}
+
+/// Sentinel [Region] for unreachable out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty `#function` [Region].
+local empty_reg() -> Region {
+  emp: [int] = [];
+  Region(kind: #function, params: emp, nodes: emp, results: emp)
+}
+
+/// Maps every `ValueId` in [vs] through [vm], defaulting absent entries to `0`.
+///
+/// ## Params
+/// - [vm]: local value substitution table.
+/// - [vs]: original `ValueId` list.
+///
+/// ## Returns
+/// Mapped destination `ValueId` list.
+lift_map_vals(vm: IntIntMap, vs: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < vs.len;
+  v = vs[i] else #outOfBounds -> 0;
+  out' = out.push(opt_int_or(iimap_get(vm, v), 0));
+}.out;
+
+/// Allocates a lifted child region and pushes its [LiftJob] onto [wl].
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [b]: active builder.
+/// - [orig_rid]: original child `RegionId`.
+/// - [extra]: lifted outer `ValueId`s appended to parameters.
+/// - [is_theta]: `true` for `ThetaBody` so extra parameters are echoed as invariant results.
+/// - [wl]: pending [LiftJob] worklist.
+///
+/// ## Returns
+/// Triple `(builder, dst_rid, worklist)`.
+schedule_lifted_child(
+  src: ZirModule,
+  b: VjpBuilder,
+  orig_rid: int,
+  extra: [int],
+  is_theta: bool,
+  wl: [LiftJob],
+) -> (VjpBuilder, int, [LiftJob]) {
+  orig_reg = src.regions[orig_rid] else #outOfBounds -> empty_reg();
+  specs = region_specs_with_extra(src, orig_rid, extra);
+  ro = vb_create_region(b, orig_reg.kind, specs);
+  extra_dst = slice_ints(ro.params, orig_reg.params.len, ro.params.len);
+  empty_ids: [int] = [];
+  theta_extra = if is_theta then extra_dst else empty_ids;
+  job = LiftJob(
+    orig_rid:,
+    dst_rid: ro.rid,
+    dst_params: ro.params,
+    extra_orig: extra,
+    extra_dst:,
+    theta_extra_params: theta_extra,
+  );
+  (ro.b, ro.rid, wl.push(job))
+}
+
+/// Lifts outer lexical references across structured `Gamma`, `Theta`, `Lambda`, and `ElseHandle`.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [b]: active builder.
+/// - [free_map]: per-region free lists.
+/// - [dst_rid]: destination `RegionId`.
+/// - [kind]: structured control-flow [NodeKind].
+/// - [mapped_in]: mapped original inputs.
+/// - [out_facts]: original output edge facts.
+/// - [first]: first output edge fact.
+/// - [vm]: local value map.
+/// - [wl]: pending [LiftJob] worklist.
+/// - [span]: node source [Span].
+///
+/// ## Returns
+/// Triple `(builder, emitted_outputs, worklist)`.
+lift_ctrl_node(
+  src: ZirModule,
+  b: VjpBuilder,
+  free_map: [[int]],
+  dst_rid: int,
+  kind: NodeKind,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  first: EdgeFact,
+  vm: IntIntMap,
+  wl: [LiftJob],
+  span: Span,
+) -> (VjpBuilder, [int], [LiftJob]) {
+  extra = union_child_free(src, free_map, kind);
+  extra_mapped = lift_map_vals(vm, extra);
+  match kind {
+    #gamma(branches) -> {
+      sel = mapped_in[0] else #outOfBounds -> 0;
+      fwd = slice_ints(mapped_in, 1, mapped_in.len);
+      full_fwd = concat_ints(fwd, extra_mapped);
+      orig_brs: [int] = match zir_region_pool_slice(src, branches) { #some(xs) -> xs, #none -> [] };
+      built = loop i {
+        initial .cur_b = b;
+        initial .brs: [int] = [];
+        initial .cur_wl = wl;
+        while i < orig_brs.len;
+        sc = schedule_lifted_child(src, cur_b, orig_brs[i] else #outOfBounds -> 0, extra, false, cur_wl);
+        cur_b' = sc[0];
+        brs' = brs.push(sc[1]);
+        cur_wl' = sc[2];
+      };
+      go = vb_emit_gamma(built.cur_b, dst_rid, sel, full_fwd, built.brs, out_facts, span);
+      (go.b, go.vals, built.cur_wl)
+    },
+    #theta(body) -> {
+      full_in = concat_ints(mapped_in, extra_mapped);
+      full_facts = loop i {
+        initial .fs = out_facts;
+        while i < extra.len;
+        ev = extra[i] else #outOfBounds -> 0;
+        ef = match zir_edge_fact(src, ev) { #some(f) -> f, #none -> edge_fact_unknown() };
+        fs' = fs.push(ef);
+      }.fs;
+      sc = schedule_lifted_child(src, b, body, extra, true, wl);
+      to = vb_emit_theta(sc[0], dst_rid, sc[1], full_in, full_facts, span);
+      (to.b, to.vals, sc[2])
+    },
+    #lambda(ld_body, ld_pc, ld_rc) -> {
+      full_caps = concat_ints(mapped_in, extra_mapped);
+      sc = schedule_lifted_child(src, b, ld_body, extra, false, wl);
+      lo = vb_emit_lambda(sc[0], dst_rid, sc[1], ld_pc, ld_rc, full_caps, first, span);
+      (lo.b, [lo.val], sc[2])
+    },
+    #elseHandle(eh_body, eh_arms, eh_default) -> lift_else_node(
+      src,
+      b,
+      dst_rid,
+      eh_body,
+      eh_arms,
+      eh_default,
+      mapped_in,
+      extra,
+      extra_mapped,
+      out_facts,
+      wl,
+      span,
+    ),
+    _ -> {
+      emp: [int] = [];
+      (b, emp, wl)
+    },
+  }
+}
+
+/// Lifts outer lexical references across an `ElseHandle` body and all handler arms.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [b]: active builder.
+/// - [dst_rid]: destination `RegionId`.
+/// - [body]: guarded body `RegionId`.
+/// - [arms_span]: `else_arm_pool` span.
+/// - [default_arm]: optional fallback handler `RegionId`.
+/// - [mapped_in]: mapped forwarded inputs.
+/// - [extra]: lifted outer `ValueId`s.
+/// - [extra_mapped]: mapped outer `ValueId`s.
+/// - [out_facts]: output edge facts.
+/// - [wl]: pending [LiftJob] worklist.
+/// - [span]: node source [Span].
+///
+/// ## Returns
+/// Triple `(builder, emitted_outputs, worklist)`.
+local lift_else_node(
+  src: ZirModule,
+  b: VjpBuilder,
+  dst_rid: int,
+  body: int,
+  arms_span: IdSpan,
+  default_arm: OptInt,
+  mapped_in: [int],
+  extra: [int],
+  extra_mapped: [int],
+  out_facts: [EdgeFact],
+  wl: [LiftJob],
+  span: Span,
+) -> (VjpBuilder, [int], [LiftJob]) {
+  full_in = concat_ints(mapped_in, extra_mapped);
+  sc_body = schedule_lifted_child(src, b, body, extra, false, wl);
+  orig_arms: [ElseArm] = match zir_else_arms(src, arms_span) { #some(xs) -> xs, #none -> [] };
+  built = loop i {
+    initial .cur_b = sc_body[0];
+    initial .dst_arms: [ElseArm] = [];
+    initial .cur_wl = sc_body[2];
+    while i < orig_arms.len;
+    arm = orig_arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+    sc = schedule_lifted_child(src, cur_b, arm.handler, extra, false, cur_wl);
+    cur_b' = sc[0];
+    dst_arms' = dst_arms.push(ElseArm(atom: arm.atom, handler: sc[1]));
+    cur_wl' = sc[2];
+  };
+  def_res = match default_arm {
+    #none -> (built.cur_b, #none, built.cur_wl),
+    #some(d) -> {
+      sc = schedule_lifted_child(src, built.cur_b, d, extra, false, built.cur_wl);
+      (sc[0], #some(sc[1]), sc[2])
+    },
+  };
+  eo = vb_emit_else_handle(
+    def_res[0],
+    dst_rid,
+    sc_body[1],
+    built.dst_arms,
+    def_res[1],
+    full_in,
+    out_facts,
+    span,
+  );
+  (eo.b, eo.vals, def_res[2])
+}

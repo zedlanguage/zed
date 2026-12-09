@@ -1,0 +1,227 @@
+//! Per-node JVP dispatch (`Const`, `LoadParam`, `Prim`, `Apply`, `Lambda`, `Gamma`, `Theta`, `ElseHandle`)
+//! (`zed/selfhost/zir/ad_jvp/ctrl_nodes.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/ctrl_nodes.rs 1-to-1, delegating call translation to
+//! `zir.ad_jvp.ctrl_apply`, closures to `zir.ad_jvp.ctrl_lambda`, structured regions to
+//! `zir.ad_jvp.ctrl_regions`, and primitives to `zir.ad_jvp.struct_ops`.
+
+import zir.ad_jvp.carrier.{tangent_zir_type};
+
+import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
+
+import zir.ad_jvp.ctrl_apply.{translate_apply};
+
+import zir.ad_jvp.ctrl_lambda.{translate_lambda};
+
+import zir.ad_jvp.ctrl_regions.{translate_else_handle, translate_gamma, translate_theta};
+
+import zir.ad_jvp.jvp_emit.{jb_emit_const, jb_emit_load_param, jb_expect_1};
+
+import zir.ad_jvp.shared.{is_differentiable_zir_type};
+
+import zir.ad_jvp.state.{JvpState, RegionDualMode, StateRes, jvp_lookup_dual, jvp_record_dual};
+
+import zir.ad_jvp.struct_ops.{emit_prim_jvp};
+
+import zir.ad_jvp.types.{TangentVal, jvp_config_not_diff_atom, tangent_val_is_unit};
+
+import zir.arr.{OptInt};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{Region, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import span.types.{Span};
+
+/// Translates a single RVSDG node inside [orig_rid] into dual-number nodes inside [jvp_rid].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_nodes.rs::translate_node` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_rid]: source enclosing `RegionId`.
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [nid]: source `NodeId`.
+/// - [kind]: source [NodeKind].
+/// - [mode]: enclosing region [RegionDualMode].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [StateRes].
+translate_node(
+  st: JvpState,
+  orig_rid: int,
+  jvp_rid: int,
+  nid: int,
+  kind: NodeKind,
+  mode: RegionDualMode,
+  span: Span,
+) -> StateRes {
+  inputs: [int] = match zir_node_inputs(st.src, nid) { #none -> [], #some(xs) -> xs };
+  outputs: [int] = match zir_node_outputs(st.src, nid) { #none -> [], #some(xs) -> xs };
+  match kind {
+    #constVal(cid) -> #ok(translate_const(st, jvp_rid, nid, cid, outputs, span)),
+    #loadParam(index) -> #ok(translate_load_param(st, orig_rid, jvp_rid, nid, index, outputs, mode, span)),
+    #prim(op) -> translate_prim(st, jvp_rid, nid, op, inputs, outputs, span),
+    #apply(target) -> translate_apply(st, jvp_rid, nid, target, inputs, outputs, span),
+    #lambda(ld_body, ld_pc, ld_rc) -> #ok(
+      translate_lambda(st, jvp_rid, nid, ld_body, ld_pc, ld_rc, inputs, outputs, span),
+    ),
+    #gamma(branches) -> #ok(translate_gamma(st, jvp_rid, nid, branches, inputs, outputs, span)),
+    #theta(body) -> #ok(translate_theta(st, jvp_rid, nid, body, inputs, outputs, span)),
+    #elseHandle(ed_body, ed_arms, ed_default) -> #ok(
+      translate_else_handle(st, jvp_rid, nid, ed_body, ed_arms, ed_default, inputs, outputs, span),
+    ),
+    _ -> #ok(st),
+  }
+}
+
+/// Translates `NodeKind::#constVal(cid)` with `#zero` tangent for differentiable constants.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_nodes.rs::translate_const` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [nid]: source `NodeId`.
+/// - [cid]: source `ConstId`.
+/// - [outputs]: source output `ValueId` list.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [JvpState].
+local translate_const(
+  st: JvpState,
+  jvp_rid: int,
+  nid: int,
+  cid: int,
+  outputs: [int],
+  span: Span,
+) -> JvpState {
+  ex = jb_expect_1(st.builder, outputs, nid, "Const expects 1 output");
+  orig_out = ex[1];
+  cval = match zir_const_val(st.src, cid) { #none -> #unit, #some(cv) -> cv };
+  fact = match zir_edge_fact(st.src, orig_out) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+  em = jb_emit_const(ex[0], jvp_rid, cval, fact, span);
+  tan_ty = tangent_zir_type(fact.ty);
+  tan: TangentVal = if is_differentiable_zir_type(fact.ty) then #zero else #unit;
+  jvp_record_dual(st with { builder = em[0] }, orig_out, em[1], tan, tan_ty)
+}
+
+/// Translates `NodeKind::#loadParam(index)` into paired primal and tangent parameter loads.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_nodes.rs::translate_load_param` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_rid]: source enclosing `RegionId`.
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [nid]: source `NodeId`.
+/// - [index]: zero-based original parameter slot.
+/// - [outputs]: source output `ValueId` list.
+/// - [mode]: enclosing region [RegionDualMode].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated [JvpState].
+local translate_load_param(
+  st: JvpState,
+  orig_rid: int,
+  jvp_rid: int,
+  nid: int,
+  index: int,
+  outputs: [int],
+  mode: RegionDualMode,
+  span: Span,
+) -> JvpState {
+  ex = jb_expect_1(st.builder, outputs, nid, "LoadParam expects 1 output");
+  orig_out = ex[1];
+  orig_params: [int] = if orig_rid >= 0 && orig_rid < st.src.regions.len {
+    r: Region = st.src.regions[orig_rid]
+      else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
+    r.params
+  } else { [] };
+  orig_param = orig_params[index] else #outOfBounds -> 0;
+  dp = jvp_lookup_dual(st, orig_param);
+  orig_t = dp[1];
+  tan_ty = dp[2];
+  nd = jvp_config_not_diff_atom(st.config);
+  f0 = match zir_edge_fact(st.src, orig_out) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+  fact = f0 with { ty = dualize_primal_zir_type(f0.ty, st.slice_has_kinks, nd) };
+  slots = compute_load_param_slots(index, orig_params.len, mode);
+  p_em = jb_emit_load_param(ex[0], jvp_rid, slots[0], fact, span);
+  if tangent_val_is_unit(orig_t) {
+    jvp_record_dual(st with { builder = p_em[0] }, orig_out, p_em[1], #unit, tan_ty)
+  } else {
+    match slots[1] {
+      #none -> jvp_record_dual(st with { builder = p_em[0] }, orig_out, p_em[1], #unit, tan_ty),
+      #some(t_slot) -> {
+        t_em = jb_emit_load_param(p_em[0], jvp_rid, t_slot, edge_fact_typed(tan_ty), span);
+        jvp_record_dual(st with { builder = t_em[0] }, orig_out, p_em[1], #val(t_em[1]), tan_ty)
+      },
+    }
+  }
+}
+
+/// Computes `(primal_slot, optional_tangent_slot)` for `LoadParam(idx)` in [mode].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_nodes.rs::compute_load_param_slots` 1-to-1.
+///
+/// ## Params
+/// - [idx]: zero-based original parameter slot.
+/// - [orig_len]: total parameter count of the original region.
+/// - [mode]: structural [RegionDualMode].
+///
+/// ## Returns
+/// Pair `(primal_slot, OptInt tangent_slot)`.
+local compute_load_param_slots(idx: int, orig_len: int, mode: RegionDualMode) -> (int, OptInt) = match mode {
+  #lambda(lm) -> {
+    m = lm.orig_param_count;
+    c = if orig_len >= m then orig_len - m else 0;
+    if idx < m { (idx, #some(m + idx)) } else {
+      cap_idx = idx - m;
+      (2 * m + cap_idx, #some(2 * m + c + cap_idx))
+    }
+  },
+  #elseHandler(_) -> if idx == 0 { (0, #none) } else {
+    fwd_len = if orig_len >= 1 then orig_len - 1 else 0;
+    (idx, #some(idx + fwd_len))
+  },
+  _ -> (idx, #some(orig_len + idx)),
+};
+
+/// Translates `NodeKind::#prim(op)` via [emit_prim_jvp] and records its dual output.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_nodes.rs::translate_prim` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [nid]: source `NodeId`.
+/// - [op]: primitive [PrimOp].
+/// - [inputs]: source input `ValueId`s.
+/// - [outputs]: source output `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [StateRes].
+local translate_prim(
+  st: JvpState,
+  jvp_rid: int,
+  nid: int,
+  op: PrimOp,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> StateRes {
+  ex = jb_expect_1(st.builder, outputs, nid, "Prim expects 1 output");
+  orig_out = ex[1];
+  st1 = st with { builder = ex[0] };
+  out_fact = match zir_edge_fact(st1.src, orig_out) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+  match emit_prim_jvp(st1, jvp_rid, nid, op, inputs, out_fact, span) {
+    #err(e) -> #err(e),
+    #ok(dual) -> #ok(jvp_record_dual(dual.st, orig_out, dual.primal, dual.tan, dual.tan_ty)),
+  }
+}

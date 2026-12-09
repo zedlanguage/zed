@@ -1,0 +1,381 @@
+//! Iterative α-invariant framed BLAKE3-256 content addressing for [PatchPlan], [SplicePlan], and
+//! `PatchLoweredIr` under `HashDomain::#zir` (`zed/selfhost/zir/patch_hash.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_hash.rs` bit-for-bit, excluding all debug names, source spans, and raw
+//! `SymId` indices so α-equivalent plans produce identical 32-byte digests. Also provides digest-stamping
+//! plan builders (`patch_plan_new`, `splice_plan_new`, `patch_plan_with_dynamic_delta`).
+//!
+//! Mirrors: crates/zed-zir/src/patch_hash.rs
+
+import zir.facts.{ZirType};
+
+import zir.hash_facts_core.{hash_type};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import zir.patch.{
+  DynamicPatchSpec,
+  PatchDomainPrune,
+  PatchEditSpec,
+  PatchKeyPresence,
+  PatchOpKind,
+  PatchPlan,
+  PatchTargetKind,
+  PatchUpdateOp,
+  SplicePlan,
+  patch_edit_kind_tag,
+  patch_key_presence_tag,
+  patch_op_kind_tag,
+  patch_target_kind_tag,
+  patch_update_op_tag,
+};
+
+import zir.patch_dynamic.{write_dynamic_patch_alpha_hash, write_dynamic_patch_hash};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import zir.arr.{OptInt};
+
+/// Returns the domain-separation version tag for [PatchPlan] / [SplicePlan] digests.
+///
+/// ## Returns
+/// Exact string `"zed.zir.patch_plan.v1"`.
+patch_plan_hash_tag() -> Utf8String = "zed.zir.patch_plan.v1";
+
+/// Returns the domain-separation version tag for lowered patch IR digests.
+///
+/// ## Returns
+/// Exact string `"zed.zir.patch_lower.v1"`.
+patch_lower_hash_tag() -> Utf8String = "zed.zir.patch_lower.v1";
+
+/// Returns a sentinel [PatchEditSpec] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Default [PatchEditSpec] used as a bounds-check fallback value.
+local hash_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Writes an optional 64-bit integer into [h] using exact `Hasher::write_option` framing.
+///
+/// ## Params
+/// - [h]: active framed [Hasher].
+/// - [opt]: optional 64-bit integer (unsigned or two's-complement signed).
+///
+/// ## Returns
+/// Updated [Hasher].
+local hash_opt_u64_val(h: Hasher, opt: OptInt) -> Hasher = match opt {
+  #none -> h.write_option(false, hn -> hn),
+  #some(v) -> h.write_option(true, hh -> hh.write_u64(v)),
+};
+
+/// Writes a [PatchUpdateOp] into [h] matching `patch_hash::write_update_op` bit-for-bit.
+///
+/// ## Params
+/// - [h]: active framed [Hasher].
+/// - [op]: update kernel variant.
+///
+/// ## Returns
+/// Updated [Hasher].
+local write_update_op(h: Hasher, op: PatchUpdateOp) -> Hasher {
+  h1 = h.write_u8(patch_update_op_tag(op));
+  match op {
+    #identity -> h1,
+    #addConst(d) -> h1.write_u64(d),
+    #mulConst(d) -> h1.write_u64(d),
+    #emitFailureAtom(id) -> h1.write_u32(id),
+  }
+}
+
+/// Writes an optional [PatchUpdateOp] into [h] using `Hasher::write_option` framing.
+///
+/// ## Params
+/// - [h]: active framed [Hasher].
+/// - [opt]: optional update kernel.
+///
+/// ## Returns
+/// Updated [Hasher].
+local hash_opt_update_op(h: Hasher, opt: #none | #some(PatchUpdateOp)) -> Hasher = match opt {
+  #none -> h.write_option(false, hn -> hn),
+  #some(op) -> h.write_option(true, hh -> write_update_op(hh, op)),
+};
+
+/// Writes a single [PatchEditSpec] into [h] matching `patch_hash::write_edit_spec` bit-for-bit.
+///
+/// ## Params
+/// - [h]: active framed [Hasher].
+/// - [edit]: canonical edit specification (omitting `debug_name`).
+///
+/// ## Returns
+/// Updated [Hasher].
+local write_edit_spec(h: Hasher, edit: PatchEditSpec) -> Hasher {
+  h1 = h.write_u32(edit.slot);
+  h2 = h1.write_u64(edit.key);
+  h3 = h2.write_u8(if edit.is_seq_end then 1 else 0);
+  h4 = h3.write_u64(edit.rank);
+  h5 = h4.write_u8(patch_edit_kind_tag(edit.kind));
+  h6 = hash_opt_u64_val(h5, edit.value);
+  h7 = hash_opt_update_op(h6, edit.update_op);
+  h8 = hash_opt_u64_val(h7, edit.insert_origin_key);
+  h8.write_u8(patch_key_presence_tag(edit.presence))
+}
+
+/// Writes all core operational fields of [plan] into [h] (excluding `dynamic_delta`, `debug_name`, `span`,
+/// and `digest`).
+///
+/// ## Params
+/// - [h]: active framed [Hasher].
+/// - [plan]: target [PatchPlan].
+/// - [interner]: string interner used to hash symbol text inside `key_ty` / `val_ty`.
+///
+/// ## Returns
+/// Updated [Hasher].
+local write_patch_plan_core(h: Hasher, plan: PatchPlan, interner: StringInterner) -> Hasher {
+  h1 = h.write_str(patch_plan_hash_tag());
+  h2 = h1.write_u8(patch_op_kind_tag(plan.op_kind));
+  h3 = h2.write_u8(patch_target_kind_tag(plan.target_kind));
+  h4 = hash_type(h3, plan.key_ty, interner);
+  h5 = hash_type(h4, plan.val_ty, interner);
+  h6 = hash_opt_u64_val(h5, plan.static_target_len);
+  h7 = h6.write_u8(if plan.domain_prune.may_emit_exists then 1 else 0);
+  h8 = h7.write_u8(if plan.domain_prune.may_emit_missing then 1 else 0);
+  h9 = h8.write_u8(if plan.domain_prune.may_emit_oob then 1 else 0);
+  h10 = h9.write_u64(plan.edits.len);
+  // Hash every canonical edit spec sequentially in ascending order.
+  loop i {
+    initial .cur = h10;
+    while i < plan.edits.len;
+    e = plan.edits[i] else #outOfBounds -> hash_edit_sentinel();
+    cur' = write_edit_spec(cur, e);
+  }.cur
+}
+
+/// Computes the α-invariant framed BLAKE3-256 digest of [plan] under `HashDomain::#zir`.
+///
+/// ## Params
+/// - [plan]: target [PatchPlan].
+/// - [interner]: string interner for symbol text resolution.
+///
+/// ## Returns
+/// Exact 32-byte BLAKE3-256 [Digest] matching Rust `compute_patch_plan_digest`.
+compute_patch_plan_digest(plan: PatchPlan, interner: StringInterner) -> Digest {
+  h0 = write_patch_plan_core(hasher_new(#zir), plan, interner);
+  h1 = match plan.dynamic_delta { #none -> h0, #some(spec) -> write_dynamic_patch_hash(h0, spec) };
+  h1.finish
+}
+
+/// Computes a module-scoped α-invariant BLAKE3-256 digest of [plan] committing any attached
+/// [DynamicPatchSpec] handles via [value_digests] and [func_digests].
+///
+/// ## Params
+/// - [plan]: target [PatchPlan].
+/// - [interner]: string interner for type symbol text.
+/// - [value_digests]: finalized `ValueId -> Digest` map.
+/// - [func_digests]: finalized `FuncId -> Digest` map.
+///
+/// ## Returns
+/// Exact 32-byte BLAKE3-256 [Digest].
+compute_patch_plan_alpha_digest(
+  plan: PatchPlan,
+  interner: StringInterner,
+  value_digests: int ->? Digest,
+  func_digests: int ->? Digest,
+) -> Digest {
+  h0 = write_patch_plan_core(hasher_new(#zir), plan, interner);
+  h1 = match plan.dynamic_delta {
+    #none -> h0,
+    #some(spec) -> write_dynamic_patch_alpha_hash(h0, spec, value_digests, func_digests),
+  };
+  h1.finish
+}
+
+/// Computes a module-scoped α-invariant BLAKE3-256 digest of a [SplicePlan].
+///
+/// ## Params
+/// - [plan]: target [SplicePlan].
+/// - [interner]: string interner.
+/// - [value_digests]: finalized `ValueId -> Digest` map.
+/// - [func_digests]: finalized `FuncId -> Digest` map.
+///
+/// ## Returns
+/// Exact 32-byte BLAKE3-256 [Digest].
+compute_splice_plan_alpha_digest(
+  plan: SplicePlan,
+  interner: StringInterner,
+  value_digests: int ->? Digest,
+  func_digests: int ->? Digest,
+) -> Digest = compute_patch_plan_alpha_digest(plan.inner, interner, value_digests, func_digests);
+
+/// Computes the α-invariant framed BLAKE3-256 digest of a [SplicePlan].
+///
+/// ## Params
+/// - [plan]: target [SplicePlan].
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// Exact 32-byte BLAKE3-256 [Digest].
+compute_splice_plan_digest(plan: SplicePlan, interner: StringInterner) -> Digest = compute_patch_plan_digest(
+  plan.inner,
+  interner,
+);
+
+/// Computes the deterministic framed BLAKE3-256 digest of a lowered RVSDG patch/splice bundle over
+/// `(plan_digest, driver_fn, module_digest)`.
+///
+/// ## Params
+/// - [plan_digest]: digest of the source [PatchPlan].
+/// - [driver_fn]: emitted driver `FuncId`.
+/// - [module_digest]: α-invariant digest of the containing `ZirModule`.
+///
+/// ## Returns
+/// Exact 32-byte BLAKE3-256 [Digest] matching Rust `compute_patch_lowered_digest`.
+compute_patch_lowered_digest(plan_digest: Digest, driver_fn: int, module_digest: Digest) -> Digest {
+  h1 = hasher_new(#zir).write_str(patch_lower_hash_tag());
+  h2 = h1.write_bytes(plan_digest.bytes);
+  h3 = h2.write_u32(driver_fn);
+  h4 = h3.write_bytes(module_digest.bytes);
+  h4.finish
+}
+
+/// Returns `true` iff `plan.digest` matches [compute_patch_plan_digest].
+///
+/// ## Params
+/// - [plan]: plan to verify.
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// `true` on exact 32-byte digest match.
+patch_plan_verify_digest(plan: PatchPlan, interner: StringInterner) -> bool = digest_eq(
+  plan.digest,
+  compute_patch_plan_digest(plan, interner),
+);
+
+/// Constructs a [PatchPlan] and stamps its canonical α-invariant BLAKE3 digest.
+///
+/// ## Params
+/// - [op_kind]: `#patch` or `#splice`.
+/// - [target_kind]: target collection/function kind.
+/// - [key_ty]: key [ZirType].
+/// - [val_ty]: base value [ZirType].
+/// - [static_target_len]: optional static `RankArray` length.
+/// - [domain_prune]: domain-pruning metadata.
+/// - [edits]: canonical ascending [PatchEditSpec] list.
+/// - [debug_name]: optional debug `SymId`.
+/// - [span]: source [Span].
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// Digest-stamped [PatchPlan].
+patch_plan_new(
+  op_kind: PatchOpKind,
+  target_kind: PatchTargetKind,
+  key_ty: ZirType,
+  val_ty: ZirType,
+  static_target_len: OptInt,
+  domain_prune: PatchDomainPrune,
+  edits: [PatchEditSpec],
+  debug_name: #none | #some(SymId),
+  span: Span,
+  interner: StringInterner,
+) -> PatchPlan {
+  raw = PatchPlan(
+    op_kind:,
+    target_kind:,
+    key_ty:,
+    val_ty:,
+    static_target_len:,
+    domain_prune:,
+    edits:,
+    dynamic_delta: #none,
+    debug_name:,
+    span:,
+    digest: digest_zero(),
+  );
+  raw with { digest = compute_patch_plan_digest(raw, interner) }
+}
+
+/// Constructs a [SplicePlan] and stamps its canonical α-invariant BLAKE3 digest.
+///
+/// ## Params
+/// - [target_kind]: target collection kind (`#rankArray` or `#seq`).
+/// - [key_ty]: key [ZirType].
+/// - [val_ty]: value [ZirType].
+/// - [static_target_len]: optional static length.
+/// - [domain_prune]: domain-pruning metadata.
+/// - [edits]: canonical ascending edits.
+/// - [debug_name]: optional debug `SymId`.
+/// - [span]: source [Span].
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// Digest-stamped [SplicePlan].
+splice_plan_new(
+  target_kind: PatchTargetKind,
+  key_ty: ZirType,
+  val_ty: ZirType,
+  static_target_len: OptInt,
+  domain_prune: PatchDomainPrune,
+  edits: [PatchEditSpec],
+  debug_name: #none | #some(SymId),
+  span: Span,
+  interner: StringInterner,
+) -> SplicePlan = SplicePlan(
+  inner: patch_plan_new(
+    #splice,
+    target_kind,
+    key_ty,
+    val_ty,
+    static_target_len,
+    domain_prune,
+    edits,
+    debug_name,
+    span,
+    interner,
+  ),
+);
+
+/// Attaches a [DynamicPatchSpec] to [plan] and recomputes its α-invariant digest.
+///
+/// ## Params
+/// - [plan]: base plan.
+/// - [spec]: dynamic batch descriptor.
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// Updated [PatchPlan] with fresh digest.
+patch_plan_with_dynamic_delta(
+  plan: PatchPlan,
+  spec: DynamicPatchSpec,
+  interner: StringInterner,
+) -> PatchPlan {
+  updated = plan with { dynamic_delta = #some(spec) };
+  updated with { digest = compute_patch_plan_digest(updated, interner) }
+}
+
+/// Attaches a [DynamicPatchSpec] to [plan] and recomputes its α-invariant digest.
+///
+/// ## Params
+/// - [plan]: base [SplicePlan].
+/// - [spec]: dynamic batch descriptor.
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// Updated [SplicePlan] with fresh digest.
+splice_plan_with_dynamic_delta(
+  plan: SplicePlan,
+  spec: DynamicPatchSpec,
+  interner: StringInterner,
+) -> SplicePlan = SplicePlan(inner: patch_plan_with_dynamic_delta(plan.inner, spec, interner));

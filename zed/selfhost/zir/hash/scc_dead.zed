@@ -1,0 +1,330 @@
+//! Iterative dead-callsite traversal of one SCC member body with per-child cursor advance across
+//! `#gamma`/`#elseHandle` regions.
+//!
+//! Mirrors `collect_dead_peers` and `DeadCollector::{walk_tree, push_frame, next_unvisited_child, nth_child}`
+//! of `crates/zed-zir/src/hash/scc/dead.rs` in pure `SyntaxMode::DotAssign`. It reads the peer-neutral,
+//! live-slot-tagged digests that `hash_region_tree_peer_neutral` left in the hasher of the [DeadCtx]. Each
+//! node and child region is visited once, so the walk takes $O(|N| + |E| + |C|)$ steps.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc/dead.rs.
+
+import zir.error.{ZirError};
+
+import zir.hash.captures_topo.{topo_order_region};
+
+import zir.hash.scc_dead_final.{finalize_dead_calls};
+
+import zir.hash.scc_dead_node.{DeadCollector, mark_param_keypaths, process_node, record_region_results};
+
+import zir.hash.scc_dead_types.{
+  ChildRole,
+  DeadCallRecord,
+  DeadCtx,
+  DeadEdge,
+  DeadFrame,
+  FrameMeta,
+  child_enclosing_sig,
+  clear_touched,
+  ensure_init,
+  live_slot_of,
+  tag_dead_root,
+};
+
+import zir.hash.scc_types.{DeadScratch};
+
+import zir.hash.util.{default_node, default_region, nth_child_region};
+
+import zir.hash_region_state.{region_hasher_control_capture_deps, region_hasher_keypath_index};
+
+import zir.ir.{Node, Region, zir_else_arms};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import hash.digest.{digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{interner_resolve_or_empty, sym_id};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+/// Child region selected by the walk together with its structural role.
+///
+/// ## Fields
+/// - [child]: Child region.
+/// - [role]: Role of [child] inside its owner.
+struct ChildHit { child: RegionId, role: ChildRole }
+
+/// Returns an empty frame used only as an empty-stack default.
+///
+/// ## Returns
+/// Frame for region `-1` with no nodes.
+local empty_dead_frame() -> DeadFrame {
+  no_nodes: [NodeId] = [];
+  DeadFrame(
+    meta: FrameMeta(rid: -1, esig: digest_zero(), uniq: false),
+    order: no_nodes,
+    cursor: 0,
+    child_idx: 0,
+  )
+}
+
+/// Marks parameter keypath consumers of `meta.rid` and pushes its topologically ordered frame.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::DeadCollector::push_frame`.
+///
+/// ## Params
+/// - [c]: Collector state.
+/// - [meta]: Frame metadata.
+/// - [stack]: Walk stack.
+///
+/// ## Returns
+/// `(collector, stack with the new frame on top)`.
+///
+/// ## Fails
+/// - `#regionOutOfBounds` when `meta.rid` is invalid, or any error of `topo_order_region`.
+local push_frame(c: DeadCollector, meta: FrameMeta, stack: [DeadFrame]) -> (DeadCollector, [DeadFrame])
+  | #err(ZirError) {
+  m = c.ctx.module;
+  if meta.rid < 0 || meta.rid >= m.regions.len { #err(#regionOutOfBounds(meta.rid, m.regions.len)) } else {
+    def_reg: Region = default_region();
+    reg = m.regions[meta.rid] else #outOfBounds -> def_reg;
+    c1 = mark_param_keypaths(c, reg.params, meta.esig);
+    kp_idx = region_hasher_keypath_index(c1.ctx.hasher);
+    ccd = region_hasher_control_capture_deps(c1.ctx.hasher);
+    match topo_order_region(m, meta.rid, reg, kp_idx, ccd, c1.dead.local_pos) {
+      #err(e) -> #err(e),
+      (order, lp) -> {
+        // Store the cleared position scratch back so later frames reuse it.
+        c2 = c1 with { dead = c1.dead with { local_pos = lp } };
+        (c2, stack.push(DeadFrame(meta:, order:, cursor: 0, child_idx: 0)))
+      },
+    }
+  }
+}
+
+/// Returns the role of the [idx]-th child region of an `#elseHandle` node.
+///
+/// ## Params
+/// - [c]: Collector state.
+/// - [arms]: Arm span of the node.
+/// - [idx]: Child index (`0` = protected body).
+///
+/// ## Returns
+/// `#elseBody`, `#elseArm(atom)` for an arm handler, otherwise `#elseDefault`.
+local else_role(c: DeadCollector, arms: IdSpan, idx: int) -> ChildRole {
+  if idx == 0 { #elseBody } else {
+    match zir_else_arms(c.ctx.module, arms) {
+      #none -> #elseDefault,
+      #some(list) -> if idx - 1 < list.len {
+        arm = list[idx - 1] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
+        #elseArm(interner_resolve_or_empty(c.ctx.interner, arm.atom))
+      } else { #elseDefault },
+    }
+  }
+}
+
+/// Returns the [idx]-th child region of a node of [kind] together with its role.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::DeadCollector::nth_child`.
+///
+/// ## Params
+/// - [c]: Collector state.
+/// - [kind]: Node kind.
+/// - [idx]: Child index.
+///
+/// ## Returns
+/// `#some(hit)` when the child exists, otherwise `#none`.
+local nth_child(c: DeadCollector, kind: NodeKind, idx: int) -> #none | #some(ChildHit) {
+  match nth_child_region(c.ctx.module, kind, idx) {
+    #none -> #none,
+    #some(child) -> {
+      role: #none | #some(ChildRole) = match kind {
+        #lambda(_, _, _) -> #some(#lambda),
+        #theta(_) -> #some(#theta),
+        #gamma(_) -> #some(#gamma(idx)),
+        #parBool(_, _, _) -> #some(#parBool(idx)),
+        #parFork(_, _, _, _) -> #some(#parFork(idx)),
+        #dagSchedule(_, _, _) -> #some(#dagChunk(idx)),
+        #elseHandle(_, arms, _) -> #some(else_role(c, arms, idx)),
+        _ -> #none,
+      };
+      match role { #none -> #none, #some(r) -> #some(ChildHit(child:, role: r)) }
+    },
+  }
+}
+
+/// Finds the next child region of [nid] at or after [child_idx] whose walk has not finished.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::DeadCollector::next_unvisited_child`.
+///
+/// ## Params
+/// - [c]: Collector state.
+/// - [nid]: Owning node.
+/// - [child_idx]: First child index to try.
+///
+/// ## Returns
+/// `(hit, advanced child index)`.
+///
+/// ## Fails
+/// - `#nodeOutOfBounds` when [nid] is invalid.
+local next_unvisited_child(c: DeadCollector, nid: NodeId, child_idx: int) -> (#none | #some(ChildHit), int)
+  | #err(ZirError) {
+  m = c.ctx.module;
+  if nid < 0 || nid >= m.nodes.len { #err(#nodeOutOfBounds(nid, m.nodes.len)) } else {
+    def_nd: Node = default_node();
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    st = loop {
+      initial .idx = child_idx;
+      initial .found: #none | #some(ChildHit) = #none;
+      initial .more = true;
+      while more;
+      match nth_child(c, nd.kind, idx) {
+        #none -> {
+          more' = false;
+        },
+        #some(hit) -> {
+          idx' = idx + 1;
+          // Stop at the first child whose own walk has not completed.
+          if !c.done_regions.contains(hit.child) {
+            found' = #some(hit);
+            more' = false;
+          };
+        },
+      }
+    };
+    (st.found, st.idx)
+  }
+}
+
+/// Descends into the next unfinished child of the top frame's current node, or processes that node.
+///
+/// ## Params
+/// - [c]: Collector state.
+/// - [rest]: Stack below the top frame.
+/// - [top]: Top frame, whose cursor is in range.
+///
+/// ## Returns
+/// `(collector, stack)` after one step.
+///
+/// ## Fails
+/// - Any error of [next_unvisited_child], [push_frame], or `process_node`.
+local step_node(c: DeadCollector, rest: [DeadFrame], top: DeadFrame) -> (DeadCollector, [DeadFrame])
+  | #err(ZirError) {
+  nid = top.order[top.cursor] else #outOfBounds -> -1;
+  meta = top.meta;
+  match next_unvisited_child(c, nid, top.child_idx) {
+    #err(e) -> #err(e),
+    (hit, nidx) -> match hit {
+      #some(h) -> {
+        // The child inherits a unique-execution flag only through live owners.
+        cslot = live_slot_of(c.ctx, nid);
+        is_live = match cslot { #none -> false, #some(_) -> true };
+        cmeta = FrameMeta(
+          rid: h.child,
+          esig: child_enclosing_sig(meta.esig, cslot, h.role),
+          uniq: meta.uniq && is_live,
+        );
+        push_frame(c, cmeta, rest.push(top with { child_idx = nidx }))
+      },
+      #none -> match process_node(c, nid, meta) {
+        #err(e) -> #err(e),
+        c2 -> (c2, rest.push(top with { cursor = top.cursor + 1, child_idx = 0 })),
+      },
+    },
+  }
+}
+
+/// Runs one step of the explicit-stack walk.
+///
+/// Mirrors the loop body of `crates/zed-zir/src/hash/scc/dead.rs::DeadCollector::walk_tree`.
+///
+/// ## Params
+/// - [c]: Collector state.
+/// - [stack]: Non-empty walk stack.
+///
+/// ## Returns
+/// `(collector, stack)` after one step.
+///
+/// ## Fails
+/// - Any error of [step_node].
+local walk_step(c: DeadCollector, stack: [DeadFrame]) -> (DeadCollector, [DeadFrame]) | #err(ZirError) {
+  no_frames: [DeadFrame] = [];
+  (rest, top) = stack.pop() else #empty -> (no_frames, empty_dead_frame());
+  if top.cursor < top.order.len { step_node(c, rest, top) } else {
+    // The region is finished: record it and mark its results as consumed.
+    rid = top.meta.rid;
+    c1 = c with { done_regions = c.done_regions.set(rid, true) };
+    (record_region_results(c1, rid, top.meta.esig), rest)
+  }
+}
+
+/// Walks the region tree of [root_body] depth-first, collecting dead calls.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::DeadCollector::walk_tree`.
+///
+/// ## Params
+/// - [c]: Collector state.
+/// - [root_body]: Body region of the scanned function.
+///
+/// ## Returns
+/// Collector after the walk.
+///
+/// ## Fails
+/// - Any error of [push_frame] or [walk_step].
+local walk_tree(c: DeadCollector, root_body: RegionId) -> DeadCollector | #err(ZirError) {
+  esig = hasher_new(#zir).write_tag(tag_dead_root()).finish;
+  no_frames: [DeadFrame] = [];
+  match push_frame(c, FrameMeta(rid: root_body, esig:, uniq: true), no_frames) {
+    #err(e) -> #err(e),
+    (c1, stk1) -> {
+      st = loop {
+        initial .cc = c1;
+        initial .stk = stk1;
+        initial .err_v: #none | #some(ZirError) = #none;
+        initial .ok = true;
+        while ok && stk.len > 0;
+        match walk_step(cc, stk) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = #some(e);
+          },
+          (c2, s2) -> {
+            cc' = c2;
+            stk' = s2;
+          },
+        }
+      };
+      match st.err_v { #some(e) -> #err(e), #none -> st.cc }
+    },
+  }
+}
+
+/// Extracts canonical alpha-invariant `(peer_idx, sig) -> count` dead edges and the conservative
+/// `has_complex_dead` flag for [root_body] in one iterative pass.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc/dead.rs::collect_dead_peers`. The scratch tables are always reset
+/// before they are returned.
+///
+/// ## Params
+/// - [ctx]: Dead-pass context.
+/// - [root_body]: Body region of the scanned function.
+/// - [dead]: Module-scoped scratch tables.
+///
+/// ## Returns
+/// `(cleared scratch, dead edges sorted by key, has_complex_dead)`.
+///
+/// ## Fails
+/// - Any error of the walk (`#regionOutOfBounds`, `#nodeOutOfBounds`, or a topological-order error).
+collect_dead_peers(ctx: DeadCtx, root_body: RegionId, dead: DeadScratch) -> (DeadScratch, [DeadEdge], bool)
+  | #err(ZirError) {
+  calls0: [DeadCallRecord] = [];
+  c0 = DeadCollector(ctx:, dead: ensure_init(dead, ctx.module), done_regions: Map(), calls: calls0);
+  match walk_tree(c0, root_body) {
+    #err(e) -> #err(e),
+    c1 -> {
+      (edges, any_complex) = finalize_dead_calls(c1.calls);
+      (clear_touched(c1.dead), edges, any_complex)
+    },
+  }
+}

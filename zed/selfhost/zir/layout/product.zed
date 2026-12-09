@@ -1,0 +1,225 @@
+//! Mirrors: crates/zed-zir/src/layout/product.rs
+//!
+//! Hierarchical layout products (`blocked_product`), tiling (`tile`), lane distribution (`distribute`), and
+//! zero-copy axis permutation (`remap_transpose`) (`design/04-05 §8.4`).
+//!
+//! Mirrors `crates/zed-zir/src/layout/product.rs` verbatim in pure `SyntaxMode::DotAssign`. Shared
+//! `top_level_modes`/`wrap_mode_group` live in `zir.layout.mode` and `compute_cosize_from_leaves` lives in
+//! `zir.layout.cosize` so the entire `zir.layout` module graph remains strictly acyclic.
+
+import zir.layout.combinators.{zipped_divide};
+
+import zir.layout.combinators_compose.{map_mode_leaves_iter};
+
+import zir.layout.core.{ZirLayout, zir_layout_is_affine, zir_layout_new};
+
+import zir.layout.cosize.{compute_cosize_from_leaves};
+
+import zir.layout.dim.{LayoutDim, layout_dim_is_zero, layout_dim_one, layout_dim_show, layout_dim_zero};
+
+import zir.layout.dim_arith.{layout_dim_div_exact, layout_dim_mul};
+
+import zir.layout.error.{LayoutError};
+
+import zir.layout.eval.{FlatLeaf, flatten_leaves};
+
+import zir.layout.mode.{LayoutMode, layout_mode_leaf, layout_mode_name, top_level_modes, wrap_mode_group};
+
+import zir.layout.swizzle.{layout_swizzle_is_affine};
+
+import zir.layout.witness.{validate_layout_structure};
+
+import ds.id.{fill_bools, set_bool};
+
+import num.error.{int_dec_str};
+
+/// Sentinel [LayoutMode] for total array defaults.
+local dummy_mode() -> LayoutMode {
+  layout_mode_leaf(layout_dim_one(), layout_dim_zero())
+}
+
+/// Strictly iterative stride scaling across every leaf in [root] by [factor].
+///
+/// Mirrors `product::scale_mode_strides_iter` verbatim.
+///
+/// ## Params
+/// - [root]: Hierarchical mode tree whose leaf strides are scaled.
+/// - [factor]: Scaling multiplier (typically `tile.cosize()`).
+///
+/// ## Returns
+/// Scaled [LayoutMode] preserving hierarchy and names.
+local scale_mode_strides_iter(root: LayoutMode, factor: LayoutDim) -> LayoutMode {
+  // Multiply every leaf's stride by `factor` iteratively via `map_mode_leaves_iter`.
+  match map_mode_leaves_iter(
+    root,
+    (lf: FlatLeaf) -> #leaf(lf.name, lf.shape, layout_dim_mul(lf.stride, factor)),
+  ) {
+    #err(_) -> dummy_mode(),
+    scaled -> scaled,
+  }
+}
+
+/// Checks swizzle-period divisibility for `blocked_product(tile, rest)`: whenever [tile] carries a non-affine
+/// swizzle of width $W$, its `block_span` must be an exact multiple of $2^W$.
+local check_swizzle_block_period(tile_lay: ZirLayout, block_span: LayoutDim) -> #ok | #err(LayoutError) {
+  match tile_lay.swizzle {
+    #none -> #ok,
+    #some(sw) -> if layout_swizzle_is_affine(sw) { #ok } else {
+      w_raw = sw.width_bits;
+      w_s = if w_raw < 0 then 0 else w_raw;
+      sw_period: LayoutDim = #staticDim(shl(1, w_s));
+      match layout_dim_div_exact(block_span, sw_period) {
+        #some(_) -> #ok,
+        #none -> #err(
+          #nonAffineComposition(
+            "swizzled tile cosize `"
+              ++ layout_dim_show(block_span)
+              ++ "` must be a multiple of 2^"
+              ++ int_dec_str(sw.width_bits)
+              ++ " (`"
+              ++ layout_dim_show(sw_period)
+              ++ "`) for bijective blocked_product",
+          ),
+        ),
+      }
+    },
+  }
+}
+
+/// Hierarchical `blocked_product(tile_lay, rest)`: tiles [tile_lay] across a grid of blocks [rest], scaling
+/// [rest] strides by `tile_lay.cosize()` and pairing mode-by-mode.
+///
+/// Mirrors `product::blocked_product` verbatim.
+///
+/// ## Params
+/// - [tile_lay]: Inner tile layout (optionally offset and/or swizzled).
+/// - [rest]: Affine zero-offset outer block grid layout of matching rank.
+///
+/// ## Returns
+/// Paired hierarchical [ZirLayout], or `#err(LayoutError)`.
+blocked_product(tile_lay: ZirLayout, rest: ZirLayout) -> ZirLayout | #err(LayoutError) {
+  match validate_layout_structure(tile_lay) {
+    #err(e) -> #err(e),
+    _ -> match validate_layout_structure(rest) {
+      #err(e) -> #err(e),
+      _ -> if !zir_layout_is_affine(rest) {
+        #err(#nonAffineComposition("blocked_product requires affine outer rest layout"))
+      } else if !layout_dim_is_zero(rest.offset) {
+        #err(#incompatibleComposition("blocked_product requires zero-offset outer rest layout"))
+      } else {
+        tile_modes = top_level_modes(tile_lay.mode);
+        rest_modes = top_level_modes(rest.mode);
+        if tile_modes.len != rest_modes.len {
+          #err(#rankMismatch(tile_modes.len, rest_modes.len, "blocked_product"))
+        } else {
+          match compute_cosize_from_leaves(flatten_leaves(tile_lay.mode)) {
+            #err(e) -> #err(e),
+            block_span -> match check_swizzle_block_period(tile_lay, block_span) {
+              #err(e) -> #err(e),
+              #ok -> {
+                // Pair each `tile_modes[i]` with `rest_modes[i]` scaled by `block_span`.
+                def_m = dummy_mode();
+                paired = loop i {
+                  initial .out: [LayoutMode] = [];
+                  while i < tile_modes.len;
+                  tm = tile_modes[i] else #outOfBounds -> def_m;
+                  rm = rest_modes[i] else #outOfBounds -> def_m;
+                  scaled_rm = scale_mode_strides_iter(rm, block_span);
+                  out' = out.push(#tuple(layout_mode_name(tm), [tm, scaled_rm]));
+                }.out;
+                ZirLayout(mode: wrap_mode_group(paired), offset: tile_lay.offset, swizzle: tile_lay.swizzle)
+              },
+            },
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Convenience `tile(layout, tile_shape)` partitioning each top-level mode by unit-stride `tile_shape[i]` via
+/// `zipped_divide`.
+///
+/// Mirrors `product::tile` verbatim.
+///
+/// ## Params
+/// - [layout]: Rank-$m$ layout descriptor.
+/// - [tile_shape]: Array of $m$ per-mode tile extents.
+///
+/// ## Returns
+/// Partitioned `((Tile), (Rest))` [ZirLayout], or `#err(LayoutError)`.
+tile(layout: ZirLayout, tile_shape: [LayoutDim]) -> ZirLayout | #err(LayoutError) {
+  def_d: LayoutDim = layout_dim_one();
+  tilers = loop i {
+    initial .out: [ZirLayout] = [];
+    while i < tile_shape.len;
+    s = tile_shape[i] else #outOfBounds -> def_d;
+    out' = out.push(zir_layout_new(layout_mode_leaf(s, layout_dim_one())));
+  }.out;
+  zipped_divide(layout, tilers)
+}
+
+/// Maps tile coordinates across [lane_shape] parallel lanes/workgroups via `zipped_divide`, returning
+/// `((LaneModes), (PerLaneWorkModes))` with verified exact divisibility.
+///
+/// Mirrors `product::distribute` verbatim.
+///
+/// ## Params
+/// - [layout]: Rank-$m$ layout descriptor.
+/// - [lane_shape]: Per-mode lane counts.
+///
+/// ## Returns
+/// Partitioned `((LaneModes), (PerLaneWorkModes))` [ZirLayout], or `#err(LayoutError)`.
+distribute(layout: ZirLayout, lane_shape: [LayoutDim]) -> ZirLayout | #err(LayoutError) {
+  tile(layout, lane_shape)
+}
+
+/// Zero-copy axis permutation (`a as (r -> c -> x) into (c -> r -> x)`): reorders top-level modes by
+/// bijection [perm] (`new_mode[i] = old_mode[perm[i]]`), updating layout metadata with zero data copy and
+/// preserving `offset` and `swizzle`.
+///
+/// Mirrors `product::remap_transpose` verbatim.
+///
+/// ## Params
+/// - [layout]: Rank-$r$ layout descriptor.
+/// - [perm]: Permutation bijection over `0..<r`.
+///
+/// ## Returns
+/// Transposed [ZirLayout], or `#err(LayoutError)` if invalid or malformed.
+remap_transpose(layout: ZirLayout, perm: [int]) -> ZirLayout | #err(LayoutError) {
+  match validate_layout_structure(layout) {
+    #err(e) -> #err(e),
+    _ -> {
+      top_modes = top_level_modes(layout.mode);
+      rank = top_modes.len;
+      if perm.len != rank {
+        len_part = "permutation length `" ++ int_dec_str(perm.len) ++ "`";
+        #err(#invalidPermutation(len_part ++ " != layout rank `" ++ int_dec_str(rank) ++ "`"))
+      } else {
+        def_m = dummy_mode();
+        res = loop i {
+          initial seen = fill_bools(rank, false);
+          initial .reordered: [LayoutMode] = [];
+          initial .failed = false;
+          initial .err: LayoutError = #negativeDimension(0);
+          while i < perm.len && !failed;
+          src = perm[i] else #outOfBounds -> -1;
+          already = if src >= 0 && src < rank then (seen[src] else #outOfBounds -> true) else true;
+          if src < 0 || src >= rank || already {
+            failed' = true;
+            err' = #invalidPermutation(
+              "permutation index `" ++ int_dec_str(src) ++ "` is out of bounds or duplicated",
+            );
+          } else {
+            seen' = set_bool(seen, src, true);
+            m = top_modes[src] else #outOfBounds -> def_m;
+            reordered' = reordered.push(m);
+          };
+        };
+        if res.failed { #err(res.err) } else {
+          ZirLayout(mode: wrap_mode_group(res.reordered), offset: layout.offset, swizzle: layout.swizzle)
+        }
+      }
+    },
+  }
+}

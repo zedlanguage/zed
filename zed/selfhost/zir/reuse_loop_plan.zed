@@ -1,0 +1,109 @@
+//! Whole-loop Perceus reuse, Value-Hole TRMC and Frame Callables planner (`design/05-01 §2.4.3`). The plan
+//! types and summary counts live in `zir.reuse_loop_types`.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop.rs
+
+import zir.ir.{ZirModule};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_liveness.{analyze_liveness};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_reuse.layout_infer.{infer_value_layouts};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.reuse_loop_codec.{compute_reuse_loop_digest};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import zir.reuse_loop_escape.{analyze_frame_callables_with_liveness};
+
+import zir.reuse_loop_pair.{classify_reuse_sites, scrub_frame_callable_reuses};
+
+import zir.reuse_loop_types.{ReuseLoopPlan, TrmcLoweredFunc, compute_stats};
+
+import zir.reuse_loop_verify.{verify_reuse_loop_plan};
+
+import zir.validate.{validate_module};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner};
+
+/// Computes a verified reuse-loop plan and the scrubbed RC plan for [m], with no TRMC witnesses (Rust
+/// `plan_reuse_loop`).
+///
+/// ## Params
+/// - [m]: Module to plan.
+/// - [interner]: String interner used by the α-invariant module digest.
+///
+/// ## Returns
+/// The verified plan and the RC plan whose `FrameCallable` reuses were rewritten to drops.
+///
+/// ## Fails
+/// Every error of `plan_reuse_loop_with_trmc`.
+plan_reuse_loop(m: ZirModule, interner: StringInterner) -> (ReuseLoopPlan, ModuleRcPlan)
+  | #err(ReuseLoopError) = plan_reuse_loop_with_trmc(m, [], interner);
+
+/// Computes a verified reuse-loop plan and the scrubbed RC plan for [m], attaching pre-lowered TRMC witnesses
+/// (Rust `plan_reuse_loop_with_trmc`).
+///
+/// ## Params
+/// - [m]: Module to plan.
+/// - [trmc_funcs]: TRMC witnesses produced by `lower_trmc_module`.
+/// - [interner]: String interner used by the α-invariant module digest.
+///
+/// ## Returns
+/// The verified plan and the RC plan whose `FrameCallable` reuses were rewritten to drops.
+///
+/// ## Fails
+/// - `#invalidZir` if [m] fails validation or liveness analysis.
+/// - `#rcBalance` if RC planning or RC balance verification fails.
+/// - Any error of the escape analysis, the plan digest or `verify_reuse_loop_plan`.
+plan_reuse_loop_with_trmc(m: ZirModule, trmc_funcs: [TrmcLoweredFunc], interner: StringInterner) -> (
+  ReuseLoopPlan,
+  ModuleRcPlan,
+)
+  | #err(ReuseLoopError) = match validate_module(m) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> match analyze_liveness(m) {
+    #err(e) -> #err(#invalidZir(e)),
+    liveness -> match plan_module_rc(m) {
+      #err(e) -> #err(#rcBalance(e)),
+      #ok(rc_plan0) -> match analyze_frame_callables_with_liveness(m, liveness) {
+        #err(e) -> #err(e),
+        (func_escapes, closure_sites) -> {
+          layouts = infer_value_layouts(m, liveness);
+          rc_plan = scrub_frame_callable_reuses(rc_plan0, closure_sites);
+          match verify_rc_balance(m, rc_plan) {
+            #err(e) -> #err(#rcBalance(e)),
+            #ok -> {
+              reuse_sites = classify_reuse_sites(m, rc_plan, layouts, closure_sites);
+              plan0 = ReuseLoopPlan(
+                reuse_sites:,
+                trmc_funcs:,
+                func_escapes:,
+                closure_sites:,
+                stats: compute_stats(reuse_sites, trmc_funcs, closure_sites),
+                digest: digest_zero(),
+              );
+              match compute_reuse_loop_digest(plan0, m, interner) {
+                #err(e) -> #err(e),
+                digest -> {
+                  plan = plan0 with { digest = digest };
+                  match verify_reuse_loop_plan(m, rc_plan, plan, interner) {
+                    #err(e) -> #err(e),
+                    #ok -> (plan, rc_plan),
+                  }
+                },
+              }
+            },
+          }
+        },
+      },
+    },
+  },
+};

@@ -1,0 +1,269 @@
+//! Node stepping and value binding for the lowered `Theta` interpreter in [zir.theta_interp]: the [Frame]
+//! stack types, `step_node`, `enter_gamma`, `enter_theta` and the value-slot helpers.
+//!
+//! Mirrors: crates/zed-zir/src/theta_interp.rs
+
+import zir.theta_interp_ops.{RtVal, eval_const, eval_prim};
+
+import zir.theta_validate.{ThetaError};
+
+import zir.ir.{Region, ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Interpreter frame for one region activation (`Frame`).
+///
+/// ## Fields
+/// - [region]: Region being executed.
+/// - [cursor]: Index of the next node of [region] to execute.
+/// - [dest_node]: Node whose outputs receive this region's results (`#none` for the function body).
+/// - [theta_loop]: Loop state when [region] is a `Theta` body.
+struct Frame {
+  region: RegionId,
+  cursor: int,
+  dest_node: #none | #some(NodeId),
+  theta_loop: #none | #some(ThetaLoopState),
+}
+
+/// Iteration state of one active `Theta` loop (`ThetaLoopState`).
+///
+/// ## Fields
+/// - [body]: Loop body region.
+/// - [node]: `Theta` node receiving the loop outputs.
+/// - [iters]: Number of completed continuing iterations.
+struct ThetaLoopState { body: RegionId, node: NodeId, iters: int }
+
+/// One SSA value slot: `#none` until the value is bound.
+type OptRtVal = #none | #some(RtVal);
+
+/// Builds `ThetaError::Eval { reason }`.
+///
+/// ## Params
+/// - [reason]: Error text.
+///
+/// ## Returns
+/// `#eval(reason)`.
+local eval_err(reason: Utf8String) -> ThetaError = #eval(reason);
+
+/// Returns region [rid] of [module], or `#err(#eval("region out of bounds"))`.
+region_at(module: ZirModule, rid: RegionId) -> Region | #err(ThetaError) {
+  if rid < 0 || rid >= module.regions.len { #err(eval_err("region out of bounds")) } else {
+    match module.regions[rid] { #outOfBounds -> #err(eval_err("region out of bounds")), reg -> reg }
+  }
+}
+
+/// Executes node [nid] (`step_node`): constants and primitives bind their output, `Gamma` and `Theta` push a
+/// frame.
+///
+/// ## Params
+/// - [module]: Module being run.
+/// - [nid]: Node to execute.
+/// - [vals]: Value slots.
+/// - [stack]: Frame stack.
+///
+/// ## Returns
+/// The updated `(vals, stack)`, or `#err(ThetaError)`.
+step_node(module: ZirModule, nid: NodeId, vals: [OptRtVal], stack: [Frame]) -> ([OptRtVal], [Frame])
+  | #err(ThetaError) {
+  if nid < 0 || nid >= module.nodes.len { #err(eval_err("node out of bounds")) } else {
+    match module.nodes[nid] {
+      #outOfBounds -> #err(eval_err("node out of bounds")),
+      node -> match zir_node_inputs(module, nid) {
+        #none -> #err(eval_err("node inputs out of bounds")),
+        #some(inputs) -> match node.kind {
+          #constVal(cid) -> match zir_const_val(module, cid) {
+            #none -> #err(eval_err("const out of bounds")),
+            #some(c) -> match eval_const(c) {
+              #err(e) -> #err(e),
+              v -> match bind_node_outputs(module, nid, [v], vals) { #err(e) -> #err(e), nv -> (nv, stack) },
+            },
+          },
+          #prim(op) -> match read_region_results(vals, inputs) {
+            #err(e) -> #err(e),
+            in_vals -> match eval_prim(op, in_vals) {
+              #err(e) -> #err(e),
+              v -> match bind_node_outputs(module, nid, [v], vals) { #err(e) -> #err(e), nv -> (nv, stack) },
+            },
+          },
+          #gamma(branches) -> enter_gamma(module, nid, branches, inputs, vals, stack),
+          #theta(body) -> enter_theta(module, nid, body, inputs, vals, stack),
+          _ -> #err(eval_err("unsupported node kind in Theta ZIR interpreter")),
+        },
+      },
+    }
+  }
+}
+
+/// Enters a `Gamma` node (`enter_gamma`): picks branch `0` for `false` and `1` for `true`, binds
+/// `inputs[1..]` to the branch parameters and pushes the branch frame.
+///
+/// ## Params
+/// - [module]: Module being run.
+/// - [nid]: The `Gamma` node.
+/// - [branches]: Branch span in the region pool.
+/// - [inputs]: Node inputs (predicate first).
+/// - [vals]: Value slots.
+/// - [stack]: Frame stack.
+///
+/// ## Returns
+/// The updated `(vals, stack)`, or `#err(ThetaError)`.
+enter_gamma(
+  module: ZirModule,
+  nid: NodeId,
+  branches: IdSpan,
+  inputs: [ValueId],
+  vals: [OptRtVal],
+  stack: [Frame],
+) -> ([OptRtVal], [Frame]) | #err(ThetaError) {
+  match get_val(vals, inputs[0] else #outOfBounds -> -1) {
+    #err(e) -> #err(e),
+    #bool(pred) -> match zir_region_pool_slice(module, branches) {
+      #none -> #err(eval_err("Gamma branches out of bounds")),
+      #some(brs) -> match brs[if pred then 1 else 0] {
+        #outOfBounds -> #err(eval_err("Gamma branch index out of bounds")),
+        br -> match read_region_results(vals, inputs.slice(1, inputs.len)) {
+          #err(e) -> #err(e),
+          fwd -> match bind_region_params(module, br, fwd, vals) {
+            #err(e) -> #err(e),
+            nv -> (nv, stack.push(Frame(region: br, cursor: 0, dest_node: #some(nid), theta_loop: #none))),
+          },
+        },
+      },
+    },
+    _ -> #err(eval_err("Gamma predicate is not Bool")),
+  }
+}
+
+/// Enters a `Theta` node (`enter_theta`): binds the inputs to the body parameters and pushes the first body
+/// frame with zero completed iterations.
+///
+/// ## Params
+/// - [module]: Module being run.
+/// - [nid]: The `Theta` node.
+/// - [body]: Loop body region.
+/// - [inputs]: Initial loop-carried values.
+/// - [vals]: Value slots.
+/// - [stack]: Frame stack.
+///
+/// ## Returns
+/// The updated `(vals, stack)`, or `#err(ThetaError)`.
+enter_theta(
+  module: ZirModule,
+  nid: NodeId,
+  body: RegionId,
+  inputs: [ValueId],
+  vals: [OptRtVal],
+  stack: [Frame],
+) -> ([OptRtVal], [Frame]) | #err(ThetaError) {
+  match read_region_results(vals, inputs) {
+    #err(e) -> #err(e),
+    carried -> match bind_region_params(module, body, carried, vals) {
+      #err(e) -> #err(e),
+      nv -> (
+        nv,
+        stack.push(
+          Frame(
+            region: body,
+            cursor: 0,
+            dest_node: #some(nid),
+            theta_loop: #some(ThetaLoopState(body:, node: nid, iters: 0)),
+          ),
+        ),
+      ),
+    },
+  }
+}
+
+/// Reads the values of [ids] (`read_region_results`).
+///
+/// ## Params
+/// - [vals]: Value slots.
+/// - [ids]: Values to read.
+///
+/// ## Returns
+/// The values in order, or the first `#err(ThetaError)` for an unbound value.
+read_region_results(vals: [OptRtVal], ids: [ValueId]) -> [RtVal] | #err(ThetaError) {
+  res = loop i {
+    initial .out: [RtVal] = [];
+    initial .failed = false;
+    initial .err: ThetaError = eval_err("");
+    while i < ids.len && !failed;
+    match get_val(vals, ids[i] else #outOfBounds -> -1) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      v -> {
+        out' = out.push(v);
+      },
+    };
+  };
+  if res.failed then #err(res.err) else res.out
+}
+
+/// Binds [args] to the parameters of region [rid] (`bind_region_params`).
+///
+/// ## Params
+/// - [module]: Module being run.
+/// - [rid]: Region whose parameters are bound.
+/// - [args]: Values in parameter order.
+/// - [vals]: Value slots.
+///
+/// ## Returns
+/// The updated slots, or `#err(ThetaError)` for a missing region or a count mismatch.
+bind_region_params(module: ZirModule, rid: RegionId, args: [RtVal], vals: [OptRtVal]) -> [OptRtVal]
+  | #err(ThetaError) {
+  match region_at(module, rid) {
+    #err(e) -> #err(e),
+    reg -> if reg.params.len != args.len { #err(eval_err("region param count mismatch")) } else {
+      bind_ids(vals, reg.params, args)
+    },
+  }
+}
+
+/// Binds [outs] to the outputs of node [nid] (`bind_node_outputs`).
+///
+/// ## Params
+/// - [module]: Module being run.
+/// - [nid]: Node whose outputs are bound.
+/// - [outs]: Values in output order.
+/// - [vals]: Value slots.
+///
+/// ## Returns
+/// The updated slots, or `#err(ThetaError)` for a missing node or a count mismatch.
+bind_node_outputs(module: ZirModule, nid: NodeId, outs: [RtVal], vals: [OptRtVal]) -> [OptRtVal]
+  | #err(ThetaError) {
+  match zir_node_outputs(module, nid) {
+    #none -> #err(eval_err("node outputs out of bounds")),
+    #some(oids) -> if oids.len != outs.len { #err(eval_err("node output count mismatch")) } else {
+      bind_ids(vals, oids, outs)
+    },
+  }
+}
+
+/// Sets `vals[ids[i]] = #some(xs[i])` for every `i`; ids outside [vals] are skipped.
+local bind_ids(vals: [OptRtVal], ids: [ValueId], xs: [RtVal]) -> [OptRtVal] {
+  empty: [OptRtVal] = [];
+  loop i {
+    initial .cur = vals;
+    while i < ids.len && i < xs.len;
+    vid = ids[i] else #outOfBounds -> -1;
+    x = xs[i] else #outOfBounds -> #unit;
+    cur' = if vid < 0 || vid >= cur.len then cur else cur.set(vid, #some(x)) else #outOfBounds -> empty;
+  }.cur
+}
+
+/// Reads bound value [vid] (`get_val`).
+///
+/// ## Params
+/// - [vals]: Value slots.
+/// - [vid]: Value to read.
+///
+/// ## Returns
+/// The value, or `#err(#eval("unbound ValueId during ZIR interpretation"))`.
+get_val(vals: [OptRtVal], vid: ValueId) -> RtVal | #err(ThetaError) {
+  slot: OptRtVal = if vid < 0 || vid >= vals.len then #none else vals[vid] else #outOfBounds -> #none;
+  match slot { #none -> #err(eval_err("unbound ValueId during ZIR interpretation")), #some(v) -> v }
+}

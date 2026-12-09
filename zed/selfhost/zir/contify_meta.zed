@@ -1,0 +1,439 @@
+//! Euler-tour tail-lowering reachability index, remap/keypath metadata indices, and keypath remapping for
+//! contification rewrites.
+//!
+//! Mirrors: crates/zed-zir/src/contify_meta.rs (`TailReachIndex`, `compute_euler_tour`, `ContifyMetaIndex`,
+//! `remap_keypath`). The `impl Rewriter` methods (`is_contified_lambda_val`, `map_or_unit`, `peel_exit_*`,
+//! `copy_remap_if_present`, `queue_keypath_if_present`, `flush_keypaths_since`) and
+//! `RegionFinish::wrap_if_needed` live in `zir.contify_meta_rw`, which imports the rewriter state.
+
+import zir.contify_types.{
+  ContifyPlanEntry,
+  HostGroup,
+  LambdaInfo,
+  OptMemberGroup,
+  OptRegionId,
+  OptValueId,
+  PlannedContify,
+  TailCallSite,
+};
+
+import zir.contify_types_ops.{rid_idx, vid_idx};
+
+import zir.ir.{Node, Region, ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.keypath.{KeyStep, ValueKeyPath, keypath_from_steps, origin_synthetic};
+
+import zir.remap.{NodeRemapInfo};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{sort_dedup_ints};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// `O(R + E log E)` Euler-tour reachability index over the tail-lowering forest so the rewriter peels
+/// unreachable outer `ExitSpec` layers in `O(log E)` per query and lowers chained loops in `O(n)` total size.
+///
+/// ## Fields
+/// - [tail_tin]: Euler-tour entry timestamp per `RegionId`.
+/// - [tail_tout]: Euler-tour exit timestamp per `RegionId`.
+/// - [group_call_tins]: Sorted, deduplicated call-site entry timestamps per `group_id`.
+struct TailReachIndex { tail_tin: [int], tail_tout: [int], group_call_tins: [[int]] }
+
+/// Fast lookup tables for source remap and keypath annotations during rewrite.
+///
+/// ## Fields
+/// - [remap_by_node]: Map from source `NodeId` to index in `src.remaps`.
+/// - [keypath_by_val]: Map from source `ValueId` to index in `src.keypaths`.
+struct ContifyMetaIndex { remap_by_node: int ->? int, keypath_by_val: int ->? int }
+
+/// Optional [ValueKeyPath] returned by [remap_keypath].
+type OptValueKeyPath = #none | #some(ValueKeyPath);
+
+/// Appends [child] to `children[parent]` without creating an `RC=2` copy.
+local push_child(children: [[int]], parent: int, child: int) -> [[int]] {
+  empty_row: [int] = [];
+  empty_grid: [[int]] = [];
+  if parent < 0 || parent >= children.len { children } else {
+    row = children[parent] else #outOfBounds -> empty_row;
+    // Clear the slot first so `row` is uniquely owned and the push below runs in place.
+    cleared = children.set(parent, empty_row) else #outOfBounds -> empty_grid;
+    cleared.set(parent, row.push(child)) else #outOfBounds -> empty_grid
+  }
+}
+
+/// Runs one iterative Euler-tour DFS pass over unvisited roots (or all unvisited nodes on pass 1), updating
+/// `(tin, tout, visited, timer)`.
+local euler_pass(
+  children: [[int]],
+  has_parent: [bool],
+  roots_only: bool,
+  tin0: [int],
+  tout0: [int],
+  vis0: [bool],
+  timer0: int,
+) -> ([int], [int], [bool], int) {
+  n = children.len;
+  empty_ints: [int] = [];
+  empty_bools: [bool] = [];
+  res = loop start {
+    initial .tin = tin0;
+    initial .tout = tout0;
+    initial .vis = vis0;
+    initial .tm = timer0;
+    while start < n;
+    skip = (vis[start] else #outOfBounds -> false)
+      || roots_only && (has_parent[start] else #outOfBounds -> false);
+    if !skip {
+      dfs = loop {
+        initial .ti = tin;
+        initial .to = tout;
+        initial .vi = vis;
+        initial .t = tm;
+        initial sn: [int] = [start];
+        initial sl: [bool] = [false];
+        while sn.len > 0;
+        (sn1, u) = sn.pop() else #empty -> (empty_ints, 0);
+        (sl1, leaving) = sl.pop() else #empty -> (empty_bools, false);
+        if leaving {
+          to' = set_int(to, u, t);
+          sn' = sn1;
+          sl' = sl1;
+        } else if vi[u] else #outOfBounds -> false {
+          sn' = sn1;
+          sl' = sl1;
+        } else {
+          // Mark `u` visited before scanning its children so self-loops are skipped.
+          vi_marked = set_bool(vi, u, true);
+          vi' = vi_marked;
+          ti' = set_int(ti, u, t);
+          t' = t + 1;
+          kids = children[u] else #outOfBounds -> empty_ints;
+          // Push exit marker first, then unvisited children in reverse order.
+          pushed = loop k {
+            initial .nsn = sn1.push(u);
+            initial .nsl = sl1.push(true);
+            while k < kids.len;
+            c = kids[kids.len - 1 - k] else #outOfBounds -> -1;
+            if c >= 0 && !(vi_marked[c] else #outOfBounds -> false) {
+              nsn' = nsn.push(c);
+              nsl' = nsl.push(false);
+            };
+          };
+          sn' = pushed.nsn;
+          sl' = pushed.nsl;
+        };
+      };
+      tin' = dfs.ti;
+      tout' = dfs.to;
+      vis' = dfs.vi;
+      tm' = dfs.t;
+    };
+  };
+  (res.tin, res.tout, res.vis, res.tm)
+}
+
+/// Computes `(tin, tout)` Euler-tour timestamps over forest [children] in `O(R)`.
+///
+/// Mirrors `contify_meta::compute_euler_tour`.
+local compute_euler_tour(children: [[int]], has_parent: [bool]) -> ([int], [int]) {
+  n = children.len;
+  // Pass 0 visits root trees (`!has_parent`); pass 1 covers any disconnected cycle.
+  (tin1, tout1, vis1, tm1) = euler_pass(
+    children,
+    has_parent,
+    true,
+    fill_ints(n, 0),
+    fill_ints(n, 0),
+    fill_bools(n, false),
+    0,
+  );
+  (tin2, tout2, _vis2, _tm2) = euler_pass(children, has_parent, false, tin1, tout1, vis1, tm1);
+  (tin2, tout2)
+}
+
+/// Builds the tail-lowering forest `(children, has_parent)` for [tail_reach_build].
+local build_tail_forest(src: ZirModule, planned: PlannedContify) -> ([[int]], [bool]) {
+  r_count = src.regions.len;
+  empty_ints: [int] = [];
+  ch0 = loop i {
+    initial .acc: [[int]] = [];
+    while i < r_count;
+    acc' = acc.push(empty_ints);
+  }.acc;
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_pr: OptRegionId = #none;
+  // 1. Link tail-position `GammaBranch` and `ElseHandler` regions under their parent.
+  s1 = loop rid {
+    initial .ch = ch0;
+    initial .hp = fill_bools(r_count, false);
+    while rid < r_count;
+    reg = src.regions[rid] else #outOfBounds -> def_reg;
+    is_ge = reg.kind == #gammaBranch || reg.kind == #elseHandler;
+    if is_ge && (planned.flow.hierarchy.is_tail_region[rid] else #outOfBounds -> false) {
+      p = match planned.flow.hierarchy.parent_region[rid] else #outOfBounds -> def_pr {
+        #some(pid) -> pid,
+        #none -> -1,
+      };
+      if p >= 0 {
+        ch' = push_child(ch, rid_idx(p), rid);
+        hp' = set_bool(hp, rid, true);
+      };
+    };
+  };
+  // 2. Link contified lambda bodies under their call-site region or host-group region.
+  def_lam: LambdaInfo = LambdaInfo(
+    idx: 0,
+    node: 0,
+    owner_region: 0,
+    body: 0,
+    output_val: 0,
+    param_count: 0,
+    result_count: 0,
+  );
+  def_ent: ContifyPlanEntry = ContifyPlanEntry(node: 0, decision: #kept(#uncalled));
+  def_mg: OptMemberGroup = #none;
+  def_nd: Node = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_grp: HostGroup = HostGroup(
+    host_region: 0,
+    kind: #gammaJoin,
+    members: [],
+    slot_facts: [],
+    single_entry: #none,
+    has_direct_exit: false,
+  );
+  s2 = loop l_idx {
+    initial .ch = s1.ch;
+    initial .hp = s1.hp;
+    while l_idx < planned.flow.lambdas.len;
+    lam = planned.flow.lambdas[l_idx] else #outOfBounds -> def_lam;
+    b_i = rid_idx(lam.body);
+    ent = planned.plan.entries[l_idx] else #outOfBounds -> def_ent;
+    parent_r = match ent.decision {
+      #singleCall(site) -> if site >= 0 && site < src.nodes.len {
+        (src.nodes[site] else #outOfBounds -> def_nd).region
+      } else { -1 },
+      #kept(_) -> -1,
+      (#joinPoint(_) | #loopScc(_, _, _)) -> match planned.member_group[l_idx] else #outOfBounds -> def_mg {
+        #some(gid, _) -> (planned.groups[gid] else #outOfBounds -> def_grp).host_region,
+        #none -> -1,
+      },
+    };
+    if parent_r >= 0 {
+      ch' = push_child(ch, rid_idx(parent_r), b_i);
+      hp' = set_bool(hp, b_i, true);
+    };
+  };
+  (s2.ch, s2.hp)
+}
+
+/// Builds the [TailReachIndex] over [src] and [planned] in `O(R + E log E)`.
+///
+/// Mirrors `TailReachIndex::build`.
+tail_reach_build(src: ZirModule, planned: PlannedContify) -> TailReachIndex {
+  (children, has_parent) = build_tail_forest(src, planned);
+  (tail_tin, tail_tout) = compute_euler_tour(children, has_parent);
+  empty_ints: [int] = [];
+  empty_grid: [[int]] = [];
+  g_count = planned.groups.len;
+  gct0 = loop i {
+    initial .acc: [[int]] = [];
+    while i < g_count;
+    acc' = acc.push(empty_ints);
+  }.acc;
+  def_call: TailCallSite = TailCallSite(apply_node: 0, region: 0, caller: #func(0), target: 0);
+  def_mg: OptMemberGroup = #none;
+  gct1 = loop i {
+    initial .gct = gct0;
+    while i < planned.flow.tail_calls.len;
+    c = planned.flow.tail_calls[i] else #outOfBounds -> def_call;
+    gid = match planned.member_group[c.target] else #outOfBounds -> def_mg { #some(g, _) -> g, #none -> -1 };
+    if gid >= 0 && gid < gct.len {
+      t = tail_tin[rid_idx(c.region)] else #outOfBounds -> 0;
+      row = gct[gid] else #outOfBounds -> empty_ints;
+      // Clear the slot first so `row` is uniquely owned and the push below runs in place.
+      cleared = gct.set(gid, empty_ints) else #outOfBounds -> empty_grid;
+      gct' = cleared.set(gid, row.push(t)) else #outOfBounds -> empty_grid;
+    };
+  }.gct;
+  gct_sorted = loop i {
+    initial .out: [[int]] = [];
+    while i < gct1.len;
+    row = gct1[i] else #outOfBounds -> empty_ints;
+    out' = out.push(sort_dedup_ints(row));
+  }.out;
+  TailReachIndex(tail_tin:, tail_tout:, group_call_tins: gct_sorted)
+}
+
+/// Returns `true` iff region [rid] can reach any tail call targeting [gid] in `O(log E)`.
+///
+/// Mirrors `TailReachIndex::region_can_reach_group` via exact binary search.
+tail_reach_region_can_reach_group(idx: TailReachIndex, rid: RegionId, gid: int) -> bool {
+  lo = idx.tail_tin[rid_idx(rid)] else #outOfBounds -> 0;
+  hi = idx.tail_tout[rid_idx(rid)] else #outOfBounds -> 0;
+  empty_ints: [int] = [];
+  tins = idx.group_call_tins[gid] else #outOfBounds -> empty_ints;
+  // Binary search for the first timestamp `>= lo` (`partition_point(|t| t < lo)`).
+  pos = loop {
+    initial .l = 0;
+    initial r = tins.len;
+    while l < r;
+    mid = l + (r - l) div 2;
+    val = tins[mid] else #outOfBounds -> 0;
+    if val < lo {
+      l' = mid + 1;
+    } else {
+      r' = mid;
+    };
+  }.l;
+  pos < tins.len && (tins[pos] else #outOfBounds -> hi) < hi
+}
+
+/// Returns `true` iff any member of [src_gid] can reach a tail call to [target_gid].
+///
+/// Mirrors `TailReachIndex::group_can_reach_group`.
+tail_reach_group_can_reach_group(
+  idx: TailReachIndex,
+  planned: PlannedContify,
+  src_gid: int,
+  target_gid: int,
+) -> bool {
+  def_grp: HostGroup = HostGroup(
+    host_region: 0,
+    kind: #gammaJoin,
+    members: [],
+    slot_facts: [],
+    single_entry: #none,
+    has_direct_exit: false,
+  );
+  def_lam: LambdaInfo = LambdaInfo(
+    idx: 0,
+    node: 0,
+    owner_region: 0,
+    body: 0,
+    output_val: 0,
+    param_count: 0,
+    result_count: 0,
+  );
+  grp = planned.groups[src_gid] else #outOfBounds -> def_grp;
+  loop i {
+    initial .reach = false;
+    while i < grp.members.len && !reach;
+    m = grp.members[i] else #outOfBounds -> 0;
+    lam = planned.flow.lambdas[m] else #outOfBounds -> def_lam;
+    if tail_reach_region_can_reach_group(idx, lam.body, target_gid) {
+      reach' = true;
+    };
+  }.reach
+}
+
+/// Indexes source `remaps` and `keypaths` in `O(|remaps| + |keypaths|)` (zero work when empty).
+///
+/// Mirrors `ContifyMetaIndex::build`.
+meta_index_build(src: ZirModule) -> ContifyMetaIndex {
+  def_rm: NodeRemapInfo = NodeRemapInfo(
+    node: -1,
+    op: #group,
+    cert: #none,
+    lineage: #root,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  rm_map = loop i {
+    initial .tbl: int ->? int = Map();
+    while i < src.remaps.len;
+    info = src.remaps[i] else #outOfBounds -> def_rm;
+    tbl' = tbl.set(info.node, i);
+  }.tbl;
+  def_kp: ValueKeyPath = ValueKeyPath(
+    value: -1,
+    source: #none,
+    transform: #root,
+    keypath: keypath_from_steps([]),
+    origin: origin_synthetic(),
+  );
+  kp_map = loop i {
+    initial .tbl: int ->? int = Map();
+    while i < src.keypaths.len;
+    kp = src.keypaths[i] else #outOfBounds -> def_kp;
+    tbl' = tbl.set(kp.value, i);
+  }.tbl;
+  ContifyMetaIndex(remap_by_node: rm_map, keypath_by_val: kp_map)
+}
+
+/// Looks up the index in `src.remaps` for [old_node], or `#none`.
+meta_remap_index(idx: ContifyMetaIndex, old_node: NodeId) -> #none | #some(int) {
+  pos = idx.remap_by_node.get(old_node) else #notFound -> -1;
+  if pos < 0 then #none else #some(pos)
+}
+
+/// Looks up the index in `src.keypaths` for [old_val], or `#none`.
+meta_keypath_index(idx: ContifyMetaIndex, old_val: ValueId) -> #none | #some(int) {
+  pos = idx.keypath_by_val.get(old_val) else #notFound -> -1;
+  if pos < 0 then #none else #some(pos)
+}
+
+/// Remaps [src_kp] onto [new_val] using live [val_map] bindings, or returns `#none` if any upstream source or
+/// dynamic key dependency is unmapped.
+///
+/// Mirrors `contify_meta::remap_keypath`.
+remap_keypath(src_kp: ValueKeyPath, new_val: ValueId, val_map: [OptValueId]) -> OptValueKeyPath {
+  def_ov: OptValueId = #none;
+  (src_ok, new_source) = match src_kp.source {
+    #none -> (true, #none),
+    #some(old_src) -> {
+      si = vid_idx(old_src);
+      if si < 0 || si >= val_map.len { (false, #none) } else {
+        match val_map[si] else #outOfBounds -> def_ov {
+          #none -> (false, #none),
+          #some(mv) -> (true, #some(mv)),
+        }
+      }
+    },
+  };
+  if !src_ok { #none } else {
+    def_step: KeyStep = #rank(0);
+    sres = loop i {
+      initial .steps: [KeyStep] = [];
+      initial .ok = true;
+      while i < src_kp.keypath.steps.len && ok;
+      st = src_kp.keypath.steps[i] else #outOfBounds -> def_step;
+      match st {
+        #dynamicKey(old_dep) -> {
+          di = vid_idx(old_dep);
+          in_range = di >= 0 && di < val_map.len;
+          mapped: OptValueId = if in_range { val_map[di] else #outOfBounds -> def_ov } else { #none };
+          match mapped {
+            #none -> {
+              ok' = false;
+            },
+            #some(mv) -> {
+              steps' = steps.push(#dynamicKey(mv));
+            },
+          };
+        },
+        other -> {
+          steps' = steps.push(other);
+        },
+      };
+    };
+    if !sres.ok { #none } else {
+      #some(
+        ValueKeyPath(
+          value: new_val,
+          source: new_source,
+          transform: src_kp.transform,
+          keypath: keypath_from_steps(sres.steps),
+          origin: src_kp.origin,
+        ),
+      )
+    }
+  }
+}

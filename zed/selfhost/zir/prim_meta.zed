@@ -1,0 +1,339 @@
+//! Centralized metadata, codec tags, S-expression names, Perceus slot ownership rules, and allocation
+//! uniqueness flags for `PrimOp`.
+//!
+//! Mirrors: crates/zed-zir/src/prim_meta.rs verbatim in pure `SyntaxMode::DotAssign`. Reuse-layout queries
+//! live in `zir.prim_meta_reuse`.
+
+import zir.ir_ops.{PrimOp};
+
+import zir.prim_meta_ext.{PrimSimpleMeta, prim_ext_simple_meta, prim_from_ext_tag, prim_from_ext_text};
+
+/// Returns `(binary_tag, text_name)` for every payload-free [PrimOp], or `#none` for the six parameterized
+/// primitives (`#tupleGet`, `#atomWrap`, `#atomIs`, `#recordGet`, `#recordWith`, `#targetHasIntrinsic`).
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// [PrimSimpleMeta] or `#none`.
+prim_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
+  match op {
+    #add -> PrimSimpleMeta(tag: 0, name: "add"),
+    #sub -> PrimSimpleMeta(tag: 1, name: "sub"),
+    #mul -> PrimSimpleMeta(tag: 2, name: "mul"),
+    #div -> PrimSimpleMeta(tag: 3, name: "div"),
+    #mod -> PrimSimpleMeta(tag: 4, name: "mod"),
+    #neg -> PrimSimpleMeta(tag: 5, name: "neg"),
+    #abs -> PrimSimpleMeta(tag: 6, name: "abs"),
+    #pow -> PrimSimpleMeta(tag: 7, name: "pow"),
+    #eq -> PrimSimpleMeta(tag: 8, name: "eq"),
+    #ne -> PrimSimpleMeta(tag: 9, name: "ne"),
+    #lt -> PrimSimpleMeta(tag: 10, name: "lt"),
+    #le -> PrimSimpleMeta(tag: 11, name: "le"),
+    #gt -> PrimSimpleMeta(tag: 12, name: "gt"),
+    #ge -> PrimSimpleMeta(tag: 13, name: "ge"),
+    #and -> PrimSimpleMeta(tag: 14, name: "and"),
+    #or -> PrimSimpleMeta(tag: 15, name: "or"),
+    #not -> PrimSimpleMeta(tag: 16, name: "not"),
+    #xor -> PrimSimpleMeta(tag: 17, name: "xor"),
+    #bitAnd -> PrimSimpleMeta(tag: 18, name: "bit-and"),
+    #bitOr -> PrimSimpleMeta(tag: 19, name: "bit-or"),
+    #bitXor -> PrimSimpleMeta(tag: 20, name: "bit-xor"),
+    #bitNot -> PrimSimpleMeta(tag: 21, name: "bit-not"),
+    #shl -> PrimSimpleMeta(tag: 22, name: "shl"),
+    #shr -> PrimSimpleMeta(tag: 23, name: "shr"),
+    #tupleMake -> PrimSimpleMeta(tag: 24, name: "tuple-make"),
+    #arrayMake -> PrimSimpleMeta(tag: 26, name: "array-make"),
+    #arrayGet -> PrimSimpleMeta(tag: 27, name: "array-get"),
+    #arrayLen -> PrimSimpleMeta(tag: 28, name: "array-len"),
+    #arraySlice -> PrimSimpleMeta(tag: 29, name: "array-slice"),
+    #atomTag -> PrimSimpleMeta(tag: 31, name: "atom-tag"),
+    #atomPayload -> PrimSimpleMeta(tag: 32, name: "atom-payload"),
+    #recordMake -> PrimSimpleMeta(tag: 34, name: "record-make"),
+    #isAnyAtom -> PrimSimpleMeta(tag: 37, name: "is-any-atom"),
+    #arrayPush -> PrimSimpleMeta(tag: 38, name: "array-push"),
+    #arrayPop -> PrimSimpleMeta(tag: 39, name: "array-pop"),
+    #arraySet -> PrimSimpleMeta(tag: 40, name: "array-set"),
+    #arrayConcat -> PrimSimpleMeta(tag: 41, name: "array-concat"),
+    #mapMake -> PrimSimpleMeta(tag: 42, name: "map-make"),
+    #mapGet -> PrimSimpleMeta(tag: 43, name: "map-get"),
+    #mapSet -> PrimSimpleMeta(tag: 44, name: "map-set"),
+    #mapRemove -> PrimSimpleMeta(tag: 45, name: "map-remove"),
+    #mapLen -> PrimSimpleMeta(tag: 46, name: "map-len"),
+    #mapContains -> PrimSimpleMeta(tag: 47, name: "map-contains"),
+    #mapKeys -> PrimSimpleMeta(tag: 48, name: "map-keys"),
+    #mapValues -> PrimSimpleMeta(tag: 49, name: "map-values"),
+    other -> prim_ext_simple_meta(other),
+  }
+}
+
+/// Core table of payload-free `PrimOp` entries for wire tags `0..=49`.
+local base_op_table() -> [PrimOp | #none] {
+  [
+    #add,
+    #sub,
+    #mul,
+    #div,
+    #mod,
+    #neg,
+    #abs,
+    #pow,
+    #eq,
+    #ne,
+    #lt,
+    #le,
+    #gt,
+    #ge,
+    #and,
+    #or,
+    #not,
+    #xor,
+    #bitAnd,
+    #bitOr,
+    #bitXor,
+    #bitNot,
+    #shl,
+    #shr,
+    #tupleMake,
+    #none,
+    #arrayMake,
+    #arrayGet,
+    #arrayLen,
+    #arraySlice,
+    #none,
+    #atomTag,
+    #atomPayload,
+    #none,
+    #recordMake,
+    #none,
+    #none,
+    #isAnyAtom,
+    #arrayPush,
+    #arrayPop,
+    #arraySet,
+    #arrayConcat,
+    #mapMake,
+    #mapGet,
+    #mapSet,
+    #mapRemove,
+    #mapLen,
+    #mapContains,
+    #mapKeys,
+    #mapValues,
+  ]
+}
+
+/// Core S-expression name table aligned with wire tags `0..=49` (parameterized slots are `""`).
+local base_name_table() -> [Utf8String] {
+  [
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "mod",
+    "neg",
+    "abs",
+    "pow",
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "and",
+    "or",
+    "not",
+    "xor",
+    "bit-and",
+    "bit-or",
+    "bit-xor",
+    "bit-not",
+    "shl",
+    "shr",
+    "tuple-make",
+    "",
+    "array-make",
+    "array-get",
+    "array-len",
+    "array-slice",
+    "",
+    "atom-tag",
+    "atom-payload",
+    "",
+    "record-make",
+    "",
+    "",
+    "is-any-atom",
+    "array-push",
+    "array-pop",
+    "array-set",
+    "array-concat",
+    "map-make",
+    "map-get",
+    "map-set",
+    "map-remove",
+    "map-len",
+    "map-contains",
+    "map-keys",
+    "map-values",
+  ]
+}
+
+/// Decodes a payload-free [PrimOp] from its binary wire [tag] in `O(1)`.
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// Matching [PrimOp], or `#none`.
+prim_from_simple_tag(tag: int) -> PrimOp | #none {
+  if tag < 0 { #none } else if tag <= 49 {
+    tbl = base_op_table();
+    tbl[tag] else #outOfBounds -> #none
+  } else { prim_from_ext_tag(tag) }
+}
+
+/// Decodes a payload-free [PrimOp] from its canonical S-expression [name].
+///
+/// ## Params
+/// - [name]: S-expression operator token.
+///
+/// ## Returns
+/// Matching [PrimOp], or `#none`.
+prim_from_simple_text(name: Utf8String) -> PrimOp | #none {
+  if name == "" { #none } else {
+    names = base_name_table();
+    idx = loop i {
+      initial .found = -1;
+      while i < names.len && found < 0;
+      if (names[i] else #outOfBounds -> "") == name {
+        found' = i;
+      };
+    }.found;
+    if idx >= 0 { prim_from_simple_tag(idx) } else { prim_from_ext_text(name) }
+  }
+}
+
+/// Returns `true` when operand [slot] of [op] transfers ownership (`Owned`) into the result or copy-on-write
+/// persistent collection root.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+/// - [slot]: Zero-based operand slot index.
+///
+/// ## Returns
+/// `true` iff slot [slot] is consumed `Owned`.
+prim_consumes_slot(op: PrimOp, slot: int) -> bool {
+  match op {
+    #tupleMake -> true,
+    #arrayMake -> true,
+    #atomWrap(_) -> true,
+    #recordMake -> true,
+    #recordWith(_) -> true,
+    #arrayPush -> true,
+    #arrayPop -> true,
+    #arrayConcat -> true,
+    #mapMake -> true,
+    #mapSet -> true,
+    #setMake -> true,
+    #setInsert -> true,
+    #arraySet -> slot == 0 || slot == 2,
+    #boxAllocZeroed -> slot >= 1,
+    #writeHoleSlot -> slot == 2,
+    #mapRemove -> slot == 0,
+    #setRemove -> slot == 0,
+    _ -> false,
+  }
+}
+
+/// Strict allowlist of `(op, slot)` pairs whose runtime execution never retains a heap reference to operand
+/// [slot] in its result (`rc(slot)` unchanged).
+///
+/// Excludes `#add` (handled type-awarely), `#mapGet` key slot `1`, and retaining slice/collection ops.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+/// - [slot]: Zero-based input slot index.
+///
+/// ## Returns
+/// `true` iff `(op, slot)` is a non-retaining read.
+prim_is_non_retaining_read(op: PrimOp, slot: int) -> bool {
+  match op {
+    #sub -> true,
+    #mul -> true,
+    #div -> true,
+    #mod -> true,
+    #neg -> true,
+    #abs -> true,
+    #pow -> true,
+    #eq -> true,
+    #ne -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    #and -> true,
+    #or -> true,
+    #not -> true,
+    #xor -> true,
+    #bitAnd -> true,
+    #bitOr -> true,
+    #bitXor -> true,
+    #bitNot -> true,
+    #shl -> true,
+    #shr -> true,
+    #arrayLen -> true,
+    #mapLen -> true,
+    #setLen -> true,
+    #bytesLen -> true,
+    #strFromCodepoint -> true,
+    #strCharAt -> true,
+    #strByteAt -> true,
+    #strLen -> true,
+    #strByteLen -> true,
+    #strBytes -> true,
+    #strFromBytes -> true,
+    #castToInt -> true,
+    #castToF64 -> true,
+    #castToF32 -> true,
+    #castToStr -> true,
+    #castF32ToStr -> true,
+    #strCodepoints -> true,
+    #strSplit -> true,
+    #strLower -> true,
+    #strUpper -> true,
+    #strTrim -> true,
+    #rangeLen -> true,
+    #mapContains -> true,
+    #setContains -> true,
+    #rangeContains -> true,
+    #bytesGet -> true,
+    #rangeGet -> true,
+    #tupleGet(_) -> true,
+    #arrayGet -> true,
+    #recordGet(_) -> true,
+    #atomPayload -> true,
+    #atomTag -> true,
+    #atomIs(_) -> true,
+    #isAnyAtom -> true,
+    #mapGet -> slot == 0,
+    #arraySet -> slot == 1,
+    #mapRemove -> slot == 1,
+    #setRemove -> slot == 1,
+    _ -> false,
+  }
+}
+
+/// Strict allowlist of [PrimOp] constructors that unconditionally allocate a fresh unaliased heap value.
+prim_produces_unique(op: PrimOp) -> bool {
+  match op {
+    #tupleMake -> true,
+    #arrayMake -> true,
+    #atomWrap(_) -> true,
+    #recordMake -> true,
+    #mapMake -> true,
+    #setMake -> true,
+    #boxAllocZeroed -> true,
+    _ -> false,
+  }
+}

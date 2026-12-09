@@ -1,0 +1,62 @@
+//! Converts integer-keyed patch inputs into the ordered maps and sets used by the reference evaluator.
+//!
+//! Mirrors the BTreeMap and BTreeSet inputs in crates/zed-zir/src/patch_eval.rs. Keys are strictly increasing
+//! after conversion. Ordered input takes one linear scan. Unordered input takes O(n log n).
+//!
+//! Mirrors: crates/zed-zir/src/patch_eval.rs
+
+import zir.patch_eval.val.{EvalMapEntry};
+
+/// Collects map entries in increasing integer-key order. A repeated key takes its last supplied value.
+///
+/// ## Params
+/// - [entries]: entries supplied to the patch evaluator.
+///
+/// ## Returns
+/// The entries in Rust map iteration order with one value per key.
+ordered_map_entries(entries: [EvalMapEntry]) -> [EvalMapEntry] {
+  // The linear fast path preserves the sorted merge cost for an already ordered base.
+  missing = EvalMapEntry(key: 0, val: #intVal(0));
+  ordered = loop i {
+    initial .ok = true;
+    while i + 1 < entries.len && ok;
+    left = entries[i] else #outOfBounds -> missing;
+    right = entries[i + 1] else #outOfBounds -> missing;
+    ok' = left.key < right.key;
+  }.ok;
+  if ordered { entries } else {
+    // Map overwrites in insertion order and enumerates values in integer-key order.
+    by_key = loop i {
+      initial .table: Map(int, EvalMapEntry) = Map();
+      while i < entries.len;
+      e = entries[i] else #outOfBounds -> missing;
+      table' = table.set(e.key, e);
+    }.table;
+    by_key.values()
+  }
+}
+
+/// Collects divergent base-function keys into increasing order and merges repeated keys.
+///
+/// ## Params
+/// - [keys]: keys whose base function diverges if evaluated.
+///
+/// ## Returns
+/// Unique keys in Rust set iteration order for subsequent binary searches.
+ordered_divergent_keys(keys: [int]) -> [int] {
+  // Compare adjacent keys so an empty or already ordered set needs no extra storage.
+  ordered = loop i {
+    initial .ok = true;
+    while i + 1 < keys.len && ok;
+    ok' = (keys[i] else #outOfBounds -> 0) < (keys[i + 1] else #outOfBounds -> 0);
+  }.ok;
+  if ordered { keys } else {
+    // Only membership matters. Repeated insertions share one key.
+    distinct = loop i {
+      initial .table: Map(int, bool) = Map();
+      while i < keys.len;
+      table' = table.set(keys[i] else #outOfBounds -> 0, true);
+    }.table;
+    distinct.keys()
+  }
+}

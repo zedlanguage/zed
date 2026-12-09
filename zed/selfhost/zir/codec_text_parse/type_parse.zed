@@ -1,0 +1,364 @@
+//! Iterative S-expression parser for [ZirType] with an explicit frame stack (no call-stack recursion).
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_parse.rs (`check_type_depth`, `parse_zir_type`, `AttachResult`,
+//! `attach_parsed_type`, `parse_one_type_step`). Nesting deeper than `MAX_TYPE_DEPTH` fails with
+//! `#typeTooDeep(offset, max)`.
+
+import zir.codec_bin_dec_reader.{max_type_depth};
+
+import zir.codec_text_lex.{
+  TextLexer,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_peek_byte,
+  text_lexer_peek_lparen,
+  text_lexer_peek_rparen,
+  text_lexer_pos,
+};
+
+import zir.codec_text_lex_ext.{text_lexer_next_string};
+
+import zir.codec_text_parse.frames.{OptZirType, TypeFrame, expect_head, finish_rparen_frame};
+
+import zir.error.{CodecError};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+/// Outcome of attaching a finished type to the frame on top of the stack.
+///
+/// ## Variants
+/// - [#done]: The stack was empty, so the type is the whole expression.
+/// - [#nextPending]: A fixed-arity frame closed and produced a new finished type to attach next.
+/// - [#consumed]: The type was stored in the open frame on top of the stack.
+type AttachResult = #done(TextLexer, ZirType)
+  | #nextPending(TextLexer, [TypeFrame], ZirType)
+  | #consumed(TextLexer, [TypeFrame]);
+
+/// Parser state after one step: lexer, interner, frame stack, and the finished type waiting to be attached.
+type TypeStep = (TextLexer, StringInterner, [TypeFrame], OptZirType);
+
+/// Fails with `#typeTooDeep(offset, max)` when the frame stack is deeper than `max_type_depth()`.
+///
+/// ## Params
+/// - [lex]: Lexer used for the error offset.
+/// - [depth]: Current frame stack length.
+///
+/// ## Returns
+/// `#ok`, or `#err(#typeTooDeep(...))`.
+check_type_depth(lex: TextLexer, depth: int) -> #ok | #err(CodecError) {
+  if depth > max_type_depth() { #err(#typeTooDeep(text_lexer_pos(lex), max_type_depth())) } else { #ok }
+}
+
+/// Parses one [ZirType] S-expression.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the type.
+/// - [interner]: Interner receiving atom, state, and record field names.
+///
+/// ## Returns
+/// `(lexer, interner, type)`, or `#err(CodecError)`.
+parse_zir_type(lex: TextLexer, interner: StringInterner) -> (TextLexer, StringInterner, ZirType)
+  | #err(CodecError) {
+  empty: [TypeFrame] = [];
+  match parse_one_type_step_checked(lex, interner, empty) {
+    #err(e) -> #err(e),
+    (l0, i0, s0, p0) -> {
+      res = loop {
+        initial .cur = l0;
+        initial .it = i0;
+        initial .stack = s0;
+        initial .pending = p0;
+        initial .done = false;
+        initial .ok = true;
+        initial .out: ZirType = #unknown;
+        initial .err_val: CodecError = #invalidMagic;
+        while !done && ok;
+        match parse_type_loop_step(cur, it, stack, pending) {
+          #err(e) -> {
+            ok' = false;
+            err_val' = e;
+          },
+          #finished(l1, i1, ty) -> {
+            cur' = l1;
+            it' = i1;
+            out' = ty;
+            done' = true;
+          },
+          (l1, i1, s1, p1) -> {
+            cur' = l1;
+            it' = i1;
+            stack' = s1;
+            pending' = p1;
+          },
+        };
+      };
+      if res.ok { (res.cur, res.it, res.out) } else { #err(res.err_val) }
+    },
+  }
+}
+
+/// Runs one iteration of the [parse_zir_type] loop.
+///
+/// ## Params
+/// - [lex]: Lexer cursor.
+/// - [it]: Interner.
+/// - [stack]: Open frames.
+/// - [pending]: Finished type waiting to be attached, if any.
+///
+/// ## Returns
+/// The next parser state, `#finished(lexer, interner, type)` when the expression is complete, or
+/// `#err(CodecError)`.
+local parse_type_loop_step(
+  lex: TextLexer,
+  it: StringInterner,
+  stack: [TypeFrame],
+  pending: OptZirType,
+) -> TypeStep | #finished(TextLexer, StringInterner, ZirType) | #err(CodecError) {
+  match pending {
+    #some(ty) -> match attach_parsed_type(lex, stack, ty) {
+      #err(e) -> #err(e),
+      #done(l1, done_ty) -> #finished(l1, it, done_ty),
+      #nextPending(l1, s1, next_ty) -> (l1, it, s1, #some(next_ty)),
+      #consumed(l1, s1) -> parse_after_attach(l1, it, s1),
+    },
+    #none -> parse_after_attach(lex, it, stack),
+  }
+}
+
+/// Pops the top frame and either closes it on `)`, opens the next record field, or parses its next element.
+///
+/// ## Params
+/// - [lex]: Lexer cursor.
+/// - [it]: Interner.
+/// - [stack]: Open frames.
+///
+/// ## Returns
+/// The next parser state, or `#err(CodecError)` (`incomplete type expression` on an empty stack).
+local parse_after_attach(lex: TextLexer, it: StringInterner, stack: [TypeFrame]) -> TypeStep
+  | #err(CodecError) {
+  match stack.pop() {
+    #empty -> #err(text_lexer_err(lex, "incomplete type expression")),
+    (rest, top) -> {
+      (l1, is_rp) = text_lexer_peek_rparen(lex);
+      if is_rp {
+        match text_lexer_expect_rparen(l1) {
+          #err(e) -> #err(e),
+          l2 -> match finish_rparen_frame(l2, top, rest) {
+            #err(e) -> #err(e),
+            (l3, s3, p3) -> (l3, it, s3, p3),
+          },
+        }
+      } else {
+        match top {
+          #record(fields) -> match text_lexer_expect_lparen(l1) {
+            #err(e) -> #err(e),
+            l2 -> match text_lexer_next_string(l2) {
+              #err(e) -> #err(e),
+              (l3, name_str) -> {
+                (i2, name) = interner_intern(it, name_str);
+                parse_one_type_step_checked(l3, i2, rest.push(#record(fields)).push(#recordField(name)))
+              },
+            },
+          },
+          other -> parse_one_type_step_checked(l1, it, rest.push(other)),
+        }
+      }
+    },
+  }
+}
+
+/// Attaches the finished type [ty] to the frame on top of [stack].
+///
+/// ## Params
+/// - [lex]: Lexer cursor.
+/// - [stack]: Open frames.
+/// - [ty]: Finished type.
+///
+/// ## Returns
+/// An [AttachResult], or `#err(CodecError)` when a record frame receives a bare type.
+local attach_parsed_type(lex: TextLexer, stack: [TypeFrame], ty: ZirType) -> AttachResult | #err(CodecError) {
+  match stack.pop() {
+    #empty -> #done(lex, ty),
+    (rest, top) -> match top {
+      #tuple(v) -> #consumed(lex, rest.push(#tuple(v.push(ty)))),
+      #union(v) -> #consumed(lex, rest.push(#union(v.push(ty)))),
+      #fnParams(v) -> #consumed(lex, rest.push(#fnParams(v.push(ty)))),
+      #fnResults(params, results) -> #consumed(lex, rest.push(#fnResults(params, results.push(ty)))),
+      #unary(kind) -> match text_lexer_expect_rparen(lex) {
+        #err(e) -> #err(e),
+        l1 -> {
+          wrapped: ZirType = match kind { #array -> #array(ty), #set -> #set(ty), #range -> #range(ty) };
+          #nextPending(l1, rest, wrapped)
+        },
+      },
+      #map(slot) -> match slot {
+        #some(k) -> match text_lexer_expect_rparen(lex) {
+          #err(e) -> #err(e),
+          l1 -> #nextPending(l1, rest, #map(k, ty)),
+        },
+        #none -> #consumed(lex, rest.push(#map(#some(ty)))),
+      },
+      #recordField(name) -> match text_lexer_expect_rparen(lex) {
+        #err(e) -> #err(e),
+        l1 -> #consumed(l1, attach_record_field(rest, name, ty)),
+      },
+      #record(_) -> #err(text_lexer_err(lex, "expected `(\"field\" type)` inside `(record ...)`")),
+    },
+  }
+}
+
+/// Appends field `(name, ty)` to the record frame on top of [stack]; leaves [stack] unchanged otherwise.
+///
+/// ## Params
+/// - [stack]: Frames below the closed record field.
+/// - [name]: Field name.
+/// - [ty]: Field type.
+local attach_record_field(stack: [TypeFrame], name: SymId, ty: ZirType) -> [TypeFrame] {
+  match stack.pop() {
+    #empty -> stack,
+    (rest, top) -> match top {
+      #record(fields) -> rest.push(#record(fields.push(ZirRecordField(field: name, ty:)))),
+      other -> rest.push(other),
+    },
+  }
+}
+
+/// Runs [parse_one_type_step] and then [check_type_depth] on the resulting stack.
+///
+/// ## Params
+/// - [lex]: Lexer cursor.
+/// - [it]: Interner.
+/// - [stack]: Open frames.
+local parse_one_type_step_checked(lex: TextLexer, it: StringInterner, stack: [TypeFrame]) -> TypeStep
+  | #err(CodecError) {
+  match parse_one_type_step(lex, it, stack) {
+    #err(e) -> #err(e),
+    (l1, i1, s1, p1) -> match check_type_depth(l1, s1.len) { #err(e) -> #err(e), #ok -> (l1, i1, s1, p1) },
+  }
+}
+
+/// Maps a primitive type keyword to its [ZirType].
+///
+/// ## Params
+/// - [tok]: Keyword atom.
+local prim_type_from_atom(tok: Utf8String) -> ZirType | #none {
+  match tok {
+    "unknown" -> #unknown,
+    "unit" -> #unit,
+    "bool" -> #bool,
+    "int" -> #int,
+    "rat" -> #rat,
+    "f64" -> #f64,
+    "f32" -> #f32,
+    "str" -> #str,
+    "bytes" -> #bytes,
+    _ -> #none,
+  }
+}
+
+/// Parses a primitive type atom, or opens one compound frame on [stack].
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the type.
+/// - [it]: Interner.
+/// - [stack]: Open frames.
+///
+/// ## Returns
+/// `(lexer, interner, stack, pending)`: `pending` is the finished leaf type, or `#none` when a frame was
+/// pushed.
+local parse_one_type_step(lex: TextLexer, it: StringInterner, stack: [TypeFrame]) -> TypeStep
+  | #err(CodecError) {
+  (l0, is_lp) = text_lexer_peek_lparen(lex);
+  if !is_lp {
+    match text_lexer_next_atom(l0) {
+      #err(e) -> #err(e),
+      (l1, tok) -> match prim_type_from_atom(tok) {
+        #none -> #err(text_lexer_err(l1, "unknown primitive type `" ++ tok ++ "`")),
+        ty -> (l1, it, stack, #some(ty)),
+      },
+    }
+  } else {
+    match text_lexer_expect_lparen(l0) {
+      #err(e) -> #err(e),
+      l1 -> match text_lexer_next_atom(l1) {
+        #err(e) -> #err(e),
+        (l2, head) -> parse_compound_head(l2, it, stack, head),
+      },
+    }
+  }
+}
+
+/// Handles the head keyword of a compound type after its `(`.
+///
+/// ## Params
+/// - [lex]: Lexer after the head keyword.
+/// - [it]: Interner.
+/// - [stack]: Open frames.
+/// - [head]: Head keyword (`atom`, `state`, `tuple`, `array`, `set`, `range`, `map`, `union`, `record`,
+///   `fn`).
+local parse_compound_head(
+  lex: TextLexer,
+  it: StringInterner,
+  stack: [TypeFrame],
+  head: Utf8String,
+) -> TypeStep | #err(CodecError) {
+  no_tys: [ZirType] = [];
+  no_fields: [ZirRecordField] = [];
+  match head {
+    "atom" -> parse_atom_type(lex, it, stack),
+    "state" -> match text_lexer_next_string(lex) {
+      #err(e) -> #err(e),
+      (l1, s) -> match text_lexer_expect_rparen(l1) {
+        #err(e) -> #err(e),
+        l2 -> {
+          (i2, sym) = interner_intern(it, s);
+          (l2, i2, stack, #some(#state(sym)))
+        },
+      },
+    },
+    "tuple" -> (lex, it, stack.push(#tuple(no_tys)), #none),
+    "array" -> (lex, it, stack.push(#unary(#array)), #none),
+    "set" -> (lex, it, stack.push(#unary(#set)), #none),
+    "range" -> (lex, it, stack.push(#unary(#range)), #none),
+    "map" -> (lex, it, stack.push(#map(#none)), #none),
+    "union" -> (lex, it, stack.push(#union(no_tys)), #none),
+    "record" -> (lex, it, stack.push(#record(no_fields)), #none),
+    "fn" -> match expect_head(lex, "params") {
+      #err(e) -> #err(e),
+      l1 -> (l1, it, stack.push(#fnParams(no_tys)), #none),
+    },
+    other -> #err(text_lexer_err(lex, "unknown compound type `" ++ other ++ "`")),
+  }
+}
+
+/// Parses the body of `(atom "name")` or `(atom any)` after the `atom` keyword, including the closing `)`.
+///
+/// ## Params
+/// - [lex]: Lexer after `atom`.
+/// - [it]: Interner.
+/// - [stack]: Open frames (unchanged).
+local parse_atom_type(lex: TextLexer, it: StringInterner, stack: [TypeFrame]) -> TypeStep | #err(CodecError) {
+  (l0, ob) = text_lexer_peek_byte(lex);
+  is_quote = match ob { #some(b) -> b == 34, #none -> false };
+  parsed: (TextLexer, StringInterner, ZirType) | #err(CodecError) = if is_quote {
+    match text_lexer_next_string(l0) {
+      #err(e) -> #err(e),
+      (l1, s) -> {
+        (i1, sym) = interner_intern(it, s);
+        (l1, i1, #atomSym(sym))
+      },
+    }
+  } else { match text_lexer_expect_kw(l0, "any") { #err(e) -> #err(e), l1 -> (l1, it, #atomAny) } };
+  match parsed {
+    #err(e) -> #err(e),
+    (l2, i2, ty) -> match text_lexer_expect_rparen(l2) {
+      #err(e) -> #err(e),
+      l3 -> (l3, i2, stack, #some(ty)),
+    },
+  }
+}

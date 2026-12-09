@@ -1,0 +1,169 @@
+//! Strictly iterative machine-word representation and Perceus RC necessity classifier over `ZirType` and
+//! `DomainSummary`.
+//!
+//! Mirrors: crates/zed-zir/src/facts.rs lines 376..475 (`ZirType::value_repr`, `EdgeFact::value_repr`,
+//! `EdgeFact::needs_rc`).
+
+import zir.facts.{
+  DomainSummary,
+  EdgeFact,
+  OptDomainSummary,
+  ValueRepr,
+  ZirType,
+  value_repr_needs_rc,
+  value_repr_union,
+};
+
+import num.int.{I64_MAX, I64_MIN};
+
+/// Returns `true` iff closed range `[lo, hi]` fits inside signed 64-bit `i64`.
+///
+/// ## Params
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// `true` when `-2^63 <= lo` and `hi <= 2^63 - 1`.
+local range_fits_machine_word(lo: int, hi: int) -> bool {
+  lo >= I64_MIN && hi <= I64_MAX
+}
+
+/// Returns `true` iff every inhabitant of [dom] fits inside an inline signed `i64`.
+///
+/// Matches `crates/zed-zir/src/facts.rs::int_domain_fits_machine_word` verbatim: values outside
+/// `[-2^63, 2^63 - 1]` are heap-allocated big integers and must remain reference-counted.
+///
+/// ## Params
+/// - [dom]: Domain refinement summary.
+///
+/// ## Returns
+/// `true` when inline machine-word unboxing is sound.
+int_domain_fits_machine_word(dom: DomainSummary) -> bool {
+  // Bottom domain is trivially unboxed; otherwise inspect interval, singleton congruence, or finite set.
+  if dom.is_bottom { true } else {
+    iv_ok = match dom.interval {
+      #none -> false,
+      iv -> match iv.lo {
+        #none -> false,
+        #some(lo) -> match iv.hi { #none -> false, #some(hi) -> range_fits_machine_word(lo, hi) },
+      },
+    };
+    if iv_ok { true } else {
+      cong_ok = match dom.congruence {
+        #none -> false,
+        c -> c.modulus == 0 && range_fits_machine_word(c.rem, c.rem),
+      };
+      if cong_ok { true } else {
+        match dom.finite_set {
+          #none -> false,
+          #some(vals) -> if vals.len == 0 { false } else {
+            // Verify every finite-set element fits in signed `i64`.
+            lo_w = I64_MIN;
+            hi_w = I64_MAX;
+            loop i {
+              initial .ok = true;
+              while i < vals.len && ok;
+              v = vals[i] else #outOfBounds -> 0;
+              if v < lo_w || v > hi_w {
+                ok' = false;
+              };
+            }.ok
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Pushes all union arm types in [arms] onto explicit worklist [stk].
+///
+/// ## Params
+/// - [stk]: Current iterative type stack.
+/// - [arms]: Union arm types to explore.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_type_arms(stk: [ZirType], arms: [ZirType]) -> [ZirType] {
+  // Push sequentially so iterative DFS covers nested unions with zero native recursion.
+  loop i {
+    initial .out = stk;
+    while i < arms.len;
+    t = arms[i] else #outOfBounds -> #unknown;
+    out' = out.push(t);
+  }.out
+}
+
+/// Classifies the runtime [ValueRepr] of [ty] iteratively (zero native recursion) with optional integer
+/// [domain] for machine-word unboxing checks.
+///
+/// ## Params
+/// - [ty]: Static ZIR type.
+/// - [domain]: Optional integer domain refinement summary.
+///
+/// ## Returns
+/// Exact [ValueRepr] (`#unboxedScalar`, `#heapRc`, or `#mixed`).
+zir_type_value_repr(ty: ZirType, domain: OptDomainSummary) -> ValueRepr {
+  // Precompute whether `domain` proves inline 64-bit signed integer fit.
+  int_scalar = match domain { #none -> false, dom -> int_domain_fits_machine_word(dom) };
+  empty_stk: [ZirType] = [];
+  res = loop {
+    initial stk: [ZirType] = [ty];
+    initial has_acc = false;
+    initial .acc: ValueRepr = #unboxedScalar;
+    while stk.len > 0 && !(has_acc && acc == #mixed);
+    (rest, cur) = stk.pop() else #empty -> (empty_stk, #unknown);
+    match cur {
+      #union(arms) -> {
+        stk' = push_type_arms(rest, arms);
+      },
+      _ -> {
+        part: ValueRepr = match cur {
+          #unit -> #unboxedScalar,
+          #bool -> #unboxedScalar,
+          #f64 -> #unboxedScalar,
+          #f32 -> #unboxedScalar,
+          #state(_) -> #unboxedScalar,
+          #atomSym(_) -> #unboxedScalar,
+          #int -> if int_scalar then #unboxedScalar else #mixed,
+          #rat -> #heapRc,
+          #str -> #heapRc,
+          #bytes -> #heapRc,
+          #tuple(_) -> #heapRc,
+          #record(_) -> #heapRc,
+          #array(_) -> #heapRc,
+          #map(_, _) -> #heapRc,
+          #set(_) -> #heapRc,
+          #range(_) -> #heapRc,
+          #func(_, _) -> #heapRc,
+          _ -> #mixed,
+        };
+        stk' = rest;
+        acc' = if has_acc then value_repr_union(acc, part) else part;
+        has_acc' = true;
+      },
+    };
+  };
+  res.acc
+}
+
+/// Classifies the runtime [ValueRepr] of [fact].
+///
+/// ## Params
+/// - [fact]: Edge fact to inspect.
+///
+/// ## Returns
+/// Exact [ValueRepr].
+edge_fact_value_repr(fact: EdgeFact) -> ValueRepr {
+  zir_type_value_repr(fact.ty, fact.domain)
+}
+
+/// Returns `true` iff values carrying [fact] require Perceus RC operations.
+///
+/// ## Params
+/// - [fact]: Edge fact to inspect.
+///
+/// ## Returns
+/// `true` when [edge_fact_value_repr] is `#heapRc` or `#mixed`.
+edge_fact_needs_rc(fact: EdgeFact) -> bool {
+  value_repr_needs_rc(edge_fact_value_repr(fact))
+}

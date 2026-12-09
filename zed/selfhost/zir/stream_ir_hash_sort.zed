@@ -1,0 +1,438 @@
+//! Iterative $O(n \log n)$ merge-sort and binary min-heap utilities for canonical cyclic SCC hashing
+//! (`zed/selfhost/zir/stream_ir_hash_sort.zed`).
+//!
+//! Supports `stream_ir_hash_part.zed` and `stream_ir_hash_scc.zed` (mirroring the
+//! `BinaryHeap<Reverse<usize>>` and `sort_unstable_by_key` primitives in
+//! `crates/zed-zir/src/stream_ir_hash_scc.rs`) with strictly iterative, zero-recursion, linear-ownership
+//! array updates.
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_hash_scc.rs
+
+import hash.digest.{Digest, digest_cmp};
+
+import zir.stream_ir_hash_ops.{zero_digest};
+
+import ds.id.{set_int};
+
+import zir.arr.{get_int};
+
+/// Intra-SCC incoming edges for one SCC-local vertex (`-1` marks an absent or external input slot).
+///
+/// ## Fields
+/// - [src0]: SCC-local source index on input slot `0` (or `-1`).
+/// - [src1]: SCC-local source index on input slot `1` (or `-1`).
+struct SccInEdges { src0: int, src1: int }
+
+/// One intra-SCC outgoing edge `(dst, slot)` from a source vertex to a consumer slot.
+///
+/// ## Fields
+/// - [dst]: SCC-local destination vertex index.
+/// - [slot]: Target input slot (`0` or `1`).
+struct SccOutEdge { dst: int, slot: int }
+
+/// Bounds-checked in-place setter for `[NodeSig]` preserving linear ownership (`RC == 1`).
+///
+/// ## Params
+/// - [xs]: Owned [NodeSig] array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement [NodeSig].
+///
+/// ## Returns
+/// Updated array.
+set_node_sig(xs: [NodeSig], idx: int, val: NodeSig) -> [NodeSig] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Allocates a [NodeSig] array of length [n] filled with zero signatures.
+///
+/// ## Params
+/// - [n]: Desired length.
+///
+/// ## Returns
+/// Zero-initialized `[NodeSig]`.
+fill_zero_sigs(n: int) -> [NodeSig] {
+  z = NodeSig(mask: 0, c0: 0, c1: 0);
+  loop i {
+    initial out: [NodeSig] = [];
+    while i < n;
+    out' = out.push(z);
+    out
+  }
+}
+
+/// Applies one incoming-edge signature update `(w, slot)` for epoch [ep].
+///
+/// ## Params
+/// - [sig_ep]: Epoch stamp array.
+/// - [sig_val]: Signature value array.
+/// - [touched]: Touched vertex list.
+/// - [w]: Source vertex whose outgoing count to the splitter increases.
+/// - [slot]: Target input slot (`0` or `1`).
+/// - [ep]: Active refinement epoch.
+///
+/// ## Returns
+/// Updated `(sig_ep, sig_val, touched)`.
+bump_in_sig(sig_ep: [int], sig_val: [NodeSig], touched: [int], w: int, slot: int, ep: int) -> (
+  [int],
+  [NodeSig],
+  [int],
+) {
+  zsig = NodeSig(mask: 0, c0: 0, c1: 0);
+  is_new = get_int(sig_ep, w, 0) != ep;
+  cur = if is_new { zsig } else { sig_val[w] else #outOfBounds -> zsig };
+  next_sig = if slot == 0 { cur with { c0 = cur.c0 + 1 } } else { cur with { c1 = cur.c1 + 1 } };
+  ep1 = if is_new { set_int(sig_ep, w, ep) } else { sig_ep };
+  t1 = if is_new { touched.push(w) } else { touched };
+  (ep1, set_node_sig(sig_val, w, next_sig), t1)
+}
+
+/// Per-node Hopcroft 1-WL splitter signature `(in_slot_mask, out_slot0_count, out_slot1_count)`.
+///
+/// ## Fields
+/// - [mask]: Bitmask of incoming input slots (`bit 0` = slot 0, `bit 1` = slot 1) from the active splitter.
+/// - [c0]: Outgoing edge count into slot `0` of stages in the active splitter.
+/// - [c1]: Outgoing edge count into slot `1` of stages in the active splitter.
+struct NodeSig { mask: int, c0: int, c1: int }
+
+/// Canonical quotient edge `(src_class, input_slot, dst_class)` inside a cyclic SCC.
+///
+/// ## Fields
+/// - [src_c]: Source refinement class index.
+/// - [slot]: Target input slot (`0` or `1`).
+/// - [dst_c]: Destination refinement class index.
+struct CanonEdge { src_c: int, slot: int, dst_c: int }
+
+/// Lexicographically compares two [NodeSig] tuples, returning `-1`, `0`, or `1`.
+///
+/// ## Params
+/// - [a]: Left [NodeSig].
+/// - [b]: Right [NodeSig].
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+sig_cmp(a: NodeSig, b: NodeSig) -> int = if a.mask != b.mask {
+  if a.mask < b.mask then -1 else 1
+} else if a.c0 != b.c0 { if a.c0 < b.c0 then -1 else 1 } else if a.c1 != b.c1 {
+  if a.c1 < b.c1 then -1 else 1
+} else { 0 };
+
+/// Lexicographically compares two [CanonEdge] tuples `(src_c, slot, dst_c)`, returning `-1`, `0`, or `1`.
+///
+/// ## Params
+/// - [a]: Left [CanonEdge].
+/// - [b]: Right [CanonEdge].
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+local canon_edge_cmp(a: CanonEdge, b: CanonEdge) -> int = if a.src_c != b.src_c {
+  if a.src_c < b.src_c then -1 else 1
+} else if a.slot != b.slot { if a.slot < b.slot then -1 else 1 } else if a.dst_c != b.dst_c {
+  if a.dst_c < b.dst_c then -1 else 1
+} else { 0 };
+
+/// Inserts [val] into binary min-heap [heap] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [heap]: Owned binary min-heap array.
+/// - [val]: Integer key to insert.
+///
+/// ## Returns
+/// Updated min-heap preserving parent-less-than-child order.
+min_heap_push(heap: [int], val: int) -> [int] {
+  h0 = heap.push(val);
+  // Sift newly appended element upward while strictly smaller than its parent.
+  loop _s {
+    initial h = h0;
+    initial idx = h0.len - 1;
+    initial done = false;
+    while idx > 0 && !done;
+    par = (idx - 1) div 2;
+    v = get_int(h, idx, 0);
+    pv = get_int(h, par, 0);
+    if v < pv {
+      h1 = set_int(h, idx, pv);
+      h' = set_int(h1, par, v);
+      idx' = par;
+    } else {
+      done' = true;
+    };
+    h
+  }
+}
+
+/// Pops the minimum element from binary min-heap [heap] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [heap]: Owned binary min-heap array.
+///
+/// ## Returns
+/// `#empty` when [heap] is empty, or `#some((next_heap, min_val))`.
+min_heap_pop(heap: [int]) -> #empty | #some(([int], int)) {
+  if heap.len == 0 { #empty } else if heap.len == 1 { #some(([], get_int(heap, 0, 0))) } else {
+    top = get_int(heap, 0, 0);
+    empty_h: [int] = [];
+    (rest, last): ([int], int) = match heap.pop() { #empty -> (empty_h, 0), p -> p };
+    h0 = set_int(rest, 0, last);
+    n = h0.len;
+    // Sift root downward by swapping with the smaller child until heap property holds.
+    h_fin = loop _s {
+      initial h = h0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      left = idx * 2 + 1;
+      if left >= n {
+        done' = true;
+      } else {
+        right = left + 1;
+        sm = if right < n && get_int(h, right, 0) < get_int(h, left, 0) then right else left;
+        v = get_int(h, idx, 0);
+        sv = get_int(h, sm, 0);
+        if sv < v {
+          h1 = set_int(h, idx, sv);
+          h' = set_int(h1, sm, v);
+          idx' = sm;
+        } else {
+          done' = true;
+        };
+      };
+      h
+    };
+    #some((h_fin, top))
+  }
+}
+
+/// Sorts index array [order] in ascending order of `digests[i]` via iterative bottom-up merge sort in
+/// $O(k \log k)$ time.
+///
+/// ## Params
+/// - [order]: Initial index array `0..k`.
+/// - [digests]: Lookup table of 256-bit `Digest` keys.
+///
+/// ## Returns
+/// Sorted index array matching Rust `sort_unstable_by_key(|&i| init_digests[i])`.
+sort_indices_by_digest(order: [int], digests: [Digest]) -> [int] {
+  n = order.len;
+  if n <= 1 { order } else {
+    loop _step {
+      initial width = 1;
+      initial cur = order;
+      while width < n;
+      cur' = merge_pass_digest(cur, digests, width);
+      width' = width * 2;
+      cur
+    }
+  }
+}
+
+/// Runs one bottom-up merge pass over [xs] keyed by [digests] with run width [width].
+///
+/// ## Params
+/// - [xs]: Current index array.
+/// - [digests]: Key lookup table.
+/// - [width]: Active sorted run length.
+///
+/// ## Returns
+/// Merged index array.
+local merge_pass_digest(xs: [int], digests: [Digest], width: int) -> [int] {
+  n = xs.len;
+  loop _run {
+    initial start = 0;
+    initial out: [int] = [];
+    while start < n;
+    mid = min(start + width, n);
+    end = min(start + width * 2, n);
+    out' = merge_two_digest(xs, digests, start, mid, end, out);
+    start' = end;
+    out
+  }
+}
+
+/// Merges sorted runs `xs[lo..mid]` and `xs[mid..hi]` keyed by [digests] onto [acc].
+///
+/// ## Params
+/// - [xs]: Index array containing both runs.
+/// - [digests]: Key lookup table.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+/// - [acc]: Output accumulator array.
+///
+/// ## Returns
+/// Extended accumulator array.
+local merge_two_digest(xs: [int], digests: [Digest], lo: int, mid: int, hi: int, acc: [int]) -> [int] {
+  loop _k {
+    initial i = lo;
+    initial j = mid;
+    initial out = acc;
+    while i < mid || j < hi;
+    take_left = if i >= mid { false } else if j >= hi { true } else {
+      da = digests[get_int(xs, i, 0)] else #outOfBounds -> zero_digest();
+      db = digests[get_int(xs, j, 0)] else #outOfBounds -> zero_digest();
+      digest_cmp(da, db) <= 0
+    };
+    if take_left {
+      out' = out.push(get_int(xs, i, 0));
+      i' = i + 1;
+    } else {
+      out' = out.push(get_int(xs, j, 0));
+      j' = j + 1;
+    };
+    out
+  }
+}
+
+/// Sorts node list [xs] in ascending order of `sigs[x]` via iterative bottom-up merge sort in $O(m \log m)$.
+///
+/// ## Params
+/// - [xs]: Node index array to sort.
+/// - [sigs]: Lookup table of [NodeSig] signatures.
+///
+/// ## Returns
+/// Sorted node index array.
+sort_nodes_by_sig(xs: [int], sigs: [NodeSig]) -> [int] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop _step {
+      initial width = 1;
+      initial cur = xs;
+      while width < n;
+      cur' = merge_pass_sig(cur, sigs, width);
+      width' = width * 2;
+      cur
+    }
+  }
+}
+
+/// Runs one bottom-up merge pass over [xs] keyed by [sigs] with run width [width].
+///
+/// ## Params
+/// - [xs]: Current node index array.
+/// - [sigs]: Signature lookup table.
+/// - [width]: Active sorted run length.
+///
+/// ## Returns
+/// Merged node index array.
+local merge_pass_sig(xs: [int], sigs: [NodeSig], width: int) -> [int] {
+  n = xs.len;
+  loop _run {
+    initial start = 0;
+    initial out: [int] = [];
+    while start < n;
+    mid = min(start + width, n);
+    end = min(start + width * 2, n);
+    out' = merge_two_sig(xs, sigs, start, mid, end, out);
+    start' = end;
+    out
+  }
+}
+
+/// Merges sorted runs `xs[lo..mid]` and `xs[mid..hi]` keyed by [sigs] onto [acc].
+///
+/// ## Params
+/// - [xs]: Node index array.
+/// - [sigs]: Signature lookup table.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+/// - [acc]: Output accumulator array.
+///
+/// ## Returns
+/// Extended accumulator array.
+local merge_two_sig(xs: [int], sigs: [NodeSig], lo: int, mid: int, hi: int, acc: [int]) -> [int] {
+  zero_sig = NodeSig(mask: 0, c0: 0, c1: 0);
+  loop _k {
+    initial i = lo;
+    initial j = mid;
+    initial out = acc;
+    while i < mid || j < hi;
+    take_left = if i >= mid { false } else if j >= hi { true } else {
+      sa = sigs[get_int(xs, i, 0)] else #outOfBounds -> zero_sig;
+      sb = sigs[get_int(xs, j, 0)] else #outOfBounds -> zero_sig;
+      sig_cmp(sa, sb) <= 0
+    };
+    if take_left {
+      out' = out.push(get_int(xs, i, 0));
+      i' = i + 1;
+    } else {
+      out' = out.push(get_int(xs, j, 0));
+      j' = j + 1;
+    };
+    out
+  }
+}
+
+/// Sorts [CanonEdge] array [edges] lexicographically in $O(e \log e)$ time.
+///
+/// ## Params
+/// - [edges]: Unsorted canonical quotient edges.
+///
+/// ## Returns
+/// Sorted [CanonEdge] array.
+sort_canon_edges(edges: [CanonEdge]) -> [CanonEdge] {
+  n = edges.len;
+  if n <= 1 { edges } else {
+    loop _step {
+      initial width = 1;
+      initial cur = edges;
+      while width < n;
+      cur' = merge_pass_edges(cur, width);
+      width' = width * 2;
+      cur
+    }
+  }
+}
+
+/// Runs one bottom-up merge pass over [CanonEdge] array [xs] with run width [width].
+///
+/// ## Params
+/// - [xs]: Current edge array.
+/// - [width]: Active sorted run length.
+///
+/// ## Returns
+/// Merged edge array.
+local merge_pass_edges(xs: [CanonEdge], width: int) -> [CanonEdge] {
+  n = xs.len;
+  loop _run {
+    initial start = 0;
+    initial out: [CanonEdge] = [];
+    while start < n;
+    mid = min(start + width, n);
+    end = min(start + width * 2, n);
+    out' = merge_two_edges(xs, start, mid, end, out);
+    start' = end;
+    out
+  }
+}
+
+/// Merges sorted [CanonEdge] runs `xs[lo..mid]` and `xs[mid..hi]` onto [acc].
+///
+/// ## Params
+/// - [xs]: Edge array containing both runs.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+/// - [acc]: Output accumulator array.
+///
+/// ## Returns
+/// Extended edge accumulator.
+local merge_two_edges(xs: [CanonEdge], lo: int, mid: int, hi: int, acc: [CanonEdge]) -> [CanonEdge] {
+  def_e = CanonEdge(src_c: 0, slot: 0, dst_c: 0);
+  loop _k {
+    initial i = lo;
+    initial j = mid;
+    initial out = acc;
+    while i < mid || j < hi;
+    ea = xs[i] else #outOfBounds -> def_e;
+    eb = xs[j] else #outOfBounds -> def_e;
+    take_left = if i >= mid { false } else if j >= hi { true } else { canon_edge_cmp(ea, eb) <= 0 };
+    if take_left {
+      out' = out.push(ea);
+      i' = i + 1;
+    } else {
+      out' = out.push(eb);
+      j' = j + 1;
+    };
+    out
+  }
+}

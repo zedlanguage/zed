@@ -1,0 +1,325 @@
+//! Iterative zero-cotangent synthesis and dynamic zero-filled array helpers
+//! (`zed/selfhost/zir/ad_vjp/zero_emit.zed`).
+//!
+//! Mirrors `emit_zero_for_type` from `crates/zed-zir/src/ad_jvp/zero.rs` plus `emit_is_nonempty_arr`,
+//! `emit_zero_array_by_len`, and `elem_ty_of` from `crates/zed-zir/src/ad_vjp/array_ops.rs` in a lower-layer
+//! leaf module so both `cotan` and `array_ops` stay strictly acyclic.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/zero.rs, crates/zed-zir/src/ad_vjp/array_ops.rs.
+
+import zir.ad_jvp.shared.{scalar_carrier_of, scalar_carrier_zero_const};
+
+import zir.builder.{param_spec_typed};
+
+import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
+
+import intern.interner.{SymId, sym_id};
+
+import zir.ad_vjp.builder.{
+  VbValOut,
+  VjpBuilder,
+  vb_create_region,
+  vb_emit_const_ty,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_emit_theta,
+  vb_set_region_results,
+};
+
+import zir.ad_jvp.shared_ty.{record_field_names};
+
+import span.types.{Span};
+
+/// Explicit worklist frame for strictly iterative [emit_zero_for_type].
+///
+/// ## Variants
+/// - [#enter]: descend into a [ZirType] to emit its zero cotangent.
+/// - [#makeTuple]: pack `len` zero element values into `TupleMake`.
+/// - [#makeRecord]: pack `names.len` zero field values into `RecordMake`.
+type ZeroStep = #enter(ZirType) | #makeTuple((int, ZirType)) | #makeRecord(([SymId], ZirType));
+
+/// Splits off the last [count] `ValueId`s from [vals], returning `(prefix, suffix)`.
+///
+/// ## Params
+/// - [vals]: value stack.
+/// - [count]: number of trailing elements to pop.
+///
+/// ## Returns
+/// Tuple `(remaining_prefix, popped_suffix)`.
+split_tail_vals(vals: [int], count: int) -> ([int], [int]) {
+  start = if vals.len > count then vals.len - count else 0;
+  prefix = loop i {
+    initial .out: [int] = [];
+    while i < start;
+    v = vals[i] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out;
+  suffix = loop i {
+    initial .out: [int] = [];
+    while start + i < vals.len;
+    v = vals[start + i] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out;
+  (prefix, suffix)
+}
+
+/// Emits alternating `(Atom(name), val)` key-value arguments and `RecordMake` for [names].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: target `RegionId`.
+/// - [names]: field `SymId` list.
+/// - [field_vals]: parallel field `ValueId`s.
+/// - [rec_ty]: resulting `#record` [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] holding the emitted record `ValueId`.
+emit_record_make_from_fields(
+  b: VjpBuilder,
+  region: int,
+  names: [SymId],
+  field_vals: [int],
+  rec_ty: ZirType,
+  span: Span,
+) -> VbValOut {
+  built = loop i {
+    initial .cur_b = b;
+    initial .args: [int] = [];
+    while i < names.len && i < field_vals.len;
+    nm = names[i] else #outOfBounds -> sym_id(0);
+    fv = field_vals[i] else #outOfBounds -> 0;
+    k_out = vb_emit_const_ty(cur_b, region, #atom(nm), #atomSym(nm), span);
+    cur_b' = k_out.b;
+    args' = args.push(k_out.val).push(fv);
+  };
+  vb_emit_prim_ty(built.cur_b, region, #recordMake, built.args, rec_ty, span)
+}
+
+/// Pops the top [ZeroStep] from [xs], returning `(rest, step)`.
+///
+/// ## Params
+/// - [xs]: active zero-synthesis stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_step)`.
+local pop_zero_step(xs: [ZeroStep]) -> ([ZeroStep], ZeroStep) {
+  emp: [ZeroStep] = [];
+  xs.pop() else #empty -> (emp, #enter(#unit))
+}
+
+/// Emits a zero tangent/cotangent value matching [tan_ty] into [region] strictly iteratively.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [tan_ty]: target tangent/cotangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] containing the synthesized zero `ValueId`.
+emit_zero_for_type(b: VjpBuilder, region: int, tan_ty: ZirType, span: Span) -> VbValOut {
+  res = loop {
+    initial .cur_b = b;
+    initial steps: [ZeroStep] = [#enter(tan_ty)];
+    initial .built: [int] = [];
+    while steps.len > 0;
+    popped = pop_zero_step(steps);
+    s0 = popped[0];
+    match popped[1] {
+      #enter(cur) -> {
+        step = zero_enter_step(cur_b, region, cur, s0, built, span);
+        cur_b' = step[0];
+        steps' = step[1];
+        built' = step[2];
+      },
+      #makeTuple(pair) -> {
+        sp = split_tail_vals(built, pair[0]);
+        out = vb_emit_prim_ty(cur_b, region, #tupleMake, sp[1], pair[1], span);
+        cur_b' = out.b;
+        steps' = s0;
+        built' = sp[0].push(out.val);
+      },
+      #makeRecord(pair) -> {
+        sp = split_tail_vals(built, pair[0].len);
+        out = emit_record_make_from_fields(cur_b, region, pair[0], sp[1], pair[1], span);
+        cur_b' = out.b;
+        steps' = s0;
+        built' = sp[0].push(out.val);
+      },
+    };
+  };
+  val = res.built[res.built.len - 1] else #outOfBounds -> 0;
+  VbValOut(b: res.cur_b, val:)
+}
+
+/// Handles one `#enter(cur)` step of [emit_zero_for_type].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [cur]: current [ZirType] subtree.
+/// - [steps]: remaining worklist.
+/// - [built]: built value stack.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Updated `(builder, steps, built)`.
+local zero_enter_step(
+  b: VjpBuilder,
+  region: int,
+  cur: ZirType,
+  steps: [ZeroStep],
+  built: [int],
+  span: Span,
+) -> (VjpBuilder, [ZeroStep], [int]) = match scalar_carrier_of(cur) {
+  #some(carrier) -> {
+    out = vb_emit_const_ty(b, region, scalar_carrier_zero_const(carrier), cur, span);
+    (out.b, steps, built.push(out.val))
+  },
+  #none -> match cur {
+    #tuple(es) -> {
+      s1 = steps.push(#makeTuple((es.len, cur)));
+      s2 = loop i {
+        initial .st = s1;
+        while i < es.len;
+        e = es[es.len - 1 - i] else #outOfBounds -> #unit;
+        st' = st.push(#enter(e));
+      }.st;
+      (b, s2, built)
+    },
+    #record(fs) -> {
+      s1 = steps.push(#makeRecord((record_field_names(fs), cur)));
+      s2 = loop i {
+        initial .st = s1;
+        while i < fs.len;
+        f = fs[fs.len - 1 - i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+        st' = st.push(#enter(f.ty));
+      }.st;
+      (b, s2, built)
+    },
+    #array(_) -> {
+      // Empty persistent array `[]` serves as the sparse zero cotangent identity.
+      out = vb_emit_prim_ty(b, region, #arrayMake, [], cur, span);
+      (out.b, steps, built.push(out.val))
+    },
+    _ -> {
+      out = vb_emit_const_ty(b, region, #unit, #unit, span);
+      (out.b, steps, built.push(out.val))
+    },
+  },
+};
+
+/// Extracts the element type of an `#array(elem)` type, or [fallback] otherwise.
+///
+/// ## Params
+/// - [arr_ty]: candidate array [ZirType].
+/// - [fallback]: fallback [ZirType] if [arr_ty] is not `#array`.
+///
+/// ## Returns
+/// Inner element [ZirType] or [fallback].
+elem_ty_of(arr_ty: ZirType, fallback: ZirType) -> ZirType = match arr_ty { #array(e) -> e, _ -> fallback };
+
+/// Emits `ArrayLen(arr) > 0` to guard against the sparse empty-array zero identity `[]`.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [arr]: array `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] holding the boolean predicate `ArrayLen(arr) > 0`.
+emit_is_nonempty_arr(b: VjpBuilder, region: int, arr: int, span: Span) -> VbValOut {
+  len_out = vb_emit_prim_ty(b, region, #arrayLen, [arr], #int, span);
+  z0_out = vb_emit_const_ty(len_out.b, region, #int(0), #int, span);
+  vb_emit_prim_ty(z0_out.b, region, #gt, [len_out.val, z0_out.val], #bool, span)
+}
+
+/// Emits the positive-length branch of [emit_zero_array_by_len] building a `Theta` fill loop.
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [elem_ty]: element [ZirType].
+/// - [arr_ty]: `#array(elem_ty)`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Tuple `(builder, br_pos_rid)`.
+local build_zero_arr_pos_branch(b: VjpBuilder, elem_ty: ZirType, arr_ty: ZirType, span: Span) -> (
+  VjpBuilder,
+  int,
+) {
+  g_specs = [param_spec_typed(#none, #int)];
+  pos_r = vb_create_region(b, #gammaBranch, g_specs);
+  br_pos = pos_r.rid;
+  pos_len = pos_r.params[0] else #outOfBounds -> 0;
+  tb_specs = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, arr_ty),
+    param_spec_typed(#none, elem_ty),
+    param_spec_typed(#none, #int),
+  ];
+  tb_r = vb_create_region(pos_r.b, #thetaBody, tb_specs);
+  tb = tb_r.rid;
+  tp0 = tb_r.params[0] else #outOfBounds -> 0;
+  tp1 = tb_r.params[1] else #outOfBounds -> 0;
+  tp2 = tb_r.params[2] else #outOfBounds -> 0;
+  tp3 = tb_r.params[3] else #outOfBounds -> 0;
+  // Loop body pushes one zero element per iteration until `next_i == len`.
+  o1 = vb_emit_const_ty(tb_r.b, tb, #int(1), #int, span);
+  o2 = vb_emit_prim_ty(o1.b, tb, #add, [tp0, o1.val], #int, span);
+  o3 = vb_emit_prim_ty(o2.b, tb, #arrayPush, [tp1, tp2], arr_ty, span);
+  o4 = vb_emit_prim_ty(o3.b, tb, #lt, [o2.val, tp3], #bool, span);
+  b1 = vb_set_region_results(o4.b, tb, [o4.val, o2.val, o3.val, tp2, tp3]);
+
+  // Initialize `Theta` loop inside `br_pos`.
+  i0 = vb_emit_const_ty(b1, br_pos, #int(0), #int, span);
+  ia = vb_emit_prim_ty(i0.b, br_pos, #arrayMake, [], arr_ty, span);
+  ze = emit_zero_for_type(ia.b, br_pos, elem_ty, span);
+  th = vb_emit_theta(
+    ze.b,
+    br_pos,
+    tb,
+    [i0.val, ia.val, ze.val, pos_len],
+    [edge_fact_typed(#int), edge_fact_typed(arr_ty), edge_fact_typed(elem_ty), edge_fact_typed(#int)],
+    span,
+  );
+  res_arr = th.vals[1] else #outOfBounds -> ia.val;
+  b2 = vb_set_region_results(th.b, br_pos, [res_arr]);
+  (b2, br_pos)
+}
+
+/// Emits a zero-filled persistent array of dynamic length [len_v] with element type [elem_ty].
+///
+/// ## Params
+/// - [b]: active builder.
+/// - [region]: enclosing `RegionId`.
+/// - [len_v]: dynamic integer length `ValueId`.
+/// - [elem_ty]: element [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] holding the zero-filled `#array(elem_ty)` value.
+emit_zero_array_by_len(b: VjpBuilder, region: int, len_v: int, elem_ty: ZirType, span: Span) -> VbValOut {
+  arr_ty: ZirType = #array(elem_ty);
+  z0 = vb_emit_const_ty(b, region, #int(0), #int, span);
+  is_pos = vb_emit_prim_ty(z0.b, region, #gt, [len_v, z0.val], #bool, span);
+  g_specs = [param_spec_typed(#none, #int)];
+  // Empty branch returns `[]` immediately when `len <= 0`.
+  emp_r = vb_create_region(is_pos.b, #gammaBranch, g_specs);
+  emp_arr = vb_emit_prim_ty(emp_r.b, emp_r.rid, #arrayMake, [], arr_ty, span);
+  b1 = vb_set_region_results(emp_arr.b, emp_r.rid, [emp_arr.val]);
+  // Positive branch fills `len_v` zero elements in a `Theta` loop.
+  pos_out = build_zero_arr_pos_branch(b1, elem_ty, arr_ty, span);
+  g_out = vb_emit_gamma(
+    pos_out[0],
+    region,
+    is_pos.val,
+    [len_v],
+    [emp_r.rid, pos_out[1]],
+    [edge_fact_typed(arr_ty)],
+    span,
+  );
+  VbValOut(b: g_out.b, val: g_out.vals[0] else #outOfBounds -> len_v)
+}

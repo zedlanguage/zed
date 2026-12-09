@@ -1,0 +1,498 @@
+//! Control-flow `mustConsume` checks for `#gamma`, `#parBool`, `#theta`, and `#lambda` nodes, mirroring
+//! `child_consumed_and_returned`, `merge_gamma_branch_sets`, `check_gamma`, `check_theta`, and `check_lambda`
+//! from `crates/zed-zir/src/validate_ports/consume_ctrl.rs`.
+//!
+//! Rust empties a child's summary sets with `std::mem::take` once the parent has read them; this port clears
+//! the same four sets in the stored summary, so a second read of the same child sees them empty too.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/consume_ctrl.rs.
+
+import zir.validate_ports.consume_checks.{check_exposed_outputs, check_slot_agreement};
+
+import zir.validate_ports.consume_types.{
+  ConsumeRegionSummary,
+  ConsumeState,
+  ConsumeViolation,
+  ReadCtx,
+  Site,
+  ValSet,
+  consume_sum_of,
+  mark_all_once,
+  mark_once,
+  read_ctx_record,
+  read_ctx_spec_of,
+  record_if_tagged,
+  union_val_sets,
+};
+
+import zir.validate_ports.state_graph_ext.{canon_val};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir.{ZirModule, zir_node_outputs};
+
+import zir.hash.util.{default_region};
+
+/// Clears the moved-value sets of [rid]'s stored summary, keeping its result-slot specs, mirroring the
+/// `std::mem::take` calls on a child summary.
+///
+/// ## Params
+/// - [st]: Current [ConsumeState](consume_types.zed).
+/// - [rid]: Child region.
+///
+/// ## Returns
+/// The updated state (unchanged when [rid] has no summary).
+take_moved_sets(st: ConsumeState, rid: RegionId) -> ConsumeState = match st.sums.get(rid) {
+  #notFound -> st,
+  s -> st with {
+    sums = st.sums.set(
+      rid,
+      s with {
+        consumed_outer = Map(),
+        consumed_params = Map(),
+        returned_outer = Map(),
+        returned_params = Map(),
+      },
+    ),
+  },
+};
+
+/// Returns the result values of [rid], or none when out of range.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region handle.
+///
+/// ## Returns
+/// Region result values.
+region_results(m: ZirModule, rid: RegionId) -> [ValueId] {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  reg.results
+}
+
+/// Returns the outputs of node [site], or none when out of range.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [site]: Node location.
+///
+/// ## Returns
+/// Node output values.
+site_outputs(m: ZirModule, site: Site) -> [ValueId] = match zir_node_outputs(m, site.nid) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Maps a child's moved parameters and outer values onto the parent's forwarded values, mirroring
+/// `child_consumed_and_returned`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Parent node.
+/// - [child]: Child region.
+/// - [fwd]: Forwarded node inputs.
+/// - [off]: Child parameter index of forwarded value 0.
+///
+/// ## Returns
+/// Triple `(next_state, consumed_set, returned_only_set)`.
+child_consumed_and_returned(
+  c: ReadCtx,
+  st: ConsumeState,
+  site: Site,
+  child: RegionId,
+  fwd: [ValueId],
+  off: int,
+) -> (ConsumeState, ValSet, ValSet) {
+  s = consume_sum_of(st, child);
+  st1 = take_moved_sets(st, child);
+  cp = s.consumed_params.keys();
+  // Consumed parameters become consumptions of the matching forwarded values.
+  (cset, vs1) = loop i {
+    initial cset = s.consumed_outer;
+    initial vs = st1.viols;
+    while i < cp.len;
+    k = get_int(cp, i, -1) - off;
+    if k >= 0 && k < fwd.len {
+      (cset', vs') = mark_once(c, site, canon_val(c.m, get_int(fwd, k, -1)), cset, vs);
+    };
+    (cset, vs)
+  };
+  ck = cset.keys();
+  r0 = if cset.len() > 0 && s.returned_outer.len() > 0 {
+    loop i {
+      initial r = s.returned_outer;
+      while i < ck.len;
+      r' = r.remove(get_int(ck, i, -1));
+      r
+    }
+  } else { s.returned_outer };
+  rp = s.returned_params.keys();
+  (ronly, vs2) = loop i {
+    initial r = r0;
+    initial vs = vs1;
+    while i < rp.len;
+    pidx = get_int(rp, i, -1);
+    k = pidx - off;
+    if k >= 0 && k < fwd.len {
+      cv = canon_val(c.m, get_int(fwd, k, -1));
+      // A value both consumed and returned through a different parameter is consumed twice.
+      if cset.contains(cv) {
+        if !s.consumed_params.contains(pidx) {
+          vs' = record_if_tagged(c, vs, #doubleConsumed, site, cv);
+        };
+      } else {
+        (r', vs') = mark_once(c, site, cv, r, vs);
+      };
+    };
+    (r, vs)
+  };
+  (st1 with { viols = vs2 }, cset, ronly)
+}
+
+/// Runs [child_consumed_and_returned] on every region of [rids] in order.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st0]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Parent node.
+/// - [rids]: Child regions.
+/// - [fwd]: Forwarded node inputs.
+/// - [off]: Child parameter index of forwarded value 0.
+///
+/// ## Returns
+/// Triple `(next_state, consumed_sets, returned_sets)` aligned with [rids].
+children_consumed_and_returned(
+  c: ReadCtx,
+  st0: ConsumeState,
+  site: Site,
+  rids: [RegionId],
+  fwd: [ValueId],
+  off: int,
+) -> (ConsumeState, [ValSet], [ValSet]) = loop i {
+  initial st = st0;
+  initial cs: [ValSet] = [];
+  initial rs: [ValSet] = [];
+  while i < rids.len;
+  (st2, c1, r1) = child_consumed_and_returned(c, st, site, get_int(rids, i, -1), fwd, off);
+  (st', cs', rs') = (st2, cs.push(c1), rs.push(r1));
+  (st, cs, rs)
+};
+
+/// Returns the index of the largest set, preferring the last on ties like `Iterator::max_by_key`.
+///
+/// ## Params
+/// - [sets]: Candidate sets.
+///
+/// ## Returns
+/// Index of the last set of maximum size.
+local last_max_index(sets: [ValSet]) -> int = loop i {
+  initial best = 0;
+  initial best_len = -1;
+  while i < sets.len;
+  n = (sets[i] else #outOfBounds -> Map()).len();
+  if n >= best_len {
+    (best', best_len') = (i, n);
+  };
+  best
+};
+
+/// Intersects branch move sets, recording `#branchConsumptionMismatch` for each value that only some branches
+/// move, mirroring `merge_gamma_branch_sets`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [site]: Branching node.
+/// - [sets]: Moved values per branch.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// Pair `(agreed_set, next_viols)`.
+merge_gamma_branch_sets(c: ReadCtx, site: Site, sets: [ValSet], viols: [ConsumeViolation]) -> (
+  ValSet,
+  [ConsumeViolation],
+) {
+  if sets.len <= 1 { (sets[0] else #outOfBounds -> Map(), viols) } else {
+    max_idx = last_max_index(sets);
+    base: ValSet = sets[max_idx] else #outOfBounds -> Map();
+    // Fast path: every branch moves exactly the same values.
+    mismatch = loop i {
+      initial bad = false;
+      while i < sets.len && !bad;
+      si: ValSet = sets[i] else #outOfBounds -> Map();
+      bad' = i != max_idx && (si.len() != base.len() || !set_within(si, base));
+      bad
+    };
+    if !mismatch { (base, viols) } else {
+      bk = base.keys();
+      counts0 = loop i {
+        initial cnt: Map(int, int) = Map();
+        while i < bk.len;
+        cnt' = cnt.set(get_int(bk, i, -1), 1);
+        cnt
+      };
+      (uni, counts) = loop i {
+        initial uni = base;
+        initial cnt = counts0;
+        while i < sets.len;
+        if i != max_idx {
+          (uni', cnt') = add_counts(sets[i] else #outOfBounds -> Map(), uni, cnt);
+        };
+        (uni, cnt)
+      };
+      ck = counts.keys();
+      loop i {
+        initial u = uni;
+        initial vs = viols;
+        while i < ck.len;
+        tok = get_int(ck, i, -1);
+        if (counts.get(tok) else #notFound -> 0) < sets.len {
+          (u', vs') = (u.remove(tok), record_if_tagged(c, vs, #branchConsumptionMismatch, site, tok));
+        };
+        (u, vs)
+      }
+    }
+  }
+}
+
+/// Tests whether every member of [a] is in [b].
+///
+/// ## Params
+/// - [a]: Candidate subset.
+/// - [b]: Candidate superset.
+///
+/// ## Returns
+/// `true` iff `a ⊆ b`.
+local set_within(a: ValSet, b: ValSet) -> bool {
+  ks = a.keys();
+  loop i {
+    initial ok = true;
+    while i < ks.len && ok;
+    ok' = b.contains(get_int(ks, i, -1));
+    ok
+  }
+}
+
+/// Adds every member of [s] to [uni] and increments its branch count.
+///
+/// ## Params
+/// - [s]: One branch's moved values.
+/// - [uni]: Running union.
+/// - [cnt]: Running per-value branch counts.
+///
+/// ## Returns
+/// Pair `(next_union, next_counts)`.
+local add_counts(s: ValSet, uni: ValSet, cnt: Map(int, int)) -> (ValSet, Map(int, int)) {
+  ks = s.keys();
+  loop i {
+    initial u = uni;
+    initial cn = cnt;
+    while i < ks.len;
+    tok = get_int(ks, i, -1);
+    (u', cn') = (u.set(tok, true), cn.set(tok, (cn.get(tok) else #notFound -> 0) + 1));
+    (u, cn)
+  }
+}
+
+/// Checks every branch's result slots against the first branch, then the node outputs against the first
+/// branch's slots (the shared tail of `check_gamma` and `check_spec_select_consume`).
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Branching node.
+/// - [rids]: Branch regions.
+/// - [fwd]: Forwarded node inputs.
+///
+/// ## Returns
+/// The updated violations.
+check_branch_slots(
+  c: ReadCtx,
+  st: ConsumeState,
+  site: Site,
+  rids: [RegionId],
+  fwd: [ValueId],
+) -> [ConsumeViolation] = if rids.len == 0 { st.viols } else {
+  first = get_int(rids, 0, -1);
+  first_slots = consume_sum_of(st, first).ret_slot_specs;
+  first_vals = region_results(c.m, first);
+  agreed = loop i {
+    initial vs = st.viols;
+    while i + 1 < rids.len;
+    br = get_int(rids, i + 1, -1);
+    vs' = check_slot_agreement(
+      c,
+      site,
+      first_slots,
+      consume_sum_of(st, br).ret_slot_specs,
+      first_vals,
+      region_results(c.m, br),
+      vs,
+    );
+    vs
+  };
+  check_exposed_outputs(c, site, first_slots, site_outputs(c.m, site), get_int(fwd, 0, 0), agreed)
+};
+
+/// Checks a `#gamma` or `#parBool` node: every branch must move the same values, mirroring `check_gamma`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st0]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Branching node.
+/// - [brs]: Branch regions.
+/// - [fwd]: Forwarded node inputs.
+/// - [consumed]: Values consumed in the enclosing region.
+///
+/// ## Returns
+/// Pair `(next_state, next_consumed)`.
+check_gamma(c: ReadCtx, st0: ConsumeState, site: Site, brs: [RegionId], fwd: [ValueId], consumed: ValSet) -> (
+  ConsumeState,
+  ValSet,
+) {
+  (st1, bcs, brs_r) = children_consumed_and_returned(c, st0, site, brs, fwd, 0);
+  (all_moved, vs1) = merge_gamma_branch_sets(c, site, bcs, st1.viols);
+  (union_returned, vs2) = merge_gamma_branch_sets(c, site, brs_r, vs1);
+  vs3 = check_branch_slots(c, st1 with { viols = vs2 }, site, brs, fwd);
+  (next, vs4) = mark_all_once(c, site, union_val_sets(all_moved, union_returned), consumed, vs3);
+  (st1 with { viols = vs4 }, next)
+}
+
+/// Checks a `#theta` node: the body may not move outer values, and each loop-carried tagged value must flow
+/// back and out with the same spec, mirroring `check_theta`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st0]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Loop node.
+/// - [body]: Loop body region.
+/// - [fwd]: Loop-carried initial values.
+/// - [consumed]: Values consumed in the enclosing region.
+///
+/// ## Returns
+/// Pair `(next_state, next_consumed)`.
+check_theta(c: ReadCtx, st0: ConsumeState, site: Site, body: RegionId, fwd: [ValueId], consumed: ValSet) -> (
+  ConsumeState,
+  ValSet,
+) {
+  sub = consume_sum_of(st0, body);
+  // Outer values moved in the body are reported here once and not passed up to an enclosing loop.
+  leaked = sub.consumed_outer.keys().concat(sub.returned_outer.keys());
+  vs0 = loop i {
+    initial vs = st0.viols;
+    while i < leaked.len;
+    vs' = record_if_tagged(c, vs, #leakedInLoop, site, get_int(leaked, i, -1));
+    vs
+  };
+  st1 = match st0.sums.get(body) {
+    #notFound -> st0 with { viols = vs0 },
+    s -> st0 with {
+      sums = st0.sums.set(body, s with { consumed_outer = Map(), returned_outer = Map() }),
+      viols = vs0,
+    },
+  };
+  vs1 = check_theta_carried(c, sub, site, region_results(c.m, body), fwd, st1.viols);
+  (st2, body_c, body_r) = child_consumed_and_returned(c, st1 with { viols = vs1 }, site, body, fwd, 0);
+  (next, vs2) = mark_all_once(c, site, union_val_sets(body_c, body_r), consumed, st2.viols);
+  (st2 with { viols = vs2 }, next)
+}
+
+/// Checks each loop-carried value against its back edge (`results[1 + i]`) and loop output (the `fwd` loop of
+/// `check_theta`).
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [sub]: Body summary.
+/// - [site]: Loop node.
+/// - [bres]: Body results (slot 0 is the loop condition).
+/// - [fwd]: Loop-carried initial values.
+/// - [viols]: Violations recorded so far.
+///
+/// ## Returns
+/// The updated violations.
+local check_theta_carried(
+  c: ReadCtx,
+  sub: ConsumeRegionSummary,
+  site: Site,
+  bres: [ValueId],
+  fwd: [ValueId],
+  viols: [ConsumeViolation],
+) -> [ConsumeViolation] {
+  outs = site_outputs(c.m, site);
+  loop i {
+    initial vs = viols;
+    while i < fwd.len;
+    fv = get_int(fwd, i, -1);
+    in_spec = read_ctx_spec_of(c, fv);
+    back_val = get_int(bres, 1 + i, -1);
+    back_spec = if back_val >= 0 then read_ctx_spec_of(c, back_val) else -1;
+    // The value entering and the value fed back must carry the same spec.
+    va = if in_spec != back_spec && in_spec >= 0 then read_ctx_record(
+      c,
+      vs,
+      in_spec,
+      #leakedInLoop,
+      site,
+      fv,
+    ) else vs;
+    vb = if in_spec != back_spec && back_spec >= 0 then read_ctx_record(
+      c,
+      va,
+      back_spec,
+      #leakedInLoop,
+      site,
+      back_val,
+    ) else va;
+    ov = get_int(outs, i, -1);
+    out_spec = if ov >= 0 then read_ctx_spec_of(c, ov) else -1;
+    moved = sub.consumed_params.contains(i) || sub.returned_params.contains(i);
+    dropped = in_spec >= 0 && (!moved || back_spec == in_spec && out_spec != in_spec);
+    vs' = if dropped then read_ctx_record(c, vb, in_spec, #unconsumedAtExit, site, fv) else vb;
+    vs
+  }
+}
+
+/// Checks a `#lambda` node: no tagged value may be captured, passed as a capture parameter, or moved from
+/// outside, mirroring `check_lambda`.
+///
+/// ## Params
+/// - [c]: Active [ReadCtx](consume_types.zed).
+/// - [st]: Current [ConsumeState](consume_types.zed).
+/// - [site]: Lambda node.
+/// - [body]: Lambda body region.
+/// - [cap_off]: First capture parameter index (the lambda's own parameter count).
+/// - [ins]: Captured values.
+///
+/// ## Returns
+/// The updated violations.
+check_lambda(
+  c: ReadCtx,
+  st: ConsumeState,
+  site: Site,
+  body: RegionId,
+  cap_off: int,
+  ins: [ValueId],
+) -> [ConsumeViolation] {
+  creg = c.m.regions[body] else #outOfBounds -> default_region();
+  empty_v: [ValueId] = [];
+  caps = if cap_off <= creg.params.len then creg.params.slice(cap_off, creg.params.len) else empty_v;
+  sub = consume_sum_of(st, body);
+  cand = ins.concat(caps).concat(sub.consumed_outer.keys()).concat(sub.returned_outer.keys());
+  // Deduplicate like the Rust `bad` hash set, then report each tagged member once.
+  bad = loop i {
+    initial b: ValSet = Map();
+    while i < cand.len;
+    v = get_int(cand, i, -1);
+    b' = if read_ctx_spec_of(c, v) >= 0 then b.set(v, true) else b;
+    b
+  };
+  bk = bad.keys();
+  loop i {
+    initial vs = st.viols;
+    while i < bk.len;
+    vs' = record_if_tagged(c, vs, #capturedByLambda, site, get_int(bk, i, -1));
+    vs
+  }
+}

@@ -1,0 +1,342 @@
+//! Verification of the published `ModuleRcPlan.restituted_calls` table against verified `Gamma` and
+//! `ElseHandle` `Restitute` edges and unmatched-tag cleanup.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify/calls.rs
+//!
+//! The verifier first collects every `(call, slot)` pair that some verified `Restitute` actually hands back,
+//! then checks both directions: each observed pair is published, and each published slot is a unique owned RC
+//! input with proven untouched tags and a consuming `Gamma` or `ElseHandle`.
+
+import zir.ir.{ZirModule, zir_node_inputs};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError, rc_plan_restituted_call};
+
+import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
+
+import zir.rc_outcomes_types.{ModuleOutcomes, RestitutedCallSite};
+
+import zir.rc_verify.base.{RcCheck, VerifyExt, node_region, rest_err};
+
+import zir.rc_verify.calls_else.{verify_else_call_slot_coverage};
+
+import zir.rc_verify.calls_observe.{ObservedRestitutions, collect_observed_restitutions};
+
+import zir.rc_verify.query.{single_owned_call_slot};
+
+import intern.interner.{SymId};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+/// Returns input [slot] of [nid], or value `0` (Rust `node_slot_val`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Node.
+/// - [slot]: Input slot.
+///
+/// ## Returns
+/// The input value, or `0` when the node or slot is absent.
+node_slot_val(m: ZirModule, nid: NodeId, slot: int) -> ValueId = match zir_node_inputs(m, nid) {
+  #some(ins) -> get_int(ins, slot, 0),
+  #none -> 0,
+};
+
+/// Checks one published slot bit of [call_nid] (Rust `verify_restituted_call_slot`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [outcomes]: Derived outcome summaries.
+/// - [ext]: Verifier tables.
+/// - [obs]: Observed restitutions.
+/// - [call_nid]: Published call.
+/// - [inputs]: Its inputs.
+/// - [slot]: Published slot.
+/// - [acc]: `(expected_tags, expected_unhandled)` collected so far.
+///
+/// ## Returns
+/// [acc] extended with this slot's untouched tags and required unhandled drops.
+///
+/// ## Fails
+/// `#invalidRestitution` when the slot is out of range, not a unique owned RC input, has no untouched tags,
+/// or has no consuming `Gamma` or `ElseHandle`, or when the `ElseHandle` coverage check fails.
+local verify_restituted_call_slot(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  outcomes: ModuleOutcomes,
+  ext: VerifyExt,
+  obs: ObservedRestitutions,
+  call_nid: NodeId,
+  inputs: [ValueId],
+  slot: int,
+  acc: (Map(int, bool), Map((ValueId, int), bool)),
+) -> #ok((Map(int, bool), Map((ValueId, int), bool))) | #err(RcPlanError) {
+  call_reg = node_region(m, call_nid);
+  (tags_acc, unhandled) = acc;
+  match inputs[slot] {
+    #outOfBounds -> #err(
+      rest_err(call_reg, #some(call_nid), 0, "published restituted_calls slot exceeds node arity"),
+    ),
+    v_arg -> {
+      slot_tags = module_outcomes_node_untouched_tags(outcomes, m, call_nid, slot);
+      unique_owned = match single_owned_call_slot(m, plan, call_nid, v_arg) {
+        #some(s) -> s == slot,
+        #none -> false,
+      };
+      if !value_needs_rc(m, v_arg) || !unique_owned {
+        #err(
+          rest_err(
+            call_reg,
+            #some(call_nid),
+            v_arg,
+            "published restituted_calls slot is not a unique Owned RC input",
+          ),
+        )
+      } else if slot_tags.len == 0 {
+        #err(
+          rest_err(
+            call_reg,
+            #some(call_nid),
+            v_arg,
+            "published restituted_calls slot has no proven untouched failure tags",
+          ),
+        )
+      } else {
+        tags2 = loop t {
+          initial ts = tags_acc;
+          while t < slot_tags.len;
+          ts' = match slot_tags[t] { #outOfBounds -> ts, tag -> ts.set(tag.raw, true) };
+          ts
+        };
+        if obs.gamma_slots.contains((call_nid, slot)) { #ok((tags2, unhandled)) } else {
+          match obs.else_owner_of_call.get(call_nid) {
+            #notFound -> #err(
+              rest_err(
+                call_reg,
+                #some(call_nid),
+                v_arg,
+                "published restituted_calls slot has no matching Gamma or ElseHandle consumer",
+              ),
+            ),
+            owner -> match verify_else_call_slot_coverage(
+              m,
+              plan,
+              ext,
+              owner,
+              call_nid,
+              v_arg,
+              slot_tags,
+              unhandled,
+            ) {
+              #ok(u2) -> #ok((tags2, u2)),
+              #err(e) -> #err(e),
+            },
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Tests whether two tag sets, keyed by raw tag id, hold the same tags.
+///
+/// ## Params
+/// - [a]: First set.
+/// - [b]: Second set.
+///
+/// ## Returns
+/// `true` iff the sizes match and every key of [a] is in [b].
+local tag_sets_equal(a: Map(int, bool), b: Map(int, bool)) -> bool {
+  ka = a.keys();
+  ka.len == b.keys().len
+    && loop i {
+      initial ok = true;
+      while i < ka.len && ok;
+      ok' = match ka[i] { #outOfBounds -> false, k -> b.contains(k) };
+      ok
+    }
+}
+
+/// Tests whether two `(value, raw tag id)` sets hold the same pairs.
+///
+/// ## Params
+/// - [a]: First set.
+/// - [b]: Second set.
+///
+/// ## Returns
+/// `true` iff the sizes match and every pair of [a] is in [b].
+local pair_sets_equal(a: Map((ValueId, int), bool), b: Map((ValueId, int), bool)) -> bool {
+  ka = a.keys();
+  ka.len == b.keys().len
+    && loop i {
+      initial ok = true;
+      while i < ka.len && ok;
+      ok' = match ka[i] { #outOfBounds -> false, k -> b.contains(k) };
+      ok
+    }
+}
+
+/// Checks one published restituted call site (Rust `verify_single_restituted_call`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [outcomes]: Derived outcome summaries.
+/// - [ext]: Verifier tables.
+/// - [obs]: Observed restitutions.
+/// - [call_nid]: Published call.
+/// - [site]: Its published entry.
+///
+/// ## Returns
+/// `#ok` when every slot bit checks out and the published tags and unhandled drops equal the derived sets
+/// with no duplicates.
+///
+/// ## Fails
+/// `#invalidRestitution` for an unknown node, an empty mask, a bad slot, or a tag or drop mismatch.
+local verify_single_restituted_call(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  outcomes: ModuleOutcomes,
+  ext: VerifyExt,
+  obs: ObservedRestitutions,
+  call_nid: NodeId,
+  site: RestitutedCallSite,
+) -> RcCheck {
+  call_reg = node_region(m, call_nid);
+  empty_v: [ValueId] = [];
+  inputs = match zir_node_inputs(m, call_nid) { #some(xs) -> xs, #none -> empty_v };
+  known = match m.nodes[call_nid] { #outOfBounds -> false, _ -> true };
+  if !known || site.slot_mask == 0 {
+    #err(
+      rest_err(
+        call_reg,
+        #some(call_nid),
+        0,
+        "published restituted_calls contains unknown node or empty slot_mask",
+      ),
+    )
+  } else {
+    // Visit the set bits in ascending order, as the Rust trailing-zeros loop does.
+    start: #ok((Map(int, bool), Map((ValueId, int), bool))) | #err(RcPlanError) = #ok((Map(), Map()));
+    derived = loop slot {
+      initial res = start;
+      while slot < 64 && match res { #ok(_) -> true, #err(_) -> false };
+      res' = if bitAnd(site.slot_mask, shl(1, slot)) == 0 { res } else {
+        match res {
+          #ok(acc) -> verify_restituted_call_slot(m, plan, outcomes, ext, obs, call_nid, inputs, slot, acc),
+          e -> e,
+        }
+      };
+      res
+    };
+    match derived {
+      #err(e) -> #err(e),
+      #ok((expected_tags, expected_unhandled)) -> {
+        actual_tags = loop i {
+          initial s: Map(int, bool) = Map();
+          while i < site.tags.len;
+          s' = match site.tags[i] { #outOfBounds -> s, t -> s.set(t.raw, true) };
+          s
+        };
+        actual_unhandled = loop i {
+          initial s: Map((ValueId, int), bool) = Map();
+          while i < site.unhandled_drops.len;
+          s' = match site.unhandled_drops[i] { #outOfBounds -> s, d -> s.set((d.value, d.tag.raw), true) };
+          s
+        };
+        // A duplicate entry shrinks the set below the list length, which Rust rejects too.
+        if actual_tags.keys().len != site.tags.len || !tag_sets_equal(actual_tags, expected_tags) {
+          #err(
+            rest_err(
+              call_reg,
+              #some(call_nid),
+              0,
+              "published restituted_calls.tags disagrees with verified untouched tags",
+            ),
+          )
+        } else if actual_unhandled.keys().len != site.unhandled_drops.len
+          || !pair_sets_equal(actual_unhandled, expected_unhandled) {
+          #err(
+            rest_err(
+              call_reg,
+              #some(call_nid),
+              0,
+              "published restituted_calls.unhandled_drops disagrees with unmatched ElseHandle tags",
+            ),
+          )
+        } else { #ok }
+      },
+    }
+  }
+}
+
+/// Verifies every `(call, slot, tag)` relation in `plan.restituted_calls` against verified `Restitute` edges,
+/// outcomes, and unmatched `ElseHandle` tags (Rust `verify_published_restituted_calls`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [outcomes]: Derived outcome summaries.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// `#ok` when the published table and the observed restitutions agree.
+///
+/// ## Fails
+/// `#invalidRestitution` for the first observed slot missing from the table (in ascending `(call, slot)`
+/// order), else the first failing published call in ascending node order.
+verify_published_restituted_calls(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  outcomes: ModuleOutcomes,
+  ext: VerifyExt,
+) -> RcCheck {
+  obs = collect_observed_restitutions(m, plan, ext);
+  // The union of both observed sets, iterated in ascending key order like Rust `BTreeSet::union`.
+  else_keys = obs.else_required_slots.keys();
+  all_slots = loop i {
+    initial u = obs.gamma_slots;
+    while i < else_keys.len;
+    u' = match else_keys[i] { #outOfBounds -> u, k -> u.set(k, true) };
+    u
+  };
+  keys = all_slots.keys();
+  omitted = loop i {
+    initial res: RcCheck = #ok;
+    while i < keys.len && match res { #ok -> true, #err(_) -> false };
+    res' = match keys[i] {
+      #outOfBounds -> res,
+      (call_nid, slot) -> {
+        present = match rc_plan_restituted_call(plan, call_nid) {
+          #none -> false,
+          #some(site) -> slot >= 0 && slot < 64 && bitAnd(site.slot_mask, shl(1, slot)) != 0,
+        };
+        if present { res } else {
+          #err(
+            rest_err(
+              node_region(m, call_nid),
+              #some(call_nid),
+              node_slot_val(m, call_nid, slot),
+              "published restituted_calls omits an actively restituted call slot",
+            ),
+          )
+        }
+      },
+    };
+    res
+  };
+  // Published entries are sorted by node, matching the Rust `BTreeMap` order.
+  loop i {
+    initial res: RcCheck = omitted;
+    while i < plan.restituted_calls.len && match res { #ok -> true, #err(_) -> false };
+    res' = match plan.restituted_calls[i] {
+      #outOfBounds -> res,
+      e -> verify_single_restituted_call(m, plan, outcomes, ext, obs, e.node, e.site),
+    };
+    res
+  }
+}

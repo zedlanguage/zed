@@ -1,0 +1,345 @@
+//! Stumm-Walther online binomial checkpoint eviction for bounded-slot (`<= max_slots`) RVSDG `Theta` loops
+//! when `T` is unknown or exceeds `step_hint` (`zed/selfhost/zir/ad_vjp/theta_ckpt_online.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/theta_ckpt_online.rs 1-to-1.
+
+import zir.builder.{ParamSpec, param_spec_typed};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ad_vjp.builder.{
+  vb_create_region,
+  vb_emit_apply,
+  vb_emit_const_ty,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_emit_theta,
+  vb_set_region_results,
+};
+
+import zir.ad_vjp.state.{VjpState};
+
+import zir.ad_vjp.theta_revolve.{CkptTypes, emit_select_int};
+
+import span.types.{Span};
+
+/// Stumm-Walther online binomial checkpoint update: fills until `max_slots`, then evicts the leftmost
+/// `j in 1..max_slots` whose merged interval fits within `beta(max_slots - j + 1, r - 1)` and pushes
+/// `(next_t, next_s)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [parent]: enclosing `RegionId`.
+/// - [next_t]: current step index `ValueId`.
+/// - [next_s]: current packed loop state `ValueId`.
+/// - [ckpts]: current checkpoint stack `ValueId`.
+/// - [cty]: immutable [CkptTypes] metadata.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, updated_ckpts_val)`.
+emit_online_binomial_update(
+  st: VjpState,
+  parent: int,
+  next_t: int,
+  next_s: int,
+  ckpts: int,
+  cty: CkptTypes,
+  span: Span,
+) -> (VjpState, int) {
+  len = vb_emit_prim_ty(st.builder, parent, #arrayLen, [ckpts], #int, span);
+  cap = vb_emit_const_ty(len.b, parent, #int(cty.max_slots), #int, span);
+  has_room = vb_emit_prim_ty(cap.b, parent, #lt, [len.val, cap.val], #bool, span);
+  specs = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, cty.state_ty),
+    param_spec_typed(#none, cty.ckpts_ty),
+  ];
+  // While `ckpts.len < max_slots`, push `(next_t, next_s)` directly.
+  rp = vb_create_region(has_room.b, #gammaBranch, specs);
+  entry = vb_emit_prim_ty(
+    rp.b,
+    rp.rid,
+    #tupleMake,
+    [rp.params[0] else #outOfBounds -> 0, rp.params[1] else #outOfBounds -> 0],
+    cty.ckpt_ty,
+    span,
+  );
+  pushed = vb_emit_prim_ty(
+    entry.b,
+    rp.rid,
+    #arrayPush,
+    [rp.params[2] else #outOfBounds -> 0, entry.val],
+    cty.ckpts_ty,
+    span,
+  );
+  b1 = vb_set_region_results(pushed.b, rp.rid, [pushed.val]);
+  // Once full, run binomial victim eviction before pushing.
+  re = vb_create_region(b1, #gammaBranch, specs);
+  ev = emit_online_evict_and_push(
+    st with { builder = re.b },
+    re.rid,
+    re.params[0] else #outOfBounds -> 0,
+    re.params[1] else #outOfBounds -> 0,
+    re.params[2] else #outOfBounds -> 0,
+    cty,
+    span,
+  );
+  b2 = vb_set_region_results(ev[0].builder, re.rid, [ev[1]]);
+  g = vb_emit_gamma(
+    b2,
+    parent,
+    has_room.val,
+    [next_t, next_s, ckpts],
+    [re.rid, rp.rid],
+    [edge_fact_typed(cty.ckpts_ty)],
+    span,
+  );
+  (ev[0] with { builder = g.b }, g.vals[0] else #outOfBounds -> ckpts)
+}
+
+/// Computes target repetition count `r - 1`, scans for a binomial victim slot `j >= 1`, and splices it out
+/// before pushing `(next_t, next_s)` if a victim is found.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [parent]: enclosing eviction branch `RegionId`.
+/// - [next_t]: current step index `ValueId`.
+/// - [next_s]: current packed state `ValueId`.
+/// - [ckpts]: full checkpoint array `ValueId`.
+/// - [cty]: immutable [CkptTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, next_ckpts_val)`.
+local emit_online_evict_and_push(
+  st: VjpState,
+  parent: int,
+  next_t: int,
+  next_s: int,
+  ckpts: int,
+  cty: CkptTypes,
+  span: Span,
+) -> (VjpState, int) {
+  k1 = vb_emit_const_ty(st.builder, parent, #int(1), #int, span);
+  z0 = vb_emit_const_ty(k1.b, parent, #int(0), #int, span);
+  cap = vb_emit_const_ty(z0.b, parent, #int(cty.max_slots), #int, span);
+  step_p1 = vb_emit_prim_ty(cap.b, parent, #add, [next_t, k1.val], #int, span);
+  r_call = vb_emit_apply(
+    step_p1.b,
+    parent,
+    #direct(cty.revolve.min_reps_fn),
+    [step_p1.val, cap.val],
+    [edge_fact_typed(#int)],
+    span,
+  );
+  r_m1 = vb_emit_prim_ty(r_call.b, parent, #sub, [r_call.vals[0] else #outOfBounds -> 0, k1.val], #int, span);
+  vic = emit_find_online_victim(st with { builder = r_m1.b }, parent, next_t, ckpts, r_m1.val, cty, span);
+  has_vic = vb_emit_prim_ty(vic[0].builder, parent, #gt, [vic[1], z0.val], #bool, span);
+  s_specs: [ParamSpec] = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, cty.state_ty),
+    param_spec_typed(#none, cty.ckpts_ty),
+    param_spec_typed(#none, #int),
+  ];
+  rk = vb_create_region(has_vic.b, #gammaBranch, s_specs);
+  b1 = vb_set_region_results(rk.b, rk.rid, [rk.params[2] else #outOfBounds -> 0]);
+  sp_br = build_splice_push_branch(vic[0] with { builder = b1 }, s_specs, cty, span);
+  g = vb_emit_gamma(
+    sp_br[0].builder,
+    parent,
+    has_vic.val,
+    [next_t, next_s, ckpts, vic[1]],
+    [rk.rid, sp_br[1]],
+    [edge_fact_typed(cty.ckpts_ty)],
+    span,
+  );
+  (sp_br[0] with { builder = g.b }, g.vals[0] else #outOfBounds -> ckpts)
+}
+
+/// Builds the branch splicing out slot `victim` (`ckpts[0..victim] ++ ckpts[victim+1..cap]`) and pushing
+/// `(next_t, next_s)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [s_specs]: `[Int, state_ty, ckpts_ty, Int]` branch parameter specs.
+/// - [cty]: immutable [CkptTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, branch_rid)`.
+local build_splice_push_branch(st: VjpState, s_specs: [ParamSpec], cty: CkptTypes, span: Span) -> (
+  VjpState,
+  int,
+) {
+  rb = vb_create_region(st.builder, #gammaBranch, s_specs);
+  sp0 = rb.params[0] else #outOfBounds -> 0;
+  sp1 = rb.params[1] else #outOfBounds -> 0;
+  sp2 = rb.params[2] else #outOfBounds -> 0;
+  sp3 = rb.params[3] else #outOfBounds -> 0;
+  sz0 = vb_emit_const_ty(rb.b, rb.rid, #int(0), #int, span);
+  sk1 = vb_emit_const_ty(sz0.b, rb.rid, #int(1), #int, span);
+  scap = vb_emit_const_ty(sk1.b, rb.rid, #int(cty.max_slots), #int, span);
+  vp1 = vb_emit_prim_ty(scap.b, rb.rid, #add, [sp3, sk1.val], #int, span);
+  left = vb_emit_prim_ty(vp1.b, rb.rid, #arraySlice, [sp2, sz0.val, sp3], cty.ckpts_ty, span);
+  right = vb_emit_prim_ty(left.b, rb.rid, #arraySlice, [sp2, vp1.val, scap.val], cty.ckpts_ty, span);
+  merged = vb_emit_prim_ty(right.b, rb.rid, #arrayConcat, [left.val, right.val], cty.ckpts_ty, span);
+  entry = vb_emit_prim_ty(merged.b, rb.rid, #tupleMake, [sp0, sp1], cty.ckpt_ty, span);
+  pushed = vb_emit_prim_ty(entry.b, rb.rid, #arrayPush, [merged.val, entry.val], cty.ckpts_ty, span);
+  b1 = vb_set_region_results(pushed.b, rb.rid, [pushed.val]);
+  (st with { builder = b1 }, rb.rid)
+}
+
+/// Emits the `Theta` scan finding the leftmost eviction victim `j in 1..max_slots` (or `0` if none).
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [parent]: enclosing `RegionId`.
+/// - [next_t]: current step index `ValueId`.
+/// - [ckpts]: checkpoint array `ValueId`.
+/// - [r_m1]: repetition budget `r - 1`.
+/// - [cty]: immutable [CkptTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, victim_idx_val)`.
+local emit_find_online_victim(
+  st: VjpState,
+  parent: int,
+  next_t: int,
+  ckpts: int,
+  r_m1: int,
+  cty: CkptTypes,
+  span: Span,
+) -> (VjpState, int) {
+  tb = build_victim_scan_body(st, cty, span);
+  init_j = vb_emit_const_ty(tb[0].builder, parent, #int(1), #int, span);
+  init_v = vb_emit_const_ty(init_j.b, parent, #int(0), #int, span);
+  th = vb_emit_theta(
+    init_v.b,
+    parent,
+    tb[1],
+    [init_j.val, init_v.val, next_t, ckpts, r_m1],
+    [
+      edge_fact_typed(#int),
+      edge_fact_typed(#int),
+      edge_fact_typed(#int),
+      edge_fact_typed(cty.ckpts_ty),
+      edge_fact_typed(#int),
+    ],
+    span,
+  );
+  (tb[0] with { builder = th.b }, th.vals[1] else #outOfBounds -> init_v.val)
+}
+
+/// Builds the `ThetaBody` checking whether merging interval around slot `j` fits in `beta`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [cty]: immutable [CkptTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, theta_body_rid)`.
+local build_victim_scan_body(st: VjpState, cty: CkptTypes, span: Span) -> (VjpState, int) {
+  tb_specs = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, cty.ckpts_ty),
+    param_spec_typed(#none, #int),
+  ];
+  rt = vb_create_region(st.builder, #thetaBody, tb_specs);
+  tp0 = rt.params[0] else #outOfBounds -> 0;
+  tp1 = rt.params[1] else #outOfBounds -> 0;
+  tp2 = rt.params[2] else #outOfBounds -> 0;
+  tp3 = rt.params[3] else #outOfBounds -> 0;
+  tp4 = rt.params[4] else #outOfBounds -> 0;
+  t1 = vb_emit_const_ty(rt.b, rt.rid, #int(1), #int, span);
+  tz0 = vb_emit_const_ty(t1.b, rt.rid, #int(0), #int, span);
+  tcap = vb_emit_const_ty(tz0.b, rt.rid, #int(cty.max_slots), #int, span);
+  jm1 = vb_emit_prim_ty(tcap.b, rt.rid, #sub, [tp0, t1.val], #int, span);
+  prev_ck = vb_emit_prim_ty(jm1.b, rt.rid, #arrayGet, [tp3, jm1.val], cty.ckpt_ty, span);
+  prev_t = vb_emit_prim_ty(prev_ck.b, rt.rid, #tupleGet(0), [prev_ck.val], #int, span);
+  jp1 = vb_emit_prim_ty(prev_t.b, rt.rid, #add, [tp0, t1.val], #int, span);
+  nxt_r = emit_victim_next_t(st with { builder = jp1.b }, rt.rid, tp3, jp1.val, tp2, tcap.val, cty, span);
+  gap = vb_emit_prim_ty(nxt_r[0].builder, rt.rid, #sub, [nxt_r[1], prev_t.val], #int, span);
+  avail = vb_emit_prim_ty(gap.b, rt.rid, #sub, [tcap.val, jm1.val], #int, span);
+  al_call = vb_emit_apply(
+    avail.b,
+    rt.rid,
+    #direct(cty.revolve.beta_fn),
+    [avail.val, tp4],
+    [edge_fact_typed(#int)],
+    span,
+  );
+  fits = vb_emit_prim_ty(
+    al_call.b,
+    rt.rid,
+    #le,
+    [gap.val, al_call.vals[0] else #outOfBounds -> 0],
+    #bool,
+    span,
+  );
+  sel_v = emit_select_int(nxt_r[0] with { builder = fits.b }, rt.rid, fits.val, tp0, tp1, span);
+  still_none = vb_emit_prim_ty(sel_v[0].builder, rt.rid, #eq, [sel_v[1], tz0.val], #bool, span);
+  more = vb_emit_prim_ty(still_none.b, rt.rid, #lt, [jp1.val, tcap.val], #bool, span);
+  cont = vb_emit_prim_ty(more.b, rt.rid, #and, [still_none.val, more.val], #bool, span);
+  b1 = vb_set_region_results(cont.b, rt.rid, [cont.val, jp1.val, sel_v[1], tp2, tp3, tp4]);
+  (sel_v[0] with { builder = b1 }, rt.rid)
+}
+
+/// Returns `ckpts[jp1].0` when `jp1 < max_slots`, or `next_t` for the rightmost slot.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [tb]: enclosing `ThetaBody` `RegionId`.
+/// - [ckpts]: checkpoint array `ValueId`.
+/// - [jp1]: right-neighbor index `j + 1`.
+/// - [next_t]: current forward step index.
+/// - [tcap]: `max_slots` constant `ValueId`.
+/// - [cty]: immutable [CkptTypes].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, next_t_neighbor_val)`.
+local emit_victim_next_t(
+  st: VjpState,
+  tb: int,
+  ckpts: int,
+  jp1: int,
+  next_t: int,
+  tcap: int,
+  cty: CkptTypes,
+  span: Span,
+) -> (VjpState, int) {
+  has_next = vb_emit_prim_ty(st.builder, tb, #lt, [jp1, tcap], #bool, span);
+  specs = [
+    param_spec_typed(#none, cty.ckpts_ty),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, #int),
+  ];
+  r_end = vb_create_region(has_next.b, #gammaBranch, specs);
+  b1 = vb_set_region_results(r_end.b, r_end.rid, [r_end.params[2] else #outOfBounds -> 0]);
+  r_arr = vb_create_region(b1, #gammaBranch, specs);
+  nxt_ck = vb_emit_prim_ty(
+    r_arr.b,
+    r_arr.rid,
+    #arrayGet,
+    [r_arr.params[0] else #outOfBounds -> 0, r_arr.params[1] else #outOfBounds -> 0],
+    cty.ckpt_ty,
+    span,
+  );
+  nxt_t = vb_emit_prim_ty(nxt_ck.b, r_arr.rid, #tupleGet(0), [nxt_ck.val], #int, span);
+  b2 = vb_set_region_results(nxt_t.b, r_arr.rid, [nxt_t.val]);
+  g = vb_emit_gamma(
+    b2,
+    tb,
+    has_next.val,
+    [ckpts, jp1, next_t],
+    [r_end.rid, r_arr.rid],
+    [edge_fact_typed(#int)],
+    span,
+  );
+  (st with { builder = g.b }, g.vals[0] else #outOfBounds -> next_t)
+}

@@ -1,0 +1,385 @@
+//! Versioned, bounds-checked, anti-OOM, strictly iterative binary codec for [FrameWindowPlan].
+//!
+//! Mirrors: crates/zed-zir/src/frames_codec.rs. Omits debug variable names and source spans, verifies exact
+//! EOF and the embedded α-invariant BLAKE3-256 digest on decode, and runs [validate_frame_window_plan]
+//! fail-closed before returning.
+
+import zir.frames.{
+  FrameAccessKind,
+  FrameAccessSite,
+  FrameVarWindowSpec,
+  FrameWindowPlan,
+  frame_access_kind_tag,
+  frame_bounds_proof_from_tag,
+  frame_bounds_proof_tag,
+};
+
+import zir.frames_hash.{compute_frame_window_digest};
+
+import zir.frames_validate.{validate_frame_window_plan};
+
+import zir.frames_codec_spec.{decode_retention, decode_step_count, encode_retention, encode_step_count};
+
+import zir.frames_validate_err.{FramePlanError};
+
+import zir.theta_validate.{ThetaError};
+
+import zir.theta_codec_ty_zir.{decode_zir_type, encode_zir_type};
+
+import zir.bytes.{bytes_eq4};
+
+import zir.theta_codec_ty.{
+  Reader,
+  reader_is_eof,
+  reader_new,
+  reader_read_bool,
+  reader_read_bytes,
+  reader_read_count,
+  reader_read_opt_u32,
+  reader_read_u16,
+  reader_read_u32,
+  reader_read_u64,
+  reader_read_u8,
+  push_bool,
+  push_opt_u32,
+  push_u16,
+  push_u32,
+  push_u32_len,
+  push_u64,
+  push_u8,
+};
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{concat_ints};
+
+/// Current binary schema version for [FrameWindowPlan] (`1`).
+///
+/// Mirrors `frames_codec::FRAME_CODEC_VERSION`.
+///
+/// ## Returns
+/// `1`.
+frame_codec_version() -> int {
+  1
+}
+
+/// Converts a low-level [ThetaError] reader failure into `#theta(e)`.
+///
+/// Mirrors Rust's `#[from] ThetaError` conversion on `FramePlanError`.
+///
+/// ## Params
+/// - [e]: Reader error.
+///
+/// ## Returns
+/// Wrapped [FramePlanError].
+local lift_theta_err(e: ThetaError) -> FramePlanError {
+  #theta(e)
+}
+
+/// Appends one [FrameAccessSite] onto [buf] (excluding `span`).
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [site]: Frame access site.
+///
+/// ## Returns
+/// Extended byte buffer.
+local encode_access_site(buf: [int], site: FrameAccessSite) -> [int] {
+  b1 = push_u8(push_u32(buf, site.var_slot), frame_access_kind_tag(site.kind));
+  b2 = match site.kind {
+    #relativeLookback(dist) -> push_u32(b1, dist),
+    #absoluteIndex(gen_index) -> push_u64(b1, gen_index),
+    #sliceLastK(k) -> push_u32(b1, k),
+    #dynamicLookback(mw) -> push_u64(b1, mw),
+  };
+  push_u64(push_u8(b2, frame_bounds_proof_tag(site.bounds)), site.min_step_at_site)
+}
+
+/// Encodes [plan] into a canonical versioned `ZFWP` v1 binary payload (strictly iterative).
+///
+/// Mirrors `crates/zed-zir/src/frames_codec.rs::encode_frame_window_plan` byte-for-byte.
+///
+/// ## Params
+/// - [plan]: Frame-window plan to serialize.
+/// - [interner]: String interner resolving symbol names inside variable types.
+///
+/// ## Returns
+/// Canonical little-endian binary byte array (`0..=255` elements).
+encode_frame_window_plan(plan: FrameWindowPlan, interner: StringInterner) -> [int] {
+  // Magic `"ZFWP"` = `[90, 70, 87, 80]` followed by version `1`.
+  b0 = push_u16([90, 70, 87, 80], frame_codec_version());
+  b1 = push_bool(
+    push_opt_u32(encode_step_count(b0, plan.step_count), plan.demanded_bound),
+    plan.has_break_checkpoints,
+  );
+  // Encode per-variable retention windows (omitting `debug_name`).
+  def_v = FrameVarWindowSpec(
+    slot: 0,
+    ty: #unknown,
+    local_var: false,
+    max_lookback: 0,
+    retention: #inPlaceZero,
+    sentinel_depth: 0,
+    may_carry_skipped_sentinel: false,
+    debug_name: #none,
+  );
+  b2 = loop i {
+    initial .acc = push_u32_len(b1, plan.vars.len);
+    while i < plan.vars.len;
+    vspec = plan.vars[i] else #outOfBounds -> def_v;
+    a1 = encode_zir_type(push_u32(acc, vspec.slot), vspec.ty, interner);
+    a1b = push_u32(push_bool(a1, vspec.local_var), vspec.max_lookback);
+    a2 = encode_retention(a1b, vspec.retention);
+    acc' = push_bool(push_u32(a2, vspec.sentinel_depth), vspec.may_carry_skipped_sentinel);
+  }.acc;
+  // Encode planned access sites (omitting `span`).
+  def_s = FrameAccessSite(
+    var_slot: 0,
+    kind: #absoluteIndex(0),
+    bounds: #runtimeGuarded,
+    min_step_at_site: 0,
+    span: span_synthetic(),
+  );
+  b3 = loop i {
+    initial .acc = push_u32_len(b2, plan.access_sites.len);
+    while i < plan.access_sites.len;
+    site = plan.access_sites[i] else #outOfBounds -> def_s;
+    acc' = encode_access_site(acc, site);
+  }.acc;
+  // Append 32-byte α-invariant BLAKE3-256 digest.
+  concat_ints(b3, plan.digest.bytes)
+}
+
+/// Decodes one [FrameVarWindowSpec] from [r] while interning symbol names into [it].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+/// - [it]: String interner.
+///
+/// ## Returns
+/// Triple `(Reader, StringInterner, FrameVarWindowSpec)`, or `#err(FramePlanError)`.
+local decode_var_window(r: Reader, it: StringInterner) -> (Reader, StringInterner, FrameVarWindowSpec)
+  | #err(FramePlanError) {
+  match reader_read_u32(r) {
+    #err(e) -> #err(lift_theta_err(e)),
+    (r1, slot) -> match decode_zir_type(r1, it) {
+      #err(e) -> #err(lift_theta_err(e)),
+      (r2, it1, ty) -> match reader_read_bool(r2) {
+        #err(e) -> #err(lift_theta_err(e)),
+        (r3, local_var) -> match reader_read_u32(r3) {
+          #err(e) -> #err(lift_theta_err(e)),
+          (r4, max_lookback) -> match decode_retention(r4) {
+            #err(e) -> #err(e),
+            (r5, retention) -> match reader_read_u32(r5) {
+              #err(e) -> #err(lift_theta_err(e)),
+              (r6, sentinel_depth) -> match reader_read_bool(r6) {
+                #err(e) -> #err(lift_theta_err(e)),
+                (r7, may_carry_skipped_sentinel) -> (
+                  r7,
+                  it1,
+                  FrameVarWindowSpec(
+                    slot:,
+                    ty:,
+                    local_var:,
+                    max_lookback:,
+                    retention:,
+                    sentinel_depth:,
+                    may_carry_skipped_sentinel:,
+                    debug_name: #none,
+                  ),
+                ),
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Decodes one [FrameAccessKind] variant from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, FrameAccessKind)`, or `#err(FramePlanError)`.
+local decode_access_kind(r: Reader) -> (Reader, FrameAccessKind) | #err(FramePlanError) {
+  match reader_read_u8(r) {
+    #err(e) -> #err(lift_theta_err(e)),
+    (r1, tag) -> match tag {
+      1 -> match reader_read_u32(r1) {
+        #err(e) -> #err(lift_theta_err(e)),
+        (r2, dist) -> (r2, #relativeLookback(dist)),
+      },
+      2 -> match reader_read_u64(r1) {
+        #err(e) -> #err(lift_theta_err(e)),
+        (r2, gen_index) -> (r2, #absoluteIndex(gen_index)),
+      },
+      3 -> match reader_read_u32(r1) { #err(e) -> #err(lift_theta_err(e)), (r2, k) -> (r2, #sliceLastK(k)) },
+      4 -> match reader_read_u64(r1) {
+        #err(e) -> #err(lift_theta_err(e)),
+        (r2, mw) -> (r2, #dynamicLookback(mw)),
+      },
+      _ -> #err(#codec("invalid access kind tag")),
+    },
+  }
+}
+
+/// Decodes one [FrameAccessSite] from [r].
+///
+/// ## Params
+/// - [r]: Reader cursor.
+///
+/// ## Returns
+/// Tuple `(Reader, FrameAccessSite)`, or `#err(FramePlanError)`.
+local decode_access_site(r: Reader) -> (Reader, FrameAccessSite) | #err(FramePlanError) {
+  match reader_read_u32(r) {
+    #err(e) -> #err(lift_theta_err(e)),
+    (r1, var_slot) -> match decode_access_kind(r1) {
+      #err(e) -> #err(e),
+      (r2, kind) -> match reader_read_u8(r2) {
+        #err(e) -> #err(lift_theta_err(e)),
+        (r3, btag) -> match frame_bounds_proof_from_tag(btag) {
+          #none -> #err(#codec("invalid bounds proof tag")),
+          bounds -> match reader_read_u64(r3) {
+            #err(e) -> #err(lift_theta_err(e)),
+            (r4, min_step_at_site) -> (
+              r4,
+              FrameAccessSite(var_slot:, kind:, bounds:, min_step_at_site:, span: span_synthetic()),
+            ),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Decodes the `vars` table from [r] with anti-OOM count checking.
+local decode_vars_table(r: Reader, it: StringInterner) -> (Reader, StringInterner, [FrameVarWindowSpec])
+  | #err(FramePlanError) {
+  match reader_read_count(r) {
+    #err(e) -> #err(lift_theta_err(e)),
+    (r1, cnt) -> {
+      res = loop i {
+        initial .cur_r = r1;
+        initial .cur_it = it;
+        initial .out: [FrameVarWindowSpec] = [];
+        initial .failed = false;
+        initial .err: FramePlanError = #digestMismatch;
+        while i < cnt && !failed;
+        match decode_var_window(cur_r, cur_it) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          (nr, nit, vspec) -> {
+            cur_r' = nr;
+            cur_it' = nit;
+            out' = out.push(vspec);
+          },
+        };
+      };
+      if res.failed { #err(res.err) } else { (res.cur_r, res.cur_it, res.out) }
+    },
+  }
+}
+
+/// Decodes the `access_sites` table from [r] with anti-OOM count checking.
+local decode_sites_table(r: Reader) -> (Reader, [FrameAccessSite]) | #err(FramePlanError) {
+  match reader_read_count(r) {
+    #err(e) -> #err(lift_theta_err(e)),
+    (r1, cnt) -> {
+      res = loop i {
+        initial .cur = r1;
+        initial .out: [FrameAccessSite] = [];
+        initial .failed = false;
+        initial .err: FramePlanError = #digestMismatch;
+        while i < cnt && !failed;
+        match decode_access_site(cur) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          (nr, site) -> {
+            cur' = nr;
+            out' = out.push(site);
+          },
+        };
+      };
+      if res.failed { #err(res.err) } else { (res.cur, res.out) }
+    },
+  }
+}
+
+/// Decodes body fields after header checks, verifies digest & EOF, and validates fail-closed.
+local decode_frame_plan_body(r: Reader, interner: StringInterner) -> (StringInterner, FrameWindowPlan)
+  | #err(FramePlanError) {
+  match decode_step_count(r) {
+    #err(e) -> #err(e),
+    (r1, step_count) -> match reader_read_opt_u32(r1) {
+      #err(e) -> #err(lift_theta_err(e)),
+      (r2, demanded_bound) -> match reader_read_bool(r2) {
+        #err(e) -> #err(lift_theta_err(e)),
+        (r3, has_break_checkpoints) -> match decode_vars_table(r3, interner) {
+          #err(e) -> #err(e),
+          (r4, it1, vars) -> match decode_sites_table(r4) {
+            #err(e) -> #err(e),
+            (r5, access_sites) -> match reader_read_bytes(r5, 32) {
+              #err(e) -> #err(lift_theta_err(e)),
+              (r6, dbytes) -> if !reader_is_eof(r6) {
+                #err(#codec("trailing bytes after frame window digest"))
+              } else {
+                plan = FrameWindowPlan(
+                  vars:,
+                  step_count:,
+                  demanded_bound:,
+                  has_break_checkpoints:,
+                  access_sites:,
+                  digest: Digest(bytes: dbytes),
+                  span: span_synthetic(),
+                );
+                if !digest_eq(compute_frame_window_digest(plan, it1), plan.digest) {
+                  #err(#digestMismatch)
+                } else {
+                  match validate_frame_window_plan(plan, it1) { #err(e) -> #err(e), #ok -> (it1, plan) }
+                }
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Decodes, digest-checks, and fail-closed validates a [FrameWindowPlan] from canonical `ZFWP` v1 binary
+/// bytes with anti-OOM bounds checks.
+///
+/// Mirrors `crates/zed-zir/src/frames_codec.rs::decode_frame_window_plan`.
+///
+/// ## Params
+/// - [bytes]: Encoded binary byte slice.
+/// - [interner]: String interner updated with decoded type symbols.
+///
+/// ## Returns
+/// Tuple `(StringInterner, FrameWindowPlan)`, or `#err(FramePlanError)`.
+decode_frame_window_plan(bytes: [int], interner: StringInterner) -> (StringInterner, FrameWindowPlan)
+  | #err(FramePlanError) {
+  r0 = reader_new(bytes);
+  match reader_read_bytes(r0, 4) {
+    #err(e) -> #err(lift_theta_err(e)),
+    (r1, magic) -> if !bytes_eq4(magic, 90, 70, 87, 80) { #err(#codec("bad magic header")) } else {
+      match reader_read_u16(r1) {
+        #err(e) -> #err(lift_theta_err(e)),
+        (r2, ver) -> if ver != frame_codec_version() { #err(#codec("unsupported version")) } else {
+          decode_frame_plan_body(r2, interner)
+        },
+      }
+    },
+  }
+}

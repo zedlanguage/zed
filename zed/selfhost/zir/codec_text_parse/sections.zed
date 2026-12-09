@@ -1,0 +1,174 @@
+//! Module header and trailing-section parsers for canonical ZIR text.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_parse.rs (the header and trailing-section parts of
+//! `decode_text_impl`). The trailing section bodies are parsed by `zir.keypath_text`, `zir.remap_text_parse`,
+//! `zir.ddg_text`, and `zir.ddg_text_plans`.
+
+import zir.codec_text_lex.{
+  TextLexer,
+  parse_uint_bounded,
+  text_lexer_err,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_u32,
+  text_lexer_peek_lparen,
+};
+
+import zir.codec_text_parse.frames.{expect_head};
+
+import zir.ddg_text.{parse_ddg_ranks_body};
+
+import zir.ddg_text_plans.{parse_attached_plans_body};
+
+import zir.error.{CodecError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.keypath_text.{parse_keypaths_body};
+
+import zir.remap_text_parse.{parse_remaps_body};
+
+import intern.interner.{StringInterner};
+
+import num.error.{int_dec_str};
+
+import span.types.{u32_max};
+
+/// Current text format version emitted by `zir.codec_text.encode_text` and accepted by
+/// `zir.codec_text_parse.decode_text_impl`.
+///
+/// Defined here rather than in `zir.codec_text` (as in Rust) because `zir.codec_text` imports the parser.
+TEXT_FORMAT_VERSION = 1;
+
+/// Parses `(zir-module (version 1) (entry none|fN)`, leaving the lexer after the entry clause.
+///
+/// ## Params
+/// - [lex]: Fresh lexer over the whole input.
+///
+/// ## Returns
+/// `(lexer, entry)`, or `#err(CodecError)` for a wrong head, an unsupported version, or a bad entry token.
+parse_module_header(lex: TextLexer) -> (TextLexer, #none | #some(FuncId)) | #err(CodecError) {
+  head: (TextLexer, int) | #err(CodecError) = match expect_head(lex, "zir-module") {
+    #err(e) -> #err(e),
+    l1 -> match expect_head(l1, "version") { #err(e) -> #err(e), l2 -> text_lexer_parse_u32(l2) },
+  };
+  match head {
+    #err(e) -> #err(e),
+    (l3, ver) -> if ver != TEXT_FORMAT_VERSION {
+      #err(text_lexer_err(l3, "unsupported text format version " ++ int_dec_str(ver)))
+    } else {
+      match text_lexer_expect_rparen(l3) {
+        #err(e) -> #err(e),
+        l4 -> match expect_head(l4, "entry") {
+          #err(e) -> #err(e),
+          l5 -> match text_lexer_next_atom(l5) {
+            #err(e) -> #err(e),
+            (l6, tok) -> {
+              bad = text_lexer_err(l6, "invalid entry `" ++ tok ++ "`");
+              first = tok.byte_at(0) else #outOfBounds -> 0;
+              entry: #none | #some(FuncId) | #err(CodecError) = if tok == "none" { #none } else if first
+                != 102 { #err(bad) } else {
+                match parse_uint_bounded(tok.slice(1, tok.len), u32_max()) {
+                  #invalid -> #err(bad),
+                  f -> #some(f),
+                }
+              };
+              match entry {
+                #err(e) -> #err(e),
+                ent -> match text_lexer_expect_rparen(l6) { #err(e) -> #err(e), l7 -> (l7, ent) },
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Parses one trailing section body after its keyword; [seen] is the bit mask of sections already read.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after the section keyword.
+/// - [m]: Module under construction.
+/// - [it]: Interner.
+/// - [name]: Section keyword.
+/// - [seen]: Bits `1` keypaths, `2` remaps, `4` ddg-ranks, `8` attached-plans.
+///
+/// ## Returns
+/// `(lexer, module, interner, seen)`, or `#err(CodecError)` for an unknown or repeated section.
+local parse_trailing_section(
+  lex: TextLexer,
+  m: ZirModule,
+  it: StringInterner,
+  name: Utf8String,
+  seen: int,
+) -> (TextLexer, ZirModule, StringInterner, int) | #err(CodecError) {
+  if name == "keypaths" && bitAnd(seen, 1) == 0 {
+    match parse_keypaths_body(lex, m, it) { #err(e) -> #err(e), (l1, m1, i1) -> (l1, m1, i1, bitOr(seen, 1)) }
+  } else if name == "remaps" && bitAnd(seen, 2) == 0 {
+    match parse_remaps_body(lex, m, it) { #err(e) -> #err(e), (l1, m1, i1) -> (l1, m1, i1, bitOr(seen, 2)) }
+  } else if name == "ddg-ranks" && bitAnd(seen, 4) == 0 {
+    match parse_ddg_ranks_body(lex, m) { #err(e) -> #err(e), (l1, m1) -> (l1, m1, it, bitOr(seen, 4)) }
+  } else if name == "attached-plans" && bitAnd(seen, 8) == 0 {
+    match parse_attached_plans_body(lex, m, it) {
+      #err(e) -> #err(e),
+      (l1, m1, i1) -> (l1, m1, i1, bitOr(seen, 8)),
+    }
+  } else { #err(text_lexer_err(lex, "unexpected trailing section `" ++ name ++ "`")) }
+}
+
+/// Parses the optional trailing sections (`keypaths`, `remaps`, `ddg-ranks`, `attached-plans`), each at most
+/// once, until the next token is not `(`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after the `(funcs ...)` section.
+/// - [m]: Module under construction.
+/// - [it]: Interner.
+parse_trailing_sections(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  st = loop {
+    initial .cur = lex;
+    initial .mm = m;
+    initial .ints = it;
+    initial .seen = 0;
+    initial .done = false;
+    initial .ok = true;
+    initial .err_val: CodecError = #invalidMagic;
+    while !done && ok;
+    (l1, is_lp) = text_lexer_peek_lparen(cur);
+    if !is_lp {
+      cur' = l1;
+      done' = true;
+    } else {
+      sec: (TextLexer, ZirModule, StringInterner, int) | #err(CodecError) = match text_lexer_expect_lparen(
+        l1,
+      ) {
+        #err(e) -> #err(e),
+        l2 -> match text_lexer_next_atom(l2) {
+          #err(e) -> #err(e),
+          (l3, name) -> parse_trailing_section(l3, mm, ints, name, seen),
+        },
+      };
+      match sec {
+        #err(e) -> {
+          ok' = false;
+          err_val' = e;
+        },
+        (l4, m4, i4, s4) -> {
+          cur' = l4;
+          mm' = m4;
+          ints' = i4;
+          seen' = s4;
+        },
+      };
+    };
+  };
+  if st.ok { (st.cur, st.mm, st.ints) } else { #err(st.err_val) }
+}

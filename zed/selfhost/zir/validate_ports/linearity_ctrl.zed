@@ -1,0 +1,485 @@
+//! Linear port-token checks for `#theta`, `#elseHandle`, and `#lambda` nodes, mirroring the structured
+//! control-flow half of `crates/zed-zir/src/validate_ports/linearity.rs`.
+//!
+//! A loop body runs many times, so it may not consume outer tokens or root-minted unit inputs. An
+//! `#elseHandle` body and its handler arms must not consume the same token. A lambda may not capture a linear
+//! token at all.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/linearity.rs.
+
+import zir.validate_ports.lin_state.{LinState, lin_child_used, lin_fold_fixed, lin_fold_poly, lin_take_sum};
+
+import zir.validate_ports.state_graph_ext.{canon_val, region_get};
+
+import zir.validate_ports.tokens.{
+  LinearToken,
+  TokenSet,
+  TokenSummary,
+  empty_region_state_summary,
+  empty_token_summary,
+  linear_token_error_val,
+  linear_token_from_key,
+  token_set_contains,
+  token_set_empty,
+  union_sets,
+};
+
+import zir.validate_ports.types.{
+  MSG_ALIAS_CHILD,
+  MSG_BAD_IN,
+  MSG_BAD_OUT,
+  MSG_ELSE_BOTH,
+  MSG_FORK,
+  MSG_LAM_CAP,
+  MSG_LAM_OUTER,
+  MSG_THETA_DUP,
+  MSG_THETA_OUTER,
+  PolyViolTable,
+  is_root_unit_const,
+};
+
+import zir.validate_ports.types_lin.{
+  LinCtx,
+  child_used_owned,
+  child_used_poly_owned,
+  lin_ctx_consume,
+  lin_ctx_consume_all,
+  lin_ctx_consume_poly,
+  lin_ctx_consume_poly_all,
+  lin_ctx_err,
+  lin_ctx_record_poly_viol,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+import zir.error.{ZirError};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{zir_else_arms};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+/// Returns the first token of [a], or of [b] when [a] is empty, mirroring `a.iter().chain(&b).next()`.
+///
+/// ## Params
+/// - [a]: First token set.
+/// - [b]: Second token set.
+///
+/// ## Returns
+/// `#some(token)`, or `#none` when both sets are empty.
+local first_token(a: TokenSet, b: TokenSet) -> #some(LinearToken) | #none {
+  // Map key order stands in for Rust's hash-set iteration order; any member is a valid witness.
+  keys = a.keys().concat(b.keys());
+  if keys.len > 0 { #some(linear_token_from_key(keys[0] else #outOfBounds -> 0)) } else { #none }
+}
+
+/// Records [reason] on every `#val` token of [toks], skipping `#rootPort` tokens.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [pv0]: Polymorphic violation table.
+/// - [toks]: Tokens to record.
+/// - [reason]: Diagnostic to record.
+///
+/// ## Returns
+/// The updated table.
+local record_val_tokens(
+  c: LinCtx,
+  pv0: PolyViolTable,
+  toks: [int],
+  reason: Utf8String,
+) -> PolyViolTable = loop i {
+  initial pv = pv0;
+  while i < toks.len;
+  // Root port tokens have no polymorphic slot to blame.
+  pv' = match linear_token_from_key(get_int(toks, i, 0)) {
+    #val(v) -> lin_ctx_record_poly_viol(c, pv, v, reason),
+    #rootPort(_) -> pv,
+  };
+  pv
+};
+
+/// Checks linear token use across a `#theta` loop node, mirroring `check_theta_lin`. The body runs an unknown
+/// number of times, so it may not consume outer tokens and may not consume root-minted unit inputs.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [body]: Loop body region.
+/// - [ins]: Node input values (the loop-carried initial values).
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_THETA_OUTER`, `MSG_BAD_IN`, `MSG_ALIAS_CHILD`, or `MSG_THETA_DUP`.
+check_theta_lin(c: LinCtx, st: LinState, body: RegionId, ins: [ValueId]) -> #ok(LinState) | #err(ZirError) {
+  (sub, st1) = lin_take_sum(st, body);
+  breg = match region_get(c.m, body) { #some(r) -> r, #none -> default_region() };
+  match first_token(sub.fixed.consumed_outer, sub.fixed.returned_outer) {
+    #some(tok) -> #err(lin_ctx_err(c, linear_token_error_val(tok), MSG_THETA_OUTER)),
+    #none -> {
+      // Polymorphic outer tokens and a polymorphic loop condition are recorded, not fatal.
+      pv1 = record_val_tokens(
+        c,
+        st1.pv,
+        sub.poly.consumed_outer.keys().concat(sub.poly.returned_outer.keys()),
+        MSG_THETA_OUTER,
+      );
+      cond = get_int(breg.results, 0, -1);
+      pv2 = if cond >= 0 then lin_ctx_record_poly_viol(c, pv1, cond, MSG_BAD_OUT) else pv1;
+      fixed_idx = sub.fixed.consumed_param_indices.concat(sub.fixed.returned_param_indices);
+      match first_unit_input(c, fixed_idx, ins) {
+        #some(fv) -> #err(lin_ctx_err(c, fv, MSG_BAD_IN)),
+        #none -> {
+          poly_idx = sub.poly.consumed_param_indices.concat(sub.poly.returned_param_indices);
+          pv3 = record_unit_params(c, pv2, poly_idx, ins, breg.params);
+          match child_used_owned(c, sub.fixed, true, ins, 0) {
+            #err(e) -> #err(e),
+            #ok(uf) -> match lin_fold_fixed(c, st1 with { pv = pv3 }, uf, MSG_THETA_DUP) {
+              #err(e) -> #err(e),
+              #ok(st2) -> {
+                (up, pv4) = child_used_poly_owned(c, sub.poly, true, ins, 0, st2.pv);
+                #ok(lin_fold_poly(c, st2 with { pv = pv4 }, up, MSG_THETA_DUP))
+              },
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Returns the first loop input selected by [idxs] that is a root unit constant. This is the fixed-side
+/// parameter loop of `check_theta_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [idxs]: Body parameter indices the body consumes or returns.
+/// - [ins]: Loop input values.
+///
+/// ## Returns
+/// `#some(value)` for the first offending input, or `#none`.
+local first_unit_input(c: LinCtx, idxs: [int], ins: [ValueId]) -> #some(ValueId) | #none {
+  hit = loop i {
+    initial found = -1;
+    while found < 0 && i < idxs.len;
+    fv = get_int(ins, get_int(idxs, i, -1), -1);
+    found' = if fv >= 0 && is_root_unit_const(c.m, fv) then fv else -1;
+    found
+  };
+  if hit >= 0 { #some(hit) } else { #none }
+}
+
+/// Records `MSG_BAD_IN` on each body parameter whose loop input is a root unit constant. This is the
+/// polymorphic-side parameter loop of `check_theta_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [pv0]: Polymorphic violation table.
+/// - [idxs]: Body parameter indices the body consumes or returns.
+/// - [ins]: Loop input values.
+/// - [params]: Body region parameters.
+///
+/// ## Returns
+/// The updated table.
+local record_unit_params(
+  c: LinCtx,
+  pv0: PolyViolTable,
+  idxs: [int],
+  ins: [ValueId],
+  params: [ValueId],
+) -> PolyViolTable = loop i {
+  initial pv = pv0;
+  while i < idxs.len;
+  pidx = get_int(idxs, i, -1);
+  fv = get_int(ins, pidx, -1);
+  bp = get_int(params, pidx, -1);
+  if fv >= 0 && bp >= 0 && is_root_unit_const(c.m, fv) {
+    pv' = lin_ctx_record_poly_viol(c, pv, bp, MSG_BAD_IN);
+  };
+  pv
+};
+
+/// Checks linear token use across an `#elseHandle` node, mirroring `check_else_lin`. The body and the arms
+/// are alternatives for the tokens the body consumes, so a token may be consumed by the body or by an arm,
+/// but not by both.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [body]: Protected body region.
+/// - [arms]: Span of the node's handler arms.
+/// - [default_arm]: Optional default handler region.
+/// - [fwd]: Node input values, forwarded to the body and (after the failure value) to each arm.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_ELSE_BOTH`, `MSG_ALIAS_CHILD`, or `MSG_FORK`.
+check_else_lin(
+  c: LinCtx,
+  st: LinState,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  fwd: [ValueId],
+) -> #ok(LinState) | #err(ZirError) {
+  (bsub, st1) = lin_take_sum(st, body);
+  // The body's returned tokens are split off and charged after the arm-overlap check.
+  fixed_body = bsub.fixed with { returned_outer = token_set_empty(), returned_param_indices = [] };
+  poly_body = bsub.poly with { returned_outer = token_set_empty(), returned_param_indices = [] };
+  match child_used_owned(c, fixed_body, false, fwd, 0) {
+    #err(e) -> #err(e),
+    #ok(body_c) -> {
+      (p_body_c, pv1) = child_used_poly_owned(c, poly_body, false, fwd, 0, st1.pv);
+      arm_list: [ElseArm] = match zir_else_arms(c.m, arms) { #some(a) -> a, #none -> [] };
+      handlers = loop ai {
+        initial hs: [RegionId] = [];
+        while ai < arm_list.len;
+        hs' = hs.push((arm_list[ai] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1)).handler);
+        hs
+      };
+      all = match default_arm { #some(d) -> handlers.push(d), #none -> handlers };
+      match else_arm_union(c, st1 with { pv = pv1 }, all, fwd) {
+        #err(e) -> #err(e),
+        #ok((arms_m, p_arms_m, st2)) -> else_merge(
+          c,
+          st2,
+          body_c,
+          p_body_c,
+          arms_m,
+          p_arms_m,
+          bsub.fixed,
+          bsub.poly,
+          fwd,
+        ),
+      }
+    },
+  }
+}
+
+/// Projects every handler region onto the parent (failure value at parameter 0) and unions the results. This
+/// is the handler loop of `check_else_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [handlers]: Arm handlers followed by the default arm.
+/// - [fwd]: Node input values.
+///
+/// ## Returns
+/// `#ok((fixed_union, poly_union, next_state))`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_ALIAS_CHILD`.
+local else_arm_union(c: LinCtx, st: LinState, handlers: [RegionId], fwd: [ValueId]) -> #ok(
+  (TokenSet, TokenSet, LinState),
+)
+  | #err(ZirError) {
+  (arms_m, p_arms_m, st_end, first_err) = loop hi {
+    initial fu = token_set_empty();
+    initial pu = token_set_empty();
+    initial cur = st;
+    initial err: #none | #some(ZirError) = #none;
+    while hi < handlers.len && match err { #none -> true, _ -> false };
+    match lin_child_used(c, cur, get_int(handlers, hi, -1), fwd, 1) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok((uf, up, nxt)) -> {
+        fu' = union_sets(fu, uf);
+        pu' = union_sets(pu, up);
+        cur' = nxt;
+      },
+    };
+    (fu, pu, cur, err)
+  };
+  match first_err { #some(e) -> #err(e), #none -> #ok((arms_m, p_arms_m, st_end)) }
+}
+
+/// Rejects body/arm overlap, charges the body's returned tokens, and consumes the combined sets into the
+/// region accumulators. This is the tail of `check_else_lin`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [body_c0]: Fixed tokens the body consumes.
+/// - [p_body_c0]: Polymorphic tokens the body consumes.
+/// - [arms_m]: Fixed tokens any arm uses.
+/// - [p_arms_m]: Polymorphic tokens any arm uses.
+/// - [bfix]: The body's fixed summary (only the returned fields are read).
+/// - [bpoly]: The body's polymorphic summary (only the returned fields are read).
+/// - [fwd]: Node input values.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_ELSE_BOTH`, `MSG_ALIAS_CHILD`, or `MSG_FORK`.
+local else_merge(
+  c: LinCtx,
+  st: LinState,
+  body_c0: TokenSet,
+  p_body_c0: TokenSet,
+  arms_m: TokenSet,
+  p_arms_m: TokenSet,
+  bfix: TokenSummary,
+  bpoly: TokenSummary,
+  fwd: [ValueId],
+) -> #ok(LinState) | #err(ZirError) {
+  arm_keys = arms_m.keys();
+  both = loop i {
+    initial hit = -1;
+    while hit < 0 && i < arm_keys.len;
+    k = get_int(arm_keys, i, -1);
+    hit' = if k >= 0 && body_c0.contains(k) then k else -1;
+    hit
+  };
+  if both >= 0 {
+    #err(lin_ctx_err(c, linear_token_error_val(linear_token_from_key(both)), MSG_ELSE_BOTH))
+  } else {
+    // Polymorphic overlaps are recorded on each `#val` token and checking continues.
+    p_keys = p_arms_m.keys();
+    overlap = loop j {
+      initial ks: [int] = [];
+      while j < p_keys.len;
+      k = get_int(p_keys, j, -1);
+      if p_body_c0.contains(k) {
+        ks' = ks.push(k);
+      };
+      ks
+    };
+    pv1 = record_val_tokens(c, st.pv, overlap, MSG_ELSE_BOTH);
+    match lin_ctx_consume_all(c, body_c0, bfix.returned_outer, MSG_ALIAS_CHILD) {
+      #err(e) -> #err(e),
+      #ok(b1) -> match consume_fwd_params(c, b1, bfix.returned_param_indices, fwd) {
+        #err(e) -> #err(e),
+        #ok(b2) -> {
+          (p1, pv2) = lin_ctx_consume_poly_all(c, p_body_c0, bpoly.returned_outer, pv1, MSG_ALIAS_CHILD);
+          (p2, pv3) = consume_fwd_params_poly(c, p1, bpoly.returned_param_indices, fwd, pv2);
+          match lin_fold_fixed(c, st with { pv = pv3 }, union_sets(b2, arms_m), MSG_FORK) {
+            #err(e) -> #err(e),
+            #ok(st2) -> #ok(lin_fold_poly(c, st2, union_sets(p2, p_arms_m), MSG_FORK)),
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Consumes `fwd[pidx]` for each parameter index the body returns, with `MSG_ALIAS_CHILD`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [set0]: Token set to consume into.
+/// - [idxs]: Returned body parameter indices.
+/// - [fwd]: Node input values.
+///
+/// ## Returns
+/// `#ok(set)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_ALIAS_CHILD` for a duplicate.
+local consume_fwd_params(c: LinCtx, set0: TokenSet, idxs: [int], fwd: [ValueId]) -> #ok(TokenSet)
+  | #err(ZirError) {
+  (set_end, first_err) = loop i {
+    initial set = set0;
+    initial err: #none | #some(ZirError) = #none;
+    while i < idxs.len && match err { #none -> true, _ -> false };
+    fv = get_int(fwd, get_int(idxs, i, -1), -1);
+    if fv >= 0 {
+      match lin_ctx_consume(c, set, #val(canon_val(c.m, fv)), fv, MSG_ALIAS_CHILD) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok(nxt) -> {
+          set' = nxt;
+        },
+      };
+    };
+    (set, err)
+  };
+  match first_err { #some(e) -> #err(e), #none -> #ok(set_end) }
+}
+
+/// Polymorphic counterpart of [consume_fwd_params]: duplicates are recorded instead of failing.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [set0]: Token set to consume into.
+/// - [idxs]: Returned body parameter indices.
+/// - [fwd]: Node input values.
+/// - [pv0]: Polymorphic violation table.
+///
+/// ## Returns
+/// `(set, pv)`.
+local consume_fwd_params_poly(c: LinCtx, set0: TokenSet, idxs: [int], fwd: [ValueId], pv0: PolyViolTable) -> (
+  TokenSet,
+  PolyViolTable,
+) = loop i {
+  initial set = set0;
+  initial pv = pv0;
+  while i < idxs.len;
+  fv = get_int(fwd, get_int(idxs, i, -1), -1);
+  if fv >= 0 {
+    (nxt, pv2) = lin_ctx_consume_poly(c, set, pv, fv, MSG_ALIAS_CHILD);
+    set' = nxt;
+    pv' = pv2;
+  };
+  (set, pv)
+};
+
+/// Checks that a `#lambda` node neither captures a linear token nor consumes outer tokens in its body,
+/// mirroring `check_lambda_lin`. The body summary is read, not taken.
+///
+/// ## Params
+/// - [c]: Active [LinCtx](types_lin.zed).
+/// - [st]: Current [LinState](lin_state.zed).
+/// - [body]: Lambda body region.
+/// - [param_count]: Call parameter count; body parameters from here on are captures.
+/// - [ins]: Captured values.
+///
+/// ## Returns
+/// `#ok(next_state)`.
+///
+/// ## Fails
+/// `#portStateViolation` with `MSG_LAM_CAP` or `MSG_LAM_OUTER`.
+check_lambda_lin(c: LinCtx, st: LinState, body: RegionId, param_count: int, ins: [ValueId]) -> #ok(LinState)
+  | #err(ZirError) {
+  (bad_cap, pv_end) = loop i {
+    initial bad = -1;
+    initial pv = st.pv;
+    while bad < 0 && i < ins.len;
+    cap = get_int(ins, i, -1);
+    if get_bool(c.state, cap, false) {
+      bad' = cap;
+    } else {
+      pv' = lin_ctx_record_poly_viol(c, pv, cap, MSG_LAM_CAP);
+    };
+    (bad, pv)
+  };
+  creg = match region_get(c.m, body) { #some(r) -> r, #none -> default_region() };
+  bad_param = loop k {
+    initial hit = -1;
+    while hit < 0 && param_count + k < creg.params.len;
+    p = get_int(creg.params, param_count + k, -1);
+    hit' = if get_bool(c.state, p, false) then p else -1;
+    hit
+  };
+  sub = match st.sums.get(body) { #notFound -> empty_region_state_summary(), s -> s };
+  if bad_cap >= 0 { #err(lin_ctx_err(c, bad_cap, MSG_LAM_CAP)) } else if bad_param >= 0 {
+    #err(lin_ctx_err(c, bad_param, MSG_LAM_CAP))
+  } else {
+    match first_token(sub.fixed.consumed_outer, sub.fixed.returned_outer) {
+      #some(tok) -> #err(lin_ctx_err(c, linear_token_error_val(tok), MSG_LAM_OUTER)),
+      #none -> #ok(st with { pv = pv_end }),
+    }
+  }
+}

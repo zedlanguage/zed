@@ -1,0 +1,305 @@
+//! Flat-arena constant-stack Euler-tour reference evaluator for `.fold`, `.map`, and deforested
+//! `.map(...).fold(...)` (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-zir/src/rec/eval.rs
+//!
+//! One iterative engine ([run_euler_tour]) drives an explicit work stack and result stack, so arbitrarily
+//! deep trees evaluate in `O(1)` native call depth. A child handle shared by several parents is entered once
+//! per reference, as in Rust. The arena types live in `zir.rec.eval_arena`; the engine lives in
+//! `zir.rec.eval_tour`.
+//!
+//! Rust makes the evaluators generic over the fold result `R` and passes `FnMut` closures that mutate
+//! captured state. zedc has no type variables in function signatures, so the result type is `int`: every Rust
+//! caller folds to `i64`, and the map pass contracts to `EulerNodeId` handles, both of which are `int` here.
+//! The state that Rust's map hook mutates (the output arena) is passed through the exit hook instead.
+
+import intern.interner.{SymId};
+
+import zir.rec.eval_arena.{
+  EulerEvalStats,
+  EulerFieldVal,
+  EulerScalar,
+  EulerTreeArena,
+  EulerTreeNode,
+  euler_arena_len,
+  euler_arena_new,
+  euler_arena_try_alloc,
+  euler_arena_with_capacity,
+};
+
+import zir.rec.types.{
+  EulerSlotKind,
+  EulerTourPlan,
+  EulerVariantSpec,
+  RecZirError,
+  euler_variant_recursive_child_count,
+};
+
+import zir.rec.eval_tour.{run_euler_tour};
+
+/// Fold algebra (Rust `FoldAlg`): `(member index, variant tag, scalar fields, child results) -> result`.
+type FoldAlg = (int, SymId, [EulerScalar], [int]) -> int;
+
+/// Scalar mapper of `.map` and fused map-fold (Rust `ScalarMapper`): `(parameter, scalar) -> scalar`.
+type ScalarMapper = (SymId, EulerScalar) -> EulerScalar;
+
+/// Evaluates a recursive `.fold` over `(arena, root)` in constant native call depth (Rust `eval_euler_fold`).
+///
+/// ## Params
+/// - [plan]: Plan; it is validated first.
+/// - [arena]: Tree arena.
+/// - [root]: Root node handle.
+/// - [alg]: Fold algebra.
+///
+/// ## Returns
+/// The contracted root value, or `#err(RecZirError)`.
+eval_euler_fold(plan: EulerTourPlan, arena: EulerTreeArena, root: int, alg: FoldAlg) -> int
+  | #err(RecZirError) = match eval_euler_fold_dyn(plan, arena, root, alg) {
+  #err(e) -> #err(e),
+  (val, _) -> val,
+};
+
+/// Evaluates a recursive `.fold` and also returns the stack telemetry (Rust `eval_euler_fold_with_stats`).
+///
+/// ## Params
+/// - [plan]: Plan; it is validated first.
+/// - [arena]: Tree arena.
+/// - [root]: Root node handle.
+/// - [alg]: Fold algebra.
+///
+/// ## Returns
+/// `(root value, stats)`, or `#err(RecZirError)`.
+eval_euler_fold_with_stats(plan: EulerTourPlan, arena: EulerTreeArena, root: int, alg: FoldAlg) -> (
+  int,
+  EulerEvalStats,
+)
+  | #err(RecZirError) = eval_euler_fold_dyn(plan, arena, root, alg);
+
+/// Runs the fold tour, passing each node's scalar fields in field order to [alg] (Rust
+/// `eval_euler_fold_dyn`).
+///
+/// ## Params
+/// - [plan]: Plan; it is validated first.
+/// - [arena]: Tree arena.
+/// - [root]: Root node handle.
+/// - [alg]: Fold algebra.
+///
+/// ## Returns
+/// `(root value, stats)`, or `#err(RecZirError)`.
+eval_euler_fold_dyn(plan: EulerTourPlan, arena: EulerTreeArena, root: int, alg: FoldAlg) -> (
+  int,
+  EulerEvalStats,
+)
+  | #err(RecZirError) {
+  hook = (out: EulerTreeArena, node: EulerTreeNode, _variant: EulerVariantSpec, kids: [int]) -> (
+    out,
+    alg(node.member_idx, node.tag, node_scalars(node), kids),
+  );
+  match run_euler_tour(plan, arena, root, euler_arena_new(), hook) {
+    #err(e) -> #err(e),
+    t -> (t.value, t.stats),
+  }
+}
+
+/// Collects the scalar fields of [node] in field order (the scalar loop of Rust `eval_euler_fold_dyn`).
+///
+/// ## Params
+/// - [node]: Node.
+///
+/// ## Returns
+/// The `#scalar` payloads; `#child` fields are skipped.
+local node_scalars(node: EulerTreeNode) -> [EulerScalar] = loop i {
+  initial acc: [EulerScalar] = [];
+  while i < node.fields.len;
+  acc' = match node.fields[i] { #scalar(s) -> acc.push(s), #child(_) -> acc, #outOfBounds -> acc };
+  acc
+};
+
+/// Evaluates a regular parameterized `.map` into a new arena in constant native call depth (Rust
+/// `eval_euler_map`).
+///
+/// ## Params
+/// - [plan]: Plan; it is validated first.
+/// - [arena]: Source tree arena.
+/// - [root]: Root node handle.
+/// - [map_scalar]: Mapper applied to every mapped-parameter slot.
+///
+/// ## Returns
+/// `(mapped arena, mapped root handle)`, or `#err(RecZirError)`.
+eval_euler_map(plan: EulerTourPlan, arena: EulerTreeArena, root: int, map_scalar: ScalarMapper) -> (
+  EulerTreeArena,
+  int,
+)
+  | #err(RecZirError) = eval_euler_map_dyn(plan, arena, root, map_scalar);
+
+/// Runs the map tour, allocating one rebuilt node per exit in the output arena (Rust `eval_euler_map_dyn`).
+///
+/// ## Params
+/// - [plan]: Plan; it is validated first.
+/// - [arena]: Source tree arena.
+/// - [root]: Root node handle.
+/// - [map_scalar]: Mapper applied to every mapped-parameter slot.
+///
+/// ## Returns
+/// `(mapped arena, mapped root handle)`, or `#err(RecZirError)`.
+eval_euler_map_dyn(plan: EulerTourPlan, arena: EulerTreeArena, root: int, map_scalar: ScalarMapper) -> (
+  EulerTreeArena,
+  int,
+)
+  | #err(RecZirError) {
+  hook = (out: EulerTreeArena, node: EulerTreeNode, variant: EulerVariantSpec, kids: [int]) -> {
+    match map_fields(variant, node, kids, map_scalar) {
+      #err(e) -> #err(e),
+      fields -> euler_arena_try_alloc(out, node.member_idx, node.tag, fields),
+    }
+  };
+  match run_euler_tour(plan, arena, root, euler_arena_with_capacity(euler_arena_len(arena)), hook) {
+    #err(e) -> #err(e),
+    t -> (t.out, t.value),
+  }
+}
+
+/// Rebuilds the fields of one node for `.map`: mapped slots go through [map_scalar], scalar payloads are
+/// copied, and recursive children take the next child result in order (the slot loop of Rust
+/// `eval_euler_map_dyn`).
+///
+/// ## Params
+/// - [variant]: Variant of the node.
+/// - [node]: Source node.
+/// - [kids]: Mapped child handles in slot order.
+/// - [map_scalar]: Scalar mapper.
+///
+/// ## Returns
+/// The new fields, or `#evalMismatch` when a slot kind disagrees with its field value.
+local map_fields(
+  variant: EulerVariantSpec,
+  node: EulerTreeNode,
+  kids: [int],
+  map_scalar: ScalarMapper,
+) -> [EulerFieldVal] | #err(RecZirError) {
+  n = if variant.slots.len < node.fields.len then variant.slots.len else node.fields.len;
+  r = loop i {
+    initial .acc: [EulerFieldVal] = [];
+    initial .cursor = 0;
+    initial .bad = false;
+    while i < n && !bad;
+    match map_field(variant.slots[i], node.fields[i], kids, cursor, map_scalar) {
+      #err(_) -> {
+        bad' = true;
+      },
+      (f, c) -> {
+        acc' = acc.push(f);
+        cursor' = c;
+      },
+    };
+  };
+  if r.bad then #err(#evalMismatch("slot kind disagrees with runtime field value")) else r.acc
+}
+
+/// Maps one `(slot, field)` pair for [map_fields].
+///
+/// ## Params
+/// - [slot]: Slot kind, or `#outOfBounds`.
+/// - [field]: Field value, or `#outOfBounds`.
+/// - [kids]: Mapped child handles.
+/// - [cursor]: Index of the next unused child handle.
+/// - [map_scalar]: Scalar mapper.
+///
+/// ## Returns
+/// `(new field, next cursor)`, or `#err` when the slot kind and the field value disagree.
+local map_field(
+  slot: EulerSlotKind | #outOfBounds,
+  field: EulerFieldVal | #outOfBounds,
+  kids: [int],
+  cursor: int,
+  map_scalar: ScalarMapper,
+) -> (EulerFieldVal, int) | #err(#mismatch) = match slot {
+  #mappedParam(mp) -> match field {
+    #scalar(s) -> (#scalar(map_scalar(mp.param, s)), cursor),
+    (#child(_) | #outOfBounds) -> #err(#mismatch),
+  },
+  #scalarPayload(_) -> match field {
+    #scalar(s) -> (#scalar(s), cursor),
+    (#child(_) | #outOfBounds) -> #err(#mismatch),
+  },
+  // Every exit pops exactly one result per recursive child slot, so the cursor stays in range.
+  #recursiveChild(_) -> match field {
+    #child(_) -> match kids[cursor] { #outOfBounds -> #err(#mismatch), k -> (#child(k), cursor + 1) },
+    (#scalar(_) | #outOfBounds) -> #err(#mismatch),
+  },
+  #outOfBounds -> #err(#mismatch),
+};
+
+/// Evaluates a deforested `.map(...).fold(...)` in one tour with no intermediate tree (Rust
+/// `eval_fused_map_fold`).
+///
+/// ## Params
+/// - [plan]: Plan; it is validated first.
+/// - [arena]: Tree arena.
+/// - [root]: Root node handle.
+/// - [map_scalar]: Mapper applied to every mapped-parameter slot before the algebra sees it.
+/// - [alg]: Fold algebra.
+///
+/// ## Returns
+/// The contracted root value, or `#err(RecZirError)`.
+eval_fused_map_fold(
+  plan: EulerTourPlan,
+  arena: EulerTreeArena,
+  root: int,
+  map_scalar: ScalarMapper,
+  alg: FoldAlg,
+) -> int | #err(RecZirError) = eval_fused_map_fold_dyn(plan, arena, root, map_scalar, alg);
+
+/// Runs the fused map-fold tour (Rust `eval_fused_map_fold_dyn`).
+///
+/// ## Params
+/// - [plan]: Plan; it is validated first.
+/// - [arena]: Tree arena.
+/// - [root]: Root node handle.
+/// - [map_scalar]: Scalar mapper.
+/// - [alg]: Fold algebra.
+///
+/// ## Returns
+/// The contracted root value, or `#err(RecZirError)`.
+eval_fused_map_fold_dyn(
+  plan: EulerTourPlan,
+  arena: EulerTreeArena,
+  root: int,
+  map_scalar: ScalarMapper,
+  alg: FoldAlg,
+) -> int | #err(RecZirError) {
+  hook = (out: EulerTreeArena, node: EulerTreeNode, variant: EulerVariantSpec, kids: [int]) -> {
+    match fused_scalars(variant, node, map_scalar) {
+      #err(e) -> #err(e),
+      scalars -> (out, alg(node.member_idx, node.tag, scalars, kids)),
+    }
+  };
+  match run_euler_tour(plan, arena, root, euler_arena_new(), hook) { #err(e) -> #err(e), t -> t.value }
+}
+
+/// Collects the algebra's scalar inputs of one node: mapped slots go through [map_scalar], scalar payloads
+/// are copied, and recursive children are skipped (the slot loop of Rust `eval_fused_map_fold_dyn`).
+///
+/// ## Params
+/// - [variant]: Variant of the node.
+/// - [node]: Node.
+/// - [map_scalar]: Scalar mapper.
+///
+/// ## Returns
+/// The scalars, or `#evalMismatch` when a slot kind disagrees with its field value.
+local fused_scalars(variant: EulerVariantSpec, node: EulerTreeNode, map_scalar: ScalarMapper) -> [EulerScalar]
+  | #err(RecZirError) {
+  n = if variant.slots.len < node.fields.len then variant.slots.len else node.fields.len;
+  r = loop i {
+    initial .acc: [EulerScalar] = [];
+    initial .bad = false;
+    while i < n && !bad;
+    (acc', bad') = match (variant.slots[i], node.fields[i]) {
+      (#mappedParam(mp), #scalar(s)) -> (acc.push(map_scalar(mp.param, s)), false),
+      (#scalarPayload(_), #scalar(s)) -> (acc.push(s), false),
+      (#recursiveChild(_), #child(_)) -> (acc, false),
+      _ -> (acc, true),
+    };
+  };
+  if r.bad then #err(#evalMismatch("slot kind disagrees with runtime field value")) else r.acc
+}

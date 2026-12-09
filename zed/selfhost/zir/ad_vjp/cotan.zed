@@ -1,0 +1,392 @@
+//! Reverse-mode cotangent value representation, per-region cotangent accumulator map, type projection,
+//! materialization, and tuple packing helpers (`zed/selfhost/zir/ad_vjp/cotan.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/cotan.rs 1-to-1 using [zir.ad_vjp.cotan_add] for structural addition
+//! and [zir.ad_vjp.cotan_norm] for sparse empty-array normalization.
+
+import zir.ad_jvp.shared.{
+  OptZirType,
+  ScalarCarrier,
+  attach_not_diff_atom,
+  is_differentiable_zir_type,
+  scalar_carrier_is_float,
+};
+
+import zir.facts.{ZirType};
+
+import intern.interner.{SymId};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ad_vjp.builder.{VbValOut, VbValsOut, VjpBuilder, vb_emit_const_ty, vb_emit_prim_ty};
+
+import zir.ad_jvp.carrier.{tangent_zir_type};
+
+import zir.ad_vjp.cotan_add.{emit_cotan_add};
+
+import zir.ad_vjp.cotan_norm.{normalize_sparse_array_cotan, type_contains_array};
+
+import zir.ad_vjp.maps.{IntIntMap, iimap_get, iimap_new, iimap_set};
+
+import zir.ad_vjp.state.{VjpState};
+
+import zir.ad_vjp.types.{vjp_config_not_diff_atom};
+
+import zir.ad_vjp.zero_emit.{emit_zero_array_by_len, emit_zero_for_type};
+
+import span.types.{Span};
+
+/// Representation of a source value's accumulated reverse-mode cotangent.
+///
+/// ## Variants
+/// - [#zero]: no reverse contribution yet (additive zero).
+/// - [#unit]: discrete non-differentiable value whose cotangent is `()`.
+/// - [#val]: materialized SSA cotangent `ValueId` in the current reverse region.
+type CotanVal = #zero | #unit | #val(int);
+
+/// Per-region cotangent accumulator mapping source `ValueId`s to running cotangent values and static
+/// [ZirType]s in $O(1)$ amortized time.
+///
+/// ## Fields
+/// - [idx_map]: open-addressing map from source `ValueId` to dense slot index.
+/// - [vals]: parallel slot array of accumulated [CotanVal]s.
+/// - [tys]: parallel slot array of accumulated cotangent [ZirType]s.
+struct CotanMap { idx_map: IntIntMap, vals: [CotanVal], tys: [ZirType] }
+
+/// Output of [pack_tuple_values] pairing updated builder, packed `ValueId`, and packed [ZirType].
+///
+/// ## Fields
+/// - [b]: updated [VjpBuilder].
+/// - [val]: packed `ValueId`.
+/// - [ty]: packed [ZirType].
+struct PackedOut { b: VjpBuilder, val: int, ty: ZirType }
+
+/// Creates a fresh empty [CotanMap].
+///
+/// ## Returns
+/// Empty [CotanMap].
+cotan_map_new() -> CotanMap = CotanMap(idx_map: iimap_new(), vals: [], tys: []);
+
+/// Looks up the running [CotanVal] and optional [ZirType] for [orig] in [m].
+///
+/// ## Params
+/// - [m]: active [CotanMap].
+/// - [orig]: original `ValueId`.
+///
+/// ## Returns
+/// Pair `(cotan_val, opt_ty)` defaulting to `(#zero, #none)` when absent.
+cotan_map_get(m: CotanMap, orig: int) -> (CotanVal, OptZirType) = match iimap_get(m.idx_map, orig) {
+  #none -> (#zero, #none),
+  #some(slot) -> {
+    cv = m.vals[slot] else #outOfBounds -> #zero;
+    ty = m.tys[slot] else #outOfBounds -> #unit;
+    (cv, #some(ty))
+  },
+};
+
+/// Computes the canonical cotangent [ZirType] for [orig_ty], attaching `| #notDifferentiable` at every
+/// differentiable scalar leaf iff [may_kink] is `true`.
+///
+/// ## Params
+/// - [orig_ty]: original primal [ZirType].
+/// - [may_kink]: `true` when slice contains reachable kink sites.
+/// - [not_diff_atom]: optional `#notDifferentiable` atom `SymId`.
+///
+/// ## Returns
+/// Canonical cotangent [ZirType].
+cotan_type_for(orig_ty: ZirType, may_kink: bool, not_diff_atom: #none | #some(SymId)) -> ZirType {
+  base = tangent_zir_type(orig_ty);
+  if may_kink then attach_not_diff_atom(base, not_diff_atom) else base
+}
+
+/// Looks up [orig]'s cotangent in [m], synthesizing its canonical type from [fallback_orig_ty] when not yet
+/// seeded.
+///
+/// ## Params
+/// - [m]: active [CotanMap].
+/// - [st]: active [VjpState].
+/// - [orig]: original `ValueId`.
+/// - [fallback_orig_ty]: fallback source primal [ZirType].
+///
+/// ## Returns
+/// Pair `(cotan_val, cotan_ty)`.
+cotan_map_get_with_ty(m: CotanMap, st: VjpState, orig: int, fallback_orig_ty: ZirType) -> (
+  CotanVal,
+  ZirType,
+) {
+  got = cotan_map_get(m, orig);
+  ty = match got[1] {
+    #some(t) -> t,
+    #none -> cotan_type_for(fallback_orig_ty, st.slice_has_kinks, vjp_config_not_diff_atom(st.config)),
+  };
+  (got[0], ty)
+}
+
+/// Linearly updates slot [slot] of [vals] (`RC=1` safe).
+///
+/// ## Params
+/// - [vals]: cotangent value array.
+/// - [slot]: in-bounds index.
+/// - [val]: replacement [CotanVal].
+///
+/// ## Returns
+/// Updated `[CotanVal]` array.
+local set_cotan_val(vals: [CotanVal], slot: int, val: CotanVal) -> [CotanVal] = if slot >= 0
+  && slot < vals.len { vals.set(slot, val) else #outOfBounds -> [] } else { vals };
+
+/// Linearly updates slot [slot] of [tys] (`RC=1` safe).
+///
+/// ## Params
+/// - [tys]: cotangent type array.
+/// - [slot]: in-bounds index.
+/// - [ty]: replacement [ZirType].
+///
+/// ## Returns
+/// Updated `[ZirType]` array.
+local set_cotan_ty(tys: [ZirType], slot: int, ty: ZirType) -> [ZirType] = if slot >= 0 && slot < tys.len {
+  tys.set(slot, ty) else #outOfBounds -> []
+} else { tys };
+
+/// Seeds or overwrites [orig]'s entry in [m] with `(val, ty)`.
+///
+/// ## Params
+/// - [m]: map consumed linearly.
+/// - [orig]: original `ValueId`.
+/// - [val]: replacement [CotanVal].
+/// - [ty]: replacement cotangent [ZirType].
+///
+/// ## Returns
+/// Updated [CotanMap].
+cotan_map_seed(m: CotanMap, orig: int, val: CotanVal, ty: ZirType) -> CotanMap = match iimap_get(
+  m.idx_map,
+  orig,
+) {
+  #some(slot) -> CotanMap(
+    idx_map: m.idx_map,
+    vals: set_cotan_val(m.vals, slot, val),
+    tys: set_cotan_ty(m.tys, slot, ty),
+  ),
+  #none -> {
+    slot = m.vals.len;
+    CotanMap(idx_map: iimap_set(m.idx_map, orig, slot), vals: m.vals.push(val), tys: m.tys.push(ty))
+  },
+};
+
+/// Accumulates [contrib] (of type [contrib_ty]) into [orig]'s running cotangent.
+///
+/// Ignores non-differentiable source values, tracks elided zero contributions in
+/// `st.stats.zero_cotangents_elided`, and emits structural fan-out additions via [emit_cotan_add] whenever
+/// [orig] already holds a materialized cotangent.
+///
+/// ## Params
+/// - [m]: active [CotanMap].
+/// - [st]: active [VjpState].
+/// - [rev_rid]: destination reverse `RegionId`.
+/// - [orig]: target source `ValueId`.
+/// - [contrib]: incoming cotangent contribution.
+/// - [contrib_ty]: static [ZirType] of [contrib].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, updated_map)`.
+cotan_map_add_contrib(
+  m: CotanMap,
+  st: VjpState,
+  rev_rid: int,
+  orig: int,
+  contrib: CotanVal,
+  contrib_ty: ZirType,
+  span: Span,
+) -> (VjpState, CotanMap) {
+  orig_ty = match zir_edge_fact(st.src, orig) { #some(f) -> f.ty, #none -> #unknown };
+  if !is_differentiable_zir_type(orig_ty) { (st, m) } else {
+    match contrib {
+      #zero -> {
+        st2 = st with {
+          stats = st.stats with { zero_cotangents_elided = st.stats.zero_cotangents_elided + 1 },
+        };
+        (st2, m)
+      },
+      #unit -> (st, m),
+      #val(new_v) -> {
+        got = cotan_map_get(m, orig);
+        match got[0] {
+          #zero -> (st, cotan_map_seed(m, orig, #val(new_v), contrib_ty)),
+          #unit -> (st, cotan_map_seed(m, orig, #val(new_v), contrib_ty)),
+          #val(old_v) -> {
+            old_ty = match got[1] { #some(t) -> t, #none -> contrib_ty };
+            added = emit_cotan_add(
+              st.builder,
+              rev_rid,
+              old_v,
+              old_ty,
+              new_v,
+              contrib_ty,
+              vjp_config_not_diff_atom(st.config),
+              span,
+            );
+            st2 = st with {
+              builder = added.b,
+              stats = st.stats with { fanout_accumulations = st.stats.fanout_accumulations + 1 },
+            };
+            (st2, cotan_map_seed(m, orig, #val(added.val), added.ty))
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Materializes [cotan] into a concrete SSA `ValueId` of type [target_ty].
+///
+/// ## Params
+/// - [b]: active [VjpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [cotan]: abstract [CotanVal].
+/// - [target_ty]: expected cotangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] carrying the concrete `ValueId`.
+materialize_cotan(
+  b: VjpBuilder,
+  region: int,
+  cotan: CotanVal,
+  target_ty: ZirType,
+  span: Span,
+) -> VbValOut = match cotan {
+  #val(v) -> VbValOut(b:, val: v),
+  #unit -> vb_emit_const_ty(b, region, #unit, #unit, span),
+  #zero -> emit_zero_for_type(b, region, target_ty, span),
+};
+
+/// Materializes [cotan] using live [primal_v] so any sparse empty `Array` cotangent `[]` (top-level or nested
+/// inside `Tuple`/`Record`) dynamically zero-expands to match `ArrayLen(primal_v)`.
+///
+/// ## Params
+/// - [b]: active [VjpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [cotan]: abstract [CotanVal].
+/// - [target_ty]: expected cotangent [ZirType].
+/// - [primal_v]: live primal `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValOut] carrying the length-normalized concrete `ValueId`.
+materialize_cotan_for_primal(
+  b: VjpBuilder,
+  region: int,
+  cotan: CotanVal,
+  target_ty: ZirType,
+  primal_v: int,
+  span: Span,
+) -> VbValOut {
+  is_zero = match cotan { #zero -> true, _ -> false };
+  match target_ty {
+    #array(elem_ty) -> if is_zero {
+      lp = vb_emit_prim_ty(b, region, #arrayLen, [primal_v], #int, span);
+      emit_zero_array_by_len(lp.b, region, lp.val, elem_ty, span)
+    } else {
+      mat = materialize_cotan(b, region, cotan, target_ty, span);
+      normalize_sparse_array_cotan(mat.b, region, mat.val, target_ty, primal_v, span)
+    },
+    _ -> {
+      mat = materialize_cotan(b, region, cotan, target_ty, span);
+      if !type_contains_array(target_ty) { mat } else {
+        normalize_sparse_array_cotan(mat.b, region, mat.val, target_ty, primal_v, span)
+      }
+    },
+  }
+}
+
+/// Packs `0`, `1`, or `>= 2` values into Zed's single-value layout: `Unit` (`0`), `vals[0]` (`1`), or
+/// `TupleMake(vals)` (`>= 2`).
+///
+/// ## Params
+/// - [b]: active [VjpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [vals]: values to pack.
+/// - [tys]: parallel [ZirType]s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [PackedOut] containing `(builder, packed_val, packed_ty)`.
+pack_tuple_values(
+  b: VjpBuilder,
+  region: int,
+  vals: [int],
+  tys: [ZirType],
+  span: Span,
+) -> PackedOut = if vals.len == 0 {
+  u = vb_emit_const_ty(b, region, #unit, #unit, span);
+  PackedOut(b: u.b, val: u.val, ty: #unit)
+} else if vals.len == 1 {
+  PackedOut(b:, val: vals[0] else #outOfBounds -> 0, ty: tys[0] else #outOfBounds -> #unit)
+} else {
+  tup_ty: ZirType = #tuple(tys);
+  out = vb_emit_prim_ty(b, region, #tupleMake, vals, tup_ty, span);
+  PackedOut(b: out.b, val: out.val, ty: tup_ty)
+};
+
+/// Computes the packed [ZirType] matching [pack_tuple_values].
+///
+/// ## Params
+/// - [tys]: element type list.
+///
+/// ## Returns
+/// `#unit` for 0 elements, `tys[0]` for 1 element, or `#tuple(tys)` for `>= 2`.
+packed_tuple_type(tys: [ZirType]) -> ZirType = if tys.len == 0 { #unit } else if tys.len == 1 {
+  tys[0] else #outOfBounds -> #unit
+} else { #tuple(tys) };
+
+/// Unpacks a value produced by [pack_tuple_values] into `tys.len` individual values.
+///
+/// ## Params
+/// - [b]: active [VjpBuilder].
+/// - [region]: enclosing `RegionId`.
+/// - [packed]: packed `ValueId`.
+/// - [tys]: expected element [ZirType]s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [VbValsOut] carrying `tys.len` unpacked `ValueId`s.
+unpack_tuple_values(
+  b: VjpBuilder,
+  region: int,
+  packed: int,
+  tys: [ZirType],
+  span: Span,
+) -> VbValsOut = if tys.len == 0 { VbValsOut(b:, vals: []) } else if tys.len == 1 {
+  VbValsOut(b:, vals: [packed])
+} else {
+  res = loop i {
+    initial .cur_b = b;
+    initial .out: [int] = [];
+    while i < tys.len;
+    ty = tys[i] else #outOfBounds -> #unit;
+    g = vb_emit_prim_ty(cur_b, region, #tupleGet(i), [packed], ty, span);
+    cur_b' = g.b;
+    out' = out.push(g.val);
+  };
+  VbValsOut(b: res.cur_b, vals: res.out)
+};
+
+/// Returns `true` iff [carrier] is exact (`#rat`) or `#reals` mode allows eliding zero cotangents.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [carrier]: scalar [ScalarCarrier].
+///
+/// ## Returns
+/// `true` when zero cotangent multiplication/addition may safely elide.
+can_elide_zero_cotan(st: VjpState, carrier: ScalarCarrier) -> bool = !scalar_carrier_is_float(carrier)
+  || st.config.mode == #reals;
+
+/// Returns `true` iff [cv] is `#zero` or `#unit`.
+///
+/// ## Params
+/// - [cv]: candidate [CotanVal].
+///
+/// ## Returns
+/// `true` when [cv] carries no active materialized value.
+cotan_is_zero_or_unit(cv: CotanVal) -> bool = match cv { #zero -> true, #unit -> true, #val(_) -> false };

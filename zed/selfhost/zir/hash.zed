@@ -1,0 +1,304 @@
+//! Alpha-invariant BLAKE3-256 content addresses of whole modules, single functions, regions and injectivity
+//! certificates.
+//!
+//! Mirrors `crates/zed-zir/src/hash.rs` in pure `SyntaxMode::DotAssign`. Functions are hashed one call-graph
+//! SCC at a time in reverse topological order, so every callee digest is final before its callers are hashed.
+//! Recursive SCCs use 1-WL color refinement over peer ranks and fall back to canonical peer labeling when
+//! refinement leaves tied peers.
+//!
+//! Mirrors: crates/zed-zir/src/hash.rs.
+
+import zir.ddg_hash.{mix_ddg_and_attached_plans_digest};
+
+import zir.error.{ZirError};
+
+import zir.hash.captures.{find_detached_root_region};
+
+import zir.hash.merkle.{func_digest_trie_from_entries, func_digest_trie_root_digest};
+
+import zir.hash.merkle_ops.{FuncDigestEntry};
+
+import zir.hash_components.{compute_all_func_digests_with_hasher};
+
+import zir.hash_region.{hash_region_tree};
+
+import zir.hash_region_state.{RegionHasher, into_value_digests, region_digest};
+
+import zir.ir.{ZirModule};
+
+import zir.remap_hash.{hash_cert_canonical};
+
+import zir.remap.{ZirInjectivityCert};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+/// Domain tag of the module digest.
+///
+/// ## Returns
+/// `0x10`.
+local tag_module() -> int {
+  16
+}
+
+/// Combines an optional entry function digest and a canonical function-digest trie root into the module
+/// digest.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::combine_module_digest_with_trie`.
+///
+/// ## Params
+/// - [entry_digest]: Digest of the entry function, if the module has one.
+/// - [trie_root]: Root digest of the module function-digest trie.
+///
+/// ## Returns
+/// Alpha-invariant module [Digest].
+combine_module_digest_with_trie(entry_digest: #none | #some(Digest), trie_root: Digest) -> Digest {
+  h0 = hasher_new(#zir).write_tag(tag_module());
+  // The entry digest is written as a framed option, like Rust `write_option`.
+  h1 = match entry_digest {
+    #none -> h0.write_option(false, hn -> hn),
+    #some(d) -> h0.write_option(true, hh -> hh.write_digest(d)),
+  };
+  h1.write_digest(trie_root).finish
+}
+
+/// Looks up the finalized digest of [fid].
+///
+/// ## Params
+/// - [digests]: Finalized `FuncId -> Digest` map.
+/// - [fid]: Function to look up.
+/// - [count]: Number of functions in the module.
+///
+/// ## Returns
+/// The digest of [fid].
+///
+/// ## Fails
+/// - `#funcOutOfBounds` when [fid] has no digest.
+local lookup_func_digest(digests: int ->? Digest, fid: FuncId, count: int) -> Digest | #err(ZirError) {
+  match digests.get(fid) { #notFound -> #err(#funcOutOfBounds(fid, count)), d -> d }
+}
+
+/// Collects the `(exported, digest)` trie entry of every function in [FuncId] order.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [digests]: Finalized `FuncId -> Digest` map.
+///
+/// ## Returns
+/// One [FuncDigestEntry] per function.
+///
+/// ## Fails
+/// - `#funcOutOfBounds` when a function has no digest.
+local func_digest_entries(m: ZirModule, digests: int ->? Digest) -> [FuncDigestEntry] | #err(ZirError) {
+  st = loop i {
+    initial .ok = true;
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .acc: [FuncDigestEntry] = [];
+    while ok && i < m.funcs.len;
+    exported = match m.funcs[i] { #outOfBounds -> false, f -> f.exported };
+    match lookup_func_digest(digests, i, m.funcs.len) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = #some(e);
+      },
+      d -> {
+        acc' = acc.push(FuncDigestEntry(exported:, digest: d));
+      },
+    };
+  };
+  match st.err_v { #some(e) -> #err(e), #none -> st.acc }
+}
+
+/// Builds the module digest from the function digests and the finished hasher.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [interner]: String interner.
+/// - [digests]: Finalized `FuncId -> Digest` map.
+/// - [rh]: Hasher after every function was hashed.
+/// - [entry_digest]: Digest of the entry function, if any.
+///
+/// ## Returns
+/// Alpha-invariant module [Digest].
+///
+/// ## Fails
+/// - `#funcOutOfBounds` when a function has no digest.
+local finish_module_digest(
+  m: ZirModule,
+  interner: StringInterner,
+  digests: int ->? Digest,
+  rh: RegionHasher,
+  entry_digest: #none | #some(Digest),
+) -> Digest | #err(ZirError) {
+  match func_digest_entries(m, digests) {
+    #err(e) -> #err(e),
+    entries -> {
+      // The trie root depends only on the multiset of `(exported, digest)` entries.
+      root = func_digest_trie_root_digest(func_digest_trie_from_entries(entries));
+      base = combine_module_digest_with_trie(entry_digest, root);
+      mix_ddg_and_attached_plans_digest(base, m, interner, into_value_digests(rh), digests)
+    },
+  }
+}
+
+/// Computes the alpha-invariant content address of a whole module.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::alpha_hash_module`. The digest does not depend on binder names,
+/// symbol numbering, arena numbering, or the order of independent pure nodes or top-level functions.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Module [Digest].
+///
+/// ## Fails
+/// - Any error from the function hash pass.
+/// - `#funcOutOfBounds` when the entry function has no digest.
+alpha_hash_module(m: ZirModule, interner: StringInterner) -> Digest | #err(ZirError) {
+  match compute_all_func_digests_with_hasher(m, interner) {
+    #err(e) -> #err(e),
+    (digests, rh) -> match m.entry {
+      #none -> finish_module_digest(m, interner, digests, rh, #none),
+      #some(fid) -> match lookup_func_digest(digests, fid, m.funcs.len) {
+        #err(e) -> #err(e),
+        d -> finish_module_digest(m, interner, digests, rh, #some(d)),
+      },
+    },
+  }
+}
+
+/// Computes the alpha-invariant content address of one function.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::alpha_hash_func`. Costs one pass over the whole module; use
+/// [alpha_hash_funcs] to hash many functions of one module.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [func]: Function to hash.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Function [Digest].
+///
+/// ## Fails
+/// - Any error from the function hash pass.
+/// - `#funcOutOfBounds` when [func] is not a function of [m].
+alpha_hash_func(m: ZirModule, func: FuncId, interner: StringInterner) -> Digest | #err(ZirError) {
+  match compute_all_func_digests(m, interner) {
+    #err(e) -> #err(e),
+    digests -> lookup_func_digest(digests, func, m.funcs.len),
+  }
+}
+
+/// Computes the alpha-invariant content address of every function of [m] in one pass.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::alpha_hash_funcs`.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `FuncId -> Digest` map.
+///
+/// ## Fails
+/// - Any error from the function hash pass.
+alpha_hash_funcs(m: ZirModule, interner: StringInterner) -> (int ->? Digest) | #err(ZirError) {
+  compute_all_func_digests(m, interner)
+}
+
+/// Computes the alpha-invariant content address of one region.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::alpha_hash_region`. A region outside every function body is hashed
+/// from its detached root, so outer captures resolve in canonical lexical order.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [region]: Region to hash.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Region [Digest].
+///
+/// ## Fails
+/// - `#regionOutOfBounds` when [region] is not a region of [m].
+/// - Any error from the function hash pass or the detached-root walk.
+alpha_hash_region(m: ZirModule, region: RegionId, interner: StringInterner) -> Digest | #err(ZirError) {
+  if region < 0 || region >= m.regions.len { #err(#regionOutOfBounds(region, m.regions.len)) } else {
+    match compute_all_func_digests_with_hasher(m, interner) {
+      #err(e) -> #err(e),
+      (digests, rh) -> match region_digest(rh, region) {
+        #some(d) -> d,
+        // The region lies outside every function body: hash its detached root tree.
+        #none -> match find_detached_root_region(m, region) {
+          #err(e) -> #err(e),
+          root -> {
+            no_ranks: int ->? int = Map();
+            match hash_region_tree(rh, root, digests, false, no_ranks, #none) {
+              #err(e) -> #err(e),
+              (rh2, root_digest) -> match region_digest(rh2, region) { #some(d) -> d, #none -> root_digest },
+            }
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Computes the canonical `Domain::Cert` digest of an injectivity certificate.
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::alpha_hash_cert`.
+///
+/// ## Params
+/// - [cert]: Injectivity certificate.
+/// - [interner]: String interner for symbol text.
+///
+/// ## Returns
+/// Certificate [Digest], independent of interning order.
+alpha_hash_cert(cert: ZirInjectivityCert, interner: StringInterner) -> Digest {
+  hash_cert_canonical(cert, interner)
+}
+
+/// Computes the alpha-invariant digest of every value across all functions of [m].
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::compute_module_value_digests`.
+///
+/// ## Params
+/// - [m]: Validated module.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `ValueId -> Digest` map.
+///
+/// ## Fails
+/// - Any error from the function hash pass.
+compute_module_value_digests(m: ZirModule, interner: StringInterner) -> (int ->? Digest) | #err(ZirError) {
+  match compute_all_func_digests_with_hasher(m, interner) {
+    #err(e) -> #err(e),
+    (_, rh) -> into_value_digests(rh),
+  }
+}
+
+/// Computes the digest of every function of [m].
+///
+/// Mirrors `crates/zed-zir/src/hash.rs::compute_all_func_digests`.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `FuncId -> Digest` map.
+///
+/// ## Fails
+/// - Any error from [compute_all_func_digests_with_hasher].
+local compute_all_func_digests(m: ZirModule, interner: StringInterner) -> (int ->? Digest) | #err(ZirError) {
+  match compute_all_func_digests_with_hasher(m, interner) { #err(e) -> #err(e), (digests, _) -> digests }
+}

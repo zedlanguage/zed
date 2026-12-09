@@ -1,0 +1,393 @@
+//! Row-evaluation context, work-stack steps, and leaf/join step builders for the §2.4.1 per-parameter
+//! `Present < Spent` row evaluator.
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes_row.rs
+//!
+//! Holds `RowEvalCtx`, `RowStep`, `region_outer_mentions`, `eval_prim_result_row`, `eval_direct_apply_row`,
+//! `push_gamma_row_steps`, `resolve_else_body_vid`, and `push_else_row_steps`. The driver lives in
+//! `rc_outcomes_row`. Rust `&mut Vec` work and result stacks are threaded through and returned as a pair;
+//! Rust `BTreeSet<SymId>` becomes a [SymId] array sorted by `raw`.
+
+import ds.bitset.{bitset_contains};
+
+import intern.interner.{SymId};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs};
+
+import zir.rc_liveness.{ModuleLiveness, liveness_region, liveness_region_subtree_uses};
+
+import zir.rc_liveness.tree_build.{def_empty_region};
+
+import zir.rc_outcomes_atoms.{AtomSet};
+
+import zir.rc_outcomes_join.{else_body_transfers_owned};
+
+import zir.rc_outcomes_prim.{extract_prim_untouched};
+
+import zir.rc_outcomes_types.{FuncOutcomeSummary, func_outcome_untouched_tags_for_param};
+
+import zir.rc_restitute_plan.core.{modes_slot_owned};
+
+import zir.rc_restitute_plan.demand.{region_demands_owned};
+
+/// Read-only inputs of one per-parameter row evaluation.
+///
+/// ## Fields
+/// - [m]: Target [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [borrows]: Inferred [BorrowPlan].
+/// - [region_atoms]: Region atom table, indexed by region id.
+/// - [funcs]: Function summaries, indexed by function id.
+struct RowEvalCtx {
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  borrows: BorrowPlan,
+  region_atoms: [AtomSet],
+  funcs: [FuncOutcomeSummary],
+}
+
+/// Payload of the `JoinElse` row step.
+///
+/// ## Fields
+/// - [body]: `ElseBody` region.
+/// - [arms]: Explicit `(atom, handler)` arms.
+/// - [arm_uses]: Whether each arm handler uses the tracked value.
+/// - [default_arm]: Optional default arm region.
+/// - [def_uses]: Whether the default arm uses the tracked value.
+struct JoinElseStep {
+  body: RegionId,
+  arms: [(SymId, RegionId)],
+  arm_uses: [bool],
+  default_arm: OptRegionId,
+  def_uses: bool,
+}
+
+/// One entry of the explicit row-evaluation work stack.
+///
+/// ## Variants
+/// - [#enter]: Evaluate region `(rid, vid)` and push its `Present` set.
+/// - [#joinGamma]: Join the last `branches.len` results across a `Gamma`.
+/// - [#joinElse]: Join the last `1 + arms.len + default` results across an `ElseHandle`.
+type RowStep = #enter(RegionId, ValueId) | #joinGamma([RegionId]) | #joinElse(JoinElseStep);
+
+/// Returns `true` when region [rid] or any region nested in it uses [vid] captured from outside.
+///
+/// ## Params
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [rid]: Region id.
+/// - [vid]: Tracked value.
+///
+/// ## Returns
+/// `true` iff the subtree of [rid] uses [vid].
+region_outer_mentions(
+  liveness: ModuleLiveness,
+  rid: RegionId,
+  vid: ValueId,
+) -> bool = liveness_region_subtree_uses(liveness, rid, vid);
+
+/// Evaluates the row of a primitive result node that consumes [vid].
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [res_nid]: Primitive node.
+/// - [inputs]: Its inputs.
+/// - [vid]: Tracked value.
+///
+/// ## Returns
+/// `[prim_tag]` when [vid] fills exactly one owned slot, and that slot is in the primitive's untouched mask;
+/// else the empty set.
+eval_prim_result_row(ctx: RowEvalCtx, res_nid: NodeId, inputs: [ValueId], vid: ValueId) -> [SymId] {
+  empty_s: [SymId] = [];
+  match extract_prim_untouched(ctx.m, res_nid) {
+    #none -> empty_s,
+    #some((prim_tag, mask)) -> {
+      modes = borrow_plan_node_inputs(ctx.borrows, res_nid);
+      scan = loop slot {
+        initial .hits = 0;
+        initial .fail = false;
+        while slot < inputs.len && !fail;
+        if get_int(inputs, slot, -1) == vid && modes_slot_owned(modes, slot) {
+          if slot >= 64 || bitAnd(mask, shl(1, slot)) == 0 {
+            fail' = true;
+          } else {
+            hits' = hits + 1;
+          };
+        };
+      };
+      if !scan.fail && scan.hits == 1 { [prim_tag] } else { empty_s }
+    },
+  }
+}
+
+/// Evaluates the row of a direct call result node that consumes [vid].
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [res_nid]: Call node.
+/// - [callee]: Direct callee.
+/// - [inputs]: Call inputs.
+/// - [vid]: Tracked value.
+///
+/// ## Returns
+/// The callee's untouched tags for the single owned slot holding [vid], else the empty set.
+eval_direct_apply_row(
+  ctx: RowEvalCtx,
+  res_nid: NodeId,
+  callee: FuncId,
+  inputs: [ValueId],
+  vid: ValueId,
+) -> [SymId] {
+  empty_s: [SymId] = [];
+  modes = borrow_plan_node_inputs(ctx.borrows, res_nid);
+  scan = loop slot {
+    initial .owned_slot = -1;
+    initial .fail = false;
+    while slot < inputs.len && !fail;
+    if get_int(inputs, slot, -1) == vid && modes_slot_owned(modes, slot) {
+      if owned_slot >= 0 || slot >= 64 {
+        fail' = true;
+      } else {
+        owned_slot' = slot;
+      };
+    };
+  };
+  if scan.fail || scan.owned_slot < 0 || callee < 0 || callee >= ctx.funcs.len { empty_s } else {
+    summary = ctx.funcs[callee]
+      else #outOfBounds -> FuncOutcomeSummary(
+        possible_atoms: [],
+        may_return_unknown_atom: true,
+        untouched_by_tag: {},
+      );
+    func_outcome_untouched_tags_for_param(summary, scan.owned_slot)
+  }
+}
+
+/// Pushes the `JoinGamma` step and one `Enter` per branch, or an empty result when the `Gamma` does not
+/// transfer ownership of [vid].
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [gamma_nid]: `Gamma` node.
+/// - [branches]: Branch pool span.
+/// - [inputs]: `Gamma` inputs (slot `0` is the predicate).
+/// - [vid]: Tracked value.
+/// - [work]: Work stack.
+/// - [results]: Result stack.
+///
+/// ## Returns
+/// Updated `(work, results)`.
+push_gamma_row_steps(
+  ctx: RowEvalCtx,
+  gamma_nid: NodeId,
+  branches: IdSpan,
+  inputs: [ValueId],
+  vid: ValueId,
+  work: [RowStep],
+  results: [[SymId]],
+) -> ([RowStep], [[SymId]]) {
+  empty_r: [RegionId] = [];
+  empty_s: [SymId] = [];
+  brs = match zir_region_pool_slice(ctx.m, branches) { #some(xs) -> xs, #none -> empty_r };
+  (dup, fwd_slot) = find_unique_slot(inputs, 1, vid);
+  if brs.len == 0 || inputs.len > 0 && get_int(inputs, 0, -1) == vid || dup {
+    (work, results.push(empty_s))
+  } else {
+    transfers_owned = if fwd_slot >= 0 {
+      modes_slot_owned(borrow_plan_node_inputs(ctx.borrows, gamma_nid), fwd_slot + 1)
+    } else {
+      loop i {
+        initial .any = false;
+        while i < brs.len && !any;
+        br = get_int(brs, i, -1);
+        any' = region_outer_mentions(ctx.liveness, br, vid)
+          && region_demands_owned(ctx.m, ctx.liveness, ctx.borrows, br, vid);
+      }.any
+    };
+    if !transfers_owned { (work, results.push(empty_s)) } else {
+      pushed = loop k {
+        initial .w = work.push(#joinGamma(brs));
+        while k < brs.len;
+        br = get_int(brs, brs.len - 1 - k, -1);
+        w' = w.push(#enter(br, region_param_or(ctx.m, br, fwd_slot, vid)));
+      }.w;
+      (pushed, results)
+    }
+  }
+}
+
+/// Finds the unique occurrence of [vid] in `ins[start..]`, relative to [start].
+///
+/// ## Params
+/// - [ins]: Input array.
+/// - [start]: First index searched.
+/// - [vid]: Tracked value.
+///
+/// ## Returns
+/// `(duplicate, rel_slot)`: `duplicate` is `true` when [vid] occurs twice; `rel_slot` is `-1` when absent.
+local find_unique_slot(ins: [ValueId], start: int, vid: ValueId) -> (bool, int) {
+  r = loop i {
+    initial .slot = -1;
+    initial .dup = false;
+    while start + i < ins.len && !dup;
+    if get_int(ins, start + i, -1) == vid {
+      if slot >= 0 {
+        dup' = true;
+      } else {
+        slot' = i;
+      };
+    };
+  };
+  (r.dup, r.slot)
+}
+
+/// Returns parameter [idx] of region [rid], or [fallback] when [idx] is `-1` or out of range (Rust
+/// `fwd_slot.and_then(|s| regions.get(rid)?.params.get(s)).unwrap_or(vid)`).
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [rid]: Region id.
+/// - [idx]: Parameter index; `-1` means not forwarded.
+/// - [fallback]: Value used when no parameter applies.
+///
+/// ## Returns
+/// The region-local alias or [fallback].
+region_param_or(m: ZirModule, rid: RegionId, idx: int, fallback: ValueId) -> ValueId {
+  if idx < 0 { fallback } else {
+    reg = m.regions[rid] else #outOfBounds -> def_empty_region();
+    get_int(reg.params, idx, fallback)
+  }
+}
+
+/// Resolves the `ElseBody`-local alias of [vid].
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [body]: `ElseBody` region.
+/// - [arm_list]: Explicit `(atom, handler)` arms.
+/// - [default_arm]: Optional default arm region.
+/// - [fwd_slot]: Forwarded input slot, or `-1`.
+/// - [vid]: Tracked value.
+///
+/// ## Returns
+/// `#some(alias)`: the body parameter when forwarded and not also captured, or [vid] when captured only by
+/// the body; else `#none`.
+local resolve_else_body_vid(
+  ctx: RowEvalCtx,
+  body: RegionId,
+  arm_list: [(SymId, RegionId)],
+  default_arm: OptRegionId,
+  fwd_slot: int,
+  vid: ValueId,
+) -> #none | #some(ValueId) {
+  if fwd_slot >= 0 {
+    arms_capture = loop i {
+      initial .hit = false;
+      while i < arm_list.len && !hit;
+      (_, h) = arm_list[i] else #outOfBounds -> (SymId(raw: 0), -1);
+      hit' = region_outer_mentions(ctx.liveness, h, vid);
+    }.hit;
+    def_capture = match default_arm {
+      #some(d) -> region_outer_mentions(ctx.liveness, d, vid),
+      #none -> false,
+    };
+    captured_outer = region_outer_mentions(ctx.liveness, body, vid) || arms_capture || def_capture;
+    breg = ctx.m.regions[body] else #outOfBounds -> def_empty_region();
+    if body < 0 || body >= ctx.m.regions.len || fwd_slot >= breg.params.len || captured_outer { #none } else {
+      #some(get_int(breg.params, fwd_slot, -1))
+    }
+  } else if region_outer_mentions(ctx.liveness, body, vid) { #some(vid) } else { #none }
+}
+
+/// Pushes the `JoinElse` step and one `Enter` per `ElseHandle` region, or an empty result when the body does
+/// not transfer ownership of [vid].
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [body]: `ElseBody` region.
+/// - [arms]: Handler arm pool span.
+/// - [default_arm]: Optional default arm region.
+/// - [inputs]: `ElseHandle` inputs.
+/// - [vid]: Tracked value.
+/// - [work]: Work stack.
+/// - [results]: Result stack.
+///
+/// ## Returns
+/// Updated `(work, results)`.
+push_else_row_steps(
+  ctx: RowEvalCtx,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  inputs: [ValueId],
+  vid: ValueId,
+  work: [RowStep],
+  results: [[SymId]],
+) -> ([RowStep], [[SymId]]) {
+  empty_s: [SymId] = [];
+  empty_a: [ElseArm] = [];
+  (dup, fwd_slot) = find_unique_slot(inputs, 0, vid);
+  arm_slice = match zir_else_arms(ctx.m, arms) { #some(xs) -> xs, #none -> empty_a };
+  arm_list = loop i {
+    initial .acc: [(SymId, RegionId)] = [];
+    while i < arm_slice.len;
+    arm = arm_slice[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
+    acc' = acc.push((arm.atom, arm.handler));
+  }.acc;
+  bv_opt = if dup { #none } else { resolve_else_body_vid(ctx, body, arm_list, default_arm, fwd_slot, vid) };
+  match bv_opt {
+    #none -> (work, results.push(empty_s)),
+    #some(bv) -> if !else_body_transfers_owned(ctx.m, ctx.liveness, ctx.borrows, body, bv) {
+      (work, results.push(empty_s))
+    } else {
+      arm_uses = loop i {
+        initial .acc: [bool] = [];
+        while i < arm_list.len;
+        (_, h) = arm_list[i] else #outOfBounds -> (SymId(raw: 0), -1);
+        acc' = acc.push(handler_uses(ctx, fwd_slot, vid, h));
+      }.acc;
+      def_uses = match default_arm { #some(d) -> handler_uses(ctx, fwd_slot, vid, d), #none -> false };
+      step = JoinElseStep(body:, arms: arm_list, arm_uses:, default_arm:, def_uses:);
+      w0 = work.push(#joinElse(step));
+      hslot = if fwd_slot >= 0 then fwd_slot + 1 else -1;
+      w1 = match default_arm {
+        #some(d) -> w0.push(#enter(d, region_param_or(ctx.m, d, hslot, vid))),
+        #none -> w0,
+      };
+      w2 = loop k {
+        initial .w = w1;
+        while k < arm_list.len;
+        (_, h) = arm_list[arm_list.len - 1 - k] else #outOfBounds -> (SymId(raw: 0), -1);
+        w' = w.push(#enter(h, region_param_or(ctx.m, h, hslot, vid)));
+      }.w;
+      (w2.push(#enter(body, bv)), results)
+    },
+  }
+}
+
+/// Returns `true` when handler region [h_rid] uses the tracked value.
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [fwd_slot]: Forwarded input slot, or `-1`.
+/// - [vid]: Tracked value.
+/// - [h_rid]: Handler region.
+///
+/// ## Returns
+/// Without forwarding, whether the handler subtree captures [vid]; with forwarding to slot `k`, whether
+/// handler parameter `k + 1` is live on entry.
+local handler_uses(ctx: RowEvalCtx, fwd_slot: int, vid: ValueId, h_rid: RegionId) -> bool {
+  if fwd_slot < 0 { region_outer_mentions(ctx.liveness, h_rid, vid) } else {
+    match liveness_region(ctx.liveness, h_rid) {
+      #some(r) -> bitset_contains(r.live_in_params, fwd_slot + 1),
+      #none -> false,
+    }
+  }
+}

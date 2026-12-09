@@ -1,0 +1,132 @@
+//! Independent fail-closed verifier for a reuse-loop plan, in `O(V + E)`.
+//!
+//! In order it checks structural ZIR validity and exact Perceus RC balance, every escape mask and closure
+//! classification against a fresh escape fixpoint, every reuse site against a fresh static uniqueness proof,
+//! every Value-Hole TRMC witness, and finally the summary counts and the α-invariant BLAKE3 digest.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_verify.rs (`verify_reuse_loop_plan`). The closure checks are in
+//! `zir.reuse_loop_verify_closures`, the reuse site checks in `zir.reuse_loop_verify_sites` and the TRMC
+//! checks in `zir.reuse_loop_verify_trmc`.
+
+import zir.ir.{ZirModule};
+
+import zir.rc_liveness.{analyze_liveness};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_reuse.layout_infer.{infer_value_layouts};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.reuse_loop_codec.{compute_reuse_loop_digest};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import zir.reuse_loop_escape.{compute_escape_fixpoint};
+
+import zir.reuse_loop_types.{ReuseLoopPlan, ReuseLoopStats, compute_stats};
+
+import zir.reuse_loop_verify_closures.{verify_closure_sites, verify_escape_summaries};
+
+import zir.reuse_loop_verify_sites.{verify_reuse_sites};
+
+import zir.reuse_loop_verify_trmc.{verify_trmc_funcs};
+
+import zir.validate.{validate_module};
+
+import hash.digest.{digest_eq};
+
+import intern.interner.{StringInterner};
+
+/// Independently verifies every soundness invariant of [plan] and [rc_plan] against [m], failing closed on
+/// the first violation (Rust `verify_reuse_loop_plan`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rc_plan]: RC plan the reuse sites refer to.
+/// - [plan]: Reuse-loop plan to verify.
+/// - [interner]: String interner used by the α-invariant module digest.
+///
+/// ## Returns
+/// `#ok` when every check passes.
+///
+/// ## Fails
+/// - `#invalidZir` if [m] fails validation or liveness analysis.
+/// - `#rcBalance` if [rc_plan] is not RC balanced.
+/// - Any error of the escape, closure, reuse site and TRMC checks.
+/// - `#statsMismatch` if `plan.stats` disagrees with the plan vectors.
+/// - `#digestMismatch` if `plan.digest` disagrees with the recomputed digest.
+verify_reuse_loop_plan(
+  m: ZirModule,
+  rc_plan: ModuleRcPlan,
+  plan: ReuseLoopPlan,
+  interner: StringInterner,
+) -> #ok | #err(ReuseLoopError) = match validate_module(m) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> match verify_rc_balance(m, rc_plan) {
+    #err(e) -> #err(#rcBalance(e)),
+    #ok -> {
+      escapes = compute_escape_fixpoint(m);
+      match verify_escape_summaries(m, escapes, plan) {
+        #err(e) -> #err(e),
+        #ok -> match verify_closure_sites(m, rc_plan, escapes, plan.closure_sites) {
+          #err(e) -> #err(e),
+          #ok -> match analyze_liveness(m) {
+            #err(e) -> #err(#invalidZir(e)),
+            liveness -> match verify_reuse_sites(m, rc_plan, infer_value_layouts(m, liveness), plan) {
+              #err(e) -> #err(e),
+              #ok -> match verify_trmc_funcs(m, plan.trmc_funcs) {
+                #err(e) -> #err(e),
+                #ok -> verify_stats_and_digest(m, plan, interner),
+              },
+            },
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Checks `plan.stats` against counts recomputed from the plan vectors, then `plan.digest` against the
+/// recomputed digest (the last two steps of Rust `verify_reuse_loop_plan`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: Reuse-loop plan.
+/// - [interner]: String interner used by the α-invariant module digest.
+///
+/// ## Returns
+/// `#ok` when both match.
+///
+/// ## Fails
+/// - `#statsMismatch` if the counts differ.
+/// - Any error of `compute_reuse_loop_digest`.
+/// - `#digestMismatch` if the digests differ.
+local verify_stats_and_digest(m: ZirModule, plan: ReuseLoopPlan, interner: StringInterner) -> #ok
+  | #err(ReuseLoopError) = if !stats_eq(
+  plan.stats,
+  compute_stats(plan.reuse_sites, plan.trmc_funcs, plan.closure_sites),
+) { #err(#statsMismatch("plan.stats disagrees with verified site/closure/trmc counts")) } else {
+  match compute_reuse_loop_digest(plan, m, interner) {
+    #err(e) -> #err(e),
+    expected -> if digest_eq(plan.digest, expected) then #ok else #err(#digestMismatch),
+  }
+};
+
+/// Tests two [ReuseLoopStats] for equality field by field (Rust derived `PartialEq`).
+///
+/// ## Params
+/// - [a]: First counts.
+/// - [b]: Second counts.
+///
+/// ## Returns
+/// `true` when all nine counts are equal.
+local stats_eq(a: ReuseLoopStats, b: ReuseLoopStats) -> bool = a.total_reuse_sites == b.total_reuse_sites
+  && a.theta_loop_reuses == b.theta_loop_reuses
+  && a.recursive_func_reuses == b.recursive_func_reuses
+  && a.static_unique_reuses == b.static_unique_reuses
+  && a.dynamic_rc_reuses == b.dynamic_rc_reuses
+  && a.dismantle_composed_reuses == b.dismantle_composed_reuses
+  && a.trmc_lowered_funcs == b.trmc_lowered_funcs
+  && a.frame_callable_closures == b.frame_callable_closures
+  && a.heap_rc_closures == b.heap_rc_closures;

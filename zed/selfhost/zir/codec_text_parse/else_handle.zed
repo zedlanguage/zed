@@ -1,0 +1,171 @@
+//! S-expression parser for the body of an `(else-handle rB (arms ...) (default ...))` node kind.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_parse_nodes.rs (`parse_else_handle_body`).
+
+import zir.codec_bin_wire.{checked_u32};
+
+import zir.codec_text_lex.{
+  TextLexer,
+  parse_uint_bounded,
+  text_lexer_err,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_prefixed_id,
+  text_lexer_peek_rparen,
+};
+
+import zir.codec_text_lex_ext.{text_lexer_next_string};
+
+import zir.codec_text_parse.frames.{expect_head};
+
+import zir.error.{CodecError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, id_span_new};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import span.types.{u32_max};
+
+/// Parses one `(arm "atom" rH)` entry of an `(arms ...)` list.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the entry's `(`.
+/// - [it]: Interner receiving the atom name.
+///
+/// ## Returns
+/// `(lexer, interner, arm)`, or `#err(CodecError)`.
+local parse_one_else_arm(lex: TextLexer, it: StringInterner) -> (TextLexer, StringInterner, ElseArm)
+  | #err(CodecError) {
+  match expect_head(lex, "arm") {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_next_string(l1) {
+      #err(e) -> #err(e),
+      (l2, atom_str) -> match text_lexer_parse_prefixed_id(l2, "r") {
+        #err(e) -> #err(e),
+        (l3, handler) -> match text_lexer_expect_rparen(l3) {
+          #err(e) -> #err(e),
+          l4 -> {
+            (i1, atom) = interner_intern(it, atom_str);
+            (l4, i1, ElseArm(atom:, handler:))
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses the `(default none|rD)` clause that ends an `else-handle` node kind.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(default`.
+///
+/// ## Returns
+/// `(lexer, default_arm)`, or `#err(CodecError)`.
+local parse_else_default(lex: TextLexer) -> (TextLexer, OptRegionId) | #err(CodecError) {
+  match expect_head(lex, "default") {
+    #err(e) -> #err(e),
+    l1 -> match text_lexer_next_atom(l1) {
+      #err(e) -> #err(e),
+      (l2, tok) -> {
+        bad = text_lexer_err(l2, "invalid default region `" ++ tok ++ "`");
+        parsed: OptRegionId | #err(CodecError) = if tok == "none" { #none } else if tok.byte_len < 2
+          || (tok.byte_at(0) else #outOfBounds -> 0) != 114 { #err(bad) } else {
+          match parse_uint_bounded(tok.slice(1, tok.len), u32_max()) { #invalid -> #err(bad), v -> #some(v) }
+        };
+        match parsed {
+          #err(e) -> #err(e),
+          d -> match text_lexer_expect_rparen(l2) { #err(e) -> #err(e), l3 -> (l3, d) },
+        }
+      },
+    },
+  }
+}
+
+/// Parses the arm entries of an `(arms ...)` list up to, but not including, its closing `)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after `arms`.
+/// - [m]: Module whose `else_arm_pool` grows.
+/// - [it]: Interner receiving atom names.
+///
+/// ## Returns
+/// `(lexer, module, interner, arm_count)`, or `#err(CodecError)`.
+local parse_else_arms(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+  int,
+)
+  | #err(CodecError) {
+  st = loop {
+    initial .cur = lex;
+    initial .pool = m.else_arm_pool;
+    initial .ints = it;
+    initial .len = 0;
+    initial .done = false;
+    initial .ok = true;
+    initial .err_val: CodecError = #invalidMagic;
+    while !done && ok;
+    (l1, is_rp) = text_lexer_peek_rparen(cur);
+    if is_rp {
+      cur' = l1;
+      done' = true;
+    } else {
+      match parse_one_else_arm(l1, ints) {
+        #err(e) -> {
+          ok' = false;
+          err_val' = e;
+        },
+        (l2, i2, arm) -> {
+          cur' = l2;
+          ints' = i2;
+          pool' = pool.push(arm);
+          len' = len + 1;
+        },
+      };
+    };
+  };
+  if st.ok { (st.cur, m with { else_arm_pool = st.pool }, st.ints, st.len) } else { #err(st.err_val) }
+}
+
+/// Parses `rB (arms (arm "atom" rH) ...) (default none|rD)` after the `else-handle` keyword.
+///
+/// ## Params
+/// - [lex]: Lexer positioned after `else-handle`.
+/// - [m]: Module whose `else_arm_pool` receives the arms.
+/// - [it]: Interner receiving atom names.
+///
+/// ## Returns
+/// `(lexer, module, interner, #elseHandle(body, arms, default_arm))`, or `#err(CodecError)`.
+parse_else_handle_body(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+  NodeKind,
+)
+  | #err(CodecError) {
+  match text_lexer_parse_prefixed_id(lex, "r") {
+    #err(e) -> #err(e),
+    (l1, body) -> match expect_head(l1, "arms") {
+      #err(e) -> #err(e),
+      l2 -> match checked_u32(m.else_arm_pool.len, "else_arm_pool") {
+        #err(e) -> #err(e),
+        start -> match parse_else_arms(l2, m, it) {
+          #err(e) -> #err(e),
+          (l3, m1, i1, len) -> match text_lexer_expect_rparen(l3) {
+            #err(e) -> #err(e),
+            l4 -> match parse_else_default(l4) {
+              #err(e) -> #err(e),
+              (l5, default_arm) -> {
+                arms: IdSpan = id_span_new(start, len);
+                (l5, m1, i1, #elseHandle(body, arms, default_arm))
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}

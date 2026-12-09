@@ -1,0 +1,419 @@
+//! Union-find wiring of one SCC's callable regions for the parametric port-state solver.
+//!
+//! Mirrors the `ParametricSolver` methods `wire_scc_edges`, `wire_region_nodes`, and `wire_apply` of
+//! `crates/zed-zir/src/validate_ports/summary.rs`. Wiring unions every pair of values that must carry the
+//! same token class: structured-node inputs with child parameters, child results with node outputs, and call
+//! arguments with callee parameters (same SCC) or with the callee's slot summary (callee already solved, see
+//! [instantiate_summary](solver_summary_bind.zed)).
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/summary.rs.
+
+import zir.validate_ports.solver.{
+  has_unknown_fact,
+  solver_hint_zip,
+  solver_union,
+  solver_union_child_io,
+  solver_union_vals,
+};
+
+import zir.validate_ports.state_graph_ext.{CallableInfo};
+
+import zir.validate_ports.state_graph.{
+  callable_index_resolve_apply_callable,
+  empty_callable_info,
+  is_state_value_ty,
+};
+
+import zir.validate_ports.type_check_ext.{solver_mark_concrete_non_state, solver_mark_fixed_state};
+
+import zir.validate_ports.solver_summary_bind.{instantiate_summary};
+
+import zir.validate_ports.types.{ParametricSolver};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+import zir.facts.{ZirType};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{
+  Region,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.par_fork_io.{ParDirectedEdge, par_node_fwd_inputs, par_or_dag_directed_edges};
+
+import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, OptRegionId};
+
+/// Wires every callable region of SCC [scc_idx], mirroring `ParametricSolver::wire_scc_edges`.
+///
+/// A callable owned by a `#lambda` whose output has a declared `#function` type first takes that type as a
+/// hint for its call parameters and results.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [scc_idx]: SCC being solved.
+/// - [comp]: Callable indices in the SCC.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+solver_wire_scc_edges(s: ParametricSolver, scc_idx: int, comp: [int]) -> ParametricSolver {
+  empty_r: [RegionId] = [];
+  loop ci {
+    initial cur = s;
+    while ci < comp.len;
+    cid = get_int(comp, ci, -1);
+    info = cur.idx.callables[cid] else #outOfBounds -> empty_callable_info();
+    c1 = hint_lambda_interface(cur, info);
+    regs: [RegionId] = cur.idx.callable_regions[cid] else #outOfBounds -> empty_r;
+    // Wire each region of the callable in index order.
+    cur' = loop ri {
+      initial c2 = c1;
+      while ri < regs.len;
+      c2' = wire_region_nodes(c2, scc_idx, get_int(regs, ri, -1));
+      c2
+    };
+    cur
+  }
+}
+
+/// Applies the declared `#function` type of the owning lambda's output (if any) to the callable's call
+/// parameters and results. This is the `if let Some(lam_nid) = info.owner_lambda` block of `wire_scc_edges`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [info]: [CallableInfo](state_graph_ext.zed) of the callable.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local hint_lambda_interface(s: ParametricSolver, info: CallableInfo) -> ParametricSolver {
+  match info.owner_lambda {
+    #none -> s,
+    #some(lam_nid) -> {
+      // Output 0 of the lambda node is the closure value.
+      lam_val = match zir_node_outputs(s.m, lam_nid) { #some(xs) -> get_int(xs, 0, -1), #none -> -1 };
+      match zir_edge_fact(s.m, lam_val) {
+        #some(f) -> match f.ty {
+          #func(ft_params, ft_results) -> {
+            breg = s.m.regions[info.body] else #outOfBounds -> default_region();
+            s1 = solver_hint_zip(s, breg.params, info.call_param_count, ft_params);
+            solver_hint_zip(s1, breg.results, info.result_count, ft_results)
+          },
+          _ -> s,
+        },
+        #none -> s,
+      }
+    },
+  }
+}
+
+/// Wires every node of region [rid], mirroring `ParametricSolver::wire_region_nodes`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [scc_idx]: SCC being solved.
+/// - [rid]: Region to wire.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local wire_region_nodes(s: ParametricSolver, scc_idx: int, rid: RegionId) -> ParametricSolver {
+  reg = s.m.regions[rid] else #outOfBounds -> default_region();
+  loop ni {
+    initial cur = s;
+    while ni < reg.nodes.len;
+    cur' = wire_node(cur, scc_idx, reg, get_int(reg.nodes, ni, -1));
+    cur
+  }
+}
+
+/// Wires one node by kind: the per-node `match` body of `wire_region_nodes`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [scc_idx]: SCC being solved.
+/// - [reg]: `Region` that owns the node.
+/// - [nid]: Node to wire.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local wire_node(s: ParametricSolver, scc_idx: int, reg: Region, nid: NodeId) -> ParametricSolver {
+  empty_v: [ValueId] = [];
+  ins: [ValueId] = match zir_node_inputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
+  outs: [ValueId] = match zir_node_outputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
+  nd = s.m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    // A parameter load aliases the loaded parameter.
+    #loadParam(index) -> if index >= 0 && index < reg.params.len && outs.len > 0 {
+      solver_union_vals(s, get_int(reg.params, index, -1), get_int(outs, 0, -1))
+    } else { s },
+    #gamma(brs) -> union_branches(s, brs, par_node_fwd_inputs(nd.kind, ins), outs),
+    #parBool(_, _, brs) -> union_branches(s, brs, par_node_fwd_inputs(nd.kind, ins), outs),
+    #parFork(_, _, _, _) -> union_io_edges(s, par_or_dag_directed_edges(s.m, nd.kind, ins, outs)),
+    #dagSchedule(_, _, _) -> union_io_edges(s, par_or_dag_directed_edges(s.m, nd.kind, ins, outs)),
+    // Loop bodies take the inputs at parameter 0 and skip the continue flag at result 0.
+    #theta(body) -> solver_union_child_io(s, body, ins, outs, 0, 1, true),
+    #elseHandle(body, arms, default_arm) -> wire_else_handle(s, body, arms, default_arm, ins, outs),
+    #lambda(body, param_count, _) -> wire_lambda_captures(s, body, param_count, ins),
+    #apply(target) -> wire_apply(s, scc_idx, target, ins, outs),
+    _ -> s,
+  }
+}
+
+/// Unions the forwarded inputs and outputs with every branch region in [brs] (the `#gamma` and `#parBool` arm
+/// of `wire_region_nodes`).
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [brs]: Branch region span.
+/// - [fwd]: Forwarded inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local union_branches(s: ParametricSolver, brs: IdSpan, fwd: [ValueId], outs: [ValueId]) -> ParametricSolver {
+  empty_r: [RegionId] = [];
+  regs: [RegionId] = match zir_region_pool_slice(s.m, brs) { #some(xs) -> xs, #none -> empty_r };
+  loop bi {
+    initial cur = s;
+    while bi < regs.len;
+    cur' = solver_union_child_io(cur, get_int(regs, bi, -1), fwd, outs, 0, 0, false);
+    cur
+  }
+}
+
+/// Unions every transfer edge of a `#parFork` or `#dagSchedule` node, mirroring the
+/// `try_for_each_par_or_dag_io_edge` call in `wire_region_nodes`: output edges are visited as `(dst, src)`
+/// and all others as `(src, dst)`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [edges]: Directed edges of the node.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local union_io_edges(s: ParametricSolver, edges: [ParDirectedEdge]) -> ParametricSolver = loop ei {
+  initial cur = s;
+  while ei < edges.len;
+  e = edges[ei] else #outOfBounds -> ParDirectedEdge(src: -1, dst: -1, is_output_edge: false);
+  // The orientation decides which root wins a rank tie and which value is blamed on a type mismatch.
+  cur' = if e.is_output_edge { solver_union_vals(cur, e.dst, e.src) } else {
+    solver_union_vals(cur, e.src, e.dst)
+  };
+  cur
+};
+
+/// Wires an `#elseHandle` node: the body sees the inputs at parameter 0, and each handler arm (then the
+/// default arm) sees them after the exception atom at parameter 0.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [body]: Protected body region.
+/// - [arms]: Span of the node's handler arms.
+/// - [default_arm]: Optional default handler region.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local wire_else_handle(
+  s: ParametricSolver,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ParametricSolver {
+  empty_a: [ElseArm] = [];
+  s1 = solver_union_child_io(s, body, ins, outs, 0, 0, false);
+  arm_list: [ElseArm] = match zir_else_arms(s1.m, arms) { #some(xs) -> xs, #none -> empty_a };
+  s2 = loop ai {
+    initial cur = s1;
+    while ai < arm_list.len;
+    arm = arm_list[ai] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+    cur' = solver_union_child_io(cur, arm.handler, ins, outs, 1, 0, false);
+    cur
+  };
+  match default_arm { #some(d) -> solver_union_child_io(s2, d, ins, outs, 1, 0, false), #none -> s2 }
+}
+
+/// Fixes the class of every untyped captured value whose capture parameter in the lambda body is already in
+/// state (the `#lambda` arm of `wire_region_nodes`).
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [body]: Lambda body region.
+/// - [param_count]: Explicit call parameter count; capture parameters follow.
+/// - [ins]: Captured values.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local wire_lambda_captures(
+  s: ParametricSolver,
+  body: RegionId,
+  param_count: int,
+  ins: [ValueId],
+) -> ParametricSolver {
+  breg = s.m.regions[body] else #outOfBounds -> default_region();
+  loop i {
+    initial cur = s;
+    while i < ins.len;
+    cap = get_int(ins, i, -1);
+    // Capture parameters follow the call parameters.
+    pidx = param_count + i;
+    if pidx < breg.params.len
+      && get_bool(cur.state, get_int(breg.params, pidx, -1), false)
+      && has_unknown_fact(cur.m, cap) {
+      cur' = solver_mark_fixed_state(cur, cap, #none);
+    };
+    cur
+  }
+}
+
+/// Wires one `#apply` node, mirroring `ParametricSolver::wire_apply`.
+///
+/// A resolved callee in the same SCC is unioned directly with the arguments and outputs; a callee in an
+/// earlier SCC is instantiated from its summary. An indirect call with a declared `#function` type also takes
+/// that type as a hint. An unresolved indirect call marks the callee concrete non-state and fixes each
+/// argument and output to its declared state type, or to concrete non-state when it has none.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [scc_idx]: SCC being solved.
+/// - [target]: `ApplyTarget` of the node.
+/// - [ins]: Node inputs (callee value first for indirect calls).
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local wire_apply(
+  s: ParametricSolver,
+  scc_idx: int,
+  target: ApplyTarget,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ParametricSolver {
+  indirect = match target { #indirect -> true, #direct(_) -> false };
+  empty_v: [ValueId] = [];
+  args: [ValueId] = if !indirect { ins } else if ins.len > 1 { ins.slice(1, ins.len) } else { empty_v };
+  callee_ty = match zir_edge_fact(s.m, if indirect { get_int(ins, 0, -1) } else { -1 }) {
+    #some(f) -> f.ty,
+    #none -> #unknown,
+  };
+  match callable_index_resolve_apply_callable(s.idx, s.m, target, ins) {
+    #some(cid) -> {
+      s1 = if get_int(s.idx.sccs.component_of, cid, -1) == scc_idx {
+        union_same_scc_call(s, cid, args, outs)
+      } else { instantiate_summary(s, cid, args, outs) };
+      // A declared function type on an indirect callee is a hint for its arguments and outputs.
+      match callee_ty {
+        #func(ft_params, ft_results) -> solver_hint_zip(
+          solver_hint_zip(s1, args, args.len, ft_params),
+          outs,
+          outs.len,
+          ft_results,
+        ),
+        _ -> s1,
+      }
+    },
+    #none -> if !indirect { s } else { wire_opaque_call(s, ins, args, outs, callee_ty) },
+  }
+}
+
+/// Unions call arguments with the callee's call parameters and the callee's results with the call outputs,
+/// for a callee in the SCC being solved.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [cid]: Callee callable index.
+/// - [args]: Call arguments.
+/// - [outs]: Call outputs.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local union_same_scc_call(
+  s: ParametricSolver,
+  cid: int,
+  args: [ValueId],
+  outs: [ValueId],
+) -> ParametricSolver {
+  cinfo = s.idx.callables[cid] else #outOfBounds -> empty_callable_info();
+  creg = s.m.regions[cinfo.body] else #outOfBounds -> default_region();
+  n_p = min(min(args.len, cinfo.call_param_count), creg.params.len);
+  s1 = loop i {
+    initial cur = s;
+    while i < n_p;
+    cur' = solver_union(cur, get_int(args, i, -1), get_int(creg.params, i, -1));
+    cur
+  };
+  n_r = min(min(cinfo.result_count, creg.results.len), outs.len);
+  loop j {
+    initial cur = s1;
+    while j < n_r;
+    cur' = solver_union(cur, get_int(creg.results, j, -1), get_int(outs, j, -1));
+    cur
+  }
+}
+
+/// Classifies the values of an unresolved indirect call: the callee is concrete non-state, and each argument
+/// and output is fixed to its declared state type or else marked concrete non-state.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [ins]: Node inputs (callee value first).
+/// - [args]: Call arguments.
+/// - [outs]: Call outputs.
+/// - [callee_ty]: Declared type of the callee value (`#unknown` when absent).
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local wire_opaque_call(
+  s: ParametricSolver,
+  ins: [ValueId],
+  args: [ValueId],
+  outs: [ValueId],
+  callee_ty: ZirType,
+) -> ParametricSolver {
+  s1 = if ins.len > 0 { solver_mark_concrete_non_state(s, get_int(ins, 0, -1)) } else { s };
+  empty_t: [ZirType] = [];
+  (ptys, rtys) = match callee_ty {
+    #func(ft_params, ft_results) -> (ft_params, ft_results),
+    _ -> (empty_t, empty_t),
+  };
+  s2 = loop i {
+    initial cur = s1;
+    while i < args.len;
+    cur' = mark_declared_slot(cur, get_int(args, i, -1), ptys, i);
+    cur
+  };
+  loop j {
+    initial cur = s2;
+    while j < outs.len;
+    cur' = mark_declared_slot(cur, get_int(outs, j, -1), rtys, j);
+    cur
+  }
+}
+
+/// Fixes [v] to `tys[i]` when that is a state type, else marks it concrete non-state.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [v]: Argument or output `ValueId`.
+/// - [tys]: Declared slot types (may be shorter than the call).
+/// - [i]: Slot position.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local mark_declared_slot(s: ParametricSolver, v: ValueId, tys: [ZirType], i: int) -> ParametricSolver {
+  ty: ZirType = tys[i] else #outOfBounds -> #unknown;
+  if is_state_value_ty(ty) { solver_mark_fixed_state(s, v, #some(ty)) } else {
+    solver_mark_concrete_non_state(s, v)
+  }
+}

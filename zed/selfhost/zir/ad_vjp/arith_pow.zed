@@ -1,0 +1,329 @@
+//! Reverse-mode `Pow` adjoints: constant integer, constant scalar, general $a^b$ via `log`, and fail-closed
+//! rejection on runtime `Int` exponents (`zed/selfhost/zir/ad_vjp/arith_pow.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/arith_pow.rs 1-to-1.
+
+import zir.ad_jvp.shared.{
+  ScalarCarrier,
+  is_differentiable_zir_type,
+  join_scalar_tangent_ty,
+  scalar_carrier_one_const,
+  scalar_carrier_to_zir_type,
+  scalar_carrier_zero_const,
+};
+
+import zir.ad_jvp.carrier_num.{canon_f32_from_val, canon_f64_from_val, scalar_carrier_int_const};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.ad_vjp.builder.{vb_emit_apply, vb_emit_const_ty, vb_emit_prim_ty, vb_expect_1, vb_expect_2};
+
+import zir.ad_jvp.zero.{lookup_const_val};
+
+import zir.ad_vjp.cotan.{CotanMap, CotanVal, can_elide_zero_cotan, cotan_map_add_contrib, materialize_cotan};
+
+import zir.ad_vjp.op_ctx.{ScalarVjpCtx, VjpCotanRes, require_diff_input, take_out_cotan};
+
+import zir.ad_vjp.state.{VjpState, rev_ctx_primal, vjp_lookup_primal_math_func};
+
+import zir.ad_vjp.types.{MalformedOpErr, MissingMathErr, UnsupportedPrimErr, vjp_config_not_diff_atom};
+
+import num.float.{canon_f64_get};
+
+import num.float32.{canon_f32_to_f64};
+
+import num.rat.{rat_one, rat_sub};
+
+import span.types.{Span};
+
+/// Optional decremented constant exponent `(ConstVal, ZirType)` pair.
+///
+/// ## Variants
+/// - [#none]: constant is not decrementable for the target carrier.
+/// - [#some]: pair `(c - 1, exp_ty)`.
+type OptDecConst = #none | #some((ConstVal, ZirType));
+
+/// Emits reverse-mode cotangent propagation for `Pow(a, b)`.
+///
+/// Handles constant integer exponents (`n == 0`, `n == 1`, `n != 0, 1`), rejects runtime `#int` exponents
+/// fail-closed, and emits $\bar{a} \mathrel{+}= b a^{b-1} u$ plus $\bar{b} \mathrel{+}= y \ln(a) u$ for
+/// differentiable non-constant exponents.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [ScalarVjpCtx] for this `Pow` node.
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+emit_pow_vjp(st: VjpState, ctx: ScalarVjpCtx, cotans: CotanMap) -> VjpCotanRes {
+  ex = vb_expect_2(st.builder, ctx.orig_inputs, ctx.orig_nid, "Pow expects 2 inputs");
+  st0 = st with { builder = ex[0] };
+  orig_a = ex[1];
+  orig_b = ex[2];
+  match require_diff_input(st0, orig_a, ctx.orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> {
+      got = take_out_cotan(cotans, ctx.orig_out, ctx.carrier);
+      u = got[0];
+      u_ty = got[1];
+      pa = rev_ctx_primal(ctx.rcx, orig_a);
+      pb = rev_ctx_primal(ctx.rcx, orig_b);
+      py = rev_ctx_primal(ctx.rcx, ctx.orig_out);
+      match lookup_const_val(st0.src, orig_b) {
+        #some(cv) -> match cv {
+          #int(n) -> emit_pow_const_int_vjp(st0, ctx, orig_a, pa, u, u_ty, n, cotans),
+          _ -> emit_pow_general_vjp(st0, ctx, orig_a, orig_b, pa, pb, py, u, u_ty, cotans),
+        },
+        #none -> emit_pow_general_vjp(st0, ctx, orig_a, orig_b, pa, pb, py, u, u_ty, cotans),
+      }
+    },
+  }
+}
+
+/// Handles non-const-int `Pow(a, b)`: rejects runtime `#int` exponent, emits base and exp terms.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [ScalarVjpCtx].
+/// - [orig_a]: base source `ValueId`.
+/// - [orig_b]: exponent source `ValueId`.
+/// - [pa]: base primal `ValueId`.
+/// - [pb]: exponent primal `ValueId`.
+/// - [py]: output primal `ValueId`.
+/// - [u]: output cotangent [CotanVal].
+/// - [u_ty]: output cotangent [ZirType].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+local emit_pow_general_vjp(
+  st: VjpState,
+  ctx: ScalarVjpCtx,
+  orig_a: int,
+  orig_b: int,
+  pa: int,
+  pb: int,
+  py: int,
+  u: CotanVal,
+  u_ty: ZirType,
+  cotans: CotanMap,
+) -> VjpCotanRes {
+  b_is_int = match zir_edge_fact(st.src, orig_b) {
+    #some(f) -> match f.ty { #int -> true, _ -> false },
+    #none -> false,
+  };
+  if b_is_int { #err(#unsupportedPrimOp(UnsupportedPrimErr(node: ctx.orig_nid, op: #pow))) } else {
+    is_zero = match u { #zero -> true, _ -> false };
+    if is_zero && can_elide_zero_cotan(st, ctx.carrier) {
+      st1 = st with {
+        stats = st.stats with { zero_cotangents_elided = st.stats.zero_cotangents_elided + 1 },
+      };
+      #ok((st1, cotans))
+    } else {
+      mat = materialize_cotan(st.builder, ctx.rcx.rev_rid, u, u_ty, ctx.span);
+      uv = mat.val;
+      out_ty = join_scalar_tangent_ty(ctx.carrier, #some(u_ty), #none, vjp_config_not_diff_atom(st.config));
+      st1 = st with { builder = mat.b };
+      coef = emit_pow_base_coef(st1, ctx.rcx.rev_rid, ctx.carrier, orig_b, pa, pb, ctx.span);
+      da = vb_emit_prim_ty(coef[0].builder, ctx.rcx.rev_rid, #mul, [coef[1], uv], out_ty, ctx.span);
+      st2 = coef[0] with { builder = da.b };
+      added = cotan_map_add_contrib(cotans, st2, ctx.rcx.rev_rid, orig_a, #val(da.val), out_ty, ctx.span);
+      b_is_const = match lookup_const_val(added[0].src, orig_b) { #some(_) -> true, #none -> false };
+      b_diff = match zir_edge_fact(added[0].src, orig_b) {
+        #some(f) -> is_differentiable_zir_type(f.ty) && !b_is_const,
+        #none -> false,
+      };
+      if b_diff { emit_pow_exp_vjp(added[0], ctx, orig_b, pa, py, uv, out_ty, added[1]) } else { #ok(added) }
+    }
+  }
+}
+
+/// Emits the base derivative factor $b \cdot a^{b - 1}$ in [rev_rid].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rev_rid]: destination reverse `RegionId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_b]: source exponent `ValueId`.
+/// - [pa]: base primal `ValueId`.
+/// - [pb]: exponent primal `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, coef_val)`.
+local emit_pow_base_coef(
+  st: VjpState,
+  rev_rid: int,
+  carrier: ScalarCarrier,
+  orig_b: int,
+  pa: int,
+  pb: int,
+  span: Span,
+) -> (VjpState, int) {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  dec_opt = match lookup_const_val(st.src, orig_b) {
+    #some(cval) -> dec_const_exp(cval, carrier),
+    #none -> #none,
+  };
+  match dec_opt {
+    #some(pair) -> {
+      em1 = vb_emit_const_ty(st.builder, rev_rid, pair[0], pair[1], span);
+      ap = vb_emit_prim_ty(em1.b, rev_rid, #pow, [pa, em1.val], base_ty, span);
+      mul = vb_emit_prim_ty(ap.b, rev_rid, #mul, [pb, ap.val], base_ty, span);
+      (st with { builder = mul.b }, mul.val)
+    },
+    #none -> {
+      one = vb_emit_const_ty(st.builder, rev_rid, scalar_carrier_one_const(carrier), base_ty, span);
+      bm1 = vb_emit_prim_ty(one.b, rev_rid, #sub, [pb, one.val], base_ty, span);
+      ap = vb_emit_prim_ty(bm1.b, rev_rid, #pow, [pa, bm1.val], base_ty, span);
+      mul = vb_emit_prim_ty(ap.b, rev_rid, #mul, [pb, ap.val], base_ty, span);
+      (st with { builder = mul.b }, mul.val)
+    },
+  }
+}
+
+/// Emits reverse rule for constant exact integer exponent `Pow(a, n)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [ScalarVjpCtx].
+/// - [orig_a]: base source `ValueId`.
+/// - [pa]: base primal `ValueId`.
+/// - [u]: output cotangent [CotanVal].
+/// - [u_ty]: output cotangent [ZirType].
+/// - [n]: constant integer exponent.
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+local emit_pow_const_int_vjp(
+  st: VjpState,
+  ctx: ScalarVjpCtx,
+  orig_a: int,
+  pa: int,
+  u: CotanVal,
+  u_ty: ZirType,
+  n: int,
+  cotans: CotanMap,
+) -> VjpCotanRes {
+  rev_rid = ctx.rcx.rev_rid;
+  base_ty = scalar_carrier_to_zir_type(ctx.carrier);
+  if n == 0 {
+    if can_elide_zero_cotan(st, ctx.carrier) {
+      st1 = st with {
+        stats = st.stats with { zero_cotangents_elided = st.stats.zero_cotangents_elided + 1 },
+      };
+      #ok((st1, cotans))
+    } else {
+      // In strict IEEE mode, `0 * u` preserves `NaN` / signed-zero semantics.
+      z = vb_emit_const_ty(st.builder, rev_rid, scalar_carrier_zero_const(ctx.carrier), base_ty, ctx.span);
+      mat = materialize_cotan(z.b, rev_rid, u, u_ty, ctx.span);
+      out_ty = join_scalar_tangent_ty(ctx.carrier, #some(u_ty), #none, vjp_config_not_diff_atom(st.config));
+      da = vb_emit_prim_ty(mat.b, rev_rid, #mul, [z.val, mat.val], out_ty, ctx.span);
+      st1 = st with { builder = da.b };
+      #ok(cotan_map_add_contrib(cotans, st1, rev_rid, orig_a, #val(da.val), out_ty, ctx.span))
+    }
+  } else {
+    is_zero = match u { #zero -> true, _ -> false };
+    if is_zero && can_elide_zero_cotan(st, ctx.carrier) {
+      st1 = st with {
+        stats = st.stats with { zero_cotangents_elided = st.stats.zero_cotangents_elided + 1 },
+      };
+      #ok((st1, cotans))
+    } else if n == 1 { #ok(cotan_map_add_contrib(cotans, st, rev_rid, orig_a, u, u_ty, ctx.span)) } else {
+      match scalar_carrier_int_const(ctx.carrier, n) {
+        #none -> #err(
+          #malformedOperand(
+            MalformedOpErr(
+              node: ctx.orig_nid,
+              reason: "integer power exponent does not fit target float carrier",
+            ),
+          ),
+        ),
+        #some(n_scalar) -> {
+          nv = vb_emit_const_ty(st.builder, rev_rid, n_scalar, base_ty, ctx.span);
+          nm1 = n - 1;
+          p_out = if nm1 == 1 { (nv.b, pa) } else {
+            ev = vb_emit_const_ty(nv.b, rev_rid, #int(nm1), #int, ctx.span);
+            po = vb_emit_prim_ty(ev.b, rev_rid, #pow, [pa, ev.val], base_ty, ctx.span);
+            (po.b, po.val)
+          };
+          coef = vb_emit_prim_ty(p_out[0], rev_rid, #mul, [nv.val, p_out[1]], base_ty, ctx.span);
+          mat = materialize_cotan(coef.b, rev_rid, u, u_ty, ctx.span);
+          out_ty = join_scalar_tangent_ty(
+            ctx.carrier,
+            #some(u_ty),
+            #none,
+            vjp_config_not_diff_atom(st.config),
+          );
+          da = vb_emit_prim_ty(mat.b, rev_rid, #mul, [coef.val, mat.val], out_ty, ctx.span);
+          st1 = st with { builder = da.b };
+          #ok(cotan_map_add_contrib(cotans, st1, rev_rid, orig_a, #val(da.val), out_ty, ctx.span))
+        },
+      }
+    }
+  }
+}
+
+/// Emits the exponent derivative term $\bar{b} \mathrel{+}= (y \cdot \ln(a)) \cdot u$.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [ScalarVjpCtx].
+/// - [orig_b]: exponent source `ValueId`.
+/// - [pa]: base primal `ValueId`.
+/// - [py]: output primal `ValueId`.
+/// - [uv]: materialized output cotangent `ValueId`.
+/// - [out_ty]: output cotangent [ZirType].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(#missingMathCallee(...))`.
+local emit_pow_exp_vjp(
+  st: VjpState,
+  ctx: ScalarVjpCtx,
+  orig_b: int,
+  pa: int,
+  py: int,
+  uv: int,
+  out_ty: ZirType,
+  cotans: CotanMap,
+) -> VjpCotanRes {
+  rev_rid = ctx.rcx.rev_rid;
+  base_ty = scalar_carrier_to_zir_type(ctx.carrier);
+  match vjp_lookup_primal_math_func(st, #log) {
+    #none -> #err(#missingMathCallee(MissingMathErr(op: #log, node: ctx.orig_nid))),
+    #some(log_fid) -> {
+      call = vb_emit_apply(st.builder, rev_rid, #direct(log_fid), [pa], [edge_fact_typed(base_ty)], ctx.span);
+      la = vb_expect_1(call.b, call.vals, ctx.orig_nid, "log callee output");
+      ylog = vb_emit_prim_ty(la.b, rev_rid, #mul, [py, la.val], base_ty, ctx.span);
+      db = vb_emit_prim_ty(ylog.b, rev_rid, #mul, [ylog.val, uv], out_ty, ctx.span);
+      st1 = st with { builder = db.b };
+      #ok(cotan_map_add_contrib(cotans, st1, rev_rid, orig_b, #val(db.val), out_ty, ctx.span))
+    },
+  }
+}
+
+/// Decrements a constant scalar exponent [cval] by `1` when compatible with [carrier].
+///
+/// ## Params
+/// - [cval]: constant exponent literal.
+/// - [carrier]: base [ScalarCarrier].
+///
+/// ## Returns
+/// `#some((c - 1, exp_ty))` or `#none`.
+local dec_const_exp(cval: ConstVal, carrier: ScalarCarrier) -> OptDecConst = match cval {
+  #f64(f) -> if carrier == #f64 { #some((#f64(canon_f64_from_val(canon_f64_get(f) - 1.0)), #f64)) } else {
+    #none
+  },
+  #f32(f) -> if carrier == #f32 { #some((#f32(canon_f32_from_val(canon_f32_to_f64(f) - 1.0)), #f32)) } else {
+    #none
+  },
+  #rat(r) -> #some((#rat(rat_sub(r, rat_one())), #rat)),
+  _ -> #none,
+};

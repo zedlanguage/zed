@@ -1,0 +1,290 @@
+//! Operand and region-boundary rank checks. Each ranked output must exceed every contributing rank in
+//! lexicographic version order.
+//!
+//! Mirrors: crates/zed-zir/src/ddg_validate.rs
+
+import zir.ddg_rank.{VersionRank, version_rank_strictly_precedes};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.par_fork_io.{par_node_fwd_inputs};
+
+/// Reports whether a DDG validation step succeeded.
+///
+/// ## Params
+/// - [s]: Step result.
+///
+/// ## Returns
+/// `true` for `#ok`.
+ddg_status_ok(s: #ok | #err(ZirError)) -> bool = match s { #ok -> true, #err(_) -> false };
+
+/// Maximum input rank encountered so far, or the first consistency error.
+local type RankResult = #none | #some(VersionRank) | #err(ZirError);
+
+/// Checks every ranked child parameter paired with an input from [inputs].
+///
+/// ## Params
+/// - [m]: Module owning [rid].
+/// - [rid]: Child region whose parameters receive the forwarded inputs.
+/// - [off]: Formal parameters preceding the forwarded captures or handler inputs.
+/// - [inputs]: Parent values in boundary order.
+/// - [ranks]: Complete annotation index.
+local check_region_params(m: ZirModule, rid: int, off: int, inputs: [int], ranks: int ->? VersionRank) -> #ok
+  | #err(ZirError) {
+  params: [int] = match m.regions[rid] { #outOfBounds -> [], reg -> reg.params };
+  loop i {
+    initial .status: #ok | #err(ZirError) = #ok;
+    while ddg_status_ok(status) && i < inputs.len && i + off < params.len;
+    p = params[i + off] else #outOfBounds -> -1;
+    input = inputs[i] else #outOfBounds -> -1;
+    match ranks.get(p) {
+      #notFound -> {
+        status' = #ok;
+      },
+      pr -> match ranks.get(input) {
+        #notFound -> {
+          status' = #err(#invalidDdgRank(p, "ranked child region parameter requires ranked parent input"));
+        },
+        ir -> if !version_rank_strictly_precedes(ir, pr) {
+          status' = #err(
+            #invalidDdgRank(p, "child region parameter rank must strictly follow parent input rank"),
+          );
+        },
+      },
+    };
+  }.status
+}
+
+/// Lists child regions for [kind] in diagnostic order, including else handlers after the body.
+///
+/// ## Returns
+/// An invalid pool reference yields the same empty slice as the Rust traversal.
+local children(m: ZirModule, kind: NodeKind) -> [int] {
+  match kind {
+    #lambda(r, _, _) -> [r],
+    #theta(r) -> [r],
+    #gamma(sp) -> match zir_region_pool_slice(m, sp) { #none -> [], #some(rs) -> rs },
+    #parBool(_, _, sp) -> match zir_region_pool_slice(m, sp) { #none -> [], #some(rs) -> rs },
+    #parFork(_, _, _, sp) -> match zir_region_pool_slice(m, sp) { #none -> [], #some(rs) -> rs },
+    #dagSchedule(_, sp, _) -> match zir_region_pool_slice(m, sp) { #none -> [], #some(rs) -> rs },
+    #elseHandle(body, sp, tail) -> {
+      rs: [int] = match zir_else_arms(m, sp) {
+        #none -> [body],
+        #some(arms) -> loop i {
+          initial .out: [int] = [body];
+          while i < arms.len;
+          match arms[i] {
+            #outOfBounds -> {
+              out' = out.push(-1);
+            },
+            arm -> {
+              out' = out.push(arm.handler);
+            },
+          };
+        }.out,
+      };
+      match tail { #none -> rs, #some(r) -> rs.push(r) }
+    },
+    _ -> [],
+  }
+}
+
+/// Checks forwarded parent inputs against the corresponding child parameters.
+///
+/// ## Returns
+/// The first input-order error. A DAG chunk receives its inputs through its schedule descriptors.
+local check_child_param_order(
+  m: ZirModule,
+  kind: NodeKind,
+  inputs: [int],
+  rs: [int],
+  ranks: int ->? VersionRank,
+) -> #ok | #err(ZirError) {
+  match kind {
+    #dagSchedule(_, _, _) -> #ok,
+    _ -> {
+      forwarded = par_node_fwd_inputs(kind, inputs);
+      loop i {
+        initial .status: #ok | #err(ZirError) = #ok;
+        while i < rs.len && ddg_status_ok(status);
+        // Lambda parameters precede captures. Else handlers start with the failure payload.
+        off = match kind { #lambda(_, n, _) -> n, #elseHandle(_, _, _) -> if i == 0 then 0 else 1, _ -> 0 };
+        status' = check_region_params(m, rs[i] else #outOfBounds -> -1, off, forwarded, ranks);
+      }.status
+    },
+  }
+}
+
+/// Adds the ranks of [values] to the maximum [acc] while requiring each value to be annotated.
+///
+/// ## Returns
+/// Missing inputs report [reason] on the first ranked output [out].
+local absorb(
+  values: [int],
+  ranks: int ->? VersionRank,
+  out: int,
+  reason: Utf8String,
+  acc: RankResult,
+) -> RankResult {
+  loop i {
+    initial .res = acc;
+    while i < values.len && match res { #err(_) -> false, _ -> true };
+    v = values[i] else #outOfBounds -> -1;
+    match ranks.get(v) {
+      #notFound -> {
+        res' = #err(#invalidDdgRank(out, reason));
+      },
+      r -> match res {
+        #some(old) -> if version_rank_strictly_precedes(old, r) {
+          res' = #some(r);
+        },
+        _ -> {
+          res' = #some(r);
+        },
+      },
+    };
+  }.res
+}
+
+/// Computes the latest rank of the node's direct inputs and any loaded region parameter.
+///
+/// ## Returns
+/// The implicit operand of a parameter load follows the explicit operands in diagnostic order.
+local max_direct_input_rank(
+  m: ZirModule,
+  kind: NodeKind,
+  inputs: [int],
+  ranks: int ->? VersionRank,
+  out: int,
+) -> RankResult {
+  base = absorb(
+    inputs,
+    ranks,
+    out,
+    "ranked node output requires every direct input to carry a DDG rank",
+    #none,
+  );
+  match kind {
+    #loadParam(slot) -> match m.values[out] {
+      #outOfBounds -> base,
+      def -> match m.regions[def.region] {
+        #outOfBounds -> base,
+        r -> match r.params[slot] {
+          #outOfBounds -> base,
+          p -> absorb(
+            [p],
+            ranks,
+            out,
+            "ranked LoadParam output requires its region parameter to carry a DDG rank",
+            base,
+          ),
+        },
+      },
+    },
+    _ -> base,
+  }
+}
+
+/// Incorporates child results in order, except for latent lambda bodies.
+///
+/// ## Returns
+/// The maximum rank among all evaluated results and the incoming [acc].
+local max_child_result_rank(
+  m: ZirModule,
+  kind: NodeKind,
+  rs: [int],
+  ranks: int ->? VersionRank,
+  out: int,
+  acc: RankResult,
+) -> RankResult {
+  match kind {
+    #lambda(_, _, _) -> acc,
+    _ -> loop i {
+      initial .res = acc;
+      while i < rs.len && match res { #err(_) -> false, _ -> true };
+      rid = rs[i] else #outOfBounds -> -1;
+      match m.regions[rid] {
+        #outOfBounds -> {
+          res' = absorb([], ranks, out, "", res);
+        },
+        reg -> {
+          res' = absorb(
+            reg.results,
+            ranks,
+            out,
+            "ranked node output requires every child region result to carry a DDG rank",
+            res,
+          );
+        },
+      };
+    }.res,
+  }
+}
+
+/// Compares the ranks of every annotated result to the strongest input constraint.
+///
+/// ## Returns
+/// Unranked outputs impose no constraint. Child parameters are checked even for nodes with no outputs.
+local check_node(m: ZirModule, nid: int, kind: NodeKind, ranks: int ->? VersionRank) -> #ok | #err(ZirError) {
+  ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(vs) -> vs };
+  outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(vs) -> vs };
+  rs = children(m, kind);
+  match check_child_param_order(m, kind, ins, rs, ranks) {
+    #err(e) -> #err(e),
+    #ok -> {
+      first = loop i {
+        initial .v = -1;
+        while i < outs.len && v < 0;
+        o = outs[i] else #outOfBounds -> -1;
+        if ranks.contains(o) {
+          v' = o;
+        };
+      }.v;
+      if first < 0 { #ok } else {
+        direct = max_direct_input_rank(m, kind, ins, ranks, first);
+        match max_child_result_rank(m, kind, rs, ranks, first, direct) {
+          #err(e) -> #err(e),
+          #none -> #ok,
+          #some(limit) -> loop i {
+            initial .status: #ok | #err(ZirError) = #ok;
+            while i < outs.len && ddg_status_ok(status);
+            o = outs[i] else #outOfBounds -> -1;
+            match ranks.get(o) {
+              #notFound -> {
+                status' = #ok;
+              },
+              r -> if !version_rank_strictly_precedes(limit, r) {
+                status' = #err(
+                  #invalidDdgRank(o, "ranked node output must strictly follow every ranked input"),
+                );
+              },
+            };
+          }.status,
+        }
+      }
+    },
+  }
+}
+
+/// Checks every node of [m] in arena order against the completed [ranks] table.
+///
+/// ## Returns
+/// The first boundary or output rank violation.
+check_operand_rank_order(m: ZirModule, ranks: int ->? VersionRank) -> #ok | #err(ZirError) {
+  loop i {
+    initial .status: #ok | #err(ZirError) = #ok;
+    while i < m.nodes.len && ddg_status_ok(status);
+    match m.nodes[i] {
+      #outOfBounds -> {
+        status' = #err(#nodeOutOfBounds(i, m.nodes.len));
+      },
+      node -> {
+        status' = check_node(m, i, node.kind, ranks);
+      },
+    };
+  }.status
+}

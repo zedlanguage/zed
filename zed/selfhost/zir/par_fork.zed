@@ -1,0 +1,312 @@
+//! Structured parallel fork-join, speculative branch select (`#parFork`), and coarsened static partial-order
+//! chunk schedule (`#dagSchedule`) ZIR metadata (`R7-02b/par-fork-plan`, `design/05-05 §3.5`).
+//!
+//! Mirrors `crates/zed-zir/src/par_fork.rs` in pure `SyntaxMode::DotAssign`. Builder emission helpers
+//! (`emit_par_fork`, `emit_dag_schedule`) live in `zir.builder` to keep the import graph strictly acyclic.
+//!
+//! Mirrors: crates/zed-zir/src/par_fork.rs
+
+import zir.facts.{EdgeFact};
+
+import zir.ir_ops.{ForkMode, JoinMode};
+
+import num.int.convert.{U64_MAX};
+
+import span.types.{u32_max};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Encodes [mode] to its binary wire tag (`0..=3`).
+///
+/// ## Params
+/// - [mode]: Join semantics.
+///
+/// ## Returns
+/// Wire tag byte in `0..=3`.
+join_mode_to_tag(mode: JoinMode) -> int {
+  match mode { #all -> 0, #cancelOnFalse -> 1, #cancelOnTrue -> 2, #speculativeSelect -> 3 }
+}
+
+/// Decodes binary wire tag (`0..=3`) into [JoinMode].
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// Matching [JoinMode], or `#none`.
+join_mode_from_tag(tag: int) -> JoinMode | #none {
+  match tag { 0 -> #all, 1 -> #cancelOnFalse, 2 -> #cancelOnTrue, 3 -> #speculativeSelect, _ -> #none }
+}
+
+/// Returns the canonical S-expression token for [mode].
+///
+/// ## Params
+/// - [mode]: Join semantics.
+///
+/// ## Returns
+/// Canonical string (`"all"`, `"cancel-on-false"`, `"cancel-on-true"`, `"speculative-select"`).
+join_mode_as_str(mode: JoinMode) -> Utf8String {
+  match mode {
+    #all -> "all",
+    #cancelOnFalse -> "cancel-on-false",
+    #cancelOnTrue -> "cancel-on-true",
+    #speculativeSelect -> "speculative-select",
+  }
+}
+
+/// Parses a canonical S-expression token into [JoinMode].
+///
+/// ## Params
+/// - [tok]: Token string.
+///
+/// ## Returns
+/// Matching [JoinMode], or `#none`.
+join_mode_from_text(tok: Utf8String) -> JoinMode | #none {
+  if tok == "all" { #all } else if tok == "cancel-on-false" { #cancelOnFalse } else if tok
+    == "cancel-on-true" { #cancelOnTrue } else if tok == "speculative-select" { #speculativeSelect } else {
+    #none
+  }
+}
+
+/// Returns `true` iff [mode] may spawn concurrent work (`#always` or `#guarded`).
+///
+/// ## Params
+/// - [mode]: Fork admission mode.
+///
+/// ## Returns
+/// `true` iff `mode != #inline`.
+fork_mode_is_parallel(mode: ForkMode) -> bool {
+  mode != #inline
+}
+
+/// Encodes [mode] to its binary wire tag (`0..=2`).
+///
+/// ## Params
+/// - [mode]: Fork admission mode.
+///
+/// ## Returns
+/// Wire tag byte `0..=2`.
+fork_mode_to_tag(mode: ForkMode) -> int {
+  match mode { #always -> 0, #guarded -> 1, #inline -> 2 }
+}
+
+/// Decodes binary wire tag (`0..=2`) into [ForkMode].
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// Matching [ForkMode], or `#none`.
+fork_mode_from_tag(tag: int) -> ForkMode | #none {
+  match tag { 0 -> #always, 1 -> #guarded, 2 -> #inline, _ -> #none }
+}
+
+/// Returns the canonical S-expression token for [mode].
+///
+/// ## Params
+/// - [mode]: Fork admission mode.
+///
+/// ## Returns
+/// `"always"`, `"guarded"`, or `"inline"`.
+fork_mode_as_str(mode: ForkMode) -> Utf8String {
+  match mode { #always -> "always", #guarded -> "guarded", #inline -> "inline" }
+}
+
+/// Parses a canonical S-expression token into [ForkMode].
+///
+/// ## Params
+/// - [tok]: Token string.
+///
+/// ## Returns
+/// Matching [ForkMode], or `#none`.
+fork_mode_from_text(tok: Utf8String) -> ForkMode | #none {
+  if tok == "always" { #always } else if tok == "guarded" { #guarded } else if tok == "inline" {
+    #inline
+  } else { #none }
+}
+
+/// Calibrated post-fusion/post-vectorization work-quantum summary for one branch or DAG chunk.
+///
+/// ## Fields
+/// - [work_lb_us]: Proved lower-bound CPU work in microseconds (`u32`).
+/// - [work_ub_us]: Proved upper-bound CPU work in microseconds (`>= work_lb_us`).
+/// - [depth_ub_us]: Critical-path span upper bound in microseconds.
+/// - [alloc_bytes_ub]: Heap allocation upper bound in bytes (`0` for allocation-free).
+/// - [super_constant]: `true` iff symbolic work grows super-constantly.
+struct WorkQuantum {
+  work_lb_us: int,
+  work_ub_us: int,
+  depth_ub_us: int,
+  alloc_bytes_ub: int,
+  super_constant: bool,
+}
+
+/// Zero work and zero allocation [WorkQuantum].
+work_quantum_zero() -> WorkQuantum {
+  WorkQuantum(work_lb_us: 0, work_ub_us: 0, depth_ub_us: 0, alloc_bytes_ub: 0, super_constant: false)
+}
+
+/// Constructs a constant-time (`!super_constant`) quantum enforcing `ub >= lb`.
+///
+/// ## Params
+/// - [work_lb_us]: Lower-bound microseconds.
+/// - [work_ub_us]: Upper-bound microseconds.
+/// - [alloc_bytes_ub]: Heap allocation ceiling in bytes.
+///
+/// ## Returns
+/// Normalized [WorkQuantum].
+work_quantum_constant(work_lb_us: int, work_ub_us: int, alloc_bytes_ub: int) -> WorkQuantum {
+  ub = if work_ub_us < work_lb_us then work_lb_us else work_ub_us;
+  WorkQuantum(work_lb_us:, work_ub_us: ub, depth_ub_us: ub, alloc_bytes_ub:, super_constant: false)
+}
+
+/// Saturating `u32` addition capped at `u32::MAX`.
+local sat_add_u32(a: int, b: int) -> int {
+  m = u32_max();
+  s = a + b;
+  if s > m then m else s
+}
+
+/// Saturating `u64` addition capped at `u64::MAX`.
+local sat_add_u64(a: int, b: int) -> int {
+  m = U64_MAX;
+  s = a + b;
+  if s > m then m else s
+}
+
+/// Saturating sequential composition of two [WorkQuantum] records.
+///
+/// ## Params
+/// - [a]: First quantum.
+/// - [b]: Second quantum.
+///
+/// ## Returns
+/// Combined [WorkQuantum] saturating at `u32::MAX` / `u64::MAX`.
+work_quantum_saturating_add(a: WorkQuantum, b: WorkQuantum) -> WorkQuantum {
+  WorkQuantum(
+    work_lb_us: sat_add_u32(a.work_lb_us, b.work_lb_us),
+    work_ub_us: sat_add_u32(a.work_ub_us, b.work_ub_us),
+    depth_ub_us: sat_add_u32(a.depth_ub_us, b.depth_ub_us),
+    alloc_bytes_ub: sat_add_u64(a.alloc_bytes_ub, b.alloc_bytes_ub),
+    super_constant: a.super_constant || b.super_constant,
+  )
+}
+
+/// Attached per-node work-quantum and policy metadata for one `#parFork` node.
+///
+/// ## Fields
+/// - [node]: Target `#parFork` node handle.
+/// - [branch_quanta]: Per-branch calibrated work quanta (`len == branches.len`).
+/// - [guard]: Optional runtime `ForkGuard` predicate (`#some(inputs[0])` iff `#guarded`).
+/// - [spec_mem_headroom_pct]: Speculative heap headroom percentage (`0` or `1..=50`).
+/// - [cryptosafe]: `true` iff inside a `@cryptosafe` or secret-bearing scope.
+struct ParForkPlan {
+  node: NodeId,
+  branch_quanta: [WorkQuantum],
+  guard: #none | #some(ValueId),
+  spec_mem_headroom_pct: int,
+  cryptosafe: bool,
+}
+
+/// Input binding source for one parameter of a coarsened `#dagSchedule` chunk.
+///
+/// ## Variants
+/// - [#outerInput]: Forwarded outer input `inputs[index]` (excluding `ForkGuard`).
+/// - [#chunkOutput]: Output `(chunk, result_idx)` from predecessor chunk (`chunk < consumer`).
+type DagInputSource = #outerInput(int) | #chunkOutput(int, int);
+
+/// Metadata for one coarsened sub-DAG chunk in a [DagSchedulePlan].
+///
+/// ## Fields
+/// - [region]: Chunk body region (`#dagChunk`).
+/// - [quantum]: Calibrated chunk work quantum.
+/// - [heft_rank]: Deterministic static HEFT upward priority rank.
+/// - [lpt_rank]: Deterministic static LPT priority rank.
+/// - [heft_lane]: Static HEFT target worker lane hint.
+/// - [input_sources]: Exact ordered sources feeding `region.params`.
+/// - [result_count]: Expected number of results produced by `region.results`.
+struct DagChunkMeta {
+  region: RegionId,
+  quantum: WorkQuantum,
+  heft_rank: int,
+  lpt_rank: int,
+  heft_lane: int,
+  input_sources: [DagInputSource],
+  result_count: int,
+}
+
+/// Explicit readiness edge `from_chunk -> to_chunk` in a transitive-reduced chunk DAG.
+///
+/// ## Fields
+/// - [from_chunk]: Producer / prerequisite chunk index.
+/// - [to_chunk]: Dependent / successor chunk index.
+struct DagChunkEdge { from_chunk: int, to_chunk: int }
+
+/// Mapping from a `DagSchedule` node output to `(chunk_idx, result_idx)`.
+///
+/// ## Fields
+/// - [chunk_idx]: Producer chunk index.
+/// - [result_idx]: Result slot index within `chunks[chunk_idx]`.
+struct DagOutputSource { chunk_idx: int, result_idx: int }
+
+/// Attached statically carved, transitive-reduced partial-order schedule for `#dagSchedule`.
+///
+/// ## Fields
+/// - [node]: Target `#dagSchedule` node handle.
+/// - [fork_mode]: Static fork admission mode.
+/// - [chunks]: Coarsened chunk descriptors (`len >= 2`).
+/// - [edges]: Strictly acyclic, transitive-reduced inter-chunk readiness edges.
+/// - [output_sources]: Output mapping `(chunk_idx, result_idx)` per node output.
+struct DagSchedulePlan {
+  node: NodeId,
+  fork_mode: ForkMode,
+  chunks: [DagChunkMeta],
+  edges: [DagChunkEdge],
+  output_sources: [DagOutputSource],
+}
+
+/// Builder specification for `builder_emit_par_fork`.
+///
+/// ## Fields
+/// - [join_mode]: Join semantics.
+/// - [fork_mode]: Static fork mode.
+/// - [spec_arm_mask]: 32-bit speculative arm bitmask.
+/// - [guard]: Optional runtime `ForkGuard` value.
+/// - [forwarded_inputs]: Forwarded outer values passed to every branch region.
+/// - [branches]: Branch region IDs (`len >= 2`).
+/// - [branch_quanta]: Per-branch calibrated work quanta.
+/// - [out_facts]: Output edge facts.
+/// - [spec_mem_headroom_pct]: Speculative heap headroom percentage.
+/// - [cryptosafe]: Whether inside `@cryptosafe` / secret scope.
+struct ParForkEmitSpec {
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  guard: #none | #some(ValueId),
+  forwarded_inputs: [ValueId],
+  branches: [RegionId],
+  branch_quanta: [WorkQuantum],
+  out_facts: [EdgeFact],
+  spec_mem_headroom_pct: int,
+  cryptosafe: bool,
+}
+
+/// Builder specification for `builder_emit_dag_schedule`.
+///
+/// ## Fields
+/// - [fork_mode]: Static fork admission mode.
+/// - [guard]: Optional runtime `ForkGuard` value.
+/// - [outer_inputs]: Outer inputs referenced by `#outerInput`.
+/// - [chunks]: Coarsened chunk descriptors (`len >= 2`).
+/// - [edges]: Transitive-reduced acyclic readiness edges.
+/// - [output_sources]: Mapping from node outputs to `(chunk_idx, result_idx)`.
+/// - [out_facts]: Output edge facts.
+struct DagScheduleEmitSpec {
+  fork_mode: ForkMode,
+  guard: #none | #some(ValueId),
+  outer_inputs: [ValueId],
+  chunks: [DagChunkMeta],
+  edges: [DagChunkEdge],
+  output_sources: [DagOutputSource],
+  out_facts: [EdgeFact],
+}

@@ -1,0 +1,419 @@
+//! Structured `Theta`/`Gamma`/`Apply` RVSDG lowering for dynamic RVSDG-keyed [PatchPlan] and
+//! [SplicePlan][zir.patch.SplicePlan] descriptors (`zed/selfhost/zir/patch_dynamic_lower.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_dynamic_lower.rs` 1-to-1: emits iterative delta loops over
+//! `(key, op_tag, value)` runtime delta arrays with sticky `IsAnyAtom` preservation, domain-pruned failure
+//! guards, and direct `Apply` of `DynamicPatchSpec.update_lambda` when provided.
+//!
+//! Mirrors: crates/zed-zir/src/patch_dynamic_lower.rs
+
+import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.patch.{DynamicPatchSpec, PatchPlan};
+
+import zir.patch_dynamic_lower_rank.{emit_dyn_rank_step};
+
+import zir.patch_dynamic_lower_seq.{emit_dyn_seq_step};
+
+import zir.theta_lower.{
+  ZirAppender,
+  atom_fact,
+  pure_bool_fact,
+  pure_int_fact,
+  appender_begin_function,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma_one,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_emit_theta,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.dyn_ctx.{
+  DynLowerCtx,
+  dyn_step_specs,
+  emit_dyn_update_val,
+  emit_sticky_guard,
+  emit_tag_dispatch,
+};
+
+import zir.patch_lower.types.{LowerAtoms, collection_type, elem_val_fact, pure_fact, result_fact};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import num.int.{I64_MAX};
+
+/// Emits a structurally valid, Perceus-RC-balanced RVSDG driver taking `(target, delta_batch) -> result` for
+/// a dynamic [PatchPlan] / [SplicePlan][zir.patch.SplicePlan].
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [plan]: validated dynamic [PatchPlan].
+/// - [spec]: attached [DynamicPatchSpec].
+/// - [atoms]: interned lowering [LowerAtoms].
+/// - [interner]: active string interner.
+///
+/// ## Returns
+/// Triple `(next_appender, next_interner, driver_func_id)`.
+emit_dynamic_patch_driver(
+  a: ZirAppender,
+  plan: PatchPlan,
+  spec: DynamicPatchSpec,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+) -> (ZirAppender, StringInterner, int) {
+  fn_label = match plan.op_kind { #patch -> "__zed_dyn_patch_driver", #splice -> "__zed_dyn_splice_driver" };
+  it1, fn_sym = interner_intern(interner, fn_label);
+  it2, target_sym = interner_intern(it1, "target");
+  it3, delta_sym = interner_intern(it2, "delta");
+  coll_ty = collection_type(plan, atoms);
+  coll_fact = pure_fact(coll_ty, #linear);
+  out_fact = result_fact(plan, coll_ty, atoms);
+  val_fact = elem_val_fact(plan, atoms);
+  entry_ty: ZirType = #tuple([plan.key_ty, #int, plan.val_ty]);
+  entry_fact = pure_fact(entry_ty, #constant(1));
+  delta_fact = pure_fact(#array(entry_ty), #linear);
+  params: [ParamSpec] = [param_spec_named(target_sym, coll_fact), param_spec_named(delta_sym, delta_fact)];
+  a1, fid, body, pvals = appender_begin_function(a, fn_sym, params, true, plan.span);
+  ctx = DynLowerCtx(
+    plan:,
+    spec:,
+    coll_fact:,
+    out_fact:,
+    val_fact:,
+    delta_fact:,
+    entry_fact:,
+    atoms:,
+    span: plan.span,
+  );
+  p0 = pvals[0] else #outOfBounds -> 0;
+  p1 = pvals[1] else #outOfBounds -> 0;
+  (a2, it4, res) = match spec.max_dynamic_edits {
+    #some(max_n) -> if max_n >= 0 && max_n <= I64_MAX {
+      (it_lim, lim_sym) = interner_intern(it3, "invalidLimit");
+      (a_b, r_b) = emit_bounded_loop(a1, body, p0, p1, ctx, max_n, lim_sym);
+      (a_b, it_lim, r_b)
+    } else {
+      (a_u, r_u) = emit_delta_loop_wrapper(a1, body, p0, p1, ctx);
+      (a_u, it3, r_u)
+    },
+    #none -> {
+      (a_u, r_u) = emit_delta_loop_wrapper(a1, body, p0, p1, ctx);
+      (a_u, it3, r_u)
+    },
+  };
+  a3 = appender_set_region_results(a2, body, [res]);
+  (a3, it4, fid)
+}
+
+/// Emits a runtime `delta.len > max_n` guard returning `#invalidLimit` before entering the delta loop.
+///
+/// Mirrors `patch_lower::emit_bounded_loop` 1-to-1.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [body]: driver body `RegionId`.
+/// - [target]: input collection `ValueId`.
+/// - [delta]: runtime delta array `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+/// - [max_n]: signed 64-bit maximum permitted delta length.
+/// - [invalid_limit]: interned `invalidLimit` failure atom symbol.
+///
+/// ## Returns
+/// Pair `(next_appender, guarded_result_id)`.
+emit_bounded_loop(
+  a: ZirAppender,
+  body: int,
+  target: int,
+  delta: int,
+  ctx: DynLowerCtx,
+  max_n: int,
+  invalid_limit: SymId,
+) -> (ZirAppender, int) {
+  sp = ctx.span;
+  a1, len = appender_emit_prim(a, body, #arrayLen, [delta], pure_int_fact(), sp);
+  a2, bound = appender_emit_int(a1, body, max_n, sp);
+  a3, exceeds = appender_emit_prim(a2, body, #lt, [bound, len], pure_bool_fact(), sp);
+  specs: [ParamSpec] = [param_spec_new(ctx.coll_fact), param_spec_new(ctx.delta_fact)];
+  a4, ok_br, inputs = appender_create_region(a3, #gammaBranch, specs);
+  a5, res = emit_delta_loop_wrapper(
+    a4,
+    ok_br,
+    inputs[0] else #outOfBounds -> 0,
+    inputs[1] else #outOfBounds -> 0,
+    ctx,
+  );
+  a6 = appender_set_region_results(a5, ok_br, [res]);
+  a7, bad_br, _ = appender_create_region(a6, #gammaBranch, specs);
+  a8, failure = appender_emit_const(a7, bad_br, #atom(invalid_limit), atom_fact(invalid_limit), sp);
+  a9 = appender_set_region_results(a8, bad_br, [failure]);
+  alts: [ZirType] = match ctx.out_fact.ty { #union(ms) -> ms, ty -> [ty] };
+  res_fact = pure_fact(#union(alts.push(#atomSym(invalid_limit))), #linear);
+  appender_emit_gamma_one(a9, body, exceeds, [target, delta], [ok_br, bad_br], res_fact, target, sp)
+}
+
+/// Guards the delta `Theta` loop with `0 < delta.len` so empty batches skip iteration cleanly.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: driver body `RegionId`.
+/// - [target]: input collection `ValueId`.
+/// - [delta]: runtime delta array `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, final_result_id)`.
+emit_delta_loop_wrapper(a: ZirAppender, reg: int, target: int, delta: int, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+) {
+  sp = ctx.span;
+  a1, dlen = appender_emit_prim(a, reg, #arrayLen, [delta], pure_int_fact(), sp);
+  a2, zero = appender_emit_int(a1, reg, 0, sp);
+  a3, has_work = appender_emit_prim(a2, reg, #lt, [zero, dlen], pure_bool_fact(), sp);
+  specs: [ParamSpec] = [param_spec_new(ctx.out_fact), param_spec_new(ctx.delta_fact)];
+  a4, br_empty, pe = appender_create_region(a3, #gammaBranch, specs);
+  a5 = appender_set_region_results(a4, br_empty, [pe[0] else #outOfBounds -> 0]);
+  a6, br_run, pr = appender_create_region(a5, #gammaBranch, specs);
+  a7, looped = emit_delta_theta(a6, br_run, pr[0] else #outOfBounds -> 0, pr[1] else #outOfBounds -> 0, ctx);
+  a8 = appender_set_region_results(a7, br_run, [looped]);
+  appender_emit_gamma_one(a8, reg, has_work, [target, delta], [br_empty, br_run], ctx.out_fact, target, sp)
+}
+
+/// Emits the tail-controlled `Theta` loop iterating `idx = 0..delta.len` over runtime delta entries.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [target]: initial collection `ValueId`.
+/// - [delta]: non-empty delta array `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, final_collection_id)`.
+local emit_delta_theta(a: ZirAppender, reg: int, target: int, delta: int, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+) {
+  sp = ctx.span;
+  int_f = pure_int_fact();
+  a1, init_i = appender_emit_int(a, reg, 0, sp);
+  th_specs: [ParamSpec] = [
+    param_spec_new(int_f),
+    param_spec_new(ctx.out_fact),
+    param_spec_new(ctx.delta_fact),
+  ];
+  a2, body, p = appender_create_region(a1, #thetaBody, th_specs);
+  idx_v = p[0] else #outOfBounds -> 0;
+  cur_v = p[1] else #outOfBounds -> 0;
+  delta_v = p[2] else #outOfBounds -> 0;
+  // Unpack `(key, op_tag, val)` tuple at `delta[idx]`.
+  a3, entry = appender_emit_prim(a2, body, #arrayGet, [delta_v, idx_v], ctx.entry_fact, sp);
+  a4, key = appender_emit_prim(a3, body, #tupleGet(0), [entry], int_f, sp);
+  a5, tag = appender_emit_prim(a4, body, #tupleGet(1), [entry], int_f, sp);
+  a6, val = appender_emit_prim(a5, body, #tupleGet(2), [entry], int_f, sp);
+  a7, next_cur = match ctx.plan.target_kind {
+    #map -> emit_dyn_map_step(a6, body, cur_v, key, tag, val, ctx),
+    #rankArray -> emit_dyn_rank_step(a6, body, cur_v, key, tag, val, ctx),
+    #seq -> emit_dyn_seq_step(a6, body, cur_v, key, tag, val, ctx),
+    #functionOverride -> (a6, cur_v),
+  };
+  a8, one = appender_emit_int(a7, body, 1, sp);
+  a9, next_i = appender_emit_prim(a8, body, #add, [idx_v, one], int_f, sp);
+  a10, dlen = appender_emit_prim(a9, body, #arrayLen, [delta_v], int_f, sp);
+  a11, cont = appender_emit_prim(a10, body, #lt, [next_i, dlen], pure_bool_fact(), sp);
+  a12 = appender_set_region_results(a11, body, [cont, next_i, next_cur, delta_v]);
+  out_facts: [EdgeFact] = [int_f, ctx.out_fact, ctx.delta_fact];
+  a13, _tnid, outs = appender_emit_theta(a12, reg, body, [init_i, target, delta], out_facts, sp);
+  (a13, outs[1] else #outOfBounds -> target)
+}
+
+/// Emits one dynamic delta step on a `Map` carrier dispatching `#set`/`#insert`/`#delete`/`#update`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: current `Map` `ValueId`.
+/// - [key]: runtime key `ValueId`.
+/// - [tag]: edit tag `ValueId`.
+/// - [val]: edit value `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, updated_map_id)`.
+local emit_dyn_map_step(
+  a: ZirAppender,
+  reg: int,
+  cur: int,
+  key: int,
+  tag: int,
+  val: int,
+  ctx: DynLowerCtx,
+) -> (ZirAppender, int) {
+  sp = ctx.span;
+  bspecs = dyn_step_specs(ctx);
+  // Set branch writes `(key, val)` unconditionally (repairing any sticky atom).
+  a1, br_set, ps = appender_create_region(a, #gammaBranch, bspecs);
+  a2, set_v = appender_emit_prim(
+    a1,
+    br_set,
+    #mapSet,
+    [ps[0] else #outOfBounds -> 0, ps[1] else #outOfBounds -> 0, ps[3] else #outOfBounds -> 0],
+    ctx.out_fact,
+    sp,
+  );
+  a3 = appender_set_region_results(a2, br_set, [set_v]);
+  // Insert branch executes only when `may_contain_insert` is set.
+  a4, br_ins, pi = appender_create_region(a3, #gammaBranch, bspecs);
+  pi0 = pi[0] else #outOfBounds -> 0;
+  a5, ins_v = if ctx.spec.may_contain_insert {
+    emit_dyn_map_insert(a4, br_ins, pi0, pi[1] else #outOfBounds -> 0, pi[3] else #outOfBounds -> 0, ctx)
+  } else { (a4, pi0) };
+  a6 = appender_set_region_results(a5, br_ins, [ins_v]);
+  // Delete branch executes only when `may_contain_delete` is set.
+  a7, br_del, pd = appender_create_region(a6, #gammaBranch, bspecs);
+  pd0 = pd[0] else #outOfBounds -> 0;
+  a8, del_v = if ctx.spec.may_contain_delete {
+    emit_dyn_map_del_or_upd(
+      a7,
+      br_del,
+      pd0,
+      pd[1] else #outOfBounds -> 0,
+      pd[3] else #outOfBounds -> 0,
+      false,
+      ctx,
+    )
+  } else { (a7, pd0) };
+  a9 = appender_set_region_results(a8, br_del, [del_v]);
+  // Update branch executes only when `may_contain_update` is set.
+  a10, br_upd, pu = appender_create_region(a9, #gammaBranch, bspecs);
+  pu0 = pu[0] else #outOfBounds -> 0;
+  a11, upd_v = if ctx.spec.may_contain_update {
+    emit_dyn_map_del_or_upd(
+      a10,
+      br_upd,
+      pu0,
+      pu[1] else #outOfBounds -> 0,
+      pu[3] else #outOfBounds -> 0,
+      true,
+      ctx,
+    )
+  } else { (a10, pu0) };
+  a12 = appender_set_region_results(a11, br_upd, [upd_v]);
+  emit_tag_dispatch(a12, reg, cur, key, tag, val, ctx, br_set, br_ins, br_del, br_upd)
+}
+
+/// Emits sticky-guarded dynamic `Map` `#insert` (`Absent -> Set`, `Present -> #exists`, `Atom -> Atom`).
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: map `ValueId`.
+/// - [key]: key `ValueId`.
+/// - [val]: inserted value `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, updated_map_id)`.
+local emit_dyn_map_insert(a: ZirAppender, reg: int, cur: int, key: int, val: int, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+) {
+  sp = ctx.span;
+  int_f = pure_int_fact();
+  a1, has = appender_emit_prim(a, reg, #mapContains, [cur, key], pure_bool_fact(), sp);
+  specs: [ParamSpec] = [param_spec_new(ctx.out_fact), param_spec_new(int_f), param_spec_new(int_f)];
+  // Absent branch inserts `(key, val)`.
+  a2, br_abs, pa = appender_create_region(a1, #gammaBranch, specs);
+  a3, ok = appender_emit_prim(
+    a2,
+    br_abs,
+    #mapSet,
+    [pa[0] else #outOfBounds -> 0, pa[1] else #outOfBounds -> 0, pa[2] else #outOfBounds -> 0],
+    ctx.out_fact,
+    sp,
+  );
+  a4 = appender_set_region_results(a3, br_abs, [ok]);
+  // Present branch preserves sticky atoms and otherwise writes `#exists`.
+  a5, br_pres, pp = appender_create_region(a4, #gammaBranch, specs);
+  pp0 = pp[0] else #outOfBounds -> 0;
+  pp1 = pp[1] else #outOfBounds -> 0;
+  pp2 = pp[2] else #outOfBounds -> 0;
+  b1, old = appender_emit_prim(a5, br_pres, #mapGet, [pp0, pp1], ctx.val_fact, sp);
+  a6, pres_out = emit_sticky_guard(
+    b1,
+    br_pres,
+    pp0,
+    pp1,
+    old,
+    pp2,
+    ctx,
+    (ap, br, m, k, _ov, _pv) -> {
+      c1, ex = appender_emit_const(ap, br, #atom(ctx.atoms.exists), atom_fact(ctx.atoms.exists), sp);
+      appender_emit_prim(c1, br, #mapSet, [m, k, ex], ctx.out_fact, sp)
+    },
+  );
+  a7 = appender_set_region_results(a6, br_pres, [pres_out]);
+  appender_emit_gamma_one(a7, reg, has, [cur, key, val], [br_abs, br_pres], ctx.out_fact, cur, sp)
+}
+
+/// Emits sticky-guarded dynamic `Map` `#delete` (`is_update == false`) or `#update` (`is_update == true`).
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: map `ValueId`.
+/// - [key]: key `ValueId`.
+/// - [val]: update payload `ValueId`.
+/// - [is_update]: `true` for `#update`, `false` for `#delete`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, updated_map_id)`.
+local emit_dyn_map_del_or_upd(
+  a: ZirAppender,
+  reg: int,
+  cur: int,
+  key: int,
+  val: int,
+  is_update: bool,
+  ctx: DynLowerCtx,
+) -> (ZirAppender, int) {
+  sp = ctx.span;
+  int_f = pure_int_fact();
+  a1, has = appender_emit_prim(a, reg, #mapContains, [cur, key], pure_bool_fact(), sp);
+  specs: [ParamSpec] = [param_spec_new(ctx.out_fact), param_spec_new(int_f), param_spec_new(int_f)];
+  // Absent branch writes `#missing` when unpruned, else keeps `cur`.
+  a2, br_abs, pa = appender_create_region(a1, #gammaBranch, specs);
+  pa0 = pa[0] else #outOfBounds -> 0;
+  pa1 = pa[1] else #outOfBounds -> 0;
+  a3, abs_out = if ctx.plan.domain_prune.may_emit_missing {
+    b1, miss = appender_emit_const(a2, br_abs, #atom(ctx.atoms.missing), atom_fact(ctx.atoms.missing), sp);
+    appender_emit_prim(b1, br_abs, #mapSet, [pa0, pa1, miss], ctx.out_fact, sp)
+  } else { (a2, pa0) };
+  a4 = appender_set_region_results(a3, br_abs, [abs_out]);
+  // Present branch preserves sticky atoms; otherwise removes or updates the entry.
+  a5, br_pres, pp = appender_create_region(a4, #gammaBranch, specs);
+  pp0 = pp[0] else #outOfBounds -> 0;
+  pp1 = pp[1] else #outOfBounds -> 0;
+  pp2 = pp[2] else #outOfBounds -> 0;
+  a6, old = appender_emit_prim(a5, br_pres, #mapGet, [pp0, pp1], ctx.val_fact, sp);
+  a7, pres_out = emit_sticky_guard(
+    a6,
+    br_pres,
+    pp0,
+    pp1,
+    old,
+    pp2,
+    ctx,
+    (ap, br, m, k, ov, pv) -> if is_update {
+      c1, nv = emit_dyn_update_val(ap, br, ov, pv, ctx);
+      appender_emit_prim(c1, br, #mapSet, [m, k, nv], ctx.out_fact, sp)
+    } else { appender_emit_prim(ap, br, #mapRemove, [m, k], ctx.out_fact, sp) },
+  );
+  a8 = appender_set_region_results(a7, br_pres, [pres_out]);
+  appender_emit_gamma_one(a8, reg, has, [cur, key, val], [br_abs, br_pres], ctx.out_fact, cur, sp)
+}

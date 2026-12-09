@@ -1,0 +1,362 @@
+//! Iterative α-invariant framed BLAKE3-256 content addressing for `ThetaLoopPlan` and lowered RVSDG `Theta`
+//! bundles, plus the digest-populating `ThetaLoopPlan::new` constructor.
+//!
+//! Mirrors: crates/zed-zir/src/theta_hash.rs and the `impl ThetaLoopPlan` block of
+//! crates/zed-zir/src/theta.rs (kept here because `zir.theta` cannot import this module without a cycle).
+//! Byte-for-byte equal digests. All debug names, source spans, and raw `SymId` numbers are excluded so
+//! α-equivalent plans yield bit-identical 32-byte BLAKE3 digests under `#zir` domain separation.
+
+import zir.hash_facts_core.{hash_type};
+
+import zir.theta.{
+  ThetaCheckpointSlot,
+  ThetaGenVarSpec,
+  ThetaKeyOnlySplit,
+  ThetaLoopKind,
+  ThetaLoopPlan,
+  ThetaStepCountSpec,
+  ThetaStepLocalSpec,
+  ThetaStopSpec,
+  ThetaRetentionSpec,
+  theta_loop_kind_tag,
+  theta_retention_tag,
+  theta_step_count_tag,
+  theta_stop_kind_tag,
+};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{FuncId};
+
+/// Domain-separation version tag for `ThetaLoopPlan` BLAKE3 digests.
+THETA_PLAN_HASH_TAG = "zed.zir.theta_plan.v1";
+
+/// Domain-separation version tag for lowered `Theta` bundle BLAKE3 digests.
+THETA_LOWER_HASH_TAG = "zed.zir.theta_lower.v1";
+
+/// Computes the α-invariant framed BLAKE3-256 digest of [plan] under `#zir`.
+///
+/// ## Params
+/// - [plan]: Target `ThetaLoopPlan`.
+/// - [it]: Symbol `StringInterner` used for UTF-8 type hashing.
+///
+/// ## Returns
+/// 256-bit `Digest` matching Rust `compute_theta_plan_digest` bit-for-bit.
+compute_theta_plan_digest(plan: ThetaLoopPlan, it: StringInterner) -> Digest {
+  // Hash header fields: version tag, loop kind, step-index flag, and optional bound.
+  h0 = hasher_new(#zir).write_str(THETA_PLAN_HASH_TAG).write_u8(theta_loop_kind_tag(plan.kind));
+  h1 = write_opt_u32(h0.write_u8(if plan.has_step_index then 1 else 0), plan.demanded_bound);
+  // Hash generation variables.
+  h2 = loop i {
+    initial h = h1.write_u64(plan.gen_vars.len);
+    while i < plan.gen_vars.len;
+    gv = plan.gen_vars[i]
+      else #outOfBounds -> ThetaGenVarSpec(
+        slot: 0,
+        ty: #unknown,
+        local_var: false,
+        carry_forward: false,
+        max_lookback: 0,
+        retention: #inPlaceZero,
+        may_carry_skipped_sentinel: false,
+        debug_name: #none,
+      );
+    h' = write_gen_var(h, gv, it);
+    h
+  };
+  // Hash step-local specs.
+  h3 = loop i {
+    initial h = h2.write_u64(plan.step_locals.len);
+    while i < plan.step_locals.len;
+    sl = plan.step_locals[i]
+      else #outOfBounds -> ThetaStepLocalSpec(
+        slot: 0,
+        ty: #unknown,
+        local_var: false,
+        checkpoint_level: #none,
+        skippable: false,
+        skipped_sentinel_atom: #none,
+        key_only: false,
+        debug_name: #none,
+      );
+    h' = write_step_local(h, sl, it);
+    h
+  };
+  // Hash stop guards and break checkpoints.
+  h4 = loop i {
+    initial h = h3.write_u64(plan.stops.len);
+    while i < plan.stops.len;
+    st = plan.stops[i]
+      else #outOfBounds -> ThetaStopSpec(
+        kind: #whileBefore,
+        is_presburger: false,
+        can_bubble_atom: false,
+        reads_primed: false,
+      );
+    h' = write_stop(h, st);
+    h
+  };
+  h5 = loop i {
+    initial h = h4.write_u64(plan.checkpoints.len);
+    while i < plan.checkpoints.len;
+    cp = plan.checkpoints[i]
+      else #outOfBounds -> ThetaCheckpointSlot(
+        level: 0,
+        break_count: 0,
+        new_step_locals: [],
+        depends_on_levels: [],
+        reads_primed: false,
+      );
+    h' = write_checkpoint(h, cp);
+    h
+  };
+  h6 = write_key_only_split(write_step_count(h5, plan.step_count), plan.key_only_split);
+  h6.finish
+}
+
+/// Constructs a `ThetaLoopPlan` with its canonical α-invariant BLAKE3 digest populated.
+///
+/// ## Params
+/// - [kind]: Loop kind.
+/// - [gen_vars]: Generation variable specs.
+/// - [step_locals]: Step-local specs.
+/// - [stops]: Pre/post stop descriptors.
+/// - [checkpoints]: Ordered break checkpoints.
+/// - [step_count]: Step-count spec.
+/// - [demanded_bound]: Optional explicit bound.
+/// - [key_only_split]: Law 15 split metadata.
+/// - [has_step_index]: Explicit step-index flag.
+/// - [loop_debug_name]: Optional debug name.
+/// - [span]: Source `Span`.
+/// - [it]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// Populated `ThetaLoopPlan` with verified digest.
+theta_plan_new(
+  kind: ThetaLoopKind,
+  gen_vars: [ThetaGenVarSpec],
+  step_locals: [ThetaStepLocalSpec],
+  stops: [ThetaStopSpec],
+  checkpoints: [ThetaCheckpointSlot],
+  step_count: ThetaStepCountSpec,
+  demanded_bound: #none | #some(int),
+  key_only_split: ThetaKeyOnlySplit,
+  has_step_index: bool,
+  loop_debug_name: #none | #some(SymId),
+  span: Span,
+  it: StringInterner,
+) -> ThetaLoopPlan {
+  zero = digest_zero();
+  raw = ThetaLoopPlan(
+    kind:,
+    gen_vars:,
+    step_locals:,
+    stops:,
+    checkpoints:,
+    step_count:,
+    demanded_bound:,
+    key_only_split:,
+    has_step_index:,
+    loop_debug_name:,
+    span:,
+    digest: zero,
+  );
+  raw with { digest = compute_theta_plan_digest(raw, it) }
+}
+
+/// Recomputes the α-invariant framed BLAKE3 digest of [plan], ignoring debug names and spans
+/// (`ThetaLoopPlan::compute_digest`).
+///
+/// ## Params
+/// - [plan]: Target `ThetaLoopPlan`.
+/// - [it]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// `compute_theta_plan_digest(plan, it)`.
+theta_plan_compute_digest(plan: ThetaLoopPlan, it: StringInterner) -> Digest = compute_theta_plan_digest(
+  plan,
+  it,
+);
+
+/// Returns `true` iff `plan.digest` equals `theta_plan_compute_digest(plan, it)`.
+///
+/// ## Params
+/// - [plan]: Target `ThetaLoopPlan`.
+/// - [it]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// `true` iff stored digest matches recomputed α-invariant digest.
+theta_plan_verify_digest(plan: ThetaLoopPlan, it: StringInterner) -> bool = digest_eq(
+  plan.digest,
+  theta_plan_compute_digest(plan, it),
+);
+
+/// Computes the deterministic framed BLAKE3-256 digest of a lowered RVSDG `Theta` bundle.
+///
+/// ## Params
+/// - [plan_digest]: α-invariant `Digest` of the source `ThetaLoopPlan`.
+/// - [driver_fn]: Lowered driver `FuncId`.
+/// - [key_only_fam_fn]: Optional key-only `fam` `FuncId`.
+/// - [module_digest]: α-invariant `Digest` of the lowered ZIR module.
+///
+/// ## Returns
+/// 256-bit `Digest` matching Rust `compute_theta_lowered_digest`.
+compute_theta_lowered_digest(
+  plan_digest: Digest,
+  driver_fn: FuncId,
+  key_only_fam_fn: #none | #some(FuncId),
+  module_digest: Digest,
+) -> Digest {
+  h0 = hasher_new(#zir)
+    .write_str(THETA_LOWER_HASH_TAG)
+    .write_bytes(plan_digest.as_bytes)
+    .write_u32(driver_fn);
+  h1 = write_opt_u32(h0, key_only_fam_fn);
+  h1.write_bytes(module_digest.as_bytes).finish
+}
+
+/// Hashes one `ThetaGenVarSpec` into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [gv]: Generation variable descriptor.
+/// - [it]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local write_gen_var(h: Hasher, gv: ThetaGenVarSpec, it: StringInterner) -> Hasher {
+  h1 = hash_type(h.write_u32(gv.slot), gv.ty, it).write_u8(if gv.local_var then 1 else 0);
+  h2 = h1.write_u8(if gv.carry_forward then 1 else 0).write_u32(gv.max_lookback);
+  write_retention(h2, gv.retention).write_u8(if gv.may_carry_skipped_sentinel then 1 else 0)
+}
+
+/// Hashes one `ThetaStepLocalSpec` into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [sl]: Step-local descriptor.
+/// - [it]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local write_step_local(h: Hasher, sl: ThetaStepLocalSpec, it: StringInterner) -> Hasher {
+  h1 = hash_type(h.write_u32(sl.slot), sl.ty, it).write_u8(if sl.local_var then 1 else 0);
+  h2 = write_opt_u32(h1, sl.checkpoint_level);
+  h2.write_u8(if sl.skippable then 1 else 0).write_u8(if sl.key_only then 1 else 0)
+}
+
+/// Hashes one `ThetaRetentionSpec` into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [ret]: Retention window spec.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local write_retention(h: Hasher, ret: ThetaRetentionSpec) -> Hasher {
+  h1 = h.write_u8(theta_retention_tag(ret));
+  match ret {
+    #inPlaceZero -> h1,
+    #fullHistory -> h1,
+    #fixedRing(k) -> h1.write_u32(k),
+    #boundedHistory(k) -> h1.write_u32(k),
+  }
+}
+
+/// Hashes one `ThetaStopSpec` into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [stop]: Stop guard descriptor.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local write_stop(h: Hasher, stop: ThetaStopSpec) -> Hasher {
+  h1 = h.write_u8(theta_stop_kind_tag(stop.kind)).write_u8(if stop.is_presburger then 1 else 0);
+  h1.write_u8(if stop.can_bubble_atom then 1 else 0).write_u8(if stop.reads_primed then 1 else 0)
+}
+
+/// Hashes one `ThetaCheckpointSlot` into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [cp]: Break checkpoint descriptor.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local write_checkpoint(h: Hasher, cp: ThetaCheckpointSlot) -> Hasher {
+  h1 = h.write_u32(cp.level).write_u32(cp.break_count).write_u8(if cp.reads_primed then 1 else 0);
+  h2 = loop i {
+    initial cur = h1.write_u64(cp.new_step_locals.len);
+    while i < cp.new_step_locals.len;
+    cur' = cur.write_u32(get_int(cp.new_step_locals, i, 0));
+    cur
+  };
+  loop i {
+    initial cur = h2.write_u64(cp.depends_on_levels.len);
+    while i < cp.depends_on_levels.len;
+    cur' = cur.write_u32(get_int(cp.depends_on_levels, i, 0));
+    cur
+  }
+}
+
+/// Hashes one `ThetaStepCountSpec` into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [sc]: Step-count descriptor.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local write_step_count(h: Hasher, sc: ThetaStepCountSpec) -> Hasher {
+  h1 = h.write_u8(theta_step_count_tag(sc));
+  match sc {
+    #exactConst(c) -> h1.write_u64(c),
+    #presburgerSymbolic(m, ub) -> h1.write_u64(m).write_u8(if ub then 1 else 0),
+    #domainLen(m) -> h1.write_u64(m),
+    #runtimeTested(m) -> h1.write_u64(m),
+  }
+}
+
+/// Hashes `ThetaKeyOnlySplit` into [h].
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [split]: Key-only split metadata.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local write_key_only_split(h: Hasher, split: ThetaKeyOnlySplit) -> Hasher {
+  h1 = h.write_u8(if split.enabled then 1 else 0).write_u64(split.key_only_slots.len);
+  h2 = loop i {
+    initial cur = h1;
+    while i < split.key_only_slots.len;
+    cur' = cur.write_u32(get_int(split.key_only_slots, i, 0));
+    cur
+  };
+  match split.cryptosafe_padded_bound {
+    #none -> h2.write_option(false, hn -> hn),
+    #some(b) -> h2.write_option(true, hs -> hs.write_u64(b)),
+  }
+}
+
+/// Hashes an optional `u32` as Rust `write_option(v.as_ref(), |h, &x| h.write_u32(x))` does.
+///
+/// ## Params
+/// - [h]: Owned `Hasher`.
+/// - [v]: Optional value.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local write_opt_u32(h: Hasher, v: #none | #some(int)) -> Hasher = match v {
+  #none -> h.write_option(false, hn -> hn),
+  #some(x) -> h.write_option(true, hs -> hs.write_u32(x)),
+};

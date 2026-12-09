@@ -1,0 +1,465 @@
+//! Iterative top-down Tarjan SCC peeling validator for scoped cyclic [StreamPlan](stream_ir.zed) graphs
+//! (`zed/selfhost/zir/stream_ir_cycles.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/stream_ir_cycles.rs` (`design/03-05 §5.2`, `F-16`). Verifies that every
+//! directed cycle `C` in a [StreamPlan](stream_ir.zed) advances at least one preserved wave coordinate at or
+//! outside its outermost active scope `m(C)` ($\Delta(C) > 0$), rejecting both zero-delay cycles and
+//! cross-scope cycles whose only delay is an inner `#nestedFixFeedback` erased upon leaving the inner scope.
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_cycles.rs
+
+import zir.stream_ir.{StreamIrError, StreamPlan, StreamStage, StreamStageKind, stage_inputs};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+/// Typed empty integer array avoiding `[never; 0]` union widening.
+///
+/// ## Returns
+/// Empty `[int]`.
+local empty_ints() -> [int] = [];
+
+/// Typed empty integer-list array avoiding `[never; 0]` union widening.
+///
+/// ## Returns
+/// Empty `[[int]]`.
+local empty_int_lists() -> [[int]] = [];
+
+/// Typed fallback [StreamStage](stream_ir.zed) used only in unreachable `#outOfBounds` array-index branches.
+///
+/// ## Returns
+/// Synthetic empty `#source` [StreamStage](stream_ir.zed).
+local empty_stage() -> StreamStage = StreamStage(
+  id: 0,
+  region_id: 0,
+  scope: 0,
+  order: #lex,
+  effect: #pure,
+  kind: #source(0, false),
+);
+
+/// Returns `true` iff [kind] carries a strictly positive temporal delay or inner fix-step increment at
+/// `stage.scope`.
+///
+/// ## Params
+/// - [kind]: Concrete [StreamStageKind](stream_ir.zed) to classify.
+///
+/// ## Returns
+/// `true` for `#delay(_, depth)` with `depth >= 1` or `#nestedFixFeedback(_, step_inc)` with `step_inc >= 1`.
+is_positive_delay_stage(kind: StreamStageKind) -> bool = match kind {
+  #delay(_, depth) -> depth >= 1,
+  #nestedFixFeedback(_, step_inc) -> step_inc >= 1,
+  _ -> false,
+};
+
+/// Returns `true` iff an edge entering [dst] survives filtering at active peeling depth [min_depth].
+///
+/// Edges entering positive delay stages whose scope is at or outside [min_depth] advance a preserved wave
+/// coordinate and are therefore cut at this peeling level.
+///
+/// ## Params
+/// - [dst]: Destination [StreamStage](stream_ir.zed) of the directed forward edge.
+/// - [min_depth]: Minimum active wave scope depth of the current component.
+///
+/// ## Returns
+/// `true` iff the edge must remain in the zero-advancement subgraph for [min_depth].
+local edge_survives_filter(dst: StreamStage, min_depth: int) -> bool = !(is_positive_delay_stage(dst.kind)
+  && dst.scope <= min_depth);
+
+/// Forward CSR adjacency (`input -> consumer`) over a stage table, as Rust's `(offsets, edges)` pair.
+///
+/// ## Fields
+/// - [offsets]: `n + 1` edge-range starts; the consumers of stage `u` are
+///   `targets[offsets[u]..offsets[u + 1]]`.
+/// - [targets]: Consumer stage indices grouped by input stage, in stage order.
+struct ForwardAdj { offsets: [int], targets: [int] }
+
+/// Builds the forward CSR adjacency (`input -> consumer`) over [stages] in $O(V + E)$ time.
+///
+/// ## Params
+/// - [stages]: Dense stage table of the [StreamPlan](stream_ir.zed).
+///
+/// ## Returns
+/// Forward [ForwardAdj] mapping each upstream input stage to its downstream consumers.
+local build_forward_adj(stages: [StreamStage]) -> ForwardAdj {
+  n = stages.len;
+  // Count the out-degree of every input stage.
+  deg = loop i {
+    initial .d = fill_ints(n, 0);
+    while i < n;
+    st = stages[i] else #outOfBounds -> empty_stage();
+    (in0, in1) = stage_inputs(st.kind);
+    d1 = if in0 >= 0 && in0 < n { set_int(d, in0, get_int(d, in0, 0) + 1) } else { d };
+    d' = if in1 >= 0 && in1 < n { set_int(d1, in1, get_int(d1, in1, 0) + 1) } else { d1 };
+  }.d;
+  // Exclusive prefix sums give each input stage its edge range.
+  offsets = loop i {
+    initial .offs = fill_ints(n + 1, 0);
+    while i < n;
+    offs' = set_int(offs, i + 1, get_int(offs, i, 0) + get_int(deg, i, 0));
+  }.offs;
+  // Scatter each consumer into its input's range in stage order.
+  targets = loop dst_idx {
+    initial .cursor = offsets;
+    initial .edges = fill_ints(get_int(offsets, n, 0), 0);
+    while dst_idx < n;
+    st = stages[dst_idx] else #outOfBounds -> empty_stage();
+    (in0, in1) = stage_inputs(st.kind);
+    (c1, e1) = if in0 >= 0 && in0 < n {
+      pos = get_int(cursor, in0, 0);
+      (set_int(cursor, in0, pos + 1), set_int(edges, pos, dst_idx))
+    } else { (cursor, edges) };
+    (cursor', edges') = if in1 >= 0 && in1 < n {
+      pos = get_int(c1, in1, 0);
+      (set_int(c1, in1, pos + 1), set_int(e1, pos, dst_idx))
+    } else { (c1, e1) };
+  }.edges;
+  ForwardAdj(offsets:, targets:)
+}
+
+/// Reusable epoch-stamped scratch buffers for iterative top-down Tarjan SCC peeling.
+///
+/// Epoch stamping avoids $O(V)$ array resets per peeling level so each sub-component touches only vertices
+/// inside its active node set.
+///
+/// ## Fields
+/// - [epoch]: Strictly increasing level epoch counter (`>= 1` once active).
+/// - [member_epoch]: Epoch marking membership in the active peeling vertex set.
+/// - [visit_epoch]: Epoch marking DFS discovery within the active peeling pass.
+/// - [disc]: Per-vertex Tarjan discovery timestamp (`1..=k`).
+/// - [low]: Per-vertex Tarjan lowlink timestamp.
+/// - [on_stack]: Epoch marking whether a vertex currently sits on [tarjan_stack].
+/// - [tarjan_stack]: Active Tarjan SCC component stack.
+/// - [dfs_nodes]: Parallel explicit DFS frame vertex stack.
+/// - [dfs_edges]: Parallel explicit DFS frame CSR edge-cursor stack.
+/// - [next_disc]: Next discovery timestamp for the active peeling level.
+local struct TarjanScratch {
+  epoch: int,
+  member_epoch: [int],
+  visit_epoch: [int],
+  disc: [int],
+  low: [int],
+  on_stack: [int],
+  tarjan_stack: [int],
+  dfs_nodes: [int],
+  dfs_edges: [int],
+  next_disc: int,
+}
+
+/// Allocates zeroed epoch-stamped [TarjanScratch] buffers sized for [n] stages.
+///
+/// ## Params
+/// - [n]: Number of stages in the [StreamPlan](stream_ir.zed).
+///
+/// ## Returns
+/// Initialized [TarjanScratch].
+local tarjan_scratch_new(n: int) -> TarjanScratch = TarjanScratch(
+  epoch: 0,
+  member_epoch: fill_ints(n, 0),
+  visit_epoch: fill_ints(n, 0),
+  disc: fill_ints(n, 0),
+  low: fill_ints(n, 0),
+  on_stack: fill_ints(n, 0),
+  tarjan_stack: [],
+  dfs_nodes: [],
+  dfs_edges: [],
+  next_disc: 1,
+);
+
+/// Records discovery of vertex [u] in [sc] at epoch [ep] and pushes its DFS frame starting at [first_edge].
+///
+/// ## Params
+/// - [sc]: Owned [TarjanScratch].
+/// - [u]: Newly discovered stage index.
+/// - [ep]: Active peeling epoch.
+/// - [first_edge]: First CSR edge index in `g.targets` for [u].
+///
+/// ## Returns
+/// Updated [TarjanScratch].
+local tarjan_visit_node(sc: TarjanScratch, u: int, ep: int, first_edge: int) -> TarjanScratch {
+  d = sc.next_disc;
+  // Stamp visit/on_stack epochs, assign disc/low, and push onto both stacks.
+  sc with {
+    visit_epoch = set_int(sc.visit_epoch, u, ep),
+    disc = set_int(sc.disc, u, d),
+    low = set_int(sc.low, u, d),
+    next_disc = d + 1,
+    on_stack = set_int(sc.on_stack, u, ep),
+    tarjan_stack = sc.tarjan_stack.push(u),
+    dfs_nodes = sc.dfs_nodes.push(u),
+    dfs_edges = sc.dfs_edges.push(first_edge),
+  }
+}
+
+/// Returns `true` iff vertex [root] has a surviving self-edge `root -> root` at [min_depth].
+///
+/// ## Params
+/// - [stages]: Plan stage table.
+/// - [g]: Forward CSR [ForwardAdj].
+/// - [root]: Candidate singleton SCC vertex index.
+/// - [min_depth]: Active peeling wave scope depth.
+///
+/// ## Returns
+/// `true` iff `(root, root)` exists and survives [edge_survives_filter].
+local has_surviving_self_loop(stages: [StreamStage], g: ForwardAdj, root: int, min_depth: int) -> bool {
+  dst_st = stages[root] else #outOfBounds -> empty_stage();
+  if !edge_survives_filter(dst_st, min_depth) { false } else {
+    lo = get_int(g.offsets, root, 0);
+    hi = get_int(g.offsets, root + 1, lo);
+    loop i {
+      initial found = false;
+      while i < hi - lo && !found;
+      found' = get_int(g.targets, lo + i, -1) == root;
+      found
+    }
+  }
+}
+
+/// Pops one completed SCC rooted at [root] from [sc], rejecting zero-delay cycles at [min_depth] or
+/// enqueueing deeper cyclic sub-components onto [worklist].
+///
+/// ## Params
+/// - [sc]: Owned [TarjanScratch].
+/// - [stages]: Plan stage table.
+/// - [g]: Forward CSR [ForwardAdj].
+/// - [root]: SCC root vertex index.
+/// - [min_depth]: Minimum active scope depth of the current peeling pass.
+/// - [worklist]: Pending cyclic sub-components awaiting deeper peeling.
+///
+/// ## Returns
+/// `#ok((next_scratch, next_worklist))` or `#err(#zeroDelayCycle(stage))`.
+local tarjan_pop_scc(
+  sc: TarjanScratch,
+  stages: [StreamStage],
+  g: ForwardAdj,
+  root: int,
+  min_depth: int,
+  worklist: [[int]],
+) -> #ok((TarjanScratch, [[int]])) | #err(StreamIrError) {
+  // Pop Tarjan stack down to root, clearing on_stack markers as vertices leave.
+  (stk2, ons2, scc) = loop _p {
+    initial stk = sc.tarjan_stack;
+    initial ons = sc.on_stack;
+    initial comp: [int] = [];
+    initial done = false;
+    while !done && stk.len > 0;
+    (rest, w): ([int], int) = match stk.pop() { #empty -> (empty_ints(), -1), pair -> pair };
+    stk' = rest;
+    ons' = set_int(ons, w, 0);
+    comp' = comp.push(w);
+    done' = w == root;
+    (stk, ons, comp)
+  };
+  sc1 = sc with { tarjan_stack = stk2, on_stack = ons2 };
+  is_cyclic = scc.len >= 2 || scc.len == 1 && has_surviving_self_loop(stages, g, root, min_depth);
+  if !is_cyclic { #ok((sc1, worklist)) } else {
+    // Identify minimum scope depth inside the surviving cyclic SCC and its first representative stage.
+    root_st = stages[root] else #outOfBounds -> empty_stage();
+    (scc_min, offender) = loop i {
+      initial best_d = 65535;
+      initial best_id = root_st.id;
+      while i < scc.len;
+      u = get_int(scc, i, 0);
+      st = stages[u] else #outOfBounds -> empty_stage();
+      if st.scope < best_d {
+        best_d' = st.scope;
+        best_id' = st.id;
+      };
+      (best_d, best_id)
+    };
+    // A surviving cycle touching min_depth has zero advancement at its outermost scope.
+    if scc_min == min_depth { #err(#zeroDelayCycle(offender)) } else { #ok((sc1, worklist.push(scc))) }
+  }
+}
+
+/// Runs one iterative Tarjan DFS starting at unvisited stage [start] within epoch [ep].
+///
+/// ## Params
+/// - [sc0]: Owned [TarjanScratch].
+/// - [stages]: Plan stage table.
+/// - [g]: Forward CSR [ForwardAdj].
+/// - [start]: Unvisited starting vertex index.
+/// - [ep]: Active peeling epoch.
+/// - [min_depth]: Minimum wave scope depth for edge filtering.
+/// - [wl0]: Current peeling worklist.
+///
+/// ## Returns
+/// `#ok((next_scratch, next_worklist))` or `#err(StreamIrError)`.
+local run_tarjan(
+  sc0: TarjanScratch,
+  stages: [StreamStage],
+  g: ForwardAdj,
+  start: int,
+  ep: int,
+  min_depth: int,
+  wl0: [[int]],
+) -> #ok((TarjanScratch, [[int]])) | #err(StreamIrError) {
+  // Reset stacks and seed DFS with start.
+  sc_init = tarjan_visit_node(
+    sc0 with { tarjan_stack = [], dfs_nodes = [], dfs_edges = [] },
+    start,
+    ep,
+    get_int(g.offsets, start, 0),
+  );
+  (sc_fin, wl_fin, err_fin) = loop _step {
+    initial sc = sc_init;
+    initial wl = wl0;
+    initial err: #none | #some(StreamIrError) = #none;
+    while sc.dfs_nodes.len > 0 && match err { #none -> true, _ -> false };
+    top = sc.dfs_nodes.len - 1;
+    u = get_int(sc.dfs_nodes, top, 0);
+    edge_idx = get_int(sc.dfs_edges, top, 0);
+    end_e = get_int(g.offsets, u + 1, 0);
+    if edge_idx < end_e {
+      // Advance current vertex's edge cursor in place and inspect target vertex v.
+      sc_adv = sc with { dfs_edges = set_int(sc.dfs_edges, top, edge_idx + 1) };
+      v = get_int(g.targets, edge_idx, 0);
+      v_st = stages[v] else #outOfBounds -> empty_stage();
+      if get_int(sc_adv.member_epoch, v, 0) != ep || !edge_survives_filter(v_st, min_depth) {
+        sc' = sc_adv;
+      } else if get_int(sc_adv.visit_epoch, v, 0) != ep {
+        sc' = tarjan_visit_node(sc_adv, v, ep, get_int(g.offsets, v, 0));
+      } else if get_int(sc_adv.on_stack, v, 0) == ep {
+        new_low = min(get_int(sc_adv.low, u, 0), get_int(sc_adv.disc, v, 0));
+        sc' = sc_adv with { low = set_int(sc_adv.low, u, new_low) };
+      } else {
+        sc' = sc_adv;
+      };
+    } else {
+      // All outgoing edges explored: pop DFS frame, propagate lowlink to parent, pop SCC if root.
+      (dn_rest, _): ([int], int) = match sc.dfs_nodes.pop() { #empty -> (empty_ints(), 0), p -> p };
+      (de_rest, _): ([int], int) = match sc.dfs_edges.pop() { #empty -> (empty_ints(), 0), p -> p };
+      sc_pop = sc with { dfs_nodes = dn_rest, dfs_edges = de_rest };
+      sc_par = if dn_rest.len > 0 {
+        parent = get_int(dn_rest, dn_rest.len - 1, 0);
+        p_low = min(get_int(sc_pop.low, parent, 0), get_int(sc_pop.low, u, 0));
+        sc_pop with { low = set_int(sc_pop.low, parent, p_low) }
+      } else { sc_pop };
+      if get_int(sc_par.low, u, 0) == get_int(sc_par.disc, u, -1) {
+        match tarjan_pop_scc(sc_par, stages, g, u, min_depth, wl) {
+          #err(e) -> {
+            sc' = sc_par;
+            err' = #some(e);
+          },
+          #ok((sc_next, wl_next)) -> {
+            sc' = sc_next;
+            wl' = wl_next;
+          },
+        };
+      } else {
+        sc' = sc_par;
+      };
+    };
+    (sc, wl, err)
+  };
+  match err_fin { #some(e) -> #err(e), #none -> #ok((sc_fin, wl_fin)) }
+}
+
+/// Peels one scope level [min_depth] over active vertex subset [nodes].
+///
+/// ## Params
+/// - [sc0]: Owned [TarjanScratch].
+/// - [stages]: Plan stage table.
+/// - [g]: Forward CSR [ForwardAdj].
+/// - [nodes]: Active subset of stage indices for this peeling level.
+/// - [min_depth]: Minimum scope depth across [nodes].
+/// - [wl0]: Current worklist of deeper components.
+///
+/// ## Returns
+/// `#ok((next_scratch, next_worklist))` or `#err(StreamIrError)`.
+local peel_level(
+  sc0: TarjanScratch,
+  stages: [StreamStage],
+  g: ForwardAdj,
+  nodes: [int],
+  min_depth: int,
+  wl0: [[int]],
+) -> #ok((TarjanScratch, [[int]])) | #err(StreamIrError) {
+  ep = sc0.epoch + 1;
+  // Stamp membership epoch on every node in the active component.
+  mem_ep = loop i {
+    initial me = sc0.member_epoch;
+    while i < nodes.len;
+    u = get_int(nodes, i, 0);
+    me' = set_int(me, u, ep);
+    me
+  };
+  sc1 = sc0 with { epoch = ep, member_epoch = mem_ep, next_disc = 1 };
+  // Launch Tarjan DFS from every unvisited node in the active component.
+  (sc_fin, wl_fin, err_fin) = loop i {
+    initial sc = sc1;
+    initial wl = wl0;
+    initial err: #none | #some(StreamIrError) = #none;
+    while i < nodes.len && match err { #none -> true, _ -> false };
+    start = get_int(nodes, i, 0);
+    if get_int(sc.visit_epoch, start, 0) != ep {
+      match run_tarjan(sc, stages, g, start, ep, min_depth, wl) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok((sc_n, wl_n)) -> {
+          sc' = sc_n;
+          wl' = wl_n;
+        },
+      };
+    };
+    (sc, wl, err)
+  };
+  match err_fin { #some(e) -> #err(e), #none -> #ok((sc_fin, wl_fin)) }
+}
+
+/// Verifies via epoch-stamped iterative top-down Tarjan SCC peeling that every directed cycle `C` in [plan]
+/// has strictly positive advancement $\Delta(C) > 0$ at its outermost active scope `m(C)`.
+///
+/// ## Params
+/// - [plan]: Structurally indexed [StreamPlan](stream_ir.zed) to check for forbidden cycles.
+/// - [has_back_edge]: `true` iff Pass 1 observed any back-edge `input >= stage_idx`.
+///
+/// ## Returns
+/// `#ok` when every cycle advances a preserved coordinate, or `#err(#zeroDelayCycle(stage))`.
+validate_stream_cycles(plan: StreamPlan, has_back_edge: bool) -> #ok | #err(StreamIrError) {
+  if !has_back_edge { #ok } else {
+    n = plan.stages.len;
+    g = build_forward_adj(plan.stages);
+    all_nodes = loop i {
+      initial acc: [int] = [];
+      while i < n;
+      acc' = acc.push(i);
+      acc
+    };
+    // Drain worklist of surviving cyclic sub-components at strictly increasing min_depth.
+    err_fin = loop _step {
+      initial sc = tarjan_scratch_new(n);
+      initial wl: [[int]] = [all_nodes];
+      initial err: #none | #some(StreamIrError) = #none;
+      while wl.len > 0 && match err { #none -> true, _ -> false };
+      (wl_rest, nodes): ([[int]], [int]) = match wl.pop() {
+        #empty -> (empty_int_lists(), empty_ints()),
+        p -> p,
+      };
+      min_depth = if nodes.len == 0 { 0 } else {
+        loop j {
+          initial best = (plan.stages[get_int(nodes, 0, 0)] else #outOfBounds -> empty_stage()).scope;
+          while j < nodes.len;
+          u = get_int(nodes, j, 0);
+          d = (plan.stages[u] else #outOfBounds -> empty_stage()).scope;
+          best' = min(best, d);
+          best
+        }
+      };
+      match peel_level(sc, plan.stages, g, nodes, min_depth, wl_rest) {
+        #err(e) -> {
+          wl' = wl_rest;
+          err' = #some(e);
+        },
+        #ok((sc_n, wl_n)) -> {
+          sc' = sc_n;
+          wl' = wl_n;
+        },
+      };
+      err
+    };
+    match err_fin { #some(e) -> #err(e), #none -> #ok }
+  }
+}

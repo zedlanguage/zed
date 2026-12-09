@@ -1,0 +1,392 @@
+//! Per-node step of the RC balance verifier, mirroring `verify_node_step`, `verify_node_inputs`,
+//! `verify_moved_outer_inputs`, and `verify_node_child_captures` in `crates/zed-zir/src/rc_verify.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify.rs
+//!
+//! One step replays the node's `pre` ops, consumes its operand ownership, checks borrowed operands and
+//! child-region captures are still alive, credits the RC outputs, and replays the `post` ops.
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_model.{NodeRcOps, RcPlanError, rc_plan_moved_outer_values};
+
+import zir.rc_plan.{OwnershipMode};
+
+import zir.rc_verify.base.{
+  dis_err,
+  mode_is_owned_at,
+  verify_ext_else_shells_for_node,
+  verify_ext_is_gamma_consumed,
+};
+
+import zir.rc_verify.ctx.{VerifyCtx};
+
+import zir.rc_verify.indep_liveness.{indep_top_captures};
+
+import zir.rc_verify.indep_tree.{push_direct_children, map_list_get};
+
+import zir.rc_verify.state.{
+  VerifyState,
+  VsResult,
+  verify_state_clear_step,
+  verify_state_give_owned,
+  verify_state_is_moved,
+  verify_state_set_residual,
+  verify_state_stamp_moved,
+  verify_state_take_owned,
+  vs_borrowed,
+  vs_owned,
+  vs_residual,
+};
+
+import zir.rc_verify_dismantle.{verify_else_shell_parent_step, verify_residual_input_use};
+
+import zir.rc_verify_ops.{OpsResult, apply_ops};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// State and output residual mask (`-1` for none) after the input pass.
+local type InputsResult = #ok((VerifyState, int)) | #err(RcPlanError);
+
+/// Tests whether slot [i] of [modes] is `Borrowed`.
+///
+/// ## Params
+/// - [modes]: Operand modes.
+/// - [i]: Slot.
+///
+/// ## Returns
+/// `true` iff the slot exists and is `Borrowed`.
+local mode_is_borrowed_at(modes: [OwnershipMode], i: int) -> bool = match modes[i] {
+  #outOfBounds -> false,
+  md -> match md { #borrowed -> true, #owned -> false },
+};
+
+/// Tests whether [inp] is an RC operand that [nid] itself consumes (not one a `Gamma` hands to a branch).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [nid]: Node.
+/// - [inp]: Operand.
+///
+/// ## Returns
+/// `true` iff [inp] needs RC and is not `Gamma`-consumed at [nid].
+local is_tracked_operand(ctx: VerifyCtx, nid: NodeId, inp: ValueId) -> bool = value_needs_rc(ctx.m, inp)
+  && !verify_ext_is_gamma_consumed(ctx.ext, nid, inp);
+
+/// Consumes each moved outer value of [nid] (Rust `verify_moved_outer_inputs`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [nid]: Node.
+/// - [st]: State.
+///
+/// ## Returns
+/// The state with one owned credit taken per moved value.
+///
+/// ## Fails
+/// - `#invalidDismantle`: A moved value is an incomplete residual shell.
+/// - `#useAfterDrop`: A moved value is neither owned nor borrowed.
+/// - `#ownedUseWithoutOwnership`: A moved value is only borrowed (reported at slot `0`).
+local verify_moved_outer_inputs(ctx: VerifyCtx, rid: RegionId, nid: NodeId, st: VerifyState) -> VsResult {
+  moved = rc_plan_moved_outer_values(ctx.plan, nid);
+  loop i {
+    initial res: VsResult = #ok(st);
+    while i < moved.len && match res { #ok(_) -> true, #err(_) -> false };
+    ov = get_int(moved, i, -1);
+    res' = match res {
+      #err(e) -> #err(e),
+      #ok(s) -> if vs_residual(s, ov) >= 0 {
+        #err(dis_err(rid, #some(nid), ov, "cannot move incomplete residual shell via moved_outer"))
+      } else if vs_owned(s, ov) == 0 {
+        if !vs_borrowed(s, ov) then #err(#useAfterDrop(rid, ov, #some(nid))) else #err(
+          #ownedUseWithoutOwnership(rid, nid, 0, ov),
+        )
+      } else { #ok(verify_state_take_owned(s, ov)) },
+    };
+    res
+  }
+}
+
+/// Checks that every value a child region of [nid] reads is still alive here (Rust
+/// `verify_node_child_captures`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [nid]: Node.
+/// - [kind]: Kind of [nid].
+/// - [moved_child_uses]: Extra tracked uses per child region.
+/// - [st]: State.
+///
+/// ## Returns
+/// The state after the `ElseHandle` shell step and the moved-value stamp.
+///
+/// ## Fails
+/// - `#invalidDismantle`: A captured value is an incomplete residual shell, or the shell step fails.
+/// - `#useAfterDrop`: A captured value is neither owned nor borrowed.
+local verify_node_child_captures(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  moved_child_uses: Map(int, [ValueId]),
+  st: VerifyState,
+) -> VsResult = match verify_else_shell_parent_step(ctx.ext, rid, nid, st) {
+  #err(e) -> #err(e),
+  #ok(s0) -> {
+    s = verify_state_stamp_moved(s0, rc_plan_moved_outer_values(ctx.plan, nid));
+    node_shells = match verify_ext_else_shells_for_node(ctx.ext, nid) { #some(shs) -> shs, #none -> Map() };
+    children = push_direct_children(ctx.m, kind);
+    // Each child's top-level captures, then its extra tracked uses, in Rust order.
+    caps = loop c {
+      initial acc: [ValueId] = [];
+      while c < children.len;
+      child = get_int(children, c, -1);
+      acc' = acc
+        .concat(indep_top_captures(ctx.indep_live, child))
+        .concat(map_list_get(moved_child_uses, child));
+      acc
+    };
+    loop i {
+      initial res: VsResult = #ok(s);
+      while i < caps.len && match res { #ok(_) -> true, #err(_) -> false };
+      ov = get_int(caps, i, -1);
+      skip = !value_needs_rc(ctx.m, ov)
+        || verify_state_is_moved(s, ov)
+        || verify_ext_is_gamma_consumed(ctx.ext, nid, ov)
+        || node_shells.contains(ov);
+      res' = if skip { res } else if vs_residual(s, ov) >= 0 {
+        #err(dis_err(rid, #some(nid), ov, "incomplete residual shell borrowed by child region"))
+      } else if !vs_borrowed(s, ov) && vs_owned(s, ov) == 0 {
+        #err(#useAfterDrop(rid, ov, #some(nid)))
+      } else { res };
+      res
+    }
+  },
+};
+
+/// Consumes the operand ownership of [nid] (the first input loop of Rust `verify_node_inputs`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [nid]: Node.
+/// - [kind]: Kind of [nid].
+/// - [modes]: Planned operand modes, one per input.
+/// - [inputs]: Operands.
+/// - [st]: State.
+///
+/// ## Returns
+/// The state with one owned credit taken per `Owned` RC operand, and the residual mask the output inherits
+/// (the last one reported), or `-1`.
+///
+/// ## Fails
+/// - `#ownedUseWithoutOwnership`: An `Owned` operand has no owned credit.
+/// - Any failure of [verify_residual_input_use](../rc_verify_dismantle.zed).
+local consume_operands(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  modes: [OwnershipMode],
+  inputs: [ValueId],
+  st: VerifyState,
+) -> InputsResult = loop slot {
+  initial res: InputsResult = #ok((st, -1));
+  while slot < inputs.len && match res { #ok(_) -> true, #err(_) -> false };
+  inp = get_int(inputs, slot, -1);
+  res' = match res {
+    #err(e) -> #err(e),
+    #ok((s, out_res)) -> if !is_tracked_operand(ctx, nid, inp) { res } else {
+      match verify_residual_input_use(ctx.m, rid, nid, kind, slot, inp, s) {
+        #err(e) -> #err(e),
+        #ok((s2, next_rem)) -> {
+          out2 = if next_rem >= 0 then next_rem else out_res;
+          if !mode_is_owned_at(modes, slot) { #ok((s2, out2)) } else if vs_owned(s2, inp) == 0 {
+            #err(#ownedUseWithoutOwnership(rid, nid, slot, inp))
+          } else { #ok((verify_state_take_owned(s2, inp), out2)) }
+        },
+      }
+    },
+  };
+  res
+};
+
+/// Returns the first `Borrowed` RC operand that is no longer alive (the second input loop of Rust
+/// `verify_node_inputs`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [nid]: Node.
+/// - [modes]: Planned operand modes.
+/// - [inputs]: Operands.
+/// - [st]: State.
+///
+/// ## Returns
+/// The dead operand, or `-1`.
+local first_dead_borrow(
+  ctx: VerifyCtx,
+  nid: NodeId,
+  modes: [OwnershipMode],
+  inputs: [ValueId],
+  st: VerifyState,
+) -> ValueId = loop slot {
+  initial dead = -1;
+  while slot < inputs.len && dead < 0;
+  inp = get_int(inputs, slot, -1);
+  dead' = if is_tracked_operand(ctx, nid, inp)
+    && mode_is_borrowed_at(modes, slot)
+    && !vs_borrowed(st, inp)
+    && vs_owned(st, inp) == 0 { inp } else { -1 };
+  dead
+};
+
+/// Consumes the region parameter a `LoadParam` transfers (the `LoadParam` arm of Rust `verify_node_inputs`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [nid]: Node.
+/// - [kind]: Kind of [nid].
+/// - [st]: State.
+///
+/// ## Returns
+/// The state with one owned credit taken from the loaded RC parameter; unchanged for other kinds.
+///
+/// ## Fails
+/// `#ownedUseWithoutOwnership` when the parameter has no owned credit.
+local consume_load_param(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  st: VerifyState,
+) -> VsResult = match kind {
+  #loadParam(index) -> {
+    param_vid = match ctx.m.regions[rid] { #outOfBounds -> -1, r -> get_int(r.params, index, -1) };
+    if param_vid < 0 || !value_needs_rc(ctx.m, param_vid) { #ok(st) } else if vs_owned(st, param_vid) == 0 {
+      #err(#ownedUseWithoutOwnership(rid, nid, index, param_vid))
+    } else { #ok(verify_state_take_owned(st, param_vid)) }
+  },
+  _ -> #ok(st),
+};
+
+/// Checks and consumes the operands, moved values, loaded parameter, and child captures of [nid] (Rust
+/// `verify_node_inputs`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [nid]: Node.
+/// - [kind]: Kind of [nid].
+/// - [nops]: Planned node ops.
+/// - [moved_child_uses]: Extra tracked uses per child region.
+/// - [st]: State.
+///
+/// ## Returns
+/// The updated state and the output residual mask, or `-1`.
+///
+/// ## Fails
+/// - `#missingNodePlan`: The mode count differs from the input count.
+/// - `#useAfterDrop`: A `Borrowed` operand is dead after the consumes.
+/// - Any failure of the consume and capture checks.
+local verify_node_inputs(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  nops: NodeRcOps,
+  moved_child_uses: Map(int, [ValueId]),
+  st: VerifyState,
+) -> InputsResult {
+  empty_v: [ValueId] = [];
+  inputs = match zir_node_inputs(ctx.m, nid) { #some(xs) -> xs, #none -> empty_v };
+  if nops.input_modes.len != inputs.len { #err(#missingNodePlan(nid)) } else {
+    match consume_operands(ctx, rid, nid, kind, nops.input_modes, inputs, st) {
+      #err(e) -> #err(e),
+      #ok((s1, out_res)) -> match verify_moved_outer_inputs(ctx, rid, nid, s1) {
+        #err(e) -> #err(e),
+        #ok(s2) -> {
+          dead = first_dead_borrow(ctx, nid, nops.input_modes, inputs, s2);
+          if dead >= 0 { #err(#useAfterDrop(rid, dead, #some(nid))) } else {
+            match consume_load_param(ctx, rid, nid, kind, s2) {
+              #err(e) -> #err(e),
+              #ok(s3) -> match verify_node_child_captures(ctx, rid, nid, kind, moved_child_uses, s3) {
+                #err(e) -> #err(e),
+                #ok(s4) -> #ok((s4, out_res)),
+              },
+            }
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Replays one scheduled node (Rust `verify_node_step`).
+///
+/// ## Params
+/// - [ctx]: Verifier inputs.
+/// - [rid]: Region.
+/// - [nid]: Scheduled node.
+/// - [nops]: Its planned ops.
+/// - [moved_child_uses]: Extra tracked uses per child region.
+/// - [st]: State.
+/// - [seen_rest]: Values already restituted in this region.
+///
+/// ## Returns
+/// The state and restituted set after the `post` ops.
+///
+/// ## Fails
+/// - `#invalidZir(#nodeOutOfBounds)`: [nid] is not a node.
+/// - Any failure of the op replays or [verify_node_inputs].
+verify_node_step(
+  ctx: VerifyCtx,
+  rid: RegionId,
+  nid: NodeId,
+  nops: NodeRcOps,
+  moved_child_uses: Map(int, [ValueId]),
+  st: VerifyState,
+  seen_rest: Map(int, bool),
+) -> OpsResult = match ctx.m.nodes[nid] {
+  #outOfBounds -> #err(#invalidZir(#nodeOutOfBounds(nid, ctx.m.nodes.len))),
+  node -> match apply_ops(
+    ctx,
+    rid,
+    #some(nid),
+    true,
+    false,
+    nops.pre,
+    verify_state_clear_step(st),
+    seen_rest,
+  ) {
+    #err(e) -> #err(e),
+    #ok((s1, seen1)) -> match verify_node_inputs(ctx, rid, nid, node.kind, nops, moved_child_uses, s1) {
+      #err(e) -> #err(e),
+      #ok((s2, out_res)) -> {
+        empty_v: [ValueId] = [];
+        outputs = match zir_node_outputs(ctx.m, nid) { #some(xs) -> xs, #none -> empty_v };
+        // Every RC output starts with one owned credit.
+        credited = loop k {
+          initial s = verify_state_clear_step(s2);
+          while k < outputs.len;
+          out = get_int(outputs, k, -1);
+          s' = if value_needs_rc(ctx.m, out) then verify_state_give_owned(s, out) else s;
+          s
+        };
+        // A partly refilled shell passes its remaining mask on to output 0.
+        s3 = if out_res >= 0 && outputs.len > 0 {
+          verify_state_set_residual(credited, get_int(outputs, 0, -1), out_res)
+        } else { credited };
+        apply_ops(ctx, rid, #some(nid), false, false, nops.post, s3, seen1)
+      },
+    },
+  },
+};

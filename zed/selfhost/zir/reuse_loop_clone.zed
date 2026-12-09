@@ -1,0 +1,384 @@
+//! Iterative topological RVSDG region and node cloner and metadata remapper. It runs in `O(V + E)` time and
+//! uses an explicit stack, so it does not recurse over region nesting.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_clone.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
+
+import zir.rc_liveness.{ModuleLiveness, collect_child_regions, liveness_region};
+
+import zir.reuse_loop_clone_compound.{clone_map_vals, clone_out_facts, emit_cloned_compound, remap_keypath};
+
+import zir.reuse_loop_emit.{
+  TrmcEmitter,
+  trmc_emitter_attach_keypath,
+  trmc_emitter_create_region,
+  trmc_emitter_emit_apply,
+  trmc_emitter_emit_const,
+  trmc_emitter_emit_load_param,
+  trmc_emitter_emit_port_call,
+  trmc_emitter_emit_prim,
+  trmc_emitter_emit_return,
+  trmc_emitter_push_remap,
+  trmc_emitter_set_region_results,
+};
+
+import ds.dense_map.{
+  DenseMap,
+  dense_map_contains_key,
+  dense_map_get,
+  dense_map_insert,
+  dense_map_with_capacity,
+};
+
+import span.types.{span_synthetic};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Module-wide clone maps, allocated once per TRMC lowering run.
+///
+/// ## Fields
+/// - [vmap]: Old-to-new `ValueId` map.
+/// - [rmap]: Old-to-new `RegionId` map.
+/// - [nmap]: Old-to-new `NodeId` map.
+struct CloneScratch { vmap: DenseMap, rmap: DenseMap, nmap: DenseMap }
+
+/// One frame of the region walk: source region, destination region and the next node position.
+type CloneFrame = (RegionId, RegionId, int);
+
+/// Creates empty clone maps sized for [m] (`CloneScratch::for_module`).
+///
+/// ## Params
+/// - [m]: Source module.
+///
+/// ## Returns
+/// Empty maps with capacity for every value, region and node of [m].
+clone_scratch_for_module(m: ZirModule) -> CloneScratch = CloneScratch(
+  vmap: dense_map_with_capacity(m.values.len),
+  rmap: dense_map_with_capacity(m.regions.len),
+  nmap: dense_map_with_capacity(m.nodes.len),
+);
+
+/// Returns the topological node execution order of [rid].
+///
+/// ## Params
+/// - [liveness]: Module liveness.
+/// - [rid]: Region.
+///
+/// ## Returns
+/// The region's `node_order`, or `[]` when the region has no liveness entry.
+region_topo_nodes(liveness: ModuleLiveness, rid: RegionId) -> [NodeId] = match liveness_region(
+  liveness,
+  rid,
+) {
+  #none -> [],
+  #some(rl) -> rl.node_order,
+};
+
+/// Returns the child regions owned by node [nid], or `[]` when the node is missing.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [nid]: Node.
+///
+/// ## Returns
+/// The direct child regions in ownership order.
+local node_child_regions(m: ZirModule, nid: NodeId) -> [RegionId] = match m.nodes[nid] {
+  #outOfBounds -> [],
+  node -> match collect_child_regions(m, node.kind) { #err(_) -> [], xs -> xs },
+};
+
+/// Returns the first child region of node [nid] that is not yet in [rmap].
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [nid]: Node.
+/// - [rmap]: Old-to-new region map.
+///
+/// ## Returns
+/// The unmapped child region, or `-1` when every child is mapped.
+local first_unmapped_child(m: ZirModule, nid: NodeId, rmap: DenseMap) -> RegionId {
+  children = node_child_regions(m, nid);
+  loop i {
+    initial .found = -1;
+    while i < children.len && found < 0;
+    c = children[i] else #outOfBounds -> -1;
+    found' = if dense_map_contains_key(rmap, c) then -1 else c;
+  }.found
+}
+
+/// Clones the nodes and child regions of [src_root] into [dst_root] in topological order.
+///
+/// Before a node is emitted, each of its unmapped child regions is allocated and walked first, so every child
+/// region exists when its owner node is re-emitted.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [liveness]: Liveness of [m].
+/// - [e]: Emitter.
+/// - [src_root]: Source region.
+/// - [dst_root]: Destination region.
+/// - [scratch]: Clone maps.
+///
+/// ## Returns
+/// The updated emitter and clone maps.
+clone_region_iterative(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  e: TrmcEmitter,
+  src_root: RegionId,
+  dst_root: RegionId,
+  scratch: CloneScratch,
+) -> (TrmcEmitter, CloneScratch) {
+  w = loop _walk {
+    initial .stack: [CloneFrame] = [(src_root, dst_root, 0)];
+    initial .em = e;
+    initial .sc = scratch;
+    while stack.len > 0;
+    no_frames: [CloneFrame] = [];
+    (rest, top) = stack.pop() else #empty -> (no_frames, (-1, -1, 0));
+    (src_r, dst_r, cursor) = top;
+    nodes = region_topo_nodes(liveness, src_r);
+    nid = nodes[cursor] else #outOfBounds -> -1;
+    pending = if cursor < nodes.len then first_unmapped_child(m, nid, sc.rmap) else -1;
+    (stack', em', sc') = if cursor >= nodes.len {
+      clone_finish_region(m, rest, em, sc, src_r, dst_r)
+    } else if pending >= 0 { clone_descend(m, rest.push(top), em, sc, pending) } else {
+      (e1, sc1) = emit_cloned_node(m, em, dst_r, nid, sc);
+      (rest.push((src_r, dst_r, cursor + 1)), e1, sc1)
+    };
+  };
+  (w.em, w.sc)
+}
+
+/// Allocates the destination region of [child_src] and pushes its walk frame.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [stack]: Walk stack.
+/// - [e]: Emitter.
+/// - [sc]: Clone maps.
+/// - [child_src]: Unmapped source child region.
+///
+/// ## Returns
+/// The extended stack, emitter and clone maps.
+local clone_descend(
+  m: ZirModule,
+  stack: [CloneFrame],
+  e: TrmcEmitter,
+  sc: CloneScratch,
+  child_src: RegionId,
+) -> ([CloneFrame], TrmcEmitter, CloneScratch) {
+  nmap = sc.nmap;
+  rmap0 = sc.rmap;
+  (e1, vmap, child_dst) = alloc_child_region(m, e, child_src, sc.vmap);
+  (rmap, _prev) = dense_map_insert(rmap0, child_src, child_dst);
+  (stack.push((child_src, child_dst, 0)), e1, CloneScratch(vmap:, rmap:, nmap:))
+}
+
+/// Sets the results of [dst_r] to the mapped results of [src_r] once its walk frame is done.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [stack]: Walk stack without the finished frame.
+/// - [e]: Emitter.
+/// - [sc]: Clone maps.
+/// - [src_r]: Source region.
+/// - [dst_r]: Destination region.
+///
+/// ## Returns
+/// The stack, updated emitter and clone maps.
+local clone_finish_region(
+  m: ZirModule,
+  stack: [CloneFrame],
+  e: TrmcEmitter,
+  sc: CloneScratch,
+  src_r: RegionId,
+  dst_r: RegionId,
+) -> ([CloneFrame], TrmcEmitter, CloneScratch) = match m.regions[src_r] {
+  #outOfBounds -> (stack, e, sc),
+  reg -> {
+    (e1, res) = clone_map_vals(e, sc.vmap, reg.results);
+    (stack, trmc_emitter_set_region_results(e1, dst_r, res), sc)
+  },
+};
+
+/// Clones node [nid] and every child region it owns into [dst_r].
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [liveness]: Liveness of [m].
+/// - [e]: Emitter.
+/// - [dst_r]: Destination region.
+/// - [nid]: Source node.
+/// - [scratch]: Clone maps.
+///
+/// ## Returns
+/// The updated emitter and clone maps.
+clone_node_iterative(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  e: TrmcEmitter,
+  dst_r: RegionId,
+  nid: NodeId,
+  scratch: CloneScratch,
+) -> (TrmcEmitter, CloneScratch) {
+  children = node_child_regions(m, nid);
+  st = loop i {
+    initial .em = e;
+    initial .sc = scratch;
+    while i < children.len;
+    child_src = children[i] else #outOfBounds -> -1;
+    nmap = sc.nmap;
+    rmap0 = sc.rmap;
+    (e1, vmap, child_dst) = alloc_child_region(m, em, child_src, sc.vmap);
+    (rmap, _prev) = dense_map_insert(rmap0, child_src, child_dst);
+    (em', sc') = clone_region_iterative(
+      m,
+      liveness,
+      e1,
+      child_src,
+      child_dst,
+      CloneScratch(vmap:, rmap:, nmap:),
+    );
+  };
+  emit_cloned_node(m, st.em, dst_r, nid, st.sc)
+}
+
+/// Copies `module.remaps` of cloned nodes and `module.keypaths` of cloned values onto the rebuilt module.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [e]: Emitter.
+/// - [scratch]: Clone maps.
+///
+/// ## Returns
+/// The updated emitter.
+remap_module_metadata(m: ZirModule, e: TrmcEmitter, scratch: CloneScratch) -> TrmcEmitter {
+  with_remaps = loop i {
+    initial .em = e;
+    while i < m.remaps.len;
+    em' = match m.remaps[i] {
+      #outOfBounds -> em,
+      remap -> match dense_map_get(scratch.nmap, remap.node) {
+        #none -> em,
+        new_node -> trmc_emitter_push_remap(em, remap with { node = new_node }),
+      },
+    };
+  }.em;
+  loop i {
+    initial .em = with_remaps;
+    while i < m.keypaths.len;
+    em' = match m.keypaths[i] {
+      #outOfBounds -> em,
+      kp -> match remap_keypath(kp, scratch.vmap) {
+        #none -> em,
+        #some(r) -> trmc_emitter_attach_keypath(em, r),
+      },
+    };
+  }.em
+}
+
+/// Creates the destination region of [child_src] with the same kind and parameter facts, and maps each source
+/// parameter to its new parameter.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [e]: Emitter.
+/// - [child_src]: Source region; a missing region is created as an empty `#gammaBranch`.
+/// - [vmap]: Old-to-new value map.
+///
+/// ## Returns
+/// `(emitter, vmap, new_region)`.
+alloc_child_region(m: ZirModule, e: TrmcEmitter, child_src: RegionId, vmap: DenseMap) -> (
+  TrmcEmitter,
+  DenseMap,
+  RegionId,
+) {
+  no_params: [ValueId] = [];
+  (c_kind, params) = match m.regions[child_src] {
+    #outOfBounds -> (#gammaBranch, no_params),
+    r -> (r.kind, r.params),
+  };
+  specs = loop i {
+    initial .acc: [ParamSpec] = [];
+    while i < params.len;
+    fact = match zir_edge_fact(m, params[i] else #outOfBounds -> -1) {
+      #some(f) -> f,
+      #none -> edge_fact_unknown(),
+    };
+    acc' = acc.push(param_spec_new(fact));
+  }.acc;
+  (e1, child_dst, new_ps) = trmc_emitter_create_region(e, c_kind, specs);
+  vm = loop i {
+    initial .acc = vmap;
+    while i < params.len && i < new_ps.len;
+    (acc', _) = dense_map_insert(acc, params[i] else #outOfBounds -> -1, new_ps[i] else #outOfBounds -> -1);
+  }.acc;
+  (e1, vm, child_dst)
+}
+
+/// Re-emits node [nid] into [dst_rid] with remapped inputs and records the node and output mappings.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [e]: Emitter.
+/// - [dst_rid]: Destination region.
+/// - [nid]: Source node; a missing node is skipped.
+/// - [scratch]: Clone maps.
+///
+/// ## Returns
+/// The updated emitter and clone maps.
+emit_cloned_node(m: ZirModule, e: TrmcEmitter, dst_rid: RegionId, nid: NodeId, scratch: CloneScratch) -> (
+  TrmcEmitter,
+  CloneScratch,
+) = match m.nodes[nid] {
+  #outOfBounds -> (e, scratch),
+  node -> {
+    sp = match zir_node_span(m, nid) { #some(s) -> s, #none -> span_synthetic() };
+    old_ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    (e1, ins) = clone_map_vals(e, scratch.vmap, old_ins);
+    orig_outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    out_facts = clone_out_facts(m, orig_outs);
+    f0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+    (e2, new_nid, new_outs): (TrmcEmitter, NodeId, [ValueId]) = match node.kind {
+      #constVal(cid) -> {
+        cv = match zir_const_val(m, cid) { #some(c) -> c, #none -> #unit };
+        (en, nn, v) = trmc_emitter_emit_const(e1, dst_rid, cv, f0, sp);
+        (en, nn, [v])
+      },
+      #prim(op) -> {
+        (en, nn, v) = trmc_emitter_emit_prim(e1, dst_rid, op, ins, f0, sp);
+        (en, nn, [v])
+      },
+      #loadParam(index) -> {
+        (en, nn, v) = trmc_emitter_emit_load_param(e1, dst_rid, index, f0, sp);
+        (en, nn, [v])
+      },
+      #apply(target) -> trmc_emitter_emit_apply(e1, dst_rid, target, ins, out_facts, sp),
+      #portCall(port, op) -> trmc_emitter_emit_port_call(e1, dst_rid, port, op, ins, out_facts, sp),
+      #returnNode -> {
+        (en, nn) = trmc_emitter_emit_return(e1, dst_rid, ins, sp);
+        (en, nn, [])
+      },
+      compound -> emit_cloned_compound(m, e1, dst_rid, compound, ins, out_facts, sp, scratch.rmap),
+    };
+    rmap = scratch.rmap;
+    vmap0 = scratch.vmap;
+    (nmap, _prev) = dense_map_insert(scratch.nmap, nid, new_nid);
+    vmap = loop i {
+      initial .acc = vmap0;
+      while i < orig_outs.len && i < new_outs.len;
+      (acc', _) = dense_map_insert(
+        acc,
+        orig_outs[i] else #outOfBounds -> -1,
+        new_outs[i] else #outOfBounds -> -1,
+      );
+    }.acc;
+    (e2, CloneScratch(vmap:, rmap:, nmap:))
+  },
+};

@@ -1,0 +1,74 @@
+//! Reverse-mode automatic differentiation (`vjp` and `gradient`) over RVSDG ZIR
+//! (`zed/selfhost/zir/ad_vjp.zed`).
+//!
+//! Mirrors the public entry points of `crates/zed-zir/src/ad_vjp.rs` 1-to-1. A VJP function takes the primal
+//! inputs followed by one cotangent per result and returns the primal results with the input cotangents. A
+//! gradient function takes only the primal inputs and evaluates the reverse pass at unit cotangent `u = 1`.
+//! Configuration, error, statistics, and result types live in `zir.ad_vjp.types`; the driver lives in
+//! `zir.ad_vjp.ctrl`.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp.rs.
+
+import zir.ir.{ZirModule};
+
+import zir.ad_vjp.ctrl.{run_vjp};
+
+import zir.ad_vjp.types.{UnknownRootErr, VjpConfig, VjpRes};
+
+/// Differentiates every function in [module] using reverse-mode VJP.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp.rs::vjp_module` 1-to-1.
+///
+/// ## Params
+/// - [module]: pure source [ZirModule].
+/// - [config]: active [VjpConfig].
+///
+/// ## Returns
+/// [VjpRes].
+vjp_module(module: ZirModule, config: VjpConfig) -> VjpRes = run_vjp(module, #none, false, config);
+
+/// Differentiates [root] and every function reachable from it using reverse-mode VJP.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp.rs::vjp_function` 1-to-1.
+///
+/// ## Params
+/// - [module]: source [ZirModule].
+/// - [root]: root `FuncId`.
+/// - [config]: active [VjpConfig].
+///
+/// ## Returns
+/// [VjpRes], or `#err(#unknownRootFunc(...))` when [root] is out of bounds.
+vjp_function(module: ZirModule, root: int, config: VjpConfig) -> VjpRes = if root < 0
+  || root >= module.funcs.len {
+  #err(#unknownRootFunc(UnknownRootErr(func: root, count: module.funcs.len)))
+} else { run_vjp(module, #some(root), false, config) };
+
+/// Differentiates the entry function of [module] (or every non-catalog function when no entry is set) into
+/// `gradient(f): (x...) -> dx_packed` at unit cotangent `u = 1`.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp.rs::gradient_module` 1-to-1.
+///
+/// ## Params
+/// - [module]: pure source [ZirModule].
+/// - [config]: active [VjpConfig].
+///
+/// ## Returns
+/// [VjpRes].
+gradient_module(module: ZirModule, config: VjpConfig) -> VjpRes = run_vjp(module, #none, true, config);
+
+/// Differentiates [root] into `gradient(root): (x...) -> dx_packed` at unit cotangent `u = 1`.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp.rs::gradient_function` 1-to-1. Non-scalar returns are rejected with
+/// `#nonScalarGradientReturn` by the driver.
+///
+/// ## Params
+/// - [module]: source [ZirModule].
+/// - [root]: root `FuncId`.
+/// - [config]: active [VjpConfig].
+///
+/// ## Returns
+/// [VjpRes], or `#err(#unknownRootFunc(...))` when [root] is out of bounds.
+gradient_function(module: ZirModule, root: int, config: VjpConfig) -> VjpRes = if root < 0
+  || root >= module.funcs.len {
+  #err(#unknownRootFunc(UnknownRootErr(func: root, count: module.funcs.len)))
+} else { run_vjp(module, #some(root), true, config) };

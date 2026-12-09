@@ -1,0 +1,136 @@
+//! Rust `Display` formatting for [ThetaError](theta_validate.zed) (the `#[error(...)]` attributes).
+//!
+//! Mirrors: crates/zed-zir/src/theta_validate.rs
+
+import zir.error_show.{zir_error_show};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+import zir.theta_validate.{ThetaError};
+
+import num.error.{int_dec_str};
+
+/// Formats an optional integer in Rust `Debug` style (`"None"` or `"Some(n)"`).
+///
+/// ## Params
+/// - [opt]: Optional integer value.
+///
+/// ## Returns
+/// Formatted string matching `format!("{opt:?}")`.
+local show_opt_int(opt: #none | #some(int)) -> Utf8String {
+  match opt { #none -> "None", #some(v) -> "Some(" ++ int_dec_str(v) ++ ")" }
+}
+
+/// Formats the `"generation variable slot {slot}"` prefix shared by five [ThetaError] messages.
+///
+/// ## Params
+/// - [slot]: Generation-variable slot index.
+///
+/// ## Returns
+/// Message prefix.
+local show_gen_slot(slot: int) -> Utf8String {
+  "generation variable slot " ++ int_dec_str(slot)
+}
+
+/// Formats the `"step-local slot {slot}"` prefix shared by five [ThetaError] messages.
+///
+/// ## Params
+/// - [slot]: Step-local slot index.
+///
+/// ## Returns
+/// Message prefix.
+local show_step_slot(slot: int) -> Utf8String {
+  "step-local slot " ++ int_dec_str(slot)
+}
+
+/// Formats the `"checkpoint level {level}"` prefix shared by five [ThetaError] messages.
+///
+/// ## Params
+/// - [level]: Checkpoint barrier level.
+///
+/// ## Returns
+/// Message prefix.
+local show_ckpt_level(level: int) -> Utf8String {
+  "checkpoint level " ++ int_dec_str(level)
+}
+
+/// Formats [err] into its exact human-readable Rust `Display` diagnostic string.
+///
+/// ## Params
+/// - [err]: Typed [ThetaError].
+///
+/// ## Returns
+/// Diagnostic message matching `crates/zed-zir/src/theta_validate.rs::ThetaError`.
+theta_error_show(err: ThetaError) -> Utf8String {
+  match err {
+    #invalidGenVarSlot(e) -> "invalid generation-variable slot: expected "
+      ++ int_dec_str(e.expected)
+      ++ ", got "
+      ++ int_dec_str(e.got),
+    #genVarCarriesSkippedSentinel(slot) -> show_gen_slot(slot) ++ " cannot carry #skippedByBreak sentinel",
+    #retentionTooSmall(e) -> show_gen_slot(e.slot)
+      ++ " requires lookback "
+      ++ int_dec_str(e.lookback)
+      ++ ", but retention is "
+      ++ int_dec_str(e.retained),
+    #retentionBelowDemandedBound(e) -> show_gen_slot(e.slot)
+      ++ " retention "
+      ++ int_dec_str(e.retained)
+      ++ " is below demanded bound "
+      ++ int_dec_str(e.demanded),
+    #fullHistoryWithoutUpperBound(slot) -> show_gen_slot(slot)
+      ++ " requests FullHistory without a proven step upper bound",
+    #zeroFixedRing(slot) -> show_gen_slot(slot) ++ " uses FixedRing(0); use InPlaceZero instead",
+    #invalidStepLocalSlot(e) -> "invalid step-local slot: expected "
+      ++ int_dec_str(e.expected)
+      ++ ", got "
+      ++ int_dec_str(e.got),
+    #u1BindingMarkedSkippable(slot) -> show_step_slot(slot) ++ " is in U_1 and must be marked non-skippable",
+    #skippableWithoutBreaks(slot) -> show_step_slot(slot) ++ " is marked skippable on a break-free loop",
+    #postBreakLocalNotSkippable(slot, lvl) -> show_step_slot(slot)
+      ++ " outside U_1 (level "
+      ++ show_opt_int(lvl)
+      ++ ") must be marked skippable",
+    #invalidCheckpointLevel(e) -> "checkpoint barrier level must be monotone 1..=k: expected "
+      ++ int_dec_str(e.expected)
+      ++ ", got "
+      ++ int_dec_str(e.got),
+    #emptyCheckpointLevel(lvl) -> show_ckpt_level(lvl) ++ " must contain at least one break",
+    #cyclicCheckpointDep(lvl, dep) -> show_ckpt_level(lvl)
+      ++ " has cyclic or out-of-order dependency on level "
+      ++ int_dec_str(dep),
+    #primedReadInCheckpoint(lvl) -> show_ckpt_level(lvl) ++ " illegally reads primed generation state",
+    #primedReadInWhileGuard(idx) -> "pre-step while guard at index "
+      ++ int_dec_str(idx)
+      ++ " cannot read primed variables",
+    #checkpointSlotOutOfBounds(lvl, slot) -> show_ckpt_level(lvl)
+      ++ " references out-of-bounds step-local slot "
+      ++ int_dec_str(slot),
+    #duplicateCheckpointBinding(e) -> show_step_slot(e.slot)
+      ++ " assigned to both checkpoint level "
+      ++ int_dec_str(e.first_level)
+      ++ " and "
+      ++ int_dec_str(e.second_level),
+    #checkpointBindingLevelMismatch(e) -> show_step_slot(e.slot)
+      ++ " checkpoint level mismatch: expected "
+      ++ show_opt_int(e.expected)
+      ++ ", got "
+      ++ show_opt_int(e.got),
+    #keyOnlySplitWithRuntimeStops -> "key-only parallel fam split is disallowed "
+      ++ "with runtime-tested stops outside @cryptosafe",
+    #keyOnlySplitEmpty -> "key-only parallel fam split is enabled with no key-only slots",
+    #keyOnlySplitInvalidSlot(slot) -> "key-only split references invalid or non-key-only step-local slot "
+      ++ int_dec_str(slot),
+    #untilOnlyZeroMinSteps -> "until-only loop without pre-step while guard must run at least 1 step",
+    #missingPrevCheckpointDep(lvl, prev) -> show_ckpt_level(lvl)
+      ++ " is missing required dependency on previous level "
+      ++ int_dec_str(prev),
+    #forParallelFamHasRuntimeStops -> "ForParallelFam loop cannot carry runtime stops, "
+      ++ "non-Presburger guards, or breaks",
+    #digestMismatch -> "ThetaLoopPlan digest mismatch",
+    #codec(reason) -> "invalid ThetaLoopPlan binary payload: " ++ reason,
+    #eval(reason) -> "Theta evaluation error: " ++ reason,
+    #zir(ze) -> "ZIR error during Theta lowering: " ++ zir_error_show(ze),
+    #rcPlan(rce) -> "RC verification error during Theta lowering: " ++ rc_plan_error_show(rce),
+  }
+}

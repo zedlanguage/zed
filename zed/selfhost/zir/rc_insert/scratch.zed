@@ -1,0 +1,191 @@
+//! Reusable `O(1)` stamped per-step tally scratch buffer for `zir.rc_insert`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_insert/scratch.rs
+//!
+//! Avoids `O(V)` clearing between nodes by advancing a monotonic generation counter `cur_stamp` and stamping
+//! touched `ValueId`s in $O(\text{deg}(n))$ per step.
+
+import zir.rc_plan.{OwnershipMode};
+
+import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
+
+import ds.id.{fill_ints, set_int};
+
+import span.types.{u32_max};
+
+import zir.ir_ids.{ValueId};
+
+/// Reusable `O(1)`-reset per-step use-tally scratch buffer for region RC planning.
+///
+/// Tracks per-value `#owned` and `#borrowed` use counts at the active topological step, stamps outer-captured
+/// values moved `#owned` into the current structural node, and records every value that received at least one
+/// `#dup` in the module.
+///
+/// ## Fields
+/// - [stamp]: Generation stamp per `ValueId`; equal to [cur_stamp] iff tallied this step.
+/// - [cur_stamp]: Monotonically increasing step generation counter (`0` initially).
+/// - [moved_stamp]: Generation stamp marking outer values moved `#owned` at this step.
+/// - [owned_cnt]: Number of `#owned` uses of each `ValueId` during [cur_stamp].
+/// - [borrow_cnt]: Number of `#borrowed` uses of each `ValueId` during [cur_stamp].
+/// - [used_vals]: Deduplicated list of `ValueId`s tallied during [cur_stamp] in first-seen order.
+/// - [was_duped]: Module-wide bitset recording every `ValueId` that emitted `#dup`.
+struct RegionInsertScratch {
+  stamp: [int],
+  cur_stamp: int,
+  moved_stamp: [int],
+  owned_cnt: [int],
+  borrow_cnt: [int],
+  used_vals: [ValueId],
+  was_duped: BitSet,
+}
+
+/// Allocates a zero-initialized [RegionInsertScratch] sized for [v_count] values.
+///
+/// ## Params
+/// - [v_count]: Total number of SSA values in `ZirModule.values`.
+///
+/// ## Returns
+/// Fresh [RegionInsertScratch] with `cur_stamp == 0` and empty `used_vals`.
+scratch_new(v_count: int) -> RegionInsertScratch {
+  // Pre-size all dense per-value arrays once so every node step stays O(deg).
+  RegionInsertScratch(
+    stamp: fill_ints(v_count, 0),
+    cur_stamp: 0,
+    moved_stamp: fill_ints(v_count, 0),
+    owned_cnt: fill_ints(v_count, 0),
+    borrow_cnt: fill_ints(v_count, 0),
+    used_vals: [],
+    was_duped: bitset_with_capacity(v_count),
+  )
+}
+
+/// Begins a new per-node or region-exit tally step in $O(1)$ time.
+///
+/// Increments `sc.cur_stamp` and resets `sc.used_vals` without clearing dense counter arrays.
+///
+/// ## Params
+/// - [sc]: Owned scratch buffer.
+///
+/// ## Returns
+/// Updated [RegionInsertScratch] positioned at the next generation stamp.
+scratch_begin_step(sc: RegionInsertScratch) -> RegionInsertScratch {
+  // Advance generation counter and clear active value list in O(1).
+  empty_vals: [ValueId] = [];
+  sc with { cur_stamp = sc.cur_stamp + 1, used_vals = empty_vals }
+}
+
+/// Marks every outer-captured value in [moved] as moved `#owned` at `sc.cur_stamp`.
+///
+/// Out-of-bounds value IDs are ignored safely to match Rust `get_mut`.
+///
+/// ## Params
+/// - [sc]: Owned scratch buffer.
+/// - [moved]: Outer-captured `ValueId`s moved `#owned` into the current node.
+///
+/// ## Returns
+/// Updated [RegionInsertScratch] with `moved_stamp` updated in place.
+scratch_mark_moved(sc: RegionInsertScratch, moved: [ValueId]) -> RegionInsertScratch {
+  // Stamp each in-bounds `ValueId` with the active step generation.
+  cur = sc.cur_stamp;
+  next_moved = loop i {
+    initial .ms = sc.moved_stamp;
+    while i < moved.len;
+    vid = moved[i] else #outOfBounds -> -1;
+    if vid >= 0 && vid < ms.len {
+      ms' = set_int(ms, vid, cur);
+    };
+  }.ms;
+  sc with { moved_stamp = next_moved }
+}
+
+/// Returns `true` iff [vid] was marked moved `#owned` during the current step.
+///
+/// ## Params
+/// - [sc]: Scratch buffer to inspect.
+/// - [vid]: Candidate outer-captured `ValueId`.
+///
+/// ## Returns
+/// `true` when `vid` is in bounds and `sc.moved_stamp[vid] == sc.cur_stamp`.
+scratch_is_moved(sc: RegionInsertScratch, vid: ValueId) -> bool {
+  // Out-of-bounds indices always return `false`, matching Rust `.get(...).copied() == Some(cur)`.
+  if vid < 0 || vid >= sc.moved_stamp.len { false } else {
+    st = sc.moved_stamp[vid] else #outOfBounds -> -1;
+    st == sc.cur_stamp
+  }
+}
+
+/// Tallies one use of [vid] with ownership [mode] during the current step.
+///
+/// On the first use of [vid] in `sc.cur_stamp`, resets `owned_cnt[vid]` and `borrow_cnt[vid]` to `0` and
+/// appends [vid] to `sc.used_vals`. Counters saturate at `u32::MAX` matching Rust `u32::saturating_add(1)`.
+///
+/// ## Params
+/// - [sc]: Owned scratch buffer.
+/// - [vid]: Referenced SSA value handle.
+/// - [mode]: Ownership mode (`#owned` or `#borrowed`) of this operand use.
+///
+/// ## Returns
+/// Updated [RegionInsertScratch].
+scratch_tally(sc: RegionInsertScratch, vid: ValueId, mode: OwnershipMode) -> RegionInsertScratch {
+  // Guard bounds so malformed value IDs cannot fault array indexing.
+  if vid < 0 || vid >= sc.stamp.len { sc } else {
+    cur = sc.cur_stamp;
+    first_seen = (sc.stamp[vid] else #outOfBounds -> -1) != cur;
+    // Reset per-step counters and record `vid` on first visit at `cur_stamp`.
+    sc1 = if first_seen then sc with {
+      stamp = set_int(sc.stamp, vid, cur),
+      owned_cnt = set_int(sc.owned_cnt, vid, 0),
+      borrow_cnt = set_int(sc.borrow_cnt, vid, 0),
+      used_vals = sc.used_vals.push(vid),
+    } else sc;
+    cap = u32_max();
+    // Increment either owned or borrowed count, saturating at `u32::MAX`.
+    match mode {
+      #owned -> {
+        prev = sc1.owned_cnt[vid] else #outOfBounds -> 0;
+        sc1 with { owned_cnt = set_int(sc1.owned_cnt, vid, if prev < cap then prev + 1 else cap) }
+      },
+      #borrowed -> {
+        prev = sc1.borrow_cnt[vid] else #outOfBounds -> 0;
+        sc1 with { borrow_cnt = set_int(sc1.borrow_cnt, vid, if prev < cap then prev + 1 else cap) }
+      },
+    }
+  }
+}
+
+/// Records that [vid] emitted at least one `#dup` operation in the module.
+///
+/// ## Params
+/// - [sc]: Owned scratch buffer.
+/// - [vid]: Value identifier that received `#dup`.
+///
+/// ## Returns
+/// Updated [RegionInsertScratch] with bit [vid] set in `sc.was_duped`.
+scratch_mark_duped(sc: RegionInsertScratch, vid: ValueId) -> RegionInsertScratch {
+  // Set bit in the module-wide dup bitset for downstream alias refinement.
+  sc with { was_duped = match bitset_insert(sc.was_duped, vid) { (bs, _) -> bs } }
+}
+
+/// Returns the tallied `#owned` use count of [vid] during the current step.
+///
+/// ## Params
+/// - [sc]: Scratch buffer.
+/// - [vid]: SSA value handle.
+///
+/// ## Returns
+/// Owned use count (`0` if out of bounds).
+scratch_owned_count(sc: RegionInsertScratch, vid: ValueId) -> int {
+  if vid < 0 || vid >= sc.owned_cnt.len { 0 } else { sc.owned_cnt[vid] else #outOfBounds -> 0 }
+}
+
+/// Returns the tallied `#borrowed` use count of [vid] during the current step.
+///
+/// ## Params
+/// - [sc]: Scratch buffer.
+/// - [vid]: SSA value handle.
+///
+/// ## Returns
+/// Borrowed use count (`0` if out of bounds).
+scratch_borrow_count(sc: RegionInsertScratch, vid: ValueId) -> int {
+  if vid < 0 || vid >= sc.borrow_cnt.len { 0 } else { sc.borrow_cnt[vid] else #outOfBounds -> 0 }
+}

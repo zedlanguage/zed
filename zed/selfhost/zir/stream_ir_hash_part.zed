@@ -1,0 +1,440 @@
+//! Iterative $O((V + E) \log V)$ Hopcroft 1-WL partition refinement state for cyclic SCC hashing
+//! (`zed/selfhost/zir/stream_ir_hash_part.zed`).
+//!
+//! Mirrors `PartitionState` (`from_init`, `refine`, `split_class`, `enqueue_split_children`) in
+//! `crates/zed-zir/src/stream_ir_hash_scc.rs` bit-for-bit, maintaining exact canonical class IDs and
+//! deterministic min-heap splitter ordering so α-equivalent cyclic SCCs always hash identically.
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_hash_scc.rs
+
+import hash.digest.{Digest, digest_eq};
+
+import zir.stream_ir_hash_ops.{zero_digest};
+
+import zir.stream_ir_hash_sort.{
+  NodeSig,
+  SccInEdges,
+  SccOutEdge,
+  bump_in_sig,
+  fill_zero_sigs,
+  min_heap_pop,
+  min_heap_push,
+  set_node_sig,
+  sig_cmp,
+  sort_indices_by_digest,
+  sort_nodes_by_sig,
+};
+
+import ds.id.{fill_ints, set_bool, set_int};
+
+import zir.arr.{get_bool, get_int, sort_ints};
+
+/// Hopcroft 1-WL canonical partition refinement state over a cyclic SCC of size $k$.
+///
+/// ## Fields
+/// - [class_of]: Dense map `local_vertex -> class_id`.
+/// - [pos_in_class]: Dense map `local_vertex -> offset inside classes[class_id]`.
+/// - [classes]: Member lists indexed by `class_id`.
+/// - [class_init]: Initial α-digest committed by each class (inherited across splits).
+/// - [in_queue]: Boolean queue-membership flags indexed by `class_id`.
+/// - [queue]: Binary min-heap of queued `class_id`s ensuring canonical smallest-first splitting.
+struct PartitionState {
+  class_of: [int],
+  pos_in_class: [int],
+  classes: [[int]],
+  class_init: [Digest],
+  in_queue: [bool],
+  queue: [int],
+}
+
+/// Typed empty integer array avoiding `[never; 0]` union widening.
+///
+/// ## Returns
+/// Empty `[int]`.
+local empty_ints() -> [int] = [];
+
+/// Typed empty [SccOutEdge](stream_ir_hash_sort.zed) array avoiding `[never; 0]` union widening.
+///
+/// ## Returns
+/// Empty `[SccOutEdge](stream_ir_hash_sort.zed)`.
+local empty_out_edges() -> [SccOutEdge] = [];
+
+/// Bounds-checked in-place setter for `[[int]]` preserving linear ownership (`RC == 1`).
+///
+/// ## Params
+/// - [xs]: Owned array of integer arrays.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement integer array.
+///
+/// ## Returns
+/// Updated array.
+local set_int_list(xs: [[int]], idx: int, val: [int]) -> [[int]] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Builds the initial canonical [PartitionState] by grouping SCC nodes with equal [init_digests] in ascending
+/// lexicographic digest order.
+///
+/// ## Params
+/// - [init_digests]: Per-local-vertex initial α-invariant `Digest`s.
+///
+/// ## Returns
+/// Seeded [PartitionState] with every initial class enqueued in the min-heap.
+partition_from_init(init_digests: [Digest]) -> PartitionState {
+  k = init_digests.len;
+  // Build identity order 0..k and sort by init_digests byte order.
+  raw_order = loop i {
+    initial acc: [int] = [];
+    while i < k;
+    acc' = acc.push(i);
+    acc
+  };
+  order = sort_indices_by_digest(raw_order, init_digests);
+  // Group contiguous runs with identical initial digests into canonical class IDs 0, 1, ...
+  (cof_fin, pic_fin, cls_fin, cin_fin, inq_fin, q_fin) = loop _grp {
+    initial cursor = 0;
+    initial cof = fill_ints(k, 0);
+    initial pic = fill_ints(k, 0);
+    initial classes: [[int]] = [];
+    initial cinit: [Digest] = [];
+    initial inq: [bool] = [];
+    initial q: [int] = [];
+    while cursor < k;
+    first = get_int(order, cursor, 0);
+    d = init_digests[first] else #outOfBounds -> zero_digest();
+    cid = classes.len;
+    // Collect all indices sharing digest d into one class member list.
+    (next_cur, cof1, pic1, members) = loop _m {
+      initial c = cursor;
+      initial cf = cof;
+      initial pi = pic;
+      initial mem: [int] = [];
+      initial same = true;
+      while c < k && same;
+      idx = get_int(order, c, 0);
+      di = init_digests[idx] else #outOfBounds -> zero_digest();
+      if digest_eq(di, d) {
+        pi' = set_int(pi, idx, mem.len);
+        cf' = set_int(cf, idx, cid);
+        mem' = mem.push(idx);
+        c' = c + 1;
+      } else {
+        same' = false;
+      };
+      (c, cf, pi, mem)
+    };
+    cursor' = next_cur;
+    cof' = cof1;
+    pic' = pic1;
+    classes' = classes.push(members);
+    cinit' = cinit.push(d);
+    inq' = inq.push(true);
+    q' = min_heap_push(q, cid);
+    (cof, pic, classes, cinit, inq, q)
+  };
+  PartitionState(
+    class_of: cof_fin,
+    pos_in_class: pic_fin,
+    classes: cls_fin,
+    class_init: cin_fin,
+    in_queue: inq_fin,
+    queue: q_fin,
+  )
+}
+
+/// Detaches every node in [touched] from [cls_b] via $O(1)$ swap-remove, updating [pos_in_class].
+///
+/// ## Params
+/// - [cls_b]: Owned member array of class `b`.
+/// - [pos_in_class]: Owned per-vertex class-position table.
+/// - [touched]: Deduplicated list of members to remove from `b`.
+///
+/// ## Returns
+/// Pair `(remaining_cls_b, updated_pos_in_class)`.
+local detach_touched(cls_b: [int], pos_in_class: [int], touched: [int]) -> ([int], [int]) {
+  loop i {
+    initial cls = cls_b;
+    initial pic = pos_in_class;
+    while i < touched.len;
+    x = get_int(touched, i, 0);
+    pos = get_int(pic, x, 0);
+    (rest, last_node): ([int], int) = match cls.pop() { #empty -> (empty_ints(), -1), p -> p };
+    if last_node >= 0 && pos < rest.len {
+      cls' = set_int(rest, pos, last_node);
+      pic' = set_int(pic, last_node, pos);
+    } else {
+      cls' = rest;
+    };
+    (cls, pic)
+  }
+}
+
+/// Enqueues newly split child classes into [part]'s min-heap using Hopcroft's largest-child omission rule.
+///
+/// ## Params
+/// - [part]: Owned [PartitionState] after splitting class [b].
+/// - [b]: Original split class ID.
+/// - [b_was_queued]: Whether [b] was already queued prior to this split.
+/// - [split_ids]: All class IDs participating in the split (`[b, new_1, ...]`).
+///
+/// ## Returns
+/// Updated [PartitionState].
+local enqueue_split_children(
+  part: PartitionState,
+  b: int,
+  b_was_queued: bool,
+  split_ids: [int],
+) -> PartitionState {
+  // Determine the single class ID to skip (b if already queued, else largest child).
+  skip_cid = if b_was_queued { b } else {
+    first_cid = get_int(split_ids, 0, b);
+    first_len = (part.classes[first_cid] else #outOfBounds -> empty_ints()).len;
+    (best_id, _) = loop i {
+      initial best = first_cid;
+      initial best_len = first_len;
+      while i + 1 < split_ids.len;
+      cid = get_int(split_ids, i + 1, b);
+      clen = (part.classes[cid] else #outOfBounds -> empty_ints()).len;
+      if clen > best_len {
+        best_len' = clen;
+        best' = cid;
+      };
+      (best, best_len)
+    };
+    best_id
+  };
+  // Push every non-skipped child class into the min-heap.
+  (inq2, q2) = loop i {
+    initial inq = part.in_queue;
+    initial q = part.queue;
+    while i < split_ids.len;
+    cid = get_int(split_ids, i, b);
+    if cid != skip_cid && !get_bool(inq, cid, false) {
+      inq' = set_bool(inq, cid, true);
+      q' = min_heap_push(q, cid);
+    };
+    (inq, q)
+  };
+  part with { in_queue = inq2, queue = q2 }
+}
+
+/// Splits class [b] inside [part] according to sorted splitter signatures [sig_val] of [touched_raw].
+///
+/// ## Params
+/// - [part]: Owned [PartitionState].
+/// - [b]: Target class ID to refine.
+/// - [touched_raw]: Members of [b] touched by the current splitter.
+/// - [sig_val]: Per-vertex [NodeSig](stream_ir_hash_sort.zed) table for the current epoch.
+///
+/// ## Returns
+/// Updated [PartitionState] after splitting and Hopcroft enqueueing.
+local split_class(part: PartitionState, b: int, touched_raw: [int], sig_val: [NodeSig]) -> PartitionState {
+  cls_b0 = part.classes[b] else #outOfBounds -> empty_ints();
+  total = cls_b0.len;
+  touched = sort_nodes_by_sig(touched_raw, sig_val);
+  zsig = NodeSig(mask: 0, c0: 0, c1: 0);
+  first_sig = sig_val[get_int(touched, 0, 0)] else #outOfBounds -> zsig;
+  last_sig = sig_val[get_int(touched, touched.len - 1, 0)] else #outOfBounds -> zsig;
+  // Skip when every member of class b shares the exact same signature.
+  if touched.len == total && sig_cmp(first_sig, last_sig) == 0 { part } else {
+    had_untouched = touched.len < total;
+    b_was_queued = get_bool(part.in_queue, b, false);
+    base_init = part.class_init[b] else #outOfBounds -> zero_digest();
+    // Park classes[b] before swap-removing touched nodes so cls_b0 stays RC == 1.
+    classes_parked = set_int_list(part.classes, b, empty_ints());
+    (cls_b_rem, pic1) = detach_touched(cls_b0, part.pos_in_class, touched);
+    classes1 = set_int_list(classes_parked, b, cls_b_rem);
+    // Partition touched nodes into contiguous equal-signature runs and assign canonical class IDs.
+    (cof2, pic2, cls2, cin2, inq2, split_ids) = loop _run {
+      initial cursor = 0;
+      initial first_grp = true;
+      initial cof = part.class_of;
+      initial pic = pic1;
+      initial cls = classes1;
+      initial cin = part.class_init;
+      initial inq = part.in_queue;
+      initial sids: [int] = [b];
+      while cursor < touched.len;
+      sig = sig_val[get_int(touched, cursor, 0)] else #outOfBounds -> zsig;
+      reuse_b = !had_untouched && first_grp;
+      target_cid = if reuse_b then b else cls.len;
+      (next_cur, cof_r, pic_r, grp) = loop _m {
+        initial c = cursor;
+        initial cf = cof;
+        initial pi = pic;
+        initial g: [int] = [];
+        initial same = true;
+        while c < touched.len && same;
+        x = get_int(touched, c, 0);
+        sx = sig_val[x] else #outOfBounds -> zsig;
+        if sig_cmp(sx, sig) == 0 {
+          pi' = set_int(pi, x, g.len);
+          cf' = set_int(cf, x, target_cid);
+          g' = g.push(x);
+          c' = c + 1;
+        } else {
+          same' = false;
+        };
+        (c, cf, pi, g)
+      };
+      cursor' = next_cur;
+      first_grp' = false;
+      cof' = cof_r;
+      pic' = pic_r;
+      if reuse_b {
+        cls' = set_int_list(cls, b, grp);
+      } else {
+        cls' = cls.push(grp);
+        cin' = cin.push(base_init);
+        inq' = inq.push(false);
+        sids' = sids.push(target_cid);
+      };
+      (cof, pic, cls, cin, inq, sids)
+    };
+    part_next = part with {
+      class_of = cof2,
+      pos_in_class = pic2,
+      classes = cls2,
+      class_init = cin2,
+      in_queue = inq2,
+    };
+    enqueue_split_children(part_next, b, b_was_queued, split_ids)
+  }
+}
+
+/// Computes per-vertex signatures across all neighbors of [splitter_members] at epoch [ep].
+///
+/// ## Params
+/// - [splitter_members]: Member vertices of the active splitter class.
+/// - [in_adj]: Intra-SCC incoming edges per local vertex.
+/// - [out_adj]: Intra-SCC outgoing edge lists per local vertex.
+/// - [sig_ep0]: Owned signature epoch array.
+/// - [sig_val0]: Owned signature value array.
+/// - [ep]: Active refinement epoch.
+///
+/// ## Returns
+/// Tuple `(sig_ep, sig_val, touched_nodes)`.
+local collect_splitter_sigs(
+  splitter_members: [int],
+  in_adj: [SccInEdges],
+  out_adj: [[SccOutEdge]],
+  sig_ep0: [int],
+  sig_val0: [NodeSig],
+  ep: int,
+) -> ([int], [NodeSig], [int]) {
+  zsig = NodeSig(mask: 0, c0: 0, c1: 0);
+  def_in = SccInEdges(src0: -1, src1: -1);
+  def_out = SccOutEdge(dst: 0, slot: 0);
+  loop i {
+    initial sep = sig_ep0;
+    initial sval = sig_val0;
+    initial tnodes: [int] = [];
+    while i < splitter_members.len;
+    u = get_int(splitter_members, i, 0);
+    // Outgoing neighbors v of u: set incoming-slot bitmask bit (1 << slot).
+    outs = out_adj[u] else #outOfBounds -> empty_out_edges();
+    (sep1, sval1, tn1) = loop j {
+      initial se = sep;
+      initial sv = sval;
+      initial tn = tnodes;
+      while j < outs.len;
+      e = outs[j] else #outOfBounds -> def_out;
+      v = e.dst;
+      is_new = get_int(se, v, 0) != ep;
+      cur = if is_new { zsig } else { sv[v] else #outOfBounds -> zsig };
+      bit = if e.slot == 0 then 1 else 2;
+      nsig = cur with { mask = bitOr(cur.mask, bit) };
+      se' = if is_new { set_int(se, v, ep) } else { se };
+      sv' = set_node_sig(sv, v, nsig);
+      tn' = if is_new { tn.push(v) } else { tn };
+      (se, sv, tn)
+    };
+    // Incoming neighbors w of u: increment outgoing-to-splitter slot counter.
+    ins = in_adj[u] else #outOfBounds -> def_in;
+    (sep2, sval2, tn2) = if ins.src0 >= 0 { bump_in_sig(sep1, sval1, tn1, ins.src0, 0, ep) } else {
+      (sep1, sval1, tn1)
+    };
+    (sep3, sval3, tn3) = if ins.src1 >= 0 { bump_in_sig(sep2, sval2, tn2, ins.src1, 1, ep) } else {
+      (sep2, sval2, tn2)
+    };
+    sep' = sep3;
+    sval' = sval3;
+    tnodes' = tn3;
+    (sep, sval, tnodes)
+  }
+}
+
+/// Runs canonical Hopcroft 1-WL partition refinement on [part0] to fixed point in $O((V + E) \log V)$ time.
+///
+/// ## Params
+/// - [part0]: Initial [PartitionState] built by [partition_from_init].
+/// - [in_adj]: Intra-SCC incoming edges per local vertex.
+/// - [out_adj]: Intra-SCC outgoing edge lists per local vertex.
+///
+/// ## Returns
+/// Stabilized canonical [PartitionState].
+partition_refine(part0: PartitionState, in_adj: [SccInEdges], out_adj: [[SccOutEdge]]) -> PartitionState {
+  k = part0.class_of.len;
+  loop _iter {
+    initial part = part0;
+    initial sig_ep = fill_ints(k, 0);
+    initial sig_val = fill_zero_sigs(k);
+    initial cls_ep = fill_ints(k, 0);
+    initial cls_bidx = fill_ints(k, 0);
+    initial ep = 0;
+    initial running = true;
+    while running;
+    match min_heap_pop(part.queue) {
+      #empty -> {
+        running' = false;
+      },
+      #some((q_rest, splitter)) -> {
+        ep_next = ep + 1;
+        part_pop = part with { queue = q_rest, in_queue = set_bool(part.in_queue, splitter, false) };
+        sp_members = part_pop.classes[splitter] else #outOfBounds -> empty_ints();
+        (sep1, sval1, tnodes) = collect_splitter_sigs(sp_members, in_adj, out_adj, sig_ep, sig_val, ep_next);
+        // Group touched nodes by current class ID and sort touched class IDs ascending.
+        (cep1, cbidx1, tids, tbuckets) = loop i {
+          initial ce = cls_ep;
+          initial cb = cls_bidx;
+          initial ids: [int] = [];
+          initial bks: [[int]] = [];
+          while i < tnodes.len;
+          x = get_int(tnodes, i, 0);
+          b = get_int(part_pop.class_of, x, 0);
+          if get_int(ce, b, 0) != ep_next {
+            bidx = bks.len;
+            ce' = set_int(ce, b, ep_next);
+            cb' = set_int(cb, b, bidx);
+            ids' = ids.push(b);
+            bks' = bks.push([x]);
+          } else {
+            bidx = get_int(cb, b, 0);
+            cur_b = bks[bidx] else #outOfBounds -> empty_ints();
+            bks_p = set_int_list(bks, bidx, empty_ints());
+            bks' = set_int_list(bks_p, bidx, cur_b.push(x));
+          };
+          (ce, cb, ids, bks)
+        };
+        sorted_ids = sort_ints(tids);
+        // Split each touched class in strictly ascending class ID order.
+        part_after = loop i {
+          initial pt = part_pop;
+          while i < sorted_ids.len;
+          b = get_int(sorted_ids, i, 0);
+          bidx = get_int(cbidx1, b, 0);
+          members = tbuckets[bidx] else #outOfBounds -> empty_ints();
+          pt' = split_class(pt, b, members, sval1);
+          pt
+        };
+        part' = part_after;
+        sig_ep' = sep1;
+        sig_val' = sval1;
+        cls_ep' = cep1;
+        cls_bidx' = cbidx1;
+        ep' = ep_next;
+      },
+    };
+    part
+  }
+}

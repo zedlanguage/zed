@@ -1,0 +1,318 @@
+//! Iterative $O(V + E)$ state-type queries, callable/SCC indexing, and `LoadParam` canonicalization helpers
+//! for port-linearity validation.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/state_graph.rs (`type_has_state`, `is_state_value_ty`,
+//! `is_concrete_non_state`, `is_non_token_output`, `CallableIndex`).
+
+import zir.validate_ports.state_graph_dfs.{OuterLamRef, collect_escape_and_outer_lam_refs};
+
+import zir.validate_ports.state_graph_ext.{
+  CallableInfo,
+  build_callable_sccs,
+  collect_callable_regions,
+  node_get,
+  resolve_known_lambda,
+  value_get,
+};
+
+import ds.id.{fill_ints, set_int};
+
+import ds.scc.{SccResult};
+
+import intern.interner.{sym_id};
+
+import zir.arr.{OptInt, fill_opt_ints, get_int, set_opt_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.ir.{ZirModule};
+
+import zir.hash.util.{default_func_def, default_node, default_region};
+
+import zir.ir_ops.{ApplyTarget};
+
+/// Returns `true` iff [ty] contains `#state(_)` anywhere inside its type tree (iteratively, zero recursion),
+/// mirroring `state_graph::type_has_state`.
+///
+/// ## Params
+/// - [ty]: Root `ZirType` to inspect.
+///
+/// ## Returns
+/// `true` iff `#state(_)` occurs anywhere inside [ty].
+type_has_state(ty: ZirType) -> bool = match ty {
+  #state(_) -> true,
+  (#unknown | #unit | #bool | #int | #rat | #f64 | #f32 | #str | #bytes | #atomAny | #atomSym(_)) -> false,
+  _ -> {
+    empty_stk: [ZirType] = [];
+    loop _step {
+      initial stk: [ZirType] = [ty];
+      initial .hit = false;
+      while stk.len > 0 && !hit;
+      (rest, cur) = stk.pop() else #empty -> (empty_stk, #unknown);
+      match cur {
+        #state(_) -> {
+          hit' = true;
+          stk' = rest;
+        },
+        (#array(inner) | #set(inner) | #range(inner)) -> {
+          stk' = rest.push(inner);
+        },
+        #map(k, v) -> {
+          stk' = rest.push(k).push(v);
+        },
+        (#tuple(elems) | #union(elems)) -> {
+          stk' = rest.concat(elems);
+        },
+        #record(fields) -> {
+          stk' = push_record_field_tys(rest, fields);
+        },
+        #func(params, results) -> {
+          stk' = rest.concat(params).concat(results);
+        },
+        _ -> {
+          stk' = rest;
+        },
+      };
+    }.hit
+  },
+};
+
+/// Appends every field type in [fields] onto type worklist [stk].
+///
+/// ## Params
+/// - [stk]: Active `ZirType` worklist.
+/// - [fields]: Record field descriptors to push.
+///
+/// ## Returns
+/// Extended `ZirType` worklist.
+local push_record_field_tys(stk: [ZirType], fields: [ZirRecordField]) -> [ZirType] {
+  loop i {
+    initial .out = stk;
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unknown);
+    out' = out.push(f.ty);
+  }.out
+}
+
+/// Returns `true` iff a runtime value of type [ty] is directly a linear `#state(_)` token or a `#union`
+/// containing one, mirroring `state_graph::is_state_value_ty`.
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` iff [ty] is `#state(_)` or a (possibly nested) `#union` containing `#state(_)`.
+is_state_value_ty(ty: ZirType) -> bool = match ty {
+  #state(_) -> true,
+  #union(top) -> {
+    empty_stk: [ZirType] = [];
+    loop _step {
+      initial stk: [ZirType] = top;
+      initial .hit = false;
+      while stk.len > 0 && !hit;
+      (rest, cur) = stk.pop() else #empty -> (empty_stk, #unknown);
+      match cur {
+        #state(_) -> {
+          hit' = true;
+          stk' = rest;
+        },
+        #union(elems) -> {
+          stk' = rest.concat(elems);
+        },
+        _ -> {
+          stk' = rest;
+        },
+      };
+    }.hit
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff [ty] is a concrete non-state type (neither `#unknown` nor a direct/`#union`-wrapped
+/// `#state(_)`), mirroring `state_graph::is_concrete_non_state`.
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` iff [ty] is concrete and cannot directly hold a linear state token.
+is_concrete_non_state(ty: ZirType) -> bool = match ty { #unknown -> false, _ -> !is_state_value_ty(ty) };
+
+/// Returns `true` iff output [slot] of [nid] can never be a linear state token (`#prim`, `#lambda`,
+/// `#constVal`, or a `#portCall` data result), mirroring `state_graph::is_non_token_output`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [nid]: Producer `NodeId`.
+/// - [slot]: Zero-based output slot index.
+///
+/// ## Returns
+/// `true` iff output [slot] is a non-token origin.
+is_non_token_output(m: ZirModule, nid: NodeId, slot: int) -> bool = match node_get(m, nid) {
+  #none -> false,
+  #some(nd) -> match nd.kind {
+    #prim(_) -> true,
+    #lambda(_, _, _) -> true,
+    #constVal(_) -> true,
+    #portCall(_, op) -> {
+      state_slot = match op { #read -> 1, _ -> 0 };
+      slot != state_slot
+    },
+    _ -> false,
+  },
+};
+
+/// Module-wide $O(V + E)$ callable index, Tarjan SCC call-graph order, escaping-lambda flags, and
+/// DFS-interval outer-lambda references mirroring `state_graph::CallableIndex`.
+///
+/// ## Fields
+/// - [callables]: Dense table of top-level functions followed by `#lambda` callables.
+/// - [lambda_callable]: Mapping `node_id -> callable_idx` (`-1` for non-lambda nodes).
+/// - [region_lambda_cap_off]: Capture parameter offset per region (`#none` for non-lambda regions).
+/// - [callable_regions]: Per-callable post-order region lists (excluding nested lambdas).
+/// - [lambda_escapes]: Per-node escaping flag for `#lambda` nodes.
+/// - [callable_outer_lam_refs]: Map `def_callable_idx -> [OuterLamRef]`.
+/// - [sccs]: Reverse-topological Tarjan `SccResult` over all callables.
+struct CallableIndex {
+  callables: [CallableInfo],
+  lambda_callable: [int],
+  region_lambda_cap_off: [OptInt],
+  callable_regions: [[RegionId]],
+  lambda_escapes: [bool],
+  callable_outer_lam_refs: Map(int, [OuterLamRef]),
+  sccs: SccResult,
+}
+
+/// Default [CallableInfo] used as the fallback of bounds-checked callable lookups.
+///
+/// ## Returns
+/// [CallableInfo] with body `-1`, zero counts, and no owning lambda.
+empty_callable_info() -> CallableInfo = CallableInfo(
+  body: -1,
+  call_param_count: 0,
+  result_count: 0,
+  owner_lambda: #none,
+);
+
+/// Builds the module-wide [CallableIndex] in strictly $O(V + E)$ time, mirroring `CallableIndex::build`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Populated [CallableIndex].
+callable_index_build(m: ZirModule) -> CallableIndex {
+  // Register every top-level function as callables 0..m.funcs.len.
+  c0 = loop fid {
+    initial .acc: [CallableInfo] = [];
+    while fid < m.funcs.len;
+    fd = m.funcs[fid] else #outOfBounds -> default_func_def();
+    reg = m.regions[fd.body] else #outOfBounds -> default_region();
+    acc' = acc.push(
+      CallableInfo(
+        body: fd.body,
+        call_param_count: reg.params.len,
+        result_count: reg.results.len,
+        owner_lambda: #none,
+      ),
+    );
+  }.acc;
+  // Register every #lambda node and record its body capture offset.
+  (callables, lambda_callable, region_lambda_cap_off) = loop nid {
+    initial cs = c0;
+    initial lc = fill_ints(m.nodes.len, -1);
+    initial rco = fill_opt_ints(m.regions.len);
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> default_node();
+    (cs2, lc2, rco2) = match nd.kind {
+      #lambda(body, param_count, result_count) -> {
+        cid = cs.len;
+        (
+          cs.push(
+            CallableInfo(body:, call_param_count: param_count, result_count:, owner_lambda: #some(nid)),
+          ),
+          set_int(lc, nid, cid),
+          set_opt_int(rco, body, #some(param_count)),
+        )
+      },
+      _ -> (cs, lc, rco),
+    };
+    cs' = cs2;
+    lc' = lc2;
+    rco' = rco2;
+    (cs, lc, rco)
+  };
+  // Collect each callable's post-order regions (stopping at nested #lambda boundaries).
+  callable_regions = loop cid {
+    initial .out: [[RegionId]] = [];
+    while cid < callables.len;
+    info = callables[cid] else #outOfBounds -> empty_callable_info();
+    out' = out.push(collect_callable_regions(m, info.body));
+  }.out;
+  (lambda_escapes, callable_outer_lam_refs) = collect_escape_and_outer_lam_refs(m, lambda_callable);
+  sccs = build_callable_sccs(m, callables.len, callable_regions, lambda_callable);
+  CallableIndex(
+    callables:,
+    lambda_callable:,
+    region_lambda_cap_off:,
+    callable_regions:,
+    lambda_escapes:,
+    callable_outer_lam_refs:,
+    sccs:,
+  )
+}
+
+/// Returns `true` strictly for capture parameters (`index >= param_count`) of a `#lambda` body region,
+/// mirroring `CallableIndex::is_lambda_capture_val`.
+///
+/// ## Params
+/// - [idx]: Built [CallableIndex].
+/// - [m]: Target `ZirModule`.
+/// - [vid]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` iff [vid] is a lambda capture parameter.
+callable_is_lambda_capture_val(idx: CallableIndex, m: ZirModule, vid: ValueId) -> bool = match value_get(
+  m,
+  vid,
+) {
+  #none -> false,
+  #some(vdef) -> match vdef.origin {
+    #regionParam(rid, slot) -> {
+      cap: OptInt = idx.region_lambda_cap_off[rid] else #outOfBounds -> #none;
+      match cap { #some(cap_off) -> slot >= cap_off, #none -> false }
+    },
+    _ -> false,
+  },
+};
+
+/// Resolves an `#apply` target to its statically known callable index, mirroring
+/// `CallableIndex::resolve_apply_callable`.
+///
+/// ## Params
+/// - [idx]: Built [CallableIndex].
+/// - [m]: Target `ZirModule`.
+/// - [target]: Direct or indirect `ApplyTarget`.
+/// - [ins]: Input values of the `#apply` node.
+///
+/// ## Returns
+/// `#some(callable_idx)` when statically resolvable, else `#none`.
+callable_index_resolve_apply_callable(
+  idx: CallableIndex,
+  m: ZirModule,
+  target: ApplyTarget,
+  ins: [ValueId],
+) -> #none | #some(int) = match target {
+  #direct(fid) -> #some(fid),
+  #indirect -> if ins.len == 0 { #none } else {
+    match resolve_known_lambda(m, get_int(ins, 0, -1)) {
+      #none -> #none,
+      #some(kl) -> {
+        cid = get_int(idx.lambda_callable, kl.node, -1);
+        if cid >= 0 then #some(cid) else #none
+      },
+    }
+  },
+};

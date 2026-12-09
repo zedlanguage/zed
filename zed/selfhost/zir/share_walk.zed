@@ -1,0 +1,201 @@
+//! Top-down walk of the share region forest (`walk_region_forest` of the Rust `share_graph.rs`).
+//!
+//! Mirrors: crates/zed-zir/src/share_graph.rs
+//!
+//! Split from `zir.share_graph_walk` to keep each unit under 500 lines.
+
+import zir.ir.{ZirModule, zir_node_outputs};
+
+import zir.ir_ops.{OptRegionId};
+
+import zir.share_graph_walk.{
+  ChildRegionEdge,
+  OptFuncId,
+  OptLambdaIdx,
+  OptNodeId,
+  OptParOwner,
+  RegionForest,
+  ShareLambdaInfo,
+  WalkResult,
+};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Builds `n` copies of `#none` for an optional-id array.
+///
+/// ## Params
+/// - [n]: Length.
+///
+/// ## Returns
+/// The array.
+local none_ids(n: int) -> [#none | #some(int)] = loop i {
+  initial out: [#none | #some(int)] = [];
+  while i < n;
+  out' = out.push(#none);
+  out
+};
+
+/// Builds `n` copies of `#none` for the boundary-owner array.
+///
+/// ## Params
+/// - [n]: Length.
+///
+/// ## Returns
+/// The array.
+local none_owners(n: int) -> [OptParOwner] = loop i {
+  initial out: [OptParOwner] = [];
+  while i < n;
+  out' = out.push(#none);
+  out
+};
+
+/// Seeds the walk with every region that has no parent, in index order.
+///
+/// ## Params
+/// - [forest]: Collected forest.
+/// - [r_count]: Region count.
+///
+/// ## Returns
+/// `(stack, nearest_par_boundary, region_parallel, region_func)` after seeding.
+local seed_walk(forest: RegionForest, r_count: int) -> (
+  [RegionId],
+  [OptRegionId],
+  [bool],
+  [OptFuncId],
+) = loop r {
+  initial stack: [RegionId] = [];
+  initial nearest: [OptRegionId] = none_ids(r_count);
+  initial par = fill_bools(r_count, false);
+  initial func: [OptFuncId] = none_ids(r_count);
+  while r < r_count;
+  if !get_bool(forest.has_parent, r, true) {
+    if get_bool(forest.is_par_boundary, r, false) {
+      nearest' = nearest.set(r, #some(r)) else #outOfBounds -> nearest;
+      par' = set_bool(par, r, true);
+    };
+    owner: OptFuncId = forest.region_owner_func[r] else #outOfBounds -> #none;
+    func' = func.set(r, owner) else #outOfBounds -> func;
+    stack' = stack.push(r);
+  };
+  (stack, nearest, par, func)
+};
+
+/// Lambda bookkeeping for one child edge: a `Lambda` edge opens a new lambda one level deeper, any other edge
+/// inherits the parent's lambda and depth.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [e]: Child edge.
+/// - [p_lam]: Parent region's lambda.
+/// - [p_depth]: Parent region's lambda depth.
+/// - [next_id]: Index the new lambda record would get.
+///
+/// ## Returns
+/// `(child lambda, child depth, new lambda record if any)`.
+local edge_lambda(m: ZirModule, e: ChildRegionEdge, p_lam: OptLambdaIdx, p_depth: int, next_id: int) -> (
+  OptLambdaIdx,
+  int,
+  #none | #some(ShareLambdaInfo),
+) = match e.lam_owner {
+  #some(ln) -> {
+    val: #none | #some(ValueId) = match zir_node_outputs(m, ln) {
+      #some(outs) -> match outs[0] { #outOfBounds -> #none, v -> #some(v) },
+      #none -> #none,
+    };
+    depth = p_depth + 1;
+    (#some(next_id), depth, #some(ShareLambdaInfo(node: ln, val:, parent: p_lam, depth:)))
+  },
+  #none -> (p_lam, p_depth, #none),
+};
+
+/// Walks the region forest top-down from every parentless region, propagating parallel boundaries, lambda
+/// nesting, enclosing `ElseHandle` nodes, and owning functions to each child region.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [forest]: Collected forest.
+///
+/// ## Returns
+/// The [WalkResult].
+walk_region_forest(m: ZirModule, forest: RegionForest) -> WalkResult {
+  r_count = m.regions.len;
+  (stack0, nearest0, par0, func0) = seed_walk(forest, r_count);
+  empty_r: [RegionId] = [];
+  // Each step either pops the next region (cursor exhausted) or handles child edge `k` of region `p`.
+  (_, nearest, parent_pb, owner, reg_lam, lam_depth, lambdas, enc_else, reg_par, reg_func) = loop {
+    initial stack = stack0;
+    initial p = 0;
+    initial k = 0;
+    initial k_end = 0;
+    initial nearest = nearest0;
+    initial parent_pb: [OptRegionId] = none_ids(r_count);
+    initial owner = none_owners(r_count);
+    initial reg_lam: [OptLambdaIdx] = none_ids(r_count);
+    initial lam_depth = fill_ints(r_count, 0);
+    initial lambdas: [ShareLambdaInfo] = [];
+    initial enc_else: [OptNodeId] = none_ids(r_count);
+    initial reg_par = par0;
+    initial reg_func = func0;
+    while k < k_end || stack.len > 0;
+    if k >= k_end {
+      (st0, r) = stack.pop() else #empty -> (empty_r, 0);
+      stack' = st0;
+      p' = r;
+      k' = get_int(forest.child_start, r, 0);
+      k_end' = get_int(forest.child_start, r + 1, 0);
+    } else {
+      k' = k + 1;
+      e = forest.children[k]
+        else #outOfBounds -> ChildRegionEdge(
+          child: -1,
+          lam_owner: #none,
+          else_owner: #none,
+          par_bool_owner: #none,
+          is_par_edge: false,
+        );
+      c = e.child;
+      if c >= 0 && c < r_count {
+        near_p: OptRegionId = nearest[p] else #outOfBounds -> #none;
+        is_b = get_bool(forest.is_par_boundary, c, false) || e.is_par_edge;
+        boundary: OptRegionId = if is_b then #some(c) else near_p;
+        if is_b {
+          parent_pb' = parent_pb.set(c, near_p) else #outOfBounds -> parent_pb;
+          owner' = match e.par_bool_owner {
+            #some(pb) -> owner.set(c, #some(p, pb)) else #outOfBounds -> owner,
+            #none -> owner,
+          };
+        };
+        nearest' = nearest.set(c, boundary) else #outOfBounds -> nearest;
+        on_b = match boundary { #some(_) -> true, #none -> false };
+        reg_par' = set_bool(reg_par, c, get_bool(reg_par, p, false) || on_b);
+        p_lam: OptLambdaIdx = reg_lam[p] else #outOfBounds -> #none;
+        (c_lam, c_depth, rec) = edge_lambda(m, e, p_lam, get_int(lam_depth, p, 0), lambdas.len);
+        reg_lam' = reg_lam.set(c, c_lam) else #outOfBounds -> reg_lam;
+        lam_depth' = set_int(lam_depth, c, c_depth);
+        lambdas' = match rec { #some(info) -> lambdas.push(info), #none -> lambdas };
+        p_else: OptNodeId = enc_else[p] else #outOfBounds -> #none;
+        c_else: OptNodeId = match e.else_owner { #some(en) -> #some(en), #none -> p_else };
+        enc_else' = enc_else.set(c, c_else) else #outOfBounds -> enc_else;
+        p_func: OptFuncId = reg_func[p] else #outOfBounds -> #none;
+        reg_func' = reg_func.set(c, p_func) else #outOfBounds -> reg_func;
+        stack' = stack.push(c);
+      };
+    };
+    (stack, nearest, parent_pb, owner, reg_lam, lam_depth, lambdas, enc_else, reg_par, reg_func)
+  };
+  WalkResult(
+    nearest_par_boundary: nearest,
+    parent_par_boundary: parent_pb,
+    par_boundary_owner: owner,
+    region_lambda: reg_lam,
+    lambda_depth: lam_depth,
+    lambdas:,
+    enclosing_else: enc_else,
+    region_parallel: reg_par,
+    region_func: reg_func,
+  )
+}

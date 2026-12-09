@@ -1,0 +1,456 @@
+//! Binary encoders, decoders, and diagnostic formatting for all 17 [StreamStageKind](stream_ir.zed) variants
+//! (`zed/selfhost/zir/stream_ir_codec_kind.zed`).
+//!
+//! Mirrors the stage-kind encode/decode helpers of `crates/zed-zir/src/stream_ir_codec.rs` and the
+//! `StreamIrError` `Display` formatting of `crates/zed-zir/src/stream_ir.rs` byte-for-byte.
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir_codec.rs
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_read_bool,
+  bin_reader_read_count,
+  bin_reader_read_i64,
+  bin_reader_read_u16,
+  bin_reader_read_u32,
+  bin_reader_read_u8,
+};
+
+import zir.codec_bin_wire.{write_len, write_u16, write_u32, write_u64};
+
+import num.error.{int_dec_str};
+
+import zir.error.{CodecError};
+
+import zir.stream_ir.{
+  OptTerminalFold,
+  StageArrangementInfo,
+  StageFlatMapInfo,
+  StageFusedInfo,
+  StageJoinInfo,
+  StageMapInfo,
+  StageWindowInfo,
+  StreamIrError,
+  StreamStageId,
+  StreamStageKind,
+};
+
+import zir.stream_ir_codec_ops.{
+  read_effect,
+  read_fold_op,
+  read_inv,
+  read_key_extractor,
+  read_map_op,
+  read_order,
+  read_pred_op,
+  read_witness,
+  write_effect,
+  write_fold_op,
+  write_inv,
+  write_key_extractor,
+  write_map_op,
+  write_order,
+  write_pred_op,
+  write_witness,
+};
+
+import zir.stream_ir_ops.{FusedChainStep, FusedTerminalFold};
+
+/// Formats [err] identically to Rust `StreamIrError`'s `Display` implementation.
+///
+/// ## Params
+/// - [err]: Structural [StreamIrError](stream_ir.zed) value.
+///
+/// ## Returns
+/// Canonical human-readable diagnostic string.
+format_stream_ir_error(err: StreamIrError) -> Utf8String = match err {
+  #stageIdMismatch(index, found) -> "stage id mismatch at index "
+    ++ int_dec_str(index)
+    ++ ": found StreamStageId("
+    ++ int_dec_str(found)
+    ++ ")",
+  #invalidStageInput(stage, input) -> "stage "
+    ++ int_dec_str(stage)
+    ++ " references invalid input "
+    ++ int_dec_str(input),
+  #invalidOutput(stage) -> "plan output references out-of-bounds stage " ++ int_dec_str(stage),
+  #invalidStageConfig(stage, reason) -> "invalid stage "
+    ++ int_dec_str(stage)
+    ++ " configuration: "
+    ++ reason,
+  #zeroDelayCycle(stage) -> "stream plan contains a zero-delay directed cycle through stage "
+    ++ int_dec_str(stage),
+};
+
+/// Encodes all 17 [StreamStageKind](stream_ir.zed) variants (`0..=16`) onto [out].
+///
+/// ## Params
+/// - [out]: Owned byte buffer.
+/// - [kind]: Concrete [StreamStageKind](stream_ir.zed).
+///
+/// ## Returns
+/// Extended byte buffer.
+write_stage_kind(out: [int], kind: StreamStageKind) -> [int] = match kind {
+  #source(source_id, init_d) -> write_u32(out.push(0), source_id).push(if init_d then 1 else 0),
+  #map(m) -> write_witness(
+    write_inv(write_map_op(write_u32(out.push(1), m.input), m.op), m.invertibility),
+    m.witness,
+  ),
+  #whereFilter(input, pred) -> write_pred_op(write_u32(out.push(2), input), pred),
+  #flatMap(fm) -> {
+    o1 = write_u32(out.push(3), fm.input);
+    o2 = if fm.fanout_bound < 0 { o1.push(0) } else { write_u32(o1.push(1), fm.fanout_bound) };
+    write_map_op(o2, fm.op)
+  },
+  #distinct(input) -> write_u32(out.push(4), input),
+  #delay(input, depth) -> write_u32(write_u32(out.push(5), input), depth),
+  #integrate(input) -> write_u32(out.push(6), input),
+  #differentiate(input) -> write_u32(out.push(7), input),
+  _ -> write_stage_kind_hi(out, kind),
+};
+
+/// Encodes high-tag [StreamStageKind](stream_ir.zed) variants (`8..=16`) onto [out].
+///
+/// ## Params
+/// - [out]: Owned byte buffer.
+/// - [kind]: Concrete [StreamStageKind](stream_ir.zed).
+///
+/// ## Returns
+/// Extended byte buffer.
+local write_stage_kind_hi(out: [int], kind: StreamStageKind) -> [int] = match kind {
+  #arrangement(a) -> write_u16(
+    write_order(write_key_extractor(write_u32(out.push(8), a.input), a.key_extractor), a.order),
+    a.scope,
+  ),
+  #streamJoin(j) -> write_u32(write_u32(out.push(9), j.left), j.right).push(
+    if j.one_sided_left_ephemeral then 1 else 0,
+  ),
+  #streamSemijoin(j) -> write_u32(write_u32(out.push(10), j.left), j.right).push(
+    if j.one_sided_left_ephemeral then 1 else 0,
+  ),
+  #tumblingWindow(w) -> write_u64(write_u64(write_u32(out.push(11), w.input), w.width), w.allowed_lateness),
+  #fold(input, op) -> write_fold_op(write_u32(out.push(12), input), op),
+  #fusedPushPull(f) -> write_fused_stage_kind(out, f.input, f.steps, f.terminal_fold),
+  #enterScope(input, inner_scope) -> write_u16(write_u32(out.push(14), input), inner_scope),
+  #leaveScope(input) -> write_u32(out.push(15), input),
+  #nestedFixFeedback(input, step_inc) -> write_u32(write_u32(out.push(16), input), step_inc),
+  _ -> out,
+};
+
+/// Encodes a `#fusedPushPull` stage payload (tag `13`) onto [out].
+///
+/// ## Params
+/// - [out]: Owned byte buffer.
+/// - [input]: Upstream stage ID.
+/// - [steps]: Ordered fused chain steps.
+/// - [terminal_fold]: Optional fused terminal fold.
+///
+/// ## Returns
+/// Extended byte buffer.
+local write_fused_stage_kind(
+  out: [int],
+  input: StreamStageId,
+  steps: [FusedChainStep],
+  terminal_fold: OptTerminalFold,
+) -> [int] {
+  o0 = write_len(write_u32(out.push(13), input), steps.len);
+  // Encode each fused Map/Where step with its tag, operator, and effect.
+  o1 = loop i {
+    initial buf = o0;
+    while i < steps.len;
+    step = steps[i] else #outOfBounds -> #whereStep(#alwaysTrue, #pure);
+    buf' = match step {
+      #mapStep(op, eff) -> write_effect(write_map_op(buf.push(0), op), eff),
+      #whereStep(pred, eff) -> write_effect(write_pred_op(buf.push(1), pred), eff),
+    };
+    buf
+  };
+  match terminal_fold {
+    #none -> o1.push(0),
+    #some(f) -> write_effect(write_fold_op(o1.push(1), f.op), f.effect),
+  }
+}
+
+/// Decodes an optional `u32` (`0` -> `-1`, `1` -> `u32`), mirroring `BinReader::read_opt_u32`.
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, val_or_neg1))` or `#err(CodecError)`.
+local read_opt_u32(r: BinReader) -> #ok((BinReader, int)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> #ok((r1, -1)),
+      1 -> match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, v) -> #ok((r2, v)) },
+      _ -> #err(#unknownTag(off, "option", tag)),
+    },
+  }
+}
+
+/// Decodes a [StreamStageKind](stream_ir.zed) discriminant and payload (tags `0..=16`) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, stage_kind))` or `#err(CodecError)`.
+read_stage_kind(r: BinReader) -> #ok((BinReader, StreamStageKind)) | #err(CodecError) {
+  off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> match bin_reader_read_u32(r1) {
+        #err(e) -> #err(e),
+        (r2, sid) -> match bin_reader_read_bool(r2) {
+          #err(e) -> #err(e),
+          (r3, d) -> #ok((r3, #source(sid, d))),
+        },
+      },
+      1 -> read_map_stage(r1),
+      2 -> match bin_reader_read_u32(r1) {
+        #err(e) -> #err(e),
+        (r2, inp) -> match read_pred_op(r2) {
+          #err(e) -> #err(e),
+          #ok((r3, pred)) -> #ok((r3, #whereFilter(inp, pred))),
+        },
+      },
+      3 -> read_flat_map_stage(r1),
+      4 -> match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, inp) -> #ok((r2, #distinct(inp))) },
+      5 -> match bin_reader_read_u32(r1) {
+        #err(e) -> #err(e),
+        (r2, inp) -> match bin_reader_read_u32(r2) {
+          #err(e) -> #err(e),
+          (r3, d) -> #ok((r3, #delay(inp, d))),
+        },
+      },
+      6 -> match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, inp) -> #ok((r2, #integrate(inp))) },
+      7 -> match bin_reader_read_u32(r1) { #err(e) -> #err(e), (r2, inp) -> #ok((r2, #differentiate(inp))) },
+      _ -> read_stage_kind_hi(r1, tag, off),
+    },
+  }
+}
+
+/// Decodes a `#map` stage payload (tag `1`) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader` positioned after tag byte `1`.
+///
+/// ## Returns
+/// `#ok((next_reader, #map(...)))` or `#err(CodecError)`.
+local read_map_stage(r: BinReader) -> #ok((BinReader, StreamStageKind))
+  | #err(CodecError) = match bin_reader_read_u32(r) {
+  #err(e) -> #err(e),
+  (r1, input) -> match read_map_op(r1) {
+    #err(e) -> #err(e),
+    #ok((r2, op)) -> match read_inv(r2) {
+      #err(e) -> #err(e),
+      #ok((r3, invertibility)) -> match read_witness(r3) {
+        #err(e) -> #err(e),
+        #ok((r4, witness)) -> #ok((r4, #map(StageMapInfo(input:, op:, invertibility:, witness:)))),
+      },
+    },
+  },
+};
+
+/// Decodes a `#flatMap` stage payload (tag `3`) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader` positioned after tag byte `3`.
+///
+/// ## Returns
+/// `#ok((next_reader, #flatMap(...)))` or `#err(CodecError)`.
+local read_flat_map_stage(r: BinReader) -> #ok((BinReader, StreamStageKind))
+  | #err(CodecError) = match bin_reader_read_u32(r) {
+  #err(e) -> #err(e),
+  (r1, input) -> match read_opt_u32(r1) {
+    #err(e) -> #err(e),
+    #ok((r2, fanout_bound)) -> match read_map_op(r2) {
+      #err(e) -> #err(e),
+      #ok((r3, op)) -> #ok((r3, #flatMap(StageFlatMapInfo(input:, fanout_bound:, op:)))),
+    },
+  },
+};
+
+/// Decodes a `#streamJoin` or `#streamSemijoin` stage payload from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader` positioned after tag `9` or `10`.
+/// - [is_semi]: `true` for `#streamSemijoin`, `false` for `#streamJoin`.
+///
+/// ## Returns
+/// `#ok((next_reader, join_kind))` or `#err(CodecError)`.
+local read_join_stage(r: BinReader, is_semi: bool) -> #ok((BinReader, StreamStageKind))
+  | #err(CodecError) = match bin_reader_read_u32(r) {
+  #err(e) -> #err(e),
+  (r1, left) -> match bin_reader_read_u32(r1) {
+    #err(e) -> #err(e),
+    (r2, right) -> match bin_reader_read_bool(r2) {
+      #err(e) -> #err(e),
+      (r3, one_sided_left_ephemeral) -> {
+        info = StageJoinInfo(left:, right:, one_sided_left_ephemeral:);
+        #ok((r3, if is_semi then #streamSemijoin(info) else #streamJoin(info)))
+      },
+    },
+  },
+};
+
+/// Decodes high-tag [StreamStageKind](stream_ir.zed) payloads (`8..=16`) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader` positioned after [tag].
+/// - [tag]: Stage-kind discriminant byte.
+/// - [off]: Byte offset of [tag] for diagnostics.
+///
+/// ## Returns
+/// `#ok((next_reader, stage_kind))` or `#err(CodecError)`.
+local read_stage_kind_hi(r: BinReader, tag: int, off: int) -> #ok((BinReader, StreamStageKind))
+  | #err(CodecError) = match tag {
+  8 -> match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, input) -> match read_key_extractor(r1) {
+      #err(e) -> #err(e),
+      #ok((r2, key_extractor)) -> match read_order(r2) {
+        #err(e) -> #err(e),
+        #ok((r3, order)) -> match bin_reader_read_u16(r3) {
+          #err(e) -> #err(e),
+          (r4, scope) -> #ok(
+            (r4, #arrangement(StageArrangementInfo(input:, key_extractor:, order:, scope:))),
+          ),
+        },
+      },
+    },
+  },
+  9 -> read_join_stage(r, false),
+  10 -> read_join_stage(r, true),
+  11 -> match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, input) -> match bin_reader_read_i64(r1) {
+      #err(e) -> #err(e),
+      (r2, width) -> match bin_reader_read_i64(r2) {
+        #err(e) -> #err(e),
+        (r3, allowed_lateness) -> #ok(
+          (r3, #tumblingWindow(StageWindowInfo(input:, width:, allowed_lateness:))),
+        ),
+      },
+    },
+  },
+  12 -> match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, input) -> match read_fold_op(r1) {
+      #err(e) -> #err(e),
+      #ok((r2, op)) -> #ok((r2, #fold(input, op))),
+    },
+  },
+  13 -> read_fused_stage_kind(r),
+  14 -> match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, input) -> match bin_reader_read_u16(r1) {
+      #err(e) -> #err(e),
+      (r2, sc) -> #ok((r2, #enterScope(input, sc))),
+    },
+  },
+  15 -> match bin_reader_read_u32(r) { #err(e) -> #err(e), (r1, input) -> #ok((r1, #leaveScope(input))) },
+  16 -> match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, input) -> match bin_reader_read_u32(r1) {
+      #err(e) -> #err(e),
+      (r2, inc) -> #ok((r2, #nestedFixFeedback(input, inc))),
+    },
+  },
+  _ -> #err(#unknownTag(off, "stream_stage_kind", tag)),
+};
+
+/// Decodes one [FusedChainStep](stream_ir_ops.zed) (`0` = Map, `1` = Where) from [r].
+///
+/// ## Params
+/// - [r]: Active `BinReader`.
+///
+/// ## Returns
+/// `#ok((next_reader, step))` or `#err(CodecError)`.
+local read_fused_step(r: BinReader) -> #ok((BinReader, FusedChainStep)) | #err(CodecError) {
+  s_off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> match tag {
+      0 -> match read_map_op(r1) {
+        #err(e) -> #err(e),
+        #ok((r2, op)) -> match read_effect(r2) {
+          #err(e) -> #err(e),
+          #ok((r3, eff)) -> #ok((r3, #mapStep(op, eff))),
+        },
+      },
+      1 -> match read_pred_op(r1) {
+        #err(e) -> #err(e),
+        #ok((r2, pred)) -> match read_effect(r2) {
+          #err(e) -> #err(e),
+          #ok((r3, eff)) -> #ok((r3, #whereStep(pred, eff))),
+        },
+      },
+      _ -> #err(#unknownTag(s_off, "fused_chain_step", tag)),
+    },
+  }
+}
+
+/// Decodes a `#fusedPushPull` stage payload (tag `13`) from [r] with anti-OOM step count bounds.
+///
+/// ## Params
+/// - [r]: Active `BinReader` positioned after tag `13`.
+///
+/// ## Returns
+/// `#ok((next_reader, #fusedPushPull(...)))` or `#err(CodecError)`.
+local read_fused_stage_kind(r: BinReader) -> #ok((BinReader, StreamStageKind))
+  | #err(CodecError) = match bin_reader_read_u32(r) {
+  #err(e) -> #err(e),
+  (r1, input) -> match bin_reader_read_count(r1, 3) {
+    #err(e) -> #err(e),
+    (r2, count) -> {
+      // Decode `count` fused Map/Where chain steps sequentially.
+      (r_s, steps, err_s) = loop i {
+        initial cur_r = r2;
+        initial acc: [FusedChainStep] = [];
+        initial err: #none | #some(CodecError) = #none;
+        while i < count && match err { #none -> true, _ -> false };
+        match read_fused_step(cur_r) {
+          #err(e) -> {
+            err' = #some(e);
+          },
+          #ok((rn, st)) -> {
+            cur_r' = rn;
+            acc' = acc.push(st);
+          },
+        };
+        (cur_r, acc, err)
+      };
+      match err_s {
+        #some(e) -> #err(e),
+        #none -> {
+          f_off = r_s.pos;
+          match bin_reader_read_u8(r_s) {
+            #err(e) -> #err(e),
+            (r3, ftag) -> match ftag {
+              0 -> #ok((r3, #fusedPushPull(StageFusedInfo(input:, steps:, terminal_fold: #none)))),
+              1 -> match read_fold_op(r3) {
+                #err(e) -> #err(e),
+                #ok((r4, op)) -> match read_effect(r4) {
+                  #err(e) -> #err(e),
+                  #ok((r5, effect)) -> #ok(
+                    (
+                      r5,
+                      #fusedPushPull(
+                        StageFusedInfo(input:, steps:, terminal_fold: #some(FusedTerminalFold(op:, effect:))),
+                      ),
+                    ),
+                  ),
+                },
+              },
+              _ -> #err(#unknownTag(f_off, "opt_fused_fold", ftag)),
+            },
+          }
+        },
+      }
+    },
+  },
+};

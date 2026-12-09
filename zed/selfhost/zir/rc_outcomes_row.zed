@@ -1,0 +1,353 @@
+//! Iterative per-parameter 2-point row evaluator (`Present < Spent`) over RVSDG regions for §2.4.1
+//! outcome-conditioned argument restitution.
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes_row.rs
+//!
+//! Holds `eval_param_row_region`, `enter_param_region`, `non_result_node_spends`, and `eval_result_node_row`;
+//! the context, steps, and leaf/join step builders live in `rc_outcomes_row_steps`. An explicit work stack
+//! replaces native recursion, as in Rust.
+
+import intern.interner.{SymId};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{ValueDef, ZirModule, zir_const_val, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+import zir.rc_borrow.{borrow_plan_node_inputs};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_outcomes_join.{join_gamma_present, node_inputs_or_empty, value_live_after_node_in};
+
+import zir.rc_outcomes_join_else.{join_else_present};
+
+import zir.rc_outcomes_row_steps.{
+  RowEvalCtx,
+  RowStep,
+  eval_direct_apply_row,
+  eval_prim_result_row,
+  push_else_row_steps,
+  push_gamma_row_steps,
+  region_outer_mentions,
+};
+
+import zir.rc_restitute_plan.core.{modes_slot_owned};
+
+/// Evaluates the 2-point row of one formal parameter over [root_rid] with an explicit work stack.
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [root_rid]: Function body region.
+/// - [tracked_vid]: Formal parameter value.
+///
+/// ## Returns
+/// Every return atom tag on which [tracked_vid] is statically proven untouched (`Present`), sorted by `raw`.
+eval_param_row_region(ctx: RowEvalCtx, root_rid: RegionId, tracked_vid: ValueId) -> [SymId] {
+  empty_s: [SymId] = [];
+  empty_w: [RowStep] = [];
+  empty_r: [RegionId] = [];
+  done = loop {
+    initial .work: [RowStep] = [#enter(root_rid, tracked_vid)];
+    initial .results: [[SymId]] = [];
+    while work.len > 0;
+    (rest, step) = work.pop() else #empty -> (empty_w, #joinGamma(empty_r));
+    match step {
+      #enter(rid, vid) -> {
+        (w, r) = enter_param_region(ctx, rid, vid, rest, results);
+        work' = w;
+        results' = r;
+      },
+      #joinGamma(branches) -> {
+        (kept, br_present) = drain_tail(results, branches.len);
+        work' = rest;
+        results' = kept.push(join_gamma_present(ctx.region_atoms, branches, br_present));
+      },
+      #joinElse(j) -> {
+        count = 1 + j.arms.len + match j.default_arm { #some(_) -> 1, #none -> 0 };
+        (kept, parts) = drain_tail(results, count);
+        joined = join_else_present(
+          ctx.region_atoms,
+          j.body,
+          j.arms,
+          j.arm_uses,
+          j.default_arm,
+          j.def_uses,
+          parts,
+        );
+        work' = rest;
+        results' = kept.push(joined);
+      },
+    };
+  };
+  (_, last) = done.results.pop() else #empty -> (done.results, empty_s);
+  last
+}
+
+/// Removes the last `min(n, xs.len)` entries of [xs] (Rust `drain(len.saturating_sub(n)..)`).
+///
+/// ## Params
+/// - [xs]: Result stack.
+/// - [n]: Number of entries to remove.
+///
+/// ## Returns
+/// `(kept, drained)` with `drained` in stack order.
+local drain_tail(xs: [[SymId]], n: int) -> ([[SymId]], [[SymId]]) {
+  empty_s: [SymId] = [];
+  empty_xs: [[SymId]] = [];
+  popped = loop k {
+    initial .kept = xs;
+    initial .rev: [[SymId]] = [];
+    while k < n && kept.len > 0;
+    (rest, x) = kept.pop() else #empty -> (empty_xs, empty_s);
+    kept' = rest;
+    rev' = rev.push(x);
+  };
+  drained = loop k {
+    initial .acc: [[SymId]] = [];
+    while k < popped.rev.len;
+    x: [SymId] = popped.rev[popped.rev.len - 1 - k] else #outOfBounds -> empty_s;
+    acc' = acc.push(x);
+  }.acc;
+  (popped.kept, drained)
+}
+
+/// Evaluates region [rid] for tracked alias [vid], pushing either a result set or further steps.
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [rid]: Region id.
+/// - [vid]: Region-local alias of the tracked value.
+/// - [work]: Work stack.
+/// - [results]: Result stack.
+///
+/// ## Returns
+/// Updated `(work, results)`.
+local enter_param_region(
+  ctx: RowEvalCtx,
+  rid: RegionId,
+  vid: ValueId,
+  work: [RowStep],
+  results: [[SymId]],
+) -> ([RowStep], [[SymId]]) {
+  empty_s: [SymId] = [];
+  region = ctx.m.regions[rid] else #outOfBounds -> def_empty_region();
+  res = get_int(region.results, 0, -1);
+  def = ctx.m.values[res] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  bad = rid < 0
+    || rid >= ctx.m.regions.len
+    || region.results.len != 1
+    || res == vid
+    || res < 0
+    || res >= ctx.m.values.len;
+  res_nid = match def.origin {
+    #nodeOutput(nid, 0) -> nid,
+    #nodeOutput(_, _) -> -1,
+    #regionParam(_, _) -> -1,
+  };
+  if bad || res_nid < 0 || def.region != rid && !is_outer_atom_const(ctx.m, res_nid) {
+    (work, results.push(empty_s))
+  } else {
+    spends = loop i {
+      initial .hit = false;
+      while i < region.nodes.len && !hit;
+      nid = get_int(region.nodes, i, -1);
+      hit' = nid != res_nid && non_result_node_spends(ctx, rid, nid, vid);
+    }.hit;
+    if spends { (work, results.push(empty_s)) } else {
+      eval_result_node_row(ctx, rid, res_nid, vid, work, results)
+    }
+  }
+}
+
+/// Returns `true` when node [nid] is a `Const` of an atom (a result hoisted to an outer region).
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [nid]: Node id.
+///
+/// ## Returns
+/// `true` iff [nid] exists and is an atom constant.
+local is_outer_atom_const(m: ZirModule, nid: NodeId) -> bool {
+  nd = m.nodes[nid] else #outOfBounds -> def_empty_node();
+  nid >= 0
+    && nid < m.nodes.len
+    && match nd.kind {
+      #constVal(cid) -> match zir_const_val(m, cid) {
+        #some(#atom(_)) -> true,
+        #some(_) -> false,
+        #none -> false,
+      },
+      #prim(_) -> false,
+      #lambda(_, _, _) -> false,
+      #apply(_) -> false,
+      #gamma(_) -> false,
+      #parBool(_, _, _) -> false,
+      #parFork(_, _, _, _) -> false,
+      #dagSchedule(_, _, _) -> false,
+      #theta(_) -> false,
+      #elseHandle(_, _, _) -> false,
+      #portCall(_, _) -> false,
+      #loadParam(_) -> false,
+      #returnNode -> false,
+    }
+}
+
+/// Returns `true` when non-result node [nid] of [rid] consumes or captures [vid].
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [rid]: Enclosing region.
+/// - [nid]: Node id.
+/// - [vid]: Tracked alias.
+///
+/// ## Returns
+/// `true` iff [nid] spends [vid]; a missing node counts as spending.
+local non_result_node_spends(ctx: RowEvalCtx, rid: RegionId, nid: NodeId, vid: ValueId) -> bool {
+  if nid < 0 || nid >= ctx.m.nodes.len { true } else {
+    node = ctx.m.nodes[nid] else #outOfBounds -> def_empty_node();
+    inputs = node_inputs_or_empty(ctx.m, nid);
+    used = contains_int(inputs, vid);
+    match node.kind {
+      #prim(_) -> owned_use(ctx, nid, inputs, vid),
+      #apply(_) -> owned_use(ctx, nid, inputs, vid),
+      #loadParam(index) -> {
+        reg = ctx.m.regions[rid] else #outOfBounds -> def_empty_region();
+        index >= 0 && index < reg.params.len && get_int(reg.params, index, -1) == vid
+      },
+      #gamma(sp) -> used || pool_mentions(ctx, sp, vid),
+      #parBool(_, _, sp) -> used || pool_mentions(ctx, sp, vid),
+      #parFork(_, _, _, sp) -> used || pool_mentions(ctx, sp, vid),
+      #dagSchedule(_, sp, _) -> used || pool_mentions(ctx, sp, vid),
+      #elseHandle(body, arms, default_arm) -> used
+        || region_outer_mentions(ctx.liveness, body, vid)
+        || else_arms_mention(ctx, arms, vid)
+        || match default_arm { #some(d) -> region_outer_mentions(ctx.liveness, d, vid), #none -> false },
+      #lambda(body, _, _) -> used || region_outer_mentions(ctx.liveness, body, vid),
+      #theta(body) -> used || region_outer_mentions(ctx.liveness, body, vid),
+      #portCall(_, _) -> used,
+      #constVal(_) -> false,
+      #returnNode -> false,
+    }
+  }
+}
+
+/// Returns `true` when [vid] fills an owned input slot of [nid].
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [nid]: Node id.
+/// - [inputs]: Its inputs.
+/// - [vid]: Tracked alias.
+///
+/// ## Returns
+/// `true` iff some slot holding [vid] is `#owned`.
+local owned_use(ctx: RowEvalCtx, nid: NodeId, inputs: [ValueId], vid: ValueId) -> bool {
+  modes = borrow_plan_node_inputs(ctx.borrows, nid);
+  loop slot {
+    initial .hit = false;
+    while slot < inputs.len && !hit;
+    hit' = get_int(inputs, slot, -1) == vid && modes_slot_owned(modes, slot);
+  }.hit
+}
+
+/// Returns `true` when any region in pool span [sp] captures [vid].
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [sp]: Region pool span.
+/// - [vid]: Tracked alias.
+///
+/// ## Returns
+/// `true` iff some branch subtree uses [vid].
+local pool_mentions(ctx: RowEvalCtx, sp: IdSpan, vid: ValueId) -> bool {
+  empty_r: [RegionId] = [];
+  brs = match zir_region_pool_slice(ctx.m, sp) { #some(xs) -> xs, #none -> empty_r };
+  loop i {
+    initial .hit = false;
+    while i < brs.len && !hit;
+    hit' = region_outer_mentions(ctx.liveness, get_int(brs, i, -1), vid);
+  }.hit
+}
+
+/// Returns `true` when any handler arm in span [arms] captures [vid].
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [arms]: Handler arm pool span.
+/// - [vid]: Tracked alias.
+///
+/// ## Returns
+/// `true` iff some handler subtree uses [vid].
+local else_arms_mention(ctx: RowEvalCtx, arms: IdSpan, vid: ValueId) -> bool {
+  empty_a: [ElseArm] = [];
+  xs = match zir_else_arms(ctx.m, arms) { #some(a) -> a, #none -> empty_a };
+  loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    arm = xs[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
+    hit' = region_outer_mentions(ctx.liveness, arm.handler, vid);
+  }.hit
+}
+
+/// Evaluates the result node [res_nid] of [rid] for tracked alias [vid].
+///
+/// ## Params
+/// - [ctx]: Shared [RowEvalCtx].
+/// - [rid]: Region id.
+/// - [res_nid]: Result-producing node.
+/// - [vid]: Tracked alias.
+/// - [work]: Work stack.
+/// - [results]: Result stack.
+///
+/// ## Returns
+/// Updated `(work, results)`.
+local eval_result_node_row(
+  ctx: RowEvalCtx,
+  rid: RegionId,
+  res_nid: NodeId,
+  vid: ValueId,
+  work: [RowStep],
+  results: [[SymId]],
+) -> ([RowStep], [[SymId]]) {
+  empty_s: [SymId] = [];
+  node = ctx.m.nodes[res_nid] else #outOfBounds -> def_empty_node();
+  inputs = node_inputs_or_empty(ctx.m, res_nid);
+  is_leaf_atom = match node.kind { #constVal(_) -> true, #prim(#atomWrap(_)) -> true, _ -> false };
+  if res_nid < 0 || res_nid >= ctx.m.nodes.len { (work, results.push(empty_s)) } else if !is_leaf_atom
+    && value_live_after_node_in(ctx.m, ctx.liveness, rid, res_nid, vid) {
+    (work, results.push(empty_s))
+  } else {
+    match node.kind {
+      #constVal(cid) -> {
+        set = match zir_const_val(ctx.m, cid) {
+          #some(#atom(sym)) -> [sym],
+          #some(_) -> empty_s,
+          #none -> empty_s,
+        };
+        (work, results.push(set))
+      },
+      #prim(#atomWrap(sym)) -> (work, results.push(if contains_int(inputs, vid) { empty_s } else { [sym] })),
+      #prim(_) -> (work, results.push(eval_prim_result_row(ctx, res_nid, inputs, vid))),
+      #apply(#direct(callee)) -> (
+        work,
+        results.push(eval_direct_apply_row(ctx, res_nid, callee, inputs, vid)),
+      ),
+      #gamma(branches) -> push_gamma_row_steps(ctx, res_nid, branches, inputs, vid, work, results),
+      #elseHandle(body, arms, default_arm) -> push_else_row_steps(
+        ctx,
+        body,
+        arms,
+        default_arm,
+        inputs,
+        vid,
+        work,
+        results,
+      ),
+      _ -> (work, results.push(empty_s)),
+    }
+  }
+}

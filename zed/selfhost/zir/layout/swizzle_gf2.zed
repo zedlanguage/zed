@@ -1,0 +1,357 @@
+//! Mirrors: crates/zed-zir/src/layout/swizzle.rs
+//!
+//! Stack-only $O(W^2)$ $\mathrm{GF}(2)$ Gauss-Jordan elimination and bitwise mask primitives for
+//! bank-conflict-free layout swizzles ($W \le 64$).
+//!
+//! Mirrors the $\mathrm{GF}(2)$ solver and low-level mask functions (`MAX_LAYOUT_SWIZZLE_BITS`,
+//! `LayoutGf2Solve`, `solve_layout_gf2_stack`, `width_mask`, `apply_gf2_masks`, `validate_gf2_basis`,
+//! `int_to_u64_nonneg`) of `crates/zed-zir/src/layout/swizzle.rs` verbatim in pure `SyntaxMode::DotAssign`.
+
+import zir.layout.error.{LayoutError};
+
+import ds.id.{fill_ints, set_int};
+
+import num.error.{int_dec_str};
+
+import num.int.convert.{U64_MAX};
+
+/// Maximum supported $\mathrm{GF}(2)$ swizzle bit width ($W \le 64$).
+///
+/// Matches `MAX_LAYOUT_SWIZZLE_BITS` in `crates/zed-zir/src/layout/swizzle.rs`.
+///
+/// ## Returns
+/// `64`.
+max_layout_swizzle_bits() -> int {
+  64
+}
+
+/// Bitmask covering the lowest [width_bits] bits (`0 -> 0`, `>= 64 -> u64::MAX`).
+///
+/// Computes $2^w - 1$ for $1 \le w < 64$ and $2^{64} - 1$ for $w \ge 64$.
+///
+/// ## Params
+/// - [width_bits]: Bit width ($0 \le w \le 64$).
+///
+/// ## Returns
+/// Unsigned 64-bit mask with the low [width_bits] bits set.
+width_mask(width_bits: int) -> int {
+  if width_bits <= 0 { 0 } else if width_bits >= max_layout_swizzle_bits() { U64_MAX } else {
+    shl(1, width_bits) - 1
+  }
+}
+
+/// Evaluates the $\mathrm{GF}(2)$-linear map defined by column basis [masks] at [x].
+///
+/// Computes $\bigoplus_{j : (x \gg j) \bmod 2 = 1} \text{masks}[j]$ over the low 64 bits of [x] in $O(W)$ bit
+/// operations.
+///
+/// ## Params
+/// - [x]: Unsigned 64-bit input bit vector.
+/// - [masks]: Column basis masks (`masks[j]` is the image of basis vector $e_j$).
+///
+/// ## Returns
+/// XOR linear combination of the active column basis masks.
+apply_gf2_masks(x: int, masks: [int]) -> int {
+  // Mask `x` to 64 bits and shift out bit 0 on each step until zero or past `masks.len`.
+  u = bitAnd(x, U64_MAX);
+  loop j {
+    initial rem = u;
+    initial .acc = 0;
+    while j < masks.len && rem != 0;
+    if bitAnd(rem, 1) != 0 {
+      m = masks[j] else #outOfBounds -> 0;
+      acc' = bitXor(acc, m);
+    };
+    rem' = shr(rem, 1);
+  }.acc
+}
+
+/// Outcome of $O(W^2)$ $\mathrm{GF}(2)$ Gauss-Jordan elimination over $W \in [1, 64]$.
+///
+/// Mirrors `LayoutGf2Solve` in `crates/zed-zir/src/layout/swizzle.rs`.
+///
+/// ## Fields
+/// - [width_bits]: Swizzle bit width ($1 \le W \le 64$).
+/// - [rank]: Observed $\mathrm{GF}(2)$ matrix rank (`rank == width_bits` iff invertible).
+/// - [kernel_vec]: Minimal nonzero kernel collision vector $v$ ($M v = 0$) when `rank < width_bits`, or `0`
+///   when full rank.
+/// - [inverse_cols]: Fixed 64-slot column basis array whose prefix `0..width_bits` holds $M^{-1}$ when full
+///   rank (all zeros when rank-deficient).
+struct LayoutGf2Solve { width_bits: int, rank: int, kernel_vec: int, inverse_cols: [int] }
+
+/// Validates [width_bits] in `1..=64`, length parity `basis_masks.len == width_bits`, and zero high-bit
+/// leakage outside `width_mask(width_bits)`.
+///
+/// ## Params
+/// - [width_bits]: Declared swizzle width in bits.
+/// - [basis_masks]: Candidate column basis masks.
+///
+/// ## Returns
+/// Validated width `w`, or `#err(#invalidSwizzle(...))`.
+validate_gf2_basis(width_bits: int, basis_masks: [int]) -> int | #err(LayoutError) {
+  if width_bits < 1 || width_bits > max_layout_swizzle_bits() {
+    #err(#invalidSwizzle("GF(2) width `" ++ int_dec_str(width_bits) ++ "` must lie in 1..=64"))
+  } else if basis_masks.len != width_bits {
+    #err(
+      #invalidSwizzle(
+        "GF(2) basis mask count `"
+          ++ int_dec_str(basis_masks.len)
+          ++ "` != width `"
+          ++ int_dec_str(width_bits)
+          ++ "`",
+      ),
+    )
+  } else {
+    // Reject any mask setting bits outside `[0, width_bits)` or negative values.
+    wmask = width_mask(width_bits);
+    bad = loop i {
+      initial .found = false;
+      while i < basis_masks.len && !found;
+      m = basis_masks[i] else #outOfBounds -> -1;
+      if m < 0 || m > wmask {
+        found' = true;
+      };
+    }.found;
+    if bad { #err(#invalidSwizzle("GF(2) basis mask sets bits outside declared width")) } else { width_bits }
+  }
+}
+
+/// Builds the initial row-major augmented system `(mat, inv)` for [basis_masks].
+///
+/// Row `r` of `mat` stores bit `r` of column `c` at bit position `c`; `inv[r]` starts as the identity row
+/// $e_r = 1 \ll r$.
+///
+/// ## Params
+/// - [w]: Validated width (`1..=64`).
+/// - [basis_masks]: Forward column masks of length [w].
+///
+/// ## Returns
+/// Tuple `(mat, inv)` of 64-element row bitmask arrays.
+local build_gf2_augmented(w: int, basis_masks: [int]) -> ([int], [int]) {
+  // Initialize 64-element row buffers and populate the active `w x w` block.
+  z_mat = fill_ints(64, 0);
+  z_inv = fill_ints(64, 0);
+  res = loop r {
+    initial .mat = z_mat;
+    initial .inv = z_inv;
+    while r < w;
+    row = loop c {
+      initial .bits = 0;
+      while c < w;
+      col_mask = basis_masks[c] else #outOfBounds -> 0;
+      bit = bitAnd(shr(col_mask, r), 1);
+      if bit == 1 {
+        bits' = bitOr(bits, shl(1, c));
+      };
+    }.bits;
+    mat' = set_int(mat, r, row);
+    inv' = set_int(inv, r, shl(1, r));
+  };
+  (res.mat, res.inv)
+}
+
+/// Internal Gauss-Jordan elimination state across columns `0..w`.
+///
+/// ## Fields
+/// - [mat]: Current row-reduced matrix rows (`len == 64`).
+/// - [inv]: Matching row-operation history rows (`len == 64`).
+/// - [pivot_row]: Number of pivots discovered so far (equals current rank).
+/// - [pivot_col]: Mapping `pivot_col[r]` -> pivot column index for row `r`.
+/// - [pivot_mask]: Bitmask of columns that received a pivot.
+local struct Gf2ElimState { mat: [int], inv: [int], pivot_row: int, pivot_col: [int], pivot_mask: int }
+
+/// Eliminates bit [col] from every row `other != pivot_row` using pivot row `(pm, pi)`.
+///
+/// ## Params
+/// - [w]: Active row count (`1..=64`).
+/// - [mat]: Current matrix rows after pivot swap.
+/// - [inv]: Current inverse-tracker rows after pivot swap.
+/// - [pivot_row]: Active pivot row index.
+/// - [col]: Pivot column being cleared.
+///
+/// ## Returns
+/// Updated `(mat, inv)` with column [col] cleared outside [pivot_row].
+local eliminate_col_rows(w: int, mat: [int], inv: [int], pivot_row: int, col: int) -> ([int], [int]) {
+  // Cache pivot rows once and XOR into every other row with bit `col` set.
+  col_s = if col < 0 then 0 else col;
+  pm = mat[pivot_row] else #outOfBounds -> 0;
+  pi = inv[pivot_row] else #outOfBounds -> 0;
+  res = loop other {
+    initial .m = mat;
+    initial .iv = inv;
+    while other < w;
+    if other != pivot_row {
+      row_m = m[other] else #outOfBounds -> 0;
+      if bitAnd(shr(row_m, col_s), 1) == 1 {
+        row_i = iv[other] else #outOfBounds -> 0;
+        m' = set_int(m, other, bitXor(row_m, pm));
+        iv' = set_int(iv, other, bitXor(row_i, pi));
+      };
+    };
+  };
+  (res.m, res.iv)
+}
+
+/// Runs full $O(W^2)$ Gauss-Jordan RREF elimination over columns `0..w`.
+///
+/// ## Params
+/// - [w]: Matrix dimension (`1..=64`).
+/// - [mat0]: Initial row-major matrix.
+/// - [inv0]: Initial identity tracker.
+///
+/// ## Returns
+/// Final [Gf2ElimState] in reduced row echelon form.
+local run_gf2_rref(w: int, mat0: [int], inv0: [int]) -> Gf2ElimState {
+  // Sweep each column `0..w`, locate a pivot in `pivot_row..w`, swap, and eliminate.
+  pcol0 = fill_ints(64, -1);
+  res = loop col {
+    initial .mat = mat0;
+    initial .inv = inv0;
+    initial .pivot_row = 0;
+    initial .pivot_col = pcol0;
+    initial .pivot_mask = 0;
+    while col < w;
+    // Find the first row `r >= pivot_row` having bit `col == 1`.
+    found_r = loop off {
+      initial .hit = -1;
+      while pivot_row + off < w && hit < 0;
+      r = pivot_row + off;
+      row_bits = mat[r] else #outOfBounds -> 0;
+      if bitAnd(shr(row_bits, col), 1) == 1 {
+        hit' = r;
+      };
+    }.hit;
+    if found_r >= 0 {
+      // Swap `pivot_row` with `found_r` in both `mat` and `inv`.
+      m_pr = mat[pivot_row] else #outOfBounds -> 0;
+      m_fr = mat[found_r] else #outOfBounds -> 0;
+      i_pr = inv[pivot_row] else #outOfBounds -> 0;
+      i_fr = inv[found_r] else #outOfBounds -> 0;
+      mat_s = set_int(set_int(mat, pivot_row, m_fr), found_r, m_pr);
+      inv_s = set_int(set_int(inv, pivot_row, i_fr), found_r, i_pr);
+      (mat_e, inv_e) = eliminate_col_rows(w, mat_s, inv_s, pivot_row, col);
+      mat' = mat_e;
+      inv' = inv_e;
+      pivot_col' = set_int(pivot_col, pivot_row, col);
+      pivot_mask' = bitOr(pivot_mask, shl(1, col));
+      pivot_row' = pivot_row + 1;
+    };
+  };
+  Gf2ElimState(
+    mat: res.mat,
+    inv: res.inv,
+    pivot_row: res.pivot_row,
+    pivot_col: res.pivot_col,
+    pivot_mask: res.pivot_mask,
+  )
+}
+
+/// Transposes row-major inverse matrix [inv] into column-major 64-entry inverse columns.
+///
+/// ## Params
+/// - [w]: Active width (`1..=64`).
+/// - [inv]: Row-major inverse matrix (`len == 64`).
+///
+/// ## Returns
+/// 64-element column-major inverse basis array.
+local transpose_inverse_cols(w: int, inv: [int]) -> [int] {
+  // Bit `j` of row `i` sets bit `i` of `inverse_cols[j]`.
+  loop i {
+    initial .cols = fill_ints(64, 0);
+    while i < w;
+    row_bits = inv[i] else #outOfBounds -> 0;
+    row_bit_i = shl(1, i);
+    cols' = loop j {
+      initial rem = row_bits;
+      initial .cur = cols;
+      while j < w && rem != 0;
+      if bitAnd(rem, 1) == 1 {
+        prev = cur[j] else #outOfBounds -> 0;
+        cur' = set_int(cur, j, bitOr(prev, row_bit_i));
+      };
+      rem' = shr(rem, 1);
+    }.cur;
+  }.cols
+}
+
+/// Extracts the minimal nonzero kernel collision vector $v$ ($M v = 0$) from a rank-deficient RREF state
+/// [st].
+///
+/// Picks the smallest non-pivot column `free_col` and sets each dependent pivot bit `pivot_col[r]` whenever
+/// `mat[r]` has bit `free_col == 1`.
+///
+/// ## Params
+/// - [w]: Active matrix width (`1..=64`).
+/// - [st]: Rank-deficient RREF elimination state (`st.pivot_row < w`).
+///
+/// ## Returns
+/// Minimal nonzero collision kernel vector `kernel_vec`.
+local extract_kernel_vec(w: int, st: Gf2ElimState) -> int {
+  // Locate the least-significant free column absent from `pivot_mask`.
+  free_col = loop c {
+    initial .fc = -1;
+    while c < w && fc < 0;
+    if bitAnd(shr(st.pivot_mask, c), 1) == 0 {
+      fc' = c;
+    };
+  }.fc;
+  fc_safe = if free_col < 0 then 0 else free_col;
+  loop r {
+    initial .kv = shl(1, fc_safe);
+    while r < st.pivot_row;
+    row_bits = st.mat[r] else #outOfBounds -> 0;
+    if bitAnd(shr(row_bits, fc_safe), 1) == 1 {
+      pc = st.pivot_col[r] else #outOfBounds -> 0;
+      pc_s = if pc < 0 then 0 else pc;
+      kv' = bitOr(kv, shl(1, pc_s));
+    };
+  }.kv
+}
+
+/// Runs exact $O(W^2)$ $\mathrm{GF}(2)$ Gauss-Jordan elimination over [basis_masks].
+///
+/// Returns full-rank inverse column masks when `rank == width_bits`, or the minimal nonzero collision kernel
+/// vector `kernel_vec` satisfying $M \cdot v = 0$ otherwise. Matches `swizzle::solve_layout_gf2_stack`
+/// bit-for-bit.
+///
+/// ## Params
+/// - [width_bits]: Swizzle bit width (`1..=64`).
+/// - [basis_masks]: Forward column basis masks of length [width_bits].
+///
+/// ## Returns
+/// [LayoutGf2Solve] outcome, or `#err(#invalidSwizzle(...))` on invalid input.
+solve_layout_gf2_stack(width_bits: int, basis_masks: [int]) -> LayoutGf2Solve | #err(LayoutError) {
+  match validate_gf2_basis(width_bits, basis_masks) {
+    #err(e) -> #err(e),
+    w -> {
+      (mat0, inv0) = build_gf2_augmented(w, basis_masks);
+      st = run_gf2_rref(w, mat0, inv0);
+      if st.pivot_row == w {
+        LayoutGf2Solve(width_bits: w, rank: w, kernel_vec: 0, inverse_cols: transpose_inverse_cols(w, st.inv))
+      } else {
+        LayoutGf2Solve(
+          width_bits: w,
+          rank: st.pivot_row,
+          kernel_vec: extract_kernel_vec(w, st),
+          inverse_cols: fill_ints(64, 0),
+        )
+      }
+    },
+  }
+}
+
+/// Validates that [value] is a non-negative offset within the unsigned 64-bit swizzle domain
+/// (`0 <= value <= u64::MAX`), returning [value] or `#err(LayoutError)`.
+///
+/// Matches `swizzle::int_to_u64_nonneg` exactly for bit-for-bit differential parity.
+///
+/// ## Params
+/// - [value]: Arbitrary-precision offset integer.
+///
+/// ## Returns
+/// Non-negative offset integer, or `#err(#negativeDimension / #invalidSwizzle)`.
+int_to_u64_nonneg(value: int) -> int | #err(LayoutError) {
+  if value < 0 { #err(#negativeDimension(value)) } else if value > U64_MAX {
+    #err(#invalidSwizzle("offset `" ++ int_dec_str(value) ++ "` exceeds 64-bit swizzle domain"))
+  } else { value }
+}

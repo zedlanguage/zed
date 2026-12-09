@@ -1,0 +1,284 @@
+//! Flat integer-array helpers shared across the ZIR passes: default-on-miss reads, half-open slicing,
+//! concatenation, membership, and deterministic `O(n log n)` sort and sort-dedupe.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc_canon.rs, crates/zed-zir/src/rc_liveness.rs (the
+//! `slice::get(..).copied().unwrap_or(..)`, `slice::sort_unstable`, `Vec::dedup`, and
+//! `Vec::extend_from_slice` call sites used throughout `crates/zed-zir/src/`). Live `ds.id` provides
+//! `set_int`, `fill_ints`, `iota_ints`, and `reverse_ints`; this unit adds only what `ds` does not provide.
+
+/// Optional integer mirroring Rust `Option<u32>` / `Option<usize>` fields.
+///
+/// ## Variants
+/// - [#none]: Absent value.
+/// - [#some]: Present integer.
+type OptInt = #none | #some(int);
+
+/// Returns the payload of [opt], or [def] when absent (mirrors `Option::unwrap_or`).
+///
+/// ## Params
+/// - [opt]: Optional integer.
+/// - [def]: Fallback value.
+///
+/// ## Returns
+/// Payload or [def].
+opt_int_or(opt: OptInt, def: int) -> int = match opt { #none -> def, #some(v) -> v };
+
+/// Reads element [idx] from [xs], returning [def] if out of bounds.
+///
+/// ## Params
+/// - [xs]: Integer array to index.
+/// - [idx]: Zero-based element offset.
+/// - [def]: Default fallback value when [idx] is out of bounds.
+///
+/// ## Returns
+/// Element at [idx] or [def].
+get_int(xs: [int], idx: int, def: int) -> int = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> def
+} else { def };
+
+/// Reads boolean element [idx] from [xs], returning [def] if out of bounds.
+///
+/// ## Params
+/// - [xs]: Boolean array to index.
+/// - [idx]: Zero-based element offset.
+/// - [def]: Default fallback value when [idx] is out of bounds.
+///
+/// ## Returns
+/// Element at [idx] or [def].
+get_bool(xs: [bool], idx: int, def: bool) -> bool = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> def
+} else { def };
+
+/// Reads string element [idx] from [xs], returning [def] if out of bounds.
+///
+/// ## Params
+/// - [xs]: String array to index.
+/// - [idx]: Zero-based element offset.
+/// - [def]: Default fallback string when [idx] is out of bounds.
+///
+/// ## Returns
+/// Element at [idx] or [def].
+get_str(xs: [Utf8String], idx: int, def: Utf8String) -> Utf8String = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> def
+} else { def };
+
+/// Returns the clamped half-open slice `xs[start..end]` in `O(end - start)`.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [start]: Inclusive lower index.
+/// - [end]: Exclusive upper index.
+///
+/// ## Returns
+/// Newly built `[int]` containing elements in `[max(0, start) .. min(xs.len, end))`.
+slice_ints(xs: [int], start: int, end: int) -> [int] {
+  // Clamp endpoints against `[0, xs.len]` to stay total.
+  lo = if start < 0 then 0 else start;
+  hi = if end > xs.len then xs.len else end;
+  len = if hi > lo then hi - lo else 0;
+  loop i {
+    initial .out: [int] = [];
+    while i < len;
+    v = xs[lo + i] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out
+}
+
+/// Concatenates [a] followed by [b] in `O(|a| + |b|)` time.
+///
+/// ## Params
+/// - [a]: Leading integer slice.
+/// - [b]: Trailing integer slice.
+///
+/// ## Returns
+/// Combined `[int]` preserving element order.
+concat_ints(a: [int], b: [int]) -> [int] {
+  // Append each element of `b` onto `a` linearly.
+  loop i {
+    initial .out = a;
+    while i < b.len;
+    v = b[i] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out
+}
+
+/// Returns `true` iff [xs] contains [target] via linear scan.
+///
+/// ## Params
+/// - [xs]: Array to search.
+/// - [target]: Integer value to locate.
+///
+/// ## Returns
+/// `true` when some element equals [target].
+contains_int(xs: [int], target: int) -> bool {
+  // Early-exit scan once `found` flips to `true`.
+  loop i {
+    initial .found = false;
+    while i < xs.len && !found;
+    v = xs[i] else #outOfBounds -> 0;
+    if v == target {
+      found' = true;
+    };
+  }.found
+}
+
+/// Merges two ascending sorted integer arrays [a] and [b] in `O(|a| + |b|)`.
+///
+/// ## Params
+/// - [a]: First sorted array.
+/// - [b]: Second sorted array.
+///
+/// ## Returns
+/// Stable ascending merge of [a] and [b].
+local merge_ints(a: [int], b: [int]) -> [int] {
+  // Two-pointer merge bounded by `a.len + b.len` iterations.
+  total = a.len + b.len;
+  loop step {
+    initial ia = 0;
+    initial ib = 0;
+    initial .out: [int] = [];
+    while step < total;
+    if ia < a.len && ib < b.len {
+      va = a[ia] else #outOfBounds -> 0;
+      vb = b[ib] else #outOfBounds -> 0;
+      if va <= vb {
+        ia' = ia + 1;
+        out' = out.push(va);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(vb);
+      };
+    } else if ia < a.len {
+      va = a[ia] else #outOfBounds -> 0;
+      ia' = ia + 1;
+      out' = out.push(va);
+    } else {
+      vb = b[ib] else #outOfBounds -> 0;
+      ib' = ib + 1;
+      out' = out.push(vb);
+    };
+  }.out
+}
+
+/// Deterministically sorts [xs] in ascending order via iterative bottom-up merge sort (`O(n log n)`
+/// worst-case, zero recursion).
+///
+/// ## Params
+/// - [xs]: Unsorted integer array.
+///
+/// ## Returns
+/// Ascending sorted `[int]`.
+sort_ints(xs: [int]) -> [int] {
+  // Double run width `w = 1, 2, 4, ...` until a single sorted run covers `xs`.
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      // Merge adjacent runs `[pos .. pos + width)` and `[pos + width .. pos + 2*width)`.
+      next = loop {
+        initial pos = 0;
+        initial .acc: [int] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        left = slice_ints(cur, pos, mid);
+        right = slice_ints(cur, mid, hi);
+        merged = merge_ints(left, right);
+        acc' = concat_ints(acc, merged);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Removes consecutive duplicate values from an already-sorted array [xs].
+///
+/// ## Params
+/// - [xs]: Ascending sorted integer array.
+///
+/// ## Returns
+/// Strictly increasing `[int]` containing each unique value once.
+dedup_sorted_ints(xs: [int]) -> [int] {
+  // Keep element 0 and every subsequent element strictly distinct from its predecessor.
+  if xs.len <= 1 { xs } else {
+    first = xs[0] else #outOfBounds -> 0;
+    loop i {
+      initial prev = first;
+      initial .out = [first];
+      while i + 1 < xs.len;
+      cur = xs[i + 1] else #outOfBounds -> 0;
+      if cur != prev {
+        prev' = cur;
+        out' = out.push(cur);
+      };
+    }.out
+  }
+}
+
+/// Returns sorted, deduplicated elements of [xs] in `O(n log n)` time.
+///
+/// ## Params
+/// - [xs]: Arbitrary integer array.
+///
+/// ## Returns
+/// Strictly increasing `[int]`.
+sort_dedup_ints(xs: [int]) -> [int] {
+  dedup_sorted_ints(sort_ints(xs))
+}
+
+/// Returns an array of [n] `#none` entries.
+///
+/// ## Params
+/// - [n]: Array length.
+///
+/// ## Returns
+/// `[OptInt]` of length [n] filled with `#none`.
+fill_opt_ints(n: int) -> [OptInt] = loop i {
+  initial .out: [OptInt] = [];
+  while i < n;
+  out' = out.push(#none);
+}.out;
+
+/// Sets index [idx] of [xs] to [val]; out-of-range indices leave [xs] unchanged.
+///
+/// ## Params
+/// - [xs]: Array consumed linearly.
+/// - [idx]: Zero-based index.
+/// - [val]: Replacement entry.
+///
+/// ## Returns
+/// Updated `[OptInt]`.
+set_opt_int(xs: [OptInt], idx: int, val: OptInt) -> [OptInt] = if idx >= 0 && idx < xs.len {
+  // Bounds hold, so the `[]` fallback is unreachable and `xs` stays uniquely owned.
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Binary-searches the ascending sorted [xs] for [target] in `O(log n)` (Rust `binary_search(..).is_ok()`).
+///
+/// ## Params
+/// - [xs]: Ascending sorted integer array.
+/// - [target]: Value to locate.
+///
+/// ## Returns
+/// `true` iff [target] occurs in [xs].
+sorted_contains_int(xs: [int], target: int) -> bool {
+  loop _step {
+    initial lo = 0;
+    initial hi = xs.len;
+    initial .hit = false;
+    while lo < hi && !hit;
+    mid = lo + (hi - lo) div 2;
+    v = xs[mid] else #outOfBounds -> 0;
+    if v == target {
+      hit' = true;
+    } else if v < target {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.hit
+}

@@ -1,0 +1,57 @@
+//! Deterministic ascending-ID topological sort of an intra-region node graph for [zir.rc_liveness.order].
+//!
+//! Mirrors: crates/zed-zir/src/rc_liveness.rs (the `zed_ds::topo_sort` call in `compute_region_order`). The
+//! sort itself is `ds.topo.topo_sort`; this module only converts between local positions and `ds.id.NodeId`
+//! vertices.
+
+import ds.graph.{DiGraph, digraph_from_edges};
+
+import ds.id.{NodeId, node_id};
+
+import ds.topo.{topo_sort};
+
+/// Converts a `ds.id.NodeId` vertex list to raw local positions.
+///
+/// ## Params
+/// - [vs]: Vertex list.
+///
+/// ## Returns
+/// The raw index of every vertex, in order.
+local raw_vertices(vs: [NodeId]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < vs.len;
+  out' = out.push((vs[i] else #outOfBounds -> node_id(0)).raw);
+}.out;
+
+/// Builds the CSR graph over [n] local positions from the parallel edge lists [ef] -> [et].
+///
+/// ## Params
+/// - [n]: Vertex count.
+/// - [ef]: Edge sources.
+/// - [et]: Edge targets (same length as [ef]).
+///
+/// ## Returns
+/// The graph; edges with an endpoint outside `0..n` are dropped by `digraph_from_edges`.
+local_graph(n: int, ef: [int], et: [int]) -> DiGraph {
+  edges = loop i {
+    initial .acc: [(NodeId, NodeId)] = [];
+    while i < ef.len && i < et.len;
+    f = ef[i] else #outOfBounds -> -1;
+    t = et[i] else #outOfBounds -> -1;
+    acc' = acc.push((node_id(f), node_id(t)));
+  }.acc;
+  digraph_from_edges(n, edges)
+}
+
+/// Computes the lexicographically smallest topological order of [g] (Kahn's algorithm with ascending-vertex
+/// tie-breaking, `zed_ds::topo_sort`).
+///
+/// ## Params
+/// - [g]: CSR directed graph over local positions.
+///
+/// ## Returns
+/// `#ok(order)` when acyclic, or `#cycle(witness)` with an elementary cycle `[v0, ..., vk, v0]`.
+topo_sort_lex(g: DiGraph) -> #ok([int]) | #cycle([int]) = match topo_sort(g) {
+  #ok(order) -> #ok(raw_vertices(order)),
+  #cycle(cyc) -> #cycle(raw_vertices(cyc)),
+};

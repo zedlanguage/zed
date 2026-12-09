@@ -1,0 +1,49 @@
+//! `O(L)` parent-to-child lambda nesting edge propagation for multi-level nested `Lambda` trees (strictly
+//! `O(V + E)` nodes and edges, zero auxiliary CSR nodes).
+//!
+//! Mirrors: crates/zed-zir/src/share_lift.rs
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
+
+import ds.id.{node_id};
+
+import zir.share_graph.{RegionShareMeta};
+
+import zir.ir_ids.{ValueId};
+
+/// Emits one directed `parent_lam_val -> child_lam_val` edge per nested lambda, so sharing propagates down
+/// any lambda tree in `O(L)` time and memory without auxiliary binary-lifting tables.
+///
+/// ## Params
+/// - [meta]: Precomputed region metadata holding the lambda records.
+/// - [gb]: Value-graph builder to extend.
+///
+/// ## Returns
+/// [gb] with the nesting edges appended in lambda order.
+emit_lambda_nesting_edges(meta: RegionShareMeta, gb: DiGraphBuilder) -> DiGraphBuilder = loop i {
+  initial out = gb;
+  while i < meta.lambdas.len;
+  out' = match meta.lambdas[i] {
+    #outOfBounds -> out,
+    info -> match info.parent {
+      #none -> out,
+      #some(parent_idx) -> match info.val {
+        #none -> out,
+        #some(child_val) -> {
+          // A missing parent record or parent closure value means there is no edge to emit.
+          parent_val: #none | #some(ValueId) = match meta.lambdas[parent_idx] {
+            #outOfBounds -> #none,
+            p -> p.val,
+          };
+          match parent_val {
+            #some(pv) -> if pv != child_val {
+              digraph_builder_add_edge(out, node_id(pv), node_id(child_val))
+            } else { out },
+            #none -> out,
+          }
+        },
+      },
+    },
+  };
+  out
+};

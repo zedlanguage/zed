@@ -1,0 +1,424 @@
+//! Attached-plan validation helpers for [ParForkPlan] and [DagSchedulePlan] (`R7-02b/par-fork-plan`,
+//! `design/05-05 §3.5`).
+//!
+//! Split from `crates/zed-zir/src/par_fork_validate.rs` so every module stays strictly `<= 500` LOC and every
+//! function stays `<= 80` LOC in pure `SyntaxMode::DotAssign`.
+//!
+//! Mirrors: crates/zed-zir/src/par_fork_validate.rs
+
+import zir.ddg_rank.{VersionRank};
+
+import zir.error.{ZirError};
+
+import zir.ir.{Node, Region, ZirModule};
+
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
+
+import zir.par_fork.{
+  DagChunkMeta,
+  DagInputSource,
+  DagOutputSource,
+  DagSchedulePlan,
+  ParForkPlan,
+  WorkQuantum,
+  fork_mode_is_parallel,
+  work_quantum_zero,
+};
+
+import zir.par_fork_io_dag.{
+  bitset_has,
+  check_dag_version_rank_order,
+  plan_err,
+  validate_dag_acyclic_and_transitive_reduced,
+};
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_new, bitset_with_capacity};
+
+import zir.ir_ids.{RegionId};
+
+/// Returns a sentinel [DagChunkMeta] for bounds-checked indexing fallbacks.
+local default_chunk_meta() -> DagChunkMeta {
+  DagChunkMeta(
+    region: -1,
+    quantum: work_quantum_zero(),
+    heft_rank: 0,
+    lpt_rank: 0,
+    heft_lane: 0,
+    input_sources: [],
+    result_count: 0,
+  )
+}
+
+/// Validates a single [WorkQuantum], enforcing `work_ub_us >= work_lb_us`.
+///
+/// ## Params
+/// - [kind]: Plan table name for error messages.
+/// - [index]: Zero-based plan index.
+/// - [q]: Work quantum summary.
+///
+/// ## Returns
+/// `#ok` when `q.work_ub_us >= q.work_lb_us`, else `#err(ZirError)`.
+validate_quantum(kind: Utf8String, index: int, q: WorkQuantum) -> #ok | #err(ZirError) {
+  if q.work_ub_us < q.work_lb_us { #err(plan_err(kind, index, "work_ub_us < work_lb_us")) } else { #ok }
+}
+
+/// Validates policy, guard, cryptosafe, and headroom invariants of [plan] against its resolved `#parFork`
+/// node attributes.
+local validate_par_fork_policy(
+  m: ZirModule,
+  index: int,
+  plan: ParForkPlan,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+) -> #ok | #err(ZirError) {
+  has_guard = fork_mode == #guarded;
+  plan_has_guard = match plan.guard { #some(_) -> true, #none -> false };
+  if has_guard != plan_has_guard {
+    #err(plan_err("par_fork_plan", index, "guard presence disagrees with ForkMode::Guarded"))
+  } else {
+    guard_ok = match plan.guard {
+      #none -> #ok,
+      #some(g) -> if g < 0 || g >= m.values.len {
+        #err(#valueOutOfBounds(g, m.values.len))
+      } else if plan.cryptosafe {
+        #err(plan_err("par_fork_plan", index, "cryptosafe ParFork forbids secret-dependent ForkGuard"))
+      } else { #ok },
+    };
+    match guard_ok {
+      #err(e) -> #err(e),
+      #ok -> {
+        is_early_cancel = join_mode == #cancelOnFalse || join_mode == #cancelOnTrue;
+        if plan.cryptosafe
+          && (join_mode == #speculativeSelect || is_early_cancel && fork_mode_is_parallel(fork_mode)) {
+          #err(
+            plan_err(
+              "par_fork_plan",
+              index,
+              "cryptosafe forbids SpeculativeSelect and parallel early-cancel",
+            ),
+          )
+        } else if join_mode == #speculativeSelect
+          && spec_arm_mask != 0
+          && (plan.spec_mem_headroom_pct == 0 || plan.spec_mem_headroom_pct > 50) {
+          #err(
+            plan_err(
+              "par_fork_plan",
+              index,
+              "spec_mem_headroom_pct must lie in 1..=50 for SpeculativeSelect",
+            ),
+          )
+        } else { #ok }
+      },
+    }
+  }
+}
+
+/// Validates a single attached [ParForkPlan] at [index] in `m.par_fork_plans`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [index]: Zero-based index in `m.par_fork_plans`.
+/// - [plan]: Plan record to validate.
+///
+/// ## Returns
+/// `#ok` when all structural and policy checks succeed, else `#err(ZirError)`.
+validate_par_fork_plan(m: ZirModule, index: int, plan: ParForkPlan) -> #ok | #err(ZirError) {
+  def_nd: Node = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  if plan.node < 0 || plan.node >= m.nodes.len {
+    #err(plan_err("par_fork_plan", index, "plan node out of bounds"))
+  } else {
+    nd = m.nodes[plan.node] else #outOfBounds -> def_nd;
+    match nd.kind {
+      #parFork(join_mode, fork_mode, spec_arm_mask, branches) -> {
+        if plan.branch_quanta.len != branches.len {
+          #err(plan_err("par_fork_plan", index, "branch_quanta length mismatch"))
+        } else {
+          def_q: WorkQuantum = work_quantum_zero();
+          q_res = loop i {
+            initial .ok = true;
+            initial .err_val: ZirError = #emptyGraph;
+            while i < plan.branch_quanta.len && ok;
+            q = plan.branch_quanta[i] else #outOfBounds -> def_q;
+            step_ok = match validate_quantum("par_fork_plan", index, q) {
+              #ok -> true,
+              #err(e) -> {
+                err_val' = e;
+                false
+              },
+            };
+            if !step_ok {
+              ok' = false;
+            };
+          };
+          if !q_res.ok { #err(q_res.err_val) } else {
+            validate_par_fork_policy(m, index, plan, join_mode, fork_mode, spec_arm_mask)
+          }
+        }
+      },
+      _ -> #err(plan_err("par_fork_plan", index, "target node is not ParFork")),
+    }
+  }
+}
+
+/// Validates all [DagInputSource] entries for chunk [chunk_idx] of [plan].
+local validate_chunk_input_sources(
+  index: int,
+  plan: DagSchedulePlan,
+  chunk_idx: int,
+  sources: [DagInputSource],
+  outer_len: int,
+) -> #ok | #err(ZirError) {
+  n = plan.chunks.len;
+  def_meta: DagChunkMeta = default_chunk_meta();
+  res = loop j {
+    initial .ok = true;
+    initial .err_val: ZirError = #emptyGraph;
+    while j < sources.len && ok;
+    src: DagInputSource = sources[j] else #outOfBounds -> #outerInput(-1);
+    bad_code = match src {
+      #outerInput(slot) -> if slot < 0 || slot >= outer_len then 1 else 0,
+      #chunkOutput(c, ridx) -> {
+        bad_c = c < 0 || c >= n || c == chunk_idx;
+        if bad_c { 2 } else {
+          cm = plan.chunks[c] else #outOfBounds -> def_meta;
+          if ridx < 0 || ridx >= cm.result_count then 2 else 0
+        }
+      },
+    };
+    if bad_code == 1 {
+      ok' = false;
+      err_val' = plan_err("dag_schedule", index, "outer input out of bounds");
+    } else if bad_code == 2 {
+      ok' = false;
+      err_val' = plan_err("dag_schedule", index, "chunk input source out of bounds or self-loop");
+    };
+  };
+  if res.ok { #ok } else { #err(res.err_val) }
+}
+
+/// Validates chunk descriptors, input sources, and output sources of [plan].
+local validate_dag_chunks_and_sources(
+  m: ZirModule,
+  index: int,
+  plan: DagSchedulePlan,
+  ch_ids: [RegionId],
+  outer_len: int,
+) -> #ok | #err(ZirError) {
+  n = plan.chunks.len;
+  def_reg: Region = Region(kind: #dagChunk, params: [], nodes: [], results: []);
+  def_meta: DagChunkMeta = default_chunk_meta();
+  lim = if n < ch_ids.len then n else ch_ids.len;
+  c_res = loop i {
+    initial .ok = true;
+    initial .err_val: ZirError = #emptyGraph;
+    while i < lim && ok;
+    meta = plan.chunks[i] else #outOfBounds -> def_meta;
+    rid = ch_ids[i] else #outOfBounds -> -1;
+    step_err = if meta.region != rid { #err(plan_err("dag_schedule", index, "chunk region mismatch")) } else {
+      match validate_quantum("dag_schedule", index, meta.quantum) {
+        #err(e) -> #err(e),
+        #ok -> if rid < 0 || rid >= m.regions.len { #err(#regionOutOfBounds(rid, m.regions.len)) } else {
+          reg = m.regions[rid] else #outOfBounds -> def_reg;
+          if reg.params.len != meta.input_sources.len || reg.results.len != meta.result_count {
+            #err(plan_err("dag_schedule", index, "chunk region arity mismatch"))
+          } else { validate_chunk_input_sources(index, plan, i, meta.input_sources, outer_len) }
+        },
+      }
+    };
+    step_ok = match step_err {
+      #ok -> true,
+      #err(e) -> {
+        err_val' = e;
+        false
+      },
+    };
+    if !step_ok {
+      ok' = false;
+    };
+  };
+  if !c_res.ok { #err(c_res.err_val) } else {
+    // Verify every schedule output source refers to a valid `(chunk_idx, result_idx)`.
+    def_out: DagOutputSource = DagOutputSource(chunk_idx: -1, result_idx: -1);
+    o_ok = loop i {
+      initial .ok = true;
+      while i < plan.output_sources.len && ok;
+      os = plan.output_sources[i] else #outOfBounds -> def_out;
+      if os.chunk_idx < 0 || os.chunk_idx >= n {
+        ok' = false;
+      } else {
+        cm = plan.chunks[os.chunk_idx] else #outOfBounds -> def_meta;
+        if os.result_idx < 0 || os.result_idx >= cm.result_count {
+          ok' = false;
+        };
+      };
+    }.ok;
+    if !o_ok { #err(plan_err("dag_schedule", index, "output_source out of bounds")) } else { #ok }
+  }
+}
+
+/// Validates chunk descriptors, acyclicity, transitive reduction, and inter-chunk reachability of [plan].
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [index]: Schedule plan index in `m.dag_schedules`.
+/// - [plan]: Attached [DagSchedulePlan].
+/// - [ch_ids]: Chunk region IDs resolved from `m.region_pool`.
+/// - [outer_len]: Number of forwarded outer inputs (excluding guard).
+///
+/// ## Returns
+/// `#ok` on success, or `#err(ZirError)` on any structural violation.
+validate_dag_schedule_plan(
+  m: ZirModule,
+  index: int,
+  plan: DagSchedulePlan,
+  ch_ids: [RegionId],
+  outer_len: int,
+) -> #ok | #err(ZirError) {
+  match validate_dag_chunks_and_sources(m, index, plan, ch_ids, outer_len) {
+    #err(e) -> #err(e),
+    #ok -> match validate_dag_acyclic_and_transitive_reduced(index, plan.chunks.len, plan.edges) {
+      #err(e) -> #err(e),
+      reach -> {
+        // Verify every inter-chunk data input is covered by a directed path in `reach`.
+        def_bs: BitSet = bitset_new();
+        def_meta: DagChunkMeta = default_chunk_meta();
+        ok = loop i {
+          initial .good = true;
+          while i < plan.chunks.len && good;
+          meta = plan.chunks[i] else #outOfBounds -> def_meta;
+          ri = reach[i] else #outOfBounds -> def_bs;
+          good' = loop j {
+            initial .g = good;
+            while j < meta.input_sources.len && g;
+            src: DagInputSource = meta.input_sources[j] else #outOfBounds -> #outerInput(0);
+            lacks_path = match src {
+              #outerInput(_) -> false,
+              #chunkOutput(chunk, _) -> !bitset_has(ri, chunk),
+            };
+            if lacks_path {
+              g' = false;
+            };
+          }.g;
+        }.good;
+        if !ok {
+          #err(plan_err("dag_schedule", index, "chunk data dependency lacks directed path in schedule edges"))
+        } else { #ok }
+      },
+    },
+  }
+}
+
+/// Verifies every attached `DagSchedulePlan` links back to its `#dagSchedule` node and satisfies inter-chunk
+/// `VersionRank` monotonicity.
+local check_all_dag_schedules(m: ZirModule, rank_by_val: int ->? VersionRank) -> #ok | #err(ZirError) {
+  def_nd: Node = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_ds: DagSchedulePlan = DagSchedulePlan(
+    node: -1,
+    fork_mode: #inline,
+    chunks: [],
+    edges: [],
+    output_sources: [],
+  );
+  ds_res = loop idx {
+    initial .ok = true;
+    initial .err_val: ZirError = #emptyGraph;
+    while idx < m.dag_schedules.len && ok;
+    plan = m.dag_schedules[idx] else #outOfBounds -> def_ds;
+    step_err = if plan.node < 0 || plan.node >= m.nodes.len {
+      #err(plan_err("dag_schedule", idx, "plan node out of bounds"))
+    } else {
+      nd = m.nodes[plan.node] else #outOfBounds -> def_nd;
+      matches_idx = match nd.kind { #dagSchedule(_, _, sidx) -> sidx == idx, _ -> false };
+      if !matches_idx { #err(plan_err("dag_schedule", idx, "plan node is not matching DagSchedule")) } else {
+        check_dag_version_rank_order(m, plan, rank_by_val)
+      }
+    };
+    step_ok = match step_err {
+      #ok -> true,
+      #err(e) -> {
+        err_val' = e;
+        false
+      },
+    };
+    if !step_ok {
+      ok' = false;
+    };
+  };
+  if ds_res.ok { #ok } else { #err(ds_res.err_val) }
+}
+
+/// Validates all attached [ParForkPlan] and [DagSchedulePlan] entries in [m], enforcing 1-to-1 completeness
+/// between `#parFork` nodes and `par_fork_plans`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [rank_by_val]: Indexed `ValueId -> VersionRank` lookup map.
+///
+/// ## Returns
+/// `#ok` when all plans are valid and complete, else `#err(ZirError)`.
+check_par_fork_and_dag_plans_impl(m: ZirModule, rank_by_val: int ->? VersionRank) -> #ok | #err(ZirError) {
+  def_pf: ParForkPlan = ParForkPlan(
+    node: -1,
+    branch_quanta: [],
+    guard: #none,
+    spec_mem_headroom_pct: 0,
+    cryptosafe: false,
+  );
+  def_nd: Node = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  // Phase 1: validate every attached `ParForkPlan` and reject duplicates.
+  pf_res = loop idx {
+    initial .seen = bitset_with_capacity(m.nodes.len);
+    initial .ok = true;
+    initial .err_val: ZirError = #emptyGraph;
+    while idx < m.par_fork_plans.len && ok;
+    plan = m.par_fork_plans[idx] else #outOfBounds -> def_pf;
+    step_ok = match validate_par_fork_plan(m, idx, plan) {
+      #err(e) -> {
+        err_val' = e;
+        false
+      },
+      #ok -> {
+        (next_seen, inserted) = bitset_insert(seen, plan.node);
+        seen' = next_seen;
+        if !inserted {
+          err_val' = plan_err("par_fork_plan", idx, "duplicate ParForkPlan for same ParFork node");
+          false
+        } else { true }
+      },
+    };
+    if !step_ok {
+      ok' = false;
+    };
+  };
+  if !pf_res.ok { #err(pf_res.err_val) } else {
+    // Phase 2: enforce every `#parFork` node has an attached `ParForkPlan`.
+    miss = loop nid {
+      initial .bad = -1;
+      while nid < m.nodes.len && bad < 0;
+      nd = m.nodes[nid] else #outOfBounds -> def_nd;
+      is_pf = match nd.kind { #parFork(_, _, _, _) -> true, _ -> false };
+      if is_pf && !bitset_contains(pf_res.seen, nid) {
+        bad' = nid;
+      };
+    }.bad;
+    if miss >= 0 { #err(plan_err("par_fork_plan", miss, "ParFork node missing attached ParForkPlan")) } else {
+      check_all_dag_schedules(m, rank_by_val)
+    }
+  }
+}

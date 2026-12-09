@@ -1,0 +1,497 @@
+//! Flat-arena RVSDG appender (`ZirAppender`) that writes functions, regions, constants, primitive nodes,
+//! `Gamma`, `Theta` and direct `Apply` nodes straight into a [ZirModule]. It keeps the first [ZirError] it
+//! meets, returns fallback ids after that, and reports the error from [appender_take_err]. Also holds the
+//! `pure_fact`, `pure_bool_fact`, `pure_int_fact` and `atom_fact` edge-fact helpers. The driver
+//! `lower_theta_plan_to_zir` lives in [zir.theta_lower_plan], so that this unit has no import cycle with the
+//! Theta body emitters.
+//!
+//! Mirrors: crates/zed-zir/src/theta_lower.rs
+
+import zir.builder.{ParamSpec};
+
+import zir.error.{ZirError};
+
+import zir.facts.{CostHint, EdgeFact, ZirType, edge_fact_typed, edge_fact_with_cost, edge_fact_with_purity};
+
+import zir.ir.{FuncDef, Node, Region, RegionKind, ValueDef, ZirModule};
+
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp, id_span_new};
+
+import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
+
+import zir.bytes.{int_fits_u32};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+/// Optional [ZirError] holding the first recorded lowering error.
+///
+/// ## Variants
+/// - [#none]: no error recorded so far.
+/// - [#some]: first [ZirError] encountered.
+type OptZirError = #none | #some(ZirError);
+
+/// Appender over a [ZirModule] that records the first [ZirError] it meets.
+///
+/// ## Fields
+/// - [module]: Module being extended.
+/// - [err]: First recorded error, if any.
+struct ZirAppender { module: ZirModule, err: OptZirError }
+
+/// Creates an appender over [module] with no recorded error (`ZirAppender::new`).
+///
+/// ## Params
+/// - [module]: Module to append into.
+///
+/// ## Returns
+/// The new [ZirAppender].
+appender_new(module: ZirModule) -> ZirAppender = ZirAppender(module:, err: #none);
+
+/// Finishes [a], returning its module, or the first recorded error (`ZirAppender::take_err`).
+///
+/// ## Params
+/// - [a]: Finished appender.
+///
+/// ## Returns
+/// The extended [ZirModule], or `#err(ZirError)` if any operation failed.
+appender_take_err(a: ZirAppender) -> ZirModule | #err(ZirError) = match a.err {
+  #none -> a.module,
+  #some(e) -> #err(e),
+};
+
+/// Records [e] on [a] unless an earlier error is already recorded (`ZirAppender::record`).
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [e]: Newly met error.
+///
+/// ## Returns
+/// Updated [ZirAppender] that keeps the earliest error.
+appender_record(a: ZirAppender, e: ZirError) -> ZirAppender = match a.err {
+  #none -> a with { err = #some(e) },
+  #some(_) -> a,
+};
+
+/// Checks that [v] fits in `u32`, recording `#capacityOverflow(what)` and returning `0` when it does not.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [v]: Index or length to check.
+/// - [what]: Arena name reported on overflow.
+///
+/// ## Returns
+/// Tuple `(updated_appender, v_or_0)`.
+local checked_u32(a: ZirAppender, v: int, what: Utf8String) -> (ZirAppender, int) = if int_fits_u32(v) {
+  (a, v)
+} else { (appender_record(a, #capacityOverflow(what)), 0) };
+
+/// Replaces slot [idx] of `[Region]` without creating an `RC=2` fallback copy.
+///
+/// ## Params
+/// - [rs]: Region arena.
+/// - [idx]: Slot to replace.
+/// - [val]: New region.
+///
+/// ## Returns
+/// Updated arena; unchanged when [idx] is out of range.
+local set_region(rs: [Region], idx: int, val: Region) -> [Region] {
+  if idx < 0 || idx >= rs.len { rs } else { rs.set(idx, val) else #outOfBounds -> [] }
+}
+
+/// Returns an empty [Region] of [kind].
+///
+/// ## Params
+/// - [kind]: Region kind.
+///
+/// ## Returns
+/// Region with no params, nodes or results.
+local empty_region(kind: RegionKind) -> Region = Region(kind:, params: [], nodes: [], results: []);
+
+/// Builds a pure [EdgeFact] carrying [ty] and [cost].
+///
+/// ## Params
+/// - [ty]: Static ZIR value type.
+/// - [cost]: Cost hint.
+///
+/// ## Returns
+/// Pure [EdgeFact].
+pure_fact(ty: ZirType, cost: CostHint) -> EdgeFact = edge_fact_with_cost(
+  edge_fact_with_purity(edge_fact_typed(ty), #pure),
+  cost,
+);
+
+/// Returns the pure constant-cost `Bool` [EdgeFact].
+///
+/// ## Returns
+/// Pure `Bool` fact with `#constant(1)` cost.
+pure_bool_fact() -> EdgeFact = pure_fact(#bool, #constant(1));
+
+/// Returns the pure constant-cost `Int` [EdgeFact].
+///
+/// ## Returns
+/// Pure `Int` fact with `#constant(1)` cost.
+pure_int_fact() -> EdgeFact = pure_fact(#int, #constant(1));
+
+/// Returns the pure constant-cost [EdgeFact] for the atom [sym].
+///
+/// ## Params
+/// - [sym]: Interned atom name.
+///
+/// ## Returns
+/// Pure `Atom(sym)` fact with `#constant(1)` cost.
+atom_fact(sym: SymId) -> EdgeFact = pure_fact(#atomSym(sym), #constant(1));
+
+/// Appends one SSA [ValueDef], and its [EdgeFact] when `edge_facts` is in step with `values`.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [def]: Value definition.
+/// - [fact]: Edge fact for the new value.
+///
+/// ## Returns
+/// Tuple `(updated_appender, ValueId)`.
+push_value(a: ZirAppender, def: ValueDef, fact: EdgeFact) -> (ZirAppender, ValueId) {
+  raw = a.module.values.len;
+  if !int_fits_u32(raw) { (appender_record(a, #capacityOverflow("values")), 0) } else {
+    m = a.module;
+    facts = if m.edge_facts.len == raw then m.edge_facts.push(fact) else m.edge_facts;
+    (a with { module = m with { values = m.values.push(def), edge_facts = facts } }, raw)
+  }
+}
+
+/// Appends [items] to `value_pool` and returns their span.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [items]: Value ids to append.
+///
+/// ## Returns
+/// Tuple `(updated_appender, IdSpan)`.
+push_val_pool(a: ZirAppender, items: [ValueId]) -> (ZirAppender, IdSpan) {
+  (a1, start) = checked_u32(a, a.module.value_pool.len, "value_pool");
+  (a2, len) = checked_u32(a1, items.len, "value_pool");
+  m = a2.module;
+  pool = loop i {
+    initial .acc = m.value_pool;
+    while i < items.len;
+    acc' = acc.push(items[i] else #outOfBounds -> 0);
+  }.acc;
+  (a2 with { module = m with { value_pool = pool } }, id_span_new(start, len))
+}
+
+/// Appends [items] to `region_pool` and returns their span.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [items]: Region ids to append.
+///
+/// ## Returns
+/// Tuple `(updated_appender, IdSpan)`.
+push_region_pool(a: ZirAppender, items: [RegionId]) -> (ZirAppender, IdSpan) {
+  (a1, start) = checked_u32(a, a.module.region_pool.len, "region_pool");
+  (a2, len) = checked_u32(a1, items.len, "region_pool");
+  m = a2.module;
+  pool = loop i {
+    initial .acc = m.region_pool;
+    while i < items.len;
+    acc' = acc.push(items[i] else #outOfBounds -> 0);
+  }.acc;
+  (a2 with { module = m with { region_pool = pool } }, id_span_new(start, len))
+}
+
+/// Creates a region of [kind] with one SSA parameter value per entry of [params].
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [kind]: Region kind.
+/// - [params]: Parameter descriptors.
+///
+/// ## Returns
+/// Triple `(updated_appender, RegionId, param_value_ids)`.
+appender_create_region(a: ZirAppender, kind: RegionKind, params: [ParamSpec]) -> (
+  ZirAppender,
+  RegionId,
+  [ValueId],
+) {
+  raw = a.module.regions.len;
+  a0 = if int_fits_u32(raw) {
+    m = a.module;
+    a with { module = m with { regions = m.regions.push(empty_region(kind)) } }
+  } else { appender_record(a, #capacityOverflow("regions")) };
+  rid = if int_fits_u32(raw) then raw else 0;
+  def_ps = ParamSpec(name: #none, fact: edge_fact_typed(#unknown));
+  (cur, pids) = loop i {
+    initial cur = a0;
+    initial pids: [ValueId] = [];
+    while i < params.len;
+    spec = params[i] else #outOfBounds -> def_ps;
+    (c1, slot) = checked_u32(cur, i, "params");
+    (c2, vid) = push_value(
+      c1,
+      ValueDef(region: rid, origin: #regionParam(rid, slot), name: spec.name),
+      spec.fact,
+    );
+    cur' = c2;
+    pids' = pids.push(vid);
+    (cur, pids)
+  };
+  m1 = cur.module;
+  a1 = if rid < m1.regions.len {
+    old = m1.regions[rid] else #outOfBounds -> empty_region(kind);
+    cur with { module = m1 with { regions = set_region(m1.regions, rid, old with { params = pids }) } }
+  } else { cur };
+  (a1, rid, pids)
+}
+
+/// Begins a top-level function whose body is a new `#function` region with [params].
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [name]: Interned function name.
+/// - [params]: Parameter descriptors.
+/// - [exported]: Whether the function is exported.
+/// - [span]: Function source span.
+///
+/// ## Returns
+/// 4-tuple `(updated_appender, FuncId, body_region, param_value_ids)`.
+appender_begin_function(a: ZirAppender, name: SymId, params: [ParamSpec], exported: bool, span: Span) -> (
+  ZirAppender,
+  FuncId,
+  RegionId,
+  [ValueId],
+) {
+  (a1, body, pvals) = appender_create_region(a, #function, params);
+  raw = a1.module.funcs.len;
+  if !int_fits_u32(raw) { (appender_record(a1, #capacityOverflow("funcs")), 0, body, pvals) } else {
+    m = a1.module;
+    (
+      a1 with { module = m with { funcs = m.funcs.push(FuncDef(name:, body:, exported:, span:)) } },
+      raw,
+      body,
+      pvals,
+    )
+  }
+}
+
+/// Replaces the result values of [region]; does nothing when [region] is out of range.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [region]: Target region.
+/// - [results]: Ordered result values.
+///
+/// ## Returns
+/// Updated [ZirAppender].
+appender_set_region_results(a: ZirAppender, region: RegionId, results: [ValueId]) -> ZirAppender {
+  m = a.module;
+  if region < 0 || region >= m.regions.len { a } else {
+    old = m.regions[region] else #outOfBounds -> empty_region(#function);
+    a with { module = m with { regions = set_region(m.regions, region, old with { results = results }) } }
+  }
+}
+
+/// Appends a node of [kind] with [inputs] and one output value per entry of [out_facts].
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [region]: Enclosing region.
+/// - [kind]: Node kind.
+/// - [inputs]: Input values.
+/// - [out_facts]: Output edge facts.
+/// - [span]: Node source span.
+///
+/// ## Returns
+/// Triple `(updated_appender, NodeId, output_value_ids)`.
+emit_node(
+  a: ZirAppender,
+  region: RegionId,
+  kind: NodeKind,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ZirAppender, NodeId, [ValueId]) {
+  (a1, in_span) = push_val_pool(a, inputs);
+  (a2, nid) = checked_u32(a1, a1.module.nodes.len, "nodes");
+  (a3, out_ids) = loop i {
+    initial cur = a2;
+    initial ids: [ValueId] = [];
+    while i < out_facts.len;
+    fact = out_facts[i] else #outOfBounds -> edge_fact_typed(#unknown);
+    (c1, slot) = checked_u32(cur, i, "outputs");
+    (c2, vid) = push_value(c1, ValueDef(region:, origin: #nodeOutput(nid, slot), name: #none), fact);
+    cur' = c2;
+    ids' = ids.push(vid);
+    (cur, ids)
+  };
+  (a4, out_span) = push_val_pool(a3, out_ids);
+  m = a4.module;
+  raw = m.nodes.len;
+  fits = int_fits_u32(raw);
+  actual = if fits then raw else 0;
+  nodes = if fits then m.nodes.push(Node(region:, kind:, inputs: in_span, outputs: out_span)) else m.nodes;
+  regions = if region < 0 || region >= m.regions.len { m.regions } else {
+    old = m.regions[region] else #outOfBounds -> empty_region(#function);
+    set_region(m.regions, region, old with { nodes = old.nodes.push(actual) })
+  };
+  a5 = a4 with { module = m with { nodes = nodes, node_spans = m.node_spans.push(span), regions = regions } };
+  (if fits then a5 else appender_record(a5, #capacityOverflow("nodes")), actual, out_ids)
+}
+
+/// Emits a constant node for [val], adding [val] to the constant pool.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [region]: Enclosing region.
+/// - [val]: Constant value.
+/// - [fact]: Output edge fact.
+/// - [span]: Node source span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, ValueId)`.
+appender_emit_const(a: ZirAppender, region: RegionId, val: ConstVal, fact: EdgeFact, span: Span) -> (
+  ZirAppender,
+  ValueId,
+) {
+  raw = a.module.consts.len;
+  a1 = if int_fits_u32(raw) {
+    m = a.module;
+    a with { module = m with { consts = m.consts.push(val) } }
+  } else { appender_record(a, #capacityOverflow("consts")) };
+  cid: ConstId = if int_fits_u32(raw) then raw else 0;
+  (a2, _nid, outs) = emit_node(a1, region, #constVal(cid), [], [fact], span);
+  (a2, outs[0] else #outOfBounds -> 0)
+}
+
+/// Emits a pure constant-cost integer constant node.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [region]: Enclosing region.
+/// - [n]: Integer value.
+/// - [span]: Node source span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, ValueId)`.
+appender_emit_int(a: ZirAppender, region: RegionId, n: int, span: Span) -> (
+  ZirAppender,
+  ValueId,
+) = appender_emit_const(a, region, #int(n), pure_int_fact(), span);
+
+/// Emits a single-output primitive node.
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [region]: Enclosing region.
+/// - [op]: Primitive operation.
+/// - [inputs]: Operand values.
+/// - [fact]: Output edge fact.
+/// - [span]: Node source span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, ValueId)`.
+appender_emit_prim(
+  a: ZirAppender,
+  region: RegionId,
+  op: PrimOp,
+  inputs: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, ValueId) {
+  (a1, _nid, outs) = emit_node(a, region, #prim(op), inputs, [fact], span);
+  (a1, outs[0] else #outOfBounds -> 0)
+}
+
+/// Emits a `Gamma` node whose inputs are [pred] followed by [forwarded].
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [region]: Enclosing region.
+/// - [pred]: Selector value.
+/// - [forwarded]: Values passed to every branch region.
+/// - [branches]: Branch regions (`[false_branch, true_branch]` for a `Bool` selector).
+/// - [out_facts]: Output edge facts.
+/// - [span]: Node source span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, output_value_ids)`.
+appender_emit_gamma(
+  a: ZirAppender,
+  region: RegionId,
+  pred: ValueId,
+  forwarded: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ZirAppender, [ValueId]) {
+  (a1, br_span) = push_region_pool(a, branches);
+  inputs = loop i {
+    initial .acc: [ValueId] = [pred];
+    while i < forwarded.len;
+    acc' = acc.push(forwarded[i] else #outOfBounds -> 0);
+  }.acc;
+  (a2, _nid, outs) = emit_node(a1, region, #gamma(br_span), inputs, out_facts, span);
+  (a2, outs)
+}
+
+/// Emits a `Gamma` node with the single output fact [out_fact] via [appender_emit_gamma] and returns
+/// `(updated_appender, output)`, or [fallback] as the output when none was allocated. Rust callers write
+/// `emit_gamma(..)[0]`.
+appender_emit_gamma_one(
+  a: ZirAppender,
+  region: RegionId,
+  pred: ValueId,
+  forwarded: [ValueId],
+  branches: [RegionId],
+  out_fact: EdgeFact,
+  fallback: ValueId,
+  span: Span,
+) -> (ZirAppender, ValueId) {
+  (a1, outs) = appender_emit_gamma(a, region, pred, forwarded, branches, [out_fact], span);
+  (a1, outs[0] else #outOfBounds -> fallback)
+}
+
+/// Emits a `Theta` node owning [body] with loop-carried inputs [carried].
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [region]: Enclosing region.
+/// - [body]: `#thetaBody` region.
+/// - [carried]: Loop-carried input values.
+/// - [out_facts]: Output edge facts.
+/// - [span]: Node source span.
+///
+/// ## Returns
+/// Triple `(updated_appender, NodeId, output_value_ids)`.
+appender_emit_theta(
+  a: ZirAppender,
+  region: RegionId,
+  body: RegionId,
+  carried: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ZirAppender, NodeId, [ValueId]) = emit_node(a, region, #theta(body), carried, out_facts, span);
+
+/// Emits a single-output direct call node to [func].
+///
+/// ## Params
+/// - [a]: Owned appender.
+/// - [region]: Enclosing region.
+/// - [func]: Called function.
+/// - [args]: Argument values.
+/// - [out_fact]: Output edge fact.
+/// - [span]: Node source span.
+///
+/// ## Returns
+/// Tuple `(updated_appender, ValueId)`.
+appender_emit_apply_direct(
+  a: ZirAppender,
+  region: RegionId,
+  func: FuncId,
+  args: [ValueId],
+  out_fact: EdgeFact,
+  span: Span,
+) -> (ZirAppender, ValueId) {
+  (a1, _nid, outs) = emit_node(a, region, #apply(#direct(func)), args, [out_fact], span);
+  (a1, outs[0] else #outOfBounds -> 0)
+}

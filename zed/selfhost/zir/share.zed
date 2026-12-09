@@ -1,0 +1,445 @@
+//! Static thread-escape and share-point analysis types for RC specialization
+//! (`design/05-compilation-and-runtime/01-zir-and-memory.md` §2.5).
+//!
+//! Mirrors: crates/zed-zir/src/share.rs
+//!
+//! Classifies every value onto the two-point lattice `#local < #maybeShared` and derives the RC
+//! specialization (`#none`, `#nonAtomic`, `#atomic`). `ShareRoots::validate` lives in `zir.share_error`
+//! because it returns `ShareError`, and Zed units may not import each other cyclically.
+
+import zir.facts.{ValueRepr};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import hash.digest.{Digest};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.arr.{sort_ints};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Two-point monotone share-mode lattice (`#local < #maybeShared`).
+///
+/// ## Variants
+/// - [#local]: Proven strictly thread-local.
+/// - [#maybeShared]: May cross a parallel task, shared closure, shared container, or channel boundary.
+type ShareMode = #local | #maybeShared;
+
+/// Monotone least upper bound of two share modes.
+///
+/// ## Params
+/// - [a]: Left [ShareMode].
+/// - [b]: Right [ShareMode].
+///
+/// ## Returns
+/// `#local` iff both are `#local`.
+share_mode_join(a: ShareMode, b: ShareMode) -> ShareMode = match a {
+  #local -> b,
+  #maybeShared -> #maybeShared,
+};
+
+/// Returns `true` when [m] is `#local`.
+///
+/// ## Params
+/// - [m]: Target [ShareMode].
+///
+/// ## Returns
+/// `true` iff `#local`.
+share_mode_is_local(m: ShareMode) -> bool = match m { #local -> true, #maybeShared -> false };
+
+/// Returns `true` when [m] is `#maybeShared`.
+///
+/// ## Params
+/// - [m]: Target [ShareMode].
+///
+/// ## Returns
+/// `true` iff `#maybeShared`.
+share_mode_is_shared(m: ShareMode) -> bool = !share_mode_is_local(m);
+
+/// Digest tag byte of [m] (`0` local, `1` shared).
+///
+/// ## Params
+/// - [m]: Target [ShareMode].
+///
+/// ## Returns
+/// Tag byte.
+share_mode_tag(m: ShareMode) -> int = match m { #local -> 0, #maybeShared -> 1 };
+
+/// Concrete reference-count instruction specialization derived from `(ValueRepr, ShareMode)`.
+///
+/// ## Variants
+/// - [#none]: Unboxed scalar, zero RC traffic.
+/// - [#nonAtomic]: Thread-local heap or mixed object (plain inc/dec).
+/// - [#atomic]: Shared heap or mixed object (atomic inc/dec).
+type RcKind = #none | #nonAtomic | #atomic;
+
+/// Derives the [RcKind] from static value representation and share mode.
+///
+/// ## Params
+/// - [repr]: Static `ValueRepr`.
+/// - [mode]: Inferred [ShareMode].
+///
+/// ## Returns
+/// `#none` for scalars, otherwise `#nonAtomic` or `#atomic` by [mode].
+rc_kind_from_repr_and_mode(repr: ValueRepr, mode: ShareMode) -> RcKind = match repr {
+  #unboxedScalar -> #none,
+  _ -> match mode { #local -> #nonAtomic, #maybeShared -> #atomic },
+};
+
+/// Set of arena IDs (Rust `BTreeSet<RegionId>` and its siblings); each member maps to `true`.
+type ShareIdSet = Map(int, bool);
+
+/// Explicit parallel task, fork, and channel boundaries seeding share analysis.
+///
+/// The four ID sets are membership maps with O(1) insert and lookup. Readers that observe the order call
+/// [share_id_set_sorted], which returns the ascending order of the Rust `BTreeSet`.
+///
+/// ## Fields
+/// - [parallel_regions]: Regions executing as parallel tasks or stealable continuations.
+/// - [parallel_nodes]: Parallel fork/spawn boundary nodes.
+/// - [parallel_funcs]: Parallel worker entry functions.
+/// - [shared_values]: Explicitly shared seed values.
+/// - [exported_may_run_parallel]: Exported functions may be entered concurrently.
+/// - [ports_share_values]: `PortCall` values cross inter-thread channel boundaries.
+struct ShareRoots {
+  parallel_regions: ShareIdSet,
+  parallel_nodes: ShareIdSet,
+  parallel_funcs: ShareIdSet,
+  shared_values: ShareIdSet,
+  exported_may_run_parallel: bool,
+  ports_share_values: bool,
+}
+
+/// Creates default share roots (`ports_share_values = true`, empty sets).
+///
+/// ## Returns
+/// Default [ShareRoots].
+share_roots_new() -> ShareRoots = ShareRoots(
+  parallel_regions: Map(),
+  parallel_nodes: Map(),
+  parallel_funcs: Map(),
+  shared_values: Map(),
+  exported_may_run_parallel: false,
+  ports_share_values: true,
+);
+
+/// Marks [region] as a parallel task scope.
+///
+/// ## Params
+/// - [r]: Source [ShareRoots].
+/// - [region]: Region to add.
+///
+/// ## Returns
+/// Updated [ShareRoots].
+share_roots_with_parallel_region(r: ShareRoots, region: RegionId) -> ShareRoots = r with {
+  parallel_regions = r.parallel_regions.set(region, true),
+};
+
+/// Marks [node] as a parallel fork/spawn boundary.
+///
+/// ## Params
+/// - [r]: Source [ShareRoots].
+/// - [node]: Node to add.
+///
+/// ## Returns
+/// Updated [ShareRoots].
+share_roots_with_parallel_node(r: ShareRoots, node: NodeId) -> ShareRoots = r with {
+  parallel_nodes = r.parallel_nodes.set(node, true),
+};
+
+/// Marks [func] as a parallel worker entry function.
+///
+/// ## Params
+/// - [r]: Source [ShareRoots].
+/// - [func]: Function to add.
+///
+/// ## Returns
+/// Updated [ShareRoots].
+share_roots_with_parallel_func(r: ShareRoots, func: FuncId) -> ShareRoots = r with {
+  parallel_funcs = r.parallel_funcs.set(func, true),
+};
+
+/// Seeds [value] as externally `#maybeShared`.
+///
+/// ## Params
+/// - [r]: Source [ShareRoots].
+/// - [value]: Value to add.
+///
+/// ## Returns
+/// Updated [ShareRoots].
+share_roots_with_shared_value(r: ShareRoots, value: ValueId) -> ShareRoots = r with {
+  shared_values = r.shared_values.set(value, true),
+};
+
+/// Returns the members of [s] in ascending order (the Rust `BTreeSet` iteration order).
+///
+/// ## Params
+/// - [s]: ID set.
+///
+/// ## Returns
+/// Sorted member IDs, one sort per call.
+share_id_set_sorted(s: ShareIdSet) -> [int] = sort_ints(s.keys());
+
+/// Sets whether exported functions may be entered concurrently.
+///
+/// ## Params
+/// - [r]: Source [ShareRoots].
+/// - [enabled]: New flag.
+///
+/// ## Returns
+/// Updated [ShareRoots].
+share_roots_with_exported_parallel(r: ShareRoots, enabled: bool) -> ShareRoots = r with {
+  exported_may_run_parallel = enabled,
+};
+
+/// Sets whether `PortCall` values cross inter-thread channel boundaries.
+///
+/// ## Params
+/// - [r]: Source [ShareRoots].
+/// - [enabled]: New flag.
+///
+/// ## Returns
+/// Updated [ShareRoots].
+share_roots_with_ports_share(r: ShareRoots, enabled: bool) -> ShareRoots = r with {
+  ports_share_values = enabled,
+};
+
+/// Boundary category where a heap or mixed value crosses into a shared scope.
+///
+/// ## Variants
+/// - [#parallelRegionEntry]: Enters a parallel region via parameter or outer capture.
+/// - [#parallelNodeInput]: Enters a parallel fork/spawn node as an input operand.
+/// - [#parallelFuncArg]: Passed as an argument to a parallel entry function.
+/// - [#sharedLambdaCapture]: Captured by a `#maybeShared` closure.
+/// - [#portChannelEscape]: Pushed or synced across an inter-thread `PortCall` channel.
+type PromoteKind = #parallelRegionEntry
+  | #parallelNodeInput
+  | #parallelFuncArg
+  | #sharedLambdaCapture
+  | #portChannelEscape;
+
+/// Digest tag byte of [k] (`1..=5`, which is also its sort rank).
+///
+/// ## Params
+/// - [k]: Target [PromoteKind].
+///
+/// ## Returns
+/// Tag byte.
+promote_kind_tag(k: PromoteKind) -> int = match k {
+  #parallelRegionEntry -> 1,
+  #parallelNodeInput -> 2,
+  #parallelFuncArg -> 3,
+  #sharedLambdaCapture -> 4,
+  #portChannelEscape -> 5,
+};
+
+/// Canonical boundary site requiring atomic RC promotion or deferred fork transfer (§2.5).
+///
+/// ## Fields
+/// - [region]: Region where the transfer occurs.
+/// - [node]: Transferring node, or `#none` for a region-result outer capture.
+/// - [slot]: Operand, capture, or result slot (`4294967295` = `u32::MAX` for an outer reference).
+/// - [value]: Heap or mixed value crossing the boundary.
+/// - [kind]: Boundary [PromoteKind].
+struct PromoteSite {
+  region: RegionId,
+  node: #none | #some(NodeId),
+  slot: int,
+  value: ValueId,
+  kind: PromoteKind,
+}
+
+/// Total order matching the Rust derived `Ord` on `PromoteSite` (field order; `None` node first).
+///
+/// ## Params
+/// - [a]: Left [PromoteSite].
+/// - [b]: Right [PromoteSite].
+///
+/// ## Returns
+/// Negative, zero, or positive.
+promote_site_cmp(a: PromoteSite, b: PromoteSite) -> int {
+  node_cmp = opt_node_cmp(a.node, b.node);
+  if a.region != b.region { a.region - b.region } else if node_cmp != 0 { node_cmp } else if a.slot
+    != b.slot { a.slot - b.slot } else if a.value != b.value { a.value - b.value } else {
+    promote_kind_tag(a.kind) - promote_kind_tag(b.kind)
+  }
+}
+
+/// Total order on optional node IDs matching the Rust derived `Ord` on `Option<NodeId>` (`None` first).
+///
+/// ## Params
+/// - [a]: Left optional node.
+/// - [b]: Right optional node.
+///
+/// ## Returns
+/// Negative, zero, or positive.
+local opt_node_cmp(a: #none | #some(NodeId), b: #none | #some(NodeId)) -> int = match a {
+  #none -> match b { #none -> 0, #some(_) -> -1 },
+  #some(x) -> match b { #none -> 1, #some(y) -> x - y },
+};
+
+/// Per-function share summary computed in bottom-up call-graph SCC order.
+///
+/// ## Fields
+/// - [param_modes]: Share mode of each formal parameter.
+/// - [result_modes]: Share mode of each result.
+/// - [may_run_in_parallel]: Function is a parallel root or reachable from a parallel scope.
+/// - [call_scc]: Bottom-up Tarjan SCC index in the call graph.
+struct FuncShareSummary {
+  param_modes: [ShareMode],
+  result_modes: [ShareMode],
+  may_run_in_parallel: bool,
+  call_scc: int,
+}
+
+/// Summary counters for a [SharePlan].
+///
+/// ## Fields
+/// - [local_heap_values]: Heap or mixed values proven thread-local.
+/// - [shared_heap_values]: Heap or mixed values needing atomic RC.
+/// - [scalar_values]: Unboxed scalar values.
+/// - [promote_sites]: Recorded promotion sites.
+/// - [parallel_regions]: Regions inside a parallel scope.
+/// - [parallel_funcs]: Functions that may run in parallel.
+struct ShareStats {
+  local_heap_values: int,
+  shared_heap_values: int,
+  scalar_values: int,
+  promote_sites: int,
+  parallel_regions: int,
+  parallel_funcs: int,
+}
+
+/// Complete static share-analysis plan for a `ZirModule`.
+///
+/// ## Fields
+/// - [value_modes]: Dense per-value [ShareMode] indexed by value ID.
+/// - [func_summaries]: Dense per-function [FuncShareSummary] indexed by function ID.
+/// - [region_parallel]: Dense per-region flag (`true` iff inside a parallel scope).
+/// - [promote_to_atomic]: Sorted, deduplicated promotion sites.
+/// - [digest]: BLAKE3 digest (`#zir` domain) committing to the plan.
+struct SharePlan {
+  value_modes: [ShareMode],
+  func_summaries: [FuncShareSummary],
+  region_parallel: [bool],
+  promote_to_atomic: [PromoteSite],
+  digest: Digest,
+}
+
+/// Returns the inferred mode of [value] (`#local` when out of bounds).
+///
+/// ## Params
+/// - [p]: Target [SharePlan].
+/// - [value]: Queried value.
+///
+/// ## Returns
+/// The [ShareMode].
+share_plan_value_mode(p: SharePlan, value: ValueId) -> ShareMode = p.value_modes[value]
+  else #outOfBounds -> #local;
+
+/// Returns the [RcKind] specialization for [value] in [m] (missing facts count as `#mixed`).
+///
+/// ## Params
+/// - [p]: Target [SharePlan].
+/// - [m]: Owning `ZirModule`.
+/// - [value]: Queried value.
+///
+/// ## Returns
+/// The [RcKind].
+share_plan_rc_kind(p: SharePlan, m: ZirModule, value: ValueId) -> RcKind {
+  repr: ValueRepr = match zir_edge_fact(m, value) { #some(f) -> edge_fact_value_repr(f), #none -> #mixed };
+  rc_kind_from_repr_and_mode(repr, share_plan_value_mode(p, value))
+}
+
+/// Returns the published summary for [func].
+///
+/// ## Params
+/// - [p]: Target [SharePlan].
+/// - [func]: Queried function.
+///
+/// ## Returns
+/// `#some(summary)` or `#none` when out of bounds.
+share_plan_func_summary(p: SharePlan, func: FuncId) -> #some(FuncShareSummary) | #none = if func >= 0
+  && func < p.func_summaries.len {
+  match p.func_summaries[func] { #outOfBounds -> #none, s -> #some(s) }
+} else { #none };
+
+/// Returns `true` when [region] runs inside a parallel scope.
+///
+/// ## Params
+/// - [p]: Target [SharePlan].
+/// - [region]: Queried region.
+///
+/// ## Returns
+/// The flag, `false` when out of bounds.
+share_plan_is_region_parallel(p: SharePlan, region: RegionId) -> bool = p.region_parallel[region]
+  else #outOfBounds -> false;
+
+/// Returns every promotion site attached to [node], in plan order.
+///
+/// ## Params
+/// - [p]: Target [SharePlan].
+/// - [node]: Queried node.
+///
+/// ## Returns
+/// Matching [PromoteSite] list.
+share_plan_promote_sites_for_node(p: SharePlan, node: NodeId) -> [PromoteSite] = loop i {
+  initial .out: [PromoteSite] = [];
+  while i < p.promote_to_atomic.len;
+  out' = match p.promote_to_atomic[i] {
+    #outOfBounds -> out,
+    s -> {
+      hit = match s.node { #some(n) -> n == node, #none -> false };
+      if hit then out.push(s) else out
+    },
+  };
+}.out;
+
+/// Computes summary statistics across [m] under [p].
+///
+/// ## Params
+/// - [p]: Target [SharePlan].
+/// - [m]: Owning `ZirModule`.
+///
+/// ## Returns
+/// The [ShareStats].
+share_plan_stats(p: SharePlan, m: ZirModule) -> ShareStats {
+  par_regions = loop i {
+    initial n = 0;
+    while i < p.region_parallel.len;
+    if p.region_parallel[i] else #outOfBounds -> false {
+      n' = n + 1;
+    };
+    n
+  };
+  par_funcs = loop i {
+    initial n = 0;
+    while i < p.func_summaries.len;
+    hit = match p.func_summaries[i] { #outOfBounds -> false, s -> s.may_run_in_parallel };
+    if hit {
+      n' = n + 1;
+    };
+    n
+  };
+  // Classify every module value by its RC specialization.
+  (scal, loc, shr) = loop v {
+    initial c_s = 0;
+    initial c_l = 0;
+    initial c_a = 0;
+    while v < m.values.len;
+    kind = share_plan_rc_kind(p, m, v);
+    c_s' = c_s + match kind { #none -> 1, _ -> 0 };
+    c_l' = c_l + match kind { #nonAtomic -> 1, _ -> 0 };
+    c_a' = c_a + match kind { #atomic -> 1, _ -> 0 };
+    (c_s, c_l, c_a)
+  };
+  ShareStats(
+    local_heap_values: loc,
+    shared_heap_values: shr,
+    scalar_values: scal,
+    promote_sites: p.promote_to_atomic.len,
+    parallel_regions: par_regions,
+    parallel_funcs: par_funcs,
+  )
+}

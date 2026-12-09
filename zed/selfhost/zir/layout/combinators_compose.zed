@@ -1,0 +1,455 @@
+//! Mirrors: crates/zed-zir/src/layout/combinators.rs
+//!
+//! Strictly iterative CuTe-style `coalesce`, hierarchical `compose`, and stack-based leaf tree mapping
+//! (`map_mode_leaves_iter`) (`design/04-05 §8.4`).
+//!
+//! Mirrors `coalesce`, `compose`, `compose_1d`, `consume_outer_stride`, `split_outer_shape`, and
+//! `map_mode_leaves_iter` from `crates/zed-zir/src/layout/combinators.rs` verbatim in pure
+//! `SyntaxMode::DotAssign`. `complement`, `logical_divide`, and `zipped_divide` live in
+//! `zir.layout.combinators`.
+
+import zir.layout.core.{ZirLayout, zir_layout_is_affine};
+
+import zir.layout.cosize.{compute_cosize_from_leaves};
+
+import zir.layout.dim.{
+  LayoutDim,
+  layout_dim_as_static,
+  layout_dim_eq,
+  layout_dim_is_one,
+  layout_dim_is_zero,
+  layout_dim_one,
+  layout_dim_show,
+  layout_dim_zero,
+};
+
+import zir.layout.dim_arith.{layout_dim_div_exact, layout_dim_dominates, layout_dim_mul};
+
+import zir.layout.error.{LayoutError};
+
+import zir.layout.eval.{FlatLeaf, flatten_leaves, zir_layout_total_size};
+
+import zir.layout.mode.{LayoutMode, OptSymId, layout_mode_leaf};
+
+import zir.layout.witness.{validate_layout_structure, verify_leaves_injective};
+
+/// Sentinel [FlatLeaf] for total array defaults.
+local dummy_leaf() -> FlatLeaf {
+  FlatLeaf(name: #none, shape: layout_dim_one(), stride: layout_dim_zero())
+}
+
+/// Sentinel [LayoutMode] for total array defaults.
+local dummy_mode() -> LayoutMode {
+  layout_mode_leaf(layout_dim_one(), layout_dim_zero())
+}
+
+/// Flattens adjacent contiguous modes in colexicographical order ($d_{i+1} = s_i \cdot d_i$), dropping
+/// redundant size-1 modes while preserving `eval_layout_linear_index(idx)` identically.
+///
+/// Mirrors `combinators::coalesce` verbatim.
+///
+/// ## Params
+/// - [layout]: Input layout descriptor.
+///
+/// ## Returns
+/// Coalesced [ZirLayout] preserving `offset` and `swizzle`, or `#err(LayoutError)`.
+coalesce(layout: ZirLayout) -> ZirLayout | #err(LayoutError) {
+  match validate_layout_structure(layout) {
+    #err(e) -> #err(e),
+    leaves -> {
+      // Merge consecutive leaves when `prev.stride * prev.shape == leaf.stride`.
+      def_lf = dummy_leaf();
+      empty_lf: [FlatLeaf] = [];
+      merged = loop i {
+        initial .acc: [FlatLeaf] = [];
+        while i < leaves.len;
+        lf = leaves[i] else #outOfBounds -> def_lf;
+        if !layout_dim_is_one(lf.shape) {
+          if acc.len > 0 {
+            prev = acc[acc.len - 1] else #outOfBounds -> def_lf;
+            if layout_dim_eq(layout_dim_mul(prev.stride, prev.shape), lf.stride) {
+              (head, _) = acc.pop() else #empty -> (empty_lf, def_lf);
+              combined = FlatLeaf(
+                name: #none,
+                shape: layout_dim_mul(prev.shape, lf.shape),
+                stride: prev.stride,
+              );
+              acc' = head.push(combined);
+            } else {
+              acc' = acc.push(lf);
+            };
+          } else {
+            acc' = acc.push(lf);
+          };
+        };
+      }.acc;
+      mode: LayoutMode = if merged.len == 0 {
+        layout_mode_leaf(layout_dim_one(), layout_dim_zero())
+      } else if merged.len == 1 {
+        only = merged[0] else #outOfBounds -> def_lf;
+        #leaf(only.name, only.shape, only.stride)
+      } else {
+        children = loop i {
+          initial .out: [LayoutMode] = [];
+          while i < merged.len;
+          lf = merged[i] else #outOfBounds -> def_lf;
+          out' = out.push(#leaf(lf.name, lf.shape, lf.stride));
+        }.out;
+        #tuple(#none, children)
+      };
+      ZirLayout(mode:, offset: layout.offset, swizzle: layout.swizzle)
+    },
+  }
+}
+
+/// Worklist frame for strictly iterative leaf mapping over a [LayoutMode] tree.
+///
+/// ## Variants
+/// - [#enter]: Descend into a subtree.
+/// - [#buildTuple]: Pop `count` mapped children from the result stack into `#tuple(name, children)`.
+local type MapModeStep = #enter(LayoutMode) | #buildTuple(OptSymId, int);
+
+/// Splits the last [count] modes off [results] in $O(\text{count})$, like Rust `Vec::split_off`.
+///
+/// ## Params
+/// - [results]: Result stack.
+/// - [count]: Number of trailing modes to remove (clamped to `results.len`).
+///
+/// ## Returns
+/// `(kept, tail)` where `tail` keeps the original order of the removed modes.
+local split_off_results(results: [LayoutMode], count: int) -> ([LayoutMode], [LayoutMode]) {
+  def_m = dummy_mode();
+  empty_modes: [LayoutMode] = [];
+  popped = loop k {
+    initial .st = results;
+    initial .rev: [LayoutMode] = [];
+    while k < count && st.len > 0;
+    (r, x) = st.pop() else #empty -> (empty_modes, def_m);
+    st' = r;
+    rev' = rev.push(x);
+  };
+  n = popped.rev.len;
+  tail = loop i {
+    initial .acc: [LayoutMode] = [];
+    while i < n;
+    acc' = acc.push(popped.rev[n - 1 - i] else #outOfBounds -> def_m);
+  }.acc;
+  (popped.st, tail)
+}
+
+/// Strictly iterative tree map replacing each leaf of [root] with `f(leaf)` (zero native recursion,
+/// $O(|\text{nodes}|)$).
+///
+/// Mirrors `combinators::map_mode_leaves_iter` verbatim.
+///
+/// ## Params
+/// - [root]: Input hierarchical mode tree.
+/// - [f]: Fallible per-leaf mapping function `(FlatLeaf) -> LayoutMode | #err(LayoutError)`.
+///
+/// ## Returns
+/// Transformed [LayoutMode] preserving tuple hierarchy, or the first `#err(LayoutError)`.
+map_mode_leaves_iter(root: LayoutMode, f: FlatLeaf -> LayoutMode | #err(LayoutError)) -> LayoutMode
+  | #err(LayoutError) {
+  def_m = dummy_mode();
+  def_step: MapModeStep = #enter(def_m);
+  empty_steps: [MapModeStep] = [];
+  empty_modes: [LayoutMode] = [];
+  scan = loop {
+    initial work: [MapModeStep] = [#enter(root)];
+    initial .results: [LayoutMode] = [];
+    initial .failed = false;
+    initial .err: LayoutError = #negativeDimension(0);
+    while work.len > 0 && !failed;
+    (rest, step) = work.pop() else #empty -> (empty_steps, def_step);
+    match step {
+      #enter(node) -> match node {
+        #leaf(name, shape, stride) -> {
+          lf = FlatLeaf(name:, shape:, stride:);
+          match f(lf) {
+            #err(e) -> {
+              work' = rest;
+              failed' = true;
+              err' = e;
+            },
+            mapped -> {
+              work' = rest;
+              results' = results.push(mapped);
+            },
+          };
+        },
+        #tuple(name, children) -> {
+          w0 = rest.push(#buildTuple(name, children.len));
+          n = children.len;
+          work' = loop i {
+            initial .st = w0;
+            while i < n;
+            ch = children[n - 1 - i] else #outOfBounds -> def_m;
+            st' = st.push(#enter(ch));
+          }.st;
+        },
+      },
+      #buildTuple(name, count) -> {
+        (kept, kids) = split_off_results(results, count);
+        work' = rest;
+        results' = kept.push(#tuple(name, kids));
+      },
+    };
+  };
+  if scan.failed { #err(scan.err) } else if scan.results.len == 0 { def_m } else {
+    (_, top) = scan.results.pop() else #empty -> (empty_modes, def_m);
+    top
+  }
+}
+
+/// Consumes [inner_stride] across the flattened outer layout [outer], locating the starting outer mode
+/// `(idx, cur_shape, cur_stride)` where the inner leaf begins.
+///
+/// ## Params
+/// - [outer]: Coalesced flattened leaves of the outer layout.
+/// - [inner_stride]: Non-zero inner leaf stride to advance through [outer].
+///
+/// ## Returns
+/// Triple `(idx, cur_shape, cur_stride)`, or `#err(#incompatibleComposition(...))`.
+local consume_outer_stride(outer: [FlatLeaf], inner_stride: LayoutDim) -> (int, LayoutDim, LayoutDim)
+  | #err(LayoutError) {
+  def_lf = dummy_leaf();
+  res = loop {
+    initial rem_stride: LayoutDim = inner_stride;
+    initial idx = 0;
+    initial .done = false;
+    initial .failed = false;
+    initial .out_idx = 0;
+    initial .out_shape: LayoutDim = layout_dim_one();
+    initial .out_stride: LayoutDim = layout_dim_zero();
+    initial .err: LayoutError = #negativeDimension(0);
+    while idx < outer.len && !done && !failed;
+    lf = outer[idx] else #outOfBounds -> def_lf;
+    s = lf.shape;
+    d = lf.stride;
+    if layout_dim_is_one(rem_stride) {
+      done' = true;
+      out_idx' = idx;
+      out_shape' = s;
+      out_stride' = d;
+    } else {
+      match layout_dim_div_exact(rem_stride, s) {
+        #some(q) -> {
+          rem_stride' = q;
+          idx' = idx + 1;
+        },
+        #none -> match layout_dim_div_exact(s, rem_stride) {
+          #some(sub_s) -> {
+            done' = true;
+            out_idx' = idx;
+            out_shape' = sub_s;
+            out_stride' = layout_dim_mul(d, rem_stride);
+          },
+          #none -> {
+            failed' = true;
+            err' = #incompatibleComposition(
+              "inner stride `"
+                ++ layout_dim_show(rem_stride)
+                ++ "` is indivisible with outer mode extent `"
+                ++ layout_dim_show(s)
+                ++ "`",
+            );
+          },
+        },
+      };
+    };
+  };
+  if res.failed { #err(res.err) } else if res.done { (res.out_idx, res.out_shape, res.out_stride) } else {
+    #err(
+      #incompatibleComposition(
+        "inner stride `" ++ layout_dim_show(inner_stride) ++ "` exceeds outer layout domain",
+      ),
+    )
+  }
+}
+
+/// Splits [inner_shape] across consecutive modes of [outer] starting at `(idx0, cur_shape0, cur_stride0)`.
+///
+/// ## Params
+/// - [outer]: Coalesced flattened leaves of the outer layout.
+/// - [idx0]: Starting outer mode index.
+/// - [cur_shape0]: Remaining extent at outer mode [idx0].
+/// - [cur_stride0]: Effective stride at outer mode [idx0].
+/// - [inner_shape]: Inner leaf extent to distribute across outer modes.
+///
+/// ## Returns
+/// Non-empty `[LayoutMode]` pieces whose colexicographical product equals [inner_shape].
+local split_outer_shape(
+  outer: [FlatLeaf],
+  idx0: int,
+  cur_shape0: LayoutDim,
+  cur_stride0: LayoutDim,
+  inner_shape: LayoutDim,
+) -> [LayoutMode] | #err(LayoutError) {
+  def_lf = dummy_leaf();
+  res = loop {
+    initial idx = idx0;
+    initial cur_shape: LayoutDim = cur_shape0;
+    initial cur_stride: LayoutDim = cur_stride0;
+    initial rem_shape: LayoutDim = inner_shape;
+    initial .pieces: [LayoutMode] = [];
+    initial .done = false;
+    initial .failed = false;
+    initial .err: LayoutError = #negativeDimension(0);
+    while !done && !failed;
+    // Check whether `rem_shape` fits cleanly within the current outer mode.
+    fits_cur = match layout_dim_as_static(rem_shape) {
+      #some(rb) -> match layout_dim_as_static(cur_shape) {
+        #some(cs) -> rb <= cs,
+        #none -> layout_dim_eq(rem_shape, cur_shape)
+          || match layout_dim_div_exact(cur_shape, rem_shape) { #some(_) -> true, #none -> false },
+      },
+      #none -> layout_dim_eq(rem_shape, cur_shape)
+        || match layout_dim_div_exact(cur_shape, rem_shape) { #some(_) -> true, #none -> false },
+    };
+    if fits_cur {
+      pieces' = pieces.push(layout_mode_leaf(rem_shape, cur_stride));
+      done' = true;
+    } else {
+      match layout_dim_div_exact(rem_shape, cur_shape) {
+        #some(q) -> {
+          pieces' = pieces.push(layout_mode_leaf(cur_shape, cur_stride));
+          rem_shape' = q;
+          nxt_idx = idx + 1;
+          if nxt_idx >= outer.len {
+            failed' = true;
+            err' = #incompatibleComposition(
+              "inner extent `" ++ layout_dim_show(inner_shape) ++ "` exceeds outer layout domain",
+            );
+          } else {
+            nxt_lf = outer[nxt_idx] else #outOfBounds -> def_lf;
+            idx' = nxt_idx;
+            cur_shape' = nxt_lf.shape;
+            cur_stride' = nxt_lf.stride;
+          };
+        },
+        #none -> {
+          failed' = true;
+          err' = #incompatibleComposition(
+            "inner extent `"
+              ++ layout_dim_show(rem_shape)
+              ++ "` straddles outer mode boundary `"
+              ++ layout_dim_show(cur_shape)
+              ++ "`",
+          );
+        },
+      };
+    };
+  };
+  if res.failed then #err(res.err) else res.pieces
+}
+
+/// Composes one inner leaf [inner] through coalesced flattened outer modes [outer].
+local compose_1d(outer: [FlatLeaf], inner: FlatLeaf) -> LayoutMode | #err(LayoutError) {
+  if layout_dim_is_one(inner.shape) || layout_dim_is_zero(inner.stride) {
+    #leaf(inner.name, inner.shape, layout_dim_zero())
+  } else {
+    match consume_outer_stride(outer, inner.stride) {
+      #err(e) -> #err(e),
+      (idx, cur_shape, cur_stride) -> match split_outer_shape(
+        outer,
+        idx,
+        cur_shape,
+        cur_stride,
+        inner.shape,
+      ) {
+        #err(e) -> #err(e),
+        pieces -> if pieces.len == 1 {
+          only = pieces[0] else #outOfBounds -> dummy_mode();
+          match only {
+            #leaf(_, sh, st) -> #leaf(inner.name, sh, st),
+            #tuple(_, ch) -> #tuple(inner.name, ch),
+          }
+        } else { #tuple(inner.name, pieces) },
+      },
+    }
+  }
+}
+
+/// Computes the inner image cosize check for `compose(outer, inner)`.
+local validate_inner_for_compose(outer: ZirLayout, inner_leaves: [FlatLeaf]) -> #ok | #err(LayoutError) {
+  def_lf = dummy_leaf();
+  scan = loop i {
+    initial .nonzero: [FlatLeaf] = [];
+    initial .has_zero_shape = false;
+    while i < inner_leaves.len;
+    lf = inner_leaves[i] else #outOfBounds -> def_lf;
+    if layout_dim_is_zero(lf.shape) {
+      has_zero_shape' = true;
+    };
+    if !layout_dim_is_zero(lf.stride) {
+      nonzero' = nonzero.push(lf);
+    };
+  };
+  match verify_leaves_injective(scan.nonzero) {
+    #err(e) -> #err(e),
+    #ok -> {
+      cosize_res: LayoutDim | #err(LayoutError) = if scan.has_zero_shape {
+        layout_dim_zero()
+      } else if scan.nonzero.len == 0 { layout_dim_one() } else { compute_cosize_from_leaves(scan.nonzero) };
+      match cosize_res {
+        #err(e) -> #err(e),
+        inner_cosize -> {
+          outer_size = zir_layout_total_size(outer);
+          if !layout_dim_is_zero(inner_cosize) && !layout_dim_dominates(outer_size, inner_cosize) {
+            #err(
+              #incompatibleComposition(
+                "inner layout image cosize `"
+                  ++ layout_dim_show(inner_cosize)
+                  ++ "` exceeds outer layout domain `"
+                  ++ layout_dim_show(outer_size)
+                  ++ "`",
+              ),
+            )
+          } else { #ok }
+        },
+      }
+    },
+  }
+}
+
+/// Hierarchical layout composition $A \circ B$ satisfying $(A \circ B)(i) = A(B(i))$, preserving $B$'s
+/// hierarchical tuple tree strictly iteratively ($O(|A| + |B|)$).
+///
+/// Rejects composing over a non-affine swizzled inner layout (`!is_affine(inner)`), a non-zero inner offset,
+/// overlapping inner strides, or domain overflow. Mirrors `combinators::compose` verbatim.
+///
+/// ## Params
+/// - [outer]: Outer layout $A$.
+/// - [inner]: Affine zero-offset inner layout $B$.
+///
+/// ## Returns
+/// Composed [ZirLayout] $A \circ B$, or `#err(LayoutError)`.
+compose(outer: ZirLayout, inner: ZirLayout) -> ZirLayout | #err(LayoutError) {
+  match validate_layout_structure(outer) {
+    #err(e) -> #err(e),
+    _ -> match validate_layout_structure(inner) {
+      #err(e) -> #err(e),
+      inner_leaves -> if !zir_layout_is_affine(inner) {
+        #err(
+          #nonAffineComposition("cannot affinely compose outer layout over non-affine swizzled inner layout"),
+        )
+      } else if !layout_dim_is_zero(inner.offset) {
+        #err(#incompatibleComposition("inner layout offset must be zero for exact hierarchical composition"))
+      } else {
+        match validate_inner_for_compose(outer, inner_leaves) {
+          #err(e) -> #err(e),
+          #ok -> match coalesce(outer) {
+            #err(e) -> #err(e),
+            coal_outer -> {
+              flat_outer = flatten_leaves(coal_outer.mode);
+              match map_mode_leaves_iter(inner.mode, (lf: FlatLeaf) -> compose_1d(flat_outer, lf)) {
+                #err(e) -> #err(e),
+                mode -> ZirLayout(mode:, offset: outer.offset, swizzle: outer.swizzle),
+              }
+            },
+          },
+        }
+      },
+    },
+  }
+}

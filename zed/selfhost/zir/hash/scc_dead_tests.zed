@@ -1,0 +1,344 @@
+//! Checks the cross-region escape marking of `collect_used_outside_region` and the complex-dead flag of
+//! `collect_dead_peers` on small built modules. Every case builds a fixed-size module and runs in constant
+//! space.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc/dead_tests.rs
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_attach_keypath,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_gamma, builder_emit_prim};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.hash.scc_dead.{collect_dead_peers};
+
+import zir.hash.scc_dead_types.{DeadCtx, collect_used_outside_region};
+
+import zir.hash.scc_types.{dead_scratch_default};
+
+import zir.hash_region.{hash_region_tree_peer_neutral};
+
+import zir.hash_region_state.{LiveTag, region_hasher_new};
+
+import zir.keypath.{
+  ValueKeyPath,
+  keypath_from_steps,
+  origin_synthetic,
+  value_keypath_derived,
+  value_keypath_root,
+};
+
+import zir.validate.{validate_module};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import ds.id.{fill_ints};
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+/// Module builder that records whether every builder call succeeded.
+///
+/// ## Fields
+/// - [b]: Module under construction.
+/// - [ok]: `false` once any builder call has failed.
+struct TestBuild { b: ModuleBuilder, ok: bool }
+
+/// Integer edge fact shared by every value of the test modules.
+///
+/// ## Returns
+/// `EdgeFact::typed(ZirType::Int)`.
+local int_fact() -> EdgeFact = edge_fact_typed(#int);
+
+/// Starts a function whose parameters carry [facts].
+///
+/// ## Params
+/// - [t]: Builder state.
+/// - [name]: Interned function name.
+/// - [facts]: One fact per parameter.
+/// - [exported]: Export flag.
+///
+/// ## Returns
+/// `(builder state, function, body region, parameter values)`.
+local tb_func(t: TestBuild, name: SymId, facts: [EdgeFact], exported: bool) -> (
+  TestBuild,
+  FuncId,
+  RegionId,
+  [ValueId],
+) {
+  specs = loop i {
+    initial .acc = [];
+    while i < facts.len;
+    acc' = acc.push(param_spec_new(facts[i] else #outOfBounds -> int_fact()));
+  }.acc;
+  match builder_begin_function(t.b, name, specs, exported, span_synthetic()) {
+    #err(_) -> (t with { ok = false }, 0, 0, []),
+    (b1, fid, body, ps) -> (t with { b = b1 }, fid, body, ps),
+  }
+}
+
+/// Creates a gamma branch region with one integer parameter.
+///
+/// ## Params
+/// - [t]: Builder state.
+///
+/// ## Returns
+/// `(builder state, branch region, its parameter)`.
+local tb_branch(t: TestBuild) -> (TestBuild, RegionId, ValueId) = match builder_create_region(
+  t.b,
+  #gammaBranch,
+  [param_spec_new(int_fact())],
+) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, rid, ps) -> (t with { b = b1 }, rid, ps[0] else #outOfBounds -> 0),
+};
+
+/// Emits an integer constant into [region].
+///
+/// ## Params
+/// - [t]: Builder state.
+/// - [region]: Target region.
+/// - [n]: Constant value.
+///
+/// ## Returns
+/// `(builder state, constant value)`.
+local tb_int(t: TestBuild, region: RegionId, n: int) -> (TestBuild, ValueId) = match builder_emit_const(
+  t.b,
+  region,
+  #int(n),
+  int_fact(),
+  span_synthetic(),
+) {
+  #err(_) -> (t with { ok = false }, 0),
+  (b1, _, v) -> (t with { b = b1 }, v),
+};
+
+/// Emits an integer addition into [region].
+///
+/// ## Params
+/// - [t]: Builder state.
+/// - [region]: Target region.
+/// - [x]: Left operand.
+/// - [y]: Right operand.
+///
+/// ## Returns
+/// `(builder state, sum value)`.
+local tb_add(t: TestBuild, region: RegionId, x: ValueId, y: ValueId) -> (
+  TestBuild,
+  ValueId,
+) = match builder_emit_prim(t.b, region, #add, [x, y], int_fact(), span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0),
+  (b1, _, v) -> (t with { b = b1 }, v),
+};
+
+/// Emits a gamma node with one integer output.
+///
+/// ## Params
+/// - [t]: Builder state.
+/// - [region]: Enclosing region.
+/// - [cond]: Predicate value.
+/// - [fwd]: Forwarded inputs.
+/// - [branches]: Branch regions.
+///
+/// ## Returns
+/// `(builder state, gamma output)`.
+local tb_gamma(t: TestBuild, region: RegionId, cond: ValueId, fwd: [ValueId], branches: [RegionId]) -> (
+  TestBuild,
+  ValueId,
+) = match builder_emit_gamma(t.b, region, cond, fwd, branches, [int_fact()], span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0),
+  (b1, _, outs) -> (t with { b = b1 }, outs[0] else #outOfBounds -> 0),
+};
+
+/// Emits a direct call of [callee] with one argument and one integer result.
+///
+/// ## Params
+/// - [t]: Builder state.
+/// - [region]: Enclosing region.
+/// - [callee]: Called function.
+/// - [arg]: Argument value.
+///
+/// ## Returns
+/// `(builder state, call result)`.
+local tb_apply(t: TestBuild, region: RegionId, callee: FuncId, arg: ValueId) -> (
+  TestBuild,
+  ValueId,
+) = match builder_emit_apply(t.b, region, #direct(callee), [arg], [int_fact()], span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0),
+  (b1, _, outs) -> (t with { b = b1 }, outs[0] else #outOfBounds -> 0),
+};
+
+/// Attaches [kp] to the module under construction.
+///
+/// ## Params
+/// - [t]: Builder state.
+/// - [kp]: Keypath entry.
+///
+/// ## Returns
+/// Updated builder state.
+local tb_kp(t: TestBuild, kp: ValueKeyPath) -> TestBuild = match builder_attach_keypath(t.b, kp) {
+  #err(_) -> t with { ok = false },
+  b1 -> t with { b = b1 },
+};
+
+/// Sets the results of [region].
+///
+/// ## Params
+/// - [t]: Builder state.
+/// - [region]: Target region.
+/// - [vs]: Result values.
+///
+/// ## Returns
+/// Updated builder state.
+local tb_results(
+  t: TestBuild,
+  region: RegionId,
+  vs: [ValueId],
+) -> TestBuild = match builder_set_region_results(t.b, region, vs) {
+  #err(_) -> t with { ok = false },
+  b1 -> t with { b = b1 },
+};
+
+/// Reads one escape flag, treating an out-of-range value as not escaped.
+///
+/// ## Params
+/// - [esc]: Escape flags indexed by value.
+/// - [v]: Value to read.
+///
+/// ## Returns
+/// The flag of [v].
+local escaped(esc: [bool], v: ValueId) -> bool = esc[v] else #outOfBounds -> false;
+
+/// Checks that only values used from another region, through an input, a region result, a keypath source, or
+/// a dynamic keypath key, are marked as escaping.
+///
+/// ## Returns
+/// True when the module validates and every escape flag matches.
+collect_used_outside_region_marks_exact_cross_region_escapes() -> bool {
+  (_it, name) = interner_intern(interner_new(), "escape_matrix");
+  (t1, fid, r0, ps) = tb_func(
+    TestBuild(b: builder_new(), ok: true),
+    name,
+    [int_fact(), edge_fact_typed(#bool)],
+    true,
+  );
+  t2 = t1 with { b = builder_set_entry(t1.b, fid) };
+  x0 = ps[0] else #outOfBounds -> 0;
+  cond0 = ps[1] else #outOfBounds -> 0;
+  // Values used only inside the entry region stay unmarked.
+  (t3, v_local_only) = tb_int(t2, r0, 10);
+  (t4, v_same_kp_dep) = tb_int(t3, r0, 11);
+  (t5, v_same_kp_owner) = tb_add(t4, r0, x0, v_local_only);
+  kp0 = keypath_from_steps([#rank(0)]);
+  t6 = tb_kp(t5, value_keypath_derived(v_same_kp_owner, v_same_kp_dep, #preserve, kp0, origin_synthetic()));
+  // One value per escape channel, each used from a gamma branch.
+  (t7, v_child_in) = tb_int(t6, r0, 20);
+  (t8, v_child_res) = tb_int(t7, r0, 21);
+  (t9, v_child_kp_src) = tb_int(t8, r0, 22);
+  (t10, v_child_kp_dyn) = tb_int(t9, r0, 23);
+  (t11, br0, bp0) = tb_branch(t10);
+  (t12, br0_sum) = tb_add(t11, br0, bp0, v_child_in);
+  kp1 = keypath_from_steps([#rank(1)]);
+  t13 = tb_kp(t12, value_keypath_derived(br0_sum, v_child_kp_src, #preserve, kp1, origin_synthetic()));
+  t14 = tb_results(t13, br0, [br0_sum]);
+  (t15, br1, bp1) = tb_branch(t14);
+  kp2 = keypath_from_steps([#dynamicKey(v_child_kp_dyn)]);
+  t16 = tb_kp(t15, value_keypath_root(bp1, kp2, origin_synthetic()));
+  t17 = tb_results(t16, br1, [v_child_res]);
+  (t18, gout) = tb_gamma(t17, r0, cond0, [x0], [br0, br1]);
+  (t19, ret) = tb_add(t18, r0, v_same_kp_owner, gout);
+  t20 = tb_results(t19, r0, [ret]);
+  m = builder_finish(t20.b);
+  valid = match validate_module(m) { #ok -> true, #err(_) -> false };
+  esc = collect_used_outside_region(m);
+  t20.ok
+    && valid
+    && !escaped(esc, v_local_only)
+    && !escaped(esc, v_same_kp_dep)
+    && !escaped(esc, v_same_kp_owner)
+    && escaped(esc, v_child_in)
+    && escaped(esc, v_child_res)
+    && escaped(esc, v_child_kp_src)
+    && escaped(esc, v_child_kp_dyn)
+}
+
+/// Runs one dead-peer case: `f0` calls `f1` and drops the result, directly or through a pure addition.
+///
+/// ## Params
+/// - [escape_in_other_region]: Whether the unwalked region of `f1` uses the dropped value.
+/// - [via_pure_cone]: Whether the dropped value is an addition fed by the call result.
+///
+/// ## Returns
+/// True when exactly one dead edge is found and the complex flag equals [escape_in_other_region].
+local dead_peer_case(escape_in_other_region: bool, via_pure_cone: bool) -> bool {
+  (it1, n0) = interner_intern(interner_new(), "f0");
+  (it2, n1) = interner_intern(it1, "f1");
+  (t1, f0, r0, p0) = tb_func(TestBuild(b: builder_new(), ok: true), n0, [int_fact()], true);
+  (t2, f1, r1, p1) = tb_func(t1, n1, [int_fact()], false);
+  t3 = t2 with { b = builder_set_entry(t2.b, f0) };
+  a0 = p0[0] else #outOfBounds -> 0;
+  a1 = p1[0] else #outOfBounds -> 0;
+  (t4, ca) = tb_apply(t3, r0, f1, a0);
+  (t5, target_val) = if via_pure_cone {
+    (t4c, c1) = tb_int(t4, r0, 1);
+    tb_add(t4c, r0, ca, c1)
+  } else { (t4, ca) };
+  t6 = tb_results(t5, r0, [a0]);
+  // The walk of `r0` never visits `r1`, so only the escape table can set the complex flag.
+  t7 = if escape_in_other_region {
+    (t6e, _sum) = tb_add(t6, r1, a1, target_val);
+    t6e
+  } else { t6 };
+  t8 = tb_results(t7, r1, [a1]);
+  m = builder_finish(t8.b);
+  visited = fill_ints(m.nodes.len, 0);
+  slots = fill_ints(m.nodes.len, 0);
+  ranks: int ->? int = Map().set(f0, 0).set(f1, 0);
+  digests: int ->? Digest = Map();
+  tag = LiveTag(visited:, stamp: 1, slots:);
+  match hash_region_tree_peer_neutral(region_hasher_new(m, it2), r0, digests, ranks, f0, tag) {
+    #err(_) -> false,
+    (rh, _root) -> {
+      comp: int ->? int = Map().set(f0, 0).set(f1, 1);
+      ctx = DeadCtx(
+        module: m,
+        interner: it2,
+        hasher: rh,
+        comp_index: comp,
+        visited_nodes: visited,
+        live_slot: slots,
+        self_idx: 0,
+        stamp: 1,
+      );
+      match collect_dead_peers(ctx, r0, dead_scratch_default()) {
+        #err(_) -> false,
+        (_dead, edges, complex) -> t8.ok && edges.len == 1 && complex == escape_in_other_region,
+      }
+    },
+  }
+}
+
+/// Checks that a dead call result used only from an unwalked sibling region sets the complex flag, with and
+/// without a pure cone between the call and the use.
+///
+/// ## Returns
+/// True when all four combinations match.
+dead_peer_outside_region_escape_sets_complex_without_child_walk() -> bool {
+  dead_peer_case(false, false)
+    && dead_peer_case(true, false)
+    && dead_peer_case(false, true)
+    && dead_peer_case(true, true)
+}

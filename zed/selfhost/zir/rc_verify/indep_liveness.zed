@@ -1,0 +1,403 @@
+//! Independent outer-reference liveness walk for the RC verifier, mirroring `IndepLiveness` in
+//! `crates/zed-zir/src/rc_verify/indep_liveness.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify/indep_liveness.rs
+//!
+//! The walk reads the raw module arenas only, so a defect in the planner's liveness pass cannot hide from
+//! verification. The region tree, Euler tour and lifting table live in `zir.rc_verify.indep_tree`.
+
+import zir.ir.{Region, ZirModule, zir_node_inputs};
+
+import zir.rc_model.{RcOp};
+
+import zir.rc_verify.base.{VerifyExt, verify_ext_else_shells_for_region, verify_ext_moved_outer_for};
+
+import zir.rc_verify.indep_tree.{IndepTree, indep_lift_to, indep_tree_build, map_list_get, map_list_push};
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.arr.{get_bool, get_int, sort_dedup_ints, sort_ints};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Independently computed region postorder, lifting tree, Euler-tour use index, and per-region outer capture
+/// sets (Rust `IndepLiveness`).
+///
+/// ## Fields
+/// - [tree]: Region tree, postorder, Euler tour and lifting table.
+/// - [outer_live_in]: `RegionId -> [ValueId]`, sorted and deduplicated (direct, top and lambda captures).
+/// - [top_captures]: `RegionId -> [ValueId]` of values defined in the parent and used in the subtree.
+/// - [use_regions]: `ValueId -> [int]` of uses encoded as `tin * stride + region`, ascending.
+/// - [stride]: Encoding stride (region count, at least `1`).
+struct IndepLiveness {
+  tree: IndepTree,
+  outer_live_in: Map(int, [ValueId]),
+  top_captures: Map(int, [ValueId]),
+  use_regions: Map(int, [int]),
+  stride: int,
+}
+
+/// Accumulator for [populate_sparse_outer].
+///
+/// ## Fields
+/// - [top]: Unsorted top-capture lists.
+/// - [outer]: Unsorted outer lists.
+/// - [uses]: Unsorted encoded use lists.
+/// - [seen]: Per-value dedup marks, cleared after each region.
+local struct OuterAcc { top: Map(int, [int]), outer: Map(int, [int]), uses: Map(int, [int]), seen: [bool] }
+
+/// Returns the independent region postorder.
+///
+/// ## Params
+/// - [live]: Independent liveness.
+///
+/// ## Returns
+/// Regions, children before parents.
+indep_region_postorder(live: IndepLiveness) -> [RegionId] = live.tree.postorder;
+
+/// Returns the outer capture set of [rid] (Rust `IndepLiveness::outer_live_in`).
+///
+/// ## Params
+/// - [live]: Independent liveness.
+/// - [rid]: Region.
+///
+/// ## Returns
+/// Sorted values; empty for an unknown region.
+indep_outer_live_in(live: IndepLiveness, rid: RegionId) -> [ValueId] = map_list_get(live.outer_live_in, rid);
+
+/// Returns values defined in the parent of [rid] and used in its subtree (Rust `top_captures`).
+///
+/// ## Params
+/// - [live]: Independent liveness.
+/// - [rid]: Region.
+///
+/// ## Returns
+/// Sorted values; empty for an unknown region.
+indep_top_captures(live: IndepLiveness, rid: RegionId) -> [ValueId] = map_list_get(live.top_captures, rid);
+
+/// Records [vid] once per region (the Rust `record` closure in `collect_direct_refs`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [acc]: `(seen, touched)`.
+/// - [vid]: Referenced value.
+///
+/// ## Returns
+/// The updated pair; an out-of-range value is ignored.
+local record_ref(m: ZirModule, acc: ([bool], [ValueId]), vid: ValueId) -> ([bool], [ValueId]) {
+  (seen, touched) = acc;
+  if vid >= 0 && vid < m.values.len && !get_bool(seen, vid, true) {
+    (set_bool(seen, vid, true), touched.push(vid))
+  } else { acc }
+}
+
+/// Lists the values referenced directly by [region]: results, node inputs, and `LoadParam` params (Rust
+/// `collect_direct_refs`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [region]: Region body.
+/// - [seen]: Dedup marks, all clear on entry.
+///
+/// ## Returns
+/// `(seen, touched)` in first-reference order; the caller clears [seen] afterward.
+local collect_direct_refs(m: ZirModule, region: Region, seen: [bool]) -> ([bool], [ValueId]) {
+  empty_v: [ValueId] = [];
+  // Region results come first, as in Rust.
+  after_results = loop i {
+    initial acc = (seen, empty_v);
+    while i < region.results.len;
+    acc' = record_ref(m, acc, get_int(region.results, i, -1));
+    acc
+  };
+  loop ni {
+    initial acc = after_results;
+    while ni < region.nodes.len;
+    nid = get_int(region.nodes, ni, -1);
+    ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    with_ins = loop k {
+      initial a = acc;
+      while k < ins.len;
+      a' = record_ref(m, a, get_int(ins, k, -1));
+      a
+    };
+    // `LoadParam` reads a parameter of this same region.
+    acc' = match m.nodes[nid] {
+      #outOfBounds -> with_ins,
+      nd -> match nd.kind {
+        #loadParam(index) -> {
+          p = get_int(region.params, index, -1);
+          if p >= 0 then record_ref(m, with_ins, p) else with_ins
+        },
+        _ -> with_ins,
+      },
+    };
+    acc
+  }
+}
+
+/// Adds one direct reference of [vid] in [rid] to the use index and capture lists (the body of the Rust
+/// `touched.drain` loop in `populate_sparse_outer`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [tree]: Region tree.
+/// - [acc]: Accumulator.
+/// - [rid]: Using region.
+/// - [enc]: Encoded use, `tin * stride + rid`.
+/// - [vid]: Referenced value.
+///
+/// ## Returns
+/// The updated accumulator.
+local record_use(
+  m: ZirModule,
+  tree: IndepTree,
+  acc: OuterAcc,
+  rid: RegionId,
+  enc: int,
+  vid: ValueId,
+) -> OuterAcc {
+  a0 = acc with { uses = map_list_push(acc.uses, vid, enc) };
+  match m.values[vid] {
+    #outOfBounds -> a0,
+    def -> if def.region == rid { a0 } else {
+      def_d = get_int(tree.depth, def.region, 0);
+      use_d = get_int(tree.depth, rid, 0);
+      o1 = map_list_push(a0.outer, rid, vid);
+      // The ancestor just below the definition region captures the value as a top capture.
+      (top2, o2) = if use_d > def_d {
+        top_child = indep_lift_to(tree, rid, def_d + 1);
+        if get_int(tree.parent, top_child, -1) == def.region {
+          (map_list_push(a0.top, top_child, vid), map_list_push(o1, top_child, vid))
+        } else { (a0.top, o1) }
+      } else { (a0.top, o1) };
+      // Every enclosing lambda deeper than the definition captures the value as well.
+      o3 = loop _step {
+        initial outer = o2;
+        initial cur = get_int(tree.nearest_lam, rid, -1);
+        while cur >= 0 && get_int(tree.depth, cur, 0) > def_d;
+        outer' = map_list_push(outer, cur, vid);
+        p = get_int(tree.parent, cur, -1);
+        cur' = if p >= 0 then get_int(tree.nearest_lam, p, -1) else -1;
+        outer
+      };
+      a0 with { top = top2, outer = o3 }
+    },
+  }
+}
+
+/// Sorts and deduplicates every list in [mp].
+///
+/// ## Params
+/// - [mp]: Map of lists.
+/// - [dedup]: `false` sorts only.
+///
+/// ## Returns
+/// The normalized map.
+local normalize_lists(mp: Map(int, [int]), dedup: bool) -> Map(int, [int]) {
+  ks = mp.keys();
+  loop i {
+    initial out = mp;
+    while i < ks.len;
+    k = get_int(ks, i, -1);
+    xs = map_list_get(mp, k);
+    out' = out.set(k, if dedup then sort_dedup_ints(xs) else sort_ints(xs));
+    out
+  }
+}
+
+/// Builds the use index and the sparse capture sets (Rust `populate_sparse_outer`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [tree]: Region tree.
+/// - [stride]: Use encoding stride.
+///
+/// ## Returns
+/// `(top, outer, uses)`, each normalized.
+local populate_sparse_outer(m: ZirModule, tree: IndepTree, stride: int) -> (
+  Map(int, [int]),
+  Map(int, [int]),
+  Map(int, [int]),
+) {
+  start = OuterAcc(top: Map(), outer: Map(), uses: Map(), seen: fill_bools(m.values.len, false));
+  fin = loop rid {
+    initial acc = start;
+    while rid < m.regions.len;
+    acc' = match m.regions[rid] {
+      #outOfBounds -> acc,
+      region -> {
+        enc = get_int(tree.tin, rid, 0) * stride + rid;
+        (seen1, touched) = collect_direct_refs(m, region, acc.seen);
+        loop k {
+          initial a = acc with { seen = seen1 };
+          while k < touched.len;
+          vid = get_int(touched, k, -1);
+          // Clear the mark so the next region starts clean.
+          a1 = a with { seen = set_bool(a.seen, vid, false) };
+          a' = record_use(m, tree, a1, rid, enc, vid);
+          a
+        }
+      },
+    };
+    acc
+  };
+  (normalize_lists(fin.top, true), normalize_lists(fin.outer, true), normalize_lists(fin.uses, false))
+}
+
+/// Walks [m] directly without the planner's liveness pass (Rust `IndepLiveness::compute`).
+///
+/// ## Params
+/// - [m]: Module.
+///
+/// ## Returns
+/// The independent liveness.
+indep_liveness_compute(m: ZirModule) -> IndepLiveness {
+  tree = indep_tree_build(m);
+  stride = if m.regions.len > 0 then m.regions.len else 1;
+  (top, outer, uses) = populate_sparse_outer(m, tree, stride);
+  IndepLiveness(tree:, outer_live_in: outer, top_captures: top, use_regions: uses, stride:)
+}
+
+/// Returns the first index of ascending [xs] whose element is not below [x] (Rust `partition_point`).
+///
+/// ## Params
+/// - [xs]: Ascending integers.
+/// - [x]: Probe.
+///
+/// ## Returns
+/// An index in `0 ..= xs.len`.
+local lower_bound(xs: [int], x: int) -> int {
+  (lo, _) = loop _step {
+    initial lo = 0;
+    initial hi = xs.len;
+    while lo < hi;
+    mid = lo + (hi - lo) / 2;
+    if get_int(xs, mid, 0) < x {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+    (lo, hi)
+  };
+  lo
+}
+
+/// Decodes the entry time of an encoded use.
+///
+/// ## Params
+/// - [enc]: Encoded use, `tin * stride + region`.
+/// - [stride]: Encoding stride.
+///
+/// ## Returns
+/// The entry time.
+local use_time(enc: int, stride: int) -> int = enc / stride else #divByZero -> 0;
+
+/// Maps each direct child of [rid] to the sorted, deduplicated [tracked] values used in its subtree (Rust
+/// `collect_child_uses_for_tracked`). For each value, the first hit in a child skips to the end of that
+/// child's Euler interval in the sorted use list.
+///
+/// ## Params
+/// - [live]: Independent liveness.
+/// - [rid]: Parent region.
+/// - [tracked]: Tracked values.
+///
+/// ## Returns
+/// `child -> sorted values`; empty when [tracked] is empty.
+indep_child_uses_for_tracked(live: IndepLiveness, rid: RegionId, tracked: [ValueId]) -> Map(int, [ValueId]) {
+  t = live.tree;
+  lo = get_int(t.tin, rid, 0);
+  hi = get_int(t.tout, rid, 0);
+  child_depth = get_int(t.depth, rid, 0) + 1;
+  raw = loop i {
+    initial out: Map(int, [ValueId]) = Map();
+    while i < tracked.len;
+    vid = get_int(tracked, i, -1);
+    uses = map_list_get(live.use_regions, vid);
+    // Scan uses in `[lo, hi)`, jumping past each hit child's Euler interval.
+    (out', _) = loop _step {
+      initial o = out;
+      initial pos = lower_bound(uses, lo * live.stride);
+      while pos < uses.len && use_time(get_int(uses, pos, 0), live.stride) < hi;
+      enc = get_int(uses, pos, 0);
+      u = enc - use_time(enc, live.stride) * live.stride;
+      if u != rid {
+        ch = indep_lift_to(t, u, child_depth);
+        o' = map_list_push(o, ch, vid);
+        c_out = get_int(t.tout, ch, hi);
+        next = lower_bound(uses, c_out * live.stride);
+        pos' = if next > pos + 1 then next else pos + 1;
+      } else {
+        pos' = pos + 1;
+      };
+      (o, pos)
+    };
+    out
+  };
+  normalize_lists(raw, true)
+}
+
+/// Tests whether [vid] exists and is defined outside [rid].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [vid]: Value.
+/// - [rid]: Region.
+///
+/// ## Returns
+/// `false` for an unknown value.
+local defined_outside(m: ZirModule, vid: ValueId, rid: RegionId) -> bool = match m.values[vid] {
+  #outOfBounds -> false,
+  d -> d.region != rid,
+};
+
+/// Collects the tracked outer values of [rid] (moved, restituted on entry, or residual shells) and maps each
+/// direct child to the subset it uses (Rust `region_tracked_child_uses`).
+///
+/// ## Params
+/// - [live]: Independent liveness.
+/// - [m]: Module.
+/// - [ext]: Verifier tables.
+/// - [rid]: Region.
+/// - [entry_ops]: Planned entry ops of [rid].
+///
+/// ## Returns
+/// `child -> sorted values`.
+indep_region_tracked_child_uses(
+  live: IndepLiveness,
+  m: ZirModule,
+  ext: VerifyExt,
+  rid: RegionId,
+  entry_ops: [RcOp],
+) -> Map(int, [ValueId]) {
+  with_rest = loop i {
+    initial tracked = verify_ext_moved_outer_for(ext, rid);
+    while i < entry_ops.len;
+    tracked' = match entry_ops[i] {
+      #outOfBounds -> tracked,
+      op -> match op {
+        #restitute(v, _, _) -> if defined_outside(m, v, rid) then tracked.push(v) else tracked,
+        _ -> tracked,
+      },
+    };
+    tracked
+  };
+  // Shells of a non-handler region are tracked too (Rust `Some((shells, false))`).
+  with_shells = match verify_ext_else_shells_for_region(ext, rid) {
+    #some((shells, false)) -> {
+      aggs = shells.keys();
+      loop k {
+        initial tracked = with_rest;
+        while k < aggs.len;
+        agg = get_int(aggs, k, -1);
+        if defined_outside(m, agg, rid) {
+          tracked' = tracked.push(agg);
+        };
+        tracked
+      }
+    },
+    _ -> with_rest,
+  };
+  tracked_sorted = sort_dedup_ints(with_shells);
+  if tracked_sorted.len == 0 then Map() else indep_child_uses_for_tracked(live, rid, tracked_sorted)
+}

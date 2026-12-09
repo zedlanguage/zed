@@ -1,0 +1,488 @@
+//! Canonical flat-arena RVSDG ZIR module representation and accessors.
+//!
+//! Mirrors: crates/zed-zir/src/ir.rs in pure `SyntaxMode::DotAssign`. All arenas (`regions`, `nodes`,
+//! `values`, `funcs`, `consts`) and flat pools (`value_pool`, `region_pool`, `else_arm_pool`) mirror Rust
+//! `ZirModule` 1-to-1, alongside all parallel tables (`node_spans`, `edge_facts`) and optional specialized
+//! plan attachments.
+
+import zir.ddg_rank.{ValueDdgRank, VersionRank};
+
+import zir.facts.{EdgeFact};
+
+import zir.frames.{FrameWindowPlan};
+
+import zir.intrinsics.{IntrinsicId};
+
+import zir.intrinsics_tiers.{CpuTierSpec, IntrinsicTag, TierVariantEntry};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, id_span_in_bounds};
+
+import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath};
+
+import zir.par_fork.{DagSchedulePlan, ParForkPlan};
+
+import zir.patch.{PatchPlan, SplicePlan};
+
+import zir.remap.{NodeRemapInfo};
+
+import zir.stream_ir.{StreamPlan};
+
+import zir.theta.{ThetaLoopPlan};
+
+import intern.interner.{SymId, sym_id};
+
+import num.error.{int_dec_str};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{contains_int};
+
+import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
+
+/// Formats a `RegionId` handle as `"r<id>"`.
+region_id_show(id: RegionId) -> Utf8String {
+  "r" ++ int_dec_str(id)
+}
+
+/// Formats a `NodeId` handle as `"n<id>"`.
+node_id_show(id: NodeId) -> Utf8String {
+  "n" ++ int_dec_str(id)
+}
+
+/// Formats a `ValueId` handle as `"v<id>"`.
+value_id_show(id: ValueId) -> Utf8String {
+  "v" ++ int_dec_str(id)
+}
+
+/// Formats a `FuncId` handle as `"f<id>"`.
+func_id_show(id: FuncId) -> Utf8String {
+  "f" ++ int_dec_str(id)
+}
+
+/// Formats a `ConstId` handle as `"c<id>"`.
+const_id_show(id: ConstId) -> Utf8String {
+  "c" ++ int_dec_str(id)
+}
+
+/// Compact RVSDG node stored in `ZirModule.nodes`.
+///
+/// ## Fields
+/// - [region]: Enclosing region that owns this node.
+/// - [kind]: Operation and structural child references.
+/// - [inputs]: Input value edges in `ZirModule.value_pool`.
+/// - [outputs]: Output value edges in `ZirModule.value_pool`.
+struct Node { region: RegionId, kind: NodeKind, inputs: IdSpan, outputs: IdSpan }
+
+/// Producer of an SSA `ValueId`.
+///
+/// ## Variants
+/// - [#regionParam]: Parameter `(region, index)` entering `region`.
+/// - [#nodeOutput]: Output `(node, index)` produced by `node`.
+type ValueOrigin = #regionParam(RegionId, int) | #nodeOutput(NodeId, int);
+
+/// Metadata for one SSA value edge in `ZirModule.values`.
+///
+/// ## Fields
+/// - [region]: Enclosing region where this value is defined.
+/// - [origin]: Producer (region parameter or node output).
+/// - [name]: Optional debug/source binder name (ignored by α-invariant hashing).
+struct ValueDef { region: RegionId, origin: ValueOrigin, name: #none | #some(SymId) }
+
+/// Semantic role of a [Region] in the RVSDG hierarchy.
+///
+/// ## Variants
+/// - [#function]: Top-level module function body.
+/// - [#lambda]: Nested `#lambda` body.
+/// - [#gammaBranch]: Branch arm of a `#gamma` node.
+/// - [#parBoolBranch]: Operand branch of a `#parBool` node.
+/// - [#parForkBranch]: Independent or speculative arm of `#parFork`.
+/// - [#dagChunk]: Coarsened sub-DAG chunk of `#dagSchedule`.
+/// - [#thetaBody]: Loop body of `#theta`.
+/// - [#elseBody]: Guarded body of `#elseHandle`.
+/// - [#elseHandler]: Failure handler arm of `#elseHandle`.
+type RegionKind = #function
+  | #lambda
+  | #gammaBranch
+  | #parBoolBranch
+  | #parForkBranch
+  | #dagChunk
+  | #thetaBody
+  | #elseBody
+  | #elseHandler;
+
+/// Acyclic RVSDG region owning parameters, ordered nodes, and output results.
+///
+/// ## Fields
+/// - [kind]: Structural kind of this region.
+/// - [params]: Values bound on entry to this region.
+/// - [nodes]: Nodes owned by this region.
+/// - [results]: Values yielded on exit from this region.
+struct Region { kind: RegionKind, params: [ValueId], nodes: [NodeId], results: [ValueId] }
+
+/// Top-level function definition inside a [ZirModule].
+///
+/// ## Fields
+/// - [name]: Interned function name (ignored by α-invariant hashing).
+/// - [body]: Body region (`#function`).
+/// - [exported]: Whether this function is exported by the module.
+/// - [span]: Source byte span of the function definition.
+struct FuncDef { name: SymId, body: RegionId, exported: bool, span: Span }
+
+/// Complete flat-arena RVSDG ZIR module mirroring `zed_zir::ZirModule` field-for-field.
+///
+/// ## Fields
+/// - [entry]: Optional designated entry function.
+/// - [regions]: Flat arena of RVSDG regions.
+/// - [nodes]: Flat arena of RVSDG nodes.
+/// - [node_spans]: Parallel source spans (`len == nodes.len`).
+/// - [values]: Flat arena of SSA value definitions.
+/// - [edge_facts]: Parallel explicit edge facts (`len == values.len`).
+/// - [funcs]: Flat arena of top-level functions.
+/// - [consts]: Flat arena of pooled constant literals.
+/// - [value_pool]: Backing pool for `Node.inputs` and `Node.outputs`.
+/// - [region_pool]: Backing pool for `Gamma`/`ParBool`/`ParFork`/`DagSchedule` branch lists.
+/// - [else_arm_pool]: Backing pool for `ElseHandle` handler arms.
+/// - [keypaths]: Optional provenance keypath attachments.
+/// - [remaps]: Optional remap conservation & injectivity certificates.
+/// - [ddg_ranks]: Optional three-tier DDG rank annotations.
+/// - [theta_plans]: Optional attached `Theta` loop plans.
+/// - [frame_plans]: Optional attached frame-window plans.
+/// - [patch_plans]: Optional attached `patch` plans.
+/// - [splice_plans]: Optional attached `splice` plans.
+/// - [stream_plans]: Optional attached DBSP streaming plans.
+/// - [par_fork_plans]: Optional attached `ParFork` work-quantum plans.
+/// - [dag_schedules]: Optional attached `DagSchedule` chunk schedules.
+/// - [intrinsics]: Optional `@intrinsic("<id>")` function tags.
+/// - [cryptosafe_funcs]: Optional `@cryptosafe` function tags.
+/// - [cpu_tiers]: Optional `--cpu-tiers` specifications.
+/// - [tier_variants]: Optional per-tier specialized variant dispatch entries.
+struct ZirModule {
+  entry: #none | #some(FuncId),
+  regions: [Region],
+  nodes: [Node],
+  node_spans: [Span],
+  values: [ValueDef],
+  edge_facts: [EdgeFact],
+  funcs: [FuncDef],
+  consts: [ConstVal],
+  value_pool: [ValueId],
+  region_pool: [RegionId],
+  else_arm_pool: [ElseArm],
+  keypaths: [ValueKeyPath],
+  remaps: [NodeRemapInfo],
+  ddg_ranks: [ValueDdgRank],
+  theta_plans: [ThetaLoopPlan],
+  frame_plans: [FrameWindowPlan],
+  patch_plans: [PatchPlan],
+  splice_plans: [SplicePlan],
+  stream_plans: [StreamPlan],
+  par_fork_plans: [ParForkPlan],
+  dag_schedules: [DagSchedulePlan],
+  intrinsics: [IntrinsicTag],
+  cryptosafe_funcs: [FuncId],
+  cpu_tiers: [CpuTierSpec],
+  tier_variants: [TierVariantEntry],
+}
+
+/// Creates an empty [ZirModule].
+///
+/// ## Returns
+/// Empty [ZirModule] with zero arenas and zero attached plans.
+zir_module_new() -> ZirModule {
+  ZirModule(
+    entry: #none,
+    regions: [],
+    nodes: [],
+    node_spans: [],
+    values: [],
+    edge_facts: [],
+    funcs: [],
+    consts: [],
+    value_pool: [],
+    region_pool: [],
+    else_arm_pool: [],
+    keypaths: [],
+    remaps: [],
+    ddg_ranks: [],
+    theta_plans: [],
+    frame_plans: [],
+    patch_plans: [],
+    splice_plans: [],
+    stream_plans: [],
+    par_fork_plans: [],
+    dag_schedules: [],
+    intrinsics: [],
+    cryptosafe_funcs: [],
+    cpu_tiers: [],
+    tier_variants: [],
+  )
+}
+
+/// Slices a contiguous `[int]` pool range when in bounds, or returns `#none`.
+local pool_slice_ints(pool: [int], sp: IdSpan) -> #none | #some([int]) {
+  if !id_span_in_bounds(sp, pool.len) { #none } else {
+    out = loop i {
+      initial .acc: [int] = [];
+      while i < sp.len;
+      acc' = acc.push(pool[sp.start + i] else #outOfBounds -> 0);
+    }.acc;
+    #some(out)
+  }
+}
+
+/// Returns the bounds-checked input `ValueId` slice for [node], or `#none`.
+zir_node_inputs(m: ZirModule, node: NodeId) -> #none | #some([ValueId]) {
+  if node < 0 || node >= m.nodes.len { #none } else {
+    nd = m.nodes[node]
+      else #outOfBounds -> Node(
+        region: 0,
+        kind: #returnNode,
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 0),
+      );
+    pool_slice_ints(m.value_pool, nd.inputs)
+  }
+}
+
+/// Returns the bounds-checked output `ValueId` slice for [node], or `#none`.
+zir_node_outputs(m: ZirModule, node: NodeId) -> #none | #some([ValueId]) {
+  if node < 0 || node >= m.nodes.len { #none } else {
+    nd = m.nodes[node]
+      else #outOfBounds -> Node(
+        region: 0,
+        kind: #returnNode,
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 0),
+      );
+    pool_slice_ints(m.value_pool, nd.outputs)
+  }
+}
+
+/// Returns the bounds-checked branch `RegionId` slice for a `Gamma`/`ParBool`/`ParFork`/`DagSchedule` span.
+zir_region_pool_slice(m: ZirModule, sp: IdSpan) -> #none | #some([RegionId]) {
+  pool_slice_ints(m.region_pool, sp)
+}
+
+/// Returns the bounds-checked [ElseArm] slice for an `#elseHandle` arm span.
+zir_else_arms(m: ZirModule, sp: IdSpan) -> #none | #some([ElseArm]) {
+  if !id_span_in_bounds(sp, m.else_arm_pool.len) { #none } else {
+    out = loop i {
+      initial .acc: [ElseArm] = [];
+      while i < sp.len;
+      arm = m.else_arm_pool[sp.start + i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+      acc' = acc.push(arm);
+    }.acc;
+    #some(out)
+  }
+}
+
+/// Returns the [EdgeFact] attached to [value], or `#none` if out of bounds.
+zir_edge_fact(m: ZirModule, value: ValueId) -> #none | #some(EdgeFact) {
+  if value < 0 || value >= m.edge_facts.len { #none } else {
+    def_ef: EdgeFact = EdgeFact(
+      ty: #unknown,
+      domain: #none,
+      alias: #unknown,
+      purity: #pure,
+      cost: #unknown,
+      fact_addr: #none,
+    );
+    ef = m.edge_facts[value] else #outOfBounds -> def_ef;
+    #some(ef)
+  }
+}
+
+/// Returns the source [Span] recorded for [node], or `#none` if out of bounds.
+zir_node_span(m: ZirModule, node: NodeId) -> #none | #some(Span) {
+  if node < 0 || node >= m.node_spans.len { #none } else {
+    sp = m.node_spans[node] else #outOfBounds -> span_synthetic();
+    #some(sp)
+  }
+}
+
+/// Returns the [ConstVal] for [cid], or `#none` if out of bounds.
+zir_const_val(m: ZirModule, cid: ConstId) -> #none | #some(ConstVal) {
+  if cid < 0 || cid >= m.consts.len { #none } else {
+    cv = m.consts[cid] else #outOfBounds -> #unit;
+    #some(cv)
+  }
+}
+
+/// Returns the optional [ValueKeyPath] attached to [value].
+zir_keypath_of(m: ZirModule, value: ValueId) -> #none | #some(ValueKeyPath) {
+  def_kp: ValueKeyPath = ValueKeyPath(
+    value: -1,
+    source: #none,
+    transform: #root,
+    keypath: KeyPath(steps: []),
+    origin: OriginDescriptor(label: #none, span: span_synthetic()),
+  );
+  idx = loop i {
+    initial .found = -1;
+    while i < m.keypaths.len && found < 0;
+    kp = m.keypaths[i] else #outOfBounds -> def_kp;
+    if kp.value == value {
+      found' = i;
+    };
+  }.found;
+  if idx < 0 { #none } else {
+    kp = m.keypaths[idx] else #outOfBounds -> def_kp;
+    #some(kp)
+  }
+}
+
+/// Returns the optional [NodeRemapInfo] attached to [node].
+zir_remap_of(m: ZirModule, node: NodeId) -> #none | #some(NodeRemapInfo) {
+  idx = loop i {
+    initial .found = -1;
+    while i < m.remaps.len && found < 0;
+    r = m.remaps[i]
+      else #outOfBounds -> NodeRemapInfo(
+        node: -1,
+        op: #group,
+        cert: #none,
+        lineage: #root,
+        empty_level_policy: #preserveEmpty,
+        may_collide: false,
+      );
+    if r.node == node {
+      found' = i;
+    };
+  }.found;
+  if idx < 0 { #none } else {
+    r = m.remaps[idx]
+      else #outOfBounds -> NodeRemapInfo(
+        node: -1,
+        op: #group,
+        cert: #none,
+        lineage: #root,
+        empty_level_policy: #preserveEmpty,
+        may_collide: false,
+      );
+    #some(r)
+  }
+}
+
+/// Returns the optional [ValueDdgRank] attached to [value].
+zir_ddg_rank_of(m: ZirModule, value: ValueId) -> #none | #some(ValueDdgRank) {
+  idx = loop i {
+    initial .found = -1;
+    while i < m.ddg_ranks.len && found < 0;
+    r = m.ddg_ranks[i]
+      else #outOfBounds -> ValueDdgRank(
+        value: -1,
+        source: #none,
+        edge_rank: #tier1Static,
+        version_rank: VersionRank(epoch: 0, step: 0),
+      );
+    if r.value == value {
+      found' = i;
+    };
+  }.found;
+  if idx < 0 { #none } else {
+    r = m.ddg_ranks[idx]
+      else #outOfBounds -> ValueDdgRank(
+        value: -1,
+        source: #none,
+        edge_rank: #tier1Static,
+        version_rank: VersionRank(epoch: 0, step: 0),
+      );
+    #some(r)
+  }
+}
+
+/// Indexes all `m.ddg_ranks` into a `ValueId -> VersionRank` map in `O(|ddg_ranks|)`.
+zir_index_ddg_ranks(m: ZirModule) -> int ->? VersionRank {
+  loop i {
+    initial .tbl: int ->? VersionRank = Map();
+    while i < m.ddg_ranks.len;
+    r = m.ddg_ranks[i]
+      else #outOfBounds -> ValueDdgRank(
+        value: -1,
+        source: #none,
+        edge_rank: #tier1Static,
+        version_rank: VersionRank(epoch: 0, step: 0),
+      );
+    tbl' = tbl.set(r.value, r.version_rank);
+  }.tbl
+}
+
+/// Returns `true` iff any specialized plan table attached to [m] is non-empty.
+zir_has_attached_plans(m: ZirModule) -> bool {
+  m.theta_plans.len > 0
+    || m.frame_plans.len > 0
+    || m.patch_plans.len > 0
+    || m.splice_plans.len > 0
+    || m.stream_plans.len > 0
+}
+
+/// Returns `true` iff any `ParForkPlan` or `DagSchedulePlan` is attached to [m].
+zir_has_par_fork_plans(m: ZirModule) -> bool {
+  m.par_fork_plans.len > 0 || m.dag_schedules.len > 0
+}
+
+/// Returns the canonical [IntrinsicId] attached to [func], or `#none`.
+zir_intrinsic_of(m: ZirModule, func: FuncId) -> #none | #some(IntrinsicId) {
+  idx = loop i {
+    initial .found = -1;
+    while i < m.intrinsics.len && found < 0;
+    t = m.intrinsics[i] else #outOfBounds -> IntrinsicTag(func: -1, id: #bitPopcount);
+    if t.func == func {
+      found' = i;
+    };
+  }.found;
+  if idx < 0 { #none } else {
+    t = m.intrinsics[idx] else #outOfBounds -> IntrinsicTag(func: -1, id: #bitPopcount);
+    #some(t.id)
+  }
+}
+
+/// Returns `true` iff [func] is tagged `@cryptosafe`.
+zir_is_cryptosafe_func(m: ZirModule, func: FuncId) -> bool {
+  contains_int(m.cryptosafe_funcs, func)
+}
+
+/// Returns the attached [ParForkPlan] for [node], or `#none`.
+zir_par_fork_plan_for(m: ZirModule, node: NodeId) -> #none | #some(ParForkPlan) {
+  idx = loop i {
+    initial .found = -1;
+    while i < m.par_fork_plans.len && found < 0;
+    p = m.par_fork_plans[i]
+      else #outOfBounds -> ParForkPlan(
+        node: -1,
+        branch_quanta: [],
+        guard: #none,
+        spec_mem_headroom_pct: 0,
+        cryptosafe: false,
+      );
+    if p.node == node {
+      found' = i;
+    };
+  }.found;
+  if idx < 0 { #none } else {
+    p = m.par_fork_plans[idx]
+      else #outOfBounds -> ParForkPlan(
+        node: -1,
+        branch_quanta: [],
+        guard: #none,
+        spec_mem_headroom_pct: 0,
+        cryptosafe: false,
+      );
+    #some(p)
+  }
+}
+
+/// Returns the attached [DagSchedulePlan] at [schedule_idx], or `#none`.
+zir_dag_schedule_plan(m: ZirModule, schedule_idx: int) -> #none | #some(DagSchedulePlan) {
+  if schedule_idx < 0 || schedule_idx >= m.dag_schedules.len { #none } else {
+    p = m.dag_schedules[schedule_idx]
+      else #outOfBounds -> DagSchedulePlan(
+        node: -1,
+        fork_mode: #inline,
+        chunks: [],
+        edges: [],
+        output_sources: [],
+      );
+    #some(p)
+  }
+}

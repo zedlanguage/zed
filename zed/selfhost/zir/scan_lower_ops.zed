@@ -1,0 +1,179 @@
+//! Monoid and semiring operator emitters for the scan lowering: `min`/`max` selection, direct monoid
+//! operators, and semiring `⊕`/`⊗` over plain or extended carriers.
+//!
+//! Mirrors: crates/zed-zir/src/scan_lower_ops.rs
+//!
+//! [emit_semiring_const](scan_lower_ext.zed) is in the ext file (it is needed there, and imports cannot form
+//! a cycle); the per-atom lift, combine, and project emitters are in
+//! [scan_lower_ops_atomic](scan_lower_ops_atomic.zed).
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
+
+import zir.scan_lower_emitter.{ScanEmitter, scan_emitter_emit_prim};
+
+import zir.scan_lower_ext.{emit_ext_add, emit_ext_extremum, emit_float_extremum, emit_gamma_select};
+
+import zir.scan_lower_ext_types.{scalar_zir_type, uses_extended_carrier};
+
+import span.types.{Span};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Emits `min`/`max` of two scalars: IEEE-aware for floats, else a comparison plus a `Gamma` select.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [carrier]: Scalar carrier.
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+/// - [pick_min]: True for `min`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, result)`.
+emit_select_extremum(
+  e: ScanEmitter,
+  region: RegionId,
+  carrier: ScanScalarCarrier,
+  lhs: ValueId,
+  rhs: ValueId,
+  pick_min: bool,
+  span: Span,
+) -> (ScanEmitter, ValueId) = if carrier == #f64 || carrier == #f32 {
+  emit_float_extremum(e, region, carrier, lhs, rhs, pick_min, span)
+} else {
+  cmp_op = if pick_min then #lt else #gt;
+  (e1, pred) = scan_emitter_emit_prim(e, region, cmp_op, [lhs, rhs], edge_fact_typed(#bool), span);
+  emit_gamma_select(e1, region, pred, lhs, rhs, edge_fact_typed(scalar_zir_type(carrier)), span)
+};
+
+/// Emits one direct monoid operator application `lhs op rhs`.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [op]: Monoid operator.
+/// - [carrier]: Scalar carrier (selects the concatenation primitive).
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, result)`.
+emit_monoid_op(
+  e: ScanEmitter,
+  region: RegionId,
+  op: ScanMonoidOp,
+  carrier: ScanScalarCarrier,
+  lhs: ValueId,
+  rhs: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) {
+  prim: PrimOp | #pickMin | #pickMax = match op {
+    #min -> #pickMin,
+    #max -> #pickMax,
+    #add -> #add,
+    #mul -> #mul,
+    #and -> #and,
+    #or -> #or,
+    #xor -> #xor,
+    #bitAnd -> #bitAnd,
+    #bitOr -> #bitOr,
+    #bitXor -> #bitXor,
+    #concat -> match carrier {
+      #str -> #add,
+      #bytes -> #bytesConcat,
+      #int -> #arrayConcat,
+      #rat -> #arrayConcat,
+      #bool -> #arrayConcat,
+      #f64 -> #arrayConcat,
+      #f32 -> #arrayConcat,
+      #array -> #arrayConcat,
+    },
+  };
+  match prim {
+    #pickMin -> emit_select_extremum(e, region, carrier, lhs, rhs, true, span),
+    #pickMax -> emit_select_extremum(e, region, carrier, lhs, rhs, false, span),
+    p -> scan_emitter_emit_prim(e, region, p, [lhs, rhs], edge_fact_typed(scalar_zir_type(carrier)), span),
+  }
+}
+
+/// Emits semiring addition `lhs ⊕ rhs`.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [semiring]: Semiring.
+/// - [carrier]: Scalar carrier.
+/// - [lhs]: Left entry.
+/// - [rhs]: Right entry.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, sum_entry)`.
+emit_semiring_oplus(
+  e: ScanEmitter,
+  region: RegionId,
+  semiring: ScanSemiring,
+  carrier: ScanScalarCarrier,
+  lhs: ValueId,
+  rhs: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) = if uses_extended_carrier(semiring, carrier) {
+  emit_ext_extremum(e, region, carrier, lhs, rhs, semiring == #minAdd, span)
+} else {
+  op: ScanMonoidOp = match semiring {
+    #addMul -> #add,
+    #maxAdd -> #max,
+    #maxMin -> #max,
+    #minAdd -> #min,
+    #orAnd -> #or,
+  };
+  emit_monoid_op(e, region, op, carrier, lhs, rhs, span)
+};
+
+/// Emits semiring multiplication `lhs ⊗ rhs`.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [region]: Enclosing region.
+/// - [semiring]: Semiring.
+/// - [carrier]: Scalar carrier.
+/// - [lhs]: Left entry.
+/// - [rhs]: Right entry.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, product_entry)`.
+emit_semiring_otimes(
+  e: ScanEmitter,
+  region: RegionId,
+  semiring: ScanSemiring,
+  carrier: ScanScalarCarrier,
+  lhs: ValueId,
+  rhs: ValueId,
+  span: Span,
+) -> (ScanEmitter, ValueId) = if uses_extended_carrier(semiring, carrier) {
+  match semiring {
+    #maxAdd -> emit_ext_add(e, region, carrier, lhs, rhs, -1, span),
+    #minAdd -> emit_ext_add(e, region, carrier, lhs, rhs, 1, span),
+    // Only max-min reaches here (the other two never use the extended carrier); Rust matches `_`.
+    #maxMin -> emit_ext_extremum(e, region, carrier, lhs, rhs, true, span),
+    #addMul -> emit_ext_extremum(e, region, carrier, lhs, rhs, true, span),
+    #orAnd -> emit_ext_extremum(e, region, carrier, lhs, rhs, true, span),
+  }
+} else {
+  op: ScanMonoidOp = match semiring {
+    #addMul -> #mul,
+    #maxAdd -> #add,
+    #minAdd -> #add,
+    #maxMin -> #min,
+    #orAnd -> #and,
+  };
+  emit_monoid_op(e, region, op, carrier, lhs, rhs, span)
+};

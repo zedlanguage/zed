@@ -1,0 +1,365 @@
+//! First-class ZIR streaming pipeline and `Arrangement` metadata (`zed/selfhost/zir/stream_ir.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/stream_ir.rs` (`R5-02a/stream-fuse`). Represents DBSP streaming operators,
+//! 4-tier push-pull invertibility, wave scope depths, ordering tags, verified remap-conservation witnesses,
+//! and stage input/use helpers.
+//!
+//! Mirrors: crates/zed-zir/src/stream_ir.rs
+
+import zir.remap.{
+  ZirCatalogEntry,
+  ZirEdgeInvertibility,
+  ZirInjectivityCert,
+  ZirProofGrade,
+  zir_proof_grade_is_proof_grade,
+};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import zir.stream_ir_ops.{
+  FusedChainStep,
+  FusedTerminalFold,
+  KeyExtractorOp,
+  StreamEffect,
+  StreamFoldOp,
+  StreamMapOp,
+  StreamPredOp,
+};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+/// Compact zero-based stage index within a [StreamPlan].
+type StreamStageId = int;
+
+/// Hierarchical `WaveStamp` nesting depth (`0` = root wave, `k` = `k` nested scopes).
+type WaveScopeDepth = int;
+
+/// Canonical α-invariant BLAKE3 content address of an indexed `Arrangement`.
+type ArrangementKey = Digest;
+
+/// Canonical stream delivery and arrangement comparator tag (`design/03-05 §5.1`).
+///
+/// ## Variants
+/// - [#lex]: Total canonical lexicographic wave ordering (`<=lex`).
+/// - [#wave]: Intra-wave lexicographic ordering with cross-wave product interleaving.
+/// - [#arrival]: Arrival-sequence order (`.merge`).
+/// - [#customComparator]: Custom comparator identified by 64-bit fingerprint.
+type OrderTag = #lex | #wave | #arrival | #customComparator(int);
+
+/// Compositional meet of two push-pull invertibility tiers (weakest tier wins).
+///
+/// ## Params
+/// - [a]: Left [ZirEdgeInvertibility](remap.zed).
+/// - [b]: Right [ZirEdgeInvertibility](remap.zed).
+///
+/// ## Returns
+/// Meet in the chain `#bijective > #injective > #finitelyInvertible > #backlinked`.
+invertibility_meet(a: ZirEdgeInvertibility, b: ZirEdgeInvertibility) -> ZirEdgeInvertibility = match a {
+  #backlinked -> #backlinked,
+  #finitelyInvertible -> match b { #backlinked -> #backlinked, _ -> #finitelyInvertible },
+  #injective -> match b {
+    #backlinked -> #backlinked,
+    #finitelyInvertible -> #finitelyInvertible,
+    _ -> #injective,
+  },
+  #bijective -> b,
+};
+
+/// Returns `true` iff [tier] guarantees key uniqueness (`#bijective` or `#injective`).
+///
+/// ## Params
+/// - [tier]: Target [ZirEdgeInvertibility](remap.zed).
+///
+/// ## Returns
+/// `true` iff `#bijective` or `#injective`.
+preserves_key_uniqueness(tier: ZirEdgeInvertibility) -> bool = match tier {
+  #bijective -> true,
+  #injective -> true,
+  _ -> false,
+};
+
+/// Verified remap-conservation injectivity witness summary attached to a `Map` stage.
+///
+/// ## Fields
+/// - [catalog_entry]: Discharging [ZirCatalogEntry](remap.zed).
+/// - [invertibility]: Push-pull [ZirEdgeInvertibility](remap.zed) tier.
+/// - [grade]: Backing [ZirProofGrade](remap.zed).
+/// - [requires_collision_atom]: `true` iff `#collision` checks are required.
+/// - [cert_digest]: Non-zero BLAKE3 `Digest` committing the source certificate.
+struct StreamInjectivityWitness {
+  catalog_entry: ZirCatalogEntry,
+  invertibility: ZirEdgeInvertibility,
+  grade: ZirProofGrade,
+  requires_collision_atom: bool,
+  cert_digest: Digest,
+}
+
+/// Optional [StreamInjectivityWitness].
+type OptStreamWitness = #none | #some(StreamInjectivityWitness);
+
+/// Optional [FusedTerminalFold](stream_ir_ops.zed).
+type OptTerminalFold = #none | #some(FusedTerminalFold);
+
+/// Projects a verified [ZirInjectivityCert](remap.zed) into a compact [StreamInjectivityWitness].
+///
+/// ## Params
+/// - [cert]: Source [ZirInjectivityCert](remap.zed).
+///
+/// ## Returns
+/// Projected [StreamInjectivityWitness].
+stream_witness_from_remap_cert(cert: ZirInjectivityCert) -> StreamInjectivityWitness {
+  grade: ZirProofGrade = match cert.detail {
+    #verifiedCall(_, g) -> g,
+    #uniqueField(uf) -> uf.grade,
+    #exhaustiveLiteral(_) -> #checkedExhaustive,
+    _ -> #proved,
+  };
+  StreamInjectivityWitness(
+    catalog_entry: cert.entry,
+    invertibility: cert.invertibility,
+    grade:,
+    requires_collision_atom: cert.requires_collision_atom,
+    cert_digest: cert.digest,
+  )
+}
+
+/// Returns `true` iff [w] soundly justifies static `distinct` elision.
+///
+/// Requires key-uniqueness preservation, proof-grade evidence, collision freedom, and a non-zero certificate
+/// digest.
+///
+/// ## Params
+/// - [w]: Target [StreamInjectivityWitness].
+///
+/// ## Returns
+/// `true` iff static `distinct` elision is sound.
+stream_witness_is_sound_for_distinct_elision(w: StreamInjectivityWitness) -> bool {
+  zero = digest_zero();
+  preserves_key_uniqueness(w.invertibility)
+    && zir_proof_grade_is_proof_grade(w.grade)
+    && !w.requires_collision_atom
+    && !digest_eq(w.cert_digest, zero)
+}
+
+/// Payload for `StreamStageKind` `#map`.
+///
+/// ## Fields
+/// - [input]: Upstream stage ID.
+/// - [op]: Per-entry [StreamMapOp](stream_ir_ops.zed).
+/// - [invertibility]: Push-pull invertibility tier.
+/// - [witness]: Optional [StreamInjectivityWitness].
+struct StageMapInfo {
+  input: StreamStageId,
+  op: StreamMapOp,
+  invertibility: ZirEdgeInvertibility,
+  witness: OptStreamWitness,
+}
+
+/// Payload for `StreamStageKind` `#flatMap`.
+///
+/// ## Fields
+/// - [input]: Upstream stage ID.
+/// - [fanout_bound]: Optional static fanout bound (`-1` when unbounded).
+/// - [op]: Per-element [StreamMapOp](stream_ir_ops.zed).
+struct StageFlatMapInfo { input: StreamStageId, fanout_bound: int, op: StreamMapOp }
+
+/// Payload for `StreamStageKind` `#arrangement`.
+///
+/// ## Fields
+/// - [input]: Upstream stream stage ID.
+/// - [key_extractor]: Key projection [KeyExtractorOp](stream_ir_ops.zed).
+/// - [order]: Delivery [OrderTag].
+/// - [scope]: Hierarchical [WaveScopeDepth].
+struct StageArrangementInfo {
+  input: StreamStageId,
+  key_extractor: KeyExtractorOp,
+  order: OrderTag,
+  scope: WaveScopeDepth,
+}
+
+/// Payload for `StreamStageKind` `#streamJoin` and `#streamSemijoin`.
+///
+/// ## Fields
+/// - [left]: Left input stage ID.
+/// - [right]: Right input stage ID.
+/// - [one_sided_left_ephemeral]: `true` when ephemeral left probes indexed right.
+struct StageJoinInfo { left: StreamStageId, right: StreamStageId, one_sided_left_ephemeral: bool }
+
+/// Payload for `StreamStageKind` `#tumblingWindow`.
+///
+/// ## Fields
+/// - [input]: Upstream event stream stage ID.
+/// - [width]: Strictly positive window width (`>= 1`).
+/// - [allowed_lateness]: Non-negative allowed lateness (`>= 0`).
+struct StageWindowInfo { input: StreamStageId, width: int, allowed_lateness: int }
+
+/// Payload for `StreamStageKind` `#fusedPushPull`.
+///
+/// ## Fields
+/// - [input]: Upstream stage feeding the fused chain.
+/// - [steps]: Ordered fused `Map`/`Where` steps (`>= 1`).
+/// - [terminal_fold]: Optional fused [FusedTerminalFold](stream_ir_ops.zed).
+struct StageFusedInfo { input: StreamStageId, steps: [FusedChainStep], terminal_fold: OptTerminalFold }
+
+/// First-class ZIR streaming pipeline stage kind mirroring `zed_zir::StreamStageKind`.
+///
+/// ## Variants
+/// - [#source]: `(source_id, initially_distinct)` stream source.
+/// - [#map]..[#nestedFixFeedback]: Exact 1-to-1 DBSP streaming operators.
+type StreamStageKind = #source(int, bool)
+  | #map(StageMapInfo)
+  | #whereFilter(StreamStageId, StreamPredOp)
+  | #flatMap(StageFlatMapInfo)
+  | #distinct(StreamStageId)
+  | #delay(StreamStageId, int)
+  | #integrate(StreamStageId)
+  | #differentiate(StreamStageId)
+  | #arrangement(StageArrangementInfo)
+  | #streamJoin(StageJoinInfo)
+  | #streamSemijoin(StageJoinInfo)
+  | #tumblingWindow(StageWindowInfo)
+  | #fold(StreamStageId, StreamFoldOp)
+  | #fusedPushPull(StageFusedInfo)
+  | #enterScope(StreamStageId, int)
+  | #leaveScope(StreamStageId)
+  | #nestedFixFeedback(StreamStageId, int);
+
+/// One node in a topologically ordered [StreamPlan].
+///
+/// ## Fields
+/// - [id]: Dense zero-based [StreamStageId].
+/// - [region_id]: Enclosing ZIR region identifier.
+/// - [scope]: Hierarchical [WaveScopeDepth].
+/// - [order]: Canonical [OrderTag].
+/// - [effect]: Purity and failure-atom [StreamEffect](stream_ir_ops.zed).
+/// - [kind]: Concrete [StreamStageKind].
+struct StreamStage {
+  id: StreamStageId,
+  region_id: int,
+  scope: WaveScopeDepth,
+  order: OrderTag,
+  effect: StreamEffect,
+  kind: StreamStageKind,
+}
+
+/// Topologically ordered, α-content-addressable ZIR streaming dataflow plan.
+///
+/// ## Fields
+/// - [stages]: Acyclic stages with every input `< stage.id`.
+/// - [outputs]: Observable plan output stage IDs.
+struct StreamPlan { stages: [StreamStage], outputs: [StreamStageId] }
+
+/// Structural validation errors for [StreamPlan].
+///
+/// ## Variants
+/// - [#stageIdMismatch]: `(index, found)` stage position mismatch.
+/// - [#invalidStageInput]: `(stage, input)` OOB or non-topological input.
+/// - [#invalidOutput]: Out-of-bounds output stage ID.
+/// - [#invalidStageConfig]: `(stage, reason)` violated operator invariant.
+/// - [#zeroDelayCycle]: Representative stage in a forbidden zero-delay cycle.
+type StreamIrError = #stageIdMismatch(int, int)
+  | #invalidStageInput(int, int)
+  | #invalidOutput(int)
+  | #invalidStageConfig(int, Utf8String)
+  | #zeroDelayCycle(int);
+
+/// Returns up to two upstream input [StreamStageId]s of [kind] (`-1` for absent slots).
+///
+/// ## Params
+/// - [kind]: Target [StreamStageKind].
+///
+/// ## Returns
+/// Pair `(in0, in1)` where `-1` denotes an unused input slot.
+stage_inputs(kind: StreamStageKind) -> (int, int) = match kind {
+  #source(_, _) -> (-1, -1),
+  #map(m) -> (m.input, -1),
+  #whereFilter(inp, _) -> (inp, -1),
+  #flatMap(fm) -> (fm.input, -1),
+  #distinct(inp) -> (inp, -1),
+  #delay(inp, _) -> (inp, -1),
+  #integrate(inp) -> (inp, -1),
+  #differentiate(inp) -> (inp, -1),
+  #arrangement(a) -> (a.input, -1),
+  #streamJoin(j) -> (j.left, j.right),
+  #streamSemijoin(j) -> (j.left, j.right),
+  #tumblingWindow(w) -> (w.input, -1),
+  #fold(inp, _) -> (inp, -1),
+  #fusedPushPull(f) -> (f.input, -1),
+  #enterScope(inp, _) -> (inp, -1),
+  #leaveScope(inp) -> (inp, -1),
+  #nestedFixFeedback(inp, _) -> (inp, -1),
+};
+
+/// Rewrites every upstream input reference inside [kind] via dense table [remap].
+///
+/// ## Params
+/// - [kind]: Target [StreamStageKind].
+/// - [remap]: Dense table mapping `old_stage_id -> new_stage_id`.
+///
+/// ## Returns
+/// Updated [StreamStageKind].
+remap_stage_inputs(kind: StreamStageKind, remap: [StreamStageId]) -> StreamStageKind {
+  // Helper expression maps valid indices through remap table, preserving OOB IDs.
+  match kind {
+    #source(sid, d) -> #source(sid, d),
+    #map(m) -> #map(m with { input = get_int(remap, m.input, m.input) }),
+    #whereFilter(inp, p) -> #whereFilter(get_int(remap, inp, inp), p),
+    #flatMap(fm) -> #flatMap(fm with { input = get_int(remap, fm.input, fm.input) }),
+    #distinct(inp) -> #distinct(get_int(remap, inp, inp)),
+    #delay(inp, d) -> #delay(get_int(remap, inp, inp), d),
+    #integrate(inp) -> #integrate(get_int(remap, inp, inp)),
+    #differentiate(inp) -> #differentiate(get_int(remap, inp, inp)),
+    #arrangement(a) -> #arrangement(a with { input = get_int(remap, a.input, a.input) }),
+    #streamJoin(j) -> #streamJoin(
+      j with { left = get_int(remap, j.left, j.left), right = get_int(remap, j.right, j.right) },
+    ),
+    #streamSemijoin(j) -> #streamSemijoin(
+      j with { left = get_int(remap, j.left, j.left), right = get_int(remap, j.right, j.right) },
+    ),
+    #tumblingWindow(w) -> #tumblingWindow(w with { input = get_int(remap, w.input, w.input) }),
+    #fold(inp, op) -> #fold(get_int(remap, inp, inp), op),
+    #fusedPushPull(f) -> #fusedPushPull(f with { input = get_int(remap, f.input, f.input) }),
+    #enterScope(inp, sc) -> #enterScope(get_int(remap, inp, inp), sc),
+    #leaveScope(inp) -> #leaveScope(get_int(remap, inp, inp)),
+    #nestedFixFeedback(inp, inc) -> #nestedFixFeedback(get_int(remap, inp, inp), inc),
+  }
+}
+
+/// Computes exact consumer reference counts (stage inputs + plan outputs) in $O(V + E)$.
+///
+/// ## Params
+/// - [plan]: Target [StreamPlan].
+///
+/// ## Returns
+/// Dense array of consumer reference counts indexed by stage ID.
+stage_use_counts(plan: StreamPlan) -> [int] {
+  n = plan.stages.len;
+  // Pass 1: count references from stage inputs.
+  c1 = loop i {
+    initial counts = fill_ints(n, 0);
+    while i < n;
+    st = plan.stages[i]
+      else #outOfBounds -> StreamStage(
+        id: 0,
+        region_id: 0,
+        scope: 0,
+        order: #lex,
+        effect: #pure,
+        kind: #source(0, false),
+      );
+    (in0, in1) = stage_inputs(st.kind);
+    c_a = if in0 >= 0 && in0 < n { set_int(counts, in0, get_int(counts, in0, 0) + 1) } else { counts };
+    counts' = if in1 >= 0 && in1 < n { set_int(c_a, in1, get_int(c_a, in1, 0) + 1) } else { c_a };
+    counts
+  };
+  // Pass 2: count references from plan outputs.
+  loop i {
+    initial counts = c1;
+    while i < plan.outputs.len;
+    oid = get_int(plan.outputs, i, -1);
+    counts' = if oid >= 0 && oid < n { set_int(counts, oid, get_int(counts, oid, 0) + 1) } else { counts };
+    counts
+  }
+}

@@ -1,0 +1,227 @@
+//! Leaf-node copying, primitive emission, input mapping, and lambda param-binding helpers for the
+//! contification rewriter.
+//!
+//! Mirrors: crates/zed-zir/src/contify_ctrl.rs (the `impl Rewriter` methods `emit_prim`, `emit_simple_node`,
+//! `map_node_inputs`, `remap_node_out_facts`, `collect_lambda_param_bindings`,
+//! `collect_lambda_real_bindings`, `append_capture_bindings`, `collect_real_args`). The finish-frame methods
+//! live in `zir.contify_ctrl_finish`; the `step_*` methods and tail-call lowering live in
+//! `zir.contify_ctrl_step`.
+
+import zir.builder_emit.{builder_emit_apply, builder_emit_port_call, builder_emit_prim};
+
+import zir.contify_lower.{remap_fact};
+
+import zir.contify_meta_rw.{rewriter_copy_remap_if_present, rewriter_is_contified_lambda_val};
+
+import zir.contify_region_ops.{rewriter_bind_old_outputs};
+
+import zir.contify_rewrite_types.{
+  Rewriter,
+  rewriter_emit_const,
+  rewriter_lambda,
+  rewriter_map_val,
+  rewriter_record,
+  rewriter_src_region_params,
+};
+
+import zir.contify_types.{OptValueId};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, NodeKind, PrimOp};
+
+import span.types.{Span};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Emits a primitive node into [rid] and returns its output (`0` on recorded failure).
+rewriter_emit_prim(rw: Rewriter, rid: RegionId, op: PrimOp, ins: [ValueId], fact: EdgeFact, span: Span) -> (
+  Rewriter,
+  ValueId,
+) = match builder_emit_prim(rw.builder, rid, op, ins, fact, span) {
+  #err(e) -> (rewriter_record(rw, e), 0),
+  (b1, _nid, v) -> (rw with { builder = b1 }, v),
+};
+
+/// Maps every input of source node [nid] to its destination value.
+rewriter_map_node_inputs(rw: Rewriter, nid: NodeId) -> (Rewriter, [ValueId]) {
+  empty_vals: [ValueId] = [];
+  ins = match zir_node_inputs(rw.src, nid) { #none -> empty_vals, #some(xs) -> xs };
+  fin = loop i {
+    initial .cur = rw;
+    initial .out: [ValueId] = [];
+    while i < ins.len;
+    (cur1, v) = rewriter_map_val(cur, ins[i] else #outOfBounds -> 0);
+    cur' = cur1;
+    out' = out.push(v);
+  };
+  (fin.cur, fin.out)
+}
+
+/// Returns the output facts of source node [nid] with region references remapped to the destination.
+rewriter_remap_node_out_facts(rw: Rewriter, nid: NodeId, dst_region: RegionId) -> [EdgeFact] {
+  empty_vals: [ValueId] = [];
+  outs = match zir_node_outputs(rw.src, nid) { #none -> empty_vals, #some(xs) -> xs };
+  loop i {
+    initial .out: [EdgeFact] = [];
+    while i < outs.len;
+    fact = match zir_edge_fact(rw.src, outs[i] else #outOfBounds -> 0) {
+      #some(f) -> remap_fact(f, rw.region_map, dst_region),
+      #none -> edge_fact_unknown(),
+    };
+    out' = out.push(fact);
+  }.out
+}
+
+/// Appends `(capture param, mapped capture)` bindings for every non-contified capture of lambda node
+/// [lam_node]; capture `k` binds param `p_cnt + k`.
+local rewriter_append_capture_bindings(
+  rw: Rewriter,
+  lam_node: NodeId,
+  params: [ValueId],
+  p_cnt: int,
+  out: [(ValueId, ValueId)],
+) -> (Rewriter, [(ValueId, ValueId)]) {
+  empty_vals: [ValueId] = [];
+  caps = match zir_node_inputs(rw.src, lam_node) { #none -> empty_vals, #some(xs) -> xs };
+  fin = loop k {
+    initial .cur = rw;
+    initial .acc = out;
+    while k < caps.len;
+    cap = caps[k] else #outOfBounds -> 0;
+    if !rewriter_is_contified_lambda_val(cur, cap) && p_cnt + k < params.len {
+      (cur1, mapped) = rewriter_map_val(cur, cap);
+      cur' = cur1;
+      acc' = acc.push((params[p_cnt + k] else #outOfBounds -> 0, mapped));
+    };
+  };
+  (fin.cur, fin.acc)
+}
+
+/// Binds the params of lambda [lam_idx] to [call_args] (skipping `#none` arguments), then its captures.
+rewriter_collect_lambda_param_bindings(rw: Rewriter, lam_idx: int, call_args: [OptValueId]) -> (
+  Rewriter,
+  [(ValueId, ValueId)],
+) {
+  lam = rewriter_lambda(rw, lam_idx);
+  params = rewriter_src_region_params(rw, lam.body);
+  bound = loop k {
+    initial .out: [(ValueId, ValueId)] = [];
+    while k < call_args.len;
+    out' = match call_args[k] else #outOfBounds -> #none {
+      #some(v) -> if k < params.len { out.push((params[k] else #outOfBounds -> 0, v)) } else { out },
+      #none -> out,
+    };
+  }.out;
+  rewriter_append_capture_bindings(rw, lam.node, params, lam.param_count, bound)
+}
+
+/// Binds the real params of lambda [lam_idx] to the group slot values [slot_vals], then its captures.
+rewriter_collect_lambda_real_bindings(rw: Rewriter, lam_idx: int, slot_vals: [ValueId]) -> (
+  Rewriter,
+  [(ValueId, ValueId)],
+) {
+  empty_slots: [int] = [];
+  lam = rewriter_lambda(rw, lam_idx);
+  params = rewriter_src_region_params(rw, lam.body);
+  slots = rw.planned.real_param_slots[lam_idx] else #outOfBounds -> empty_slots;
+  bound = loop slot_i {
+    initial .out: [(ValueId, ValueId)] = [];
+    while slot_i < slots.len;
+    orig_p = slots[slot_i] else #outOfBounds -> -1;
+    if slot_i < slot_vals.len && orig_p >= 0 && orig_p < params.len {
+      out' = out.push((params[orig_p] else #outOfBounds -> 0, slot_vals[slot_i] else #outOfBounds -> 0));
+    };
+  }.out;
+  rewriter_append_capture_bindings(rw, lam.node, params, lam.param_count, bound)
+}
+
+/// Maps the call arguments of lambda [lam_idx] at its real param slots.
+rewriter_collect_real_args(rw: Rewriter, lam_idx: int, raw_args: [ValueId]) -> (Rewriter, [ValueId]) {
+  empty_slots: [int] = [];
+  slots = rw.planned.real_param_slots[lam_idx] else #outOfBounds -> empty_slots;
+  fin = loop i {
+    initial .cur = rw;
+    initial .out: [ValueId] = [];
+    while i < slots.len;
+    k = slots[i] else #outOfBounds -> 0;
+    (cur1, v) = rewriter_map_val(cur, raw_args[k] else #outOfBounds -> 0);
+    cur' = cur1;
+    out' = out.push(v);
+  };
+  (fin.cur, fin.out)
+}
+
+/// Copies a `Prim` node and its remap metadata (the remap copy runs even when the emission failed, as in
+/// Rust, targeting node `0`).
+local rewriter_copy_prim(
+  rw: Rewriter,
+  nid: NodeId,
+  op: PrimOp,
+  dst_region: RegionId,
+  fact: EdgeFact,
+  span: Span,
+) -> (Rewriter, [ValueId]) {
+  empty_vals: [ValueId] = [];
+  (rw1, ins) = rewriter_map_node_inputs(rw, nid);
+  (rw2, new_nid, out_v) = match builder_emit_prim(rw1.builder, dst_region, op, ins, fact, span) {
+    #err(e) -> (rewriter_record(rw1, e), 0, 0),
+    (b1, n1, v1) -> (rw1 with { builder = b1 }, n1, v1),
+  };
+  (rewriter_copy_remap_if_present(rw2, nid, new_nid), empty_vals.push(out_v))
+}
+
+/// Copies an `Apply` node, mapping a direct target through `func_map`.
+local rewriter_copy_apply(
+  rw: Rewriter,
+  nid: NodeId,
+  target: ApplyTarget,
+  dst_region: RegionId,
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (Rewriter, [ValueId]) {
+  empty_vals: [ValueId] = [];
+  (rw1, ins) = rewriter_map_node_inputs(rw, nid);
+  mapped_target: ApplyTarget = match target {
+    #direct(fid) -> #direct(rw1.func_map[fid] else #outOfBounds -> 0),
+    #indirect -> #indirect,
+  };
+  match builder_emit_apply(rw1.builder, dst_region, mapped_target, ins, out_facts, span) {
+    #err(e) -> (rewriter_record(rw1, e), empty_vals),
+    (b1, _n, outs) -> (rw1 with { builder = b1 }, outs),
+  }
+}
+
+/// Copies a leaf node (`Const`, `Prim`, `Apply`, `PortCall`) into [dst_region] and binds its outputs; any
+/// other kind emits nothing.
+rewriter_emit_simple_node(
+  rw: Rewriter,
+  nid: NodeId,
+  kind: NodeKind,
+  dst_region: RegionId,
+  span: Span,
+) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  out_facts = rewriter_remap_node_out_facts(rw, nid, dst_region);
+  first_fact = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+  (rw1, new_outs) = match kind {
+    #constVal(cid) -> {
+      val: ConstVal = match zir_const_val(rw.src, cid) { #some(c) -> c, #none -> #unit };
+      (rw_c, v) = rewriter_emit_const(rw, dst_region, val, first_fact, span);
+      (rw_c, empty_vals.push(v))
+    },
+    #prim(op) -> rewriter_copy_prim(rw, nid, op, dst_region, first_fact, span),
+    #apply(target) -> rewriter_copy_apply(rw, nid, target, dst_region, out_facts, span),
+    #portCall(port, op) -> {
+      (rw_p, ins) = rewriter_map_node_inputs(rw, nid);
+      match builder_emit_port_call(rw_p.builder, dst_region, port, op, ins, out_facts, span) {
+        #err(e) -> (rewriter_record(rw_p, e), empty_vals),
+        (b1, _n, outs) -> (rw_p with { builder = b1 }, outs),
+      }
+    },
+    _ -> (rw, empty_vals),
+  };
+  rewriter_bind_old_outputs(rw1, nid, new_outs)
+}

@@ -1,0 +1,409 @@
+//! $O(V + E)$ interprocedural share analysis.
+//!
+//! Mirrors: crates/zed-zir/src/share_analyze.rs
+//!
+//! Builds one flat constraint graph over all values of a validated `ZirModule`, seeds every parallel,
+//! channel, and closure root, solves the least fixpoint in one linear worklist pass (each value flips from
+//! `#local` to `#maybeShared` at most once, with no iteration cap), and materializes per-function summaries
+//! in bottom-up call-SCC order. The per-node-kind wiring lives in `zir.share_analyze_wire`.
+
+import ds.graph.{digraph_builder_build, digraph_builder_with_nodes, digraph_successors};
+
+import ds.id.{fill_bools, node_id, set_bool};
+
+import hash.digest.{digest_zero};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.share.{FuncShareSummary, ShareMode, SharePlan, ShareRoots, share_id_set_sorted};
+
+import zir.share_analyze_wire.{
+  ShareSolver,
+  share_link_bi,
+  share_link_dir,
+  share_seed,
+  share_seed_all,
+  share_wire_branch_io,
+  share_wire_direct_apply,
+  share_wire_else_handle,
+  share_wire_gamma,
+  share_wire_indirect_apply,
+  share_wire_lambda,
+  share_wire_par_or_dag,
+  share_wire_port_call,
+  share_wire_prim,
+  share_wire_theta,
+};
+
+import zir.share_digest.{share_plan_compute_digest};
+
+import zir.share_error.{ShareError, share_roots_validate};
+
+import zir.share_graph.{
+  RegionShareMeta,
+  build_region_share_meta,
+  crossed_lambda_span,
+  crosses_parallel_boundary,
+};
+
+import zir.share_lift.{emit_lambda_nesting_edges};
+
+import zir.share_promote.{collect_required_promote_sites};
+
+import zir.validate.{validate_module};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Runs the $O(V + E)$ static thread-escape and share-point analysis over [m] (Rust `analyze_share`).
+///
+/// ## Params
+/// - [m]: Module to analyze.
+/// - [roots]: Parallel and shared roots.
+///
+/// ## Returns
+/// `#ok(plan)` with its digest filled in.
+///
+/// ## Fails
+/// `#invalidZir` when [m] fails validation, or `#invalidRoot` when a root handle is out of bounds.
+analyze_share(m: ZirModule, roots: ShareRoots) -> #ok(SharePlan) | #err(ShareError) = match validate_module(
+  m,
+) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> match share_roots_validate(roots, m) {
+    #err(e) -> #err(e),
+    #ok -> {
+      meta = build_region_share_meta(m, roots);
+      // Lambda nesting edges come first in the graph, as in `ShareSolver::new`.
+      empty_v: [ValueId] = [];
+      s0 = ShareSolver(
+        m:,
+        roots:,
+        meta:,
+        gb: emit_lambda_nesting_edges(meta, digraph_builder_with_nodes(m.values.len)),
+        shared: fill_bools(m.values.len, false),
+        worklist: empty_v,
+      );
+      shared = solve_monotone(collect_constraints(seed_roots(s0)));
+      #ok(materialize_plan(m, roots, meta, shared))
+    },
+  },
+};
+
+/// Seeds explicit shared values, parallel-entry function boundaries, parallel region boundaries, and parallel
+/// node IO (Rust `seed_roots`).
+///
+/// ## Params
+/// - [s]: Solver state.
+///
+/// ## Returns
+/// Updated solver state.
+local seed_roots(s: ShareSolver) -> ShareSolver {
+  regions = share_id_set_sorted(s.roots.parallel_regions);
+  nodes = share_id_set_sorted(s.roots.parallel_nodes);
+  s1 = share_seed_all(s, share_id_set_sorted(s.roots.shared_values));
+  s2 = loop fid {
+    initial acc = s1;
+    while fid < s.m.funcs.len;
+    entry = get_bool(s.meta.func_is_parallel_entry, fid, false);
+    acc' = match s.m.funcs[fid] {
+      #outOfBounds -> acc,
+      f -> if entry then seed_region_boundary(acc, f.body) else acc,
+    };
+    acc
+  };
+  s3 = loop i {
+    initial acc = s2;
+    while i < regions.len;
+    acc' = seed_region_boundary(acc, get_int(regions, i, -1));
+    acc
+  };
+  empty_v: [ValueId] = [];
+  loop i {
+    initial acc = s3;
+    while i < nodes.len;
+    nid = get_int(nodes, i, -1);
+    ins = match zir_node_inputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
+    outs = match zir_node_outputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
+    acc' = share_seed_all(share_seed_all(acc, ins), outs);
+    acc
+  }
+}
+
+/// Seeds the parameters then results of region [rid] (Rust `seed_region_boundary`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [rid]: Boundary region.
+///
+/// ## Returns
+/// Updated solver state.
+local seed_region_boundary(s: ShareSolver, rid: RegionId) -> ShareSolver = match s.m.regions[rid] {
+  #outOfBounds -> s,
+  reg -> share_seed_all(share_seed_all(s, reg.params), reg.results),
+};
+
+/// Wires every node's outer references and kind-specific constraints, then every region result's outer
+/// reference (Rust `collect_constraints`).
+///
+/// ## Params
+/// - [s]: Solver state.
+///
+/// ## Returns
+/// Updated solver state.
+local collect_constraints(s: ShareSolver) -> ShareSolver {
+  empty_v: [ValueId] = [];
+  s1 = loop nid {
+    initial acc = s;
+    while nid < s.m.nodes.len;
+    acc' = match s.m.nodes[nid] {
+      #outOfBounds -> acc,
+      node -> {
+        ins = match zir_node_inputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
+        outs = match zir_node_outputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
+        // A `Return` node's inputs are region results, wired by the second pass.
+        is_ret = match node.kind { #returnNode -> true, _ -> false };
+        a1 = if is_ret then acc else wire_outer_refs(acc, node.region, ins);
+        wire_node(a1, nid, node.region, node.kind, ins, outs)
+      },
+    };
+    acc
+  };
+  loop rid {
+    initial acc = s1;
+    while rid < s.m.regions.len;
+    acc' = match s.m.regions[rid] { #outOfBounds -> acc, reg -> wire_outer_refs(acc, rid, reg.results) };
+    acc
+  }
+}
+
+/// Applies [wire_outer_ref] to each value of [vals] in order.
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [rid]: Region containing the uses.
+/// - [vals]: Used values.
+///
+/// ## Returns
+/// Updated solver state.
+local wire_outer_refs(s: ShareSolver, rid: RegionId, vals: [ValueId]) -> ShareSolver = loop i {
+  initial acc = s;
+  while i < vals.len;
+  acc' = wire_outer_ref(acc, rid, get_int(vals, i, -1));
+  acc
+};
+
+/// Seeds a use that crosses a parallel boundary, and links the innermost crossed lambda's closure value to
+/// the used value (Rust `wire_outer_ref`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [rid]: Region containing the use.
+/// - [val]: Used value.
+///
+/// ## Returns
+/// Updated solver state.
+local wire_outer_ref(s: ShareSolver, rid: RegionId, val: ValueId) -> ShareSolver {
+  s1 = if crosses_parallel_boundary(s.m, s.meta, rid, val) then share_seed(s, val) else s;
+  match crossed_lambda_span(s.meta, s.m, rid, val) {
+    #none -> s1,
+    #some(lam_idx, _delta) -> match s.meta.lambdas[lam_idx] {
+      #outOfBounds -> s1,
+      info -> match info.val { #some(lam_val) -> share_link_dir(s1, lam_val, val), #none -> s1 },
+    },
+  }
+}
+
+/// Dispatches one node to its kind-specific wiring (Rust `wire_node`).
+///
+/// ## Params
+/// - [s]: Solver state.
+/// - [nid]: Node handle.
+/// - [rid]: Region containing the node.
+/// - [kind]: Node kind.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// Updated solver state.
+local wire_node(
+  s: ShareSolver,
+  nid: NodeId,
+  rid: RegionId,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ShareSolver = match kind {
+  #prim(op) -> share_wire_prim(s, rid, op, ins, outs),
+  #loadParam(index) -> match s.m.regions[rid] {
+    #outOfBounds -> s,
+    // The loaded output aliases region parameter `index`.
+    reg -> if index >= 0 && index < reg.params.len && outs.len > 0 {
+      share_link_bi(s, get_int(reg.params, index, -1), get_int(outs, 0, -1))
+    } else { s },
+  },
+  #lambda(body, param_count, _) -> share_wire_lambda(s, body, param_count, ins, outs),
+  #apply(target) -> match target {
+    #direct(fid) -> share_wire_direct_apply(s, fid, ins, outs),
+    #indirect -> share_wire_indirect_apply(s, ins, outs),
+  },
+  #gamma(branches) -> share_wire_gamma(s, branches, ins, outs),
+  #parBool(_, full_scan, branches) -> {
+    // A short-circuiting parallel boolean races its branches, so its IO is shared.
+    s1 = if full_scan then s else share_seed_all(share_seed_all(s, ins), outs);
+    share_wire_branch_io(s1, branches, ins, outs)
+  },
+  #parFork(_, _, _, _) -> share_wire_par_or_dag(s, kind, ins, outs),
+  #dagSchedule(_, _, _) -> share_wire_par_or_dag(s, kind, ins, outs),
+  #theta(body) -> share_wire_theta(s, body, ins, outs),
+  #elseHandle(body, arms, default_arm) -> share_wire_else_handle(
+    s,
+    nid,
+    rid,
+    body,
+    arms,
+    default_arm,
+    ins,
+    outs,
+  ),
+  #portCall(_, op) -> share_wire_port_call(s, op, ins, outs),
+  #constVal(_) -> s,
+  #returnNode -> s,
+};
+
+/// Builds the constraint graph and propagates `#maybeShared` from every queued value to all reachable values;
+/// each value is queued at most once (Rust `solve_monotone`).
+///
+/// ## Params
+/// - [s]: Solver state after seeding and wiring.
+///
+/// ## Returns
+/// Per-value shared flags at the least fixpoint.
+local solve_monotone(s: ShareSolver) -> [bool] {
+  g = digraph_builder_build(s.gb);
+  (fin, _wl) = loop it {
+    initial shared = s.shared;
+    initial wl = s.worklist;
+    while wl.len > 0;
+    // Pop from the end, as `Vec::pop` does.
+    (rest, u) = wl.pop() else #empty -> (wl, -1);
+    succs = digraph_successors(g, node_id(u));
+    (shared', wl') = loop k {
+      initial sh = shared;
+      initial w = rest;
+      while k < succs.len;
+      v = match succs[k] { #outOfBounds -> -1, sid -> sid.raw };
+      if v >= 0 && !get_bool(sh, v, true) {
+        (sh', w') = (set_bool(sh, v, true), w.push(v));
+      };
+      (sh, w)
+    };
+    (shared, wl)
+  };
+  fin
+}
+
+/// Converts a shared flag to its [ShareMode](share.zed).
+///
+/// ## Params
+/// - [shared]: Per-value flags.
+/// - [v]: Value index.
+///
+/// ## Returns
+/// `#maybeShared` when the flag is set, else `#local`.
+local mode_of(shared: [bool], v: ValueId) -> ShareMode = if get_bool(
+  shared,
+  v,
+  false,
+) then #maybeShared else #local;
+
+/// Maps each value of [vals] to its [ShareMode](share.zed).
+///
+/// ## Params
+/// - [shared]: Per-value flags.
+/// - [vals]: Values to map.
+///
+/// ## Returns
+/// One mode per value.
+local modes_of(shared: [bool], vals: [ValueId]) -> [ShareMode] = loop i {
+  initial out: [ShareMode] = [];
+  while i < vals.len;
+  out' = out.push(mode_of(shared, get_int(vals, i, -1)));
+  out
+};
+
+/// Materializes the [SharePlan](share.zed): value modes, function summaries in bottom-up SCC order, region
+/// flags, required promotion sites, and the digest (Rust `materialize_plan`).
+///
+/// ## Params
+/// - [m]: Analyzed module.
+/// - [roots]: Parallel and shared roots.
+/// - [meta]: Precomputed [RegionShareMeta](share_graph.zed).
+/// - [shared]: Per-value flags at the fixpoint.
+///
+/// ## Returns
+/// The complete [SharePlan](share.zed).
+local materialize_plan(m: ZirModule, roots: ShareRoots, meta: RegionShareMeta, shared: [bool]) -> SharePlan {
+  all_vals = loop v {
+    initial out: [ValueId] = [];
+    while v < m.values.len;
+    out' = out.push(v);
+    out
+  };
+  value_modes = modes_of(shared, all_vals);
+  // Summaries are inserted in SCC order; a later insert for the same function replaces the earlier one.
+  by_func = loop c {
+    initial acc: Map(int, FuncShareSummary) = Map();
+    while c < meta.call_scc_order.len;
+    empty_f: [FuncId] = [];
+    scc = match meta.call_scc_order[c] { #outOfBounds -> empty_f, xs -> xs };
+    acc' = loop k {
+      initial a2 = acc;
+      while k < scc.len;
+      fid = get_int(scc, k, -1);
+      a2' = match m.funcs[fid] {
+        #outOfBounds -> a2,
+        f -> match m.regions[f.body] {
+          #outOfBounds -> a2,
+          breg -> a2.set(
+            fid,
+            FuncShareSummary(
+              param_modes: modes_of(shared, breg.params),
+              result_modes: modes_of(shared, breg.results),
+              may_run_in_parallel: get_bool(meta.func_parallel, fid, false),
+              call_scc: get_int(meta.func_scc, fid, -1),
+            ),
+          ),
+        },
+      };
+      a2
+    };
+    acc
+  };
+  func_summaries = loop f {
+    initial out: [FuncShareSummary] = [];
+    while f < m.funcs.len;
+    // A function missing from every SCC gets an empty summary (Rust leaves a hole in the `DenseMap`).
+    out' = out.push(
+      by_func.get(f)
+        else #notFound -> FuncShareSummary(
+          param_modes: [],
+          result_modes: [],
+          may_run_in_parallel: false,
+          call_scc: -1,
+        ),
+    );
+    out
+  };
+  plan = SharePlan(
+    value_modes:,
+    func_summaries:,
+    region_parallel: meta.region_parallel,
+    promote_to_atomic: collect_required_promote_sites(m, roots, meta, value_modes),
+    digest: digest_zero(),
+  );
+  plan with { digest = share_plan_compute_digest(plan) }
+}

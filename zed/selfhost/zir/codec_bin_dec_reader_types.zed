@@ -1,0 +1,419 @@
+//! Iterative bounds-checked [ZirType] binary decoder for `zed-zir`.
+//!
+//! Mirrors the iterative `read_type` state machine from `crates/zed-zir/src/codec_bin_dec_reader.rs`,
+//! enforcing `MAX_TYPE_DEPTH = 2048` and anti-OOM `pending_slots` reservations with zero native recursion.
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin_dec_reader.rs
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_read_count,
+  bin_reader_read_opt_u32,
+  bin_reader_read_sym,
+  bin_reader_read_u8,
+  bin_reader_remaining,
+  max_type_depth,
+};
+
+import zir.error.{CodecError};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import intern.interner.{SymId, sym_id};
+
+/// Unary container wrapper kind used by [BinTypeFrame].
+///
+/// ## Variants
+/// - [#array]: `#array(elem)`.
+/// - [#set]: `#set(elem)`.
+/// - [#range]: `#range(elem)`.
+local type UnaryBinType = #array | #set | #range;
+
+/// Pending parent frame on the iterative binary `ZirType` decoder stack.
+///
+/// ## Variants
+/// - [#tuple]: Accumulates `(remaining, elems)` for `#tuple`.
+/// - [#unary]: Wraps one child type in [UnaryBinType].
+/// - [#mapKey]: Expects key type for `#map`.
+/// - [#mapVal]: Holds key type, expects value type for `#map`.
+/// - [#union]: Accumulates `(remaining, alts)` for `#union`.
+/// - [#func]: Accumulates `(rem_params, rem_results, params, results)` for `#func`.
+/// - [#record]: Holds field names and accumulated [ZirRecordField]s for `#record`.
+local type BinTypeFrame = #tuple(int, [ZirType])
+  | #unary(UnaryBinType)
+  | #mapKey
+  | #mapVal(ZirType)
+  | #union(int, [ZirType])
+  | #func(int, int, [ZirType], [ZirType])
+  | #record([SymId], [ZirRecordField]);
+
+/// Outcome of reading a single type header from the wire stream.
+///
+/// ## Fields
+/// - [reader]: Advanced binary cursor.
+/// - [stack]: Updated parent frame stack.
+/// - [pending_slots]: Updated outstanding child type slot reservation.
+/// - [ready]: Completed leaf/empty type, or `#none` when child frames were pushed.
+local struct TypeReadStep {
+  reader: BinReader,
+  stack: [BinTypeFrame],
+  pending_slots: int,
+  ready: #none | #some(ZirType),
+}
+
+/// Reserves [children] pending type slots against `bin_reader_remaining(r)` to prevent adversarial streams
+/// from causing unbounded allocations.
+///
+/// ## Params
+/// - [r]: Binary cursor.
+/// - [offset]: Byte offset of the owning type tag for truncation diagnostics.
+/// - [pending_slots]: Currently reserved child slots.
+/// - [children]: Additional child types demanded by the newly read frame.
+///
+/// ## Returns
+/// Updated `pending_slots`, or `#err(#truncated)` if remaining bytes are insufficient.
+local reserve_type_slots(r: BinReader, offset: int, pending_slots: int, children: int) -> int
+  | #err(CodecError) {
+  total = pending_slots + children;
+  rem = bin_reader_remaining(r);
+  if total > rem { #err(#truncated(offset, total, rem)) } else { total }
+}
+
+/// Advances one completed child [ty] into parent [frame], either yielding a completed composite [ZirType] or
+/// pushing the updated [frame] back onto [stk].
+///
+/// ## Params
+/// - [frame]: Popped parent frame.
+/// - [ty]: Newly completed child type.
+/// - [stk]: Remaining parent frame stack.
+///
+/// ## Returns
+/// Tuple `(updated_stack, #none | #some(completed_type))`.
+local step_type_frame(frame: BinTypeFrame, ty: ZirType, stk: [BinTypeFrame]) -> (
+  [BinTypeFrame],
+  #none | #some(ZirType),
+) {
+  match frame {
+    #unary(kind) -> {
+      wrapped: ZirType = match kind { #array -> #array(ty), #set -> #set(ty), #range -> #range(ty) };
+      (stk, #some(wrapped))
+    },
+    #mapKey -> (stk.push(#mapVal(ty)), #none),
+    #mapVal(k) -> (stk, #some(#map(k, ty))),
+    #tuple(rem, elems) -> {
+      elems1 = elems.push(ty);
+      rem1 = rem - 1;
+      if rem1 == 0 { (stk, #some(#tuple(elems1))) } else { (stk.push(#tuple(rem1, elems1)), #none) }
+    },
+    #union(rem, alts) -> {
+      alts1 = alts.push(ty);
+      rem1 = rem - 1;
+      if rem1 == 0 { (stk, #some(#union(alts1))) } else { (stk.push(#union(rem1, alts1)), #none) }
+    },
+    #func(rem_p, rem_r, params, results) -> {
+      // Fill params first, then results, matching wire pre-order.
+      (rp1, rr1, ps1, rs1) = if rem_p > 0 { (rem_p - 1, rem_r, params.push(ty), results) } else {
+        (rem_p, rem_r - 1, params, results.push(ty))
+      };
+      if rp1 == 0 && rr1 == 0 { (stk, #some(#func(ps1, rs1))) } else {
+        (stk.push(#func(rp1, rr1, ps1, rs1)), #none)
+      }
+    },
+    #record(names, fields) -> {
+      sym = names[fields.len] else #outOfBounds -> sym_id(0);
+      fields1 = fields.push(ZirRecordField(field: sym, ty:));
+      if fields1.len == names.len { (stk, #some(#record(fields1))) } else {
+        (stk.push(#record(names, fields1)), #none)
+      }
+    },
+  }
+}
+
+/// Decodes a `Tuple` (`is_union == false`) or `Union` (`is_union == true`) frame header.
+///
+/// ## Params
+/// - [r]: Cursor positioned right after tag `11` or `14`.
+/// - [offset]: Byte offset of the type tag.
+/// - [stk]: Current frame stack.
+/// - [pending_slots]: Outstanding child slot count after consuming the current slot.
+/// - [is_union]: `true` for `#union`, `false` for `#tuple`.
+///
+/// ## Returns
+/// [TypeReadStep] or `#err(CodecError)`.
+local read_seq_type_frame(
+  r: BinReader,
+  offset: int,
+  stk: [BinTypeFrame],
+  pending_slots: int,
+  is_union: bool,
+) -> TypeReadStep | #err(CodecError) {
+  empty_ts: [ZirType] = [];
+  match bin_reader_read_count(r, 1) {
+    #err(e) -> #err(e),
+    (r1, n) -> if n == 0 {
+      done_ty: ZirType = if is_union then #union(empty_ts) else #tuple(empty_ts);
+      TypeReadStep(reader: r1, stack: stk, pending_slots:, ready: #some(done_ty))
+    } else {
+      match reserve_type_slots(r1, offset, pending_slots, n) {
+        #err(e) -> #err(e),
+        ps1 -> {
+          frm: BinTypeFrame = if is_union then #union(n, empty_ts) else #tuple(n, empty_ts);
+          TypeReadStep(reader: r1, stack: stk.push(frm), pending_slots: ps1, ready: #none)
+        },
+      }
+    },
+  }
+}
+
+/// Decodes a `Function` frame header (`params_len`, `results_len`) after tag `13`.
+///
+/// ## Params
+/// - [r]: Cursor positioned after tag `13`.
+/// - [offset]: Byte offset of tag `13`.
+/// - [stk]: Current frame stack.
+/// - [pending_slots]: Outstanding slot count.
+///
+/// ## Returns
+/// [TypeReadStep] or `#err(CodecError)`.
+local read_fn_type_frame(r: BinReader, offset: int, stk: [BinTypeFrame], pending_slots: int) -> TypeReadStep
+  | #err(CodecError) {
+  empty_ts: [ZirType] = [];
+  match bin_reader_read_count(r, 1) {
+    #err(e) -> #err(e),
+    (r1, np) -> match bin_reader_read_count(r1, 1) {
+      #err(e) -> #err(e),
+      (r2, nr) -> {
+        children = np + nr;
+        if children == 0 {
+          TypeReadStep(reader: r2, stack: stk, pending_slots:, ready: #some(#func(empty_ts, empty_ts)))
+        } else {
+          match reserve_type_slots(r2, offset, pending_slots, children) {
+            #err(e) -> #err(e),
+            ps1 -> TypeReadStep(
+              reader: r2,
+              stack: stk.push(#func(np, nr, empty_ts, empty_ts)),
+              pending_slots: ps1,
+              ready: #none,
+            ),
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Decodes a `Record` frame header (`field_count`, followed by `field_count` symbol IDs).
+///
+/// ## Params
+/// - [r]: Cursor positioned after tag `15`.
+/// - [syms]: Decoded local symbol table.
+/// - [offset]: Byte offset of tag `15`.
+/// - [stk]: Current frame stack.
+/// - [pending_slots]: Outstanding slot count.
+///
+/// ## Returns
+/// [TypeReadStep] or `#err(CodecError)`.
+local read_record_type_frame(
+  r: BinReader,
+  syms: [SymId],
+  offset: int,
+  stk: [BinTypeFrame],
+  pending_slots: int,
+) -> TypeReadStep | #err(CodecError) {
+  empty_flds: [ZirRecordField] = [];
+  match bin_reader_read_count(r, 5) {
+    #err(e) -> #err(e),
+    (r1, n) -> {
+      // Read all `n` field symbol indices up front matching wire layout.
+      rd = loop i {
+        initial .cur_r = r1;
+        initial .names: [SymId] = [];
+        initial .ok = true;
+        initial .err_v: CodecError = #invalidMagic;
+        while i < n && ok;
+        match bin_reader_read_sym(cur_r, syms) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          (r_nxt, sym) -> {
+            cur_r' = r_nxt;
+            names' = names.push(sym);
+          },
+        };
+      };
+      if !rd.ok { #err(rd.err_v) } else if n == 0 {
+        TypeReadStep(reader: rd.cur_r, stack: stk, pending_slots:, ready: #some(#record(empty_flds)))
+      } else {
+        match reserve_type_slots(rd.cur_r, offset, pending_slots, n) {
+          #err(e) -> #err(e),
+          ps1 -> TypeReadStep(
+            reader: rd.cur_r,
+            stack: stk.push(#record(rd.names, empty_flds)),
+            pending_slots: ps1,
+            ready: #none,
+          ),
+        }
+      }
+    },
+  }
+}
+
+/// Decodes an optional atom symbol for type tag `9` (`Atom(Option<SymId>)`).
+///
+/// ## Params
+/// - [r]: Cursor positioned after tag `9`.
+/// - [syms]: Decoded local symbol table.
+/// - [stk]: Current frame stack.
+/// - [pending_slots]: Outstanding slot count.
+///
+/// ## Returns
+/// [TypeReadStep] carrying `#atomAny` or `#atomSym`, or `#err(CodecError)`.
+local read_atom_type_step(
+  r: BinReader,
+  syms: [SymId],
+  stk: [BinTypeFrame],
+  pending_slots: int,
+) -> TypeReadStep | #err(CodecError) {
+  match bin_reader_read_opt_u32(r) {
+    #err(e) -> #err(e),
+    (r1, opt) -> match opt {
+      #none -> TypeReadStep(reader: r1, stack: stk, pending_slots:, ready: #some(#atomAny)),
+      #some(idx) -> if idx < 0 || idx >= syms.len {
+        err_off = if r1.pos >= 4 then r1.pos - 4 else 0;
+        #err(#symbolOutOfBounds(err_off, idx, syms.len))
+      } else {
+        sym = syms[idx] else #outOfBounds -> sym_id(0);
+        TypeReadStep(reader: r1, stack: stk, pending_slots:, ready: #some(#atomSym(sym)))
+      },
+    },
+  }
+}
+
+/// Pushes a unary or map composite type frame after reserving child slots.
+///
+/// ## Params
+/// - [r]: Cursor positioned right after the composite tag byte.
+/// - [stk]: Current frame stack.
+/// - [pending_slots]: Outstanding slot count.
+/// - [children]: Number of child types (`1` for unary, `2` for map).
+/// - [frm]: Frame to push onto [stk].
+///
+/// ## Returns
+/// [TypeReadStep] or `#err(CodecError)`.
+local push_reserved_frame(
+  r: BinReader,
+  stk: [BinTypeFrame],
+  pending_slots: int,
+  children: int,
+  frm: BinTypeFrame,
+) -> TypeReadStep | #err(CodecError) {
+  match reserve_type_slots(r, r.pos, pending_slots, children) {
+    #err(e) -> #err(e),
+    ps1 -> TypeReadStep(reader: r, stack: stk.push(frm), pending_slots: ps1, ready: #none),
+  }
+}
+
+/// Reads the next type tag from [r], either producing an immediate leaf type or pushing a composite
+/// [BinTypeFrame] onto [stk].
+///
+/// ## Params
+/// - [r]: Binary cursor.
+/// - [syms]: Decoded local symbol table.
+/// - [stk]: Parent frame stack.
+/// - [pending_slots]: Outstanding child slot reservation before this tag.
+///
+/// ## Returns
+/// [TypeReadStep] or `#err(CodecError)`.
+local read_one_type(r: BinReader, syms: [SymId], stk: [BinTypeFrame], pending_slots: int) -> TypeReadStep
+  | #err(CodecError) {
+  offset = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, tag) -> {
+      ps = if pending_slots > 0 then pending_slots - 1 else 0;
+      match tag {
+        0 -> TypeReadStep(reader: r1, stack: stk, pending_slots: ps, ready: #some(#unknown)),
+        1 -> TypeReadStep(reader: r1, stack: stk, pending_slots: ps, ready: #some(#unit)),
+        2 -> TypeReadStep(reader: r1, stack: stk, pending_slots: ps, ready: #some(#bool)),
+        3 -> TypeReadStep(reader: r1, stack: stk, pending_slots: ps, ready: #some(#int)),
+        4 -> TypeReadStep(reader: r1, stack: stk, pending_slots: ps, ready: #some(#rat)),
+        5 -> TypeReadStep(reader: r1, stack: stk, pending_slots: ps, ready: #some(#f64)),
+        6 -> TypeReadStep(reader: r1, stack: stk, pending_slots: ps, ready: #some(#f32)),
+        7 -> TypeReadStep(reader: r1, stack: stk, pending_slots: ps, ready: #some(#str)),
+        8 -> TypeReadStep(reader: r1, stack: stk, pending_slots: ps, ready: #some(#bytes)),
+        9 -> read_atom_type_step(r1, syms, stk, ps),
+        10 -> match bin_reader_read_sym(r1, syms) {
+          #err(e) -> #err(e),
+          (r2, s) -> TypeReadStep(reader: r2, stack: stk, pending_slots: ps, ready: #some(#state(s))),
+        },
+        11 -> read_seq_type_frame(r1, offset, stk, ps, false),
+        12 -> push_reserved_frame(r1, stk, ps, 1, #unary(#array)),
+        13 -> read_fn_type_frame(r1, offset, stk, ps),
+        14 -> read_seq_type_frame(r1, offset, stk, ps, true),
+        15 -> read_record_type_frame(r1, syms, offset, stk, ps),
+        16 -> push_reserved_frame(r1, stk, ps, 2, #mapKey),
+        17 -> push_reserved_frame(r1, stk, ps, 1, #unary(#set)),
+        18 -> push_reserved_frame(r1, stk, ps, 1, #unary(#range)),
+        other -> #err(#unknownTag(offset, "type", other)),
+      }
+    },
+  }
+}
+
+/// Iteratively decodes a complete [ZirType] from [r] using local symbol table [syms].
+///
+/// Enforces `max_type_depth()` (`2048`) and anti-OOM slot reservation with zero native recursion, mirroring
+/// `crates/zed-zir/src/codec_bin_dec_reader.rs::read_type`.
+///
+/// ## Params
+/// - [r]: Binary cursor.
+/// - [syms]: Decoded local symbol table.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, ZirType)`, or `#err(CodecError)`.
+read_type(r: BinReader, syms: [SymId]) -> (BinReader, ZirType) | #err(CodecError) {
+  empty_frames: [BinTypeFrame] = [];
+  def_frame: BinTypeFrame = #mapKey;
+  res = loop {
+    initial .cur_r = r;
+    initial stk: [BinTypeFrame] = [];
+    initial ps = 1;
+    initial pending: #none | #some(ZirType) = #none;
+    initial .done = false;
+    initial .out_ty: ZirType = #unknown;
+    initial .has_err = false;
+    initial .err_v: CodecError = #invalidMagic;
+    while !done && !has_err;
+    match pending {
+      #some(ty) -> if stk.len == 0 {
+        out_ty' = ty;
+        done' = true;
+      } else {
+        (rest, frm) = stk.pop() else #empty -> (empty_frames, def_frame);
+        (stk1, nxt_pending) = step_type_frame(frm, ty, rest);
+        stk' = stk1;
+        pending' = nxt_pending;
+      },
+      #none -> match read_one_type(cur_r, syms, stk, ps) {
+        #err(e) -> {
+          has_err' = true;
+          err_v' = e;
+        },
+        step -> {
+          is_none = match step.ready { #none -> true, #some(_) -> false };
+          if is_none && step.stack.len > max_type_depth() {
+            has_err' = true;
+            err_v' = #typeTooDeep(step.reader.pos, max_type_depth());
+          } else {
+            cur_r' = step.reader;
+            stk' = step.stack;
+            ps' = step.pending_slots;
+            pending' = step.ready;
+          };
+        },
+      },
+    };
+  };
+  if res.has_err { #err(res.err_v) } else { (res.cur_r, res.out_ty) }
+}

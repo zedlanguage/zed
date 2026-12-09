@@ -1,0 +1,299 @@
+//! Reverse-mode primitive dispatcher and structural adjoints for tuples and discrete pass-through operations
+//! (`zed/selfhost/zir/ad_vjp/struct_ops.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/struct_ops.rs 1-to-1, delegating scalar arithmetic to
+//! [zir.ad_vjp.arith], persistent arrays to [zir.ad_vjp.array_ops], and structural records to
+//! [zir.ad_vjp.record_ops].
+
+import zir.ad_jvp.shared.{OptScalarCarrier, is_differentiable_zir_type, scalar_carrier_of};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.ad_vjp.arith.{emit_scalar_arith_vjp};
+
+import zir.ad_vjp.array_ops.{try_emit_array_prim_vjp};
+
+import zir.ad_vjp.builder.{vb_emit_prim_ty, vb_expect_1};
+
+import zir.ad_vjp.cotan.{
+  CotanMap,
+  cotan_is_zero_or_unit,
+  cotan_map_add_contrib,
+  cotan_map_get_with_ty,
+  cotan_type_for,
+  materialize_cotan,
+};
+
+import zir.ad_vjp.op_ctx.{PrimVjpCtx, ScalarVjpCtx, VjpCotanRes};
+
+import zir.ad_vjp.record_ops.{emit_record_get_vjp, emit_record_make_vjp, emit_record_with_vjp};
+
+import zir.ad_vjp.state.{VjpState, vjp_orig_ty};
+
+import zir.ad_vjp.types.{UnsupportedPrimErr, VjpCheckRes, vjp_config_not_diff_atom};
+
+import zir.ad_vjp.zero_emit.{emit_zero_for_type};
+
+/// Dispatches reverse-mode cotangent propagation for any `NodeKind::Prim(op)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [PrimVjpCtx].
+/// - [op]: primitive opcode.
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+emit_prim_vjp(
+  st: VjpState,
+  ctx: PrimVjpCtx,
+  op: PrimOp,
+  cotans: CotanMap,
+) -> VjpCotanRes = if is_scalar_arith_op(op) {
+  match infer_arith_carrier(st, ctx.orig_inputs, ctx.orig_out_fact.ty) {
+    #some(carrier) -> {
+      sctx = ScalarVjpCtx(
+        rcx: ctx.rcx,
+        orig_nid: ctx.orig_nid,
+        carrier:,
+        orig_inputs: ctx.orig_inputs,
+        orig_out: ctx.orig_out,
+        span: ctx.span,
+      );
+      emit_scalar_arith_vjp(st, sctx, op, cotans)
+    },
+    #none -> #ok((st, cotans)),
+  }
+} else {
+  match try_emit_array_prim_vjp(st, ctx, op, cotans) {
+    #err(e) -> #err(e),
+    #ok(arr_res) -> if arr_res[2] { #ok((arr_res[0], arr_res[1])) } else {
+      match op {
+        #tupleMake -> #ok(emit_tuple_make_vjp(arr_res[0], ctx, arr_res[1])),
+        #tupleGet(idx) -> #ok(emit_tuple_get_vjp(arr_res[0], ctx, idx, arr_res[1])),
+        #recordMake -> emit_record_make_vjp(arr_res[0], ctx, arr_res[1]),
+        #recordGet(sym) -> #ok(emit_record_get_vjp(arr_res[0], ctx, sym, arr_res[1])),
+        #recordWith(sym) -> #ok(emit_record_with_vjp(arr_res[0], ctx, sym, arr_res[1])),
+        _ -> #ok((arr_res[0], arr_res[1])),
+      }
+    },
+  }
+};
+
+/// Validates [op] during the forward pass so unsupported primitives fail closed.
+///
+/// ## Params
+/// - [orig_nid]: offending `NodeId` for error reporting.
+/// - [op]: primitive opcode.
+///
+/// ## Returns
+/// `#ok(())` when supported, else `#err(#unsupportedPrimOp(...))`.
+validate_prim_supported(orig_nid: int, op: PrimOp) -> VjpCheckRes {
+  is_struct_or_arr = match op {
+    #tupleMake -> true,
+    #tupleGet(_) -> true,
+    #recordMake -> true,
+    #recordGet(_) -> true,
+    #recordWith(_) -> true,
+    #arrayMake -> true,
+    #arrayGet -> true,
+    #arraySet -> true,
+    #arrayPush -> true,
+    #arrayPop -> true,
+    #arrayConcat -> true,
+    #arraySlice -> true,
+    _ -> false,
+  };
+  if is_scalar_arith_op(op) || is_discrete_passthrough_op(op) || is_struct_or_arr { #ok(()) } else {
+    #err(#unsupportedPrimOp(UnsupportedPrimErr(node: orig_nid, op:)))
+  }
+}
+
+/// Returns `true` iff [op] is a continuous scalar arithmetic operation.
+///
+/// ## Params
+/// - [op]: candidate [PrimOp].
+///
+/// ## Returns
+/// `true` for `Add`, `Sub`, `Mul`, `Div`, `Neg`, `Abs`, and `Pow`.
+is_scalar_arith_op(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #div -> true,
+  #neg -> true,
+  #abs -> true,
+  #pow -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [op] is a discrete pass-through operation carrying zero reverse derivative.
+///
+/// ## Params
+/// - [op]: candidate [PrimOp].
+///
+/// ## Returns
+/// `true` for comparisons, boolean/bitwise ops, `ArrayLen`, `Mod`, and atom inspectors.
+is_discrete_passthrough_op(op: PrimOp) -> bool = match op {
+  #arrayLen -> true,
+  #mod -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #shl -> true,
+  #shr -> true,
+  #atomWrap(_) -> true,
+  #atomTag -> true,
+  #atomPayload -> true,
+  #atomIs(_) -> true,
+  #isAnyAtom -> true,
+  _ -> false,
+};
+
+/// Infers the continuous `ScalarCarrier` from [out_ty] or the first input operand.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_inputs]: original operand `ValueId`s.
+/// - [out_ty]: output [ZirType].
+///
+/// ## Returns
+/// `#some(carrier)` when continuous, else `#none`.
+local infer_arith_carrier(
+  st: VjpState,
+  orig_inputs: [int],
+  out_ty: ZirType,
+) -> OptScalarCarrier = match scalar_carrier_of(out_ty) {
+  #some(c) -> #some(c),
+  #none -> if orig_inputs.len == 0 { #none } else {
+    v0 = orig_inputs[0] else #outOfBounds -> -1;
+    match zir_edge_fact(st.src, v0) { #some(ef) -> scalar_carrier_of(ef.ty), #none -> #none }
+  },
+};
+
+/// Emits reverse-mode cotangent propagation for `TupleMake(x_0, ..., x_{k-1})`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [PrimVjpCtx].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+local emit_tuple_make_vjp(st: VjpState, ctx: PrimVjpCtx, cotans: CotanMap) -> (VjpState, CotanMap) {
+  got = cotan_map_get_with_ty(cotans, st, ctx.orig_out, ctx.orig_out_fact.ty);
+  if cotan_is_zero_or_unit(got[0]) {
+    st1 = st with { stats = st.stats with { zero_cotangents_elided = st.stats.zero_cotangents_elided + 1 } };
+    (st1, cotans)
+  } else {
+    tup_ty = got[1];
+    mat = materialize_cotan(st.builder, ctx.rcx.rev_rid, got[0], tup_ty, ctx.span);
+    uv = mat.val;
+    elem_tys: [ZirType] = match tup_ty { #tuple(es) -> es, _ -> [] };
+    acc = loop i {
+      initial .cur_st = st with { builder = mat.b };
+      initial .cur_c = cotans;
+      while i < ctx.orig_inputs.len;
+      inp = ctx.orig_inputs[i] else #outOfBounds -> 0;
+      orig_ty = vjp_orig_ty(cur_st, inp);
+      step = if !is_differentiable_zir_type(orig_ty) { (cur_st, cur_c) } else {
+        el_ty = if i < elem_tys.len { elem_tys[i] else #outOfBounds -> #unit } else {
+          cotan_type_for(orig_ty, cur_st.slice_has_kinks, vjp_config_not_diff_atom(cur_st.config))
+        };
+        proj = vb_emit_prim_ty(cur_st.builder, ctx.rcx.rev_rid, #tupleGet(i), [uv], el_ty, ctx.span);
+        cotan_map_add_contrib(
+          cur_c,
+          cur_st with { builder = proj.b },
+          ctx.rcx.rev_rid,
+          inp,
+          #val(proj.val),
+          el_ty,
+          ctx.span,
+        )
+      };
+      cur_st' = step[0];
+      cur_c' = step[1];
+    };
+    (acc.cur_st, acc.cur_c)
+  }
+}
+
+/// Emits reverse-mode cotangent propagation for `TupleGet(idx)(tup)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [PrimVjpCtx].
+/// - [idx]: zero-based projected tuple slot.
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+local emit_tuple_get_vjp(st: VjpState, ctx: PrimVjpCtx, idx: int, cotans: CotanMap) -> (VjpState, CotanMap) {
+  ex = vb_expect_1(st.builder, ctx.orig_inputs, ctx.orig_nid, "TupleGet expects 1 input");
+  st0 = st with { builder = ex.b };
+  orig_tup = ex.val;
+  got = cotan_map_get_with_ty(cotans, st0, ctx.orig_out, ctx.orig_out_fact.ty);
+  if cotan_is_zero_or_unit(got[0]) {
+    st1 = st0 with {
+      stats = st0.stats with { zero_cotangents_elided = st0.stats.zero_cotangents_elided + 1 },
+    };
+    (st1, cotans)
+  } else {
+    el_cty = got[1];
+    base_cty = cotan_type_for(
+      vjp_orig_ty(st0, orig_tup),
+      st0.slice_has_kinks,
+      vjp_config_not_diff_atom(st0.config),
+    );
+    tup_cty: ZirType = match base_cty {
+      #tuple(cts) -> if idx >= 0 && idx < cts.len {
+        #tuple(cts.set(idx, el_cty) else #outOfBounds -> [])
+      } else { #tuple(cts) },
+      other -> other,
+    };
+    mat = materialize_cotan(st0.builder, ctx.rcx.rev_rid, got[0], el_cty, ctx.span);
+    match tup_cty {
+      #tuple(cts) -> {
+        built = loop i {
+          initial .cur_b = mat.b;
+          initial .parts: [int] = [];
+          while i < cts.len;
+          ct = cts[i] else #outOfBounds -> #unit;
+          if i == idx {
+            parts' = parts.push(mat.val);
+          } else {
+            z = emit_zero_for_type(cur_b, ctx.rcx.rev_rid, ct, ctx.span);
+            cur_b' = z.b;
+            parts' = parts.push(z.val);
+          };
+        };
+        tv = vb_emit_prim_ty(built.cur_b, ctx.rcx.rev_rid, #tupleMake, built.parts, tup_cty, ctx.span);
+        cotan_map_add_contrib(
+          cotans,
+          st0 with { builder = tv.b },
+          ctx.rcx.rev_rid,
+          orig_tup,
+          #val(tv.val),
+          tup_cty,
+          ctx.span,
+        )
+      },
+      _ -> (st0 with { builder = mat.b }, cotans),
+    }
+  }
+}

@@ -1,0 +1,349 @@
+//! Independent checks of a single `Restitute` op and of `ElseHandle` handler restitutions:
+//! `verify_restitute_op`, `verify_else_handler_restitute` and `verify_default_else_restitute`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_restitute.rs
+//!
+//! A `Restitute` must sit in the entry ops of a `Gamma` branch or an `ElseHandle` handler. `Gamma` sites are
+//! checked as a whole by `zir.rc_verify_restitute.verify_gamma_restitutions_ext`; handler sites are checked
+//! here against the body call and the planner-independent outcome summary.
+
+import zir.ir.{ZirModule, zir_else_arms};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.rc_liveness.{ModuleLiveness, liveness_region_owner};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError};
+
+import zir.rc_outcomes.{module_outcomes_is_node_slot_untouched, module_outcomes_node_possible_atoms};
+
+import zir.rc_outcomes_types.{ModuleOutcomes};
+
+import zir.rc_restitute_plan.core.{syms_contain};
+
+import zir.rc_verify.base.{RcCheck, VerifyExt, check_rc_target, rest_err};
+
+import zir.rc_verify.query.{
+  else_body_result_node,
+  resolve_else_body_value,
+  single_owned_call_slot,
+  value_used_after_node_in_region,
+};
+
+import intern.interner.{SymId, sym_id, sym_id_eq};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Checks that every failure atom reaching the default arm leaves the call slot untouched (Rust
+/// `verify_default_else_restitute`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [outcomes]: Independent outcome summary.
+/// - [arm_slice]: Explicit arms of the `ElseHandle`.
+/// - [rid]: Default handler region.
+/// - [source_node]: Body result call.
+/// - [call_slot]: Owned input slot of the value in [source_node].
+/// - [value]: Restituted value.
+/// - [tag]: Restituted tag.
+///
+/// ## Returns
+/// `#ok`, or the violation.
+///
+/// ## Fails
+/// - `#invalidRestitution`: The atom set is unknown or empty, lacks [tag], or one uncaught atom may spend the
+///   value.
+local verify_default_else_restitute(
+  m: ZirModule,
+  outcomes: ModuleOutcomes,
+  arm_slice: [ElseArm],
+  rid: RegionId,
+  source_node: NodeId,
+  call_slot: int,
+  value: ValueId,
+  tag: SymId,
+) -> RcCheck {
+  (all_atoms, unknown) = module_outcomes_node_possible_atoms(outcomes, m, source_node);
+  // Uncaught atoms are those no explicit arm names; they all reach the default arm.
+  empty_s: [SymId] = [];
+  uncaught = loop i {
+    initial acc = empty_s;
+    while i < all_atoms.len;
+    a = all_atoms[i] else #outOfBounds -> sym_id(0);
+    caught = loop k {
+      initial hit = false;
+      while !hit && k < arm_slice.len;
+      hit' = match arm_slice[k] { #outOfBounds -> false, arm -> sym_id_eq(arm.atom, a) };
+      hit
+    };
+    if !caught {
+      acc' = acc.push(a);
+    };
+    acc
+  };
+  // Every uncaught atom must be proven to leave the slot untouched.
+  all_clean = loop j {
+    initial ok = true;
+    while ok && j < uncaught.len;
+    ok' = module_outcomes_is_node_slot_untouched(
+      outcomes,
+      m,
+      source_node,
+      call_slot,
+      uncaught[j] else #outOfBounds -> sym_id(0),
+    );
+    ok
+  };
+  if !unknown && uncaught.len > 0 && syms_contain(uncaught, tag) && all_clean { #ok } else {
+    #err(
+      rest_err(
+        rid,
+        #some(source_node),
+        value,
+        "ElseHandle default_arm may receive spent or unknown failure atoms",
+      ),
+    )
+  }
+}
+
+/// Returns whether an explicit arm in [arm_slice] has handler [rid] and atom [tag].
+///
+/// ## Params
+/// - [arm_slice]: Explicit arms.
+/// - [rid]: Handler region.
+/// - [tag]: Failure atom.
+///
+/// ## Returns
+/// `true` when such an arm exists.
+local has_explicit_arm(arm_slice: [ElseArm], rid: RegionId, tag: SymId) -> bool = loop k {
+  initial hit = false;
+  while !hit && k < arm_slice.len;
+  hit' = match arm_slice[k] { #outOfBounds -> false, a -> a.handler == rid && sym_id_eq(a.atom, tag) };
+  hit
+};
+
+/// Checks a `Restitute` in an `ElseHandle` handler region (Rust `verify_else_handler_restitute`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [outcomes]: Independent outcome summary.
+/// - [ext]: Verifier tables.
+/// - [eh_nid]: The `ElseHandle` node.
+/// - [body]: Its body region.
+/// - [arms]: Its arm span.
+/// - [default_arm]: Its default handler, if any.
+/// - [rid]: Handler region holding the op.
+/// - [r]: The op's `(value, source_node, tag)` payload.
+///
+/// ## Returns
+/// `#ok`, or the violation.
+///
+/// ## Fails
+/// - `#invalidRestitution`: The source, tag, body value, owned slot, later use or outcome check fails.
+local verify_else_handler_restitute(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  ext: VerifyExt,
+  eh_nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  rid: RegionId,
+  r: (ValueId, NodeId, SymId),
+) -> RcCheck {
+  (value, source_node, tag) = r;
+  empty_a: [ElseArm] = [];
+  arm_slice = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a };
+  is_explicit = has_explicit_arm(arm_slice, rid, tag);
+  is_default = match default_arm { #some(d) -> d == rid, #none -> false };
+  is_source = match else_body_result_node(m, body) { #some(n) -> n == source_node, #none -> false };
+  if !is_source {
+    #err(
+      rest_err(
+        rid,
+        #some(source_node),
+        value,
+        "ElseHandle Restitute source_node is not the ElseBody result producer",
+      ),
+    )
+  } else if !is_explicit && !is_default {
+    #err(
+      rest_err(rid, #some(eh_nid), value, "ElseHandle Restitute tag does not match handler arm discriminant"),
+    )
+  } else {
+    match resolve_else_body_value(m, plan, ext, eh_nid, body, rid, value) {
+      #err(e) -> #err(e),
+      #ok(v_body) -> {
+        match single_owned_call_slot(m, plan, source_node, v_body) {
+          #none -> #err(
+            rest_err(
+              rid,
+              #some(source_node),
+              value,
+              "ElseHandle Restitute value is not a unique Owned input of body call",
+            ),
+          ),
+          #some(call_slot) -> if value_used_after_node_in_region(
+            m,
+            plan,
+            liveness,
+            body,
+            source_node,
+            v_body,
+          ) {
+            #err(
+              rest_err(rid, #some(source_node), value, "ElseHandle Restitute value is used after body call"),
+            )
+          } else if is_default {
+            verify_default_else_restitute(m, outcomes, arm_slice, rid, source_node, call_slot, value, tag)
+          } else if !module_outcomes_is_node_slot_untouched(outcomes, m, source_node, call_slot, tag) {
+            #err(
+              rest_err(
+                rid,
+                #some(source_node),
+                value,
+                "outcome analysis does not prove value untouched on this failure tag",
+              ),
+            )
+          } else { #ok },
+        }
+      },
+    }
+  }
+}
+
+/// Independently checks a `Restitute` op in [rid]'s ops (Rust `verify_restitute_op`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [outcomes]: Independent outcome summary.
+/// - [ext]: Verifier tables.
+/// - [rid]: Region holding the op.
+/// - [in_entry_ops]: Whether the op sits in the region's entry ops.
+/// - [r]: The op's `(value, source_node, tag)` payload.
+/// - [seen]: Values already restituted in this region's entry ops.
+///
+/// ## Returns
+/// [seen] with [r]'s value added.
+///
+/// ## Fails
+/// - `#invalidRestitution`: The op is misplaced, duplicated, top-level, or fails the handler checks.
+/// - `#missingNodePlan`: The owner node does not exist.
+/// - Any error of [check_rc_target](../rc_verify/base.zed).
+verify_restitute_op(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  ext: VerifyExt,
+  rid: RegionId,
+  in_entry_ops: bool,
+  r: (ValueId, NodeId, SymId),
+  seen: Map(int, bool),
+) -> #ok(Map(int, bool)) | #err(RcPlanError) {
+  (value, source_node, tag) = r;
+  match check_rc_target(m, rid, value, #restitute(value, source_node, tag)) {
+    #err(e) -> #err(e),
+    #ok -> if !in_entry_ops {
+      #err(rest_err(rid, #some(source_node), value, "Restitute is only valid in region entry_ops"))
+    } else if seen.contains(value) {
+      #err(
+        rest_err(
+          rid,
+          #some(source_node),
+          value,
+          "duplicate Restitute for the same value in region entry_ops",
+        ),
+      )
+    } else {
+      match liveness_region_owner(liveness, rid) {
+        #none -> #err(
+          rest_err(rid, #none, value, "Restitute in top-level region without enclosing Gamma or ElseHandle"),
+        ),
+        #some(owner_nid) -> verify_owned_restitute(
+          m,
+          plan,
+          liveness,
+          outcomes,
+          ext,
+          rid,
+          r,
+          owner_nid,
+          seen.set(value, true),
+        ),
+      }
+    },
+  }
+}
+
+/// Dispatches a `Restitute` in a region owned by [owner_nid] on the owner kind (the owner match of Rust
+/// `verify_restitute_op`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [outcomes]: Independent outcome summary.
+/// - [ext]: Verifier tables.
+/// - [rid]: Region holding the op.
+/// - [r]: The op's `(value, source_node, tag)` payload.
+/// - [owner_nid]: Node owning [rid].
+/// - [seen2]: Restituted values including this one.
+///
+/// ## Returns
+/// [seen2].
+///
+/// ## Fails
+/// - `#missingNodePlan`: The owner node does not exist.
+/// - `#invalidRestitution`: The owner is not a `Gamma` or `ElseHandle`, or the handler checks fail.
+local verify_owned_restitute(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  ext: VerifyExt,
+  rid: RegionId,
+  r: (ValueId, NodeId, SymId),
+  owner_nid: NodeId,
+  seen2: Map(int, bool),
+) -> #ok(Map(int, bool)) | #err(RcPlanError) {
+  (value, _, _) = r;
+  match m.nodes[owner_nid] {
+    #outOfBounds -> #err(#missingNodePlan(owner_nid)),
+    owner -> match owner.kind {
+      #gamma(_) -> #ok(seen2),
+      #elseHandle(body, arms, default_arm) -> match verify_else_handler_restitute(
+        m,
+        plan,
+        liveness,
+        outcomes,
+        ext,
+        owner_nid,
+        body,
+        arms,
+        default_arm,
+        rid,
+        r,
+      ) {
+        #err(e) -> #err(e),
+        #ok -> #ok(seen2),
+      },
+      _ -> #err(
+        rest_err(
+          rid,
+          #some(owner_nid),
+          value,
+          "Restitute is only valid inside a Gamma branch or ElseHandle handler",
+        ),
+      ),
+    },
+  }
+}

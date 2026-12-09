@@ -1,0 +1,426 @@
+//! Frame Callables escape analysis: the 64-bit `nonescaping_fn_params` interface bitmasks and the
+//! `FrameCallable` / `HeapRc` closure classification of every `Lambda` node.
+//!
+//! The escape fixpoint is a monotone backward worklist over value flow edges and runs in `O(V + E)` time. The
+//! reverse flow edges are held in a CSR `ds.graph.DiGraph` whose successors of a value are the values flowing
+//! into it.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_escape.rs
+
+import zir.ir.{Region, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.arr.{slice_ints};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
+
+import zir.rc_verify_ops.{check_no_uncaptured_lambda_refs};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import zir.reuse_loop_escape_summary.{build_func_escape_summaries, classify_closures};
+
+import zir.reuse_loop_escape_theta.{mark_escaping, propagate_theta_local_escapes};
+
+import zir.reuse_loop_types.{FrameCallableSite, FuncEscapeSummary, MAX_NONESCAPING_PARAM_BITS};
+
+import zir.validate.{validate_module};
+
+import ds.graph.{DiGraph, digraph_from_edges, digraph_successors};
+
+import ds.id as dsid;
+
+import ds.id.{fill_bools, node_id};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Per-function escape summaries and per-`Lambda` closure classifications, in module order.
+type FrameCallableAnalysis = ([FuncEscapeSummary], [FrameCallableSite]);
+
+/// Reverse value flow edges `(dst, src)` collected before the CSR graph is built.
+type FlowEdges = [(dsid.NodeId, dsid.NodeId)];
+
+/// Runs the escape analysis on a module, validating it and computing its liveness first.
+///
+/// ## Params
+/// - [m]: Module to analyze.
+///
+/// ## Returns
+/// Escape summaries for every function and closure classifications for every `Lambda` node.
+///
+/// ## Fails
+/// - `#invalidZir` if [m] fails validation or liveness analysis.
+/// - `#rcBalance` if a `Lambda` body references an outer value it does not capture.
+analyze_frame_callables(m: ZirModule) -> FrameCallableAnalysis | #err(ReuseLoopError) = match validate_module(
+  m,
+) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> match analyze_liveness(m) {
+    #err(e) -> #err(#invalidZir(e)),
+    liveness -> analyze_frame_callables_with_liveness(m, liveness),
+  },
+};
+
+/// Runs the escape analysis with precomputed liveness.
+///
+/// ## Params
+/// - [m]: Validated module.
+/// - [liveness]: Liveness of [m].
+///
+/// ## Returns
+/// Escape summaries for every function and closure classifications for every `Lambda` node.
+///
+/// ## Fails
+/// - `#rcBalance` if a `Lambda` body references an outer value it does not capture.
+analyze_frame_callables_with_liveness(m: ZirModule, liveness: ModuleLiveness) -> FrameCallableAnalysis
+  | #err(ReuseLoopError) = match check_no_uncaptured_lambda_refs(m, liveness) {
+  #err(e) -> #err(#rcBalance(e)),
+  #ok -> {
+    escapes = compute_escape_fixpoint(m);
+    (build_func_escape_summaries(m, escapes), classify_closures(m, escapes))
+  },
+};
+
+/// Computes which values may escape their defining frame.
+///
+/// Function and `Lambda` results escape, and so does every input of a node that may retain or publish it.
+/// Escape then flows backward along value flow edges until no new value is marked.
+///
+/// ## Params
+/// - [m]: Module to analyze.
+///
+/// ## Returns
+/// One flag per `ValueId`; `true` when the value may escape.
+compute_escape_fixpoint(m: ZirModule) -> [bool] {
+  v_len = m.values.len;
+  (escapes, queue, edges) = loop rid {
+    initial esc = fill_bools(v_len, false);
+    initial q: [ValueId] = [];
+    initial ed: FlowEdges = [];
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> empty_region();
+    seeds: [ValueId] = match reg.kind { #function -> reg.results, #lambda -> reg.results, _ -> [] };
+    (e1, q1) = mark_all(seeds, 0, esc, q);
+    (esc', q', ed') = loop k {
+      initial e = e1;
+      initial qq = q1;
+      initial d = ed;
+      while k < reg.nodes.len;
+      nid = reg.nodes[k] else #outOfBounds -> -1;
+      (e', qq', d') = collect_node_escape_constraints(m, rid, nid, e, qq, d);
+      (e, qq, d)
+    };
+    (esc, q, ed)
+  };
+  rev = digraph_from_edges(v_len, edges);
+  (esc2, q2) = propagate_theta_local_escapes(m, rev, escapes, queue);
+  drain_escape_queue(rev, esc2, q2)
+}
+
+/// Returns an empty `#function` region used as the fallback of a bounds-checked region read.
+///
+/// ## Returns
+/// A region with no params, nodes or results.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Pops the escape queue until it is empty, marking every value that flows into an escaping value.
+///
+/// ## Params
+/// - [rev]: Reverse flow graph.
+/// - [escapes]: Escape flags.
+/// - [queue]: Values marked but not yet propagated.
+///
+/// ## Returns
+/// The final escape flags.
+local drain_escape_queue(rev: DiGraph, escapes: [bool], queue: [ValueId]) -> [bool] {
+  (esc, _) = loop _drain {
+    initial esc = escapes;
+    initial q = queue;
+    while q.len > 0;
+    (rest, v) = q.pop() else #empty -> ([], -1);
+    srcs = digraph_successors(rev, node_id(v));
+    (esc', q') = loop j {
+      initial e = esc;
+      initial qq = rest;
+      while j < srcs.len;
+      src = (srcs[j] else #outOfBounds -> node_id(-1)).raw;
+      (e', qq') = mark_escaping(src, e, qq);
+      (e, qq)
+    };
+    (esc, q)
+  };
+  esc
+}
+
+/// Marks every value of [vs] from index [from] on as escaping.
+///
+/// ## Params
+/// - [vs]: Values to mark.
+/// - [from]: First index to mark.
+/// - [escapes]: Escape flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue.
+local mark_all(vs: [ValueId], from: int, escapes: [bool], queue: [ValueId]) -> ([bool], [ValueId]) = loop i {
+  initial e = escapes;
+  initial q = queue;
+  while from + i < vs.len;
+  (e', q') = mark_escaping(vs[from + i] else #outOfBounds -> -1, e, q);
+  (e, q)
+};
+
+/// Records that [src] flows into [dst], so escape of [dst] implies escape of [src].
+///
+/// ## Params
+/// - [src]: Flowing value.
+/// - [dst]: Receiving value.
+/// - [edges]: Reverse flow edges.
+///
+/// ## Returns
+/// [edges] with `(dst, src)` appended unless the two values are equal.
+local add_flow_edge(src: ValueId, dst: ValueId, edges: FlowEdges) -> FlowEdges = if src != dst {
+  edges.push((node_id(dst), node_id(src)))
+} else { edges };
+
+/// Records flow edges `srcs[s_off + i] -> dsts[d_off + i]` for every index present in both lists.
+///
+/// ## Params
+/// - [srcs]: Flowing values.
+/// - [s_off]: First index into [srcs].
+/// - [dsts]: Receiving values.
+/// - [d_off]: First index into [dsts].
+/// - [edges]: Reverse flow edges.
+///
+/// ## Returns
+/// The extended edge list.
+local add_zip_edges(
+  srcs: [ValueId],
+  s_off: int,
+  dsts: [ValueId],
+  d_off: int,
+  edges: FlowEdges,
+) -> FlowEdges = loop i {
+  initial .acc = edges;
+  while s_off + i < srcs.len && d_off + i < dsts.len;
+  acc' = add_flow_edge(srcs[s_off + i] else #outOfBounds -> -1, dsts[d_off + i] else #outOfBounds -> -1, acc);
+}.acc;
+
+/// Adds the escape seeds and flow edges contributed by node [nid] of region [rid].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region holding [nid].
+/// - [nid]: Node to inspect.
+/// - [escapes]: Escape flags.
+/// - [queue]: Propagation queue.
+/// - [edges]: Reverse flow edges.
+///
+/// ## Returns
+/// The updated flags, queue and edges.
+local collect_node_escape_constraints(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  escapes: [bool],
+  queue: [ValueId],
+  edges: FlowEdges,
+) -> ([bool], [ValueId], FlowEdges) = match m.nodes[nid] {
+  #outOfBounds -> (escapes, queue, edges),
+  node -> {
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    match node.kind {
+      #constVal(_) -> (escapes, queue, edges),
+      #loadParam(index) -> {
+        params: [ValueId] = match m.regions[rid] { #outOfBounds -> [], r -> r.params };
+        e2 = match params[index] {
+          #outOfBounds -> edges,
+          pv -> match outs[0] { #outOfBounds -> edges, ov -> add_flow_edge(pv, ov, edges) },
+        };
+        (escapes, queue, e2)
+      },
+      #returnNode -> mark_inputs(ins, escapes, queue, edges),
+      #portCall(_, _) -> mark_inputs(ins, escapes, queue, edges),
+      #lambda(_, _, _) -> mark_inputs(ins, escapes, queue, edges),
+      #parBool(_, _, _) -> mark_inputs(ins, escapes, queue, edges),
+      #parFork(_, _, _, _) -> mark_inputs(ins, escapes, queue, edges),
+      #dagSchedule(_, _, _) -> mark_inputs(ins, escapes, queue, edges),
+      #prim(_) -> mark_inputs(ins, escapes, queue, edges),
+      #apply(#direct(callee)) -> wire_direct_call_escape(m, callee, ins, escapes, queue, edges),
+      #apply(#indirect) -> {
+        (e, q) = mark_all(ins, 1, escapes, queue);
+        (e, q, edges)
+      },
+      #gamma(branches) -> wire_gamma_escape(m, branches, ins, outs, escapes, queue, edges),
+      #theta(body) -> (escapes, queue, wire_theta_escape(m, body, ins, outs, edges)),
+      #elseHandle(body, arms, default_arm) -> (
+        escapes,
+        queue,
+        wire_else_escape(m, body, arms, default_arm, ins, outs, edges),
+      ),
+    }
+  },
+};
+
+/// Marks every input of a node that may retain or publish its operands as escaping.
+///
+/// ## Params
+/// - [ins]: Node inputs.
+/// - [escapes]: Escape flags.
+/// - [queue]: Propagation queue.
+/// - [edges]: Reverse flow edges, returned unchanged.
+///
+/// ## Returns
+/// The updated flags and queue with [edges].
+local mark_inputs(ins: [ValueId], escapes: [bool], queue: [ValueId], edges: FlowEdges) -> (
+  [bool],
+  [ValueId],
+  FlowEdges,
+) {
+  (e, q) = mark_all(ins, 0, escapes, queue);
+  (e, q, edges)
+}
+
+/// Wires the arguments of a direct call to the callee's parameters.
+///
+/// Arguments at slot `MAX_NONESCAPING_PARAM_BITS` or above escape, since the callee's mask cannot describe
+/// them.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [callee]: Called function.
+/// - [ins]: Call arguments.
+/// - [escapes]: Escape flags.
+/// - [queue]: Propagation queue.
+/// - [edges]: Reverse flow edges.
+///
+/// ## Returns
+/// The updated flags, queue and edges.
+local wire_direct_call_escape(
+  m: ZirModule,
+  callee: FuncId,
+  ins: [ValueId],
+  escapes: [bool],
+  queue: [ValueId],
+  edges: FlowEdges,
+) -> ([bool], [ValueId], FlowEdges) {
+  callee_params: [ValueId] = match m.funcs[callee] {
+    #outOfBounds -> [],
+    f -> match m.regions[f.body] { #outOfBounds -> [], r -> r.params },
+  };
+  low_len = if ins.len < MAX_NONESCAPING_PARAM_BITS then ins.len else MAX_NONESCAPING_PARAM_BITS;
+  low = add_zip_edges(slice_ints(ins, 0, low_len), 0, callee_params, 0, edges);
+  (e, q) = mark_all(ins, MAX_NONESCAPING_PARAM_BITS, escapes, queue);
+  (e, q, low)
+}
+
+/// Wires a `Gamma` node: the predicate escapes, forwarded inputs flow into every branch's params, and branch
+/// results flow into the node outputs.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [branches]: Branch span in the region pool.
+/// - [ins]: Node inputs (predicate first).
+/// - [outs]: Node outputs.
+/// - [escapes]: Escape flags.
+/// - [queue]: Propagation queue.
+/// - [edges]: Reverse flow edges.
+///
+/// ## Returns
+/// The updated flags, queue and edges.
+local wire_gamma_escape(
+  m: ZirModule,
+  branches: IdSpan,
+  ins: [ValueId],
+  outs: [ValueId],
+  escapes: [bool],
+  queue: [ValueId],
+  edges: FlowEdges,
+) -> ([bool], [ValueId], FlowEdges) {
+  (e, q) = match ins[0] { #outOfBounds -> (escapes, queue), pred -> mark_escaping(pred, escapes, queue) };
+  brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] };
+  wired = loop i {
+    initial .acc = edges;
+    while i < brs.len;
+    acc' = match m.regions[brs[i] else #outOfBounds -> -1] {
+      #outOfBounds -> acc,
+      reg -> add_zip_edges(reg.results, 0, outs, 0, add_zip_edges(ins, 1, reg.params, 0, acc)),
+    };
+  }.acc;
+  (e, q, wired)
+}
+
+/// Wires a `Theta` node: inits and next-iteration results flow into the body params, and next-iteration
+/// results flow into the node outputs.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [body]: Loop body region.
+/// - [ins]: Loop inits.
+/// - [outs]: Node outputs.
+/// - [edges]: Reverse flow edges.
+///
+/// ## Returns
+/// The extended edge list.
+local wire_theta_escape(
+  m: ZirModule,
+  body: RegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+  edges: FlowEdges,
+) -> FlowEdges = match m.regions[body] {
+  #outOfBounds -> edges,
+  reg -> add_zip_edges(
+    reg.results,
+    1,
+    outs,
+    0,
+    add_zip_edges(reg.results, 1, reg.params, 0, add_zip_edges(ins, 0, reg.params, 0, edges)),
+  ),
+};
+
+/// Wires an `ElseHandle` node: inputs flow into the body params and into every handler's params after the
+/// atom slot, and body and handler results flow into the node outputs.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [body]: Protected body region.
+/// - [arms]: Arm span in the else-arm pool.
+/// - [default_arm]: Optional default handler.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+/// - [edges]: Reverse flow edges.
+///
+/// ## Returns
+/// The extended edge list.
+local wire_else_escape(
+  m: ZirModule,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+  edges: FlowEdges,
+) -> FlowEdges {
+  with_body = match m.regions[body] {
+    #outOfBounds -> edges,
+    breg -> add_zip_edges(breg.results, 0, outs, 0, add_zip_edges(ins, 0, breg.params, 0, edges)),
+  };
+  arm_list: [ElseArm] = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> [] };
+  arm_handlers = loop i {
+    initial .acc: [RegionId] = [];
+    while i < arm_list.len;
+    acc' = match arm_list[i] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+  }.acc;
+  handlers = match default_arm { #none -> arm_handlers, #some(d) -> arm_handlers.push(d) };
+  loop i {
+    initial .acc = with_body;
+    while i < handlers.len;
+    acc' = match m.regions[handlers[i] else #outOfBounds -> -1] {
+      #outOfBounds -> acc,
+      hreg -> add_zip_edges(hreg.results, 0, outs, 0, add_zip_edges(ins, 0, hreg.params, 1, acc)),
+    };
+  }.acc
+}

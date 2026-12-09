@@ -1,0 +1,359 @@
+//! Versioned, bounds-checked, strictly iterative anti-OOM binary codec for [PatchPlan] and [SplicePlan].
+//!
+//! Byte-for-byte port of `patch_codec.rs`: encodes all canonical operational fields (omitting spans and debug
+//! names) and verifies exact EOF, the embedded α-invariant BLAKE3 digest, and structural validation on
+//! decode. Edit-level encoding/decoding lives in [zir.patch_codec_edits].
+//!
+//! Mirrors: crates/zed-zir/src/patch_codec.rs
+
+import zir.theta_codec_ty.{
+  Reader,
+  push_u16,
+  push_u32,
+  reader_is_eof,
+  reader_new,
+  reader_read_bool,
+  reader_read_bytes,
+  reader_read_u16,
+  reader_read_u8,
+};
+
+import zir.theta_codec_ty_zir.{decode_zir_type, encode_zir_type};
+
+import zir.facts.{ZirType};
+
+import hash.digest.{Digest, digest_eq};
+
+import zir.patch.{
+  DynamicPatchSpec,
+  PatchDomainPrune,
+  PatchEditSpec,
+  PatchOpKind,
+  PatchPlan,
+  PatchTargetKind,
+  SplicePlan,
+  patch_op_kind_from_tag,
+  patch_op_kind_tag,
+  patch_target_kind_from_tag,
+  patch_target_kind_tag,
+};
+
+import zir.patch_codec_edits.{decode_edits, decode_opt_u64, encode_edit_spec, push_opt_u64};
+
+import zir.patch_dynamic.{decode_dynamic_patch_spec, encode_dynamic_patch_spec, map_theta_codec_err};
+
+import zir.patch_hash.{compute_patch_plan_digest};
+
+import zir.patch_validate.{validate_patch_plan, validate_splice_plan};
+
+import zir.patch_validate.error.{PatchPlanError};
+
+import intern.interner.{StringInterner};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{concat_ints};
+
+/// Result of decoding a [PatchPlan] alongside the updated [StringInterner].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_interner, decoded_plan)`.
+/// - [#err]: codec, digest-mismatch, or validation [PatchPlanError].
+type DecodePatchPlanRes = #ok((StringInterner, PatchPlan)) | #err(PatchPlanError);
+
+/// Result of decoding a [SplicePlan] alongside the updated [StringInterner].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_interner, decoded_splice_plan)`.
+/// - [#err]: codec, digest-mismatch, or validation [PatchPlanError].
+type DecodeSplicePlanRes = #ok((StringInterner, SplicePlan)) | #err(PatchPlanError);
+
+/// Result of decoding an optional [DynamicPatchSpec] from a [Reader].
+///
+/// ## Variants
+/// - [#ok]: pair `(next_reader, opt_dynamic)`.
+/// - [#err]: [PatchPlanError] codec error.
+type DecodeOptDynRes = #ok((Reader, #none | #some(DynamicPatchSpec))) | #err(PatchPlanError);
+
+/// Decoded header fields prior to edit and tail decoding.
+///
+/// ## Fields
+/// - [reader]: reader positioned after `domain_prune`.
+/// - [interner]: updated interner after decoding `key_ty` and `val_ty`.
+/// - [op_kind]: decoded [PatchOpKind].
+/// - [target_kind]: decoded [PatchTargetKind].
+/// - [key_ty]: decoded key [ZirType].
+/// - [val_ty]: decoded value [ZirType].
+/// - [static_target_len]: decoded optional length.
+/// - [domain_prune]: decoded [PatchDomainPrune].
+struct DecodedHeader {
+  reader: Reader,
+  interner: StringInterner,
+  op_kind: PatchOpKind,
+  target_kind: PatchTargetKind,
+  key_ty: ZirType,
+  val_ty: ZirType,
+  static_target_len: #none | #some(int),
+  domain_prune: PatchDomainPrune,
+}
+
+/// Result of decoding the fixed header and types of a [PatchPlan].
+///
+/// ## Variants
+/// - [#ok]: populated [DecodedHeader].
+/// - [#err]: [PatchPlanError] codec error.
+type DecodeHeaderRes = #ok(DecodedHeader) | #err(PatchPlanError);
+
+/// Returns the 4-byte magic header `"ZPTP"` (`[90, 80, 84, 80]`).
+///
+/// ## Returns
+/// Canonical 4-byte magic array.
+patch_codec_magic() -> [int] = [90, 80, 84, 80];
+
+/// Returns the current binary schema version (`1`).
+///
+/// ## Returns
+/// Schema version integer `1`.
+patch_codec_version() -> int = 1;
+
+/// Returns a default [PatchEditSpec] used as the fallback value of unreachable bounds checks.
+///
+/// ## Returns
+/// Sentinel [PatchEditSpec].
+local codec_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Encodes [plan] into canonical versioned binary wire bytes (strictly iterative).
+///
+/// ## Params
+/// - [plan]: plan to encode.
+/// - [interner]: string interner for symbol text inside types.
+///
+/// ## Returns
+/// Encoded unsigned byte array (`0..=255`).
+encode_patch_plan(plan: PatchPlan, interner: StringInterner) -> [int] {
+  b0 = push_u16(patch_codec_magic(), patch_codec_version());
+  b1 = b0.push(patch_op_kind_tag(plan.op_kind)).push(patch_target_kind_tag(plan.target_kind));
+  b2 = encode_zir_type(encode_zir_type(b1, plan.key_ty, interner), plan.val_ty, interner);
+  b3 = push_opt_u64(b2, plan.static_target_len);
+  b4 = b3
+    .push(if plan.domain_prune.may_emit_exists then 1 else 0)
+    .push(if plan.domain_prune.may_emit_missing then 1 else 0)
+    .push(if plan.domain_prune.may_emit_oob then 1 else 0);
+  b5 = push_u32(b4, plan.edits.len);
+  b6 = loop i {
+    initial .out = b5;
+    while i < plan.edits.len;
+    e = plan.edits[i] else #outOfBounds -> codec_edit_sentinel();
+    out' = encode_edit_spec(out, e);
+  }.out;
+  b7 = match plan.dynamic_delta {
+    #none -> b6.push(0),
+    #some(spec) -> encode_dynamic_patch_spec(b6.push(1), spec),
+  };
+  concat_ints(b7, plan.digest.bytes)
+}
+
+/// Encodes a [SplicePlan] into canonical versioned binary wire bytes.
+///
+/// ## Params
+/// - [plan]: splice plan to encode.
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// Encoded unsigned byte array.
+encode_splice_plan(plan: SplicePlan, interner: StringInterner) -> [int] {
+  encode_patch_plan(plan.inner, interner)
+}
+
+/// Decodes and validates the magic header, version, kinds, types, length, and prune flags.
+///
+/// ## Params
+/// - [r]: reader at byte offset `0`.
+/// - [interner]: active string interner.
+///
+/// ## Returns
+/// `#ok(DecodedHeader)` or `#err(PatchPlanError)`.
+local decode_header(r: Reader, interner: StringInterner) -> DecodeHeaderRes = match reader_read_bytes(r, 4) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, mg) -> {
+    magic = patch_codec_magic();
+    m_ok = (mg[0] else #outOfBounds -> -1) == (magic[0] else #outOfBounds -> -2)
+      && (mg[1] else #outOfBounds -> -1) == (magic[1] else #outOfBounds -> -2)
+      && (mg[2] else #outOfBounds -> -1) == (magic[2] else #outOfBounds -> -2)
+      && (mg[3] else #outOfBounds -> -1) == (magic[3] else #outOfBounds -> -2);
+    if !m_ok { #err(#codec("bad magic header")) } else {
+      match reader_read_u16(r1) {
+        #err(e) -> #err(map_theta_codec_err(e)),
+        (r2, ver) -> if ver != patch_codec_version() { #err(#codec("unsupported version")) } else {
+          decode_header_kinds_and_types(r2, interner)
+        },
+      }
+    }
+  },
+};
+
+/// Decodes `op_kind`, `target_kind`, `key_ty`, `val_ty`, `static_target_len`, and `domain_prune`.
+///
+/// ## Params
+/// - [r]: reader positioned after magic and version.
+/// - [interner]: active string interner.
+///
+/// ## Returns
+/// `#ok(DecodedHeader)` or `#err(PatchPlanError)`.
+local decode_header_kinds_and_types(r: Reader, interner: StringInterner) -> DecodeHeaderRes {
+  match reader_read_u8(r) {
+    #err(e) -> #err(map_theta_codec_err(e)),
+    (r1, op_tag) -> match patch_op_kind_from_tag(op_tag) {
+      #none -> #err(#codec("invalid op kind tag")),
+      op_kind -> match reader_read_u8(r1) {
+        #err(e) -> #err(map_theta_codec_err(e)),
+        (r2, target_tag) -> match patch_target_kind_from_tag(target_tag) {
+          #none -> #err(#codec("invalid target kind tag")),
+          target_kind -> match decode_zir_type(r2, interner) {
+            #err(e) -> #err(map_theta_codec_err(e)),
+            (r3, it3, key_ty) -> match decode_zir_type(r3, it3) {
+              #err(e) -> #err(map_theta_codec_err(e)),
+              (r4, it4, val_ty) -> decode_header_prune(r4, it4, op_kind, target_kind, key_ty, val_ty),
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Decodes `static_target_len` and `domain_prune` to finish [DecodedHeader].
+///
+/// ## Params
+/// - [r]: reader positioned after `val_ty`.
+/// - [interner]: updated string interner.
+/// - [op_kind]: decoded op kind.
+/// - [target_kind]: decoded target kind.
+/// - [key_ty]: decoded key type.
+/// - [val_ty]: decoded value type.
+///
+/// ## Returns
+/// `#ok(DecodedHeader)` or `#err(PatchPlanError)`.
+local decode_header_prune(
+  r: Reader,
+  interner: StringInterner,
+  op_kind: PatchOpKind,
+  target_kind: PatchTargetKind,
+  key_ty: ZirType,
+  val_ty: ZirType,
+) -> DecodeHeaderRes = match decode_opt_u64(r) {
+  #err(e) -> #err(e),
+  #ok(lr) -> match reader_read_bool(lr[0]) {
+    #err(e) -> #err(map_theta_codec_err(e)),
+    (r2, may_emit_exists) -> match reader_read_bool(r2) {
+      #err(e) -> #err(map_theta_codec_err(e)),
+      (r3, may_emit_missing) -> match reader_read_bool(r3) {
+        #err(e) -> #err(map_theta_codec_err(e)),
+        (r4, may_emit_oob) -> #ok(
+          DecodedHeader(
+            reader: r4,
+            interner:,
+            op_kind:,
+            target_kind:,
+            key_ty:,
+            val_ty:,
+            static_target_len: lr[1],
+            domain_prune: PatchDomainPrune(may_emit_exists:, may_emit_missing:, may_emit_oob:),
+          ),
+        ),
+      },
+    },
+  },
+};
+
+/// Decodes an optional [DynamicPatchSpec] tag (`0` -> `#none`, `1` -> `#some`).
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok((next_reader, opt_dyn))` or `#err(PatchPlanError)`.
+local decode_opt_dynamic(r: Reader) -> DecodeOptDynRes = match reader_read_u8(r) {
+  #err(e) -> #err(map_theta_codec_err(e)),
+  (r1, tag) -> match tag {
+    0 -> #ok((r1, #none)),
+    1 -> match decode_dynamic_patch_spec(r1) { #err(e) -> #err(e), #ok(dr) -> #ok((dr[0], #some(dr[1]))) },
+    _ -> #err(#codec("invalid dynamic_delta option tag")),
+  },
+};
+
+/// Decodes, digest-verifies, and validates a [PatchPlan] from canonical binary bytes.
+///
+/// ## Params
+/// - [bytes]: encoded byte array.
+/// - [interner]: string interner extended with decoded symbol names.
+///
+/// ## Returns
+/// `#ok((next_interner, plan))` or `#err(PatchPlanError)`.
+decode_patch_plan(bytes: [int], interner: StringInterner) -> DecodePatchPlanRes = match decode_header(
+  reader_new(bytes),
+  interner,
+) {
+  #err(e) -> #err(e),
+  #ok(hdr) -> match decode_edits(hdr.reader, bytes.len) {
+    #err(e) -> #err(e),
+    #ok(er) -> match decode_opt_dynamic(er[0]) {
+      #err(e) -> #err(e),
+      #ok(dr) -> match reader_read_bytes(dr[0], 32) {
+        #err(e) -> #err(map_theta_codec_err(e)),
+        (r_end, digest_bytes) -> if !reader_is_eof(r_end) {
+          #err(#codec("trailing bytes after payload"))
+        } else {
+          plan = PatchPlan(
+            op_kind: hdr.op_kind,
+            target_kind: hdr.target_kind,
+            key_ty: hdr.key_ty,
+            val_ty: hdr.val_ty,
+            static_target_len: hdr.static_target_len,
+            domain_prune: hdr.domain_prune,
+            edits: er[1],
+            dynamic_delta: dr[1],
+            debug_name: #none,
+            span: span_synthetic(),
+            digest: Digest(bytes: digest_bytes),
+          );
+          if !digest_eq(compute_patch_plan_digest(plan, hdr.interner), plan.digest) {
+            #err(#digestMismatch)
+          } else {
+            match validate_patch_plan(plan) { #err(e) -> #err(e), #ok(_) -> #ok((hdr.interner, plan)) }
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Decodes, digest-verifies, and validates a [SplicePlan] from canonical binary bytes.
+///
+/// ## Params
+/// - [bytes]: encoded byte array.
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// `#ok((next_interner, splice_plan))` or `#err(PatchPlanError)`.
+decode_splice_plan(bytes: [int], interner: StringInterner) -> DecodeSplicePlanRes = match decode_patch_plan(
+  bytes,
+  interner,
+) {
+  #err(e) -> #err(e),
+  #ok(pr) -> {
+    sp = SplicePlan(inner: pr[1]);
+    match validate_splice_plan(sp) { #err(e) -> #err(e), #ok(_) -> #ok((pr[0], sp)) }
+  },
+};

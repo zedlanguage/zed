@@ -1,0 +1,236 @@
+//! Constant-exponent specialization helpers for forward-mode JVP `Pow(a, c)`
+//! (`zed/selfhost/zir/ad_jvp/pow_const.zed`).
+//!
+//! Mirrors `emit_pow_const_int`, `emit_pow_zero_exp`, `emit_pow_int_coef`, `emit_pow_const_scalar`, and
+//! `dec_const_exponent` from `crates/zed-zir/src/ad_jvp/pow.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/pow.rs.
+
+import zir.ad_jvp.arith_ops.{can_elide_zero};
+
+import zir.ad_jvp.carrier_num.{canon_f32_from_val, canon_f64_from_val, scalar_carrier_int_const};
+
+import zir.ad_jvp.jvp_emit.{jb_emit_const_ty, jb_emit_prim_ty};
+
+import zir.ad_jvp.shared.{
+  ScalarCarrier,
+  join_scalar_tangent_ty,
+  scalar_carrier_to_zir_type,
+  scalar_carrier_zero_const,
+};
+
+import zir.ad_jvp.state.{DualOut, DualRes, JvpState, StateValRes, jvp_inc_zero_elided};
+
+import zir.ad_jvp.types.{MalformedOperandErr, TangentVal, jvp_config_not_diff_atom, tangent_val_is_zero};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.facts.{ZirType};
+
+import zir.ir_ops.{ConstVal};
+
+import num.float.{canon_f64_get};
+
+import num.float32.{canon_f32_to_f64};
+
+import num.rat.{rat_one, rat_sub};
+
+import span.types.{Span};
+
+/// Optional decremented constant exponent `(c - 1, exp_ty)`.
+///
+/// ## Variants
+/// - [#none]: exponent is not a matching constant scalar.
+/// - [#some]: decremented `(ConstVal, ZirType)` pair.
+type OptDecExp = #none | #some((ConstVal, ZirType));
+
+/// Emits constant-integer power rule $n \cdot a^{n - 1} \cdot da$ with $n = 0, 1$ fast paths.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/pow.rs::emit_pow_const_int` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [pa]: base primal `ValueId`.
+/// - [ta]: base [TangentVal].
+/// - [ta_ty]: base tangent [ZirType].
+/// - [py]: emitted primal power `ValueId`.
+/// - [n]: constant integer exponent.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_pow_const_int(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  pa: int,
+  ta: TangentVal,
+  ta_ty: ZirType,
+  py: int,
+  n: int,
+  span: Span,
+) -> DualRes = if n == 0 { #ok(emit_pow_zero_exp(st, jvp_rid, carrier, ta, ta_ty, py, span)) } else if n
+  == 1 { #ok(DualOut(st:, primal: py, tan: ta, tan_ty: ta_ty)) } else if tangent_val_is_zero(ta)
+  && can_elide_zero(st, carrier) {
+  #ok(
+    DualOut(st: jvp_inc_zero_elided(st), primal: py, tan: #zero, tan_ty: scalar_carrier_to_zir_type(carrier)),
+  )
+} else {
+  match emit_pow_int_coef(st, jvp_rid, orig_nid, carrier, pa, n, span) {
+    #err(e) -> #err(e),
+    #ok(c_res) -> {
+      mat = materialize_tangent(c_res[0].builder, jvp_rid, ta, ta_ty, span);
+      nd = jvp_config_not_diff_atom(c_res[0].config);
+      dy_ty = join_scalar_tangent_ty(carrier, #some(ta_ty), #none, nd);
+      d_em = jb_emit_prim_ty(mat[0], jvp_rid, #mul, [c_res[1], mat[1]], dy_ty, span);
+      #ok(DualOut(st: c_res[0] with { builder = d_em[0] }, primal: py, tan: #val(d_em[1]), tan_ty: dy_ty))
+    },
+  }
+};
+
+/// Emits derivative for $a^0$: elides `#zero` when allowed, else `0 * da` preserving IEEE `NaN`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [ta]: base [TangentVal].
+/// - [ta_ty]: base tangent [ZirType].
+/// - [py]: emitted primal `a^0`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+local emit_pow_zero_exp(
+  st: JvpState,
+  jvp_rid: int,
+  carrier: ScalarCarrier,
+  ta: TangentVal,
+  ta_ty: ZirType,
+  py: int,
+  span: Span,
+) -> DualOut {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  if can_elide_zero(st, carrier) {
+    DualOut(st: jvp_inc_zero_elided(st), primal: py, tan: #zero, tan_ty: base_ty)
+  } else {
+    z_em = jb_emit_const_ty(st.builder, jvp_rid, scalar_carrier_zero_const(carrier), base_ty, span);
+    mat = materialize_tangent(z_em[0], jvp_rid, ta, ta_ty, span);
+    nd = jvp_config_not_diff_atom(st.config);
+    dy_ty = join_scalar_tangent_ty(carrier, #some(ta_ty), #none, nd);
+    d_em = jb_emit_prim_ty(mat[0], jvp_rid, #mul, [z_em[1], mat[1]], dy_ty, span);
+    DualOut(st: st with { builder = d_em[0] }, primal: py, tan: #val(d_em[1]), tan_ty: dy_ty)
+  }
+}
+
+/// Emits coefficient $n \cdot a^{n - 1}$ for integer power exponent [n].
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [pa]: base primal `ValueId`.
+/// - [n]: constant integer exponent.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [StateValRes].
+local emit_pow_int_coef(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  pa: int,
+  n: int,
+  span: Span,
+) -> StateValRes = match scalar_carrier_int_const(carrier, n) {
+  #none -> #err(
+    #malformedOperand(
+      MalformedOperandErr(node: orig_nid, reason: "integer power exponent does not fit target float carrier"),
+    ),
+  ),
+  #some(n_scalar) -> {
+    base_ty = scalar_carrier_to_zir_type(carrier);
+    n_em = jb_emit_const_ty(st.builder, jvp_rid, n_scalar, base_ty, span);
+    n_m1 = n - 1;
+    pow_step = if n_m1 == 1 { (n_em[0], pa) } else {
+      e_em = jb_emit_const_ty(n_em[0], jvp_rid, #int(n_m1), #int, span);
+      jb_emit_prim_ty(e_em[0], jvp_rid, #pow, [pa, e_em[1]], base_ty, span)
+    };
+    m_em = jb_emit_prim_ty(pow_step[0], jvp_rid, #mul, [n_em[1], pow_step[1]], base_ty, span);
+    #ok((st with { builder = m_em[0] }, m_em[1]))
+  },
+};
+
+/// Emits constant-scalar power derivative $b \cdot a^{b - 1} \cdot da$.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/pow.rs::emit_pow_const_scalar` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [pa]: base primal `ValueId`.
+/// - [pb]: exponent primal `ValueId`.
+/// - [ta]: base [TangentVal].
+/// - [ta_ty]: base tangent [ZirType].
+/// - [py]: emitted primal power `ValueId`.
+/// - [c_m1]: pre-decremented constant exponent `b - 1`.
+/// - [exp_ty]: exponent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Emitted [DualOut].
+emit_pow_const_scalar(
+  st: JvpState,
+  jvp_rid: int,
+  carrier: ScalarCarrier,
+  pa: int,
+  pb: int,
+  ta: TangentVal,
+  ta_ty: ZirType,
+  py: int,
+  c_m1: ConstVal,
+  exp_ty: ZirType,
+  span: Span,
+) -> DualOut {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  if tangent_val_is_zero(ta) && can_elide_zero(st, carrier) {
+    DualOut(st: jvp_inc_zero_elided(st), primal: py, tan: #zero, tan_ty: base_ty)
+  } else {
+    e1 = jb_emit_const_ty(st.builder, jvp_rid, c_m1, exp_ty, span);
+    e2 = jb_emit_prim_ty(e1[0], jvp_rid, #pow, [pa, e1[1]], base_ty, span);
+    e3 = jb_emit_prim_ty(e2[0], jvp_rid, #mul, [pb, e2[1]], base_ty, span);
+    mat = materialize_tangent(e3[0], jvp_rid, ta, ta_ty, span);
+    nd = jvp_config_not_diff_atom(st.config);
+    dy_ty = join_scalar_tangent_ty(carrier, #some(ta_ty), #none, nd);
+    e4 = jb_emit_prim_ty(mat[0], jvp_rid, #mul, [e3[1], mat[1]], dy_ty, span);
+    DualOut(st: st with { builder = e4[0] }, primal: py, tan: #val(e4[1]), tan_ty: dy_ty)
+  }
+}
+
+/// Decrements a matching constant scalar exponent `c -> c - 1` (`f64`, `f32`, or `rat`).
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/pow.rs::dec_const_exponent` 1-to-1.
+///
+/// ## Params
+/// - [cval]: constant exponent literal.
+/// - [carrier]: base scalar [ScalarCarrier].
+///
+/// ## Returns
+/// `#some((decremented_const, exp_ty))` when applicable, else `#none`.
+dec_const_exponent(cval: ConstVal, carrier: ScalarCarrier) -> OptDecExp = match cval {
+  #f64(f) -> if carrier == #f64 then #some(
+    (#f64(canon_f64_from_val(canon_f64_get(f) - 1.0)), #f64),
+  ) else #none,
+  #f32(f) -> if carrier == #f32 then #some(
+    (#f32(canon_f32_from_val(canon_f32_to_f64(f) - 1.0)), #f32),
+  ) else #none,
+  #rat(r) -> #some((#rat(rat_sub(r, rat_one())), #rat)),
+  _ -> #none,
+};

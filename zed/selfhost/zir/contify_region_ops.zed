@@ -1,0 +1,357 @@
+//! Branch-parameter specs, mapped child-region creation, and child-frame scheduling for the contification
+//! rewriter's structural control regions (`Gamma`, `ElseHandle`, `Theta`).
+//!
+//! Mirrors: crates/zed-zir/src/contify_region_ops.rs (`build_guarded_entry_inputs`, `pair_params`,
+//! `make_param_specs`, and the `impl Rewriter` methods `direct_exit_for_region`, `bind_old_outputs`,
+//! `deliver_to_parent_tail`, `create_else_regions`, `push_else_children`, `create_mapped_region`,
+//! `push_mapped_child`, `make_forwarded_param_specs`, `member_branch_specs`). `step_gamma`,
+//! `step_else_handle`, and `step_theta` live in `zir.contify_region_ops_step`; `deliver_outputs` lives in
+//! `zir.contify_ctrl_finish` because it calls `apply_region_finish`.
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.contify_lower.{ExitId, remap_fact, exit_table_push};
+
+import zir.contify_meta_rw.{
+  region_finish_wrap_if_needed,
+  rewriter_is_contified_lambda_val,
+  rewriter_peel_exit_for_region,
+  rewriter_queue_keypath_if_present,
+};
+
+import zir.contify_rewrite_types.{
+  RegionFinish,
+  Rewriter,
+  WorkFrame,
+  rewriter_bind_val,
+  rewriter_create_region,
+  rewriter_dst_region_params,
+  rewriter_lambda,
+  rewriter_push_region_frame,
+  rewriter_src_region,
+  rewriter_src_region_params,
+};
+
+import zir.contify_types.{OptRegionId};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{RegionKind, ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.ir_ops.{ElseArm};
+
+import intern.interner.{sym_id};
+
+import zir.arr.{concat_ints, set_opt_int};
+
+import span.types.{Span};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Optional exit handle for a capturing child region.
+type OptExitId = #none | #some(ExitId);
+
+/// Returns the remapped fact of source value [v], or the unknown fact when [v] has none.
+local remapped_value_fact(
+  src: ZirModule,
+  v: ValueId,
+  region_map: [OptRegionId],
+  fallback: RegionId,
+) -> EdgeFact {
+  match zir_edge_fact(src, v) {
+    #some(f) -> remap_fact(f, region_map, fallback),
+    #none -> edge_fact_unknown(),
+  }
+}
+
+/// Returns the [ParamSpec] of source value [v] carrying its name and [fact].
+local named_param_spec(src: ZirModule, v: ValueId, fact: EdgeFact) -> ParamSpec = match src.values[v] {
+  #outOfBounds -> param_spec_new(fact),
+  d -> ParamSpec(name: d.name, fact:),
+};
+
+/// Builds the forwarded inputs and branch param specs of a guarded loop entry: direct values, the state tag
+/// when [multi_state], then slot values.
+build_guarded_entry_inputs(
+  direct_vals: [ValueId],
+  direct_facts: [EdgeFact],
+  tag_val: ValueId,
+  multi_state: bool,
+  slot_vals: [ValueId],
+  slot_facts: [EdgeFact],
+) -> ([ValueId], [ParamSpec]) {
+  def_ef: EdgeFact = edge_fact_unknown();
+  with_tag = if multi_state { direct_vals.push(tag_val) } else { direct_vals };
+  forwarded = concat_ints(with_tag, slot_vals);
+  direct_specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < direct_facts.len;
+    out' = out.push(param_spec_new(direct_facts[i] else #outOfBounds -> def_ef));
+  }.out;
+  tag_specs = if multi_state { direct_specs.push(param_spec_new(edge_fact_typed(#int))) } else {
+    direct_specs
+  };
+  specs = loop i {
+    initial .out = tag_specs;
+    while i < slot_facts.len;
+    out' = out.push(param_spec_new(slot_facts[i] else #outOfBounds -> def_ef));
+  }.out;
+  (forwarded, specs)
+}
+
+/// Zips [old] with [new_ps] into `(old, new)` binding pairs, truncated to the shorter length.
+pair_params(old: [ValueId], new_ps: [ValueId]) -> [(ValueId, ValueId)] {
+  n = if old.len < new_ps.len { old.len } else { new_ps.len };
+  loop i {
+    initial .out: [(ValueId, ValueId)] = [];
+    while i < n;
+    out' = out.push((old[i] else #outOfBounds -> 0, new_ps[i] else #outOfBounds -> 0));
+  }.out
+}
+
+/// Builds the [ParamSpec] list of [params] with names and region-remapped facts.
+make_param_specs(
+  src: ZirModule,
+  params: [ValueId],
+  region_map: [OptRegionId],
+  fallback: RegionId,
+) -> [ParamSpec] {
+  loop i {
+    initial .out: [ParamSpec] = [];
+    while i < params.len;
+    v = params[i] else #outOfBounds -> 0;
+    out' = out.push(named_param_spec(src, v, remapped_value_fact(src, v, region_map, fallback)));
+  }.out
+}
+
+/// Pushes a `#direct` exit carrying the remapped result facts of [src_region].
+rewriter_direct_exit_for_region(rw: Rewriter, src_region: RegionId, fallback: RegionId) -> (
+  Rewriter,
+  ExitId,
+) {
+  empty_vals: [ValueId] = [];
+  results = match rewriter_src_region(rw, src_region) { #none -> empty_vals, #some(r) -> r.results };
+  res_facts = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < results.len;
+    out' = out.push(remapped_value_fact(rw.src, results[i] else #outOfBounds -> 0, rw.region_map, fallback));
+  }.out;
+  (ex1, id) = exit_table_push(rw.exits, #direct(res_facts));
+  (rw with { exits = ex1 }, id)
+}
+
+/// Binds each output of [old_node] to the matching value of [new_outs] and queues its keypath.
+rewriter_bind_old_outputs(rw: Rewriter, old_node: NodeId, new_outs: [ValueId]) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  olds = match zir_node_outputs(rw.src, old_node) { #none -> empty_vals, #some(o) -> o };
+  n = if olds.len < new_outs.len { olds.len } else { new_outs.len };
+  loop i {
+    initial .cur = rw;
+    while i < n;
+    old_v = olds[i] else #outOfBounds -> 0;
+    new_v = new_outs[i] else #outOfBounds -> 0;
+    cur' = rewriter_queue_keypath_if_present(rewriter_bind_val(cur, old_v, new_v), old_v, new_v);
+  }.cur
+}
+
+/// Classifies a work-stack entry for [rewriter_deliver_to_parent_tail]: skip undo restores, stop at the first
+/// lowering frame, and give up at any other finish frame.
+local tail_scan_action(w: WorkFrame) -> #skip | #found | #stop = match w {
+  #finish(#restoreUndo(_)) -> #skip,
+  #lowerRegion(_) -> #found,
+  #finish(_) -> #stop,
+};
+
+/// Stores [vals] as the produced exit tuple of the nearest enclosing lowering frame on the stack.
+rewriter_deliver_to_parent_tail(rw: Rewriter, vals: [ValueId]) -> Rewriter {
+  def_wf: WorkFrame = #finish(#restoreUndo(0));
+  empty_stack: [WorkFrame] = [];
+  n = rw.stack.len;
+  scan = loop k {
+    initial .idx = -1;
+    initial .done = false;
+    while !done && k < n;
+    match tail_scan_action(rw.stack[n - 1 - k] else #outOfBounds -> def_wf) {
+      #skip -> {
+        done' = false;
+      },
+      #found -> {
+        idx' = n - 1 - k;
+        done' = true;
+      },
+      #stop -> {
+        done' = true;
+      },
+    };
+  };
+  match rw.stack[scan.idx] else #outOfBounds -> def_wf {
+    #lowerRegion(parent) -> {
+      updated: WorkFrame = #lowerRegion(parent with { produced_exit = #some(vals) });
+      rw with { stack = rw.stack.set(scan.idx, updated) else #outOfBounds -> empty_stack }
+    },
+    #finish(_) -> rw,
+  }
+}
+
+/// Marks the top work frame as capturing when it is a lowering frame (Rust `top.in_capture = true`).
+rewriter_mark_top_in_capture(rw: Rewriter) -> Rewriter {
+  def_wf: WorkFrame = #finish(#restoreUndo(0));
+  empty_stack: [WorkFrame] = [];
+  top_idx = rw.stack.len - 1;
+  match rw.stack[top_idx] else #outOfBounds -> def_wf {
+    #lowerRegion(top) -> {
+      updated: WorkFrame = #lowerRegion(top with { in_capture = true });
+      rw with { stack = rw.stack.set(top_idx, updated) else #outOfBounds -> empty_stack }
+    },
+    #finish(_) -> rw,
+  }
+}
+
+/// Builds the param specs of a region forwarding [old_params]; contified lambda values become `Unit`.
+rewriter_make_forwarded_param_specs(rw: Rewriter, old_params: [ValueId], fallback: RegionId) -> [ParamSpec] {
+  loop i {
+    initial .out: [ParamSpec] = [];
+    while i < old_params.len;
+    v = old_params[i] else #outOfBounds -> 0;
+    fact = if rewriter_is_contified_lambda_val(rw, v) { edge_fact_typed(#unit) } else {
+      remapped_value_fact(rw.src, v, rw.region_map, fallback)
+    };
+    out' = out.push(named_param_spec(rw.src, v, fact));
+  }.out
+}
+
+/// Builds the branch param specs of group member [lam_idx]: unnamed [direct_facts], then one spec per slot
+/// carrying the member's real param name and fact when the slot maps to a real param.
+rewriter_member_branch_specs(
+  rw: Rewriter,
+  lam_idx: int,
+  direct_facts: [EdgeFact],
+  slot_facts: [EdgeFact],
+  fallback: RegionId,
+) -> [ParamSpec] {
+  def_ef: EdgeFact = edge_fact_unknown();
+  empty_slots: [int] = [];
+  lam_params = rewriter_src_region_params(rw, rewriter_lambda(rw, lam_idx).body);
+  real_slots = rw.planned.real_param_slots[lam_idx] else #outOfBounds -> empty_slots;
+  direct_specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < direct_facts.len;
+    out' = out.push(param_spec_new(direct_facts[i] else #outOfBounds -> def_ef));
+  }.out;
+  loop slot_i {
+    initial .out = direct_specs;
+    while slot_i < slot_facts.len;
+    sf = slot_facts[slot_i] else #outOfBounds -> def_ef;
+    orig_p = real_slots[slot_i] else #outOfBounds -> -1;
+    out' = if slot_i < real_slots.len && orig_p >= 0 && orig_p < lam_params.len {
+      p_vid = lam_params[orig_p] else #outOfBounds -> 0;
+      fact = match zir_edge_fact(rw.src, p_vid) {
+        #some(f) -> remap_fact(f, rw.region_map, fallback),
+        #none -> sf,
+      };
+      out.push(named_param_spec(rw.src, p_vid, fact))
+    } else { out.push(param_spec_new(sf)) };
+  }.out
+}
+
+/// Creates a destination region of [kind] forwarding the params of [old_rid] and maps [old_rid] to it.
+rewriter_create_mapped_region(rw: Rewriter, old_rid: RegionId, kind: RegionKind, fallback: RegionId) -> (
+  Rewriter,
+  RegionId,
+) {
+  specs = rewriter_make_forwarded_param_specs(rw, rewriter_src_region_params(rw, old_rid), fallback);
+  (rw1, new_rid, _ps) = rewriter_create_region(rw, kind, specs);
+  (rw1 with { region_map = set_opt_int(rw1.region_map, old_rid, #some(new_rid)) }, new_rid)
+}
+
+/// Pushes the lowering frame of child [old_rid] into [new_rid]; a capturing child peels unreachable exits off
+/// [capture_exit] and wraps its results, a plain child gets a fresh direct exit.
+rewriter_push_mapped_child(
+  rw: Rewriter,
+  old_rid: RegionId,
+  new_rid: RegionId,
+  capture_exit: OptExitId,
+  in_cap: bool,
+  span: Span,
+) -> Rewriter {
+  bindings = pair_params(rewriter_src_region_params(rw, old_rid), rewriter_dst_region_params(rw, new_rid));
+  set_fin: RegionFinish = #setResults(new_rid);
+  (rw1, exit_id, finish) = match capture_exit {
+    #some(active) -> {
+      (peeled, wrap_steps) = rewriter_peel_exit_for_region(rw, old_rid, active);
+      (rw, peeled, region_finish_wrap_if_needed(new_rid, wrap_steps, span, set_fin))
+    },
+    #none -> {
+      (rw_d, ex) = rewriter_direct_exit_for_region(rw, old_rid, new_rid);
+      (rw_d, ex, set_fin)
+    },
+  };
+  rw2 = rewriter_push_region_frame(rw1, old_rid, new_rid, false, exit_id, bindings, finish);
+  is_capture = match capture_exit { #some(_) -> true, #none -> false };
+  if in_cap || is_capture { rewriter_mark_top_in_capture(rw2) } else { rw2 }
+}
+
+/// Creates the destination `ElseBody`, one `ElseHandler` per arm, and the optional default handler.
+rewriter_create_else_regions(
+  rw: Rewriter,
+  body: RegionId,
+  src_arms: [ElseArm],
+  default_arm: OptRegionId,
+  dst_region: RegionId,
+) -> (Rewriter, RegionId, [ElseArm], OptRegionId) {
+  def_arm: ElseArm = ElseArm(atom: sym_id(0), handler: 0);
+  (rw1, new_body) = rewriter_create_mapped_region(rw, body, #elseBody, dst_region);
+  arms = loop i {
+    initial .cur = rw1;
+    initial .out: [ElseArm] = [];
+    while i < src_arms.len;
+    arm = src_arms[i] else #outOfBounds -> def_arm;
+    (cur1, nh) = rewriter_create_mapped_region(cur, arm.handler, #elseHandler, dst_region);
+    cur' = cur1;
+    out' = out.push(ElseArm(atom: arm.atom, handler: nh));
+  };
+  match default_arm {
+    #none -> (arms.cur, new_body, arms.out, #none),
+    #some(d) -> {
+      (rw2, nd) = rewriter_create_mapped_region(arms.cur, d, #elseHandler, dst_region);
+      (rw2, new_body, arms.out, #some(nd))
+    },
+  }
+}
+
+/// Schedules the lowering of an `ElseHandle`'s default handler, arm handlers (in reverse), and body so the
+/// body is lowered first.
+rewriter_push_else_children(
+  rw: Rewriter,
+  body: RegionId,
+  new_body: RegionId,
+  src_arms: [ElseArm],
+  new_arms: [ElseArm],
+  default_arm: OptRegionId,
+  new_default: OptRegionId,
+  capture_exit: OptExitId,
+  in_cap: bool,
+  span: Span,
+) -> Rewriter {
+  def_arm: ElseArm = ElseArm(atom: sym_id(0), handler: 0);
+  rw1 = match (default_arm, new_default) {
+    (#some(old_def), #some(nd)) -> rewriter_push_mapped_child(rw, old_def, nd, capture_exit, in_cap, span),
+    _ -> rw,
+  };
+  n = if src_arms.len < new_arms.len { src_arms.len } else { new_arms.len };
+  rw2 = loop k {
+    initial .cur = rw1;
+    while k < n;
+    old_arm = src_arms[n - 1 - k] else #outOfBounds -> def_arm;
+    new_arm = new_arms[n - 1 - k] else #outOfBounds -> def_arm;
+    cur' = rewriter_push_mapped_child(cur, old_arm.handler, new_arm.handler, capture_exit, in_cap, span);
+  }.cur;
+  bindings = pair_params(rewriter_src_region_params(rw2, body), rewriter_dst_region_params(rw2, new_body));
+  (rw3, body_direct) = rewriter_direct_exit_for_region(rw2, body, new_body);
+  body_fin: RegionFinish = match capture_exit {
+    #some(wrap_exit) -> #setElseBodyResults(new_body, wrap_exit, span),
+    #none -> #setResults(new_body),
+  };
+  rw4 = rewriter_push_region_frame(rw3, body, new_body, false, body_direct, bindings, body_fin);
+  if in_cap { rewriter_mark_top_in_capture(rw4) } else { rw4 }
+}

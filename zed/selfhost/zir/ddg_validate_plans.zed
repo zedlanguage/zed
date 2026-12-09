@@ -1,0 +1,175 @@
+//! Checks attached specialized plans in serialization order. Handles in dynamic patch specifications refer to
+//! the enclosing module's arenas and rank index.
+//!
+//! Mirrors: crates/zed-zir/src/ddg_validate.rs
+
+import zir.ddg_rank.{VersionRank, version_rank_strictly_precedes};
+
+import zir.ddg_validate_operands.{ddg_status_ok};
+
+import zir.error.{ZirError};
+
+import zir.frames_validate.{validate_frame_window_plan_structural};
+
+import zir.frames_validate_err.{frame_plan_error_show};
+
+import zir.ir.{ZirModule};
+
+import zir.par_fork_validate.{check_par_fork_and_dag_plans};
+
+import zir.patch.{DynamicPatchSpec, PatchPlan};
+
+import zir.ddg_validate_plans_show.{patch_error_show};
+
+import zir.patch_validate.{validate_patch_plan, validate_splice_plan};
+
+import zir.stream_ir_codec_kind.{format_stream_ir_error};
+
+import zir.stream_ir_validate.{validate_stream_plan};
+
+import zir.theta_validate.{validate_theta_plan};
+
+import zir.theta_validate_show.{theta_error_show};
+
+/// Checks a pair of immutable version edges when both carry DDG ranks.
+///
+/// ## Returns
+/// The post-update rank has to follow the prior rank strictly.
+local check_version_pair(spec: DynamicPatchSpec, ranks: int ->? VersionRank) -> #ok | #err(ZirError) {
+  match (spec.base_version_edge, spec.post_version_edge) {
+    (#some(base), #some(post)) -> match ranks.get(base) {
+      #notFound -> #ok,
+      prior -> match ranks.get(post) {
+        #notFound -> #ok,
+        next -> if version_rank_strictly_precedes(prior, next) { #ok } else {
+          reason = "dynamic patch post_version_edge rank must strictly exceed base_version_edge rank";
+          #err(#invalidDdgRank(post, reason))
+        },
+      },
+    },
+    _ -> #ok,
+  }
+}
+
+/// Checks dynamic value and function references after plan-local validation.
+///
+/// ## Returns
+/// The first invalid handle in delta, base, post, version-order, and function order.
+local check_dynamic_patch_handles(m: ZirModule, spec: DynamicPatchSpec, ranks: int ->? VersionRank) -> #ok
+  | #err(ZirError) {
+  count = m.values.len;
+  ids: [#none | #some(int)] = [#some(spec.delta_src), spec.base_version_edge, spec.post_version_edge];
+  bounds = loop i {
+    initial .status: #ok | #err(ZirError) = #ok;
+    while i < ids.len && ddg_status_ok(status);
+    match ids[i] else #outOfBounds -> #none {
+      #some(v) -> if v < 0 || v >= count {
+        status' = #err(#valueOutOfBounds(v, count));
+      },
+      #none -> {
+        status' = #ok;
+      },
+    };
+  }.status;
+  match bounds {
+    #err(e) -> #err(e),
+    #ok -> match check_version_pair(spec, ranks) {
+      #err(e) -> #err(e),
+      #ok -> match spec.update_lambda {
+        #some(f) -> if f < 0 || f >= m.funcs.len { #err(#funcOutOfBounds(f, m.funcs.len)) } else { #ok },
+        #none -> #ok,
+      },
+    },
+  }
+}
+
+/// Resolves optional dynamic handles in a structurally valid [plan].
+///
+/// ## Returns
+/// Static plans need no module-relative handle check.
+local check_patch_handles(m: ZirModule, plan: PatchPlan, ranks: int ->? VersionRank) -> #ok | #err(ZirError) {
+  match plan.dynamic_delta { #none -> #ok, #some(spec) -> check_dynamic_patch_handles(m, spec, ranks) }
+}
+
+/// Validates every specialized plan attached to [m] against its structure and [ranks].
+///
+/// ## Returns
+/// The first invalid plan in table order, retaining its index and the validator's diagnostic.
+check_attached_plans(m: ZirModule, ranks: int ->? VersionRank) -> #ok | #err(ZirError) {
+  theta = loop i {
+    initial .status: #ok | #err(ZirError) = #ok;
+    while i < m.theta_plans.len && ddg_status_ok(status);
+    match m.theta_plans[i] {
+      #outOfBounds -> {
+        status' = #err(#invalidAttachedPlan("theta_plan", i, "plan index out of bounds"));
+      },
+      plan -> {
+        status' = match validate_theta_plan(plan) {
+          #err(e) -> #err(#invalidAttachedPlan("theta_plan", i, theta_error_show(e))),
+          #ok -> #ok,
+        };
+      },
+    };
+  }.status;
+  frame = loop i {
+    initial .status: #ok | #err(ZirError) = theta;
+    while i < m.frame_plans.len && ddg_status_ok(status);
+    match m.frame_plans[i] {
+      #outOfBounds -> {
+        status' = #err(#invalidAttachedPlan("frame_plan", i, "plan index out of bounds"));
+      },
+      plan -> {
+        status' = match validate_frame_window_plan_structural(plan) {
+          #err(e) -> #err(#invalidAttachedPlan("frame_plan", i, frame_plan_error_show(e))),
+          #ok -> #ok,
+        };
+      },
+    };
+  }.status;
+  patch = loop i {
+    initial .status: #ok | #err(ZirError) = frame;
+    while i < m.patch_plans.len && ddg_status_ok(status);
+    match m.patch_plans[i] {
+      #outOfBounds -> {
+        status' = #err(#invalidAttachedPlan("patch_plan", i, "plan index out of bounds"));
+      },
+      plan -> {
+        status' = match validate_patch_plan(plan) {
+          #err(e) -> #err(#invalidAttachedPlan("patch_plan", i, patch_error_show(e))),
+          #ok(_) -> check_patch_handles(m, plan, ranks),
+        };
+      },
+    };
+  }.status;
+  splice = loop i {
+    initial .status: #ok | #err(ZirError) = patch;
+    while i < m.splice_plans.len && ddg_status_ok(status);
+    match m.splice_plans[i] {
+      #outOfBounds -> {
+        status' = #err(#invalidAttachedPlan("splice_plan", i, "plan index out of bounds"));
+      },
+      plan -> {
+        status' = match validate_splice_plan(plan) {
+          #err(e) -> #err(#invalidAttachedPlan("splice_plan", i, patch_error_show(e))),
+          #ok(_) -> check_patch_handles(m, plan.inner, ranks),
+        };
+      },
+    };
+  }.status;
+  stream = loop i {
+    initial .status: #ok | #err(ZirError) = splice;
+    while i < m.stream_plans.len && ddg_status_ok(status);
+    match m.stream_plans[i] {
+      #outOfBounds -> {
+        status' = #err(#invalidAttachedPlan("stream_plan", i, "plan index out of bounds"));
+      },
+      plan -> {
+        status' = match validate_stream_plan(plan) {
+          #err(e) -> #err(#invalidAttachedPlan("stream_plan", i, format_stream_ir_error(e))),
+          #ok -> #ok,
+        };
+      },
+    };
+  }.status;
+  match stream { #err(e) -> #err(e), #ok -> check_par_fork_and_dag_plans(m, ranks) }
+}

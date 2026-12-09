@@ -1,0 +1,312 @@
+//! Constant-stack Euler-tour enter emitter: `emit_euler_module`, the `O(1)` / `O(log V)` variant tag index,
+//! and `enter_fn`, which caches the resolved variant index in the exit frame.
+//!
+//! Mirrors: crates/zed-zir/src/rec/lower.rs
+
+import zir.builder.{param_spec_named};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.rec.driver.{build_driver_fn};
+
+import zir.rec.emit_types.{EulerTypes, euler_types_for_plan, pure_fact};
+
+import zir.rec.emitter.{
+  RecEmitter,
+  rec_begin_function,
+  rec_create_region,
+  rec_emit_const,
+  rec_emit_gamma,
+  rec_emit_prim,
+  rec_emitter_finish,
+  rec_emitter_new,
+  rec_set_entry,
+  rec_set_region_results,
+};
+
+import zir.rec.exit.{build_exit_fn, rec_specs_of};
+
+import zir.rec.types.{EulerMemberSpec, EulerTourPlan, EulerVariantSpec, euler_variant_recursive_child_count};
+
+import intern.interner.{StringInterner, interner_intern, sym_id};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Lowered module plus its three helper functions.
+///
+/// ## Fields
+/// - [module]: Emitted module.
+/// - [enter_fn]: Enter-phase helper.
+/// - [exit_fn]: Exit-phase helper.
+/// - [driver_fn]: Exported `Theta`-loop driver (module entry).
+struct EulerModuleParts { module: ZirModule, enter_fn: FuncId, exit_fn: FuncId, driver_fn: FuncId }
+
+/// Emits the flat-arena RVSDG module implementing constant-stack Euler-tour traversal through `enter_fn`,
+/// `exit_fn`, and one non-recursive `Theta` driver (Rust `emit_euler_module`).
+///
+/// ## Params
+/// - [plan]: Plan.
+/// - [it]: StringInterner (gains helper and parameter names even on error, as in Rust).
+///
+/// ## Returns
+/// `(#ok(parts) | #err(first_builder_error), interner)`.
+emit_euler_module(plan: EulerTourPlan, it: StringInterner) -> (
+  #ok(EulerModuleParts) | #err(ZirError),
+  StringInterner,
+) {
+  span = span_synthetic();
+  tys = euler_types_for_plan(plan);
+  (e1, it1, enter_fn) = build_enter_fn(rec_emitter_new(), plan, tys, it, span);
+  (e2, it2, exit_fn) = build_exit_fn(e1, plan, tys, it1, span);
+  (e3, it3, driver_fn) = build_driver_fn(e2, plan, tys, enter_fn, exit_fn, it2, span);
+  res = match rec_emitter_finish(rec_set_entry(e3, driver_fn)) {
+    #err(e) -> #err(e),
+    #ok(module) -> #ok(EulerModuleParts(module:, enter_fn:, exit_fn:, driver_fn:)),
+  };
+  (res, it3)
+}
+
+/// Emits a dense `0..variants.len` tag discriminant: a constant for one variant, an `#atomIs` `Gamma` for
+/// two, and a loop-invariant `tag_maps[member_idx][atom_tag(node)]` lookup otherwise (Rust
+/// `emit_variant_tag_index`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [node]: Node value.
+/// - [variants]: Member variants.
+/// - [tag_maps]: Tag-map array value.
+/// - [member_idx]: Member index.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, tag_index_value)`.
+emit_variant_tag_index(
+  em: RecEmitter,
+  region: RegionId,
+  node: ValueId,
+  variants: [EulerVariantSpec],
+  tag_maps: ValueId,
+  member_idx: int,
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  if variants.len <= 1 { rec_emit_const(em, region, #int(0), tys.int_f, span) } else if variants.len == 2 {
+    v1_tag = match variants[1] { #outOfBounds -> sym_id(0), v1 -> v1.tag };
+    (e1, is_v1) = rec_emit_prim(em, region, #atomIs(v1_tag), [node], tys.bool_f, span);
+    // Branch 0 yields 0, branch 1 yields 1.
+    (e2, br0, _) = rec_create_region(e1, #gammaBranch, []);
+    (e3, c0) = rec_emit_const(e2, br0, #int(0), tys.int_f, span);
+    e4 = rec_set_region_results(e3, br0, [c0]);
+    (e5, br1, _) = rec_create_region(e4, #gammaBranch, []);
+    (e6, c1) = rec_emit_const(e5, br1, #int(1), tys.int_f, span);
+    e7 = rec_set_region_results(e6, br1, [c1]);
+    (e8, out) = rec_emit_gamma(e7, region, is_v1, [], [br0, br1], [tys.int_f], span);
+    (e8, get_int(out, 0, 0))
+  } else {
+    (e1, m_c) = rec_emit_const(em, region, #int(member_idx), tys.int_f, span);
+    (e2, m_map) = rec_emit_prim(e1, region, #arrayGet, [tag_maps, m_c], tys.tag_map_f, span);
+    (e3, raw_tag) = rec_emit_prim(e2, region, #atomTag, [node], pure_fact(#atomAny, #constant(1)), span);
+    rec_emit_prim(e3, region, #mapGet, [m_map, raw_tag], tys.int_f, span)
+  }
+}
+
+/// Emits `enter_fn(work, node, member_idx, tag_maps) -> work`, dispatching on the member (Rust
+/// `build_enter_fn`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [plan]: Plan.
+/// - [tys]: Carrier facts.
+/// - [it]: StringInterner.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, interner, enter_fn)`.
+local build_enter_fn(
+  em: RecEmitter,
+  plan: EulerTourPlan,
+  tys: EulerTypes,
+  it: StringInterner,
+  span: Span,
+) -> (RecEmitter, StringInterner, FuncId) {
+  (it1, fname) = interner_intern(it, "__zed_rec_euler_enter");
+  (it2, s_work) = interner_intern(it1, "work");
+  (it3, s_node) = interner_intern(it2, "node");
+  (it4, s_mid) = interner_intern(it3, "member_idx");
+  (it5, s_maps) = interner_intern(it4, "tag_maps");
+  params = [
+    param_spec_named(s_work, tys.work_f),
+    param_spec_named(s_node, tys.node_f),
+    param_spec_named(s_mid, tys.int_f),
+    param_spec_named(s_maps, tys.tag_maps_f),
+  ];
+  (e0, fid, body, p) = rec_begin_function(em, fname, params, false, span);
+  br_specs = rec_specs_of([tys.work_f, tys.node_f, tys.int_f, tys.tag_maps_f]);
+  // One Gamma branch per member, selected by member_idx.
+  (e1, member_branches) = loop m_idx {
+    initial e = e0;
+    initial brs: [RegionId] = [];
+    while m_idx < plan.members.len;
+    (e', brs') = match plan.members[m_idx] {
+      #outOfBounds -> (e, brs),
+      member -> {
+        (ea, mbr, mp) = rec_create_region(e, #gammaBranch, br_specs);
+        (eb, out_work) = emit_member_enter(ea, mbr, m_idx, member, mp, tys, span);
+        (rec_set_region_results(eb, mbr, [out_work]), brs.push(mbr))
+      },
+    };
+    (e, brs)
+  };
+  member_idx = get_int(p, 2, 0);
+  fwd = [get_int(p, 0, 0), get_int(p, 1, 0), member_idx, get_int(p, 3, 0)];
+  (e2, out) = rec_emit_gamma(e1, body, member_idx, fwd, member_branches, [tys.work_f], span);
+  (rec_set_region_results(e2, body, [get_int(out, 0, 0)]), it5, fid)
+}
+
+/// Emits one member's enter step: compute the variant index, then dispatch on it (Rust `emit_member_enter`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Member branch region.
+/// - [member_idx_const]: Member index.
+/// - [member]: Member.
+/// - [mp]: Branch parameters `[work, node, member_idx, tag_maps]`.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, next_work)`.
+local emit_member_enter(
+  em: RecEmitter,
+  region: RegionId,
+  member_idx_const: int,
+  member: EulerMemberSpec,
+  mp: [ValueId],
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  node = get_int(mp, 1, 0);
+  (e0, tag_idx) = emit_variant_tag_index(
+    em,
+    region,
+    node,
+    member.variants,
+    get_int(mp, 3, 0),
+    member_idx_const,
+    tys,
+    span,
+  );
+  br_specs = rec_specs_of([tys.work_f, tys.node_f, tys.int_f]);
+  (e1, var_branches) = loop vidx {
+    initial e = e0;
+    initial brs: [RegionId] = [];
+    while vidx < member.variants.len;
+    (e', brs') = match member.variants[vidx] {
+      #outOfBounds -> (e, brs),
+      variant -> {
+        (ea, vbr, vp) = rec_create_region(e, #gammaBranch, br_specs);
+        (eb, next_work) = emit_variant_enter(ea, vbr, vidx, variant, vp, tys, span);
+        (rec_set_region_results(eb, vbr, [next_work]), brs.push(vbr))
+      },
+    };
+    (e, brs)
+  };
+  fwd = [get_int(mp, 0, 0), node, get_int(mp, 2, 0)];
+  (e2, out) = rec_emit_gamma(e1, region, tag_idx, fwd, var_branches, [tys.work_f], span);
+  (e2, get_int(out, 0, 0))
+}
+
+/// Pushes the exit frame `(1, member_idx, node, variant_idx)`, then the child enter frames (Rust
+/// `emit_variant_enter`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Variant branch region.
+/// - [variant_idx]: Variant index cached for the exit phase.
+/// - [variant]: Variant.
+/// - [vp]: Branch parameters `[work, node, member_idx]`.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, next_work)`.
+local emit_variant_enter(
+  em: RecEmitter,
+  region: RegionId,
+  variant_idx: int,
+  variant: EulerVariantSpec,
+  vp: [ValueId],
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  node = get_int(vp, 1, 0);
+  child_count = euler_variant_recursive_child_count(variant);
+  (e1, exit_phase) = rec_emit_const(em, region, #int(1), tys.int_f, span);
+  (e2, vidx_c) = rec_emit_const(e1, region, #int(variant_idx), tys.int_f, span);
+  exit_args = [exit_phase, get_int(vp, 2, 0), node, vidx_c];
+  (e3, exit_frame) = rec_emit_prim(e2, region, #tupleMake, exit_args, tys.frame_f, span);
+  (e4, cur_work) = rec_emit_prim(e3, region, #arrayPush, [get_int(vp, 0, 0), exit_frame], tys.work_f, span);
+  // Leaves push only their exit frame.
+  if child_count == 0 { (e4, cur_work) } else {
+    emit_variant_child_pushes(e4, region, variant, cur_work, node, tys, span)
+  }
+}
+
+/// Pushes one enter frame `(0, child_member, child_node, 0)` per recursive child, last slot first, so the
+/// first child is entered first (Rust `emit_variant_child_pushes`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [variant]: Variant.
+/// - [work]: Work stack value.
+/// - [node]: Node value.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, next_work)`.
+local emit_variant_child_pushes(
+  em: RecEmitter,
+  region: RegionId,
+  variant: EulerVariantSpec,
+  work: ValueId,
+  node: ValueId,
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  (e1, payload) = rec_emit_prim(em, region, #atomPayload, [node], tys.node_f, span);
+  (e2, enter_phase) = rec_emit_const(e1, region, #int(0), tys.int_f, span);
+  (e3, zero) = rec_emit_const(e2, region, #int(0), tys.int_f, span);
+  multi_slot = variant.slots.len > 1;
+  loop k {
+    initial e = e3;
+    initial cur = work;
+    while k < variant.slots.len;
+    // Walk slots from last to first.
+    slot_idx = variant.slots.len - 1 - k;
+    (e', cur') = match variant.slots[slot_idx] {
+      #recursiveChild(child_m) -> {
+        (ea, child_node) = if multi_slot {
+          rec_emit_prim(e, region, #tupleGet(slot_idx), [payload], tys.node_f, span)
+        } else { (e, payload) };
+        (eb, child_m_val) = rec_emit_const(ea, region, #int(child_m), tys.int_f, span);
+        frame_args = [enter_phase, child_m_val, child_node, zero];
+        (ec, enter_frame) = rec_emit_prim(eb, region, #tupleMake, frame_args, tys.frame_f, span);
+        rec_emit_prim(ec, region, #arrayPush, [cur, enter_frame], tys.work_f, span)
+      },
+      #outOfBounds -> (e, cur),
+      #scalarPayload(_) -> (e, cur),
+      #mappedParam(_) -> (e, cur),
+    };
+    (e, cur)
+  }
+}

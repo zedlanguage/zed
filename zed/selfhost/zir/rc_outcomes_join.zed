@@ -1,0 +1,272 @@
+//! Join operators and ownership-transfer lockstep checks for §2.4.1 per-parameter outcome row evaluation.
+//!
+//! Mirrors: crates/zed-zir/src/rc_outcomes_join.rs
+//!
+//! Holds `value_live_after_node_in`, `else_body_transfers_owned`, `resolve_else_body_call`, and
+//! `join_gamma_present`. `join_else_present` lives in `rc_outcomes_join_else`, and the primitive and type
+//! helpers in `rc_outcomes_prim`. Rust `BTreeSet<SymId>` becomes a [SymId] array sorted by `raw`.
+
+import intern.interner.{SymId, sym_id};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{ValueDef, ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs};
+
+import zir.rc_liveness.{ModuleLiveness, liveness_region};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import zir.rc_outcomes_atoms.{AtomSet, atom_set_contains, sym_set_contains, sym_set_from};
+
+import zir.rc_restitute_plan.core.{modes_slot_owned, node_children_mention};
+
+/// Returns `true` if any node strictly after [target_nid] in the `node_order` of [rid] mentions [vid]
+/// directly or through a child region.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [rid]: Region whose order is scanned.
+/// - [target_nid]: Node after which uses are sought.
+/// - [vid]: Tracked value.
+///
+/// ## Returns
+/// `true` iff a later use exists, or when [rid] has no liveness or [target_nid] is not in its order.
+value_live_after_node_in(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  rid: RegionId,
+  target_nid: NodeId,
+  vid: ValueId,
+) -> bool = match liveness_region(liveness, rid) {
+  #none -> true,
+  #some(r) -> {
+    order = r.node_order;
+    pos = index_of_int(order, target_nid);
+    if pos < 0 { true } else {
+      loop k {
+        initial .hit = false;
+        while pos + 1 + k < order.len && !hit;
+        nid = get_int(order, pos + 1 + k, -1);
+        hit' = contains_int(node_inputs_or_empty(m, nid), vid)
+          || node_children_mention(m, liveness, nid, vid);
+      }.hit
+    }
+  },
+};
+
+/// Checks whether `ElseHandle` body [body] satisfies the exact Shape-1 ownership-transfer preconditions of
+/// `rc_restitute_else::check_else_body_consumer`.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [borrows]: Inferred [BorrowPlan].
+/// - [body]: `ElseBody` region.
+/// - [v_body]: Body-local alias of the tracked value.
+///
+/// ## Returns
+/// `true` iff the body's result call consumes [v_body] in exactly one owned slot below `64` and no other node
+/// of the body consumes or captures it.
+else_body_transfers_owned(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  borrows: BorrowPlan,
+  body: RegionId,
+  v_body: ValueId,
+) -> bool = match resolve_else_body_call(m, liveness, body) {
+  #none -> false,
+  #some((call_nid, border, call_pos)) -> {
+    inputs = node_inputs_or_empty(m, call_nid);
+    modes = borrow_plan_node_inputs(borrows, call_nid);
+    scan = loop slot {
+      initial .hits = 0;
+      initial .fail = false;
+      while slot < inputs.len && !fail;
+      if get_int(inputs, slot, -1) == v_body {
+        if slot >= 64 || !modes_slot_owned(modes, slot) {
+          fail' = true;
+        } else {
+          hits' = hits + 1;
+        };
+      };
+    };
+    if scan.fail || scan.hits != 1 { false } else {
+      !loop p {
+        initial .rejected = false;
+        while p < border.len && !rejected;
+        nid = get_int(border, p, -1);
+        if nid != call_nid {
+          rejected' = border_node_rejects(m, liveness, borrows, nid, p > call_pos, v_body);
+        };
+      }.rejected
+    }
+  },
+};
+
+/// Returns `true` when border node [nid] of an `ElseBody` breaks the Shape-1 transfer of [v_body].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [borrows]: Inferred [BorrowPlan].
+/// - [nid]: Body node other than the consuming call.
+/// - [after_call]: `true` when [nid] follows the call in `node_order`.
+/// - [v_body]: Body-local alias.
+///
+/// ## Returns
+/// After the call: any mention of [v_body]. Before it: an owned use or a child-region capture.
+local border_node_rejects(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  borrows: BorrowPlan,
+  nid: NodeId,
+  after_call: bool,
+  v_body: ValueId,
+) -> bool {
+  ins = node_inputs_or_empty(m, nid);
+  if after_call { contains_int(ins, v_body) || node_children_mention(m, liveness, nid, v_body) } else {
+    nmodes = borrow_plan_node_inputs(borrows, nid);
+    owned_before = loop s {
+      initial .hit = false;
+      while s < ins.len && !hit;
+      hit' = get_int(ins, s, -1) == v_body && modes_slot_owned(nmodes, s);
+    }.hit;
+    owned_before || node_children_mention(m, liveness, nid, v_body)
+  }
+}
+
+/// Resolves the result-producing call of `ElseBody` [body] and its position in the body `node_order`.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [liveness]: Precomputed [ModuleLiveness].
+/// - [body]: `ElseBody` region.
+///
+/// ## Returns
+/// `#some((call_nid, node_order, call_pos))` when the sole result is output `0` of a `Prim` or direct `Apply`
+/// node of [body] listed in its order, else `#none`.
+local resolve_else_body_call(m: ZirModule, liveness: ModuleLiveness, body: RegionId) -> #none
+  | #some((NodeId, [NodeId], int)) {
+  breg = m.regions[body] else #outOfBounds -> def_empty_region();
+  res = get_int(breg.results, 0, -1);
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  def = m.values[res] else #outOfBounds -> def_v;
+  if breg.results.len != 1 || res < 0 || res >= m.values.len || def.region != body { #none } else {
+    match def.origin {
+      #regionParam(_, _) -> #none,
+      #nodeOutput(call_nid, index) -> {
+        nd = m.nodes[call_nid] else #outOfBounds -> def_empty_node();
+        is_call = match nd.kind {
+          #prim(_) -> true,
+          #apply(#direct(_)) -> true,
+          #apply(_) -> false,
+          #constVal(_) -> false,
+          #lambda(_, _, _) -> false,
+          #gamma(_) -> false,
+          #parBool(_, _, _) -> false,
+          #parFork(_, _, _, _) -> false,
+          #dagSchedule(_, _, _) -> false,
+          #theta(_) -> false,
+          #elseHandle(_, _, _) -> false,
+          #portCall(_, _) -> false,
+          #loadParam(_) -> false,
+          #returnNode -> false,
+        };
+        if index != 0 || call_nid < 0 || call_nid >= m.nodes.len || !is_call { #none } else {
+          match liveness_region(liveness, body) {
+            #none -> #none,
+            #some(r) -> {
+              pos = index_of_int(r.node_order, call_nid);
+              if pos < 0 { #none } else { #some((call_nid, r.node_order, pos)) }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Joins per-branch `Present` atom sets across a `Gamma` node.
+///
+/// A tag survives when every branch that may emit it keeps the tracked value `Present` on it.
+///
+/// ## Params
+/// - [region_atoms]: Region atom table, indexed by region id.
+/// - [branches]: Branch regions.
+/// - [br_present]: `Present` set of each branch, in branch order.
+///
+/// ## Returns
+/// Joined `Present` set, sorted by `raw`.
+join_gamma_present(region_atoms: [AtomSet], branches: [RegionId], br_present: [[SymId]]) -> [SymId] {
+  all_tags = loop i {
+    initial .acc: [SymId] = [];
+    while i < br_present.len;
+    p: [SymId] = br_present[i] else #outOfBounds -> [];
+    acc' = acc.concat(p);
+  }.acc;
+  candidates = sym_set_from(all_tags);
+  loop ci {
+    initial .out: [SymId] = [];
+    while ci < candidates.len;
+    tag = candidates[ci] else #outOfBounds -> sym_id(0);
+    kept = loop j {
+      initial .ok = true;
+      while j < branches.len && j < br_present.len && ok;
+      present: [SymId] = br_present[j] else #outOfBounds -> [];
+      ok' = !region_may_emit(region_atoms, get_int(branches, j, -1), tag) || sym_set_contains(present, tag);
+    }.ok;
+    if kept {
+      out' = out.push(tag);
+    };
+  }.out
+}
+
+/// Returns `true` when region [rid] may return atom [tag] (Rust `get(rid).is_none_or(|a| a.unknown || ...)`).
+///
+/// ## Params
+/// - [region_atoms]: Region atom table, indexed by region id.
+/// - [rid]: Region id; out of range means no entry.
+/// - [tag]: Atom symbol.
+///
+/// ## Returns
+/// `true` when [rid] has no entry, its set is unknown, or its set contains [tag].
+region_may_emit(region_atoms: [AtomSet], rid: RegionId, tag: SymId) -> bool {
+  if rid < 0 || rid >= region_atoms.len { true } else {
+    a = region_atoms[rid] else #outOfBounds -> AtomSet(atoms: [], unknown: true);
+    a.unknown || atom_set_contains(a, tag)
+  }
+}
+
+/// Returns the inputs of node [nid], or the empty array when it has none (Rust `unwrap_or(&[])`).
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [nid]: Node id.
+///
+/// ## Returns
+/// Input values of [nid].
+node_inputs_or_empty(m: ZirModule, nid: NodeId) -> [ValueId] {
+  empty_v: [ValueId] = [];
+  match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v }
+}
+
+/// Returns the first index of [x] in [xs] (Rust `iter().position`), or `-1`.
+///
+/// ## Params
+/// - [xs]: Integer list.
+/// - [x]: Probe.
+///
+/// ## Returns
+/// First index of [x], or `-1` when absent.
+local index_of_int(xs: [int], x: int) -> int = loop i {
+  initial .pos = -1;
+  while i < xs.len && pos < 0;
+  if get_int(xs, i, -1) == x {
+    pos' = i;
+  };
+}.pos;

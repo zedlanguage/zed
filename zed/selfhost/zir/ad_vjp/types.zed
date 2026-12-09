@@ -1,0 +1,380 @@
+//! Core reverse-mode AD configuration, error, statistics, and result types
+//! (`zed/selfhost/zir/ad_vjp/types.zed`).
+//!
+//! Mirrors the public configuration, error, statistics, and result declarations of
+//! `crates/zed-zir/src/ad_vjp.rs` 1-to-1 in a leaf module so every `ad_vjp` submodule imports them cleanly
+//! with zero circular dependencies.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp.rs.
+
+import zir.ad_jvp.shared.{
+  JvpKinkPolicy,
+  JvpMathCatalog,
+  JvpMathOp,
+  JvpMode,
+  OptZirType,
+  jvp_math_catalog_new,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{Purity, ZirType};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PortOp, PrimOp};
+
+import zir.ad_jvp.types.{JvpConfig, JvpError};
+
+import zir.arr.{OptInt};
+
+import intern.interner.{SymId};
+
+/// Configuration payload for bounded-slot Revolve binomial checkpointing.
+///
+/// ## Fields
+/// - [max_slots]: maximum simultaneous checkpoint snapshots retained (`>= 1`).
+/// - [step_hint]: optional static trip-count hint supplied by cost planning.
+struct CkptPolicyData { max_slots: int, step_hint: OptInt }
+
+/// Tape memory policy for reversing RVSDG `Theta` loops.
+///
+/// ## Variants
+/// - [#linearTape]: records one step state per iteration onto a persistent array tape ($O(T)$ memory, $O(T)$
+///   work, zero recomputation).
+/// - [#checkpointed]: bounded-slot Revolve / Stumm-Walther online binomial checkpointing storing at most
+///   `max_slots` snapshots ($O(\text{max\_slots})$ memory).
+type VjpTapePolicy = #linearTape | #checkpointed(CkptPolicyData);
+
+/// Configuration for reverse-mode `vjp_module`, `vjp_function`, `gradient_module`, and `gradient_function`.
+///
+/// ## Fields
+/// - [mode]: floating-point algebraic law regime (`#strictIeee` default vs `#reals`).
+/// - [kink_policy]: non-smooth kink policy (`#notDifferentiableAtom` vs `#zeroSubgradient`).
+/// - [math]: elementary math catalog mapping source `FuncId`s to analytic reverse rules.
+/// - [tape_policy]: tape vs Revolve checkpointing policy for `Theta` loops.
+/// - [tape_budget_bytes]: default tape budget in bytes reported to checkpoint planners.
+struct VjpConfig {
+  mode: JvpMode,
+  kink_policy: JvpKinkPolicy,
+  math: JvpMathCatalog,
+  tape_policy: VjpTapePolicy,
+  tape_budget_bytes: int,
+}
+
+/// Payload for `VjpError::UnknownRootFunc`.
+///
+/// ## Fields
+/// - [func]: out-of-bounds root `FuncId`.
+/// - [count]: total number of functions in the source module.
+struct UnknownRootErr { func: int, count: int }
+
+/// Payload for `VjpError::ImpurePortCall`.
+///
+/// ## Fields
+/// - [node]: offending `PortCall` `NodeId`.
+/// - [port]: interned port `SymId`.
+/// - [op]: port interaction opcode.
+struct ImpurePortErr { node: int, port: SymId, op: PortOp }
+
+/// Payload for `VjpError::StateTokenNotDifferentiable`.
+///
+/// ## Fields
+/// - [value]: `ValueId` carrying `ZirType::State`.
+/// - [port]: interned port `SymId`.
+struct StateTokenErr { value: int, port: SymId }
+
+/// Payload for `VjpError::ImpureNode`.
+///
+/// ## Fields
+/// - [node]: offending `NodeId`.
+/// - [purity]: observed non-pure output [Purity].
+struct ImpureNodeErr { node: int, purity: Purity }
+
+/// Payload for `VjpError::UnsupportedPrimOp`.
+///
+/// ## Fields
+/// - [node]: offending `NodeId`.
+/// - [op]: unsupported [PrimOp].
+struct UnsupportedPrimErr { node: int, op: PrimOp }
+
+/// Payload for `VjpError::MissingMathCallee`.
+///
+/// ## Fields
+/// - [op]: required companion elementary [JvpMathOp].
+/// - [node]: `NodeId` requesting the derivative.
+struct MissingMathErr { op: JvpMathOp, node: int }
+
+/// Payload for `VjpError::MalformedOperand`.
+///
+/// ## Fields
+/// - [node]: offending `NodeId`.
+/// - [reason]: human-readable explanation of the invariant violation.
+struct MalformedOpErr { node: int, reason: Utf8String }
+
+/// Payload for `VjpError::NonScalarGradientReturn`.
+///
+/// ## Fields
+/// - [func]: target `FuncId` with a non-scalar return type.
+/// - [ty]: observed static return [ZirType].
+struct NonScalarGradErr { func: int, ty: ZirType }
+
+/// Typed refusal and validation errors returned by reverse-mode AD passes (all 11 variants).
+///
+/// ## Variants
+/// - [#invalidZir]: input or output ZIR failed structural validation or builder allocation.
+/// - [#unknownRootFunc]: requested root function handle is out of bounds.
+/// - [#impurePortCall]: port I/O encountered inside differentiated code.
+/// - [#stateTokenNotDifferentiable]: linear `State(port)` token encountered in differentiated code.
+/// - [#impureNode]: non-pure node encountered inside differentiated code.
+/// - [#unsupportedPrimOp]: primitive opcode not supported by reverse-mode VJP.
+/// - [#missingMathCallee]: analytic reverse rule requires a companion function in [JvpMathCatalog].
+/// - [#malformedOperand]: source node had malformed operand types, counts, or mappings.
+/// - [#nonScalarGradientReturn]: `gradient` requested on a function without scalar continuous return.
+/// - [#invalidCheckpointBudget]: `#checkpointed` configured with `max_slots == 0`.
+/// - [#escapingDifferentiableCapture]: escaping `Lambda` captures differentiable outer values.
+type VjpError = #invalidZir(ZirError)
+  | #unknownRootFunc(UnknownRootErr)
+  | #impurePortCall(ImpurePortErr)
+  | #stateTokenNotDifferentiable(StateTokenErr)
+  | #impureNode(ImpureNodeErr)
+  | #unsupportedPrimOp(UnsupportedPrimErr)
+  | #missingMathCallee(MissingMathErr)
+  | #malformedOperand(MalformedOpErr)
+  | #nonScalarGradientReturn(NonScalarGradErr)
+  | #invalidCheckpointBudget(int)
+  | #escapingDifferentiableCapture(int);
+
+/// Optional [VjpError] latched inside builders.
+///
+/// ## Variants
+/// - [#none]: no error recorded yet.
+/// - [#some]: first latched [VjpError].
+type OptVjpError = #none | #some(VjpError);
+
+/// Summary metrics recorded during a reverse-mode VJP or gradient transformation.
+///
+/// ## Fields
+/// - [funcs_transformed]: number of top-level functions transformed.
+/// - [regions_transformed]: number of RVSDG regions transformed (forward and reverse).
+/// - [nodes_emitted]: total ZIR nodes emitted in the output module.
+/// - [zero_cotangents_elided]: number of scalar/aggregate zero cotangent ops elided.
+/// - [kinks_guarded]: number of non-smooth kink sites guarded (`abs`, `min`, `max`).
+/// - [theta_loops_linear]: number of `Theta` loops lowered using a linear array tape.
+/// - [theta_loops_checkpointed]: number of `Theta` loops lowered using Revolve checkpointing.
+/// - [fanout_accumulations]: number of fan-out cotangent additions emitted across multi-use values.
+struct VjpStats {
+  funcs_transformed: int,
+  regions_transformed: int,
+  nodes_emitted: int,
+  zero_cotangents_elided: int,
+  kinks_guarded: int,
+  theta_loops_linear: int,
+  theta_loops_checkpointed: int,
+  fanout_accumulations: int,
+}
+
+/// Result of reverse-mode VJP or gradient differentiation over a [ZirModule].
+///
+/// ## Fields
+/// - [module]: transformed reverse-mode [ZirModule].
+/// - [func_map]: dense map indexed by source `FuncId` to top-level VJP/gradient `FuncId`.
+/// - [primal_values]: dense map indexed by source `ValueId` to emitted forward primal `ValueId`.
+/// - [cotangent_types]: dense map indexed by source `ValueId` to static cotangent [ZirType].
+/// - [primal_math_catalog]: catalog of cloned primal math functions inside [module].
+/// - [stats]: transformation [VjpStats].
+struct VjpResult {
+  module: ZirModule,
+  func_map: [OptInt],
+  primal_values: [OptInt],
+  cotangent_types: [OptZirType],
+  primal_math_catalog: JvpMathCatalog,
+  stats: VjpStats,
+}
+
+/// Top-level fallible result returned by reverse-mode VJP and gradient entry points.
+///
+/// ## Variants
+/// - [#ok]: completed [VjpResult].
+/// - [#err]: typed [VjpError] refusal or validation failure.
+type VjpRes = #ok(VjpResult) | #err(VjpError);
+
+/// Unit result carrying either `#ok(())` or a [VjpError].
+///
+/// ## Variants
+/// - [#ok]: check or validation succeeded.
+/// - [#err]: typed [VjpError].
+type VjpCheckRes = #ok(()) | #err(VjpError);
+
+/// Returns a zero-initialized [VjpStats] record.
+///
+/// ## Returns
+/// Default [VjpStats] with all counters set to `0`.
+vjp_stats_default() -> VjpStats = VjpStats(
+  funcs_transformed: 0,
+  regions_transformed: 0,
+  nodes_emitted: 0,
+  zero_cotangents_elided: 0,
+  kinks_guarded: 0,
+  theta_loops_linear: 0,
+  theta_loops_checkpointed: 0,
+  fanout_accumulations: 0,
+);
+
+/// Builds the default strict-IEEE [VjpConfig] emitting `#notDifferentiable`.
+///
+/// ## Params
+/// - [not_differentiable_sym]: interned `SymId` for `#notDifferentiable`.
+///
+/// ## Returns
+/// Configured [VjpConfig] in `#strictIeee` mode with `#linearTape` and `65536`-byte budget.
+vjp_config_strict_ieee(not_differentiable_sym: SymId) -> VjpConfig = VjpConfig(
+  mode: #strictIeee,
+  kink_policy: #notDifferentiableAtom(not_differentiable_sym),
+  math: jvp_math_catalog_new(),
+  tape_policy: #linearTape,
+  tape_budget_bytes: 65536,
+);
+
+/// Builds the opt-in `#reals` [VjpConfig] emitting `#notDifferentiable`.
+///
+/// ## Params
+/// - [not_differentiable_sym]: interned `SymId` for `#notDifferentiable`.
+///
+/// ## Returns
+/// Configured [VjpConfig] in `#reals` mode with `#linearTape` and `65536`-byte budget.
+vjp_config_reals(not_differentiable_sym: SymId) -> VjpConfig = VjpConfig(
+  mode: #reals,
+  kink_policy: #notDifferentiableAtom(not_differentiable_sym),
+  math: jvp_math_catalog_new(),
+  tape_policy: #linearTape,
+  tape_budget_bytes: 65536,
+);
+
+/// Attaches an elementary math catalog to [cfg].
+///
+/// ## Params
+/// - [cfg]: base configuration.
+/// - [math]: populated [JvpMathCatalog].
+///
+/// ## Returns
+/// Updated [VjpConfig].
+vjp_config_with_math(cfg: VjpConfig, math: JvpMathCatalog) -> VjpConfig = cfg with { math = math };
+
+/// Overrides the kink handling policy on [cfg].
+///
+/// ## Params
+/// - [cfg]: base configuration.
+/// - [policy]: replacement [JvpKinkPolicy].
+///
+/// ## Returns
+/// Updated [VjpConfig].
+vjp_config_with_kink_policy(cfg: VjpConfig, policy: JvpKinkPolicy) -> VjpConfig = cfg with {
+  kink_policy = policy,
+};
+
+/// Overrides the `Theta` loop tape or checkpointing policy on [cfg].
+///
+/// ## Params
+/// - [cfg]: base configuration.
+/// - [policy]: replacement [VjpTapePolicy].
+///
+/// ## Returns
+/// Updated [VjpConfig].
+vjp_config_with_tape_policy(cfg: VjpConfig, policy: VjpTapePolicy) -> VjpConfig = cfg with {
+  tape_policy = policy,
+};
+
+/// Overrides the default tape budget in bytes on [cfg].
+///
+/// ## Params
+/// - [cfg]: base configuration.
+/// - [bytes]: budget in bytes.
+///
+/// ## Returns
+/// Updated [VjpConfig].
+vjp_config_with_tape_budget_bytes(cfg: VjpConfig, bytes: int) -> VjpConfig = cfg with {
+  tape_budget_bytes = bytes,
+};
+
+/// Extracts the `#notDifferentiable` atom `SymId` from [cfg], or `#none` under `#zeroSubgradient`.
+///
+/// ## Params
+/// - [cfg]: active [VjpConfig].
+///
+/// ## Returns
+/// `#some(sym)` when emitting `#notDifferentiable`, else `#none`.
+vjp_config_not_diff_atom(cfg: VjpConfig) -> #none | #some(SymId) = match cfg.kink_policy {
+  #notDifferentiableAtom(sym) -> #some(sym),
+  #zeroSubgradient -> #none,
+};
+
+/// Returns the VJP or gradient `FuncId` corresponding to source function [orig] in $O(1)$ time.
+///
+/// ## Params
+/// - [res]: completed [VjpResult].
+/// - [orig]: original `FuncId`.
+///
+/// ## Returns
+/// `#some(vjp_fid)` when transformed, or `#none`.
+vjp_result_vjp_func_of(res: VjpResult, orig: int) -> OptInt = res.func_map[orig] else #outOfBounds -> #none;
+
+/// Returns the emitted forward primal `ValueId` for source value [orig] in $O(1)$ time.
+///
+/// ## Params
+/// - [res]: completed [VjpResult].
+/// - [orig]: original `ValueId`.
+///
+/// ## Returns
+/// `#some(primal_vid)` when mapped, or `#none`.
+vjp_result_primal_of(res: VjpResult, orig: int) -> OptInt = res.primal_values[orig]
+  else #outOfBounds -> #none;
+
+/// Returns the static cotangent [ZirType] for source value [orig] in $O(1)$ time.
+///
+/// ## Params
+/// - [res]: completed [VjpResult].
+/// - [orig]: original `ValueId`.
+///
+/// ## Returns
+/// `#some(cotan_ty)` when present, or `#none`.
+vjp_result_cotangent_type_of(res: VjpResult, orig: int) -> OptZirType = res.cotangent_types[orig]
+  else #outOfBounds -> #none;
+
+/// Projects the forward-mode subset of [cfg] into a [JvpConfig] for the shared pre-pass analyses.
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp.rs::VjpConfig::as_jvp_config` 1-to-1.
+///
+/// ## Params
+/// - [cfg]: active [VjpConfig].
+///
+/// ## Returns
+/// [JvpConfig] carrying the same mode, kink policy, and math catalog.
+vjp_config_as_jvp_config(cfg: VjpConfig) -> JvpConfig = JvpConfig(
+  mode: cfg.mode,
+  kink_policy: cfg.kink_policy,
+  math: cfg.math,
+);
+
+/// Converts a forward-mode [JvpError] raised by a shared pre-pass into the matching [VjpError].
+///
+/// Mirrors `crates/zed-zir/src/ad_vjp.rs::impl From<JvpError> for VjpError` 1-to-1.
+///
+/// ## Params
+/// - [err]: forward-mode error.
+///
+/// ## Returns
+/// Variant-for-variant equivalent [VjpError].
+vjp_error_from_jvp(err: JvpError) -> VjpError = match err {
+  #invalidZir(e) -> #invalidZir(e),
+  // Payload structs differ in name only; copy every field across.
+  #unknownRootFunc(p) -> #unknownRootFunc(UnknownRootErr(func: p.func, count: p.count)),
+  #impurePortCall(p) -> #impurePortCall(ImpurePortErr(node: p.node, port: p.port, op: p.op)),
+  #stateTokenNotDifferentiable(p) -> #stateTokenNotDifferentiable(
+    StateTokenErr(value: p.value, port: p.port),
+  ),
+  #impureNode(p) -> #impureNode(ImpureNodeErr(node: p.node, purity: p.purity)),
+  #unsupportedPrimOp(p) -> #unsupportedPrimOp(UnsupportedPrimErr(node: p.node, op: p.op)),
+  #missingMathCallee(p) -> #missingMathCallee(MissingMathErr(op: p.op, node: p.node)),
+  #malformedOperand(p) -> #malformedOperand(MalformedOpErr(node: p.node, reason: p.reason)),
+};

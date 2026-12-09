@@ -1,0 +1,418 @@
+//! Iterative structural `ZirType` equality and `State`-bearing `Function` type compatibility predicates
+//! mirroring the top half of `crates/zed-zir/src/validate_ports/type_check.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/type_check.rs.
+
+import zir.validate_ports.state_graph.{is_non_token_output, is_state_value_ty, type_has_state};
+
+import zir.validate_ports.types.{OptZirType};
+
+import ds.id.{set_bool};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{ValueId};
+
+import intern.interner.{sym_id};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.ir.{ZirModule, zir_node_outputs};
+
+import zir.hash.util.{default_region};
+
+/// Pair `(left, right)` of `ZirType` trees queued for iterative structural comparison.
+///
+/// ## Fields
+/// - [a]: Left `ZirType`.
+/// - [b]: Right `ZirType`.
+local struct TypePair { a: ZirType, b: ZirType }
+
+/// Pushes pairwise elements of arrays [xs] and [ys] (same length) onto [stk].
+///
+/// ## Params
+/// - [stk]: Active [TypePair] worklist.
+/// - [xs]: Left element types.
+/// - [ys]: Right element types.
+///
+/// ## Returns
+/// Extended [TypePair] worklist.
+local push_type_pairs(stk: [TypePair], xs: [ZirType], ys: [ZirType]) -> [TypePair] {
+  loop i {
+    initial out = stk;
+    while i < xs.len;
+    ta = xs[i] else #outOfBounds -> #unknown;
+    tb = ys[i] else #outOfBounds -> #unknown;
+    out' = out.push(TypePair(a: ta, b: tb));
+    out
+  }
+}
+
+/// Compares record field lists [fa] and [fb] for exact name alignment and queues field types onto [stk].
+///
+/// ## Params
+/// - [stk]: Active [TypePair] worklist.
+/// - [fa]: Left record fields.
+/// - [fb]: Right record fields.
+///
+/// ## Returns
+/// Pair `(extended_stack, names_and_len_matched)`.
+local push_record_pairs(stk: [TypePair], fa: [ZirRecordField], fb: [ZirRecordField]) -> ([TypePair], bool) {
+  if fa.len != fb.len { (stk, false) } else {
+    loop i {
+      initial out = stk;
+      initial ok = true;
+      while i < fa.len && ok;
+      a = fa[i] else #outOfBounds -> ZirRecordField(field: sym_id(-1), ty: #unknown);
+      b = fb[i] else #outOfBounds -> ZirRecordField(field: sym_id(-1), ty: #unknown);
+      if a.field.raw != b.field.raw {
+        ok' = false;
+      } else {
+        out' = out.push(TypePair(a: a.ty, b: b.ty));
+      };
+      (out, ok)
+    }
+  }
+}
+
+/// Evaluates one non-leaf pair `(ta, tb)` in [zir_type_eq], pushing child pairs onto [rest].
+///
+/// ## Params
+/// - [ta]: Left `ZirType`.
+/// - [tb]: Right `ZirType`.
+/// - [rest]: Remaining [TypePair] worklist.
+///
+/// ## Returns
+/// Pair `(next_stack, matched)`.
+local step_zir_type_eq(ta: ZirType, tb: ZirType, rest: [TypePair]) -> ([TypePair], bool) = match ta {
+  #unknown -> (rest, match tb { #unknown -> true, _ -> false }),
+  #unit -> (rest, match tb { #unit -> true, _ -> false }),
+  #bool -> (rest, match tb { #bool -> true, _ -> false }),
+  #int -> (rest, match tb { #int -> true, _ -> false }),
+  #rat -> (rest, match tb { #rat -> true, _ -> false }),
+  #f64 -> (rest, match tb { #f64 -> true, _ -> false }),
+  #f32 -> (rest, match tb { #f32 -> true, _ -> false }),
+  #str -> (rest, match tb { #str -> true, _ -> false }),
+  #bytes -> (rest, match tb { #bytes -> true, _ -> false }),
+  #atomAny -> (rest, match tb { #atomAny -> true, _ -> false }),
+  #atomSym(x) -> (rest, match tb { #atomSym(y) -> x.raw == y.raw, _ -> false }),
+  #state(x) -> (rest, match tb { #state(y) -> x.raw == y.raw, _ -> false }),
+  #array(x) -> match tb { #array(y) -> (rest.push(TypePair(a: x, b: y)), true), _ -> (rest, false) },
+  #set(x) -> match tb { #set(y) -> (rest.push(TypePair(a: x, b: y)), true), _ -> (rest, false) },
+  #range(x) -> match tb { #range(y) -> (rest.push(TypePair(a: x, b: y)), true), _ -> (rest, false) },
+  #map(ka, va) -> match tb {
+    #map(kb, vb) -> (rest.push(TypePair(a: ka, b: kb)).push(TypePair(a: va, b: vb)), true),
+    _ -> (rest, false),
+  },
+  #tuple(xs) -> match tb {
+    #tuple(ys) -> if xs.len == ys.len then (push_type_pairs(rest, xs, ys), true) else (rest, false),
+    _ -> (rest, false),
+  },
+  #union(xs) -> match tb {
+    #union(ys) -> if xs.len == ys.len then (push_type_pairs(rest, xs, ys), true) else (rest, false),
+    _ -> (rest, false),
+  },
+  #record(fa) -> match tb { #record(fb) -> push_record_pairs(rest, fa, fb), _ -> (rest, false) },
+  #func(fa_params, fa_results) -> match tb {
+    #func(fb_params, fb_results) -> if fa_params.len == fb_params.len && fa_results.len == fb_results.len {
+      (push_type_pairs(push_type_pairs(rest, fa_params, fb_params), fa_results, fb_results), true)
+    } else { (rest, false) },
+    _ -> (rest, false),
+  },
+};
+
+/// Performs exact iterative structural equality on [a] and [b] with zero stack recursion, matching Rust
+/// `PartialEq` on `ZirType`.
+///
+/// ## Params
+/// - [a]: Left `ZirType`.
+/// - [b]: Right `ZirType`.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical.
+zir_type_eq(a: ZirType, b: ZirType) -> bool {
+  loop _step {
+    initial stk: [TypePair] = [TypePair(a:, b:)];
+    initial eq = true;
+    while stk.len > 0 && eq;
+    (rest, p) = stk.pop() else #empty -> (stk, TypePair(a: #unknown, b: #unknown));
+    (nxt, ok) = step_zir_type_eq(p.a, p.b, rest);
+    stk' = nxt;
+    eq' = ok;
+    eq
+  }
+}
+
+/// Pushes record field types from [fields] onto [stk].
+///
+/// ## Params
+/// - [stk]: Active `ZirType` worklist.
+/// - [fields]: Record fields to inspect.
+///
+/// ## Returns
+/// Extended `ZirType` worklist.
+local push_fields(stk: [ZirType], fields: [ZirRecordField]) -> [ZirType] {
+  loop i {
+    initial out = stk;
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> ZirRecordField(field: sym_id(-1), ty: #unknown);
+    out' = out.push(f.ty);
+    out
+  }
+}
+
+/// Returns `true` iff [ty] contains a `#function` (directly or nested inside containers) whose signature
+/// mentions `#state(_)`, mirroring `type_check::fn_type_has_state`.
+///
+/// ## Params
+/// - [ty]: Root `ZirType` to inspect.
+///
+/// ## Returns
+/// `true` iff a nested or top-level `#function` type contains `#state(_)`.
+fn_type_has_state(ty: ZirType) -> bool {
+  is_compound = match ty {
+    #func(_, _) -> true,
+    #array(_) -> true,
+    #set(_) -> true,
+    #range(_) -> true,
+    #map(_, _) -> true,
+    #tuple(_) -> true,
+    #union(_) -> true,
+    #record(_) -> true,
+    _ -> false,
+  };
+  if !is_compound { false } else {
+    loop _step {
+      initial stk: [ZirType] = [ty];
+      initial hit = false;
+      while stk.len > 0 && !hit;
+      (rest, cur) = stk.pop() else #empty -> (stk, #unknown);
+      match cur {
+        #func(_, _) -> if type_has_state(cur) {
+          hit' = true;
+          stk' = rest;
+        } else {
+          stk' = rest;
+        },
+        #array(inner) -> {
+          stk' = rest.push(inner);
+        },
+        #set(inner) -> {
+          stk' = rest.push(inner);
+        },
+        #range(inner) -> {
+          stk' = rest.push(inner);
+        },
+        #map(k, v) -> {
+          stk' = rest.push(k).push(v);
+        },
+        #tuple(elems) -> {
+          stk' = rest.concat(elems);
+        },
+        #union(elems) -> {
+          stk' = rest.concat(elems);
+        },
+        #record(fields) -> {
+          stk' = push_fields(rest, fields);
+        },
+        _ -> {
+          stk' = rest;
+        },
+      };
+      hit
+    }
+  }
+}
+
+/// Returns `true` iff [val_ty] disagrees with a concrete `State`-bearing [slot_ty], mirroring
+/// `type_check::state_slot_type_mismatch`.
+///
+/// ## Params
+/// - [val_ty]: Optional static type of the flowing value.
+/// - [slot_ty]: Static type of the target slot.
+///
+/// ## Returns
+/// `true` when [val_ty] conflicts with [slot_ty] on a `State` boundary.
+state_slot_type_mismatch(val_ty: OptZirType, slot_ty: ZirType) -> bool {
+  slot_is_unk = match slot_ty { #unknown -> true, _ -> false };
+  if slot_is_unk { false } else {
+    match val_ty {
+      #none -> false,
+      #some(vt) -> {
+        vt_is_unk = match vt { #unknown -> true, _ -> false };
+        mismatch_concrete = !vt_is_unk
+          && (is_state_value_ty(vt) || is_state_value_ty(slot_ty))
+          && !zir_type_eq(vt, slot_ty);
+        slot_is_union = match slot_ty { #union(_) -> true, _ -> false };
+        unk_into_union = vt_is_unk && slot_is_union && is_state_value_ty(slot_ty);
+        mismatch_concrete || unk_into_union
+      },
+    }
+  }
+}
+
+/// Returns `true` iff any parameter or result type in `(params, results)` (or nested type) is `#unknown`,
+/// mirroring `type_check::fn_sig_has_unknown`.
+///
+/// ## Params
+/// - [params]: Function parameter types.
+/// - [results]: Function result types.
+///
+/// ## Returns
+/// `true` iff `#unknown` occurs anywhere in the signature.
+fn_sig_has_unknown(params: [ZirType], results: [ZirType]) -> bool {
+  loop _step {
+    initial stk = params.concat(results);
+    initial hit = false;
+    while stk.len > 0 && !hit;
+    (rest, cur) = stk.pop() else #empty -> (stk, #unit);
+    match cur {
+      #unknown -> {
+        hit' = true;
+        stk' = rest;
+      },
+      #func(ft_params, ft_results) -> {
+        stk' = rest.concat(ft_params).concat(ft_results);
+      },
+      #array(inner) -> {
+        stk' = rest.push(inner);
+      },
+      #set(inner) -> {
+        stk' = rest.push(inner);
+      },
+      #range(inner) -> {
+        stk' = rest.push(inner);
+      },
+      #map(k, v) -> {
+        stk' = rest.push(k).push(v);
+      },
+      #tuple(elems) -> {
+        stk' = rest.concat(elems);
+      },
+      #union(elems) -> {
+        stk' = rest.concat(elems);
+      },
+      #record(fields) -> {
+        stk' = push_fields(rest, fields);
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+    hit
+  }
+}
+
+/// Marks non-token outputs (`Prim`, `Lambda`, `Const`, `PortCall` data outputs) and `ElseHandler` atom
+/// parameters (`params[0]`) as concrete non-state roots when not already fixed-state, mirroring
+/// `type_check::mark_initial_non_token_origins`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cls_fixed_state]: Initial fixed-state flags per value.
+/// - [cls_concrete_non_state]: Initial concrete non-state flags per value.
+///
+/// ## Returns
+/// Updated `cls_concrete_non_state` boolean table.
+mark_initial_non_token_origins(
+  m: ZirModule,
+  cls_fixed_state: [bool],
+  cls_concrete_non_state: [bool],
+) -> [bool] {
+  empty_v: [ValueId] = [];
+  // Pass 1: mark every non-token node output.
+  c1 = loop nid {
+    initial cur = cls_concrete_non_state;
+    while nid < m.nodes.len;
+    outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    cur' = loop slot {
+      initial inner = cur;
+      while slot < outs.len;
+      ov = get_int(outs, slot, -1);
+      if !get_bool(cls_fixed_state, ov, false) && is_non_token_output(m, nid, slot) {
+        inner' = set_bool(inner, ov, true);
+      };
+      inner
+    };
+    cur
+  };
+  // Pass 2: mark every ElseHandler exception-atom param 0.
+  loop rid {
+    initial cur = c1;
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> default_region();
+    is_eh = match reg.kind { #elseHandler -> true, _ -> false };
+    if is_eh && reg.params.len > 0 {
+      p0 = get_int(reg.params, 0, -1);
+      if !get_bool(cls_fixed_state, p0, false) {
+        cur' = set_bool(cur, p0, true);
+      };
+    };
+    cur
+  }
+}
+
+/// Checks one function signature pair `(xs, ys)` inside [fn_state_types_compatible], pushing nested
+/// `State`-bearing function pairs onto [stk].
+///
+/// ## Params
+/// - [stk]: Active [TypePair] worklist.
+/// - [xs]: Left slot types.
+/// - [ys]: Right slot types.
+///
+/// ## Returns
+/// Pair `(extended_stack, compatible)`.
+local check_fn_sig_lists(stk: [TypePair], xs: [ZirType], ys: [ZirType]) -> ([TypePair], bool) {
+  loop i {
+    initial out = stk;
+    initial ok = true;
+    while i < xs.len && ok;
+    x = xs[i] else #outOfBounds -> #unknown;
+    y = ys[i] else #outOfBounds -> #unknown;
+    if fn_type_has_state(x) || fn_type_has_state(y) {
+      out' = out.push(TypePair(a: x, b: y));
+    } else if (type_has_state(x) || type_has_state(y)) && !zir_type_eq(x, y) {
+      ok' = false;
+    };
+    (out, ok)
+  }
+}
+
+/// Returns `true` iff [a] and [b] have compatible `State`-bearing `#function` signatures, mirroring
+/// `type_check::fn_state_types_compatible`.
+///
+/// ## Params
+/// - [a]: Source `ZirType`.
+/// - [b]: Destination `ZirType`.
+///
+/// ## Returns
+/// `true` iff all `State`-bearing function positions agree.
+fn_state_types_compatible(a: ZirType, b: ZirType) -> bool {
+  loop _step {
+    initial stk: [TypePair] = [TypePair(a:, b:)];
+    initial ok = true;
+    while stk.len > 0 && ok;
+    (rest, p) = stk.pop() else #empty -> (stk, TypePair(a: #unknown, b: #unknown));
+    (nxt, step_ok) = match p.a {
+      #func(fa_params, fa_results) -> match p.b {
+        #func(fb_params, fb_results) -> if fa_params.len != fb_params.len
+          || fa_results.len != fb_results.len { (rest, false) } else {
+          (s1, ok1) = check_fn_sig_lists(rest, fa_params, fb_params);
+          if !ok1 then (s1, false) else check_fn_sig_lists(s1, fa_results, fb_results)
+        },
+        _ -> (rest, false),
+      },
+      #union(_) -> (rest, zir_type_eq(p.a, p.b)),
+      #array(_) -> (rest, zir_type_eq(p.a, p.b)),
+      #set(_) -> (rest, zir_type_eq(p.a, p.b)),
+      #range(_) -> (rest, zir_type_eq(p.a, p.b)),
+      #map(_, _) -> (rest, zir_type_eq(p.a, p.b)),
+      #tuple(_) -> (rest, zir_type_eq(p.a, p.b)),
+      #record(_) -> (rest, zir_type_eq(p.a, p.b)),
+      _ -> (rest, false),
+    };
+    stk' = nxt;
+    ok' = step_ok;
+    ok
+  }
+}

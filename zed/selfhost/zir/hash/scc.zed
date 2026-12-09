@@ -1,0 +1,420 @@
+//! Canonical alpha-invariant tie-breaking for mutually recursive SCCs whose peers stay indistinguishable
+//! under 1-WL body hashing.
+//!
+//! Mirrors `canonicalize_tied_scc`, `build_peer_graph`, `collect_member_dead_edges`,
+//! `build_vertex_edge_list`, `has_any_dead_peer`, and `dead_peer_callee` of `crates/zed-zir/src/hash/scc.rs`
+//! in pure `SyntaxMode::DotAssign`. Each member's ordered live peer calls (`zir.hash.scc_live`) and
+//! canonically fingerprinted dead-call edges (`zir.hash.scc_dead`) form a [PeerGraph] in
+//! $O(k \cdot b \log b)$ time. The graph then goes to the single-cycle canonicalizer (`zir.hash.scc_fast`) or
+//! to the exact individualization-refinement search (`zir.hash.scc_canon`).
+//!
+//! The Rust `round: &mut Vec` out-parameter becomes the returned `#none | #some(round)`, where `#none` means
+//! the caller's round is left unchanged. On an error the Rust code clears the hasher's visited regions before
+//! returning; here the error result carries no hasher, so the caller never sees that state.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc.rs.
+
+import zir.error.{ZirError};
+
+import zir.hash.scc_canon.{canonicalize_nauty_scc};
+
+import zir.hash.scc_dead.{collect_dead_peers};
+
+import zir.hash.scc_dead_scan.{has_any_dead_peer};
+
+import zir.hash.scc_dead_types.{DeadCtx, DeadEdge};
+
+import zir.hash.scc_fast.{try_canonicalize_simple_cycle};
+
+import zir.hash.scc_live.{collect_live_peers};
+
+import zir.hash.scc_types.{
+  EdgeLabel,
+  PeerEdge,
+  PeerGraph,
+  RoundEntry,
+  TiedSccScratch,
+  grow_ints,
+  sort_peer_edges,
+};
+
+import zir.hash.util.{func_body};
+
+import zir.hash_region.{hash_region_tree_peer_neutral};
+
+import zir.hash_region_state.{LiveTag, RegionHasher, clear_visited_regions, region_hasher_keypath_index};
+
+import zir.ir.{ZirModule};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import span.types.{u32_max};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+/// Inputs shared by every member step of [build_peer_graph].
+///
+/// ## Fields
+/// - [module]: Module being hashed.
+/// - [interner]: StringInterner resolving arm atoms.
+/// - [base_ranks]: `FuncId -> base rank` map of the SCC.
+/// - [digests]: Already finalized function digests.
+/// - [fids]: SCC member functions.
+/// - [bodies]: Body region of each member.
+local struct PeerEnv {
+  module: ZirModule,
+  interner: StringInterner,
+  base_ranks: int ->? int,
+  digests: int ->? Digest,
+  fids: [FuncId],
+  bodies: [RegionId],
+}
+
+/// Accumulated peer-graph state of [build_peer_graph].
+///
+/// ## Fields
+/// - [rh]: Region hasher.
+/// - [scratch]: Tied-SCC scratch.
+/// - [out_edges]: Sorted outgoing edges per member built so far.
+/// - [in_edges]: Incoming edges per member (unsorted until the end).
+/// - [single_next]: Sole non-self peer per member, `-1` for none.
+/// - [has_complex_dead]: `true` when any member has a complex dead call.
+local struct PeerBuild {
+  rh: RegionHasher,
+  scratch: TiedSccScratch,
+  out_edges: [[PeerEdge]],
+  in_edges: [[PeerEdge]],
+  single_next: [int],
+  has_complex_dead: bool,
+}
+
+/// Collects the canonical dead-call edges of one SCC member.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::collect_member_dead_edges`. Members without a dead peer call skip
+/// the peer-neutral hash.
+///
+/// ## Params
+/// - [env]: Shared member inputs.
+/// - [b]: Build state after the member's live walk.
+/// - [idx]: SCC vertex of the member.
+/// - [stamp]: Live-walk stamp of the member.
+///
+/// ## Returns
+/// `(build state, dead edges, complex-dead flag)`.
+///
+/// ## Fails
+/// - Any error of `hash_region_tree_peer_neutral` or `collect_dead_peers`.
+local collect_member_dead_edges(env: PeerEnv, b: PeerBuild, idx: int, stamp: int) -> (
+  PeerBuild,
+  [DeadEdge],
+  bool,
+)
+  | #err(ZirError) {
+  body = env.bodies[idx] else #outOfBounds -> -1;
+  self_fid = env.fids[idx] else #outOfBounds -> -1;
+  no_edges: [DeadEdge] = [];
+  (sc, any_dead) = has_any_dead_peer(env.module, body, idx, stamp, b.scratch);
+  if !any_dead { (b with { scratch = sc }, no_edges, false) } else {
+    tag = LiveTag(visited: sc.visited_nodes, stamp:, slots: sc.live_slot);
+    match hash_region_tree_peer_neutral(b.rh, body, env.digests, env.base_ranks, self_fid, tag) {
+      #err(e) -> #err(e),
+      (rh2, _) -> {
+        ctx = DeadCtx(
+          module: env.module,
+          interner: env.interner,
+          hasher: rh2,
+          comp_index: sc.comp_index,
+          visited_nodes: sc.visited_nodes,
+          live_slot: sc.live_slot,
+          self_idx: idx,
+          stamp:,
+        );
+        match collect_dead_peers(ctx, body, sc.dead) {
+          #err(e) -> #err(e),
+          (dead2, edges, complex) -> {
+            b2 = b with { rh = clear_visited_regions(rh2), scratch = sc with { dead = dead2 } };
+            (b2, edges, complex)
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Appends edge `(idx, label)` to row [v] of [rows].
+///
+/// ## Params
+/// - [rows]: Incoming edge rows.
+/// - [v]: Target member.
+/// - [e]: Edge to append.
+///
+/// ## Returns
+/// Updated rows.
+local push_row(rows: [[PeerEdge]], v: int, e: PeerEdge) -> [[PeerEdge]] {
+  no_rows: [[PeerEdge]] = [];
+  no_edges: [PeerEdge] = [];
+  row = rows[v] else #outOfBounds -> no_edges;
+  // Take the row out first so the push does not copy it.
+  emptied = rows.set(v, no_edges) else #outOfBounds -> no_rows;
+  emptied.set(v, row.push(e)) else #outOfBounds -> no_rows
+}
+
+/// Builds the sorted out-edge list of member [idx], records its in-edges, and finds its sole peer.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::build_vertex_edge_list`.
+///
+/// ## Params
+/// - [idx]: SCC vertex.
+/// - [live_calls]: Live peer calls in walk order.
+/// - [dead]: Dead-call edges.
+/// - [in_edges]: Incoming edge rows.
+///
+/// ## Returns
+/// `(sorted out-edges, sole non-self peer or -1, updated in-edge rows)`.
+local build_vertex_edge_list(idx: int, live_calls: [int], dead: [DeadEdge], in_edges: [[PeerEdge]]) -> (
+  [PeerEdge],
+  int,
+  [[PeerEdge]],
+) {
+  // Rust `u32::try_from(slot).unwrap_or(u32::MAX)`.
+  live = loop slot {
+    initial .acc: [PeerEdge] = [];
+    while slot < live_calls.len;
+    p = live_calls[slot] else #outOfBounds -> -1;
+    lbl: EdgeLabel = #live(if slot < u32_max() then slot else u32_max());
+    acc' = acc.push(PeerEdge(target: p, label: lbl));
+  }.acc;
+  all = loop i {
+    initial .acc = live;
+    while i < dead.len;
+    d = dead[i] else #outOfBounds -> DeadEdge(peer: -1, sig: 0, count: 0);
+    acc' = acc.push(PeerEdge(target: d.peer, label: #dead(d.count, d.sig)));
+  }.acc;
+  // Track whether every edge goes to one peer.
+  peers = loop i {
+    initial .sole = -1;
+    initial .multi = false;
+    while i < all.len;
+    p = (all[i] else #outOfBounds -> PeerEdge(target: -1, label: #live(0))).target;
+    if sole < 0 {
+      sole' = p;
+    } else if sole != p {
+      multi' = true;
+    };
+  };
+  sorted = sort_peer_edges(all);
+  rows = loop i {
+    initial .acc = in_edges;
+    while i < sorted.len;
+    e = sorted[i] else #outOfBounds -> PeerEdge(target: -1, label: #live(0));
+    acc' = push_row(acc, e.target, PeerEdge(target: idx, label: e.label));
+  }.acc;
+  (sorted, if peers.multi then -1 else peers.sole, rows)
+}
+
+/// Runs the live walk and dead-edge extraction of member [idx] and adds its edges.
+///
+/// ## Params
+/// - [env]: Shared member inputs.
+/// - [b]: Build state.
+/// - [idx]: SCC vertex of the member.
+///
+/// ## Returns
+/// Updated build state.
+///
+/// ## Fails
+/// - Any error of [collect_member_dead_edges].
+local add_member(env: PeerEnv, b: PeerBuild, idx: int) -> PeerBuild | #err(ZirError) {
+  // The Rust `u64` stamp saturates only after 2^64 members; a plain increment matches it.
+  stamp = b.scratch.next_stamp + 1;
+  body = env.bodies[idx] else #outOfBounds -> -1;
+  kpi = region_hasher_keypath_index(b.rh);
+  sc0 = b.scratch with { next_stamp = stamp };
+  (sc1, live_calls) = collect_live_peers(env.module, env.interner, kpi, sc0, idx, stamp, body);
+  match collect_member_dead_edges(env, b with { scratch = sc1 }, idx, stamp) {
+    #err(e) -> #err(e),
+    (b2, dead, complex) -> {
+      (edges_u, sole, rows) = build_vertex_edge_list(idx, live_calls, dead, b2.in_edges);
+      b2 with {
+        out_edges = b2.out_edges.push(edges_u),
+        in_edges = rows,
+        single_next = b2.single_next.push(sole),
+        has_complex_dead = b2.has_complex_dead || complex,
+      }
+    },
+  }
+}
+
+/// Builds the [PeerGraph] of the SCC members [comp].
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::build_peer_graph`. The `comp_index` entries added for the members
+/// are removed again before returning.
+///
+/// ## Params
+/// - [module]: Module being hashed.
+/// - [interner]: StringInterner resolving arm atoms.
+/// - [comp]: SCC member functions.
+/// - [base_ranks]: `FuncId -> base rank` map of the SCC.
+/// - [rh]: Region hasher.
+/// - [digests]: Already finalized function digests.
+/// - [scratch]: Tied-SCC scratch.
+///
+/// ## Returns
+/// `(hasher, scratch, peer graph)`.
+///
+/// ## Fails
+/// - `#funcOutOfBounds` for an invalid member, or any error of [add_member].
+local build_peer_graph(
+  module: ZirModule,
+  interner: StringInterner,
+  comp: [FuncId],
+  base_ranks: int ->? int,
+  rh: RegionHasher,
+  digests: int ->? Digest,
+  scratch: TiedSccScratch,
+) -> (RegionHasher, TiedSccScratch, PeerGraph) | #err(ZirError) {
+  k = comp.len;
+  no_edge_rows: [[PeerEdge]] = [];
+  no_edges: [PeerEdge] = [];
+  // Resolve bodies and ranks, and index the members.
+  meta = loop idx {
+    initial .bodies: [RegionId] = [];
+    initial .ranks: [int] = [];
+    initial .ci = scratch.comp_index;
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .ok = true;
+    while ok && idx < k;
+    fid = comp[idx] else #outOfBounds -> -1;
+    match func_body(module, fid) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = #some(e);
+      },
+      body -> {
+        bodies' = bodies.push(body);
+        ranks' = ranks.push(base_ranks.get(fid) else #notFound -> 0);
+        ci' = ci.set(fid, idx);
+      },
+    }
+  };
+  match meta.err_v {
+    #some(e) -> #err(e),
+    #none -> {
+      env = PeerEnv(module:, interner:, base_ranks:, digests:, fids: comp, bodies: meta.bodies);
+      in0 = loop i {
+        initial .acc = no_edge_rows;
+        while i < k;
+        acc' = acc.push(no_edges);
+      }.acc;
+      start = PeerBuild(
+        rh:,
+        scratch: scratch with { comp_index = meta.ci },
+        out_edges: no_edge_rows,
+        in_edges: in0,
+        single_next: [],
+        has_complex_dead: false,
+      );
+      st = loop idx {
+        initial .b = start;
+        initial .err_v: #none | #some(ZirError) = #none;
+        initial .ok = true;
+        while ok && idx < k;
+        match add_member(env, b, idx) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = #some(e);
+          },
+          b2 -> {
+            b' = b2;
+          },
+        }
+      };
+      match st.err_v { #some(e) -> #err(e), #none -> finish_peer_graph(env, st.b, meta.ranks) }
+    },
+  }
+}
+
+/// Sorts the in-edge rows, removes the members from `comp_index`, and assembles the [PeerGraph].
+///
+/// ## Params
+/// - [env]: Shared member inputs.
+/// - [b]: Final build state.
+/// - [ranks]: Base rank per member.
+///
+/// ## Returns
+/// `(hasher, scratch, peer graph)`.
+local finish_peer_graph(env: PeerEnv, b: PeerBuild, ranks: [int]) -> (
+  RegionHasher,
+  TiedSccScratch,
+  PeerGraph,
+) {
+  no_edges: [PeerEdge] = [];
+  ins = loop i {
+    initial .acc: [[PeerEdge]] = [];
+    while i < b.in_edges.len;
+    acc' = acc.push(sort_peer_edges(b.in_edges[i] else #outOfBounds -> no_edges));
+  }.acc;
+  ci = loop i {
+    initial .acc = b.scratch.comp_index;
+    while i < env.fids.len;
+    acc' = acc.remove(env.fids[i] else #outOfBounds -> -1);
+  }.acc;
+  graph = PeerGraph(
+    fids: env.fids,
+    bodies: env.bodies,
+    base_ranks: ranks,
+    single_next: b.single_next,
+    out_edges: b.out_edges,
+    in_edges: ins,
+    has_complex_dead: b.has_complex_dead,
+  );
+  (b.rh, b.scratch with { comp_index = ci }, graph)
+}
+
+/// Computes exact alpha-invariant canonical digests for every member of a tied SCC.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc.rs::canonicalize_tied_scc`. The scratch tables grow to the module
+/// size first; the peer graph then goes to the single-cycle path or to the exact search.
+///
+/// ## Params
+/// - [module]: Module being hashed.
+/// - [interner]: StringInterner resolving arm atoms.
+/// - [comp]: SCC member functions.
+/// - [base_ranks]: `FuncId -> base rank` map of the SCC.
+/// - [rh]: Region hasher.
+/// - [digests]: Already finalized function digests.
+/// - [scratch]: Tied-SCC scratch, reused across SCCs.
+///
+/// ## Returns
+/// `(hasher, scratch, new round sorted by digest, or #none to keep the caller's round)`.
+///
+/// ## Fails
+/// - Any error of peer-graph construction or body hashing.
+canonicalize_tied_scc(
+  module: ZirModule,
+  interner: StringInterner,
+  comp: [FuncId],
+  base_ranks: int ->? int,
+  rh: RegionHasher,
+  digests: int ->? Digest,
+  scratch: TiedSccScratch,
+) -> (RegionHasher, TiedSccScratch, #none | #some([RoundEntry])) | #err(ZirError) {
+  sc = scratch with {
+    visited_nodes = grow_ints(scratch.visited_nodes, module.nodes.len, 0),
+    live_slot = grow_ints(scratch.live_slot, module.nodes.len, 0),
+    visited_regions = grow_ints(scratch.visited_regions, module.regions.len, 0),
+  };
+  match build_peer_graph(module, interner, comp, base_ranks, rh, digests, sc) {
+    #err(e) -> #err(e),
+    (rh1, sc1, graph) -> match try_canonicalize_simple_cycle(graph, rh1, digests, sc1) {
+      #err(e) -> #err(e),
+      (rh2, #some(round)) -> (rh2, sc1, #some(round)),
+      (rh2, #none) -> match canonicalize_nauty_scc(graph, rh2, digests, sc1) {
+        #err(e) -> #err(e),
+        (rh3, round) -> (rh3, sc1, round),
+      },
+    },
+  }
+}

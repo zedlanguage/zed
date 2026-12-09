@@ -1,0 +1,67 @@
+//! Stage 1 of contification: lambda discovery, liveness, region hierarchy, monotone `O(V + E)` closure value
+//! flow, escape detection, and saturated tail-call classification.
+//!
+//! Mirrors: crates/zed-zir/src/contify_flow.rs (`analyze_flow`). `ValFlow` and `FlowAnalysis` live in
+//! `zir.contify_types`, the use graph in `zir.contify_flow_uses`, and the solver in `zir.contify_flow_state`
+//! and `zir.contify_flow_prop`.
+
+import zir.contify_flow_prop.{flow_state_solve};
+
+import zir.contify_flow_state.{flow_state_new};
+
+import zir.contify_flow_uses.{build_value_uses};
+
+import zir.contify_hierarchy.{build_region_hierarchy, classify_calls, discover_lambdas};
+
+import zir.contify_types.{FlowAnalysis};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_liveness.{analyze_liveness};
+
+/// Runs Stage 1 discovery, liveness, region hierarchy with LCA table, and monotone value-flow analysis.
+///
+/// Mirrors `contify_flow::analyze_flow`.
+///
+/// ## Params
+/// - [m]: Validated source module.
+///
+/// ## Returns
+/// Complete [FlowAnalysis], or the first `#err(ZirError)` from discovery, liveness, or the hierarchy.
+analyze_flow(m: ZirModule) -> FlowAnalysis | #err(ZirError) {
+  match discover_lambdas(m) {
+    #err(e) -> #err(e),
+    (lambdas, lambda_by_node) -> match analyze_liveness(m) {
+      #err(e) -> #err(e),
+      liveness -> match build_region_hierarchy(m, lambda_by_node, liveness) {
+        #err(e) -> #err(e),
+        hierarchy -> if lambdas.len == 0 {
+          FlowAnalysis(
+            hierarchy:,
+            liveness:,
+            lambdas:,
+            lambda_by_node:,
+            val_flow: [],
+            skip_reason: [],
+            tail_calls: [],
+          )
+        } else {
+          uses = build_value_uses(m);
+          state = flow_state_solve(flow_state_new(m, lambdas, uses), m, lambdas, lambda_by_node, uses);
+          (skip_reason, tail_calls) = classify_calls(m, hierarchy, lambdas, state.val_flow, state.escaped);
+          FlowAnalysis(
+            hierarchy:,
+            liveness:,
+            lambdas:,
+            lambda_by_node:,
+            val_flow: state.val_flow,
+            skip_reason:,
+            tail_calls:,
+          )
+        },
+      },
+    },
+  }
+}

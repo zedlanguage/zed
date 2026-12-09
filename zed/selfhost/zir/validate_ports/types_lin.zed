@@ -1,0 +1,331 @@
+//! Linearity-checking context, region accumulators, and child-region token projection helpers split from
+//! `crates/zed-zir/src/validate_ports.rs` and `crates/zed-zir/src/validate_ports/linearity.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports.rs, crates/zed-zir/src/validate_ports/linearity.rs.
+
+import zir.validate_ports.state_graph.{CallableIndex};
+
+import zir.validate_ports.state_graph_ext.{canon_val};
+
+import zir.validate_ports.tokens.{
+  LinearToken,
+  TokenSet,
+  TokenSummary,
+  linear_token_error_val,
+  linear_token_from_key,
+  token_set_empty,
+  token_set_insert,
+};
+
+import zir.validate_ports.types.{
+  CallableSummary,
+  MSG_ALIAS_CHILD,
+  PolyViolTable,
+  PortViolation,
+  poly_viol_table_set_if_absent,
+  port_err,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+/// Read-only linearity-checking context threaded across node checks, mirroring `validate_ports::LinCtx`.
+///
+/// ## Fields
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Built [CallableIndex](state_graph.zed).
+/// - [summaries]: Completed callable summaries (`callable_idx -> CallableSummary`).
+/// - [state]: Materialized fixed-state flags per `ValueId`.
+/// - [val_poly]: Assigned SCC polymorphic slot per `ValueId` (`-1` if none).
+/// - [rid]: Current enclosing `RegionId`.
+/// - [nid]: Current `NodeId` under inspection.
+struct LinCtx {
+  m: ZirModule,
+  idx: CallableIndex,
+  summaries: Map(int, CallableSummary),
+  state: [bool],
+  val_poly: [int],
+  rid: RegionId,
+  nid: NodeId,
+}
+
+/// Mutable fixed-state and polymorphic token accumulators for one region, mirroring `linearity::RegionAccum`.
+///
+/// ## Fields
+/// - [consumed_fixed]: Fixed-state [TokenSet](tokens.zed) consumed in the region.
+/// - [returned_fixed]: Fixed-state [TokenSet](tokens.zed) returned from the region.
+/// - [consumed_poly]: Polymorphic [TokenSet](tokens.zed) consumed in the region.
+/// - [returned_poly]: Polymorphic [TokenSet](tokens.zed) returned from the region.
+struct RegionAccum {
+  consumed_fixed: TokenSet,
+  returned_fixed: TokenSet,
+  consumed_poly: TokenSet,
+  returned_poly: TokenSet,
+}
+
+/// Constructs an empty [RegionAccum].
+///
+/// ## Returns
+/// Fresh [RegionAccum] with empty token sets.
+region_accum_empty() -> RegionAccum = RegionAccum(
+  consumed_fixed: token_set_empty(),
+  returned_fixed: token_set_empty(),
+  consumed_poly: token_set_empty(),
+  returned_poly: token_set_empty(),
+);
+
+/// Builds a `#portStateViolation` error at [c]'s active `(rid, nid)`, mirroring `LinCtx::err`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx].
+/// - [value]: Offending `ValueId`.
+/// - [reason]: Diagnostic reason string.
+///
+/// ## Returns
+/// Constructed `ZirError`.
+lin_ctx_err(c: LinCtx, value: ValueId, reason: Utf8String) -> ZirError = port_err(
+  c.rid,
+  c.nid,
+  value,
+  reason,
+);
+
+/// Consumes a single fixed-state [tok] into [consumed], failing with [reason] if already present, mirroring
+/// `LinCtx::consume`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx].
+/// - [consumed]: Owned [TokenSet](tokens.zed).
+/// - [tok]: [LinearToken](tokens.zed) to consume.
+/// - [err_val]: Blame `ValueId` for diagnostics.
+/// - [reason]: Diagnostic message string.
+///
+/// ## Returns
+/// `#ok(updated_set)` or `#err(ZirError)`.
+lin_ctx_consume(c: LinCtx, consumed: TokenSet, tok: LinearToken, err_val: ValueId, reason: Utf8String) -> #ok(
+  TokenSet,
+)
+  | #err(ZirError) {
+  (next_set, inserted) = token_set_insert(consumed, tok);
+  if inserted then #ok(next_set) else #err(lin_ctx_err(c, err_val, reason))
+}
+
+/// Consumes every token in [toks] into [consumed] via small-to-large merging, failing on duplicate, mirroring
+/// `LinCtx::consume_all`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx].
+/// - [consumed]: Owned accumulator [TokenSet](tokens.zed).
+/// - [toks]: Incoming [TokenSet](tokens.zed) to consume.
+/// - [reason]: Diagnostic message on conflict.
+///
+/// ## Returns
+/// `#ok(merged_set)` or `#err(ZirError)`.
+lin_ctx_consume_all(c: LinCtx, consumed: TokenSet, toks: TokenSet, reason: Utf8String) -> #ok(TokenSet)
+  | #err(ZirError) {
+  if consumed.len() == 0 { #ok(toks) } else if toks.len() == 0 { #ok(consumed) } else {
+    (big, small) = if toks.len() > consumed.len() then (toks, consumed) else (consumed, toks);
+    ks = small.keys();
+    res = loop i {
+      initial cur = big;
+      initial err: #none | #some(ZirError) = #none;
+      while i < ks.len && match err { #none -> true, _ -> false };
+      k = get_int(ks, i, 0);
+      tok = linear_token_from_key(k);
+      match lin_ctx_consume(c, cur, tok, linear_token_error_val(tok), reason) {
+        #ok(nxt) -> {
+          cur' = nxt;
+        },
+        #err(e) -> {
+          err' = #some(e);
+        },
+      };
+      (cur, err)
+    };
+    (final_set, err_opt) = res;
+    match err_opt { #some(e) -> #err(e), #none -> #ok(final_set) }
+  }
+}
+
+/// Records a deferred polymorphic violation for [v]'s slot if unset, mirroring `LinCtx::record_poly_viol`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx].
+/// - [poly_viols]: Owned [PolyViolTable](types.zed).
+/// - [v]: Blame `ValueId`.
+/// - [reason]: Diagnostic reason string.
+///
+/// ## Returns
+/// Updated [PolyViolTable](types.zed).
+lin_ctx_record_poly_viol(
+  c: LinCtx,
+  poly_viols: PolyViolTable,
+  v: ValueId,
+  reason: Utf8String,
+) -> PolyViolTable {
+  pk = get_int(c.val_poly, v, -1);
+  if pk < 0 { poly_viols } else {
+    poly_viol_table_set_if_absent(
+      poly_viols,
+      pk,
+      PortViolation(region: c.rid, node: c.nid, value: v, reason:),
+    )
+  }
+}
+
+/// Consumes canonical polymorphic value [v] into [consumed], recording a violation on duplicate, mirroring
+/// `LinCtx::consume_poly`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx].
+/// - [consumed]: Owned polymorphic [TokenSet](tokens.zed).
+/// - [poly_viols]: Owned [PolyViolTable](types.zed).
+/// - [v]: Polymorphic `ValueId` to consume.
+/// - [reason]: Diagnostic message on duplicate.
+///
+/// ## Returns
+/// Pair `(updated_consumed, updated_poly_viols)`.
+lin_ctx_consume_poly(
+  c: LinCtx,
+  consumed: TokenSet,
+  poly_viols: PolyViolTable,
+  v: ValueId,
+  reason: Utf8String,
+) -> (TokenSet, PolyViolTable) {
+  (nxt, inserted) = token_set_insert(consumed, #val(canon_val(c.m, v)));
+  if inserted { (nxt, poly_viols) } else { (nxt, lin_ctx_record_poly_viol(c, poly_viols, v, reason)) }
+}
+
+/// Consumes every token in [toks] into polymorphic [consumed], recording deferred violations on duplicates,
+/// mirroring `LinCtx::consume_poly_all`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx].
+/// - [consumed]: Owned polymorphic [TokenSet](tokens.zed).
+/// - [toks]: Incoming polymorphic [TokenSet](tokens.zed).
+/// - [poly_viols]: Owned [PolyViolTable](types.zed).
+/// - [reason]: Diagnostic message on duplicate.
+///
+/// ## Returns
+/// Pair `(merged_consumed, updated_poly_viols)`.
+lin_ctx_consume_poly_all(
+  c: LinCtx,
+  consumed: TokenSet,
+  toks: TokenSet,
+  poly_viols: PolyViolTable,
+  reason: Utf8String,
+) -> (TokenSet, PolyViolTable) {
+  if consumed.len() == 0 { (toks, poly_viols) } else if toks.len() == 0 { (consumed, poly_viols) } else {
+    (big, small) = if toks.len() > consumed.len() then (toks, consumed) else (consumed, toks);
+    ks = small.keys();
+    loop i {
+      initial cur = big;
+      initial pv = poly_viols;
+      while i < ks.len;
+      k = get_int(ks, i, 0);
+      tok = linear_token_from_key(k);
+      (nxt, inserted) = token_set_insert(cur, tok);
+      cur' = nxt;
+      if !inserted {
+        pv' = match tok { #val(v) -> lin_ctx_record_poly_viol(c, pv, v, reason), #rootPort(_) -> pv };
+      };
+      (cur, pv)
+    }
+  }
+}
+
+/// Projects a child region's fixed-state [TokenSummary](tokens.zed) onto forwarded inputs [fwd] starting at
+/// param offset [off], mirroring `linearity::child_used_owned`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx].
+/// - [s]: Child region fixed [TokenSummary](tokens.zed).
+/// - [include_ret]: When `true`, returned tokens are merged into used tokens as well.
+/// - [fwd]: Forwarded outer input values.
+/// - [off]: Leading child parameter offset (`1` for `#elseHandler`, `0` otherwise).
+///
+/// ## Returns
+/// `#ok(used_tokens)` or `#err(ZirError)`.
+child_used_owned(c: LinCtx, s: TokenSummary, include_ret: bool, fwd: [ValueId], off: int) -> #ok(TokenSet)
+  | #err(ZirError) {
+  u1_res = if include_ret {
+    lin_ctx_consume_all(c, s.consumed_outer, s.returned_outer, MSG_ALIAS_CHILD)
+  } else { #ok(s.consumed_outer) };
+  match u1_res {
+    #err(e) -> #err(e),
+    #ok(used0) -> {
+      pidxs = if include_ret { s.consumed_param_indices.concat(s.returned_param_indices) } else {
+        s.consumed_param_indices
+      };
+      res = loop i {
+        initial used = used0;
+        initial err: #none | #some(ZirError) = #none;
+        while i < pidxs.len && match err { #none -> true, _ -> false };
+        pidx = get_int(pidxs, i, -1);
+        k = pidx - off;
+        if k >= 0 && k < fwd.len {
+          fv = get_int(fwd, k, -1);
+          match lin_ctx_consume(c, used, #val(canon_val(c.m, fv)), fv, MSG_ALIAS_CHILD) {
+            #ok(nxt) -> {
+              used' = nxt;
+            },
+            #err(e) -> {
+              err' = #some(e);
+            },
+          };
+        };
+        (used, err)
+      };
+      (used_f, err_opt) = res;
+      match err_opt { #some(e) -> #err(e), #none -> #ok(used_f) }
+    },
+  }
+}
+
+/// Projects a child region's polymorphic [TokenSummary](tokens.zed) onto forwarded inputs [fwd] starting at
+/// param offset [off], mirroring `linearity::child_used_poly_owned`.
+///
+/// ## Params
+/// - [c]: Active [LinCtx].
+/// - [s]: Child region polymorphic [TokenSummary](tokens.zed).
+/// - [include_ret]: When `true`, returned tokens are merged into used tokens as well.
+/// - [fwd]: Forwarded outer input values.
+/// - [off]: Leading child parameter offset.
+/// - [poly_viols]: Owned [PolyViolTable](types.zed).
+///
+/// ## Returns
+/// Pair `(used_tokens, updated_poly_viols)`.
+child_used_poly_owned(
+  c: LinCtx,
+  s: TokenSummary,
+  include_ret: bool,
+  fwd: [ValueId],
+  off: int,
+  poly_viols: PolyViolTable,
+) -> (TokenSet, PolyViolTable) {
+  (used0, pv0) = if include_ret {
+    lin_ctx_consume_poly_all(c, s.consumed_outer, s.returned_outer, poly_viols, MSG_ALIAS_CHILD)
+  } else { (s.consumed_outer, poly_viols) };
+  pidxs = if include_ret { s.consumed_param_indices.concat(s.returned_param_indices) } else {
+    s.consumed_param_indices
+  };
+  loop i {
+    initial used = used0;
+    initial pv = pv0;
+    while i < pidxs.len;
+    pidx = get_int(pidxs, i, -1);
+    k = pidx - off;
+    if k >= 0 && k < fwd.len {
+      fv = get_int(fwd, k, -1);
+      (u2, pv2) = lin_ctx_consume_poly(c, used, pv, fv, MSG_ALIAS_CHILD);
+      used' = u2;
+      pv' = pv2;
+    };
+    (used, pv)
+  }
+}

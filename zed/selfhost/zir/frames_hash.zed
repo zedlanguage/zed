@@ -1,0 +1,240 @@
+//! Iterative α-invariant framed BLAKE3-256 content addressing for [FrameWindowPlan] and lowered RVSDG
+//! frame-window bundles (`Domain::Zir`).
+//!
+//! Mirrors `crates/zed-zir/src/frames_hash.rs` 1-to-1 in pure `SyntaxMode::DotAssign`. All debug variable
+//! names and source spans are excluded so renaming binders or interning symbols in a different order yields
+//! bit-identical 32-byte digests.
+//!
+//! Mirrors: crates/zed-zir/src/frames_hash.rs
+
+import zir.frames.{
+  FrameAccessSite,
+  FrameVarWindowSpec,
+  FrameWindowPlan,
+  frame_access_kind_tag,
+  frame_bounds_proof_tag,
+};
+
+import zir.hash_facts_core.{hash_type};
+
+import zir.theta.{ThetaRetentionSpec, ThetaStepCountSpec, theta_retention_tag, theta_step_count_tag};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import intern.interner.{StringInterner};
+
+import span.types.{span_synthetic};
+
+import zir.ir_ids.{FuncId};
+
+/// Domain-separation version tag for [FrameWindowPlan] BLAKE3 digests.
+///
+/// Mirrors `frames_hash::FRAME_PLAN_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.zir.frame_window_plan.v1"`.
+frame_plan_hash_tag() -> Utf8String {
+  "zed.zir.frame_window_plan.v1"
+}
+
+/// Domain-separation version tag for lowered frame-window bundle BLAKE3 digests.
+///
+/// Mirrors `frames_hash::FRAME_LOWER_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.zir.frame_window_lower.v1"`.
+frame_lower_hash_tag() -> Utf8String {
+  "zed.zir.frame_window_lower.v1"
+}
+
+/// Writes boolean [b] as an unsigned byte (`0` or `1`) into [h].
+///
+/// Matches Rust `h.write_u8(u8::from(b))`.
+///
+/// ## Params
+/// - [h]: Structured hasher.
+/// - [b]: Boolean flag.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+local write_bool_u8(h: FramedHasher, b: bool) -> FramedHasher {
+  h.write_u8(if b then 1 else 0)
+}
+
+/// Writes an optional `u32` via framed option framing (`write_option(..., write_u32)`).
+///
+/// ## Params
+/// - [h]: Structured hasher.
+/// - [opt]: Optional 32-bit unsigned integer.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+local write_opt_u32(h: FramedHasher, opt: #none | #some(int)) -> FramedHasher {
+  match opt {
+    #none -> h.write_option(false, hn -> hn),
+    #some(b) -> h.write_option(true, hh -> hh.write_u32(b)),
+  }
+}
+
+/// Writes [ret] tag and optional finite window capacity into [h].
+///
+/// Mirrors `frames_hash::write_retention`.
+///
+/// ## Params
+/// - [h]: Structured hasher.
+/// - [ret]: Retention specification.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+local write_retention(h: FramedHasher, ret: ThetaRetentionSpec) -> FramedHasher {
+  h1 = h.write_u8(theta_retention_tag(ret));
+  match ret {
+    #inPlaceZero -> h1,
+    #fullHistory -> h1,
+    #fixedRing(k) -> h1.write_u32(k),
+    #boundedHistory(k) -> h1.write_u32(k),
+  }
+}
+
+/// Writes [sc] tag and payload fields into [h].
+///
+/// Mirrors `frames_hash::write_step_count`.
+///
+/// ## Params
+/// - [h]: Structured hasher.
+/// - [sc]: Loop step-count specification.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+local write_step_count(h: FramedHasher, sc: ThetaStepCountSpec) -> FramedHasher {
+  h1 = h.write_u8(theta_step_count_tag(sc));
+  match sc {
+    #exactConst(c) -> h1.write_u64(c),
+    #presburgerSymbolic(min_steps, has_ub) -> write_bool_u8(h1.write_u64(min_steps), has_ub),
+    #domainLen(min_steps) -> h1.write_u64(min_steps),
+    #runtimeTested(min_steps) -> h1.write_u64(min_steps),
+  }
+}
+
+/// Writes one [FrameVarWindowSpec] into [h] (omitting `debug_name`).
+///
+/// Mirrors `frames_hash::write_var_window`.
+///
+/// ## Params
+/// - [h]: Structured hasher.
+/// - [vspec]: Per-variable retention-window specification.
+/// - [interner]: String interner resolving symbol names inside `vspec.ty`.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+local write_var_window(h: FramedHasher, vspec: FrameVarWindowSpec, interner: StringInterner) -> FramedHasher {
+  h1 = hash_type(h.write_u32(vspec.slot), vspec.ty, interner);
+  h2 = write_bool_u8(h1, vspec.local_var).write_u32(vspec.max_lookback);
+  h3 = write_retention(h2, vspec.retention).write_u32(vspec.sentinel_depth);
+  write_bool_u8(h3, vspec.may_carry_skipped_sentinel)
+}
+
+/// Writes one [FrameAccessSite] into [h] (omitting `span`).
+///
+/// Mirrors `frames_hash::write_access_site`.
+///
+/// ## Params
+/// - [h]: Structured hasher.
+/// - [site]: Planned frame-window access site.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+local write_access_site(h: FramedHasher, site: FrameAccessSite) -> FramedHasher {
+  h1 = h.write_u32(site.var_slot).write_u8(frame_access_kind_tag(site.kind));
+  h2 = match site.kind {
+    #relativeLookback(dist) -> h1.write_u32(dist),
+    #absoluteIndex(gen_index) -> h1.write_u64(gen_index),
+    #sliceLastK(k) -> h1.write_u32(k),
+    #dynamicLookback(max_window) -> h1.write_u64(max_window),
+  };
+  h2.write_u8(frame_bounds_proof_tag(site.bounds)).write_u64(site.min_step_at_site)
+}
+
+/// Computes the α-invariant framed BLAKE3-256 digest of [plan] under `Domain::Zir`.
+///
+/// Mirrors `crates/zed-zir/src/frames_hash.rs::compute_frame_window_digest` byte-for-byte.
+///
+/// ## Params
+/// - [plan]: Frame-window plan to hash.
+/// - [interner]: String interner resolving type symbol names.
+///
+/// ## Returns
+/// 32-byte BLAKE3-256 [Digest].
+compute_frame_window_digest(plan: FrameWindowPlan, interner: StringInterner) -> Digest {
+  // Start with domain tag, step count, demanded bound, and break-checkpoint flag.
+  h0 = hasher_new(#zir).write_str(frame_plan_hash_tag());
+  h_sc = write_opt_u32(write_step_count(h0, plan.step_count), plan.demanded_bound);
+  h1 = write_bool_u8(h_sc, plan.has_break_checkpoints);
+  // Hash every variable window specification in canonical slot order.
+  def_v = FrameVarWindowSpec(
+    slot: 0,
+    ty: #unknown,
+    local_var: false,
+    max_lookback: 0,
+    retention: #inPlaceZero,
+    sentinel_depth: 0,
+    may_carry_skipped_sentinel: false,
+    debug_name: #none,
+  );
+  h2 = loop i {
+    initial .cur = h1.write_u64(plan.vars.len);
+    while i < plan.vars.len;
+    vspec = plan.vars[i] else #outOfBounds -> def_v;
+    cur' = write_var_window(cur, vspec, interner);
+  }.cur;
+  // Hash every access site in declaration order.
+  def_s = FrameAccessSite(
+    var_slot: 0,
+    kind: #absoluteIndex(0),
+    bounds: #runtimeGuarded,
+    min_step_at_site: 0,
+    span: span_synthetic(),
+  );
+  h3 = loop i {
+    initial .cur = h2.write_u64(plan.access_sites.len);
+    while i < plan.access_sites.len;
+    site = plan.access_sites[i] else #outOfBounds -> def_s;
+    cur' = write_access_site(cur, site);
+  }.cur;
+  h3.finish
+}
+
+/// Computes the deterministic framed BLAKE3-256 digest of a lowered RVSDG frame-window bundle combining
+/// [plan_digest], emitted function handles, and the α-invariant [module_digest].
+///
+/// Mirrors `crates/zed-zir/src/frames_hash.rs::compute_frame_lowered_digest` byte-for-byte.
+///
+/// ## Params
+/// - [plan_digest]: Digest of the underlying [FrameWindowPlan].
+/// - [step_fn]: Emitted step driver `FuncId`.
+/// - [access_fns]: Emitted per-site accessor `FuncId`s.
+/// - [snapshot_fn]: Emitted bounded trailing-slice `FuncId`.
+/// - [module_digest]: α-invariant digest of the emitted `ZirModule`.
+///
+/// ## Returns
+/// 32-byte BLAKE3-256 [Digest].
+compute_frame_lowered_digest(
+  plan_digest: Digest,
+  step_fn: FuncId,
+  access_fns: [FuncId],
+  snapshot_fn: FuncId,
+  module_digest: Digest,
+) -> Digest {
+  h0 = hasher_new(#zir).write_str(frame_lower_hash_tag());
+  h1 = h0.write_bytes(plan_digest.bytes).write_u32(step_fn);
+  h2 = loop i {
+    initial .cur = h1.write_u64(access_fns.len);
+    while i < access_fns.len;
+    fid = access_fns[i] else #outOfBounds -> 0;
+    cur' = cur.write_u32(fid);
+  }.cur;
+  h3 = h2.write_u32(snapshot_fn).write_bytes(module_digest.bytes);
+  h3.finish
+}

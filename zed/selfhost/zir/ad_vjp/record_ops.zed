@@ -1,0 +1,305 @@
+//! Reverse-mode structural record adjoints (`RecordMake`, `RecordGet`, `RecordWith`)
+//! (`zed/selfhost/zir/ad_vjp/record_ops.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/record_ops.rs 1-to-1.
+
+import zir.ad_jvp.shared.{is_differentiable_zir_type};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import intern.interner.{SymId, sym_id};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ad_vjp.builder.{vb_emit_prim_ty, vb_expect_1, vb_expect_2};
+
+import zir.ad_jvp.zero.{lookup_const_val};
+
+import zir.ad_vjp.cotan.{
+  CotanMap,
+  cotan_is_zero_or_unit,
+  cotan_map_add_contrib,
+  cotan_map_get_with_ty,
+  cotan_type_for,
+  materialize_cotan,
+};
+
+import zir.ad_vjp.op_ctx.{PrimVjpCtx, VjpCotanRes};
+
+import zir.ad_vjp.state.{VjpState, vjp_orig_ty};
+
+import zir.ad_vjp.types.{MalformedOpErr, VjpError, vjp_config_not_diff_atom};
+
+import zir.ad_vjp.zero_emit.{emit_zero_for_type};
+
+/// Result of extracting an interned record key `SymId` or returning [VjpError].
+///
+/// ## Variants
+/// - [#ok]: interned field `SymId`.
+/// - [#err]: `#malformedOperand` error when key is not a constant atom.
+type RecKeyRes = #ok(SymId) | #err(VjpError);
+
+/// Emits reverse-mode cotangent propagation for `RecordMake(k0, v0, k1, v1, ...)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [PrimVjpCtx].
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
+emit_record_make_vjp(st: VjpState, ctx: PrimVjpCtx, cotans: CotanMap) -> VjpCotanRes = if ctx.orig_inputs.len
+  mod 2
+  != 0 {
+  #err(
+    #malformedOperand(
+      MalformedOpErr(node: ctx.orig_nid, reason: "RecordMake expects alternating (key, value) pairs"),
+    ),
+  )
+} else {
+  got = cotan_map_get_with_ty(cotans, st, ctx.orig_out, ctx.orig_out_fact.ty);
+  if cotan_is_zero_or_unit(got[0]) {
+    st1 = st with { stats = st.stats with { zero_cotangents_elided = st.stats.zero_cotangents_elided + 1 } };
+    #ok((st1, cotans))
+  } else {
+    rec_ty = got[1];
+    mat = materialize_cotan(st.builder, ctx.rcx.rev_rid, got[0], rec_ty, ctx.span);
+    uv = mat.val;
+    res = loop {
+      initial idx = 0;
+      initial .cur_st = st with { builder = mat.b };
+      initial .cur_c = cotans;
+      initial .err_hit = false;
+      initial .err_val: VjpError = #invalidCheckpointBudget(0);
+      while idx + 1 < ctx.orig_inputs.len && !err_hit;
+      orig_k = ctx.orig_inputs[idx] else #outOfBounds -> 0;
+      orig_v = ctx.orig_inputs[idx + 1] else #outOfBounds -> 0;
+      match extract_record_key_sym(cur_st, orig_k, ctx.orig_nid) {
+        #err(e) -> {
+          err_hit' = true;
+          err_val' = e;
+        },
+        #ok(key_sym) -> {
+          orig_v_ty = vjp_orig_ty(cur_st, orig_v);
+          step = if is_differentiable_zir_type(orig_v_ty) {
+            f_ty = find_record_field_ty(cur_st, rec_ty, key_sym, orig_v_ty);
+            proj = vb_emit_prim_ty(
+              cur_st.builder,
+              ctx.rcx.rev_rid,
+              #recordGet(key_sym),
+              [uv],
+              f_ty,
+              ctx.span,
+            );
+            cotan_map_add_contrib(
+              cur_c,
+              cur_st with { builder = proj.b },
+              ctx.rcx.rev_rid,
+              orig_v,
+              #val(proj.val),
+              f_ty,
+              ctx.span,
+            )
+          } else {
+            // Discrete field contributes no reverse gradient.
+            (cur_st, cur_c)
+          };
+          cur_st' = step[0];
+          cur_c' = step[1];
+        },
+      };
+      idx' = idx + 2;
+    };
+    if res.err_hit then #err(res.err_val) else #ok((res.cur_st, res.cur_c))
+  }
+};
+
+/// Replaces the field type matching [sym] inside a `#record` [ZirType].
+///
+/// ## Params
+/// - [rec_cty]: candidate record [ZirType].
+/// - [sym]: field `SymId` to update.
+/// - [f_cty]: replacement field [ZirType].
+///
+/// ## Returns
+/// Updated [ZirType] with field [sym] set to [f_cty].
+local replace_record_field_ty(rec_cty: ZirType, sym: SymId, f_cty: ZirType) -> ZirType = match rec_cty {
+  #record(fs) -> #record(
+    loop i {
+      initial .out: [ZirRecordField] = [];
+      while i < fs.len;
+      f = fs[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+      out' = out.push(if f.field.raw == sym.raw then ZirRecordField(field: f.field, ty: f_cty) else f);
+    }.out,
+  ),
+  other -> other,
+};
+
+/// Emits reverse-mode cotangent propagation for `RecordGet(sym)(rec)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [PrimVjpCtx].
+/// - [sym]: accessed field `SymId`.
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+emit_record_get_vjp(st: VjpState, ctx: PrimVjpCtx, sym: SymId, cotans: CotanMap) -> (VjpState, CotanMap) {
+  ex = vb_expect_1(st.builder, ctx.orig_inputs, ctx.orig_nid, "RecordGet expects 1 input");
+  st0 = st with { builder = ex.b };
+  orig_rec = ex.val;
+  got = cotan_map_get_with_ty(cotans, st0, ctx.orig_out, ctx.orig_out_fact.ty);
+  if cotan_is_zero_or_unit(got[0]) {
+    st1 = st0 with {
+      stats = st0.stats with { zero_cotangents_elided = st0.stats.zero_cotangents_elided + 1 },
+    };
+    (st1, cotans)
+  } else {
+    f_cty = got[1];
+    base_cty = cotan_type_for(
+      vjp_orig_ty(st0, orig_rec),
+      st0.slice_has_kinks,
+      vjp_config_not_diff_atom(st0.config),
+    );
+    rec_cty = replace_record_field_ty(base_cty, sym, f_cty);
+    z_rec = emit_zero_for_type(st0.builder, ctx.rcx.rev_rid, rec_cty, ctx.span);
+    mat = materialize_cotan(z_rec.b, ctx.rcx.rev_rid, got[0], f_cty, ctx.span);
+    upd = vb_emit_prim_ty(mat.b, ctx.rcx.rev_rid, #recordWith(sym), [z_rec.val, mat.val], rec_cty, ctx.span);
+    cotan_map_add_contrib(
+      cotans,
+      st0 with { builder = upd.b },
+      ctx.rcx.rev_rid,
+      orig_rec,
+      #val(upd.val),
+      rec_cty,
+      ctx.span,
+    )
+  }
+}
+
+/// Emits reverse-mode cotangent propagation for `RecordWith(sym)(rec, val)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [ctx]: [PrimVjpCtx].
+/// - [sym]: updated field `SymId`.
+/// - [cotans]: active [CotanMap].
+///
+/// ## Returns
+/// Updated `(VjpState, CotanMap)`.
+emit_record_with_vjp(st: VjpState, ctx: PrimVjpCtx, sym: SymId, cotans: CotanMap) -> (VjpState, CotanMap) {
+  ex = vb_expect_2(st.builder, ctx.orig_inputs, ctx.orig_nid, "RecordWith expects 2 inputs");
+  st0 = st with { builder = ex[0] };
+  orig_rec = ex[1];
+  orig_val = ex[2];
+  got = cotan_map_get_with_ty(cotans, st0, ctx.orig_out, ctx.orig_out_fact.ty);
+  if cotan_is_zero_or_unit(got[0]) {
+    st1 = st0 with {
+      stats = st0.stats with { zero_cotangents_elided = st0.stats.zero_cotangents_elided + 1 },
+    };
+    (st1, cotans)
+  } else {
+    rec_cty = got[1];
+    mat = materialize_cotan(st0.builder, ctx.rcx.rev_rid, got[0], rec_cty, ctx.span);
+    uv = mat.val;
+    val_cty = find_record_field_ty(st0, rec_cty, sym, vjp_orig_ty(st0, orig_val));
+    dv = vb_emit_prim_ty(mat.b, ctx.rcx.rev_rid, #recordGet(sym), [uv], val_cty, ctx.span);
+    r1 = cotan_map_add_contrib(
+      cotans,
+      st0 with { builder = dv.b },
+      ctx.rcx.rev_rid,
+      orig_val,
+      #val(dv.val),
+      val_cty,
+      ctx.span,
+    );
+    z_field = emit_zero_for_type(r1[0].builder, ctx.rcx.rev_rid, val_cty, ctx.span);
+    drec = vb_emit_prim_ty(
+      z_field.b,
+      ctx.rcx.rev_rid,
+      #recordWith(sym),
+      [uv, z_field.val],
+      rec_cty,
+      ctx.span,
+    );
+    cotan_map_add_contrib(
+      r1[1],
+      r1[0] with { builder = drec.b },
+      ctx.rcx.rev_rid,
+      orig_rec,
+      #val(drec.val),
+      rec_cty,
+      ctx.span,
+    )
+  }
+}
+
+/// Looks up field [sym] inside `#record` type [rec_cty], falling back to `cotan_type_for`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [rec_cty]: record cotangent [ZirType].
+/// - [sym]: field `SymId`.
+/// - [fallback_orig_ty]: source primal type for fallback cotangent projection.
+///
+/// ## Returns
+/// Field cotangent [ZirType].
+local find_record_field_ty(st: VjpState, rec_cty: ZirType, sym: SymId, fallback_orig_ty: ZirType) -> ZirType {
+  fb = cotan_type_for(fallback_orig_ty, st.slice_has_kinks, vjp_config_not_diff_atom(st.config));
+  match rec_cty {
+    #record(fs) -> loop i {
+      initial .found = fb;
+      initial done = false;
+      while i < fs.len && !done;
+      f = fs[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: fb);
+      found' = if f.field.raw == sym.raw then f.ty else found;
+      done' = f.field.raw == sym.raw;
+    }.found,
+    _ -> fb,
+  }
+}
+
+/// Extracts the constant atom `SymId` key for a `RecordMake` field operand [orig_k].
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_k]: key `ValueId`.
+/// - [orig_nid]: enclosing `RecordMake` `NodeId`.
+///
+/// ## Returns
+/// `#ok(sym)` or `#err(#malformedOperand(...))`.
+local extract_record_key_sym(st: VjpState, orig_k: int, orig_nid: int) -> RecKeyRes = match lookup_const_val(
+  st.src,
+  orig_k,
+) {
+  #some(cv) -> match cv { #atom(s) -> #ok(s), _ -> extract_record_key_from_fact(st, orig_k, orig_nid) },
+  #none -> extract_record_key_from_fact(st, orig_k, orig_nid),
+};
+
+/// Fallback check inspecting `edge_fact(orig_k).ty` for `#atomSym(sym)`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_k]: key `ValueId`.
+/// - [orig_nid]: enclosing `RecordMake` `NodeId`.
+///
+/// ## Returns
+/// `#ok(sym)` or `#err(#malformedOperand(...))`.
+local extract_record_key_from_fact(
+  st: VjpState,
+  orig_k: int,
+  orig_nid: int,
+) -> RecKeyRes = match zir_edge_fact(st.src, orig_k) {
+  #some(ef) -> match ef.ty {
+    #atomSym(s) -> #ok(s),
+    _ -> #err(
+      #malformedOperand(
+        MalformedOpErr(node: orig_nid, reason: "RecordMake field key is not a constant atom"),
+      ),
+    ),
+  },
+  #none -> #err(
+    #malformedOperand(MalformedOpErr(node: orig_nid, reason: "RecordMake field key is not a constant atom")),
+  ),
+};

@@ -1,0 +1,288 @@
+//! Result-slot hub layout and tag-edge list for `mustConsume` tag propagation, mirroring `HubLayout` from
+//! `crates/zed-zir/src/validate_ports/consume_graph.rs` and `add_par_or_dag_tag_edges` /
+//! `add_dag_hub_tag_edges` from `crates/zed-zir/src/validate_ports/par_fork_consume.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/consume_graph.rs,
+//! crates/zed-zir/src/validate_ports/par_fork_consume.rs.
+
+import zir.validate_ports.par_fork_dag.{empty_chunk_meta};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir.{
+  Region,
+  ZirModule,
+  zir_dag_schedule_plan,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_region_pool_slice,
+};
+
+import zir.hash.util.{default_region};
+
+import zir.validate_ports.state_graph_ext.{node_get, region_get};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.par_fork.{DagChunkMeta, DagOutputSource, DagSchedulePlan};
+
+import zir.par_fork_io.{ParDirectedEdge, par_or_dag_directed_edges};
+
+/// Result-slot hub node layout appended after the value nodes, mirroring `HubLayout`.
+///
+/// ## Fields
+/// - [base]: First hub index per region.
+/// - [len]: Hub count (result arity) per region.
+/// - [total_nodes]: Value count plus every hub.
+struct HubLayout { base: [int], len: [int], total_nodes: int }
+
+/// Builds the hub layout: each region gets `max(results.len, any Return input count)` hubs, mirroring
+/// `HubLayout::build`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// The [HubLayout].
+hub_layout_build(m: ZirModule) -> HubLayout {
+  empty_v: [ValueId] = [];
+  (base, len, next) = loop ri {
+    initial base: [int] = [];
+    initial len: [int] = [];
+    initial next = m.values.len;
+    while ri < m.regions.len;
+    reg = m.regions[ri] else #outOfBounds -> default_region();
+    // A Return node may carry more values than the region's declared results.
+    arity = loop ni {
+      initial a = reg.results.len;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      is_ret = match node_get(m, nid) {
+        #some(n) -> match n.kind { #returnNode -> true, _ -> false },
+        #none -> false,
+      };
+      ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+      a' = if is_ret then max(a, ins.len) else a;
+      a
+    };
+    (base', len', next') = (base.push(next), len.push(arity), next + arity);
+    (base, len, next)
+  };
+  HubLayout(base:, len:, total_nodes: next)
+}
+
+/// Returns the hub node of result slot [idx] of [rid], mirroring `HubLayout::slot`.
+///
+/// ## Params
+/// - [h]: Active [HubLayout].
+/// - [rid]: Region handle.
+/// - [idx]: Result slot index.
+///
+/// ## Returns
+/// Hub node index, or `-1` when [idx] is past the region's arity or [rid] is out of range.
+hub_slot(h: HubLayout, rid: RegionId, idx: int) -> int {
+  n = get_int(h.len, rid, 0);
+  if idx >= 0 && idx < n then get_int(h.base, rid, 0) + idx else -1
+}
+
+/// Returns the hub count of [rid].
+///
+/// ## Params
+/// - [h]: Active [HubLayout].
+/// - [rid]: Region handle.
+///
+/// ## Returns
+/// Result arity of [rid] (`0` when out of range).
+hub_len(h: HubLayout, rid: RegionId) -> int = get_int(h.len, rid, 0);
+
+/// Edge list in push order: `src -> dst`, blocked for specs whose consumers include [blocker].
+///
+/// ## Fields
+/// - [src]: Source node per edge.
+/// - [dst]: Target node per edge.
+/// - [blocker]: Callee symbol per edge (`-1` = always open).
+struct TagEdges { src: [int], dst: [int], blocker: [int] }
+
+/// Appends one edge, mirroring `adj[src].push((dst, blocker))`.
+///
+/// ## Params
+/// - [e]: Edge list.
+/// - [s]: Source node.
+/// - [d]: Target node.
+/// - [g]: Blocking callee symbol (`-1` = none).
+///
+/// ## Returns
+/// The extended edge list.
+tag_edge(e: TagEdges, s: int, d: int, g: int) -> TagEdges = TagEdges(
+  src: e.src.push(s),
+  dst: e.dst.push(d),
+  blocker: e.blocker.push(g),
+);
+
+/// Tests whether the edge fact of [v] is `#unknown`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [v]: Value handle.
+///
+/// ## Returns
+/// `true` iff [v] has an `#unknown` edge fact.
+is_unknown_ty(m: ZirModule, v: ValueId) -> bool = match zir_edge_fact(m, v) {
+  #some(f) -> match f.ty { #unknown -> true, _ -> false },
+  #none -> false,
+};
+
+/// Adds the directed transfer edges and result-hub edges of a `#parFork` or `#dagSchedule` node, mirroring
+/// `add_par_or_dag_tag_edges`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [hubs]: Active [HubLayout].
+/// - [e0]: Edge list.
+/// - [kind]: Node kind.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// The extended edge list.
+add_par_or_dag_tag_edges(
+  m: ZirModule,
+  hubs: HubLayout,
+  e0: TagEdges,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> TagEdges {
+  // A boolean-reducing join does not forward branch values to its outputs.
+  bool_reduce = match kind {
+    #parFork(join_mode, _, _, _) -> match join_mode {
+      #cancelOnFalse -> true,
+      #cancelOnTrue -> true,
+      _ -> false,
+    },
+    _ -> false,
+  };
+  des = par_or_dag_directed_edges(m, kind, ins, outs);
+  e1 = loop i {
+    initial e = e0;
+    while i < des.len;
+    d = des[i] else #outOfBounds -> ParDirectedEdge(src: -1, dst: -1, is_output_edge: false);
+    ea = if !(d.is_output_edge && bool_reduce) then tag_edge(e, d.src, d.dst, -1) else e;
+    e' = if !d.is_output_edge && is_unknown_ty(m, d.src) then tag_edge(ea, d.dst, d.src, -1) else ea;
+    e
+  };
+  match kind {
+    #parFork(join_mode, _, _, branches) -> {
+      brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(s) -> s, #none -> [] };
+      loop idx {
+        initial e = e1;
+        while idx < brs.len;
+        // Branch result slot 0 reaches output idx (all) or output 0 (speculative arms after the condition).
+        target_out = match join_mode {
+          #all -> get_int(outs, idx, -1),
+          #cancelOnFalse -> -1,
+          #cancelOnTrue -> -1,
+          #speculativeSelect -> if idx >= 1 then get_int(outs, 0, -1) else -1,
+        };
+        hub = hub_slot(hubs, get_int(brs, idx, -1), 0);
+        e' = if hub >= 0 && target_out >= 0 then tag_edge(e, hub, target_out, -1) else e;
+        e
+      }
+    },
+    #dagSchedule(_, _, schedule_idx) -> add_dag_hub_tag_edges(m, hubs, e1, schedule_idx, outs),
+    _ -> e1,
+  }
+}
+
+/// Adds chunk-output-to-parameter and chunk-output-to-node-output hub edges, mirroring
+/// `add_dag_hub_tag_edges`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [hubs]: Active [HubLayout].
+/// - [e0]: Edge list.
+/// - [schedule_idx]: Attached schedule index.
+/// - [outs]: Node outputs.
+///
+/// ## Returns
+/// The extended edge list.
+local add_dag_hub_tag_edges(
+  m: ZirModule,
+  hubs: HubLayout,
+  e0: TagEdges,
+  schedule_idx: int,
+  outs: [ValueId],
+) -> TagEdges = match zir_dag_schedule_plan(m, schedule_idx) {
+  #none -> e0,
+  #some(plan) -> {
+    e1 = loop ci {
+      initial e = e0;
+      while ci < plan.chunks.len;
+      meta = plan.chunks[ci] else #outOfBounds -> empty_chunk_meta();
+      e' = match region_get(m, meta.region) {
+        #some(creg) -> add_chunk_param_edges(hubs, e, plan, meta, creg),
+        #none -> e,
+      };
+      e
+    };
+    n = min(outs.len, plan.output_sources.len);
+    loop k {
+      initial e = e1;
+      while k < n;
+      src = plan.output_sources[k] else #outOfBounds -> DagOutputSource(chunk_idx: -1, result_idx: -1);
+      (chunk, ridx) = (src.chunk_idx, src.result_idx);
+      hub = producer_hub(hubs, plan, chunk, ridx);
+      e' = if hub >= 0 then tag_edge(e, hub, get_int(outs, k, -1), -1) else e;
+      e
+    }
+  },
+};
+
+/// Returns the hub of result [ridx] of chunk [chunk], or `-1` when either is out of range.
+///
+/// ## Params
+/// - [hubs]: Active [HubLayout].
+/// - [plan]: Schedule plan.
+/// - [chunk]: Producer chunk index.
+/// - [ridx]: Producer result index.
+///
+/// ## Returns
+/// Hub node index or `-1`.
+local producer_hub(hubs: HubLayout, plan: DagSchedulePlan, chunk: int, ridx: int) -> int = if chunk >= 0
+  && chunk < plan.chunks.len {
+  prod = plan.chunks[chunk] else #outOfBounds -> empty_chunk_meta();
+  hub_slot(hubs, prod.region, ridx)
+} else { -1 };
+
+/// Adds `producer hub -> parameter` edges for every chunk-output input of one chunk.
+///
+/// ## Params
+/// - [hubs]: Active [HubLayout].
+/// - [e0]: Edge list.
+/// - [plan]: Schedule plan.
+/// - [meta]: Consuming chunk.
+/// - [creg]: Consuming chunk region.
+///
+/// ## Returns
+/// The extended edge list.
+local add_chunk_param_edges(
+  hubs: HubLayout,
+  e0: TagEdges,
+  plan: DagSchedulePlan,
+  meta: DagChunkMeta,
+  creg: Region,
+) -> TagEdges = loop k {
+  initial e = e0;
+  while k < min(meta.input_sources.len, creg.params.len);
+  src = meta.input_sources[k] else #outOfBounds -> #outerInput(-1);
+  e' = match src {
+    #chunkOutput(chunk, ridx) -> {
+      hub = producer_hub(hubs, plan, chunk, ridx);
+      if hub >= 0 then tag_edge(e, hub, get_int(creg.params, k, -1), -1) else e
+    },
+    #outerInput(_) -> e,
+  };
+  e
+};

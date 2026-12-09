@@ -1,0 +1,187 @@
+//! Shared forwarded-parameter and paired-output utilities for `Gamma`, `Theta`, and `ElseHandle` translators
+//! (`zed/selfhost/zir/ad_jvp/ctrl_regions_util.zed`).
+//!
+//! Mirrors `ForwardedDuals`, `build_paired_out_facts`, `collect_forwarded_duals`,
+//! `bind_forwarded_region_params`, and `record_paired_outputs` from
+//! `crates/zed-zir/src/ad_jvp/ctrl_regions.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/ctrl_regions.rs.
+
+import zir.ad_jvp.carrier.{tangent_zir_type};
+
+import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
+
+import zir.ad_jvp.shared.{attach_not_diff_atom, is_differentiable_zir_type};
+
+import zir.ad_jvp.state.{JvpState, jvp_lookup_dual, jvp_record_dual};
+
+import zir.ad_jvp.types.{TangentVal, jvp_config_not_diff_atom};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.arr.{concat_ints};
+
+import zir.builder.{ParamSpec, param_spec_new, param_spec_typed};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{Region, zir_edge_fact};
+
+import span.types.{Span};
+
+/// Forwarded dual values, parameter specs, and tangent types for structured regions.
+///
+/// ## Fields
+/// - [st]: updated [JvpState].
+/// - [vals]: paired `[p_0..p_{k-1}, t_0..t_{k-1}]` forwarded `ValueId`s.
+/// - [specs]: matching `[ParamSpec]` descriptors for branch/body entry.
+/// - [tan_tys]: per-slot tangent [ZirType]s.
+struct ForwardedDuals { st: JvpState, vals: [int], specs: [ParamSpec], tan_tys: [ZirType] }
+
+/// Builds paired `[primal_facts.., tangent_facts..]` and `out_tan_tys` for `Gamma`/`ElseHandle`.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_regions.rs::build_paired_out_facts` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [outputs]: source output `ValueId`s.
+/// - [any_kink]: `true` when any branch or forwarded tangent may kink.
+///
+/// ## Returns
+/// Pair `(out_facts, out_tan_tys)`.
+build_paired_out_facts(st: JvpState, outputs: [int], any_kink: bool) -> ([EdgeFact], [ZirType]) {
+  nd = jvp_config_not_diff_atom(st.config);
+  p_facts = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < outputs.len;
+    ov = outputs[i] else #outOfBounds -> 0;
+    f0 = match zir_edge_fact(st.src, ov) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    f = f0 with { ty = dualize_primal_zir_type(f0.ty, st.slice_has_kinks, nd) };
+    out' = out.push(f);
+  }.out;
+  built = loop i {
+    initial .facts = p_facts;
+    initial .tan_tys: [ZirType] = [];
+    while i < outputs.len;
+    ov = outputs[i] else #outOfBounds -> 0;
+    orig_ty = match zir_edge_fact(st.src, ov) { #none -> #unknown, #some(ef) -> ef.ty };
+    tty0 = tangent_zir_type(orig_ty);
+    tty = if any_kink then attach_not_diff_atom(tty0, nd) else tty0;
+    tan_tys' = tan_tys.push(tty);
+    facts' = facts.push(edge_fact_typed(tty));
+  };
+  (built.facts, built.tan_tys)
+}
+
+/// Collects and materializes forwarded `[p.., t..]` dual inputs and parameter specs.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_regions.rs::collect_forwarded_duals` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: enclosing JVP `RegionId`.
+/// - [orig_fwd]: source forwarded `ValueId`s.
+/// - [span]: node [Span].
+///
+/// ## Returns
+/// Populated [ForwardedDuals].
+collect_forwarded_duals(st: JvpState, jvp_rid: int, orig_fwd: [int], span: Span) -> ForwardedDuals {
+  nd = jvp_config_not_diff_atom(st.config);
+  built = loop i {
+    initial .jb = st.builder;
+    initial .p_vals: [int] = [];
+    initial .t_vals: [int] = [];
+    initial .p_specs: [ParamSpec] = [];
+    initial .tan_tys: [ZirType] = [];
+    while i < orig_fwd.len;
+    inp = orig_fwd[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, inp);
+    pf0 = match zir_edge_fact(st.src, inp) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    pf = pf0 with { ty = dualize_primal_zir_type(pf0.ty, st.slice_has_kinks, nd) };
+    mat = materialize_tangent(jb, jvp_rid, d[1], d[2], span);
+    jb' = mat[0];
+    p_vals' = p_vals.push(d[0]);
+    t_vals' = t_vals.push(mat[1]);
+    p_specs' = p_specs.push(param_spec_new(pf));
+    tan_tys' = tan_tys.push(d[2]);
+  };
+  specs = loop i {
+    initial .out = built.p_specs;
+    while i < built.tan_tys.len;
+    tty = built.tan_tys[i] else #outOfBounds -> #unit;
+    out' = out.push(param_spec_typed(#none, tty));
+  }.out;
+  ForwardedDuals(
+    st: st with { builder = built.jb },
+    vals: concat_ints(built.p_vals, built.t_vals),
+    specs:,
+    tan_tys: built.tan_tys,
+  )
+}
+
+/// Binds forwarded region parameters starting at [offset] (`0` for Gamma/Theta/ElseBody, `1` for
+/// ElseHandler).
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_regions.rs::bind_forwarded_region_params` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_rid]: source child `RegionId`.
+/// - [jvp_params]: allocated JVP child region parameter `ValueId`s.
+/// - [tan_tys]: per-slot tangent [ZirType]s.
+/// - [offset]: leading parameter offset (`0` or `1`).
+///
+/// ## Returns
+/// Updated [JvpState].
+bind_forwarded_region_params(
+  st: JvpState,
+  orig_rid: int,
+  jvp_params: [int],
+  tan_tys: [ZirType],
+  offset: int,
+) -> JvpState {
+  orig_params: [int] = if orig_rid >= 0 && orig_rid < st.src.regions.len {
+    r: Region = st.src.regions[orig_rid]
+      else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
+    r.params
+  } else { [] };
+  k = tan_tys.len;
+  loop i {
+    initial .cur = st;
+    while i < k && offset + i < orig_params.len && offset + k + i < jvp_params.len;
+    orig_pv = orig_params[offset + i] else #outOfBounds -> 0;
+    p_vid = jvp_params[offset + i] else #outOfBounds -> 0;
+    t_vid = jvp_params[offset + k + i] else #outOfBounds -> 0;
+    tty = tan_tys[i] else #outOfBounds -> #unit;
+    orig_ty = match zir_edge_fact(cur.src, orig_pv) { #none -> #unknown, #some(ef) -> ef.ty };
+    tan: TangentVal = if is_differentiable_zir_type(orig_ty) then #val(t_vid) else #unit;
+    cur' = jvp_record_dual(cur, orig_pv, p_vid, tan, tty);
+  }.cur
+}
+
+/// Records paired `[py_0..py_{r-1}, dy_0..dy_{r-1}]` dual outputs into `JvpState`.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl_regions.rs::record_paired_outputs` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_outputs]: source output `ValueId`s.
+/// - [jvp_outputs]: emitted paired JVP output `ValueId`s.
+/// - [tan_tys]: output tangent [ZirType]s.
+///
+/// ## Returns
+/// Updated [JvpState].
+record_paired_outputs(st: JvpState, orig_outputs: [int], jvp_outputs: [int], tan_tys: [ZirType]) -> JvpState {
+  r = orig_outputs.len;
+  loop i {
+    initial .cur = st;
+    while i < r && r + i < jvp_outputs.len && i < tan_tys.len;
+    ov = orig_outputs[i] else #outOfBounds -> 0;
+    py = jvp_outputs[i] else #outOfBounds -> 0;
+    dy = jvp_outputs[r + i] else #outOfBounds -> 0;
+    tty = tan_tys[i] else #outOfBounds -> #unit;
+    orig_ty = match zir_edge_fact(cur.src, ov) { #none -> #unknown, #some(ef) -> ef.ty };
+    tval: TangentVal = if is_differentiable_zir_type(orig_ty) then #val(dy) else #unit;
+    cur' = jvp_record_dual(cur, ov, py, tval, tty);
+  }.cur
+}

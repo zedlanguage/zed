@@ -1,0 +1,301 @@
+//! Shared iterative work-stack and result-stack engine of the flat-arena Euler-tour evaluator.
+//!
+//! Mirrors: crates/zed-zir/src/rec/eval.rs (`EvalFrame`, `ExitHook`, `run_euler_tour`, `build_tag_tables`,
+//! `lookup_variant`, `push_children_reversed`)
+//!
+//! Each node is entered at most once: a child handle shared by multiple parents is rejected with
+//! `#evalMismatch("tree contains a shared child")`, matching Rust. Results are `int` (see `zir.rec.eval`).
+
+import ds.id.{reverse_ints};
+
+import zir.rec.eval_arena.{EulerEvalStats, EulerTreeArena, EulerTreeNode, euler_arena_get};
+
+import zir.rec.types.{EulerTourPlan, EulerVariantSpec, RecZirError, euler_variant_recursive_child_count};
+
+import zir.rec_validate.{validate_euler_plan};
+
+/// One work-stack frame of the Euler tour (Rust `EvalFrame`).
+///
+/// ## Variants
+/// - [#enter]: Visit the node with this handle: push its exit frame, then its children.
+/// - [#exit]: Contract a node `(node, variant index, recursive child count)` from its children's results.
+type EvalFrame = #enter(int) | #exit(int, int, int);
+
+/// Result of one exit hook call: the threaded output arena and the contracted value, or an error.
+type ExitStep = (EulerTreeArena, int) | #err(RecZirError);
+
+/// Exit hook of [run_euler_tour] (Rust `ExitHook`): `(output arena, node, variant, child results) -> step`.
+type ExitHook = (EulerTreeArena, EulerTreeNode, EulerVariantSpec, [int]) -> ExitStep;
+
+/// Final state of one Euler tour.
+///
+/// ## Fields
+/// - [out]: Output arena threaded through the exit hook (unchanged for folds).
+/// - [value]: Contracted root result.
+/// - [stats]: Work-stack and result-stack telemetry.
+struct EulerTourOut { out: EulerTreeArena, value: int, stats: EulerEvalStats }
+
+/// Runs one Euler tour from [root]: validates [plan], then pops frames until the work stack is empty,
+/// entering nodes and contracting them through [on_exit] (Rust `run_euler_tour`).
+///
+/// ## Params
+/// - [plan]: Plan.
+/// - [arena]: Tree arena.
+/// - [root]: Root node handle.
+/// - [out]: Initial output arena passed to the first [on_exit] call.
+/// - [on_exit]: Exit hook.
+///
+/// ## Returns
+/// The final [EulerTourOut], or the first `RecZirError`.
+run_euler_tour(
+  plan: EulerTourPlan,
+  arena: EulerTreeArena,
+  root: int,
+  out: EulerTreeArena,
+  on_exit: ExitHook,
+) -> EulerTourOut | #err(RecZirError) = match validate_euler_plan(plan) {
+  #err(e) -> #err(e),
+  #ok -> {
+    tag_tables = build_tag_tables(plan);
+    st = loop {
+      initial .work: [EvalFrame] = [#enter(root)];
+      initial .seen: Map(int, bool) = Map();
+      initial .res: [int] = [];
+      initial .stats: EulerEvalStats = EulerEvalStats(
+        nodes_visited: 0,
+        max_work_stack: 1,
+        max_result_stack: 0,
+      );
+      initial .acc: EulerTreeArena = out;
+      initial .err: #none | #some(RecZirError) = #none;
+      while work.len > 0 && match err { #none -> true, #some(_) -> false };
+      (rest, frame) = work.pop() else #empty -> (work, #enter(root));
+      match frame {
+        #enter(nid) -> match enter_frame(plan, arena, tag_tables, rest, seen, nid) {
+          #err(e) -> {
+            work' = rest;
+            err' = #some(e);
+          },
+          (w, seen2) -> {
+            work' = w;
+            seen' = seen2;
+            stats' = stats with { max_work_stack = max(stats.max_work_stack, w.len) };
+          },
+        },
+        #exit(nid, vidx, child_count) -> {
+          work' = rest;
+          match exit_frame(plan, arena, res, acc, nid, vidx, child_count, on_exit) {
+            #err(e) -> {
+              err' = #some(e);
+            },
+            (r, a) -> {
+              res' = r;
+              acc' = a;
+              stats' = stats with {
+                nodes_visited = stats.nodes_visited + 1,
+                max_result_stack = max(stats.max_result_stack, r.len),
+              };
+            },
+          };
+        },
+      };
+    };
+    match st.err {
+      #some(e) -> #err(e),
+      #none -> match st.res.pop() {
+        #empty -> #err(#evalMismatch("empty result stack after tour")),
+        (_, val) -> EulerTourOut(out: st.acc, value: val, stats: st.stats),
+      },
+    }
+  },
+};
+
+/// Handles an enter frame: looks up the node's variant, then pushes its exit frame and its child enter frames
+/// (the `Enter` arm of Rust `run_euler_tour`).
+///
+/// ## Params
+/// - [plan]: Plan.
+/// - [arena]: Tree arena.
+/// - [tag_tables]: Per-member tag tables from [build_tag_tables].
+/// - [work]: Work stack with this frame already popped.
+/// - [nid]: Node handle.
+///
+/// ## Returns
+/// The new work stack, or `#evalMismatch`.
+local enter_frame(
+  plan: EulerTourPlan,
+  arena: EulerTreeArena,
+  tag_tables: [Map(int, int)],
+  work: [EvalFrame],
+  seen: Map(int, bool),
+  nid: int,
+) -> ([EvalFrame], Map(int, bool)) | #err(RecZirError) = match euler_arena_get(arena, nid) {
+  #none -> #err(#evalMismatch("node handle out of bounds")),
+  #some(node) -> if seen.contains(nid) { #err(#evalMismatch("tree contains a shared child")) } else {
+    seen2 = seen.set(nid, true);
+    match lookup_variant(plan, tag_tables, node) {
+      #err(e) -> #err(e),
+      (vidx, variant) -> match push_children_reversed(
+        node,
+        variant,
+        work.push(#exit(nid, vidx, euler_variant_recursive_child_count(variant))),
+      ) {
+        #err(e) -> #err(e),
+        w2 -> (w2, seen2),
+      },
+    }
+  },
+};
+
+/// Handles an exit frame: pops the node's child results, contracts them through [on_exit], and pushes the
+/// result (the `Exit` arm of Rust `run_euler_tour`).
+///
+/// ## Params
+/// - [plan]: Plan.
+/// - [arena]: Tree arena.
+/// - [res]: Result stack.
+/// - [acc]: Output arena.
+/// - [nid]: Node handle (checked when the node was entered).
+/// - [vidx]: Variant index (found when the node was entered).
+/// - [child_count]: Number of recursive children.
+/// - [on_exit]: Exit hook.
+///
+/// ## Returns
+/// `(result stack, output arena)`, or the hook's error.
+local exit_frame(
+  plan: EulerTourPlan,
+  arena: EulerTreeArena,
+  res: [int],
+  acc: EulerTreeArena,
+  nid: int,
+  vidx: int,
+  child_count: int,
+  on_exit: ExitHook,
+) -> ([int], EulerTreeArena) | #err(RecZirError) = match arena.nodes[nid] {
+  // The enter frame of this node already checked the handle and the variant.
+  #outOfBounds -> #err(#evalMismatch("node handle out of bounds")),
+  node -> match variant_at(plan, node.member_idx, vidx) {
+    #outOfBounds -> #err(#evalMismatch("member index out of bounds")),
+    variant -> {
+      (rest, kids) = pop_results(res, child_count);
+      match on_exit(acc, node, variant, kids) { #err(e) -> #err(e), (a, val) -> (rest.push(val), a) }
+    },
+  },
+};
+
+/// Reads `plan.members[member_idx].variants[vidx]`.
+///
+/// ## Params
+/// - [plan]: Plan.
+/// - [member_idx]: Member index.
+/// - [vidx]: Variant index.
+///
+/// ## Returns
+/// The variant, or `#outOfBounds`.
+local variant_at(plan: EulerTourPlan, member_idx: int, vidx: int) -> EulerVariantSpec | #outOfBounds {
+  match plan.members[member_idx] { #outOfBounds -> #outOfBounds, m -> m.variants[vidx] }
+}
+
+/// Pops the top [count] results in `O(count)`, or fewer when the stack is shorter (Rust's `saturating_sub`).
+///
+/// ## Params
+/// - [res]: Result stack.
+/// - [count]: Number of results to pop.
+///
+/// ## Returns
+/// `(remaining stack, popped results in push order)`.
+local pop_results(res: [int], count: int) -> ([int], [int]) {
+  r = loop i {
+    initial .rest = res;
+    initial .rev: [int] = [];
+    while i < count && rest.len > 0;
+    (s, x) = rest.pop() else #empty -> (rest, 0);
+    rest' = s;
+    rev' = rev.push(x);
+  };
+  (r.rest, reverse_ints(r.rev))
+}
+
+/// Builds one tag-to-variant-index table per member, keyed by raw tag symbol (Rust `build_tag_tables`).
+///
+/// ## Params
+/// - [plan]: Plan.
+///
+/// ## Returns
+/// One table per member, in member order.
+build_tag_tables(plan: EulerTourPlan) -> [Map(int, int)] = loop mi {
+  initial tables: [Map(int, int)] = [];
+  while mi < plan.members.len;
+  tables' = match plan.members[mi] {
+    #outOfBounds -> tables,
+    m -> tables.push(
+      loop vi {
+        initial tbl: Map(int, int) = Map();
+        while vi < m.variants.len;
+        tbl' = match m.variants[vi] { #outOfBounds -> tbl, v -> tbl.set(v.tag.raw, vi) };
+        tbl
+      },
+    ),
+  };
+  tables
+};
+
+/// Finds the variant of [node] through its member's tag table and checks the field arity (Rust
+/// `lookup_variant`).
+///
+/// ## Params
+/// - [plan]: Plan.
+/// - [tag_tables]: Per-member tag tables.
+/// - [node]: Node.
+///
+/// ## Returns
+/// `(variant index, variant)`, or `#evalMismatch` for an unknown member, unknown tag, or arity mismatch.
+lookup_variant(plan: EulerTourPlan, tag_tables: [Map(int, int)], node: EulerTreeNode) -> (
+  int,
+  EulerVariantSpec,
+)
+  | #err(RecZirError) = match plan.members[node.member_idx] {
+  #outOfBounds -> #err(#evalMismatch("member index out of bounds")),
+  member -> {
+    found = match tag_tables[node.member_idx] { #outOfBounds -> #notFound, tbl -> tbl.get(node.tag.raw) };
+    match found {
+      #notFound -> #err(#evalMismatch("unknown variant tag")),
+      vidx -> match member.variants[vidx] {
+        #outOfBounds -> #err(#evalMismatch("unknown variant tag")),
+        variant -> if variant.slots.len != node.fields.len {
+          #err(#evalMismatch("variant field arity mismatch"))
+        } else { (vidx, variant) },
+      },
+    }
+  },
+};
+
+/// Pushes one enter frame per recursive child slot, walking the slots from last to first so the first child
+/// is popped first (Rust `push_children_reversed`).
+///
+/// ## Params
+/// - [node]: Node.
+/// - [variant]: Its variant (same length as the fields; checked by [lookup_variant]).
+/// - [work]: Work stack.
+///
+/// ## Returns
+/// The new work stack, or `#evalMismatch` when a recursive child slot holds a non-child field.
+push_children_reversed(node: EulerTreeNode, variant: EulerVariantSpec, work: [EvalFrame]) -> [EvalFrame]
+  | #err(RecZirError) {
+  n = if variant.slots.len < node.fields.len then variant.slots.len else node.fields.len;
+  r = loop {
+    initial i = n - 1;
+    initial .w = work;
+    initial .bad = false;
+    while i >= 0 && !bad;
+    (w', bad') = match variant.slots[i] {
+      #recursiveChild(_) -> match node.fields[i] {
+        #child(cid) -> (w.push(#enter(cid)), false),
+        (#scalar(_) | #outOfBounds) -> (w, true),
+      },
+      (#scalarPayload(_) | #mappedParam(_) | #outOfBounds) -> (w, false),
+    };
+    i' = i - 1;
+  };
+  if r.bad then #err(#evalMismatch("recursive child slot requires EulerFieldVal::Child")) else r.w
+}

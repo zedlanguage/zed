@@ -1,0 +1,145 @@
+//! Scalar operator domains, exact-associativity tables and canonical identities for prefix scans.
+//!
+//! Mirrors: crates/zed-zir/src/scan_validate.rs (`is_valid_monoid_pair`, `is_exact_associative_monoid`,
+//! `is_valid_semiring_carrier`, `canonical_monoid_identity`).
+
+import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
+
+import zir.scan_plan.{ScanIdentity};
+
+/// Tests whether the operator accepts the carrier.
+///
+/// ## Params
+/// - [op]: Operation to classify.
+/// - [carrier]: Operand carrier.
+///
+/// ## Returns
+/// True for a well-typed operation.
+is_valid_monoid_pair(op: ScanMonoidOp, carrier: ScanScalarCarrier) -> bool = match (op, carrier) {
+  (#add, #int) -> true,
+  (#add, #rat) -> true,
+  (#add, #f64) -> true,
+  (#add, #f32) -> true,
+  (#mul, #int) -> true,
+  (#mul, #rat) -> true,
+  (#mul, #f64) -> true,
+  (#mul, #f32) -> true,
+  (#min, #int) -> true,
+  (#min, #rat) -> true,
+  (#min, #f64) -> true,
+  (#min, #f32) -> true,
+  (#max, #int) -> true,
+  (#max, #rat) -> true,
+  (#max, #f64) -> true,
+  (#max, #f32) -> true,
+  (#bitAnd, #int) -> true,
+  (#bitOr, #int) -> true,
+  (#bitXor, #int) -> true,
+  (#and, #bool) -> true,
+  (#or, #bool) -> true,
+  (#xor, #bool) -> true,
+  (#min, #bool) -> true,
+  (#max, #bool) -> true,
+  (#concat, #str) -> true,
+  (#concat, #bytes) -> true,
+  (#concat, #array) -> true,
+  _ -> false,
+};
+
+/// Tests whether every binary-tree association is bit-exact.
+///
+/// ## Params
+/// - [op]: Operation to classify.
+/// - [carrier]: Operand carrier.
+///
+/// ## Returns
+/// True when parallel reassociation preserves the result.
+is_exact_associative_monoid(op: ScanMonoidOp, carrier: ScanScalarCarrier) -> bool = match (op, carrier) {
+  (#add, #int) -> true,
+  (#add, #rat) -> true,
+  (#mul, #int) -> true,
+  (#mul, #rat) -> true,
+  (#min, #int) -> true,
+  (#min, #rat) -> true,
+  (#min, #bool) -> true,
+  (#min, #f64) -> true,
+  (#min, #f32) -> true,
+  (#max, #int) -> true,
+  (#max, #rat) -> true,
+  (#max, #bool) -> true,
+  (#max, #f64) -> true,
+  (#max, #f32) -> true,
+  (#bitAnd, #int) -> true,
+  (#bitOr, #int) -> true,
+  (#bitXor, #int) -> true,
+  (#and, #bool) -> true,
+  (#or, #bool) -> true,
+  (#xor, #bool) -> true,
+  (#concat, #str) -> true,
+  (#concat, #bytes) -> true,
+  (#concat, #array) -> true,
+  _ -> false,
+};
+
+/// Tests whether the carrier supplies the exact semiring operations.
+///
+/// ## Params
+/// - [semiring]: Operation to classify.
+/// - [carrier]: Operand carrier.
+///
+/// ## Returns
+/// True for supported exact semirings.
+is_valid_semiring_carrier(semiring: ScanSemiring, carrier: ScanScalarCarrier) -> bool = match (
+  semiring,
+  carrier,
+) {
+  (#addMul, #int) -> true,
+  (#addMul, #rat) -> true,
+  (#maxAdd, #int) -> true,
+  (#maxAdd, #rat) -> true,
+  (#minAdd, #int) -> true,
+  (#minAdd, #rat) -> true,
+  (#maxMin, #int) -> true,
+  (#maxMin, #rat) -> true,
+  (#maxMin, #bool) -> true,
+  (#orAnd, #bool) -> true,
+  _ -> false,
+};
+
+/// Looks up the identity of a scalar monoid.
+///
+/// ## Params
+/// - [op]: Operation to classify.
+/// - [carrier]: Operand carrier.
+///
+/// ## Returns
+/// The identity or `#noIdentity` when no finite identity exists.
+canonical_monoid_identity(op: ScanMonoidOp, carrier: ScanScalarCarrier) -> ScanIdentity = match (
+  op,
+  carrier,
+) {
+  (#add, #int) -> #intZero,
+  (#bitOr, #int) -> #intZero,
+  (#bitXor, #int) -> #intZero,
+  (#mul, #int) -> #intOne,
+  (#bitAnd, #int) -> #intMinusOne,
+  (#add, #rat) -> #ratZero,
+  (#mul, #rat) -> #ratOne,
+  (#add, #f64) -> #floatNegZero,
+  (#add, #f32) -> #floatNegZero,
+  (#mul, #f64) -> #floatOne,
+  (#mul, #f32) -> #floatOne,
+  (#min, #f64) -> #floatPosInf,
+  (#min, #f32) -> #floatPosInf,
+  (#max, #f64) -> #floatNegInf,
+  (#max, #f32) -> #floatNegInf,
+  (#and, #bool) -> #boolTrue,
+  (#min, #bool) -> #boolTrue,
+  (#or, #bool) -> #boolFalse,
+  (#xor, #bool) -> #boolFalse,
+  (#max, #bool) -> #boolFalse,
+  (#concat, #str) -> #emptyStr,
+  (#concat, #bytes) -> #emptyBytes,
+  (#concat, #array) -> #emptyArray,
+  _ -> #noIdentity,
+};

@@ -1,0 +1,241 @@
+//! Linear capability tokens, token sets, and per-region token summaries for port-linearity validation.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports.rs (`LinearToken`, `TokenSummary`, `RegionStateSummary`,
+//! `union_sets`, `build_token_summary`, `partition_region_states`).
+
+import intern.interner.{SymId, sym_id};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir.{ZirModule, zir_node_outputs};
+
+import zir.hash.util.{default_region};
+
+import zir.validate_ports.state_graph_ext.{value_get};
+
+/// Sentinel `u32::MAX` handle matching Rust `ValueId(u32::MAX)` / `SymId(u32::MAX)`.
+U32_MAX_SENTINEL = 4294967295;
+
+/// Linear capability token tracked across port-linearity summaries, mirroring `LinearToken`.
+///
+/// ## Variants
+/// - [#val]: Linear SSA `ValueId` carrying a port state token.
+/// - [#rootPort]: Root `Unit` mint capability for a specific port `SymId`.
+type LinearToken = #val(ValueId) | #rootPort(SymId);
+
+/// Returns the diagnostic `ValueId` for [tok] (`U32_MAX_SENTINEL` for `#rootPort`), mirroring
+/// `LinearToken::error_val`.
+///
+/// ## Params
+/// - [tok]: Target [LinearToken].
+///
+/// ## Returns
+/// Error value handle.
+linear_token_error_val(tok: LinearToken) -> ValueId = match tok {
+  #val(v) -> v,
+  #rootPort(_) -> U32_MAX_SENTINEL,
+};
+
+/// Encodes [tok] bijectively into a non-negative `int` key (`val -> 2*v`, `rootPort -> 2*p + 1`).
+///
+/// ## Params
+/// - [tok]: Target [LinearToken].
+///
+/// ## Returns
+/// Unique integer key for [TokenSet].
+linear_token_key(tok: LinearToken) -> int = match tok { #val(v) -> v * 2, #rootPort(p) -> p.raw * 2 + 1 };
+
+/// Decodes a [TokenSet] integer key [k] back into its exact [LinearToken].
+///
+/// ## Params
+/// - [k]: Encoded token key produced by [linear_token_key].
+///
+/// ## Returns
+/// Reconstructed [LinearToken].
+linear_token_from_key(k: int) -> LinearToken = if k mod 2 == 0 { #val(k div 2) } else {
+  #rootPort(sym_id(k div 2))
+};
+
+/// Sparse $O(1)$-lookup set of [LinearToken] keys (`int -> true`) supporting deterministic `.keys()` scans.
+type TokenSet = Map(int, bool);
+
+/// Constructs an empty [TokenSet].
+///
+/// ## Returns
+/// Empty `Map(int, bool)`.
+token_set_empty() -> TokenSet = Map();
+
+/// Tests whether [tok] is present in [ts] in $O(1)$ time.
+///
+/// ## Params
+/// - [ts]: Target [TokenSet].
+/// - [tok]: Candidate [LinearToken].
+///
+/// ## Returns
+/// `true` iff [tok] is in [ts].
+token_set_contains(ts: TokenSet, tok: LinearToken) -> bool = ts.contains(linear_token_key(tok));
+
+/// Inserts [tok] into [ts], returning `(updated_set, was_new)` in $O(1)$ time.
+///
+/// ## Params
+/// - [ts]: Owned [TokenSet].
+/// - [tok]: [LinearToken] to insert.
+///
+/// ## Returns
+/// Pair `(next_ts, inserted)` where `inserted` is `true` iff [tok] was absent.
+token_set_insert(ts: TokenSet, tok: LinearToken) -> (TokenSet, bool) {
+  k = linear_token_key(tok);
+  if ts.contains(k) { (ts, false) } else { (ts.set(k, true), true) }
+}
+
+/// Unions [src] into [dst] using small-to-large merging, mirroring `union_sets`.
+///
+/// ## Params
+/// - [dst]: Left [TokenSet].
+/// - [src]: Right [TokenSet].
+///
+/// ## Returns
+/// Merged [TokenSet] containing all keys of [dst] and [src].
+union_sets(dst: TokenSet, src: TokenSet) -> TokenSet {
+  if dst.len() == 0 { src } else if src.len() == 0 { dst } else {
+    (big, small) = if src.len() > dst.len() then (src, dst) else (dst, src);
+    ks = small.keys();
+    loop i {
+      initial out = big;
+      while i < ks.len;
+      k = get_int(ks, i, 0);
+      out' = out.set(k, true);
+      out
+    }
+  }
+}
+
+/// Per-region token summary separating outer-defined tokens from region parameter indices, mirroring
+/// `TokenSummary`.
+///
+/// ## Fields
+/// - [consumed_outer]: Outer [LinearToken]s consumed inside the region.
+/// - [consumed_param_indices]: Parameter slot indices consumed inside the region.
+/// - [returned_outer]: Outer [LinearToken]s returned by the region.
+/// - [returned_param_indices]: Parameter slot indices returned by the region.
+struct TokenSummary {
+  consumed_outer: TokenSet,
+  consumed_param_indices: [int],
+  returned_outer: TokenSet,
+  returned_param_indices: [int],
+}
+
+/// Constructs an empty [TokenSummary].
+///
+/// ## Returns
+/// Empty [TokenSummary].
+empty_token_summary() -> TokenSummary = TokenSummary(
+  consumed_outer: token_set_empty(),
+  consumed_param_indices: [],
+  returned_outer: token_set_empty(),
+  returned_param_indices: [],
+);
+
+/// Combined fixed-state and polymorphic token summaries for one region, mirroring `RegionStateSummary`.
+///
+/// ## Fields
+/// - [fixed]: Fixed-state [TokenSummary].
+/// - [poly]: Polymorphic-class [TokenSummary].
+struct RegionStateSummary { fixed: TokenSummary, poly: TokenSummary }
+
+/// Constructs an empty [RegionStateSummary].
+///
+/// ## Returns
+/// Empty [RegionStateSummary].
+empty_region_state_summary() -> RegionStateSummary = RegionStateSummary(
+  fixed: empty_token_summary(),
+  poly: empty_token_summary(),
+);
+
+/// Partitions [states] into `(param_indices, outer_tokens)` for region [rid], mirroring
+/// `partition_region_states`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region being summarized.
+/// - [params]: Parameter values of [rid].
+/// - [states]: Active [TokenSet] before removing region-local definitions.
+///
+/// ## Returns
+/// Pair `(param_indices, outer_tokens)`.
+local partition_region_states(m: ZirModule, rid: RegionId, params: [ValueId], states: TokenSet) -> (
+  [int],
+  TokenSet,
+) {
+  // Record every parameter index present in states.
+  param_indices = loop i {
+    initial acc: [int] = [];
+    while i < params.len;
+    pv = get_int(params, i, -1);
+    acc' = if token_set_contains(states, #val(pv)) then acc.push(i) else acc;
+    acc
+  };
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  if states.len() <= reg.params.len + reg.nodes.len {
+    ks = states.keys();
+    outer = loop i {
+      initial out = token_set_empty();
+      while i < ks.len;
+      k = get_int(ks, i, 0);
+      keep = match linear_token_from_key(k) {
+        #rootPort(_) -> true,
+        #val(v) -> match value_get(m, v) { #some(vd) -> vd.region != rid, #none -> false },
+      };
+      out' = if keep then out.set(k, true) else out;
+      out
+    };
+    (param_indices, outer)
+  } else {
+    s1 = loop i {
+      initial cur = states;
+      while i < reg.params.len;
+      cur' = cur.remove(linear_token_key(#val(get_int(reg.params, i, -1))));
+      cur
+    };
+    empty_v: [ValueId] = [];
+    s2 = loop ni {
+      initial cur = s1;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+      cur' = loop oi {
+        initial inner = cur;
+        while oi < outs.len;
+        inner' = inner.remove(linear_token_key(#val(get_int(outs, oi, -1))));
+        inner
+      };
+      cur
+    };
+    (param_indices, s2)
+  }
+}
+
+/// Builds a [TokenSummary] for region [rid], mirroring `build_token_summary`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Summarized region handle.
+/// - [params]: Parameter values of [rid].
+/// - [consumed]: Tokens consumed inside [rid].
+/// - [returned]: Tokens returned from [rid].
+///
+/// ## Returns
+/// Partitioned [TokenSummary].
+build_token_summary(
+  m: ZirModule,
+  rid: RegionId,
+  params: [ValueId],
+  consumed: TokenSet,
+  returned: TokenSet,
+) -> TokenSummary {
+  (consumed_param_indices, consumed_outer) = partition_region_states(m, rid, params, consumed);
+  (returned_param_indices, returned_outer) = partition_region_states(m, rid, params, returned);
+  TokenSummary(consumed_outer:, consumed_param_indices:, returned_outer:, returned_param_indices:)
+}

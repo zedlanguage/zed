@@ -1,0 +1,405 @@
+//! Analytic forward-mode chain rules for elementary mathematical operations (`sin`, `cos`, `tan`, `exp`,
+//! `log`, `sqrt`, `fma`, `min`, `max`) registered in `JvpMathCatalog` (`zed/selfhost/zir/ad_jvp/math.zed`).
+//!
+//! Mirrors `emit_math_call_jvp`, `emit_math_op_jvp_raw`, and unary/ternary derivative rules from
+//! `crates/zed-zir/src/ad_jvp/math.rs` 1-to-1. Top-level dual math wrapper generation lives in
+//! `zir.ad_jvp.math_wrap`.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/math.rs.
+
+import zir.ad_jvp.arith_ops.{emit_tan_add_sub};
+
+import zir.ad_jvp.jvp_emit.{jb_emit_const_ty, jb_emit_prim_ty, jb_expect_1, jb_expect_3};
+
+import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_apply};
+
+import zir.ad_jvp.minmax.{emit_minmax_jvp};
+
+import zir.ad_jvp.shared.{
+  JvpMathOp,
+  ScalarCarrier,
+  join_scalar_tangent_ty,
+  jvp_math_op_arity,
+  scalar_carrier_is_float,
+  scalar_carrier_one_const,
+  scalar_carrier_to_zir_type,
+  scalar_carrier_two_const,
+};
+
+import zir.ad_jvp.state.{
+  DualOut,
+  DualRes,
+  JvpState,
+  StateValRes,
+  jvp_inc_zero_elided,
+  jvp_lookup_dual,
+  jvp_lookup_primal_math_func,
+};
+
+import zir.ad_jvp.types.{
+  MalformedOperandErr,
+  MissingMathCalleeErr,
+  TangentVal,
+  jvp_config_not_diff_atom,
+  tangent_val_is_zero,
+};
+
+import zir.ad_jvp.zero.{materialize_tangent};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import span.types.{Span};
+
+/// Emits dual-number primal + tangent for an `Apply(Direct(math_fid))` call site.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/math.rs::emit_math_call_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [op]: matched [JvpMathOp].
+/// - [carrier]: inferred [ScalarCarrier].
+/// - [orig_inputs]: source operand `ValueId`s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_math_call_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  op: JvpMathOp,
+  carrier: ScalarCarrier,
+  orig_inputs: [int],
+  span: Span,
+) -> DualRes = if orig_inputs.len != jvp_math_op_arity(op) {
+  #err(
+    #malformedOperand(
+      MalformedOperandErr(node: orig_nid, reason: "math op input count does not match operation arity"),
+    ),
+  )
+} else {
+  // Resolve every operand into parallel primal, tangent, and tangent-type slices.
+  col = loop i {
+    initial .ps: [int] = [];
+    initial .ts: [TangentVal] = [];
+    initial .tys: [ZirType] = [];
+    while i < orig_inputs.len;
+    inp = orig_inputs[i] else #outOfBounds -> 0;
+    d = jvp_lookup_dual(st, inp);
+    ps' = ps.push(d[0]);
+    ts' = ts.push(d[1]);
+    tys' = tys.push(d[2]);
+  };
+  emit_math_op_jvp_raw(st, jvp_rid, orig_nid, op, carrier, col.ps, col.ts, col.tys, span)
+};
+
+/// Emits dual-number primal + tangent for [op] given already-resolved dual operands.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/math.rs::emit_math_op_jvp_raw` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [op]: elementary [JvpMathOp].
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [primals]: operand primal `ValueId`s.
+/// - [tangents]: operand [TangentVal]s.
+/// - [tan_tys]: operand tangent [ZirType]s.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_math_op_jvp_raw(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  op: JvpMathOp,
+  carrier: ScalarCarrier,
+  primals: [int],
+  tangents: [TangentVal],
+  tan_tys: [ZirType],
+  span: Span,
+) -> DualRes = match op {
+  #sin -> emit_unary_math_jvp(st, jvp_rid, orig_nid, op, carrier, primals, tangents, tan_tys, span),
+  #cos -> emit_unary_math_jvp(st, jvp_rid, orig_nid, op, carrier, primals, tangents, tan_tys, span),
+  #tan -> emit_unary_math_jvp(st, jvp_rid, orig_nid, op, carrier, primals, tangents, tan_tys, span),
+  #exp -> emit_unary_math_jvp(st, jvp_rid, orig_nid, op, carrier, primals, tangents, tan_tys, span),
+  #log -> emit_unary_math_jvp(st, jvp_rid, orig_nid, op, carrier, primals, tangents, tan_tys, span),
+  #sqrt -> emit_unary_math_jvp(st, jvp_rid, orig_nid, op, carrier, primals, tangents, tan_tys, span),
+  #fma -> emit_fma_jvp(st, jvp_rid, orig_nid, carrier, primals, tangents, tan_tys, span),
+  #min -> #ok(emit_minmax_jvp(st, jvp_rid, orig_nid, carrier, primals, tangents, tan_tys, false, span)),
+  #max -> #ok(emit_minmax_jvp(st, jvp_rid, orig_nid, carrier, primals, tangents, tan_tys, true, span)),
+};
+
+/// Emits a direct call to the cloned primal helper function implementing [op].
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: requesting `NodeId`.
+/// - [op]: required elementary [JvpMathOp].
+/// - [args]: primal call arguments.
+/// - [base_ty]: scalar return [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [StateValRes] or `#err(#missingMathCallee(...))`.
+local call_primal_math(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  op: JvpMathOp,
+  args: [int],
+  base_ty: ZirType,
+  span: Span,
+) -> StateValRes = match jvp_lookup_primal_math_func(st, op) {
+  #none -> #err(#missingMathCallee(MissingMathCalleeErr(op:, node: orig_nid))),
+  #some(fid) -> {
+    a_em = jb_emit_apply(st.builder, jvp_rid, #direct(fid), args, [edge_fact_typed(base_ty)], span);
+    ex = jb_expect_1(a_em[0], a_em[1], orig_nid, "math callee result");
+    #ok((st with { builder = ex[0] }, ex[1]))
+  },
+};
+
+/// Emits dual-number unary elementary function (`sin`, `cos`, `tan`, `exp`, `log`, `sqrt`).
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [op]: unary [JvpMathOp].
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [primals]: single-element primal operand slice.
+/// - [tangents]: single-element tangent slice.
+/// - [tan_tys]: single-element tangent type slice.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+local emit_unary_math_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  op: JvpMathOp,
+  carrier: ScalarCarrier,
+  primals: [int],
+  tangents: [TangentVal],
+  tan_tys: [ZirType],
+  span: Span,
+) -> DualRes {
+  ex = jb_expect_1(st.builder, primals, orig_nid, "unary math op expects 1 operand");
+  st1 = st with { builder = ex[0] };
+  px = ex[1];
+  tx = tangents[0] else #outOfBounds -> #zero;
+  tx_ty = tan_tys[0] else #outOfBounds -> #unit;
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  match call_primal_math(st1, jvp_rid, orig_nid, op, [px], base_ty, span) {
+    #err(e) -> #err(e),
+    #ok(p_res) -> {
+      st2 = p_res[0];
+      py = p_res[1];
+      if tangent_val_is_zero(tx) && (!scalar_carrier_is_float(carrier) || st2.config.mode == #reals) {
+        #ok(DualOut(st: jvp_inc_zero_elided(st2), primal: py, tan: #zero, tan_ty: base_ty))
+      } else {
+        mat = materialize_tangent(st2.builder, jvp_rid, tx, tx_ty, span);
+        st3 = st2 with { builder = mat[0] };
+        dx = mat[1];
+        nd = jvp_config_not_diff_atom(st3.config);
+        dy_ty = join_scalar_tangent_ty(carrier, #some(tx_ty), #none, nd);
+        d_res = match op {
+          #sin -> emit_trig_deriv(st3, jvp_rid, orig_nid, op, carrier, px, py, dx, dy_ty, span),
+          #cos -> emit_trig_deriv(st3, jvp_rid, orig_nid, op, carrier, px, py, dx, dy_ty, span),
+          #tan -> emit_trig_deriv(st3, jvp_rid, orig_nid, op, carrier, px, py, dx, dy_ty, span),
+          _ -> #ok(emit_exp_log_sqrt_deriv(st3, jvp_rid, op, carrier, px, py, dx, dy_ty, span)),
+        };
+        match d_res {
+          #err(e) -> #err(e),
+          #ok(dr) -> #ok(DualOut(st: dr[0], primal: py, tan: #val(dr[1]), tan_ty: dy_ty)),
+        }
+      }
+    },
+  }
+}
+
+/// Emits analytic trigonometric derivatives (`cos(x)*dx`, `-(sin(x)*dx)`, `(1 + y^2)*dx`).
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: requesting `NodeId`.
+/// - [op]: `#sin`, `#cos`, or `#tan`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [px]: primal argument.
+/// - [py]: primal output.
+/// - [dx]: materialized input tangent.
+/// - [dy_ty]: joined output tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [StateValRes].
+local emit_trig_deriv(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  op: JvpMathOp,
+  carrier: ScalarCarrier,
+  px: int,
+  py: int,
+  dx: int,
+  dy_ty: ZirType,
+  span: Span,
+) -> StateValRes {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  match op {
+    #sin -> match call_primal_math(st, jvp_rid, orig_nid, #cos, [px], base_ty, span) {
+      #err(e) -> #err(e),
+      #ok(c_res) -> {
+        em = jb_emit_prim_ty(c_res[0].builder, jvp_rid, #mul, [c_res[1], dx], dy_ty, span);
+        #ok((c_res[0] with { builder = em[0] }, em[1]))
+      },
+    },
+    #cos -> match call_primal_math(st, jvp_rid, orig_nid, #sin, [px], base_ty, span) {
+      #err(e) -> #err(e),
+      #ok(s_res) -> {
+        m_em = jb_emit_prim_ty(s_res[0].builder, jvp_rid, #mul, [s_res[1], dx], dy_ty, span);
+        n_em = jb_emit_prim_ty(m_em[0], jvp_rid, #neg, [m_em[1]], dy_ty, span);
+        #ok((s_res[0] with { builder = n_em[0] }, n_em[1]))
+      },
+    },
+    _ -> {
+      e1 = jb_emit_const_ty(st.builder, jvp_rid, scalar_carrier_one_const(carrier), base_ty, span);
+      e2 = jb_emit_prim_ty(e1[0], jvp_rid, #mul, [py, py], base_ty, span);
+      e3 = jb_emit_prim_ty(e2[0], jvp_rid, #add, [e1[1], e2[1]], base_ty, span);
+      e4 = jb_emit_prim_ty(e3[0], jvp_rid, #mul, [e3[1], dx], dy_ty, span);
+      #ok((st with { builder = e4[0] }, e4[1]))
+    },
+  }
+}
+
+/// Emits analytic `exp`, `log`, or `sqrt` derivative (`py * dx`, `dx / px`, `dx / (2 * py)`).
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [op]: `#exp`, `#log`, or `#sqrt`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [px]: primal input.
+/// - [py]: primal output.
+/// - [dx]: materialized input tangent.
+/// - [dy_ty]: joined output tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(state, dy_vid)`.
+local emit_exp_log_sqrt_deriv(
+  st: JvpState,
+  jvp_rid: int,
+  op: JvpMathOp,
+  carrier: ScalarCarrier,
+  px: int,
+  py: int,
+  dx: int,
+  dy_ty: ZirType,
+  span: Span,
+) -> (JvpState, int) {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  match op {
+    #exp -> {
+      em = jb_emit_prim_ty(st.builder, jvp_rid, #mul, [py, dx], dy_ty, span);
+      (st with { builder = em[0] }, em[1])
+    },
+    #log -> {
+      em = jb_emit_prim_ty(st.builder, jvp_rid, #div, [dx, px], dy_ty, span);
+      (st with { builder = em[0] }, em[1])
+    },
+    _ -> {
+      e1 = jb_emit_const_ty(st.builder, jvp_rid, scalar_carrier_two_const(carrier), base_ty, span);
+      e2 = jb_emit_prim_ty(e1[0], jvp_rid, #mul, [e1[1], py], base_ty, span);
+      e3 = jb_emit_prim_ty(e2[0], jvp_rid, #div, [dx, e2[1]], dy_ty, span);
+      (st with { builder = e3[0] }, e3[1])
+    },
+  }
+}
+
+/// Emits dual-number `fma(a, b, c)` with tangent $a\,db + b\,da + dc$.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [primals]: three primal operands `(a, b, c)`.
+/// - [tangents]: three operand tangents `(da, db, dc)`.
+/// - [tan_tys]: three operand tangent types.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+local emit_fma_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  primals: [int],
+  tangents: [TangentVal],
+  tan_tys: [ZirType],
+  span: Span,
+) -> DualRes {
+  ex = jb_expect_3(st.builder, primals, orig_nid, "fma expects 3 operands");
+  st1 = st with { builder = ex[0] };
+  pa = ex[1];
+  pb = ex[2];
+  pc = ex[3];
+  ta = tangents[0] else #outOfBounds -> #zero;
+  tb = tangents[1] else #outOfBounds -> #zero;
+  tc = tangents[2] else #outOfBounds -> #zero;
+  ta_ty = tan_tys[0] else #outOfBounds -> #unit;
+  tb_ty = tan_tys[1] else #outOfBounds -> #unit;
+  tc_ty = tan_tys[2] else #outOfBounds -> #unit;
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  match call_primal_math(st1, jvp_rid, orig_nid, #fma, [pa, pb, pc], base_ty, span) {
+    #err(e) -> #err(e),
+    #ok(p_res) -> {
+      t1 = emit_fma_term(p_res[0], jvp_rid, carrier, pa, tb, tb_ty, span);
+      t2 = emit_fma_term(t1[0], jvp_rid, carrier, pb, ta, ta_ty, span);
+      s12 = emit_tan_add_sub(t2[0], jvp_rid, carrier, t1[1], t1[2], t2[1], t2[2], false, span);
+      s3 = emit_tan_add_sub(s12[0], jvp_rid, carrier, s12[1], s12[2], tc, tc_ty, false, span);
+      #ok(DualOut(st: s3[0], primal: p_res[1], tan: s3[1], tan_ty: s3[2]))
+    },
+  }
+}
+
+/// Emits one bilinear product term `primal * tan` inside `emit_fma_jvp`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [primal]: primal factor `ValueId`.
+/// - [tan]: tangent factor [TangentVal].
+/// - [tan_ty]: tangent factor [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(state, tangent_val, tangent_ty)`.
+local emit_fma_term(
+  st: JvpState,
+  jvp_rid: int,
+  carrier: ScalarCarrier,
+  primal: int,
+  tan: TangentVal,
+  tan_ty: ZirType,
+  span: Span,
+) -> (JvpState, TangentVal, ZirType) = if tangent_val_is_zero(tan)
+  && (!scalar_carrier_is_float(carrier) || st.config.mode == #reals) {
+  (jvp_inc_zero_elided(st), #zero, scalar_carrier_to_zir_type(carrier))
+} else {
+  mat = materialize_tangent(st.builder, jvp_rid, tan, tan_ty, span);
+  nd = jvp_config_not_diff_atom(st.config);
+  out_ty = join_scalar_tangent_ty(carrier, #some(tan_ty), #none, nd);
+  em = jb_emit_prim_ty(mat[0], jvp_rid, #mul, [primal, mat[1]], out_ty, span);
+  (st with { builder = em[0] }, #val(em[1]), out_ty)
+};

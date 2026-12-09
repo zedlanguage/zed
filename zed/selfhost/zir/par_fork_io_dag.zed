@@ -1,0 +1,440 @@
+//! `O(V + E)` DAG acyclicity, word-packed 256-bit transitive-reduction verification, and inter-chunk
+//! `VersionRank` monotonicity checks for `#dagSchedule` plans.
+//!
+//! Mirrors the DAG verification, bitset, and `VersionRank` sections of `crates/zed-zir/src/par_fork_io.rs`
+//! (`R7-02b/par-fork-plan`) in pure `SyntaxMode::DotAssign`.
+//!
+//! Mirrors: crates/zed-zir/src/par_fork_io.rs
+
+import zir.ddg_rank.{VersionRank, version_rank_strictly_precedes};
+
+import zir.error.{ZirError};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.par_fork.{DagChunkEdge, DagChunkMeta, DagInputSource, DagSchedulePlan, work_quantum_zero};
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_new, bitset_union_with};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{sort_ints};
+
+import zir.ir_ids.{ValueId};
+
+/// Maximum coarsened chunk count supported by `O(V + E)` transitive-reduction bitset verification
+/// (`4 * 64 = 256` chunks).
+MAX_TRANSITIVE_REDUCE_CHUNKS = 256;
+
+/// Sets bit [idx] in [bs], mirroring Rust `bitset_set` on a `[u64; 4]` ancestor set.
+///
+/// ## Params
+/// - [bs]: Ancestor bitset.
+/// - [idx]: Chunk index in `0..MAX_TRANSITIVE_REDUCE_CHUNKS`.
+///
+/// ## Returns
+/// [bs] with bit [idx] set.
+bitset_set(bs: BitSet, idx: int) -> BitSet {
+  (out, _) = bitset_insert(bs, idx);
+  out
+}
+
+/// Tests bit [idx] of [bs], mirroring Rust `bitset_has` on a `[u64; 4]` ancestor set.
+///
+/// ## Params
+/// - [bs]: Ancestor bitset.
+/// - [idx]: Chunk index in `0..MAX_TRANSITIVE_REDUCE_CHUNKS`.
+///
+/// ## Returns
+/// `true` iff bit [idx] is set in [bs].
+bitset_has(bs: BitSet, idx: int) -> bool {
+  bitset_contains(bs, idx)
+}
+
+/// Computes `dst | src`, mirroring Rust `bitset_or` on `[u64; 4]` ancestor sets.
+///
+/// ## Params
+/// - [dst]: Ancestor bitset to extend.
+/// - [src]: Ancestor bitset to merge in.
+///
+/// ## Returns
+/// Bitwise union of [dst] and [src].
+local bitset_or(dst: BitSet, src: BitSet) -> BitSet {
+  (out, _) = bitset_union_with(dst, src);
+  out
+}
+
+/// Constructs an `#invalidAttachedPlan` [ZirError] for attached plan validators.
+///
+/// ## Params
+/// - [kind]: Plan table name (e.g. `"dag_schedule"` or `"par_fork_plan"`).
+/// - [index]: Zero-based plan or node index.
+/// - [detail]: Human-readable diagnostic explanation.
+///
+/// ## Returns
+/// `#invalidAttachedPlan(kind, index, detail)`.
+plan_err(kind: Utf8String, index: int, detail: Utf8String) -> ZirError {
+  #invalidAttachedPlan(kind, index, detail)
+}
+
+/// Adjacency lists, predecessor lists, and in-degrees for a chunk DAG.
+///
+/// ## Fields
+/// - [adj]: Per-chunk sorted outgoing neighbor lists.
+/// - [preds]: Per-chunk incoming predecessor lists.
+/// - [indeg]: Per-chunk incoming edge counts.
+local struct DagAdj { adj: [[int]], preds: [[int]], indeg: [int] }
+
+/// Returns a sentinel [DagChunkMeta] for bounds-checked indexing fallbacks.
+local default_chunk_meta() -> DagChunkMeta {
+  DagChunkMeta(
+    region: -1,
+    quantum: work_quantum_zero(),
+    heft_rank: 0,
+    lpt_rank: 0,
+    heft_lane: 0,
+    input_sources: [],
+    result_count: 0,
+  )
+}
+
+/// Allocates `n` empty `[int]` lists for adjacency or predecessor tables.
+local fill_empty_int_lists(n: int) -> [[int]] {
+  loop i {
+    initial .out: [[int]] = [];
+    while i < n;
+    empty: [int] = [];
+    out' = out.push(empty);
+  }.out
+}
+
+/// Updates slot [idx] of an adjacency table `[[int]]` without `RC=2` copying.
+local set_int_list(tbl: [[int]], idx: int, row: [int]) -> [[int]] {
+  // Bounds-check first so `tbl.set` consumes `tbl` uniquely at `RC=1`.
+  empty_tbl: [[int]] = [];
+  if idx < 0 || idx >= tbl.len { tbl } else { tbl.set(idx, row) else #outOfBounds -> empty_tbl }
+}
+
+/// Updates slot [idx] of a `[BitSet]` array without `RC=2` copying.
+local set_bitset(tbl: [BitSet], idx: int, bs: BitSet) -> [BitSet] {
+  empty_tbl: [BitSet] = [];
+  if idx < 0 || idx >= tbl.len { tbl } else { tbl.set(idx, bs) else #outOfBounds -> empty_tbl }
+}
+
+/// Checks whether sorted integer array [xs] contains any consecutive duplicate.
+local has_sorted_dup(xs: [int]) -> bool {
+  loop i {
+    initial .dup = false;
+    while i + 1 < xs.len && !dup;
+    a = xs[i] else #outOfBounds -> 0;
+    b = xs[i + 1] else #outOfBounds -> 1;
+    if a == b {
+      dup' = true;
+    };
+  }.dup
+}
+
+/// Builds adjacency, predecessor, and in-degree tables from [edges], rejecting out-of-bounds endpoints,
+/// self-loops, and duplicate edges.
+///
+/// ## Params
+/// - [index]: Schedule plan index for diagnostics.
+/// - [n]: Number of coarsened chunks.
+/// - [edges]: Explicit readiness edges.
+///
+/// ## Returns
+/// Validated [DagAdj], or `#err(ZirError)` on malformed edges.
+local build_dag_adj(index: int, n: int, edges: [DagChunkEdge]) -> DagAdj | #err(ZirError) {
+  def_edge: DagChunkEdge = DagChunkEdge(from_chunk: -1, to_chunk: -1);
+  empty_row: [int] = [];
+  // Step 1: validate endpoints and populate raw `adj`, `preds`, and `indeg`.
+  built = loop i {
+    initial .adj = fill_empty_int_lists(n);
+    initial .preds = fill_empty_int_lists(n);
+    initial .indeg = fill_ints(n, 0);
+    initial .ok = true;
+    while i < edges.len && ok;
+    e = edges[i] else #outOfBounds -> def_edge;
+    u = e.from_chunk;
+    v = e.to_chunk;
+    if u < 0 || u >= n || v < 0 || v >= n || u == v {
+      ok' = false;
+    } else {
+      row_u = adj[u] else #outOfBounds -> empty_row;
+      row_v = preds[v] else #outOfBounds -> empty_row;
+      deg_v = indeg[v] else #outOfBounds -> 0;
+      adj' = set_int_list(adj, u, row_u.push(v));
+      preds' = set_int_list(preds, v, row_v.push(u));
+      indeg' = set_int(indeg, v, deg_v + 1);
+    };
+  };
+  if !built.ok { #err(plan_err("dag_schedule", index, "edge endpoint out of bounds or self-loop")) } else {
+    // Step 2: sort each adjacency row and reject duplicate edges.
+    checked = loop u {
+      initial .adj = built.adj;
+      initial .ok = true;
+      while u < n && ok;
+      row = sort_ints(adj[u] else #outOfBounds -> empty_row);
+      if has_sorted_dup(row) {
+        ok' = false;
+      } else {
+        adj' = set_int_list(adj, u, row);
+      };
+    };
+    if !checked.ok { #err(plan_err("dag_schedule", index, "duplicate edge in schedule")) } else {
+      DagAdj(adj: checked.adj, preds: built.preds, indeg: built.indeg)
+    }
+  }
+}
+
+/// Runs Kahn's BFS topological sort over [adj] and [indeg], rejecting cycles.
+///
+/// ## Params
+/// - [index]: Schedule plan index for diagnostics.
+/// - [n]: Number of coarsened chunks.
+/// - [adj]: Outgoing neighbor lists.
+/// - [indeg]: Incoming degree array.
+///
+/// ## Returns
+/// Topological ordering `[int]` of length [n], or `#err(ZirError)` on a cycle.
+local kahn_topo_sort(index: int, n: int, adj: [[int]], indeg: [int]) -> [int] | #err(ZirError) {
+  empty_row: [int] = [];
+  // Seed queue with every source chunk having zero in-degree.
+  init_q = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    if (indeg[i] else #outOfBounds -> 1) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  // Pop queue entries with a monotone `head` cursor and relax outgoing edges.
+  bfs = loop {
+    initial queue = init_q;
+    initial head = 0;
+    initial deg = indeg;
+    initial .topo: [int] = [];
+    while head < queue.len;
+    u = queue[head] else #outOfBounds -> 0;
+    nbrs = adj[u] else #outOfBounds -> empty_row;
+    relaxed = loop j {
+      initial .q_acc = queue;
+      initial .d_acc = deg;
+      while j < nbrs.len;
+      v = nbrs[j] else #outOfBounds -> 0;
+      nv = (d_acc[v] else #outOfBounds -> 1) - 1;
+      d_acc' = set_int(d_acc, v, nv);
+      if nv == 0 {
+        q_acc' = q_acc.push(v);
+      };
+    };
+    queue' = relaxed.q_acc;
+    deg' = relaxed.d_acc;
+    head' = head + 1;
+    topo' = topo.push(u);
+  };
+  if bfs.topo.len != n { #err(plan_err("dag_schedule", index, "cycle in DagSchedule edges")) } else {
+    bfs.topo
+  }
+}
+
+/// Allocates `n` empty [BitSet] ancestor sets.
+local fill_empty_bitsets(n: int) -> [BitSet] {
+  loop i {
+    initial .out: [BitSet] = [];
+    while i < n;
+    out' = out.push(bitset_new());
+  }.out
+}
+
+/// Validates strict acyclicity via Kahn topological sort and strict transitive reduction in `O(V + E)` using
+/// ancestor bitsets of at most `MAX_TRANSITIVE_REDUCE_CHUNKS` bits.
+///
+/// ## Params
+/// - [index]: Schedule plan index for diagnostics.
+/// - [n]: Number of coarsened chunks (`<= 256`).
+/// - [edges]: Explicit readiness edges.
+///
+/// ## Returns
+/// Per-chunk strict ancestor bitset table `[BitSet]`, or `#err(ZirError)`.
+validate_dag_acyclic_and_transitive_reduced(index: int, n: int, edges: [DagChunkEdge]) -> [BitSet]
+  | #err(ZirError) {
+  if n < 0 || n > MAX_TRANSITIVE_REDUCE_CHUNKS {
+    #err(plan_err("dag_schedule", index, "chunk count exceeds MAX_TRANSITIVE_REDUCE_CHUNKS"))
+  } else {
+    match build_dag_adj(index, n, edges) {
+      #err(e) -> #err(e),
+      dag -> match kahn_topo_sort(index, n, dag.adj, dag.indeg) {
+        #err(e) -> #err(e),
+        topo -> {
+          // `reach[v]` = strict ancestors of `v`; `iv` = ancestors reachable via >= 2 hops.
+          empty_row: [int] = [];
+          def_bs: BitSet = bitset_new();
+          tr = loop i {
+            initial .reach = fill_empty_bitsets(n);
+            initial .ok = true;
+            while i < topo.len && ok;
+            v = topo[i] else #outOfBounds -> 0;
+            ps = dag.preds[v] else #outOfBounds -> empty_row;
+            acc_v = loop j {
+              initial .rv = bitset_new();
+              initial .iv = bitset_new();
+              while j < ps.len;
+              u = ps[j] else #outOfBounds -> 0;
+              ru = reach[u] else #outOfBounds -> def_bs;
+              iv' = bitset_or(iv, ru);
+              rv' = bitset_or(bitset_set(rv, u), ru);
+            };
+            // Reject any direct predecessor already reachable via >= 2 hops.
+            redundant = loop j {
+              initial .bad = false;
+              while j < ps.len && !bad;
+              u = ps[j] else #outOfBounds -> 0;
+              if bitset_has(acc_v.iv, u) {
+                bad' = true;
+              };
+            }.bad;
+            if redundant {
+              ok' = false;
+            } else {
+              reach' = set_bitset(reach, v, acc_v.rv);
+            };
+          };
+          if !tr.ok {
+            #err(
+              plan_err(
+                "dag_schedule",
+                index,
+                "DagSchedule edges are not transitive-reduced (redundant edge)",
+              ),
+            )
+          } else { tr.reach }
+        },
+      },
+    }
+  }
+}
+
+/// Validates strict `VersionRank` monotonicity for a single inter-chunk input.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [plan]: Target [DagSchedulePlan].
+/// - [src]: Input binding source.
+/// - [dst_param]: Consumer chunk parameter value.
+/// - [rank_by_val]: Indexed `ValueId -> VersionRank` map.
+///
+/// ## Returns
+/// `#ok` when unranked, outer, or strictly ordered; else `#err(ZirError)`.
+local check_one_chunk_rank(
+  m: ZirModule,
+  plan: DagSchedulePlan,
+  src: DagInputSource,
+  dst_param: ValueId,
+  rank_by_val: int ->? VersionRank,
+) -> #ok | #err(ZirError) {
+  def_reg: Region = Region(kind: #dagChunk, params: [], nodes: [], results: []);
+  def_meta: DagChunkMeta = default_chunk_meta();
+  match src {
+    #outerInput(_) -> #ok,
+    #chunkOutput(chunk, result_idx) -> match rank_by_val.get(dst_param) {
+      #notFound -> #ok,
+      dr -> if chunk < 0 || chunk >= plan.chunks.len { #ok } else {
+        prod_meta = plan.chunks[chunk] else #outOfBounds -> def_meta;
+        if prod_meta.region < 0 || prod_meta.region >= m.regions.len { #ok } else {
+          prod_reg = m.regions[prod_meta.region] else #outOfBounds -> def_reg;
+          if result_idx < 0 || result_idx >= prod_reg.results.len { #ok } else {
+            src_val = prod_reg.results[result_idx] else #outOfBounds -> -1;
+            match rank_by_val.get(src_val) {
+              #notFound -> #err(
+                #invalidDdgRank(dst_param, "ranked DagSchedule chunk input requires ranked producer output"),
+              ),
+              sr -> if !version_rank_strictly_precedes(sr, dr) {
+                #err(
+                  #invalidDdgRank(
+                    dst_param,
+                    "DagSchedule chunk input version_rank must exceed producer rank",
+                  ),
+                )
+              } else { #ok },
+            }
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Checks one chunk's inter-chunk inputs for strict `VersionRank` monotonicity.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [plan]: Target [DagSchedulePlan].
+/// - [meta]: Chunk metadata being inspected.
+/// - [dst_reg]: Region corresponding to [meta].
+/// - [rank_by_val]: Indexed `ValueId -> VersionRank` map.
+///
+/// ## Returns
+/// `#ok` when all ranked inter-chunk inputs strictly exceed producer ranks, else `#err(ZirError)`.
+local check_chunk_version_ranks(
+  m: ZirModule,
+  plan: DagSchedulePlan,
+  meta: DagChunkMeta,
+  dst_reg: Region,
+  rank_by_val: int ->? VersionRank,
+) -> #ok | #err(ZirError) {
+  lim = if meta.input_sources.len < dst_reg.params.len then meta.input_sources.len else dst_reg.params.len;
+  res = loop j {
+    initial .ok = true;
+    initial .err_val: ZirError = #emptyGraph;
+    while j < lim && ok;
+    src: DagInputSource = meta.input_sources[j] else #outOfBounds -> #outerInput(0);
+    dst_param = dst_reg.params[j] else #outOfBounds -> -1;
+    step_ok = match check_one_chunk_rank(m, plan, src, dst_param, rank_by_val) {
+      #ok -> true,
+      #err(e) -> {
+        err_val' = e;
+        false
+      },
+    };
+    if !step_ok {
+      ok' = false;
+    };
+  };
+  if res.ok { #ok } else { #err(res.err_val) }
+}
+
+/// Verifies every inter-chunk data edge in [plan] preserves strict `VersionRank` monotonicity
+/// (`rank(producer) < rank(consumer)`).
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [plan]: Attached [DagSchedulePlan].
+/// - [rank_by_val]: Indexed `ValueId -> VersionRank` lookup map.
+///
+/// ## Returns
+/// `#ok` when all inter-chunk version ranks are strictly increasing, else `#err(ZirError)`.
+check_dag_version_rank_order(m: ZirModule, plan: DagSchedulePlan, rank_by_val: int ->? VersionRank) -> #ok
+  | #err(ZirError) {
+  def_reg: Region = Region(kind: #dagChunk, params: [], nodes: [], results: []);
+  def_meta: DagChunkMeta = default_chunk_meta();
+  res = loop i {
+    initial .ok = true;
+    initial .err_val: ZirError = #emptyGraph;
+    while i < plan.chunks.len && ok;
+    meta = plan.chunks[i] else #outOfBounds -> def_meta;
+    if meta.region >= 0 && meta.region < m.regions.len {
+      dst_reg = m.regions[meta.region] else #outOfBounds -> def_reg;
+      step_ok = match check_chunk_version_ranks(m, plan, meta, dst_reg, rank_by_val) {
+        #ok -> true,
+        #err(e) -> {
+          err_val' = e;
+          false
+        },
+      };
+      if !step_ok {
+        ok' = false;
+      };
+    };
+  };
+  if res.ok { #ok } else { #err(res.err_val) }
+}

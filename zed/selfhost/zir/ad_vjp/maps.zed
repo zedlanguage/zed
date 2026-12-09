@@ -1,0 +1,276 @@
+//! Open-addressing integer maps, sets, deterministic $O(n \log n)$ sorting, and dense `RC=1` array updaters
+//! for reverse-mode AD (`zed/selfhost/zir/ad_vjp/maps.zed`).
+//!
+//! Provides amortized $O(1)$ hash tables (`IntIntMap`) and dense typed array helpers so per-region
+//! forward/reverse translation runs in strictly iterative $O(V + E)$ time without $O(R \cdot V)$ table
+//! allocation or `RC=2` clones.
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl.rs (the `HashMap` tables of the reverse-mode state)
+
+import zir.ad_jvp.shared.{OptZirType};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{OptInt, sort_ints};
+
+/// Open-addressing hash map from integer handle (`ValueId`, `NodeId`, `FuncId`) to `int`.
+///
+/// Maintains power-of-two capacity with load factor $\le 0.5$ so probe lengths stay $O(1)$ amortized and
+/// every update consumes arrays linearly (`RC=1`).
+///
+/// ## Fields
+/// - [keys]: slot key array of power-of-two length.
+/// - [vals]: parallel slot value array.
+/// - [used]: parallel occupancy flags (`true` when slot holds a live entry).
+/// - [count]: number of live key-value entries stored.
+struct IntIntMap { keys: [int], vals: [int], used: [bool], count: int }
+
+/// Optional `[int]` lookup result from [ValListMap].
+///
+/// ## Variants
+/// - [#none]: key absent.
+/// - [#some]: associated integer list.
+type OptIntList = #none | #some([int]);
+
+/// Map from `ValueId` to `[int]` used for `local_cap_lambdas` (Rust `FastHashMap<ValueId, Vec<ValueId>>`).
+///
+/// ## Fields
+/// - [entries]: closure `ValueId` to captured outer `ValueId` list.
+struct ValListMap { entries: Map(int, [int]) }
+
+/// Computes a fast avalanche integer hash for open-addressing slot indexing.
+///
+/// ## Params
+/// - [k]: integer key.
+///
+/// ## Returns
+/// Non-negative mixed integer hash value.
+local hash_i64(k: int) -> int {
+  // Multiplicative Knuth/SplitMix step keeps dense sequential IDs well-spread.
+  x = k * 2654435761 + 1013904223;
+  y = if x < 0 then -x else x;
+  y
+}
+
+/// Creates a fresh empty [IntIntMap] with initial capacity `8`.
+///
+/// ## Returns
+/// Empty [IntIntMap] ready for amortized $O(1)$ insertions.
+iimap_new() -> IntIntMap = IntIntMap(
+  keys: fill_ints(8, 0),
+  vals: fill_ints(8, 0),
+  used: fill_bools(8, false),
+  count: 0,
+);
+
+/// Creates a fresh empty [IntIntMap] sized to hold [cap_hint] entries without rehashing.
+///
+/// ## Params
+/// - [cap_hint]: power-of-two backing table capacity (clamped to `>= 8`).
+///
+/// ## Returns
+/// Empty [IntIntMap] with capacity `max(8, cap_hint)`.
+local iimap_with_cap(cap_hint: int) -> IntIntMap {
+  cap = if cap_hint < 8 then 8 else cap_hint;
+  IntIntMap(keys: fill_ints(cap, 0), vals: fill_ints(cap, 0), used: fill_bools(cap, false), count: 0)
+}
+
+/// Finds the table slot holding [key], or the first empty probe slot if absent.
+///
+/// ## Params
+/// - [m]: hash table to probe.
+/// - [key]: target integer key.
+///
+/// ## Returns
+/// Tuple `(found, slot_idx)`.
+local iimap_probe(m: IntIntMap, key: int) -> (bool, int) {
+  cap = m.keys.len;
+  mask = cap - 1;
+  start = bitAnd(hash_i64(key), mask);
+  // Linear probe guaranteed to terminate because load factor is strictly <= 0.5.
+  res = loop step {
+    initial .slot = start;
+    initial .found = false;
+    initial done = false;
+    while !done && step < cap;
+    is_used = m.used[slot] else #outOfBounds -> false;
+    if !is_used {
+      done' = true;
+    } else {
+      k = m.keys[slot] else #outOfBounds -> 0;
+      if k == key {
+        found' = true;
+        done' = true;
+      } else {
+        slot' = bitAnd(slot + 1, mask);
+      };
+    };
+  };
+  (res.found, res.slot)
+}
+
+/// Looks up [key] in [m], returning `#some(val)` on hit or `#none` on miss.
+///
+/// ## Params
+/// - [m]: hash map to query.
+/// - [key]: integer key.
+///
+/// ## Returns
+/// `#some(val)` if present, otherwise `#none`.
+iimap_get(m: IntIntMap, key: int) -> OptInt {
+  p = iimap_probe(m, key);
+  if p[0] { #some(m.vals[p[1]] else #outOfBounds -> 0) } else { #none }
+}
+
+/// Returns `true` iff [key] is present in [m].
+///
+/// ## Params
+/// - [m]: hash map to query.
+/// - [key]: integer key.
+///
+/// ## Returns
+/// `true` when [key] exists in [m].
+iimap_contains(m: IntIntMap, key: int) -> bool = iimap_probe(m, key)[0];
+
+/// Inserts or updates `(key, val)` into [m] without checking load factor.
+///
+/// ## Params
+/// - [m]: table with guaranteed spare capacity.
+/// - [key]: integer key.
+/// - [val]: mapped integer value.
+///
+/// ## Returns
+/// Updated [IntIntMap].
+local iimap_insert_no_grow(m: IntIntMap, key: int, val: int) -> IntIntMap {
+  p = iimap_probe(m, key);
+  slot = p[1];
+  if p[0] {
+    // Key already present: overwrite value slot linearly in place.
+    m with { vals = set_int(m.vals, slot, val) }
+  } else {
+    // Empty slot: claim slot and increment live count.
+    IntIntMap(
+      keys: set_int(m.keys, slot, key),
+      vals: set_int(m.vals, slot, val),
+      used: set_bool(m.used, slot, true),
+      count: m.count + 1,
+    )
+  }
+}
+
+/// Rehashes every occupied entry of [m] into a doubled capacity table.
+///
+/// ## Params
+/// - [m]: full table whose load threshold was reached.
+///
+/// ## Returns
+/// Fresh [IntIntMap] with double the backing capacity.
+local iimap_rehash(m: IntIntMap) -> IntIntMap {
+  new_cap = m.keys.len * 2;
+  loop i {
+    initial .dst = iimap_with_cap(new_cap);
+    while i < m.keys.len;
+    is_used = m.used[i] else #outOfBounds -> false;
+    dst' = if is_used {
+      k = m.keys[i] else #outOfBounds -> 0;
+      v = m.vals[i] else #outOfBounds -> 0;
+      iimap_insert_no_grow(dst, k, v)
+    } else { dst };
+  }.dst
+}
+
+/// Inserts or replaces `(key -> val)` in [m], growing automatically to keep load $\le 0.5$.
+///
+/// ## Params
+/// - [m]: map consumed linearly.
+/// - [key]: integer key.
+/// - [val]: integer value.
+///
+/// ## Returns
+/// Updated [IntIntMap].
+iimap_set(m: IntIntMap, key: int, val: int) -> IntIntMap {
+  grown = if (m.count + 1) * 2 > m.keys.len then iimap_rehash(m) else m;
+  iimap_insert_no_grow(grown, key, val)
+}
+
+/// Collects every live key stored in [m] into an unsorted `[int]` array.
+///
+/// ## Params
+/// - [m]: map to inspect.
+///
+/// ## Returns
+/// Array containing all live keys in bucket order.
+iimap_keys(m: IntIntMap) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < m.keys.len;
+  is_used = m.used[i] else #outOfBounds -> false;
+  out' = if is_used {
+    k = m.keys[i] else #outOfBounds -> 0;
+    out.push(k)
+  } else { out };
+}.out;
+
+/// Collects and deterministically sorts all keys present in [m].
+///
+/// ## Params
+/// - [m]: hash map (typically used as an integer set).
+///
+/// ## Returns
+/// Strictly ascending `[int]` array of keys in [m].
+iimap_sorted_keys(m: IntIntMap) -> [int] = sort_ints(iimap_keys(m));
+
+/// Allocates a dense `[OptZirType]` array of length [len] filled with `#none`.
+///
+/// ## Params
+/// - [len]: element count.
+///
+/// ## Returns
+/// Fresh `[OptZirType]` array initialized to `#none`.
+fill_none_ty(len: int) -> [OptZirType] = loop i {
+  initial .out: [OptZirType] = [];
+  while i < len;
+  out' = out.push(#none);
+}.out;
+
+/// Linearly updates index [idx] in [arr] to [val] (`RC=1` in-place safe).
+///
+/// ## Params
+/// - [arr]: dense `[OptZirType]` table consumed linearly.
+/// - [idx]: zero-based index.
+/// - [val]: replacement [OptZirType].
+///
+/// ## Returns
+/// Updated `[OptZirType]` table.
+set_opt_ty(arr: [OptZirType], idx: int, val: OptZirType) -> [OptZirType] = if idx >= 0 && idx < arr.len {
+  arr.set(idx, val) else #outOfBounds -> []
+} else { arr };
+
+/// Creates an empty [ValListMap].
+///
+/// ## Returns
+/// Fresh empty [ValListMap].
+vlm_new() -> ValListMap = ValListMap(entries: Map());
+
+/// Inserts or replaces [key] with [vals] in [m].
+///
+/// ## Params
+/// - [m]: existing map.
+/// - [key]: closure `ValueId`.
+/// - [vals]: captured `ValueId` slice.
+///
+/// ## Returns
+/// Updated [ValListMap].
+vlm_set(m: ValListMap, key: int, vals: [int]) -> ValListMap = ValListMap(entries: m.entries.set(key, vals));
+
+/// Looks up [key] in [m].
+///
+/// ## Params
+/// - [m]: map to query.
+/// - [key]: target `ValueId`.
+///
+/// ## Returns
+/// `#some(vals)` on hit, or `#none`.
+vlm_get(m: ValListMap, key: int) -> OptIntList = match m.entries.get(key) {
+  #notFound -> #none,
+  vs -> #some(vs),
+};

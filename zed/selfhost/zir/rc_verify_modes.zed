@@ -1,0 +1,486 @@
+//! Cross-region ABI, function-table and operand ownership-mode verification, mirroring
+//! `crates/zed-zir/src/rc_verify_modes.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_modes.rs
+//!
+//! Every node input and child-region parameter has a planned mode. Scalars must be Borrowed; consumed
+//! primitive operands, loop-carried values, lambda captures and indirect-call arguments must be Owned; and
+//! values forwarded into a child region must agree with the child's parameter modes. `check_rc_target` lives
+//! in `zir.rc_verify.base`. Where Rust indexes a mode vector that may be shorter than the parameter or input
+//! list, this port reports the same `#missingRegionPlan` / `#missingNodePlan` error the length checks in
+//! `zir.rc_verify` use, instead of panicking.
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, NodeKind, OptRegionId};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_node, rc_plan_region};
+
+import zir.rc_plan.{OwnershipMode};
+
+import zir.rc_verify.base.{RcCheck, mode_eq, mode_mismatch};
+
+import zir.rc_verify_modes.slots.{
+  check_forwarded_modes,
+  expect_borrowed_range,
+  expect_rc_owned_slots,
+  expect_scalar_inputs_borrowed,
+  modes_equal,
+  region_and_plan,
+  verify_prim_modes,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Checks a `Theta`: carried RC inputs and RC body params are Owned, and forwarded modes agree (Rust
+/// `verify_theta_modes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [site]: `(rid, nid)` of the `Theta`.
+/// - [body]: Loop body.
+/// - [inputs]: Node inputs.
+/// - [in_modes]: Planned input modes.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+///
+/// ## Fails
+/// - `#missingRegionPlan`: The body plan lacks a mode for an RC param (Rust panics).
+local verify_theta_modes(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  site: (RegionId, NodeId),
+  body: RegionId,
+  inputs: [ValueId],
+  in_modes: [OwnershipMode],
+) -> RcCheck {
+  (rid, nid) = site;
+  match expect_rc_owned_slots(m, rid, nid, inputs, in_modes, 0) {
+    #err(e) -> #err(e),
+    #ok -> match region_and_plan(m, plan, body) {
+      #err(e) -> #err(e),
+      #ok((breg, bplan)) -> {
+        params_ok = loop slot {
+          initial res: RcCheck = #ok;
+          while slot < breg.params.len && match res { #ok -> true, #err(_) -> false };
+          if value_needs_rc(m, get_int(breg.params, slot, -1)) {
+            res' = match bplan.param_modes[slot] {
+              #outOfBounds -> #err(#missingRegionPlan(body)),
+              md -> if mode_eq(md, #owned) then res else #err(mode_mismatch(body, nid, slot, #owned, md)),
+            };
+          };
+          res
+        };
+        match params_ok {
+          #err(e) -> #err(e),
+          #ok -> check_forwarded_modes(m, plan, site, body, inputs, in_modes, 0, 0),
+        }
+      },
+    },
+  }
+}
+
+/// Checks a handler region: an RC atom param 0 is Owned and every other param is Borrowed (Rust
+/// `verify_handler_modes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [nid]: The `ElseHandle` node.
+/// - [handler]: Handler region.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+///
+/// ## Fails
+/// - `#missingRegionPlan`: The plan has no mode for an RC atom param (Rust panics).
+local verify_handler_modes(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  nid: NodeId,
+  handler: RegionId,
+) -> RcCheck = match region_and_plan(m, plan, handler) {
+  #err(e) -> #err(e),
+  #ok((hreg, hplan)) -> {
+    atom_p = get_int(hreg.params, 0, -1);
+    atom_ok: RcCheck = if atom_p >= 0 && value_needs_rc(m, atom_p) {
+      match hplan.param_modes[0] {
+        #outOfBounds -> #err(#missingRegionPlan(handler)),
+        md -> if mode_eq(md, #owned) then #ok else #err(mode_mismatch(handler, nid, 0, #owned, md)),
+      }
+    } else { #ok };
+    match atom_ok {
+      #err(e) -> #err(e),
+      #ok -> expect_borrowed_range(handler, nid, hplan.param_modes, 1, hplan.param_modes.len),
+    }
+  },
+};
+
+/// Checks the body plan and every handler of an `ElseHandle` (Rust `verify_else_modes`); the forwarded slots
+/// were already checked by `record_else_owned_fwd`.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [nid]: The `ElseHandle` node.
+/// - [body]: Body region.
+/// - [arms]: Explicit arms.
+/// - [default_arm]: Default handler, if any.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+local verify_else_modes(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  nid: NodeId,
+  body: RegionId,
+  arms: [ElseArm],
+  default_arm: OptRegionId,
+) -> RcCheck = match region_and_plan(m, plan, body) {
+  #err(e) -> #err(e),
+  #ok(_) -> {
+    arms_ok = loop i {
+      initial res: RcCheck = #ok;
+      while i < arms.len && match res { #ok -> true, #err(_) -> false };
+      res' = match arms[i] { #outOfBounds -> res, a -> verify_handler_modes(m, plan, nid, a.handler) };
+      res
+    };
+    match arms_ok {
+      #err(e) -> #err(e),
+      #ok -> match default_arm { #none -> #ok, #some(d) -> verify_handler_modes(m, plan, nid, d) },
+    }
+  },
+};
+
+/// Checks a `Lambda`: captures are Owned, RC call params are Owned, and environment params are Borrowed (Rust
+/// `verify_lambda_modes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [site]: `(rid, nid)` of the `Lambda`.
+/// - [body]: Lambda body.
+/// - [param_count]: Number of call params, which precede the environment params.
+/// - [inputs]: Node inputs (captures).
+/// - [in_modes]: Planned input modes.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+local verify_lambda_modes(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  site: (RegionId, NodeId),
+  body: RegionId,
+  param_count: int,
+  inputs: [ValueId],
+  in_modes: [OwnershipMode],
+) -> RcCheck {
+  (rid, nid) = site;
+  match expect_rc_owned_slots(m, rid, nid, inputs, in_modes, 0) {
+    #err(e) -> #err(e),
+    #ok -> match region_and_plan(m, plan, body) {
+      #err(e) -> #err(e),
+      #ok((lreg, lplan)) -> loop idx {
+        initial res: RcCheck = #ok;
+        while idx < lreg.params.len
+          && idx < lplan.param_modes.len
+          && match res { #ok -> true, #err(_) -> false };
+        res' = match lplan.param_modes[idx] {
+          #outOfBounds -> res,
+          md -> if idx < param_count {
+            if value_needs_rc(m, get_int(lreg.params, idx, -1)) && !mode_eq(md, #owned) {
+              #err(mode_mismatch(body, nid, idx, #owned, md))
+            } else { res }
+          } else if !mode_eq(md, #borrowed) { #err(mode_mismatch(body, nid, idx, #borrowed, md)) } else {
+            res
+          },
+        };
+        res
+      },
+    },
+  }
+}
+
+/// Checks a parallel node: every input and every branch param is Borrowed (the `ParBool` / `ParFork` /
+/// `DagSchedule` arm of Rust `verify_node_modes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [site]: `(rid, nid)` of the node.
+/// - [branches]: Branch regions.
+/// - [in_modes]: Planned input modes.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+local verify_par_modes(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  site: (RegionId, NodeId),
+  branches: [RegionId],
+  in_modes: [OwnershipMode],
+) -> RcCheck {
+  (rid, nid) = site;
+  match expect_borrowed_range(rid, nid, in_modes, 0, in_modes.len) {
+    #err(e) -> #err(e),
+    #ok -> loop i {
+      initial res: RcCheck = #ok;
+      while i < branches.len && match res { #ok -> true, #err(_) -> false };
+      br = get_int(branches, i, -1);
+      res' = match region_and_plan(m, plan, br) {
+        #err(e) -> #err(e),
+        #ok((_, bplan)) -> expect_borrowed_range(br, nid, bplan.param_modes, 0, bplan.param_modes.len),
+      };
+      res
+    },
+  }
+}
+
+/// Checks an indirect call or a pushing / syncing port call: the callee or port slot is Borrowed and every
+/// RC-tracked argument is Owned.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [site]: `(rid, nid)` of the node.
+/// - [inputs]: Node inputs.
+/// - [in_modes]: Planned input modes.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+local verify_call_like_modes(
+  m: ZirModule,
+  site: (RegionId, NodeId),
+  inputs: [ValueId],
+  in_modes: [OwnershipMode],
+) -> RcCheck {
+  (rid, nid) = site;
+  match expect_borrowed_range(rid, nid, in_modes, 0, if in_modes.len < 1 then in_modes.len else 1) {
+    #err(e) -> #err(e),
+    #ok -> expect_rc_owned_slots(m, rid, nid, inputs, in_modes, 1),
+  }
+}
+
+/// Checks a `Gamma`: the selector is Borrowed and the remaining inputs agree with every branch's params.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [site]: `(rid, nid)` of the `Gamma`.
+/// - [brs]: Branch regions.
+/// - [inputs]: Node inputs.
+/// - [in_modes]: Planned input modes.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+local verify_gamma_modes(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  site: (RegionId, NodeId),
+  brs: [RegionId],
+  inputs: [ValueId],
+  in_modes: [OwnershipMode],
+) -> RcCheck {
+  (rid, nid) = site;
+  match expect_borrowed_range(rid, nid, in_modes, 0, if in_modes.len < 1 then in_modes.len else 1) {
+    #err(e) -> #err(e),
+    #ok -> loop i {
+      initial res: RcCheck = #ok;
+      while i < brs.len && match res { #ok -> true, #err(_) -> false };
+      res' = check_forwarded_modes(m, plan, site, get_int(brs, i, -1), inputs, in_modes, 1, 0);
+      res
+    },
+  }
+}
+
+/// Checks one node's input modes and its child-region parameter contracts (Rust `verify_node_modes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [rid]: Region holding the node.
+/// - [nid]: The node.
+/// - [kind]: Its kind.
+/// - [inputs]: Its inputs.
+/// - [in_modes]: Its planned input modes.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+local verify_node_modes(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  inputs: [ValueId],
+  in_modes: [OwnershipMode],
+) -> RcCheck {
+  site = (rid, nid);
+  empty_r: [RegionId] = [];
+  empty_a: [ElseArm] = [];
+  all_borrowed = expect_borrowed_range(rid, nid, in_modes, 0, in_modes.len);
+  // Every unboxed scalar input slot must be Borrowed whatever the node kind.
+  match expect_scalar_inputs_borrowed(m, rid, nid, inputs, in_modes) {
+    #err(e) -> #err(e),
+    #ok -> match kind {
+      #prim(op) -> verify_prim_modes(m, rid, nid, op, inputs, in_modes),
+      #apply(target) -> match target {
+        #direct(fid) -> match m.funcs[fid] {
+          #outOfBounds -> #ok,
+          f -> check_forwarded_modes(m, plan, site, f.body, inputs, in_modes, 0, 0),
+        },
+        #indirect -> verify_call_like_modes(m, site, inputs, in_modes),
+      },
+      #portCall(_, op) -> match op {
+        #read -> all_borrowed,
+        _ -> verify_call_like_modes(m, site, inputs, in_modes),
+      },
+      #gamma(branches) -> {
+        brs = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_r };
+        verify_gamma_modes(m, plan, site, brs, inputs, in_modes)
+      },
+      #parBool(_, _, branches) -> verify_par_modes(
+        m,
+        plan,
+        site,
+        match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_r },
+        in_modes,
+      ),
+      #parFork(_, _, _, branches) -> verify_par_modes(
+        m,
+        plan,
+        site,
+        match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_r },
+        in_modes,
+      ),
+      #dagSchedule(_, chunks, _) -> verify_par_modes(
+        m,
+        plan,
+        site,
+        match zir_region_pool_slice(m, chunks) { #some(xs) -> xs, #none -> empty_r },
+        in_modes,
+      ),
+      #theta(body) -> verify_theta_modes(m, plan, site, body, inputs, in_modes),
+      #elseHandle(body, arms, default_arm) -> verify_else_modes(
+        m,
+        plan,
+        nid,
+        body,
+        match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a },
+        default_arm,
+      ),
+      #lambda(body, param_count, _) -> verify_lambda_modes(
+        m,
+        plan,
+        site,
+        body,
+        param_count,
+        inputs,
+        in_modes,
+      ),
+      #constVal(_) -> all_borrowed,
+      #loadParam(_) -> all_borrowed,
+      #returnNode -> all_borrowed,
+    },
+  }
+}
+
+/// Checks the published function parameter modes and that scalar region params are Borrowed (Rust
+/// `verify_func_and_scalar_param_modes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+///
+/// ## Fails
+/// - `#missingRegionPlan`: A function body or region has no plan.
+/// - `#funcParamModesMismatch`: A published function mode list differs from its body plan.
+/// - `#modeMismatch`: A scalar region param is planned Owned (reported at node `0`, as in Rust).
+local verify_func_and_scalar_param_modes(m: ZirModule, plan: ModuleRcPlan) -> RcCheck {
+  funcs_ok = loop fid {
+    initial res: RcCheck = #ok;
+    while fid < m.funcs.len && match res { #ok -> true, #err(_) -> false };
+    res' = match m.funcs[fid] {
+      #outOfBounds -> res,
+      f -> match rc_plan_region(plan, f.body) {
+        #none -> #err(#missingRegionPlan(f.body)),
+        #some(bp) -> match plan.func_param_modes[fid] {
+          #outOfBounds -> #err(#funcParamModesMismatch(fid, f.body)),
+          fm -> if modes_equal(fm, bp.param_modes) then res else #err(#funcParamModesMismatch(fid, f.body)),
+        },
+      },
+    };
+    res
+  };
+  match funcs_ok {
+    #err(e) -> #err(e),
+    #ok -> loop rid {
+      initial res: RcCheck = #ok;
+      while rid < m.regions.len && match res { #ok -> true, #err(_) -> false };
+      res' = match m.regions[rid] {
+        #outOfBounds -> res,
+        reg -> match rc_plan_region(plan, rid) {
+          #none -> #err(#missingRegionPlan(rid)),
+          #some(rp) -> expect_scalar_inputs_borrowed(m, rid, 0, reg.params, rp.param_modes),
+        },
+      };
+      res
+    },
+  }
+}
+
+/// Checks function parameter modes, scalar parameter modes, and every node operand and child-region parameter
+/// ownership contract in [m] (Rust `verify_cross_region_modes`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+///
+/// ## Returns
+/// `#ok`, or the first violation.
+///
+/// ## Fails
+/// - `#missingNodePlan`: A node in a region's node list has no plan.
+/// - Any error of the per-kind checks.
+verify_cross_region_modes(m: ZirModule, plan: ModuleRcPlan) -> RcCheck {
+  empty_v: [ValueId] = [];
+  match verify_func_and_scalar_param_modes(m, plan) {
+    #err(e) -> #err(e),
+    #ok -> loop rid {
+      initial res: RcCheck = #ok;
+      while rid < m.regions.len && match res { #ok -> true, #err(_) -> false };
+      nodes = match m.regions[rid] { #outOfBounds -> empty_v, r -> r.nodes };
+      res' = loop j {
+        initial acc = res;
+        while j < nodes.len && match acc { #ok -> true, #err(_) -> false };
+        nid = get_int(nodes, j, -1);
+        // Rust skips node ids that are out of range.
+        acc' = match m.nodes[nid] {
+          #outOfBounds -> acc,
+          nd -> match rc_plan_node(plan, nid) {
+            #none -> #err(#missingNodePlan(nid)),
+            #some(nops) -> verify_node_modes(
+              m,
+              plan,
+              rid,
+              nid,
+              nd.kind,
+              match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v },
+              nops.input_modes,
+            ),
+          },
+        };
+        acc
+      };
+      res
+    },
+  }
+}

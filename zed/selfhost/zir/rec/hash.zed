@@ -1,0 +1,268 @@
+//! Framed BLAKE3-256 α-invariant hashing and call-graph acyclicity check for [EulerTourPlan](types.zed) and
+//! [EulerLoweredIr](types.zed) (`#zir` domain, `R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-zir/src/rec/hash.rs
+//!
+//! Symbols are hashed by their resolved UTF-8 text, never by raw `SymId` numbers, so α-equivalent plans
+//! produce identical digests.
+
+import hash.digest.{Digest};
+
+import zir.hash_facts_core.{hash_type};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import zir.ir.{ZirModule};
+
+import zir.validate_arena.{ChildRegionRef, child_region_list};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.rec.types.{EulerMemberSpec, EulerSlotKind, EulerTourPlan, EulerVariantSpec, euler_op_kind_tag};
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+/// Framed BLAKE3 domain-separation tag for [EulerTourPlan](types.zed) digests (Rust `REC_PLAN_HASH_TAG`).
+///
+/// ## Returns
+/// `"zed.zir.rec.euler.plan.v1"`.
+rec_plan_hash_tag() -> Utf8String = "zed.zir.rec.euler.plan.v1";
+
+/// Framed BLAKE3 domain-separation tag for [EulerLoweredIr](types.zed) digests (Rust `REC_LOWER_HASH_TAG`).
+///
+/// ## Returns
+/// `"zed.zir.rec.euler.lower.v1"`.
+rec_lower_hash_tag() -> Utf8String = "zed.zir.rec.euler.lower.v1";
+
+/// Hashes one payload slot: a kind byte, then its types or member index.
+///
+/// ## Params
+/// - [h]: Hasher.
+/// - [slot]: Slot.
+/// - [it]: StringInterner for symbol text.
+///
+/// ## Returns
+/// The updated hasher.
+local write_slot(h: Hasher, slot: EulerSlotKind, it: StringInterner) -> Hasher = match slot {
+  #scalarPayload(ty) -> hash_type(h.write_u8(1), ty, it),
+  #mappedParam(mp) -> {
+    h1 = h.write_u8(2).write_str(interner_resolve_or_empty(it, mp.param));
+    hash_type(hash_type(h1, mp.src_ty, it), mp.dst_ty, it)
+  },
+  #recursiveChild(member_idx) -> h.write_u8(3).write_u32(member_idx),
+};
+
+/// Hashes one variant: its tag text, slot count, and slots.
+///
+/// ## Params
+/// - [h]: Hasher.
+/// - [v]: Variant.
+/// - [it]: StringInterner for symbol text.
+///
+/// ## Returns
+/// The updated hasher.
+local write_euler_variant(h: Hasher, v: EulerVariantSpec, it: StringInterner) -> Hasher = loop i {
+  initial acc = h.write_str(interner_resolve_or_empty(it, v.tag)).write_u64(v.slots.len);
+  while i < v.slots.len;
+  acc' = match v.slots[i] { #outOfBounds -> acc, slot -> write_slot(acc, slot, it) };
+  acc
+};
+
+/// Hashes one member: its name text, result type, variant count, and variants.
+///
+/// ## Params
+/// - [h]: Hasher.
+/// - [m]: Member.
+/// - [it]: StringInterner for symbol text.
+///
+/// ## Returns
+/// The updated hasher.
+local write_member(h: Hasher, m: EulerMemberSpec, it: StringInterner) -> Hasher {
+  h1 = hash_type(h.write_str(interner_resolve_or_empty(it, m.name)), m.result_ty, it);
+  loop i {
+    initial acc = h1.write_u64(m.variants.len);
+    while i < m.variants.len;
+    acc' = match m.variants[i] { #outOfBounds -> acc, v -> write_euler_variant(acc, v, it) };
+    acc
+  }
+}
+
+/// Computes the α-invariant framed BLAKE3-256 digest of [plan] under `#zir` (Rust
+/// `compute_euler_plan_digest`).
+///
+/// ## Params
+/// - [plan]: Plan (its own `digest` field is not hashed).
+/// - [it]: StringInterner for symbol text.
+///
+/// ## Returns
+/// The plan digest.
+compute_euler_plan_digest(plan: EulerTourPlan, it: StringInterner) -> Digest {
+  // Header: tag, op kind, root, parallel flag, and the stack bound.
+  h0 = hasher_new(#zir).write_str(rec_plan_hash_tag());
+  h1 = h0.write_u8(euler_op_kind_tag(plan.op_kind)).write_u32(plan.root_member);
+  h2 = h1.write_u8(if plan.parallel_independent_children then 1 else 0);
+  h3 = h2.write_u32(plan.stack_bound.work_frame_arity).write_u32(plan.stack_bound.max_native_call_depth);
+  // Mapped parameters by name, then every member.
+  h4 = loop i {
+    initial acc = h3.write_u64(plan.mapped_params.len);
+    while i < plan.mapped_params.len;
+    p = plan.mapped_params[i] else #outOfBounds -> sym_id(0);
+    acc' = acc.write_str(interner_resolve_or_empty(it, p));
+    acc
+  };
+  h5 = loop i {
+    initial acc = h4.write_u64(plan.members.len);
+    while i < plan.members.len;
+    acc' = match plan.members[i] { #outOfBounds -> acc, m -> write_member(acc, m, it) };
+    acc
+  };
+  h5.finish
+}
+
+/// Computes the framed BLAKE3-256 digest of a lowered Euler-tour module (Rust
+/// `compute_euler_lowered_digest`).
+///
+/// ## Params
+/// - [plan_digest]: Plan digest.
+/// - [funcs]: `[enter_fn, exit_fn, driver_fn]`.
+/// - [module_alpha_hash]: α-invariant module hash.
+///
+/// ## Returns
+/// The lowered-bundle digest.
+compute_euler_lowered_digest(plan_digest: Digest, funcs: [FuncId], module_alpha_hash: Digest) -> Digest {
+  h0 = hasher_new(#zir).write_str(rec_lower_hash_tag()).write_bytes(plan_digest.as_bytes);
+  h1 = loop i {
+    initial acc = h0;
+    while i < funcs.len;
+    acc' = acc.write_u32(get_int(funcs, i, 0));
+    acc
+  };
+  h1.write_bytes(module_alpha_hash.as_bytes).finish
+}
+
+/// Lists the direct-call targets of every node reachable from the body of one function, in Rust visit order.
+///
+/// Missing regions and nodes are skipped, and child regions of a node with a dangling pool span are not
+/// visited, as in Rust's `let _ = for_each_child_region(...)`.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [body]: Caller body region.
+///
+/// ## Returns
+/// Callee indices below `m.funcs.len`.
+local collect_func_edges(m: ZirModule, body: RegionId) -> [int] {
+  empty_stk: [RegionId] = [];
+  loop {
+    initial .out: [int] = [];
+    initial stack: [RegionId] = [body];
+    while stack.len > 0;
+    // Pop the last region (LIFO, as in Rust).
+    (rest, rid) = stack.pop() else #empty -> (empty_stk, 0);
+    nodes: [int] = match m.regions[rid] { #outOfBounds -> [], reg -> reg.nodes };
+    step = loop ni {
+      initial .a: [int] = out;
+      initial .st: [RegionId] = rest;
+      while ni < nodes.len;
+      nid = nodes[ni] else #outOfBounds -> 0;
+      (a', st') = match m.nodes[nid] {
+        #outOfBounds -> (a, st),
+        nd -> match nd.kind {
+          // Only direct targets inside the function table become edges.
+          #apply(#direct(dst)) -> (if dst >= 0 && dst < m.funcs.len { a.push(dst) } else { a }, st),
+          k -> (a, push_child_regions(st, m, k)),
+        },
+      };
+    };
+    out' = step.a;
+    stack' = step.st;
+  }.out
+}
+
+/// Pushes the direct child regions of a node of kind [k] onto [st] in visit order.
+///
+/// ## Params
+/// - [st]: Region stack.
+/// - [m]: Module.
+/// - [k]: Node kind.
+///
+/// ## Returns
+/// The extended stack.
+local push_child_regions(st: [RegionId], m: ZirModule, k: NodeKind) -> [RegionId] {
+  kids = child_region_list(m, k);
+  loop i {
+    initial .acc = st;
+    while i < kids.len;
+    c = kids[i] else #outOfBounds -> ChildRegionRef(region: 0, expected_kind: #function);
+    acc' = acc.push(c.region);
+  }.acc
+}
+
+/// Runs one iterative three-color DFS from [start] (`0` unvisited, `1` on stack, `2` finished).
+///
+/// ## Params
+/// - [adj]: Adjacency lists indexed by caller.
+/// - [color]: Colors so far.
+/// - [start]: Unvisited start function.
+///
+/// ## Returns
+/// `(colors, found_cycle)`.
+local dfs_from(adj: [[int]], color: [int], start: int) -> ([int], bool) {
+  empty_ints: [int] = [];
+  r = loop {
+    initial .col = set_int(color, start, 1);
+    initial us: [int] = [start];
+    initial idxs: [int] = [0];
+    initial .cyc = false;
+    while us.len > 0 && !cyc;
+    (us_rest, u) = us.pop() else #empty -> (empty_ints, 0);
+    (idx_rest, k) = idxs.pop() else #empty -> (empty_ints, 0);
+    succ: [int] = adj[u] else #outOfBounds -> [];
+    (col', us', idxs', cyc') = if k >= succ.len {
+      // All successors done: finish [u] and drop its frame.
+      (set_int(col, u, 2), us_rest, idx_rest, false)
+    } else {
+      v = succ[k] else #outOfBounds -> 0;
+      c = get_int(col, v, 0);
+      kept_us = us_rest.push(u);
+      bumped = idx_rest.push(k + 1);
+      // A successor still on the stack closes a cycle; an unvisited one gets a new frame.
+      if c == 1 { (col, kept_us, bumped, true) } else if c == 0 {
+        (set_int(col, v, 1), kept_us.push(v), bumped.push(0), false)
+      } else { (col, kept_us, bumped, false) }
+    };
+  };
+  (r.col, r.cyc)
+}
+
+/// Tests whether the direct-call graph of [m] has no self-loops or mutual cycles (Rust
+/// `module_call_graph_is_acyclic`).
+///
+/// ## Params
+/// - [m]: Module.
+///
+/// ## Returns
+/// `true` iff the call graph is acyclic.
+rec_module_call_graph_is_acyclic(m: ZirModule) -> bool {
+  func_count = m.funcs.len;
+  adj = loop fid {
+    initial .acc: [[int]] = [];
+    while fid < func_count;
+    acc' = match m.funcs[fid] { #outOfBounds -> acc.push([]), f -> acc.push(collect_func_edges(m, f.body)) };
+  }.acc;
+  cyclic = loop start {
+    initial color = fill_ints(func_count, 0);
+    initial .found = false;
+    while start < func_count && !found;
+    (color', found') = if get_int(color, start, 0) == 0 { dfs_from(adj, color, start) } else {
+      (color, false)
+    };
+  }.found;
+  !cyclic
+}

@@ -1,0 +1,423 @@
+//! Iterative $O(V + E)$ reachability worklist traversal for IR tree-shaking.
+//!
+//! Mirrors: crates/zed-zir/src/tree_shake.rs (`compute_reachability`, `seed_root_funcs`, `enqueue_func`,
+//! `walk_region_worklist`, `push_child_regions`, `checked_region_slice`)
+
+import zir.error.{ZirError};
+
+import zir.ir.{Region, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.tree_shake.reach_callees.{
+  build_region_patch_callees,
+  build_tier_variant_callees,
+  check_table_invariants,
+};
+
+import zir.tree_shake.types.{Reachability, TreeShakeRoots};
+
+import ds.id.{fill_bools};
+
+/// Worklist state threaded through iterative reachability marking.
+///
+/// ## Fields
+/// - [reach]: per-entity liveness vectors and counts.
+/// - [func_queue]: pending reachable `FuncId` stack.
+struct ReachWork { reach: Reachability, func_queue: [FuncId] }
+
+/// Marks [fid] reachable and pushes it onto `work.func_queue` if not already seen.
+///
+/// ## Params
+/// - [fid]: candidate `FuncId`.
+/// - [func_count]: function arena length.
+/// - [work]: reachability worklist state.
+///
+/// ## Returns
+/// `#ok(updated_work)`.
+///
+/// ## Fails
+/// - `#funcOutOfBounds(fid, func_count)` when [fid] has no liveness slot.
+local enqueue_func(fid: FuncId, func_count: int, work: ReachWork) -> #ok(ReachWork)
+  | #err(ZirError) = match work.reach.funcs[fid] {
+  #outOfBounds -> #err(#funcOutOfBounds(fid, func_count)),
+  seen -> if seen { #ok(work) } else {
+    r = work.reach;
+    funcs = r.funcs.set(fid, true) else #outOfBounds -> r.funcs;
+    #ok(
+      ReachWork(
+        reach: r with { funcs = funcs, live_funcs = r.live_funcs + 1 },
+        func_queue: work.func_queue.push(fid),
+      ),
+    )
+  },
+};
+
+/// Enqueues every `FuncId` in [fids] onto [work] in order.
+///
+/// ## Params
+/// - [fids]: target `FuncId`s.
+/// - [func_count]: function arena length.
+/// - [work]: reachability worklist.
+///
+/// ## Returns
+/// `#ok(updated_work)` or the first `#err` of [enqueue_func].
+local enqueue_func_slice(fids: [FuncId], func_count: int, work: ReachWork) -> #ok(ReachWork)
+  | #err(ZirError) {
+  st = loop i {
+    initial .w = work;
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while i < fids.len && !failed;
+    fid = fids[i] else #outOfBounds -> func_count;
+    match enqueue_func(fid, func_count, w) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      #ok(nw) -> {
+        w' = nw;
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(st.w)
+}
+
+/// Seeds the root functions selected by [roots].
+///
+/// ## Params
+/// - [m]: source module.
+/// - [roots]: root selection policy.
+/// - [work]: initial reachability worklist.
+///
+/// ## Returns
+/// `#ok(seeded_work)` or `#err(#funcOutOfBounds)` for an out-of-bounds root.
+local seed_root_funcs(m: ZirModule, roots: TreeShakeRoots, work: ReachWork) -> #ok(ReachWork)
+  | #err(ZirError) = match roots {
+  #explicit(explicit_roots) -> enqueue_func_slice(explicit_roots, m.funcs.len, work),
+  #entryAndExported -> {
+    // The entry comes first, then every exported function in arena order.
+    fids = loop fid {
+      initial .out: [FuncId] = match m.entry { #none -> [], #some(entry) -> [entry] };
+      while fid < m.funcs.len;
+      exported = match m.funcs[fid] { #outOfBounds -> false, fdef -> fdef.exported };
+      out' = if exported then out.push(fid) else out;
+    }.out;
+    enqueue_func_slice(fids, m.funcs.len, work)
+  },
+};
+
+/// Returns the `region_pool` slice named by [span].
+///
+/// ## Params
+/// - [m]: source module.
+/// - [span]: `region_pool` span.
+///
+/// ## Returns
+/// The regions in [span].
+///
+/// ## Fails
+/// - `#poolRangeOutOfBounds("region_pool", start, len, pool_len)` when [span] exceeds the pool.
+checked_region_slice(m: ZirModule, span: IdSpan) -> [RegionId] | #err(ZirError) = match zir_region_pool_slice(
+  m,
+  span,
+) {
+  #some(xs) -> xs,
+  #none -> #err(#poolRangeOutOfBounds("region_pool", span.start, span.len, m.region_pool.len)),
+};
+
+/// Appends [xs] to [stack] in order.
+///
+/// ## Params
+/// - [stack]: region stack.
+/// - [xs]: regions to push.
+///
+/// ## Returns
+/// The extended stack.
+local push_all(stack: [RegionId], xs: [RegionId]) -> [RegionId] = loop i {
+  initial .out = stack;
+  while i < xs.len;
+  out' = match xs[i] { #outOfBounds -> out, r -> out.push(r) };
+}.out;
+
+/// Pushes the checked `region_pool` slice [span] onto [region_stack].
+///
+/// ## Params
+/// - [m]: source module.
+/// - [span]: `region_pool` span.
+/// - [region_stack]: stack to extend.
+///
+/// ## Returns
+/// `#ok(extended_stack)` or the error of [checked_region_slice].
+local push_region_span(m: ZirModule, span: IdSpan, region_stack: [RegionId]) -> #ok([RegionId])
+  | #err(ZirError) = match checked_region_slice(m, span) {
+  #err(e) -> #err(e),
+  slice -> #ok(push_all(region_stack, slice)),
+};
+
+/// Pushes every child region owned by a node of [kind] onto [region_stack].
+///
+/// ## Params
+/// - [m]: source module.
+/// - [kind]: node kind.
+/// - [region_stack]: pending region stack.
+///
+/// ## Returns
+/// `#ok(next_stack)`.
+///
+/// ## Fails
+/// - `#poolRangeOutOfBounds` for a branch span outside `region_pool` or an arm span outside `else_arm_pool`.
+local push_child_regions(m: ZirModule, kind: NodeKind, region_stack: [RegionId]) -> #ok([RegionId])
+  | #err(ZirError) = match kind {
+  #lambda(body, _, _) -> #ok(region_stack.push(body)),
+  #theta(body) -> #ok(region_stack.push(body)),
+  #gamma(branches) -> push_region_span(m, branches, region_stack),
+  #parBool(_, _, branches) -> push_region_span(m, branches, region_stack),
+  #parFork(_, _, _, branches) -> push_region_span(m, branches, region_stack),
+  #dagSchedule(_, chunks, _) -> push_region_span(m, chunks, region_stack),
+  #elseHandle(body, arms, default_arm) -> match zir_else_arms(m, arms) {
+    #none -> #err(#poolRangeOutOfBounds("else_arm_pool", arms.start, arms.len, m.else_arm_pool.len)),
+    #some(arm_slice) -> {
+      with_arms = loop i {
+        initial .stk = region_stack.push(body);
+        while i < arm_slice.len;
+        stk' = match arm_slice[i] { #outOfBounds -> stk, arm -> stk.push(arm.handler) };
+      }.stk;
+      match default_arm { #none -> #ok(with_arms), #some(def_region) -> #ok(with_arms.push(def_region)) }
+    },
+  },
+  #constVal(_) -> #ok(region_stack),
+  #prim(_) -> #ok(region_stack),
+  #apply(_) -> #ok(region_stack),
+  #portCall(_, _) -> #ok(region_stack),
+  #loadParam(_) -> #ok(region_stack),
+  #returnNode -> #ok(region_stack),
+};
+
+/// Visits the nodes of one region, marking them live and enqueuing direct callees and child regions.
+///
+/// ## Params
+/// - [m]: source module.
+/// - [nodes]: node list of the region.
+/// - [work]: reachability worklist.
+/// - [rstack]: pending region stack.
+///
+/// ## Returns
+/// `#ok((updated_work, next_rstack))`.
+///
+/// ## Fails
+/// - `#nodeOutOfBounds` for a missing node, or any error of [enqueue_func] and [push_child_regions].
+local walk_region_nodes(m: ZirModule, nodes: [int], work: ReachWork, rstack: [RegionId]) -> #ok(
+  (ReachWork, [RegionId]),
+)
+  | #err(ZirError) {
+  st = loop i {
+    initial .w = work;
+    initial .stk = rstack;
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while i < nodes.len && !failed;
+    nid = nodes[i] else #outOfBounds -> m.nodes.len;
+    match m.nodes[nid] {
+      #outOfBounds -> {
+        failed' = true;
+        err' = #nodeOutOfBounds(nid, m.nodes.len);
+      },
+      node -> {
+        r = w.reach;
+        marked = if r.nodes[nid] else #outOfBounds -> true { w } else {
+          ns = r.nodes.set(nid, true) else #outOfBounds -> r.nodes;
+          ReachWork(reach: r with { nodes = ns, live_nodes = r.live_nodes + 1 }, func_queue: w.func_queue)
+        };
+        call_res = match node.kind {
+          #apply(#direct(callee)) -> enqueue_func(callee, m.funcs.len, marked),
+          (#constVal(_)
+          | #prim(_)
+          | #lambda(_, _, _)
+          | #apply(#indirect)
+          | #gamma(_)
+          | #parBool(_, _, _)
+          | #parFork(_, _, _, _)
+          | #dagSchedule(_, _, _)
+          | #theta(_)
+          | #elseHandle(_, _, _)
+          | #portCall(_, _)
+          | #loadParam(_)
+          | #returnNode) -> #ok(marked),
+        };
+        match call_res {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          #ok(w2) -> match push_child_regions(m, node.kind, stk) {
+            #err(e) -> {
+              failed' = true;
+              err' = e;
+            },
+            #ok(stk2) -> {
+              w' = w2;
+              stk' = stk2;
+            },
+          },
+        };
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok((st.w, st.stk))
+}
+
+/// Drains [region_stack] iteratively, marking all nested regions, nodes, and direct callees.
+///
+/// ## Params
+/// - [m]: source module.
+/// - [patch_callees]: per-region dynamic-patch `update_lambda` callees.
+/// - [work]: reachability worklist.
+/// - [region_stack]: initial region stack for the current function.
+///
+/// ## Returns
+/// `#ok(updated_work)`.
+///
+/// ## Fails
+/// - `#regionOutOfBounds` for a missing region, or any error of [walk_region_nodes].
+local walk_region_worklist(
+  m: ZirModule,
+  patch_callees: [[FuncId]],
+  work: ReachWork,
+  region_stack: [RegionId],
+) -> #ok(ReachWork) | #err(ZirError) {
+  st = loop {
+    initial .cur_w = work;
+    initial .rstack = region_stack;
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while rstack.len > 0 && !failed;
+    (rest, rid) = rstack.pop() else #empty -> (rstack, m.regions.len);
+    match m.regions[rid] {
+      #outOfBounds -> {
+        failed' = true;
+        err' = #regionOutOfBounds(rid, m.regions.len);
+      },
+      reg -> if cur_w.reach.regions[rid] else #outOfBounds -> true {
+        rstack' = rest;
+      } else {
+        r = cur_w.reach;
+        regions = r.regions.set(rid, true) else #outOfBounds -> r.regions;
+        w1 = ReachWork(
+          reach: r with { regions = regions, live_regions = r.live_regions + 1 },
+          func_queue: cur_w.func_queue,
+        );
+        callees: [FuncId] = patch_callees[rid] else #outOfBounds -> [];
+        match enqueue_func_slice(callees, m.funcs.len, w1) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          #ok(w2) -> match walk_region_nodes(m, reg.nodes, w2, rest) {
+            #err(e) -> {
+              failed' = true;
+              err' = e;
+            },
+            #ok(pair) -> {
+              cur_w' = pair[0];
+              rstack' = pair[1];
+            },
+          },
+        };
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(st.cur_w)
+}
+
+/// Computes the reachability vectors of [m] from [roots] with an iterative $O(V + E)$ worklist.
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [roots]: root selection policy.
+///
+/// ## Returns
+/// `#ok(Reachability)`.
+///
+/// ## Fails
+/// Any error of `check_table_invariants`, [seed_root_funcs], the callee-list builders, or the traversal.
+compute_reachability(m: ZirModule, roots: TreeShakeRoots) -> #ok(Reachability)
+  | #err(ZirError) = match check_table_invariants(m) {
+  #err(e) -> #err(e),
+  #ok -> {
+    init_r = Reachability(
+      funcs: fill_bools(m.funcs.len, false),
+      regions: fill_bools(m.regions.len, false),
+      nodes: fill_bools(m.nodes.len, false),
+      live_funcs: 0,
+      live_regions: 0,
+      live_nodes: 0,
+    );
+    match seed_root_funcs(m, roots, ReachWork(reach: init_r, func_queue: [])) {
+      #err(e) -> #err(e),
+      #ok(seeded) -> match build_region_patch_callees(m) {
+        #err(e) -> #err(e),
+        #ok(patch_callees) -> match build_tier_variant_callees(m) {
+          #err(e) -> #err(e),
+          #ok(tier_callees) -> drain_func_queue(m, patch_callees, tier_callees, seeded),
+        },
+      },
+    }
+  },
+};
+
+/// Pops reachable functions until the queue is empty, walking each body and enqueuing tier variants.
+///
+/// ## Params
+/// - [m]: source module.
+/// - [patch_callees]: per-region dynamic-patch callees.
+/// - [tier_callees]: per-function CPU-tier variant callees.
+/// - [work]: seeded reachability worklist.
+///
+/// ## Returns
+/// `#ok(Reachability)`.
+///
+/// ## Fails
+/// - `#funcOutOfBounds` for a missing function, or any traversal error.
+local drain_func_queue(
+  m: ZirModule,
+  patch_callees: [[FuncId]],
+  tier_callees: [[FuncId]],
+  work: ReachWork,
+) -> #ok(Reachability) | #err(ZirError) {
+  st = loop {
+    initial .w = work;
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while w.func_queue.len > 0 && !failed;
+    (rest, fid) = w.func_queue.pop() else #empty -> (w.func_queue, m.funcs.len);
+    w0 = ReachWork(reach: w.reach, func_queue: rest);
+    match m.funcs[fid] {
+      #outOfBounds -> {
+        failed' = true;
+        err' = #funcOutOfBounds(fid, m.funcs.len);
+      },
+      fdef -> {
+        variants: [FuncId] = tier_callees[fid] else #outOfBounds -> [];
+        match enqueue_func_slice(variants, m.funcs.len, w0) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          #ok(w1) -> match walk_region_worklist(m, patch_callees, w1, [fdef.body]) {
+            #err(e) -> {
+              failed' = true;
+              err' = e;
+            },
+            #ok(w2) -> {
+              w' = w2;
+            },
+          },
+        };
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok(st.w.reach)
+}

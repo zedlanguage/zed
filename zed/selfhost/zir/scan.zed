@@ -1,0 +1,105 @@
+//! Constructs content-addressed scan plans and queries their algebraic structure. Construction traverses the
+//! combiner and identity once.
+//!
+//! Mirrors: crates/zed-zir/src/scan.rs (`ScanScalarCarrier::is_exact`, `AssociativeCombiner::arity`,
+//! `ScanPlan` methods).
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import zir.scan_plan.{AssociativeCombiner, ScanAlgebraicProof, ScanIdentity, ScanPlan};
+
+import zir.scan_types.{ScanDirection, ScanExecutionStrategy, ScanScalarCarrier};
+
+import zir.scan_hash.{compute_scan_plan_digest};
+
+/// Identifies exact (non-IEEE) carriers whose operations never round.
+///
+/// ## Params
+/// - [carrier]: Scalar carrier.
+///
+/// ## Returns
+/// False for either IEEE floating-point width.
+scan_scalar_carrier_is_exact(carrier: ScanScalarCarrier) -> bool = match carrier {
+  #int -> true,
+  #rat -> true,
+  #bool -> true,
+  #f64 -> false,
+  #f32 -> false,
+  #str -> true,
+  #bytes -> true,
+  #array -> true,
+};
+
+/// Counts the top-level accumulator slots.
+///
+/// ## Params
+/// - [comb]: Top-level combiner.
+///
+/// ## Returns
+/// One for a single operator and the slot count for a tuple.
+associative_combiner_arity(comb: AssociativeCombiner) -> int = match comb {
+  #single(_) -> 1,
+  #tupled(xs) -> xs.len,
+};
+
+/// Builds a plan and computes its content address.
+///
+/// ## Params
+/// - [direction]: Prefix alignment.
+/// - [combiner]: Synthesized operator.
+/// - [strategy]: Selected execution strategy.
+/// - [identity]: Monoid identity.
+/// - [laws]: Declared proof flags.
+///
+/// ## Returns
+/// Descriptor with its computed digest.
+scan_plan_new(
+  direction: ScanDirection,
+  combiner: AssociativeCombiner,
+  strategy: ScanExecutionStrategy,
+  identity: ScanIdentity,
+  laws: ScanAlgebraicProof,
+) -> ScanPlan {
+  p = ScanPlan(direction:, combiner:, strategy:, identity:, laws:, digest: digest_zero());
+  p with { digest = scan_plan_compute_digest(p) }
+}
+
+/// Recomputes the canonical digest of a plan.
+///
+/// ## Params
+/// - [plan]: Descriptor to hash.
+///
+/// ## Returns
+/// The framed digest of the plan's semantic fields.
+scan_plan_compute_digest(plan: ScanPlan) -> Digest = compute_scan_plan_digest(plan);
+
+/// Checks the cached plan digest.
+///
+/// ## Params
+/// - [plan]: Descriptor to hash.
+///
+/// ## Returns
+/// True when the stored digest equals the recomputed digest.
+scan_plan_verify_digest(plan: ScanPlan) -> bool = digest_eq(plan.digest, scan_plan_compute_digest(plan));
+
+/// Counts the slots fused into a scan plan.
+///
+/// ## Params
+/// - [plan]: Scan descriptor.
+///
+/// ## Returns
+/// Top-level accumulator arity.
+scan_plan_accumulator_arity(plan: ScanPlan) -> int = associative_combiner_arity(plan.combiner);
+
+/// Tests whether a scan runs in logarithmic parallel span.
+///
+/// ## Params
+/// - [plan]: Scan descriptor.
+///
+/// ## Returns
+/// True for Blelloch or canonical-tree execution.
+scan_plan_is_parallelizable(plan: ScanPlan) -> bool = match plan.strategy {
+  #blellochParallel -> true,
+  #canonicalTreeScan -> true,
+  #sequentialLeftToRight -> false,
+};

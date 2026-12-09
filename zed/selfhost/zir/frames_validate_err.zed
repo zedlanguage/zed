@@ -1,0 +1,150 @@
+//! Typed error model and Rust-parity `Display` renderer for `FrameWindowPlan` planning, validation, binary
+//! codec, RVSDG lowering, and parity evaluation.
+//!
+//! Mirrors: crates/zed-zir/src/frames_validate.rs (`FramePlanError` and its `Display` text). It is a leaf
+//! module so that `frames_validate`, `frames_codec`, `frames_lower`, `frames_eval_vm`, and `frames_eval` can
+//! all import it.
+
+import zir.error.{ZirError};
+
+import zir.error_show.{zir_error_show};
+
+import zir.rc_model.{RcPlanError};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+import zir.theta_validate.{ThetaError};
+
+import zir.theta_validate_show.{theta_error_show};
+
+import num.error.{int_dec_str};
+
+/// Typed errors returned by `FrameWindowPlan` planning, validation, codec, RVSDG lowering, and parity
+/// evaluation.
+///
+/// Covers all 20 variants of `crates/zed-zir/src/frames_validate.rs::FramePlanError`.
+///
+/// ## Variants
+/// - [#theta]: Underlying `ThetaLoopPlan` error.
+/// - [#emptyRetentionCapacity]: `(slot, mode)` zero capacity on `FixedRing` or `BoundedHistory`.
+/// - [#retentionBelowLookback]: `(slot, cap, max_lookback)` capacity below `max_lookback`.
+/// - [#unboundedFullHistory]: `(slot)` `FullHistory` without proven upper step bound.
+/// - [#skippedSentinelLeak]: `(slot)` `#skippedByBreak` sentinel leaked into frame window.
+/// - [#slotIndexMismatch]: `(expected, actual)` non-dense variable slot index.
+/// - [#outOfRangeAccessSlot]: `(site_idx, var_slot, var_count)` out-of-range access site slot.
+/// - [#zeroRelativeLookback]: `(site_idx)` relative lookback distance `0`.
+/// - [#zeroSliceWidth]: `(site_idx)` `SliceLastK` width `0`.
+/// - [#sliceExceedsRetention]: `(site_idx, k, retained)` `SliceLastK` exceeds retention capacity.
+/// - [#zeroDynamicLookbackWindow]: `(site_idx)` `DynamicLookback` window `0`.
+/// - [#dynamicLookbackExceedsRetention]: `(site_idx, max_window, retained)` exceeds capacity.
+/// - [#dynamicLookbackWindowOverflow]: `(site_idx, max_window)` exceeds `i64::MAX`.
+/// - [#unsoundGuardElision]: `(site_idx, reason)` unjustified `#staticallyProved` claim.
+/// - [#excessiveSentinelDepth]: `(slot, sentinel_depth, max_lookback)` sentinel exceeds lookback.
+/// - [#digestMismatch]: Embedded BLAKE3 digest mismatch.
+/// - [#codec]: `(reason)` binary codec framing or anti-OOM error.
+/// - [#zir]: `(err)` lowered ZIR structural validation error.
+/// - [#rcPlan]: `(err)` lowered ZIR Perceus RC verification error.
+/// - [#eval]: `(reason)` parity evaluator or ZIR VM runtime error.
+type FramePlanError = #theta(ThetaError)
+  | #emptyRetentionCapacity(int, Utf8String)
+  | #retentionBelowLookback(int, int, int)
+  | #unboundedFullHistory(int)
+  | #skippedSentinelLeak(int)
+  | #slotIndexMismatch(int, int)
+  | #outOfRangeAccessSlot(int, int, int)
+  | #zeroRelativeLookback(int)
+  | #zeroSliceWidth(int)
+  | #sliceExceedsRetention(int, int, int)
+  | #zeroDynamicLookbackWindow(int)
+  | #dynamicLookbackExceedsRetention(int, int, int)
+  | #dynamicLookbackWindowOverflow(int, int)
+  | #unsoundGuardElision(int, Utf8String)
+  | #excessiveSentinelDepth(int, int, int)
+  | #digestMismatch
+  | #codec(Utf8String)
+  | #zir(ZirError)
+  | #rcPlan(RcPlanError)
+  | #eval(Utf8String);
+
+/// Formats [err] into its exact human-readable Rust `Display` diagnostic string.
+///
+/// Mirrors the `#[error(...)]` attributes on `frames_validate::FramePlanError`.
+///
+/// ## Params
+/// - [err]: Frame-window error value.
+///
+/// ## Returns
+/// Formatted diagnostic string matching Rust `Display`.
+frame_plan_error_show(err: FramePlanError) -> Utf8String {
+  match err {
+    #theta(te) -> "theta loop plan error: " ++ theta_error_show(te),
+    #emptyRetentionCapacity(slot, mode) -> "variable slot "
+      ++ int_dec_str(slot)
+      ++ " has zero "
+      ++ mode
+      ++ " retention capacity",
+    #retentionBelowLookback(slot, cap, ml) -> "variable slot "
+      ++ int_dec_str(slot)
+      ++ " retention capacity "
+      ++ int_dec_str(cap)
+      ++ " < max_lookback "
+      ++ int_dec_str(ml),
+    #unboundedFullHistory(slot) -> "variable slot "
+      ++ int_dec_str(slot)
+      ++ " uses unbounded FullHistory without a proven step upper bound",
+    #skippedSentinelLeak(slot) -> "variable slot "
+      ++ int_dec_str(slot)
+      ++ " leaks #skippedByBreak sentinel into frame window",
+    #slotIndexMismatch(exp, act) -> "variable slot mismatch: expected "
+      ++ int_dec_str(exp)
+      ++ ", got "
+      ++ int_dec_str(act),
+    #outOfRangeAccessSlot(sidx, vslot, vcnt) -> "access site "
+      ++ int_dec_str(sidx)
+      ++ " references out-of-range var_slot "
+      ++ int_dec_str(vslot)
+      ++ " (vars="
+      ++ int_dec_str(vcnt)
+      ++ ")",
+    #zeroRelativeLookback(sidx) -> "access site "
+      ++ int_dec_str(sidx)
+      ++ " has zero relative lookback distance",
+    #zeroSliceWidth(sidx) -> "access site " ++ int_dec_str(sidx) ++ " has zero SliceLastK width",
+    #sliceExceedsRetention(sidx, k, ret) -> "access site "
+      ++ int_dec_str(sidx)
+      ++ " SliceLastK width "
+      ++ int_dec_str(k)
+      ++ " exceeds retention capacity "
+      ++ int_dec_str(ret),
+    #zeroDynamicLookbackWindow(sidx) -> "access site "
+      ++ int_dec_str(sidx)
+      ++ " has zero DynamicLookback max_window",
+    #dynamicLookbackExceedsRetention(sidx, mw, ret) -> "access site "
+      ++ int_dec_str(sidx)
+      ++ " DynamicLookback max_window "
+      ++ int_dec_str(mw)
+      ++ " exceeds retention capacity "
+      ++ int_dec_str(ret),
+    #dynamicLookbackWindowOverflow(sidx, mw) -> "access site "
+      ++ int_dec_str(sidx)
+      ++ " DynamicLookback max_window "
+      ++ int_dec_str(mw)
+      ++ " exceeds i64::MAX",
+    #unsoundGuardElision(sidx, reason) -> "access site "
+      ++ int_dec_str(sidx)
+      ++ " makes unsound static guard-elision claim ("
+      ++ reason
+      ++ ")",
+    #excessiveSentinelDepth(slot, sd, ml) -> "variable slot "
+      ++ int_dec_str(slot)
+      ++ " sentinel_depth "
+      ++ int_dec_str(sd)
+      ++ " exceeds max_lookback "
+      ++ int_dec_str(ml),
+    #digestMismatch -> "frame window plan BLAKE3 digest mismatch",
+    #codec(reason) -> "frame window codec error: " ++ reason,
+    #zir(ze) -> "lowered frame window ZIR failed validation: " ++ zir_error_show(ze),
+    #rcPlan(rce) -> "lowered frame window ZIR failed RC verification: " ++ rc_plan_error_show(rce),
+    #eval(reason) -> "frame window evaluator error: " ++ reason,
+  }
+}

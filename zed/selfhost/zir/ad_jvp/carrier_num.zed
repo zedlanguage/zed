@@ -1,0 +1,99 @@
+//! Canonical IEEE 754 binary64/binary32 scalar constant encoders and integer conversion helpers for JVP.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/carrier.rs (`ScalarCarrier::int_const`) and the constant encoding used
+//! by `dec_const_exponent` in crates/zed-zir/src/ad_jvp/pow.rs, without host bit-cast intrinsics, producing
+//! canonical NaN, infinity, signed zero, and finite bit patterns in pure Zed.
+
+import zir.ad_jvp.shared.{ScalarCarrier};
+
+import zir.bytes.{rat_from_ints};
+
+import zir.ir_ops.{ConstVal};
+
+import num.convert_cast.{int_to_f32_round_bits, int_to_f64_round, rat_to_f32_round_bits};
+
+import num.float.{CanonF64, canon_f64_from_bits, f64_to_bits};
+
+import num.float32.{CanonF32, canon_f32_from_bits};
+
+import num.int.{int_from_zed};
+
+import num.rat.{rat_from_int, rat_zero};
+
+/// Rounds a binary64 value to binary32 with one ties-to-even step.
+///
+/// ## Params
+/// - [v]: source value, including signed zeros, infinities, and NaNs.
+///
+/// ## Returns
+/// The canonical unsigned 32-bit encoding.
+f32_to_canon_bits(v: f64) -> int {
+  bits = f64_to_bits(v);
+  sign = if shr(bits, 63) == 0 then 0 else 2147483648;
+  exp = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, 4503599627370495);
+  if exp == 2047 { if frac == 0 then bitOr(sign, 2139095040) else 2143289344 } else if exp == 0 {
+    // Every binary64 subnormal rounds to signed zero at binary32 precision.
+    sign
+  } else {
+    // The hidden bit and binary exponent describe an exact ratio before narrowing.
+    shift = exp - 1075;
+    mantissa = bitOr(shl(1, 52), frac);
+    num = shl(mantissa, max(shift, 0));
+    den = shl(1, max(-shift, 0));
+    // `den` is a positive power of two, so the `#zeroDen` arm is never taken.
+    exact = rat_from_ints(num, den) else #zeroDen -> rat_zero();
+    bitOr(sign, rat_to_f32_round_bits(exact))
+  }
+}
+
+/// Constructs a canonical [CanonF64] with its IEEE 754 binary64 bit pattern.
+///
+/// ## Params
+/// - [v]: native `f64` scalar.
+///
+/// ## Returns
+/// Canonical [CanonF64] payload.
+canon_f64_from_val(v: f64) -> CanonF64 = canon_f64_from_bits(f64_to_bits(v));
+
+/// Constructs a canonical [CanonF32] with its IEEE 754 binary32 bit pattern.
+///
+/// ## Params
+/// - [v]: widened `f64` scalar.
+///
+/// ## Returns
+/// Canonical [CanonF32] payload.
+canon_f32_from_val(v: f64) -> CanonF32 = canon_f32_from_bits(f32_to_canon_bits(v));
+
+/// Converts an integer [n] into a constant literal of carrier [c] (`ScalarCarrier::int_const`).
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/carrier.rs::ScalarCarrier::int_const` 1-to-1.
+///
+/// ## Params
+/// - [c]: target [ScalarCarrier].
+/// - [n]: exact integer exponent or coefficient.
+///
+/// ## Returns
+/// `#some(ConstVal)` when representable, or `#none` when [n] overflows signed 64-bit bounds.
+scalar_carrier_int_const(c: ScalarCarrier, n: int) -> #none | #some(ConstVal) {
+  i64_min = -9223372036854775807 - 1;
+  i64_max = 9223372036854775807;
+  match c {
+    #rat -> #some(#rat(rat_from_int(int_from_zed(n)))),
+    #f64 -> if n >= i64_min && n <= i64_max {
+      #some(#f64(canon_f64_from_val(int_to_f64_round(int_from_zed(n)))))
+    } else { #none },
+    #f32 -> if n >= i64_min && n <= i64_max {
+      #some(#f32(canon_f32_from_bits(int_to_f32_round_bits(int_from_zed(n)))))
+    } else { #none },
+  }
+}
+
+/// Returns `true` iff `f64` scalar [v] is finite (neither `NaN` nor `+-Inf`).
+///
+/// ## Params
+/// - [v]: floating-point scalar.
+///
+/// ## Returns
+/// `true` iff [v] is finite.
+f64_is_finite(v: f64) -> bool = v == v && v - v == 0.0;

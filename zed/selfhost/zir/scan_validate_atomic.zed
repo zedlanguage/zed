@@ -1,0 +1,97 @@
+//! Infers the exact laws and identity of a single scan operator. Matrix and transition-table dimensions are
+//! checked before any lowering allocation.
+//!
+//! Mirrors: crates/zed-zir/src/scan_validate.rs (`validate_atomic`, `atomic_declared_carrier`).
+
+import zir.scan_plan.{AtomicCombiner, ScanIdentity};
+
+import zir.scan_types.{ScanScalarCarrier};
+
+import zir.scan_validate_types.{MAX_FSM_STATES, MAX_MATRIX_DIM, ScanError, ValidatedCombinerProps};
+
+import zir.scan_validate_laws.{
+  canonical_monoid_identity,
+  is_valid_monoid_pair,
+  is_exact_associative_monoid,
+  is_valid_semiring_carrier,
+};
+
+/// Builds the laws shared by exact function-composition monoids.
+///
+/// ## Params
+/// - [id]: Identity mapping.
+///
+/// ## Returns
+/// An associative combiner with ordered operands.
+local composition_props(id: ScanIdentity) -> ValidatedCombinerProps = ValidatedCombinerProps(
+  exact_assoc: true,
+  commutative: false,
+  idempotent: false,
+  has_fallback: false,
+  expected_id: id,
+);
+
+/// Infers laws or identifies the invalid operand domain.
+///
+/// ## Params
+/// - [atom]: Single operator.
+///
+/// ## Returns
+/// Exact inferred properties or first validation error.
+validate_atomic(atom: AtomicCombiner) -> #ok(ValidatedCombinerProps) | #err(ScanError) = match atom {
+  #directMonoid(op, c) -> if !is_valid_monoid_pair(op, c) { #err(#invalidCarrierOp(op, c)) } else {
+    idem = match op {
+      #min -> true,
+      #max -> true,
+      #and -> true,
+      #or -> true,
+      #bitAnd -> true,
+      #bitOr -> true,
+      _ -> false,
+    };
+    #ok(
+      ValidatedCombinerProps(
+        exact_assoc: is_exact_associative_monoid(op, c),
+        commutative: op != #concat,
+        idempotent: idem,
+        has_fallback: false,
+        expected_id: canonical_monoid_identity(op, c),
+      ),
+    )
+  },
+  #affineLinear(sr, c) -> if is_valid_semiring_carrier(sr, c) then #ok(
+    composition_props(#affineIdentity(sr)),
+  ) else #err(#invalidSemiringCarrier(sr, c)),
+  #matrixAffine(sr, c, d) -> if !is_valid_semiring_carrier(sr, c) {
+    #err(#invalidSemiringCarrier(sr, c))
+  } else if d < 1 || d > MAX_MATRIX_DIM { #err(#invalidMatrixDim(d)) } else {
+    #ok(composition_props(#matrixIdentity(d, sr)))
+  },
+  #finiteStateMap(n) -> if n < 1 || n > MAX_FSM_STATES then #err(#invalidFsmStates(n)) else #ok(
+    composition_props(#fsmIdentity(n)),
+  ),
+  #sequentialFallback(_) -> #ok(
+    ValidatedCombinerProps(
+      exact_assoc: false,
+      commutative: false,
+      idempotent: false,
+      has_fallback: true,
+      expected_id: #noIdentity,
+    ),
+  ),
+};
+
+/// Looks up the scalar carrier asserted by an atomic combiner.
+///
+/// ## Params
+/// - [atom]: Single operator.
+///
+/// ## Returns
+/// Optional carrier, absent for a finite-state map.
+atomic_declared_carrier(atom: AtomicCombiner) -> #some(ScanScalarCarrier) | #none = match atom {
+  #directMonoid(_, c) -> #some(c),
+  #affineLinear(_, c) -> #some(c),
+  #matrixAffine(_, c, _) -> #some(c),
+  #sequentialFallback(c) -> #some(c),
+  #finiteStateMap(_) -> #none,
+};

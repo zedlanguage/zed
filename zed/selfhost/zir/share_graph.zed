@@ -1,0 +1,404 @@
+//! Structural region-tree, multi-level lambda nesting, and call-graph SCC metadata shared by
+//! `zir.share_analyze` and `zir.share_verify`.
+//!
+//! Mirrors: crates/zed-zir/src/share_graph.rs
+//!
+//! The region forest is collected in `zir.share_graph_walk` and walked in `zir.share_walk`.
+
+import ds.graph.{
+  DiGraphBuilder,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.scc.{tarjan_scc};
+
+import ds.id.{fill_bools, node_id, set_bool};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.share.{ShareRoots};
+
+import zir.share_graph_walk.{
+  OptFuncId,
+  OptLambdaIdx,
+  OptNodeId,
+  OptParOwner,
+  ShareLambdaInfo,
+  collect_region_forest,
+};
+
+import zir.share_walk.{walk_region_forest};
+
+import zir.ir_ops.{OptRegionId};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Slot recorded for uncaptured outer-region references crossing a boundary (`u32::MAX`).
+OUTER_REF_SLOT = 4294967295;
+
+/// Precomputed `O(V + E)` structural metadata over regions, nested lambdas, functions, and call SCCs.
+///
+/// ## Fields
+/// - [nearest_par_boundary]: Nearest enclosing parallel boundary region per region.
+/// - [parent_par_boundary]: Boundary enclosing a boundary region's parent per region.
+/// - [par_boundary_owner]: `(parent region, owning parallel node)` per boundary region.
+/// - [region_lambda]: Innermost enclosing lambda index per region.
+/// - [lambda_depth]: Lambda nesting depth per region (`0` = outside any lambda).
+/// - [lambdas]: [ShareLambdaInfo] records in discovery order (parents first).
+/// - [enclosing_else]: Innermost enclosing `ElseHandle` with handlers per region.
+/// - [region_parallel]: Whether each region is reachable from a parallel boundary.
+/// - [func_is_parallel_entry]: Whether each function is a parallel entry root.
+/// - [func_parallel]: Whether each function may run in parallel (entry or callee closure).
+/// - [func_scc]: Call-graph SCC index per function.
+/// - [call_scc_order]: Call-graph SCCs in Tarjan (callees-first) order.
+struct RegionShareMeta {
+  nearest_par_boundary: [OptRegionId],
+  parent_par_boundary: [OptRegionId],
+  par_boundary_owner: [OptParOwner],
+  region_lambda: [OptLambdaIdx],
+  lambda_depth: [int],
+  lambdas: [ShareLambdaInfo],
+  enclosing_else: [OptNodeId],
+  region_parallel: [bool],
+  func_is_parallel_entry: [bool],
+  func_parallel: [bool],
+  func_scc: [int],
+  call_scc_order: [[FuncId]],
+}
+
+/// Deepest `MaybeShared` enclosing lambda record (Rust `(u32, NodeId, ValueId)`).
+///
+/// ## Fields
+/// - [depth]: 1-based lambda nesting depth.
+/// - [node]: Lambda node.
+/// - [val]: Closure value.
+struct SharedLambda { depth: int, node: NodeId, val: ValueId }
+
+/// Optional [SharedLambda] (Rust `Option<(u32, NodeId, ValueId)>`).
+type OptSharedLambda = #none | #some(SharedLambda);
+
+/// Lambda depth of the region defining [val], or `#none` when [val] is out of range.
+///
+/// ## Params
+/// - [meta]: Precomputed [RegionShareMeta].
+/// - [m]: Owning `ZirModule`.
+/// - [val]: Value handle.
+///
+/// ## Returns
+/// `#some(depth)` (`0` for a region outside the depth table) or `#none`.
+local def_lambda_depth(meta: RegionShareMeta, m: ZirModule, val: ValueId) -> #none
+  | #some(int) = match m.values[val] {
+  #outOfBounds -> #none,
+  def -> #some(get_int(meta.lambda_depth, def.region, 0)),
+};
+
+/// Returns `(lam_idx, delta)` when referencing [val] inside [use_region] crosses `delta >= 1` enclosing
+/// lambdas relative to [val]'s defining region.
+///
+/// ## Params
+/// - [meta]: Precomputed [RegionShareMeta].
+/// - [m]: Owning `ZirModule`.
+/// - [use_region]: Region containing the use.
+/// - [val]: Referenced value.
+///
+/// ## Returns
+/// `#some(lam_idx, delta)` or `#none`.
+crossed_lambda_span(meta: RegionShareMeta, m: ZirModule, use_region: RegionId, val: ValueId) -> #some(
+  int,
+  int,
+)
+  | #none {
+  lam: OptLambdaIdx = meta.region_lambda[use_region] else #outOfBounds -> #none;
+  match lam {
+    #none -> #none,
+    #some(lam_idx) -> match def_lambda_depth(meta, m, val) {
+      #none -> #none,
+      #some(d_def) -> {
+        d_use = get_int(meta.lambda_depth, use_region, 0);
+        if d_use > d_def { #some(lam_idx, d_use - d_def) } else { #none }
+      },
+    },
+  }
+}
+
+/// Computes in one `O(L)` top-down pass the deepest shared enclosing lambda for every lambda index.
+///
+/// ## Params
+/// - [meta]: Precomputed [RegionShareMeta].
+/// - [is_shared]: Predicate reporting whether a closure value is `#maybeShared`.
+///
+/// ## Returns
+/// One [OptSharedLambda] per lambda index.
+compute_deepest_shared_lambdas(
+  meta: RegionShareMeta,
+  is_shared: ValueId -> bool,
+) -> [OptSharedLambda] = loop idx {
+  initial deepest: [OptSharedLambda] = [];
+  while idx < meta.lambdas.len;
+  deepest' = match meta.lambdas[idx] {
+    #outOfBounds -> deepest.push(#none),
+    info -> {
+      // Parents precede children in discovery order, so the parent's entry is already final.
+      parent_best: OptSharedLambda = match info.parent {
+        #some(pi) -> deepest[pi] else #outOfBounds -> #none,
+        #none -> #none,
+      };
+      own: OptSharedLambda = match info.val {
+        #some(lv) -> if is_shared(lv) then #some(
+          SharedLambda(depth: info.depth, node: info.node, val: lv),
+        ) else parent_best,
+        #none -> parent_best,
+      };
+      deepest.push(own)
+    },
+  };
+  deepest
+};
+
+/// Returns `(lam_nid, lam_val)` of the deepest `#maybeShared` enclosing lambda crossed when referencing [val]
+/// inside [use_region], in `O(1)` time.
+///
+/// ## Params
+/// - [meta]: Precomputed [RegionShareMeta].
+/// - [m]: Owning `ZirModule`.
+/// - [deepest]: Output of [compute_deepest_shared_lambdas].
+/// - [use_region]: Region containing the use.
+/// - [val]: Referenced value.
+///
+/// ## Returns
+/// `#some(lam_nid, lam_val)` or `#none`.
+deepest_shared_crossed_lambda(
+  meta: RegionShareMeta,
+  m: ZirModule,
+  deepest: [OptSharedLambda],
+  use_region: RegionId,
+  val: ValueId,
+) -> #some(NodeId, ValueId) | #none {
+  lam: OptLambdaIdx = meta.region_lambda[use_region] else #outOfBounds -> #none;
+  best: OptSharedLambda = match lam { #some(li) -> deepest[li] else #outOfBounds -> #none, #none -> #none };
+  match best {
+    #none -> #none,
+    // The shared lambda is crossed only when it is nested deeper than the definition.
+    #some(s) -> match def_lambda_depth(meta, m, val) {
+      #none -> #none,
+      #some(d_def) -> if s.depth > d_def { #some(s.node, s.val) } else { #none },
+    },
+  }
+}
+
+/// Computes region nesting, nested lambda chains, parallel scope boundaries, enclosing else-handles, and
+/// bottom-up Tarjan call-graph SCCs in `O(V + E)` time.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [roots]: Parallel and shared roots.
+///
+/// ## Returns
+/// Complete [RegionShareMeta].
+build_region_share_meta(m: ZirModule, roots: ShareRoots) -> RegionShareMeta {
+  forest = collect_region_forest(m, roots);
+  walk = walk_region_forest(m, forest);
+  (func_parallel, func_scc, call_scc_order) = compute_call_graph_sccs(
+    m,
+    roots,
+    walk.region_parallel,
+    walk.region_func,
+    forest.func_is_parallel_entry,
+  );
+  RegionShareMeta(
+    nearest_par_boundary: walk.nearest_par_boundary,
+    parent_par_boundary: walk.parent_par_boundary,
+    par_boundary_owner: walk.par_boundary_owner,
+    region_lambda: walk.region_lambda,
+    lambda_depth: walk.lambda_depth,
+    lambdas: walk.lambdas,
+    enclosing_else: walk.enclosing_else,
+    region_parallel: walk.region_parallel,
+    func_is_parallel_entry: forest.func_is_parallel_entry,
+    func_parallel:,
+    func_scc:,
+    call_scc_order:,
+  )
+}
+
+/// Returns the callee of a direct `Apply` node, or `#none` for any other node.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Node handle.
+///
+/// ## Returns
+/// The callee, if any.
+local direct_callee(m: ZirModule, nid: NodeId) -> OptFuncId {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #apply(target) -> match target { #direct(callee) -> #some(callee), #indirect -> #none },
+    #constVal(_) -> #none,
+    #prim(_) -> #none,
+    #lambda(_, _, _) -> #none,
+    #gamma(_) -> #none,
+    #parBool(_, _, _) -> #none,
+    #parFork(_, _, _, _) -> #none,
+    #dagSchedule(_, _, _) -> #none,
+    #theta(_) -> #none,
+    #elseHandle(_, _, _) -> #none,
+    #portCall(_, _) -> #none,
+    #loadParam(_) -> #none,
+    #returnNode -> #none,
+  }
+}
+
+/// Builds the direct call graph and seeds `func_parallel` from direct calls issued in parallel regions or
+/// parallel root nodes.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [par_node]: Per-node flag: listed in `parallel_nodes`.
+/// - [region_parallel]: Per-region parallel flag.
+/// - [region_func]: Function owning each region.
+/// - [entry]: Per-function parallel entry flags.
+///
+/// ## Returns
+/// `(call graph builder, seeded func_parallel)`.
+local collect_call_edges(
+  m: ZirModule,
+  par_node: [bool],
+  region_parallel: [bool],
+  region_func: [OptFuncId],
+  entry: [bool],
+) -> (DiGraphBuilder, [bool]) {
+  st = loop nid {
+    initial .b = digraph_builder_with_nodes(m.funcs.len);
+    initial .fp = entry;
+    while nid < m.nodes.len;
+    (b', fp') = match direct_callee(m, nid) {
+      #none -> (b, fp),
+      #some(callee) -> {
+        r_idx = (m.nodes[nid] else #outOfBounds -> default_node()).region;
+        in_r = r_idx >= 0 && r_idx < m.regions.len;
+        caller: OptFuncId = if in_r then (region_func[r_idx] else #outOfBounds -> #none) else #none;
+        b1 = match caller {
+          #some(c) -> digraph_builder_add_edge(b, node_id(c), node_id(callee)),
+          #none -> b,
+        };
+        par_site = get_bool(region_parallel, r_idx, false) || get_bool(par_node, nid, false);
+        fp1 = if in_r && par_site && callee >= 0 && callee < m.funcs.len then set_bool(
+          fp,
+          callee,
+          true,
+        ) else fp;
+        (b1, fp1)
+      },
+    };
+  };
+  (st.b, st.fp)
+}
+
+/// Builds the direct call graph, its Tarjan SCCs, and the closure of parallel functions over call edges.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [roots]: Parallel roots.
+/// - [region_parallel]: Per-region parallel flag.
+/// - [region_func]: Function owning each region.
+/// - [func_is_parallel_entry]: Per-function parallel entry flags.
+///
+/// ## Returns
+/// `(func_parallel, func_scc, call_scc_order)`.
+local compute_call_graph_sccs(
+  m: ZirModule,
+  roots: ShareRoots,
+  region_parallel: [bool],
+  region_func: [OptFuncId],
+  func_is_parallel_entry: [bool],
+) -> ([bool], [int], [[FuncId]]) {
+  ids = roots.parallel_nodes.keys();
+  par_node = loop i {
+    initial b = fill_bools(m.nodes.len, false);
+    while i < ids.len;
+    b' = set_bool(b, get_int(ids, i, -1), true);
+    b
+  };
+  (builder, fp0) = collect_call_edges(m, par_node, region_parallel, region_func, func_is_parallel_entry);
+  call_graph = digraph_builder_build(builder);
+  scc = tarjan_scc(call_graph);
+  call_scc_order = loop c {
+    initial out: [[FuncId]] = [];
+    while c < scc.components.len;
+    out' = match scc.components[c] {
+      #outOfBounds -> out,
+      comp -> {
+        ids = loop k {
+          initial acc: [FuncId] = [];
+          while k < comp.len;
+          acc' = acc.push((comp[k] else #outOfBounds -> node_id(0)).raw);
+          acc
+        };
+        out.push(ids)
+      },
+    };
+    out
+  };
+  seeds = loop i {
+    initial st: [int] = [];
+    while i < fp0.len;
+    st' = if get_bool(fp0, i, false) then st.push(i) else st;
+    st
+  };
+  empty: [int] = [];
+  // Propagate parallelism to every function reachable over call edges (worklist, each node pushed once).
+  (_, func_parallel) = loop {
+    initial stack = seeds;
+    initial fp = fp0;
+    while stack.len > 0;
+    (rest, u) = stack.pop() else #empty -> (empty, 0);
+    succ = digraph_successors(call_graph, node_id(u));
+    (st, fp2) = loop j {
+      initial st = rest;
+      initial f = fp;
+      while j < succ.len;
+      v = (succ[j] else #outOfBounds -> node_id(0)).raw;
+      if !get_bool(f, v, true) {
+        f' = set_bool(f, v, true);
+        st' = st.push(v);
+      };
+      (st, f)
+    };
+    stack' = st;
+    fp' = fp2;
+    (stack, fp)
+  };
+  (func_parallel, scc.component_of, call_scc_order)
+}
+
+/// Returns `true` when referencing [val] inside [use_region] crosses into a parallel boundary distinct from
+/// [val]'s defining boundary.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [meta]: Precomputed [RegionShareMeta].
+/// - [use_region]: Region containing the use.
+/// - [val]: Referenced value.
+///
+/// ## Returns
+/// Whether the reference crosses a parallel boundary.
+crosses_parallel_boundary(m: ZirModule, meta: RegionShareMeta, use_region: RegionId, val: ValueId) -> bool {
+  use_par: OptRegionId = meta.nearest_par_boundary[use_region] else #outOfBounds -> #none;
+  match use_par {
+    #none -> false,
+    #some(up) -> match m.values[val] {
+      #outOfBounds -> false,
+      def -> {
+        def_par: OptRegionId = meta.nearest_par_boundary[def.region] else #outOfBounds -> #none;
+        match def_par { #some(dp) -> dp != up, #none -> true }
+      },
+    },
+  }
+}

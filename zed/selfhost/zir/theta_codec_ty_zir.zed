@@ -1,0 +1,491 @@
+//! Iterative (explicit-stack, no native recursion) `ZirType` binary encoder and decoder backing the theta,
+//! frames, and patch plan codecs. Tag numbering `0..=18` and LIFO traversal order match Rust exactly; the
+//! decoder rejects nesting beyond `MAX_TYPE_DEPTH`.
+//!
+//! Mirrors: crates/zed-zir/src/theta_codec_ty.rs
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.codec_bin_dec_reader.{max_type_depth};
+
+import zir.theta_codec_ty.{
+  Reader,
+  push_str,
+  push_u32_len,
+  reader_read_count,
+  reader_read_str,
+  reader_read_u8,
+};
+
+import zir.theta_validate.{ThetaError};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve_or_empty, sym_id};
+
+/// Pushes every type in [xs] onto [stk] in reverse order for LIFO DFS traversal.
+///
+/// ## Params
+/// - [stk]: Explicit type encoding stack.
+/// - [xs]: Child types to encode left-to-right.
+///
+/// ## Returns
+/// Extended encoding stack.
+local push_tys_rev(stk: [ZirType], xs: [ZirType]) -> [ZirType] {
+  n = xs.len;
+  loop i {
+    initial .acc = stk;
+    while i < n;
+    t: ZirType = xs[n - 1 - i] else #outOfBounds -> #unknown;
+    acc' = acc.push(t);
+  }.acc
+}
+
+/// Writes a single-child tag byte and pushes the child type for later encoding.
+///
+/// ## Params
+/// - [buf]: Output byte buffer.
+/// - [tag]: Wire tag byte.
+/// - [inner]: Child type.
+/// - [stk]: Encoding stack.
+///
+/// ## Returns
+/// Tuple `(updated_buf, updated_stack)`.
+local push_unary_ty(buf: [int], tag: int, inner: ZirType, stk: [ZirType]) -> ([int], [ZirType]) = (
+  buf.push(tag),
+  stk.push(inner),
+);
+
+/// Writes the `u32` length of [xs] and pushes the types in reverse for LIFO traversal.
+///
+/// ## Params
+/// - [buf]: Output byte buffer.
+/// - [xs]: Child types to encode left-to-right.
+/// - [stk]: Encoding stack.
+///
+/// ## Returns
+/// Tuple `(updated_buf, updated_stack)`.
+local push_len_and_rev(buf: [int], xs: [ZirType], stk: [ZirType]) -> ([int], [ZirType]) = (
+  push_u32_len(buf, xs.len),
+  push_tys_rev(stk, xs),
+);
+
+/// Encodes one [ZirType] step onto [buf] and pushes nested children onto [rest].
+///
+/// ## Params
+/// - [buf]: Output byte buffer.
+/// - [ty]: Current type node.
+/// - [interner]: String interner resolving atom, state, and record-field names.
+/// - [rest]: Remaining encoding stack.
+///
+/// ## Returns
+/// Tuple `(updated_buf, updated_stack)`.
+local encode_one_zir_type(buf: [int], ty: ZirType, interner: StringInterner, rest: [ZirType]) -> (
+  [int],
+  [ZirType],
+) {
+  match ty {
+    #unknown -> (buf.push(0), rest),
+    #unit -> (buf.push(1), rest),
+    #bool -> (buf.push(2), rest),
+    #int -> (buf.push(3), rest),
+    #rat -> (buf.push(4), rest),
+    #f64 -> (buf.push(5), rest),
+    #f32 -> (buf.push(6), rest),
+    #str -> (buf.push(7), rest),
+    #bytes -> (buf.push(8), rest),
+    #atomAny -> (buf.push(9).push(0), rest),
+    #atomSym(s) -> (push_str(buf.push(9).push(1), interner_resolve_or_empty(interner, s)), rest),
+    #state(s) -> (push_str(buf.push(10), interner_resolve_or_empty(interner, s)), rest),
+    #tuple(xs) -> push_len_and_rev(buf.push(11), xs, rest),
+    #record(fs) -> encode_record_type(buf, fs, interner, rest),
+    #array(inner) -> push_unary_ty(buf, 13, inner, rest),
+    #map(k, v) -> (buf.push(14), rest.push(v).push(k)),
+    #set(inner) -> push_unary_ty(buf, 15, inner, rest),
+    #range(inner) -> push_unary_ty(buf, 16, inner, rest),
+    #func(params, results) -> {
+      b1 = push_u32_len(push_u32_len(buf.push(17), params.len), results.len);
+      (b1, push_tys_rev(push_tys_rev(rest, results), params))
+    },
+    #union(xs) -> push_len_and_rev(buf.push(18), xs, rest),
+  }
+}
+
+/// Encodes `#record` tag `12`, field count, UTF-8 names, and pushes field types in reverse.
+///
+/// ## Params
+/// - [buf]: Output byte buffer.
+/// - [fs]: Ordered record fields.
+/// - [interner]: String interner.
+/// - [rest]: Encoding stack.
+///
+/// ## Returns
+/// Tuple `(updated_buf, updated_stack)`.
+local encode_record_type(buf: [int], fs: [ZirRecordField], interner: StringInterner, rest: [ZirType]) -> (
+  [int],
+  [ZirType],
+) {
+  def_rf: ZirRecordField = ZirRecordField(field: sym_id(0), ty: #unknown);
+  b1 = loop i {
+    initial .acc = push_u32_len(buf.push(12), fs.len);
+    while i < fs.len;
+    rf = fs[i] else #outOfBounds -> def_rf;
+    acc' = push_str(acc, interner_resolve_or_empty(interner, rf.field));
+  }.acc;
+  n = fs.len;
+  stk1 = loop i {
+    initial .acc = rest;
+    while i < n;
+    rf = fs[n - 1 - i] else #outOfBounds -> def_rf;
+    acc' = acc.push(rf.ty);
+  }.acc;
+  (b1, stk1)
+}
+
+/// Iteratively encodes [root] into canonical plan-codec wire bytes onto [buf].
+///
+/// Mirrors `crates/zed-zir/src/theta_codec_ty.rs::encode_zir_type` byte-for-byte.
+///
+/// ## Params
+/// - [buf]: Destination byte buffer.
+/// - [root]: Root [ZirType] tree.
+/// - [interner]: String interner resolving atom, state, and field names.
+///
+/// ## Returns
+/// Extended byte buffer.
+encode_zir_type(buf: [int], root: ZirType, interner: StringInterner) -> [int] {
+  empty_stk: [ZirType] = [];
+  loop {
+    initial .b = buf;
+    initial stk: [ZirType] = [root];
+    while stk.len > 0;
+    (rest, ty) = stk.pop() else #empty -> (empty_stk, #unknown);
+    (b1, stk1) = encode_one_zir_type(b, ty, interner, rest);
+    b' = b1;
+    stk' = stk1;
+  }.b
+}
+
+/// Work-stack step for strictly iterative `ZirType` decoding.
+///
+/// ## Variants
+/// - [#readOne]: Read next wire tag and schedule child steps.
+/// - [#finishTuple]: Pop `n` types into `#tuple`.
+/// - [#finishRecord]: Pop `names.len` types and zip with `names` into `#record`.
+/// - [#finishArray]: Pop 1 type into `#array`.
+/// - [#finishMap]: Pop `v`, `k` into `#map(k, v)`.
+/// - [#finishSet]: Pop 1 type into `#set`.
+/// - [#finishRange]: Pop 1 type into `#range`.
+/// - [#finishFunction]: Pop `r` results and `p` params into `#func(params, results)`.
+/// - [#finishUnion]: Pop `n` types into `#union`.
+local type TyBuild = #readOne
+  | #finishTuple(int)
+  | #finishRecord([SymId])
+  | #finishArray
+  | #finishMap
+  | #finishSet
+  | #finishRange
+  | #finishFunction(int, int)
+  | #finishUnion(int);
+
+/// Mutable loop state threaded through iterative `decode_zir_type`.
+///
+/// ## Fields
+/// - [r]: Binary reader cursor.
+/// - [interner]: String interner.
+/// - [work]: Pending [TyBuild] worklist.
+/// - [vals]: Decoded [ZirType] value stack.
+/// - [open_depth]: Current active nesting depth (`<= MAX_TYPE_DEPTH`).
+local struct TyDecState {
+  r: Reader,
+  interner: StringInterner,
+  work: [TyBuild],
+  vals: [ZirType],
+  open_depth: int,
+}
+
+/// Decodes primitive scalar tags `0..=8`, returning `#none` for compound tags.
+///
+/// ## Params
+/// - [tag]: Wire discriminant byte.
+///
+/// ## Returns
+/// `#some(ZirType)` for tags `0..=8`, else `#none`.
+local decode_primitive_ty(tag: int) -> #none | #some(ZirType) {
+  match tag {
+    0 -> #some(#unknown),
+    1 -> #some(#unit),
+    2 -> #some(#bool),
+    3 -> #some(#int),
+    4 -> #some(#rat),
+    5 -> #some(#f64),
+    6 -> #some(#f32),
+    7 -> #some(#str),
+    8 -> #some(#bytes),
+    _ -> #none,
+  }
+}
+
+/// Enforces `open_depth + 1 <= MAX_TYPE_DEPTH` and schedules [finish] plus [count] `#readOne` steps.
+///
+/// ## Params
+/// - [st]: Current decoder state.
+/// - [finish]: Closing aggregate work item.
+/// - [count]: Number of child types to decode.
+///
+/// ## Returns
+/// Updated [TyDecState], or `#err(#codec("ZirType nesting exceeds max depth"))`.
+local schedule_ty_list(st: TyDecState, finish: TyBuild, count: int) -> TyDecState | #err(ThetaError) {
+  next_depth = st.open_depth + 1;
+  if next_depth > max_type_depth() { #err(#codec("ZirType nesting exceeds max depth")) } else {
+    w1 = st.work.push(finish);
+    w2 = loop i {
+      initial .acc = w1;
+      while i < count;
+      acc' = acc.push(#readOne);
+    }.acc;
+    st with { work = w2, open_depth = next_depth }
+  }
+}
+
+/// Reads [n] UTF-8 record field names and interns each into `st.interner`.
+///
+/// ## Params
+/// - [r]: Reader positioned after field count.
+/// - [interner]: String interner.
+/// - [n]: Field count.
+///
+/// ## Returns
+/// Triple `(Reader, StringInterner, [SymId])`, or `#err`.
+local read_record_field_names(r: Reader, interner: StringInterner, n: int) -> (
+  Reader,
+  StringInterner,
+  [SymId],
+)
+  | #err(ThetaError) {
+  res = loop i {
+    initial .cur_r = r;
+    initial .cur_it = interner;
+    initial .names: [SymId] = [];
+    initial .failed = false;
+    initial .err: ThetaError = #codec("unexpected EOF");
+    while i < n && !failed;
+    match reader_read_str(cur_r) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      (r1, txt) -> {
+        (it1, sym) = interner_intern(cur_it, txt);
+        cur_r' = r1;
+        cur_it' = it1;
+        names' = names.push(sym);
+      },
+    };
+  };
+  if res.failed { #err(res.err) } else { (res.cur_r, res.cur_it, res.names) }
+}
+
+/// Decodes one compound `ZirType` tag (`9..=18`) and updates [st].
+///
+/// ## Params
+/// - [st]: Current decoder state with tag already read.
+/// - [tag]: Compound wire discriminant (`9..=18`).
+///
+/// ## Returns
+/// Updated [TyDecState], or `#err`.
+local decode_compound_ty_tag(st: TyDecState, tag: int) -> TyDecState | #err(ThetaError) {
+  match tag {
+    9 -> match reader_read_u8(st.r) {
+      #err(e) -> #err(e),
+      (r1, opt_tag) -> if opt_tag == 0 { st with { r = r1, vals = st.vals.push(#atomAny) } } else if opt_tag
+        == 1 {
+        match reader_read_str(r1) {
+          #err(e) -> #err(e),
+          (r2, txt) -> {
+            (it1, sym) = interner_intern(st.interner, txt);
+            st with { r = r2, interner = it1, vals = st.vals.push(#atomSym(sym)) }
+          },
+        }
+      } else { #err(#codec("invalid atom option tag")) },
+    },
+    10 -> match reader_read_str(st.r) {
+      #err(e) -> #err(e),
+      (r1, txt) -> {
+        (it1, sym) = interner_intern(st.interner, txt);
+        st with { r = r1, interner = it1, vals = st.vals.push(#state(sym)) }
+      },
+    },
+    11 -> match reader_read_count(st.r) {
+      #err(e) -> #err(e),
+      (r1, n) -> schedule_ty_list(st with { r = r1 }, #finishTuple(n), n),
+    },
+    12 -> match reader_read_count(st.r) {
+      #err(e) -> #err(e),
+      (r1, n) -> match read_record_field_names(r1, st.interner, n) {
+        #err(e) -> #err(e),
+        (r2, it1, names) -> schedule_ty_list(st with { r = r2, interner = it1 }, #finishRecord(names), n),
+      },
+    },
+    13 -> schedule_ty_list(st, #finishArray, 1),
+    14 -> schedule_ty_list(st, #finishMap, 2),
+    15 -> schedule_ty_list(st, #finishSet, 1),
+    16 -> schedule_ty_list(st, #finishRange, 1),
+    17 -> match reader_read_count(st.r) {
+      #err(e) -> #err(e),
+      (r1, p) -> match reader_read_count(r1) {
+        #err(e) -> #err(e),
+        (r2, rc) -> schedule_ty_list(st with { r = r2 }, #finishFunction(p, rc), p + rc),
+      },
+    },
+    18 -> match reader_read_count(st.r) {
+      #err(e) -> #err(e),
+      (r1, n) -> schedule_ty_list(st with { r = r1 }, #finishUnion(n), n),
+    },
+    _ -> #err(#codec("invalid ZirType tag")),
+  }
+}
+
+/// Reads one wire tag and either pushes a primitive type or schedules a compound type.
+///
+/// ## Params
+/// - [st]: Current decoder state.
+///
+/// ## Returns
+/// Updated [TyDecState], or `#err`.
+local decode_ty_tag(st: TyDecState) -> TyDecState | #err(ThetaError) = match reader_read_u8(st.r) {
+  #err(e) -> #err(e),
+  (r1, tag) -> match decode_primitive_ty(tag) {
+    #some(prim) -> st with { r = r1, vals = st.vals.push(prim) },
+    #none -> decode_compound_ty_tag(st with { r = r1 }, tag),
+  },
+};
+
+/// Removes the trailing [n] elements from [vals] (all of them when fewer exist) in O(n).
+///
+/// ## Params
+/// - [vals]: Decoded type value stack.
+/// - [n]: Element count to remove.
+///
+/// ## Returns
+/// Tuple `(remaining_prefix, removed_tail)` with the tail in its original order.
+local drain_tys(vals: [ZirType], n: int) -> ([ZirType], [ZirType]) {
+  empty: [ZirType] = [];
+  (rem, rev) = loop i {
+    initial rem = vals;
+    initial rev: [ZirType] = [];
+    while i < n && rem.len > 0;
+    (r1, t) = rem.pop() else #empty -> (empty, #unknown);
+    rem' = r1;
+    rev' = rev.push(t);
+    (rem, rev)
+  };
+  tail = loop i {
+    initial .acc: [ZirType] = [];
+    while i < rev.len;
+    t: ZirType = rev[rev.len - 1 - i] else #outOfBounds -> #unknown;
+    acc' = acc.push(t);
+  }.acc;
+  (rem, tail)
+}
+
+/// Pops one [ZirType] from [vals], returning `#err` on underflow.
+///
+/// ## Params
+/// - [vals]: Type value stack.
+///
+/// ## Returns
+/// Tuple `(remaining, popped)`, or `#err(#codec("underflow decoding ZirType"))`.
+local pop_ty(vals: [ZirType]) -> ([ZirType], ZirType) | #err(ThetaError) {
+  match vals.pop() { #empty -> #err(#codec("underflow decoding ZirType")), (rest, t) -> (rest, t) }
+}
+
+/// Executes one popped [TyBuild] step on [st].
+///
+/// ## Params
+/// - [st]: Current decoder state with [step] popped from `work`.
+/// - [step]: Active build action.
+///
+/// ## Returns
+/// Next [TyDecState], or `#err`.
+local step_ty_build(st: TyDecState, step: TyBuild) -> TyDecState | #err(ThetaError) {
+  next_d = if st.open_depth > 0 then st.open_depth - 1 else 0;
+  match step {
+    #readOne -> decode_ty_tag(st),
+    #finishTuple(n) -> {
+      (rem, items) = drain_tys(st.vals, n);
+      st with { vals = rem.push(#tuple(items)), open_depth = next_d }
+    },
+    #finishRecord(names) -> {
+      (rem, tys) = drain_tys(st.vals, names.len);
+      fields = loop i {
+        initial .acc: [ZirRecordField] = [];
+        while i < names.len && i < tys.len;
+        nm = names[i] else #outOfBounds -> sym_id(0);
+        ty: ZirType = tys[i] else #outOfBounds -> #unknown;
+        acc' = acc.push(ZirRecordField(field: nm, ty:));
+      }.acc;
+      st with { vals = rem.push(#record(fields)), open_depth = next_d }
+    },
+    #finishArray -> match pop_ty(st.vals) {
+      #err(e) -> #err(e),
+      (rem, t) -> st with { vals = rem.push(#array(t)), open_depth = next_d },
+    },
+    #finishMap -> match pop_ty(st.vals) {
+      #err(e) -> #err(e),
+      (rem1, v) -> match pop_ty(rem1) {
+        #err(e) -> #err(e),
+        (rem2, k) -> st with { vals = rem2.push(#map(k, v)), open_depth = next_d },
+      },
+    },
+    #finishSet -> match pop_ty(st.vals) {
+      #err(e) -> #err(e),
+      (rem, t) -> st with { vals = rem.push(#set(t)), open_depth = next_d },
+    },
+    #finishRange -> match pop_ty(st.vals) {
+      #err(e) -> #err(e),
+      (rem, t) -> st with { vals = rem.push(#range(t)), open_depth = next_d },
+    },
+    #finishFunction(p, rc) -> {
+      (rem1, results) = drain_tys(st.vals, rc);
+      (rem2, params) = drain_tys(rem1, p);
+      st with { vals = rem2.push(#func(params, results)), open_depth = next_d }
+    },
+    #finishUnion(n) -> {
+      (rem, items) = drain_tys(st.vals, n);
+      st with { vals = rem.push(#union(items)), open_depth = next_d }
+    },
+  }
+}
+
+/// Iteratively decodes one [ZirType] from [r], interning symbol names into [interner].
+///
+/// Mirrors `crates/zed-zir/src/theta_codec_ty.rs::decode_zir_type` bit-for-bit.
+///
+/// ## Params
+/// - [r]: Binary reader cursor.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Triple `(Reader, StringInterner, ZirType)`, or `#err(ThetaError)`.
+decode_zir_type(r: Reader, interner: StringInterner) -> (Reader, StringInterner, ZirType) | #err(ThetaError) {
+  empty_w: [TyBuild] = [];
+  init = TyDecState(r:, interner:, work: [#readOne], vals: [], open_depth: 0);
+  res = loop {
+    initial .st = init;
+    initial .failed = false;
+    initial .err: ThetaError = #codec("underflow decoding ZirType");
+    while st.work.len > 0 && !failed;
+    (w_rest, step) = st.work.pop() else #empty -> (empty_w, #readOne);
+    match step_ty_build(st with { work = w_rest }, step) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      nxt -> {
+        st' = nxt;
+      },
+    };
+  };
+  if res.failed { #err(res.err) } else {
+    match pop_ty(res.st.vals) { #err(e) -> #err(e), (_rem, ty) -> (res.st.r, res.st.interner, ty) }
+  }
+}

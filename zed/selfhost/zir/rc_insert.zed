@@ -1,0 +1,334 @@
+//! Exact Perceus reference-count (`Dup` / `Drop` / `TryReuse` / `Restitute` / `DismantleTake` /
+//! `DropResidual`) insertion planner.
+//!
+//! Mirrors: crates/zed-zir/src/rc_insert.rs
+//!
+//! Reference: A. Reinking, N. Xie, L. de Moura, and D. Leijen, "Perceus: Garbage Free Reference Counting with
+//! Reuse", PLDI 2021, DOI `10.1145/3453483.3454032`: Sections 2.2-2.4, extended with §2.4.1
+//! outcome-conditioned argument restitution and §2.4.2 residual-shell field dismantling.
+//!
+//! The region and node planners live in `zir.rc_insert.region` and the tally scratch in
+//! `zir.rc_insert.scratch`. Reuse pairing (`zir.rc_reuse`) takes `Map` tables, so the dense per-region and
+//! per-node tables are converted to maps for that step and back afterward.
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.facts.{AliasClass};
+
+import zir.rc_alias.{input_alias, refine_all_aliases};
+
+import zir.rc_borrow.{BorrowPlan, borrow_plan_node_inputs, infer_borrows_with_liveness};
+
+import zir.rc_dismantle.{plan_module_dismantle};
+
+import zir.rc_dismantle_types.{DismantleCtx, dismantle_export_refill_sites};
+
+import zir.rc_insert.node.{InsertBuffers, RegionPlanCtx};
+
+import zir.rc_insert.region.{plan_single_region};
+
+import zir.rc_insert.scratch.{scratch_new};
+
+import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
+
+import zir.rc_model.{
+  ModuleRcPlan,
+  MovedOuterEntry,
+  NodeRcOps,
+  RcOp,
+  RcPlanError,
+  RegionRcPlan,
+  RestitutedCallEntry,
+  region_rc_plan_empty,
+};
+
+import zir.rc_outcomes.{analyze_outcomes};
+
+import zir.rc_outcomes_map.{compute_callee_restitute_map_with_calls};
+
+import zir.rc_outcomes_types.{ModuleOutcomes, RestitutedCallSite, ShellRefill};
+
+import zir.rc_restitute_plan.{plan_restitutions};
+
+import zir.rc_reuse.{ReuseTables, run_module_reuse_pairing};
+
+import zir.rc_reuse.layout_infer.{infer_value_layouts};
+
+import zir.rc_verify_ops.{check_no_uncaptured_lambda_refs};
+
+import zir.validate.{validate_module};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Planner state threaded across regions: dense region plans, their presence mask, and the buffers.
+type RegionsState = ([RegionRcPlan], [bool], InsertBuffers);
+
+/// Result of planning one region or all regions.
+type RegionsResult = #ok(RegionsState) | #err(RcPlanError);
+
+/// Computes a complete, exact Perceus borrow, RC insertion, outcome restitution, dying-aggregate dismantle,
+/// alias refinement, and in-place reuse plan for [m] (Rust `plan_module_rc`).
+///
+/// ## Params
+/// - [m]: Module to plan.
+///
+/// ## Returns
+/// `#ok(ModuleRcPlan)`.
+///
+/// ## Fails
+/// - `#invalidZir` when validation, liveness, borrow inference, or outcome analysis fails, or a region or
+///   node is out of bounds.
+/// - `#uncapturedLambdaOuterRef` when a lambda body refers to an outer value it does not capture.
+/// - `#missingRegionPlan` when liveness has no entry for a planned region.
+plan_module_rc(m: ZirModule) -> #ok(ModuleRcPlan) | #err(RcPlanError) = match validate_module(m) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> match analyze_liveness(m) {
+    #err(e) -> #err(#invalidZir(e)),
+    liveness -> match check_no_uncaptured_lambda_refs(m, liveness) {
+      #err(e) -> #err(e),
+      #ok -> match infer_borrows_with_liveness(m, liveness) {
+        #err(e) -> #err(#invalidZir(e)),
+        borrows -> match analyze_outcomes(m, liveness, borrows) {
+          #err(e) -> #err(#invalidZir(e)),
+          outcomes -> plan_with_analyses(m, liveness, borrows, outcomes),
+        },
+      },
+    },
+  },
+};
+
+/// Runs restitution planning and every region planner, then finishes the module plan.
+local plan_with_analyses(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  borrows0: BorrowPlan,
+  outcomes: ModuleOutcomes,
+) -> #ok(ModuleRcPlan) | #err(RcPlanError) {
+  (rest, borrows) = plan_restitutions(m, liveness, borrows0, outcomes);
+  ctx = RegionPlanCtx(module: m, liveness:, borrows:, rest:);
+  (pre0, post0, aliases0) = init_module_buffers(m);
+  rn = m.regions.len;
+  plans = loop i {
+    initial .out: [RegionRcPlan] = [];
+    while i < rn;
+    out' = out.push(region_rc_plan_empty(i));
+  }.out;
+  start: RegionsState = (plans, fill_bools(rn, false), (pre0, post0, scratch_new(m.values.len)));
+  post = liveness.region_postorder;
+  planned = loop k {
+    initial res: RegionsResult = #ok(start);
+    while k < post.len && regions_ok(res);
+    res' = match res { #err(e) -> #err(e), #ok(st) -> plan_region_into(ctx, get_int(post, k, -1), st) };
+    res
+  };
+  match planned { #err(e) -> #err(e), #ok(st) -> #ok(finish_module_plan(ctx, outcomes, aliases0, st)) }
+}
+
+/// Tests whether [r] is `#ok`.
+local regions_ok(r: RegionsResult) -> bool = match r { #ok(_) -> true, #err(_) -> false };
+
+/// Plans region [rid] and stores its plan in the dense table.
+local plan_region_into(ctx: RegionPlanCtx, rid: RegionId, st: RegionsState) -> RegionsResult {
+  (regions, present, bufs) = st;
+  match plan_single_region(ctx, rid, bufs) {
+    #err(e) -> #err(e),
+    #ok(r) -> {
+      (plan, bufs2) = r;
+      #ok((set_region_plan(regions, rid, plan), set_bool(present, rid, true), bufs2))
+    },
+  }
+}
+
+/// Replaces slot [idx] of [xs] when in bounds.
+local set_region_plan(xs: [RegionRcPlan], idx: int, val: RegionRcPlan) -> [RegionRcPlan] {
+  empty: [RegionRcPlan] = [];
+  if idx < 0 || idx >= xs.len { xs } else { xs.set(idx, val) else #outOfBounds -> empty }
+}
+
+/// Builds empty per-node pre and post rows and the initial alias table from edge facts (Rust
+/// `init_module_buffers`).
+///
+/// ## Params
+/// - [m]: Module being planned.
+///
+/// ## Returns
+/// `(pre rows, post rows, aliases)`; aliases default to `#unknown` where a value has no edge fact.
+init_module_buffers(m: ZirModule) -> ([[RcOp]], [[RcOp]], [AliasClass]) {
+  empty_ops: [RcOp] = [];
+  nn = m.nodes.len;
+  pre = loop i {
+    initial .out: [[RcOp]] = [];
+    while i < nn;
+    out' = out.push(empty_ops);
+  }.out;
+  post = loop i {
+    initial .out: [[RcOp]] = [];
+    while i < nn;
+    out' = out.push(empty_ops);
+  }.out;
+  aliases = loop v {
+    initial .out: [AliasClass] = [];
+    while v < m.values.len;
+    a: AliasClass = match zir_edge_fact(m, v) { #none -> #unknown, #some(f) -> input_alias(f) };
+    out' = out.push(a);
+  }.out;
+  (pre, post, aliases)
+}
+
+/// Packs the final per-node rows and input modes into one [NodeRcOps] per node (Rust `assemble_node_ops`).
+///
+/// ## Params
+/// - [m]: Module being planned.
+/// - [borrows]: Borrow plan supplying node input modes.
+/// - [pre]: Dense pre rows.
+/// - [post]: Dense post rows.
+///
+/// ## Returns
+/// Dense `[NodeRcOps]` indexed by `NodeId`.
+assemble_node_ops(m: ZirModule, borrows: BorrowPlan, pre: [[RcOp]], post: [[RcOp]]) -> [NodeRcOps] {
+  empty_ops: [RcOp] = [];
+  loop nid {
+    initial .out: [NodeRcOps] = [];
+    while nid < m.nodes.len;
+    ops = NodeRcOps(
+      pre: pre[nid] else #outOfBounds -> empty_ops,
+      post: post[nid] else #outOfBounds -> empty_ops,
+      input_modes: borrow_plan_node_inputs(borrows, nid),
+    );
+    out' = out.push(ops);
+  }.out
+}
+
+/// Refines aliases, computes the callee restitution map, and runs dismantle planning, reuse pairing, and
+/// node-op assembly.
+local finish_module_plan(
+  ctx: RegionPlanCtx,
+  outcomes: ModuleOutcomes,
+  aliases0: [AliasClass],
+  st: RegionsState,
+) -> ModuleRcPlan {
+  (regions0, present, bufs) = st;
+  (pre0, post0, sc) = bufs;
+  m = ctx.module;
+  aliases = refine_all_aliases(m, ctx.liveness, ctx.borrows, regions0, present, sc.was_duped, aliases0);
+  calls = restituted_call_entries(ctx.rest.restituted_calls, ctx.rest.restituted_calls.keys());
+  callee = compute_callee_restitute_map_with_calls(m, ctx.borrows, outcomes, calls);
+  no_refills: Map(int, [ShellRefill]) = Map();
+  no_keys: [RegionId] = [];
+  dctx = plan_module_dismantle(
+    DismantleCtx(
+      module: m,
+      liveness: ctx.liveness,
+      outcomes:,
+      callee_restitute: callee,
+      aliases:,
+      regions: regions0,
+      regions_present: present,
+      pre_map: pre0,
+      post_map: post0,
+      moved_outer: ctx.rest.moved_outer,
+      restituted_calls: ctx.rest.restituted_calls,
+      restituted_call_keys: ctx.rest.restituted_calls.keys(),
+      refill_sites: no_refills,
+      refill_site_keys: no_keys,
+    ),
+  );
+  refill_sites = dismantle_export_refill_sites(dctx);
+  t = ReuseTables(
+    layouts: infer_value_layouts(m, ctx.liveness),
+    aliases: alias_map(dctx.aliases),
+    callee_restitute: dctx.callee_restitute,
+  );
+  (reg_map, pre_map, post_map) = run_module_reuse_pairing(
+    m,
+    ctx.liveness,
+    t,
+    region_map(dctx.regions, dctx.regions_present),
+    ops_map(dctx.pre_map),
+    ops_map(dctx.post_map),
+  );
+  ModuleRcPlan(
+    regions: regions_from_map(reg_map, m.regions.len),
+    regions_present: dctx.regions_present,
+    node_ops: assemble_node_ops(
+      m,
+      ctx.borrows,
+      ops_from_map(pre_map, m.nodes.len),
+      ops_from_map(post_map, m.nodes.len),
+    ),
+    node_ops_present: fill_bools(m.nodes.len, true),
+    func_param_modes: ctx.borrows.func_param_modes,
+    inferred_alias: dctx.aliases,
+    outcomes:,
+    moved_outer: moved_outer_entries(ctx.rest.moved_outer),
+    restituted_calls: restituted_call_entries(dctx.restituted_calls, dctx.restituted_call_keys),
+    refill_sites:,
+    callee_restitute: dctx.callee_restitute,
+  )
+}
+
+/// Converts the dense alias table to the `ValueId -> AliasClass` map reuse pairing reads.
+local alias_map(aliases: [AliasClass]) -> Map(int, AliasClass) = loop v {
+  initial .out: Map(int, AliasClass) = Map();
+  while v < aliases.len;
+  out' = match aliases[v] { #outOfBounds -> out, a -> out.set(v, a) };
+}.out;
+
+/// Converts the dense region plans to a `RegionId -> RegionRcPlan` map holding only present regions.
+local region_map(regions: [RegionRcPlan], present: [bool]) -> Map(int, RegionRcPlan) = loop r {
+  initial .out: Map(int, RegionRcPlan) = Map();
+  while r < regions.len;
+  here = present[r] else #outOfBounds -> false;
+  out' = if here then match regions[r] { #outOfBounds -> out, p -> out.set(r, p) } else out;
+}.out;
+
+/// Converts dense per-node rows to a `NodeId -> [RcOp]` map.
+local ops_map(rows: [[RcOp]]) -> Map(int, [RcOp]) = loop n {
+  initial .out: Map(int, [RcOp]) = Map();
+  while n < rows.len;
+  out' = match rows[n] { #outOfBounds -> out, row -> out.set(n, row) };
+}.out;
+
+/// Converts a region plan map back to a dense table of length [n]; absent regions get empty plans.
+local regions_from_map(plans: Map(int, RegionRcPlan), n: int) -> [RegionRcPlan] = loop r {
+  initial .out: [RegionRcPlan] = [];
+  while r < n;
+  out' = out.push(plans.get(r) else #notFound -> region_rc_plan_empty(r));
+}.out;
+
+/// Converts a per-node row map back to dense rows of length [n]; absent nodes get empty rows.
+local ops_from_map(rows: Map(int, [RcOp]), n: int) -> [[RcOp]] {
+  empty_ops: [RcOp] = [];
+  loop k {
+    initial .out: [[RcOp]] = [];
+    while k < n;
+    out' = out.push(rows.get(k) else #notFound -> empty_ops);
+  }.out
+}
+
+/// Exports the moved-outer map as entries sorted by node.
+local moved_outer_entries(moved: Map(int, [ValueId])) -> [MovedOuterEntry] {
+  keys = moved.keys();
+  empty: [ValueId] = [];
+  loop i {
+    initial .out: [MovedOuterEntry] = [];
+    while i < keys.len;
+    nid = get_int(keys, i, -1);
+    out' = out.push(MovedOuterEntry(node: nid, values: moved.get(nid) else #notFound -> empty));
+  }.out
+}
+
+/// Exports the restituted-call map as entries sorted by node, given the keys inserted into [calls].
+local restituted_call_entries(calls: int ->? RestitutedCallSite, inserted: [int]) -> [RestitutedCallEntry] {
+  keys = sort_dedup_ints(inserted);
+  loop i {
+    initial .out: [RestitutedCallEntry] = [];
+    while i < keys.len;
+    nid = get_int(keys, i, -1);
+    out' = match calls.get(nid) { #notFound -> out, site -> out.push(RestitutedCallEntry(node: nid, site:)) };
+  }.out
+}

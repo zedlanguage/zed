@@ -1,0 +1,182 @@
+//! Semiring matrices and finite-state transition maps for the scan reference evaluator.
+//!
+//! Mirrors: crates/zed-zir/src/scan_eval.rs (`SemiringMatrix`, `matrix_identity`, `compose_matrix`,
+//! `apply_matrix`, `FsmMap`, `fsm_identity`, `compose_fsm`, `apply_fsm`)
+//!
+//! Rust indexes matrix cells directly and would panic on a short `cells` array; this port reads the semiring
+//! zero in that case instead.
+
+import zir.arr.{get_int};
+
+import zir.scan_eval.{
+  ExtInt,
+  ext_int_semiring_add,
+  ext_int_semiring_mul,
+  ext_int_semiring_one,
+  ext_int_semiring_zero,
+};
+
+import zir.scan_types.{ScanSemiring};
+
+/// Row-major `dim × dim` semiring matrix for coupled linear and tropical prefix scans.
+///
+/// ## Fields
+/// - [dim]: Side length (`cells.len == dim * dim`).
+/// - [cells]: Row-major entries.
+struct SemiringMatrix { dim: int, cells: [ExtInt] }
+
+/// Builds a `dim × dim` matrix when [cells] has exactly `dim * dim` entries.
+///
+/// ## Params
+/// - [dim]: Side length.
+/// - [cells]: Row-major entries.
+///
+/// ## Returns
+/// `#some(matrix)`, or `#none` on a length mismatch.
+semiring_matrix_new(dim: int, cells: [ExtInt]) -> #none | #some(SemiringMatrix) = if dim >= 0
+  && dim <= cells.len
+  && dim * dim == cells.len then #some(SemiringMatrix(dim:, cells:)) else #none;
+
+/// Reads entry `(row, col)` when it is in bounds.
+///
+/// ## Params
+/// - [m]: Matrix.
+/// - [row]: Row index.
+/// - [col]: Column index.
+///
+/// ## Returns
+/// `#some(entry)`, or `#none` when out of bounds.
+semiring_matrix_get(m: SemiringMatrix, row: int, col: int) -> #none | #some(ExtInt) = if row >= 0
+  && col >= 0
+  && row < m.dim
+  && col < m.dim { match m.cells[row * m.dim + col] { #outOfBounds -> #none, v -> #some(v) } } else { #none };
+
+/// The `dim × dim` identity matrix over [semiring]: `1_⊗` on the diagonal and `0_⊕` elsewhere.
+///
+/// ## Params
+/// - [dim]: Side length.
+/// - [semiring]: Semiring.
+///
+/// ## Returns
+/// The identity matrix.
+matrix_identity(dim: int, semiring: ScanSemiring) -> SemiringMatrix {
+  zero = ext_int_semiring_zero(semiring);
+  one = ext_int_semiring_one(semiring);
+  cells = loop r {
+    initial .acc: [ExtInt] = [];
+    while r < dim;
+    acc' = loop c {
+      initial .row = acc;
+      while c < dim;
+      row' = row.push(if r == c then one else zero);
+    }.row;
+  }.acc;
+  SemiringMatrix(dim:, cells:)
+}
+
+/// Left-to-right composition `second · first` of two semiring matrices, over the smaller side length (`O(d³)`
+/// work).
+///
+/// ## Params
+/// - [semiring]: Semiring.
+/// - [first]: Matrix applied first.
+/// - [second]: Matrix applied second.
+///
+/// ## Returns
+/// The product matrix.
+compose_matrix(semiring: ScanSemiring, first: SemiringMatrix, second: SemiringMatrix) -> SemiringMatrix {
+  d = if first.dim < second.dim then first.dim else second.dim;
+  zero = ext_int_semiring_zero(semiring);
+  out = loop r {
+    initial .acc: [ExtInt] = [];
+    while r < d;
+    acc' = loop c {
+      initial .row = acc;
+      while c < d;
+      cell = loop k {
+        initial .sum = zero;
+        while k < d;
+        lhs = second.cells[r * second.dim + k] else #outOfBounds -> zero;
+        rhs = first.cells[k * first.dim + c] else #outOfBounds -> zero;
+        sum' = ext_int_semiring_add(sum, ext_int_semiring_mul(lhs, rhs, semiring), semiring);
+      }.sum;
+      row' = row.push(cell);
+    }.row;
+  }.acc;
+  SemiringMatrix(dim: d, cells: out)
+}
+
+/// Evaluates `mat · vec_in` over [semiring], using the first `min(mat.dim, vec_in.len)` rows and entries.
+///
+/// ## Params
+/// - [semiring]: Semiring.
+/// - [mat]: Matrix.
+/// - [vec_in]: Input vector.
+///
+/// ## Returns
+/// The output vector.
+apply_matrix(semiring: ScanSemiring, mat: SemiringMatrix, vec_in: [ExtInt]) -> [ExtInt] {
+  d = if mat.dim < vec_in.len then mat.dim else vec_in.len;
+  zero = ext_int_semiring_zero(semiring);
+  loop r {
+    initial .out: [ExtInt] = [];
+    while r < d;
+    cell = loop c {
+      initial .sum = zero;
+      while c < d;
+      v = vec_in[c] else #outOfBounds -> zero;
+      m = mat.cells[r * mat.dim + c] else #outOfBounds -> zero;
+      sum' = ext_int_semiring_add(sum, ext_int_semiring_mul(m, v, semiring), semiring);
+    }.sum;
+    out' = out.push(cell);
+  }.out
+}
+
+/// Finite-state transition function `f: {0..|S|-1} → {0..|S|-1}` for `ScanFSM`.
+///
+/// ## Fields
+/// - [table]: Image table, `table[s] = f(s)`.
+struct FsmMap { table: [int] }
+
+/// Identity transition map `[0, 1, ..., states - 1]`.
+///
+/// ## Params
+/// - [states]: State count.
+///
+/// ## Returns
+/// The identity map.
+fsm_identity(states: int) -> FsmMap = FsmMap(
+  table: loop s {
+    initial .table: [int] = [];
+    while s < states;
+    table' = table.push(s);
+  }.table,
+);
+
+/// Left-to-right composition `(second ∘ first)(s) = second[first[s]]`; an image outside [second] maps to
+/// itself.
+///
+/// ## Params
+/// - [first]: Map applied first.
+/// - [second]: Map applied second.
+///
+/// ## Returns
+/// The composed map.
+compose_fsm(first: FsmMap, second: FsmMap) -> FsmMap = FsmMap(
+  table: loop i {
+    initial .out: [int] = [];
+    while i < first.table.len;
+    mid = get_int(first.table, i, 0);
+    out' = out.push(get_int(second.table, mid, mid));
+  }.out,
+);
+
+/// Evaluates [map] on [seed]; a seed outside the table maps to itself.
+///
+/// ## Params
+/// - [map]: Transition map.
+/// - [seed]: Initial state.
+///
+/// ## Returns
+/// The next state.
+apply_fsm(map: FsmMap, seed: int) -> int = get_int(map.table, seed, seed);

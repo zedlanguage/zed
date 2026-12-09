@@ -1,0 +1,407 @@
+//! Authoritative fail-closed safe domain and pointer niche unboxing classifier (`design/05-01 §3.1`).
+//!
+//! Mirrors: crates/zed-zir/src/niche.rs verbatim in pure `SyntaxMode::DotAssign`. Handles all 6
+//! `CanonicalNicheKind` tiers (`NichedI64`, `NichedPtr`, `NichedF64`, `UnboxedSingleton`, `UnboxedScalar`,
+//! `StandardWord`), arbitrary `k > 32` bare-atom union spilling, and exact `int_domain_fits_bounds`.
+
+import zir.facts.{DomainSummary, OptDomainSummary, ZirType, congruence_is_valid, int_interval_is_inverted};
+
+import zir.niche_flatten.{OptPayload, empty_inline_atoms, flatten_union_arms};
+
+import ds.id.{set_int};
+
+import num.float.{CANON_F64_NAN_BITS};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import zir.arr.{contains_int};
+
+/// Maximum bare-atom count packable into null + low 3 alignment bits of a pointer (`7`).
+max_niched_ptr_atoms() -> int {
+  7
+}
+
+/// Canonical quiet NaN bit pattern used for `#nichedF64` (`0x7ff8_0000_0000_0000`).
+niche_canon_f64_nan_bits() -> int {
+  CANON_F64_NAN_BITS
+}
+
+/// Compiler-derived internal Low-ZIR / register representation for a ZIR value.
+///
+/// ## Variants
+/// - [#nichedI64]: `int[0..=i64::MAX] | #a_1 | ... | #a_k` (`bare_atom_count`).
+/// - [#nichedPtr]: `HeapRc | #a_1 | ... | #a_k` (`1 <= k <= 7`).
+/// - [#nichedF64]: `f64[nonNaN] | #atom` via canonical quiet NaN sentinel.
+/// - [#unboxedSingleton]: Sole-constructor single-payload wrapper `#tag(T)` or `#tag`.
+/// - [#unboxedScalar]: Direct unboxed scalar or payloadless bare-atom union (`k >= 1`).
+/// - [#standardWord]: Fail-closed 16-byte `(tag, payload)` runtime `Word` fallback.
+type CanonicalNicheKind = #nichedI64(int)
+  | #nichedPtr(int)
+  | #nichedF64
+  | #unboxedSingleton
+  | #unboxedScalar
+  | #standardWord;
+
+/// Exact scalar payload representation carried inside an unboxed register.
+///
+/// ## Variants
+/// - [#unit]: Unit / zero-sized `State` payload.
+/// - [#bool]: Boolean payload (`0` or `1`).
+/// - [#int]: Signed 64-bit integer payload.
+/// - [#f64]: IEEE-754 `f64` payload.
+/// - [#f32]: IEEE-754 `f32` payload.
+/// - [#atom]: Bare `u32` atom discriminant payload.
+/// - [#heapPtr]: 8-byte-aligned heap object pointer.
+type CanonicalScalarKind = #unit | #bool | #int | #f64 | #f32 | #atom | #heapPtr;
+
+/// Static proof side-channel flags accompanying `(ZirType, OptDomainSummary)`.
+///
+/// ## Fields
+/// - [non_nan_proved]: `true` iff `f64[nonNaN]` is statically proved.
+/// - [sole_singleton_wrapper]: `true` iff type is a sole-constructor wrapper.
+/// - [singleton_wrapper_tag]: Optional explicit wrapper atom ID (`0` if unspecified).
+struct CanonicalNicheContext {
+  non_nan_proved: bool,
+  sole_singleton_wrapper: bool,
+  singleton_wrapper_tag: int,
+}
+
+/// Default empty [CanonicalNicheContext] (no side-channel proofs).
+niche_context_default() -> CanonicalNicheContext {
+  CanonicalNicheContext(non_nan_proved: false, sole_singleton_wrapper: false, singleton_wrapper_tag: 0)
+}
+
+/// Canonical niche lowering plan produced by [classify_canonical_niche].
+///
+/// ## Fields
+/// - [kind]: Selected internal representation kind.
+/// - [register_bytes]: Internal SSA register width (`8` or `16`).
+/// - [tag_bits_eliminated]: `true` when external tag bits or heap wrapper are elided.
+/// - [skips_rc_on_sentinels]: `true` when sentinels/scalars skip RC ops.
+/// - [abi_boundary_materializes_word]: Normative ABI invariant (always `true`).
+/// - [inline_atoms]: Fixed 32-element sorted inline bare-atom ID table.
+/// - [inline_atom_len]: Number of valid entries in [inline_atoms] (`0..=32`).
+/// - [total_bare_atom_count]: Exact count of distinct bare atoms (`0..=u32::MAX`).
+/// - [singleton_wrapper_tag]: Wrapper or bare singleton atom ID.
+/// - [scalar_kind]: Exact scalar representation kind.
+struct CanonicalNichePlan {
+  kind: CanonicalNicheKind,
+  register_bytes: int,
+  tag_bits_eliminated: bool,
+  skips_rc_on_sentinels: bool,
+  abi_boundary_materializes_word: bool,
+  inline_atoms: [int],
+  inline_atom_len: int,
+  total_bare_atom_count: int,
+  singleton_wrapper_tag: int,
+  scalar_kind: CanonicalScalarKind,
+}
+
+/// Constructs a [CanonicalNichePlan] with `abi_boundary_materializes_word = true`.
+local make_plan(
+  kind: CanonicalNicheKind,
+  register_bytes: int,
+  tag_bits_eliminated: bool,
+  skips_rc_on_sentinels: bool,
+  inline_atoms: [int],
+  inline_atom_len: int,
+  total_bare_atom_count: int,
+  singleton_wrapper_tag: int,
+  scalar_kind: CanonicalScalarKind,
+) -> CanonicalNichePlan {
+  CanonicalNichePlan(
+    kind:,
+    register_bytes:,
+    tag_bits_eliminated:,
+    skips_rc_on_sentinels:,
+    abi_boundary_materializes_word: true,
+    inline_atoms:,
+    inline_atom_len:,
+    total_bare_atom_count:,
+    singleton_wrapper_tag:,
+    scalar_kind:,
+  )
+}
+
+/// Returns the fail-closed 16-byte `#standardWord` plan.
+niche_standard_word_plan() -> CanonicalNichePlan {
+  make_plan(#standardWord, 16, false, false, empty_inline_atoms(), 0, 0, 0, #unit)
+}
+
+/// Returns `true` iff [ty] is a non-null 8-byte-aligned refcounted `RtHeap` pointer.
+is_guaranteed_heap_rc(ty: ZirType) -> bool {
+  match ty {
+    #rat -> true,
+    #str -> true,
+    #bytes -> true,
+    #tuple(_) -> true,
+    #record(_) -> true,
+    #array(_) -> true,
+    #map(_, _) -> true,
+    #set(_) -> true,
+    #range(_) -> true,
+    #func(_, _) -> true,
+    _ -> false,
+  }
+}
+
+/// Maps a non-union [ZirType] to its [CanonicalScalarKind].
+local scalar_kind_for_type(ty: ZirType) -> CanonicalScalarKind {
+  match ty {
+    #unit -> #unit,
+    #state(_) -> #unit,
+    #bool -> #bool,
+    #int -> #int,
+    #f64 -> #f64,
+    #f32 -> #f32,
+    #atomAny -> #atom,
+    #atomSym(_) -> #atom,
+    _ -> #heapPtr,
+  }
+}
+
+/// Returns `true` iff [dom] statically proves every inhabitant lies inside `[min_bound, max_bound]`.
+///
+/// Mirrors `crates/zed-zir/src/niche.rs::int_domain_fits_bounds` verbatim (rejecting bottom, inverted
+/// intervals, invalid congruences, and empty finite sets).
+///
+/// ## Params
+/// - [dom]: Domain summary.
+/// - [min_bound]: Inclusive lower bound.
+/// - [max_bound]: Inclusive upper bound.
+///
+/// ## Returns
+/// `true` iff every inhabitant is guaranteed inside `[min_bound, max_bound]`.
+int_domain_fits_bounds(dom: DomainSummary, min_bound: int, max_bound: int) -> bool {
+  bad_iv = match dom.interval { #none -> false, iv -> int_interval_is_inverted(iv) };
+  bad_cg = match dom.congruence { #none -> false, c -> !congruence_is_valid(c) };
+  bad_fs = match dom.finite_set { #none -> false, #some(vs) -> vs.len == 0 };
+  if dom.is_bottom || bad_iv || bad_cg || bad_fs { false } else {
+    iv_ok = match dom.interval {
+      #none -> false,
+      iv -> match iv.lo {
+        #none -> false,
+        #some(lo) -> match iv.hi { #none -> false, #some(hi) -> lo >= min_bound && hi <= max_bound },
+      },
+    };
+    if iv_ok { true } else {
+      cg_ok = match dom.congruence {
+        #none -> false,
+        c -> c.modulus == 0 && c.rem >= min_bound && c.rem <= max_bound,
+      };
+      if cg_ok { true } else {
+        match dom.finite_set {
+          #none -> false,
+          #some(vals) -> loop i {
+            initial .ok = true;
+            while i < vals.len && ok;
+            v = vals[i] else #outOfBounds -> 0;
+            if v < min_bound || v > max_bound {
+              ok' = false;
+            };
+          }.ok,
+        }
+      }
+    }
+  }
+}
+
+/// Builds an 8-byte `#unboxedScalar` plan (Rust `scalar_plan`).
+///
+/// ## Params
+/// - [scalar_kind]: Scalar payload kind.
+/// - [atoms]: 32-slot inline atom table.
+/// - [atom_len]: Number of valid entries in [atoms].
+/// - [total]: Total number of distinct bare atoms.
+///
+/// ## Returns
+/// The plan with tag bits kept and RC skipped.
+local scalar_plan(
+  scalar_kind: CanonicalScalarKind,
+  atoms: [int],
+  atom_len: int,
+  total: int,
+) -> CanonicalNichePlan = make_plan(#unboxedScalar, 8, false, true, atoms, atom_len, total, 0, scalar_kind);
+
+/// Builds an 8-byte niched plan with tag bits eliminated (Rust `niched_plan`).
+///
+/// ## Params
+/// - [kind]: Niched representation kind.
+/// - [atoms]: 32-slot inline atom table.
+/// - [atom_len]: Number of valid entries in [atoms].
+/// - [total]: Total number of distinct bare atoms.
+/// - [scalar_kind]: Scalar payload kind.
+///
+/// ## Returns
+/// The niched plan.
+local niched_plan(
+  kind: CanonicalNicheKind,
+  atoms: [int],
+  atom_len: int,
+  total: int,
+  scalar_kind: CanonicalScalarKind,
+) -> CanonicalNichePlan = make_plan(kind, 8, true, true, atoms, atom_len, total, 0, scalar_kind);
+
+/// Returns `true` iff [domain] is present and fits `[lo, hi]` (Rust `domain.is_some_and(...)`).
+local domain_fits(domain: OptDomainSummary, lo: int, hi: int) -> bool = match domain {
+  #none -> false,
+  d -> int_domain_fits_bounds(d, lo, hi),
+};
+
+/// Helper building a single-atom niche plan with `inline_atoms[0] = atom_id`.
+local single_atom_plan(
+  kind: CanonicalNicheKind,
+  tag_elided: bool,
+  atom_id: int,
+  wrapper_tag: int,
+) -> CanonicalNichePlan {
+  atoms = set_int(empty_inline_atoms(), 0, atom_id);
+  make_plan(kind, 8, tag_elided, true, atoms, 1, 1, wrapper_tag, #atom)
+}
+
+/// Classifies a sole-constructor singleton wrapper `#tag(T)` or `#tag`.
+local classify_singleton_wrapper(
+  ty: ZirType,
+  domain: OptDomainSummary,
+  ctx: CanonicalNicheContext,
+) -> CanonicalNichePlan {
+  tag = ctx.singleton_wrapper_tag;
+  unit_tagged = match ty { #unit -> tag != 0, _ -> false };
+  if unit_tagged { single_atom_plan(#unboxedSingleton, true, tag, tag) } else {
+    match ty {
+      #atomSym(sym) -> {
+        id = if tag != 0 then tag else sym.raw;
+        single_atom_plan(#unboxedSingleton, true, id, id)
+      },
+      _ -> {
+        is_int = match ty { #int -> true, _ -> false };
+        int_is_mixed = is_int && !domain_fits(domain, I64_MIN, I64_MAX);
+        reg_bytes = if int_is_mixed then 16 else 8;
+        skips_rc = !is_guaranteed_heap_rc(ty) && !int_is_mixed;
+        make_plan(
+          #unboxedSingleton,
+          reg_bytes,
+          true,
+          skips_rc,
+          empty_inline_atoms(),
+          0,
+          0,
+          tag,
+          scalar_kind_for_type(ty),
+        )
+      },
+    }
+  }
+}
+
+/// Classifies any non-`#union` [ZirType].
+local classify_non_union(
+  ty: ZirType,
+  domain: OptDomainSummary,
+  ctx: CanonicalNicheContext,
+) -> CanonicalNichePlan {
+  is_open = match ty { #unknown -> true, #atomAny -> true, _ -> false };
+  if ctx.sole_singleton_wrapper && !is_open { classify_singleton_wrapper(ty, domain, ctx) } else {
+    match ty {
+      #unit -> scalar_plan(scalar_kind_for_type(ty), empty_inline_atoms(), 0, 0),
+      #bool -> scalar_plan(scalar_kind_for_type(ty), empty_inline_atoms(), 0, 0),
+      #f64 -> scalar_plan(scalar_kind_for_type(ty), empty_inline_atoms(), 0, 0),
+      #f32 -> scalar_plan(scalar_kind_for_type(ty), empty_inline_atoms(), 0, 0),
+      #state(_) -> scalar_plan(scalar_kind_for_type(ty), empty_inline_atoms(), 0, 0),
+      #atomSym(sym) -> single_atom_plan(#unboxedScalar, false, sym.raw, 0),
+      #int -> if domain_fits(domain, I64_MIN, I64_MAX) {
+        scalar_plan(#int, empty_inline_atoms(), 0, 0)
+      } else { niche_standard_word_plan() },
+      _ -> niche_standard_word_plan(),
+    }
+  }
+}
+
+/// Returns `true` iff [ty] is a closed finite union or concrete non-`#unknown` type eligible for sealed
+/// monomorphic result-row lowering.
+is_sealed_monomorphic_niche_type(ty: ZirType) -> bool {
+  match ty {
+    #union(arms) -> arms.len > 0 && match flatten_union_arms(arms) { #none -> false, _ -> true },
+    #unknown -> false,
+    #atomAny -> false,
+    _ -> true,
+  }
+}
+
+/// Strictly deterministic, fail-closed safe niche classifier over `(ty, domain, ctx)`.
+///
+/// ## Params
+/// - [ty]: Static ZIR type.
+/// - [domain]: Optional integer domain refinement summary.
+/// - [ctx]: Proof side-channel flags.
+///
+/// ## Returns
+/// Exact [CanonicalNichePlan].
+classify_canonical_niche(
+  ty: ZirType,
+  domain: OptDomainSummary,
+  ctx: CanonicalNicheContext,
+) -> CanonicalNichePlan {
+  match ty {
+    #union(root_arms) -> if root_arms.len == 0 { niche_standard_word_plan() } else {
+      match flatten_union_arms(root_arms) {
+        #none -> niche_standard_word_plan(),
+        #spilled(payload, atom_count) -> match payload {
+          #none -> if atom_count >= 1 { scalar_plan(#atom, empty_inline_atoms(), 0, atom_count) } else {
+            niche_standard_word_plan()
+          },
+          #some(p) -> if atom_count == 0 { classify_non_union(p, domain, ctx) } else {
+            niche_standard_word_plan()
+          },
+        },
+        #inline(payload, atoms, atom_count) -> classify_inline_union(payload, atoms, atom_count, domain, ctx),
+      }
+    },
+    _ -> classify_non_union(ty, domain, ctx),
+  }
+}
+
+/// Classifies an inline-flattened union of at most 32 distinct atoms and at most one payload arm.
+///
+/// ## Params
+/// - [payload]: Optional payload arm.
+/// - [atoms]: Sorted 32-slot atom table.
+/// - [atom_count]: Number of valid atoms in [atoms].
+/// - [domain]: Optional integer domain refinement summary.
+/// - [ctx]: Proof side-channel flags.
+///
+/// ## Returns
+/// The niched, scalar, or `#standardWord` plan.
+local classify_inline_union(
+  payload: OptPayload,
+  atoms: [int],
+  atom_count: int,
+  domain: OptDomainSummary,
+  ctx: CanonicalNicheContext,
+) -> CanonicalNichePlan {
+  k = atom_count;
+  match payload {
+    #none -> if k >= 1 { scalar_plan(#atom, atoms, k, k) } else { niche_standard_word_plan() },
+    #some(p) -> if k == 0 { classify_non_union(p, domain, ctx) } else {
+      is_int = match p { #int -> true, _ -> false };
+      is_f64 = match p { #f64 -> true, _ -> false };
+      if is_int && domain_fits(domain, 0, I64_MAX) {
+        niched_plan(#nichedI64(k), atoms, k, k, #int)
+      } else if is_guaranteed_heap_rc(p) && k <= max_niched_ptr_atoms() {
+        niched_plan(#nichedPtr(k), atoms, k, k, #heapPtr)
+      } else if is_f64 && k == 1 && ctx.non_nan_proved { niched_plan(#nichedF64, atoms, 1, 1, #f64) } else {
+        niche_standard_word_plan()
+      }
+    },
+  }
+}
+
+/// Checks if sorted inline atoms of [plan] contains [id] (helper for tests/callers).
+niche_inline_atoms_has(plan: CanonicalNichePlan, id: int) -> bool {
+  sliced = loop i {
+    initial .acc: [int] = [];
+    while i < plan.inline_atom_len;
+    acc' = acc.push(plan.inline_atoms[i] else #outOfBounds -> 0);
+  }.acc;
+  contains_int(sliced, id)
+}

@@ -1,0 +1,323 @@
+//! Lossless binary wire codecs for `#parFork`, `#dagSchedule`, [WorkQuantum], and [ParForkPlan]
+//! (`R7-02b/par-fork-plan`).
+//!
+//! Split from `crates/zed-zir/src/par_fork_codec.rs` (lines 1-195) so every module stays strictly `<= 500`
+//! LOC in pure `SyntaxMode::DotAssign`.
+//!
+//! Mirrors: crates/zed-zir/src/par_fork_codec.rs
+
+import zir.codec_bin_dec_reader.{
+  BinReader,
+  bin_reader_new,
+  bin_reader_read_bool,
+  bin_reader_read_count,
+  bin_reader_read_opt_u32,
+  bin_reader_read_u32,
+  bin_reader_read_u64,
+  bin_reader_read_u8,
+  bin_reader_remaining,
+};
+
+import zir.codec_bin_wire.{checked_u32, write_bool, write_len, write_opt_u32, write_u32, write_u64, write_u8};
+
+import zir.error.{CodecError};
+
+import zir.ir.{ZirModule, zir_region_pool_slice};
+
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind, id_span_new};
+
+import zir.par_fork.{
+  ParForkPlan,
+  WorkQuantum,
+  fork_mode_from_tag,
+  fork_mode_to_tag,
+  join_mode_from_tag,
+  join_mode_to_tag,
+  work_quantum_zero,
+};
+
+/// Binary-encodes `#parFork` under tag `12`.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Source [ZirModule].
+/// - [join_mode]: Join semantics.
+/// - [fork_mode]: Fork admission mode.
+/// - [spec_arm_mask]: 32-bit speculative arm bitmask.
+/// - [branches]: Branch region pool span.
+///
+/// ## Returns
+/// Extended byte buffer, or `#err(CodecError)` on out-of-bounds pool slice.
+write_par_fork_bin_impl(
+  out: [int],
+  m: ZirModule,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  branches: IdSpan,
+) -> [int] | #err(CodecError) {
+  match zir_region_pool_slice(m, branches) {
+    #none -> #err(
+      #validation(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+    ),
+    #some(slice) -> {
+      hdr = write_len(
+        write_u32(
+          out.push(12).push(join_mode_to_tag(join_mode)).push(fork_mode_to_tag(fork_mode)),
+          spec_arm_mask,
+        ),
+        slice.len,
+      );
+      loop i {
+        initial .acc = hdr;
+        while i < slice.len;
+        acc' = write_u32(acc, slice[i] else #outOfBounds -> 0);
+      }.acc
+    },
+  }
+}
+
+/// Reads [count] `RegionId` entries from [r] and appends them to `m.region_pool`.
+read_region_pool_ids(r: BinReader, m: ZirModule, count: int) -> (BinReader, ZirModule, IdSpan)
+  | #err(CodecError) {
+  match checked_u32(m.region_pool.len, "region_pool") {
+    #err(e) -> #err(e),
+    start -> match checked_u32(count, "region_pool") {
+      #err(e) -> #err(e),
+      len -> {
+        res = loop i {
+          initial .cur = r;
+          initial .pool = m.region_pool;
+          initial .ok = true;
+          initial .err_val: CodecError = #invalidMagic;
+          while i < count && ok;
+          match bin_reader_read_u32(cur) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (rn, rid) -> {
+              cur' = rn;
+              pool' = pool.push(rid);
+            },
+          };
+        };
+        if res.ok { (res.cur, m with { region_pool = res.pool }, id_span_new(start, len)) } else {
+          #err(res.err_val)
+        }
+      },
+    },
+  }
+}
+
+/// Binary-decodes `#parFork` payload after tag `12`, appending branch IDs to `m.region_pool`.
+///
+/// ## Params
+/// - [r]: Binary cursor positioned right after tag `12`.
+/// - [m]: Target [ZirModule].
+///
+/// ## Returns
+/// Tuple `(advanced_reader, updated_module, NodeKind)`, or `#err(CodecError)`.
+read_par_fork_bin_impl(r: BinReader, m: ZirModule) -> (BinReader, ZirModule, NodeKind) | #err(CodecError) {
+  jm_off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, jm_tag) -> match join_mode_from_tag(jm_tag) {
+      #none -> #err(#unknownTag(jm_off, "join_mode", jm_tag)),
+      join_mode -> {
+        fm_off = r1.pos;
+        match bin_reader_read_u8(r1) {
+          #err(e) -> #err(e),
+          (r2, fm_tag) -> match fork_mode_from_tag(fm_tag) {
+            #none -> #err(#unknownTag(fm_off, "fork_mode", fm_tag)),
+            fork_mode -> match bin_reader_read_u32(r2) {
+              #err(e) -> #err(e),
+              (r3, spec_arm_mask) -> match bin_reader_read_count(r3, 4) {
+                #err(e) -> #err(e),
+                (r4, count) -> match read_region_pool_ids(r4, m, count) {
+                  #err(e) -> #err(e),
+                  (r5, m1, branches) -> (r5, m1, #parFork(join_mode, fork_mode, spec_arm_mask, branches)),
+                },
+              },
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Binary-encodes `#dagSchedule` under tag `13`.
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Source [ZirModule].
+/// - [fork_mode]: Fork admission mode.
+/// - [chunks]: Chunk region pool span.
+/// - [schedule_idx]: Attached schedule index.
+///
+/// ## Returns
+/// Extended byte buffer, or `#err(CodecError)` on out-of-bounds pool slice.
+write_dag_schedule_bin_impl(
+  out: [int],
+  m: ZirModule,
+  fork_mode: ForkMode,
+  chunks: IdSpan,
+  schedule_idx: int,
+) -> [int] | #err(CodecError) {
+  match zir_region_pool_slice(m, chunks) {
+    #none -> #err(
+      #validation(#poolRangeOutOfBounds("region_pool", chunks.start, chunks.len, m.region_pool.len)),
+    ),
+    #some(slice) -> {
+      hdr = write_len(write_u32(out.push(13).push(fork_mode_to_tag(fork_mode)), schedule_idx), slice.len);
+      loop i {
+        initial .acc = hdr;
+        while i < slice.len;
+        acc' = write_u32(acc, slice[i] else #outOfBounds -> 0);
+      }.acc
+    },
+  }
+}
+
+/// Binary-decodes `#dagSchedule` payload after tag `13`, appending chunk IDs to `m.region_pool`.
+///
+/// ## Params
+/// - [r]: Binary cursor positioned right after tag `13`.
+/// - [m]: Target [ZirModule].
+///
+/// ## Returns
+/// Tuple `(advanced_reader, updated_module, NodeKind)`, or `#err(CodecError)`.
+read_dag_schedule_bin_impl(r: BinReader, m: ZirModule) -> (BinReader, ZirModule, NodeKind)
+  | #err(CodecError) {
+  fm_off = r.pos;
+  match bin_reader_read_u8(r) {
+    #err(e) -> #err(e),
+    (r1, fm_tag) -> match fork_mode_from_tag(fm_tag) {
+      #none -> #err(#unknownTag(fm_off, "fork_mode", fm_tag)),
+      fork_mode -> match bin_reader_read_u32(r1) {
+        #err(e) -> #err(e),
+        (r2, schedule_idx) -> match bin_reader_read_count(r2, 4) {
+          #err(e) -> #err(e),
+          (r3, count) -> match read_region_pool_ids(r3, m, count) {
+            #err(e) -> #err(e),
+            (r4, m1, chunks) -> (r4, m1, #dagSchedule(fork_mode, chunks, schedule_idx)),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Binary-encodes a 21-byte [WorkQuantum] record onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [q]: Work quantum record.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_quantum_bin(out: [int], q: WorkQuantum) -> [int] {
+  o1 = write_u32(write_u32(out, q.work_lb_us), q.work_ub_us);
+  write_bool(write_u64(write_u32(o1, q.depth_ub_us), q.alloc_bytes_ub), q.super_constant)
+}
+
+/// Binary-decodes a 21-byte [WorkQuantum] record from [r].
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, WorkQuantum)`, or `#err(CodecError)`.
+read_quantum_bin(r: BinReader) -> (BinReader, WorkQuantum) | #err(CodecError) {
+  match bin_reader_read_u32(r) {
+    #err(e) -> #err(e),
+    (r1, work_lb_us) -> match bin_reader_read_u32(r1) {
+      #err(e) -> #err(e),
+      (r2, work_ub_us) -> match bin_reader_read_u32(r2) {
+        #err(e) -> #err(e),
+        (r3, depth_ub_us) -> match bin_reader_read_u64(r3) {
+          #err(e) -> #err(e),
+          (r4, alloc_bytes_ub) -> match bin_reader_read_bool(r4) {
+            #err(e) -> #err(e),
+            (r5, super_constant) -> (
+              r5,
+              WorkQuantum(work_lb_us:, work_ub_us:, depth_ub_us:, alloc_bytes_ub:, super_constant:),
+            ),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Encodes one [ParForkPlan] into a self-contained binary byte vector.
+///
+/// ## Params
+/// - [plan]: Parallel fork plan to encode.
+///
+/// ## Returns
+/// Encoded byte sequence.
+encode_par_fork_plan_impl(plan: ParForkPlan) -> [int] {
+  def_q: WorkQuantum = work_quantum_zero();
+  o0 = write_len(write_u32([], plan.node), plan.branch_quanta.len);
+  o1 = loop i {
+    initial .acc = o0;
+    while i < plan.branch_quanta.len;
+    acc' = write_quantum_bin(acc, plan.branch_quanta[i] else #outOfBounds -> def_q);
+  }.acc;
+  write_bool(write_u8(write_opt_u32(o1, plan.guard), plan.spec_mem_headroom_pct), plan.cryptosafe)
+}
+
+/// Decodes one [ParForkPlan] with strict anti-OOM bounds checks.
+///
+/// ## Params
+/// - [raw]: Self-contained binary payload.
+///
+/// ## Returns
+/// Decoded [ParForkPlan], or `#err(CodecError)`.
+decode_par_fork_plan_impl(raw: [int]) -> ParForkPlan | #err(CodecError) {
+  r0 = bin_reader_new(raw);
+  match bin_reader_read_u32(r0) {
+    #err(e) -> #err(e),
+    (r1, node) -> match bin_reader_read_count(r1, 21) {
+      #err(e) -> #err(e),
+      (r2, q_count) -> {
+        qs = loop i {
+          initial .cur = r2;
+          initial .out: [WorkQuantum] = [];
+          initial .ok = true;
+          initial .err_val: CodecError = #invalidMagic;
+          while i < q_count && ok;
+          match read_quantum_bin(cur) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (rn, q) -> {
+              cur' = rn;
+              out' = out.push(q);
+            },
+          };
+        };
+        if !qs.ok { #err(qs.err_val) } else {
+          match bin_reader_read_opt_u32(qs.cur) {
+            #err(e) -> #err(e),
+            (r3, guard) -> match bin_reader_read_u8(r3) {
+              #err(e) -> #err(e),
+              (r4, spec_mem_headroom_pct) -> match bin_reader_read_bool(r4) {
+                #err(e) -> #err(e),
+                (r5, cryptosafe) -> {
+                  rem = bin_reader_remaining(r5);
+                  if rem != 0 { #err(#trailingBytes(rem)) } else {
+                    ParForkPlan(node:, branch_quanta: qs.out, guard:, spec_mem_headroom_pct:, cryptosafe:)
+                  }
+                },
+              },
+            },
+          }
+        }
+      },
+    },
+  }
+}

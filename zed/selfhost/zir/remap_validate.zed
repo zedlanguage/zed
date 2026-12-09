@@ -1,0 +1,338 @@
+//! Structural certificate equality, algebraic witness validation, and [NodeRemapInfo](remap.zed) entry
+//! validation split from `zir/remap_emit.zed`, mirroring the validation half of
+//! `crates/zed-zir/src/remap_emit.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/remap_emit.rs
+
+import zir.remap.{
+  NodeRemapInfo,
+  ZirCatalogEntry,
+  ZirInjectivityCert,
+  ZirRemapOp,
+  ZirWitnessDetail,
+  verify_zir_gf2_inverse,
+  zir_injectivity_catalog_version,
+  zir_injectivity_catalog_version_v1,
+  zir_proof_grade_is_proof_grade,
+};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule, zir_node_inputs};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.keypath_ops.{lineage_is_valid_bijection};
+
+import zir.remap_emit.sign.{validate_power_domains};
+
+import zir.arr.{get_int};
+
+import hash.digest.{digest_eq};
+
+import intern.interner.{SymId};
+
+import num.rat.{rat_eq, rat_is_zero};
+
+/// Computes exact integer $2^n$ iteratively for non-negative [n].
+///
+/// ## Params
+/// - [n]: Non-negative exponent.
+///
+/// ## Returns
+/// Exact integer `2^n`.
+local pow2_int(n: int) -> int {
+  loop i {
+    initial p = 1;
+    while i < n;
+    p' = p * 2;
+    p
+  }
+}
+
+/// Checks equality of two interned symbols by raw id.
+///
+/// ## Params
+/// - [a]: First symbol.
+/// - [b]: Second symbol.
+///
+/// ## Returns
+/// `true` iff both symbols have the same raw id.
+local sym_eq(a: SymId, b: SymId) -> bool = a.raw == b.raw;
+
+/// Checks equality of two integer arrays element-by-element.
+///
+/// ## Params
+/// - [a]: First integer array.
+/// - [b]: Second integer array.
+///
+/// ## Returns
+/// `true` iff equal length and identical elements.
+local ints_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial ok = true;
+      while i < a.len && ok;
+      ok' = get_int(a, i, 0) == get_int(b, i, 0);
+      ok
+    }
+  }
+}
+
+/// Checks deep structural equality of two [ZirWitnessDetail](remap.zed) values.
+///
+/// ## Params
+/// - [a]: First witness detail.
+/// - [b]: Second witness detail.
+///
+/// ## Returns
+/// `true` iff both carry the same variant and equal payload fields.
+zir_detail_eq(a: ZirWitnessDetail, b: ZirWitnessDetail) -> bool = match a {
+  #identity -> match b { #identity -> true, _ -> false },
+  #tagged(sa) -> match b { #tagged(sb) -> sym_eq(sa, sb), _ -> false },
+  #permutation(pa) -> match b { #permutation(pb) -> ints_eq(pa, pb), _ -> false },
+  #componentProduct(ga) -> match b { #componentProduct(gb) -> ga == gb, _ -> false },
+  #residue(ra) -> match b { #residue(rb) -> ra == rb, _ -> false },
+  #monotoneIntAffine(sa, oa) -> match b { #monotoneIntAffine(sb, ob) -> sa == sb && oa == ob, _ -> false },
+  #monotoneRatAffine(sa, oa) -> match b {
+    #monotoneRatAffine(sb, ob) -> rat_eq(sa, sb) && rat_eq(oa, ob),
+    _ -> false,
+  },
+  #monotonePower(ea) -> match b { #monotonePower(eb) -> ea == eb, _ -> false },
+  #piecewiseMonotone(ba) -> match b { #piecewiseMonotone(bb) -> ba == bb, _ -> false },
+  #contiguousMod(ma) -> match b { #contiguousMod(mb) -> ma == mb, _ -> false },
+  #euclideanStride(sa) -> match b { #euclideanStride(sb) -> sa == sb, _ -> false },
+  #euclideanUnpack(da) -> match b { #euclideanUnpack(db) -> da == db, _ -> false },
+  #affineRank(rka, rwa) -> match b { #affineRank(rkb, rwb) -> rka == rkb && rwa == rwb, _ -> false },
+  #verifiedCall(ta, ga) -> match b { #verifiedCall(tb, gb) -> ta == tb && ga == gb, _ -> false },
+  #uniqueField(ua) -> match b {
+    #uniqueField(ub) -> sym_eq(ua.field, ub.field)
+      && ua.grade == ub.grade
+      && ua.transactional == ub.transactional,
+    _ -> false,
+  },
+  #exhaustiveLiteral(ea) -> match b { #exhaustiveLiteral(eb) -> ea == eb, _ -> false },
+  #bitSwizzle(ba) -> match b {
+    #bitSwizzle(bb) -> ba.width_bits == bb.width_bits
+      && ints_eq(ba.basis_masks, bb.basis_masks)
+      && ints_eq(ba.inverse_masks, bb.inverse_masks)
+      && match ba.outer_affine {
+        #none -> match bb.outer_affine { #none -> true, _ -> false },
+        #some(sa, oa) -> match bb.outer_affine { #some(sb, ob) -> sa == sb && oa == ob, #none -> false },
+      },
+    _ -> false,
+  },
+};
+
+/// Checks deep structural equality of two [ZirInjectivityCert](remap.zed) trees iteratively.
+///
+/// ## Params
+/// - [a]: First certificate tree.
+/// - [b]: Second certificate tree.
+///
+/// ## Returns
+/// `true` iff every node field and nested `sub_witnesses` tree matches.
+zir_cert_eq(a: ZirInjectivityCert, b: ZirInjectivityCert) -> bool {
+  loop _step {
+    initial stack: [(ZirInjectivityCert, ZirInjectivityCert)] = [(a, b)];
+    initial ok = true;
+    while stack.len > 0 && ok;
+    (rest, pair) = stack.pop() else #empty -> ([], (a, b));
+    (ca, cb) = pair;
+    same = ca.catalog_version == cb.catalog_version
+      && ca.entry == cb.entry
+      && ca.invertibility == cb.invertibility
+      && ca.requires_collision_atom == cb.requires_collision_atom
+      && digest_eq(ca.digest, cb.digest)
+      && zir_detail_eq(ca.detail, cb.detail)
+      && ca.sub_witnesses.len == cb.sub_witnesses.len;
+    if !same {
+      ok' = false;
+      stack' = rest;
+    } else {
+      stack' = loop i {
+        initial stk: [(ZirInjectivityCert, ZirInjectivityCert)] = rest;
+        while i < ca.sub_witnesses.len;
+        sub_a = ca.sub_witnesses[i] else #outOfBounds -> a;
+        sub_b = cb.sub_witnesses[i] else #outOfBounds -> b;
+        stk' = stk.push((sub_a, sub_b));
+        stk
+      };
+    };
+    ok
+  }
+}
+
+/// Iteratively validates structural invariants of [root] and all nested `sub_witnesses`.
+///
+/// ## Params
+/// - [root]: Root [ZirInjectivityCert](remap.zed) to verify.
+///
+/// ## Returns
+/// `true` iff every certificate node satisfies catalog version, invertibility, and detail invariants.
+zir_cert_verify_structure(root: ZirInjectivityCert) -> bool {
+  loop _step {
+    initial stack: [ZirInjectivityCert] = [root];
+    initial ok = true;
+    while stack.len > 0 && ok;
+    (rest, cert) = stack.pop() else #empty -> ([], root);
+    ver_ok = cert.catalog_version == zir_injectivity_catalog_version()
+      || cert.catalog_version == zir_injectivity_catalog_version_v1()
+        && match cert.entry { #bitSwizzleAffine -> false, _ -> true };
+    bij_ok = !(match cert.invertibility { #bijective -> true, _ -> false } && cert.requires_collision_atom);
+    if !ver_ok || !bij_ok || !entry_matches_detail(cert.entry, cert.detail) || !detail_is_valid(cert) {
+      ok' = false;
+      stack' = rest;
+    } else {
+      stack' = loop i {
+        initial stk: [ZirInjectivityCert] = rest;
+        while i < cert.sub_witnesses.len;
+        sub = cert.sub_witnesses[i] else #outOfBounds -> root;
+        stk' = stk.push(sub);
+        stk
+      };
+    };
+    ok
+  }
+}
+
+/// Checks that [entry] matches the expected catalog entry for [detail].
+///
+/// ## Params
+/// - [entry]: Declared [ZirCatalogEntry](remap.zed).
+/// - [detail]: Attached [ZirWitnessDetail](remap.zed).
+///
+/// ## Returns
+/// `true` iff [entry] agrees with [detail].
+local entry_matches_detail(entry: ZirCatalogEntry, detail: ZirWitnessDetail) -> bool {
+  expected: ZirCatalogEntry = match detail {
+    #identity -> #identity,
+    #tagged(_) -> #identity,
+    #permutation(_) -> #tuplePermute,
+    #componentProduct(_) -> #componentProduct,
+    #residue(_) -> #wideningResidue,
+    #monotoneIntAffine(_, _) -> #strictMonotone,
+    #monotoneRatAffine(_, _) -> #strictMonotone,
+    #monotonePower(_) -> #strictMonotone,
+    #piecewiseMonotone(_) -> #strictMonotone,
+    #contiguousMod(_) -> #contiguousMod,
+    #euclideanStride(_) -> #euclideanPackUnpack,
+    #euclideanUnpack(_) -> #euclideanPackUnpack,
+    #affineRank(_, _) -> #fullColumnRankAffine,
+    #verifiedCall(_, _) -> #verifiedFacet,
+    #uniqueField(_) -> #verifiedFacet,
+    #exhaustiveLiteral(_) -> #verifiedFacet,
+    #bitSwizzle(_) -> #bitSwizzleAffine,
+  };
+  entry == expected
+}
+
+/// Validates entry-specific algebraic constraints on [cert]'s detail payload.
+///
+/// ## Params
+/// - [cert]: Target [ZirInjectivityCert](remap.zed).
+///
+/// ## Returns
+/// `true` iff `cert.detail` satisfies all non-degeneracy and proof-grade invariants.
+local detail_is_valid(cert: ZirInjectivityCert) -> bool {
+  is_bij = match cert.invertibility { #bijective -> true, _ -> false };
+  match cert.detail {
+    #permutation(perm) -> if is_bij then lineage_is_valid_bijection(perm) else perm.len > 0,
+    #componentProduct(groups) -> groups > 0 && groups == cert.sub_witnesses.len,
+    #residue(output_arity) -> output_arity > 0,
+    #monotoneIntAffine(slope, _) -> slope != 0,
+    #monotoneRatAffine(slope, _) -> !rat_is_zero(slope),
+    #monotonePower(exp) -> exp > 0 && (exp == 1 || !is_bij),
+    #piecewiseMonotone(branch_count) -> branch_count > 0,
+    #contiguousMod(modulus) -> modulus > 0,
+    #euclideanStride(stride) -> stride > 0,
+    #euclideanUnpack(divisor) -> divisor > 0,
+    #affineRank(rank, rows) -> rank > 0 && rows >= rank,
+    #verifiedCall(_, grade) -> zir_proof_grade_is_proof_grade(grade),
+    #uniqueField(uf) -> zir_proof_grade_is_proof_grade(uf.grade)
+      || uf.transactional && cert.requires_collision_atom && !is_bij,
+    #bitSwizzle(bs) -> verify_zir_gf2_inverse(bs.width_bits, bs.basis_masks, bs.inverse_masks)
+      && match bs.outer_affine {
+        #none -> true,
+        #some(stride, _) -> !is_bij || abs(stride) == pow2_int(bs.width_bits),
+      },
+    #identity -> true,
+    #tagged(_) -> true,
+    #exhaustiveLiteral(_) -> true,
+  }
+}
+
+/// Returns `true` iff RVSDG [kind] is `#prim(p)` matching [op]'s required primitive.
+///
+/// ## Params
+/// - [kind]: Structural `NodeKind` on the node.
+/// - [op]: Declared [ZirRemapOp](remap.zed).
+///
+/// ## Returns
+/// `true` iff `kind` matches `op`.
+local node_kind_matches_remap_op(kind: NodeKind, op: ZirRemapOp) -> bool = match kind {
+  #prim(p) -> match op {
+    #reindex(_) -> match p { #reindex -> true, _ -> false },
+    #group -> match p { #group -> true, _ -> false },
+    #discard(_) -> match p { #discard -> true, _ -> false },
+    #inverse -> match p { #mapInverse -> true, _ -> false },
+    #image -> match p { #mapImage -> true, _ -> false },
+    #classes(_) -> match p { #classes -> true, _ -> false },
+  },
+  _ -> false,
+};
+
+/// Validates a single [NodeRemapInfo](remap.zed) entry against [m], mirroring
+/// `remap_emit::validate_remap_entry`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [info]: Candidate [NodeRemapInfo](remap.zed) entry.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+validate_remap_entry(m: ZirModule, info: NodeRemapInfo) -> #ok | #err(ZirError) = match m.nodes[info.node] {
+  #outOfBounds -> #err(#nodeOutOfBounds(info.node, m.nodes.len)),
+  nd -> if !node_kind_matches_remap_op(nd.kind, info.op) {
+    #err(#invalidRemap(info.node, "remap metadata op does not match node PrimOp"))
+  } else {
+    reindex_err = match info.op {
+      #reindex(rm) -> {
+        exp_in = if rm.has_val_fn then 3 else 2;
+        got_in = match zir_node_inputs(m, info.node) { #some(ins) -> ins.len, #none -> 0 };
+        if got_in != exp_in {
+          #some(#invalidRemap(info.node, "reindex input count does not match has_val_fn flag"))
+        } else if match info.cert { #none -> true, _ -> false } {
+          #some(#invalidRemap(info.node, "reindex node must carry a verified injectivity certificate"))
+        } else { #none }
+      },
+      _ -> #none,
+    };
+    match reindex_err {
+      #some(e) -> #err(e),
+      #none -> {
+        cert_err = match info.cert {
+          #none -> #none,
+          #some(cert) -> if !zir_cert_verify_structure(cert) {
+            #some(#invalidRemap(info.node, "remap injectivity certificate failed structural invariant check"))
+          } else if cert.requires_collision_atom && !info.may_collide {
+            #some(
+              #invalidRemap(info.node, "remap certificate requires #collision atom but may_collide is false"),
+            )
+          } else if !validate_power_domains(m, info.node, cert) {
+            #some(#invalidRemap(info.node, "even monotone power witness requires a one-signed key domain"))
+          } else { #none },
+        };
+        match cert_err {
+          #some(e) -> #err(e),
+          #none -> match info.lineage {
+            #repack(perm) -> if !lineage_is_valid_bijection(perm) {
+              #err(#invalidRemap(info.node, "remap repack lineage permutation is not a valid bijection"))
+            } else { #ok },
+            _ -> #ok,
+          },
+        }
+      },
+    }
+  },
+};

@@ -1,0 +1,182 @@
+//! Initialization passes (`borrow_value_needs_rc`, `collect_fixed_borrowed`, `compute_root_ctrl_nodes`)
+//!
+//! Mirrors: crates/zed-zir/src/rc_borrow.rs supporting [zir.rc_borrow_ctx] and [zir.rc_borrow].
+//!
+//! Split from `crates/zed-zir/src/rc_borrow.rs` so every `.zed` file stays strictly `<= 500` LOC and every
+//! function `<= 80` LOC.
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm};
+
+import zir.rc_liveness.{ModuleLiveness};
+
+import zir.rc_liveness.tree_build.{def_empty_node, def_empty_region};
+
+import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+/// Returns `true` when [value] carries a heap or mixed representation requiring RC.
+///
+/// Mirrors `crates/zed-zir/src/rc_borrow.rs::value_needs_rc`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [value]: SSA value handle.
+///
+/// ## Returns
+/// `true` iff `zir_edge_fact(m, value)` exists and needs RC.
+borrow_value_needs_rc(m: ZirModule, value: ValueId) -> bool {
+  match zir_edge_fact(m, value) { #none -> false, #some(ef) -> edge_fact_needs_rc(ef) }
+}
+
+/// Marks `region.params[skip..]` as fixed-borrowed in [fixed].
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [fixed]: Running fixed-borrowed bitset.
+/// - [rid]: Target region ID.
+/// - [skip]: Number of leading parameters to leave unfixed.
+///
+/// ## Returns
+/// Updated [BitSet].
+local fix_region_params(m: ZirModule, fixed: BitSet, rid: RegionId, skip: int) -> BitSet {
+  if rid < 0 || rid >= m.regions.len { fixed } else {
+    def_reg: Region = def_empty_region();
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    loop i {
+      initial .fb = fixed;
+      while skip + i < reg.params.len;
+      p = reg.params[skip + i] else #outOfBounds -> -1;
+      (fb2, _) = bitset_insert(fb, p);
+      fb' = fb2;
+    }.fb
+  }
+}
+
+/// Marks every parameter of every region in [brs] as fixed-borrowed in [fixed].
+local fix_branch_list(m: ZirModule, fixed: BitSet, brs: [RegionId]) -> BitSet {
+  loop bi {
+    initial .cur = fixed;
+    while bi < brs.len;
+    cur' = fix_region_params(m, cur, brs[bi] else #outOfBounds -> -1, 0);
+  }.cur
+}
+
+/// Computes the bitset of values permanently fixed to `#borrowed` across [m] (unboxed scalars, closure
+/// captures, `ElseHandle` forwarded params, and parallel branch params).
+///
+/// Mirrors `crates/zed-zir/src/rc_borrow.rs::collect_fixed_borrowed`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+///
+/// ## Returns
+/// Fixed-borrowed [BitSet].
+collect_fixed_borrowed(m: ZirModule) -> BitSet {
+  // Fix all unboxed scalars first.
+  fb0 = loop vid {
+    initial .fb = bitset_with_capacity(m.values.len);
+    while vid < m.values.len;
+    if !borrow_value_needs_rc(m, vid) {
+      (fb2, _) = bitset_insert(fb, vid);
+      fb' = fb2;
+    };
+  }.fb;
+  def_nd: Node = def_empty_node();
+  def_arm: ElseArm = ElseArm(atom: sym_id(0), handler: 0);
+  empty_r: [RegionId] = [];
+  empty_a: [ElseArm] = [];
+  // Fix structural region parameters whose calling convention stays borrowed.
+  loop nid {
+    initial .fb = fb0;
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    fb' = match nd.kind {
+      #lambda(body, param_count, _) -> fix_region_params(m, fb, body, param_count),
+      #elseHandle(body, arms, default_arm) -> {
+        fb1 = fix_region_params(m, fb, body, 0);
+        arm_list = match zir_else_arms(m, arms) { #none -> empty_a, #some(xs) -> xs };
+        fb2 = loop ai {
+          initial .cur = fb1;
+          while ai < arm_list.len;
+          arm = arm_list[ai] else #outOfBounds -> def_arm;
+          cur' = fix_region_params(m, cur, arm.handler, 1);
+        }.cur;
+        match default_arm { #none -> fb2, #some(dr) -> fix_region_params(m, fb2, dr, 1) }
+      },
+      #parBool(_, _, branches) -> fix_branch_list(
+        m,
+        fb,
+        match zir_region_pool_slice(m, branches) { #none -> empty_r, #some(bs) -> bs },
+      ),
+      #parFork(_, _, _, branches) -> fix_branch_list(
+        m,
+        fb,
+        match zir_region_pool_slice(m, branches) { #none -> empty_r, #some(bs) -> bs },
+      ),
+      #dagSchedule(_, chunks, _) -> fix_branch_list(
+        m,
+        fb,
+        match zir_region_pool_slice(m, chunks) { #none -> empty_r, #some(bs) -> bs },
+      ),
+      _ -> fb,
+    };
+  }.fb
+}
+
+/// Computes the outermost enclosing `Gamma`/`ElseHandle` control node per region in top-down preorder.
+///
+/// Mirrors `crates/zed-zir/src/rc_borrow.rs::compute_root_ctrl_nodes`.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [lv]: Module liveness result providing `region_postorder`.
+///
+/// ## Returns
+/// Dense `[int]` indexed by `RegionId` (`-1` when not nested under `Gamma`/`ElseBody`).
+compute_root_ctrl_nodes(m: ZirModule, lv: ModuleLiveness) -> [int] {
+  r_count = m.regions.len;
+  po_len = lv.region_postorder.len;
+  def_reg: Region = def_empty_region();
+  def_nd: Node = def_empty_node();
+  empty_r: [RegionId] = [];
+  // Walk reverse postorder (top-down preorder) to propagate outermost control node.
+  loop idx {
+    initial .mp = fill_ints(r_count, -1);
+    while idx < po_len;
+    rid = lv.region_postorder[po_len - 1 - idx] else #outOfBounds -> -1;
+    if rid >= 0 && rid < r_count {
+      cur = mp[rid] else #outOfBounds -> -1;
+      reg = m.regions[rid] else #outOfBounds -> def_reg;
+      mp' = loop ni {
+        initial .acc = mp;
+        while ni < reg.nodes.len;
+        nid = reg.nodes[ni] else #outOfBounds -> -1;
+        if nid >= 0 && nid < m.nodes.len {
+          nd = m.nodes[nid] else #outOfBounds -> def_nd;
+          root_n = if cur >= 0 then cur else nid;
+          acc' = match nd.kind {
+            #gamma(branches) -> {
+              brs = match zir_region_pool_slice(m, branches) { #none -> empty_r, #some(bs) -> bs };
+              loop bi {
+                initial .a = acc;
+                while bi < brs.len;
+                a' = set_int(a, brs[bi] else #outOfBounds -> -1, root_n);
+              }.a
+            },
+            #elseHandle(body, _, _) -> set_int(acc, body, root_n),
+            _ -> acc,
+          };
+        };
+      }.acc;
+    };
+  }.mp
+}

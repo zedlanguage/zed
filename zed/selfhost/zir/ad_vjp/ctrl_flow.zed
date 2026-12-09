@@ -1,0 +1,428 @@
+//! Forward-pass reverse-mode AD translators for structured control flow (`Gamma`, `ElseHandle`) and iterative
+//! VJP function/pullback type lowering (`zed/selfhost/zir/ad_vjp/ctrl_flow.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_flow.rs 1-to-1.
+
+import zir.builder.{ParamSpec, param_spec_typed};
+
+import zir.facts.{EdgeFact, ZirRecordField, ZirType, edge_fact_typed};
+
+import zir.ir.{zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+import zir.ad_vjp.builder.{vb_create_region, vb_emit_gamma, vb_latch_err};
+
+import zir.ad_vjp.builder_else.{vb_emit_else_handle};
+
+import zir.ad_jvp.shared_ty.{record_field_names, split_tail_types, zip_rec_fields};
+
+import zir.ad_vjp.cotan.{cotan_type_for, packed_tuple_type};
+
+import zir.ad_vjp.state.{
+  FwdRegionState,
+  FwdWithPullbackJob,
+  VjpState,
+  fwd_primal,
+  fwd_primals,
+  fwd_record_pb,
+  fwd_record_primal,
+  vjp_orig_ty,
+  vjp_orig_tys,
+  vjp_push_job,
+};
+
+import zir.ad_vjp.types.{MalformedOpErr, vjp_config_not_diff_atom};
+
+import span.types.{Span};
+
+import zir.arr.{OptInt, slice_ints};
+
+import intern.interner.{SymId, sym_id};
+
+/// Explicit worklist frame for strictly iterative [vjp_primal_zir_type].
+///
+/// ## Variants
+/// - [#enter]: descend into a [ZirType] subtree.
+/// - [#tuple]: pop `len` lowered types into `#tuple`.
+/// - [#record]: pop `names.len` lowered types into `#record`.
+/// - [#array]: pop `1` lowered element type into `#array`.
+/// - [#func]: pop `(np, nr)` lowered param/result types into `(P...) -> (R_packed, pb)`.
+type VjpTyFrame = #enter(ZirType) | #tuple(int) | #record([SymId]) | #array | #func((int, int));
+
+/// Computes the pullback closure type `Function { params: [dOut...], results: [dIn_packed] }`.
+///
+/// ## Params
+/// - [orig_in_tys]: original input [ZirType] list.
+/// - [orig_out_tys]: original output [ZirType] list.
+/// - [may_kink]: `true` when slice contains reachable kink sites.
+/// - [nd]: optional `#notDifferentiable` `SymId`.
+///
+/// ## Returns
+/// Canonical `#func` [ZirType] for the pullback closure.
+pullback_fn_type(
+  orig_in_tys: [ZirType],
+  orig_out_tys: [ZirType],
+  may_kink: bool,
+  nd: #none | #some(SymId),
+) -> ZirType {
+  params = loop i {
+    initial .out: [ZirType] = [];
+    while i < orig_out_tys.len;
+    t = orig_out_tys[i] else #outOfBounds -> #unit;
+    out' = out.push(cotan_type_for(t, may_kink, nd));
+  }.out;
+  in_ctys = loop i {
+    initial .out: [ZirType] = [];
+    while i < orig_in_tys.len;
+    t = orig_in_tys[i] else #outOfBounds -> #unit;
+    out' = out.push(cotan_type_for(t, may_kink, nd));
+  }.out;
+  #func((params, [packed_tuple_type(in_ctys)]))
+}
+
+/// Pops the top [VjpTyFrame] from [xs], returning `(rest, frame)`.
+///
+/// ## Params
+/// - [xs]: active traversal stack.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_frame)`.
+local pop_vjp_ty_frame(xs: [VjpTyFrame]) -> ([VjpTyFrame], VjpTyFrame) {
+  emp: [VjpTyFrame] = [];
+  xs.pop() else #empty -> (emp, #array)
+}
+
+/// Pushes `#enter` frames for [xs] in reverse order onto [frames].
+///
+/// ## Params
+/// - [frames]: traversal stack.
+/// - [xs]: child type list.
+///
+/// ## Returns
+/// Updated [VjpTyFrame] stack.
+local push_vjp_ty_rev(frames: [VjpTyFrame], xs: [ZirType]) -> [VjpTyFrame] = loop i {
+  initial .cur = frames;
+  while i < xs.len;
+  t = xs[xs.len - 1 - i] else #outOfBounds -> #unit;
+  cur' = cur.push(#enter(t));
+}.cur;
+
+/// Iteratively rewrites any `#func` occurring inside [ty] into its VJP pullback-returning function type
+/// `(P...) -> Tuple([R_packed, pb])` (zero recursion).
+///
+/// ## Params
+/// - [ty]: source primal [ZirType].
+/// - [may_kink]: `true` when slice contains reachable kink sites.
+/// - [nd]: optional `#notDifferentiable` `SymId`.
+///
+/// ## Returns
+/// Lowered VJP primal [ZirType].
+vjp_primal_zir_type(ty: ZirType, may_kink: bool, nd: #none | #some(SymId)) -> ZirType {
+  res = loop {
+    initial frames: [VjpTyFrame] = [#enter(ty)];
+    initial .vals: [ZirType] = [];
+    while frames.len > 0;
+    popped = pop_vjp_ty_frame(frames);
+    f0 = popped[0];
+    match popped[1] {
+      #enter(cur) -> match cur {
+        #tuple(es) -> {
+          frames' = push_vjp_ty_rev(f0.push(#tuple(es.len)), es);
+        },
+        #record(fs) -> {
+          f1 = f0.push(#record(record_field_names(fs)));
+          frames' = loop i {
+            initial .st = f1;
+            while i < fs.len;
+            fld = fs[fs.len - 1 - i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+            st' = st.push(#enter(fld.ty));
+          }.st;
+        },
+        #array(e) -> {
+          frames' = f0.push(#array).push(#enter(e));
+        },
+        #func(pair) -> {
+          f1 = f0.push(#func((pair[0].len, pair[1].len)));
+          f2 = push_vjp_ty_rev(f1, pair[1]);
+          frames' = push_vjp_ty_rev(f2, pair[0]);
+        },
+        other -> {
+          frames' = f0;
+          vals' = vals.push(other);
+        },
+      },
+      #tuple(n) -> {
+        sp = split_tail_types(vals, n);
+        frames' = f0;
+        vals' = sp[0].push(#tuple(sp[1]));
+      },
+      #record(names) -> {
+        sp = split_tail_types(vals, names.len);
+        frames' = f0;
+        vals' = sp[0].push(#record(zip_rec_fields(names, sp[1])));
+      },
+      #array -> {
+        sp = split_tail_types(vals, 1);
+        e = sp[1][0] else #outOfBounds -> #unit;
+        frames' = f0;
+        vals' = sp[0].push(#array(e));
+      },
+      #func(cnts) -> {
+        sp_r = split_tail_types(vals, cnts[1]);
+        sp_p = split_tail_types(sp_r[0], cnts[0]);
+        orig_params = sp_p[1];
+        orig_res = sp_r[1];
+        pb_ty = pullback_fn_type(orig_params, orig_res, may_kink, nd);
+        res_packed = packed_tuple_type(orig_res);
+        fn_ty: ZirType = #func((orig_params, [#tuple([res_packed, pb_ty])]));
+        frames' = f0;
+        vals' = sp_p[0].push(fn_ty);
+      },
+    };
+  };
+  res.vals[res.vals.len - 1] else #outOfBounds -> #unit
+}
+
+/// Forward pass for `Gamma`: each branch returns `[p_out..., pb_j]`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [fwd]: active [FwdRegionState].
+/// - [nid]: original `Gamma` `NodeId`.
+/// - [branches]: `region_pool` span of branch regions.
+/// - [inputs]: original `[sel, fwd...]` `ValueId`s.
+/// - [outputs]: original output `ValueId`s.
+/// - [span]: node source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, FwdRegionState)`.
+fwd_gamma(
+  st: VjpState,
+  fwd: FwdRegionState,
+  nid: int,
+  branches: IdSpan,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> (VjpState, FwdRegionState) = if inputs.len == 0 {
+  b1 = vb_latch_err(
+    st.builder,
+    #malformedOperand(MalformedOpErr(node: nid, reason: "Gamma missing predicate input")),
+  );
+  (st with { builder = b1 }, fwd)
+} else {
+  orig_sel = inputs[0] else #outOfBounds -> 0;
+  orig_fwd = slice_ints(inputs, 1, inputs.len);
+  p_sel = fwd_primal(fwd, orig_sel);
+  orig_brs: [int] = match zir_region_pool_slice(st.src, branches) { #some(xs) -> xs, #none -> [] };
+  nd = vjp_config_not_diff_atom(st.config);
+  fwd_vals = loop i {
+    initial .out: [int] = [];
+    while i < orig_fwd.len;
+    out' = out.push(fwd_primal(fwd, orig_fwd[i] else #outOfBounds -> 0));
+  }.out;
+  fwd_orig_tys = loop i {
+    initial .out: [ZirType] = [];
+    while i < orig_fwd.len;
+    out' = out.push(vjp_orig_ty(st, orig_fwd[i] else #outOfBounds -> 0));
+  }.out;
+  fwd_specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < fwd_orig_tys.len;
+    vt = vjp_primal_zir_type(fwd_orig_tys[i] else #outOfBounds -> #unit, st.slice_has_kinks, nd);
+    out' = out.push(param_spec_typed(#none, vt));
+  }.out;
+  out_orig_tys = vjp_orig_tys(st, outputs);
+  pb_ty = pullback_fn_type(fwd_orig_tys, out_orig_tys, st.slice_has_kinks, nd);
+  built = loop i {
+    initial .cur_st = st;
+    initial .dst_brs: [int] = [];
+    while i < orig_brs.len;
+    orig_br = orig_brs[i] else #outOfBounds -> 0;
+    ro = vb_create_region(cur_st.builder, #gammaBranch, fwd_specs);
+    job = #fwdWithPullback(
+      FwdWithPullbackJob(
+        orig_rid: orig_br,
+        dst_rid: ro.rid,
+        dst_params: ro.params,
+        param_offset: 0,
+        pack_result_tuple: false,
+        pb_in_tys: fwd_orig_tys,
+        pb_out_tys: out_orig_tys,
+      ),
+    );
+    cur_st' = vjp_push_job(cur_st with { builder = ro.b }, job);
+    dst_brs' = dst_brs.push(ro.rid);
+  };
+  out_facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < out_orig_tys.len;
+    vt = vjp_primal_zir_type(out_orig_tys[i] else #outOfBounds -> #unit, st.slice_has_kinks, nd);
+    fs' = fs.push(edge_fact_typed(vt));
+  }.fs.push(edge_fact_typed(pb_ty));
+  go = vb_emit_gamma(built.cur_st.builder, fwd.dst_rid, p_sel, fwd_vals, built.dst_brs, out_facts, span);
+  record_fwd_outs_and_pb(built.cur_st with { builder = go.b }, fwd, nid, outputs, go.vals)
+};
+
+/// Forward pass for `ElseHandle`: body and every handler arm return `[p_out..., pb]`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [fwd]: active [FwdRegionState].
+/// - [nid]: original `ElseHandle` `NodeId`.
+/// - [body]: guarded body `RegionId`.
+/// - [arms_span]: `else_arm_pool` span.
+/// - [default_arm]: optional fallback handler `RegionId`.
+/// - [inputs]: original forwarded input `ValueId`s.
+/// - [outputs]: original output `ValueId`s.
+/// - [span]: node source [Span].
+///
+/// ## Returns
+/// Updated `(VjpState, FwdRegionState)`.
+fwd_else_handle(
+  st: VjpState,
+  fwd: FwdRegionState,
+  nid: int,
+  body: int,
+  arms_span: IdSpan,
+  default_arm: OptInt,
+  inputs: [int],
+  outputs: [int],
+  span: Span,
+) -> (VjpState, FwdRegionState) {
+  orig_arms: [ElseArm] = match zir_else_arms(st.src, arms_span) { #some(xs) -> xs, #none -> [] };
+  nd = vjp_config_not_diff_atom(st.config);
+  fwd_vals = fwd_primals(fwd, inputs);
+  fwd_orig_tys = vjp_orig_tys(st, inputs);
+  fwd_specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < fwd_orig_tys.len;
+    vt = vjp_primal_zir_type(fwd_orig_tys[i] else #outOfBounds -> #unit, st.slice_has_kinks, nd);
+    out' = out.push(param_spec_typed(#none, vt));
+  }.out;
+  out_orig_tys = vjp_orig_tys(st, outputs);
+  pb_ty = pullback_fn_type(fwd_orig_tys, out_orig_tys, st.slice_has_kinks, nd);
+  rb = vb_create_region(st.builder, #elseBody, fwd_specs);
+  body_job = #fwdWithPullback(
+    FwdWithPullbackJob(
+      orig_rid: body,
+      dst_rid: rb.rid,
+      dst_params: rb.params,
+      param_offset: 0,
+      pack_result_tuple: false,
+      pb_in_tys: fwd_orig_tys,
+      pb_out_tys: out_orig_tys,
+    ),
+  );
+  st1 = vjp_push_job(st with { builder = rb.b }, body_job);
+  built = loop i {
+    initial .cur_st = st1;
+    initial .dst_arms: [ElseArm] = [];
+    while i < orig_arms.len;
+    arm = orig_arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+    al = alloc_else_handler(cur_st, arm.handler, #atomSym(arm.atom), fwd_specs, fwd_orig_tys, out_orig_tys);
+    cur_st' = al[0];
+    dst_arms' = dst_arms.push(ElseArm(atom: arm.atom, handler: al[1]));
+  };
+  def_res = match default_arm {
+    #none -> (built.cur_st, #none),
+    #some(def_rid) -> {
+      al = alloc_else_handler(built.cur_st, def_rid, #atomAny, fwd_specs, fwd_orig_tys, out_orig_tys);
+      (al[0], #some(al[1]))
+    },
+  };
+  out_facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < out_orig_tys.len;
+    vt = vjp_primal_zir_type(out_orig_tys[i] else #outOfBounds -> #unit, st.slice_has_kinks, nd);
+    fs' = fs.push(edge_fact_typed(vt));
+  }.fs.push(edge_fact_typed(pb_ty));
+  eo = vb_emit_else_handle(
+    def_res[0].builder,
+    fwd.dst_rid,
+    rb.rid,
+    built.dst_arms,
+    def_res[1],
+    fwd_vals,
+    out_facts,
+    span,
+  );
+  record_fwd_outs_and_pb(def_res[0] with { builder = eo.b }, fwd, nid, outputs, eo.vals)
+}
+
+/// Allocates an `#elseHandler` region prefixed by the raised atom parameter and schedules its job.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [orig_handler]: source handler `RegionId`.
+/// - [atom_ty]: `#atomSym(sym)` or `#atomAny`.
+/// - [fwd_specs]: forwarded input [ParamSpec]s.
+/// - [fwd_orig_tys]: forwarded original input [ZirType]s.
+/// - [out_orig_tys]: original output [ZirType]s.
+///
+/// ## Returns
+/// Pair `(updated_state, dst_handler_rid)`.
+local alloc_else_handler(
+  st: VjpState,
+  orig_handler: int,
+  atom_ty: ZirType,
+  fwd_specs: [ParamSpec],
+  fwd_orig_tys: [ZirType],
+  out_orig_tys: [ZirType],
+) -> (VjpState, int) {
+  h_specs = loop i {
+    initial .out: [ParamSpec] = [param_spec_typed(#none, atom_ty)];
+    while i < fwd_specs.len;
+    s = fwd_specs[i] else #outOfBounds -> param_spec_typed(#none, #unit);
+    out' = out.push(s);
+  }.out;
+  ro = vb_create_region(st.builder, #elseHandler, h_specs);
+  job = #fwdWithPullback(
+    FwdWithPullbackJob(
+      orig_rid: orig_handler,
+      dst_rid: ro.rid,
+      dst_params: ro.params,
+      param_offset: 1,
+      pack_result_tuple: false,
+      pb_in_tys: fwd_orig_tys,
+      pb_out_tys: out_orig_tys,
+    ),
+  );
+  (vjp_push_job(st with { builder = ro.b }, job), ro.rid)
+}
+
+/// Records emitted forward outputs `[p_0..p_{q-1}, pb]` into [fwd] and `st.primal_values`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [fwd]: active [FwdRegionState].
+/// - [nid]: original `NodeId`.
+/// - [outputs]: original output `ValueId`s.
+/// - [emitted]: emitted `[p_0..p_{q-1}, pb]` `ValueId`s.
+///
+/// ## Returns
+/// Updated `(VjpState, FwdRegionState)`.
+record_fwd_outs_and_pb(st: VjpState, fwd: FwdRegionState, nid: int, outputs: [int], emitted: [int]) -> (
+  VjpState,
+  FwdRegionState,
+) {
+  q = outputs.len;
+  acc = loop i {
+    initial .cur_st = st;
+    initial .cur_fwd = fwd;
+    while i < q && i < emitted.len;
+    p = fwd_record_primal(
+      cur_st,
+      cur_fwd,
+      outputs[i] else #outOfBounds -> 0,
+      emitted[i] else #outOfBounds -> 0,
+    );
+    cur_st' = p[0];
+    cur_fwd' = p[1];
+  };
+  fwd2 = if q < emitted.len { fwd_record_pb(acc.cur_fwd, nid, emitted[q] else #outOfBounds -> 0) } else {
+    acc.cur_fwd
+  };
+  (acc.cur_st, fwd2)
+}

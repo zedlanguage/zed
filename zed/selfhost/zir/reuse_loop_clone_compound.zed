@@ -1,0 +1,193 @@
+//! Compound node, value list and keypath helpers of the iterative RVSDG cloner: re-emission of `Lambda`,
+//! `Gamma`, `Theta` and `ElseHandle` nodes onto remapped child regions, and remapping of keypath annotations
+//! through the old-to-new value map.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_clone.rs
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, NodeKind, OptRegionId};
+
+import zir.keypath.{KeyStep, ValueKeyPath, keypath_as_slice, keypath_from_steps};
+
+import zir.reuse_loop_emit.{
+  TrmcEmitter,
+  trmc_emitter_emit_else_handle,
+  trmc_emitter_emit_gamma,
+  trmc_emitter_emit_lambda,
+  trmc_emitter_emit_theta,
+  trmc_emitter_map_val,
+};
+
+import zir.arr.{get_int, slice_ints};
+
+import ds.dense_map.{DenseMap, dense_map_get};
+
+import span.types.{Span};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Re-emits a compound node (`Lambda`, `Gamma`, `Theta` or `ElseHandle`) into [dst_rid] with its child
+/// regions replaced through [rmap]; a child region missing from [rmap] is kept as is.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [e]: Emitter.
+/// - [dst_rid]: Destination region.
+/// - [kind]: Source node kind.
+/// - [ins]: Already remapped node inputs.
+/// - [out_facts]: Facts of the source node outputs.
+/// - [sp]: Source span.
+/// - [rmap]: Old-to-new region map.
+///
+/// ## Returns
+/// `(emitter, new_node, new_outputs)`; `(e, 0, [])` for any other node kind.
+emit_cloned_compound(
+  m: ZirModule,
+  e: TrmcEmitter,
+  dst_rid: RegionId,
+  kind: NodeKind,
+  ins: [ValueId],
+  out_facts: [EdgeFact],
+  sp: Span,
+  rmap: DenseMap,
+) -> (TrmcEmitter, NodeId, [ValueId]) {
+  match kind {
+    #lambda(body, param_count, result_count) -> {
+      f0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+      nb = clone_map_region(rmap, body);
+      (e1, nn, v) = trmc_emitter_emit_lambda(e, dst_rid, nb, param_count, result_count, ins, f0, sp);
+      (e1, nn, [v])
+    },
+    #gamma(branches) -> {
+      brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] };
+      new_brs = loop i {
+        initial .acc: [RegionId] = [];
+        while i < brs.len;
+        acc' = acc.push(clone_map_region(rmap, brs[i] else #outOfBounds -> -1));
+      }.acc;
+      fwd = slice_ints(ins, 1, ins.len);
+      trmc_emitter_emit_gamma(e, dst_rid, get_int(ins, 0, 0), fwd, new_brs, out_facts, sp)
+    },
+    #theta(body) -> trmc_emitter_emit_theta(e, dst_rid, clone_map_region(rmap, body), ins, out_facts, sp),
+    #elseHandle(body, arms, default_arm) -> {
+      arm_list: [ElseArm] = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> [] };
+      new_arms = loop i {
+        initial .acc: [ElseArm] = [];
+        while i < arm_list.len;
+        acc' = match arm_list[i] {
+          #outOfBounds -> acc,
+          a -> acc.push(ElseArm(atom: a.atom, handler: clone_map_region(rmap, a.handler))),
+        };
+      }.acc;
+      ndef: OptRegionId = match default_arm { #none -> #none, #some(d) -> #some(clone_map_region(rmap, d)) };
+      nb = clone_map_region(rmap, body);
+      trmc_emitter_emit_else_handle(e, dst_rid, nb, new_arms, ndef, ins, out_facts, sp)
+    },
+    _ -> (e, 0, []),
+  }
+}
+
+/// Returns the image of [rid] under [rmap], or [rid] itself when it is unmapped.
+///
+/// ## Params
+/// - [rmap]: Old-to-new region map.
+/// - [rid]: Source region.
+///
+/// ## Returns
+/// The mapped region.
+clone_map_region(rmap: DenseMap, rid: RegionId) -> RegionId = match dense_map_get(rmap, rid) {
+  #none -> rid,
+  r -> r,
+};
+
+/// Maps every value of [olds] through [vmap] in order, latching the emitter error on a miss.
+///
+/// ## Params
+/// - [e]: Emitter.
+/// - [vmap]: Old-to-new value map.
+/// - [olds]: Source values.
+///
+/// ## Returns
+/// `(emitter, new_values)`.
+clone_map_vals(e: TrmcEmitter, vmap: DenseMap, olds: [ValueId]) -> (TrmcEmitter, [ValueId]) = loop i {
+  initial em = e;
+  initial out: [ValueId] = [];
+  while i < olds.len;
+  (em', v) = trmc_emitter_map_val(em, vmap, olds[i] else #outOfBounds -> -1);
+  out' = out.push(v);
+  (em, out)
+};
+
+/// Returns the fact of every value of [vals], defaulting to the unknown fact.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [vals]: Source values.
+///
+/// ## Returns
+/// One fact per value.
+clone_out_facts(m: ZirModule, vals: [ValueId]) -> [EdgeFact] = loop i {
+  initial .acc: [EdgeFact] = [];
+  while i < vals.len;
+  acc' = acc.push(
+    match zir_edge_fact(m, vals[i] else #outOfBounds -> -1) { #some(f) -> f, #none -> edge_fact_unknown() },
+  );
+}.acc;
+
+/// Remaps the value, source and dynamic key steps of [kp] through [vmap].
+///
+/// ## Params
+/// - [kp]: Source keypath annotation.
+/// - [vmap]: Old-to-new value map.
+///
+/// ## Returns
+/// The remapped annotation, or `#none` when any referenced value is unmapped.
+remap_keypath(kp: ValueKeyPath, vmap: DenseMap) -> #none | #some(ValueKeyPath) {
+  new_value: int | #none = dense_map_get(vmap, kp.value);
+  new_source: #none | #some(#none | #some(ValueId)) = match kp.source {
+    #none -> #some(#none),
+    #some(s) -> match dense_map_get(vmap, s) { #none -> #none, ns -> #some(#some(ns)) },
+  };
+  src_steps = keypath_as_slice(kp.keypath);
+  steps = loop i {
+    initial .acc: [KeyStep] = [];
+    initial .ok = true;
+    while i < src_steps.len && ok;
+    match src_steps[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      #dynamicKey(dv) -> match dense_map_get(vmap, dv) {
+        #none -> {
+          ok' = false;
+        },
+        nv -> {
+          acc' = acc.push(#dynamicKey(nv));
+        },
+      },
+      other -> {
+        acc' = acc.push(other);
+      },
+    }
+  };
+  match new_value {
+    #none -> #none,
+    nv -> match new_source {
+      #none -> #none,
+      #some(source) -> if steps.ok {
+        #some(
+          ValueKeyPath(
+            value: nv,
+            source:,
+            transform: kp.transform,
+            keypath: keypath_from_steps(steps.acc),
+            origin: kp.origin,
+          ),
+        )
+      } else { #none },
+    },
+  }
+}

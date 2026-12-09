@@ -1,0 +1,166 @@
+//! Rewriter-side metadata helpers for contification: contified-lambda value checks, exit peeling against tail
+//! reachability, and remap and keypath transfer onto the destination module.
+//!
+//! Mirrors: crates/zed-zir/src/contify_meta.rs (`RegionFinish::wrap_if_needed` and the `impl Rewriter`
+//! methods `is_contified_lambda_val`, `map_or_unit`, `peel_exit_for_region`, `peel_exit_for_group`,
+//! `peel_exit_with`, `copy_remap_if_present`, `queue_keypath_if_present`, `flush_keypaths_since`). Each
+//! `&mut self` method takes and returns the [Rewriter] value.
+
+import zir.builder.{builder_attach_keypath};
+
+import zir.contify_lower.{ExitId, WrapStep, exit_table_get};
+
+import zir.contify_meta.{
+  meta_keypath_index,
+  meta_remap_index,
+  remap_keypath,
+  tail_reach_group_can_reach_group,
+  tail_reach_region_can_reach_group,
+};
+
+import zir.contify_rewrite_types.{
+  RegionFinish,
+  Rewriter,
+  rewriter_emit_const,
+  rewriter_entry_contified,
+  rewriter_group,
+  rewriter_map_val,
+  rewriter_record,
+};
+
+import zir.contify_types.{ValFlow};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.remap_emit.{builder_attach_remap};
+
+import span.types.{Span};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Wraps [next] in a `#wrapExit` finish when [wrap_steps] is non-empty (Rust `RegionFinish::wrap_if_needed`).
+region_finish_wrap_if_needed(
+  dst_region: RegionId,
+  wrap_steps: [WrapStep],
+  span: Span,
+  next: RegionFinish,
+) -> RegionFinish = if wrap_steps.len == 0 { next } else { #wrapExit(dst_region, wrap_steps, span, next) };
+
+/// Returns `true` when source value [old] flows from exactly one lambda whose plan entry is contified.
+rewriter_is_contified_lambda_val(rw: Rewriter, old: ValueId) -> bool {
+  def_vf: ValFlow = #none;
+  match rw.planned.flow.val_flow[old] else #outOfBounds -> def_vf {
+    #lambda(l) -> rewriter_entry_contified(rw, l),
+    (#none | #many) -> false,
+  }
+}
+
+/// Maps [old] to its destination value, or emits a `Unit` constant in [dst_region] when [old] is a contified
+/// lambda value (which has no destination counterpart).
+rewriter_map_or_unit(rw: Rewriter, old: ValueId, dst_region: RegionId, span: Span) -> (Rewriter, ValueId) {
+  if rewriter_is_contified_lambda_val(rw, old) {
+    rewriter_emit_const(rw, dst_region, #unit, edge_fact_typed(#unit), span)
+  } else { rewriter_map_val(rw, old) }
+}
+
+/// Peels exit wrappers off [active] that source region [src_rid] cannot reach through tail calls.
+rewriter_peel_exit_for_region(rw: Rewriter, src_rid: RegionId, active: ExitId) -> (ExitId, [WrapStep]) {
+  reach = rw.tail_reach;
+  rewriter_peel_exit_with(rw, active, gid -> tail_reach_region_can_reach_group(reach, src_rid, gid))
+}
+
+/// Peels exit wrappers off [active] that group [src_gid] cannot reach through tail calls.
+rewriter_peel_exit_for_group(rw: Rewriter, src_gid: int, active: ExitId) -> (ExitId, [WrapStep]) {
+  reach = rw.tail_reach;
+  planned = rw.planned;
+  rewriter_peel_exit_with(rw, active, gid -> tail_reach_group_can_reach_group(reach, planned, src_gid, gid))
+}
+
+/// Walks outward from [active], collecting a wrap step for every group exit that [can_reach] rejects, and
+/// stops at the first direct exit, reachable group, or `EnterGroup` without a direct exit.
+///
+/// ## Returns
+/// `(remaining exit, wrap steps innermost first)`.
+local rewriter_peel_exit_with(rw: Rewriter, active: ExitId, can_reach: int -> bool) -> (ExitId, [WrapStep]) {
+  fin = loop {
+    initial .cur = active;
+    initial .steps: [WrapStep] = [];
+    initial .done = false;
+    while !done;
+    match exit_table_get(rw.exits, cur) {
+      #direct(_) -> {
+        done' = true;
+      },
+      #enterGroup(gid, outer) -> if !rewriter_group(rw, gid).has_direct_exit || can_reach(gid) {
+        done' = true;
+      } else {
+        steps' = steps.push(#enter(gid));
+        cur' = outer;
+      },
+      #loopBody(gid, outer) -> if can_reach(gid) {
+        done' = true;
+      } else {
+        steps' = steps.push(#loop(gid));
+        cur' = outer;
+      },
+    };
+  };
+  (fin.cur, fin.steps)
+}
+
+/// Copies the source `NodeRemapInfo` attached to [old_node] onto [new_node], recording any error.
+rewriter_copy_remap_if_present(
+  rw: Rewriter,
+  old_node: NodeId,
+  new_node: NodeId,
+) -> Rewriter = match meta_remap_index(rw.meta, old_node) {
+  #none -> rw,
+  #some(idx) -> match rw.src.remaps[idx] {
+    #outOfBounds -> rw,
+    info -> match builder_attach_remap(rw.builder, info with { node = new_node }) {
+      #err(e) -> rewriter_record(rw, e),
+      b1 -> rw with { builder = b1 },
+    },
+  },
+};
+
+/// Queues `(keypath index, new_val)` for transfer when [old_val] carries a source keypath, so the transfer
+/// happens before the enclosing region unwinds its value map.
+rewriter_queue_keypath_if_present(
+  rw: Rewriter,
+  old_val: ValueId,
+  new_val: ValueId,
+) -> Rewriter = match meta_keypath_index(rw.meta, old_val) {
+  #none -> rw,
+  #some(kp_idx) -> rw with { pending_kps = rw.pending_kps.push((kp_idx, new_val)) },
+};
+
+/// Remaps and attaches every keypath queued since [kp_mark] while the current region's values are still bound
+/// in `val_map`, then truncates the queue to [kp_mark].
+rewriter_flush_keypaths_since(rw: Rewriter, kp_mark: int) -> Rewriter {
+  if rw.pending_kps.len <= kp_mark { rw } else {
+    def_ent: (int, ValueId) = (0, 0);
+    empty_kps: [(int, ValueId)] = [];
+    attached = loop i {
+      initial .cur = rw;
+      while kp_mark + i < cur.pending_kps.len;
+      (kp_idx, new_val) = cur.pending_kps[kp_mark + i] else #outOfBounds -> def_ent;
+      cur' = match cur.src.keypaths[kp_idx] {
+        #outOfBounds -> cur,
+        src_kp -> match remap_keypath(src_kp, new_val, cur.val_map) {
+          #none -> cur,
+          #some(remapped) -> match builder_attach_keypath(cur.builder, remapped) {
+            #err(e) -> rewriter_record(cur, e),
+            b1 -> cur with { builder = b1 },
+          },
+        },
+      };
+    }.cur;
+    loop {
+      initial .cur = attached;
+      while cur.pending_kps.len > kp_mark;
+      (rest, _last) = cur.pending_kps.pop() else #empty -> (empty_kps, def_ent);
+      cur' = cur with { pending_kps = rest };
+    }.cur
+  }
+}

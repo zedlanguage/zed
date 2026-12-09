@@ -1,0 +1,282 @@
+//! Hasher-calling fast paths for exact tied-SCC canonicalization: the single Hamilton cycle case in
+//! $O(k \cdot b)$ and body hashing under a candidate canonical labeling.
+//!
+//! Mirrors `uf_id`, `try_canonicalize_simple_cycle`, and `hash_perm_bodies` of
+//! `crates/zed-zir/src/hash/scc_fast.rs` in pure `SyntaxMode::DotAssign`. The pure helpers live in
+//! `zir.hash.scc_fast_pure`. Rust inserts temporary ranks into `scratch.local_ranks` and removes them
+//! afterward; here the ranks go into a local copy of that map, so the scratch is unchanged on return, which
+//! is the same net effect.
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc_fast.rs.
+
+import zir.error.{ZirError};
+
+import zir.hash.scc_fast_pure.{kmp_minimal_period, minimal_rotation_start};
+
+import zir.hash.scc_types.{PeerGraph, RoundEntry, TiedSccScratch, peer_graph_single_peer, sort_round_entries};
+
+import zir.hash_region.{hash_region_tree_fresh};
+
+import zir.hash_region_state.{RegionHasher};
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import span.types.{u32_max};
+
+/// Domain tag of the canonical single-cycle digest (`TAG_SCC_CYCLE`).
+///
+/// ## Returns
+/// Constant `0x14`.
+local tag_scc_cycle() -> int {
+  20
+}
+
+/// Domain tag of a per-member cycle view digest (`TAG_SCC_CYCLE_VIEW`).
+///
+/// ## Returns
+/// Constant `0x15`.
+local tag_scc_cycle_view() -> int {
+  21
+}
+
+/// Converts a vertex index to a union-find element id, saturating at `u32::MAX` like the Rust
+/// `u32::try_from(idx).unwrap_or(u32::MAX)`.
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_fast.rs::uf_id`.
+///
+/// ## Params
+/// - [idx]: Vertex index.
+///
+/// ## Returns
+/// [idx] when it fits in 32 unsigned bits, otherwise `u32_max()`.
+uf_id(idx: int) -> int {
+  if idx < 0 || idx > u32_max() { u32_max() } else { idx }
+}
+
+/// Returns the successor table of [graph] when every member has exactly one distinct non-self peer.
+///
+/// ## Params
+/// - [graph]: SCC peer graph.
+///
+/// ## Returns
+/// `#some(next)` with `next[u]` the sole peer of `u`, otherwise `#none`.
+local single_successors(graph: PeerGraph) -> #none | #some([int]) {
+  k = graph.fids.len;
+  st = loop u {
+    initial .next: [int] = [];
+    initial .ok = true;
+    while ok && u < k;
+    match peer_graph_single_peer(graph, u) {
+      #none -> {
+        ok' = false;
+      },
+      #some(p) -> {
+        next' = next.push(p);
+      },
+    }
+  };
+  if st.ok { #some(st.next) } else { #none }
+}
+
+/// Follows [next] from vertex `0` until a vertex repeats.
+///
+/// ## Params
+/// - [next]: Successor table of length `k`.
+///
+/// ## Returns
+/// `(visited cycle in order, first repeated vertex)`.
+local follow_cycle(next: [int]) -> ([int], int) {
+  k = next.len;
+  st = loop {
+    initial .seen = fill_bools(k, false);
+    initial .cycle: [int] = [];
+    initial .cur = 0;
+    // An out-of-range vertex counts as seen, which ends the walk.
+    while !(seen[cur] else #outOfBounds -> true);
+    seen' = set_bool(seen, cur, true);
+    cycle' = cycle.push(cur);
+    cur' = next[cur] else #outOfBounds -> -1;
+  };
+  (st.cycle, st.cur)
+}
+
+/// Hashes the body of each cycle member with itself at rank `0` and its successor at rank `1`.
+///
+/// ## Params
+/// - [graph]: SCC peer graph.
+/// - [cycle]: Members in cycle order.
+/// - [rh]: Region hasher.
+/// - [digests]: Already finalized function digests.
+/// - [base]: Base local-rank map (`scratch.local_ranks`).
+///
+/// ## Returns
+/// `(hasher, body digests in cycle order)`.
+///
+/// ## Fails
+/// - Any error of `hash_region_tree_fresh`.
+local hash_cycle_bodies(
+  graph: PeerGraph,
+  cycle: [int],
+  rh: RegionHasher,
+  digests: int ->? Digest,
+  base: int ->? int,
+) -> (RegionHasher, [Digest]) | #err(ZirError) {
+  k = cycle.len;
+  st = loop i {
+    initial .h = rh;
+    initial .out: [Digest] = [];
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .ok = true;
+    while ok && i < k;
+    u = cycle[i] else #outOfBounds -> 0;
+    nxt = (i + 1) mod k else #divByZero -> 0;
+    v = cycle[nxt] else #outOfBounds -> 0;
+    uf = graph.fids[u] else #outOfBounds -> -1;
+    vf = graph.fids[v] else #outOfBounds -> -1;
+    // The caller ranks 0 and its successor ranks 1; every other peer is unranked.
+    ranks = base.set(uf, 0).set(vf, 1);
+    body = graph.bodies[u] else #outOfBounds -> -1;
+    match hash_region_tree_fresh(h, body, digests, true, ranks, #some(uf)) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = #some(e);
+      },
+      (h2, d) -> {
+        h' = h2;
+        out' = out.push(d);
+      },
+    }
+  };
+  match st.err_v { #some(e) -> #err(e), #none -> (st.h, st.out) }
+}
+
+/// Builds the sorted round entries of a canonical single cycle.
+///
+/// ## Params
+/// - [graph]: SCC peer graph.
+/// - [cycle]: Members in cycle order.
+/// - [body_hashes]: Body digests in cycle order.
+///
+/// ## Returns
+/// Round entries sorted ascending by digest.
+local cycle_round(graph: PeerGraph, cycle: [int], body_hashes: [Digest]) -> [RoundEntry] {
+  k = cycle.len;
+  dz = digest_zero();
+  period = kmp_minimal_period(body_hashes);
+  s0 = minimal_rotation_start(body_hashes);
+  // Hash the cycle starting at its minimal rotation.
+  ch0 = hasher_new(#zir).write_tag(tag_scc_cycle()).write_u64(k);
+  ch = loop offset {
+    initial .h = ch0;
+    while offset < k;
+    pos = (s0 + offset) mod k else #divByZero -> 0;
+    h' = h.write_digest(body_hashes[pos] else #outOfBounds -> dz);
+  }.h;
+  cycle_digest = ch.finish;
+  // Each member's view is its phase within the minimal period.
+  round = loop idx {
+    initial .acc: [RoundEntry] = [];
+    while idx < k;
+    u = cycle[idx] else #outOfBounds -> 0;
+    phase = (idx + k - s0) mod period else #divByZero -> 0;
+    vh0 = hasher_new(#zir).write_tag(tag_scc_cycle_view()).write_digest(cycle_digest);
+    fid = graph.fids[u] else #outOfBounds -> 0;
+    body = graph.bodies[u] else #outOfBounds -> 0;
+    acc' = acc.push(RoundEntry(digest: vh0.write_u64(phase).finish, fid:, body:));
+  }.acc;
+  sort_round_entries(round)
+}
+
+/// Attempts $O(k \cdot b)$ canonicalization when [graph] is a single directed Hamilton cycle (each member has
+/// exactly one distinct non-self peer across live and dead edges).
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_fast.rs::try_canonicalize_simple_cycle`.
+///
+/// ## Params
+/// - [graph]: SCC peer graph.
+/// - [rh]: Region hasher.
+/// - [digests]: Already finalized function digests.
+/// - [scratch]: Tied-SCC scratch (its `local_ranks` map is the base rank map).
+///
+/// ## Returns
+/// `(hasher, #some(sorted round))` for a single cycle, otherwise `(hasher, #none)`.
+///
+/// ## Fails
+/// - Any error of `hash_region_tree_fresh`.
+try_canonicalize_simple_cycle(
+  graph: PeerGraph,
+  rh: RegionHasher,
+  digests: int ->? Digest,
+  scratch: TiedSccScratch,
+) -> (RegionHasher, #none | #some([RoundEntry])) | #err(ZirError) {
+  match single_successors(graph) {
+    #none -> (rh, #none),
+    #some(next) -> {
+      (cycle, cur) = follow_cycle(next);
+      // The walk from 0 must visit every member and close back at 0.
+      if cycle.len != graph.fids.len || cur != 0 { (rh, #none) } else {
+        match hash_cycle_bodies(graph, cycle, rh, digests, scratch.local_ranks) {
+          #err(e) -> #err(e),
+          (rh2, body_hashes) -> (rh2, #some(cycle_round(graph, cycle, body_hashes))),
+        }
+      }
+    },
+  }
+}
+
+/// Hashes every member body with local ranks given by its position in [perm].
+///
+/// Mirrors `crates/zed-zir/src/hash/scc_fast.rs::hash_perm_bodies`.
+///
+/// ## Params
+/// - [graph]: SCC peer graph.
+/// - [perm]: Candidate canonical vertex order.
+/// - [rh]: Region hasher.
+/// - [digests]: Already finalized function digests.
+/// - [scratch]: Tied-SCC scratch (its `local_ranks` map is the base rank map).
+///
+/// ## Returns
+/// `(hasher, body digests in perm order)`.
+///
+/// ## Fails
+/// - The first error of `hash_region_tree_fresh`.
+hash_perm_bodies(
+  graph: PeerGraph,
+  perm: [int],
+  rh: RegionHasher,
+  digests: int ->? Digest,
+  scratch: TiedSccScratch,
+) -> (RegionHasher, [Digest]) | #err(ZirError) {
+  // Rank each member by its position in the candidate order.
+  ranks = loop pos {
+    initial .acc = scratch.local_ranks;
+    while pos < perm.len;
+    u = perm[pos] else #outOfBounds -> 0;
+    acc' = acc.set(graph.fids[u] else #outOfBounds -> -1, pos);
+  }.acc;
+  st = loop i {
+    initial .h = rh;
+    initial .out: [Digest] = [];
+    initial .err_v: #none | #some(ZirError) = #none;
+    initial .ok = true;
+    while ok && i < perm.len;
+    u = perm[i] else #outOfBounds -> 0;
+    fid = graph.fids[u] else #outOfBounds -> -1;
+    body = graph.bodies[u] else #outOfBounds -> -1;
+    match hash_region_tree_fresh(h, body, digests, true, ranks, #some(fid)) {
+      #err(e) -> {
+        ok' = false;
+        err_v' = #some(e);
+      },
+      (h2, d) -> {
+        h' = h2;
+        out' = out.push(d);
+      },
+    }
+  };
+  match st.err_v { #some(e) -> #err(e), #none -> (st.h, st.out) }
+}

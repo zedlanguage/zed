@@ -1,0 +1,131 @@
+//! Prefix-scan proof metadata, identities, combiners and the content-addressed `ScanPlan` descriptor. Tuple
+//! entries retain declaration order.
+//!
+//! Mirrors: crates/zed-zir/src/scan.rs (data types).
+
+import hash.digest.{Digest};
+
+import zir.scan_types.{ScanSemiring, ScanDirection, ScanMonoidOp, ScanExecutionStrategy, ScanScalarCarrier};
+
+/// Explicit identity element `z` of a scan monoid.
+///
+/// ## Variants
+/// - [#intZero]: Exact integer `0`.
+/// - [#intOne]: Exact integer `1`.
+/// - [#intMinusOne]: Exact integer `-1` (two's-complement `BitAnd` identity).
+/// - [#ratZero]: Exact rational `0r`.
+/// - [#ratOne]: Exact rational `1r`.
+/// - [#boolTrue]: Boolean `true`.
+/// - [#boolFalse]: Boolean `false`.
+/// - [#floatNegZero]: IEEE `-0.0` (unique additive identity).
+/// - [#floatOne]: IEEE `1.0`.
+/// - [#floatPosInf]: IEEE `+inf` (identity for IEEE 754-2019 `minimum`).
+/// - [#floatNegInf]: IEEE `-inf` (identity for IEEE 754-2019 `maximum`).
+/// - [#emptyStr]: Empty UTF-8 string `""`.
+/// - [#emptyBytes]: Empty byte sequence.
+/// - [#emptyArray]: Empty array `[]`.
+/// - [#affineIdentity]: Identity pair `(1_otimes, 0_oplus)` of an affine-composition monoid over `semiring`.
+/// - [#matrixIdentity]: Identity matrix `I_dim` over `semiring`.
+/// - [#fsmIdentity]: Identity transition function `id_S: [0, 1, ..., states - 1]` for `ScanFSM`.
+/// - [#tuple]: Component-wise product identity for a tupled multi-accumulator scan.
+/// - [#noIdentity]: No finite identity exists (e.g., `Int` `Min`/`Max` without explicit seed).
+type ScanIdentity = #intZero
+  | #intOne
+  | #intMinusOne
+  | #ratZero
+  | #ratOne
+  | #boolTrue
+  | #boolFalse
+  | #floatNegZero
+  | #floatOne
+  | #floatPosInf
+  | #floatNegInf
+  | #emptyStr
+  | #emptyBytes
+  | #emptyArray
+  | #affineIdentity(ScanSemiring)
+  | #matrixIdentity(int, ScanSemiring)
+  | #fsmIdentity(int)
+  | #tuple([ScanIdentity])
+  | #noIdentity;
+
+/// Single synthesized algebraic combiner over one scalar, affine, matrix, or finite-state accumulator
+/// representation.
+///
+/// ## Variants
+/// - [#directMonoid]: Direct binary monoid `y_i = y_{i-1} op g(x_i)`.
+/// - [#affineLinear]: Semiring-affine recurrence `s_i = a_i otimes s_{i-1} oplus b_i` lifted to the
+///   associative pair-composition monoid `(a_2, b_2) o (a_1, b_1)`.
+/// - [#matrixAffine]: Coupled `dim`-variable linear recurrence `v_i = A_i * v_{i-1} + b_i` lifted to
+///   `(dim + 1) x (dim + 1)` homogeneous semiring matrix multiplication.
+/// - [#finiteStateMap]: Finite-state accumulator (`ScanFSM`) lifted to associative transition-table
+///   composition `f_2 o f_1: S -> S` (`1 <= states <= MAX_FSM_STATES`).
+/// - [#sequentialFallback]: Non-associative or opaque recurrence requiring canonical-tree or sequential
+///   evaluation.
+type AtomicCombiner = #directMonoid(ScanMonoidOp, ScanScalarCarrier)
+  | #affineLinear(ScanSemiring, ScanScalarCarrier)
+  | #matrixAffine(ScanSemiring, ScanScalarCarrier, int)
+  | #finiteStateMap(int)
+  | #sequentialFallback(ScanScalarCarrier);
+
+/// One accumulator slot inside a tupled multi-accumulator combiner.
+///
+/// ## Fields
+/// - [slot_index]: Zero-based slot index within the tupled state.
+/// - [carrier]: Carrier of this slot's output value.
+/// - [combiner]: Synthesized atomic combiner for this slot.
+/// - [identity]: Explicit identity element for this slot.
+/// - [depends_on_slots]: Earlier slot indices referenced by this slot's step recurrence (must be acyclic).
+struct ScanCombineSlot {
+  slot_index: int,
+  carrier: ScanScalarCarrier,
+  combiner: AtomicCombiner,
+  identity: ScanIdentity,
+  depends_on_slots: [int],
+}
+
+/// Complete associative (or fallback) combiner descriptor for a ZIR prefix scan.
+///
+/// ## Variants
+/// - [#single]: Single-accumulator scan combiner.
+/// - [#tupled]: Fused multi-accumulator tupled product monoid `(slot_0, ..., slot_{k-1})`.
+type AssociativeCombiner = #single(AtomicCombiner) | #tupled([ScanCombineSlot]);
+
+/// Proven algebraic and monotonicity properties attached to a `ScanPlan`.
+///
+/// ## Fields
+/// - [associative]: `true` iff the lifted combiner is bit-for-bit associative.
+/// - [commutative]: `true` iff the combiner is commutative.
+/// - [idempotent]: `true` iff the combiner is idempotent (`op(x, x) == x`).
+/// - [has_identity]: `true` iff an explicit finite identity element exists (`identity != NoIdentity`).
+/// - [monotone_non_decreasing]: `true` iff consecutive scan outputs are statically proven non-decreasing
+///   (`y[i] <= y[i+1]`).
+/// - [strictly_increasing]: `true` iff consecutive scan outputs are statically proven strictly increasing
+///   (`y[i] < y[i+1]`).
+struct ScanAlgebraicProof {
+  associative: bool,
+  commutative: bool,
+  idempotent: bool,
+  has_identity: bool,
+  monotone_non_decreasing: bool,
+  strictly_increasing: bool,
+}
+
+/// Content-addressed canonical ZIR descriptor for a prefix scan operation.
+///
+/// ## Fields
+/// - [direction]: Inclusive or exclusive prefix-scan alignment.
+/// - [combiner]: Synthesized associative (single or tupled) combiner.
+/// - [strategy]: Selected execution strategy (`BlellochParallel`, `CanonicalTreeScan`,
+///   `SequentialLeftToRight`).
+/// - [identity]: Explicit monoid identity (or `NoIdentity`).
+/// - [laws]: Verified algebraic and monotonicity proof flags (Rust field `proof`, a reserved word in Zed).
+/// - [digest]: Framed BLAKE3-256 digest (`Domain::Zir`) over all semantic fields.
+struct ScanPlan {
+  direction: ScanDirection,
+  combiner: AssociativeCombiner,
+  strategy: ScanExecutionStrategy,
+  identity: ScanIdentity,
+  laws: ScanAlgebraicProof,
+  digest: Digest,
+}

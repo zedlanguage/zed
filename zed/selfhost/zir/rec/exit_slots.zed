@@ -1,0 +1,212 @@
+//! Variant value reconstruction for the Euler-tour exit phase: slot extraction, mapped-parameter callbacks,
+//! and atom wrapping (Rust `build_variant_tagged_val`, `wrap_variant_slots`, `emit_mapped_slot`, and
+//! `extract_slot`).
+//!
+//! Mirrors: crates/zed-zir/src/rec/exit.rs (variant reconstruction)
+//!
+//! Rust's `unwrap_or(ValueId(0))` fallbacks for absent `Option<ValueId>` arguments are kept.
+
+import zir.facts.{ZirType};
+
+import zir.rec.emit_types.{EulerTypes, pure_fact};
+
+import zir.rec.emitter.{RecEmitter, rec_emit_apply, rec_emit_const, rec_emit_prim};
+
+import zir.rec.types.{EulerTourPlan, EulerVariantSpec};
+
+import intern.interner.{SymId, sym_id};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Rebuilds the variant's tagged value from its payload slots, mapped slots, and popped children (Rust
+/// `build_variant_tagged_val`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [plan]: Plan.
+/// - [variant]: Variant.
+/// - [node]: Original node value.
+/// - [mappers]: Mapper table value, or `#none` for a plain fold.
+/// - [popped_children]: Child results in slot order.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, tagged_value)`.
+build_variant_tagged_val(
+  em: RecEmitter,
+  region: RegionId,
+  plan: EulerTourPlan,
+  variant: EulerVariantSpec,
+  node: ValueId,
+  mappers: #none | #some(ValueId),
+  popped_children: [ValueId],
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  // The payload is read only when some slot is not a recursive child.
+  needs_payload = loop i {
+    initial any = false;
+    while i < variant.slots.len && !any;
+    any' = match variant.slots[i] {
+      #outOfBounds -> any,
+      #recursiveChild(_) -> false,
+      #scalarPayload(_) -> true,
+      #mappedParam(_) -> true,
+    };
+    any
+  };
+  (e0, payload): (RecEmitter, #none | #some(ValueId)) = if needs_payload {
+    (ea, pv) = rec_emit_prim(em, region, #atomPayload, [node], tys.node_f, span);
+    (ea, #some(pv))
+  } else { (em, #none) };
+  multi_slot = variant.slots.len > 1;
+  (e1, slot_vals, slot_tys, _) = loop slot_idx {
+    initial e = e0;
+    initial vals: [ValueId] = [];
+    initial tys_acc: [ZirType] = [];
+    initial child_cursor = 0;
+    while slot_idx < variant.slots.len;
+    (e', vals', tys_acc', child_cursor') = match variant.slots[slot_idx] {
+      #outOfBounds -> (e, vals, tys_acc, child_cursor),
+      #scalarPayload(ty) -> {
+        (ea, raw) = extract_slot(e, region, payload, slot_idx, multi_slot, ty, span);
+        (ea, vals.push(raw), tys_acc.push(ty), child_cursor)
+      },
+      #mappedParam(mps) -> {
+        (ea, raw) = extract_slot(e, region, payload, slot_idx, multi_slot, mps.src_ty, span);
+        (eb, val) = emit_mapped_slot(
+          ea,
+          region,
+          plan,
+          mappers,
+          mps.param,
+          raw,
+          mps.src_ty,
+          mps.dst_ty,
+          tys,
+          span,
+        );
+        (eb, vals.push(val), tys_acc.push(mps.dst_ty), child_cursor)
+      },
+      #recursiveChild(_) -> (
+        e,
+        vals.push(get_int(popped_children, child_cursor, 0)),
+        tys_acc.push(tys.res_elem_f.ty),
+        child_cursor + 1,
+      ),
+    };
+    (e, vals, tys_acc, child_cursor)
+  };
+  wrap_variant_slots(e1, region, variant.tag, slot_vals, slot_tys, span)
+}
+
+/// Wraps the slot values in the variant atom: a bare atom, a single wrapped value, or a wrapped tuple.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [tag]: Variant tag.
+/// - [slot_vals]: Slot values.
+/// - [slot_tys]: Slot types.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, atom_value)`.
+local wrap_variant_slots(
+  em: RecEmitter,
+  region: RegionId,
+  tag: SymId,
+  slot_vals: [ValueId],
+  slot_tys: [ZirType],
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  atom_f = pure_fact(#atomSym(tag), #constant(1));
+  if slot_vals.len == 0 { rec_emit_const(em, region, #atom(tag), atom_f, span) } else if slot_vals.len == 1 {
+    rec_emit_prim(em, region, #atomWrap(tag), [get_int(slot_vals, 0, 0)], atom_f, span)
+  } else {
+    // Several slots are packed into one tuple before wrapping.
+    tup_f = pure_fact(#tuple(slot_tys), #constant(1));
+    (e1, packed) = rec_emit_prim(em, region, #tupleMake, slot_vals, tup_f, span);
+    rec_emit_prim(e1, region, #atomWrap(tag), [packed], atom_f, span)
+  }
+}
+
+/// Applies `mappers[index_of(param)]` to [raw] through an indirect call (Rust `emit_mapped_slot`).
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [plan]: Plan.
+/// - [mappers]: Mapper table value, or `#none` (then value `0`, as in Rust).
+/// - [param]: Mapped parameter symbol.
+/// - [raw]: Source slot value.
+/// - [src_ty]: Source type.
+/// - [dst_ty]: Destination type.
+/// - [tys]: Carrier facts.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, mapped_value)`.
+local emit_mapped_slot(
+  em: RecEmitter,
+  region: RegionId,
+  plan: EulerTourPlan,
+  mappers: #none | #some(ValueId),
+  param: SymId,
+  raw: ValueId,
+  src_ty: ZirType,
+  dst_ty: ZirType,
+  tys: EulerTypes,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  // First position of [param], or 0 when absent (Rust `unwrap_or(0)`).
+  found: #none | #some(int) = loop i {
+    initial pos: #none | #some(int) = #none;
+    while i < plan.mapped_params.len && pos == #none;
+    p = plan.mapped_params[i] else #outOfBounds -> sym_id(0);
+    pos' = if p.raw == param.raw { #some(i) } else { pos };
+    pos
+  };
+  pidx = match found { #some(k) -> k, #none -> 0 };
+  (e1, idx_c) = rec_emit_const(em, region, #int(pidx), tys.int_f, span);
+  fn_f = pure_fact(#func([src_ty], [dst_ty]), #constant(1));
+  map_arr = match mappers { #some(mv) -> mv, #none -> 0 };
+  (e2, mapper_fn) = rec_emit_prim(e1, region, #arrayGet, [map_arr, idx_c], fn_f, span);
+  out_f = pure_fact(dst_ty, #constant(1));
+  (e3, mapped) = rec_emit_apply(e2, region, #indirect, [mapper_fn, raw], [out_f], span);
+  (e3, get_int(mapped, 0, 0))
+}
+
+/// Reads slot [slot_idx] from the payload: a tuple field when there are several slots, else the payload.
+///
+/// ## Params
+/// - [em]: Emitter.
+/// - [region]: Enclosing region.
+/// - [payload]: Payload value, or `#none` (then value `0`, as in Rust).
+/// - [slot_idx]: Slot index.
+/// - [multi_slot]: Whether the payload is a tuple.
+/// - [ty]: Slot type.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(emitter, slot_value)`.
+local extract_slot(
+  em: RecEmitter,
+  region: RegionId,
+  payload: #none | #some(ValueId),
+  slot_idx: int,
+  multi_slot: bool,
+  ty: ZirType,
+  span: Span,
+) -> (RecEmitter, ValueId) {
+  base = match payload { #some(pv) -> pv, #none -> 0 };
+  if multi_slot {
+    rec_emit_prim(em, region, #tupleGet(slot_idx), [base], pure_fact(ty, #constant(1)), span)
+  } else { (em, base) }
+}

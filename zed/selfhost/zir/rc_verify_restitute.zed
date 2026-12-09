@@ -1,0 +1,440 @@
+//! Independent checks of `Gamma` tag-guard `Restitute` edges, mirroring `verify_gamma_restitutions_ext` and
+//! its helpers in `crates/zed-zir/src/rc_verify_restitute.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_restitute.rs
+//!
+//! A `Restitute` in the entry ops of a `Gamma` branch claims the guarded source call left the value untouched
+//! on the branch's tag. Each claim is checked against the guard, the planner-independent outcome summary, the
+//! parent schedule, and the other branch; then the dead-on-entry and consumed tables are filled. The
+//! `ElseHandle` handler checks live in `zir.rc_verify_restitute.handler`.
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_liveness.{ModuleLiveness, liveness_region};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, RcPlanError, rc_plan_region};
+
+import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
+
+import zir.rc_outcomes_map.{detect_gamma_tag_guard};
+
+import zir.rc_outcomes_types.{ModuleOutcomes};
+
+import zir.rc_restitute_plan.core.{node_children_mention};
+
+import zir.rc_verify.base.{RcCheck, VerifyExt, int_list_contains, rest_err};
+
+import zir.rc_verify.query.{outer_live_contains, single_owned_call_slot};
+
+import ds.bitset.{bitset_contains};
+
+import intern.interner.{SymId, sym_id, sym_id_eq};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// One `Gamma` branch whose entry ops are being checked.
+///
+/// ## Fields
+/// - [parent_rid]: Region holding the `Gamma`.
+/// - [parent_order]: Planned node order of [parent_rid].
+/// - [gamma_nid]: The `Gamma` node.
+/// - [branches]: Its branch span.
+/// - [brs]: Its branch regions.
+/// - [br_idx]: Index of the checked branch.
+/// - [br_rid]: The checked branch region.
+/// - [inputs]: `Gamma` inputs; input 0 is the selector.
+local struct GammaSite {
+  parent_rid: RegionId,
+  parent_order: [NodeId],
+  gamma_nid: NodeId,
+  branches: IdSpan,
+  brs: [RegionId],
+  br_idx: int,
+  br_rid: RegionId,
+  inputs: [ValueId],
+}
+
+/// Maps a branch-local restituted value to the parent value it forwards (Rust
+/// `resolve_gamma_restitute_parent`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [br_rid]: Branch region.
+/// - [inputs]: `Gamma` inputs.
+/// - [value]: Restituted value.
+///
+/// ## Returns
+/// `(parent_value, param_slot)`; the slot is `-1` for a value defined outside the branch.
+///
+/// ## Fails
+/// - `#invalidRestitution`: A branch-local value that is not a forwarded param.
+local resolve_gamma_restitute_parent(
+  m: ZirModule,
+  br_rid: RegionId,
+  inputs: [ValueId],
+  value: ValueId,
+) -> #ok((ValueId, int)) | #err(RcPlanError) {
+  local_err = rest_err(
+    br_rid,
+    #none,
+    value,
+    "local Gamma Restitute value is not a forwarded branch parameter",
+  );
+  match m.values[value] {
+    #outOfBounds -> #ok((value, -1)),
+    vd -> if vd.region == br_rid {
+      match vd.origin {
+        // Param `index` of the branch receives `Gamma` input `index + 1`.
+        #regionParam(_, index) -> if index + 1 < inputs.len {
+          #ok((get_int(inputs, index + 1, -1), index))
+        } else { #err(local_err) },
+        _ -> #err(local_err),
+      }
+    } else { #ok((value, -1)) },
+  }
+}
+
+/// Returns the position of [x] in [xs], or `-1`.
+///
+/// ## Params
+/// - [xs]: List.
+/// - [x]: Probe.
+///
+/// ## Returns
+/// The first index holding [x].
+local position_of(xs: [int], x: int) -> int = loop i {
+  initial p = -1;
+  while p < 0 && i < xs.len;
+  if get_int(xs, i, -1) == x {
+    p' = i;
+  };
+  p
+};
+
+/// Checks that the source call precedes the `Gamma` and nothing in between uses the value (Rust
+/// `check_gamma_schedule_and_non_interference`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [liveness]: Planner liveness.
+/// - [site]: Checked branch.
+/// - [source_node]: Guarded source call.
+/// - [value]: Restituted value.
+/// - [v_parent]: Parent-region value.
+///
+/// ## Returns
+/// `#ok`, or the violation.
+///
+/// ## Fails
+/// - `#invalidRestitution`: The source is unscheduled, or the value is used before the `Gamma` or is its
+///   selector.
+local check_gamma_schedule_and_non_interference(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  site: GammaSite,
+  source_node: NodeId,
+  value: ValueId,
+  v_parent: ValueId,
+) -> RcCheck {
+  src_pos = position_of(site.parent_order, source_node);
+  g_pos = position_of(site.parent_order, site.gamma_nid);
+  empty_v: [ValueId] = [];
+  if src_pos < 0 || g_pos < 0 {
+    #err(
+      rest_err(
+        site.br_rid,
+        #some(site.gamma_nid),
+        value,
+        "Gamma Restitute source_node not in parent region schedule",
+      ),
+    )
+  } else {
+    // Any node strictly between the source and the `Gamma` that reads the value spoils the guard.
+    between_used = src_pos >= g_pos
+      || loop k {
+        initial used = false;
+        while !used && src_pos + 1 + k < g_pos;
+        n = get_int(site.parent_order, src_pos + 1 + k, -1);
+        ins = match zir_node_inputs(m, n) { #some(xs) -> xs, #none -> empty_v };
+        used' = int_list_contains(ins, v_parent) || node_children_mention(m, liveness, n, v_parent);
+        used
+      };
+    if between_used || get_int(site.inputs, 0, -1) == v_parent {
+      #err(
+        rest_err(
+          site.parent_rid,
+          #some(site.gamma_nid),
+          value,
+          "Gamma Restitute value used between source_node and Gamma",
+        ),
+      )
+    } else { #ok }
+  }
+}
+
+/// Checks branch exclusivity and fills the dead-on-entry and consumed tables (Rust
+/// `record_gamma_dead_on_entry`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [liveness]: Planner liveness.
+/// - [site]: Checked branch.
+/// - [other_br]: The other branch.
+/// - [value]: Restituted value.
+/// - [v_parent]: Parent-region value.
+/// - [fwd_slot]: Forwarded param slot, or `-1`.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables.
+///
+/// ## Fails
+/// - `#invalidRestitution`: The value is live in the other branch, an outer capture, or the inputs.
+local record_gamma_dead_on_entry(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  site: GammaSite,
+  other_br: RegionId,
+  value: ValueId,
+  v_parent: ValueId,
+  fwd_slot: int,
+  ext: VerifyExt,
+) -> #ok(VerifyExt) | #err(RcPlanError) {
+  br_rid = site.br_rid;
+  consumed = ext.gamma_consumed.set((site.gamma_nid, v_parent), true);
+  if fwd_slot >= 0 {
+    other_used = match liveness_region(liveness, other_br) {
+      #none -> false,
+      #some(r) -> bitset_contains(r.live_in_params, fwd_slot),
+    };
+    if other_used
+      || outer_live_contains(liveness, br_rid, v_parent)
+      || outer_live_contains(liveness, other_br, v_parent) {
+      #err(
+        rest_err(
+          br_rid,
+          #some(site.gamma_nid),
+          value,
+          "forwarded Gamma Restitute value aliases other branch or outer capture",
+        ),
+      )
+    } else {
+      d1 = ext.dead_on_entry.set((br_rid, value), true);
+      // The other branch's copy of the forwarded param is dead on entry too.
+      other_param = match m.regions[other_br] { #outOfBounds -> -1, r -> get_int(r.params, fwd_slot, -1) };
+      d2 = if other_param >= 0 then d1.set((other_br, other_param), true) else d1;
+      #ok(ext with { dead_on_entry = d2, gamma_consumed = consumed })
+    }
+  } else if int_list_contains(site.inputs, v_parent) || outer_live_contains(liveness, other_br, v_parent) {
+    #err(
+      rest_err(
+        br_rid,
+        #some(site.gamma_nid),
+        value,
+        "outer Gamma Restitute value is also live in other branch or inputs",
+      ),
+    )
+  } else {
+    d = ext.dead_on_entry.set((br_rid, v_parent), true).set((other_br, v_parent), true);
+    #ok(ext with { dead_on_entry = d, gamma_consumed = consumed })
+  }
+}
+
+/// Checks one `Gamma` branch `Restitute` (Rust `verify_single_gamma_restitute`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [outcomes]: Independent outcome summary.
+/// - [site]: Checked branch.
+/// - [value]: Restituted value.
+/// - [source_node]: Call or primitive claimed to return [value] untouched.
+/// - [tag]: Failure atom under which [value] is returned.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables.
+///
+/// ## Fails
+/// - `#invalidRestitution`: The guard, owned slot, outcome summary, schedule, or exclusivity check fails.
+local verify_single_gamma_restitute(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  site: GammaSite,
+  value: ValueId,
+  source_node: NodeId,
+  tag: SymId,
+  ext: VerifyExt,
+) -> #ok(VerifyExt) | #err(RcPlanError) {
+  br_rid = site.br_rid;
+  match detect_gamma_tag_guard(m, outcomes, site.gamma_nid, site.branches) {
+    #none -> #err(
+      rest_err(br_rid, #some(site.gamma_nid), value, "Gamma Restitute without valid tag-guard discriminator"),
+    ),
+    #some(guard) -> if guard.source_node != source_node
+      || !sym_id_eq(guard.tag, tag)
+      || guard.matched_branch != site.br_idx {
+      #err(
+        rest_err(
+          br_rid,
+          #some(site.gamma_nid),
+          value,
+          "Gamma Restitute source_node, tag, or branch does not match guard",
+        ),
+      )
+    } else {
+      // The guard has exactly two branches, so `other_branch` always indexes `brs`.
+      other_br = get_int(site.brs, guard.other_branch, -1);
+      match resolve_gamma_restitute_parent(m, br_rid, site.inputs, value) {
+        #err(e) -> #err(e),
+        #ok((v_parent, fwd_slot)) -> match single_owned_call_slot(m, plan, source_node, v_parent) {
+          #none -> #err(
+            rest_err(
+              br_rid,
+              #some(source_node),
+              value,
+              "Gamma Restitute value is not a unique Owned input of source_node",
+            ),
+          ),
+          #some(src_slot) -> {
+            tags = module_outcomes_node_untouched_tags(outcomes, m, source_node, src_slot);
+            sole = tags.len == 1 && sym_id_eq(tags[0] else #outOfBounds -> sym_id(0), tag);
+            no_sole = "source_node outcome summary does not prove sole untouched tag for Gamma Restitute";
+            if !sole { #err(rest_err(br_rid, #some(source_node), value, no_sole)) } else {
+              match check_gamma_schedule_and_non_interference(
+                m,
+                liveness,
+                site,
+                source_node,
+                value,
+                v_parent,
+              ) {
+                #err(e) -> #err(e),
+                #ok -> record_gamma_dead_on_entry(
+                  m,
+                  liveness,
+                  site,
+                  other_br,
+                  value,
+                  v_parent,
+                  fwd_slot,
+                  ext,
+                ),
+              }
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Checks every `Restitute` in the entry ops of one `Gamma` branch.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [outcomes]: Independent outcome summary.
+/// - [site]: Checked branch.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The updated tables, or the first failure.
+local verify_branch_restitutions(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  site: GammaSite,
+  ext: VerifyExt,
+) -> #ok(VerifyExt) | #err(RcPlanError) {
+  empty_ops: [RcOp] = [];
+  ops = match rc_plan_region(plan, site.br_rid) { #some(rp) -> rp.entry_ops, #none -> empty_ops };
+  loop i {
+    initial res: #ok(VerifyExt) | #err(RcPlanError) = #ok(ext);
+    while i < ops.len && match res { #ok(_) -> true, #err(_) -> false };
+    res' = match ops[i] {
+      #outOfBounds -> res,
+      op -> match (op, res) {
+        (#restitute(v, src, tag), #ok(x)) -> verify_single_gamma_restitute(
+          m,
+          plan,
+          liveness,
+          outcomes,
+          site,
+          v,
+          src,
+          tag,
+          x,
+        ),
+        _ -> res,
+      },
+    };
+    res
+  }
+}
+
+/// Checks every `Gamma` tag-guard `Restitute` in [plan] (Rust `verify_gamma_restitutions_ext`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [liveness]: Planner liveness.
+/// - [outcomes]: Independent outcome summary.
+/// - [ext]: Verifier tables.
+///
+/// ## Returns
+/// The tables with the dead-on-entry and consumed entries filled.
+///
+/// ## Fails
+/// - `#invalidRestitution`: See [verify_single_gamma_restitute].
+verify_gamma_restitutions_ext(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  ext: VerifyExt,
+) -> #ok(VerifyExt) | #err(RcPlanError) = loop nid {
+  initial res: #ok(VerifyExt) | #err(RcPlanError) = #ok(ext);
+  while nid < m.nodes.len && match res { #ok(_) -> true, #err(_) -> false };
+  res' = match m.nodes[nid] {
+    #outOfBounds -> res,
+    nd -> match (nd.kind, rc_plan_region(plan, nd.region)) {
+      // A `Gamma` whose parent region has no plan is skipped, as in Rust.
+      (#gamma(branches), #some(prp)) -> {
+        empty_v: [ValueId] = [];
+        brs = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_v };
+        inputs = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+        loop b {
+          initial acc = res;
+          while b < brs.len && match acc { #ok(_) -> true, #err(_) -> false };
+          site = GammaSite(
+            parent_rid: nd.region,
+            parent_order: prp.node_order,
+            gamma_nid: nid,
+            branches:,
+            brs:,
+            br_idx: b,
+            br_rid: get_int(brs, b, -1),
+            inputs:,
+          );
+          acc' = match acc {
+            #ok(x) -> verify_branch_restitutions(m, plan, liveness, outcomes, site, x),
+            e -> e,
+          };
+          acc
+        }
+      },
+      _ -> res,
+    },
+  };
+  res
+};

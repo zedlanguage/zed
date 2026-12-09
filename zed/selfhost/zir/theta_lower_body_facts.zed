@@ -1,0 +1,23 @@
+//! The `ThetaFacts` record of shared edge facts used while lowering a Theta plan. It lives in its own module
+//! so that [zir.theta_lower_ops] and [zir.theta_lower_body] can both import it without an import cycle;
+//! `theta_facts_from_plan` is in [zir.theta_lower_body].
+//!
+//! Mirrors: crates/zed-zir/src/theta_lower_body.rs
+
+import zir.facts.{EdgeFact};
+
+/// Edge facts shared by the lowered driver, the Theta body and the checkpoint Gammas (`ThetaFacts`).
+///
+/// ## Fields
+/// - [gen_state]: Fact of the packed generation-variable state.
+/// - [locals_buf]: Fact of the step-local buffer.
+/// - [result_tuple]: Fact of the driver result `(steps, gen_state, locals_buf)`.
+/// - [carried]: The 9 loop-carried facts `[t, steps, gen_state, locals_buf, ctrl0..ctrl4]`.
+/// - [theta_results]: The 10 Theta body result facts: a `Bool` continue flag followed by [carried].
+struct ThetaFacts {
+  gen_state: EdgeFact,
+  locals_buf: EdgeFact,
+  result_tuple: EdgeFact,
+  carried: [EdgeFact],
+  theta_results: [EdgeFact],
+}

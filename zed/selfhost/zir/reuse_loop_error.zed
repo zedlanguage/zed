@@ -1,0 +1,39 @@
+//! Typed errors for reuse-loop planning, verification and decoding. Each error carries the original arena
+//! identifiers and rejection detail. Construction takes constant time.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_error.rs
+
+import zir.error.{ZirError};
+
+import zir.rc_model.{RcPlanError};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Typed fail-closed error returned by reuse-loop planning, verification, or codec.
+///
+/// ## Variants
+/// - [#invalidZir]: Underlying `crate::ZirModule` failed structural validation.
+/// - [#rcBalance]: Underlying Perceus RC planning or balance verification failed.
+/// - [#invalidReuseSite]: A `super::ReuseSitePlan` violated layout/target/non-aliasing/restitution
+///   invariants.
+/// - [#forgedUniqueReuse]: A `super::ReuseSitePlan` forged `StaticUnconditionalInPlace` on a non-unique
+///   value.
+/// - [#forgedNonEscapingMask]: A `super::FuncEscapeSummary` claimed a non-escaping bit that can escape or is
+///   out of range.
+/// - [#escapingFrameCallable]: A closure classified as `super::ClosureAllocMode::FrameCallable` may escape or
+///   has wrong sentinel.
+/// - [#invalidTrmcPlan]: A `super::TrmcLoweredFunc` entry failed linearity, self-call elimination, or
+///   drop-safety checks.
+/// - [#statsMismatch]: Summary statistics disagree with the plan vectors.
+/// - [#digestMismatch]: Embedded BLAKE3 digest disagrees with recomputed α-invariant digest.
+/// - [#codec]: Binary codec rejected malformed, truncated, or anti-OOM-violating bytes.
+type ReuseLoopError = #invalidZir(ZirError)
+  | #rcBalance(RcPlanError)
+  | #invalidReuseSite(RegionId, NodeId, Utf8String)
+  | #forgedUniqueReuse(ValueId, NodeId, Utf8String)
+  | #forgedNonEscapingMask(FuncId, int, int)
+  | #escapingFrameCallable(NodeId, Utf8String)
+  | #invalidTrmcPlan(FuncId, Utf8String)
+  | #statsMismatch(Utf8String)
+  | #digestMismatch
+  | #codec(Utf8String);

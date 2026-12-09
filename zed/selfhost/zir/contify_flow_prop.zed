@@ -1,0 +1,387 @@
+//! Worklist propagation steps and the fixed-point driver of the monotone closure value-flow solver.
+//!
+//! Mirrors: crates/zed-zir/src/contify_flow.rs (`FlowState::solve`, `FlowState::propagate_value`,
+//! `FlowState::propagate_node_input`, `FlowState::propagate_else_input`,
+//! `FlowState::propagate_indirect_apply`, `FlowState::propagate_apply_callee`).
+
+import zir.contify_flow_state.{
+  FlowState,
+  flow_state_escape_if_lambda,
+  flow_state_mark_escaped,
+  flow_state_propagate_escape,
+  flow_state_set_flow,
+};
+
+import zir.contify_flow_uses.{UseGraph, ValUse, use_graph_uses_of};
+
+import zir.contify_types.{LambdaInfo, ValFlow};
+
+import zir.contify_types_ops.{lookup_lambda, rid_idx, vid_idx};
+
+import zir.ir.{Region, ValueDef, ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.validate_arena.{get_node};
+
+import ds.bitset.{bitset_remove};
+
+import ds.dense_map.{DenseMap};
+
+import intern.interner.{sym_id};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Synthetic fallback [LambdaInfo] used strictly for total bounds-checked reads.
+local default_lambda() -> LambdaInfo {
+  LambdaInfo(idx: 0, node: 0, owner_region: 0, body: 0, output_val: 0, param_count: 0, result_count: 0)
+}
+
+/// Returns parameter [k] of region [rid], or `-1` when the region or parameter does not exist.
+local region_param_at(m: ZirModule, rid: RegionId, k: int) -> ValueId {
+  empty_vs: [ValueId] = [];
+  def_region = Region(kind: #function, params: empty_vs, nodes: [], results: []);
+  if k < 0 { -1 } else { (m.regions[rid] else #outOfBounds -> def_region).params[k] else #outOfBounds -> -1 }
+}
+
+/// Merges [cur] into parameter [k] of region [rid] when that parameter exists.
+local set_param_flow(st: FlowState, m: ZirModule, rid: RegionId, k: int, cur: ValFlow) -> FlowState {
+  p = region_param_at(m, rid, k);
+  if p >= 0 then flow_state_set_flow(st, p, cur) else st
+}
+
+/// Returns the current lattice value of [v], or `#none` when out of range.
+local flow_of(st: FlowState, v: ValueId) -> ValFlow {
+  def_vf: ValFlow = #none;
+  st.val_flow[vid_idx(v)] else #outOfBounds -> def_vf
+}
+
+/// Escapes the lambda carried by every argument `inputs[1..]`.
+local escape_args(st: FlowState, inputs: [ValueId]) -> FlowState {
+  loop k {
+    initial .s = st;
+    while k + 1 < inputs.len;
+    s' = flow_state_escape_if_lambda(s, flow_of(s, inputs[k + 1] else #outOfBounds -> -1));
+  }.s
+}
+
+/// Runs both queues to a fixed point: drain the escape queue, then drain the value worklist, until both are
+/// empty.
+///
+/// Mirrors `FlowState::solve`.
+///
+/// ## Params
+/// - [st]: Seeded solver state.
+/// - [m]: Source module.
+/// - [lambdas]: Discovered lambdas.
+/// - [lambda_by_node]: Dense node-to-lambda index map.
+/// - [uses]: Use graph.
+///
+/// ## Returns
+/// Solved state.
+flow_state_solve(
+  st: FlowState,
+  m: ZirModule,
+  lambdas: [LambdaInfo],
+  lambda_by_node: DenseMap,
+  uses: UseGraph,
+) -> FlowState {
+  empty_ints: [int] = [];
+  empty_vs: [ValueId] = [];
+  def_lam = default_lambda();
+  loop {
+    initial .s = st;
+    while s.worklist.len > 0 || s.escape_queue.len > 0;
+    s_esc = loop {
+      initial .a = s;
+      while a.escape_queue.len > 0;
+      (rest, lam_idx) = a.escape_queue.pop() else #empty -> (empty_ints, -1);
+      a1 = a with { escape_queue = rest };
+      a' = flow_state_propagate_escape(a1, m, lambdas[lam_idx] else #outOfBounds -> def_lam);
+    }.a;
+    s' = loop {
+      initial .b = s_esc;
+      while b.worklist.len > 0;
+      (rest, vid) = b.worklist.pop() else #empty -> (empty_vs, -1);
+      (iq, _) = bitset_remove(b.in_queue, vid_idx(vid));
+      b1 = b with { worklist = rest, in_queue = iq };
+      cur = flow_of(b1, vid);
+      b' = flow_state_propagate_value(b1, m, lambdas, lambda_by_node, uses, vid, cur);
+    }.b;
+  }.s
+}
+
+/// Pushes the flow [cur] of value [vid] to its `#loadParam` readers and to every use site.
+///
+/// Mirrors `FlowState::propagate_value`. A lambda reaching a region result escapes; a result of a theta body
+/// at slot `k >= 1` also feeds loop parameter `k - 1`.
+///
+/// ## Params
+/// - [st]: Solver state.
+/// - [m]: Source module.
+/// - [lambdas]: Discovered lambdas.
+/// - [lambda_by_node]: Dense node-to-lambda index map.
+/// - [uses]: Use graph.
+/// - [vid]: Changed value.
+/// - [cur]: Current flow of [vid].
+///
+/// ## Returns
+/// Updated state.
+flow_state_propagate_value(
+  st: FlowState,
+  m: ZirModule,
+  lambdas: [LambdaInfo],
+  lambda_by_node: DenseMap,
+  uses: UseGraph,
+  vid: ValueId,
+  cur: ValFlow,
+) -> FlowState {
+  def_vd = ValueDef(region: 0, origin: #nodeOutput(-1, 0), name: #none);
+  (lp_region, lp_index) = match (m.values[vid_idx(vid)] else #outOfBounds -> def_vd).origin {
+    #regionParam(region, index) -> (region, index),
+    #nodeOutput(_, _) -> (-1, -1),
+  };
+  empty_lp: [(ValueId, int)] = [];
+  lps = if lp_region < 0 then empty_lp else uses.load_params[rid_idx(lp_region)]
+    else #outOfBounds -> empty_lp;
+  st1 = loop k {
+    initial .s = st;
+    while k < lps.len;
+    (out_vid, lp_idx) = lps[k] else #outOfBounds -> (-1, -1);
+    if lp_idx == lp_index {
+      s' = flow_state_set_flow(s, out_vid, cur);
+    };
+  }.s;
+  (u_start, u_end) = use_graph_uses_of(uses, vid);
+  def_use: ValUse = #regionResult(-1, 0);
+  loop k {
+    initial .s = st1;
+    while u_start + k < u_end;
+    s' = match uses.uses[u_start + k] else #outOfBounds -> def_use {
+      #regionResult(region, slot) -> {
+        s1 = flow_state_escape_if_lambda(s, cur);
+        is_theta = match (m.regions[region]
+          else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: [])).kind {
+          #thetaBody -> true,
+          (#function
+          | #lambda
+          | #gammaBranch
+          | #parBoolBranch
+          | #parForkBranch
+          | #dagChunk
+          | #elseBody
+          | #elseHandler) -> false,
+        };
+        if slot >= 1 && is_theta then set_param_flow(s1, m, region, slot - 1, cur) else s1
+      },
+      #nodeInput(node, slot) -> flow_state_propagate_node_input(
+        s,
+        m,
+        lambdas,
+        lambda_by_node,
+        node,
+        slot,
+        cur,
+      ),
+    };
+  }.s
+}
+
+/// Pushes the flow [cur] arriving at input [slot] of node [node_id] into the matching region parameter, or
+/// escapes it when the node consumes the value opaquely.
+///
+/// Mirrors `FlowState::propagate_node_input`.
+///
+/// ## Params
+/// - [st]: Solver state.
+/// - [m]: Source module.
+/// - [lambdas]: Discovered lambdas.
+/// - [lambda_by_node]: Dense node-to-lambda index map.
+/// - [node_id]: Consuming node.
+/// - [slot]: Input slot of [node_id].
+/// - [cur]: Incoming flow.
+///
+/// ## Returns
+/// Updated state.
+flow_state_propagate_node_input(
+  st: FlowState,
+  m: ZirModule,
+  lambdas: [LambdaInfo],
+  lambda_by_node: DenseMap,
+  node_id: NodeId,
+  slot: int,
+  cur: ValFlow,
+) -> FlowState {
+  match get_node(m, node_id) {
+    #err(_) -> st,
+    #ok(node) -> match node.kind {
+      #lambda(body, param_count, _) -> {
+        s1 = set_param_flow(st, m, body, param_count + slot, cur);
+        parent_escaped = match lookup_lambda(lambda_by_node, node_id) {
+          #some(parent_lam) -> s1.escaped[parent_lam] else #outOfBounds -> false,
+          #none -> false,
+        };
+        if parent_escaped then flow_state_escape_if_lambda(s1, cur) else s1
+      },
+      #gamma(branches) -> if slot == 0 { flow_state_escape_if_lambda(st, cur) } else {
+        empty_rs: [RegionId] = [];
+        brs = match zir_region_pool_slice(m, branches) { #some(rs) -> rs, #none -> empty_rs };
+        loop k {
+          initial .s = st;
+          while k < brs.len;
+          s' = set_param_flow(s, m, brs[k] else #outOfBounds -> -1, slot - 1, cur);
+        }.s
+      },
+      #theta(body) -> set_param_flow(st, m, body, slot, cur),
+      #elseHandle(body, arms, default_arm) -> flow_state_propagate_else_input(
+        st,
+        m,
+        body,
+        arms,
+        default_arm,
+        slot,
+        cur,
+      ),
+      #apply(target) -> match target {
+        #indirect -> flow_state_propagate_indirect_apply(st, m, lambdas, node_id, slot, cur),
+        #direct(_) -> flow_state_escape_if_lambda(st, cur),
+      },
+      (#constVal(_)
+      | #prim(_)
+      | #parBool(_, _, _)
+      | #parFork(_, _, _, _)
+      | #dagSchedule(_, _, _)
+      | #portCall(_, _)
+      | #loadParam(_)
+      | #returnNode) -> flow_state_escape_if_lambda(st, cur),
+    },
+  }
+}
+
+/// Pushes the flow [cur] at input [slot] of an `#elseHandle` node into the body parameter [slot] and into
+/// parameter `slot + 1` of every handler region.
+///
+/// Mirrors `FlowState::propagate_else_input`.
+///
+/// ## Params
+/// - [st]: Solver state.
+/// - [m]: Source module.
+/// - [body]: Protected body region.
+/// - [arms]: Handler arm span.
+/// - [default_arm]: Optional default handler region.
+/// - [slot]: Input slot.
+/// - [cur]: Incoming flow.
+///
+/// ## Returns
+/// Updated state.
+flow_state_propagate_else_input(
+  st: FlowState,
+  m: ZirModule,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  slot: int,
+  cur: ValFlow,
+) -> FlowState {
+  s1 = set_param_flow(st, m, body, slot, cur);
+  empty_arms: [ElseArm] = [];
+  arm_list = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_arms };
+  s2 = loop k {
+    initial .s = s1;
+    while k < arm_list.len;
+    s' = set_param_flow(
+      s,
+      m,
+      (arm_list[k] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1)).handler,
+      slot + 1,
+      cur,
+    );
+  }.s;
+  match default_arm { #some(d) -> set_param_flow(s2, m, d, slot + 1, cur), #none -> s2 }
+}
+
+/// Pushes the flow [cur] at input [slot] of an indirect `Apply`: slot `0` is the callee, any other slot is an
+/// argument bound to the matching parameter of a saturated known target.
+///
+/// Mirrors `FlowState::propagate_indirect_apply`.
+///
+/// ## Params
+/// - [st]: Solver state.
+/// - [m]: Source module.
+/// - [lambdas]: Discovered lambdas.
+/// - [node_id]: Apply node.
+/// - [slot]: Input slot.
+/// - [cur]: Incoming flow.
+///
+/// ## Returns
+/// Updated state.
+flow_state_propagate_indirect_apply(
+  st: FlowState,
+  m: ZirModule,
+  lambdas: [LambdaInfo],
+  node_id: NodeId,
+  slot: int,
+  cur: ValFlow,
+) -> FlowState {
+  empty_vs: [ValueId] = [];
+  inputs = match zir_node_inputs(m, node_id) { #some(vs) -> vs, #none -> empty_vs };
+  if inputs.len == 0 { st } else {
+    callee_flow = flow_of(st, inputs[0] else #outOfBounds -> -1);
+    if slot == 0 { flow_state_propagate_apply_callee(st, m, lambdas, inputs, callee_flow) } else {
+      match callee_flow {
+        #lambda(t_idx) -> {
+          target = lambdas[t_idx] else #outOfBounds -> default_lambda();
+          p = region_param_at(m, target.body, slot - 1);
+          if inputs.len - 1 == target.param_count && p >= 0 then flow_state_set_flow(
+            st,
+            p,
+            cur,
+          ) else flow_state_escape_if_lambda(st, cur)
+        },
+        #many -> flow_state_escape_if_lambda(st, cur),
+        #none -> st,
+      }
+    }
+  }
+}
+
+/// Handles a callee flow change at an indirect `Apply`: a known lambda with matching arity binds each
+/// argument flow to its parameter, a known lambda with wrong arity escapes with all its arguments, and an
+/// unknown callee escapes every argument.
+///
+/// Mirrors `FlowState::propagate_apply_callee`.
+///
+/// ## Params
+/// - [st]: Solver state.
+/// - [m]: Source module.
+/// - [lambdas]: Discovered lambdas.
+/// - [inputs]: Apply inputs (callee first).
+/// - [callee_flow]: Current callee flow.
+///
+/// ## Returns
+/// Updated state.
+flow_state_propagate_apply_callee(
+  st: FlowState,
+  m: ZirModule,
+  lambdas: [LambdaInfo],
+  inputs: [ValueId],
+  callee_flow: ValFlow,
+) -> FlowState {
+  match callee_flow {
+    #lambda(t_idx) -> {
+      target = lambdas[t_idx] else #outOfBounds -> default_lambda();
+      if inputs.len - 1 != target.param_count {
+        escape_args(flow_state_mark_escaped(st, t_idx), inputs)
+      } else {
+        loop k {
+          initial .s = st;
+          while k + 1 < inputs.len;
+          arg_flow = flow_of(s, inputs[k + 1] else #outOfBounds -> -1);
+          s' = set_param_flow(s, m, target.body, k, arg_flow);
+        }.s
+      }
+    },
+    #many -> escape_args(st, inputs),
+    #none -> st,
+  }
+}

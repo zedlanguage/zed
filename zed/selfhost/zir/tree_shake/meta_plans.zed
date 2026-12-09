@@ -1,0 +1,211 @@
+//! Remapping of the attached plan tables (`par_fork_plans`, `patch_plans`, `splice_plans`) during tree
+//! shaking.
+//!
+//! Mirrors: crates/zed-zir/src/tree_shake/meta.rs (remap_live_value_or_err, remap_par_fork_plans,
+//! remap_patch_plans, remap_splice_plans, remap_dynamic_patch)
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.par_fork.{ParForkPlan};
+
+import zir.patch.{DynamicPatchSpec, PatchPlan, SplicePlan};
+
+import zir.tree_shake.tables.{RemapIdRes, RemapTables, remap_func};
+
+import zir.ir_ids.{ValueId};
+
+/// Remaps [old_val] through `maps.values`, returning [unreachable_err] when the value was pruned (Rust
+/// `remap_live_value_or_err`).
+///
+/// ## Params
+/// - [old_val]: Original `ValueId`.
+/// - [maps]: Dense remap tables.
+/// - [unreachable_err]: Error returned when [old_val] is in bounds but pruned.
+///
+/// ## Returns
+/// `#ok(new_val)`, `#err(#valueOutOfBounds)` when [old_val] is out of bounds, or `#err(unreachable_err)`.
+remap_live_value_or_err(
+  old_val: ValueId,
+  maps: RemapTables,
+  unreachable_err: ZirError,
+) -> RemapIdRes = match maps.values[old_val] {
+  #outOfBounds -> #err(#valueOutOfBounds(old_val, maps.values.len)),
+  #none -> #err(unreachable_err),
+  #some(nv) -> #ok(nv),
+};
+
+/// Keeps the `ParForkPlan` entries whose node survived and remaps `node` and the optional `guard` (Rust
+/// `remap_par_fork_plans`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(par_fork_plans)` or `#err(ZirError)`.
+remap_par_fork_plans(m: ZirModule, maps: RemapTables) -> #ok([ParForkPlan]) | #err(ZirError) {
+  st = loop idx {
+    initial .out: [ParForkPlan] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while idx < m.par_fork_plans.len && match err { #none -> true, #some(_) -> false };
+    (out', err') = match m.par_fork_plans[idx] {
+      #outOfBounds -> (out, err),
+      plan -> match remap_one_par_fork(plan, idx, m.nodes.len, maps) {
+        #err(e) -> (out, #some(e)),
+        #ok(#none) -> (out, err),
+        #ok(#some(np)) -> (out.push(np), err),
+      },
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(st.out) }
+}
+
+/// Remaps one `ParForkPlan`; `#ok(#none)` means its node was pruned.
+///
+/// ## Params
+/// - [plan]: Original plan.
+/// - [idx]: Plan table index, used in the error.
+/// - [node_count]: Node count of the original module, used in the error.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(#none)`, `#ok(#some(remapped))`, or `#err(ZirError)`.
+local remap_one_par_fork(plan: ParForkPlan, idx: int, node_count: int, maps: RemapTables) -> #ok(
+  #none | #some(ParForkPlan),
+)
+  | #err(ZirError) = match maps.nodes[plan.node] {
+  #outOfBounds -> #err(#nodeOutOfBounds(plan.node, node_count)),
+  #none -> #ok(#none),
+  #some(new_node) -> match plan.guard {
+    #none -> #ok(#some(plan with { node = new_node })),
+    #some(old_g) -> {
+      unreachable: ZirError = #invalidAttachedPlan(
+        "par_fork_plan",
+        idx,
+        "ParForkPlan guard value is unreachable",
+      );
+      match remap_live_value_or_err(old_g, maps, unreachable) {
+        #err(e) -> #err(e),
+        #ok(ng) -> #ok(#some(plan with { node = new_node, guard = #some(ng) })),
+      }
+    },
+  },
+};
+
+/// Keeps every `PatchPlan`, remapping its dynamic delta and dropping plans whose dynamic values were all
+/// pruned (Rust `remap_patch_plans`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(patch_plans)` or `#err(ZirError)`.
+remap_patch_plans(m: ZirModule, maps: RemapTables) -> #ok([PatchPlan]) | #err(ZirError) {
+  st = loop idx {
+    initial .out: [PatchPlan] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while idx < m.patch_plans.len && match err { #none -> true, #some(_) -> false };
+    (out', err') = match m.patch_plans[idx] {
+      #outOfBounds -> (out, err),
+      plan -> match plan.dynamic_delta {
+        #none -> (out.push(plan), err),
+        #some(spec) -> match remap_dynamic_patch("patch_plan", idx, spec, maps) {
+          #err(e) -> (out, #some(e)),
+          #ok(#none) -> (out, err),
+          #ok(#some(ns)) -> (out.push(plan with { dynamic_delta = #some(ns) }), err),
+        },
+      },
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(st.out) }
+}
+
+/// Keeps every `SplicePlan`, remapping its inner dynamic delta and dropping plans whose dynamic values were
+/// all pruned (Rust `remap_splice_plans`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(splice_plans)` or `#err(ZirError)`.
+remap_splice_plans(m: ZirModule, maps: RemapTables) -> #ok([SplicePlan]) | #err(ZirError) {
+  st = loop idx {
+    initial .out: [SplicePlan] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while idx < m.splice_plans.len && match err { #none -> true, #some(_) -> false };
+    (out', err') = match m.splice_plans[idx] {
+      #outOfBounds -> (out, err),
+      plan -> match plan.inner.dynamic_delta {
+        #none -> (out.push(plan), err),
+        #some(spec) -> match remap_dynamic_patch("splice_plan", idx, spec, maps) {
+          #err(e) -> (out, #some(e)),
+          #ok(#none) -> (out, err),
+          #ok(#some(ns)) -> (out.push(SplicePlan(inner: plan.inner with { dynamic_delta = #some(ns) })), err),
+        },
+      },
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(st.out) }
+}
+
+/// Remaps one `DynamicPatchSpec`, failing closed when live and pruned values are mixed (Rust
+/// `remap_dynamic_patch`).
+///
+/// ## Params
+/// - [kind]: `"patch_plan"` or `"splice_plan"`, used in the error.
+/// - [index]: Plan table index, used in the error.
+/// - [spec]: Dynamic delta specification.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(#none)` when every referenced value was pruned, `#ok(#some(remapped))` when all are live, or
+/// `#err(ZirError)`.
+local remap_dynamic_patch(kind: Utf8String, index: int, spec: DynamicPatchSpec, maps: RemapTables) -> #ok(
+  #none | #some(DynamicPatchSpec),
+)
+  | #err(ZirError) {
+  dm = maps.values[spec.delta_src] else #outOfBounds -> #none;
+  bm = match spec.base_version_edge { #none -> #none, #some(v) -> maps.values[v] else #outOfBounds -> #none };
+  pm = match spec.post_version_edge { #none -> #none, #some(v) -> maps.values[v] else #outOfBounds -> #none };
+  any_live = match dm { #some(_) -> true, #none -> false }
+    || match bm { #some(_) -> true, #none -> false }
+    || match pm { #some(_) -> true, #none -> false };
+  // A present edge that maps to nothing is a split between live and pruned values.
+  base_ok = match spec.base_version_edge {
+    #none -> true,
+    #some(_) -> match bm { #some(_) -> true, #none -> false },
+  };
+  post_ok = match spec.post_version_edge {
+    #none -> true,
+    #some(_) -> match pm { #some(_) -> true, #none -> false },
+  };
+  split_err: ZirError = #invalidAttachedPlan(kind, index, "dynamic patch mixes live and unreachable values");
+  if !any_live { #ok(#none) } else {
+    match dm {
+      #none -> #err(split_err),
+      #some(new_delta) -> if !base_ok || !post_ok { #err(split_err) } else {
+        lam_res: #ok(#none | #some(int)) | #err(ZirError) = match spec.update_lambda {
+          #none -> #ok(#none),
+          #some(fid) -> match remap_func(maps, fid) { #err(e) -> #err(e), #ok(nf) -> #ok(#some(nf)) },
+        };
+        match lam_res {
+          #err(e) -> #err(e),
+          #ok(new_lam) -> #ok(
+            #some(
+              spec with {
+                delta_src = new_delta,
+                update_lambda = new_lam,
+                base_version_edge = bm,
+                post_version_edge = pm,
+              },
+            ),
+          ),
+        }
+      },
+    }
+  }
+}

@@ -1,0 +1,289 @@
+//! Shared overlay records and the eager-miss / deferred-key dispatch emitters for `FunctionOverride` overlay
+//! lowering (`zed/selfhost/zir/patch_lower/fn_overlay_tree.zed`).
+//!
+//! Mirrors `OverlayFacts`, `EditSlice`, `emit_overlay_miss_branch`, `emit_deferred_branch_body`, and
+//! `emit_deferred_tree` in `crates/zed-zir/src/patch_lower/fn_overlay.rs` 1-to-1; split out of
+//! `fn_overlay.zed` to keep each file under the size limit.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower/fn_overlay.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.patch.{PatchEditSpec};
+
+import zir.theta_lower.{pure_bool_fact, pure_int_fact};
+
+import zir.patch_lower.fn_emit.{
+  FnEmitter,
+  fe_create_region,
+  fe_emit_gamma,
+  fe_emit_int,
+  fe_emit_node,
+  fe_emit_prim,
+  fe_set_results,
+};
+
+import zir.patch_lower.fn_folds.{FnFoldOut, fold_fn_edits};
+
+import zir.patch_lower.types.{LowerAtoms};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+/// Derived ZIR [EdgeFact] bundle shared across `FunctionOverride` overlay lowering.
+///
+/// ## Fields
+/// - [key_f]: pure constant-cost key [EdgeFact].
+/// - [val_f]: element value (plus unpruned failure atoms) [EdgeFact].
+/// - [opt_pair_f]: `(bool, val)` optional-result tuple [EdgeFact].
+/// - [fn_f]: callable function/closure `key -> (bool, val)` [EdgeFact].
+/// - [eager_map_f]: eager override `Map(key, (bool, val))` [EdgeFact].
+/// - [def_idx_f]: deferred group index `Map(key, int)` [EdgeFact].
+struct OverlayFacts {
+  key_f: EdgeFact,
+  val_f: EdgeFact,
+  opt_pair_f: EdgeFact,
+  fn_f: EdgeFact,
+  eager_map_f: EdgeFact,
+  def_idx_f: EdgeFact,
+}
+
+/// Half-open slice `[start..end)` into `plan.edits` naming one deferred key group.
+///
+/// ## Fields
+/// - [start]: inclusive start index in `plan.edits`.
+/// - [end]: exclusive end index in `plan.edits`.
+struct EditSlice { start: int, end: int }
+
+/// Result bundle threading [FnEmitter], [LowerAtoms], [StringInterner], and one handle.
+///
+/// ## Fields
+/// - [em]: updated [FnEmitter].
+/// - [atoms]: updated [LowerAtoms].
+/// - [interner]: updated [StringInterner].
+/// - [val]: emitted `ValueId` or `RegionId`.
+struct OverlayValOut { em: FnEmitter, atoms: LowerAtoms, interner: StringInterner, val: int }
+
+/// Emits the eager-miss branch calling `base_fn(key)` via `#indirect` `Apply` and dispatching deferred keys
+/// through `def_idx_map`.
+///
+/// ## Params
+/// - [em]: active [FnEmitter].
+/// - [reg]: miss `GammaBranch` `RegionId`.
+/// - [pm]: parameter `ValueId`s `[key, base_fn, eager_map, def_idx_map]`.
+/// - [edits]: plan edit array.
+/// - [deferred_groups]: deferred [EditSlice] table.
+/// - [facts]: derived [OverlayFacts].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// [OverlayValOut] carrying the `(bool, val)` result `ValueId`.
+emit_overlay_miss_branch(
+  em: FnEmitter,
+  reg: int,
+  pm: [int],
+  edits: [PatchEditSpec],
+  deferred_groups: [EditSlice],
+  facts: OverlayFacts,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  sp: Span,
+) -> OverlayValOut {
+  pm0 = pm[0] else #outOfBounds -> 0;
+  pm1 = pm[1] else #outOfBounds -> 0;
+  pm3 = pm[3] else #outOfBounds -> 0;
+  // Call `base_fn(key)` lazily through `ApplyTarget::#indirect`.
+  em1, bp_outs = fe_emit_node(em, reg, #apply(#indirect), [pm1, pm0], [facts.opt_pair_f], sp);
+  base_pair = bp_outs[0] else #outOfBounds -> 0;
+  if deferred_groups.len == 0 { OverlayValOut(em: em1, atoms:, interner:, val: base_pair) } else {
+    em2, in_def = fe_emit_prim(em1, reg, #mapContains, [pm3, pm0], pure_bool_fact(), sp);
+    d_specs: [ParamSpec] = [
+      param_spec_new(facts.key_f),
+      param_spec_new(facts.def_idx_f),
+      param_spec_new(facts.opt_pair_f),
+    ];
+    // Untouched key branch (`false`): forward `base_fn(key)` verbatim.
+    em3, br_untouched, pu = fe_create_region(em2, #gammaBranch, d_specs);
+    em4 = fe_set_results(em3, br_untouched, [pu[2] else #outOfBounds -> 0]);
+    // Deferred key branch (`true`): dispatch its `O(log D)` edit-tree fold.
+    em5, br_def, pd = fe_create_region(em4, #gammaBranch, d_specs);
+    def_out = emit_deferred_branch_body(em5, br_def, pd, edits, deferred_groups, facts, atoms, interner, sp);
+    em6 = fe_set_results(def_out.em, br_def, [def_out.val]);
+    em7, outs = fe_emit_gamma(
+      em6,
+      reg,
+      in_def,
+      [pm0, pm3, base_pair],
+      [br_untouched, br_def],
+      [facts.opt_pair_f],
+      sp,
+    );
+    OverlayValOut(
+      em: em7,
+      atoms: def_out.atoms,
+      interner: def_out.interner,
+      val: outs[0] else #outOfBounds -> base_pair,
+    )
+  }
+}
+
+/// Unpacks `(b_pres, b_val)` from `base_fn(key)`, dispatches [emit_deferred_tree], and repacks `(fp, fv)`
+/// into an `(bool, val)` tuple.
+///
+/// ## Params
+/// - [em]: active [FnEmitter].
+/// - [br_def]: deferred `GammaBranch` `RegionId`.
+/// - [pd]: parameter `ValueId`s `[key, def_idx_map, base_pair]`.
+/// - [edits]: plan edit array.
+/// - [deferred_groups]: deferred [EditSlice] table.
+/// - [facts]: derived [OverlayFacts].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// [OverlayValOut] carrying the updated `(bool, val)` tuple `ValueId`.
+local emit_deferred_branch_body(
+  em: FnEmitter,
+  br_def: int,
+  pd: [int],
+  edits: [PatchEditSpec],
+  deferred_groups: [EditSlice],
+  facts: OverlayFacts,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  sp: Span,
+) -> OverlayValOut {
+  pd0 = pd[0] else #outOfBounds -> 0;
+  pd1 = pd[1] else #outOfBounds -> 0;
+  pd2 = pd[2] else #outOfBounds -> 0;
+  em1, g_idx = fe_emit_prim(em, br_def, #mapGet, [pd1, pd0], pure_int_fact(), sp);
+  em2, b_pres = fe_emit_prim(em1, br_def, #tupleGet(0), [pd2], pure_bool_fact(), sp);
+  em3, b_val = fe_emit_prim(em2, br_def, #tupleGet(1), [pd2], facts.val_f, sp);
+  folded = emit_deferred_tree(
+    em3,
+    br_def,
+    g_idx,
+    b_pres,
+    b_val,
+    edits,
+    deferred_groups,
+    0,
+    deferred_groups.len,
+    facts.val_f,
+    atoms,
+    interner,
+    sp,
+  );
+  em4, out_pair = fe_emit_prim(
+    folded.em,
+    br_def,
+    #tupleMake,
+    [folded.present, folded.val],
+    facts.opt_pair_f,
+    sp,
+  );
+  OverlayValOut(em: em4, atoms: folded.atoms, interner: folded.interner, val: out_pair)
+}
+
+/// Emits a balanced $O(\log D)$ binary decision tree over deferred group indices `[g_lo..g_hi)`.
+///
+/// Creates the upper branch (`g_idx >= split`) first and lower branch (`g_idx < split`) second to match
+/// `fn_overlay::emit_deferred_tree` region order 1-to-1.
+///
+/// ## Params
+/// - [em]: active [FnEmitter].
+/// - [reg]: enclosing `RegionId`.
+/// - [g_idx]: runtime deferred group index `ValueId`.
+/// - [pres]: base presence boolean `ValueId`.
+/// - [val]: base slot value `ValueId`.
+/// - [edits]: plan edit array.
+/// - [groups]: dense [EditSlice] table.
+/// - [g_lo]: inclusive group index lower bound.
+/// - [g_hi]: exclusive group index upper bound (`g_hi > g_lo`).
+/// - [val_f]: element value [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// [FnFoldOut] carrying final `(present, val)` handles.
+local emit_deferred_tree(
+  em: FnEmitter,
+  reg: int,
+  g_idx: int,
+  pres: int,
+  val: int,
+  edits: [PatchEditSpec],
+  groups: [EditSlice],
+  g_lo: int,
+  g_hi: int,
+  val_f: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  sp: Span,
+) -> FnFoldOut {
+  if g_hi - g_lo <= 1 {
+    // Leaf group: fold its canonical edit slice over `(pres, val)`.
+    sl = groups[g_lo] else #outOfBounds -> EditSlice(start: 0, end: 0);
+    fold_fn_edits(em, reg, pres, val, edits, sl.start, sl.end, val_f, atoms, interner, sp)
+  } else {
+    bool_f = pure_bool_fact();
+    int_f = pure_int_fact();
+    mid = (g_hi - g_lo) div 2;
+    split = g_lo + mid;
+    em1, mid_v = fe_emit_int(em, reg, split, sp);
+    em2, go_left = fe_emit_prim(em1, reg, #lt, [g_idx, mid_v], bool_f, sp);
+    specs: [ParamSpec] = [param_spec_new(int_f), param_spec_new(bool_f), param_spec_new(val_f)];
+    out_facts: [EdgeFact] = [bool_f, val_f];
+    // High branch (`false`, `g_idx >= split`): recurse on `[split..g_hi)`.
+    em3, br_hi, phi = fe_create_region(em2, #gammaBranch, specs);
+    r_out = emit_deferred_tree(
+      em3,
+      br_hi,
+      phi[0] else #outOfBounds -> 0,
+      phi[1] else #outOfBounds -> 0,
+      phi[2] else #outOfBounds -> 0,
+      edits,
+      groups,
+      split,
+      g_hi,
+      val_f,
+      atoms,
+      interner,
+      sp,
+    );
+    em4 = fe_set_results(r_out.em, br_hi, [r_out.present, r_out.val]);
+    // Low branch (`true`, `g_idx < split`): recurse on `[g_lo..split)`.
+    em5, br_lo, plo = fe_create_region(em4, #gammaBranch, specs);
+    l_out = emit_deferred_tree(
+      em5,
+      br_lo,
+      plo[0] else #outOfBounds -> 0,
+      plo[1] else #outOfBounds -> 0,
+      plo[2] else #outOfBounds -> 0,
+      edits,
+      groups,
+      g_lo,
+      split,
+      val_f,
+      r_out.atoms,
+      r_out.interner,
+      sp,
+    );
+    em6 = fe_set_results(l_out.em, br_lo, [l_out.present, l_out.val]);
+    em7, outs = fe_emit_gamma(em6, reg, go_left, [g_idx, pres, val], [br_hi, br_lo], out_facts, sp);
+    FnFoldOut(
+      em: em7,
+      atoms: l_out.atoms,
+      interner: l_out.interner,
+      present: outs[0] else #outOfBounds -> pres,
+      val: outs[1] else #outOfBounds -> val,
+    )
+  }
+}

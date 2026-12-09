@@ -1,0 +1,261 @@
+//! Polymorphic slot assignment for one SCC of the parametric port-state solver.
+//!
+//! Mirrors `ParametricSolver::{assign_poly_slots, mark_scc_poly_values, classify_interface_val}` of
+//! `crates/zed-zir/src/validate_ports.rs`. After the SCC is wired, each interface class that is neither
+//! fixed-state nor concrete non-state gets a polymorphic slot index; every value of the SCC in such a class
+//! is then tagged with that slot, so the linearity pass can defer duplicate-use errors to the call sites that
+//! fix the slot to a state type.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports.rs.
+
+import zir.validate_ports.state_graph.{empty_callable_info};
+
+import zir.validate_ports.types.{
+  MSG_LAM_CAP,
+  OptZirType,
+  ParametricSolver,
+  PolySlotAssign,
+  PolyViolTable,
+  PortViolation,
+  SlotClass,
+  SlotPair,
+  poly_viol_table_empty,
+  poly_viol_table_push,
+  poly_viol_table_set_if_absent,
+  solver_find,
+};
+
+import ds.id.{set_int};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{zir_node_outputs};
+
+/// Classifies the call parameters and results of every callable in [comp] and tags the SCC's polymorphic
+/// values, mirroring `ParametricSolver::assign_poly_slots`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed) (already wired for the SCC).
+/// - [comp]: Callable indices in the SCC.
+///
+/// ## Returns
+/// Pair `(updated_solver, assignment)`; the assignment holds one [SlotPair](types.zed) per member and the
+/// SCC's polymorphic violation table.
+solver_assign_poly_slots(s: ParametricSolver, comp: [int]) -> (ParametricSolver, PolySlotAssign) {
+  // A fresh stamp makes every root_poly entry from earlier SCCs stale.
+  cur_stamp = s.stamp + 1;
+  (s1, tbl, pairs) = loop ci {
+    initial cur = s with { stamp = cur_stamp };
+    initial vt = poly_viol_table_empty();
+    initial ps: [SlotPair] = [];
+    while ci < comp.len;
+    info = cur.idx.callables[get_int(comp, ci, -1)] else #outOfBounds -> empty_callable_info();
+    reg = cur.m.regions[info.body] else #outOfBounds -> default_region();
+    (c1, v1, p_slots) = classify_list(cur, reg.params, info.call_param_count, cur_stamp, vt);
+    (c2, v2, r_slots) = classify_list(c1, reg.results, info.result_count, cur_stamp, v1);
+    cur' = c2;
+    vt' = v2;
+    ps' = ps.push(SlotPair(params: p_slots, results: r_slots));
+    (cur, vt, ps)
+  };
+  (s2, tbl2) = mark_scc_poly_values(s1, comp, cur_stamp, tbl);
+  (s2, PolySlotAssign(violations: tbl2, slots: pairs))
+}
+
+/// Classifies the first `min(take, vals.len)` interface values, as `iter().take(n).map(classify)` does.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [vals]: Region parameters or results.
+/// - [take]: Number of interface slots.
+/// - [cur_stamp]: Stamp of this SCC.
+/// - [viols]: Polymorphic violation table so far.
+///
+/// ## Returns
+/// Triple `(updated_solver, updated_table, slot_classes)`.
+local classify_list(
+  s: ParametricSolver,
+  vals: [ValueId],
+  take: int,
+  cur_stamp: int,
+  viols: PolyViolTable,
+) -> (ParametricSolver, PolyViolTable, [SlotClass]) {
+  n = min(take, vals.len);
+  loop i {
+    initial cur = s;
+    initial vt = viols;
+    initial out: [SlotClass] = [];
+    while i < n;
+    (c1, v1, cls) = classify_interface_val(cur, get_int(vals, i, -1), cur_stamp, vt);
+    cur' = c1;
+    vt' = v1;
+    out' = out.push(cls);
+    (cur, vt, out)
+  }
+}
+
+/// Classifies one interface value by its union-find class, mirroring
+/// `ParametricSolver::classify_interface_val`.
+///
+/// A fixed-state class keeps its state type; a concrete non-state class is non-state; any other class gets
+/// the polymorphic slot already assigned to it in this SCC, or a new slot that inherits the class violation.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [v]: Interface `ValueId`.
+/// - [cur_stamp]: Stamp of this SCC.
+/// - [viols]: Polymorphic violation table so far.
+///
+/// ## Returns
+/// Triple `(updated_solver, updated_table, slot_class)`.
+local classify_interface_val(s: ParametricSolver, v: ValueId, cur_stamp: int, viols: PolyViolTable) -> (
+  ParametricSolver,
+  PolyViolTable,
+  SlotClass,
+) {
+  (s1, r) = solver_find(s, v);
+  if get_bool(s1.cls_fixed_state, r, false) {
+    ty: OptZirType = match s1.cls_state_ty.get(r) { #notFound -> #none, t -> #some(t) };
+    (s1, viols, #fixedState(ty))
+  } else if get_bool(s1.cls_concrete_non_state, r, false) { (s1, viols, #concreteNonState) } else if get_int(
+    s1.root_poly_stamp,
+    r,
+    0,
+  )
+    == cur_stamp {
+    // The class already has a slot in this SCC.
+    (s1, viols, #poly(get_int(s1.root_poly_slot, r, -1)))
+  } else {
+    // Open a new slot; it inherits any violation deferred on the class.
+    inherited: #none | #some(PortViolation) = match s1.cls_violation.get(r) {
+      #notFound -> #none,
+      vi -> #some(vi),
+    };
+    (vt, k) = poly_viol_table_push(viols, inherited);
+    s2 = s1 with {
+      root_poly_stamp = set_int(s1.root_poly_stamp, r, cur_stamp),
+      root_poly_slot = set_int(s1.root_poly_slot, r, k),
+    };
+    (s2, vt, #poly(k))
+  }
+}
+
+/// Tags every parameter and node output in the SCC's regions with its class's polymorphic slot, and records a
+/// `MSG_LAM_CAP` violation on each polymorphic capture parameter of an owning lambda, mirroring
+/// `ParametricSolver::mark_scc_poly_values`.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [comp]: Callable indices in the SCC.
+/// - [cur_stamp]: Stamp of this SCC.
+/// - [viols]: Polymorphic violation table.
+///
+/// ## Returns
+/// Pair `(updated_solver, updated_table)`.
+local mark_scc_poly_values(s: ParametricSolver, comp: [int], cur_stamp: int, viols: PolyViolTable) -> (
+  ParametricSolver,
+  PolyViolTable,
+) {
+  empty_r: [RegionId] = [];
+  loop ci {
+    initial cur = s;
+    initial vt = viols;
+    while ci < comp.len;
+    cid = get_int(comp, ci, -1);
+    regs: [RegionId] = cur.idx.callable_regions[cid] else #outOfBounds -> empty_r;
+    c1 = loop ri {
+      initial c = cur;
+      while ri < regs.len;
+      c' = mark_region_poly(c, get_int(regs, ri, -1), cur_stamp);
+      c
+    };
+    cur' = c1;
+    // Capture parameters must never carry a state token, so a polymorphic one is a deferred violation.
+    vt' = record_capture_viols(c1, cid, vt);
+    (cur, vt)
+  }
+}
+
+/// Tags the parameters and node outputs of region [rid] with their class's polymorphic slot.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [rid]: Region to tag.
+/// - [cur_stamp]: Stamp of this SCC.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local mark_region_poly(s: ParametricSolver, rid: RegionId, cur_stamp: int) -> ParametricSolver {
+  empty_v: [ValueId] = [];
+  reg = s.m.regions[rid] else #outOfBounds -> default_region();
+  s1 = loop pi {
+    initial cur = s;
+    while pi < reg.params.len;
+    cur' = mark_poly_val(cur, get_int(reg.params, pi, -1), cur_stamp);
+    cur
+  };
+  loop ni {
+    initial cur = s1;
+    while ni < reg.nodes.len;
+    outs: [ValueId] = match zir_node_outputs(cur.m, get_int(reg.nodes, ni, -1)) {
+      #some(xs) -> xs,
+      #none -> empty_v,
+    };
+    cur' = loop oi {
+      initial c = cur;
+      while oi < outs.len;
+      c' = mark_poly_val(c, get_int(outs, oi, -1), cur_stamp);
+      c
+    };
+    cur
+  }
+}
+
+/// Sets `val_poly_slot[v]` when [v]'s class holds a slot assigned in this SCC.
+///
+/// ## Params
+/// - [s]: Owned [ParametricSolver](types.zed).
+/// - [v]: Target `ValueId`.
+/// - [cur_stamp]: Stamp of this SCC.
+///
+/// ## Returns
+/// Updated [ParametricSolver](types.zed).
+local mark_poly_val(s: ParametricSolver, v: ValueId, cur_stamp: int) -> ParametricSolver {
+  (s1, r) = solver_find(s, v);
+  if get_int(s1.root_poly_stamp, r, 0) == cur_stamp {
+    s1 with { val_poly_slot = set_int(s1.val_poly_slot, v, get_int(s1.root_poly_slot, r, -1)) }
+  } else { s1 }
+}
+
+/// Records `MSG_LAM_CAP` on the polymorphic slot of each capture parameter of callable [cid] when the
+/// callable is a lambda body.
+///
+/// ## Params
+/// - [s]: Solver after slot tagging.
+/// - [cid]: Callable index.
+/// - [viols]: Polymorphic violation table.
+///
+/// ## Returns
+/// Updated [PolyViolTable](types.zed).
+local record_capture_viols(s: ParametricSolver, cid: int, viols: PolyViolTable) -> PolyViolTable {
+  info = s.idx.callables[cid] else #outOfBounds -> empty_callable_info();
+  lam_nid = match info.owner_lambda { #some(n) -> n, #none -> -1 };
+  if lam_nid < 0 { viols } else {
+    lam_reg = (s.m.nodes[lam_nid] else #outOfBounds -> default_node()).region;
+    breg = s.m.regions[info.body] else #outOfBounds -> default_region();
+    // Capture parameters follow the call parameters.
+    n_caps = max(breg.params.len - info.call_param_count, 0);
+    loop k {
+      initial vt = viols;
+      while k < n_caps;
+      cap_pv = get_int(breg.params, info.call_param_count + k, -1);
+      viol = PortViolation(region: lam_reg, node: lam_nid, value: cap_pv, reason: MSG_LAM_CAP);
+      vt' = poly_viol_table_set_if_absent(vt, get_int(s.val_poly_slot, cap_pv, -1), viol);
+      vt
+    }
+  }
+}

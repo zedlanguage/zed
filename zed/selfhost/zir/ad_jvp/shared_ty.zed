@@ -1,0 +1,151 @@
+//! Iterative structural helpers on `ZirType` shared by the forward-mode and reverse-mode AD passes.
+//!
+//! Mirrors: crates/zed-zir/src/facts.rs (derived `PartialEq` on `ZirType`),
+//! crates/zed-zir/src/ad_jvp/carrier.rs, crates/zed-zir/src/ad_jvp/carrier_kink.rs (the frame-stack value
+//! helpers used by `tangent_zir_type`, `attach_not_diff_atom`, and `join_tangent_types`).
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import intern.interner.{SymId, sym_id};
+
+/// Pair of types queued for iterative structural comparison in [zir_type_eq].
+local struct TypePair { a: ZirType, b: ZirType }
+
+/// Pushes the pairwise elements of [xs] and [ys] (equal length) onto [stk].
+local push_type_pairs(stk: [TypePair], xs: [ZirType], ys: [ZirType]) -> [TypePair] = loop i {
+  initial .out = stk;
+  while i < xs.len;
+  a = xs[i] else #outOfBounds -> #unknown;
+  b = ys[i] else #outOfBounds -> #unknown;
+  out' = out.push(TypePair(a:, b:));
+}.out;
+
+/// Pushes the field type pairs of [fa] and [fb] onto [stk]; `false` when names or lengths differ.
+local push_record_pairs(stk: [TypePair], fa: [ZirRecordField], fb: [ZirRecordField]) -> ([TypePair], bool) {
+  if fa.len != fb.len { (stk, false) } else {
+    r = loop i {
+      initial .out = stk;
+      initial .ok = true;
+      while i < fa.len && ok;
+      a = fa[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unknown);
+      b = fb[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unknown);
+      if a.field.raw != b.field.raw {
+        ok' = false;
+      } else {
+        out' = out.push(TypePair(a: a.ty, b: b.ty));
+      };
+    };
+    (r.out, r.ok)
+  }
+}
+
+/// Returns `true` iff [ta] and [tb] are the same unit variant or carry equal symbols.
+local leaf_eq(ta: ZirType, tb: ZirType) -> bool = match ta {
+  #unknown -> match tb { #unknown -> true, _ -> false },
+  #unit -> match tb { #unit -> true, _ -> false },
+  #bool -> match tb { #bool -> true, _ -> false },
+  #int -> match tb { #int -> true, _ -> false },
+  #rat -> match tb { #rat -> true, _ -> false },
+  #f64 -> match tb { #f64 -> true, _ -> false },
+  #f32 -> match tb { #f32 -> true, _ -> false },
+  #str -> match tb { #str -> true, _ -> false },
+  #bytes -> match tb { #bytes -> true, _ -> false },
+  #atomAny -> match tb { #atomAny -> true, _ -> false },
+  #atomSym(x) -> match tb { #atomSym(y) -> x.raw == y.raw, _ -> false },
+  #state(x) -> match tb { #state(y) -> x.raw == y.raw, _ -> false },
+  _ -> false,
+};
+
+/// Compares one pair `(ta, tb)`, pushing child pairs onto [rest]; returns `(next_stack, matched)`.
+local step_type_eq(ta: ZirType, tb: ZirType, rest: [TypePair]) -> ([TypePair], bool) = match ta {
+  #array(x) -> match tb { #array(y) -> (rest.push(TypePair(a: x, b: y)), true), _ -> (rest, false) },
+  #set(x) -> match tb { #set(y) -> (rest.push(TypePair(a: x, b: y)), true), _ -> (rest, false) },
+  #range(x) -> match tb { #range(y) -> (rest.push(TypePair(a: x, b: y)), true), _ -> (rest, false) },
+  #map(ka, va) -> match tb {
+    #map(kb, vb) -> (rest.push(TypePair(a: ka, b: kb)).push(TypePair(a: va, b: vb)), true),
+    _ -> (rest, false),
+  },
+  #tuple(xs) -> match tb {
+    #tuple(ys) -> if xs.len == ys.len then (push_type_pairs(rest, xs, ys), true) else (rest, false),
+    _ -> (rest, false),
+  },
+  #union(xs) -> match tb {
+    #union(ys) -> if xs.len == ys.len then (push_type_pairs(rest, xs, ys), true) else (rest, false),
+    _ -> (rest, false),
+  },
+  #record(fa) -> match tb { #record(fb) -> push_record_pairs(rest, fa, fb), _ -> (rest, false) },
+  #func(pa, ra) -> match tb {
+    #func(pb, rb) -> if pa.len == pb.len && ra.len == rb.len {
+      (push_type_pairs(push_type_pairs(rest, pa, pb), ra, rb), true)
+    } else { (rest, false) },
+    _ -> (rest, false),
+  },
+  leaf -> (rest, leaf_eq(leaf, tb)),
+};
+
+/// Structural equality on [ZirType] matching the derived Rust `PartialEq`, using an explicit work stack.
+zir_type_eq(a: ZirType, b: ZirType) -> bool {
+  loop {
+    initial stk: [TypePair] = [TypePair(a:, b:)];
+    initial .eq = true;
+    while stk.len > 0 && eq;
+    (rest, p) = stk.pop() else #empty -> ([], TypePair(a: #unknown, b: #unknown));
+    (nxt, ok) = step_type_eq(p.a, p.b, rest);
+    stk' = nxt;
+    eq' = ok;
+  }.eq
+}
+
+/// Splits the last [count] items off [vals], returning `(prefix, tail)` in original order.
+split_tail_types(vals: [ZirType], count: int) -> ([ZirType], [ZirType]) {
+  start = if vals.len >= count then vals.len - count else 0;
+  prefix = loop i {
+    initial .out: [ZirType] = [];
+    while i < start;
+    t = vals[i] else #outOfBounds -> #unit;
+    out' = out.push(t);
+  }.out;
+  tail = loop i {
+    initial .out: [ZirType] = [];
+    while start + i < vals.len;
+    t = vals[start + i] else #outOfBounds -> #unit;
+    out' = out.push(t);
+  }.out;
+  (prefix, tail)
+}
+
+/// Zips field names [names] with types [tys] into record fields.
+zip_rec_fields(names: [SymId], tys: [ZirType]) -> [ZirRecordField] {
+  n = if names.len <= tys.len then names.len else tys.len;
+  loop i {
+    initial .out: [ZirRecordField] = [];
+    while i < n;
+    field = names[i] else #outOfBounds -> sym_id(0);
+    ty = tys[i] else #outOfBounds -> #unit;
+    out' = out.push(ZirRecordField(field:, ty:));
+  }.out
+}
+
+/// Returns the field names of [fields] in order.
+record_field_names(fields: [ZirRecordField]) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < fields.len;
+  f = fields[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+  out' = out.push(f.field);
+}.out;
+
+/// Appends every type in [xs] onto work stack [stk].
+push_types(stk: [ZirType], xs: [ZirType]) -> [ZirType] = loop i {
+  initial .out = stk;
+  while i < xs.len;
+  t = xs[i] else #outOfBounds -> #unit;
+  out' = out.push(t);
+}.out;
+
+/// Appends every field type of [fields] onto work stack [stk].
+push_field_types(stk: [ZirType], fields: [ZirRecordField]) -> [ZirType] = loop i {
+  initial .out = stk;
+  while i < fields.len;
+  f = fields[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+  out' = out.push(f.ty);
+}.out;

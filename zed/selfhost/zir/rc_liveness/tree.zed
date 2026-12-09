@@ -1,0 +1,391 @@
+//! Binary-lifting region hierarchy and Euler-tour capture index for $O(E \log D)$ outer-reference liveness.
+//!
+//! Mirrors: crates/zed-zir/src/rc_liveness/tree.rs
+//!
+//! Mirrors `crates/zed-zir/src/rc_liveness/tree.rs` 1-to-1 in pure `SyntaxMode::DotAssign`. Strictly
+//! iterative (`O(R log R)` lifting table, `O(E log D)` capture population, `O(log deg(v))` subtree use
+//! queries) with zero native recursion and zero `RC=2` `.set` copies.
+
+import zir.ir.{ValueDef, ZirModule};
+
+import zir.rc_liveness.tree_build.{build_binary_lifting, build_euler_and_depth, collect_region_direct_uses};
+
+import zir.rc_liveness.tree_sort.{
+  ChildTrackedUses,
+  IntPair,
+  UseRegionEntry,
+  UseTriplet,
+  group_child_tracked_uses,
+  group_pairs_dense_dedup,
+  group_use_regions_dense,
+};
+
+import ds.bitset.{bitset_remove, bitset_with_capacity};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Precomputed region-tree hierarchy, binary-lifting ancestor table, Euler-tour subtree intervals, and sparse
+/// $O(E)$ direct/top/lambda capture tables.
+///
+/// ## Fields
+/// - [parent]: Direct parent region per `RegionId` (`-1` for root regions).
+/// - [depth]: Nesting depth per `RegionId` (`0` for roots).
+/// - [tin]: Inclusive Euler-tour entry timestamp per `RegionId`.
+/// - [tout]: Exclusive Euler-tour exit timestamp per `RegionId`.
+/// - [up]: Binary-lifting table `up[k][r] = 2^k`-th ancestor of `r`.
+/// - [use_regions]: Per-`ValueId` list of `(tin, rid)` uses sorted by `tin`.
+/// - [top_captures]: Per-`RegionId` sorted values defined in `parent(rid)` used in `rid`'s subtree.
+/// - [outer_live_in]: Per-`RegionId` sparse outer live-in capture list.
+struct RegionTreeIndex {
+  parent: [int],
+  depth: [int],
+  tin: [int],
+  tout: [int],
+  up: [[int]],
+  use_regions: [[UseRegionEntry]],
+  top_captures: [[ValueId]],
+  outer_live_in: [[ValueId]],
+}
+
+/// Returns the direct parent region of [rid] in [idx], or `#none` for roots.
+///
+/// ## Params
+/// - [idx]: Region tree index.
+/// - [rid]: Target region identifier.
+///
+/// ## Returns
+/// `#some(parent)` or `#none`.
+region_tree_parent_of(idx: RegionTreeIndex, rid: RegionId) -> #none | #some(RegionId) {
+  if rid < 0 || rid >= idx.parent.len { #none } else {
+    p = idx.parent[rid] else #outOfBounds -> -1;
+    if p < 0 then #none else #some(p)
+  }
+}
+
+/// Returns the nesting depth of [rid] (`0` for roots or out-of-bounds handles).
+///
+/// ## Params
+/// - [idx]: Region tree index.
+/// - [rid]: Target region identifier.
+///
+/// ## Returns
+/// Non-negative nesting depth.
+region_tree_depth_of(idx: RegionTreeIndex, rid: RegionId) -> int {
+  if rid < 0 || rid >= idx.depth.len { 0 } else { idx.depth[rid] else #outOfBounds -> 0 }
+}
+
+/// Returns the inclusive Euler-tour entry timestamp `tin` of [rid].
+///
+/// ## Params
+/// - [idx]: Region tree index.
+/// - [rid]: Target region identifier.
+///
+/// ## Returns
+/// Entry timestamp (`0` if out of bounds).
+region_tree_tin_of(idx: RegionTreeIndex, rid: RegionId) -> int {
+  if rid < 0 || rid >= idx.tin.len { 0 } else { idx.tin[rid] else #outOfBounds -> 0 }
+}
+
+/// Returns the exclusive Euler-tour exit timestamp `tout` of [rid].
+///
+/// ## Params
+/// - [idx]: Region tree index.
+/// - [rid]: Target region identifier.
+///
+/// ## Returns
+/// Exit timestamp (`0` if out of bounds).
+region_tree_tout_of(idx: RegionTreeIndex, rid: RegionId) -> int {
+  if rid < 0 || rid >= idx.tout.len { 0 } else { idx.tout[rid] else #outOfBounds -> 0 }
+}
+
+/// Returns sorted, deduplicated values defined in `parent(rid)` used inside [rid]'s subtree.
+///
+/// ## Params
+/// - [idx]: Region tree index.
+/// - [rid]: Target region identifier.
+///
+/// ## Returns
+/// Sorted `[ValueId]` list (empty if out of bounds).
+region_tree_top_captures(idx: RegionTreeIndex, rid: RegionId) -> [ValueId] {
+  empty: [ValueId] = [];
+  if rid < 0 || rid >= idx.top_captures.len { empty } else {
+    idx.top_captures[rid] else #outOfBounds -> empty
+  }
+}
+
+/// Returns sparse `outer_live_in(rid) = direct_outer(rid) U top_captures(rid) U lambda_captures(rid)`.
+///
+/// ## Params
+/// - [idx]: Region tree index.
+/// - [rid]: Target region identifier.
+///
+/// ## Returns
+/// Sorted `[ValueId]` list (empty if out of bounds).
+region_tree_outer_live_in(idx: RegionTreeIndex, rid: RegionId) -> [ValueId] {
+  empty: [ValueId] = [];
+  if rid < 0 || rid >= idx.outer_live_in.len { empty } else {
+    idx.outer_live_in[rid] else #outOfBounds -> empty
+  }
+}
+
+/// Finds the smallest index `pos` in [uses] with `uses[pos].tin >= lo` via binary search.
+///
+/// ## Params
+/// - [uses]: Use list sorted ascending by `tin`.
+/// - [lo]: Lower timestamp bound.
+///
+/// ## Returns
+/// Partition index in `0..=uses.len`.
+local lower_bound_tin(uses: [UseRegionEntry], lo: int) -> int {
+  // Standard half-open binary search over `[l, r)`.
+  def_u = UseRegionEntry(tin: 0, region: 0);
+  loop {
+    initial .l = 0;
+    initial r = uses.len;
+    while l < r;
+    mid = l + (r - l) div 2;
+    t = (uses[mid] else #outOfBounds -> def_u).tin;
+    if t < lo {
+      l' = mid + 1;
+    } else {
+      r' = mid;
+    };
+  }.l
+}
+
+/// Returns `true` iff [vid] is directly referenced anywhere inside [rid]'s subtree in strictly
+/// $O(\log \deg(\text{vid}))$ time via Euler-tour binary search.
+///
+/// ## Params
+/// - [idx]: Region tree index.
+/// - [rid]: Root of queried subtree.
+/// - [vid]: Value identifier to test.
+///
+/// ## Returns
+/// `true` iff some use of [vid] has timestamp in `[tin(rid), tout(rid))`.
+region_tree_subtree_uses(idx: RegionTreeIndex, rid: RegionId, vid: ValueId) -> bool {
+  if vid < 0 || vid >= idx.use_regions.len { false } else {
+    empty: [UseRegionEntry] = [];
+    uses = idx.use_regions[vid] else #outOfBounds -> empty;
+    lo = region_tree_tin_of(idx, rid);
+    hi = region_tree_tout_of(idx, rid);
+    pos = lower_bound_tin(uses, lo);
+    if pos >= uses.len { false } else {
+      def_u = UseRegionEntry(tin: hi, region: 0);
+      (uses[pos] else #outOfBounds -> def_u).tin < hi
+    }
+  }
+}
+
+/// Lifts [rid] up the region tree to [target_depth] (`<= depth(rid)`) in $O(\log D)$.
+///
+/// ## Params
+/// - [idx]: Region tree index.
+/// - [rid]: Starting region handle.
+/// - [target_depth]: Desired ancestor depth.
+///
+/// ## Returns
+/// Ancestor `RegionId` at [target_depth] (or [rid] when `depth(rid) <= target_depth`).
+region_tree_lift_to_depth(idx: RegionTreeIndex, rid: RegionId, target_depth: int) -> RegionId {
+  // Jump by powers of two matching set bits in `cur_d - target_depth`.
+  cur_d = region_tree_depth_of(idx, rid);
+  diff0 = if cur_d > target_depth then cur_d - target_depth else 0;
+  empty_row: [int] = [];
+  loop {
+    initial .cur = rid;
+    initial diff = diff0;
+    initial bit = 0;
+    while diff > 0 && bit < idx.up.len;
+    if bitAnd(diff, 1) != 0 {
+      row = idx.up[bit] else #outOfBounds -> empty_row;
+      cur' = row[cur] else #outOfBounds -> cur;
+    };
+    diff' = shr(diff, 1);
+    bit' = bit + 1;
+  }.cur
+}
+
+/// Maps each direct child of [rid] to the sorted, deduplicated subset of [tracked] outer values used in its
+/// subtree. For each value, the first hit in a child skips to the end of that child's Euler interval in the
+/// sorted use list.
+///
+/// ## Params
+/// - [idx]: Region tree index.
+/// - [rid]: Parent region whose direct children are queried.
+/// - [tracked]: Tracked outer values to partition across direct children.
+///
+/// ## Returns
+/// Ascending-`child` list of [ChildTrackedUses] entries.
+region_tree_collect_child_uses_for_tracked(
+  idx: RegionTreeIndex,
+  rid: RegionId,
+  tracked: [ValueId],
+) -> [ChildTrackedUses] {
+  if tracked.len == 0 { [] } else {
+    lo = region_tree_tin_of(idx, rid);
+    hi = region_tree_tout_of(idx, rid);
+    child_depth = region_tree_depth_of(idx, rid) + 1;
+    empty_u: [UseRegionEntry] = [];
+    def_u = UseRegionEntry(tin: hi, region: rid);
+    // Scan timestamps in `[lo, hi)` for each tracked value and skip past each hit child's Euler interval.
+    pairs = loop i {
+      initial .acc: [IntPair] = [];
+      while i < tracked.len;
+      vid = tracked[i] else #outOfBounds -> -1;
+      if vid >= 0 && vid < idx.use_regions.len {
+        uses = idx.use_regions[vid] else #outOfBounds -> empty_u;
+        p0 = lower_bound_tin(uses, lo);
+        acc' = loop {
+          initial pos = p0;
+          initial .out: [IntPair] = acc;
+          while pos < uses.len && (uses[pos] else #outOfBounds -> def_u).tin < hi;
+          u = (uses[pos] else #outOfBounds -> def_u).region;
+          if u != rid {
+            ch = region_tree_lift_to_depth(idx, u, child_depth);
+            out' = out.push(IntPair(a: ch, b: vid));
+            c_out = region_tree_tout_of(idx, ch);
+            next = lower_bound_tin(uses, c_out);
+            pos' = if next > pos + 1 then next else pos + 1;
+          } else {
+            pos' = pos + 1;
+          };
+        }.out;
+      };
+    }.acc;
+    group_child_tracked_uses(pairs)
+  }
+}
+
+/// Appends capture pairs for one outer value [vid] used inside region [rid] (direct outer, top-capture under
+/// `def_reg`, and enclosing `#lambda` boundaries).
+///
+/// ## Params
+/// - [base]: Partially constructed [RegionTreeIndex].
+/// - [nearest_lam]: Nearest enclosing `#lambda` region per `RegionId`.
+/// - [rid]: Use region ID.
+/// - [use_d]: Nesting depth of [rid].
+/// - [def_reg]: Defining region of [vid].
+/// - [vid]: Referenced outer value ID.
+/// - [tops]: Running `top_captures` pair accumulator.
+/// - [outers]: Running `outer_live_in` pair accumulator.
+///
+/// ## Returns
+/// Updated `(tops, outers)` pair accumulators.
+local record_outer_capture(
+  base: RegionTreeIndex,
+  nearest_lam: [int],
+  rid: RegionId,
+  use_d: int,
+  def_reg: RegionId,
+  vid: ValueId,
+  tops: [IntPair],
+  outers: [IntPair],
+) -> ([IntPair], [IntPair]) {
+  ot1 = outers.push(IntPair(a: rid, b: vid));
+  def_d = region_tree_depth_of(base, def_reg);
+  // Lift to direct child of `def_reg` for `top_captures` and `outer_live_in`.
+  (tp1, ot2) = if use_d > def_d {
+    top_ch = region_tree_lift_to_depth(base, rid, def_d + 1);
+    p_ch = base.parent[top_ch] else #outOfBounds -> -1;
+    if p_ch == def_reg {
+      (tops.push(IntPair(a: top_ch, b: vid)), ot1.push(IntPair(a: top_ch, b: vid)))
+    } else { (tops, ot1) }
+  } else { (tops, ot1) };
+  // Walk enclosing `#lambda` ancestors strictly deeper than `def_d`.
+  lam0 = nearest_lam[rid] else #outOfBounds -> -1;
+  ot3 = loop {
+    initial cur_lam = lam0;
+    initial .acc: [IntPair] = ot2;
+    while cur_lam >= 0 && region_tree_depth_of(base, cur_lam) > def_d;
+    acc' = acc.push(IntPair(a: cur_lam, b: vid));
+    pl = base.parent[cur_lam] else #outOfBounds -> -1;
+    cur_lam' = if pl >= 0 then (nearest_lam[pl] else #outOfBounds -> -1) else -1;
+  }.acc;
+  (tp1, ot3)
+}
+
+/// Populates sparse `use_regions`, `top_captures`, and `outer_live_in` tables across all regions in
+/// $O(E \log D)$ time.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [base]: Partially constructed [RegionTreeIndex] with Euler and lifting tables.
+/// - [nearest_lam]: Nearest enclosing `#lambda` region per `RegionId`.
+///
+/// ## Returns
+/// Completed [RegionTreeIndex].
+local populate_captures(m: ZirModule, base: RegionTreeIndex, nearest_lam: [int]) -> RegionTreeIndex {
+  r_count = m.regions.len;
+  v_count = m.values.len;
+  def_v: ValueDef = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  raw = loop rid {
+    initial .seen = bitset_with_capacity(v_count);
+    initial .trips: [UseTriplet] = [];
+    initial .tops: [IntPair] = [];
+    initial .outers: [IntPair] = [];
+    while rid < r_count;
+    r_tin = region_tree_tin_of(base, rid);
+    use_d = region_tree_depth_of(base, rid);
+    (s1, touched) = collect_region_direct_uses(m, rid, seen);
+    step = loop ti {
+      initial .sc = s1;
+      initial .tr: [UseTriplet] = trips;
+      initial .tp: [IntPair] = tops;
+      initial .ot: [IntPair] = outers;
+      while ti < touched.len;
+      vid = touched[ti] else #outOfBounds -> -1;
+      (sc2, _) = bitset_remove(sc, vid);
+      sc' = sc2;
+      tr' = tr.push(UseTriplet(vid:, tin: r_tin, rid:));
+      if vid >= 0 && vid < v_count {
+        vdef = m.values[vid] else #outOfBounds -> def_v;
+        if vdef.region != rid {
+          (tp2, ot2) = record_outer_capture(base, nearest_lam, rid, use_d, vdef.region, vid, tp, ot);
+          tp' = tp2;
+          ot' = ot2;
+        };
+      };
+    };
+    seen' = step.sc;
+    trips' = step.tr;
+    tops' = step.tp;
+    outers' = step.ot;
+  };
+  base with {
+    use_regions = group_use_regions_dense(raw.trips, v_count),
+    top_captures = group_pairs_dense_dedup(raw.tops, r_count),
+    outer_live_in = group_pairs_dense_dedup(raw.outers, r_count),
+  }
+}
+
+/// Builds the complete [RegionTreeIndex] (Euler tour, binary-lifting table, and sparse capture indices)
+/// iteratively in $O((R + E) \log D)$.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+/// - [region_owner]: Per-region owning structural node ID (`-1` for roots).
+/// - [child_links]: Direct child region lists per `RegionId`.
+/// - [roots]: Deterministic root region list.
+///
+/// ## Returns
+/// Populated [RegionTreeIndex].
+region_tree_build(
+  m: ZirModule,
+  region_owner: [int],
+  child_links: [[RegionId]],
+  roots: [RegionId],
+) -> RegionTreeIndex {
+  et = build_euler_and_depth(m, region_owner, child_links, roots);
+  up = build_binary_lifting(et.parent, et.depth);
+  base = RegionTreeIndex(
+    parent: et.parent,
+    depth: et.depth,
+    tin: et.tin,
+    tout: et.tout,
+    up:,
+    use_regions: [],
+    top_captures: [],
+    outer_live_in: [],
+  );
+  populate_captures(m, base, et.nearest_lam)
+}

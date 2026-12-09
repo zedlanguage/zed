@@ -1,0 +1,199 @@
+//! Scoped port-call and linear state-token rejection pre-pass for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/analyze_state.zed`).
+//!
+//! Mirrors `check_no_state_tokens` and `check_val_no_state` from `crates/zed-zir/src/ad_jvp/analyze.rs`
+//! 1-to-1, rejecting any `NodeKind::#portCall` or `ZirType::#state(port)` inside the differentiated module or
+//! reachable function slice.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/analyze.rs.
+
+import zir.ad_jvp.analyze.{collect_reachable_regions};
+
+import zir.ad_jvp.types.{ImpurePortCallErr, JvpConfig, JvpError, JvpUnitRes, OptJvpError, StateTokenErr};
+
+import zir.arr.{OptInt};
+
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.ir_ops.{IdSpan};
+
+/// Returns an empty sentinel [Region] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Empty `#function` [Region].
+local empty_reg() -> Region {
+  e: [int] = [];
+  Region(kind: #function, params: e, nodes: e, results: e)
+}
+
+/// Returns a sentinel [Node] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Synthetic `#returnNode` [Node].
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Rejects any `NodeKind::#portCall` and any linear `#state(port)` token inside [src].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/analyze.rs::check_no_state_tokens` 1-to-1: checks the entire module
+/// when [root] is `#none`, or only reachable regions from [target_funcs] plus called math helpers when [root]
+/// is `#some(_)`.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [root]: optional root `FuncId`.
+/// - [target_funcs]: differentiated target function IDs.
+/// - [config]: active [JvpConfig].
+///
+/// ## Returns
+/// `#ok(())` when pure of ports and state tokens, or `#err(JvpError)`.
+check_no_state_tokens(
+  src: ZirModule,
+  root: OptInt,
+  target_funcs: [int],
+  config: JvpConfig,
+) -> JvpUnitRes = match root {
+  #none -> check_whole_module_no_state(src),
+  #some(_) -> {
+    reachable = collect_reachable_regions(src, target_funcs, config);
+    check_reachable_regions_no_state(src, reachable)
+  },
+};
+
+/// Inspects node [nid] in [src], returning `#some(#impurePortCall)` if it is a `PortCall`.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [nid]: candidate `NodeId`.
+///
+/// ## Returns
+/// `#some(JvpError)` when [nid] is `#portCall`, else `#none`.
+local node_port_err(src: ZirModule, nid: int) -> OptJvpError = if nid >= 0 && nid < src.nodes.len {
+  n = src.nodes[nid] else #outOfBounds -> empty_node();
+  match n.kind {
+    #portCall(port, op) -> #some(#impurePortCall(ImpurePortCallErr(node: nid, port:, op:))),
+    _ -> #none,
+  }
+} else { #none };
+
+/// Inspects value [vid] in [src], returning `#some(#stateTokenNotDifferentiable)` on `#state`.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [vid]: candidate `ValueId`.
+///
+/// ## Returns
+/// `#some(JvpError)` when [vid] carries `#state(port)`, else `#none`.
+local check_val_no_state(src: ZirModule, vid: int) -> OptJvpError = match zir_edge_fact(src, vid) {
+  #none -> #none,
+  #some(fact) -> match fact.ty {
+    #state(port) -> #some(#stateTokenNotDifferentiable(StateTokenErr(value: vid, port:))),
+    _ -> #none,
+  },
+};
+
+/// Converts an [OptJvpError] into a [JvpUnitRes].
+///
+/// ## Params
+/// - [opt]: optional error.
+///
+/// ## Returns
+/// `#err(e)` when `#some(e)`, else `#ok(())`.
+local opt_err_to_res(opt: OptJvpError) -> JvpUnitRes = match opt { #none -> #ok(()), #some(e) -> #err(e) };
+
+/// Scans every node and value edge in [src] for `#portCall` or `#state(port)`.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+///
+/// ## Returns
+/// `#ok(())` or first refusal error.
+local check_whole_module_no_state(src: ZirModule) -> JvpUnitRes {
+  // First scan all nodes for explicit port calls.
+  n_err = loop nid {
+    initial .err: OptJvpError = #none;
+    while nid < src.nodes.len && match err { #none -> true, #some(_) -> false };
+    err' = node_port_err(src, nid);
+  }.err;
+  match n_err {
+    #some(e) -> #err(e),
+    #none -> {
+      // Next scan all SSA values for linear state tokens.
+      v_err = loop vid {
+        initial .err: OptJvpError = #none;
+        while vid < src.values.len && match err { #none -> true, #some(_) -> false };
+        err' = check_val_no_state(src, vid);
+      }.err;
+      opt_err_to_res(v_err)
+    },
+  }
+}
+
+/// Scans only reachable regions in [src] for `#portCall` nodes and `#state(port)` tokens.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [reachable]: boolean reachability bitmap indexed by `RegionId`.
+///
+/// ## Returns
+/// `#ok(())` or first refusal error.
+local check_reachable_regions_no_state(src: ZirModule, reachable: [bool]) -> JvpUnitRes {
+  err = loop rid {
+    initial .found: OptJvpError = #none;
+    while rid < reachable.len && match found { #none -> true, #some(_) -> false };
+    keep = reachable[rid] else #outOfBounds -> false;
+    found' = if keep && rid < src.regions.len { check_one_region_err(src, rid) } else { #none };
+  }.found;
+  opt_err_to_res(err)
+}
+
+/// Verifies a single reachable region [rid] contains no `#portCall` or `#state(port)`.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [rid]: reachable `RegionId`.
+///
+/// ## Returns
+/// First [OptJvpError] encountered, or `#none`.
+local check_one_region_err(src: ZirModule, rid: int) -> OptJvpError {
+  reg = src.regions[rid] else #outOfBounds -> empty_reg();
+  // Phase 1: check region nodes for PortCall.
+  p1 = loop i {
+    initial .err: OptJvpError = #none;
+    while i < reg.nodes.len && match err { #none -> true, #some(_) -> false };
+    nid = reg.nodes[i] else #outOfBounds -> -1;
+    err' = node_port_err(src, nid);
+  }.err;
+  match p1 {
+    #some(e) -> #some(e),
+    #none -> match check_val_slice_err(src, reg.params) {
+      #some(e) -> #some(e),
+      #none -> loop i {
+        initial .err: OptJvpError = #none;
+        while i < reg.nodes.len && match err { #none -> true, #some(_) -> false };
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+        err' = check_val_slice_err(src, outs);
+      }.err,
+    },
+  }
+}
+
+/// Scans [vids] returning the first `#state(port)` error encountered, if any.
+///
+/// ## Params
+/// - [src]: source [ZirModule].
+/// - [vids]: value handles to inspect.
+///
+/// ## Returns
+/// First [OptJvpError] encountered, or `#none`.
+local check_val_slice_err(src: ZirModule, vids: [int]) -> OptJvpError = loop i {
+  initial .err: OptJvpError = #none;
+  while i < vids.len && match err { #none -> true, #some(_) -> false };
+  vid = vids[i] else #outOfBounds -> -1;
+  err' = check_val_no_state(src, vid);
+}.err;

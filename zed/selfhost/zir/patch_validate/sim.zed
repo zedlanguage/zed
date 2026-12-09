@@ -1,0 +1,256 @@
+//! Per-key-group abstract state machine driver simulating all `patch` and `splice` edit chains in linear
+//! $O(E)$ time (`zed/selfhost/zir/patch_validate/sim.zed`).
+//!
+//! Mirrors `simulate_all_key_groups`, `check_uniform_presence`, `simulate_patch_group`, and
+//! `simulate_splice_group` from `crates/zed-zir/src/patch_validate/sim.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/patch_validate/sim.rs
+
+import zir.patch.{PatchEditSpec, PatchPlan, PatchTargetKind};
+
+import zir.patch_validate.error.{KeyPresenceErr, PatchPlanError, PatchUnitRes};
+
+import zir.patch_validate.sim_step.{
+  RequiredAtoms,
+  SimState,
+  always_failing,
+  sim_edit_sentinel,
+  sim_state_from_presence,
+  step_patch,
+  step_splice_entry,
+};
+
+/// Result of simulating all key groups in a static [PatchPlan].
+///
+/// ## Variants
+/// - [#ok]: accumulated [RequiredAtoms] across all groups.
+/// - [#err]: first static presence or always-failing error encountered.
+type SimAllRes = #ok(RequiredAtoms) | #err(PatchPlanError);
+
+/// Checks that every edit in `edits[start..end]` declares the same
+/// [PatchKeyPresence][zir.patch.PatchKeyPresence].
+///
+/// ## Params
+/// - [edits]: full edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+///
+/// ## Returns
+/// `#ok(())` when uniform, or `#err(#inconsistentKeyPresence(...))`.
+local check_uniform_presence(edits: [PatchEditSpec], start: int, end: int) -> PatchUnitRes {
+  first = edits[start] else #outOfBounds -> sim_edit_sentinel();
+  expected = first.presence;
+  st = loop {
+    initial idx = start + 1;
+    initial .failed = false;
+    initial .err: PatchPlanError = #expectedSpliceOp;
+    while idx < end && !failed;
+    cur = edits[idx] else #outOfBounds -> sim_edit_sentinel();
+    if cur.presence != expected {
+      failed' = true;
+      err' = #inconsistentKeyPresence(KeyPresenceErr(slot: cur.slot, expected:, got: cur.presence));
+    };
+    idx' = idx + 1;
+  };
+  if st.failed then #err(st.err) else #ok(())
+}
+
+/// Simulates a single keyed `patch` group `edits[start..end]` and updates [req].
+///
+/// ## Params
+/// - [target_kind]: target collection kind.
+/// - [edits]: full plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [req]: accumulated [RequiredAtoms] prior to this group.
+///
+/// ## Returns
+/// `#ok(next_req)` or `#err(PatchPlanError)`.
+local simulate_patch_group(
+  target_kind: PatchTargetKind,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  req: RequiredAtoms,
+) -> SimAllRes {
+  first = edits[start] else #outOfBounds -> sim_edit_sentinel();
+  // RankArray keys not guaranteed present may fail bounds checks at runtime.
+  oob_here = target_kind == #rankArray && (first.presence == #guaranteedAbsent || first.presence == #dynamic);
+  st = loop {
+    initial idx = start;
+    initial state: SimState = sim_state_from_presence(first.presence);
+    initial .key_exists = false;
+    initial .key_missing = false;
+    initial .key_updater_fail = false;
+    initial .failed = false;
+    initial .err: PatchPlanError = #expectedSpliceOp;
+    while idx < end && !failed;
+    edit = edits[idx] else #outOfBounds -> sim_edit_sentinel();
+    match step_patch(state, edit, key_exists, key_missing, key_updater_fail) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      #ok(out) -> {
+        state' = out.state;
+        key_exists' = out.key_exists;
+        key_missing' = out.key_missing;
+        key_updater_fail' = out.key_updater_fail;
+      },
+    };
+    idx' = idx + 1;
+  };
+  if st.failed { #err(st.err) } else {
+    next_missing = if target_kind != #rankArray then req.missing || st.key_missing else req.missing;
+    #ok(
+      RequiredAtoms(
+        exists: req.exists || st.key_exists,
+        missing: next_missing,
+        oob: req.oob || oob_here,
+        updater_failure: req.updater_failure || st.key_updater_fail,
+      ),
+    )
+  }
+}
+
+/// Returns `true` iff any edit in `edits[start..end]` is a non-`#insert` entry op.
+///
+/// ## Params
+/// - [edits]: full edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+///
+/// ## Returns
+/// `true` when at least one `#set`, `#delete`, or `#update` exists in the group.
+local group_has_entry_op(edits: [PatchEditSpec], start: int, end: int) -> bool = loop {
+  initial idx = start;
+  initial .found = false;
+  while idx < end && !found;
+  e = edits[idx] else #outOfBounds -> sim_edit_sentinel();
+  found' = e.kind != #insert;
+  idx' = idx + 1;
+}.found;
+
+/// Simulates a single `splice` group `edits[start..end]` and updates [req].
+///
+/// ## Params
+/// - [target_kind]: target collection kind (`#rankArray` or `#seq`).
+/// - [edits]: full plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [req]: accumulated [RequiredAtoms] prior to this group.
+///
+/// ## Returns
+/// `#ok(next_req)` or `#err(PatchPlanError)`.
+local simulate_splice_group(
+  target_kind: PatchTargetKind,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  req: RequiredAtoms,
+) -> SimAllRes {
+  first = edits[start] else #outOfBounds -> sim_edit_sentinel();
+  // Seq splice on a non-#end origin requires the origin key to exist in the base Seq.
+  if target_kind == #seq && !first.is_seq_end && first.presence == #guaranteedAbsent {
+    #err(always_failing(first))
+  } else {
+    miss_here = target_kind == #seq && !first.is_seq_end && first.presence == #dynamic;
+    oob_here = target_kind == #rankArray
+      && group_has_entry_op(edits, start, end)
+      && (first.presence == #guaranteedAbsent || first.presence == #dynamic);
+    st = loop {
+      initial idx = start;
+      initial state: SimState = #guaranteedPresent;
+      initial .key_updater_fail = false;
+      initial .failed = false;
+      initial .err: PatchPlanError = #expectedSpliceOp;
+      while idx < end && !failed;
+      edit = edits[idx] else #outOfBounds -> sim_edit_sentinel();
+      match step_splice_entry(state, edit, key_updater_fail) {
+        #err(e) -> {
+          failed' = true;
+          err' = e;
+        },
+        #ok(out) -> {
+          state' = out.state;
+          key_updater_fail' = out.key_updater_fail;
+        },
+      };
+      idx' = idx + 1;
+    };
+    if st.failed { #err(st.err) } else {
+      #ok(
+        RequiredAtoms(
+          exists: req.exists,
+          missing: req.missing || miss_here,
+          oob: req.oob || oob_here,
+          updater_failure: req.updater_failure || st.key_updater_fail,
+        ),
+      )
+    }
+  }
+}
+
+/// Scans forward from [start] to find the exclusive end of the contiguous key group.
+///
+/// ## Params
+/// - [edits]: sorted edit array.
+/// - [start]: inclusive group start index.
+///
+/// ## Returns
+/// Exclusive end index where `(is_seq_end, key)` changes or `edits.len` is reached.
+local find_group_end(edits: [PatchEditSpec], start: int) -> int {
+  head = edits[start] else #outOfBounds -> sim_edit_sentinel();
+  loop {
+    initial .pos = start + 1;
+    while pos < edits.len
+      && ((edits[pos] else #outOfBounds -> sim_edit_sentinel()).is_seq_end == head.is_seq_end
+        && (edits[pos] else #outOfBounds -> sim_edit_sentinel()).key == head.key);
+    pos' = pos + 1;
+  }.pos
+}
+
+/// Simulates every contiguous `(is_seq_end, key)` group in [plan] in linear $O(E)$ time.
+///
+/// ## Params
+/// - [plan]: static [PatchPlan] whose edits are already shape- and order-checked.
+///
+/// ## Returns
+/// `#ok(RequiredAtoms)` summarizing all undischarged failure atoms, or `#err(PatchPlanError)`.
+simulate_all_key_groups(plan: PatchPlan) -> SimAllRes {
+  // RankArray plans without a static length proof may fail bounds checks whenever edits are non-empty.
+  no_len = match plan.static_target_len { #none -> true, #some(_) -> false };
+  init_oob = plan.target_kind == #rankArray && no_len && plan.edits.len > 0;
+  init_req = RequiredAtoms(exists: false, missing: false, oob: init_oob, updater_failure: false);
+  st = loop {
+    initial i = 0;
+    initial .req = init_req;
+    initial .failed = false;
+    initial .err: PatchPlanError = #expectedSpliceOp;
+    while i < plan.edits.len && !failed;
+    end = find_group_end(plan.edits, i);
+    match check_uniform_presence(plan.edits, i, end) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      #ok(_) -> {
+        step_res = match plan.op_kind {
+          #patch -> simulate_patch_group(plan.target_kind, plan.edits, i, end, req),
+          #splice -> simulate_splice_group(plan.target_kind, plan.edits, i, end, req),
+        };
+        match step_res {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          #ok(next_req) -> {
+            req' = next_req;
+          },
+        };
+      },
+    };
+    i' = end;
+  };
+  if st.failed then #err(st.err) else #ok(st.req)
+}

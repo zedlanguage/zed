@@ -1,0 +1,316 @@
+//! Dual-number rules for `Pow` (dispatching constant integer, constant scalar, and general $a^b$ via `log`)
+//! (`zed/selfhost/zir/ad_jvp/pow.zed`).
+//!
+//! Mirrors `emit_pow_jvp`, `emit_pow_general`, `emit_pow_base_term`, and `emit_pow_exp_term` from
+//! `crates/zed-zir/src/ad_jvp/pow.rs` 1-to-1. Constant-exponent specializations live in
+//! `zir.ad_jvp.pow_const`.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/pow.rs.
+
+import zir.ad_jvp.arith_ops.{can_elide_zero, emit_tan_add_sub, require_diff_tan};
+
+import zir.ad_jvp.jvp_emit.{jb_emit_const_ty, jb_emit_prim_ty, jb_expect_1, jb_expect_2};
+
+import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_apply};
+
+import zir.ad_jvp.pow_const.{OptDecExp, dec_const_exponent, emit_pow_const_int, emit_pow_const_scalar};
+
+import zir.ad_jvp.shared.{
+  ScalarCarrier,
+  join_scalar_tangent_ty,
+  scalar_carrier_one_const,
+  scalar_carrier_to_zir_type,
+};
+
+import zir.ad_jvp.state.{DualOut, DualRes, JvpState, jvp_lookup_dual, jvp_lookup_primal_math_func};
+
+import zir.ad_jvp.types.{
+  JvpError,
+  MissingMathCalleeErr,
+  TangentVal,
+  UnsupportedPrimOpErr,
+  jvp_config_not_diff_atom,
+  tangent_val_is_unit,
+  tangent_val_is_zero,
+};
+
+import zir.ad_jvp.zero.{lookup_const_val, materialize_tangent};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ops.{ConstVal};
+
+import span.types.{Span};
+
+/// Fallible result returning `(JvpState, ValueId, ZirType)` or [JvpError].
+///
+/// ## Variants
+/// - [#ok]: triple `(state, term_vid, term_ty)`.
+/// - [#err]: typed [JvpError].
+local type PowTermRes = #ok((JvpState, int, ZirType)) | #err(JvpError);
+
+/// Emits dual-number `Pow(a, b)` covering constant int, constant scalar, and general $a^b$.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/pow.rs::emit_pow_jvp` 1-to-1.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_inputs]: source operand `ValueId` list.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+emit_pow_jvp(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  orig_inputs: [int],
+  span: Span,
+) -> DualRes {
+  ex = jb_expect_2(st.builder, orig_inputs, orig_nid, "Pow expects 2 inputs");
+  st1 = st with { builder = ex[0] };
+  orig_a = ex[1];
+  orig_b = ex[2];
+  da = jvp_lookup_dual(st1, orig_a);
+  db = jvp_lookup_dual(st1, orig_b);
+  match require_diff_tan(da[1], orig_nid) {
+    #err(e) -> #err(e),
+    #ok(_) -> {
+      base_ty = scalar_carrier_to_zir_type(carrier);
+      p_em = jb_emit_prim_ty(st1.builder, jvp_rid, #pow, [da[0], db[0]], base_ty, span);
+      st2 = st1 with { builder = p_em[0] };
+      py = p_em[1];
+      match lookup_const_val(st2.src, orig_b) {
+        #some(cv) -> match cv {
+          #int(n) -> emit_pow_const_int(st2, jvp_rid, orig_nid, carrier, da[0], da[1], da[2], py, n, span),
+          other_cv -> emit_pow_after_const(
+            st2,
+            jvp_rid,
+            orig_nid,
+            carrier,
+            orig_b,
+            da[0],
+            da[1],
+            da[2],
+            db[0],
+            db[1],
+            db[2],
+            py,
+            #some(other_cv),
+            span,
+          ),
+        },
+        #none -> emit_pow_after_const(
+          st2,
+          jvp_rid,
+          orig_nid,
+          carrier,
+          orig_b,
+          da[0],
+          da[1],
+          da[2],
+          db[0],
+          db[1],
+          db[2],
+          py,
+          #none,
+          span,
+        ),
+      }
+    },
+  }
+}
+
+/// Handles non-const-int exponents: rejects dynamic `#int`, specializes const scalar, or emits general.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [orig_b]: source exponent `ValueId`.
+/// - [pa]: base primal `ValueId`.
+/// - [ta]: base [TangentVal].
+/// - [ta_ty]: base tangent [ZirType].
+/// - [pb]: exponent primal `ValueId`.
+/// - [tb]: exponent [TangentVal].
+/// - [tb_ty]: exponent tangent [ZirType].
+/// - [py]: emitted primal power `ValueId`.
+/// - [opt_cv]: optional non-integer constant exponent.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+local emit_pow_after_const(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  orig_b: int,
+  pa: int,
+  ta: TangentVal,
+  ta_ty: ZirType,
+  pb: int,
+  tb: TangentVal,
+  tb_ty: ZirType,
+  py: int,
+  opt_cv: #none | #some(ConstVal),
+  span: Span,
+) -> DualRes {
+  is_dyn_int = match zir_edge_fact(st.src, orig_b) {
+    #some(f) -> match f.ty { #int -> true, _ -> false },
+    #none -> false,
+  };
+  if is_dyn_int {
+    #err(#unsupportedPrimOp(UnsupportedPrimOpErr(node: orig_nid, op: #pow)))
+  } else if tangent_val_is_zero(tb) || tangent_val_is_unit(tb) {
+    dec_opt: OptDecExp = match opt_cv { #some(cv) -> dec_const_exponent(cv, carrier), #none -> #none };
+    match dec_opt {
+      #some(pair) -> #ok(
+        emit_pow_const_scalar(st, jvp_rid, carrier, pa, pb, ta, ta_ty, py, pair[0], pair[1], span),
+      ),
+      #none -> emit_pow_general(st, jvp_rid, orig_nid, carrier, pa, ta, ta_ty, pb, tb, tb_ty, py, span),
+    }
+  } else { emit_pow_general(st, jvp_rid, orig_nid, carrier, pa, ta, ta_ty, pb, tb, tb_ty, py, span) }
+}
+
+/// Emits general power derivative $b\,a^{b-1}\,da + y\,\ln(a)\,db$.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [pa]: base primal `ValueId`.
+/// - [ta]: base [TangentVal].
+/// - [ta_ty]: base tangent [ZirType].
+/// - [pb]: exponent primal `ValueId`.
+/// - [tb]: exponent [TangentVal].
+/// - [tb_ty]: exponent tangent [ZirType].
+/// - [py]: emitted primal power `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [DualRes].
+local emit_pow_general(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  pa: int,
+  ta: TangentVal,
+  ta_ty: ZirType,
+  pb: int,
+  tb: TangentVal,
+  tb_ty: ZirType,
+  py: int,
+  span: Span,
+) -> DualRes {
+  b_res = emit_pow_base_term(st, jvp_rid, carrier, pa, pb, ta, ta_ty, span);
+  st1 = b_res[0];
+  term_a = b_res[1];
+  t1_ty = b_res[2];
+  if tangent_val_is_unit(tb) || tangent_val_is_zero(tb) && can_elide_zero(st1, carrier) {
+    #ok(DualOut(st: st1, primal: py, tan: #val(term_a), tan_ty: t1_ty))
+  } else {
+    match emit_pow_exp_term(st1, jvp_rid, orig_nid, carrier, pa, py, tb, tb_ty, span) {
+      #err(e) -> #err(e),
+      #ok(e_res) -> {
+        sum = emit_tan_add_sub(
+          e_res[0],
+          jvp_rid,
+          carrier,
+          #val(term_a),
+          t1_ty,
+          #val(e_res[1]),
+          e_res[2],
+          false,
+          span,
+        );
+        #ok(DualOut(st: sum[0], primal: py, tan: sum[1], tan_ty: sum[2]))
+      },
+    }
+  }
+}
+
+/// Emits base derivative term $b \cdot a^{b - 1} \cdot da$.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [pa]: base primal `ValueId`.
+/// - [pb]: exponent primal `ValueId`.
+/// - [ta]: base [TangentVal].
+/// - [ta_ty]: base tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(state, term_vid, term_ty)`.
+local emit_pow_base_term(
+  st: JvpState,
+  jvp_rid: int,
+  carrier: ScalarCarrier,
+  pa: int,
+  pb: int,
+  ta: TangentVal,
+  ta_ty: ZirType,
+  span: Span,
+) -> (JvpState, int, ZirType) {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  e1 = jb_emit_const_ty(st.builder, jvp_rid, scalar_carrier_one_const(carrier), base_ty, span);
+  e2 = jb_emit_prim_ty(e1[0], jvp_rid, #sub, [pb, e1[1]], base_ty, span);
+  e3 = jb_emit_prim_ty(e2[0], jvp_rid, #pow, [pa, e2[1]], base_ty, span);
+  e4 = jb_emit_prim_ty(e3[0], jvp_rid, #mul, [pb, e3[1]], base_ty, span);
+  mat = materialize_tangent(e4[0], jvp_rid, ta, ta_ty, span);
+  nd = jvp_config_not_diff_atom(st.config);
+  t1_ty = join_scalar_tangent_ty(carrier, #some(ta_ty), #none, nd);
+  e5 = jb_emit_prim_ty(mat[0], jvp_rid, #mul, [e4[1], mat[1]], t1_ty, span);
+  (st with { builder = e5[0] }, e5[1], t1_ty)
+}
+
+/// Emits exponent derivative term $y \cdot \ln(a) \cdot db$, requiring `#log` in catalog.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [jvp_rid]: target JVP `RegionId`.
+/// - [orig_nid]: source `NodeId`.
+/// - [carrier]: scalar [ScalarCarrier].
+/// - [pa]: base primal `ValueId`.
+/// - [py]: emitted primal power `ValueId`.
+/// - [tb]: exponent [TangentVal].
+/// - [tb_ty]: exponent tangent [ZirType].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [PowTermRes].
+local emit_pow_exp_term(
+  st: JvpState,
+  jvp_rid: int,
+  orig_nid: int,
+  carrier: ScalarCarrier,
+  pa: int,
+  py: int,
+  tb: TangentVal,
+  tb_ty: ZirType,
+  span: Span,
+) -> PowTermRes = match jvp_lookup_primal_math_func(st, #log) {
+  #none -> #err(#missingMathCallee(MissingMathCalleeErr(op: #log, node: orig_nid))),
+  #some(log_fid) -> {
+    base_ty = scalar_carrier_to_zir_type(carrier);
+    a_em = jb_emit_apply(st.builder, jvp_rid, #direct(log_fid), [pa], [edge_fact_typed(base_ty)], span);
+    ex = jb_expect_1(a_em[0], a_em[1], orig_nid, "log callee output");
+    m1 = jb_emit_prim_ty(ex[0], jvp_rid, #mul, [py, ex[1]], base_ty, span);
+    mat = materialize_tangent(m1[0], jvp_rid, tb, tb_ty, span);
+    nd = jvp_config_not_diff_atom(st.config);
+    t2_ty = join_scalar_tangent_ty(carrier, #some(tb_ty), #none, nd);
+    m2 = jb_emit_prim_ty(mat[0], jvp_rid, #mul, [m1[1], mat[1]], t2_ty, span);
+    #ok((st with { builder = m2[0] }, m2[1], t2_ty))
+  },
+};

@@ -1,0 +1,331 @@
+//! Typed error definitions for static share analysis and plan verification.
+//!
+//! Mirrors: crates/zed-zir/src/share_error.rs
+//!
+//! Also holds `share_roots_validate` (Rust `ShareRoots::validate` in `share.rs`), because it returns
+//! [ShareError] and `zir.share` cannot import this unit back without an import cycle.
+
+import zir.error.{ZirError};
+
+import zir.error_show.{zir_error_show};
+
+import hash.digest.{Digest};
+
+import zir.ir.{ZirModule, func_id_show, node_id_show, region_id_show, value_id_show};
+
+import zir.share.{PromoteKind, PromoteSite, ShareRoots, share_id_set_sorted};
+
+import num.error.{int_dec_str};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Payload for [ShareError] `#invalidRoot`.
+///
+/// ## Fields
+/// - [kind]: Name of the offending root set.
+/// - [index]: Raw handle index.
+/// - [bound]: Module table length.
+struct InvalidRootErr { kind: Utf8String, index: int, bound: int }
+
+/// Payload for [ShareError] `#planSizeMismatch`.
+///
+/// ## Fields
+/// - [table]: Plan table name.
+/// - [expected]: Expected module arena length.
+/// - [got]: Actual plan table length.
+struct PlanSizeErr { table: Utf8String, expected: int, got: int }
+
+/// Payload for [ShareError] `#regionParallelMismatch`.
+///
+/// ## Fields
+/// - [region]: Offending region.
+/// - [expected]: Expected parallel reachability.
+/// - [got]: Actual flag in the plan.
+struct RegionParallelErr { region: RegionId, expected: bool, got: bool }
+
+/// Payload for [ShareError] `#unpromotedEscape`.
+///
+/// ## Fields
+/// - [region]: Region where the escape occurs.
+/// - [node]: Optional node at the escape site.
+/// - [value]: Escaping value illegally marked `#local`.
+/// - [reason]: Description of the violated boundary.
+struct EscapeErr { region: RegionId, node: #none | #some(NodeId), value: ValueId, reason: Utf8String }
+
+/// Payload for [ShareError] `#containerShareMismatch`.
+///
+/// ## Fields
+/// - [node]: Container or projection primitive node.
+/// - [slot]: Aliasing operand slot index.
+/// - [input]: Input value.
+/// - [output]: Output value.
+struct ContainerShareErr { node: NodeId, slot: int, input: ValueId, output: ValueId }
+
+/// Payload for [ShareError] `#closureShareMismatch`.
+///
+/// ## Fields
+/// - [node]: `Lambda` or indirect `Apply` node.
+/// - [lhs]: First value in the mismatched pair.
+/// - [rhs]: Second value in the mismatched pair.
+/// - [reason]: Description of the violated closure invariant.
+struct ClosureShareErr { node: NodeId, lhs: ValueId, rhs: ValueId, reason: Utf8String }
+
+/// Payload for [ShareError] `#controlFlowShareMismatch`.
+///
+/// ## Fields
+/// - [node]: Structural control node.
+/// - [region]: Enclosing region.
+/// - [lhs]: Source value.
+/// - [rhs]: Target value.
+struct ControlFlowShareErr { node: NodeId, region: RegionId, lhs: ValueId, rhs: ValueId }
+
+/// Payload for [ShareError] `#callShareMismatch`.
+///
+/// ## Fields
+/// - [node]: Direct `Apply` node.
+/// - [callee]: Called function.
+/// - [caller_val]: Caller argument or output value.
+/// - [callee_val]: Callee parameter or result value.
+struct CallShareErr { node: NodeId, callee: FuncId, caller_val: ValueId, callee_val: ValueId }
+
+/// Typed error returned by share analysis and share-plan verification.
+///
+/// ## Variants
+/// - [#invalidZir]: Underlying module failed structural validation.
+/// - [#invalidRoot]: A handle in [ShareRoots](share.zed) is out of bounds for the module.
+/// - [#planSizeMismatch]: A dense plan map does not match the module's arena length.
+/// - [#regionParallelMismatch]: A `region_parallel` flag disagrees with parallel scope reachability.
+/// - [#unpromotedEscape]: A `#local` value escaped into a shared seed, parallel boundary, or port channel.
+/// - [#containerShareMismatch]: A container constructor, update, or projection disagrees on share mode.
+/// - [#closureShareMismatch]: A closure or indirect `Apply` disagrees on capture/param/result mode.
+/// - [#controlFlowShareMismatch]: A `Gamma`, `Theta`, `ElseHandle`, or `LoadParam` edge disagrees.
+/// - [#callShareMismatch]: A direct `Apply` disagrees with the callee's param or result mode.
+/// - [#funcSummaryMismatch]: A function summary disagrees with its body or parallel reachability (function,
+///   reason).
+/// - [#missingPromoteSite]: A required atomic promotion site is missing from `promote_to_atomic`.
+/// - [#invalidPromoteSite]: A `promote_to_atomic` entry is unsorted, duplicated, or invalid (site, reason).
+/// - [#digestMismatch]: `plan.digest` does not match the recomputed digest (expected, found).
+type ShareError = #invalidZir(ZirError)
+  | #invalidRoot(InvalidRootErr)
+  | #planSizeMismatch(PlanSizeErr)
+  | #regionParallelMismatch(RegionParallelErr)
+  | #unpromotedEscape(EscapeErr)
+  | #containerShareMismatch(ContainerShareErr)
+  | #closureShareMismatch(ClosureShareErr)
+  | #controlFlowShareMismatch(ControlFlowShareErr)
+  | #callShareMismatch(CallShareErr)
+  | #funcSummaryMismatch(FuncId, Utf8String)
+  | #missingPromoteSite(PromoteSite)
+  | #invalidPromoteSite(PromoteSite, Utf8String)
+  | #digestMismatch(Digest, Digest);
+
+/// Renders a `bool` the way Rust's `Display` does.
+///
+/// ## Params
+/// - [b]: Flag to render.
+///
+/// ## Returns
+/// `"true"` or `"false"`.
+local bool_text(b: bool) -> Utf8String = if b then "true" else "false";
+
+/// Renders an optional node handle the way Rust's `{:?}` prints `Option<NodeId>`.
+///
+/// ## Params
+/// - [node]: Optional node.
+///
+/// ## Returns
+/// `"Some(NodeId(n))"` or `"None"`.
+local opt_node_debug(node: #none | #some(NodeId)) -> Utf8String = match node {
+  #some(n) -> "Some(NodeId(" ++ int_dec_str(n) ++ "))",
+  #none -> "None",
+};
+
+/// Renders a [PromoteKind](share.zed) the way Rust's derived `Debug` prints it.
+///
+/// ## Params
+/// - [k]: Promotion kind.
+///
+/// ## Returns
+/// The Rust variant name.
+local promote_kind_debug(k: PromoteKind) -> Utf8String = match k {
+  #parallelRegionEntry -> "ParallelRegionEntry",
+  #parallelNodeInput -> "ParallelNodeInput",
+  #parallelFuncArg -> "ParallelFuncArg",
+  #sharedLambdaCapture -> "SharedLambdaCapture",
+  #portChannelEscape -> "PortChannelEscape",
+};
+
+/// Renders a [PromoteSite](share.zed) the way Rust's derived `Debug` prints it.
+///
+/// ## Params
+/// - [s]: Promotion site.
+///
+/// ## Returns
+/// `PromoteSite { region: RegionId(..), node: .., slot: .., value: ValueId(..), kind: .. }`.
+promote_site_debug(s: PromoteSite) -> Utf8String = "PromoteSite { region: RegionId("
+  ++ int_dec_str(s.region)
+  ++ "), node: "
+  ++ opt_node_debug(s.node)
+  ++ ", slot: "
+  ++ int_dec_str(s.slot)
+  ++ ", value: ValueId("
+  ++ int_dec_str(s.value)
+  ++ "), kind: "
+  ++ promote_kind_debug(s.kind)
+  ++ " }";
+
+/// Renders a [ShareError] with the same text as the Rust `Display` implementation.
+///
+/// ## Params
+/// - [err]: Error to render.
+///
+/// ## Returns
+/// Human-readable message.
+format_share_error(err: ShareError) -> Utf8String = match err {
+  #invalidZir(e) -> "ZIR module failed structural validation: " ++ zir_error_show(e),
+  #invalidRoot(e) -> "invalid share root "
+    ++ e.kind
+    ++ "("
+    ++ int_dec_str(e.index)
+    ++ ") exceeds bound "
+    ++ int_dec_str(e.bound),
+  #planSizeMismatch(e) -> "share plan table `"
+    ++ e.table
+    ++ "` length "
+    ++ int_dec_str(e.got)
+    ++ " does not match expected "
+    ++ int_dec_str(e.expected),
+  #regionParallelMismatch(e) -> "region_parallel mismatch for "
+    ++ region_id_show(e.region)
+    ++ ": expected "
+    ++ bool_text(e.expected)
+    ++ ", found "
+    ++ bool_text(e.got),
+  #unpromotedEscape(e) -> "unpromoted Local value "
+    ++ value_id_show(e.value)
+    ++ " escapes at "
+    ++ e.reason
+    ++ " (region "
+    ++ region_id_show(e.region)
+    ++ ", node "
+    ++ opt_node_debug(e.node)
+    ++ ")",
+  #containerShareMismatch(e) -> container_mismatch_text(e),
+  #closureShareMismatch(e) -> "closure share mismatch at node "
+    ++ node_id_show(e.node)
+    ++ ": "
+    ++ value_id_show(e.lhs)
+    ++ " vs "
+    ++ value_id_show(e.rhs)
+    ++ " ("
+    ++ e.reason
+    ++ ")",
+  #controlFlowShareMismatch(e) -> control_flow_mismatch_text(e),
+  #callShareMismatch(e) -> call_mismatch_text(e),
+  #funcSummaryMismatch(func, reason) -> "function summary mismatch for "
+    ++ func_id_show(func)
+    ++ ": "
+    ++ reason,
+  #missingPromoteSite(site) -> "missing required promote_to_atomic site: " ++ promote_site_debug(site),
+  #invalidPromoteSite(site, reason) -> "invalid promote_to_atomic entry ("
+    ++ reason
+    ++ "): "
+    ++ promote_site_debug(site),
+  #digestMismatch(expected, found) -> "share plan digest mismatch: expected "
+    ++ expected.to_hex
+    ++ ", found "
+    ++ found.to_hex,
+};
+
+/// Renders the `#containerShareMismatch` text of [format_share_error].
+///
+/// ## Params
+/// - [e]: Error payload.
+///
+/// ## Returns
+/// Human-readable message.
+local container_mismatch_text(e: ContainerShareErr) -> Utf8String = "container share mismatch at node "
+  ++ node_id_show(e.node)
+  ++ " (slot "
+  ++ int_dec_str(e.slot)
+  ++ "): input "
+  ++ value_id_show(e.input)
+  ++ " vs output "
+  ++ value_id_show(e.output);
+
+/// Renders the `#controlFlowShareMismatch` text of [format_share_error].
+///
+/// ## Params
+/// - [e]: Error payload.
+///
+/// ## Returns
+/// Human-readable message.
+local control_flow_mismatch_text(
+  e: ControlFlowShareErr,
+) -> Utf8String = "control-flow share mismatch at node "
+  ++ node_id_show(e.node)
+  ++ " in region "
+  ++ region_id_show(e.region)
+  ++ ": "
+  ++ value_id_show(e.lhs)
+  ++ " vs "
+  ++ value_id_show(e.rhs);
+
+/// Renders the `#callShareMismatch` text of [format_share_error].
+///
+/// ## Params
+/// - [e]: Error payload.
+///
+/// ## Returns
+/// Human-readable message.
+local call_mismatch_text(e: CallShareErr) -> Utf8String = "call share mismatch at node "
+  ++ node_id_show(e.node)
+  ++ " calling "
+  ++ func_id_show(e.callee)
+  ++ ": "
+  ++ value_id_show(e.caller_val)
+  ++ " vs "
+  ++ value_id_show(e.callee_val);
+
+/// Returns the first handle in [ids] outside `[0, bound)`.
+///
+/// ## Params
+/// - [ids]: Root handle list.
+/// - [bound]: Module arena length.
+///
+/// ## Returns
+/// `#some(handle)` for the first out-of-bounds handle in list order, or `#none`.
+local first_out_of_bounds(ids: [int], bound: int) -> #none | #some(int) = loop i {
+  initial found: #none | #some(int) = #none;
+  while i < ids.len && match found { #none -> true, #some(_) -> false };
+  id = ids[i] else #outOfBounds -> 0;
+  if id < 0 || id >= bound {
+    found' = #some(id);
+  };
+  found
+};
+
+/// Validates that every handle referenced in [r] is in bounds for [m] (Rust `ShareRoots::validate`).
+///
+/// ## Params
+/// - [r]: Share roots to validate.
+/// - [m]: Owning `ZirModule`.
+///
+/// ## Returns
+/// `#ok`, or `#err(#invalidRoot(..))` naming the first offending root set and handle.
+share_roots_validate(r: ShareRoots, m: ZirModule) -> #ok | #err(ShareError) {
+  // The root sets are checked in the same order as the Rust code: regions, nodes, funcs, values.
+  match first_out_of_bounds(share_id_set_sorted(r.parallel_regions), m.regions.len) {
+    #some(i) -> #err(#invalidRoot(InvalidRootErr(kind: "parallel_region", index: i, bound: m.regions.len))),
+    #none -> match first_out_of_bounds(share_id_set_sorted(r.parallel_nodes), m.nodes.len) {
+      #some(i) -> #err(#invalidRoot(InvalidRootErr(kind: "parallel_node", index: i, bound: m.nodes.len))),
+      #none -> match first_out_of_bounds(share_id_set_sorted(r.parallel_funcs), m.funcs.len) {
+        #some(i) -> #err(#invalidRoot(InvalidRootErr(kind: "parallel_func", index: i, bound: m.funcs.len))),
+        #none -> match first_out_of_bounds(share_id_set_sorted(r.shared_values), m.values.len) {
+          #some(i) -> #err(#invalidRoot(InvalidRootErr(kind: "shared_value", index: i, bound: m.values.len))),
+          #none -> #ok,
+        },
+      },
+    },
+  }
+}

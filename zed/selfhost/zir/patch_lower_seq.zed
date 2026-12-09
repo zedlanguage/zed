@@ -1,0 +1,490 @@
+//! Faithful $O(E)$ RVSDG lowering for origin-keyed `Seq` `patch` and atomic-wave `splice`
+//! (`zed/selfhost/zir/patch_lower_seq.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_lower_seq.rs` 1-to-1: tracks deleted ranks out-of-band via
+//! `Map(Int, Bool)` so arbitrary user atom values round-trip losslessly, and delegates `lower_seq_splice`
+//! cleanly to [zir.patch_lower.seq_splice] so every file stays strictly under 500 LOC.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower_seq.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.patch.{PatchEditSpec, PatchPlan};
+
+import zir.theta_lower.{
+  ZirAppender,
+  atom_fact,
+  pure_bool_fact,
+  pure_int_fact,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma,
+  appender_emit_gamma_one,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.fn_folds_seq.{emit_seq_entry_update_at_rank};
+
+import zir.patch_lower.seq_splice.{lower_seq_splice_impl};
+
+import zir.patch_lower.slot_folds.{fold_slot_edits_zir};
+
+import zir.patch_lower.types.{LowerAtoms, deleted_ranks_fact, elem_val_fact, seq_index_fact, seq_pair_fact};
+
+import zir.patch_lower_seq_loops.{build_origin_index_theta, compact_deleted_seq_theta};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+/// Result bundle for `emit_seq_patch_group` threading sequence patch state.
+///
+/// ## Fields
+/// - [app]: updated [ZirAppender].
+/// - [atoms]: updated [LowerAtoms].
+/// - [interner]: updated [StringInterner].
+/// - [entries]: updated entry array `ValueId`.
+/// - [deleted_ranks]: updated out-of-band `Map(Int, Bool)` `ValueId`.
+/// - [appends]: updated appended-entries array `ValueId`.
+local struct SeqPatchGroupOut {
+  app: ZirAppender,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  entries: int,
+  deleted_ranks: int,
+  appends: int,
+}
+
+/// Result bundle for branch-building helpers returning one `RegionId`.
+///
+/// ## Fields
+/// - [app]: updated [ZirAppender].
+/// - [atoms]: updated [LowerAtoms].
+/// - [interner]: updated [StringInterner].
+/// - [region]: constructed `GammaBranch` `RegionId`.
+local struct SeqBranchOut { app: ZirAppender, atoms: LowerAtoms, interner: StringInterner, region: int }
+
+/// Returns a sentinel [PatchEditSpec] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Default [PatchEditSpec] used as a bounds-check fallback value.
+local seq_patch_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Scans forward from [start] for the exclusive end of the [key] group and detects `#delete`.
+///
+/// ## Params
+/// - [edits]: canonical ascending edit array.
+/// - [start]: inclusive group start index.
+/// - [key]: target origin key.
+///
+/// ## Returns
+/// Pair `(group_end, saw_delete)`.
+local seq_patch_group_scan(edits: [PatchEditSpec], start: int, key: int) -> (int, bool) {
+  res = loop {
+    initial .j = start;
+    initial .saw_del = false;
+    while j < edits.len && (edits[j] else #outOfBounds -> seq_patch_edit_sentinel()).key == key;
+    if (edits[j] else #outOfBounds -> seq_patch_edit_sentinel()).kind == #delete {
+      saw_del' = true;
+    };
+    j' = j + 1;
+  };
+  (res.j, res.saw_del)
+}
+
+/// Lowers an origin-keyed `Seq` `patch` plan into [body].
+///
+/// Indexes existing origin keys via [build_origin_index_theta], dispatches each key group via
+/// `emit_seq_patch_group` (updating existing ranks in-place or appending absent keys onto `appends`),
+/// compacts deleted ranks via [compact_deleted_seq_theta] when any `#delete` occurs, and concatenates
+/// `appends` at the end.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [body]: enclosing driver body `RegionId`.
+/// - [target]: source `(origin_key, val)` array `ValueId`.
+/// - [plan]: validated `Seq` patch [PatchPlan].
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, patched_seq_val)`.
+lower_seq_patch(
+  a: ZirAppender,
+  body: int,
+  target: int,
+  plan: PatchPlan,
+  coll_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) {
+  if plan.edits.len == 0 { (a, atoms, interner, target) } else {
+    span = plan.span;
+    val_fact = elem_val_fact(plan, atoms);
+    pair_fact = seq_pair_fact(plan, val_fact);
+    idx_fact = seq_index_fact(plan);
+    del_fact = deleted_ranks_fact();
+    a1, idx_map = build_origin_index_theta(a, body, target, coll_fact, pair_fact, idx_fact, span);
+    a2, del0 = appender_emit_prim(a1, body, #mapMake, [], del_fact, span);
+    a3, app0 = appender_emit_prim(a2, body, #arrayMake, [], coll_fact, span);
+    // Sweep canonical key groups in ascending origin-key order.
+    st = loop {
+      initial i = 0;
+      initial .cur_a = a3;
+      initial .cur_atoms = atoms;
+      initial .cur_int = interner;
+      initial .cur_entries = target;
+      initial .cur_del = del0;
+      initial .cur_app = app0;
+      initial .has_delete = false;
+      while i < plan.edits.len;
+      key = (plan.edits[i] else #outOfBounds -> seq_patch_edit_sentinel()).key;
+      end, saw_del = seq_patch_group_scan(plan.edits, i, key);
+      if saw_del {
+        has_delete' = true;
+      };
+      grp = emit_seq_patch_group(
+        cur_a,
+        body,
+        cur_entries,
+        cur_del,
+        cur_app,
+        idx_map,
+        key,
+        plan.edits,
+        i,
+        end,
+        coll_fact,
+        del_fact,
+        pair_fact,
+        val_fact,
+        idx_fact,
+        cur_atoms,
+        cur_int,
+        span,
+      );
+      cur_a' = grp.app;
+      cur_atoms' = grp.atoms;
+      cur_int' = grp.interner;
+      cur_entries' = grp.entries;
+      cur_del' = grp.deleted_ranks;
+      cur_app' = grp.appends;
+      i' = end;
+    };
+    // Compact deleted ranks only if at least one `#delete` edit was present.
+    a_kept, kept = if st.has_delete {
+      compact_deleted_seq_theta(
+        st.cur_a,
+        body,
+        st.cur_entries,
+        st.cur_del,
+        coll_fact,
+        del_fact,
+        pair_fact,
+        span,
+      )
+    } else { (st.cur_a, st.cur_entries) };
+    a_fin, out = appender_emit_prim(a_kept, body, #arrayConcat, [kept, st.cur_app], coll_fact, span);
+    (a_fin, st.cur_atoms, st.cur_int, out)
+  }
+}
+
+/// Emits the presence-dispatch `Gamma` for one origin-key group `edits[start..end]`.
+///
+/// Probes `idx_map` via `MapContains`: absent keys fold into `appends` via [emit_seq_patch_absent_branch],
+/// while present keys update or mark their rank via [emit_seq_patch_present_branch].
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur_entries]: current entry array `ValueId`.
+/// - [deleted_ranks]: out-of-band `Map(Int, Bool)` `ValueId`.
+/// - [appends]: current appended-entries array `ValueId`.
+/// - [idx_map]: `origin_key -> rank` map `ValueId`.
+/// - [key]: constant origin key of this group.
+/// - [edits]: plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [del_fact]: deleted-ranks map [EdgeFact].
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [idx_fact]: origin-to-rank index map [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [SeqPatchGroupOut] holding updated `(entries, deleted_ranks, appends)` and builder state.
+local emit_seq_patch_group(
+  a: ZirAppender,
+  reg: int,
+  cur_entries: int,
+  deleted_ranks: int,
+  appends: int,
+  idx_map: int,
+  key: int,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  coll_fact: EdgeFact,
+  del_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  val_fact: EdgeFact,
+  idx_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  span: Span,
+) -> SeqPatchGroupOut {
+  a1, key_v = appender_emit_int(a, reg, key, span);
+  a2, has = appender_emit_prim(a1, reg, #mapContains, [idx_map, key_v], pure_bool_fact(), span);
+  specs: [ParamSpec] = [
+    param_spec_new(coll_fact),
+    param_spec_new(del_fact),
+    param_spec_new(coll_fact),
+    param_spec_new(idx_fact),
+    param_spec_new(pure_int_fact()),
+  ];
+  out_facts: [EdgeFact] = [coll_fact, del_fact, coll_fact];
+  abs_out = emit_seq_patch_absent_branch(
+    a2,
+    specs,
+    edits,
+    start,
+    end,
+    coll_fact,
+    pair_fact,
+    val_fact,
+    atoms,
+    interner,
+    span,
+  );
+  pres_out = emit_seq_patch_present_branch(
+    abs_out.app,
+    specs,
+    edits,
+    start,
+    end,
+    coll_fact,
+    del_fact,
+    pair_fact,
+    val_fact,
+    abs_out.atoms,
+    abs_out.interner,
+    span,
+  );
+  a3, outs = appender_emit_gamma(
+    pres_out.app,
+    reg,
+    has,
+    [cur_entries, deleted_ranks, appends, idx_map, key_v],
+    [abs_out.region, pres_out.region],
+    out_facts,
+    span,
+  );
+  SeqPatchGroupOut(
+    app: a3,
+    atoms: pres_out.atoms,
+    interner: pres_out.interner,
+    entries: outs[0] else #outOfBounds -> cur_entries,
+    deleted_ranks: outs[1] else #outOfBounds -> deleted_ranks,
+    appends: outs[2] else #outOfBounds -> appends,
+  )
+}
+
+/// Builds the absent-key `GammaBranch` for `Seq` `patch`: folds edits from `(false, #missing)` and pushes
+/// `(key, fv)` onto `appends` iff `fp` is `true`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [specs]: branch parameter specifications `[entries, deleted_ranks, appends, idx_map, key]`.
+/// - [edits]: plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [SeqBranchOut] carrying the absent-branch `RegionId`.
+local emit_seq_patch_absent_branch(
+  a: ZirAppender,
+  specs: [ParamSpec],
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  coll_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  val_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  span: Span,
+) -> SeqBranchOut {
+  a1, br_abs, pa = appender_create_region(a, #gammaBranch, specs);
+  pa0 = pa[0] else #outOfBounds -> 0;
+  pa1 = pa[1] else #outOfBounds -> 0;
+  pa2 = pa[2] else #outOfBounds -> 0;
+  pa4 = pa[4] else #outOfBounds -> 0;
+  // Seed absent slot with `(false, #missing)` and fold edits in rank order.
+  a2, init_f = appender_emit_const(a1, br_abs, #bool(false), pure_bool_fact(), span);
+  a3, init_m = appender_emit_const(a2, br_abs, #atom(atoms.missing), atom_fact(atoms.missing), span);
+  folded = fold_slot_edits_zir(
+    a3,
+    br_abs,
+    init_f,
+    init_m,
+    edits,
+    start,
+    end,
+    val_fact,
+    atoms,
+    interner,
+    span,
+  );
+  app_specs: [ParamSpec] = [
+    param_spec_new(coll_fact),
+    param_spec_new(pure_int_fact()),
+    param_spec_new(val_fact),
+  ];
+  // Absent result branch (`false`): do not append.
+  a4, br_skip, ps = appender_create_region(folded.app, #gammaBranch, app_specs);
+  a5 = appender_set_region_results(a4, br_skip, [ps[0] else #outOfBounds -> 0]);
+  // Present/failed result branch (`true`): push `(key, fv)` onto `appends`.
+  a6, br_push, pp = appender_create_region(a5, #gammaBranch, app_specs);
+  pp0 = pp[0] else #outOfBounds -> 0;
+  pp1 = pp[1] else #outOfBounds -> 0;
+  pp2 = pp[2] else #outOfBounds -> 0;
+  a7, tup = appender_emit_prim(a6, br_push, #tupleMake, [pp1, pp2], pair_fact, span);
+  a8, pushed = appender_emit_prim(a7, br_push, #arrayPush, [pp0, tup], coll_fact, span);
+  a9 = appender_set_region_results(a8, br_push, [pushed]);
+  a10, next_app = appender_emit_gamma_one(
+    a9,
+    br_abs,
+    folded.present,
+    [pa2, pa4, folded.val],
+    [br_skip, br_push],
+    coll_fact,
+    pa2,
+    span,
+  );
+  a11 = appender_set_region_results(a10, br_abs, [pa0, pa1, next_app]);
+  SeqBranchOut(app: a11, atoms: folded.atoms, interner: folded.interner, region: br_abs)
+}
+
+/// Builds the present-key `GammaBranch` for `Seq` `patch`: fetches `rank = idx_map[key]` and delegates to
+/// [emit_seq_entry_update_at_rank].
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [specs]: branch parameter specifications `[entries, deleted_ranks, appends, idx_map, key]`.
+/// - [edits]: plan edit array.
+/// - [start]: inclusive group start index.
+/// - [end]: exclusive group end index.
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [del_fact]: deleted-ranks map [EdgeFact].
+/// - [pair_fact]: entry tuple [EdgeFact].
+/// - [val_fact]: element [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [SeqBranchOut] carrying the present-branch `RegionId`.
+local emit_seq_patch_present_branch(
+  a: ZirAppender,
+  specs: [ParamSpec],
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  coll_fact: EdgeFact,
+  del_fact: EdgeFact,
+  pair_fact: EdgeFact,
+  val_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  span: Span,
+) -> SeqBranchOut {
+  a1, br_pres, pr = appender_create_region(a, #gammaBranch, specs);
+  pr0 = pr[0] else #outOfBounds -> 0;
+  pr1 = pr[1] else #outOfBounds -> 0;
+  pr2 = pr[2] else #outOfBounds -> 0;
+  pr3 = pr[3] else #outOfBounds -> 0;
+  pr4 = pr[4] else #outOfBounds -> 0;
+  a2, rank = appender_emit_prim(a1, br_pres, #mapGet, [pr3, pr4], pure_int_fact(), span);
+  upd = emit_seq_entry_update_at_rank(
+    a2,
+    br_pres,
+    pr0,
+    pr1,
+    rank,
+    pr4,
+    edits,
+    start,
+    end,
+    coll_fact,
+    del_fact,
+    pair_fact,
+    val_fact,
+    atoms,
+    interner,
+    span,
+  );
+  a3 = appender_set_region_results(upd.app, br_pres, [upd.entries, upd.deleted_ranks, pr2]);
+  SeqBranchOut(app: a3, atoms: upd.atoms, interner: upd.interner, region: br_pres)
+}
+
+/// Lowers an origin-keyed `Seq` atomic-wave `splice` plan into [body].
+///
+/// Delegates to [lower_seq_splice_impl] in [zir.patch_lower.seq_splice] so `patch_lower_seq.zed` exposes both
+/// `Seq` entry points while staying under 500 LOC.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [body]: enclosing driver body `RegionId`.
+/// - [target]: source `(origin_key, val)` array `ValueId`.
+/// - [plan]: validated `Seq` splice [PatchPlan].
+/// - [coll_fact]: sequence array [EdgeFact].
+/// - [out_fact]: driver return [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, result_val)`.
+lower_seq_splice(
+  a: ZirAppender,
+  body: int,
+  target: int,
+  plan: PatchPlan,
+  coll_fact: EdgeFact,
+  out_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) = lower_seq_splice_impl(
+  a,
+  body,
+  target,
+  plan,
+  coll_fact,
+  out_fact,
+  atoms,
+  interner,
+);

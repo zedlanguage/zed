@@ -1,0 +1,423 @@
+//! Fluet-Weeks dominator contification analysis, fixed-point closing loop, and Tarjan SCC decomposition with
+//! host-region LCA placement.
+//!
+//! Mirrors: crates/zed-zir/src/contify_dom.rs (`plan_contification`, `empty_plan`,
+//! `apply_fluet_weeks_dominators`, `compute_sccs_and_places`). Dominators come from `ds.dom` and strongly
+//! connected components from `ds.scc`.
+
+import zir.contify_dom_checks.{
+  compute_root_anchors,
+  mark_unknown_callee_args_escaped,
+  propagate_closing_refinement,
+  validate_group_scopes,
+};
+
+import zir.contify_plan.{build_planned_contify};
+
+import zir.contify_state_check.{reject_unsafe_state_groups};
+
+import zir.contify_types.{
+  ContifyPlan,
+  FlowAnalysis,
+  LambdaInfo,
+  OptRegionId,
+  OptSkipReason,
+  PlannedContify,
+  SccSummary,
+  TailCallSite,
+  contify_stats_default,
+};
+
+import zir.contify_types_ops.{idx_u32, region_hierarchy_dominates, region_hierarchy_lca};
+
+import zir.error.{ZirError};
+
+import zir.ir.{FuncDef, ZirModule};
+
+import ds.dense_map.{dense_map_with_capacity};
+
+import ds.dom.{dom_compute};
+
+import ds.graph.{
+  DiGraph,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id.{NodeId, fill_bools, fill_ints, node_id, set_bool, set_int};
+
+import ds.scc.{tarjan_scc};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{sort_ints};
+
+import intern.interner.{sym_id};
+
+/// Helper returning `true` iff [opt] is `#none`.
+local opt_skip_is_none(opt: OptSkipReason) -> bool {
+  match opt { #none -> true, _ -> false }
+}
+
+/// Counts how many entries in [sk] are `#some(_)`.
+local count_skipped(sk: [OptSkipReason]) -> int {
+  def_sr: OptSkipReason = #none;
+  loop i {
+    initial .cnt = 0;
+    while i < sk.len;
+    if !opt_skip_is_none(sk[i] else #outOfBounds -> def_sr) {
+      cnt' = cnt + 1;
+    };
+  }.cnt
+}
+
+/// Updates slot [idx] of `[OptSkipReason]` in place.
+local set_skip(xs: [OptSkipReason], idx: int, val: OptSkipReason) -> [OptSkipReason] {
+  empty_sk: [OptSkipReason] = [];
+  if idx < 0 || idx >= xs.len { xs } else { xs.set(idx, val) else #outOfBounds -> empty_sk }
+}
+
+/// Returns `true` iff vertex [u] has a self-edge `u -> u` in [g].
+local has_self_loop(g: DiGraph, u: int) -> bool {
+  succ = digraph_successors(g, node_id(u));
+  loop i {
+    initial .found = false;
+    while i < succ.len && !found;
+    if (succ[i] else #outOfBounds -> node_id(-1)).raw == u {
+      found' = true;
+    };
+  }.found
+}
+
+/// Builds an empty [PlannedContify] when the module contains zero local lambdas.
+///
+/// Mirrors `contify_dom::empty_plan`.
+local empty_plan(m: ZirModule, flow: FlowAnalysis) -> PlannedContify {
+  PlannedContify(
+    plan: ContifyPlan(
+      entries: [],
+      by_node: dense_map_with_capacity(m.nodes.len),
+      scc_count: 0,
+      stats: contify_stats_default(),
+    ),
+    flow:,
+    real_param_slots: [],
+    member_group: [],
+    region_host_group: dense_map_with_capacity(m.regions.len),
+    groups: [],
+  )
+}
+
+/// Builds the Fluet-Weeks continuation graph `G_cont`: vertex `0` is the root, `1 + f` is function `f`, and
+/// `1 + f_count + l` is lambda `l`.
+///
+/// ## Params
+/// - [f_count]: Number of top-level functions.
+/// - [flow]: Stage 1 flow analysis.
+/// - [skip_reason]: Current skip-reason table.
+///
+/// ## Returns
+/// Continuation graph with root edges to every function and every kept lambda, plus tail-call edges.
+local build_cont_graph(f_count: int, flow: FlowAnalysis, skip_reason: [OptSkipReason]) -> DiGraph {
+  l_count = flow.lambdas.len;
+  root = node_id(0);
+  gb1 = loop f {
+    initial .gb = digraph_builder_with_nodes(1 + f_count + l_count);
+    while f < f_count;
+    gb' = digraph_builder_add_edge(gb, root, node_id(1 + f));
+  }.gb;
+  def_sr: OptSkipReason = #none;
+  gb2 = loop l {
+    initial .gb = gb1;
+    while l < skip_reason.len;
+    if !opt_skip_is_none(skip_reason[l] else #outOfBounds -> def_sr) {
+      gb' = digraph_builder_add_edge(gb, root, node_id(1 + f_count + l));
+    };
+  }.gb;
+  def_call: TailCallSite = TailCallSite(apply_node: 0, region: 0, caller: #func(0), target: 0);
+  gb3 = loop i {
+    initial .gb = gb2;
+    while i < flow.tail_calls.len;
+    c = flow.tail_calls[i] else #outOfBounds -> def_call;
+    src = match c.caller { #func(fid) -> 1 + fid, #lambda(cid) -> 1 + f_count + cid };
+    gb' = digraph_builder_add_edge(gb, node_id(src), node_id(1 + f_count + c.target));
+  }.gb;
+  digraph_builder_build(gb3)
+}
+
+/// Returns `true` when the body of continuation-graph anchor [anchor] lexically dominates [lam]'s owner
+/// region.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [flow]: Stage 1 flow analysis.
+/// - [lam]: Candidate lambda.
+/// - [anchor]: Anchor vertex (`1..=f_count` for functions, larger for lambdas).
+///
+/// ## Returns
+/// `#ok(true)` when the host body exists and dominates, `#ok(false)` otherwise, or a capacity error.
+local anchor_host_dominates(m: ZirModule, flow: FlowAnalysis, lam: LambdaInfo, anchor: int) -> #ok(bool)
+  | #err(ZirError) {
+  f_count = m.funcs.len;
+  if anchor <= f_count {
+    match idx_u32(anchor - 1, "funcs") {
+      #err(e) -> #err(e),
+      fid -> if fid >= 0 && fid < m.funcs.len {
+        def_fn: FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+        hr = (m.funcs[fid] else #outOfBounds -> def_fn).body;
+        #ok(region_hierarchy_dominates(flow.hierarchy, hr, lam.owner_region))
+      } else { #ok(false) },
+    }
+  } else {
+    h_idx = anchor - 1 - f_count;
+    if h_idx >= 0 && h_idx < flow.lambdas.len {
+      hr = (flow.lambdas[h_idx] else #outOfBounds -> lam).body;
+      #ok(region_hierarchy_dominates(flow.hierarchy, hr, lam.owner_region))
+    } else { #ok(false) }
+  }
+}
+
+/// Evaluates dominators on the Fluet-Weeks continuation graph `G_cont` (ICFP 2001, §3.3) and disqualifies
+/// uncalled, multi-continuation, and scope-conflicting lambdas.
+///
+/// Mirrors `contify_dom::apply_fluet_weeks_dominators`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [flow]: Stage 1 flow analysis.
+/// - [skip_reason]: Current skip-reason table.
+///
+/// ## Returns
+/// Updated skip-reason table, or `#err(ZirError)` on capacity overflow.
+local apply_fluet_weeks_dominators(
+  m: ZirModule,
+  flow: FlowAnalysis,
+  skip_reason: [OptSkipReason],
+) -> [OptSkipReason] | #err(ZirError) {
+  f_count = m.funcs.len;
+  l_count = flow.lambdas.len;
+  total_v = 1 + f_count + l_count;
+  g = build_cont_graph(f_count, flow, skip_reason);
+  match dom_compute(g, node_id(0)) {
+    (#capacityOverflow(_) | #nodeOutOfBounds(_, _)) -> #err(#capacityOverflow("contification dominators")),
+    dom -> {
+      anchor_of = compute_root_anchors(dom, 0, total_v);
+      def_sr: OptSkipReason = #none;
+      def_lam: LambdaInfo = LambdaInfo(
+        idx: 0,
+        node: 0,
+        owner_region: 0,
+        body: 0,
+        output_val: 0,
+        param_count: 0,
+        result_count: 0,
+      );
+      res = loop l {
+        initial .sk = skip_reason;
+        initial .err: #none | #some(ZirError) = #none;
+        while l < l_count && match err { #none -> true, #some(_) -> false };
+        if opt_skip_is_none(sk[l] else #outOfBounds -> def_sr) {
+          v = 1 + f_count + l;
+          anchor = anchor_of[v] else #outOfBounds -> -1;
+          if anchor < 0 {
+            sk' = set_skip(sk, l, #some(#uncalled));
+          } else if anchor == v {
+            sk' = set_skip(sk, l, #some(#multipleContinuations));
+          } else {
+            lam = flow.lambdas[l] else #outOfBounds -> def_lam;
+            match anchor_host_dominates(m, flow, lam, anchor) {
+              #err(e) -> {
+                err' = #some(e);
+              },
+              #ok(ok) -> if !ok {
+                sk' = set_skip(sk, l, #some(#scopeConflict));
+              },
+            };
+          };
+        };
+      };
+      match res.err { #some(e) -> #err(e), #none -> res.sk }
+    },
+  }
+}
+
+/// Computes placement host regions for each active SCC via binary-lifting LCA over all external tail call
+/// sites entering that SCC.
+local compute_scc_place_regions(flow: FlowAnalysis, scc_of: [int], comp_count: int) -> [OptRegionId] {
+  empty_pr: [OptRegionId] = [];
+  def_pr: OptRegionId = #none;
+  def_call: TailCallSite = TailCallSite(apply_node: 0, region: 0, caller: #func(0), target: 0);
+  pr0 = loop i {
+    initial .acc: [OptRegionId] = [];
+    while i < comp_count;
+    acc' = acc.push(#none);
+  }.acc;
+  loop i {
+    initial .pr = pr0;
+    while i < flow.tail_calls.len;
+    call = flow.tail_calls[i] else #outOfBounds -> def_call;
+    comp_id = scc_of[call.target] else #outOfBounds -> -1;
+    if comp_id >= 0 {
+      internal = match call.caller {
+        #lambda(c) -> (scc_of[c] else #outOfBounds -> -1) == comp_id,
+        #func(_) -> false,
+      };
+      if !internal && comp_id < pr.len {
+        prev_opt = pr[comp_id] else #outOfBounds -> def_pr;
+        next_r = match prev_opt {
+          #none -> call.region,
+          #some(prev) -> match region_hierarchy_lca(flow.hierarchy, prev, call.region) {
+            #some(lca_r) -> lca_r,
+            #none -> prev,
+          },
+        };
+        pr' = pr.set(comp_id, #some(next_r)) else #outOfBounds -> empty_pr;
+      };
+    };
+  }.pr
+}
+
+/// Computes Tarjan SCCs over eligible tail-called lambdas and their LCA host regions.
+///
+/// Mirrors `contify_dom::compute_sccs_and_places`.
+///
+/// ## Params
+/// - [flow]: Stage 1 flow analysis.
+/// - [skip_reason]: Current skip-reason table.
+///
+/// ## Returns
+/// Tuple `(SccSummary, place_regions)` or `#err(#capacityOverflow)`.
+local compute_sccs_and_places(flow: FlowAnalysis, skip_reason: [OptSkipReason]) -> (SccSummary, [OptRegionId])
+  | #err(ZirError) {
+  l_count = flow.lambdas.len;
+  def_sr: OptSkipReason = #none;
+  def_call: TailCallSite = TailCallSite(apply_node: 0, region: 0, caller: #func(0), target: 0);
+  // Build the active lambda tail-call graph and tally per-target call counts.
+  built = loop i {
+    initial .gb = digraph_builder_with_nodes(l_count);
+    initial .tot = fill_ints(l_count, 0);
+    while i < flow.tail_calls.len;
+    c = flow.tail_calls[i] else #outOfBounds -> def_call;
+    if opt_skip_is_none(skip_reason[c.target] else #outOfBounds -> def_sr) {
+      tot' = set_int(tot, c.target, (tot[c.target] else #outOfBounds -> 0) + 1);
+      c_idx = match c.caller { #lambda(cid) -> cid, #func(_) -> -1 };
+      if c_idx >= 0 && opt_skip_is_none(skip_reason[c_idx] else #outOfBounds -> def_sr) {
+        gb' = digraph_builder_add_edge(gb, node_id(c_idx), node_id(c.target));
+      };
+    };
+  };
+  graph = digraph_builder_build(built.gb);
+  scc_res = tarjan_scc(graph);
+  empty_nodes: [NodeId] = [];
+  // Filter kept lambdas out of Tarjan components and tag cyclic SCCs.
+  comp_res = loop i {
+    initial .comps: [[int]] = [];
+    initial .scc_of = fill_ints(l_count, -1);
+    initial .in_cyc = fill_bools(l_count, false);
+    initial .failed = false;
+    initial .err_val: ZirError = #capacityOverflow("contify sccs");
+    while i < scc_res.components.len && !failed;
+    raw = scc_res.components[i] else #outOfBounds -> empty_nodes;
+    elig = loop k {
+      initial .acc: [int] = [];
+      while k < raw.len;
+      l = (raw[k] else #outOfBounds -> node_id(-1)).raw;
+      if l >= 0 && opt_skip_is_none(skip_reason[l] else #outOfBounds -> def_sr) {
+        acc' = acc.push(l);
+      };
+    }.acc;
+    if elig.len > 0 {
+      members = sort_ints(elig);
+      match idx_u32(comps.len, "contify sccs") {
+        #err(e) -> {
+          failed' = true;
+          err_val' = e;
+        },
+        comp_id -> {
+          m0 = members[0] else #outOfBounds -> 0;
+          cyclic = members.len > 1 || has_self_loop(graph, m0);
+          upd = loop k {
+            initial .so = scc_of;
+            initial .ic = in_cyc;
+            while k < members.len;
+            mid = members[k] else #outOfBounds -> 0;
+            so' = set_int(so, mid, comp_id);
+            ic' = set_bool(ic, mid, cyclic);
+          };
+          scc_of' = upd.so;
+          in_cyc' = upd.ic;
+          comps' = comps.push(members);
+        },
+      };
+    };
+  };
+  if comp_res.failed { #err(comp_res.err_val) } else {
+    places = compute_scc_place_regions(flow, comp_res.scc_of, comp_res.comps.len);
+    summary = SccSummary(
+      scc_of: comp_res.scc_of,
+      components: comp_res.comps,
+      in_cycle: comp_res.in_cyc,
+      total_calls: built.tot,
+    );
+    (summary, places)
+  }
+}
+
+/// Computes the complete dominator-based contification plan for [m].
+///
+/// Iterates Fluet-Weeks dominator anchor analysis, monotone closing refinement, Tarjan SCC + LCA placement,
+/// lexical scope validation, and port-state group checks to a monotone fixed point (at most `|lambdas| + 1`
+/// iterations). Mirrors `contify_dom::plan_contification`.
+///
+/// ## Params
+/// - [m]: Validated source module.
+/// - [flow]: Stage 1 flow analysis.
+///
+/// ## Returns
+/// Complete [PlannedContify], or `#err(ZirError)`.
+plan_contification(m: ZirModule, flow: FlowAnalysis) -> PlannedContify | #err(ZirError) {
+  if flow.lambdas.len == 0 { empty_plan(m, flow) } else {
+    sk0 = mark_unknown_callee_args_escaped(m, flow, flow.skip_reason);
+    def_scc = SccSummary(scc_of: [], components: [], in_cycle: [], total_calls: []);
+    fin = loop {
+      initial .sk = sk0;
+      initial .done = false;
+      initial .failed = false;
+      initial .err_val: ZirError = #capacityOverflow("contify");
+      initial .last_scc = def_scc;
+      initial .last_places: [OptRegionId] = [];
+      while !done && !failed;
+      match apply_fluet_weeks_dominators(m, flow, sk) {
+        #err(e) -> {
+          failed' = true;
+          err_val' = e;
+        },
+        sk_dom -> {
+          after_dom = count_skipped(sk_dom);
+          sk_cls = propagate_closing_refinement(m, flow, sk_dom);
+          match compute_sccs_and_places(flow, sk_cls) {
+            #err(e) -> {
+              failed' = true;
+              err_val' = e;
+            },
+            (scc_info, place_regions) -> {
+              (sk_sc, scope_rej) = validate_group_scopes(m, flow, scc_info, place_regions, sk_cls);
+              (sk_st, state_rej) = reject_unsafe_state_groups(m, flow, scc_info, place_regions, sk_sc);
+              sk' = sk_st;
+              last_scc' = scc_info;
+              last_places' = place_regions;
+              if !scope_rej && !state_rej && count_skipped(sk_st) == after_dom {
+                done' = true;
+              };
+            },
+          };
+        },
+      };
+    };
+    if fin.failed { #err(fin.err_val) } else {
+      build_planned_contify(m, flow, fin.sk, fin.last_scc, fin.last_places)
+    }
+  }
+}

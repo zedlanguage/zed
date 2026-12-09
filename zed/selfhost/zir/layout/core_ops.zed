@@ -1,0 +1,336 @@
+//! Mirrors: crates/zed-zir/src/layout.rs
+//!
+//! Axis-order constructors, cosize, validation, canonical digest, and display for [ZirLayout].
+//!
+//! Mirrors `ZirLayout::{row_major, col_major, from_axis_order, cosize, validate, digest}`, the private
+//! `hash_dim` helper, and `fmt::Display for ZirLayout` from `crates/zed-zir/src/layout.rs` in pure
+//! `SyntaxMode::DotAssign`. These live apart from `zir.layout.core` because they depend on `witness` and
+//! `cosize`, which themselves import `core`; keeping them here keeps the `zir.layout` module graph acyclic.
+
+import zir.hash_facts_core.{hash_int};
+
+import zir.layout.core.{ZirLayout, zir_layout_new};
+
+import zir.layout.cosize.{compute_cosize_from_leaves};
+
+import zir.layout.dim.{LayoutDim, layout_dim_one, layout_dim_show};
+
+import zir.layout.dim_arith.{layout_dim_mul};
+
+import zir.layout.error.{LayoutError};
+
+import zir.layout.eval.{FlatLeaf, flatten_leaves};
+
+import zir.layout.mode.{LayoutMode, OptSymId, layout_mode_tuple};
+
+import zir.layout.swizzle.{swizzle_spec_show};
+
+import zir.layout.witness.{validate_layout_structure, verify_leaves_injective};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import num.error.{int_dec_str};
+
+/// Domain tag written first into every layout digest (`LAYOUT_HASH_DOMAIN_TAG`).
+local layout_hash_domain_tag() -> Utf8String {
+  "zed.zir.layout.v1"
+}
+
+/// Computes the codomain span `1 + Σ (shape_i - 1) * stride_i` of [layout] (`0` on empty domains).
+///
+/// ## Params
+/// - [layout]: Layout descriptor.
+///
+/// ## Returns
+/// Exact cosize as a [LayoutDim].
+///
+/// ## Fails
+/// - `#err(LayoutError)` when a symbolic term cannot be summed exactly.
+zir_layout_cosize(layout: ZirLayout) -> LayoutDim | #err(LayoutError) {
+  compute_cosize_from_leaves(flatten_leaves(layout.mode))
+}
+
+/// Constructs a row-major layout: the rightmost axis is contiguous (`stride = 1`) and outer axes stride by
+/// the product of inner extents.
+///
+/// ## Params
+/// - [dims]: Per-axis extents.
+/// - [names]: Per-axis optional names (same length as [dims]).
+///
+/// ## Returns
+/// Flat [ZirLayout] with axis order `[0, 1, ..., rank - 1]`.
+///
+/// ## Fails
+/// - `#err(LayoutError)` exactly as [zir_layout_from_axis_order].
+zir_layout_row_major(dims: [LayoutDim], names: [OptSymId]) -> ZirLayout | #err(LayoutError) {
+  // Identity order: axis 0 is most major.
+  order = loop i {
+    initial .acc: [int] = [];
+    while i < dims.len;
+    acc' = acc.push(i);
+  }.acc;
+  zir_layout_from_axis_order(dims, names, order)
+}
+
+/// Constructs a column-major layout: the leftmost axis is contiguous (`stride = 1`) and inner axes stride by
+/// the product of outer extents.
+///
+/// ## Params
+/// - [dims]: Per-axis extents.
+/// - [names]: Per-axis optional names (same length as [dims]).
+///
+/// ## Returns
+/// Flat [ZirLayout] with axis order `[rank - 1, ..., 1, 0]`.
+///
+/// ## Fails
+/// - `#err(LayoutError)` exactly as [zir_layout_from_axis_order].
+zir_layout_col_major(dims: [LayoutDim], names: [OptSymId]) -> ZirLayout | #err(LayoutError) {
+  // Reversed order: the last axis is most major.
+  order = loop i {
+    initial .acc: [int] = [];
+    while i < dims.len;
+    acc' = acc.push(dims.len - 1 - i);
+  }.acc;
+  zir_layout_from_axis_order(dims, names, order)
+}
+
+/// Checks that [order] is a permutation of `0..rank`, matching the Rust duplicate/bounds scan.
+///
+/// ## Params
+/// - [order]: Candidate major-to-minor axis order.
+/// - [rank]: Number of axes.
+///
+/// ## Returns
+/// `#ok` when every entry is in range and unique.
+///
+/// ## Fails
+/// - `#err(#invalidPermutation(..))` on the first out-of-range or repeated axis index.
+local check_axis_order(order: [int], rank: int) -> #ok | #err(LayoutError) {
+  // Scan left to right, stopping at the first bad entry like the Rust `for` loop.
+  res = loop i {
+    initial seen = fill_bools(rank, false);
+    initial .bad = false;
+    initial .bad_ax = 0;
+    while i < order.len && !bad;
+    ax = order[i] else #outOfBounds -> -1;
+    dup = if ax >= 0 && ax < rank then (seen[ax] else #outOfBounds -> true) else true;
+    if ax < 0 || ax >= rank || dup {
+      bad' = true;
+      bad_ax' = ax;
+    } else {
+      seen' = set_bool(seen, ax, true);
+    };
+  };
+  if res.bad {
+    #err(#invalidPermutation("axis index `" ++ int_dec_str(res.bad_ax) ++ "` is out of bounds or duplicated"))
+  } else { #ok }
+}
+
+/// Builds the flat leaf mode for [dims] given a validated major-to-minor [order].
+///
+/// ## Params
+/// - [dims]: Per-axis extents.
+/// - [names]: Per-axis optional names.
+/// - [order]: Validated permutation of `0..dims.len`.
+///
+/// ## Returns
+/// A single leaf when `rank == 1`, otherwise an unnamed tuple of leaves in axis order.
+local axis_order_mode(dims: [LayoutDim], names: [OptSymId], order: [int]) -> LayoutMode {
+  rank = dims.len;
+  one = layout_dim_one();
+  // Walk the order minor-to-major; `rev_strides[j]` is the stride of axis `order[rank - 1 - j]`.
+  rev_strides = loop j {
+    initial running = one;
+    initial .acc: [LayoutDim] = [];
+    while j < rank;
+    ax = order[rank - 1 - j] else #outOfBounds -> 0;
+    acc' = acc.push(running);
+    running' = layout_dim_mul(running, dims[ax] else #outOfBounds -> one);
+  }.acc;
+  // `pos[ax]` is the position of axis `ax` in the major-to-minor order.
+  pos = loop k {
+    initial .acc = fill_ints(rank, 0);
+    while k < rank;
+    ax = order[k] else #outOfBounds -> 0;
+    acc' = set_int(acc, ax, k);
+  }.acc;
+  leaves = loop i {
+    initial .acc: [LayoutMode] = [];
+    while i < rank;
+    p = pos[i] else #outOfBounds -> 0;
+    stride = rev_strides[rank - 1 - p] else #outOfBounds -> one;
+    name = names[i] else #outOfBounds -> #none;
+    acc' = acc.push(#leaf(name, dims[i] else #outOfBounds -> one, stride));
+  }.acc;
+  if rank == 1 then (leaves[0] else #outOfBounds -> layout_mode_tuple(leaves)) else layout_mode_tuple(leaves)
+}
+
+/// Constructs a flat layout from a major-to-minor axis-order permutation (e.g. NHWC `[0, 1, 2, 3]` or NCHW
+/// `[0, 3, 1, 2]` on axes `[n, h, w, c]`).
+///
+/// ## Params
+/// - [dims]: Per-axis extents.
+/// - [names]: Per-axis optional names.
+/// - [order_major_to_minor]: Permutation of `0..dims.len`, most major axis first.
+///
+/// ## Returns
+/// Unswizzled [ZirLayout] with offset `0`; the last axis in the order has stride `1`.
+///
+/// ## Fails
+/// - `#err(#invalidSpec(..))` when [dims] is empty.
+/// - `#err(#rankMismatch(..))` when `names.len != dims.len`.
+/// - `#err(#invalidPermutation(..))` when the order has the wrong length, a repeated, or out-of-range index.
+zir_layout_from_axis_order(dims: [LayoutDim], names: [OptSymId], order_major_to_minor: [int]) -> ZirLayout
+  | #err(LayoutError) {
+  rank = dims.len;
+  // Check rank, name count, and order length in the same order as Rust.
+  if rank == 0 { #err(#invalidSpec("layout must have at least one axis")) } else if names.len != rank {
+    #err(#rankMismatch(rank, names.len, "from_axis_order(names)"))
+  } else if order_major_to_minor.len != rank {
+    #err(
+      #invalidPermutation(
+        "axis order length `"
+          ++ int_dec_str(order_major_to_minor.len)
+          ++ "` != shape rank `"
+          ++ int_dec_str(rank)
+          ++ "`",
+      ),
+    )
+  } else {
+    match check_axis_order(order_major_to_minor, rank) {
+      #err(e) -> #err(e),
+      #ok -> zir_layout_new(axis_order_mode(dims, names, order_major_to_minor)),
+    }
+  }
+}
+
+/// Validates non-negative dimensions, swizzle invertibility, and $O(k \log k)$ injectivity of [layout].
+///
+/// ## Params
+/// - [layout]: Layout descriptor.
+///
+/// ## Returns
+/// `#ok` when the layout is well formed and injective.
+///
+/// ## Fails
+/// - `#err(LayoutError)` from structural validation or the injectivity check.
+zir_layout_validate(layout: ZirLayout) -> #ok | #err(LayoutError) {
+  match validate_layout_structure(layout) { #err(e) -> #err(e), leaves -> verify_leaves_injective(leaves) }
+}
+
+/// Hashes one [LayoutDim] into [h] (private `hash_dim` in the Rust source).
+///
+/// ## Params
+/// - [h]: Owned hasher.
+/// - [dim]: Static or symbolic dimension.
+///
+/// ## Returns
+/// Updated [FramedHasher]: tag `0` + integer for static, tag `1` + coeff + var count + `u32` vars otherwise.
+local hash_dim(h: FramedHasher, dim: LayoutDim) -> FramedHasher {
+  match dim {
+    #staticDim(v) -> hash_int(h.write_tag(0), v),
+    #symbolicDim(coeff, vars) -> {
+      // Header, then each variable id as a `u32`.
+      h1 = hash_int(h.write_tag(1), coeff).write_u64(vars.len);
+      loop i {
+        initial .acc = h1;
+        while i < vars.len;
+        acc' = acc.write_u32(vars[i] else #outOfBounds -> 0);
+      }.acc
+    },
+  }
+}
+
+/// Hashes the mode tree of a layout in pre-order with an explicit stack (zero native recursion).
+///
+/// ## Params
+/// - [h]: Owned hasher.
+/// - [root]: Root layout mode.
+///
+/// ## Returns
+/// Updated [FramedHasher]: leaves write tag `0` + shape + stride, tuples write tag `1` + child count.
+local hash_mode_tree(h: FramedHasher, root: LayoutMode) -> FramedHasher {
+  def_mode = layout_mode_tuple([]);
+  empty_st: [LayoutMode] = [];
+  loop {
+    initial stack: [LayoutMode] = [root];
+    initial .acc = h;
+    while stack.len > 0;
+    (rest, cur) = stack.pop() else #empty -> (empty_st, def_mode);
+    match cur {
+      #leaf(_, shape, stride) -> {
+        acc' = hash_dim(hash_dim(acc.write_tag(0), shape), stride);
+        stack' = rest;
+      },
+      #tuple(_, children) -> {
+        acc' = acc.write_tag(1).write_u64(children.len);
+        // Push children reversed so child 0 is hashed first.
+        stack' = loop j {
+          initial .st = rest;
+          while j < children.len;
+          st' = st.push(children[children.len - 1 - j] else #outOfBounds -> def_mode);
+        }.st;
+      },
+    };
+  }.acc
+}
+
+/// Computes the canonical digest of [layout] under the certificate domain (strictly iterative).
+///
+/// ## Params
+/// - [layout]: Layout descriptor.
+///
+/// ## Returns
+/// [Digest] over the domain tag, offset, pre-order mode tree, and optional swizzle masks.
+zir_layout_digest(layout: ZirLayout) -> Digest {
+  h0 = hasher_new(#cert).write_str(layout_hash_domain_tag());
+  h1 = hash_mode_tree(hash_dim(h0, layout.offset), layout.mode);
+  h2 = match layout.swizzle {
+    #none -> h1.write_tag(0),
+    #some(sw) -> {
+      // Tag `1`, width byte, then each basis mask as a `u64`.
+      hs = h1.write_tag(1).write_tag(sw.width_bits);
+      loop i {
+        initial .acc = hs;
+        while i < sw.basis_masks.len;
+        acc' = acc.write_u64(sw.basis_masks[i] else #outOfBounds -> 0);
+      }.acc
+    },
+  };
+  h2.finish
+}
+
+/// Formats [layout] as `"(shapes):(strides)"` plus an optional swizzle suffix, matching
+/// `fmt::Display for ZirLayout`.
+///
+/// ## Params
+/// - [layout]: Layout descriptor.
+///
+/// ## Returns
+/// E.g. `"(4, 8):(8, 1)"`, `"(4, 8):(8, 1) ∘ swizzle(bits=..)"`, or `"... ∘ gf2(w=3)"`.
+zir_layout_show(layout: ZirLayout) -> Utf8String {
+  leaves = flatten_leaves(layout.mode);
+  one = layout_dim_one();
+  // Join leaf shapes and strides with `", "` in one pass.
+  parts = loop i {
+    initial .shapes = "";
+    initial .strides = "";
+    while i < leaves.len;
+    lf = leaves[i] else #outOfBounds -> FlatLeaf(name: #none, shape: one, stride: one);
+    sep = if i == 0 then "" else ", ";
+    shapes' = shapes ++ sep ++ layout_dim_show(lf.shape);
+    strides' = strides ++ sep ++ layout_dim_show(lf.stride);
+  };
+  suffix = match layout.swizzle {
+    #none -> "",
+    #some(sw) -> match sw.spec {
+      #some(sp) -> " ∘ " ++ swizzle_spec_show(sp),
+      #none -> " ∘ gf2(w=" ++ int_dec_str(sw.width_bits) ++ ")",
+    },
+  };
+  "(" ++ parts.shapes ++ "):(" ++ parts.strides ++ ")" ++ suffix
+}

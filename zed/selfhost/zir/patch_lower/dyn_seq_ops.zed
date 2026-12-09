@@ -1,0 +1,296 @@
+//! Present- and absent-origin edit dispatch helpers backing [zir.patch_dynamic_lower_seq]
+//! (`zed/selfhost/zir/patch_lower/dyn_seq_ops.zed`).
+//!
+//! Mirrors `emit_dyn_seq_absent`, `emit_seq_missing_push`, `emit_dyn_seq_present`,
+//! `emit_seq_set_ins_branches`, `emit_seq_del_upd_branches`, and `emit_seq_upd_sticky` from
+//! `crates/zed-zir/src/patch_dynamic_lower_seq.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/patch_dynamic_lower_seq.rs
+
+import zir.facts.{EdgeFact};
+
+import zir.patch_dynamic_lower_rank.{emit_array_insert_at, emit_array_remove_at};
+
+import zir.theta_lower.{
+  ZirAppender,
+  atom_fact,
+  pure_int_fact,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_prim,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.dyn_ctx.{
+  DynLowerCtx,
+  dyn_step_specs,
+  emit_dyn_update_val,
+  emit_sticky_guard,
+  emit_tag_dispatch,
+};
+
+import zir.patch_lower.types.{seq_pair_fact};
+
+/// Emits dynamic `Seq` behavior when runtime origin key [key] is absent from [cur].
+///
+/// In `Splice` mode returns `#missing` (if unpruned) or `cur`; in `Patch` mode appends `(key, val)` on `#set`
+/// or `(key, #missing)` on `#delete`/`#update`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: current `Seq` array `ValueId`.
+/// - [key]: absent origin key `ValueId`.
+/// - [tag]: edit tag `ValueId`.
+/// - [val]: edit value `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, next_cur_id)`.
+emit_dyn_seq_absent(a: ZirAppender, reg: int, cur: int, key: int, tag: int, val: int, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+) {
+  sp = ctx.span;
+  if ctx.plan.op_kind == #splice {
+    if ctx.plan.domain_prune.may_emit_missing {
+      appender_emit_const(a, reg, #atom(ctx.atoms.missing), atom_fact(ctx.atoms.missing), sp)
+    } else { (a, cur) }
+  } else {
+    pair_f = seq_pair_fact(ctx.plan, ctx.val_fact);
+    bspecs = dyn_step_specs(ctx);
+    // `#set` appends `(key, val)` to the tail of the sequence.
+    a1, br_set, ps = appender_create_region(a, #gammaBranch, bspecs);
+    a2, pair = appender_emit_prim(
+      a1,
+      br_set,
+      #tupleMake,
+      [ps[1] else #outOfBounds -> 0, ps[3] else #outOfBounds -> 0],
+      pair_f,
+      sp,
+    );
+    a3, set_v = appender_emit_prim(
+      a2,
+      br_set,
+      #arrayPush,
+      [ps[0] else #outOfBounds -> 0, pair],
+      ctx.out_fact,
+      sp,
+    );
+    a4 = appender_set_region_results(a3, br_set, [set_v]);
+    // `#insert` is forbidden in `Seq` `Patch`, so the insert arm is a pass-through.
+    a5, br_ins, pi = appender_create_region(a4, #gammaBranch, bspecs);
+    a6 = appender_set_region_results(a5, br_ins, [pi[0] else #outOfBounds -> 0]);
+    // `#delete` and `#update` append `(key, #missing)` when enabled and unpruned.
+    a7, br_del, pd = appender_create_region(a6, #gammaBranch, bspecs);
+    a8, del_v = emit_seq_missing_push(
+      a7,
+      br_del,
+      pd[0] else #outOfBounds -> 0,
+      pd[1] else #outOfBounds -> 0,
+      ctx.spec.may_contain_delete,
+      pair_f,
+      ctx,
+    );
+    a9 = appender_set_region_results(a8, br_del, [del_v]);
+    a10, br_upd, pu = appender_create_region(a9, #gammaBranch, bspecs);
+    a11, upd_v = emit_seq_missing_push(
+      a10,
+      br_upd,
+      pu[0] else #outOfBounds -> 0,
+      pu[1] else #outOfBounds -> 0,
+      ctx.spec.may_contain_update,
+      pair_f,
+      ctx,
+    );
+    a12 = appender_set_region_results(a11, br_upd, [upd_v]);
+    emit_tag_dispatch(a12, reg, cur, key, tag, val, ctx, br_set, br_ins, br_del, br_upd)
+  }
+}
+
+/// Appends `(key, #missing)` onto [cur] when [enabled] and `may_emit_missing` are both true.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: sequence array `ValueId`.
+/// - [key]: missing origin key `ValueId`.
+/// - [enabled]: whether the corresponding edit kind is enabled on `ctx.spec`.
+/// - [pair_f]: `(origin_key, elem_val)` tuple [EdgeFact].
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, updated_seq_id)`.
+local emit_seq_missing_push(
+  a: ZirAppender,
+  reg: int,
+  cur: int,
+  key: int,
+  enabled: bool,
+  pair_f: EdgeFact,
+  ctx: DynLowerCtx,
+) -> (ZirAppender, int) = if !enabled || !ctx.plan.domain_prune.may_emit_missing { (a, cur) } else {
+  sp = ctx.span;
+  a1, miss = appender_emit_const(a, reg, #atom(ctx.atoms.missing), atom_fact(ctx.atoms.missing), sp);
+  a2, pair = appender_emit_prim(a1, reg, #tupleMake, [key, miss], pair_f, sp);
+  appender_emit_prim(a2, reg, #arrayPush, [cur, pair], ctx.out_fact, sp)
+};
+
+/// Emits 4-way tag dispatch when the target origin key was found at rank [pos].
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: sequence array `ValueId`.
+/// - [pos]: matched zero-based rank `ValueId`.
+/// - [tag]: edit kind tag `ValueId`.
+/// - [val]: edit value `ValueId`.
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, next_seq_id)`.
+emit_dyn_seq_present(a: ZirAppender, reg: int, cur: int, pos: int, tag: int, val: int, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+) {
+  pair_f = seq_pair_fact(ctx.plan, ctx.val_fact);
+  a1, br_set, br_ins = emit_seq_set_ins_branches(a, pair_f, ctx);
+  a2, br_del, br_upd = emit_seq_del_upd_branches(a1, pair_f, ctx);
+  emit_tag_dispatch(a2, reg, cur, pos, tag, val, ctx, br_set, br_ins, br_del, br_upd)
+}
+
+/// Builds the `#set` and `#insert` branch regions for a matched `Seq` rank.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [pair_f]: `(origin_key, elem_val)` tuple [EdgeFact].
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Triple `(next_appender, br_set_region, br_ins_region)`.
+local emit_seq_set_ins_branches(a: ZirAppender, pair_f: EdgeFact, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+  int,
+) {
+  sp = ctx.span;
+  int_f = pure_int_fact();
+  bspecs = dyn_step_specs(ctx);
+  // `#set` preserves the existing origin key at `pos` while replacing the value.
+  a1, br_set, ps = appender_create_region(a, #gammaBranch, bspecs);
+  ps0 = ps[0] else #outOfBounds -> 0;
+  ps1 = ps[1] else #outOfBounds -> 0;
+  ps3 = ps[3] else #outOfBounds -> 0;
+  a2, pair_p = appender_emit_prim(a1, br_set, #arrayGet, [ps0, ps1], pair_f, sp);
+  a3, orig_k = appender_emit_prim(a2, br_set, #tupleGet(0), [pair_p], int_f, sp);
+  a4, new_pair = appender_emit_prim(a3, br_set, #tupleMake, [orig_k, ps3], pair_f, sp);
+  a5, set_v = appender_emit_prim(a4, br_set, #arraySet, [ps0, ps1, new_pair], ctx.out_fact, sp);
+  a6 = appender_set_region_results(a5, br_set, [set_v]);
+  // `#insert` inserts `(orig_k, val)` before `pos` when `Splice` and `may_contain_insert`.
+  a7, br_ins, pi = appender_create_region(a6, #gammaBranch, bspecs);
+  pi0 = pi[0] else #outOfBounds -> 0;
+  pi1 = pi[1] else #outOfBounds -> 0;
+  pi3 = pi[3] else #outOfBounds -> 0;
+  a8, ins_v = if ctx.plan.op_kind == #splice && ctx.spec.may_contain_insert {
+    b1, ip_p = appender_emit_prim(a7, br_ins, #arrayGet, [pi0, pi1], pair_f, sp);
+    b2, ik = appender_emit_prim(b1, br_ins, #tupleGet(0), [ip_p], int_f, sp);
+    b3, ins_pair = appender_emit_prim(b2, br_ins, #tupleMake, [ik, pi3], pair_f, sp);
+    emit_array_insert_at(b3, br_ins, pi0, pi1, ins_pair, ctx)
+  } else { (a7, pi0) };
+  a9 = appender_set_region_results(a8, br_ins, [ins_v]);
+  (a9, br_set, br_ins)
+}
+
+/// Builds the sticky-guarded `#delete` and `#update` branch regions for a matched `Seq` rank.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [pair_f]: `(origin_key, elem_val)` tuple [EdgeFact].
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Triple `(next_appender, br_del_region, br_upd_region)`.
+local emit_seq_del_upd_branches(a: ZirAppender, pair_f: EdgeFact, ctx: DynLowerCtx) -> (
+  ZirAppender,
+  int,
+  int,
+) {
+  sp = ctx.span;
+  bspecs = dyn_step_specs(ctx);
+  // `#delete` removes entry at `pos` only when its value is not a sticky failure atom.
+  a1, br_del, pd = appender_create_region(a, #gammaBranch, bspecs);
+  pd0 = pd[0] else #outOfBounds -> 0;
+  pd1 = pd[1] else #outOfBounds -> 0;
+  pd3 = pd[3] else #outOfBounds -> 0;
+  a2, del_v = if ctx.spec.may_contain_delete {
+    b1, dp = appender_emit_prim(a1, br_del, #arrayGet, [pd0, pd1], pair_f, sp);
+    b2, old = appender_emit_prim(b1, br_del, #tupleGet(1), [dp], ctx.val_fact, sp);
+    emit_sticky_guard(
+      b2,
+      br_del,
+      pd0,
+      pd1,
+      old,
+      pd3,
+      ctx,
+      (ap, br, arr, idx, _ov, _pv) -> emit_array_remove_at(ap, br, arr, idx, ctx),
+    )
+  } else { (a1, pd0) };
+  a3 = appender_set_region_results(a2, br_del, [del_v]);
+  // `#update` updates the tuple value in place when non-atom.
+  a4, br_upd, pu = appender_create_region(a3, #gammaBranch, bspecs);
+  pu0 = pu[0] else #outOfBounds -> 0;
+  pu1 = pu[1] else #outOfBounds -> 0;
+  pu3 = pu[3] else #outOfBounds -> 0;
+  a5, upd_v = if ctx.spec.may_contain_update {
+    b1, up = appender_emit_prim(a4, br_upd, #arrayGet, [pu0, pu1], pair_f, sp);
+    b2, old = appender_emit_prim(b1, br_upd, #tupleGet(1), [up], ctx.val_fact, sp);
+    emit_seq_upd_sticky(b2, br_upd, pu0, pu1, old, pu3, pair_f, ctx)
+  } else { (a4, pu0) };
+  a6 = appender_set_region_results(a5, br_upd, [upd_v]);
+  (a6, br_del, br_upd)
+}
+
+/// Emits the sticky-guarded `#update` writeback preserving `origin_key` at [pos].
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: sequence array `ValueId`.
+/// - [pos]: matched rank `ValueId`.
+/// - [old]: current element value `ValueId`.
+/// - [payload]: runtime update operand `ValueId`.
+/// - [pair_f]: `(origin_key, elem_val)` tuple [EdgeFact].
+/// - [ctx]: active [DynLowerCtx].
+///
+/// ## Returns
+/// Pair `(next_appender, updated_seq_id)`.
+local emit_seq_upd_sticky(
+  a: ZirAppender,
+  reg: int,
+  cur: int,
+  pos: int,
+  old: int,
+  payload: int,
+  pair_f: EdgeFact,
+  ctx: DynLowerCtx,
+) -> (ZirAppender, int) {
+  sp = ctx.span;
+  int_f = pure_int_fact();
+  emit_sticky_guard(
+    a,
+    reg,
+    cur,
+    pos,
+    old,
+    payload,
+    ctx,
+    (ap, br, arr, idx, ov, pv) -> {
+      b1, nv = emit_dyn_update_val(ap, br, ov, pv, ctx);
+      b2, cur_p = appender_emit_prim(b1, br, #arrayGet, [arr, idx], pair_f, sp);
+      b3, ok_k = appender_emit_prim(b2, br, #tupleGet(0), [cur_p], int_f, sp);
+      b4, np = appender_emit_prim(b3, br, #tupleMake, [ok_k, nv], pair_f, sp);
+      appender_emit_prim(b4, br, #arraySet, [arr, idx, np], ctx.out_fact, sp)
+    },
+  )
+}

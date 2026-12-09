@@ -1,0 +1,223 @@
+//! Monotone closure value-flow solver state: lattice updates, escape marking, and escape propagation.
+//!
+//! Mirrors: crates/zed-zir/src/contify_flow.rs (`FlowState`, `FlowState::new`, `FlowState::set_flow`,
+//! `FlowState::mark_escaped`, `FlowState::escape_if_lambda`, `FlowState::propagate_escape`). The propagation
+//! steps and `FlowState::solve` live in `zir.contify_flow_prop`.
+
+import zir.contify_flow_uses.{UseGraph};
+
+import zir.contify_types.{LambdaInfo, ValFlow};
+
+import zir.contify_types_ops.{rid_idx, val_flow_eq, val_flow_merge, vid_idx};
+
+import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.validate_arena.{get_node};
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.ir_ids.{ValueId};
+
+/// Worklist state of the monotone value-flow solver.
+///
+/// ## Fields
+/// - [val_flow]: Lattice value per SSA value.
+/// - [escaped]: Escape flag per lambda.
+/// - [worklist]: Values whose lattice value changed and still need propagation.
+/// - [in_queue]: Values currently on [worklist].
+/// - [escape_queue]: Newly escaped lambdas whose escape still needs propagation.
+struct FlowState {
+  val_flow: [ValFlow],
+  escaped: [bool],
+  worklist: [ValueId],
+  in_queue: BitSet,
+  escape_queue: [int],
+}
+
+/// Synthetic fallback [Region] used strictly for total bounds-checked reads.
+local default_region() -> Region {
+  Region(kind: #function, params: [], nodes: [], results: [])
+}
+
+/// Returns bounds-checked values from an optional node-port slice, or a typed empty `[ValueId]`.
+local vals_or_empty(opt: #none | #some([ValueId])) -> [ValueId] {
+  empty_vs: [ValueId] = [];
+  match opt { #none -> empty_vs, #some(vs) -> vs }
+}
+
+/// Merges [incoming] into the lattice value of every value in [vs].
+///
+/// ## Params
+/// - [st]: Solver state.
+/// - [vs]: Target values.
+/// - [incoming]: Flow merged into each target.
+///
+/// ## Returns
+/// Updated state.
+flow_state_set_flow_all(st: FlowState, vs: [ValueId], incoming: ValFlow) -> FlowState {
+  loop k {
+    initial .s = st;
+    while k < vs.len;
+    s' = flow_state_set_flow(s, vs[k] else #outOfBounds -> -1, incoming);
+  }.s
+}
+
+/// Seeds the solver: every lambda output flows its own lambda, parameters of root regions and the caught
+/// value of else handlers flow `#many`, and outputs of every node other than `#lambda` and `#loadParam` flow
+/// `#many`.
+///
+/// Mirrors `FlowState::new`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [lambdas]: Discovered lambdas.
+/// - [uses]: Use graph.
+///
+/// ## Returns
+/// Seeded solver state.
+flow_state_new(m: ZirModule, lambdas: [LambdaInfo], uses: UseGraph) -> FlowState {
+  def_vf: ValFlow = #none;
+  st0 = FlowState(
+    val_flow: loop i {
+      initial .acc: [ValFlow] = [];
+      while i < m.values.len;
+      acc' = acc.push(def_vf);
+    }.acc,
+    escaped: fill_bools(lambdas.len, false),
+    worklist: [],
+    in_queue: bitset_with_capacity(m.values.len),
+    escape_queue: [],
+  );
+  def_lam = LambdaInfo(
+    idx: 0,
+    node: 0,
+    owner_region: 0,
+    body: 0,
+    output_val: 0,
+    param_count: 0,
+    result_count: 0,
+  );
+  st1 = loop i {
+    initial .s = st0;
+    while i < lambdas.len;
+    lam = lambdas[i] else #outOfBounds -> def_lam;
+    s' = flow_state_set_flow(s, lam.output_val, #lambda(lam.idx));
+  }.s;
+  def_region = default_region();
+  st2 = loop rid {
+    initial .s = st1;
+    while rid < m.regions.len;
+    region = m.regions[rid] else #outOfBounds -> def_region;
+    if !bitset_contains(uses.has_parent, rid_idx(rid)) {
+      s' = flow_state_set_flow_all(s, region.params, #many);
+    } else if region.params.len > 0 && match region.kind { #elseHandler -> true, _ -> false } {
+      s' = flow_state_set_flow(s, region.params[0] else #outOfBounds -> -1, #many);
+    };
+  }.s;
+  loop nid {
+    initial .s = st2;
+    while nid < m.nodes.len;
+    seeds_many = match get_node(m, nid) {
+      #ok(nd) -> match nd.kind { (#lambda(_, _, _) | #loadParam(_)) -> false, _ -> true },
+      #err(_) -> false,
+    };
+    if seeds_many {
+      s' = flow_state_set_flow_all(s, vals_or_empty(zir_node_outputs(m, nid)), #many);
+    };
+  }.s
+}
+
+/// Merges [incoming] into the lattice value of [vid], escaping both lambdas when the merge reaches `#many`,
+/// and queues [vid] when its value changed.
+///
+/// Mirrors `FlowState::set_flow`.
+///
+/// ## Params
+/// - [st]: Solver state.
+/// - [vid]: Target value.
+/// - [incoming]: Incoming flow.
+///
+/// ## Returns
+/// Updated state.
+flow_state_set_flow(st: FlowState, vid: ValueId, incoming: ValFlow) -> FlowState {
+  i = vid_idx(vid);
+  if i < 0 || i >= st.val_flow.len { st } else {
+    def_vf: ValFlow = #none;
+    prev = st.val_flow[i] else #outOfBounds -> def_vf;
+    next = val_flow_merge(prev, incoming);
+    is_many = match next { #many -> true, (#none | #lambda(_)) -> false };
+    st1 = if !is_many { st } else {
+      sa = match prev { #lambda(a) -> flow_state_mark_escaped(st, a), (#none | #many) -> st };
+      match incoming { #lambda(b) -> flow_state_mark_escaped(sa, b), (#none | #many) -> sa }
+    };
+    if val_flow_eq(next, prev) { st1 } else {
+      empty_vf: [ValFlow] = [];
+      vf = st1.val_flow.set(i, next) else #outOfBounds -> empty_vf;
+      (iq, fresh) = bitset_insert(st1.in_queue, i);
+      wl = if fresh then st1.worklist.push(vid) else st1.worklist;
+      st1 with { val_flow = vf, in_queue = iq, worklist = wl }
+    }
+  }
+}
+
+/// Marks lambda [lam_idx] escaped and queues it the first time.
+///
+/// Mirrors `FlowState::mark_escaped`.
+///
+/// ## Params
+/// - [st]: Solver state.
+/// - [lam_idx]: Lambda index.
+///
+/// ## Returns
+/// Updated state.
+flow_state_mark_escaped(st: FlowState, lam_idx: int) -> FlowState {
+  if lam_idx < 0 || lam_idx >= st.escaped.len || (st.escaped[lam_idx] else #outOfBounds -> true) { st } else {
+    esc = set_bool(st.escaped, lam_idx, true);
+    eq = st.escape_queue.push(lam_idx);
+    st with { escaped = esc, escape_queue = eq }
+  }
+}
+
+/// Escapes the lambda carried by [cur], if any.
+///
+/// Mirrors `FlowState::escape_if_lambda`.
+///
+/// ## Params
+/// - [st]: Solver state.
+/// - [cur]: Flow value.
+///
+/// ## Returns
+/// Updated state.
+flow_state_escape_if_lambda(st: FlowState, cur: ValFlow) -> FlowState {
+  match cur { #lambda(idx) -> flow_state_mark_escaped(st, idx), (#none | #many) -> st }
+}
+
+/// Propagates the escape of [lam]: its declared parameters flow `#many` and every captured lambda escapes.
+///
+/// Mirrors `FlowState::propagate_escape`.
+///
+/// ## Params
+/// - [st]: Solver state.
+/// - [m]: Source module.
+/// - [lam]: Escaped lambda.
+///
+/// ## Returns
+/// Updated state.
+flow_state_propagate_escape(st: FlowState, m: ZirModule, lam: LambdaInfo) -> FlowState {
+  body = m.regions[lam.body] else #outOfBounds -> default_region();
+  st1 = loop k {
+    initial .s = st;
+    while k < body.params.len && k < lam.param_count;
+    s' = flow_state_set_flow(s, body.params[k] else #outOfBounds -> -1, #many);
+  }.s;
+  caps = vals_or_empty(zir_node_inputs(m, lam.node));
+  def_vf: ValFlow = #none;
+  loop k {
+    initial .s = st1;
+    while k < caps.len;
+    cap = vid_idx(caps[k] else #outOfBounds -> -1);
+    s' = flow_state_escape_if_lambda(s, s.val_flow[cap] else #outOfBounds -> def_vf);
+  }.s
+}

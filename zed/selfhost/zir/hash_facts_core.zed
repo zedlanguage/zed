@@ -1,0 +1,439 @@
+//! Leaf canonical BLAKE3 hashing helpers for integers, constants, static ZIR types, abstract domains, and
+//! edge facts.
+//!
+//! Mirrors lines 1-206 of `crates/zed-zir/src/hash_facts.rs` in pure `SyntaxMode::DotAssign`. Kept strictly
+//! leaf (zero dependency on `par_fork_hash`, `keypath_hash`, `frames_hash`, or `layout`) so peer modules
+//! import `hash_int`, `hash_const`, `hash_type`, `hash_domain`, and `hash_edge_fact` acyclically.
+//!
+//! All symbol payloads are hashed by interned UTF-8 text (never raw `SymId`), and nested [ZirType] trees are
+//! traversed iteratively with an explicit stack so arbitrarily deep types never overflow the native call
+//! stack.
+//!
+//! Mirrors: crates/zed-zir/src/hash_facts.rs.
+
+import zir.facts.{DomainSummary, EdgeFact, ZirRecordField, ZirType};
+
+import zir.ir_ops.{ConstVal};
+
+import ds.id.{reverse_ints};
+
+import hash.hasher.{FramedHasher};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import span.types.{u32_max};
+
+import zir.bytes.{int_to_signed_bytes_be};
+
+import num.int.{int_to_zed};
+
+/// Resolved record field entry paired with its UTF-8 name for canonical sorting.
+///
+/// ## Fields
+/// - [name]: Resolved UTF-8 field name from the interner.
+/// - [ty]: Static ZIR type of the field.
+local struct NamedRecordField { name: Utf8String, ty: ZirType }
+
+/// Lexicographically compares two UTF-8 strings by raw byte order (`-1`, `0`, `1`).
+///
+/// Matches Rust `str::cmp` byte-for-byte in $O(\min(|a|, |b|))$ time.
+///
+/// ## Params
+/// - [a]: Left UTF-8 string.
+/// - [b]: Right UTF-8 string.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+utf8_cmp(a: Utf8String, b: Utf8String) -> int {
+  // Compare raw UTF-8 octets up to the shorter byte length, then break ties by length.
+  na = a.byte_len;
+  nb = b.byte_len;
+  min_len = if na < nb then na else nb;
+  ord = loop i {
+    initial .res = 0;
+    while i < min_len && res == 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
+    if ba < bb {
+      res' = -1;
+    } else if ba > bb {
+      res' = 1;
+    };
+  }.res;
+  if ord != 0 { ord } else if na < nb { -1 } else if na > nb { 1 } else { 0 }
+}
+
+/// Stably merges adjacent sorted slices `cur[pos..mid)` and `cur[mid..hi)` onto [acc].
+///
+/// ## Params
+/// - [cur]: Source array of [NamedRecordField] entries.
+/// - [acc]: Destination accumulator for the merged output pass.
+/// - [pos]: Start index of the left run.
+/// - [mid]: End of left run / start of right run.
+/// - [hi]: Exclusive end index of the right run.
+///
+/// ## Returns
+/// [acc] extended with the stably merged elements in `cur[pos..hi)`.
+local merge_field_runs(
+  cur: [NamedRecordField],
+  acc: [NamedRecordField],
+  pos: int,
+  mid: int,
+  hi: int,
+) -> [NamedRecordField] {
+  def_f: NamedRecordField = NamedRecordField(name: "", ty: #unknown);
+  total = hi - pos;
+  loop step {
+    initial ia = pos;
+    initial ib = mid;
+    initial .out = acc;
+    while step < total;
+    if ia < mid && ib < hi {
+      va = cur[ia] else #outOfBounds -> def_f;
+      vb = cur[ib] else #outOfBounds -> def_f;
+      // Preserve left-before-right order on equal names for stability.
+      if utf8_cmp(va.name, vb.name) <= 0 {
+        ia' = ia + 1;
+        out' = out.push(va);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(vb);
+      };
+    } else if ia < mid {
+      va = cur[ia] else #outOfBounds -> def_f;
+      ia' = ia + 1;
+      out' = out.push(va);
+    } else {
+      vb = cur[ib] else #outOfBounds -> def_f;
+      ib' = ib + 1;
+      out' = out.push(vb);
+    };
+  }.out
+}
+
+/// Resolves and stably sorts record [fields] by UTF-8 name via iterative merge sort.
+///
+/// Runs in $O(n \log n)$ worst-case time with zero recursion, matching Rust's
+/// `ordered.sort_by(|a, b| a.0.cmp(b.0))`.
+///
+/// ## Params
+/// - [fields]: Raw [ZirRecordField] entries from a `#record` type.
+/// - [interner]: String interner resolving field symbols to UTF-8 text.
+///
+/// ## Returns
+/// Ascending UTF-8-sorted [NamedRecordField] array.
+local sort_record_fields(fields: [ZirRecordField], interner: StringInterner) -> [NamedRecordField] {
+  def_rf: ZirRecordField = ZirRecordField(field: sym_id(0), ty: #unknown);
+  resolved = loop i {
+    initial .acc: [NamedRecordField] = [];
+    while i < fields.len;
+    rf = fields[i] else #outOfBounds -> def_rf;
+    name = interner_resolve_or_empty(interner, rf.field);
+    acc' = acc.push(NamedRecordField(name:, ty: rf.ty));
+  }.acc;
+  n = resolved.len;
+  if n <= 1 { resolved } else {
+    // Bottom-up doubling runs `width = 1, 2, 4, ...`.
+    loop {
+      initial width = 1;
+      initial .cur = resolved;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [NamedRecordField] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + 2 * width < n then pos + 2 * width else n;
+        acc' = merge_field_runs(cur, acc, pos, mid, hi);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Pushes every element of [types] onto [stk] in reverse order for LIFO DFS traversal.
+///
+/// ## Params
+/// - [stk]: Explicit type traversal stack.
+/// - [types]: Child types to push right-to-left.
+///
+/// ## Returns
+/// Extended traversal stack.
+local push_types_rev(stk: [ZirType], types: [ZirType]) -> [ZirType] {
+  // Push tail-to-head so element `0` is popped first.
+  n = types.len;
+  loop i {
+    initial .acc = stk;
+    while i < n;
+    t = types[n - 1 - i] else #outOfBounds -> #unknown;
+    acc' = acc.push(t);
+  }.acc
+}
+
+/// Writes sorted record field names to [h] and pushes their types in reverse onto [stk].
+///
+/// ## Params
+/// - [h]: Structured hasher positioned after tag `15` and field count.
+/// - [stk]: Explicit type traversal stack.
+/// - [ordered]: Name-sorted record fields.
+///
+/// ## Returns
+/// Tuple `(updated_hasher, updated_stack)`.
+local hash_sorted_record_fields(h: FramedHasher, stk: [ZirType], ordered: [NamedRecordField]) -> (
+  FramedHasher,
+  [ZirType],
+) {
+  def_f: NamedRecordField = NamedRecordField(name: "", ty: #unknown);
+  // First emit every field name in sorted ascending UTF-8 order.
+  h_names = loop i {
+    initial .cur = h;
+    while i < ordered.len;
+    nf = ordered[i] else #outOfBounds -> def_f;
+    cur' = cur.write_str(nf.name);
+  }.cur;
+  // Push field types right-to-left so their subtrees hash in sorted order.
+  n = ordered.len;
+  stk_out = loop i {
+    initial .acc = stk;
+    while i < n;
+    nf = ordered[n - 1 - i] else #outOfBounds -> def_f;
+    acc' = acc.push(nf.ty);
+  }.acc;
+  (h_names, stk_out)
+}
+
+/// Hashes an arbitrary-precision integer [value] identically across small and big forms.
+///
+/// Encodes [value] as minimal signed two's-complement little-endian bytes framed via `Hasher.write_bytes`,
+/// matching `crates/zed-zir/src/hash_facts.rs::hash_int`.
+///
+/// ## Params
+/// - [h]: Owned structured hasher.
+/// - [value]: Arbitrary-precision exact integer.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+hash_int(h: FramedHasher, value: int) -> FramedHasher {
+  // Reverse minimal big-endian signed bytes to get exact little-endian two's complement.
+  h.write_bytes(reverse_ints(int_to_signed_bytes_be(value)))
+}
+
+/// Hashes a [ConstVal] structurally, resolving atom symbols via [interner].
+///
+/// Mirrors `crates/zed-zir/src/hash_facts.rs::hash_const` with exact discriminant tags (`0` for `#unit` via
+/// `write_tag`, `1..=8` via framed `write_variant`).
+///
+/// ## Params
+/// - [h]: Owned structured hasher.
+/// - [val]: Constant literal payload.
+/// - [interner]: String interner for resolving `#atom` symbol text.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+hash_const(h: FramedHasher, val: ConstVal, interner: StringInterner) -> FramedHasher {
+  match val {
+    #unit -> h.write_tag(0),
+    #bool(b) -> h.write_variant(1, hh -> hh.write_bool(b)),
+    #int(i) -> h.write_variant(2, hh -> hash_int(hh, i)),
+    #rat(r) -> h.write_variant(3, hh -> hash_int(hash_int(hh, int_to_zed(r.num)), int_to_zed(r.den))),
+    #f64(f) -> h.write_variant(4, hh -> hh.write_u64(f.bits)),
+    #f32(f) -> h.write_variant(5, hh -> hh.write_u32(f.bits)),
+    #str(s) -> h.write_variant(6, hh -> hh.write_str(s)),
+    #bytes(bs) -> h.write_variant(7, hh -> hh.write_bytes(bs)),
+    #atom(sym) -> {
+      txt = interner_resolve_or_empty(interner, sym);
+      h.write_variant(8, hh -> hh.write_str(txt))
+    },
+  }
+}
+
+/// Hashes a single [ZirType] step, pushing any nested child types onto [rest].
+///
+/// ## Params
+/// - [h]: Current structured hasher.
+/// - [rest]: Remaining traversal stack after popping [ty].
+/// - [ty]: Current [ZirType] node to hash.
+/// - [interner]: String interner for atom, state, and record-field names.
+///
+/// ## Returns
+/// Tuple `(updated_hasher, updated_stack)`.
+local hash_type_step(h: FramedHasher, rest: [ZirType], ty: ZirType, interner: StringInterner) -> (
+  FramedHasher,
+  [ZirType],
+) {
+  match ty {
+    #unknown -> (h.write_tag(0), rest),
+    #unit -> (h.write_tag(1), rest),
+    #bool -> (h.write_tag(2), rest),
+    #int -> (h.write_tag(3), rest),
+    #rat -> (h.write_tag(4), rest),
+    #f64 -> (h.write_tag(5), rest),
+    #f32 -> (h.write_tag(6), rest),
+    #str -> (h.write_tag(7), rest),
+    #bytes -> (h.write_tag(8), rest),
+    #atomAny -> (h.write_variant(9, hh -> hh.write_option(false, hn -> hn)), rest),
+    #atomSym(s) -> {
+      // Variant 9 wrapping `Some(resolved_atom_str)`.
+      txt = interner_resolve_or_empty(interner, s);
+      (h.write_variant(9, hh -> hh.write_option(true, ho -> ho.write_str(txt))), rest)
+    },
+    #state(sym) -> {
+      txt = interner_resolve_or_empty(interner, sym);
+      (h.write_variant(10, hh -> hh.write_str(txt)), rest)
+    },
+    #tuple(elems) -> (h.write_tag(11).write_u64(elems.len), push_types_rev(rest, elems)),
+    #array(elem) -> (h.write_tag(12), rest.push(elem)),
+    #func(params, results) -> {
+      // Write arities then push results below params so params hash first.
+      h1 = h.write_tag(13).write_u64(params.len).write_u64(results.len);
+      (h1, push_types_rev(push_types_rev(rest, results), params))
+    },
+    #union(alts) -> (h.write_tag(14).write_u64(alts.len), push_types_rev(rest, alts)),
+    #record(fields) -> {
+      h1 = h.write_tag(15).write_u64(fields.len);
+      hash_sorted_record_fields(h1, rest, sort_record_fields(fields, interner))
+    },
+    #map(k, v) -> (h.write_tag(16), rest.push(v).push(k)),
+    #set(elem) -> (h.write_tag(17), rest.push(elem)),
+    #range(elem) -> (h.write_tag(18), rest.push(elem)),
+  }
+}
+
+/// Hashes a [ZirType] iteratively using an explicit stack (zero native recursion).
+///
+/// Mirrors `crates/zed-zir/src/hash_facts.rs::hash_type` bit-for-bit across all 19 semantic type tags
+/// (`0..=18`), including UTF-8-sorted record fields.
+///
+/// ## Params
+/// - [h]: Owned structured hasher.
+/// - [root]: Root [ZirType] tree to hash.
+/// - [interner]: String interner for resolving symbol payloads.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+hash_type(h: FramedHasher, root: ZirType, interner: StringInterner) -> FramedHasher {
+  // Maintain an explicit LIFO stack so arbitrarily deep types remain stack-safe.
+  empty_stk: [ZirType] = [];
+  loop {
+    initial .cur = h;
+    initial stk: [ZirType] = [root];
+    while stk.len > 0;
+    (rest, ty) = stk.pop() else #empty -> (empty_stk, #unknown);
+    (next_h, next_stk) = hash_type_step(cur, rest, ty, interner);
+    cur' = next_h;
+    stk' = next_stk;
+  }.cur
+}
+
+/// Hashes an optional integer endpoint (`#none` or `#some(n)`).
+///
+/// ## Params
+/// - [h]: Structured hasher.
+/// - [opt]: Optional integer bound.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+local hash_opt_int(h: FramedHasher, opt: #none | #some(int)) -> FramedHasher {
+  match opt {
+    #none -> h.write_option(false, hn -> hn),
+    #some(v) -> h.write_option(true, hh -> hash_int(hh, v)),
+  }
+}
+
+/// Hashes a [DomainSummary] refinement record structurally.
+///
+/// Mirrors `crates/zed-zir/src/hash_facts.rs::hash_domain` verbatim, emitting `is_bottom`, optional interval
+/// endpoints, optional congruence `(rem, modulus)`, and optional finite set via length-framed per-element
+/// slice encoding.
+///
+/// ## Params
+/// - [h]: Owned structured hasher.
+/// - [dom]: Abstract domain refinement summary.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+hash_domain(h: FramedHasher, dom: DomainSummary) -> FramedHasher {
+  // 1. Bottom flag and optional interval `[lo..=hi]`.
+  h1 = h.write_bool(dom.is_bottom);
+  h2 = match dom.interval {
+    #none -> h1.write_option(false, hn -> hn),
+    iv -> h1.write_option(true, hh -> hash_opt_int(hash_opt_int(hh, iv.lo), iv.hi)),
+  };
+  // 2. Optional congruence `x == rem (mod modulus)`.
+  h3 = match dom.congruence {
+    #none -> h2.write_option(false, hn -> hn),
+    c -> h2.write_option(true, hh -> hash_int(hash_int(hh, c.rem), c.modulus)),
+  };
+  // 3. Optional finite integer set (`write_slice` appends `KIND_END` after each item).
+  match dom.finite_set {
+    #none -> h3.write_option(false, hn -> hn),
+    #some(xs) -> h3.write_option(
+      true,
+      hh -> hh.write_slice(xs.len, (c, i) -> hash_int(c, xs[i] else #outOfBounds -> 0)),
+    ),
+  }
+}
+
+/// Hashes an [EdgeFact] modulo raw `RegionId` numbering via [region_depths].
+///
+/// Mirrors `crates/zed-zir/src/hash_facts.rs::hash_edge_fact` bit-for-bit, replacing
+/// `AliasClass::Region(rid)` with its canonical lexical nesting depth (or `u32::MAX` when absent from
+/// [region_depths]).
+///
+/// ## Params
+/// - [h]: Owned structured hasher.
+/// - [fact]: Value edge fact record.
+/// - [interner]: String interner for resolving symbol payloads.
+/// - [region_depths]: Map from `RegionId` to canonical nesting depth.
+///
+/// ## Returns
+/// Updated [FramedHasher].
+hash_edge_fact(
+  h: FramedHasher,
+  fact: EdgeFact,
+  interner: StringInterner,
+  region_depths: int ->? int,
+) -> FramedHasher {
+  // 1. Static type and optional domain summary.
+  h1 = hash_type(h, fact.ty, interner);
+  h2 = match fact.domain {
+    #none -> h1.write_option(false, hn -> hn),
+    dom -> h1.write_option(true, hh -> hash_domain(hh, dom)),
+  };
+  // 2. Alias class (replacing raw `RegionId` with canonical depth).
+  h3 = match fact.alias {
+    #unknown -> h2.write_tag(0),
+    #unique -> h2.write_tag(1),
+    #shared -> h2.write_tag(2),
+    #borrowed -> h2.write_tag(3),
+    #region(rid) -> {
+      depth = region_depths.get(rid) else #notFound -> u32_max();
+      h2.write_variant(4, hh -> hh.write_u32(depth))
+    },
+  };
+  // 3. Purity classification.
+  h4 = match fact.purity {
+    #pure -> h3.write_tag(0),
+    #readOnly -> h3.write_tag(1),
+    #impure -> h3.write_tag(2),
+  };
+  // 4. Cost hint metadata.
+  h5 = match fact.cost {
+    #unknown -> h4.write_tag(0),
+    #constant(c) -> h4.write_variant(1, hh -> hh.write_u64(c)),
+    #linear -> h4.write_tag(2),
+    #linearLog -> h4.write_tag(3),
+    #bounded(work, alloc_bytes) -> h4.write_variant(4, hh -> hh.write_u64(work).write_u64(alloc_bytes)),
+    #workSpan(w_lb, w_ub, d_ub, a_ub, sc) -> h4.write_variant(
+      5,
+      hh -> hh.write_u64(w_lb).write_u64(w_ub).write_u64(d_ub).write_u64(a_ub).write_bool(sc),
+    ),
+  };
+  // 5. Optional content-addressed fact digest.
+  match fact.fact_addr {
+    #none -> h5.write_option(false, hn -> hn),
+    addr -> h5.write_option(true, hh -> hh.write_digest(addr.digest)),
+  }
+}

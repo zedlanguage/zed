@@ -1,0 +1,195 @@
+//! Framed BLAKE3-256 content hashes (`Domain::Zir`) for scan descriptors and lowered kernel bundles. Tuple
+//! identities are visited in preorder with an explicit work stack.
+//!
+//! Mirrors: crates/zed-zir/src/scan_hash.rs
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import zir.scan_types.{
+  BlellochPhase,
+  blelloch_phase_tag,
+  scan_direction_tag,
+  scan_execution_strategy_tag,
+  scan_monoid_op_tag,
+  scan_scalar_carrier_tag,
+  scan_semiring_tag,
+};
+
+import zir.scan_plan.{AssociativeCombiner, AtomicCombiner, ScanCombineSlot, ScanIdentity, ScanPlan};
+
+/// Domain-separation version tag for `ScanPlan` digests.
+SCAN_PLAN_HASH_TAG = "zed.zir.scan_plan.v1";
+
+/// Domain-separation version tag for lowered scan bundle digests.
+SCAN_LOWER_HASH_TAG = "zed.zir.scan_lower.v1";
+
+/// Encodes one scalar, affine, matrix, transition-table or fallback operator.
+///
+/// ## Params
+/// - [h]: Prefix state.
+/// - [atom]: Combiner descriptor.
+///
+/// ## Returns
+/// Updated hash state with the operator and its typed arguments.
+local write_atomic_combiner(h: Hasher, atom: AtomicCombiner) -> Hasher = match atom {
+  #directMonoid(op, c) -> h.write_u8(1).write_u8(scan_monoid_op_tag(op)).write_u8(scan_scalar_carrier_tag(c)),
+  #affineLinear(sr, c) -> h.write_u8(2).write_u8(scan_semiring_tag(sr)).write_u8(scan_scalar_carrier_tag(c)),
+  #matrixAffine(sr, c, d) -> h
+    .write_u8(3)
+    .write_u8(scan_semiring_tag(sr))
+    .write_u8(scan_scalar_carrier_tag(c))
+    .write_u8(d),
+  #finiteStateMap(n) -> h.write_u8(4).write_u32(n),
+  #sequentialFallback(c) -> h.write_u8(5).write_u8(scan_scalar_carrier_tag(c)),
+};
+
+/// Writes one identity header with its scalar payload or tuple count.
+///
+/// ## Params
+/// - [h]: Prefix state.
+/// - [id]: Identity node.
+///
+/// ## Returns
+/// State immediately before the first child.
+local write_identity_head(h: Hasher, id: ScanIdentity) -> Hasher = match id {
+  #intZero -> h.write_u8(1),
+  #intOne -> h.write_u8(2),
+  #intMinusOne -> h.write_u8(3),
+  #ratZero -> h.write_u8(4),
+  #ratOne -> h.write_u8(5),
+  #boolTrue -> h.write_u8(6),
+  #boolFalse -> h.write_u8(7),
+  #floatNegZero -> h.write_u8(8),
+  #floatOne -> h.write_u8(9),
+  #floatPosInf -> h.write_u8(18),
+  #floatNegInf -> h.write_u8(19),
+  #emptyStr -> h.write_u8(10),
+  #emptyBytes -> h.write_u8(11),
+  #emptyArray -> h.write_u8(12),
+  #affineIdentity(sr) -> h.write_u8(13).write_u8(scan_semiring_tag(sr)),
+  #matrixIdentity(dim, sr) -> h.write_u8(14).write_u8(dim).write_u8(scan_semiring_tag(sr)),
+  #fsmIdentity(n) -> h.write_u8(15).write_u32(n),
+  #tuple(xs) -> h.write_u8(16).write_u64(xs.len),
+  #noIdentity -> h.write_u8(17),
+};
+
+/// Visits tuple identities iteratively in preorder.
+///
+/// ## Params
+/// - [h]: Prefix state.
+/// - [root]: Outermost identity.
+///
+/// ## Returns
+/// Final state after all descendants.
+local write_identity_iter(h: Hasher, root: ScanIdentity) -> Hasher {
+  empty_stk: [ScanIdentity] = [];
+  loop _walk {
+    initial .state = h;
+    initial stack: [ScanIdentity] = [root];
+    while stack.len > 0;
+    (rest, id) = stack.pop() else #empty -> (empty_stk, #noIdentity);
+    state' = write_identity_head(state, id);
+    // Children are pushed in reverse so they are popped in forward order.
+    stack' = match id {
+      #tuple(xs) -> loop i {
+        initial .st = rest;
+        while i < xs.len;
+        st' = st.push(xs[xs.len - 1 - i] else #outOfBounds -> #noIdentity);
+      }.st,
+      _ -> rest,
+    };
+  }.state
+}
+
+/// Writes one product-monoid component.
+///
+/// ## Params
+/// - [h]: Prefix state.
+/// - [slot]: Component and dependency indices.
+///
+/// ## Returns
+/// State after the last dependency.
+local write_slot(h: Hasher, slot: ScanCombineSlot) -> Hasher {
+  head = h.write_u32(slot.slot_index).write_u8(scan_scalar_carrier_tag(slot.carrier));
+  atom = write_atomic_combiner(head, slot.combiner);
+  loop i {
+    initial state = write_identity_iter(atom, slot.identity).write_u64(slot.depends_on_slots.len);
+    while i < slot.depends_on_slots.len;
+    state' = state.write_u32(slot.depends_on_slots[i] else #outOfBounds -> 0);
+    state
+  }
+}
+
+/// Writes either an atomic operator or a product of slots.
+///
+/// ## Params
+/// - [h]: Prefix state.
+/// - [comb]: Top-level combiner.
+///
+/// ## Returns
+/// State after all slot descriptors.
+local write_associative_combiner(h: Hasher, comb: AssociativeCombiner) -> Hasher = match comb {
+  #single(a) -> write_atomic_combiner(h.write_u8(1), a),
+  #tupled(xs) -> loop i {
+    initial state = h.write_u8(2).write_u64(xs.len);
+    while i < xs.len;
+    state' = match xs[i] { #outOfBounds -> state, slot -> write_slot(state, slot) };
+    state
+  },
+};
+
+/// Computes the version-one plan digest over semantic fields in declaration order.
+///
+/// ## Params
+/// - [plan]: Prefix-scan descriptor.
+///
+/// ## Returns
+/// Domain-separated BLAKE3 digest.
+compute_scan_plan_digest(plan: ScanPlan) -> Digest {
+  h = hasher_new(#zir).write_str(SCAN_PLAN_HASH_TAG).write_u8(scan_direction_tag(plan.direction));
+  comb = write_associative_combiner(h, plan.combiner).write_u8(scan_execution_strategy_tag(plan.strategy));
+  id = write_identity_iter(comb, plan.identity);
+  p = plan.laws;
+  // Proof flags use the unsigned-byte frame kind used by the Rust protocol.
+  id
+    .write_u8(if p.associative then 1 else 0)
+    .write_u8(if p.commutative then 1 else 0)
+    .write_u8(if p.idempotent then 1 else 0)
+    .write_u8(if p.has_identity then 1 else 0)
+    .write_u8(if p.monotone_non_decreasing then 1 else 0)
+    .write_u8(if p.strictly_increasing then 1 else 0).finish
+}
+
+/// Computes a lowered scan bundle digest.
+///
+/// ## Params
+/// - [plan_digest]: Semantic plan hash.
+/// - [phases]: Ordered lowering phases.
+/// - [funcs]: Lift, combine, project and driver function identifiers.
+/// - [module_digest]: Alpha hash of the lowered module.
+///
+/// ## Returns
+/// Domain-separated BLAKE3 digest.
+compute_scan_lowered_digest(
+  plan_digest: Digest,
+  phases: [BlellochPhase],
+  funcs: (int, int, int, int),
+  module_digest: Digest,
+) -> Digest {
+  h = hasher_new(#zir).write_str(SCAN_LOWER_HASH_TAG).write_bytes(plan_digest.as_bytes);
+  ph = loop i {
+    initial state = h.write_u64(phases.len);
+    while i < phases.len;
+    state' = state.write_u8(blelloch_phase_tag(phases[i] else #outOfBounds -> #lift));
+    state
+  };
+  (lift, combine, project, driver) = funcs;
+  ph
+    .write_u32(lift)
+    .write_u32(combine)
+    .write_u32(project)
+    .write_u32(driver)
+    .write_bytes(module_digest.as_bytes).finish
+}

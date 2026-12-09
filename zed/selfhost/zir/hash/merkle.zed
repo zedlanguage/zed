@@ -1,0 +1,406 @@
+//! Canonical, order-independent radix-16 compressed prefix Merkle multiset trie for $O(\log F)$ module
+//! function-digest updates.
+//!
+//! Mirrors `crates/zed-zir/src/hash/merkle.rs` bit-for-bit in pure `SyntaxMode::DotAssign`. Keys are 33-byte
+//! arrays `[exported_u8, digest[0..32]]` indexed as 65 canonical nibbles (`0` = export flag, `1..65` =
+//! big-endian hex nibbles of the 32-byte digest). Root digests depend strictly on the multiset of
+//! `(exported, digest)` entries — never on `FuncId` numbering or edit history.
+//!
+//! Mirrors: crates/zed-zir/src/hash/merkle.rs.
+
+import zir.hash.merkle_ops.{
+  FuncDigestEntry,
+  FuncDigestTrie,
+  PathStep,
+  TrieBranch,
+  TrieLeaf,
+  TrieNode,
+  tag_trie_empty,
+  trie_alloc_leaf,
+  trie_alloc_node,
+  trie_empty_children,
+  trie_first_diff_nibble,
+  trie_free_node,
+  trie_hash_leaf,
+  trie_key_eq,
+  trie_key_nibble,
+  trie_make_key,
+  trie_node_digest,
+  trie_rehash_all_iterative,
+  trie_rehash_branch,
+  trie_rehash_path,
+  trie_replace_child,
+  trie_set_node,
+};
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+/// Creates an empty [FuncDigestTrie] with precomputed empty-trie digest.
+///
+/// Mirrors `FuncDigestTrie::new` / `FuncDigestTrie::default`.
+///
+/// ## Returns
+/// Empty [FuncDigestTrie].
+func_digest_trie_new() -> FuncDigestTrie {
+  empty_d = hasher_new(#zir).write_tag(tag_trie_empty()).finish;
+  FuncDigestTrie(nodes: [], free_head: -1, root: -1, empty_digest: empty_d)
+}
+
+/// Creates an empty [FuncDigestTrie] mirroring `FuncDigestTrie::with_capacity`.
+///
+/// ## Params
+/// - [funcs]: Expected number of function entries (hint).
+///
+/// ## Returns
+/// Empty [FuncDigestTrie].
+func_digest_trie_with_capacity(funcs: int) -> FuncDigestTrie {
+  // Arena grows dynamically in Zed; keep exact signature parity with Rust.
+  if funcs < 0 { func_digest_trie_new() } else { func_digest_trie_new() }
+}
+
+/// Returns the canonical, order-independent root digest of [trie] in $O(1)$ time.
+///
+/// ## Params
+/// - [trie]: Function digest multiset trie.
+///
+/// ## Returns
+/// 32-byte BLAKE3-256 root [Digest].
+func_digest_trie_root_digest(trie: FuncDigestTrie) -> Digest {
+  if trie.root < 0 { trie.empty_digest } else { trie_node_digest(trie, trie.root) }
+}
+
+/// Finds the first populated child index (`>= 0`) of branch [b], or `-1` if none.
+///
+/// ## Params
+/// - [b]: Internal branch node.
+///
+/// ## Returns
+/// First populated child arena index, or `-1`.
+local first_populated_child(b: TrieBranch) -> int {
+  loop nib {
+    initial .found = -1;
+    while nib < 16 && found < 0;
+    c = b.children[nib] else #outOfBounds -> -1;
+    if c >= 0 {
+      found' = c;
+    };
+  }.found
+}
+
+/// Samples any representative leaf key underneath the compressed path for [key].
+///
+/// ## Params
+/// - [trie]: Non-empty trie.
+/// - [key]: 33-byte key being inserted.
+///
+/// ## Returns
+/// 33-byte representative key of an existing leaf in [trie].
+local sample_leaf_key(trie: FuncDigestTrie, key: [int]) -> [int] {
+  def_n: TrieNode = #free(-1);
+  zeros = fill_ints(33, 0);
+  loop {
+    initial cur = trie.root;
+    initial done = false;
+    initial .res = zeros;
+    while !done;
+    match trie.nodes[cur] else #outOfBounds -> def_n {
+      #leaf(lf) -> {
+        res' = lf.key;
+        done' = true;
+      },
+      #branch(b) -> {
+        // Follow matching nibble if populated, otherwise descend into the first populated slot.
+        next = b.children[trie_key_nibble(key, b.split_nibble)] else #outOfBounds -> -1;
+        cur' = if next >= 0 then next else first_populated_child(b);
+      },
+      #free(_) -> {
+        done' = true;
+      },
+    };
+  }.res
+}
+
+/// Increments the multiplicity of an already-present leaf matching [key].
+///
+/// ## Params
+/// - [trie]: Owned trie containing [key].
+/// - [key]: 33-byte existing key.
+/// - [rehash]: Whether to update leaf and ancestor digests immediately.
+///
+/// ## Returns
+/// Updated [FuncDigestTrie].
+local increment_existing_leaf(trie: FuncDigestTrie, key: [int], rehash: bool) -> FuncDigestTrie {
+  def_n: TrieNode = #free(-1);
+  walk = loop {
+    initial .cur = trie.root;
+    initial .path: [PathStep] = [];
+    initial at_leaf = false;
+    while !at_leaf;
+    match trie.nodes[cur] else #outOfBounds -> def_n {
+      #branch(b) -> {
+        nib = trie_key_nibble(key, b.split_nibble);
+        path' = path.push(PathStep(branch: cur, nib:));
+        cur' = b.children[nib] else #outOfBounds -> -1;
+      },
+      _ -> {
+        at_leaf' = true;
+      },
+    };
+  };
+  t1 = match trie.nodes[walk.cur] else #outOfBounds -> def_n {
+    #leaf(lf) -> {
+      ncnt = lf.count + 1;
+      nd = if rehash then trie_hash_leaf(key, ncnt) else lf.digest;
+      nlf = TrieLeaf(key: lf.key, count: ncnt, digest: nd);
+      trie with { nodes = trie_set_node(trie.nodes, walk.cur, #leaf(nlf)) }
+    },
+    _ -> trie,
+  };
+  if rehash { trie_rehash_path(t1, walk.path) } else { t1 }
+}
+
+/// Splits or attaches a new leaf at first differing nibble [diff] along [key]'s path.
+///
+/// ## Params
+/// - [trie]: Owned non-empty trie.
+/// - [key]: New 33-byte key.
+/// - [sample_key]: Existing leaf key differing from [key] at [diff].
+/// - [diff]: First differing nibble index (`0..=64`).
+/// - [rehash]: Whether to eagerly maintain branch digests.
+///
+/// ## Returns
+/// Updated [FuncDigestTrie].
+local insert_diverging_key(
+  trie: FuncDigestTrie,
+  key: [int],
+  sample_key: [int],
+  diff: int,
+  rehash: bool,
+) -> FuncDigestTrie {
+  def_n: TrieNode = #free(-1);
+  // Descend until reaching a leaf or a branch whose `split_nibble >= diff`.
+  walk = loop {
+    initial .cur = trie.root;
+    initial .path: [PathStep] = [];
+    initial stopped = false;
+    while !stopped;
+    match trie.nodes[cur] else #outOfBounds -> def_n {
+      #branch(b) -> if b.split_nibble >= diff {
+        stopped' = true;
+      } else {
+        nib = trie_key_nibble(key, b.split_nibble);
+        path' = path.push(PathStep(branch: cur, nib:));
+        cur' = b.children[nib] else #outOfBounds -> -1;
+      },
+      _ -> {
+        stopped' = true;
+      },
+    };
+  };
+  (t1, new_leaf) = trie_alloc_leaf(trie, key, 1, rehash);
+  new_nib = trie_key_nibble(key, diff);
+  // Case 1: `walk.cur` already splits at `diff` — insert into its free slot.
+  attached = match t1.nodes[walk.cur] else #outOfBounds -> def_n {
+    #branch(b) -> if b.split_nibble == diff {
+      nb = b with { children = set_int(b.children, new_nib, new_leaf), child_count = b.child_count + 1 };
+      t2 = t1 with { nodes = trie_set_node(t1.nodes, walk.cur, #branch(nb)) };
+      t3 = if rehash { trie_rehash_path(trie_rehash_branch(t2, walk.cur), walk.path) } else { t2 };
+      #some(t3)
+    } else { #none },
+    _ -> #none,
+  };
+  match attached {
+    #some(done_t) -> done_t,
+    #none -> {
+      // Case 2: splice a new 2-way branch above `walk.cur` at `diff`.
+      ch0 = set_int(trie_empty_children(), trie_key_nibble(sample_key, diff), walk.cur);
+      ch1 = set_int(ch0, new_nib, new_leaf);
+      br_node: TrieNode = #branch(
+        TrieBranch(split_nibble: diff, child_count: 2, children: ch1, digest: digest_zero()),
+      );
+      (t2, br_idx) = trie_alloc_node(t1, br_node);
+      t3 = if rehash { trie_rehash_branch(t2, br_idx) } else { t2 };
+      t4 = trie_replace_child(t3, walk.path, br_idx);
+      if rehash { trie_rehash_path(t4, walk.path) } else { t4 }
+    },
+  }
+}
+
+/// Inserts a 33-byte [key], optionally updating ancestor hashes immediately.
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [key]: 33-byte key.
+/// - [rehash]: `true` for incremental $O(\log F)$ hashing; `false` for bulk build.
+///
+/// ## Returns
+/// Updated [FuncDigestTrie].
+local insert_inner(trie: FuncDigestTrie, key: [int], rehash: bool) -> FuncDigestTrie {
+  if trie.root < 0 {
+    (t1, idx) = trie_alloc_leaf(trie, key, 1, rehash);
+    t1 with { root = idx }
+  } else {
+    sample = sample_leaf_key(trie, key);
+    match trie_first_diff_nibble(key, sample) {
+      #none -> increment_existing_leaf(trie, key, rehash),
+      #some(diff) -> insert_diverging_key(trie, key, sample, diff, rehash),
+    }
+  }
+}
+
+/// Builds a [FuncDigestTrie] from [entries] in $O(F)$ hashes (one bottom-up pass).
+///
+/// Mirrors `FuncDigestTrie::from_entries`.
+///
+/// ## Params
+/// - [entries]: Array of [FuncDigestEntry] `(exported, digest)` pairs.
+///
+/// ## Returns
+/// Fully hashed [FuncDigestTrie].
+func_digest_trie_from_entries(entries: [FuncDigestEntry]) -> FuncDigestTrie {
+  def_e: FuncDigestEntry = FuncDigestEntry(exported: false, digest: digest_zero());
+  built = loop i {
+    initial .t = func_digest_trie_with_capacity(entries.len);
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    t' = insert_inner(t, trie_make_key(e.exported, e.digest), false);
+  }.t;
+  trie_rehash_all_iterative(built)
+}
+
+/// Inserts one `(exported, digest)` occurrence and updates ancestors in $O(\log F)$.
+///
+/// Mirrors `FuncDigestTrie::insert`.
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [exported]: Function export flag.
+/// - [digest]: 32-byte function digest.
+///
+/// ## Returns
+/// Updated [FuncDigestTrie].
+func_digest_trie_insert(trie: FuncDigestTrie, exported: bool, digest: Digest) -> FuncDigestTrie {
+  insert_inner(trie, trie_make_key(exported, digest), true)
+}
+
+/// Detaches child slot [nib] from [parent]; returns `#some(only_child)` if 1 child remains.
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [parent]: Parent branch index.
+/// - [nib]: Nibble slot being cleared.
+///
+/// ## Returns
+/// Tuple `(updated_trie, collapsed_only_child)`.
+local detach_branch_child(trie: FuncDigestTrie, parent: int, nib: int) -> (
+  FuncDigestTrie,
+  #none | #some(int),
+) {
+  def_n: TrieNode = #free(-1);
+  match trie.nodes[parent] else #outOfBounds -> def_n {
+    #branch(b) -> {
+      nch = set_int(b.children, nib, -1);
+      ncnt = b.child_count - 1;
+      nb = b with { children = nch, child_count = ncnt };
+      t1 = trie with { nodes = trie_set_node(trie.nodes, parent, #branch(nb)) };
+      only = if ncnt == 1 {
+        c = first_populated_child(nb);
+        if c >= 0 { #some(c) } else { #none }
+      } else { #none };
+      (t1, only)
+    },
+    _ -> (trie, #none),
+  }
+}
+
+/// Removes one `(exported, digest)` occurrence and updates ancestors in $O(\log F)$.
+///
+/// Mirrors `FuncDigestTrie::remove`.
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [exported]: Function export flag.
+/// - [digest]: 32-byte function digest.
+///
+/// ## Returns
+/// Tuple `(updated_trie, removed)` where `removed` is `true` iff an occurrence existed.
+func_digest_trie_remove(trie: FuncDigestTrie, exported: bool, digest: Digest) -> (FuncDigestTrie, bool) {
+  key = trie_make_key(exported, digest);
+  if trie.root < 0 { (trie, false) } else {
+    def_n: TrieNode = #free(-1);
+    walk = loop {
+      initial .cur = trie.root;
+      initial .path: [PathStep] = [];
+      initial .miss = false;
+      initial stopped = false;
+      while !stopped;
+      match trie.nodes[cur] else #outOfBounds -> def_n {
+        #branch(b) -> {
+          nib = trie_key_nibble(key, b.split_nibble);
+          next = b.children[nib] else #outOfBounds -> -1;
+          if next < 0 {
+            miss' = true;
+            stopped' = true;
+          } else {
+            path' = path.push(PathStep(branch: cur, nib:));
+            cur' = next;
+          };
+        },
+        _ -> {
+          stopped' = true;
+        },
+      };
+    };
+    if walk.miss { (trie, false) } else {
+      match trie.nodes[walk.cur] else #outOfBounds -> def_n {
+        #leaf(lf) -> if !trie_key_eq(lf.key, key) { (trie, false) } else if lf.count > 1 {
+          ncnt = lf.count - 1;
+          nlf = TrieLeaf(key:, count: ncnt, digest: trie_hash_leaf(key, ncnt));
+          t1 = trie with { nodes = trie_set_node(trie.nodes, walk.cur, #leaf(nlf)) };
+          (trie_rehash_path(t1, walk.path), true)
+        } else {
+          // Delete leaf and collapse any unary parent branch to preserve canonical shape.
+          t1 = trie_free_node(trie, walk.cur);
+          if walk.path.len == 0 { (t1 with { root = -1 }, true) } else {
+            empty_ps: [PathStep] = [];
+            def_ps: PathStep = PathStep(branch: -1, nib: 0);
+            (rem_path, last) = walk.path.pop() else #empty -> (empty_ps, def_ps);
+            (t2, only_opt) = detach_branch_child(t1, last.branch, last.nib);
+            t3 = match only_opt {
+              #some(only_child) -> trie_replace_child(trie_free_node(t2, last.branch), rem_path, only_child),
+              #none -> trie_rehash_branch(t2, last.branch),
+            };
+            (trie_rehash_path(t3, rem_path), true)
+          }
+        },
+        _ -> (trie, false),
+      }
+    }
+  }
+}
+
+/// Replaces one `(exported, old_digest)` with `(exported, new_digest)` in $O(\log F)$.
+///
+/// Mirrors `FuncDigestTrie::update` with upsert semantics and $O(1)$ no-op when `old_digest == new_digest`.
+///
+/// ## Params
+/// - [trie]: Owned trie.
+/// - [exported]: Function export flag.
+/// - [old_digest]: Previous function digest.
+/// - [new_digest]: Replacement function digest.
+///
+/// ## Returns
+/// Tuple `(updated_trie, existed)` where `existed` is `true` iff `old_digest` was removed.
+func_digest_trie_update(trie: FuncDigestTrie, exported: bool, old_digest: Digest, new_digest: Digest) -> (
+  FuncDigestTrie,
+  bool,
+) {
+  if digest_eq(old_digest, new_digest) { (trie, true) } else {
+    (t1, existed) = func_digest_trie_remove(trie, exported, old_digest);
+    (func_digest_trie_insert(t1, exported, new_digest), existed)
+  }
+}

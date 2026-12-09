@@ -1,0 +1,317 @@
+//! Scoped flat-arena RVSDG builder core (`ParamSpec`, `ModuleBuilder`, region, function, constant, and
+//! low-level node emission).
+//!
+//! Mirrors: crates/zed-zir/src/builder.rs lines 1..240 and 415..498 in pure `SyntaxMode::DotAssign`.
+//! High-level node emitters (`emit_const`, `emit_prim`, `emit_lambda`, `emit_apply`, `emit_gamma`,
+//! `emit_theta`, `emit_else_handle`, `emit_port_call`, `emit_load_param`, `emit_return`, `emit_par_bool`,
+//! `emit_par_fork`, `emit_dag_schedule`) live in `zir.builder_emit`.
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.intrinsics.{IntrinsicId};
+
+import zir.intrinsics_tiers.{IntrinsicTag};
+
+import zir.ir.{FuncDef, Node, Region, RegionKind, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, id_span_new};
+
+import zir.keypath.{ValueKeyPath};
+
+import zir.remap.{NodeRemapInfo};
+
+import zir.keypath_hash.{validate_keypath_entry};
+
+import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.bytes.{int_fits_u32};
+
+import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
+
+/// Parameter descriptor passed when creating an RVSDG region.
+///
+/// ## Fields
+/// - [name]: Optional debug binder name (ignored by α-invariant hashing).
+/// - [fact]: Explicit edge fact attached to the bound parameter value.
+struct ParamSpec { name: #none | #some(SymId), fact: EdgeFact }
+
+/// Creates an unnamed [ParamSpec] carrying [fact].
+param_spec_new(fact: EdgeFact) -> ParamSpec {
+  ParamSpec(name: #none, fact:)
+}
+
+/// Creates a named [ParamSpec] carrying [name] and [fact].
+param_spec_named(name: SymId, fact: EdgeFact) -> ParamSpec {
+  ParamSpec(name: #some(name), fact:)
+}
+
+/// Creates a [ParamSpec] with optional [name] and simple type [ty].
+param_spec_typed(name: #none | #some(SymId), ty: ZirType) -> ParamSpec {
+  ParamSpec(name:, fact: edge_fact_typed(ty))
+}
+
+/// Incremental flat-arena builder producing a [ZirModule].
+///
+/// ## Fields
+/// - [module]: Module under construction.
+/// - [keypath_seen]: Duplicate-attachment guard bitset indexed by `ValueId`.
+/// - [remap_seen]: Duplicate-attachment guard bitset indexed by `NodeId`.
+struct ModuleBuilder { module: ZirModule, keypath_seen: BitSet, remap_seen: BitSet }
+
+/// Creates an empty [ModuleBuilder].
+builder_new() -> ModuleBuilder {
+  ModuleBuilder(
+    module: zir_module_new(),
+    keypath_seen: bitset_with_capacity(0),
+    remap_seen: bitset_with_capacity(0),
+  )
+}
+
+/// Consumes [b] and returns the completed [ZirModule].
+builder_finish(b: ModuleBuilder) -> ZirModule {
+  b.module
+}
+
+/// Sets the designated entry function [func] on [b].
+builder_set_entry(b: ModuleBuilder, func: FuncId) -> ModuleBuilder {
+  b with { module = b.module with { entry = #some(func) } }
+}
+
+/// Records an `@intrinsic("<id>")` tag for top-level function [func].
+builder_record_intrinsic(b: ModuleBuilder, func: FuncId, id: IntrinsicId) -> ModuleBuilder {
+  m = b.module;
+  b with { module = m with { intrinsics = m.intrinsics.push(IntrinsicTag(func:, id:)) } }
+}
+
+/// Marks top-level function [func] as `@cryptosafe`.
+builder_record_cryptosafe(b: ModuleBuilder, func: FuncId) -> ModuleBuilder {
+  m = b.module;
+  b with { module = m with { cryptosafe_funcs = m.cryptosafe_funcs.push(func) } }
+}
+
+/// Replaces slot [idx] of `[Region]` without creating an `RC=2` fallback copy.
+local set_region(rs: [Region], idx: int, val: Region) -> [Region] {
+  if idx < 0 || idx >= rs.len { rs } else { rs.set(idx, val) else #outOfBounds -> [] }
+}
+
+/// Replaces slot [idx] of `[EdgeFact]` without creating an `RC=2` fallback copy.
+local set_edge_fact(fs: [EdgeFact], idx: int, val: EdgeFact) -> [EdgeFact] {
+  if idx < 0 || idx >= fs.len { fs } else { fs.set(idx, val) else #outOfBounds -> [] }
+}
+
+/// Appends [items] onto integer [pool], returning `(updated_pool, span)` or `#err`.
+builder_push_int_pool(pool: [int], items: [int], what: Utf8String) -> ([int], IdSpan) | #err(ZirError) {
+  start = pool.len;
+  len = items.len;
+  if !int_fits_u32(start) || !int_fits_u32(len) { #err(#capacityOverflow(what)) } else {
+    next = loop i {
+      initial .acc = pool;
+      while i < len;
+      acc' = acc.push(items[i] else #outOfBounds -> 0);
+    }.acc;
+    (next, id_span_new(start, len))
+  }
+}
+
+/// Interns constant [val] into `b.module.consts` and returns `(builder, ConstId)`.
+builder_add_const(b: ModuleBuilder, val: ConstVal) -> (ModuleBuilder, ConstId) | #err(ZirError) {
+  cid = b.module.consts.len;
+  if !int_fits_u32(cid) { #err(#capacityOverflow("consts")) } else {
+    m = b.module;
+    (b with { module = m with { consts = m.consts.push(val) } }, cid)
+  }
+}
+
+/// Appends one SSA value and its parallel [EdgeFact] onto [b].
+local push_value(b: ModuleBuilder, def: ValueDef, fact: EdgeFact) -> (ModuleBuilder, ValueId)
+  | #err(ZirError) {
+  vid = b.module.values.len;
+  if !int_fits_u32(vid) { #err(#capacityOverflow("values")) } else {
+    m = b.module;
+    m2 = m with { values = m.values.push(def), edge_facts = m.edge_facts.push(fact) };
+    (b with { module = m2 }, vid)
+  }
+}
+
+/// Creates a new [Region] of [kind] with [params] and returns `(builder, rid, param_ids)`.
+builder_create_region(b: ModuleBuilder, kind: RegionKind, params: [ParamSpec]) -> (
+  ModuleBuilder,
+  RegionId,
+  [ValueId],
+)
+  | #err(ZirError) {
+  rid = b.module.regions.len;
+  if !int_fits_u32(rid) || !int_fits_u32(params.len) { #err(#capacityOverflow("regions")) } else {
+    m0 = b.module;
+    reg0 = Region(kind:, params: [], nodes: [], results: []);
+    b0 = b with { module = m0 with { regions = m0.regions.push(reg0) } };
+    // Push one SSA `ValueDef` per parameter slot in lockstep with `edge_facts`.
+    res = loop i {
+      initial .cur = b0;
+      initial .pids: [ValueId] = [];
+      initial .failed = false;
+      initial .err_val: ZirError = #capacityOverflow("values");
+      while i < params.len && !failed;
+      spec = params[i] else #outOfBounds -> param_spec_new(edge_fact_typed(#unknown));
+      vdef = ValueDef(region: rid, origin: #regionParam(rid, i), name: spec.name);
+      match push_value(cur, vdef, spec.fact) {
+        #err(e) -> {
+          failed' = true;
+          err_val' = e;
+        },
+        (next_b, vid) -> {
+          cur' = next_b;
+          pids' = pids.push(vid);
+        },
+      };
+    };
+    if res.failed { #err(res.err_val) } else {
+      m1 = res.cur.module;
+      reg1 = Region(kind:, params: res.pids, nodes: [], results: []);
+      m2 = m1 with { regions = set_region(m1.regions, rid, reg1) };
+      (res.cur with { module = m2 }, rid, res.pids)
+    }
+  }
+}
+
+/// Sets the result values yielded by [region] on [b].
+builder_set_region_results(b: ModuleBuilder, region: RegionId, results: [ValueId]) -> ModuleBuilder
+  | #err(ZirError) {
+  cnt = b.module.regions.len;
+  if region < 0 || region >= cnt { #err(#regionOutOfBounds(region, cnt)) } else {
+    old = b.module.regions[region]
+      else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
+    upd = old with { results = results };
+    b with { module = b.module with { regions = set_region(b.module.regions, region, upd) } }
+  }
+}
+
+/// Registers a top-level function owning [body] and returns `(builder, FuncId)`.
+builder_add_function(b: ModuleBuilder, name: SymId, body: RegionId, exported: bool, span: Span) -> (
+  ModuleBuilder,
+  FuncId,
+)
+  | #err(ZirError) {
+  fid = b.module.funcs.len;
+  if !int_fits_u32(fid) { #err(#capacityOverflow("funcs")) } else {
+    fdef = FuncDef(name:, body:, exported:, span:);
+    (b with { module = b.module with { funcs = b.module.funcs.push(fdef) } }, fid)
+  }
+}
+
+/// Creates a `#function` region and registers a top-level [FuncDef].
+builder_begin_function(b: ModuleBuilder, name: SymId, params: [ParamSpec], exported: bool, span: Span) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+)
+  | #err(ZirError) {
+  match builder_create_region(b, #function, params) {
+    #err(e) -> #err(e),
+    (b1, body, pvals) -> match builder_add_function(b1, name, body, exported, span) {
+      #err(e) -> #err(e),
+      (b2, fid) -> (b2, fid, body, pvals),
+    },
+  }
+}
+
+/// Updates the [EdgeFact] attached to [value] in `b.module.edge_facts`.
+builder_set_fact(b: ModuleBuilder, value: ValueId, fact: EdgeFact) -> ModuleBuilder | #err(ZirError) {
+  cnt = b.module.values.len;
+  if value < 0 || value >= cnt { #err(#valueOutOfBounds(value, cnt)) } else {
+    b with { module = b.module with { edge_facts = set_edge_fact(b.module.edge_facts, value, fact) } }
+  }
+}
+
+/// Attaches a provenance [ValueKeyPath] descriptor to an existing SSA value.
+builder_attach_keypath(b: ModuleBuilder, kp: ValueKeyPath) -> ModuleBuilder | #err(ZirError) {
+  match validate_keypath_entry(kp, b.module.values.len) {
+    #err(e) -> #err(e),
+    #ok -> {
+      (next_seen, inserted) = bitset_insert(b.keypath_seen, kp.value);
+      if !inserted { #err(#invalidKeyPath(kp.value, "duplicate keypath annotation on value")) } else {
+        m = b.module with { keypaths = b.module.keypaths.push(kp) };
+        b with { module = m, keypath_seen = next_seen }
+      }
+    },
+  }
+}
+
+/// Attaches [info] to `b.module.remaps` while enforcing per-node uniqueness.
+builder_push_remap_unchecked(b: ModuleBuilder, info: NodeRemapInfo) -> ModuleBuilder | #err(ZirError) {
+  (next_seen, inserted) = bitset_insert(b.remap_seen, info.node);
+  if !inserted { #err(#invalidRemap(info.node, "duplicate remap metadata on node")) } else {
+    m = b.module with { remaps = b.module.remaps.push(info) };
+    b with { module = m, remap_seen = next_seen }
+  }
+}
+
+/// Low-level emitter appending any [NodeKind] with explicit [inputs] and [out_facts].
+builder_emit_node(
+  b: ModuleBuilder,
+  region: RegionId,
+  kind: NodeKind,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ModuleBuilder, NodeId, [ValueId]) | #err(ZirError) {
+  rcnt = b.module.regions.len;
+  if region < 0 || region >= rcnt { #err(#regionOutOfBounds(region, rcnt)) } else if !int_fits_u32(
+    b.module.nodes.len,
+  )
+    || !int_fits_u32(out_facts.len) { #err(#capacityOverflow("nodes")) } else {
+    match builder_push_int_pool(b.module.value_pool, inputs, "value_pool") {
+      #err(e) -> #err(e),
+      (vp1, in_span) -> {
+        nid = b.module.nodes.len;
+        b1 = b with { module = b.module with { value_pool = vp1 } };
+        // Allocate one SSA output `ValueDef` + parallel `EdgeFact` per entry of `out_facts`.
+        ores = loop i {
+          initial .cur = b1;
+          initial .oids: [ValueId] = [];
+          initial .failed = false;
+          initial .err_val: ZirError = #capacityOverflow("values");
+          while i < out_facts.len && !failed;
+          ef = out_facts[i] else #outOfBounds -> edge_fact_typed(#unknown);
+          vdef = ValueDef(region:, origin: #nodeOutput(nid, i), name: #none);
+          match push_value(cur, vdef, ef) {
+            #err(e) -> {
+              failed' = true;
+              err_val' = e;
+            },
+            (nb, vid) -> {
+              cur' = nb;
+              oids' = oids.push(vid);
+            },
+          };
+        };
+        if ores.failed { #err(ores.err_val) } else {
+          match builder_push_int_pool(ores.cur.module.value_pool, ores.oids, "value_pool") {
+            #err(e) -> #err(e),
+            (vp2, out_span) -> {
+              m2 = ores.cur.module;
+              nd = Node(region:, kind:, inputs: in_span, outputs: out_span);
+              def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+              old_reg = m2.regions[region] else #outOfBounds -> def_reg;
+              upd_reg = old_reg with { nodes = old_reg.nodes.push(nid) };
+              m3 = m2 with {
+                value_pool = vp2,
+                nodes = m2.nodes.push(nd),
+                node_spans = m2.node_spans.push(span),
+                regions = set_region(m2.regions, region, upd_reg),
+              };
+              (ores.cur with { module = m3 }, nid, ores.oids)
+            },
+          }
+        }
+      },
+    }
+  }
+}

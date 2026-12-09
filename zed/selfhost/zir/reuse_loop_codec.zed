@@ -1,0 +1,426 @@
+//! Framed `Domain::Zir` α-invariant BLAKE3-256 content addressing and the binary encoder for `ReuseLoopPlan`.
+//! The decoder is in `zir.reuse_loop_codec_decode`.
+//!
+//! Rust sorts the hash keys as tuples. Here each witness vector is sorted as a list of indices, stably, by
+//! fixed-width key chunks from least to most significant, which gives the same lexicographic order; equal
+//! keys write equal bytes, so the digest is the same.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_codec.rs
+
+import zir.bytes.{int_to_le_bytes};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_reuse.layout.{ReuseLayout, ReuseSizeClass};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import zir.reuse_loop_types.{
+  FrameCallableSite,
+  FuncEscapeSummary,
+  ReuseLoopPlan,
+  ReuseSitePlan,
+  TrmcLoweredFunc,
+  closure_alloc_mode_tag,
+  reuse_dispatch_kind_tag,
+  reuse_scope_tag,
+  trmc_hole_op_tag,
+};
+
+import ds.radix.{radix_sort_order_u64};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner};
+
+import span.types.{u32_max};
+
+/// Magic bytes identifying a canonical `ReuseLoopPlan` binary payload (`b"ZRLP"`).
+REUSE_LOOP_CODEC_MAGIC: [int] = [0x5A, 0x52, 0x4C, 0x50];
+
+/// Current binary schema version for `ReuseLoopPlan`.
+REUSE_LOOP_CODEC_VERSION = 1;
+
+/// Domain-separation version tag for `ReuseLoopPlan` BLAKE3 digests.
+REUSE_LOOP_HASH_TAG = "zed.zir.reuse_loop.v1";
+
+/// Computes the α-invariant framed BLAKE3-256 digest of [plan] bound to the α-invariant digest of [m] under
+/// `Domain::Zir`.
+///
+/// ## Params
+/// - [plan]: Plan to hash; its `stats` and `digest` fields are not hashed.
+/// - [m]: Module the plan belongs to.
+/// - [interner]: String interner used by the module digest.
+///
+/// ## Returns
+/// The plan digest.
+///
+/// ## Fails
+/// - `#invalidZir` if the module digest fails.
+compute_reuse_loop_digest(plan: ReuseLoopPlan, m: ZirModule, interner: StringInterner) -> Digest
+  | #err(ReuseLoopError) = match alpha_hash_module(m, interner) {
+  #err(e) -> #err(#invalidZir(e)),
+  mod_digest -> {
+    h0 = hasher_new(#zir).write_str(REUSE_LOOP_HASH_TAG).write_bytes(mod_digest.as_bytes);
+    h1 = hash_reuse_sites(h0, plan.reuse_sites);
+    hash_trmc_and_escapes(h1, plan.trmc_funcs, plan.func_escapes, plan.closure_sites).finish
+  },
+};
+
+/// Returns `1` for `true` and `0` for `false` (Rust `u8::from(bool)`).
+///
+/// ## Params
+/// - [b]: Boolean.
+///
+/// ## Returns
+/// `0` or `1`.
+local bool_u8(b: bool) -> int = if b then 1 else 0;
+
+/// Computes the stable ascending order of `n` keys given as fixed-width chunks, most significant chunk first,
+/// by one stable radix pass per chunk from the least significant one.
+///
+/// ## Params
+/// - [n]: Number of keys.
+/// - [chunks]: `chunks[k][i]` is chunk `k` of key `i`; every chunk is below `2^64`.
+///
+/// ## Returns
+/// Permutation `ord` with keys `ord[0], ord[1], ...` in ascending lexicographic order.
+local lex_sort_order(n: int, chunks: [[int]]) -> [int] {
+  start = loop i {
+    initial .ord: [int] = [];
+    while i < n;
+    ord' = ord.push(i);
+  }.ord;
+  loop i {
+    initial .ord = start;
+    while i < chunks.len;
+    chunk: [int] = chunks[chunks.len - 1 - i] else #outOfBounds -> [];
+    keys = loop j {
+      initial .ks: [int] = [];
+      while j < ord.len;
+      ks' = ks.push(chunk[ord[j] else #outOfBounds -> 0] else #outOfBounds -> 0);
+    }.ks;
+    perm = radix_sort_order_u64(keys);
+    ord' = loop j {
+      initial .next: [int] = [];
+      while j < perm.len;
+      next' = next.push(ord[perm[j] else #outOfBounds -> 0] else #outOfBounds -> 0);
+    }.next;
+  }.ord
+}
+
+/// Hashes the sorted reuse-site keys, prefixed by their count.
+///
+/// ## Params
+/// - [h]: Running hasher.
+/// - [sites]: Reuse sites; ids are not hashed.
+///
+/// ## Returns
+/// The updated hasher.
+local hash_reuse_sites(h: Hasher, sites: [ReuseSitePlan]) -> Hasher {
+  // Chunks: (scope, dispatch, from layout), (target layout, size class tag), (size class n, flags).
+  chunks = loop i {
+    initial .c1: [int] = [];
+    initial .c2: [int] = [];
+    initial .c3: [int] = [];
+    while i < sites.len;
+    s = sites[i] else #outOfBounds -> no_site();
+    (fl0, fl1) = layout_pair(s.from_layout);
+    (tl0, tl1) = layout_pair(s.target_layout);
+    (sz0, sz1) = size_class_pair(s.size_class);
+    c1' = c1.push(
+      shl(reuse_scope_tag(s.scope), 48) + shl(reuse_dispatch_kind_tag(s.dispatch), 40) + shl(fl0, 32) + fl1,
+    );
+    c2' = c2.push(shl(tl0, 40) + shl(tl1, 8) + sz0);
+    c3' = c3.push(
+      shl(sz1, 16) + shl(bool_u8(s.composes_with_dismantle), 8) + bool_u8(s.respects_restitution),
+    );
+  };
+  ord = lex_sort_order(sites.len, [chunks.c1, chunks.c2, chunks.c3]);
+  loop i {
+    initial .acc = h.write_u64(sites.len);
+    while i < ord.len;
+    s = sites[ord[i] else #outOfBounds -> 0] else #outOfBounds -> no_site();
+    (fl0, fl1) = layout_pair(s.from_layout);
+    (tl0, tl1) = layout_pair(s.target_layout);
+    (sz0, sz1) = size_class_pair(s.size_class);
+    acc' = acc
+      .write_u8(reuse_scope_tag(s.scope))
+      .write_u8(reuse_dispatch_kind_tag(s.dispatch))
+      .write_u8(fl0)
+      .write_u32(fl1)
+      .write_u8(tl0)
+      .write_u32(tl1)
+      .write_u8(sz0)
+      .write_u32(sz1)
+      .write_u8(bool_u8(s.composes_with_dismantle))
+      .write_u8(bool_u8(s.respects_restitution));
+  }.acc
+}
+
+/// Hashes the sorted TRMC keys, escape-summary keys and closure keys, each list prefixed by its count.
+///
+/// ## Params
+/// - [h]: Running hasher.
+/// - [trmc_funcs]: TRMC witnesses.
+/// - [func_escapes]: Escape summaries.
+/// - [closure_sites]: Closure classifications.
+///
+/// ## Returns
+/// The updated hasher.
+local hash_trmc_and_escapes(
+  h: Hasher,
+  trmc_funcs: [TrmcLoweredFunc],
+  func_escapes: [FuncEscapeSummary],
+  closure_sites: [FrameCallableSite],
+) -> Hasher {
+  // TRMC chunks: (layout), (hole index, zero-init op, write op, abort flag).
+  tk = loop i {
+    initial .c1: [int] = [];
+    initial .c2: [int] = [];
+    while i < trmc_funcs.len;
+    t = trmc_funcs[i] else #outOfBounds -> no_trmc();
+    (cl0, cl1) = layout_pair(t.constructor_layout);
+    c1' = c1.push(shl(cl0, 32) + cl1);
+    c2' = c2.push(
+      shl(t.hole_field_index, 24)
+        + shl(trmc_hole_op_tag(t.zero_init_op), 16)
+        + shl(trmc_hole_op_tag(t.write_hole_op), 8)
+        + bool_u8(t.abort_drop_safe),
+    );
+  };
+  trmc_ord = lex_sort_order(trmc_funcs.len, [tk.c1, tk.c2]);
+  h1 = loop i {
+    initial .acc = h.write_u64(trmc_funcs.len);
+    while i < trmc_ord.len;
+    t = trmc_funcs[trmc_ord[i] else #outOfBounds -> 0] else #outOfBounds -> no_trmc();
+    (cl0, cl1) = layout_pair(t.constructor_layout);
+    acc' = acc
+      .write_u8(cl0)
+      .write_u32(cl1)
+      .write_u32(t.hole_field_index)
+      .write_u8(trmc_hole_op_tag(t.zero_init_op))
+      .write_u8(trmc_hole_op_tag(t.write_hole_op))
+      .write_u8(bool_u8(t.abort_drop_safe));
+  }.acc;
+  // Escape chunks: (param count, high mask word), (low mask word).
+  ek = loop i {
+    initial .c1: [int] = [];
+    initial .c2: [int] = [];
+    while i < func_escapes.len;
+    e = func_escapes[i] else #outOfBounds -> no_escape();
+    c1' = c1.push(shl(e.param_count, 32) + bitAnd(shr(e.nonescaping_fn_params, 32), 0xFFFF_FFFF));
+    c2' = c2.push(bitAnd(e.nonescaping_fn_params, 0xFFFF_FFFF));
+  };
+  esc_ord = lex_sort_order(func_escapes.len, [ek.c1, ek.c2]);
+  h2 = loop i {
+    initial .acc = h1.write_u64(func_escapes.len);
+    while i < esc_ord.len;
+    e = func_escapes[esc_ord[i] else #outOfBounds -> 0] else #outOfBounds -> no_escape();
+    acc' = acc.write_u32(e.param_count).write_u64(e.nonescaping_fn_params);
+  }.acc;
+  ck = loop i {
+    initial .c1: [int] = [];
+    while i < closure_sites.len;
+    c = closure_sites[i] else #outOfBounds -> no_closure();
+    c1' = c1.push(shl(closure_alloc_mode_tag(c.alloc_mode), 8) + bool_u8(has_sentinel(c)));
+  }.c1;
+  clo_ord = lex_sort_order(closure_sites.len, [ck]);
+  loop i {
+    initial .acc = h2.write_u64(closure_sites.len);
+    while i < clo_ord.len;
+    c = closure_sites[clo_ord[i] else #outOfBounds -> 0] else #outOfBounds -> no_closure();
+    acc' = acc.write_u8(closure_alloc_mode_tag(c.alloc_mode)).write_u8(bool_u8(has_sentinel(c)));
+  }.acc
+}
+
+/// Returns the fallback reuse site for an index read that the loop bound already checked.
+///
+/// ## Returns
+/// A site with zero ids, range layouts and cleared flags.
+local no_site() -> ReuseSitePlan = ReuseSitePlan(
+  region: 0,
+  from: 0,
+  target_node: 0,
+  from_layout: #range,
+  target_layout: #range,
+  size_class: #range,
+  scope: #acyclicRegion,
+  dispatch: #dynamicCheckRcOne,
+  composes_with_dismantle: false,
+  respects_restitution: false,
+);
+
+/// Returns the fallback TRMC witness for an index read that the loop bound already checked.
+///
+/// ## Returns
+/// A witness with zero ids and a range layout.
+local no_trmc() -> TrmcLoweredFunc = TrmcLoweredFunc(
+  func: 0,
+  theta_node: 0,
+  constructor_layout: #range,
+  hole_field_index: 0,
+  zero_init_op: #boxAllocZeroed,
+  write_hole_op: #boxAllocZeroed,
+  abort_drop_safe: false,
+);
+
+/// Returns the fallback escape summary for an index read that the loop bound already checked.
+///
+/// ## Returns
+/// A summary with zero fields.
+local no_escape() -> FuncEscapeSummary = FuncEscapeSummary(func: 0, param_count: 0, nonescaping_fn_params: 0);
+
+/// Returns the fallback closure site for an index read that the loop bound already checked.
+///
+/// ## Returns
+/// A heap closure site with zero ids.
+local no_closure() -> FrameCallableSite = FrameCallableSite(
+  region: 0,
+  lambda_node: 0,
+  lambda_value: 0,
+  alloc_mode: #heapRc,
+  refcount_sentinel: #none,
+);
+
+/// Tests whether a closure site carries a reference-count sentinel.
+///
+/// ## Params
+/// - [c]: Closure site.
+///
+/// ## Returns
+/// `true` when `refcount_sentinel` is `#some`.
+local has_sentinel(c: FrameCallableSite) -> bool = match c.refcount_sentinel {
+  #none -> false,
+  #some(_) -> true,
+};
+
+/// Encodes [plan] into its canonical versioned byte vector.
+///
+/// ## Params
+/// - [plan]: Plan to encode; `stats` is not encoded.
+///
+/// ## Returns
+/// Magic, version, the four length-prefixed record lists and the 32-byte digest.
+encode_reuse_loop_plan(plan: ReuseLoopPlan) -> [int] {
+  head = REUSE_LOOP_CODEC_MAGIC ++ int_to_le_bytes(REUSE_LOOP_CODEC_VERSION, 2);
+  b1 = loop i {
+    initial .buf = push_u32(head, plan.reuse_sites.len);
+    while i < plan.reuse_sites.len;
+    s = plan.reuse_sites[i] else #outOfBounds -> no_site();
+    with_ids = push_raw_u32(push_raw_u32(push_raw_u32(buf, s.region), s.from), s.target_node);
+    with_layouts = encode_size_class(
+      encode_layout(encode_layout(with_ids, s.from_layout), s.target_layout),
+      s.size_class,
+    );
+    buf' = with_layouts
+      .push(reuse_scope_tag(s.scope))
+      .push(reuse_dispatch_kind_tag(s.dispatch))
+      .push(bool_u8(s.composes_with_dismantle))
+      .push(bool_u8(s.respects_restitution));
+  }.buf;
+  b2 = loop i {
+    initial .buf = push_u32(b1, plan.trmc_funcs.len);
+    while i < plan.trmc_funcs.len;
+    t = plan.trmc_funcs[i] else #outOfBounds -> no_trmc();
+    with_layout = encode_layout(push_raw_u32(push_raw_u32(buf, t.func), t.theta_node), t.constructor_layout);
+    buf' = push_raw_u32(with_layout, t.hole_field_index)
+      .push(trmc_hole_op_tag(t.zero_init_op))
+      .push(trmc_hole_op_tag(t.write_hole_op))
+      .push(bool_u8(t.abort_drop_safe));
+  }.buf;
+  b3 = loop i {
+    initial .buf = push_u32(b2, plan.func_escapes.len);
+    while i < plan.func_escapes.len;
+    e = plan.func_escapes[i] else #outOfBounds -> no_escape();
+    buf' = push_raw_u32(push_raw_u32(buf, e.func), e.param_count)
+      ++ int_to_le_bytes(e.nonescaping_fn_params, 8);
+  }.buf;
+  b4 = loop i {
+    initial .buf = push_u32(b3, plan.closure_sites.len);
+    while i < plan.closure_sites.len;
+    c = plan.closure_sites[i] else #outOfBounds -> no_closure();
+    buf' = push_raw_u32(push_raw_u32(push_raw_u32(buf, c.region), c.lambda_node), c.lambda_value)
+      .push(closure_alloc_mode_tag(c.alloc_mode))
+      .push(bool_u8(has_sentinel(c)));
+  }.buf;
+  b4 ++ plan.digest.as_bytes
+}
+
+/// Returns the `(tag, n)` wire pair of a reuse layout.
+///
+/// ## Params
+/// - [layout]: Heap layout.
+///
+/// ## Returns
+/// `(1, n)` tuple, `(2, n)` array, `(3, 1)` atom payload, `(4, n)` closure, `(5, 0)` range.
+layout_pair(layout: ReuseLayout) -> (int, int) = match layout {
+  #tuple(n) -> (1, n),
+  #array(n) -> (2, n),
+  #atomPayload -> (3, 1),
+  #closure(n) -> (4, n),
+  #range -> (5, 0),
+};
+
+/// Returns the `(tag, n)` wire pair of a reuse size class.
+///
+/// ## Params
+/// - [sc]: Size class.
+///
+/// ## Returns
+/// `(1, n)` word sequence, `(2, n)` closure words, `(3, 0)` range.
+size_class_pair(sc: ReuseSizeClass) -> (int, int) = match sc {
+  #wordSeq(n) -> (1, n),
+  #closureWords(n) -> (2, n),
+  #range -> (3, 0),
+};
+
+/// Appends the 5-byte encoding of a reuse layout.
+///
+/// ## Params
+/// - [buf]: Output bytes.
+/// - [layout]: Heap layout.
+///
+/// ## Returns
+/// [buf] followed by the tag byte and the little-endian `u32` payload.
+local encode_layout(buf: [int], layout: ReuseLayout) -> [int] {
+  (tag, n) = layout_pair(layout);
+  push_raw_u32(buf.push(tag), n)
+}
+
+/// Appends the 5-byte encoding of a reuse size class.
+///
+/// ## Params
+/// - [buf]: Output bytes.
+/// - [sc]: Size class.
+///
+/// ## Returns
+/// [buf] followed by the tag byte and the little-endian `u32` payload.
+local encode_size_class(buf: [int], sc: ReuseSizeClass) -> [int] {
+  (tag, n) = size_class_pair(sc);
+  push_raw_u32(buf.push(tag), n)
+}
+
+/// Appends a list length as a little-endian `u32`, saturating at `u32::MAX`.
+///
+/// ## Params
+/// - [buf]: Output bytes.
+/// - [len]: Length.
+///
+/// ## Returns
+/// [buf] followed by 4 bytes.
+local push_u32(buf: [int], len: int) -> [int] = push_raw_u32(buf, if len > u32_max() then u32_max() else len);
+
+/// Appends a little-endian `u32`.
+///
+/// ## Params
+/// - [buf]: Output bytes.
+/// - [val]: `u32` value.
+///
+/// ## Returns
+/// [buf] followed by 4 bytes.
+local push_raw_u32(buf: [int], val: int) -> [int] = buf ++ int_to_le_bytes(val, 4);

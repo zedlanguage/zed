@@ -1,0 +1,468 @@
+//! Value-Hole Tail Recursion Modulo Constructor (TRMC) detection and module driver
+//! (`design/05-01 §2.4.3(1)`).
+//!
+//! Detection runs in strictly `O(V + E)` iterative time; the region scans it uses live in
+//! `zir.reuse_loop_trmc_scan`, and the `Theta` emitter in `zir.reuse_loop_trmc_emit`. The emitter and the
+//! clone maps are threaded through the lowering loop.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_trmc.rs
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
+
+import zir.rc_liveness.tree_build.{def_empty_region};
+
+import zir.rc_reuse.layout.{ReuseLayout};
+
+import zir.rc_reuse.layout_infer.{alloc_layout};
+
+import zir.reuse_loop_clone.{
+  CloneScratch,
+  clone_region_iterative,
+  clone_scratch_for_module,
+  region_topo_nodes,
+  remap_module_metadata,
+};
+
+import zir.reuse_loop_emit.{
+  TrmcEmitter,
+  trmc_emitter_begin_function,
+  trmc_emitter_finish,
+  trmc_emitter_new,
+  trmc_emitter_set_entry,
+};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import zir.reuse_loop_trmc_emit.{TrmcFuncTarget, emit_trmc_lowered_func};
+
+import zir.reuse_loop_trmc_emit_ctx.{trmc_bind_params, trmc_fact_specs, trmc_node_kind, trmc_value_facts};
+
+import zir.reuse_loop_trmc_purity.{compute_func_impure_mask, node_subtree_is_total_pure, params_have_state};
+
+import zir.reuse_loop_trmc_scan.{
+  node_children_have_self_call,
+  node_is_self_call,
+  region_has_self_call,
+  region_has_trmc_forbidden_node,
+  region_or_node_has_self_call,
+  region_uses_value_except,
+};
+
+import zir.reuse_loop_types.{TrmcCandidate, TrmcLoweredFunc};
+
+import zir.validate.{validate_module};
+
+import ds.dense_map.{DenseMap, dense_map_get};
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Returns [m]`.regions[rid]`, or an empty region when [rid] is out of range.
+local region_at(m: ZirModule, rid: RegionId) -> Region {
+  def_r = def_empty_region();
+  m.regions[rid] else #outOfBounds -> def_r
+}
+
+/// Returns `true` iff [rid] indexes a region of [m] (Rust `module.regions.get(rid).is_some()`).
+local region_exists(m: ZirModule, rid: RegionId) -> bool = rid >= 0 && rid < m.regions.len;
+
+/// Returns the single output of [nid], or `#none` unless it has exactly one output.
+local single_output(m: ZirModule, nid: NodeId) -> #none | #some(ValueId) = match zir_node_outputs(m, nid) {
+  #some(os) -> if os.len == 1 { #some(get_int(os, 0, -1)) } else { #none },
+  #none -> #none,
+};
+
+/// Detects all self-recursive constructor-tail functions in [m] eligible for Value-Hole TRMC lowering.
+///
+/// ## Params
+/// - [m]: Module to inspect.
+///
+/// ## Returns
+/// One [TrmcCandidate] per eligible function, in function order; empty when [m] fails validation or liveness
+/// analysis.
+detect_trmc_candidates(m: ZirModule) -> [TrmcCandidate] = match validate_module(m) {
+  #err(_) -> [],
+  #ok -> match analyze_liveness(m) { #err(_) -> [], lv -> detect_trmc_candidates_with_liveness(m, lv) },
+};
+
+/// Marks every node that carries a remap record.
+local mark_remap_nodes(m: ZirModule) -> [bool] = loop i {
+  initial .out = fill_bools(m.nodes.len, false);
+  while i < m.remaps.len;
+  out' = match m.remaps[i] { #outOfBounds -> out, info -> set_bool(out, info.node, true) };
+}.out;
+
+/// Marks every region that defines a value carrying a keypath.
+local mark_keypath_regions(m: ZirModule) -> [bool] = loop i {
+  initial .out = fill_bools(m.regions.len, false);
+  while i < m.keypaths.len;
+  out' = match m.keypaths[i] {
+    #outOfBounds -> out,
+    kp -> match m.values[kp.value] { #outOfBounds -> out, vdef -> set_bool(out, vdef.region, true) },
+  };
+}.out;
+
+/// Detects TRMC candidates of [m] with precomputed liveness [lv] (Rust
+/// `detect_trmc_candidates_with_liveness`). Functions with transitive impurity are skipped.
+detect_trmc_candidates_with_liveness(m: ZirModule, lv: ModuleLiveness) -> [TrmcCandidate] {
+  remap_nodes = mark_remap_nodes(m);
+  keypath_regions = mark_keypath_regions(m);
+  func_impure = compute_func_impure_mask(m);
+  loop fi {
+    initial .out: [TrmcCandidate] = [];
+    while fi < m.funcs.len;
+    impure = func_impure[fi] else #outOfBounds -> true;
+    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    body = (m.funcs[fi] else #outOfBounds -> def_f).body;
+    out' = if impure { out } else {
+      match analyze_trmc_func(m, lv, remap_nodes, keypath_regions, fi, body) {
+        #some(c) -> out.push(c),
+        #none -> out,
+      }
+    };
+  }.out
+}
+
+/// Checks the body region [body] of function [fid] and matches its dispatch `Gamma` (Rust
+/// `analyze_trmc_func`).
+///
+/// ## Returns
+/// The candidate, or `#none` when the body has not exactly one result, has no parameter, takes a state
+/// parameter, holds a forbidden node, does not end in a two-branch `Gamma` yielding the body result, calls
+/// itself before the `Gamma`, or has no unique matching recursive branch.
+analyze_trmc_func(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  remap_nodes: [bool],
+  keypath_regions: [bool],
+  fid: FuncId,
+  body: RegionId,
+) -> #none | #some(TrmcCandidate) {
+  reg = region_at(m, body);
+  order = region_topo_nodes(lv, body);
+  if !region_exists(m, body) || reg.results.len != 1 || reg.params.len == 0 {
+    #none
+  } else if params_have_state(m, reg.params) { #none } else if region_has_trmc_forbidden_node(
+    m,
+    body,
+    remap_nodes,
+    keypath_regions,
+  )
+    || order.len == 0 { #none } else {
+    gamma_node = get_int(order, order.len - 1, -1);
+    brs = match trmc_node_kind(m, gamma_node) {
+      #some(kind) -> match kind {
+        #gamma(branches) -> match zir_region_pool_slice(m, branches) { #some(b) -> b, #none -> [] },
+        _ -> [],
+      },
+      #none -> [],
+    };
+    outs_ok = match single_output(m, gamma_node) {
+      #some(v) -> v == get_int(reg.results, 0, -1),
+      #none -> false,
+    };
+    if !outs_ok || brs.len != 2 || prefix_has_self_call(m, fid, order) { #none } else {
+      match match_trmc_branches(m, lv, fid, brs) {
+        #none -> #none,
+        #some((bi, call_nid, ctor_nid, layout, hole_idx)) -> #some(
+          TrmcCandidate(
+            func: fid,
+            gamma_node:,
+            recursive_branch_index: bi,
+            recursive_call_node: call_nid,
+            constructor_node: ctor_nid,
+            constructor_layout: layout,
+            hole_field_index: hole_idx,
+          ),
+        ),
+      }
+    }
+  }
+}
+
+/// Returns `true` iff any node of [order] before its last node is or holds a self-call of [fid].
+local prefix_has_self_call(m: ZirModule, fid: FuncId, order: [NodeId]) -> bool = loop i {
+  initial .hit = false;
+  while i < order.len - 1 && !hit;
+  hit' = region_or_node_has_self_call(m, fid, get_int(order, i, -1));
+}.hit;
+
+/// Finds the unique branch of [brs] that calls [fid] and matches it; `#none` when no branch or more than one
+/// branch calls [fid], or when the calling branch does not match.
+local match_trmc_branches(m: ZirModule, lv: ModuleLiveness, fid: FuncId, brs: [RegionId]) -> #none
+  | #some((int, NodeId, NodeId, ReuseLayout, int)) {
+  r = loop bi {
+    initial .rec: #none | #some((int, NodeId, NodeId, ReuseLayout, int)) = #none;
+    initial .fail = false;
+    while bi < brs.len && !fail;
+    br = get_int(brs, bi, -1);
+    (rec_n, fail_n) = if !region_has_self_call(m, fid, br) { (rec, false) } else {
+      match rec {
+        #some(_) -> (rec, true),
+        #none -> match match_trmc_recursive_branch(m, lv, fid, br) {
+          #none -> (rec, true),
+          #some((c, k, l, h)) -> (#some((bi, c, k, l, h)), false),
+        },
+      }
+    };
+    rec' = rec_n;
+    fail' = fail_n;
+  };
+  if r.fail { #none } else { r.rec }
+}
+
+/// Returns the unique direct self-call of [order] and its position; `#none` when there is none, when there
+/// are two, or when a non-call node holds a self-call in a child region.
+local find_unique_self_call(m: ZirModule, fid: FuncId, order: [NodeId]) -> #none | #some((NodeId, int)) {
+  r = loop pos {
+    initial .found = false;
+    initial .bad = false;
+    initial .call = -1;
+    initial .at = -1;
+    while pos < order.len && !bad;
+    nid = get_int(order, pos, -1);
+    is_call = node_is_self_call(m, fid, nid);
+    bad' = if is_call { found } else { node_children_have_self_call(m, fid, nid) };
+    found' = found || is_call;
+    call' = if is_call { nid } else { call };
+    at' = if is_call { pos } else { at };
+  };
+  if r.bad || !r.found { #none } else { #some((r.call, r.at)) }
+}
+
+/// Returns the unique operand slot of constructor [ctor_nid] that receives [call_val].
+local unique_hole_index(m: ZirModule, ctor_nid: NodeId, call_val: ValueId) -> #none | #some(int) {
+  ins = match zir_node_inputs(m, ctor_nid) { #some(xs) -> xs, #none -> [] };
+  r = loop slot {
+    initial .hole = -1;
+    initial .bad = false;
+    while slot < ins.len && !bad;
+    hit = get_int(ins, slot, -1) == call_val;
+    bad' = hit && hole >= 0;
+    hole' = if hit { slot } else { hole };
+  };
+  if r.bad || r.hole < 0 { #none } else { #some(r.hole) }
+}
+
+/// Checks that every node of [order] after [call_pos] other than [ctor_nid] is `TotalPure`, then returns the
+/// constructor layout and the unique hole slot of [call_val].
+local match_trmc_ctor(
+  m: ZirModule,
+  fid: FuncId,
+  order: [NodeId],
+  call_pos: int,
+  call_nid: NodeId,
+  ctor_nid: NodeId,
+  call_val: ValueId,
+) -> #none | #some((NodeId, NodeId, ReuseLayout, int)) {
+  post_pure = loop i {
+    initial .ok = true;
+    while call_pos + 1 + i < order.len && ok;
+    post_nid = get_int(order, call_pos + 1 + i, -1);
+    ok' = post_nid == ctor_nid || node_subtree_is_total_pure(m, fid, post_nid);
+  }.ok;
+  if !post_pure { #none } else {
+    match trmc_constructor_layout(m, ctor_nid) {
+      #none -> #none,
+      layout -> match unique_hole_index(m, ctor_nid, call_val) {
+        #some(h) -> #some((call_nid, ctor_nid, layout, h)),
+        #none -> #none,
+      },
+    }
+  }
+}
+
+/// Matches the recursive branch [br] of function [fid] as `ctor(..., f(args), ...)` (Rust
+/// `match_trmc_recursive_branch`).
+///
+/// ## Returns
+/// `(call node, constructor node, constructor layout, hole index)`, or `#none` unless the branch holds one
+/// direct self-call whose single output feeds exactly one operand of the final constructor node, that node
+/// yields the branch result, neither value is used elsewhere, and every node after the call other than the
+/// constructor is `TotalPure` (hoisting it must not reverse failure order).
+match_trmc_recursive_branch(m: ZirModule, lv: ModuleLiveness, fid: FuncId, br: RegionId) -> #none
+  | #some((NodeId, NodeId, ReuseLayout, int)) {
+  reg = region_at(m, br);
+  order = region_topo_nodes(lv, br);
+  found = find_unique_self_call(m, fid, order);
+  if !region_exists(m, br) || reg.results.len == 0 { #none } else {
+    match found {
+      #none -> #none,
+      #some((call_nid, call_pos)) -> match single_output(m, call_nid) {
+        #none -> #none,
+        #some(call_val) -> {
+          br_res = get_int(reg.results, 0, -1);
+          ctor_nid = get_int(order, order.len - 1, -1);
+          ctor_ok = match single_output(m, ctor_nid) { #some(v) -> v == br_res, #none -> false };
+          if ctor_nid == call_nid
+            || reg.results.len != 1
+            || !ctor_ok
+            || region_uses_value_except(m, br, call_val, #some(ctor_nid))
+            || region_uses_value_except(m, br, br_res, #none) { #none } else {
+            match_trmc_ctor(m, fid, order, call_pos, call_nid, ctor_nid, call_val)
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Returns the allocation layout of constructor node [nid] when it is `TupleMake`, `ArrayMake` or `AtomWrap`
+/// (Rust `trmc_constructor_layout`).
+trmc_constructor_layout(m: ZirModule, nid: NodeId) -> ReuseLayout | #none = match trmc_node_kind(m, nid) {
+  #some(kind) -> match kind {
+    #prim(op) -> match op {
+      #tupleMake -> alloc_layout(m, nid),
+      #arrayMake -> alloc_layout(m, nid),
+      #atomWrap(_) -> alloc_layout(m, nid),
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+  #none -> #none,
+};
+
+/// Indexes [cands] by function (Rust `cand_by_func`); a later candidate for the same function wins.
+local trmc_cands_by_func(m: ZirModule, cands: [TrmcCandidate]) -> [#none | #some(TrmcCandidate)] {
+  empty = loop i {
+    initial .out: [#none | #some(TrmcCandidate)] = [];
+    while i < m.funcs.len;
+    out' = out.push(#none);
+  }.out;
+  loop i {
+    initial .out = empty;
+    while i < cands.len;
+    out' = match cands[i] {
+      #outOfBounds -> out,
+      c -> if c.func >= 0 && c.func < out.len { out.set(c.func, #some(c)) else #outOfBounds -> [] } else {
+        out
+      },
+    };
+  }.out
+}
+
+/// Rewrites every `#region(old)` alias of [facts] to the rebuilt region `rmap[old]`, or to `#shared` when
+/// `old` was not rebuilt.
+local remap_alias_regions(facts: [EdgeFact], rmap: DenseMap) -> [EdgeFact] = loop i {
+  initial .out: [EdgeFact] = [];
+  while i < facts.len;
+  ef = facts[i] else #outOfBounds -> edge_fact_unknown();
+  fixed = match ef.alias {
+    #region(old) -> match dense_map_get(rmap, old) {
+      #none -> ef with { alias = #shared },
+      new_rid -> ef with { alias = #region(new_rid) },
+    },
+    _ -> ef,
+  };
+  out' = out.push(fixed);
+}.out;
+
+/// Rebuilds function [fi] of [m]: lowers it into a `Theta` loop when it has a candidate, and clones its body
+/// otherwise (one iteration of the Rust `lower_trmc_module` function loop).
+///
+/// ## Returns
+/// The updated emitter, clone maps and lowered-function records.
+local lower_trmc_one_func(
+  m: ZirModule,
+  lv: ModuleLiveness,
+  cand_by_func: [#none | #some(TrmcCandidate)],
+  fi: FuncId,
+  e: TrmcEmitter,
+  sc: CloneScratch,
+  lowered: [TrmcLoweredFunc],
+) -> (TrmcEmitter, CloneScratch, [TrmcLoweredFunc]) {
+  def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  f = m.funcs[fi] else #outOfBounds -> def_f;
+  if !region_exists(m, f.body) { (e, sc, lowered) } else {
+    orig_reg = region_at(m, f.body);
+    specs = trmc_fact_specs(trmc_value_facts(m, orig_reg.params));
+    (e1, new_fid, new_body, new_params) = trmc_emitter_begin_function(e, f.name, specs, f.exported, f.span);
+    sc1 = sc with { rmap = trmc_bind_params(sc.rmap, [f.body], [new_body]) };
+    is_entry = match m.entry { #some(x) -> x == fi, #none -> false };
+    e2 = if is_entry { trmc_emitter_set_entry(e1, new_fid) } else { e1 };
+    match cand_by_func[fi] {
+      #some(cand) -> {
+        target = TrmcFuncTarget(orig_body: f.body, orig_reg:, new_body:, new_params:);
+        (e3, sc3, theta_node) = emit_trmc_lowered_func(m, lv, e2, cand, target, sc1);
+        rec = TrmcLoweredFunc(
+          func: new_fid,
+          theta_node:,
+          constructor_layout: cand.constructor_layout,
+          hole_field_index: cand.hole_field_index,
+          zero_init_op: #boxAllocZeroed,
+          write_hole_op: #writeHoleSlot,
+          abort_drop_safe: true,
+        );
+        (e3, sc3, lowered.push(rec))
+      },
+      (#none | #outOfBounds) -> {
+        sc2 = sc1 with { vmap = trmc_bind_params(sc1.vmap, orig_reg.params, new_params) };
+        (e3, sc3) = clone_region_iterative(m, lv, e2, f.body, new_body, sc2);
+        (e3, sc3, lowered)
+      },
+    }
+  }
+}
+
+/// Lowers every candidate of [cands] and clones every other function of [m] into a fresh module, then remaps
+/// metadata and region aliases and validates the result.
+local lower_trmc_funcs(m: ZirModule, lv: ModuleLiveness, cands: [TrmcCandidate]) -> (
+  ZirModule,
+  [TrmcLoweredFunc],
+)
+  | #err(ReuseLoopError) {
+  cand_by_func = trmc_cands_by_func(m, cands);
+  r = loop fi {
+    initial .em = trmc_emitter_new();
+    initial .sc = clone_scratch_for_module(m);
+    initial .lowered: [TrmcLoweredFunc] = [];
+    while fi < m.funcs.len;
+    (e1, sc1, low1) = lower_trmc_one_func(m, lv, cand_by_func, fi, em, sc, lowered);
+    em' = e1;
+    sc' = sc1;
+    lowered' = low1;
+  };
+  e2 = remap_module_metadata(m, r.em, r.sc);
+  match trmc_emitter_finish(e2) {
+    #err(x) -> #err(x),
+    out0 -> {
+      out = out0 with { edge_facts = remap_alias_regions(out0.edge_facts, r.sc.rmap) };
+      match validate_module(out) { #err(x) -> #err(#invalidZir(x)), #ok -> (out, r.lowered) }
+    },
+  }
+}
+
+/// Lowers every detected Value-Hole TRMC function of [m] into an `O(1)`-stack RVSDG `Theta` loop.
+///
+/// ## Params
+/// - [m]: Module to lower.
+///
+/// ## Returns
+/// The rebuilt validated module (all `remaps` and `keypaths` preserved) and one verified [TrmcLoweredFunc]
+/// per lowered function; [m] itself and no records when there is no candidate.
+///
+/// ## Fails
+/// `#invalidZir` when [m] or the rebuilt module fails validation, liveness analysis fails, or an emit call
+/// fails.
+lower_trmc_module(m: ZirModule) -> (ZirModule, [TrmcLoweredFunc])
+  | #err(ReuseLoopError) = match validate_module(m) {
+  #err(x) -> #err(#invalidZir(x)),
+  #ok -> match analyze_liveness(m) {
+    #err(x) -> #err(#invalidZir(x)),
+    lv -> {
+      cands = detect_trmc_candidates_with_liveness(m, lv);
+      if cands.len == 0 { (m, []) } else { lower_trmc_funcs(m, lv, cands) }
+    },
+  },
+};

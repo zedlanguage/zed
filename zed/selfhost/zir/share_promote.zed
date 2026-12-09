@@ -1,0 +1,422 @@
+//! Canonical atomic-promotion boundary site collection shared by `zir.share_analyze` and `zir.share_verify`.
+//!
+//! Mirrors: crates/zed-zir/src/share_promote.rs
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, ForkMode, IdSpan, NodeKind, OptRegionId};
+
+import zir.par_fork_io.{par_node_fwd_inputs};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.share.{
+  PromoteKind,
+  PromoteSite,
+  ShareMode,
+  ShareRoots,
+  promote_kind_tag,
+  promote_site_cmp,
+  share_mode_is_shared,
+};
+
+import zir.share_graph.{
+  OUTER_REF_SLOT,
+  OptSharedLambda,
+  RegionShareMeta,
+  compute_deepest_shared_lambdas,
+  crosses_parallel_boundary,
+  deepest_shared_crossed_lambda,
+};
+
+import zir.share_graph_walk.{OptNodeId, OptParOwner};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Read-only context for promotion site collection.
+///
+/// ## Fields
+/// - [m]: Owning `ZirModule`.
+/// - [roots]: Parallel and shared roots.
+/// - [meta]: Precomputed region metadata.
+/// - [modes]: Share mode per value.
+/// - [deepest]: Deepest shared enclosing lambda per lambda index.
+struct PromoteCtx {
+  m: ZirModule,
+  roots: ShareRoots,
+  meta: RegionShareMeta,
+  modes: [ShareMode],
+  deepest: [OptSharedLambda],
+}
+
+/// Share mode of [v] (`#local` when out of range).
+///
+/// ## Params
+/// - [ctx]: Collection context.
+/// - [v]: Value handle.
+///
+/// ## Returns
+/// The recorded [ShareMode](share.zed).
+local ctx_mode(ctx: PromoteCtx, v: ValueId) -> ShareMode = ctx.modes[v] else #outOfBounds -> #local;
+
+/// Returns `true` when the closure value of lambda node [lam_nid] is `#maybeShared`.
+///
+/// ## Params
+/// - [ctx]: Collection context.
+/// - [lam_nid]: `Lambda` node.
+///
+/// ## Returns
+/// `true` iff the first output exists and is shared.
+local lambda_is_shared(ctx: PromoteCtx, lam_nid: NodeId) -> bool = match zir_node_outputs(ctx.m, lam_nid) {
+  #some(outs) -> outs.len > 0 && share_mode_is_shared(ctx_mode(ctx, get_int(outs, 0, -1))),
+  #none -> false,
+};
+
+/// Appends the parallel-region-entry sites for an outer reference crossing parallel boundaries.
+///
+/// Walks from the use's nearest boundary up to the definition's boundary. A boundary owned by a parallel node
+/// records a site at that node; the first boundary without an owner records the use site.
+///
+/// ## Params
+/// - [ctx]: Collection context.
+/// - [rid]: Use region.
+/// - [node]: Use node, or `#none` for a region result.
+/// - [slot]: Use slot.
+/// - [val]: Referenced value.
+/// - [sites]: Accumulated sites.
+///
+/// ## Returns
+/// [sites] extended in walk order.
+local push_parallel_boundary_sites(
+  ctx: PromoteCtx,
+  rid: RegionId,
+  node: OptNodeId,
+  slot: int,
+  val: ValueId,
+  sites: [PromoteSite],
+) -> [PromoteSite] {
+  def_par: OptRegionId = match ctx.m.values[val] {
+    #outOfBounds -> #none,
+    def -> ctx.meta.nearest_par_boundary[def.region] else #outOfBounds -> #none,
+  };
+  start: OptRegionId = ctx.meta.nearest_par_boundary[rid] else #outOfBounds -> #none;
+  (out, _cur, _emitted, _done) = loop step {
+    initial acc = sites;
+    initial cur = start;
+    initial emitted_non_pb = false;
+    initial done = false;
+    while !done;
+    (acc', cur', emitted_non_pb', done') = match cur {
+      #none -> (acc, cur, emitted_non_pb, true),
+      #some(b_rid) -> if same_region(def_par, b_rid) { (acc, cur, emitted_non_pb, true) } else {
+        owner: OptParOwner = ctx.meta.par_boundary_owner[b_rid] else #outOfBounds -> #none;
+        next: OptRegionId = ctx.meta.parent_par_boundary[b_rid] else #outOfBounds -> #none;
+        entry: PromoteKind = #parallelRegionEntry;
+        match owner {
+          #some(owner_rid, pb_nid) -> {
+            site = PromoteSite(
+              region: owner_rid,
+              node: #some(pb_nid),
+              slot: OUTER_REF_SLOT,
+              value: val,
+              kind: entry,
+            );
+            (acc.push(site), next, emitted_non_pb, false)
+          },
+          // Only the first ownerless boundary on the chain records a site at the use itself.
+          #none -> if emitted_non_pb { (acc, next, true, false) } else {
+            (acc.push(PromoteSite(region: rid, node:, slot:, value: val, kind: entry)), next, true, false)
+          },
+        }
+      },
+    };
+    (acc, cur, emitted_non_pb, done)
+  };
+  out
+}
+
+/// Returns `true` when [opt] is `#some(r)` (Rust `Some(b_rid) == def_par`).
+///
+/// ## Params
+/// - [opt]: Optional region.
+/// - [r]: Region to compare with.
+///
+/// ## Returns
+/// `true` iff [opt] holds [r].
+local same_region(opt: OptRegionId, r: RegionId) -> bool = match opt { #some(x) -> x == r, #none -> false };
+
+/// Appends the sites required when value [val] is referenced at ([rid], [node], [slot]).
+///
+/// ## Params
+/// - [ctx]: Collection context.
+/// - [rid]: Use region.
+/// - [node]: Use node, or `#none` for a region result.
+/// - [slot]: Use slot.
+/// - [val]: Referenced value.
+/// - [sites]: Accumulated sites.
+///
+/// ## Returns
+/// [sites] extended with parallel-entry and shared-lambda-capture sites.
+local push_outer_ref(
+  ctx: PromoteCtx,
+  rid: RegionId,
+  node: OptNodeId,
+  slot: int,
+  val: ValueId,
+  sites: [PromoteSite],
+) -> [PromoteSite] = if !value_needs_rc(ctx.m, val) { sites } else {
+  s1 = if crosses_parallel_boundary(ctx.m, ctx.meta, rid, val) {
+    push_parallel_boundary_sites(ctx, rid, node, slot, val, sites)
+  } else { sites };
+  // Crossing a shared enclosing lambda makes the reference a shared capture.
+  crossed = match deepest_shared_crossed_lambda(ctx.meta, ctx.m, ctx.deepest, rid, val) {
+    #some(_, _) -> true,
+    #none -> false,
+  };
+  if crossed {
+    s1.push(PromoteSite(region: rid, node:, slot:, value: val, kind: #sharedLambdaCapture))
+  } else { s1 }
+};
+
+/// Appends one site per RC-managed value in [vals], at slots `base_slot + idx`.
+///
+/// ## Params
+/// - [ctx]: Collection context.
+/// - [rid]: Region of [nid].
+/// - [nid]: Boundary node.
+/// - [base_slot]: Slot of `vals[0]`.
+/// - [vals]: Boundary values.
+/// - [kind]: Site category.
+/// - [sites]: Accumulated sites.
+///
+/// ## Returns
+/// [sites] extended in slot order.
+local push_slice(
+  ctx: PromoteCtx,
+  rid: RegionId,
+  nid: NodeId,
+  base_slot: int,
+  vals: [ValueId],
+  kind: PromoteKind,
+  sites: [PromoteSite],
+) -> [PromoteSite] = loop idx {
+  initial acc = sites;
+  while idx < vals.len;
+  v = get_int(vals, idx, -1);
+  acc' = if value_needs_rc(ctx.m, v) {
+    acc.push(PromoteSite(region: rid, node: #some(nid), slot: base_slot + idx, value: v, kind:))
+  } else { acc };
+  acc
+};
+
+/// Returns `true` when some region of `brs` is listed in `parallel_regions`.
+///
+/// ## Params
+/// - [ctx]: Collection context.
+/// - [span]: Branch span into `region_pool` (an invalid span counts as empty).
+///
+/// ## Returns
+/// `true` iff any branch is a parallel root.
+local any_par_branch(ctx: PromoteCtx, span: IdSpan) -> bool {
+  empty_r: [RegionId] = [];
+  brs = match zir_region_pool_slice(ctx.m, span) { #some(xs) -> xs, #none -> empty_r };
+  loop i {
+    initial hit = false;
+    while i < brs.len && !hit;
+    hit' = ctx.roots.parallel_regions.contains(get_int(brs, i, -1));
+    hit
+  }
+}
+
+/// Returns `true` when node kind [kind] enters a parallel region.
+///
+/// ## Params
+/// - [ctx]: Collection context.
+/// - [kind]: Node kind.
+///
+/// ## Returns
+/// `true` for parallel forks, short-circuit `ParBool`, and nodes with a parallel-root child region.
+local node_enters_parallel_region(ctx: PromoteCtx, kind: NodeKind) -> bool = match kind {
+  #gamma(branches) -> any_par_branch(ctx, branches),
+  #parBool(_, full_scan, branches) -> !full_scan || any_par_branch(ctx, branches),
+  #parFork(_, fork_mode, _, branches) -> fork_is_parallel(fork_mode) || any_par_branch(ctx, branches),
+  #dagSchedule(fork_mode, chunks, _) -> fork_is_parallel(fork_mode) || any_par_branch(ctx, chunks),
+  #theta(body) -> ctx.roots.parallel_regions.contains(body),
+  #elseHandle(body, arms, default_arm) -> {
+    empty_a: [ElseArm] = [];
+    arm_list = match zir_else_arms(ctx.m, arms) { #some(xs) -> xs, #none -> empty_a };
+    arm_hit = loop i {
+      initial hit = false;
+      while i < arm_list.len && !hit;
+      hit' = match arm_list[i] { #outOfBounds -> false, a -> ctx.roots.parallel_regions.contains(a.handler) };
+      hit
+    };
+    def_hit = match default_arm { #some(d) -> ctx.roots.parallel_regions.contains(d), #none -> false };
+    ctx.roots.parallel_regions.contains(body) || arm_hit || def_hit
+  },
+  _ -> false,
+};
+
+/// Returns `true` unless [fm] is `#inline` (Rust `!matches!(fork_mode, ForkMode::Inline)`).
+///
+/// ## Params
+/// - [fm]: Fork mode.
+///
+/// ## Returns
+/// `true` for `#always` and `#guarded`.
+local fork_is_parallel(fm: ForkMode) -> bool = match fm {
+  #inline -> false,
+  #always -> true,
+  #guarded -> true,
+};
+
+/// Appends the kind-specific boundary sites of node [nid].
+///
+/// ## Params
+/// - [ctx]: Collection context.
+/// - [nid]: Node handle.
+/// - [rid]: Region of [nid].
+/// - [kind]: Node kind.
+/// - [inputs]: Node inputs.
+/// - [sites]: Accumulated sites.
+///
+/// ## Returns
+/// [sites] extended with parallel-entry, shared-capture, parallel-arg, or port-escape sites.
+local collect_node_kind(
+  ctx: PromoteCtx,
+  nid: NodeId,
+  rid: RegionId,
+  kind: NodeKind,
+  inputs: [ValueId],
+  sites: [PromoteSite],
+) -> [PromoteSite] = if node_enters_parallel_region(ctx, kind) {
+  // Forwarded inputs of a parallel node sit after any stripped predicate operand.
+  fwd = par_node_fwd_inputs(kind, inputs);
+  base = if inputs.len > fwd.len then inputs.len - fwd.len else 0;
+  push_slice(ctx, rid, nid, base, fwd, #parallelRegionEntry, sites)
+} else {
+  match kind {
+    #lambda(_, _, _) -> if lambda_is_shared(ctx, nid) {
+      push_slice(ctx, rid, nid, 0, inputs, #sharedLambdaCapture, sites)
+    } else { sites },
+    #apply(target) -> match target {
+      #direct(fid) -> if get_bool(ctx.meta.func_is_parallel_entry, fid, false) {
+        push_slice(ctx, rid, nid, 0, inputs, #parallelFuncArg, sites)
+      } else { sites },
+      #indirect -> sites,
+    },
+    #portCall(_, op) -> {
+      escapes = match op { #push -> true, #sync -> true, #read -> false };
+      if escapes && ctx.roots.ports_share_values {
+        empty_v: [ValueId] = [];
+        tail = if inputs.len > 1 then inputs.slice(1, inputs.len) else empty_v;
+        push_slice(ctx, rid, nid, 1, tail, #portChannelEscape, sites)
+      } else { sites }
+    },
+    _ -> sites,
+  }
+};
+
+/// Appends every site contributed by node [nid].
+///
+/// ## Params
+/// - [ctx]: Collection context.
+/// - [nid]: Node handle.
+/// - [sites]: Accumulated sites.
+///
+/// ## Returns
+/// [sites] extended with outer-reference, parallel-node, and kind-specific sites.
+local collect_node(ctx: PromoteCtx, nid: NodeId, sites: [PromoteSite]) -> [PromoteSite] {
+  nd = ctx.m.nodes[nid] else #outOfBounds -> default_node();
+  rid = nd.region;
+  empty_v: [ValueId] = [];
+  inputs = match zir_node_inputs(ctx.m, nid) { #some(xs) -> xs, #none -> empty_v };
+  is_return = match nd.kind { #returnNode -> true, _ -> false };
+  // Every non-return input is an outer reference that may cross a boundary.
+  s1 = if is_return { sites } else {
+    loop i {
+      initial acc = sites;
+      while i < inputs.len;
+      acc' = push_outer_ref(ctx, rid, #some(nid), OUTER_REF_SLOT, get_int(inputs, i, -1), acc);
+      acc
+    }
+  };
+  s2 = if ctx.roots.parallel_nodes.contains(nid) {
+    push_slice(ctx, rid, nid, 0, inputs, #parallelNodeInput, s1)
+  } else { s1 };
+  collect_node_kind(ctx, nid, rid, nd.kind, inputs, s2)
+}
+
+/// Collects the canonical sorted, deduplicated list of [PromoteSite](share.zed) records required for [m]
+/// under [roots] and [modes].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [roots]: Parallel and shared roots.
+/// - [meta]: Precomputed region metadata.
+/// - [modes]: Share mode per value.
+///
+/// ## Returns
+/// Sites sorted by `(region, node, slot, value, kind)` without duplicates.
+collect_required_promote_sites(
+  m: ZirModule,
+  roots: ShareRoots,
+  meta: RegionShareMeta,
+  modes: [ShareMode],
+) -> [PromoteSite] {
+  deepest = compute_deepest_shared_lambdas(
+    meta,
+    v -> share_mode_is_shared(modes[v] else #outOfBounds -> #local),
+  );
+  ctx = PromoteCtx(m:, roots:, meta:, modes:, deepest:);
+  from_nodes = loop nid {
+    initial acc: [PromoteSite] = [];
+    while nid < m.nodes.len;
+    acc' = collect_node(ctx, nid, acc);
+    acc
+  };
+  // Region results are outer references with no node.
+  all = loop rid {
+    initial acc = from_nodes;
+    while rid < m.regions.len;
+    acc' = match m.regions[rid] {
+      #outOfBounds -> acc,
+      reg -> loop slot {
+        initial a2 = acc;
+        while slot < reg.results.len;
+        a2' = push_outer_ref(ctx, rid, #none, slot, get_int(reg.results, slot, -1), a2);
+        a2
+      },
+    };
+    acc
+  };
+  // `None < Some(_)` in Rust's derived order; node handles are non-negative, so `-1` keys `#none` first.
+  sorted = all.sortBy(s -> (s.region, node_key(s.node), s.slot, s.value, promote_kind_tag(s.kind)));
+  loop i {
+    initial out: [PromoteSite] = [];
+    while i < sorted.len;
+    out' = match sorted[i] {
+      #outOfBounds -> out,
+      s -> if out.len == 0 { out.push(s) } else {
+        match out[out.len - 1] {
+          #outOfBounds -> out.push(s),
+          last -> if promote_site_cmp(last, s) == 0 then out else out.push(s),
+        }
+      },
+    };
+    out
+  }
+}
+
+/// Sort key of an optional node: `-1` for `#none`, the handle otherwise.
+///
+/// ## Params
+/// - [node]: Optional node.
+///
+/// ## Returns
+/// An integer that orders `#none` before every `#some`.
+local node_key(node: OptNodeId) -> int = match node { #none -> -1, #some(n) -> n };

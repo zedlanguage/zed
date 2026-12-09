@@ -1,0 +1,260 @@
+//! Compositional [ExitSpec] schema table, carrier-fact wrapping, tag selection, and region-alias remapping
+//! for RVSDG contification lowering.
+//!
+//! Mirrors: crates/zed-zir/src/contify_lower.rs (pure exit-contract schema: `ExitId`, `ExitSpec`,
+//! `ExitTable`, `WrapStep`, `wrap_facts`, `enter_tag_fact`, `widen_edge_fact`, `remap_fact`). The
+//! `impl Rewriter` emission methods live in `zir.contify_lower_emit`, which imports the rewriter state.
+
+import zir.contify_types.{HostGroup, OptRegionId};
+
+import zir.contify_types_ops.{rid_idx, widen_with_sentinel};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId};
+
+/// Compact zero-based handle into [ExitTable].
+type ExitId = int;
+
+/// Compositional exit contract describing what value tuple a lowered region yields.
+///
+/// ## Variants
+/// - [#direct]: Normal region exit yielding its original `result_facts` directly.
+/// - [#enterGroup]: Capturing exit `(group_id, outer_exit)` for a hosted `HostGroup`.
+/// - [#loopBody]: Loop-body exit `(group_id, outer_exit)` for a `ThetaLoop` group.
+type ExitSpec = #direct([EdgeFact]) | #enterGroup(int, ExitId) | #loopBody(int, ExitId);
+
+/// Arena of [ExitSpec] contracts created during one module rewrite pass.
+///
+/// ## Fields
+/// - [specs]: Contiguous arena indexed by [ExitId].
+struct ExitTable { specs: [ExitSpec] }
+
+/// Single outer exit-tuple wrapping layer peeled or applied iteratively.
+///
+/// ## Variants
+/// - [#enter]: Wraps an `#enterGroup` layer for `group_id`.
+/// - [#loop]: Wraps a `#loopBody` layer for `group_id`.
+type WrapStep = #enter(int) | #loop(int);
+
+/// Optional [EdgeFact] returned by [enter_tag_fact].
+type OptEdgeFact = #none | #some(EdgeFact);
+
+/// Creates an empty [ExitTable].
+exit_table_new() -> ExitTable {
+  ExitTable(specs: [])
+}
+
+/// Appends [spec] onto [tbl] and returns `(updated_table, exit_id)`.
+///
+/// ## Params
+/// - [tbl]: Owned exit table.
+/// - [spec]: Exit contract to intern.
+///
+/// ## Returns
+/// Tuple `(ExitTable, ExitId)`.
+exit_table_push(tbl: ExitTable, spec: ExitSpec) -> (ExitTable, ExitId) {
+  id = tbl.specs.len;
+  (ExitTable(specs: tbl.specs.push(spec)), id)
+}
+
+/// Fetches the [ExitSpec] at [id] in [tbl], falling back to `#direct([])` if OOB.
+///
+/// ## Params
+/// - [tbl]: Exit table.
+/// - [id]: Exit contract handle.
+///
+/// ## Returns
+/// Stored [ExitSpec].
+exit_table_get(tbl: ExitTable, id: ExitId) -> ExitSpec {
+  def_spec: ExitSpec = #direct([]);
+  if id < 0 || id >= tbl.specs.len { def_spec } else { tbl.specs[id] else #outOfBounds -> def_spec }
+}
+
+/// Returns `true` iff [id] in [tbl] is a `#direct` exit contract.
+exit_table_is_direct(tbl: ExitTable, id: ExitId) -> bool {
+  match exit_table_get(tbl, id) { #direct(_) -> true, _ -> false }
+}
+
+/// Returns the tag [EdgeFact] for `#enterGroup`, or `#none` when omitted (single member with no direct exit).
+///
+/// Mirrors `contify_lower::enter_tag_fact`.
+///
+/// ## Params
+/// - [g]: Host group descriptor.
+///
+/// ## Returns
+/// `#none` for 1 arm, `#some(Bool)` for 2 arms, `#some(Int)` for `>= 3` arms.
+enter_tag_fact(g: HostGroup) -> OptEdgeFact {
+  arms = g.members.len + (if g.has_direct_exit then 1 else 0);
+  if arms <= 1 { #none } else if arms == 2 { #some(edge_fact_typed(#bool)) } else {
+    #some(edge_fact_typed(#int))
+  }
+}
+
+/// Widens [fact] with a `#unit` sentinel when heap/mixed and clears `domain`.
+///
+/// Mirrors `contify_lower::widen_edge_fact`.
+widen_edge_fact(fact: EdgeFact) -> EdgeFact {
+  edge_fact_typed(widen_with_sentinel(fact.ty))
+}
+
+/// Appends every [EdgeFact] from [extra] onto [base] in `O(|extra|)`.
+local concat_facts(base: [EdgeFact], extra: [EdgeFact]) -> [EdgeFact] {
+  def_ef: EdgeFact = edge_fact_unknown();
+  loop i {
+    initial .out = base;
+    while i < extra.len;
+    ef = extra[i] else #outOfBounds -> def_ef;
+    out' = out.push(ef);
+  }.out
+}
+
+/// Wraps widened outer facts [outer_raw] with one [WrapStep] layer.
+///
+/// Mirrors `contify_lower::wrap_facts`.
+///
+/// ## Params
+/// - [step]: Wrapping layer (`#enter(gid)` or `#loop(gid)`).
+/// - [outer_raw]: Inner/outer-most unwidened facts before this wrapper.
+/// - [groups]: Host group table.
+///
+/// ## Returns
+/// Combined carrier `[EdgeFact]` tuple for this wrapper layer.
+wrap_facts(step: WrapStep, outer_raw: [EdgeFact], groups: [HostGroup]) -> [EdgeFact] {
+  def_ef: EdgeFact = edge_fact_unknown();
+  def_grp: HostGroup = HostGroup(
+    host_region: 0,
+    kind: #gammaJoin,
+    members: [],
+    slot_facts: [],
+    single_entry: #none,
+    has_direct_exit: false,
+  );
+  // Widen every outer exit value to support sentinel substitution.
+  base = loop i {
+    initial .acc: [EdgeFact] = [];
+    while i < outer_raw.len;
+    ef = outer_raw[i] else #outOfBounds -> def_ef;
+    acc' = acc.push(widen_edge_fact(ef));
+  }.acc;
+  match step {
+    #enter(gid) -> {
+      g = groups[gid] else #outOfBounds -> def_grp;
+      with_tag = match enter_tag_fact(g) { #none -> base, #some(tf) -> base.push(tf) };
+      concat_facts(with_tag, g.slot_facts)
+    },
+    #loop(gid) -> {
+      g = groups[gid] else #outOfBounds -> def_grp;
+      with_pred = base.push(edge_fact_typed(#bool));
+      with_st = if g.members.len > 1 then with_pred.push(edge_fact_typed(#int)) else with_pred;
+      concat_facts(with_st, g.slot_facts)
+    },
+  }
+}
+
+/// Applies all accumulated [chain] wrappers in reverse (LIFO) order onto [base_facts].
+local unwind_wrap_chain(chain: [WrapStep], base_facts: [EdgeFact], groups: [HostGroup]) -> [EdgeFact] {
+  empty_ws: [WrapStep] = [];
+  def_ws: WrapStep = #enter(0);
+  loop {
+    initial stk = chain;
+    initial .facts = base_facts;
+    while stk.len > 0;
+    (rest, step) = stk.pop() else #empty -> (empty_ws, def_ws);
+    facts' = wrap_facts(step, facts, groups);
+    stk' = rest;
+  }.facts
+}
+
+/// Computes the exact [EdgeFact] slice yielded by regions lowered under [id].
+///
+/// Mirrors `ExitTable::exit_facts` iteratively in `O(depth * tuple_len)`.
+///
+/// ## Params
+/// - [tbl]: Exit contract table.
+/// - [id]: Active exit contract handle.
+/// - [groups]: Host group table.
+///
+/// ## Returns
+/// Exact output tuple `[EdgeFact]` required by [id].
+exit_table_exit_facts(tbl: ExitTable, id: ExitId, groups: [HostGroup]) -> [EdgeFact] {
+  def_grp: HostGroup = HostGroup(
+    host_region: 0,
+    kind: #gammaJoin,
+    members: [],
+    slot_facts: [],
+    single_entry: #none,
+    has_direct_exit: false,
+  );
+  // Walk down outer exits until reaching a direct exit or non-direct EnterGroup base.
+  walked = loop {
+    initial cur = id;
+    initial .chain: [WrapStep] = [];
+    initial .base: [EdgeFact] = [];
+    initial done = false;
+    while !done;
+    match exit_table_get(tbl, cur) {
+      #direct(rfs) -> {
+        base' = rfs;
+        done' = true;
+      },
+      #enterGroup(gid, outer_exit) -> {
+        g = groups[gid] else #outOfBounds -> def_grp;
+        if !g.has_direct_exit {
+          empty_fs: [EdgeFact] = [];
+          with_tag = match enter_tag_fact(g) { #none -> empty_fs, #some(tf) -> [tf] };
+          base' = concat_facts(with_tag, g.slot_facts);
+          done' = true;
+        } else {
+          chain' = chain.push(#enter(gid));
+          cur' = outer_exit;
+        };
+      },
+      #loopBody(gid, outer_exit) -> {
+        chain' = chain.push(#loop(gid));
+        cur' = outer_exit;
+      },
+    };
+  };
+  unwind_wrap_chain(walked.chain, walked.base, groups)
+}
+
+/// Computes the widened outer exit facts carried alongside a [HostGroup].
+///
+/// Mirrors `ExitTable::widened_facts`.
+exit_table_widened_facts(tbl: ExitTable, id: ExitId, groups: [HostGroup]) -> [EdgeFact] {
+  raw = exit_table_exit_facts(tbl, id, groups);
+  def_ef: EdgeFact = edge_fact_unknown();
+  loop i {
+    initial .out: [EdgeFact] = [];
+    while i < raw.len;
+    ef = raw[i] else #outOfBounds -> def_ef;
+    out' = out.push(widen_edge_fact(ef));
+  }.out
+}
+
+/// Remaps `AliasClass::Region(old)` to the rebuilt module's mapped region handle.
+///
+/// Mirrors `contify_lower::remap_fact`.
+///
+/// ## Params
+/// - [fact]: Source edge fact.
+/// - [region_map]: Old-to-new `RegionId` map.
+/// - [fallback_region]: Fallback region when `old` is unmapped.
+///
+/// ## Returns
+/// Cloned [EdgeFact] with `#region(_)` updated if present.
+remap_fact(fact: EdgeFact, region_map: [OptRegionId], fallback_region: RegionId) -> EdgeFact {
+  def_opt: OptRegionId = #none;
+  match fact.alias {
+    #region(old_r) -> {
+      idx = rid_idx(old_r);
+      mapped = if idx >= 0 && idx < region_map.len {
+        match region_map[idx] else #outOfBounds -> def_opt { #some(nr) -> nr, #none -> fallback_region }
+      } else { fallback_region };
+      fact with { alias = #region(mapped) }
+    },
+    _ -> fact,
+  }
+}

@@ -1,0 +1,336 @@
+//! Sticky-atom ZIR slot folders (`#set`, `#insert`, `#delete`, `#update`) for `patch_lower/fn_overlay`
+//! (`zed/selfhost/zir/patch_lower/fn_folds.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/patch_lower/fn_folds.rs` 1-to-1: preserves sticky loose failure atoms via
+//! `PrimOp::#isAnyAtom` on `(present, val)` pairs. The out-of-band `deleted_ranks` update helper for `Seq`
+//! lives in [zir.patch_lower.fn_folds_seq].
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower/fn_folds.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.patch.{PatchEditSpec, PatchUpdateOp};
+
+import zir.theta_lower.{atom_fact, pure_bool_fact, pure_int_fact};
+
+import zir.patch_lower.fn_emit.{
+  FnEmitter,
+  fe_create_region,
+  fe_emit_const,
+  fe_emit_gamma,
+  fe_emit_int,
+  fe_emit_prim,
+  fe_set_results,
+};
+
+import zir.patch_lower.types.{LowerAtoms, lower_atoms_intern_custom};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import zir.arr.{opt_int_or};
+
+/// Result bundle threading [FnEmitter], [LowerAtoms], [StringInterner], and `(present, val)`.
+///
+/// ## Fields
+/// - [em]: updated [FnEmitter].
+/// - [atoms]: updated [LowerAtoms] (with any newly interned custom atoms).
+/// - [interner]: updated [StringInterner].
+/// - [present]: presence boolean `ValueId`.
+/// - [val]: slot value or sticky failure atom `ValueId`.
+struct FnFoldOut { em: FnEmitter, atoms: LowerAtoms, interner: StringInterner, present: int, val: int }
+
+/// Result of emitting a single [PatchUpdateOp] through [FnEmitter].
+///
+/// ## Fields
+/// - [em]: updated [FnEmitter].
+/// - [atoms]: updated [LowerAtoms].
+/// - [interner]: updated [StringInterner].
+/// - [val]: resulting `ValueId`.
+local struct FnUpdateValOut { em: FnEmitter, atoms: LowerAtoms, interner: StringInterner, val: int }
+
+/// Returns a sentinel [PatchEditSpec] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Default [PatchEditSpec] used as a bounds-check fallback value.
+local fn_fold_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Folds `edits[start..end]` (`#set`/`#insert`/`#delete`/`#update`) over `(pres, val)` in `EditRank` order
+/// using [FnEmitter], preserving sticky loose failure atoms.
+///
+/// ## Params
+/// - [em]: active [FnEmitter].
+/// - [reg]: enclosing `RegionId`.
+/// - [pres]: initial presence boolean `ValueId`.
+/// - [val]: initial slot payload `ValueId`.
+/// - [edits]: plan edit array.
+/// - [start]: inclusive slice start index.
+/// - [end]: exclusive slice end index.
+/// - [val_f]: element value [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// [FnFoldOut] with final `(present, val)` handles and updated emitter state.
+fold_fn_edits(
+  em: FnEmitter,
+  reg: int,
+  pres: int,
+  val: int,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  val_f: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  sp: Span,
+) -> FnFoldOut {
+  // Fold each edit in ascending rank order over the `(present, val)` pair.
+  st = loop {
+    initial idx = start;
+    initial .cur_em = em;
+    initial .cur_atoms = atoms;
+    initial .cur_int = interner;
+    initial .cur_p = pres;
+    initial .cur_v = val;
+    while idx < end;
+    edit = edits[idx] else #outOfBounds -> fn_fold_edit_sentinel();
+    step = match edit.kind {
+      #set -> {
+        // `#set` unconditionally sets `present = true` and overwrites any sticky failure.
+        em1, tp = fe_emit_const(cur_em, reg, #bool(true), pure_bool_fact(), sp);
+        em2, nv = fe_emit_int(em1, reg, opt_int_or(edit.value, 0), sp);
+        FnFoldOut(em: em2, atoms: cur_atoms, interner: cur_int, present: tp, val: nv)
+      },
+      #insert -> {
+        em1, ins_v = fe_emit_int(cur_em, reg, opt_int_or(edit.value, 0), sp);
+        em2, np, nv = fold_fn_insert(em1, reg, cur_p, cur_v, ins_v, val_f, cur_atoms.exists, sp);
+        FnFoldOut(em: em2, atoms: cur_atoms, interner: cur_int, present: np, val: nv)
+      },
+      #delete -> {
+        em1, np, nv = fold_fn_delete(cur_em, reg, cur_p, cur_v, val_f, cur_atoms.missing, sp);
+        FnFoldOut(em: em1, atoms: cur_atoms, interner: cur_int, present: np, val: nv)
+      },
+      #update -> {
+        op = match edit.update_op { #none -> #identity, #some(u) -> u };
+        fold_fn_update(cur_em, reg, cur_p, cur_v, op, val_f, cur_atoms, cur_int, sp)
+      },
+    };
+    cur_em' = step.em;
+    cur_atoms' = step.atoms;
+    cur_int' = step.interner;
+    cur_p' = step.present;
+    cur_v' = step.val;
+    idx' = idx + 1;
+  };
+  FnFoldOut(em: st.cur_em, atoms: st.cur_atoms, interner: st.cur_int, present: st.cur_p, val: st.cur_v)
+}
+
+/// Emits sticky `#insert`: `Absent -> Present(ins_v)`, `Present -> #exists`, `Failed -> Failed`.
+///
+/// ## Params
+/// - [em]: active [FnEmitter].
+/// - [reg]: enclosing `RegionId`.
+/// - [pres]: current presence boolean `ValueId`.
+/// - [val]: current slot value `ValueId`.
+/// - [ins_v]: inserted integer `ValueId`.
+/// - [val_f]: element [EdgeFact].
+/// - [exists]: interned `#exists` atom `SymId`.
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// Triple `(next_emitter, next_present, next_val)`.
+local fold_fn_insert(
+  em: FnEmitter,
+  reg: int,
+  pres: int,
+  val: int,
+  ins_v: int,
+  val_f: EdgeFact,
+  exists: SymId,
+  sp: Span,
+) -> (FnEmitter, int, int) {
+  bool_f = pure_bool_fact();
+  out_facts: [EdgeFact] = [bool_f, val_f];
+  specs: [ParamSpec] = [param_spec_new(val_f), param_spec_new(pure_int_fact())];
+  // Absent branch (`false`): install `(true, ins_v)` cleanly.
+  em1, br_abs, pa = fe_create_region(em, #gammaBranch, specs);
+  em2, t0 = fe_emit_const(em1, br_abs, #bool(true), bool_f, sp);
+  em3 = fe_set_results(em2, br_abs, [t0, pa[1] else #outOfBounds -> 0]);
+  // Present branch (`true`): emit sticky `#exists` for normal values, keep prior atoms.
+  em4, br_pres, pp = fe_create_region(em3, #gammaBranch, specs);
+  pp0 = pp[0] else #outOfBounds -> 0;
+  em5, is_atom = fe_emit_prim(em4, br_pres, #isAnyAtom, [pp0], bool_f, sp);
+  in_specs: [ParamSpec] = [param_spec_new(val_f)];
+  em6, br_val, _ = fe_create_region(em5, #gammaBranch, in_specs);
+  em7, t1 = fe_emit_const(em6, br_val, #bool(true), bool_f, sp);
+  em8, ex = fe_emit_const(em7, br_val, #atom(exists), atom_fact(exists), sp);
+  em9 = fe_set_results(em8, br_val, [t1, ex]);
+  em10, br_st, ps = fe_create_region(em9, #gammaBranch, in_specs);
+  em11, t2 = fe_emit_const(em10, br_st, #bool(true), bool_f, sp);
+  em12 = fe_set_results(em11, br_st, [t2, ps[0] else #outOfBounds -> 0]);
+  em13, inner = fe_emit_gamma(em12, br_pres, is_atom, [pp0], [br_val, br_st], out_facts, sp);
+  em14 = fe_set_results(em13, br_pres, inner);
+  em15, outs = fe_emit_gamma(em14, reg, pres, [val, ins_v], [br_abs, br_pres], out_facts, sp);
+  (em15, outs[0] else #outOfBounds -> pres, outs[1] else #outOfBounds -> val)
+}
+
+/// Emits sticky `#delete`: `Absent -> #missing`, `Present -> Absent`, `Failed -> Failed`.
+///
+/// ## Params
+/// - [em]: active [FnEmitter].
+/// - [reg]: enclosing `RegionId`.
+/// - [pres]: current presence boolean `ValueId`.
+/// - [val]: current slot value `ValueId`.
+/// - [val_f]: element [EdgeFact].
+/// - [missing]: interned `#missing` atom `SymId`.
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// Triple `(next_emitter, next_present, next_val)`.
+local fold_fn_delete(
+  em: FnEmitter,
+  reg: int,
+  pres: int,
+  val: int,
+  val_f: EdgeFact,
+  missing: SymId,
+  sp: Span,
+) -> (FnEmitter, int, int) {
+  bool_f = pure_bool_fact();
+  out_facts: [EdgeFact] = [bool_f, val_f];
+  specs: [ParamSpec] = [param_spec_new(val_f)];
+  // Absent branch (`false`): emit sticky `(true, #missing)`.
+  em1, br_abs, _ = fe_create_region(em, #gammaBranch, specs);
+  em2, t0 = fe_emit_const(em1, br_abs, #bool(true), bool_f, sp);
+  em3, m = fe_emit_const(em2, br_abs, #atom(missing), atom_fact(missing), sp);
+  em4 = fe_set_results(em3, br_abs, [t0, m]);
+  // Present branch (`true`): clear normal value to `false`, keep pre-existing sticky atoms.
+  em5, br_pres, pp = fe_create_region(em4, #gammaBranch, specs);
+  pp0 = pp[0] else #outOfBounds -> 0;
+  em6, is_atom = fe_emit_prim(em5, br_pres, #isAnyAtom, [pp0], bool_f, sp);
+  em7, br_ok, po = fe_create_region(em6, #gammaBranch, specs);
+  em8, f = fe_emit_const(em7, br_ok, #bool(false), bool_f, sp);
+  em9 = fe_set_results(em8, br_ok, [f, po[0] else #outOfBounds -> 0]);
+  em10, br_st, ps = fe_create_region(em9, #gammaBranch, specs);
+  em11, t2 = fe_emit_const(em10, br_st, #bool(true), bool_f, sp);
+  em12 = fe_set_results(em11, br_st, [t2, ps[0] else #outOfBounds -> 0]);
+  em13, inner = fe_emit_gamma(em12, br_pres, is_atom, [pp0], [br_ok, br_st], out_facts, sp);
+  em14 = fe_set_results(em13, br_pres, inner);
+  em15, outs = fe_emit_gamma(em14, reg, pres, [val], [br_abs, br_pres], out_facts, sp);
+  (em15, outs[0] else #outOfBounds -> pres, outs[1] else #outOfBounds -> val)
+}
+
+/// Emits a single [PatchUpdateOp] kernel via [FnEmitter] inside [br_ok].
+///
+/// ## Params
+/// - [em]: active [FnEmitter].
+/// - [br_ok]: non-atom branch `RegionId`.
+/// - [old_v]: existing slot value `ValueId`.
+/// - [op]: update kernel to evaluate.
+/// - [val_f]: element [EdgeFact].
+/// - [atoms]: atom registry (extended on `#emitFailureAtom`).
+/// - [interner]: active string [StringInterner].
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// [FnUpdateValOut] with updated emitter state and computed `ValueId`.
+local emit_fn_update_kernel(
+  em: FnEmitter,
+  br_ok: int,
+  old_v: int,
+  op: PatchUpdateOp,
+  val_f: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  sp: Span,
+) -> FnUpdateValOut = match op {
+  #identity -> FnUpdateValOut(em:, atoms:, interner:, val: old_v),
+  #addConst(d) -> {
+    em1, dv = fe_emit_int(em, br_ok, d, sp);
+    em2, nv = fe_emit_prim(em1, br_ok, #add, [old_v, dv], val_f, sp);
+    FnUpdateValOut(em: em2, atoms:, interner:, val: nv)
+  },
+  #mulConst(k) -> {
+    em1, kv = fe_emit_int(em, br_ok, k, sp);
+    em2, nv = fe_emit_prim(em1, br_ok, #mul, [old_v, kv], val_f, sp);
+    FnUpdateValOut(em: em2, atoms:, interner:, val: nv)
+  },
+  #emitFailureAtom(id) -> {
+    atoms1, int1, sym = lower_atoms_intern_custom(atoms, id, interner);
+    em1, av = fe_emit_const(em, br_ok, #atom(sym), atom_fact(sym), sp);
+    FnUpdateValOut(em: em1, atoms: atoms1, interner: int1, val: av)
+  },
+};
+
+/// Emits sticky `#update(op)`: `Absent -> #missing`, `Present -> op(v)`, `Failed -> Failed`.
+///
+/// ## Params
+/// - [em]: active [FnEmitter].
+/// - [reg]: enclosing `RegionId`.
+/// - [pres]: current presence boolean `ValueId`.
+/// - [val]: current slot value `ValueId`.
+/// - [op]: deterministic [PatchUpdateOp] kernel.
+/// - [val_f]: element [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string [StringInterner].
+/// - [sp]: source [Span].
+///
+/// ## Returns
+/// [FnFoldOut] with updated emitter state and `(next_present, next_val)`.
+local fold_fn_update(
+  em: FnEmitter,
+  reg: int,
+  pres: int,
+  val: int,
+  op: PatchUpdateOp,
+  val_f: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  sp: Span,
+) -> FnFoldOut {
+  bool_f = pure_bool_fact();
+  out_facts: [EdgeFact] = [bool_f, val_f];
+  specs: [ParamSpec] = [param_spec_new(val_f)];
+  // Absent branch (`false`): record sticky `(true, #missing)`.
+  em1, br_abs, _ = fe_create_region(em, #gammaBranch, specs);
+  em2, t0 = fe_emit_const(em1, br_abs, #bool(true), bool_f, sp);
+  em3, m = fe_emit_const(em2, br_abs, #atom(atoms.missing), atom_fact(atoms.missing), sp);
+  em4 = fe_set_results(em3, br_abs, [t0, m]);
+  // Present branch (`true`): evaluate `op` only when slot holds a non-atom value.
+  em5, br_pres, pp = fe_create_region(em4, #gammaBranch, specs);
+  pp0 = pp[0] else #outOfBounds -> 0;
+  em6, is_atom = fe_emit_prim(em5, br_pres, #isAnyAtom, [pp0], bool_f, sp);
+  em7, br_ok, po = fe_create_region(em6, #gammaBranch, specs);
+  em8, t1 = fe_emit_const(em7, br_ok, #bool(true), bool_f, sp);
+  upd = emit_fn_update_kernel(em8, br_ok, po[0] else #outOfBounds -> 0, op, val_f, atoms, interner, sp);
+  em9 = fe_set_results(upd.em, br_ok, [t1, upd.val]);
+  em10, br_st, ps = fe_create_region(em9, #gammaBranch, specs);
+  em11, t2 = fe_emit_const(em10, br_st, #bool(true), bool_f, sp);
+  em12 = fe_set_results(em11, br_st, [t2, ps[0] else #outOfBounds -> 0]);
+  em13, inner = fe_emit_gamma(em12, br_pres, is_atom, [pp0], [br_ok, br_st], out_facts, sp);
+  em14 = fe_set_results(em13, br_pres, inner);
+  em15, outs = fe_emit_gamma(em14, reg, pres, [val], [br_abs, br_pres], out_facts, sp);
+  FnFoldOut(
+    em: em15,
+    atoms: upd.atoms,
+    interner: upd.interner,
+    present: outs[0] else #outOfBounds -> pres,
+    val: outs[1] else #outOfBounds -> val,
+  )
+}

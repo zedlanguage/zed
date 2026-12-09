@@ -1,0 +1,194 @@
+//! Iterative reference execution of pre-step guards, barriers, commits and post-step stops. Each committed
+//! frame advances time once, including break exits.
+//!
+//! Mirrors: crates/zed-zir/src/theta_eval.rs
+
+import zir.theta.{
+  ThetaLoopPlan,
+  theta_plan_has_while_guards,
+  theta_plan_has_until_guards,
+  theta_plan_may_run_zero_steps,
+};
+
+import zir.theta_validate.{ThetaError, validate_theta_plan};
+
+import zir.theta_eval_frame.{
+  effective_retention_cap,
+  eval_next_gen_vars_ref,
+  eval_step_local_ref,
+  push_retained,
+  run_checkpoint_barriers,
+};
+
+import zir.theta_eval_types.{ThetaEvalResult, ThetaEvalInput, ThetaExitReason, ThetaFrameSnapshot, ThetaVal};
+
+import num.int.{I64_MAX};
+
+import zir.bytes.{wrapping_i64};
+
+/// Checks a pre-step atom, bound and while limit in priority order.
+///
+/// ## Params
+/// - [plan]: Loop descriptor.
+/// - [input]: Evaluation inputs.
+/// - [t]: Next frame number.
+///
+/// ## Returns
+/// Optional termination reason.
+local check_pre_step_stop(plan: ThetaLoopPlan, input: ThetaEvalInput, t: int) -> #none
+  | #some(ThetaExitReason) {
+  has = theta_plan_has_while_guards(plan);
+  atom = match input.guard_atom {
+    #some((#whileBefore, step, code)) -> if step == t then code else -1,
+    _ -> -1,
+  };
+  limit = match input.while_limit { #some(w) -> t >= w, #none -> false };
+  if has && atom >= 0 { #some(#guardAtom(atom)) } else if t > 0 || theta_plan_may_run_zero_steps(plan) {
+    if t >= max(0, input.bound) { #some(if has then #whileFalse else #stepBound) } else if has && limit {
+      #some(#whileFalse)
+    } else { #none }
+  } else { #none }
+}
+
+/// Checks atom bubbling and the until limit after the commit.
+///
+/// ## Params
+/// - [plan]: Loop descriptor.
+/// - [input]: Evaluation inputs.
+/// - [t]: Committed frame number.
+///
+/// ## Returns
+/// Optional termination reason.
+local check_post_step_stop(plan: ThetaLoopPlan, input: ThetaEvalInput, t: int) -> #none
+  | #some(ThetaExitReason) {
+  atom = match input.guard_atom {
+    #some((#untilAfter, step, code)) -> if step == t then code else -1,
+    _ -> -1,
+  };
+  limit = match input.until_limit { #some(w) -> t >= w, #none -> false };
+  if !theta_plan_has_until_guards(plan) { #none } else if atom >= 0 {
+    #some(#guardAtom(atom))
+  } else if limit { #some(#untilTrue) } else { #none }
+}
+
+/// Assembles the final observables and parallel key-only results.
+///
+/// ## Params
+/// - [plan]: Loop descriptor.
+/// - [steps]: Committed frame count.
+/// - [gen]: Final generation values.
+/// - [locals]: Final local values.
+/// - [history]: Retained window.
+/// - [reason]: Exit cause.
+///
+/// ## Returns
+/// Complete result and any bubbled atom.
+local finish_result(
+  plan: ThetaLoopPlan,
+  steps: int,
+  gen: [ThetaVal],
+  locals: [ThetaVal],
+  history: [ThetaFrameSnapshot],
+  reason: ThetaExitReason,
+) -> ThetaEvalResult {
+  rows: #none | #some([[ThetaVal]]) = if !plan.key_only_split.enabled { #none } else {
+    all = loop t {
+      initial out: [[ThetaVal]] = [];
+      while t < steps;
+      row = loop i {
+        initial vals: [ThetaVal] = [];
+        while i < plan.key_only_split.key_only_slots.len;
+        slot = plan.key_only_split.key_only_slots[i] else #outOfBounds -> 0;
+        vals' = vals.push(#int(wrapping_i64(min(t, I64_MAX) * 10 + slot)));
+        vals
+      };
+      out' = out.push(row);
+      out
+    };
+    #some(all)
+  };
+  ThetaEvalResult(
+    steps_executed: steps,
+    final_gen_vars: gen,
+    final_step_locals: locals,
+    retained_frames: history,
+    exited_via: reason,
+    bubbled_atom: match reason { #guardAtom(id) -> #some(id), _ -> #none },
+    key_only_fam_outputs: rows,
+  )
+}
+
+/// Executes one frame with checkpoint evaluation before the generation commit.
+///
+/// ## Params
+/// - [plan]: Validated plan.
+/// - [input]: Trigger schedule.
+/// - [t]: Frame number.
+/// - [gen]: Previous generation state.
+///
+/// ## Returns
+/// Committed generation and local values and optional exit cause.
+local run_step(plan: ThetaLoopPlan, input: ThetaEvalInput, t: int, gen: [ThetaVal]) -> (
+  [ThetaVal],
+  [ThetaVal],
+  #none | #some(ThetaExitReason),
+) {
+  (vals, level) = run_checkpoint_barriers(plan, input, t, gen);
+  if level >= 0 { (gen, vals, #some(#breakLevel(level))) } else {
+    locals = loop i {
+      initial out = vals;
+      while i < plan.step_locals.len;
+      late = match plan.step_locals[i] {
+        #outOfBounds -> false,
+        v -> match v.checkpoint_level { #none -> true, #some(_) -> false },
+      };
+      out' = if late then (out.set(i, eval_step_local_ref(plan, i, t, gen)) else #outOfBounds -> []) else out;
+      out
+    };
+    (eval_next_gen_vars_ref(plan, t, gen), locals, check_post_step_stop(plan, input, t))
+  }
+}
+
+/// Runs the reference state machine on a validated input.
+///
+/// ## Params
+/// - [plan]: Loop descriptor.
+/// - [input]: Initial generation values and limits.
+///
+/// ## Returns
+/// Observable result or a validation or evaluation error.
+eval_theta_plan_ref(plan: ThetaLoopPlan, input: ThetaEvalInput) -> #ok(ThetaEvalResult)
+  | #err(ThetaError) = match validate_theta_plan(plan) {
+  #err(e) -> #err(e),
+  #ok -> if input.init_gen_vars.len != plan.gen_vars.len {
+    #err(#eval("init_gen_vars length does not match plan.gen_vars"))
+  } else {
+    cap = effective_retention_cap(plan);
+    empty_locals = loop i {
+      initial vs: [ThetaVal] = [];
+      while i < plan.step_locals.len;
+      vs' = vs.push(#frameOutOfBounds);
+      vs
+    };
+    (t, gen, locals, history, exit_reason) = loop _frame {
+      initial t = 0;
+      initial gen = input.init_gen_vars;
+      initial locals = empty_locals;
+      initial history: [ThetaFrameSnapshot] = [];
+      initial exit_reason = check_pre_step_stop(plan, input, 0);
+      while t < input.max_steps && match exit_reason { #some(_) -> false, #none -> true };
+      (gs, vs, post) = run_step(plan, input, t, gen);
+      // The next pre-step guard runs before the work limit check. This includes the zero-step exit.
+      exit_reason' = match post { #some(r) -> #some(r), #none -> check_pre_step_stop(plan, input, t + 1) };
+      history' = push_retained(history, cap, ThetaFrameSnapshot(step: t, gen_vars: gs, step_locals: vs));
+      t' = t + 1;
+      gen' = gs;
+      locals' = vs;
+      (t, gen, locals, history, exit_reason)
+    };
+    match exit_reason {
+      #some(r) -> #ok(finish_result(plan, t, gen, locals, history, r)),
+      #none -> #err(#eval("max_steps exceeded during reference Theta evaluation")),
+    }
+  },
+};

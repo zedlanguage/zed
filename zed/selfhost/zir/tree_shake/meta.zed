@@ -1,0 +1,276 @@
+//! Remapping of `dag_schedules` and the attached metadata tables during tree shaking.
+//!
+//! Mirrors: crates/zed-zir/src/tree_shake/meta.rs (remap_dag_schedules, remap_metadata_and_plans,
+//! remap_keypaths, remap_remaps, remap_ddg_ranks)
+//!
+//! The attached plan tables are remapped in `tree_shake/meta_plans.zed`. Every dangling reference fails
+//! closed with a `ZirError`.
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.ddg_rank.{ValueDdgRank};
+
+import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
+
+import zir.par_fork.{DagChunkMeta, DagSchedulePlan};
+
+import zir.remap.{NodeRemapInfo};
+
+import zir.intrinsics_tiers_mod.{remap_intrinsics_metadata};
+
+import zir.ir_ids.{ValueId};
+
+import zir.tree_shake.meta_plans.{
+  remap_live_value_or_err,
+  remap_par_fork_plans,
+  remap_patch_plans,
+  remap_splice_plans,
+};
+
+import zir.tree_shake.tables.{RemapTables, remap_region};
+
+import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
+
+/// Result of compacting `dag_schedules`, with the old-to-new schedule index remap.
+///
+/// ## Variants
+/// - [#ok]: `(compacted_schedules, idx_remap)`.
+/// - [#err]: Structural `ZirError`.
+type DagRemapRes = #ok(([DagSchedulePlan], [OptInt])) | #err(ZirError);
+
+/// Keeps the `DagSchedulePlan` entries whose node survived, remaps their chunk regions, and builds the
+/// `schedule_idx` remap (Rust `remap_dag_schedules`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok((compacted_schedules, idx_remap))` or `#err(ZirError)`.
+remap_dag_schedules(m: ZirModule, maps: RemapTables) -> DagRemapRes {
+  st = loop old_idx {
+    initial .out: [DagSchedulePlan] = [];
+    initial .idx_remap = fill_opt_ints(m.dag_schedules.len);
+    initial .err: #none | #some(ZirError) = #none;
+    while old_idx < m.dag_schedules.len && match err { #none -> true, #some(_) -> false };
+    (out', idx_remap', err') = match m.dag_schedules[old_idx] {
+      #outOfBounds -> (out, idx_remap, err),
+      plan -> match maps.nodes[plan.node] {
+        #outOfBounds -> (out, idx_remap, #some(#nodeOutOfBounds(plan.node, m.nodes.len))),
+        #none -> (out, idx_remap, err),
+        #some(new_node) -> match remap_dag_chunks(plan.chunks, maps) {
+          #err(e) -> (out, idx_remap, #some(e)),
+          #ok(chunks) -> (
+            out.push(plan with { node = new_node, chunks = chunks }),
+            set_opt_int(idx_remap, old_idx, #some(out.len)),
+            err,
+          ),
+        },
+      },
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok((st.out, st.idx_remap)) }
+}
+
+/// Remaps the region of every chunk of one `DagSchedulePlan`.
+///
+/// ## Params
+/// - [chunks]: Original chunk metadata.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(remapped_chunks)` or `#err(ZirError)`.
+local remap_dag_chunks(chunks: [DagChunkMeta], maps: RemapTables) -> #ok([DagChunkMeta]) | #err(ZirError) {
+  st = loop i {
+    initial .out: [DagChunkMeta] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while i < chunks.len && match err { #none -> true, #some(_) -> false };
+    (out', err') = match chunks[i] {
+      #outOfBounds -> (out, err),
+      ch -> match remap_region(maps, ch.region) {
+        #err(e) -> (out, #some(e)),
+        #ok(new_reg) -> (out.push(ch with { region = new_reg }), err),
+      },
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(st.out) }
+}
+
+/// Remaps every metadata and attached plan table of [m] into [shaken] (Rust `remap_metadata_and_plans`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+/// - [shaken]: Partly rebuilt target module.
+///
+/// ## Returns
+/// `#ok(updated_shaken)` or `#err(ZirError)`.
+remap_metadata_and_plans(m: ZirModule, maps: RemapTables, shaken: ZirModule) -> #ok(ZirModule)
+  | #err(ZirError) = match remap_keypaths(m, maps) {
+  #err(e) -> #err(e),
+  #ok(kps) -> match remap_remaps(m, maps) {
+    #err(e) -> #err(e),
+    #ok(rms) -> match remap_ddg_ranks(m, maps) {
+      #err(e) -> #err(e),
+      #ok(ddgs) -> match remap_par_fork_plans(m, maps) {
+        #err(e) -> #err(e),
+        #ok(pfs) -> match remap_patch_plans(m, maps) {
+          #err(e) -> #err(e),
+          #ok(pps) -> match remap_splice_plans(m, maps) {
+            #err(e) -> #err(e),
+            #ok(sps) -> {
+              next = shaken with {
+                keypaths = shaken.keypaths.concat(kps),
+                remaps = shaken.remaps.concat(rms),
+                ddg_ranks = shaken.ddg_ranks.concat(ddgs),
+                par_fork_plans = shaken.par_fork_plans.concat(pfs),
+                patch_plans = shaken.patch_plans.concat(pps),
+                splice_plans = shaken.splice_plans.concat(sps),
+                theta_plans = m.theta_plans,
+                frame_plans = m.frame_plans,
+                stream_plans = m.stream_plans,
+              };
+              #ok(remap_intrinsics_metadata(m, maps.funcs, next))
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Keeps the `ValueKeyPath` entries whose value survived and remaps them (Rust `remap_keypaths`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(keypaths)` or `#err(ZirError)`.
+local remap_keypaths(m: ZirModule, maps: RemapTables) -> #ok([ValueKeyPath]) | #err(ZirError) {
+  st = loop i {
+    initial .out: [ValueKeyPath] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while i < m.keypaths.len && match err { #none -> true, #some(_) -> false };
+    (out', err') = match m.keypaths[i] {
+      #outOfBounds -> (out, err),
+      kp -> match maps.values[kp.value] {
+        #outOfBounds -> (out, #some(#valueOutOfBounds(kp.value, m.values.len))),
+        #none -> (out, err),
+        #some(new_val) -> match remap_one_keypath(kp, new_val, maps) {
+          #err(e) -> (out, #some(e)),
+          #ok(entry) -> (out.push(entry), err),
+        },
+      },
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(st.out) }
+}
+
+/// Remaps the optional `source` and every `#dynamicKey` step of one live `ValueKeyPath`.
+///
+/// ## Params
+/// - [kp]: Original keypath annotation.
+/// - [new_val]: Remapped `ValueId` of the annotated value.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(ValueKeyPath)` or `#err(ZirError)`.
+local remap_one_keypath(kp: ValueKeyPath, new_val: ValueId, maps: RemapTables) -> #ok(ValueKeyPath)
+  | #err(ZirError) {
+  src_res: #ok(#none | #some(ValueId)) | #err(ZirError) = match kp.source {
+    #none -> #ok(#none),
+    #some(old_src) -> {
+      unreachable: ZirError = #invalidKeyPath(kp.value, "keypath source value is unreachable");
+      match remap_live_value_or_err(old_src, maps, unreachable) {
+        #err(e) -> #err(e),
+        #ok(ns) -> #ok(#some(ns)),
+      }
+    },
+  };
+  match src_res {
+    #err(e) -> #err(e),
+    #ok(new_src) -> {
+      dyn_err: ZirError = #invalidKeyPath(kp.value, "keypath dynamic key value is unreachable");
+      st = loop j {
+        initial .steps: [KeyStep] = [];
+        initial .err: #none | #some(ZirError) = #none;
+        while j < kp.keypath.steps.len && match err { #none -> true, #some(_) -> false };
+        (steps', err') = match kp.keypath.steps[j] {
+          #outOfBounds -> (steps, err),
+          #dynamicKey(old_dyn) -> match remap_live_value_or_err(old_dyn, maps, dyn_err) {
+            #err(e) -> (steps, #some(e)),
+            #ok(nd) -> (steps.push(#dynamicKey(nd)), err),
+          },
+          other -> (steps.push(other), err),
+        };
+      };
+      match st.err {
+        #some(e) -> #err(e),
+        #none -> #ok(kp with { value = new_val, source = new_src, keypath = KeyPath(steps: st.steps) }),
+      }
+    },
+  }
+}
+
+/// Keeps the `NodeRemapInfo` entries whose node survived and remaps their `node` (Rust `remap_remaps`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(remaps)` or `#err(ZirError)`.
+local remap_remaps(m: ZirModule, maps: RemapTables) -> #ok([NodeRemapInfo]) | #err(ZirError) {
+  st = loop i {
+    initial .out: [NodeRemapInfo] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while i < m.remaps.len && match err { #none -> true, #some(_) -> false };
+    (out', err') = match m.remaps[i] {
+      #outOfBounds -> (out, err),
+      info -> match maps.nodes[info.node] {
+        #outOfBounds -> (out, #some(#nodeOutOfBounds(info.node, m.nodes.len))),
+        #none -> (out, err),
+        #some(new_node) -> (out.push(info with { node = new_node }), err),
+      },
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(st.out) }
+}
+
+/// Keeps the `ValueDdgRank` entries whose value survived and remaps `value` and the optional `source` (Rust
+/// `remap_ddg_ranks`).
+///
+/// ## Params
+/// - [m]: Original module.
+/// - [maps]: Dense remap tables.
+///
+/// ## Returns
+/// `#ok(ddg_ranks)` or `#err(ZirError)`.
+local remap_ddg_ranks(m: ZirModule, maps: RemapTables) -> #ok([ValueDdgRank]) | #err(ZirError) {
+  st = loop i {
+    initial .out: [ValueDdgRank] = [];
+    initial .err: #none | #some(ZirError) = #none;
+    while i < m.ddg_ranks.len && match err { #none -> true, #some(_) -> false };
+    (out', err') = match m.ddg_ranks[i] {
+      #outOfBounds -> (out, err),
+      rank -> match maps.values[rank.value] {
+        #outOfBounds -> (out, #some(#valueOutOfBounds(rank.value, m.values.len))),
+        #none -> (out, err),
+        #some(new_val) -> match rank.source {
+          #none -> (out.push(rank with { value = new_val }), err),
+          #some(old_src) -> {
+            unreachable: ZirError = #invalidDdgRank(rank.value, "DDG rank source value is unreachable");
+            match remap_live_value_or_err(old_src, maps, unreachable) {
+              #err(e) -> (out, #some(e)),
+              #ok(ns) -> (out.push(rank with { value = new_val, source = #some(ns) }), err),
+            }
+          },
+        },
+      },
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(st.out) }
+}

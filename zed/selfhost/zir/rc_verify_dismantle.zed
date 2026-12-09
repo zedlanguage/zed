@@ -1,0 +1,493 @@
+//! Independent checks of the residual-shell dismantle invariants (`DismantleTake`, `DropResidual`,
+//! `ShellRefill`, and `RecordWith` refill chains).
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_dismantle.rs
+//!
+//! A residual mask is an `int` bit set of ownership slots still held by a dismantled aggregate; `-1` means
+//! the aggregate is not a residual shell. `a & !b` is written `a - bitAnd(a, b)`. The `ElseHandle` shell
+//! registration lives in `zir.rc_verify_dismantle.shells`.
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import zir.rc_dismantle_layout.{
+  AggregateOwnershipLayout,
+  FieldSlotInfo,
+  aggregate_layout_field_for_op,
+  value_ownership_layout,
+};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError, rc_plan_region_refills};
+
+import zir.rc_outcomes_types.{ShellRefill, callee_restitute_is_restitutable_value};
+
+import zir.rc_verify.base.{
+  VerifyExt,
+  check_rc_target,
+  dis_err,
+  verify_ext_else_shells_for_node,
+  verify_ext_else_shells_for_region,
+};
+
+import zir.rc_verify.state.{
+  VerifyState,
+  VsResult,
+  verify_state_set_residual,
+  verify_state_set_step,
+  verify_state_take_owned,
+  vs_owned,
+  vs_residual,
+};
+
+import intern.interner.{sym_id_eq};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Tests whether `mask` covers every bit of `bits`.
+///
+/// ## Params
+/// - [mask]: Available slots.
+/// - [bits]: Required slots.
+///
+/// ## Returns
+/// `true` when `mask & bits == bits`.
+local covers(mask: int, bits: int) -> bool = bitAnd(mask, bits) == bits;
+
+/// Checks a `DismantleTake` target: projection kind, operands, and layout (Rust
+/// `validate_dismantle_take_target`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region.
+/// - [nid]: Projection node.
+/// - [agg]: Dismantled aggregate.
+/// - [field_index]: Taken field index.
+/// - [slot_mask]: Taken ownership slots.
+/// - [dst]: Projected value receiving the field.
+///
+/// ## Returns
+/// The aggregate's ownership layout.
+///
+/// ## Fails
+/// - `#invalidZir`, `#rcOpOnScalar`: [agg] or [dst] is not a refcounted value.
+/// - `#missingNodePlan`: [nid] does not exist.
+/// - `#invalidDismantle`: Wrong node kind, operands, layout, field, or mask.
+local validate_dismantle_take_target(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  agg: ValueId,
+  field_index: int,
+  slot_mask: int,
+  dst: ValueId,
+) -> #ok(AggregateOwnershipLayout) | #err(RcPlanError) {
+  op = #dismantleTake(agg, field_index, slot_mask, dst);
+  first_in = match zir_node_inputs(m, nid) { #some(xs) -> get_int(xs, 0, -1), #none -> -1 };
+  first_out = match zir_node_outputs(m, nid) { #some(xs) -> get_int(xs, 0, -1), #none -> -1 };
+  match (check_rc_target(m, rid, agg, op), check_rc_target(m, rid, dst, op)) {
+    (#err(e), _) -> #err(e),
+    (#ok, #err(e)) -> #err(e),
+    (#ok, #ok) -> match m.nodes[nid] {
+      #outOfBounds -> #err(#missingNodePlan(nid)),
+      nd -> {
+        // Only a field projection can carry a dismantle take.
+        pop: #some(PrimOp) | #none = match nd.kind {
+          #prim(#recordGet(s)) -> #some(#recordGet(s)),
+          #prim(#tupleGet(i)) -> #some(#tupleGet(i)),
+          _ -> #none,
+        };
+        match pop {
+          #none -> #err(
+            dis_err(rid, #some(nid), agg, "DismantleTake target node must be RecordGet or TupleGet"),
+          ),
+          #some(p) -> if first_in != agg || first_out != dst {
+            #err(
+              dis_err(
+                rid,
+                #some(nid),
+                agg,
+                "DismantleTake agg/dst does not match projection node input/output",
+              ),
+            )
+          } else {
+            match value_ownership_layout(m, agg) {
+              #none -> #err(
+                dis_err(
+                  rid,
+                  #some(nid),
+                  agg,
+                  "DismantleTake target is not a dismantle-eligible Record or Tuple",
+                ),
+              ),
+              #some(layout) -> match aggregate_layout_field_for_op(layout, p) {
+                #none -> #err(
+                  dis_err(rid, #some(nid), agg, "DismantleTake field does not exist in aggregate layout"),
+                ),
+                #some(info) -> if info.field_index != field_index
+                  || info.mask != slot_mask
+                  || slot_mask == 0 {
+                  #err(
+                    dis_err(
+                      rid,
+                      #some(nid),
+                      agg,
+                      "DismantleTake field_index or slot_mask disagrees with layout",
+                    ),
+                  )
+                } else { #ok(layout) },
+              },
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Applies and checks a `DismantleTake` in the pre-ops of its projection node (Rust
+/// `verify_dismantle_take_op`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [ext]: Verifier tables.
+/// - [rid]: Region.
+/// - [current_node]: Node whose ops are applied, or `#none` at region entry or exit.
+/// - [allow_pre]: `true` only while applying pre-ops.
+/// - [agg]: Dismantled aggregate.
+/// - [field_index]: Taken field index.
+/// - [slot_mask]: Taken ownership slots.
+/// - [dst]: Projected value receiving the field.
+/// - [st]: State.
+///
+/// ## Returns
+/// The state with the slots removed from the residual mask and the step field recorded.
+///
+/// ## Fails
+/// - `#invalidDismantle`: Misplaced op, restitutable callee param, missing unique credit, or double take.
+verify_dismantle_take_op(
+  m: ZirModule,
+  ext: VerifyExt,
+  rid: RegionId,
+  current_node: #none | #some(NodeId),
+  allow_pre: bool,
+  agg: ValueId,
+  field_index: int,
+  slot_mask: int,
+  dst: ValueId,
+  st: VerifyState,
+) -> VsResult = match (allow_pre, current_node) {
+  (true, #some(nid)) -> match validate_dismantle_take_target(m, rid, nid, agg, field_index, slot_mask, dst) {
+    #err(e) -> #err(e),
+    #ok(layout) -> {
+      // A shell dismantled inside an `ElseHandle` body is accounted for by the parent instead.
+      is_else_shell = match verify_ext_else_shells_for_region(ext, rid) {
+        #some((shs, _)) -> shs.contains(agg),
+        #none -> false,
+      };
+      cur = if vs_residual(st, agg) >= 0 then vs_residual(st, agg) else layout.full_mask;
+      if callee_restitute_is_restitutable_value(ext.callee_restitute, rid, agg) {
+        #err(dis_err(rid, current_node, agg, "DismantleTake is forbidden on a restitutable callee parameter"))
+      } else if !is_else_shell && vs_owned(st, agg) != 1 {
+        #err(
+          dis_err(
+            rid,
+            current_node,
+            agg,
+            "DismantleTake requires unique owned credit (owned == 1) on aggregate",
+          ),
+        )
+      } else if !covers(cur, slot_mask) {
+        #err(dis_err(rid, current_node, agg, "DismantleTake targets an already-taken slot (double take)"))
+      } else {
+        st1 = verify_state_set_residual(st, agg, cur - bitAnd(cur, slot_mask));
+        #ok(verify_state_set_step(st1, agg, slot_mask))
+      }
+    },
+  },
+  _ -> #err(dis_err(rid, current_node, agg, "DismantleTake is only valid in pre_ops of its projection node")),
+};
+
+/// Applies and checks a `DropResidual` against the exact remaining mask (Rust `verify_drop_residual_op`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region.
+/// - [current_node]: Node whose ops are applied, or `#none`.
+/// - [agg]: Residual shell.
+/// - [remaining_mask]: Slots the op claims remain.
+/// - [st]: State.
+///
+/// ## Returns
+/// The state with one owned credit released and the residual cleared.
+///
+/// ## Fails
+/// - `#doubleFreeOrDropUnowned`: No owned credit.
+/// - `#invalidDismantle`: Not a residual shell, or the mask disagrees.
+verify_drop_residual_op(
+  m: ZirModule,
+  rid: RegionId,
+  current_node: #none | #some(NodeId),
+  agg: ValueId,
+  remaining_mask: int,
+  st: VerifyState,
+) -> VsResult = match check_rc_target(m, rid, agg, #dropResidual(agg, remaining_mask)) {
+  #err(e) -> #err(e),
+  #ok -> {
+    actual = vs_residual(st, agg);
+    if vs_owned(st, agg) == 0 { #err(#doubleFreeOrDropUnowned(rid, agg, current_node)) } else if actual < 0 {
+      #err(dis_err(rid, current_node, agg, "DropResidual on aggregate that has no dismantled residual shell"))
+    } else if actual != remaining_mask {
+      #err(
+        dis_err(
+          rid,
+          current_node,
+          agg,
+          "DropResidual remaining_mask disagrees with un-taken ownership slots",
+        ),
+      )
+    } else { #ok(verify_state_set_residual(verify_state_take_owned(st, agg), agg, -1)) }
+  },
+};
+
+/// Checks a `ShellRefill` against the region's `ElseBody` shells and the aggregate layout (Rust
+/// `validate_shell_refill_entry`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [ext]: Verifier tables.
+/// - [rid]: Handler region.
+/// - [rf]: Refill descriptor.
+///
+/// ## Returns
+/// The aggregate's full slot mask.
+///
+/// ## Fails
+/// - `#invalidDismantle`: Not a handler region with shells, no layout, or a descriptor mismatch.
+local validate_shell_refill_entry(m: ZirModule, ext: VerifyExt, rid: RegionId, rf: ShellRefill) -> #ok(int)
+  | #err(RcPlanError) = match verify_ext_else_shells_for_region(ext, rid) {
+  #some((shells, false)) -> match value_ownership_layout(m, rf.agg) {
+    #none -> #err(dis_err(rid, #none, rf.agg, "ShellRefill target has no aggregate ownership layout")),
+    #some(layout) -> {
+      field_ok = match layout.fields[rf.field_index] {
+        #outOfBounds -> false,
+        f -> f.mask == rf.slot_mask
+          && match (f.field_name, rf.field_name) {
+            (#none, #none) -> true,
+            (#some(a), #some(b)) -> sym_id_eq(a, b),
+            _ -> false,
+          },
+      };
+      shell_ok = match shells.get(rf.agg) {
+        #notFound -> false,
+        sh -> sh.body_dst == rf.value && sh.field_index == rf.field_index && sh.taken_mask == rf.slot_mask,
+      };
+      if field_ok && shell_ok { #ok(layout.full_mask) } else {
+        #err(dis_err(rid, #none, rf.agg, "ShellRefill descriptor disagrees with ElseBody DismantleTake"))
+      }
+    },
+  },
+  _ -> #err(
+    dis_err(
+      rid,
+      #none,
+      rf.agg,
+      "ShellRefill is only valid on an ElseHandle handler matching an ElseBody dismantle",
+    ),
+  ),
+};
+
+/// Applies one `ShellRefill` (the loop body of Rust `verify_region_refills`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [ext]: Verifier tables.
+/// - [rid]: Handler region.
+/// - [rf]: Refill descriptor.
+/// - [st]: State.
+///
+/// ## Returns
+/// The state with the field credit moved back into the shell.
+local apply_refill(
+  m: ZirModule,
+  ext: VerifyExt,
+  rid: RegionId,
+  rf: ShellRefill,
+  st: VerifyState,
+) -> VsResult = match validate_shell_refill_entry(m, ext, rid, rf) {
+  #err(e) -> #err(e),
+  #ok(full_mask) -> {
+    cur = vs_residual(st, rf.agg);
+    if vs_owned(st, rf.value) == 0 {
+      #err(dis_err(rid, #none, rf.agg, "ShellRefill lacks ownership credit on restituted field value"))
+    } else if cur < 0 {
+      #err(dis_err(rid, #none, rf.agg, "ShellRefill targets aggregate that is not a residual shell"))
+    } else if bitAnd(cur, rf.slot_mask) != 0 {
+      #err(dis_err(rid, #none, rf.agg, "ShellRefill attempts to refill an already-occupied slot"))
+    } else {
+      // A fully restored shell is an ordinary aggregate again.
+      restored = bitOr(cur, rf.slot_mask);
+      st1 = verify_state_take_owned(st, rf.value);
+      #ok(verify_state_set_residual(st1, rf.agg, if restored != full_mask then restored else -1))
+    }
+  },
+};
+
+/// Checks and applies the planned refills of [rid] right after its entry ops (Rust `verify_region_refills`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [ext]: Verifier tables.
+/// - [rid]: Region.
+/// - [st]: State.
+///
+/// ## Returns
+/// The updated state, or the first failing refill.
+verify_region_refills(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  ext: VerifyExt,
+  rid: RegionId,
+  st: VerifyState,
+) -> VsResult {
+  refills = rc_plan_region_refills(plan, rid);
+  loop i {
+    initial res: VsResult = #ok(st);
+    while i < refills.len && match res { #ok(_) -> true, #err(_) -> false };
+    res' = match refills[i] {
+      #outOfBounds -> res,
+      rf -> match res { #ok(s) -> apply_refill(m, ext, rid, rf, s), e -> e },
+    };
+    res
+  }
+}
+
+/// Fetches the layout and field descriptor of a residual-shell operand (Rust `require_residual_field`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region.
+/// - [nid]: Consuming node.
+/// - [inp]: Residual shell.
+/// - [op]: Projection or update op.
+///
+/// ## Returns
+/// `(layout, field)`.
+///
+/// ## Fails
+/// - `#invalidDismantle`: No layout, or [op] names no field of it.
+local require_residual_field(m: ZirModule, rid: RegionId, nid: NodeId, inp: ValueId, op: PrimOp) -> #ok(
+  (AggregateOwnershipLayout, FieldSlotInfo),
+)
+  | #err(RcPlanError) = match value_ownership_layout(m, inp) {
+  #none -> #err(dis_err(rid, #some(nid), inp, "residual shell op lacks aggregate layout")),
+  #some(layout) -> match aggregate_layout_field_for_op(layout, op) {
+    #none -> #err(dis_err(rid, #some(nid), inp, "residual shell op references invalid field")),
+    #some(info) -> #ok((layout, info)),
+  },
+};
+
+/// Checks a node operand that is a residual shell (Rust `verify_residual_input_use`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [rid]: Region.
+/// - [nid]: Consuming node.
+/// - [kind]: Kind of [nid].
+/// - [slot]: Input slot of [inp].
+/// - [inp]: Operand.
+/// - [st]: State.
+///
+/// ## Returns
+/// `(state, next)`, where `next` is the output's residual mask when a `RecordWith` leaves the refill chain
+/// incomplete, else `-1`.
+///
+/// ## Fails
+/// - `#invalidDismantle`: A read of a taken field, or a shell passed to any other consumer.
+verify_residual_input_use(
+  m: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  slot: int,
+  inp: ValueId,
+  st: VerifyState,
+) -> #ok((VerifyState, int)) | #err(RcPlanError) {
+  rem = vs_residual(st, inp);
+  // Slot 0 of a projection reads the shell; slot 0 of a `RecordWith` refills it.
+  (is_get, is_with, op) = match kind {
+    #prim(#recordGet(s)) -> (slot == 0, false, #recordGet(s)),
+    #prim(#tupleGet(i)) -> (slot == 0, false, #tupleGet(i)),
+    #prim(#recordWith(s)) -> (false, slot == 0, #recordWith(s)),
+    _ -> (false, false, #tupleGet(0)),
+  };
+  if rem < 0 { #ok((st, -1)) } else if is_get {
+    match require_residual_field(m, rid, nid, inp, op) {
+      #err(e) -> #err(e),
+      #ok((_, info)) -> {
+        stepped = st.step_agg == inp && st.step_mask == info.mask;
+        if info.slot_count == 0 || covers(rem, info.mask) || stepped { #ok((st, -1)) } else {
+          #err(dis_err(rid, #some(nid), inp, "read of already-taken field from residual shell"))
+        }
+      },
+    }
+  } else if is_with {
+    match require_residual_field(m, rid, nid, inp, op) {
+      #err(e) -> #err(e),
+      #ok((layout, info)) -> {
+        next = bitOr(rem, info.mask);
+        #ok((verify_state_set_residual(st, inp, -1), if next != layout.full_mask then next else -1))
+      },
+    }
+  } else { #err(dis_err(rid, #some(nid), inp, "incomplete residual shell passed to non-refill consumer")) }
+}
+
+/// Checks and applies the parent-region dismantle of `ElseHandle` outer shells (Rust
+/// `verify_else_shell_parent_step`).
+///
+/// ## Params
+/// - [ext]: Verifier tables.
+/// - [rid]: Parent region.
+/// - [nid]: `ElseHandle` node.
+/// - [st]: State.
+///
+/// ## Returns
+/// The state with each shell's taken slots removed; unchanged when [nid] has no shells.
+///
+/// ## Fails
+/// - `#invalidDismantle`: The aggregate is not uniquely owned, or a slot is already taken.
+verify_else_shell_parent_step(
+  ext: VerifyExt,
+  rid: RegionId,
+  nid: NodeId,
+  st: VerifyState,
+) -> VsResult = match verify_ext_else_shells_for_node(ext, nid) {
+  #none -> #ok(st),
+  #some(shells) -> {
+    aggs = shells.keys();
+    loop i {
+      initial res: VsResult = #ok(st);
+      while i < aggs.len && match res { #ok(_) -> true, #err(_) -> false };
+      res' = match shells.get(get_int(aggs, i, -1)) {
+        #notFound -> res,
+        shell -> match res {
+          #ok(s) -> {
+            cur = if vs_residual(s, shell.agg) >= 0 then vs_residual(s, shell.agg) else shell.full_mask;
+            not_unique = "ElseHandle outer-shell dismantle requires unique owned aggregate in parent";
+            taken = "ElseHandle outer-shell dismantle targets already-taken slot";
+            if vs_owned(s, shell.agg) != 1 {
+              #err(dis_err(rid, #some(nid), shell.agg, not_unique))
+            } else if !covers(cur, shell.taken_mask) {
+              #err(dis_err(rid, #some(nid), shell.agg, taken))
+            } else { #ok(verify_state_set_residual(s, shell.agg, cur - bitAnd(cur, shell.taken_mask))) }
+          },
+          e -> e,
+        },
+      };
+      res
+    }
+  },
+};

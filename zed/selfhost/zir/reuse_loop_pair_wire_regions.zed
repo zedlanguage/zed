@@ -1,0 +1,334 @@
+//! Uniqueness worklist primitives and the edge wiring of the region-owning nodes (direct calls, `Gamma`,
+//! `Theta`, `ElseHandle`) for the static `AliasClass::Unique` proof of `zir.reuse_loop_pair`.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_pair_wire.rs (`mark_not_unique`, `add_fwd`, `mark_all_not_unique`,
+//! `wire_region_inputs`, `wire_direct_call_unique`, `wire_gamma_unique`, `wire_theta_unique`,
+//! `wire_else_unique`).
+//!
+//! Rust keeps one `Vec<ValueId>` of forward edges per value. Here the forward edges are one flat `(src, dst)`
+//! list that `prove_static_uniqueness` turns into a CSR `ds.graph.DiGraph`, so every append stays in place.
+//! `digraph_from_edges` drops edges whose endpoints are out of range, which matches the Rust bounds check on
+//! `src` (an out-of-range `dst` is ignored by `mark_not_unique` in Rust as well).
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+import zir.rc_liveness.tree_build.{def_empty_region};
+
+import zir.rc_plan.{OwnershipMode};
+
+import ds.id as dsid;
+
+import ds.id.{node_id, set_bool};
+
+import intern.interner.{sym_id};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Forward uniqueness edges `(src, dst)`: when `src` is not unique, neither is `dst`.
+type FwdEdges = [(dsid.NodeId, dsid.NodeId)];
+
+/// Marks [v] as not unique and queues it when it was unique before (Rust `mark_not_unique`).
+///
+/// ## Params
+/// - [v]: Value to mark.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [queue]: Values marked but not yet propagated.
+///
+/// ## Returns
+/// The updated flags and queue; an out-of-range [v] leaves both unchanged.
+mark_not_unique(v: ValueId, not_unique: [bool], queue: [ValueId]) -> (
+  [bool],
+  [ValueId],
+) = match not_unique[v] {
+  #outOfBounds -> (not_unique, queue),
+  seen -> if seen then (not_unique, queue) else (set_bool(not_unique, v, true), queue.push(v)),
+};
+
+/// Records the forward edge `src -> dst` unless both ends are the same value (Rust `add_fwd`).
+///
+/// ## Params
+/// - [src]: Value whose non-uniqueness flows forward.
+/// - [dst]: Value receiving it.
+/// - [fwd_edges]: Forward edge list.
+///
+/// ## Returns
+/// [fwd_edges] with `(src, dst)` appended when `src != dst`.
+add_fwd(src: ValueId, dst: ValueId, fwd_edges: FwdEdges) -> FwdEdges = if src != dst {
+  fwd_edges.push((node_id(src), node_id(dst)))
+} else { fwd_edges };
+
+/// Marks every value of [outs] as not unique (Rust `mark_all_not_unique`).
+///
+/// ## Params
+/// - [outs]: Values to mark.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags and queue.
+mark_all_not_unique(outs: [ValueId], not_unique: [bool], queue: [ValueId]) -> ([bool], [ValueId]) = loop i {
+  initial nu = not_unique;
+  initial q = queue;
+  while i < outs.len;
+  (nu', q') = mark_not_unique(outs[i] else #outOfBounds -> -1, nu, q);
+  (nu, q)
+};
+
+/// Adds the forward edges `srcs[s_off + i] -> dsts[i]` for every index present in both lists (the Rust `zip`
+/// loops of the wiring helpers).
+///
+/// ## Params
+/// - [srcs]: Source values.
+/// - [s_off]: First index into [srcs] (`1` for the `skip(1)` of a `Theta` body's results).
+/// - [dsts]: Destination values.
+/// - [fwd_edges]: Forward edge list.
+///
+/// ## Returns
+/// The extended edge list.
+local add_fwd_zip(srcs: [ValueId], s_off: int, dsts: [ValueId], fwd_edges: FwdEdges) -> FwdEdges = loop i {
+  initial .acc = fwd_edges;
+  while s_off + i < srcs.len && i < dsts.len;
+  acc' = add_fwd(srcs[s_off + i] else #outOfBounds -> -1, dsts[i] else #outOfBounds -> -1, acc);
+}.acc;
+
+/// Returns the values of [xs] from index `1` on, or `[]` when [xs] is empty (Rust
+/// `xs.get(1..).unwrap_or(&[])`).
+///
+/// ## Params
+/// - [xs]: Source values.
+///
+/// ## Returns
+/// [xs] without its first element.
+local values_after_first(xs: [ValueId]) -> [ValueId] = if xs.len > 0 then xs.slice(1, xs.len) else [];
+
+/// Returns the modes of [xs] from index `1` on, or `[]` when [xs] is empty (Rust
+/// `xs.get(1..).unwrap_or(&[])`).
+///
+/// ## Params
+/// - [xs]: Source modes.
+///
+/// ## Returns
+/// [xs] without its first element.
+local modes_after_first(xs: [OwnershipMode]) -> [OwnershipMode] = if xs.len > 0 then xs.slice(
+  1,
+  xs.len,
+) else [];
+
+/// Connects call or region arguments [ins] to the parameters [params] of an entered region (Rust
+/// `wire_region_inputs`).
+///
+/// An argument passed in `#owned` mode forwards its uniqueness to the parameter; any other mode (or a missing
+/// mode) marks both the argument and the parameter as not unique.
+///
+/// ## Params
+/// - [ins]: Arguments.
+/// - [params]: Parameters of the entered region.
+/// - [in_modes]: Ownership mode of each argument slot.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [fwd_edges]: Forward edge list.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags, edges and queue.
+wire_region_inputs(
+  ins: [ValueId],
+  params: [ValueId],
+  in_modes: [OwnershipMode],
+  not_unique: [bool],
+  fwd_edges: FwdEdges,
+  queue: [ValueId],
+) -> ([bool], FwdEdges, [ValueId]) = loop slot {
+  initial nu = not_unique;
+  initial ed = fwd_edges;
+  initial q = queue;
+  while slot < ins.len && slot < params.len;
+  arg = ins[slot] else #outOfBounds -> -1;
+  pv = params[slot] else #outOfBounds -> -1;
+  owned = match in_modes[slot] { #owned -> true, #borrowed -> false, #outOfBounds -> false };
+  if owned {
+    ed' = add_fwd(arg, pv, ed);
+  } else {
+    (nu1, q1) = mark_not_unique(arg, nu, q);
+    (nu', q') = mark_not_unique(pv, nu1, q1);
+  };
+  (nu, ed, q)
+};
+
+/// Wires a direct call: arguments to the callee body's parameters and its results to the call outputs (Rust
+/// `wire_direct_call_unique`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [callee]: Called function.
+/// - [ins]: Call arguments.
+/// - [outs]: Call outputs.
+/// - [in_modes]: Ownership mode of each argument slot.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [fwd_edges]: Forward edge list.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags, edges and queue; an unknown callee or body adds nothing.
+wire_direct_call_unique(
+  m: ZirModule,
+  callee: FuncId,
+  ins: [ValueId],
+  outs: [ValueId],
+  in_modes: [OwnershipMode],
+  not_unique: [bool],
+  fwd_edges: FwdEdges,
+  queue: [ValueId],
+) -> ([bool], FwdEdges, [ValueId]) = match m.funcs[callee] {
+  #outOfBounds -> (not_unique, fwd_edges, queue),
+  f -> match m.regions[f.body] {
+    #outOfBounds -> (not_unique, fwd_edges, queue),
+    reg -> {
+      (nu, ed, q) = wire_region_inputs(ins, reg.params, in_modes, not_unique, fwd_edges, queue);
+      (nu, add_fwd_zip(reg.results, 0, outs, ed), q)
+    },
+  },
+};
+
+/// Wires a `Gamma` node: the forwarded inputs (all but the selector) to every branch's parameters and every
+/// branch's results to the node outputs (Rust `wire_gamma_unique`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [branches]: Branch span of the node.
+/// - [ins]: Node inputs; `ins[0]` is the selector.
+/// - [outs]: Node outputs.
+/// - [in_modes]: Ownership mode of each input slot.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [fwd_edges]: Forward edge list.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags, edges and queue.
+wire_gamma_unique(
+  m: ZirModule,
+  branches: IdSpan,
+  ins: [ValueId],
+  outs: [ValueId],
+  in_modes: [OwnershipMode],
+  not_unique: [bool],
+  fwd_edges: FwdEdges,
+  queue: [ValueId],
+) -> ([bool], FwdEdges, [ValueId]) {
+  fwds = values_after_first(ins);
+  fwd_modes = modes_after_first(in_modes);
+  brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] };
+  loop k {
+    initial nu = not_unique;
+    initial ed = fwd_edges;
+    initial q = queue;
+    while k < brs.len;
+    br = brs[k] else #outOfBounds -> -1;
+    if br >= 0 && br < m.regions.len {
+      reg = m.regions[br] else #outOfBounds -> def_empty_region();
+      (nu1, ed1, q1) = wire_region_inputs(fwds, reg.params, fwd_modes, nu, ed, q);
+      nu' = nu1;
+      ed' = add_fwd_zip(reg.results, 0, outs, ed1);
+      q' = q1;
+    };
+    (nu, ed, q)
+  }
+}
+
+/// Wires a `Theta` node: inputs to the body parameters, the loop-carried results (after the predicate) back
+/// to the parameters, and the same results to the node outputs (Rust `wire_theta_unique`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [body]: Loop body region.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+/// - [in_modes]: Ownership mode of each input slot.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [fwd_edges]: Forward edge list.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags, edges and queue; an unknown body adds nothing.
+wire_theta_unique(
+  m: ZirModule,
+  body: RegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+  in_modes: [OwnershipMode],
+  not_unique: [bool],
+  fwd_edges: FwdEdges,
+  queue: [ValueId],
+) -> ([bool], FwdEdges, [ValueId]) = match m.regions[body] {
+  #outOfBounds -> (not_unique, fwd_edges, queue),
+  reg -> {
+    (nu, ed, q) = wire_region_inputs(ins, reg.params, in_modes, not_unique, fwd_edges, queue);
+    // `results[0]` is the continue predicate; `results[1..]` feed the next iteration and the outputs.
+    back = add_fwd_zip(reg.results, 1, reg.params, ed);
+    (nu, add_fwd_zip(reg.results, 1, outs, back), q)
+  },
+};
+
+/// Wires an `ElseHandle` node: inputs to the body and to every handler (after the handler's atom parameter),
+/// and the results of the body and every handler to the node outputs (Rust `wire_else_unique`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [body]: Guarded body region.
+/// - [arms]: Handler arm span.
+/// - [default_arm]: Optional default handler region.
+/// - [ins]: Node inputs.
+/// - [outs]: Node outputs.
+/// - [in_modes]: Ownership mode of each input slot.
+/// - [not_unique]: Per-value not-unique flags.
+/// - [fwd_edges]: Forward edge list.
+/// - [queue]: Propagation queue.
+///
+/// ## Returns
+/// The updated flags, edges and queue.
+wire_else_unique(
+  m: ZirModule,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+  in_modes: [OwnershipMode],
+  not_unique: [bool],
+  fwd_edges: FwdEdges,
+  queue: [ValueId],
+) -> ([bool], FwdEdges, [ValueId]) {
+  (nu0, ed0, q0) = match m.regions[body] {
+    #outOfBounds -> (not_unique, fwd_edges, queue),
+    breg -> {
+      (nu, ed, q) = wire_region_inputs(ins, breg.params, in_modes, not_unique, fwd_edges, queue);
+      (nu, add_fwd_zip(breg.results, 0, outs, ed), q)
+    },
+  };
+  arm_list: [ElseArm] = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> [] };
+  // Handler regions in arm order, then the default arm.
+  def_arm = ElseArm(atom: sym_id(0), handler: -1);
+  arm_rids = loop i {
+    initial .out: [RegionId] = [];
+    while i < arm_list.len;
+    out' = out.push((arm_list[i] else #outOfBounds -> def_arm).handler);
+  }.out;
+  hrids = match default_arm { #some(d) -> arm_rids.push(d), #none -> arm_rids };
+  loop k {
+    initial nu = nu0;
+    initial ed = ed0;
+    initial q = q0;
+    while k < hrids.len;
+    hrid = hrids[k] else #outOfBounds -> -1;
+    if hrid >= 0 && hrid < m.regions.len {
+      hreg = m.regions[hrid] else #outOfBounds -> def_empty_region();
+      // `params[0]` of a handler binds the failure atom; the rest receive the node inputs.
+      (nu1, ed1, q1) = wire_region_inputs(ins, values_after_first(hreg.params), in_modes, nu, ed, q);
+      nu' = nu1;
+      ed' = add_fwd_zip(hreg.results, 0, outs, ed1);
+      q' = q1;
+    };
+    (nu, ed, q)
+  }
+}

@@ -1,0 +1,282 @@
+//! Sticky-atom-preserving RVSDG update-op and slot-fold helpers backing `patch_lower_map`,
+//! `patch_lower_rank`, `patch_lower_seq`, and `patch_lower/fn_folds`
+//! (`zed/selfhost/zir/patch_lower/slot_folds.zed`).
+//!
+//! Mirrors `emit_update_op`, `fold_slot_edits_zir`, `fold_slot_delete`, and `fold_slot_update` from
+//! `crates/zed-zir/src/patch_lower.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.patch.{PatchEditSpec, PatchUpdateOp};
+
+import zir.theta_lower.{
+  ZirAppender,
+  atom_fact,
+  pure_bool_fact,
+  appender_create_region,
+  appender_emit_const,
+  appender_emit_gamma,
+  appender_emit_int,
+  appender_emit_prim,
+  appender_set_region_results,
+};
+
+import zir.patch_lower.types.{LowerAtoms, lower_atoms_intern_custom};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import zir.arr.{opt_int_or};
+
+/// Result bundle threading `(appender, atoms, interner)` alongside `(present, val)` handles.
+///
+/// ## Fields
+/// - [app]: updated [ZirAppender].
+/// - [atoms]: updated [LowerAtoms] (with any newly interned custom atoms).
+/// - [interner]: updated [StringInterner].
+/// - [present]: boolean `ValueId` indicating whether the slot is present or failed.
+/// - [val]: slot payload `ValueId`.
+struct SlotFoldOut { app: ZirAppender, atoms: LowerAtoms, interner: StringInterner, present: int, val: int }
+
+/// Result bundle threading `(appender, atoms, interner)` alongside a single value handle.
+///
+/// ## Fields
+/// - [app]: updated [ZirAppender].
+/// - [atoms]: updated [LowerAtoms].
+/// - [interner]: updated [StringInterner].
+/// - [val]: emitted `ValueId`.
+struct UpdateOpOut { app: ZirAppender, atoms: LowerAtoms, interner: StringInterner, val: int }
+
+/// Returns a sentinel [PatchEditSpec] for unreachable bounds-check fallbacks.
+///
+/// ## Returns
+/// Default [PatchEditSpec] used as a bounds-check fallback value.
+local slot_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
+  slot: 0,
+  key: 0,
+  is_seq_end: false,
+  rank: 0,
+  kind: #delete,
+  value: #none,
+  update_op: #none,
+  insert_origin_key: #none,
+  presence: #dynamic,
+  debug_name: #none,
+);
+
+/// Emits RVSDG instructions evaluating [op] on [old_v] inside [reg].
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [old_v]: existing integer value `ValueId`.
+/// - [op]: deterministic [PatchUpdateOp] kernel.
+/// - [val_fact]: output element [EdgeFact].
+/// - [atoms]: atom registry (extended on `#emitFailureAtom`).
+/// - [interner]: string interner.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [UpdateOpOut] containing updated builder state and resulting `ValueId`.
+emit_update_op(
+  a: ZirAppender,
+  reg: int,
+  old_v: int,
+  op: PatchUpdateOp,
+  val_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  span: Span,
+) -> UpdateOpOut = match op {
+  #identity -> UpdateOpOut(app: a, atoms:, interner:, val: old_v),
+  #addConst(d) -> {
+    a1, dv = appender_emit_int(a, reg, d, span);
+    a2, nv = appender_emit_prim(a1, reg, #add, [old_v, dv], val_fact, span);
+    UpdateOpOut(app: a2, atoms:, interner:, val: nv)
+  },
+  #mulConst(m) -> {
+    a1, mv = appender_emit_int(a, reg, m, span);
+    a2, nv = appender_emit_prim(a1, reg, #mul, [old_v, mv], val_fact, span);
+    UpdateOpOut(app: a2, atoms:, interner:, val: nv)
+  },
+  #emitFailureAtom(id) -> {
+    atoms1, int1, sym = lower_atoms_intern_custom(atoms, id, interner);
+    a1, av = appender_emit_const(a, reg, #atom(sym), atom_fact(sym), span);
+    UpdateOpOut(app: a1, atoms: atoms1, interner: int1, val: av)
+  },
+};
+
+/// Folds `edits[start..end]` (`#set`/`#delete`/`#update`, skipping `#insert`) over `(present, val)` in
+/// `EditRank` order while preserving sticky failure atoms.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [present]: initial presence flag `ValueId`.
+/// - [val]: initial slot value `ValueId`.
+/// - [edits]: edit array.
+/// - [start]: inclusive slice start index.
+/// - [end]: exclusive slice end index.
+/// - [val_fact]: slot element [EdgeFact].
+/// - [atoms]: lowering atom registry.
+/// - [interner]: string interner.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [SlotFoldOut] with final `(present, val)` handles and updated builder state.
+fold_slot_edits_zir(
+  a: ZirAppender,
+  reg: int,
+  present: int,
+  val: int,
+  edits: [PatchEditSpec],
+  start: int,
+  end: int,
+  val_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  span: Span,
+) -> SlotFoldOut {
+  st = loop {
+    initial idx = start;
+    initial .cur_a = a;
+    initial .cur_atoms = atoms;
+    initial .cur_int = interner;
+    initial .cur_p = present;
+    initial .cur_v = val;
+    while idx < end;
+    edit = edits[idx] else #outOfBounds -> slot_edit_sentinel();
+    step = match edit.kind {
+      #set -> {
+        a1, tp = appender_emit_const(cur_a, reg, #bool(true), pure_bool_fact(), span);
+        a2, nv = appender_emit_int(a1, reg, opt_int_or(edit.value, 0), span);
+        SlotFoldOut(app: a2, atoms: cur_atoms, interner: cur_int, present: tp, val: nv)
+      },
+      #delete -> {
+        a1, np, nv = fold_slot_delete(cur_a, reg, cur_p, cur_v, val_fact, cur_atoms.missing, span);
+        SlotFoldOut(app: a1, atoms: cur_atoms, interner: cur_int, present: np, val: nv)
+      },
+      #update -> {
+        op = match edit.update_op { #none -> #identity, #some(u) -> u };
+        fold_slot_update(cur_a, reg, cur_p, cur_v, op, val_fact, cur_atoms, cur_int, span)
+      },
+      // Gap `#insert` edits are handled separately from entry folds in splice waves.
+      #insert -> SlotFoldOut(app: cur_a, atoms: cur_atoms, interner: cur_int, present: cur_p, val: cur_v),
+    };
+    cur_a' = step.app;
+    cur_atoms' = step.atoms;
+    cur_int' = step.interner;
+    cur_p' = step.present;
+    cur_v' = step.val;
+    idx' = idx + 1;
+  };
+  SlotFoldOut(app: st.cur_a, atoms: st.cur_atoms, interner: st.cur_int, present: st.cur_p, val: st.cur_v)
+}
+
+/// Emits sticky `#delete` transition: `Absent -> #missing`, `Present -> Absent`, `Failed -> Failed`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [present]: presence boolean `ValueId`.
+/// - [val]: slot value `ValueId`.
+/// - [val_fact]: slot element [EdgeFact].
+/// - [missing]: interned `#missing` atom `SymId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Triple `(next_appender, next_present, next_val)`.
+local fold_slot_delete(
+  a: ZirAppender,
+  reg: int,
+  present: int,
+  val: int,
+  val_fact: EdgeFact,
+  missing: SymId,
+  span: Span,
+) -> (ZirAppender, int, int) {
+  bool_f = pure_bool_fact();
+  out_facts: [EdgeFact] = [bool_f, val_fact];
+  specs: [ParamSpec] = [param_spec_new(val_fact)];
+  // Absent branch: emit sticky `(true, #missing)`.
+  a1, br_abs, _ = appender_create_region(a, #gammaBranch, specs);
+  a2, t0 = appender_emit_const(a1, br_abs, #bool(true), bool_f, span);
+  a3, m0 = appender_emit_const(a2, br_abs, #atom(missing), atom_fact(missing), span);
+  a4 = appender_set_region_results(a3, br_abs, [t0, m0]);
+  // Present branch: preserve pre-existing atom; otherwise mark slot absent (`false`).
+  a5, br_pres, pp = appender_create_region(a4, #gammaBranch, specs);
+  p0 = pp[0] else #outOfBounds -> 0;
+  a6, is_atom = appender_emit_prim(a5, br_pres, #isAnyAtom, [p0], bool_f, span);
+  a7, br_ok, po = appender_create_region(a6, #gammaBranch, specs);
+  a8, f0 = appender_emit_const(a7, br_ok, #bool(false), bool_f, span);
+  a9 = appender_set_region_results(a8, br_ok, [f0, po[0] else #outOfBounds -> 0]);
+  a10, br_st, ps = appender_create_region(a9, #gammaBranch, specs);
+  a11, t2 = appender_emit_const(a10, br_st, #bool(true), bool_f, span);
+  a12 = appender_set_region_results(a11, br_st, [t2, ps[0] else #outOfBounds -> 0]);
+  a13, inner = appender_emit_gamma(a12, br_pres, is_atom, [p0], [br_ok, br_st], out_facts, span);
+  a14 = appender_set_region_results(a13, br_pres, inner);
+  a15, outs = appender_emit_gamma(a14, reg, present, [val], [br_abs, br_pres], out_facts, span);
+  (a15, outs[0] else #outOfBounds -> present, outs[1] else #outOfBounds -> val)
+}
+
+/// Emits sticky `#update(op)` transition: `Absent -> #missing`, `Present -> op(v)`, `Failed -> Failed`.
+///
+/// ## Params
+/// - [a]: active [ZirAppender].
+/// - [reg]: enclosing `RegionId`.
+/// - [present]: presence boolean `ValueId`.
+/// - [val]: slot value `ValueId`.
+/// - [op]: update kernel to apply.
+/// - [val_fact]: slot element [EdgeFact].
+/// - [atoms]: atom registry.
+/// - [interner]: string interner.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// [SlotFoldOut] with updated builder state and `(next_present, next_val)`.
+local fold_slot_update(
+  a: ZirAppender,
+  reg: int,
+  present: int,
+  val: int,
+  op: PatchUpdateOp,
+  val_fact: EdgeFact,
+  atoms: LowerAtoms,
+  interner: StringInterner,
+  span: Span,
+) -> SlotFoldOut {
+  bool_f = pure_bool_fact();
+  out_facts: [EdgeFact] = [bool_f, val_fact];
+  specs: [ParamSpec] = [param_spec_new(val_fact)];
+  // Absent branch: emit sticky `(true, #missing)`.
+  a1, br_abs, _ = appender_create_region(a, #gammaBranch, specs);
+  a2, t0 = appender_emit_const(a1, br_abs, #bool(true), bool_f, span);
+  a3, m0 = appender_emit_const(a2, br_abs, #atom(atoms.missing), atom_fact(atoms.missing), span);
+  a4 = appender_set_region_results(a3, br_abs, [t0, m0]);
+  // Present branch: guard sticky failure atoms via IsAnyAtom before applying `op`.
+  a5, br_pres, pp = appender_create_region(a4, #gammaBranch, specs);
+  p0 = pp[0] else #outOfBounds -> 0;
+  a6, is_atom = appender_emit_prim(a5, br_pres, #isAnyAtom, [p0], bool_f, span);
+  a7, br_ok, po = appender_create_region(a6, #gammaBranch, specs);
+  a8, t1 = appender_emit_const(a7, br_ok, #bool(true), bool_f, span);
+  upd = emit_update_op(a8, br_ok, po[0] else #outOfBounds -> 0, op, val_fact, atoms, interner, span);
+  a9 = appender_set_region_results(upd.app, br_ok, [t1, upd.val]);
+  a10, br_st, ps = appender_create_region(a9, #gammaBranch, specs);
+  a11, t2 = appender_emit_const(a10, br_st, #bool(true), bool_f, span);
+  a12 = appender_set_region_results(a11, br_st, [t2, ps[0] else #outOfBounds -> 0]);
+  a13, inner = appender_emit_gamma(a12, br_pres, is_atom, [p0], [br_ok, br_st], out_facts, span);
+  a14 = appender_set_region_results(a13, br_pres, inner);
+  a15, outs = appender_emit_gamma(a14, reg, present, [val], [br_abs, br_pres], out_facts, span);
+  SlotFoldOut(
+    app: a15,
+    atoms: upd.atoms,
+    interner: upd.interner,
+    present: outs[0] else #outOfBounds -> present,
+    val: outs[1] else #outOfBounds -> val,
+  )
+}

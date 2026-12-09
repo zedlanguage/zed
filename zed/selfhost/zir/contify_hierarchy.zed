@@ -1,0 +1,485 @@
+//! Region containment hierarchy, Cooper-Harvey-Kennedy region dominators, `O(log R)` binary-lifting LCA
+//! table, lambda discovery, and call classification.
+//!
+//! Mirrors: crates/zed-zir/src/contify_hierarchy.rs (`discover_lambdas`, `build_region_hierarchy`,
+//! `propagate_hierarchy_attrs`, `build_binary_lifting`, `classify_calls`). The `RegionHierarchy` queries live
+//! in `zir.contify_types_ops` and `find_tail_node` lives in `zir.contify_hierarchy_tail`.
+
+import zir.contify_hierarchy_tail.{find_tail_node, used_by_non_return_set};
+
+import zir.contify_types.{
+  LambdaInfo,
+  OptCallableId,
+  OptNodeId,
+  OptRegionId,
+  OptSkipReason,
+  RegionHierarchy,
+  TailCallSite,
+  ValFlow,
+};
+
+import zir.contify_types_ops.{idx_u32, lookup_lambda, rid_idx, vid_idx};
+
+import zir.error.{ZirError};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.rc_liveness.{ModuleLiveness, liveness_region};
+
+import zir.validate_arena.{ChildRegionRef, child_region_list, get_node};
+
+import ds.dense_map.{DenseMap, dense_map_insert, dense_map_with_capacity};
+
+import ds.dom.{dom_compute};
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+/// One pending region visit of [propagate_hierarchy_attrs].
+///
+/// ## Fields
+/// - [rid]: Region to visit.
+/// - [callable]: Enclosing callable of [rid].
+/// - [tail]: `true` iff [rid] runs in tail position of [callable].
+/// - [depth]: Nesting depth of [rid].
+local struct HierFrame { rid: RegionId, callable: OptCallableId, tail: bool, depth: int }
+
+/// Per-region attributes computed by [propagate_hierarchy_attrs].
+///
+/// ## Fields
+/// - [enclosing_callable]: Enclosing callable per region.
+/// - [is_tail_region]: Tail-position flag per region.
+/// - [depth]: Nesting depth per region.
+local struct HierAttrs { enclosing_callable: [OptCallableId], is_tail_region: [bool], depth: [int] }
+
+/// Synthetic fallback [Region] used strictly for total bounds-checked reads.
+local default_region() -> Region {
+  Region(kind: #function, params: [], nodes: [], results: [])
+}
+
+/// Returns bounds-checked values from an optional node-port slice, or a typed empty `[ValueId]`.
+local vals_or_empty(opt: #none | #some([ValueId])) -> [ValueId] {
+  empty_vs: [ValueId] = [];
+  match opt { #none -> empty_vs, #some(vs) -> vs }
+}
+
+/// Discovers all local `#lambda` nodes in deterministic `NodeId` order.
+///
+/// Mirrors `contify_hierarchy::discover_lambdas`.
+///
+/// ## Params
+/// - [m]: Source module.
+///
+/// ## Returns
+/// Tuple `(lambdas, lambda_by_node)`, or `#err(ZirError)` when a lambda has no output or the lambda count
+/// overflows `u32`.
+discover_lambdas(m: ZirModule) -> ([LambdaInfo], DenseMap) | #err(ZirError) {
+  res = loop nid {
+    initial .lams: [LambdaInfo] = [];
+    initial .by_node = dense_map_with_capacity(m.nodes.len);
+    initial .err: #none | #some(ZirError) = #none;
+    while nid < m.nodes.len && match err { #none -> true, #some(_) -> false };
+    (is_lam, owner, body, param_count, result_count) = match get_node(m, nid) {
+      #ok(nd) -> match nd.kind {
+        #lambda(b, pc, rc) -> (true, nd.region, b, pc, rc),
+        _ -> (false, 0, 0, 0, 0),
+      },
+      #err(_) -> (false, 0, 0, 0, 0),
+    };
+    if is_lam {
+      match idx_u32(lams.len, "lambdas") {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        idx -> {
+          outs = vals_or_empty(zir_node_outputs(m, nid));
+          if outs.len == 0 {
+            err' = #some(#outputArityMismatch(owner, nid, 1, 0));
+          } else {
+            output_val = outs[0] else #outOfBounds -> 0;
+            (bn, _) = dense_map_insert(by_node, nid, idx);
+            by_node' = bn;
+            lams' = lams.push(
+              LambdaInfo(
+                idx:,
+                node: nid,
+                owner_region: owner,
+                body:,
+                output_val:,
+                param_count:,
+                result_count:,
+              ),
+            );
+          };
+        },
+      };
+    };
+  };
+  match res.err { #some(e) -> #err(e), #none -> (res.lams, res.by_node) }
+}
+
+/// Builds the region containment tree, Cooper-Harvey-Kennedy region dominators, tail flags, and LCA table.
+///
+/// Mirrors `contify_hierarchy::build_region_hierarchy`. Vertex `|regions|` is a synthetic root with an edge
+/// to every function body.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [lambda_by_node]: Dense node-to-lambda index map from [discover_lambdas].
+/// - [liveness]: Module liveness supplying topological node order per region.
+///
+/// ## Returns
+/// Complete [RegionHierarchy], or `#err(#capacityOverflow)`.
+build_region_hierarchy(m: ZirModule, lambda_by_node: DenseMap, liveness: ModuleLiveness) -> RegionHierarchy
+  | #err(ZirError) {
+  r_count = m.regions.len;
+  match idx_u32(r_count, "regions") {
+    #err(e) -> #err(e),
+    root_raw -> {
+      used_by_non_return = used_by_non_return_set(m);
+      def_region = default_region();
+      tail_node = loop rid {
+        initial .acc: [OptNodeId] = [];
+        while rid < r_count;
+        region = m.regions[rid] else #outOfBounds -> def_region;
+        order = match liveness_region(liveness, rid) { #some(rl) -> rl.node_order, #none -> region.nodes };
+        acc' = acc.push(find_tail_node(m, rid, region, order, used_by_non_return));
+      }.acc;
+      def_fn: FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+      // Root edges and traversal seeds for every function body.
+      seeded = loop fid {
+        initial .gb = digraph_builder_with_nodes(r_count + 1);
+        initial .roots: [HierFrame] = [];
+        while fid < m.funcs.len;
+        func = m.funcs[fid] else #outOfBounds -> def_fn;
+        gb' = digraph_builder_add_edge(gb, node_id(root_raw), node_id(func.body));
+        roots' = roots.push(HierFrame(rid: func.body, callable: #some(#func(fid)), tail: true, depth: 0));
+      };
+      empty_kids: [ChildRegionRef] = [];
+      def_kid = ChildRegionRef(region: 0, expected_kind: #function);
+      def_pr: OptRegionId = #none;
+      empty_pr: [OptRegionId] = [];
+      // Parent links and containment edges from each region to every child region of its nodes.
+      linked = loop rid {
+        initial .gb = seeded.gb;
+        initial .parent = loop k {
+          initial .acc: [OptRegionId] = [];
+          while k < r_count;
+          acc' = acc.push(def_pr);
+        }.acc;
+        while rid < r_count;
+        region = m.regions[rid] else #outOfBounds -> def_region;
+        step = loop j {
+          initial .g = gb;
+          initial .p = parent;
+          while j < region.nodes.len;
+          nid = region.nodes[j] else #outOfBounds -> -1;
+          kids = match get_node(m, nid) { #ok(nd) -> child_region_list(m, nd.kind), #err(_) -> empty_kids };
+          inner = loop c {
+            initial .g2 = g;
+            initial .p2 = p;
+            while c < kids.len;
+            child = (kids[c] else #outOfBounds -> def_kid).region;
+            if child >= 0 && child < p2.len {
+              p2' = p2.set(child, #some(rid)) else #outOfBounds -> empty_pr;
+            };
+            g2' = digraph_builder_add_edge(g2, node_id(rid), node_id(child));
+          };
+          g' = inner.g2;
+          p' = inner.p2;
+        };
+        gb' = step.g;
+        parent' = step.p;
+      };
+      match dom_compute(digraph_builder_build(linked.gb), node_id(root_raw)) {
+        (#capacityOverflow(_) | #nodeOutOfBounds(_, _)) -> #err(#capacityOverflow("region dominators")),
+        dom -> {
+          attrs = propagate_hierarchy_attrs(m, lambda_by_node, seeded.roots, tail_node);
+          up_table = build_binary_lifting(linked.parent, r_count);
+          RegionHierarchy(
+            parent_region: linked.parent,
+            depth: attrs.depth,
+            enclosing_callable: attrs.enclosing_callable,
+            is_tail_region: attrs.is_tail_region,
+            tail_node:,
+            dom:,
+            up_table:,
+          )
+        },
+      }
+    },
+  }
+}
+
+/// Propagates enclosing callable, tail-position flag, and depth from every function root down the region tree
+/// with an explicit stack.
+///
+/// Mirrors `contify_hierarchy::propagate_hierarchy_attrs`. Lambda bodies start a new callable in tail
+/// position; gamma branches and else handlers inherit tail position only through the tail node of their
+/// parent region; every other child region is non-tail.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [lambda_by_node]: Dense node-to-lambda index map.
+/// - [roots]: Function-body seeds.
+/// - [tail_node]: Tail node per region.
+///
+/// ## Returns
+/// Per-region [HierAttrs].
+local propagate_hierarchy_attrs(
+  m: ZirModule,
+  lambda_by_node: DenseMap,
+  roots: [HierFrame],
+  tail_node: [OptNodeId],
+) -> HierAttrs {
+  r_count = m.regions.len;
+  def_call: OptCallableId = #none;
+  call0 = loop k {
+    initial .acc: [OptCallableId] = [];
+    while k < r_count;
+    acc' = acc.push(def_call);
+  }.acc;
+  empty_frames: [HierFrame] = [];
+  empty_calls: [OptCallableId] = [];
+  empty_kids: [ChildRegionRef] = [];
+  def_frame = HierFrame(rid: -1, callable: #none, tail: false, depth: 0);
+  def_kid = ChildRegionRef(region: 0, expected_kind: #function);
+  def_region = default_region();
+  def_tn: OptNodeId = #none;
+  res = loop {
+    initial .calls = call0;
+    initial .tails = fill_bools(r_count, false);
+    initial .depth = fill_ints(r_count, 0);
+    initial stack = roots;
+    while stack.len > 0;
+    (rest, fr) = stack.pop() else #empty -> (empty_frames, def_frame);
+    idx = rid_idx(fr.rid);
+    if idx >= 0 && idx < r_count {
+      calls' = calls.set(idx, fr.callable) else #outOfBounds -> empty_calls;
+      tails' = set_bool(tails, idx, fr.tail);
+      depth' = set_int(depth, idx, fr.depth);
+      region = m.regions[idx] else #outOfBounds -> def_region;
+      r_tail = tail_node[idx] else #outOfBounds -> def_tn;
+      stack' = loop j {
+        initial .stk = rest;
+        while j < region.nodes.len;
+        nid = region.nodes[j] else #outOfBounds -> -1;
+        kids = match get_node(m, nid) { #ok(nd) -> child_region_list(m, nd.kind), #err(_) -> empty_kids };
+        is_t = match r_tail { #some(tn) -> tn == nid, #none -> false };
+        lam_idx = lookup_lambda(lambda_by_node, nid);
+        pushed = loop c {
+          initial .s2 = stk;
+          while c < kids.len;
+          kid = kids[c] else #outOfBounds -> def_kid;
+          (child_call, child_tail) = match kid.expected_kind {
+            #lambda -> (match lam_idx { #some(li) -> #some(#lambda(li)), #none -> #none }, true),
+            (#gammaBranch | #elseHandler) -> (fr.callable, fr.tail && is_t),
+            (#elseBody | #thetaBody | #parBoolBranch | #parForkBranch | #dagChunk | #function) -> (
+              fr.callable,
+              false,
+            ),
+          };
+          s2' = s2.push(
+            HierFrame(rid: kid.region, callable: child_call, tail: child_tail, depth: fr.depth + 1),
+          );
+        }.s2;
+        stk' = pushed;
+      }.stk;
+    } else {
+      stack' = rest;
+    };
+  };
+  HierAttrs(enclosing_callable: res.calls, is_tail_region: res.tails, depth: res.depth)
+}
+
+/// Builds the binary-lifting ancestor table: `up[k][i]` is the `2^k`-th ancestor of region `i`, or `-1`.
+///
+/// Mirrors `contify_hierarchy::build_binary_lifting`. The table has `bit_length(max(r_count, 1)) + 1` levels.
+///
+/// ## Params
+/// - [parent_region]: Direct parent per region.
+/// - [r_count]: Region count.
+///
+/// ## Returns
+/// Ancestor table indexed `[level][region]`.
+local build_binary_lifting(parent_region: [OptRegionId], r_count: int) -> [[int]] {
+  bits = loop {
+    initial .n = 0;
+    initial v = if r_count > 1 then r_count else 1;
+    while v > 0;
+    n' = n + 1;
+    v' = shr(v, 1);
+  }.n;
+  levels = bits + 1;
+  def_pr: OptRegionId = #none;
+  up0 = loop i {
+    initial .row = fill_ints(r_count, -1);
+    while i < parent_region.len && i < r_count;
+    pid = match parent_region[i] else #outOfBounds -> def_pr { #some(p) -> p, #none -> -1 };
+    if pid >= 0 {
+      row' = set_int(row, i, pid);
+    };
+  }.row;
+  loop k {
+    initial .up: [[int]] = [up0];
+    initial prev = up0;
+    while k + 1 < levels;
+    next = loop i {
+      initial .row = fill_ints(r_count, -1);
+      while i < r_count;
+      mid = prev[i] else #outOfBounds -> -1;
+      if mid >= 0 {
+        row' = set_int(row, i, prev[mid] else #outOfBounds -> -1);
+      };
+    }.row;
+    up' = up.push(next);
+    prev' = next;
+  }.up
+}
+
+/// Running skip reasons, tail-call sites, and per-lambda call counts of [classify_calls].
+///
+/// ## Fields
+/// - [sk]: Skip reason per lambda.
+/// - [calls]: Tail-call sites found so far.
+/// - [counts]: Number of resolved calls per lambda.
+local struct CallScan { sk: [OptSkipReason], calls: [TailCallSite], counts: [int] }
+
+/// Classifies the indirect `Apply` nodes of region [rid] into [acc].
+///
+/// This is the per-region loop body of `contify_hierarchy::classify_calls`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [hierarchy]: Region hierarchy.
+/// - [lambdas]: Discovered lambdas.
+/// - [val_flow]: Per-value lambda flow.
+/// - [rid]: Region to scan.
+/// - [acc]: Running scan state.
+///
+/// ## Returns
+/// Updated scan state.
+local classify_region_calls(
+  m: ZirModule,
+  hierarchy: RegionHierarchy,
+  lambdas: [LambdaInfo],
+  val_flow: [ValFlow],
+  rid: RegionId,
+  acc: CallScan,
+) -> CallScan {
+  def_sr: OptSkipReason = #none;
+  empty_sk: [OptSkipReason] = [];
+  def_tn: OptNodeId = #none;
+  def_call: OptCallableId = #none;
+  def_vf: ValFlow = #none;
+  def_lam = LambdaInfo(
+    idx: 0,
+    node: 0,
+    owner_region: 0,
+    body: 0,
+    output_val: 0,
+    param_count: 0,
+    result_count: 0,
+  );
+  region = m.regions[rid] else #outOfBounds -> default_region();
+  r_idx = rid_idx(rid);
+  region_is_tail = hierarchy.is_tail_region[r_idx] else #outOfBounds -> false;
+  region_tail_node = hierarchy.tail_node[r_idx] else #outOfBounds -> def_tn;
+  caller = hierarchy.enclosing_callable[r_idx] else #outOfBounds -> def_call;
+  res = loop j {
+    initial .s = acc.sk;
+    initial .cs = acc.calls;
+    initial .cnt = acc.counts;
+    while j < region.nodes.len;
+    nid = region.nodes[j] else #outOfBounds -> -1;
+    is_ind = match get_node(m, nid) {
+      #ok(nd) -> match nd.kind { #apply(t) -> match t { #indirect -> true, _ -> false }, _ -> false },
+      #err(_) -> false,
+    };
+    inputs = if is_ind then vals_or_empty(zir_node_inputs(m, nid)) else vals_or_empty(#none);
+    callee = inputs[0] else #outOfBounds -> -1;
+    callee_flow = if callee < 0 then def_vf else val_flow[vid_idx(callee)] else #outOfBounds -> def_vf;
+    t_idx = match callee_flow { #lambda(t) -> t, (#none | #many) -> -1 };
+    if t_idx >= 0 {
+      outputs = vals_or_empty(zir_node_outputs(m, nid));
+      target = lambdas[t_idx] else #outOfBounds -> def_lam;
+      cnt' = set_int(cnt, t_idx, (cnt[t_idx] else #outOfBounds -> 0) + 1);
+      saturated = inputs.len - 1 == target.param_count && outputs.len == target.result_count;
+      if !saturated {
+        s' = s.set(t_idx, #some(#unsaturatedCall)) else #outOfBounds -> empty_sk;
+      } else {
+        match caller {
+          #none -> {
+            s' = s.set(t_idx, #some(#nonTailCall)) else #outOfBounds -> empty_sk;
+          },
+          #some(caller_id) -> {
+            at_tail = region_is_tail && match region_tail_node { #some(tn) -> tn == nid, #none -> false };
+            if !at_tail {
+              unset = match s[t_idx] else #outOfBounds -> def_sr { #none -> true, #some(_) -> false };
+              if unset {
+                s' = s.set(t_idx, #some(#nonTailCall)) else #outOfBounds -> empty_sk;
+              };
+            } else {
+              cs' = cs.push(TailCallSite(apply_node: nid, region: rid, caller: caller_id, target: t_idx));
+            };
+          },
+        };
+      };
+    };
+  };
+  CallScan(sk: res.s, calls: res.cs, counts: res.cnt)
+}
+
+/// Classifies every indirect `Apply` whose callee resolves to a local lambda as a saturated tail call or a
+/// disqualifying skip reason.
+///
+/// Mirrors `contify_hierarchy::classify_calls`. An unsaturated call or a call with no enclosing callable
+/// overwrites the reason; a non-tail call sets `#nonTailCall` only when no reason is recorded yet. Lambdas
+/// with zero calls and no reason become `#uncalled`.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [hierarchy]: Region hierarchy.
+/// - [lambdas]: Discovered lambdas.
+/// - [val_flow]: Per-value lambda flow.
+/// - [escaped]: Per-lambda escape flags.
+///
+/// ## Returns
+/// Tuple `(skip_reason, tail_calls)`.
+classify_calls(
+  m: ZirModule,
+  hierarchy: RegionHierarchy,
+  lambdas: [LambdaInfo],
+  val_flow: [ValFlow],
+  escaped: [bool],
+) -> ([OptSkipReason], [TailCallSite]) {
+  def_sr: OptSkipReason = #none;
+  empty_sk: [OptSkipReason] = [];
+  sk0 = loop i {
+    initial .acc: [OptSkipReason] = [];
+    while i < lambdas.len;
+    esc = escaped[i] else #outOfBounds -> false;
+    acc' = acc.push(if esc then #some(#escapes) else def_sr);
+  }.acc;
+  scan = loop rid {
+    initial .st = CallScan(sk: sk0, calls: [], counts: fill_ints(lambdas.len, 0));
+    while rid < m.regions.len;
+    st' = classify_region_calls(m, hierarchy, lambdas, val_flow, rid, st);
+  }.st;
+  final_sk = loop i {
+    initial .s = scan.sk;
+    while i < lambdas.len;
+    unset = match s[i] else #outOfBounds -> def_sr { #none -> true, #some(_) -> false };
+    if (scan.counts[i] else #outOfBounds -> 0) == 0 && unset {
+      s' = s.set(i, #some(#uncalled)) else #outOfBounds -> empty_sk;
+    };
+  }.s;
+  (final_sk, scan.calls)
+}

@@ -1,0 +1,343 @@
+//! Multi-target `--cpu-tiers` specifications and per-architecture feature masks
+//! (`R9-04b/target-intrinsics-rust`, `design/05-04 §5b.2–§5b.5`).
+//!
+//! Mirrors: crates/zed-zir/src/intrinsics_tiers.rs (core types and tier constructors) in pure
+//! `SyntaxMode::DotAssign`. The exhaustive `(TargetArch, IntrinsicId)` feature-mask tables live in
+//! `zir.intrinsics_tiers_mask`; module-level metadata validation, digest mixing, and tree-shake remapping
+//! live in `zir.intrinsics_tiers_mod`.
+
+import zir.intrinsics.{
+  IntrinsicId,
+  cpu_feat_aarch64_crypto,
+  cpu_feat_arm_vfpv4_neon,
+  cpu_feat_avx2,
+  cpu_feat_avx512f,
+  cpu_feat_dit_doit,
+  cpu_feat_neon,
+  cpu_feat_rv64gc_zbb_zkt,
+  cpu_feat_sse2,
+  cpu_feat_wasm_simd128,
+  cpu_feat_x86_crypto,
+  cpu_feat_x86_v3,
+  cpu_feat_x86_v4,
+};
+
+import zir.ir_ids.{FuncId};
+
+/// Target ISA family for exhaustive intrinsic lowering and `--cpu-tiers` dispatch.
+///
+/// ## Variants
+/// - [#x86_64]: 64-bit x86 (`x86-64`).
+/// - [#aarch64]: 64-bit Arm (`AArch64`).
+/// - [#armSoftfp]: 32-bit Arm without hardware FPU (`arm_softfp`).
+/// - [#wasm32]: 32-bit WebAssembly (`wasm32`).
+/// - [#riscv64]: 64-bit RISC-V (`riscv64`).
+type TargetArch = #x86_64 | #aarch64 | #armSoftfp | #wasm32 | #riscv64;
+
+/// Returns the default compile-host [TargetArch] (`#x86_64` on Linux x86-64 hosts).
+target_arch_host() -> TargetArch {
+  #x86_64
+}
+
+/// One compiled CPU microarchitecture tier inside a single- or multi-target build.
+///
+/// ## Fields
+/// - [name]: Canonical tier name (`"baseline"`, `"v3"`, `"v4"`, `"crypto"`, ...).
+/// - [arch]: Target architecture family.
+/// - [req_mask]: Required ISA feature capability bitmask.
+/// - [vector_width_bits]: Active SIMD vector register width (`64`, `128`, `256`, `512`).
+/// - [ct_dit_active]: `true` when hardware data-independent timing is active.
+struct CpuTierSpec {
+  name: Utf8String,
+  arch: TargetArch,
+  req_mask: int,
+  vector_width_bits: int,
+  ct_dit_active: bool,
+}
+
+/// Tag associating a top-level ZIR function with its canonical `@intrinsic("<id>")`.
+///
+/// ## Fields
+/// - [func]: Function holding the pure-Zed fallback body.
+/// - [id]: Canonical intrinsic identity.
+struct IntrinsicTag { func: FuncId, id: IntrinsicId }
+
+/// Multi-target dispatch entry binding `(base_func, tier_idx)` to `variant_func`.
+///
+/// ## Fields
+/// - [base_func]: Original unspecialized base function ID.
+/// - [tier_idx]: Index into `ZirModule.cpu_tiers`.
+/// - [variant_func]: Specialized function ID compiled for `cpu_tiers[tier_idx]`.
+struct TierVariantEntry { base_func: FuncId, tier_idx: int, variant_func: FuncId }
+
+/// Universal lowest-common-denominator baseline tier for [arch].
+///
+/// ## Params
+/// - [arch]: Target architecture family.
+///
+/// ## Returns
+/// Canonical baseline [CpuTierSpec].
+cpu_tier_baseline(arch: TargetArch) -> CpuTierSpec {
+  match arch {
+    #x86_64 -> cpu_tier_new_tier("baseline", arch, cpu_feat_sse2(), 128, true),
+    #aarch64 -> cpu_tier_new_tier("baseline", arch, cpu_feat_neon(), 128, true),
+    #armSoftfp -> cpu_tier_new_tier("softfp", arch, 0, 64, true),
+    #wasm32 -> cpu_tier_new_tier("baseline", arch, 0, 64, true),
+    #riscv64 -> cpu_tier_new_tier("rv64imac", arch, 0, 64, true),
+  }
+}
+
+/// Returns `true` iff code point [cp] has the Unicode `White_Space` property (Rust `char::is_whitespace`).
+///
+/// ## Params
+/// - [cp]: Unicode scalar value.
+///
+/// ## Returns
+/// `true` for U+0009..U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F,
+/// and U+3000.
+local is_unicode_ws(cp: int) -> bool {
+  cp >= 9 && cp <= 13
+    || cp == 32
+    || cp == 133
+    || cp == 160
+    || cp == 5760
+    || cp >= 8192 && cp <= 8202
+    || cp == 8232
+    || cp == 8233
+    || cp == 8239
+    || cp == 8287
+    || cp == 12288
+}
+
+/// Decodes the UTF-8 scalar starting at byte [pos] of [s].
+///
+/// ## Params
+/// - [s]: Valid UTF-8 string.
+/// - [pos]: Byte offset of a lead byte.
+///
+/// ## Returns
+/// `(code_point, byte_length)`.
+local utf8_decode_at(s: Utf8String, pos: int) -> (int, int) {
+  b0 = s.byte_at(pos) else #outOfBounds -> 0;
+  // Continuation bytes contribute their low 6 bits each.
+  c1 = bitAnd(s.byte_at(pos + 1) else #outOfBounds -> 0, 63);
+  c2 = bitAnd(s.byte_at(pos + 2) else #outOfBounds -> 0, 63);
+  c3 = bitAnd(s.byte_at(pos + 3) else #outOfBounds -> 0, 63);
+  if b0 < 128 { (b0, 1) } else if b0 < 224 { (bitAnd(b0, 31) * 64 + c1, 2) } else if b0 < 240 {
+    (bitAnd(b0, 15) * 4096 + c1 * 64 + c2, 3)
+  } else { (bitAnd(b0, 7) * 262144 + c1 * 4096 + c2 * 64 + c3, 4) }
+}
+
+/// Strips leading and trailing Unicode whitespace from [s], exactly as Rust `str::trim` does.
+///
+/// ## Params
+/// - [s]: Input string (valid UTF-8).
+///
+/// ## Returns
+/// Trimmed substring.
+local trim_unicode(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  lo = loop {
+    initial .pos = 0;
+    initial done = false;
+    while pos < n && !done;
+    (cp, w) = utf8_decode_at(s, pos);
+    if is_unicode_ws(cp) {
+      pos' = pos + w;
+    } else {
+      done' = true;
+    };
+  }.pos;
+  hi = loop {
+    initial .end = n;
+    initial done = false;
+    while end > lo && !done;
+    // Step back over continuation bytes (top two bits `10`) to the lead byte of the last scalar.
+    lead = loop {
+      initial .k = end - 1;
+      while k > lo && bitAnd(s.byte_at(k) else #outOfBounds -> 0, 192) == 128;
+      k' = k - 1;
+    }.k;
+    (cp, _w) = utf8_decode_at(s, lead);
+    if is_unicode_ws(cp) {
+      end' = lead;
+    } else {
+      done' = true;
+    };
+  }.end;
+  s.slice(lo, hi)
+}
+
+/// Renders [arch] exactly as Rust's derived `Debug` for `TargetArch` does.
+///
+/// ## Params
+/// - [arch]: Target architecture family.
+///
+/// ## Returns
+/// Rust variant name.
+local target_arch_debug(arch: TargetArch) -> Utf8String {
+  match arch {
+    #x86_64 -> "X86_64",
+    #aarch64 -> "Aarch64",
+    #armSoftfp -> "ArmSoftfp",
+    #wasm32 -> "Wasm32",
+    #riscv64 -> "Riscv64",
+  }
+}
+
+/// Builds a [CpuTierSpec] from its five fields.
+///
+/// Mirrors the private `CpuTierSpec::new_tier` constructor.
+///
+/// ## Params
+/// - [name]: Tier slug.
+/// - [arch]: Target architecture family.
+/// - [req_mask]: Required ISA feature bits.
+/// - [vector_width_bits]: Active SIMD width in bits.
+/// - [ct_dit_active]: Whether data-independent timing is active.
+///
+/// ## Returns
+/// The assembled [CpuTierSpec].
+local cpu_tier_new_tier(
+  name: Utf8String,
+  arch: TargetArch,
+  req_mask: int,
+  vector_width_bits: int,
+  ct_dit_active: bool,
+) -> CpuTierSpec {
+  CpuTierSpec(name:, arch:, req_mask:, vector_width_bits:, ct_dit_active:)
+}
+
+/// Resolves one named tier slug [name] for [arch], or returns `#err(msg)`.
+///
+/// ## Params
+/// - [name]: Tier slug (`"baseline"`, `"v3"`, `"v4"`, `"crypto"`, `"simd128"`, ...).
+/// - [arch]: Target architecture family.
+///
+/// ## Returns
+/// Resolved [CpuTierSpec] or `#err(Utf8String)`.
+cpu_tier_from_name(name: Utf8String, arch: TargetArch) -> CpuTierSpec | #err(Utf8String) {
+  t = trim_unicode(name);
+  if t == "baseline" { cpu_tier_baseline(arch) } else {
+    match arch {
+      #x86_64 -> if t == "v3" { cpu_tier_new_tier("v3", arch, cpu_feat_x86_v3(), 256, true) } else if t
+        == "crypto" { cpu_tier_new_tier("crypto", arch, cpu_feat_x86_crypto(), 256, true) } else if t
+        == "v4" { cpu_tier_new_tier("v4", arch, cpu_feat_x86_v4(), 512, true) } else {
+        #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch))
+      },
+      #aarch64 -> if t == "crypto" {
+        cpu_tier_new_tier("crypto", arch, cpu_feat_aarch64_crypto(), 128, true)
+      } else { #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch)) },
+      #armSoftfp -> if t == "softfp" { cpu_tier_baseline(arch) } else if t == "vfpv4-neon" {
+        cpu_tier_new_tier("vfpv4-neon", arch, cpu_feat_arm_vfpv4_neon(), 128, true)
+      } else { #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch)) },
+      #wasm32 -> if t == "simd128" {
+        cpu_tier_new_tier("simd128", arch, cpu_feat_wasm_simd128(), 128, true)
+      } else { #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch)) },
+      #riscv64 -> if t == "rv64imac" { cpu_tier_baseline(arch) } else if t == "rv64gc_zbb_zkt" {
+        cpu_tier_new_tier("rv64gc_zbb_zkt", arch, cpu_feat_rv64gc_zbb_zkt(), 64, true)
+      } else { #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch)) },
+    }
+  }
+}
+
+/// Splits [s] on ASCII comma (`','`) into raw segment strings.
+local split_comma(s: Utf8String) -> [Utf8String] {
+  n = s.byte_len;
+  res = loop i {
+    initial start = 0;
+    initial .out: [Utf8String] = [];
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if b == 44 {
+      out' = out.push(s.slice(start, i));
+      start' = i + 1;
+    };
+  };
+  // Compute final segment start by scanning backwards for last comma.
+  last_start = loop k {
+    initial .pos = 0;
+    while k < n;
+    if (s.byte_at(k) else #outOfBounds -> 0) == 44 {
+      pos' = k + 1;
+    };
+  }.pos;
+  res.out.push(s.slice(last_start, n))
+}
+
+/// Parses a comma-separated `--cpu-tiers` specification (or `"multi"`), always placing
+/// `cpu_tier_baseline(arch)` at index `0` and deduplicating by name.
+///
+/// ## Params
+/// - [spec]: Raw tier list string.
+/// - [arch]: Target architecture family.
+///
+/// ## Returns
+/// Ordered `[CpuTierSpec]`, or `#err(msg)` on any unknown tier slug.
+cpu_tier_parse_tier_list(spec: Utf8String, arch: TargetArch) -> [CpuTierSpec] | #err(Utf8String) {
+  raw = trim_unicode(spec);
+  expanded = if raw == "multi" {
+    match arch {
+      #x86_64 -> "baseline,v3,v4",
+      #aarch64 -> "baseline,crypto",
+      #armSoftfp -> "softfp,vfpv4-neon",
+      #wasm32 -> "baseline,simd128",
+      #riscv64 -> "rv64imac,rv64gc_zbb_zkt",
+    }
+  } else { raw };
+  parts = split_comma(expanded);
+  res = loop i {
+    initial .tiers: [CpuTierSpec] = [cpu_tier_baseline(arch)];
+    initial .err_msg = "";
+    initial .failed = false;
+    while i < parts.len && !failed;
+    p = trim_unicode(parts[i] else #outOfBounds -> "");
+    if p.byte_len > 0 {
+      match cpu_tier_from_name(p, arch) {
+        #err(msg) -> {
+          failed' = true;
+          err_msg' = msg;
+        },
+        tier -> {
+          // Deduplicate by canonical tier name.
+          dup = loop j {
+            initial .seen = false;
+            while j < tiers.len && !seen;
+            ex = tiers[j] else #outOfBounds -> tier;
+            if ex.name == tier.name {
+              seen' = true;
+            };
+          }.seen;
+          if !dup {
+            tiers' = tiers.push(tier);
+          };
+        },
+      };
+    };
+  };
+  if res.failed { #err(res.err_msg) } else { res.tiers }
+}
+
+/// Builds a [CpuTierSpec] directly from a probed host capability [mask].
+///
+/// ## Params
+/// - [arch]: Host architecture family.
+/// - [mask]: Probed ISA capability bitmask.
+///
+/// ## Returns
+/// Host [CpuTierSpec] named `"host"`.
+cpu_tier_from_host_mask(arch: TargetArch, mask: int) -> CpuTierSpec {
+  width = match arch {
+    #x86_64 -> if bitAnd(mask, cpu_feat_avx512f()) != 0 { 512 } else if bitAnd(mask, cpu_feat_avx2()) != 0 {
+      256
+    } else { 128 },
+    #aarch64 -> 128,
+    #wasm32 -> 128,
+    #armSoftfp -> if bitAnd(mask, cpu_feat_arm_vfpv4_neon()) != 0 then 128 else 64,
+    #riscv64 -> 64,
+  };
+  base = cpu_tier_baseline(arch);
+  req_mask = bitOr(mask, base.req_mask);
+  ct_dit_active = bitAnd(mask, cpu_feat_dit_doit()) != 0;
+  cpu_tier_new_tier("host", arch, req_mask, width, ct_dit_active)
+}

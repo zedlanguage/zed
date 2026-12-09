@@ -1,0 +1,258 @@
+//! Data model of constant-stack Euler-tour lowering for recursive `.fold` and regular `.map`
+//! (`design/04-01 §5.3`, `R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-zir/src/rec.rs (type declarations and the `RecZirError` `Display` impl)
+//!
+//! The plan, op, and lowered-bundle types live here so that `zir.rec.hash`, `zir.rec.emitter`, and `zir.rec`
+//! can all import them without a module cycle.
+
+import num.error.{int_dec_str};
+
+import zir.error.{ZirError};
+
+import zir.error_show.{zir_error_show};
+
+import zir.facts.{ZirType};
+
+import hash.digest.{Digest};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{RcPlanError};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+import intern.interner.{SymId};
+
+import zir.ir_ids.{FuncId};
+
+/// Typed validation and lowering error for Euler-tour recursive `.fold` / `.map` ZIR (Rust `RecZirError`).
+///
+/// ## Variants
+/// - [#emptyMembers]: The recursive SCC member list is empty.
+/// - [#invalidRootMember]: The root member index is out of bounds (root, member count).
+/// - [#duplicateMember]: Two SCC members share a symbol name.
+/// - [#emptyVariants]: A member has no variants.
+/// - [#duplicateVariant]: Two variants of one member share a tag (member, variant).
+/// - [#unknownMemberTarget]: A recursive child slot targets an out-of-range member (member, target, member
+///   count).
+/// - [#emptyMapParams]: A `.map` plan declared no mapped type parameters.
+/// - [#duplicateMapParam]: A parameter symbol repeats in the mapped parameter list.
+/// - [#unknownMappedSlotParam]: A mapped slot names an unlisted parameter (member, variant, parameter).
+/// - [#evalMismatch]: The evaluator met a node handle or tag absent from the plan or arena.
+/// - [#zir]: Underlying builder or structural validation failure.
+/// - [#rc]: Underlying Perceus RC planning or verification failure.
+type RecZirError = #emptyMembers
+  | #invalidRootMember(int, int)
+  | #duplicateMember(SymId)
+  | #emptyVariants(SymId)
+  | #duplicateVariant(SymId, SymId)
+  | #unknownMemberTarget(SymId, int, int)
+  | #emptyMapParams
+  | #duplicateMapParam(SymId)
+  | #unknownMappedSlotParam(SymId, SymId, SymId)
+  | #evalMismatch(Utf8String)
+  | #zir(ZirError)
+  | #rc(RcPlanError);
+
+/// Renders a symbol handle the way Rust's derived `Debug` prints `SymId`.
+///
+/// ## Params
+/// - [sym]: Symbol handle.
+///
+/// ## Returns
+/// `"SymId(n)"`.
+local sym_debug(sym: SymId) -> Utf8String = "SymId(" ++ int_dec_str(sym.raw) ++ ")";
+
+/// Renders a [RecZirError] with the same text as the Rust `Display` implementation (`RecZirError::fmt`).
+///
+/// ## Params
+/// - [err]: Error to render.
+///
+/// ## Returns
+/// Human-readable message.
+rec_zir_error_fmt(err: RecZirError) -> Utf8String = match err {
+  #emptyMembers -> "recursive Euler-tour plan has no SCC members",
+  #invalidRootMember(root, count) -> "root member index "
+    ++ int_dec_str(root)
+    ++ " out of range for "
+    ++ int_dec_str(count)
+    ++ " SCC member(s)",
+  #duplicateMember(sym) -> "duplicate SCC member symbol " ++ sym_debug(sym),
+  #emptyVariants(sym) -> "SCC member " ++ sym_debug(sym) ++ " has no variants",
+  #duplicateVariant(member, variant) -> "duplicate variant "
+    ++ sym_debug(variant)
+    ++ " in SCC member "
+    ++ sym_debug(member),
+  #unknownMemberTarget(member, target, count) -> "SCC member "
+    ++ sym_debug(member)
+    ++ " references target member "
+    ++ int_dec_str(target)
+    ++ " >= "
+    ++ int_dec_str(count),
+  #emptyMapParams -> "recursive `.map` plan has no mapped parameters",
+  #duplicateMapParam(sym) -> "duplicate mapped parameter " ++ sym_debug(sym),
+  #unknownMappedSlotParam(member, variant, param) -> "mapped slot parameter "
+    ++ sym_debug(param)
+    ++ " in "
+    ++ sym_debug(member)
+    ++ "::"
+    ++ sym_debug(variant)
+    ++ " is not listed in mapped_params",
+  #evalMismatch(msg) -> "Euler-tour evaluation mismatch: " ++ msg,
+  #zir(e) -> "ZIR lowering error: " ++ zir_error_show(e),
+  #rc(e) -> "Perceus RC error: " ++ rc_plan_error_show(e),
+};
+
+/// Operation kind represented by an [EulerTourPlan] (Rust `EulerOpKind`).
+///
+/// ## Variants
+/// - [#fold]: Bottom-up structural catamorphism `.fold(alg)`, single or mutual SCC.
+/// - [#map]: Regular parameterized functorial `.map(Param: f, ...)`.
+/// - [#fusedMapFold]: Deforested `.map(Param: f, ...).fold(alg)` with no intermediate tree.
+type EulerOpKind = #fold | #map | #fusedMapFold;
+
+/// Returns the canonical hash tag of [k] (Rust `EulerOpKind::tag`).
+///
+/// ## Params
+/// - [k]: Operation kind.
+///
+/// ## Returns
+/// `1` for fold, `2` for map, `3` for fused map-fold.
+euler_op_kind_tag(k: EulerOpKind) -> int = match k { #fold -> 1, #map -> 2, #fusedMapFold -> 3 };
+
+/// Payload of a mapped type-parameter slot (Rust `EulerSlotKind::MappedParam`).
+///
+/// ## Fields
+/// - [param]: Parameter name symbol.
+/// - [src_ty]: Element type before mapping.
+/// - [dst_ty]: Element type after mapping.
+struct MappedParamSlot { param: SymId, src_ty: ZirType, dst_ty: ZirType }
+
+/// Classification of one payload slot inside a recursive constructor variant (Rust `EulerSlotKind`).
+///
+/// ## Variants
+/// - [#scalarPayload]: Non-recursive scalar or untouched payload of the given type.
+/// - [#mappedParam]: Value-position type-parameter slot transformed by `.map` or fused map-fold.
+/// - [#recursiveChild]: Recursive child of the SCC member with this index, traversed on the work stack.
+type EulerSlotKind = #scalarPayload(ZirType) | #mappedParam(MappedParamSlot) | #recursiveChild(int);
+
+/// One constructor or variant inside a recursive union or struct member (Rust `EulerVariantSpec`).
+///
+/// ## Fields
+/// - [tag]: Atom tag or struct constructor symbol.
+/// - [slots]: Payload slots in constructor layout order.
+struct EulerVariantSpec { tag: SymId, slots: [EulerSlotKind] }
+
+/// Counts the recursive child slots of [v] (Rust `EulerVariantSpec::recursive_child_count`).
+///
+/// ## Params
+/// - [v]: Variant.
+///
+/// ## Returns
+/// The number of `#recursiveChild` slots.
+euler_variant_recursive_child_count(v: EulerVariantSpec) -> int = loop i {
+  initial n = 0;
+  while i < v.slots.len;
+  n' = match v.slots[i] { #recursiveChild(_) -> n + 1, _ -> n };
+  n
+};
+
+/// One member of a single or mutually recursive type SCC (Rust `EulerMemberSpec`).
+///
+/// ## Fields
+/// - [name]: Member declaration symbol.
+/// - [variants]: Every value-position variant or constructor.
+/// - [result_ty]: Contracted result type for `.fold`, or target node type for `.map`.
+struct EulerMemberSpec { name: SymId, variants: [EulerVariantSpec], result_ty: ZirType }
+
+/// Input of a checked recursive `.fold` or fused map-fold lowering (Rust `ZirRecFoldOp`).
+///
+/// ## Fields
+/// - [root_member]: Index into [members] of the receiver's type member.
+/// - [members]: Ordered members of the recursive SCC.
+/// - [parallel_independent_children]: Whether independent children may contract in parallel.
+/// - [fused_map_params]: Mapped parameters when deforested from `.map(...).fold(...)`, else empty.
+struct ZirRecFoldOp {
+  root_member: int,
+  members: [EulerMemberSpec],
+  parallel_independent_children: bool,
+  fused_map_params: [SymId],
+}
+
+/// Input of a checked regular parameterized `.map` lowering (Rust `ZirRecMapOp`).
+///
+/// ## Fields
+/// - [root_member]: Index into [members] of the receiver's type member.
+/// - [members]: Ordered members of the recursive SCC or singleton parameterized type.
+/// - [mapped_params]: Mapped formal type parameter names.
+/// - [parallel_independent_children]: Whether independent children may be transformed in parallel.
+struct ZirRecMapOp {
+  root_member: int,
+  members: [EulerMemberSpec],
+  mapped_params: [SymId],
+  parallel_independent_children: bool,
+}
+
+/// Compile-time bound showing Euler-tour lowering uses `O(1)` native call stack (Rust `StackDepthBound`).
+///
+/// ## Fields
+/// - [work_frame_arity]: Tuple slots per work-stack frame `(phase, member, node, arity)`.
+/// - [max_native_call_depth]: Maximum native call frames (`driver -> enter|exit` is 2).
+struct StackDepthBound { work_frame_arity: int, max_native_call_depth: int }
+
+/// Returns the standard constant-stack bound (Rust `StackDepthBound::CONSTANT_EULER`).
+///
+/// ## Returns
+/// Frame arity 4 and native call depth 2.
+stack_bound_constant_euler() -> StackDepthBound = StackDepthBound(
+  work_frame_arity: 4,
+  max_native_call_depth: 2,
+);
+
+/// Tests whether native call depth is statically bounded (Rust `StackDepthBound::is_constant_stack`).
+///
+/// ## Params
+/// - [b]: Bound.
+///
+/// ## Returns
+/// `true` iff the depth is at most 2.
+stack_bound_is_constant_stack(b: StackDepthBound) -> bool = b.max_native_call_depth <= 2;
+
+/// Validated, content-addressed constant-stack Euler-tour execution plan (Rust `EulerTourPlan`).
+///
+/// ## Fields
+/// - [op_kind]: Fold, map, or fused map-fold.
+/// - [root_member]: Root SCC member index.
+/// - [members]: Validated SCC members.
+/// - [mapped_params]: Mapped parameters (map and fused map-fold).
+/// - [parallel_independent_children]: Whether sibling children can run in parallel.
+/// - [stack_bound]: Constant native call-stack bound.
+/// - [digest]: Framed BLAKE3-256 plan digest.
+struct EulerTourPlan {
+  op_kind: EulerOpKind,
+  root_member: int,
+  members: [EulerMemberSpec],
+  mapped_params: [SymId],
+  parallel_independent_children: bool,
+  stack_bound: StackDepthBound,
+  digest: Digest,
+}
+
+/// Lowered RVSDG bundle of a validated [EulerTourPlan] (Rust `EulerLoweredIr`).
+///
+/// ## Fields
+/// - [plan]: The certified plan.
+/// - [module]: Validated module holding `enter_fn`, `exit_fn`, and `driver_fn`.
+/// - [enter_fn]: Enter step: pushes the exit frame and the child enter frames.
+/// - [exit_fn]: Exit step: pops child results and applies the algebra or functor rebuild.
+/// - [driver_fn]: Constant-stack `Theta` driver returning the root result.
+/// - [digest]: Framed BLAKE3-256 digest over the plan digest, the three functions, and the module hash.
+struct EulerLoweredIr {
+  plan: EulerTourPlan,
+  module: ZirModule,
+  enter_fn: FuncId,
+  exit_fn: FuncId,
+  driver_fn: FuncId,
+  digest: Digest,
+}

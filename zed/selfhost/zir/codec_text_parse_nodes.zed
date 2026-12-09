@@ -1,0 +1,419 @@
+//! S-expression parsers for the `(nodes ...)` section, node kinds, and primitive operators.
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_parse_nodes.rs (`parse_nodes_section`,
+//! `parse_value_list_into_pool`, `parse_node_kind`, `parse_prim_op`). `parse_else_handle_body` lives in
+//! `codec_text_parse/else_handle.zed`, `parse_regions_section` and `parse_funcs_section` in
+//! `codec_text_parse/regions_funcs.zed`, and `parse_const_val` and `parse_span` in `codec_text_lex_ext.zed`.
+
+import zir.codec_bin_wire.{checked_u32};
+
+import zir.codec_text_lex.{
+  TextLexer,
+  text_lexer_err,
+  text_lexer_expect_kw,
+  text_lexer_expect_lparen,
+  text_lexer_expect_rparen,
+  text_lexer_next_atom,
+  text_lexer_parse_prefixed_id,
+  text_lexer_parse_u32,
+  text_lexer_peek_rparen,
+};
+
+import zir.codec_text_lex_ext.{parse_span, text_lexer_next_string};
+
+import zir.codec_text_parse.else_handle.{parse_else_handle_body};
+
+import zir.error.{CodecError};
+
+import zir.intrinsics.{intrinsic_from_canonical};
+
+import zir.ir.{Node, ZirModule};
+
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp, id_span_new};
+
+import zir.par_bool.{parse_par_bool_text};
+
+import zir.par_fork_codec.{parse_dag_schedule_text, parse_par_fork_text, parse_region_list_into_pool};
+
+import zir.prim_meta.{prim_from_simple_text};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import num.error.{int_dec_str};
+
+/// Parses `(nodes (nK (region rR) (span ...) (inputs ...) (outputs ...) (kind ...)) ...)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at `(nodes`.
+/// - [m]: Module receiving nodes, spans, and pool entries.
+/// - [it]: Interner receiving symbol names.
+///
+/// ## Returns
+/// `(lexer, module, interner)`, or `#err(CodecError)`; node ids must be dense and ascending from `n0`.
+parse_nodes_section(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  head: TextLexer | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l0 -> text_lexer_expect_kw(l0, "nodes"),
+  };
+  match head {
+    #err(e) -> #err(e),
+    l1 -> {
+      st = loop {
+        initial .cur = l1;
+        initial .mm = m;
+        initial .ints = it;
+        initial .expected = 0;
+        initial .done = false;
+        initial .ok = true;
+        initial .err_val: CodecError = #invalidMagic;
+        while !done && ok;
+        (l2, is_rp) = text_lexer_peek_rparen(cur);
+        if is_rp {
+          cur' = l2;
+          done' = true;
+        } else {
+          match parse_node_entry(l2, mm, ints, expected) {
+            #err(e) -> {
+              ok' = false;
+              err_val' = e;
+            },
+            (l3, m3, i3) -> {
+              cur' = l3;
+              mm' = m3;
+              ints' = i3;
+              expected' = expected + 1;
+            },
+          };
+        };
+      };
+      if !st.ok { #err(st.err_val) } else {
+        match text_lexer_expect_rparen(st.cur) { #err(e) -> #err(e), l4 -> (l4, st.mm, st.ints) }
+      }
+    },
+  }
+}
+
+/// Parses one `(nK ...)` node entry and appends the node and its span to [m].
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the entry's `(`.
+/// - [m]: Module under construction.
+/// - [it]: Interner.
+/// - [expected]: Required node id.
+local parse_node_entry(lex: TextLexer, m: ZirModule, it: StringInterner, expected: int) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+)
+  | #err(CodecError) {
+  match parse_node_head(lex, expected) {
+    #err(e) -> #err(e),
+    (l1, region) -> match parse_span(l1) {
+      #err(e) -> #err(e),
+      (l2, span) -> match parse_value_list_into_pool(l2, "inputs", m) {
+        #err(e) -> #err(e),
+        (l3, m1, inputs) -> match parse_value_list_into_pool(l3, "outputs", m1) {
+          #err(e) -> #err(e),
+          (l4, m2, outputs) -> match parse_node_kind(l4, m2, it) {
+            #err(e) -> #err(e),
+            (l5, m3, i3, kind) -> match text_lexer_expect_rparen(l5) {
+              #err(e) -> #err(e),
+              l6 -> {
+                node = Node(region:, kind:, inputs:, outputs:);
+                (l6, m3 with { nodes = m3.nodes.push(node), node_spans = m3.node_spans.push(span) }, i3)
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses `(nK (region rR)` and checks that `K` equals [expected].
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the entry's `(`.
+/// - [expected]: Required node id.
+///
+/// ## Returns
+/// `(lexer, region)`, or `#err(CodecError)`.
+local parse_node_head(lex: TextLexer, expected: int) -> (TextLexer, int) | #err(CodecError) {
+  match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l0 -> match text_lexer_parse_prefixed_id(l0, "n") {
+      #err(e) -> #err(e),
+      (l1, got) -> if got != expected {
+        #err(
+          text_lexer_err(l1, "expected node id n" ++ int_dec_str(expected) ++ ", got n" ++ int_dec_str(got)),
+        )
+      } else {
+        match text_lexer_expect_lparen(l1) {
+          #err(e) -> #err(e),
+          l2 -> match text_lexer_expect_kw(l2, "region") {
+            #err(e) -> #err(e),
+            l3 -> match text_lexer_parse_prefixed_id(l3, "r") {
+              #err(e) -> #err(e),
+              (l4, region) -> match text_lexer_expect_rparen(l4) { #err(e) -> #err(e), l5 -> (l5, region) },
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Parses `(kw vA vB ...)` and appends the values to `m.value_pool`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the list's `(`.
+/// - [kw]: Required head keyword (`inputs` or `outputs`).
+/// - [m]: Module whose `value_pool` grows.
+///
+/// ## Returns
+/// `(lexer, module, span)` where `span` covers the appended entries.
+local parse_value_list_into_pool(lex: TextLexer, kw: Utf8String, m: ZirModule) -> (
+  TextLexer,
+  ZirModule,
+  IdSpan,
+)
+  | #err(CodecError) {
+  head: TextLexer | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l0 -> text_lexer_expect_kw(l0, kw),
+  };
+  match head {
+    #err(e) -> #err(e),
+    l1 -> match checked_u32(m.value_pool.len, "value_pool") {
+      #err(e) -> #err(e),
+      start -> {
+        st = loop {
+          initial .cur = l1;
+          initial .pool = m.value_pool;
+          initial .len = 0;
+          initial .done = false;
+          initial .ok = true;
+          initial .err_val: CodecError = #invalidMagic;
+          while !done && ok;
+          (l2, is_rp) = text_lexer_peek_rparen(cur);
+          if is_rp {
+            cur' = l2;
+            done' = true;
+          } else {
+            match text_lexer_parse_prefixed_id(l2, "v") {
+              #err(e) -> {
+                ok' = false;
+                err_val' = e;
+              },
+              (l3, vid) -> {
+                cur' = l3;
+                pool' = pool.push(vid);
+                len' = len + 1;
+              },
+            };
+          };
+        };
+        if !st.ok { #err(st.err_val) } else {
+          match text_lexer_expect_rparen(st.cur) {
+            #err(e) -> #err(e),
+            l4 -> (l4, m with { value_pool = st.pool }, id_span_new(start, st.len)),
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Parses one `(kind ...)` node-kind expression, including its closing `)`.
+///
+/// ## Params
+/// - [lex]: Lexer positioned at the kind's `(`.
+/// - [m]: Module whose pools receive branch regions and else arms.
+/// - [it]: Interner.
+///
+/// ## Returns
+/// `(lexer, module, interner, kind)`, or `#err(CodecError)`.
+local parse_node_kind(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+  NodeKind,
+)
+  | #err(CodecError) {
+  parsed: (TextLexer, ZirModule, StringInterner, NodeKind)
+    | #err(CodecError) = match text_lexer_expect_lparen(lex) {
+    #err(e) -> #err(e),
+    l0 -> match text_lexer_next_atom(l0) {
+      #err(e) -> #err(e),
+      (l1, head) -> match head {
+        "prim" -> match parse_prim_op(l1, it) { #err(e) -> #err(e), (l2, i2, op) -> (l2, m, i2, #prim(op)) },
+        "gamma" -> match parse_region_list_into_pool(l1, m) {
+          #err(e) -> #err(e),
+          (l2, m2, branches) -> (l2, m2, it, #gamma(branches)),
+        },
+        "par-bool" -> with_interner(parse_par_bool_text(l1, m), it),
+        "par-fork" -> with_interner(parse_par_fork_text(l1, m), it),
+        "dag-schedule" -> with_interner(parse_dag_schedule_text(l1, m), it),
+        "else-handle" -> parse_else_handle_body(l1, m, it),
+        "port-call" -> parse_port_call(l1, m, it),
+        other -> match parse_simple_kind(l1, other) { #err(e) -> #err(e), (l2, k) -> (l2, m, it, k) },
+      },
+    },
+  };
+  match parsed {
+    #err(e) -> #err(e),
+    (l3, m3, i3, k3) -> match text_lexer_expect_rparen(l3) { #err(e) -> #err(e), l4 -> (l4, m3, i3, k3) },
+  }
+}
+
+/// Adds [it] to a module-only node-kind parse result.
+///
+/// ## Params
+/// - [res]: Result of a parser that does not touch the interner.
+/// - [it]: Interner to pass through.
+local with_interner(res: (TextLexer, ZirModule, NodeKind) | #err(CodecError), it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+  NodeKind,
+)
+  | #err(CodecError) {
+  match res { #err(e) -> #err(e), (l, mm, k) -> (l, mm, it, k) }
+}
+
+/// Parses the node kinds that touch neither the module pools nor the interner.
+///
+/// ## Params
+/// - [lex]: Lexer after the head keyword.
+/// - [head]: `const`, `lambda`, `apply`, `theta`, `load-param`, or `return`.
+local parse_simple_kind(lex: TextLexer, head: Utf8String) -> (TextLexer, NodeKind) | #err(CodecError) {
+  match head {
+    "const" -> match text_lexer_parse_prefixed_id(lex, "c") {
+      #err(e) -> #err(e),
+      (l1, c) -> (l1, #constVal(c)),
+    },
+    "lambda" -> match text_lexer_parse_prefixed_id(lex, "r") {
+      #err(e) -> #err(e),
+      (l1, body) -> match text_lexer_parse_u32(l1) {
+        #err(e) -> #err(e),
+        (l2, param_count) -> match text_lexer_parse_u32(l2) {
+          #err(e) -> #err(e),
+          (l3, result_count) -> (l3, #lambda(body, param_count, result_count)),
+        },
+      },
+    },
+    "apply" -> match text_lexer_next_atom(lex) {
+      #err(e) -> #err(e),
+      (l1, target) -> match target {
+        "direct" -> match text_lexer_parse_prefixed_id(l1, "f") {
+          #err(e) -> #err(e),
+          (l2, fid) -> (l2, #apply(#direct(fid))),
+        },
+        "indirect" -> (l1, #apply(#indirect)),
+        other -> #err(text_lexer_err(l1, "unknown apply target `" ++ other ++ "`")),
+      },
+    },
+    "theta" -> match text_lexer_parse_prefixed_id(lex, "r") {
+      #err(e) -> #err(e),
+      (l1, b) -> (l1, #theta(b)),
+    },
+    "load-param" -> match text_lexer_parse_u32(lex) { #err(e) -> #err(e), (l1, i) -> (l1, #loadParam(i)) },
+    "return" -> (lex, #returnNode),
+    other -> #err(text_lexer_err(lex, "unknown node kind `" ++ other ++ "`")),
+  }
+}
+
+/// Parses `read|push|sync "port"` after the `port-call` keyword.
+///
+/// ## Params
+/// - [lex]: Lexer after `port-call`.
+/// - [m]: Module (unchanged).
+/// - [it]: Interner receiving the port name.
+local parse_port_call(lex: TextLexer, m: ZirModule, it: StringInterner) -> (
+  TextLexer,
+  ZirModule,
+  StringInterner,
+  NodeKind,
+)
+  | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, op_tok) -> {
+      op = match op_tok { "read" -> #read, "push" -> #push, "sync" -> #sync, _ -> #none };
+      match op {
+        #none -> #err(text_lexer_err(l1, "unknown port op `" ++ op_tok ++ "`")),
+        port_op -> match text_lexer_next_string(l1) {
+          #err(e) -> #err(e),
+          (l2, port_str) -> {
+            (i2, port) = interner_intern(it, port_str);
+            (l2, m, i2, #portCall(port, port_op))
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Parses a primitive operator token and its arguments.
+///
+/// ## Params
+/// - [lex]: Lexer after the `prim` keyword.
+/// - [it]: Interner receiving atom and field names.
+///
+/// ## Returns
+/// `(lexer, interner, op)`, or `#err(CodecError)`.
+local parse_prim_op(lex: TextLexer, it: StringInterner) -> (TextLexer, StringInterner, PrimOp)
+  | #err(CodecError) {
+  match text_lexer_next_atom(lex) {
+    #err(e) -> #err(e),
+    (l1, tok) -> match prim_from_simple_text(tok) {
+      #none -> parse_prim_with_arg(l1, it, tok),
+      op -> (l1, it, op),
+    },
+  }
+}
+
+/// Parses a primitive operator that carries an argument (`tuple-get`, `atom-wrap`, `atom-is`, `record-get`,
+/// `record-with`, `target-has-intrinsic`).
+///
+/// ## Params
+/// - [lex]: Lexer after the operator token.
+/// - [it]: Interner.
+/// - [tok]: Operator token.
+local parse_prim_with_arg(lex: TextLexer, it: StringInterner, tok: Utf8String) -> (
+  TextLexer,
+  StringInterner,
+  PrimOp,
+)
+  | #err(CodecError) {
+  if tok == "tuple-get" {
+    match text_lexer_parse_u32(lex) { #err(e) -> #err(e), (l1, n) -> (l1, it, #tupleGet(n)) }
+  } else if tok == "target-has-intrinsic" {
+    match text_lexer_next_string(lex) {
+      #err(e) -> #err(e),
+      (l1, name) -> match intrinsic_from_canonical(name) {
+        #none -> #err(text_lexer_err(l1, "unknown intrinsic `" ++ name ++ "`")),
+        id -> (l1, it, #targetHasIntrinsic(id)),
+      },
+    }
+  } else if tok == "atom-wrap" || tok == "atom-is" || tok == "record-get" || tok == "record-with" {
+    match text_lexer_next_string(lex) {
+      #err(e) -> #err(e),
+      (l1, s) -> {
+        (i1, sym) = interner_intern(it, s);
+        op: PrimOp = match tok {
+          "atom-wrap" -> #atomWrap(sym),
+          "atom-is" -> #atomIs(sym),
+          "record-get" -> #recordGet(sym),
+          _ -> #recordWith(sym),
+        };
+        (l1, i1, op)
+      },
+    }
+  } else { #err(text_lexer_err(lex, "unknown primitive op `" ++ tok ++ "`")) }
+}

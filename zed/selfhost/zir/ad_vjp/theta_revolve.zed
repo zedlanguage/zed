@@ -1,0 +1,348 @@
+//! Pure `Int -> Int` ZIR helpers and host reference evaluators implementing exact Griewank-Walther binomial
+//! Revolve arithmetic (`beta(c, r)`, `min_reps(n, c)`, `revolve_delta(n, c)`) for runtime checkpointed
+//! `Theta` loops (`zed/selfhost/zir/ad_vjp/theta_revolve.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/theta_revolve.rs 1-to-1 and shares [CkptTypes] with
+//! [zir.ad_vjp.theta_ckpt_online] and [zir.ad_vjp.theta_ckpt].
+
+import zir.builder.{param_spec_typed};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ad_vjp.builder.{
+  vb_begin_function,
+  vb_create_region,
+  vb_emit_apply,
+  vb_emit_const_ty,
+  vb_emit_gamma,
+  vb_emit_prim_ty,
+  vb_emit_theta,
+  vb_set_region_results,
+};
+
+import zir.ad_vjp.state.{RevolveZirHelpers, VjpState, vjp_fresh_helper_sym};
+
+import span.types.{Span};
+
+import zir.arr.{OptInt};
+
+/// Immutable checkpoint layout and Revolve helper handles shared across forward checkpointing and
+/// Stumm-Walther online binomial eviction.
+///
+/// ## Fields
+/// - [state_ty]: packed VJP primal loop-carried state [ZirType].
+/// - [ckpt_ty]: single checkpoint entry `Tuple(Int, state_ty)`.
+/// - [ckpts_ty]: persistent checkpoint stack `Array(ckpt_ty)`.
+/// - [max_slots]: maximum simultaneous checkpoint slots (`>= 1`).
+/// - [step_hint]: optional static trip-count hint (`>= 2`).
+/// - [revolve]: cached pure-`Int` [RevolveZirHelpers].
+struct CkptTypes {
+  state_ty: ZirType,
+  ckpt_ty: ZirType,
+  ckpts_ty: ZirType,
+  max_slots: int,
+  step_hint: OptInt,
+  revolve: RevolveZirHelpers,
+}
+
+/// Computes exact Griewank-Walther binomial capacity $\beta(c, r) = \binom{c + r}{\min(c, r)}$ capped at
+/// $10^{12}$ in pure host Zed.
+///
+/// ## Params
+/// - [c]: available checkpoint slots.
+/// - [r]: maximum forward recomputation sweeps.
+///
+/// ## Returns
+/// Binomial step capacity $\beta(c, r) \in [1, 10^{12}]$.
+revolve_beta(c: int, r: int) -> int = if c <= 0 || r <= 0 { 1 } else {
+  cap = 1000000000000;
+  k = if c < r then c else r;
+  base = c + r - k;
+  loop {
+    initial i = 1;
+    initial .acc = 1;
+    while i <= k && acc < cap;
+    raw = acc * (base + i) div i else #divByZero -> 0;
+    acc' = if raw > cap then cap else raw;
+    i' = i + 1;
+  }.acc
+};
+
+/// Computes the smallest repetition count $r \ge 0$ satisfying $\beta(c, r) \ge n$.
+///
+/// ## Params
+/// - [n]: number of forward steps in the segment.
+/// - [c]: available checkpoint slots.
+///
+/// ## Returns
+/// Minimal repetition count $r \ge 0$.
+revolve_min_reps(n: int, c: int) -> int = if n <= 1 { 0 } else {
+  loop {
+    initial .r = 1;
+    while revolve_beta(c, r) < n;
+    r' = r + 1;
+  }.r
+};
+
+/// Computes the optimal Griewank-Walther binomial split offset $\Delta \in [1, n - 1]$ for $n \ge 2$ steps
+/// and $c \ge 2$ checkpoint slots.
+///
+/// ## Params
+/// - [n]: segment length (`>= 2`).
+/// - [c]: available checkpoint slots (`>= 2`).
+///
+/// ## Returns
+/// Optimal forward checkpoint advance distance in `[1, n - 1]`.
+revolve_opt_split(n: int, c: int) -> int {
+  r = revolve_min_reps(n, c);
+  lo1 = if r >= 2 then revolve_beta(c, r - 2) else 0;
+  lo2 = n - revolve_beta(c - 1, r);
+  lo = if lo1 > lo2 then lo1 else lo2;
+  clamped_lo = if lo < 1 then 1 else lo;
+  max_d = n - 1;
+  if clamped_lo > max_d then max_d else clamped_lo
+}
+
+/// Lazily emits and caches `revolve_beta`, `revolve_min_reps`, and `revolve_delta` pure `Int`-only helper
+/// functions in `st.builder`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [span]: synthetic or loop source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, RevolveZirHelpers)`.
+ensure_revolve_helpers(st: VjpState, span: Span) -> (VjpState, RevolveZirHelpers) = match st.revolve_helpers {
+  #some(h) -> (st, h),
+  #none -> {
+    r1 = emit_revolve_beta_fn(st, span);
+    r2 = emit_revolve_min_reps_fn(r1[0], r1[1], span);
+    r3 = emit_revolve_delta_fn(r2[0], r1[1], r2[1], span);
+    helpers = RevolveZirHelpers(beta_fn: r1[1], min_reps_fn: r2[1], delta_fn: r3[1]);
+    (r3[0] with { revolve_helpers = #some(helpers) }, helpers)
+  },
+};
+
+/// Emits `revolve_beta(c: Int, r: Int) -> Int = C(c + r, min(c, r))` capped at `10^12`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, beta_fid)`.
+local emit_revolve_beta_fn(st: VjpState, span: Span) -> (VjpState, int) {
+  sn = vjp_fresh_helper_sym(st);
+  specs = [param_spec_typed(#none, #int), param_spec_typed(#none, #int)];
+  fo = vb_begin_function(sn[0].builder, sn[1], specs, false, span);
+  p0 = fo.params[0] else #outOfBounds -> 0;
+  p1 = fo.params[1] else #outOfBounds -> 0;
+  z0 = vb_emit_const_ty(fo.b, fo.body, #int(0), #int, span);
+  cp = vb_emit_prim_ty(z0.b, fo.body, #gt, [p0, z0.val], #bool, span);
+  rp = vb_emit_prim_ty(cp.b, fo.body, #gt, [p1, z0.val], #bool, span);
+  both = vb_emit_prim_ty(rp.b, fo.body, #and, [cp.val, rp.val], #bool, span);
+
+  r_one = vb_create_region(both.b, #gammaBranch, specs);
+  k1 = vb_emit_const_ty(r_one.b, r_one.rid, #int(1), #int, span);
+  b1 = vb_set_region_results(k1.b, r_one.rid, [k1.val]);
+
+  r_lp = vb_create_region(b1, #gammaBranch, specs);
+  lp = emit_beta_loop(
+    sn[0] with { builder = r_lp.b },
+    r_lp.rid,
+    r_lp.params[0] else #outOfBounds -> 0,
+    r_lp.params[1] else #outOfBounds -> 0,
+    span,
+  );
+  b2 = vb_set_region_results(lp[0].builder, r_lp.rid, [lp[1]]);
+  g = vb_emit_gamma(b2, fo.body, both.val, [p0, p1], [r_one.rid, r_lp.rid], [edge_fact_typed(#int)], span);
+  b3 = vb_set_region_results(g.b, fo.body, [g.vals[0] else #outOfBounds -> 0]);
+  (lp[0] with { builder = b3 }, fo.fid)
+}
+
+/// Emits the multiplicative binomial loop computing `C(c + r, min(c, r))` capped at `10^12`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [parent]: enclosing branch `RegionId`.
+/// - [c]: slot count `ValueId`.
+/// - [r]: repetition count `ValueId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, result_val)`.
+local emit_beta_loop(st: VjpState, parent: int, c: int, r: int, span: Span) -> (VjpState, int) {
+  lt = vb_emit_prim_ty(st.builder, parent, #lt, [c, r], #bool, span);
+  sel_k = emit_select_int(st with { builder = lt.b }, parent, lt.val, c, r, span);
+  sum = vb_emit_prim_ty(sel_k[0].builder, parent, #add, [c, r], #int, span);
+  base = vb_emit_prim_ty(sum.b, parent, #sub, [sum.val, sel_k[1]], #int, span);
+  one = vb_emit_const_ty(base.b, parent, #int(1), #int, span);
+
+  tb_specs = [
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, #int),
+    param_spec_typed(#none, #int),
+  ];
+  r_tb = vb_create_region(one.b, #thetaBody, tb_specs);
+  tp0 = r_tb.params[0] else #outOfBounds -> 0;
+  tp1 = r_tb.params[1] else #outOfBounds -> 0;
+  tp2 = r_tb.params[2] else #outOfBounds -> 0;
+  tp3 = r_tb.params[3] else #outOfBounds -> 0;
+  t1 = vb_emit_const_ty(r_tb.b, r_tb.rid, #int(1), #int, span);
+  cap = vb_emit_const_ty(t1.b, r_tb.rid, #int(1000000000000), #int, span);
+  nf = vb_emit_prim_ty(cap.b, r_tb.rid, #add, [tp2, tp0], #int, span);
+  prod = vb_emit_prim_ty(nf.b, r_tb.rid, #mul, [tp1, nf.val], #int, span);
+  raw = vb_emit_prim_ty(prod.b, r_tb.rid, #div, [prod.val, tp0], #int, span);
+  capped = vb_emit_prim_ty(raw.b, r_tb.rid, #gt, [raw.val, cap.val], #bool, span);
+  sel_res = emit_select_int(
+    sel_k[0] with { builder = capped.b },
+    r_tb.rid,
+    capped.val,
+    cap.val,
+    raw.val,
+    span,
+  );
+  ni = vb_emit_prim_ty(sel_res[0].builder, r_tb.rid, #add, [tp0, t1.val], #int, span);
+  not_cap = vb_emit_prim_ty(ni.b, r_tb.rid, #lt, [sel_res[1], cap.val], #bool, span);
+  more = vb_emit_prim_ty(not_cap.b, r_tb.rid, #le, [ni.val, tp3], #bool, span);
+  cont = vb_emit_prim_ty(more.b, r_tb.rid, #and, [more.val, not_cap.val], #bool, span);
+  b1 = vb_set_region_results(cont.b, r_tb.rid, [cont.val, ni.val, sel_res[1], tp2, tp3]);
+  th = vb_emit_theta(
+    b1,
+    parent,
+    r_tb.rid,
+    [one.val, one.val, base.val, sel_k[1]],
+    [edge_fact_typed(#int), edge_fact_typed(#int), edge_fact_typed(#int), edge_fact_typed(#int)],
+    span,
+  );
+  (sel_res[0] with { builder = th.b }, th.vals[1] else #outOfBounds -> one.val)
+}
+
+/// Emits `revolve_min_reps(n: Int, c: Int) -> Int`: smallest `r >= 0` with `beta(c, r) >= n`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [beta_fn]: previously emitted `revolve_beta` `FuncId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, min_reps_fid)`.
+local emit_revolve_min_reps_fn(st: VjpState, beta_fn: int, span: Span) -> (VjpState, int) {
+  sn = vjp_fresh_helper_sym(st);
+  specs = [param_spec_typed(#none, #int), param_spec_typed(#none, #int)];
+  fo = vb_begin_function(sn[0].builder, sn[1], specs, false, span);
+  p0 = fo.params[0] else #outOfBounds -> 0;
+  p1 = fo.params[1] else #outOfBounds -> 0;
+  k1 = vb_emit_const_ty(fo.b, fo.body, #int(1), #int, span);
+  le1 = vb_emit_prim_ty(k1.b, fo.body, #le, [p0, k1.val], #bool, span);
+
+  rz = vb_create_region(le1.b, #gammaBranch, specs);
+  z0 = vb_emit_const_ty(rz.b, rz.rid, #int(0), #int, span);
+  b1 = vb_set_region_results(z0.b, rz.rid, [z0.val]);
+
+  rs = vb_create_region(b1, #gammaBranch, specs);
+  tb_specs = [param_spec_typed(#none, #int), param_spec_typed(#none, #int), param_spec_typed(#none, #int)];
+  r_tb = vb_create_region(rs.b, #thetaBody, tb_specs);
+  tp0 = r_tb.params[0] else #outOfBounds -> 0;
+  tp1 = r_tb.params[1] else #outOfBounds -> 0;
+  tp2 = r_tb.params[2] else #outOfBounds -> 0;
+  bv = vb_emit_apply(r_tb.b, r_tb.rid, #direct(beta_fn), [tp2, tp0], [edge_fact_typed(#int)], span);
+  need = vb_emit_prim_ty(bv.b, r_tb.rid, #lt, [bv.vals[0] else #outOfBounds -> 0, tp1], #bool, span);
+  t1 = vb_emit_const_ty(need.b, r_tb.rid, #int(1), #int, span);
+  r_inc = vb_emit_prim_ty(t1.b, r_tb.rid, #add, [tp0, t1.val], #int, span);
+  sel_r = emit_select_int(sn[0] with { builder = r_inc.b }, r_tb.rid, need.val, r_inc.val, tp0, span);
+  b2 = vb_set_region_results(sel_r[0].builder, r_tb.rid, [need.val, sel_r[1], tp1, tp2]);
+  r0 = vb_emit_const_ty(b2, rs.rid, #int(1), #int, span);
+  th = vb_emit_theta(
+    r0.b,
+    rs.rid,
+    r_tb.rid,
+    [r0.val, rs.params[0] else #outOfBounds -> 0, rs.params[1] else #outOfBounds -> 0],
+    [edge_fact_typed(#int), edge_fact_typed(#int), edge_fact_typed(#int)],
+    span,
+  );
+  b3 = vb_set_region_results(th.b, rs.rid, [th.vals[0] else #outOfBounds -> 0]);
+  g = vb_emit_gamma(b3, fo.body, le1.val, [p0, p1], [rs.rid, rz.rid], [edge_fact_typed(#int)], span);
+  b4 = vb_set_region_results(g.b, fo.body, [g.vals[0] else #outOfBounds -> 0]);
+  (sel_r[0] with { builder = b4 }, fo.fid)
+}
+
+/// Emits `revolve_delta(n: Int, c: Int) -> Int`: optimal Griewank-Walther split in `[1, n - 1]`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [beta_fn]: `revolve_beta` `FuncId`.
+/// - [min_reps_fn]: `revolve_min_reps` `FuncId`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, delta_fid)`.
+local emit_revolve_delta_fn(st: VjpState, beta_fn: int, min_reps_fn: int, span: Span) -> (VjpState, int) {
+  sn = vjp_fresh_helper_sym(st);
+  specs = [param_spec_typed(#none, #int), param_spec_typed(#none, #int)];
+  fo = vb_begin_function(sn[0].builder, sn[1], specs, false, span);
+  n = fo.params[0] else #outOfBounds -> 0;
+  c = fo.params[1] else #outOfBounds -> 0;
+  k0 = vb_emit_const_ty(fo.b, fo.body, #int(0), #int, span);
+  k1 = vb_emit_const_ty(k0.b, fo.body, #int(1), #int, span);
+  k2 = vb_emit_const_ty(k1.b, fo.body, #int(2), #int, span);
+  r_call = vb_emit_apply(k2.b, fo.body, #direct(min_reps_fn), [n, c], [edge_fact_typed(#int)], span);
+  r = r_call.vals[0] else #outOfBounds -> 0;
+  r_ge_2 = vb_emit_prim_ty(r_call.b, fo.body, #ge, [r, k2.val], #bool, span);
+  r_m2 = vb_emit_prim_ty(r_ge_2.b, fo.body, #sub, [r, k2.val], #int, span);
+  bl_call = vb_emit_apply(r_m2.b, fo.body, #direct(beta_fn), [c, r_m2.val], [edge_fact_typed(#int)], span);
+  s1 = emit_select_int(
+    sn[0] with { builder = bl_call.b },
+    fo.body,
+    r_ge_2.val,
+    bl_call.vals[0] else #outOfBounds -> 0,
+    k0.val,
+    span,
+  );
+  cm1 = vb_emit_prim_ty(s1[0].builder, fo.body, #sub, [c, k1.val], #int, span);
+  br_call = vb_emit_apply(cm1.b, fo.body, #direct(beta_fn), [cm1.val, r], [edge_fact_typed(#int)], span);
+  lo2 = vb_emit_prim_ty(br_call.b, fo.body, #sub, [n, br_call.vals[0] else #outOfBounds -> 0], #int, span);
+  gt12 = vb_emit_prim_ty(lo2.b, fo.body, #gt, [s1[1], lo2.val], #bool, span);
+  s2 = emit_select_int(s1[0] with { builder = gt12.b }, fo.body, gt12.val, s1[1], lo2.val, span);
+  lt1 = vb_emit_prim_ty(s2[0].builder, fo.body, #lt, [s2[1], k1.val], #bool, span);
+  s3 = emit_select_int(s2[0] with { builder = lt1.b }, fo.body, lt1.val, k1.val, s2[1], span);
+  max_d = vb_emit_prim_ty(s3[0].builder, fo.body, #sub, [n, k1.val], #int, span);
+  too_hi = vb_emit_prim_ty(max_d.b, fo.body, #gt, [s3[1], max_d.val], #bool, span);
+  s4 = emit_select_int(s3[0] with { builder = too_hi.b }, fo.body, too_hi.val, max_d.val, s3[1], span);
+  b_fin = vb_set_region_results(s4[0].builder, fo.body, [s4[1]]);
+  (s4[0] with { builder = b_fin }, fo.fid)
+}
+
+/// Emits `if cond { when_true } else { when_false }` over `Int` using a 2-arm `Gamma`.
+///
+/// ## Params
+/// - [st]: active [VjpState].
+/// - [parent]: enclosing `RegionId`.
+/// - [cond]: boolean predicate `ValueId`.
+/// - [when_true]: integer `ValueId` returned when [cond] is `true`.
+/// - [when_false]: integer `ValueId` returned when [cond] is `false`.
+/// - [span]: source [Span].
+///
+/// ## Returns
+/// Pair `(updated_state, selected_int_val)`.
+emit_select_int(st: VjpState, parent: int, cond: int, when_true: int, when_false: int, span: Span) -> (
+  VjpState,
+  int,
+) {
+  specs = [param_spec_typed(#none, #int), param_spec_typed(#none, #int)];
+  rf = vb_create_region(st.builder, #gammaBranch, specs);
+  b1 = vb_set_region_results(rf.b, rf.rid, [rf.params[0] else #outOfBounds -> 0]);
+  rt = vb_create_region(b1, #gammaBranch, specs);
+  b2 = vb_set_region_results(rt.b, rt.rid, [rt.params[1] else #outOfBounds -> 0]);
+  g = vb_emit_gamma(
+    b2,
+    parent,
+    cond,
+    [when_false, when_true],
+    [rf.rid, rt.rid],
+    [edge_fact_typed(#int)],
+    span,
+  );
+  (st with { builder = g.b }, g.vals[0] else #outOfBounds -> when_false)
+}

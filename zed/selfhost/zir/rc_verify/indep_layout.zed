@@ -1,0 +1,337 @@
+//! Independent heap-layout derivation and reuse cross-checking for the RC verifier, mirroring
+//! `crates/zed-zir/src/rc_verify/indep_layout.rs`.
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify/indep_layout.rs
+//!
+//! Layouts come straight from raw node constructors and edge-fact types, without calling the planner's
+//! `infer_value_layouts` or `alloc_layout`. A `TryReuse` is rejected when its source layout as assumed by the
+//! planner differs from this derivation, or when the target's output edge fact contradicts the target's
+//! allocation layout. As in the planner port, the Rust map `ValueId -> Option<ReuseLayout>` is a
+//! `Map(int, ReuseLayout)` in which an absent key means "no known layout".
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.ir.{
+  ValueOrigin,
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_key};
+
+import zir.rc_verify.indep_alloc.{
+  edge_fact_allows_layout,
+  edge_fact_layout,
+  indep_alloc_layout,
+  is_range_ctor,
+};
+
+import zir.rc_verify.base.{RcCheck, reuse_err};
+
+import zir.rc_verify.indep_liveness.{IndepLiveness, indep_region_postorder};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Returns the edge-fact-verified layout of [vid] without forwarding (Rust `direct_verified_layout`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [vid]: Value.
+/// - [origin]: Producer of [vid].
+///
+/// ## Returns
+/// The layout, or `#none` when unknown or contradicted by the fact.
+local direct_verified_layout(m: ZirModule, vid: ValueId, origin: ValueOrigin) -> #some(ReuseLayout)
+  | #none = match zir_edge_fact(m, vid) {
+  #none -> #none,
+  #some(fact) -> if !edge_fact_needs_rc(fact) { #none } else {
+    match origin {
+      #nodeOutput(node, 0) -> match indep_alloc_layout(m, node) {
+        // The producer's layout must agree with the fact, or the value gets no layout.
+        #some(l) -> if edge_fact_allows_layout(fact, l) then #some(l) else #none,
+        #none -> if is_range_ctor(m, node) then #none else edge_fact_layout(fact),
+      },
+      _ -> edge_fact_layout(fact),
+    }
+  },
+};
+
+/// Records [layout] for [vid] when it has none and its fact admits it (Rust `fill_verified_if_unknown`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [layouts]: Current layouts.
+/// - [vid]: Forwarded param.
+/// - [layout]: Candidate layout.
+///
+/// ## Returns
+/// The updated layouts.
+local fill_verified_if_unknown(
+  m: ZirModule,
+  layouts: Map(int, ReuseLayout),
+  vid: ValueId,
+  layout: ReuseLayout,
+) -> Map(int, ReuseLayout) {
+  admits = match zir_edge_fact(m, vid) {
+    #some(fact) -> edge_fact_allows_layout(fact, layout),
+    #none -> false,
+  };
+  if !layouts.contains(vid) && admits then layouts.set(vid, layout) else layouts
+}
+
+/// Returns an integer key for an optional layout, `-1` when absent.
+///
+/// ## Params
+/// - [layouts]: Layout map.
+/// - [vid]: Value.
+///
+/// ## Returns
+/// The key.
+local layout_key_of(layouts: Map(int, ReuseLayout), vid: ValueId) -> int = match layouts.get(vid) {
+  #notFound -> -1,
+  l -> reuse_layout_key(l),
+};
+
+/// Forwards known `Gamma` input layouts to the matching param of every branch.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [inputs]: `Gamma` inputs; input 0 is the selector.
+/// - [brs]: Branch regions.
+/// - [layouts]: Current layouts.
+///
+/// ## Returns
+/// The updated layouts.
+local propagate_gamma(
+  m: ZirModule,
+  inputs: [ValueId],
+  brs: [RegionId],
+  layouts: Map(int, ReuseLayout),
+) -> Map(int, ReuseLayout) = loop slot {
+  initial lay = layouts;
+  while slot + 1 < inputs.len;
+  lay' = match lay.get(get_int(inputs, slot + 1, -1)) {
+    #notFound -> lay,
+    layout -> loop b {
+      initial cur = lay;
+      while b < brs.len;
+      empty_p: [ValueId] = [];
+      params = match m.regions[get_int(brs, b, -1)] { #outOfBounds -> empty_p, r -> r.params };
+      // A branch without param `slot` is skipped.
+      if slot < params.len {
+        cur' = fill_verified_if_unknown(m, cur, get_int(params, slot, -1), layout);
+      };
+      cur
+    },
+  };
+  lay
+};
+
+/// Forwards `Theta` init layouts to body params whose layout survives the loop.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [inputs]: Loop inits.
+/// - [params]: Body params.
+/// - [results]: Body results; result `slot + 1` is the next value of param `slot`.
+/// - [layouts]: Current layouts.
+///
+/// ## Returns
+/// The updated layouts.
+local propagate_theta(
+  m: ZirModule,
+  inputs: [ValueId],
+  params: [ValueId],
+  results: [ValueId],
+  layouts: Map(int, ReuseLayout),
+) -> Map(int, ReuseLayout) = loop slot {
+  initial lay = layouts;
+  while slot < inputs.len;
+  init = get_int(inputs, slot, -1);
+  lay' = match lay.get(init) {
+    #notFound -> lay,
+    init_layout -> if slot < params.len && slot + 1 < results.len {
+      param = get_int(params, slot, -1);
+      next = get_int(results, slot + 1, -1);
+      // Pass-through, or a next value with the same layout, keeps the init layout.
+      keeps = next == param || layout_key_of(lay, next) == reuse_layout_key(init_layout);
+      if keeps then fill_verified_if_unknown(m, lay, param, init_layout) else lay
+    } else { lay },
+  };
+  lay
+};
+
+/// Forwards known layouts from [nid] into its child region params (Rust `propagate_verified_child_layouts`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [nid]: Node.
+/// - [layouts]: Current layouts.
+///
+/// ## Returns
+/// The updated layouts.
+local propagate_verified_child_layouts(m: ZirModule, nid: NodeId, layouts: Map(int, ReuseLayout)) -> Map(
+  int,
+  ReuseLayout,
+) {
+  empty_v: [ValueId] = [];
+  inputs = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+  match m.nodes[nid] {
+    #outOfBounds -> layouts,
+    nd -> match nd.kind {
+      #gamma(span) -> {
+        brs = match zir_region_pool_slice(m, span) { #some(xs) -> xs, #none -> empty_v };
+        propagate_gamma(m, inputs, brs, layouts)
+      },
+      #theta(body) -> match m.regions[body] {
+        #outOfBounds -> layouts,
+        reg -> propagate_theta(m, inputs, reg.params, reg.results, layouts),
+      },
+      _ -> layouts,
+    },
+  }
+}
+
+/// Computes edge-fact-verified layouts for every value (Rust `compute_independent_layouts`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [live]: Independent liveness supplying the region postorder.
+///
+/// ## Returns
+/// `ValueId -> ReuseLayout`; values with no verified layout are absent.
+compute_independent_layouts(m: ZirModule, live: IndepLiveness) -> Map(int, ReuseLayout) {
+  direct = loop vid {
+    initial acc: Map(int, ReuseLayout) = Map();
+    while vid < m.values.len;
+    acc' = match m.values[vid] {
+      #outOfBounds -> acc,
+      vd -> match direct_verified_layout(m, vid, vd.origin) { #some(l) -> acc.set(vid, l), #none -> acc },
+    };
+    acc
+  };
+  // Reverse postorder visits parents first, so forwarded layouts reach nested params.
+  order = indep_region_postorder(live);
+  loop k {
+    initial lay = direct;
+    while k < order.len;
+    empty_n: [NodeId] = [];
+    nodes = match m.regions[get_int(order, order.len - 1 - k, -1)] { #outOfBounds -> empty_n, r -> r.nodes };
+    lay' = loop j {
+      initial cur = lay;
+      while j < nodes.len;
+      cur' = propagate_verified_child_layouts(m, get_int(nodes, j, -1), cur);
+      cur
+    };
+    lay
+  }
+}
+
+/// Checks the `TryReuse` ops scheduled before node [nid].
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [indep]: Independent layouts.
+/// - [assumed]: Planner layouts.
+/// - [rid]: Region of [nid].
+/// - [nid]: Node.
+///
+/// ## Returns
+/// `#ok`, or the first rejected op.
+local check_node_reuse(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  indep: Map(int, ReuseLayout),
+  assumed: Map(int, ReuseLayout),
+  rid: RegionId,
+  nid: NodeId,
+) -> RcCheck {
+  empty_ops: [RcOp] = [];
+  pre = match rc_plan_node(plan, nid) { #some(n) -> n.pre, #none -> empty_ops };
+  loop i {
+    initial res: RcCheck = #ok;
+    while i < pre.len && match res { #ok -> true, #err(_) -> false };
+    res' = match pre[i] {
+      #outOfBounds -> res,
+      op -> match op {
+        #tryReuse(from, target_node) -> if layout_key_of(assumed, from) != layout_key_of(indep, from) {
+          #err(
+            reuse_err(
+              rid,
+              target_node,
+              from,
+              "assumed source layout disagrees with independent layout verification",
+            ),
+          )
+        } else {
+          // The target's first output fact must admit the target's own allocation layout.
+          out_fact = match zir_node_outputs(m, target_node) {
+            #some(outs) -> zir_edge_fact(m, get_int(outs, 0, -1)),
+            #none -> #none,
+          };
+          ok = match (indep_alloc_layout(m, target_node), out_fact) {
+            (#some(tl), #some(fact)) -> edge_fact_allows_layout(fact, tl),
+            _ -> false,
+          };
+          if ok { res } else {
+            #err(
+              reuse_err(
+                rid,
+                target_node,
+                from,
+                "target output EdgeFact contradicts target allocation layout",
+              ),
+            )
+          }
+        },
+        _ -> res,
+      },
+    };
+    res
+  }
+}
+
+/// Cross-checks every `TryReuse` against independent layouts and the target edge fact (Rust
+/// `cross_check_reuse_layouts`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [plan]: RC plan.
+/// - [indep]: Independent layouts.
+/// - [assumed]: Planner layouts.
+///
+/// ## Returns
+/// `#ok`, or the first rejected op in region-id then node order.
+///
+/// ## Fails
+/// - `#invalidReuse`: Source layouts disagree, or the target fact contradicts its allocation layout.
+cross_check_reuse_layouts(
+  m: ZirModule,
+  plan: ModuleRcPlan,
+  indep: Map(int, ReuseLayout),
+  assumed: Map(int, ReuseLayout),
+) -> RcCheck {
+  loop rid {
+    initial res: RcCheck = #ok;
+    while rid < plan.regions.len && match res { #ok -> true, #err(_) -> false };
+    order: [NodeId] = match rc_plan_region(plan, rid) { #none -> [], #some(rp) -> rp.node_order };
+    res' = loop j {
+      initial r: RcCheck = #ok;
+      while j < order.len && match r { #ok -> true, #err(_) -> false };
+      r' = check_node_reuse(m, plan, indep, assumed, rid, get_int(order, j, -1));
+      r
+    };
+    res
+  }
+}

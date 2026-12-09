@@ -1,0 +1,399 @@
+//! Leaf VM runtime values, sorted map helpers, bijective atom registry (`InterpAtomMap`), and lowered overlay
+//! closure descriptor (`zed/selfhost/zir/patch_interp/types.zed`).
+//!
+//! Mirrors `VmVal` from `crates/zed-zir/src/patch_interp.rs` and `InterpAtomMap`, `LoweredFnOverlayExec`,
+//! `eval_val_to_vm`, and `vm_to_eval_val` from `crates/zed-zir/src/patch_interp/fn_vm.rs` 1-to-1 in a
+//! strictly acyclic leaf module shared across `patch_interp` and `patch_eval/fn_overlay`.
+//!
+//! Mirrors: crates/zed-zir/src/patch_interp.rs, crates/zed-zir/src/patch_interp/fn_vm.rs
+
+import zir.ir.{ZirModule};
+
+import zir.patch_eval.val.{PatchEvalAtoms, PatchEvalVal, patch_eval_atom_overflow};
+
+import zir.patch_lower.types.{CustomAtomEntry, PatchLoweredIr};
+
+import intern.interner.{sym_id};
+
+import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
+
+/// Ascending key-value entry inside a VM runtime map (`BTreeMap<i64, VmVal>`).
+///
+/// ## Fields
+/// - [key]: signed integer map key (strictly ascending across the array).
+/// - [val]: mapped [VmVal].
+struct VmMapEntry { key: int, val: VmVal }
+
+/// Host-provided base function carrier with guarded divergent keys.
+///
+/// ## Fields
+/// - [base]: ascending sorted base function table.
+/// - [divergent_keys]: ascending sorted keys that must error if forced.
+/// - [dummy_atom]: default `SymId` paired with `false` on absent keys.
+struct VmHostBaseFn { base: [VmMapEntry], divergent_keys: [int], dummy_atom: int }
+
+/// Runtime closure value produced by evaluating a `NodeKind::Lambda` node.
+///
+/// ## Fields
+/// - [body]: lambda body `RegionId`.
+/// - [param_count]: explicit call parameter count excluding captures.
+/// - [captures]: captured values appended after call arguments on invocation.
+struct VmClosure { body: int, param_count: int, captures: [VmVal] }
+
+/// Dynamic runtime value carried across SSA edges in the iterative patch VM.
+///
+/// ## Variants
+/// - [#intVal]: signed 64-bit integer scalar.
+/// - [#boolVal]: boolean scalar.
+/// - [#atomVal]: interned atom `SymId`.
+/// - [#tupleVal]: ordered tuple of [VmVal] elements.
+/// - [#arrayVal]: dense array of [VmVal] elements.
+/// - [#mapVal]: sorted ascending `[VmMapEntry]` map.
+/// - [#hostBaseFn]: host-backed base function table with divergent-key set.
+/// - [#closure]: lowered RVSDG lambda closure.
+type VmVal = #intVal(int)
+  | #boolVal(bool)
+  | #atomVal(int)
+  | #tupleVal([VmVal])
+  | #arrayVal([VmVal])
+  | #mapVal([VmMapEntry])
+  | #hostBaseFn(VmHostBaseFn)
+  | #closure(VmClosure);
+
+/// Optional [VmVal] stored in the VM's dense SSA value table.
+///
+/// ## Variants
+/// - [#none]: SSA edge has not been assigned yet.
+/// - [#some]: assigned runtime [VmVal].
+type OptVmVal = #none | #some(VmVal);
+
+/// Result wrapping a single [VmVal] or a runtime `PatchPlanError`.
+///
+/// ## Variants
+/// - [#ok]: evaluated [VmVal].
+/// - [#err]: VM runtime error.
+type VmValRes = #ok(VmVal) | #err(PatchPlanError);
+
+/// Result wrapping an array of [VmVal]s or a runtime `PatchPlanError`.
+///
+/// ## Variants
+/// - [#ok]: evaluated `[VmVal]` slice.
+/// - [#err]: VM runtime error.
+type VmValsRes = #ok([VmVal]) | #err(PatchPlanError);
+
+/// Result wrapping a decoded `PatchEvalVal` or a runtime `PatchPlanError`.
+///
+/// ## Variants
+/// - [#ok]: decoded scalar or atom `PatchEvalVal`.
+/// - [#err]: VM decode error.
+type EvalValRes = #ok(PatchEvalVal) | #err(PatchPlanError);
+
+/// Bijective registry mapping `PatchEvalVal::Atom(id)` IDs to ZIR `SymId`s.
+///
+/// Reserves fresh `SymId`s above `max(max_sym + 1, 0x4000_0000)` so user atoms never collide with interned
+/// module symbols.
+///
+/// ## Fields
+/// - [id_to_sym]: `atom_id -> SymId` hash map.
+/// - [sym_to_id]: `SymId -> atom_id` hash map.
+/// - [overflow_sym]: interned `SymId` for arithmetic overflow (`PATCH_EVAL_ATOM_OVERFLOW`).
+/// - [next_fresh_sym]: next unused `SymId` candidate (clamped at `u32::MAX`).
+struct InterpAtomMap {
+  id_to_sym: int ->? int,
+  sym_to_id: int ->? int,
+  overflow_sym: int,
+  next_fresh_sym: int,
+}
+
+/// Captured ZIR closure execution state backing a ZIR-evaluated function overlay.
+///
+/// ## Fields
+/// - [module]: lowered `ZirModule` owning [closure_body].
+/// - [closure_body]: lambda body `RegionId` returning `(Bool, val)`.
+/// - [param_count]: declared call parameter count (must be `1`).
+/// - [captures]: captured [VmVal] environment values.
+/// - [atom_map]: bijective [InterpAtomMap] for decoding returned atoms.
+struct LoweredFnOverlayExec {
+  module: ZirModule,
+  closure_body: int,
+  param_count: int,
+  captures: [VmVal],
+  atom_map: InterpAtomMap,
+}
+
+/// Optional [LoweredFnOverlayExec] attached to a ZIR-backed function overlay.
+///
+/// ## Variants
+/// - [#none]: reference-evaluated overlay without ZIR closure backing.
+/// - [#some]: lowered ZIR closure execution payload.
+type OptLoweredFnExec = #none | #some(LoweredFnOverlayExec);
+
+/// Returns a sentinel [VmVal] (`#intVal(0)`) for unreachable bounds fallbacks.
+vm_val_sentinel() -> VmVal = #intVal(0);
+
+/// Returns a sentinel [VmMapEntry] for unreachable bounds fallbacks.
+local vm_map_entry_sentinel() -> VmMapEntry = VmMapEntry(key: 0, val: #intVal(0));
+
+/// Returns a sentinel [CustomAtomEntry] for unreachable bounds fallbacks.
+local custom_atom_entry_sentinel() -> CustomAtomEntry = CustomAtomEntry(atom_id: 0, sym: sym_id(0));
+
+/// Performs saturating `u32` increment matching Rust `u32::saturating_add(1)`.
+local sat_u32_inc(v: int) -> int = if v < 4294967295 then v + 1 else 4294967295;
+
+/// Finds the lower-bound index for [key] inside sorted `[VmMapEntry]` array [entries].
+///
+/// ## Params
+/// - [entries]: ascending sorted [VmMapEntry] array.
+/// - [key]: lookup integer key.
+///
+/// ## Returns
+/// Smallest index `i` with `entries[i].key >= key`, or `entries.len`.
+local vm_map_lower_bound(entries: [VmMapEntry], key: int) -> int = loop {
+  initial .lo = 0;
+  initial hi = entries.len;
+  while lo < hi;
+  // Standard overflow-free binary search midpoint.
+  mid = lo + (hi - lo) div 2;
+  mk = (entries[mid] else #outOfBounds -> vm_map_entry_sentinel()).key;
+  if mk < key {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.lo;
+
+/// Returns `true` iff [key] exists in sorted ascending map [entries] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [entries]: ascending sorted [VmMapEntry] array.
+/// - [key]: lookup integer key.
+///
+/// ## Returns
+/// `true` on key hit, `false` otherwise.
+vm_map_contains(entries: [VmMapEntry], key: int) -> bool {
+  pos = vm_map_lower_bound(entries, key);
+  pos < entries.len && (entries[pos] else #outOfBounds -> vm_map_entry_sentinel()).key == key
+}
+
+/// Looks up [key] in sorted ascending map [entries] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [entries]: ascending sorted [VmMapEntry] array.
+/// - [key]: lookup integer key.
+///
+/// ## Returns
+/// `#some(val)` on hit, or `#none` when absent.
+vm_map_get(entries: [VmMapEntry], key: int) -> OptVmVal {
+  pos = vm_map_lower_bound(entries, key);
+  if pos < entries.len {
+    cur = entries[pos] else #outOfBounds -> vm_map_entry_sentinel();
+    if cur.key == key then #some(cur.val) else #none
+  } else { #none }
+}
+
+/// Inserts or replaces `(key, val)` in sorted ascending map [entries].
+///
+/// ## Params
+/// - [entries]: ascending sorted [VmMapEntry] array.
+/// - [key]: integer key.
+/// - [val]: value to bind.
+///
+/// ## Returns
+/// Updated sorted ascending `[VmMapEntry]` array.
+vm_map_insert(entries: [VmMapEntry], key: int, val: VmVal) -> [VmMapEntry] {
+  pos = vm_map_lower_bound(entries, key);
+  if pos < entries.len && (entries[pos] else #outOfBounds -> vm_map_entry_sentinel()).key == key {
+    // In-place replacement keeps `entries` linear when unshared.
+    entries.set(pos, VmMapEntry(key:, val:)) else #outOfBounds -> []
+  } else if pos == entries.len {
+    // Appending past the largest key is O(1), so ascending-key build loops stay linear.
+    entries.push(VmMapEntry(key:, val:))
+  } else {
+    // Splice new entry at `pos` while maintaining strict ascending key order.
+    loop i {
+      initial .out: [VmMapEntry] = [];
+      while i < entries.len + 1;
+      item = if i < pos then (entries[i] else #outOfBounds -> vm_map_entry_sentinel()) else if i
+        == pos then VmMapEntry(key:, val:) else (entries[i - 1] else #outOfBounds -> vm_map_entry_sentinel());
+      out' = out.push(item);
+    }.out
+  }
+}
+
+/// Removes [key] from sorted ascending map [entries] if present.
+///
+/// ## Params
+/// - [entries]: ascending sorted [VmMapEntry] array.
+/// - [key]: key to remove.
+///
+/// ## Returns
+/// Updated sorted ascending `[VmMapEntry]` array.
+vm_map_remove(entries: [VmMapEntry], key: int) -> [VmMapEntry] {
+  pos = vm_map_lower_bound(entries, key);
+  if pos < entries.len && (entries[pos] else #outOfBounds -> vm_map_entry_sentinel()).key == key {
+    // Rebuild without index `pos` to preserve compact ascending order.
+    loop i {
+      initial .out: [VmMapEntry] = [];
+      while i < entries.len;
+      if i != pos {
+        out' = out.push(entries[i] else #outOfBounds -> vm_map_entry_sentinel());
+      };
+    }.out
+  } else { entries }
+}
+
+/// Returns the larger of [a] and [b].
+local max_int(a: int, b: int) -> int = if a > b then a else b;
+
+/// Inserts `(key, val)` into [m] only when [key] is absent (Rust `entry().or_insert`).
+///
+/// ## Params
+/// - [m]: integer hash map.
+/// - [key]: target key.
+/// - [val]: value to insert.
+///
+/// ## Returns
+/// Updated map.
+local atom_map_or_insert(m: int ->? int, key: int, val: int) -> int ->? int = if m.contains(
+  key,
+) then m else m.set(key, val);
+
+/// Seeds a bidirectional `(id, sym)` binding only when absent in each direction.
+///
+/// ## Params
+/// - [map]: active [InterpAtomMap].
+/// - [id]: external `PatchEvalVal::Atom` identifier.
+/// - [sym]: interned ZIR `SymId`.
+///
+/// ## Returns
+/// Updated [InterpAtomMap].
+local interp_atom_map_seed_pair(map: InterpAtomMap, id: int, sym: int) -> InterpAtomMap = map with {
+  id_to_sym = atom_map_or_insert(map.id_to_sym, id, sym),
+  sym_to_id = atom_map_or_insert(map.sym_to_id, sym, id),
+};
+
+/// Scans [lowered] and `module.consts` to compute the highest existing atom `SymId`.
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [lowered]: lowered patch bundle holding failure and custom atoms.
+///
+/// ## Returns
+/// Maximum existing atom `SymId` across failure atoms, custom atoms, and module constants.
+local max_existing_atom_sym(module: ZirModule, lowered: PatchLoweredIr) -> int {
+  // Start from the three canonical lowered failure atoms.
+  m0 = max_int(max_int(lowered.exists_atom.raw, lowered.missing_atom.raw), lowered.oob_atom.raw);
+  // Fold over all custom failure atoms registered in the lowered bundle.
+  m1 = loop i {
+    initial .cur = m0;
+    while i < lowered.custom_atoms.len;
+    entry = lowered.custom_atoms[i] else #outOfBounds -> custom_atom_entry_sentinel();
+    cur' = max_int(cur, entry.sym.raw);
+  }.cur;
+  // Fold over every pooled constant atom inside `module.consts`.
+  loop i {
+    initial .cur = m1;
+    while i < module.consts.len;
+    cv = module.consts[i] else #outOfBounds -> #unit;
+    cur' = match cv { #atom(sym) -> max_int(cur, sym.raw), _ -> cur };
+  }.cur
+}
+
+/// Initializes an [InterpAtomMap] seeded with lowered failure, custom, and overflow atoms.
+///
+/// Mirrors `InterpAtomMap::new` in `crates/zed-zir/src/patch_interp/fn_vm.rs` 1-to-1.
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [lowered]: lowered patch bundle.
+/// - [atoms]: caller-configured external failure atom IDs.
+///
+/// ## Returns
+/// Seeded [InterpAtomMap] with `overflow_sym` interned.
+interp_atom_map_new(module: ZirModule, lowered: PatchLoweredIr, atoms: PatchEvalAtoms) -> InterpAtomMap {
+  max_sym = max_existing_atom_sym(module, lowered);
+  // Fresh user-atom symbols start strictly above `max_sym` and at least `0x4000_0000`.
+  fresh0 = max_int(sat_u32_inc(max_sym), 1073741824);
+  base = InterpAtomMap(id_to_sym: Map(), sym_to_id: Map(), overflow_sym: 0, next_fresh_sym: fresh0);
+  // Seed canonical `#exists`, `#missing`, `#outOfBounds` mappings first.
+  s1 = interp_atom_map_seed_pair(base, atoms.exists, lowered.exists_atom.raw);
+  s2 = interp_atom_map_seed_pair(s1, atoms.missing, lowered.missing_atom.raw);
+  s3 = interp_atom_map_seed_pair(s2, atoms.out_of_bounds, lowered.oob_atom.raw);
+  // Seed every custom failure atom emitted during lowering.
+  seeded = loop i {
+    initial .cur = s3;
+    while i < lowered.custom_atoms.len;
+    entry = lowered.custom_atoms[i] else #outOfBounds -> custom_atom_entry_sentinel();
+    cur' = interp_atom_map_seed_pair(cur, entry.atom_id, entry.sym.raw);
+  }.cur;
+  // Intern the arithmetic overflow atom and cache its assigned `SymId`.
+  res = interp_atom_map_intern_atom_id(seeded, patch_eval_atom_overflow());
+  res[0] with { overflow_sym = res[1] }
+}
+
+/// Interns external atom [id] in [map], allocating a fresh `SymId` when absent.
+///
+/// ## Params
+/// - [map]: active [InterpAtomMap].
+/// - [id]: external `PatchEvalVal::Atom` identifier.
+///
+/// ## Returns
+/// Pair `(updated_map, sym_id)`.
+interp_atom_map_intern_atom_id(map: InterpAtomMap, id: int) -> (InterpAtomMap, int) = match map.id_to_sym.get(
+  id,
+) {
+  #notFound -> {
+    sym = map.next_fresh_sym;
+    next_map = InterpAtomMap(
+      id_to_sym: map.id_to_sym.set(id, sym),
+      sym_to_id: map.sym_to_id.set(sym, id),
+      overflow_sym: map.overflow_sym,
+      next_fresh_sym: sat_u32_inc(sym),
+    );
+    (next_map, sym)
+  },
+  sym -> (map, sym),
+};
+
+/// Resolves ZIR atom [sym] back to its external `PatchEvalVal::Atom` ID, defaulting to [sym].
+///
+/// ## Params
+/// - [map]: active [InterpAtomMap].
+/// - [sym]: interned ZIR `SymId`.
+///
+/// ## Returns
+/// Mapped external atom ID or raw [sym] if unregistered.
+interp_atom_map_resolve_sym(map: InterpAtomMap, sym: int) -> int = match map.sym_to_id.get(sym) {
+  #notFound -> sym,
+  id -> id,
+};
+
+/// Encodes a scalar `PatchEvalVal` into a [VmVal], interning atoms in [atom_map].
+///
+/// ## Params
+/// - [v]: source `PatchEvalVal`.
+/// - [atom_map]: active [InterpAtomMap].
+///
+/// ## Returns
+/// Pair `(updated_atom_map, vm_val)`.
+eval_val_to_vm(v: PatchEvalVal, atom_map: InterpAtomMap) -> (InterpAtomMap, VmVal) = match v {
+  #intVal(n) -> (atom_map, #intVal(n)),
+  #atomVal(id) -> {
+    res = interp_atom_map_intern_atom_id(atom_map, id);
+    (res[0], #atomVal(res[1]))
+  },
+};
+
+/// Decodes a scalar or atom [VmVal] back into a `PatchEvalVal`.
+///
+/// ## Params
+/// - [v]: VM output value.
+/// - [atom_map]: active [InterpAtomMap].
+///
+/// ## Returns
+/// `#ok(PatchEvalVal)` for `#intVal` / `#atomVal`, or `#err(#eval(...))` otherwise.
+vm_to_eval_val(v: VmVal, atom_map: InterpAtomMap) -> EvalValRes = match v {
+  #intVal(n) -> #ok(#intVal(n)),
+  #atomVal(sym) -> #ok(#atomVal(interp_atom_map_resolve_sym(atom_map, sym))),
+  _ -> #err(patch_eval_err("expected Int or Atom value in lowered patch VM output")),
+};

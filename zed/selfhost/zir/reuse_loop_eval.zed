@@ -1,0 +1,242 @@
+//! Value-Hole constructor reuse and its iterative reference evaluator. The output tail is an open hole until
+//! the next kept cell arrives. Each traversal is linear in visited cells.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_eval.rs
+
+import zir.reuse_loop_eval_types.{
+  ValueHoleNode,
+  ValueHoleProgram,
+  ValueHoleOp,
+  ValueHoleEvalStats,
+  ValueHoleEvalResult,
+};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import zir.bytes.{wrapping_i64};
+
+/// Applies one rewrite to a cell payload.
+///
+/// ## Params
+/// - [op]: Transformation.
+/// - [x]: Input payload.
+///
+/// ## Returns
+/// Kept value, skip or failure atom identifier.
+local apply_op(op: ValueHoleOp, x: int) -> #keep(int) | #skip | #fail(int) = match op {
+  #mapAffine(k, b) -> #keep(wrapping_i64(k * x + b)),
+  #filterAtLeast(t) -> if x >= t then #keep(x) else #skip,
+  #mapFallible(b, t, atom) -> if x == t then #fail(atom) else #keep(wrapping_i64(x + b)),
+};
+
+/// Duplicates a reference while preserving the frame sentinel.
+///
+/// ## Params
+/// - [rc]: Previous header.
+///
+/// ## Returns
+/// Saturating signed reference count.
+local frame_safe_dup(rc: int) -> int = if rc == -1 || rc == I64_MAX then rc else rc + 1;
+
+/// Drops a reference while preserving the frame sentinel.
+///
+/// ## Params
+/// - [rc]: Previous header.
+///
+/// ## Returns
+/// Saturating signed reference count.
+local frame_safe_drop(rc: int) -> int = if rc == -1 || rc == I64_MIN then rc else rc - 1;
+
+/// Records the callback allocation and checks its reference-count behavior.
+///
+/// ## Params
+/// - [prog]: Program under evaluation.
+///
+/// ## Returns
+/// Initial counters for the constant-depth traversal.
+local init_frame_callable_stats(prog: ValueHoleProgram) -> ValueHoleEvalStats {
+  rc = if prog.frame_callable_step then -1 else 1;
+  dup = frame_safe_dup(rc);
+  // Reuse tests the duplicated header before Drop restores the original header.
+  ok = !prog.frame_callable_step || frame_safe_drop(dup) == -1 && dup != 1;
+  ValueHoleEvalStats(
+    heap_cell_allocs: 0,
+    closure_heap_allocs: if prog.frame_callable_step then 0 else 1,
+    in_place_reuses: 0,
+    max_stack_depth: 1,
+    live_objects: 0,
+    frame_sentinel_verified: ok,
+  )
+}
+
+/// Evaluates a rewrite with fresh constructor allocation on recursive return.
+///
+/// ## Params
+/// - [input]: Input payloads.
+/// - [prog]: Transformation and allocation policy.
+///
+/// ## Returns
+/// Outcome with logical stack depth and fresh allocation counts.
+eval_trmc_reference(input: [int], prog: ValueHoleProgram) -> ValueHoleEvalResult {
+  (pending, failure, depth) = loop i {
+    initial pending: [int] = [];
+    initial failure: #none | #some(int) = #none;
+    initial depth = 1;
+    while i < input.len && match failure { #none -> true, _ -> false };
+    action = apply_op(prog.op, input[i] else #outOfBounds -> 0);
+    // Constructors are allocated only after a successful descent.
+    pending' = match action { #keep(y) -> pending.push(y), _ -> pending };
+    failure' = match action { #fail(a) -> #some(a), _ -> #none };
+    depth' = i + 2;
+    (pending, failure, depth)
+  };
+  out: #ok([int]) | #err(int) = match failure { #some(a) -> #err(a), #none -> #ok(pending) };
+  n = match failure { #none -> pending.len, _ -> 0 };
+  ValueHoleEvalResult(
+    outcome: out,
+    stats: ValueHoleEvalStats(
+      heap_cell_allocs: n,
+      closure_heap_allocs: 1,
+      in_place_reuses: 0,
+      max_stack_depth: depth,
+      live_objects: 0,
+      frame_sentinel_verified: false,
+    ),
+  )
+}
+
+/// Reclaims a partially built chain in successor order.
+///
+/// ## Params
+/// - [cells]: Scratch arena.
+/// - [head]: First cell or minus one.
+/// - [unique]: Global unique-input flag used by Rust's allocation counters.
+///
+/// ## Returns
+/// Updated arena and number charged as newly freed cells.
+local drop_partial_chain(cells: [ValueHoleNode], head: int, unique: bool) -> (
+  [ValueHoleNode],
+  int,
+) = loop _walk {
+  initial arena: [ValueHoleNode] = cells;
+  initial cur = head;
+  initial freed = 0;
+  while cur >= 0 && cur < arena.len;
+  // Read the next pointer before clearing this cell's tail.
+  cell = arena[cur] else #outOfBounds -> ValueHoleNode(head: 0, tail: #none, rc: 0);
+  cur' = match cell.tail { #some(n) -> n, #none -> -1 };
+  arena' = arena.set(cur, cell with { rc = 0, tail = #none }) else #outOfBounds -> [];
+  freed' = if unique then freed else freed + 1;
+  (arena, freed)
+};
+
+/// Fills the current constructor or allocates a new open hole.
+///
+/// ## Params
+/// - [cells]: Scratch arena.
+/// - [idx]: Input cell index.
+/// - [reuse]: Whether static and dynamic uniqueness both hold.
+/// - [y]: Rewritten payload.
+///
+/// ## Returns
+/// Arena and index of the new output tail.
+local write_or_alloc_cell(cells: [ValueHoleNode], idx: int, reuse: bool, y: int) -> ([ValueHoleNode], int) {
+  node = ValueHoleNode(head: y, tail: #none, rc: 1);
+  if reuse { (cells.set(idx, node) else #outOfBounds -> [], idx) } else { (cells.push(node), cells.len) }
+}
+
+/// Executes a constructor chain without a native recursive call.
+///
+/// ## Params
+/// - [cells]: Initial arena.
+/// - [input_head]: First input node, or none.
+/// - [prog]: Rewrite and ownership flags.
+///
+/// ## Returns
+/// Resulting arena, output head or failure identifier, and statistics.
+eval_trmc_value_hole_in_place(
+  cells: [ValueHoleNode],
+  input_head: #some(int) | #none,
+  prog: ValueHoleProgram,
+) -> ([ValueHoleNode], #ok(#some(int) | #none) | #err(int), ValueHoleEvalStats) {
+  nil: ValueHoleNode = ValueHoleNode(head: 0, tail: #none, rc: 0);
+  (arena, first, fail, stats) = loop _walk {
+    initial arena: [ValueHoleNode] = cells;
+    initial cur = match input_head { #none -> -1, #some(n) -> n };
+    initial first = -1;
+    initial prev = -1;
+    initial fail = -1;
+    initial stats = init_frame_callable_stats(prog);
+    while cur >= 0 && cur < arena.len && fail < 0;
+    node = arena[cur] else #outOfBounds -> nil;
+    cur' = match node.tail { #none -> -1, #some(n) -> n };
+    reuse = prog.input_unique && node.rc == 1;
+    // Preserve the input successor before a unique overwrite clears the hole.
+    action = apply_op(prog.op, node.head);
+    (a, dst) = match action {
+      #keep(y) -> write_or_alloc_cell(arena, cur, reuse, y),
+      #skip -> (
+        if reuse then (arena.set(cur, node with { rc = 0, tail = #none }) else #outOfBounds -> []) else arena,
+        -1,
+      ),
+      #fail(_) -> (arena, -1),
+    };
+    updated: [ValueHoleNode] = a;
+    arena' = if prev >= 0 && dst >= 0 {
+      owner = updated[prev] else #outOfBounds -> nil;
+      updated.set(prev, owner with { tail = #some(dst) }) else #outOfBounds -> []
+    } else { a };
+    prev' = if dst >= 0 then dst else prev;
+    first' = if first < 0 && dst >= 0 then dst else first;
+    fail' = match action { #fail(atom) -> atom, _ -> -1 };
+    stats' = if dst < 0 { stats } else if reuse {
+      stats with { in_place_reuses = stats.in_place_reuses + 1 }
+    } else {
+      stats with { heap_cell_allocs = stats.heap_cell_allocs + 1, live_objects = stats.live_objects + 1 }
+    };
+    (arena, first, fail, stats)
+  };
+  if fail >= 0 {
+    (a, freed) = drop_partial_chain(arena, first, prog.input_unique);
+    (a, #err(fail), stats with { live_objects = max(0, stats.live_objects - freed) })
+  } else { (arena, #ok(if first < 0 then #none else #some(first)), stats) }
+}
+
+/// Materializes the output and tears down the completed chain.
+///
+/// ## Params
+/// - [cells]: Initial scratch arena.
+/// - [input_head]: Optional input root.
+/// - [prog]: Rewrite and ownership flags.
+///
+/// ## Returns
+/// Final scratch cells and observable execution result.
+eval_trmc_value_hole(cells: [ValueHoleNode], input_head: #some(int) | #none, prog: ValueHoleProgram) -> (
+  [ValueHoleNode],
+  ValueHoleEvalResult,
+) {
+  (arena, result, stats) = eval_trmc_value_hole_in_place(cells, input_head, prog);
+  match result {
+    #err(atom) -> (arena, ValueHoleEvalResult(outcome: #err(atom), stats:)),
+    #ok(head) -> {
+      first = match head { #none -> -1, #some(n) -> n };
+      payloads = loop _walk {
+        initial cur = first;
+        initial vals: [int] = [];
+        while cur >= 0;
+        cell = arena[cur] else #outOfBounds -> ValueHoleNode(head: 0, tail: #none, rc: 0);
+        vals' = vals.push(cell.head);
+        cur' = match cell.tail { #none -> -1, #some(n) -> n };
+        vals
+      };
+      (a, freed) = drop_partial_chain(arena, first, prog.input_unique);
+      (
+        a,
+        ValueHoleEvalResult(
+          outcome: #ok(payloads),
+          stats: stats with { live_objects = max(0, stats.live_objects - freed) },
+        ),
+      )
+    },
+  }
+}

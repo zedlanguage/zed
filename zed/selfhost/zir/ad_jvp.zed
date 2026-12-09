@@ -1,0 +1,132 @@
+//! Forward-mode automatic differentiation (`jvp`) dual-number RVSDG ZIR transformation
+//! (`zed/selfhost/zir/ad_jvp.zed`).
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp.rs 1-to-1: transforms any pure flat-arena [ZirModule] or rooted
+//! function subgraph in strictly iterative $O(V + E)$ time into dual-number RVSDG ZIR whose functions accept
+//! `(x_0..x_{m-1}, dx_0..dx_{m-1})` and return `(y, dy)` (packed as a 2-tuple for single-result functions, or
+//! `2r` outputs for multi-result regions).
+//!
+//! Normative properties enforced:
+//! - Differentiable scalar leaves: `#f64`, `#f32`, `#rat` (discrete values pass through unchanged with
+//!   `#unit` tangent).
+//! - Structural preservation across `Tuple`, `Record`, `Array`, `Gamma`, `Theta`, `Lambda`, `Apply`
+//!   (`#direct` and `#indirect`), and `ElseHandle`.
+//! - Normative `#notDifferentiable` kink handling on `Abs`, `min`, and `max` (preserving IEEE `NaN`
+//!   propagation without false kink reports).
+//! - Strict IEEE-754 default (`JvpMode::#strictIeee`) vs opt-in real-algebra zero-tangent folding
+//!   (`JvpMode::#reals`).
+//! - Unconditional rejection of port I/O (`#portCall`), linear `#state(port)` tokens, and non-pure
+//!   operations.
+
+import zir.ad_jvp.carrier.{tangent_zir_type};
+
+import zir.ad_jvp.ctrl.{run_jvp};
+
+import zir.ad_jvp.shared.{OptZirType, is_differentiable_zir_type};
+
+import zir.ad_jvp.types.{
+  JvpConfig,
+  JvpResult,
+  JvpRunRes,
+  UnknownRootFuncErr,
+  jvp_result_func_of,
+  jvp_result_primal_of,
+  jvp_result_tangent_of,
+  jvp_result_tangent_type_of,
+};
+
+import zir.arr.{OptInt};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule};
+
+/// Differentiates every function in [module] using forward-mode JVP dual numbers.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp.rs::jvp_module` 1-to-1.
+///
+/// ## Params
+/// - [module]: pure source [ZirModule].
+/// - [config]: active [JvpConfig] specifying IEEE/reals mode, kink policy, and math catalog.
+///
+/// ## Returns
+/// [JvpRunRes] yielding the validated dual-number [JvpResult] or a typed `JvpError`.
+jvp_module(module: ZirModule, config: JvpConfig) -> JvpRunRes = run_jvp(module, #none, config);
+
+/// Differentiates [root] and all functions transitively reachable from [root].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp.rs::jvp_function` 1-to-1.
+///
+/// ## Params
+/// - [module]: source [ZirModule].
+/// - [root]: root `FuncId` to differentiate.
+/// - [config]: active [JvpConfig].
+///
+/// ## Returns
+/// [JvpRunRes] yielding [JvpResult] or `#err(#unknownRootFunc(...))` / refusal error.
+jvp_function(module: ZirModule, root: int, config: JvpConfig) -> JvpRunRes = if root < 0
+  || root >= module.funcs.len {
+  #err(#unknownRootFunc(UnknownRootFuncErr(func: root, count: module.funcs.len)))
+} else { run_jvp(module, #some(root), config) };
+
+/// Returns `true` iff [ty] contains at least one differentiable scalar leaf (`#f64`/`#f32`/`#rat`).
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp.rs::is_differentiable_zir_type` 1-to-1.
+///
+/// ## Params
+/// - [ty]: static [ZirType] to inspect.
+///
+/// ## Returns
+/// `true` when any differentiable continuous leaf is reachable.
+ad_jvp_is_differentiable_type(ty: ZirType) -> bool = is_differentiable_zir_type(ty);
+
+/// Computes the canonical tangent [ZirType] corresponding to primal type [ty].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp.rs::tangent_zir_type` 1-to-1.
+///
+/// ## Params
+/// - [ty]: primal [ZirType].
+///
+/// ## Returns
+/// Projected tangent [ZirType].
+ad_jvp_tangent_type(ty: ZirType) -> ZirType = tangent_zir_type(ty);
+
+/// Looks up the differentiated JVP `FuncId` for source function [orig] in [res].
+///
+/// ## Params
+/// - [res]: completed [JvpResult].
+/// - [orig]: source `FuncId`.
+///
+/// ## Returns
+/// `#some(jvp_fid)` or `#none`.
+jvp_func_of(res: JvpResult, orig: int) -> OptInt = jvp_result_func_of(res, orig);
+
+/// Looks up the emitted primal `ValueId` for source value [orig] in [res].
+///
+/// ## Params
+/// - [res]: completed [JvpResult].
+/// - [orig]: source `ValueId`.
+///
+/// ## Returns
+/// `#some(primal_vid)` or `#none`.
+primal_of(res: JvpResult, orig: int) -> OptInt = jvp_result_primal_of(res, orig);
+
+/// Looks up the emitted tangent `ValueId` for source value [orig] in [res].
+///
+/// ## Params
+/// - [res]: completed [JvpResult].
+/// - [orig]: source `ValueId`.
+///
+/// ## Returns
+/// `#some(tangent_vid)` when materialized, or `#none` when elided zero/unit.
+tangent_of(res: JvpResult, orig: int) -> OptInt = jvp_result_tangent_of(res, orig);
+
+/// Looks up the static tangent [ZirType] for source value [orig] in [res].
+///
+/// ## Params
+/// - [res]: completed [JvpResult].
+/// - [orig]: source `ValueId`.
+///
+/// ## Returns
+/// `#some(tan_ty)` or `#none`.
+tangent_type_of(res: JvpResult, orig: int) -> OptZirType = jvp_result_tangent_type_of(res, orig);

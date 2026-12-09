@@ -1,0 +1,141 @@
+//! Independent check of every Value-Hole TRMC witness of a reuse-loop plan: a valid `Theta` in the function
+//! body, an in-range hole slot, the single-pass hole ops, the lowered body structure and no remaining direct
+//! self-call.
+//!
+//! Mirrors: crates/zed-zir/src/reuse_loop_verify.rs (`verify_trmc_funcs`).
+
+import zir.arr.{get_bool};
+
+import zir.ir.{ZirModule};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import zir.reuse_loop_trmc_purity.{verify_trmc_single_pass_structure};
+
+import zir.reuse_loop_trmc_scan.{region_has_self_call};
+
+import zir.reuse_loop_types.{TrmcLoweredFunc, layout_arity};
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.ir_ids.{RegionId};
+
+/// Checks every TRMC witness of [trmc_funcs] against [m] (Rust `verify_trmc_funcs`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [trmc_funcs]: TRMC witnesses of the plan.
+///
+/// ## Returns
+/// `#ok` when every witness is sound and names a distinct function.
+///
+/// ## Fails
+/// `#invalidTrmcPlan` naming the function of the first unsound witness and its first failed check.
+verify_trmc_funcs(m: ZirModule, trmc_funcs: [TrmcLoweredFunc]) -> #ok | #err(ReuseLoopError) {
+  (err, _) = loop i {
+    initial err: #none | #some(ReuseLoopError) = #none;
+    initial seen = fill_bools(m.funcs.len, false);
+    while i < trmc_funcs.len && is_none(err);
+    (err', seen') = match trmc_funcs[i] {
+      #outOfBounds -> (err, seen),
+      tf -> match verify_one_trmc(m, tf, seen) { #err(e) -> (#some(e), seen), s -> (err, s) },
+    };
+    (err, seen)
+  };
+  match err { #none -> #ok, #some(e) -> #err(e) }
+}
+
+/// Checks the function, uniqueness and `Theta` node of one TRMC witness (the first half of the loop body of
+/// Rust `verify_trmc_funcs`).
+///
+/// ## Params
+/// - [m]: Module.
+/// - [tf]: TRMC witness.
+/// - [seen]: Per-function flags of already checked witnesses.
+///
+/// ## Returns
+/// [seen] with `tf.func` set.
+///
+/// ## Fails
+/// `#invalidTrmcPlan` for the first failed check.
+local verify_one_trmc(m: ZirModule, tf: TrmcLoweredFunc, seen: [bool]) -> [bool]
+  | #err(ReuseLoopError) = match m.funcs[tf.func] {
+  #outOfBounds -> #err(#invalidTrmcPlan(tf.func, "TRMC func out of bounds")),
+  func -> if get_bool(seen, tf.func, false) {
+    #err(#invalidTrmcPlan(tf.func, "duplicate TRMC entry for function"))
+  } else {
+    match m.nodes[tf.theta_node] {
+      #outOfBounds -> #err(#invalidTrmcPlan(tf.func, "TRMC theta_node out of bounds")),
+      theta -> match theta.kind {
+        #theta(tb1) -> if theta.region != func.body {
+          #err(#invalidTrmcPlan(tf.func, "TRMC theta_node is not a Theta in func.body"))
+        } else {
+          match check_trmc_body(m, tf, func.body, tb1) {
+            #err(e) -> #err(e),
+            #ok -> set_bool(seen, tf.func, true),
+          }
+        },
+        _ -> #err(#invalidTrmcPlan(tf.func, "TRMC theta_node is not a Theta in func.body")),
+      },
+    }
+  },
+};
+
+/// Checks the hole slot, the hole ops, the lowered body and the absence of direct self-calls of one TRMC
+/// witness (the second half of the loop body of Rust `verify_trmc_funcs`).
+///
+/// A negative `hole_field_index`, which the Rust `u32` field cannot hold, is rejected as out of range.
+///
+/// ## Params
+/// - [m]: Module.
+/// - [tf]: TRMC witness.
+/// - [body]: Body region of `tf.func`.
+/// - [theta_body]: Body region of `tf.theta_node`.
+///
+/// ## Returns
+/// `#ok` when every check holds.
+///
+/// ## Fails
+/// `#invalidTrmcPlan` for the first failed check.
+local check_trmc_body(m: ZirModule, tf: TrmcLoweredFunc, body: RegionId, theta_body: RegionId) -> #ok
+  | #err(ReuseLoopError) = if tf.hole_field_index < 0
+  || tf.hole_field_index >= layout_arity(tf.constructor_layout) {
+  #err(#invalidTrmcPlan(tf.func, "hole_field_index out of range for constructor_layout"))
+} else if !hole_ops_ok(tf) {
+  #err(
+    #invalidTrmcPlan(
+      tf.func,
+      "single-pass Value-Hole TRMC must record BoxAllocZeroed, WriteHoleSlot, and abort_drop_safe",
+    ),
+  )
+} else if !verify_trmc_single_pass_structure(m, body, tf.theta_node, theta_body, tf.constructor_layout) {
+  #err(
+    #invalidTrmcPlan(
+      tf.func,
+      "TRMC lowered body does not match single-pass BoxAllocZeroed and WriteHoleSlot layout",
+    ),
+  )
+} else if region_has_self_call(m, tf.func, body) {
+  #err(#invalidTrmcPlan(tf.func, "lowered TRMC function still contains a direct self-recursive call"))
+} else { #ok };
+
+/// Tests whether [tf] records `#boxAllocZeroed`, `#writeHoleSlot` and `abort_drop_safe`.
+///
+/// ## Params
+/// - [tf]: TRMC witness.
+///
+/// ## Returns
+/// `true` when all three hold.
+local hole_ops_ok(tf: TrmcLoweredFunc) -> bool = match tf.zero_init_op {
+  #boxAllocZeroed -> match tf.write_hole_op { #writeHoleSlot -> tf.abort_drop_safe, _ -> false },
+  _ -> false,
+};
+
+/// Tests whether no error has been recorded yet.
+///
+/// ## Params
+/// - [err]: Recorded error, if any.
+///
+/// ## Returns
+/// `true` for `#none`.
+local is_none(err: #none | #some(ReuseLoopError)) -> bool = match err { #none -> true, #some(_) -> false };
