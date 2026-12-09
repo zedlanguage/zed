@@ -1,0 +1,244 @@
+//! Handles, errors and tables of the flat compiled PEG representation.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/compile.rs
+//!
+//! Holds the type half of `compile.rs`: the `RuleId` and `ClauseId` handles, `PegExecError` with its
+//! `Display` text, the flattened `CompiledClause`, the `CompiledPeg` tables and the three `O(1)` lookup
+//! methods. The lowering code lives in `syntax/peg/compile.zed`; the engine in `syntax/peg/engine.zed` reads
+//! these tables.
+
+import intern.interner.{StringInterner, interner_get};
+
+import ds.id.{u32_max};
+
+import syntax.peg.types.{peg_int_dec};
+
+/// Compact handle for a compiled PEG rule (its index in declaration order).
+///
+/// Mirrors `RuleId(pub u32)`.
+type RuleId = int;
+
+/// Compact handle for a compiled PEG clause (its index in the clause table).
+///
+/// Mirrors `ClauseId(pub u32)`.
+type ClauseId = int;
+
+/// Payload of the `#duplicateRule` variant of [PegExecError].
+///
+/// ## Fields
+/// - [name]: Duplicated rule name.
+struct PegExecErrorDuplicateRule { name: Utf8String }
+
+/// Payload of the `#undefinedRule` variant of [PegExecError].
+///
+/// ## Fields
+/// - [rule]: Enclosing rule name.
+/// - [target]: Missing target rule name.
+struct PegExecErrorUndefinedRule { rule: Utf8String, target: Utf8String }
+
+/// Payload of the `#unknownTopRule` variant of [PegExecError].
+///
+/// ## Fields
+/// - [name]: Requested rule name.
+struct PegExecErrorUnknownTopRule { name: Utf8String }
+
+/// Payload of the `#invalidCharClass` variant of [PegExecError].
+///
+/// ## Fields
+/// - [raw]: Raw character class body.
+/// - [reason]: Explanation.
+struct PegExecErrorInvalidCharClass { raw: Utf8String, reason: Utf8String }
+
+/// Payload of the `#tableOverflow` variant of [PegExecError].
+///
+/// ## Fields
+/// - [rules]: Number of rules.
+/// - [input_len]: Input byte length.
+struct PegExecErrorTableOverflow { rules: int, input_len: int }
+
+/// Payload of the `#nestingTooDeep` variant of [PegExecError].
+///
+/// ## Fields
+/// - [limit]: Maximum supported rule recursion depth.
+struct PegExecErrorNestingTooDeep { limit: int }
+
+/// Errors produced when compiling or executing a [CompiledPeg].
+///
+/// Mirrors `PegExecError`.
+///
+/// ## Variants
+/// - `#duplicateRule`: The grammar defines a rule name twice.
+/// - `#undefinedRule`: A rule references a name that is neither defined nor the built-in `ANY`.
+/// - `#unknownTopRule`: The requested top rule does not exist.
+/// - `#invalidCharClass`: A character class has a bad escape or an inverted range.
+/// - `#tableOverflow`: The input is too long for 32-bit byte offsets.
+/// - `#nestingTooDeep`: Rule and clause recursion exceeded the engine limit.
+type PegExecError = #duplicateRule(PegExecErrorDuplicateRule)
+  | #undefinedRule(PegExecErrorUndefinedRule)
+  | #unknownTopRule(PegExecErrorUnknownTopRule)
+  | #invalidCharClass(PegExecErrorInvalidCharClass)
+  | #tableOverflow(PegExecErrorTableOverflow)
+  | #nestingTooDeep(PegExecErrorNestingTooDeep);
+
+/// Renders [e] exactly as the Rust `Display` impl of `PegExecError` does.
+///
+/// Mirrors the `#[error(...)]` attributes of `PegExecError`.
+///
+/// ## Params
+/// - [e]: Error to render.
+///
+/// ## Returns
+/// The one-line message text.
+peg_exec_error_display(e: PegExecError) -> Utf8String = match e {
+  #duplicateRule(d) -> "duplicate PEG rule `" ++ d.name ++ "`",
+  #undefinedRule(u) -> "undefined PEG rule `" ++ u.target ++ "` referenced in `" ++ u.rule ++ "`",
+  #unknownTopRule(t) -> "unknown top PEG rule `" ++ t.name ++ "`",
+  #invalidCharClass(c) -> "invalid character class `[" ++ c.raw ++ "]`: " ++ c.reason,
+  #tableOverflow(o) -> "PEG input size "
+    ++ peg_int_dec(o.input_len)
+    ++ " exceeds 32-bit offset limit for "
+    ++ peg_int_dec(o.rules)
+    ++ " rules",
+  #nestingTooDeep(d) -> "PEG recursion depth exceeds maximum limit of " ++ peg_int_dec(d.limit),
+};
+
+/// Child range of a `#choice` clause in [CompiledPeg].
+///
+/// ## Fields
+/// - [start]: First index in the `children` table.
+/// - [len]: Number of children.
+struct CompiledClauseChoice { start: int, len: int }
+
+/// Child range of a `#seq` clause in [CompiledPeg].
+///
+/// ## Fields
+/// - [start]: First index in the `children` table.
+/// - [len]: Number of children.
+struct CompiledClauseSeq { start: int, len: int }
+
+/// Operands of a `#sepList` clause.
+///
+/// ## Fields
+/// - [item]: Element clause.
+/// - [sep]: Separator clause.
+struct CompiledClauseSepList { item: ClauseId, sep: ClauseId }
+
+/// Target of a `#ruleRef` clause.
+///
+/// ## Fields
+/// - [rule]: Referenced rule.
+/// - [transparent]: Whether the reference was written `~Name` (its children are spliced into the parent).
+struct CompiledClauseRuleRef { rule: RuleId, transparent: bool }
+
+/// Byte range of a `#literal` clause in the `lit_bytes` table.
+///
+/// ## Fields
+/// - [start]: First byte index.
+/// - [len]: Number of bytes.
+struct CompiledClauseLiteral { start: int, len: int }
+
+/// Range-list span of a `#charClass` clause in the `char_ranges` table.
+///
+/// ## Fields
+/// - [start]: First range index.
+/// - [len]: Number of ranges.
+struct CompiledClauseCharClass { start: int, len: int }
+
+/// Flattened PEG clause stored inside [CompiledPeg].
+///
+/// Mirrors `CompiledClause`.
+///
+/// ## Variants
+/// - `#choice`: Ordered choice over a child range.
+/// - `#seq`: Sequence over a child range.
+/// - `#sepList`: Separated list `item % sep`.
+/// - `#zeroOrMore`: Repetition `e*`.
+/// - `#oneOrMore`: Repetition `e+`.
+/// - `#optional`: Optional `e?`.
+/// - `#andPred`: Positive lookahead `&e`.
+/// - `#notPred`: Negative lookahead `!e`.
+/// - `#ruleRef`: Rule reference.
+/// - `#literal`: Literal bytes.
+/// - `#charClass`: Character class ranges.
+/// - `#any`: The built-in `ANY` (one character).
+type CompiledClause = #choice(CompiledClauseChoice)
+  | #seq(CompiledClauseSeq)
+  | #sepList(CompiledClauseSepList)
+  | #zeroOrMore(ClauseId)
+  | #oneOrMore(ClauseId)
+  | #optional(ClauseId)
+  | #andPred(ClauseId)
+  | #notPred(ClauseId)
+  | #ruleRef(CompiledClauseRuleRef)
+  | #literal(CompiledClauseLiteral)
+  | #charClass(CompiledClauseCharClass)
+  | #any;
+
+/// Flat arena-compiled PEG grammar ready for packrat execution.
+///
+/// Mirrors `CompiledPeg`.
+///
+/// ## Fields
+/// - [interner]: Interner over rule names.
+/// - [sym_to_rule]: Rule index per symbol id; `u32::MAX` marks no rule.
+/// - [rule_names]: Rule names in declaration order.
+/// - [rule_clauses]: Body clause of each rule.
+/// - [clauses]: Clause table.
+/// - [children]: Child clause lists of `#choice` and `#seq` clauses.
+/// - [lit_bytes]: Unescaped literal bytes of every `#literal` clause.
+/// - [char_ranges]: Inclusive `(lo, hi)` scalar ranges of every `#charClass` clause.
+struct CompiledPeg {
+  interner: StringInterner,
+  sym_to_rule: [int],
+  rule_names: [Utf8String],
+  rule_clauses: [ClauseId],
+  clauses: [CompiledClause],
+  children: [ClauseId],
+  lit_bytes: [int],
+  char_ranges: [(int, int)],
+}
+
+/// Looks up a compiled rule by name in `O(1)` expected time.
+///
+/// Mirrors `CompiledPeg::rule_id`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [name]: Rule name.
+///
+/// ## Returns
+/// The rule handle, or `#none` when no rule has that name.
+compiled_peg_rule_id(g: CompiledPeg, name: Utf8String) -> RuleId | #none = match interner_get(
+  g.interner,
+  name,
+) {
+  #none -> #none,
+  sym -> {
+    idx = g.sym_to_rule[sym.raw] else #outOfBounds -> u32_max();
+    if idx == u32_max() then #none else idx
+  },
+};
+
+/// Returns the name of [rule].
+///
+/// Mirrors `CompiledPeg::rule_name`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [rule]: Rule handle.
+///
+/// ## Returns
+/// The rule name, or `#none` for an out-of-range handle.
+compiled_peg_rule_name(g: CompiledPeg, rule: RuleId) -> Utf8String | #none = g.rule_names[rule]
+  else #outOfBounds -> #none;
+
+/// Returns the number of compiled rules.
+///
+/// Mirrors `CompiledPeg::rule_count`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+///
+/// ## Returns
+/// The rule count.
+compiled_peg_rule_count(g: CompiledPeg) -> int = g.rule_names.len;

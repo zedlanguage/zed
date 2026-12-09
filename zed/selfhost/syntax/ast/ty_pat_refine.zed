@@ -1,0 +1,228 @@
+//! Bracket and `where` type refinement records and their arena side tables.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/ty_pat.rs
+//!
+//! Refinements such as `f64[> 0.0]`, `Utf8String[len 1..=80]` and `(s: T where p)` are stored next to the
+//! type table rather than inside `Type`, so `Type` matches stay unchanged. Rust keeps the side tables as
+//! sorted vectors searched by binary search; Zed keeps them as maps keyed by the type handle, which gives
+//! `$O(1)$` expected lookup and update.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+/// Comparison operator allowed inside bracket type refinements (`f64[> 0.0]`, `int[x <= 5]`).
+///
+/// Mirrors `zed_syntax::RefineCmpOp`.
+///
+/// ## Variants
+/// - `#lt`, `#le`, `#gt`, `#ge`, `#eq`: `<`, `<=`, `>`, `>=`, `==`.
+type RefineCmpOp = #lt | #le | #gt | #ge | #eq;
+
+/// Returns the canonical surface lexeme of a refinement comparison operator.
+///
+/// Mirrors `RefineCmpOp::as_str`.
+///
+/// ## Params
+/// - [op]: Operator to spell.
+///
+/// ## Returns
+/// One of `"<"`, `"<="`, `">"`, `">="`, `"=="`.
+refine_cmp_op_as_str(op: RefineCmpOp) -> Utf8String = match op {
+  #lt -> "<",
+  #le -> "<=",
+  #gt -> ">",
+  #ge -> ">=",
+  #eq -> "==",
+};
+
+/// Semantic IEEE-754 floating-point class refinement (`f64[finite]`).
+///
+/// Mirrors `zed_syntax::FloatClass`.
+///
+/// ## Variants
+/// - `#finite`: Finite values (excludes `NaN`, `-Inf` and `+Inf`).
+type FloatClass = #finite;
+
+/// Returns the canonical surface keyword of a float class.
+///
+/// Mirrors `FloatClass::as_str`.
+///
+/// ## Params
+/// - [class]: Float class to spell.
+///
+/// ## Returns
+/// `"finite"`.
+float_class_as_str(class: FloatClass) -> Utf8String = match class { #finite -> "finite" };
+
+/// Closed vocabulary of bracket refinement measure keywords.
+///
+/// Mirrors `zed_syntax::RefineMeasure`.
+///
+/// ## Variants
+/// - `#len`: Sequence, string or bytes length.
+/// - `#card`: Set or map cardinality.
+/// - `#num`: Rational numerator.
+/// - `#den`: Rational denominator.
+type RefineMeasure = #len | #card | #num | #den;
+
+/// Recognizes one of the closed bracket measure keywords.
+///
+/// Mirrors `RefineMeasure::from_name`.
+///
+/// ## Params
+/// - [name]: Candidate keyword text.
+///
+/// ## Returns
+/// The matching [RefineMeasure], or `#none` for any other text.
+refine_measure_from_name(name: Utf8String) -> RefineMeasure | #none = match name {
+  "len" -> #len,
+  "card" -> #card,
+  "num" -> #num,
+  "den" -> #den,
+  _ -> #none,
+};
+
+/// Returns the canonical surface keyword of a measure.
+///
+/// Mirrors `RefineMeasure::as_str`.
+///
+/// ## Params
+/// - [measure]: Measure to spell.
+///
+/// ## Returns
+/// One of `"len"`, `"card"`, `"num"`, `"den"`.
+refine_measure_as_str(measure: RefineMeasure) -> Utf8String = match measure {
+  #len -> "len",
+  #card -> "card",
+  #num -> "num",
+  #den -> "den",
+};
+
+/// Payload of `#range` in [MeasureConstraint]: a range bound (`len 1..=80`, `num 0..`).
+///
+/// Mirrors `MeasureConstraint::Range`.
+///
+/// ## Fields
+/// - [low]: Optional lower bound expression (`#none` for `_`).
+/// - [kind]: Range exclusivity.
+/// - [high]: Optional upper bound expression (`#none` for `_` or open `..`).
+struct MeasureConstraintRange { low: ExprId | #none, kind: RangeKind, high: ExprId | #none }
+
+/// Payload of `#cmp` in [MeasureConstraint]: a comparison bound (`len > 0`).
+///
+/// Mirrors `MeasureConstraint::Cmp`.
+///
+/// ## Fields
+/// - [op]: Comparison operator.
+/// - [rhs]: Bound expression.
+struct MeasureConstraintCmp { op: RefineCmpOp, rhs: ExprId }
+
+/// Range or comparison constraint paired with a [RefineMeasure].
+///
+/// Mirrors `zed_syntax::MeasureConstraint`.
+///
+/// ## Variants
+/// - `#range`: Range bound ([MeasureConstraintRange]).
+/// - `#cmp`: Comparison bound ([MeasureConstraintCmp]).
+type MeasureConstraint = #range(MeasureConstraintRange) | #cmp(MeasureConstraintCmp);
+
+/// Payload of `#cmp` in [BracketRefineItem]: a comparison bound (`f64[> 0.0]`, `int[x <= 5]`).
+///
+/// Mirrors `BracketRefineItem::Cmp`.
+///
+/// ## Fields
+/// - [binder]: Optional value binder (`x` in `int[x <= 5]`).
+/// - [op]: Comparison operator.
+/// - [rhs]: Bound expression.
+/// - [span]: Source span of the item.
+struct BracketRefineItemCmp { binder: SymId | #none, op: RefineCmpOp, rhs: ExprId, span: Span }
+
+/// Payload of `#floatClass` in [BracketRefineItem]: a float class refinement (`f64[finite]`).
+///
+/// Mirrors `BracketRefineItem::FloatClass`.
+///
+/// ## Fields
+/// - [class]: Float class keyword.
+/// - [span]: Source span of the item.
+struct BracketRefineItemFloatClass { class: FloatClass, span: Span }
+
+/// Payload of `#measure` in [BracketRefineItem]: a measure refinement (`Utf8String[len 1..=80]`).
+///
+/// Mirrors `BracketRefineItem::Measure`.
+///
+/// ## Fields
+/// - [measure]: Measure keyword.
+/// - [constraint]: Paired range or comparison constraint.
+/// - [span]: Source span of the item.
+struct BracketRefineItemMeasure { measure: RefineMeasure, constraint: MeasureConstraint, span: Span }
+
+/// Payload of `#range` in [BracketRefineItem]: a plain numeric range item.
+///
+/// Mirrors `BracketRefineItem::Range`.
+///
+/// ## Fields
+/// - [low]: Optional lower bound expression.
+/// - [kind]: Range exclusivity.
+/// - [high]: Optional upper bound expression.
+/// - [span]: Source span of the item.
+struct BracketRefineItemRange { low: ExprId | #none, kind: RangeKind, high: ExprId | #none, span: Span }
+
+/// Payload of `#unknownWord` in [BracketRefineItem]: an unrecognized bare identifier.
+///
+/// Mirrors `BracketRefineItem::UnknownWord`.
+///
+/// ## Fields
+/// - [name]: Interned unknown word.
+/// - [span]: Source span of the identifier.
+struct BracketRefineItemUnknownWord { name: SymId, span: Span }
+
+/// Single semantic item inside a bracket refinement group `T[r1, r2, ...]`.
+///
+/// Mirrors `zed_syntax::BracketRefineItem`.
+///
+/// ## Variants
+/// - `#cmp`: Comparison bound ([BracketRefineItemCmp]).
+/// - `#floatClass`: Float class refinement ([BracketRefineItemFloatClass]).
+/// - `#measure`: Measure refinement ([BracketRefineItemMeasure]).
+/// - `#range`: Plain numeric range ([BracketRefineItemRange]).
+/// - `#unknownWord`: Unrecognized identifier ([BracketRefineItemUnknownWord]).
+type BracketRefineItem = #cmp(BracketRefineItemCmp)
+  | #floatClass(BracketRefineItemFloatClass)
+  | #measure(BracketRefineItemMeasure)
+  | #range(BracketRefineItemRange)
+  | #unknownWord(BracketRefineItemUnknownWord);
+
+/// Predicate refinement attached to a type: `(s: Utf8String where !s.contains("\n"))` or `T where pred`.
+///
+/// Mirrors `zed_syntax::TypeWhereRefine`.
+///
+/// ## Fields
+/// - [binder]: Bound value name (set for the parenthesized form `(s: T where p)`).
+/// - [pred]: Predicate expression checked as `bool`.
+/// - [span]: Full span covering the refinement.
+struct TypeWhereRefine { binder: SymId | #none, pred: ExprId, span: Span }
+
+/// Arena side tables for bracket and `where` refinements, keyed by type handle.
+///
+/// Mirrors `TypeRefineTables` (crate-private in Rust).
+///
+/// ## Fields
+/// - [bracket_groups]: Bracket refinement groups per type, in source order.
+/// - [where_refines]: `where` refinements per type, innermost first.
+struct TypeRefineTables {
+  bracket_groups: Map(TypeId, [[BracketRefineItem]]),
+  where_refines: Map(TypeId, [TypeWhereRefine]),
+}
+
+/// Creates empty refinement side tables.
+///
+/// Mirrors `TypeRefineTables::new`.
+///
+/// ## Returns
+/// A [TypeRefineTables] with both maps empty.
+type_refine_tables_new() -> TypeRefineTables = TypeRefineTables(bracket_groups: Map(), where_refines: Map());

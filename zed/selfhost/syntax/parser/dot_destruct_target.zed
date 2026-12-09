@@ -1,0 +1,422 @@
+//! Single binding targets of dot-aware bindings and the `.x'` state-update check
+//! (`zed/selfhost/syntax/parser/dot_destruct_target.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/dot_destruct.rs
+//!
+//! Holds `parse_one_bind_target`, `parse_one_rec_destruct_field`, and `validate_dot_on_primed_name` of
+//! `parser/dot_destruct.rs`, the methods that the tuple, record, and plain binding parsers share. A target is
+//! a name or `_`, optionally preceded by an inner `.` that exposes it. The inner `.` is rejected at top
+//! level, on `_`, when the whole pattern is already exposed, and on a primed name `x'` that does not update
+//! the `initial` state of the enclosing `loop` body. Every function is `O(1)` apart from interning a name,
+//! which is linear in its length.
+
+import intern.interner.{SymId, interner_intern, interner_resolve};
+
+import span.types.{Span, span_new};
+
+import syntax.token.{Token};
+
+import syntax.error_payload.{
+  SyntaxErrorDotOnStateUpdate,
+  SyntaxErrorDotWildcard,
+  SyntaxErrorRedundantDotExposure,
+  SyntaxErrorTopLevelDotBinding,
+};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign.{RecDestructField};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  bump,
+  current,
+  eat,
+  error_unexpected,
+  expect_ident,
+  peek,
+  prev_span,
+  push_error,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+/// Returns the span of an optional token.
+///
+/// Mirrors the Rust idiom `self.eat(kind).map(|t| t.span)`.
+///
+/// ## Params
+/// - [tok]: Token returned by [eat], or `#none`.
+///
+/// ## Returns
+/// The token's span, or `#none`.
+tok_span_opt(tok: Token | #none) -> Span | #none = match tok { #none -> #none, t -> t.span };
+
+/// Reports whether an optional span is present.
+///
+/// Mirrors `Option::is_some` on an `Option<Span>`.
+///
+/// ## Params
+/// - [sp]: Optional span.
+///
+/// ## Returns
+/// `true` iff [sp] is a span.
+span_is_some(sp: Span | #none) -> bool = match sp { #none -> false, _s -> true };
+
+/// Consumes an optional `.` and returns its span.
+///
+/// Mirrors `self.eat(TokenKind::Dot).map(|t| t.span)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser and the span of the consumed `.`, or the unchanged parser and `#none`.
+eat_dot_span(p: Parser) -> (Parser, Span | #none) {
+  (p1, tok) = eat(p, #dot);
+  (p1, tok_span_opt(tok))
+}
+
+/// Reports whether a binding target is a name rather than `_`.
+///
+/// Mirrors `matches!(target, BindTarget::Name(_))`.
+///
+/// ## Params
+/// - [target]: Binding target.
+///
+/// ## Returns
+/// `true` iff [target] is `#name`.
+bind_target_is_named(target: BindTarget) -> bool = match target { #name(_) -> true, #wild -> false };
+
+/// Parses one binding target: a name or `_`, after an optional inner `.` the caller already consumed.
+///
+/// Mirrors `Parser::parse_one_bind_target`. At top level an inner `.` is reported as `#topLevelDotBinding`
+/// and the target is never exposed. Inside a block, an inner `.` under an outer `.` is reported as
+/// `#redundantDotExposure`, and an inner `.` on a name is checked by [validate_dot_on_primed_name]. On `_`,
+/// an inner `.` is `#dotWildcard` (or `#topLevelDotBinding` at top level). Any other token records
+/// `#unexpectedToken` and consumes nothing.
+///
+/// ## Params
+/// - [p]: Parser state at the target token.
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+/// - [inner_dot]: Span of the `.` before this target, if any.
+/// - [outer_dot]: Span of the `.` before the whole pattern, if any.
+/// - [top_level]: Whether the binding is a top-level declaration.
+///
+/// ## Returns
+/// The parser and `(target, exposed)`, or `#none` when the token is neither a name nor `_`.
+parse_one_bind_target(
+  p: Parser,
+  h: ParseHooks,
+  inner_dot: Span | #none,
+  outer_dot: Span | #none,
+  top_level: bool,
+) -> (Parser, (BindTarget, bool) | #none) = match peek(p) {
+  #ident(sym) -> bind_target_name(p, sym, inner_dot, outer_dot, top_level),
+  #underscore -> {
+    (p1, tok) = bump(p);
+    wild_span = tok.span;
+    // A `.` on `_` exposes nothing; the error kind depends on the binding level.
+    p2 = match inner_dot {
+      #none -> p1,
+      dot_span -> if top_level then push_error(
+        p1,
+        #topLevelDotBinding(SyntaxErrorTopLevelDotBinding(dot_span:, span: dot_span.merge(wild_span))),
+      ) else push_error(p1, #dotWildcard(SyntaxErrorDotWildcard(dot_span:, span: dot_span.merge(wild_span)))),
+    };
+    (p2, (#wild, false))
+  },
+  _ -> (error_unexpected(p, "binding target name or `_`", current(p)), #none),
+};
+
+/// Parses the name arm of [parse_one_bind_target].
+///
+/// Mirrors the `TokenKind::Ident` arm of `Parser::parse_one_bind_target`.
+///
+/// ## Params
+/// - [p]: Parser state at the identifier.
+/// - [sym]: Symbol of the identifier.
+/// - [inner_dot]: Span of the `.` before the name, if any.
+/// - [outer_dot]: Span of the `.` before the whole pattern, if any.
+/// - [top_level]: Whether the binding is a top-level declaration.
+///
+/// ## Returns
+/// The parser and `(#name(sym), exposed)`; exposed is `false` at top level, else whether [inner_dot] is set.
+bind_target_name(
+  p: Parser,
+  sym: SymId,
+  inner_dot: Span | #none,
+  outer_dot: Span | #none,
+  top_level: bool,
+) -> (Parser, (BindTarget, bool) | #none) {
+  (p1, tok) = bump(p);
+  name_span = tok.span;
+  if top_level {
+    // A top-level binding cannot be exposed; an inner `.` is only reported.
+    p2 = match inner_dot {
+      #none -> p1,
+      dot_span -> push_error(
+        p1,
+        #topLevelDotBinding(SyntaxErrorTopLevelDotBinding(dot_span:, span: dot_span.merge(name_span))),
+      ),
+    };
+    (p2, (#name(sym), false))
+  } else {
+    // Both dots set: the inner one repeats the exposure of the outer one.
+    p2 = match outer_dot {
+      #none -> p1,
+      od -> match inner_dot {
+        #none -> p1,
+        id -> push_error(
+          p1,
+          #redundantDotExposure(
+            SyntaxErrorRedundantDotExposure(
+              outer_dot_span: od,
+              inner_dot_span: id,
+              span: id.merge(name_span),
+            ),
+          ),
+        ),
+      },
+    };
+    // An exposed primed name must be a valid loop state update.
+    p3 = match inner_dot {
+      #none -> p2,
+      dot_span -> validate_dot_on_primed_name(p2, sym, dot_span, name_span),
+    };
+    (p3, (#name(sym), span_is_some(inner_dot)))
+  }
+}
+
+/// Builds the `#dotOnStateUpdate` error of a primed name.
+///
+/// Mirrors the `SyntaxError::DotOnStateUpdate { .. }` literals of `Parser::validate_dot_on_primed_name`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [dot_span]: Span of the `.`.
+/// - [name]: Name without its trailing `'`.
+/// - [init_at]: Zero-width span at the start of the matching `initial` name, if any.
+/// - [full_span]: Span from the `.` to the end of the name.
+///
+/// ## Returns
+/// The parser with the error recorded.
+push_dot_on_state_update(
+  p: Parser,
+  dot_span: Span,
+  name: Utf8String,
+  init_at: Span | #none,
+  full_span: Span,
+) -> Parser = push_error(
+  p,
+  #dotOnStateUpdate(SyntaxErrorDotOnStateUpdate(dot_span:, name:, init_name_start: init_at, span: full_span)),
+);
+
+/// Checks an exposed name `.x'` against the enclosing `loop` frame.
+///
+/// Mirrors `Parser::validate_dot_on_primed_name`. Names without a trailing `'` are not checked. For `x'`, the
+/// base name `x` is interned first (as in Rust, even when the check then fails). Without an enclosing loop
+/// frame, in a nested block of the loop body, or when `x` has an `initial` in this frame, a
+/// `#dotOnStateUpdate` error is recorded. Otherwise the update is queued in the frame's `pending_primed_dots`
+/// for the check that runs when the loop closes.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [sym]: Symbol of the exposed name.
+/// - [dot_span]: Span of the `.`.
+/// - [name_span]: Span of the name.
+///
+/// ## Returns
+/// The parser with the error or the queued update.
+validate_dot_on_primed_name(p: Parser, sym: SymId, dot_span: Span, name_span: Span) -> Parser {
+  match interner_resolve(p.interner, sym) {
+    #none -> p,
+    text -> {
+      bs = text.bytes();
+      n = bs.len;
+      // Byte 39 is `'`; it is ASCII, so cutting it leaves valid UTF-8.
+      last = bs[n - 1] else #outOfBounds -> -1;
+      if n == 0 || last != 39 { p } else {
+        base_owned = str_from_bytes(bs.slice(0, n - 1)) else #badEncoding -> "";
+        (it, base_sym) = interner_intern(p.interner, base_owned);
+        p1 = p with { interner = it };
+        check_primed_in_frame(p1, base_sym, base_owned, dot_span, dot_span.merge(name_span))
+      }
+    },
+  }
+}
+
+/// Checks a primed name against the innermost `loop` frame, or queues it there.
+///
+/// Mirrors the frame part of `Parser::validate_dot_on_primed_name`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [base_sym]: Symbol of the name without `'`.
+/// - [base_owned]: Text of the name without `'`.
+/// - [dot_span]: Span of the `.`.
+/// - [full_span]: Span from the `.` to the end of the name.
+///
+/// ## Returns
+/// The parser with the error or the queued update.
+check_primed_in_frame(
+  p: Parser,
+  base_sym: SymId,
+  base_owned: Utf8String,
+  dot_span: Span,
+  full_span: Span,
+) -> Parser = match p.loop_frames.pop() {
+  #empty -> push_dot_on_state_update(p, dot_span, base_owned, #none, full_span),
+  (rest, frame) -> {
+    // A matching `initial` gives the fix-it a zero-width point at the start of its name.
+    init_at = match frame.inits.get(base_sym.raw) else #notFound -> #none {
+      #none -> #none,
+      sp -> span_new(sp.file, sp.start, sp.start),
+    };
+    if frame.block_depth != p.in_block_depth || span_is_some(init_at) {
+      push_dot_on_state_update(p, dot_span, base_owned, init_at, full_span)
+    } else {
+      // The update is valid so far; the loop-close check decides once all `initial`s are known.
+      pending = frame.pending_primed_dots.push((base_sym, dot_span, full_span));
+      p with { loop_frames = rest.push(frame with { pending_primed_dots = pending }) }
+    }
+  },
+};
+
+/// Parses one field of a record pattern: `name`, `.name`, or `field: [.]target`.
+///
+/// Mirrors `Parser::parse_one_rec_destruct_field`. A `.name` field is exposed except at top level, where it
+/// is reported as `#topLevelDotBinding`; under an outer `.` it is also reported as `#redundantDotExposure`. A
+/// renamed field `field: target` uses [parse_one_bind_target]; under an outer `.` it is exposed iff the
+/// target is a name. A plain `name` field is exposed iff the pattern has an outer `.`.
+///
+/// ## Params
+/// - [p]: Parser state at the field.
+/// - [h]: Hook record, passed to [parse_one_bind_target].
+/// - [outer_dot]: Span of the `.` before the whole pattern, if any.
+/// - [top_level]: Whether the binding is a top-level declaration.
+///
+/// ## Returns
+/// The parser and the field, or `#none` when a name or target is missing.
+parse_one_rec_destruct_field(p: Parser, h: ParseHooks, outer_dot: Span | #none, top_level: bool) -> (
+  Parser,
+  RecDestructField | #none,
+) {
+  f_start = current(p).span;
+  (p1, inner) = eat_dot_span(p);
+  match inner {
+    #none -> rec_field_plain(p1, h, f_start, outer_dot, top_level),
+    inner_dot -> rec_field_dotted(p1, f_start, inner_dot, outer_dot, top_level),
+  }
+}
+
+/// Parses the `.name` form of a record pattern field.
+///
+/// Mirrors the `if let Some(inner_dot)` branch of `Parser::parse_one_rec_destruct_field`.
+///
+/// ## Params
+/// - [p]: Parser state after the `.`.
+/// - [f_start]: Span of the field's first token (the `.`).
+/// - [inner_dot]: Span of the `.`.
+/// - [outer_dot]: Span of the `.` before the whole pattern, if any.
+/// - [top_level]: Whether the binding is a top-level declaration.
+///
+/// ## Returns
+/// The parser and the field, or `#none` when the name is missing.
+rec_field_dotted(p: Parser, f_start: Span, inner_dot: Span, outer_dot: Span | #none, top_level: bool) -> (
+  Parser,
+  RecDestructField | #none,
+) {
+  (p1, got) = expect_ident(p, "record field name after `.`");
+  match got {
+    #none -> (p1, #none),
+    (name, name_span) -> {
+      span = inner_dot.merge(name_span);
+      // At top level the `.` is only reported; inside a block it exposes the field.
+      (p2, exposed) = if top_level {
+        (
+          push_error(p1, #topLevelDotBinding(SyntaxErrorTopLevelDotBinding(dot_span: inner_dot, span:))),
+          false,
+        )
+      } else {
+        q = match outer_dot {
+          #none -> p1,
+          od -> push_error(
+            p1,
+            #redundantDotExposure(
+              SyntaxErrorRedundantDotExposure(outer_dot_span: od, inner_dot_span: inner_dot, span:),
+            ),
+          ),
+        };
+        (validate_dot_on_primed_name(q, name, inner_dot, name_span), true)
+      };
+      field = RecDestructField(
+        field: name,
+        target: #name(name),
+        exposed:,
+        renamed: false,
+        span: f_start.merge(name_span),
+      );
+      (p2, field)
+    },
+  }
+}
+
+/// Parses the `name` and `field: [.]target` forms of a record pattern field.
+///
+/// Mirrors the part of `Parser::parse_one_rec_destruct_field` after the `.name` branch.
+///
+/// ## Params
+/// - [p]: Parser state at the field name.
+/// - [h]: Hook record, passed to [parse_one_bind_target].
+/// - [f_start]: Span of the field's first token.
+/// - [outer_dot]: Span of the `.` before the whole pattern, if any.
+/// - [top_level]: Whether the binding is a top-level declaration.
+///
+/// ## Returns
+/// The parser and the field, or `#none` when the field name or the target is missing.
+rec_field_plain(p: Parser, h: ParseHooks, f_start: Span, outer_dot: Span | #none, top_level: bool) -> (
+  Parser,
+  RecDestructField | #none,
+) {
+  whole_exposed = span_is_some(outer_dot);
+  (p1, got) = expect_ident(p, "record field name");
+  match got {
+    #none -> (p1, #none),
+    (field, field_span) -> {
+      (p2, colon) = eat(p1, #colon);
+      match colon {
+        #none -> {
+          plain = RecDestructField(
+            field:,
+            target: #name(field),
+            exposed: whole_exposed,
+            renamed: false,
+            span: f_start.merge(field_span),
+          );
+          (p2, plain)
+        },
+        _c -> {
+          // A renamed field binds the target after `:`, which may carry its own `.`.
+          (p3, inner_dot) = eat_dot_span(p2);
+          (p4, res) = parse_one_bind_target(p3, h, inner_dot, outer_dot, top_level);
+          match res {
+            #none -> (p4, #none),
+            (target, item_exp) -> {
+              exposed = if whole_exposed then bind_target_is_named(target) else item_exp;
+              renamed = RecDestructField(
+                field:,
+                target:,
+                exposed:,
+                renamed: true,
+                span: f_start.merge(prev_span(p4)),
+              );
+              (p4, renamed)
+            },
+          }
+        },
+      }
+    },
+  }
+}

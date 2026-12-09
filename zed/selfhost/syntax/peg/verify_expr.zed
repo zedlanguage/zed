@@ -1,0 +1,296 @@
+//! Expression walkers used by the PEG grammar verifier.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/verify_expr.rs
+//!
+//! The Rust walkers use explicit stacks; the Zed port recurses over the expression tree and visits nodes in
+//! the same order, so every output list matches the Rust one item for item. The parser caps expression
+//! nesting at 256 levels, which bounds the recursion depth. Each walk visits every node once, except that
+//! `collect_first_refs` and `expr_has_non_lr_path` call `expr_nullable` on sequence items exactly as the Rust
+//! code does.
+
+import ds.id.{set_int};
+
+import syntax.peg.rule_index.{RuleIndex, rule_index_lookup_rule};
+
+import syntax.peg.types.{PegExpr, drain_peg_children};
+
+/// Appends every nonterminal reference inside [expr] to [out] in pre-order, left to right.
+///
+/// Mirrors `collect_refs`. Both `Name` and `~Name` references count; duplicates are kept.
+///
+/// ## Params
+/// - [expr]: Expression to scan.
+/// - [out]: Names collected so far.
+///
+/// ## Returns
+/// [out] followed by the references of [expr].
+collect_refs(expr: PegExpr, out: [Utf8String]) -> [Utf8String] = match expr {
+  #ref(name) -> out.push(name),
+  #transparent(name) -> out.push(name),
+  other -> {
+    kids = drain_peg_children(other);
+    // Children are scanned left to right, matching the Rust stack order.
+    loop i {
+      initial .acc = out;
+      while i < kids.len;
+      acc' = collect_refs(kids[i] else #outOfBounds -> #seq([]), acc);
+    }.acc
+  },
+};
+
+/// Returns `true` when [expr] can match the empty string, given the per-rule [nullable] flags.
+///
+/// Mirrors `expr_nullable`. Undefined and external references are not nullable.
+///
+/// ## Params
+/// - [expr]: Expression to test.
+/// - [ix]: Rule-name table.
+/// - [nullable]: Nullability of each rule known so far.
+///
+/// ## Returns
+/// `true` iff [expr] is nullable under [nullable].
+expr_nullable(expr: PegExpr, ix: RuleIndex, nullable: [bool]) -> bool = match expr {
+  #zeroOrMore(_) -> true,
+  #optional(_) -> true,
+  #andPred(_) -> true,
+  #notPred(_) -> true,
+  #literal(s) -> s.len == 0,
+  #charClass(_) -> false,
+  #oneOrMore(e) -> expr_nullable(e, ix, nullable),
+  #wrapper(w) -> expr_nullable(w.inner, ix, nullable),
+  #sepList(s) -> expr_nullable(s.item, ix, nullable),
+  #ref(name) -> rule_nullable(name, ix, nullable),
+  #transparent(name) -> rule_nullable(name, ix, nullable),
+  // An empty choice is not nullable; otherwise some item must be.
+  #choice(xs) -> loop i {
+    initial .found = false;
+    while i < xs.len && !found;
+    found' = expr_nullable(xs[i] else #outOfBounds -> #choice([]), ix, nullable);
+  }.found,
+  // An empty sequence is nullable; otherwise every item must be.
+  #seq(xs) -> loop i {
+    initial .all = true;
+    while i < xs.len && all;
+    all' = expr_nullable(xs[i] else #outOfBounds -> #seq([]), ix, nullable);
+  }.all,
+};
+
+/// Returns the nullability flag of rule [name], or `false` when no rule has that name.
+///
+/// ## Params
+/// - [name]: Referenced rule name.
+/// - [ix]: Rule-name table.
+/// - [nullable]: Nullability of each rule known so far.
+///
+/// ## Returns
+/// `true` iff [name] is a defined rule marked nullable.
+local rule_nullable(name: Utf8String, ix: RuleIndex, nullable: [bool]) -> bool = match rule_index_lookup_rule(
+  ix,
+  name,
+) {
+  #none -> false,
+  t -> nullable[t] else #outOfBounds -> false,
+};
+
+/// State threaded through `collect_first_refs`.
+///
+/// Mirrors the `seen_stamp` and `out` arguments of the Rust function.
+///
+/// ## Fields
+/// - [seen_stamp]: Per rule, the stamp of the last rule whose first set included it.
+/// - [out]: Rule indices reachable at offset 0, in discovery order.
+struct FirstRefs { seen_stamp: [int], out: [int] }
+
+/// Adds every rule reachable at offset 0 of [expr] to [acc], skipping rules already stamped with [stamp].
+///
+/// Mirrors `collect_first_refs`: a choice visits all items, a sequence visits items up to and including the
+/// first non-nullable one, and a separated list visits its separator only when the item is nullable.
+///
+/// ## Params
+/// - [expr]: Expression to scan.
+/// - [ix]: Rule-name table.
+/// - [nullable]: Final per-rule nullability.
+/// - [stamp]: Stamp of the rule being scanned.
+/// - [acc]: Stamps and results so far.
+///
+/// ## Returns
+/// [acc] with the newly reached rules appended and stamped.
+collect_first_refs(
+  expr: PegExpr,
+  ix: RuleIndex,
+  nullable: [bool],
+  stamp: int,
+  acc: FirstRefs,
+) -> FirstRefs = match expr {
+  #choice(xs) -> first_refs_list(xs, xs.len, ix, nullable, stamp, acc),
+  #seq(xs) -> {
+    // The scanned prefix ends after the first item that cannot match empty.
+    prefix_len = loop i {
+      initial .len = 0;
+      initial stop = false;
+      while i < xs.len && !stop;
+      len' = len + 1;
+      stop' = !expr_nullable(xs[i] else #outOfBounds -> #seq([]), ix, nullable);
+    }.len;
+    first_refs_list(xs, prefix_len, ix, nullable, stamp, acc)
+  },
+  #sepList(s) -> {
+    after_item = collect_first_refs(s.item, ix, nullable, stamp, acc);
+    if expr_nullable(s.item, ix, nullable) {
+      collect_first_refs(s.sep, ix, nullable, stamp, after_item)
+    } else { after_item }
+  },
+  #zeroOrMore(e) -> collect_first_refs(e, ix, nullable, stamp, acc),
+  #oneOrMore(e) -> collect_first_refs(e, ix, nullable, stamp, acc),
+  #optional(e) -> collect_first_refs(e, ix, nullable, stamp, acc),
+  #andPred(e) -> collect_first_refs(e, ix, nullable, stamp, acc),
+  #notPred(e) -> collect_first_refs(e, ix, nullable, stamp, acc),
+  #wrapper(w) -> collect_first_refs(w.inner, ix, nullable, stamp, acc),
+  #ref(name) -> first_ref_add(name, ix, stamp, acc),
+  #transparent(name) -> first_ref_add(name, ix, stamp, acc),
+  #literal(_) -> acc,
+  #charClass(_) -> acc,
+};
+
+/// Runs `collect_first_refs` on the first [count] items of [xs], left to right.
+///
+/// ## Params
+/// - [xs]: Choice or sequence items.
+/// - [count]: Number of leading items to scan.
+/// - [ix]: Rule-name table.
+/// - [nullable]: Final per-rule nullability.
+/// - [stamp]: Stamp of the rule being scanned.
+/// - [acc]: Stamps and results so far.
+///
+/// ## Returns
+/// [acc] extended by every scanned item.
+local first_refs_list(
+  xs: [PegExpr],
+  count: int,
+  ix: RuleIndex,
+  nullable: [bool],
+  stamp: int,
+  acc: FirstRefs,
+) -> FirstRefs = loop i {
+  initial .st = acc;
+  while i < count;
+  st' = collect_first_refs(xs[i] else #outOfBounds -> #seq([]), ix, nullable, stamp, st);
+}.st;
+
+/// Adds the rule named [name] to [acc] unless it is undefined or already stamped with [stamp].
+///
+/// ## Params
+/// - [name]: Referenced rule name.
+/// - [ix]: Rule-name table.
+/// - [stamp]: Stamp of the rule being scanned.
+/// - [acc]: Stamps and results so far.
+///
+/// ## Returns
+/// [acc], with the rule appended and stamped when it is new.
+local first_ref_add(
+  name: Utf8String,
+  ix: RuleIndex,
+  stamp: int,
+  acc: FirstRefs,
+) -> FirstRefs = match rule_index_lookup_rule(ix, name) {
+  #none -> acc,
+  t -> if (acc.seen_stamp[t] else #outOfBounds -> stamp) != stamp {
+    FirstRefs(seen_stamp: set_int(acc.seen_stamp, t, stamp), out: acc.out.push(t))
+  } else { acc },
+};
+
+/// Returns `true` when [expr] has a productive path that does not start with a member of the current SCC.
+///
+/// Mirrors `expr_has_non_lr_path` with `eval_non_lr_leaf`. Terminals, `e*` and `e?` always qualify; a
+/// reference qualifies when it is undefined or outside the SCC; a sequence qualifies when its items qualify
+/// up to the first non-nullable one.
+///
+/// ## Params
+/// - [expr]: Alternative body to test.
+/// - [ix]: Rule-name table.
+/// - [nullable]: Final per-rule nullability.
+/// - [scc_stamp]: Per rule, the id of the last SCC it was stamped with.
+/// - [cur_scc]: Id of the SCC being classified.
+///
+/// ## Returns
+/// `true` iff [expr] has a non-left-recursive path.
+expr_has_non_lr_path(
+  expr: PegExpr,
+  ix: RuleIndex,
+  nullable: [bool],
+  scc_stamp: [int],
+  cur_scc: int,
+) -> bool = match expr {
+  #literal(_) -> true,
+  #charClass(_) -> true,
+  #zeroOrMore(_) -> true,
+  #optional(_) -> true,
+  #ref(name) -> outside_scc(name, ix, scc_stamp, cur_scc),
+  #transparent(name) -> outside_scc(name, ix, scc_stamp, cur_scc),
+  #sepList(s) -> expr_has_non_lr_path(s.item, ix, nullable, scc_stamp, cur_scc),
+  #oneOrMore(e) -> expr_has_non_lr_path(e, ix, nullable, scc_stamp, cur_scc),
+  #andPred(e) -> expr_has_non_lr_path(e, ix, nullable, scc_stamp, cur_scc),
+  #notPred(e) -> expr_has_non_lr_path(e, ix, nullable, scc_stamp, cur_scc),
+  #wrapper(w) -> expr_has_non_lr_path(w.inner, ix, nullable, scc_stamp, cur_scc),
+  // An empty choice has no path; otherwise some item must have one.
+  #choice(xs) -> loop i {
+    initial .found = false;
+    while i < xs.len && !found;
+    found' = expr_has_non_lr_path(xs[i] else #outOfBounds -> #choice([]), ix, nullable, scc_stamp, cur_scc);
+  }.found,
+  #seq(xs) -> seq_has_non_lr_path(xs, ix, nullable, scc_stamp, cur_scc),
+};
+
+/// Sequence case of `expr_has_non_lr_path`.
+///
+/// Mirrors the `NonLrFrame::Seq` handling: an item without a path makes the sequence fail, a non-nullable
+/// item with a path makes it succeed, and a nullable item with a path moves on. An empty sequence and a
+/// sequence of nullable items with paths succeed.
+///
+/// ## Params
+/// - [xs]: Sequence items.
+/// - [ix]: Rule-name table.
+/// - [nullable]: Final per-rule nullability.
+/// - [scc_stamp]: Per rule, the id of the last SCC it was stamped with.
+/// - [cur_scc]: Id of the SCC being classified.
+///
+/// ## Returns
+/// `true` iff the sequence has a non-left-recursive path.
+local seq_has_non_lr_path(
+  xs: [PegExpr],
+  ix: RuleIndex,
+  nullable: [bool],
+  scc_stamp: [int],
+  cur_scc: int,
+) -> bool = loop i {
+  initial .result = true;
+  initial done = false;
+  while i < xs.len && !done;
+  x = xs[i] else #outOfBounds -> #seq([]);
+  if !expr_has_non_lr_path(x, ix, nullable, scc_stamp, cur_scc) {
+    result' = false;
+    done' = true;
+  } else if !expr_nullable(x, ix, nullable) {
+    done' = true;
+  };
+}.result;
+
+/// Returns `true` when [name] is undefined or names a rule outside SCC [cur_scc].
+///
+/// ## Params
+/// - [name]: Referenced rule name.
+/// - [ix]: Rule-name table.
+/// - [scc_stamp]: Per rule, the id of the last SCC it was stamped with.
+/// - [cur_scc]: Id of the SCC being classified.
+///
+/// ## Returns
+/// `true` iff the reference leaves the SCC (or goes nowhere).
+local outside_scc(
+  name: Utf8String,
+  ix: RuleIndex,
+  scc_stamp: [int],
+  cur_scc: int,
+) -> bool = match rule_index_lookup_rule(ix, name) {
+  #none -> true,
+  t -> (scc_stamp[t] else #outOfBounds -> cur_scc) != cur_scc,
+};

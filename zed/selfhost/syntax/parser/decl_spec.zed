@@ -1,0 +1,363 @@
+//! Parsers for the `law`, `proof`, `emit`, and `without` surface forms and function-body trailers
+//! (`zed/selfhost/syntax/parser/decl_spec.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/decl_spec.rs
+//!
+//! Covers `syntax.peg:75,103,114-124,195`: the `without` postfix tail, `emit` statements, `law` and `proof`
+//! declarations, and the `test`/`proof` trailers after a function body. The `interface` and struct `law`
+//! entry parsers of the same Rust file are in `syntax.parser.decl_spec_interface`. Every call into another
+//! Rust parser file goes through the [ParseHooks] record. Nodes are allocated and errors are pushed in the
+//! Rust order. Each parser here is linear in the tokens it consumes plus the cost of the hooks it calls.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_alloc_decl, arena_alloc_expr, arena_alloc_stmt};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
+
+import syntax.ast.decl.{StmtEmit};
+
+import syntax.ast.decl_item.{DeclLaw, DeclProof, TestCase};
+
+import syntax.ast.expr.{ExprWithout};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_kw,
+  bump,
+  current,
+  eat,
+  error_unexpected,
+  expect,
+  expect_ident,
+  peek,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{sync_to_decl, sync_to_stmt};
+
+/// Parses `base without facet[(args...)] Suffix*` after the base expression.
+///
+/// Mirrors `Parser::parse_without_tail` (`syntax.peg:195`, `design/04-04 §2.3.5`). The cursor is at
+/// `without`. A missing facet name allocates an `#error` expression over the consumed tokens. Otherwise the
+/// optional call arguments are parsed, the `#without` node is allocated, its sort directions are attached,
+/// and postfix suffixes continue from it.
+///
+/// ## Params
+/// - [p]: Parser state at `without`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the base expression.
+/// - [base]: Base expression.
+///
+/// ## Returns
+/// The parser and the resulting expression.
+parse_without_tail(p: Parser, h: ParseHooks, start: Span, base: ExprId) -> (Parser, ExprId) {
+  // Consume `without`.
+  (p1, _kw) = bump(p);
+  (p2, facet_tok) = expect_ident(p1, "facet name after `without`");
+  match facet_tok {
+    #none -> {
+      (a, id) = arena_alloc_expr(p2.arena, #error, start.merge(prev_span(p2)));
+      (p2 with { arena = a }, id)
+    },
+    (facet, _facet_span) -> {
+      // The argument list is optional; without it there are no sort directions.
+      (p3, args, sort_dirs) = if at(p2, #lParen) {
+        f_args = h.expr.parse_call_args;
+        (q, parsed, dirs) = f_args(p2, h);
+        (q, parsed, dirs)
+      } else { (p2, #none, []) };
+      span = start.merge(prev_span(p3));
+      (a, without_expr) = arena_alloc_expr(p3.arena, #without(ExprWithout(base:, facet:, args:)), span);
+      f_dirs = h.expr.attach_call_sort_dirs;
+      p4 = f_dirs(p3 with { arena = a }, h, without_expr, sort_dirs);
+      f_suffix = h.expr.parse_postfix_suffixes;
+      f_suffix(p4, h, start, without_expr)
+    },
+  }
+}
+
+/// Parses `emit target <- value;` or `emit value;`.
+///
+/// Mirrors `Parser::parse_emit_stmt` (`syntax.peg:75`). The cursor is at `emit`. A push target form is
+/// detected by lookahead and parsed by the push parser, which also consumes the `;`. The plain form parses
+/// one expression and requires `;`, skipping to the next statement when it is missing.
+///
+/// ## Params
+/// - [p]: Parser state at `emit`.
+/// - [h]: Hook record.
+/// - [start]: Span of the statement's first token.
+///
+/// ## Returns
+/// The parser and the `#emit` statement.
+parse_emit_stmt(p: Parser, h: ParseHooks, start: Span) -> (Parser, StmtId) {
+  // Consume `emit`.
+  (p1, _kw) = bump(p);
+  f_look = h.stmt.looks_like_push_from;
+  if f_look(p1, h, p1.pos) {
+    // `emit target <- value;`: the push parser reads the target, the value, and the `;`.
+    f_push = h.stmt.parse_push_parts;
+    (p2, target, value) = f_push(p1, h, false);
+    span = start.merge(prev_span(p2));
+    (a, id) = arena_alloc_stmt(p2.arena, #emit(StmtEmit(target:, value:)), span);
+    (p2 with { arena = a }, id)
+  } else {
+    // `emit value;`: a missing `;` skips to the next statement boundary.
+    f_expr = h.expr.parse_expr;
+    (p2, value) = f_expr(p1, h);
+    (p3, semi) = expect(p2, #semi);
+    p4 = match semi { #none -> sync_to_stmt(p3), _tok -> p3 };
+    span = start.merge(prev_span(p4));
+    (a, id) = arena_alloc_stmt(p4.arena, #emit(StmtEmit(target: #none, value:)), span);
+    (p4 with { arena = a }, id)
+  }
+}
+
+/// Parses `[local] law Name(Params) = Expr (';' | 'proof' Block)`.
+///
+/// Mirrors `Parser::parse_law_decl` (`syntax.peg:103`). The cursor is at `law`. A missing name or `=` aborts
+/// the declaration; a missing `(` records an ``"`(`"`` error and continues with no parameters.
+///
+/// ## Params
+/// - [p]: Parser state at `law`.
+/// - [h]: Hook record.
+/// - [start]: Span of the declaration's first token.
+/// - [is_local]: Whether `local` preceded the declaration (Rust `local`).
+///
+/// ## Returns
+/// The parser and the `#law` declaration (or the declaration made by `abort_decl`).
+parse_law_decl(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  // Consume `law`.
+  (p1, _kw) = bump(p);
+  (p2, name_tok) = expect_ident(p1, "law name");
+  match name_tok {
+    #none -> {
+      f_abort = h.stmt.abort_decl;
+      f_abort(p2, h, start)
+    },
+    (name, _name_span) -> {
+      // Without `(`, the law has no parameters and parsing continues at `=`.
+      (p3, params, param_pats) = if at(p2, #lParen) {
+        f_params = h.expr.parse_param_list;
+        f_params(p2, h)
+      } else { (error_unexpected(p2, "`(`", current(p2)), [], []) };
+      (p4, eq) = expect(p3, #eq);
+      match eq {
+        #none -> {
+          f_abort = h.stmt.abort_decl;
+          f_abort(p4, h, start)
+        },
+        _tok -> parse_law_decl_body(p4, h, start, is_local, name, params, param_pats),
+      }
+    },
+  }
+}
+
+/// Parses the body and the `;` or `proof` trailer of a `law` declaration, then allocates it.
+///
+/// Mirrors the part of `Parser::parse_law_decl` after the `=`. A missing `;` skips to the next declaration
+/// boundary. The parameter patterns are attached after the declaration is allocated.
+///
+/// ## Params
+/// - [p]: Parser state after `=`.
+/// - [h]: Hook record.
+/// - [start]: Span of the declaration's first token.
+/// - [is_local]: Whether `local` preceded the declaration.
+/// - [name]: Law name.
+/// - [params]: Parsed parameters.
+/// - [param_pats]: Destructuring patterns of the parameters, by parameter index.
+///
+/// ## Returns
+/// The parser and the `#law` declaration.
+parse_law_decl_body(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  is_local: bool,
+  name: SymId,
+  params: [Param],
+  param_pats: [(int, PatId)],
+) -> (Parser, DeclId) {
+  f_expr = h.expr.parse_expr;
+  (p1, body) = f_expr(p, h);
+  // A `proof` block replaces the closing `;`.
+  (p2, proof_expr) = if at_kw(p1, #proof) {
+    (q, block) = parse_proof_trailer_block(p1, h);
+    (q, block)
+  } else {
+    (q, semi) = expect(p1, #semi);
+    q2 = match semi { #none -> sync_to_decl(q), _tok -> q };
+    (q2, #none)
+  };
+  span = start.merge(prev_span(p2));
+  (a, id) = arena_alloc_decl(p2.arena, #law(DeclLaw(is_local:, name:, params:, body:, proof_expr:)), span);
+  f_pats = h.expr.attach_decl_param_pats;
+  (f_pats(p2 with { arena = a }, h, id, param_pats), id)
+}
+
+/// Parses `[local] proof [Name [(Params)]] Block`.
+///
+/// Mirrors `Parser::parse_proof_decl` (`design/04-06 §4`, `syntax.peg:124`). The cursor is at `proof`. The
+/// name is optional; parameters are read only after a name.
+///
+/// ## Params
+/// - [p]: Parser state at `proof`.
+/// - [h]: Hook record.
+/// - [start]: Span of the declaration's first token.
+/// - [is_local]: Whether `local` preceded the declaration (Rust `local`).
+///
+/// ## Returns
+/// The parser and the `#proof` declaration.
+parse_proof_decl(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  // Consume `proof`.
+  (p1, _kw) = bump(p);
+  (p2, name, params, param_pats) = match peek(p1) {
+    #ident(sym) -> {
+      (q, _name_tok) = bump(p1);
+      // Parameters may follow the name.
+      (q2, ps, pats) = if at(q, #lParen) {
+        f_params = h.expr.parse_param_list;
+        f_params(q, h)
+      } else { (q, [], []) };
+      (q2, sym, ps, pats)
+    },
+    _ -> (p1, #none, [], []),
+  };
+  f_block = h.expr.parse_body_block;
+  (p3, body) = f_block(p2, h, true);
+  span = start.merge(prev_span(p3));
+  (a, id) = arena_alloc_decl(p3.arena, #proof(DeclProof(is_local:, name:, params:, body:)), span);
+  f_pats = h.expr.attach_decl_param_pats;
+  (f_pats(p3 with { arena = a }, h, id, param_pats), id)
+}
+
+/// Parses a `proof { ... }` trailer block.
+///
+/// Mirrors `Parser::parse_proof_trailer_block` (`syntax.peg:124`). The cursor is at `proof`.
+///
+/// ## Params
+/// - [p]: Parser state at `proof`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the block expression.
+parse_proof_trailer_block(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  // Consume `proof`.
+  (p1, _kw) = bump(p);
+  f_block = h.expr.parse_body_block;
+  f_block(p1, h, true)
+}
+
+/// Parses a function or method body followed by zero or more `test`/`proof` trailers.
+///
+/// Mirrors `Parser::parse_fn_body_and_trailers` (`syntax.peg:114-117`). An `= expr` body ends with `;` unless
+/// trailers follow; a missing `;` skips to the next declaration boundary. A block body may be followed by
+/// trailers directly.
+///
+/// ## Params
+/// - [p]: Parser state at `=` or the body `{`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser, the body, the test cases, and the proof blocks in source order.
+parse_fn_body_and_trailers(p: Parser, h: ParseHooks) -> (Parser, ExprId, [TestCase], [ExprId]) {
+  (p1, eq) = eat(p, #eq);
+  match eq {
+    #none -> {
+      f_block = h.expr.parse_body_block;
+      (p2, block) = f_block(p1, h, true);
+      (p3, tests, proofs) = parse_callable_trailers(p2, h);
+      (p3, block, tests, proofs)
+    },
+    _tok -> {
+      f_expr = h.expr.parse_expr;
+      (p2, expr) = f_expr(p1, h);
+      if at_kw(p2, #test) || at_kw(p2, #proof) {
+        (p3, tests, proofs) = parse_callable_trailers(p2, h);
+        (p3, expr, tests, proofs)
+      } else {
+        // No trailers: the expression body needs its `;`.
+        (p3, semi) = expect(p2, #semi);
+        p4 = match semi { #none -> sync_to_decl(p3), _semi -> p3 };
+        (p4, expr, [], [])
+      }
+    },
+  }
+}
+
+/// Parses consecutive `test` and `proof` trailers.
+///
+/// Mirrors `Parser::parse_callable_trailers`. The Rust version appends to two caller-owned vectors; both
+/// start empty at every call site, so here they are returned instead.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser, the test cases, and the proof blocks.
+parse_callable_trailers(p: Parser, h: ParseHooks) -> (Parser, [TestCase], [ExprId]) {
+  r = loop {
+    initial .q: Parser = p;
+    initial .tests: [TestCase] = [];
+    initial .proofs: [ExprId] = [];
+    while at_kw(q, #test) || at_kw(q, #proof);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_t2_p2 = callable_trailer_step(q, h, tests, proofs);
+    (q2, t2, p2) = q2_t2_p2;
+    q' = q2;
+    tests' = t2;
+    proofs' = p2;
+  };
+  (r.q, r.tests, r.proofs)
+}
+
+/// Parses one `test` table or `proof` block trailer.
+///
+/// Mirrors one iteration of the `Parser::parse_callable_trailers` loop.
+///
+/// ## Params
+/// - [p]: Parser state at `test` or `proof`.
+/// - [h]: Hook record.
+/// - [tests]: Test cases so far.
+/// - [proofs]: Proof blocks so far.
+///
+/// ## Returns
+/// The parser and the updated test cases and proof blocks.
+callable_trailer_step(p: Parser, h: ParseHooks, tests: [TestCase], proofs: [ExprId]) -> (
+  Parser,
+  [TestCase],
+  [ExprId],
+) = if at_kw(p, #test) {
+  f_tests = h.stmt.parse_test_table;
+  (p1, more) = f_tests(p, h);
+  (p1, append_tests(tests, more), proofs)
+} else {
+  (p1, block) = parse_proof_trailer_block(p, h);
+  (p1, tests, proofs.push(block))
+};
+
+/// Appends the test cases of [more] to [acc].
+///
+/// Mirrors `Vec::extend` in `Parser::parse_callable_trailers`. Each case is pushed in place, so the cost is
+/// linear in the length of [more].
+///
+/// ## Params
+/// - [acc]: Test cases so far.
+/// - [more]: Test cases of one `test` table.
+///
+/// ## Returns
+/// [acc] followed by [more].
+append_tests(acc: [TestCase], more: [TestCase]) -> [TestCase] = loop i {
+  initial .out: [TestCase] = acc;
+  while i < more.len;
+  out' = match more[i] else #outOfBounds -> #none { #none -> out, t -> out.push(t) };
+}.out;

@@ -1,0 +1,249 @@
+//! Cursor state and leaf scanners of the PEG expression parser.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/parse.rs
+//!
+//! This part holds `ExprParser`, its cursor methods and the non-recursive scanners (identifiers, quoted
+//! literals, character classes). `syntax/peg/parse_expr.zed` holds the recursive descent and
+//! `syntax/peg/parse.zed` the line-level driver. The parser reads the grammar bytes once and keeps byte
+//! offsets; the expression occupies `[base, end)`, and error columns are `pos - base + 1`, the byte column
+//! inside that expression text, exactly as in Rust. Each scanner touches each byte once (`O(n)`).
+
+import syntax.peg.types.{
+  PegErrorSyntax,
+  PegExpr,
+  peg_bytes_str,
+  peg_int_dec,
+  peg_is_ascii_ws,
+  peg_utf8_width,
+};
+
+/// Returns `true` when [b] may start a PEG identifier (ASCII letter or `_`).
+///
+/// Mirrors `is_ident_start`.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` iff [b] is `A-Z`, `a-z` or `_`.
+is_ident_start(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+
+/// Returns `true` when [b] may continue a PEG identifier (ASCII letter, digit or `_`).
+///
+/// Mirrors `is_ident_char`.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` iff [b] is `A-Z`, `a-z`, `0-9` or `_`.
+is_ident_char(b: int) -> bool = is_ident_start(b) || b >= 48 && b <= 57;
+
+/// Maximum nesting depth permitted in a single PEG grammar expression.
+///
+/// Mirrors `MAX_PEG_PARSE_DEPTH`.
+///
+/// ## Returns
+/// `256`.
+max_peg_parse_depth() -> int = 256;
+
+/// Cursor state of the expression parser.
+///
+/// Mirrors `ExprParser`; the borrowed `src` and `bytes` become the shared byte array plus `[base, end)`.
+///
+/// ## Fields
+/// - [pos]: Absolute byte offset of the next unread byte.
+/// - [base]: Absolute offset of the first byte of the expression text.
+/// - [end]: Absolute offset one past the last byte of the expression text.
+/// - [line]: 1-based grammar line number used in errors.
+/// - [depth]: Current nesting depth.
+struct ExprParser { pos: int, base: int, end: int, line: int, depth: int }
+
+/// Increments the nesting depth, failing once it reaches the limit.
+///
+/// Mirrors `ExprParser::enter_depth`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The state with `depth + 1`.
+///
+/// ## Fails
+/// - [#syntax]: When `depth >= max_peg_parse_depth()`.
+enter_depth(p: ExprParser) -> ExprParser | #syntax(PegErrorSyntax) = if p.depth >= max_peg_parse_depth() {
+  err(p, "PEG expression nesting exceeds maximum depth of " ++ peg_int_dec(max_peg_parse_depth()))
+} else { p with { depth = p.depth + 1 } };
+
+/// Decrements the nesting depth, saturating at zero.
+///
+/// Mirrors `ExprParser::leave_depth`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The state with `max(depth - 1, 0)`.
+leave_depth(p: ExprParser) -> ExprParser = p with { depth = max(p.depth - 1, 0) };
+
+/// Builds a syntax error at the current position.
+///
+/// Mirrors `ExprParser::err`; the column is relative to the start of the expression text.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [message]: Error message.
+///
+/// ## Returns
+/// `#syntax` error with `col = pos - base + 1`.
+err(p: ExprParser, message: Utf8String) -> #syntax(PegErrorSyntax) = #syntax(
+  PegErrorSyntax(line: p.line, col: p.pos - p.base + 1, message:),
+);
+
+/// Skips ASCII whitespace bytes.
+///
+/// Mirrors `ExprParser::skip_ws`.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The state positioned at the next non-whitespace byte or at the end.
+skip_ws(bs: Bytes, p: ExprParser) -> ExprParser {
+  stop = loop {
+    initial .pos = p.pos;
+    while pos < p.end && peg_is_ascii_ws(bs[pos] else #outOfBounds -> 0);
+    pos' = pos + 1;
+  }.pos;
+  p with { pos = stop }
+}
+
+/// Returns the next byte without consuming it.
+///
+/// Mirrors `ExprParser::peek`.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The byte at `pos`, or `-1` at the end of the expression text.
+peek(bs: Bytes, p: ExprParser) -> int = if p.pos < p.end { bs[p.pos] else #outOfBounds -> -1 } else { -1 };
+
+/// Reads an identifier `[A-Za-z_][A-Za-z0-9_]*` at the cursor.
+///
+/// Mirrors `ExprParser::read_ident`.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The state after the identifier and its text.
+///
+/// ## Fails
+/// - [#syntax]: `expected identifier` when the next byte cannot start one.
+read_ident(bs: Bytes, p: ExprParser) -> (ExprParser, Utf8String) | #syntax(PegErrorSyntax) {
+  b = peek(bs, p);
+  if b == -1 || !is_ident_start(b) { err(p, "expected identifier") } else {
+    // The first byte is already checked; extend over identifier bytes.
+    stop = loop {
+      initial .pos = p.pos + 1;
+      while pos < p.end && is_ident_char(bs[pos] else #outOfBounds -> 0);
+      pos' = pos + 1;
+    }.pos;
+    (p with { pos = stop }, peg_bytes_str(bs, p.pos, stop))
+  }
+}
+
+/// Scans a quoted region that ends at byte [close], stepping over backslash escapes.
+///
+/// Shared scanning loop of `ExprParser::parse_literal` and `ExprParser::parse_char_class`. A backslash
+/// consumes the next whole UTF-8 character; a backslash at the end of the text is an unterminated escape.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [start]: Offset just after the opening quote or bracket.
+/// - [end]: End of the expression text.
+/// - [close]: Closing byte (`'`, `"` or `]`).
+///
+/// ## Returns
+/// `(pos, kind)`: `kind == 0` when [close] was found at `pos`, `1` for an unterminated escape (with `pos`
+/// just after the backslash), `2` when the text ended first (with `pos == end`).
+local scan_quoted(bs: Bytes, start: int, end: int, close: int) -> (int, int) {
+  r = loop {
+    initial .pos = start;
+    initial .kind = 2;
+    initial done = false;
+    while pos < end && !done;
+    b = bs[pos] else #outOfBounds -> 0;
+    if b == 92 {
+      // Skip the backslash, then the whole escaped character.
+      if pos + 1 >= end {
+        pos' = pos + 1;
+        kind' = 1;
+        done' = true;
+      } else {
+        pos' = pos + 1 + peg_utf8_width(bs[pos + 1] else #outOfBounds -> 0);
+      };
+    } else if b == close {
+      kind' = 0;
+      done' = true;
+    } else {
+      pos' = pos + 1;
+    };
+  };
+  (r.pos, r.kind)
+}
+
+/// Parses a quoted literal `'...'` or `"..."`, keeping escapes raw.
+///
+/// Mirrors `ExprParser::parse_literal`.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state positioned at the opening quote.
+///
+/// ## Returns
+/// The state after the closing quote and a `#literal` with the raw body.
+///
+/// ## Fails
+/// - [#syntax]: `unterminated escape in PEG literal` or `unterminated PEG string literal`.
+parse_literal(bs: Bytes, p: ExprParser) -> (ExprParser, PegExpr) | #syntax(PegErrorSyntax) {
+  quote = peek(bs, p);
+  start = p.pos + 1;
+  (stop, kind) = scan_quoted(bs, start, p.end, quote);
+  // `kind` selects the closing quote, a dangling backslash, or the end of the text.
+  if kind == 0 { (p with { pos = stop + 1 }, #literal(peg_bytes_str(bs, start, stop))) } else if kind == 1 {
+    err(p with { pos = stop }, "unterminated escape in PEG literal")
+  } else { err(p with { pos = stop }, "unterminated PEG string literal") }
+}
+
+/// Parses a character class `[...]`, keeping escapes raw.
+///
+/// Mirrors `ExprParser::parse_char_class`.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state positioned at `[`.
+///
+/// ## Returns
+/// The state after `]` and a `#charClass` with the raw body.
+///
+/// ## Fails
+/// - [#syntax]: `unterminated escape in PEG character class`, the empty-class error (reported just after the
+///   `]`), or `unterminated PEG character class`.
+parse_char_class(bs: Bytes, p: ExprParser) -> (ExprParser, PegExpr) | #syntax(PegErrorSyntax) {
+  start = p.pos + 1;
+  (stop, kind) = scan_quoted(bs, start, p.end, 93);
+  // Same three outcomes as a literal, plus the empty-body check after `]`.
+  if kind == 0 {
+    after = p with { pos = stop + 1 };
+    if stop == start { err(after, "empty PEG character class `[]`") } else {
+      (after, #charClass(peg_bytes_str(bs, start, stop)))
+    }
+  } else if kind == 1 { err(p with { pos = stop }, "unterminated escape in PEG character class") } else {
+    err(p with { pos = stop }, "unterminated PEG character class")
+  }
+}

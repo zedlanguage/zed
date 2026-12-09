@@ -1,0 +1,462 @@
+//! Parameter lists, including nested tuple-destructuring `TupleParam` (`syntax.peg:74-79`), and the
+//! side-table attach functions (`zed/selfhost/syntax/parser/param_arg.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/param_arg.rs
+//!
+//! Each list is parsed by a flag-driven loop whose step function returns the updated parser, the accumulated
+//! lists, and whether to continue; a `false` flag plays the role of the Rust `break`, and a step that ends
+//! after a successful resync plays the role of `continue`. The `attach_*` functions copy the collected
+//! `(index, value)` entries into the arena side tables after the owning node is allocated. The call-argument
+//! half of `param_arg.rs` is in `param_arg_call.zed`.
+
+import intern.interner.{interner_intern, interner_resolve};
+
+import span.types.{u32_max};
+
+import syntax.token.{Token};
+
+import syntax.ast.{AstArena, arena_alloc_pat};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
+
+import syntax.ast.expr_ops.{Param, SortDir};
+
+import syntax.ast.side.{
+  arena_set_annot_arg_sort_dir,
+  arena_set_annot_expr_arg_sort_dir,
+  arena_set_call_arg_sort_dir,
+  arena_set_decl_param_pat,
+  arena_set_expr_param_pat,
+};
+
+import syntax.ast.spec_meta_arena.{arena_mark_erased_param};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  enter_depth,
+  error_unexpected,
+  expect,
+  expect_close,
+  expect_ident,
+  leave_depth,
+  peek,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
+
+/// Converts a list length to a side-table index.
+///
+/// Mirrors `u32::try_from(len).unwrap_or(u32::MAX)`.
+///
+/// ## Params
+/// - [n]: List length.
+///
+/// ## Returns
+/// [n], or `u32::MAX` when [n] does not fit in `u32`.
+clamp_index(n: int) -> int = if n > u32_max() then u32_max() else n;
+
+/// Parses an optional `: Type` annotation.
+///
+/// Mirrors the `if self.eat(TokenKind::Colon).is_some() { Some(self.parse_type()) }` pattern.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record supplying `parse_type`.
+///
+/// ## Returns
+/// The parser and the type, or `#none` when no `:` follows.
+param_type_annot(p: Parser, h: ParseHooks) -> (Parser, TypeId | #none) {
+  (p1, colon) = eat(p, #colon);
+  match colon {
+    #none -> (p1, #none),
+    _tok -> {
+      parse_type = h.expr.parse_type;
+      (p2, ty) = parse_type(p1, h);
+      (p2, ty)
+    },
+  }
+}
+
+/// Parses a parenthesized parameter list (`syntax.peg:74-79`).
+///
+/// Mirrors `Parser::parse_param_list`. Each tuple-destructuring parameter gets the parameter name `_` and an
+/// entry `(param_idx, pat)` in the second list.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record supplying `parse_type` and `parse_expr`.
+///
+/// ## Returns
+/// The parser, the parameters, and the tuple-pattern entries; two empty lists when `(` is missing.
+parse_param_list(p: Parser, h: ParseHooks) -> (Parser, [Param], [(int, PatId)]) {
+  (p1, open) = expect(p, #lParen);
+  match open {
+    #none -> (p1, [], []),
+    open_tok -> {
+      // One step per parameter; `go` becomes false where Rust breaks out.
+      r = loop {
+        initial .q: Parser = p1;
+        initial .params: [Param] = [];
+        initial .pats: [(int, PatId)] = [];
+        initial .go: bool = true;
+        while go && !at(q, #rParen) && !at_eof(q);
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        q2_params2_pats2_go2 = param_item_step(q, h, params, pats);
+        (q2, params2, pats2, go2) = q2_params2_pats2_go2;
+        q' = q2;
+        params' = params2;
+        pats' = pats2;
+        go' = go2;
+      };
+      (p2, _close) = expect_close(r.q, "(", open_tok.span, #rParen);
+      (p2, r.params, r.pats)
+    },
+  }
+}
+
+/// Reports whether the current token is the `@erased` parameter annotation.
+///
+/// Mirrors the `matches!(self.peek(), TokenKind::Annot(name) if ... == Some("erased"))` check in
+/// `Parser::parse_param_list`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `true` iff the current token is `@erased`.
+local at_erased_annot(p: Parser) -> bool = match peek(p) {
+  #annot(name) -> match interner_resolve(p.interner, name) { #none -> false, text -> text == "erased" },
+  _ -> false,
+};
+
+/// Parses one parameter of a parameter list and the separator after it.
+///
+/// Mirrors the loop body of `Parser::parse_param_list`. A parameter that fails to parse resynchronizes with
+/// `sync_to_delim_item` and skips the separator check, as the Rust `continue` does.
+///
+/// ## Params
+/// - [p]: Parser state at a parameter.
+/// - [h]: Hook record supplying `parse_type` and `parse_expr`.
+/// - [params]: Parameters so far.
+/// - [pats]: Tuple-pattern entries so far.
+///
+/// ## Returns
+/// The parser, both lists, and whether the list continues.
+param_item_step(p: Parser, h: ParseHooks, params: [Param], pats: [(int, PatId)]) -> (
+  Parser,
+  [Param],
+  [(int, PatId)],
+  bool,
+) {
+  err_before = p.errors.len;
+  erased = at_erased_annot(p);
+  p0 = if erased {
+    (q, _tok) = bump(p);
+    q
+  } else { p };
+  p_start = current(p0).span;
+  if !erased && at(p0, #lParen) {
+    (p1, pat) = parse_tuple_param(p0);
+    match pat {
+      #none -> {
+        (p2, ok) = sync_to_delim_item(p1, #rParen);
+        (p2, params, pats, ok)
+      },
+      pid -> {
+        (p2, ty) = param_type_annot(p1, h);
+        span = p_start.merge(prev_span(p2));
+        idx = clamp_index(params.len);
+        // A destructured parameter is named `_`; the pattern lives in the side list.
+        (it, wild_name) = interner_intern(p2.interner, "_");
+        param = Param(name: wild_name, ty:, default: #none, span:);
+        (p3, ok) = finish_delim_item(p2 with { interner = it }, #rParen, err_before, "`,` or `)`");
+        (p3, params.push(param), pats.push((idx, pid)), ok)
+      },
+    }
+  } else {
+    (p1, ident) = expect_ident(p0, "parameter name");
+    match ident {
+      #none -> {
+        (p2, ok) = sync_to_delim_item(p1, #rParen);
+        (p2, params, pats, ok)
+      },
+      (name, _name_span) -> {
+        (p2, ty) = param_type_annot(p1, h);
+        (p3, default) = param_default(p2, h);
+        span = p_start.merge(prev_span(p3));
+        p3e = if erased then p3 with { arena = arena_mark_erased_param(p3.arena, span) } else p3;
+        (p4, ok) = finish_delim_item(p3e, #rParen, err_before, "`,` or `)`");
+        (p4, params.push(Param(name:, ty:, default:, span:)), pats, ok)
+      },
+    }
+  }
+}
+
+/// Parses an optional `= Expr` parameter default.
+///
+/// Mirrors the `default` binding of `Parser::parse_param_list`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record supplying `parse_expr`.
+///
+/// ## Returns
+/// The parser and the default expression, or `#none` when no `=` follows.
+param_default(p: Parser, h: ParseHooks) -> (Parser, ExprId | #none) {
+  (p1, eq) = eat(p, #eq);
+  match eq {
+    #none -> (p1, #none),
+    _tok -> {
+      parse_expr = h.expr.parse_expr;
+      (p2, e) = parse_expr(p1, h);
+      (p2, e)
+    },
+  }
+}
+
+/// Parses a tuple-destructuring parameter `(Target, Target, ...)` with nesting (`syntax.peg:77`).
+///
+/// Mirrors `Parser::parse_tuple_param`. Nesting is limited by `enter_depth`. Fewer than two elements is an
+/// error; it is reported only when the elements themselves recorded none.
+///
+/// ## Params
+/// - [p]: Parser state at `(`.
+///
+/// ## Returns
+/// The parser and the tuple pattern, or `#none` on failure.
+parse_tuple_param(p: Parser) -> (Parser, PatId | #none) {
+  open_span = current(p).span;
+  (p1, ok) = enter_depth(p);
+  if !ok { (p1, #none) } else {
+    err_start = p1.errors.len;
+    (p2, _open) = bump(p1);
+    // One step per element; `go` becomes false where Rust breaks out.
+    r = loop {
+      initial .q: Parser = p2;
+      initial .elems: [PatId] = [];
+      initial .go: bool = true;
+      while go && !at(q, #rParen) && !at_eof(q);
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q2_elems2_go2 = tuple_param_elem_step(q, elems);
+      (q2, elems2, go2) = q2_elems2_go2;
+      q' = q2;
+      elems' = elems2;
+      go' = go2;
+    };
+    (p3, _close) = expect_close(r.q, "(", open_span, #rParen);
+    p4 = leave_depth(p3);
+    span = open_span.merge(prev_span(p4));
+    if r.elems.len < 2 {
+      found = Token(kind: #rParen, span:);
+      p5 = if p4.errors.len == err_start then error_unexpected(
+        p4,
+        "at least two tuple parameter elements",
+        found,
+      ) else p4;
+      (p5, #none)
+    } else {
+      (a, id) = arena_alloc_pat(p4.arena, #tuple(r.elems), span);
+      (p4 with { arena = a }, id)
+    }
+  }
+}
+
+/// Parses one element of a tuple parameter and the separator after it.
+///
+/// Mirrors the loop body of `Parser::parse_tuple_param`.
+///
+/// ## Params
+/// - [p]: Parser state at an element.
+/// - [elems]: Elements so far.
+///
+/// ## Returns
+/// The parser, the elements, and whether the tuple continues.
+tuple_param_elem_step(p: Parser, elems: [PatId]) -> (Parser, [PatId], bool) {
+  err_before = p.errors.len;
+  (p1, elem) = parse_tuple_param_elem(p);
+  match elem {
+    #none -> {
+      (p2, ok) = sync_to_delim_item(p1, #rParen);
+      (p2, elems, ok)
+    },
+    e -> {
+      (p2, ok) = finish_delim_item(p1, #rParen, err_before, "`,` or `)`");
+      (p2, elems.push(e), ok)
+    },
+  }
+}
+
+/// Parses one tuple-parameter element: a name, `_`, or a nested tuple.
+///
+/// Mirrors `Parser::parse_tuple_param_elem`. Any other token is reported and not consumed.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser and the element pattern, or `#none` on failure.
+parse_tuple_param_elem(p: Parser) -> (Parser, PatId | #none) {
+  tok = current(p);
+  match tok.kind {
+    #ident(sym) -> {
+      (p1, _tok) = bump(p);
+      (a, id) = arena_alloc_pat(p1.arena, #name(sym), tok.span);
+      (p1 with { arena = a }, id)
+    },
+    #underscore -> {
+      (p1, _tok) = bump(p);
+      (a, id) = arena_alloc_pat(p1.arena, #wild, tok.span);
+      (p1 with { arena = a }, id)
+    },
+    #lParen -> parse_tuple_param(p),
+    _ -> (error_unexpected(p, "parameter name, `_`, or tuple pattern", tok), #none),
+  }
+}
+
+/// Records `asc`/`desc` markers for the arguments of a call expression.
+///
+/// Mirrors `Parser::attach_call_sort_dirs`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept for the hook type).
+/// - [expr]: Call expression.
+/// - [dirs]: `(arg_idx, dir)` entries.
+///
+/// ## Returns
+/// The parser with the side-table entries set in list order.
+attach_call_sort_dirs(p: Parser, h: ParseHooks, expr: ExprId, dirs: [(int, SortDir)]) -> Parser {
+  // Later entries overwrite earlier ones for the same index, as in Rust.
+  a = loop i {
+    initial .acc: AstArena = p.arena;
+    while i < dirs.len;
+    acc' = match dirs[i] else #outOfBounds -> #none {
+      #none -> acc,
+      (idx, dir) -> arena_set_call_arg_sort_dir(acc, expr, idx, dir),
+    };
+  }.acc;
+  p with { arena = a }
+}
+
+/// Records tuple-destructuring patterns for the parameters of a lambda expression.
+///
+/// Mirrors `Parser::attach_expr_param_pats`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept for the hook type).
+/// - [expr]: Lambda expression.
+/// - [pats]: `(param_idx, pat)` entries.
+///
+/// ## Returns
+/// The parser with the side-table entries set in list order.
+attach_expr_param_pats(p: Parser, h: ParseHooks, expr: ExprId, pats: [(int, PatId)]) -> Parser {
+  // Each entry sets one slot.
+  a = loop i {
+    initial .acc: AstArena = p.arena;
+    while i < pats.len;
+    acc' = match pats[i] else #outOfBounds -> #none {
+      #none -> acc,
+      (idx, pat) -> arena_set_expr_param_pat(acc, expr, idx, pat),
+    };
+  }.acc;
+  p with { arena = a }
+}
+
+/// Records tuple-destructuring patterns for the parameters of a declaration.
+///
+/// Mirrors `Parser::attach_decl_param_pats`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept for the hook type).
+/// - [decl]: Declaration.
+/// - [pats]: `(param_idx, pat)` entries.
+///
+/// ## Returns
+/// The parser with the side-table entries set in list order.
+attach_decl_param_pats(p: Parser, h: ParseHooks, decl: DeclId, pats: [(int, PatId)]) -> Parser {
+  // Each entry sets one slot.
+  a = loop i {
+    initial .acc: AstArena = p.arena;
+    while i < pats.len;
+    acc' = match pats[i] else #outOfBounds -> #none {
+      #none -> acc,
+      (idx, pat) -> arena_set_decl_param_pat(acc, decl, idx, pat),
+    };
+  }.acc;
+  p with { arena = a }
+}
+
+/// Records `asc`/`desc` markers for the arguments of one annotation on a declaration.
+///
+/// Mirrors `Parser::attach_annot_sort_dirs`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept for the hook type).
+/// - [decl]: Declaration carrying the annotation.
+/// - [annot_idx]: Annotation index.
+/// - [dirs]: `(arg_idx, dir)` entries.
+///
+/// ## Returns
+/// The parser with the side-table entries set in list order.
+attach_annot_sort_dirs(
+  p: Parser,
+  h: ParseHooks,
+  decl: DeclId,
+  annot_idx: int,
+  dirs: [(int, SortDir)],
+) -> Parser {
+  // Each entry sets one slot.
+  a = loop i {
+    initial .acc: AstArena = p.arena;
+    while i < dirs.len;
+    acc' = match dirs[i] else #outOfBounds -> #none {
+      #none -> acc,
+      (arg_idx, dir) -> arena_set_annot_arg_sort_dir(acc, decl, annot_idx, arg_idx, dir),
+    };
+  }.acc;
+  p with { arena = a }
+}
+
+/// Records `asc`/`desc` markers for the arguments of one annotation on an expression.
+///
+/// Mirrors `Parser::attach_annot_expr_sort_dirs`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept for the hook type).
+/// - [expr]: Expression carrying the annotation.
+/// - [annot_idx]: Annotation index.
+/// - [dirs]: `(arg_idx, dir)` entries.
+///
+/// ## Returns
+/// The parser with the side-table entries set in list order.
+attach_annot_expr_sort_dirs(
+  p: Parser,
+  h: ParseHooks,
+  expr: ExprId,
+  annot_idx: int,
+  dirs: [(int, SortDir)],
+) -> Parser {
+  // Each entry sets one slot.
+  a = loop i {
+    initial .acc: AstArena = p.arena;
+    while i < dirs.len;
+    acc' = match dirs[i] else #outOfBounds -> #none {
+      #none -> acc,
+      (arg_idx, dir) -> arena_set_annot_expr_arg_sort_dir(acc, expr, annot_idx, arg_idx, dir),
+    };
+  }.acc;
+  p with { arena = a }
+}

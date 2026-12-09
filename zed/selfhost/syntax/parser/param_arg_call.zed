@@ -1,0 +1,194 @@
+//! Call-argument lists, including labeled arguments and `SortArg` `asc`/`desc` (`syntax.peg:190-195`)
+//! (`zed/selfhost/syntax/parser/param_arg_call.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/param_arg.rs
+//!
+//! Second part of the port of `param_arg.rs`: `parse_call_args` and `take_call_arg_label`. The list is parsed
+//! by a flag-driven loop whose step function returns the updated parser, the accumulated lists, and whether
+//! to continue; a `false` flag plays the role of the Rust `break`.
+
+import intern.interner.{SymId, interner_intern};
+
+import syntax.token.{keyword_as_str};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.expr_ops.{CallArg, SortDir};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  error_unexpected,
+  expect_close,
+  peek,
+  peek_at,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item};
+
+import syntax.parser.param_arg.{clamp_index};
+
+/// Parses a parenthesized call-argument list (`syntax.peg:190-195`).
+///
+/// Mirrors `Parser::parse_call_args`. The `(` is consumed without a check: every caller is at `(`. Each
+/// `asc`/`desc` argument adds an entry `(arg_idx, dir)` to the second list.
+///
+/// ## Params
+/// - [p]: Parser state at `(`.
+/// - [h]: Hook record supplying `parse_expr`.
+///
+/// ## Returns
+/// The parser, the arguments, and the sort-direction entries.
+parse_call_args(p: Parser, h: ParseHooks) -> (Parser, [CallArg], [(int, SortDir)]) {
+  (p1, open_tok) = bump(p);
+  // One step per argument; `go` becomes false where Rust breaks out.
+  r = loop {
+    initial .q: Parser = p1;
+    initial .args: [CallArg] = [];
+    initial .dirs: [(int, SortDir)] = [];
+    initial .go: bool = true;
+    while go && !at(q, #rParen) && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_args2_dirs2_go2 = call_arg_step(q, h, args, dirs);
+    (q2, args2, dirs2, go2) = q2_args2_dirs2_go2;
+    q' = q2;
+    args' = args2;
+    dirs' = dirs2;
+    go' = go2;
+  };
+  (p2, _close) = expect_close(r.q, "(", open_tok.span, #rParen);
+  (p2, r.args, r.dirs)
+}
+
+/// Parses one call argument and the separator after it.
+///
+/// Mirrors the loop body of `Parser::parse_call_args`. A `...` directly before `)` after at least one
+/// argument is a rest marker and ends the list; any other `...` is an error.
+///
+/// ## Params
+/// - [p]: Parser state at an argument.
+/// - [h]: Hook record supplying `parse_expr`.
+/// - [args]: Arguments so far.
+/// - [dirs]: Sort-direction entries so far.
+///
+/// ## Returns
+/// The parser, both lists, and whether the list continues.
+call_arg_step(p: Parser, h: ParseHooks, args: [CallArg], dirs: [(int, SortDir)]) -> (
+  Parser,
+  [CallArg],
+  [(int, SortDir)],
+  bool,
+) {
+  err_before = p.errors.len;
+  arg_start = current(p).span;
+  if at(p, #dotDotDot) {
+    (p1, tok) = bump(p);
+    if args.len > 0 && at(p1, #rParen) {
+      (p1, args.push(CallArg(label: #none, value: #none, span: tok.span)), dirs, false)
+    } else {
+      p2 = error_unexpected(p1, "argument", tok);
+      (p3, ok) = finish_delim_item(p2, #rParen, err_before, "`,` or `)`");
+      (p3, args, dirs, ok)
+    }
+  } else {
+    (p1, label, value, dir) = parse_call_arg_body(p, h);
+    span = arg_start.merge(prev_span(p1));
+    // The entry index is the argument's position, taken before the push.
+    dirs2 = match dir { #none -> dirs, d -> dirs.push((clamp_index(args.len), d)) };
+    (p2, ok) = finish_delim_item(p1, #rParen, err_before, "`,` or `)`");
+    (p2, args.push(CallArg(label:, value:, span:)), dirs2, ok)
+  }
+}
+
+/// Parses the label, sort direction, and value of one call argument.
+///
+/// Mirrors the `(label, value, dir)` binding of `Parser::parse_call_args`: `label: value`, `asc value`,
+/// `desc value`, or a plain expression. A label or direction followed by `,` or `)` has no value.
+///
+/// ## Params
+/// - [p]: Parser state at an argument.
+/// - [h]: Hook record supplying `parse_expr`.
+///
+/// ## Returns
+/// The parser, the label, the value, and the sort direction.
+parse_call_arg_body(p: Parser, h: ParseHooks) -> (Parser, SymId | #none, ExprId | #none, SortDir | #none) {
+  (p1, label) = take_call_arg_label(p);
+  match label {
+    #none -> match peek(p1) {
+      #kw(#asc) -> {
+        (p2, _kw) = bump(p1);
+        (p3, value) = call_arg_value(p2, h);
+        (p3, #none, value, #asc)
+      },
+      #kw(#desc) -> {
+        (p2, _kw) = bump(p1);
+        (p3, value) = call_arg_value(p2, h);
+        (p3, #none, value, #desc)
+      },
+      _ -> {
+        parse_expr = h.expr.parse_expr;
+        (p2, e) = parse_expr(p1, h);
+        (p2, #none, e, #none)
+      },
+    },
+    sym -> {
+      // Consume the `:` after the label.
+      (p2, _colon) = bump(p1);
+      (p3, value) = call_arg_value(p2, h);
+      (p3, sym, value, #none)
+    },
+  }
+}
+
+/// Parses the value after a label or sort direction, which may be omitted.
+///
+/// Mirrors the `val` bindings of `Parser::parse_call_args`.
+///
+/// ## Params
+/// - [p]: Parser state after the label or direction.
+/// - [h]: Hook record supplying `parse_expr`.
+///
+/// ## Returns
+/// The parser and the value, or `#none` when the next token is `,` or `)`.
+call_arg_value(p: Parser, h: ParseHooks) -> (Parser, ExprId | #none) = if at(p, #comma) || at(p, #rParen) {
+  (p, #none)
+} else {
+  parse_expr = h.expr.parse_expr;
+  (p1, e) = parse_expr(p, h);
+  (p1, e)
+};
+
+/// Consumes a call-argument label `name` or `else` when `:` follows it.
+///
+/// Mirrors `Parser::take_call_arg_label`. The `:` itself is left for the caller.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser and the label symbol, or `#none` (with nothing consumed) when there is no label.
+take_call_arg_label(p: Parser) -> (Parser, SymId | #none) = if !tok_kind_eq(peek_at(p, 1), #colon) {
+  (p, #none)
+} else {
+  match peek(p) {
+    #ident(sym) -> {
+      (p1, _tok) = bump(p);
+      (p1, sym)
+    },
+    #kw(#else) -> {
+      (p1, _tok) = bump(p);
+      (it, sym) = interner_intern(p1.interner, keyword_as_str(#else));
+      (p1 with { interner = it }, sym)
+    },
+    _ -> (p, #none),
+  }
+};

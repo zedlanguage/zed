@@ -1,0 +1,406 @@
+//! Iterative `$O(V + E)$` structural loop syntax walker (`analyze_loop_syntax`).
+//!
+//! Mirrors: crates/zed-syntax/src/ast/gen_walk.rs
+//!
+//! An explicit work stack replaces recursion, so loops with thousands of statements run in linear time and
+//! constant native stack. Each step pops one task, visits it (which queues its children in source order) and
+//! flushes the children onto the stack, which yields a pre-order, source-order walk. The walk does not enter
+//! nested `loop` or lambda bodies; nested `for` bodies are entered with `in_nested_for` set, so their stops
+//! are not recorded while their generation updates and `::frames` lookbacks are. The walker state and the
+//! recording helpers live in `syntax.ast.gen_walk_state` and `syntax.ast.gen_walk_record`.
+
+import intern.interner.{StringInterner};
+
+import intern.sym_set.{sym_set_new};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl.{Stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{Expr, ExprBlock, ForGen};
+
+import syntax.ast.gen.{
+  GenVarUpdate,
+  LoopKindLoop,
+  LoopSyntaxSummary,
+  extract_mut_root_var,
+  loop_syntax_summary_default,
+};
+
+import syntax.ast.gen_walk_expr.{
+  walker_push_call_arg_values,
+  walker_push_generic_expr_children,
+  walker_try_visit_frames_lookback,
+};
+
+import syntax.ast.gen_walk_record.{
+  walker_push_indexed_children,
+  walker_record_bind_targets,
+  walker_record_push_target,
+  walker_record_stop,
+  walker_visit_decl,
+  walker_visit_initial,
+};
+
+import syntax.ast.gen_walk_state.{
+  LoopWalker,
+  WalkTask,
+  WalkTaskDecl,
+  WalkTaskExpr,
+  WalkTaskStmt,
+  push_reversed,
+  walker_flush,
+  walker_push_expr,
+  walker_push_exprs,
+  walker_push_task,
+  walker_record_gen_var,
+};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Inspects a `loop` or `for` expression and classifies its generation variables, step locals, `local`-hidden
+/// bindings, `initial` statements, stops and `::frames` lookback sites.
+///
+/// Mirrors `analyze_loop_syntax`. The walk stops at nested `loop`, lambda, function and method boundaries;
+/// inside a nested `for`, outer generation updates and `::frames` lookbacks stay visible while stops belong
+/// to the inner `for`.
+///
+/// ## Params
+/// - [arena]: Arena holding the loop.
+/// - [interner]: Interner holding the names.
+/// - [loop_expr]: Loop or `for` expression handle.
+///
+/// ## Returns
+/// The summary; kind `#none` with empty lists when [loop_expr] is neither `#loop` nor `#for`.
+analyze_loop_syntax(
+  arena: AstArena,
+  interner: StringInterner,
+  loop_expr: ExprId,
+) -> LoopSyntaxSummary = match arena_expr(arena, loop_expr) {
+  #loop(lp) -> walk_loop_body(
+    arena,
+    interner,
+    loop_syntax_summary_default() with { kind = #loop(LoopKindLoop(step_var: lp.step_var)) },
+    lp.body,
+  ),
+  #for(fr) -> walk_loop_body(arena, interner, loop_syntax_summary_default() with { kind = #for }, fr.body),
+  // Any other node (or a missing handle) has no loop summary.
+  _other -> loop_syntax_summary_default(),
+};
+
+/// Seeds the work stack from a loop body and runs the walk.
+///
+/// Mirrors the second half of `analyze_loop_syntax`.
+///
+/// ## Params
+/// - [arena]: Arena holding the loop.
+/// - [interner]: Interner holding the names.
+/// - [summary]: Summary with its kind already set.
+/// - [body]: Loop body expression.
+///
+/// ## Returns
+/// The completed summary.
+walk_loop_body(
+  arena: AstArena,
+  interner: StringInterner,
+  summary: LoopSyntaxSummary,
+  body: ExprId,
+) -> LoopSyntaxSummary {
+  seed: [WalkTask] = match arena_expr(arena, body) {
+    // A block seeds its statements as top-level tasks, then its tail.
+    #block(b) -> block_seed(b),
+    // A missing body leaves the summary as it is.
+    #none -> [],
+    _other -> [#expr(WalkTaskExpr(id: body, in_nested_for: false, top_level_stmt: #none))],
+  };
+  w = LoopWalker(
+    arena:,
+    interner:,
+    summary:,
+    seen_gen_vars: sym_set_new(),
+    seen_local_hidden: sym_set_new(),
+    work: seed,
+    pending: [],
+  );
+  walker_run(w).summary
+}
+
+/// Builds the initial work stack for a block loop body.
+///
+/// Mirrors the `Expr::Block` seeding in `analyze_loop_syntax`.
+///
+/// ## Params
+/// - [b]: Body block.
+///
+/// ## Returns
+/// The statement tasks and the tail task, reversed so that the first statement is popped first.
+block_seed(b: ExprBlock) -> [WalkTask] {
+  r = loop i {
+    initial .tasks: [WalkTask] = [];
+    while i < b.stmts.len;
+    // Statements directly in the body are top level and outside any nested `for`.
+    tasks' = match b.stmts[i] else #outOfBounds -> #none {
+      #none -> tasks,
+      s -> tasks.push(#stmt(WalkTaskStmt(id: s, top_level: true, in_nested_for: false))),
+    };
+  };
+  with_tail = match b.tail {
+    #none -> r.tasks,
+    t -> r.tasks.push(#expr(WalkTaskExpr(id: t, in_nested_for: false, top_level_stmt: #none))),
+  };
+  push_reversed([], with_tail)
+}
+
+/// Pops and visits tasks until the work stack is empty.
+///
+/// Mirrors `LoopWalker::run`.
+///
+/// ## Params
+/// - [w0]: Walker with its seeded work stack.
+///
+/// ## Returns
+/// The walker after the walk; its summary is complete.
+walker_run(w0: LoopWalker) -> LoopWalker = loop {
+  initial .w = w0;
+  initial .done = false;
+  while !done;
+  // Each step visits one task and moves its queued children onto the stack.
+  (w', done') = match w.work.pop() {
+    #empty -> (w, true),
+    (rest, task) -> (walker_flush(walker_visit(w with { work = rest }, task)), false),
+  };
+}.w;
+
+/// Dispatches one task to its visitor.
+///
+/// Mirrors the `match task` in `LoopWalker::run`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [task]: Task to visit.
+///
+/// ## Returns
+/// The updated walker.
+walker_visit(w: LoopWalker, task: WalkTask) -> LoopWalker = match task {
+  #stmt(t) -> walker_visit_stmt(w, t.id, t.top_level, t.in_nested_for),
+  #expr(t) -> walker_visit_expr(w, t.id, t.in_nested_for, t.top_level_stmt),
+  #decl(t) -> walker_visit_decl(w, t.id, t.stmt, t.top_level, t.in_nested_for),
+};
+
+/// Visits one statement.
+///
+/// Mirrors `LoopWalker::visit_stmt`. Stops are recorded only outside nested `for` bodies; a stop is
+/// unconditional when its statement is top level.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [id]: Statement handle.
+/// - [top_level]: Whether the statement sits directly in the loop body block.
+/// - [in_nested_for]: Whether the statement is inside a nested `for` body.
+///
+/// ## Returns
+/// The updated walker; unchanged when [id] is missing.
+walker_visit_stmt(
+  w: LoopWalker,
+  id: StmtId,
+  top_level: bool,
+  in_nested_for: bool,
+) -> LoopWalker = match arena_stmt(w.arena, id) {
+  #none -> w,
+  stmt -> {
+    span = match arena_stmt_span(w.arena, id) { #none -> span_synthetic(), s -> s };
+    walker_visit_stmt_node(w, id, stmt, span, top_level, in_nested_for)
+  },
+};
+
+/// Visits one statement node whose span is known.
+///
+/// Mirrors the `match stmt` in `LoopWalker::visit_stmt`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [id]: Statement handle.
+/// - [stmt]: Statement node.
+/// - [span]: Statement span (synthetic when absent).
+/// - [top_level]: Whether the statement sits directly in the loop body block.
+/// - [nf]: Whether the statement is inside a nested `for` body.
+///
+/// ## Returns
+/// The updated walker.
+walker_visit_stmt_node(
+  w: LoopWalker,
+  id: StmtId,
+  stmt: Stmt,
+  span: Span,
+  top_level: bool,
+  nf: bool,
+) -> LoopWalker = match stmt {
+  #bind(b) -> walker_push_expr(
+    walker_record_bind_targets(w, b.targets, b.is_local, top_level, id, span),
+    b.value,
+    nf,
+  ),
+  #initial(ini) -> walker_visit_initial(w, id, ini.target, ini.value, ini.carry_forward, span, nf),
+  // Guards inside a nested `for` belong to that `for`, but their conditions are still walked.
+  #while(c) -> walker_push_expr(
+    if nf then w else walker_record_stop(w, #while, id, c, span, top_level),
+    c,
+    nf,
+  ),
+  #until(c) -> walker_push_expr(
+    if nf then w else walker_record_stop(w, #until, id, c, span, top_level),
+    c,
+    nf,
+  ),
+  #break -> if nf then w else walker_record_stop(w, #break, id, #none, span, top_level),
+  #indexedDef(d) -> {
+    // An indexed definition is never `local` at statement level.
+    one: [BindTarget] = [#name(d.name)];
+    w2 = walker_record_bind_targets(w, one, false, top_level, id, span);
+    walker_push_indexed_children(w2, d.keys, d.value, d.boundaries, nf)
+  },
+  #return(vals) -> walker_push_exprs(w, vals, nf),
+  #push(p) -> walker_push_expr(walker_record_push_target(w, p.target, top_level, id, span, nf), p.value, nf),
+  #emit(e) -> {
+    w2 = match e.target { #none -> w, t -> walker_record_push_target(w, t, top_level, id, span, nf) };
+    walker_push_expr(w2, e.value, nf)
+  },
+  // A top-level expression statement passes its statement handle down for `*.` updates.
+  #expr(e) -> walker_push_task(
+    w,
+    #expr(WalkTaskExpr(id: e, in_nested_for: nf, top_level_stmt: if top_level then id else #none)),
+  ),
+  #decl(d) -> walker_push_task(w, #decl(WalkTaskDecl(id: d, stmt: id, top_level:, in_nested_for: nf))),
+  #error -> w,
+};
+
+/// Visits one expression.
+///
+/// Mirrors `LoopWalker::visit_expr`. A `::frames` lookback is handled first and ends the visit.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [id]: Expression handle.
+/// - [nf]: Whether the expression is inside a nested `for` body.
+/// - [top_level_stmt]: Enclosing top-level expression statement, when the expression is one.
+///
+/// ## Returns
+/// The updated walker; unchanged when [id] is missing.
+walker_visit_expr(
+  w: LoopWalker,
+  id: ExprId,
+  nf: bool,
+  top_level_stmt: StmtId | #none,
+) -> LoopWalker = match arena_expr(w.arena, id) {
+  #none -> w,
+  expr -> {
+    span = match arena_expr_span(w.arena, id) { #none -> span_synthetic(), s -> s };
+    (w2, handled) = walker_try_visit_frames_lookback(w, id, expr, span, nf);
+    if handled then w2 else walker_visit_expr_node(w2, id, expr, span, nf, top_level_stmt)
+  },
+};
+
+/// Visits an expression that is not a `::frames` lookback.
+///
+/// Mirrors the `match expr` in `LoopWalker::visit_expr`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [id]: Expression handle.
+/// - [expr]: Expression node.
+/// - [span]: Expression span.
+/// - [nf]: Whether the expression is inside a nested `for` body.
+/// - [top_level_stmt]: Enclosing top-level expression statement, when the expression is one.
+///
+/// ## Returns
+/// The updated walker.
+walker_visit_expr_node(
+  w: LoopWalker,
+  id: ExprId,
+  expr: Expr,
+  span: Span,
+  nf: bool,
+  top_level_stmt: StmtId | #none,
+) -> LoopWalker = match expr {
+  // Nested loops and lambdas are boundaries.
+  #loop(_lp) -> w,
+  #lambda(_lam) -> w,
+  #mutMethodCall(m) -> {
+    // `x*.m(...)` updates the root variable of its receiver chain.
+    w2 = match extract_mut_root_var(w.arena, m.receiver) {
+      #none -> w,
+      root -> {
+        w3 = walker_record_gen_var(w, root);
+        is_top = match top_level_stmt { #none -> false, _stmt -> true };
+        upd = GenVarUpdate(
+          sym: root,
+          base_sym: root,
+          kind: #mutMethodCall,
+          is_local: false,
+          top_level: is_top,
+          span:,
+          stmt: top_level_stmt,
+          expr: id,
+        );
+        w3 with { summary.gen_updates = w3.summary.gen_updates.push(upd) }
+      },
+    };
+    walker_push_call_arg_values(walker_push_expr(w2, m.receiver, nf), m.args, nf)
+  },
+  #for(fr) -> walker_visit_for(w, fr.gens, fr.guard, fr.body, nf),
+  #block(b) -> walker_visit_block(w, b, nf),
+  _other -> walker_push_generic_expr_children(w, expr, nf),
+};
+
+/// Queues the iterators, the guard and the body of a nested `for`.
+///
+/// Mirrors the `Expr::For` arm of `LoopWalker::visit_expr`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [gens]: Generator clauses in source order.
+/// - [guard]: Optional guard expression.
+/// - [body]: Body expression.
+/// - [nf]: Nested-`for` flag of the `for` expression itself.
+///
+/// ## Returns
+/// The updated walker.
+walker_visit_for(w: LoopWalker, gens: [ForGen], guard: ExprId | #none, body: ExprId, nf: bool) -> LoopWalker {
+  r = loop i {
+    initial .cur = w;
+    while i < gens.len;
+    // Iterators are evaluated in the enclosing context.
+    cur' = match gens[i] else #outOfBounds -> #none { #none -> cur, g -> walker_push_expr(cur, g.iter, nf) };
+  };
+  w2 = match guard { #none -> r.cur, gd -> walker_push_expr(r.cur, gd, nf) };
+  // The body belongs to the nested `for`, so its stops are not this loop's.
+  walker_push_expr(w2, body, true)
+}
+
+/// Queues the statements and the tail of a nested block.
+///
+/// Mirrors the `Expr::Block` arm of `LoopWalker::visit_expr`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [b]: Block payload.
+/// - [nf]: Nested-`for` flag passed down to the children.
+///
+/// ## Returns
+/// The updated walker.
+walker_visit_block(w: LoopWalker, b: ExprBlock, nf: bool) -> LoopWalker {
+  r = loop i {
+    initial .cur = w;
+    while i < b.stmts.len;
+    // Statements of a nested block are never top level.
+    cur' = match b.stmts[i] else #outOfBounds -> #none {
+      #none -> cur,
+      s -> walker_push_task(cur, #stmt(WalkTaskStmt(id: s, top_level: false, in_nested_for: nf))),
+    };
+  };
+  match b.tail { #none -> r.cur, t -> walker_push_expr(r.cur, t, nf) }
+}

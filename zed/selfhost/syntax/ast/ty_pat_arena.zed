@@ -1,0 +1,88 @@
+//! Arena methods for type spans and type refinements.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/ty_pat.rs
+//!
+//! Rust keeps the refinement tables as sorted vectors; Zed keeps them as maps keyed by type handle, so each
+//! push and lookup is `$O(1)$` expected plus the cost of appending to the per-type list.
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{TypeId};
+
+import syntax.ast.ty_pat_refine.{BracketRefineItem, TypeWhereRefine};
+
+/// Updates the recorded source span of a type node.
+///
+/// Mirrors `AstArena::set_type_span`. Used when postfix or enclosing refinement syntax extends a base type.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Type handle.
+/// - [span]: New span.
+///
+/// ## Returns
+/// The arena with the span replaced, or [a] unchanged when [id] is out of range.
+arena_set_type_span(a: AstArena, id: TypeId, span: Span) -> AstArena {
+  spans = a.type_spans.set(id, span) else #outOfBounds -> a.type_spans;
+  a with { type_spans = spans }
+}
+
+/// Appends a bracket refinement group (`[...]`) to a type node.
+///
+/// Mirrors `AstArena::push_type_bracket_refine`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Type handle.
+/// - [items]: Items of one bracket group.
+///
+/// ## Returns
+/// The arena with [items] appended as the last group of [id].
+arena_push_type_bracket_refine(a: AstArena, id: TypeId, items: [BracketRefineItem]) -> AstArena {
+  groups: [[BracketRefineItem]] = a.type_refines.bracket_groups.get(id) else #notFound -> [];
+  a with { type_refines.bracket_groups = a.type_refines.bracket_groups.set(id, groups.push(items)) }
+}
+
+/// Returns all bracket refinement groups attached to a type node, in source order.
+///
+/// Mirrors `AstArena::type_bracket_refines`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// The groups, or `#none` when none were attached.
+arena_type_bracket_refines(a: AstArena, id: TypeId) -> [[BracketRefineItem]]
+  | #none = a.type_refines.bracket_groups.get(id) else #notFound -> #none;
+
+/// Appends a `where` predicate refinement to a type node (innermost first).
+///
+/// Mirrors `AstArena::push_type_where_refine`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Type handle.
+/// - [refine]: Refinement to append.
+///
+/// ## Returns
+/// The arena with [refine] appended to the refinements of [id].
+arena_push_type_where_refine(a: AstArena, id: TypeId, refine: TypeWhereRefine) -> AstArena {
+  refines: [TypeWhereRefine] = a.type_refines.where_refines.get(id) else #notFound -> [];
+  a with { type_refines.where_refines = a.type_refines.where_refines.set(id, refines.push(refine)) }
+}
+
+/// Returns all `where` predicate refinements attached to a type node (innermost first).
+///
+/// Mirrors `AstArena::type_where_refines`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// The refinements, or `#none` when none were attached.
+arena_type_where_refines(a: AstArena, id: TypeId) -> [TypeWhereRefine]
+  | #none = a.type_refines.where_refines.get(id) else #notFound -> #none;

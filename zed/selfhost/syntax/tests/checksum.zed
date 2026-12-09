@@ -1,0 +1,73 @@
+//! The checksum entry of the 4-way test (`zed/selfhost/syntax/tests/checksum.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lib.rs
+//!
+//! It imports only the parser, so the 4-way test compiles the smallest program that parses a module.
+
+import span.types.{FileId, Span, file_id_new};
+
+import intern.interner.{interner_len, interner_new};
+
+import syntax.parser.{parse_module_with_mode};
+
+/// File id of every parsed text.
+///
+/// ## Returns
+/// File id `0`.
+local checksum_file() -> FileId = file_id_new(0);
+
+/// Folds `v` into the checksum `acc` as `(acc * 31 + v) mod 1_000_000_007`.
+///
+/// ## Params
+/// - [acc]: Checksum so far, in `[0, 1_000_000_007)`.
+/// - [v]: Non-negative value.
+///
+/// ## Returns
+/// The new checksum.
+local probe_fold(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Folds the start and end of every span in [spans], then the span count, into [acc].
+///
+/// ## Params
+/// - [acc]: Checksum so far.
+/// - [spans]: One node table's spans.
+///
+/// ## Returns
+/// The new checksum.
+local probe_fold_spans(acc: int, spans: [Span]) -> int {
+  folded = loop i {
+    initial .a = acc;
+    while i < spans.len;
+    a' = match spans[i] else #outOfBounds -> #none {
+      #none -> probe_fold(probe_fold(a, 0), 0),
+      sp -> probe_fold(probe_fold(a, sp.start.raw), sp.end.raw),
+    };
+  }.a;
+  probe_fold(folded, spans.len)
+}
+
+/// Parses [src] in `DotAssign` mode and folds its spans, node counts, error count and symbol count.
+///
+/// Mirrors the `checksum` helper of the Rust test, which the 4-way test compares across the kernel, both JIT
+/// stages and the stripped AOT binary.
+///
+/// ## Params
+/// - [src]: Source text.
+///
+/// ## Returns
+/// The checksum.
+probe_checksum(src: Utf8String) -> int {
+  (it, out) = parse_module_with_mode(checksum_file(), src, interner_new(), #dotAssign);
+  a = out.arena;
+  spans = probe_fold_spans(
+    probe_fold_spans(
+      probe_fold_spans(probe_fold_spans(probe_fold_spans(0, a.expr_spans), a.type_spans), a.pat_spans),
+      a.stmt_spans,
+    ),
+    a.decl_spans,
+  );
+  probe_fold(probe_fold(spans, out.errors.len), interner_len(it))
+}

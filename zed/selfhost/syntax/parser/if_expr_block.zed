@@ -1,0 +1,264 @@
+//! Braced `if c { ... } else { ... }` chains, the `If` chain builder, and the identifier-word test
+//! (`zed/selfhost/syntax/parser/if_expr_block.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/if_expr.rs
+//!
+//! Second part of the port of `parser/if_expr.rs`; the entry `parse_if_expr_unified` and the brace-less chain
+//! are in `syntax.parser.if_expr`, which imports this file. A `then` inside a braced chain, or in DotAssign
+//! mode a brace-less `else expr`, records `#mixedIfBranchForm`. Each loop round consumes `else` and `if`
+//! before parsing on, and building a chain allocates one node per arm, so the work is linear in the arm count
+//! plus the nested parses, which go through the `ParseHooks` record.
+
+import intern.interner.{interner_resolve};
+
+import span.types.{Span, span_new};
+
+import syntax.ast.{arena_alloc_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.dot_assign.{IfStyle};
+
+import syntax.ast.dot_assign_arena.{arena_set_if_style};
+
+import syntax.ast.expr.{ExprIf};
+
+import syntax.error_payload.{
+  MixedIfRepair,
+  MixedIfRepairSwitchThenToBlock,
+  MixedIfRepairWrapExprInBraces,
+  SyntaxErrorMixedIfBranchForm,
+};
+
+import syntax.parser.core.{Parser, is_dot_assign};
+
+import syntax.parser.core_cursor.{at, at_kw, bump, current, peek, peek_at, prev_span, push_error};
+
+import syntax.parser.core_ops.{bp_or};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{recover_before_block};
+
+/// Reports whether the current token is an identifier spelled [word].
+///
+/// Mirrors `Parser::is_ident_word`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [word]: Expected identifier text.
+///
+/// ## Returns
+/// `true` iff the current token is an identifier whose interned text equals [word].
+is_ident_word(p: Parser, word: Utf8String) -> bool = match peek(p) {
+  #ident(sym) -> match interner_resolve(p.interner, sym) { #none -> false, text -> text == word },
+  _ -> false,
+};
+
+/// Parses a braced `if`/`else if`/`else` chain after the first condition.
+///
+/// Mirrors `Parser::parse_block_if_chain`.
+///
+/// ## Params
+/// - [p]: Parser state after the first condition.
+/// - [h]: Hook record.
+/// - [first_start]: Span of the first `if`.
+/// - [first_cond]: First condition.
+/// - [first_err_before]: Error count before the first condition.
+///
+/// ## Returns
+/// The parser and the outermost `If` node.
+parse_block_if_chain(
+  p: Parser,
+  h: ParseHooks,
+  first_start: Span,
+  first_cond: ExprId,
+  first_err_before: int,
+) -> (Parser, ExprId) {
+  // Each round parses one arm; `else if` continues with the next condition and its error count.
+  r = loop {
+    initial .q: Parser = p;
+    initial .chain: [(Span, ExprId, ExprId)] = [];
+    initial .final_else: ExprId | #none = #none;
+    initial .cur_start: Span = first_start;
+    initial .cur_cond: ExprId = first_cond;
+    initial .err_before: int = first_err_before;
+    initial .go: bool = true;
+    while go;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_then_branch_next_fin = block_chain_step(q, h, err_before);
+    (q2, then_branch, next, fin) = q2_then_branch_next_fin;
+    q' = q2;
+    chain' = chain.push((cur_start, cur_cond, then_branch));
+    final_else' = fin;
+    (s2, c2, e2, more) = match next {
+      #none -> (cur_start, cur_cond, err_before, false),
+      (s, c, e) -> (s, c, e, true),
+    };
+    cur_start' = s2;
+    cur_cond' = c2;
+    err_before' = e2;
+    go' = more;
+  };
+  build_if_chain(r.q, r.chain, r.final_else, #block)
+}
+
+/// Parses one arm of a braced chain and what follows it.
+///
+/// Mirrors one round of the loop in `Parser::parse_block_if_chain`. After the arm, `else if` continues the
+/// chain, `else {` ends it with a block, and in DotAssign mode a brace-less `else expr` that is not an
+/// `else pattern ->` tail ends it with the mixed-form error. Any other token ends the chain without `else`.
+///
+/// ## Params
+/// - [p]: Parser state after the condition.
+/// - [h]: Hook record.
+/// - [err_before]: Error count before the condition.
+///
+/// ## Returns
+/// The parser, the then-branch, the next `if` span, condition, and error count (`#none` when the chain ends),
+/// and the final `else` branch.
+block_chain_step(p: Parser, h: ParseHooks, err_before: int) -> (
+  Parser,
+  ExprId,
+  (Span, ExprId, int) | #none,
+  ExprId | #none,
+) {
+  (p2, then_branch) = block_then_branch(p, h, err_before);
+  if !at_kw(p2, #else) { (p2, then_branch, #none, #none) } else if else_starts_if_or_block(p2) {
+    (p3, _else_tok) = bump(p2);
+    if at_kw(p3, #if) {
+      (p4, if_tok) = bump(p3);
+      next_err = p4.errors.len;
+      parse_head_expr = h.expr.parse_head_expr;
+      (p5, cond) = parse_head_expr(p4, h);
+      (p5, then_branch, (if_tok.span, cond, next_err), #none)
+    } else {
+      parse_body_block = h.expr.parse_body_block;
+      (p4, fin) = parse_body_block(p3, h, true);
+      (p4, then_branch, #none, fin)
+    }
+  } else {
+    (p3, fin) = dot_assign_else_arm(p2, h);
+    (p3, then_branch, #none, fin)
+  }
+}
+
+/// Parses the then-branch of a braced arm.
+///
+/// Mirrors the `then_branch` computation in `Parser::parse_block_if_chain`. A `then` records the mixed-form
+/// error with a delete-`then` repair and parses an expression arm. Otherwise the parser recovers to the `{`;
+/// when no `{` follows and the condition recorded errors, an `#error` node is allocated at the current token.
+///
+/// ## Params
+/// - [p]: Parser state after the condition.
+/// - [h]: Hook record.
+/// - [err_before]: Error count before the condition.
+///
+/// ## Returns
+/// The parser and the then-branch.
+block_then_branch(p: Parser, h: ParseHooks, err_before: int) -> (Parser, ExprId) {
+  if is_ident_word(p, "then") {
+    (p2, then_tok) = bump(p);
+    tk = then_tok.span;
+    keyword_delete_span = h.stmt.keyword_delete_span;
+    repair: MixedIfRepair = #switchThenToBlock(
+      MixedIfRepairSwitchThenToBlock(then_delete_span: keyword_delete_span(p2, h, tk)),
+    );
+    p3 = push_error(p2, #mixedIfBranchForm(SyntaxErrorMixedIfBranchForm(span: tk, repair:)));
+    parse_pratt = h.expr.parse_pratt;
+    parse_pratt(p3, h, bp_or(), false)
+  } else {
+    p2 = recover_before_block(p, err_before);
+    if !at(p2, #lBrace) && p2.errors.len > err_before {
+      (arena, id) = arena_alloc_expr(p2.arena, #error, current(p2).span);
+      (p2 with { arena = arena }, id)
+    } else {
+      parse_body_block = h.expr.parse_body_block;
+      parse_body_block(p2, h, true)
+    }
+  }
+}
+
+/// Reports whether the token after the current `else` is `if` or `{`.
+///
+/// Mirrors `matches!(self.peek_at(1), TokenKind::Kw(Keyword::If) | TokenKind::LBrace)`.
+///
+/// ## Params
+/// - [p]: Parser state at `else`.
+///
+/// ## Returns
+/// `true` iff `else` is followed by `if` or `{`.
+else_starts_if_or_block(p: Parser) -> bool = match peek_at(p, 1) {
+  #kw(kw) -> kw == #if,
+  #lBrace -> true,
+  _ -> false,
+};
+
+/// Parses a brace-less `else expr` after a braced arm in DotAssign mode.
+///
+/// Mirrors the `if self.is_dot_assign() && ...` branch of `Parser::parse_block_if_chain`. When the mode is
+/// not DotAssign, or `else` starts an `else pattern ->` failure tail, nothing is consumed. Otherwise the arm
+/// is parsed and the mixed-form error is recorded with a repair that wraps the arm in braces.
+///
+/// ## Params
+/// - [p]: Parser state at `else`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the arm, or the unchanged parser and `#none`.
+dot_assign_else_arm(p: Parser, h: ParseHooks) -> (Parser, ExprId | #none) {
+  else_pattern_arrow_end_at = h.expr.else_pattern_arrow_end_at;
+  is_tail = is_dot_assign(p)
+    && match else_pattern_arrow_end_at(p, h, p.pos + 1) { #none -> false, _end -> true };
+  if !is_dot_assign(p) || is_tail { (p, #none) } else {
+    (p2, _else_tok) = bump(p);
+    parse_pratt = h.expr.parse_pratt;
+    (p3, arm) = parse_pratt(p2, h, bp_or(), false);
+    prev = prev_span(p3);
+    arm_span = match arena_expr_span(p3.arena, arm) { #none -> prev, sp -> sp };
+    arm_start = span_new(arm_span.file, arm_span.start, arm_span.start);
+    arm_end = span_new(arm_span.file, arm_span.end, arm_span.end);
+    repair: MixedIfRepair = #wrapExprInBraces(MixedIfRepairWrapExprInBraces(arm_start:, arm_end:));
+    (push_error(p3, #mixedIfBranchForm(SyntaxErrorMixedIfBranchForm(span: arm_span, repair:))), arm)
+  }
+}
+
+/// Builds the nested `If` nodes of a chain from the last entry outward.
+///
+/// Mirrors `Parser::build_if_chain`. The last entry's `else` is [final_else]; each earlier entry's `else` is
+/// the node built just before it. Every node spans from its `if` to the token before the cursor and gets
+/// [style]. An empty chain gives an `#error` node; the two callers always pass at least one entry.
+///
+/// ## Params
+/// - [p]: Parser state after the chain.
+/// - [chain]: `(if span, condition, then-branch)` entries in source order.
+/// - [final_else]: Final `else` branch, or `#none`.
+/// - [style]: Branch form of the chain.
+///
+/// ## Returns
+/// The parser and the outermost node.
+build_if_chain(p: Parser, chain: [(Span, ExprId, ExprId)], final_else: ExprId | #none, style: IfStyle) -> (
+  Parser,
+  ExprId,
+) {
+  end_span = prev_span(p);
+  // Walks the entries from last to first; `cur` is the `else` of the next node built.
+  r = loop k {
+    initial .q: Parser = p;
+    initial .cur: ExprId | #none = final_else;
+    initial .last: ExprId = 0;
+    while k < chain.len;
+    (start, cond, then_branch) = chain[chain.len - 1 - k] else #outOfBounds -> (end_span, 0, 0);
+    node = #if(ExprIf(cond:, then_branch:, else_branch: cur));
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    arena_id = arena_alloc_expr(q.arena, node, start.merge(end_span));
+    (arena, id) = arena_id;
+    q' = q with { arena = arena_set_if_style(arena, id, style) };
+    cur' = id;
+    last' = id;
+  };
+  if chain.len == 0 {
+    (arena, id) = arena_alloc_expr(p.arena, #error, end_span);
+    (p with { arena = arena }, id)
+  } else { (r.q, r.last) }
+}

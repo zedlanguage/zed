@@ -1,0 +1,201 @@
+//! Work items, walker state and small state updates of the iterative loop syntax walker.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/gen_walk.rs
+//!
+//! Rust keeps `WalkTask`, `LoopWalker` and the helpers `record_gen_var`, `record_local_hidden` and
+//! `push_expr` in `gen_walk.rs`. They live in this lower file so that `syntax.ast.gen_walk_expr` (the child
+//! traversal) and `syntax.ast.gen_walk` (the statement visitors) can both import them without an import
+//! cycle.
+//!
+//! Rust pushes the children of one node onto the work stack and then reverses that new tail
+//! (`work[base..].reverse()`). Here a visit pushes children onto `pending` in source order and [walker_flush]
+//! moves them onto `work` in reverse, which leaves the stack in the same order. Every task is pushed and
+//! popped once, so a walk is `$O(V + E)$`, and [SymSet] keeps deduplication `$O(1)$` per symbol.
+
+import intern.interner.{StringInterner, SymId};
+
+import intern.sym_set.{SymSet, sym_set_insert};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.gen.{LoopSyntaxSummary};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Payload of `#stmt` in [WalkTask].
+///
+/// Mirrors `WalkTask::Stmt`.
+///
+/// ## Fields
+/// - [id]: Statement to visit.
+/// - [top_level]: True when the statement sits directly in the loop body block.
+/// - [in_nested_for]: True inside a nested `for` body, where stops belong to the inner `for`.
+struct WalkTaskStmt { id: StmtId, top_level: bool, in_nested_for: bool }
+
+/// Payload of `#expr` in [WalkTask].
+///
+/// Mirrors `WalkTask::Expr`.
+///
+/// ## Fields
+/// - [id]: Expression to visit.
+/// - [in_nested_for]: True inside a nested `for` body.
+/// - [top_level_stmt]: Enclosing top-level expression statement, when the expression is one.
+struct WalkTaskExpr { id: ExprId, in_nested_for: bool, top_level_stmt: StmtId | #none }
+
+/// Payload of `#decl` in [WalkTask].
+///
+/// Mirrors `WalkTask::Decl`.
+///
+/// ## Fields
+/// - [id]: Declaration to visit.
+/// - [stmt]: Statement that holds the declaration.
+/// - [top_level]: True when that statement sits directly in the loop body block.
+/// - [in_nested_for]: True inside a nested `for` body.
+struct WalkTaskDecl { id: DeclId, stmt: StmtId, top_level: bool, in_nested_for: bool }
+
+/// One pending node visit on the explicit work stack.
+///
+/// Mirrors `WalkTask`.
+///
+/// ## Variants
+/// - [#stmt]: Visit a statement ([WalkTaskStmt]).
+/// - [#expr]: Visit an expression ([WalkTaskExpr]).
+/// - [#decl]: Visit a declaration statement's declaration ([WalkTaskDecl]).
+type WalkTask = #stmt(WalkTaskStmt) | #expr(WalkTaskExpr) | #decl(WalkTaskDecl);
+
+/// State of one `analyze_loop_syntax` walk.
+///
+/// Mirrors `LoopWalker`; the summary is owned here instead of borrowed, and `pending` holds the children of
+/// the node being visited until [walker_flush] moves them onto `work`.
+///
+/// ## Fields
+/// - [arena]: Arena holding the loop body.
+/// - [interner]: Interner used to resolve primed names and `frames`.
+/// - [summary]: Summary being built.
+/// - [seen_gen_vars]: Symbols already in `summary.gen_vars`.
+/// - [seen_local_hidden]: Symbols already in `summary.local_hidden`.
+/// - [work]: Work stack; the next task is the last element.
+/// - [pending]: Children of the current node in source order.
+struct LoopWalker {
+  arena: AstArena,
+  interner: StringInterner,
+  summary: LoopSyntaxSummary,
+  seen_gen_vars: SymSet,
+  seen_local_hidden: SymSet,
+  work: [WalkTask],
+  pending: [WalkTask],
+}
+
+/// Records a base generation variable once, in first-seen order.
+///
+/// Mirrors `LoopWalker::record_gen_var`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [sym]: Base symbol.
+///
+/// ## Returns
+/// The updated walker.
+walker_record_gen_var(w: LoopWalker, sym: SymId) -> LoopWalker {
+  (seen, fresh) = sym_set_insert(w.seen_gen_vars, sym);
+  // Only a first insertion appends to the ordered list.
+  if fresh then w with { seen_gen_vars = seen, summary.gen_vars = w.summary.gen_vars.push(sym) } else w with {
+    seen_gen_vars = seen,
+  }
+}
+
+/// Records a `local`-hidden symbol once, in first-seen order.
+///
+/// Mirrors `LoopWalker::record_local_hidden`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [sym]: Hidden symbol.
+///
+/// ## Returns
+/// The updated walker.
+walker_record_local_hidden(w: LoopWalker, sym: SymId) -> LoopWalker {
+  (seen, fresh) = sym_set_insert(w.seen_local_hidden, sym);
+  // Only a first insertion appends to the ordered list.
+  if fresh then w with {
+    seen_local_hidden = seen,
+    summary.local_hidden = w.summary.local_hidden.push(sym),
+  } else w with { seen_local_hidden = seen }
+}
+
+/// Queues one child task of the node being visited.
+///
+/// Mirrors `self.work.push(task)` inside a visit.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [task]: Child task.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_task(w: LoopWalker, task: WalkTask) -> LoopWalker = w with { pending = w.pending.push(task) };
+
+/// Queues an expression child that is not a top-level expression statement.
+///
+/// Mirrors `LoopWalker::push_expr`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [id]: Child expression.
+/// - [in_nested_for]: Nested-`for` flag passed down to the child.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_expr(w: LoopWalker, id: ExprId, in_nested_for: bool) -> LoopWalker = walker_push_task(
+  w,
+  #expr(WalkTaskExpr(id:, in_nested_for:, top_level_stmt: #none)),
+);
+
+/// Queues a list of expression children in order.
+///
+/// Mirrors the repeated `push_expr` loops over `Return` values, array items and similar lists.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [ids]: Child expressions in source order.
+/// - [in_nested_for]: Nested-`for` flag passed down to the children.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_exprs(w: LoopWalker, ids: [ExprId], in_nested_for: bool) -> LoopWalker = loop i {
+  initial .cur = w;
+  while i < ids.len;
+  // Out-of-range reads cannot happen inside the bound; keep the state unchanged if one did.
+  cur' = match ids[i] else #outOfBounds -> #none {
+    #none -> cur,
+    e -> walker_push_expr(cur, e, in_nested_for),
+  };
+}.cur;
+
+/// Moves the queued children onto the work stack so that the first child is popped first.
+///
+/// Mirrors `self.work[base..].reverse()` at the end of each step of `LoopWalker::run`.
+///
+/// ## Params
+/// - [w]: Walker state after one visit.
+///
+/// ## Returns
+/// The walker with `pending` empty and its tasks on `work` in reverse order.
+walker_flush(w: LoopWalker) -> LoopWalker = w with { work = push_reversed(w.work, w.pending), pending = [] };
+
+/// Appends the tasks of one list to a stack, last task first.
+///
+/// Helper of [walker_flush]; `$O(\text{len})$`.
+///
+/// ## Params
+/// - [work]: Stack to extend.
+/// - [tasks]: Tasks in source order.
+///
+/// ## Returns
+/// [work] followed by [tasks] reversed.
+push_reversed(work: [WalkTask], tasks: [WalkTask]) -> [WalkTask] = loop i {
+  initial .out = work;
+  while i < tasks.len;
+  // Read from the end so that the first task ends up on top of the stack.
+  out' = match tasks[tasks.len - 1 - i] else #outOfBounds -> #none { #none -> out, t -> out.push(t) };
+}.out;

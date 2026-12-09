@@ -1,0 +1,461 @@
+//! Packrat PEG execution with the Squirrel cycle-closing treatment of left recursion.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/engine.rs
+//!
+//! Each `(rule, pos)` memo entry stores its best match, `in_rec_path`, `found_left_rec` and the per-position
+//! version it was last updated at. Re-entering an active `(rule, pos)` closes the cycle in `O(1)` by seeding
+//! a mismatch and flagging the ancestor frame, which then grows the match bottom-up until its length stops
+//! increasing. The Rust `PegEngine` borrows the grammar and mutates itself; here the grammar and input bytes
+//! are passed down unchanged and every step returns the updated `PegEngine` with its result. A clause result
+//! of `-1` stands for the Rust `None`. The child stack keeps a logical length so truncation is `O(1)`, as
+//! `Vec::truncate` is.
+
+import syntax.peg.compile_types.{
+  ClauseId,
+  CompiledClauseChoice,
+  CompiledPeg,
+  PegExecError,
+  PegExecErrorNestingTooDeep,
+  PegExecErrorTableOverflow,
+  PegExecErrorUnknownTopRule,
+  RuleId,
+  compiled_peg_rule_count,
+  compiled_peg_rule_id,
+};
+
+import ds.id.{u32_max};
+
+import syntax.peg.engine_types.{
+  PegParseResult,
+  PegParseStats,
+  RuleOutcome,
+  max_peg_depth,
+  memo_entry_has_result,
+  memo_entry_set_outcome,
+  memo_entry_to_outcome,
+  rule_outcome_signed_len,
+};
+
+import syntax.peg.memo.{
+  memo_bump_version,
+  memo_entry_mut,
+  memo_get,
+  memo_new,
+  memo_slot,
+  memo_store,
+  memo_version,
+};
+
+import syntax.peg.tree.{raw_tree_alloc, raw_tree_new};
+
+import syntax.peg.types.{peg_is_utf8_cont, peg_utf8_width};
+
+import syntax.peg.engine_state.{PegEngine, finish_parse, match_char_class, match_literal, stack_push};
+
+/// Parses [input] from [top_rule] at byte 0.
+///
+/// Mirrors `CompiledPeg::parse`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [top_rule]: Name of the start rule.
+/// - [input]: Input text.
+///
+/// ## Returns
+/// The root match (if any), the matched length, whether the whole input matched, the tree and the stats.
+///
+/// ## Fails
+/// - [#unknownTopRule]: [top_rule] has no rule.
+/// - [#tableOverflow]: [input] has `u32::MAX` bytes or more.
+/// - [#nestingTooDeep]: Recursion exceeded `max_peg_depth()`.
+compiled_peg_parse(g: CompiledPeg, top_rule: Utf8String, input: Utf8String) -> PegParseResult
+  | PegExecError = match compiled_peg_rule_id(g, top_rule) {
+  #none -> #unknownTopRule(PegExecErrorUnknownTopRule(name: top_rule)),
+  top -> {
+    bs = input.bytes();
+    if bs.len >= u32_max() {
+      #tableOverflow(PegExecErrorTableOverflow(rules: compiled_peg_rule_count(g), input_len: bs.len))
+    } else {
+      e0 = PegEngine(
+        memo: memo_new(),
+        builder: raw_tree_new(),
+        stack: [],
+        cs_len: 0,
+        stats: PegParseStats(rule_evals: 0, cache_hits: 0, cycles_closed: 0, lr_expansions: 0),
+        depth: 0,
+        exceeded: false,
+      );
+      (e1, outcome) = match_rule(g, bs, e0, top, 0);
+      if e1.exceeded { #nestingTooDeep(PegExecErrorNestingTooDeep(limit: max_peg_depth())) } else {
+        finish_parse(e1, outcome, bs.len)
+      }
+    }
+  },
+};
+
+/// Matches [rule] at [pos], consulting the memo first.
+///
+/// Mirrors `PegEngine::match_rule`: a fresh memo hit (or a known seed on the active path) returns at once,
+/// the first re-entry of an active `(rule, pos)` closes the cycle with a mismatch, and anything else
+/// evaluates the rule body one level deeper.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [e]: Engine state.
+/// - [rule]: Rule to match.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The updated engine and the outcome.
+local match_rule(g: CompiledPeg, bs: Bytes, e: PegEngine, rule: RuleId, pos: int) -> (
+  PegEngine,
+  RuleOutcome,
+) = if e.exceeded || pos > bs.len { (e, #mismatch) } else {
+  cur_ver = memo_version(e.memo, pos);
+  match memo_get(e.memo, pos, rule) {
+    #none -> eval_guarded(g, bs, e, rule, pos),
+    en -> if memo_entry_has_result(en) && (en.in_rec_path || en.memo_version == cur_ver) {
+      (e with { stats = e.stats with { cache_hits = e.stats.cache_hits + 1 } }, memo_entry_to_outcome(en))
+    } else if en.in_rec_path {
+      // First re-entry on the active path: seed a mismatch and flag the ancestor frame.
+      (m, idx) = memo_entry_mut(e.memo, pos, rule);
+      seeded = memo_slot(m, idx) with { found_left_rec = true, match_len = -1 };
+      (
+        e with {
+          memo = memo_store(m, idx, seeded),
+          stats = e.stats with { cycles_closed = e.stats.cycles_closed + 1 },
+        },
+        #mismatch,
+      )
+    } else { eval_guarded(g, bs, e, rule, pos) },
+  }
+};
+
+/// Evaluates the body of [rule] one level deeper, or trips the depth limit.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [e]: Engine state.
+/// - [rule]: Rule to evaluate.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The updated engine and the outcome.
+local eval_guarded(g: CompiledPeg, bs: Bytes, e: PegEngine, rule: RuleId, pos: int) -> (
+  PegEngine,
+  RuleOutcome,
+) = if e.depth >= max_peg_depth() { (e with { exceeded = true }, #mismatch) } else {
+  (e1, out) = eval_rule_body(g, bs, e with { depth = e.depth + 1 }, rule, pos);
+  (e1 with { depth = e1.depth - 1 }, out)
+};
+
+/// Evaluates the body of [rule] at [pos], growing a left-recursive match to its fixed point.
+///
+/// Mirrors `PegEngine::eval_rule_body`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [e]: Engine state.
+/// - [rule]: Rule to evaluate.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The updated engine and the final memoized outcome.
+local eval_rule_body(g: CompiledPeg, bs: Bytes, e: PegEngine, rule: RuleId, pos: int) -> (
+  PegEngine,
+  RuleOutcome,
+) {
+  // Reset any stale result from an earlier version before evaluating.
+  (m0, i0) = memo_entry_mut(e.memo, pos, rule);
+  reset = memo_slot(m0, i0) with { match_len = -2, found_left_rec = false, in_rec_path = true };
+  clause = g.rule_clauses[rule] else #outOfBounds -> 0;
+  r = loop {
+    initial .en = e with { memo = memo_store(m0, i0, reset) };
+    initial done = false;
+    while !done;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    next_stop = rule_body_step(g, bs, en, rule, clause, pos);
+    (next, stop) = next_stop;
+    en' = next;
+    done' = stop;
+  };
+  // Evict intermediate cycle and lookahead entries at `pos` once left recursion settles.
+  (m1, i1) = memo_entry_mut(r.en.memo, pos, rule);
+  (m2, final_ver) = if memo_slot(m1, i1).found_left_rec then memo_bump_version(m1, pos) else (
+    m1,
+    memo_version(m1, pos),
+  );
+  (m3, i3) = memo_entry_mut(m2, pos, rule);
+  fin = memo_slot(m3, i3) with { in_rec_path = false, memo_version = final_ver };
+  (r.en with { memo = memo_store(m3, i3, fin) }, memo_entry_to_outcome(fin))
+}
+
+/// Runs one evaluation of a rule body and records the outcome if it improves on the memo.
+///
+/// One iteration of the `loop` in `PegEngine::eval_rule_body`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [e]: Engine state.
+/// - [rule]: Rule being evaluated.
+/// - [clause]: Body clause of [rule].
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The updated engine and `true` when the loop stops (depth limit, no growth, or no left recursion).
+local rule_body_step(g: CompiledPeg, bs: Bytes, e: PegEngine, rule: RuleId, clause: ClauseId, pos: int) -> (
+  PegEngine,
+  bool,
+) {
+  base = e.cs_len;
+  (e1, end) = eval_clause(
+    g,
+    bs,
+    e with { stats = e.stats with { rule_evals = e.stats.rule_evals + 1 } },
+    clause,
+    pos,
+  );
+  // A match allocates a node over the children pushed since `base`.
+  (e2, outcome): (PegEngine, RuleOutcome) = if end >= 0 && !e1.exceeded {
+    (b, node) = raw_tree_alloc(e1.builder, rule, pos, end - pos, e1.stack, base, e1.cs_len);
+    (e1 with { builder = b }, #matched((end - pos, node)))
+  } else { (e1, #mismatch) };
+  e3 = e2 with { cs_len = base };
+  if e3.exceeded { (e3, true) } else {
+    (m, idx) = memo_entry_mut(e3.memo, pos, rule);
+    prev = memo_slot(m, idx);
+    if memo_entry_has_result(prev) && rule_outcome_signed_len(outcome) <= prev.match_len {
+      (e3 with { memo = m }, true)
+    } else {
+      upd = memo_entry_set_outcome(prev, outcome);
+      m1 = memo_store(m, idx, upd);
+      if !upd.found_left_rec { (e3 with { memo = m1 }, true) } else {
+        // The seed grew: bump the position version so stale entries re-evaluate, then try again.
+        (m2, ver) = memo_bump_version(m1, pos);
+        (m3, i3) = memo_entry_mut(m2, pos, rule);
+        m4 = memo_store(m3, i3, memo_slot(m3, i3) with { memo_version = ver });
+        (e3 with { memo = m4, stats = e3.stats with { lr_expansions = e3.stats.lr_expansions + 1 } }, false)
+      }
+    }
+  }
+}
+
+/// Evaluates [clause] at [pos] one level deeper, or trips the depth limit.
+///
+/// Mirrors `PegEngine::eval_clause`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [e]: Engine state.
+/// - [clause]: Clause to evaluate.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The updated engine and the end offset, or `-1` on a mismatch.
+local eval_clause(g: CompiledPeg, bs: Bytes, e: PegEngine, clause: ClauseId, pos: int) -> (
+  PegEngine,
+  int,
+) = if e.exceeded { (e, -1) } else if e.depth >= max_peg_depth() { (e with { exceeded = true }, -1) } else {
+  (e1, out) = eval_clause_inner(g, bs, e with { depth = e.depth + 1 }, clause, pos);
+  (e1 with { depth = e1.depth - 1 }, out)
+};
+
+/// Dispatches on the kind of [clause].
+///
+/// Mirrors `PegEngine::eval_clause_inner`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [e]: Engine state.
+/// - [clause]: Clause to evaluate.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The updated engine and the end offset, or `-1` on a mismatch.
+local eval_clause_inner(g: CompiledPeg, bs: Bytes, e: PegEngine, clause: ClauseId, pos: int) -> (
+  PegEngine,
+  int,
+) = match g.clauses[clause] else #outOfBounds -> #choice(CompiledClauseChoice(start: 0, len: 0)) {
+  #choice(c) -> eval_choice(g, bs, e, c.start, c.len, pos),
+  #seq(c) -> eval_seq(g, bs, e, c.start, c.len, pos),
+  #sepList(s) -> eval_sep_list(g, bs, e, s.item, s.sep, pos),
+  #zeroOrMore(inner) -> eval_repeat(g, bs, e, inner, pos),
+  #oneOrMore(inner) -> {
+    (e1, first) = eval_clause(g, bs, e, inner, pos);
+    if first < 0 || first == pos then (e1, first) else eval_repeat(g, bs, e1, inner, first)
+  },
+  #optional(inner) -> {
+    (e1, end) = eval_clause(g, bs, e, inner, pos);
+    if end >= 0 then (e1, end) else (e1 with { cs_len = e.cs_len }, pos)
+  },
+  #andPred(inner) -> {
+    (e1, end) = eval_clause(g, bs, e, inner, pos);
+    (e1 with { cs_len = e.cs_len }, if end >= 0 then pos else -1)
+  },
+  #notPred(inner) -> {
+    (e1, end) = eval_clause(g, bs, e, inner, pos);
+    (e1 with { cs_len = e.cs_len }, if end < 0 then pos else -1)
+  },
+  #ruleRef(r) -> match match_rule(g, bs, e, r.rule, pos) {
+    (e1, #mismatch) -> (e1, -1),
+    (e1, #matched((len, node))) -> (
+      stack_push(e1, if r.transparent then #splice(node) else #node(node)),
+      pos + len,
+    ),
+  },
+  #literal(l) -> (e, match_literal(g, bs, l.start, l.len, pos)),
+  #charClass(c) -> (e, match_char_class(g, bs, c.start, c.len, pos)),
+  #any -> (
+    e,
+    if pos < bs.len && !peg_is_utf8_cont(bs[pos] else #outOfBounds -> 0) {
+      pos + peg_utf8_width(bs[pos] else #outOfBounds -> 0)
+    } else { -1 },
+  ),
+};
+
+/// Tries the alternatives `children[start..start + len]` in order.
+///
+/// Mirrors `PegEngine::eval_choice`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [e]: Engine state.
+/// - [start]: First child index.
+/// - [len]: Number of alternatives.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The engine and the end of the first matching alternative, or `-1` with the child stack restored.
+local eval_choice(g: CompiledPeg, bs: Bytes, e: PegEngine, start: int, len: int, pos: int) -> (
+  PegEngine,
+  int,
+) {
+  base = e.cs_len;
+  r = loop i {
+    initial .cur = e;
+    initial .end = -1;
+    while i < len && end < 0;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    e1_got = eval_clause(g, bs, cur, g.children[start + i] else #outOfBounds -> 0, pos);
+    (e1, got) = e1_got;
+    // A failed alternative drops whatever children it pushed.
+    cur' = if got >= 0 then e1 else e1 with { cs_len = base };
+    end' = got;
+  };
+  (r.cur, r.end)
+}
+
+/// Matches the items `children[start..start + len]` one after another.
+///
+/// Mirrors `PegEngine::eval_seq`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [e]: Engine state.
+/// - [start]: First child index.
+/// - [len]: Number of items.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The engine and the end offset, or `-1` with the child stack restored.
+local eval_seq(g: CompiledPeg, bs: Bytes, e: PegEngine, start: int, len: int, pos: int) -> (PegEngine, int) {
+  base = e.cs_len;
+  r = loop i {
+    initial .eng = e;
+    initial .cur = pos;
+    while i < len && cur >= 0;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    e1_next = eval_clause(g, bs, eng, g.children[start + i] else #outOfBounds -> 0, cur);
+    (e1, next) = e1_next;
+    eng' = if next >= 0 then e1 else e1 with { cs_len = base };
+    cur' = next;
+  };
+  (r.eng, r.cur)
+}
+
+/// Matches `item (sep item)*`, stopping when a round fails or makes no progress.
+///
+/// Mirrors `PegEngine::eval_sep_list`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [e]: Engine state.
+/// - [item]: Element clause.
+/// - [sep]: Separator clause.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The engine and the end offset, or `-1` when the first item fails.
+local eval_sep_list(g: CompiledPeg, bs: Bytes, e: PegEngine, item: ClauseId, sep: ClauseId, pos: int) -> (
+  PegEngine,
+  int,
+) {
+  (e1, first) = eval_clause(g, bs, e, item, pos);
+  if first < 0 { (e1, -1) } else {
+    r = loop {
+      initial .eng = e1;
+      initial .cur = first;
+      initial done = false;
+      while !done;
+      base = eng.cs_len;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      e2_after_sep = eval_clause(g, bs, eng, sep, cur);
+      (e2, after_sep) = e2_after_sep;
+      e3_after_item = if after_sep < 0 then (e2, -1) else eval_clause(g, bs, e2, item, after_sep);
+      (e3, after_item) = e3_after_item;
+      // A failed or empty round is undone and ends the list.
+      if after_item < 0 || after_item == cur {
+        eng' = e3 with { cs_len = base };
+        done' = true;
+      } else {
+        eng' = e3;
+        cur' = after_item;
+      };
+    };
+    (r.eng, r.cur)
+  }
+}
+
+/// Repeats [inner] from [start] until it fails or matches empty.
+///
+/// Mirrors `PegEngine::eval_repeat`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [e]: Engine state.
+/// - [inner]: Repeated clause.
+/// - [start]: Byte offset.
+///
+/// ## Returns
+/// The engine and the end of the last non-empty repetition.
+local eval_repeat(g: CompiledPeg, bs: Bytes, e: PegEngine, inner: ClauseId, start: int) -> (PegEngine, int) {
+  r = loop {
+    initial .eng = e;
+    initial .cur = start;
+    initial done = false;
+    while !done;
+    base = eng.cs_len;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    e1_next = eval_clause(g, bs, eng, inner, cur);
+    (e1, next) = e1_next;
+    // A failed or zero-length repetition is undone and ends the loop.
+    if next < 0 || next == cur {
+      eng' = e1 with { cs_len = base };
+      done' = true;
+    } else {
+      eng' = e1;
+      cur' = next;
+    };
+  };
+  (r.eng, r.cur)
+}

@@ -1,0 +1,287 @@
+//! Postfix suffixes and `with` record updates (`zed/selfhost/syntax/parser/expr_postfix.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/expr_postfix.rs
+//!
+//! Parses the suffix chain after a primary expression (calls, indexing, field and method access, `?.`, `*.`
+//! mutating method calls, `::` facet reads) and the `with { path = value, ... }` record update. The `|||` and
+//! `&&&` operand lists and the `@annot` expression prefixes of the same Rust file are in
+//! `syntax.parser.expr_postfix_bool`, which imports `alloc_expr` from here. Calls into other parser files go
+//! through the `ParseHooks` record. Every node is allocated in the Rust order, so arena ids match the Rust
+//! parser. Each loop round consumes at least one token, so the work is linear in the tokens consumed plus the
+//! cost of the nested parses.
+
+import span.types.{Span};
+
+import syntax.ast.{arena_alloc_expr, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.expr.{
+  Expr,
+  ExprCall,
+  ExprField,
+  ExprIndex,
+  ExprMethodCall,
+  ExprReadFacet,
+  ExprSafeField,
+  ExprWith,
+};
+
+import syntax.ast.expr_ops.{FieldUpdate};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  expect,
+  expect_close,
+  expect_ident,
+  peek,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
+
+/// Parses one `path = value` item of a `with { ... }` update list.
+///
+/// Mirrors the loop body of `Parser::parse_with_tail`. When the path is empty or the `=` is missing, the
+/// cursor moves to the next list item and no update is produced. `expect(=)` runs only for a non-empty path,
+/// as Rust's `||` short-circuits.
+///
+/// ## Params
+/// - [p]: Parser state at the start of the item.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser, the parsed update or `#none`, and `true` when the list continues.
+with_update_item(p: Parser, h: ParseHooks) -> (Parser, FieldUpdate | #none, bool) {
+  err_before = p.errors.len;
+  u_start = current(p).span;
+  parse_path = h.expr.parse_path;
+  (p2, path) = parse_path(p, h);
+  // The `=` is only required after a non-empty path.
+  (p3, eq) = if path.len == 0 then (p2, #none) else expect(p2, #eq);
+  match eq {
+    #none -> {
+      // Malformed item: skip to the next `,` or stop at the closer.
+      (p4, comma) = sync_to_delim_item(p3, #rBrace);
+      (p4, #none, comma)
+    },
+    _tok -> {
+      parse_expr = h.expr.parse_expr;
+      (p4, value) = parse_expr(p3, h);
+      span = u_start.merge(prev_span(p4));
+      (p5, more) = finish_delim_item(p4, #rBrace, err_before, "`,` or `}`");
+      (p5, FieldUpdate(path:, value:, span:), more)
+    },
+  }
+}
+
+/// Parses the `with { path = value, ... }` record update after its base expression.
+///
+/// Mirrors `Parser::parse_with_tail`. The cursor is at `with`, and the token after it is `{`. After the
+/// update node is allocated, further postfix suffixes are parsed on it.
+///
+/// ## Params
+/// - [p]: Parser state at `with`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the base expression.
+/// - [base]: The base expression.
+///
+/// ## Returns
+/// The parser and the `#with` expression, or the suffix chain built on it.
+parse_with_tail(p: Parser, h: ParseHooks, start: Span, base: ExprId) -> (Parser, ExprId) {
+  (p2, _with_tok) = bump(p);
+  (p3, open_tok) = bump(p2);
+  open_span = open_tok.span;
+  // Each round parses one update; `go` turns false when the list ends early.
+  r = loop {
+    initial .q: Parser = p3;
+    initial .updates: [FieldUpdate] = [];
+    initial .go: bool = true;
+    while go && !at(q, #rBrace) && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_up_more = with_update_item(q, h);
+    (q2, up, more) = q2_up_more;
+    q' = q2;
+    updates' = match up { #none -> updates, u -> updates.push(u) };
+    go' = more;
+  };
+  (p4, _close) = expect_close(r.q, "{", open_span, #rBrace);
+  span = start.merge(prev_span(p4));
+  (p5, with_expr) = alloc_expr(p4, #with(ExprWith(base:, updates: r.updates)), span);
+  // Suffixes may follow the update, as in `r with { x = 1 }.x`.
+  parse_postfix_suffixes(p5, h, start, with_expr)
+}
+
+/// Parses a primary expression followed by its postfix suffixes.
+///
+/// Mirrors `Parser::parse_postfix`. A primary that produced an `#error` node is returned without suffixes.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+/// - [in_head]: `true` in an `if`/`match` head, where a bare `{` does not start a primary.
+///
+/// ## Returns
+/// The parser and the expression.
+parse_postfix(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
+  start = current(p).span;
+  parse_primary = h.expr.parse_primary;
+  (p2, cur) = parse_primary(p, h, in_head);
+  // An error primary ends the expression; suffixes would only add noise.
+  match arena_expr(p2.arena, cur) { #error -> (p2, cur), _ -> parse_postfix_suffixes(p2, h, start, cur) }
+}
+
+/// Allocates an expression node in the parser's arena.
+///
+/// Mirrors `self.arena.alloc_expr(node, span)` inside the parser methods of this file.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Expression node.
+/// - [span]: Its span.
+///
+/// ## Returns
+/// The parser with the extended arena and the new id.
+alloc_expr(p: Parser, node: Expr, span: Span) -> (Parser, ExprId) {
+  (arena, id) = arena_alloc_expr(p.arena, node, span);
+  (p with { arena = arena }, id)
+}
+
+/// Parses one postfix suffix after [cur].
+///
+/// Mirrors one round of the `loop` of `Parser::parse_postfix_suffixes`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the whole expression.
+/// - [cur]: Expression built so far.
+///
+/// ## Returns
+/// The parser, the new current expression, and `true` when another suffix may follow.
+postfix_step(p: Parser, h: ParseHooks, start: Span, cur: ExprId) -> (Parser, ExprId, bool) = match peek(p) {
+  #lParen -> {
+    // Call: the arguments come first, then the node, then the sort directions keyed by its id.
+    parse_call_args = h.expr.parse_call_args;
+    (p2, args, sort_dirs) = parse_call_args(p, h);
+    span = start.merge(prev_span(p2));
+    (p3, call_id) = alloc_expr(p2, #call(ExprCall(callee: cur, args:)), span);
+    attach = h.expr.attach_call_sort_dirs;
+    (attach(p3, h, call_id, sort_dirs), call_id, true)
+  },
+  #lBracket -> {
+    // Index: `[expr]`; a missing `]` is reported and the node is still built.
+    (p2, _open) = bump(p);
+    parse_expr = h.expr.parse_expr;
+    (p3, index) = parse_expr(p2, h);
+    (p4, _close) = expect(p3, #rBracket);
+    span = start.merge(prev_span(p4));
+    (p5, id) = alloc_expr(p4, #index(ExprIndex(receiver: cur, index:)), span);
+    (p5, id, true)
+  },
+  #dot -> {
+    (p2, next) = parse_dot_suffix(p, h, start, cur);
+    match next { #none -> (p2, cur, false), id -> (p2, id, true) }
+  },
+  #questionDot -> {
+    (p2, _q) = bump(p);
+    (p3, name) = expect_ident(p2, "field name after `?.`");
+    match name {
+      #none -> (p3, cur, false),
+      (field, _sp) -> {
+        span = start.merge(prev_span(p3));
+        (p4, id) = alloc_expr(p3, #safeField(ExprSafeField(receiver: cur, field:)), span);
+        (p4, id, true)
+      },
+    }
+  },
+  #starDot -> {
+    // `*.` mutating method calls are parsed in `parser/gen.rs`.
+    suffix = h.stmt.parse_mut_method_suffix;
+    (p2, next) = suffix(p, h, start, cur);
+    match next { #none -> (p2, cur, false), id -> (p2, id, true) }
+  },
+  #colonColon -> {
+    (p2, _cc) = bump(p);
+    (p3, name) = expect_ident(p2, "facet name after `::`");
+    match name {
+      #none -> (p3, cur, false),
+      (facet, _sp) -> {
+        span = start.merge(prev_span(p3));
+        (p4, id) = alloc_expr(p3, #readFacet(ExprReadFacet(receiver: cur, facet:)), span);
+        (p4, id, true)
+      },
+    }
+  },
+  _ -> (p, cur, false),
+};
+
+/// Parses every postfix suffix that follows [cur].
+///
+/// Mirrors `Parser::parse_postfix_suffixes`. Stops at the first token that does not start a suffix, or after
+/// a suffix whose name is missing.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the expression.
+/// - [cur]: Expression built so far.
+///
+/// ## Returns
+/// The parser and the final expression.
+parse_postfix_suffixes(p: Parser, h: ParseHooks, start: Span, cur: ExprId) -> (Parser, ExprId) {
+  // Each round adds one suffix node; `go` turns false at a non-suffix token.
+  r = loop {
+    initial .q: Parser = p;
+    initial .e: ExprId = cur;
+    initial .go: bool = true;
+    while go;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_e2_more = postfix_step(q, h, start, e);
+    (q2, e2, more) = q2_e2_more;
+    q' = q2;
+    e' = e2;
+    go' = more;
+  };
+  (r.q, r.e)
+}
+
+/// Parses `.name` or `.name(args)` after [receiver].
+///
+/// Mirrors `Parser::parse_dot_suffix`. The `.` is consumed even when the name is missing.
+///
+/// ## Params
+/// - [p]: Parser state at `.`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the expression.
+/// - [receiver]: Receiver expression.
+///
+/// ## Returns
+/// The parser and the `#methodCall` or `#field` node, or `#none` when no name follows the `.`.
+parse_dot_suffix(p: Parser, h: ParseHooks, start: Span, receiver: ExprId) -> (Parser, ExprId | #none) {
+  (p2, _dot) = bump(p);
+  (p3, name) = expect_ident(p2, "field or method name");
+  match name {
+    #none -> (p3, #none),
+    (field, _sp) -> if at(p3, #lParen) {
+      // Method call: arguments, node, then sort directions keyed by the node id.
+      parse_call_args = h.expr.parse_call_args;
+      (p4, args, sort_dirs) = parse_call_args(p3, h);
+      span = start.merge(prev_span(p4));
+      (p5, id) = alloc_expr(p4, #methodCall(ExprMethodCall(receiver:, method: field, args:)), span);
+      attach = h.expr.attach_call_sort_dirs;
+      (attach(p5, h, id, sort_dirs), id)
+    } else {
+      span = start.merge(prev_span(p3));
+      (p4, id) = alloc_expr(p3, #field(ExprField(receiver:, field:)), span);
+      (p4, id)
+    },
+  }
+}

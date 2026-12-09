@@ -1,0 +1,143 @@
+//! Result, statistics and memo-entry types of the packrat PEG engine.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/engine.rs
+//!
+//! Holds the type half of `engine.rs`: `MAX_PEG_DEPTH`, `PegParseStats`, `PegParseResult`, the
+//! per-`(rule, pos)` `MemoEntry` of the Squirrel cycle-closing scheme and `RuleOutcome`. The evaluation
+//! functions live in `syntax/peg/engine.zed`.
+
+import syntax.peg.tree.{MatchId, PegTree};
+
+/// Maximum combined rule and clause recursion depth before a parse fails with `#nestingTooDeep`.
+///
+/// Mirrors `MAX_PEG_DEPTH`.
+///
+/// ## Returns
+/// `1024`.
+max_peg_depth() -> int = 1024;
+
+/// Largest value of a Rust `i32`; memo entries clamp match lengths to it.
+///
+/// Mirrors `i32::MAX` as used by `MemoEntry::set_outcome` and `RuleOutcome::signed_len`.
+///
+/// ## Returns
+/// `2147483647`.
+i32_max() -> int = 2147483647;
+
+/// Execution counters recorded during a parse.
+///
+/// Mirrors `PegParseStats`.
+///
+/// ## Fields
+/// - [rule_evals]: Number of rule-body evaluations.
+/// - [cache_hits]: Number of memo hits, including active cycle re-entries.
+/// - [cycles_closed]: Number of cycle-closing seeds (first re-entry of an active `(rule, pos)`).
+/// - [lr_expansions]: Number of bottom-up left-recursive growth iterations.
+struct PegParseStats { rule_evals: int, cache_hits: int, cycles_closed: int, lr_expansions: int }
+
+/// Output of running a compiled grammar on an input string.
+///
+/// Mirrors `PegParseResult`.
+///
+/// ## Fields
+/// - [root]: Root match if the top rule matched at byte 0.
+/// - [matched_len]: Number of bytes the root consumed (`0` on a mismatch).
+/// - [full_match]: `true` iff the root matched the whole input.
+/// - [tree]: Flat parse DAG holding every matched node.
+/// - [stats]: Execution counters.
+struct PegParseResult {
+  root: MatchId | #none,
+  matched_len: int,
+  full_match: bool,
+  tree: PegTree,
+  stats: PegParseStats,
+}
+
+/// Per-`(rule, pos)` memo entry of the Squirrel cycle-closing scheme.
+///
+/// Mirrors `MemoEntry`.
+///
+/// ## Fields
+/// - [match_len]: `-2` unset, `-1` mismatch, otherwise the longest match length so far.
+/// - [node]: Match node when `match_len >= 0`.
+/// - [in_rec_path]: `true` while `(rule, pos)` is on the active recursion stack.
+/// - [found_left_rec]: Set by a descendant when a left-recursive cycle closes at this entry.
+/// - [memo_version]: Per-position version current when the entry was last updated.
+struct MemoEntry { match_len: int, node: MatchId, in_rec_path: bool, found_left_rec: bool, memo_version: int }
+
+/// Returns the unset memo entry.
+///
+/// Mirrors `MemoEntry::default`.
+///
+/// ## Returns
+/// An entry with `match_len == -2`, node `0`, both flags clear and version `0`.
+memo_entry_default() -> MemoEntry = MemoEntry(
+  match_len: -2,
+  node: 0,
+  in_rec_path: false,
+  found_left_rec: false,
+  memo_version: 0,
+);
+
+/// Returns `true` when [e] holds a match or a mismatch.
+///
+/// Mirrors `MemoEntry::has_result`.
+///
+/// ## Params
+/// - [e]: Memo entry.
+///
+/// ## Returns
+/// `true` iff `match_len != -2`.
+memo_entry_has_result(e: MemoEntry) -> bool = e.match_len != -2;
+
+/// Outcome of matching one rule at one position.
+///
+/// Mirrors `RuleOutcome`.
+///
+/// ## Variants
+/// - `#mismatch`: The rule does not match.
+/// - `#matched`: The rule matched `(len, node)`.
+type RuleOutcome = #mismatch | #matched((int, MatchId));
+
+/// Converts a memo entry to the outcome it records.
+///
+/// Mirrors `MemoEntry::to_outcome`; an unset entry reads as a mismatch.
+///
+/// ## Params
+/// - [e]: Memo entry.
+///
+/// ## Returns
+/// `#mismatch` for a negative length, otherwise `#matched((len, node))`.
+memo_entry_to_outcome(e: MemoEntry) -> RuleOutcome = if e.match_len < 0 { #mismatch } else {
+  #matched((e.match_len, e.node))
+};
+
+/// Stores [outcome] in [e].
+///
+/// Mirrors `MemoEntry::set_outcome`: the length is clamped to `i32::MAX`, and a mismatch keeps the old node
+/// handle.
+///
+/// ## Params
+/// - [e]: Memo entry.
+/// - [outcome]: Outcome to record.
+///
+/// ## Returns
+/// The updated entry.
+memo_entry_set_outcome(e: MemoEntry, outcome: RuleOutcome) -> MemoEntry = match outcome {
+  #mismatch -> e with { match_len = -1 },
+  #matched((len, node)) -> e with { match_len = min(len, i32_max()), node = node },
+};
+
+/// Returns the signed memo length of [o].
+///
+/// Mirrors `RuleOutcome::signed_len`.
+///
+/// ## Params
+/// - [o]: Rule outcome.
+///
+/// ## Returns
+/// `-1` for a mismatch, otherwise the length clamped to `i32::MAX`.
+rule_outcome_signed_len(o: RuleOutcome) -> int = match o {
+  #mismatch -> -1,
+  #matched((len, _)) -> min(len, i32_max()),
+};

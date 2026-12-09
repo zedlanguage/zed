@@ -1,0 +1,201 @@
+//! Range bounds of bracket type refinements and the plain range types built from them
+//! (`zed/selfhost/syntax/parser/ty_range_bounds.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/ty_range.rs
+//!
+//! Second part of the port of `parser/ty_range.rs`; the item parsers that call these functions are in
+//! `syntax.parser.ty_range`. Bound expressions are parsed through the `parse_additive_expr` field of
+//! `ParseHooks`. Building a range union allocates one type per item, so it is linear in the item count.
+
+import span.types.{Span};
+
+import syntax.ast.{arena_alloc_type};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ty_pat.{Type, TypeRange};
+
+import syntax.ast.ty_pat_refine.{BracketRefineItem};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{at, bump, current, eat, error_unexpected};
+
+import syntax.parser.hooks.{ParseHooks};
+
+/// Parses the bounds `lo..hi` of a range item; `_` stands for an absent bound.
+///
+/// Mirrors `Parser::parse_range_item_bounds`. The lower bound is read exactly as [parse_bracket_range_high]
+/// reads an upper bound: `_` gives `#none`, anything else is an additive expression.
+///
+/// ## Params
+/// - [p]: Parser state at the lower bound.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser, the lower bound, the range kind, and the upper bound.
+parse_range_item_bounds(p: Parser, h: ParseHooks) -> (Parser, ExprId | #none, RangeKind, ExprId | #none) {
+  (p2, low) = parse_bracket_range_high(p, h);
+  (p3, kind, high) = parse_bracket_range_tail(p2, h, low);
+  (p3, low, kind, high)
+}
+
+/// Builds the type of a bracket refinement whose items are all plain ranges.
+///
+/// Mirrors `Parser::build_plain_range_type`. One item gives a `#range` type spanning [full_span]; several
+/// give an `#or` of `#range` types, each spanning its own item, with the `#or` spanning [full_span]. Items
+/// that are not ranges are skipped, as in Rust; the caller passes none.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [base]: The refined type.
+/// - [items]: Range items, in source order.
+/// - [full_span]: Span of the whole refined type.
+///
+/// ## Returns
+/// The parser with the new types allocated, and the resulting type.
+build_plain_range_type(p: Parser, base: TypeId, items: [BracketRefineItem], full_span: Span) -> (
+  Parser,
+  TypeId,
+) {
+  single = if items.len == 1 then (items[0] else #outOfBounds -> #none) else #none;
+  match single {
+    #range(it) -> alloc_type(
+      p,
+      #range(TypeRange(base:, low: it.low, kind: it.kind, high: it.high)),
+      full_span,
+    ),
+    _ -> {
+      r = loop i {
+        initial .q: Parser = p;
+        initial .members: [TypeId] = [];
+        while i < items.len;
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        q2_member = match items[i] else #outOfBounds -> #none {
+          #range(it) -> {
+            q3_id = alloc_type(
+              q,
+              #range(TypeRange(base:, low: it.low, kind: it.kind, high: it.high)),
+              it.span,
+            );
+            (q3, id) = q3_id;
+            (q3, id)
+          },
+          _ -> (q, #none),
+        };
+        (q2, member) = q2_member;
+        q' = q2;
+        members' = match member { #none -> members, id -> members.push(id) };
+      };
+      alloc_type(r.q, #or(r.members), full_span)
+    },
+  }
+}
+
+/// Allocates a type node.
+///
+/// Mirrors `self.arena.alloc_type(node, span)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Type node.
+/// - [span]: Its span.
+///
+/// ## Returns
+/// The parser with the extended arena and the new id.
+alloc_type(p: Parser, node: Type, span: Span) -> (Parser, TypeId) {
+  (arena, id) = arena_alloc_type(p.arena, node, span);
+  (p with { arena = arena }, id)
+}
+
+/// Parses the range operator and upper bound after a lower bound.
+///
+/// Mirrors `Parser::parse_bracket_range_tail`. A lone lower bound followed by `,` or `]` is the one-point
+/// range `lo..=lo`. Any other token records an error naming the three range operators and gives an open range
+/// without an upper bound.
+///
+/// ## Params
+/// - [p]: Parser state after the lower bound.
+/// - [h]: Hook record.
+/// - [low]: Lower bound, or `#none` for `_`.
+///
+/// ## Returns
+/// The parser, the range kind, and the upper bound.
+parse_bracket_range_tail(p: Parser, h: ParseHooks, low: ExprId | #none) -> (
+  Parser,
+  RangeKind,
+  ExprId | #none,
+) {
+  (p2, kind) = eat_bracket_range_op(p);
+  match kind {
+    #below -> {
+      (p3, high) = parse_bracket_range_high(p2, h);
+      (p3, #below, high)
+    },
+    #through -> {
+      (p3, high) = parse_bracket_range_high(p2, h);
+      (p3, #through, high)
+    },
+    #open -> (p2, #open, #none),
+    #none -> if low != #none && (at(p2, #comma) || at(p2, #rBracket)) { (p2, #through, low) } else {
+      found = current(p2);
+      (error_unexpected(p2, "range operator (`..=`, `..<`, or `..`)", found), #open, #none)
+    },
+  }
+}
+
+/// Consumes a range operator inside a bracket refinement.
+///
+/// Mirrors the `self.eat(..)` tests of `Parser::parse_bracket_range_tail`: `..<` first, then `..=`, then
+/// `..`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser and `#below`, `#through`, or `#open`, or the unchanged parser and `#none`.
+eat_bracket_range_op(p: Parser) -> (Parser, RangeKind | #none) = if at(p, #dotDotLt) then (
+  bump_only(p),
+  #below,
+) else if at(p, #dotDotEq) then (bump_only(p), #through) else if at(p, #dotDot) then (
+  bump_only(p),
+  #open,
+) else (p, #none);
+
+/// Consumes the current token and drops it.
+///
+/// Mirrors a bare `self.bump();` statement.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The advanced parser.
+bump_only(p: Parser) -> Parser {
+  (p2, _tok) = bump(p);
+  p2
+}
+
+/// Parses an upper range bound; `_` stands for an absent bound.
+///
+/// Mirrors `Parser::parse_bracket_range_high`.
+///
+/// ## Params
+/// - [p]: Parser state at the bound.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the bound expression, or `#none` after `_`.
+parse_bracket_range_high(p: Parser, h: ParseHooks) -> (Parser, ExprId | #none) {
+  (p2, under) = eat(p, #underscore);
+  match under {
+    #none -> {
+      parse_additive_expr = h.expr.parse_additive_expr;
+      (p3, e) = parse_additive_expr(p2, h);
+      (p3, e)
+    },
+    _tok -> (p2, #none),
+  }
+}

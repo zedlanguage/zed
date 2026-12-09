@@ -1,0 +1,315 @@
+//! Special infix forms of the Pratt loop (`zed/selfhost/syntax/parser/expr_special.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/expr.rs
+//!
+//! Third part of the `expr.rs` port: the special infix forms tried before plain binary operators (`is`,
+//! `not in`, `with`, `without`, `<|`, ranges, and `~infix~` calls), the non-associativity check for the
+//! comparison and range tiers, and two small helpers shared with `syntax.parser.expr_pratt` and
+//! `syntax.parser.expr`. Right operands are parsed through the `parse_pratt` hook, because
+//! `syntax.parser.expr_pratt` imports this module.
+
+import span.types.{Span};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.error_payload.{SyntaxErrorNonAssociativeOp};
+
+import syntax.ast.{arena_alloc_expr, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.expr.{Expr, ExprBinary, ExprInfixCall, ExprIs, ExprRange};
+
+import syntax.ast.expr_ops.{range_kind_as_str};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{at_kw, bump, current, eat, eat_kw, peek, peek_at, prev_span, push_error};
+
+import syntax.parser.core_ops.{bp_infix, bp_range, bp_reduce, bp_rel};
+
+import syntax.parser.hooks.{ParseHooks};
+
+/// Allocates [node] at [span] in the parser's arena.
+///
+/// Mirrors `self.arena.alloc_expr(node, span)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Expression node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The parser with the grown arena and the new expression id.
+alloc_expr(p: Parser, node: Expr, span: Span) -> (Parser, ExprId) {
+  (a, id) = arena_alloc_expr(p.arena, node, span);
+  (p with { arena = a }, id)
+}
+
+/// Reports whether [id] is an `#error` expression.
+///
+/// Mirrors `matches!(self.arena.expr(id), Some(Expr::Error))`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [id]: Expression to test.
+///
+/// ## Returns
+/// `true` for an `#error` node.
+is_error_expr(p: Parser, id: ExprId) -> bool = match arena_expr(p.arena, id) { #error -> true, _ -> false };
+
+/// Reports whether binding power [bp] is allowed for the next operator.
+///
+/// Mirrors the repeated `bp >= min_bp && bp <= max_next_bp` test of `Parser::try_parse_special_infix`.
+///
+/// ## Params
+/// - [bp]: Tier of the candidate operator.
+/// - [min_bp]: Lowest binding power the current loop accepts.
+/// - [max_next_bp]: Highest binding power the next operator may have.
+///
+/// ## Returns
+/// `true` when [bp] lies in `min_bp..=max_next_bp`.
+bp_allowed(bp: int, min_bp: int, max_next_bp: int) -> bool = bp >= min_bp && bp <= max_next_bp;
+
+/// Records a `#nonAssociativeOp` error when the previous operator had the same non-associative tier.
+///
+/// Mirrors `Parser::check_non_assoc`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [last_non_assoc]: Tier of the previous non-associative operator.
+/// - [tier_bp]: Tier of the current operator.
+/// - [op]: Source text of the current operator.
+/// - [span]: Span of the current operator.
+///
+/// ## Returns
+/// The parser, with the error recorded when the tiers match.
+check_non_assoc(
+  p: Parser,
+  last_non_assoc: int | #none,
+  tier_bp: int,
+  op: Utf8String,
+  span: Span,
+) -> Parser = match last_non_assoc {
+  #none -> p,
+  bp -> if bp == tier_bp then push_error(
+    p,
+    #nonAssociativeOp(SyntaxErrorNonAssociativeOp(op:, span:)),
+  ) else p,
+};
+
+/// Tries the special infix forms whose tier lies in `min_bp..=max_next_bp`.
+///
+/// Mirrors `Parser::try_parse_special_infix`. The forms are tried in the Rust order: `is` and `not in`
+/// (relational tier), then `with`, `without`, and `<|` (reduce tier), then ranges, then `~infix~` calls.
+///
+/// ## Params
+/// - [p]: Parser state after the left operand.
+/// - [h]: Hook record.
+/// - [start]: Span of the expression's first token.
+/// - [lhs]: Left operand.
+/// - [min_bp]: Lowest binding power to accept.
+/// - [max_next_bp]: Highest binding power the next operator may have.
+/// - [in_head]: Whether the expression is in head position.
+/// - [last_non_assoc]: Tier of the previous non-associative operator.
+///
+/// ## Returns
+/// The parser and `(expr, tier, non_assoc_tier)` for a parsed form, or `#none`.
+try_parse_special_infix(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  lhs: ExprId,
+  min_bp: int,
+  max_next_bp: int,
+  in_head: bool,
+  last_non_assoc: int | #none,
+) -> (Parser, (ExprId, int, int | #none) | #none) {
+  rel_ok = bp_allowed(bp_rel(), min_bp, max_next_bp);
+  if rel_ok && at_kw(p, #is) {
+    (p1, next) = parse_is_tail(p, h, start, lhs, last_non_assoc);
+    (p1, (next, bp_rel(), bp_rel()))
+  } else if rel_ok && at_kw(p, #not) && tok_kind_eq(peek_at(p, 1), #kw(#in)) {
+    // `not in`: the operator span covers both keywords.
+    (p1, not_tok) = bump(p);
+    (p2, in_tok) = bump(p1);
+    op_span = not_tok.span.merge(in_tok.span);
+    p3 = check_non_assoc(p2, last_non_assoc, bp_rel(), "not in", op_span);
+    f_pratt = h.expr.parse_pratt;
+    (p4, rhs) = f_pratt(p3, h, bp_rel() + 1, in_head);
+    (p5, next) = alloc_expr(p4, #binary(ExprBinary(op: #notIn, lhs:, rhs:)), start.merge(prev_span(p4)));
+    (p5, (next, bp_rel(), bp_rel()))
+  } else if bp_allowed(bp_reduce(), min_bp, max_next_bp) {
+    try_parse_reduce_tier(p, h, start, lhs, min_bp, max_next_bp, in_head, last_non_assoc)
+  } else { try_parse_range_or_infix(p, h, start, lhs, min_bp, max_next_bp, in_head, last_non_assoc) }
+}
+
+/// Tries the reduce-tier forms `with {`, `with facet(`, `without`, and `<|`.
+///
+/// Mirrors the `BP_REDUCE` block of `Parser::try_parse_special_infix`. When none applies, the range and
+/// `~infix~` forms are tried next, as in Rust.
+///
+/// ## Params
+/// - [p]: Parser state after the left operand.
+/// - [h]: Hook record.
+/// - [start]: Span of the expression's first token.
+/// - [lhs]: Left operand.
+/// - [min_bp]: Lowest binding power to accept.
+/// - [max_next_bp]: Highest binding power the next operator may have.
+/// - [in_head]: Whether the expression is in head position.
+/// - [last_non_assoc]: Tier of the previous non-associative operator.
+///
+/// ## Returns
+/// The parser and `(expr, tier, non_assoc_tier)` for a parsed form, or `#none`.
+try_parse_reduce_tier(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  lhs: ExprId,
+  min_bp: int,
+  max_next_bp: int,
+  in_head: bool,
+  last_non_assoc: int | #none,
+) -> (Parser, (ExprId, int, int | #none) | #none) {
+  at_with = at_kw(p, #with);
+  is_facet = match peek_at(p, 1) { #ident(_) -> tok_kind_eq(peek_at(p, 2), #lParen), _ -> false };
+  if at_with && tok_kind_eq(peek_at(p, 1), #lBrace) {
+    f_with = h.expr.parse_with_tail;
+    (p1, next) = f_with(p, h, start, lhs);
+    (p1, (next, bp_reduce(), #none))
+  } else if at_with && is_facet {
+    f_facet = h.stmt.parse_with_facet_tail;
+    (p1, next) = f_facet(p, h, start, lhs);
+    (p1, (next, bp_reduce(), #none))
+  } else if at_kw(p, #without) {
+    f_without = h.stmt.parse_without_tail;
+    (p1, next) = f_without(p, h, start, lhs);
+    (p1, (next, bp_reduce(), #none))
+  } else {
+    (p1, reduce_tok) = eat(p, #reduce);
+    match reduce_tok {
+      #none -> try_parse_range_or_infix(p1, h, start, lhs, min_bp, max_next_bp, in_head, last_non_assoc),
+      _tok -> {
+        // The reduce operand binds as tightly as a postfix expression.
+        f_postfix = h.expr.parse_postfix;
+        (p2, rhs) = f_postfix(p1, h, in_head);
+        (p3, next) = alloc_expr(p2, #binary(ExprBinary(op: #reduce, lhs:, rhs:)), start.merge(prev_span(p2)));
+        (p3, (next, bp_reduce(), #none))
+      },
+    }
+  }
+}
+
+/// Tries a range tail and then a `~infix~` call.
+///
+/// Mirrors the `BP_RANGE` and `BP_INFIX` blocks of `Parser::try_parse_special_infix`.
+///
+/// ## Params
+/// - [p]: Parser state after the left operand.
+/// - [h]: Hook record.
+/// - [start]: Span of the expression's first token.
+/// - [lhs]: Left operand.
+/// - [min_bp]: Lowest binding power to accept.
+/// - [max_next_bp]: Highest binding power the next operator may have.
+/// - [in_head]: Whether the expression is in head position.
+/// - [last_non_assoc]: Tier of the previous non-associative operator.
+///
+/// ## Returns
+/// The parser and `(expr, tier, non_assoc_tier)` for a parsed form, or `#none`.
+try_parse_range_or_infix(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  lhs: ExprId,
+  min_bp: int,
+  max_next_bp: int,
+  in_head: bool,
+  last_non_assoc: int | #none,
+) -> (Parser, (ExprId, int, int | #none) | #none) {
+  (p1, range) = if bp_allowed(bp_range(), min_bp, max_next_bp) {
+    try_parse_range_tail(p, h, start, lhs, in_head, last_non_assoc)
+  } else { (p, #none) };
+  match range {
+    #none -> match peek(p1) {
+      #infix(op) -> if bp_allowed(bp_infix(), min_bp, max_next_bp) {
+        (p2, _op_tok) = bump(p1);
+        f_pratt = h.expr.parse_pratt;
+        (p3, rhs) = f_pratt(p2, h, bp_infix() + 1, in_head);
+        (p4, next) = alloc_expr(p3, #infixCall(ExprInfixCall(op:, lhs:, rhs:)), start.merge(prev_span(p3)));
+        (p4, (next, bp_infix(), #none))
+      } else { (p1, #none) },
+      _ -> (p1, #none),
+    },
+    next -> (p1, (next, bp_range(), bp_range())),
+  }
+}
+
+/// Parses `is [not] Type` after the left operand.
+///
+/// Mirrors `Parser::parse_is_tail`. The cursor is at `is`.
+///
+/// ## Params
+/// - [p]: Parser state at `is`.
+/// - [h]: Hook record.
+/// - [start]: Span of the expression's first token.
+/// - [lhs]: Tested expression.
+/// - [last_non_assoc]: Tier of the previous non-associative operator.
+///
+/// ## Returns
+/// The parser and the `#is` expression.
+parse_is_tail(p: Parser, h: ParseHooks, start: Span, lhs: ExprId, last_non_assoc: int | #none) -> (
+  Parser,
+  ExprId,
+) {
+  (p1, op_tok) = bump(p);
+  (p2, not_tok) = eat_kw(p1, #not);
+  negated = match not_tok { #none -> false, _tok -> true };
+  op_name = if negated then "is not" else "is";
+  // The error is reported at the `is` token alone.
+  p3 = check_non_assoc(p2, last_non_assoc, bp_rel(), op_name, op_tok.span);
+  f_ty = h.expr.parse_type_union;
+  (p4, ty) = f_ty(p3, h);
+  alloc_expr(p4, #is(ExprIs(expr: lhs, negated:, ty:)), start.merge(prev_span(p4)))
+}
+
+/// Parses a range operator and its optional end operand after the left operand.
+///
+/// Mirrors `Parser::try_parse_range_tail`. The open form `a..` has no end operand.
+///
+/// ## Params
+/// - [p]: Parser state after the left operand.
+/// - [h]: Hook record.
+/// - [start]: Span of the expression's first token.
+/// - [lhs]: Range start.
+/// - [in_head]: Whether the expression is in head position.
+/// - [last_non_assoc]: Tier of the previous non-associative operator.
+///
+/// ## Returns
+/// The parser and the `#range` expression, or `#none` when no range operator follows.
+try_parse_range_tail(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  lhs: ExprId,
+  in_head: bool,
+  last_non_assoc: int | #none,
+) -> (Parser, ExprId | #none) {
+  op_span = current(p).span;
+  f_range = h.expr.eat_range_op;
+  (p1, range_kind) = f_range(p, h);
+  match range_kind {
+    #none -> (p1, #none),
+    kind -> {
+      p2 = check_non_assoc(p1, last_non_assoc, bp_range(), range_kind_as_str(kind), op_span);
+      // Only the bounded forms `..<` and `..=` have an end operand.
+      f_pratt = h.expr.parse_pratt;
+      (p3, end) = match kind {
+        #open -> (p2, #none),
+        #below -> f_pratt(p2, h, bp_range() + 1, in_head),
+        #through -> f_pratt(p2, h, bp_range() + 1, in_head),
+      };
+      span = start.merge(prev_span(p3));
+      alloc_expr(p3, #range(ExprRange(start: lhs, kind:, end:)), span)
+    },
+  }
+}

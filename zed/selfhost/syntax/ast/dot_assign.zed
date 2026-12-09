@@ -1,0 +1,229 @@
+//! Dot-assign binding metadata records and the `if` style and syntax mode enums.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/dot_assign.rs
+//!
+//! Dot-exposure flags, destructuring shapes and acknowledgment binders are stored next to the statement and
+//! declaration tables, so the `Stmt` and `Decl` unions stay unchanged. The arena methods that read and write
+//! these tables live in `syntax.ast.dot_assign_arena`. Rust keeps the tables as sorted vectors with
+//! `Vec::insert`; Zed keeps them as maps keyed by node handle.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Surface syntax polarity mode selected when parsing or formatting Zed source.
+///
+/// Mirrors `zed_syntax::SyntaxMode` (Rust default `Legacy`).
+///
+/// ## Variants
+/// - `#legacy`: Legacy polarity (`x = e;` exposed, `local x = e;` hidden).
+/// - `#dotAssign`: Default-local polarity (`x = e;` local, `.x = e;` exposed).
+type SyntaxMode = #legacy | #dotAssign;
+
+/// Surface form of an `if` conditional expression.
+///
+/// Mirrors `zed_syntax::IfStyle` (Rust default `Block`).
+///
+/// ## Variants
+/// - `#block`: Braced form `if cond { ... } else { ... }`.
+/// - `#thenElse`: Brace-less form `if cond then e1 else e2`.
+type IfStyle = #block | #thenElse;
+
+/// Single field binder inside a record destructuring binding (`{ a, .b, c: .x, d: _ } = expr;`).
+///
+/// Mirrors `zed_syntax::RecDestructField`.
+///
+/// ## Fields
+/// - [field]: Source record field name being projected.
+/// - [target]: Local or wildcard target receiving the projected value.
+/// - [exposed]: `true` when this target is dot-exposed on the enclosing block record.
+/// - [renamed]: `true` when written with explicit `field: target` syntax.
+/// - [span]: Byte span covering this field binder.
+struct RecDestructField { field: SymId, target: BindTarget, exposed: bool, renamed: bool, span: Span }
+
+/// Payload of `#tuple` in [BindDestructShape]: tuple destructuring (`(a, b) = e;`, `.(a, b) = e;`).
+///
+/// Mirrors `BindDestructShape::Tuple`.
+///
+/// ## Fields
+/// - [whole_exposed]: `true` when written with a whole-group leading dot `.(a, b)`.
+struct BindDestructShapeTuple { whole_exposed: bool }
+
+/// Payload of `#record` in [BindDestructShape]: record destructuring (`{ a, b } = e;`, `.{ a, b } = e;`).
+///
+/// Mirrors `BindDestructShape::Record`.
+///
+/// ## Fields
+/// - [whole_exposed]: `true` when written with a whole-group leading dot `.{ a, b }`.
+/// - [fields]: Field projections in source order.
+struct BindDestructShapeRecord { whole_exposed: bool, fields: [RecDestructField] }
+
+/// Structural left-hand-side shape of a block or unit binding statement.
+///
+/// Mirrors `zed_syntax::BindDestructShape` (Rust default `Plain`).
+///
+/// ## Variants
+/// - `#plain`: Comma-separated or typed binding (`x = e;`, `.a, b = e;`).
+/// - `#tuple`: Tuple destructuring ([BindDestructShapeTuple]).
+/// - `#record`: Record destructuring ([BindDestructShapeRecord]).
+type BindDestructShape = #plain | #tuple(BindDestructShapeTuple) | #record(BindDestructShapeRecord);
+
+/// Per-statement or per-declaration dot-exposure, destructuring and ack-push metadata.
+///
+/// Mirrors `zed_syntax::DotBindMeta`.
+///
+/// ## Fields
+/// - [exposed_targets]: Per-target exposure flags aligned with the binding targets (one flag for typed or
+///   indexed `initial`, indexed definitions and ack pushes).
+/// - [destruct]: Left-hand-side destructuring shape.
+/// - [ack_target]: Optional acknowledgment binder `(name, exposed)` of an ack push.
+struct DotBindMeta { exposed_targets: [bool], destruct: BindDestructShape, ack_target: (SymId, bool) | #none }
+
+/// Creates plain-binding metadata from per-target exposure flags.
+///
+/// Mirrors `DotBindMeta::plain`.
+///
+/// ## Params
+/// - [exposed_targets]: Exposure flag per target.
+///
+/// ## Returns
+/// Metadata with shape `#plain` and no ack target.
+dot_bind_meta_plain(exposed_targets: [bool]) -> DotBindMeta = DotBindMeta(
+  exposed_targets:,
+  destruct: #plain,
+  ack_target: #none,
+);
+
+/// Creates single-target metadata (typed binding, indexed definition, typed or indexed `initial`).
+///
+/// Mirrors `DotBindMeta::single`.
+///
+/// ## Params
+/// - [exposed]: Exposure flag of the only target.
+///
+/// ## Returns
+/// Plain metadata with one flag.
+dot_bind_meta_single(exposed: bool) -> DotBindMeta = dot_bind_meta_plain([exposed]);
+
+/// Creates tuple-destructuring metadata.
+///
+/// Mirrors `DotBindMeta::tuple`.
+///
+/// ## Params
+/// - [whole_exposed]: Whole-group leading dot flag.
+/// - [exposed_targets]: Exposure flag per target.
+///
+/// ## Returns
+/// Metadata with shape `#tuple` and no ack target.
+dot_bind_meta_tuple(whole_exposed: bool, exposed_targets: [bool]) -> DotBindMeta = DotBindMeta(
+  exposed_targets:,
+  destruct: #tuple(BindDestructShapeTuple(whole_exposed:)),
+  ack_target: #none,
+);
+
+/// Creates record-destructuring metadata.
+///
+/// Mirrors `DotBindMeta::record`.
+///
+/// ## Params
+/// - [whole_exposed]: Whole-group leading dot flag.
+/// - [fields]: Field projections in source order.
+/// - [exposed_targets]: Exposure flag per target.
+///
+/// ## Returns
+/// Metadata with shape `#record` and no ack target.
+dot_bind_meta_record(
+  whole_exposed: bool,
+  fields: [RecDestructField],
+  exposed_targets: [bool],
+) -> DotBindMeta = DotBindMeta(
+  exposed_targets:,
+  destruct: #record(BindDestructShapeRecord(whole_exposed:, fields:)),
+  ack_target: #none,
+);
+
+/// Creates ack-push metadata (`ack = port <- msg;` or `.ack = port <- msg;`).
+///
+/// Mirrors `DotBindMeta::ack`.
+///
+/// ## Params
+/// - [name]: Acknowledgment binder name.
+/// - [exposed]: Whether the binder is dot-exposed.
+///
+/// ## Returns
+/// Plain metadata with one flag and ack target `(name, exposed)`.
+dot_bind_meta_ack(name: SymId, exposed: bool) -> DotBindMeta = DotBindMeta(
+  exposed_targets: [exposed],
+  destruct: #plain,
+  ack_target: (name, exposed),
+);
+
+/// Returns `true` when at least one target of a binding is dot-exposed.
+///
+/// Mirrors `DotBindMeta::any_exposed`.
+///
+/// ## Params
+/// - [meta]: Binding metadata.
+///
+/// ## Returns
+/// `true` when any exposure flag is set or the ack target is exposed.
+dot_bind_meta_any_exposed(meta: DotBindMeta) -> bool {
+  // Scan the flags until the first exposed target.
+  any_flag = loop i {
+    initial .found = false;
+    while i < meta.exposed_targets.len && !found;
+    found' = meta.exposed_targets[i] else #outOfBounds -> false;
+  }.found;
+  // The ack binder counts only when it is itself exposed.
+  ack_exposed = match meta.ack_target { #none -> false, (_, exposed) -> exposed };
+  any_flag || ack_exposed
+}
+
+/// Returns `true` when the target at `idx` is dot-exposed.
+///
+/// Mirrors `DotBindMeta::target_exposed`.
+///
+/// ## Params
+/// - [meta]: Binding metadata.
+/// - [idx]: Target index.
+///
+/// ## Returns
+/// The flag at `idx`, or `false` when `idx` is out of range.
+dot_bind_meta_target_exposed(meta: DotBindMeta, idx: int) -> bool = meta.exposed_targets[idx]
+  else #outOfBounds -> false;
+
+/// Arena side tables for dot-assign metadata and `if` styles.
+///
+/// Mirrors `DotAssignTables` (module-private in Rust).
+///
+/// ## Fields
+/// - [syntax_mode]: Mode under which the arena was parsed.
+/// - [legacy_prelude_start]: Byte offset of the compiler-linked legacy prelude suffix, if present.
+/// - [if_styles]: Non-default `if` styles keyed by expression handle.
+/// - [stmt_dot_meta]: Binding metadata keyed by statement handle.
+/// - [decl_dot_meta]: Binding metadata keyed by declaration handle.
+struct DotAssignTables {
+  syntax_mode: SyntaxMode,
+  legacy_prelude_start: int | #none,
+  if_styles: Map(ExprId, IfStyle),
+  stmt_dot_meta: Map(StmtId, DotBindMeta),
+  decl_dot_meta: Map(DeclId, DotBindMeta),
+}
+
+/// Creates empty dot-assign side tables in `#legacy` mode.
+///
+/// Mirrors `DotAssignTables::new`.
+///
+/// ## Returns
+/// A [DotAssignTables] with empty maps.
+dot_assign_tables_new() -> DotAssignTables = DotAssignTables(
+  syntax_mode: #legacy,
+  legacy_prelude_start: #none,
+  if_styles: Map(),
+  stmt_dot_meta: Map(),
+  decl_dot_meta: Map(),
+);

@@ -1,0 +1,62 @@
+//! Measured entries for the lexer and parser scaling tests of the port
+//! (`zed/selfhost/syntax/tests/bench.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lib.rs
+//!
+//! The scaling test builds every input text on the Rust side, outside the measured region.
+//!
+//! Inputs are `n` copies of real self-hosted `.zed` files, or of an item that forces error recovery.
+//!
+//! Each entry runs one `O(n)` pass and returns a small integer that the test checks against Rust.
+
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.parser.{parse_module, parse_module_with_mode};
+
+/// Lexes `src` with error recovery and counts tokens plus errors.
+///
+/// `lex` is this pass plus an `O(1)` pick of the first error, so this entry measures the lexer.
+///
+/// ## Params
+/// - [src]: source text.
+///
+/// ## Returns
+/// `tokens * 1000 + errors`, where both counts come from the recovering lexer.
+bench_lex_recovering(src: Utf8String) -> int {
+  (_it, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+  lexed.tokens.len * 1000 + lexed.errors.len
+}
+
+/// Parses `src` as a legacy-mode module and counts top-level declarations and errors.
+///
+/// ## Params
+/// - [src]: source text.
+///
+/// ## Returns
+/// `decls * 1000 + errors`.
+bench_parse(src: Utf8String) -> int {
+  (_it, out) = parse_module(file_id_new(0), src, interner_new());
+  out.top_decls.len * 1000 + out.errors.len
+}
+
+/// Parses `src` as a `DotAssign`-mode module, the mode every self-hosted source uses.
+///
+/// ## Params
+/// - [src]: source text.
+///
+/// ## Returns
+/// `decls * 1000 + errors`.
+bench_parse_dot(src: Utf8String) -> int {
+  (_it, out) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+  out.top_decls.len * 1000 + out.errors.len
+}
+
+/// Entry point required by the workspace loader; the scaling test calls the functions above directly.
+///
+/// ## Returns
+/// The summaries of one small module in both modes, so the file also runs on its own.
+main() -> int = bench_parse("f(x: int) -> int = x + 1;\n") + bench_parse_dot("g() -> int = 2;\n");

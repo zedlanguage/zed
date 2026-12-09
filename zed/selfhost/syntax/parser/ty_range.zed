@@ -1,0 +1,436 @@
+//! Bracket range, comparison, float-class, measure, and parenthesized `where` type refinement parser
+//! (`zed/selfhost/syntax/parser/ty_range.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/ty_range.rs
+//!
+//! A bracket refinement `T[r1, r2, ...]` whose items are all plain ranges builds a `#range` type, or an `#or`
+//! of `#range` types for several intervals. Any other item (an open comparison, a named-binder comparison,
+//! `finite`, a measure such as `len`, or an unknown word) attaches the whole item list to the base type.
+//! Parenthesized `(x: T where pred)` and trailing `T where pred` refinements attach a where-refinement. The
+//! expression and type parsers of other files are reached through the `ParseHooks` record. The item loop
+//! stops at the first item not followed by `,`, so the work is linear in the tokens plus the nested parses.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.token.{TokenKind};
+
+import syntax.ast.{arena_alloc_type, arena_type_span};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ty_pat.{Type, TypeRange};
+
+import syntax.ast.ty_pat_arena.{
+  arena_push_type_bracket_refine,
+  arena_push_type_where_refine,
+  arena_set_type_span,
+};
+
+import syntax.ast.ty_pat_refine.{
+  BracketRefineItem,
+  BracketRefineItemCmp,
+  BracketRefineItemFloatClass,
+  BracketRefineItemMeasure,
+  BracketRefineItemRange,
+  BracketRefineItemUnknownWord,
+  MeasureConstraintCmp,
+  MeasureConstraintRange,
+  RefineCmpOp,
+  RefineMeasure,
+  TypeWhereRefine,
+  refine_measure_from_name,
+};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  at_kw,
+  bump,
+  current,
+  eat,
+  error_unexpected,
+  expect,
+  expect_close,
+  expect_ident,
+  peek,
+  peek_at,
+  prev_span,
+  slice_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.ty_range_bounds.{build_plain_range_type, parse_range_item_bounds};
+
+/// Parses `[r]` or comma-separated refinements `[r1, r2, ...]` after a primary type [base].
+///
+/// Mirrors `Parser::parse_bracket_range_refinement`. The opening `[` was consumed by the caller. When every
+/// item is a plain range the result is a new `#range` or `#or` type; otherwise the items are attached to
+/// [base], its span is widened to the whole refinement, and [base] is returned.
+///
+/// ## Params
+/// - [p]: Parser state after `[`.
+/// - [h]: Hook record.
+/// - [start]: Start span of the refined type.
+/// - [base]: The refined type.
+///
+/// ## Returns
+/// The parser and the resulting type.
+parse_bracket_range_refinement(p: Parser, h: ParseHooks, start: Span, base: TypeId) -> (Parser, TypeId) {
+  // A `,` before `]` or end of input ends the list as a trailing comma.
+  r = loop {
+    initial .q: Parser = p;
+    initial .items: [BracketRefineItem] = [];
+    initial .go: bool = true;
+    while go;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_item = parse_single_bracket_item(q, h);
+    (q2, item) = q2_item;
+    q3_comma = eat(q2, #comma);
+    (q3, comma) = q3_comma;
+    q' = q3;
+    items' = items.push(item);
+    go' = match comma { #none -> false, _tok -> !at(q3, #rBracket) && !at_eof(q3) };
+  };
+  (p2, _close) = expect(r.q, #rBracket);
+  full_span = start.merge(prev_span(p2));
+  if all_range_items(r.items) { build_plain_range_type(p2, base, r.items, full_span) } else {
+    arena = arena_push_type_bracket_refine(p2.arena, base, r.items);
+    (p2 with { arena = arena_set_type_span(arena, base, full_span) }, base)
+  }
+}
+
+/// Reports whether every bracket item is a plain range.
+///
+/// Mirrors `items.iter().all(|it| matches!(it, BracketRefineItem::Range { .. }))`.
+///
+/// ## Params
+/// - [items]: Parsed bracket items.
+///
+/// ## Returns
+/// `true` iff no item is a comparison, float class, measure, or unknown word; `true` for no items.
+all_range_items(items: [BracketRefineItem]) -> bool = loop i {
+  initial .ok: bool = true;
+  while ok && i < items.len;
+  ok' = match items[i] else #outOfBounds -> #none { #range(_) -> true, _ -> false };
+}.ok;
+
+/// Parses a parenthesized predicate refinement `(s: Utf8String where !s.contains("\n"))`.
+///
+/// Mirrors `Parser::parse_paren_where_type`. The `(` was consumed and an `Ident :` lookahead succeeded. A
+/// missing binder closes the parentheses and yields an `#error` type at [start]. A missing `where` records an
+/// error and returns the parsed base type without a refinement.
+///
+/// ## Params
+/// - [p]: Parser state at the binder.
+/// - [h]: Hook record.
+/// - [start]: Span of the `(`.
+///
+/// ## Returns
+/// The parser and the refined type.
+parse_paren_where_type(p: Parser, h: ParseHooks, start: Span) -> (Parser, TypeId) {
+  (p2, binder_tok) = expect_ident(p, "refinement binder name");
+  match binder_tok {
+    #none -> {
+      (p3, _close) = expect_close(p2, "(", start, #rParen);
+      (arena, id) = arena_alloc_type(p3.arena, #error, start);
+      (p3 with { arena = arena }, id)
+    },
+    (binder, _sp) -> {
+      (p3, _colon) = expect(p2, #colon);
+      parse_arrow_type = h.expr.parse_arrow_type;
+      (p4, base) = parse_arrow_type(p3, h);
+      parse_type_facets = h.expr.parse_type_facets;
+      eat_ident_word = h.expr.eat_ident_word;
+      (p5, has_where) = eat_ident_word(parse_type_facets(p4, h, base), h, "where");
+      if has_where { finish_paren_where(p5, h, start, binder, base) } else {
+        found = current(p5);
+        p6 = error_unexpected(p5, "`where` predicate in parenthesized refinement type", found);
+        (p7, _close) = expect_close(p6, "(", start, #rParen);
+        (p7, base)
+      }
+    },
+  }
+}
+
+/// Parses the predicate and closing `)` of a parenthesized where-refinement and attaches it to [base].
+///
+/// Mirrors the `if self.eat_ident_word("where")` branch of `Parser::parse_paren_where_type`. A `for` after
+/// the predicate starts type bounds on [base].
+///
+/// ## Params
+/// - [p]: Parser state after `where`.
+/// - [h]: Hook record.
+/// - [start]: Span of the `(`.
+/// - [binder]: Refinement binder.
+/// - [base]: The refined type.
+///
+/// ## Returns
+/// The parser and [base].
+finish_paren_where(p: Parser, h: ParseHooks, start: Span, binder: SymId, base: TypeId) -> (Parser, TypeId) {
+  parse_head_expr = h.expr.parse_head_expr;
+  (p2, pred) = parse_head_expr(p, h);
+  parse_type_bounds = h.expr.parse_type_bounds;
+  p3 = if at_kw(p2, #for) then parse_type_bounds(p2, h, base) else p2;
+  (p4, _close) = expect_close(p3, "(", start, #rParen);
+  full_span = start.merge(prev_span(p4));
+  refine = TypeWhereRefine(binder:, pred:, span: full_span);
+  arena = arena_push_type_where_refine(p4.arena, base, refine);
+  (p4 with { arena = arena_set_type_span(arena, base, full_span) }, base)
+}
+
+/// Parses an optional trailing `where pred` clause on [ty].
+///
+/// Mirrors `Parser::parse_trailing_type_where`. The refinement span runs from the span of [ty], or from the
+/// end of the predicate when [ty] has no recorded span, to the end of the predicate.
+///
+/// ## Params
+/// - [p]: Parser state after the type.
+/// - [h]: Hook record.
+/// - [ty]: The type the clause refines.
+///
+/// ## Returns
+/// The parser, unchanged when no `where` follows.
+parse_trailing_type_where(p: Parser, h: ParseHooks, ty: TypeId) -> Parser {
+  eat_ident_word = h.expr.eat_ident_word;
+  (p2, has_where) = eat_ident_word(p, h, "where");
+  if !has_where { p2 } else {
+    parse_head_expr = h.expr.parse_head_expr;
+    (p3, pred) = parse_head_expr(p2, h);
+    fallback = prev_span(p3);
+    base_span = match arena_type_span(p3.arena, ty) { #none -> fallback, sp -> sp };
+    full_span = base_span.merge(prev_span(p3));
+    refine = TypeWhereRefine(binder: #none, pred:, span: full_span);
+    arena = arena_push_type_where_refine(p3.arena, ty, refine);
+    p3 with { arena = arena_set_type_span(arena, ty, full_span) }
+  }
+}
+
+/// Parses one bracket refinement item.
+///
+/// Mirrors `Parser::parse_single_bracket_item`: an open comparison `< e`, an identifier-led item, or a range.
+///
+/// ## Params
+/// - [p]: Parser state at the item.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the item.
+parse_single_bracket_item(p: Parser, h: ParseHooks) -> (Parser, BracketRefineItem) {
+  item_start = current(p).span;
+  (p2, op) = eat_refine_cmp_op(p);
+  match op {
+    #none -> {
+      (p3, ident_item) = match peek(p2) {
+        #ident(_) -> try_parse_ident_bracket_item(p2, h, item_start),
+        _ -> (p2, #none),
+      };
+      match ident_item {
+        #none -> {
+          (p4, low, kind, high) = parse_range_item_bounds(p3, h);
+          span = item_start.merge(prev_span(p4));
+          (p4, #range(BracketRefineItemRange(low:, kind:, high:, span:)))
+        },
+        item -> (p3, item),
+      }
+    },
+    cmp_op -> {
+      parse_additive_expr = h.expr.parse_additive_expr;
+      (p3, rhs) = parse_additive_expr(p2, h);
+      span = item_start.merge(prev_span(p3));
+      (p3, #cmp(BracketRefineItemCmp(binder: #none, op: cmp_op, rhs:, span:)))
+    },
+  }
+}
+
+/// Tries to parse an identifier-led bracket item: `x < e`, `len < e`, `len 0..5`, `finite`, or a bare word.
+///
+/// Mirrors `Parser::try_parse_ident_bracket_item`. The current token is an identifier. Each `?` of the Rust
+/// method becomes an early `#none` return that keeps the tokens consumed so far, as in Rust.
+///
+/// ## Params
+/// - [p]: Parser state at the identifier.
+/// - [h]: Hook record.
+/// - [item_start]: Span of the identifier.
+///
+/// ## Returns
+/// The parser and the item, or `#none` when the identifier does not start one of these forms.
+try_parse_ident_bracket_item(p: Parser, h: ParseHooks, item_start: Span) -> (
+  Parser,
+  BracketRefineItem | #none,
+) {
+  next = peek_at(p, 1);
+  word = slice_span(p, item_start);
+  if is_refine_cmp(next) { parse_ident_cmp_item(p, h, item_start, word) } else {
+    // A measure name followed by a bound start is a measure range such as `len 0..5`.
+    measure_range: RefineMeasure | #none = match refine_measure_from_name(word) {
+      #none -> #none,
+      m -> if starts_measure_range(next) then m else #none,
+    };
+    match measure_range {
+      #none -> if tok_is_comma_or_rbracket(next) then parse_word_item(p, item_start, word) else (p, #none),
+      measure -> {
+        (pb, _tok) = bump(p);
+        (p2, low, kind, high) = parse_range_item_bounds(pb, h);
+        span = item_start.merge(prev_span(p2));
+        constraint = #range(MeasureConstraintRange(low:, kind:, high:));
+        (p2, #measure(BracketRefineItemMeasure(measure:, constraint:, span:)))
+      },
+    }
+  }
+}
+
+/// Parses a bare word item `finite` or an unknown word, followed by `,` or `]`.
+///
+/// Mirrors the `matches!(next, TokenKind::Comma | TokenKind::RBracket)` branch of
+/// `Parser::try_parse_ident_bracket_item`.
+///
+/// ## Params
+/// - [p]: Parser state at the identifier.
+/// - [item_start]: Span of the identifier.
+/// - [word]: Source text of the identifier.
+///
+/// ## Returns
+/// The parser and a `#floatClass` item for `finite`, else an `#unknownWord` item; `#none` on the Rust `?`
+/// path.
+parse_word_item(p: Parser, item_start: Span, word: Utf8String) -> (Parser, BracketRefineItem | #none) {
+  (p2, ident) = expect_ident(p, "refinement keyword");
+  match ident {
+    #none -> (p2, #none),
+    (sym, _sp) -> {
+      span = item_start.merge(prev_span(p2));
+      item: BracketRefineItem = if word == "finite" {
+        #floatClass(BracketRefineItemFloatClass(class: #finite, span:))
+      } else { #unknownWord(BracketRefineItemUnknownWord(name: sym, span:)) };
+      (p2, item)
+    },
+  }
+}
+
+/// Parses `name op e`: a measure comparison when `name` is a measure, else a named-binder comparison.
+///
+/// Mirrors the first branch of `Parser::try_parse_ident_bracket_item`.
+///
+/// ## Params
+/// - [p]: Parser state at the identifier; the next token is a comparison operator.
+/// - [h]: Hook record.
+/// - [item_start]: Span of the identifier.
+/// - [word]: Source text of the identifier.
+///
+/// ## Returns
+/// The parser and the item, or `#none` on the two Rust `?` paths.
+parse_ident_cmp_item(p: Parser, h: ParseHooks, item_start: Span, word: Utf8String) -> (
+  Parser,
+  BracketRefineItem | #none,
+) {
+  (p2, ident) = expect_ident(p, "refinement identifier");
+  match ident {
+    #none -> (p2, #none),
+    (sym, _sp) -> {
+      (p3, op) = eat_refine_cmp_op(p2);
+      match op {
+        #none -> (p3, #none),
+        cmp_op -> {
+          parse_additive_expr = h.expr.parse_additive_expr;
+          (p4, rhs) = parse_additive_expr(p3, h);
+          span = item_start.merge(prev_span(p4));
+          item: BracketRefineItem = match refine_measure_from_name(word) {
+            #none -> #cmp(BracketRefineItemCmp(binder: sym, op: cmp_op, rhs:, span:)),
+            measure -> {
+              constraint = #cmp(MeasureConstraintCmp(op: cmp_op, rhs:));
+              #measure(BracketRefineItemMeasure(measure:, constraint:, span:))
+            },
+          };
+          (p4, item)
+        },
+      }
+    },
+  }
+}
+
+/// Reports whether [next] is `,` or `]`.
+///
+/// Mirrors `matches!(next, TokenKind::Comma | TokenKind::RBracket)`.
+///
+/// ## Params
+/// - [next]: Token kind.
+///
+/// ## Returns
+/// `true` iff [next] is `,` or `]`.
+tok_is_comma_or_rbracket(next: TokenKind) -> bool = match next {
+  #comma -> true,
+  #rBracket -> true,
+  _ -> false,
+};
+
+/// Reports whether [next] can start the range bounds of a measure item such as `len 0..5`.
+///
+/// Mirrors `Parser::starts_measure_range`.
+///
+/// ## Params
+/// - [next]: Token kind after the measure name.
+///
+/// ## Returns
+/// `true` iff [next] is `_`, a numeric literal, `-`, `(`, or an identifier.
+starts_measure_range(next: TokenKind) -> bool = match next {
+  #underscore -> true,
+  #intLit -> true,
+  #floatLit -> true,
+  #ratLit -> true,
+  #minus -> true,
+  #lParen -> true,
+  #ident(_) -> true,
+  _ -> false,
+};
+
+/// Maps a token kind to a refinement comparison operator.
+///
+/// Mirrors `Parser::token_to_refine_cmp`.
+///
+/// ## Params
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// The operator for `<`, `<=`, `>`, `>=`, or `==`, else `#none`.
+token_to_refine_cmp(kind: TokenKind) -> RefineCmpOp | #none = match kind {
+  #lt -> #lt,
+  #le -> #le,
+  #gt -> #gt,
+  #ge -> #ge,
+  #eqEq -> #eq,
+  _ -> #none,
+};
+
+/// Reports whether [kind] is a refinement comparison operator.
+///
+/// Mirrors `Self::token_to_refine_cmp(next).is_some()`.
+///
+/// ## Params
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// `true` iff [token_to_refine_cmp] maps [kind] to an operator.
+is_refine_cmp(kind: TokenKind) -> bool = match token_to_refine_cmp(kind) { #none -> false, _op -> true };
+
+/// Consumes a refinement comparison operator if one is current.
+///
+/// Mirrors `Parser::eat_refine_cmp_op`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser and the operator, or the unchanged parser and `#none`.
+eat_refine_cmp_op(p: Parser) -> (Parser, RefineCmpOp | #none) = match token_to_refine_cmp(peek(p)) {
+  #none -> (p, #none),
+  op -> {
+    (p2, _tok) = bump(p);
+    (p2, op)
+  },
+};

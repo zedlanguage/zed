@@ -1,0 +1,184 @@
+//! NFC table loading and binary-search lookups (`zed/selfhost/syntax/lexer/nfc_lookup.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer/nfc.rs
+//!
+//! Holds the table half of `nfc.rs`: the tables converted to `Bytes` once per call, and the `O(log N)` binary
+//! searches over them for composition pairs, decompositions, `NFC_Quick_Check=No`, and canonical combining
+//! classes. The segment logic that uses them is in `syntax.lexer.nfc`.
+
+import syntax.lexer.nfc_tables.{
+  NFC_QC_NO_HEX,
+  NFC_NON_BOUNDARY_CCC0_HEX,
+  CCC_RANGES_HEX,
+  CANON_DECOMP_IDX_HEX,
+};
+
+import syntax.lexer.nfc_tables_comp.{CANON_COMP_HEX};
+
+/// The NFC tables as bytes, converted once per `find_non_nfc_spans` call.
+///
+/// Rust reads the tables as `&[u8]` constants; Zed converts each text table to `Bytes` once so that every
+/// lookup indexes bytes in `O(1)`.
+///
+/// ## Fields
+/// - [qc_no]: `NFC_QC_NO_HEX` bytes.
+/// - [non_boundary]: `NFC_NON_BOUNDARY_CCC0_HEX` bytes.
+/// - [ccc]: `CCC_RANGES_HEX` bytes.
+/// - [comp]: `CANON_COMP_HEX` bytes.
+/// - [decomp_idx]: `CANON_DECOMP_IDX_HEX` bytes.
+struct NfcTables { qc_no: Bytes, non_boundary: Bytes, ccc: Bytes, comp: Bytes, decomp_idx: Bytes }
+
+/// Converts the NFC tables to bytes.
+///
+/// ## Returns
+/// The tables as [NfcTables].
+nfc_tables_load() -> NfcTables = NfcTables(
+  qc_no: NFC_QC_NO_HEX.bytes(),
+  non_boundary: NFC_NON_BOUNDARY_CCC0_HEX.bytes(),
+  ccc: CCC_RANGES_HEX.bytes(),
+  comp: CANON_COMP_HEX.bytes(),
+  decomp_idx: CANON_DECOMP_IDX_HEX.bytes(),
+);
+
+/// Binary searches `CANON_COMP_HEX` for the pair `(a, b)`.
+///
+/// Mirrors the table search at the end of `nfc::compose_pair`. Records are `first:6, second:6, composed:6`,
+/// sorted by `(first, second)`.
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [a]: First scalar.
+/// - [b]: Second scalar.
+///
+/// ## Returns
+/// The composed scalar, or `-1` when the pair is absent.
+comp_lookup(t: NfcTables, a: int, b: int) -> int {
+  r = loop {
+    initial .lo: int = 0;
+    initial .hi: int = t.comp.len div 18;
+    initial .found: int = -1;
+    while lo < hi && found < 0;
+    mid = lo + (hi - lo) div 2;
+    ka = hex_u32(t.comp, mid * 18, 6);
+    kb = hex_u32(t.comp, mid * 18 + 6, 6);
+    // Compare `(ka, kb)` with `(a, b)` lexicographically.
+    if ka < a || ka == a && kb < b {
+      lo' = mid + 1;
+    } else if ka > a || kb > b {
+      hi' = mid;
+    } else {
+      found' = hex_u32(t.comp, mid * 18 + 12, 6);
+    };
+  };
+  r.found
+}
+
+/// Returns the canonical decomposition pair of [cp], or `#none`.
+///
+/// Mirrors `nfc::lookup_decomp`: binary search of `CANON_DECOMP_IDX_HEX`, whose entries index
+/// `CANON_COMP_HEX` in order of the composed scalar.
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [cp]: Scalar value.
+///
+/// ## Returns
+/// `(first, second)`, or `#none` when [cp] has no canonical decomposition pair.
+lookup_decomp(t: NfcTables, cp: int) -> (int, int) | #none {
+  r = loop {
+    initial .lo: int = 0;
+    initial .hi: int = t.decomp_idx.len div 4;
+    initial .found: int = -1;
+    while lo < hi && found < 0;
+    mid = lo + (hi - lo) div 2;
+    rec = hex_u32(t.decomp_idx, mid * 4, 4) * 18;
+    composed = hex_u32(t.comp, rec + 12, 6);
+    if composed < cp {
+      lo' = mid + 1;
+    } else if composed > cp {
+      hi' = mid;
+    } else {
+      found' = rec;
+    };
+  };
+  if r.found < 0 then #none else (hex_u32(t.comp, r.found, 6), hex_u32(t.comp, r.found + 6, 6))
+}
+
+/// Returns `true` when [cp] has `NFC_Quick_Check == No`.
+///
+/// Mirrors `nfc::is_qc_no`: binary search of the inclusive ranges of `NFC_QC_NO_HEX`.
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [cp]: Scalar value.
+///
+/// ## Returns
+/// `true` iff [cp] lies in one of the ranges.
+is_qc_no(t: NfcTables, cp: int) -> bool = range_lookup(t.qc_no, 12, cp) >= 0;
+
+/// Returns the canonical combining class of [cp].
+///
+/// Mirrors `nfc::combining_class`: binary search of `CCC_RANGES_HEX`; scalars outside every range have class
+/// `0`.
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [cp]: Scalar value.
+///
+/// ## Returns
+/// The combining class `0..=255`.
+combining_class(t: NfcTables, cp: int) -> int {
+  rec = range_lookup(t.ccc, 14, cp);
+  if rec < 0 then 0 else hex_u32(t.ccc, rec + 12, 2)
+}
+
+/// Binary searches a table of inclusive `(start:6, end:6, ...)` hex ranges.
+///
+/// Shared by [is_qc_no] and [combining_class], which run the same Rust search loop.
+///
+/// ## Params
+/// - [table]: Table bytes.
+/// - [width]: Record width in bytes.
+/// - [cp]: Scalar value.
+///
+/// ## Returns
+/// The byte offset of the record whose range holds [cp], or `-1`.
+range_lookup(table: Bytes, width: int, cp: int) -> int {
+  r = loop {
+    initial .lo: int = 0;
+    initial .hi: int = table.len div width else #divByZero -> 0;
+    initial .found: int = -1;
+    while lo < hi && found < 0;
+    mid = lo + (hi - lo) div 2;
+    start = hex_u32(table, mid * width, 6);
+    end = hex_u32(table, mid * width + 6, 6);
+    if cp < start {
+      hi' = mid;
+    } else if cp > end {
+      lo' = mid + 1;
+    } else {
+      found' = mid * width;
+    };
+  };
+  r.found
+}
+
+/// Parses [len] uppercase hex digits starting at [at].
+///
+/// Mirrors `nfc::hex_u32`.
+///
+/// ## Params
+/// - [bs]: Table bytes.
+/// - [at]: Offset of the first digit.
+/// - [len]: Number of digits.
+///
+/// ## Returns
+/// The parsed value.
+hex_u32(bs: Bytes, at: int, len: int) -> int = loop k {
+  initial .acc: int = 0;
+  while k < len;
+  b = bs[at + k] else #outOfBounds -> 48;
+  // Digits are `0-9` or uppercase `A-F`.
+  digit = if b <= 57 then b - 48 else b - 55;
+  acc' = acc * 16 + digit;
+}.acc;

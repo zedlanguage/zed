@@ -1,0 +1,450 @@
+//! Declaration item parsers for imports, functions, methods, pushes, bindings, and signatures
+//! (`zed/selfhost/syntax/parser/decl_items.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/decl.rs
+//!
+//! First of three parts of `parser/decl.rs`. This part holds the leaf item parsers that the other two parts
+//! call: [abort_decl], [parse_signature_decl], [parse_import], [parse_function], [parse_method],
+//! [parse_push_decl], and [parse_binding_decl], plus the allocation helper [alloc_decl]. It imports no other
+//! part, so `syntax.parser.decl_struct` and `syntax.parser.decl` can import it without a cycle. Calls into
+//! other Rust parser files go through the `ParseHooks` record. Every function moves the cursor forward only
+//! and costs `O(1)` per consumed token plus the cost of the hooks it calls.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.ast.{arena_alloc_decl};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import syntax.ast.decl_item.{
+  Decl,
+  DeclBind,
+  DeclFunction,
+  DeclImport,
+  DeclMethod,
+  DeclPush,
+  DeclSignature,
+  ImportKind,
+  ImportKindSelective,
+  ImportKindUnit,
+};
+
+import syntax.ast.side.{arena_set_import_pin_annot};
+
+import syntax.ast.spec_meta_arena.{arena_set_decl_proofs};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  eat_kw,
+  error_unexpected,
+  expect,
+  expect_close,
+  expect_ident,
+  intern_span,
+  peek,
+  peek_at,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item, sync_to_decl, sync_to_delim_item};
+
+/// Allocates a declaration node in the parser's arena.
+///
+/// Mirrors the Rust calls `self.arena.alloc_decl(node, span)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Declaration node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The parser with the extended arena, and the new handle.
+alloc_decl(p: Parser, node: Decl, span: Span) -> (Parser, DeclId) {
+  (arena, id) = arena_alloc_decl(p.arena, node, span);
+  (p with { arena = arena }, id)
+}
+
+/// Records the proof trailer blocks of a callable declaration in the arena.
+///
+/// Mirrors the Rust calls `self.arena.set_decl_proofs(id, proofs)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [id]: Function or method declaration.
+/// - [proofs]: Proof block expressions in source order.
+///
+/// ## Returns
+/// The parser with the updated arena.
+set_decl_proofs(p: Parser, id: DeclId, proofs: [ExprId]) -> Parser = p with {
+  arena = arena_set_decl_proofs(p.arena, id, proofs),
+};
+
+/// Skips to the next declaration boundary and allocates a `#error` declaration.
+///
+/// Mirrors `Parser::abort_decl`. The node spans from [start] to the last consumed token.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+/// - [start]: Span of the first token of the declaration.
+///
+/// ## Returns
+/// The parser at the boundary and the `#error` declaration.
+abort_decl(p: Parser, h: ParseHooks, start: Span) -> (Parser, DeclId) {
+  p2 = sync_to_decl(p);
+  alloc_decl(p2, #error, start.merge(prev_span(p2)))
+}
+
+/// Consumes the terminating `;` of a declaration, or skips to the next boundary when it is missing.
+///
+/// Mirrors the Rust pattern `if self.expect(TokenKind::Semi).is_none() { self.sync_to_decl(); }`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser after the `;` or at the next declaration boundary.
+expect_semi_or_sync(p: Parser) -> Parser {
+  (p2, semi) = expect(p, #semi);
+  // `expect` already recorded the error when the `;` is missing.
+  match semi { #none -> sync_to_decl(p2), _tok -> p2 }
+}
+
+/// Parses `name: Type;`, a top-level type signature.
+///
+/// Mirrors `Parser::parse_signature_decl`. A missing name aborts the declaration; a missing `:` is reported
+/// and parsing continues with the type.
+///
+/// ## Params
+/// - [p]: Parser at the name.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: Whether `local` preceded the declaration.
+///
+/// ## Returns
+/// The parser and the `#signature` declaration, or `#error` when the name is missing.
+parse_signature_decl(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  (p2, got) = expect_ident(p, "signature name");
+  match got {
+    #none -> abort_decl(p2, h, start),
+    (name, _name_span) -> {
+      (p3, _colon) = expect(p2, #colon);
+      parse_type = h.expr.parse_type;
+      (p4, ty) = parse_type(p3, h);
+      p5 = expect_semi_or_sync(p4);
+      alloc_decl(p5, #signature(DeclSignature(is_local:, name:, ty:)), start.merge(prev_span(p5)))
+    },
+  }
+}
+
+/// Parses one name of a selective import list and the separator after it.
+///
+/// Mirrors one iteration of the `while` loop over `{ a, b }` in `Parser::parse_import`.
+///
+/// ## Params
+/// - [p]: Parser at a list item.
+/// - [names]: Names collected so far.
+///
+/// ## Returns
+/// The parser, the names with the new one appended, and `true` when the list continues.
+import_name_step(p: Parser, names: [SymId]) -> (Parser, [SymId], bool) {
+  err_before = p.errors.len;
+  (p2, got) = expect_ident(p, "imported item name");
+  match got {
+    // A bad item skips to the next `,`; the list ends when no `,` follows.
+    #none -> {
+      (p3, more) = sync_to_delim_item(p2, #rBrace);
+      (p3, names, more)
+    },
+    (sym, _sym_span) -> {
+      (p3, more) = finish_delim_item(p2, #rBrace, err_before, "`,` or `}`");
+      (p3, names.push(sym), more)
+    },
+  }
+}
+
+/// Parses the `.{ a, b }` list of a selective import.
+///
+/// Mirrors the selective branch of `Parser::parse_import`.
+///
+/// ## Params
+/// - [p]: Parser at the `.` before `{`.
+///
+/// ## Returns
+/// The parser after the closing `}` (or at the point where it is reported missing) and the import kind.
+parse_import_selective(p: Parser) -> (Parser, ImportKind) {
+  (p2, _dot) = bump(p);
+  (p3, open_tok) = bump(p2);
+  // Collect names until `}` or end of input; a failed item may end the list early.
+  r = loop {
+    initial .q: Parser = p3;
+    initial .names: [SymId] = [];
+    initial .go: bool = true;
+    while go && !at(q, #rBrace) && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_names2_more = import_name_step(q, names);
+    (q2, names2, more) = q2_names2_more;
+    q' = q2;
+    names' = names2;
+    go' = more;
+  };
+  (p4, _close) = expect_close(r.q, "{", open_tok.span, #rBrace);
+  (p4, #selective(ImportKindSelective(names: r.names)))
+}
+
+/// Parses the optional `as alias` of a unit import.
+///
+/// Mirrors the unit branch of `Parser::parse_import`.
+///
+/// ## Params
+/// - [p]: Parser after the import path.
+///
+/// ## Returns
+/// The parser and the unit import kind with its alias, or `#none` for no or a malformed alias.
+parse_import_unit(p: Parser) -> (Parser, ImportKind) {
+  (p2, as_tok) = eat_kw(p, #as);
+  match as_tok {
+    #none -> (p2, #unit(ImportKindUnit(alias: #none))),
+    _tok -> {
+      // A missing alias name is reported and leaves the alias empty.
+      (p3, got) = expect_ident(p2, "import alias");
+      alias = match got { #none -> #none, (s, _s_span) -> s };
+      (p3, #unit(ImportKindUnit(alias:)))
+    },
+  }
+}
+
+/// Parses the `@pin("hash")` suffix of an import, when present.
+///
+/// Mirrors the `pin_annot` / `pin` computation of `Parser::parse_import`. The string token is validated for
+/// interpolations before its text is interned, in the Rust order.
+///
+/// ## Params
+/// - [p]: Parser after the import kind.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser, the annotation name (`#none` when no annotation follows), and the interned pin literal
+/// (`#none` when absent or not a string literal).
+parse_import_pin(p: Parser, h: ParseHooks) -> (Parser, SymId | #none, SymId | #none) = match peek(p) {
+  #annot(annot_sym) -> {
+    (p2, _annot) = bump(p);
+    (p3, _open) = expect(p2, #lParen);
+    (p4, lit) = parse_import_pin_literal(p3, h);
+    // A trailing `,` is allowed before `)`.
+    (p5, _comma) = eat(p4, #comma);
+    (p6, _close) = expect(p5, #rParen);
+    (p6, annot_sym, lit)
+  },
+  _ -> (p, #none, #none),
+};
+
+/// Parses the string literal inside `@pin(...)`.
+///
+/// Mirrors the `lit` computation of `Parser::parse_import`.
+///
+/// ## Params
+/// - [p]: Parser after `(`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the interned literal text, or `#none` after recording an error when no string follows.
+parse_import_pin_literal(p: Parser, h: ParseHooks) -> (Parser, SymId | #none) = if at(p, #stringLit) {
+  (p2, tok) = bump(p);
+  validate = h.expr.validate_string_interpolations;
+  p3 = validate(p2, h, tok.span);
+  // The raw token text, quotes included, is the pin value.
+  (p4, sym) = intern_span(p3, tok.span);
+  (p4, sym)
+} else { (error_unexpected(p, "pin hash string literal", current(p)), #none) };
+
+/// Parses `import a.b.c;`, `import a.b as c;`, or `import a.b.{x, y};`, each with an optional pin.
+///
+/// Mirrors `Parser::parse_import`. The pin annotation name is stored in the arena's side table after the node
+/// is allocated.
+///
+/// ## Params
+/// - [p]: Parser at `import`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+///
+/// ## Returns
+/// The parser and the `#import` declaration.
+parse_import(p: Parser, h: ParseHooks, start: Span) -> (Parser, DeclId) {
+  (p2, _import_kw) = bump(p);
+  parse_path = h.expr.parse_path;
+  (p3, path) = parse_path(p2, h);
+  // `.{` starts a selective list; anything else is a unit import.
+  selective = at(p3, #dot) && tok_kind_eq(peek_at(p3, 1), #lBrace);
+  (p4, kind) = if selective then parse_import_selective(p3) else parse_import_unit(p3);
+  (p5, pin_annot, pin) = parse_import_pin(p4, h);
+  p6 = expect_semi_or_sync(p5);
+  (p7, id) = alloc_decl(p6, #import(DeclImport(path:, kind:, pin:)), start.merge(prev_span(p6)));
+  match pin_annot {
+    #none -> (p7, id),
+    annot_sym -> (p7 with { arena = arena_set_import_pin_annot(p7.arena, id, annot_sym) }, id),
+  }
+}
+
+/// Parses the optional `-> Type` return annotation of a function or method.
+///
+/// Mirrors the `ret_ty` computation shared by `Parser::parse_function` and `Parser::parse_method`.
+///
+/// ## Params
+/// - [p]: Parser after the parameter list.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the return type, or `#none` when no `->` follows.
+parse_ret_ty(p: Parser, h: ParseHooks) -> (Parser, TypeId | #none) {
+  (p2, arrow) = eat(p, #arrow);
+  match arrow {
+    #none -> (p2, #none),
+    _tok -> {
+      parse_type = h.expr.parse_type;
+      (p3, ty) = parse_type(p2, h);
+      (p3, ty)
+    },
+  }
+}
+
+/// Parses `name(params) -> Ret = body` with its test and proof trailers.
+///
+/// Mirrors `Parser::parse_function`. Parameter patterns and proof blocks are recorded in arena side tables
+/// after the node is allocated, in the Rust order.
+///
+/// ## Params
+/// - [p]: Parser at the function name.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: Whether `local` preceded the declaration.
+///
+/// ## Returns
+/// The parser and the `#function` declaration, or `#error` when the name is missing.
+parse_function(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  (p2, got) = expect_ident(p, "function name");
+  match got {
+    #none -> abort_decl(p2, h, start),
+    (name, _name_span) -> {
+      parse_param_list = h.expr.parse_param_list;
+      (p3, params, param_pats) = parse_param_list(p2, h);
+      (p4, ret_ty) = parse_ret_ty(p3, h);
+      parse_body = h.stmt.parse_fn_body_and_trailers;
+      (p5, body, tests, proofs) = parse_body(p4, h);
+      node = #function(DeclFunction(is_local:, name:, params:, ret_ty:, body:, tests:));
+      (p6, id) = alloc_decl(p5, node, start.merge(prev_span(p5)));
+      // Side tables are filled after allocation: parameter patterns first, then proofs.
+      attach = h.expr.attach_decl_param_pats;
+      p7 = attach(p6, h, id, param_pats);
+      (set_decl_proofs(p7, id, proofs), id)
+    },
+  }
+}
+
+/// Parses `Receiver.name(params) -> Ret = body` with its test and proof trailers.
+///
+/// Mirrors `Parser::parse_method`. The parameter list is optional; a missing `.` is reported and parsing
+/// continues with the method name.
+///
+/// ## Params
+/// - [p]: Parser at the receiver type name.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: Whether `local` preceded the declaration.
+///
+/// ## Returns
+/// The parser and the `#method` declaration, or `#error` when the receiver or method name is missing.
+parse_method(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  (p2, got_receiver) = expect_ident(p, "receiver type name");
+  match got_receiver {
+    #none -> abort_decl(p2, h, start),
+    (receiver, _receiver_span) -> {
+      (p3, _dot) = expect(p2, #dot);
+      (p4, got_name) = expect_ident(p3, "method name");
+      match got_name {
+        #none -> abort_decl(p4, h, start),
+        (name, _name_span) -> parse_method_rest(p4, h, start, is_local, receiver, name),
+      }
+    },
+  }
+}
+
+/// Parses the parameters, return type, and body of a method after its name.
+///
+/// Mirrors the second half of `Parser::parse_method`.
+///
+/// ## Params
+/// - [p]: Parser after the method name.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: Whether `local` preceded the declaration.
+/// - [receiver]: Receiver type name.
+/// - [name]: Method name.
+///
+/// ## Returns
+/// The parser and the `#method` declaration.
+parse_method_rest(p: Parser, h: ParseHooks, start: Span, is_local: bool, receiver: SymId, name: SymId) -> (
+  Parser,
+  DeclId,
+) {
+  // A method without `(` has no parameters.
+  parse_param_list = h.expr.parse_param_list;
+  (p2, params, param_pats) = if at(p, #lParen) then parse_param_list(p, h) else (p, [], []);
+  (p3, ret_ty) = parse_ret_ty(p2, h);
+  parse_body = h.stmt.parse_fn_body_and_trailers;
+  (p4, body, tests, proofs) = parse_body(p3, h);
+  node = #method(DeclMethod(is_local:, receiver:, name:, params:, ret_ty:, body:, tests:));
+  (p5, id) = alloc_decl(p4, node, start.merge(prev_span(p4)));
+  // Side tables are filled after allocation: parameter patterns first, then proofs.
+  attach = h.expr.attach_decl_param_pats;
+  p6 = attach(p5, h, id, param_pats);
+  (set_decl_proofs(p6, id, proofs), id)
+}
+
+/// Parses a top-level push declaration `target <- value;`.
+///
+/// Mirrors `Parser::parse_push_decl`.
+///
+/// ## Params
+/// - [p]: Parser at the push target.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+///
+/// ## Returns
+/// The parser and the `#push` declaration.
+parse_push_decl(p: Parser, h: ParseHooks, start: Span) -> (Parser, DeclId) {
+  parse_push_parts = h.stmt.parse_push_parts;
+  (p2, target, value) = parse_push_parts(p, h, true);
+  alloc_decl(p2, #push(DeclPush(target:, value:)), start.merge(prev_span(p2)))
+}
+
+/// Parses a top-level binding declaration `a, b: T = value;`.
+///
+/// Mirrors `Parser::parse_binding_decl`. The binding parts are parsed in top-level mode, where the `;` may
+/// not be omitted.
+///
+/// ## Params
+/// - [p]: Parser at the first binding target.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: Whether `local` preceded the declaration.
+///
+/// ## Returns
+/// The parser and the `#bind` declaration.
+parse_binding_decl(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  parse_binding_parts = h.stmt.parse_binding_parts;
+  (p2, targets, ty, value) = parse_binding_parts(p, h, true, false);
+  alloc_decl(p2, #bind(DeclBind(is_local:, targets:, ty:, value:)), start.merge(prev_span(p2)))
+}

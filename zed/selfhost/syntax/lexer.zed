@@ -1,0 +1,129 @@
+//! Single-pass `O(n)` lexer for Zed source text (`zed/selfhost/syntax/lexer.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer/mod.rs
+//!
+//! Pure value-to-value pass: takes `(FileId, Utf8String, StringInterner)` and returns the updated interner
+//! with tokens that carry exact byte spans. The source is converted to `Bytes` once; the NFC check, the token
+//! scanners (`syntax.lexer.scan`), and the literal scanners all index those bytes. String decoding and
+//! interpolation segments live in `syntax.lexer.string_decode`.
+
+import span.types.{FileId};
+
+import intern.interner.{StringInterner};
+
+import syntax.token.{Token};
+
+import syntax.error.{SyntaxError};
+
+import syntax.error_payload.{SyntaxErrorSourceTooLarge, SyntaxErrorForbiddenBom, SyntaxErrorNonNfcSource};
+
+import syntax.lexer.scanner.{Scanner, make_span, make_tok};
+
+import syntax.lexer.scan.{scanner_run};
+
+import syntax.lexer.nfc.{find_non_nfc_spans};
+
+/// Maximum supported source size in bytes (`u32::MAX`), so that no span offset is clamped.
+///
+/// Mirrors `lexer::MAX_SOURCE_BYTES`.
+local MAX_SOURCE_BYTES = 0xFFFFFFFF;
+
+/// Output of [lex_recovering]: all tokens plus all lexical errors.
+///
+/// Mirrors `lexer::Lexed`.
+///
+/// ## Fields
+/// - [tokens]: Token stream ending in `#eof`.
+/// - [errors]: Lexical errors in source order.
+struct Lexed { tokens: [Token], errors: [SyntaxError] }
+
+/// Lexes [source], failing with the first lexical error.
+///
+/// Mirrors `lexer::lex`.
+///
+/// ## Params
+/// - [file]: File that every span belongs to.
+/// - [source]: Source text.
+/// - [it]: Interner for names.
+///
+/// ## Returns
+/// `(interner, tokens)` when there is no lexical error, else `(interner, first_error)`.
+lex(file: FileId, source: Utf8String, it: StringInterner) -> (StringInterner, [Token] | SyntaxError) {
+  (it2, lexed) = lex_recovering(file, source, it);
+  first = lexed.errors[0] else #outOfBounds -> #none;
+  match first { #none -> (it2, lexed.tokens), e -> (it2, e) }
+}
+
+/// Lexes [source], collecting every lexical error without stopping.
+///
+/// Mirrors `lexer::lex_recovering`.
+///
+/// ## Params
+/// - [file]: File that every span belongs to.
+/// - [source]: Source text.
+/// - [it]: Interner for names.
+///
+/// ## Returns
+/// `(interner, lexed)`; the token stream always ends in `#eof`.
+lex_recovering(file: FileId, source: Utf8String, it: StringInterner) -> (
+  StringInterner,
+  Lexed,
+) = lex_recovering_bounded(file, source, it, MAX_SOURCE_BYTES);
+
+/// Lexes [source] with an explicit size limit.
+///
+/// Mirrors `lexer::lex_recovering_bounded`: an oversized source yields only `#eof` and `#sourceTooLarge`; a
+/// leading BOM is reported and skipped; non-NFC segments are reported before any token error; then the
+/// scanner runs to the end and `#eof` is appended at `source.byte_len`.
+///
+/// ## Params
+/// - [file]: File that every span belongs to.
+/// - [source]: Source text.
+/// - [it]: Interner for names.
+/// - [max_bytes]: Largest accepted source size in bytes.
+///
+/// ## Returns
+/// `(interner, lexed)`.
+lex_recovering_bounded(file: FileId, source: Utf8String, it: StringInterner, max_bytes: int) -> (
+  StringInterner,
+  Lexed,
+) {
+  bs = source.bytes();
+  n = bs.len;
+  if n > max_bytes {
+    e = SyntaxErrorSourceTooLarge(len: n, span: make_span(file, 0, 0));
+    (it, Lexed(tokens: [make_tok(file, 0, 0, #eof)], errors: [#sourceTooLarge(e)]))
+  } else {
+    // U+FEFF is encoded as `EF BB BF`.
+    has_bom = n >= 3
+      && (bs[0] else #outOfBounds -> 0) == 0xEF
+      && (bs[1] else #outOfBounds -> 0) == 0xBB
+      && (bs[2] else #outOfBounds -> 0) == 0xBF;
+    pos = if has_bom then 3 else 0;
+    bom_errs: [SyntaxError] = if has_bom then [
+      #forbiddenBom(SyntaxErrorForbiddenBom(span: make_span(file, 0, 3))),
+    ] else [];
+    errors = push_nfc_errors(file, find_non_nfc_spans(bs.slice(pos, n), pos), bom_errs);
+    s = Scanner(file:, bytes: bs, pos:, tokens: [], errors:, suppress_outer_string_errors: false);
+    (s2, it2) = scanner_run(s, it);
+    (it2, Lexed(tokens: s2.tokens.push(make_tok(file, n, n, #eof)), errors: s2.errors))
+  }
+}
+
+/// Appends one `#nonNfcSource` error per span.
+///
+/// Mirrors the `find_non_nfc_spans` loop of `lexer::lex_recovering_bounded`.
+///
+/// ## Params
+/// - [file]: File of the spans.
+/// - [spans]: `(start, end)` byte spans.
+/// - [errors]: Errors so far.
+///
+/// ## Returns
+/// [errors] followed by the new errors.
+push_nfc_errors(file: FileId, spans: [(int, int)], errors: [SyntaxError]) -> [SyntaxError] = loop k {
+  initial .acc: [SyntaxError] = errors;
+  while k < spans.len;
+  (start, end) = spans[k] else #outOfBounds -> (0, 0);
+  acc' = acc.push(#nonNfcSource(SyntaxErrorNonNfcSource(span: make_span(file, start, end))));
+}.acc;

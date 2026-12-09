@@ -1,0 +1,258 @@
+//! Operator enums and small expression payload records of the flat AST.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/expr.rs
+//!
+//! This file holds the leaf part of `expr.rs`: the operator enums with their spellings, call arguments,
+//! record fields, displays, field updates, `else` and `match` arms, parameters and string parts. The `Expr`
+//! union itself lives in `syntax.ast.expr`, which imports this file. The split avoids an import cycle with
+//! the declaration types, which need [CallArg] and [Param] while `Expr` needs the annotation type.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId, PatId, TypeId};
+
+/// Unary prefix operator.
+///
+/// Mirrors `zed_syntax::UnaryOp`.
+///
+/// ## Variants
+/// - `#neg`: Arithmetic negation `-`.
+/// - `#not`: Logical negation `!`.
+type UnaryOp = #neg | #not;
+
+/// Binary operator on expressions.
+///
+/// Mirrors `zed_syntax::BinOp`.
+///
+/// ## Variants
+/// - `#or`, `#and`: Logical `||` and `&&`.
+/// - `#eq`, `#ne`, `#lt`, `#le`, `#gt`, `#ge`: Comparisons `==`, `!=`, `<`, `<=`, `>`, `>=`.
+/// - `#in`, `#notIn`: Membership `in` and `not in`.
+/// - `#reduce`: Reduction `><`.
+/// - `#add`, `#sub`, `#concat`, `#mul`, `#div`: Arithmetic `+`, `-`, `++`, `*`, `/`.
+/// - `#intDiv`, `#mod`, `#pow`: Integer division `div`, remainder `mod`, power `^`.
+type BinOp = #or
+  | #and
+  | #eq
+  | #ne
+  | #lt
+  | #le
+  | #gt
+  | #ge
+  | #in
+  | #notIn
+  | #reduce
+  | #add
+  | #sub
+  | #concat
+  | #mul
+  | #div
+  | #intDiv
+  | #mod
+  | #pow;
+
+/// Returns the canonical Zed source spelling of a binary operator.
+///
+/// Mirrors `BinOp::as_str`.
+///
+/// ## Params
+/// - [op]: Operator to spell.
+///
+/// ## Returns
+/// The operator lexeme, for example `"not in"` for `#notIn`.
+bin_op_as_str(op: BinOp) -> Utf8String = match op {
+  #or -> "||",
+  #and -> "&&",
+  #eq -> "==",
+  #ne -> "!=",
+  #lt -> "<",
+  #le -> "<=",
+  #gt -> ">",
+  #ge -> ">=",
+  #in -> "in",
+  #notIn -> "not in",
+  #reduce -> "><",
+  #add -> "+",
+  #sub -> "-",
+  #concat -> "++",
+  #mul -> "*",
+  #div -> "/",
+  #intDiv -> "div",
+  #mod -> "mod",
+  #pow -> "^",
+};
+
+/// Parallel short-circuit boolean operator (`&&&` or `|||`).
+///
+/// Mirrors `zed_syntax::ParBoolOp`.
+///
+/// ## Variants
+/// - `#and`: Parallel logical AND `&&&`.
+/// - `#or`: Parallel logical OR `|||`.
+type ParBoolOp = #and | #or;
+
+/// Returns the canonical spelling of a parallel boolean operator.
+///
+/// Mirrors `ParBoolOp::as_str`.
+///
+/// ## Params
+/// - [op]: Operator to spell.
+///
+/// ## Returns
+/// `"&&&"` or `"|||"`.
+par_bool_op_as_str(op: ParBoolOp) -> Utf8String = match op { #and -> "&&&", #or -> "|||" };
+
+/// Returns the spelling of the sequential operator that matches a parallel boolean operator.
+///
+/// Mirrors `ParBoolOp::seq_str`.
+///
+/// ## Params
+/// - [op]: Parallel operator.
+///
+/// ## Returns
+/// `"&&"` or `"||"`.
+par_bool_op_seq_str(op: ParBoolOp) -> Utf8String = match op { #and -> "&&", #or -> "||" };
+
+/// Range endpoint exclusivity.
+///
+/// Mirrors `zed_syntax::RangeKind`.
+///
+/// ## Variants
+/// - `#below`: Half-open `a..<b`.
+/// - `#through`: Closed `a..=b`.
+/// - `#open`: Open upper bound `a..`.
+type RangeKind = #below | #through | #open;
+
+/// Returns the canonical range operator spelling.
+///
+/// Mirrors `RangeKind::as_str`.
+///
+/// ## Params
+/// - [kind]: Range kind to spell.
+///
+/// ## Returns
+/// `"..<"`, `"..="` or `".."`.
+range_kind_as_str(kind: RangeKind) -> Utf8String = match kind {
+  #below -> "..<",
+  #through -> "..=",
+  #open -> "..",
+};
+
+/// Sort-key direction modifier on an unlabeled call argument (`asc` or `desc`).
+///
+/// Mirrors `zed_syntax::SortDir`.
+///
+/// ## Variants
+/// - `#asc`: Ascending order.
+/// - `#desc`: Descending order.
+type SortDir = #asc | #desc;
+
+/// Returns the canonical Zed source spelling of a sort direction.
+///
+/// Mirrors `SortDir::as_str`.
+///
+/// ## Params
+/// - [dir]: Direction to spell.
+///
+/// ## Returns
+/// `"asc"` or `"desc"`.
+sort_dir_as_str(dir: SortDir) -> Utf8String = match dir { #asc -> "asc", #desc -> "desc" };
+
+/// Unlabeled, labeled, or trailing rest (`...`) argument in a call expression.
+///
+/// Mirrors `zed_syntax::CallArg`.
+///
+/// ## Fields
+/// - [label]: Optional argument label (`name: value` or shorthand `name:`).
+/// - [value]: Argument expression; `#none` for `name:` shorthand, bare `asc`/`desc`, or `...`.
+/// - [span]: Span covering the argument.
+struct CallArg { label: SymId | #none, value: ExprId | #none, span: Span }
+
+/// Returns `true` when an argument carries neither a label nor a value expression.
+///
+/// Mirrors `CallArg::is_rest`.
+///
+/// ## Params
+/// - [arg]: Argument to test.
+///
+/// ## Returns
+/// `true` for the trailing rest argument `...`.
+call_arg_is_rest(arg: CallArg) -> bool {
+  // Both parts must be absent, as in `label.is_none() && value.is_none()`.
+  no_label = match arg.label { #none -> true, _ -> false };
+  no_value = match arg.value { #none -> true, _ -> false };
+  no_label && no_value
+}
+
+/// Field entry inside a record display `{ x: 1, y: }`.
+///
+/// Mirrors `zed_syntax::RecordField`.
+///
+/// ## Fields
+/// - [name]: Field name.
+/// - [value]: Field value expression; `#none` for punned `name:`.
+/// - [span]: Span covering the entry.
+struct RecordField { name: SymId, value: ExprId | #none, span: Span }
+
+/// Collection or empty morphism display literal (`{}`, `{ 1, 2 }`, `{ k -> v }`).
+///
+/// Mirrors `zed_syntax::DisplayExpr`.
+///
+/// ## Variants
+/// - `#empty`: Empty morphism display `{}`.
+/// - `#set`: Set display `{ e1, e2, ... }` with its element handles.
+/// - `#map`: Map display `{ k1 -> v1, ... }` with its key and value handles.
+type DisplayExpr = #empty | #set([ExprId]) | #map([(ExprId, ExprId)]);
+
+/// Field update entry inside `base with { path = value }`.
+///
+/// Mirrors `zed_syntax::FieldUpdate`.
+///
+/// ## Fields
+/// - [path]: Dotted field path (`x` or `c.x`).
+/// - [value]: Replacement expression.
+/// - [span]: Span covering the update.
+struct FieldUpdate { path: [SymId], value: ExprId, span: Span }
+
+/// Single `else` failure handler attached to an expression.
+///
+/// Mirrors `zed_syntax::ElseArm`.
+///
+/// ## Fields
+/// - [pat]: Failure-atom pattern; `#none` only on an error-recovered bare `else`.
+/// - [body]: Fallback expression.
+/// - [span]: Span covering this `else` tail.
+struct ElseArm { pat: PatId | #none, body: ExprId, span: Span }
+
+/// Single arm of a `match` expression.
+///
+/// Mirrors `zed_syntax::MatchArm`.
+///
+/// ## Fields
+/// - [pat]: Arm pattern.
+/// - [guard]: Optional `where` guard expression.
+/// - [body]: Arm body expression.
+/// - [span]: Span covering the arm.
+struct MatchArm { pat: PatId, guard: ExprId | #none, body: ExprId, span: Span }
+
+/// Function or lambda parameter declaration.
+///
+/// Mirrors `zed_syntax::Param`.
+///
+/// ## Fields
+/// - [name]: Parameter name.
+/// - [ty]: Optional type annotation.
+/// - [default]: Optional default expression.
+/// - [span]: Span covering the parameter.
+struct Param { name: SymId, ty: TypeId | #none, default: ExprId | #none, span: Span }
+
+/// Single segment inside an interpolated string literal (`"a${e1}b"`).
+///
+/// Mirrors `zed_syntax::StringPart`.
+///
+/// ## Variants
+/// - `#literal`: Decoded literal text segment.
+/// - `#hole`: Parsed interpolation hole expression `${expr}`.
+type StringPart = #literal(SymId) | #hole(ExprId);

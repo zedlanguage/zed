@@ -1,0 +1,442 @@
+//! Shared state, task type and base helpers of structural AST equality.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq.rs
+//!
+//! Rust keeps [AstMismatch], `EqTask`, `EqCtx` and the base `EqCtx` methods in `ast_eq.rs`, the parent of the
+//! six `ast_eq/*.rs` children that use them. Zed rejects import cycles, so these declarations live in this
+//! lower sibling and `syntax.ast_eq` keeps only the driver loop and the public entry points.
+//!
+//! The comparison walks two `(AstArena, StringInterner)` pairs with an explicit stack of node-pair tasks, so
+//! nesting depth never grows the call stack. Rust stores the stack in the `work` field of `EqCtx`; here the
+//! read-only part of the context is [EqCtx] and the stack is a separate `[EqTask]` value that every pushing
+//! helper takes and returns, so each push updates the array in place. Push order is exactly the Rust order:
+//! the first task popped that fails decides the mismatch text. Symbols compare by resolved text, never by raw
+//! id. Every helper is linear in the lengths of the lists it compares.
+
+import ds.id.{int_to_str, u32_max};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign.{BindDestructShape, DotBindMeta, RecDestructField};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
+
+import syntax.ast.ty_pat.{TypeArg};
+
+/// Concrete structural difference found by the module or expression comparison.
+///
+/// Mirrors `zed_syntax::ast_eq::AstMismatch`.
+///
+/// ## Fields
+/// - [kind]: Coarse node category where the difference occurred (`"module"`, `"decl"`, `"stmt"`, `"expr"`,
+///   `"type"`, `"pat"`).
+/// - [detail]: Human-readable description of the difference.
+struct AstMismatch { kind: Utf8String, detail: Utf8String }
+
+/// Renders a mismatch as `AST mismatch in <kind>: <detail>`.
+///
+/// Mirrors `impl fmt::Display for AstMismatch`.
+///
+/// ## Params
+/// - [m]: Mismatch to render.
+///
+/// ## Returns
+/// The display text, byte-identical to the Rust `Display` output.
+ast_mismatch_display(m: AstMismatch) -> Utf8String = "AST mismatch in " ++ m.kind ++ ": " ++ m.detail;
+
+/// One pending node-pair comparison on the work stack.
+///
+/// Mirrors the private `EqTask` enum. Each variant carries the handle from the first arena and the handle
+/// from the second arena.
+///
+/// ## Variants
+/// - [#decl]: Compare two declarations.
+/// - [#stmt]: Compare two statements.
+/// - [#expr]: Compare two expressions.
+/// - [#type]: Compare two types.
+/// - [#pat]: Compare two patterns.
+type EqTask = #decl((DeclId, DeclId))
+  | #stmt((StmtId, StmtId))
+  | #expr((ExprId, ExprId))
+  | #type((TypeId, TypeId))
+  | #pat((PatId, PatId));
+
+/// Outcome of one comparison step: the updated work stack, or the mismatch that ends the walk.
+///
+/// Mirrors the `Result<(), AstMismatch>` that every Rust `step_*` method returns while it pushes onto
+/// `self.work`; here the stack is threaded, so the success case carries it.
+///
+/// ## Variants
+/// - [#ok]: The pair matched; the payload is the stack with the pair's children pushed.
+/// - [#err]: The pair differs; the payload is the mismatch to report.
+type EqStep = #ok([EqTask]) | #err(AstMismatch);
+
+/// Read-only comparison context: both arenas, both interners and the pun-equivalence flag.
+///
+/// Mirrors `EqCtx` without its `work` field, which is threaded as a separate `[EqTask]` value (see the module
+/// header).
+///
+/// ## Fields
+/// - [a]: First arena.
+/// - [ia]: Interner that resolves the symbols of [a].
+/// - [b]: Second arena.
+/// - [ib]: Interner that resolves the symbols of [b].
+/// - [allow_arg_pun_equiv]: When `true`, a named argument `name: name` equals its punned form `name:`.
+struct EqCtx { a: AstArena, ia: StringInterner, b: AstArena, ib: StringInterner, allow_arg_pun_equiv: bool }
+
+/// Builds a context with pun equivalence disabled.
+///
+/// Mirrors `EqCtx::new`.
+///
+/// ## Params
+/// - [a]: First arena.
+/// - [ia]: Interner of [a].
+/// - [b]: Second arena.
+/// - [ib]: Interner of [b].
+///
+/// ## Returns
+/// A context whose `allow_arg_pun_equiv` is `false`.
+ctx_new(a: AstArena, ia: StringInterner, b: AstArena, ib: StringInterner) -> EqCtx = ctx_with_pun_equiv(
+  a,
+  ia,
+  b,
+  ib,
+  false,
+);
+
+/// Builds a context with an explicit pun-equivalence flag.
+///
+/// Mirrors `EqCtx::with_pun_equiv`.
+///
+/// ## Params
+/// - [a]: First arena.
+/// - [ia]: Interner of [a].
+/// - [b]: Second arena.
+/// - [ib]: Interner of [b].
+/// - [allow_arg_pun_equiv]: Whether `name: name` arguments equal their punned form.
+///
+/// ## Returns
+/// The context.
+ctx_with_pun_equiv(
+  a: AstArena,
+  ia: StringInterner,
+  b: AstArena,
+  ib: StringInterner,
+  allow_arg_pun_equiv: bool,
+) -> EqCtx = EqCtx(a:, ia:, b:, ib:, allow_arg_pun_equiv:);
+
+/// Converts a list index to the `u32` index the side tables are keyed by, saturating at `u32::MAX`.
+///
+/// Mirrors the repeated `u32::try_from(i).unwrap_or(u32::MAX)` of the Rust children.
+///
+/// ## Params
+/// - [i]: Non-negative list index.
+///
+/// ## Returns
+/// [i] when it fits in `u32`, otherwise `u32::MAX`.
+clamp_u32_index(i: int) -> int = if i > u32_max() then u32_max() else i;
+
+/// Formats a handle as its derived Rust `Debug` text, such as `DeclId(3)`.
+///
+/// Mirrors `format!("{:?}", id)` on the `u32` newtype handles of `crates/zed-syntax/src/ast/mod.rs`.
+///
+/// ## Params
+/// - [name]: Rust type name of the handle (`"DeclId"`, `"StmtId"`, ...).
+/// - [id]: Handle value.
+///
+/// ## Returns
+/// `name(id)`.
+id_debug(name: Utf8String, id: int) -> Utf8String = name ++ "(" ++ int_to_str(id) ++ ")";
+
+/// Compares two symbols by their resolved text in their own interners.
+///
+/// Mirrors `EqCtx::sym_eq`. A symbol that does not resolve makes the pair unequal, even when both fail.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [s1]: Symbol of the first arena.
+/// - [s2]: Symbol of the second arena.
+///
+/// ## Returns
+/// `true` iff both resolve and their texts are equal.
+ctx_sym_eq(c: EqCtx, s1: SymId, s2: SymId) -> bool = match interner_resolve(c.ia, s1) {
+  #none -> false,
+  x -> match interner_resolve(c.ib, s2) { #none -> false, y -> x == y },
+};
+
+/// Compares two optional symbols.
+///
+/// Mirrors `EqCtx::opt_sym_eq`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [s1]: Optional symbol of the first arena.
+/// - [s2]: Optional symbol of the second arena.
+///
+/// ## Returns
+/// `true` when both are absent, or both are present and [ctx_sym_eq] holds.
+ctx_opt_sym_eq(c: EqCtx, s1: SymId | #none, s2: SymId | #none) -> bool = match s1 {
+  // Absent on the first side: equal only when also absent on the second.
+  #none -> match s2 { #none -> true, _ -> false },
+  x -> match s2 { #none -> false, y -> ctx_sym_eq(c, x, y) },
+};
+
+/// Compares two symbol lists element by element.
+///
+/// Mirrors `EqCtx::sym_slice_eq`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [xs]: Symbols of the first arena.
+/// - [ys]: Symbols of the second arena.
+///
+/// ## Returns
+/// `true` iff the lengths match and every pair satisfies [ctx_sym_eq].
+ctx_sym_slice_eq(c: EqCtx, xs: [SymId], ys: [SymId]) -> bool = xs.len == ys.len
+  && loop i {
+    // `ok` stays true while every pair so far is equal; the loop stops at the first unequal pair.
+    initial .ok = true;
+    while ok && i < xs.len;
+    // Equal lengths make both reads succeed; the fallback id `-1` never resolves, so it could only fail.
+    ok' = ctx_sym_eq(c, xs[i] else #outOfBounds -> SymId(raw: -1), ys[i] else #outOfBounds -> SymId(raw: -1));
+  }.ok;
+
+/// Compares two bind targets (`name` or `_`).
+///
+/// Mirrors the `t_ok` match inside the record arm of `EqCtx::dot_meta_eq`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [t1]: Target of the first arena.
+/// - [t2]: Target of the second arena.
+///
+/// ## Returns
+/// `true` iff both are wildcards or both are names with equal text.
+ctx_bind_target_eq(c: EqCtx, t1: BindTarget, t2: BindTarget) -> bool = match (t1, t2) {
+  (#name(x), #name(y)) -> ctx_sym_eq(c, x, y),
+  (#wild, #wild) -> true,
+  _ -> false,
+};
+
+/// Compares the record-destructuring fields of two bind metadata records.
+///
+/// Mirrors the `f1.iter().zip(f2).all(..)` closure of `EqCtx::dot_meta_eq`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [f1]: Fields of the first record shape.
+/// - [f2]: Fields of the second record shape.
+///
+/// ## Returns
+/// `true` iff the lengths match and every pair agrees on `exposed`, `renamed`, field name and target.
+ctx_rec_fields_eq(c: EqCtx, f1: [RecDestructField], f2: [RecDestructField]) -> bool = f1.len == f2.len
+  && loop i {
+    // Stop at the first field pair that differs.
+    initial .ok = true;
+    while ok && i < f1.len;
+    // Equal lengths make both reads succeed; the `#none` arms only satisfy exhaustiveness.
+    ok' = match f1[i] else #outOfBounds -> #none {
+      #none -> false,
+      x -> match f2[i] else #outOfBounds -> #none {
+        #none -> false,
+        y -> x.exposed == y.exposed
+          && x.renamed == y.renamed
+          && ctx_sym_eq(c, x.field, y.field)
+          && ctx_bind_target_eq(c, x.target, y.target),
+      },
+    };
+  }.ok;
+
+/// Compares two destructuring shapes of bind metadata.
+///
+/// Mirrors the `shape_ok` match of `EqCtx::dot_meta_eq`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [s1]: Shape of the first record.
+/// - [s2]: Shape of the second record.
+///
+/// ## Returns
+/// `true` iff both shapes have the same variant and equal payloads.
+ctx_dot_shape_eq(c: EqCtx, s1: BindDestructShape, s2: BindDestructShape) -> bool = match (s1, s2) {
+  (#plain, #plain) -> true,
+  (#tuple(x), #tuple(y)) -> x.whole_exposed == y.whole_exposed,
+  (#record(x), #record(y)) -> x.whole_exposed == y.whole_exposed && ctx_rec_fields_eq(c, x.fields, y.fields),
+  _ -> false,
+};
+
+/// Compares the optional ack binders `(name, exposed)` of two bind metadata records.
+///
+/// Mirrors the `ack_ok` match of `EqCtx::dot_meta_eq`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [a1]: Ack binder of the first record, if any.
+/// - [a2]: Ack binder of the second record, if any.
+///
+/// ## Returns
+/// `true` when both are absent, or both are present with equal flags and equal name text.
+ctx_ack_eq(c: EqCtx, a1: (SymId, bool) | #none, a2: (SymId, bool) | #none) -> bool = match a1 {
+  #none -> match a2 { #none -> true, _ -> false },
+  (s1, e1) -> match a2 { #none -> false, (s2, e2) -> e1 == e2 && ctx_sym_eq(c, s1, s2) },
+};
+
+/// Compares the optional DotAssign bind metadata of two statements or declarations.
+///
+/// Mirrors `EqCtx::dot_meta_eq`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [m1]: Metadata of the first node, if any.
+/// - [m2]: Metadata of the second node, if any.
+///
+/// ## Returns
+/// `true` when both are absent, or both are present with equal exposure flags, ack binders and shapes.
+ctx_dot_meta_eq(c: EqCtx, m1: DotBindMeta | #none, m2: DotBindMeta | #none) -> bool = match m1 {
+  // Absent on the first side: equal only when also absent on the second.
+  #none -> match m2 { #none -> true, _ -> false },
+  x -> match m2 {
+    #none -> false,
+    y -> x.exposed_targets == y.exposed_targets
+      && ctx_ack_eq(c, x.ack_target, y.ack_target)
+      && ctx_dot_shape_eq(c, x.destruct, y.destruct),
+  },
+};
+
+/// Pushes an expression pair when both are present.
+///
+/// Mirrors `EqCtx::push_opt_expr`.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [e1]: Optional expression of the first arena.
+/// - [e2]: Optional expression of the second arena.
+///
+/// ## Returns
+/// The stack (with the pair pushed when both are present) and `true` iff both are present or both absent.
+ctx_push_opt_expr(w: [EqTask], e1: ExprId | #none, e2: ExprId | #none) -> ([EqTask], bool) = match e1 {
+  // Absent on the first side: equal only when also absent on the second, and nothing is pushed.
+  #none -> match e2 { #none -> (w, true), _ -> (w, false) },
+  x -> match e2 { #none -> (w, false), y -> (w.push(#expr((x, y))), true) },
+};
+
+/// Pushes a type pair when both are present.
+///
+/// Mirrors `EqCtx::push_opt_ty`.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [t1]: Optional type of the first arena.
+/// - [t2]: Optional type of the second arena.
+///
+/// ## Returns
+/// The stack (with the pair pushed when both are present) and `true` iff both are present or both absent.
+ctx_push_opt_ty(w: [EqTask], t1: TypeId | #none, t2: TypeId | #none) -> ([EqTask], bool) = match t1 {
+  // Absent on the first side: equal only when also absent on the second, and nothing is pushed.
+  #none -> match t2 { #none -> (w, true), _ -> (w, false) },
+  x -> match t2 { #none -> (w, false), y -> (w.push(#type((x, y))), true) },
+};
+
+/// Pushes a pattern pair when both are present.
+///
+/// Mirrors `EqCtx::push_opt_pat`.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [p1]: Optional pattern of the first arena.
+/// - [p2]: Optional pattern of the second arena.
+///
+/// ## Returns
+/// The stack (with the pair pushed when both are present) and `true` iff both are present or both absent.
+ctx_push_opt_pat(w: [EqTask], p1: PatId | #none, p2: PatId | #none) -> ([EqTask], bool) = match p1 {
+  // Absent on the first side: equal only when also absent on the second, and nothing is pushed.
+  #none -> match p2 { #none -> (w, true), _ -> (w, false) },
+  x -> match p2 { #none -> (w, false), y -> (w.push(#pat((x, y))), true) },
+};
+
+/// Compares call arguments by label and pushes their value pairs, ignoring sort-direction side tables.
+///
+/// Mirrors `EqCtx::push_call_args_plain`, used for type facet arguments.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [a1]: Arguments of the first arena.
+/// - [a2]: Arguments of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every pair has equal labels and matching values.
+ctx_push_call_args_plain(c: EqCtx, w: [EqTask], a1: [CallArg], a2: [CallArg]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair, as `Iterator::all` does.
+    initial .work = w;
+    initial .ok = a1.len == a2.len;
+    while ok && i < a1.len;
+    // Equal lengths make both reads succeed; the `#none` arms only satisfy exhaustiveness.
+    (work', ok') = match a1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      u -> match a2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        // The label is compared before the value pair is pushed.
+        v -> if ctx_opt_sym_eq(c, u.label, v.label) then ctx_push_opt_expr(work, u.value, v.value) else (
+          work,
+          false,
+        ),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Builds a mismatch record.
+///
+/// Mirrors the private `mismatch` function.
+///
+/// ## Params
+/// - [kind]: Node category.
+/// - [detail]: Description of the difference.
+///
+/// ## Returns
+/// The [AstMismatch].
+mismatch(kind: Utf8String, detail: Utf8String) -> AstMismatch = AstMismatch(kind:, detail:);
+
+/// Compares type arguments by name and pushes their type pairs.
+///
+/// Mirrors the closure
+/// `|(x, y)| { self.work.push(EqTask::Type(x.ty, y.ty)); self.opt_sym_eq(x.name, y.name) }` that `decl.rs`,
+/// `decl_spec.rs` and `ty_pat.rs` repeat for struct imports, interface imports, `Type::Apply` and
+/// `Type::AtomApply`, together with the length test that precedes it at every use.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [a1]: Arguments of the first arena.
+/// - [a2]: Arguments of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every pair has equal optional names. As in Rust,
+/// the type pair of the first unequal argument is still pushed before the scan stops.
+ctx_push_type_args(c: EqCtx, w: [EqTask], a1: [TypeArg], a2: [TypeArg]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair, as `Iterator::all` does.
+    initial .work = w;
+    initial .ok = a1.len == a2.len;
+    while ok && i < a1.len;
+    // Equal lengths make both reads succeed; the `#none` arms only satisfy exhaustiveness.
+    (work', ok') = match a1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match a2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        // The type pair is pushed before the names are compared.
+        y -> (work.push(#type((x.ty, y.ty))), ctx_opt_sym_eq(c, x.name, y.name)),
+      },
+    };
+  };
+  (r.work, r.ok)
+}

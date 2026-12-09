@@ -1,0 +1,336 @@
+//! Structural equality of expressions: literals, operators, annotations, calls, field access and collection
+//! literals.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq/expr.rs
+//!
+//! [ctx_step_expr] compares one expression pair and pushes its child pairs onto the work stack. The match is
+//! split into a chain of fallbacks, as in Rust: literals here, then [ctx_step_expr_ops],
+//! [ctx_step_expr_meta_ops], [ctx_step_expr_postfix], [ctx_step_expr_access_and_collections], and finally
+//! `ctx_step_expr_ctrl` in `expr_ctrl.zed`. The Rust `push_expr_call_args`, `push_call_arg_val` and
+//! `push_expr_slice` live in `expr_push.zed`, so that lower modules can share them without an import cycle.
+//!
+//! Push order is exactly the Rust order, and each helper is linear in the lengths of the lists it compares.
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{DisplayExpr, RecordField, StringPart};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast_eq.ctx.{EqCtx, EqStep, EqTask, ctx_push_opt_expr, ctx_sym_eq, id_debug, mismatch};
+
+import syntax.ast_eq.decl_push.{ctx_push_expr_annots};
+
+import syntax.ast_eq.expr_ctrl.{ctx_step_expr_ctrl};
+
+import syntax.ast_eq.expr_push.{ctx_push_expr_call_args, ctx_push_expr_slice};
+
+/// Compares the parts of two interpolated strings.
+///
+/// Mirrors the `p1.iter().zip(p2).all(..)` closure of the `StringInterp` arm of `EqCtx::step_expr`: literal
+/// pairs compare their text, hole pairs push their expression pair, and mixed pairs are unequal.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [p1]: Parts of the first arena.
+/// - [p2]: Parts of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every part pair matches.
+local ctx_push_string_parts(c: EqCtx, w: [EqTask], p1: [StringPart], p2: [StringPart]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair, as `Iterator::all` does.
+    initial .work = w;
+    initial .ok = p1.len == p2.len;
+    while ok && i < p1.len;
+    (work', ok') = match (p1[i] else #outOfBounds -> #none, p2[i] else #outOfBounds -> #none) {
+      (#literal(x), #literal(y)) -> (work, ctx_sym_eq(c, x, y)),
+      (#hole(x), #hole(y)) -> (work.push(#expr((x, y))), true),
+      _ -> (work, false),
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares one expression pair and pushes its child pairs.
+///
+/// Mirrors `EqCtx::step_expr`. Literals, names and atoms compare their interned text; every other pair goes
+/// to [ctx_step_expr_ops].
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Expression of the first arena.
+/// - [e2]: Expression of the second arena.
+///
+/// ## Returns
+/// `#ok` with the updated stack, or `#err` with `expression ExprId(a) != ExprId(b)` of kind `"expr"`.
+ctx_step_expr(c: EqCtx, w: [EqTask], e1: ExprId, e2: ExprId) -> EqStep {
+  (w2, ok) = match (arena_expr(c.a, e1), arena_expr(c.b, e2)) {
+    // One arm per Rust or-pattern alternative; each compares the interned text.
+    (#int(x), #int(y)) -> (w, ctx_sym_eq(c, x, y)),
+    (#rat(x), #rat(y)) -> (w, ctx_sym_eq(c, x, y)),
+    (#float(x), #float(y)) -> (w, ctx_sym_eq(c, x, y)),
+    (#string(x), #string(y)) -> (w, ctx_sym_eq(c, x, y)),
+    (#name(x), #name(y)) -> (w, ctx_sym_eq(c, x, y)),
+    (#atom(x), #atom(y)) -> (w, ctx_sym_eq(c, x, y)),
+    (#bool(x), #bool(y)) -> (w, x == y),
+    (#opFunc(x), #opFunc(y)) -> (w, x == y),
+    (#this, #this) -> (w, true),
+    (#stringInterp(x), #stringInterp(y)) -> ctx_push_string_parts(c, w, x.parts, y.parts),
+    (x, y) -> ctx_step_expr_ops(c, w, e1, e2, x, y),
+  };
+  if ok then #ok(w2) else #err(
+    mismatch("expr", "expression " ++ id_debug("ExprId", e1) ++ " != " ++ id_debug("ExprId", e2)),
+  )
+}
+
+/// Compares one unary, binary or parallel boolean pair, deferring every other pair to
+/// [ctx_step_expr_meta_ops].
+///
+/// Mirrors `EqCtx::step_expr_ops`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Expression of the first arena.
+/// - [e2]: Expression of the second arena.
+/// - [x]: Node of [e1], if it exists.
+/// - [y]: Node of [e2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_expr_ops(c: EqCtx, w: [EqTask], e1: ExprId, e2: ExprId, x: Expr | #none, y: Expr | #none) -> (
+  [EqTask],
+  bool,
+) = match (x, y) {
+  // Operand pairs are pushed before the operators are compared.
+  (#unary(u), #unary(v)) -> (w.push(#expr((u.operand, v.operand))), u.op == v.op),
+  (#binary(u), #binary(v)) -> (w.push(#expr((u.lhs, v.lhs))).push(#expr((u.rhs, v.rhs))), u.op == v.op),
+  (#parBool(u), #parBool(v)) -> if u.op == v.op then ctx_push_expr_slice(w, u.operands, v.operands) else (
+    w,
+    false,
+  ),
+  _ -> ctx_step_expr_meta_ops(c, w, e1, e2, x, y),
+};
+
+/// Compares one annotated, `is` or range pair, deferring every other pair to [ctx_step_expr_postfix].
+///
+/// Mirrors `EqCtx::step_expr_meta_ops`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Expression of the first arena (the key of its annotation side tables).
+/// - [e2]: Expression of the second arena.
+/// - [x]: Node of [e1], if it exists.
+/// - [y]: Node of [e2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_expr_meta_ops(
+  c: EqCtx,
+  w: [EqTask],
+  e1: ExprId,
+  e2: ExprId,
+  x: Expr | #none,
+  y: Expr | #none,
+) -> ([EqTask], bool) = match (x, y) {
+  (#annotated(u), #annotated(v)) -> ctx_push_expr_annots(
+    c,
+    w.push(#expr((u.expr, v.expr))),
+    e1,
+    e2,
+    u.annots,
+    v.annots,
+  ),
+  // The expression pair is pushed before the type pair.
+  (#is(u), #is(v)) -> (w.push(#expr((u.expr, v.expr))).push(#type((u.ty, v.ty))), u.negated == v.negated),
+  (#range(u), #range(v)) -> {
+    pushed = w.push(#expr((u.start, v.start)));
+    if u.kind == v.kind then ctx_push_opt_expr(pushed, u.end, v.end) else (pushed, false)
+  },
+  _ -> ctx_step_expr_postfix(c, w, e1, e2, x, y),
+};
+
+/// Compares one call, infix call or method call pair, deferring every other pair to
+/// [ctx_step_expr_access_and_collections].
+///
+/// Mirrors `EqCtx::step_expr_postfix`. The Rust or-pattern over `MethodCall` and `MutMethodCall` becomes two
+/// arms with the same body.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Expression of the first arena (the key of its argument sort directions).
+/// - [e2]: Expression of the second arena.
+/// - [x]: Node of [e1], if it exists.
+/// - [y]: Node of [e2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_expr_postfix(
+  c: EqCtx,
+  w: [EqTask],
+  e1: ExprId,
+  e2: ExprId,
+  x: Expr | #none,
+  y: Expr | #none,
+) -> ([EqTask], bool) = match (x, y) {
+  (#call(u), #call(v)) -> ctx_push_expr_call_args(
+    c,
+    w.push(#expr((u.callee, v.callee))),
+    e1,
+    u.args,
+    e2,
+    v.args,
+  ),
+  (#infixCall(u), #infixCall(v)) -> (
+    w.push(#expr((u.lhs, v.lhs))).push(#expr((u.rhs, v.rhs))),
+    ctx_sym_eq(c, u.op, v.op),
+  ),
+  (#methodCall(u), #methodCall(v)) -> {
+    // The receiver pair is pushed before the method name and arguments are compared.
+    pushed = w.push(#expr((u.receiver, v.receiver)));
+    if ctx_sym_eq(c, u.method, v.method) then ctx_push_expr_call_args(
+      c,
+      pushed,
+      e1,
+      u.args,
+      e2,
+      v.args,
+    ) else (pushed, false)
+  },
+  (#mutMethodCall(u), #mutMethodCall(v)) -> {
+    pushed = w.push(#expr((u.receiver, v.receiver)));
+    if ctx_sym_eq(c, u.method, v.method) then ctx_push_expr_call_args(
+      c,
+      pushed,
+      e1,
+      u.args,
+      e2,
+      v.args,
+    ) else (pushed, false)
+  },
+  _ -> ctx_step_expr_access_and_collections(c, w, e1, e2, x, y),
+};
+
+/// Compares the fields of two record literals.
+///
+/// Mirrors the `fs1.iter().zip(fs2).all(..)` closure of the `Record` arm: each pair compares its name, then
+/// its optional value.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [f1]: Fields of the first arena.
+/// - [f2]: Fields of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every field pair matches.
+local ctx_push_record_fields(c: EqCtx, w: [EqTask], f1: [RecordField], f2: [RecordField]) -> (
+  [EqTask],
+  bool,
+) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+    initial .work = w;
+    initial .ok = f1.len == f2.len;
+    while ok && i < f1.len;
+    (work', ok') = match f1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      u -> match f2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        // The value pair is pushed only when the names match, as the Rust `&&` short-circuits.
+        v -> if ctx_sym_eq(c, u.name, v.name) then ctx_push_opt_expr(work, u.value, v.value) else (
+          work,
+          false,
+        ),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares one field access, index, tuple, array, record or display pair, deferring every other pair to
+/// `ctx_step_expr_ctrl`.
+///
+/// Mirrors `EqCtx::step_expr_access_and_collections`. The Rust or-patterns become one arm per alternative.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Expression of the first arena.
+/// - [e2]: Expression of the second arena.
+/// - [x]: Node of [e1], if it exists.
+/// - [y]: Node of [e2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_expr_access_and_collections(
+  c: EqCtx,
+  w: [EqTask],
+  e1: ExprId,
+  e2: ExprId,
+  x: Expr | #none,
+  y: Expr | #none,
+) -> ([EqTask], bool) = match (x, y) {
+  // Each access pushes its receiver pair before comparing the member name.
+  (#field(u), #field(v)) -> (w.push(#expr((u.receiver, v.receiver))), ctx_sym_eq(c, u.field, v.field)),
+  (#safeField(u), #safeField(v)) -> (
+    w.push(#expr((u.receiver, v.receiver))),
+    ctx_sym_eq(c, u.field, v.field),
+  ),
+  (#readFacet(u), #readFacet(v)) -> (
+    w.push(#expr((u.receiver, v.receiver))),
+    ctx_sym_eq(c, u.facet, v.facet),
+  ),
+  (#index(u), #index(v)) -> (w.push(#expr((u.receiver, v.receiver))).push(#expr((u.index, v.index))), true),
+  (#tuple(xs), #tuple(ys)) -> ctx_push_expr_slice(w, xs, ys),
+  (#array(xs), #array(ys)) -> ctx_push_expr_slice(w, xs, ys),
+  (#record(fs1), #record(fs2)) -> ctx_push_record_fields(c, w, fs1, fs2),
+  (#display(d1), #display(d2)) -> push_display(w, d1, d2),
+  _ -> ctx_step_expr_ctrl(c, w, e1, e2, x, y),
+};
+
+/// Pushes the key and value pairs of two map displays of equal length.
+///
+/// Mirrors the `for (&(k1, v1), &(k2, v2)) in m1.iter().zip(m2)` loop of `EqCtx::push_display`.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [m1]: Entries of the first arena.
+/// - [m2]: Entries of the second arena; the caller has checked the lengths are equal.
+///
+/// ## Returns
+/// The stack with, for each entry pair in order, the key pair and then the value pair pushed.
+local push_map_entries(w: [EqTask], m1: [(ExprId, ExprId)], m2: [(ExprId, ExprId)]) -> [EqTask] = loop i {
+  initial .work = w;
+  while i < m1.len;
+  // Equal lengths make both reads succeed; the fallback pair is never read.
+  work' = match (m1[i] else #outOfBounds -> #none, m2[i] else #outOfBounds -> #none) {
+    ((k1, v1), (k2, v2)) -> work.push(#expr((k1, k2))).push(#expr((v1, v2))),
+    _ -> work,
+  };
+}.work;
+
+/// Compares two display literals (`{}`, sets and maps).
+///
+/// Mirrors `EqCtx::push_display`.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [d1]: Display of the first arena.
+/// - [d2]: Display of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff both are empty, or both are sets or maps of equal length.
+local push_display(w: [EqTask], d1: DisplayExpr, d2: DisplayExpr) -> ([EqTask], bool) = match (d1, d2) {
+  (#empty, #empty) -> (w, true),
+  (#set(xs), #set(ys)) -> ctx_push_expr_slice(w, xs, ys),
+  (#map(m1), #map(m2)) -> if m1.len != m2.len then (w, false) else (push_map_entries(w, m1, m2), true),
+  _ -> (w, false),
+};

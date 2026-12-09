@@ -1,0 +1,86 @@
+//! Dedent validation for closed triple-quoted string literals (`zed/selfhost/syntax/lexer/string_rules.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer/string_rules.rs
+//!
+//! Holds `validate_triple_string_dedent`, which the string scanner calls when a `"""` literal closes. The
+//! interpolation hole scanner of the same Rust file lives in `syntax.lexer.string_holes`: it lexes hole code,
+//! so it depends on the full lexer, while this check must sit below the string scanner. The check visits each
+//! recorded line start once and reads at most the line's leading whitespace plus one byte, so it is `O(n)`.
+
+import span.types.{FileId};
+
+import syntax.error.{SyntaxError};
+
+import syntax.error_payload.{SyntaxErrorInvalidStringIndent};
+
+import syntax.lexer.scanner.{make_span, utf8_char_at, is_line_break};
+
+import syntax.lexer.string_dedent.{analyze_triple_dedent, is_space_or_tab, range_starts_with};
+
+/// Reports content lines of a closed `"""` literal that do not start with the closing-line indentation.
+///
+/// Mirrors `string_rules::validate_triple_string_dedent`. Dedent applies only when the literal has the shape
+/// checked by [analyze_triple_dedent] and the prefix is not empty. Each line that began outside an
+/// interpolation hole and is not blank must start with the prefix; otherwise `#invalidStringIndent` covers
+/// its leading whitespace, or its first character when it has none.
+///
+/// ## Params
+/// - [file]: File of the literal.
+/// - [bytes]: Source bytes.
+/// - [open_end]: Byte offset right after the opening quotes.
+/// - [close_start]: Byte offset of the closing quotes.
+/// - [outside_line_starts]: Start offsets of the lines that began in literal text, in source order.
+/// - [errors]: Errors collected so far.
+///
+/// ## Returns
+/// [errors] with one `#invalidStringIndent` appended per badly indented line.
+validate_triple_string_dedent(
+  file: FileId,
+  bytes: Bytes,
+  open_end: int,
+  close_start: int,
+  outside_line_starts: [int],
+  errors: [SyntaxError],
+) -> [SyntaxError] = match analyze_triple_dedent(bytes, open_end, close_start) {
+  #none -> errors,
+  d -> if d.prefix.len == 0 then errors else loop k {
+    initial .errs: [SyntaxError] = errors;
+    while k < outside_line_starts.len;
+    line_start = outside_line_starts[k] else #outOfBounds -> 0;
+    // Only lines between the first content line and the closing line are checked.
+    in_range = line_start >= d.first_line_start && line_start < d.close_line_start;
+    ws_end = skip_space_or_tab(bytes, line_start, d.close_line_start);
+    blank = ws_end < d.close_line_start && is_line_break(bytes[ws_end] else #outOfBounds -> -1);
+    ok = range_starts_with(bytes, line_start, d.close_line_start, d.prefix);
+    if in_range && !blank && !ok {
+      // The span covers the leading whitespace, or the first character of a line without any. Bind the tuple
+      // first: a destructuring call in a loop body runs once per binder.
+      ch_len_pair = utf8_char_at(bytes, line_start);
+      (_, ch_len) = ch_len_pair;
+      err_end = if ws_end > line_start then ws_end else line_start + ch_len;
+      reason = "non-blank line does not start with closing `\"\"\"` indentation prefix";
+      e = SyntaxErrorInvalidStringIndent(reason:, span: make_span(file, line_start, err_end));
+      errs' = errs.push(#invalidStringIndent(e));
+    };
+  }.errs,
+};
+
+/// Returns the first offset at or after [start] (and before [limit]) that is not a space or tab.
+///
+/// Mirrors the `ws_end` loop of `validate_triple_string_dedent`.
+///
+/// ## Params
+/// - [bytes]: Source bytes.
+/// - [start]: Line start offset.
+/// - [limit]: Exclusive upper bound.
+///
+/// ## Returns
+/// The end of the leading whitespace run, at most [limit].
+skip_space_or_tab(bytes: Bytes, start: int, limit: int) -> int {
+  r = loop {
+    initial .i: int = start;
+    while i < limit && is_space_or_tab(bytes[i] else #outOfBounds -> -1);
+    i' = i + 1;
+  };
+  r.i
+}

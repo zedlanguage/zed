@@ -1,0 +1,400 @@
+//! Token dispatch loop and the name, atom, annotation, infix, and punctuation scanners
+//! (`zed/selfhost/syntax/lexer/scan.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer/mod.rs
+//!
+//! Holds `Scanner::run` and the token scanners of `lexer/mod.rs` that intern names. Each scanner takes the
+//! scanner state and the interner by value and returns both updated. Numbers and strings are scanned by
+//! `syntax.lexer.literal` and `syntax.lexer.literal_string`.
+
+import intern.interner.{StringInterner, interner_intern};
+
+import syntax.token.{TokenKind, keyword_lookup};
+
+import syntax.error_payload.{
+  SyntaxErrorInvalidAtom,
+  SyntaxErrorUnexpectedChar,
+  SyntaxErrorInvalidInfix,
+  SyntaxErrorForbiddenBidiChar,
+};
+
+import syntax.lexer.scanner.{
+  Scanner,
+  scanner_peek,
+  scanner_span,
+  scanner_push_tok,
+  scanner_push_err,
+  bytes_text,
+  is_line_break,
+  utf8_char_at,
+  advance_text_char,
+  scan_line_comment,
+  scan_block_comment,
+  is_name_char,
+  is_ascii_alpha,
+  is_ascii_digit,
+  is_bidi_control,
+};
+
+import syntax.lexer.literal.{scan_number};
+
+import syntax.lexer.literal_string.{scan_string};
+
+/// Scans tokens until the end of the scanner's bytes.
+///
+/// Mirrors `Scanner::run`. Each step consumes at least one byte, so the loop runs at most `bytes.len` times.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [it]: Interner for names.
+///
+/// ## Returns
+/// `(scanner, interner)` after the whole input is scanned.
+scanner_run(s: Scanner, it: StringInterner) -> (Scanner, StringInterner) {
+  r = loop {
+    initial .sc: Scanner = s;
+    initial .names: StringInterner = it;
+    while sc.pos < sc.bytes.len;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    sc2_names2 = scan_one(sc, names);
+    (sc2, names2) = sc2_names2;
+    sc' = sc2;
+    names' = names2;
+  };
+  (r.sc, r.names)
+}
+
+/// Scans one token, comment, or whitespace byte.
+///
+/// Mirrors the body of the `Scanner::run` loop, with the same test order.
+///
+/// ## Params
+/// - [s]: Scanner state with `pos < bytes.len`.
+/// - [it]: Interner for names.
+///
+/// ## Returns
+/// `(scanner, interner)` after the step.
+scan_one(s: Scanner, it: StringInterner) -> (Scanner, StringInterner) {
+  b = scanner_peek(s, 0);
+  b1 = scanner_peek(s, 1);
+  // Whitespace and comments emit no token.
+  if b == 32 || b == 9 || is_line_break(b) { (s with { pos = s.pos + 1 }, it) } else if b == 47 && b1 == 47 {
+    (scan_line_comment(s), it)
+  } else if b == 47 && b1 == 42 { (scan_block_comment(s), it) } else if is_ascii_alpha(b) || b == 95 {
+    scan_ident_or_keyword(s, it)
+  } else if b == 35 { scan_atom(s, it) } else if b == 64 { scan_annot(s, it) } else if b == 126 {
+    scan_infix(s, it)
+  } else if is_ascii_digit(b) {
+    // Numbers and strings intern nothing.
+    (scan_number(s), it)
+  } else if b == 34 { (scan_string(s), it) } else { (scan_punct(s), it) }
+}
+
+/// Returns the offset of the first non-name byte at or after [i].
+///
+/// Mirrors the `while is_name_char(self.bytes[self.pos])` loops of `lexer/mod.rs`.
+///
+/// ## Params
+/// - [bs]: Source bytes.
+/// - [i]: Start offset.
+///
+/// ## Returns
+/// The first offset `>= i` whose byte is not `[A-Za-z0-9_]`, or `bs.len`.
+skip_name_chars(bs: Bytes, i: int) -> int {
+  r = loop {
+    initial .p: int = i;
+    while is_name_char(bs[p] else #outOfBounds -> -1);
+    p' = p + 1;
+  };
+  r.p
+}
+
+/// Scans an identifier, keyword, or lone `_`.
+///
+/// Mirrors `Scanner::scan_ident_or_keyword`. A trailing prime `'` belongs to the name and turns a keyword
+/// spelling into an identifier.
+///
+/// ## Params
+/// - [s]: Scanner positioned at `[A-Za-z_]`.
+/// - [it]: Interner for names.
+///
+/// ## Returns
+/// `(scanner, interner)` with an `#underscore`, `#kw`, or `#ident` token appended.
+scan_ident_or_keyword(s: Scanner, it: StringInterner) -> (Scanner, StringInterner) {
+  start = s.pos;
+  if scanner_peek(s, 0) == 95 && !is_name_char(scanner_peek(s, 1)) {
+    (scanner_push_tok(s with { pos = start + 1 }, start, start + 1, #underscore), it)
+  } else {
+    name_end = skip_name_chars(s.bytes, start + 1);
+    has_prime = (s.bytes[name_end] else #outOfBounds -> -1) == 39;
+    end = if has_prime then name_end + 1 else name_end;
+    text = bytes_text(s.bytes, start, end);
+    s2 = s with { pos = end };
+    // Primed names are never keywords.
+    kw = if has_prime then #none else keyword_lookup(text);
+    match kw {
+      #none -> {
+        (it2, sym) = interner_intern(it, text);
+        (scanner_push_tok(s2, start, end, #ident(sym)), it2)
+      },
+      k -> (scanner_push_tok(s2, start, end, #kw(k)), it),
+    }
+  }
+}
+
+/// Scans an atom `#name` or the wildcard atom `#_`.
+///
+/// Mirrors `Scanner::scan_atom`.
+///
+/// ## Params
+/// - [s]: Scanner positioned at `#`.
+/// - [it]: Interner for names.
+///
+/// ## Returns
+/// `(scanner, interner)` with a `#wildAtom` or `#atom` token, or an `#invalidAtom` error, appended.
+scan_atom(s: Scanner, it: StringInterner) -> (Scanner, StringInterner) {
+  start = s.pos;
+  s1 = s with { pos = start + 1 };
+  if scanner_peek(s1, 0) == 95 && !is_name_char(scanner_peek(s1, 1)) {
+    (scanner_push_tok(s1 with { pos = start + 2 }, start, start + 2, #wildAtom), it)
+  } else {
+    (s2, ok) = scan_name_tail(s1);
+    if ok {
+      (it2, sym) = interner_intern(it, bytes_text(s2.bytes, start + 1, s2.pos));
+      (scanner_push_tok(s2, start, s2.pos, #atom(sym)), it2)
+    } else {
+      // The error covers only the `#`; scanning resumes after it.
+      e = SyntaxErrorInvalidAtom(span: scanner_span(s2, start, s2.pos));
+      (scanner_push_err(s2, #invalidAtom(e)), it)
+    }
+  }
+}
+
+/// Scans an annotation `@name`.
+///
+/// Mirrors `Scanner::scan_annot`.
+///
+/// ## Params
+/// - [s]: Scanner positioned at `@`.
+/// - [it]: Interner for names.
+///
+/// ## Returns
+/// `(scanner, interner)` with an `#annot` token, or an `#unexpectedChar` error for `@`, appended.
+scan_annot(s: Scanner, it: StringInterner) -> (Scanner, StringInterner) {
+  start = s.pos;
+  (s2, ok) = scan_name_tail(s with { pos = start + 1 });
+  if ok {
+    (it2, sym) = interner_intern(it, bytes_text(s2.bytes, start + 1, s2.pos));
+    (scanner_push_tok(s2, start, s2.pos, #annot(sym)), it2)
+  } else {
+    // `64` is `@`.
+    e = SyntaxErrorUnexpectedChar(ch: 64, span: scanner_span(s2, start, s2.pos));
+    (scanner_push_err(s2, #unexpectedChar(e)), it)
+  }
+}
+
+/// Scans the name after `#` or `@`.
+///
+/// Mirrors `Scanner::scan_name_tail`: the name starts with a letter, or with `_` followed by a name byte, and
+/// may end in one prime.
+///
+/// ## Params
+/// - [s]: Scanner positioned after the sigil.
+///
+/// ## Returns
+/// `(scanner, true)` positioned after the name, or `(s, false)` when no valid name starts here.
+scan_name_tail(s: Scanner) -> (Scanner, bool) {
+  first = scanner_peek(s, 0);
+  valid_start = is_ascii_alpha(first) || first == 95 && is_name_char(scanner_peek(s, 1));
+  if valid_start {
+    name_end = skip_name_chars(s.bytes, s.pos + 1);
+    // A single trailing prime is part of the name.
+    end = if (s.bytes[name_end] else #outOfBounds -> -1) == 39 then name_end + 1 else name_end;
+    (s with { pos = end }, true)
+  } else { (s, false) }
+}
+
+/// Error text for a `~` with no closing `~` on the same line.
+///
+/// Mirrors the first `SyntaxError::InvalidInfix` reason of `Scanner::scan_infix`.
+INFIX_UNTERMINATED_REASON = "unterminated `~name~` infix operator";
+
+/// Error text for a `~body~` whose body is not a single non-keyword identifier.
+///
+/// Mirrors the second `SyntaxError::InvalidInfix` reason of `Scanner::scan_infix`.
+INFIX_BAD_NAME_REASON = "infix operator must wrap a single non-keyword identifier `~name~`";
+
+/// Scans an infix operator `~name~`.
+///
+/// Mirrors `Scanner::scan_infix`. The body runs to the next `~`, CR, or LF; bidi controls inside it are
+/// reported by [advance_text_char].
+///
+/// ## Params
+/// - [s]: Scanner positioned at `~`.
+/// - [it]: Interner for names.
+///
+/// ## Returns
+/// `(scanner, interner)` with an `#infix` token or an `#invalidInfix` error appended.
+scan_infix(s: Scanner, it: StringInterner) -> (Scanner, StringInterner) {
+  start = s.pos;
+  body_start = start + 1;
+  r = loop {
+    initial .sc: Scanner = s with { pos = body_start };
+    while sc.pos < sc.bytes.len && !is_infix_stop(scanner_peek(sc, 0));
+    sc' = advance_text_char(sc);
+  };
+  s1 = r.sc;
+  if scanner_peek(s1, 0) != 126 {
+    e = SyntaxErrorInvalidInfix(reason: INFIX_UNTERMINATED_REASON, span: scanner_span(s1, start, s1.pos));
+    (scanner_push_err(s1, #invalidInfix(e)), it)
+  } else {
+    body = bytes_text(s1.bytes, body_start, s1.pos);
+    end = s1.pos + 1;
+    s2 = s1 with { pos = end };
+    // An invalid body is skipped whole, closing `~` included.
+    if is_valid_infix_name(body) {
+      (it2, sym) = interner_intern(it, body);
+      (scanner_push_tok(s2, start, end, #infix(sym)), it2)
+    } else {
+      e = SyntaxErrorInvalidInfix(reason: INFIX_BAD_NAME_REASON, span: scanner_span(s2, start, end));
+      (scanner_push_err(s2, #invalidInfix(e)), it)
+    }
+  }
+}
+
+/// Returns `true` for a byte that ends an infix body: `~`, CR, or LF.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` iff [b] is `126`, `10`, or `13`.
+is_infix_stop(b: int) -> bool = b == 126 || is_line_break(b);
+
+/// Returns `true` when [body] is a single non-keyword identifier, optionally primed.
+///
+/// Mirrors `lexer::is_valid_infix_name`: the body starts with a letter, or with `_` followed by more name
+/// bytes; every byte before an optional final prime is a name byte; the whole body is not a keyword.
+///
+/// ## Params
+/// - [body]: Text between the two `~`.
+///
+/// ## Returns
+/// `true` iff [body] is a valid infix name.
+is_valid_infix_name(body: Utf8String) -> bool {
+  bs = body.bytes();
+  n = bs.len;
+  first = bs[0] else #outOfBounds -> -1;
+  // `core_len` excludes one trailing prime.
+  core_len = if n > 0 && (bs[n - 1] else #outOfBounds -> -1) == 39 then n - 1 else n;
+  valid_start = is_ascii_alpha(first) || first == 95 && core_len > 1;
+  all_name = skip_name_chars(bs.slice(0, core_len), 0) == core_len;
+  n > 0 && valid_start && all_name && keyword_lookup(body) == #none
+}
+
+/// Returns the three-byte punctuation token starting with `b0 b1 b2`, or `#none`.
+///
+/// Mirrors the `three` table of `Scanner::scan_punct`.
+///
+/// ## Params
+/// - [b0]: First byte.
+/// - [b1]: Second byte, or `-1`.
+/// - [b2]: Third byte, or `-1`.
+///
+/// ## Returns
+/// The token kind, or `#none`.
+punct_three(b0: int, b1: int, b2: int) -> TokenKind | #none = if b0 == 45
+  && b1 == 62
+  && b2 == 63 then #partialArrow else if b0 == 46 && b1 == 46 && b2 == 46 then #dotDotDot else if b0 == 46
+  && b1 == 46
+  && b2 == 60 then #dotDotLt else if b0 == 46 && b1 == 46 && b2 == 61 then #dotDotEq else if b0 == 38
+  && b1 == 38
+  && b2 == 38 then #ampAmpAmp else if b0 == 124 && b1 == 124 && b2 == 124 then #pipePipePipe else #none;
+
+/// Returns the two-byte punctuation token starting with `b0 b1`, or `#none`.
+///
+/// Mirrors the `two` table of `Scanner::scan_punct`.
+///
+/// ## Params
+/// - [b0]: First byte.
+/// - [b1]: Second byte, or `-1`.
+///
+/// ## Returns
+/// The token kind, or `#none`.
+punct_two(b0: int, b1: int) -> TokenKind | #none = if b0 == 61 && b1 == 61 then #eqEq else if b0 == 33
+  && b1 == 61 then #notEq else if b0 == 60 && b1 == 61 then #le else if b0 == 60
+  && b1 == 45 then #leftArrow else if b0 == 62 && b1 == 61 then #ge else if b0 == 62
+  && b1 == 60 then #reduce else if b0 == 45 && b1 == 62 then #arrow else if b0 == 43
+  && b1 == 43 then #plusPlus else if b0 == 38 && b1 == 38 then #ampAmp else if b0 == 124
+  && b1 == 124 then #pipePipe else if b0 == 58 && b1 == 58 then #colonColon else if b0 == 46
+  && b1 == 46 then #dotDot else if b0 == 63 && b1 == 46 then #questionDot else if b0 == 42
+  && b1 == 46 then #starDot else #none;
+
+/// Returns the one-byte punctuation token for [b], or `#none`.
+///
+/// Mirrors `lexer::single_punct_kind`.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// The token kind, or `#none`.
+single_punct_kind(b: int) -> TokenKind | #none = if b == 61 then #eq else if b == 43 then #plus else if b
+  == 45 then #minus else if b == 42 then #star else if b == 47 then #slash else if b
+  == 94 then #caret else if b == 60 then #lt else if b == 62 then #gt else if b == 38 then #amp else if b
+  == 124 then #pipe else if b == 33 then #bang else if b == 92 then #backslash else if b
+  == 63 then #question else if b == 40 then #lParen else if b == 41 then #rParen else if b
+  == 123 then #lBrace else if b == 125 then #rBrace else if b == 91 then #lBracket else if b
+  == 93 then #rBracket else if b == 44 then #comma else if b == 58 then #colon else if b
+  == 59 then #semi else if b == 46 then #dot else #none;
+
+/// Scans a punctuation token, or reports the character as unexpected.
+///
+/// Mirrors `Scanner::scan_punct`: the longest match among the three-, two-, and one-byte tables wins.
+///
+/// ## Params
+/// - [s]: Scanner state with `pos < bytes.len`.
+///
+/// ## Returns
+/// Scanner with a token or an error appended.
+scan_punct(s: Scanner) -> Scanner {
+  start = s.pos;
+  b0 = scanner_peek(s, 0);
+  b1 = scanner_peek(s, 1);
+  match punct_three(b0, b1, scanner_peek(s, 2)) {
+    #none -> match punct_two(b0, b1) {
+      #none -> match single_punct_kind(b0) {
+        #none -> scan_unexpected_char(s),
+        k1 -> scanner_push_tok(s with { pos = start + 1 }, start, start + 1, k1),
+      },
+      k2 -> scanner_push_tok(s with { pos = start + 2 }, start, start + 2, k2),
+    },
+    k3 -> scanner_push_tok(s with { pos = start + 3 }, start, start + 3, k3),
+  }
+}
+
+/// Consumes one character that starts no token and reports it.
+///
+/// Mirrors the tail of `Scanner::scan_punct`: bidi controls are reported as `#forbiddenBidiChar` unless
+/// `Scanner.suppress_outer_string_errors` is set; other characters as `#unexpectedChar`.
+///
+/// ## Params
+/// - [s]: Scanner state with `pos < bytes.len`.
+///
+/// ## Returns
+/// Scanner positioned after the character.
+scan_unexpected_char(s: Scanner) -> Scanner {
+  start = s.pos;
+  (cp, len) = utf8_char_at(s.bytes, start);
+  // Rust slices `src[pos..]`, which needs a character boundary; off a boundary this port reports U+FFFD over
+  // one byte instead.
+  ch = if len == 0 then 0xFFFD else cp;
+  s2 = s with { pos = start + max(len, 1) };
+  span = scanner_span(s2, start, s2.pos);
+  if is_bidi_control(ch) {
+    if s2.suppress_outer_string_errors then s2 else scanner_push_err(
+      s2,
+      #forbiddenBidiChar(SyntaxErrorForbiddenBidiChar(ch:, span:)),
+    )
+  } else { scanner_push_err(s2, #unexpectedChar(SyntaxErrorUnexpectedChar(ch:, span:))) }
+}

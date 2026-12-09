@@ -1,0 +1,306 @@
+//! Plain, typed, indexed, and `AckPush` dot-aware bindings (`zed/selfhost/syntax/parser/dot_bind_parse.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/dot_bind.rs
+//!
+//! Holds the binding parsers of `parser/dot_bind.rs`: `[.]ack = target <- value;`, `[.]name[k] = value;`,
+//! `[.]a, [.]b [: T] = value;`, and the shared `finish_binding_semi`. Each parser records the exposure of its
+//! targets in a `DotBindMeta` side-table entry keyed by the new node. Calls into other Rust parser files go
+//! through [ParseHooks]. A list of `n` targets is parsed in `O(n)` apart from the sub-parses.
+
+import intern.interner.{SymId, interner_intern};
+
+import span.types.{Span};
+
+import syntax.token.{tok_describe};
+
+import syntax.ast.{arena_alloc_decl, arena_alloc_stmt};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+
+import syntax.ast.decl.{PushTarget, StmtBind, StmtPush};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.decl_item.{DeclBind, DeclPush};
+
+import syntax.ast.dot_assign.{
+  dot_bind_meta_ack,
+  dot_bind_meta_any_exposed,
+  dot_bind_meta_plain,
+  dot_bind_meta_single,
+};
+
+import syntax.ast.dot_assign_arena.{arena_set_decl_dot_meta, arena_set_stmt_dot_meta};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{at, current, eat, error_unexpected, expect, expect_ident, prev_span};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{sync_to_decl, sync_to_stmt};
+
+/// Consumes an optional `.` and reports whether it was present.
+///
+/// Mirrors `self.eat(TokenKind::Dot).is_some()`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser and `true` iff a `.` was consumed.
+eat_dot_flag(p: Parser) -> (Parser, bool) {
+  (p1, tok) = eat(p, #dot);
+  (p1, match tok { #none -> false, _t -> true })
+}
+
+/// Parses a block-level `[.]ack = target <- value;` into a `#push` statement and its `DotBindMeta`.
+///
+/// Mirrors `Parser::parse_ack_push_stmt`.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the binder name.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the statement.
+///
+/// ## Returns
+/// The parser and the new statement.
+parse_ack_push_stmt(p: Parser, h: ParseHooks, start: Span) -> (Parser, StmtId) {
+  (p1, ack_sym, exposed, target, value) = parse_ack_push_parts(p, h, false);
+  span = start.merge(prev_span(p1));
+  (a, id) = arena_alloc_stmt(p1.arena, #push(StmtPush(target:, value:)), span);
+  (p1 with { arena = arena_set_stmt_dot_meta(a, id, dot_bind_meta_ack(ack_sym, exposed)) }, id)
+}
+
+/// Parses a top-level `ack = target <- value;` into a `#push` declaration and its `DotBindMeta`.
+///
+/// Mirrors `Parser::parse_ack_push_decl`.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the binder name.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+///
+/// ## Returns
+/// The parser and the new declaration.
+parse_ack_push_decl(p: Parser, h: ParseHooks, start: Span) -> (Parser, DeclId) {
+  (p1, ack_sym, exposed, target, value) = parse_ack_push_parts(p, h, true);
+  span = start.merge(prev_span(p1));
+  (a, id) = arena_alloc_decl(p1.arena, #push(DeclPush(target:, value:)), span);
+  (p1 with { arena = arena_set_decl_dot_meta(a, id, dot_bind_meta_ack(ack_sym, exposed)) }, id)
+}
+
+/// Parses `[.]ack =` and the push after it.
+///
+/// Mirrors `Parser::parse_ack_push_parts`. A missing binder name falls back to `_`.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the binder name.
+/// - [h]: Hook record; supplies `parse_push_parts`.
+/// - [top_level]: Whether the push is a top-level declaration.
+///
+/// ## Returns
+/// The parser, the binder symbol, whether it is exposed, the push target, and the pushed value.
+parse_ack_push_parts(p: Parser, h: ParseHooks, top_level: bool) -> (Parser, SymId, bool, PushTarget, ExprId) {
+  (p1, exposed) = eat_dot_flag(p);
+  (p2, got) = expect_ident(p1, "acknowledgment binder");
+  (p3, ack_sym) = match got {
+    #none -> {
+      (it, sym) = interner_intern(p2.interner, "_");
+      (p2 with { interner = it }, sym)
+    },
+    (sym, _sp) -> (p2, sym),
+  };
+  (p4, _eq) = expect(p3, #eq);
+  parse_push_parts = h.stmt.parse_push_parts;
+  (p5, target, value) = parse_push_parts(p4, h, top_level);
+  (p5, ack_sym, exposed, target, value)
+}
+
+/// Parses a block-level `[.]dp[i] = value;` and records its exposure.
+///
+/// Mirrors `Parser::parse_dot_indexed_def_stmt`.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the name.
+/// - [h]: Hook record; supplies `parse_indexed_def_stmt`.
+/// - [start]: Span of the first token of the statement.
+///
+/// ## Returns
+/// The parser and the new statement.
+parse_dot_indexed_def_stmt(p: Parser, h: ParseHooks, start: Span) -> (Parser, StmtId) {
+  (p1, exposed) = eat_dot_flag(p);
+  parse_indexed_def_stmt = h.stmt.parse_indexed_def_stmt;
+  (p2, id) = parse_indexed_def_stmt(p1, h, start);
+  (p2 with { arena = arena_set_stmt_dot_meta(p2.arena, id, dot_bind_meta_single(exposed)) }, id)
+}
+
+/// Parses an annotated block-level `[.]dp[i] = value;` as an indexed-definition declaration.
+///
+/// Mirrors `Parser::parse_dot_indexed_def_decl`. The declaration is local iff it is not exposed.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the name.
+/// - [h]: Hook record; supplies `parse_indexed_def_decl`.
+/// - [start]: Span of the first token of the declaration.
+///
+/// ## Returns
+/// The parser and the new declaration.
+parse_dot_indexed_def_decl(p: Parser, h: ParseHooks, start: Span) -> (Parser, DeclId) {
+  (p1, exposed) = eat_dot_flag(p);
+  parse_indexed_def_decl = h.stmt.parse_indexed_def_decl;
+  (p2, id) = parse_indexed_def_decl(p1, h, start, !exposed);
+  (p2 with { arena = arena_set_decl_dot_meta(p2.arena, id, dot_bind_meta_single(exposed)) }, id)
+}
+
+/// Parses an annotated block-level `[.]x = value;`, or a top-level `a, .b = value;`, as a declaration.
+///
+/// Mirrors `Parser::parse_dot_binding_decl`. At top level the declaration keeps the caller's `local` flag and
+/// gets no `DotBindMeta`; at block level it is local unless a target is exposed.
+///
+/// ## Params
+/// - [p]: Parser state at the first target.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [decl_local]: `local` flag given by the caller.
+///
+/// ## Returns
+/// The parser and the new declaration.
+parse_dot_binding_decl(p: Parser, h: ParseHooks, start: Span, decl_local: bool) -> (Parser, DeclId) {
+  top_level = p.in_block_depth == 0;
+  (p1, targets, exposed_targets, ty, value) = parse_dot_plain_parts(p, h, top_level, false);
+  meta = dot_bind_meta_plain(exposed_targets);
+  is_local = if top_level then decl_local else !dot_bind_meta_any_exposed(meta);
+  span = start.merge(prev_span(p1));
+  (a, id) = arena_alloc_decl(p1.arena, #bind(DeclBind(is_local:, targets:, ty:, value:)), span);
+  // A top-level binding cannot be exposed, so it carries no meta.
+  a2 = if top_level then a else arena_set_decl_dot_meta(a, id, meta);
+  (p1 with { arena = a2 }, id)
+}
+
+/// Parses a block-level plain, typed, or dot-exposed binding in `#dotAssign` mode.
+///
+/// Mirrors `Parser::parse_dot_binding_stmt`. The statement is local unless a target is exposed.
+///
+/// ## Params
+/// - [p]: Parser state at the first target.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the statement.
+/// - [allow_omit_semi]: Whether the `;` may be omitted before `}`.
+///
+/// ## Returns
+/// The parser and the new statement.
+parse_dot_binding_stmt(p: Parser, h: ParseHooks, start: Span, allow_omit_semi: bool) -> (Parser, StmtId) {
+  (p1, targets, exposed_targets, ty, value) = parse_dot_plain_parts(p, h, false, allow_omit_semi);
+  meta = dot_bind_meta_plain(exposed_targets);
+  is_local = !dot_bind_meta_any_exposed(meta);
+  span = start.merge(prev_span(p1));
+  (a, id) = arena_alloc_stmt(p1.arena, #bind(StmtBind(is_local:, targets:, ty:, value:)), span);
+  (p1 with { arena = arena_set_stmt_dot_meta(a, id, meta) }, id)
+}
+
+/// State of the target loop of [parse_dot_plain_parts].
+///
+/// Mirrors the locals of `Parser::parse_dot_plain_parts`.
+///
+/// ## Fields
+/// - [q]: Parser state.
+/// - [targets]: Targets parsed so far.
+/// - [exposed]: Exposure flag of each target.
+/// - [go]: Whether the loop continues.
+struct PlainTargets { q: Parser, targets: [BindTarget], exposed: [bool], go: bool }
+
+/// Parses one `[.]target` of a plain binding and the `,` after it.
+///
+/// Mirrors one iteration of the target loop of `Parser::parse_dot_plain_parts`.
+///
+/// ## Params
+/// - [st]: Loop state before the target.
+/// - [h]: Hook record; supplies `parse_one_bind_target`.
+/// - [top_level]: Whether the binding is at top level.
+///
+/// ## Returns
+/// The loop state after the target; `go` is `false` when the list ends.
+plain_target_item(st: PlainTargets, h: ParseHooks, top_level: bool) -> PlainTargets {
+  (q1, dot_tok) = eat(st.q, #dot);
+  dot_span = match dot_tok { #none -> #none, t -> t.span };
+  parse_one_bind_target = h.stmt.parse_one_bind_target;
+  (q2, res) = parse_one_bind_target(q1, h, dot_span, #none, top_level);
+  match res {
+    #none -> st with { q = q2, go = false },
+    (target, exp) -> {
+      // The list goes on only after a `,`.
+      (q3, comma) = eat(q2, #comma);
+      PlainTargets(
+        q: q3,
+        targets: st.targets.push(target),
+        exposed: st.exposed.push(exp),
+        go: match comma { #none -> false, _c -> true },
+      )
+    },
+  }
+}
+
+/// Parses the targets, optional type, value, and `;` of a plain dot-aware binding.
+///
+/// Mirrors `Parser::parse_dot_plain_parts`. A type annotation is allowed only after a single target.
+///
+/// ## Params
+/// - [p]: Parser state at the first target.
+/// - [h]: Hook record.
+/// - [top_level]: Whether the binding is at top level.
+/// - [allow_omit_semi]: Whether the `;` may be omitted before `}`.
+///
+/// ## Returns
+/// The parser, the targets, their exposure flags, the optional type, and the value.
+parse_dot_plain_parts(p: Parser, h: ParseHooks, top_level: bool, allow_omit_semi: bool) -> (
+  Parser,
+  [BindTarget],
+  [bool],
+  TypeId | #none,
+  ExprId,
+) {
+  r = loop {
+    initial .st: PlainTargets = PlainTargets(q: p, targets: [], exposed: [], go: true);
+    while st.go;
+    st' = plain_target_item(st, h, top_level);
+  };
+  st = r.st;
+  // The `:` is consumed only after exactly one target.
+  (p1, colon) = if st.targets.len == 1 then eat(st.q, #colon) else (st.q, #none);
+  (p2, ty) = match colon {
+    #none -> (p1, #none),
+    _c -> {
+      parse_type = h.expr.parse_type;
+      parse_type(p1, h)
+    },
+  };
+  (p3, _eq) = expect(p2, #eq);
+  parse_expr = h.expr.parse_expr;
+  (p4, value) = parse_expr(p3, h);
+  (finish_binding_semi(p4, h, top_level, allow_omit_semi), st.targets, st.exposed, ty, value)
+}
+
+/// Consumes the `;` that ends a binding, or reports its absence and resynchronizes.
+///
+/// Mirrors `Parser::finish_binding_semi`. With [allow_omit_semi], a `}` may stand in for the `;`. After the
+/// error, a top-level binding skips to the next declaration and a block binding to the next statement.
+///
+/// ## Params
+/// - [p]: Parser state after the bound value.
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+/// - [top_level]: Whether the binding is at top level.
+/// - [allow_omit_semi]: Whether the `;` may be omitted before `}`.
+///
+/// ## Returns
+/// The parser after the `;` or after recovery.
+finish_binding_semi(p: Parser, h: ParseHooks, top_level: bool, allow_omit_semi: bool) -> Parser {
+  (p1, semi) = eat(p, #semi);
+  match semi {
+    #none -> if allow_omit_semi && at(p1, #rBrace) { p1 } else {
+      p2 = error_unexpected(p1, tok_describe(#semi), current(p1));
+      if top_level then sync_to_decl(p2) else sync_to_stmt(p2)
+    },
+    _s -> p1,
+  }
+}

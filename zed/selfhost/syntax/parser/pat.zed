@@ -1,0 +1,366 @@
+//! Surface pattern parser for `match` arms and `else` failure tails (`zed/selfhost/syntax/parser/pat.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/pat.rs
+//!
+//! Parses wildcards, binders, literals, atoms with payloads, constructor patterns, tuples, lists with a rest
+//! name, records, or-patterns, `is` type tests, and range patterns. Nesting is bounded by `max_pat_depth`
+//! through `enter_depth_limit`; at the limit an `#error` pattern is allocated without consuming a token.
+//! Every list loop consumes at least one token per round or stops (see `finish_delim_item`), so a pattern is
+//! parsed in time linear in its tokens plus the cost of the nested type and path parses, which go through the
+//! `ParseHooks` record. Nodes are allocated in the Rust order.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.token.{Token};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{Pat, PatAtom, PatCtor, PatField};
+
+import syntax.parser.core.{Parser, max_pat_depth};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  enter_depth_limit,
+  error_unexpected,
+  expect_close,
+  intern_span,
+  leave_depth,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.pat_items.{
+  alloc_pat,
+  at_field_pat,
+  bump_only,
+  eat_range_op,
+  finish_or_pat,
+  finish_range_pat,
+  is_is_pat_start,
+  parse_field_pat,
+  parse_field_pat_list,
+  parse_is_pat_body,
+  parse_list_pat,
+  parse_record_pat,
+  parse_signed_lit_pat,
+};
+
+import syntax.parser.recover.{finish_delim_item};
+
+/// Parses one pattern.
+///
+/// Mirrors `Parser::parse_pat`. The first token selects the form. A token that cannot start a pattern records
+/// an `#unexpectedToken` error naming `pattern` and yields an `#error` node without being consumed.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the pattern.
+parse_pat(p: Parser, h: ParseHooks) -> (Parser, PatId) {
+  tok = current(p);
+  (p1, ok) = enter_depth_limit(p, max_pat_depth());
+  // At the depth limit the error is already recorded; nothing is consumed.
+  if !ok { alloc_pat(p1, #error, tok.span) } else {
+    (p2, id) = parse_pat_form(p1, h, tok);
+    (leave_depth(p2), id)
+  }
+}
+
+/// Parses the pattern form selected by its first token [tok].
+///
+/// Mirrors the `match tok.kind` of `Parser::parse_pat`.
+///
+/// ## Params
+/// - [p]: Parser state, at [tok].
+/// - [h]: Hook record.
+/// - [tok]: Current token.
+///
+/// ## Returns
+/// The parser and the pattern.
+parse_pat_form(p: Parser, h: ParseHooks, tok: Token) -> (Parser, PatId) = match tok.kind {
+  #underscore -> alloc_pat(bump_only(p), #wild, tok.span),
+  #kw(kw) -> if kw == #true { alloc_pat(bump_only(p), #bool(true), tok.span) } else if kw == #false {
+    alloc_pat(bump_only(p), #bool(false), tok.span)
+  } else { unexpected_pat(p, tok) },
+  #stringLit -> {
+    // The literal is checked for interpolation holes before its text is interned.
+    validate = h.expr.validate_string_interpolations;
+    p2 = validate(bump_only(p), h, tok.span);
+    (p3, sym) = intern_span(p2, tok.span);
+    alloc_pat(p3, #string(sym), tok.span)
+  },
+  #minus -> parse_signed_lit_pat(p),
+  #intLit -> parse_signed_lit_pat(p),
+  #ratLit -> parse_signed_lit_pat(p),
+  #floatLit -> parse_signed_lit_pat(p),
+  #atom(name) -> parse_atom_pat(p, h, name),
+  #ident(_) -> parse_name_or_ctor_pat(p, h),
+  #lParen -> parse_paren_pat(p, h),
+  #lBracket -> parse_list_pat(p, h),
+  #lBrace -> parse_record_pat(p, h),
+  _ -> unexpected_pat(p, tok),
+};
+
+/// Records that [tok] cannot start a pattern and allocates an `#error` pattern at it.
+///
+/// Mirrors the fallback arm of `Parser::parse_pat`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [tok]: Offending token; it is not consumed.
+///
+/// ## Returns
+/// The parser and the `#error` pattern.
+unexpected_pat(p: Parser, tok: Token) -> (Parser, PatId) = alloc_pat(
+  error_unexpected(p, "pattern", tok),
+  #error,
+  tok.span,
+);
+
+/// Parses an atom pattern `#name` with an optional parenthesized payload.
+///
+/// Mirrors `Parser::parse_atom_pat`.
+///
+/// ## Params
+/// - [p]: Parser state at the atom token.
+/// - [h]: Hook record.
+/// - [name]: Symbol of the atom.
+///
+/// ## Returns
+/// The parser and the `#atom` pattern.
+parse_atom_pat(p: Parser, h: ParseHooks, name: SymId) -> (Parser, PatId) {
+  (p2, atom_tok) = bump(p);
+  start = atom_tok.span;
+  // The payload, when present, fills the named fields and the ordered subpatterns.
+  (p3, fields, ordered) = if at(p2, #lParen) then parse_atom_pat_payload(p2, h) else (p2, [], []);
+  span = start.merge(prev_span(p3));
+  alloc_pat(p3, #atom(PatAtom(name:, fields:, ordered:)), span)
+}
+
+/// Parses the parenthesized payload of an atom pattern.
+///
+/// Mirrors `Parser::parse_atom_pat_payload`. The Rust method fills two vectors passed by reference; both are
+/// empty on entry, so here they are returned instead. The payload is one of: `()`, an `is` test, a list of
+/// named fields, a range `lo..hi`, an or-pattern `a | b`, or a mixed list of subpatterns and named fields.
+///
+/// ## Params
+/// - [p]: Parser state at `(`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser, the named fields, and the ordered subpatterns.
+parse_atom_pat_payload(p: Parser, h: ParseHooks) -> (Parser, [PatField], [PatId]) {
+  (p1, open_tok) = bump(p);
+  open_span = open_tok.span;
+  (p2, close) = eat(p1, #rParen);
+  match close {
+    #none -> if is_is_pat_start(p2) {
+      // `#some(n is T)` or `#some(is T)`.
+      (p3, id) = parse_is_pat_body(p2, h, open_span);
+      (p3, [], [id])
+    } else if at_field_pat(p2) {
+      // Only named fields: `#p(x: a, y: b)`.
+      (p3, fields) = parse_field_pat_list(p2, h, #rParen, "`,` or `)`");
+      (p4, _close) = expect_close(p3, "(", open_span, #rParen);
+      (p4, fields, [])
+    } else { parse_atom_payload_ordered(p2, h, open_span) },
+    _tok -> (p2, [], []),
+  }
+}
+
+/// Parses an atom payload that starts with an unnamed subpattern.
+///
+/// Mirrors the second half of `Parser::parse_atom_pat_payload`: after the first subpattern, a range operator
+/// or `|` turns the payload into one range or or-pattern; otherwise further subpatterns and named fields
+/// follow in any order.
+///
+/// ## Params
+/// - [p]: Parser state at the first subpattern.
+/// - [h]: Hook record.
+/// - [open_span]: Span of the `(`.
+///
+/// ## Returns
+/// The parser, the named fields, and the ordered subpatterns.
+parse_atom_payload_ordered(p: Parser, h: ParseHooks, open_span: Span) -> (Parser, [PatField], [PatId]) {
+  err_before = p.errors.len;
+  (p2, first) = parse_pat(p, h);
+  (p3, range) = eat_range_op(p2, h);
+  match range {
+    #none -> if at(p3, #pipe) {
+      // `#x(a | b)`.
+      (p4, id) = finish_or_pat(p3, h, open_span, first);
+      (p4, [], [id])
+    } else {
+      (p4, more) = finish_delim_item(p3, #rParen, err_before, "`,` or `)`");
+      // After a `,`, the rest of the payload mixes subpatterns and named fields.
+      r = loop {
+        initial .q: Parser = p4;
+        initial .fields: [PatField] = [];
+        initial .ordered: [PatId] = [first];
+        initial .go: bool = more;
+        while go && !at(q, #rParen) && !at_eof(q);
+        item_err = q.errors.len;
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        q2_field_sub = if at_field_pat(q) {
+          // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+          qf_f = parse_field_pat(q, h);
+          (qf, f) = qf_f;
+          (qf, f, #none)
+        } else {
+          // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+          qp_sp = parse_pat(q, h);
+          (qp, sp) = qp_sp;
+          (qp, #none, sp)
+        };
+        (q2, field, sub) = q2_field_sub;
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        q3_cont = finish_delim_item(q2, #rParen, item_err, "`,` or `)`");
+        (q3, cont) = q3_cont;
+        q' = q3;
+        fields' = match field { #none -> fields, f -> fields.push(f) };
+        ordered' = match sub { #none -> ordered, s -> ordered.push(s) };
+        go' = cont;
+      };
+      (p5, _close) = expect_close(r.q, "(", open_span, #rParen);
+      (p5, r.fields, r.ordered)
+    },
+    kind -> {
+      // `#p(0..=9)`, `#p(0..<10)`, `#p(0..)`.
+      (p4, id) = finish_range_pat(p3, open_span, first, kind);
+      (p4, [], [id])
+    },
+  }
+}
+
+/// Parses a binder `x` or a constructor pattern `Path(field: pat, ...)`.
+///
+/// Mirrors `Parser::parse_name_or_ctor_pat`. A multi-segment path without `(` records an error naming
+/// `` `(` for constructor pattern `` at the next token and yields an `#error` node.
+///
+/// ## Params
+/// - [p]: Parser state at the first path segment.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the `#ctor`, `#name`, or `#error` pattern.
+parse_name_or_ctor_pat(p: Parser, h: ParseHooks) -> (Parser, PatId) {
+  start = current(p).span;
+  parse_path = h.expr.parse_path;
+  (p2, path) = parse_path(p, h);
+  (p3, open) = eat(p2, #lParen);
+  match open {
+    #none -> if path.len == 1 {
+      // `path.len == 1`, so the fallback never runs.
+      single = path[0] else #outOfBounds -> SymId(raw: 0);
+      span = start.merge(prev_span(p3));
+      alloc_pat(p3, #name(single), span)
+    } else {
+      found = current(p3);
+      p4 = error_unexpected(p3, "`(` for constructor pattern", found);
+      span = start.merge(prev_span(p4));
+      alloc_pat(p4, #error, span)
+    },
+    open_tok -> {
+      (p4, fields) = parse_field_pat_list(p3, h, #rParen, "`,` or `)`");
+      (p5, _close) = expect_close(p4, "(", open_tok.span, #rParen);
+      span = start.merge(prev_span(p5));
+      alloc_pat(p5, #ctor(PatCtor(path:, fields:)), span)
+    },
+  }
+}
+
+/// Parses a parenthesized pattern: `()`, an `is` test, a range, an or-pattern, a tuple, or a grouped pattern.
+///
+/// Mirrors `Parser::parse_paren_pat`. A grouped pattern `(p)` yields the inner pattern itself.
+///
+/// ## Params
+/// - [p]: Parser state at `(`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the pattern.
+parse_paren_pat(p: Parser, h: ParseHooks) -> (Parser, PatId) {
+  (p1, open_tok) = bump(p);
+  start = open_tok.span;
+  (p2, close) = eat(p1, #rParen);
+  match close {
+    #none -> if is_is_pat_start(p2) then parse_is_pat_body(p2, h, start) else parse_paren_pat_body(
+      p2,
+      h,
+      start,
+    ),
+    _tok -> alloc_pat(p2, #tuple([]), start.merge(prev_span(p2))),
+  }
+}
+
+/// Parses the part of a parenthesized pattern after its first subpattern begins.
+///
+/// Mirrors the tail of `Parser::parse_paren_pat` from `let first = self.parse_pat();` on.
+///
+/// ## Params
+/// - [p]: Parser state at the first subpattern.
+/// - [h]: Hook record.
+/// - [start]: Span of the `(`.
+///
+/// ## Returns
+/// The parser and the range, or-pattern, tuple, or inner pattern.
+parse_paren_pat_body(p: Parser, h: ParseHooks, start: Span) -> (Parser, PatId) {
+  (p2, first) = parse_pat(p, h);
+  (p3, range) = eat_range_op(p2, h);
+  match range {
+    #none -> if at(p3, #pipe) { finish_or_pat(p3, h, start, first) } else {
+      (p4, comma) = eat(p3, #comma);
+      match comma {
+        #none -> {
+          (p5, _close) = expect_close(p4, "(", start, #rParen);
+          (p5, first)
+        },
+        _tok -> parse_tuple_pat_rest(p4, h, start, first),
+      }
+    },
+    kind -> finish_range_pat(p3, start, first, kind),
+  }
+}
+
+/// Parses the items of a tuple pattern after `(first,` and the closing `)`.
+///
+/// Mirrors the tuple branch of `Parser::parse_paren_pat`.
+///
+/// ## Params
+/// - [p]: Parser state after the first `,`.
+/// - [h]: Hook record.
+/// - [start]: Span of the `(`.
+/// - [first]: First item.
+///
+/// ## Returns
+/// The parser and the `#tuple` pattern.
+parse_tuple_pat_rest(p: Parser, h: ParseHooks, start: Span, first: PatId) -> (Parser, PatId) {
+  r = loop {
+    initial .q: Parser = p;
+    initial .items: [PatId] = [first];
+    initial .go: bool = true;
+    while go && !at(q, #rParen) && !at_eof(q);
+    err_before = q.errors.len;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_id = parse_pat(q, h);
+    (q2, id) = q2_id;
+    q3_cont = finish_delim_item(q2, #rParen, err_before, "`,` or `)`");
+    (q3, cont) = q3_cont;
+    q' = q3;
+    items' = items.push(id);
+    go' = cont;
+  };
+  (p2, _close) = expect_close(r.q, "(", start, #rParen);
+  span = start.merge(prev_span(p2));
+  alloc_pat(p2, #tuple(r.items), span)
+}

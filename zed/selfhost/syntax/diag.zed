@@ -1,0 +1,459 @@
+//! Rich structured syntax diagnostics with primary and secondary spans and verified machine-applicable source
+//! repairs (`zed/selfhost/syntax/diag.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/diag.rs
+//!
+//! Rust re-exports `syntax_error_to_diag` and `syntax_errors_to_diags` from this module. The Zed port does
+//! not: the conversion in `syntax.diag_convert` imports the types below, so a re-export here would form an
+//! import cycle. Callers import `syntax_error_to_diag` and `syntax_errors_to_diags` from
+//! `syntax.diag_convert`.
+
+import span.types.{Span, span_int_to_dec, span_synthetic};
+
+/// Severity of a structured syntax diagnostic.
+///
+/// Mirrors `zed_syntax::SyntaxSeverity`.
+///
+/// ## Variants
+/// - `#error`: Prevents compilation from succeeding.
+/// - `#warning`: Reports a non-fatal syntax hazard.
+/// - `#note`: Adds contextual explanation.
+type SyntaxSeverity = #error | #warning | #note;
+
+/// Source-attached primary or secondary diagnostic label.
+///
+/// Mirrors `zed_syntax::SyntaxLabel`.
+///
+/// ## Fields
+/// - [span]: Highlighted source span.
+/// - [message]: Plain-English explanation attached to this span.
+/// - [primary]: `true` for the primary failure-site label, `false` for secondary context.
+struct SyntaxLabel { span: Span, message: Utf8String, primary: bool }
+
+/// Creates a primary failure-site label.
+///
+/// Mirrors `SyntaxLabel::primary`.
+///
+/// ## Params
+/// - [span]: Highlighted span.
+/// - [message]: Label text.
+///
+/// ## Returns
+/// A [SyntaxLabel] with `primary` set.
+syntax_label_primary(span: Span, message: Utf8String) -> SyntaxLabel {
+  SyntaxLabel(span:, message:, primary: true)
+}
+
+/// Creates a secondary context label.
+///
+/// Mirrors `SyntaxLabel::secondary`.
+///
+/// ## Params
+/// - [span]: Highlighted span.
+/// - [message]: Label text.
+///
+/// ## Returns
+/// A [SyntaxLabel] with `primary` cleared.
+syntax_label_secondary(span: Span, message: Utf8String) -> SyntaxLabel = SyntaxLabel(
+  span:,
+  message:,
+  primary: false,
+);
+
+/// Single byte-range replacement edit within a source file.
+///
+/// Mirrors `zed_syntax::SyntaxEdit`.
+///
+/// ## Fields
+/// - [span]: Byte span to replace (zero-width for pure insertions).
+/// - [replacement]: Replacement UTF-8 text (empty for pure deletions).
+struct SyntaxEdit { span: Span, replacement: Utf8String }
+
+/// Payload of `RepairApplyError::OutOfBounds`.
+///
+/// ## Fields
+/// - [start]: Start byte offset.
+/// - [end]: End byte offset.
+/// - [len]: Source length in bytes.
+struct RepairApplyErrorOutOfBounds { start: int, end: int, len: int }
+
+/// Payload of `RepairApplyError::InvalidUtf8Boundary`.
+///
+/// ## Fields
+/// - [offset]: Offending byte offset.
+struct RepairApplyErrorInvalidUtf8Boundary { offset: int }
+
+/// Payload of `RepairApplyError::OverlappingEdits`.
+///
+/// ## Fields
+/// - [offset]: Start offset of the overlapping edit.
+struct RepairApplyErrorOverlappingEdits { offset: int }
+
+/// Error returned when applying a [SyntaxRepair] to a source string fails.
+///
+/// Mirrors `zed_syntax::RepairApplyError`.
+///
+/// ## Variants
+/// - `#outOfBounds`: Edit span is inverted or extends beyond the source length.
+/// - `#invalidUtf8Boundary`: Edit boundary lands in the middle of a UTF-8 scalar value.
+/// - `#overlappingEdits`: Two edits in the same repair overlap.
+type RepairApplyError = #outOfBounds(RepairApplyErrorOutOfBounds)
+  | #invalidUtf8Boundary(RepairApplyErrorInvalidUtf8Boundary)
+  | #overlappingEdits(RepairApplyErrorOverlappingEdits);
+
+/// Renders a [RepairApplyError] as its message.
+///
+/// Mirrors the `Display` impl that `thiserror` derives for `RepairApplyError`.
+///
+/// ## Params
+/// - [e]: Error to render.
+///
+/// ## Returns
+/// The message, byte-identical to the Rust `to_string()`.
+repair_apply_error_display(e: RepairApplyError) -> Utf8String = match e {
+  #outOfBounds(p) -> {
+    rng = span_int_to_dec(p.start) ++ ".." ++ span_int_to_dec(p.end);
+    "edit span " ++ rng ++ " is out of bounds for source length " ++ span_int_to_dec(p.len)
+  },
+  #invalidUtf8Boundary(p) -> {
+    off = span_int_to_dec(p.offset);
+    "edit offset " ++ off ++ " is not a valid UTF-8 character boundary"
+  },
+  #overlappingEdits(p) -> "overlapping edits at byte offset " ++ span_int_to_dec(p.offset),
+};
+
+/// Closed seven-tier mirror of `zed_diag::RepairSafety`.
+///
+/// Mirrors `zed_syntax::diag::SyntaxRepairSafety`; the atoms are listed in the Rust declaration order, which
+/// is also the derived `Ord` order.
+///
+/// ## Variants
+/// - `#formatOnly`: Changes whitespace, layout, encoding hygiene, or syntactic punctuation only.
+/// - `#behaviorPreserving`: Preserves runtime behavior identically for every accepted input.
+/// - `#localControlOrFallback`: Introduces explicit local error handling or a runtime guard without API
+///   changes.
+/// - `#apiChanging`: Modifies a declared or exported signature or type.
+/// - `#capabilityOrTargetChanging`: Alters manifest capability grants, ports, or target requirements.
+/// - `#precisionOrOrderRelaxing`: Relaxes numeric precision or reduction ordering.
+/// - `#proofWaiver`: Introduces an explicit unchecked assumption site.
+type SyntaxRepairSafety = #formatOnly
+  | #behaviorPreserving
+  | #localControlOrFallback
+  | #apiChanging
+  | #capabilityOrTargetChanging
+  | #precisionOrOrderRelaxing
+  | #proofWaiver;
+
+/// Returns the default repair safety tier.
+///
+/// Mirrors `SyntaxRepairSafety::default` (the `#[default]` variant).
+///
+/// ## Returns
+/// `#formatOnly`.
+syntax_repair_safety_default() -> SyntaxRepairSafety = #formatOnly;
+
+/// Returns the kebab-case tier identifier.
+///
+/// Mirrors `SyntaxRepairSafety::as_str`.
+///
+/// ## Params
+/// - [s]: Safety tier.
+///
+/// ## Returns
+/// The tier name, e.g. `"format-only"`.
+syntax_repair_safety_as_str(s: SyntaxRepairSafety) -> Utf8String = match s {
+  #formatOnly -> "format-only",
+  #behaviorPreserving -> "behavior-preserving",
+  #localControlOrFallback -> "local-control-or-fallback",
+  #apiChanging -> "api-changing",
+  #capabilityOrTargetChanging -> "capability-or-target-changing",
+  #precisionOrOrderRelaxing -> "precision-or-order-relaxing",
+  #proofWaiver -> "proof-waiver",
+};
+
+/// Machine-applicable source repair option composed of one or more non-overlapping edits.
+///
+/// Mirrors `zed_syntax::SyntaxRepair`.
+///
+/// ## Fields
+/// - [title]: Plain-English repair title shown in the repair menu.
+/// - [edits]: Byte-range edits that make up this repair.
+/// - [safety]: Semantic safety tier of this repair.
+struct SyntaxRepair { title: Utf8String, edits: [SyntaxEdit], safety: SyntaxRepairSafety }
+
+/// Creates a single-edit repair option with safety `#formatOnly`.
+///
+/// Mirrors `SyntaxRepair::single`.
+///
+/// ## Params
+/// - [title]: Repair title.
+/// - [span]: Span to replace.
+/// - [replacement]: Replacement text.
+///
+/// ## Returns
+/// A [SyntaxRepair] holding one [SyntaxEdit].
+syntax_repair_single(title: Utf8String, span: Span, replacement: Utf8String) -> SyntaxRepair = SyntaxRepair(
+  title:,
+  edits: [SyntaxEdit(span:, replacement:)],
+  safety: #formatOnly,
+);
+
+/// Creates a multi-edit repair option with safety `#formatOnly`.
+///
+/// Mirrors `SyntaxRepair::multi`.
+///
+/// ## Params
+/// - [title]: Repair title.
+/// - [edits]: Edits of the repair.
+///
+/// ## Returns
+/// A [SyntaxRepair] holding [edits].
+syntax_repair_multi(title: Utf8String, edits: [SyntaxEdit]) -> SyntaxRepair = SyntaxRepair(
+  title:,
+  edits:,
+  safety: #formatOnly,
+);
+
+/// Attaches an explicit safety classification to a repair.
+///
+/// Mirrors `SyntaxRepair::with_safety`.
+///
+/// ## Params
+/// - [r]: Repair to update.
+/// - [safety]: New safety tier.
+///
+/// ## Returns
+/// [r] with its `safety` replaced.
+syntax_repair_with_safety(r: SyntaxRepair, safety: SyntaxRepairSafety) -> SyntaxRepair {
+  r with { safety = safety }
+}
+
+/// Returns the stable ascending order of the indices `0..n` under a comparison.
+///
+/// Bottom-up merge sort over index arrays: `O(n log n)` comparisons and moves, and indices that compare equal
+/// keep their input order, matching Rust's stable `sort_by`.
+///
+/// ## Params
+/// - [n]: Number of items.
+/// - [cmp]: Three-way comparison of the items at two indices (`< 0`, `0`, `> 0`).
+///
+/// ## Returns
+/// A permutation of `0..n` listing the items in sorted order.
+diag_stable_order(n: int, cmp: (int, int) -> int) -> [int] {
+  ident = loop i {
+    initial .ids: [int] = [];
+    while i < n;
+    ids' = ids.push(i);
+  }.ids;
+  loop {
+    initial .cur = ident;
+    initial width = 1;
+    while width < n;
+    next = loop {
+      initial lo = 0;
+      initial .out: [int] = [];
+      while lo < n;
+      mid = min(lo + width, n);
+      hi = min(lo + 2 * width, n);
+      merged = loop {
+        initial i = lo;
+        initial j = mid;
+        initial .run: [int] = [];
+        while i < mid || j < hi;
+        x = cur[i] else #outOfBounds -> 0;
+        y = cur[j] else #outOfBounds -> 0;
+        // Take from the left run on ties, which keeps the sort stable.
+        left = i < mid && (j >= hi || cmp(x, y) <= 0);
+        run' = run.push(if left then x else y);
+        i' = if left then i + 1 else i;
+        j' = if left then j else j + 1;
+      }.run;
+      out' = out ++ merged;
+      lo' = hi;
+    }.out;
+    cur' = next;
+    width' = width * 2;
+  }.cur
+}
+
+/// Returns `true` when byte offset [at] of [bs] starts a UTF-8 scalar or is the end of the text.
+///
+/// Mirrors `str::is_char_boundary` for offsets in `0..=len` (callers check bounds first).
+///
+/// ## Params
+/// - [bs]: UTF-8 bytes of the source.
+/// - [at]: Byte offset.
+///
+/// ## Returns
+/// `true` iff [at] is the length or the byte there is not a continuation byte `10xxxxxx`.
+local is_char_boundary(bs: Bytes, at: int) -> bool = at == bs.len
+  || bitAnd(bs[at] else #outOfBounds -> 0, 0xC0) != 0x80;
+
+/// Concatenates [parts] by pairwise rounds, so each byte is copied `O(log k)` times for `k` parts.
+///
+/// ## Params
+/// - [parts]: Strings to join in order.
+///
+/// ## Returns
+/// The concatenation of [parts].
+local join_balanced(parts: [Utf8String]) -> Utf8String {
+  done = loop {
+    initial .cur = parts;
+    while cur.len > 1;
+    next = loop k {
+      initial .acc: [Utf8String] = [];
+      while 2 * k < cur.len;
+      a = cur[2 * k] else #outOfBounds -> "";
+      b = cur[2 * k + 1] else #outOfBounds -> "";
+      acc' = acc.push(a ++ b);
+    }.acc;
+    cur' = next;
+  }.cur;
+  done[0] else #outOfBounds -> ""
+}
+
+/// Compares the edits at indices [a] and [b] of [edits] by `(start, end)` byte offsets.
+///
+/// Mirrors the key `(e.span.start, e.span.end)` that `SyntaxRepair::apply` sorts by.
+///
+/// ## Params
+/// - [edits]: Edits of one repair.
+/// - [a]: Index of the left edit.
+/// - [b]: Index of the right edit.
+///
+/// ## Returns
+/// `-1`, `0` or `1`.
+local edit_key_cmp(edits: [SyntaxEdit], a: int, b: int) -> int {
+  ea = edits[a] else #outOfBounds -> SyntaxEdit(span: span_synthetic(), replacement: "");
+  eb = edits[b] else #outOfBounds -> SyntaxEdit(span: span_synthetic(), replacement: "");
+  (sa, sb) = (ea.span.start.raw, eb.span.start.raw);
+  (fa, fb) = (ea.span.end.raw, eb.span.end.raw);
+  if sa != sb then if sa < sb then -1 else 1 else if fa != fb then if fa < fb then -1 else 1 else 0
+}
+
+/// Checks one edit against the source length, the UTF-8 boundaries and the end of the previous edit.
+///
+/// Mirrors the checks inside the loop of `SyntaxRepair::apply`, in the same order.
+///
+/// ## Params
+/// - [bs]: UTF-8 bytes of the source.
+/// - [start]: Edit start offset.
+/// - [end]: Edit end offset.
+/// - [cursor]: End offset of the previous edit (`0` before the first).
+///
+/// ## Returns
+/// The first failing check, or `#none` when the edit is valid.
+local edit_check(bs: Bytes, start: int, end: int, cursor: int) -> RepairApplyError | #none {
+  len = bs.len;
+  if start > end || end > len {
+    #outOfBounds(RepairApplyErrorOutOfBounds(start:, end:, len:))
+  } else if !is_char_boundary(bs, start) {
+    #invalidUtf8Boundary(RepairApplyErrorInvalidUtf8Boundary(offset: start))
+  } else if !is_char_boundary(bs, end) {
+    #invalidUtf8Boundary(RepairApplyErrorInvalidUtf8Boundary(offset: end))
+  } else if start < cursor { #overlappingEdits(RepairApplyErrorOverlappingEdits(offset: start)) } else {
+    #none
+  }
+}
+
+/// Decodes the byte range `[a, b)` of [bs], which callers have checked to lie on UTF-8 boundaries.
+///
+/// ## Params
+/// - [bs]: UTF-8 bytes.
+/// - [a]: Start offset.
+/// - [b]: End offset.
+///
+/// ## Returns
+/// The decoded text.
+local bytes_text(bs: Bytes, a: int, b: int) -> Utf8String {
+  str_from_bytes(bs.slice(a, b)) else #badEncoding -> ""
+}
+
+/// Applies every edit of a repair to [source], checking bounds, UTF-8 boundaries and non-overlap.
+///
+/// Mirrors `SyntaxRepair::apply`: edits are stably sorted by `(start, end)` and checked in that order, and
+/// the first failing check is returned. The output is built once from byte slices in `O(n + k log k)`.
+///
+/// ## Params
+/// - [r]: Repair to apply.
+/// - [source]: Source text the edit spans index into.
+///
+/// ## Returns
+/// The edited text.
+///
+/// ## Fails
+/// - `#outOfBounds`: An edit has `start > end` or `end > len`.
+/// - `#invalidUtf8Boundary`: An edit start or end falls inside a UTF-8 scalar.
+/// - `#overlappingEdits`: An edit starts before the end of the previous edit.
+syntax_repair_apply(r: SyntaxRepair, source: Utf8String) -> Utf8String | RepairApplyError {
+  edits = r.edits;
+  bs = source.bytes();
+  order = diag_stable_order(edits.len, (a: int, b: int) -> edit_key_cmp(edits, a, b));
+  st = loop k {
+    initial .parts: [Utf8String] = [];
+    initial .cursor = 0;
+    initial .fail: RepairApplyError | #none = #none;
+    initial failed = false;
+    while k < order.len && !failed;
+    idx = order[k] else #outOfBounds -> 0;
+    e = edits[idx] else #outOfBounds -> SyntaxEdit(span: span_synthetic(), replacement: "");
+    (start, end) = (e.span.start.raw, e.span.end.raw);
+    err = edit_check(bs, start, end, cursor);
+    match err {
+      #none -> {
+        parts' = parts.push(bytes_text(bs, cursor, start)).push(e.replacement);
+        cursor' = end;
+      },
+      bad -> {
+        fail' = bad;
+        failed' = true;
+      },
+    };
+  };
+  match st.fail { #none -> join_balanced(st.parts.push(bytes_text(bs, st.cursor, bs.len))), e -> e }
+}
+
+/// Structured syntax diagnostic with a stable code, labels, notes and machine-applicable repairs.
+///
+/// Mirrors `zed_syntax::SyntaxDiag`. The derived Rust `Ord` (field order) is mirrored by
+/// `syntax.diag_convert_order.syntax_diag_cmp`.
+///
+/// ## Fields
+/// - [code]: Stable diagnostic code (`E_LEX_*`, `E_SYN_*`, ...).
+/// - [severity]: Diagnostic severity.
+/// - [headline]: Concise plain-English headline.
+/// - [labels]: Primary and secondary source-attached labels.
+/// - [notes]: Supporting plain-English notes.
+/// - [repairs]: Verified machine-applicable repairs.
+struct SyntaxDiag {
+  code: Utf8String,
+  severity: SyntaxSeverity,
+  headline: Utf8String,
+  labels: [SyntaxLabel],
+  notes: [Utf8String],
+  repairs: [SyntaxRepair],
+}
+
+/// Returns the primary source span of a diagnostic.
+///
+/// Mirrors `SyntaxDiag::primary_span`: the span of the first primary label, else the span of the first label.
+///
+/// ## Params
+/// - [d]: Diagnostic.
+///
+/// ## Returns
+/// The span, or `#none` when [d] has no labels.
+syntax_diag_primary_span(d: SyntaxDiag) -> Span | #none {
+  labels = d.labels;
+  found = loop i {
+    initial .at = -1;
+    while i < labels.len && at < 0;
+    l = labels[i] else #outOfBounds -> syntax_label_secondary(span_synthetic(), "");
+    at' = if l.primary then i else at;
+  }.at;
+  pick = if found >= 0 then found else 0;
+  if labels.len == 0 { #none } else {
+    l = labels[pick] else #outOfBounds -> syntax_label_secondary(span_synthetic(), "");
+    l.span
+  }
+}

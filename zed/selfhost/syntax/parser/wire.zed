@@ -1,0 +1,281 @@
+//! Builds the [ParseHooks] record from the hook targets (`zed/selfhost/syntax/parser/wire.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/mod.rs
+//!
+//! In Rust every parser method is reachable from every other through `self`. Here each parser file reaches
+//! the methods of other parser files through the [ParseHooks] record, and this file is the only one that
+//! imports every hook target, so the import graph stays acyclic. It is generated from the field list of
+//! `syntax.parser.hooks` and the definitions in `syntax/parser/*.zed`. Building the record is `O(1)`.
+
+import syntax.parser.hooks.{ExprHooks, ParseHooks, StmtHooks};
+
+import syntax.parser.decl.{parse_annot, parse_decl, parse_decl_unannotated};
+
+import syntax.parser.decl_items.{abort_decl};
+
+import syntax.parser.decl_spec.{
+  parse_emit_stmt,
+  parse_fn_body_and_trailers,
+  parse_law_decl,
+  parse_proof_decl,
+  parse_without_tail,
+};
+
+import syntax.parser.decl_spec_interface.{parse_interface, parse_struct_law_entry};
+
+import syntax.parser.decl_struct.{parse_type_param_decls};
+
+import syntax.parser.display.{looks_like_block_in_expr, parse_body_block, parse_expr_brace};
+
+import syntax.parser.display_items.{parse_block_expr};
+
+import syntax.parser.dot_bind.{
+  consume_top_level_leading_dot,
+  emit_retired_local,
+  keyword_delete_span,
+  looks_like_dot_decl_item,
+  parse_leading_dot_expr_recovery,
+  try_parse_dot_block_stmt,
+  try_recover_missing_semi_dot_bind,
+};
+
+import syntax.parser.dot_bind_look.{
+  looks_like_ack_push_at,
+  looks_like_dot_binding_at,
+  looks_like_dot_indexed_def_at,
+  looks_like_push_from,
+  looks_like_record_destruct_at,
+  looks_like_tuple_destruct_at,
+};
+
+import syntax.parser.dot_bind_parse.{
+  finish_binding_semi,
+  parse_ack_push_decl,
+  parse_dot_binding_decl,
+  parse_dot_indexed_def_decl,
+};
+
+import syntax.parser.dot_destruct.{
+  parse_record_destruct_decl,
+  parse_record_destruct_stmt,
+  parse_tuple_destruct_decl,
+  parse_tuple_destruct_stmt,
+};
+
+import syntax.parser.dot_destruct_init.{parse_dot_init_target};
+
+import syntax.parser.dot_destruct_target.{parse_one_bind_target};
+
+import syntax.parser.expr.{
+  else_pattern_arrow_end_at,
+  parse_additive_expr,
+  parse_expr,
+  parse_expr12,
+  parse_head_expr,
+  parse_lambda_body,
+};
+
+import syntax.parser.expr_postfix.{parse_postfix, parse_postfix_suffixes, parse_with_tail};
+
+import syntax.parser.expr_postfix_bool.{
+  parse_annot_expr,
+  parse_expr_annot,
+  parse_mixed_seq_bool_tail,
+  parse_par_bool_tail,
+};
+
+import syntax.parser.expr_pratt.{parse_pratt};
+
+import syntax.parser.expr_primary.{parse_primary};
+
+import syntax.parser.expr_primary_ctl.{eat_ident_word};
+
+import syntax.parser.expr_primary_string.{validate_string_interpolations};
+
+import syntax.parser.gen.{
+  emit_local_initial_error,
+  parse_break_stmt,
+  parse_loop_expr,
+  parse_mut_method_suffix,
+  parse_until_stmt,
+  parse_while_stmt,
+  parse_with_facet_tail,
+  record_loop_init,
+};
+
+import syntax.parser.gen_index.{
+  looks_like_indexed_def_at,
+  parse_index_keys_pub,
+  parse_indexed_def_decl,
+  parse_indexed_def_stmt,
+  parse_required_index_keys_pub,
+};
+
+import syntax.parser.gen_initial.{parse_initial_stmt};
+
+import syntax.parser.grammar_block.{parse_grammar_block, parse_matching_grammar_suffix};
+
+import syntax.parser.if_expr.{parse_if_expr_unified};
+
+import syntax.parser.param_arg.{
+  attach_annot_expr_sort_dirs,
+  attach_annot_sort_dirs,
+  attach_call_sort_dirs,
+  attach_decl_param_pats,
+  attach_expr_param_pats,
+  parse_param_list,
+};
+
+import syntax.parser.param_arg_call.{parse_call_args};
+
+import syntax.parser.pat.{parse_pat};
+
+import syntax.parser.pat_items.{eat_range_op};
+
+import syntax.parser.stmt.{parse_block_item};
+
+import syntax.parser.stmt_lookahead.{
+  looks_like_binding,
+  looks_like_function_decl,
+  looks_like_method_decl,
+  looks_like_push,
+  looks_like_signature,
+};
+
+import syntax.parser.stmt_parts.{parse_binding_parts, parse_push_parts, parse_test_table};
+
+import syntax.parser.ty.{parse_arrow_type, parse_type, parse_type_not, parse_type_union};
+
+import syntax.parser.ty_ext.{parse_array_type, parse_range_arrow_type, parse_type_bounds, parse_type_facets};
+
+import syntax.parser.ty_primary.{parse_path, parse_type_arg_list};
+
+import syntax.parser.ty_range.{
+  parse_bracket_range_refinement,
+  parse_paren_where_type,
+  parse_trailing_type_where,
+};
+
+/// Builds the [ExprHooks] part of the hook record.
+///
+/// ## Returns
+/// A [ExprHooks] whose every field is the parser function of the same name.
+local expr_hooks() -> ExprHooks = ExprHooks(
+  attach_annot_expr_sort_dirs:,
+  attach_annot_sort_dirs:,
+  attach_call_sort_dirs:,
+  attach_decl_param_pats:,
+  attach_expr_param_pats:,
+  eat_ident_word:,
+  eat_range_op:,
+  else_pattern_arrow_end_at:,
+  looks_like_block_in_expr:,
+  parse_additive_expr:,
+  parse_annot_expr:,
+  parse_array_type:,
+  parse_arrow_type:,
+  parse_block_expr:,
+  parse_body_block:,
+  parse_bracket_range_refinement:,
+  parse_call_args:,
+  parse_expr:,
+  parse_expr12:,
+  parse_expr_annot:,
+  parse_expr_brace:,
+  parse_head_expr:,
+  parse_if_expr_unified:,
+  parse_lambda_body:,
+  parse_mixed_seq_bool_tail:,
+  parse_par_bool_tail:,
+  parse_param_list:,
+  parse_paren_where_type:,
+  parse_pat:,
+  parse_path:,
+  parse_postfix:,
+  parse_postfix_suffixes:,
+  parse_pratt:,
+  parse_primary:,
+  parse_range_arrow_type:,
+  parse_trailing_type_where:,
+  parse_type:,
+  parse_type_arg_list:,
+  parse_type_bounds:,
+  parse_type_facets:,
+  parse_type_not:,
+  parse_type_union:,
+  parse_with_tail:,
+  validate_string_interpolations:,
+);
+
+/// Builds the [StmtHooks] part of the hook record.
+///
+/// ## Returns
+/// A [StmtHooks] whose every field is the parser function of the same name.
+local stmt_hooks() -> StmtHooks = StmtHooks(
+  abort_decl:,
+  consume_top_level_leading_dot:,
+  emit_local_initial_error:,
+  emit_retired_local:,
+  finish_binding_semi:,
+  keyword_delete_span:,
+  looks_like_ack_push_at:,
+  looks_like_binding:,
+  looks_like_dot_binding_at:,
+  looks_like_dot_decl_item:,
+  looks_like_dot_indexed_def_at:,
+  looks_like_function_decl:,
+  looks_like_indexed_def_at:,
+  looks_like_method_decl:,
+  looks_like_push:,
+  looks_like_push_from:,
+  looks_like_record_destruct_at:,
+  looks_like_signature:,
+  looks_like_tuple_destruct_at:,
+  parse_ack_push_decl:,
+  parse_annot:,
+  parse_binding_parts:,
+  parse_block_item:,
+  parse_break_stmt:,
+  parse_decl:,
+  parse_decl_unannotated:,
+  parse_dot_binding_decl:,
+  parse_dot_indexed_def_decl:,
+  parse_dot_init_target:,
+  parse_emit_stmt:,
+  parse_fn_body_and_trailers:,
+  parse_grammar_block:,
+  parse_index_keys_pub:,
+  parse_indexed_def_decl:,
+  parse_indexed_def_stmt:,
+  parse_initial_stmt:,
+  parse_interface:,
+  parse_law_decl:,
+  parse_leading_dot_expr_recovery:,
+  parse_loop_expr:,
+  parse_matching_grammar_suffix:,
+  parse_mut_method_suffix:,
+  parse_one_bind_target:,
+  parse_proof_decl:,
+  parse_push_parts:,
+  parse_record_destruct_decl:,
+  parse_record_destruct_stmt:,
+  parse_required_index_keys_pub:,
+  parse_struct_law_entry:,
+  parse_test_table:,
+  parse_tuple_destruct_decl:,
+  parse_tuple_destruct_stmt:,
+  parse_type_param_decls:,
+  parse_until_stmt:,
+  parse_while_stmt:,
+  parse_with_facet_tail:,
+  parse_without_tail:,
+  record_loop_init:,
+  try_parse_dot_block_stmt:,
+  try_recover_missing_semi_dot_bind:,
+);
+
+/// Builds the hook record that the public parser entries pass to every parser function.
+///
+/// ## Returns
+/// A [ParseHooks] made of [expr_hooks] and [stmt_hooks].
+parse_hooks() -> ParseHooks = ParseHooks(expr: expr_hooks(), stmt: stmt_hooks());

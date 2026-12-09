@@ -1,0 +1,337 @@
+//! Parser cursor, token matching, source slicing, error recording, and recursion-depth tracking
+//! (`zed/selfhost/syntax/parser/core_cursor.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/mod.rs
+//!
+//! Holds the `impl Parser` methods of `parser/mod.rs` that read or move the token cursor. Every method that
+//! changes the parser returns the updated parser first, then its Rust result. Each helper is `O(1)` except
+//! [slice_span] and [intern_span], which are linear in the length of the sliced span.
+//!
+//! Errors at one token position are recorded once: [push_error] drops a second error at the position of the
+//! last one, which keeps error recovery from flooding the list.
+
+import intern.interner.{SymId, interner_intern};
+
+import span.types.{Span, span_synthetic, u32_max};
+
+import syntax.token.{Keyword, Token, TokenKind, tok_describe};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.error.{SyntaxError};
+
+import syntax.error_payload.{
+  SyntaxErrorNestingTooDeep,
+  SyntaxErrorUnclosedDelimiter,
+  SyntaxErrorUnexpectedToken,
+};
+
+import syntax.parser.core.{Parser, max_parse_depth};
+
+/// Returns the current token, or a synthetic `#eof` token past the end.
+///
+/// Mirrors `Parser::current`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The token at `p.pos`.
+current(p: Parser) -> Token = p.tokens[p.pos] else #outOfBounds -> Token(kind: #eof, span: span_synthetic());
+
+/// Returns the kind of the current token.
+///
+/// Mirrors `Parser::peek`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `current(p).kind`.
+peek(p: Parser) -> TokenKind = current(p).kind;
+
+/// Returns the kind of the token [offset] positions after the current one.
+///
+/// Mirrors `Parser::peek_at`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [offset]: Non-negative lookahead distance.
+///
+/// ## Returns
+/// The token kind, or `#eof` past the end.
+peek_at(p: Parser, offset: int) -> TokenKind = match p.tokens[p.pos + offset] else #outOfBounds -> #none {
+  #none -> #eof,
+  tok -> tok.kind,
+};
+
+/// Reports whether the current token has kind [kind].
+///
+/// Mirrors `Parser::at`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [kind]: Expected kind, compared with its payload.
+///
+/// ## Returns
+/// `true` iff `peek(p) == kind`.
+at(p: Parser, kind: TokenKind) -> bool = tok_kind_eq(peek(p), kind);
+
+/// Reports whether the current token is keyword [kw].
+///
+/// Mirrors `Parser::at_kw`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [kw]: Keyword.
+///
+/// ## Returns
+/// `true` iff the current token is `#kw(kw)`.
+at_kw(p: Parser, kw: Keyword) -> bool = tok_kind_eq(peek(p), #kw(kw));
+
+/// Reports whether the cursor is at end of input.
+///
+/// Mirrors `Parser::at_eof`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `true` iff the current token is `#eof`.
+at_eof(p: Parser) -> bool = tok_kind_eq(peek(p), #eof);
+
+/// Consumes the current token.
+///
+/// Mirrors `Parser::bump`. The cursor never moves past the last token, so the final `#eof` stays current.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The advanced parser and the token that was current.
+bump(p: Parser) -> (Parser, Token) {
+  tok = current(p);
+  // Only advance while another token follows.
+  next = if p.pos + 1 < p.tokens.len then p.pos + 1 else p.pos;
+  (p with { pos = next }, tok)
+}
+
+/// Consumes the current token when it has kind [kind].
+///
+/// Mirrors `Parser::eat`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [kind]: Expected kind.
+///
+/// ## Returns
+/// The parser and the consumed token, or the unchanged parser and `#none`.
+eat(p: Parser, kind: TokenKind) -> (Parser, Token | #none) = if at(p, kind) then bump(p) else (p, #none);
+
+/// Consumes the current token when it is keyword [kw].
+///
+/// Mirrors `Parser::eat_kw`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [kw]: Keyword.
+///
+/// ## Returns
+/// As [eat].
+eat_kw(p: Parser, kw: Keyword) -> (Parser, Token | #none) = eat(p, #kw(kw));
+
+/// Consumes a token of kind [kind] or records an `#unexpectedToken` error.
+///
+/// Mirrors `Parser::expect`. The expected text is `tok_describe(kind)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [kind]: Required kind.
+///
+/// ## Returns
+/// The parser and the consumed token, or the parser with the error and `#none`.
+expect(p: Parser, kind: TokenKind) -> (Parser, Token | #none) = if at(p, kind) then bump(p) else (
+  error_unexpected(p, tok_describe(kind), current(p)),
+  #none,
+);
+
+/// Consumes an identifier or records an `#unexpectedToken` error.
+///
+/// Mirrors `Parser::expect_ident`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [expected]: Text naming what was expected, used in the error.
+///
+/// ## Returns
+/// The parser and `(symbol, span)` of the identifier, or the parser with the error and `#none`.
+expect_ident(p: Parser, expected: Utf8String) -> (Parser, (SymId, Span) | #none) = match peek(p) {
+  #ident(sym) -> {
+    (p2, tok) = bump(p);
+    (p2, (sym, tok.span))
+  },
+  _ -> (error_unexpected(p, expected, current(p)), #none),
+};
+
+/// Returns the source text covered by [span].
+///
+/// Mirrors `Parser::slice`; renamed because a top-level `slice` would shadow the built-in `.slice` method
+/// through UFCS. Rust returns `""` when the range is out of bounds, reversed, or not on character boundaries;
+/// here those cases fail the byte slice or the UTF-8 decode, which also gives `""`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [span]: Byte range in `p.source`.
+///
+/// ## Returns
+/// The covered text, or `""`.
+slice_span(p: Parser, span: Span) -> Utf8String {
+  a = span.start.raw;
+  b = span.end.raw;
+  // Check the range first so the byte slice is only taken when it is valid.
+  if a > b || b > p.bytes.len { "" } else {
+    // A range that cuts a character fails the decode, which Rust also maps to "".
+    str_from_bytes(p.bytes.slice(a, b)) else #badEncoding -> ""
+  }
+}
+
+/// Interns the source text covered by [span].
+///
+/// Mirrors `Parser::intern_span`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [span]: Byte range in `p.source`.
+///
+/// ## Returns
+/// The parser with the updated interner, and the symbol.
+intern_span(p: Parser, span: Span) -> (Parser, SymId) {
+  text = slice_span(p, span);
+  (it, sym) = interner_intern(p.interner, text);
+  (p with { interner = it }, sym)
+}
+
+/// Returns the span of the previous token.
+///
+/// Mirrors `Parser::prev_span`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The span of the token before the cursor, or the current span at token 0.
+prev_span(p: Parser) -> Span = if p.pos == 0 then current(p).span else match p.tokens[p.pos - 1]
+  else #outOfBounds -> #none {
+  #none -> current(p).span,
+  tok -> tok.span,
+};
+
+/// Records a syntax error unless one was already recorded at the current token.
+///
+/// Mirrors `Parser::push_error`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [err]: Error to record.
+///
+/// ## Returns
+/// The parser with [err] appended, or unchanged when the last error has the same position.
+push_error(p: Parser, err: SyntaxError) -> Parser = match p.last_error_pos {
+  #none -> p with { last_error_pos = p.pos, errors = p.errors.push(err) },
+  last -> if last == p.pos then p else p with { last_error_pos = p.pos, errors = p.errors.push(err) },
+};
+
+/// Consumes a closing delimiter or records an `#unclosedDelimiter` error.
+///
+/// Mirrors `Parser::expect_close`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [open]: Text of the opening delimiter.
+/// - [open_span]: Span of the opening delimiter.
+/// - [close_kind]: Required closing kind.
+///
+/// ## Returns
+/// The parser and the consumed token, or the parser with the error and `#none`.
+expect_close(p: Parser, open: Utf8String, open_span: Span, close_kind: TokenKind) -> (
+  Parser,
+  Token | #none,
+) = if at(p, close_kind) { bump(p) } else {
+  e = SyntaxErrorUnclosedDelimiter(open:, close: tok_describe(close_kind), open_span:, span: current(p).span);
+  (push_error(p, #unclosedDelimiter(e)), #none)
+};
+
+/// Records an `#unexpectedToken` error for [found].
+///
+/// Mirrors `Parser::error_unexpected`. The found text is `"end of file"` at `#eof`, else the token's source
+/// text, else its description when the source text is empty.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [expected]: Text naming what was expected.
+/// - [found]: Offending token.
+///
+/// ## Returns
+/// The parser with the error recorded (see [push_error]).
+error_unexpected(p: Parser, expected: Utf8String, found: Token) -> Parser {
+  text = slice_span(p, found.span);
+  // Choose the found text in the Rust order: end of file, source text, description.
+  found_str = if tok_kind_eq(found.kind, #eof) then "end of file" else if text == "" then tok_describe(
+    found.kind,
+  ) else text;
+  e = SyntaxErrorUnexpectedToken(expected:, found: found_str, span: found.span);
+  push_error(p, #unexpectedToken(e))
+}
+
+/// Enters one nesting level checked against [max_parse_depth].
+///
+/// Mirrors `Parser::enter_depth`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// As [enter_depth_limit].
+enter_depth(p: Parser) -> (Parser, bool) = enter_depth_limit(p, max_parse_depth());
+
+/// Enters one nesting level checked against [limit].
+///
+/// Mirrors `Parser::enter_depth_limit`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [limit]: Maximum depth.
+///
+/// ## Returns
+/// The parser with depth plus one and `true`, or, at the limit, the parser with a `#nestingTooDeep` error at
+/// the current token and `false`.
+enter_depth_limit(p: Parser, limit: int) -> (Parser, bool) = if p.depth >= limit then (
+  push_error(p, #nestingTooDeep(SyntaxErrorNestingTooDeep(limit:, span: current(p).span))),
+  false,
+) else (p with { depth = p.depth + 1 }, true);
+
+/// Leaves one nesting level.
+///
+/// Mirrors `Parser::leave_depth` (saturating at 0).
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser with depth minus one, never below 0.
+leave_depth(p: Parser) -> Parser = p with { depth = if p.depth > 0 then p.depth - 1 else 0 };
+
+/// Returns the index of the closer that matches the opening bracket at [open].
+///
+/// Mirrors `Parser::find_matching_paren`; `O(1)` through the precomputed table.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [open]: Token index of an opening bracket.
+///
+/// ## Returns
+/// The closer index, or `#none` when [open] is not a matched opener.
+find_matching_paren(p: Parser, open: int) -> int | #none {
+  idx = p.matching_close[open] else #outOfBounds -> u32_max();
+  if idx == u32_max() then #none else idx
+}

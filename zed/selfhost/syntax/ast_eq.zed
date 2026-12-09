@@ -1,0 +1,210 @@
+//! Structural equality of two parsed modules or expressions across independent `(AstArena, StringInterner)`
+//! pairs, ignoring spans and trivia.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq.rs
+//!
+//! The comparison is iterative: [ctx_run] pops node-pair tasks from an explicit stack, and each step function
+//! compares one pair and pushes its child pairs, so deep trees cannot overflow the call stack. The first
+//! unequal pair stops the walk; its `AstMismatch` names the node kind and both handles. The context, task and
+//! mismatch types are in `syntax.ast_eq.ctx`; the step functions are in `syntax.ast_eq.decl`,
+//! `syntax.ast_eq.stmt`, `syntax.ast_eq.expr`, `syntax.ast_eq.expr_ctrl` and `syntax.ast_eq.ty_pat`, with
+//! shared leaf helpers in `decl_push`, `decl_spec`, `expr_push` and `ty_pat_side`.
+//!
+//! Every node pair is visited at most once, so a comparison is linear in the size of the smaller tree.
+
+import ds.id.{int_to_str};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast_eq.ctx.{AstMismatch, EqCtx, EqStep, EqTask, ctx_new, ctx_with_pun_equiv, mismatch};
+
+import syntax.ast_eq.decl.{ctx_step_decl};
+
+import syntax.ast_eq.expr.{ctx_step_expr};
+
+import syntax.ast_eq.stmt.{ctx_step_stmt};
+
+import syntax.ast_eq.ty_pat.{ctx_step_pat, ctx_step_ty};
+
+/// Runs one task.
+///
+/// Mirrors the `match task` dispatch inside `EqCtx::run`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack, with [t] already popped.
+/// - [t]: Task to run.
+///
+/// ## Returns
+/// The result of the step function for the kind of [t].
+local ctx_step_task(c: EqCtx, w: [EqTask], t: EqTask) -> EqStep = match t {
+  #decl((x, y)) -> ctx_step_decl(c, w, x, y),
+  #stmt((x, y)) -> ctx_step_stmt(c, w, x, y),
+  #expr((x, y)) -> ctx_step_expr(c, w, x, y),
+  #type((x, y)) -> ctx_step_ty(c, w, x, y),
+  #pat((x, y)) -> ctx_step_pat(c, w, x, y),
+};
+
+/// Pops and runs tasks until the stack is empty or a step fails.
+///
+/// Mirrors `EqCtx::run`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Initial work stack.
+///
+/// ## Returns
+/// `#ok` when every task matched, or `#err` with the mismatch of the first failing task.
+local ctx_run(c: EqCtx, w: [EqTask]) -> #ok | #err(AstMismatch) {
+  r = loop {
+    // `work` is the stack, `res` the first failure, and `done` stops the loop on an empty stack or a failure.
+    initial .work = w;
+    initial .res: AstMismatch | #none = #none;
+    initial .done = false;
+    while !done;
+    (work', res', done') = match work.pop() {
+      #empty -> ([], #none, true),
+      (rest, t) -> match ctx_step_task(c, rest, t) {
+        #ok(w2) -> (w2, #none, false),
+        #err(m) -> ([], m, true),
+      },
+    };
+  };
+  match r.res { #none -> #ok, m -> #err(m) }
+}
+
+/// Checks exact structural equality of two parsed modules, ignoring only spans and trivia.
+///
+/// Mirrors `check_modules_structurally_equal`, which uses `SyntaxMode` `#legacy`.
+///
+/// ## Params
+/// - [a]: Arena of the first module.
+/// - [ia]: Interner of the first module.
+/// - [da]: Top-level declarations of the first module.
+/// - [b]: Arena of the second module.
+/// - [ib]: Interner of the second module.
+/// - [db]: Top-level declarations of the second module.
+///
+/// ## Returns
+/// `#ok`, or `#err` with the first mismatch.
+check_modules_structurally_equal(
+  a: AstArena,
+  ia: StringInterner,
+  da: [DeclId],
+  b: AstArena,
+  ib: StringInterner,
+  db: [DeclId],
+) -> #ok | #err(AstMismatch) = check_modules_structurally_equal_with_mode(a, ia, da, b, ib, db, #legacy);
+
+/// Checks structural equality of two parsed modules under a syntax mode.
+///
+/// Mirrors `check_modules_structurally_equal_with_mode`. Under `#dotAssign`, a redundant same-name named
+/// argument (`name: name`) is equivalent to its punned form (`name:`). The declaration counts are compared
+/// first; then each declaration pair is compared in order, and the first mismatch stops the walk.
+///
+/// ## Params
+/// - [a]: Arena of the first module.
+/// - [ia]: Interner of the first module.
+/// - [da]: Top-level declarations of the first module.
+/// - [b]: Arena of the second module.
+/// - [ib]: Interner of the second module.
+/// - [db]: Top-level declarations of the second module.
+/// - [mode]: Syntax mode that selects the argument pun equivalence.
+///
+/// ## Returns
+/// `#ok`, or `#err` with the first mismatch; a count mismatch has kind `"module"` and detail
+/// `top-level declaration count {da.len} != {db.len}`.
+check_modules_structurally_equal_with_mode(
+  a: AstArena,
+  ia: StringInterner,
+  da: [DeclId],
+  b: AstArena,
+  ib: StringInterner,
+  db: [DeclId],
+  mode: SyntaxMode,
+) -> #ok | #err(AstMismatch) = if da.len != db.len then #err(
+  mismatch("module", "top-level declaration count " ++ int_to_str(da.len) ++ " != " ++ int_to_str(db.len)),
+) else run_decl_pairs(ctx_with_pun_equiv(a, ia, b, ib, mode == #dotAssign), da, db);
+
+/// Compares declaration pairs in order until one fails.
+///
+/// Mirrors the `for (&d1, &d2) in da.iter().zip(db)` loop of `check_modules_structurally_equal_with_mode`:
+/// each pair is pushed and run to completion before the next one is pushed.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [da]: Declarations of the first module.
+/// - [db]: Declarations of the second module; the caller has checked the lengths are equal.
+///
+/// ## Returns
+/// `#ok` when every pair matched, or `#err` with the first mismatch.
+local run_decl_pairs(c: EqCtx, da: [DeclId], db: [DeclId]) -> #ok | #err(AstMismatch) {
+  r = loop i {
+    // `res` holds the first failure, and `failed` stops the loop once it is set.
+    initial .res: AstMismatch | #none = #none;
+    initial .failed = false;
+    while !failed && i < da.len;
+    // Equal lengths make both reads succeed; the fallback `-1` is never read.
+    (res', failed') = match ctx_run(
+      c,
+      [#decl((da[i] else #outOfBounds -> -1, db[i] else #outOfBounds -> -1))],
+    ) {
+      #ok -> (#none, false),
+      #err(m) -> (m, true),
+    };
+  };
+  match r.res { #none -> #ok, m -> #err(m) }
+}
+
+/// Returns whether two parsed modules are structurally identical, ignoring spans, line numbers, whitespace
+/// and comments.
+///
+/// Mirrors `ast_structurally_equal`.
+///
+/// ## Params
+/// - [a]: Arena of the first module.
+/// - [ia]: Interner of the first module.
+/// - [da]: Top-level declarations of the first module.
+/// - [b]: Arena of the second module.
+/// - [ib]: Interner of the second module.
+/// - [db]: Top-level declarations of the second module.
+///
+/// ## Returns
+/// `true` iff [check_modules_structurally_equal] returns `#ok`.
+ast_structurally_equal(
+  a: AstArena,
+  ia: StringInterner,
+  da: [DeclId],
+  b: AstArena,
+  ib: StringInterner,
+  db: [DeclId],
+) -> bool = match check_modules_structurally_equal(a, ia, da, b, ib, db) { #ok -> true, #err(_) -> false };
+
+/// Checks exact structural equality of two expressions.
+///
+/// Mirrors `check_exprs_structurally_equal`, which never enables the argument pun equivalence.
+///
+/// ## Params
+/// - [a]: Arena of the first expression.
+/// - [ia]: Interner of the first expression.
+/// - [ea]: First expression.
+/// - [b]: Arena of the second expression.
+/// - [ib]: Interner of the second expression.
+/// - [eb]: Second expression.
+///
+/// ## Returns
+/// `#ok`, or `#err` with the first mismatch.
+check_exprs_structurally_equal(
+  a: AstArena,
+  ia: StringInterner,
+  ea: ExprId,
+  b: AstArena,
+  ib: StringInterner,
+  eb: ExprId,
+) -> #ok | #err(AstMismatch) = ctx_run(ctx_new(a, ia, b, ib), [#expr((ea, eb))]);

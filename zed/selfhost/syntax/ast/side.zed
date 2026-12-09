@@ -1,0 +1,437 @@
+//! Handle-keyed side tables of the AST arena: import pins, grammars, array dims, arrow upper domains,
+//! any-tuple and any-payload marks, type bounds and facets, sort directions and parameter patterns.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/mod.rs
+//!
+//! Rust keeps each table as a sorted vector and inserts with `insert_sorted_kv` / `insert_sorted_id`, which
+//! shift the tail with `Vec::insert` (`$O(n)$` per out-of-order key). Zed keeps each table as a map or set
+//! keyed by the handle (or the handle tuple), so every setter and getter here is `$O(1)$` expected. Both
+//! sides overwrite the value of an existing key and leave the table otherwise unchanged, so the observable
+//! contents are the same.
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{SortDir};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
+
+import syntax.ast.ty_pat.{ShapeDim, TypeBound, TypeFacet};
+
+/// Associates a custom import pin annotation name (e.g. `@blake3(...)`) with an import declaration without
+/// altering the `#import` node.
+///
+/// Mirrors `AstArena::set_import_pin_annot`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Import declaration handle.
+/// - [annot]: Annotation name.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_import_pin_annot(a: AstArena, id: DeclId, annot: SymId) -> AstArena = a with {
+  import_pin_annots = a.import_pin_annots.set(id, annot),
+};
+
+/// Returns the preserved import pin annotation name of an import declaration.
+///
+/// Mirrors `AstArena::import_pin_annot`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Import declaration handle.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_import_pin_annot(a: AstArena, id: DeclId) -> SymId | #none = a.import_pin_annots.get(id)
+  else #notFound -> #none;
+
+/// Associates a normalized `L20` `struct Name grammar { GAlt }` body with a struct declaration.
+///
+/// Mirrors `AstArena::set_struct_grammar`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Struct declaration handle.
+/// - [body]: Normalized grammar body.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_struct_grammar(a: AstArena, id: DeclId, body: SymId) -> AstArena = a with {
+  struct_grammars = a.struct_grammars.set(id, body),
+};
+
+/// Returns the normalized `struct Name grammar { GAlt }` body of a struct declaration.
+///
+/// Mirrors `AstArena::struct_grammar`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Struct declaration handle.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_struct_grammar(a: AstArena, id: DeclId) -> SymId | #none = a.struct_grammars.get(id)
+  else #notFound -> #none;
+
+/// Associates a normalized `L20` `T matching grammar { GAlt }` body with a type node.
+///
+/// Mirrors `AstArena::set_type_matching_grammar`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Type handle.
+/// - [body]: Normalized grammar body.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_type_matching_grammar(a: AstArena, id: TypeId, body: SymId) -> AstArena = a with {
+  type_matching_grammars = a.type_matching_grammars.set(id, body),
+};
+
+/// Returns the normalized `T matching grammar { GAlt }` body of a type node.
+///
+/// Mirrors `AstArena::type_matching_grammar`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_type_matching_grammar(a: AstArena, id: TypeId) -> SymId | #none = a.type_matching_grammars.get(id)
+  else #notFound -> #none;
+
+/// Attaches fixed-shape dimension specifiers (`[T; N, ...]`) to an `#array` type node.
+///
+/// Mirrors `AstArena::set_array_type_dims`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Array type handle.
+/// - [dims]: Dimension specifiers.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_array_type_dims(a: AstArena, id: TypeId, dims: [ShapeDim]) -> AstArena = a with {
+  array_type_dims = a.array_type_dims.set(id, dims),
+};
+
+/// Returns the fixed-shape dimension specifiers of an `#array` type node.
+///
+/// Mirrors `AstArena::array_type_dims`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Array type handle.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_array_type_dims(a: AstArena, id: TypeId) -> [ShapeDim] | #none = a.array_type_dims.get(id)
+  else #notFound -> #none;
+
+/// Attaches the upper domain type `U` of a ranged arrow `L .. U -> R` to an `#arrow` type node.
+///
+/// Mirrors `AstArena::set_arrow_domain_upper`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Arrow type handle.
+/// - [upper]: Upper domain type.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_arrow_domain_upper(a: AstArena, id: TypeId, upper: TypeId) -> AstArena = a with {
+  arrow_domain_upper = a.arrow_domain_upper.set(id, upper),
+};
+
+/// Returns the upper domain type `U` of a ranged arrow `L .. U -> R`.
+///
+/// Mirrors `AstArena::arrow_domain_upper`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Arrow type handle.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_arrow_domain_upper(a: AstArena, id: TypeId) -> TypeId | #none = a.arrow_domain_upper.get(id)
+  else #notFound -> #none;
+
+/// Marks an `#tuple` type node as the open any-tuple type `(..)`.
+///
+/// Mirrors `AstArena::mark_any_tuple_type`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Tuple type handle.
+///
+/// ## Returns
+/// The arena with [id] marked; marking twice changes nothing.
+arena_mark_any_tuple_type(a: AstArena, id: TypeId) -> AstArena = a with {
+  any_tuple_types = a.any_tuple_types.insert(id),
+};
+
+/// Reports whether a type node is the open any-tuple type `(..)`.
+///
+/// Mirrors `AstArena::is_any_tuple_type`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Tuple type handle.
+///
+/// ## Returns
+/// `true` when [id] is marked.
+arena_is_any_tuple_type(a: AstArena, id: TypeId) -> bool = a.any_tuple_types.contains(id);
+
+/// Marks an `#atomApply` type node as the wildcard-payload atom type `#tag(..)`.
+///
+/// Mirrors `AstArena::mark_any_payload_atom`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Atom type handle.
+///
+/// ## Returns
+/// The arena with [id] marked; marking twice changes nothing.
+arena_mark_any_payload_atom(a: AstArena, id: TypeId) -> AstArena = a with {
+  any_payload_atoms = a.any_payload_atoms.insert(id),
+};
+
+/// Reports whether a type node is a wildcard-payload atom type `#tag(..)`.
+///
+/// Mirrors `AstArena::is_any_payload_atom`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Atom type handle.
+///
+/// ## Returns
+/// `true` when [id] is marked.
+arena_is_any_payload_atom(a: AstArena, id: TypeId) -> bool = a.any_payload_atoms.contains(id);
+
+/// Attaches `TypeBounds` (`for A in U, ...`) to a type node.
+///
+/// Mirrors `AstArena::set_type_bounds`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Type handle.
+/// - [bounds]: Bounds in source order.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_type_bounds(a: AstArena, id: TypeId, bounds: [TypeBound]) -> AstArena = a with {
+  type_bounds = a.type_bounds.set(id, bounds),
+};
+
+/// Returns the `TypeBounds` (`for A in U, ...`) attached to a type node.
+///
+/// Mirrors `AstArena::type_bounds`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_type_bounds(a: AstArena, id: TypeId) -> [TypeBound] | #none = a.type_bounds.get(id)
+  else #notFound -> #none;
+
+/// Attaches `TypeFacet` clauses (`with facet(...)`) to a type node.
+///
+/// Mirrors `AstArena::set_type_facets`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Type handle.
+/// - [facets]: Facet clauses in source order.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_type_facets(a: AstArena, id: TypeId, facets: [TypeFacet]) -> AstArena = a with {
+  type_facets = a.type_facets.set(id, facets),
+};
+
+/// Returns the `TypeFacet` clauses (`with facet(...)`) attached to a type node.
+///
+/// Mirrors `AstArena::type_facets`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_type_facets(a: AstArena, id: TypeId) -> [TypeFacet] | #none = a.type_facets.get(id)
+  else #notFound -> #none;
+
+/// Attaches a sort direction (`asc` / `desc`) to one argument of a call expression.
+///
+/// Mirrors `AstArena::set_call_arg_sort_dir`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [expr]: Call expression handle.
+/// - [arg_idx]: Argument index.
+/// - [dir]: Sort direction.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_call_arg_sort_dir(a: AstArena, expr: ExprId, arg_idx: int, dir: SortDir) -> AstArena = a with {
+  call_arg_sort_dirs = a.call_arg_sort_dirs.set((expr, arg_idx), dir),
+};
+
+/// Returns the sort direction attached to one argument of a call expression.
+///
+/// Mirrors `AstArena::call_arg_sort_dir`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [expr]: Call expression handle.
+/// - [arg_idx]: Argument index.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_call_arg_sort_dir(a: AstArena, expr: ExprId, arg_idx: int) -> SortDir
+  | #none = a.call_arg_sort_dirs.get((expr, arg_idx)) else #notFound -> #none;
+
+/// Attaches a sort direction (`asc` / `desc`) to one argument of one annotation on a declaration.
+///
+/// Mirrors `AstArena::set_annot_arg_sort_dir`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [decl]: Declaration handle.
+/// - [annot_idx]: Annotation index.
+/// - [arg_idx]: Argument index.
+/// - [dir]: Sort direction.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_annot_arg_sort_dir(
+  a: AstArena,
+  decl: DeclId,
+  annot_idx: int,
+  arg_idx: int,
+  dir: SortDir,
+) -> AstArena = a with { annot_arg_sort_dirs = a.annot_arg_sort_dirs.set((decl, annot_idx, arg_idx), dir) };
+
+/// Returns the sort direction attached to one argument of one annotation on a declaration.
+///
+/// Mirrors `AstArena::annot_arg_sort_dir`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [decl]: Declaration handle.
+/// - [annot_idx]: Annotation index.
+/// - [arg_idx]: Argument index.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_annot_arg_sort_dir(a: AstArena, decl: DeclId, annot_idx: int, arg_idx: int) -> SortDir
+  | #none = a.annot_arg_sort_dirs.get((decl, annot_idx, arg_idx)) else #notFound -> #none;
+
+/// Attaches a sort direction (`asc` / `desc`) to one argument of one annotation on an expression.
+///
+/// Mirrors `AstArena::set_annot_expr_arg_sort_dir`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [expr]: Annotated expression handle.
+/// - [annot_idx]: Annotation index.
+/// - [arg_idx]: Argument index.
+/// - [dir]: Sort direction.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_annot_expr_arg_sort_dir(
+  a: AstArena,
+  expr: ExprId,
+  annot_idx: int,
+  arg_idx: int,
+  dir: SortDir,
+) -> AstArena = a with {
+  annot_expr_arg_sort_dirs = a.annot_expr_arg_sort_dirs.set((expr, annot_idx, arg_idx), dir),
+};
+
+/// Returns the sort direction attached to one argument of one annotation on an expression.
+///
+/// Mirrors `AstArena::annot_expr_arg_sort_dir`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [expr]: Annotated expression handle.
+/// - [annot_idx]: Annotation index.
+/// - [arg_idx]: Argument index.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_annot_expr_arg_sort_dir(a: AstArena, expr: ExprId, annot_idx: int, arg_idx: int) -> SortDir
+  | #none = a.annot_expr_arg_sort_dirs.get((expr, annot_idx, arg_idx)) else #notFound -> #none;
+
+/// Attaches a tuple-destructuring parameter pattern to one parameter of a lambda expression.
+///
+/// Mirrors `AstArena::set_expr_param_pat`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [expr]: Lambda expression handle.
+/// - [param_idx]: Parameter index.
+/// - [pat]: Destructuring pattern handle.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_expr_param_pat(a: AstArena, expr: ExprId, param_idx: int, pat: PatId) -> AstArena = a with {
+  expr_param_pats = a.expr_param_pats.set((expr, param_idx), pat),
+};
+
+/// Returns the tuple-destructuring parameter pattern of one parameter of a lambda expression.
+///
+/// Mirrors `AstArena::expr_param_pat`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [expr]: Lambda expression handle.
+/// - [param_idx]: Parameter index.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_expr_param_pat(a: AstArena, expr: ExprId, param_idx: int) -> PatId | #none = a.expr_param_pats.get(
+  (expr, param_idx),
+)
+  else #notFound -> #none;
+
+/// Attaches a tuple-destructuring parameter pattern to one parameter of a callable declaration.
+///
+/// Mirrors `AstArena::set_decl_param_pat`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [decl]: Callable declaration handle.
+/// - [param_idx]: Parameter index.
+/// - [pat]: Destructuring pattern handle.
+///
+/// ## Returns
+/// The arena with the entry recorded, replacing any earlier value for the same key.
+arena_set_decl_param_pat(a: AstArena, decl: DeclId, param_idx: int, pat: PatId) -> AstArena = a with {
+  decl_param_pats = a.decl_param_pats.set((decl, param_idx), pat),
+};
+
+/// Returns the tuple-destructuring parameter pattern of one parameter of a callable declaration.
+///
+/// Mirrors `AstArena::decl_param_pat`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [decl]: Callable declaration handle.
+/// - [param_idx]: Parameter index.
+///
+/// ## Returns
+/// The recorded value, or `#none` when no entry exists.
+arena_decl_param_pat(a: AstArena, decl: DeclId, param_idx: int) -> PatId | #none = a.decl_param_pats.get(
+  (decl, param_idx),
+)
+  else #notFound -> #none;

@@ -1,0 +1,106 @@
+//! Block statement union, push targets and the small records shared by statements and declarations.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/decl.rs
+//!
+//! The Rust field `local` (the `local` modifier flag) is named `is_local` in every payload record, because
+//! `local` is a field modifier keyword in Zed struct declarations. The declaration union itself lives in
+//! `syntax.ast.decl_item`.
+
+import intern.interner.{SymId};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+/// Push target `m.stdout`, `main::out`, or keyed `x'[i + 1]` and `moves[t][p]`.
+///
+/// Mirrors `zed_syntax::PushTarget`.
+///
+/// ## Fields
+/// - [path]: Dotted path segments (`m`, `stdout`).
+/// - [port]: Optional `::port` suffix.
+/// - [keys]: Optional chained `[key]` expressions.
+struct PushTarget { path: [SymId], port: SymId | #none, keys: [ExprId] }
+
+/// Payload of `#bind` in [Stmt]: a local binding `[local] x = e;` or `a, b = e;`.
+///
+/// Mirrors `Stmt::Bind`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [targets]: Bound targets.
+/// - [ty]: Optional declared type.
+/// - [value]: Initializer expression.
+struct StmtBind { is_local: bool, targets: [BindTarget], ty: TypeId | #none, value: ExprId }
+
+/// Payload of `#initial` in [Stmt]: a loop boundary initializer
+/// `initial target = value [with carryForward];`.
+///
+/// Mirrors `Stmt::Initial`.
+///
+/// ## Fields
+/// - [target]: Initialized target.
+/// - [value]: Sentinel or boundary value expression.
+/// - [carry_forward]: `true` when `with carryForward` is attached.
+struct StmtInitial { target: InitTarget, value: ExprId, carry_forward: bool }
+
+/// Payload of `#indexedDef` in [Stmt]: an indexed family definition `a[i in 0..<n] = expr [with ...];`.
+///
+/// Mirrors `Stmt::IndexedDef`.
+///
+/// ## Fields
+/// - [name]: Defined family name.
+/// - [keys]: One or more bracketed index keys.
+/// - [value]: Element expression.
+/// - [boundaries]: Optional `with` boundary items.
+struct StmtIndexedDef { name: SymId, keys: [IndexKey], value: ExprId, boundaries: [BoundaryItem] }
+
+/// Payload of `#push` in [Stmt]: a port or generation push `m.stdout <- expr;` or `x'[i + 1] <- expr;`.
+///
+/// Mirrors `Stmt::Push`.
+///
+/// ## Fields
+/// - [target]: Output port or keyed push target.
+/// - [value]: Pushed value.
+struct StmtPush { target: PushTarget, value: ExprId }
+
+/// Payload of `#emit` in [Stmt]: an emission `emit expr;` or `emit port <- expr;`.
+///
+/// Mirrors `Stmt::Emit`.
+///
+/// ## Fields
+/// - [target]: Optional output port target (`#none` for bare `emit expr;`).
+/// - [value]: Emitted value expression.
+struct StmtEmit { target: PushTarget | #none, value: ExprId }
+
+/// Statement inside a block `{ ... }`.
+///
+/// Mirrors `zed_syntax::Stmt`.
+///
+/// ## Variants
+/// - `#bind`: Local binding ([StmtBind]).
+/// - `#initial`: Loop boundary initializer ([StmtInitial]).
+/// - `#while`: Pre-step guard `while cond;`.
+/// - `#until`: Post-step guard `until cond;`.
+/// - `#break`: Checkpoint `break;`.
+/// - `#indexedDef`: Indexed family definition ([StmtIndexedDef]).
+/// - `#return`: Explicit `return e1, e2;`.
+/// - `#push`: Push ([StmtPush]).
+/// - `#emit`: Emission ([StmtEmit]).
+/// - `#expr`: Expression statement `expr;`.
+/// - `#decl`: Nested declaration inside a block.
+/// - `#error`: Recovery node emitted when a statement fails to parse.
+type Stmt = #bind(StmtBind)
+  | #initial(StmtInitial)
+  | #while(ExprId)
+  | #until(ExprId)
+  | #break
+  | #indexedDef(StmtIndexedDef)
+  | #return([ExprId])
+  | #push(StmtPush)
+  | #emit(StmtEmit)
+  | #expr(ExprId)
+  | #decl(DeclId)
+  | #error;

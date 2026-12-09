@@ -1,0 +1,286 @@
+//! Structural equality of control-flow and compound expressions: blocks, lambdas, `if`, `else`, `match`,
+//! `with`, `with` facets, `without`, `for` and `loop`.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq/expr_ctrl.rs
+//!
+//! [ctx_step_expr_ctrl] is the last fallback chain of the expression match in `syntax.ast_eq.expr`. It calls
+//! the leaf helpers of `decl_push.zed`, `expr_push.zed`, `stmt.zed` and `decl_spec.zed`, none of which
+//! imports this module, so the import graph stays acyclic.
+//!
+//! Push order is exactly the Rust order, and each helper is linear in the lengths of the lists it compares.
+
+import syntax.ast.dot_assign_arena.{arena_if_style};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{ElseArm, FieldUpdate, MatchArm};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import syntax.ast_eq.ctx.{
+  EqCtx,
+  EqTask,
+  ctx_opt_sym_eq,
+  ctx_push_opt_expr,
+  ctx_push_opt_pat,
+  ctx_sym_eq,
+  ctx_sym_slice_eq,
+};
+
+import syntax.ast_eq.decl_push.{ctx_push_expr_params};
+
+import syntax.ast_eq.decl_spec.{ctx_step_expr_without};
+
+import syntax.ast_eq.expr_push.{ctx_push_expr_call_args};
+
+import syntax.ast_eq.stmt.{ctx_push_bind_targets};
+
+/// Pushes the statement pairs of two blocks of equal length.
+///
+/// Mirrors the `for (&a, &b) in s1.iter().zip(s2)` loop of the block arm of `EqCtx::step_expr_ctrl`.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [s1]: Statements of the first block.
+/// - [s2]: Statements of the second block; the caller has checked the lengths are equal.
+///
+/// ## Returns
+/// The stack with every statement pair pushed in order.
+local push_stmt_pairs(w: [EqTask], s1: [StmtId], s2: [StmtId]) -> [EqTask] = loop i {
+  initial .work = w;
+  while i < s1.len;
+  // Equal lengths make both reads succeed; the fallback `-1` is never read.
+  work' = work.push(#stmt((s1[i] else #outOfBounds -> -1, s2[i] else #outOfBounds -> -1)));
+}.work;
+
+/// Compares the arms of two `else` expressions.
+///
+/// Mirrors the `as1.iter().zip(as2).all(..)` closure of the `else` arm: each pair pushes its body pair, then
+/// compares the optional patterns.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [as1]: Arms of the first arena.
+/// - [as2]: Arms of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every pattern pair is both absent or both present.
+local push_else_arms(w: [EqTask], as1: [ElseArm], as2: [ElseArm]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair, as `Iterator::all` does.
+    initial .work = w;
+    initial .ok = as1.len == as2.len;
+    while ok && i < as1.len;
+    (work', ok') = match as1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      u -> match as2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        v -> ctx_push_opt_pat(work.push(#expr((u.body, v.body))), u.pat, v.pat),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares one block, lambda, `if` or `else` pair, deferring every other pair to [ctx_step_expr_match_with].
+///
+/// Mirrors `EqCtx::step_expr_ctrl`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Expression of the first arena (the key of its side-table entries).
+/// - [e2]: Expression of the second arena.
+/// - [x]: Node of [e1], if it exists.
+/// - [y]: Node of [e2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+ctx_step_expr_ctrl(c: EqCtx, w: [EqTask], e1: ExprId, e2: ExprId, x: Expr | #none, y: Expr | #none) -> (
+  [EqTask],
+  bool,
+) = match (x, y) {
+  (#block(u), #block(v)) -> {
+    // The tail pair is pushed before the statement pairs, and only when the statement counts match.
+    (w2, tail_ok) = if u.stmts.len == v.stmts.len then ctx_push_opt_expr(w, u.tail, v.tail) else (w, false);
+    if tail_ok then (push_stmt_pairs(w2, u.stmts, v.stmts), true) else (w2, false)
+  },
+  (#lambda(u), #lambda(v)) -> ctx_push_expr_params(
+    c,
+    w.push(#expr((u.body, v.body))),
+    e1,
+    u.params,
+    e2,
+    v.params,
+  ),
+  (#if(u), #if(v)) -> {
+    // Condition and then-branch pairs first; the if-style side table and the else branch follow.
+    pushed = w.push(#expr((u.cond, v.cond))).push(#expr((u.then_branch, v.then_branch)));
+    if arena_if_style(c.a, e1) == arena_if_style(c.b, e2) then ctx_push_opt_expr(
+      pushed,
+      u.else_branch,
+      v.else_branch,
+    ) else (pushed, false)
+  },
+  (#else(u), #else(v)) -> push_else_arms(w.push(#expr((u.expr, v.expr))), u.arms, v.arms),
+  _ -> ctx_step_expr_match_with(c, w, e1, e2, x, y),
+};
+
+/// Compares the arms of two `match` expressions.
+///
+/// Mirrors the `as1.iter().zip(as2).all(..)` closure of the `match` arm: each pair pushes its pattern pair
+/// and body pair, then compares the optional guards.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [as1]: Arms of the first arena.
+/// - [as2]: Arms of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every guard pair is both absent or both present.
+local push_match_arms(w: [EqTask], as1: [MatchArm], as2: [MatchArm]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+    initial .work = w;
+    initial .ok = as1.len == as2.len;
+    while ok && i < as1.len;
+    (work', ok') = match as1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      u -> match as2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        v -> ctx_push_opt_expr(
+          work.push(#pat((u.pat, v.pat))).push(#expr((u.body, v.body))),
+          u.guard,
+          v.guard,
+        ),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares the field updates of two `with` expressions.
+///
+/// Mirrors the `u1.iter().zip(u2).all(..)` closure of the `with` arm: each pair pushes its value pair, then
+/// compares the field paths.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [u1]: Updates of the first arena.
+/// - [u2]: Updates of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every pair has equal paths.
+local ctx_push_field_updates(c: EqCtx, w: [EqTask], u1: [FieldUpdate], u2: [FieldUpdate]) -> (
+  [EqTask],
+  bool,
+) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+    initial .work = w;
+    initial .ok = u1.len == u2.len;
+    while ok && i < u1.len;
+    (work', ok') = match u1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      f1 -> match u2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        f2 -> (work.push(#expr((f1.value, f2.value))), ctx_sym_slice_eq(c, f1.path, f2.path)),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares one `match`, `with`, `with` facet or `without` pair, deferring every other pair to
+/// [ctx_step_expr_loops].
+///
+/// Mirrors `EqCtx::step_expr_match_with`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Expression of the first arena (the key of its argument sort directions).
+/// - [e2]: Expression of the second arena.
+/// - [x]: Node of [e1], if it exists.
+/// - [y]: Node of [e2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_expr_match_with(
+  c: EqCtx,
+  w: [EqTask],
+  e1: ExprId,
+  e2: ExprId,
+  x: Expr | #none,
+  y: Expr | #none,
+) -> ([EqTask], bool) = match (x, y) {
+  (#match(u), #match(v)) -> push_match_arms(w.push(#expr((u.scrutinee, v.scrutinee))), u.arms, v.arms),
+  (#with(u), #with(v)) -> ctx_push_field_updates(c, w.push(#expr((u.base, v.base))), u.updates, v.updates),
+  (#withFacet(u), #withFacet(v)) -> {
+    // The base pair is pushed before the facet name and arguments are compared.
+    pushed = w.push(#expr((u.base, v.base)));
+    if ctx_sym_eq(c, u.facet, v.facet) then ctx_push_expr_call_args(c, pushed, e1, u.args, e2, v.args) else (
+      pushed,
+      false,
+    )
+  },
+  (#without(_), #without(_)) -> ctx_step_expr_without(c, w, e1, e2, x, y),
+  _ -> ctx_step_expr_loops(c, w, x, y),
+};
+
+/// Compares the generators of two `for` expressions.
+///
+/// Mirrors the `g1.iter().zip(g2).all(..)` closure of the `for` arm: each pair pushes its iterator pair, then
+/// compares the binders.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [g1]: Generators of the first arena.
+/// - [g2]: Generators of the second arena; the caller has checked the lengths are equal.
+///
+/// ## Returns
+/// The updated stack and `true` iff every pair has equal binders.
+local ctx_push_for_gens(c: EqCtx, w: [EqTask], g1: [ForGen], g2: [ForGen]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+    initial .work = w;
+    initial .ok = true;
+    while ok && i < g1.len;
+    (work', ok') = match g1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      u -> match g2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        v -> (work.push(#expr((u.iter, v.iter))), ctx_push_bind_targets(c, u.binders, v.binders)),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares one `for` or `loop` pair; any other pair is unequal.
+///
+/// Mirrors `EqCtx::step_expr_loops`, the last fallback of the expression match. Two recovery nodes, a missing
+/// node, or two nodes of different variants all end here as unequal.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [x]: Expression of the first arena, if it exists.
+/// - [y]: Expression of the second arena, if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_expr_loops(c: EqCtx, w: [EqTask], x: Expr | #none, y: Expr | #none) -> (
+  [EqTask],
+  bool,
+) = match (x, y) {
+  (#for(u), #for(v)) -> {
+    // The body pair is pushed first, then the guard pair, then the generators when their counts match.
+    (w2, guard_ok) = ctx_push_opt_expr(w.push(#expr((u.body, v.body))), u.guard, v.guard);
+    if guard_ok && u.gens.len == v.gens.len then ctx_push_for_gens(c, w2, u.gens, v.gens) else (w2, false)
+  },
+  (#loop(u), #loop(v)) -> (w.push(#expr((u.body, v.body))), ctx_opt_sym_eq(c, u.step_var, v.step_var)),
+  _ -> (w, false),
+};

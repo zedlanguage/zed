@@ -1,0 +1,484 @@
+//! Primary type expressions, type argument lists, and paths (`zed/selfhost/syntax/parser/ty_primary.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/ty.rs
+//!
+//! Holds `parse_type_primary`, `parse_signed_lit_type`, `parse_tuple_or_group_type`, `parse_record_type`,
+//! `parse_type_arg_list`, and `parse_path` of `parser/ty.rs`, split out of `syntax.parser.ty` to keep each
+//! file under the size limit. `syntax.parser.ty` imports this file, so the calls back into `parse_type` go
+//! through [ParseHooks]. Each type is parsed in time linear in its tokens plus the callees' cost.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.token.{Token, TokenKind};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.ast.{arena_alloc_type};
+
+import syntax.ast.ids.{TypeId};
+
+import syntax.ast.ty_pat.{
+  Type,
+  TypeApply,
+  TypeArg,
+  TypeAtomApply,
+  TypeField,
+  TypeLitFloat,
+  TypeLitInt,
+  TypeLitRat,
+};
+
+import syntax.ast.side.{arena_mark_any_payload_atom, arena_mark_any_tuple_type};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  error_unexpected,
+  expect,
+  expect_close,
+  expect_ident,
+  intern_span,
+  peek,
+  peek_at,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
+
+/// Allocates a type node in the parser's arena.
+///
+/// Mirrors the Rust calls `self.arena.alloc_type(node, span)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Type node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The parser with the extended arena, and the new handle.
+ty_alloc(p: Parser, node: Type, span: Span) -> (Parser, TypeId) {
+  (arena, id) = arena_alloc_type(p.arena, node, span);
+  (p with { arena = arena }, id)
+}
+
+/// Reports whether an optional token is present.
+///
+/// Mirrors the Rust `Option<Token>::is_some` tests on `eat` and `expect` results.
+///
+/// ## Params
+/// - [t]: Token, or `#none`.
+///
+/// ## Returns
+/// `true` iff [t] is a token.
+ty_has_tok(t: Token | #none) -> bool = match t { #none -> false, _tok -> true };
+
+/// Reports whether a token kind is an identifier.
+///
+/// Mirrors the Rust tests `matches!(kind, TokenKind::Ident(_))`.
+///
+/// ## Params
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// `true` iff [kind] is `#ident`.
+ty_is_ident(kind: TokenKind) -> bool = match kind { #ident(_s) -> true, _ -> false };
+
+/// Consumes a one-token type and allocates its node at the token's span.
+///
+/// Mirrors the `self.bump(); self.arena.alloc_type(node, tok.span)` arms of `parse_type_primary`.
+///
+/// ## Params
+/// - [p]: Parser state at the token.
+/// - [node]: Node for the token.
+/// - [tok]: The token.
+///
+/// ## Returns
+/// The parser after the token and the node.
+ty_bump_alloc(p: Parser, node: Type, tok: Token) -> (Parser, TypeId) {
+  (p1, _tok) = bump(p);
+  ty_alloc(p1, node, tok.span)
+}
+
+/// Parses a primary type: `_`, atoms, paths and applications, literal types, arrays, tuples, groups, and
+/// records.
+///
+/// Mirrors `Parser::parse_type_primary`. Any other token records `expected type` and yields an `#error` node
+/// without consuming the token.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the type.
+parse_type_primary(p: Parser, h: ParseHooks) -> (Parser, TypeId) {
+  tok = current(p);
+  f_array = h.expr.parse_array_type;
+  match tok.kind {
+    #underscore -> ty_bump_alloc(p, #infer, tok),
+    #wildAtom -> ty_bump_alloc(p, #anyAtom, tok),
+    #atom(name) -> parse_atom_type(p, h, tok, name),
+    #ident(_s) -> {
+      (p1, path) = parse_path(p, h);
+      if at(p1, #lParen) {
+        (p2, args) = parse_type_arg_list(p1, h);
+        ty_alloc(p2, #apply(TypeApply(path:, args:)), tok.span.merge(prev_span(p2)))
+      } else { ty_alloc(p1, #name(path), tok.span.merge(prev_span(p1))) }
+    },
+    #kw(#true) -> ty_bump_alloc(p, #litBool(true), tok),
+    #kw(#false) -> ty_bump_alloc(p, #litBool(false), tok),
+    #stringLit -> {
+      (p1, _tok) = bump(p);
+      f_validate = h.expr.validate_string_interpolations;
+      p2 = f_validate(p1, h, tok.span);
+      (p3, sym) = intern_span(p2, tok.span);
+      ty_alloc(p3, #litString(sym), tok.span)
+    },
+    #minus -> parse_signed_lit_type(p),
+    #intLit -> parse_signed_lit_type(p),
+    #ratLit -> parse_signed_lit_type(p),
+    #floatLit -> parse_signed_lit_type(p),
+    #lBracket -> f_array(p, h, tok.span),
+    #lParen -> parse_tuple_or_group_type(p, h),
+    #lBrace -> parse_record_type(p, h),
+    _ -> ty_alloc(error_unexpected(p, "type", tok), #error, tok.span),
+  }
+}
+
+/// Parses an atom type `#tag`, a payload atom type `#tag(T, ...)`, or the wildcard-payload form `#tag(..)`.
+///
+/// Mirrors the `TokenKind::Atom` arm of `Parser::parse_type_primary`. The `#tag(..)` node is an `#atomApply`
+/// with no arguments that is marked in the arena.
+///
+/// ## Params
+/// - [p]: Parser state at the atom.
+/// - [h]: Hook record.
+/// - [tok]: The atom token.
+/// - [name]: The atom's symbol.
+///
+/// ## Returns
+/// The parser and the type.
+parse_atom_type(p: Parser, h: ParseHooks, tok: Token, name: SymId) -> (Parser, TypeId) {
+  (p1, _atom) = bump(p);
+  any_payload = tok_kind_eq(peek_at(p1, 1), #dotDot) && tok_kind_eq(peek_at(p1, 2), #rParen);
+  if !at(p1, #lParen) { ty_alloc(p1, #atom(name), tok.span) } else if any_payload {
+    (p2, _open) = bump(p1);
+    (p3, _dots) = bump(p2);
+    (p4, _close) = bump(p3);
+    (p5, id) = ty_alloc(p4, #atomApply(TypeAtomApply(name:, args: [])), tok.span.merge(prev_span(p4)));
+    (p5 with { arena = arena_mark_any_payload_atom(p5.arena, id) }, id)
+  } else {
+    (p2, args) = parse_type_arg_list(p1, h);
+    ty_alloc(p2, #atomApply(TypeAtomApply(name:, args:)), tok.span.merge(prev_span(p2)))
+  }
+}
+
+/// Parses a numeric literal type with an optional leading `-`.
+///
+/// Mirrors `Parser::parse_signed_lit_type`. A `-` without a numeric literal after it records
+/// `expected numeric literal in type` and yields an `#error` node spanning the `-`.
+///
+/// ## Params
+/// - [p]: Parser state at `-` or the literal.
+///
+/// ## Returns
+/// The parser and the `#litInt`, `#litRat`, `#litFloat`, or `#error` node.
+parse_signed_lit_type(p: Parser) -> (Parser, TypeId) {
+  start = current(p).span;
+  (p1, minus) = eat(p, #minus);
+  neg = ty_has_tok(minus);
+  tok = current(p1);
+  (p2, node) = signed_lit_node(p1, tok, neg);
+  ty_alloc(p2, node, start.merge(prev_span(p2)))
+}
+
+/// Consumes the literal of a signed literal type and builds its node.
+///
+/// Mirrors the inner `match tok.kind` of `Parser::parse_signed_lit_type`.
+///
+/// ## Params
+/// - [p]: Parser state at the literal.
+/// - [tok]: Current token.
+/// - [neg]: `true` when a `-` preceded the literal.
+///
+/// ## Returns
+/// The parser and the node; `#error` after recording an error when [tok] is not a numeric literal.
+signed_lit_node(p: Parser, tok: Token, neg: bool) -> (Parser, Type) = match tok.kind {
+  #intLit -> {
+    (p1, _tok) = bump(p);
+    (p2, text) = intern_span(p1, tok.span);
+    (p2, #litInt(TypeLitInt(neg:, text:)))
+  },
+  #ratLit -> {
+    (p1, _tok) = bump(p);
+    (p2, text) = intern_span(p1, tok.span);
+    (p2, #litRat(TypeLitRat(neg:, text:)))
+  },
+  #floatLit -> {
+    (p1, _tok) = bump(p);
+    (p2, text) = intern_span(p1, tok.span);
+    (p2, #litFloat(TypeLitFloat(neg:, text:)))
+  },
+  _ -> (error_unexpected(p, "numeric literal in type", tok), #error),
+};
+
+/// Parses `()`, `(..)`, a `(name: T where ...)` refinement, a group `(T)`, or a tuple type `(A, B, ...)`.
+///
+/// Mirrors `Parser::parse_tuple_or_group_type`. `(..)` is an empty `#tuple` marked in the arena as the open
+/// any-tuple type. A single type without a separator is returned as is.
+///
+/// ## Params
+/// - [p]: Parser state at `(`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the type.
+parse_tuple_or_group_type(p: Parser, h: ParseHooks) -> (Parser, TypeId) {
+  (p1, open) = bump(p);
+  start = open.span;
+  (p2, close) = eat(p1, #rParen);
+  if ty_has_tok(close) { ty_alloc(p2, #tuple([]), start.merge(prev_span(p2))) } else {
+    (p3, dots) = eat(p2, #dotDot);
+    if ty_has_tok(dots) {
+      (p4, _close) = expect_close(p3, "(", start, #rParen);
+      (p5, id) = ty_alloc(p4, #tuple([]), start.merge(prev_span(p4)));
+      (p5 with { arena = arena_mark_any_tuple_type(p5.arena, id) }, id)
+    } else if ty_is_ident(peek(p3)) && tok_kind_eq(peek_at(p3, 1), #colon) {
+      f_where = h.expr.parse_paren_where_type;
+      f_where(p3, h, start)
+    } else { parse_group_items(p3, h, start) }
+  }
+}
+
+/// Parses the items of a parenthesized group or tuple type after `(`.
+///
+/// Mirrors the tail of `Parser::parse_tuple_or_group_type` after the `(name:` check.
+///
+/// ## Params
+/// - [p]: Parser state at the first item.
+/// - [h]: Hook record (`parse_type`).
+/// - [start]: Span of `(`.
+///
+/// ## Returns
+/// The parser and either the single parenthesized type or the `#tuple` node.
+parse_group_items(p: Parser, h: ParseHooks, start: Span) -> (Parser, TypeId) {
+  f_type = h.expr.parse_type;
+  err_before = p.errors.len;
+  (p1, first) = f_type(p, h);
+  (p2, is_tuple) = finish_delim_item(p1, #rParen, err_before, "`,` or `)`");
+  if is_tuple {
+    // Read further items until `)`, end of input, or a separator failure.
+    r = loop {
+      initial .q: Parser = p2;
+      initial .items: [TypeId] = [first];
+      initial .go: bool = true;
+      while go && !at(q, #rParen) && !at_eof(q);
+      item_err = q.errors.len;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q1_item = f_type(q, h);
+      (q1, item) = q1_item;
+      q2_cont = finish_delim_item(q1, #rParen, item_err, "`,` or `)`");
+      (q2, cont) = q2_cont;
+      q' = q2;
+      items' = items.push(item);
+      go' = cont;
+    };
+    (p3, _close) = expect_close(r.q, "(", start, #rParen);
+    ty_alloc(p3, #tuple(r.items), start.merge(prev_span(p3)))
+  } else {
+    (p3, _close) = expect_close(p2, "(", start, #rParen);
+    (p3, first)
+  }
+}
+
+/// Parses a record type `{ name: T, ... }` or the open record type `{..}`.
+///
+/// Mirrors `Parser::parse_record_type`. `{}` records an error, consumes the `}`, and yields an `#error` node.
+///
+/// ## Params
+/// - [p]: Parser state at `{`.
+/// - [h]: Hook record (`parse_type`).
+///
+/// ## Returns
+/// The parser and the `#record` or `#error` node.
+parse_record_type(p: Parser, h: ParseHooks) -> (Parser, TypeId) {
+  (p1, open) = bump(p);
+  start = open.span;
+  (p2, dots) = eat(p1, #dotDot);
+  if ty_has_tok(dots) {
+    (p3, _close) = expect_close(p2, "{", start, #rBrace);
+    ty_alloc(p3, #record([]), start.merge(prev_span(p3)))
+  } else if at(p2, #rBrace) {
+    p3 = error_unexpected(p2, "record field or `..` (write `{..}` for any record)", current(p2));
+    (p4, _close) = bump(p3);
+    ty_alloc(p4, #error, start.merge(prev_span(p4)))
+  } else {
+    // Read fields until `}`, end of input, or a separator failure.
+    r = loop {
+      initial .q: Parser = p2;
+      initial .fields: [TypeField] = [];
+      initial .go: bool = true;
+      while go && !at(q, #rBrace) && !at_eof(q);
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q1_fields1_cont = parse_record_field(q, h, fields);
+      (q1, fields1, cont) = q1_fields1_cont;
+      q' = q1;
+      fields' = fields1;
+      go' = cont;
+    };
+    (p3, _close) = expect_close(r.q, "{", start, #rBrace);
+    ty_alloc(p3, #record(r.fields), start.merge(prev_span(p3)))
+  }
+}
+
+/// Parses one `name: T` field of a record type and the separator after it.
+///
+/// Mirrors one iteration of the field loop of `Parser::parse_record_type`. A missing name or `:` synchronizes
+/// to the next field without adding one.
+///
+/// ## Params
+/// - [p]: Parser state at the field.
+/// - [h]: Hook record (`parse_type`).
+/// - [fields]: Fields parsed so far.
+///
+/// ## Returns
+/// The parser, the fields, and `true` when the field list continues.
+parse_record_field(p: Parser, h: ParseHooks, fields: [TypeField]) -> (Parser, [TypeField], bool) {
+  err_before = p.errors.len;
+  field_start = current(p).span;
+  (p1, got) = expect_ident(p, "field name");
+  match got {
+    #none -> {
+      (p2, cont) = sync_to_delim_item(p1, #rBrace);
+      (p2, fields, cont)
+    },
+    g -> {
+      (name, _name_span) = g;
+      (p2, colon) = expect(p1, #colon);
+      if !ty_has_tok(colon) {
+        (p3, cont) = sync_to_delim_item(p2, #rBrace);
+        (p3, fields, cont)
+      } else {
+        f_type = h.expr.parse_type;
+        (p3, ty) = f_type(p2, h);
+        span = field_start.merge(prev_span(p3));
+        (p4, cont) = finish_delim_item(p3, #rBrace, err_before, "`,` or `}`");
+        (p4, fields.push(TypeField(name:, ty:, span:)), cont)
+      }
+    },
+  }
+}
+
+/// Parses a type argument list `(T, name: U, ...)`.
+///
+/// Mirrors `Parser::parse_type_arg_list`. An argument is named when an identifier and `:` start it.
+///
+/// ## Params
+/// - [p]: Parser state at `(`.
+/// - [h]: Hook record (`parse_type`).
+///
+/// ## Returns
+/// The parser and the arguments in source order.
+parse_type_arg_list(p: Parser, h: ParseHooks) -> (Parser, [TypeArg]) {
+  (p1, open) = bump(p);
+  f_type = h.expr.parse_type;
+  // Read arguments until `)`, end of input, or a separator failure.
+  r = loop {
+    initial .q: Parser = p1;
+    initial .args: [TypeArg] = [];
+    initial .go: bool = true;
+    while go && !at(q, #rParen) && !at_eof(q);
+    err_before = q.errors.len;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q1_name_named_ok = parse_type_arg_name(q);
+    (q1, name, named_ok) = q1_name_named_ok;
+    if named_ok {
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q2_ty = f_type(q1, h);
+      (q2, ty) = q2_ty;
+      q3_cont = finish_delim_item(q2, #rParen, err_before, "`,` or `)`");
+      (q3, cont) = q3_cont;
+      q' = q3;
+      args' = args.push(TypeArg(name:, ty:));
+      go' = cont;
+    } else {
+      q' = q1;
+      go' = false;
+    };
+  };
+  (p2, _close) = expect_close(r.q, "(", open.span, #rParen);
+  (p2, r.args)
+}
+
+/// Parses the optional `name:` prefix of a type argument.
+///
+/// Mirrors the `name` computation in `Parser::parse_type_arg_list`. The `expect_ident` failure branch cannot
+/// be taken, because the identifier was checked first; it is kept to match Rust.
+///
+/// ## Params
+/// - [p]: Parser state at the argument.
+///
+/// ## Returns
+/// The parser, the name or `#none`, and `false` when the argument list must stop.
+parse_type_arg_name(p: Parser) -> (Parser, SymId | #none, bool) {
+  if !(ty_is_ident(peek(p)) && tok_kind_eq(peek_at(p, 1), #colon)) { (p, #none, true) } else {
+    (p1, got) = expect_ident(p, "type argument name");
+    match got {
+      #none -> (p1, #none, false),
+      g -> {
+        (sym, _sym_span) = g;
+        (p2, _colon) = bump(p1);
+        (p2, sym, true)
+      },
+    }
+  }
+}
+
+/// Parses a dotted path `a.b.c`.
+///
+/// Mirrors `Parser::parse_path`. A missing first identifier records an error and gives an empty path; a `.`
+/// is consumed only when an identifier follows it.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept for the hook field type).
+///
+/// ## Returns
+/// The parser and the path segments.
+parse_path(p: Parser, h: ParseHooks) -> (Parser, [SymId]) {
+  (p1, got) = expect_ident(p, "identifier");
+  match got {
+    #none -> (p1, []),
+    g -> {
+      (first, _first_span) = g;
+      r = loop {
+        initial .q: Parser = p1;
+        initial .path: [SymId] = [first];
+        while at(q, #dot) && ty_is_ident(peek_at(q, 1));
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        q1__dot = bump(q);
+        (q1, _dot) = q1__dot;
+        q2_seg = expect_ident(q1, "path segment");
+        (q2, seg) = q2_seg;
+        q' = q2;
+        path' = match seg {
+          #none -> path,
+          s -> {
+            (sym, _seg_span) = s;
+            path.push(sym)
+          },
+        };
+      };
+      (r.q, r.path)
+    },
+  }
+}

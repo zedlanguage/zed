@@ -1,0 +1,264 @@
+//! Statement scanning of the nested-loop outer-update scanner.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/gen_dot.rs
+//!
+//! These are the `NestedLoopScanner` methods `scan_stmt`, `scan_push_items`, `scan_stmt_decl`,
+//! `record_primed_bind_targets` and `record_primed_push`. Inside a nested `loop` body (the `nested` flag), a
+//! primed binding or push whose base is an unshadowed outer variable is recorded as an outer update. Each
+//! statement costs `$O(\text{targets} + \text{children})$`; an annotation chain costs its length.
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl.{PushTarget, Stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen.{GenVarUpdateKind};
+
+import syntax.ast.gen_dot_state.{
+  NestedLoopScanner,
+  scanner_push_expr,
+  scanner_push_exprs,
+  scanner_push_update,
+  scanner_unshadowed_outer_base,
+};
+
+import syntax.ast.gen_keys.{BoundaryItem};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Scans one statement and queues its children.
+///
+/// Mirrors `NestedLoopScanner::scan_stmt` up to the final reversal, which the caller does with
+/// `scanner_flush`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [id]: Statement handle.
+/// - [nested]: Whether the statement is inside a nested `loop` body.
+///
+/// ## Returns
+/// The updated scanner; unchanged when [id] is missing.
+scanner_scan_stmt(s: NestedLoopScanner, id: StmtId, nested: bool) -> NestedLoopScanner = match arena_stmt(
+  s.arena,
+  id,
+) {
+  #none -> s,
+  stmt -> {
+    span = match arena_stmt_span(s.arena, id) { #none -> span_synthetic(), sp -> sp };
+    scanner_scan_stmt_node(s, id, stmt, span, nested)
+  },
+};
+
+/// Scans one statement node whose span is known.
+///
+/// Mirrors the `match stmt` in `NestedLoopScanner::scan_stmt`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [id]: Statement handle.
+/// - [stmt]: Statement node.
+/// - [span]: Statement span (synthetic when absent).
+/// - [nested]: Whether the statement is inside a nested `loop` body.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_scan_stmt_node(
+  s: NestedLoopScanner,
+  id: StmtId,
+  stmt: Stmt,
+  span: Span,
+  nested: bool,
+) -> NestedLoopScanner = match stmt {
+  #bind(b) -> {
+    // Only bindings inside a nested loop can write an outer variable from there.
+    s2 = if nested then scanner_record_primed_bind_targets(s, b.targets, b.is_local, id, span) else s;
+    scanner_push_expr(s2, b.value, nested)
+  },
+  #push(p) -> scanner_scan_push_items(s, p.target, p.value, id, span, nested),
+  #emit(e) -> match e.target {
+    #none -> scanner_push_expr(s, e.value, nested),
+    t -> scanner_scan_push_items(s, t, e.value, id, span, nested),
+  },
+  // Statements with one value child.
+  #initial(ini) -> scanner_push_expr(s, ini.value, nested),
+  #while(c) -> scanner_push_expr(s, c, nested),
+  #until(c) -> scanner_push_expr(s, c, nested),
+  #expr(e) -> scanner_push_expr(s, e, nested),
+  #return(vals) -> scanner_push_exprs(s, vals, nested),
+  #indexedDef(d) -> scanner_push_boundary_values(scanner_push_expr(s, d.value, nested), d.boundaries, nested),
+  #decl(d) -> scanner_scan_stmt_decl(s, d, id, span, nested),
+  #break -> s,
+  #error -> s,
+};
+
+/// Queues the value of every boundary item.
+///
+/// Mirrors the `for b in boundaries` loops of `scan_stmt` and `scan_stmt_decl`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [boundaries]: Boundary items in source order.
+/// - [nested]: Nested-loop flag passed down to the values.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_boundary_values(
+  s: NestedLoopScanner,
+  boundaries: [BoundaryItem],
+  nested: bool,
+) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < boundaries.len;
+  // Boundary keys are not scanned here, only the values, as in Rust.
+  cur' = match boundaries[i] else #outOfBounds -> #none {
+    #none -> cur,
+    b -> scanner_push_expr(cur, b.value, nested),
+  };
+}.cur;
+
+/// Records a primed push inside a nested loop, then queues the keys and the value.
+///
+/// Mirrors `NestedLoopScanner::scan_push_items`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [target]: Push target.
+/// - [val]: Pushed value.
+/// - [id]: Statement handle.
+/// - [span]: Statement span.
+/// - [n]: Whether the statement is inside a nested `loop` body.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_scan_push_items(
+  s: NestedLoopScanner,
+  target: PushTarget,
+  val: ExprId,
+  id: StmtId,
+  span: Span,
+  n: bool,
+) -> NestedLoopScanner {
+  s2 = if n then scanner_record_primed_push(s, target, id, span) else s;
+  // Keys come before the value in source order.
+  scanner_push_expr(scanner_push_exprs(s2, target.keys, n), val, n)
+}
+
+/// Scans the declaration of a declaration statement, looking through annotations.
+///
+/// Mirrors `NestedLoopScanner::scan_stmt_decl`. Only bindings, pushes, indexed definitions and expression
+/// declarations have children to scan.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [d]: Declaration handle.
+/// - [id]: Statement that holds the declaration.
+/// - [span]: Statement span.
+/// - [nested]: Whether the statement is inside a nested `loop` body.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_scan_stmt_decl(
+  s: NestedLoopScanner,
+  d: DeclId,
+  id: StmtId,
+  span: Span,
+  nested: bool,
+) -> NestedLoopScanner {
+  // Follow the chain of annotation wrappers to the annotated declaration.
+  r = loop {
+    initial .cur = d;
+    initial .done = false;
+    while !done;
+    (cur', done') = match arena_decl(s.arena, cur) {
+      #annotated(an) -> (an.decl, false),
+      _other -> (cur, true),
+    };
+  };
+  match arena_decl(s.arena, r.cur) {
+    #bind(b) -> {
+      s2 = if nested then scanner_record_primed_bind_targets(s, b.targets, b.is_local, id, span) else s;
+      scanner_push_expr(s2, b.value, nested)
+    },
+    #push(p) -> scanner_scan_push_items(s, p.target, p.value, id, span, nested),
+    #indexedDef(ix) -> scanner_push_boundary_values(
+      scanner_push_expr(s, ix.value, nested),
+      ix.boundaries,
+      nested,
+    ),
+    #expr(e) -> scanner_push_expr(s, e, nested),
+    // Every other declaration, and a missing one, has nothing to scan.
+    _other -> s,
+  }
+}
+
+/// Records every named bind target that writes an unshadowed outer variable.
+///
+/// Mirrors `NestedLoopScanner::record_primed_bind_targets`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [targets]: Bind targets in source order.
+/// - [is_local]: Whether the binding is declared `local`.
+/// - [id]: Statement handle.
+/// - [span]: Statement span.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_record_primed_bind_targets(
+  s: NestedLoopScanner,
+  targets: [BindTarget],
+  is_local: bool,
+  id: StmtId,
+  span: Span,
+) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < targets.len;
+  // A wildcard or a name that is not an outer primed write is skipped.
+  cur' = match targets[i] else #outOfBounds -> #wild {
+    #wild -> cur,
+    #name(sym) -> match scanner_unshadowed_outer_base(cur, sym) {
+      #none -> cur,
+      base -> scanner_push_update(cur, sym, base, #primedBind, span, (id, #none, is_local)),
+    },
+  };
+}.cur;
+
+/// Records a one-segment primed push that writes an unshadowed outer variable.
+///
+/// Mirrors `NestedLoopScanner::record_primed_push`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [target]: Push target.
+/// - [id]: Statement handle.
+/// - [span]: Statement span.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_record_primed_push(
+  s: NestedLoopScanner,
+  target: PushTarget,
+  id: StmtId,
+  span: Span,
+) -> NestedLoopScanner {
+  no_port = match target.port { #none -> true, _port -> false };
+  // Only a one-segment path without a port names a variable.
+  head: SymId | #none = target.path[0] else #outOfBounds -> #none;
+  first: SymId | #none = if target.path.len == 1 && no_port then head else #none;
+  match first {
+    #none -> s,
+    sym -> match scanner_unshadowed_outer_base(s, sym) {
+      #none -> s,
+      base -> {
+        // Keys make the push a keyed update of one element.
+        k: GenVarUpdateKind = if target.keys.len == 0 then #primedPush else #primedKeyedPush;
+        scanner_push_update(s, sym, base, k, span, (id, #none, false))
+      },
+    },
+  }
+}

@@ -1,0 +1,37 @@
+//! Parser, static verifier, compiler and packrat engine for Zed's normative PEG grammar files.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/mod.rs
+//!
+//! Parses `zed/grammar/*.peg` (`lexical.peg`, `syntax.peg`, `notation.peg`), checks syntactic
+//! well-formedness, duplicate rules, undefined references and unguarded left recursion in `O(V + E)`, and
+//! runs compiled grammars with a packrat engine that supports left recursion. Zed imports do not re-export,
+//! so callers import the public items of `syntax/peg/*` from their defining files; this module holds the two
+//! external-rule lists. The grammar types of `mod.rs` live in `syntax/peg/types.zed`.
+
+/// Built-in terminal and lexical token names referenced by `syntax.peg` and `notation.peg`.
+///
+/// Mirrors `SYNTAX_EXTERNAL_RULES`; these are defined in `lexical.peg` or produced by the lexer.
+///
+/// ## Returns
+/// The eleven names in declaration order.
+syntax_external_rules() -> [Utf8String] = [
+  "END",
+  "IDENT",
+  "INT",
+  "FLOAT",
+  "RAT",
+  "STRING",
+  "ATOM",
+  "ANNOT",
+  "INFIX",
+  "WILD",
+  "HEAD",
+];
+
+/// Built-in primitive recognized inside `lexical.peg`.
+///
+/// Mirrors `LEXICAL_EXTERNAL_RULES`.
+///
+/// ## Returns
+/// `["ANY"]`.
+lexical_external_rules() -> [Utf8String] = ["ANY"];

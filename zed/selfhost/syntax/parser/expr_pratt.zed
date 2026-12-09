@@ -1,0 +1,379 @@
+//! Pratt operator loop, prefix operators, and `^` (`zed/selfhost/syntax/parser/expr_pratt.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/expr.rs
+//!
+//! Second part of the `expr.rs` port: the binding-power loop over infix operators (`syntax.peg:112-236`),
+//! prefix `-`/`!`, `@annot` prefixes, and the right-associative `^`. The special infix forms are in
+//! `syntax.parser.expr_special`; the entry points and `else` tails are in `syntax.parser.expr`. Each loop
+//! round consumes at least one operator token, so the loop is linear in the tokens of the expression.
+
+import span.types.{Span};
+
+import syntax.token.{Token, TokenKind};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.expr_ops.{BinOp, UnaryOp, bin_op_as_str};
+
+import syntax.ast.expr.{ExprBinary, ExprUnary};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{bump, current, eat, enter_depth, leave_depth, peek, prev_span};
+
+import syntax.parser.core_ops.{bp_add, bp_and, bp_eq, bp_mul, bp_or, bp_prefix, bp_rel, par_bool_op};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.expr_special.{
+  alloc_expr,
+  bp_allowed,
+  check_non_assoc,
+  is_error_expr,
+  try_parse_special_infix,
+};
+
+/// Loop state of [parse_pratt].
+///
+/// Mirrors the mutable locals of `Parser::parse_pratt`.
+///
+/// ## Fields
+/// - [lhs]: Expression parsed so far.
+/// - [max_next_bp]: Highest binding power the next operator may have (starts at 255, Rust `u8::MAX`).
+/// - [last_non_assoc]: Tier of the previous operator when it was non-associative.
+/// - [last_bool]: Tier, parallel flag, and last right operand of the previous `||`/`&&`/`|||`/`&&&`.
+struct PrattState {
+  lhs: ExprId,
+  max_next_bp: int,
+  last_non_assoc: int | #none,
+  last_bool: (int, bool, ExprId) | #none,
+}
+
+/// Maps a token to its binary operator and binding powers.
+///
+/// Mirrors the free function `infix_bin_op`. Every operator here is left-associative: the right binding power
+/// is one more than the left.
+///
+/// ## Params
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// `(op, l_bp, r_bp)`, or `#none` when [kind] is not a plain binary operator.
+infix_bin_op(kind: TokenKind) -> (BinOp, int, int) | #none = match kind {
+  #pipePipe -> (#or, bp_or(), bp_or() + 1),
+  #ampAmp -> (#and, bp_and(), bp_and() + 1),
+  #eqEq -> (#eq, bp_eq(), bp_eq() + 1),
+  #notEq -> (#ne, bp_eq(), bp_eq() + 1),
+  #lt -> (#lt, bp_rel(), bp_rel() + 1),
+  #le -> (#le, bp_rel(), bp_rel() + 1),
+  #gt -> (#gt, bp_rel(), bp_rel() + 1),
+  #ge -> (#ge, bp_rel(), bp_rel() + 1),
+  #plus -> (#add, bp_add(), bp_add() + 1),
+  #minus -> (#sub, bp_add(), bp_add() + 1),
+  #plusPlus -> (#concat, bp_add(), bp_add() + 1),
+  #star -> (#mul, bp_mul(), bp_mul() + 1),
+  #slash -> (#div, bp_mul(), bp_mul() + 1),
+  // Keyword operators: `in`, `div`, `mod`.
+  #kw(kw) -> match kw {
+    #in -> (#in, bp_rel(), bp_rel() + 1),
+    #div -> (#intDiv, bp_mul(), bp_mul() + 1),
+    #mod -> (#mod, bp_mul(), bp_mul() + 1),
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Parses operators of binding power at least [min_bp] after a prefix operand.
+///
+/// Mirrors `Parser::parse_pratt` (`syntax.peg:112-236`). An `#error` operand stops the loop at once. Each
+/// round tries, in this order, a parallel boolean operator, a special infix form, and a plain binary
+/// operator; the first that applies consumes its operator and right operand.
+///
+/// ## Params
+/// - [p]: Parser state at the first operand.
+/// - [h]: Hook record.
+/// - [min_bp]: Lowest binding power to accept.
+/// - [in_head]: Whether the expression is in `if`/`match` head position.
+///
+/// ## Returns
+/// The parser and the expression.
+parse_pratt(p: Parser, h: ParseHooks, min_bp: int, in_head: bool) -> (Parser, ExprId) {
+  start = current(p).span;
+  (p1, lhs) = parse_prefix(p, h, in_head);
+  if is_error_expr(p1, lhs) { (p1, lhs) } else {
+    // `max_next_bp` starts at Rust `u8::MAX`, so every tier is allowed after the first operand.
+    r = loop {
+      initial .q: Parser = p1;
+      initial .st: PrattState = PrattState(lhs:, max_next_bp: 255, last_non_assoc: #none, last_bool: #none);
+      initial .go: bool = true;
+      while go;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q2_st2_more = pratt_step(q, h, start, min_bp, in_head, st);
+      (q2, st2, more) = q2_st2_more;
+      q' = q2;
+      st' = st2;
+      go' = more;
+    };
+    (r.q, r.st.lhs)
+  }
+}
+
+/// Runs one round of the [parse_pratt] loop, starting with the `|||`/`&&&` operators.
+///
+/// Mirrors the first branch of the `Parser::parse_pratt` loop body. A parallel boolean operator in range is
+/// handed to the `parse_par_bool_tail` hook, which consumes its whole operand chain.
+///
+/// ## Params
+/// - [p]: Parser state after the current left operand.
+/// - [h]: Hook record.
+/// - [start]: Span of the expression's first token.
+/// - [min_bp]: Lowest binding power to accept.
+/// - [in_head]: Whether the expression is in head position.
+/// - [st]: Loop state.
+///
+/// ## Returns
+/// The parser, the new loop state, and `true` when the loop continues.
+pratt_step(p: Parser, h: ParseHooks, start: Span, min_bp: int, in_head: bool, st: PrattState) -> (
+  Parser,
+  PrattState,
+  bool,
+) = match par_bool_op(peek(p)) {
+  #none -> pratt_step_special(p, h, start, min_bp, in_head, st),
+  (op, tier_bp) -> if bp_allowed(tier_bp, min_bp, st.max_next_bp) {
+    f_par = h.expr.parse_par_bool_tail;
+    (p1, next_lhs, last_rhs) = f_par(p, h, start, st.lhs, op, tier_bp, in_head, st.last_bool);
+    // The chain was parallel: remember its last operand for a following sequential operator.
+    next = PrattState(
+      lhs: next_lhs,
+      max_next_bp: tier_bp,
+      last_non_assoc: #none,
+      last_bool: (tier_bp, true, last_rhs),
+    );
+    (p1, next, true)
+  } else { pratt_step_special(p, h, start, min_bp, in_head, st) },
+};
+
+/// Runs the special-infix branch of one [parse_pratt] round, then the binary branch if nothing matched.
+///
+/// Mirrors the second branch of the `Parser::parse_pratt` loop body.
+///
+/// ## Params
+/// - [p]: Parser state after the current left operand.
+/// - [h]: Hook record.
+/// - [start]: Span of the expression's first token.
+/// - [min_bp]: Lowest binding power to accept.
+/// - [in_head]: Whether the expression is in head position.
+/// - [st]: Loop state.
+///
+/// ## Returns
+/// The parser, the new loop state, and `true` when the loop continues.
+pratt_step_special(p: Parser, h: ParseHooks, start: Span, min_bp: int, in_head: bool, st: PrattState) -> (
+  Parser,
+  PrattState,
+  bool,
+) {
+  (p1, special) = try_parse_special_infix(
+    p,
+    h,
+    start,
+    st.lhs,
+    min_bp,
+    st.max_next_bp,
+    in_head,
+    st.last_non_assoc,
+  );
+  match special {
+    #none -> pratt_step_binary(p1, h, start, min_bp, in_head, st),
+    (next_lhs, tier_bp, non_assoc) -> {
+      next = PrattState(lhs: next_lhs, max_next_bp: tier_bp, last_non_assoc: non_assoc, last_bool: #none);
+      (p1, next, true)
+    },
+  }
+}
+
+/// Runs the plain binary-operator branch of one [parse_pratt] round.
+///
+/// Mirrors the third branch of the `Parser::parse_pratt` loop body. A comparison operator is checked for
+/// non-associativity before its right operand is parsed. The loop stops when the next token is not an
+/// operator or its binding power is out of range.
+///
+/// ## Params
+/// - [p]: Parser state after the current left operand.
+/// - [h]: Hook record.
+/// - [start]: Span of the expression's first token.
+/// - [min_bp]: Lowest binding power to accept.
+/// - [in_head]: Whether the expression is in head position.
+/// - [st]: Loop state.
+///
+/// ## Returns
+/// The parser, the new loop state, and `true` when the loop continues.
+pratt_step_binary(p: Parser, h: ParseHooks, start: Span, min_bp: int, in_head: bool, st: PrattState) -> (
+  Parser,
+  PrattState,
+  bool,
+) = match infix_bin_op(peek(p)) {
+  #none -> (p, st, false),
+  (op, l_bp, r_bp) -> if l_bp < min_bp || l_bp > st.max_next_bp { (p, st, false) } else {
+    (p1, op_tok) = bump(p);
+    // Only `==`/`!=` and the relational tier are non-associative.
+    is_cmp = l_bp == bp_eq() || l_bp == bp_rel();
+    p2 = if is_cmp then check_non_assoc(p1, st.last_non_assoc, l_bp, bin_op_as_str(op), op_tok.span) else p1;
+    last_non_assoc = if is_cmp then l_bp else #none;
+    (p3, rhs) = parse_pratt(p2, h, r_bp, in_head);
+    pratt_finish_binary(p3, h, start, in_head, st, op, l_bp, r_bp, rhs, op_tok.span, last_non_assoc)
+  },
+};
+
+/// Returns the right operand of a preceding parallel chain that a sequential `||`/`&&` of tier [l_bp] joins.
+///
+/// Mirrors the `if let Some((prev_bp, true, prev_rhs)) = last_bool && prev_bp == l_bp` test of
+/// `Parser::parse_pratt`.
+///
+/// ## Params
+/// - [last_bool]: Record of the previous boolean operator.
+/// - [l_bp]: Tier of the current operator.
+///
+/// ## Returns
+/// The previous chain's last operand, or `#none`.
+mixed_prev_rhs(last_bool: (int, bool, ExprId) | #none, l_bp: int) -> ExprId | #none = match last_bool {
+  #none -> #none,
+  (prev_bp, was_par, prev_rhs) -> if was_par && prev_bp == l_bp then prev_rhs else #none,
+};
+
+/// Combines the left operand with a parsed right operand after a plain binary operator.
+///
+/// Mirrors the end of the `Parser::parse_pratt` loop body. A sequential `||`/`&&` right after a parallel
+/// chain of the same tier is handed to the `parse_mixed_seq_bool_tail` hook; otherwise a `#binary` node is
+/// allocated.
+///
+/// ## Params
+/// - [p]: Parser state after the right operand.
+/// - [h]: Hook record.
+/// - [start]: Span of the expression's first token.
+/// - [in_head]: Whether the expression is in head position.
+/// - [st]: Loop state before this operator.
+/// - [op]: Binary operator.
+/// - [l_bp]: Left binding power of [op].
+/// - [r_bp]: Right binding power of [op].
+/// - [rhs]: Right operand.
+/// - [op_span]: Span of the operator token.
+/// - [last_non_assoc]: Non-associative tier recorded for [op].
+///
+/// ## Returns
+/// The parser, the new loop state, and `true` (the loop continues).
+pratt_finish_binary(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  in_head: bool,
+  st: PrattState,
+  op: BinOp,
+  l_bp: int,
+  r_bp: int,
+  rhs: ExprId,
+  op_span: Span,
+  last_non_assoc: int | #none,
+) -> (Parser, PrattState, bool) {
+  is_bool = l_bp == bp_or() || l_bp == bp_and();
+  seq_prev = if is_bool then mixed_prev_rhs(st.last_bool, l_bp) else #none;
+  match seq_prev {
+    #none -> {
+      // A sequential boolean operator is remembered for a later `|||`/`&&&` of the same tier.
+      last_bool = if is_bool then (l_bp, false, rhs) else #none;
+      (p1, id) = alloc_expr(p, #binary(ExprBinary(op:, lhs: st.lhs, rhs:)), start.merge(prev_span(p)));
+      (p1, PrattState(lhs: id, max_next_bp: l_bp, last_non_assoc:, last_bool:), true)
+    },
+    prev_rhs -> {
+      f_mixed = h.expr.parse_mixed_seq_bool_tail;
+      (p1, combined, last_seq_rhs) = f_mixed(p, h, start, st.lhs, prev_rhs, rhs, op, r_bp, in_head, op_span);
+      next = PrattState(
+        lhs: combined,
+        max_next_bp: l_bp,
+        last_non_assoc:,
+        last_bool: (l_bp, false, last_seq_rhs),
+      );
+      (p1, next, true)
+    },
+  }
+}
+
+/// Parses a prefix `-`/`!` operator, an `@annot` prefix, or a power expression.
+///
+/// Mirrors `Parser::parse_prefix`. An `@annot` prefix is handed to the `parse_annot_expr` hook with the
+/// lowest tier.
+///
+/// ## Params
+/// - [p]: Parser state at the operand start.
+/// - [h]: Hook record.
+/// - [in_head]: Whether the expression is in head position.
+///
+/// ## Returns
+/// The parser and the expression.
+parse_prefix(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
+  tok = current(p);
+  match tok.kind {
+    #annot(_) -> {
+      f_annot = h.expr.parse_annot_expr;
+      f_annot(p, h, tok.span, bp_or(), in_head)
+    },
+    #minus -> parse_unary(p, h, in_head, tok, #neg),
+    #bang -> parse_unary(p, h, in_head, tok, #not),
+    _ -> parse_power(p, h, in_head),
+  }
+}
+
+/// Parses the operand of a prefix `-` or `!` and allocates the `#unary` node.
+///
+/// Mirrors the operator branch of `Parser::parse_prefix`. Exceeding the nesting limit allocates an `#error`
+/// node at the operator without consuming it.
+///
+/// ## Params
+/// - [p]: Parser state at the operator.
+/// - [h]: Hook record.
+/// - [in_head]: Whether the expression is in head position.
+/// - [tok]: Operator token.
+/// - [op]: Unary operator.
+///
+/// ## Returns
+/// The parser and the expression.
+parse_unary(p: Parser, h: ParseHooks, in_head: bool, tok: Token, op: UnaryOp) -> (Parser, ExprId) {
+  (p1, ok) = enter_depth(p);
+  if !ok { alloc_expr(p1, #error, tok.span) } else {
+    (p2, _op_tok) = bump(p1);
+    (p3, operand) = parse_pratt(p2, h, bp_prefix(), in_head);
+    p4 = leave_depth(p3);
+    alloc_expr(p4, #unary(ExprUnary(op:, operand:)), tok.span.merge(prev_span(p4)))
+  }
+}
+
+/// Parses `Postfix [^ Prefix]`.
+///
+/// Mirrors `Parser::parse_power`. `^` is right-associative and its exponent may carry a prefix operator:
+/// `a ^ b ^ c == a ^ (b ^ c)` and `2 ^ -1 == 2 ^ (-1)`. An `#error` base is returned as is.
+///
+/// ## Params
+/// - [p]: Parser state at the operand start.
+/// - [h]: Hook record.
+/// - [in_head]: Whether the expression is in head position.
+///
+/// ## Returns
+/// The parser and the expression.
+parse_power(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
+  start = current(p).span;
+  f_postfix = h.expr.parse_postfix;
+  (p1, base) = f_postfix(p, h, in_head);
+  if is_error_expr(p1, base) { (p1, base) } else {
+    (p2, caret) = eat(p1, #caret);
+    match caret {
+      #none -> (p2, base),
+      _tok -> {
+        (p3, ok) = enter_depth(p2);
+        if !ok { alloc_expr(p3, #error, current(p3).span) } else {
+          (p4, exp) = parse_prefix(p3, h, in_head);
+          p5 = leave_depth(p4);
+          alloc_expr(p5, #binary(ExprBinary(op: #pow, lhs: base, rhs: exp)), start.merge(prev_span(p5)))
+        }
+      },
+    }
+  }
+}

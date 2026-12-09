@@ -1,0 +1,359 @@
+//! Lexer scanner state, span construction, UTF-8 character stepping, and comment skipping
+//! (`zed/selfhost/syntax/lexer/scanner.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer/mod.rs
+//!
+//! Holds the `Scanner` record and the low-level helpers of `lexer/mod.rs` that the token scanners in
+//! `syntax.lexer.scan`, `syntax.lexer.literal`, and `syntax.lexer.literal_string` share. Every `&mut self`
+//! method takes the scanner by value and returns the updated scanner. The source is converted to `Bytes` once
+//! per lex; all reads are `O(1)` byte lookups.
+
+import span.types.{FileId, Span, span_new, byte_pos_new, u32_max};
+
+import syntax.token.{Token, TokenKind};
+
+import syntax.error.{SyntaxError};
+
+import syntax.error_payload.{SyntaxErrorForbiddenBidiChar, SyntaxErrorUnterminatedBlockComment};
+
+/// Single-pass lexer state over one source slice.
+///
+/// Mirrors `lexer::Scanner`. The Rust `src: &str` field is not carried: every text read goes through [bytes],
+/// which holds the same UTF-8 data.
+///
+/// ## Fields
+/// - [file]: File that every emitted span belongs to.
+/// - [bytes]: UTF-8 bytes of the scanned source slice (`source[..end]` for interpolation holes).
+/// - [pos]: Current byte offset into [bytes].
+/// - [tokens]: Tokens emitted so far, in source order.
+/// - [errors]: Lexical errors emitted so far, in source order.
+/// - [suppress_outer_string_errors]: `true` when re-lexing an interpolation hole, so string hygiene errors
+///   already reported by the outer pass are not duplicated.
+struct Scanner {
+  file: FileId,
+  bytes: Bytes,
+  pos: int,
+  tokens: [Token],
+  errors: [SyntaxError],
+  suppress_outer_string_errors: bool,
+}
+
+/// Returns the byte at `pos + offset`, or `-1` past the end.
+///
+/// Mirrors `Scanner::peek` (`None` maps to `-1`).
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [offset]: Non-negative lookahead distance.
+///
+/// ## Returns
+/// Byte value `0..=255`, or `-1` when `pos + offset` is out of range.
+scanner_peek(s: Scanner, offset: int) -> int = s.bytes[s.pos + offset] else #outOfBounds -> -1;
+
+/// Builds a span in the scanner's file.
+///
+/// Mirrors `Scanner::span`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [start]: Start byte offset.
+/// - [end]: End byte offset.
+///
+/// ## Returns
+/// Clamped span (see [make_span]).
+scanner_span(s: Scanner, start: int, end: int) -> Span = make_span(s.file, start, end);
+
+/// Appends a token covering `start..end`.
+///
+/// Mirrors `Scanner::push_tok`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [start]: Start byte offset.
+/// - [end]: End byte offset.
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// Scanner with the token appended.
+scanner_push_tok(s: Scanner, start: int, end: int, kind: TokenKind) -> Scanner = s with {
+  tokens = s.tokens.push(make_tok(s.file, start, end, kind)),
+};
+
+/// Appends a lexical error.
+///
+/// Mirrors the repeated `self.errors.push(..)` statements of `lexer/mod.rs`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [e]: Error to record.
+///
+/// ## Returns
+/// Scanner with the error appended.
+scanner_push_err(s: Scanner, e: SyntaxError) -> Scanner = s with { errors = s.errors.push(e) };
+
+/// Returns the bytes `a..b` of [bs] as text.
+///
+/// Mirrors the `&src[a..b]` string slices of the lexer, which always fall on character boundaries.
+///
+/// ## Params
+/// - [bs]: UTF-8 bytes.
+/// - [a]: Start byte offset.
+/// - [b]: End byte offset.
+///
+/// ## Returns
+/// The decoded text, or `""` when the range is not valid UTF-8.
+bytes_text(bs: Bytes, a: int, b: int) -> Utf8String = str_from_bytes(bs.slice(a, b)) else #badEncoding -> "";
+
+/// Returns `true` for a CR or LF byte.
+///
+/// Mirrors the `matches!(b, b'\n' | b'\r')` tests of the lexer.
+///
+/// ## Params
+/// - [b]: Byte value, or `-1` for end of input.
+///
+/// ## Returns
+/// `true` iff [b] is `10` or `13`.
+is_line_break(b: int) -> bool = b == 10 || b == 13;
+
+/// Decodes the UTF-8 scalar that starts at byte offset [i].
+///
+/// Mirrors `str::get(i..).and_then(|s| s.chars().next())` on valid UTF-8: the result is absent (`len == 0`)
+/// when [i] is out of range or is not on a character boundary.
+///
+/// ## Params
+/// - [bs]: UTF-8 bytes.
+/// - [i]: Byte offset.
+///
+/// ## Returns
+/// `(cp, len)`: the scalar value and its encoded length `1..=4`, or `(0, 0)` when absent.
+utf8_char_at(bs: Bytes, i: int) -> (int, int) {
+  b0 = bs[i] else #outOfBounds -> -1;
+  if b0 < 0 { (0, 0) } else if b0 < 0x80 { (b0, 1) } else if b0 < 0xC0 { (0, 0) } else {
+    len = if b0 < 0xE0 then 2 else if b0 < 0xF0 then 3 else 4;
+    lead = if len == 2 then bitAnd(b0, 0x1F) else if len == 3 then bitAnd(b0, 0x0F) else bitAnd(b0, 0x07);
+    r = loop {
+      initial k = 1;
+      initial .cp = lead;
+      initial .ok = true;
+      while ok && k < len;
+      b = bs[i + k] else #outOfBounds -> -1;
+      ok' = b >= 0x80 && b < 0xC0;
+      cp' = cp * 64 + bitAnd(b, 0x3F);
+      k' = k + 1;
+    };
+    if r.ok { (r.cp, len) } else { (0, 0) }
+  }
+}
+
+/// Advances over one source character, reporting forbidden bidi controls.
+///
+/// Mirrors `Scanner::advance_text_char`: ASCII advances one byte; a multi-byte scalar advances its full
+/// length and records `#forbiddenBidiChar` unless `Scanner.suppress_outer_string_errors` is set; a
+/// non-boundary offset advances one byte.
+///
+/// ## Params
+/// - [s]: Scanner state with `pos < bytes.len`.
+///
+/// ## Returns
+/// Scanner positioned after the character.
+advance_text_char(s: Scanner) -> Scanner {
+  b = s.bytes[s.pos] else #outOfBounds -> 0;
+  if b < 0x80 { s with { pos = s.pos + 1 } } else {
+    (ch, len) = utf8_char_at(s.bytes, s.pos);
+    if len == 0 { s with { pos = s.pos + 1 } } else {
+      start = s.pos;
+      s2 = s with { pos = s.pos + len };
+      if is_bidi_control(ch) && !s2.suppress_outer_string_errors {
+        sp = scanner_span(s2, start, s2.pos);
+        scanner_push_err(s2, #forbiddenBidiChar(SyntaxErrorForbiddenBidiChar(ch:, span: sp)))
+      } else { s2 }
+    }
+  }
+}
+
+/// Skips a `//` line comment up to (not including) the next CR or LF.
+///
+/// Mirrors `Scanner::scan_line_comment`.
+///
+/// ## Params
+/// - [s]: Scanner positioned at `//`.
+///
+/// ## Returns
+/// Scanner positioned at the line break or end of input.
+scan_line_comment(s: Scanner) -> Scanner {
+  r = loop {
+    initial .cur: Scanner = s with { pos = s.pos + 2 };
+    while !scanner_at_line_end(cur);
+    cur' = advance_text_char(cur);
+  };
+  r.cur
+}
+
+/// Returns `true` at end of input or at a CR or LF byte.
+///
+/// Mirrors the loop condition `pos < len && !matches!(bytes[pos], b'\n' | b'\r')` of `scan_line_comment`
+/// (negated).
+///
+/// ## Params
+/// - [s]: Scanner state.
+///
+/// ## Returns
+/// `true` iff `pos >= len` or `bytes[pos]` is CR or LF.
+scanner_at_line_end(s: Scanner) -> bool {
+  b = scanner_peek(s, 0);
+  b < 0 || b == 10 || b == 13
+}
+
+/// Skips a nested `/* ... */` block comment, reporting it when unterminated.
+///
+/// Mirrors `Scanner::scan_block_comment`.
+///
+/// ## Params
+/// - [s]: Scanner positioned at `/*`.
+///
+/// ## Returns
+/// Scanner positioned after the comment or at end of input.
+scan_block_comment(s: Scanner) -> Scanner {
+  (s2, _) = scan_block_comment_bounded(s, true);
+  s2
+}
+
+/// Skips a nested block comment, optionally stopping at a line break.
+///
+/// Mirrors `Scanner::scan_block_comment_bounded`. With [allow_newline] `false`, a CR or LF ends the scan with
+/// `false` and no error. At end of input with open nesting, `#unterminatedBlockComment` is recorded (only
+/// when [allow_newline] is `true`) over `start..len`.
+///
+/// ## Params
+/// - [s]: Scanner positioned at `/*`.
+/// - [allow_newline]: Whether line breaks may occur inside the comment.
+///
+/// ## Returns
+/// `(scanner, closed)` where `closed` is `true` iff the comment was fully closed.
+scan_block_comment_bounded(s: Scanner, allow_newline: bool) -> (Scanner, bool) {
+  start = s.pos;
+  n = s.bytes.len;
+  r = loop {
+    initial .cur = s with { pos = s.pos + 2 };
+    initial .depth = 1;
+    initial .hit_newline = false;
+    while cur.pos < n && depth > 0 && !hit_newline;
+    b = cur.bytes[cur.pos] else #outOfBounds -> 0;
+    nx = scanner_peek(cur, 1);
+    if !allow_newline && (b == 10 || b == 13) {
+      hit_newline' = true;
+    } else if b == 47 && nx == 42 {
+      depth' = depth + 1;
+      cur' = cur with { pos = cur.pos + 2 };
+    } else if b == 42 && nx == 47 {
+      depth' = depth - 1;
+      cur' = cur with { pos = cur.pos + 2 };
+    } else {
+      cur' = advance_text_char(cur);
+    };
+  };
+  if r.hit_newline { (r.cur, false) } else if r.depth > 0 {
+    // `u32::try_from(depth).unwrap_or(u32::MAX)`: clamp the reported depth like Rust.
+    out = if allow_newline {
+      e = SyntaxErrorUnterminatedBlockComment(
+        unclosed_depth: min(r.depth, u32_max()),
+        span: scanner_span(r.cur, start, n),
+      );
+      scanner_push_err(r.cur, #unterminatedBlockComment(e))
+    } else { r.cur };
+    (out, false)
+  } else { (r.cur, true) }
+}
+
+/// Returns `true` for ASCII letters, digits, and `_`.
+///
+/// Mirrors `lexer::is_name_char`.
+///
+/// ## Params
+/// - [b]: Byte value, or `-1` for end of input.
+///
+/// ## Returns
+/// `true` iff [b] is `[A-Za-z0-9_]`.
+is_name_char(b: int) -> bool = b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+
+/// Returns `true` for ASCII letters.
+///
+/// Mirrors `u8::is_ascii_alphabetic` as used by the lexer.
+///
+/// ## Params
+/// - [b]: Byte value, or `-1` for end of input.
+///
+/// ## Returns
+/// `true` iff [b] is `[A-Za-z]`.
+is_ascii_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+
+/// Returns `true` for ASCII decimal digits.
+///
+/// Mirrors `u8::is_ascii_digit`.
+///
+/// ## Params
+/// - [b]: Byte value, or `-1` for end of input.
+///
+/// ## Returns
+/// `true` iff [b] is `[0-9]`.
+is_ascii_digit(b: int) -> bool = b >= 48 && b <= 57;
+
+/// Returns `true` for ASCII hexadecimal digits of either case.
+///
+/// Mirrors `u8::is_ascii_hexdigit`.
+///
+/// ## Params
+/// - [b]: Byte value, or `-1` for end of input.
+///
+/// ## Returns
+/// `true` iff [b] is `[0-9A-Fa-f]`.
+is_ascii_hex(b: int) -> bool = b >= 48 && b <= 57 || b >= 65 && b <= 70 || b >= 97 && b <= 102;
+
+/// Returns `true` for the Unicode bidirectional control characters forbidden in source text.
+///
+/// Mirrors `lexer::is_bidi_control`: U+061C, U+200E, U+200F, U+202A..=U+202E, U+2066..=U+2069.
+///
+/// ## Params
+/// - [ch]: Unicode scalar value.
+///
+/// ## Returns
+/// `true` iff [ch] is a forbidden bidi control.
+is_bidi_control(ch: int) -> bool = ch == 0x061C
+  || ch == 0x200E
+  || ch == 0x200F
+  || ch >= 0x202A && ch <= 0x202E
+  || ch >= 0x2066 && ch <= 0x2069;
+
+/// Builds a span, clamping each offset to `u32::MAX`.
+///
+/// Mirrors `lexer::make_span`.
+///
+/// ## Params
+/// - [file]: Owning file.
+/// - [start]: Start byte offset.
+/// - [end]: End byte offset.
+///
+/// ## Returns
+/// `Span::new(file, min(start, u32::MAX), min(end, u32::MAX))`.
+make_span(file: FileId, start: int, end: int) -> Span = span_new(
+  file,
+  byte_pos_new(min(start, u32_max())),
+  byte_pos_new(min(end, u32_max())),
+);
+
+/// Builds a token covering `start..end`.
+///
+/// Mirrors `lexer::make_tok`.
+///
+/// ## Params
+/// - [file]: Owning file.
+/// - [start]: Start byte offset.
+/// - [end]: End byte offset.
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// Token with a clamped span.
+make_tok(file: FileId, start: int, end: int, kind: TokenKind) -> Token = Token(
+  kind:,
+  span: make_span(file, start, end),
+);

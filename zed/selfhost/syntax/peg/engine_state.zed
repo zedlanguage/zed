@@ -1,0 +1,121 @@
+//! PEG engine state and leaf matchers (`zed/selfhost/syntax/peg/engine_state.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/peg/engine.rs
+//!
+//! Holds the owned state of the Rust `PegEngine` and the steps of `engine.rs` that do not recurse into rule
+//! evaluation: the child-stack push, the literal and character-class matchers, and the final result build.
+//! The recursive evaluator that uses them is in `syntax.peg.engine`.
+
+import syntax.peg.compile_types.{CompiledPeg};
+
+import syntax.peg.engine_types.{PegParseResult, PegParseStats, RuleOutcome};
+
+import syntax.peg.memo.{SparseMemo};
+
+import syntax.peg.tree.{MatchId, RawChild, RawTreeBuilder, raw_tree_finish};
+
+import syntax.peg.types.{peg_decode_at, peg_is_utf8_cont, peg_utf8_width};
+
+/// Mutable state of one parse run.
+///
+/// Mirrors the owned fields of `PegEngine`; the borrowed grammar and input are passed separately.
+///
+/// ## Fields
+/// - [memo]: Sparse memo table.
+/// - [builder]: Raw tree builder.
+/// - [stack]: Child stack storage; only `stack[0..cs_len]` is live.
+/// - [cs_len]: Logical length of the child stack.
+/// - [stats]: Execution counters.
+/// - [depth]: Current combined rule and clause depth.
+/// - [exceeded]: Set once the depth limit is hit.
+struct PegEngine {
+  memo: SparseMemo,
+  builder: RawTreeBuilder,
+  stack: [RawChild],
+  cs_len: int,
+  stats: PegParseStats,
+  depth: int,
+  exceeded: bool,
+}
+
+/// Builds the parse result from the final engine state.
+///
+/// ## Params
+/// - [e]: Engine state after the top rule returned.
+/// - [outcome]: Outcome of the top rule at byte 0.
+/// - [input_len]: Input byte length.
+///
+/// ## Returns
+/// The parse result with the flattened tree.
+finish_parse(e: PegEngine, outcome: RuleOutcome, input_len: int) -> PegParseResult {
+  (root, matched_len, matched): (MatchId | #none, int, bool) = match outcome {
+    #mismatch -> (#none, 0, false),
+    #matched((len, node)) -> (node, len, true),
+  };
+  PegParseResult(
+    root:,
+    matched_len:,
+    full_match: matched && matched_len == input_len,
+    tree: raw_tree_finish(e.builder, root),
+    stats: e.stats,
+  )
+}
+
+/// Pushes [rc] onto the child stack, reusing storage past the logical length.
+///
+/// ## Params
+/// - [e]: Engine state.
+/// - [rc]: Raw child entry.
+///
+/// ## Returns
+/// The engine with the stack one entry longer.
+stack_push(e: PegEngine, rc: RawChild) -> PegEngine = if e.cs_len < e.stack.len {
+  e with { stack = e.stack.set(e.cs_len, rc) else #outOfBounds -> [], cs_len = e.cs_len + 1 }
+} else { e with { stack = e.stack.push(rc), cs_len = e.cs_len + 1 } };
+
+/// Matches literal bytes `lit_bytes[start..start + len]` at [pos].
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [start]: First literal byte index.
+/// - [len]: Literal length.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// `pos + len` when every byte matches, otherwise `-1`.
+match_literal(g: CompiledPeg, bs: Bytes, start: int, len: int, pos: int) -> int = if pos + len > bs.len {
+  -1
+} else {
+  ok = loop k {
+    initial .same = true;
+    while k < len && same;
+    same' = (bs[pos + k] else #outOfBounds -> -1) == (g.lit_bytes[start + k] else #outOfBounds -> -2);
+  }.same;
+  if ok then pos + len else -1
+};
+
+/// Matches one character at [pos] against the ranges `char_ranges[start..start + len]`.
+///
+/// ## Params
+/// - [g]: Compiled grammar.
+/// - [bs]: Input bytes.
+/// - [start]: First range index.
+/// - [len]: Number of ranges.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The offset after the character when some range holds it, otherwise `-1` (also at the end of input).
+match_char_class(g: CompiledPeg, bs: Bytes, start: int, len: int, pos: int) -> int {
+  b = bs[pos] else #outOfBounds -> -1;
+  if b < 0 || peg_is_utf8_cont(b) { -1 } else {
+    cp = peg_decode_at(bs, pos);
+    hit = loop k {
+      initial .found = false;
+      while k < len && !found;
+      (lo, hi) = g.char_ranges[start + k] else #outOfBounds -> (1, 0);
+      found' = cp >= lo && cp <= hi;
+    }.found;
+    if hit then pos + peg_utf8_width(b) else -1
+  }
+}

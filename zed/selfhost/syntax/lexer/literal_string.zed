@@ -1,0 +1,365 @@
+//! String literal scanning for the Zed lexer (`zed/selfhost/syntax/lexer/literal_string.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer/literal.rs
+//!
+//! Covers the string half of `literal.rs`: `scan_string`, its text and hole steps, escape checking, and the
+//! `StringFrame` stack that tracks nested strings inside `${...}` holes. The Rust `Vec<StringFrame>` stack is
+//! kept as [StringScan]: the innermost frame in `StringScan.top` and the enclosing frames in
+//! `StringScan.stack`, so the frame that every step updates is a plain field. Each step consumes at least one
+//! byte, so one literal costs `O(len)`.
+
+import syntax.error_payload.{SyntaxErrorUnterminatedString, SyntaxErrorInvalidEscape};
+
+import syntax.lexer.scanner.{
+  Scanner,
+  scanner_peek,
+  scanner_span,
+  scanner_push_tok,
+  scanner_push_err,
+  advance_text_char,
+  scan_line_comment,
+  scan_block_comment_bounded,
+  is_line_break,
+  is_ascii_hex,
+};
+
+import syntax.lexer.string_rules.{validate_triple_string_dedent};
+
+/// State of one string literal (or a nested one inside a hole) while it is scanned.
+///
+/// Mirrors `literal::StringFrame`.
+///
+/// ## Fields
+/// - [triple]: `true` for `"""..."""`.
+/// - [brace_depth]: Open `{` count inside the current `${...}` hole; `0` while in literal text.
+/// - [open_end]: Byte offset right after the opening quotes.
+/// - [trailing_backslash]: Whether the last text item was an escape cut off by a line break or end of input.
+/// - [trailing_unescaped_quote]: Whether the last text item of a triple string was a bare `"`.
+/// - [outside_line_starts]: Start offsets of lines that began in literal text (triple strings only).
+struct StringFrame {
+  triple: bool,
+  brace_depth: int,
+  open_end: int,
+  trailing_backslash: bool,
+  trailing_unescaped_quote: bool,
+  outside_line_starts: [int],
+}
+
+/// Creates the frame for a string whose opening quotes end at [open_end].
+///
+/// Mirrors `StringFrame::new`.
+///
+/// ## Params
+/// - [triple]: Whether the string is triple-quoted.
+/// - [open_end]: Byte offset right after the opening quotes.
+///
+/// ## Returns
+/// A frame in literal-text state with no recorded lines.
+string_frame_new(triple: bool, open_end: int) -> StringFrame = StringFrame(
+  triple:,
+  brace_depth: 0,
+  open_end:,
+  trailing_backslash: false,
+  trailing_unescaped_quote: false,
+  outside_line_starts: [],
+);
+
+/// Result of one string scanning step.
+///
+/// Mirrors `literal::StringStep`.
+///
+/// ## Variants
+/// - [#continue]: Keep scanning.
+/// - [#complete]: The outermost string closed.
+/// - [#unterminated]: A line break ended a single-line string.
+type StringStep = #continue | #complete | #unterminated;
+
+/// Frame stack of a string literal scan.
+///
+/// Mirrors the `stack` and `single_line_depth` locals of `Scanner::scan_string`.
+///
+/// ## Fields
+/// - [stack]: Enclosing frames, outermost first.
+/// - [top]: Innermost frame (the Rust `stack.last()`).
+/// - [single_line_depth]: Number of open `"..."` frames; line breaks are allowed only when it is `0`.
+struct StringScan { stack: [StringFrame], top: StringFrame, single_line_depth: int }
+
+/// Removes the innermost frame.
+///
+/// Mirrors `stack.pop()` followed by the `stack.is_empty()` test.
+///
+/// ## Params
+/// - [st]: Frame stack.
+///
+/// ## Returns
+/// `(stack, step)`: the stack with its parent frame on top and [#continue], or [#complete] when the outermost
+/// frame was removed (the stack is then returned unchanged).
+string_scan_pop(st: StringScan) -> (StringScan, StringStep) = match st.stack.pop() {
+  #empty -> (st, #complete),
+  (rest, parent) -> (st with { stack = rest, top = parent }, #continue),
+};
+
+/// Returns `true` while a string scan should keep going.
+///
+/// ## Params
+/// - [step]: Last step result.
+///
+/// ## Returns
+/// `true` iff [step] is [#continue].
+string_step_is_continue(step: StringStep) -> bool = match step {
+  #continue -> true,
+  #complete -> false,
+  #unterminated -> false,
+};
+
+/// Scans a string literal starting at `"`, including nested strings inside `${...}` holes.
+///
+/// Mirrors `Scanner::scan_string`. A closed literal becomes one `#stringLit` token. Otherwise an
+/// `#unterminatedString` error covers the scanned text; it suggests the missing closing quotes only when no
+/// nested string or hole is open and the text did not end in a cut-off escape or (for `"""`) a bare `"`.
+///
+/// ## Params
+/// - [s]: Scanner positioned at the opening `"`.
+///
+/// ## Returns
+/// Scanner after the literal, with a token or errors appended.
+scan_string(s: Scanner) -> Scanner {
+  start = s.pos;
+  triple = scanner_peek(s, 1) == 34 && scanner_peek(s, 2) == 34;
+  open_pos = s.pos + (if triple then 3 else 1);
+  st0 = StringScan(
+    stack: [],
+    top: string_frame_new(triple, open_pos),
+    single_line_depth: if triple then 0 else 1,
+  );
+  r = loop {
+    initial .cur: Scanner = s with { pos = open_pos };
+    initial .st: StringScan = st0;
+    initial .step: StringStep = #continue;
+    while cur.pos < cur.bytes.len && string_step_is_continue(step);
+    allow_newline = st.single_line_depth == 0;
+    // A frame with open braces is inside a `${...}` hole; otherwise it is in literal text. Bind the tuple
+    // first: a destructuring call in a loop body runs once per binder.
+    c2_st2_step2 = if st.top.brace_depth > 0 then step_string_hole(
+      cur,
+      st,
+      allow_newline,
+    ) else step_string_text(cur, st, allow_newline);
+    (c2, st2, step2) = c2_st2_step2;
+    cur' = c2;
+    st' = st2;
+    step' = step2;
+  };
+  cur = r.cur;
+  match r.step {
+    #complete -> scanner_push_tok(cur, start, cur.pos, #stringLit),
+    #continue -> unterminated_string_error(cur, start, r.st),
+    #unterminated -> unterminated_string_error(cur, start, r.st),
+  }
+}
+
+/// Records the `#unterminatedString` error of [scan_string].
+///
+/// Mirrors the repair selection at the end of `Scanner::scan_string`.
+///
+/// ## Params
+/// - [s]: Scanner where scanning stopped.
+/// - [start]: Offset of the opening quote.
+/// - [st]: Frame stack when scanning stopped.
+///
+/// ## Returns
+/// Scanner with the error appended.
+unterminated_string_error(s: Scanner, start: int, st: StringScan) -> Scanner {
+  only = st.top;
+  // The closing quotes are suggested only for a lone frame in literal text with a clean ending.
+  repairable = st.stack.len == 0
+    && only.brace_depth == 0
+    && !only.trailing_backslash
+    && !(only.triple && only.trailing_unescaped_quote);
+  repair = if !repairable then #none else if only.triple then "\"\"\"" else "\"";
+  e = SyntaxErrorUnterminatedString(repair:, span: scanner_span(s, start, s.pos));
+  scanner_push_err(s, #unterminatedString(e))
+}
+
+/// Closes the innermost string at the scanner position when the closing quotes are there.
+///
+/// Mirrors the closing-quote branches of `Scanner::step_string_text`; a closed triple string has its dedent
+/// checked unless `Scanner.suppress_outer_string_errors` is set.
+///
+/// ## Params
+/// - [s]: Scanner positioned in literal text.
+/// - [st]: Frame stack.
+///
+/// ## Returns
+/// `(scanner, stack, step, closed)` where `closed` is `false` when no closing quotes are at the position.
+string_text_close(s: Scanner, st: StringScan) -> (Scanner, StringScan, StringStep, bool) {
+  b = scanner_peek(s, 0);
+  frame = st.top;
+  if frame.triple && b == 34 && scanner_peek(s, 1) == 34 && scanner_peek(s, 2) == 34 {
+    close_start = s.pos;
+    s2 = s with { pos = s.pos + 3 };
+    errs = if s2.suppress_outer_string_errors then s2.errors else validate_triple_string_dedent(
+      s2.file,
+      s2.bytes,
+      frame.open_end,
+      close_start,
+      frame.outside_line_starts,
+      s2.errors,
+    );
+    (st2, step) = string_scan_pop(st);
+    (s2 with { errors = errs }, st2, step, true)
+  } else if !frame.triple && b == 34 {
+    (st2, step) = string_scan_pop(st);
+    // A `"..."` frame closed, so one fewer single-line frame is open.
+    st3 = st2 with { single_line_depth = st2.single_line_depth - 1 };
+    (s with { pos = s.pos + 1 }, st3, step, true)
+  } else { (s, st, #continue, false) }
+}
+
+/// Scans one item of literal text inside a string.
+///
+/// Mirrors `Scanner::step_string_text`: closing quotes, a line break, an escape, the `${` that opens a hole,
+/// or one text character.
+///
+/// ## Params
+/// - [s]: Scanner positioned in literal text (`pos < len`).
+/// - [st]: Frame stack.
+/// - [allow_newline]: Whether line breaks are allowed (no `"..."` frame is open).
+///
+/// ## Returns
+/// `(scanner, stack, step)` after the item.
+step_string_text(s: Scanner, st: StringScan, allow_newline: bool) -> (Scanner, StringScan, StringStep) {
+  (sc, stc, stepc, closed) = string_text_close(s, st);
+  b = scanner_peek(s, 0);
+  frame = st.top;
+  if closed { (sc, stc, stepc) } else if !allow_newline && is_line_break(b) {
+    (s, st, #unterminated)
+  } else if frame.triple && is_line_break(b) {
+    // A line break inside a triple string starts a new line of literal text.
+    next = s.pos + (if b == 13 && scanner_peek(s, 1) == 10 then 2 else 1);
+    top = frame with {
+      trailing_backslash = false,
+      trailing_unescaped_quote = false,
+      outside_line_starts = frame.outside_line_starts.push(next),
+    };
+    (s with { pos = next }, st with { top = top }, #continue)
+  } else if b == 92 {
+    (s2, trailing) = scan_escape(s);
+    top = frame with { trailing_backslash = trailing, trailing_unescaped_quote = false };
+    (s2, st with { top = top }, #continue)
+  } else if b == 36 && scanner_peek(s, 1) == 123 {
+    // `${` opens an interpolation hole.
+    top = frame with { trailing_backslash = false, trailing_unescaped_quote = false, brace_depth = 1 };
+    (s with { pos = s.pos + 2 }, st with { top = top }, #continue)
+  } else {
+    top = frame with { trailing_backslash = false, trailing_unescaped_quote = frame.triple && b == 34 };
+    (advance_text_char(s), st with { top = top }, #continue)
+  }
+}
+
+/// Scans one item of code inside a `${...}` hole of a string.
+///
+/// Mirrors `Scanner::step_string_hole`: braces adjust the depth, a `"` opens a nested string frame, comments
+/// are skipped (a block comment may not cross a line break inside a single-line string), and anything else
+/// advances one character.
+///
+/// ## Params
+/// - [s]: Scanner positioned inside a hole (`pos < len`).
+/// - [st]: Frame stack.
+/// - [allow_newline]: Whether line breaks are allowed (no `"..."` frame is open).
+///
+/// ## Returns
+/// `(scanner, stack, step)` after the item.
+step_string_hole(s: Scanner, st: StringScan, allow_newline: bool) -> (Scanner, StringScan, StringStep) {
+  b = scanner_peek(s, 0);
+  nx = scanner_peek(s, 1);
+  frame = st.top;
+  if !allow_newline && is_line_break(b) { (s, st, #unterminated) } else if b == 123 || b == 125 {
+    depth = frame.brace_depth + (if b == 123 then 1 else -1);
+    (s with { pos = s.pos + 1 }, st with { top = frame with { brace_depth = depth } }, #continue)
+  } else if b == 34 {
+    // A nested string: push its frame; only `"..."` frames forbid line breaks.
+    inner_triple = nx == 34 && scanner_peek(s, 2) == 34;
+    open_end = s.pos + (if inner_triple then 3 else 1);
+    st2 = StringScan(
+      stack: st.stack.push(frame),
+      top: string_frame_new(inner_triple, open_end),
+      single_line_depth: st.single_line_depth + (if inner_triple then 0 else 1),
+    );
+    (s with { pos = open_end }, st2, #continue)
+  } else if b == 47 && nx == 47 { (scan_line_comment(s), st, #continue) } else if b == 47 && nx == 42 {
+    (s2, closed) = scan_block_comment_bounded(s, allow_newline);
+    (s2, st, if !closed && !allow_newline then #unterminated else #continue)
+  } else { (advance_text_char(s), st, #continue) }
+}
+
+/// Checks the escape sequence at the scanner position (a `\`).
+///
+/// Mirrors `Scanner::scan_escape`. Simple escapes are accepted; `\u{...}` needs a closing `}` and one to six
+/// hex digits naming a valid scalar; anything else is an unknown escape. Errors are not reported when
+/// `Scanner.suppress_outer_string_errors` is set.
+///
+/// ## Params
+/// - [s]: Scanner positioned at `\`.
+///
+/// ## Returns
+/// `(scanner, trailing)` where `trailing` is `true` when the `\` is followed by end of input or a line break.
+scan_escape(s: Scanner) -> (Scanner, bool) {
+  esc_start = s.pos;
+  s1 = s with { pos = s.pos + 1 };
+  next = scanner_peek(s1, 0);
+  simple = next == 110 || next == 116 || next == 114 || next == 48 || next == 92 || next == 34 || next == 36;
+  if next < 0 { (s1, true) } else if simple { (s1 with { pos = s1.pos + 1 }, false) } else if next == 117
+    && scanner_peek(s1, 1) == 123 {
+    (scan_unicode_escape(s1 with { pos = s1.pos + 2 }, esc_start), false)
+  } else {
+    // An unknown escape; a line break after `\` is left for the caller and marks the escape as cut off.
+    trailing = is_line_break(next);
+    s2 = if trailing then s1 else advance_text_char(s1);
+    e = SyntaxErrorInvalidEscape(
+      reason: "unknown escape sequence",
+      span: scanner_span(s2, esc_start, s2.pos),
+    );
+    out = if s2.suppress_outer_string_errors then s2 else scanner_push_err(s2, #invalidEscape(e));
+    (out, trailing)
+  }
+}
+
+/// Checks the hex digits and closing brace of a `\u{...}` escape.
+///
+/// Mirrors the `\u{` branch of `Scanner::scan_escape`.
+///
+/// ## Params
+/// - [s]: Scanner positioned right after `\u{`.
+/// - [esc_start]: Offset of the backslash.
+///
+/// ## Returns
+/// Scanner after the escape (after `}` when present), with an `#invalidEscape` error appended when needed.
+scan_unicode_escape(s: Scanner, esc_start: int) -> Scanner {
+  hex_start = s.pos;
+  // Read every hex digit, then the value of the run (used only when the run has at most six digits).
+  r = loop {
+    initial .cur: Scanner = s;
+    initial .code: int = 0;
+    while is_ascii_hex(scanner_peek(cur, 0));
+    d = scanner_peek(cur, 0);
+    digit = if d <= 57 then d - 48 else if d <= 70 then d - 55 else d - 87;
+    code' = if cur.pos - hex_start < 6 then code * 16 + digit else code;
+    cur' = cur with { pos = cur.pos + 1 };
+  };
+  cur = r.cur;
+  n_hex = cur.pos - hex_start;
+  quiet = cur.suppress_outer_string_errors;
+  if scanner_peek(cur, 0) != 125 {
+    reason = "unterminated `\\u{...}` unicode escape";
+    e = SyntaxErrorInvalidEscape(reason:, span: scanner_span(cur, esc_start, cur.pos));
+    if quiet then cur else scanner_push_err(cur, #invalidEscape(e))
+  } else {
+    closed = cur with { pos = cur.pos + 1 };
+    code = r.code;
+    valid = n_hex > 0 && n_hex <= 6 && (code <= 0xD7FF || code >= 0xE000 && code <= 0x10FFFF);
+    reason = "unicode escape must name a valid scalar value";
+    e = SyntaxErrorInvalidEscape(reason:, span: scanner_span(closed, esc_start, closed.pos));
+    if valid || quiet then closed else scanner_push_err(closed, #invalidEscape(e))
+  }
+}

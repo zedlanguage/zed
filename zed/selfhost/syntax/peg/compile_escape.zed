@@ -1,0 +1,228 @@
+//! Escape decoding for PEG literals and character classes.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/compile.rs
+//!
+//! Holds the free functions at the end of `compile.rs`: `unescape_peg_literal`, `parse_char_class_ranges`,
+//! `next_class_char` and `parse_unicode_escape`. The Rust code walks a `Chars` iterator; this port walks the
+//! UTF-8 bytes of the raw text with a byte cursor. A `}` byte or a backslash never occurs inside a multi-byte
+//! UTF-8 sequence, so byte-level tests give the same decisions as the char-level ones. Each function reads
+//! every byte a constant number of times, so all of them run in `O(n)` for `n` raw bytes.
+
+import syntax.peg.compile_types.{PegExecErrorInvalidCharClass};
+
+import syntax.peg.types.{peg_decode_at, peg_utf8_width};
+
+/// Decodes the escapes of a raw PEG literal body into UTF-8 bytes.
+///
+/// Mirrors `unescape_peg_literal`: `\n`, `\t`, `\r` and `\0` map to control characters, `\u{hex}` maps to the
+/// scalar (an invalid scalar is dropped), any other escaped character stands for itself and a trailing lone
+/// backslash is dropped.
+///
+/// ## Params
+/// - [raw]: Raw literal body as written between the quotes.
+///
+/// ## Returns
+/// The unescaped text as UTF-8 byte values.
+unescape_peg_literal(raw: Utf8String) -> [int] {
+  bs = raw.bytes();
+  loop {
+    initial .out: [int] = [];
+    initial i = 0;
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    c = bs[i + 1] else #outOfBounds -> -1;
+    if b != 92 {
+      // Ordinary bytes, including continuation bytes of multi-byte characters, are copied.
+      out' = out.push(b);
+      i' = i + 1;
+    } else if c == 117 && (bs[i + 2] else #outOfBounds -> -1) == 123 {
+      // `\u{...}` consumes through the closing brace; an invalid value adds nothing. Bind the tuple first: a
+      // destructuring call in a loop body runs once per binder.
+      next_cp = parse_unicode_escape(bs, i + 2);
+      (next, cp) = next_cp;
+      out' = match cp { #none -> out, v -> push_utf8(out, v) };
+      i' = next;
+    } else if c < 0 {
+      // A trailing backslash is dropped.
+      i' = i + 1;
+    } else {
+      out' = out.push(simple_escape(c));
+      i' = i + 2;
+    };
+  }.out
+}
+
+/// Maps the byte after a backslash to the byte it stands for.
+///
+/// ## Params
+/// - [c]: Byte following the backslash.
+///
+/// ## Returns
+/// Newline, tab, carriage return or NUL for `n`, `t`, `r` and `0`; otherwise [c] itself.
+local simple_escape(c: int) -> int = if c == 110 { 10 } else if c == 116 { 9 } else if c == 114 {
+  13
+} else if c == 48 { 0 } else { c };
+
+/// Appends the UTF-8 encoding of scalar [cp] to [out].
+///
+/// ## Params
+/// - [out]: Byte buffer.
+/// - [cp]: Unicode scalar value.
+///
+/// ## Returns
+/// [out] with one to four bytes appended.
+push_utf8(out: [int], cp: int) -> [int] = if cp < 128 { out.push(cp) } else if cp < 2048 {
+  out.push(192 + shr(cp, 6)).push(128 + bitAnd(cp, 63))
+} else if cp < 65536 {
+  out.push(224 + shr(cp, 12)).push(128 + bitAnd(shr(cp, 6), 63)).push(128 + bitAnd(cp, 63))
+} else {
+  out
+    .push(240 + shr(cp, 18))
+    .push(128 + bitAnd(shr(cp, 12), 63))
+    .push(128 + bitAnd(shr(cp, 6), 63))
+    .push(128 + bitAnd(cp, 63))
+};
+
+/// Parses the inclusive scalar ranges of a raw character class body.
+///
+/// Mirrors `parse_char_class_ranges`: `a-b` forms a range when `-` is followed by at least one more byte;
+/// otherwise each character is a one-element range. A `-` at the end is a literal member.
+///
+/// ## Params
+/// - [raw]: Raw class body as written between the brackets.
+///
+/// ## Returns
+/// The `(lo, hi)` ranges in source order.
+///
+/// ## Fails
+/// - [#invalidCharClass]: A bad `\u{...}` escape, a trailing backslash, or an inverted range.
+parse_char_class_ranges(raw: Utf8String) -> [(int, int)] | #invalidCharClass(PegExecErrorInvalidCharClass) {
+  bs = raw.bytes();
+  r = loop {
+    initial .ranges: [(int, int)] = [];
+    initial i = 0;
+    initial .fail: Utf8String | #none = #none;
+    initial done = false;
+    while !done;
+    first = next_class_char(bs, i);
+    match first {
+      #end -> {
+        done' = true;
+      },
+      #invalid(reason) -> {
+        fail' = reason;
+        done' = true;
+      },
+      (lo, after) -> {
+        // A range needs `-` followed by at least one more byte.
+        dash = (bs[after] else #outOfBounds -> -1) == 45 && bs.len - after > 1;
+        second = if dash then next_class_char(bs, after + 1) else #end;
+        match second {
+          #end -> {
+            ranges' = ranges.push((lo, lo));
+            i' = if dash then after + 1 else after;
+          },
+          #invalid(reason) -> {
+            fail' = reason;
+            done' = true;
+          },
+          (hi, next) -> if lo > hi {
+            fail' = "inverted character range";
+            done' = true;
+          } else {
+            ranges' = ranges.push((lo, hi));
+            i' = next;
+          },
+        };
+      },
+    };
+  };
+  match r.fail { #none -> r.ranges, reason -> #invalidCharClass(PegExecErrorInvalidCharClass(raw:, reason:)) }
+}
+
+/// Reads one possibly escaped member character of a character class.
+///
+/// Mirrors `next_class_char`.
+///
+/// ## Params
+/// - [bs]: Raw class bytes.
+/// - [i]: Byte offset of the next member.
+///
+/// ## Returns
+/// `(cp, next)` with the scalar and the offset after it, `#end` at the end of the text, or `#invalid` with
+/// the Rust error reason for a bad `\u{...}` escape or a trailing backslash.
+local next_class_char(bs: Bytes, i: int) -> (int, int) | #end | #invalid(Utf8String) {
+  b = bs[i] else #outOfBounds -> -1;
+  c = bs[i + 1] else #outOfBounds -> -1;
+  // Dispatch on end of text, plain character, `\u{`, trailing backslash, or a one-character escape.
+  if b < 0 { #end } else if b != 92 { (peg_decode_at(bs, i), i + peg_utf8_width(b)) } else if c == 117
+    && (bs[i + 2] else #outOfBounds -> -1) == 123 {
+    (next, cp) = parse_unicode_escape(bs, i + 2);
+    match cp { #none -> #invalid("invalid `\\u{...}` escape in character class"), v -> (v, next) }
+  } else if c < 0 { #invalid("trailing backslash in character class") } else if c < 128 {
+    (simple_escape(c), i + 2)
+  } else { (peg_decode_at(bs, i + 1), i + 1 + peg_utf8_width(c)) }
+}
+
+/// Parses the body of a `\u{...}` escape whose `{` is at byte [open].
+///
+/// Mirrors `parse_unicode_escape`, which reads through the closing `}` and applies
+/// `u32::from_str_radix(_, 16)` and `char::from_u32`: one leading `+` is accepted when digits follow, and
+/// values above `0x10FFFF` or in the surrogate block are rejected. The value is capped at `0x110000` while
+/// scanning so a long digit string costs `O(1)` per digit.
+///
+/// ## Params
+/// - [bs]: Raw bytes.
+/// - [open]: Offset of the `{`.
+///
+/// ## Returns
+/// `(next, cp)`: the offset after the `}` (or the end of the text when there is no `}`) and the scalar, or
+/// `#none` when the escape is not a valid scalar.
+local parse_unicode_escape(bs: Bytes, open: int) -> (int, int | #none) {
+  // The first `}` after [open] ends the escape.
+  close = loop j {
+    initial .at = -1;
+    while open + 1 + j < bs.len && at < 0;
+    if (bs[open + 1 + j] else #outOfBounds -> 0) == 125 {
+      at' = open + 1 + j;
+    };
+  }.at;
+  if close < 0 then (bs.len, #none) else (close + 1, hex_scalar(bs, open + 1, close))
+}
+
+/// Converts the hex digits in bytes `[a, b)` to a Unicode scalar.
+///
+/// ## Params
+/// - [bs]: Raw bytes.
+/// - [a]: First digit offset (a leading `+` is allowed).
+/// - [b]: Offset of the closing `}`.
+///
+/// ## Returns
+/// The scalar, or `#none` for an empty, non-hex, out-of-range or surrogate value.
+local hex_scalar(bs: Bytes, a: int, b: int) -> int | #none {
+  // `from_str_radix` skips one `+` only when digits follow it.
+  start = if b - a > 1 && (bs[a] else #outOfBounds -> 0) == 43 then a + 1 else a;
+  r = loop k {
+    initial .value = 0;
+    initial .ok = b > a;
+    while start + k < b && ok;
+    d = hex_digit(bs[start + k] else #outOfBounds -> 0);
+    if d < 0 {
+      ok' = false;
+    } else {
+      value' = min(value * 16 + d, 1114112);
+    };
+  };
+  if !r.ok || r.value > 1114111 || r.value >= 55296 && r.value <= 57343 then #none else r.value
+}
+
+/// Returns the value of one ASCII hex digit.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `0..=15`, or `-1` when [b] is not a hex digit.
+local hex_digit(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 {
+  b - 87
+} else if b >= 65 && b <= 70 { b - 55 } else { -1 };

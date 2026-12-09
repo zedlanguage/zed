@@ -1,0 +1,385 @@
+//! Leaf helpers of declaration equality: type parameters, annotations, parameters, struct fields and callable
+//! tails.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq/decl.rs
+//!
+//! Rust keeps these `push_*` methods in `decl.rs` next to `step_decl`. Other children call them too
+//! (`decl_spec.rs` calls `push_type_param_decls` and `push_decl_params`, `expr.rs` calls `push_expr_annots`,
+//! `expr_ctrl.rs` calls `push_expr_params`) while `decl.rs` itself calls into those children, which is an
+//! import cycle that Zed rejects. The helpers here call only `syntax.ast_eq.ctx`, so they live in this lower
+//! sibling and `syntax.ast_eq.decl` keeps the `step_*` functions.
+//!
+//! Every helper takes the work stack and returns it with the same pushes, in the same order, as the Rust
+//! method, and stops at the first unequal pair as `Iterator::all` and `||` chains do. Each helper is linear
+//! in the lengths of the lists it compares.
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{StructField, TestCase, TypeParamDecl};
+
+import syntax.ast.expr_ops.{CallArg, Param, SortDir};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
+
+import syntax.ast.side.{
+  arena_annot_arg_sort_dir,
+  arena_annot_expr_arg_sort_dir,
+  arena_decl_param_pat,
+  arena_expr_param_pat,
+};
+
+import syntax.ast_eq.ctx.{
+  EqCtx,
+  EqTask,
+  clamp_u32_index,
+  ctx_opt_sym_eq,
+  ctx_push_opt_expr,
+  ctx_push_opt_pat,
+  ctx_push_opt_ty,
+  ctx_push_type_args,
+  ctx_sym_eq,
+  ctx_sym_slice_eq,
+};
+
+/// Compares two type-parameter lists by name.
+///
+/// Mirrors `EqCtx::push_type_param_decls`. Nothing is pushed: type parameters carry only a name.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [p1]: Type parameters of the first arena.
+/// - [p2]: Type parameters of the second arena.
+///
+/// ## Returns
+/// `true` iff the lengths match and every pair has equal names.
+ctx_push_type_param_decls(c: EqCtx, p1: [TypeParamDecl], p2: [TypeParamDecl]) -> bool = p1.len == p2.len
+  && loop i {
+    // Stop at the first pair whose names differ.
+    initial .ok = true;
+    while ok && i < p1.len;
+    // Equal lengths make both reads succeed; the `#none` arms only satisfy exhaustiveness.
+    ok' = match p1[i] else #outOfBounds -> #none {
+      #none -> false,
+      x -> match p2[i] else #outOfBounds -> #none { #none -> false, y -> ctx_sym_eq(c, x.name, y.name) },
+    };
+  }.ok;
+
+/// Compares the arguments of one annotation pair, including their sort-direction side-table entries.
+///
+/// Mirrors the inner `args.iter().zip(..).enumerate().all(..)` closure that `EqCtx::push_decl_annot` and
+/// `EqCtx::push_expr_annots` share; they differ only in the side table read, passed here as [dir_of].
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [n1]: Annotated node of the first arena (a declaration or expression handle).
+/// - [n2]: Annotated node of the second arena.
+/// - [annot_idx]: Index of the annotation on its node, already clamped to `u32`.
+/// - [args1]: Arguments of the first annotation.
+/// - [args2]: Arguments of the second annotation; the caller has checked the lengths are equal.
+/// - [dir_of]: Side-table reader `(arena, node, annot_idx, arg_idx) -> direction`.
+///
+/// ## Returns
+/// The updated stack and `true` iff every pair has equal labels, equal sort directions and matching values.
+local ctx_push_annot_args(
+  c: EqCtx,
+  w: [EqTask],
+  n1: int,
+  n2: int,
+  annot_idx: int,
+  args1: [CallArg],
+  args2: [CallArg],
+  dir_of: (AstArena, int, int, int) -> SortDir | #none,
+) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+    initial .work = w;
+    initial .ok = true;
+    while ok && i < args1.len;
+    arg_idx = clamp_u32_index(i);
+    // Equal lengths make both reads succeed; the `#none` arms only satisfy exhaustiveness.
+    (work', ok') = match args1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match args2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        // Label, then sort direction, then the value pair, as the Rust `&&` chain orders them.
+        y -> if ctx_opt_sym_eq(c, x.label, y.label)
+          && dir_of(c.a, n1, annot_idx, arg_idx)
+            == dir_of(c.b, n2, annot_idx, arg_idx) then ctx_push_opt_expr(work, x.value, y.value) else (
+          work,
+          false,
+        ),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares one annotation pair on two declarations.
+///
+/// Mirrors `EqCtx::push_decl_annot`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Annotated declaration of the first arena.
+/// - [d2]: Annotated declaration of the second arena.
+/// - [annot_idx]: Index of the annotation, already clamped to `u32`.
+/// - [a1]: Annotation of the first arena.
+/// - [a2]: Annotation of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff name, parentheses flag, argument count and every argument match.
+ctx_push_decl_annot(c: EqCtx, w: [EqTask], d1: DeclId, d2: DeclId, annot_idx: int, a1: Annot, a2: Annot) -> (
+  [EqTask],
+  bool,
+) = if ctx_sym_eq(c, a1.name, a2.name)
+  && a1.has_parens == a2.has_parens
+  && a1.args.len == a2.args.len then ctx_push_annot_args(
+  c,
+  w,
+  d1,
+  d2,
+  annot_idx,
+  a1.args,
+  a2.args,
+  arena_annot_arg_sort_dir,
+) else (w, false);
+
+/// Compares the annotation lists of two annotated expressions.
+///
+/// Mirrors `EqCtx::push_expr_annots`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Annotated expression of the first arena.
+/// - [e2]: Annotated expression of the second arena.
+/// - [a1]: Annotations of the first arena.
+/// - [a2]: Annotations of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every annotation pair matches.
+ctx_push_expr_annots(c: EqCtx, w: [EqTask], e1: ExprId, e2: ExprId, a1: [Annot], a2: [Annot]) -> (
+  [EqTask],
+  bool,
+) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal annotation pair.
+    initial .work = w;
+    initial .ok = a1.len == a2.len;
+    while ok && i < a1.len;
+    annot_idx = clamp_u32_index(i);
+    // Equal lengths make both reads succeed; the `#none` arms only satisfy exhaustiveness.
+    (work', ok') = match a1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match a2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        y -> if ctx_sym_eq(c, x.name, y.name)
+          && x.has_parens == y.has_parens
+          && x.args.len == y.args.len then ctx_push_annot_args(
+          c,
+          work,
+          e1,
+          e2,
+          annot_idx,
+          x.args,
+          y.args,
+          arena_annot_expr_arg_sort_dir,
+        ) else (work, false),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares two parameter lists, including the destructuring patterns recorded for each parameter.
+///
+/// Mirrors the loop that `EqCtx::push_decl_params` and `EqCtx::push_expr_params` share; they differ only in
+/// the side table read, passed here as [pat_of].
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [n1]: Owning node of the first arena (a declaration or expression handle).
+/// - [p1]: Parameters of the first arena.
+/// - [n2]: Owning node of the second arena.
+/// - [p2]: Parameters of the second arena.
+/// - [pat_of]: Side-table reader `(arena, node, param_idx) -> pattern`.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every pair has equal names, patterns, types and
+/// defaults.
+local ctx_push_params_with_pats(
+  c: EqCtx,
+  w: [EqTask],
+  n1: int,
+  p1: [Param],
+  n2: int,
+  p2: [Param],
+  pat_of: (AstArena, int, int) -> PatId | #none,
+) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` turns false at the first unequal pair and ends the loop.
+    initial .work = w;
+    initial .ok = p1.len == p2.len;
+    while ok && i < p1.len;
+    idx = clamp_u32_index(i);
+    (work', ok') = match p1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match p2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        y -> ctx_push_param_pair(c, work, x, y, pat_of(c.a, n1, idx), pat_of(c.b, n2, idx)),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares one parameter pair: name, recorded pattern, type, then default, stopping at the first failure.
+///
+/// Mirrors the `||` chain in the loop body of `EqCtx::push_decl_params` and `EqCtx::push_expr_params`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [x]: Parameter of the first arena.
+/// - [y]: Parameter of the second arena.
+/// - [q1]: Pattern recorded for [x], if any.
+/// - [q2]: Pattern recorded for [y], if any.
+///
+/// ## Returns
+/// The updated stack and `true` iff all four parts match.
+local ctx_push_param_pair(
+  c: EqCtx,
+  w: [EqTask],
+  x: Param,
+  y: Param,
+  q1: PatId | #none,
+  q2: PatId | #none,
+) -> ([EqTask], bool) {
+  // Each later push runs only when every earlier part matched, as the `||` chain short-circuits.
+  (w2, pat_ok) = if ctx_sym_eq(c, x.name, y.name) then ctx_push_opt_pat(w, q1, q2) else (w, false);
+  (w3, ty_ok) = if pat_ok then ctx_push_opt_ty(w2, x.ty, y.ty) else (w2, false);
+  if ty_ok then ctx_push_opt_expr(w3, x.default, y.default) else (w3, false)
+}
+
+/// Compares the parameters of two declarations, reading `decl_param_pats`.
+///
+/// Mirrors `EqCtx::push_decl_params`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Declaration of the first arena.
+/// - [p1]: Its parameters.
+/// - [d2]: Declaration of the second arena.
+/// - [p2]: Its parameters.
+///
+/// ## Returns
+/// The updated stack and `true` iff the parameter lists match.
+ctx_push_decl_params(c: EqCtx, w: [EqTask], d1: DeclId, p1: [Param], d2: DeclId, p2: [Param]) -> (
+  [EqTask],
+  bool,
+) = ctx_push_params_with_pats(c, w, d1, p1, d2, p2, arena_decl_param_pat);
+
+/// Compares the parameters of two lambda expressions, reading `expr_param_pats`.
+///
+/// Mirrors `EqCtx::push_expr_params`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Lambda of the first arena.
+/// - [p1]: Its parameters.
+/// - [e2]: Lambda of the second arena.
+/// - [p2]: Its parameters.
+///
+/// ## Returns
+/// The updated stack and `true` iff the parameter lists match.
+ctx_push_expr_params(c: EqCtx, w: [EqTask], e1: ExprId, p1: [Param], e2: ExprId, p2: [Param]) -> (
+  [EqTask],
+  bool,
+) = ctx_push_params_with_pats(c, w, e1, p1, e2, p2, arena_expr_param_pat);
+
+/// Compares one struct field pair.
+///
+/// Mirrors `EqCtx::push_struct_field`. A typed field pushes its type pair before any other test; an import
+/// field compares its path and argument count before its argument pairs.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [f1]: Field of the first arena.
+/// - [f2]: Field of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff both fields have the same variant and equal contents.
+ctx_push_struct_field(c: EqCtx, w: [EqTask], f1: StructField, f2: StructField) -> ([EqTask], bool) = match (
+  f1,
+  f2,
+) {
+  (#typed(x), #typed(y)) -> {
+    // The type pair is pushed unconditionally, then locality, name and default are compared.
+    w2 = w.push(#type((x.ty, y.ty)));
+    if x.is_local == y.is_local && ctx_sym_eq(c, x.name, y.name) then ctx_push_opt_expr(
+      w2,
+      x.default,
+      y.default,
+    ) else (w2, false)
+  },
+  (#import(x), #import(y)) -> if ctx_sym_slice_eq(c, x.path, y.path) then ctx_push_type_args(
+    c,
+    w,
+    x.args,
+    y.args,
+  ) else (w, false),
+  _ -> (w, false),
+};
+
+/// Compares the return types, bodies and inline tests of two callables.
+///
+/// Mirrors `EqCtx::push_callable_tail`. The test count and return types are compared first; then the body
+/// pair is pushed, followed by the `input` and `expected` pair of each test in order.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [r1]: Return type of the first callable, if any.
+/// - [r2]: Return type of the second callable, if any.
+/// - [b1]: Body of the first callable.
+/// - [b2]: Body of the second callable.
+/// - [ts1]: Tests of the first callable.
+/// - [ts2]: Tests of the second callable.
+///
+/// ## Returns
+/// The updated stack and `true` iff the test counts match and the return types are both present or both
+/// absent.
+ctx_push_callable_tail(
+  w: [EqTask],
+  r1: TypeId | #none,
+  r2: TypeId | #none,
+  b1: ExprId,
+  b2: ExprId,
+  ts1: [TestCase],
+  ts2: [TestCase],
+) -> ([EqTask], bool) {
+  // The return-type pair is pushed only when the test counts already match.
+  (w2, ret_ok) = if ts1.len == ts2.len then ctx_push_opt_ty(w, r1, r2) else (w, false);
+  if ret_ok {
+    r = loop i {
+      // Body first, then each test's input and expected value, matching the Rust push order.
+      initial .work = w2.push(#expr((b1, b2)));
+      while i < ts1.len;
+      work' = match ts1[i] else #outOfBounds -> #none {
+        #none -> work,
+        x -> match ts2[i] else #outOfBounds -> #none {
+          #none -> work,
+          y -> work.push(#expr((x.input, y.input))).push(#expr((x.expected, y.expected))),
+        },
+      };
+    };
+    (r.work, true)
+  } else { (w2, false) }
+}

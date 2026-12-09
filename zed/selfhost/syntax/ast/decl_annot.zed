@@ -1,0 +1,33 @@
+//! Annotation and binding-target records shared by expressions and declarations.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/decl.rs
+//!
+//! `Annot` and `BindTarget` are declared in `decl.rs`, but `Expr::Annotated` and `ForGen` also use them. They
+//! live in this small file so that `syntax.ast.expr` can import them without importing the full declaration
+//! types, which in turn import the expression records.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+/// Surface annotation `@checked`, `@ensure(x > 0)`, `@invariant(a <= b)`.
+///
+/// Mirrors `zed_syntax::Annot`.
+///
+/// ## Fields
+/// - [name]: Annotation name without the leading `@`.
+/// - [args]: Optional parenthesized arguments.
+/// - [has_parens]: Whether parentheses were written (`@foo()` versus `@foo`).
+/// - [span]: Span covering the annotation.
+struct Annot { name: SymId, args: [CallArg], has_parens: bool, span: Span }
+
+/// Binding target in `a, b = expr;` or `_ = expr;`.
+///
+/// Mirrors `zed_syntax::BindTarget`.
+///
+/// ## Variants
+/// - `#name`: Named variable binder.
+/// - `#wild`: Discarded wildcard `_`.
+type BindTarget = #name(SymId) | #wild;

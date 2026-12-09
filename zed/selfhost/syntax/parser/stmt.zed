@@ -1,0 +1,310 @@
+//! Block statement parsing (`zed/selfhost/syntax/parser/stmt.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/stmt.rs
+//!
+//! Parses one item of a `{ ... }` block: a leading-keyword statement (`return`, `initial`, `emit`, `while`,
+//! `until`, `break`, `local`), an annotated item, a nested declaration, a push, a binding, or an expression
+//! statement or trailing expression. The lookahead predicates are in `syntax.parser.stmt_lookahead`, the
+//! annotated items in `syntax.parser.stmt_annot`, and the push, binding, and test-table parts in
+//! `syntax.parser.stmt_parts`; calls into other Rust parser files go through [ParseHooks]. Each item is
+//! parsed in time linear in its tokens plus the callees' cost; the lookahead predicates jump bracket groups
+//! in `O(1)`.
+
+import span.types.{Span};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.ast.{arena_decl_span, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import syntax.ast.decl.{StmtBind, StmtPush};
+
+import syntax.parser.core.{Parser, is_dot_assign};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  error_unexpected,
+  expect,
+  peek,
+  peek_at,
+  prev_span,
+};
+
+import syntax.parser.core_ops.{BlockItem};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{sync_to_stmt};
+
+import syntax.parser.stmt_lookahead.{
+  looks_like_binding,
+  looks_like_binding_at,
+  looks_like_function_decl,
+  looks_like_method_decl,
+  looks_like_push,
+  looks_like_signature,
+};
+
+import syntax.parser.stmt_annot.{parse_annotated_block_item};
+
+import syntax.parser.stmt_parts.{
+  is_annot_kind,
+  is_decl_keyword,
+  parse_binding_parts,
+  parse_push_parts,
+  stmt_alloc,
+  stmt_has_tok,
+  stmt_item,
+};
+
+/// Parses a nested declaration and wraps it in a `#decl` statement.
+///
+/// Mirrors the `let decl = self.parse_decl(); ... Stmt::Decl(decl)` tails of `parse_block_item` and
+/// `parse_local_stmt`; the statement span is the declaration's, or [start] when it has none.
+///
+/// ## Params
+/// - [p]: Parser state at the declaration.
+/// - [h]: Hook record (`parse_decl`).
+/// - [start]: Span of the item's first token.
+///
+/// ## Returns
+/// The parser and the statement handle.
+parse_decl_stmt(p: Parser, h: ParseHooks, start: Span) -> (Parser, StmtId) {
+  f_decl = h.stmt.parse_decl;
+  (p1, decl) = f_decl(p, h);
+  span = match arena_decl_span(p1.arena, decl) { #none -> start, s -> s };
+  stmt_alloc(p1, #decl(decl), span)
+}
+
+/// Parses one statement or trailing expression inside a `{ ... }` block.
+///
+/// Mirrors `Parser::parse_block_item`. [allow_omit_semi] is `true` only for the first item of a block, which
+/// lets a sole value binding (`{ a = 1 }`, `{ local a = 1 }`) end directly before `}` without `;`.
+///
+/// ## Params
+/// - [p]: Parser state at the item.
+/// - [h]: Hook record.
+/// - [allow_omit_semi]: Whether a sole binding may omit its `;`.
+///
+/// ## Returns
+/// The parser and the item.
+parse_block_item(p: Parser, h: ParseHooks, allow_omit_semi: bool) -> (Parser, BlockItem) {
+  start = current(p).span;
+  (p1, lead) = try_parse_leading_stmt(p, h, start, allow_omit_semi);
+  match lead { #none -> parse_block_item_body(p1, h, start, allow_omit_semi), s -> (p1, #stmt(s)) }
+}
+
+/// Parses a block item that does not start with a statement keyword.
+///
+/// Mirrors the part of `Parser::parse_block_item` after `try_parse_leading_stmt`: annotated items, nested
+/// declarations, and dot-assign block statements, in that order.
+///
+/// ## Params
+/// - [p]: Parser state at the item.
+/// - [h]: Hook record.
+/// - [start]: Span of the item's first token.
+/// - [allow_omit_semi]: Whether a sole binding may omit its `;`.
+///
+/// ## Returns
+/// The parser and the item.
+parse_block_item_body(p: Parser, h: ParseHooks, start: Span, allow_omit_semi: bool) -> (Parser, BlockItem) {
+  if is_annot_kind(peek(p)) { parse_annotated_block_item(p, h, start) } else {
+    is_decl = is_decl_keyword(peek(p), false)
+      || looks_like_function_decl(p, h)
+      || looks_like_method_decl(p, h)
+      || looks_like_signature(p, h);
+    if is_decl { stmt_item(parse_decl_stmt(p, h, start)) } else {
+      f_dot = h.stmt.try_parse_dot_block_stmt;
+      (p1, dot) = f_dot(p, h, start, allow_omit_semi);
+      match dot { #none -> parse_block_item_tail(p1, h, start, allow_omit_semi), s -> (p1, #stmt(s)) }
+    }
+  }
+}
+
+/// Parses an indexed definition, a push, a binding, or an expression item.
+///
+/// Mirrors the last part of `Parser::parse_block_item`, from `looks_like_indexed_def_at` on.
+///
+/// ## Params
+/// - [p]: Parser state at the item.
+/// - [h]: Hook record.
+/// - [start]: Span of the item's first token.
+/// - [allow_omit_semi]: Whether a sole binding may omit its `;`.
+///
+/// ## Returns
+/// The parser and the item.
+parse_block_item_tail(p: Parser, h: ParseHooks, start: Span, allow_omit_semi: bool) -> (Parser, BlockItem) {
+  f_indexed = h.stmt.looks_like_indexed_def_at;
+  if f_indexed(p, h, p.pos) {
+    f_def = h.stmt.parse_indexed_def_stmt;
+    stmt_item(f_def(p, h, start))
+  } else if looks_like_push(p, h) {
+    (p1, target, value) = parse_push_parts(p, h, false);
+    span = start.merge(prev_span(p1));
+    stmt_item(stmt_alloc(p1, #push(StmtPush(target:, value:)), span))
+  } else if looks_like_binding(p, h) {
+    (p1, targets, ty, value) = parse_binding_parts(p, h, false, allow_omit_semi);
+    span = start.merge(prev_span(p1));
+    stmt_item(stmt_alloc(p1, #bind(StmtBind(is_local: false, targets:, ty:, value:)), span))
+  } else { parse_expr_block_item(p, h, start) }
+}
+
+/// Parses an expression statement or the trailing expression of a block.
+///
+/// Mirrors the `let expr = self.parse_expr(); ...` tail of `Parser::parse_block_item`. An `#error` expression
+/// synchronizes and becomes an `#error` statement; `;` makes an expression statement; `}` or end of input
+/// leaves a trailing expression; otherwise a missing `;` is recovered or reported.
+///
+/// ## Params
+/// - [p]: Parser state at the expression.
+/// - [h]: Hook record.
+/// - [start]: Span of the item's first token.
+///
+/// ## Returns
+/// The parser and the item.
+parse_expr_block_item(p: Parser, h: ParseHooks, start: Span) -> (Parser, BlockItem) {
+  f_expr = h.expr.parse_expr;
+  (p1, expr) = f_expr(p, h);
+  is_error = match arena_expr(p1.arena, expr) { #error -> true, _ -> false };
+  if is_error {
+    p2 = sync_to_stmt(p1);
+    stmt_item(stmt_alloc(p2, #error, start.merge(prev_span(p2))))
+  } else {
+    (p2, semi) = eat(p1, #semi);
+    at_end = at(p2, #rBrace) || at_eof(p2);
+    if stmt_has_tok(semi) {
+      stmt_item(stmt_alloc(p2, #expr(expr), start.merge(prev_span(p2))))
+    } else if at_end { (p2, #tail(expr)) } else {
+      f_rec = h.stmt.try_recover_missing_semi_dot_bind;
+      (p3, recovered) = f_rec(p2, h, expr);
+      if recovered { stmt_item(stmt_alloc(p3, #expr(expr), start.merge(prev_span(p3)))) } else {
+        p4 = sync_to_stmt(error_unexpected(p3, "`;` or `}`", current(p3)));
+        stmt_item(stmt_alloc(p4, #expr(expr), start.merge(prev_span(p4))))
+      }
+    }
+  }
+}
+
+/// Parses a statement introduced by a statement keyword, if the cursor is at one.
+///
+/// Mirrors `Parser::try_parse_leading_stmt`: `return`, `initial`, `emit`, `while`, `until`, `break`, and
+/// `local` each start a statement; any other token leaves the cursor unchanged.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+/// - [start]: Span of the item's first token.
+/// - [allow_omit_semi]: Whether a sole binding may omit its `;`.
+///
+/// ## Returns
+/// The parser and the statement handle, or `#none` when no statement keyword is at the cursor.
+try_parse_leading_stmt(p: Parser, h: ParseHooks, start: Span, allow_omit_semi: bool) -> (
+  Parser,
+  StmtId | #none,
+) {
+  f_initial = h.stmt.parse_initial_stmt;
+  f_emit = h.stmt.parse_emit_stmt;
+  f_while = h.stmt.parse_while_stmt;
+  f_until = h.stmt.parse_until_stmt;
+  f_break = h.stmt.parse_break_stmt;
+  (p1, s): (Parser, StmtId | #none) = match peek(p) {
+    #kw(#return) -> parse_return_stmt(p, h, start),
+    #kw(#initial) -> f_initial(p, h, start),
+    #kw(#emit) -> f_emit(p, h, start),
+    #kw(#while) -> f_while(p, h),
+    #kw(#until) -> f_until(p, h),
+    #kw(#break) -> f_break(p, h),
+    #kw(#local) -> parse_local_stmt(p, h, start, allow_omit_semi),
+    _ -> (p, #none),
+  };
+  (p1, s)
+}
+
+/// Parses `return [value {, value}];`.
+///
+/// Mirrors the `Keyword::Return` arm of `Parser::try_parse_leading_stmt`. A missing `;` is reported and
+/// synchronizes to the next statement.
+///
+/// ## Params
+/// - [p]: Parser state at `return`.
+/// - [h]: Hook record (`parse_expr`).
+/// - [start]: Span of `return`.
+///
+/// ## Returns
+/// The parser and the `#return` statement.
+parse_return_stmt(p: Parser, h: ParseHooks, start: Span) -> (Parser, StmtId) {
+  (p1, _ret) = bump(p);
+  f_expr = h.expr.parse_expr;
+  (p2, vals) = if at(p1, #semi) { (p1, []) } else {
+    (pa, first) = f_expr(p1, h);
+    // Each `,` adds one more value.
+    r = loop {
+      initial .q: Parser = pa;
+      initial .vals: [ExprId] = [first];
+      initial .go: bool = true;
+      while go;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q1_comma = eat(q, #comma);
+      (q1, comma) = q1_comma;
+      if stmt_has_tok(comma) {
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        q2_e = f_expr(q1, h);
+        (q2, e) = q2_e;
+        q' = q2;
+        vals' = vals.push(e);
+      } else {
+        go' = false;
+      };
+    };
+    (r.q, r.vals)
+  };
+  (p3, semi) = expect(p2, #semi);
+  p4 = if stmt_has_tok(semi) then p3 else sync_to_stmt(p3);
+  stmt_alloc(p4, #return(vals), start.merge(prev_span(p4)))
+}
+
+/// Parses a statement that starts with `local`.
+///
+/// Mirrors `Parser::parse_local_stmt`. In DotAssign mode `local` is retired: it is reported and the rest is
+/// parsed as an ordinary block item. Otherwise `local initial` is reported and parsed as `initial`, a binding
+/// becomes a local `#bind` statement, and anything else is a nested declaration.
+///
+/// ## Params
+/// - [p]: Parser state at `local`.
+/// - [h]: Hook record.
+/// - [start]: Span of `local`.
+/// - [allow_omit_semi]: Whether a sole binding may omit its `;`.
+///
+/// ## Returns
+/// The parser and the statement handle.
+parse_local_stmt(p: Parser, h: ParseHooks, start: Span, allow_omit_semi: bool) -> (Parser, StmtId) {
+  if is_dot_assign(p) {
+    (p1, local_tok) = bump(p);
+    f_retired = h.stmt.emit_retired_local;
+    p2 = f_retired(p1, h, local_tok.span);
+    (p3, item) = parse_block_item(p2, h, allow_omit_semi);
+    match item {
+      #stmt(s) -> (p3, s),
+      #tail(e) -> {
+        sp = match arena_expr_span(p3.arena, e) { #none -> start, s -> s };
+        stmt_alloc(p3, #expr(e), sp)
+      },
+    }
+  } else if tok_kind_eq(peek_at(p, 1), #kw(#initial)) {
+    (p1, local_tok) = bump(p);
+    f_err = h.stmt.emit_local_initial_error;
+    p2 = f_err(p1, h, local_tok.span);
+    f_initial = h.stmt.parse_initial_stmt;
+    f_initial(p2, h, start)
+  } else if looks_like_binding_at(p, p.pos + 1) {
+    (p1, _local) = bump(p);
+    (p2, targets, ty, value) = parse_binding_parts(p1, h, false, allow_omit_semi);
+    span = start.merge(prev_span(p2));
+    stmt_alloc(p2, #bind(StmtBind(is_local: true, targets:, ty:, value:)), span)
+  } else { parse_decl_stmt(p, h, start) }
+}

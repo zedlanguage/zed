@@ -1,0 +1,342 @@
+//! Expression union and its payload records stored in the flat AST arena.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/expr.rs
+//!
+//! Every Rust struct variant `Expr::Foo { .. }` becomes the atom `#foo(ExprFoo)` with a payload record whose
+//! fields keep the Rust names. Children are integer handles into the arena tables, so the union is flat and
+//! never recursive. The operator enums and small records come from `syntax.ast.expr_ops`.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.expr_ops.{
+  BinOp,
+  CallArg,
+  DisplayExpr,
+  ElseArm,
+  FieldUpdate,
+  MatchArm,
+  ParBoolOp,
+  Param,
+  RangeKind,
+  RecordField,
+  StringPart,
+  UnaryOp,
+};
+
+import syntax.ast.ids.{ExprId, StmtId, TypeId};
+
+/// Single generator clause inside a `for` comprehension (`i -> d in xs` or `x in 1..=n`).
+///
+/// Mirrors `zed_syntax::ForGen`.
+///
+/// ## Fields
+/// - [binders]: One or more key and value binders separated by `->`.
+/// - [iter]: Source collection or range expression.
+/// - [span]: Span covering the generator.
+struct ForGen { binders: [BindTarget], iter: ExprId, span: Span }
+
+/// Payload of `#stringInterp`: an interpolated string literal.
+///
+/// Mirrors `Expr::StringInterp`.
+///
+/// ## Fields
+/// - [raw]: Original raw token spelling, kept for lossless formatting.
+/// - [parts]: Ordered literal and hole segments (at least one hole).
+struct ExprStringInterp { raw: SymId, parts: [StringPart] }
+
+/// Payload of `#unary`: a prefix unary expression (`-x`, `!flag`).
+///
+/// Mirrors `Expr::Unary`.
+///
+/// ## Fields
+/// - [op]: Prefix operator.
+/// - [operand]: Operand expression handle.
+struct ExprUnary { op: UnaryOp, operand: ExprId }
+
+/// Payload of `#binary`: a binary expression `lhs op rhs`.
+///
+/// Mirrors `Expr::Binary`.
+///
+/// ## Fields
+/// - [op]: Binary operator.
+/// - [lhs]: Left operand handle.
+/// - [rhs]: Right operand handle.
+struct ExprBinary { op: BinOp, lhs: ExprId, rhs: ExprId }
+
+/// Payload of `#is`: a type test `expr is [not] ty`.
+///
+/// Mirrors `Expr::Is`.
+///
+/// ## Fields
+/// - [expr]: Tested expression.
+/// - [negated]: `true` for `is not`.
+/// - [ty]: Target type.
+struct ExprIs { expr: ExprId, negated: bool, ty: TypeId }
+
+/// Payload of `#range`: a range expression `start..<end`, `start..=end` or `start..`.
+///
+/// Mirrors `Expr::Range`.
+///
+/// ## Fields
+/// - [start]: Lower bound expression.
+/// - [kind]: Exclusivity kind.
+/// - [end]: Upper bound expression; `#none` for open `start..`.
+struct ExprRange { start: ExprId, kind: RangeKind, end: ExprId | #none }
+
+/// Payload of `#call`: a function call `callee(args...)`.
+///
+/// Mirrors `Expr::Call`.
+///
+/// ## Fields
+/// - [callee]: Called expression.
+/// - [args]: Call arguments.
+struct ExprCall { callee: ExprId, args: [CallArg] }
+
+/// Payload of `#infixCall`: a dedicated infix call `lhs ~op~ rhs`.
+///
+/// Mirrors `Expr::InfixCall`.
+///
+/// ## Fields
+/// - [op]: Infix function name.
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+struct ExprInfixCall { op: SymId, lhs: ExprId, rhs: ExprId }
+
+/// Payload of `#methodCall`: a method call `receiver.method(args...)`.
+///
+/// Mirrors `Expr::MethodCall`.
+///
+/// ## Fields
+/// - [receiver]: Receiver expression.
+/// - [method]: Method name.
+/// - [args]: Arguments after the receiver.
+struct ExprMethodCall { receiver: ExprId, method: SymId, args: [CallArg] }
+
+/// Payload of `#mutMethodCall`: a mutating generation call `x*.m(...)` or `grid[i]*.relax()`.
+///
+/// Mirrors `Expr::MutMethodCall`.
+///
+/// ## Fields
+/// - [receiver]: Receiver expression.
+/// - [method]: Method name.
+/// - [args]: Call arguments.
+struct ExprMutMethodCall { receiver: ExprId, method: SymId, args: [CallArg] }
+
+/// Payload of `#field`: a field access `receiver.field`.
+///
+/// Mirrors `Expr::Field`.
+///
+/// ## Fields
+/// - [receiver]: Receiver expression.
+/// - [field]: Field name.
+struct ExprField { receiver: ExprId, field: SymId }
+
+/// Payload of `#safeField`: a safe field access `receiver?.field`.
+///
+/// Mirrors `Expr::SafeField`.
+///
+/// ## Fields
+/// - [receiver]: Receiver expression.
+/// - [field]: Field name.
+struct ExprSafeField { receiver: ExprId, field: SymId }
+
+/// Payload of `#readFacet`: a facet read `receiver::facet`.
+///
+/// Mirrors `Expr::ReadFacet`.
+///
+/// ## Fields
+/// - [receiver]: Receiver expression.
+/// - [facet]: Facet name.
+struct ExprReadFacet { receiver: ExprId, facet: SymId }
+
+/// Payload of `#index`: an indexing expression `receiver[index]`.
+///
+/// Mirrors `Expr::Index`.
+///
+/// ## Fields
+/// - [receiver]: Indexed expression.
+/// - [index]: Index expression.
+struct ExprIndex { receiver: ExprId, index: ExprId }
+
+/// Payload of `#block`: a block `{ stmt; ... tail? }`.
+///
+/// Mirrors `Expr::Block`.
+///
+/// ## Fields
+/// - [stmts]: Statements in source order.
+/// - [tail]: Optional trailing result expression.
+struct ExprBlock { stmts: [StmtId], tail: ExprId | #none }
+
+/// Payload of `#lambda`: a lambda `x -> body` or `(a, b) -> body`.
+///
+/// Mirrors `Expr::Lambda`.
+///
+/// ## Fields
+/// - [params]: Lambda parameters.
+/// - [body]: Lambda body.
+struct ExprLambda { params: [Param], body: ExprId }
+
+/// Payload of `#if`: a conditional `if cond { ... } else { ... }`.
+///
+/// Mirrors `Expr::If`.
+///
+/// ## Fields
+/// - [cond]: Condition expression.
+/// - [then_branch]: Then branch expression.
+/// - [else_branch]: Optional else branch (`#if` or `#block`).
+struct ExprIf { cond: ExprId, then_branch: ExprId, else_branch: ExprId | #none }
+
+/// Payload of `#else`: a failure handling chain `expr else #atom -> fallback ...`.
+///
+/// Mirrors `Expr::Else`.
+///
+/// ## Fields
+/// - [expr]: Fallible base expression.
+/// - [arms]: Chained `else` handler arms.
+struct ExprElse { expr: ExprId, arms: [ElseArm] }
+
+/// Payload of `#match`: a pattern match `match scrutinee { arms... }`.
+///
+/// Mirrors `Expr::Match`.
+///
+/// ## Fields
+/// - [scrutinee]: Matched expression.
+/// - [arms]: Match arms.
+struct ExprMatch { scrutinee: ExprId, arms: [MatchArm] }
+
+/// Payload of `#with`: a functional struct update `base with { field = value, ... }`.
+///
+/// Mirrors `Expr::With`.
+///
+/// ## Fields
+/// - [base]: Base value expression.
+/// - [updates]: Field updates.
+struct ExprWith { base: ExprId, updates: [FieldUpdate] }
+
+/// Payload of `#withFacet`: a facet modifier `base with bound(4)`.
+///
+/// Mirrors `Expr::WithFacet`.
+///
+/// ## Fields
+/// - [base]: Base value or facet expression.
+/// - [facet]: Facet modifier name.
+/// - [args]: Facet call arguments.
+struct ExprWithFacet { base: ExprId, facet: SymId, args: [CallArg] }
+
+/// Payload of `#without`: a facet removal `base without units("m")` or `base without taint`.
+///
+/// Mirrors `Expr::Without`.
+///
+/// ## Fields
+/// - [base]: Base value expression.
+/// - [facet]: Removed facet name.
+/// - [args]: Optional parenthesized arguments; `#none` for bare `without facet`.
+struct ExprWithout { base: ExprId, facet: SymId, args: [CallArg] | #none }
+
+/// Payload of `#for`: a comprehension `for x in xs, y -> z in ys [where guard] { body }`.
+///
+/// Mirrors `Expr::For`.
+///
+/// ## Fields
+/// - [gens]: One or more generator clauses.
+/// - [guard]: Optional `where` filter guard.
+/// - [body]: Loop body block expression.
+struct ExprFor { gens: [ForGen], guard: ExprId | #none, body: ExprId }
+
+/// Payload of `#loop`: a generation loop `loop { ... }` or `loop t { ... }`.
+///
+/// Mirrors `Expr::Loop`.
+///
+/// ## Fields
+/// - [step_var]: Optional explicit step index variable `t`.
+/// - [body]: Loop body block expression.
+struct ExprLoop { step_var: SymId | #none, body: ExprId }
+
+/// Payload of `#parBool`: a flat parallel boolean chain (`a &&& b &&& c`).
+///
+/// Mirrors `Expr::ParBool`.
+///
+/// ## Fields
+/// - [op]: Parallel operator.
+/// - [operands]: Ordered operands (at least two).
+struct ExprParBool { op: ParBoolOp, operands: [ExprId] }
+
+/// Payload of `#annotated`: an annotated prefix expression (`@after(x) readPort()`).
+///
+/// Mirrors `Expr::Annotated`.
+///
+/// ## Fields
+/// - [annots]: Leading annotations.
+/// - [expr]: Annotated expression.
+struct ExprAnnotated { annots: [Annot], expr: ExprId }
+
+/// Surface expression stored in the arena expression table.
+///
+/// Mirrors `zed_syntax::Expr`.
+///
+/// ## Variants
+/// - `#int`, `#rat`, `#float`, `#string`: Literal stored as interned lexeme or raw token text.
+/// - `#stringInterp`: Interpolated string literal ([ExprStringInterp]).
+/// - `#bool`: Boolean literal.
+/// - `#name`: Identifier reference.
+/// - `#this`: Receiver keyword `this`.
+/// - `#atom`: Atom literal `#name`.
+/// - `#unary`, `#binary`, `#is`, `#range`: Operator forms ([ExprUnary], [ExprBinary], [ExprIs], [ExprRange]).
+/// - `#call`, `#infixCall`, `#methodCall`, `#mutMethodCall`: Calls ([ExprCall], [ExprInfixCall],
+///   [ExprMethodCall], [ExprMutMethodCall]).
+/// - `#field`, `#safeField`, `#readFacet`, `#index`: Access forms ([ExprField], [ExprSafeField],
+///   [ExprReadFacet], [ExprIndex]).
+/// - `#tuple`, `#array`: Tuple and array literals with their element handles.
+/// - `#record`: Record display `{ x: 1, y: 2 }`.
+/// - `#display`: Collection or empty morphism display.
+/// - `#block`, `#lambda`, `#if`, `#else`, `#match`: Control forms ([ExprBlock], [ExprLambda], [ExprIf],
+///   [ExprElse], [ExprMatch]).
+/// - `#with`, `#withFacet`, `#without`: Update and facet forms ([ExprWith], [ExprWithFacet], [ExprWithout]).
+/// - `#for`, `#loop`: Comprehension and generation loop ([ExprFor], [ExprLoop]).
+/// - `#parBool`: Parallel boolean chain ([ExprParBool]).
+/// - `#annotated`: Annotated expression ([ExprAnnotated]).
+/// - `#opFunc`: Operator used as a function value, such as `(+)`.
+/// - `#error`: Recovery node emitted when expression parsing fails.
+type Expr = #int(SymId)
+  | #rat(SymId)
+  | #float(SymId)
+  | #string(SymId)
+  | #stringInterp(ExprStringInterp)
+  | #bool(bool)
+  | #name(SymId)
+  | #this
+  | #atom(SymId)
+  | #unary(ExprUnary)
+  | #binary(ExprBinary)
+  | #is(ExprIs)
+  | #range(ExprRange)
+  | #call(ExprCall)
+  | #infixCall(ExprInfixCall)
+  | #methodCall(ExprMethodCall)
+  | #mutMethodCall(ExprMutMethodCall)
+  | #field(ExprField)
+  | #safeField(ExprSafeField)
+  | #readFacet(ExprReadFacet)
+  | #index(ExprIndex)
+  | #tuple([ExprId])
+  | #array([ExprId])
+  | #record([RecordField])
+  | #display(DisplayExpr)
+  | #block(ExprBlock)
+  | #lambda(ExprLambda)
+  | #if(ExprIf)
+  | #else(ExprElse)
+  | #match(ExprMatch)
+  | #with(ExprWith)
+  | #withFacet(ExprWithFacet)
+  | #without(ExprWithout)
+  | #for(ExprFor)
+  | #loop(ExprLoop)
+  | #parBool(ExprParBool)
+  | #annotated(ExprAnnotated)
+  | #opFunc(BinOp)
+  | #error;

@@ -1,0 +1,422 @@
+//! Brace classification for `{ ... }` in expression, head, and body position
+//! (`zed/selfhost/syntax/parser/display.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/display.rs
+//!
+//! First part of the `display.rs` port (`design/02-02 §3.1`): deciding whether a `{` starts a block, a record
+//! display, a set or map display, or a bare ungrouped lambda, and reporting `#blockInHead` and
+//! `#displayInBody` for braces in the wrong position. The display and block parsers are in
+//! `syntax.parser.display_items`. Bracket groups are skipped in `O(1)` through the bracket table, so every
+//! token is inspected at most once by its immediately enclosing `{ ... }` (`O(N)` in total).
+
+import span.types.{Span};
+
+import syntax.token.{Keyword};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.error_payload.{SyntaxErrorBlockInHead, SyntaxErrorDisplayInBody};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{at, current, find_matching_paren, peek_at, push_error};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.display_lookahead.{
+  ScanStatus,
+  kind_at,
+  looks_like_block_bodied_decl_at,
+  looks_like_param_list_at,
+};
+
+import syntax.parser.display_items.{
+  looks_like_record_display,
+  parse_block_expr,
+  parse_display_expr,
+  parse_record_display,
+};
+
+/// What a non-record `{ ... }` in body position contains.
+///
+/// Mirrors the private enum `BodyBraceKind`.
+///
+/// ## Variants
+/// - `#block`: A valid statement block.
+/// - `#display`: A set or map display literal.
+/// - `#bareLambda`: A block whose content is an ungrouped lambda.
+type BodyBraceKind = #block | #display | #bareLambda;
+
+/// Loop state of [classify_non_record_body_brace].
+///
+/// Mirrors the mutable locals of `Parser::classify_non_record_body_brace`.
+///
+/// ## Fields
+/// - [j]: Index of the next token to inspect.
+/// - [saw_lambda_arrow]: Whether a top-level lambda `->` was seen.
+/// - [in_for_head]: Whether the scan is inside a `for` head.
+/// - [head_ctrl_braces]: Number of control-form bodies still open inside the `for` head.
+struct BraceScan { j: int, saw_lambda_arrow: bool, in_for_head: bool, head_ctrl_braces: int }
+
+/// Parses a `{ ... }` expression in ordinary expression or head position.
+///
+/// Mirrors `Parser::parse_expr_brace` (`design/02-02 §3.1`). A block in head position is parsed and then
+/// reported with `#blockInHead`.
+///
+/// ## Params
+/// - [p]: Parser state at `{`.
+/// - [h]: Hook record.
+/// - [in_head]: Whether the brace is in `if`/`match` head position.
+///
+/// ## Returns
+/// The parser and the expression.
+parse_expr_brace(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
+  start = current(p).span;
+  if looks_like_block_in_expr(p, h) {
+    (p1, id) = parse_block_expr(p, h);
+    if in_head {
+      // The error covers the whole block, or the `{` when the block has no span.
+      span = match arena_expr_span(p1.arena, id) { #none -> start, s -> s };
+      (push_error(p1, #blockInHead(SyntaxErrorBlockInHead(span:))), id)
+    } else { (p1, id) }
+  } else if looks_like_record_display(p) { parse_record_display(p, h) } else { parse_display_expr(p, h) }
+}
+
+/// Parses a `{ ... }` block in body position.
+///
+/// Mirrors `Parser::parse_body_block` (`design/02-02 §3.1`). A record display, a set or map display, or a
+/// bare ungrouped lambda is parsed as written and reported with `#displayInBody`, which carries the repair.
+///
+/// ## Params
+/// - [p]: Parser state at the body.
+/// - [h]: Hook record.
+/// - [wrap_in_block]: Whether the repair wraps the display in a block.
+///
+/// ## Returns
+/// The parser and the body expression.
+parse_body_block(p: Parser, h: ParseHooks, wrap_in_block: bool) -> (Parser, ExprId) {
+  start = current(p).span;
+  if !at(p, #lBrace) || looks_like_block_in_expr(p, h) {
+    parse_block_expr(p, h)
+  } else if looks_like_record_display(p) {
+    (p1, id) = parse_record_display(p, h);
+    (emit_body_brace_error(p1, id, start, wrap_in_block, #none), id)
+  } else {
+    match classify_non_record_body_brace(p, h) {
+      #display -> {
+        (p1, id) = parse_display_expr(p, h);
+        (emit_body_brace_error(p1, id, start, wrap_in_block, #none), id)
+      },
+      #bareLambda -> {
+        (p1, id) = parse_block_expr(p, h);
+        // The repair groups the tail lambda, so the error names its span.
+        lambda_span = match arena_expr(p1.arena, id) {
+          #block(b) -> match b.tail { #none -> #none, t -> arena_expr_span(p1.arena, t) },
+          _ -> #none,
+        };
+        (emit_body_brace_error(p1, id, start, wrap_in_block, lambda_span), id)
+      },
+      #block -> parse_block_expr(p, h),
+    }
+  }
+}
+
+/// Records a `#displayInBody` error for the expression [id].
+///
+/// Mirrors `Parser::emit_body_brace_error`. The error span is the expression's span, or [fallback] when it
+/// has none.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [id]: Misplaced display or block.
+/// - [fallback]: Span used when [id] has no span.
+/// - [wrap_in_block]: Whether the repair wraps the display in a block.
+/// - [lambda_span]: Span of a bare tail lambda, if any.
+///
+/// ## Returns
+/// The parser with the error recorded.
+emit_body_brace_error(
+  p: Parser,
+  id: ExprId,
+  fallback: Span,
+  wrap_in_block: bool,
+  lambda_span: Span | #none,
+) -> Parser {
+  span = match arena_expr_span(p.arena, id) { #none -> fallback, s -> s };
+  push_error(p, #displayInBody(SyntaxErrorDisplayInBody(span:, wrap_in_block:, lambda_span:)))
+}
+
+/// Reports whether a keyword right after `{` always starts a block.
+///
+/// Mirrors the keyword list in the first test of `Parser::looks_like_block_in_expr`.
+///
+/// ## Params
+/// - [kw]: Keyword after `{`.
+///
+/// ## Returns
+/// `true` for `return`, `local`, `struct`, `type`, `import`, `initial`, `while`, `until`, and `break`.
+is_block_start_kw(kw: Keyword) -> bool = kw == #return
+  || kw == #local
+  || kw == #struct
+  || kw == #type
+  || kw == #import
+  || kw == #initial
+  || kw == #while
+  || kw == #until
+  || kw == #break;
+
+/// Classifies token [j] for the block lookahead.
+///
+/// Mirrors one round of the scanning loop of `Parser::looks_like_block_in_expr`. A `;`, `=`, or `<-` before
+/// the closing `}` means a block; bracket groups are skipped.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [j]: Token index to inspect.
+///
+/// ## Returns
+/// The next index and the scan status.
+block_scan_step(p: Parser, j: int) -> (int, ScanStatus) = match kind_at(p, j) {
+  #none -> (j, #no),
+  #lParen -> block_scan_skip_group(p, j),
+  #lBracket -> block_scan_skip_group(p, j),
+  #lBrace -> block_scan_skip_group(p, j),
+  #semi -> (j, #yes),
+  #eq -> (j, #yes),
+  #leftArrow -> (j, #yes),
+  #rBrace -> (j, #no),
+  #eof -> (j, #no),
+  _ -> (j + 1, #cont),
+};
+
+/// Skips the bracket group opened at [j] during the block lookahead.
+///
+/// Mirrors the bracket arm of `Parser::looks_like_block_in_expr`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [j]: Token index of the opening bracket.
+///
+/// ## Returns
+/// The index after the group and `#cont`, or `#no` for an unmatched bracket.
+block_scan_skip_group(p: Parser, j: int) -> (int, ScanStatus) = match find_matching_paren(p, j) {
+  #none -> (j, #no),
+  close -> (close + 1, #cont),
+};
+
+/// Reports whether the `{` at the cursor starts a statement, a declaration item, or a single value binding.
+///
+/// Mirrors `Parser::looks_like_block_in_expr` (`&('{' (Item | SingleBind))`). The cursor does not move.
+///
+/// ## Params
+/// - [p]: Parser state at `{`.
+/// - [_h]: Hook record (unused; part of the hook type).
+///
+/// ## Returns
+/// `true` when the brace starts a block.
+looks_like_block_in_expr(p: Parser, _h: ParseHooks) -> bool {
+  starts_item = match peek_at(p, 1) { #kw(kw) -> is_block_start_kw(kw), #annot(_) -> true, _ -> false };
+  if starts_item || looks_like_block_bodied_decl_at(p, p.pos + 1) { true } else {
+    r = loop {
+      initial .j: int = p.pos + 1;
+      initial .status: ScanStatus = #cont;
+      while status == #cont;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      j2_s2 = block_scan_step(p, j);
+      (j2, s2) = j2_s2;
+      j' = j2;
+      status' = s2;
+    };
+    r.status == #yes
+  }
+}
+
+/// Classifies a non-record `{ ... }` in body position.
+///
+/// Mirrors `Parser::classify_non_record_body_brace` (`design/02-02 §3.1`). A top-level `,` means a display. A
+/// top-level `->` means a display unless it follows a lambda head right after the `{`, in which case the
+/// brace holds a bare lambda. Inside a `for` head, commas and arrows belong to the head, and the head ends at
+/// the `{` of the loop body. Failure-arm patterns after `else` are skipped whole.
+///
+/// ## Params
+/// - [p]: Parser state at `{`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The brace kind.
+classify_non_record_body_brace(p: Parser, h: ParseHooks) -> BodyBraceKind = if tok_kind_eq(
+  peek_at(p, 1),
+  #rBrace,
+) { #block } else {
+  r = loop {
+    initial .st: BraceScan = BraceScan(
+      j: p.pos + 1,
+      saw_lambda_arrow: false,
+      in_for_head: false,
+      head_ctrl_braces: 0,
+    );
+    initial .res: BodyBraceKind | #none = #none;
+    while match res { #none -> true, _kind -> false };
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    st2_out = classify_step(p, h, st);
+    (st2, out) = st2_out;
+    st' = st2;
+    res' = out;
+  };
+  match r.res { #none -> #block, kind -> kind }
+};
+
+/// Runs one round of the [classify_non_record_body_brace] scan.
+///
+/// Mirrors one iteration of the scanning loop of `Parser::classify_non_record_body_brace`. Running past the
+/// last token gives `#block`, as after the Rust loop.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+/// - [st]: Scan state.
+///
+/// ## Returns
+/// The new scan state, and the brace kind when the scan stops.
+classify_step(p: Parser, h: ParseHooks, st: BraceScan) -> (BraceScan, BodyBraceKind | #none) = match kind_at(
+  p,
+  st.j,
+) {
+  #none -> (st, #block),
+  #kw(kw) -> classify_kw(p, h, st, kw),
+  #lParen -> classify_group(p, st, false),
+  #lBracket -> classify_group(p, st, false),
+  #lBrace -> classify_group(p, st, true),
+  #comma -> if !st.in_for_head then (st, #display) else (st with { j = st.j + 1 }, #none),
+  #arrow -> classify_arrow(p, st),
+  #rBrace -> (st, if st.saw_lambda_arrow then #bareLambda else #block),
+  #eof -> (st, if st.saw_lambda_arrow then #bareLambda else #block),
+  _ -> (st with { j = st.j + 1 }, #none),
+};
+
+/// Handles a keyword during the [classify_non_record_body_brace] scan.
+///
+/// Mirrors the keyword arms of `Parser::classify_non_record_body_brace`. `for` opens a `for` head (or, inside
+/// one, a nested control form); `if`, `match`, and `loop` inside a `for` head open a control form whose body
+/// brace does not end the head; `else` skips a following failure-arm pattern.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+/// - [st]: Scan state at the keyword.
+/// - [kw]: The keyword.
+///
+/// ## Returns
+/// The new scan state and `#none` (the scan continues).
+classify_kw(p: Parser, h: ParseHooks, st: BraceScan, kw: Keyword) -> (BraceScan, BodyBraceKind | #none) {
+  next = st.j + 1;
+  is_ctrl = kw == #if || kw == #match || kw == #loop;
+  if kw == #for {
+    if st.in_for_head then (st with { head_ctrl_braces = st.head_ctrl_braces + 1, j = next }, #none) else (
+      st with { in_for_head = true, head_ctrl_braces = 0, j = next },
+      #none,
+    )
+  } else if is_ctrl {
+    braces = if st.in_for_head then st.head_ctrl_braces + 1 else st.head_ctrl_braces;
+    (st with { head_ctrl_braces = braces, j = next }, #none)
+  } else if kw == #else {
+    // Resume after the arm's `->`, or right after `else` when no pattern follows.
+    f_arrow = h.expr.else_pattern_arrow_end_at;
+    after = match f_arrow(p, h, next) { #none -> next, end -> end };
+    (st with { j = after }, #none)
+  } else { (st with { j = next }, #none) }
+}
+
+/// Skips a bracket group during the [classify_non_record_body_brace] scan.
+///
+/// Mirrors the bracket arm of `Parser::classify_non_record_body_brace`. Inside a `for` head, a `{` after a
+/// complete operand either closes a nested control form or starts the loop body, which ends the head.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [st]: Scan state at the opening bracket.
+/// - [is_brace]: Whether the bracket is `{`.
+///
+/// ## Returns
+/// The new scan state, and `#block` for an unmatched bracket.
+classify_group(p: Parser, st: BraceScan, is_brace: bool) -> (BraceScan, BodyBraceKind | #none) {
+  st1 = if is_brace && st.in_for_head && prev_ends_head_operand(p, st.j) {
+    if st.head_ctrl_braces > 0 then st with { head_ctrl_braces = st.head_ctrl_braces - 1 } else st with {
+      in_for_head = false,
+    }
+  } else { st };
+  match find_matching_paren(p, st.j) { #none -> (st1, #block), close -> (st1 with { j = close + 1 }, #none) }
+}
+
+/// Handles a `->` during the [classify_non_record_body_brace] scan.
+///
+/// Mirrors the arrow arm of `Parser::classify_non_record_body_brace`. Only the first top-level arrow outside
+/// a `for` head is examined.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [st]: Scan state at the arrow.
+///
+/// ## Returns
+/// The new scan state, and `#display` when the arrow is a map entry arrow.
+classify_arrow(p: Parser, st: BraceScan) -> (BraceScan, BodyBraceKind | #none) = if !st.in_for_head
+  && !st.saw_lambda_arrow {
+  if !is_body_lambda_head(p, st.j) then (st, #display) else (
+    st with { saw_lambda_arrow = true, j = st.j + 1 },
+    #none,
+  )
+} else { (st with { j = st.j + 1 }, #none) };
+
+/// Reports whether the arrow at [arrow_idx] ends a lambda head that starts right after the `{`.
+///
+/// Mirrors `Parser::is_body_lambda_head`. The head is either one identifier or a parenthesized parameter list
+/// whose `)` is right before the arrow.
+///
+/// ## Params
+/// - [p]: Parser state at `{`.
+/// - [arrow_idx]: Token index of the `->` (at least `p.pos + 1`).
+///
+/// ## Returns
+/// `true` for a lambda head.
+is_body_lambda_head(p: Parser, arrow_idx: int) -> bool {
+  ident_head = arrow_idx == p.pos + 2 && match peek_at(p, 1) { #ident(_) -> true, _ -> false };
+  ident_head
+    || tok_kind_eq(peek_at(p, 1), #lParen)
+      && match find_matching_paren(p, p.pos + 1) {
+        #none -> false,
+        close -> close == arrow_idx - 1 && looks_like_param_list_at(p, p.pos + 1, arrow_idx - 1),
+      }
+}
+
+/// Reports whether the token before the `{` at [brace_idx] ends an operand.
+///
+/// Mirrors `Parser::prev_ends_head_operand`. Such a `{` inside a `for` head starts a body rather than a
+/// display operand.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [brace_idx]: Token index of the `{` (at least 1).
+///
+/// ## Returns
+/// `true` when the previous token is a name, literal, atom, `_`, `true`/`false`/`this`, closing bracket, or
+/// `..`.
+prev_ends_head_operand(p: Parser, brace_idx: int) -> bool = match kind_at(p, brace_idx - 1) {
+  #ident(_) -> true,
+  #intLit -> true,
+  #floatLit -> true,
+  #ratLit -> true,
+  #stringLit -> true,
+  #atom(_) -> true,
+  #wildAtom -> true,
+  #underscore -> true,
+  #kw(kw) -> kw == #true || kw == #false || kw == #this,
+  #rParen -> true,
+  #rBracket -> true,
+  #rBrace -> true,
+  #dotDot -> true,
+  _ -> false,
+};

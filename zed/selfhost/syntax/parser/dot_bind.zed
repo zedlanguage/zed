@@ -1,0 +1,261 @@
+//! Dot-aware block bindings: dispatch, retired `local`, and leading-dot recovery
+//! (`zed/selfhost/syntax/parser/dot_bind.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/dot_bind.rs
+//!
+//! Holds the dispatchers `try_parse_dot_block_stmt` and `looks_like_dot_decl_item` of `parser/dot_bind.rs`
+//! and its error helpers: the fix-it span of a retired `local`, the top-level leading `.`, a leading `.` in
+//! expression position, and a missing `;` before `.x = 1;`. The lookahead predicates are in
+//! `syntax.parser.dot_bind_look` and the binding parsers in `syntax.parser.dot_bind_parse`. `LoopFrame` and
+//! `is_dot_assign` are in `syntax.parser.core`. Every function is `O(1)` apart from its lookahead scans, its
+//! sub-parses, and the byte scan for the `.` of a missing-`;` fix-it.
+
+import span.types.{Span, byte_pos_new, span_new, u32_max};
+
+import syntax.ast.{arena_alloc_expr, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import syntax.error_payload.{
+  SyntaxErrorLeadingDotExpr,
+  SyntaxErrorMissingSemiBeforeDotBind,
+  SyntaxErrorRetiredLocalBinding,
+  SyntaxErrorTopLevelDotBinding,
+};
+
+import syntax.parser.core.{Parser, is_dot_assign};
+
+import syntax.parser.core_cursor.{at, at_eof, bump, current, eat, push_error};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{sync_to_stmt};
+
+import syntax.parser.dot_bind_look.{
+  looks_like_ack_push_at,
+  looks_like_dot_binding_at,
+  looks_like_dot_indexed_def_at,
+  looks_like_record_destruct_at,
+  looks_like_tuple_destruct_at,
+};
+
+import syntax.parser.dot_bind_parse.{parse_ack_push_stmt, parse_dot_binding_stmt, parse_dot_indexed_def_stmt};
+
+/// Computes a deletion span that covers a keyword and one following ASCII space, if any.
+///
+/// Mirrors `Parser::keyword_delete_span`. The end offset saturates at `u32::MAX`.
+///
+/// ## Params
+/// - [p]: Parser state (its source bytes are read).
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+/// - [kw_span]: Span of the keyword.
+///
+/// ## Returns
+/// [kw_span], extended by one byte when a space follows it.
+keyword_delete_span(p: Parser, h: ParseHooks, kw_span: Span) -> Span {
+  end = kw_span.end.raw;
+  // Byte 32 is an ASCII space.
+  next = p.bytes[end] else #outOfBounds -> -1;
+  wide = if next == 32 then end + 1 else end;
+  span_new(kw_span.file, kw_span.start, byte_pos_new(if wide > u32_max() then u32_max() else wide))
+}
+
+/// Records `#retiredLocalBinding` for a block-level `local` in `#dotAssign` mode.
+///
+/// Mirrors `Parser::emit_retired_local`. The fix-it deletes the keyword and one following space.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record, passed to [keyword_delete_span].
+/// - [local_span]: Span of the `local` keyword.
+///
+/// ## Returns
+/// The parser with the error recorded.
+emit_retired_local(p: Parser, h: ParseHooks, local_span: Span) -> Parser {
+  delete_span = keyword_delete_span(p, h, local_span);
+  push_error(
+    p,
+    #retiredLocalBinding(SyntaxErrorRetiredLocalBinding(local_span:, delete_span:, span: local_span)),
+  )
+}
+
+/// Consumes a top-level leading `.` in `#dotAssign` mode and records `#topLevelDotBinding`.
+///
+/// Mirrors `Parser::consume_top_level_leading_dot`. The error span runs from the `.` to the end of the next
+/// token, or is the `.` alone at end of input.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+///
+/// ## Returns
+/// The parser and `true` iff a `.` was consumed.
+consume_top_level_leading_dot(p: Parser, h: ParseHooks) -> (Parser, bool) {
+  if !is_dot_assign(p) || p.in_block_depth > 0 || !at(p, #dot) { (p, false) } else {
+    (p1, tok) = bump(p);
+    dot_span = tok.span;
+    span = if at_eof(p1) then dot_span else dot_span.merge(current(p1).span);
+    (push_error(p1, #topLevelDotBinding(SyntaxErrorTopLevelDotBinding(dot_span:, span:))), true)
+  }
+}
+
+/// Recovers from a leading `.` in expression position in `#dotAssign` mode.
+///
+/// Mirrors `Parser::parse_leading_dot_expr_recovery`. The `.` is consumed and `#leadingDotExpr` recorded.
+/// Before `;`, `}`, or end of input an `#error` expression is allocated; otherwise the primary expression
+/// after the `.` is parsed.
+///
+/// ## Params
+/// - [p]: Parser state at the `.`.
+/// - [h]: Hook record; supplies `parse_primary`.
+/// - [in_head]: Whether the expression is in a block head (forwarded to `parse_primary`).
+///
+/// ## Returns
+/// The parser and the recovered expression.
+parse_leading_dot_expr_recovery(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
+  (p1, tok) = bump(p);
+  dot_span = tok.span;
+  next_span = current(p1).span;
+  span = if at_eof(p1) then dot_span else dot_span.merge(next_span);
+  p2 = push_error(p1, #leadingDotExpr(SyntaxErrorLeadingDotExpr(dot_span:, span:)));
+  if at_eof(p2) || at(p2, #semi) || at(p2, #rBrace) {
+    // Nothing follows the `.`; keep an error node in its place.
+    (a, id) = arena_alloc_expr(p2.arena, #error, span);
+    (p2 with { arena = a }, id)
+  } else {
+    parse_primary = h.expr.parse_primary;
+    parse_primary(p2, h, in_head)
+  }
+}
+
+/// Recovers from a missing `;` before `.x = 1;` after an expression, as in `f()\n.x = 1;`.
+///
+/// Mirrors `Parser::try_recover_missing_semi_dot_bind`. Applies only in `#dotAssign` mode, at `=`, when
+/// [expr] is a field access whose receiver has a span.
+///
+/// ## Params
+/// - [p]: Parser state at the token after [expr].
+/// - [h]: Hook record.
+/// - [expr]: The expression just parsed.
+///
+/// ## Returns
+/// The parser and `true` iff the recovery ran.
+try_recover_missing_semi_dot_bind(p: Parser, h: ParseHooks, expr: ExprId) -> (Parser, bool) {
+  if !is_dot_assign(p) || !at(p, #eq) { (p, false) } else {
+    match arena_expr(p.arena, expr) {
+      #field(f) -> match arena_expr_span(p.arena, f.receiver) {
+        #none -> (p, false),
+        recv_span -> (recover_missing_semi_dot_bind(p, h, recv_span), true),
+      },
+      _ -> (p, false),
+    }
+  }
+}
+
+/// Records `#missingSemiBeforeDotBind`, parses the value after `=`, and resynchronizes.
+///
+/// Mirrors the part of `Parser::try_recover_missing_semi_dot_bind` after its checks. The fix-it points at the
+/// first `.` after the receiver.
+///
+/// ## Params
+/// - [p]: Parser state at the `=`.
+/// - [h]: Hook record; supplies `parse_expr`.
+/// - [recv_span]: Span of the receiver of the field access.
+///
+/// ## Returns
+/// The parser after the value and the optional `;`.
+recover_missing_semi_dot_bind(p: Parser, h: ParseHooks, recv_span: Span) -> Parser {
+  (p1, eq_tok) = bump(p);
+  eq_span = eq_tok.span;
+  off = missing_semi_dot_offset(p1, recv_span.end.raw);
+  dot_pos = byte_pos_new(if off > u32_max() then u32_max() else off);
+  dot_start = span_new(eq_span.file, dot_pos, dot_pos);
+  p2 = push_error(
+    p1,
+    #missingSemiBeforeDotBind(SyntaxErrorMissingSemiBeforeDotBind(dot_start:, eq_span:, span: eq_span)),
+  );
+  parse_expr = h.expr.parse_expr;
+  (p3, _value) = parse_expr(p2, h);
+  (p4, semi) = eat(p3, #semi);
+  match semi { #none -> if at(p4, #rBrace) || at_eof(p4) then p4 else sync_to_stmt(p4), _s -> p4 }
+}
+
+/// Returns the byte offset of the first `.` at or after [end] in the source.
+///
+/// Mirrors `self.source.get(end..).and_then(|s| s.find('.')).map_or(end, |off| end + off)`. `str::get` fails
+/// past the end of the source and inside a multi-byte character (at a continuation byte `0x80..=0xBF`); then,
+/// and when no `.` follows, the result is [end].
+///
+/// ## Params
+/// - [p]: Parser state (its source bytes are read).
+/// - [end]: Byte offset where the search starts.
+///
+/// ## Returns
+/// The offset of the `.`, or [end].
+missing_semi_dot_offset(p: Parser, end: int) -> int {
+  bs = p.bytes;
+  n = bs.len;
+  first = bs[end] else #outOfBounds -> -1;
+  if end > n || first >= 0x80 && first <= 0xBF { end } else {
+    // Byte 46 is `.`; scan to it or to the end of the source.
+    found = loop {
+      initial .k: int = end;
+      while k < n && (bs[k] else #outOfBounds -> 46) != 46;
+      k' = k + 1;
+    }.k;
+    if found < n then found else end
+  }
+}
+
+/// Parses a dot-aware binding, destructuring, or `AckPush` block statement, if one starts here.
+///
+/// Mirrors `Parser::try_parse_dot_block_stmt`. The forms are tried in the Rust order: exposed indexed
+/// definition, `AckPush`, tuple destructuring, record destructuring, plain binding.
+///
+/// ## Params
+/// - [p]: Parser state at the first token of the statement.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the statement.
+/// - [allow_omit_semi]: Whether the `;` may be omitted before `}`.
+///
+/// ## Returns
+/// The parser and the new statement, or the unchanged parser and `#none`.
+try_parse_dot_block_stmt(p: Parser, h: ParseHooks, start: Span, allow_omit_semi: bool) -> (
+  Parser,
+  StmtId | #none,
+) {
+  pos = p.pos;
+  if looks_like_dot_indexed_def_at(p, h, pos) {
+    parse_dot_indexed_def_stmt(p, h, start)
+  } else if looks_like_ack_push_at(p, h, pos) {
+    parse_ack_push_stmt(p, h, start)
+  } else if looks_like_tuple_destruct_at(p, h, pos) {
+    // Destructuring is in `parser/dot_destruct.rs`, so it goes through the hooks.
+    parse_tuple_destruct_stmt = h.stmt.parse_tuple_destruct_stmt;
+    parse_tuple_destruct_stmt(p, h, start, allow_omit_semi)
+  } else if looks_like_record_destruct_at(p, h, pos) {
+    parse_record_destruct_stmt = h.stmt.parse_record_destruct_stmt;
+    parse_record_destruct_stmt(p, h, start, allow_omit_semi)
+  } else if looks_like_dot_binding_at(p, h, pos) {
+    parse_dot_binding_stmt(p, h, start, allow_omit_semi)
+  } else { (p, #none) }
+}
+
+/// Reports whether any dot-aware binding, destructuring, or `AckPush` declaration item starts here.
+///
+/// Mirrors `Parser::looks_like_dot_decl_item`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record, passed to the lookahead predicates.
+///
+/// ## Returns
+/// `true` iff one of the five lookahead predicates matches at the cursor.
+looks_like_dot_decl_item(p: Parser, h: ParseHooks) -> bool {
+  pos = p.pos;
+  looks_like_dot_indexed_def_at(p, h, pos)
+    || looks_like_ack_push_at(p, h, pos)
+    || looks_like_tuple_destruct_at(p, h, pos)
+    || looks_like_record_destruct_at(p, h, pos)
+    || looks_like_dot_binding_at(p, h, pos)
+}

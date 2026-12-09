@@ -1,0 +1,367 @@
+//! Lowering of a parsed PEG grammar into the flat tables of `CompiledPeg`.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/compile.rs
+//!
+//! Holds `CompiledPeg::compile` and the lowering helpers (`lower_expr`, `finish_clause_list`,
+//! `lower_literal`, `lower_char_class`, `lower_ref`, `push_clause`). The Rust `lower_expr` runs an explicit
+//! work stack; this port recurses instead. Both visit the expression in post-order and push clauses in the
+//! same order, so clause ids, child lists and the first reported error all agree. Recursion depth is bounded
+//! by the parser nesting limit of 256. Every node is lowered once and each table only grows, so compilation
+//! is `O(n)` in the grammar size.
+
+import syntax.peg.compile_escape.{parse_char_class_ranges, unescape_peg_literal};
+
+import syntax.peg.compile_types.{
+  ClauseId,
+  CompiledClause,
+  CompiledClauseCharClass,
+  CompiledClauseChoice,
+  CompiledClauseLiteral,
+  CompiledClauseRuleRef,
+  CompiledClauseSeq,
+  CompiledClauseSepList,
+  CompiledPeg,
+  PegExecError,
+  PegExecErrorDuplicateRule,
+  PegExecErrorUndefinedRule,
+  compiled_peg_rule_id,
+};
+
+import syntax.peg.rule_index.{RuleIndex, rule_index_define, rule_index_new};
+
+import syntax.peg.types.{PegAlt, PegExpr, PegGrammar, PegRule};
+
+/// Compiles a parsed [gram] into flat arena tables.
+///
+/// Mirrors `CompiledPeg::compile`. Rule names are interned first, so references may point forward. A rule
+/// with one alternative compiles to that alternative's clause; any other count compiles to a `#choice` over
+/// the alternatives (an empty one for zero alternatives).
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+///
+/// ## Returns
+/// The compiled grammar.
+///
+/// ## Fails
+/// - [#duplicateRule]: Two rules share a name (the second one is reported).
+/// - [#undefinedRule]: A reference names neither a rule nor `ANY`.
+/// - [#invalidCharClass]: A character class fails to decode.
+compiled_peg_compile(gram: PegGrammar) -> CompiledPeg | PegExecError {
+  names = loop idx {
+    initial .ix: RuleIndex = rule_index_new();
+    initial .rule_names: [Utf8String] = [];
+    initial .dup: Utf8String | #none = #none;
+    while idx < gram.rules.len && dup == #none;
+    name = (gram.rules[idx] else #outOfBounds -> PegRule(name: "", line: 0, alternatives: [])).name;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    ix2_prev = rule_index_define(ix, name, idx);
+    (ix2, prev) = ix2_prev;
+    ix' = ix2;
+    rule_names' = rule_names.push(name);
+    // The first name seen twice stops compilation.
+    dup' = match prev { #none -> #none, _ -> name };
+  };
+  match names.dup {
+    #none -> lower_rules(
+      gram,
+      CompiledPeg(
+        interner: names.ix.interner,
+        sym_to_rule: names.ix.sym_to_rule,
+        rule_names: names.rule_names,
+        rule_clauses: [],
+        clauses: [],
+        children: [],
+        lit_bytes: [],
+        char_ranges: [],
+      ),
+    ),
+    name -> #duplicateRule(PegExecErrorDuplicateRule(name:)),
+  }
+}
+
+/// Lowers the body of every rule of [gram] in declaration order.
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+/// - [g]: Compiled tables with the rule names filled in.
+///
+/// ## Returns
+/// [g] with one body clause per rule.
+///
+/// ## Fails
+/// - [PegExecError]: The first lowering error.
+local lower_rules(gram: PegGrammar, g: CompiledPeg) -> CompiledPeg | PegExecError {
+  r = loop idx {
+    initial .cur = g;
+    initial .fail: PegExecError | #none = #none;
+    initial done = false;
+    while idx < gram.rules.len && !done;
+    rule: PegRule = gram.rules[idx] else #outOfBounds -> PegRule(name: "", line: 0, alternatives: []);
+    // One alternative lowers directly; any other count becomes an ordered choice.
+    lowered = if rule.alternatives.len == 1 {
+      lower_expr(
+        cur,
+        rule.name,
+        (rule.alternatives[0] else #outOfBounds -> PegAlt(expr: #seq([]), layer: #none, line: 0)).expr,
+      )
+    } else { lower_alternatives(cur, rule) };
+    match lowered {
+      (g2, clause) -> {
+        cur' = g2 with { rule_clauses = g2.rule_clauses.push(clause) };
+      },
+      e -> {
+        fail' = e;
+        done' = true;
+      },
+    };
+  };
+  match r.fail { #none -> r.cur, e -> e }
+}
+
+/// Lowers each alternative of [rule] and joins them in a `#choice` clause.
+///
+/// ## Params
+/// - [g]: Compiled tables.
+/// - [rule]: Rule with zero or at least two alternatives.
+///
+/// ## Returns
+/// The updated tables and the id of the `#choice` clause.
+///
+/// ## Fails
+/// - [PegExecError]: The first lowering error.
+local lower_alternatives(g: CompiledPeg, rule: PegRule) -> (CompiledPeg, ClauseId) | PegExecError {
+  r = loop a {
+    initial .cur = g;
+    initial .ids: [ClauseId] = [];
+    initial .fail: PegExecError | #none = #none;
+    initial done = false;
+    while a < rule.alternatives.len && !done;
+    alt: PegAlt = rule.alternatives[a] else #outOfBounds -> PegAlt(expr: #seq([]), layer: #none, line: 0);
+    match lower_expr(cur, rule.name, alt.expr) {
+      (g2, id) -> {
+        cur' = g2;
+        ids' = ids.push(id);
+      },
+      e -> {
+        fail' = e;
+        done' = true;
+      },
+    };
+  };
+  match r.fail { #none -> finish_clause_list(r.cur, r.ids, true), e -> e }
+}
+
+/// Appends [clause] to the clause table.
+///
+/// Mirrors `CompiledPeg::push_clause`.
+///
+/// ## Params
+/// - [g]: Compiled tables.
+/// - [clause]: Clause to add.
+///
+/// ## Returns
+/// The updated tables and the new clause id.
+local push_clause(g: CompiledPeg, clause: CompiledClause) -> (CompiledPeg, ClauseId) = (
+  g with { clauses = g.clauses.push(clause) },
+  g.clauses.len,
+);
+
+/// Lowers one expression of rule [owner] in post-order.
+///
+/// Mirrors `CompiledPeg::lower_expr` and `lower_enter`: children are lowered before their parent, and a
+/// `#wrapper` lowers to its inner expression only.
+///
+/// ## Params
+/// - [g]: Compiled tables.
+/// - [owner]: Name of the rule being lowered (for error messages).
+/// - [expr]: Expression to lower.
+///
+/// ## Returns
+/// The updated tables and the clause id of [expr].
+///
+/// ## Fails
+/// - [PegExecError]: An undefined reference or an invalid character class.
+local lower_expr(g: CompiledPeg, owner: Utf8String, expr: PegExpr) -> (CompiledPeg, ClauseId)
+  | PegExecError = match expr {
+  #choice(xs) -> lower_list(g, owner, xs, true),
+  #seq(xs) -> lower_list(g, owner, xs, false),
+  #sepList(s) -> match lower_expr(g, owner, s.item) {
+    (g1, item) -> match lower_expr(g1, owner, s.sep) {
+      (g2, sep) -> push_clause(g2, #sepList(CompiledClauseSepList(item:, sep:))),
+      e -> e,
+    },
+    e -> e,
+  },
+  #zeroOrMore(e) -> lower_unary(g, owner, e, 0),
+  #oneOrMore(e) -> lower_unary(g, owner, e, 1),
+  #optional(e) -> lower_unary(g, owner, e, 2),
+  #andPred(e) -> lower_unary(g, owner, e, 3),
+  #notPred(e) -> lower_unary(g, owner, e, 4),
+  #wrapper(w) -> lower_expr(g, owner, w.inner),
+  #ref(name) -> lower_ref(g, owner, name, false),
+  #transparent(name) -> lower_ref(g, owner, name, true),
+  #literal(raw) -> lower_literal(g, raw),
+  #charClass(raw) -> match parse_char_class_ranges(raw) {
+    #invalidCharClass(c) -> #invalidCharClass(c),
+    ranges -> push_clause(
+      g with { char_ranges = append_ranges(g.char_ranges, ranges) },
+      #charClass(CompiledClauseCharClass(start: g.char_ranges.len, len: ranges.len)),
+    ),
+  },
+};
+
+/// Lowers the operand of a unary operator and pushes the operator clause.
+///
+/// Mirrors the `LowerStep::Unary` arm of `lower_expr`.
+///
+/// ## Params
+/// - [g]: Compiled tables.
+/// - [owner]: Enclosing rule name.
+/// - [inner]: Operand expression.
+/// - [op]: `0` zero-or-more, `1` one-or-more, `2` optional, `3` and-predicate, `4` not-predicate.
+///
+/// ## Returns
+/// The updated tables and the operator clause id.
+///
+/// ## Fails
+/// - [PegExecError]: Propagated from the operand.
+local lower_unary(g: CompiledPeg, owner: Utf8String, inner: PegExpr, op: int) -> (CompiledPeg, ClauseId)
+  | PegExecError = match lower_expr(g, owner, inner) {
+  (g1, c) -> push_clause(
+    g1,
+    if op == 0 { #zeroOrMore(c) } else if op == 1 { #oneOrMore(c) } else if op == 2 {
+      #optional(c)
+    } else if op == 3 { #andPred(c) } else { #notPred(c) },
+  ),
+  e -> e,
+};
+
+/// Lowers the items of a choice or sequence, then pushes the list clause.
+///
+/// ## Params
+/// - [g]: Compiled tables.
+/// - [owner]: Enclosing rule name.
+/// - [xs]: Items in source order.
+/// - [is_choice]: `true` for `#choice`, `false` for `#seq`.
+///
+/// ## Returns
+/// The updated tables and the list clause id.
+///
+/// ## Fails
+/// - [PegExecError]: The first error among the items.
+local lower_list(g: CompiledPeg, owner: Utf8String, xs: [PegExpr], is_choice: bool) -> (CompiledPeg, ClauseId)
+  | PegExecError {
+  r = loop i {
+    initial .cur = g;
+    initial .ids: [ClauseId] = [];
+    initial .fail: PegExecError | #none = #none;
+    initial done = false;
+    while i < xs.len && !done;
+    match lower_expr(cur, owner, xs[i] else #outOfBounds -> #seq([])) {
+      (g2, id) -> {
+        cur' = g2;
+        ids' = ids.push(id);
+      },
+      e -> {
+        fail' = e;
+        done' = true;
+      },
+    };
+  };
+  match r.fail { #none -> finish_clause_list(r.cur, r.ids, is_choice), e -> e }
+}
+
+/// Moves [ids] into the shared child table and pushes the list clause over them.
+///
+/// Mirrors `CompiledPeg::finish_clause_list`.
+///
+/// ## Params
+/// - [g]: Compiled tables.
+/// - [ids]: Child clause ids in order.
+/// - [is_choice]: `true` for `#choice`, `false` for `#seq`.
+///
+/// ## Returns
+/// The updated tables and the list clause id.
+local finish_clause_list(g: CompiledPeg, ids: [ClauseId], is_choice: bool) -> (CompiledPeg, ClauseId) {
+  start = g.children.len;
+  clause: CompiledClause = if is_choice { #choice(CompiledClauseChoice(start:, len: ids.len)) } else {
+    #seq(CompiledClauseSeq(start:, len: ids.len))
+  };
+  push_clause(g with { children = append_ints(g.children, ids) }, clause)
+}
+
+/// Unescapes a literal into the byte table and pushes its clause.
+///
+/// Mirrors `CompiledPeg::lower_literal`.
+///
+/// ## Params
+/// - [g]: Compiled tables.
+/// - [raw]: Raw literal body.
+///
+/// ## Returns
+/// The updated tables and the `#literal` clause id.
+local lower_literal(g: CompiledPeg, raw: Utf8String) -> (CompiledPeg, ClauseId) {
+  bytes = unescape_peg_literal(raw);
+  push_clause(
+    g with { lit_bytes = append_ints(g.lit_bytes, bytes) },
+    #literal(CompiledClauseLiteral(start: g.lit_bytes.len, len: bytes.len)),
+  )
+}
+
+/// Lowers a reference to `ANY` or to a compiled rule.
+///
+/// Mirrors `CompiledPeg::lower_ref`.
+///
+/// ## Params
+/// - [g]: Compiled tables.
+/// - [owner]: Enclosing rule name.
+/// - [name]: Referenced name.
+/// - [transparent]: Whether the reference was written `~Name`.
+///
+/// ## Returns
+/// The updated tables and the `#any` or `#ruleRef` clause id.
+///
+/// ## Fails
+/// - [#undefinedRule]: [name] is not `ANY` and has no rule.
+local lower_ref(g: CompiledPeg, owner: Utf8String, name: Utf8String, transparent: bool) -> (
+  CompiledPeg,
+  ClauseId,
+)
+  | PegExecError = if name == "ANY" { push_clause(g, #any) } else {
+  match compiled_peg_rule_id(g, name) {
+    #none -> #undefinedRule(PegExecErrorUndefinedRule(rule: owner, target: name)),
+    rule -> push_clause(g, #ruleRef(CompiledClauseRuleRef(rule:, transparent:))),
+  }
+};
+
+/// Appends [ys] to [xs] one element at a time.
+///
+/// Array `++` copies its left operand, so growing a table with it would cost `O(n^2)` over a whole
+/// compilation; `push` extends in place.
+///
+/// ## Params
+/// - [xs]: Table to extend.
+/// - [ys]: Elements to add.
+///
+/// ## Returns
+/// [xs] followed by [ys].
+local append_ints(xs: [int], ys: [int]) -> [int] = loop i {
+  initial .out = xs;
+  while i < ys.len;
+  out' = out.push(ys[i] else #outOfBounds -> 0);
+}.out;
+
+/// Appends the ranges [ys] to [xs] one element at a time.
+///
+/// ## Params
+/// - [xs]: Range table to extend.
+/// - [ys]: Ranges to add.
+///
+/// ## Returns
+/// [xs] followed by [ys].
+local append_ranges(xs: [(int, int)], ys: [(int, int)]) -> [(int, int)] = loop i {
+  initial .out = xs;
+  while i < ys.len;
+  out' = out.push(ys[i] else #outOfBounds -> (0, 0));
+}.out;

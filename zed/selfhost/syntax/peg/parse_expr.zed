@@ -1,0 +1,352 @@
+//! Recursive-descent parser for one PEG expression (the text after `=` or `|` on a grammar line).
+//!
+//! Mirrors: crates/zed-syntax/src/peg/parse.rs
+//!
+//! This part holds the mutually recursive productions
+//! `choice -> seq -> sep_list -> prefix -> postfix -> atom`; `syntax/peg/parse_cursor.zed` holds the cursor
+//! and leaf scanners. Nesting (parentheses, wrappers, prefix and postfix operators, `%` chains) is capped at
+//! `max_peg_parse_depth()` levels, so recursion stays bounded. Each byte is consumed once, so parsing is
+//! `O(n)` in the expression length.
+
+import syntax.peg.parse_cursor.{
+  ExprParser,
+  enter_depth,
+  err,
+  is_ident_start,
+  leave_depth,
+  parse_char_class,
+  parse_literal,
+  peek,
+  read_ident,
+  skip_ws,
+};
+
+import syntax.peg.types.{
+  PegErrorSyntax,
+  PegExpr,
+  PegExprSepList,
+  PegExprWrapper,
+  peg_bytes_str,
+  peg_utf8_width,
+};
+
+/// Parses the expression text `bs[a..b]` found on grammar line [line].
+///
+/// Mirrors `parse_expr_str`.
+///
+/// ## Params
+/// - [bs]: Bytes of the whole grammar source.
+/// - [a]: Start offset of the expression text.
+/// - [b]: End offset of the expression text.
+/// - [line]: 1-based line number.
+///
+/// ## Returns
+/// The parsed expression.
+///
+/// ## Fails
+/// - [#syntax]: Any syntax error, including trailing text after the expression.
+parse_expr_str(bs: Bytes, a: int, b: int, line: int) -> PegExpr | #syntax(PegErrorSyntax) {
+  p = ExprParser(pos: a, base: a, end: b, line:, depth: 0);
+  match parse_choice(bs, p) {
+    (p2, expr) -> {
+      p3 = skip_ws(bs, p2);
+      // Only a stray `)` can remain after a full choice; report the character found.
+      if p3.pos < p3.end {
+        w = peg_utf8_width(bs[p3.pos] else #outOfBounds -> 0);
+        c = peg_bytes_str(bs, p3.pos, p3.pos + w);
+        err(p3, "unexpected trailing character `" ++ c ++ "`")
+      } else { expr }
+    },
+    e -> e,
+  }
+}
+
+/// Parses an ordered choice `seq ('|' seq)*`.
+///
+/// Mirrors `ExprParser::parse_choice`.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The updated state and the single sequence, or a `#choice` of two or more.
+///
+/// ## Fails
+/// - [#syntax]: Propagated from the alternatives.
+local parse_choice(bs: Bytes, p: ExprParser) -> (ExprParser, PegExpr)
+  | #syntax(PegErrorSyntax) = match parse_seq(bs, p) {
+  (p1, first) -> {
+    r = loop {
+      initial .q = p1;
+      initial .alts: [PegExpr] = [first];
+      initial .fail: #syntax(PegErrorSyntax) | #none = #none;
+      initial done = false;
+      while !done;
+      q1 = skip_ws(bs, q);
+      // Each `|` introduces one more alternative; anything else ends the choice.
+      if peek(bs, q1) == 124 {
+        match parse_seq(bs, q1 with { pos = q1.pos + 1 }) {
+          (q2, alt) -> {
+            q' = q2;
+            alts' = alts.push(alt);
+          },
+          e -> {
+            fail' = e;
+            done' = true;
+          },
+        };
+      } else {
+        q' = q1;
+        done' = true;
+      };
+    };
+    // A lone alternative is returned unwrapped.
+    match r.fail {
+      #none -> (r.q, if r.alts.len == 1 { r.alts[0] else #outOfBounds -> first } else { #choice(r.alts) }),
+      e -> e,
+    }
+  },
+  e -> e,
+};
+
+/// Parses a sequence of separated-list items up to `|`, `)` or the end.
+///
+/// Mirrors `ExprParser::parse_seq`.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The updated state and the single item, or a `#seq` of two or more.
+///
+/// ## Fails
+/// - [#syntax]: `expected PEG expression` when no item is present, or an error from an item.
+local parse_seq(bs: Bytes, p: ExprParser) -> (ExprParser, PegExpr) | #syntax(PegErrorSyntax) {
+  r = loop {
+    initial .q = p;
+    initial .items: [PegExpr] = [];
+    initial .fail: #syntax(PegErrorSyntax) | #none = #none;
+    initial done = false;
+    while !done;
+    q1 = skip_ws(bs, q);
+    b = peek(bs, q1);
+    // End of text, `|` and `)` close the sequence without consuming the byte.
+    if b == -1 || b == 124 || b == 41 {
+      q' = q1;
+      done' = true;
+    } else {
+      match parse_sep_list(bs, q1) {
+        (q2, item) -> {
+          q' = q2;
+          items' = items.push(item);
+        },
+        e -> {
+          fail' = e;
+          done' = true;
+        },
+      };
+    };
+  };
+  match r.fail {
+    #none -> if r.items.len == 0 { err(r.q, "expected PEG expression") } else if r.items.len == 1 {
+      (r.q, r.items[0] else #outOfBounds -> #seq([]))
+    } else { (r.q, #seq(r.items)) },
+    e -> e,
+  }
+}
+
+/// Parses `prefix ('%' prefix)*`, folding to the left into `#sepList` nodes.
+///
+/// Mirrors `ExprParser::parse_sep_list`. Each `%` adds one nesting level, released when the chain ends.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The updated state and the expression.
+///
+/// ## Fails
+/// - [#syntax]: Nesting limit or an error from an operand.
+local parse_sep_list(bs: Bytes, p: ExprParser) -> (ExprParser, PegExpr)
+  | #syntax(PegErrorSyntax) = match parse_prefix(bs, p) {
+  (p1, item) -> {
+    r = loop {
+      initial .q = p1;
+      initial .expr = item;
+      initial .chain = 0;
+      initial .fail: #syntax(PegErrorSyntax) | #none = #none;
+      initial done = false;
+      while !done;
+      q1 = skip_ws(bs, q);
+      if peek(bs, q1) == 37 {
+        // Enter one level before consuming `%`, so a depth error points at the `%`.
+        match enter_depth(q1) {
+          #syntax(s) -> {
+            fail' = #syntax(s);
+            done' = true;
+          },
+          q2 -> {
+            chain' = chain + 1;
+            match parse_prefix(bs, q2 with { pos = q2.pos + 1 }) {
+              (q3, sep) -> {
+                q' = q3;
+                expr' = #sepList(PegExprSepList(item: expr, sep:));
+              },
+              e -> {
+                fail' = e;
+                done' = true;
+              },
+            };
+          },
+        };
+      } else {
+        q' = q1;
+        done' = true;
+      };
+    };
+    match r.fail { #none -> (r.q with { depth = max(r.q.depth - r.chain, 0) }, r.expr), e -> e }
+  },
+  e -> e,
+};
+
+/// Parses an optional chain of `&` / `!` lookahead prefixes followed by a postfix expression.
+///
+/// Mirrors `ExprParser::parse_prefix`. Each prefix holds one nesting level while its operand is parsed.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The updated state and the expression.
+///
+/// ## Fails
+/// - [#syntax]: Nesting limit or an error from the operand.
+local parse_prefix(bs: Bytes, p: ExprParser) -> (ExprParser, PegExpr) | #syntax(PegErrorSyntax) {
+  q = skip_ws(bs, p);
+  b = peek(bs, q);
+  // `&` (38) and `!` (33) wrap the following prefix expression; anything else is a postfix expression.
+  if b == 38 || b == 33 {
+    match enter_depth(q) {
+      #syntax(s) -> #syntax(s),
+      q1 -> match parse_prefix(bs, q1 with { pos = q1.pos + 1 }) {
+        (q2, inner) -> (leave_depth(q2), if b == 38 then #andPred(inner) else #notPred(inner)),
+        e -> e,
+      },
+    }
+  } else { parse_postfix(bs, q) }
+}
+
+/// Parses an atom followed by any run of `*`, `+` and `?` operators (no whitespace before them).
+///
+/// Mirrors `ExprParser::parse_postfix`. Each operator adds one nesting level, released after the run.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The updated state and the expression.
+///
+/// ## Fails
+/// - [#syntax]: Nesting limit or an error from the atom.
+local parse_postfix(bs: Bytes, p: ExprParser) -> (ExprParser, PegExpr)
+  | #syntax(PegErrorSyntax) = match parse_atom(bs, p) {
+  (p1, atom) -> {
+    r = loop {
+      initial .q = p1;
+      initial .expr = atom;
+      initial .chain = 0;
+      initial .fail: #syntax(PegErrorSyntax) | #none = #none;
+      initial done = false;
+      while !done;
+      b = peek(bs, q);
+      // `*` (42), `+` (43) and `?` (63) each wrap the expression built so far.
+      if b == 42 || b == 43 || b == 63 {
+        match enter_depth(q) {
+          #syntax(s) -> {
+            fail' = #syntax(s);
+            done' = true;
+          },
+          q1 -> {
+            chain' = chain + 1;
+            q' = q1 with { pos = q1.pos + 1 };
+            expr' = if b == 42 { #zeroOrMore(expr) } else if b == 43 { #oneOrMore(expr) } else {
+              #optional(expr)
+            };
+          },
+        };
+      } else {
+        done' = true;
+      };
+    };
+    match r.fail { #none -> (r.q with { depth = max(r.q.depth - r.chain, 0) }, r.expr), e -> e }
+  },
+  e -> e,
+};
+
+/// Parses the inner choice of `(...)` or `name(...)` and the closing `)`.
+///
+/// Shared tail of the parenthesis and wrapper branches of `ExprParser::parse_atom`: enter one level, consume
+/// the opening `(`, parse a choice, skip whitespace, require `)`, then leave the level.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state positioned at `(`.
+/// - [close_msg]: Error message used when `)` is missing.
+///
+/// ## Returns
+/// The state after `)` and the inner expression.
+///
+/// ## Fails
+/// - [#syntax]: Nesting limit, an inner error, or [close_msg].
+local parse_group(bs: Bytes, p: ExprParser, close_msg: Utf8String) -> (ExprParser, PegExpr)
+  | #syntax(PegErrorSyntax) = match enter_depth(p) {
+  #syntax(s) -> #syntax(s),
+  q -> match parse_choice(bs, q with { pos = q.pos + 1 }) {
+    (q1, inner) -> {
+      q2 = skip_ws(bs, q1);
+      // The group must close here; the error column points at the unexpected byte.
+      if peek(bs, q2) != 41 { err(q2, close_msg) } else { (leave_depth(q2 with { pos = q2.pos + 1 }), inner) }
+    },
+    e -> e,
+  },
+};
+
+/// Parses one atom: a group, literal, character class, transparent reference, wrapper or reference.
+///
+/// Mirrors `ExprParser::parse_atom`.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The updated state and the atom.
+///
+/// ## Fails
+/// - [#syntax]: `unexpected token in PEG atom`, or an error from the selected branch.
+local parse_atom(bs: Bytes, p: ExprParser) -> (ExprParser, PegExpr) | #syntax(PegErrorSyntax) {
+  q = skip_ws(bs, p);
+  b = peek(bs, q);
+  // Dispatch on the first byte: `(`, quotes, `[`, `~`, identifier start, or an error.
+  if b == 40 { parse_group(bs, q, "expected closing `)`") } else if b == 39 || b == 34 {
+    parse_literal(bs, q)
+  } else if b == 91 { parse_char_class(bs, q) } else if b == 126 {
+    match read_ident(bs, q with { pos = q.pos + 1 }) { (q1, name) -> (q1, #transparent(name)), e -> e }
+  } else if b != -1 && is_ident_start(b) {
+    match read_ident(bs, q) {
+      (q1, name) -> if peek(bs, q1) == 40 {
+        // A `(` right after the name (no whitespace) makes a wrapper call.
+        match parse_group(bs, q1, "expected `)` closing `" ++ name ++ "(...)`") {
+          (q2, inner) -> (q2, #wrapper(PegExprWrapper(name:, inner:))),
+          e -> e,
+        }
+      } else { (q1, #ref(name)) },
+      e -> e,
+    }
+  } else { err(q, "unexpected token in PEG atom") }
+}

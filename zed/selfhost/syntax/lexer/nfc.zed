@@ -1,0 +1,437 @@
+//! Unicode 17.0.0 NFC validator for lexer input (`zed/selfhost/syntax/lexer/nfc.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer/nfc.rs
+//!
+//! Pure ASCII input is rejected as a candidate in one byte scan. For other input, the text from one byte
+//! before the first non-ASCII byte is split into segments at NFC boundaries; a segment is reported when it
+//! holds a character whose `NFC_Quick_Check` is `No`, or when it holds a combining mark or backward-combining
+//! starter and differs from its own canonical decomposition, canonical ordering, and canonical composition
+//! (UAX #15). Table lookups are `O(log N)` binary searches over the hex tables of `syntax.lexer.nfc_tables`,
+//! which are converted to `Bytes` once per call. Combining mark runs are sorted with a stable merge sort, so
+//! the whole check is `O(n log n)` in the worst case and `O(n)` for ordinary text.
+
+import syntax.lexer.scanner.{utf8_char_at};
+
+import syntax.lexer.nfc_lookup.{
+  NfcTables,
+  nfc_tables_load,
+  comp_lookup,
+  lookup_decomp,
+  is_qc_no,
+  combining_class,
+  hex_u32,
+};
+
+/// First precomposed Hangul syllable.
+local HANGUL_S_BASE = 0xAC00;
+
+/// Last precomposed Hangul syllable.
+local HANGUL_S_END = 0xD7A3;
+
+/// First Hangul leading consonant.
+local HANGUL_L_BASE = 0x1100;
+
+/// Last Hangul leading consonant.
+local HANGUL_L_END = 0x1112;
+
+/// First Hangul vowel.
+local HANGUL_V_BASE = 0x1161;
+
+/// Last Hangul vowel.
+local HANGUL_V_END = 0x1175;
+
+/// One before the first Hangul trailing consonant.
+local HANGUL_T_BASE = 0x11A7;
+
+/// First Hangul trailing consonant.
+local HANGUL_T_FIRST = 0x11A8;
+
+/// Last Hangul trailing consonant.
+local HANGUL_T_END = 0x11C2;
+
+/// Number of Hangul vowels.
+local HANGUL_V_COUNT = 21;
+
+/// Number of Hangul trailing consonant slots (including none).
+local HANGUL_T_COUNT = 28;
+
+/// Number of syllables per leading consonant (`HANGUL_V_COUNT * HANGUL_T_COUNT`).
+local HANGUL_N_COUNT = 588;
+
+/// Segment of characters that NFC may rearrange as a unit.
+///
+/// Mirrors `nfc::NfcSegment`.
+///
+/// ## Fields
+/// - [chars]: Scalars of the segment.
+/// - [start]: Byte offset of the segment start.
+/// - [end]: Byte offset of the segment end.
+/// - [needs_check]: Whether a non-boundary character was added (the full check is needed).
+/// - [has_qc_no]: Whether a character with `NFC_Quick_Check == No` was seen.
+struct NfcSegment { chars: [int], start: int, end: int, needs_check: bool, has_qc_no: bool }
+
+/// Returns the offset of the first byte `>= 0x80` in [bs], or `-1`.
+///
+/// Mirrors `src.bytes().position(|b| b >= 0x80)`.
+///
+/// ## Params
+/// - [bs]: Source bytes.
+///
+/// ## Returns
+/// The offset, or `-1` for pure ASCII.
+first_non_ascii(bs: Bytes) -> int {
+  r = loop {
+    initial .i: int = 0;
+    while i < bs.len && (bs[i] else #outOfBounds -> 0) < 0x80;
+    i' = i + 1;
+  };
+  if r.i < bs.len then r.i else -1
+}
+
+/// Returns the byte spans of all non-NFC segments of [bs], shifted by [base_offset].
+///
+/// Mirrors `nfc::find_non_nfc_spans`. ASCII characters and NFC boundary characters start new segments; every
+/// other character extends the current one.
+///
+/// ## Params
+/// - [bs]: UTF-8 source bytes (the source after any BOM).
+/// - [base_offset]: Offset of [bs] in the full source.
+///
+/// ## Returns
+/// `(start, end)` spans in source order; empty iff the text is in NFC.
+find_non_nfc_spans(bs: Bytes, base_offset: int) -> [(int, int)] {
+  fna = first_non_ascii(bs);
+  if fna < 0 { [] } else {
+    t = nfc_tables_load();
+    scan_start = max(fna - 1, 0);
+    seg0 = NfcSegment(chars: [], start: scan_start, end: scan_start, needs_check: false, has_qc_no: false);
+    r = loop {
+      initial .i: int = scan_start;
+      initial .seg: NfcSegment = seg0;
+      initial .bad: [(int, int)] = [];
+      while i < bs.len;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      cp_len = utf8_char_at(bs, i);
+      (cp, len) = cp_len;
+      end = i + max(len, 1);
+      // ASCII and boundary characters close the current segment and start a new one.
+      boundary = cp < 0x80 || combining_class(t, cp) == 0 && !is_non_boundary_ccc0(t, cp);
+      qc_no = cp >= 0x80 && is_qc_no(t, cp);
+      if boundary {
+        bad' = nfc_segment_flush_into(seg, t, base_offset, bad);
+        seg' = NfcSegment(chars: [cp], start: i, end:, needs_check: false, has_qc_no: qc_no);
+      } else {
+        seg' = nfc_segment_extend(seg, cp, i, end, qc_no);
+      };
+      i' = end;
+    };
+    nfc_segment_flush_into(r.seg, t, base_offset, r.bad)
+  }
+}
+
+/// Adds a non-boundary character to a segment.
+///
+/// Mirrors `NfcSegment::extend`.
+///
+/// ## Params
+/// - [seg]: Segment.
+/// - [cp]: Scalar value.
+/// - [start]: Byte offset of the character.
+/// - [end]: Byte offset after the character.
+/// - [qc_no]: Whether the character has `NFC_Quick_Check == No`.
+///
+/// ## Returns
+/// The extended segment, marked as needing the full check.
+nfc_segment_extend(seg: NfcSegment, cp: int, start: int, end: int, qc_no: bool) -> NfcSegment = seg with {
+  start = if seg.chars.len == 0 then start else seg.start,
+  chars = seg.chars.push(cp),
+  end = end,
+  needs_check = true,
+  has_qc_no = seg.has_qc_no || qc_no,
+};
+
+/// Records the segment span when the segment is not in NFC.
+///
+/// Mirrors `NfcSegment::flush_into`.
+///
+/// ## Params
+/// - [seg]: Segment.
+/// - [t]: NFC tables.
+/// - [base_offset]: Offset added to the span.
+/// - [bad]: Spans found so far.
+///
+/// ## Returns
+/// [bad], with the segment span appended when needed.
+nfc_segment_flush_into(seg: NfcSegment, t: NfcTables, base_offset: int, bad: [(int, int)]) -> [(
+  int,
+  int,
+)] = if seg.has_qc_no || seg.needs_check && !segment_is_nfc(t, seg.chars) then bad.push(
+  (base_offset + seg.start, base_offset + seg.end),
+) else bad;
+
+/// Returns `true` when a segment equals its NFC normalization.
+///
+/// Mirrors `nfc::segment_is_nfc`: full canonical decomposition, stable sort of each run of combining marks by
+/// combining class, canonical composition (UAX #15 D117), then comparison.
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [seg]: Segment scalars.
+///
+/// ## Returns
+/// `true` iff the segment is already in NFC.
+segment_is_nfc(t: NfcTables, seg: [int]) -> bool {
+  nfd = loop k {
+    initial .acc: [int] = [];
+    while k < seg.len;
+    acc' = decompose_to_nfd(t, seg[k] else #outOfBounds -> 0, acc);
+  }.acc;
+  ordered = canonical_order(t, nfd);
+  out = canonical_compose(t, ordered);
+  out == seg
+}
+
+/// Stably sorts every run of combining marks (class `> 0`) by combining class.
+///
+/// Mirrors the canonical ordering loop of `segment_is_nfc`.
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [nfd]: Decomposed scalars.
+///
+/// ## Returns
+/// The scalars in canonical order.
+canonical_order(t: NfcTables, nfd: [int]) -> [int] {
+  r = loop k {
+    initial .out: [int] = [];
+    initial .run: [(int, int)] = [];
+    while k < nfd.len;
+    cp = nfd[k] else #outOfBounds -> 0;
+    ccc = combining_class(t, cp);
+    if ccc == 0 {
+      // A starter ends the current run: emit the sorted run, then the starter.
+      out' = append_run(out, sort_by_ccc(run)).push(cp);
+      run' = [];
+    } else {
+      run' = run.push((ccc, cp));
+    };
+  };
+  append_run(r.out, sort_by_ccc(r.run))
+}
+
+/// Appends the scalars of a sorted run.
+///
+/// ## Params
+/// - [out]: Output so far.
+/// - [run]: `(ccc, cp)` pairs.
+///
+/// ## Returns
+/// [out] followed by the `cp` of each pair.
+append_run(out: [int], run: [(int, int)]) -> [int] = loop k {
+  initial .acc: [int] = out;
+  while k < run.len;
+  (_, cp) = run[k] else #outOfBounds -> (0, 0);
+  acc' = acc.push(cp);
+}.acc;
+
+/// Stable merge sort of `(ccc, cp)` pairs by `ccc`.
+///
+/// Mirrors `sort_by_key(|&c| combining_class(c))`, which is stable, in `O(k log k)`.
+///
+/// ## Params
+/// - [run]: Pairs to sort.
+///
+/// ## Returns
+/// The pairs ordered by `ccc`; equal keys keep their order.
+sort_by_ccc(run: [(int, int)]) -> [(int, int)] {
+  n = run.len;
+  if n <= 1 { run } else {
+    mid = n div 2;
+    merge_by_ccc(sort_by_ccc(run.slice(0, mid)), sort_by_ccc(run.slice(mid, n)))
+  }
+}
+
+/// Merges two `ccc`-sorted pair lists, taking from [a] on ties.
+///
+/// ## Params
+/// - [a]: First sorted list (earlier in the original order).
+/// - [b]: Second sorted list.
+///
+/// ## Returns
+/// The merged sorted list.
+merge_by_ccc(a: [(int, int)], b: [(int, int)]) -> [(int, int)] {
+  r = loop {
+    initial .i: int = 0;
+    initial .j: int = 0;
+    initial .out: [(int, int)] = [];
+    while i < a.len || j < b.len;
+    (ka, va) = a[i] else #outOfBounds -> (0, 0);
+    (kb, vb) = b[j] else #outOfBounds -> (0, 0);
+    // Take from `a` unless `b` holds a strictly smaller key; this keeps the sort stable.
+    take_a = j >= b.len || i < a.len && ka <= kb;
+    if take_a {
+      out' = out.push((ka, va));
+      i' = i + 1;
+    } else {
+      out' = out.push((kb, vb));
+      j' = j + 1;
+    };
+  };
+  r.out
+}
+
+/// Applies canonical composition to canonically ordered scalars.
+///
+/// Mirrors the composition loop of `segment_is_nfc`: a character combines with the last starter unless a mark
+/// of the same or higher class lies between them.
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [ordered]: Scalars in canonical order.
+///
+/// ## Returns
+/// The composed scalars.
+canonical_compose(t: NfcTables, ordered: [int]) -> [int] {
+  r = loop k {
+    initial .out: [int] = [];
+    initial .starter_pos: int = -1;
+    initial .last_ccc: int = 0;
+    while k < ordered.len;
+    cp = ordered[k] else #outOfBounds -> 0;
+    ccc = combining_class(t, cp);
+    starter = out[starter_pos] else #outOfBounds -> -1;
+    composed = if starter_pos >= 0 && (last_ccc == 0 || last_ccc < ccc) then compose_pair(
+      t,
+      starter,
+      cp,
+    ) else -1;
+    if composed >= 0 {
+      // The pair composes: replace the starter and drop the mark.
+      out' = out.set(starter_pos, composed) else #outOfBounds -> out;
+    } else {
+      out' = out.push(cp);
+      starter_pos' = if ccc == 0 then out.len else starter_pos;
+      last_ccc' = ccc;
+    };
+  };
+  r.out
+}
+
+/// Appends the full canonical decomposition of [cp].
+///
+/// Mirrors `nfc::decompose_to_nfd`: Hangul syllables decompose arithmetically; other scalars are expanded
+/// through the composition table until no pair applies.
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [cp]: Scalar value.
+/// - [out]: Output so far.
+///
+/// ## Returns
+/// [out] followed by the decomposition of [cp].
+decompose_to_nfd(t: NfcTables, cp: int, out: [int]) -> [int] = if cp >= HANGUL_S_BASE && cp <= HANGUL_S_END {
+  s = cp - HANGUL_S_BASE;
+  tt = s mod HANGUL_T_COUNT;
+  o2 = out
+    .push(HANGUL_L_BASE + s div HANGUL_N_COUNT)
+    .push(HANGUL_V_BASE + s mod HANGUL_N_COUNT div HANGUL_T_COUNT);
+  if tt > 0 then o2.push(HANGUL_T_BASE + tt) else o2
+} else {
+  // An explicit stack expands the first element of each pair before the second.
+  r = loop {
+    initial .stack: [int] = [cp];
+    initial .acc: [int] = out;
+    while stack.len > 0;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    rest_cur = pop_int(stack);
+    (rest, cur) = rest_cur;
+    match lookup_decomp(t, cur) {
+      #none -> {
+        stack' = rest;
+        acc' = acc.push(cur);
+      },
+      (a, b) -> {
+        stack' = rest.push(b).push(a);
+      },
+    };
+  };
+  r.acc
+};
+
+/// Removes the last element of an integer stack.
+///
+/// ## Params
+/// - [xs]: Stack.
+///
+/// ## Returns
+/// `(rest, last)`, or `(xs, 0)` when [xs] is empty.
+pop_int(xs: [int]) -> ([int], int) = match xs.pop() { #empty -> (xs, 0), (rest, x) -> (rest, x) };
+
+/// Returns the canonical composition of the pair `(a, b)`, or `-1`.
+///
+/// Mirrors `nfc::compose_pair`: Hangul `L + V` and `LV + T` compose arithmetically; other pairs are looked up
+/// in `CANON_COMP_HEX` by binary search on `(first, second)`.
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [a]: First scalar.
+/// - [b]: Second scalar.
+///
+/// ## Returns
+/// The composed scalar, or `-1` when the pair does not compose.
+compose_pair(t: NfcTables, a: int, b: int) -> int {
+  is_lv = a >= HANGUL_L_BASE && a <= HANGUL_L_END && b >= HANGUL_V_BASE && b <= HANGUL_V_END;
+  // An `LV` syllable has no trailing consonant: its index is a multiple of `HANGUL_T_COUNT`.
+  is_lvt = a >= HANGUL_S_BASE
+    && a <= HANGUL_S_END
+    && (a - HANGUL_S_BASE) mod HANGUL_T_COUNT == 0
+    && b >= HANGUL_T_FIRST
+    && b <= HANGUL_T_END;
+  if is_lv then HANGUL_S_BASE
+    + ((a - HANGUL_L_BASE) * HANGUL_V_COUNT + (b - HANGUL_V_BASE)) * HANGUL_T_COUNT else if is_lvt then a
+    + (b - HANGUL_T_BASE) else comp_lookup(t, a, b)
+}
+
+/// Returns `true` for a class-0 scalar that may still combine with a preceding character.
+///
+/// Mirrors `nfc::is_non_boundary_ccc0`: Hangul vowels and trailing consonants, plus the scalars listed in
+/// `NFC_NON_BOUNDARY_CCC0_HEX`.
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [cp]: Scalar value.
+///
+/// ## Returns
+/// `true` iff [cp] is not an NFC boundary despite class `0`.
+is_non_boundary_ccc0(t: NfcTables, cp: int) -> bool {
+  // Hangul vowels and trailing consonants combine arithmetically; they are not in the table.
+  hangul = cp >= HANGUL_V_BASE && cp <= HANGUL_V_END || cp >= HANGUL_T_FIRST && cp <= HANGUL_T_END;
+  hangul || non_boundary_lookup(t, cp)
+}
+
+/// Binary searches `NFC_NON_BOUNDARY_CCC0_HEX` for [cp].
+///
+/// ## Params
+/// - [t]: NFC tables.
+/// - [cp]: Scalar value.
+///
+/// ## Returns
+/// `true` iff [cp] is listed.
+non_boundary_lookup(t: NfcTables, cp: int) -> bool {
+  r = loop {
+    initial .lo: int = 0;
+    initial .hi: int = t.non_boundary.len div 6;
+    initial .found = false;
+    while lo < hi && !found;
+    mid = lo + (hi - lo) div 2;
+    val = hex_u32(t.non_boundary, mid * 6, 6);
+    if val < cp {
+      lo' = mid + 1;
+    } else if val > cp {
+      hi' = mid;
+    } else {
+      found' = true;
+    };
+  };
+  r.found
+}

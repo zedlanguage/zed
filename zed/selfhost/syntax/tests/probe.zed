@@ -1,0 +1,283 @@
+//! Entries that the Rust differential test calls through the JIT (`zed/selfhost/syntax/tests/probe.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lib.rs
+//!
+//! Each entry runs one public operation of the port on a fresh interner and returns the result value itself,
+//! paired with the interned symbol texts. The test decodes the value and compares it with the `Debug` text of
+//! the same Rust call after normalizing both into one canonical tree
+//! (`crates/zed-driver/tests/port_syntax_core/canon.rs`), so no per-node dump code exists on either side.
+
+import span.types.{FileId, file_id_new};
+
+import intern.interner.{StringInterner, interner_len, interner_new, interner_resolve_or_empty, sym_id};
+
+import syntax.token.{Token};
+
+import syntax.error.{SyntaxError};
+
+import syntax.lexer.{Lexed, lex, lex_recovering};
+
+import syntax.lexer.string_decode.{decode_string_literal};
+
+import syntax.peg.{lexical_external_rules, syntax_external_rules};
+
+import syntax.peg.compile.{compiled_peg_compile};
+
+import syntax.peg.compile_types.{PegExecError};
+
+import syntax.peg.engine.{compiled_peg_parse};
+
+import syntax.peg.engine_types.{PegParseResult};
+
+import syntax.peg.parse.{parse_peg};
+
+import syntax.peg.types.{PegError, PegGrammar, PegReport};
+
+import syntax.peg.verify.{verify_peg};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId, PatId, TypeId};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.gen_dot.{DotLoopSyntaxSummary, analyze_loop_syntax_ext};
+
+import syntax.ast_eq.{check_modules_structurally_equal_with_mode};
+
+import syntax.ast_eq.ctx.{AstMismatch};
+
+import syntax.parser.{ParseOutput, parse_expr_with_mode, parse_module_with_mode, parse_pat, parse_type};
+
+/// File id that every probe parses under.
+///
+/// ## Returns
+/// File id 0, matching `FileId(0)` on the Rust side.
+probe_file() -> FileId = file_id_new(0);
+
+/// Lists the texts of every symbol in [it], in id order.
+///
+/// ## Params
+/// - [it]: Interner filled by one probe run.
+///
+/// ## Returns
+/// Symbol `k`'s text at index `k`; the Rust side lists its own interner the same way.
+probe_symbols(it: StringInterner) -> [Utf8String] = loop k {
+  initial .acc: [Utf8String] = [];
+  while k < interner_len(it);
+  acc' = acc.push(interner_resolve_or_empty(it, sym_id(k)));
+}.acc;
+
+/// Lexes [src] and stops at the first error.
+///
+/// Mirrors `zed_syntax::lex`.
+///
+/// ## Params
+/// - [src]: Source text.
+///
+/// ## Returns
+/// The symbol texts and the token list, or the first lexical error.
+probe_lex(src: Utf8String) -> ([Utf8String], [Token] | SyntaxError) {
+  (it, res) = lex(probe_file(), src, interner_new());
+  (probe_symbols(it), res)
+}
+
+/// Lexes [src] and keeps every token and every error.
+///
+/// Mirrors `zed_syntax::lex_recovering`.
+///
+/// ## Params
+/// - [src]: Source text.
+///
+/// ## Returns
+/// The symbol texts and the full lexer output.
+probe_lex_recovering(src: Utf8String) -> ([Utf8String], Lexed) {
+  (it, lexed) = lex_recovering(probe_file(), src, interner_new());
+  (probe_symbols(it), lexed)
+}
+
+/// Decodes one raw string literal.
+///
+/// Mirrors `zed_syntax::decode_string_literal`.
+///
+/// ## Params
+/// - [lit]: Literal text, quotes included.
+///
+/// ## Returns
+/// The decoded text, or `#none` when the literal is rejected.
+probe_decode(lit: Utf8String) -> Utf8String | #none = decode_string_literal(lit);
+
+/// Parses a PEG grammar.
+///
+/// Mirrors `zed_syntax::parse_peg`.
+///
+/// ## Params
+/// - [text]: Grammar source.
+///
+/// ## Returns
+/// The grammar, or the syntax error.
+probe_peg_parse(text: Utf8String) -> PegGrammar | PegError = parse_peg(text);
+
+/// Parses and verifies a PEG grammar.
+///
+/// Mirrors `zed_syntax::verify_peg` after `parse_peg`.
+///
+/// ## Params
+/// - [text]: Grammar source.
+/// - [lexical]: `true` checks against `LEXICAL_EXTERNAL_RULES`, `false` against `SYNTAX_EXTERNAL_RULES`.
+///
+/// ## Returns
+/// The report, the verifier errors as `#errors`, or the parse error as `#parse`.
+probe_peg_verify(text: Utf8String, lexical: bool) -> PegReport | #errors([PegError]) | #parse(PegError) {
+  ext = if lexical then lexical_external_rules() else syntax_external_rules();
+  match parse_peg(text) { #syntax(e) -> #parse(#syntax(e)), g -> verify_peg(g, ext) }
+}
+
+/// Parses a PEG grammar and compiles it once, then runs it on every input from rule [top].
+///
+/// Mirrors `CompiledPeg::compile` followed by one `CompiledPeg::parse` per input.
+///
+/// ## Params
+/// - [text]: Grammar source.
+/// - [top]: Name of the start rule.
+/// - [inputs]: Texts to match.
+///
+/// ## Returns
+/// One parse result or run error per input, the compile error, or the grammar error as `#parse`.
+probe_peg_runs(text: Utf8String, top: Utf8String, inputs: [Utf8String]) -> [PegParseResult | PegExecError]
+  | PegExecError
+  | #parse(PegError) = match parse_peg(text) {
+  #syntax(e) -> #parse(#syntax(e)),
+  g -> match compiled_peg_compile(g) {
+    // Every error is listed so that none reaches the per-input loop.
+    #duplicateRule(e) -> #duplicateRule(e),
+    #undefinedRule(e) -> #undefinedRule(e),
+    #unknownTopRule(e) -> #unknownTopRule(e),
+    #invalidCharClass(e) -> #invalidCharClass(e),
+    #tableOverflow(e) -> #tableOverflow(e),
+    #nestingTooDeep(e) -> #nestingTooDeep(e),
+    c -> loop i {
+      initial .out: [PegParseResult | PegExecError] = [];
+      while i < inputs.len;
+      out' = out.push(compiled_peg_parse(c, top, inputs[i] else #outOfBounds -> ""));
+    }.out,
+  },
+};
+
+/// Maps the `bool` mode flag of the Rust test to a [SyntaxMode].
+///
+/// ## Params
+/// - [dot]: `true` for `DotAssign`, `false` for `Legacy`.
+///
+/// ## Returns
+/// The syntax mode.
+probe_mode(dot: bool) -> SyntaxMode = if dot then #dotAssign else #legacy;
+
+/// Parses a module in the given mode.
+///
+/// Mirrors `zed_syntax::parse_module_with_mode`.
+///
+/// ## Params
+/// - [src]: Source text.
+/// - [dot]: `true` for `DotAssign`, `false` for `Legacy`.
+///
+/// ## Returns
+/// The symbol texts and the parse output.
+probe_parse(src: Utf8String, dot: bool) -> ([Utf8String], ParseOutput) {
+  (it, out) = parse_module_with_mode(probe_file(), src, interner_new(), probe_mode(dot));
+  (probe_symbols(it), out)
+}
+
+/// Parses a standalone expression in the given mode.
+///
+/// Mirrors `zed_syntax::parse_expr_with_mode`.
+///
+/// ## Params
+/// - [src]: Expression text.
+/// - [dot]: `true` for `DotAssign`, `false` for `Legacy`.
+///
+/// ## Returns
+/// The symbol texts, the arena, the root expression and the errors.
+probe_parse_expr(src: Utf8String, dot: bool) -> ([Utf8String], AstArena, ExprId, [SyntaxError]) {
+  (it, arena, id, errors) = parse_expr_with_mode(probe_file(), src, interner_new(), probe_mode(dot));
+  (probe_symbols(it), arena, id, errors)
+}
+
+/// Parses a standalone type.
+///
+/// Mirrors `zed_syntax::parse_type`.
+///
+/// ## Params
+/// - [src]: Type text.
+///
+/// ## Returns
+/// The symbol texts, the arena, the root type and the errors.
+probe_parse_type(src: Utf8String) -> ([Utf8String], AstArena, TypeId, [SyntaxError]) {
+  (it, arena, id, errors) = parse_type(probe_file(), src, interner_new());
+  (probe_symbols(it), arena, id, errors)
+}
+
+/// Parses a standalone pattern.
+///
+/// Mirrors `zed_syntax::parse_pat`.
+///
+/// ## Params
+/// - [src]: Pattern text.
+///
+/// ## Returns
+/// The symbol texts, the arena, the root pattern and the errors.
+probe_parse_pat(src: Utf8String) -> ([Utf8String], AstArena, PatId, [SyntaxError]) {
+  (it, arena, id, errors) = parse_pat(probe_file(), src, interner_new());
+  (probe_symbols(it), arena, id, errors)
+}
+
+/// Parses a module and summarizes every `loop` and `for` expression.
+///
+/// Mirrors `zed_syntax::analyze_loop_syntax_ext` applied to each loop of the arena in id order.
+///
+/// ## Params
+/// - [src]: Source text.
+/// - [dot]: `true` for `DotAssign`, `false` for `Legacy`.
+///
+/// ## Returns
+/// `(expression id, summary)` for each loop, in arena order.
+probe_loop_syntax(src: Utf8String, dot: bool) -> [(ExprId, DotLoopSyntaxSummary)] {
+  (it, out) = parse_module_with_mode(probe_file(), src, interner_new(), probe_mode(dot));
+  loop i {
+    initial .rows: [(ExprId, DotLoopSyntaxSummary)] = [];
+    while i < out.arena.exprs.len;
+    // Only `loop` and `for` expressions have a loop summary.
+    is_loop = match arena_expr(out.arena, i) { #loop(_) -> true, #for(_) -> true, _ -> false };
+    if is_loop {
+      rows' = rows.push((i, analyze_loop_syntax_ext(out.arena, it, i)));
+    };
+  }.rows
+}
+
+/// Parses two modules with separate interners and compares them structurally.
+///
+/// Mirrors `zed_syntax::check_modules_structurally_equal_with_mode`.
+///
+/// ## Params
+/// - [a]: First source text.
+/// - [b]: Second source text.
+/// - [dot]: `true` for `DotAssign`, `false` for `Legacy`.
+///
+/// ## Returns
+/// `()` when the modules are equal, else the first mismatch.
+probe_ast_eq(a: Utf8String, b: Utf8String, dot: bool) -> () | AstMismatch {
+  (ia, pa) = parse_module_with_mode(probe_file(), a, interner_new(), probe_mode(dot));
+  (ib, pb) = parse_module_with_mode(probe_file(), b, interner_new(), probe_mode(dot));
+  match check_modules_structurally_equal_with_mode(
+    pa.arena,
+    ia,
+    pa.top_decls,
+    pb.arena,
+    ib,
+    pb.top_decls,
+    probe_mode(dot),
+  ) {
+    #ok -> (),
+    #err(m) -> m,
+  }
+}

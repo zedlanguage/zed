@@ -1,0 +1,375 @@
+//! Parser state, constructors, binding powers, the interpolation plan cursor, and the bracket-matching table
+//! (`zed/selfhost/syntax/parser/core.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/mod.rs
+//!
+//! Holds the `Parser` record of `parser/mod.rs` and the parts of the Rust `impl Parser` that do not read the
+//! cursor. Three items move down from higher Rust files so that every parser file can import them without an
+//! import cycle: `LoopFrame` and `is_dot_assign` from `parser/dot_bind.rs`, and the `BP_*` binding powers
+//! with `par_bool_op` from `parser/expr.rs`. The cursor and error helpers are in `syntax.parser.core_cursor`.
+//!
+//! Every Rust `&mut self` method takes the parser by value and returns the updated parser. The bracket table
+//! is built in one `O(n)` pass over the tokens; the plan cursor only moves forward, so all plan lookups of
+//! one parse cost `O(n)` in total.
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, u32_max};
+
+import syntax.token.{Token, TokenKind};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.error.{SyntaxError};
+
+import syntax.ast.{AstArena, arena_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.dot_assign_arena.{arena_set_syntax_mode, arena_syntax_mode};
+
+import syntax.lexer.string_decode.{PlannedInterpEntry, RawStringSegment};
+
+/// Maximum recursive syntax nesting depth for expressions, types, and declarations.
+///
+/// Mirrors `parser::MAX_PARSE_DEPTH`.
+///
+/// ## Returns
+/// `384`.
+max_parse_depth() -> int = 384;
+
+/// Maximum recursive pattern nesting depth.
+///
+/// Mirrors `parser::MAX_PAT_DEPTH`. Pattern frames are small, so deep or-patterns get a larger bound.
+///
+/// ## Returns
+/// `1024`.
+max_pat_depth() -> int = 1024;
+
+/// Enclosing `loop` frame that tracks `initial` declarations for `.x'` validation.
+///
+/// Mirrors `parser::dot_bind::LoopFrame`. The Rust `BTreeMap<SymId, Span>` is only read with `get` and
+/// written with `entry(..).or_insert(..)`, never iterated, so a `Map` keyed by the symbol's raw index keeps
+/// the same behavior.
+///
+/// ## Fields
+/// - [block_depth]: Value of `in_block_depth` when the loop body opened.
+/// - [inits]: Span of each `initial` name, keyed by `SymId.raw`.
+/// - [pending_primed_dots]: `(base name, dot span, full span)` of each `.x'` update waiting for the check
+///   that runs when the loop closes.
+struct LoopFrame { block_depth: int, inits: Map(int, Span), pending_primed_dots: [(SymId, Span, Span)] }
+
+/// Recursive-descent and Pratt parser state.
+///
+/// Mirrors `parser::Parser`. The Rust parser borrows the source, the tokens, and the interner; here they are
+/// owned values that the caller takes back from the final parser. [bytes] holds the UTF-8 bytes of [source]
+/// so that byte reads and slices are `O(1)` per byte.
+///
+/// ## Fields
+/// - [source]: Source text being parsed.
+/// - [bytes]: UTF-8 bytes of [source].
+/// - [tokens]: Token stream from the lexer; the last token is `#eof`.
+/// - [matching_close]: Index of the matching closer for each opening bracket token, `u32::MAX` otherwise.
+/// - [pos]: Index of the current token.
+/// - [interner]: Symbol interner shared with the lexer.
+/// - [arena]: Arena that owns every parsed node.
+/// - [errors]: Lexical and syntax errors in emission order.
+/// - [interp_plan]: Pre-decoded segments of nested interpolated strings, sorted by start offset.
+/// - [interp_cursor]: Index of the next unread entry of [interp_plan].
+/// - [mode]: Syntax mode of this parse.
+/// - [in_block_depth]: Number of enclosing `{ ... }` blocks.
+/// - [loop_frames]: Stack of enclosing `loop` frames.
+/// - [last_error_pos]: Token index of the last recorded error, used to drop repeated errors at one position.
+/// - [depth]: Current recursion depth checked against [max_parse_depth] and [max_pat_depth].
+struct Parser {
+  source: Utf8String,
+  bytes: Bytes,
+  tokens: [Token],
+  matching_close: [int],
+  pos: int,
+  interner: StringInterner,
+  arena: AstArena,
+  errors: [SyntaxError],
+  interp_plan: [PlannedInterpEntry],
+  interp_cursor: int,
+  mode: SyntaxMode,
+  in_block_depth: int,
+  loop_frames: [LoopFrame],
+  last_error_pos: int | #none,
+  depth: int,
+}
+
+/// Creates a `#legacy` parser at depth 0.
+///
+/// Mirrors `Parser::new`.
+///
+/// ## Params
+/// - [source]: Source text.
+/// - [tokens]: Lexed tokens of [source].
+/// - [it]: Interner used by the lexer.
+/// - [errors]: Lexical errors, kept in front of the syntax errors.
+///
+/// ## Returns
+/// A fresh parser in `#legacy` mode.
+parser_new(
+  source: Utf8String,
+  tokens: [Token],
+  it: StringInterner,
+  errors: [SyntaxError],
+) -> Parser = parser_new_with_mode(source, tokens, it, errors, #legacy);
+
+/// Creates a parser at depth 0 in an explicit syntax mode.
+///
+/// Mirrors `Parser::new_with_mode`. The mode is stored on both the parser and the arena.
+///
+/// ## Params
+/// - [source]: Source text.
+/// - [tokens]: Lexed tokens of [source].
+/// - [it]: Interner used by the lexer.
+/// - [errors]: Lexical errors.
+/// - [mode]: Syntax mode.
+///
+/// ## Returns
+/// A fresh parser in [mode].
+parser_new_with_mode(
+  source: Utf8String,
+  tokens: [Token],
+  it: StringInterner,
+  errors: [SyntaxError],
+  mode: SyntaxMode,
+) -> Parser {
+  p = parser_new_at_depth(source, tokens, it, errors, 0);
+  // The arena records the mode too, so later passes can read it from the arena alone.
+  p with { mode = mode, arena = arena_set_syntax_mode(p.arena, mode) }
+}
+
+/// Creates a parser with a fresh arena at a given recursion depth.
+///
+/// Mirrors `Parser::new_at_depth`.
+///
+/// ## Params
+/// - [source]: Source text.
+/// - [tokens]: Lexed tokens of [source].
+/// - [it]: Interner used by the lexer.
+/// - [errors]: Lexical errors.
+/// - [depth]: Starting recursion depth.
+///
+/// ## Returns
+/// A fresh parser whose mode is the arena default `#legacy`.
+parser_new_at_depth(
+  source: Utf8String,
+  tokens: [Token],
+  it: StringInterner,
+  errors: [SyntaxError],
+  depth: int,
+) -> Parser = parser_new_with_arena(source, tokens, it, arena_new(), errors, depth);
+
+/// Creates a parser that continues filling an existing arena.
+///
+/// Mirrors `Parser::new_with_arena`. The interpolation sub-parser uses it so that hole nodes land in the
+/// outer arena; the mode is read back from the arena.
+///
+/// ## Params
+/// - [source]: Source text.
+/// - [tokens]: Lexed tokens of [source].
+/// - [it]: Interner used by the lexer.
+/// - [arena]: Arena to extend.
+/// - [errors]: Errors recorded so far.
+/// - [depth]: Starting recursion depth.
+///
+/// ## Returns
+/// A parser at token 0 with an empty interpolation plan.
+parser_new_with_arena(
+  source: Utf8String,
+  tokens: [Token],
+  it: StringInterner,
+  arena: AstArena,
+  errors: [SyntaxError],
+  depth: int,
+) -> Parser {
+  // The bracket table is computed once per parser so later lookahead is O(1).
+  matching_close = precompute_matching_close(tokens);
+  mode = arena_syntax_mode(arena);
+  Parser(
+    source:,
+    bytes: source.bytes(),
+    tokens:,
+    matching_close:,
+    pos: 0,
+    interner: it,
+    arena:,
+    errors:,
+    interp_plan: [],
+    interp_cursor: 0,
+    mode:,
+    in_block_depth: 0,
+    loop_frames: [],
+    last_error_pos: #none,
+    depth:,
+  )
+}
+
+/// Returns the current recursion depth.
+///
+/// Mirrors `Parser::depth`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `p.depth`.
+parser_depth(p: Parser) -> int = p.depth;
+
+/// Reports whether the parser runs in `#dotAssign` mode.
+///
+/// Mirrors `Parser::is_dot_assign` (`parser/dot_bind.rs`).
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `true` iff `p.mode` is `#dotAssign`.
+is_dot_assign(p: Parser) -> bool = p.mode == #dotAssign;
+
+/// Reports whether the plan entry at [i] starts before byte offset [start].
+///
+/// Mirrors the `is_some_and(|e| e.0 < start)` test of `Parser::take_planned_segments`.
+///
+/// ## Params
+/// - [plan]: Interpolation plan.
+/// - [i]: Entry index.
+/// - [start]: Byte offset of the requested string token.
+///
+/// ## Returns
+/// `false` past the end of [plan].
+plan_entry_before(plan: [PlannedInterpEntry], i: int, start: int) -> bool = match plan[i]
+  else #outOfBounds -> #none {
+  #none -> false,
+  (s, _e, _segs) -> s < start,
+};
+
+/// Takes the pre-decoded segments of the nested string token `start..end`.
+///
+/// Mirrors `Parser::take_planned_segments`. The cursor skips entries that start earlier and never moves back,
+/// so the calls of one parse cost `O(n)` in total. Rust replaces the taken entry with `None`; here the entry
+/// is left in place, which is equivalent because the cursor has already moved past it and no code reads
+/// entries behind the cursor.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [start]: Start byte offset of the string token.
+/// - [end]: End byte offset of the string token.
+///
+/// ## Returns
+/// The parser with the advanced cursor, and the segments, or `#none` when no entry matches `start..end`.
+take_planned_segments(p: Parser, start: int, end: int) -> (Parser, [RawStringSegment] | #none) {
+  // Phase 1: skip every entry that starts before the token.
+  cursor = loop {
+    initial .c: int = p.interp_cursor;
+    while plan_entry_before(p.interp_plan, c, start);
+    c' = c + 1;
+  }.c;
+  // Phase 2: take the entry only when it covers exactly this token.
+  match p.interp_plan[cursor] else #outOfBounds -> #none {
+    #none -> (p with { interp_cursor = cursor }, #none),
+    (s, e, segs) -> if s == start && e == end then (p with { interp_cursor = cursor + 1 }, segs) else (
+      p with { interp_cursor = cursor },
+      #none,
+    ),
+  }
+}
+
+/// Bracket-matching scan state: the closer table and the stack of open brackets.
+///
+/// Mirrors the locals `close` and `stack` of `precompute_matching_close`.
+///
+/// ## Fields
+/// - [close]: Matching closer index per token, `u32::MAX` when none.
+/// - [stack]: Open brackets as `(token index, expected closer)`.
+struct MatchScan { close: [int], stack: [(int, TokenKind)] }
+
+/// Returns the closer that matches an opening bracket kind.
+///
+/// Mirrors the three push arms of `precompute_matching_close`.
+///
+/// ## Params
+/// - [k]: Token kind.
+///
+/// ## Returns
+/// `#rParen`, `#rBracket`, or `#rBrace` for an opener; `#none` for any other kind.
+closer_of(k: TokenKind) -> TokenKind | #none = match k {
+  #lParen -> #rParen,
+  #lBracket -> #rBracket,
+  #lBrace -> #rBrace,
+  _ -> #none,
+};
+
+/// Advances the bracket scan by one token.
+///
+/// Mirrors the loop body of `precompute_matching_close`. A closer that does not match the innermost opener is
+/// ignored and the opener stays on the stack, exactly as in Rust.
+///
+/// ## Params
+/// - [st]: Scan state.
+/// - [idx]: Token index.
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// The updated scan state.
+match_scan_step(st: MatchScan, idx: int, kind: TokenKind) -> MatchScan = match closer_of(kind) {
+  #none -> if tok_kind_eq(kind, #rParen)
+    || tok_kind_eq(kind, #rBracket)
+    || tok_kind_eq(kind, #rBrace) then match_scan_close(st, idx, kind) else st,
+  closer -> st with { stack = st.stack.push((idx, closer)) },
+};
+
+/// Pops the innermost opener when [kind] closes it and records the match.
+///
+/// Mirrors the closer arm of `precompute_matching_close`.
+///
+/// ## Params
+/// - [st]: Scan state.
+/// - [idx]: Index of the closing token.
+/// - [kind]: Closing token kind.
+///
+/// ## Returns
+/// The updated scan state; unchanged when the stack is empty or its top expects another closer.
+match_scan_close(st: MatchScan, idx: int, kind: TokenKind) -> MatchScan {
+  // Bind the fields once so the stack and the table are each updated in place.
+  close = st.close;
+  stack = st.stack;
+  top = stack[stack.len - 1] else #outOfBounds -> #none;
+  match top {
+    #none -> MatchScan(close:, stack:),
+    (open_idx, expected) -> if !tok_kind_eq(expected, kind) { MatchScan(close:, stack:) } else {
+      // The opener is popped and its table slot is set to this closer.
+      (rest, _top) = stack.pop() else #empty -> ([], (0, #eof));
+      slot = if idx > u32_max() then u32_max() else idx;
+      MatchScan(close: close.set(open_idx, slot) else #outOfBounds -> [], stack: rest)
+    },
+  }
+}
+
+/// Computes the matching closer index of every `(`, `[`, and `{` token in one pass.
+///
+/// Mirrors `parser::precompute_matching_close`. Runs in `O(n)` time and space over [tokens].
+///
+/// ## Params
+/// - [tokens]: Token stream.
+///
+/// ## Returns
+/// One entry per token: the closer index for a matched opener, `u32::MAX` otherwise.
+precompute_matching_close(tokens: [Token]) -> [int] {
+  // Phase 1: fill the table with the "no match" value.
+  empty = loop i {
+    initial .out: [int] = [];
+    while i < tokens.len;
+    out' = out.push(u32_max());
+  }.out;
+  // Phase 2: one stack pass pairs each closer with the innermost open bracket.
+  loop i {
+    initial .st: MatchScan = MatchScan(close: empty, stack: []);
+    while i < tokens.len;
+    st' = match tokens[i] else #outOfBounds -> #none { #none -> st, tok -> match_scan_step(st, i, tok.kind) };
+  }.st.close
+}

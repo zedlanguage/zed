@@ -1,0 +1,338 @@
+//! Error recovery helpers that skip malformed tokens (`zed/selfhost/syntax/parser/recover.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/recover.rs
+//!
+//! Each `sync_to_*` helper moves the cursor to the next boundary of a declaration, a statement, a delimited
+//! list item, or a block body. A skipped opening bracket that has a matching closer is jumped over in one
+//! step through the precomputed bracket table, so every helper costs `O(1)` per skipped token and the cursor
+//! never moves backward. [finish_delim_item] and [recover_before_block] record at most one `#unexpectedToken`
+//! error, and only when the current item has not reported one yet.
+
+import syntax.token.{Token, TokenKind};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  error_unexpected,
+  find_matching_paren,
+  peek,
+};
+
+/// Reports whether [tok] starts at column 1 of a line.
+///
+/// Mirrors `Parser::is_at_col1`: a token starts at column 1 when it starts at byte 0 or the byte before it is
+/// `\n` or `\r`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [tok]: Token to test.
+///
+/// ## Returns
+/// `true` iff [tok] starts a line.
+is_at_col1(p: Parser, tok: Token) -> bool {
+  start = tok.span.start.raw;
+  // Byte 10 is `\n` and byte 13 is `\r`; a missing previous byte never matches.
+  if start == 0 { true } else {
+    prev = p.bytes[start - 1] else #outOfBounds -> -1;
+    prev == 10 || prev == 13
+  }
+}
+
+/// Jumps the cursor past a matched bracket group that opens at the current token.
+///
+/// Mirrors `Parser::advance_balanced_delim`. The jump is `O(1)` through the bracket table.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [k]: Kind of the current token.
+///
+/// ## Returns
+/// The parser moved to the token after the matching closer and `true`, or the unchanged parser and `false`
+/// when [k] is not an opening bracket or has no matching closer.
+advance_balanced_delim(p: Parser, k: TokenKind) -> (Parser, bool) {
+  is_open = tok_kind_eq(k, #lParen) || tok_kind_eq(k, #lBracket) || tok_kind_eq(k, #lBrace);
+  // Only a matched opener is jumped; an unmatched one is skipped as a single token by the caller.
+  m = if is_open then find_matching_paren(p, p.pos) else #none;
+  match m { #none -> (p, false), close -> (p with { pos = close + 1 }, true) }
+}
+
+/// Skips one token, or one matched bracket group, during synchronization.
+///
+/// Mirrors the shared `if !self.advance_balanced_delim(k) { self.bump(); }` step of the `sync_to_*` loops.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [k]: Kind of the current token.
+///
+/// ## Returns
+/// The parser after the skip.
+skip_token_or_group(p: Parser, k: TokenKind) -> Parser {
+  (p2, jumped) = advance_balanced_delim(p, k);
+  // A single token is consumed only when no bracket group was jumped.
+  if jumped { p2 } else {
+    (p3, _tok) = bump(p2);
+    p3
+  }
+}
+
+/// Reports whether [k] stops declaration synchronization before the token.
+///
+/// Mirrors the `matches!` list of `Parser::sync_to_decl`: `}`, an annotation, or one of the declaration
+/// keywords `import`, `struct`, `type`, `interface`, `law`, `proof`, `local`.
+///
+/// ## Params
+/// - [k]: Token kind.
+///
+/// ## Returns
+/// `true` iff [k] is such a boundary token.
+is_decl_boundary(k: TokenKind) -> bool = match k {
+  #rBrace -> true,
+  #annot(_) -> true,
+  #kw(kw) -> kw == #import
+    || kw == #struct
+    || kw == #type
+    || kw == #interface
+    || kw == #law
+    || kw == #proof
+    || kw == #local,
+  _ -> false,
+};
+
+/// Performs one step of declaration synchronization.
+///
+/// Mirrors one iteration of the `Parser::sync_to_decl` loop.
+///
+/// ## Params
+/// - [p]: Parser state, not at end of input.
+///
+/// ## Returns
+/// The parser after the step and `true` when the scan continues.
+sync_to_decl_step(p: Parser) -> (Parser, bool) {
+  k = peek(p);
+  // A `;` ends the item and is consumed.
+  if tok_kind_eq(k, #semi) {
+    (p2, _tok) = bump(p);
+    (p2, false)
+  } else if is_decl_boundary(k) { (p, false) } else if is_at_col1(p, current(p))
+    && !(tok_kind_eq(k, #rParen) || tok_kind_eq(k, #rBracket) || tok_kind_eq(k, #rBrace)) {
+    // A column-1 token that is not a closer starts the next top-level item.
+    (p, false)
+  } else { (skip_token_or_group(p, k), true) }
+}
+
+/// Moves the cursor to the next declaration boundary.
+///
+/// Mirrors `Parser::sync_to_decl`. Stops after a consumed `;`, or before `}`, an annotation, a declaration
+/// keyword, or a column-1 token that is not a closing bracket. Matched bracket groups are jumped in `O(1)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser at the boundary, or at end of input.
+sync_to_decl(p: Parser) -> Parser {
+  r = loop {
+    initial .q: Parser = p;
+    initial .go: bool = true;
+    while go && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_cont = sync_to_decl_step(q);
+    (q2, cont) = q2_cont;
+    q' = q2;
+    go' = cont;
+  };
+  r.q
+}
+
+/// Reports whether [k] stops statement synchronization before the token.
+///
+/// Mirrors the `matches!` list of `Parser::sync_to_stmt`: `}` or one of the keywords `initial`, `emit`,
+/// `while`, `until`, `break`.
+///
+/// ## Params
+/// - [k]: Token kind.
+///
+/// ## Returns
+/// `true` iff [k] is such a boundary token.
+is_stmt_boundary(k: TokenKind) -> bool = match k {
+  #rBrace -> true,
+  #kw(kw) -> kw == #initial || kw == #emit || kw == #while || kw == #until || kw == #break,
+  _ -> false,
+};
+
+/// Performs one step of statement synchronization.
+///
+/// Mirrors one iteration of the `Parser::sync_to_stmt` loop.
+///
+/// ## Params
+/// - [p]: Parser state, not at end of input.
+///
+/// ## Returns
+/// The parser after the step and `true` when the scan continues.
+sync_to_stmt_step(p: Parser) -> (Parser, bool) {
+  k = peek(p);
+  // A `;` ends the statement and is consumed; a boundary token is left for the caller.
+  if tok_kind_eq(k, #semi) {
+    (p2, _tok) = bump(p);
+    (p2, false)
+  } else if is_stmt_boundary(k) { (p, false) } else { (skip_token_or_group(p, k), true) }
+}
+
+/// Moves the cursor to the next statement boundary inside a block.
+///
+/// Mirrors `Parser::sync_to_stmt`. Stops after a consumed `;`, or before `}` or a statement keyword. Matched
+/// bracket groups are jumped in `O(1)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser at the boundary, or at end of input.
+sync_to_stmt(p: Parser) -> Parser {
+  r = loop {
+    initial .q: Parser = p;
+    initial .go: bool = true;
+    while go && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_cont = sync_to_stmt_step(q);
+    (q2, cont) = q2_cont;
+    q' = q2;
+    go' = cont;
+  };
+  r.q
+}
+
+/// Performs one step of list-item synchronization.
+///
+/// Mirrors one iteration of the `Parser::sync_to_delim_item` loop.
+///
+/// ## Params
+/// - [p]: Parser state, not at end of input.
+/// - [close]: Closing delimiter of the list.
+///
+/// ## Returns
+/// The parser after the step, `true` when the scan continues, and `true` when a `,` was consumed.
+sync_to_delim_item_step(p: Parser, close: TokenKind) -> (Parser, bool, bool) {
+  k = peek(p);
+  // A `,` is consumed and lets the caller parse the next item.
+  if tok_kind_eq(k, #comma) {
+    (p2, _tok) = bump(p);
+    (p2, false, true)
+  } else if tok_kind_eq(k, close) || tok_kind_eq(k, #rBrace) { (p, false, false) } else if tok_kind_eq(
+    k,
+    #semi,
+  )
+    && !tok_kind_eq(close, #rBrace) {
+    // A `;` ends a parenthesized or bracketed list but not a braced one.
+    (p, false, false)
+  } else { (skip_token_or_group(p, k), true, false) }
+}
+
+/// Moves the cursor to the next item of a comma-separated delimited list.
+///
+/// Mirrors `Parser::sync_to_delim_item`. Stops after a consumed `,`, or before [close], `}`, or (when [close]
+/// is not `}`) `;`. Matched bracket groups are jumped in `O(1)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [close]: Closing delimiter of the list (`)`, `]`, or `}`).
+///
+/// ## Returns
+/// The parser and `true` when a `,` was consumed, so parsing may continue with the next item; `false` at a
+/// closing token, `;`, or end of input.
+sync_to_delim_item(p: Parser, close: TokenKind) -> (Parser, bool) {
+  r = loop {
+    initial .q: Parser = p;
+    initial .go: bool = true;
+    initial .comma: bool = false;
+    while go && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_cont_ate = sync_to_delim_item_step(q, close);
+    (q2, cont, ate) = q2_cont_ate;
+    q' = q2;
+    go' = cont;
+    comma' = ate;
+  };
+  (r.q, r.comma)
+}
+
+/// Skips malformed header tokens up to the opening `{` of a body.
+///
+/// Mirrors `Parser::sync_to_block_start`. Stops before `{`, `}`, `;`, or end of input; every other token is
+/// consumed one at a time.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser at the stop token.
+sync_to_block_start(p: Parser) -> Parser {
+  r = loop {
+    initial .q: Parser = p;
+    while !at_eof(q) && !at(q, #lBrace) && !at(q, #rBrace) && !at(q, #semi);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2__tok = bump(q);
+    (q2, _tok) = q2__tok;
+    q' = q2;
+  };
+  r.q
+}
+
+/// Consumes the `,` after a list item, or recovers when malformed tokens remain before [close].
+///
+/// Mirrors `Parser::finish_delim_item`. An `#unexpectedToken` error naming [expected_sep] is recorded only
+/// when the item reported no error yet (`p.errors.len == err_before`) and the cursor is not at a boundary
+/// that `expect_close` will report as an unclosed delimiter.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [close]: Closing delimiter of the list.
+/// - [err_before]: Error count before the item was parsed.
+/// - [expected_sep]: Expected-text of the error, such as `` "`,` or `)`" ``.
+///
+/// ## Returns
+/// The parser and `true` when the list continues with another item.
+finish_delim_item(p: Parser, close: TokenKind, err_before: int, expected_sep: Utf8String) -> (Parser, bool) {
+  (p2, comma) = eat(p, #comma);
+  match comma {
+    #none -> {
+      // Without a `,`, the list ends at its closer, at end of input, or at `;`/`}` for a non-brace list.
+      at_boundary = at(p2, close)
+        || at_eof(p2)
+        || !tok_kind_eq(close, #rBrace) && (at(p2, #semi) || at(p2, #rBrace));
+      if at_boundary { (p2, false) } else {
+        p3 = if p2.errors.len == err_before then error_unexpected(p2, expected_sep, current(p2)) else p2;
+        sync_to_delim_item(p3, close)
+      }
+    },
+    _tok -> (p2, true),
+  }
+}
+
+/// Skips trailing malformed tokens of an `if`, `match`, or `for` header before the body `{`.
+///
+/// Mirrors `Parser::recover_before_block`. Nothing happens at `{`, `}`, `;`, or end of input, which avoids a
+/// duplicate error where the caller reports one. Otherwise an ``"`{`"`` error is recorded when the header
+/// reported none yet, and the cursor moves to the body start.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [err_before]: Error count before the header was parsed.
+///
+/// ## Returns
+/// The parser at the body start or stop token.
+recover_before_block(p: Parser, err_before: int) -> Parser = if at(p, #lBrace)
+  || at(p, #rBrace)
+  || at(p, #semi)
+  || at_eof(p) { p } else {
+  // Record one error for the first stray token, then skip to the body.
+  p2 = if p.errors.len == err_before then error_unexpected(p, "`{`", current(p)) else p;
+  sync_to_block_start(p2)
+};

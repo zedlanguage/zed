@@ -1,0 +1,259 @@
+//! Total order, sort and dedup of syntax diagnostics (`zed/selfhost/syntax/diag_convert_order.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/diag_convert.rs
+//!
+//! `syntax_errors_to_diags` sorts by primary span and then by the `Ord` that Rust derives for `SyntaxDiag`,
+//! and removes consecutive equal diagnostics. The derived `Ord` compares fields in declaration order, strings
+//! by bytes, enums by declaration order, `bool` with `false < true`, vectors lexicographically and `Option`
+//! with `None` first. Each comparison below returns `-1`, `0` or `1`.
+
+import span.types.{Span, span_cmp, span_synthetic};
+
+import syntax.diag.{
+  SyntaxDiag,
+  SyntaxEdit,
+  SyntaxLabel,
+  SyntaxRepair,
+  SyntaxRepairSafety,
+  SyntaxSeverity,
+  diag_stable_order,
+  syntax_diag_primary_span,
+  syntax_label_secondary,
+};
+
+/// Compares two strings by their UTF-8 bytes, like Rust `str::cmp`.
+///
+/// ## Params
+/// - [a]: Left string.
+/// - [b]: Right string.
+///
+/// ## Returns
+/// `-1`, `0` or `1`.
+local str_cmp(a: Utf8String, b: Utf8String) -> int = if a == b then 0 else if a < b then -1 else 1;
+
+/// Compares two integers.
+///
+/// ## Params
+/// - [a]: Left value.
+/// - [b]: Right value.
+///
+/// ## Returns
+/// `-1`, `0` or `1`.
+local int_cmp(a: int, b: int) -> int = if a == b then 0 else if a < b then -1 else 1;
+
+/// Returns the declaration index of a severity, which is its derived `Ord` rank.
+///
+/// ## Params
+/// - [s]: Severity.
+///
+/// ## Returns
+/// `0` for `#error`, `1` for `#warning`, `2` for `#note`.
+local severity_rank(s: SyntaxSeverity) -> int = match s { #error -> 0, #warning -> 1, #note -> 2 };
+
+/// Returns the declaration index of a safety tier, which is its derived `Ord` rank.
+///
+/// ## Params
+/// - [s]: Safety tier.
+///
+/// ## Returns
+/// `0` for `#formatOnly` up to `6` for `#proofWaiver`.
+local safety_rank(s: SyntaxRepairSafety) -> int = match s {
+  #formatOnly -> 0,
+  #behaviorPreserving -> 1,
+  #localControlOrFallback -> 2,
+  #apiChanging -> 3,
+  #capabilityOrTargetChanging -> 4,
+  #precisionOrOrderRelaxing -> 5,
+  #proofWaiver -> 6,
+};
+
+/// Compares two sequences lexicographically, like Rust `Vec::cmp`.
+///
+/// ## Params
+/// - [na]: Length of the left sequence.
+/// - [nb]: Length of the right sequence.
+/// - [elem]: Comparison of the elements at index `i` of both sequences.
+///
+/// ## Returns
+/// The first nonzero element comparison, else the comparison of the lengths.
+local seq_cmp(na: int, nb: int, elem: int -> int) -> int {
+  n = min(na, nb);
+  first = loop i {
+    initial .c = 0;
+    while i < n && c == 0;
+    c' = elem(i);
+  }.c;
+  if first != 0 then first else int_cmp(na, nb)
+}
+
+/// Compares two string lists lexicographically.
+///
+/// ## Params
+/// - [a]: Left list.
+/// - [b]: Right list.
+///
+/// ## Returns
+/// `-1`, `0` or `1`.
+local str_list_cmp(a: [Utf8String], b: [Utf8String]) -> int = seq_cmp(
+  a.len,
+  b.len,
+  (i: int) -> str_cmp(a[i] else #outOfBounds -> "", b[i] else #outOfBounds -> ""),
+);
+
+/// Compares two labels field by field.
+///
+/// Mirrors the derived `Ord` of `SyntaxLabel`: `span`, then `message`, then `primary`.
+///
+/// ## Params
+/// - [a]: Left label.
+/// - [b]: Right label.
+///
+/// ## Returns
+/// `-1`, `0` or `1`.
+syntax_label_cmp(a: SyntaxLabel, b: SyntaxLabel) -> int {
+  c1 = span_cmp(a.span, b.span);
+  c2 = if c1 != 0 then c1 else str_cmp(a.message, b.message);
+  if c2 != 0 then c2 else int_cmp(if a.primary then 1 else 0, if b.primary then 1 else 0)
+}
+
+/// Compares two edits field by field.
+///
+/// Mirrors the derived `Ord` of `SyntaxEdit`: `span`, then `replacement`.
+///
+/// ## Params
+/// - [a]: Left edit.
+/// - [b]: Right edit.
+///
+/// ## Returns
+/// `-1`, `0` or `1`.
+syntax_edit_cmp(a: SyntaxEdit, b: SyntaxEdit) -> int {
+  c = span_cmp(a.span, b.span);
+  if c != 0 then c else str_cmp(a.replacement, b.replacement)
+}
+
+/// Compares two repairs field by field.
+///
+/// Mirrors the derived `Ord` of `SyntaxRepair`: `title`, then `edits`, then `safety`.
+///
+/// ## Params
+/// - [a]: Left repair.
+/// - [b]: Right repair.
+///
+/// ## Returns
+/// `-1`, `0` or `1`.
+syntax_repair_cmp(a: SyntaxRepair, b: SyntaxRepair) -> int {
+  none = SyntaxEdit(span: span_synthetic(), replacement: "");
+  c1 = str_cmp(a.title, b.title);
+  c2 = if c1 != 0 then c1 else seq_cmp(
+    a.edits.len,
+    b.edits.len,
+    (i: int) -> syntax_edit_cmp(a.edits[i] else #outOfBounds -> none, b.edits[i] else #outOfBounds -> none),
+  );
+  if c2 != 0 then c2 else int_cmp(safety_rank(a.safety), safety_rank(b.safety))
+}
+
+/// Compares two diagnostics field by field.
+///
+/// Mirrors the derived `Ord` of `SyntaxDiag`: `code`, `severity`, `headline`, `labels`, `notes`, `repairs`.
+///
+/// ## Params
+/// - [a]: Left diagnostic.
+/// - [b]: Right diagnostic.
+///
+/// ## Returns
+/// `-1`, `0` or `1`.
+syntax_diag_cmp(a: SyntaxDiag, b: SyntaxDiag) -> int {
+  nl = syntax_label_secondary(span_synthetic(), "");
+  nr = SyntaxRepair(title: "", edits: [], safety: #formatOnly);
+  c1 = str_cmp(a.code, b.code);
+  c2 = if c1 != 0 then c1 else int_cmp(severity_rank(a.severity), severity_rank(b.severity));
+  c3 = if c2 != 0 then c2 else str_cmp(a.headline, b.headline);
+  c4 = if c3 != 0 then c3 else seq_cmp(
+    a.labels.len,
+    b.labels.len,
+    (i: int) -> syntax_label_cmp(a.labels[i] else #outOfBounds -> nl, b.labels[i] else #outOfBounds -> nl),
+  );
+  c5 = if c4 != 0 then c4 else str_list_cmp(a.notes, b.notes);
+  if c5 != 0 then c5 else seq_cmp(
+    a.repairs.len,
+    b.repairs.len,
+    (i: int) -> syntax_repair_cmp(a.repairs[i] else #outOfBounds -> nr, b.repairs[i] else #outOfBounds -> nr),
+  )
+}
+
+/// Compares two optional spans with `#none` first, like Rust `Option<Span>::cmp`.
+///
+/// ## Params
+/// - [a]: Left span or `#none`.
+/// - [b]: Right span or `#none`.
+///
+/// ## Returns
+/// `-1`, `0` or `1`.
+local opt_span_cmp(a: Span | #none, b: Span | #none) -> int = match a {
+  #none -> match b { #none -> 0, _ -> -1 },
+  sa -> match b { #none -> 1, sb -> span_cmp(sa, sb) },
+};
+
+/// Sorts diagnostics by primary span and then by [syntax_diag_cmp], and drops consecutive equal entries.
+///
+/// Mirrors the `sort_by` and `dedup` steps of `syntax_errors_to_diags`; the sort is stable and `O(n log n)`.
+///
+/// ## Params
+/// - [diags]: Diagnostics in error order.
+///
+/// ## Returns
+/// The sorted, deduplicated diagnostics.
+syntax_diags_sort_dedup(diags: [SyntaxDiag]) -> [SyntaxDiag] {
+  spans = loop i {
+    initial .acc: [Span | #none] = [];
+    while i < diags.len;
+    d = diags[i] else #outOfBounds -> empty_diag();
+    acc' = acc.push(syntax_diag_primary_span(d));
+  }.acc;
+  order = diag_stable_order(
+    diags.len,
+    (x: int, y: int) -> diag_key_cmp(
+      spans[x] else #outOfBounds -> #none,
+      spans[y] else #outOfBounds -> #none,
+      diags[x] else #outOfBounds -> empty_diag(),
+      diags[y] else #outOfBounds -> empty_diag(),
+    ),
+  );
+  loop k {
+    initial .out: [SyntaxDiag] = [];
+    while k < order.len;
+    d = diags[order[k] else #outOfBounds -> 0] else #outOfBounds -> empty_diag();
+    prev = out[out.len - 1] else #outOfBounds -> d;
+    // Keep `d` unless it equals the last kept entry, which is what `Vec::dedup` does after the sort.
+    keep = out.len == 0 || syntax_diag_cmp(prev, d) != 0;
+    out' = if keep then out.push(d) else out;
+  }.out
+}
+
+/// Compares two diagnostics by primary span, then by [syntax_diag_cmp].
+///
+/// ## Params
+/// - [sa]: Primary span of [a].
+/// - [sb]: Primary span of [b].
+/// - [a]: Left diagnostic.
+/// - [b]: Right diagnostic.
+///
+/// ## Returns
+/// `-1`, `0` or `1`.
+local diag_key_cmp(sa: Span | #none, sb: Span | #none, a: SyntaxDiag, b: SyntaxDiag) -> int {
+  c = opt_span_cmp(sa, sb);
+  if c != 0 then c else syntax_diag_cmp(a, b)
+}
+
+/// Returns a diagnostic with no content, used only as the unreachable default of an indexed read.
+///
+/// ## Returns
+/// A [SyntaxDiag] with empty fields.
+local empty_diag() -> SyntaxDiag = SyntaxDiag(
+  code: "",
+  severity: #error,
+  headline: "",
+  labels: [],
+  notes: [],
+  repairs: [],
+);

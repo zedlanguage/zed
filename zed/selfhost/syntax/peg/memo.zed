@@ -1,0 +1,292 @@
+//! Sparse packrat memo table of the PEG engine.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/memo.rs
+//!
+//! Two open-addressed power-of-two hash tables with linear probing and SplitMix64 key mixing: one maps
+//! `(pos, rule)` to a `MemoEntry`, the other maps `pos` to its version counter. Only visited keys use space;
+//! lookups and inserts take `O(1)` amortized time. The Rust code returns `&mut MemoEntry` from `entry_mut`;
+//! this port returns the slot index instead, and callers read and write the entry with `memo_slot` and
+//! `memo_store`.
+
+import ds.id.{fill_ints, set_int, u32_max};
+
+import syntax.peg.compile_types.{RuleId};
+
+import syntax.peg.engine_types.{MemoEntry, memo_entry_default};
+
+/// Sparse `(pos, rule) -> MemoEntry` table plus a sparse `pos -> version` table.
+///
+/// Mirrors `SparseMemo`; the Rust `(key, entry)` slots are split into parallel arrays.
+///
+/// ## Fields
+/// - [keys]: Packed key per slot; `u64::MAX` marks an empty slot.
+/// - [entries]: Entry per slot.
+/// - [len]: Number of used slots.
+/// - [ver_keys]: Position per version slot; `u32::MAX` marks an empty slot.
+/// - [ver_vals]: Version per version slot.
+/// - [versions_len]: Number of used version slots.
+struct SparseMemo {
+  keys: [int],
+  entries: [MemoEntry],
+  len: int,
+  ver_keys: [int],
+  ver_vals: [int],
+  versions_len: int,
+}
+
+/// Empty-slot marker of the entry table.
+///
+/// Mirrors `EMPTY_MEMO_KEY`.
+///
+/// ## Returns
+/// `u64::MAX`.
+local empty_memo_key() -> int = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Returns an empty memo with 64 entry slots and no version slots.
+///
+/// Mirrors `SparseMemo::new`.
+///
+/// ## Returns
+/// The empty memo.
+memo_new() -> SparseMemo = SparseMemo(
+  keys: fill_ints(64, empty_memo_key()),
+  entries: fill_entries(64),
+  len: 0,
+  ver_keys: [],
+  ver_vals: [],
+  versions_len: 0,
+);
+
+/// Returns [n] default memo entries.
+///
+/// ## Params
+/// - [n]: Count.
+///
+/// ## Returns
+/// The entries.
+local fill_entries(n: int) -> [MemoEntry] = loop i {
+  initial .out: [MemoEntry] = [];
+  while i < n;
+  out' = out.push(memo_entry_default());
+}.out;
+
+/// Looks up the entry for [rule] at [pos].
+///
+/// Mirrors `SparseMemo::get`.
+///
+/// ## Params
+/// - [m]: Memo.
+/// - [pos]: Byte offset.
+/// - [rule]: Rule handle.
+///
+/// ## Returns
+/// The stored entry, or `#none` when the key was never inserted.
+memo_get(m: SparseMemo, pos: int, rule: RuleId) -> MemoEntry | #none {
+  idx = probe(m.keys, pack_key(pos, rule), empty_memo_key());
+  if (m.keys[idx] else #outOfBounds -> empty_memo_key()) == empty_memo_key() { #none } else {
+    m.entries[idx] else #outOfBounds -> memo_entry_default()
+  }
+}
+
+/// Returns the slot of the entry for [rule] at [pos], inserting a default entry when absent.
+///
+/// Mirrors `SparseMemo::entry_mut`, including its growth check before every lookup.
+///
+/// ## Params
+/// - [m]: Memo.
+/// - [pos]: Byte offset.
+/// - [rule]: Rule handle.
+///
+/// ## Returns
+/// The updated memo and the slot index, valid until the next call that may grow the table.
+memo_entry_mut(m: SparseMemo, pos: int, rule: RuleId) -> (SparseMemo, int) {
+  m1 = if (m.len + 1) * 10 >= m.keys.len * 7 then grow_slots(m) else m;
+  key = pack_key(pos, rule);
+  idx = probe(m1.keys, key, empty_memo_key());
+  // An empty slot becomes a new default entry for the key.
+  if (m1.keys[idx] else #outOfBounds -> key) == key { (m1, idx) } else {
+    (
+      m1 with {
+        keys = set_int(m1.keys, idx, key),
+        entries = m1.entries.set(idx, memo_entry_default()) else #outOfBounds -> [],
+        len = m1.len + 1,
+      },
+      idx,
+    )
+  }
+}
+
+/// Reads the entry in slot [idx].
+///
+/// ## Params
+/// - [m]: Memo.
+/// - [idx]: Slot index from `memo_entry_mut`.
+///
+/// ## Returns
+/// The entry.
+memo_slot(m: SparseMemo, idx: int) -> MemoEntry = m.entries[idx] else #outOfBounds -> memo_entry_default();
+
+/// Writes [e] to slot [idx].
+///
+/// ## Params
+/// - [m]: Memo.
+/// - [idx]: Slot index from `memo_entry_mut`.
+/// - [e]: Entry to store.
+///
+/// ## Returns
+/// The updated memo.
+memo_store(m: SparseMemo, idx: int, e: MemoEntry) -> SparseMemo = m with {
+  entries = m.entries.set(idx, e) else #outOfBounds -> [],
+};
+
+/// Returns the version counter of [pos].
+///
+/// Mirrors `SparseMemo::version`.
+///
+/// ## Params
+/// - [m]: Memo.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The version, or `0` when [pos] was never bumped.
+memo_version(m: SparseMemo, pos: int) -> int = if m.versions_len == 0 { 0 } else {
+  idx = probe(m.ver_keys, bitAnd(pos, u32_max()), u32_max());
+  m.ver_vals[idx] else #outOfBounds -> 0
+};
+
+/// Increments the version counter of [pos] (wrapping at `2^32`).
+///
+/// Mirrors `SparseMemo::bump_version`: the first bump allocates 16 slots, and a new position starts at
+/// version `1`.
+///
+/// ## Params
+/// - [m]: Memo.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// The updated memo and the new version.
+memo_bump_version(m: SparseMemo, pos: int) -> (SparseMemo, int) {
+  m1 = if m.ver_keys.len == 0 {
+    m with { ver_keys = fill_ints(16, u32_max()), ver_vals = fill_ints(16, 0) }
+  } else if (m.versions_len + 1) * 10 >= m.ver_keys.len * 7 { grow_versions(m) } else { m };
+  key = bitAnd(pos, u32_max());
+  idx = probe(m1.ver_keys, key, u32_max());
+  // A known position wraps its counter; a new one starts at 1.
+  if (m1.ver_keys[idx] else #outOfBounds -> key) == key {
+    next = bitAnd((m1.ver_vals[idx] else #outOfBounds -> 0) + 1, u32_max());
+    (m1 with { ver_vals = set_int(m1.ver_vals, idx, next) }, next)
+  } else {
+    (
+      m1 with {
+        ver_keys = set_int(m1.ver_keys, idx, key),
+        ver_vals = set_int(m1.ver_vals, idx, 1),
+        versions_len = m1.versions_len + 1,
+      },
+      1,
+    )
+  }
+}
+
+/// Finds the slot holding [key], or the empty slot where it would go.
+///
+/// ## Params
+/// - [keys]: Power-of-two key table with at least one empty slot.
+/// - [key]: Key to find.
+/// - [empty]: Empty-slot marker.
+///
+/// ## Returns
+/// The slot index.
+local probe(keys: [int], key: int, empty: int) -> int {
+  mask = keys.len - 1;
+  loop {
+    initial .idx = bitAnd(mix64(key), mask);
+    initial done = false;
+    while !done;
+    k = keys[idx] else #outOfBounds -> empty;
+    // Linear probing stops at the key or at the first empty slot.
+    if k == key || k == empty {
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  }.idx
+}
+
+/// Doubles the entry table and reinserts every used slot.
+///
+/// Mirrors `SparseMemo::grow_slots`.
+///
+/// ## Params
+/// - [m]: Memo.
+///
+/// ## Returns
+/// The memo with twice as many entry slots.
+local grow_slots(m: SparseMemo) -> SparseMemo {
+  cap = m.keys.len * 2;
+  r = loop i {
+    initial .keys = fill_ints(cap, empty_memo_key());
+    initial .entries = fill_entries(cap);
+    while i < m.keys.len;
+    k = m.keys[i] else #outOfBounds -> empty_memo_key();
+    if k != empty_memo_key() {
+      at = probe(keys, k, empty_memo_key());
+      keys' = set_int(keys, at, k);
+      entries' = entries.set(at, m.entries[i] else #outOfBounds -> memo_entry_default())
+        else #outOfBounds -> [];
+    };
+  };
+  m with { keys = r.keys, entries = r.entries }
+}
+
+/// Doubles the version table and reinserts every used slot.
+///
+/// Mirrors `SparseMemo::grow_versions`.
+///
+/// ## Params
+/// - [m]: Memo.
+///
+/// ## Returns
+/// The memo with twice as many version slots.
+local grow_versions(m: SparseMemo) -> SparseMemo {
+  cap = m.ver_keys.len * 2;
+  r = loop i {
+    initial .keys = fill_ints(cap, u32_max());
+    initial .vals = fill_ints(cap, 0);
+    while i < m.ver_keys.len;
+    k = m.ver_keys[i] else #outOfBounds -> u32_max();
+    if k != u32_max() {
+      at = probe(keys, k, u32_max());
+      keys' = set_int(keys, at, k);
+      vals' = set_int(vals, at, m.ver_vals[i] else #outOfBounds -> 0);
+    };
+  };
+  m with { ver_keys = r.keys, ver_vals = r.vals }
+}
+
+/// Packs `(pos, rule)` into one 64-bit key.
+///
+/// Mirrors `pack_key`.
+///
+/// ## Params
+/// - [pos]: Byte offset (below `2^32`).
+/// - [rule]: Rule handle.
+///
+/// ## Returns
+/// `pos << 32 | rule`.
+local pack_key(pos: int, rule: RuleId) -> int = bitOr(shl(pos, 32), rule);
+
+/// SplitMix64 finalizer over 64-bit words.
+///
+/// Mirrors `mix64`; each product is reduced modulo `2^64` to match `wrapping_mul`.
+///
+/// ## Params
+/// - [z0]: Value in `[0, 2^64)`.
+///
+/// ## Returns
+/// The mixed value in `[0, 2^64)`.
+local mix64(z0: int) -> int {
+  m64 = 0xFFFF_FFFF_FFFF_FFFF;
+  z1 = bitAnd(bitXor(z0, shr(z0, 30)) * 0xBF58_476D_1CE4_E5B9, m64);
+  z2 = bitAnd(bitXor(z1, shr(z1, 27)) * 0x94D0_49BB_1331_11EB, m64);
+  bitXor(z2, shr(z2, 31))
+}

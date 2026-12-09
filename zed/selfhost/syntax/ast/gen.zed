@@ -1,0 +1,376 @@
+//! Structural loop syntax summary types, primed-name helpers and mutating-call root extraction.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/gen.rs
+//!
+//! The index-key and `initial` target types of `gen.rs` live in `syntax.ast.gen_keys`; `analyze_loop_syntax`,
+//! which Rust re-exports from this file, lives in `syntax.ast.gen_walk`.
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import span.source_file.{utf8_byte_slice};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Returns the unprimed base spelling of a name that ends with `'` and has a non-empty base.
+///
+/// Mirrors `primed_base_name`. The interner is only read.
+///
+/// ## Params
+/// - [interner]: Interner holding the spelling of [sym].
+/// - [sym]: Symbol to inspect.
+///
+/// ## Returns
+/// The spelling without the trailing `'`, or `#none` when [sym] is unknown, not primed, or the bare `'`.
+primed_base_name(interner: StringInterner, sym: SymId) -> Utf8String | #none = match interner_resolve(
+  interner,
+  sym,
+) {
+  #none -> #none,
+  name -> primed_base_of(name),
+};
+
+/// Strips one trailing `'` from a spelling when the remaining base is non-empty.
+///
+/// Mirrors `name.strip_suffix('\'')` followed by the non-empty check in `primed_base_name`.
+///
+/// ## Params
+/// - [name]: Spelling to inspect.
+///
+/// ## Returns
+/// The base spelling, or `#none` when [name] does not end with `'` or the base is empty.
+primed_base_of(name: Utf8String) -> Utf8String | #none {
+  n = name.byte_len;
+  // Byte 39 is `'`; it is ASCII, so the prefix before it is always valid UTF-8.
+  last = name.byte_at(n - 1) else #outOfBounds -> 0;
+  if last == 39 && n > 1 then utf8_byte_slice(name, 0, n - 1) else #none
+}
+
+/// Returns the already interned base symbol `x` of a primed identifier `x'`.
+///
+/// Mirrors `is_primed_name`. Returns `#none` when [sym] is not primed or when the base spelling was never
+/// interned; pair with [primed_base_name] to detect primed names whose base was never mentioned.
+///
+/// ## Params
+/// - [interner]: Interner to read.
+/// - [sym]: Symbol to inspect.
+///
+/// ## Returns
+/// The interned base symbol, or `#none`.
+is_primed_name(interner: StringInterner, sym: SymId) -> SymId | #none = match primed_base_name(
+  interner,
+  sym,
+) {
+  #none -> #none,
+  base -> interner_get(interner, base),
+};
+
+/// Extracts the root variable of a mutating call receiver such as `x`, `p.field` or `grid[i]`.
+///
+/// Mirrors `extract_mut_root_var`; walks `#field`, `#safeField` and `#index` receivers iteratively in
+/// `$O(\text{chain})$` steps.
+///
+/// ## Params
+/// - [arena]: Arena holding the receiver chain.
+/// - [receiver]: Receiver expression handle.
+///
+/// ## Returns
+/// The root `#name` symbol, or `#none` when the chain ends in any other node or a missing handle.
+extract_mut_root_var(arena: AstArena, receiver: ExprId) -> SymId | #none = loop {
+  initial .cur = receiver;
+  initial .root: SymId | #none = #none;
+  initial .done = false;
+  while !done;
+  (root', cur', done') = match arena_expr(arena, cur) {
+    #name(sym) -> (sym, cur, true),
+    #field(f) -> (#none, f.receiver, false),
+    #safeField(f) -> (#none, f.receiver, false),
+    #index(ix) -> (#none, ix.receiver, false),
+    _other -> (#none, cur, true),
+  };
+}.root;
+
+/// Payload of `#loop` in [LoopKind].
+///
+/// Mirrors `LoopKind::Loop`.
+///
+/// ## Fields
+/// - [step_var]: Optional explicit step index variable `t` of `loop t { ... }`.
+struct LoopKindLoop { step_var: SymId | #none }
+
+/// Form of the loop expression inspected by `analyze_loop_syntax`.
+///
+/// Mirrors `LoopKind`.
+///
+/// ## Variants
+/// - [#loop]: `loop { ... }` or `loop t { ... }`.
+/// - [#for]: `for ... { ... }` comprehension or loop with optional stops.
+type LoopKind = #loop(LoopKindLoop) | #for;
+
+/// Syntactic mechanism by which a generation variable is updated in a step.
+///
+/// Mirrors `GenVarUpdateKind`.
+///
+/// ## Variants
+/// - [#primedBind]: Primed binding `x' = expr;` or indexed primed definition `x'[...] = expr;`.
+/// - [#primedPush]: Whole primed push `x' <- expr;`.
+/// - [#primedKeyedPush]: Keyed primed push `x'[k] <- expr;`.
+/// - [#mutMethodCall]: Mutating method call `x*.m(...)`, `p.field*.m(...)` or `grid[i]*.relax()`.
+type GenVarUpdateKind = #primedBind | #primedPush | #primedKeyedPush | #mutMethodCall;
+
+/// One generation-variable update site inside a loop body.
+///
+/// Mirrors `GenVarUpdate`; the Rust field `local` is named `is_local`.
+///
+/// ## Fields
+/// - [sym]: Identifier written at the update site (`x'` for primed forms, root `x` for `*.`).
+/// - [base_sym]: Resolved unprimed base symbol (set when interned, and always for `*.`).
+/// - [kind]: Update mechanism.
+/// - [is_local]: True when declared with `local` (hidden from frame and loop result).
+/// - [top_level]: True when the update occurs directly at the top level of the loop body.
+/// - [span]: Source span of the update statement or mutating call expression.
+/// - [stmt]: Enclosing statement handle for binding and push updates.
+/// - [expr]: Expression handle for `*.` mutating call updates.
+struct GenVarUpdate {
+  sym: SymId,
+  base_sym: SymId | #none,
+  kind: GenVarUpdateKind,
+  is_local: bool,
+  top_level: bool,
+  span: Span,
+  stmt: StmtId | #none,
+  expr: ExprId | #none,
+}
+
+/// Top-level non-primed step-local binding inside a loop body.
+///
+/// Mirrors `StepLocalInfo`; the Rust field `local` is named `is_local`.
+///
+/// ## Fields
+/// - [name]: Bound variable name.
+/// - [is_local]: True when hidden from the loop frame and result by `local`.
+/// - [stmt]: Statement handle.
+/// - [span]: Source span of the statement.
+struct StepLocalInfo { name: SymId, is_local: bool, stmt: StmtId, span: Span }
+
+/// Summary record for one `initial` statement inside a loop body.
+///
+/// Mirrors `InitialInfo`.
+///
+/// ## Fields
+/// - [stmt]: Statement handle; read the node for the full target and value.
+/// - [carry_forward]: Whether `with carryForward` was specified.
+/// - [span]: Source span of the `initial` statement.
+struct InitialInfo { stmt: StmtId, carry_forward: bool, span: Span }
+
+/// Kind of loop or `for` termination statement.
+///
+/// Mirrors `StopKind`.
+///
+/// ## Variants
+/// - [#while]: Pre-step `while cond;` guard.
+/// - [#until]: Post-step `until cond;` guard.
+/// - [#break]: Deterministic `break;` checkpoint.
+type StopKind = #while | #until | #break;
+
+/// One `while`, `until` or `break;` stop site owned by an inspected loop or `for`.
+///
+/// Mirrors `StopSite`.
+///
+/// ## Fields
+/// - [kind]: Stop form.
+/// - [stmt]: Statement handle.
+/// - [cond]: Guard condition expression; `#none` for `#break`.
+/// - [span]: Source span of the stop statement.
+/// - [unconditional]: True iff the stop sits directly at the top level of the loop or `for` body block,
+///   outside any `if`, `match`, `else` or nested branch.
+struct StopSite { kind: StopKind, stmt: StmtId, cond: ExprId | #none, span: Span, unconditional: bool }
+
+/// Reference to a `::frames` history read (`sim::frames`, `sim::frames[idx]` or `sim::frames with bound(n)`).
+///
+/// Mirrors `FrameLookbackSite`.
+///
+/// ## Fields
+/// - [expr]: Outermost expression handle (`#index`, `#withFacet` or `#readFacet`).
+/// - [loop_name]: Receiver immediately before `::frames`, when it is a `#name`.
+/// - [index]: Index expression when immediately indexed as `sim::frames[idx]`.
+/// - [bound_facet]: Enclosing `with bound(...)` or `with facet(...)` expression handle, if present.
+/// - [span]: Source span of the outermost lookback expression.
+struct FrameLookbackSite {
+  expr: ExprId,
+  loop_name: SymId | #none,
+  index: ExprId | #none,
+  bound_facet: ExprId | #none,
+  span: Span,
+}
+
+/// Structural syntactic summary of a `loop` or `for` expression.
+///
+/// Mirrors `LoopSyntaxSummary`; produced iteratively in `$O(V + E)$` time without entering nested loops or
+/// lambdas.
+///
+/// ## Fields
+/// - [kind]: Loop kind; `#none` when the inspected expression is neither `#loop` nor `#for`.
+/// - [gen_updates]: All generation-variable update sites in source order.
+/// - [gen_vars]: Deduplicated interned base generation-variable symbols in first-seen order.
+/// - [step_locals]: Top-level non-primed step-local bindings (both exposed and `local`-hidden).
+/// - [local_hidden]: Deduplicated symbols hidden from frame and result by `local`, in first-seen order.
+/// - [initials]: All `initial` statements in the loop body in source order.
+/// - [stops]: All `while`, `until` and `break;` stops belonging directly to this loop or `for`.
+/// - [frame_lookbacks]: All `::frames` lookback sites inside the loop body in source order.
+struct LoopSyntaxSummary {
+  kind: LoopKind | #none,
+  gen_updates: [GenVarUpdate],
+  gen_vars: [SymId],
+  step_locals: [StepLocalInfo],
+  local_hidden: [SymId],
+  initials: [InitialInfo],
+  stops: [StopSite],
+  frame_lookbacks: [FrameLookbackSite],
+}
+
+/// Creates an empty loop syntax summary.
+///
+/// Mirrors `LoopSyntaxSummary::default`.
+///
+/// ## Returns
+/// A [LoopSyntaxSummary] with kind `#none` and empty lists.
+loop_syntax_summary_default() -> LoopSyntaxSummary = LoopSyntaxSummary(
+  kind: #none,
+  gen_updates: [],
+  gen_vars: [],
+  step_locals: [],
+  local_hidden: [],
+  initials: [],
+  stops: [],
+  frame_lookbacks: [],
+);
+
+/// Reports whether the loop or `for` contains any `while`, `until` or `break;` stop.
+///
+/// Mirrors `LoopSyntaxSummary::has_stops`.
+///
+/// ## Params
+/// - [s]: Summary to read.
+///
+/// ## Returns
+/// `true` when [s] records at least one stop.
+loop_syntax_summary_has_stops(s: LoopSyntaxSummary) -> bool = s.stops.len > 0;
+
+/// Reports whether a list of symbols contains one symbol.
+///
+/// Mirrors `<[SymId]>::contains`, a linear scan.
+///
+/// ## Params
+/// - [syms]: Symbols to scan.
+/// - [sym]: Symbol to find.
+///
+/// ## Returns
+/// `true` when [sym] occurs in [syms].
+sym_list_contains(syms: [SymId], sym: SymId) -> bool = loop i {
+  initial .found = false;
+  while i < syms.len && !found;
+  found' = (syms[i] else #outOfBounds -> SymId(raw: -1)).raw == sym.raw;
+}.found;
+
+/// Reports whether a symbol is classified as a base generation variable.
+///
+/// Mirrors `LoopSyntaxSummary::has_gen_var`.
+///
+/// ## Params
+/// - [s]: Summary to read.
+/// - [sym]: Symbol to test.
+///
+/// ## Returns
+/// `true` when [sym] is in `gen_vars`.
+loop_syntax_summary_has_gen_var(s: LoopSyntaxSummary, sym: SymId) -> bool = sym_list_contains(
+  s.gen_vars,
+  sym,
+);
+
+/// Reports whether a symbol is hidden from the loop frame by `local`.
+///
+/// Mirrors `LoopSyntaxSummary::is_local_hidden`.
+///
+/// ## Params
+/// - [s]: Summary to read.
+/// - [sym]: Symbol to test.
+///
+/// ## Returns
+/// `true` when [sym] is in `local_hidden`.
+loop_syntax_summary_is_local_hidden(s: LoopSyntaxSummary, sym: SymId) -> bool = sym_list_contains(
+  s.local_hidden,
+  sym,
+);
+
+/// Keeps the stop sites of one kind, in source order.
+///
+/// Mirrors the filter shared by `while_stops`, `until_stops` and `break_stops`.
+///
+/// ## Params
+/// - [stops]: Stop sites to filter.
+/// - [want]: Kind to keep.
+///
+/// ## Returns
+/// The stop sites whose kind is [want].
+stops_of_kind(stops: [StopSite], want: StopKind) -> [StopSite] = loop i {
+  initial .out: [StopSite] = [];
+  while i < stops.len;
+  out' = match stops[i] else #outOfBounds -> #none {
+    #none -> out,
+    st -> if stop_kind_eq(st.kind, want) then out.push(st) else out,
+  };
+}.out;
+
+/// Compares two stop kinds.
+///
+/// Mirrors the derived `PartialEq` of `StopKind`.
+///
+/// ## Params
+/// - [a]: First kind.
+/// - [b]: Second kind.
+///
+/// ## Returns
+/// `true` when [a] and [b] are the same kind.
+stop_kind_eq(a: StopKind, b: StopKind) -> bool = match (a, b) {
+  (#while, #while) -> true,
+  (#until, #until) -> true,
+  (#break, #break) -> true,
+  _other -> false,
+};
+
+/// Returns all `while` stop sites in source order.
+///
+/// Mirrors `LoopSyntaxSummary::while_stops`.
+///
+/// ## Params
+/// - [s]: Summary to read.
+///
+/// ## Returns
+/// The `#while` stops.
+loop_syntax_summary_while_stops(s: LoopSyntaxSummary) -> [StopSite] = stops_of_kind(s.stops, #while);
+
+/// Returns all `until` stop sites in source order.
+///
+/// Mirrors `LoopSyntaxSummary::until_stops`.
+///
+/// ## Params
+/// - [s]: Summary to read.
+///
+/// ## Returns
+/// The `#until` stops.
+loop_syntax_summary_until_stops(s: LoopSyntaxSummary) -> [StopSite] = stops_of_kind(s.stops, #until);
+
+/// Returns all `break;` stop sites in source order.
+///
+/// Mirrors `LoopSyntaxSummary::break_stops`.
+///
+/// ## Params
+/// - [s]: Summary to read.
+///
+/// ## Returns
+/// The `#break` stops.
+loop_syntax_summary_break_stops(s: LoopSyntaxSummary) -> [StopSite] = stops_of_kind(s.stops, #break);

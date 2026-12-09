@@ -1,0 +1,313 @@
+//! Surface type and pattern unions and their payload records stored in the flat AST arena.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/ty_pat.rs
+//!
+//! Struct variants become payload records named after the union and variant (`Type::Arrow` is
+//! `#arrow(TypeArrow)`). The Rust field of `Pat::Atom` that holds unlabeled payload patterns is named
+//! `ordered` here. Refinement records live in `syntax.ast.ty_pat_refine` and the arena methods of `ty_pat.rs`
+//! live in `syntax.ast.ty_pat_arena`.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg, RangeKind};
+
+import syntax.ast.ids.{ExprId, PatId, TypeId};
+
+/// Named field inside a record type `{ x: int, y: f64 }`.
+///
+/// Mirrors `zed_syntax::TypeField`.
+///
+/// ## Fields
+/// - [name]: Field name.
+/// - [ty]: Field type handle.
+/// - [span]: Span covering the field.
+struct TypeField { name: SymId, ty: TypeId, span: Span }
+
+/// Parameter inside an arrow type (`(x: int, y: f64) -> bool` or `(int, f64) -> bool`).
+///
+/// Mirrors `zed_syntax::ArrowParam`.
+///
+/// ## Fields
+/// - [name]: Optional parameter label.
+/// - [ty]: Parameter type handle.
+struct ArrowParam { name: SymId | #none, ty: TypeId }
+
+/// Type argument in a type application `Cell(X: int)` or `Box(int)`.
+///
+/// Mirrors `zed_syntax::TypeArg`.
+///
+/// ## Fields
+/// - [name]: Optional parameter name.
+/// - [ty]: Argument type handle.
+struct TypeArg { name: SymId | #none, ty: TypeId }
+
+/// Dimension specifier inside a fixed-shape array type `[T; 2]` or `[f64; m: 3, n: _]`.
+///
+/// Mirrors `zed_syntax::ShapeDim`.
+///
+/// ## Fields
+/// - [name]: Optional dimension label (`m:` in `[f64; m: 3]`).
+/// - [extent]: Dimension extent expression (`#none` for wildcard `_`).
+/// - [span]: Span covering the dimension specifier.
+struct ShapeDim { name: SymId | #none, extent: ExprId | #none, span: Span }
+
+/// Type variable bound inside a bounds trailer (`T for A in U, B in V`).
+///
+/// Mirrors `zed_syntax::TypeBound`.
+///
+/// ## Fields
+/// - [name]: Bound type variable name.
+/// - [bound]: Upper or domain bound type.
+/// - [span]: Span covering `Name in TypeUnion`.
+struct TypeBound { name: SymId, bound: TypeId, span: Span }
+
+/// Type facet clause attached to a type (`T with facet(args...)`).
+///
+/// Mirrors `zed_syntax::TypeFacet`.
+///
+/// ## Fields
+/// - [facet]: Facet name (`reducer`, `units`, `taint`, `bound`, ...).
+/// - [args]: Facet call argument list.
+/// - [span]: Span covering `with FacetCall`.
+struct TypeFacet { facet: SymId, args: [CallArg], span: Span }
+
+/// Payload of `#apply` in [Type]: an applied generic type (`Box(int)`).
+///
+/// Mirrors `Type::Apply`.
+///
+/// ## Fields
+/// - [path]: Type constructor path.
+/// - [args]: Type arguments.
+struct TypeApply { path: [SymId], args: [TypeArg] }
+
+/// Payload of `#atomApply` in [Type]: an atom with payload type `#err(String)`.
+///
+/// Mirrors `Type::AtomApply`.
+///
+/// ## Fields
+/// - [name]: Atom name.
+/// - [args]: Payload type arguments.
+struct TypeAtomApply { name: SymId, args: [TypeArg] }
+
+/// Payload of `#litInt` in [Type]: a signed integer literal singleton type.
+///
+/// Mirrors `Type::LitInt`.
+///
+/// ## Fields
+/// - [neg]: `true` when preceded by `-`.
+/// - [text]: Interned literal text.
+struct TypeLitInt { neg: bool, text: SymId }
+
+/// Payload of `#litRat` in [Type]: a signed rational literal singleton type.
+///
+/// Mirrors `Type::LitRat`.
+///
+/// ## Fields
+/// - [neg]: `true` when preceded by `-`.
+/// - [text]: Interned literal text.
+struct TypeLitRat { neg: bool, text: SymId }
+
+/// Payload of `#litFloat` in [Type]: a signed float literal singleton type.
+///
+/// Mirrors `Type::LitFloat`.
+///
+/// ## Fields
+/// - [neg]: `true` when preceded by `-`.
+/// - [text]: Interned literal text.
+struct TypeLitFloat { neg: bool, text: SymId }
+
+/// Payload of `#range` in [Type]: a range refinement type `int[0..=255]`.
+///
+/// Mirrors `Type::Range`.
+///
+/// ## Fields
+/// - [base]: Base type.
+/// - [low]: Lower bound expression (`#none` for `_`).
+/// - [kind]: Range bound exclusivity.
+/// - [high]: Upper bound expression (`#none` for `_` or open `..`).
+struct TypeRange { base: TypeId, low: ExprId | #none, kind: RangeKind, high: ExprId | #none }
+
+/// Payload of `#diff` in [Type]: a type difference `A \ B`.
+///
+/// Mirrors `Type::Diff`.
+///
+/// ## Fields
+/// - [base]: Left type.
+/// - [without_ty]: Subtracted type (Rust field `without`, a Zed keyword).
+struct TypeDiff { base: TypeId, without_ty: TypeId }
+
+/// Payload of `#arrow` in [Type]: a function type `(A, B) -> C` or `A ->? B`.
+///
+/// Mirrors `Type::Arrow`.
+///
+/// ## Fields
+/// - [params]: Parameter list.
+/// - [partial]: `true` for the partial arrow `->?`.
+/// - [ret]: Return type.
+struct TypeArrow { params: [ArrowParam], partial: bool, ret: TypeId }
+
+/// Surface type expression stored in the arena type table.
+///
+/// Mirrors `zed_syntax::Type`.
+///
+/// ## Variants
+/// - `#name`: Named or qualified type path (`int`, `geo.Point`).
+/// - `#apply`: Applied generic type ([TypeApply]).
+/// - `#atom`: Bare atom singleton type `#ok`.
+/// - `#atomApply`: Atom with payload type ([TypeAtomApply]).
+/// - `#anyAtom`: Wildcard atom type `#_`.
+/// - `#infer`: Inferred wildcard type `_`.
+/// - `#litInt`, `#litRat`, `#litFloat`: Signed literal singleton types ([TypeLitInt], [TypeLitRat],
+///   [TypeLitFloat]).
+/// - `#litBool`, `#litString`: Boolean and string literal singleton types.
+/// - `#range`: Range refinement type ([TypeRange]).
+/// - `#array`: Array type `[T]`.
+/// - `#tuple`: Tuple type `()`, `(A, B)`.
+/// - `#record`: Record type `{ x: int }`.
+/// - `#not`, `#and`, `#or`: Negation `!T`, intersection `A & B`, union `A | B`.
+/// - `#diff`: Type difference ([TypeDiff]).
+/// - `#arrow`: Function type ([TypeArrow]).
+/// - `#error`: Recovery node emitted when type parsing fails.
+type Type = #name([SymId])
+  | #apply(TypeApply)
+  | #atom(SymId)
+  | #atomApply(TypeAtomApply)
+  | #anyAtom
+  | #infer
+  | #litInt(TypeLitInt)
+  | #litRat(TypeLitRat)
+  | #litFloat(TypeLitFloat)
+  | #litBool(bool)
+  | #litString(SymId)
+  | #range(TypeRange)
+  | #array(TypeId)
+  | #tuple([TypeId])
+  | #record([TypeField])
+  | #not(TypeId)
+  | #and([TypeId])
+  | #or([TypeId])
+  | #diff(TypeDiff)
+  | #arrow(TypeArrow)
+  | #error;
+
+/// Named field pattern inside a record, constructor or atom pattern.
+///
+/// Mirrors `zed_syntax::PatField`.
+///
+/// ## Fields
+/// - [name]: Field name.
+/// - [pat]: Optional sub-pattern (`#none` for shorthand `name:`).
+/// - [span]: Span covering the field pattern.
+struct PatField { name: SymId, pat: PatId | #none, span: Span }
+
+/// Payload of `#int` in [Pat]: a signed integer literal pattern.
+///
+/// Mirrors `Pat::Int`.
+///
+/// ## Fields
+/// - [neg]: `true` when negated.
+/// - [text]: Interned digits.
+struct PatInt { neg: bool, text: SymId }
+
+/// Payload of `#rat` in [Pat]: a signed rational literal pattern.
+///
+/// Mirrors `Pat::Rat`.
+///
+/// ## Fields
+/// - [neg]: `true` when negated.
+/// - [text]: Interned digits.
+struct PatRat { neg: bool, text: SymId }
+
+/// Payload of `#float` in [Pat]: a signed float literal pattern.
+///
+/// Mirrors `Pat::Float`.
+///
+/// ## Fields
+/// - [neg]: `true` when negated.
+/// - [text]: Interned digits.
+struct PatFloat { neg: bool, text: SymId }
+
+/// Payload of `#atom` in [Pat]: an atom pattern `#ok`, `#err(msg)`, `#syntaxError(pos: p)`.
+///
+/// Mirrors `Pat::Atom`. The Rust field for unlabeled payload patterns is named [ordered] here.
+///
+/// ## Fields
+/// - [name]: Atom tag name.
+/// - [fields]: Named payload fields.
+/// - [ordered]: Unlabeled payload patterns in source order.
+struct PatAtom { name: SymId, fields: [PatField], ordered: [PatId] }
+
+/// Payload of `#ctor` in [Pat]: a struct constructor pattern `Point(x: a, y:)`.
+///
+/// Mirrors `Pat::Ctor`.
+///
+/// ## Fields
+/// - [path]: Constructor path.
+/// - [fields]: Field patterns.
+struct PatCtor { path: [SymId], fields: [PatField] }
+
+/// Payload of `#list` in [Pat]: a list pattern `[a, b, ..rest]`.
+///
+/// Mirrors `Pat::List`.
+///
+/// ## Fields
+/// - [items]: Fixed prefix patterns.
+/// - [rest]: Optional `..rest` binder.
+struct PatList { items: [PatId], rest: SymId | #none }
+
+/// Payload of `#is` in [Pat]: a type test pattern `(n is T)` or `(is T)`.
+///
+/// Mirrors `Pat::Is`.
+///
+/// ## Fields
+/// - [binder]: Optional bound name.
+/// - [ty]: Matched type.
+struct PatIs { binder: SymId | #none, ty: TypeId }
+
+/// Payload of `#range` in [Pat]: a range pattern `(0..=9)`, `(0..<10)` or `(0..)`.
+///
+/// Mirrors `Pat::Range`.
+///
+/// ## Fields
+/// - [low]: Lower bound literal pattern.
+/// - [kind]: Range exclusivity.
+/// - [high]: Optional upper bound literal pattern.
+struct PatRange { low: PatId, kind: RangeKind, high: PatId | #none }
+
+/// Surface pattern stored in the arena pattern table.
+///
+/// Mirrors `zed_syntax::Pat`.
+///
+/// ## Variants
+/// - `#wild`: Wildcard `_`.
+/// - `#name`: Variable binding `x`.
+/// - `#bool`: Boolean literal pattern.
+/// - `#int`, `#rat`, `#float`: Signed literal patterns ([PatInt], [PatRat], [PatFloat]).
+/// - `#string`: String literal pattern.
+/// - `#atom`: Atom pattern ([PatAtom]).
+/// - `#ctor`: Constructor pattern ([PatCtor]).
+/// - `#tuple`: Tuple pattern `(a, b)`.
+/// - `#list`: List pattern ([PatList]).
+/// - `#record`: Record pattern `{ x: p, y: }`.
+/// - `#or`: Parenthesized or-pattern `(p1 | p2)`.
+/// - `#is`: Type test pattern ([PatIs]).
+/// - `#range`: Range pattern ([PatRange]).
+/// - `#error`: Recovery node emitted when pattern parsing fails.
+type Pat = #wild
+  | #name(SymId)
+  | #bool(bool)
+  | #int(PatInt)
+  | #rat(PatRat)
+  | #float(PatFloat)
+  | #string(SymId)
+  | #atom(PatAtom)
+  | #ctor(PatCtor)
+  | #tuple([PatId])
+  | #list(PatList)
+  | #record([PatField])
+  | #or([PatId])
+  | #is(PatIs)
+  | #range(PatRange)
+  | #error;

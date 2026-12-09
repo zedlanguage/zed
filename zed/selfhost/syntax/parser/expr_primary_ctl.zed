@@ -1,0 +1,319 @@
+//! `match` and `for` expressions and the contextual-word test
+//! (`zed/selfhost/syntax/parser/expr_primary_ctl.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/expr_primary.rs
+//!
+//! Holds `parse_match_expr`, `parse_for_expr`, and `eat_ident_word` of `parser/expr_primary.rs`, split out of
+//! `syntax.parser.expr_primary` to keep each file under the size limit; `syntax.parser.expr_primary` imports
+//! them directly. Heads, patterns, and bodies are parsed through [ParseHooks]. Each expression is parsed in
+//! time linear in its tokens plus the callees' cost.
+
+import intern.interner.{interner_resolve};
+
+import span.types.{Span};
+
+import syntax.token.{Token};
+
+import syntax.ast.{arena_alloc_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{Expr, ExprFor, ExprMatch, ForGen};
+
+import syntax.ast.expr_ops.{MatchArm};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  at_kw,
+  bump,
+  current,
+  eat,
+  enter_depth,
+  error_unexpected,
+  expect,
+  expect_close,
+  leave_depth,
+  peek,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{
+  finish_delim_item,
+  recover_before_block,
+  sync_to_block_start,
+  sync_to_delim_item,
+};
+
+/// Allocates an expression node in the parser's arena.
+///
+/// Mirrors the Rust calls `self.arena.alloc_expr(node, span)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Expression node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The parser with the extended arena, and the new handle.
+ctl_alloc_expr(p: Parser, node: Expr, span: Span) -> (Parser, ExprId) {
+  (arena, id) = arena_alloc_expr(p.arena, node, span);
+  (p with { arena = arena }, id)
+}
+
+/// Reports whether an optional token is present.
+///
+/// Mirrors the Rust `Option<Token>::is_some` tests on `eat` and `expect` results.
+///
+/// ## Params
+/// - [t]: Token, or `#none`.
+///
+/// ## Returns
+/// `true` iff [t] is a token.
+ctl_has_tok(t: Token | #none) -> bool = match t { #none -> false, _tok -> true };
+
+/// Consumes the identifier at the cursor when it spells [word].
+///
+/// Mirrors `Parser::eat_ident_word`; used for contextual words such as `where`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept for the hook field type).
+/// - [word]: Required spelling.
+///
+/// ## Returns
+/// The parser and `true` when the word was consumed; otherwise the unchanged parser and `false`.
+eat_ident_word(p: Parser, h: ParseHooks, word: Utf8String) -> (Parser, bool) = match peek(p) {
+  #ident(sym) -> match interner_resolve(p.interner, sym) {
+    #none -> (p, false),
+    text -> if text == word {
+      (p1, _tok) = bump(p);
+      (p1, true)
+    } else { (p, false) },
+  },
+  _ -> (p, false),
+};
+
+/// Parses `match head { pat [where guard] -> body, ... }`.
+///
+/// Mirrors `Parser::parse_match_expr`. Without `{` the expression has no arms. An arm without `->` records an
+/// error (when the arm reported none yet) and synchronizes to the next arm.
+///
+/// ## Params
+/// - [p]: Parser state at `match`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the `#match` expression.
+parse_match_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  (p1, match_tok) = bump(p);
+  start = match_tok.span;
+  head_err = p1.errors.len;
+  f_head = h.expr.parse_head_expr;
+  (p2, scrutinee) = f_head(p1, h);
+  p3 = recover_before_block(p2, head_err);
+  (p4, open) = expect(p3, #lBrace);
+  match open {
+    #none -> ctl_alloc_expr(p4, #match(ExprMatch(scrutinee:, arms: [])), start.merge(prev_span(p4))),
+    open_tok -> {
+      // Read arms until `}`, end of input, or a separator failure.
+      r = loop {
+        initial .q: Parser = p4;
+        initial .arms: [MatchArm] = [];
+        initial .go: bool = true;
+        while go && !at(q, #rBrace) && !at_eof(q);
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        q2_arms2_cont = parse_match_arm(q, h, arms);
+        (q2, arms2, cont) = q2_arms2_cont;
+        q' = q2;
+        arms' = arms2;
+        go' = cont;
+      };
+      (p5, _close) = expect_close(r.q, "{", open_tok.span, #rBrace);
+      ctl_alloc_expr(p5, #match(ExprMatch(scrutinee:, arms: r.arms)), start.merge(prev_span(p5)))
+    },
+  }
+}
+
+/// Parses one arm of a `match` expression and the separator after it.
+///
+/// Mirrors one iteration of the arm loop of `Parser::parse_match_expr`.
+///
+/// ## Params
+/// - [p]: Parser state at the arm.
+/// - [h]: Hook record.
+/// - [arms]: Arms parsed so far.
+///
+/// ## Returns
+/// The parser, the arms, and `true` when the arm list continues.
+parse_match_arm(p: Parser, h: ParseHooks, arms: [MatchArm]) -> (Parser, [MatchArm], bool) {
+  err_before = p.errors.len;
+  arm_start = current(p).span;
+  f_pat = h.expr.parse_pat;
+  (p1, pat) = f_pat(p, h);
+  (p2, has_where) = eat_ident_word(p1, h, "where");
+  (p3, guard) = if has_where then parse_match_guard(p2, h) else (p2, #none);
+  (p4, arrow) = eat(p3, #arrow);
+  if !ctl_has_tok(arrow) {
+    // Only the first error of an arm is reported.
+    p5 = if p4.errors.len == err_before then error_unexpected(p4, "`->`", current(p4)) else p4;
+    (p6, cont) = sync_to_delim_item(p5, #rBrace);
+    (p6, arms, cont)
+  } else {
+    f_body = h.expr.parse_lambda_body;
+    (p5, body) = f_body(p4, h);
+    span = arm_start.merge(prev_span(p5));
+    (p6, cont) = finish_delim_item(p5, #rBrace, err_before, "`,` or `}`");
+    (p6, arms.push(MatchArm(pat:, guard:, body:, span:)), cont)
+  }
+}
+
+/// Parses the guard expression after `where` in a `match` arm.
+///
+/// Mirrors the guard branch of `Parser::parse_match_expr`. When the nesting limit is reached, an `#error`
+/// node at the current token is the guard.
+///
+/// ## Params
+/// - [p]: Parser state after `where`.
+/// - [h]: Hook record (`parse_expr12`).
+///
+/// ## Returns
+/// The parser and the guard expression.
+parse_match_guard(p: Parser, h: ParseHooks) -> (Parser, ExprId | #none) {
+  (p1, entered) = enter_depth(p);
+  (p2, g) = if !entered { ctl_alloc_expr(p1, #error, current(p1).span) } else {
+    f_e12 = h.expr.parse_expr12;
+    (pa, ge) = f_e12(p1, h, false);
+    (leave_depth(pa), ge)
+  };
+  guard: ExprId | #none = g;
+  (p2, guard)
+}
+
+/// Parses `for gen {, gen} [where guard] body`.
+///
+/// Mirrors `Parser::parse_for_expr`. After the generators and the optional guard, the parser recovers to the
+/// body `{`; when that fails after an error in the head, the body is an `#error` node at the current token.
+///
+/// ## Params
+/// - [p]: Parser state at `for`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the `#for` expression.
+parse_for_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  (p1, for_tok) = bump(p);
+  start = for_tok.span;
+  head_err = p1.errors.len;
+  // Generators are separated by `,`.
+  r = loop {
+    initial .q: Parser = p1;
+    initial .gens: [ForGen] = [];
+    initial .go: bool = true;
+    while go;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_g_cont = parse_for_gen(q, h);
+    (q2, g, cont) = q2_g_cont;
+    q' = q2;
+    gens' = match g { #none -> gens, one -> gens.push(one) };
+    go' = cont;
+  };
+  (p2, has_where) = eat_ident_word(r.q, h, "where");
+  f_head = h.expr.parse_head_expr;
+  (p3, guard) = if has_where {
+    (pa, ge) = f_head(p2, h);
+    some_guard: ExprId | #none = ge;
+    (pa, some_guard)
+  } else { (p2, #none) };
+  p4 = recover_before_block(p3, head_err);
+  (p5, body) = if !at(p4, #lBrace) && p4.errors.len > head_err {
+    ctl_alloc_expr(p4, #error, current(p4).span)
+  } else {
+    f_body = h.expr.parse_body_block;
+    f_body(p4, h, true)
+  };
+  ctl_alloc_expr(p5, #for(ExprFor(gens: r.gens, guard:, body:)), start.merge(prev_span(p5)))
+}
+
+/// Parses one generator `binder {-> binder} in iter` of a `for` expression.
+///
+/// Mirrors one iteration of the generator loop of `Parser::parse_for_expr`. When no binder was read and `in`
+/// does not follow, the parser synchronizes to the body and the generator list ends.
+///
+/// ## Params
+/// - [p]: Parser state at the generator.
+/// - [h]: Hook record (`parse_head_expr`).
+///
+/// ## Returns
+/// The parser, the generator or `#none`, and `true` when a `,` continues the list.
+parse_for_gen(p: Parser, h: ParseHooks) -> (Parser, ForGen | #none, bool) {
+  g_start = current(p).span;
+  (p1, binders) = parse_for_binders(p);
+  if binders.len == 0 && !at_kw(p1, #in) { (sync_to_block_start(p1), #none, false) } else {
+    (p2, _in) = expect(p1, #kw(#in));
+    f_head = h.expr.parse_head_expr;
+    (p3, iter) = f_head(p2, h);
+    span = g_start.merge(prev_span(p3));
+    (p4, comma) = eat(p3, #comma);
+    (p4, ForGen(binders:, iter:, span:), ctl_has_tok(comma))
+  }
+}
+
+/// Parses the binders of a `for` generator, separated by `->`.
+///
+/// Mirrors the inner binder loop of `Parser::parse_for_expr`: identifiers and `_` are binders; any other
+/// token records `expected binder name or _` and ends the list.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser and the binders in source order.
+parse_for_binders(p: Parser) -> (Parser, [BindTarget]) {
+  r = loop {
+    initial .q: Parser = p;
+    initial .binders: [BindTarget] = [];
+    initial .go: bool = true;
+    while go;
+    // Read one binder, or report the token and stop. Bind the tuple first: a destructuring call in a loop
+    // body runs once per binder.
+    q1_tgt = match peek(q) {
+      #ident(sym) -> {
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        qa__tok = bump(q);
+        (qa, _tok) = qa__tok;
+        (qa, #name(sym))
+      },
+      #underscore -> {
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        qa__tok = bump(q);
+        (qa, _tok) = qa__tok;
+        (qa, #wild)
+      },
+      _ -> (error_unexpected(q, "binder name or `_`", current(q)), #none),
+    };
+    (q1, tgt) = q1_tgt;
+    match tgt {
+      #none -> {
+        q' = q1;
+        go' = false;
+      },
+      t -> {
+        // A `->` after the binder keeps the list open. Bind the tuple first: a destructuring call in a loop
+        // body runs once per binder.
+        q2_arrow = eat(q1, #arrow);
+        (q2, arrow) = q2_arrow;
+        q' = q2;
+        binders' = binders.push(t);
+        go' = ctl_has_tok(arrow);
+      },
+    };
+  };
+  (r.q, r.binders)
+}

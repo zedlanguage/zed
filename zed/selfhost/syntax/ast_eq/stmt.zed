@@ -1,0 +1,289 @@
+//! Structural equality of statements, bind targets, index keys, boundaries and push targets.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq/stmt.rs
+//!
+//! [ctx_step_stmt] compares one statement pair and pushes its child pairs onto the work stack; the driver in
+//! `syntax.ast_eq` pops them later. The `push_*` helpers here are also used by `decl.zed` (bindings, indexed
+//! definitions, push declarations) and `expr_ctrl.zed` (`for` binders). This module imports only
+//! `syntax.ast_eq.ctx` and `syntax.ast_eq.expr_push`, so it sits below every other step module.
+//!
+//! The DotAssign bind metadata of a statement is compared before its node. Push order is exactly the Rust
+//! order, and each helper is linear in the lengths of the lists it compares.
+
+import syntax.ast.{arena_stmt};
+
+import syntax.ast.decl.{PushTarget, Stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign_arena.{arena_stmt_dot_meta};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
+
+import syntax.ast.ids.{StmtId};
+
+import syntax.ast_eq.ctx.{
+  EqCtx,
+  EqStep,
+  EqTask,
+  ctx_bind_target_eq,
+  ctx_dot_meta_eq,
+  ctx_opt_sym_eq,
+  ctx_push_opt_ty,
+  ctx_sym_eq,
+  ctx_sym_slice_eq,
+  id_debug,
+  mismatch,
+};
+
+import syntax.ast_eq.expr_push.{ctx_push_expr_slice};
+
+/// Compares two bind-target lists (`name` or `_`).
+///
+/// Mirrors `EqCtx::push_bind_targets`. Nothing is pushed.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [t1]: Targets of the first arena.
+/// - [t2]: Targets of the second arena.
+///
+/// ## Returns
+/// `true` iff the lengths match and every pair is two wildcards or two names with equal text.
+ctx_push_bind_targets(c: EqCtx, t1: [BindTarget], t2: [BindTarget]) -> bool = t1.len == t2.len
+  && loop i {
+    // Stop at the first pair that differs.
+    initial .ok = true;
+    while ok && i < t1.len;
+    // Equal lengths make both reads succeed; the `#none` arms only satisfy exhaustiveness.
+    ok' = match t1[i] else #outOfBounds -> #none {
+      #none -> false,
+      x -> match t2[i] else #outOfBounds -> #none { #none -> false, y -> ctx_bind_target_eq(c, x, y) },
+    };
+  }.ok;
+
+/// Compares one index-key pair.
+///
+/// Mirrors the closure of `EqCtx::push_index_keys`: a bound key pushes its iterator pair before comparing
+/// names; an expression key pushes its expression pair.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [x]: Key of the first arena.
+/// - [y]: Key of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff both keys have the same variant and equal names.
+local ctx_push_index_key(c: EqCtx, w: [EqTask], x: IndexKey, y: IndexKey) -> ([EqTask], bool) = match (x, y) {
+  (#bound(u), #bound(v)) -> (w.push(#expr((u.iter, v.iter))), ctx_sym_eq(c, u.name, v.name)),
+  (#expr(u), #expr(v)) -> (w.push(#expr((u.expr, v.expr))), true),
+  _ -> (w, false),
+};
+
+/// Compares two index-key lists.
+///
+/// Mirrors `EqCtx::push_index_keys`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [k1]: Keys of the first arena.
+/// - [k2]: Keys of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every pair matches.
+ctx_push_index_keys(c: EqCtx, w: [EqTask], k1: [IndexKey], k2: [IndexKey]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair, as `Iterator::all` does.
+    initial .work = w;
+    initial .ok = k1.len == k2.len;
+    while ok && i < k1.len;
+    (work', ok') = match k1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match k2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        y -> ctx_push_index_key(c, work, x, y),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares two boundary-item lists of indexed definitions.
+///
+/// Mirrors `EqCtx::push_boundaries`: each pair pushes its value pair, then compares names, then keys.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [b1]: Boundary items of the first arena.
+/// - [b2]: Boundary items of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every pair matches.
+ctx_push_boundaries(c: EqCtx, w: [EqTask], b1: [BoundaryItem], b2: [BoundaryItem]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+    initial .work = w;
+    initial .ok = b1.len == b2.len;
+    while ok && i < b1.len;
+    (work', ok') = match b1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match b2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        y -> {
+          // The value pair is pushed before the name and key tests.
+          pushed = work.push(#expr((x.value, y.value)));
+          if ctx_sym_eq(c, x.name, y.name) then ctx_push_index_keys(c, pushed, x.keys, y.keys) else (
+            pushed,
+            false,
+          )
+        },
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares two push targets (`path`, optional port, key expressions).
+///
+/// Mirrors `EqCtx::push_push_target`. The key loop of the Rust method is the length test plus pair pushes of
+/// `ctx_push_expr_slice`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [p1]: Target of the first arena.
+/// - [p2]: Target of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff paths, ports and key counts match.
+ctx_push_push_target(c: EqCtx, w: [EqTask], p1: PushTarget, p2: PushTarget) -> (
+  [EqTask],
+  bool,
+) = if ctx_sym_slice_eq(c, p1.path, p2.path) && ctx_opt_sym_eq(c, p1.port, p2.port) then ctx_push_expr_slice(
+  w,
+  p1.keys,
+  p2.keys,
+) else (w, false);
+
+/// Compares two `initial` targets.
+///
+/// Mirrors `EqCtx::push_init_target`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [t1]: Target of the first arena.
+/// - [t2]: Target of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff both targets have the same variant and equal contents.
+local ctx_push_init_target(c: EqCtx, w: [EqTask], t1: InitTarget, t2: InitTarget) -> (
+  [EqTask],
+  bool,
+) = match (t1, t2) {
+  // A typed target pushes its type pair before comparing names.
+  (#typed(x), #typed(y)) -> (w.push(#type((x.ty, y.ty))), ctx_sym_eq(c, x.name, y.name)),
+  (#names(x), #names(y)) -> (w, ctx_sym_slice_eq(c, x, y)),
+  // Frame boundaries compare loop name, facet and field before their keys.
+  (#frameBoundary(x), #frameBoundary(y)) -> if ctx_sym_eq(c, x.loop_name, y.loop_name)
+    && ctx_sym_eq(c, x.facet, y.facet)
+    && ctx_sym_eq(c, x.field, y.field) then ctx_push_index_keys(c, w, x.keys, y.keys) else (w, false),
+  (#indexed(x), #indexed(y)) -> if ctx_sym_eq(c, x.name, y.name) then ctx_push_index_keys(
+    c,
+    w,
+    x.keys,
+    y.keys,
+  ) else (w, false),
+  _ -> (w, false),
+};
+
+/// Compares one statement pair and pushes its child pairs.
+///
+/// Mirrors `EqCtx::step_stmt`. The bind metadata is compared first; the node match then covers bindings,
+/// `initial`, `while`, `until`, expression statements and `break`, and defers the rest to
+/// [ctx_step_stmt_rest].
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [s1]: Statement of the first arena.
+/// - [s2]: Statement of the second arena.
+///
+/// ## Returns
+/// `#ok` with the updated stack, or `#err` with `statement StmtId(a) != StmtId(b)` of kind `"stmt"`.
+ctx_step_stmt(c: EqCtx, w: [EqTask], s1: StmtId, s2: StmtId) -> EqStep {
+  meta_ok = ctx_dot_meta_eq(c, arena_stmt_dot_meta(c.a, s1), arena_stmt_dot_meta(c.b, s2));
+  // The node is inspected only when the metadata matched, as the Rust `&&` short-circuits.
+  (w2, ok) = if !meta_ok then (w, false) else match (arena_stmt(c.a, s1), arena_stmt(c.b, s2)) {
+    (#bind(x), #bind(y)) -> {
+      // The value pair is pushed before locality, targets and type are compared.
+      pushed = w.push(#expr((x.value, y.value)));
+      if x.is_local == y.is_local && ctx_push_bind_targets(c, x.targets, y.targets) then ctx_push_opt_ty(
+        pushed,
+        x.ty,
+        y.ty,
+      ) else (pushed, false)
+    },
+    (#initial(x), #initial(y)) -> {
+      pushed = w.push(#expr((x.value, y.value)));
+      if x.carry_forward == y.carry_forward then ctx_push_init_target(c, pushed, x.target, y.target) else (
+        pushed,
+        false,
+      )
+    },
+    // `while`, `until` and expression statements each push their one expression pair.
+    (#while(x), #while(y)) -> (w.push(#expr((x, y))), true),
+    (#until(x), #until(y)) -> (w.push(#expr((x, y))), true),
+    (#expr(x), #expr(y)) -> (w.push(#expr((x, y))), true),
+    (#break, #break) -> (w, true),
+    (x, y) -> ctx_step_stmt_rest(c, w, x, y),
+  };
+  if ok then #ok(w2) else #err(
+    mismatch("stmt", "statement " ++ id_debug("StmtId", s1) ++ " != " ++ id_debug("StmtId", s2)),
+  )
+}
+
+/// Compares the remaining statement variants.
+///
+/// Mirrors `EqCtx::step_stmt_rest`: indexed definitions, `return`, `push`, `emit` and nested declarations.
+/// Any other pair, including two recovery nodes or a missing node, is unequal.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [x]: Statement of the first arena, if it exists.
+/// - [y]: Statement of the second arena, if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_stmt_rest(c: EqCtx, w: [EqTask], x: Stmt | #none, y: Stmt | #none) -> (
+  [EqTask],
+  bool,
+) = match (x, y) {
+  (#indexedDef(u), #indexedDef(v)) -> {
+    // The value pair is pushed first; keys run only when the names match, boundaries only after the keys.
+    pushed = w.push(#expr((u.value, v.value)));
+    (w2, keys_ok) = if ctx_sym_eq(c, u.name, v.name) then ctx_push_index_keys(
+      c,
+      pushed,
+      u.keys,
+      v.keys,
+    ) else (pushed, false);
+    if keys_ok then ctx_push_boundaries(c, w2, u.boundaries, v.boundaries) else (w2, false)
+  },
+  // The Rust loop over return values is the length test plus pair pushes of `ctx_push_expr_slice`.
+  (#return(u), #return(v)) -> ctx_push_expr_slice(w, u, v),
+  (#push(u), #push(v)) -> ctx_push_push_target(c, w.push(#expr((u.value, v.value))), u.target, v.target),
+  (#emit(u), #emit(v)) -> {
+    pushed = w.push(#expr((u.value, v.value)));
+    // An `emit` target is optional: both absent is equal, one absent is not.
+    match u.target {
+      #none -> match v.target { #none -> (pushed, true), _ -> (pushed, false) },
+      t1 -> match v.target { #none -> (pushed, false), t2 -> ctx_push_push_target(c, pushed, t1, t2) },
+    }
+  },
+  (#decl(u), #decl(v)) -> (w.push(#decl((u, v))), true),
+  _ -> (w, false),
+};

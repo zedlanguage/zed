@@ -1,0 +1,238 @@
+//! Brace-less `if c then a else b` and braced `if c { ... } else { ... }` parser with strict branch-form
+//! symmetry (`zed/selfhost/syntax/parser/if_expr.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/if_expr.rs
+//!
+//! A chain of `if`/`else if` arms is collected into a list of `(start, cond, then)` entries and then built
+//! from the last entry outward, so each node's `else` is the node built before it. Mixing brace-less and
+//! braced arms in one chain records `#mixedIfBranchForm` with a repair; a brace-less chain without `else`
+//! records `#ifThenMissingElse`. Every `If` node gets its `IfStyle`. Each loop round consumes the `else` and
+//! `if` keywords before parsing on, so the work is linear in the arm count plus the nested parses, which go
+//! through the `ParseHooks` record. The braced chain, the chain builder, and `is_ident_word` are in
+//! `syntax.parser.if_expr_block`.
+
+import span.types.{Span, span_new};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.error_payload.{
+  MixedIfRepair,
+  MixedIfRepairInsertThenBeforeBlock,
+  MixedIfRepairSwitchThenToBlock,
+  SyntaxErrorIfThenMissingElse,
+  SyntaxErrorMixedIfBranchForm,
+};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{at, at_kw, bump, current, prev_span, push_error};
+
+import syntax.parser.core_ops.{bp_or};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.if_expr_block.{build_if_chain, is_ident_word, parse_block_if_chain};
+
+/// Parses `if cond { ... } [else ...]` or `if cond then a else b`.
+///
+/// Mirrors `Parser::parse_if_expr_unified`. The current token is `if`. A `then` after the condition selects
+/// the brace-less chain; anything else selects the braced chain.
+///
+/// ## Params
+/// - [p]: Parser state at `if`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the outermost `If` node.
+parse_if_expr_unified(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  (p1, if_tok) = bump(p);
+  err_before = p1.errors.len;
+  parse_head_expr = h.expr.parse_head_expr;
+  (p2, first_cond) = parse_head_expr(p1, h);
+  if is_ident_word(p2, "then") then parse_then_else_chain(
+    p2,
+    h,
+    if_tok.span,
+    first_cond,
+  ) else parse_block_if_chain(p2, h, if_tok.span, first_cond, err_before)
+}
+
+/// Parses a brace-less `then`/`else` chain after the first condition.
+///
+/// Mirrors `Parser::parse_then_else_chain`.
+///
+/// ## Params
+/// - [p]: Parser state at the first `then`.
+/// - [h]: Hook record.
+/// - [first_start]: Span of the first `if`.
+/// - [first_cond]: First condition.
+///
+/// ## Returns
+/// The parser and the outermost `If` node.
+parse_then_else_chain(p: Parser, h: ParseHooks, first_start: Span, first_cond: ExprId) -> (Parser, ExprId) {
+  // Each round parses one arm; `else if` continues with the next condition.
+  r = loop {
+    initial .q: Parser = p;
+    initial .chain: [(Span, ExprId, ExprId)] = [];
+    initial .final_else: ExprId | #none = #none;
+    initial .cur_start: Span = first_start;
+    initial .cur_cond: ExprId = first_cond;
+    initial .go: bool = true;
+    while go;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_then_arm_next_fin = then_else_step(q, h, cur_start);
+    (q2, then_arm, next, fin) = q2_then_arm_next_fin;
+    q' = q2;
+    chain' = chain.push((cur_start, cur_cond, then_arm));
+    final_else' = fin;
+    (s2, c2, more) = match next { #none -> (cur_start, cur_cond, false), (s, c) -> (s, c, true) };
+    cur_start' = s2;
+    cur_cond' = c2;
+    go' = more;
+  };
+  build_if_chain(r.q, r.chain, r.final_else, #thenElse)
+}
+
+/// Parses one arm of a brace-less chain and what follows it.
+///
+/// Mirrors one round of the loop in `Parser::parse_then_else_chain`. An arm without `then` (a braced
+/// `else if c { ... }` inside the chain) records `#mixedIfBranchForm` with an insert-`then` repair. A missing
+/// `else` records `#ifThenMissingElse` and ends the chain.
+///
+/// ## Params
+/// - [p]: Parser state after the condition.
+/// - [h]: Hook record.
+/// - [cur_start]: Span of the `if` of this arm.
+///
+/// ## Returns
+/// The parser, the then-arm, the next `if` span and condition (`#none` when the chain ends), and the final
+/// `else` arm (`#none` unless the chain ends with one).
+then_else_step(p: Parser, h: ParseHooks, cur_start: Span) -> (
+  Parser,
+  ExprId,
+  (Span, ExprId) | #none,
+  ExprId | #none,
+) {
+  (p2, then_kw) = if is_ident_word(p, "then") {
+    (q, tk) = bump(p);
+    (q, tk.span)
+  } else { (p, #none) };
+  (p3, then_arm) = match then_kw {
+    #none -> parse_mixed_then_arm(p2, h),
+    _tk -> parse_then_expr_arm(p2, h, then_kw),
+  };
+  then_arm_end = prev_span(p3);
+  if !at_kw(p3, #else) {
+    (push_missing_else(p3, then_kw, then_arm, then_arm_end, cur_start), then_arm, #none, #none)
+  } else {
+    (p4, _else_tok) = bump(p3);
+    if at_kw(p4, #if) {
+      (p5, if_tok) = bump(p4);
+      parse_head_expr = h.expr.parse_head_expr;
+      (p6, cond) = parse_head_expr(p5, h);
+      (p6, then_arm, (if_tok.span, cond), #none)
+    } else {
+      (p5, fin) = parse_then_expr_arm(p4, h, #none);
+      (p5, then_arm, #none, fin)
+    }
+  }
+}
+
+/// Parses an arm without `then` inside a brace-less chain and records the mixed-form error.
+///
+/// Mirrors the `else` branch of the `then_arm` computation in `Parser::parse_then_else_chain`. The repair
+/// inserts `then` before the arm.
+///
+/// ## Params
+/// - [p]: Parser state at the arm.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the arm: a body block at `{`, else an expression parsed at minimum binding power `bp_or()`.
+parse_mixed_then_arm(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  blk_start = current(p).span;
+  insert_pos = span_new(blk_start.file, blk_start.start, blk_start.start);
+  repair: MixedIfRepair = #insertThenBeforeBlock(MixedIfRepairInsertThenBeforeBlock(block_start: insert_pos));
+  p2 = push_error(p, #mixedIfBranchForm(SyntaxErrorMixedIfBranchForm(span: blk_start, repair:)));
+  parse_body_block = h.expr.parse_body_block;
+  parse_pratt = h.expr.parse_pratt;
+  if at(p2, #lBrace) then parse_body_block(p2, h, true) else parse_pratt(p2, h, bp_or(), false)
+}
+
+/// Records `#ifThenMissingElse` for a brace-less arm with no `else` after it.
+///
+/// Mirrors the `if !self.at_kw(Keyword::Else)` branch of `Parser::parse_then_else_chain`.
+///
+/// ## Params
+/// - [p]: Parser state after the arm.
+/// - [then_kw]: Span of the arm's `then`, or `#none`.
+/// - [then_arm]: The arm.
+/// - [then_arm_end]: Span of the last token of the arm.
+/// - [cur_start]: Span of the arm's `if`.
+///
+/// ## Returns
+/// The parser with the error recorded.
+push_missing_else(
+  p: Parser,
+  then_kw: Span | #none,
+  then_arm: ExprId,
+  then_arm_end: Span,
+  cur_start: Span,
+) -> Parser {
+  insert_else_at = span_new(then_arm_end.file, then_arm_end.end, then_arm_end.end);
+  arm_span = match arena_expr_span(p.arena, then_arm) { #none -> then_arm_end, sp -> sp };
+  then_to_body_open = match then_kw {
+    #none -> span_new(arm_span.file, arm_span.start, arm_span.start),
+    tk -> span_new(tk.file, tk.start, arm_span.start),
+  };
+  body_end = span_new(arm_span.file, arm_span.end, arm_span.end);
+  span = cur_start.merge(then_arm_end);
+  push_error(
+    p,
+    #ifThenMissingElse(SyntaxErrorIfThenMissingElse(insert_else_at:, then_to_body_open:, body_end:, span:)),
+  )
+}
+
+/// Parses one brace-less arm; a block that looks like a block expression records the mixed-form error.
+///
+/// Mirrors `Parser::parse_then_expr_arm`. With [then_kw] the repair deletes `then`; without it (the final
+/// `else` arm) the repair inserts `then` before the block.
+///
+/// ## Params
+/// - [p]: Parser state at the arm.
+/// - [h]: Hook record.
+/// - [then_kw]: Span of the arm's `then`, or `#none`.
+///
+/// ## Returns
+/// The parser and the arm.
+parse_then_expr_arm(p: Parser, h: ParseHooks, then_kw: Span | #none) -> (Parser, ExprId) {
+  looks_like_block_in_expr = h.expr.looks_like_block_in_expr;
+  if at(p, #lBrace) && looks_like_block_in_expr(p, h) {
+    parse_block_expr = h.expr.parse_block_expr;
+    (p2, blk) = parse_block_expr(p, h);
+    prev = prev_span(p2);
+    blk_span = match arena_expr_span(p2.arena, blk) { #none -> prev, sp -> sp };
+    keyword_delete_span = h.stmt.keyword_delete_span;
+    repair: MixedIfRepair = match then_kw {
+      #none -> #insertThenBeforeBlock(
+        MixedIfRepairInsertThenBeforeBlock(
+          block_start: span_new(blk_span.file, blk_span.start, blk_span.start),
+        ),
+      ),
+      tk -> {
+        // Passing `tk` itself stops the compiler with a representation mismatch at this hook call; an
+        // unclamped copy of the same span avoids it.
+        then_span = Span(file: tk.file, start: tk.start, end: tk.end);
+        #switchThenToBlock(
+          MixedIfRepairSwitchThenToBlock(then_delete_span: keyword_delete_span(p2, h, then_span)),
+        )
+      },
+    };
+    (push_error(p2, #mixedIfBranchForm(SyntaxErrorMixedIfBranchForm(span: blk_span, repair:))), blk)
+  } else {
+    parse_pratt = h.expr.parse_pratt;
+    parse_pratt(p, h, bp_or(), false)
+  }
+}

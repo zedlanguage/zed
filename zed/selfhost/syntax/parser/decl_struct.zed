@@ -1,0 +1,374 @@
+//! Struct, struct field, type alias, and type parameter declaration parsers
+//! (`zed/selfhost/syntax/parser/decl_struct.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/decl.rs
+//!
+//! Second of three parts of `parser/decl.rs`: [parse_struct], [parse_struct_field], [parse_type_alias], and
+//! [parse_type_param_decls]. It imports `syntax.parser.decl_items` (for [alloc_decl], [abort_decl], and
+//! [expect_semi_or_sync]) and is imported by `syntax.parser.decl`, so the three parts form no cycle.
+//! Delimited lists recover item by item with `sync_to_delim_item` and `finish_delim_item`, so each list costs
+//! `O(1)` per consumed token plus the cost of the hooks it calls.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast.decl_item.{
+  DeclStruct,
+  DeclTypeAlias,
+  StructField,
+  StructFieldImport,
+  StructFieldTyped,
+  TypeParamDecl,
+};
+
+import syntax.ast.side.{arena_set_struct_grammar};
+
+import syntax.ast.spec_meta.{StructLaw};
+
+import syntax.ast.spec_meta_arena.{arena_set_struct_laws};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  at_kw,
+  bump,
+  current,
+  eat,
+  eat_kw,
+  expect,
+  expect_close,
+  expect_ident,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
+
+import syntax.parser.decl_items.{abort_decl, alloc_decl, expect_semi_or_sync};
+
+/// Parses the optional `(T, U)` type parameter list of a struct or type alias.
+///
+/// Mirrors the Rust pattern
+/// `if self.at(TokenKind::LParen) { self.parse_type_param_decls() } else { Vec::new() }`.
+///
+/// ## Params
+/// - [p]: Parser after the declared name.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the type parameters, empty when no `(` follows.
+parse_opt_type_params(p: Parser, h: ParseHooks) -> (Parser, [TypeParamDecl]) {
+  if at(p, #lParen) then parse_type_param_decls(p, h) else (p, [])
+}
+
+/// Parses one type parameter name and the separator after it.
+///
+/// Mirrors one iteration of the loop in `Parser::parse_type_param_decls`.
+///
+/// ## Params
+/// - [p]: Parser at a list item.
+/// - [params]: Parameters collected so far.
+///
+/// ## Returns
+/// The parser, the parameters with the new one appended, and `true` when the list continues.
+type_param_step(p: Parser, params: [TypeParamDecl]) -> (Parser, [TypeParamDecl], bool) {
+  err_before = p.errors.len;
+  p_start = current(p).span;
+  (p2, got) = expect_ident(p, "type parameter name");
+  match got {
+    // A bad item skips to the next `,`; the list ends when no `,` follows.
+    #none -> {
+      (p3, more) = sync_to_delim_item(p2, #rParen);
+      (p3, params, more)
+    },
+    (name, _name_span) -> {
+      param = TypeParamDecl(name:, span: p_start.merge(prev_span(p2)));
+      (p3, more) = finish_delim_item(p2, #rParen, err_before, "`,` or `)`");
+      (p3, params.push(param), more)
+    },
+  }
+}
+
+/// Parses a parenthesized type parameter list `(T, U)`.
+///
+/// Mirrors `Parser::parse_type_param_decls`. The caller has checked that the current token is `(`.
+///
+/// ## Params
+/// - [p]: Parser at `(`.
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+///
+/// ## Returns
+/// The parser after `)` (or where it is reported missing) and the parameters in source order.
+parse_type_param_decls(p: Parser, h: ParseHooks) -> (Parser, [TypeParamDecl]) {
+  (p2, open_tok) = bump(p);
+  // Collect names until `)` or end of input; a failed item may end the list early.
+  r = loop {
+    initial .q: Parser = p2;
+    initial .params: [TypeParamDecl] = [];
+    initial .go: bool = true;
+    while go && !at(q, #rParen) && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_params2_more = type_param_step(q, params);
+    (q2, params2, more) = q2_params2_more;
+    q' = q2;
+    params' = params2;
+    go' = more;
+  };
+  (p3, _close) = expect_close(r.q, "(", open_tok.span, #rParen);
+  (p3, r.params)
+}
+
+/// Parses one struct field: `import Path(args)` or `local? name: Type = default`.
+///
+/// Mirrors `Parser::parse_struct_field`. A missing field name or a missing `:` records an error and yields
+/// `#none`, as the Rust `?` returns do.
+///
+/// ## Params
+/// - [p]: Parser at the field.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the field, or `#none` when the field is malformed.
+parse_struct_field(p: Parser, h: ParseHooks) -> (Parser, StructField | #none) {
+  f_start = current(p).span;
+  (p2, import_tok) = eat_kw(p, #import);
+  match import_tok {
+    #none -> parse_typed_struct_field(p2, h, f_start),
+    _tok -> {
+      parse_path = h.expr.parse_path;
+      (p3, path) = parse_path(p2, h);
+      // Type arguments are optional after an imported struct path.
+      parse_type_arg_list = h.expr.parse_type_arg_list;
+      (p4, args) = if at(p3, #lParen) then parse_type_arg_list(p3, h) else (p3, []);
+      (p4, #import(StructFieldImport(path:, args:, span: f_start.merge(prev_span(p4)))))
+    },
+  }
+}
+
+/// Parses a typed struct field `local? name: Type = default`.
+///
+/// Mirrors the second half of `Parser::parse_struct_field`.
+///
+/// ## Params
+/// - [p]: Parser at the field, after a possible `import` check.
+/// - [h]: Hook record.
+/// - [f_start]: Span of the first token of the field.
+///
+/// ## Returns
+/// The parser and the `#typed` field, or `#none` when the name or `:` is missing.
+parse_typed_struct_field(p: Parser, h: ParseHooks, f_start: Span) -> (Parser, StructField | #none) {
+  (p2, local_tok) = eat_kw(p, #local);
+  field_local = match local_tok { #none -> false, _tok -> true };
+  (p3, got) = expect_ident(p2, "field name");
+  match got {
+    #none -> (p3, #none),
+    (fname, _fname_span) -> {
+      (p4, colon) = expect(p3, #colon);
+      match colon {
+        #none -> (p4, #none),
+        _tok -> {
+          parse_type = h.expr.parse_type;
+          (p5, ty) = parse_type(p4, h);
+          // An `= expr` default is optional.
+          (p6, eq) = eat(p5, #eq);
+          parse_expr = h.expr.parse_expr;
+          (p7, default) = match eq { #none -> (p6, #none), _eq_tok -> parse_expr(p6, h) };
+          span = f_start.merge(prev_span(p7));
+          (p7, #typed(StructFieldTyped(is_local: field_local, name: fname, ty:, default:, span:)))
+        },
+      }
+    },
+  }
+}
+
+/// Parses one entry of a struct body (a field or a `law`) and the separator after it.
+///
+/// Mirrors one iteration of the body loop of `Parser::parse_struct`. A law entry receives the number of
+/// fields parsed so far, which records where the law sits among the fields.
+///
+/// ## Params
+/// - [p]: Parser at a body entry.
+/// - [h]: Hook record.
+/// - [fields]: Fields collected so far.
+/// - [laws]: Laws collected so far.
+///
+/// ## Returns
+/// The parser, the updated fields and laws, and `true` when the body continues.
+struct_body_step(p: Parser, h: ParseHooks, fields: [StructField], laws: [StructLaw]) -> (
+  Parser,
+  [StructField],
+  [StructLaw],
+  bool,
+) {
+  err_before = p.errors.len;
+  if at_kw(p, #law) {
+    parse_law = h.stmt.parse_struct_law_entry;
+    (p2, entry) = parse_law(p, h, fields.len);
+    match entry {
+      // A malformed entry skips to the next `,`; the body ends when no `,` follows.
+      #none -> {
+        (p3, more) = sync_to_delim_item(p2, #rBrace);
+        (p3, fields, laws, more)
+      },
+      l -> {
+        (p3, more) = finish_delim_item(p2, #rBrace, err_before, "`,` or `}`");
+        (p3, fields, laws.push(l), more)
+      },
+    }
+  } else {
+    (p2, field) = parse_struct_field(p, h);
+    match field {
+      #none -> {
+        (p3, more) = sync_to_delim_item(p2, #rBrace);
+        (p3, fields, laws, more)
+      },
+      f -> {
+        (p3, more) = finish_delim_item(p2, #rBrace, err_before, "`,` or `}`");
+        (p3, fields.push(f), laws, more)
+      },
+    }
+  }
+}
+
+/// Parses `struct Name(T) { fields, laws }` or `struct Name grammar { ... }`.
+///
+/// Mirrors `Parser::parse_struct`. A grammar-bodied struct (no type parameters) stores its grammar text in
+/// the arena side table; a braced struct stores its laws. A missing `{` yields a struct with no fields.
+///
+/// ## Params
+/// - [p]: Parser at `struct`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: Whether `local` preceded the declaration.
+///
+/// ## Returns
+/// The parser and the `#struct` declaration, or `#error` when the name is missing.
+parse_struct(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  (p2, _struct_kw) = bump(p);
+  (p3, got) = expect_ident(p2, "struct name");
+  match got {
+    #none -> abort_decl(p3, h, start),
+    (name, _name_span) -> {
+      (p4, type_params) = parse_opt_type_params(p3, h);
+      if type_params.len == 0 && at_kw(p4, #grammar) {
+        parse_grammar_struct(p4, h, start, is_local, name)
+      } else { parse_braced_struct(p4, h, start, is_local, name, type_params) }
+    },
+  }
+}
+
+/// Parses the `grammar { ... }` body of a struct.
+///
+/// Mirrors the grammar branch of `Parser::parse_struct`.
+///
+/// ## Params
+/// - [p]: Parser at `grammar`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: Whether `local` preceded the declaration.
+/// - [name]: Struct name.
+///
+/// ## Returns
+/// The parser and the `#struct` declaration with no fields.
+parse_grammar_struct(p: Parser, h: ParseHooks, start: Span, is_local: bool, name: SymId) -> (Parser, DeclId) {
+  parse_grammar_block = h.stmt.parse_grammar_block;
+  (p2, body) = parse_grammar_block(p, h);
+  node = #struct(DeclStruct(is_local:, name:, type_params: [], fields: []));
+  (p3, id) = alloc_decl(p2, node, start.merge(prev_span(p2)));
+  // The grammar text is recorded only when the block produced one.
+  match body {
+    #none -> (p3, id),
+    sym -> (p3 with { arena = arena_set_struct_grammar(p3.arena, id, sym) }, id),
+  }
+}
+
+/// Parses the `{ fields, laws }` body of a struct.
+///
+/// Mirrors the braced branch of `Parser::parse_struct`.
+///
+/// ## Params
+/// - [p]: Parser after the name and type parameters.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: Whether `local` preceded the declaration.
+/// - [name]: Struct name.
+/// - [type_params]: Type parameters.
+///
+/// ## Returns
+/// The parser and the `#struct` declaration.
+parse_braced_struct(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  is_local: bool,
+  name: SymId,
+  type_params: [TypeParamDecl],
+) -> (Parser, DeclId) {
+  (p2, open) = expect(p, #lBrace);
+  match open {
+    // Without `{` the struct has no body; no laws are recorded.
+    #none -> {
+      node = #struct(DeclStruct(is_local:, name:, type_params:, fields: []));
+      alloc_decl(p2, node, start.merge(prev_span(p2)))
+    },
+    open_tok -> {
+      // Collect entries until `}` or end of input; a failed entry may end the body early.
+      r = loop {
+        initial .q: Parser = p2;
+        initial .fields: [StructField] = [];
+        initial .laws: [StructLaw] = [];
+        initial .go: bool = true;
+        while go && !at(q, #rBrace) && !at_eof(q);
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        q2_fields2_laws2_more = struct_body_step(q, h, fields, laws);
+        (q2, fields2, laws2, more) = q2_fields2_laws2_more;
+        q' = q2;
+        fields' = fields2;
+        laws' = laws2;
+        go' = more;
+      };
+      (p3, _close) = expect_close(r.q, "{", open_tok.span, #rBrace);
+      node = #struct(DeclStruct(is_local:, name:, type_params:, fields: r.fields));
+      (p4, id) = alloc_decl(p3, node, start.merge(prev_span(p3)));
+      (p4 with { arena = arena_set_struct_laws(p4.arena, id, r.laws) }, id)
+    },
+  }
+}
+
+/// Parses `type Name(T) = | A | B;`.
+///
+/// Mirrors `Parser::parse_type_alias`. A leading `|` after `=` is allowed; a missing `=` is reported and
+/// parsing continues with the type.
+///
+/// ## Params
+/// - [p]: Parser at `type`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: Whether `local` preceded the declaration.
+///
+/// ## Returns
+/// The parser and the `#typeAlias` declaration, or `#error` when the name is missing.
+parse_type_alias(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  (p2, _type_kw) = bump(p);
+  (p3, got) = expect_ident(p2, "type name");
+  match got {
+    #none -> abort_decl(p3, h, start),
+    (name, _name_span) -> {
+      (p4, type_params) = parse_opt_type_params(p3, h);
+      (p5, eq) = expect(p4, #eq);
+      // The leading `|` is eaten only after a present `=`.
+      (p6, _pipe) = match eq { #none -> (p5, #none), _eq_tok -> eat(p5, #pipe) };
+      parse_type = h.expr.parse_type;
+      (p7, ty) = parse_type(p6, h);
+      p8 = expect_semi_or_sync(p7);
+      node = #typeAlias(DeclTypeAlias(is_local:, name:, type_params:, ty:));
+      alloc_decl(p8, node, start.merge(prev_span(p8)))
+    },
+  }
+}

@@ -1,0 +1,377 @@
+//! Lexical tokens, reserved keywords, and float suffixes (`zed/selfhost/syntax/token.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/token.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+/// All 36 reserved keywords defined by `zed/grammar/lexical.peg`.
+///
+/// Mirrors `zed_syntax::Keyword`.
+///
+/// ## Variants
+/// - `#as`, `#asc`, `#break`, `#desc`, `#div`, `#else`, `#emit`, `#false`, `#for`, `#grammar`, `#if`,
+///   `#import`, `#in`, `#initial`, `#interface`, `#into`, `#is`, `#law`, `#local`, `#loop`, `#match`,
+///   `#matching`, `#mod`, `#not`, `#proof`, `#return`, `#struct`, `#test`, `#this`, `#true`, `#type`,
+///   `#unordered`, `#until`, `#while`, `#with`, `#without`: one atom per keyword, named by its spelling.
+type Keyword = #as
+  | #asc
+  | #break
+  | #desc
+  | #div
+  | #else
+  | #emit
+  | #false
+  | #for
+  | #grammar
+  | #if
+  | #import
+  | #in
+  | #initial
+  | #interface
+  | #into
+  | #is
+  | #law
+  | #local
+  | #loop
+  | #match
+  | #matching
+  | #mod
+  | #not
+  | #proof
+  | #return
+  | #struct
+  | #test
+  | #this
+  | #true
+  | #type
+  | #unordered
+  | #until
+  | #while
+  | #with
+  | #without;
+
+/// Looks up a reserved keyword by its exact spelling.
+///
+/// Mirrors `Keyword::lookup`.
+///
+/// ## Params
+/// - [word]: Candidate identifier text.
+///
+/// ## Returns
+/// The matching [Keyword], or `#none` when [word] is not reserved.
+keyword_lookup(word: Utf8String) -> Keyword | #none = match word {
+  "as" -> #as,
+  "asc" -> #asc,
+  "break" -> #break,
+  "desc" -> #desc,
+  "div" -> #div,
+  "else" -> #else,
+  "emit" -> #emit,
+  "false" -> #false,
+  "for" -> #for,
+  "grammar" -> #grammar,
+  "if" -> #if,
+  "import" -> #import,
+  "in" -> #in,
+  "initial" -> #initial,
+  "interface" -> #interface,
+  "into" -> #into,
+  "is" -> #is,
+  "law" -> #law,
+  "local" -> #local,
+  "loop" -> #loop,
+  "match" -> #match,
+  "matching" -> #matching,
+  "mod" -> #mod,
+  "not" -> #not,
+  "proof" -> #proof,
+  "return" -> #return,
+  "struct" -> #struct,
+  "test" -> #test,
+  "this" -> #this,
+  "true" -> #true,
+  "type" -> #type,
+  "unordered" -> #unordered,
+  "until" -> #until,
+  "while" -> #while,
+  "with" -> #with,
+  "without" -> #without,
+  _ -> #none,
+};
+
+/// Returns the canonical ASCII spelling of a keyword.
+///
+/// Mirrors `Keyword::as_str`.
+///
+/// ## Params
+/// - [kw]: Keyword to spell.
+///
+/// ## Returns
+/// The keyword text, e.g. `"match"` for `#match`.
+keyword_as_str(kw: Keyword) -> Utf8String = match kw {
+  #as -> "as",
+  #asc -> "asc",
+  #break -> "break",
+  #desc -> "desc",
+  #div -> "div",
+  #else -> "else",
+  #emit -> "emit",
+  #false -> "false",
+  #for -> "for",
+  #grammar -> "grammar",
+  #if -> "if",
+  #import -> "import",
+  #in -> "in",
+  #initial -> "initial",
+  #interface -> "interface",
+  #into -> "into",
+  #is -> "is",
+  #law -> "law",
+  #local -> "local",
+  #loop -> "loop",
+  #match -> "match",
+  #matching -> "matching",
+  #mod -> "mod",
+  #not -> "not",
+  #proof -> "proof",
+  #return -> "return",
+  #struct -> "struct",
+  #test -> "test",
+  #this -> "this",
+  #true -> "true",
+  #type -> "type",
+  #unordered -> "unordered",
+  #until -> "until",
+  #while -> "while",
+  #with -> "with",
+  #without -> "without",
+};
+
+/// Optional floating-point width suffix on a float literal.
+///
+/// Mirrors `zed_syntax::FloatSuffix`.
+///
+/// ## Variants
+/// - `#default`: Unsuffixed decimal float (`f64` default carrier).
+/// - `#f16`: IEEE 754 binary16 (`f16`).
+/// - `#bf16`: Brain float 16 (`bf16`).
+/// - `#f32`: IEEE 754 binary32 (`f32`).
+/// - `#f64`: IEEE 754 binary64 (`f64`).
+type FloatSuffix = #default | #f16 | #bf16 | #f32 | #f64;
+
+/// Returns `true` when the last bytes of [s] equal the ASCII text [suffix].
+///
+/// Byte-level replacement for `str::strip_suffix` used by [float_suffix_split].
+///
+/// ## Params
+/// - [s]: Text to test.
+/// - [suffix]: ASCII suffix.
+///
+/// ## Returns
+/// `true` iff [s] ends with [suffix].
+token_ends_with(s: Utf8String, suffix: Utf8String) -> bool {
+  n = s.byte_len;
+  k = suffix.byte_len;
+  if k > n { false } else {
+    r = loop {
+      initial i = 0;
+      initial .ok = true;
+      while ok && i < k;
+      a = s.byte_at(n - k + i) else #outOfBounds -> -1;
+      b = suffix.byte_at(i) else #outOfBounds -> -2;
+      ok' = a == b;
+      i' = i + 1;
+    };
+    r.ok
+  }
+}
+
+/// Returns the first `byte_len - k` bytes of [s] (a stem left after removing an ASCII suffix).
+///
+/// ## Params
+/// - [s]: Text whose last [k] bytes are ASCII.
+/// - [k]: Number of trailing bytes to drop.
+///
+/// ## Returns
+/// The prefix of [s] without its last [k] bytes.
+token_drop_tail(s: Utf8String, k: int) -> Utf8String {
+  bs = s.bytes();
+  str_from_bytes(bs.slice(0, bs.len - k)) else #badEncoding -> ""
+}
+
+/// Splits a float literal lexeme into its digits-and-exponent stem and its width suffix.
+///
+/// Mirrors `FloatSuffix::split`. Suffixes are tried in the Rust order `bf16`, `f16`, `f32`, `f64`.
+///
+/// ## Params
+/// - [lexeme]: Source text of a float literal.
+///
+/// ## Returns
+/// `(stem, suffix)`; `(lexeme, #default)` when no suffix matches.
+float_suffix_split(lexeme: Utf8String) -> (Utf8String, FloatSuffix) = if token_ends_with(
+  lexeme,
+  "bf16",
+) then (token_drop_tail(lexeme, 4), #bf16) else if token_ends_with(lexeme, "f16") then (
+  token_drop_tail(lexeme, 3),
+  #f16,
+) else if token_ends_with(lexeme, "f32") then (token_drop_tail(lexeme, 3), #f32) else if token_ends_with(
+  lexeme,
+  "f64",
+) then (token_drop_tail(lexeme, 3), #f64) else (lexeme, #default);
+
+/// Compact token discriminant emitted by `syntax.lexer.lex`.
+///
+/// Mirrors `zed_syntax::TokenKind`.
+///
+/// ## Variants
+/// - `#ident(SymId)`: Non-keyword identifier, including an optional trailing prime `'`.
+/// - `#kw(Keyword)`: Reserved keyword.
+/// - `#underscore`: Wildcard `_`.
+/// - `#atom(SymId)`: Atom literal; stores the interned name without `#`.
+/// - `#wildAtom`: Wildcard atom `#_`.
+/// - `#annot(SymId)`: Annotation literal; stores the interned name without `@`.
+/// - `#infix(SymId)`: Infix operator `~name~`; stores the interned name without `~`.
+/// - `#intLit`, `#ratLit`, `#floatLit`, `#stringLit`: Integer, rational, float, and string literals.
+/// - `#eq` `=`, `#eqEq` `==`, `#notEq` `!=`, `#plus` `+`, `#plusPlus` `++`, `#minus` `-`, `#star` `*`,
+///   `#starDot` `*.`, `#slash` `/`, `#caret` `^`.
+/// - `#lt` `<`, `#le` `<=`, `#leftArrow` `<-`, `#gt` `>`, `#ge` `>=`, `#reduce` `><`, `#arrow` `->`,
+///   `#partialArrow` `->?`.
+/// - `#amp` `&`, `#ampAmp` `&&`, `#ampAmpAmp` `&&&`, `#pipe` `|`, `#pipePipe` `||`, `#pipePipePipe` `|||`,
+///   `#bang` `!`.
+/// - `#backslash` `\`, `#question` `?`, `#questionDot` `?.`, `#lParen` `(`, `#rParen` `)`, `#lBrace` `{`,
+///   `#rBrace` `}`, `#lBracket` `[`, `#rBracket` `]`, `#comma` `,`, `#colon` `:`, `#colonColon` `::`, `#semi`
+///   `;`, `#dot` `.`, `#dotDot` `..`, `#dotDotEq` `..=`, `#dotDotLt` `..<`, `#dotDotDot` `...`.
+/// - `#eof`: End of file.
+type TokenKind = #ident(SymId)
+  | #kw(Keyword)
+  | #underscore
+  | #atom(SymId)
+  | #wildAtom
+  | #annot(SymId)
+  | #infix(SymId)
+  | #intLit
+  | #ratLit
+  | #floatLit
+  | #stringLit
+  | #eq
+  | #eqEq
+  | #notEq
+  | #plus
+  | #plusPlus
+  | #minus
+  | #star
+  | #starDot
+  | #slash
+  | #caret
+  | #lt
+  | #le
+  | #leftArrow
+  | #gt
+  | #ge
+  | #reduce
+  | #arrow
+  | #partialArrow
+  | #amp
+  | #ampAmp
+  | #ampAmpAmp
+  | #pipe
+  | #pipePipe
+  | #pipePipePipe
+  | #bang
+  | #backslash
+  | #question
+  | #questionDot
+  | #lParen
+  | #rParen
+  | #lBrace
+  | #rBrace
+  | #lBracket
+  | #rBracket
+  | #comma
+  | #colon
+  | #colonColon
+  | #semi
+  | #dot
+  | #dotDot
+  | #dotDotEq
+  | #dotDotLt
+  | #dotDotDot
+  | #eof;
+
+/// Returns the human-readable description of a token kind used in parser diagnostics.
+///
+/// Mirrors `TokenKind::describe`.
+///
+/// ## Params
+/// - [k]: Token kind to describe.
+///
+/// ## Returns
+/// Fixed description text, e.g. `"identifier"`, `"=="`, or the keyword spelling.
+tok_describe(k: TokenKind) -> Utf8String = match k {
+  #ident(_) -> "identifier",
+  #kw(kw) -> keyword_as_str(kw),
+  #underscore -> "_",
+  #atom(_) -> "atom",
+  #wildAtom -> "#_",
+  #annot(_) -> "annotation",
+  #infix(_) -> "infix operator",
+  #intLit -> "integer literal",
+  #ratLit -> "rational literal",
+  #floatLit -> "float literal",
+  #stringLit -> "string literal",
+  #eq -> "=",
+  #eqEq -> "==",
+  #notEq -> "!=",
+  #plus -> "+",
+  #plusPlus -> "++",
+  #minus -> "-",
+  #star -> "*",
+  #starDot -> "*.",
+  #slash -> "/",
+  #caret -> "^",
+  #lt -> "<",
+  #le -> "<=",
+  #leftArrow -> "<-",
+  #gt -> ">",
+  #ge -> ">=",
+  #reduce -> "><",
+  #arrow -> "->",
+  #partialArrow -> "->?",
+  #amp -> "&",
+  #ampAmp -> "&&",
+  #ampAmpAmp -> "&&&",
+  #pipe -> "|",
+  #pipePipe -> "||",
+  #pipePipePipe -> "|||",
+  #bang -> "!",
+  #backslash -> "\\",
+  #question -> "?",
+  #questionDot -> "?.",
+  #lParen -> "(",
+  #rParen -> ")",
+  #lBrace -> "{",
+  #rBrace -> "}",
+  #lBracket -> "[",
+  #rBracket -> "]",
+  #comma -> ",",
+  #colon -> ":",
+  #colonColon -> "::",
+  #semi -> ";",
+  #dot -> ".",
+  #dotDot -> "..",
+  #dotDotEq -> "..=",
+  #dotDotLt -> "..<",
+  #dotDotDot -> "...",
+  #eof -> "end of file",
+};
+
+/// Single lexed token with its source span.
+///
+/// Mirrors `zed_syntax::Token`.
+///
+/// ## Fields
+/// - [kind]: Discriminant and compact payload.
+/// - [span]: Byte span in the source file.
+struct Token { kind: TokenKind, span: Span }

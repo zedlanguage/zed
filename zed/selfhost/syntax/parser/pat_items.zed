@@ -1,0 +1,423 @@
+//! Leaf pattern parsers: literals, named fields, lists, records, ranges, or-patterns, and `is` tests
+//! (`zed/selfhost/syntax/parser/pat_items.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/pat.rs
+//!
+//! First part of the port of `parser/pat.rs`; the entry `parse_pat` and the atom, constructor, and
+//! parenthesized forms are in `syntax.parser.pat`, which imports this file. The functions here that parse a
+//! nested subpattern reach `parse_pat` through the `parse_pat` field of `ParseHooks`, because a direct import
+//! would form an import cycle; the call behaves exactly like the direct Rust call. Every list loop consumes
+//! at least one token per round or stops, so the work is linear in the tokens consumed plus the cost of the
+//! nested parses.
+
+import intern.interner.{SymId, interner_intern};
+
+import span.types.{Span};
+
+import syntax.token.{TokenKind};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.ast.{arena_alloc_pat};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ty_pat.{Pat, PatField, PatFloat, PatInt, PatIs, PatList, PatRange, PatRat};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  at_kw,
+  bump,
+  current,
+  eat,
+  eat_kw,
+  error_unexpected,
+  expect,
+  expect_close,
+  expect_ident,
+  intern_span,
+  peek,
+  peek_at,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item};
+
+/// Allocates a pattern node in the parser's arena.
+///
+/// Mirrors `self.arena.alloc_pat(node, span)` inside the methods of `parser/pat.rs`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Pattern node.
+/// - [span]: Its span.
+///
+/// ## Returns
+/// The parser with the extended arena and the new id.
+alloc_pat(p: Parser, node: Pat, span: Span) -> (Parser, PatId) {
+  (arena, id) = arena_alloc_pat(p.arena, node, span);
+  (p with { arena = arena }, id)
+}
+
+/// Consumes the current token and drops it.
+///
+/// Mirrors a bare `self.bump();` statement.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The advanced parser.
+bump_only(p: Parser) -> Parser {
+  (p2, _tok) = bump(p);
+  p2
+}
+
+/// Reports whether the current token starts a named field pattern `name:`.
+///
+/// Mirrors `matches!(self.peek(), TokenKind::Ident(_)) && self.peek_at(1) == TokenKind::Colon`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `true` iff an identifier is followed by `:`.
+at_field_pat(p: Parser) -> bool = match peek(p) {
+  #ident(_) -> tok_kind_eq(peek_at(p, 1), #colon),
+  _ -> false,
+};
+
+/// Parses an optionally negated numeric literal pattern.
+///
+/// Mirrors `Parser::parse_signed_lit_pat`. A `-` without a numeric literal after it, or any other token,
+/// records an error naming `numeric literal in pattern` and yields an `#error` node spanning the consumed
+/// tokens.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser and the `#int`, `#rat`, `#float`, or `#error` pattern.
+parse_signed_lit_pat(p: Parser) -> (Parser, PatId) {
+  start = current(p).span;
+  (p2, minus) = eat(p, #minus);
+  neg = match minus { #none -> false, _tok -> true };
+  tok = current(p2);
+  // The literal text is interned after the token is consumed, as in Rust.
+  (p3, node) = match tok.kind {
+    #intLit -> {
+      (q, text) = intern_span(bump_only(p2), tok.span);
+      (q, #int(PatInt(neg:, text:)))
+    },
+    #ratLit -> {
+      (q, text) = intern_span(bump_only(p2), tok.span);
+      (q, #rat(PatRat(neg:, text:)))
+    },
+    #floatLit -> {
+      (q, text) = intern_span(bump_only(p2), tok.span);
+      (q, #float(PatFloat(neg:, text:)))
+    },
+    _ -> (error_unexpected(p2, "numeric literal in pattern", tok), #error),
+  };
+  span = start.merge(prev_span(p3));
+  alloc_pat(p3, node, span)
+}
+
+/// Parses named field patterns up to [close].
+///
+/// Mirrors the `while !self.at(close) && !self.at_eof()` field loops of `parse_atom_pat_payload`,
+/// `parse_name_or_ctor_pat`, and `parse_record_pat`. The closer itself is not consumed.
+///
+/// ## Params
+/// - [p]: Parser state at the first field or at [close].
+/// - [h]: Hook record.
+/// - [close]: Closing delimiter of the list.
+/// - [expected_sep]: Expected-text for a missing separator, such as `` "`,` or `)`" ``.
+///
+/// ## Returns
+/// The parser and the fields.
+parse_field_pat_list(p: Parser, h: ParseHooks, close: TokenKind, expected_sep: Utf8String) -> (
+  Parser,
+  [PatField],
+) {
+  r = loop {
+    initial .q: Parser = p;
+    initial .fields: [PatField] = [];
+    initial .go: bool = true;
+    while go && !at(q, close) && !at_eof(q);
+    err_before = q.errors.len;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_f = parse_field_pat(q, h);
+    (q2, f) = q2_f;
+    // A missing separator recovers to the next item or stops the list. Bind the tuple first: a destructuring
+    // call in a loop body runs once per binder.
+    q3_cont = finish_delim_item(q2, close, err_before, expected_sep);
+    (q3, cont) = q3_cont;
+    q' = q3;
+    fields' = fields.push(f);
+    go' = cont;
+  };
+  (r.q, r.fields)
+}
+
+/// Parses one named field pattern `name: pat` or `name:`.
+///
+/// Mirrors `Parser::parse_field_pat`. A missing name records an error and uses the symbol of `_`; a missing
+/// `:` records an error and parsing continues. The subpattern is absent when `,`, `)`, `}`, or end of input
+/// follows the `:`.
+///
+/// ## Params
+/// - [p]: Parser state at the field name.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the field.
+parse_field_pat(p: Parser, h: ParseHooks) -> (Parser, PatField) {
+  start = current(p).span;
+  (p2, ident) = expect_ident(p, "field name");
+  // Rust interns `_` only after the missing name was reported.
+  (p3, name) = match ident {
+    #none -> {
+      (it, sym) = interner_intern(p2.interner, "_");
+      (p2 with { interner = it }, sym)
+    },
+    (sym, _sp) -> (p2, sym),
+  };
+  (p4, _colon) = expect(p3, #colon);
+  (p5, pat) = if ends_field_pat(peek(p4)) { (p4, #none) } else {
+    parse_pat = h.expr.parse_pat;
+    (q, id) = parse_pat(p4, h);
+    (q, id)
+  };
+  span = start.merge(prev_span(p5));
+  (p5, PatField(name:, pat:, span:))
+}
+
+/// Reports whether [k] ends a field pattern right after its `:`.
+///
+/// Mirrors the `matches!(self.peek(), Comma | RParen | RBrace | Eof)` test of `Parser::parse_field_pat`.
+///
+/// ## Params
+/// - [k]: Token kind after the `:`.
+///
+/// ## Returns
+/// `true` iff [k] is `,`, `)`, `}`, or `#eof`.
+ends_field_pat(k: TokenKind) -> bool = match k {
+  #comma -> true,
+  #rParen -> true,
+  #rBrace -> true,
+  #eof -> true,
+  _ -> false,
+};
+
+/// Consumes a range operator inside a pattern.
+///
+/// Mirrors `Parser::eat_range_op`. `..<` is checked first, then `..=`, then `..`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+///
+/// ## Returns
+/// The parser and `#below`, `#through`, or `#open`, or the unchanged parser and `#none`.
+eat_range_op(p: Parser, h: ParseHooks) -> (Parser, RangeKind | #none) = if at(p, #dotDotLt) then (
+  bump_only(p),
+  #below,
+) else if at(p, #dotDotEq) then (bump_only(p), #through) else if at(p, #dotDot) then (
+  bump_only(p),
+  #open,
+) else (p, #none);
+
+/// Reports whether the cursor starts an `is` type-test pattern body.
+///
+/// Mirrors `Parser::is_is_pat_start`: either `is T` or `name is T`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `true` iff the current token is `is`, or an identifier followed by `is`.
+is_is_pat_start(p: Parser) -> bool = at_kw(p, #is)
+  || match peek(p) { #ident(_) -> tok_kind_eq(peek_at(p, 1), #kw(#is)), _ -> false };
+
+/// Parses `is T` or `name is T` up to the closing `)`.
+///
+/// Mirrors `Parser::parse_is_pat_body`. The `(` was consumed by the caller; its span starts the pattern span.
+///
+/// ## Params
+/// - [p]: Parser state at `is` or at the binder.
+/// - [h]: Hook record.
+/// - [open_span]: Span of the `(`.
+///
+/// ## Returns
+/// The parser and the `#is` pattern.
+parse_is_pat_body(p: Parser, h: ParseHooks, open_span: Span) -> (Parser, PatId) {
+  (p2, is_tok) = eat_kw(p, #is);
+  // With a binder, the name comes first and the `is` keyword is consumed after it.
+  (p3, binder) = match is_tok {
+    #none -> {
+      (q, b) = expect_ident(p2, "pattern binder");
+      name: SymId | #none = match b { #none -> #none, (sym, _sp) -> sym };
+      (bump_only(q), name)
+    },
+    _tok -> (p2, #none),
+  };
+  parse_type_union = h.expr.parse_type_union;
+  (p4, ty) = parse_type_union(p3, h);
+  (p5, _close) = expect_close(p4, "(", open_span, #rParen);
+  span = open_span.merge(prev_span(p5));
+  alloc_pat(p5, #is(PatIs(binder:, ty:)), span)
+}
+
+/// Finishes a range pattern `(lo..hi)` after the range operator.
+///
+/// Mirrors `Parser::finish_range_pat`. The upper bound is a signed numeric literal, absent for `#open`.
+///
+/// ## Params
+/// - [p]: Parser state after the operator.
+/// - [open_span]: Span of the `(`.
+/// - [low]: Lower-bound pattern.
+/// - [kind]: Range operator kind.
+///
+/// ## Returns
+/// The parser and the `#range` pattern.
+finish_range_pat(p: Parser, open_span: Span, low: PatId, kind: RangeKind) -> (Parser, PatId) {
+  (p2, high) = match kind { #open -> (p, #none), #below -> range_high(p), #through -> range_high(p) };
+  (p3, _close) = expect_close(p2, "(", open_span, #rParen);
+  span = open_span.merge(prev_span(p3));
+  alloc_pat(p3, #range(PatRange(low:, kind:, high:)), span)
+}
+
+/// Parses the upper bound of a closed range pattern.
+///
+/// Mirrors `Some(self.parse_signed_lit_pat())` in `Parser::finish_range_pat`.
+///
+/// ## Params
+/// - [p]: Parser state at the bound.
+///
+/// ## Returns
+/// The parser and the bound pattern.
+range_high(p: Parser) -> (Parser, PatId | #none) {
+  (p2, id) = parse_signed_lit_pat(p);
+  (p2, id)
+}
+
+/// Finishes an or-pattern `(p1 | p2 | ...)` after its first alternative.
+///
+/// Mirrors `Parser::finish_or_pat`.
+///
+/// ## Params
+/// - [p]: Parser state at the first `|`.
+/// - [h]: Hook record.
+/// - [open_span]: Span of the `(`.
+/// - [first]: First alternative.
+///
+/// ## Returns
+/// The parser and the `#or` pattern.
+finish_or_pat(p: Parser, h: ParseHooks, open_span: Span, first: PatId) -> (Parser, PatId) {
+  parse_pat = h.expr.parse_pat;
+  // Each round consumes one `|` and parses the alternative after it.
+  r = loop {
+    initial .q: Parser = p;
+    initial .alts: [PatId] = [first];
+    while at(q, #pipe);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_id = parse_pat(bump_only(q), h);
+    (q2, id) = q2_id;
+    q' = q2;
+    alts' = alts.push(id);
+  };
+  (p2, _close) = expect_close(r.q, "(", open_span, #rParen);
+  span = open_span.merge(prev_span(p2));
+  alloc_pat(p2, #or(r.alts), span)
+}
+
+/// Parses one item of a list pattern: a subpattern, or the `..rest` tail.
+///
+/// Mirrors the loop body of `Parser::parse_list_pat`. After `..rest` an optional `,` is consumed and the list
+/// ends.
+///
+/// ## Params
+/// - [p]: Parser state at the item.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser, the subpattern or `#none`, the rest name or `#none`, whether a rest tail was parsed, and
+/// whether the list continues.
+list_pat_item(p: Parser, h: ParseHooks) -> (Parser, PatId | #none, SymId | #none, bool, bool) {
+  err_before = p.errors.len;
+  (p2, dots) = eat(p, #dotDot);
+  match dots {
+    #none -> {
+      parse_pat = h.expr.parse_pat;
+      (p3, id) = parse_pat(p2, h);
+      (p4, more) = finish_delim_item(p3, #rBracket, err_before, "`,` or `]`");
+      (p4, id, #none, false, more)
+    },
+    _tok -> {
+      (p3, ident) = expect_ident(p2, "rest pattern name");
+      rest: SymId | #none = match ident { #none -> #none, (sym, _sp) -> sym };
+      (p4, _comma) = eat(p3, #comma);
+      (p4, #none, rest, true, false)
+    },
+  }
+}
+
+/// Parses a list pattern `[a, b, ..rest]`.
+///
+/// Mirrors `Parser::parse_list_pat`.
+///
+/// ## Params
+/// - [p]: Parser state at `[`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the `#list` pattern.
+parse_list_pat(p: Parser, h: ParseHooks) -> (Parser, PatId) {
+  (p1, open_tok) = bump(p);
+  start = open_tok.span;
+  // `rest` is set only by a `..name` tail, which also ends the loop.
+  r = loop {
+    initial .q: Parser = p1;
+    initial .items: [PatId] = [];
+    initial .rest: SymId | #none = #none;
+    initial .go: bool = true;
+    while go && !at(q, #rBracket) && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_item_tail_is_tail_more = list_pat_item(q, h);
+    (q2, item, tail, is_tail, more) = q2_item_tail_is_tail_more;
+    q' = q2;
+    items' = match item { #none -> items, id -> items.push(id) };
+    rest' = if is_tail then tail else rest;
+    go' = more;
+  };
+  (p2, _close) = expect_close(r.q, "[", start, #rBracket);
+  span = start.merge(prev_span(p2));
+  alloc_pat(p2, #list(PatList(items: r.items, rest: r.rest)), span)
+}
+
+/// Parses a record pattern `{x: a, y: b}`.
+///
+/// Mirrors `Parser::parse_record_pat`.
+///
+/// ## Params
+/// - [p]: Parser state at `{`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the `#record` pattern.
+parse_record_pat(p: Parser, h: ParseHooks) -> (Parser, PatId) {
+  (p1, open_tok) = bump(p);
+  start = open_tok.span;
+  (p2, fields) = parse_field_pat_list(p1, h, #rBrace, "`,` or `}`");
+  (p3, _close) = expect_close(p2, "{", start, #rBrace);
+  span = start.merge(prev_span(p3));
+  alloc_pat(p3, #record(fields), span)
+}

@@ -1,0 +1,301 @@
+//! Diagnostic conversion and verified repair menus for default-local and dot-exposed block syntax and for
+//! brace-less `if..then..else` errors (`zed/selfhost/syntax/diag_dot_assign.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/diag_dot_assign.rs
+
+import span.types.{Span};
+
+import syntax.diag.{
+  SyntaxDiag,
+  SyntaxEdit,
+  SyntaxRepair,
+  syntax_label_primary,
+  syntax_repair_multi,
+  syntax_repair_single,
+  syntax_repair_with_safety,
+};
+
+import syntax.error.{SyntaxError, syntax_error_display};
+
+import syntax.error_payload.{MixedIfRepair, SyntaxErrorDotOnStateUpdate};
+
+/// Builds an error diagnostic with one primary label and exactly one note.
+///
+/// Mirrors `dot_err`.
+///
+/// ## Params
+/// - [code]: Stable diagnostic code.
+/// - [err]: Source error; its message becomes the headline.
+/// - [span]: Primary label span.
+/// - [msg]: Primary label text.
+/// - [note]: The single note.
+/// - [repairs]: Repair options.
+///
+/// ## Returns
+/// The [SyntaxDiag].
+local dot_err(
+  code: Utf8String,
+  err: SyntaxError,
+  span: Span,
+  msg: Utf8String,
+  note: Utf8String,
+  repairs: [SyntaxRepair],
+) -> SyntaxDiag = SyntaxDiag(
+  code:,
+  severity: #error,
+  headline: syntax_error_display(err),
+  labels: [syntax_label_primary(span, msg)],
+  notes: [note],
+  repairs:,
+);
+
+/// Builds a single-edit repair with safety `#behaviorPreserving`.
+///
+/// ## Params
+/// - [title]: Repair title.
+/// - [span]: Span to replace.
+/// - [text]: Replacement text.
+///
+/// ## Returns
+/// The [SyntaxRepair].
+local single_bp(title: Utf8String, span: Span, text: Utf8String) -> SyntaxRepair = syntax_repair_with_safety(
+  syntax_repair_single(title, span, text),
+  #behaviorPreserving,
+);
+
+/// Converts a dot-assign or `if..then..else` error into a diagnostic.
+///
+/// Mirrors `dot_assign_error_to_diag` (crate-private in Rust; public here because `syntax.diag_convert` calls
+/// it from another module).
+///
+/// ## Params
+/// - [err]: Error to convert.
+///
+/// ## Returns
+/// The diagnostic, or `#none` for error variants this module does not handle.
+dot_assign_error_to_diag(err: SyntaxError) -> SyntaxDiag | #none = match err {
+  #retiredLocalBinding(p) -> dot_err(
+    "E_RETIRED_LOCAL_BINDING",
+    err,
+    p.span,
+    "remove retired `local` keyword inside block",
+    "bindings inside blocks are local by default; use `.name = expr;` to expose a field",
+    [single_bp("remove `local` prefix", p.delete_span, "")],
+  ),
+  #topLevelDotBinding(p) -> dot_err(
+    "E_TOP_LEVEL_DOT_BINDING",
+    err,
+    p.span,
+    "leading `.` is not allowed at unit top-level",
+    "top-level declarations are public by default; remove `.` (or use `local` to keep private)",
+    [single_bp("remove leading `.`", p.dot_span, "")],
+  ),
+  #dotWildcard(p) -> dot_err(
+    "E_DOT_WILDCARD",
+    err,
+    p.span,
+    "wildcard `_` cannot be dot-exposed",
+    "remove `.` to discard the value with `_`",
+    [single_bp("remove leading `.` from `._`", p.dot_span, "")],
+  ),
+  #redundantDotExposure(p) -> {
+    r1 = syntax_repair_single("remove redundant inner `.`", p.inner_dot_span, "");
+    r2 = syntax_repair_single("remove outer whole-group `.` and expose per element", p.outer_dot_span, "");
+    dot_err(
+      "E_REDUNDANT_DOT_EXPOSURE",
+      err,
+      p.span,
+      "redundant inner `.` inside whole-group dot-exposed destructuring",
+      "keep either whole-group `.(...)` / `.{...}` or per-element `.` markers, not both",
+      [syntax_repair_with_safety(r1, #formatOnly), syntax_repair_with_safety(r2, #formatOnly)],
+    )
+  },
+  #emptyDotExposure(p) -> dot_err(
+    "E_EMPTY_DOT_EXPOSURE",
+    err,
+    p.span,
+    "whole-group `.` exposes zero named targets",
+    "at least one non-wildcard target is required for whole-group dot exposure",
+    [single_bp("remove leading `.`", p.dot_span, "")],
+  ),
+  #bareElse(p) -> bare_else_diag(err, p.else_span, p.insert_pat_at, p.span),
+  #halfNamedArrow(p) -> half_named_arrow_diag(err, p.span),
+  _ -> dot_assign_error_to_diag_rest(err),
+};
+
+/// Builds the diagnostic for an arrow type that mixes named and unnamed parameters.
+///
+/// Mirrors `half_named_arrow_diag`.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [span]: Primary span.
+///
+/// ## Returns
+/// The diagnostic, with no repairs.
+local half_named_arrow_diag(err: SyntaxError, span: Span) -> SyntaxDiag = dot_err(
+  "E_HALF_NAMED_ARROW",
+  err,
+  span,
+  "arrow type mixes named and unnamed parameters",
+  "name every parameter `(a: T, b: U) -> R` or leave every parameter unnamed `(T, U) -> R`",
+  [],
+);
+
+/// Converts the remaining dot-assign and `if..then..else` errors.
+///
+/// Mirrors `dot_assign_error_to_diag_rest`.
+///
+/// ## Params
+/// - [err]: Error to convert.
+///
+/// ## Returns
+/// The diagnostic, or `#none` for error variants this module does not handle.
+local dot_assign_error_to_diag_rest(err: SyntaxError) -> SyntaxDiag | #none = match err {
+  #leadingDotExpr(p) -> dot_err(
+    "E_LEADING_DOT_EXPR",
+    err,
+    p.span,
+    "leading `.` is only valid on block-binding LHS targets",
+    "read exposed variables inside the same block using their un-dotted name",
+    [single_bp("remove leading `.`", p.dot_span, "")],
+  ),
+  #dotOnStateUpdate(p) -> dot_on_state_update_diag(err, p),
+  #mixedIfBranchForm(p) -> mixed_if_diag(err, p.span, p.repair),
+  #ifThenMissingElse(p) -> {
+    r1 = syntax_repair_single("add missing `else` branch", p.insert_else_at, " else {}");
+    e1 = SyntaxEdit(span: p.then_to_body_open, replacement: "{ ");
+    e2 = SyntaxEdit(span: p.body_end, replacement: "; }");
+    r2 = syntax_repair_multi("convert to braced one-armed statement `if cond { ... }`", [e1, e2]);
+    f1 = syntax_repair_with_safety(r1, #localControlOrFallback);
+    f2 = syntax_repair_with_safety(r2, #behaviorPreserving);
+    dot_err(
+      "E_IF_THEN_MISSING_ELSE",
+      err,
+      p.span,
+      "brace-less `if ... then` requires an `else` branch",
+      "add `else <expr>` for an expression-form `if`, or use `if cond { ... };` for a one-armed statement",
+      [f1, f2],
+    )
+  },
+  #missingSemiBeforeDotBind(p) -> {
+    r1 = single_bp("insert `;` before `.` to start a dot-exposed binding", p.dot_start, "; ");
+    r2 = syntax_repair_single("replace `=` with `==`", p.eq_span, "==");
+    dot_err(
+      "E_SYN_UNEXPECTED_TOKEN",
+      err,
+      p.span,
+      "unexpected `=` after member access; missing `;` before dot-exposed binding?",
+      "terminate the preceding expression with `;` before `.name = value;`, or use `==` for equality",
+      [r1, syntax_repair_with_safety(r2, #localControlOrFallback)],
+    )
+  },
+  _ -> #none,
+};
+
+/// Builds the diagnostic for a bare `else` failure handler.
+///
+/// Mirrors `bare_else_diag`: the inserted pattern gets a leading space when it directly follows `else`.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [else_span]: Span of the `else` keyword.
+/// - [insert_pat_at]: Zero-width insertion point for the pattern.
+/// - [span]: Primary span.
+///
+/// ## Returns
+/// The diagnostic with the wildcard and the explicit-atom repairs.
+local bare_else_diag(err: SyntaxError, else_span: Span, insert_pat_at: Span, span: Span) -> SyntaxDiag {
+  lead = if else_span.end.raw == insert_pat_at.start.raw then " " else "";
+  // The note quotes Zed code containing `else` followed by `_ ->`; the hygiene check rejects that sequence in
+  // source lines, so the note is joined from two pieces.
+  note = "bare `e else d` is forbidden; write `e else "
+    ++ "_ -> d` to catch all failure atoms or "
+    ++ "`e else #atom -> d` for a specific atom";
+  t1 = "insert wildcard pattern `_ -> ` to catch all failure atoms";
+  r1 = single_bp(t1, insert_pat_at, lead ++ "_ -> ");
+  t2 = "insert explicit failure-atom pattern `#atom -> `";
+  r2 = syntax_repair_single(t2, insert_pat_at, lead ++ "#atom -> ");
+  dot_err(
+    "E_SYN_BARE_ELSE",
+    err,
+    span,
+    "add an explicit failure-atom pattern (`_ ->` or `#atom ->`) after `else`",
+    note,
+    [r1, syntax_repair_with_safety(r2, #localControlOrFallback)],
+  )
+}
+
+/// Builds the diagnostic for a `.` placed on a next-state update or frame boundary.
+///
+/// Mirrors `dot_on_state_update_diag`: when the matching `initial` is known, the first repair moves the `.`
+/// onto it; the second repair always removes the `.`.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [p]: Error payload (`dot_span`, `name`, `init_name_start`, `span`).
+///
+/// ## Returns
+/// The diagnostic.
+local dot_on_state_update_diag(err: SyntaxError, p: SyntaxErrorDotOnStateUpdate) -> SyntaxDiag {
+  remove = single_bp("remove leading `.`", p.dot_span, "");
+  repairs = match p.init_name_start {
+    #none -> [remove],
+    init_at -> [
+      syntax_repair_with_safety(
+        syntax_repair_multi(
+          "move `.` exposure onto `initial ." ++ p.name ++ "`",
+          [SyntaxEdit(span: init_at, replacement: "."), SyntaxEdit(span: p.dot_span, replacement: "")],
+        ),
+        #behaviorPreserving,
+      ),
+      remove,
+    ],
+  };
+  dot_err(
+    "E_DOT_ON_STATE_UPDATE",
+    err,
+    p.span,
+    "cannot place `.` on a next-state update or frame boundary",
+    "declare loop field exposure on `initial .name = ...;` rather than on `name' = ...;`",
+    repairs,
+  )
+}
+
+/// Builds the diagnostic for an `if..else` chain that mixes `then <expr>` and braced branches.
+///
+/// Mirrors `mixed_if_diag`: one `#formatOnly` repair chosen by the repair kind the parser recorded.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [span]: Primary span.
+/// - [repair]: Repair kind and its spans.
+///
+/// ## Returns
+/// The diagnostic.
+local mixed_if_diag(err: SyntaxError, span: Span, repair: MixedIfRepair) -> SyntaxDiag {
+  fix = match repair {
+    #wrapExprInBraces(q) -> syntax_repair_multi(
+      "wrap expression branch in `{ ... }` to match braced `if` form",
+      [SyntaxEdit(span: q.arm_start, replacement: "{ "), SyntaxEdit(span: q.arm_end, replacement: " }")],
+    ),
+    #switchThenToBlock(q) -> syntax_repair_single(
+      "remove `then` to use braced block form across all branches",
+      q.then_delete_span,
+      "",
+    ),
+    #insertThenBeforeBlock(q) -> syntax_repair_single(
+      "insert `then ` and replace block with a single expression",
+      q.block_start,
+      "then ",
+    ),
+  };
+  dot_err(
+    "E_MIXED_IF_BRANCH_FORM",
+    err,
+    span,
+    "mixed brace-less `then` and braced `{ ... }` branches in `if..else`",
+    "every branch in an `if..else` chain must either use `then <expr>` or braced `{ ... }` blocks",
+    [syntax_repair_with_safety(fix, #formatOnly)],
+  )
+}

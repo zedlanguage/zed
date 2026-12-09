@@ -1,0 +1,370 @@
+//! Expression child traversal and `::frames` lookback detection of the loop syntax walker.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/gen_walk_expr.rs
+//!
+//! Each function queues the children of one expression on the walker's `pending` list in source order (see
+//! `syntax.ast.gen_walk_state`). Nothing here recurses: every child becomes one work task, so the cost is
+//! `$O(\text{children})$` per expression.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, RecordField, StringPart};
+
+import syntax.ast.gen.{FrameLookbackSite};
+
+import syntax.ast.gen_walk_state.{LoopWalker, walker_push_expr, walker_push_exprs};
+
+import syntax.ast.ids.{ExprId};
+
+/// Queues the value of every call argument that has one.
+///
+/// Mirrors `LoopWalker::push_call_arg_values`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [args]: Call arguments in source order.
+/// - [in_nested_for]: Nested-`for` flag passed down to the values.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_call_arg_values(w: LoopWalker, args: [CallArg], in_nested_for: bool) -> LoopWalker = loop i {
+  initial .cur = w;
+  while i < args.len;
+  // An argument without a value (a bare label) adds no child.
+  cur' = match args[i] else #outOfBounds -> #none {
+    #none -> cur,
+    arg -> match arg.value { #none -> cur, v -> walker_push_expr(cur, v, in_nested_for) },
+  };
+}.cur;
+
+/// Reports whether a symbol spells `frames`.
+///
+/// Mirrors the comparison `self.interner.resolve(*facet) == Some("frames")`.
+///
+/// ## Params
+/// - [interner]: Interner to read.
+/// - [sym]: Facet symbol.
+///
+/// ## Returns
+/// `true` when [sym] resolves to `frames`.
+is_frames_facet(interner: StringInterner, sym: SymId) -> bool = match interner_resolve(interner, sym) {
+  #none -> false,
+  text -> text == "frames",
+};
+
+/// Records a `::frames` lookback site and queues its operands when the expression is one.
+///
+/// Mirrors `LoopWalker::try_visit_frames_lookback`. Three forms are recognized: `r::frames[i]` (optionally
+/// with a facet such as `with bound(n)` between the read and the index), `r::frames with facet(...)`, and a
+/// bare `r::frames`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [id]: Expression handle.
+/// - [expr]: Expression node of [id].
+/// - [span]: Span of [id].
+/// - [in_nested_for]: Nested-`for` flag passed down to the operands.
+///
+/// ## Returns
+/// The updated walker and `true` when [expr] was a lookback, or the unchanged walker and `false`.
+walker_try_visit_frames_lookback(w: LoopWalker, id: ExprId, expr: Expr, span: Span, in_nested_for: bool) -> (
+  LoopWalker,
+  bool,
+) = match expr {
+  #index(ix) -> match walker_match_frames_expr(w, ix.receiver) {
+    #none -> (w, false),
+    (base_recv, facet_expr) -> {
+      site = FrameLookbackSite(
+        expr: id,
+        loop_name: expr_name(w.arena, base_recv),
+        index: ix.index,
+        bound_facet: facet_expr,
+        span:,
+      );
+      w2 = walker_push_expr(
+        w with { summary.frame_lookbacks = w.summary.frame_lookbacks.push(site) },
+        base_recv,
+        in_nested_for,
+      );
+      // The facet arguments sit between the receiver and the index in source order.
+      w3 = match facet_expr {
+        #none -> w2,
+        f_id -> match arena_expr(w2.arena, f_id) {
+          #withFacet(wf) -> walker_push_call_arg_values(w2, wf.args, in_nested_for),
+          _other -> w2,
+        },
+      };
+      (walker_push_expr(w3, ix.index, in_nested_for), true)
+    },
+  },
+  #withFacet(wf) -> match walker_match_frames_read(w, wf.base) {
+    #none -> (w, false),
+    base_recv -> {
+      // The facet expression itself is the bound of the lookback.
+      site = FrameLookbackSite(
+        expr: id,
+        loop_name: expr_name(w.arena, base_recv),
+        index: #none,
+        bound_facet: id,
+        span:,
+      );
+      w2 = walker_push_expr(
+        w with { summary.frame_lookbacks = w.summary.frame_lookbacks.push(site) },
+        base_recv,
+        in_nested_for,
+      );
+      (walker_push_call_arg_values(w2, wf.args, in_nested_for), true)
+    },
+  },
+  #readFacet(rf) -> if is_frames_facet(w.interner, rf.facet) {
+    // A bare `r::frames` read has neither index nor bound.
+    site = FrameLookbackSite(
+      expr: id,
+      loop_name: expr_name(w.arena, rf.receiver),
+      index: #none,
+      bound_facet: #none,
+      span:,
+    );
+    w2 = w with { summary.frame_lookbacks = w.summary.frame_lookbacks.push(site) };
+    (walker_push_expr(w2, rf.receiver, in_nested_for), true)
+  } else { (w, false) },
+  _other -> (w, false),
+};
+
+/// Returns the receiver of a `receiver::frames` read.
+///
+/// Mirrors `LoopWalker::match_frames_read`.
+///
+/// ## Params
+/// - [w]: Walker state (only read).
+/// - [id]: Expression to inspect.
+///
+/// ## Returns
+/// The receiver handle, or `#none` when [id] is not a `::frames` read.
+walker_match_frames_read(w: LoopWalker, id: ExprId) -> ExprId | #none = match arena_expr(w.arena, id) {
+  #readFacet(rf) -> if is_frames_facet(w.interner, rf.facet) then rf.receiver else #none,
+  _other -> #none,
+};
+
+/// Matches a `::frames` read, optionally wrapped in one `with` facet.
+///
+/// Mirrors `LoopWalker::match_frames_expr`.
+///
+/// ## Params
+/// - [w]: Walker state (only read).
+/// - [id]: Expression to inspect.
+///
+/// ## Returns
+/// The read's receiver and the wrapping facet expression (`#none` when unwrapped), or `#none` when [id] is
+/// neither form.
+walker_match_frames_expr(w: LoopWalker, id: ExprId) -> (ExprId, ExprId | #none)
+  | #none = match walker_match_frames_read(w, id) {
+  // A direct read has no facet.
+  #none -> match arena_expr(w.arena, id) {
+    #withFacet(wf) -> match walker_match_frames_read(w, wf.base) { #none -> #none, recv -> (recv, id) },
+    _other -> #none,
+  },
+  recv -> (recv, #none),
+};
+
+/// Queues the operands of an expression that has no loop-specific meaning.
+///
+/// Mirrors `LoopWalker::push_generic_expr_children`; control forms go to [walker_push_control_expr_children].
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [expr]: Expression node.
+/// - [in_nested_for]: Nested-`for` flag passed down to the operands.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_generic_expr_children(w: LoopWalker, expr: Expr, in_nested_for: bool) -> LoopWalker = match expr {
+  // One operand.
+  #unary(u) -> walker_push_expr(w, u.operand, in_nested_for),
+  #annotated(an) -> walker_push_expr(w, an.expr, in_nested_for),
+  #is(is_e) -> walker_push_expr(w, is_e.expr, in_nested_for),
+  #field(f) -> walker_push_expr(w, f.receiver, in_nested_for),
+  #safeField(f) -> walker_push_expr(w, f.receiver, in_nested_for),
+  #readFacet(rf) -> walker_push_expr(w, rf.receiver, in_nested_for),
+  // Two operands, left first.
+  #binary(b) -> walker_push_expr(walker_push_expr(w, b.lhs, in_nested_for), b.rhs, in_nested_for),
+  #infixCall(c) -> walker_push_expr(walker_push_expr(w, c.lhs, in_nested_for), c.rhs, in_nested_for),
+  #index(ix) -> walker_push_expr(walker_push_expr(w, ix.receiver, in_nested_for), ix.index, in_nested_for),
+  #range(r) -> {
+    w2 = walker_push_expr(w, r.start, in_nested_for);
+    match r.end { #none -> w2, hi -> walker_push_expr(w2, hi, in_nested_for) }
+  },
+  // Receiver, then argument values.
+  #call(c) -> walker_push_call_arg_values(
+    walker_push_expr(w, c.callee, in_nested_for),
+    c.args,
+    in_nested_for,
+  ),
+  #methodCall(m) -> walker_push_call_arg_values(
+    walker_push_expr(w, m.receiver, in_nested_for),
+    m.args,
+    in_nested_for,
+  ),
+  #withFacet(wf) -> walker_push_call_arg_values(
+    walker_push_expr(w, wf.base, in_nested_for),
+    wf.args,
+    in_nested_for,
+  ),
+  #without(wo) -> {
+    w2 = walker_push_expr(w, wo.base, in_nested_for);
+    match wo.args { #none -> w2, a -> walker_push_call_arg_values(w2, a, in_nested_for) }
+  },
+  // Item lists.
+  #tuple(items) -> walker_push_exprs(w, items, in_nested_for),
+  #array(items) -> walker_push_exprs(w, items, in_nested_for),
+  #parBool(pb) -> walker_push_exprs(w, pb.operands, in_nested_for),
+  #display(d) -> match d {
+    #set(items) -> walker_push_exprs(w, items, in_nested_for),
+    #map(entries) -> walker_push_map_entries(w, entries, in_nested_for),
+    // The empty display has no children and no control meaning.
+    #empty -> w,
+  },
+  #stringInterp(si) -> walker_push_interp_holes(w, si.parts, in_nested_for),
+  #record(fields) -> walker_push_record_values(w, fields, in_nested_for),
+  _other -> walker_push_control_expr_children(w, expr, in_nested_for),
+};
+
+/// Queues the key and value of every display-map entry.
+///
+/// Mirrors the `DisplayExpr::Map` arm of `LoopWalker::push_generic_expr_children`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [entries]: Key and value handles in source order.
+/// - [in_nested_for]: Nested-`for` flag passed down to the children.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_map_entries(
+  w: LoopWalker,
+  entries: [(ExprId, ExprId)],
+  in_nested_for: bool,
+) -> LoopWalker = loop i {
+  initial .cur = w;
+  while i < entries.len;
+  // Each entry queues its key before its value.
+  cur' = match entries[i] else #outOfBounds -> #none {
+    #none -> cur,
+    (k, v) -> walker_push_expr(walker_push_expr(cur, k, in_nested_for), v, in_nested_for),
+  };
+}.cur;
+
+/// Queues the expression of every hole of an interpolated string.
+///
+/// Mirrors the `Expr::StringInterp` arm of `LoopWalker::push_generic_expr_children`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [parts]: Literal and hole parts in source order.
+/// - [in_nested_for]: Nested-`for` flag passed down to the holes.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_interp_holes(w: LoopWalker, parts: [StringPart], in_nested_for: bool) -> LoopWalker = loop i {
+  initial .cur = w;
+  while i < parts.len;
+  // Literal parts have no children.
+  cur' = match parts[i] else #outOfBounds -> #none {
+    #none -> cur,
+    #literal(_lit) -> cur,
+    #hole(h) -> walker_push_expr(cur, h, in_nested_for),
+  };
+}.cur;
+
+/// Queues the value of every record field that has one.
+///
+/// Mirrors the `Expr::Record` arm of `LoopWalker::push_generic_expr_children`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [fields]: Record fields in source order.
+/// - [in_nested_for]: Nested-`for` flag passed down to the values.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_record_values(w: LoopWalker, fields: [RecordField], in_nested_for: bool) -> LoopWalker = loop i {
+  initial .cur = w;
+  while i < fields.len;
+  // A punned field `{x}` has no value expression.
+  cur' = match fields[i] else #outOfBounds -> #none {
+    #none -> cur,
+    f -> match f.value { #none -> cur, v -> walker_push_expr(cur, v, in_nested_for) },
+  };
+}.cur;
+
+/// Queues the children of `if`, `else`, `match` and `with` expressions.
+///
+/// Mirrors `LoopWalker::push_control_expr_children`; every other expression has no children to queue.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [expr]: Expression node.
+/// - [in_nested_for]: Nested-`for` flag passed down to the children.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_control_expr_children(w: LoopWalker, expr: Expr, in_nested_for: bool) -> LoopWalker = match expr {
+  #if(ie) -> {
+    // Condition, then branch, then the optional else branch.
+    w2 = walker_push_expr(walker_push_expr(w, ie.cond, in_nested_for), ie.then_branch, in_nested_for);
+    match ie.else_branch { #none -> w2, eb -> walker_push_expr(w2, eb, in_nested_for) }
+  },
+  #else(el) -> loop i {
+    // The guarded expression first, then each arm body.
+    initial .cur = walker_push_expr(w, el.expr, in_nested_for);
+    while i < el.arms.len;
+    cur' = match el.arms[i] else #outOfBounds -> #none {
+      #none -> cur,
+      arm -> walker_push_expr(cur, arm.body, in_nested_for),
+    };
+  }.cur,
+  #match(m) -> loop i {
+    // The scrutinee first, then each arm's optional guard and its body.
+    initial .cur = walker_push_expr(w, m.scrutinee, in_nested_for);
+    while i < m.arms.len;
+    cur' = match m.arms[i] else #outOfBounds -> #none {
+      #none -> cur,
+      arm -> walker_push_expr(
+        match arm.guard { #none -> cur, g -> walker_push_expr(cur, g, in_nested_for) },
+        arm.body,
+        in_nested_for,
+      ),
+    };
+  }.cur,
+  #with(wi) -> loop i {
+    // The base record first, then each update value.
+    initial .cur = walker_push_expr(w, wi.base, in_nested_for);
+    while i < wi.updates.len;
+    cur' = match wi.updates[i] else #outOfBounds -> #none {
+      #none -> cur,
+      u -> walker_push_expr(cur, u.value, in_nested_for),
+    };
+  }.cur,
+  _other -> w,
+};
+
+/// Returns the symbol of a bare name expression.
+///
+/// Mirrors `expr_name` in `gen_walk_expr.rs`.
+///
+/// ## Params
+/// - [arena]: Arena to read.
+/// - [id]: Expression to inspect.
+///
+/// ## Returns
+/// The name symbol, or `#none` when [id] is not a `#name`.
+expr_name(arena: AstArena, id: ExprId) -> SymId | #none = match arena_expr(arena, id) {
+  #name(sym) -> sym,
+  _other -> #none,
+};

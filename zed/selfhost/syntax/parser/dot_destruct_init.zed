@@ -1,0 +1,267 @@
+//! Dot-aware `initial` targets (`zed/selfhost/syntax/parser/dot_destruct_init.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/dot_destruct.rs
+//!
+//! Holds `parse_dot_init_target`, `parse_dot_init_ident`, and `consume_dot_initial_name_list` of
+//! `parser/dot_destruct.rs`. An `initial` target is `x: T`, `loop::facet[k].field`, `x[k]`, or a list of
+//! names `a, .b, c`, each optionally preceded by `.` to expose it. Every name the target declares is recorded
+//! in the enclosing loop frame through the `record_loop_init` hook. A list of `n` names is parsed in `O(n)`
+//! apart from the sub-parses of types and index keys.
+
+import intern.interner.{SymId, interner_intern, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.gen_keys.{InitTarget, InitTargetFrameBoundary, InitTargetIndexed, InitTargetTyped};
+
+import syntax.error_payload.{
+  SyntaxErrorDotOnStateUpdate,
+  SyntaxErrorDotWildcard,
+  SyntaxErrorWildcardInInitial,
+};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  bump,
+  current,
+  eat,
+  error_unexpected,
+  expect,
+  expect_ident,
+  peek,
+  peek_at,
+  push_error,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.dot_destruct_target.{eat_dot_span, span_is_some};
+
+/// Parses a dot-aware `initial` target such as `initial .x = e;` or `initial .a, b = e;`.
+///
+/// Mirrors `Parser::parse_dot_init_target`. A `.` before `_` is reported as `#dotWildcard`; the `_` is then
+/// handled by the name list, which reports it again as `#wildcardInInitial`, as in Rust.
+///
+/// ## Params
+/// - [p]: Parser state after `initial`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and `(target, exposed flags)`, or `#none` when no target name follows.
+parse_dot_init_target(p: Parser, h: ParseHooks) -> (Parser, (InitTarget, [bool]) | #none) {
+  (p1, first_dot) = eat_dot_span(p);
+  match peek(p1) {
+    #underscore -> {
+      p2 = match first_dot {
+        #none -> p1,
+        dot_span -> push_error(
+          p1,
+          #dotWildcard(SyntaxErrorDotWildcard(dot_span:, span: dot_span.merge(current(p1).span))),
+        ),
+      };
+      (p3, names, exposed) = consume_dot_initial_name_list(p2, h, false);
+      (p3, (#names(names), exposed))
+    },
+    #ident(first) -> parse_dot_init_ident(p1, h, first, first_dot),
+    _ -> (error_unexpected(p1, "`initial` target name", current(p1)), #none),
+  }
+}
+
+/// Parses an `initial` target that starts with a name, dispatching on the token after the name.
+///
+/// Mirrors `Parser::parse_dot_init_ident`. `x: T` is a typed target, `x::facet[k].f` a frame boundary (never
+/// exposed; a `.` before it is `#dotOnStateUpdate`), `x[k]` an indexed target, and anything else a name list.
+///
+/// ## Params
+/// - [p]: Parser state at the name.
+/// - [h]: Hook record.
+/// - [first]: Symbol of the name.
+/// - [first_dot]: Span of the `.` before the name, if any.
+///
+/// ## Returns
+/// The parser and `(target, exposed flags)`.
+parse_dot_init_ident(p: Parser, h: ParseHooks, first: SymId, first_dot: Span | #none) -> (
+  Parser,
+  (InitTarget, [bool]) | #none,
+) {
+  first_span = current(p).span;
+  record_loop_init = h.stmt.record_loop_init;
+  match peek_at(p, 1) {
+    #colon -> {
+      // Consume the name and the `:`.
+      (p1, _n) = bump(p);
+      (p2, _c) = bump(p1);
+      p3 = record_loop_init(p2, h, first, first_span);
+      parse_type = h.expr.parse_type;
+      (p4, ty) = parse_type(p3, h);
+      (p4, (#typed(InitTargetTyped(name: first, ty:)), [span_is_some(first_dot)]))
+    },
+    #colonColon -> init_frame_boundary(p, h, first, first_span, first_dot),
+    #lBracket -> {
+      (p1, _n) = bump(p);
+      p2 = record_loop_init(p1, h, first, first_span);
+      parse_index_keys_pub = h.stmt.parse_index_keys_pub;
+      (p3, keys) = parse_index_keys_pub(p2, h);
+      (p3, (#indexed(InitTargetIndexed(name: first, keys:)), [span_is_some(first_dot)]))
+    },
+    _ -> {
+      (p1, names, exposed) = consume_dot_initial_name_list(p, h, span_is_some(first_dot));
+      (p1, (#names(names), exposed))
+    },
+  }
+}
+
+/// Parses the frame-boundary target `loop::facet[k].field` of an `initial`.
+///
+/// Mirrors the `TokenKind::ColonColon` arm of `Parser::parse_dot_init_ident`. A missing facet name falls back
+/// to `frames`, a missing field name to `_`.
+///
+/// ## Params
+/// - [p]: Parser state at the loop name.
+/// - [h]: Hook record.
+/// - [first]: Symbol of the loop name.
+/// - [first_span]: Span of the loop name.
+/// - [first_dot]: Span of the `.` before the loop name, if any.
+///
+/// ## Returns
+/// The parser and `(#frameBoundary(..), [false])`.
+init_frame_boundary(p: Parser, h: ParseHooks, first: SymId, first_span: Span, first_dot: Span | #none) -> (
+  Parser,
+  (InitTarget, [bool]) | #none,
+) {
+  // A frame boundary is not a binding, so a `.` before it is an error.
+  p1 = match first_dot {
+    #none -> p,
+    dot_span -> {
+      name = interner_resolve(p.interner, first) else #none -> "_";
+      push_error(
+        p,
+        #dotOnStateUpdate(
+          SyntaxErrorDotOnStateUpdate(
+            dot_span:,
+            name:,
+            init_name_start: #none,
+            span: dot_span.merge(first_span),
+          ),
+        ),
+      )
+    },
+  };
+  // Consume the loop name and the `::`.
+  (p2, _n) = bump(p1);
+  (p3, _cc) = bump(p2);
+  (p4, facet_res) = expect_ident(p3, "facet name after `::`");
+  (p5, facet) = intern_or(p4, facet_res, "frames");
+  parse_required_index_keys_pub = h.stmt.parse_required_index_keys_pub;
+  (p6, keys) = parse_required_index_keys_pub(p5, h, "frame index `[...]`");
+  (p7, _dot) = expect(p6, #dot);
+  (p8, field_res) = expect_ident(p7, "field name after `.`");
+  (p9, field) = intern_or(p8, field_res, "_");
+  target = #frameBoundary(InitTargetFrameBoundary(loop_name: first, facet:, keys:, field:));
+  (p9, (target, [false]))
+}
+
+/// Returns the symbol of an expected identifier, or interns a fallback name.
+///
+/// Mirrors `match self.expect_ident(..) { Some((s, _)) => s, None => self.interner.intern(fallback) }`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [res]: Result of [expect_ident].
+/// - [fallback]: Name interned when [res] is `#none`.
+///
+/// ## Returns
+/// The parser (with the interner updated on fallback) and the symbol.
+intern_or(p: Parser, res: (SymId, Span) | #none, fallback: Utf8String) -> (Parser, SymId) = match res {
+  #none -> {
+    (it, sym) = interner_intern(p.interner, fallback);
+    (p with { interner = it }, sym)
+  },
+  (sym, _sp) -> (p, sym),
+};
+
+/// State of the name-list loop of [consume_dot_initial_name_list].
+///
+/// Mirrors the locals and the `&mut` arguments of `Parser::consume_dot_initial_name_list`.
+///
+/// ## Fields
+/// - [q]: Parser state.
+/// - [names]: Names parsed so far.
+/// - [exposed]: Exposure flag of each name.
+/// - [go]: Whether the loop continues.
+struct InitNames { q: Parser, names: [SymId], exposed: [bool], go: bool }
+
+/// Parses a comma-separated `initial` name list `a, .b, c`.
+///
+/// Mirrors `Parser::consume_dot_initial_name_list`. The first item takes no `.` of its own; it is exposed iff
+/// [first_exposed]. Each later item is exposed iff a `.` precedes it. Each name is recorded with the
+/// `record_loop_init` hook. A `_` is reported (`#dotWildcard` after a `.`, else `#wildcardInInitial`) and
+/// skipped. Any other token ends the list with `#unexpectedToken`; a missing `,` ends it silently.
+///
+/// ## Params
+/// - [p]: Parser state at the first item.
+/// - [h]: Hook record.
+/// - [first_exposed]: Whether the first item is exposed.
+///
+/// ## Returns
+/// The parser, the names, and their exposure flags.
+consume_dot_initial_name_list(p: Parser, h: ParseHooks, first_exposed: bool) -> (Parser, [SymId], [bool]) {
+  r = loop i {
+    initial .st: InitNames = InitNames(q: p, names: [], exposed: [], go: true);
+    while st.go;
+    st' = initial_name_item(st, h, i == 0, first_exposed);
+  };
+  (r.st.q, r.st.names, r.st.exposed)
+}
+
+/// Parses one item of an `initial` name list and the `,` after it.
+///
+/// Mirrors one iteration of the loop of `Parser::consume_dot_initial_name_list`.
+///
+/// ## Params
+/// - [st]: Loop state before the item.
+/// - [h]: Hook record.
+/// - [is_first]: Whether this is the first item (which takes no `.` of its own).
+/// - [first_exposed]: Whether the first item is exposed.
+///
+/// ## Returns
+/// The loop state after the item; `go` is `false` when the list ends.
+initial_name_item(st: InitNames, h: ParseHooks, is_first: bool, first_exposed: bool) -> InitNames {
+  (q1, dot_span) = if is_first then (st.q, #none) else eat_dot_span(st.q);
+  has_dot = span_is_some(dot_span);
+  is_exp = if st.names.len == 0 && st.exposed.len == 0 then first_exposed || has_dot else has_dot;
+  match peek(q1) {
+    #ident(sym) -> {
+      (q2, tok) = bump(q1);
+      record_loop_init = h.stmt.record_loop_init;
+      q3 = record_loop_init(q2, h, sym, tok.span);
+      initial_name_comma(st with { q = q3, names = st.names.push(sym), exposed = st.exposed.push(is_exp) })
+    },
+    #underscore -> {
+      span = current(q1).span;
+      // A `_` declares nothing; the error depends on whether a `.` preceded it.
+      q2 = match dot_span {
+        #none -> push_error(q1, #wildcardInInitial(SyntaxErrorWildcardInInitial(span:))),
+        ds -> push_error(q1, #dotWildcard(SyntaxErrorDotWildcard(dot_span: ds, span: ds.merge(span)))),
+      };
+      (q3, _w) = bump(q2);
+      initial_name_comma(st with { q = q3 })
+    },
+    _ -> st with { q = error_unexpected(q1, "variable name in `initial`", current(q1)), go = false },
+  }
+}
+
+/// Consumes the `,` after an `initial` list item, ending the list when it is absent.
+///
+/// Mirrors `if self.eat(TokenKind::Comma).is_none() { break; }`.
+///
+/// ## Params
+/// - [st]: Loop state after the item.
+///
+/// ## Returns
+/// The loop state after the optional `,`.
+initial_name_comma(st: InitNames) -> InitNames {
+  (q1, comma) = eat(st.q, #comma);
+  st with { q = q1, go = match comma { #none -> false, _c -> true } }
+}

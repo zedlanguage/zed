@@ -1,0 +1,386 @@
+//! Expression scanning of the nested-loop outer-update scanner.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/gen_dot.rs
+//!
+//! These are the `NestedLoopScanner` methods `scan_expr`, `scan_mut_method_call`, `push_other_expr_children`
+//! and `push_extra_expr_children`. A nested `loop` pushes its shadow entry, then a `#popShadow` item below
+//! its body, so the entry is dropped exactly when the body is finished. Lambdas are not entered. Each
+//! expression costs `$O(\text{children})$`.
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.expr.{Expr, ExprBlock, ForGen};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, StringPart};
+
+import syntax.ast.gen.{extract_mut_root_var};
+
+import syntax.ast.gen_dot_state.{
+  NestedLoopScanner,
+  collect_loop_initial_shadows,
+  scanner_is_shadowed,
+  scanner_push_call_args,
+  scanner_push_expr,
+  scanner_push_exprs,
+  scanner_push_opt,
+  scanner_push_shadow,
+  scanner_push_update,
+};
+
+import intern.sym_set.{sym_set_contains};
+
+import syntax.ast.ids.{ExprId};
+
+/// Scans one expression and queues its children.
+///
+/// Mirrors `NestedLoopScanner::scan_expr` up to the final reversal, which the caller does with
+/// `scanner_flush`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [id]: Expression handle.
+/// - [in_nested_loop]: Whether the expression is inside a nested `loop` body.
+///
+/// ## Returns
+/// The updated scanner; unchanged when [id] is missing.
+scanner_scan_expr(
+  s: NestedLoopScanner,
+  id: ExprId,
+  in_nested_loop: bool,
+) -> NestedLoopScanner = match arena_expr(s.arena, id) {
+  #none -> s,
+  expr -> {
+    span = match arena_expr_span(s.arena, id) { #none -> span_synthetic(), sp -> sp };
+    scanner_scan_expr_node(s, id, expr, span, in_nested_loop)
+  },
+};
+
+/// Scans one expression node whose span is known.
+///
+/// Mirrors the `match expr` in `NestedLoopScanner::scan_expr`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [id]: Expression handle.
+/// - [expr]: Expression node.
+/// - [span]: Expression span (synthetic when absent).
+/// - [n]: Whether the expression is inside a nested `loop` body.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_scan_expr_node(
+  s: NestedLoopScanner,
+  id: ExprId,
+  expr: Expr,
+  span: Span,
+  n: bool,
+) -> NestedLoopScanner = match expr {
+  #loop(lp) -> {
+    // Enter the nested loop: its `initial` names shadow outer variables until its body is done. The two items
+    // go straight onto the work stack so that the body is scanned before the shadow is dropped.
+    s2 = scanner_push_shadow(s, collect_loop_initial_shadows(s.arena, lp.body));
+    s2 with { work = s2.work.push(#popShadow).push(#expr((lp.body, true))) }
+  },
+  // Lambda bodies run in their own scope.
+  #lambda(_lam) -> s,
+  #block(b) -> scanner_scan_block(s, b, n),
+  #if(ie) -> scanner_push_opt(
+    scanner_push_expr(scanner_push_expr(s, ie.cond, n), ie.then_branch, n),
+    ie.else_branch,
+    n,
+  ),
+  #match(m) -> scanner_push_match_arms(scanner_push_expr(s, m.scrutinee, n), m.arms, n),
+  #for(fr) -> {
+    // A `for` body keeps the nested flag of the `for` itself.
+    s2 = scanner_push_for_iters(s, fr.gens, n);
+    scanner_push_expr(scanner_push_opt(s2, fr.guard, n), fr.body, n)
+  },
+  #mutMethodCall(m) -> scanner_scan_mut_method_call(s, id, m.receiver, m.args, span, n),
+  _other -> scanner_push_other_expr_children(s, expr, n),
+};
+
+/// Queues the statements and the tail of a block.
+///
+/// Mirrors the `Expr::Block` arm of `NestedLoopScanner::scan_expr`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [b]: Block payload.
+/// - [n]: Nested-loop flag passed down to the children.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_scan_block(s: NestedLoopScanner, b: ExprBlock, n: bool) -> NestedLoopScanner {
+  r = loop i {
+    initial .cur = s;
+    while i < b.stmts.len;
+    // Statements are queued as statement items with the same flag.
+    cur' = match b.stmts[i] else #outOfBounds -> #none {
+      #none -> cur,
+      sid -> cur with { pending = cur.pending.push(#stmt((sid, n))) },
+    };
+  };
+  scanner_push_opt(r.cur, b.tail, n)
+}
+
+/// Queues the optional guard and the body of every match arm.
+///
+/// Mirrors the arm loop of the `Expr::Match` case of `NestedLoopScanner::scan_expr`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [arms]: Match arms in source order.
+/// - [n]: Nested-loop flag passed down to the children.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_match_arms(s: NestedLoopScanner, arms: [MatchArm], n: bool) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < arms.len;
+  // Each arm queues its guard before its body.
+  cur' = match arms[i] else #outOfBounds -> #none {
+    #none -> cur,
+    arm -> scanner_push_expr(scanner_push_opt(cur, arm.guard, n), arm.body, n),
+  };
+}.cur;
+
+/// Queues the iterator of every generator clause.
+///
+/// Mirrors the generator loop of the `Expr::For` case of `NestedLoopScanner::scan_expr`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [gens]: Generator clauses in source order.
+/// - [n]: Nested-loop flag passed down to the iterators.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_for_iters(s: NestedLoopScanner, gens: [ForGen], n: bool) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < gens.len;
+  // Only the iterator expression is a child; binders are names.
+  cur' = match gens[i] else #outOfBounds -> #none { #none -> cur, g -> scanner_push_expr(cur, g.iter, n) };
+}.cur;
+
+/// Records a `*.` mutating call inside a nested loop whose root is an unshadowed outer variable, then queues
+/// the receiver and the argument values.
+///
+/// Mirrors `NestedLoopScanner::scan_mut_method_call`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [id]: Call expression handle.
+/// - [receiver]: Receiver expression.
+/// - [args]: Call arguments.
+/// - [span]: Call span.
+/// - [nested]: Whether the call is inside a nested `loop` body.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_scan_mut_method_call(
+  s: NestedLoopScanner,
+  id: ExprId,
+  receiver: ExprId,
+  args: [CallArg],
+  span: Span,
+  nested: bool,
+) -> NestedLoopScanner {
+  // The root lookup runs only inside a nested loop, as in Rust's short-circuit chain.
+  root = if nested then extract_mut_root_var(s.arena, receiver) else #none;
+  s2 = match root {
+    #none -> s,
+    r -> if sym_set_contains(s.outer_vars, r) && !scanner_is_shadowed(s, r) {
+      scanner_push_update(s, r, r, #mutMethodCall, span, (#none, id, false))
+    } else { s },
+  };
+  scanner_push_call_args(scanner_push_expr(s2, receiver, nested), args, nested)
+}
+
+/// Queues the operands of an expression without loop-specific meaning.
+///
+/// Mirrors `NestedLoopScanner::push_other_expr_children`; the remaining forms go to
+/// [scanner_push_extra_expr_children].
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [expr]: Expression node.
+/// - [n]: Nested-loop flag passed down to the operands.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_other_expr_children(
+  s: NestedLoopScanner,
+  expr: Expr,
+  n: bool,
+) -> NestedLoopScanner = match expr {
+  // One operand.
+  #unary(u) -> scanner_push_expr(s, u.operand, n),
+  #annotated(an) -> scanner_push_expr(s, an.expr, n),
+  #is(is_e) -> scanner_push_expr(s, is_e.expr, n),
+  #field(f) -> scanner_push_expr(s, f.receiver, n),
+  #safeField(f) -> scanner_push_expr(s, f.receiver, n),
+  #readFacet(rf) -> scanner_push_expr(s, rf.receiver, n),
+  // Two operands, left first.
+  #binary(b) -> scanner_push_expr(scanner_push_expr(s, b.lhs, n), b.rhs, n),
+  #infixCall(c) -> scanner_push_expr(scanner_push_expr(s, c.lhs, n), c.rhs, n),
+  #index(ix) -> scanner_push_expr(scanner_push_expr(s, ix.receiver, n), ix.index, n),
+  // Receiver, then argument values.
+  #call(c) -> scanner_push_call_args(scanner_push_expr(s, c.callee, n), c.args, n),
+  #methodCall(m) -> scanner_push_call_args(scanner_push_expr(s, m.receiver, n), m.args, n),
+  #withFacet(wf) -> scanner_push_call_args(scanner_push_expr(s, wf.base, n), wf.args, n),
+  #without(wo) -> {
+    s2 = scanner_push_expr(s, wo.base, n);
+    match wo.args { #none -> s2, a -> scanner_push_call_args(s2, a, n) }
+  },
+  #else(el) -> scanner_push_else_bodies(scanner_push_expr(s, el.expr, n), el.arms, n),
+  // Item lists.
+  #tuple(xs) -> scanner_push_exprs(s, xs, n),
+  #array(xs) -> scanner_push_exprs(s, xs, n),
+  #parBool(pb) -> scanner_push_exprs(s, pb.operands, n),
+  #display(d) -> match d {
+    #set(xs) -> scanner_push_exprs(s, xs, n),
+    _other -> scanner_push_extra_expr_children(s, expr, n),
+  },
+  _other -> scanner_push_extra_expr_children(s, expr, n),
+};
+
+/// Queues the body of every `else` arm.
+///
+/// Mirrors the arm loop of the `Expr::Else` case of `NestedLoopScanner::push_other_expr_children`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [arms]: Else arms in source order.
+/// - [n]: Nested-loop flag passed down to the bodies.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_else_bodies(s: NestedLoopScanner, arms: [ElseArm], n: bool) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < arms.len;
+  // Arm patterns hold no expressions; only bodies are queued.
+  cur' = match arms[i] else #outOfBounds -> #none {
+    #none -> cur,
+    arm -> scanner_push_expr(cur, arm.body, n),
+  };
+}.cur;
+
+/// Queues the children of ranges, interpolated strings, records, `with` updates and display maps.
+///
+/// Mirrors `NestedLoopScanner::push_extra_expr_children`; every other expression has no children.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [expr]: Expression node.
+/// - [n]: Nested-loop flag passed down to the children.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_extra_expr_children(
+  s: NestedLoopScanner,
+  expr: Expr,
+  n: bool,
+) -> NestedLoopScanner = match expr {
+  #range(r) -> scanner_push_opt(scanner_push_expr(s, r.start, n), r.end, n),
+  #stringInterp(si) -> scanner_push_interp_holes(s, si.parts, n),
+  #record(fields) -> scanner_push_record_values(s, fields, n),
+  #with(wi) -> scanner_push_update_values(scanner_push_expr(s, wi.base, n), wi.updates, n),
+  #display(d) -> match d { #map(entries) -> scanner_push_map_entries(s, entries, n), _other -> s },
+  _other -> s,
+};
+
+/// Queues the expression of every hole of an interpolated string.
+///
+/// Mirrors the `Expr::StringInterp` case of `NestedLoopScanner::push_extra_expr_children`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [parts]: Literal and hole parts in source order.
+/// - [n]: Nested-loop flag passed down to the holes.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_interp_holes(s: NestedLoopScanner, parts: [StringPart], n: bool) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < parts.len;
+  // Literal parts have no children.
+  cur' = match parts[i] else #outOfBounds -> #none {
+    #none -> cur,
+    #literal(_lit) -> cur,
+    #hole(h) -> scanner_push_expr(cur, h, n),
+  };
+}.cur;
+
+/// Queues the value of every record field that has one.
+///
+/// Mirrors the `Expr::Record` case of `NestedLoopScanner::push_extra_expr_children`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [fields]: Record fields in source order.
+/// - [n]: Nested-loop flag passed down to the values.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_record_values(
+  s: NestedLoopScanner,
+  fields: [RecordField],
+  n: bool,
+) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < fields.len;
+  // A punned field has no value expression.
+  cur' = match fields[i] else #outOfBounds -> #none { #none -> cur, f -> scanner_push_opt(cur, f.value, n) };
+}.cur;
+
+/// Queues the value of every `with` field update.
+///
+/// Mirrors the `Expr::With` case of `NestedLoopScanner::push_extra_expr_children`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [updates]: Field updates in source order.
+/// - [n]: Nested-loop flag passed down to the values.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_update_values(
+  s: NestedLoopScanner,
+  updates: [FieldUpdate],
+  n: bool,
+) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < updates.len;
+  // Update paths are names; only the values are expressions.
+  cur' = match updates[i] else #outOfBounds -> #none {
+    #none -> cur,
+    u -> scanner_push_expr(cur, u.value, n),
+  };
+}.cur;
+
+/// Queues the key and value of every display-map entry.
+///
+/// Mirrors the `DisplayExpr::Map` case of `NestedLoopScanner::push_extra_expr_children`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [entries]: Key and value handles in source order.
+/// - [n]: Nested-loop flag passed down to the children.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_map_entries(
+  s: NestedLoopScanner,
+  entries: [(ExprId, ExprId)],
+  n: bool,
+) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < entries.len;
+  // Each entry queues its key before its value.
+  cur' = match entries[i] else #outOfBounds -> #none {
+    #none -> cur,
+    (k, v) -> scanner_push_expr(scanner_push_expr(cur, k, n), v, n),
+  };
+}.cur;

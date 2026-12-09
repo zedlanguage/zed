@@ -1,0 +1,372 @@
+//! Push and binding statement parts, and function test tables (`zed/selfhost/syntax/parser/stmt_parts.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/stmt.rs
+//!
+//! Holds `parse_push_parts`, `parse_binding_parts`, and `parse_test_table` of `parser/stmt.rs`, and the small
+//! allocation and token-class helpers shared by `syntax.parser.stmt` and `syntax.parser.stmt_annot`. The
+//! block statement entry and the declaration parser reuse the two `*_parts` functions at the top level and in
+//! blocks; `top_level` picks declaration or statement synchronization after a missing `;`. Every function
+//! consumes each token once, so each is linear in the tokens it reads plus its callees.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.token.{Token, TokenKind, tok_describe};
+
+import syntax.ast.{arena_alloc_decl, arena_alloc_stmt};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+
+import syntax.ast.decl.{PushTarget, Stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.decl_item.{Decl, TestCase};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_ops.{BlockItem};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  enter_depth,
+  error_unexpected,
+  expect,
+  expect_close,
+  expect_ident,
+  leave_depth,
+  peek,
+  peek_at,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item, sync_to_decl, sync_to_delim_item, sync_to_stmt};
+
+import syntax.parser.stmt_lookahead.{is_binder_kind, is_let_sym};
+
+/// Allocates a statement node in the parser's arena.
+///
+/// Mirrors the Rust calls `self.arena.alloc_stmt(node, span)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Statement node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The parser with the extended arena, and the new handle.
+stmt_alloc(p: Parser, node: Stmt, span: Span) -> (Parser, StmtId) {
+  (arena, id) = arena_alloc_stmt(p.arena, node, span);
+  (p with { arena = arena }, id)
+}
+
+/// Allocates a declaration node in the parser's arena.
+///
+/// Mirrors the Rust calls `self.arena.alloc_decl(node, span)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Declaration node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The parser with the extended arena, and the new handle.
+stmt_alloc_decl(p: Parser, node: Decl, span: Span) -> (Parser, DeclId) {
+  (arena, id) = arena_alloc_decl(p.arena, node, span);
+  (p with { arena = arena }, id)
+}
+
+/// Wraps a statement handle as a block item.
+///
+/// Mirrors `BlockItem::Stmt(..)` around an allocation.
+///
+/// ## Params
+/// - [r]: Parser and statement handle.
+///
+/// ## Returns
+/// The parser and `#stmt(id)`.
+stmt_item(r: (Parser, StmtId)) -> (Parser, BlockItem) {
+  (p, id) = r;
+  (p, #stmt(id))
+}
+
+/// Reports whether [kind] is an annotation token `@name`.
+///
+/// Mirrors `matches!(self.peek(), TokenKind::Annot(_))`.
+///
+/// ## Params
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// `true` iff [kind] is `#annot`.
+is_annot_kind(kind: TokenKind) -> bool = match kind { #annot(_) -> true, _ -> false };
+
+/// Reports whether [kind] is a keyword that always starts a nested declaration.
+///
+/// Mirrors the `TokenKind::Kw(Keyword::Import | Struct | Type | Interface | Law | Proof)` test of
+/// `parse_block_item`; [with_local] adds `Keyword::Local` as in `parse_annotated_block_item`.
+///
+/// ## Params
+/// - [kind]: Token kind.
+/// - [with_local]: Whether `local` also counts.
+///
+/// ## Returns
+/// `true` iff [kind] is one of those keywords.
+is_decl_keyword(kind: TokenKind, with_local: bool) -> bool = match kind {
+  #kw(#import) -> true,
+  #kw(#struct) -> true,
+  #kw(#type) -> true,
+  #kw(#interface) -> true,
+  #kw(#law) -> true,
+  #kw(#proof) -> true,
+  #kw(#local) -> with_local,
+  _ -> false,
+};
+
+/// Reports whether an optional token is present.
+///
+/// Mirrors the Rust `Option<Token>::is_some` tests on `eat` and `expect` results.
+///
+/// ## Params
+/// - [t]: Token, or `#none`.
+///
+/// ## Returns
+/// `true` iff [t] is a token.
+stmt_has_tok(t: Token | #none) -> bool = match t { #none -> false, _tok -> true };
+
+/// Synchronizes after a missing `;` at the declaration or the statement level.
+///
+/// Mirrors the `if top_level { self.sync_to_decl() } else { self.sync_to_stmt() }` branches of
+/// `parse_push_parts` and `parse_binding_parts`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [top_level]: Whether the item is a top-level declaration.
+///
+/// ## Returns
+/// The parser at the next boundary.
+sync_after_missing_semi(p: Parser, top_level: bool) -> Parser = if top_level then sync_to_decl(
+  p,
+) else sync_to_stmt(p);
+
+/// Parses the target and value of a push statement `path[::port][key]... <- value;`.
+///
+/// Mirrors `Parser::parse_push_parts`. Each `[key]` is closed with `expect_close`; a missing `<-` or `;` is
+/// reported, and a missing `;` also synchronizes.
+///
+/// ## Params
+/// - [p]: Parser state at the first path segment.
+/// - [h]: Hook record (`parse_path`, `parse_expr`).
+/// - [top_level]: Whether the push is a top-level declaration.
+///
+/// ## Returns
+/// The parser, the push target, and the value expression.
+parse_push_parts(p: Parser, h: ParseHooks, top_level: bool) -> (Parser, PushTarget, ExprId) {
+  f_path = h.expr.parse_path;
+  (p1, path) = f_path(p, h);
+  // An optional `::port` names the output port.
+  (p2, cc) = eat(p1, #colonColon);
+  (p3, port) = if stmt_has_tok(cc) {
+    (pa, named) = expect_ident(p2, "port name");
+    port_sym: SymId | #none = match named { #none -> #none, (s, _sp) -> s };
+    (pa, port_sym)
+  } else { (p2, #none) };
+  // Each `[key]` adds one key expression.
+  f_expr = h.expr.parse_expr;
+  r = loop {
+    initial .q: Parser = p3;
+    initial .keys: [ExprId] = [];
+    while at(q, #lBracket);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q1_open = bump(q);
+    (q1, open) = q1_open;
+    q2_key = f_expr(q1, h);
+    (q2, key) = q2_key;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q3__close = expect_close(q2, "[", open.span, #rBracket);
+    (q3, _close) = q3__close;
+    q' = q3;
+    keys' = keys.push(key);
+  };
+  (p4, _arrow) = expect(r.q, #leftArrow);
+  (p5, value) = f_expr(p4, h);
+  (p6, semi) = expect(p5, #semi);
+  p7 = if stmt_has_tok(semi) then p6 else sync_after_missing_semi(p6, top_level);
+  (p7, PushTarget(path:, port:, keys: r.keys), value)
+}
+
+/// Parses the comma-separated binders of a binding: identifiers and `_`.
+///
+/// Mirrors the `loop` over binders in `Parser::parse_binding_parts`: a binder is consumed, then a `,`
+/// continues the list; any other token ends it.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser and the binders in source order (empty when no binder starts the list).
+parse_binder_list(p: Parser) -> (Parser, [BindTarget]) {
+  r = loop {
+    initial .q: Parser = p;
+    initial .targets: [BindTarget] = [];
+    initial .go: bool = true;
+    while go;
+    // Read one binder, or stop without consuming. Bind the tuple first: a destructuring call in a loop body
+    // runs once per binder.
+    q1_tgt = match peek(q) {
+      #ident(sym) -> {
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        qa__tok = bump(q);
+        (qa, _tok) = qa__tok;
+        (qa, #name(sym))
+      },
+      #underscore -> {
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        qa__tok = bump(q);
+        (qa, _tok) = qa__tok;
+        (qa, #wild)
+      },
+      _ -> (q, #none),
+    };
+    (q1, tgt) = q1_tgt;
+    match tgt {
+      #none -> {
+        go' = false;
+      },
+      t -> {
+        // A `,` after the binder keeps the list open. Bind the tuple first: a destructuring call in a loop
+        // body runs once per binder.
+        q2_comma = eat(q1, #comma);
+        (q2, comma) = q2_comma;
+        q' = q2;
+        targets' = targets.push(t);
+        go' = stmt_has_tok(comma);
+      },
+    };
+  };
+  (r.q, r.targets)
+}
+
+/// Parses the binders, optional type, and value of a binding `[let] a, b: T = value;`.
+///
+/// Mirrors `Parser::parse_binding_parts`. A type annotation is read only for a single binder. A missing `;`
+/// is reported and synchronized unless [allow_omit_semi] holds and the cursor is at `}`.
+///
+/// ## Params
+/// - [p]: Parser state at the binding.
+/// - [h]: Hook record (`parse_type`, `parse_expr`).
+/// - [top_level]: Whether the binding is a top-level declaration.
+/// - [allow_omit_semi]: Whether the binding may end directly before `}`.
+///
+/// ## Returns
+/// The parser, the binders, the optional type, and the value expression.
+parse_binding_parts(p: Parser, h: ParseHooks, top_level: bool, allow_omit_semi: bool) -> (
+  Parser,
+  [BindTarget],
+  TypeId | #none,
+  ExprId,
+) {
+  // The contextual `let` prefix is consumed only when a binder follows it.
+  has_let = match peek(p) { #ident(sym) -> is_let_sym(p, sym) && is_binder_kind(peek_at(p, 1)), _ -> false };
+  p1 = if has_let {
+    (pa, _tok) = bump(p);
+    pa
+  } else { p };
+  (p2, targets) = parse_binder_list(p1);
+  // `: Type` is part of the binding only after a single binder.
+  (p3, ty) = if targets.len == 1 && at(p2, #colon) {
+    (pa, _colon) = bump(p2);
+    f_type = h.expr.parse_type;
+    (pb, t) = f_type(pa, h);
+    ty_some: TypeId | #none = t;
+    (pb, ty_some)
+  } else { (p2, #none) };
+  (p4, _eq) = expect(p3, #eq);
+  f_expr = h.expr.parse_expr;
+  (p5, value) = f_expr(p4, h);
+  (p6, semi) = eat(p5, #semi);
+  // The error names `;`; synchronization depends on the level.
+  p7 = if stmt_has_tok(semi) || allow_omit_semi && at(p6, #rBrace) { p6 } else {
+    pe = error_unexpected(p6, tok_describe(#semi), current(p6));
+    sync_after_missing_semi(pe, top_level)
+  };
+  (p7, targets, ty, value)
+}
+
+/// Parses one `input -> expected` case of a test table and the separator after it.
+///
+/// Mirrors one iteration of the `while` loop of `Parser::parse_test_table`. A case without `->` records an
+/// error (when the case reported none yet) and synchronizes to the next item.
+///
+/// ## Params
+/// - [p]: Parser state at the case.
+/// - [h]: Hook record (`parse_expr12`).
+/// - [cases]: Cases parsed so far.
+///
+/// ## Returns
+/// The parser, the cases, and `true` when the table continues.
+parse_test_case(p: Parser, h: ParseHooks, cases: [TestCase]) -> (Parser, [TestCase], bool) {
+  err_before = p.errors.len;
+  c_start = current(p).span;
+  f_e12 = h.expr.parse_expr12;
+  (p1, input) = f_e12(p, h, false);
+  (p2, arrow) = eat(p1, #arrow);
+  if !stmt_has_tok(arrow) {
+    // Only the first error of a case is reported.
+    p3 = if p2.errors.len == err_before then error_unexpected(p2, "`->`", current(p2)) else p2;
+    (p4, cont) = sync_to_delim_item(p3, #rBrace);
+    (p4, cases, cont)
+  } else {
+    (p3, expected) = f_e12(p2, h, false);
+    span: Span = c_start.merge(prev_span(p3));
+    (p4, cont) = finish_delim_item(p3, #rBrace, err_before, "`,` or `}`");
+    (p4, cases.push(TestCase(input:, expected:, span:)), cont)
+  }
+}
+
+/// Parses a `test { input -> expected, ... }` table after a function body.
+///
+/// Mirrors `Parser::parse_test_table`. The `test` word is consumed first. A missing `{` or a failed depth
+/// check gives an empty table; otherwise cases are read until `}` and the table is closed with
+/// `expect_close`.
+///
+/// ## Params
+/// - [p]: Parser state at the `test` word.
+/// - [h]: Hook record (`parse_expr12`).
+///
+/// ## Returns
+/// The parser and the test cases in source order.
+parse_test_table(p: Parser, h: ParseHooks) -> (Parser, [TestCase]) {
+  (p1, _test) = bump(p);
+  (p2, open) = expect(p1, #lBrace);
+  match open {
+    #none -> (p2, []),
+    open_tok -> {
+      (p3, entered) = enter_depth(p2);
+      if !entered { (p3, []) } else {
+        // Read cases until `}`, end of input, or a separator failure.
+        r = loop {
+          initial .q: Parser = p3;
+          initial .cases: [TestCase] = [];
+          initial .go: bool = true;
+          while go && !at(q, #rBrace) && !at_eof(q);
+          // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+          q2_cases2_cont = parse_test_case(q, h, cases);
+          (q2, cases2, cont) = q2_cases2_cont;
+          q' = q2;
+          cases' = cases2;
+          go' = cont;
+        };
+        (p4, _close) = expect_close(r.q, "{", open_tok.span, #rBrace);
+        (leave_depth(p4), r.cases)
+      }
+    },
+  }
+}

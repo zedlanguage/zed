@@ -1,0 +1,443 @@
+//! Structural equality of the side tables attached to type nodes: tuple and payload flags, arrow domain
+//! bounds, array shapes, facets, bounds, matching grammars and refinements.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq/ty_pat.rs
+//!
+//! This file holds the first half of `ty_pat.rs`: `check_ty_side_tables`, `check_ty_refinements`,
+//! `bracket_item_eq` and `measure_constraint_eq`. The node comparisons `step_ty` and `step_pat` are in
+//! `ty_pat.zed`, which imports [ctx_check_ty_side_tables] from here; the split keeps both files under the
+//! line limit.
+//!
+//! As in Rust, the array shape, facet and bound tables are all compared (and their child pairs pushed) before
+//! the results are combined. Each helper is linear in the lengths of the lists it compares.
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+import syntax.ast.side.{
+  arena_array_type_dims,
+  arena_arrow_domain_upper,
+  arena_is_any_payload_atom,
+  arena_is_any_tuple_type,
+  arena_type_bounds,
+  arena_type_facets,
+  arena_type_matching_grammar,
+};
+
+import syntax.ast.ty_pat.{ShapeDim, TypeBound, TypeFacet};
+
+import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
+
+import syntax.ast.ty_pat_refine.{BracketRefineItem, MeasureConstraint, TypeWhereRefine};
+
+import syntax.ast_eq.ctx.{
+  EqCtx,
+  EqTask,
+  ctx_opt_sym_eq,
+  ctx_push_call_args_plain,
+  ctx_push_opt_expr,
+  ctx_push_opt_ty,
+  ctx_sym_eq,
+};
+
+/// Compares the array shape tables of two type nodes.
+///
+/// Mirrors the `dims_ok` match of `EqCtx::check_ty_side_tables`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [s1]: Shape of the first arena, if attached.
+/// - [s2]: Shape of the second arena, if attached.
+///
+/// ## Returns
+/// The updated stack and `true` iff both are absent, or both are present with equal lengths and every
+/// dimension pair has equal names and both-present-or-both-absent extents.
+local ctx_push_shape_dims(c: EqCtx, w: [EqTask], s1: [ShapeDim] | #none, s2: [ShapeDim] | #none) -> (
+  [EqTask],
+  bool,
+) = match s1 {
+  #none -> match s2 { #none -> (w, true), _ -> (w, false) },
+  d1 -> match s2 {
+    #none -> (w, false),
+    d2 -> {
+      r = loop i {
+        // `work` threads the stack; `ok` stops the scan at the first unequal pair, as `Iterator::all` does.
+        initial .work = w;
+        initial .ok = d1.len == d2.len;
+        while ok && i < d1.len;
+        (work', ok') = match d1[i] else #outOfBounds -> #none {
+          #none -> (work, false),
+          x -> match d2[i] else #outOfBounds -> #none {
+            #none -> (work, false),
+            // The extent pair is pushed only when the names match.
+            y -> if ctx_opt_sym_eq(c, x.name, y.name) then ctx_push_opt_expr(work, x.extent, y.extent) else (
+              work,
+              false,
+            ),
+          },
+        };
+      };
+      (r.work, r.ok)
+    },
+  },
+};
+
+/// Compares the facet tables of two type nodes.
+///
+/// Mirrors the `facets_ok` match of `EqCtx::check_ty_side_tables`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [s1]: Facets of the first arena, if attached.
+/// - [s2]: Facets of the second arena, if attached.
+///
+/// ## Returns
+/// The updated stack and `true` iff both are absent, or both are present with equal lengths and every facet
+/// pair has equal names and matching arguments.
+local ctx_push_type_facets(c: EqCtx, w: [EqTask], s1: [TypeFacet] | #none, s2: [TypeFacet] | #none) -> (
+  [EqTask],
+  bool,
+) = match s1 {
+  #none -> match s2 { #none -> (w, true), _ -> (w, false) },
+  f1 -> match s2 {
+    #none -> (w, false),
+    f2 -> {
+      r = loop i {
+        // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+        initial .work = w;
+        initial .ok = f1.len == f2.len;
+        while ok && i < f1.len;
+        (work', ok') = match f1[i] else #outOfBounds -> #none {
+          #none -> (work, false),
+          x -> match f2[i] else #outOfBounds -> #none {
+            #none -> (work, false),
+            // The arguments are compared only when the facet names match.
+            y -> if ctx_sym_eq(c, x.facet, y.facet) then ctx_push_call_args_plain(
+              c,
+              work,
+              x.args,
+              y.args,
+            ) else (work, false),
+          },
+        };
+      };
+      (r.work, r.ok)
+    },
+  },
+};
+
+/// Compares the bound tables of two type nodes.
+///
+/// Mirrors the `bounds_ok` match of `EqCtx::check_ty_side_tables`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [s1]: Bounds of the first arena, if attached.
+/// - [s2]: Bounds of the second arena, if attached.
+///
+/// ## Returns
+/// The updated stack and `true` iff both are absent, or both are present with equal lengths and every bound
+/// pair has equal names.
+local ctx_push_type_bounds(c: EqCtx, w: [EqTask], s1: [TypeBound] | #none, s2: [TypeBound] | #none) -> (
+  [EqTask],
+  bool,
+) = match s1 {
+  #none -> match s2 { #none -> (w, true), _ -> (w, false) },
+  b1 -> match s2 {
+    #none -> (w, false),
+    b2 -> {
+      r = loop i {
+        // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+        initial .work = w;
+        initial .ok = b1.len == b2.len;
+        while ok && i < b1.len;
+        (work', ok') = match b1[i] else #outOfBounds -> #none {
+          #none -> (work, false),
+          x -> match b2[i] else #outOfBounds -> #none {
+            #none -> (work, false),
+            // The bound type pair is pushed before the names are compared.
+            y -> (work.push(#type((x.bound, y.bound))), ctx_sym_eq(c, x.name, y.name)),
+          },
+        };
+      };
+      (r.work, r.ok)
+    },
+  },
+};
+
+/// Compares the side tables of two type nodes.
+///
+/// Mirrors `EqCtx::check_ty_side_tables`. The tuple and payload flags and the arrow domain bound return
+/// early; the shape, facet and bound tables and the matching grammar are then all compared before the results
+/// are combined, and the refinements run last, only when everything else matched.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [t1]: Type of the first arena.
+/// - [t2]: Type of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff every side table matches.
+ctx_check_ty_side_tables(c: EqCtx, w: [EqTask], t1: TypeId, t2: TypeId) -> ([EqTask], bool) {
+  flags_ok = arena_is_any_tuple_type(c.a, t1) == arena_is_any_tuple_type(c.b, t2)
+    && arena_is_any_payload_atom(c.a, t1) == arena_is_any_payload_atom(c.b, t2);
+  // The arrow domain bound is compared only when the flags match, as the Rust early return requires.
+  (w1, upper_ok) = if flags_ok then ctx_push_opt_ty(
+    w,
+    arena_arrow_domain_upper(c.a, t1),
+    arena_arrow_domain_upper(c.b, t2),
+  ) else (w, false);
+  if upper_ok then ctx_check_ty_tables(c, w1, t1, t2) else (w1, false)
+}
+
+/// Compares the shape, facet, bound, grammar and refinement tables of two type nodes.
+///
+/// Mirrors the part of `EqCtx::check_ty_side_tables` after the early returns. The shape, facet and bound
+/// tables and the matching grammar are all compared, in the Rust order, before the results are combined; the
+/// refinements run only when all four matched.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [t1]: Type of the first arena.
+/// - [t2]: Type of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff every table matches.
+local ctx_check_ty_tables(c: EqCtx, w: [EqTask], t1: TypeId, t2: TypeId) -> ([EqTask], bool) {
+  (w2, dims_ok) = ctx_push_shape_dims(c, w, arena_array_type_dims(c.a, t1), arena_array_type_dims(c.b, t2));
+  (w3, facets_ok) = ctx_push_type_facets(c, w2, arena_type_facets(c.a, t1), arena_type_facets(c.b, t2));
+  (w4, bounds_ok) = ctx_push_type_bounds(c, w3, arena_type_bounds(c.a, t1), arena_type_bounds(c.b, t2));
+  grammar_ok = ctx_opt_sym_eq(c, arena_type_matching_grammar(c.a, t1), arena_type_matching_grammar(c.b, t2));
+  // The refinements run last, only when everything else matched.
+  if dims_ok && facets_ok && bounds_ok && grammar_ok then ctx_check_ty_refinements(c, w4, t1, t2) else (
+    w4,
+    false,
+  )
+}
+
+/// Compares the bracket refinement groups of two type nodes.
+///
+/// Mirrors the `brackets_ok` match of `EqCtx::check_ty_refinements`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [s1]: Groups of the first arena, if attached.
+/// - [s2]: Groups of the second arena, if attached.
+///
+/// ## Returns
+/// The updated stack and `true` iff both are absent, or both are present with equal group counts, equal group
+/// lengths and matching items.
+local ctx_push_bracket_groups(
+  c: EqCtx,
+  w: [EqTask],
+  s1: [[BracketRefineItem]] | #none,
+  s2: [[BracketRefineItem]] | #none,
+) -> ([EqTask], bool) = match s1 {
+  #none -> match s2 { #none -> (w, true), _ -> (w, false) },
+  g1 -> match s2 {
+    #none -> (w, false),
+    g2 -> {
+      r = loop i {
+        // `work` threads the stack; `ok` stops the scan at the first unequal group.
+        initial .work = w;
+        initial .ok = g1.len == g2.len;
+        while ok && i < g1.len;
+        (work', ok') = match g1[i] else #outOfBounds -> #none {
+          #none -> (work, false),
+          x -> match g2[i] else #outOfBounds -> #none {
+            #none -> (work, false),
+            y -> ctx_push_bracket_items(c, work, x, y),
+          },
+        };
+      };
+      (r.work, r.ok)
+    },
+  },
+};
+
+/// Compares the items of one bracket refinement group pair.
+///
+/// Mirrors the inner `x.len() == y.len() && x.iter().zip(y).all(..)` of `EqCtx::check_ty_refinements`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [x]: Items of the first arena.
+/// - [y]: Items of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every item pair matches.
+local ctx_push_bracket_items(c: EqCtx, w: [EqTask], x: [BracketRefineItem], y: [BracketRefineItem]) -> (
+  [EqTask],
+  bool,
+) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal item.
+    initial .work = w;
+    initial .ok = x.len == y.len;
+    while ok && i < x.len;
+    (work', ok') = match x[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      u -> match y[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        v -> ctx_bracket_item_eq(c, work, u, v),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares the `where` refinements of two type nodes.
+///
+/// Mirrors the `where_ok` match of `EqCtx::check_ty_refinements`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [s1]: Refinements of the first arena, if attached.
+/// - [s2]: Refinements of the second arena, if attached.
+///
+/// ## Returns
+/// The updated stack and `true` iff both are absent, or both are present with equal lengths and every pair
+/// has equal optional binders.
+local ctx_push_where_refines(
+  c: EqCtx,
+  w: [EqTask],
+  s1: [TypeWhereRefine] | #none,
+  s2: [TypeWhereRefine] | #none,
+) -> ([EqTask], bool) = match s1 {
+  #none -> match s2 { #none -> (w, true), _ -> (w, false) },
+  w1 -> match s2 {
+    #none -> (w, false),
+    w2 -> {
+      r = loop i {
+        // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+        initial .work = w;
+        initial .ok = w1.len == w2.len;
+        while ok && i < w1.len;
+        (work', ok') = match w1[i] else #outOfBounds -> #none {
+          #none -> (work, false),
+          x -> match w2[i] else #outOfBounds -> #none {
+            #none -> (work, false),
+            // The predicate pair is pushed before the binders are compared.
+            y -> (work.push(#expr((x.pred, y.pred))), ctx_opt_sym_eq(c, x.binder, y.binder)),
+          },
+        };
+      };
+      (r.work, r.ok)
+    },
+  },
+};
+
+/// Compares the bracket and `where` refinements of two type nodes.
+///
+/// Mirrors `EqCtx::check_ty_refinements`. Both kinds are compared before the results are combined.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [t1]: Type of the first arena.
+/// - [t2]: Type of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff both kinds of refinement match.
+local ctx_check_ty_refinements(c: EqCtx, w: [EqTask], t1: TypeId, t2: TypeId) -> ([EqTask], bool) {
+  (w1, brackets_ok) = ctx_push_bracket_groups(
+    c,
+    w,
+    arena_type_bracket_refines(c.a, t1),
+    arena_type_bracket_refines(c.b, t2),
+  );
+  (w2, where_ok) = ctx_push_where_refines(
+    c,
+    w1,
+    arena_type_where_refines(c.a, t1),
+    arena_type_where_refines(c.b, t2),
+  );
+  (w2, brackets_ok && where_ok)
+}
+
+/// Compares one bracket refinement item pair.
+///
+/// Mirrors `EqCtx::bracket_item_eq`. Spans are ignored.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [a]: Item of the first arena.
+/// - [b]: Item of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff both items have the same variant and matching contents.
+local ctx_bracket_item_eq(c: EqCtx, w: [EqTask], a: BracketRefineItem, b: BracketRefineItem) -> (
+  [EqTask],
+  bool,
+) = match (a, b) {
+  // The right-hand side pair is pushed before the operator and binder are compared.
+  (#cmp(x), #cmp(y)) -> (
+    w.push(#expr((x.rhs, y.rhs))),
+    x.op == y.op && ctx_opt_sym_eq(c, x.binder, y.binder),
+  ),
+  (#floatClass(x), #floatClass(y)) -> (w, x.class == y.class),
+  (#measure(x), #measure(y)) -> if x.measure == y.measure then ctx_measure_constraint_eq(
+    w,
+    x.constraint,
+    y.constraint,
+  ) else (w, false),
+  (#range(x), #range(y)) -> ctx_push_range_bounds(w, x.kind == y.kind, x.low, y.low, x.high, y.high),
+  (#unknownWord(x), #unknownWord(y)) -> (w, ctx_sym_eq(c, x.name, y.name)),
+  _ -> (w, false),
+};
+
+/// Compares the bounds of two refinement ranges after their kinds.
+///
+/// Mirrors `k1 == k2 && self.push_opt_expr(l1, l2) && self.push_opt_expr(h1, h2)`, shared by the range arms
+/// of `EqCtx::bracket_item_eq` and `EqCtx::measure_constraint_eq`.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [kind_ok]: Whether the range kinds are equal.
+/// - [l1]: Low bound of the first arena.
+/// - [l2]: Low bound of the second arena.
+/// - [h1]: High bound of the first arena.
+/// - [h2]: High bound of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff [kind_ok] holds and each bound pair is both present or both absent.
+local ctx_push_range_bounds(
+  w: [EqTask],
+  kind_ok: bool,
+  l1: ExprId | #none,
+  l2: ExprId | #none,
+  h1: ExprId | #none,
+  h2: ExprId | #none,
+) -> ([EqTask], bool) {
+  // Each bound runs only when everything before it matched.
+  (w1, low_ok) = if kind_ok then ctx_push_opt_expr(w, l1, l2) else (w, false);
+  if low_ok then ctx_push_opt_expr(w1, h1, h2) else (w1, false)
+}
+
+/// Compares one measure constraint pair.
+///
+/// Mirrors `EqCtx::measure_constraint_eq`. The Rust method takes `self` only to push; it reads no names.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [a]: Constraint of the first arena.
+/// - [b]: Constraint of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff both constraints have the same variant and matching contents.
+local ctx_measure_constraint_eq(w: [EqTask], a: MeasureConstraint, b: MeasureConstraint) -> (
+  [EqTask],
+  bool,
+) = match (a, b) {
+  (#range(x), #range(y)) -> ctx_push_range_bounds(w, x.kind == y.kind, x.low, y.low, x.high, y.high),
+  (#cmp(x), #cmp(y)) -> (w.push(#expr((x.rhs, y.rhs))), x.op == y.op),
+  _ -> (w, false),
+};

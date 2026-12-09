@@ -1,0 +1,53 @@
+//! Struct law records and the side tables for callable proof trailers and struct laws.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/spec_meta.rs
+//!
+//! The arena methods of `spec_meta.rs` live in `syntax.ast.spec_meta_arena`. Rust keeps the tables as sorted
+//! vectors; Zed keeps them as maps keyed by declaration handle.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Algebraic law entry nested inside a `struct` declaration.
+///
+/// Mirrors `zed_syntax::StructLaw`.
+///
+/// ## Fields
+/// - [insert_before]: Index into the struct fields before which this law appeared in source order.
+/// - [name]: Law name.
+/// - [params]: Quantified law parameters.
+/// - [body]: Boolean law predicate expression.
+/// - [span]: Span covering the law entry.
+struct StructLaw { insert_before: int, name: SymId, params: [Param], body: ExprId, span: Span }
+
+/// Arena side tables for erased parameters, callable proof trailers and struct laws.
+///
+/// Mirrors `SpecMetaTables` (module-private in Rust). Rust keeps `erased_params` as `BTreeSet<Span>`; Zed
+/// stores each span as `(file.raw, start.raw, end.raw)` because record keys are not comparable in `Set`.
+///
+/// ## Fields
+/// - [erased_params]: `(file, start, end)` tuples of `@erased` parameters restricted to specifications.
+/// - [decl_proofs]: Non-empty `proof { ... }` trailer lists keyed by callable declaration.
+/// - [struct_laws]: Non-empty law lists keyed by struct declaration.
+struct SpecMetaTables {
+  erased_params: Set((int, int, int)),
+  decl_proofs: Map(DeclId, [ExprId]),
+  struct_laws: Map(DeclId, [StructLaw]),
+}
+
+/// Creates empty specification side tables.
+///
+/// Mirrors `SpecMetaTables::new`.
+///
+/// ## Returns
+/// A [SpecMetaTables] with empty sets and maps.
+spec_meta_tables_new() -> SpecMetaTables = SpecMetaTables(
+  erased_params: Set(),
+  decl_proofs: Map(),
+  struct_laws: Map(),
+);

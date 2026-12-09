@@ -1,0 +1,381 @@
+//! Record, set, and map display literals and `{ ... }` blocks
+//! (`zed/selfhost/syntax/parser/display_items.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/display.rs
+//!
+//! Second part of the `display.rs` port: the record-display lookahead and the parsers for record displays
+//! `{ x: 1 }`, set and map displays `{}`, `{ 1, 2 }`, `{ k -> v }`, and statement blocks. The brace
+//! classification that chooses among them is in `syntax.parser.display`. Bracket groups are skipped in `O(1)`
+//! through the bracket table, so each lookahead is linear in the tokens it inspects, and each parser loop
+//! consumes at least one token per round.
+
+import span.types.{Span};
+
+import syntax.error_payload.{SyntaxErrorMixedDisplayEntries};
+
+import syntax.ast.{arena_alloc_expr};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import syntax.ast.expr.{ExprBlock};
+
+import syntax.ast.expr_ops.{RecordField};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  enter_depth,
+  expect,
+  expect_close,
+  expect_ident,
+  find_matching_paren,
+  leave_depth,
+  peek,
+  peek_at,
+  prev_span,
+  push_error,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
+
+import syntax.parser.display_lookahead.{ScanStatus, kind_at};
+
+import syntax.token_eq.{tok_kind_eq};
+
+/// Classifies token [j] for the record-display lookahead.
+///
+/// Mirrors one round of the scanning loop of `Parser::looks_like_record_display`. A `}` or `,` before any `=`
+/// or `;` means a record display; an unmatched bracket means not one.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [j]: Token index to inspect.
+///
+/// ## Returns
+/// The next index and the scan status.
+record_scan_step(p: Parser, j: int) -> (int, ScanStatus) = match kind_at(p, j) {
+  #none -> (j, #no),
+  #lParen -> record_scan_skip_group(p, j),
+  #lBracket -> record_scan_skip_group(p, j),
+  #lBrace -> record_scan_skip_group(p, j),
+  #rBrace -> (j, #yes),
+  #comma -> (j, #yes),
+  #eq -> (j, #no),
+  #semi -> (j, #no),
+  #eof -> (j, #no),
+  _ -> (j + 1, #cont),
+};
+
+/// Skips the bracket group opened at [j] during the record-display lookahead.
+///
+/// Mirrors the bracket arm of `Parser::looks_like_record_display`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [j]: Token index of the opening bracket.
+///
+/// ## Returns
+/// The index after the group and `#cont`, or `#no` for an unmatched bracket.
+record_scan_skip_group(p: Parser, j: int) -> (int, ScanStatus) = match find_matching_paren(p, j) {
+  #none -> (j, #no),
+  close -> (close + 1, #cont),
+};
+
+/// Reports whether the `{` at the cursor starts a record display `{ name: ... }`.
+///
+/// Mirrors `Parser::looks_like_record_display`. The brace must be followed by `name :`; the scan then looks
+/// for a `}` or `,` before an `=` or `;`.
+///
+/// ## Params
+/// - [p]: Parser state at `{`.
+///
+/// ## Returns
+/// `true` for a record display.
+looks_like_record_display(p: Parser) -> bool {
+  is_field_head = match peek_at(p, 1) { #ident(_) -> tok_kind_eq(peek_at(p, 2), #colon), _ -> false };
+  if !is_field_head { false } else {
+    r = loop {
+      initial .j: int = p.pos + 3;
+      initial .status: ScanStatus = #cont;
+      while status == #cont;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      j2_s2 = record_scan_step(p, j);
+      (j2, s2) = j2_s2;
+      j' = j2;
+      status' = s2;
+    };
+    r.status == #yes
+  }
+}
+
+/// Parses a record display `{ name: value, name, ... }`.
+///
+/// Mirrors `Parser::parse_record_display`. The cursor is at `{`. A field whose name or `:` is missing is
+/// skipped to the next list item. A field with no value before `,` or `}` is a shorthand field.
+///
+/// ## Params
+/// - [p]: Parser state at `{`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the `#record` expression.
+parse_record_display(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  // Consume `{`; its span starts the record.
+  (p1, open) = bump(p);
+  start = open.span;
+  r = loop {
+    initial .q: Parser = p1;
+    initial .fields: [RecordField] = [];
+    initial .go: bool = true;
+    while go && !at(q, #rBrace) && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_f2_more = record_field_step(q, h, fields);
+    (q2, f2, more) = q2_f2_more;
+    q' = q2;
+    fields' = f2;
+    go' = more;
+  };
+  (p2, _close) = expect_close(r.q, "{", start, #rBrace);
+  (a, id) = arena_alloc_expr(p2.arena, #record(r.fields), start.merge(prev_span(p2)));
+  (p2 with { arena = a }, id)
+}
+
+/// Parses one record-display field and the separator after it.
+///
+/// Mirrors one iteration of the `Parser::parse_record_display` loop.
+///
+/// ## Params
+/// - [p]: Parser state at the field start.
+/// - [h]: Hook record.
+/// - [fields]: Fields parsed so far.
+///
+/// ## Returns
+/// The parser, the updated fields, and `true` when the loop continues.
+record_field_step(p: Parser, h: ParseHooks, fields: [RecordField]) -> (Parser, [RecordField], bool) {
+  err_before = p.errors.len;
+  f_start = current(p).span;
+  (p1, name_tok) = expect_ident(p, "record field name");
+  match name_tok {
+    #none -> {
+      (p2, more) = sync_to_delim_item(p1, #rBrace);
+      (p2, fields, more)
+    },
+    (name, _name_span) -> {
+      (p2, colon) = expect(p1, #colon);
+      match colon {
+        #none -> {
+          (p3, more) = sync_to_delim_item(p2, #rBrace);
+          (p3, fields, more)
+        },
+        _tok -> {
+          // A field with no value before `,` or `}` is the shorthand `{ x }` form.
+          (p3, value) = match peek(p2) {
+            #comma -> (p2, #none),
+            #rBrace -> (p2, #none),
+            _ -> {
+              f_expr = h.expr.parse_expr;
+              f_expr(p2, h)
+            },
+          };
+          span = f_start.merge(prev_span(p3));
+          (p4, more) = finish_delim_item(p3, #rBrace, err_before, "`,` or `}`");
+          (p4, fields.push(RecordField(name:, value:, span:)), more)
+        },
+      }
+    },
+  }
+}
+
+/// Parses a set or map display `{}`, `{ a, b }`, or `{ k -> v, ... }`.
+///
+/// Mirrors `Parser::parse_display_expr`. The cursor is at `{`. Exceeding the nesting limit allocates an
+/// `#error` node at the brace without consuming it.
+///
+/// ## Params
+/// - [p]: Parser state at `{`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the `#display` expression.
+parse_display_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  start = current(p).span;
+  (p1, ok) = enter_depth(p);
+  if !ok {
+    (a, id) = arena_alloc_expr(p1.arena, #error, start);
+    (p1 with { arena = a }, id)
+  } else {
+    // Consume `{`.
+    (p2, _open) = bump(p1);
+    (p3, close) = eat(p2, #rBrace);
+    match close {
+      #none -> parse_display_entries(p3, h, start),
+      _tok -> {
+        p4 = leave_depth(p3);
+        (a, id) = arena_alloc_expr(p4.arena, #display(#empty), start.merge(prev_span(p4)));
+        (p4 with { arena = a }, id)
+      },
+    }
+  }
+}
+
+/// Parses the entries of a non-empty set or map display and allocates it.
+///
+/// Mirrors the entry loop and the end of `Parser::parse_display_expr`. A display with both `k -> v` entries
+/// and plain elements records one `#mixedDisplayEntries` error and keeps only the map entries.
+///
+/// ## Params
+/// - [p]: Parser state after `{`.
+/// - [h]: Hook record.
+/// - [start]: Span of the `{`.
+///
+/// ## Returns
+/// The parser and the `#display` expression.
+parse_display_entries(p: Parser, h: ParseHooks, start: Span) -> (Parser, ExprId) {
+  r = loop {
+    initial .q: Parser = p;
+    initial .set_items: [ExprId] = [];
+    initial .map_entries: [(ExprId, ExprId)] = [];
+    initial .mixed: bool = false;
+    initial .go: bool = true;
+    while go && !at(q, #rBrace) && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_s2_m2_x2_more = display_entry_step(q, h, set_items, map_entries, mixed);
+    (q2, s2, m2, x2, more) = q2_s2_m2_x2_more;
+    q' = q2;
+    set_items' = s2;
+    map_entries' = m2;
+    mixed' = x2;
+    go' = more;
+  };
+  (p1, _close) = expect_close(r.q, "{", start, #rBrace);
+  p2 = leave_depth(p1);
+  span = start.merge(prev_span(p2));
+  p3 = if r.mixed then push_error(p2, #mixedDisplayEntries(SyntaxErrorMixedDisplayEntries(span:))) else p2;
+  display = if r.map_entries.len > 0 then #map(r.map_entries) else #set(r.set_items);
+  (a, id) = arena_alloc_expr(p3.arena, #display(display), span);
+  (p3 with { arena = a }, id)
+}
+
+/// Parses one set element or map entry and the separator after it.
+///
+/// Mirrors one iteration of the entry loop of `Parser::parse_display_expr`.
+///
+/// ## Params
+/// - [p]: Parser state at the entry.
+/// - [h]: Hook record.
+/// - [set_items]: Set elements so far.
+/// - [map_entries]: Map entries so far.
+/// - [mixed]: Whether both kinds were seen so far.
+///
+/// ## Returns
+/// The parser, the updated elements, entries, and flag, and `true` when the loop continues.
+display_entry_step(
+  p: Parser,
+  h: ParseHooks,
+  set_items: [ExprId],
+  map_entries: [(ExprId, ExprId)],
+  mixed: bool,
+) -> (Parser, [ExprId], [(ExprId, ExprId)], bool, bool) {
+  err_before = p.errors.len;
+  f_expr12 = h.expr.parse_expr12;
+  (p1, key) = f_expr12(p, h, false);
+  (p2, arrow) = eat(p1, #arrow);
+  match arrow {
+    #none -> {
+      (p3, more) = finish_delim_item(p2, #rBrace, err_before, "`,` or `}`");
+      (p3, set_items.push(key), map_entries, mixed || map_entries.len > 0, more)
+    },
+    _tok -> {
+      // `key -> value` is a map entry.
+      (p3, val) = f_expr12(p2, h, false);
+      (p4, more) = finish_delim_item(p3, #rBrace, err_before, "`,` or `}`");
+      (p4, set_items, map_entries.push((key, val)), mixed || set_items.len > 0, more)
+    },
+  }
+}
+
+/// Parses a statement block `{ stmt; ... tail? }`.
+///
+/// Mirrors `Parser::parse_block_expr`. A missing `{` allocates an `#error` node at the current token. The
+/// block depth is raised while the items are parsed. An item that consumed nothing is skipped by one token so
+/// the loop always progresses.
+///
+/// ## Params
+/// - [p]: Parser state at `{`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the `#block` expression.
+parse_block_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  start = current(p).span;
+  (p1, open) = expect(p, #lBrace);
+  match open {
+    #none -> {
+      (a, id) = arena_alloc_expr(p1.arena, #error, start);
+      (p1 with { arena = a }, id)
+    },
+    _tok -> {
+      r = loop {
+        initial .q: Parser = p1 with { in_block_depth = p1.in_block_depth + 1 };
+        initial .stmts: [StmtId] = [];
+        initial .tail: ExprId | #none = #none;
+        initial .go: bool = true;
+        while go && !at(q, #rBrace) && !at_eof(q);
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        q2_s2_t2_more = block_item_step(q, h, stmts, tail);
+        (q2, s2, t2, more) = q2_s2_t2_more;
+        q' = q2;
+        stmts' = s2;
+        tail' = t2;
+        go' = more;
+      };
+      // Rust `saturating_sub(1)`.
+      p2 = r.q with { in_block_depth = if r.q.in_block_depth > 0 then r.q.in_block_depth - 1 else 0 };
+      (p3, _close) = expect_close(p2, "{", start, #rBrace);
+      (a, id) = arena_alloc_expr(
+        p3.arena,
+        #block(ExprBlock(stmts: r.stmts, tail: r.tail)),
+        start.merge(prev_span(p3)),
+      );
+      (p3 with { arena = a }, id)
+    },
+  }
+}
+
+/// Parses one block item through the `parse_block_item` hook.
+///
+/// Mirrors one iteration of the `Parser::parse_block_expr` loop. A tail expression ends the block. After a
+/// statement that consumed no token, one token is skipped unless it is `}` or the end of input.
+///
+/// ## Params
+/// - [p]: Parser state at the item.
+/// - [h]: Hook record.
+/// - [stmts]: Statements so far.
+/// - [tail]: Tail expression so far (always `#none` while the loop runs).
+///
+/// ## Returns
+/// The parser, the updated statements and tail, and `true` when the loop continues.
+block_item_step(p: Parser, h: ParseHooks, stmts: [StmtId], tail: ExprId | #none) -> (
+  Parser,
+  [StmtId],
+  ExprId | #none,
+  bool,
+) {
+  before = p.pos;
+  f_item = h.stmt.parse_block_item;
+  (p1, item) = f_item(p, h, stmts.len == 0);
+  match item {
+    #tail(expr) -> (p1, stmts, expr, false),
+    #stmt(stmt) -> if p1.pos == before && !at(p1, #rBrace) && !at_eof(p1) {
+      (p2, _skipped) = bump(p1);
+      (p2, stmts.push(stmt), tail, true)
+    } else { (p1, stmts.push(stmt), tail, true) },
+  }
+}

@@ -1,0 +1,122 @@
+//! Byte-level helpers of the `${...}` hole scanner (`zed/selfhost/syntax/lexer/string_holes_bytes.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer/string_rules.rs
+//!
+//! Holds the byte tests and skip helpers that `syntax.lexer.string_holes` calls while it walks a string
+//! token: hole-byte reads, character-boundary checks, the hole-opener precheck, and the skips over escapes,
+//! line comments, and nested block comments. Each helper is `O(1)` or linear in the bytes it skips.
+
+import syntax.lexer.scanner.{utf8_char_at, is_line_break};
+
+/// Returns the byte at [i], or `-1` out of range.
+///
+/// ## Params
+/// - [bs]: Bytes.
+/// - [i]: Offset.
+///
+/// ## Returns
+/// Byte value or `-1`.
+hole_byte(bs: Bytes, i: int) -> int = bs[i] else #outOfBounds -> -1;
+
+/// Returns `true` when [i] is a UTF-8 character boundary of [bs] (or its end).
+///
+/// ## Params
+/// - [bs]: UTF-8 bytes.
+/// - [i]: Offset `0..=bs.len`.
+///
+/// ## Returns
+/// `true` iff the byte at [i] is not a continuation byte.
+is_char_boundary(bs: Bytes, i: int) -> bool {
+  b = hole_byte(bs, i);
+  // Continuation bytes are `0x80..=0xBF`; `-1` marks the end.
+  b < 0x80 || b >= 0xC0
+}
+
+/// Returns `true` when `${` occurs in `bs[a..b]`.
+///
+/// Mirrors `raw.contains("${")`.
+///
+/// ## Params
+/// - [bs]: Bytes.
+/// - [a]: Start offset.
+/// - [b]: End offset.
+///
+/// ## Returns
+/// `true` iff some `i` in `a..b-1` has `bs[i] == '$'` and `bs[i + 1] == '{'`.
+range_has_hole_open(bs: Bytes, a: int, b: int) -> bool {
+  r = loop {
+    initial .i: int = a;
+    while i + 1 < b && !(hole_byte(bs, i) == 36 && hole_byte(bs, i + 1) == 123);
+    i' = i + 1;
+  };
+  r.i + 1 < b
+}
+
+/// Returns the offset of the next CR or LF at or after [i], or [limit].
+///
+/// Mirrors the line comment loop of `step_scan_hole`.
+///
+/// ## Params
+/// - [bs]: Bytes.
+/// - [i]: Start offset.
+/// - [limit]: End offset.
+///
+/// ## Returns
+/// The first line break offset in `i..limit`, or [limit].
+skip_line_comment_to(bs: Bytes, i: int, limit: int) -> int {
+  r = loop {
+    initial .p: int = i;
+    while p < limit && !is_line_break(hole_byte(bs, p));
+    p' = p + 1;
+  };
+  r.p
+}
+
+/// Returns the offset after the character escaped by the `\` at [backslash_pos].
+///
+/// Mirrors `string_rules::skip_escape`.
+///
+/// ## Params
+/// - [bs]: Bytes.
+/// - [backslash_pos]: Offset of `\`.
+/// - [limit]: End offset.
+///
+/// ## Returns
+/// The offset after the escaped character, at most [limit].
+skip_escape(bs: Bytes, backslash_pos: int, limit: int) -> int {
+  next = backslash_pos + 1;
+  (_, len) = utf8_char_at(bs, next);
+  // `len == 0` means no character starts at `next`, as when Rust's `src.get(next..limit)` fails.
+  if next >= limit || len == 0 then limit else min(next + len, limit)
+}
+
+/// Returns the offset after a nested `/* ... */` comment starting at [start].
+///
+/// Mirrors `string_rules::skip_nested_block_comment`; an unclosed comment ends at [limit].
+///
+/// ## Params
+/// - [bs]: Bytes.
+/// - [start]: Offset of `/*`.
+/// - [limit]: End offset.
+///
+/// ## Returns
+/// The offset after the matching `*/`, or a value `>= limit`.
+skip_nested_block_comment(bs: Bytes, start: int, limit: int) -> int {
+  r = loop {
+    initial .i: int = start + 2;
+    initial .depth: int = 1;
+    while i < limit && depth > 0;
+    b = hole_byte(bs, i);
+    b1 = if i + 1 < limit then hole_byte(bs, i + 1) else -1;
+    if b == 47 && b1 == 42 {
+      depth' = depth + 1;
+      i' = i + 2;
+    } else if b == 42 && b1 == 47 {
+      depth' = depth - 1;
+      i' = i + 2;
+    } else {
+      i' = i + 1;
+    };
+  };
+  r.i
+}

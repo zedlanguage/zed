@@ -1,0 +1,359 @@
+//! Recording helpers of the loop syntax walker: bind targets, push targets, stops and indexed children.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/gen_walk.rs
+//!
+//! These are the `LoopWalker` methods that add entries to the summary (`record_bind_targets`,
+//! `record_push_target`, `record_stop`), queue index keys (`push_index_keys`, `push_indexed_children`) and
+//! visit `initial` statements and declaration statements (`visit_initial`, `visit_decl`). They are split from
+//! `syntax.ast.gen_walk` to keep each file under the length limit. Each call is
+//! `$O(\text{targets} + \text{keys})$`.
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen.{
+  GenVarUpdate,
+  GenVarUpdateKind,
+  InitialInfo,
+  StepLocalInfo,
+  StopKind,
+  StopSite,
+  is_primed_name,
+  primed_base_name,
+};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
+
+import syntax.ast.gen_walk_state.{
+  LoopWalker,
+  WalkTaskDecl,
+  WalkTaskExpr,
+  walker_push_expr,
+  walker_push_exprs,
+  walker_push_task,
+  walker_record_gen_var,
+  walker_record_local_hidden,
+};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Queues the iterator or key expression of every index key.
+///
+/// Mirrors `LoopWalker::push_index_keys`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [keys]: Index keys in source order.
+/// - [in_nested_for]: Nested-`for` flag passed down to the key expressions.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_index_keys(w: LoopWalker, keys: [IndexKey], in_nested_for: bool) -> LoopWalker = loop i {
+  initial .cur = w;
+  while i < keys.len;
+  // A bound key `[i in it]` queues its iterator; an expression key queues itself.
+  cur' = match keys[i] else #outOfBounds -> #none {
+    #none -> cur,
+    #bound(b) -> walker_push_expr(cur, b.iter, in_nested_for),
+    #expr(e) -> walker_push_expr(cur, e.expr, in_nested_for),
+  };
+}.cur;
+
+/// Classifies every `#name` bind target as a primed generation update or a top-level step local.
+///
+/// Mirrors `LoopWalker::record_bind_targets`; `#wild` targets are skipped.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [targets]: Bind targets in source order.
+/// - [is_local]: Whether the binding is declared `local`.
+/// - [top_level]: Whether the statement sits directly in the loop body block.
+/// - [stmt]: Statement handle.
+/// - [span]: Statement span.
+///
+/// ## Returns
+/// The updated walker.
+walker_record_bind_targets(
+  w: LoopWalker,
+  targets: [BindTarget],
+  is_local: bool,
+  top_level: bool,
+  stmt: StmtId,
+  span: Span,
+) -> LoopWalker = loop i {
+  initial .cur = w;
+  while i < targets.len;
+  // Only named targets are classified.
+  cur' = match targets[i] else #outOfBounds -> #wild {
+    #wild -> cur,
+    #name(sym) -> walker_record_bind_name(cur, sym, is_local, top_level, stmt, span),
+  };
+}.cur;
+
+/// Classifies one named bind target.
+///
+/// Mirrors the loop body of `LoopWalker::record_bind_targets`. A primed name `x'` records its interned base
+/// as a generation variable and adds a `#primedBind` update; any other name at the top level becomes a step
+/// local. With `local`, the base (or the primed name itself when the base was never interned) is hidden.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [sym]: Bound name.
+/// - [is_local]: Whether the binding is declared `local`.
+/// - [top_level]: Whether the statement sits directly in the loop body block.
+/// - [stmt]: Statement handle.
+/// - [span]: Statement span.
+///
+/// ## Returns
+/// The updated walker.
+walker_record_bind_name(
+  w: LoopWalker,
+  sym: SymId,
+  is_local: bool,
+  top_level: bool,
+  stmt: StmtId,
+  span: Span,
+) -> LoopWalker = match primed_base_name(w.interner, sym) {
+  // Not primed: only a top-level binding is a step local.
+  #none -> if top_level {
+    w2 = if is_local then walker_record_local_hidden(w, sym) else w;
+    info = StepLocalInfo(name: sym, is_local:, stmt:, span:);
+    w2 with { summary.step_locals = w2.summary.step_locals.push(info) }
+  } else { w },
+  _text -> {
+    base_sym = is_primed_name(w.interner, sym);
+    // The base counts as a generation variable only when it was interned.
+    w2 = match base_sym { #none -> w, b -> walker_record_gen_var(w, b) };
+    hidden = match base_sym { #none -> sym, b -> b };
+    w3 = if is_local then walker_record_local_hidden(w2, hidden) else w2;
+    upd = GenVarUpdate(sym:, base_sym:, kind: #primedBind, is_local:, top_level:, span:, stmt:, expr: #none);
+    w3 with { summary.gen_updates = w3.summary.gen_updates.push(upd) }
+  },
+};
+
+/// Records a primed push target `x' <- v` or `x'[k] <- v`, then queues the key expressions.
+///
+/// Mirrors `LoopWalker::record_push_target`. Only a one-segment path without a port can be a generation
+/// update; the keys are queued for every target.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [target]: Push target.
+/// - [top_level]: Whether the statement sits directly in the loop body block.
+/// - [stmt]: Statement handle.
+/// - [span]: Statement span.
+/// - [in_nested_for]: Nested-`for` flag passed down to the keys.
+///
+/// ## Returns
+/// The updated walker.
+walker_record_push_target(
+  w: LoopWalker,
+  target: PushTarget,
+  top_level: bool,
+  stmt: StmtId,
+  span: Span,
+  in_nested_for: bool,
+) -> LoopWalker {
+  no_port = match target.port { #none -> true, _port -> false };
+  // A path such as `a.b` or a port target is never a generation update.
+  w2 = if target.path.len == 1 && no_port then walker_record_primed_push(
+    w,
+    target,
+    top_level,
+    stmt,
+    span,
+  ) else w;
+  walker_push_exprs(w2, target.keys, in_nested_for)
+}
+
+/// Adds the generation update of a one-segment push target when its name is primed.
+///
+/// Mirrors the inner branch of `LoopWalker::record_push_target`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [target]: Push target whose path has exactly one segment.
+/// - [top_level]: Whether the statement sits directly in the loop body block.
+/// - [stmt]: Statement handle.
+/// - [span]: Statement span.
+///
+/// ## Returns
+/// The updated walker.
+walker_record_primed_push(
+  w: LoopWalker,
+  target: PushTarget,
+  top_level: bool,
+  stmt: StmtId,
+  span: Span,
+) -> LoopWalker = match target.path[0] else #outOfBounds -> #none {
+  #none -> w,
+  sym -> match primed_base_name(w.interner, sym) {
+    #none -> w,
+    _text -> {
+      base_sym = is_primed_name(w.interner, sym);
+      w2 = match base_sym { #none -> w, b -> walker_record_gen_var(w, b) };
+      // Keys make the push a keyed update of one element.
+      kind: GenVarUpdateKind = if target.keys.len == 0 then #primedPush else #primedKeyedPush;
+      upd = GenVarUpdate(sym:, base_sym:, kind:, is_local: false, top_level:, span:, stmt:, expr: #none);
+      w2 with { summary.gen_updates = w2.summary.gen_updates.push(upd) }
+    },
+  },
+};
+
+/// Appends one stop site to the summary.
+///
+/// Mirrors `LoopWalker::record_stop`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [kind]: Stop form.
+/// - [stmt]: Statement handle.
+/// - [cond]: Guard condition, `#none` for `break;`.
+/// - [span]: Statement span.
+/// - [unconditional]: Whether the stop sits directly in the loop body block.
+///
+/// ## Returns
+/// The updated walker.
+walker_record_stop(
+  w: LoopWalker,
+  kind: StopKind,
+  stmt: StmtId,
+  cond: ExprId | #none,
+  span: Span,
+  unconditional: bool,
+) -> LoopWalker {
+  site = StopSite(kind:, stmt:, cond:, span:, unconditional:);
+  w with { summary.stops = w.summary.stops.push(site) }
+}
+
+/// Queues the keys, the value and every boundary of an indexed definition.
+///
+/// Mirrors `LoopWalker::push_indexed_children`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [keys]: Index keys of the definition.
+/// - [value]: Main value expression.
+/// - [boundaries]: Boundary items in source order.
+/// - [in_nested_for]: Nested-`for` flag passed down to the children.
+///
+/// ## Returns
+/// The updated walker.
+walker_push_indexed_children(
+  w: LoopWalker,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  in_nested_for: bool,
+) -> LoopWalker = loop i {
+  // The keys and the main value come before every boundary.
+  initial .cur = walker_push_expr(walker_push_index_keys(w, keys, in_nested_for), value, in_nested_for);
+  while i < boundaries.len;
+  // Each boundary queues its keys and then its value.
+  cur' = match boundaries[i] else #outOfBounds -> #none {
+    #none -> cur,
+    b -> walker_push_expr(walker_push_index_keys(cur, b.keys, in_nested_for), b.value, in_nested_for),
+  };
+}.cur;
+
+/// Records an `initial` statement and queues its key and value expressions.
+///
+/// Mirrors `LoopWalker::visit_initial`.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [id]: Statement handle.
+/// - [target]: Initial target.
+/// - [value]: Initial value expression.
+/// - [carry_forward]: Whether `with carryForward` was given.
+/// - [span]: Statement span.
+/// - [in_nested_for]: Whether the statement is inside a nested `for` body.
+///
+/// ## Returns
+/// The updated walker.
+walker_visit_initial(
+  w: LoopWalker,
+  id: StmtId,
+  target: InitTarget,
+  value: ExprId,
+  carry_forward: bool,
+  span: Span,
+  in_nested_for: bool,
+) -> LoopWalker {
+  // `initial` statements of a nested `for` belong to that `for`.
+  w2 = if in_nested_for then w else w with {
+    summary.initials = w.summary.initials.push(InitialInfo(stmt: id, carry_forward:, span:)),
+  };
+  // Only keyed targets have child expressions besides the value.
+  w3 = match target {
+    #frameBoundary(fb) -> walker_push_index_keys(w2, fb.keys, in_nested_for),
+    #indexed(ix) -> walker_push_index_keys(w2, ix.keys, in_nested_for),
+    #typed(_typed) -> w2,
+    #names(_names) -> w2,
+  };
+  walker_push_expr(w3, value, in_nested_for)
+}
+
+/// Visits the declaration of a declaration statement.
+///
+/// Mirrors `LoopWalker::visit_decl`. Function, method, type, law, proof, import, unit and signature
+/// declarations are boundaries and are not entered.
+///
+/// ## Params
+/// - [w]: Walker state.
+/// - [id]: Declaration handle.
+/// - [stmt]: Statement that holds the declaration.
+/// - [top_level]: Whether that statement sits directly in the loop body block.
+/// - [nf]: Whether the statement is inside a nested `for` body.
+///
+/// ## Returns
+/// The updated walker; unchanged when [id] is missing.
+walker_visit_decl(w: LoopWalker, id: DeclId, stmt: StmtId, top_level: bool, nf: bool) -> LoopWalker {
+  span = match arena_decl_span(w.arena, id) { #none -> span_synthetic(), s -> s };
+  match arena_decl(w.arena, id) {
+    #none -> w,
+    #bind(b) -> walker_push_expr(
+      walker_record_bind_targets(w, b.targets, b.is_local, top_level, stmt, span),
+      b.value,
+      nf,
+    ),
+    #indexedDef(d) -> {
+      one: [BindTarget] = [#name(d.name)];
+      w2 = walker_record_bind_targets(w, one, d.is_local, top_level, stmt, span);
+      walker_push_indexed_children(w2, d.keys, d.value, d.boundaries, nf)
+    },
+    #push(p) -> walker_push_expr(
+      walker_record_push_target(w, p.target, top_level, stmt, span, nf),
+      p.value,
+      nf,
+    ),
+    // A top-level expression declaration passes its statement handle down for `*.` updates.
+    #expr(e) -> walker_push_task(
+      w,
+      #expr(WalkTaskExpr(id: e, in_nested_for: nf, top_level_stmt: if top_level then stmt else #none)),
+    ),
+    // Annotations are transparent: the inner declaration is visited with the same flags.
+    #annotated(an) -> walker_push_task(
+      w,
+      #decl(WalkTaskDecl(id: an.decl, stmt:, top_level:, in_nested_for: nf)),
+    ),
+    #function(_d) -> w,
+    #method(_d) -> w,
+    #struct(_d) -> w,
+    #typeAlias(_d) -> w,
+    #interface(_d) -> w,
+    #law(_d) -> w,
+    #proof(_d) -> w,
+    #import(_d) -> w,
+    #unitAnnot(_d) -> w,
+    #signature(_d) -> w,
+    #error -> w,
+  }
+}

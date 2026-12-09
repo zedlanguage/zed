@@ -1,0 +1,206 @@
+//! Block items that start with `@annot` (`zed/selfhost/syntax/parser/stmt_annot.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/stmt.rs
+//!
+//! Holds `parse_annotated_block_item` and `finish_annotated_decl_stmt` of `parser/stmt.rs`, split out of
+//! `syntax.parser.stmt` to keep each file under the size limit; `syntax.parser.stmt` imports them directly.
+//! An annotated item becomes a unit annotation, an annotated declaration, or an annotated expression. Each
+//! item costs time linear in its annotations plus the callees' cost.
+
+import span.types.{Span, u32_max};
+
+import syntax.ast.{arena_alloc_expr, arena_expr_span};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{DeclAnnotated};
+
+import syntax.ast.expr.{ExprAnnotated};
+
+import syntax.ast.expr_ops.{SortDir};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{at, at_eof, current, eat, error_unexpected, peek, prev_span};
+
+import syntax.parser.core_ops.{BlockItem};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{sync_to_stmt};
+
+import syntax.parser.stmt_lookahead.{
+  looks_like_binding,
+  looks_like_function_decl,
+  looks_like_method_decl,
+  looks_like_push,
+  looks_like_signature,
+};
+
+import syntax.parser.stmt_parts.{
+  is_annot_kind,
+  is_decl_keyword,
+  stmt_alloc,
+  stmt_alloc_decl,
+  stmt_has_tok,
+  stmt_item,
+};
+
+/// Parses an item that starts with `@annot`.
+///
+/// Mirrors `Parser::parse_annotated_block_item`. A single annotation followed by `;` is a unit annotation
+/// declaration. Otherwise all annotations are collected; a declaration-like item becomes an `#annotated`
+/// declaration, and an expression becomes an annotated expression statement or trailing expression.
+///
+/// ## Params
+/// - [p]: Parser state at the first annotation.
+/// - [h]: Hook record.
+/// - [start]: Span of the first annotation.
+///
+/// ## Returns
+/// The parser and the item.
+parse_annotated_block_item(p: Parser, h: ParseHooks, start: Span) -> (Parser, BlockItem) {
+  f_annot = h.expr.parse_expr_annot;
+  (p1, first, first_dirs) = f_annot(p, h, false, true);
+  (p2, semi) = eat(p1, #semi);
+  if stmt_has_tok(semi) {
+    span = start.merge(prev_span(p2));
+    (p3, id) = stmt_alloc_decl(p2, #unitAnnot(first), span);
+    f_attach = h.expr.attach_annot_sort_dirs;
+    p4 = f_attach(p3, h, id, 0, first_dirs);
+    stmt_item(stmt_alloc(p4, #decl(id), span))
+  } else {
+    // Collect the remaining annotations and their sort directions.
+    r = loop {
+      initial .q: Parser = p2;
+      initial .annots: [Annot] = [first];
+      initial .annot_dirs: [[(int, SortDir)]] = [first_dirs];
+      while is_annot_kind(peek(q));
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q2_a_dirs = f_annot(q, h, false, true);
+      (q2, a, dirs) = q2_a_dirs;
+      q' = q2;
+      annots' = annots.push(a);
+      annot_dirs' = annot_dirs.push(dirs);
+    };
+    q = r.q;
+    if annotated_is_non_expr_decl(q, h) {
+      f_inner = h.stmt.parse_decl_unannotated;
+      (q1, inner) = f_inner(q, h);
+      finish_annotated_decl_stmt(q1, h, start, r.annots, r.annot_dirs, inner)
+    } else { parse_annotated_expr_item(q, h, start, r.annots, r.annot_dirs) }
+  }
+}
+
+/// Reports whether the item after a list of annotations is a declaration rather than an expression.
+///
+/// Mirrors the `is_non_expr_decl` test of `Parser::parse_annotated_block_item`, with the same order of
+/// predicates.
+///
+/// ## Params
+/// - [p]: Parser state after the annotations.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// `true` iff the annotated item is parsed as a declaration.
+annotated_is_non_expr_decl(p: Parser, h: ParseHooks) -> bool {
+  f_indexed = h.stmt.looks_like_indexed_def_at;
+  f_dot_decl = h.stmt.looks_like_dot_decl_item;
+  is_decl_keyword(peek(p), true)
+    || looks_like_method_decl(p, h)
+    || looks_like_function_decl(p, h)
+    || f_indexed(p, h, p.pos)
+    || looks_like_push(p, h)
+    || f_dot_decl(p, h)
+    || looks_like_binding(p, h)
+    || looks_like_signature(p, h)
+}
+
+/// Parses the expression after annotations and builds the annotated expression item.
+///
+/// Mirrors the expression branch of `Parser::parse_annotated_block_item`. With `;` the expression becomes an
+/// `#expr` declaration under the annotations. Otherwise an `#annotated` expression is allocated, its sort
+/// directions are attached, and it is the trailing expression before `}` or end of input, or an expression
+/// statement after a reported missing `;`.
+///
+/// ## Params
+/// - [p]: Parser state after the annotations.
+/// - [h]: Hook record.
+/// - [start]: Span of the first annotation.
+/// - [annots]: Annotations in source order.
+/// - [annot_dirs]: Sort directions of each annotation.
+///
+/// ## Returns
+/// The parser and the item.
+parse_annotated_expr_item(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  annots: [Annot],
+  annot_dirs: [[(int, SortDir)]],
+) -> (Parser, BlockItem) {
+  f_expr = h.expr.parse_expr;
+  (p1, expr) = f_expr(p, h);
+  (p2, semi) = eat(p1, #semi);
+  if stmt_has_tok(semi) {
+    expr_span = match arena_expr_span(p2.arena, expr) { #none -> start, s -> s };
+    (p3, inner) = stmt_alloc_decl(p2, #expr(expr), expr_span);
+    finish_annotated_decl_stmt(p3, h, start, annots, annot_dirs, inner)
+  } else {
+    span = start.merge(prev_span(p2));
+    (arena, wrapped) = arena_alloc_expr(p2.arena, #annotated(ExprAnnotated(annots:, expr:)), span);
+    attach = h.expr.attach_annot_expr_sort_dirs;
+    p3 = loop idx {
+      initial .q: Parser = p2 with { arena = arena };
+      while idx < annot_dirs.len;
+      dirs = annot_dirs[idx] else #outOfBounds -> [];
+      // Rust converts the index with `u32::try_from(..).unwrap_or(u32::MAX)`.
+      slot = if idx > u32_max() then u32_max() else idx;
+      q' = attach(q, h, wrapped, slot, dirs);
+    }.q;
+    if at(p3, #rBrace) || at_eof(p3) { (p3, #tail(wrapped)) } else {
+      // The statement keeps the span computed before the error.
+      p4 = sync_to_stmt(error_unexpected(p3, "`;` or `}`", current(p3)));
+      stmt_item(stmt_alloc(p4, #expr(wrapped), span))
+    }
+  }
+}
+
+/// Wraps a declaration in its annotations and returns it as a declaration statement.
+///
+/// Mirrors `Parser::finish_annotated_decl_stmt`: the `#annotated` declaration and the statement share the
+/// span from [start] to the previous token, and each annotation's sort directions are attached in order.
+///
+/// ## Params
+/// - [p]: Parser state after the declaration.
+/// - [h]: Hook record (`attach_annot_sort_dirs`).
+/// - [start]: Span of the first annotation.
+/// - [annots]: Annotations in source order.
+/// - [annot_dirs]: Sort directions of each annotation.
+/// - [decl]: The annotated declaration.
+///
+/// ## Returns
+/// The parser and the `#stmt` item.
+finish_annotated_decl_stmt(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  annots: [Annot],
+  annot_dirs: [[(int, SortDir)]],
+  decl: DeclId,
+) -> (Parser, BlockItem) {
+  span = start.merge(prev_span(p));
+  (p1, id) = stmt_alloc_decl(p, #annotated(DeclAnnotated(annots:, decl:)), span);
+  attach = h.expr.attach_annot_sort_dirs;
+  p2 = loop idx {
+    initial .q: Parser = p1;
+    while idx < annot_dirs.len;
+    dirs = annot_dirs[idx] else #outOfBounds -> [];
+    // Rust converts the index with `u32::try_from(..).unwrap_or(u32::MAX)`.
+    slot = if idx > u32_max() then u32_max() else idx;
+    q' = attach(q, h, id, slot, dirs);
+  }.q;
+  stmt_item(stmt_alloc(p2, #decl(id), span))
+}

@@ -1,0 +1,161 @@
+//! Leaf helpers of expression equality: call arguments, punned-argument equivalence and expression lists.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq/expr.rs
+//!
+//! Rust keeps `push_expr_call_args`, `push_call_arg_val` and `push_expr_slice` in `expr.rs`, which calls
+//! `expr_ctrl.rs` (`step_expr_ctrl`) while `expr_ctrl.rs` and `decl_spec.rs` call `push_expr_call_args` back.
+//! Zed rejects that import cycle, so these helpers, which call only `syntax.ast_eq.ctx`, live in this lower
+//! sibling. `push_expr_slice` is also reused by `stmt.zed` and `decl_spec.zed` where the Rust code spells out
+//! the same length test and pair pushes inline.
+//!
+//! Every helper is linear in the lengths of the lists it compares and pushes in the Rust order.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.side.{arena_call_arg_sort_dir};
+
+import syntax.ast_eq.ctx.{EqCtx, EqTask, clamp_u32_index, ctx_opt_sym_eq, ctx_push_opt_expr};
+
+/// Compares the call arguments of two call-like expressions, including their sort-direction entries.
+///
+/// Mirrors `EqCtx::push_expr_call_args`, used by calls, method calls, `with` facets and `without`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Call-like expression of the first arena (the key of `call_arg_sort_dirs`).
+/// - [a1]: Its arguments.
+/// - [e2]: Call-like expression of the second arena.
+/// - [a2]: Its arguments.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every pair has equal labels, equal sort directions
+/// and matching values.
+ctx_push_expr_call_args(c: EqCtx, w: [EqTask], e1: ExprId, a1: [CallArg], e2: ExprId, a2: [CallArg]) -> (
+  [EqTask],
+  bool,
+) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair, as `Iterator::all` does.
+    initial .work = w;
+    initial .ok = a1.len == a2.len;
+    while ok && i < a1.len;
+    idx = clamp_u32_index(i);
+    // Equal lengths make both reads succeed; the `#none` arms only satisfy exhaustiveness.
+    (work', ok') = match a1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match a2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        // Label, then sort direction, then the value, as the Rust `&&` chain orders them.
+        y -> if ctx_opt_sym_eq(c, x.label, y.label)
+          && arena_call_arg_sort_dir(c.a, e1, idx)
+            == arena_call_arg_sort_dir(c.b, e2, idx) then ctx_push_call_arg_val(c, work, x, y) else (
+          work,
+          false,
+        ),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Tests whether an argument value is a bare name spelled like its label (`name: name`).
+///
+/// Mirrors `matches!(arena.expr(v), Some(Expr::Name(n)) if interner.resolve(l) == interner.resolve(*n))`
+/// inside `EqCtx::push_call_arg_val`. Both texts come from the same interner; two unresolvable symbols
+/// compare equal, as two `None` values do in Rust.
+///
+/// ## Params
+/// - [arena]: Arena that owns [value].
+/// - [it]: Interner of [arena].
+/// - [label]: Argument label.
+/// - [value]: Argument value expression.
+///
+/// ## Returns
+/// `true` iff [value] is a name expression whose text equals the text of [label].
+local value_names_label(
+  arena: AstArena,
+  it: StringInterner,
+  label: SymId,
+  value: ExprId,
+) -> bool = match arena_expr(arena, value) {
+  #name(n) -> interner_resolve(it, label) == interner_resolve(it, n),
+  _ -> false,
+};
+
+/// Decides a labeled argument pair where exactly one side is punned (`name:`), or defers.
+///
+/// Mirrors the `match (x.label, x.value, y.label, y.value)` of `EqCtx::push_call_arg_val`: when both labels
+/// are present and only the first value is present, the first value must be a name spelled like its label;
+/// when only the second value is present, the same holds for the second side.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [x]: Argument of the first arena.
+/// - [y]: Argument of the second arena.
+///
+/// ## Returns
+/// The verdict for a one-sided pun, or `#none` when the Rust match falls through to `push_opt_expr`.
+local ctx_arg_pun_verdict(c: EqCtx, x: CallArg, y: CallArg) -> bool | #none = match x.label {
+  // Both labels must be present for either pun arm to apply.
+  #none -> #none,
+  lx -> match y.label {
+    #none -> #none,
+    ly -> match x.value {
+      // `(Some(_), None, Some(ly), Some(vy))`: the second side spells the value out.
+      #none -> match y.value { #none -> #none, vy -> value_names_label(c.b, c.ib, ly, vy) },
+      // `(Some(lx), Some(vx), Some(_), None)`: the first side spells the value out.
+      vx -> match y.value { #none -> value_names_label(c.a, c.ia, lx, vx), _ -> #none },
+    },
+  },
+};
+
+/// Compares the values of one argument pair, honoring pun equivalence when enabled.
+///
+/// Mirrors `EqCtx::push_call_arg_val`. With `allow_arg_pun_equiv` off, or when neither side is a one-sided
+/// pun, the value pair is pushed like any optional expression pair.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [x]: Argument of the first arena.
+/// - [y]: Argument of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the values match.
+local ctx_push_call_arg_val(c: EqCtx, w: [EqTask], x: CallArg, y: CallArg) -> ([EqTask], bool) {
+  // A one-sided pun is decided without pushing anything.
+  verdict = if c.allow_arg_pun_equiv then ctx_arg_pun_verdict(c, x, y) else #none;
+  match verdict { #none -> ctx_push_opt_expr(w, x.value, y.value), ok -> (w, ok) }
+}
+
+/// Pushes the element pairs of two expression lists of equal length.
+///
+/// Mirrors `EqCtx::push_expr_slice`.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [xs]: Expressions of the first arena.
+/// - [ys]: Expressions of the second arena.
+///
+/// ## Returns
+/// The stack with every pair pushed in list order, and `true`; or the unchanged stack and `false` when the
+/// lengths differ.
+ctx_push_expr_slice(w: [EqTask], xs: [ExprId], ys: [ExprId]) -> ([EqTask], bool) = if xs.len != ys.len then (
+  w,
+  false,
+) else (
+  loop i {
+    initial .work = w;
+    while i < xs.len;
+    // Equal lengths make both reads succeed; the fallback `-1` is never read.
+    work' = work.push(#expr((xs[i] else #outOfBounds -> -1, ys[i] else #outOfBounds -> -1)));
+  }.work,
+  true,
+);

@@ -1,0 +1,429 @@
+//! Tuple and record destructuring bindings with dot exposure (`zed/selfhost/syntax/parser/dot_destruct.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/dot_destruct.rs
+//!
+//! Parses `[.](t1, t2, ...) [: Type] = expr;` and `[.]{ a, .b, c: .x } [: Type] = expr;` as a block statement
+//! or a declaration, and records which targets the binding exposes in a `DotBindMeta` side-table entry. A
+//! leading `.` before the pattern exposes every named target; a `.` before one target exposes only that
+//! target. The single-target parser and the `.x'` check are in `syntax.parser.dot_destruct_target`; the
+//! dot-aware `initial` targets are in `syntax.parser.dot_destruct_init`. Calls into other Rust parser files
+//! go through [ParseHooks]. Each item costs `O(1)` plus its sub-parses, so a pattern of `n` items is parsed
+//! in `O(n)`.
+
+import span.types.{Span};
+
+import syntax.ast.{arena_alloc_decl, arena_alloc_stmt};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+
+import syntax.ast.decl.{StmtBind};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.decl_item.{DeclBind};
+
+import syntax.ast.dot_assign.{
+  DotBindMeta,
+  RecDestructField,
+  dot_bind_meta_any_exposed,
+  dot_bind_meta_record,
+  dot_bind_meta_tuple,
+};
+
+import syntax.ast.dot_assign_arena.{arena_set_decl_dot_meta, arena_set_stmt_dot_meta};
+
+import syntax.error_payload.{SyntaxErrorEmptyDotExposure};
+
+import syntax.parser.core.{Parser, is_dot_assign};
+
+import syntax.parser.core_cursor.{at, at_eof, bump, eat, expect, expect_close, prev_span, push_error};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
+
+import syntax.parser.dot_destruct_target.{
+  bind_target_is_named,
+  eat_dot_span,
+  parse_one_bind_target,
+  parse_one_rec_destruct_field,
+};
+
+/// Allocates a destructuring binding statement and its `DotBindMeta`.
+///
+/// Mirrors `Parser::alloc_dot_bind_stmt`. The statement is local unless the meta exposes a target. The span
+/// runs from [start] to the end of the previous token.
+///
+/// ## Params
+/// - [p]: Parser state after the binding.
+/// - [start]: Span of the first token of the statement.
+/// - [targets]: Binding targets.
+/// - [meta]: Exposure metadata.
+/// - [ty]: Optional annotated type.
+/// - [value]: Bound expression.
+///
+/// ## Returns
+/// The parser and the new statement.
+alloc_dot_bind_stmt(
+  p: Parser,
+  start: Span,
+  targets: [BindTarget],
+  meta: DotBindMeta,
+  ty: TypeId | #none,
+  value: ExprId,
+) -> (Parser, StmtId) {
+  is_local = !dot_bind_meta_any_exposed(meta);
+  span = start.merge(prev_span(p));
+  (a, id) = arena_alloc_stmt(p.arena, #bind(StmtBind(is_local:, targets:, ty:, value:)), span);
+  // The meta is stored after the node, keyed by its id.
+  (p with { arena = arena_set_stmt_dot_meta(a, id, meta) }, id)
+}
+
+/// Allocates a destructuring binding declaration and its `DotBindMeta`.
+///
+/// Mirrors `Parser::alloc_dot_bind_decl`. At top level, or outside `#dotAssign` mode, the declaration keeps
+/// the caller's `local` flag; an annotated block-level binding is local unless the meta exposes a target.
+///
+/// ## Params
+/// - [p]: Parser state after the binding.
+/// - [start]: Span of the first token of the declaration.
+/// - [decl_local]: `local` flag given by the caller.
+/// - [top_level]: Whether the declaration is at top level.
+/// - [targets]: Binding targets.
+/// - [meta]: Exposure metadata.
+/// - [ty]: Optional annotated type.
+/// - [value]: Bound expression.
+///
+/// ## Returns
+/// The parser and the new declaration.
+alloc_dot_bind_decl(
+  p: Parser,
+  start: Span,
+  decl_local: bool,
+  top_level: bool,
+  targets: [BindTarget],
+  meta: DotBindMeta,
+  ty: TypeId | #none,
+  value: ExprId,
+) -> (Parser, DeclId) {
+  // Only a block-level binding in `#dotAssign` mode derives `local` from the exposure.
+  is_local = if top_level || !is_dot_assign(p) then decl_local else !dot_bind_meta_any_exposed(meta);
+  span = start.merge(prev_span(p));
+  (a, id) = arena_alloc_decl(p.arena, #bind(DeclBind(is_local:, targets:, ty:, value:)), span);
+  (p with { arena = arena_set_decl_dot_meta(a, id, meta) }, id)
+}
+
+/// Parses a block-level tuple destructuring statement `[.](t1, t2, ...) [: Type] = expr [;]`.
+///
+/// Mirrors `Parser::parse_tuple_destruct_stmt`.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the `(`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the statement.
+/// - [allow_omit_semi]: Whether the `;` may be omitted before `}`.
+///
+/// ## Returns
+/// The parser and the new statement.
+parse_tuple_destruct_stmt(p: Parser, h: ParseHooks, start: Span, allow_omit_semi: bool) -> (Parser, StmtId) {
+  (p1, targets, meta, ty, value) = parse_tuple_destruct_parts(p, h, false, allow_omit_semi);
+  alloc_dot_bind_stmt(p1, start, targets, meta, ty, value)
+}
+
+/// Parses a top-level or annotated block-level tuple destructuring `(t1, t2) [: Type] = expr;`.
+///
+/// Mirrors `Parser::parse_tuple_destruct_decl`. The binding is top level when no block encloses it.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the `(`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: The Rust `local` flag.
+///
+/// ## Returns
+/// The parser and the new declaration.
+parse_tuple_destruct_decl(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  top_level = p.in_block_depth == 0;
+  (p1, targets, meta, ty, value) = parse_tuple_destruct_parts(p, h, top_level, false);
+  alloc_dot_bind_decl(p1, start, is_local, top_level, targets, meta, ty, value)
+}
+
+/// Parses one item of a tuple pattern and the separator after it.
+///
+/// Mirrors one iteration of the item loop of `Parser::parse_tuple_destruct_parts`. When the item is not a
+/// target, the cursor skips to the next item; otherwise the target is kept and `,` or the recovery of
+/// [finish_delim_item] follows. Under an outer `.`, a target is exposed iff it is a name.
+///
+/// ## Params
+/// - [p]: Parser state at the item.
+/// - [h]: Hook record.
+/// - [outer_dot]: Span of the `.` before the pattern, if any.
+/// - [top_level]: Whether the binding is at top level.
+/// - [targets]: Targets parsed so far.
+/// - [exposed]: Exposure flags parsed so far.
+///
+/// ## Returns
+/// The parser, the extended targets and flags, and `true` when the item loop continues.
+tuple_destruct_item(
+  p: Parser,
+  h: ParseHooks,
+  outer_dot: Span | #none,
+  top_level: bool,
+  targets: [BindTarget],
+  exposed: [bool],
+) -> (Parser, [BindTarget], [bool], bool) {
+  err_before = p.errors.len;
+  (p1, inner_dot) = eat_dot_span(p);
+  (p2, res) = parse_one_bind_target(p1, h, inner_dot, outer_dot, top_level);
+  match res {
+    #none -> {
+      // A malformed item: continue only when the skip consumed a `,`.
+      (p3, more) = sync_to_delim_item(p2, #rParen);
+      (p3, targets, exposed, more)
+    },
+    (target, item_exp) -> {
+      exp = match outer_dot { #none -> item_exp, _od -> bind_target_is_named(target) };
+      (p3, more) = finish_delim_item(p2, #rParen, err_before, "`,` or `)`");
+      (p3, targets.push(target), exposed.push(exp), more)
+    },
+  }
+}
+
+/// Parses the pattern, type, value, and `;` of a tuple destructuring.
+///
+/// Mirrors `Parser::parse_tuple_destruct_parts`. The caller has checked that the next tokens are an optional
+/// `.` and `(`. The items loop stops at `)` or end of input; the closer is then required.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the `(`.
+/// - [h]: Hook record.
+/// - [top_level]: Whether the binding is at top level.
+/// - [allow_omit_semi]: Whether the `;` may be omitted before `}`.
+///
+/// ## Returns
+/// The parser, the targets, the tuple meta, the optional type, and the value.
+parse_tuple_destruct_parts(p: Parser, h: ParseHooks, top_level: bool, allow_omit_semi: bool) -> (
+  Parser,
+  [BindTarget],
+  DotBindMeta,
+  TypeId | #none,
+  ExprId,
+) {
+  (p1, outer_dot) = eat_dot_span(p);
+  // The `(` is known to be next.
+  (p2, open_tok) = bump(p1);
+  r = loop {
+    initial .q: Parser = p2;
+    initial .targets: [BindTarget] = [];
+    initial .exposed: [bool] = [];
+    initial .go: bool = true;
+    while go && !at(q, #rParen) && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_t2_e2_more = tuple_destruct_item(q, h, outer_dot, top_level, targets, exposed);
+    (q2, t2, e2, more) = q2_t2_e2_more;
+    q' = q2;
+    targets' = t2;
+    exposed' = e2;
+    go' = more;
+  };
+  (p3, _close) = expect_close(r.q, "(", open_tok.span, #rParen);
+  p4 = check_empty_dot_exposure(p3, outer_dot, r.exposed);
+  (p5, ty, value) = finish_destruct_rhs(p4, h, top_level, allow_omit_semi);
+  meta = dot_bind_meta_tuple(match outer_dot { #none -> false, _od -> true }, r.exposed);
+  (p5, r.targets, meta, ty, value)
+}
+
+/// Reports whether any exposure flag is set.
+///
+/// Mirrors `exposed.iter().any(|&b| b)`.
+///
+/// ## Params
+/// - [exposed]: Exposure flags.
+///
+/// ## Returns
+/// `true` iff some flag is `true`.
+any_exposed(exposed: [bool]) -> bool = loop i {
+  initial .found: bool = false;
+  while !found && i < exposed.len;
+  found' = exposed[i] else #outOfBounds -> false;
+}.found;
+
+/// Records `#emptyDotExposure` when an outer `.` exposes no target.
+///
+/// Mirrors `Parser::check_empty_dot_exposure`. The error span runs from the `.` to the end of the previous
+/// token (the pattern's closer).
+///
+/// ## Params
+/// - [p]: Parser state after the pattern.
+/// - [outer_dot]: Span of the `.` before the pattern, if any.
+/// - [exposed]: Exposure flags of the targets.
+///
+/// ## Returns
+/// The parser, with the error when [outer_dot] is set and no flag is set.
+check_empty_dot_exposure(p: Parser, outer_dot: Span | #none, exposed: [bool]) -> Parser = match outer_dot {
+  #none -> p,
+  dot_span -> if any_exposed(exposed) then p else push_error(
+    p,
+    #emptyDotExposure(SyntaxErrorEmptyDotExposure(dot_span:, span: dot_span.merge(prev_span(p)))),
+  ),
+};
+
+/// Parses `[: Type] = expr` and the terminating `;` of a destructuring.
+///
+/// Mirrors `Parser::finish_destruct_rhs`. A missing `=` is reported and parsing goes on with the value.
+///
+/// ## Params
+/// - [p]: Parser state after the pattern.
+/// - [h]: Hook record.
+/// - [top_level]: Whether the binding is at top level (selects the recovery of `finish_binding_semi`).
+/// - [allow_omit_semi]: Whether the `;` may be omitted before `}`.
+///
+/// ## Returns
+/// The parser, the optional type, and the value.
+finish_destruct_rhs(p: Parser, h: ParseHooks, top_level: bool, allow_omit_semi: bool) -> (
+  Parser,
+  TypeId | #none,
+  ExprId,
+) {
+  (p1, colon) = eat(p, #colon);
+  // The type is parsed only after a `:`.
+  (p2, ty) = match colon {
+    #none -> (p1, #none),
+    _tok -> {
+      parse_type = h.expr.parse_type;
+      parse_type(p1, h)
+    },
+  };
+  (p3, _eq) = expect(p2, #eq);
+  parse_expr = h.expr.parse_expr;
+  (p4, value) = parse_expr(p3, h);
+  finish_binding_semi = h.stmt.finish_binding_semi;
+  (finish_binding_semi(p4, h, top_level, allow_omit_semi), ty, value)
+}
+
+/// Parses a block-level record destructuring statement `[.]{ a, .b, c: .x } [: Type] = expr [;]`.
+///
+/// Mirrors `Parser::parse_record_destruct_stmt`.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the `{`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the statement.
+/// - [allow_omit_semi]: Whether the `;` may be omitted before `}`.
+///
+/// ## Returns
+/// The parser and the new statement.
+parse_record_destruct_stmt(p: Parser, h: ParseHooks, start: Span, allow_omit_semi: bool) -> (Parser, StmtId) {
+  (p1, targets, meta, ty, value) = parse_record_destruct_parts(p, h, false, allow_omit_semi);
+  alloc_dot_bind_stmt(p1, start, targets, meta, ty, value)
+}
+
+/// Parses a top-level or annotated block-level record destructuring `{ a, b: x } [: Type] = expr;`.
+///
+/// Mirrors `Parser::parse_record_destruct_decl`. The binding is top level when no block encloses it.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the `{`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [is_local]: The Rust `local` flag.
+///
+/// ## Returns
+/// The parser and the new declaration.
+parse_record_destruct_decl(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  top_level = p.in_block_depth == 0;
+  (p1, targets, meta, ty, value) = parse_record_destruct_parts(p, h, top_level, false);
+  alloc_dot_bind_decl(p1, start, is_local, top_level, targets, meta, ty, value)
+}
+
+/// Items of a record pattern parsed so far.
+///
+/// Mirrors the locals `fields`, `targets`, and `exposed_targets` of `Parser::parse_record_destruct_parts`.
+///
+/// ## Fields
+/// - [fields]: Parsed fields in source order.
+/// - [targets]: The target of each field.
+/// - [exposed]: The exposure flag of each field.
+struct RecItems { fields: [RecDestructField], targets: [BindTarget], exposed: [bool] }
+
+/// Parses one field of a record pattern and the separator after it.
+///
+/// Mirrors one iteration of the item loop of `Parser::parse_record_destruct_parts`.
+///
+/// ## Params
+/// - [p]: Parser state at the field.
+/// - [h]: Hook record.
+/// - [outer_dot]: Span of the `.` before the pattern, if any.
+/// - [top_level]: Whether the binding is at top level.
+/// - [items]: Fields parsed so far.
+///
+/// ## Returns
+/// The parser, the extended items, and `true` when the item loop continues.
+record_destruct_item(p: Parser, h: ParseHooks, outer_dot: Span | #none, top_level: bool, items: RecItems) -> (
+  Parser,
+  RecItems,
+  bool,
+) {
+  err_before = p.errors.len;
+  (p1, res) = parse_one_rec_destruct_field(p, h, outer_dot, top_level);
+  match res {
+    #none -> {
+      // A malformed field: continue only when the skip consumed a `,`.
+      (p2, more) = sync_to_delim_item(p1, #rBrace);
+      (p2, items, more)
+    },
+    rf -> {
+      // The three lists stay index-aligned: one entry per parsed field.
+      next = RecItems(
+        fields: items.fields.push(rf),
+        targets: items.targets.push(rf.target),
+        exposed: items.exposed.push(rf.exposed),
+      );
+      (p2, more) = finish_delim_item(p1, #rBrace, err_before, "`,` or `}`");
+      (p2, next, more)
+    },
+  }
+}
+
+/// Parses the pattern, type, value, and `;` of a record destructuring.
+///
+/// Mirrors `Parser::parse_record_destruct_parts`. The caller has checked that the next tokens are an optional
+/// `.` and `{`. The field loop stops at `}` or end of input; the closer is then required.
+///
+/// ## Params
+/// - [p]: Parser state at the optional `.` or the `{`.
+/// - [h]: Hook record.
+/// - [top_level]: Whether the binding is at top level.
+/// - [allow_omit_semi]: Whether the `;` may be omitted before `}`.
+///
+/// ## Returns
+/// The parser, the targets, the record meta, the optional type, and the value.
+parse_record_destruct_parts(p: Parser, h: ParseHooks, top_level: bool, allow_omit_semi: bool) -> (
+  Parser,
+  [BindTarget],
+  DotBindMeta,
+  TypeId | #none,
+  ExprId,
+) {
+  (p1, outer_dot) = eat_dot_span(p);
+  // The `{` is known to be next.
+  (p2, open_tok) = bump(p1);
+  r = loop {
+    initial .q: Parser = p2;
+    initial .items: RecItems = RecItems(fields: [], targets: [], exposed: []);
+    initial .go: bool = true;
+    while go && !at(q, #rBrace) && !at_eof(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_items2_more = record_destruct_item(q, h, outer_dot, top_level, items);
+    (q2, items2, more) = q2_items2_more;
+    q' = q2;
+    items' = items2;
+    go' = more;
+  };
+  (p3, _close) = expect_close(r.q, "{", open_tok.span, #rBrace);
+  p4 = check_empty_dot_exposure(p3, outer_dot, r.items.exposed);
+  (p5, ty, value) = finish_destruct_rhs(p4, h, top_level, allow_omit_semi);
+  whole_exposed = match outer_dot { #none -> false, _od -> true };
+  meta = dot_bind_meta_record(whole_exposed, r.items.fields, r.items.exposed);
+  (p5, r.items.targets, meta, ty, value)
+}

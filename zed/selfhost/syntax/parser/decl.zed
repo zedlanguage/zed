@@ -1,0 +1,481 @@
+//! Top-level declaration parser: entry, annotations, and declaration dispatch
+//! (`zed/selfhost/syntax/parser/decl.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/decl.rs
+//!
+//! Third of three parts of `parser/decl.rs`: [parse_decl], [parse_annot], and [parse_decl_unannotated]. It
+//! imports the leaf parsers of `syntax.parser.decl_items` and `syntax.parser.decl_struct`. The Rust `match`
+//! over the current token with ordered guards is split in two: [keyword_route] and [lookahead_route] choose a
+//! [DeclRoute] by evaluating the guards in the Rust order and stopping at the first that holds, and
+//! [dispatch_decl] runs the parser for that route. Recovery is linear and non-cascading: a failed declaration
+//! skips to the next declaration boundary.
+
+import intern.interner.{interner_intern};
+
+import span.types.{Span, u32_max};
+
+import syntax.token.{Token, TokenKind};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{DeclAnnotated};
+
+import syntax.ast.expr_ops.{SortDir};
+
+import syntax.parser.core.{Parser, is_dot_assign};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  eat_kw,
+  enter_depth,
+  leave_depth,
+  peek,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{sync_to_decl};
+
+import syntax.parser.decl_items.{
+  alloc_decl,
+  expect_semi_or_sync,
+  parse_binding_decl,
+  parse_function,
+  parse_import,
+  parse_method,
+  parse_push_decl,
+  parse_signature_decl,
+};
+
+import syntax.parser.decl_struct.{parse_struct, parse_type_alias};
+
+/// Declaration form chosen by [parse_decl_unannotated] before it parses.
+///
+/// Mirrors the arms of the `match self.peek()` in `Parser::parse_decl_unannotated`.
+///
+/// ## Variants
+/// - `#initial`: `local initial ...`, a retired form parsed and dropped as `#error`.
+/// - `#import`: `import ...;`.
+/// - `#struct`: `struct Name ...`.
+/// - `#typeAlias`: `type Name = ...;`.
+/// - `#interface`: `interface Name ...`.
+/// - `#law`: `law name ...`.
+/// - `#proof`: `proof name ...`.
+/// - `#method`: `Receiver.name(...) ...`.
+/// - `#function`: `name(...) ...`.
+/// - `#dotIndexedDef`: dot-prefixed indexed definition inside a block.
+/// - `#indexedDef`: indexed definition `name[i] = ...;`.
+/// - `#ackPush`: acknowledged push.
+/// - `#push`: push `target <- value;`.
+/// - `#tupleDestruct`: tuple destructuring binding.
+/// - `#recordDestruct`: record destructuring binding.
+/// - `#dotBinding`: dot-prefixed binding.
+/// - `#binding`: binding `a, b = value;`.
+/// - `#signature`: type signature `name: Type;`.
+/// - `#expr`: expression statement `expr;`.
+type DeclRoute = #initial
+  | #import
+  | #struct
+  | #typeAlias
+  | #interface
+  | #law
+  | #proof
+  | #method
+  | #function
+  | #dotIndexedDef
+  | #indexedDef
+  | #ackPush
+  | #push
+  | #tupleDestruct
+  | #recordDestruct
+  | #dotBinding
+  | #binding
+  | #signature
+  | #expr;
+
+/// Parses one top-level item: an annotated declaration, a unit annotation, or a plain declaration.
+///
+/// Mirrors `Parser::parse_decl`. At the nesting limit the current token is skipped (unless it is `}` or end
+/// of input), the parser skips to the next declaration boundary, and an `#error` node spanning only the first
+/// token is returned.
+///
+/// ## Params
+/// - [p]: Parser at the item.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser after the item and its declaration.
+parse_decl(p: Parser, h: ParseHooks) -> (Parser, DeclId) {
+  start = current(p).span;
+  (p2, ok) = enter_depth(p);
+  if ok {
+    (p3, id) = parse_decl_inner(p2, h);
+    (leave_depth(p3), id)
+  } else {
+    // Skipping one token first guarantees progress before the boundary scan.
+    p3 = if !at_eof(p2) && !at(p2, #rBrace) {
+      (q, _tok) = bump(p2);
+      q
+    } else { p2 };
+    alloc_decl(sync_to_decl(p3), #error, start)
+  }
+}
+
+/// Reports whether the current token is an `@annot` token.
+///
+/// Mirrors `matches!(self.peek(), TokenKind::Annot(_))`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `true` iff the current token is `#annot`.
+peek_is_annot(p: Parser) -> bool = match peek(p) { #annot(_sym) -> true, _ -> false };
+
+/// Parses an item, routing annotated items to [parse_annotated_decl].
+///
+/// Mirrors `Parser::parse_decl_inner`.
+///
+/// ## Params
+/// - [p]: Parser at the item.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser after the item and its declaration.
+parse_decl_inner(p: Parser, h: ParseHooks) -> (Parser, DeclId) {
+  if peek_is_annot(p) then parse_annotated_decl(p, h) else parse_decl_unannotated(p, h)
+}
+
+/// Parses `@a;` (a unit annotation) or `@a @b decl` (an annotated declaration).
+///
+/// Mirrors the annotated branch of `Parser::parse_decl_inner`.
+///
+/// ## Params
+/// - [p]: Parser at the first annotation.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the `#unitAnnot` or `#annotated` declaration.
+parse_annotated_decl(p: Parser, h: ParseHooks) -> (Parser, DeclId) {
+  start = current(p).span;
+  (p2, first, first_dirs) = parse_annot(p, h);
+  (p3, semi) = eat(p2, #semi);
+  match semi {
+    #none -> parse_annot_list_decl(p3, h, start, first, first_dirs),
+    // A `;` right after the first annotation makes a unit annotation.
+    _tok -> {
+      (p4, id) = alloc_decl(p3, #unitAnnot(first), start.merge(prev_span(p3)));
+      attach = h.expr.attach_annot_sort_dirs;
+      (attach(p4, h, id, 0, first_dirs), id)
+    },
+  }
+}
+
+/// Parses the remaining annotations and the annotated declaration after the first annotation.
+///
+/// Mirrors the multi-annotation path of `Parser::parse_decl_inner`. The sort directions of each annotation
+/// are attached after the `#annotated` node exists, keyed by its id and the annotation index.
+///
+/// ## Params
+/// - [p]: Parser after the first annotation.
+/// - [h]: Hook record.
+/// - [start]: Span of the first annotation.
+/// - [first]: First annotation.
+/// - [first_dirs]: Sort directions of the first annotation.
+///
+/// ## Returns
+/// The parser and the `#annotated` declaration.
+parse_annot_list_decl(p: Parser, h: ParseHooks, start: Span, first: Annot, first_dirs: [(int, SortDir)]) -> (
+  Parser,
+  DeclId,
+) {
+  // Phase 1: collect every further annotation and its sort directions.
+  r = loop {
+    initial .q: Parser = p;
+    initial .annots: [Annot] = [first];
+    initial .annot_dirs: [[(int, SortDir)]] = [first_dirs];
+    while peek_is_annot(q);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_a_dirs = parse_annot(q, h);
+    (q2, a, dirs) = q2_a_dirs;
+    q' = q2;
+    annots' = annots.push(a);
+    annot_dirs' = annot_dirs.push(dirs);
+  };
+  // Phase 2: the declaration, then the node.
+  (p2, inner) = parse_decl_unannotated(r.q, h);
+  (p3, id) = alloc_decl(
+    p2,
+    #annotated(DeclAnnotated(annots: r.annots, decl: inner)),
+    start.merge(prev_span(p2)),
+  );
+  // Phase 3: attach the sort directions of each annotation in order, empty lists included.
+  attach = h.expr.attach_annot_sort_dirs;
+  dirs_all = r.annot_dirs;
+  p4 = loop idx {
+    initial .q: Parser = p3;
+    while idx < dirs_all.len;
+    dirs = dirs_all[idx] else #outOfBounds -> [];
+    // Rust converts the index with `u32::try_from(..).unwrap_or(u32::MAX)`.
+    slot = if idx > u32_max() then u32_max() else idx;
+    q' = attach(q, h, id, slot, dirs);
+  }.q;
+  (p4, id)
+}
+
+/// Parses one `@name` or `@name(args)` annotation.
+///
+/// Mirrors `Parser::parse_annot`. The caller has checked that the current token is `#annot`; any other token
+/// is consumed and named `_`.
+///
+/// ## Params
+/// - [p]: Parser at the annotation.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser, the annotation, and the sort directions recorded for its arguments.
+parse_annot(p: Parser, h: ParseHooks) -> (Parser, Annot, [(int, SortDir)]) {
+  (p2, tok) = bump(p);
+  (p3, name) = match tok.kind {
+    #annot(sym) -> (p2, sym),
+    _ -> {
+      (it, sym) = interner_intern(p2.interner, "_");
+      (p2 with { interner = it }, sym)
+    },
+  };
+  // Arguments are present only when `(` follows directly.
+  has_parens = at(p3, #lParen);
+  parse_call_args = h.expr.parse_call_args;
+  (p4, args, dirs) = if has_parens then parse_call_args(p3, h) else (p3, [], []);
+  (p4, Annot(name:, args:, has_parens:, span: tok.span.merge(prev_span(p4))), dirs)
+}
+
+/// Parses a declaration with no leading annotation.
+///
+/// Mirrors `Parser::parse_decl_unannotated`. An optional `local` is consumed first (and reported as retired
+/// inside a dot-assign block), then a leading top-level `.` is consumed, then the declaration form is chosen
+/// and parsed.
+///
+/// ## Params
+/// - [p]: Parser at the declaration.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser after the declaration and its id.
+parse_decl_unannotated(p: Parser, h: ParseHooks) -> (Parser, DeclId) {
+  start = current(p).span;
+  (p2, local_tok) = eat_kw(p, #local);
+  is_local = match local_tok { #none -> false, _tok -> true };
+  emit_retired = h.stmt.emit_retired_local;
+  p3 = match local_tok {
+    #none -> p2,
+    tok -> if is_dot_assign(p2) && p2.in_block_depth > 0 then emit_retired(p2, h, tok.span) else p2,
+  };
+  consume_dot = h.stmt.consume_top_level_leading_dot;
+  (p4, _consumed) = consume_dot(p3, h);
+  // Keyword forms win; the lookahead guards are tried only when no keyword form applies.
+  route = match keyword_route(peek(p4), is_local) { #none -> lookahead_route(p4, h), r -> r };
+  dispatch_decl(p4, h, start, local_tok, route)
+}
+
+/// Chooses the declaration form selected by a leading keyword.
+///
+/// Mirrors the `TokenKind::Kw(..)` arms of `Parser::parse_decl_unannotated`. `initial` selects a form only
+/// after `local`.
+///
+/// ## Params
+/// - [kind]: Current token kind.
+/// - [is_local]: Whether `local` preceded the declaration.
+///
+/// ## Returns
+/// The route, or `#none` when the token selects no keyword form.
+keyword_route(kind: TokenKind, is_local: bool) -> DeclRoute | #none = match kind {
+  #kw(kw) -> match kw {
+    #initial -> if is_local then #initial else #none,
+    #import -> #import,
+    #struct -> #struct,
+    #type -> #typeAlias,
+    #interface -> #interface,
+    #law -> #law,
+    #proof -> #proof,
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Chooses the declaration form from the token lookahead guards.
+///
+/// Mirrors the guarded `_ if ...` arms of `Parser::parse_decl_unannotated`, tried in the Rust order; the
+/// first guard that holds wins, and later guards are not evaluated. The dot-binding guard appears twice in
+/// Rust (once inside blocks before plain bindings, once after), and both lead to [DeclRoute] `#dotBinding`.
+///
+/// ## Params
+/// - [p]: Parser at the declaration, after `local` and a leading `.`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The route; `#expr` when no guard holds.
+lookahead_route(p: Parser, h: ParseHooks) -> DeclRoute {
+  is_method = h.stmt.looks_like_method_decl;
+  is_function = h.stmt.looks_like_function_decl;
+  is_dot_indexed_def = h.stmt.looks_like_dot_indexed_def_at;
+  is_indexed_def = h.stmt.looks_like_indexed_def_at;
+  is_ack_push = h.stmt.looks_like_ack_push_at;
+  is_push = h.stmt.looks_like_push;
+  is_tuple_destruct = h.stmt.looks_like_tuple_destruct_at;
+  is_record_destruct = h.stmt.looks_like_record_destruct_at;
+  is_dot_binding = h.stmt.looks_like_dot_binding_at;
+  is_binding = h.stmt.looks_like_binding;
+  is_signature = h.stmt.looks_like_signature;
+  pos = p.pos;
+  in_block = p.in_block_depth > 0;
+  if is_method(p, h) then #method else if is_function(p, h) then #function else if in_block
+    && is_dot_indexed_def(p, h, pos) then #dotIndexedDef else if is_indexed_def(
+    p,
+    h,
+    pos,
+  ) then #indexedDef else if is_ack_push(p, h, pos) then #ackPush else if is_push(
+    p,
+    h,
+  ) then #push else if is_tuple_destruct(p, h, pos) then #tupleDestruct else if is_record_destruct(
+    p,
+    h,
+    pos,
+  ) then #recordDestruct else if in_block && is_dot_binding(p, h, pos) then #dotBinding else if is_binding(
+    p,
+    h,
+  ) then #binding else if is_dot_binding(p, h, pos) then #dotBinding else if is_signature(
+    p,
+    h,
+  ) then #signature else #expr
+}
+
+/// Runs the parser for a chosen declaration form.
+///
+/// Mirrors the arm bodies of `Parser::parse_decl_unannotated`.
+///
+/// ## Params
+/// - [p]: Parser at the declaration, after `local` and a leading `.`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [local_tok]: The consumed `local` token, or `#none`.
+/// - [route]: Chosen form.
+///
+/// ## Returns
+/// The parser after the declaration and its id.
+dispatch_decl(p: Parser, h: ParseHooks, start: Span, local_tok: Token | #none, route: DeclRoute) -> (
+  Parser,
+  DeclId,
+) {
+  is_local = match local_tok { #none -> false, _tok -> true };
+  match route {
+    #initial -> parse_initial_decl(p, h, start, local_tok),
+    #import -> parse_import(p, h, start),
+    #struct -> parse_struct(p, h, start, is_local),
+    #typeAlias -> parse_type_alias(p, h, start, is_local),
+    #interface -> {
+      f = h.stmt.parse_interface;
+      f(p, h, start, is_local)
+    },
+    #law -> {
+      f = h.stmt.parse_law_decl;
+      f(p, h, start, is_local)
+    },
+    #proof -> {
+      f = h.stmt.parse_proof_decl;
+      f(p, h, start, is_local)
+    },
+    #method -> parse_method(p, h, start, is_local),
+    #function -> parse_function(p, h, start, is_local),
+    #dotIndexedDef -> {
+      f = h.stmt.parse_dot_indexed_def_decl;
+      f(p, h, start)
+    },
+    #indexedDef -> {
+      f = h.stmt.parse_indexed_def_decl;
+      f(p, h, start, is_local)
+    },
+    #ackPush -> {
+      f = h.stmt.parse_ack_push_decl;
+      f(p, h, start)
+    },
+    #push -> parse_push_decl(p, h, start),
+    #tupleDestruct -> {
+      f = h.stmt.parse_tuple_destruct_decl;
+      f(p, h, start, is_local)
+    },
+    #recordDestruct -> {
+      f = h.stmt.parse_record_destruct_decl;
+      f(p, h, start, is_local)
+    },
+    #dotBinding -> {
+      f = h.stmt.parse_dot_binding_decl;
+      f(p, h, start, is_local)
+    },
+    #binding -> parse_binding_decl(p, h, start, is_local),
+    #signature -> parse_signature_decl(p, h, start, is_local),
+    #expr -> parse_expr_decl(p, h, start),
+  }
+}
+
+/// Parses the retired `local initial ...` form and drops it as an `#error` declaration.
+///
+/// Mirrors the `Keyword::Initial` arm of `Parser::parse_decl_unannotated`. Outside dot-assign mode the
+/// `local` before `initial` is reported; the statement itself is parsed for its diagnostics and discarded.
+///
+/// ## Params
+/// - [p]: Parser at `initial`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+/// - [local_tok]: The consumed `local` token.
+///
+/// ## Returns
+/// The parser after the statement and the `#error` declaration.
+parse_initial_decl(p: Parser, h: ParseHooks, start: Span, local_tok: Token | #none) -> (Parser, DeclId) {
+  emit_initial = h.stmt.emit_local_initial_error;
+  p2 = match local_tok { #none -> p, tok -> if !is_dot_assign(p) then emit_initial(p, h, tok.span) else p };
+  parse_initial_stmt = h.stmt.parse_initial_stmt;
+  (p3, _stmt) = parse_initial_stmt(p2, h, start);
+  alloc_decl(p3, #error, start.merge(prev_span(p3)))
+}
+
+/// Parses an expression statement `expr;`.
+///
+/// Mirrors the fallback arm of `Parser::parse_decl_unannotated`. When the expression is an `#error` node, the
+/// parser skips one token if nothing was consumed, then skips to the next declaration boundary and returns an
+/// `#error` declaration.
+///
+/// ## Params
+/// - [p]: Parser at the expression.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of the declaration.
+///
+/// ## Returns
+/// The parser after the statement and the `#expr` or `#error` declaration.
+parse_expr_decl(p: Parser, h: ParseHooks, start: Span) -> (Parser, DeclId) {
+  decl_pos = p.pos;
+  parse_expr = h.expr.parse_expr;
+  (p2, expr) = parse_expr(p, h);
+  failed = match arena_expr(p2.arena, expr) { #error -> true, _ -> false };
+  if failed {
+    // Skipping one token when nothing was consumed guarantees progress.
+    p3 = if p2.pos == decl_pos && !at_eof(p2) && !at(p2, #rBrace) {
+      (q, _tok) = bump(p2);
+      q
+    } else { p2 };
+    p4 = sync_to_decl(p3);
+    alloc_decl(p4, #error, start.merge(prev_span(p4)))
+  } else {
+    p3 = expect_semi_or_sync(p2);
+    alloc_decl(p3, #expr(expr), start.merge(prev_span(p3)))
+  }
+}

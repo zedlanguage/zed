@@ -1,0 +1,310 @@
+//! Linear `O(V + E)` static verifier for parsed PEG grammars.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/verify.rs
+//!
+//! `verify_peg` reports duplicate rules, undefined nonterminals and unguarded left recursion, in that order,
+//! and otherwise returns one [RuleSummary] per rule. Rule names map to dense indices through
+//! `syntax/peg/rule_index.zed`; nullability uses a reverse-dependency worklist; strongly connected components
+//! and the cycle check live in `syntax/peg/verify_lr.zed`. The layer sort uses a 256-entry presence table.
+
+import ds.graph.{DiGraph, digraph_from_edges, digraph_successors};
+
+import ds.id.{NodeId, fill_bools, fill_ints, iota_ints, set_bool, set_int};
+
+import syntax.peg.rule_index.{
+  RuleIndex,
+  rule_index_define,
+  rule_index_is_defined_or_external,
+  rule_index_lookup_rule,
+  rule_index_mark_external,
+  rule_index_new,
+};
+
+import syntax.peg.types.{
+  PegAlt,
+  PegError,
+  PegErrorDuplicateRule,
+  PegErrorUndefinedRule,
+  PegGrammar,
+  PegReport,
+  PegRule,
+  RuleSummary,
+};
+
+import syntax.peg.verify_expr.{FirstRefs, collect_first_refs, collect_refs, expr_nullable};
+
+import syntax.peg.verify_lr.{classify_left_recursion};
+
+/// Statically verifies a parsed [PegGrammar].
+///
+/// Mirrors `verify_peg`. Names in [external_rules] count as defined.
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+/// - [external_rules]: Predefined rule names (for example the lexer token kinds).
+///
+/// ## Returns
+/// The per-rule summaries and the sorted guarded left-recursive SCCs.
+///
+/// ## Fails
+/// - [#errors]: Every error found, duplicates first, then undefined references, then unguarded cycles.
+verify_peg(gram: PegGrammar, external_rules: [Utf8String]) -> PegReport | #errors([PegError]) {
+  (ix, dup_errors) = build_rule_index(gram, external_rules);
+  n = gram.rules.len;
+  (rev_deps, ref_errors) = collect_reverse_deps(gram, ix, dup_errors);
+  nullable = compute_nullable(gram, ix, rev_deps);
+  adj = build_first_graph(gram, ix, nullable);
+  lr = classify_left_recursion(gram, ix, nullable, adj, ref_errors);
+  if lr.errors.len > 0 { #errors(lr.errors) } else {
+    // Every rule gets a summary in declaration order.
+    rules = loop idx {
+      initial .out: [RuleSummary] = [];
+      while idx < n;
+      rule: PegRule = gram.rules[idx] else #outOfBounds -> PegRule(name: "", line: 0, alternatives: []);
+      out' = out.push(
+        RuleSummary(
+          name: rule.name,
+          line: rule.line,
+          alternative_count: rule.alternatives.len,
+          layers: sorted_layers(rule),
+          nullable: nullable[idx] else #outOfBounds -> false,
+          left_recursive: lr.nodes[idx] else #outOfBounds -> false,
+        ),
+      );
+    }.out;
+    PegReport(rules:, left_recursive_sccs: lr.sccs)
+  }
+}
+
+/// Returns the distinct layer tags of [rule]'s alternatives in ascending order.
+///
+/// Mirrors the `BTreeSet<u8>` collection in `verify_peg`. Tags fit in `0..=255`, so a presence table sorts
+/// them in linear time.
+///
+/// ## Params
+/// - [rule]: Rule whose alternatives are scanned.
+///
+/// ## Returns
+/// The sorted, deduplicated layer tags.
+local sorted_layers(rule: PegRule) -> [int] {
+  seen = loop i {
+    initial .marks = fill_bools(256, false);
+    while i < rule.alternatives.len;
+    alt: PegAlt = rule.alternatives[i] else #outOfBounds -> PegAlt(expr: #seq([]), layer: #none, line: 0);
+    marks' = match alt.layer { #none -> marks, l -> set_bool(marks, l, true) };
+  }.marks;
+  loop v {
+    initial .out: [int] = [];
+    while v < 256;
+    if seen[v] else #outOfBounds -> false {
+      out' = out.push(v);
+    };
+  }.out
+}
+
+/// Builds the rule-name table and reports duplicate rule names.
+///
+/// Mirrors `build_rule_index`. External names are marked first; then rules are defined in order, and each
+/// later rule with a taken name yields a `#duplicateRule` error naming the first definition's line.
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+/// - [external_rules]: Predefined rule names.
+///
+/// ## Returns
+/// The table and the duplicate-rule errors in rule order.
+local build_rule_index(gram: PegGrammar, external_rules: [Utf8String]) -> (RuleIndex, [PegError]) {
+  marked = loop i {
+    initial .ix = rule_index_new();
+    while i < external_rules.len;
+    ix' = rule_index_mark_external(ix, external_rules[i] else #outOfBounds -> "");
+  }.ix;
+  r = loop idx {
+    initial .ix = marked;
+    initial .errors: [PegError] = [];
+    while idx < gram.rules.len;
+    rule: PegRule = gram.rules[idx] else #outOfBounds -> PegRule(name: "", line: 0, alternatives: []);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    next_prev = rule_index_define(ix, rule.name, idx);
+    (next, prev) = next_prev;
+    ix' = next;
+    // The first definition keeps the name; every later one is an error.
+    errors' = match prev {
+      #none -> errors,
+      p -> {
+        first: PegRule = gram.rules[p] else #outOfBounds -> rule;
+        errors.push(
+          #duplicateRule(PegErrorDuplicateRule(name: rule.name, first_line: first.line, line: rule.line)),
+        )
+      },
+    };
+  };
+  (r.ix, r.errors)
+}
+
+/// Reports undefined references and builds the reverse dependency lists.
+///
+/// Mirrors `collect_reverse_deps`: the successors of `t` list, once each, every rule that references rule
+/// `t`. Undefined targets yield one `#undefinedRule` error per occurrence, in reference order.
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+/// - [ix]: Rule-name table.
+/// - [errors]: Errors found so far.
+///
+/// ## Returns
+/// The reverse dependency graph (successors of `t` are the rules that reference `t`, in rule order) and
+/// [errors] with the undefined-reference errors appended.
+local collect_reverse_deps(gram: PegGrammar, ix: RuleIndex, errors: [PegError]) -> (DiGraph, [PegError]) {
+  n = gram.rules.len;
+  r = loop idx {
+    // Edges `t -> idx` in discovery order; the CSR build keeps that order per target.
+    initial .edges: [(NodeId, NodeId)] = [];
+    initial .errs = errors;
+    // `seen[t] == idx + 1` means rule `idx` is already listed under `t`.
+    initial seen = fill_ints(n, 0);
+    while idx < n;
+    rule: PegRule = gram.rules[idx] else #outOfBounds -> PegRule(name: "", line: 0, alternatives: []);
+    st = loop a {
+      initial .edges2 = edges;
+      initial .errs2 = errs;
+      initial .seen2 = seen;
+      while a < rule.alternatives.len;
+      alt: PegAlt = rule.alternatives[a] else #outOfBounds -> PegAlt(expr: #seq([]), layer: #none, line: 0);
+      refs = collect_refs(alt.expr, []);
+      inner = loop j {
+        initial .edges3 = edges2;
+        initial .errs3 = errs2;
+        initial .seen3 = seen2;
+        while j < refs.len;
+        target = refs[j] else #outOfBounds -> "";
+        if !rule_index_is_defined_or_external(ix, target) {
+          errs3' = errs3.push(
+            #undefinedRule(PegErrorUndefinedRule(rule: rule.name, target:, line: alt.line)),
+          );
+        } else {
+          t = match rule_index_lookup_rule(ix, target) { #none -> -1, k -> k };
+          // List rule `idx` under target `t` once, however often it refers to `t`.
+          if t >= 0 && (seen3[t] else #outOfBounds -> 0) != idx + 1 {
+            seen3' = set_int(seen3, t, idx + 1);
+            edges3' = edges3.push((NodeId(raw: t), NodeId(raw: idx)));
+          };
+        };
+      };
+      edges2' = inner.edges3;
+      errs2' = inner.errs3;
+      seen2' = inner.seen3;
+    };
+    edges' = st.edges2;
+    errs' = st.errs2;
+    seen' = st.seen2;
+  };
+  (digraph_from_edges(n, r.edges), r.errs)
+}
+
+/// Computes which rules can match the empty string.
+///
+/// Mirrors `compute_nullable`: every rule starts in a FIFO queue; a rule that becomes nullable re-queues each
+/// referencing rule that is not nullable and not already queued.
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+/// - [ix]: Rule-name table.
+/// - [rev_deps]: Reverse dependency graph from `collect_reverse_deps`.
+///
+/// ## Returns
+/// The per-rule nullability flags.
+local compute_nullable(gram: PegGrammar, ix: RuleIndex, rev_deps: DiGraph) -> [bool] {
+  n = gram.rules.len;
+  loop {
+    initial .nullable = fill_bools(n, false);
+    // The queue is an append-only array read from `head`.
+    initial queue = iota_ints(n);
+    initial head = 0;
+    initial in_queue = fill_bools(n, true);
+    while head < queue.len;
+    idx = queue[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    popped = set_bool(in_queue, idx, false);
+    if !(nullable[idx] else #outOfBounds -> true) && rule_is_nullable(gram, ix, nullable, idx) {
+      now = set_bool(nullable, idx, true);
+      nullable' = now;
+      parents = digraph_successors(rev_deps, NodeId(raw: idx));
+      // Queue each parent that is not nullable yet and not already queued.
+      q = loop p {
+        initial .qs = queue;
+        initial .flags = popped;
+        while p < parents.len;
+        parent = (parents[p] else #outOfBounds -> NodeId(raw: 0)).raw;
+        if !(now[parent] else #outOfBounds -> true) && !(flags[parent] else #outOfBounds -> true) {
+          qs' = qs.push(parent);
+          flags' = set_bool(flags, parent, true);
+        };
+      };
+      queue' = q.qs;
+      in_queue' = q.flags;
+    } else {
+      in_queue' = popped;
+    };
+  }.nullable
+}
+
+/// Returns `true` when some alternative of rule [idx] is nullable under [nullable].
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+/// - [ix]: Rule-name table.
+/// - [nullable]: Nullability flags known so far.
+/// - [idx]: Rule index.
+///
+/// ## Returns
+/// `true` iff one alternative of the rule can match the empty string.
+local rule_is_nullable(gram: PegGrammar, ix: RuleIndex, nullable: [bool], idx: int) -> bool {
+  alts: [PegAlt] = (gram.rules[idx]
+    else #outOfBounds -> PegRule(name: "", line: 0, alternatives: [])).alternatives;
+  loop a {
+    initial .found = false;
+    while a < alts.len && !found;
+    found' = expr_nullable(
+      (alts[a] else #outOfBounds -> PegAlt(expr: #seq([]), layer: #none, line: 0)).expr,
+      ix,
+      nullable,
+    );
+  }.found
+}
+
+/// Builds the left-corner graph: an edge `u -> v` when rule `u` can reach rule `v` at offset 0.
+///
+/// Mirrors `build_first_graph`; successors keep the order in which `collect_first_refs` finds them.
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+/// - [ix]: Rule-name table.
+/// - [nullable]: Final per-rule nullability.
+///
+/// ## Returns
+/// The successor list of every rule.
+local build_first_graph(gram: PegGrammar, ix: RuleIndex, nullable: [bool]) -> [[int]] {
+  n = gram.rules.len;
+  loop idx {
+    initial .adj: [[int]] = [];
+    initial seen = fill_ints(n, 0);
+    while idx < n;
+    alts: [PegAlt] = (gram.rules[idx]
+      else #outOfBounds -> PegRule(name: "", line: 0, alternatives: [])).alternatives;
+    // Stamp `idx + 1` dedups targets within this rule's first set.
+    first = loop a {
+      initial .acc = FirstRefs(seen_stamp: seen, out: []);
+      while a < alts.len;
+      acc' = collect_first_refs(
+        (alts[a] else #outOfBounds -> PegAlt(expr: #seq([]), layer: #none, line: 0)).expr,
+        ix,
+        nullable,
+        idx + 1,
+        acc,
+      );
+    }.acc;
+    seen' = first.seen_stamp;
+    adj' = adj.push(first.out);
+  }.adj
+}

@@ -1,0 +1,198 @@
+//! Parenthesized arrow parameter lists `(x: A, y: B) -> R` (`zed/selfhost/syntax/parser/ty_arrow.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/ty.rs
+//!
+//! Holds `try_parse_arrow_params` of `parser/ty.rs`, split out of `syntax.parser.ty` to keep each file under
+//! the size limit. `syntax.parser.ty` imports this file, so the calls back into `parse_type` go through
+//! [ParseHooks]. The check for an arrow after `)` is `O(1)` through the precomputed bracket table; the list
+//! is parsed in time linear in its tokens plus the cost of parsing the parameter types.
+
+import intern.interner.{SymId, interner_intern};
+
+import span.types.{Span};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.error_payload.{SyntaxErrorHalfNamedArrow};
+
+import syntax.ast.ty_pat.{ArrowParam};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  expect_close,
+  expect_ident,
+  find_matching_paren,
+  peek,
+  peek_at,
+  prev_span,
+  push_error,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item};
+
+import syntax.parser.ty_primary.{ty_alloc, ty_is_ident};
+
+/// Reports whether the token at [idx] is `->` or `->?`.
+///
+/// Mirrors
+/// `matches!(self.tokens.get(idx).map(|t| t.kind), Some(TokenKind::Arrow | TokenKind::PartialArrow))`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [idx]: Token index.
+///
+/// ## Returns
+/// `true` iff the token exists and is an arrow.
+is_arrow_at(p: Parser, idx: int) -> bool = match p.tokens[idx] else #outOfBounds -> #none {
+  #none -> false,
+  tok -> match tok.kind { #arrow -> true, #partialArrow -> true, _ -> false },
+};
+
+/// Parses a parenthesized arrow parameter list when `(...)` at the cursor is followed by `->` or `->?`.
+///
+/// Mirrors `Parser::try_parse_arrow_params`. Accepts `()`, `(x: T, ...)`, `(A, B)`, and `(T,)`; `(..)` is
+/// left for the primary parser. Without a following arrow nothing is consumed.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the parameters, or the unchanged parser and `#none`.
+try_parse_arrow_params(p: Parser, h: ParseHooks) -> (Parser, [ArrowParam] | #none) {
+  any_tuple = tok_kind_eq(peek_at(p, 1), #dotDot) && tok_kind_eq(peek_at(p, 2), #rParen);
+  if !at(p, #lParen) || any_tuple { (p, #none) } else {
+    match find_matching_paren(p, p.pos) {
+      #none -> (p, #none),
+      close -> if is_arrow_at(p, close + 1) {
+        (p1, params) = parse_arrow_params(p, h);
+        some_params: [ArrowParam] | #none = params;
+        (p1, some_params)
+      } else { (p, #none) },
+    }
+  }
+}
+
+/// Parses the arrow parameter list `( ... )` once [try_parse_arrow_params] has seen the arrow after it.
+///
+/// Mirrors the part of `Parser::try_parse_arrow_params` after the lookahead. Mixing named and unnamed
+/// parameters records `#halfNamedArrow` and drops all names. A single unnamed parameter followed by `,` is
+/// wrapped in a one-element `#tuple` type.
+///
+/// ## Params
+/// - [p]: Parser state at `(`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the parameters.
+parse_arrow_params(p: Parser, h: ParseHooks) -> (Parser, [ArrowParam]) {
+  (p1, open) = bump(p);
+  open_span = open.span;
+  f_type = h.expr.parse_type;
+  // Read parameters until `)`, end of input, or a separator failure.
+  r = loop {
+    initial .q: Parser = p1;
+    initial .params: [ArrowParam] = [];
+    initial .first_had_comma: bool = false;
+    initial .go: bool = true;
+    while go && !at(q, #rParen) && !at_eof(q);
+    err_before = q.errors.len;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q1_name_named_ok = parse_arrow_param_name(q);
+    (q1, name, named_ok) = q1_name_named_ok;
+    if named_ok {
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q2_ty = f_type(q1, h);
+      (q2, ty) = q2_ty;
+      params2 = params.push(ArrowParam(name:, ty:));
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q3_cont = finish_delim_item(q2, #rParen, err_before, "`,` or `)`");
+      (q3, cont) = q3_cont;
+      q' = q3;
+      params' = params2;
+      first_had_comma' = first_had_comma || cont && params2.len == 1;
+      go' = cont;
+    } else {
+      q' = q1;
+      go' = false;
+    };
+  };
+  (p2, _close) = expect_close(r.q, "(", open_span, #rParen);
+  (p3, params3) = drop_half_names(p2, r.params, open_span);
+  wrap = params3.len == 1 && r.first_had_comma;
+  match params3[0] else #outOfBounds -> #none {
+    #none -> (p3, params3),
+    only -> match only.name {
+      #none -> if wrap {
+        (p4, tuple_id) = ty_alloc(p3, #tuple([only.ty]), open_span.merge(prev_span(p3)));
+        (p4, [only with { ty = tuple_id }])
+      } else { (p3, params3) },
+      _named -> (p3, params3),
+    },
+  }
+}
+
+/// Parses the optional `name:` or `_:` prefix of an arrow parameter.
+///
+/// Mirrors the `name` computation in `Parser::try_parse_arrow_params`. The `expect_ident` failure branch
+/// cannot be taken, because the identifier was checked first; it is kept to match Rust.
+///
+/// ## Params
+/// - [p]: Parser state at the parameter.
+///
+/// ## Returns
+/// The parser, the name or `#none`, and `false` when the parameter list must stop.
+parse_arrow_param_name(p: Parser) -> (Parser, SymId | #none, bool) {
+  at_underscore = tok_kind_eq(peek(p), #underscore);
+  is_named = (ty_is_ident(peek(p)) || at_underscore) && tok_kind_eq(peek_at(p, 1), #colon);
+  if !is_named { (p, #none, true) } else if at_underscore {
+    (p1, _wild) = bump(p);
+    (it, sym) = interner_intern(p1.interner, "_");
+    (p2, _colon) = bump(p1 with { interner = it });
+    (p2, sym, true)
+  } else {
+    (p1, got) = expect_ident(p, "parameter name");
+    match got {
+      #none -> (p1, #none, false),
+      g -> {
+        (sym, _sym_span) = g;
+        (p2, _colon) = bump(p1);
+        (p2, sym, true)
+      },
+    }
+  }
+}
+
+/// Records `#halfNamedArrow` and drops every name when named and unnamed arrow parameters are mixed.
+///
+/// Mirrors the `has_named && has_unnamed` check of `Parser::try_parse_arrow_params`.
+///
+/// ## Params
+/// - [p]: Parser state just after `)`.
+/// - [params]: Parsed parameters.
+/// - [open_span]: Span of `(`.
+///
+/// ## Returns
+/// The parser and the parameters, unnamed when they were mixed.
+drop_half_names(p: Parser, params: [ArrowParam], open_span: Span) -> (Parser, [ArrowParam]) {
+  named = loop i {
+    initial .n: int = 0;
+    while i < params.len;
+    n' = n
+      + match params[i] else #outOfBounds -> #none {
+        #none -> 0,
+        ap -> match ap.name { #none -> 0, _s -> 1 },
+      };
+  }.n;
+  if named == 0 || named == params.len { (p, params) } else {
+    span = open_span.merge(prev_span(p));
+    p1 = push_error(p, #halfNamedArrow(SyntaxErrorHalfNamedArrow(span:)));
+    (p1, for ap in params { ap with { name = #none } })
+  }
+}

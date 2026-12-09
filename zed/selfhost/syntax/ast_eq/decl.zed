@@ -1,0 +1,384 @@
+//! Structural equality of declarations: imports, structs, type aliases, functions, methods, bindings, indexed
+//! definitions, push declarations, annotations, signatures and expression declarations.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq/decl.rs
+//!
+//! [ctx_step_decl] compares one declaration pair and pushes its child pairs onto the work stack. The match is
+//! split into a chain of fallbacks, as in Rust: [ctx_step_decl_callable], [ctx_step_decl_bindings],
+//! [ctx_step_decl_meta], and finally `ctx_step_decl_spec` in `decl_spec.zed`. The Rust `push_*` helpers of
+//! `decl.rs` live in `decl_push.zed`, so that `expr` and `expr_ctrl` can share them without an import cycle.
+//!
+//! The DotAssign bind metadata of a declaration is compared before its node. Push order is exactly the Rust
+//! order, and each helper is linear in the lengths of the lists it compares.
+
+import syntax.ast.{arena_decl};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{Decl, ImportKind, StructField, TestCase};
+
+import syntax.ast.dot_assign_arena.{arena_decl_dot_meta};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import syntax.ast.side.{arena_import_pin_annot, arena_struct_grammar};
+
+import syntax.ast.spec_meta_arena.{arena_struct_laws};
+
+import syntax.ast_eq.ctx.{
+  EqCtx,
+  EqStep,
+  EqTask,
+  clamp_u32_index,
+  ctx_dot_meta_eq,
+  ctx_opt_sym_eq,
+  ctx_push_opt_ty,
+  ctx_sym_eq,
+  ctx_sym_slice_eq,
+  id_debug,
+  mismatch,
+};
+
+import syntax.ast_eq.decl_push.{
+  ctx_push_callable_tail,
+  ctx_push_decl_annot,
+  ctx_push_decl_params,
+  ctx_push_struct_field,
+  ctx_push_type_param_decls,
+};
+
+import syntax.ast_eq.decl_spec.{ctx_push_decl_proofs, ctx_push_struct_laws, ctx_step_decl_spec};
+
+import syntax.ast_eq.stmt.{
+  ctx_push_bind_targets,
+  ctx_push_boundaries,
+  ctx_push_index_keys,
+  ctx_push_push_target,
+};
+
+/// Compares the kinds of two imports.
+///
+/// Mirrors the `kind_ok` match of the `Import` arm of `EqCtx::step_decl`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [k1]: Kind of the first arena.
+/// - [k2]: Kind of the second arena.
+///
+/// ## Returns
+/// `true` iff both are unit imports with equal aliases, or both are selective imports with equal names.
+local ctx_import_kind_eq(c: EqCtx, k1: ImportKind, k2: ImportKind) -> bool = match (k1, k2) {
+  (#unit(x), #unit(y)) -> ctx_opt_sym_eq(c, x.alias, y.alias),
+  (#selective(x), #selective(y)) -> ctx_sym_slice_eq(c, x.names, y.names),
+  _ -> false,
+};
+
+/// Compares the fields of two structs.
+///
+/// Mirrors `f1.iter().zip(f2).all(|(x, y)| self.push_struct_field(x, y))` in the `Struct` arm.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [f1]: Fields of the first arena.
+/// - [f2]: Fields of the second arena; the caller has checked the lengths are equal.
+///
+/// ## Returns
+/// The updated stack and `true` iff every field pair matches.
+local ctx_push_struct_fields(c: EqCtx, w: [EqTask], f1: [StructField], f2: [StructField]) -> (
+  [EqTask],
+  bool,
+) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair, as `Iterator::all` does.
+    initial .work = w;
+    initial .ok = true;
+    while ok && i < f1.len;
+    (work', ok') = match f1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match f2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        y -> ctx_push_struct_field(c, work, x, y),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares one declaration pair and pushes its child pairs.
+///
+/// Mirrors `EqCtx::step_decl`. The bind metadata is compared first; the node match then covers imports,
+/// structs and type aliases, and defers the rest to [ctx_step_decl_callable].
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Declaration of the first arena.
+/// - [d2]: Declaration of the second arena.
+///
+/// ## Returns
+/// `#ok` with the updated stack, or `#err` with `declaration DeclId(a) != DeclId(b)` of kind `"decl"`.
+ctx_step_decl(c: EqCtx, w: [EqTask], d1: DeclId, d2: DeclId) -> EqStep {
+  meta_ok = ctx_dot_meta_eq(c, arena_decl_dot_meta(c.a, d1), arena_decl_dot_meta(c.b, d2));
+  // The node is inspected only when the metadata matched, as the Rust `&&` short-circuits.
+  (w2, ok) = if !meta_ok then (w, false) else match (arena_decl(c.a, d1), arena_decl(c.b, d2)) {
+    (#import(x), #import(y)) -> (
+      w,
+      ctx_sym_slice_eq(c, x.path, y.path)
+        && ctx_import_kind_eq(c, x.kind, y.kind)
+        && ctx_opt_sym_eq(c, x.pin, y.pin)
+        && ctx_opt_sym_eq(c, arena_import_pin_annot(c.a, d1), arena_import_pin_annot(c.b, d2)),
+    ),
+    (#struct(x), #struct(y)) -> ctx_step_struct(
+      c,
+      w,
+      d1,
+      d2,
+      x.is_local == y.is_local
+        && ctx_sym_eq(c, x.name, y.name)
+        && ctx_push_type_param_decls(c, x.type_params, y.type_params),
+      x.fields,
+      y.fields,
+    ),
+    (#typeAlias(x), #typeAlias(y)) -> (
+      w.push(#type((x.ty, y.ty))),
+      x.is_local == y.is_local
+        && ctx_sym_eq(c, x.name, y.name)
+        && ctx_push_type_param_decls(c, x.type_params, y.type_params),
+    ),
+    (x, y) -> ctx_step_decl_callable(c, w, d1, d2, x, y),
+  };
+  if ok then #ok(w2) else #err(
+    mismatch("decl", "declaration " ++ id_debug("DeclId", d1) ++ " != " ++ id_debug("DeclId", d2)),
+  )
+}
+
+/// Finishes the `Struct` arm of [ctx_step_decl] after the locality, name and type parameters.
+///
+/// Mirrors the tail of the Rust `&&` chain: field count, fields, struct laws, then struct grammar.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Struct of the first arena (the key of its law and grammar side tables).
+/// - [d2]: Struct of the second arena.
+/// - [head_ok]: Result of the locality, name and type parameter comparisons.
+/// - [f1]: Fields of the first arena.
+/// - [f2]: Fields of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff [head_ok] holds and every later comparison matches.
+local ctx_step_struct(
+  c: EqCtx,
+  w: [EqTask],
+  d1: DeclId,
+  d2: DeclId,
+  head_ok: bool,
+  f1: [StructField],
+  f2: [StructField],
+) -> ([EqTask], bool) {
+  // Each stage runs only when every earlier stage matched.
+  (w2, fields_ok) = if head_ok && f1.len == f2.len then ctx_push_struct_fields(c, w, f1, f2) else (w, false);
+  (w3, laws_ok) = if fields_ok then ctx_push_struct_laws(
+    c,
+    w2,
+    arena_struct_laws(c.a, d1),
+    arena_struct_laws(c.b, d2),
+  ) else (w2, false);
+  (w3, laws_ok && ctx_opt_sym_eq(c, arena_struct_grammar(c.a, d1), arena_struct_grammar(c.b, d2)))
+}
+
+/// Compares one function or method pair, deferring every other pair to [ctx_step_decl_bindings].
+///
+/// Mirrors `EqCtx::step_decl_callable`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Declaration of the first arena (the key of its parameter pattern and proof side tables).
+/// - [d2]: Declaration of the second arena.
+/// - [x]: Node of [d1], if it exists.
+/// - [y]: Node of [d2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_decl_callable(
+  c: EqCtx,
+  w: [EqTask],
+  d1: DeclId,
+  d2: DeclId,
+  x: Decl | #none,
+  y: Decl | #none,
+) -> ([EqTask], bool) = match (x, y) {
+  (#function(u), #function(v)) -> ctx_callable_rest(
+    c,
+    w,
+    d1,
+    d2,
+    u.is_local == v.is_local && ctx_sym_eq(c, u.name, v.name),
+    (u.params, u.ret_ty, u.body, u.tests),
+    (v.params, v.ret_ty, v.body, v.tests),
+  ),
+  // A method compares its receiver between the locality and the name.
+  (#method(u), #method(v)) -> ctx_callable_rest(
+    c,
+    w,
+    d1,
+    d2,
+    u.is_local == v.is_local && ctx_sym_eq(c, u.receiver, v.receiver) && ctx_sym_eq(c, u.name, v.name),
+    (u.params, u.ret_ty, u.body, u.tests),
+    (v.params, v.ret_ty, v.body, v.tests),
+  ),
+  _ -> ctx_step_decl_bindings(c, w, d1, d2, x, y),
+};
+
+/// Finishes a function or method comparison after the locality, receiver and name.
+///
+/// Mirrors the tail of the Rust `&&` chain shared by both arms of `EqCtx::step_decl_callable`: parameters,
+/// return type, body and tests, then proofs.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Declaration of the first arena.
+/// - [d2]: Declaration of the second arena.
+/// - [head_ok]: Result of the locality, receiver and name comparisons.
+/// - [p]: Parameters, return type, body and tests of the first arena.
+/// - [q]: Parameters, return type, body and tests of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff [head_ok] holds and every later comparison matches.
+local ctx_callable_rest(
+  c: EqCtx,
+  w: [EqTask],
+  d1: DeclId,
+  d2: DeclId,
+  head_ok: bool,
+  p: ([Param], TypeId | #none, ExprId, [TestCase]),
+  q: ([Param], TypeId | #none, ExprId, [TestCase]),
+) -> ([EqTask], bool) {
+  (p1, r1, b1, ts1) = p;
+  (p2, r2, b2, ts2) = q;
+  // Each stage runs only when every earlier stage matched.
+  (w2, params_ok) = if head_ok then ctx_push_decl_params(c, w, d1, p1, d2, p2) else (w, false);
+  (w3, tail_ok) = if params_ok then ctx_push_callable_tail(w2, r1, r2, b1, b2, ts1, ts2) else (w2, false);
+  if tail_ok then ctx_push_decl_proofs(c, w3, d1, d2) else (w3, false)
+}
+
+/// Compares one binding, indexed definition or push pair, deferring every other pair to [ctx_step_decl_meta].
+///
+/// Mirrors `EqCtx::step_decl_bindings`. Each arm pushes its value pair first.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Declaration of the first arena.
+/// - [d2]: Declaration of the second arena.
+/// - [x]: Node of [d1], if it exists.
+/// - [y]: Node of [d2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_decl_bindings(
+  c: EqCtx,
+  w: [EqTask],
+  d1: DeclId,
+  d2: DeclId,
+  x: Decl | #none,
+  y: Decl | #none,
+) -> ([EqTask], bool) = match (x, y) {
+  (#bind(u), #bind(v)) -> {
+    pushed = w.push(#expr((u.value, v.value)));
+    if u.is_local == v.is_local && ctx_push_bind_targets(c, u.targets, v.targets) then ctx_push_opt_ty(
+      pushed,
+      u.ty,
+      v.ty,
+    ) else (pushed, false)
+  },
+  (#indexedDef(u), #indexedDef(v)) -> {
+    // Keys run only when locality and name match; boundaries only after the keys match.
+    pushed = w.push(#expr((u.value, v.value)));
+    (w2, keys_ok) = if u.is_local == v.is_local && ctx_sym_eq(c, u.name, v.name) then ctx_push_index_keys(
+      c,
+      pushed,
+      u.keys,
+      v.keys,
+    ) else (pushed, false);
+    if keys_ok then ctx_push_boundaries(c, w2, u.boundaries, v.boundaries) else (w2, false)
+  },
+  (#push(u), #push(v)) -> ctx_push_push_target(c, w.push(#expr((u.value, v.value))), u.target, v.target),
+  _ -> ctx_step_decl_meta(c, w, d1, d2, x, y),
+};
+
+/// Compares the annotation lists of two annotated declarations.
+///
+/// Mirrors the `a1.iter().zip(a2).enumerate().all(..)` closure of the `Annotated` arm.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Annotated declaration of the first arena.
+/// - [d2]: Annotated declaration of the second arena.
+/// - [a1]: Annotations of the first arena.
+/// - [a2]: Annotations of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every annotation pair matches.
+local ctx_push_decl_annots(c: EqCtx, w: [EqTask], d1: DeclId, d2: DeclId, a1: [Annot], a2: [Annot]) -> (
+  [EqTask],
+  bool,
+) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal annotation pair.
+    initial .work = w;
+    initial .ok = a1.len == a2.len;
+    while ok && i < a1.len;
+    (work', ok') = match a1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      u -> match a2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        v -> ctx_push_decl_annot(c, work, d1, d2, clamp_u32_index(i), u, v),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares one annotated, unit annotation, signature or expression pair, deferring every other pair to
+/// `ctx_step_decl_spec`.
+///
+/// Mirrors `EqCtx::step_decl_meta`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Declaration of the first arena (the key of its annotation side tables).
+/// - [d2]: Declaration of the second arena.
+/// - [x]: Node of [d1], if it exists.
+/// - [y]: Node of [d2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_decl_meta(c: EqCtx, w: [EqTask], d1: DeclId, d2: DeclId, x: Decl | #none, y: Decl | #none) -> (
+  [EqTask],
+  bool,
+) = match (x, y) {
+  // The inner declaration pair is pushed before the annotations are compared.
+  (#annotated(u), #annotated(v)) -> ctx_push_decl_annots(
+    c,
+    w.push(#decl((u.decl, v.decl))),
+    d1,
+    d2,
+    u.annots,
+    v.annots,
+  ),
+  (#unitAnnot(u), #unitAnnot(v)) -> ctx_push_decl_annot(c, w, d1, d2, 0, u, v),
+  (#signature(u), #signature(v)) -> (
+    w.push(#type((u.ty, v.ty))),
+    u.is_local == v.is_local && ctx_sym_eq(c, u.name, v.name),
+  ),
+  (#expr(u), #expr(v)) -> (w.push(#expr((u, v))), true),
+  _ -> ctx_step_decl_spec(c, w, d1, d2, x, y),
+};

@@ -1,0 +1,129 @@
+//! Dense symbol table that maps PEG rule names to rule indices for the verifier.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/verify.rs
+//!
+//! The Rust `RuleIndex` struct and its methods live in `verify.rs`. Both `verify_expr.rs` and `verify.rs` use
+//! it, and Zed rejects import cycles, so the Zed port keeps it in this lower file. Names are interned with
+//! `intern.interner`, so every lookup is one hash probe plus two array reads (`O(1)` expected).
+
+import ds.id.{set_bool, set_int, u32_max};
+
+import intern.interner.{StringInterner, interner_get, interner_intern, interner_new};
+
+/// Symbol table from rule names to dense rule indices, with a flag for external names.
+///
+/// Mirrors `RuleIndex`.
+///
+/// ## Fields
+/// - [interner]: Interner that assigns a dense symbol id to every name seen.
+/// - [sym_to_rule]: Rule index per symbol id; `u32::MAX` marks a symbol with no rule.
+/// - [is_external]: Per symbol id, whether the name is a predefined external rule.
+struct RuleIndex { interner: StringInterner, sym_to_rule: [int], is_external: [bool] }
+
+/// Creates an empty [RuleIndex].
+///
+/// Mirrors `RuleIndex::new`. The Rust capacity hint only reserves memory, so the port ignores it.
+///
+/// ## Returns
+/// A table with no names.
+rule_index_new() -> RuleIndex = RuleIndex(interner: interner_new(), sym_to_rule: [], is_external: []);
+
+/// Grows the per-symbol arrays of [ix] so that slot [slot] exists.
+///
+/// Mirrors `RuleIndex::ensure_slot`; new slots hold `u32::MAX` and `false`.
+///
+/// ## Params
+/// - [ix]: Table to grow.
+/// - [slot]: Symbol id that must have a slot.
+///
+/// ## Returns
+/// [ix] with both arrays at least `slot + 1` long.
+local rule_index_ensure_slot(ix: RuleIndex, slot: int) -> RuleIndex {
+  r = loop {
+    initial .rules = ix.sym_to_rule;
+    initial .ext = ix.is_external;
+    while rules.len <= slot;
+    // Interned ids are dense, so this adds at most one slot per new name.
+    rules' = rules.push(u32_max());
+    ext' = ext.push(false);
+  };
+  ix with { sym_to_rule = r.rules, is_external = r.ext }
+}
+
+/// Records that rule [name] has index [rule_idx], unless the name already has a rule.
+///
+/// Mirrors `RuleIndex::define`: the first definition wins.
+///
+/// ## Params
+/// - [ix]: Table to update.
+/// - [name]: Rule name.
+/// - [rule_idx]: Index of the rule in declaration order.
+///
+/// ## Returns
+/// The updated table and the index of the earlier rule with the same name, or `#none`.
+rule_index_define(ix: RuleIndex, name: Utf8String, rule_idx: int) -> (RuleIndex, int | #none) {
+  (it, sym) = interner_intern(ix.interner, name);
+  grown = rule_index_ensure_slot(ix with { interner = it }, sym.raw);
+  prev = grown.sym_to_rule[sym.raw] else #outOfBounds -> u32_max();
+  // A slot that already holds a rule index reports it and keeps it.
+  if prev != u32_max() { (grown, prev) } else {
+    stored = if rule_idx <= u32_max() then rule_idx else u32_max();
+    (grown with { sym_to_rule = set_int(grown.sym_to_rule, sym.raw, stored) }, #none)
+  }
+}
+
+/// Marks [name] as an external (predefined) rule.
+///
+/// Mirrors `RuleIndex::mark_external`.
+///
+/// ## Params
+/// - [ix]: Table to update.
+/// - [name]: External rule name.
+///
+/// ## Returns
+/// The updated table.
+rule_index_mark_external(ix: RuleIndex, name: Utf8String) -> RuleIndex {
+  (it, sym) = interner_intern(ix.interner, name);
+  grown = rule_index_ensure_slot(ix with { interner = it }, sym.raw);
+  grown with { is_external = set_bool(grown.is_external, sym.raw, true) }
+}
+
+/// Returns the index of the rule named [name].
+///
+/// Mirrors `RuleIndex::lookup_rule`. External names without a rule yield `#none`.
+///
+/// ## Params
+/// - [ix]: Table to query.
+/// - [name]: Rule name.
+///
+/// ## Returns
+/// The rule index, or `#none` when no rule has that name.
+rule_index_lookup_rule(ix: RuleIndex, name: Utf8String) -> int | #none = match interner_get(
+  ix.interner,
+  name,
+) {
+  #none -> #none,
+  sym -> {
+    idx = ix.sym_to_rule[sym.raw] else #outOfBounds -> u32_max();
+    if idx == u32_max() then #none else idx
+  },
+};
+
+/// Returns `true` when [name] is a defined rule or an external rule.
+///
+/// Mirrors `RuleIndex::is_defined_or_external`.
+///
+/// ## Params
+/// - [ix]: Table to query.
+/// - [name]: Rule name.
+///
+/// ## Returns
+/// `true` iff the name has a rule index or was marked external.
+rule_index_is_defined_or_external(ix: RuleIndex, name: Utf8String) -> bool = match interner_get(
+  ix.interner,
+  name,
+) {
+  #none -> false,
+  sym -> (ix.sym_to_rule[sym.raw] else #outOfBounds -> u32_max()) != u32_max()
+    || (ix.is_external[sym.raw] else #outOfBounds -> false),
+};

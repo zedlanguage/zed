@@ -1,0 +1,279 @@
+//! Line-level driver of the parser for Zed's `.peg` grammar specification format.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/parse.rs
+//!
+//! `parse_peg` splits the source into lines like Rust `str::lines`, trims each with Unicode whitespace
+//! (`str::trim`), skips blank and comment lines, strips a trailing `L<n>` layer tag, and parses either a rule
+//! header `Name = expr` or a continuation `| expr` that extends the previous rule. A top-level choice becomes
+//! one alternative per item. The expression parser lives in `syntax/peg/parse_expr.zed`. The source is
+//! converted to bytes once and every line is scanned a constant number of times, so the whole parse is
+//! `O(n)`.
+
+import syntax.peg.parse_cursor.{is_ident_char, is_ident_start};
+
+import syntax.peg.parse_expr.{parse_expr_str};
+
+import syntax.peg.types.{
+  PegAlt,
+  PegErrorSyntax,
+  PegExpr,
+  PegGrammar,
+  PegRule,
+  peg_bytes_str,
+  peg_decode_at,
+  peg_is_ascii_ws,
+  peg_is_unicode_ws,
+  peg_is_utf8_cont,
+  peg_utf8_width,
+};
+
+/// Parses a Zed `.peg` grammar source string into a [PegGrammar].
+///
+/// Mirrors `parse_peg`.
+///
+/// ## Params
+/// - [source]: Grammar text.
+///
+/// ## Returns
+/// The rules in declaration order.
+///
+/// ## Fails
+/// - [#syntax]: The first syntax error, with its 1-based line and column.
+parse_peg(source: Utf8String) -> PegGrammar | #syntax(PegErrorSyntax) {
+  bs = source.bytes();
+  n = bs.len;
+  r = loop {
+    initial start = 0;
+    initial line_no = 1;
+    initial .rules: [PegRule] = [];
+    initial .fail: #syntax(PegErrorSyntax) | #none = #none;
+    initial done = false;
+    while start < n && !done;
+    // Each line ends at the next `\n` (exclusive) or at the end of the source.
+    stop = loop {
+      initial .pos = start;
+      while pos < n && (bs[pos] else #outOfBounds -> 10) != 10;
+      pos' = pos + 1;
+    }.pos;
+    match parse_line(bs, start, stop, line_no, rules) {
+      #syntax(s) -> {
+        fail' = #syntax(s);
+        done' = true;
+      },
+      next_rules -> {
+        rules' = next_rules;
+      },
+    };
+    start' = stop + 1;
+    line_no' = line_no + 1;
+  };
+  match r.fail { #none -> PegGrammar(rules: r.rules), e -> e }
+}
+
+/// Parses one source line `bs[ls..le]` (without its `\n`) and adds its rule or alternatives to [rules].
+///
+/// Body of the loop in Rust `parse_peg`. Rust `str::lines` drops a `\r` before the `\n`; here the line keeps
+/// it and the Unicode trim removes it as whitespace, which gives the same trimmed text.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [ls]: Line start offset.
+/// - [le]: Line end offset (exclusive, before `\n`).
+/// - [line_no]: 1-based line number.
+/// - [rules]: Rules parsed so far.
+///
+/// ## Returns
+/// [rules], unchanged for blank and comment lines, else extended.
+///
+/// ## Fails
+/// - [#syntax]: Continuation without a rule, a bad header, or an expression error.
+local parse_line(bs: Bytes, ls: int, le: int, line_no: int, rules: [PegRule]) -> [PegRule]
+  | #syntax(PegErrorSyntax) {
+  (ts, te) = trim_unicode(bs, ls, le);
+  b0 = bs[ts] else #outOfBounds -> -1;
+  b1 = bs[ts + 1] else #outOfBounds -> -1;
+  // Blank lines and `//` or `#` comment lines contribute nothing.
+  if ts >= te || b0 == 47 && b1 == 47 && ts + 1 < te || b0 == 35 { rules } else {
+    (body_start, body_end, layer) = split_layer_tag(bs, ts, te);
+    if (bs[body_start] else #outOfBounds -> -1) == 124 && body_start < body_end {
+      // A continuation line adds alternatives to the most recent rule.
+      match rules.pop() {
+        #empty -> #syntax(
+          PegErrorSyntax(line: line_no, col: 1, message: "continuation `|` without preceding rule"),
+        ),
+        (rest, last) -> match parse_expr_str(bs, body_start + 1, body_end, line_no) {
+          #syntax(s) -> #syntax(s),
+          expr -> rest.push(
+            last with { alternatives = push_choice_alts(last.alternatives, expr, layer, line_no) },
+          ),
+        },
+      }
+    } else {
+      match split_rule_header(bs, body_start, body_end, line_no) {
+        #syntax(s) -> #syntax(s),
+        (name, rhs) -> match parse_expr_str(bs, rhs, body_end, line_no) {
+          #syntax(s) -> #syntax(s),
+          expr -> rules.push(
+            PegRule(name:, line: line_no, alternatives: push_choice_alts([], expr, layer, line_no)),
+          ),
+        },
+      }
+    }
+  }
+}
+
+/// Appends [expr] to [out] as alternatives, one per item when it is a top-level choice.
+///
+/// Mirrors `push_choice_alts`; every new alternative gets the same [layer] and [line].
+///
+/// ## Params
+/// - [out]: Alternatives so far.
+/// - [expr]: Parsed line expression.
+/// - [layer]: Layer tag of the line, or `#none`.
+/// - [line]: 1-based line number.
+///
+/// ## Returns
+/// [out] with the new alternatives appended.
+local push_choice_alts(out: [PegAlt], expr: PegExpr, layer: int | #none, line: int) -> [PegAlt] = match expr {
+  #choice(items) -> loop i {
+    initial .acc = out;
+    while i < items.len;
+    // Each item of the choice becomes its own alternative.
+    acc' = acc.push(PegAlt(expr: items[i] else #outOfBounds -> #seq([]), layer:, line:));
+  }.acc,
+  other -> out.push(PegAlt(expr: other, layer:, line:)),
+};
+
+/// Splits a trailing ` L<n>` layer tag (`n` fits in `u8`) off the trimmed line `bs[a..b]`.
+///
+/// Mirrors `split_layer_tag`: the tag is the text after the last ASCII whitespace byte; when it is `L`
+/// followed by one or more ASCII digits whose value is at most 255, the body is the text before that
+/// whitespace with trailing Unicode whitespace removed.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [a]: Start of the trimmed line.
+/// - [b]: End of the trimmed line.
+///
+/// ## Returns
+/// `(body_start, body_end, layer)`, with `layer == #none` when there is no tag.
+local split_layer_tag(bs: Bytes, a: int, b: int) -> (int, int, int | #none) {
+  (_, te) = trim_unicode_end(bs, a, b);
+  // Find the last ASCII whitespace byte; `a - 1` means there is none.
+  ws = loop {
+    initial .pos = te - 1;
+    while pos >= a && !peg_is_ascii_ws(bs[pos] else #outOfBounds -> 0);
+    pos' = pos - 1;
+  }.pos;
+  // Read the digits after `L`, stopping at the first non-digit; the value stops growing past 256.
+  digits = loop {
+    initial .pos = ws + 2;
+    initial .value = 0;
+    while pos < te && (bs[pos] else #outOfBounds -> 0) >= 48 && (bs[pos] else #outOfBounds -> 0) <= 57;
+    value' = min(value * 10 + (bs[pos] else #outOfBounds -> 48) - 48, 256);
+    pos' = pos + 1;
+  };
+  is_tag = ws >= a
+    && (bs[ws + 1] else #outOfBounds -> 0) == 76
+    && ws + 2 < te
+    && digits.pos == te
+    && digits.value <= 255;
+  if is_tag {
+    (_, be) = trim_unicode_end(bs, a, ws);
+    (a, be, digits.value)
+  } else { (a, te, #none) }
+}
+
+/// Splits a rule header `Name = rhs` in `bs[a..b]`.
+///
+/// Mirrors `split_rule_header`.
+///
+/// ## Params
+/// - [bs]: Grammar bytes.
+/// - [a]: Start of the header text.
+/// - [b]: End of the header text.
+/// - [line_no]: 1-based line number.
+///
+/// ## Returns
+/// `(name, rhs_start)`: the rule name and the offset just after `=`.
+///
+/// ## Fails
+/// - [#syntax]: `expected PEG rule name` (column 1), or the missing-`=` error at the byte after the name and
+///   any ASCII whitespace.
+local split_rule_header(bs: Bytes, a: int, b: int, line_no: int) -> (Utf8String, int)
+  | #syntax(PegErrorSyntax) {
+  first = if a < b { bs[a] else #outOfBounds -> -1 } else { -1 };
+  if first == -1 || !is_ident_start(first) {
+    #syntax(PegErrorSyntax(line: line_no, col: 1, message: "expected PEG rule name"))
+  } else {
+    // The name runs over identifier bytes; ASCII whitespace may follow before `=`.
+    i = loop {
+      initial .pos = a + 1;
+      while pos < b && is_ident_char(bs[pos] else #outOfBounds -> 0);
+      pos' = pos + 1;
+    }.pos;
+    name = peg_bytes_str(bs, a, i);
+    j = loop {
+      initial .pos = i;
+      while pos < b && peg_is_ascii_ws(bs[pos] else #outOfBounds -> 0);
+      pos' = pos + 1;
+    }.pos;
+    if j >= b || (bs[j] else #outOfBounds -> -1) != 61 {
+      #syntax(
+        PegErrorSyntax(
+          line: line_no,
+          col: j - a + 1,
+          message: "expected `=` after rule name `" ++ name ++ "`",
+        ),
+      )
+    } else { (name, j + 1) }
+  }
+}
+
+/// Removes leading and trailing Unicode whitespace from `bs[a..b]` (Rust `str::trim`).
+///
+/// ## Params
+/// - [bs]: Valid UTF-8 bytes.
+/// - [a]: Start offset (a character boundary).
+/// - [b]: End offset (a character boundary).
+///
+/// ## Returns
+/// The trimmed range `(start, end)`.
+local trim_unicode(bs: Bytes, a: int, b: int) -> (int, int) {
+  // Advance over leading whitespace characters.
+  start = loop {
+    initial .pos = a;
+    while pos < b && peg_is_unicode_ws(peg_decode_at(bs, pos));
+    pos' = pos + peg_utf8_width(bs[pos] else #outOfBounds -> 0);
+  }.pos;
+  trim_unicode_end(bs, start, b)
+}
+
+/// Removes trailing Unicode whitespace from `bs[a..b]` (Rust `str::trim_end`).
+///
+/// ## Params
+/// - [bs]: Valid UTF-8 bytes.
+/// - [a]: Start offset (a character boundary).
+/// - [b]: End offset (a character boundary).
+///
+/// ## Returns
+/// `(a, end)` where `end` is the trimmed end.
+local trim_unicode_end(bs: Bytes, a: int, b: int) -> (int, int) {
+  r = loop {
+    initial .pos = b;
+    initial done = false;
+    while pos > a && !done;
+    // Step back to the first byte of the previous character.
+    prev = loop {
+      initial .q = pos - 1;
+      while q > a && peg_is_utf8_cont(bs[q] else #outOfBounds -> 0);
+      q' = q - 1;
+    }.q;
+    if peg_is_unicode_ws(peg_decode_at(bs, prev)) {
+      pos' = prev;
+    } else {
+      done' = true;
+    };
+  };
+  (a, r.pos)
+}

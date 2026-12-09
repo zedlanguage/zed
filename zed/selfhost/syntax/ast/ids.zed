@@ -1,0 +1,32 @@
+//! Compact integer handles for the five node tables of the flat AST arena.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/mod.rs
+//!
+//! Rust wraps each handle in a `u32` newtype (`ExprId(pub u32)`). Zed uses plain `int` aliases: a handle is
+//! the allocation index of its node in the matching arena table, so handles of different tables never mix in
+//! a well-formed arena. Handles are clamped to `u32::MAX` at allocation exactly as in Rust.
+
+/// Handle of an expression node in the arena expression table.
+///
+/// Mirrors `zed_syntax::ExprId`.
+type ExprId = int;
+
+/// Handle of a type node in the arena type table.
+///
+/// Mirrors `zed_syntax::TypeId`.
+type TypeId = int;
+
+/// Handle of a pattern node in the arena pattern table.
+///
+/// Mirrors `zed_syntax::PatId`.
+type PatId = int;
+
+/// Handle of a statement node in the arena statement table.
+///
+/// Mirrors `zed_syntax::StmtId`.
+type StmtId = int;
+
+/// Handle of a declaration node in the arena declaration table.
+///
+/// Mirrors `zed_syntax::DeclId`.
+type DeclId = int;

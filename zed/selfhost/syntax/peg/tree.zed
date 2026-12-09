@@ -1,0 +1,271 @@
+//! Flat arena parse DAG (`PegTree`) with deferred flattening of transparent splices.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/tree.rs
+//!
+//! The engine records each matched node's children in a raw pool where a transparent reference is a deferred
+//! `#splice` of another node's raw children. `raw_tree_finish` flattens the splices of every node reachable
+//! from the root in one iterative pass that writes each final child once, so the work is linear in the size
+//! of the flattened child lists. Unreachable nodes stay in the table with no children, as in the Rust code.
+
+import ds.id.{fill_bools, set_bool};
+
+import syntax.peg.compile_types.{RuleId};
+
+/// Compact handle for a matched rule node in [PegTree] (its index in the node table).
+///
+/// Mirrors `MatchId(pub u32)`.
+type MatchId = int;
+
+/// Single matched rule node stored inside [PegTree].
+///
+/// Mirrors `MatchNode`. The child range fields are private in Rust; here they are read through
+/// `peg_tree_children`.
+///
+/// ## Fields
+/// - [rule]: Rule that matched.
+/// - [start]: Starting byte offset in the input.
+/// - [len]: Matched byte length.
+/// - [children_start]: First index of the children in the child pool.
+/// - [children_len]: Number of children.
+struct MatchNode { rule: RuleId, start: int, len: int, children_start: int, children_len: int }
+
+/// Flat arena parse DAG produced by a PEG parse.
+///
+/// Mirrors `PegTree`.
+///
+/// ## Fields
+/// - [nodes]: Node table indexed by [MatchId].
+/// - [child_pool]: Concatenated child lists.
+struct PegTree { nodes: [MatchNode], child_pool: [MatchId] }
+
+/// Returns node [id] of [t].
+///
+/// Mirrors `PegTree::node`.
+///
+/// ## Params
+/// - [t]: Parse tree.
+/// - [id]: Node handle.
+///
+/// ## Returns
+/// The node, or `#none` for an out-of-range handle.
+peg_tree_node(t: PegTree, id: MatchId) -> MatchNode | #none = t.nodes[id] else #outOfBounds -> #none;
+
+/// Returns the direct child matches of [id] in source order.
+///
+/// Mirrors `PegTree::children`.
+///
+/// ## Params
+/// - [t]: Parse tree.
+/// - [id]: Node handle.
+///
+/// ## Returns
+/// The child handles; empty for an out-of-range handle.
+peg_tree_children(t: PegTree, id: MatchId) -> [MatchId] = match peg_tree_node(t, id) {
+  #none -> [],
+  node -> loop k {
+    initial .out: [MatchId] = [];
+    while k < node.children_len;
+    out' = out.push(t.child_pool[node.children_start + k] else #outOfBounds -> 0);
+  }.out,
+};
+
+/// Returns the total number of allocated match nodes.
+///
+/// Mirrors `PegTree::node_count`.
+///
+/// ## Params
+/// - [t]: Parse tree.
+///
+/// ## Returns
+/// The node count, including nodes the root does not reach.
+peg_tree_node_count(t: PegTree) -> int = t.nodes.len;
+
+/// Unflattened child entry recorded in `O(1)` during parsing.
+///
+/// Mirrors `RawChild`.
+///
+/// ## Variants
+/// - `#node`: Concrete (non-transparent) child node.
+/// - `#splice`: Deferred transparent splice of a completed node's raw children.
+type RawChild = #node(MatchId) | #splice(MatchId);
+
+/// Incremental tree builder holding raw child lists.
+///
+/// Mirrors `RawTreeBuilder`.
+///
+/// ## Fields
+/// - [nodes]: Node table; the child ranges index [raw_pool] until `raw_tree_finish`.
+/// - [raw_pool]: Concatenated raw child lists.
+struct RawTreeBuilder { nodes: [MatchNode], raw_pool: [RawChild] }
+
+/// Returns an empty builder.
+///
+/// Mirrors `RawTreeBuilder::default`.
+///
+/// ## Returns
+/// A builder with no nodes.
+raw_tree_new() -> RawTreeBuilder = RawTreeBuilder(nodes: [], raw_pool: []);
+
+/// Allocates a node whose raw children are `stack[from..to]`.
+///
+/// Mirrors `RawTreeBuilder::alloc`, which takes the child slice; the engine passes its child stack and the
+/// slice bounds instead.
+///
+/// ## Params
+/// - [b]: Builder.
+/// - [rule]: Rule that matched.
+/// - [start]: Starting byte offset.
+/// - [len]: Matched byte length.
+/// - [stack]: Engine child stack.
+/// - [from]: First child index in [stack].
+/// - [to]: End child index in [stack] (exclusive).
+///
+/// ## Returns
+/// The updated builder and the new node handle.
+raw_tree_alloc(
+  b: RawTreeBuilder,
+  rule: RuleId,
+  start: int,
+  len: int,
+  stack: [RawChild],
+  from: int,
+  to: int,
+) -> (RawTreeBuilder, MatchId) {
+  pool = loop k {
+    initial .out = b.raw_pool;
+    while from + k < to;
+    out' = out.push(stack[from + k] else #outOfBounds -> #node(0));
+  }.out;
+  node = MatchNode(rule:, start:, len:, children_start: b.raw_pool.len, children_len: max(to - from, 0));
+  (RawTreeBuilder(nodes: b.nodes.push(node), raw_pool: pool), b.nodes.len)
+}
+
+/// Flattens the transparent splices of every node reachable from [root].
+///
+/// Mirrors `RawTreeBuilder::finish`. A depth-first walk from the root visits each reachable node once; each
+/// node's raw list is expanded through a stack so spliced children appear in source order.
+///
+/// ## Params
+/// - [b]: Builder holding the raw lists.
+/// - [root]: Root node, or `#none` for a failed parse.
+///
+/// ## Returns
+/// The final tree; it is empty when [root] is `#none`.
+raw_tree_finish(b: RawTreeBuilder, root: MatchId | #none) -> PegTree = match root {
+  #none -> PegTree(nodes: [], child_pool: []),
+  root_id -> {
+    r = loop {
+      initial .nodes = b.nodes;
+      initial .pool: [MatchId] = [];
+      initial .visited = set_bool(fill_bools(b.nodes.len, false), root_id, true);
+      initial work: [MatchId] = [root_id];
+      while work.len > 0;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      rest_nid = match work.pop() { #empty -> ([], 0), (w, x) -> (w, x) };
+      (rest, nid) = rest_nid;
+      raw: MatchNode = b.nodes[nid]
+        else #outOfBounds -> MatchNode(rule: 0, start: 0, len: 0, children_start: 0, children_len: 0);
+      flat = flatten_node(b, raw, pool, visited, rest);
+      // The node now points at its flattened range of the child pool.
+      fixed = raw with { children_start = pool.len, children_len = flat.pool.len - pool.len };
+      nodes' = nodes.set(nid, fixed) else #outOfBounds -> [];
+      pool' = flat.pool;
+      visited' = flat.visited;
+      work' = flat.work;
+    };
+    // Nodes the root never reaches keep an empty child range.
+    PegTree(nodes: clear_unvisited(r.nodes, r.visited), child_pool: r.pool)
+  },
+};
+
+/// State of one node's flattening pass.
+///
+/// ## Fields
+/// - [pool]: Final child pool.
+/// - [visited]: Per-node visited flags.
+/// - [work]: Nodes still to flatten.
+struct FlattenState { pool: [MatchId], visited: [bool], work: [MatchId] }
+
+/// Appends the flattened children of [raw] to [pool].
+///
+/// ## Params
+/// - [b]: Builder holding the raw lists.
+/// - [raw]: Node whose raw range is expanded.
+/// - [pool]: Final child pool.
+/// - [visited]: Per-node visited flags.
+/// - [work]: Nodes still to flatten.
+///
+/// ## Returns
+/// The extended pool, with each first-seen child marked visited and queued on the work stack.
+local flatten_node(
+  b: RawTreeBuilder,
+  raw: MatchNode,
+  pool: [MatchId],
+  visited: [bool],
+  work: [MatchId],
+) -> FlattenState {
+  // The raw list is pushed in reverse so pops yield source order.
+  init = push_raw_reversed([], b, raw.children_start, raw.children_len);
+  loop {
+    initial .st = FlattenState(pool:, visited:, work:);
+    initial splice = init;
+    while splice.len > 0;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    rest_rc = match splice.pop() { #empty -> ([], #node(0)), (s, x) -> (s, x) };
+    (rest, rc) = rest_rc;
+    match rc {
+      #node(cid) -> {
+        seen = st.visited[cid] else #outOfBounds -> true;
+        st' = if seen { st with { pool = st.pool.push(cid) } } else {
+          FlattenState(
+            pool: st.pool.push(cid),
+            visited: set_bool(st.visited, cid, true),
+            work: st.work.push(cid),
+          )
+        };
+        splice' = rest;
+      },
+      #splice(tid) -> {
+        // A splice expands to the target's raw children, which may splice further.
+        target: MatchNode = b.nodes[tid] else #outOfBounds -> raw with { children_len = 0 };
+        splice' = push_raw_reversed(rest, b, target.children_start, target.children_len);
+      },
+    };
+  }.st
+}
+
+/// Pushes `raw_pool[start..start + len]` onto [stack] in reverse order.
+///
+/// ## Params
+/// - [stack]: Splice stack.
+/// - [b]: Builder holding the raw lists.
+/// - [start]: First raw index.
+/// - [len]: Number of raw entries.
+///
+/// ## Returns
+/// [stack] with the entries pushed so the first entry is on top.
+local push_raw_reversed(stack: [RawChild], b: RawTreeBuilder, start: int, len: int) -> [RawChild] = loop k {
+  initial .out = stack;
+  while k < len;
+  out' = out.push(b.raw_pool[start + len - 1 - k] else #outOfBounds -> #node(0));
+}.out;
+
+/// Resets the child range of every node that the flattening walk did not visit.
+///
+/// Mirrors the first loop of `RawTreeBuilder::finish`, which zeroes every range before the walk.
+///
+/// ## Params
+/// - [nodes]: Node table after the walk.
+/// - [visited]: Per-node visited flags.
+///
+/// ## Returns
+/// [nodes] with unvisited ranges set to `0, 0`.
+local clear_unvisited(nodes: [MatchNode], visited: [bool]) -> [MatchNode] = loop i {
+  initial .out = nodes;
+  while i < nodes.len;
+  if !(visited[i] else #outOfBounds -> true) {
+    cur: MatchNode = out[i]
+      else #outOfBounds -> MatchNode(rule: 0, start: 0, len: 0, children_start: 0, children_len: 0);
+    out' = out.set(i, cur with { children_start = 0, children_len = 0 }) else #outOfBounds -> [];
+  };
+}.out;

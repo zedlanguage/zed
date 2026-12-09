@@ -1,0 +1,251 @@
+//! Left-recursion classification step of the PEG grammar verifier.
+//!
+//! Mirrors: crates/zed-syntax/src/peg/verify.rs
+//!
+//! Holds `classify_left_recursion`, `has_base_alternative` and the Tarjan step of `verify.rs`, split out to
+//! keep each Zed file short. Tarjan's algorithm comes from the live `ds.scc.tarjan_scc` on a CSR graph whose
+//! successor lists keep the order of the Rust adjacency lists, so components come out in the Rust order.
+//! Names are sorted with a merge sort (`O(k log k)` comparisons).
+
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId, fill_bools, fill_ints, set_bool, set_int};
+
+import ds.scc.{tarjan_scc};
+
+import syntax.peg.rule_index.{RuleIndex};
+
+import syntax.peg.types.{PegAlt, PegError, PegGrammar, PegRule};
+
+import syntax.peg.verify_expr.{expr_has_non_lr_path};
+
+/// Result of `classify_left_recursion`.
+///
+/// ## Fields
+/// - [nodes]: Per rule, whether it belongs to a guarded left-recursive SCC.
+/// - [sccs]: Guarded left-recursive SCCs as sorted name lists, the list itself sorted.
+/// - [errors]: Errors so far, followed by one `#unguardedLeftRecursion` per unguarded SCC.
+struct LrClass { nodes: [bool], sccs: [[Utf8String]], errors: [PegError] }
+
+/// Finds left-recursive SCCs of the left-corner graph [adj] and checks that each has a base alternative.
+///
+/// Mirrors `classify_left_recursion`. An SCC is a cycle when it has two or more rules or one rule with a self
+/// edge. A cycle with no alternative that escapes it yields an error; the others are recorded.
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+/// - [ix]: Rule-name table.
+/// - [nullable]: Final per-rule nullability.
+/// - [adj]: Left-corner successor lists from `build_first_graph`.
+/// - [errors]: Errors found so far.
+///
+/// ## Returns
+/// The classification, with [errors] extended in SCC emission order.
+classify_left_recursion(
+  gram: PegGrammar,
+  ix: RuleIndex,
+  nullable: [bool],
+  adj: [[int]],
+  errors: [PegError],
+) -> LrClass {
+  n = gram.rules.len;
+  comps = tarjan_scc(digraph_from_edges(n, adjacency_edges(adj))).components;
+  r = loop c {
+    initial .nodes = fill_bools(n, false);
+    initial .sccs: [[Utf8String]] = [];
+    initial .errs = errors;
+    initial scc_stamp = fill_ints(n, 0);
+    initial cur_scc_id = 0;
+    while c < comps.len;
+    scc: [NodeId] = comps[c] else #outOfBounds -> [];
+    head = (scc[0] else #outOfBounds -> NodeId(raw: 0)).raw;
+    own: [int] = adj[head] else #outOfBounds -> [];
+    is_cycle = scc.len > 1 || scc.len == 1 && ints_contain(own, head);
+    if is_cycle {
+      id = cur_scc_id + 1;
+      cur_scc_id' = id;
+      stamps = loop k {
+        initial .st = scc_stamp;
+        while k < scc.len;
+        st' = set_int(st, (scc[k] else #outOfBounds -> NodeId(raw: 0)).raw, id);
+      }.st;
+      scc_stamp' = stamps;
+      names = sort_strs(scc_names(gram, scc));
+      // A cycle with no escaping alternative can never match anything.
+      if has_base_alternative(gram, ix, nullable, scc, stamps, id) {
+        nodes' = loop k {
+          initial .marks = nodes;
+          while k < scc.len;
+          marks' = set_bool(marks, (scc[k] else #outOfBounds -> NodeId(raw: 0)).raw, true);
+        }.marks;
+        sccs' = sccs.push(names);
+      } else {
+        errs' = errs.push(#unguardedLeftRecursion(names));
+      };
+    };
+  };
+  LrClass(nodes: r.nodes, sccs: sort_str_lists(r.sccs), errors: r.errs)
+}
+
+/// Flattens successor lists into `(from, to)` edges, keeping each list's order.
+///
+/// ## Params
+/// - [adj]: Successor list per rule.
+///
+/// ## Returns
+/// The edge list, grouped by source in ascending order.
+local adjacency_edges(adj: [[int]]) -> [(NodeId, NodeId)] = loop u {
+  initial .edges: [(NodeId, NodeId)] = [];
+  while u < adj.len;
+  succ: [int] = adj[u] else #outOfBounds -> [];
+  edges' = loop k {
+    initial .acc = edges;
+    while k < succ.len;
+    acc' = acc.push((NodeId(raw: u), NodeId(raw: succ[k] else #outOfBounds -> 0)));
+  }.acc;
+}.edges;
+
+/// Returns `true` when [xs] contains [x].
+///
+/// ## Params
+/// - [xs]: Values to scan.
+/// - [x]: Value to find.
+///
+/// ## Returns
+/// `true` iff some element equals [x].
+local ints_contain(xs: [int], x: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  found' = (xs[i] else #outOfBounds -> -1) == x;
+}.found;
+
+/// Returns the rule names of the members of [scc], in member order.
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+/// - [scc]: Component members.
+///
+/// ## Returns
+/// One name per member.
+local scc_names(gram: PegGrammar, scc: [NodeId]) -> [Utf8String] = loop k {
+  initial .out: [Utf8String] = [];
+  while k < scc.len;
+  u = (scc[k] else #outOfBounds -> NodeId(raw: 0)).raw;
+  out' = out.push((gram.rules[u] else #outOfBounds -> PegRule(name: "", line: 0, alternatives: [])).name);
+}.out;
+
+/// Returns `true` when some alternative of some member of [scc] has a non-left-recursive path.
+///
+/// Mirrors `SccCtx::has_base_alternative`.
+///
+/// ## Params
+/// - [gram]: Parsed grammar.
+/// - [ix]: Rule-name table.
+/// - [nullable]: Final per-rule nullability.
+/// - [scc]: Component members.
+/// - [scc_stamp]: Per rule, the id of the last SCC it was stamped with.
+/// - [cur_scc]: Id of this SCC.
+///
+/// ## Returns
+/// `true` iff the cycle has a base alternative.
+local has_base_alternative(
+  gram: PegGrammar,
+  ix: RuleIndex,
+  nullable: [bool],
+  scc: [NodeId],
+  scc_stamp: [int],
+  cur_scc: int,
+) -> bool = loop k {
+  initial .found = false;
+  while k < scc.len && !found;
+  u = (scc[k] else #outOfBounds -> NodeId(raw: 0)).raw;
+  alts: [PegAlt] = (gram.rules[u]
+    else #outOfBounds -> PegRule(name: "", line: 0, alternatives: [])).alternatives;
+  // Stop at the first alternative that escapes the cycle.
+  found' = loop a {
+    initial .hit = false;
+    while a < alts.len && !hit;
+    alt = alts[a] else #outOfBounds -> PegAlt(expr: #seq([]), layer: #none, line: 0);
+    hit' = expr_has_non_lr_path(alt.expr, ix, nullable, scc_stamp, cur_scc);
+  }.hit;
+}.found;
+
+/// Sorts [xs] ascending by byte order, like Rust `Vec<String>::sort` (stable merge sort).
+///
+/// ## Params
+/// - [xs]: Strings to sort.
+///
+/// ## Returns
+/// The sorted strings.
+sort_strs(xs: [Utf8String]) -> [Utf8String] = if xs.len <= 1 { xs } else {
+  mid = xs.len div 2;
+  left = sort_strs(xs.slice(0, mid));
+  right = sort_strs(xs.slice(mid, xs.len));
+  // Merge, taking from the left run on ties to keep the sort stable.
+  loop {
+    initial .out: [Utf8String] = [];
+    initial i = 0;
+    initial j = 0;
+    while i < left.len || j < right.len;
+    a = left[i] else #outOfBounds -> "";
+    b = right[j] else #outOfBounds -> "";
+    if j >= right.len || i < left.len && !(b < a) {
+      out' = out.push(a);
+      i' = i + 1;
+    } else {
+      out' = out.push(b);
+      j' = j + 1;
+    };
+  }.out
+};
+
+/// Returns `true` when list [a] sorts strictly before list [b] (lexicographic, shorter prefix first).
+///
+/// Mirrors `Ord for Vec<String>`.
+///
+/// ## Params
+/// - [a]: First list.
+/// - [b]: Second list.
+///
+/// ## Returns
+/// `true` iff `a < b`.
+local str_list_less(a: [Utf8String], b: [Utf8String]) -> bool {
+  // `res` is -1 for less, 1 for greater, 0 while the common prefix is equal.
+  res = loop i {
+    initial .res = 0;
+    while res == 0 && i < a.len && i < b.len;
+    x = a[i] else #outOfBounds -> "";
+    y = b[i] else #outOfBounds -> "";
+    res' = if x < y then -1 else if y < x then 1 else 0;
+  }.res;
+  res < 0 || res == 0 && a.len < b.len
+}
+
+/// Sorts a list of name lists ascending, like Rust `Vec<Vec<String>>::sort` (stable merge sort).
+///
+/// ## Params
+/// - [xs]: Lists to sort.
+///
+/// ## Returns
+/// The sorted lists.
+local sort_str_lists(xs: [[Utf8String]]) -> [[Utf8String]] = if xs.len <= 1 { xs } else {
+  mid = xs.len div 2;
+  left = sort_str_lists(xs.slice(0, mid));
+  right = sort_str_lists(xs.slice(mid, xs.len));
+  // Merge, taking from the left run on ties to keep the sort stable.
+  loop {
+    initial .out: [[Utf8String]] = [];
+    initial i = 0;
+    initial j = 0;
+    while i < left.len || j < right.len;
+    a = left[i] else #outOfBounds -> [];
+    b = right[j] else #outOfBounds -> [];
+    if j >= right.len || i < left.len && !str_list_less(b, a) {
+      out' = out.push(a);
+      i' = i + 1;
+    } else {
+      out' = out.push(b);
+      j' = j + 1;
+    };
+  }.out
+};

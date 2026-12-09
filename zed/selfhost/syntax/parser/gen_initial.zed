@@ -1,0 +1,313 @@
+//! `initial target = value [with carryForward];` statements (`syntax.peg:36-40`)
+//! (`zed/selfhost/syntax/parser/gen_initial.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/gen.rs
+//!
+//! Second part of the port of `gen.rs`: `parse_initial_stmt` and its target, name-list, and `carryForward`
+//! helpers. In DotAssign mode the target is parsed by the `parse_dot_init_target` hook, whose per-name
+//! exposure flags are stored as the statement's dot metadata.
+
+import intern.interner.{SymId, interner_intern, interner_resolve};
+
+import span.types.{Span, span_new};
+
+import syntax.error_payload.{SyntaxErrorCarryForwardOnKeyedInitial, SyntaxErrorWildcardInInitial};
+
+import syntax.ast.{arena_alloc_stmt, arena_expr_span};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import syntax.ast.gen_keys.{
+  InitTarget,
+  InitTargetFrameBoundary,
+  InitTargetIndexed,
+  InitTargetTyped,
+  init_target_is_keyed,
+};
+
+import syntax.ast.decl.{StmtInitial};
+
+import syntax.ast.dot_assign.{dot_bind_meta_plain};
+
+import syntax.ast.dot_assign_arena.{arena_set_stmt_dot_meta};
+
+import syntax.parser.core.{Parser, is_dot_assign};
+
+import syntax.parser.core_cursor.{
+  at_kw,
+  bump,
+  current,
+  error_unexpected,
+  expect,
+  expect_ident,
+  peek,
+  peek_at,
+  prev_span,
+  push_error,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{sync_to_stmt};
+
+import syntax.parser.gen_index.{eat_flag, parse_index_keys, parse_required_index_keys};
+
+/// Parses `initial target = value [with carryForward];` (`syntax.peg:36-40`).
+///
+/// Mirrors `Parser::parse_initial_stmt`. A failed target or a missing `=` resynchronizes to the next
+/// statement and yields an `#error` statement. In DotAssign mode the exposure flags of the target are
+/// recorded as the statement's dot metadata.
+///
+/// ## Params
+/// - [p]: Parser state at `initial`.
+/// - [h]: Hook record supplying `parse_dot_init_target`, `parse_type`, and `parse_expr`.
+/// - [start]: Span where the statement starts.
+///
+/// ## Returns
+/// The parser and the statement.
+parse_initial_stmt(p: Parser, h: ParseHooks, start: Span) -> (Parser, StmtId) {
+  (p1, _kw) = bump(p);
+  // Phase 1: the target, with exposure flags only in DotAssign mode.
+  (p2, parsed) = if is_dot_assign(p1) {
+    parse_dot_init_target = h.stmt.parse_dot_init_target;
+    (q, r) = parse_dot_init_target(p1, h);
+    match r { #none -> (q, #none), (target, exposed) -> (q, (target, exposed)) }
+  } else {
+    (q, r) = parse_init_target(p1, h);
+    match r { #none -> (q, #none), target -> (q, (target, #none)) }
+  };
+  match parsed {
+    #none -> initial_error_stmt(p2, start),
+    (target, exposed) -> {
+      // Phase 2: `=` is required before the value.
+      (p3, eq) = expect(p2, #eq);
+      match eq {
+        #none -> initial_error_stmt(p3, start),
+        _tok -> initial_stmt_tail(p3, h, start, target, exposed),
+      }
+    },
+  }
+}
+
+/// Resynchronizes after a failed `initial` statement and allocates an `#error` statement.
+///
+/// Mirrors the early `return` branches of `Parser::parse_initial_stmt`.
+///
+/// ## Params
+/// - [p]: Parser state at the failure.
+/// - [start]: Span where the statement starts.
+///
+/// ## Returns
+/// The parser and the `#error` statement covering `start` through the last consumed token.
+initial_error_stmt(p: Parser, start: Span) -> (Parser, StmtId) {
+  p1 = sync_to_stmt(p);
+  (a, id) = arena_alloc_stmt(p1.arena, #error, start.merge(prev_span(p1)));
+  (p1 with { arena = a }, id)
+}
+
+/// Parses the value, the `carryForward` clause, and the `;` of an `initial` statement, then allocates it.
+///
+/// Mirrors the part of `Parser::parse_initial_stmt` after the `=`.
+///
+/// ## Params
+/// - [p]: Parser state after `=`.
+/// - [h]: Hook record supplying `parse_expr`.
+/// - [start]: Span where the statement starts.
+/// - [target]: Parsed target.
+/// - [exposed]: DotAssign exposure flags, or `#none` outside DotAssign mode.
+///
+/// ## Returns
+/// The parser and the `#initial` statement.
+initial_stmt_tail(p: Parser, h: ParseHooks, start: Span, target: InitTarget, exposed: [bool] | #none) -> (
+  Parser,
+  StmtId,
+) {
+  parse_expr = h.expr.parse_expr;
+  (p1, value) = parse_expr(p, h);
+  (p2, carry_forward, synced) = parse_carry_forward(p1, target, value);
+  // The `;` is only expected when the clause did not already resynchronize.
+  p3 = if synced { p2 } else {
+    (q, semi) = expect(p2, #semi);
+    match semi { #none -> sync_to_stmt(q), _tok -> q }
+  };
+  span = start.merge(prev_span(p3));
+  (a, id) = arena_alloc_stmt(p3.arena, #initial(StmtInitial(target:, value:, carry_forward:)), span);
+  a2 = match exposed { #none -> a, flags -> arena_set_stmt_dot_meta(a, id, dot_bind_meta_plain(flags)) };
+  (p3 with { arena = a2 }, id)
+}
+
+/// Parses the target of a classic-mode `initial` statement.
+///
+/// Mirrors `Parser::parse_init_target`: a name list, `name: Type`, `loop::facet[k].field`, or `name[k]...`.
+///
+/// ## Params
+/// - [p]: Parser state after `initial`.
+/// - [h]: Hook record supplying `parse_type` and `parse_expr`.
+///
+/// ## Returns
+/// The parser and the target, or `#none` after an error at a token that cannot start one.
+parse_init_target(p: Parser, h: ParseHooks) -> (Parser, InitTarget | #none) = match peek(p) {
+  #underscore -> {
+    (p1, names) = consume_initial_name_list(p);
+    (p1, #names(names))
+  },
+  #ident(first) -> match peek_at(p, 1) {
+    #colon -> {
+      (p1, _name_tok) = bump(p);
+      (p2, _colon_tok) = bump(p1);
+      parse_type = h.expr.parse_type;
+      (p3, ty) = parse_type(p2, h);
+      (p3, #typed(InitTargetTyped(name: first, ty:)))
+    },
+    #colonColon -> parse_frame_boundary_target(p, h, first),
+    #lBracket -> {
+      (p1, _name_tok) = bump(p);
+      (p2, keys) = parse_index_keys(p1, h);
+      (p2, #indexed(InitTargetIndexed(name: first, keys:)))
+    },
+    _ -> {
+      (p1, names) = consume_initial_name_list(p);
+      (p1, #names(names))
+    },
+  },
+  _ -> (error_unexpected(p, "`initial` target name", current(p)), #none),
+};
+
+/// Parses a negative-frame boundary target `loop::facet[k].field`.
+///
+/// Mirrors the `TokenKind::ColonColon` arm of `Parser::parse_init_target`. A missing facet name becomes
+/// `frames` and a missing field name becomes `_`; a missing `.` is reported and parsing continues.
+///
+/// ## Params
+/// - [p]: Parser state at the loop name.
+/// - [h]: Hook record supplying `parse_expr`.
+/// - [loop_name]: The loop name symbol.
+///
+/// ## Returns
+/// The parser and the `#frameBoundary` target.
+parse_frame_boundary_target(p: Parser, h: ParseHooks, loop_name: SymId) -> (Parser, InitTarget) {
+  (p1, _name_tok) = bump(p);
+  (p2, _sep_tok) = bump(p1);
+  (p3, facet_r) = expect_ident(p2, "facet name after `::`");
+  (p4, facet) = ident_or_intern(p3, facet_r, "frames");
+  (p5, keys) = parse_required_index_keys(p4, h, "frame index `[...]`");
+  (p6, _dot) = expect(p5, #dot);
+  (p7, field_r) = expect_ident(p6, "field name after `.`");
+  (p8, field) = ident_or_intern(p7, field_r, "_");
+  (p8, #frameBoundary(InitTargetFrameBoundary(loop_name:, facet:, keys:, field:)))
+}
+
+/// Returns the symbol of an `expect_ident` result, interning [fallback] when it failed.
+///
+/// Mirrors `.map_or_else(|| self.interner.intern(fallback), |(s, _)| s)`; the fallback is interned only on
+/// failure.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [r]: Result of `expect_ident`.
+/// - [fallback]: Text interned when [r] is `#none`.
+///
+/// ## Returns
+/// The parser and the symbol.
+ident_or_intern(p: Parser, r: (SymId, Span) | #none, fallback: Utf8String) -> (Parser, SymId) = match r {
+  #none -> {
+    (it, sym) = interner_intern(p.interner, fallback);
+    (p with { interner = it }, sym)
+  },
+  (sym, _span) -> (p, sym),
+};
+
+/// Parses a comma-separated `initial` name list.
+///
+/// Mirrors `Parser::consume_initial_name_list`. Each `_` records a wildcard error and is skipped; any other
+/// token that is not a name ends the list with an error.
+///
+/// ## Params
+/// - [p]: Parser state at the first name.
+///
+/// ## Returns
+/// The parser and the names.
+consume_initial_name_list(p: Parser) -> (Parser, [SymId]) {
+  // One step per entry; `go` becomes false where Rust breaks out.
+  r = loop {
+    initial .q: Parser = p;
+    initial .names: [SymId] = [];
+    initial .go: bool = true;
+    while go;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_names2_go2 = initial_name_step(q, names);
+    (q2, names2, go2) = q2_names2_go2;
+    q' = q2;
+    names' = names2;
+    go' = go2;
+  };
+  (r.q, r.names)
+}
+
+/// Parses one entry of an `initial` name list and the `,` after it.
+///
+/// Mirrors the loop body of `Parser::consume_initial_name_list`.
+///
+/// ## Params
+/// - [p]: Parser state at an entry.
+/// - [names]: Names so far.
+///
+/// ## Returns
+/// The parser, the names, and whether another entry follows.
+initial_name_step(p: Parser, names: [SymId]) -> (Parser, [SymId], bool) = match peek(p) {
+  #ident(sym) -> {
+    (p1, _tok) = bump(p);
+    (p2, more) = eat_flag(p1, #comma);
+    (p2, names.push(sym), more)
+  },
+  #underscore -> {
+    // The error is recorded before the `_` is consumed, at its position.
+    p1 = push_error(p, #wildcardInInitial(SyntaxErrorWildcardInInitial(span: current(p).span)));
+    (p2, _tok) = bump(p1);
+    (p3, more) = eat_flag(p2, #comma);
+    (p3, names, more)
+  },
+  _ -> (error_unexpected(p, "variable name in `initial`", current(p)), names, false),
+};
+
+/// Parses an optional `with carryForward` clause after an `initial` value.
+///
+/// Mirrors `Parser::parse_carry_forward`. On a keyed target the clause is an error whose fix deletes it.
+/// After `with`, any other word is an error followed by a resync to the next statement.
+///
+/// ## Params
+/// - [p]: Parser state after the value.
+/// - [target]: The statement's target.
+/// - [value]: The statement's value.
+///
+/// ## Returns
+/// The parser, whether `carryForward` applies, and whether the parser already resynchronized.
+parse_carry_forward(p: Parser, target: InitTarget, value: ExprId) -> (Parser, bool, bool) = if !at_kw(
+  p,
+  #with,
+) { (p, false, false) } else {
+  (p1, with_tok) = bump(p);
+  is_cf = match peek(p1) {
+    #ident(word) -> match interner_resolve(p1.interner, word) {
+      #none -> false,
+      text -> text == "carryForward",
+    },
+    _ -> false,
+  };
+  if !is_cf {
+    p2 = error_unexpected(p1, "`carryForward` after `with`", current(p1));
+    (sync_to_stmt(p2), false, true)
+  } else {
+    (p2, cf_tok) = bump(p1);
+    if !init_target_is_keyed(target) { (p2, true, false) } else {
+      // The fix deletes from the end of the value through `carryForward`.
+      span = with_tok.span.merge(cf_tok.span);
+      delete_span = match arena_expr_span(p2.arena, value) {
+        #none -> span,
+        vs -> span_new(vs.file, vs.end, cf_tok.span.end),
+      };
+      err = #carryForwardOnKeyedInitial(SyntaxErrorCarryForwardOnKeyedInitial(span:, delete_span:));
+      (push_error(p2, err), false, false)
+    }
+  }
+};

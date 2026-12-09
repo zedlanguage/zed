@@ -1,0 +1,150 @@
+//! Minimal compatibility AST kept at the crate root for downstream crates that still use it
+//! (`zed/selfhost/syntax/compat.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/compat.rs
+//!
+//! The full AST lives in `syntax.ast`. This module keeps the Rust names `ExprId`, `DeclId`, `Expr`, `Decl`
+//! and `AstArena`, which clash with `syntax.ast`; a module imports from one of the two, never both. The
+//! `AstArena` methods use the prefix `compat_arena_`. A handle is the allocation index, clamped to `u32::MAX`
+//! as Rust clamps with `u32::try_from(len).unwrap_or(u32::MAX)`.
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+/// Arena handle of an expression node in [AstArena].
+///
+/// Mirrors `zed_syntax::compat::ExprId` (a `u32` newtype).
+type ExprId = int;
+
+/// Arena handle of a top-level declaration in [AstArena].
+///
+/// Mirrors `zed_syntax::compat::DeclId` (a `u32` newtype).
+type DeclId = int;
+
+/// Binary arithmetic operator.
+///
+/// Mirrors `zed_syntax::compat::BinOp`.
+///
+/// ## Variants
+/// - `#add`: `+`.
+/// - `#sub`: `-`.
+/// - `#mul`: `*`.
+/// - `#div`: `/`.
+type BinOp = #add | #sub | #mul | #div;
+
+/// Payload of `Expr::Binary`.
+///
+/// ## Fields
+/// - [op]: Operator kind.
+/// - [lhs]: Left operand handle.
+/// - [rhs]: Right operand handle.
+struct ExprBinary { op: BinOp, lhs: ExprId, rhs: ExprId }
+
+/// Expression node stored in [AstArena].
+///
+/// Mirrors `zed_syntax::compat::Expr`.
+///
+/// ## Variants
+/// - `#int`: Integer literal.
+/// - `#bool`: Boolean literal.
+/// - `#name`: Variable reference.
+/// - `#atom`: Atom literal (`#name`).
+/// - `#binary`: Binary arithmetic expression.
+type Expr = #int(int) | #bool(bool) | #name(SymId) | #atom(SymId) | #binary(ExprBinary);
+
+/// Top-level binding declaration `name = expr;`.
+///
+/// Mirrors `zed_syntax::compat::Decl`.
+///
+/// ## Fields
+/// - [name]: Declared symbol.
+/// - [body]: Body expression handle.
+/// - [span]: Span covering the declaration.
+struct Decl { name: SymId, body: ExprId, span: Span }
+
+/// Flat owning arena of expressions and declarations.
+///
+/// Mirrors `zed_syntax::compat::AstArena`.
+///
+/// ## Fields
+/// - [exprs]: Expression nodes in allocation order.
+/// - [expr_spans]: Span of each expression node.
+/// - [decls]: Declarations in allocation order.
+struct AstArena { exprs: [Expr], expr_spans: [Span], decls: [Decl] }
+
+/// Creates an empty arena.
+///
+/// Mirrors `AstArena::new`.
+///
+/// ## Returns
+/// An [AstArena] with no nodes.
+compat_arena_new() -> AstArena = AstArena(exprs: [], expr_spans: [], decls: []);
+
+/// Allocates an expression node with its span.
+///
+/// Mirrors `AstArena::alloc_expr`.
+///
+/// ## Params
+/// - [a]: Arena.
+/// - [expr]: Node to store.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The updated arena and the new handle.
+compat_arena_alloc_expr(a: AstArena, expr: Expr, span: Span) -> (AstArena, ExprId) {
+  id = min(a.exprs.len, u32_max());
+  (a with { exprs = a.exprs.push(expr), expr_spans = a.expr_spans.push(span) }, id)
+}
+
+/// Allocates a top-level declaration.
+///
+/// Mirrors `AstArena::alloc_decl`.
+///
+/// ## Params
+/// - [a]: Arena.
+/// - [decl]: Declaration to store.
+///
+/// ## Returns
+/// The updated arena and the new handle.
+compat_arena_alloc_decl(a: AstArena, decl: Decl) -> (AstArena, DeclId) {
+  id = min(a.decls.len, u32_max());
+  (a with { decls = a.decls.push(decl) }, id)
+}
+
+/// Reads an expression by handle.
+///
+/// Mirrors `AstArena::expr`.
+///
+/// ## Params
+/// - [a]: Arena.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// The node, or `#none` when [id] is out of range.
+compat_arena_expr(a: AstArena, id: ExprId) -> Expr | #none = a.exprs[id] else #outOfBounds -> #none;
+
+/// Reads the span of an expression by handle.
+///
+/// Mirrors `AstArena::expr_span`.
+///
+/// ## Params
+/// - [a]: Arena.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// The span, or `#none` when [id] is out of range.
+compat_arena_expr_span(a: AstArena, id: ExprId) -> Span | #none = a.expr_spans[id] else #outOfBounds -> #none;
+
+/// Returns every declaration in source order.
+///
+/// Mirrors `AstArena::decls`.
+///
+/// ## Params
+/// - [a]: Arena.
+///
+/// ## Returns
+/// The declarations.
+compat_arena_decls(a: AstArena) -> [Decl] = a.decls;

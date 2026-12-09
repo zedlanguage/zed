@@ -1,0 +1,388 @@
+//! Numeric literal scanning for the Zed lexer (`zed/selfhost/syntax/lexer/literal.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer/literal.rs
+//!
+//! Covers the numeric half of `literal.rs` (`scan_number` and its helpers); the string half lives in
+//! `syntax.lexer.literal_string`.
+
+import span.types.{Span};
+
+import syntax.error_payload.{SyntaxErrorInvalidNumber};
+
+import syntax.lexer.scanner.{
+  Scanner,
+  scanner_peek,
+  scanner_span,
+  scanner_push_tok,
+  scanner_push_err,
+  is_name_char,
+  is_ascii_digit,
+  is_ascii_hex,
+  bytes_text,
+};
+
+/// Scans a numeric literal starting at an ASCII digit.
+///
+/// Mirrors `Scanner::scan_number`: `0x`/`0X`/`0o`/`0O`/`0b`/`0B` select [scan_radix_int]; anything else is a
+/// decimal number.
+///
+/// ## Params
+/// - [s]: Scanner positioned at a digit.
+///
+/// ## Returns
+/// Scanner after the literal, with one token or one error appended.
+scan_number(s: Scanner) -> Scanner {
+  start = s.pos;
+  b0 = scanner_peek(s, 0);
+  prefix = scanner_peek(s, 1);
+  is_radix = prefix == 120 || prefix == 88 || prefix == 111 || prefix == 79 || prefix == 98 || prefix == 66;
+  if b0 == 48 && is_radix then scan_radix_int(s, start, prefix) else scan_decimal_number(s, start)
+}
+
+/// Returns `true` when [b] is a digit of the radix selected by [prefix].
+///
+/// Mirrors the `is_digit` closure chosen in `scan_radix_int`.
+///
+/// ## Params
+/// - [prefix]: Radix prefix byte (`x`, `X`, `o`, `O`, `b`, or `B`).
+/// - [b]: Candidate byte, or `-1`.
+///
+/// ## Returns
+/// `true` iff [b] is a hex, octal, or binary digit respectively.
+radix_digit(prefix: int, b: int) -> bool = if prefix == 120 || prefix == 88 then is_ascii_hex(
+  b,
+) else if prefix == 111 || prefix == 79 then b >= 48 && b <= 55 else b == 48 || b == 49;
+
+/// Scans a `0x`, `0o`, or `0b` integer literal.
+///
+/// Mirrors `Scanner::scan_radix_int`. Fails with "malformed radix integer literal" when there are no digits,
+/// a leading, doubled, or trailing `_`, or trailing name characters.
+///
+/// ## Params
+/// - [s]: Scanner positioned at the leading `0`.
+/// - [start]: Literal start offset.
+/// - [prefix]: Radix prefix byte.
+///
+/// ## Returns
+/// Scanner after the literal, with an `#intLit` token or an `#invalidNumber` error.
+scan_radix_int(s: Scanner, start: int, prefix: int) -> Scanner {
+  digits_start = s.pos + 2;
+  r = loop {
+    initial .cur: Scanner = s with { pos = digits_start };
+    initial .prev_under = false;
+    initial .bad_under = false;
+    initial stop = false;
+    while !stop;
+    b = scanner_peek(cur, 0);
+    if radix_digit(prefix, b) {
+      prev_under' = false;
+      cur' = cur with { pos = cur.pos + 1 };
+    } else if b == 95 {
+      if cur.pos == digits_start || prev_under {
+        bad_under' = true;
+      };
+      prev_under' = true;
+      cur' = cur with { pos = cur.pos + 1 };
+    } else {
+      stop' = true;
+    };
+  };
+  digits_end = r.cur.pos;
+  (s2, has_tail) = consume_trailing_name_chars(r.cur);
+  span = scanner_span(s2, start, s2.pos);
+  if digits_end == digits_start || r.prev_under || r.bad_under || has_tail {
+    e = SyntaxErrorInvalidNumber(reason: "malformed radix integer literal", repair: #none, span:);
+    scanner_push_err(s2, #invalidNumber(e))
+  } else { scanner_push_tok(s2, start, s2.pos, #intLit) }
+}
+
+/// Scans the exponent part `e[+-]digits` when one follows.
+///
+/// Mirrors the exponent block of `Scanner::scan_decimal_number`: the exponent is taken only when a digit
+/// follows `e`/`E` and the optional sign.
+///
+/// ## Params
+/// - [s]: Scanner positioned after the integer and fraction parts.
+///
+/// ## Returns
+/// `(scanner, has_exp)`.
+scan_decimal_exponent(s: Scanner) -> (Scanner, bool) {
+  e0 = scanner_peek(s, 0);
+  if e0 == 101 || e0 == 69 {
+    sign = scanner_peek(s, 1);
+    look = if sign == 43 || sign == 45 then 2 else 1;
+    if is_ascii_digit(scanner_peek(s, look)) {
+      (skip_digits_and_underscores(s with { pos = s.pos + look }), true)
+    } else { (s, false) }
+  } else { (s, false) }
+}
+
+/// Scans a decimal integer, rational, or float literal.
+///
+/// Mirrors `Scanner::scan_decimal_number`: integer digits, optional fraction, optional exponent, then a name
+/// suffix. Leading zeros and misplaced underscores are reported as `#invalidNumber`.
+///
+/// ## Params
+/// - [s]: Scanner positioned at the first digit.
+/// - [start]: Literal start offset.
+///
+/// ## Returns
+/// Scanner after the literal, with one token or one error appended.
+scan_decimal_number(s: Scanner, start: int) -> Scanner {
+  nx = scanner_peek(s, 1);
+  leading_zero = scanner_peek(s, 0) == 48 && (is_ascii_digit(nx) || nx == 95);
+  s1 = skip_digits_and_underscores(s);
+  has_dot = starts_decimal_fraction(s1);
+  s2 = if has_dot then skip_digits_and_underscores(s1 with { pos = s1.pos + 1 }) else s1;
+  (s3, has_exp) = scan_decimal_exponent(s2);
+  suffix_start = s3.pos;
+  (s4, _) = consume_trailing_name_chars(s3);
+  suffix = bytes_text(s4.bytes, suffix_start, s4.pos);
+  body = bytes_text(s4.bytes, start, suffix_start);
+  span = scanner_span(s4, start, s4.pos);
+  if leading_zero {
+    trimmed = strip_leading_zeros(body);
+    repair = if !has_bad_underscores(trimmed) then build_number_repair(
+      trimmed,
+      has_dot || has_exp,
+      suffix,
+    ) else #none;
+    reason = "leading zeros are not allowed in decimal numbers";
+    scanner_push_err(s4, #invalidNumber(SyntaxErrorInvalidNumber(reason:, repair:, span:)))
+  } else if has_bad_underscores(body) {
+    e = SyntaxErrorInvalidNumber(reason: "invalid underscore placement in number", repair: #none, span:);
+    scanner_push_err(s4, #invalidNumber(e))
+  } else { finish_decimal_token(s4, start, body, suffix, has_dot || has_exp, span) }
+}
+
+/// Returns `true` for the four float width suffixes.
+///
+/// Mirrors the `"f16" | "bf16" | "f32" | "f64"` match arms.
+///
+/// ## Params
+/// - [suffix]: Suffix text.
+///
+/// ## Returns
+/// `true` iff [suffix] is `f16`, `bf16`, `f32`, or `f64`.
+is_float_suffix(suffix: Utf8String) -> bool = suffix == "f16"
+  || suffix == "bf16"
+  || suffix == "f32"
+  || suffix == "f64";
+
+/// Emits the token or error for a decimal literal with a valid body.
+///
+/// Mirrors `Scanner::finish_decimal_token`: no suffix gives `#intLit` or `#floatLit`, `r` gives `#ratLit`, a
+/// float suffix needs a fraction or exponent, and any other suffix is invalid.
+///
+/// ## Params
+/// - [s]: Scanner positioned after the literal.
+/// - [start]: Literal start offset.
+/// - [body]: Literal text without its suffix.
+/// - [suffix]: Trailing name characters.
+/// - [is_real]: Whether the body has a fraction or exponent.
+/// - [span]: Span of the whole literal.
+///
+/// ## Returns
+/// Scanner with one token or one `#invalidNumber` error appended.
+finish_decimal_token(
+  s: Scanner,
+  start: int,
+  body: Utf8String,
+  suffix: Utf8String,
+  is_real: bool,
+  span: Span,
+) -> Scanner {
+  if suffix == "" { scanner_push_tok(s, start, s.pos, if is_real then #floatLit else #intLit) } else if suffix
+    == "r" { scanner_push_tok(s, start, s.pos, #ratLit) } else if is_float_suffix(suffix) && is_real {
+    scanner_push_tok(s, start, s.pos, #floatLit)
+  } else if is_float_suffix(suffix) {
+    reason = "float suffix requires a decimal point or exponent";
+    e = SyntaxErrorInvalidNumber(reason:, repair: body ++ ".0" ++ suffix, span:);
+    scanner_push_err(s, #invalidNumber(e))
+  } else {
+    repair = repair_bad_suffix(body, is_real, suffix);
+    e = SyntaxErrorInvalidNumber(reason: "invalid suffix on numeric literal", repair:, span:);
+    scanner_push_err(s, #invalidNumber(e))
+  }
+}
+
+/// Returns `true` when `.` followed by optional underscores and a digit starts here.
+///
+/// Mirrors `Scanner::starts_decimal_fraction`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+///
+/// ## Returns
+/// `true` iff the bytes at `pos` match `\._*[0-9]`.
+starts_decimal_fraction(s: Scanner) -> bool {
+  r = loop {
+    initial .look = 1;
+    while scanner_peek(s, look) == 95;
+    look' = look + 1;
+  };
+  scanner_peek(s, 0) == 46 && is_ascii_digit(scanner_peek(s, r.look))
+}
+
+/// Advances over ASCII digits and underscores.
+///
+/// Mirrors `Scanner::skip_digits_and_underscores`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+///
+/// ## Returns
+/// Scanner at the first byte that is neither a digit nor `_`.
+skip_digits_and_underscores(s: Scanner) -> Scanner {
+  r = loop {
+    initial .p: int = s.pos;
+    while is_digit_or_underscore(s.bytes[p] else #outOfBounds -> -1);
+    p' = p + 1;
+  };
+  s with { pos = r.p }
+}
+
+/// Returns `true` for an ASCII digit or `_`.
+///
+/// Mirrors the `b.is_ascii_digit() || b == b'_'` test of `skip_digits_and_underscores`.
+///
+/// ## Params
+/// - [b]: Byte value, or `-1` for end of input.
+///
+/// ## Returns
+/// `true` iff [b] is `[0-9_]`.
+is_digit_or_underscore(b: int) -> bool = is_ascii_digit(b) || b == 95;
+
+/// Returns `true` for `.`, `e`, or `E`.
+///
+/// Mirrors the `matches!(b, b'.' | b'e' | b'E')` split test of `strip_leading_zeros`.
+///
+/// ## Params
+/// - [b]: Byte value, or `-1`.
+///
+/// ## Returns
+/// `true` iff [b] starts the fraction or exponent part.
+is_dot_or_exp(b: int) -> bool = b == 46 || b == 101 || b == 69;
+
+/// Advances over trailing name characters (a literal suffix).
+///
+/// Mirrors `Scanner::consume_trailing_name_chars`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+///
+/// ## Returns
+/// `(scanner, consumed)` where `consumed` is `true` iff at least one byte was skipped.
+consume_trailing_name_chars(s: Scanner) -> (Scanner, bool) {
+  r = loop {
+    initial .p: int = s.pos;
+    while is_name_char(s.bytes[p] else #outOfBounds -> -1);
+    p' = p + 1;
+  };
+  (s with { pos = r.p }, r.p > s.pos)
+}
+
+/// Returns `true` when some `_` in [body] lacks an ASCII digit on either side.
+///
+/// Mirrors `literal::has_bad_underscores`.
+///
+/// ## Params
+/// - [body]: Literal text.
+///
+/// ## Returns
+/// `true` iff any underscore is not between two digits.
+has_bad_underscores(body: Utf8String) -> bool {
+  bs = body.bytes();
+  n = bs.len;
+  r = loop {
+    initial i = 0;
+    initial .bad = false;
+    while !bad && i < n;
+    b = bs[i] else #outOfBounds -> -1;
+    // An underscore needs a digit on both sides; the first byte never has a left neighbor.
+    prev_ok = i > 0 && is_ascii_digit(bs[i - 1] else #outOfBounds -> -1);
+    next_ok = is_ascii_digit(bs[i + 1] else #outOfBounds -> -1);
+    bad' = b == 95 && (!prev_ok || !next_ok);
+    i' = i + 1;
+  };
+  r.bad
+}
+
+/// Removes underscores and leading zeros from the integer part of a decimal literal.
+///
+/// Mirrors `literal::strip_leading_zeros`: the integer part ends at the first `.`, `e`, or `E`; an empty
+/// result becomes `0`; the rest of the body is kept unchanged.
+///
+/// ## Params
+/// - [body]: Literal text without suffix.
+///
+/// ## Returns
+/// The repaired body text.
+strip_leading_zeros(body: Utf8String) -> Utf8String {
+  bs = body.bytes();
+  n = bs.len;
+  split = loop {
+    initial .i: int = 0;
+    while i < n && !is_dot_or_exp(bs[i] else #outOfBounds -> -1);
+    i' = i + 1;
+  }.i;
+  clean = loop {
+    initial j = 0;
+    initial .out = "";
+    while j < split;
+    b = bs[j] else #outOfBounds -> 48;
+    if b != 95 && !(b == 48 && out == "") {
+      out' = out ++ (str_from_bytes(bs.slice(j, j + 1)) else #badEncoding -> "");
+    };
+    j' = j + 1;
+  }.out;
+  rest = str_from_bytes(bs.slice(split, n)) else #badEncoding -> "";
+  (if clean == "" then "0" else clean) ++ rest
+}
+
+/// Builds the repaired literal suggested for a leading-zero error.
+///
+/// Mirrors `literal::build_number_repair`.
+///
+/// ## Params
+/// - [clean_body]: Body with leading zeros removed.
+/// - [is_real]: Whether the body has a fraction or exponent.
+/// - [suffix]: Original suffix text.
+///
+/// ## Returns
+/// Repaired literal text, or `#none` for an unrepairable suffix.
+build_number_repair(clean_body: Utf8String, is_real: bool, suffix: Utf8String) -> Utf8String
+  | #none = if suffix == "" then clean_body else if suffix == "r" then clean_body
+  ++ "r" else if is_float_suffix(suffix) && is_real then clean_body ++ suffix else if is_float_suffix(
+  suffix,
+) then clean_body ++ ".0" ++ suffix else #none;
+
+/// Returns `true` when [s] begins with the ASCII text [p].
+///
+/// Mirrors `str::starts_with`.
+///
+/// ## Params
+/// - [s]: Text to test.
+/// - [p]: ASCII prefix.
+///
+/// ## Returns
+/// `true` iff [s] starts with [p].
+lit_starts_with(s: Utf8String, p: Utf8String) -> bool = p.byte_len <= s.byte_len
+  && bytes_text(s.bytes(), 0, p.byte_len) == p;
+
+/// Suggests a replacement for a literal with an unknown suffix.
+///
+/// Mirrors `literal::repair_bad_suffix`: a suffix starting with `r` becomes `r`; on a real literal, a suffix
+/// starting with `f64` or `f32` becomes that width.
+///
+/// ## Params
+/// - [body]: Literal text without suffix.
+/// - [is_real]: Whether the body has a fraction or exponent.
+/// - [suffix]: Unknown suffix text.
+///
+/// ## Returns
+/// Repaired literal text, or `#none`.
+repair_bad_suffix(body: Utf8String, is_real: bool, suffix: Utf8String) -> Utf8String
+  | #none = if lit_starts_with(suffix, "r") then body ++ "r" else if is_real
+  && lit_starts_with(suffix, "f64") then body ++ "f64" else if is_real
+  && lit_starts_with(suffix, "f32") then body ++ "f32" else #none;

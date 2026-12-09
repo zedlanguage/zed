@@ -1,0 +1,341 @@
+//! Structural equality of type and pattern nodes.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq/ty_pat.rs
+//!
+//! This file holds the second half of `ty_pat.rs`: `push_ty_slice`, `step_ty`, `step_ty_compound`,
+//! `push_pat_fields`, `push_pat_slice` and `step_pat`. The side-table comparisons that [ctx_step_ty] runs
+//! first are in `ty_pat_side.zed`. The repeated Rust closure over `TypeArg` pairs is `ctx_push_type_args` in
+//! `ctx.zed`.
+//!
+//! The Rust or-patterns become one arm per alternative. Push order is exactly the Rust order, and each helper
+//! is linear in the lengths of the lists it compares.
+
+import syntax.ast.{arena_pat, arena_ty};
+
+import syntax.ast.ids.{PatId, TypeId};
+
+import syntax.ast.ty_pat.{ArrowParam, PatField, Type, TypeField};
+
+import syntax.ast_eq.ctx.{
+  EqCtx,
+  EqStep,
+  EqTask,
+  ctx_opt_sym_eq,
+  ctx_push_opt_expr,
+  ctx_push_opt_pat,
+  ctx_push_type_args,
+  ctx_sym_eq,
+  ctx_sym_slice_eq,
+  id_debug,
+  mismatch,
+};
+
+import syntax.ast_eq.ty_pat_side.{ctx_check_ty_side_tables};
+
+/// Pushes the pairs of two type lists of equal length.
+///
+/// Mirrors `EqCtx::push_ty_slice`.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [xs]: Types of the first arena.
+/// - [ys]: Types of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match; on a length mismatch nothing is pushed.
+local push_ty_slice(w: [EqTask], xs: [TypeId], ys: [TypeId]) -> ([EqTask], bool) = if xs.len != ys.len then (
+  w,
+  false,
+) else (
+  loop i {
+    initial .work = w;
+    while i < xs.len;
+    // Equal lengths make both reads succeed; the fallback `-1` is never read.
+    work' = work.push(#type((xs[i] else #outOfBounds -> -1, ys[i] else #outOfBounds -> -1)));
+  }.work,
+  true,
+);
+
+/// Compares one type pair and pushes its child pairs.
+///
+/// Mirrors `EqCtx::step_ty`. The side tables are compared first, and only when they match are the nodes
+/// compared by [ctx_step_ty_node].
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [t1]: Type of the first arena.
+/// - [t2]: Type of the second arena.
+///
+/// ## Returns
+/// `#ok` with the updated stack, or `#err` of kind `"type"` with `type metadata TypeId(a) != TypeId(b)` when
+/// the side tables differ and `type TypeId(a) != TypeId(b)` when the nodes differ.
+ctx_step_ty(c: EqCtx, w: [EqTask], t1: TypeId, t2: TypeId) -> EqStep {
+  (w1, side_ok) = ctx_check_ty_side_tables(c, w, t1, t2);
+  // The node is compared only when the side tables matched, as the Rust early return requires.
+  (w2, ok) = if side_ok then ctx_step_ty_node(c, w1, t1, t2) else (w1, false);
+  if !side_ok then #err(
+    mismatch("type", "type metadata " ++ id_debug("TypeId", t1) ++ " != " ++ id_debug("TypeId", t2)),
+  ) else if ok then #ok(w2) else #err(
+    mismatch("type", "type " ++ id_debug("TypeId", t1) ++ " != " ++ id_debug("TypeId", t2)),
+  )
+}
+
+/// Compares the nodes of one type pair whose side tables matched.
+///
+/// Mirrors the node match of `EqCtx::step_ty`: names, applications, atoms and literals are compared here, and
+/// every other pair goes to [ctx_step_ty_compound].
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [t1]: Type of the first arena.
+/// - [t2]: Type of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_ty_node(c: EqCtx, w: [EqTask], t1: TypeId, t2: TypeId) -> ([EqTask], bool) = match (
+  arena_ty(c.a, t1),
+  arena_ty(c.b, t2),
+) {
+  (#name(x), #name(y)) -> (w, ctx_sym_slice_eq(c, x, y)),
+  (#apply(x), #apply(y)) -> if ctx_sym_slice_eq(c, x.path, y.path) then ctx_push_type_args(
+    c,
+    w,
+    x.args,
+    y.args,
+  ) else (w, false),
+  (#atom(x), #atom(y)) -> (w, ctx_sym_eq(c, x, y)),
+  (#litString(x), #litString(y)) -> (w, ctx_sym_eq(c, x, y)),
+  (#atomApply(x), #atomApply(y)) -> if ctx_sym_eq(c, x.name, y.name) then ctx_push_type_args(
+    c,
+    w,
+    x.args,
+    y.args,
+  ) else (w, false),
+  (#anyAtom, #anyAtom) -> (w, true),
+  (#infer, #infer) -> (w, true),
+  // Numeric literals compare the sign, then the interned text.
+  (#litInt(x), #litInt(y)) -> (w, x.neg == y.neg && ctx_sym_eq(c, x.text, y.text)),
+  (#litRat(x), #litRat(y)) -> (w, x.neg == y.neg && ctx_sym_eq(c, x.text, y.text)),
+  (#litFloat(x), #litFloat(y)) -> (w, x.neg == y.neg && ctx_sym_eq(c, x.text, y.text)),
+  (#litBool(x), #litBool(y)) -> (w, x == y),
+  (x, y) -> ctx_step_ty_compound(c, w, x, y),
+};
+
+/// Compares the fields of two record types.
+///
+/// Mirrors the `xs.iter().zip(ys).all(..)` closure of the `Record` arm of `EqCtx::step_ty_compound`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [xs]: Fields of the first arena.
+/// - [ys]: Fields of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every field pair has equal names.
+local ctx_push_type_fields(c: EqCtx, w: [EqTask], xs: [TypeField], ys: [TypeField]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair, as `Iterator::all` does.
+    initial .work = w;
+    initial .ok = xs.len == ys.len;
+    while ok && i < xs.len;
+    (work', ok') = match xs[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match ys[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        // The field type pair is pushed before the names are compared.
+        y -> (work.push(#type((x.ty, y.ty))), ctx_sym_eq(c, x.name, y.name)),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares the parameters of two arrow types.
+///
+/// Mirrors the `p1.iter().zip(p2).all(..)` closure of the `Arrow` arm of `EqCtx::step_ty_compound`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [p1]: Parameters of the first arena.
+/// - [p2]: Parameters of the second arena; the caller has checked the lengths are equal.
+///
+/// ## Returns
+/// The updated stack and `true` iff every parameter pair has equal optional names.
+local ctx_push_arrow_params(c: EqCtx, w: [EqTask], p1: [ArrowParam], p2: [ArrowParam]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+    initial .work = w;
+    initial .ok = true;
+    while ok && i < p1.len;
+    (work', ok') = match p1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match p2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        y -> (work.push(#type((x.ty, y.ty))), ctx_opt_sym_eq(c, x.name, y.name)),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares one compound type pair; any other pair is unequal.
+///
+/// Mirrors `EqCtx::step_ty_compound`, the last fallback of the type match. Two recovery nodes, a missing
+/// node, or two nodes of different variants all end here as unequal.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [x]: Type of the first arena, if it exists.
+/// - [y]: Type of the second arena, if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+local ctx_step_ty_compound(c: EqCtx, w: [EqTask], x: Type | #none, y: Type | #none) -> (
+  [EqTask],
+  bool,
+) = match (x, y) {
+  (#range(u), #range(v)) -> {
+    // The base pair is pushed first; each bound runs only when everything before it matched.
+    pushed = w.push(#type((u.base, v.base)));
+    (w1, low_ok) = if u.kind == v.kind then ctx_push_opt_expr(pushed, u.low, v.low) else (pushed, false);
+    if low_ok then ctx_push_opt_expr(w1, u.high, v.high) else (w1, false)
+  },
+  (#array(u), #array(v)) -> (w.push(#type((u, v))), true),
+  (#not(u), #not(v)) -> (w.push(#type((u, v))), true),
+  (#tuple(xs), #tuple(ys)) -> push_ty_slice(w, xs, ys),
+  (#and(xs), #and(ys)) -> push_ty_slice(w, xs, ys),
+  (#or(xs), #or(ys)) -> push_ty_slice(w, xs, ys),
+  (#record(xs), #record(ys)) -> ctx_push_type_fields(c, w, xs, ys),
+  (#diff(u), #diff(v)) -> (w.push(#type((u.base, v.base))).push(#type((u.without_ty, v.without_ty))), true),
+  (#arrow(u), #arrow(v)) -> {
+    // The return type pair is pushed before the partial flag and the parameters are compared.
+    pushed = w.push(#type((u.ret, v.ret)));
+    if u.partial == v.partial && u.params.len == v.params.len then ctx_push_arrow_params(
+      c,
+      pushed,
+      u.params,
+      v.params,
+    ) else (pushed, false)
+  },
+  _ -> (w, false),
+};
+
+/// Compares the fields of two record, atom or constructor patterns.
+///
+/// Mirrors `EqCtx::push_pat_fields`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [f1]: Fields of the first arena.
+/// - [f2]: Fields of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every field pair has equal names and
+/// both-present-or-both-absent subpatterns.
+local ctx_push_pat_fields(c: EqCtx, w: [EqTask], f1: [PatField], f2: [PatField]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+    initial .work = w;
+    initial .ok = f1.len == f2.len;
+    while ok && i < f1.len;
+    (work', ok') = match f1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match f2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        // The subpattern pair is pushed only when the names match.
+        y -> if ctx_sym_eq(c, x.name, y.name) then ctx_push_opt_pat(work, x.pat, y.pat) else (work, false),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Pushes the pairs of two pattern lists of equal length.
+///
+/// Mirrors `EqCtx::push_pat_slice`.
+///
+/// ## Params
+/// - [w]: Work stack.
+/// - [xs]: Patterns of the first arena.
+/// - [ys]: Patterns of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match; on a length mismatch nothing is pushed.
+local push_pat_slice(w: [EqTask], xs: [PatId], ys: [PatId]) -> ([EqTask], bool) = if xs.len != ys.len then (
+  w,
+  false,
+) else (
+  loop i {
+    initial .work = w;
+    while i < xs.len;
+    // Equal lengths make both reads succeed; the fallback `-1` is never read.
+    work' = work.push(#pat((xs[i] else #outOfBounds -> -1, ys[i] else #outOfBounds -> -1)));
+  }.work,
+  true,
+);
+
+/// Compares one pattern pair and pushes its child pairs.
+///
+/// Mirrors `EqCtx::step_pat`. Two recovery nodes, a missing node, or two nodes of different variants are
+/// unequal.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [p1]: Pattern of the first arena.
+/// - [p2]: Pattern of the second arena.
+///
+/// ## Returns
+/// `#ok` with the updated stack, or `#err` with `pattern PatId(a) != PatId(b)` of kind `"pat"`.
+ctx_step_pat(c: EqCtx, w: [EqTask], p1: PatId, p2: PatId) -> EqStep {
+  (w2, ok) = match (arena_pat(c.a, p1), arena_pat(c.b, p2)) {
+    (#wild, #wild) -> (w, true),
+    (#name(x), #name(y)) -> (w, ctx_sym_eq(c, x, y)),
+    (#string(x), #string(y)) -> (w, ctx_sym_eq(c, x, y)),
+    (#bool(x), #bool(y)) -> (w, x == y),
+    // Numeric literals compare the sign, then the interned text.
+    (#int(x), #int(y)) -> (w, x.neg == y.neg && ctx_sym_eq(c, x.text, y.text)),
+    (#rat(x), #rat(y)) -> (w, x.neg == y.neg && ctx_sym_eq(c, x.text, y.text)),
+    (#float(x), #float(y)) -> (w, x.neg == y.neg && ctx_sym_eq(c, x.text, y.text)),
+    (#atom(x), #atom(y)) -> {
+      // Name, then named fields, then ordered payload patterns.
+      (w1, fields_ok) = if ctx_sym_eq(c, x.name, y.name) then ctx_push_pat_fields(
+        c,
+        w,
+        x.fields,
+        y.fields,
+      ) else (w, false);
+      if fields_ok then push_pat_slice(w1, x.ordered, y.ordered) else (w1, false)
+    },
+    (#ctor(x), #ctor(y)) -> if ctx_sym_slice_eq(c, x.path, y.path) then ctx_push_pat_fields(
+      c,
+      w,
+      x.fields,
+      y.fields,
+    ) else (w, false),
+    (#tuple(xs), #tuple(ys)) -> push_pat_slice(w, xs, ys),
+    (#or(xs), #or(ys)) -> push_pat_slice(w, xs, ys),
+    (#list(x), #list(y)) -> if ctx_opt_sym_eq(c, x.rest, y.rest) then push_pat_slice(
+      w,
+      x.items,
+      y.items,
+    ) else (w, false),
+    (#record(f1), #record(f2)) -> ctx_push_pat_fields(c, w, f1, f2),
+    (#is(x), #is(y)) -> (w.push(#type((x.ty, y.ty))), ctx_opt_sym_eq(c, x.binder, y.binder)),
+    (#range(x), #range(y)) -> {
+      // The low pair is pushed before the kind and the optional high pair are compared.
+      pushed = w.push(#pat((x.low, y.low)));
+      if x.kind == y.kind then ctx_push_opt_pat(pushed, x.high, y.high) else (pushed, false)
+    },
+    _ -> (w, false),
+  };
+  if ok then #ok(w2) else #err(
+    mismatch("pat", "pattern " ++ id_debug("PatId", p1) ++ " != " ++ id_debug("PatId", p2)),
+  )
+}

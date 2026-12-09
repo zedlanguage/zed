@@ -1,0 +1,52 @@
+//! Compact 4-way checksum entry for the PEG grammar parser and verifier
+//! (`zed/selfhost/syntax/tests/four_way_peg.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/peg/mod.rs
+//!
+//! Imports only `peg.parse` and `peg.verify` so its stripped standalone AOT ELF stays well under 1 MB.
+
+import syntax.peg.{syntax_external_rules};
+
+import syntax.peg.parse.{parse_peg};
+
+import syntax.peg.verify.{verify_peg};
+
+/// Folds `v` into `acc` modulo `1_000_000_007`.
+///
+/// ## Params
+/// - [acc]: Running checksum.
+/// - [v]: Non-negative integer.
+///
+/// ## Returns
+/// Updated checksum.
+local fold(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Parses and verifies a PEG grammar and folds the rule and SCC summary counts into one integer.
+///
+/// Mirrors `rust_side::peg_checksum`.
+///
+/// ## Params
+/// - [spec]: PEG grammar source.
+///
+/// ## Returns
+/// Deterministic checksum matching live Rust `zed_syntax::{parse_peg, verify_peg}`.
+four_way_peg_checksum(spec: Utf8String) -> int = match parse_peg(spec) {
+  #syntax(_) -> 1,
+  g -> match verify_peg(g, syntax_external_rules()) {
+    #errors(es) -> fold(2, es.len),
+    rep -> {
+      r_acc = loop i {
+        initial .a = fold(fold(3, rep.rules.len), rep.left_recursive_sccs.len);
+        while i < rep.rules.len;
+        a' = match rep.rules[i] else #outOfBounds -> #none {
+          #none -> a,
+          r -> fold(fold(a, r.name.byte_len), if r.nullable then 1 else 0),
+        };
+      }.a;
+      fold(r_acc, g.rules.len)
+    },
+  },
+};

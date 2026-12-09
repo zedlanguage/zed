@@ -1,0 +1,243 @@
+//! Source hygiene and lexical-error diagnostic conversion (`zed/selfhost/syntax/diag_convert_lex.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/diag_convert.rs
+//!
+//! Splits the hygiene and lexical arms of `syntax_error_to_diag` out of `syntax.diag_convert` so both modules
+//! stay concise and well within the file-size budget.
+
+import ds.id.{u32_max};
+
+import span.types.{Span, span_int_to_dec, span_new};
+
+import syntax.diag.{
+  SyntaxDiag,
+  SyntaxRepair,
+  syntax_label_primary,
+  syntax_repair_single,
+  syntax_repair_with_safety,
+};
+
+import syntax.error.{SyntaxError, error_hex_upper4, syntax_error_display, syntax_error_span};
+
+/// Builds an error diagnostic with one primary label and at most one note.
+///
+/// Mirrors `primary_err`.
+///
+/// ## Params
+/// - [code]: Stable diagnostic code.
+/// - [err]: Source error; its message becomes the headline.
+/// - [span]: Primary label span.
+/// - [msg]: Primary label text.
+/// - [note]: The note, or `#none` for no notes.
+/// - [repairs]: Repair options.
+///
+/// ## Returns
+/// The [SyntaxDiag].
+local primary_err(
+  code: Utf8String,
+  err: SyntaxError,
+  span: Span,
+  msg: Utf8String,
+  note: Utf8String | #none,
+  repairs: [SyntaxRepair],
+) -> SyntaxDiag = SyntaxDiag(
+  code:,
+  severity: #error,
+  headline: syntax_error_display(err),
+  labels: [syntax_label_primary(span, msg)],
+  notes: match note { #none -> [], n -> [n] },
+  repairs:,
+);
+
+/// Returns the zero-width span at the end of [span].
+///
+/// ## Params
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `Span::new(span.file, span.end, span.end)`.
+local at_end(span: Span) -> Span = span_new(span.file, span.end, span.end);
+
+/// Converts the source hygiene errors, passing the rest to [lex_error_to_diag].
+///
+/// Mirrors `hygiene_error_to_diag`.
+///
+/// ## Params
+/// - [err]: Error to convert.
+///
+/// ## Returns
+/// The diagnostic.
+hygiene_error_to_diag(err: SyntaxError) -> SyntaxDiag = match err {
+  #forbiddenBidiChar(p) -> primary_err(
+    "E_LEX_BIDI_CHAR",
+    err,
+    p.span,
+    "forbidden bidi control U+" ++ error_hex_upper4(p.ch),
+    "Unicode bidirectional control characters are forbidden in Zed source files",
+    [syntax_repair_single("remove bidirectional control character", p.span, "")],
+  ),
+  #forbiddenBom(p) -> primary_err(
+    "E_LEX_FORBIDDEN_BOM",
+    err,
+    p.span,
+    "remove leading UTF-8 BOM (U+FEFF)",
+    "Zed source files must be UTF-8 without a byte order mark",
+    [syntax_repair_single("remove leading UTF-8 BOM", p.span, "")],
+  ),
+  #nonNfcSource(p) -> primary_err(
+    "E_LEX_NON_NFC",
+    err,
+    p.span,
+    "sequence is not in Unicode NFC form",
+    "normalize source files to Unicode Normalization Form C (NFC) before compiling",
+    [],
+  ),
+  #sourceTooLarge(p) -> {
+    msg = "file is "
+      ++ span_int_to_dec(p.len)
+      ++ " bytes (maximum is "
+      ++ span_int_to_dec(u32_max())
+      ++ " bytes)";
+    note = "split oversized source files into smaller modules";
+    primary_err("E_LEX_SOURCE_TOO_LARGE", err, p.span, msg, note, [])
+  },
+  _ -> lex_error_to_diag(err),
+};
+
+/// Converts the lexical errors; every variant not matched earlier ends here as an invalid atom.
+///
+/// Mirrors `lex_error_to_diag`, including its `_` arm, which reports `E_LEX_INVALID_ATOM`.
+///
+/// ## Params
+/// - [err]: Error to convert.
+///
+/// ## Returns
+/// The diagnostic.
+local lex_error_to_diag(err: SyntaxError) -> SyntaxDiag = match err {
+  #unterminatedString(p) -> {
+    repairs = match p.repair {
+      #none -> [],
+      c -> [syntax_repair_single("insert closing `" ++ c ++ "`", at_end(p.span), c)],
+    };
+    primary_err(
+      "E_LEX_UNTERMINATED_STRING",
+      err,
+      p.span,
+      "string literal is not closed before end of line or file",
+      "close single-line strings with `\"`, or use `\"\"\"` for multi-line strings",
+      repairs,
+    )
+  },
+  #unterminatedBlockComment(p) -> unterminated_comment_diag(err, p.unclosed_depth, p.span),
+  #invalidStringIndent(p) -> {
+    note = "every non-blank line outside interpolation holes in a dedented `\"\"\"...\"\"\"` literal "
+      ++ "must start with the closing delimiter's exact whitespace prefix";
+    primary_err("E_LEX_INVALID_STRING_INDENT", err, p.span, p.reason, note, [])
+  },
+  #invalidEscape(p) -> primary_err(
+    "E_LEX_INVALID_ESCAPE",
+    err,
+    p.span,
+    p.reason,
+    "valid escapes are \\n, \\t, \\r, \\0, \\\\, \\\", \\$, and \\u{HEX}",
+    [],
+  ),
+  #invalidNumber(p) -> invalid_number_diag(err, p.reason, p.repair, p.span),
+  #invalidInfix(p) -> primary_err(
+    "E_LEX_INVALID_INFIX",
+    err,
+    p.span,
+    p.reason,
+    "infix operators wrap a single non-keyword identifier as `~name~`",
+    [],
+  ),
+  _ -> primary_err(
+    "E_LEX_INVALID_ATOM",
+    err,
+    syntax_error_span(err),
+    "expected atom name after `#`",
+    "atoms have the form `#name` or wildcard `#_`",
+    [],
+  ),
+};
+
+/// Repeats [s] [n] times by binary doubling, copying `O(|s| n log n)` bytes at most.
+///
+/// Mirrors `str::repeat`.
+///
+/// ## Params
+/// - [s]: Text to repeat.
+/// - [n]: Repeat count (`0` gives the empty string).
+///
+/// ## Returns
+/// [s] concatenated [n] times.
+local repeat_str(s: Utf8String, n: int) -> Utf8String = loop {
+  initial .out = "";
+  initial pow = s;
+  initial left = n;
+  while left > 0;
+  out' = if bitAnd(left, 1) == 1 then out ++ pow else out;
+  pow' = if left > 1 then pow ++ pow else pow;
+  left' = shr(left, 1);
+}.out;
+
+/// Builds the diagnostic for an unterminated block comment.
+///
+/// Mirrors `unterminated_comment_diag`: depth `1` inserts one ` */`, depth `d > 1` inserts `d` of them, and
+/// depth `0` gives no repair.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [unclosed_depth]: Number of open comments at end of input.
+/// - [span]: Primary span.
+///
+/// ## Returns
+/// The diagnostic.
+local unterminated_comment_diag(err: SyntaxError, unclosed_depth: int, span: Span) -> SyntaxDiag {
+  at = at_end(span);
+  d = unclosed_depth;
+  repairs = if d == 0 { [] } else if d == 1 {
+    [syntax_repair_single("close block comment with `*/`", at, " */")]
+  } else {
+    title = "close " ++ span_int_to_dec(d) ++ " nested block comments with `*/`";
+    [syntax_repair_single(title, at, repeat_str(" */", d))]
+  };
+  primary_err(
+    "E_LEX_UNTERMINATED_COMMENT",
+    err,
+    span,
+    "block comment starts here",
+    "Zed block comments nest; every `/*` needs a matching `*/`",
+    repairs,
+  )
+}
+
+/// Builds the diagnostic for a malformed numeric literal.
+///
+/// Mirrors `invalid_number_diag`: a known corrected literal becomes a `#behaviorPreserving` replacement.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [reason]: Label text.
+/// - [repair]: Corrected literal text, or `#none`.
+/// - [span]: Primary span.
+///
+/// ## Returns
+/// The diagnostic.
+local invalid_number_diag(
+  err: SyntaxError,
+  reason: Utf8String,
+  repair: Utf8String | #none,
+  span: Span,
+) -> SyntaxDiag {
+  repairs = match repair {
+    #none -> [],
+    fixed -> {
+      r = syntax_repair_single("replace with `" ++ fixed ++ "`", span, fixed);
+      [syntax_repair_with_safety(r, #behaviorPreserving)]
+    },
+  };
+  note = "decimal numbers forbid leading zeros; float suffixes (`f16`, `bf16`, `f32`, `f64`) require a "
+    ++ "decimal point or exponent";
+  primary_err("E_LEX_INVALID_NUMBER", err, span, reason, note, repairs)
+}

@@ -1,0 +1,277 @@
+//! Extended loop syntax analysis: dot-exposed generation variables and outer-state updates inside nested
+//! `loop` bodies.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/gen_dot.rs
+//!
+//! [analyze_loop_syntax_ext] runs `analyze_loop_syntax`, lists the generation variables a loop exposes with
+//! `initial .x` or a top-level `.x' = ...;`, and then scans the loop body once more, this time entering
+//! nested `loop` bodies, to find unshadowed writes to the outer loop's variables. The scanner state and its
+//! helpers live in `syntax.ast.gen_dot_state`, `syntax.ast.gen_dot_stmt` and `syntax.ast.gen_dot_expr`. The
+//! whole analysis is `$O(V + E)$` in the size of the loop.
+
+import intern.interner.{StringInterner, SymId};
+
+import intern.sym_set.{SymSet, sym_set_from_list, sym_set_insert, sym_set_is_empty, sym_set_new};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names, arena_stmt_target_exposed};
+
+import syntax.ast.gen.{GenVarUpdate, LoopSyntaxSummary};
+
+import syntax.ast.gen_dot_expr.{scanner_scan_expr};
+
+import syntax.ast.gen_dot_state.{
+  NestedLoopScanner,
+  ScanItem,
+  insert_init_target_names,
+  scanner_flush,
+  scanner_pop_shadow,
+};
+
+import syntax.ast.gen_dot_stmt.{scanner_scan_stmt};
+
+import syntax.ast.gen_walk.{analyze_loop_syntax};
+
+import syntax.ast.ids.{ExprId};
+
+/// Extended loop syntax summary.
+///
+/// Mirrors `DotLoopSyntaxSummary`.
+///
+/// ## Fields
+/// - [summary]: Base structural loop summary produced by `analyze_loop_syntax`.
+/// - [exposed_gen_vars]: Generation variables exposed via `initial .x` or a top-level `.x' = ...;`.
+/// - [outer_loop_updates]: Unshadowed writes to outer generation variables inside nested `loop` bodies.
+struct DotLoopSyntaxSummary {
+  summary: LoopSyntaxSummary,
+  exposed_gen_vars: [SymId],
+  outer_loop_updates: [GenVarUpdate],
+}
+
+/// Analyzes a `loop` or `for` expression and adds the exposed variables and nested-loop outer updates.
+///
+/// Mirrors `analyze_loop_syntax_ext`. The nested-loop scan runs only when the loop has at least one
+/// generation variable or `initial` name and [loop_expr] is a `#loop` or `#for`.
+///
+/// ## Params
+/// - [arena]: Arena holding the loop.
+/// - [interner]: Interner holding the names.
+/// - [loop_expr]: Loop or `for` expression handle.
+///
+/// ## Returns
+/// The extended summary.
+analyze_loop_syntax_ext(
+  arena: AstArena,
+  interner: StringInterner,
+  loop_expr: ExprId,
+) -> DotLoopSyntaxSummary {
+  summary = analyze_loop_syntax(arena, interner, loop_expr);
+  exposed = collect_exposed_gen_vars(arena, summary);
+  // Outer variables are the generation variables plus every name an `initial` statement declares.
+  r = loop i {
+    initial .outer = sym_set_from_list(summary.gen_vars);
+    while i < summary.initials.len;
+    outer' = match summary.initials[i] else #outOfBounds -> #none {
+      #none -> outer,
+      init -> match arena_stmt(arena, init.stmt) {
+        #initial(ini) -> insert_init_target_names(ini.target, outer),
+        _other -> outer,
+      },
+    };
+  };
+  body: ExprId | #none = match arena_expr(arena, loop_expr) {
+    #loop(lp) -> lp.body,
+    #for(fr) -> fr.body,
+    _other -> #none,
+  };
+  // With no outer names there is nothing a nested loop could update.
+  updates: [GenVarUpdate] = if sym_set_is_empty(r.outer) then [] else match body {
+    #none -> [],
+    b -> scanner_run(nested_loop_scanner_new(arena, interner, r.outer, b)).out,
+  };
+  DotLoopSyntaxSummary(summary:, exposed_gen_vars: exposed, outer_loop_updates: updates)
+}
+
+/// Creates a scanner whose work stack holds the loop body.
+///
+/// Mirrors the `NestedLoopScanner { ... }` literal in `analyze_loop_syntax_ext`.
+///
+/// ## Params
+/// - [arena]: Arena holding the loop.
+/// - [interner]: Interner holding the names.
+/// - [outer_vars]: Outer variable names.
+/// - [body]: Body of the analyzed loop, scanned outside any nested loop.
+///
+/// ## Returns
+/// The fresh scanner.
+nested_loop_scanner_new(
+  arena: AstArena,
+  interner: StringInterner,
+  outer_vars: SymSet,
+  body: ExprId,
+) -> NestedLoopScanner {
+  seed: [ScanItem] = [#expr((body, false))];
+  NestedLoopScanner(
+    arena:,
+    interner:,
+    outer_vars:,
+    shadow_stack: [],
+    shadow_counts: Map(),
+    work: seed,
+    pending: [],
+    out: [],
+  )
+}
+
+/// Lists the generation variables a loop exposes to dot access, deduplicated in first-seen order.
+///
+/// Mirrors `collect_exposed_gen_vars`. Exposed `initial` names come first; then, for each top-level primed
+/// binding, every exposed bind target that writes the update's name adds the update's base (or the name).
+///
+/// ## Params
+/// - [arena]: Arena holding the loop.
+/// - [summary]: Base loop summary.
+///
+/// ## Returns
+/// The exposed variables.
+collect_exposed_gen_vars(arena: AstArena, summary: LoopSyntaxSummary) -> [SymId] {
+  r1 = loop i {
+    initial .acc = ExposedAcc(exposed: [], seen: sym_set_new());
+    while i < summary.initials.len;
+    // Names exposed by `initial .x` statements.
+    acc' = match summary.initials[i] else #outOfBounds -> #none {
+      #none -> acc,
+      init -> exposed_add_all(acc, arena_stmt_exposed_names(arena, init.stmt)),
+    };
+  };
+  r2 = loop i {
+    initial .acc = r1.acc;
+    while i < summary.gen_updates.len;
+    // Names exposed by top-level `.x' = ...;` bindings.
+    acc' = match summary.gen_updates[i] else #outOfBounds -> #none {
+      #none -> acc,
+      upd -> exposed_add_bind_update(acc, arena, upd),
+    };
+  };
+  r2.acc.exposed
+}
+
+/// Accumulator of [collect_exposed_gen_vars].
+///
+/// Mirrors the local variables `exposed` and `seen` of `collect_exposed_gen_vars`.
+///
+/// ## Fields
+/// - [exposed]: Exposed variables in first-seen order.
+/// - [seen]: Symbols already in [exposed].
+struct ExposedAcc { exposed: [SymId], seen: SymSet }
+
+/// Adds one symbol to the exposed list unless it is already there.
+///
+/// Mirrors `if seen.insert(sym) { exposed.push(sym) }` in `collect_exposed_gen_vars`.
+///
+/// ## Params
+/// - [acc]: Accumulator.
+/// - [sym]: Symbol to add.
+///
+/// ## Returns
+/// The updated accumulator.
+exposed_add(acc: ExposedAcc, sym: SymId) -> ExposedAcc {
+  (seen, fresh) = sym_set_insert(acc.seen, sym);
+  ExposedAcc(exposed: if fresh then acc.exposed.push(sym) else acc.exposed, seen:)
+}
+
+/// Adds a list of symbols to the exposed list, skipping repeats.
+///
+/// Mirrors the inner loop over `stmt_exposed_names` in `collect_exposed_gen_vars`.
+///
+/// ## Params
+/// - [acc]: Accumulator.
+/// - [syms]: Symbols in order.
+///
+/// ## Returns
+/// The updated accumulator.
+exposed_add_all(acc: ExposedAcc, syms: [SymId]) -> ExposedAcc = loop i {
+  initial .cur = acc;
+  while i < syms.len;
+  // Out-of-range reads cannot happen inside the bound.
+  cur' = match syms[i] else #outOfBounds -> #none { #none -> cur, sym -> exposed_add(cur, sym) };
+}.cur;
+
+/// Adds the exposed targets of one top-level primed binding update.
+///
+/// Mirrors the `for upd in &summary.gen_updates` body of `collect_exposed_gen_vars`. Only `#primedBind`
+/// updates that are top level and whose statement is a `#bind` statement count.
+///
+/// ## Params
+/// - [acc]: Accumulator.
+/// - [arena]: Arena holding the statement and its dot metadata.
+/// - [upd]: Generation update.
+///
+/// ## Returns
+/// The updated accumulator.
+exposed_add_bind_update(acc: ExposedAcc, arena: AstArena, upd: GenVarUpdate) -> ExposedAcc {
+  is_bind = match upd.kind { #primedBind -> true, _other -> false };
+  if upd.top_level && is_bind {
+    match upd.stmt {
+      #none -> acc,
+      stmt_id -> match arena_stmt(arena, stmt_id) {
+        #bind(b) -> loop i {
+          initial .cur = acc;
+          while i < b.targets.len;
+          // A target counts when it names the updated symbol and is written with a leading dot.
+          cur' = match b.targets[i] else #outOfBounds -> #wild {
+            #wild -> cur,
+            #name(sym) -> if sym.raw == upd.sym.raw && arena_stmt_target_exposed(arena, stmt_id, i) {
+              base = match upd.base_sym { #none -> sym, bs -> bs };
+              exposed_add(cur, base)
+            } else { cur },
+          };
+        }.cur,
+        _other -> acc,
+      },
+    }
+  } else { acc }
+}
+
+/// Runs scan steps until the work stack is empty.
+///
+/// Mirrors `NestedLoopScanner::run`.
+///
+/// ## Params
+/// - [s0]: Scanner with its seeded work stack.
+///
+/// ## Returns
+/// The scanner after the scan; `out` holds the outer updates.
+scanner_run(s0: NestedLoopScanner) -> NestedLoopScanner = loop {
+  initial .s = s0;
+  initial .done = false;
+  while !done;
+  // Each step handles one item; statement and expression steps then move their children onto the stack.
+  (s', done') = match s.work.pop() {
+    #empty -> (s, true),
+    (rest, item) -> (scanner_step(s with { work = rest }, item), false),
+  };
+}.s;
+
+/// Handles one scan item.
+///
+/// Mirrors the `match item` in `NestedLoopScanner::run`.
+///
+/// ## Params
+/// - [s]: Scanner state with the item already popped.
+/// - [item]: Item to handle.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_step(s: NestedLoopScanner, item: ScanItem) -> NestedLoopScanner = match item {
+  #popShadow -> scanner_pop_shadow(s),
+  #stmt(st) -> {
+    (id, nested) = st;
+    scanner_flush(scanner_scan_stmt(s, id, nested))
+  },
+  #expr(ex) -> {
+    (id, nested) = ex;
+    scanner_flush(scanner_scan_expr(s, id, nested))
+  },
+};

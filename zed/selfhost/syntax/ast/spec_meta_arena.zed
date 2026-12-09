@@ -1,0 +1,103 @@
+//! Arena methods for callable proof trailers and struct laws.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/spec_meta.rs
+//!
+//! As in Rust, setting an empty list is a no-op: it neither records an entry nor clears an earlier one.
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.spec_meta.{StructLaw};
+
+/// Packs a [Span] into a comparable `(file, start, end)` tuple key for `Set`.
+///
+/// ## Params
+/// - [s]: Span to pack.
+///
+/// ## Returns
+/// `(s.file.raw, s.start.raw, s.end.raw)`.
+local span_key(s: Span) -> (int, int, int) = (s.file.raw, s.start.raw, s.end.raw);
+
+/// Marks a parameter span as `@erased`, restricting it to specification expressions.
+///
+/// Mirrors `AstArena::mark_erased_param`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [span]: Parameter span to mark.
+///
+/// ## Returns
+/// The arena with [span] recorded in `spec_meta.erased_params`.
+arena_mark_erased_param(a: AstArena, span: Span) -> AstArena = a with {
+  spec_meta.erased_params = a.spec_meta.erased_params.insert(span_key(span)),
+};
+
+/// Reports whether a parameter is restricted to specification expressions (`@erased`).
+///
+/// Mirrors `AstArena::is_erased_param`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [p]: Parameter to inspect.
+///
+/// ## Returns
+/// `true` iff `p.span` was marked with [arena_mark_erased_param].
+arena_is_erased_param(a: AstArena, p: Param) -> bool = a.spec_meta.erased_params.contains(span_key(p.span));
+
+/// Attaches one or more `proof { ... }` trailer blocks to a callable declaration.
+///
+/// Mirrors `AstArena::set_decl_proofs`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Callable declaration handle.
+/// - [proofs]: Proof block expressions in source order.
+///
+/// ## Returns
+/// The arena with [proofs] recorded, or [a] unchanged when [proofs] is empty.
+arena_set_decl_proofs(a: AstArena, id: DeclId, proofs: [ExprId]) -> AstArena = if proofs.len
+  == 0 then a else a with { spec_meta.decl_proofs = a.spec_meta.decl_proofs.set(id, proofs) };
+
+/// Returns the `proof { ... }` trailer blocks attached to a callable declaration.
+///
+/// Mirrors `AstArena::decl_proofs`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Callable declaration handle.
+///
+/// ## Returns
+/// The proof block expressions, or an empty list when none were attached.
+arena_decl_proofs(a: AstArena, id: DeclId) -> [ExprId] = a.spec_meta.decl_proofs.get(id) else #notFound -> [];
+
+/// Attaches `law` entries declared inside a `struct` body.
+///
+/// Mirrors `AstArena::set_struct_laws`.
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Struct declaration handle.
+/// - [laws]: Laws in source order.
+///
+/// ## Returns
+/// The arena with [laws] recorded, or [a] unchanged when [laws] is empty.
+arena_set_struct_laws(a: AstArena, id: DeclId, laws: [StructLaw]) -> AstArena = if laws.len
+  == 0 then a else a with { spec_meta.struct_laws = a.spec_meta.struct_laws.set(id, laws) };
+
+/// Returns the `law` entries attached to a `struct` declaration.
+///
+/// Mirrors `AstArena::struct_laws`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Struct declaration handle.
+///
+/// ## Returns
+/// The laws, or an empty list when none were attached.
+arena_struct_laws(a: AstArena, id: DeclId) -> [StructLaw] = a.spec_meta.struct_laws.get(id)
+  else #notFound -> [];

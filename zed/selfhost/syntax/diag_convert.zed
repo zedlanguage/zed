@@ -1,0 +1,382 @@
+//! Conversion from `SyntaxError` to structured `SyntaxDiag` records (`zed/selfhost/syntax/diag_convert.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/diag_convert.rs
+//!
+//! The dot-assign and `if..then..else` variants are converted in `syntax.diag_dot_assign`; the hygiene and
+//! lexical variants live in `syntax.diag_convert_lex`; the sort and dedup of `syntax_errors_to_diags` live in
+//! `syntax.diag_convert_order`.
+
+import span.types.{Span, span_int_to_dec, span_new, span_synthetic};
+
+import syntax.diag.{
+  SyntaxDiag,
+  SyntaxEdit,
+  SyntaxRepair,
+  syntax_label_primary,
+  syntax_label_secondary,
+  syntax_repair_single,
+  syntax_repair_with_safety,
+};
+
+import syntax.diag_convert_lex.{hygiene_error_to_diag};
+
+import syntax.diag_convert_order.{syntax_diags_sort_dedup};
+
+import syntax.diag_dot_assign.{dot_assign_error_to_diag};
+
+import syntax.error.{SyntaxError, format_diag_char, syntax_error_display, syntax_error_span};
+
+import syntax.error_payload.{
+  SyntaxErrorInvalidAtom,
+  SyntaxErrorMixedParSeqBool,
+  SyntaxErrorUnclosedDelimiter,
+};
+
+/// Builds an error diagnostic with one primary label and at most one note.
+///
+/// Mirrors `primary_err`.
+///
+/// ## Params
+/// - [code]: Stable diagnostic code.
+/// - [err]: Source error; its message becomes the headline.
+/// - [span]: Primary label span.
+/// - [msg]: Primary label text.
+/// - [note]: The note, or `#none` for no notes.
+/// - [repairs]: Repair options.
+///
+/// ## Returns
+/// The [SyntaxDiag].
+local primary_err(
+  code: Utf8String,
+  err: SyntaxError,
+  span: Span,
+  msg: Utf8String,
+  note: Utf8String | #none,
+  repairs: [SyntaxRepair],
+) -> SyntaxDiag = SyntaxDiag(
+  code:,
+  severity: #error,
+  headline: syntax_error_display(err),
+  labels: [syntax_label_primary(span, msg)],
+  notes: match note { #none -> [], n -> [n] },
+  repairs:,
+);
+
+/// Returns the zero-width span at the start of [span].
+///
+/// ## Params
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `Span::new(span.file, span.start, span.start)`.
+local at_start(span: Span) -> Span = span_new(span.file, span.start, span.start);
+
+/// Returns the zero-width span at the end of [span].
+///
+/// ## Params
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `Span::new(span.file, span.end, span.end)`.
+local at_end(span: Span) -> Span = span_new(span.file, span.end, span.end);
+
+/// Converts one syntax error into a diagnostic.
+///
+/// Mirrors `syntax_error_to_diag`: delimiter, token, brace, operator and character errors are handled here;
+/// every other variant goes to `dot_assign_error_to_diag` and, when that returns `#none`, to the general
+/// conversion chain.
+///
+/// ## Params
+/// - [err]: Error to convert.
+///
+/// ## Returns
+/// The diagnostic.
+syntax_error_to_diag(err: SyntaxError) -> SyntaxDiag = match err {
+  #unclosedDelimiter(p) -> unclosed_delimiter_diag(err, p),
+  #unexpectedToken(p) -> unexpected_token_diag(err, p.expected, p.found, p.span),
+  #blockInHead(_) -> brace_error_to_diag(err),
+  #displayInBody(_) -> brace_error_to_diag(err),
+  #mixedDisplayEntries(_) -> brace_error_to_diag(err),
+  #mixedParSeqBool(p) -> mixed_par_seq_diag(err, p),
+  #nestingTooDeep(p) -> primary_err(
+    "E_SYN_NESTING_TOO_DEEP",
+    err,
+    p.span,
+    "nesting exceeds maximum depth of " ++ span_int_to_dec(p.limit),
+    "extract deeply nested subexpressions into named bindings",
+    [],
+  ),
+  #nonAssociativeOp(p) -> primary_err(
+    "E_SYN_NON_ASSOCIATIVE",
+    err,
+    p.span,
+    "`" ++ p.op ++ "` cannot be chained without parentheses",
+    "parenthesize explicitly, e.g. `(a == b) == c` or `(a < b) && (b < c)`",
+    [],
+  ),
+  #unexpectedChar(p) -> {
+    shown = format_diag_char(p.ch);
+    fix = syntax_repair_with_safety(
+      syntax_repair_single("remove unexpected `" ++ shown ++ "`", p.span, ""),
+      #behaviorPreserving,
+    );
+    primary_err(
+      "E_LEX_UNEXPECTED_CHAR",
+      err,
+      p.span,
+      "unexpected character `" ++ shown ++ "`",
+      "remove or escape this character",
+      [fix],
+    )
+  },
+  _ -> match dot_assign_error_to_diag(err) { #none -> gen_error_to_diag(err), d -> d },
+};
+
+/// Builds the diagnostic for an opening delimiter without its matching close.
+///
+/// Mirrors the `UnclosedDelimiter` arm of `syntax_error_to_diag`: a primary label at the error span, a
+/// secondary label at the opening delimiter, and a repair inserting the close at the start of the span.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [p]: Error payload.
+///
+/// ## Returns
+/// The diagnostic.
+local unclosed_delimiter_diag(err: SyntaxError, p: SyntaxErrorUnclosedDelimiter) -> SyntaxDiag {
+  doc = primary_err(
+    "E_SYN_UNCLOSED_DELIMITER",
+    err,
+    p.span,
+    "expected `" ++ p.close ++ "` here",
+    "match `" ++ p.open ++ "` with closing `" ++ p.close ++ "`",
+    [syntax_repair_single("insert missing `" ++ p.close ++ "`", at_start(p.span), p.close)],
+  );
+  lbl = syntax_label_secondary(p.open_span, "unclosed `" ++ p.open ++ "` opened here");
+  doc with { labels = doc.labels.push(lbl) }
+}
+
+/// Converts the generation-loop errors, passing the rest to [hygiene_error_to_diag].
+///
+/// Mirrors `gen_error_to_diag`.
+///
+/// ## Params
+/// - [err]: Error to convert.
+///
+/// ## Returns
+/// The diagnostic.
+local gen_error_to_diag(err: SyntaxError) -> SyntaxDiag = match err {
+  #wildcardInInitial(p) -> primary_err(
+    "E_SYN_WILDCARD_INITIAL",
+    err,
+    p.span,
+    "replace `_` with a named generation variable",
+    "every `initial` target must name a generation variable updated by the loop",
+    [],
+  ),
+  #localInitial(p) -> gen_delete_diag(
+    err,
+    p.span,
+    p.delete_span,
+    (
+      "E_SYN_LOCAL_INITIAL",
+      "`local` cannot precede `initial`",
+      "mark the primed update `local x' = ...;` to hide a generation variable from frames",
+      "remove `local` prefix",
+    ),
+  ),
+  #carryForwardOnKeyedInitial(p) -> gen_delete_diag(
+    err,
+    p.span,
+    p.delete_span,
+    (
+      "E_SYN_CARRY_FORWARD_KEYED",
+      "`with carryForward` is forbidden on keyed or frame-boundary `initial` declarations",
+      "use `with carryForward` only on unkeyed `initial x = e;` or `initial x: T = e;`",
+      "remove `with carryForward`",
+    ),
+  ),
+  #breakWithValue(p) -> gen_delete_diag(
+    err,
+    p.span,
+    p.delete_span,
+    (
+      "E_SYN_BREAK_VALUE",
+      "remove this value expression after `break`",
+      "`break;` terminates the innermost `loop` or `for` without producing a value",
+      "remove value expression from `break;`",
+    ),
+  ),
+  _ -> hygiene_error_to_diag(err),
+};
+
+/// Builds a repair that inserts [prefix] before and [suffix] after [span].
+///
+/// Mirrors `wrap_span_repair`; the repair is `#behaviorPreserving`.
+///
+/// ## Params
+/// - [span]: Span to wrap.
+/// - [title]: Repair title.
+/// - [prefix]: Text inserted at the start.
+/// - [suffix]: Text inserted at the end.
+///
+/// ## Returns
+/// The two-edit [SyntaxRepair].
+local wrap_span_repair(
+  span: Span,
+  title: Utf8String,
+  prefix: Utf8String,
+  suffix: Utf8String,
+) -> SyntaxRepair {
+  e1 = SyntaxEdit(span: at_start(span), replacement: prefix);
+  e2 = SyntaxEdit(span: at_end(span), replacement: suffix);
+  SyntaxRepair(title:, edits: [e1, e2], safety: #behaviorPreserving)
+}
+
+/// Builds the diagnostic for mixed parallel and sequential boolean operators.
+///
+/// Mirrors `mixed_par_seq_diag`. Rust re-matches the error and falls back to `gen_error_to_diag` for other
+/// variants; the Zed caller passes the payload it already matched, so that fallback cannot arise.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [p]: Error payload.
+///
+/// ## Returns
+/// The diagnostic with the group-left and group-right repairs.
+local mixed_par_seq_diag(err: SyntaxError, p: SyntaxErrorMixedParSeqBool) -> SyntaxDiag {
+  (a, b) = (p.first_op, p.second_op);
+  msg = "cannot mix `" ++ a ++ "` and `" ++ b ++ "` at the same precedence level without parentheses";
+  note = "choose an explicit grouping: `(a "
+    ++ a
+    ++ " b) "
+    ++ b
+    ++ " c` or `a "
+    ++ a
+    ++ " (b "
+    ++ b
+    ++ " c)`";
+  l = wrap_span_repair(p.lhs_span, "group left: `(lhs) " ++ b ++ " rhs`", "(", ")");
+  rt = "group right: `lhs " ++ a ++ " (mid " ++ b ++ " rhs)`";
+  r = wrap_span_repair(p.mid_span.merge(p.rhs_span), rt, "(", ")");
+  primary_err("E_MIXED_PAR_SEQ_BOOL", err, p.span, msg, note, [l, r])
+}
+
+/// Converts the brace errors (`BlockInHead`, `DisplayInBody`, `MixedDisplayEntries`).
+///
+/// Mirrors `brace_error_to_diag`; the last arm covers `MixedDisplayEntries` as Rust's `_` arm does.
+///
+/// ## Params
+/// - [err]: Error to convert.
+///
+/// ## Returns
+/// The diagnostic.
+local brace_error_to_diag(err: SyntaxError) -> SyntaxDiag = match err {
+  #blockInHead(p) -> primary_err(
+    "E_SYN_BLOCK_IN_HEAD",
+    err,
+    p.span,
+    "wrap block expression in parentheses when used inside a condition or head",
+    "braces in `if`/`match`/`for` heads parse only as displays; wrap blocks as `({ ... })`",
+    [wrap_span_repair(p.span, "parenthesize block expression", "(", ")")],
+  ),
+  #displayInBody(p) -> match p.lambda_span {
+    #none -> {
+      t_wrap = "wrap display literal inside a block `{ ({ ... }) }`";
+      t_par = "parenthesize display literal `({ ... })`";
+      (prefix, suffix, title) = if p.wrap_in_block then ("{ (", ") }", t_wrap) else ("(", ")", t_par);
+      primary_err(
+        "E_SYN_DISPLAY_IN_BODY",
+        err,
+        p.span,
+        "braces directly in body position always begin a block",
+        "wrap record, set, or map displays in parentheses `({ ... })` in body position",
+        [wrap_span_repair(p.span, title, prefix, suffix)],
+      )
+    },
+    inner -> primary_err(
+      "E_SYN_DISPLAY_IN_BODY",
+      err,
+      p.span,
+      "bare lambda directly in body position must be parenthesized",
+      "parenthesize the lambda expression inside the block as `{ (x -> x) }`",
+      [wrap_span_repair(inner, "parenthesize lambda inside block `{ (x -> x) }`", "(", ")")],
+    ),
+  },
+  _ -> primary_err(
+    "E_SYN_MIXED_DISPLAY",
+    err,
+    syntax_error_span(err),
+    "cannot mix map `k -> v` entries with bare set elements in one `{ ... }` display",
+    "use `{ k -> v, ... }` for maps or `{ x, ... }` for sets",
+    [],
+  ),
+};
+
+/// Builds a diagnostic whose only repair deletes [delete_span].
+///
+/// Mirrors `gen_delete_diag`; the repair is `#behaviorPreserving`.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [span]: Primary span.
+/// - [delete_span]: Span the repair deletes.
+/// - [texts]: Code, label text, note and repair title.
+///
+/// ## Returns
+/// The diagnostic.
+local gen_delete_diag(
+  err: SyntaxError,
+  span: Span,
+  delete_span: Span,
+  texts: (Utf8String, Utf8String, Utf8String, Utf8String),
+) -> SyntaxDiag {
+  (code, label, note, repair_title) = texts;
+  fix = syntax_repair_with_safety(syntax_repair_single(repair_title, delete_span, ""), #behaviorPreserving);
+  primary_err(code, err, span, label, note, [fix])
+}
+
+/// Builds the diagnostic for a token other than the one the parser expected.
+///
+/// Mirrors `unexpected_token_diag`: a missing `;` or `->` gets an insertion repair at the start of the span.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [expected]: Expected token text.
+/// - [found]: Found token text.
+/// - [span]: Primary span.
+///
+/// ## Returns
+/// The diagnostic, with no note.
+local unexpected_token_diag(
+  err: SyntaxError,
+  expected: Utf8String,
+  found: Utf8String,
+  span: Span,
+) -> SyntaxDiag {
+  insert_at = at_start(span);
+  repairs = if expected == ";" {
+    [syntax_repair_single("insert missing `;`", insert_at, ";")]
+  } else if expected == "->" { [syntax_repair_single("insert missing `->`", insert_at, " -> ")] } else { [] };
+  msg = "expected " ++ expected ++ ", found `" ++ found ++ "`";
+  primary_err("E_SYN_UNEXPECTED_TOKEN", err, span, msg, #none, repairs)
+}
+
+/// Converts syntax errors into source-ordered, deduplicated diagnostics.
+///
+/// Mirrors `syntax_errors_to_diags`.
+///
+/// ## Params
+/// - [errors]: Errors in parser order.
+///
+/// ## Returns
+/// The diagnostics sorted by primary span and then by their derived order, with consecutive duplicates
+/// removed.
+syntax_errors_to_diags(errors: [SyntaxError]) -> [SyntaxDiag] = syntax_diags_sort_dedup(
+  loop i {
+    initial .acc: [SyntaxDiag] = [];
+    while i < errors.len;
+    e = errors[i] else #outOfBounds -> #invalidAtom(SyntaxErrorInvalidAtom(span: span_synthetic()));
+    acc' = acc.push(syntax_error_to_diag(e));
+  }.acc,
+);

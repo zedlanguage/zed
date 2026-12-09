@@ -1,0 +1,53 @@
+//! Compact 4-way checksum entry for the lexer and string decoder
+//! (`zed/selfhost/syntax/tests/four_way_lex.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer/mod.rs
+//!
+//! Imports only the lexer and string decoder so its stripped standalone AOT ELF stays well under 1 MB.
+
+import intern.interner.{interner_len, interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.lexer.string_decode.{decode_string_literal};
+
+import syntax.token.{Token};
+
+/// Folds `v` into `acc` modulo `1_000_000_007`.
+///
+/// ## Params
+/// - [acc]: Running checksum.
+/// - [v]: Non-negative integer.
+///
+/// ## Returns
+/// Updated checksum.
+local fold(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Lexes [src], decodes [lit], and folds token spans, counts and decoded byte length into one integer.
+///
+/// Mirrors `rust_side::lex_checksum`.
+///
+/// ## Params
+/// - [src]: Module source text to lex.
+/// - [lit]: Raw string literal text to decode.
+///
+/// ## Returns
+/// Deterministic checksum matching live Rust `zed_syntax::{lex_recovering, decode_string_literal}`.
+four_way_lex_checksum(src: Utf8String, lit: Utf8String) -> int {
+  (it, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+  tok_acc = loop i {
+    initial .a = 0;
+    while i < lexed.tokens.len;
+    a' = match lexed.tokens[i] else #outOfBounds -> #none {
+      #none -> fold(fold(a, 0), 0),
+      tok -> fold(fold(a, tok.span.start.raw), tok.span.end.raw),
+    };
+  }.a;
+  dec_len = match decode_string_literal(lit) { #none -> 0, s -> s.byte_len + 1 };
+  fold(fold(fold(fold(tok_acc, lexed.tokens.len), lexed.errors.len), interner_len(it)), dec_len)
+}

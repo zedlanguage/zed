@@ -1,0 +1,285 @@
+//! Record of parser methods that one parser file calls in another (`zed/selfhost/syntax/parser/hooks.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/mod.rs
+//!
+//! In Rust all parser files are `impl Parser` blocks that call each other freely. Zed rejects import cycles,
+//! so a call from one parser file to a method defined in another parser file goes through a [ParseHooks]
+//! value passed as a separate parameter. Only the files below this one (`parser/core*.zed`,
+//! `parser/recover.zed`, `parser/display_lookahead.zed`) are imported directly. The record is built once per
+//! parse in `syntax.parser.wire`. Every hook target takes the parser and the hook record first, so all hook
+//! types share their leading parameters. Calling a hook is `O(1)` plus the cost of the target.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.decl_item.{TestCase, TypeParamDecl};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, Param, ParBoolOp, RangeKind, SortDir};
+
+import syntax.ast.gen_keys.{IndexKey, InitTarget};
+
+import syntax.ast.spec_meta.{StructLaw};
+
+import syntax.ast.ty_pat.{TypeArg};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_ops.{BlockItem};
+
+/// The expression, pattern and type hooks of [ParseHooks].
+///
+/// ## Fields
+/// - [attach_annot_expr_sort_dirs]: `parser/param_arg.rs` `attach_annot_expr_sort_dirs`.
+/// - [attach_annot_sort_dirs]: `parser/param_arg.rs` `attach_annot_sort_dirs`.
+/// - [attach_call_sort_dirs]: `parser/param_arg.rs` `attach_call_sort_dirs`.
+/// - [attach_decl_param_pats]: `parser/param_arg.rs` `attach_decl_param_pats`.
+/// - [attach_expr_param_pats]: `parser/param_arg.rs` `attach_expr_param_pats`.
+/// - [eat_ident_word]: `parser/expr_primary.rs` `eat_ident_word`.
+/// - [eat_range_op]: `parser/pat.rs` `eat_range_op`.
+/// - [else_pattern_arrow_end_at]: `parser/expr.rs` `else_pattern_arrow_end_at`.
+/// - [looks_like_block_in_expr]: `parser/display.rs` `looks_like_block_in_expr`.
+/// - [parse_additive_expr]: `parser/expr.rs` `parse_additive_expr`.
+/// - [parse_annot_expr]: `parser/expr_postfix.rs` `parse_annot_expr`.
+/// - [parse_array_type]: `parser/ty_ext.rs` `parse_array_type`.
+/// - [parse_arrow_type]: `parser/ty.rs` `parse_arrow_type`.
+/// - [parse_block_expr]: `parser/display.rs` `parse_block_expr`.
+/// - [parse_body_block]: `parser/display.rs` `parse_body_block`.
+/// - [parse_bracket_range_refinement]: `parser/ty_range.rs` `parse_bracket_range_refinement`.
+/// - [parse_call_args]: `parser/param_arg.rs` `parse_call_args`.
+/// - [parse_expr]: `parser/expr.rs` `parse_expr`.
+/// - [parse_expr12]: `parser/expr.rs` `parse_expr12`.
+/// - [parse_expr_annot]: `parser/expr_postfix.rs` `parse_expr_annot`.
+/// - [parse_expr_brace]: `parser/display.rs` `parse_expr_brace`.
+/// - [parse_head_expr]: `parser/expr.rs` `parse_head_expr`.
+/// - [parse_if_expr_unified]: `parser/if_expr.rs` `parse_if_expr_unified`.
+/// - [parse_lambda_body]: `parser/expr.rs` `parse_lambda_body`.
+/// - [parse_mixed_seq_bool_tail]: `parser/expr_postfix.rs` `parse_mixed_seq_bool_tail`.
+/// - [parse_par_bool_tail]: `parser/expr_postfix.rs` `parse_par_bool_tail`.
+/// - [parse_param_list]: `parser/param_arg.rs` `parse_param_list`.
+/// - [parse_paren_where_type]: `parser/ty_range.rs` `parse_paren_where_type`.
+/// - [parse_pat]: `parser/pat.rs` `parse_pat`.
+/// - [parse_path]: `parser/ty.rs` `parse_path`.
+/// - [parse_postfix]: `parser/expr_postfix.rs` `parse_postfix`.
+/// - [parse_postfix_suffixes]: `parser/expr_postfix.rs` `parse_postfix_suffixes`.
+/// - [parse_pratt]: `parser/expr.rs` `parse_pratt`.
+/// - [parse_primary]: `parser/expr_primary.rs` `parse_primary`.
+/// - [parse_range_arrow_type]: `parser/ty_ext.rs` `parse_range_arrow_type`.
+/// - [parse_trailing_type_where]: `parser/ty_range.rs` `parse_trailing_type_where`.
+/// - [parse_type]: `parser/ty.rs` `parse_type`.
+/// - [parse_type_arg_list]: `parser/ty.rs` `parse_type_arg_list`.
+/// - [parse_type_bounds]: `parser/ty_ext.rs` `parse_type_bounds`.
+/// - [parse_type_facets]: `parser/ty_ext.rs` `parse_type_facets`.
+/// - [parse_type_not]: `parser/ty.rs` `parse_type_not`.
+/// - [parse_type_union]: `parser/ty.rs` `parse_type_union`.
+/// - [parse_with_tail]: `parser/expr_postfix.rs` `parse_with_tail`.
+/// - [validate_string_interpolations]: `parser/expr_primary.rs` `validate_string_interpolations`.
+struct ExprHooks {
+  attach_annot_expr_sort_dirs: (Parser, ParseHooks, ExprId, int, [(int, SortDir)]) -> Parser,
+  attach_annot_sort_dirs: (Parser, ParseHooks, DeclId, int, [(int, SortDir)]) -> Parser,
+  attach_call_sort_dirs: (Parser, ParseHooks, ExprId, [(int, SortDir)]) -> Parser,
+  attach_decl_param_pats: (Parser, ParseHooks, DeclId, [(int, PatId)]) -> Parser,
+  attach_expr_param_pats: (Parser, ParseHooks, ExprId, [(int, PatId)]) -> Parser,
+  eat_ident_word: (Parser, ParseHooks, Utf8String) -> (Parser, bool),
+  eat_range_op: (Parser, ParseHooks) -> (Parser, RangeKind | #none),
+  else_pattern_arrow_end_at: (Parser, ParseHooks, int) -> int | #none,
+  looks_like_block_in_expr: (Parser, ParseHooks) -> bool,
+  parse_additive_expr: (Parser, ParseHooks) -> (Parser, ExprId),
+  parse_annot_expr: (Parser, ParseHooks, Span, int, bool) -> (Parser, ExprId),
+  parse_array_type: (Parser, ParseHooks, Span) -> (Parser, TypeId),
+  parse_arrow_type: (Parser, ParseHooks) -> (Parser, TypeId),
+  parse_block_expr: (Parser, ParseHooks) -> (Parser, ExprId),
+  parse_body_block: (Parser, ParseHooks, bool) -> (Parser, ExprId),
+  parse_bracket_range_refinement: (Parser, ParseHooks, Span, TypeId) -> (Parser, TypeId),
+  parse_call_args: (Parser, ParseHooks) -> (Parser, [CallArg], [(int, SortDir)]),
+  parse_expr: (Parser, ParseHooks) -> (Parser, ExprId),
+  parse_expr12: (Parser, ParseHooks, bool) -> (Parser, ExprId),
+  parse_expr_annot: (Parser, ParseHooks, bool, bool) -> (Parser, Annot, [(int, SortDir)]),
+  parse_expr_brace: (Parser, ParseHooks, bool) -> (Parser, ExprId),
+  parse_head_expr: (Parser, ParseHooks) -> (Parser, ExprId),
+  parse_if_expr_unified: (Parser, ParseHooks) -> (Parser, ExprId),
+  parse_lambda_body: (Parser, ParseHooks) -> (Parser, ExprId),
+  parse_mixed_seq_bool_tail: (Parser, ParseHooks, Span, ExprId, ExprId, ExprId, BinOp, int, bool, Span) -> (
+    Parser,
+    ExprId,
+    ExprId,
+  ),
+  parse_par_bool_tail: (
+    Parser,
+    ParseHooks,
+    Span,
+    ExprId,
+    ParBoolOp,
+    int,
+    bool,
+    (int, bool, ExprId) | #none,
+  ) -> (Parser, ExprId, ExprId),
+  parse_param_list: (Parser, ParseHooks) -> (Parser, [Param], [(int, PatId)]),
+  parse_paren_where_type: (Parser, ParseHooks, Span) -> (Parser, TypeId),
+  parse_pat: (Parser, ParseHooks) -> (Parser, PatId),
+  parse_path: (Parser, ParseHooks) -> (Parser, [SymId]),
+  parse_postfix: (Parser, ParseHooks, bool) -> (Parser, ExprId),
+  parse_postfix_suffixes: (Parser, ParseHooks, Span, ExprId) -> (Parser, ExprId),
+  parse_pratt: (Parser, ParseHooks, int, bool) -> (Parser, ExprId),
+  parse_primary: (Parser, ParseHooks, bool) -> (Parser, ExprId),
+  parse_range_arrow_type: (Parser, ParseHooks, Span, TypeId, bool) -> (Parser, TypeId),
+  parse_trailing_type_where: (Parser, ParseHooks, TypeId) -> Parser,
+  parse_type: (Parser, ParseHooks) -> (Parser, TypeId),
+  parse_type_arg_list: (Parser, ParseHooks) -> (Parser, [TypeArg]),
+  parse_type_bounds: (Parser, ParseHooks, TypeId) -> Parser,
+  parse_type_facets: (Parser, ParseHooks, TypeId) -> Parser,
+  parse_type_not: (Parser, ParseHooks) -> (Parser, TypeId),
+  parse_type_union: (Parser, ParseHooks) -> (Parser, TypeId),
+  parse_with_tail: (Parser, ParseHooks, Span, ExprId) -> (Parser, ExprId),
+  validate_string_interpolations: (Parser, ParseHooks, Span) -> Parser,
+}
+
+/// The declaration, statement and generator hooks of [ParseHooks].
+///
+/// ## Fields
+/// - [abort_decl]: `parser/decl.rs` `abort_decl`.
+/// - [consume_top_level_leading_dot]: `parser/dot_bind.rs` `consume_top_level_leading_dot`.
+/// - [emit_local_initial_error]: `parser/gen.rs` `emit_local_initial_error`.
+/// - [emit_retired_local]: `parser/dot_bind.rs` `emit_retired_local`.
+/// - [finish_binding_semi]: `parser/dot_bind.rs` `finish_binding_semi`.
+/// - [keyword_delete_span]: `parser/dot_bind.rs` `keyword_delete_span`.
+/// - [looks_like_ack_push_at]: `parser/dot_bind.rs` `looks_like_ack_push_at`.
+/// - [looks_like_binding]: `parser/stmt.rs` `looks_like_binding`.
+/// - [looks_like_dot_binding_at]: `parser/dot_bind.rs` `looks_like_dot_binding_at`.
+/// - [looks_like_dot_decl_item]: `parser/dot_bind.rs` `looks_like_dot_decl_item`.
+/// - [looks_like_dot_indexed_def_at]: `parser/dot_bind.rs` `looks_like_dot_indexed_def_at`.
+/// - [looks_like_function_decl]: `parser/stmt.rs` `looks_like_function_decl`.
+/// - [looks_like_indexed_def_at]: `parser/gen.rs` `looks_like_indexed_def_at`.
+/// - [looks_like_method_decl]: `parser/stmt.rs` `looks_like_method_decl`.
+/// - [looks_like_push]: `parser/stmt.rs` `looks_like_push`.
+/// - [looks_like_push_from]: `parser/dot_bind.rs` `looks_like_push_from`.
+/// - [looks_like_record_destruct_at]: `parser/dot_bind.rs` `looks_like_record_destruct_at`.
+/// - [looks_like_signature]: `parser/stmt.rs` `looks_like_signature`.
+/// - [looks_like_tuple_destruct_at]: `parser/dot_bind.rs` `looks_like_tuple_destruct_at`.
+/// - [parse_ack_push_decl]: `parser/dot_bind.rs` `parse_ack_push_decl`.
+/// - [parse_annot]: `parser/decl.rs` `parse_annot`.
+/// - [parse_binding_parts]: `parser/stmt.rs` `parse_binding_parts`.
+/// - [parse_block_item]: `parser/stmt.rs` `parse_block_item`.
+/// - [parse_break_stmt]: `parser/gen.rs` `parse_break_stmt`.
+/// - [parse_decl]: `parser/decl.rs` `parse_decl`.
+/// - [parse_decl_unannotated]: `parser/decl.rs` `parse_decl_unannotated`.
+/// - [parse_dot_binding_decl]: `parser/dot_bind.rs` `parse_dot_binding_decl`.
+/// - [parse_dot_indexed_def_decl]: `parser/dot_bind.rs` `parse_dot_indexed_def_decl`.
+/// - [parse_dot_init_target]: `parser/dot_destruct.rs` `parse_dot_init_target`.
+/// - [parse_emit_stmt]: `parser/decl_spec.rs` `parse_emit_stmt`.
+/// - [parse_fn_body_and_trailers]: `parser/decl_spec.rs` `parse_fn_body_and_trailers`.
+/// - [parse_grammar_block]: `parser/grammar_block.rs` `parse_grammar_block`.
+/// - [parse_index_keys_pub]: `parser/gen.rs` `parse_index_keys_pub`.
+/// - [parse_indexed_def_decl]: `parser/gen.rs` `parse_indexed_def_decl`.
+/// - [parse_indexed_def_stmt]: `parser/gen.rs` `parse_indexed_def_stmt`.
+/// - [parse_initial_stmt]: `parser/gen.rs` `parse_initial_stmt`.
+/// - [parse_interface]: `parser/decl_spec.rs` `parse_interface`.
+/// - [parse_law_decl]: `parser/decl_spec.rs` `parse_law_decl`.
+/// - [parse_leading_dot_expr_recovery]: `parser/dot_bind.rs` `parse_leading_dot_expr_recovery`.
+/// - [parse_loop_expr]: `parser/gen.rs` `parse_loop_expr`.
+/// - [parse_matching_grammar_suffix]: `parser/grammar_block.rs` `parse_matching_grammar_suffix`.
+/// - [parse_mut_method_suffix]: `parser/gen.rs` `parse_mut_method_suffix`.
+/// - [parse_one_bind_target]: `parser/dot_destruct.rs` `parse_one_bind_target`.
+/// - [parse_proof_decl]: `parser/decl_spec.rs` `parse_proof_decl`.
+/// - [parse_push_parts]: `parser/stmt.rs` `parse_push_parts`.
+/// - [parse_record_destruct_decl]: `parser/dot_destruct.rs` `parse_record_destruct_decl`.
+/// - [parse_record_destruct_stmt]: `parser/dot_destruct.rs` `parse_record_destruct_stmt`.
+/// - [parse_required_index_keys_pub]: `parser/gen.rs` `parse_required_index_keys_pub`.
+/// - [parse_struct_law_entry]: `parser/decl_spec.rs` `parse_struct_law_entry`.
+/// - [parse_test_table]: `parser/stmt.rs` `parse_test_table`.
+/// - [parse_tuple_destruct_decl]: `parser/dot_destruct.rs` `parse_tuple_destruct_decl`.
+/// - [parse_tuple_destruct_stmt]: `parser/dot_destruct.rs` `parse_tuple_destruct_stmt`.
+/// - [parse_type_param_decls]: `parser/decl.rs` `parse_type_param_decls`.
+/// - [parse_until_stmt]: `parser/gen.rs` `parse_until_stmt`.
+/// - [parse_while_stmt]: `parser/gen.rs` `parse_while_stmt`.
+/// - [parse_with_facet_tail]: `parser/gen.rs` `parse_with_facet_tail`.
+/// - [parse_without_tail]: `parser/decl_spec.rs` `parse_without_tail`.
+/// - [record_loop_init]: `parser/gen.rs` `record_loop_init`.
+/// - [try_parse_dot_block_stmt]: `parser/dot_bind.rs` `try_parse_dot_block_stmt`.
+/// - [try_recover_missing_semi_dot_bind]: `parser/dot_bind.rs` `try_recover_missing_semi_dot_bind`.
+struct StmtHooks {
+  abort_decl: (Parser, ParseHooks, Span) -> (Parser, DeclId),
+  consume_top_level_leading_dot: (Parser, ParseHooks) -> (Parser, bool),
+  emit_local_initial_error: (Parser, ParseHooks, Span) -> Parser,
+  emit_retired_local: (Parser, ParseHooks, Span) -> Parser,
+  finish_binding_semi: (Parser, ParseHooks, bool, bool) -> Parser,
+  keyword_delete_span: (Parser, ParseHooks, Span) -> Span,
+  looks_like_ack_push_at: (Parser, ParseHooks, int) -> bool,
+  looks_like_binding: (Parser, ParseHooks) -> bool,
+  looks_like_dot_binding_at: (Parser, ParseHooks, int) -> bool,
+  looks_like_dot_decl_item: (Parser, ParseHooks) -> bool,
+  looks_like_dot_indexed_def_at: (Parser, ParseHooks, int) -> bool,
+  looks_like_function_decl: (Parser, ParseHooks) -> bool,
+  looks_like_indexed_def_at: (Parser, ParseHooks, int) -> bool,
+  looks_like_method_decl: (Parser, ParseHooks) -> bool,
+  looks_like_push: (Parser, ParseHooks) -> bool,
+  looks_like_push_from: (Parser, ParseHooks, int) -> bool,
+  looks_like_record_destruct_at: (Parser, ParseHooks, int) -> bool,
+  looks_like_signature: (Parser, ParseHooks) -> bool,
+  looks_like_tuple_destruct_at: (Parser, ParseHooks, int) -> bool,
+  parse_ack_push_decl: (Parser, ParseHooks, Span) -> (Parser, DeclId),
+  parse_annot: (Parser, ParseHooks) -> (Parser, Annot, [(int, SortDir)]),
+  parse_binding_parts: (Parser, ParseHooks, bool, bool) -> (Parser, [BindTarget], TypeId | #none, ExprId),
+  parse_block_item: (Parser, ParseHooks, bool) -> (Parser, BlockItem),
+  parse_break_stmt: (Parser, ParseHooks) -> (Parser, StmtId),
+  parse_decl: (Parser, ParseHooks) -> (Parser, DeclId),
+  parse_decl_unannotated: (Parser, ParseHooks) -> (Parser, DeclId),
+  parse_dot_binding_decl: (Parser, ParseHooks, Span, bool) -> (Parser, DeclId),
+  parse_dot_indexed_def_decl: (Parser, ParseHooks, Span) -> (Parser, DeclId),
+  parse_dot_init_target: (Parser, ParseHooks) -> (Parser, (InitTarget, [bool]) | #none),
+  parse_emit_stmt: (Parser, ParseHooks, Span) -> (Parser, StmtId),
+  parse_fn_body_and_trailers: (Parser, ParseHooks) -> (Parser, ExprId, [TestCase], [ExprId]),
+  parse_grammar_block: (Parser, ParseHooks) -> (Parser, SymId | #none),
+  parse_index_keys_pub: (Parser, ParseHooks) -> (Parser, [IndexKey]),
+  parse_indexed_def_decl: (Parser, ParseHooks, Span, bool) -> (Parser, DeclId),
+  parse_indexed_def_stmt: (Parser, ParseHooks, Span) -> (Parser, StmtId),
+  parse_initial_stmt: (Parser, ParseHooks, Span) -> (Parser, StmtId),
+  parse_interface: (Parser, ParseHooks, Span, bool) -> (Parser, DeclId),
+  parse_law_decl: (Parser, ParseHooks, Span, bool) -> (Parser, DeclId),
+  parse_leading_dot_expr_recovery: (Parser, ParseHooks, bool) -> (Parser, ExprId),
+  parse_loop_expr: (Parser, ParseHooks) -> (Parser, ExprId),
+  parse_matching_grammar_suffix: (Parser, ParseHooks, TypeId) -> Parser,
+  parse_mut_method_suffix: (Parser, ParseHooks, Span, ExprId) -> (Parser, ExprId | #none),
+  parse_one_bind_target: (Parser, ParseHooks, Span | #none, Span | #none, bool) -> (
+    Parser,
+    (BindTarget, bool) | #none,
+  ),
+  parse_proof_decl: (Parser, ParseHooks, Span, bool) -> (Parser, DeclId),
+  parse_push_parts: (Parser, ParseHooks, bool) -> (Parser, PushTarget, ExprId),
+  parse_record_destruct_decl: (Parser, ParseHooks, Span, bool) -> (Parser, DeclId),
+  parse_record_destruct_stmt: (Parser, ParseHooks, Span, bool) -> (Parser, StmtId),
+  parse_required_index_keys_pub: (Parser, ParseHooks, Utf8String) -> (Parser, [IndexKey]),
+  parse_struct_law_entry: (Parser, ParseHooks, int) -> (Parser, StructLaw | #none),
+  parse_test_table: (Parser, ParseHooks) -> (Parser, [TestCase]),
+  parse_tuple_destruct_decl: (Parser, ParseHooks, Span, bool) -> (Parser, DeclId),
+  parse_tuple_destruct_stmt: (Parser, ParseHooks, Span, bool) -> (Parser, StmtId),
+  parse_type_param_decls: (Parser, ParseHooks) -> (Parser, [TypeParamDecl]),
+  parse_until_stmt: (Parser, ParseHooks) -> (Parser, StmtId),
+  parse_while_stmt: (Parser, ParseHooks) -> (Parser, StmtId),
+  parse_with_facet_tail: (Parser, ParseHooks, Span, ExprId) -> (Parser, ExprId),
+  parse_without_tail: (Parser, ParseHooks, Span, ExprId) -> (Parser, ExprId),
+  record_loop_init: (Parser, ParseHooks, SymId, Span) -> Parser,
+  try_parse_dot_block_stmt: (Parser, ParseHooks, Span, bool) -> (Parser, StmtId | #none),
+  try_recover_missing_semi_dot_bind: (Parser, ParseHooks, ExprId) -> (Parser, bool),
+}
+
+/// Function table of the parser methods that are called from a parser file other than their own.
+///
+/// Mirrors the cross-file calls between the `impl Parser` blocks of `parser/*.rs`. Each field points to the
+/// Zed function of the same name; its type is that function's signature. A Rust `&mut self` method returning
+/// `()` returns only the parser; one returning a tuple returns the parser followed by the tuple's items. A
+/// `&self` method returns its result alone.
+///
+/// The fields are split in two groups so that each record stays small.
+///
+/// ## Fields
+/// - [expr]: hooks defined in `parser/display*.rs`, `expr*.rs`, `if_expr.rs`, `param_arg*.rs`, `pat*.rs` and
+///   `ty*.rs`.
+/// - [stmt]: hooks defined in the other parser files.
+struct ParseHooks { expr: ExprHooks, stmt: StmtHooks }

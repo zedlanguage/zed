@@ -1,0 +1,98 @@
+//! Equality of token kinds (`zed/selfhost/syntax/token_eq.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/token.rs
+//!
+//! Rust derives `PartialEq` for `TokenKind`; Zed rejects `==` on [TokenKind] because its payloads hold `int`
+//! values, so this module spells the derived comparison out. Two kinds are equal when they are the same
+//! variant and, for the five payload variants, carry the same payload. Every comparison is `O(1)`.
+
+import syntax.token.{TokenKind};
+
+/// Returns the variant index of a token kind, ignoring its payload.
+///
+/// Mirrors the discriminant that the derived `PartialEq` of `TokenKind` compares first. The indices follow
+/// the declaration order of [TokenKind] with the five payload variants first.
+///
+/// ## Params
+/// - [k]: Token kind.
+///
+/// ## Returns
+/// A distinct index in `0..=54` per variant.
+tok_kind_tag(k: TokenKind) -> int = match k {
+  #ident(_) -> 0,
+  #kw(_) -> 1,
+  #atom(_) -> 2,
+  #annot(_) -> 3,
+  #infix(_) -> 4,
+  #underscore -> 5,
+  #wildAtom -> 6,
+  #intLit -> 7,
+  #ratLit -> 8,
+  #floatLit -> 9,
+  #stringLit -> 10,
+  #eq -> 11,
+  #eqEq -> 12,
+  #notEq -> 13,
+  #plus -> 14,
+  #plusPlus -> 15,
+  #minus -> 16,
+  #star -> 17,
+  #starDot -> 18,
+  #slash -> 19,
+  #caret -> 20,
+  #lt -> 21,
+  #le -> 22,
+  #leftArrow -> 23,
+  #gt -> 24,
+  #ge -> 25,
+  #reduce -> 26,
+  #arrow -> 27,
+  #partialArrow -> 28,
+  #amp -> 29,
+  #ampAmp -> 30,
+  #ampAmpAmp -> 31,
+  #pipe -> 32,
+  #pipePipe -> 33,
+  #pipePipePipe -> 34,
+  #bang -> 35,
+  #backslash -> 36,
+  #question -> 37,
+  #questionDot -> 38,
+  #lParen -> 39,
+  #rParen -> 40,
+  #lBrace -> 41,
+  #rBrace -> 42,
+  #lBracket -> 43,
+  #rBracket -> 44,
+  #comma -> 45,
+  #colon -> 46,
+  #colonColon -> 47,
+  #semi -> 48,
+  #dot -> 49,
+  #dotDot -> 50,
+  #dotDotEq -> 51,
+  #dotDotLt -> 52,
+  #dotDotDot -> 53,
+  #eof -> 54,
+};
+
+/// Compares two token kinds as the derived `PartialEq` of `TokenKind` does.
+///
+/// Mirrors `<TokenKind as PartialEq>::eq`.
+///
+/// ## Params
+/// - [a]: First kind.
+/// - [b]: Second kind.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are the same variant with equal payloads.
+tok_kind_eq(a: TokenKind, b: TokenKind) -> bool = match (a, b) {
+  // Payload variants compare their symbol or keyword as well as the variant.
+  (#ident(x), #ident(y)) -> x.raw == y.raw,
+  (#kw(x), #kw(y)) -> x == y,
+  (#atom(x), #atom(y)) -> x.raw == y.raw,
+  (#annot(x), #annot(y)) -> x.raw == y.raw,
+  (#infix(x), #infix(y)) -> x.raw == y.raw,
+  // Any other pair is equal exactly when both are the same payload-free variant.
+  _other -> tok_kind_tag(a) == tok_kind_tag(b),
+};

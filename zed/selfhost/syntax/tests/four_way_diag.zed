@@ -1,0 +1,89 @@
+//! Compact 4-way checksum entry for diagnostics, repairs and the compatibility arena
+//! (`zed/selfhost/syntax/tests/four_way_diag.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/diag.rs
+//!
+//! Imports only the diagnostic and compatibility modules so its stripped standalone AOT ELF stays well under
+//! 1 MB.
+
+import intern.interner.{sym_id};
+
+import span.types.{byte_pos_new, file_id_new, span_new};
+
+import syntax.compat.{
+  Decl,
+  ExprBinary,
+  compat_arena_alloc_decl,
+  compat_arena_alloc_expr,
+  compat_arena_decls,
+  compat_arena_new,
+};
+
+import syntax.diag.{SyntaxDiag, syntax_diag_primary_span, syntax_repair_apply, syntax_repair_multi};
+
+import syntax.diag_convert.{syntax_errors_to_diags};
+
+import syntax.error.{SyntaxError};
+
+import syntax.error_payload.{SyntaxErrorUnclosedDelimiter, SyntaxErrorUnexpectedToken};
+
+/// Folds `v` into `acc` modulo `1_000_000_007`.
+///
+/// ## Params
+/// - [acc]: Running checksum.
+/// - [v]: Non-negative integer.
+///
+/// ## Returns
+/// Updated checksum.
+local fold(acc: int, v: int) -> int {
+  x = acc * 31 + v;
+  x - x / 1_000_000_007 * 1_000_000_007
+}
+
+/// Converts sample syntax errors, applies their repairs to [src], exercises `syntax.compat`, and folds the
+/// results into one integer.
+///
+/// Mirrors `rust_diag::diag_compat_checksum`.
+///
+/// ## Params
+/// - [src]: Source text that the repairs edit.
+///
+/// ## Returns
+/// Deterministic checksum matching live Rust `zed_syntax::{syntax_errors_to_diags, compat::AstArena}`.
+four_way_diag_checksum(src: Utf8String) -> int {
+  f0 = file_id_new(0);
+  sp_tok = span_new(f0, byte_pos_new(8), byte_pos_new(9));
+  sp_open = span_new(f0, byte_pos_new(1), byte_pos_new(2));
+  sp_eof = span_new(f0, byte_pos_new(10), byte_pos_new(10));
+  e1: SyntaxError = #unexpectedToken(SyntaxErrorUnexpectedToken(expected: ";", found: "x", span: sp_tok));
+  e2: SyntaxError = #unclosedDelimiter(
+    SyntaxErrorUnclosedDelimiter(open: "(", close: ")", open_span: sp_open, span: sp_eof),
+  );
+  diags = syntax_errors_to_diags([e2, e1, e2]);
+  d_acc = loop i {
+    initial .a = fold(0, diags.len);
+    while i < diags.len;
+    a' = match diags[i] else #outOfBounds -> #none {
+      #none -> a,
+      d -> {
+        a1 = match syntax_diag_primary_span(d) {
+          #none -> fold(a, 0),
+          sp -> fold(fold(a, sp.start.raw), sp.end.raw),
+        };
+        r0 = d.repairs[0] else #outOfBounds -> syntax_repair_multi("", []);
+        rep_len = match syntax_repair_apply(r0, src) {
+          #outOfBounds(_) -> 1,
+          #invalidUtf8Boundary(_) -> 2,
+          #overlappingEdits(_) -> 3,
+          edited -> edited.byte_len + 10,
+        };
+        fold(fold(a1, d.headline.byte_len), rep_len)
+      },
+    };
+  }.a;
+  (a1, ex0) = compat_arena_alloc_expr(compat_arena_new(), #int(7), sp_open);
+  (a2, ex1) = compat_arena_alloc_expr(a1, #int(11), sp_tok);
+  (a3, ex2) = compat_arena_alloc_expr(a2, #binary(ExprBinary(op: #add, lhs: ex0, rhs: ex1)), sp_eof);
+  (a4, _d0) = compat_arena_alloc_decl(a3, Decl(name: sym_id(0), body: ex2, span: sp_open));
+  fold(d_acc, compat_arena_decls(a4).len)
+}

@@ -1,0 +1,451 @@
+//! Parallel boolean operand lists and `@annot` expression prefixes
+//! (`zed/selfhost/syntax/parser/expr_postfix_bool.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/expr_postfix.rs
+//!
+//! Second part of the port of `parser/expr_postfix.rs` (the first part, `syntax.parser.expr_postfix`, holds
+//! the postfix suffixes). Here are the `|||` and `&&&` operand lists, the `#mixedParSeqBool` diagnostic for
+//! operand chains that mix `||`/`&&` with `|||`/`&&&`, and the `@annot` prefixes of an expression together
+//! with the lookahead that decides whether `@name(` starts annotation arguments or a parenthesized operand.
+//! Each operand loop consumes one operator token per round; the lookahead is `O(1)` through the bracket
+//! table.
+
+import intern.interner.{SymId, interner_intern, interner_resolve};
+
+import span.types.{Span, u32_max};
+
+import syntax.token.{TokenKind};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.error_payload.{SyntaxErrorMixedParSeqBool};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr.{ExprAnnotated, ExprBinary, ExprParBool};
+
+import syntax.ast.expr_ops.{
+  BinOp,
+  ParBoolOp,
+  SortDir,
+  bin_op_as_str,
+  par_bool_op_as_str,
+  par_bool_op_seq_str,
+};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  bump,
+  enter_depth,
+  find_matching_paren,
+  leave_depth,
+  peek,
+  peek_at,
+  prev_span,
+  push_error,
+};
+
+import syntax.parser.core_ops.{par_bool_op};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.display_lookahead.{kind_at};
+
+import syntax.parser.expr_postfix.{alloc_expr};
+
+/// Records a `#mixedParSeqBool` error for an operand chain that mixes sequential and parallel operators.
+///
+/// Mirrors `Parser::emit_mixed_par_seq`. An operand without a recorded span falls back to [span].
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [first_op]: Text of the first operator.
+/// - [second_op]: Text of the second operator.
+/// - [lhs]: Left operand.
+/// - [mid]: Middle operand.
+/// - [rhs]: Right operand.
+/// - [span]: Span of the offending operator token.
+///
+/// ## Returns
+/// The parser with the error recorded.
+emit_mixed_par_seq(
+  p: Parser,
+  first_op: Utf8String,
+  second_op: Utf8String,
+  lhs: ExprId,
+  mid: ExprId,
+  rhs: ExprId,
+  span: Span,
+) -> Parser {
+  // Each operand span falls back to the operator span, as Rust's `unwrap_or(span)`.
+  lhs_span = arena_expr_span(p.arena, lhs) else #none -> span;
+  mid_span = arena_expr_span(p.arena, mid) else #none -> span;
+  rhs_span = arena_expr_span(p.arena, rhs) else #none -> span;
+  e = SyntaxErrorMixedParSeqBool(first_op:, second_op:, lhs_span:, mid_span:, rhs_span:, span:);
+  push_error(p, #mixedParSeqBool(e))
+}
+
+/// Reports whether [kind] is the parallel boolean operator [op].
+///
+/// Mirrors `par_bool_op(self.peek()).is_some_and(|(next_op, _)| next_op == op)` in
+/// `Parser::parse_par_bool_tail`.
+///
+/// ## Params
+/// - [kind]: Token kind.
+/// - [op]: Operator of the current list.
+///
+/// ## Returns
+/// `true` iff [kind] is `|||` and [op] is `#or`, or [kind] is `&&&` and [op] is `#and`.
+is_par_bool_op(kind: TokenKind, op: ParBoolOp) -> bool = match par_bool_op(kind) {
+  #none -> false,
+  (next_op, _bp) -> next_op == op,
+};
+
+/// Parses the operands of a `|||` or `&&&` list after its left operand.
+///
+/// Mirrors `Parser::parse_par_bool_tail`. The cursor is at the first parallel operator. Every operand is
+/// parsed at `tier_bp + 1`, so the list is flat. When the previous operator of the same tier was the
+/// sequential form (`last_bool` is `(tier_bp, false, prev_rhs)`), a `#mixedParSeqBool` error is recorded
+/// before the node is allocated.
+///
+/// ## Params
+/// - [p]: Parser state at the first `|||` or `&&&`.
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of [lhs].
+/// - [lhs]: First operand.
+/// - [op]: Parallel operator.
+/// - [tier_bp]: Binding power of the operator's tier.
+/// - [in_head]: `true` in an `if`/`match` head.
+/// - [last_bool]: `(binding power, parallel?, right operand)` of the previous boolean operator, if any.
+///
+/// ## Returns
+/// The parser, the `#parBool` node, and the last operand.
+parse_par_bool_tail(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  lhs: ExprId,
+  op: ParBoolOp,
+  tier_bp: int,
+  in_head: bool,
+  last_bool: (int, bool, ExprId) | #none,
+) -> (Parser, ExprId, ExprId) {
+  (p2, op_tok) = bump(p);
+  parse_pratt = h.expr.parse_pratt;
+  (p3, first_rhs) = parse_pratt(p2, h, tier_bp + 1, in_head);
+  // Collect further operands while the same parallel operator repeats.
+  r = loop {
+    initial .q: Parser = p3;
+    initial .operands: [ExprId] = [lhs, first_rhs];
+    initial .last_rhs: ExprId = first_rhs;
+    while is_par_bool_op(peek(q), op);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2__tok = bump(q);
+    (q2, _tok) = q2__tok;
+    q3_next_rhs = parse_pratt(q2, h, tier_bp + 1, in_head);
+    (q3, next_rhs) = q3_next_rhs;
+    q' = q3;
+    operands' = operands.push(next_rhs);
+    last_rhs' = next_rhs;
+  };
+  // A sequential operator of the same tier just before this list is a mixed chain.
+  p4 = match last_bool {
+    #none -> r.q,
+    (prev_bp, prev_par, prev_rhs) -> if !prev_par && prev_bp == tier_bp then emit_mixed_par_seq(
+      r.q,
+      par_bool_op_seq_str(op),
+      par_bool_op_as_str(op),
+      lhs,
+      prev_rhs,
+      r.last_rhs,
+      op_tok.span,
+    ) else r.q,
+  };
+  span = start.merge(prev_span(p4));
+  (p5, id) = alloc_expr(p4, #parBool(ExprParBool(op:, operands: r.operands)), span);
+  (p5, id, r.last_rhs)
+}
+
+/// Parses the rest of a sequential `&&` or `||` chain that follows a parallel list of the same tier.
+///
+/// Mirrors `Parser::parse_mixed_seq_bool_tail`. The first `lhs op first_rhs` node is allocated, each further
+/// sequential operator extends it to the left-nested `#binary` chain, and then one `#mixedParSeqBool` error
+/// is recorded at [op_span] naming the parallel form first.
+///
+/// ## Params
+/// - [p]: Parser state after [first_rhs].
+/// - [h]: Hook record.
+/// - [start]: Span of the first token of [lhs].
+/// - [lhs]: Left operand, the parallel list.
+/// - [prev_rhs]: Last operand of the parallel list.
+/// - [first_rhs]: Right operand of the first sequential operator.
+/// - [op]: `#and` or `#or`.
+/// - [r_bp]: Binding power for the right operands.
+/// - [in_head]: `true` in an `if`/`match` head.
+/// - [op_span]: Span of the first sequential operator.
+///
+/// ## Returns
+/// The parser, the outermost `#binary` node, and the last sequential operand.
+parse_mixed_seq_bool_tail(
+  p: Parser,
+  h: ParseHooks,
+  start: Span,
+  lhs: ExprId,
+  prev_rhs: ExprId,
+  first_rhs: ExprId,
+  op: BinOp,
+  r_bp: int,
+  in_head: bool,
+  op_span: Span,
+) -> (Parser, ExprId, ExprId) {
+  // `&&` pairs with `&&&`; every other operator is treated as `||` with `|||`.
+  first_op = if op == #and then "&&&" else "|||";
+  seq_tok: TokenKind = if op == #and then #ampAmp else #pipePipe;
+  span0 = start.merge(prev_span(p));
+  (p2, first) = alloc_expr(p, #binary(ExprBinary(op:, lhs:, rhs: first_rhs)), span0);
+  parse_pratt = h.expr.parse_pratt;
+  // Each round consumes one sequential operator and wraps the chain in a new node.
+  r = loop {
+    initial .q: Parser = p2;
+    initial .combined: ExprId = first;
+    initial .last_seq_rhs: ExprId = first_rhs;
+    while tok_kind_eq(peek(q), seq_tok);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2__tok = bump(q);
+    (q2, _tok) = q2__tok;
+    q3_next_rhs = parse_pratt(q2, h, r_bp, in_head);
+    (q3, next_rhs) = q3_next_rhs;
+    span = start.merge(prev_span(q3));
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q4_id = alloc_expr(q3, #binary(ExprBinary(op:, lhs: combined, rhs: next_rhs)), span);
+    (q4, id) = q4_id;
+    q' = q4;
+    combined' = id;
+    last_seq_rhs' = next_rhs;
+  };
+  p3 = emit_mixed_par_seq(r.q, first_op, bin_op_as_str(op), lhs, prev_rhs, r.last_seq_rhs, op_span);
+  (p3, r.combined, r.last_seq_rhs)
+}
+
+/// Reports whether the current token is an `@annot` token.
+///
+/// Mirrors `matches!(self.peek(), TokenKind::Annot(_))`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `true` iff the current token is `#annot`.
+at_annot(p: Parser) -> bool = match peek(p) { #annot(_) -> true, _ -> false };
+
+/// Parses an expression with one or more leading `@annot` prefixes.
+///
+/// Mirrors `Parser::parse_annot_expr`. When the nesting limit is reached, an `#error` node at [start] is
+/// returned and no token is consumed. The sort directions of each annotation are attached after the
+/// `#annotated` node exists, keyed by its id and the annotation index.
+///
+/// ## Params
+/// - [p]: Parser state at the first annotation.
+/// - [h]: Hook record.
+/// - [start]: Span of the first annotation.
+/// - [or_bp]: Binding power for the annotated expression.
+/// - [in_head]: `true` in an `if`/`match` head.
+///
+/// ## Returns
+/// The parser and the `#annotated` node, or the `#error` node.
+parse_annot_expr(p: Parser, h: ParseHooks, start: Span, or_bp: int, in_head: bool) -> (Parser, ExprId) {
+  (p1, ok) = enter_depth(p);
+  if !ok { alloc_expr(p1, #error, start) } else {
+    // Phase 1: collect every annotation and its sort directions.
+    r = loop {
+      initial .q: Parser = p1;
+      initial .annots: [Annot] = [];
+      initial .annot_dirs: [[(int, SortDir)]] = [];
+      while at_annot(q);
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q2_a_dirs = parse_expr_annot(q, h, in_head, false);
+      (q2, a, dirs) = q2_a_dirs;
+      q' = q2;
+      annots' = annots.push(a);
+      annot_dirs' = annot_dirs.push(dirs);
+    };
+    // Phase 2: the annotated expression, then the node.
+    parse_pratt = h.expr.parse_pratt;
+    (p2, expr) = parse_pratt(r.q, h, or_bp, in_head);
+    p3 = leave_depth(p2);
+    span = start.merge(prev_span(p3));
+    (p4, id) = alloc_expr(p3, #annotated(ExprAnnotated(annots: r.annots, expr:)), span);
+    // Phase 3: attach the sort directions of each annotation in order.
+    attach = h.expr.attach_annot_expr_sort_dirs;
+    dirs_all = r.annot_dirs;
+    p5 = loop idx {
+      initial .q: Parser = p4;
+      while idx < dirs_all.len;
+      dirs = dirs_all[idx] else #outOfBounds -> [];
+      // Rust converts the index with `u32::try_from(..).unwrap_or(u32::MAX)`.
+      slot = if idx > u32_max() then u32_max() else idx;
+      q' = attach(q, h, id, slot, dirs);
+    }.q;
+    (p5, id)
+  }
+}
+
+/// Parses one `@annot` prefix of an expression.
+///
+/// Mirrors `Parser::parse_expr_annot`. When `(` follows the annotation but the parentheses belong to the
+/// annotated operand (see [annot_parens_are_args]), only the annotation token is consumed and the annotation
+/// has no arguments. Otherwise the full annotation is parsed by `parse_annot` (`parser/decl.rs`).
+///
+/// ## Params
+/// - [p]: Parser state at the annotation.
+/// - [h]: Hook record.
+/// - [in_head]: `true` in an `if`/`match` head.
+/// - [allow_decl_or_semi]: `true` where a declaration keyword, `;`, `.`, or `_` may follow `@name(...)`.
+///
+/// ## Returns
+/// The parser, the annotation, and the sort directions of its arguments.
+parse_expr_annot(p: Parser, h: ParseHooks, in_head: bool, allow_decl_or_semi: bool) -> (
+  Parser,
+  Annot,
+  [(int, SortDir)],
+) = if tok_kind_eq(peek_at(p, 1), #lParen) && !annot_parens_are_args(p, in_head, allow_decl_or_semi) {
+  (p2, tok) = bump(p);
+  // Rust falls back to the symbol of `_` for a token that is not an annotation.
+  (p3, name) = match tok.kind {
+    #annot(sym) -> (p2, sym),
+    _ -> {
+      (it, sym) = interner_intern(p2.interner, "_");
+      (p2 with { interner = it }, sym)
+    },
+  };
+  (p3, Annot(name:, args: [], has_parens: false, span: tok.span), [])
+} else {
+  parse_annot = h.stmt.parse_annot;
+  parse_annot(p, h)
+};
+
+/// Returns the kind of token [idx], or `#eof` past the last token.
+///
+/// Mirrors `self.tokens.get(idx).map_or(TokenKind::Eof, |t| t.kind)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [idx]: Token index.
+///
+/// ## Returns
+/// The token kind or `#eof`.
+kind_or_eof(p: Parser, idx: int) -> TokenKind = match kind_at(p, idx) { #none -> #eof, k -> k };
+
+/// Reports whether [sym] is an identifier whose text is [word].
+///
+/// Mirrors `self.interner.resolve(s) == Some(word)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [sym]: Symbol of the identifier.
+/// - [word]: Expected text.
+///
+/// ## Returns
+/// `true` iff [sym] resolves to [word].
+sym_is_word(p: Parser, sym: SymId, word: Utf8String) -> bool = match interner_resolve(p.interner, sym) {
+  #none -> false,
+  text -> text == word,
+};
+
+/// Reports whether [k] is one of the tokens that may follow `@name(...)` at statement level.
+///
+/// Mirrors the `Semi | Dot | Underscore | Kw(Local | Import | Struct | Type | Interface | Law | Proof)` arm
+/// of `Parser::annot_parens_are_args`.
+///
+/// ## Params
+/// - [k]: Token kind.
+///
+/// ## Returns
+/// `true` iff [k] is such a token.
+is_decl_or_semi_follow(k: TokenKind) -> bool = match k {
+  #semi -> true,
+  #dot -> true,
+  #underscore -> true,
+  #kw(kw) -> kw == #local
+    || kw == #import
+    || kw == #struct
+    || kw == #type
+    || kw == #interface
+    || kw == #law
+    || kw == #proof,
+  _ -> false,
+};
+
+/// Decides whether the `(` after the current annotation opens its argument list.
+///
+/// Mirrors `Parser::annot_parens_are_args`. The cursor is at `@name` and the next token is `(`. An unmatched
+/// `(` is always an argument list. Otherwise the token after the matching `)` decides: a `{` in a head is an
+/// argument list only when its block is followed by another `{` or by `where`; outside a head `{` means
+/// arguments; `then` in a head means the parentheses are the operand; a statement-level follower counts as
+/// arguments when [allow_decl_or_semi] holds; any other token means arguments iff it can start the annotated
+/// operand.
+///
+/// ## Params
+/// - [p]: Parser state at the annotation.
+/// - [in_head]: `true` in an `if`/`match` head.
+/// - [allow_decl_or_semi]: Whether statement-level followers count as arguments.
+///
+/// ## Returns
+/// `true` iff the parentheses are the annotation's arguments.
+annot_parens_are_args(p: Parser, in_head: bool, allow_decl_or_semi: bool) -> bool = match find_matching_paren(
+  p,
+  p.pos + 1,
+) {
+  #none -> true,
+  close -> match kind_or_eof(p, close + 1) {
+    #lBrace -> if !in_head { true } else {
+      // In a head, `@a(x) { ... } {` or `@a(x) { ... } where` keeps the parentheses as arguments.
+      match find_matching_paren(p, close + 1) {
+        #none -> false,
+        brace_close -> match kind_or_eof(p, brace_close + 1) {
+          #lBrace -> true,
+          #ident(s) -> sym_is_word(p, s, "where"),
+          _ -> false,
+        },
+      }
+    },
+    #ident(s) -> if in_head && sym_is_word(p, s, "then") then false else can_start_annot_operand(#ident(s)),
+    k -> if allow_decl_or_semi && is_decl_or_semi_follow(k) then true else can_start_annot_operand(k),
+  },
+};
+
+/// Reports whether [k] can start the operand of an annotated expression.
+///
+/// Mirrors the free function `can_start_annot_operand` of `parser/expr_postfix.rs`.
+///
+/// ## Params
+/// - [k]: Token kind.
+///
+/// ## Returns
+/// `true` for literals, atoms, identifiers, `(`, `[`, annotations, `!`, and the keywords `true`, `false`,
+/// `this`, `if`, `match`, `for`, and `loop`.
+can_start_annot_operand(k: TokenKind) -> bool = match k {
+  #intLit -> true,
+  #ratLit -> true,
+  #floatLit -> true,
+  #stringLit -> true,
+  #atom(_) -> true,
+  #ident(_) -> true,
+  #lParen -> true,
+  #lBracket -> true,
+  #annot(_) -> true,
+  #bang -> true,
+  #kw(kw) -> kw == #true
+    || kw == #false
+    || kw == #this
+    || kw == #if
+    || kw == #match
+    || kw == #for
+    || kw == #loop,
+  _ -> false,
+};

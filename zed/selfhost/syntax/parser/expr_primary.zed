@@ -1,0 +1,295 @@
+//! Primary expressions (`zed/selfhost/syntax/parser/expr_primary.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/expr_primary.rs
+//!
+//! Parses literals, names, atoms, `this`, parenthesized expressions and tuples, operator functions such as
+//! `(+)`, and arrays, and dispatches blocks, `if`, `match`, `for`, and `loop`. String literals are in
+//! `syntax.parser.expr_primary_string` and `match`/`for` in `syntax.parser.expr_primary_ctl`; calls into
+//! other Rust parser files go through [ParseHooks]. Each primary expression is parsed in time linear in its
+//! tokens plus the callees' cost.
+
+import span.types.{Span};
+
+import syntax.token.{Token, TokenKind};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.ast.{arena_alloc_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.parser.core.{Parser, is_dot_assign};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  enter_depth,
+  error_unexpected,
+  expect_close,
+  intern_span,
+  leave_depth,
+  peek,
+  peek_at,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item};
+
+import syntax.parser.expr_primary_ctl.{parse_for_expr, parse_match_expr};
+
+import syntax.parser.expr_primary_string.{parse_string_lit};
+
+/// Allocates an expression node in the parser's arena.
+///
+/// Mirrors the Rust calls `self.arena.alloc_expr(node, span)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Expression node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The parser with the extended arena, and the new handle.
+primary_alloc_expr(p: Parser, node: Expr, span: Span) -> (Parser, ExprId) {
+  (arena, id) = arena_alloc_expr(p.arena, node, span);
+  (p with { arena = arena }, id)
+}
+
+/// Consumes a one-token literal and allocates its node at the token's span.
+///
+/// Mirrors the `self.bump(); self.arena.alloc_expr(node, tok.span)` arms of `parse_primary`.
+///
+/// ## Params
+/// - [p]: Parser state at the token.
+/// - [node]: Node for the token.
+/// - [tok]: The token.
+///
+/// ## Returns
+/// The parser after the token and the node.
+bump_alloc(p: Parser, node: Expr, tok: Token) -> (Parser, ExprId) {
+  (p1, _tok) = bump(p);
+  primary_alloc_expr(p1, node, tok.span)
+}
+
+/// Consumes a numeric literal, interns its spelling, and allocates its node.
+///
+/// Mirrors the `IntLit`, `RatLit`, and `FloatLit` arms of `parse_primary`.
+///
+/// ## Params
+/// - [p]: Parser state at the literal.
+/// - [tok]: The literal token.
+///
+/// ## Returns
+/// The parser after the literal and the `#int`, `#rat`, or `#float` node.
+parse_number_lit(p: Parser, tok: Token) -> (Parser, ExprId) {
+  (p1, _tok) = bump(p);
+  (p2, sym) = intern_span(p1, tok.span);
+  node: Expr = match tok.kind { #ratLit -> #rat(sym), #floatLit -> #float(sym), _ -> #int(sym) };
+  primary_alloc_expr(p2, node, tok.span)
+}
+
+/// Parses a primary expression.
+///
+/// Mirrors `Parser::parse_primary`. A leading `.` is a recovery form in DotAssign mode only; any other token
+/// that cannot start an expression records `expected expression` and yields an `#error` node without
+/// consuming the token.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record.
+/// - [in_head]: `true` in an `if`/`match`/`for` head.
+///
+/// ## Returns
+/// The parser and the expression.
+parse_primary(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
+  tok = current(p);
+  f_brace = h.expr.parse_expr_brace;
+  f_if = h.expr.parse_if_expr_unified;
+  f_loop = h.stmt.parse_loop_expr;
+  f_dot = h.stmt.parse_leading_dot_expr_recovery;
+  match tok.kind {
+    #intLit -> parse_number_lit(p, tok),
+    #ratLit -> parse_number_lit(p, tok),
+    #floatLit -> parse_number_lit(p, tok),
+    #stringLit -> {
+      (p1, _tok) = bump(p);
+      parse_string_lit(p1, h, tok.span)
+    },
+    #kw(#true) -> bump_alloc(p, #bool(true), tok),
+    #kw(#false) -> bump_alloc(p, #bool(false), tok),
+    #kw(#this) -> bump_alloc(p, #this, tok),
+    #atom(sym) -> bump_alloc(p, #atom(sym), tok),
+    #ident(sym) -> bump_alloc(p, #name(sym), tok),
+    #lParen -> parse_paren_or_tuple_expr(p, h),
+    #lBracket -> parse_array_expr(p, h),
+    #lBrace -> f_brace(p, h, in_head),
+    #kw(#if) -> f_if(p, h),
+    #kw(#match) -> parse_match_expr(p, h),
+    #kw(#for) -> parse_for_expr(p, h),
+    #kw(#loop) -> f_loop(p, h),
+    #dot -> if is_dot_assign(p) then f_dot(p, h, in_head) else primary_error(p, tok),
+    _ -> primary_error(p, tok),
+  }
+}
+
+/// Records `expected expression` at [tok] and allocates an `#error` node at its span.
+///
+/// Mirrors the fallback arm of `parse_primary`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [tok]: The token that cannot start an expression.
+///
+/// ## Returns
+/// The parser and the `#error` node.
+primary_error(p: Parser, tok: Token) -> (Parser, ExprId) = primary_alloc_expr(
+  error_unexpected(p, "expression", tok),
+  #error,
+  tok.span,
+);
+
+/// Parses `()`, `(op)`, `(expr)`, or a tuple `(a, b, ...)`.
+///
+/// Mirrors `Parser::parse_paren_or_tuple_expr`. A single expression without a separator is returned as is (no
+/// group node); a separator after the first item makes a tuple.
+///
+/// ## Params
+/// - [p]: Parser state at `(`.
+/// - [h]: Hook record (`parse_expr`).
+///
+/// ## Returns
+/// The parser and the expression.
+parse_paren_or_tuple_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  (p1, open) = bump(p);
+  start = open.span;
+  (p2, close) = eat(p1, #rParen);
+  match close {
+    #none -> match op_func_binop(peek(p2)) {
+      #none -> parse_paren_items(p2, h, start),
+      op -> if tok_kind_eq(peek_at(p2, 1), #rParen) {
+        (p3, _op_tok) = bump(p2);
+        (p4, _close_tok) = bump(p3);
+        primary_alloc_expr(p4, #opFunc(op), start.merge(prev_span(p4)))
+      } else { parse_paren_items(p2, h, start) },
+    },
+    _close -> primary_alloc_expr(p2, #tuple([]), start.merge(prev_span(p2))),
+  }
+}
+
+/// Parses the items after `(` when they are neither empty nor an operator function.
+///
+/// Mirrors the tail of `Parser::parse_paren_or_tuple_expr` after the operator-function check.
+///
+/// ## Params
+/// - [p]: Parser state at the first item.
+/// - [h]: Hook record (`parse_expr`).
+/// - [start]: Span of `(`.
+///
+/// ## Returns
+/// The parser and either the single parenthesized expression or the `#tuple` node.
+parse_paren_items(p: Parser, h: ParseHooks, start: Span) -> (Parser, ExprId) {
+  f_expr = h.expr.parse_expr;
+  err_before = p.errors.len;
+  (p1, first) = f_expr(p, h);
+  (p2, is_tuple) = finish_delim_item(p1, #rParen, err_before, "`,` or `)`");
+  if is_tuple {
+    // Read further items until `)`, end of input, or a separator failure.
+    r = loop {
+      initial .q: Parser = p2;
+      initial .items: [ExprId] = [first];
+      initial .go: bool = true;
+      while go && !at(q, #rParen) && !at_eof(q);
+      item_err = q.errors.len;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q1_item = f_expr(q, h);
+      (q1, item) = q1_item;
+      q2_cont = finish_delim_item(q1, #rParen, item_err, "`,` or `)`");
+      (q2, cont) = q2_cont;
+      q' = q2;
+      items' = items.push(item);
+      go' = cont;
+    };
+    (p3, _close) = expect_close(r.q, "(", start, #rParen);
+    primary_alloc_expr(p3, #tuple(r.items), start.merge(prev_span(p3)))
+  } else {
+    (p3, _close) = expect_close(p2, "(", start, #rParen);
+    (p3, first)
+  }
+}
+
+/// Parses an array literal `[a, b, ...]`.
+///
+/// Mirrors `Parser::parse_array_expr`. When the nesting limit is reached, the result is an `#error` node at
+/// `[` and the bracket is not consumed.
+///
+/// ## Params
+/// - [p]: Parser state at `[`.
+/// - [h]: Hook record (`parse_expr12`).
+///
+/// ## Returns
+/// The parser and the `#array` node.
+parse_array_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  start = current(p).span;
+  (p1, entered) = enter_depth(p);
+  if !entered { primary_alloc_expr(p1, #error, start) } else {
+    (p2, _open) = bump(p1);
+    f_e12 = h.expr.parse_expr12;
+    // Read items until `]`, end of input, or a separator failure.
+    r = loop {
+      initial .q: Parser = p2;
+      initial .items: [ExprId] = [];
+      initial .go: bool = true;
+      while go && !at(q, #rBracket) && !at_eof(q);
+      err_before = q.errors.len;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q1_item = f_e12(q, h, false);
+      (q1, item) = q1_item;
+      q2_cont = finish_delim_item(q1, #rBracket, err_before, "`,` or `]`");
+      (q2, cont) = q2_cont;
+      q' = q2;
+      items' = items.push(item);
+      go' = cont;
+    };
+    (p3, _close) = expect_close(r.q, "[", start, #rBracket);
+    p4 = leave_depth(p3);
+    primary_alloc_expr(p4, #array(r.items), start.merge(prev_span(p4)))
+  }
+}
+
+/// Maps the operator token of an operator function such as `(+)` to its binary operator.
+///
+/// Mirrors the free function `op_func_binop`.
+///
+/// ## Params
+/// - [kind]: Token kind after `(`.
+///
+/// ## Returns
+/// The operator, or `#none` when [kind] is not an operator-function token.
+op_func_binop(kind: TokenKind) -> BinOp | #none = match kind {
+  #plus -> #add,
+  #minus -> #sub,
+  #star -> #mul,
+  #slash -> #div,
+  #caret -> #pow,
+  #plusPlus -> #concat,
+  #kw(#div) -> #intDiv,
+  #kw(#mod) -> #mod,
+  #ampAmp -> #and,
+  #pipePipe -> #or,
+  #eqEq -> #eq,
+  #notEq -> #ne,
+  #le -> #le,
+  #lt -> #lt,
+  #ge -> #ge,
+  #gt -> #gt,
+  _ -> #none,
+};

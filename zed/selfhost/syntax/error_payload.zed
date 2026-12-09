@@ -1,0 +1,402 @@
+//! Payload records for every `SyntaxError` and `MixedIfRepair` struct variant
+//! (`zed/selfhost/syntax/error_payload.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/error.rs
+//!
+//! Each Rust struct variant `Enum::Foo { .. }` becomes the record `EnumFoo` with the same field names; the
+//! atom unions themselves live in `syntax.error`. A Rust `char` field holds the Unicode scalar value as
+//! `int`.
+
+import span.types.{Span};
+
+/// Repair strategy metadata for `SyntaxError::MixedIfBranchForm`.
+///
+/// Mirrors `zed_syntax::MixedIfRepair`.
+///
+/// ## Variants
+/// - `#wrapExprInBraces(MixedIfRepairWrapExprInBraces)`: Wrap a bare expression `else` arm in `{ ... }`.
+/// - `#switchThenToBlock(MixedIfRepairSwitchThenToBlock)`: Remove `then ` to convert to braced block form.
+/// - `#insertThenBeforeBlock(MixedIfRepairInsertThenBeforeBlock)`: Insert `then ` before a block arm.
+type MixedIfRepair = #wrapExprInBraces(MixedIfRepairWrapExprInBraces)
+  | #switchThenToBlock(MixedIfRepairSwitchThenToBlock)
+  | #insertThenBeforeBlock(MixedIfRepairInsertThenBeforeBlock);
+
+/// Unexpected character in source input.
+///
+/// Payload of `SyntaxError::UnexpectedChar`.
+///
+/// ## Fields
+/// - [ch]: Offending character.
+/// - [span]: Byte span of the character.
+struct SyntaxErrorUnexpectedChar { ch: int, span: Span }
+
+/// Forbidden Unicode bidirectional control character (`lexical.peg:6`).
+///
+/// Payload of `SyntaxError::ForbiddenBidiChar`.
+///
+/// ## Fields
+/// - [ch]: Offending bidi control scalar.
+/// - [span]: Byte span of the character.
+struct SyntaxErrorForbiddenBidiChar { ch: int, span: Span }
+
+/// Forbidden leading UTF-8 byte order mark (`U+FEFF`, `design/02-01 §1.1`).
+///
+/// Payload of `SyntaxError::ForbiddenBom`.
+///
+/// ## Fields
+/// - [span]: Byte span covering the 3-byte leading BOM.
+struct SyntaxErrorForbiddenBom { span: Span }
+
+/// Source text is not in Unicode Normalization Form C (`design/02-01 §1.2`).
+///
+/// Payload of `SyntaxError::NonNfcSource`.
+///
+/// ## Fields
+/// - [span]: Byte span covering the non-NFC character cluster.
+struct SyntaxErrorNonNfcSource { span: Span }
+
+/// Source file exceeds the 4 GiB (`u32::MAX`) span limit.
+///
+/// Payload of `SyntaxError::SourceTooLarge`.
+///
+/// ## Fields
+/// - [len]: Actual source length in bytes.
+/// - [span]: Start-of-file span.
+struct SyntaxErrorSourceTooLarge { len: int, span: Span }
+
+/// Nesting depth exceeded the parser safety bound.
+///
+/// Payload of `SyntaxError::NestingTooDeep`.
+///
+/// ## Fields
+/// - [limit]: Maximum supported nesting depth.
+/// - [span]: Source span where the nesting limit was exceeded.
+struct SyntaxErrorNestingTooDeep { limit: int, span: Span }
+
+/// Chained non-associative comparison, equality, or range operator (`syntax.peg:125-139,149`).
+///
+/// Payload of `SyntaxError::NonAssociativeOp`.
+///
+/// ## Fields
+/// - [op]: Operator spelling.
+/// - [span]: Source span of the chained operator.
+struct SyntaxErrorNonAssociativeOp { op: Utf8String, span: Span }
+
+/// Unparenthesized mixing of sequential (`&&`/`||`) and parallel (`&&&`/`|||`) boolean operators at the same
+/// precedence level (`design/03-02 §2.6`).
+///
+/// Payload of `SyntaxError::MixedParSeqBool`.
+///
+/// ## Fields
+/// - [first_op]: Preceding operator spelling (`"&&"`, `"&&&"`, `"||"`, or `"|||"`).
+/// - [second_op]: Conflicting operator spelling at the same precedence level.
+/// - [lhs_span]: Span covering the left chain `(a first_op b)` before `second_op`.
+/// - [mid_span]: Span covering the middle operand `b` right before `second_op`.
+/// - [rhs_span]: Span covering the right operand `c` right after `second_op`.
+/// - [span]: Span of the conflicting operator token.
+struct SyntaxErrorMixedParSeqBool {
+  first_op: Utf8String,
+  second_op: Utf8String,
+  lhs_span: Span,
+  mid_span: Span,
+  rhs_span: Span,
+  span: Span,
+}
+
+/// Unterminated string literal.
+///
+/// Payload of `SyntaxError::UnterminatedString`.
+///
+/// ## Fields
+/// - [repair]: Valid closing delimiter repair, if unambiguously repairable (`"` or `"""`).
+/// - [span]: Span from opening quote to newline or EOF.
+struct SyntaxErrorUnterminatedString { repair: Utf8String | #none, span: Span }
+
+/// Unterminated nested block comment `/* ...`.
+///
+/// Payload of `SyntaxError::UnterminatedBlockComment`.
+///
+/// ## Fields
+/// - [unclosed_depth]: Number of unclosed `/*` nesting levels remaining at EOF.
+/// - [span]: Span from opening `/*` to EOF.
+struct SyntaxErrorUnterminatedBlockComment { unclosed_depth: int, span: Span }
+
+/// Invalid dedentation prefix on a content line inside `"""..."""`.
+///
+/// Payload of `SyntaxError::InvalidStringIndent`.
+///
+/// ## Fields
+/// - [reason]: Plain-English explanation.
+/// - [span]: Span covering the offending leading whitespace or character.
+struct SyntaxErrorInvalidStringIndent { reason: Utf8String, span: Span }
+
+/// Invalid escape sequence inside a string literal.
+///
+/// Payload of `SyntaxError::InvalidEscape`.
+///
+/// ## Fields
+/// - [reason]: Plain-English explanation.
+/// - [span]: Span covering the invalid escape.
+struct SyntaxErrorInvalidEscape { reason: Utf8String, span: Span }
+
+/// Malformed numeric literal (with an optional valid replacement).
+///
+/// Payload of `SyntaxError::InvalidNumber`.
+///
+/// ## Fields
+/// - [reason]: Plain-English explanation.
+/// - [repair]: Valid self-lexing replacement literal, if unambiguously repairable.
+/// - [span]: Span of the malformed numeric token.
+struct SyntaxErrorInvalidNumber { reason: Utf8String, repair: Utf8String | #none, span: Span }
+
+/// Invalid `~name~` infix operator.
+///
+/// Payload of `SyntaxError::InvalidInfix`.
+///
+/// ## Fields
+/// - [reason]: Plain-English explanation.
+/// - [span]: Span covering the invalid infix token.
+struct SyntaxErrorInvalidInfix { reason: Utf8String, span: Span }
+
+/// Malformed atom literal (e.g. bare `#` without a valid name).
+///
+/// Payload of `SyntaxError::InvalidAtom`.
+///
+/// ## Fields
+/// - [span]: Span covering the malformed atom.
+struct SyntaxErrorInvalidAtom { span: Span }
+
+/// Missing closing delimiter with both opening and expected-closing spans.
+///
+/// Payload of `SyntaxError::UnclosedDelimiter`.
+///
+/// ## Fields
+/// - [open]: Opening delimiter spelling (`(`, `[`, or `{`).
+/// - [close]: Expected closing delimiter spelling (`)`, `]`, or `}`).
+/// - [open_span]: Source span of the opening delimiter.
+/// - [span]: Source span where the closing delimiter was expected.
+struct SyntaxErrorUnclosedDelimiter { open: Utf8String, close: Utf8String, open_span: Span, span: Span }
+
+/// Unexpected token encountered during parsing.
+///
+/// Payload of `SyntaxError::UnexpectedToken`.
+///
+/// ## Fields
+/// - [expected]: Human-readable description of what was expected.
+/// - [found]: Spelling or description of the token found.
+/// - [span]: Span of the unexpected token.
+struct SyntaxErrorUnexpectedToken { expected: Utf8String, found: Utf8String, span: Span }
+
+/// Block `{ ... }` expression written directly inside an `if`/`match`/`for` head (`design/02-02 §3.1`).
+///
+/// Payload of `SyntaxError::BlockInHead`.
+///
+/// ## Fields
+/// - [span]: Span covering the offending `{ ... }` block.
+struct SyntaxErrorBlockInHead { span: Span }
+
+/// Display literal (`{ x: 1 }`, `{ 1, 2 }`, `{ "a" -> 1 }`) or bare ungrouped lambda (`{ x -> x }`,
+/// `{ (a, b) -> a + b }`) written directly in body position (`design/02-02 §3.1`).
+///
+/// Payload of `SyntaxError::DisplayInBody`.
+///
+/// ## Fields
+/// - [span]: Span covering the offending `{ ... }` construct.
+/// - [wrap_in_block]: When `true` (`if`/`for`/`fn` block), a display repair wraps as `{ ({ ... }) }` instead
+///   of `({ ... })`.
+/// - [lambda_span]: Inner expression span when the offending body is a bare ungrouped lambda whose verified
+///   repair wraps the lambda as `{ (x -> x) }`.
+struct SyntaxErrorDisplayInBody { span: Span, wrap_in_block: bool, lambda_span: Span | #none }
+
+/// Mixed map (`k -> v`) and set (`k`) entries inside a single `{ ... }` display (`design/02-02 §3.1`).
+///
+/// Payload of `SyntaxError::MixedDisplayEntries`.
+///
+/// ## Fields
+/// - [span]: Span covering the offending `{ ... }` display.
+struct SyntaxErrorMixedDisplayEntries { span: Span }
+
+/// Wildcard `_` written in an `initial` declaration target (`design/03-04 §4.1`).
+///
+/// Payload of `SyntaxError::WildcardInInitial`.
+///
+/// ## Fields
+/// - [span]: Span covering the offending `_` token.
+struct SyntaxErrorWildcardInInitial { span: Span }
+
+/// `local` prefix placed on an `initial` statement (`design/03-04 §4.1`).
+///
+/// Payload of `SyntaxError::LocalInitial`.
+///
+/// ## Fields
+/// - [span]: Span covering the offending `local` keyword.
+/// - [delete_span]: Span covering `local ` up to `initial` for clean deletion repair.
+struct SyntaxErrorLocalInitial { span: Span, delete_span: Span }
+
+/// Contextual `with carryForward` attached to a keyed/frame `initial` target (`design/03-04 §4.1`).
+///
+/// Payload of `SyntaxError::CarryForwardOnKeyedInitial`.
+///
+/// ## Fields
+/// - [span]: Span covering `with carryForward`.
+/// - [delete_span]: Span from end of initializer expression through `carryForward` for clean deletion repair.
+struct SyntaxErrorCarryForwardOnKeyedInitial { span: Span, delete_span: Span }
+
+/// Value expression written after `break` (`design/03-04 §4.3`).
+///
+/// Payload of `SyntaxError::BreakWithValue`.
+///
+/// ## Fields
+/// - [span]: Span covering the stray value expression.
+/// - [delete_span]: Span from end of `break` through end of the stray value for clean deletion repair.
+struct SyntaxErrorBreakWithValue { span: Span, delete_span: Span }
+
+/// Retired `local` keyword inside a block body under default-local syntax.
+///
+/// Payload of `SyntaxError::RetiredLocalBinding`.
+///
+/// ## Fields
+/// - [local_span]: Span of the `local` keyword.
+/// - [delete_span]: Span covering `local ` for clean deletion repair.
+/// - [span]: Primary error span.
+struct SyntaxErrorRetiredLocalBinding { local_span: Span, delete_span: Span, span: Span }
+
+/// Leading `.` exposure used on a unit top-level declaration.
+///
+/// Payload of `SyntaxError::TopLevelDotBinding`.
+///
+/// ## Fields
+/// - [dot_span]: Span of the leading `.` token.
+/// - [span]: Primary error span.
+struct SyntaxErrorTopLevelDotBinding { dot_span: Span, span: Span }
+
+/// Leading `.` applied to wildcard `_`.
+///
+/// Payload of `SyntaxError::DotWildcard`.
+///
+/// ## Fields
+/// - [dot_span]: Span of the leading `.` token.
+/// - [span]: Span covering `._`.
+struct SyntaxErrorDotWildcard { dot_span: Span, span: Span }
+
+/// Redundant inner `.` inside whole-group dot-exposed destructuring.
+///
+/// Payload of `SyntaxError::RedundantDotExposure`.
+///
+/// ## Fields
+/// - [outer_dot_span]: Span of the outer whole-group `.`.
+/// - [inner_dot_span]: Span of the redundant inner `.`.
+/// - [span]: Primary error span.
+struct SyntaxErrorRedundantDotExposure { outer_dot_span: Span, inner_dot_span: Span, span: Span }
+
+/// Whole-group dot shorthand exposing zero named targets (`.(_, _)` or `.{ a: _ }`).
+///
+/// Payload of `SyntaxError::EmptyDotExposure`.
+///
+/// ## Fields
+/// - [dot_span]: Span of the leading `.` token.
+/// - [span]: Span covering the destructuring LHS.
+struct SyntaxErrorEmptyDotExposure { dot_span: Span, span: Span }
+
+/// Leading `.` used in expression position instead of a block-binding LHS.
+///
+/// Payload of `SyntaxError::LeadingDotExpr`.
+///
+/// ## Fields
+/// - [dot_span]: Span of the leading `.` token.
+/// - [span]: Primary error span.
+struct SyntaxErrorLeadingDotExpr { dot_span: Span, span: Span }
+
+/// Leading `.` applied to a next-state update (`.x'`) or frame boundary.
+///
+/// Payload of `SyntaxError::DotOnStateUpdate`.
+///
+/// ## Fields
+/// - [dot_span]: Span of the leading `.` token.
+/// - [name]: Un-primed variable name.
+/// - [init_name_start]: Optional zero-width insertion span before the matching `initial <name>`.
+/// - [span]: Primary error span.
+struct SyntaxErrorDotOnStateUpdate {
+  dot_span: Span,
+  name: Utf8String,
+  init_name_start: Span | #none,
+  span: Span,
+}
+
+/// Mixed brace-less `then <expr>` and braced `{ ... }` branches in one `if..else` chain.
+///
+/// Payload of `SyntaxError::MixedIfBranchForm`.
+///
+/// ## Fields
+/// - [span]: Primary error span.
+/// - [repair]: Structured verified repair metadata.
+struct SyntaxErrorMixedIfBranchForm { span: Span, repair: MixedIfRepair }
+
+/// Brace-less `if cond then expr` omits its required `else` branch.
+///
+/// Payload of `SyntaxError::IfThenMissingElse`.
+///
+/// ## Fields
+/// - [insert_else_at]: Zero-width span at the end of the `then` branch for inserting ` else ...`.
+/// - [then_to_body_open]: Span from `then` up to the start of the branch expression.
+/// - [body_end]: Zero-width span at the end of the branch expression.
+/// - [span]: Primary error span.
+struct SyntaxErrorIfThenMissingElse {
+  insert_else_at: Span,
+  then_to_body_open: Span,
+  body_end: Span,
+  span: Span,
+}
+
+/// Missing `;` before `.x = expr;` after a preceding expression statement.
+///
+/// Payload of `SyntaxError::MissingSemiBeforeDotBind`.
+///
+/// ## Fields
+/// - [dot_start]: Zero-width span immediately before `.`.
+/// - [eq_span]: Span of the `=` token.
+/// - [span]: Primary error span.
+struct SyntaxErrorMissingSemiBeforeDotBind { dot_start: Span, eq_span: Span, span: Span }
+
+/// Bare `e else d` without an explicit failure-atom pattern (`#atom ->` or `_ ->`).
+///
+/// Payload of `SyntaxError::BareElse`.
+///
+/// ## Fields
+/// - [else_span]: Span of the `else` keyword token.
+/// - [insert_pat_at]: Zero-width span immediately before the fallback body expression.
+/// - [span]: Primary error span covering the bare `else` tail.
+struct SyntaxErrorBareElse { else_span: Span, insert_pat_at: Span, span: Span }
+
+/// Arrow type mixes named (`a: T`) and unnamed (`U`) parameters.
+///
+/// Payload of `SyntaxError::HalfNamedArrow`.
+///
+/// ## Fields
+/// - [span]: Span covering the parenthesized arrow parameter list.
+struct SyntaxErrorHalfNamedArrow { span: Span }
+
+/// Wrap a bare expression `else` arm in `{ ... }` to match braced block form.
+///
+/// Payload of `MixedIfRepair::WrapExprInBraces`.
+///
+/// ## Fields
+/// - [arm_start]: Zero-width span at the start of the bare expression arm.
+/// - [arm_end]: Zero-width span at the end of the bare expression arm.
+struct MixedIfRepairWrapExprInBraces { arm_start: Span, arm_end: Span }
+
+/// Remove `then ` to convert a mixed branch to braced block form.
+///
+/// Payload of `MixedIfRepair::SwitchThenToBlock`.
+///
+/// ## Fields
+/// - [then_delete_span]: Span covering `then` (and optional trailing space).
+struct MixedIfRepairSwitchThenToBlock { then_delete_span: Span }
+
+/// Insert `then ` before a block arm in a brace-less `if..then..else` chain.
+///
+/// Payload of `MixedIfRepair::InsertThenBeforeBlock`.
+///
+/// ## Fields
+/// - [block_start]: Zero-width span at the opening `{` of the block arm.
+struct MixedIfRepairInsertThenBeforeBlock { block_start: Span }

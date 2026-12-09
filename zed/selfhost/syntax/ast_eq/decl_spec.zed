@@ -1,0 +1,290 @@
+//! Structural equality of `interface`, `law` and `proof` declarations, struct laws, callable `proof` trailers
+//! and `without` expressions.
+//!
+//! Mirrors: crates/zed-syntax/src/ast_eq/decl_spec.rs
+//!
+//! [ctx_step_decl_spec] is the last fallback of the declaration match in `syntax.ast_eq.decl`, and
+//! [ctx_step_expr_without] serves the `without` arm of `syntax.ast_eq.expr_ctrl`. The module calls the leaf
+//! helpers of `decl_push.zed` and `expr_push.zed` instead of `decl.zed` and `expr.zed` themselves, which
+//! keeps the import graph acyclic.
+//!
+//! Push order is exactly the Rust order, and each helper is linear in the lengths of the lists it compares.
+
+import syntax.ast.spec_meta_arena.{arena_decl_proofs};
+
+import syntax.ast.decl_item.{Decl, InterfaceMember};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.spec_meta.{StructLaw};
+
+import syntax.ast_eq.ctx.{
+  EqCtx,
+  EqTask,
+  ctx_opt_sym_eq,
+  ctx_push_opt_expr,
+  ctx_push_opt_ty,
+  ctx_push_type_args,
+  ctx_sym_eq,
+  ctx_sym_slice_eq,
+};
+
+import syntax.ast_eq.decl_push.{ctx_push_decl_params, ctx_push_type_param_decls};
+
+import syntax.ast_eq.expr_push.{ctx_push_expr_call_args, ctx_push_expr_slice};
+
+/// Compares two `without` expressions.
+///
+/// Mirrors `EqCtx::step_expr_without`: pushes the base pair, then compares the facet name and the optional
+/// argument lists. Any pair that is not two `without` nodes is unequal.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [e1]: Expression of the first arena (the key of its argument sort directions).
+/// - [e2]: Expression of the second arena.
+/// - [x]: Node of [e1], if it exists.
+/// - [y]: Node of [e2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the facets match and the argument lists are both absent or both present
+/// and equal.
+ctx_step_expr_without(c: EqCtx, w: [EqTask], e1: ExprId, e2: ExprId, x: Expr | #none, y: Expr | #none) -> (
+  [EqTask],
+  bool,
+) = match (x, y) {
+  (#without(u), #without(v)) -> {
+    // The base pair is pushed before the facet and arguments are compared.
+    pushed = w.push(#expr((u.base, v.base)));
+    if !ctx_sym_eq(c, u.facet, v.facet) { (pushed, false) } else {
+      // The argument list is optional on both sides: both absent is equal, one absent is not.
+      match u.args {
+        #none -> match v.args { #none -> (pushed, true), _ -> (pushed, false) },
+        a1 -> match v.args {
+          #none -> (pushed, false),
+          a2 -> ctx_push_expr_call_args(c, pushed, e1, a1, e2, a2),
+        },
+      }
+    }
+  },
+  _ -> (w, false),
+};
+
+/// Compares two parameter lists that carry no destructuring-pattern side table.
+///
+/// Mirrors `EqCtx::push_plain_params`, used by struct laws and interface laws.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [p1]: Parameters of the first arena.
+/// - [p2]: Parameters of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every pair has equal names, types and defaults.
+ctx_push_plain_params(c: EqCtx, w: [EqTask], p1: [Param], p2: [Param]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair, as `Iterator::all` does.
+    initial .work = w;
+    initial .ok = p1.len == p2.len;
+    while ok && i < p1.len;
+    (work', ok') = match p1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match p2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        y -> {
+          // Name, then type, then default; each later part runs only when the earlier ones matched. Bind the
+          // tuple first: a destructuring call in a loop body runs once per binder.
+          w2_ty_ok = if ctx_sym_eq(c, x.name, y.name) then ctx_push_opt_ty(work, x.ty, y.ty) else (
+            work,
+            false,
+          );
+          (w2, ty_ok) = w2_ty_ok;
+          if ty_ok then ctx_push_opt_expr(w2, x.default, y.default) else (w2, false)
+        },
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares the struct laws attached to two struct declarations.
+///
+/// Mirrors `EqCtx::push_struct_laws`: each pair pushes its body pair, then compares the insertion index, the
+/// name and the parameters.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [l1]: Laws of the first arena.
+/// - [l2]: Laws of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the lengths match and every pair matches.
+ctx_push_struct_laws(c: EqCtx, w: [EqTask], l1: [StructLaw], l2: [StructLaw]) -> ([EqTask], bool) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+    initial .work = w;
+    initial .ok = l1.len == l2.len;
+    while ok && i < l1.len;
+    (work', ok') = match l1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match l2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        y -> {
+          pushed = work.push(#expr((x.body, y.body)));
+          if x.insert_before == y.insert_before && ctx_sym_eq(c, x.name, y.name) then ctx_push_plain_params(
+            c,
+            pushed,
+            x.params,
+            y.params,
+          ) else (pushed, false)
+        },
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares the `proof` trailers recorded for two callable declarations.
+///
+/// Mirrors `EqCtx::push_decl_proofs`. Its loop is the length test plus pair pushes of `ctx_push_expr_slice`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Declaration of the first arena.
+/// - [d2]: Declaration of the second arena.
+///
+/// ## Returns
+/// The stack with every proof pair pushed and `true`, or the unchanged stack and `false` when the counts
+/// differ.
+ctx_push_decl_proofs(c: EqCtx, w: [EqTask], d1: DeclId, d2: DeclId) -> ([EqTask], bool) = ctx_push_expr_slice(
+  w,
+  arena_decl_proofs(c.a, d1),
+  arena_decl_proofs(c.b, d2),
+);
+
+/// Compares one interface member pair.
+///
+/// Mirrors `EqCtx::push_interface_member`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [m1]: Member of the first arena.
+/// - [m2]: Member of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff both members have the same variant and equal contents.
+local ctx_push_interface_member(c: EqCtx, w: [EqTask], m1: InterfaceMember, m2: InterfaceMember) -> (
+  [EqTask],
+  bool,
+) = match (m1, m2) {
+  // A field pushes its type pair before comparing names.
+  (#field(x), #field(y)) -> (w.push(#type((x.ty, y.ty))), ctx_sym_eq(c, x.name, y.name)),
+  (#import(x), #import(y)) -> if ctx_sym_slice_eq(c, x.path, y.path) then ctx_push_type_args(
+    c,
+    w,
+    x.args,
+    y.args,
+  ) else (w, false),
+  // A law pushes its body pair before comparing name and parameters.
+  (#law(x), #law(y)) -> {
+    pushed = w.push(#expr((x.body, y.body)));
+    if ctx_sym_eq(c, x.name, y.name) then ctx_push_plain_params(c, pushed, x.params, y.params) else (
+      pushed,
+      false,
+    )
+  },
+  _ -> (w, false),
+};
+
+/// Compares two interface member lists.
+///
+/// Mirrors the `m1.iter().zip(m2).all(..)` closure of the interface arm of `EqCtx::step_decl_spec`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [m1]: Members of the first arena.
+/// - [m2]: Members of the second arena; the caller has checked the lengths are equal.
+///
+/// ## Returns
+/// The updated stack and `true` iff every pair matches.
+local ctx_push_interface_members(c: EqCtx, w: [EqTask], m1: [InterfaceMember], m2: [InterfaceMember]) -> (
+  [EqTask],
+  bool,
+) {
+  r = loop i {
+    // `work` threads the stack; `ok` stops the scan at the first unequal pair.
+    initial .work = w;
+    initial .ok = true;
+    while ok && i < m1.len;
+    (work', ok') = match m1[i] else #outOfBounds -> #none {
+      #none -> (work, false),
+      x -> match m2[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        y -> ctx_push_interface_member(c, work, x, y),
+      },
+    };
+  };
+  (r.work, r.ok)
+}
+
+/// Compares `interface`, `law` and `proof` declarations.
+///
+/// Mirrors `EqCtx::step_decl_spec`, the last fallback of the declaration match. Any other pair, including two
+/// recovery nodes or a missing node, is unequal.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [d1]: Declaration of the first arena (the key of its parameter patterns).
+/// - [d2]: Declaration of the second arena.
+/// - [x]: Node of [d1], if it exists.
+/// - [y]: Node of [d2], if it exists.
+///
+/// ## Returns
+/// The updated stack and `true` iff the pair matches.
+ctx_step_decl_spec(c: EqCtx, w: [EqTask], d1: DeclId, d2: DeclId, x: Decl | #none, y: Decl | #none) -> (
+  [EqTask],
+  bool,
+) = match (x, y) {
+  (#interface(u), #interface(v)) -> if u.is_local == v.is_local
+    && ctx_sym_eq(c, u.name, v.name)
+    && ctx_push_type_param_decls(c, u.type_params, v.type_params)
+    && u.members.len == v.members.len then ctx_push_interface_members(c, w, u.members, v.members) else (
+    w,
+    false,
+  ),
+  (#law(u), #law(v)) -> {
+    // The body pair is pushed first; the proof pair only after the parameters matched.
+    pushed = w.push(#expr((u.body, v.body)));
+    (w2, params_ok) = if u.is_local == v.is_local && ctx_sym_eq(c, u.name, v.name) then ctx_push_decl_params(
+      c,
+      pushed,
+      d1,
+      u.params,
+      d2,
+      v.params,
+    ) else (pushed, false);
+    if params_ok then ctx_push_opt_expr(w2, u.proof_expr, v.proof_expr) else (w2, false)
+  },
+  (#proof(u), #proof(v)) -> {
+    pushed = w.push(#expr((u.body, v.body)));
+    if u.is_local == v.is_local && ctx_opt_sym_eq(c, u.name, v.name) then ctx_push_decl_params(
+      c,
+      pushed,
+      d1,
+      u.params,
+      d2,
+      v.params,
+    ) else (pushed, false)
+  },
+  _ -> (w, false),
+};

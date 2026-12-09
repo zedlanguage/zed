@@ -1,0 +1,331 @@
+//! String literals and `${...}` interpolation holes (`zed/selfhost/syntax/parser/expr_primary_string.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/expr_primary.rs
+//!
+//! Holds `parse_string_lit`, `validate_string_interpolations`, `acquire_string_segments`, and
+//! `parse_string_hole` of `parser/expr_primary.rs`. A string token's segments come from the interpolation
+//! plan of an enclosing string when one covers it, else from the lexer's `extract_string_segments`, which
+//! also returns the plan for the strings nested in this one. Each hole is parsed by a sub-parser over the
+//! hole's tokens that fills the same arena and interner. Every nested string is decoded once, so the work per
+//! string is linear in its length plus the cost of parsing its holes.
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import span.types.{FileId, Span, byte_pos_new, span_new, u32_max};
+
+import syntax.token.{Token};
+
+import syntax.error.{SyntaxError};
+
+import syntax.error_payload.{SyntaxErrorUnexpectedToken};
+
+import syntax.ast.{AstArena, arena_alloc_expr, arena_new};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.expr.{Expr, ExprStringInterp};
+
+import syntax.ast.expr_ops.{StringPart};
+
+import syntax.ast.dot_assign_arena.{arena_syntax_mode};
+
+import syntax.lexer.string_decode.{PlannedInterpEntry, RawStringSegment, extract_string_segments};
+
+import syntax.parser.core.{Parser, parser_depth, precompute_matching_close, take_planned_segments};
+
+import syntax.parser.core_cursor.{
+  at_eof,
+  current,
+  enter_depth,
+  error_unexpected,
+  intern_span,
+  leave_depth,
+  push_error,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+/// Interpolation plan and cursor saved while the plan of a string's nested strings is installed.
+///
+/// Mirrors `Option<(super::InterpPlan, usize)>` in `acquire_string_segments`.
+type SavedPlan = ([PlannedInterpEntry], int) | #none;
+
+/// Allocates an expression node in the parser's arena.
+///
+/// Mirrors the Rust calls `self.arena.alloc_expr(node, span)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Expression node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The parser with the extended arena, and the new handle.
+string_alloc_expr(p: Parser, node: Expr, span: Span) -> (Parser, ExprId) {
+  (arena, id) = arena_alloc_expr(p.arena, node, span);
+  (p with { arena = arena }, id)
+}
+
+/// Clamps a byte offset to the `u32` range.
+///
+/// Mirrors `u32::try_from(x).unwrap_or(u32::MAX)` on a `usize` offset.
+///
+/// ## Params
+/// - [x]: Non-negative byte offset.
+///
+/// ## Returns
+/// [x], or `u32::MAX` when [x] is larger.
+clamp_u32(x: int) -> int = if x > u32_max() then u32_max() else x;
+
+/// Restores the interpolation plan saved by [acquire_string_segments].
+///
+/// Mirrors `if let Some((p, c)) = saved_plan { (self.interp_plan, self.interp_cursor) = (p, c); }`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [saved]: Saved plan and cursor, or `#none`.
+///
+/// ## Returns
+/// The parser with the saved plan back in place, or unchanged.
+restore_plan(p: Parser, saved: SavedPlan) -> Parser = match saved {
+  #none -> p,
+  (plan, cursor) -> p with { interp_plan = plan, interp_cursor = cursor },
+};
+
+/// Parses a string literal token into a `#string` or `#stringInterp` expression.
+///
+/// Mirrors `Parser::parse_string_lit`. A string without holes interns its source spelling. An interpolated
+/// root string interns its raw spelling; a nested one interns `""`, because nested strings are formatted from
+/// their parts. Literal segments are interned and holes are parsed in source order.
+///
+/// ## Params
+/// - [p]: Parser state after the string token.
+/// - [h]: Hook record (passed to [parse_string_hole]).
+/// - [tok_span]: Span of the string token.
+///
+/// ## Returns
+/// The parser and the string expression.
+parse_string_lit(p: Parser, h: ParseHooks, tok_span: Span) -> (Parser, ExprId) {
+  (p1, segments, is_nested, saved) = acquire_string_segments(
+    p,
+    tok_span.file,
+    tok_span.start.raw,
+    tok_span.end.raw,
+  );
+  if segments.len == 0 {
+    (p2, sym) = intern_span(restore_plan(p1, saved), tok_span);
+    string_alloc_expr(p2, #string(sym), tok_span)
+  } else {
+    (p2, raw) = if is_nested {
+      (it, empty_sym) = interner_intern(p1.interner, "");
+      (p1 with { interner = it }, empty_sym)
+    } else { intern_span(p1, tok_span) };
+    // Literal segments and holes become parts in source order.
+    r = loop k {
+      initial .q: Parser = p2;
+      initial .parts: [StringPart] = [];
+      while k < segments.len;
+      seg = segments[k] else #outOfBounds -> #literal("");
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q2_part: (Parser, StringPart) = match seg {
+        #literal(text) -> {
+          it_sym = interner_intern(q.interner, text);
+          (it, sym) = it_sym;
+          (q with { interner = it }, #literal(sym))
+        },
+        #hole(hh) -> {
+          // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+          qa_expr_id = parse_string_hole(q, h, tok_span.file, hh.start, hh.end, hh.tokens, hh.errors);
+          (qa, expr_id) = qa_expr_id;
+          (qa, #hole(expr_id))
+        },
+      };
+      (q2, part) = q2_part;
+      q' = q2;
+      parts' = parts.push(part);
+    };
+    p3 = restore_plan(r.q, saved);
+    string_alloc_expr(p3, #stringInterp(ExprStringInterp(raw:, parts: r.parts)), tok_span)
+  }
+}
+
+/// Parses every `${...}` hole of a string literal that is not an expression, to report errors in the holes.
+///
+/// Mirrors `Parser::validate_string_interpolations`. Hole expressions are allocated as in [parse_string_lit]
+/// but not referenced; literal segments are ignored.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (passed to [parse_string_hole]).
+/// - [tok_span]: Span of the string token.
+///
+/// ## Returns
+/// The parser after all holes are parsed.
+validate_string_interpolations(p: Parser, h: ParseHooks, tok_span: Span) -> Parser {
+  (p1, segments, _nested, saved) = acquire_string_segments(
+    p,
+    tok_span.file,
+    tok_span.start.raw,
+    tok_span.end.raw,
+  );
+  r = loop k {
+    initial .q: Parser = p1;
+    while k < segments.len;
+    seg = segments[k] else #outOfBounds -> #literal("");
+    q' = match seg {
+      #literal(_text) -> q,
+      #hole(hh) -> {
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        qa__id = parse_string_hole(q, h, tok_span.file, hh.start, hh.end, hh.tokens, hh.errors);
+        (qa, _id) = qa__id;
+        qa
+      },
+    };
+  };
+  restore_plan(r.q, saved)
+}
+
+/// Returns the segments of the string token `start..end`.
+///
+/// Mirrors `Parser::acquire_string_segments`. A token covered by the current interpolation plan is a nested
+/// string: its planned segments are taken and nothing is saved. Otherwise the lexer extracts the segments and
+/// the plan of the strings nested in this one; a non-empty plan replaces the current one, which is returned
+/// for [restore_plan].
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [file]: File of the token.
+/// - [start]: Start byte offset of the token.
+/// - [end]: End byte offset of the token.
+///
+/// ## Returns
+/// The parser, the segments, whether the string is nested, and the saved plan.
+acquire_string_segments(p: Parser, file: FileId, start: int, end: int) -> (
+  Parser,
+  [RawStringSegment],
+  bool,
+  SavedPlan,
+) {
+  (p1, planned) = take_planned_segments(p, start, end);
+  match planned {
+    #none -> {
+      (it, segments, children) = extract_string_segments(file, p1.source, start, end, p1.interner);
+      p2 = p1 with { interner = it };
+      if children.len == 0 { (p2, segments, false, #none) } else {
+        saved: SavedPlan = (p2.interp_plan, p2.interp_cursor);
+        (p2 with { interp_plan = children, interp_cursor = 0 }, segments, false, saved)
+      }
+    },
+    segs -> (p1, segs, true, #none),
+  }
+}
+
+/// Creates the sub-parser of one interpolation hole.
+///
+/// Mirrors `Parser::new_with_arena(self.source, &tokens, self.interner, arena, errors, self.depth())`: every
+/// field is set as there, except that the source text and its bytes are shared with [p] instead of being
+/// converted again, which would cost time linear in the whole source for each hole.
+///
+/// ## Params
+/// - [p]: Outer parser (source text, bytes, and depth).
+/// - [tokens]: Tokens of the hole.
+/// - [it]: Interner taken from the outer parser.
+/// - [arena]: Arena taken from the outer parser.
+/// - [errors]: Lexical errors of the hole.
+///
+/// ## Returns
+/// A parser at token 0 of [tokens] with an empty interpolation plan.
+hole_sub_parser(
+  p: Parser,
+  tokens: [Token],
+  it: StringInterner,
+  arena: AstArena,
+  errors: [SyntaxError],
+) -> Parser = p with {
+  tokens = tokens,
+  matching_close = precompute_matching_close(tokens),
+  pos = 0,
+  interner = it,
+  arena = arena,
+  errors = errors,
+  interp_plan = [],
+  interp_cursor = 0,
+  mode = arena_syntax_mode(arena),
+  in_block_depth = 0,
+  loop_frames = [],
+  last_error_pos = #none,
+  depth = parser_depth(p),
+};
+
+/// Parses the expression of one `${...}` hole with a sub-parser that shares the arena and interner.
+///
+/// Mirrors `Parser::parse_string_hole`. An empty hole records `expected expression, found }` at the closing
+/// brace (unless the hole already has lexical errors) and yields an `#error` node; tokens left after the
+/// expression record `expected }`. The sub-parser's errors follow the outer errors.
+///
+/// ## Params
+/// - [p]: Outer parser.
+/// - [h]: Hook record (`parse_expr`).
+/// - [file]: File of the string token.
+/// - [hole_start]: Start byte offset of the hole content.
+/// - [hole_end]: End byte offset of the hole content.
+/// - [tokens]: Tokens of the hole.
+/// - [errors]: Lexical errors of the hole.
+///
+/// ## Returns
+/// The outer parser with the sub-parser's arena, interner, plan, and errors, and the hole expression.
+parse_string_hole(
+  p: Parser,
+  h: ParseHooks,
+  file: FileId,
+  hole_start: int,
+  hole_end: int,
+  tokens: [Token],
+  errors: [SyntaxError],
+) -> (Parser, ExprId) {
+  hole_span = span_new(file, byte_pos_new(clamp_u32(hole_start)), byte_pos_new(clamp_u32(hole_end)));
+  (p1, entered) = enter_depth(p);
+  if !entered { string_alloc_expr(p1, #error, hole_span) } else {
+    // Move the arena, interner, and plan into the sub-parser, as Rust's `mem::take` does.
+    arena = p1.arena;
+    it = p1.interner;
+    plan = p1.interp_plan;
+    cursor = p1.interp_cursor;
+    held = p1 with { arena = arena_new(), interner = interner_new(), interp_plan = [] };
+    sub0 = hole_sub_parser(held, tokens, it, arena, errors) with {
+      interp_plan = plan,
+      interp_cursor = cursor,
+    };
+    (sub, expr_id) = if at_eof(sub0) {
+      // An empty hole: report the closing brace unless the lexer already reported an error.
+      close_end = if hole_end + 1 < held.bytes.len then hole_end + 1 else held.bytes.len;
+      sub1 = if sub0.errors.len == 0 {
+        span = span_new(file, byte_pos_new(clamp_u32(hole_end)), byte_pos_new(clamp_u32(close_end)));
+        push_error(
+          sub0,
+          #unexpectedToken(SyntaxErrorUnexpectedToken(expected: "expression", found: "}", span:)),
+        )
+      } else { sub0 };
+      string_alloc_expr(sub1, #error, hole_span)
+    } else {
+      f_expr = h.expr.parse_expr;
+      (sub1, id) = f_expr(sub0, h);
+      sub2 = if at_eof(sub1) then sub1 else error_unexpected(sub1, "`}`", current(sub1));
+      (sub2, id)
+    };
+    // Append the sub-parser's errors one by one, as `Vec::extend` does.
+    errs = loop k {
+      initial .acc: [SyntaxError] = held.errors;
+      while k < sub.errors.len;
+      acc' = match sub.errors[k] else #outOfBounds -> #none { #none -> acc, e -> acc.push(e) };
+    }.acc;
+    back = held with {
+      arena = sub.arena,
+      interner = sub.interner,
+      interp_plan = sub.interp_plan,
+      interp_cursor = sub.interp_cursor,
+      errors = errs,
+    };
+    (leave_depth(back), expr_id)
+  }
+}

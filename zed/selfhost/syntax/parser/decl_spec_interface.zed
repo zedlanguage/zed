@@ -1,0 +1,299 @@
+//! Parsers for `interface` declarations and `law` entries
+//! (`zed/selfhost/syntax/parser/decl_spec_interface.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/decl_spec.rs
+//!
+//! Second part of the `decl_spec.rs` port: `interface` declarations with their members (`syntax.peg:99-102`)
+//! and the `law` entries nested in `struct` bodies (`syntax.peg:90`). The rest of `decl_spec.rs` is in
+//! `syntax.parser.decl_spec`. Every call into another Rust parser file goes through the [ParseHooks] record.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_alloc_decl};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.decl_item.{
+  DeclInterface,
+  InterfaceMember,
+  InterfaceMemberField,
+  InterfaceMemberImport,
+  InterfaceMemberLaw,
+};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.spec_meta.{StructLaw};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat_kw,
+  error_unexpected,
+  expect,
+  expect_close,
+  expect_ident,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{finish_delim_item, sync_to_delim_item};
+
+/// Parses `[local] interface Name[(TypeParams)] { members... }`.
+///
+/// Mirrors `Parser::parse_interface` (`syntax.peg:99-102`). The cursor is at `interface`. A missing name
+/// aborts the declaration through `abort_decl`.
+///
+/// ## Params
+/// - [p]: Parser state at `interface`.
+/// - [h]: Hook record.
+/// - [start]: Span of the declaration's first token.
+/// - [is_local]: Whether `local` preceded the declaration (Rust `local`).
+///
+/// ## Returns
+/// The parser and the `#interface` declaration (or the declaration made by `abort_decl`).
+parse_interface(p: Parser, h: ParseHooks, start: Span, is_local: bool) -> (Parser, DeclId) {
+  // Consume `interface`.
+  (p1, _kw) = bump(p);
+  (p2, name_tok) = expect_ident(p1, "interface name");
+  match name_tok {
+    #none -> {
+      f_abort = h.stmt.abort_decl;
+      f_abort(p2, h, start)
+    },
+    (name, _name_span) -> parse_interface_rest(p2, h, start, is_local, name),
+  }
+}
+
+/// Parses the type parameters and the member list of an `interface` after its name.
+///
+/// Mirrors the part of `Parser::parse_interface` after the name. Without the opening `{`, an interface with
+/// no members is allocated over the consumed tokens. Members are separated by `,`; a member that fails to
+/// parse makes the loop skip to the next item.
+///
+/// ## Params
+/// - [p]: Parser state after the name.
+/// - [h]: Hook record.
+/// - [start]: Span of the declaration's first token.
+/// - [is_local]: Whether `local` preceded the declaration.
+/// - [name]: Interface name.
+///
+/// ## Returns
+/// The parser and the `#interface` declaration.
+parse_interface_rest(p: Parser, h: ParseHooks, start: Span, is_local: bool, name: SymId) -> (Parser, DeclId) {
+  // Type parameters are optional.
+  (p1, type_params) = if at(p, #lParen) {
+    f_tps = h.stmt.parse_type_param_decls;
+    f_tps(p, h)
+  } else { (p, []) };
+  (p2, open_tok) = expect(p1, #lBrace);
+  match open_tok {
+    #none -> {
+      node = #interface(DeclInterface(is_local:, name:, type_params:, members: []));
+      (a, id) = arena_alloc_decl(p2.arena, node, start.merge(prev_span(p2)));
+      (p2 with { arena = a }, id)
+    },
+    open -> {
+      // Member loop: the accumulator is threaded separately so each push is in place.
+      r = loop {
+        initial .q: Parser = p2;
+        initial .members: [InterfaceMember] = [];
+        initial .go: bool = true;
+        while go && !at(q, #rBrace) && !at_eof(q);
+        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+        q2_m2_more = interface_member_step(q, h, members);
+        (q2, m2, more) = q2_m2_more;
+        q' = q2;
+        members' = m2;
+        go' = more;
+      };
+      (p3, _close) = expect_close(r.q, "{", open.span, #rBrace);
+      span = start.merge(prev_span(p3));
+      node = #interface(DeclInterface(is_local:, name:, type_params:, members: r.members));
+      (a, id) = arena_alloc_decl(p3.arena, node, span);
+      (p3 with { arena = a }, id)
+    },
+  }
+}
+
+/// Parses one interface member and the separator after it.
+///
+/// Mirrors one iteration of the member loop of `Parser::parse_interface`. A failed member skips to the next
+/// list item (and skips the separator check); a parsed member is appended and its separator is consumed.
+///
+/// ## Params
+/// - [p]: Parser state at the member start.
+/// - [h]: Hook record.
+/// - [members]: Members parsed so far.
+///
+/// ## Returns
+/// The parser, the updated members, and `true` when the loop continues.
+interface_member_step(p: Parser, h: ParseHooks, members: [InterfaceMember]) -> (
+  Parser,
+  [InterfaceMember],
+  bool,
+) {
+  err_before = p.errors.len;
+  (p1, member) = parse_interface_member(p, h);
+  match member {
+    // Rust `continue`s after a successful resync and `break`s otherwise.
+    #none -> {
+      (p2, more) = sync_to_delim_item(p1, #rBrace);
+      (p2, members, more)
+    },
+    m -> {
+      (p2, more) = finish_delim_item(p1, #rBrace, err_before, "`,` or `}`");
+      (p2, members.push(m), more)
+    },
+  }
+}
+
+/// Parses one interface member: `law name(params) = expr`, `import Path[(TypeArgs)]`, or `name: Type`.
+///
+/// Mirrors `Parser::parse_interface_member`. Each failed step returns `#none` at once, as the Rust `?` does.
+///
+/// ## Params
+/// - [p]: Parser state at the member start.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and the member, or `#none` on a syntax error.
+parse_interface_member(p: Parser, h: ParseHooks) -> (Parser, InterfaceMember | #none) {
+  m_start = current(p).span;
+  (p1, law_kw) = eat_kw(p, #law);
+  match law_kw {
+    #none -> {
+      (p2, import_kw) = eat_kw(p1, #import);
+      match import_kw {
+        #none -> parse_interface_field(p2, h, m_start),
+        _tok -> parse_interface_import(p2, h, m_start),
+      }
+    },
+    _tok -> {
+      (p2, parts) = parse_law_parts(p1, h);
+      match parts {
+        #none -> (p2, #none),
+        (name, params, body) -> {
+          span = m_start.merge(prev_span(p2));
+          (p2, #law(InterfaceMemberLaw(name:, params:, body:, span:)))
+        },
+      }
+    },
+  }
+}
+
+/// Parses the path and optional type arguments of an `import` interface member.
+///
+/// Mirrors the `import` branch of `Parser::parse_interface_member`. The `import` keyword is consumed.
+///
+/// ## Params
+/// - [p]: Parser state after `import`.
+/// - [h]: Hook record.
+/// - [m_start]: Span of the member's first token.
+///
+/// ## Returns
+/// The parser and the `#import` member.
+parse_interface_import(p: Parser, h: ParseHooks, m_start: Span) -> (Parser, InterfaceMember | #none) {
+  f_path = h.expr.parse_path;
+  (p1, path) = f_path(p, h);
+  // Type arguments are optional.
+  (p2, args) = if at(p1, #lParen) {
+    f_args = h.expr.parse_type_arg_list;
+    f_args(p1, h)
+  } else { (p1, []) };
+  span = m_start.merge(prev_span(p2));
+  (p2, #import(InterfaceMemberImport(path:, args:, span:)))
+}
+
+/// Parses a `name: Type` interface field.
+///
+/// Mirrors the field branch of `Parser::parse_interface_member`.
+///
+/// ## Params
+/// - [p]: Parser state at the field name.
+/// - [h]: Hook record.
+/// - [m_start]: Span of the member's first token.
+///
+/// ## Returns
+/// The parser and the `#field` member, or `#none` when the name or the `:` is missing.
+parse_interface_field(p: Parser, h: ParseHooks, m_start: Span) -> (Parser, InterfaceMember | #none) {
+  (p1, name_tok) = expect_ident(p, "interface field name");
+  match name_tok {
+    #none -> (p1, #none),
+    (name, _name_span) -> {
+      (p2, colon) = expect(p1, #colon);
+      match colon {
+        #none -> (p2, #none),
+        _tok -> {
+          f_ty = h.expr.parse_type;
+          (p3, ty) = f_ty(p2, h);
+          span = m_start.merge(prev_span(p3));
+          (p3, #field(InterfaceMemberField(name:, ty:, span:)))
+        },
+      }
+    },
+  }
+}
+
+/// Parses `name(params) = expr` after a nested `law` keyword.
+///
+/// Shared by `Parser::parse_interface_member` and `Parser::parse_struct_law_entry`, whose Rust bodies run the
+/// same steps. A missing name or `=` returns `#none`; a missing `(` records an ``"`(`"`` error and returns
+/// `#none`. The parameter patterns are discarded, as in Rust.
+///
+/// ## Params
+/// - [p]: Parser state after `law`.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The parser and `(name, params, body)`, or `#none` on a syntax error.
+parse_law_parts(p: Parser, h: ParseHooks) -> (Parser, (SymId, [Param], ExprId) | #none) {
+  (p1, name_tok) = expect_ident(p, "law name");
+  match name_tok {
+    #none -> (p1, #none),
+    (name, _name_span) -> if !at(p1, #lParen) { (error_unexpected(p1, "`(`", current(p1)), #none) } else {
+      f_params = h.expr.parse_param_list;
+      (p2, params, _pats) = f_params(p1, h);
+      (p3, eq) = expect(p2, #eq);
+      match eq {
+        #none -> (p3, #none),
+        _tok -> {
+          f_expr = h.expr.parse_expr;
+          (p4, body) = f_expr(p3, h);
+          (p4, (name, params, body))
+        },
+      }
+    },
+  }
+}
+
+/// Parses a `law name(params) = expr` entry nested inside a `struct` body.
+///
+/// Mirrors `Parser::parse_struct_law_entry` (`syntax.peg:90`). The cursor is at `law`.
+///
+/// ## Params
+/// - [p]: Parser state at `law`.
+/// - [h]: Hook record.
+/// - [insert_before]: Index of the struct field the law precedes.
+///
+/// ## Returns
+/// The parser and the law entry, or `#none` on a syntax error.
+parse_struct_law_entry(p: Parser, h: ParseHooks, insert_before: int) -> (Parser, StructLaw | #none) {
+  // Consume `law`; its span starts the entry.
+  (p1, law_tok) = bump(p);
+  (p2, parts) = parse_law_parts(p1, h);
+  match parts {
+    #none -> (p2, #none),
+    (name, params, body) -> {
+      span = law_tok.span.merge(prev_span(p2));
+      (p2, StructLaw(insert_before:, name:, params:, body:, span:))
+    },
+  }
+}

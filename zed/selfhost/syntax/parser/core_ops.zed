@@ -1,0 +1,120 @@
+//! Operator binding powers and the parallel boolean operator table
+//! (`zed/selfhost/syntax/parser/core_ops.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/expr.rs
+//!
+//! The `BP_*` constants and `par_bool_op` of `parser/expr.rs` sit here, below every parser file, because
+//! `parser/expr_postfix.rs` (lower in the import order than `parser/expr.rs`) calls `par_bool_op` and
+//! `parser/if_expr.rs` reads `BP_OR`. `BlockItem` moves here too, because the hook record in
+//! `syntax.parser.hooks` names it and `parser/stmt.rs` and `parser/display.rs` use it. Higher binding powers
+//! bind tighter. All functions are `O(1)`.
+
+import syntax.token.{TokenKind};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import syntax.ast.expr_ops.{ParBoolOp};
+
+/// Binding power of `||` and `|||` (lowest infix tier; higher binds tighter).
+///
+/// Mirrors `parser::expr::BP_OR`.
+///
+/// ## Returns
+/// `2`.
+bp_or() -> int = 2;
+
+/// Binding power of `&&` and `&&&`.
+///
+/// Mirrors `parser::expr::BP_AND`.
+///
+/// ## Returns
+/// `4`.
+bp_and() -> int = 4;
+
+/// Binding power of `==` and `!=`.
+///
+/// Mirrors `parser::expr::BP_EQ`.
+///
+/// ## Returns
+/// `6`.
+bp_eq() -> int = 6;
+
+/// Binding power of `<`, `<=`, `>`, `>=`, and `in`.
+///
+/// Mirrors `parser::expr::BP_REL`.
+///
+/// ## Returns
+/// `8`.
+bp_rel() -> int = 8;
+
+/// Binding power of the `|>` reduce operator.
+///
+/// Mirrors `parser::expr::BP_REDUCE`.
+///
+/// ## Returns
+/// `10`.
+bp_reduce() -> int = 10;
+
+/// Binding power of the `..`, `..=`, and `..<` range operators.
+///
+/// Mirrors `parser::expr::BP_RANGE`.
+///
+/// ## Returns
+/// `12`.
+bp_range() -> int = 12;
+
+/// Binding power of `~infix~` calls.
+///
+/// Mirrors `parser::expr::BP_INFIX`.
+///
+/// ## Returns
+/// `14`.
+bp_infix() -> int = 14;
+
+/// Binding power of `+`, `-`, and `++`.
+///
+/// Mirrors `parser::expr::BP_ADD`.
+///
+/// ## Returns
+/// `16`.
+bp_add() -> int = 16;
+
+/// Binding power of `*`, `/`, `div`, and `mod`.
+///
+/// Mirrors `parser::expr::BP_MUL`.
+///
+/// ## Returns
+/// `18`.
+bp_mul() -> int = 18;
+
+/// Binding power of prefix operators.
+///
+/// Mirrors `parser::expr::BP_PREFIX`.
+///
+/// ## Returns
+/// `20`.
+bp_prefix() -> int = 20;
+
+/// Returns the parallel boolean operator and its binding power for a token kind.
+///
+/// Mirrors `parser::expr::par_bool_op`.
+///
+/// ## Params
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// `(#or, bp_or())` for `|||`, `(#and, bp_and())` for `&&&`, `#none` otherwise.
+par_bool_op(kind: TokenKind) -> (ParBoolOp, int) | #none = match kind {
+  #pipePipePipe -> (#or, bp_or()),
+  #ampAmpAmp -> (#and, bp_and()),
+  _ -> #none,
+};
+
+/// One parsed item of a block body: a statement, or the tail expression that gives the block its value.
+///
+/// Mirrors `parser::expr::BlockItem`.
+///
+/// ## Variants
+/// - [#stmt]: A statement, kept in the block's statement list.
+/// - [#tail]: An expression with no terminating `;`; it becomes the block's value.
+type BlockItem = #stmt(StmtId) | #tail(ExprId);

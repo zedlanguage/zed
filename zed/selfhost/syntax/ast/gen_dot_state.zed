@@ -1,0 +1,357 @@
+//! Work items, scanner state and shared helpers of the nested-loop outer-update scanner.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/gen_dot.rs
+//!
+//! Rust keeps `ScanItem`, `NestedLoopScanner`, its small methods and the free functions
+//! `insert_init_target_names` and `collect_loop_initial_shadows` in `gen_dot.rs`. They live in this lower
+//! file so that the statement scanner (`syntax.ast.gen_dot_stmt`), the expression scanner
+//! (`syntax.ast.gen_dot_expr`) and the entry point (`syntax.ast.gen_dot`) can share them without an import
+//! cycle.
+//!
+//! As in `syntax.ast.gen_walk_state`, a scan step queues children on `pending` in source order and
+//! [scanner_flush] moves them onto `work` in reverse, which matches Rust's `work[base..].reverse()`.
+//!
+//! Rust answers `is_shadowed` by testing every set on the shadow stack, which costs `$O(\text{depth})$` per
+//! query. Here each stack entry is the list of names one nested loop shadows, and `shadow_counts` counts, per
+//! symbol, how many entries hold it, so [scanner_is_shadowed] is one map read. Pushing and popping an entry
+//! costs its length, and every entry is pushed and popped once, so the scan stays `$O(V + E)$`. The answers
+//! are the same as Rust's for every query.
+
+import intern.interner.{StringInterner, SymId};
+
+import intern.sym_set.{SymSet, sym_set_contains, sym_set_extend};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.gen.{GenVarUpdate, GenVarUpdateKind, is_primed_name, primed_base_name};
+
+import syntax.ast.gen_keys.{InitTarget};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// One pending scan step on the explicit work stack.
+///
+/// Mirrors `ScanItem`.
+///
+/// ## Variants
+/// - [#expr]: Scan an expression; the flag is true inside a nested `loop` body.
+/// - [#stmt]: Scan a statement; the flag is true inside a nested `loop` body.
+/// - [#popShadow]: Leave a nested `loop` body and drop its shadow entry.
+type ScanItem = #expr((ExprId, bool)) | #stmt((StmtId, bool)) | #popShadow;
+
+/// State of one nested-loop scan.
+///
+/// Mirrors `NestedLoopScanner`; the result list is owned here instead of borrowed. The Rust stack of [SymSet]
+/// values is stored as lists plus per-symbol counts (see the module header).
+///
+/// ## Fields
+/// - [arena]: Arena holding the loop.
+/// - [interner]: Interner used to resolve primed names.
+/// - [outer_vars]: Generation variables and `initial` names of the analyzed loop.
+/// - [shadow_stack]: Names declared by `initial` in each enclosing nested loop, innermost last.
+/// - [shadow_counts]: Number of [shadow_stack] entries that contain each symbol, keyed by `raw`.
+/// - [work]: Work stack; the next item is the last element.
+/// - [pending]: Children of the current node in source order.
+/// - [out]: Outer-variable updates found so far, in source order.
+struct NestedLoopScanner {
+  arena: AstArena,
+  interner: StringInterner,
+  outer_vars: SymSet,
+  shadow_stack: [[SymId]],
+  shadow_counts: Map(int, int),
+  work: [ScanItem],
+  pending: [ScanItem],
+  out: [GenVarUpdate],
+}
+
+/// Reports whether an enclosing nested loop redeclares a symbol with `initial`.
+///
+/// Mirrors `NestedLoopScanner::is_shadowed`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [sym]: Symbol to test.
+///
+/// ## Returns
+/// `true` when at least one shadow entry holds [sym].
+scanner_is_shadowed(s: NestedLoopScanner, sym: SymId) -> bool = (s.shadow_counts.get(sym.raw)
+  else #notFound -> 0)
+  > 0;
+
+/// Adds the shadow entry of a nested loop.
+///
+/// Mirrors `self.shadow_stack.push(...)` in `NestedLoopScanner::scan_expr`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [names]: Names the nested loop declares with `initial`; duplicates are allowed.
+///
+/// ## Returns
+/// The scanner with the entry pushed and its counts raised.
+scanner_push_shadow(s: NestedLoopScanner, names: [SymId]) -> NestedLoopScanner {
+  r = loop i {
+    initial .counts = s.shadow_counts;
+    while i < names.len;
+    // Each occurrence raises the count; the matching pop lowers it by the same amount.
+    counts' = match names[i] else #outOfBounds -> #none {
+      #none -> counts,
+      n -> counts.set(n.raw, (counts.get(n.raw) else #notFound -> 0) + 1),
+    };
+  };
+  s with { shadow_stack = s.shadow_stack.push(names), shadow_counts = r.counts }
+}
+
+/// Drops the innermost shadow entry.
+///
+/// Mirrors the `ScanItem::PopShadow` arm of `NestedLoopScanner::run`; an empty stack is left unchanged.
+///
+/// ## Params
+/// - [s]: Scanner state.
+///
+/// ## Returns
+/// The scanner with the entry popped and its counts lowered.
+scanner_pop_shadow(s: NestedLoopScanner) -> NestedLoopScanner = match s.shadow_stack.pop() {
+  #empty -> s,
+  (rest, names) -> {
+    r = loop i {
+      initial .counts = s.shadow_counts;
+      while i < names.len;
+      // Undo exactly the increments of the matching push.
+      counts' = match names[i] else #outOfBounds -> #none {
+        #none -> counts,
+        n -> counts.set(n.raw, (counts.get(n.raw) else #notFound -> 0) - 1),
+      };
+    };
+    s with { shadow_stack = rest, shadow_counts = r.counts }
+  },
+};
+
+/// Queues one expression child.
+///
+/// Mirrors `NestedLoopScanner::push_expr`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [id]: Child expression.
+/// - [nested]: Nested-loop flag passed down to the child.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_expr(s: NestedLoopScanner, id: ExprId, nested: bool) -> NestedLoopScanner = s with {
+  pending = s.pending.push(#expr((id, nested))),
+};
+
+/// Queues an optional expression child.
+///
+/// Mirrors `NestedLoopScanner::push_opt`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [id]: Child expression, or `#none`.
+/// - [nested]: Nested-loop flag passed down to the child.
+///
+/// ## Returns
+/// The updated scanner; unchanged when [id] is `#none`.
+scanner_push_opt(s: NestedLoopScanner, id: ExprId | #none, nested: bool) -> NestedLoopScanner = match id {
+  #none -> s,
+  e -> scanner_push_expr(s, e, nested),
+};
+
+/// Queues a list of expression children in order.
+///
+/// Mirrors the `push_expr` loops over return values, item lists and boundary values.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [ids]: Child expressions in source order.
+/// - [nested]: Nested-loop flag passed down to the children.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_exprs(s: NestedLoopScanner, ids: [ExprId], nested: bool) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < ids.len;
+  // Out-of-range reads cannot happen inside the bound; keep the state unchanged if one did.
+  cur' = match ids[i] else #outOfBounds -> #none { #none -> cur, e -> scanner_push_expr(cur, e, nested) };
+}.cur;
+
+/// Queues the value of every call argument that has one.
+///
+/// Mirrors `NestedLoopScanner::push_call_args`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [args]: Call arguments in source order.
+/// - [nested]: Nested-loop flag passed down to the values.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_call_args(s: NestedLoopScanner, args: [CallArg], nested: bool) -> NestedLoopScanner = loop i {
+  initial .cur = s;
+  while i < args.len;
+  // A bare label argument has no value.
+  cur' = match args[i] else #outOfBounds -> #none {
+    #none -> cur,
+    a -> scanner_push_opt(cur, a.value, nested),
+  };
+}.cur;
+
+/// Moves the queued children onto the work stack so that the first child is scanned first.
+///
+/// Mirrors `self.work[base..].reverse()` at the end of `scan_stmt` and `scan_expr`.
+///
+/// ## Params
+/// - [s]: Scanner state after one scan step.
+///
+/// ## Returns
+/// The scanner with `pending` empty.
+scanner_flush(s: NestedLoopScanner) -> NestedLoopScanner = s with {
+  work = push_scan_reversed(s.work, s.pending),
+  pending = [],
+};
+
+/// Appends scan items to a stack, last item first.
+///
+/// Helper of [scanner_flush]; `$O(\text{len})$`.
+///
+/// ## Params
+/// - [work]: Stack to extend.
+/// - [items]: Items in source order.
+///
+/// ## Returns
+/// [work] followed by [items] reversed.
+push_scan_reversed(work: [ScanItem], items: [ScanItem]) -> [ScanItem] = loop i {
+  initial .out = work;
+  while i < items.len;
+  // Read from the end so that the first item ends up on top of the stack.
+  out' = match items[items.len - 1 - i] else #outOfBounds -> #none { #none -> out, it -> out.push(it) };
+}.out;
+
+/// Appends one outer-variable update found inside a nested loop.
+///
+/// Mirrors `NestedLoopScanner::push_update`; the update is never top level.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [sym]: Identifier written at the site.
+/// - [base]: Outer base generation variable.
+/// - [kind]: Update mechanism.
+/// - [span]: Site span.
+/// - [site]: Statement handle, expression handle and `local` flag of the site.
+///
+/// ## Returns
+/// The updated scanner.
+scanner_push_update(
+  s: NestedLoopScanner,
+  sym: SymId,
+  base: SymId,
+  kind: GenVarUpdateKind,
+  span: Span,
+  site: (StmtId | #none, ExprId | #none, bool),
+) -> NestedLoopScanner {
+  (stmt, expr, is_local) = site;
+  upd = GenVarUpdate(sym:, base_sym: base, kind:, is_local:, top_level: false, span:, stmt:, expr:);
+  s with { out = s.out.push(upd) }
+}
+
+/// Returns the outer base of a primed name when that base is an outer variable and is not shadowed.
+///
+/// Mirrors `NestedLoopScanner::unshadowed_outer_base`, including its first check that the spelling is primed
+/// at all.
+///
+/// ## Params
+/// - [s]: Scanner state (only read).
+/// - [sym]: Written name.
+///
+/// ## Returns
+/// The interned base symbol, or `#none`.
+scanner_unshadowed_outer_base(s: NestedLoopScanner, sym: SymId) -> SymId | #none = match primed_base_name(
+  s.interner,
+  sym,
+) {
+  #none -> #none,
+  // The base must be interned, be an outer variable and not be redeclared by an enclosing nested loop.
+  _text -> match is_primed_name(s.interner, sym) {
+    #none -> #none,
+    base -> if sym_set_contains(s.outer_vars, base) && !scanner_is_shadowed(s, base) then base else #none,
+  },
+};
+
+/// Lists the names an `initial` target declares.
+///
+/// Mirrors the cases of `insert_init_target_names`; a frame boundary target declares no name.
+///
+/// ## Params
+/// - [target]: `initial` target.
+///
+/// ## Returns
+/// The declared names in source order.
+init_target_names(target: InitTarget) -> [SymId] = match target {
+  #typed(t) -> [t.name],
+  #indexed(ix) -> [ix.name],
+  #names(names) -> names,
+  #frameBoundary(_fb) -> [],
+};
+
+/// Adds the names an `initial` target declares to a set.
+///
+/// Mirrors `insert_init_target_names`.
+///
+/// ## Params
+/// - [target]: `initial` target.
+/// - [set]: Set to extend.
+///
+/// ## Returns
+/// [set] with the names added.
+insert_init_target_names(target: InitTarget, set: SymSet) -> SymSet = sym_set_extend(
+  set,
+  init_target_names(target),
+);
+
+/// Lists the names that the top-level `initial` statements of a nested loop body declare.
+///
+/// Mirrors `collect_loop_initial_shadows`, which returns a set; the list may repeat a name, which
+/// [scanner_push_shadow] and [scanner_pop_shadow] handle symmetrically.
+///
+/// ## Params
+/// - [arena]: Arena to read.
+/// - [body]: Nested loop body.
+///
+/// ## Returns
+/// The declared names; empty when [body] is not a block.
+collect_loop_initial_shadows(arena: AstArena, body: ExprId) -> [SymId] = match arena_expr(arena, body) {
+  #block(b) -> loop i {
+    initial .names: [SymId] = [];
+    while i < b.stmts.len;
+    // Only direct `initial` statements of the block shadow outer names.
+    names' = match b.stmts[i] else #outOfBounds -> #none {
+      #none -> names,
+      sid -> match arena_stmt(arena, sid) {
+        #initial(ini) -> append_syms(names, init_target_names(ini.target)),
+        _other -> names,
+      },
+    };
+  }.names,
+  _other -> [],
+};
+
+/// Appends the symbols of one list to another.
+///
+/// Helper of [collect_loop_initial_shadows]; pushing one at a time keeps the total cost linear.
+///
+/// ## Params
+/// - [out]: List to extend.
+/// - [more]: Symbols to append in order.
+///
+/// ## Returns
+/// [out] followed by [more].
+append_syms(out: [SymId], more: [SymId]) -> [SymId] = loop i {
+  initial .acc = out;
+  while i < more.len;
+  // Out-of-range reads cannot happen inside the bound.
+  acc' = match more[i] else #outOfBounds -> #none { #none -> acc, sym -> acc.push(sym) };
+}.acc;

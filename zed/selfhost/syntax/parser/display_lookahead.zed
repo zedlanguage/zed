@@ -1,0 +1,386 @@
+//! Lookahead predicates for block-bodied declaration heads and parameter lists
+//! (`zed/selfhost/syntax/parser/display_lookahead.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/display_lookahead.rs
+//!
+//! The display parser asks these predicates whether a token range starts a nested function or method with a
+//! block body, and whether a parenthesized range is a parameter list. None of them moves the cursor or
+//! records an error. Matched bracket groups are jumped in `O(1)` through the bracket table, so each predicate
+//! is linear in the number of tokens it inspects.
+
+import syntax.token.{TokenKind};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{find_matching_paren};
+
+/// State of a forward lookahead scan.
+///
+/// Mirrors the `return` points of the Rust scanning loops: `#cont` keeps scanning, `#yes` and `#no` stop with
+/// that answer.
+type ScanStatus = #cont | #yes | #no;
+
+/// Returns the kind of token [idx], if it exists.
+///
+/// Mirrors `Parser::kind_at`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [idx]: Token index.
+///
+/// ## Returns
+/// The token kind, or `#none` past the last token.
+kind_at(p: Parser, idx: int) -> TokenKind | #none = match p.tokens[idx] else #outOfBounds -> #none {
+  #none -> #none,
+  tok -> tok.kind,
+};
+
+/// Reports whether token [idx] exists and has kind [kind].
+///
+/// Mirrors the Rust comparisons `self.kind_at(i) == Some(kind)`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [idx]: Token index.
+/// - [kind]: Expected kind.
+///
+/// ## Returns
+/// `true` iff the token exists and has kind [kind].
+kind_at_is(p: Parser, idx: int, kind: TokenKind) -> bool = match kind_at(p, idx) {
+  #none -> false,
+  k -> tok_kind_eq(k, kind),
+};
+
+/// Reports whether token [idx] exists and is an identifier.
+///
+/// Mirrors the Rust tests `matches!(self.kind_at(i), Some(TokenKind::Ident(_)))`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [idx]: Token index.
+///
+/// ## Returns
+/// `true` iff the token is `#ident`.
+kind_at_ident(p: Parser, idx: int) -> bool = match kind_at(p, idx) { #ident(_) -> true, _ -> false };
+
+/// Reports whether [start] begins a nested function or method with a block body.
+///
+/// Mirrors `Parser::looks_like_block_bodied_decl_at`. The accepted shapes are `name(params) {`,
+/// `Recv.name {`, `Recv.name(params) {`, and the same with `-> Type` before the `{`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [start]: Token index of the candidate name.
+///
+/// ## Returns
+/// `true` iff the tokens from [start] form such a head.
+looks_like_block_bodied_decl_at(p: Parser, start: int) -> bool = if !kind_at_ident(p, start) { false } else {
+  first = start + 1;
+  // A method head is `Recv.name`; the parameter list is then optional.
+  is_method = kind_at_is(p, first, #dot) && kind_at_ident(p, first + 1);
+  cur = if is_method then first + 2 else first;
+  after = if kind_at_is(p, cur, #lParen) {
+    match find_matching_paren(p, cur) {
+      #none -> -1,
+      close -> if looks_like_param_list_at(p, cur, close) then close + 1 else -1,
+    }
+  } else if is_method { cur } else { -1 };
+  // A body is `{`, or `->` followed by a return type and `{`.
+  if after < 0 { false } else {
+    match kind_at(p, after) {
+      #lBrace -> true,
+      #arrow -> looks_like_ret_type_then_block(p, after + 1),
+      _ -> false,
+    }
+  }
+};
+
+/// Reports whether [kind] is a single-token atom of a return type.
+///
+/// Mirrors the identifier, wildcard, atom, boolean, and literal arm of `looks_like_ret_type_then_block`.
+///
+/// ## Params
+/// - [kind]: Token kind.
+///
+/// ## Returns
+/// `true` iff [kind] is such an atom.
+is_ret_type_atom(kind: TokenKind) -> bool = match kind {
+  #ident(_) -> true,
+  #underscore -> true,
+  #wildAtom -> true,
+  #atom(_) -> true,
+  #kw(kw) -> kw == #true || kw == #false,
+  #intLit -> true,
+  #ratLit -> true,
+  #floatLit -> true,
+  #stringLit -> true,
+  _ -> false,
+};
+
+/// Performs one scan step of a return type while an atom is expected.
+///
+/// Mirrors the `expect_atom` branch of `looks_like_ret_type_then_block`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [k]: Index of the current token.
+/// - [kind]: Its kind.
+///
+/// ## Returns
+/// The next index, the next `expect_atom` flag, and the scan status.
+ret_type_atom_step(p: Parser, k: int, kind: TokenKind) -> (int, bool, ScanStatus) = match kind {
+  #bang -> (k + 1, true, #cont),
+  #minus -> {
+    // A minus sign is only part of a negative numeric literal.
+    lit = match kind_at(p, k + 1) { #intLit -> true, #ratLit -> true, #floatLit -> true, _ -> false };
+    if lit then (k + 2, false, #cont) else (k, true, #no)
+  },
+  #lParen -> ret_type_group_step(p, k, false),
+  #lBracket -> ret_type_group_step(p, k, false),
+  #lBrace -> ret_type_group_step(p, k, false),
+  other -> if is_ret_type_atom(other) then (k + 1, false, #cont) else (k, true, #no),
+};
+
+/// Jumps a bracket group during a return-type scan.
+///
+/// Mirrors the `find_matching_paren` arms of `looks_like_ret_type_then_block`. An unmatched opener ends the
+/// scan with `false`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [k]: Index of the opener.
+/// - [expect_atom]: `expect_atom` value after the jump.
+///
+/// ## Returns
+/// The next index, the `expect_atom` flag, and the scan status.
+ret_type_group_step(p: Parser, k: int, expect_atom: bool) -> (
+  int,
+  bool,
+  ScanStatus,
+) = match find_matching_paren(p, k) {
+  #none -> (k, expect_atom, #no),
+  close -> (close + 1, expect_atom, #cont),
+};
+
+/// Performs one scan step of a return type after an atom.
+///
+/// Mirrors the operator branch of `looks_like_ret_type_then_block`. At `{`, the answer is `true` unless the
+/// token after the matching `}` is `,`, `.`, `?.`, or `::`, which shows the braces belong to an expression.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [k]: Index of the current token.
+/// - [kind]: Its kind.
+///
+/// ## Returns
+/// The next index, the next `expect_atom` flag, and the scan status.
+ret_type_op_step(p: Parser, k: int, kind: TokenKind) -> (int, bool, ScanStatus) = match kind {
+  #lBrace -> {
+    // A `{` with no closer, or a closer at the last token, counts as a body.
+    next = match find_matching_paren(p, k) { #none -> #none, close -> kind_at(p, close + 1) };
+    body = match next {
+      #comma -> false,
+      #dot -> false,
+      #questionDot -> false,
+      #colonColon -> false,
+      _ -> true,
+    };
+    (k, false, if body then #yes else #no)
+  },
+  #dot -> (k + 1, true, #cont),
+  #pipe -> (k + 1, true, #cont),
+  #amp -> (k + 1, true, #cont),
+  #backslash -> (k + 1, true, #cont),
+  #arrow -> (k + 1, true, #cont),
+  #partialArrow -> (k + 1, true, #cont),
+  #lParen -> ret_type_group_step(p, k, false),
+  #lBracket -> ret_type_group_step(p, k, false),
+  _ -> (k, false, #no),
+};
+
+/// Reports whether the tokens from [start] are a return type followed by a block body.
+///
+/// Mirrors `Parser::looks_like_ret_type_then_block`. The scan alternates between atoms and type operators and
+/// ends with `false` when it runs out of tokens.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [start]: Index of the first return-type token.
+///
+/// ## Returns
+/// `true` iff a return type and then a body `{` follow.
+looks_like_ret_type_then_block(p: Parser, start: int) -> bool {
+  r = loop {
+    initial .k: int = start;
+    initial .expect_atom: bool = true;
+    initial .status: ScanStatus = #cont;
+    while status == #cont && k < p.tokens.len;
+    kind = match kind_at(p, k) { #none -> #eof, t -> t };
+    // Only one of the two step functions runs per token. Bind the tuple first: a destructuring call in a loop
+    // body runs once per binder.
+    k2_ea2_st2 = if expect_atom then ret_type_atom_step(p, k, kind) else ret_type_op_step(p, k, kind);
+    (k2, ea2, st2) = k2_ea2_st2;
+    k' = k2;
+    expect_atom' = ea2;
+    status' = st2;
+  };
+  r.status == #yes
+}
+
+/// Performs one item step of a parameter-list scan.
+///
+/// Mirrors one iteration of the `looks_like_param_list_at` loop: one item (an identifier or a tuple pattern),
+/// then `,`, `: Type`, or (for an identifier) `= Expr`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [i]: Index of the item start.
+/// - [close]: Index of the list's `)`.
+///
+/// ## Returns
+/// The next index and the scan status.
+param_list_step(p: Parser, i: int, close: int) -> (int, ScanStatus) {
+  is_tuple_param = kind_at_is(p, i, #lParen);
+  // A tuple item must close inside the list and look like a tuple pattern.
+  inner = if is_tuple_param {
+    match find_matching_paren(p, i) {
+      #none -> -1,
+      c -> if c < close && looks_like_tuple_param_at(p, i, c) then c + 1 else -1,
+    }
+  } else if kind_at_ident(p, i) { i + 1 } else { -1 };
+  if inner < 0 { (i, #no) } else if inner == close { (inner, #yes) } else {
+    match kind_at(p, inner) {
+      #comma -> (inner + 1, #cont),
+      #colon -> (skip_param_tail_to_comma(p, inner + 1, close), #cont),
+      #eq -> if is_tuple_param then (inner, #no) else (skip_param_tail_to_comma(p, inner + 1, close), #cont),
+      _ -> (inner, #no),
+    }
+  }
+}
+
+/// Reports whether `tokens[open..=close]` is a parameter list.
+///
+/// Mirrors `Parser::looks_like_param_list_at`. Items are `ident [: Type] [= Expr]` or a tuple pattern
+/// `(Target, Target, ...) [: Type]`, separated by `,`; `()` is accepted.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [open]: Index of the `(`.
+/// - [close]: Index of the matching `)`.
+///
+/// ## Returns
+/// `true` iff the range is a parameter list.
+looks_like_param_list_at(p: Parser, open: int, close: int) -> bool {
+  r = loop {
+    initial .i: int = open + 1;
+    initial .status: ScanStatus = #cont;
+    while status == #cont && i < close;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    i2_st2 = param_list_step(p, i, close);
+    (i2, st2) = i2_st2;
+    i' = i2;
+    status' = st2;
+  };
+  // Leaving the loop without a decision accepts exactly when the scan ended at `)`.
+  if r.status == #cont then r.i == close else r.status == #yes
+}
+
+/// Skips a parameter's type or default value up to the next `,`.
+///
+/// Mirrors `Parser::skip_param_tail_to_comma`. Bracket groups are jumped; an unmatched opener ends the scan
+/// at [close].
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [start]: Index after the `:` or `=`.
+/// - [close]: Index of the list's `)`.
+///
+/// ## Returns
+/// The index after the `,`, or the scan end (at least [close] when no `,` was found).
+skip_param_tail_to_comma(p: Parser, start: int, close: int) -> int {
+  r = loop {
+    initial .i: int = start;
+    initial .go: bool = true;
+    while go && i < close;
+    kind = match kind_at(p, i) { #none -> #eof, t -> t };
+    // A group jumps to after its closer; a `,` stops after itself.
+    is_open = tok_kind_eq(kind, #lParen) || tok_kind_eq(kind, #lBracket) || tok_kind_eq(kind, #lBrace);
+    next = if is_open { match find_matching_paren(p, i) { #none -> close, c -> c + 1 } } else { i + 1 };
+    i' = next;
+    go' = !tok_kind_eq(kind, #comma);
+  };
+  r.i
+}
+
+/// Adds one to the innermost element count of a tuple-pattern scan.
+///
+/// Mirrors the `last_mut` increments of `looks_like_tuple_param_at`.
+///
+/// ## Params
+/// - [counts]: Element counts per open tuple, innermost last.
+///
+/// ## Returns
+/// The counts with the last one increased; unchanged when [counts] is empty.
+bump_last_count(counts: [int]) -> [int] = match counts.pop() {
+  #empty -> counts,
+  (rest, top) -> rest.push(top + 1),
+};
+
+/// Performs one token step of a tuple-pattern scan.
+///
+/// Mirrors the loop body of `looks_like_tuple_param_at`.
+///
+/// ## Params
+/// - [counts]: Element counts per open tuple, innermost last.
+/// - [expect_elem]: Whether an element is expected next.
+/// - [kind]: Kind of the current token.
+///
+/// ## Returns
+/// The new counts, the new `expect_elem` flag, and `false` when the scan must stop with `false`.
+tuple_param_step(counts: [int], expect_elem: bool, kind: TokenKind) -> ([int], bool, bool) = match kind {
+  #lParen -> if expect_elem then (counts.push(0), true, true) else (counts, expect_elem, false),
+  #ident(_) -> if expect_elem then (bump_last_count(counts), false, true) else (counts, expect_elem, false),
+  #underscore -> if expect_elem then (bump_last_count(counts), false, true) else (counts, expect_elem, false),
+  #comma -> if expect_elem then (counts, expect_elem, false) else (counts, true, true),
+  #rParen -> if counts.len > 1 {
+    // A nested tuple needs two elements and then counts as one element of its parent.
+    match counts.pop() {
+      #empty -> (counts, expect_elem, false),
+      (rest, top) -> if top < 2 { (rest, expect_elem, false) } else { (bump_last_count(rest), false, true) },
+    }
+  } else { (counts, expect_elem, false) },
+  _ -> (counts, expect_elem, false),
+};
+
+/// Reports whether `tokens[open..=close]` is a tuple pattern parameter.
+///
+/// Mirrors `Parser::looks_like_tuple_param_at`. Elements are identifiers, `_`, or nested tuple patterns, and
+/// every tuple level has at least two elements.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [open]: Index of the `(`.
+/// - [close]: Index of the matching `)`.
+///
+/// ## Returns
+/// `true` iff the range is such a tuple pattern.
+looks_like_tuple_param_at(p: Parser, open: int, close: int) -> bool {
+  r = loop i {
+    initial .counts: [int] = [0];
+    initial .expect_elem: bool = true;
+    initial .ok: bool = true;
+    while ok && open + 1 + i < close;
+    kind = match kind_at(p, open + 1 + i) { #none -> #eof, t -> t };
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    c2_e2_ok2 = tuple_param_step(counts, expect_elem, kind);
+    (c2, e2, ok2) = c2_e2_ok2;
+    counts' = c2;
+    expect_elem' = e2;
+    ok' = ok2;
+  };
+  // The outer level must be the only one left and hold at least two elements.
+  outer = r.counts[0] else #outOfBounds -> 0;
+  r.ok && r.counts.len == 1 && outer >= 2
+}

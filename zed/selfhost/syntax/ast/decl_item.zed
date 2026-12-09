@@ -1,0 +1,339 @@
+//! Declaration union, struct fields, interface members, import forms and inline test rows.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/decl.rs
+//!
+//! As in `syntax.ast.decl`, the Rust field `local` is named `is_local`. The Rust field `proof` of `Decl::Law`
+//! is named `proof_expr`, because `proof` is a Zed keyword.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import syntax.ast.ty_pat.{TypeArg};
+
+/// Type parameter on a `struct` or `type` declaration (`A`).
+///
+/// Mirrors `zed_syntax::TypeParamDecl`.
+///
+/// ## Fields
+/// - [name]: Type parameter name.
+/// - [span]: Span covering the type parameter.
+struct TypeParamDecl { name: SymId, span: Span }
+
+/// Payload of `#typed` in [StructField]: a typed field `[local] name: Type [= default]`.
+///
+/// Mirrors `StructField::Typed`.
+///
+/// ## Fields
+/// - [is_local]: `true` when marked `local` (Rust field `local`).
+/// - [name]: Field name.
+/// - [ty]: Field type.
+/// - [default]: Optional default value.
+/// - [span]: Span covering the field.
+struct StructFieldTyped { is_local: bool, name: SymId, ty: TypeId, default: ExprId | #none, span: Span }
+
+/// Payload of `#import` in [StructField]: a struct field import `import Base` or `import Pair(A, B)`.
+///
+/// Mirrors `StructField::Import`.
+///
+/// ## Fields
+/// - [path]: Imported struct path.
+/// - [args]: Optional type arguments.
+/// - [span]: Span covering the import field.
+struct StructFieldImport { path: [SymId], args: [TypeArg], span: Span }
+
+/// Field entry inside a `struct` declaration.
+///
+/// Mirrors `zed_syntax::StructField`.
+///
+/// ## Variants
+/// - `#typed`: Typed field ([StructFieldTyped]).
+/// - `#import`: Struct field import ([StructFieldImport]).
+type StructField = #typed(StructFieldTyped) | #import(StructFieldImport);
+
+/// Payload of `#field` in [InterfaceMember]: a required field `name: Type`.
+///
+/// Mirrors `InterfaceMember::Field`.
+///
+/// ## Fields
+/// - [name]: Field name.
+/// - [ty]: Field type.
+/// - [span]: Span covering the field.
+struct InterfaceMemberField { name: SymId, ty: TypeId, span: Span }
+
+/// Payload of `#import` in [InterfaceMember]: an embedded interface import `import Path[(TypeArgs)]`.
+///
+/// Mirrors `InterfaceMember::Import`.
+///
+/// ## Fields
+/// - [path]: Imported interface path.
+/// - [args]: Optional type arguments.
+/// - [span]: Span covering the import.
+struct InterfaceMemberImport { path: [SymId], args: [TypeArg], span: Span }
+
+/// Payload of `#law` in [InterfaceMember]: an algebraic law `law name(params) = expr`.
+///
+/// Mirrors `InterfaceMember::Law`.
+///
+/// ## Fields
+/// - [name]: Law name.
+/// - [params]: Quantified law parameters.
+/// - [body]: Boolean law predicate expression.
+/// - [span]: Span covering the law member.
+struct InterfaceMemberLaw { name: SymId, params: [Param], body: ExprId, span: Span }
+
+/// Member entry inside an `interface` declaration.
+///
+/// Mirrors `zed_syntax::InterfaceMember`.
+///
+/// ## Variants
+/// - `#field`: Required field ([InterfaceMemberField]).
+/// - `#import`: Embedded interface import ([InterfaceMemberImport]).
+/// - `#law`: Algebraic law ([InterfaceMemberLaw]).
+type InterfaceMember = #field(InterfaceMemberField)
+  | #import(InterfaceMemberImport)
+  | #law(InterfaceMemberLaw);
+
+/// Payload of `#unit` in [ImportKind]: a whole-unit import `import a.b [as alias];`.
+///
+/// Mirrors `ImportKind::Unit`.
+///
+/// ## Fields
+/// - [alias]: Optional qualifier alias.
+struct ImportKindUnit { alias: SymId | #none }
+
+/// Payload of `#selective` in [ImportKind]: a selective import `import a.b.{x, y};`.
+///
+/// Mirrors `ImportKind::Selective`.
+///
+/// ## Fields
+/// - [names]: Imported item names.
+struct ImportKindSelective { names: [SymId] }
+
+/// Import selector form.
+///
+/// Mirrors `zed_syntax::ImportKind`.
+///
+/// ## Variants
+/// - `#unit`: Whole-unit import ([ImportKindUnit]).
+/// - `#selective`: Selective import ([ImportKindSelective]).
+type ImportKind = #unit(ImportKindUnit) | #selective(ImportKindSelective);
+
+/// Single `input -> expected` case in a `test { ... }` table.
+///
+/// Mirrors `zed_syntax::TestCase`.
+///
+/// ## Fields
+/// - [input]: Input expression.
+/// - [expected]: Expected result expression.
+/// - [span]: Span covering the case.
+struct TestCase { input: ExprId, expected: ExprId, span: Span }
+
+/// Payload of `#function` in [Decl]: `[local] name(params) [-> ret_ty] (= expr; | { ... }) [test { ... }]`.
+///
+/// Mirrors `Decl::Function`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [name]: Function name.
+/// - [params]: Parameters.
+/// - [ret_ty]: Optional return type.
+/// - [body]: Body expression (equation expression or block).
+/// - [tests]: Inline `test { ... }` rows.
+struct DeclFunction {
+  is_local: bool,
+  name: SymId,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  body: ExprId,
+  tests: [TestCase],
+}
+
+/// Payload of `#method` in [Decl]: `[local] Type.name[(params)] [-> ret_ty] (= expr; | { ... })`.
+///
+/// Mirrors `Decl::Method`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [receiver]: Receiver type name.
+/// - [name]: Method name.
+/// - [params]: Parameter list.
+/// - [ret_ty]: Optional return type.
+/// - [body]: Method body expression.
+/// - [tests]: Inline `test { ... }` rows.
+struct DeclMethod {
+  is_local: bool,
+  receiver: SymId,
+  name: SymId,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  body: ExprId,
+  tests: [TestCase],
+}
+
+/// Payload of `#struct` in [Decl]: `[local] struct Name[(type_params)] { fields... }`.
+///
+/// Mirrors `Decl::Struct`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [name]: Struct name.
+/// - [type_params]: Optional type parameters.
+/// - [fields]: Struct fields.
+struct DeclStruct { is_local: bool, name: SymId, type_params: [TypeParamDecl], fields: [StructField] }
+
+/// Payload of `#typeAlias` in [Decl]: `[local] type Name[(type_params)] = Type;`.
+///
+/// Mirrors `Decl::TypeAlias`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [name]: Type name.
+/// - [type_params]: Optional type parameters.
+/// - [ty]: Underlying type expression.
+struct DeclTypeAlias { is_local: bool, name: SymId, type_params: [TypeParamDecl], ty: TypeId }
+
+/// Payload of `#interface` in [Decl]: `[local] interface Name[(type_params)] { members... }`.
+///
+/// Mirrors `Decl::Interface`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [name]: Interface name.
+/// - [type_params]: Optional type parameters.
+/// - [members]: Interface members.
+struct DeclInterface { is_local: bool, name: SymId, type_params: [TypeParamDecl], members: [InterfaceMember] }
+
+/// Payload of `#law` in [Decl]: `[local] law Name(params) = expr (';' | proof { ... })`.
+///
+/// Mirrors `Decl::Law`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [name]: Law name.
+/// - [params]: Quantified law parameters.
+/// - [body]: Boolean law predicate expression.
+/// - [proof_expr]: Optional inline `proof { ... }` block (Rust field `proof`).
+struct DeclLaw { is_local: bool, name: SymId, params: [Param], body: ExprId, proof_expr: ExprId | #none }
+
+/// Payload of `#proof` in [Decl]: `[local] proof [Name[(params)]] { ... }`.
+///
+/// Mirrors `Decl::Proof`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [name]: Optional proof name.
+/// - [params]: Optional proof parameters.
+/// - [body]: Proof body block expression.
+struct DeclProof { is_local: bool, name: SymId | #none, params: [Param], body: ExprId }
+
+/// Payload of `#import` in [Decl]: `import path[. { names } | as alias] [@hash("...")];`.
+///
+/// Mirrors `Decl::Import`.
+///
+/// ## Fields
+/// - [path]: Dotted unit path.
+/// - [kind]: Whole-unit or selective form.
+/// - [pin]: Optional `@hash("...")` pin literal.
+struct DeclImport { path: [SymId], kind: ImportKind, pin: SymId | #none }
+
+/// Payload of `#bind` in [Decl]: a top-level binding `[local] x [: T] = expr;`.
+///
+/// Mirrors `Decl::Bind`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [targets]: Bound targets.
+/// - [ty]: Optional declared type.
+/// - [value]: Initializer expression.
+struct DeclBind { is_local: bool, targets: [BindTarget], ty: TypeId | #none, value: ExprId }
+
+/// Payload of `#indexedDef` in [Decl]: `[local] a[i in 0..<n] = expr [with ...];`.
+///
+/// Mirrors `Decl::IndexedDef`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [name]: Defined family name.
+/// - [keys]: One or more bracketed index keys.
+/// - [value]: Element expression.
+/// - [boundaries]: Optional `with` boundary items.
+struct DeclIndexedDef {
+  is_local: bool,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+}
+
+/// Payload of `#push` in [Decl]: a top-level push statement.
+///
+/// Mirrors `Decl::Push`.
+///
+/// ## Fields
+/// - [target]: Output port target.
+/// - [value]: Pushed expression.
+struct DeclPush { target: PushTarget, value: ExprId }
+
+/// Payload of `#annotated` in [Decl]: an annotated declaration `@checked @ensure(...) decl`.
+///
+/// Mirrors `Decl::Annotated`.
+///
+/// ## Fields
+/// - [annots]: Attached annotations in source order.
+/// - [decl]: Inner declaration.
+struct DeclAnnotated { annots: [Annot], decl: DeclId }
+
+/// Payload of `#signature` in [Decl]: a type signature `[local] name: Type;`.
+///
+/// Mirrors `Decl::Signature`.
+///
+/// ## Fields
+/// - [is_local]: Whether marked `local` (Rust field `local`).
+/// - [name]: Declared item name.
+/// - [ty]: Declared type.
+struct DeclSignature { is_local: bool, name: SymId, ty: TypeId }
+
+/// Top-level or nested declaration stored in the arena declaration table.
+///
+/// Mirrors `zed_syntax::Decl`.
+///
+/// ## Variants
+/// - `#function`, `#method`: Callables ([DeclFunction], [DeclMethod]).
+/// - `#struct`, `#typeAlias`, `#interface`: Type declarations ([DeclStruct], [DeclTypeAlias],
+///   [DeclInterface]).
+/// - `#law`, `#proof`: Specification declarations ([DeclLaw], [DeclProof]).
+/// - `#import`: Import ([DeclImport]).
+/// - `#bind`, `#indexedDef`, `#push`: Top-level bindings and pushes ([DeclBind], [DeclIndexedDef],
+///   [DeclPush]).
+/// - `#annotated`: Annotated declaration ([DeclAnnotated]).
+/// - `#unitAnnot`: Standalone unit annotation `@annot;`.
+/// - `#signature`: Type signature ([DeclSignature]).
+/// - `#expr`: Top-level expression statement.
+/// - `#error`: Recovery node for a malformed declaration.
+type Decl = #function(DeclFunction)
+  | #method(DeclMethod)
+  | #struct(DeclStruct)
+  | #typeAlias(DeclTypeAlias)
+  | #interface(DeclInterface)
+  | #law(DeclLaw)
+  | #proof(DeclProof)
+  | #import(DeclImport)
+  | #bind(DeclBind)
+  | #indexedDef(DeclIndexedDef)
+  | #push(DeclPush)
+  | #annotated(DeclAnnotated)
+  | #unitAnnot(Annot)
+  | #signature(DeclSignature)
+  | #expr(ExprId)
+  | #error;

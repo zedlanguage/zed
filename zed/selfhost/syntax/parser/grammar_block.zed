@@ -1,0 +1,500 @@
+//! Surface grammar-block parser for `struct Name grammar { GAlt }` and `Type matching grammar { GAlt }`
+//! (`zed/selfhost/syntax/parser/grammar_block.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/grammar_block.rs
+//!
+//! Validates the `GAlt / GSeq / GItem / GPrimary` grammar of `syntax.peg` (`GrammarBlock`, lines 413-417) and
+//! interns its normalized single-line body, which callers store in the arena side tables for canonical
+//! formatting and structural AST equality. The Rust code appends to one `String`; here the body is collected
+//! as a list of text pieces and joined once by [grammar_join], so building the body costs `O(n log n)` in its
+//! length and every token is visited once. Facet calls (`with name(...)`) are copied token by token from the
+//! source with canonical spacing, jumping the cursor past the matched `)` in `O(1)`.
+
+import intern.interner.{SymId, interner_intern, interner_resolve, interner_resolve_or_empty};
+
+import span.types.{Span};
+
+import syntax.token.{TokenKind};
+
+import syntax.token_eq.{tok_kind_eq};
+
+import syntax.ast.ids.{TypeId};
+
+import syntax.ast.side.{arena_set_type_matching_grammar};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_kw,
+  bump,
+  current,
+  eat_kw,
+  enter_depth,
+  error_unexpected,
+  expect,
+  expect_close,
+  expect_ident,
+  find_matching_paren,
+  leave_depth,
+  peek,
+  peek_at,
+  slice_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+/// Parses a trailing `matching grammar { GAlt }` suffix on a type, if present.
+///
+/// Mirrors `Parser::parse_matching_grammar_suffix`. Nothing happens unless the current token is `matching`.
+/// When the block yields a body, it is recorded as the matching grammar of [base].
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept for the hook type).
+/// - [base]: Type node the grammar refines.
+///
+/// ## Returns
+/// The parser after the suffix.
+parse_matching_grammar_suffix(p: Parser, h: ParseHooks, base: TypeId) -> Parser {
+  (p1, kw) = eat_kw(p, #matching);
+  match kw {
+    #none -> p1,
+    _tok -> {
+      // The block reports its own errors; only a returned body is recorded.
+      (p2, body) = parse_grammar_block(p1, h);
+      match body {
+        #none -> p2,
+        sym -> p2 with { arena = arena_set_type_matching_grammar(p2.arena, base, sym) },
+      }
+    },
+  }
+}
+
+/// Parses `GrammarBlock = 'grammar' '{' GAlt '}'` and interns its canonical body.
+///
+/// Mirrors `Parser::parse_grammar_block`. When the body ends before the matching `}`, one ``"`}`"`` error is
+/// recorded and the cursor jumps past the matching `}`; without a matching `}`, `expect_close` reports the
+/// unclosed `{`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept for the hook type).
+///
+/// ## Returns
+/// The parser and the interned body, or `#none` when `grammar` or `{` is missing.
+parse_grammar_block(p: Parser, h: ParseHooks) -> (Parser, SymId | #none) {
+  (p1, kw) = expect(p, #kw(#grammar));
+  match kw {
+    #none -> (p1, #none),
+    _kw -> {
+      // Remember the `{` index so the matching `}` can be found in O(1).
+      open_pos = p1.pos;
+      (p2, open) = expect(p1, #lBrace);
+      match open {
+        #none -> (p2, #none),
+        open_tok -> {
+          close_pos = find_matching_paren(p2, open_pos);
+          (p3, buf) = parse_grammar_alt(p2, []);
+          p4 = grammar_block_close(p3, close_pos, open_tok.span);
+          // The body is interned even when the block reported errors, as in Rust.
+          (it, sym) = interner_intern(p4.interner, grammar_join(buf));
+          (p4 with { interner = it }, sym)
+        },
+      }
+    },
+  }
+}
+
+/// Consumes the `}` that closes a grammar block, or recovers to it.
+///
+/// Mirrors the closing branch of `Parser::parse_grammar_block`.
+///
+/// ## Params
+/// - [p]: Parser state after the body.
+/// - [close_pos]: Token index of the matching `}`, or `#none`.
+/// - [open_span]: Span of the opening `{`.
+///
+/// ## Returns
+/// The parser after the block.
+grammar_block_close(p: Parser, close_pos: int | #none, open_span: Span) -> Parser = if at(p, #rBrace) {
+  (p2, _tok) = bump(p);
+  p2
+} else {
+  match close_pos {
+    #none -> {
+      // No matching `}` exists, so the unclosed `{` is reported.
+      (p2, _tok) = expect_close(p, "{", open_span, #rBrace);
+      p2
+    },
+    close -> {
+      // Stray tokens remain before the matching `}`: report the first and jump past the `}`.
+      p2 = error_unexpected(p, "`}`", current(p));
+      p2 with { pos = close + 1 }
+    },
+  }
+};
+
+/// Parses `GAlt = GSeq ('|' GSeq)*`.
+///
+/// Mirrors `Parser::parse_grammar_alt`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [buf]: Body pieces so far.
+///
+/// ## Returns
+/// The parser and the pieces with the alternatives appended, separated by `" | "`.
+parse_grammar_alt(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String]) {
+  (p1, b1) = parse_grammar_seq(p, buf);
+  // Each `|` starts another sequence.
+  r = loop {
+    initial .q: Parser = p1;
+    initial .b: [Utf8String] = b1;
+    while at(q, #pipe);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2__tok = bump(q);
+    (q2, _tok) = q2__tok;
+    q3_b3 = parse_grammar_seq(q2, b.push(" | "));
+    (q3, b3) = q3_b3;
+    q' = q3;
+    b' = b3;
+  };
+  (r.q, r.b)
+}
+
+/// Parses `GSeq = GItem+`.
+///
+/// Mirrors `Parser::parse_grammar_seq`. Items are separated by one space. An empty sequence records a
+/// `"grammar item"` error at the current token.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [buf]: Body pieces so far.
+///
+/// ## Returns
+/// The parser and the pieces with the items appended.
+parse_grammar_seq(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String]) {
+  // `count` is the number of items parsed so far; every item consumes at least one token.
+  r = loop {
+    initial .q: Parser = p;
+    initial .b: [Utf8String] = buf;
+    initial .count: int = 0;
+    while at_grammar_item_start(q);
+    spaced = if count > 0 then b.push(" ") else b;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2_b2 = parse_grammar_item(q, spaced);
+    (q2, b2) = q2_b2;
+    q' = q2;
+    b' = b2;
+    count' = count + 1;
+  };
+  if r.count == 0 then (error_unexpected(r.q, "grammar item", current(r.q)), r.b) else (r.q, r.b)
+}
+
+/// Reports whether [sym] resolves to the contextual word `sep`.
+///
+/// Mirrors the Rust tests `self.interner.resolve(sym) == Some("sep")`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [sym]: Identifier symbol.
+///
+/// ## Returns
+/// `true` iff [sym] resolves to `"sep"`; `false` when it does not resolve.
+is_sep_sym(p: Parser, sym: SymId) -> bool = match interner_resolve(p.interner, sym) {
+  #none -> false,
+  text -> text == "sep",
+};
+
+/// Reports whether the current token can start a grammar item.
+///
+/// Mirrors `Parser::at_grammar_item_start`: a string literal, `(`, or an identifier other than `sep`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `true` iff an item starts here.
+at_grammar_item_start(p: Parser) -> bool = match peek(p) {
+  #stringLit -> true,
+  #lParen -> true,
+  #ident(sym) -> !is_sep_sym(p, sym),
+  _ -> false,
+};
+
+/// Reports whether the current token is the contextual word `sep`.
+///
+/// Mirrors `Parser::peek_is_sep`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// `true` iff the current token is an identifier spelled `sep`.
+peek_is_sep(p: Parser) -> bool = match peek(p) { #ident(sym) -> is_sep_sym(p, sym), _ -> false };
+
+/// Parses `GItem = (Name ':')? GPrimary ('*' | '+' | '?')? ('sep' GPrimary)? ('with' FacetCall)*`.
+///
+/// Mirrors `Parser::parse_grammar_item`. The label is written as `name: `, the separator as ` sep `, and each
+/// facet as ` with name(...)`.
+///
+/// ## Params
+/// - [p]: Parser state at an item start.
+/// - [buf]: Body pieces so far.
+///
+/// ## Returns
+/// The parser and the pieces with the item appended.
+parse_grammar_item(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String]) {
+  // Phase 1: an optional `label:` prefix.
+  (p1, b1) = match peek(p) {
+    #ident(label) -> if tok_kind_eq(peek_at(p, 1), #colon) {
+      (pa, _name_tok) = bump(p);
+      (pb, _colon_tok) = bump(pa);
+      (pb, buf.push(interner_resolve_or_empty(pb.interner, label)).push(": "))
+    } else { (p, buf) },
+    _ -> (p, buf),
+  };
+  // Phase 2: the primary and its optional repetition operator.
+  (p2, b2) = parse_grammar_primary(p1, b1);
+  (p3, b3) = parse_grammar_repeat(p2, b2);
+  // Phase 3: an optional `sep` separator primary.
+  (p4, b4) = if peek_is_sep(p3) {
+    (q, _sep_tok) = bump(p3);
+    parse_grammar_primary(q, b3.push(" sep "))
+  } else { (p3, b3) };
+  // Phase 4: zero or more `with name(...)` facet calls.
+  r = loop {
+    initial .q: Parser = p4;
+    initial .b: [Utf8String] = b4;
+    while at_kw(q, #with);
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    q2__with_tok = bump(q);
+    (q2, _with_tok) = q2__with_tok;
+    q3_b5 = parse_grammar_facet_call(q2, b.push(" with "));
+    (q3, b5) = q3_b5;
+    q' = q3;
+    b' = b5;
+  };
+  (r.q, r.b)
+}
+
+/// Consumes an optional `*`, `+`, or `?` after a grammar primary.
+///
+/// Mirrors the repetition `match` of `Parser::parse_grammar_item`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [buf]: Body pieces so far.
+///
+/// ## Returns
+/// The parser and the pieces with the operator appended, or both unchanged.
+parse_grammar_repeat(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String]) = match peek(p) {
+  #star -> {
+    (q, _tok) = bump(p);
+    (q, buf.push("*"))
+  },
+  #plus -> {
+    (q, _tok) = bump(p);
+    (q, buf.push("+"))
+  },
+  #question -> {
+    (q, _tok) = bump(p);
+    (q, buf.push("?"))
+  },
+  _ -> (p, buf),
+};
+
+/// Parses the `name(...)` facet call after `with` in a grammar item.
+///
+/// Mirrors `Parser::parse_grammar_facet_call`. With a matching `)`, the argument tokens are copied verbatim
+/// with canonical spacing and the cursor jumps past the `)`; without one, `expect_close` reports the unclosed
+/// `(`.
+///
+/// ## Params
+/// - [p]: Parser state after `with`.
+/// - [buf]: Body pieces so far.
+///
+/// ## Returns
+/// The parser and the pieces with the facet call appended; unchanged pieces when the name is missing.
+parse_grammar_facet_call(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String]) {
+  (p1, ident) = expect_ident(p, "grammar facet name");
+  match ident {
+    #none -> (p1, buf),
+    (name, _name_span) -> {
+      b1 = buf.push(interner_resolve_or_empty(p1.interner, name));
+      // The `(` index keys the O(1) lookup of its matching `)`.
+      open_pos = p1.pos;
+      (p2, open) = expect(p1, #lParen);
+      match open {
+        #none -> (p2, b1),
+        open_tok -> match find_matching_paren(p2, open_pos) {
+          #none -> {
+            (p3, _tok) = expect_close(p2, "(", open_tok.span, #rParen);
+            (p3, b1)
+          },
+          close_pos -> {
+            b2 = push_facet_tokens(p2, b1, open_pos, close_pos);
+            (p2 with { pos = close_pos + 1 }, b2)
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Reports whether no space is written after token kind [prev].
+///
+/// Mirrors the `tight_after_prev` test of `Parser::push_facet_tokens`: after `(`, `[`, `.`, `::`, and after a
+/// unary `-` (one that follows `(`, `[`, `,`, or `:`).
+///
+/// ## Params
+/// - [prev]: Kind of the previous token.
+/// - [prev2]: Kind of the token before [prev], or `#none`.
+///
+/// ## Returns
+/// `true` iff the next token is written without a leading space.
+facet_tight_after(prev: TokenKind, prev2: TokenKind | #none) -> bool = match prev {
+  #lParen -> true,
+  #lBracket -> true,
+  #dot -> true,
+  #colonColon -> true,
+  #minus -> match prev2 { #lParen -> true, #lBracket -> true, #comma -> true, #colon -> true, _ -> false },
+  _ -> false,
+};
+
+/// Reports whether no space is written before token kind [cur].
+///
+/// Mirrors the `tight_before_cur` test of `Parser::push_facet_tokens`: before `)`, `]`, `,`, `.`, `:`, `::`.
+///
+/// ## Params
+/// - [cur]: Kind of the current token.
+///
+/// ## Returns
+/// `true` iff [cur] is written without a leading space.
+facet_tight_before(cur: TokenKind) -> bool = match cur {
+  #rParen -> true,
+  #rBracket -> true,
+  #comma -> true,
+  #dot -> true,
+  #colon -> true,
+  #colonColon -> true,
+  _ -> false,
+};
+
+/// Appends the source text of tokens `open_pos..=close_pos` with canonical spacing.
+///
+/// Mirrors `Parser::push_facet_tokens`. A space precedes every token except the first and those where
+/// [facet_tight_after] or [facet_tight_before] holds. The scan stops early past the last token. A token whose
+/// span does not slice the source appends nothing, as in Rust.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [buf]: Body pieces so far.
+/// - [open_pos]: Index of the `(` token.
+/// - [close_pos]: Index of the matching `)` token.
+///
+/// ## Returns
+/// The pieces with the call's tokens appended.
+push_facet_tokens(p: Parser, buf: [Utf8String], open_pos: int, close_pos: int) -> [Utf8String] {
+  // `prev` and `prev2` are the kinds of the last two copied tokens.
+  r = loop i {
+    initial .b: [Utf8String] = buf;
+    initial .prev: TokenKind | #none = #none;
+    initial .prev2: TokenKind | #none = #none;
+    initial .go: bool = true;
+    while go && open_pos + i <= close_pos;
+    match p.tokens[open_pos + i] else #outOfBounds -> #none {
+      #none -> {
+        go' = false;
+      },
+      tok -> {
+        // The first token never gets a space; later ones follow the spacing rules.
+        spaced = match prev {
+          #none -> b,
+          pk -> if !facet_tight_after(pk, prev2) && !facet_tight_before(tok.kind) then b.push(" ") else b,
+        };
+        b' = spaced.push(slice_span(p, tok.span));
+        prev2' = prev;
+        prev' = tok.kind;
+      },
+    };
+  };
+  r.b
+}
+
+/// Parses `GPrimary = STRING | !'sep' Name | '(' GAlt ')'`.
+///
+/// Mirrors `Parser::parse_grammar_primary`. A string literal is copied with its quotes; a rule name is copied
+/// by its text; any other token, including `sep`, records an error and is not consumed.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [buf]: Body pieces so far.
+///
+/// ## Returns
+/// The parser and the pieces with the primary appended.
+parse_grammar_primary(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String]) {
+  msg = "grammar primary (string literal, rule name, or `(`)";
+  match peek(p) {
+    #stringLit -> {
+      (p1, tok) = bump(p);
+      (p1, buf.push(slice_span(p1, tok.span)))
+    },
+    #ident(sym) -> if is_sep_sym(p, sym) { (error_unexpected(p, msg, current(p)), buf) } else {
+      (p1, _tok) = bump(p);
+      (p1, buf.push(interner_resolve_or_empty(p1.interner, sym)))
+    },
+    #lParen -> parse_grammar_group(p, buf),
+    _ -> (error_unexpected(p, msg, current(p)), buf),
+  }
+}
+
+/// Parses a parenthesized `'(' GAlt ')'` grammar primary.
+///
+/// Mirrors the `(` arm of `Parser::parse_grammar_primary`. At the nesting limit the `(` is consumed, the
+/// depth error is recorded, and nothing is appended.
+///
+/// ## Params
+/// - [p]: Parser state at `(`.
+/// - [buf]: Body pieces so far.
+///
+/// ## Returns
+/// The parser and the pieces with `(`, the alternatives, and `)` appended.
+parse_grammar_group(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String]) {
+  (p1, open_tok) = bump(p);
+  (p2, ok) = enter_depth(p1);
+  if !ok { (p2, buf) } else {
+    // The `)` is appended even when it is missing in the source, as in Rust.
+    (p3, b3) = parse_grammar_alt(p2, buf.push("("));
+    (p4, _tok) = expect_close(p3, "(", open_tok.span, #rParen);
+    (leave_depth(p4), b3.push(")"))
+  }
+}
+
+/// Concatenates body pieces into one string.
+///
+/// Stands in for the Rust `String` buffer of `Parser::parse_grammar_block`. Adjacent pieces are joined in
+/// pairs, level by level, so each byte is copied once per level: `O(n log k)` for `n` bytes in `k` pieces.
+///
+/// ## Params
+/// - [parts]: Pieces in order.
+///
+/// ## Returns
+/// The concatenation of [parts], or `""` when it is empty.
+grammar_join(parts: [Utf8String]) -> Utf8String {
+  // Each round halves the number of pieces until one remains.
+  r = loop {
+    initial .level: [Utf8String] = parts;
+    while level.len > 1;
+    paired = loop k {
+      initial .out: [Utf8String] = [];
+      while 2 * k < level.len;
+      left = level[2 * k] else #outOfBounds -> "";
+      right = level[2 * k + 1] else #outOfBounds -> "";
+      out' = out.push(left ++ right);
+    }.out;
+    level' = paired;
+  };
+  r.level[0] else #outOfBounds -> ""
+}

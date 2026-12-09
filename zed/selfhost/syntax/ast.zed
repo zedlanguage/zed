@@ -1,0 +1,405 @@
+//! Flat owning AST arena: five node tables with parallel span tables plus handle-keyed side tables.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/mod.rs
+//!
+//! Nodes refer to each other only through integer handles (`ExprId`, `TypeId`, ...), so no node is recursive.
+//! A handle is the allocation index in its table, clamped to `u32::MAX` exactly as Rust clamps with
+//! `u32::try_from(len).unwrap_or(u32::MAX)`. Every `&mut self` Rust method becomes a function that takes the
+//! arena and returns the updated arena. Rust stores each side table as a sorted vector updated with
+//! `Vec::insert`; Zed stores it as a map keyed by handle (or by a handle tuple), so every setter and getter
+//! is `$O(1)$` expected. The side-table methods of `mod.rs` live in `syntax.ast.side`; those of `ty_pat.rs`,
+//! `dot_assign.rs` and `spec_meta.rs` live in `syntax.ast.ty_pat_arena`, `syntax.ast.dot_assign_arena` and
+//! `syntax.ast.spec_meta_arena`.
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.decl.{Stmt};
+
+import syntax.ast.decl_item.{Decl};
+
+import syntax.ast.dot_assign.{DotAssignTables, dot_assign_tables_new};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{SortDir};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
+
+import syntax.ast.spec_meta.{SpecMetaTables, spec_meta_tables_new};
+
+import syntax.ast.ty_pat.{Pat, ShapeDim, Type, TypeBound, TypeFacet};
+
+import syntax.ast.ty_pat_refine.{TypeRefineTables, type_refine_tables_new};
+
+/// Flat owning arena storing all AST nodes, their spans and the handle-keyed side tables.
+///
+/// Mirrors `zed_syntax::AstArena`.
+///
+/// ## Fields
+/// - [exprs]: Expression nodes in allocation order.
+/// - [expr_spans]: Span of each expression node.
+/// - [types]: Type nodes in allocation order.
+/// - [type_spans]: Span of each type node.
+/// - [pats]: Pattern nodes in allocation order.
+/// - [pat_spans]: Span of each pattern node.
+/// - [stmts]: Statement nodes in allocation order.
+/// - [stmt_spans]: Span of each statement node.
+/// - [decls]: Declaration nodes in allocation order.
+/// - [decl_spans]: Span of each declaration node.
+/// - [import_pin_annots]: Custom import pin annotation name per import declaration.
+/// - [struct_grammars]: Normalized `struct Name grammar { ... }` body per struct declaration.
+/// - [type_matching_grammars]: Normalized `T matching grammar { ... }` body per type.
+/// - [array_type_dims]: Fixed-shape dimension specifiers per array type.
+/// - [arrow_domain_upper]: Upper domain type `U` of a ranged arrow `L .. U -> R`.
+/// - [any_tuple_types]: Tuple types marked as the open any-tuple type `(..)`.
+/// - [any_payload_atoms]: Atom types marked as wildcard-payload `#tag(..)`.
+/// - [type_bounds]: `for A in U, ...` bounds per type.
+/// - [type_facets]: `with facet(...)` clauses per type.
+/// - [call_arg_sort_dirs]: Sort direction keyed by `(call expression, argument index)`.
+/// - [annot_arg_sort_dirs]: Sort direction keyed by `(declaration, annotation index, argument index)`.
+/// - [annot_expr_arg_sort_dirs]: Sort direction keyed by `(expression, annotation index, argument index)`.
+/// - [expr_param_pats]: Destructuring pattern keyed by `(lambda expression, parameter index)`.
+/// - [decl_param_pats]: Destructuring pattern keyed by `(callable declaration, parameter index)`.
+/// - [dot_assign]: Dot-assign metadata and `if` styles.
+/// - [type_refines]: Bracket and `where` type refinements.
+/// - [spec_meta]: Callable proof trailers and struct laws.
+struct AstArena {
+  exprs: [Expr],
+  expr_spans: [Span],
+  types: [Type],
+  type_spans: [Span],
+  pats: [Pat],
+  pat_spans: [Span],
+  stmts: [Stmt],
+  stmt_spans: [Span],
+  decls: [Decl],
+  decl_spans: [Span],
+  import_pin_annots: Map(DeclId, SymId),
+  struct_grammars: Map(DeclId, SymId),
+  type_matching_grammars: Map(TypeId, SymId),
+  array_type_dims: Map(TypeId, [ShapeDim]),
+  arrow_domain_upper: Map(TypeId, TypeId),
+  any_tuple_types: Set(TypeId),
+  any_payload_atoms: Set(TypeId),
+  type_bounds: Map(TypeId, [TypeBound]),
+  type_facets: Map(TypeId, [TypeFacet]),
+  call_arg_sort_dirs: Map((ExprId, int), SortDir),
+  annot_arg_sort_dirs: Map((DeclId, int, int), SortDir),
+  annot_expr_arg_sort_dirs: Map((ExprId, int, int), SortDir),
+  expr_param_pats: Map((ExprId, int), PatId),
+  decl_param_pats: Map((DeclId, int), PatId),
+  dot_assign: DotAssignTables,
+  type_refines: TypeRefineTables,
+  spec_meta: SpecMetaTables,
+}
+
+/// Creates an empty AST arena.
+///
+/// Mirrors `AstArena::new`.
+///
+/// ## Returns
+/// An [AstArena] with empty tables and syntax mode `#legacy`.
+arena_new() -> AstArena = AstArena(
+  exprs: [],
+  expr_spans: [],
+  types: [],
+  type_spans: [],
+  pats: [],
+  pat_spans: [],
+  stmts: [],
+  stmt_spans: [],
+  decls: [],
+  decl_spans: [],
+  import_pin_annots: Map(),
+  struct_grammars: Map(),
+  type_matching_grammars: Map(),
+  array_type_dims: Map(),
+  arrow_domain_upper: Map(),
+  any_tuple_types: Set(),
+  any_payload_atoms: Set(),
+  type_bounds: Map(),
+  type_facets: Map(),
+  call_arg_sort_dirs: Map(),
+  annot_arg_sort_dirs: Map(),
+  annot_expr_arg_sort_dirs: Map(),
+  expr_param_pats: Map(),
+  decl_param_pats: Map(),
+  dot_assign: dot_assign_tables_new(),
+  type_refines: type_refine_tables_new(),
+  spec_meta: spec_meta_tables_new(),
+);
+
+/// Returns the handle for a new node appended to a table of length `len`.
+///
+/// Mirrors `u32::try_from(len).unwrap_or(u32::MAX)` in the Rust `alloc_*` methods.
+///
+/// ## Params
+/// - [len]: Current table length.
+///
+/// ## Returns
+/// [len], or `u32::MAX` when [len] does not fit in `u32`.
+arena_next_id(len: int) -> int = if len > u32_max() then u32_max() else len;
+
+/// Allocates an expression node and returns its handle.
+///
+/// Mirrors `AstArena::alloc_expr`.
+///
+/// ## Params
+/// - [a]: Arena to extend.
+/// - [node]: Expression node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The updated arena and the new [ExprId].
+arena_alloc_expr(a: AstArena, node: Expr, span: Span) -> (AstArena, ExprId) {
+  // The handle is the old table length, read before the push.
+  id = arena_next_id(a.exprs.len);
+  (a with { exprs = a.exprs.push(node), expr_spans = a.expr_spans.push(span) }, id)
+}
+
+/// Allocates a type node and returns its handle.
+///
+/// Mirrors `AstArena::alloc_type`.
+///
+/// ## Params
+/// - [a]: Arena to extend.
+/// - [node]: Type node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The updated arena and the new [TypeId].
+arena_alloc_type(a: AstArena, node: Type, span: Span) -> (AstArena, TypeId) {
+  // The handle is the old table length, read before the push.
+  id = arena_next_id(a.types.len);
+  (a with { types = a.types.push(node), type_spans = a.type_spans.push(span) }, id)
+}
+
+/// Allocates a pattern node and returns its handle.
+///
+/// Mirrors `AstArena::alloc_pat`.
+///
+/// ## Params
+/// - [a]: Arena to extend.
+/// - [node]: Pattern node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The updated arena and the new [PatId].
+arena_alloc_pat(a: AstArena, node: Pat, span: Span) -> (AstArena, PatId) {
+  // The handle is the old table length, read before the push.
+  id = arena_next_id(a.pats.len);
+  (a with { pats = a.pats.push(node), pat_spans = a.pat_spans.push(span) }, id)
+}
+
+/// Allocates a statement node and returns its handle.
+///
+/// Mirrors `AstArena::alloc_stmt`.
+///
+/// ## Params
+/// - [a]: Arena to extend.
+/// - [node]: Statement node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The updated arena and the new [StmtId].
+arena_alloc_stmt(a: AstArena, node: Stmt, span: Span) -> (AstArena, StmtId) {
+  // The handle is the old table length, read before the push.
+  id = arena_next_id(a.stmts.len);
+  (a with { stmts = a.stmts.push(node), stmt_spans = a.stmt_spans.push(span) }, id)
+}
+
+/// Allocates a declaration node and returns its handle.
+///
+/// Mirrors `AstArena::alloc_decl`.
+///
+/// ## Params
+/// - [a]: Arena to extend.
+/// - [node]: Declaration node.
+/// - [span]: Source span of the node.
+///
+/// ## Returns
+/// The updated arena and the new [DeclId].
+arena_alloc_decl(a: AstArena, node: Decl, span: Span) -> (AstArena, DeclId) {
+  // The handle is the old table length, read before the push.
+  id = arena_next_id(a.decls.len);
+  (a with { decls = a.decls.push(node), decl_spans = a.decl_spans.push(span) }, id)
+}
+
+/// Returns the expression node of a handle.
+///
+/// Mirrors `AstArena::expr`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// The node, or `#none` when [id] is out of range.
+arena_expr(a: AstArena, id: ExprId) -> Expr | #none = a.exprs[id] else #outOfBounds -> #none;
+
+/// Returns the source span of an expression handle.
+///
+/// Mirrors `AstArena::expr_span`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// The span, or `#none` when [id] is out of range.
+arena_expr_span(a: AstArena, id: ExprId) -> Span | #none = a.expr_spans[id] else #outOfBounds -> #none;
+
+/// Returns the type node of a handle.
+///
+/// Mirrors `AstArena::ty`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// The node, or `#none` when [id] is out of range.
+arena_ty(a: AstArena, id: TypeId) -> Type | #none = a.types[id] else #outOfBounds -> #none;
+
+/// Returns the source span of a type handle.
+///
+/// Mirrors `AstArena::type_span`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// The span, or `#none` when [id] is out of range.
+arena_type_span(a: AstArena, id: TypeId) -> Span | #none = a.type_spans[id] else #outOfBounds -> #none;
+
+/// Returns the pattern node of a handle.
+///
+/// Mirrors `AstArena::pat`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Pattern handle.
+///
+/// ## Returns
+/// The node, or `#none` when [id] is out of range.
+arena_pat(a: AstArena, id: PatId) -> Pat | #none = a.pats[id] else #outOfBounds -> #none;
+
+/// Returns the source span of a pattern handle.
+///
+/// Mirrors `AstArena::pat_span`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Pattern handle.
+///
+/// ## Returns
+/// The span, or `#none` when [id] is out of range.
+arena_pat_span(a: AstArena, id: PatId) -> Span | #none = a.pat_spans[id] else #outOfBounds -> #none;
+
+/// Returns the statement node of a handle.
+///
+/// Mirrors `AstArena::stmt`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Statement handle.
+///
+/// ## Returns
+/// The node, or `#none` when [id] is out of range.
+arena_stmt(a: AstArena, id: StmtId) -> Stmt | #none = a.stmts[id] else #outOfBounds -> #none;
+
+/// Returns the source span of a statement handle.
+///
+/// Mirrors `AstArena::stmt_span`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Statement handle.
+///
+/// ## Returns
+/// The span, or `#none` when [id] is out of range.
+arena_stmt_span(a: AstArena, id: StmtId) -> Span | #none = a.stmt_spans[id] else #outOfBounds -> #none;
+
+/// Returns the declaration node of a handle.
+///
+/// Mirrors `AstArena::decl`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Declaration handle.
+///
+/// ## Returns
+/// The node, or `#none` when [id] is out of range.
+arena_decl(a: AstArena, id: DeclId) -> Decl | #none = a.decls[id] else #outOfBounds -> #none;
+
+/// Returns the source span of a declaration handle.
+///
+/// Mirrors `AstArena::decl_span`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Declaration handle.
+///
+/// ## Returns
+/// The span, or `#none` when [id] is out of range.
+arena_decl_span(a: AstArena, id: DeclId) -> Span | #none = a.decl_spans[id] else #outOfBounds -> #none;
+
+/// Returns the number of allocated expression nodes.
+///
+/// Mirrors `AstArena::expr_count`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+///
+/// ## Returns
+/// Length of the expression table.
+arena_expr_count(a: AstArena) -> int = a.exprs.len;
+
+/// Returns the number of allocated type nodes.
+///
+/// Mirrors `AstArena::type_count`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+///
+/// ## Returns
+/// Length of the type table.
+arena_type_count(a: AstArena) -> int = a.types.len;
+
+/// Returns the number of allocated pattern nodes.
+///
+/// Mirrors `AstArena::pat_count`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+///
+/// ## Returns
+/// Length of the pattern table.
+arena_pat_count(a: AstArena) -> int = a.pats.len;
+
+/// Returns the number of allocated statement nodes.
+///
+/// Mirrors `AstArena::stmt_count`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+///
+/// ## Returns
+/// Length of the statement table.
+arena_stmt_count(a: AstArena) -> int = a.stmts.len;
+
+/// Returns the number of allocated declaration nodes.
+///
+/// Mirrors `AstArena::decl_count`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+///
+/// ## Returns
+/// Length of the declaration table.
+arena_decl_count(a: AstArena) -> int = a.decls.len;

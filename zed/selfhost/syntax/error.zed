@@ -1,0 +1,304 @@
+//! Typed lexical and syntactic errors with exact source spans and valid repairs
+//! (`zed/selfhost/syntax/error.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/error.rs
+//!
+//! The payload records of every struct variant and the `MixedIfRepair` union live in `syntax.error_payload`.
+
+import span.types.{Span, span_int_to_dec};
+
+import syntax.error_payload.{
+  SyntaxErrorUnexpectedChar,
+  SyntaxErrorForbiddenBidiChar,
+  SyntaxErrorForbiddenBom,
+  SyntaxErrorNonNfcSource,
+  SyntaxErrorSourceTooLarge,
+  SyntaxErrorNestingTooDeep,
+  SyntaxErrorNonAssociativeOp,
+  SyntaxErrorMixedParSeqBool,
+  SyntaxErrorUnterminatedString,
+  SyntaxErrorUnterminatedBlockComment,
+  SyntaxErrorInvalidStringIndent,
+  SyntaxErrorInvalidEscape,
+  SyntaxErrorInvalidNumber,
+  SyntaxErrorInvalidInfix,
+  SyntaxErrorInvalidAtom,
+  SyntaxErrorUnclosedDelimiter,
+  SyntaxErrorUnexpectedToken,
+  SyntaxErrorBlockInHead,
+  SyntaxErrorDisplayInBody,
+  SyntaxErrorMixedDisplayEntries,
+  SyntaxErrorWildcardInInitial,
+  SyntaxErrorLocalInitial,
+  SyntaxErrorCarryForwardOnKeyedInitial,
+  SyntaxErrorBreakWithValue,
+  SyntaxErrorRetiredLocalBinding,
+  SyntaxErrorTopLevelDotBinding,
+  SyntaxErrorDotWildcard,
+  SyntaxErrorRedundantDotExposure,
+  SyntaxErrorEmptyDotExposure,
+  SyntaxErrorLeadingDotExpr,
+  SyntaxErrorDotOnStateUpdate,
+  SyntaxErrorMixedIfBranchForm,
+  SyntaxErrorIfThenMissingElse,
+  SyntaxErrorMissingSemiBeforeDotBind,
+  SyntaxErrorBareElse,
+  SyntaxErrorHalfNamedArrow,
+};
+
+/// Lexical or syntactic error with an exact source span.
+///
+/// Mirrors `zed_syntax::SyntaxError`. Each atom carries the payload record named `SyntaxError<Variant>`.
+///
+/// ## Variants
+/// - `#unexpectedChar`: Unexpected character in source input.
+/// - `#forbiddenBidiChar`: Forbidden Unicode bidirectional control character.
+/// - `#forbiddenBom`: Forbidden leading UTF-8 byte order mark.
+/// - `#nonNfcSource`: Source text is not in Unicode Normalization Form C.
+/// - `#sourceTooLarge`: Source file exceeds the `u32::MAX` span limit.
+/// - `#nestingTooDeep`: Nesting depth exceeded the parser safety bound.
+/// - `#nonAssociativeOp`: Chained non-associative operator.
+/// - `#mixedParSeqBool`: Mixed parallel and sequential boolean operators without parentheses.
+/// - `#unterminatedString`: String literal without a closing quote.
+/// - `#unterminatedBlockComment`: Block comment without a closing `*/`.
+/// - `#invalidStringIndent`: Triple-quoted string line does not start with the closing indentation.
+/// - `#invalidEscape`: Invalid string escape sequence.
+/// - `#invalidNumber`: Malformed numeric literal.
+/// - `#invalidInfix`: Malformed `~name~` infix operator.
+/// - `#invalidAtom`: `#` not followed by a valid atom name.
+/// - `#unclosedDelimiter`: Opening delimiter without its matching close.
+/// - `#unexpectedToken`: Token other than the one the parser expected.
+/// - `#blockInHead`: Unparenthesized block expression in condition/head position.
+/// - `#displayInBody`: Unparenthesized display literal or bare lambda in body position.
+/// - `#mixedDisplayEntries`: Map entries and set elements in one display.
+/// - `#wildcardInInitial`: Wildcard `_` in an `initial` target.
+/// - `#localInitial`: `initial` declaration marked `local`.
+/// - `#carryForwardOnKeyedInitial`: `with carryForward` on a keyed `initial` statement.
+/// - `#breakWithValue`: `break` followed by a value expression.
+/// - `#retiredLocalBinding`: `local` binding inside a block body.
+/// - `#topLevelDotBinding`: Leading `.` exposure at unit top level.
+/// - `#dotWildcard`: Dot-exposed wildcard `._`.
+/// - `#redundantDotExposure`: Inner `.` inside whole-group dot-exposed destructuring.
+/// - `#emptyDotExposure`: Whole-group dot exposure containing only wildcards.
+/// - `#leadingDotExpr`: Leading `.` on an expression.
+/// - `#dotOnStateUpdate`: Leading `.` on a next-state update or frame boundary.
+/// - `#mixedIfBranchForm`: Mixed brace-less and braced branches in one `if..else` chain.
+/// - `#ifThenMissingElse`: Brace-less `if ... then` expression without `else`.
+/// - `#missingSemiBeforeDotBind`: `=` after member access where a `;` is missing.
+/// - `#bareElse`: `else` failure handler without an explicit pattern.
+/// - `#halfNamedArrow`: Arrow type mixing named and unnamed parameters.
+type SyntaxError = #unexpectedChar(SyntaxErrorUnexpectedChar)
+  | #forbiddenBidiChar(SyntaxErrorForbiddenBidiChar)
+  | #forbiddenBom(SyntaxErrorForbiddenBom)
+  | #nonNfcSource(SyntaxErrorNonNfcSource)
+  | #sourceTooLarge(SyntaxErrorSourceTooLarge)
+  | #nestingTooDeep(SyntaxErrorNestingTooDeep)
+  | #nonAssociativeOp(SyntaxErrorNonAssociativeOp)
+  | #mixedParSeqBool(SyntaxErrorMixedParSeqBool)
+  | #unterminatedString(SyntaxErrorUnterminatedString)
+  | #unterminatedBlockComment(SyntaxErrorUnterminatedBlockComment)
+  | #invalidStringIndent(SyntaxErrorInvalidStringIndent)
+  | #invalidEscape(SyntaxErrorInvalidEscape)
+  | #invalidNumber(SyntaxErrorInvalidNumber)
+  | #invalidInfix(SyntaxErrorInvalidInfix)
+  | #invalidAtom(SyntaxErrorInvalidAtom)
+  | #unclosedDelimiter(SyntaxErrorUnclosedDelimiter)
+  | #unexpectedToken(SyntaxErrorUnexpectedToken)
+  | #blockInHead(SyntaxErrorBlockInHead)
+  | #displayInBody(SyntaxErrorDisplayInBody)
+  | #mixedDisplayEntries(SyntaxErrorMixedDisplayEntries)
+  | #wildcardInInitial(SyntaxErrorWildcardInInitial)
+  | #localInitial(SyntaxErrorLocalInitial)
+  | #carryForwardOnKeyedInitial(SyntaxErrorCarryForwardOnKeyedInitial)
+  | #breakWithValue(SyntaxErrorBreakWithValue)
+  | #retiredLocalBinding(SyntaxErrorRetiredLocalBinding)
+  | #topLevelDotBinding(SyntaxErrorTopLevelDotBinding)
+  | #dotWildcard(SyntaxErrorDotWildcard)
+  | #redundantDotExposure(SyntaxErrorRedundantDotExposure)
+  | #emptyDotExposure(SyntaxErrorEmptyDotExposure)
+  | #leadingDotExpr(SyntaxErrorLeadingDotExpr)
+  | #dotOnStateUpdate(SyntaxErrorDotOnStateUpdate)
+  | #mixedIfBranchForm(SyntaxErrorMixedIfBranchForm)
+  | #ifThenMissingElse(SyntaxErrorIfThenMissingElse)
+  | #missingSemiBeforeDotBind(SyntaxErrorMissingSemiBeforeDotBind)
+  | #bareElse(SyntaxErrorBareElse)
+  | #halfNamedArrow(SyntaxErrorHalfNamedArrow);
+
+/// Returns the primary source span of a syntax error.
+///
+/// Mirrors `SyntaxError::span`.
+///
+/// ## Params
+/// - [e]: Error to inspect.
+///
+/// ## Returns
+/// The `span` field of the variant payload.
+syntax_error_span(e: SyntaxError) -> Span = match e {
+  #unexpectedChar(p) -> p.span,
+  #forbiddenBidiChar(p) -> p.span,
+  #forbiddenBom(p) -> p.span,
+  #nonNfcSource(p) -> p.span,
+  #sourceTooLarge(p) -> p.span,
+  #nestingTooDeep(p) -> p.span,
+  #nonAssociativeOp(p) -> p.span,
+  #mixedParSeqBool(p) -> p.span,
+  #unterminatedString(p) -> p.span,
+  #unterminatedBlockComment(p) -> p.span,
+  #invalidStringIndent(p) -> p.span,
+  #invalidEscape(p) -> p.span,
+  #invalidNumber(p) -> p.span,
+  #invalidInfix(p) -> p.span,
+  #invalidAtom(p) -> p.span,
+  #unclosedDelimiter(p) -> p.span,
+  #unexpectedToken(p) -> p.span,
+  #blockInHead(p) -> p.span,
+  #displayInBody(p) -> p.span,
+  #mixedDisplayEntries(p) -> p.span,
+  #wildcardInInitial(p) -> p.span,
+  #localInitial(p) -> p.span,
+  #carryForwardOnKeyedInitial(p) -> p.span,
+  #breakWithValue(p) -> p.span,
+  #retiredLocalBinding(p) -> p.span,
+  #topLevelDotBinding(p) -> p.span,
+  #dotWildcard(p) -> p.span,
+  #redundantDotExposure(p) -> p.span,
+  #emptyDotExposure(p) -> p.span,
+  #leadingDotExpr(p) -> p.span,
+  #dotOnStateUpdate(p) -> p.span,
+  #mixedIfBranchForm(p) -> p.span,
+  #ifThenMissingElse(p) -> p.span,
+  #missingSemiBeforeDotBind(p) -> p.span,
+  #bareElse(p) -> p.span,
+  #halfNamedArrow(p) -> p.span,
+};
+
+/// Renders the diagnostic message of a syntax error.
+///
+/// Mirrors the `thiserror`-derived `Display` impl of `SyntaxError`; the text is byte-identical.
+///
+/// ## Params
+/// - [e]: Error to render.
+///
+/// ## Returns
+/// One-line message without trailing newline.
+syntax_error_display(e: SyntaxError) -> Utf8String = match e {
+  #unexpectedChar(p) -> "unexpected character `" ++ format_diag_char(p.ch) ++ "`",
+  #forbiddenBidiChar(p) -> "forbidden bidirectional control character U+" ++ error_hex_upper4(p.ch),
+  #forbiddenBom(_) -> "forbidden leading UTF-8 byte order mark (U+FEFF)",
+  #nonNfcSource(_) -> "source text must be in Unicode Normalization Form C (NFC)",
+  #sourceTooLarge(p) -> "source file length "
+    ++ span_int_to_dec(p.len)
+    ++ " exceeds maximum supported size of 4294967295 bytes",
+  #nestingTooDeep(p) -> "syntax nesting depth exceeds maximum limit of " ++ span_int_to_dec(p.limit),
+  #nonAssociativeOp(p) -> "non-associative operator `" ++ p.op ++ "` cannot be chained without parentheses",
+  #mixedParSeqBool(p) -> "cannot mix `" ++ p.first_op ++ "` and `" ++ p.second_op ++ "` without parentheses",
+  #unterminatedString(_) -> "unterminated string literal",
+  #unterminatedBlockComment(_) -> "unterminated block comment",
+  #invalidStringIndent(p) -> "invalid triple-quoted string indentation: " ++ p.reason,
+  #invalidEscape(p) -> "invalid string escape: " ++ p.reason,
+  #invalidNumber(p) -> "invalid numeric literal: " ++ p.reason,
+  #invalidInfix(p) -> "invalid infix operator: " ++ p.reason,
+  #invalidAtom(_) -> "invalid atom literal",
+  #unclosedDelimiter(p) -> "unclosed `" ++ p.open ++ "`: expected matching `" ++ p.close ++ "`",
+  #unexpectedToken(p) -> "expected " ++ p.expected ++ ", found " ++ p.found,
+  #blockInHead(_) -> "block expression in condition/head position must be parenthesized",
+  #displayInBody(_) -> "display literal or bare lambda in body position must be parenthesized",
+  #mixedDisplayEntries(_) -> "cannot mix map `k -> v` entries and set elements in one display",
+  #wildcardInInitial(_) -> "wildcard `_` is not allowed in an `initial` target",
+  #localInitial(_) -> "`initial` declarations cannot be marked `local`",
+  #carryForwardOnKeyedInitial(_) -> "`with carryForward` is only valid on unkeyed `initial` statements",
+  #breakWithValue(_) -> "`break;` does not accept a value expression",
+  #retiredLocalBinding(_) -> "`local` is retired inside block bodies (bindings are local by default)",
+  #topLevelDotBinding(_) -> "leading `.` exposure is not permitted at unit top-level",
+  #dotWildcard(_) -> "wildcard `_` cannot be dot-exposed (`._`)",
+  #redundantDotExposure(_) -> "redundant inner `.` inside whole-group dot-exposed destructuring",
+  #emptyDotExposure(_) -> "whole-group dot exposure contains only wildcards",
+  #leadingDotExpr(_) -> "leading `.` is only valid on block-binding LHS targets, not expressions",
+  #dotOnStateUpdate(p) -> "leading `.` is not allowed on next-state update `"
+    ++ p.name
+    ++ "'` or frame boundary",
+  #mixedIfBranchForm(
+    _,
+  ) -> "cannot mix brace-less `then` and braced `{ ... }` branches in an `if..else` chain",
+  #ifThenMissingElse(_) -> "brace-less `if ... then` expression requires a matching `else` branch",
+  #missingSemiBeforeDotBind(
+    _,
+  ) -> "unexpected `=` after member access; missing `;` before dot-exposed binding",
+  #bareElse(_) -> "bare `else` failure handler requires an explicit pattern (`#atom ->` or `_ ->`)",
+  #halfNamedArrow(_) -> "arrow type parameters must be either all named or all unnamed",
+};
+
+/// Formats a non-negative integer as uppercase hexadecimal padded with zeros to at least four digits.
+///
+/// Mirrors the Rust format spec `{:04X}` used by `SyntaxError` and `format_diag_char`.
+///
+/// ## Params
+/// - [n]: Non-negative integer (a Unicode scalar value at all call sites).
+///
+/// ## Returns
+/// Uppercase hex digits, e.g. `"00AD"` for `0xAD` and `"1F600"` for `0x1F600`.
+error_hex_upper4(n: int) -> Utf8String {
+  digits = loop {
+    initial rem = n;
+    initial .rev: [int] = [];
+    while rem > 0 || rev.len < 4;
+    rev' = rev.push(bitAnd(rem, 15));
+    rem' = shr(rem, 4);
+  }.rev;
+  loop {
+    initial i = digits.len - 1;
+    initial .out = "";
+    while i >= 0;
+    v = bitAnd(digits[i] else #outOfBounds -> 0, 15);
+    out' = out ++ from_codepoint(if v < 10 then 48 + v else 55 + v);
+    i' = i - 1;
+  }.out
+}
+
+/// Returns `true` when a scalar must be shown as `U+HHHH` in diagnostics rather than printed raw.
+///
+/// Mirrors the `must_escape` predicate of `format_diag_char`: Unicode general category `Cc`
+/// (`char::is_control`), invisible or format characters, variation selectors, noncharacters, and the last two
+/// code points of every plane.
+///
+/// ## Params
+/// - [cp]: Unicode scalar value.
+///
+/// ## Returns
+/// `true` iff the scalar is escaped.
+error_diag_must_escape(cp: int) -> bool = cp <= 0x1F
+  || cp >= 0x7F && cp <= 0x9F
+  || cp == 0x00AD
+  || cp == 0x034F
+  || cp == 0x061C
+  || cp >= 0x115F && cp <= 0x1160
+  || cp >= 0x17B4 && cp <= 0x17B5
+  || cp >= 0x180B && cp <= 0x180F
+  || cp >= 0x200B && cp <= 0x200F
+  || cp >= 0x2028 && cp <= 0x202F
+  || cp >= 0x2060 && cp <= 0x206F
+  || cp == 0x3164
+  || cp >= 0xFE00 && cp <= 0xFE0F
+  || cp == 0xFEFF
+  || cp == 0xFFA0
+  || cp >= 0xFFF0 && cp <= 0xFFFF
+  || cp >= 0xFDD0 && cp <= 0xFDEF
+  || bitAnd(cp, 0xFFFF) >= 0xFFFE;
+
+/// Formats a character for display inside a diagnostic message.
+///
+/// Mirrors `format_diag_char`. Control, invisible, and noncharacter scalars are rendered as `U+HHHH` (at
+/// least four uppercase hex digits) so that the message stays readable; every other scalar is printed as
+/// itself.
+///
+/// ## Params
+/// - [ch]: Unicode scalar value of the character.
+///
+/// ## Returns
+/// Either `U+HHHH` text or the one-character string. A value outside the scalar range (which a Rust `char`
+/// cannot hold) is rendered as `U+HHHH`.
+format_diag_char(ch: int) -> Utf8String = if error_diag_must_escape(ch) {
+  "U+" ++ error_hex_upper4(ch)
+} else if ch >= 0 && ch <= 0xD7FF || ch >= 0xE000 && ch <= 0x10FFFF { from_codepoint(ch) } else {
+  "U+" ++ error_hex_upper4(ch)
+};

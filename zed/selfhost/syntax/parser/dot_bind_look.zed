@@ -1,0 +1,296 @@
+//! Token lookahead for dot-aware bindings, destructuring, and `AckPush`
+//! (`zed/selfhost/syntax/parser/dot_bind_look.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/dot_bind.rs
+//!
+//! Holds the `looks_like_*` predicates of `parser/dot_bind.rs` and their helpers `has_tuple_comma_at`,
+//! `destruct_tail_reaches_eq`, and `scan_type_to_eq`. Each predicate reads tokens only and never moves the
+//! cursor. A bracket group is skipped in `O(1)` through the precomputed matching-closer table, so each scan
+//! is linear in the number of tokens and groups it passes at the outer level.
+
+import syntax.parser.core.{Parser, is_dot_assign};
+
+import syntax.parser.core_cursor.{find_matching_paren};
+
+import syntax.parser.display_lookahead.{ScanStatus, kind_at, kind_at_ident, kind_at_is};
+
+import syntax.parser.hooks.{ParseHooks};
+
+/// Reports whether `'.'? '(' BindTarget ',' ... ')' (':' Type)? '='` (tuple destructuring) starts at [start].
+///
+/// Mirrors `Parser::looks_like_tuple_destruct_at`. The pattern needs a `,` after its first target. With a
+/// leading `.` (allowed only in `#dotAssign` mode) the `=` is not checked.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+/// - [start]: Token index to test.
+///
+/// ## Returns
+/// `true` iff the tokens at [start] form the head of a tuple destructuring.
+looks_like_tuple_destruct_at(p: Parser, h: ParseHooks, start: int) -> bool {
+  has_dot = kind_at_is(p, start, #dot);
+  if has_dot && !is_dot_assign(p) { false } else {
+    lparen = if has_dot then start + 1 else start;
+    if !kind_at_is(p, lparen, #lParen) || !has_tuple_comma_at(p, lparen) { false } else if has_dot {
+      true
+    } else {
+      // Without a leading `.`, the pattern must be followed by `=` or `: Type =`.
+      match find_matching_paren(p, lparen) { #none -> false, close -> destruct_tail_reaches_eq(p, close + 1) }
+    }
+  }
+}
+
+/// Reports whether the parenthesized group at [lparen] has a `,` right after its first target.
+///
+/// Mirrors `Parser::has_tuple_comma_at`. One optional `.` before the first target is skipped.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [lparen]: Index of the `(`.
+///
+/// ## Returns
+/// `true` iff a non-closing token follows the `(` (and optional `.`) and a `,` comes next.
+has_tuple_comma_at(p: Parser, lparen: int) -> bool {
+  first = if kind_at_is(p, lparen + 1, #dot) then lparen + 2 else lparen + 1;
+  // An empty group or the end of input cannot hold a target.
+  empty = match kind_at(p, first) { #none -> true, #rParen -> true, #eof -> true, _ -> false };
+  !empty && kind_at_is(p, first + 1, #comma)
+}
+
+/// Reports whether the tokens after a destructuring pattern reach its `=`.
+///
+/// Mirrors `Parser::destruct_tail_reaches_eq`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [pos]: Index of the token after the pattern's closer.
+///
+/// ## Returns
+/// `true` iff token [pos] is `=`, or is `:` followed by a type and `=`.
+destruct_tail_reaches_eq(p: Parser, pos: int) -> bool = match kind_at(p, pos) {
+  #eq -> true,
+  #colon -> scan_type_to_eq(p, pos + 1),
+  _ -> false,
+};
+
+/// Reports whether `'.'? '{' ... '}' (':' Type)? '='` (record destructuring) starts at [start].
+///
+/// Mirrors `Parser::looks_like_record_destruct_at`. With a leading `.` (allowed only in `#dotAssign` mode)
+/// the `{` alone decides.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+/// - [start]: Token index to test.
+///
+/// ## Returns
+/// `true` iff the tokens at [start] form the head of a record destructuring.
+looks_like_record_destruct_at(p: Parser, h: ParseHooks, start: int) -> bool {
+  has_dot = kind_at_is(p, start, #dot);
+  if has_dot && !is_dot_assign(p) { false } else {
+    lbrace = if has_dot then start + 1 else start;
+    if !kind_at_is(p, lbrace, #lBrace) { false } else if has_dot { true } else {
+      // Without a leading `.`, the braces must be followed by `=` or `: Type =`.
+      match find_matching_paren(p, lbrace) { #none -> false, close -> destruct_tail_reaches_eq(p, close + 1) }
+    }
+  }
+}
+
+/// Reports whether `[.]name = PushTarget ('[' ... ']')* '<-'` (an `AckPush`) starts at [start].
+///
+/// Mirrors `Parser::looks_like_ack_push_at`. A leading `.` is allowed only in `#dotAssign` mode.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record, passed to [looks_like_push_from].
+/// - [start]: Token index to test.
+///
+/// ## Returns
+/// `true` iff the tokens at [start] form the head of an `AckPush`.
+looks_like_ack_push_at(p: Parser, h: ParseHooks, start: int) -> bool {
+  has_dot = kind_at_is(p, start, #dot);
+  if has_dot && !is_dot_assign(p) { false } else {
+    i = if has_dot then start + 1 else start;
+    kind_at_ident(p, i) && kind_at_is(p, i + 1, #eq) && looks_like_push_from(p, h, i + 2)
+  }
+}
+
+/// Reports whether `PushTarget ('[' ... ']')* '<-'` starts at [start].
+///
+/// Mirrors `Parser::looks_like_push_from`. The push target is a name, then any `.name` steps, then at most
+/// one `::name`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+/// - [start]: Token index to test.
+///
+/// ## Returns
+/// `true` iff a push target and its index groups are followed by `<-`.
+looks_like_push_from(p: Parser, h: ParseHooks, start: int) -> bool {
+  if !kind_at_ident(p, start) { false } else {
+    // Skip the `.name` path steps.
+    i1 = loop {
+      initial .i: int = start + 1;
+      while kind_at_is(p, i, #dot) && kind_at_ident(p, i + 1);
+      i' = i + 2;
+    }.i;
+    i2 = if kind_at_is(p, i1, #colonColon) && kind_at_ident(p, i1 + 1) then i1 + 2 else i1;
+    // Skip the `[...]` index groups; an unmatched `[` ends the scan with `false`.
+    r = loop {
+      initial .i: int = i2;
+      initial .ok: bool = true;
+      while ok && kind_at_is(p, i, #lBracket);
+      close = find_matching_paren(p, i);
+      ok' = match close { #none -> false, _c -> true };
+      i' = match close { #none -> i, c -> c + 1 };
+    };
+    r.ok && kind_at_is(p, r.i, #leftArrow)
+  }
+}
+
+/// Reports whether `.name ('[' ... ']')+ '='` (an exposed indexed definition) starts at [start].
+///
+/// Mirrors `Parser::looks_like_dot_indexed_def_at`. Only `#dotAssign` mode has this form.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record; supplies `looks_like_indexed_def_at`.
+/// - [start]: Token index to test.
+///
+/// ## Returns
+/// `true` iff token [start] is `.` and an indexed definition follows.
+looks_like_dot_indexed_def_at(p: Parser, h: ParseHooks, start: int) -> bool {
+  looks_like_indexed_def_at = h.stmt.looks_like_indexed_def_at;
+  is_dot_assign(p) && kind_at_is(p, start, #dot) && looks_like_indexed_def_at(p, h, start + 1)
+}
+
+/// Reports whether token [idx] is a name or `_`.
+///
+/// Mirrors `matches!(kind, Some(TokenKind::Ident(_) | TokenKind::Underscore))` in
+/// `Parser::looks_like_dot_binding_at`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [idx]: Token index.
+///
+/// ## Returns
+/// `true` iff token [idx] is `#ident` or `#underscore`.
+is_bind_name_at(p: Parser, idx: int) -> bool = match kind_at(p, idx) {
+  #ident(_) -> true,
+  #underscore -> true,
+  _ -> false,
+};
+
+/// Reports whether a dot-aware plain or typed block binding starts at [start].
+///
+/// Mirrors `Parser::looks_like_dot_binding_at`. Only `#dotAssign` mode has this form: `[.]t = e`,
+/// `[.]t: T = e`, or `[.]t1, [.]t2, ... = e`, where each target is a name or `_`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept so the type matches the hook field).
+/// - [start]: Token index to test.
+///
+/// ## Returns
+/// `true` iff the tokens at [start] form the head of a dot-aware binding.
+looks_like_dot_binding_at(p: Parser, h: ParseHooks, start: int) -> bool {
+  first = if kind_at_is(p, start, #dot) then start + 1 else start;
+  if !is_dot_assign(p) || !is_bind_name_at(p, first) { false } else {
+    i = first + 1;
+    match kind_at(p, i) {
+      #eq -> true,
+      #colon -> scan_type_to_eq(p, i + 1),
+      #comma -> binding_list_reaches_eq(p, i),
+      _ -> false,
+    }
+  }
+}
+
+/// Reports whether a `, [.]t2, [.]t3 ...` target list starting at [comma] ends at `=`.
+///
+/// Mirrors the comma loop of `Parser::looks_like_dot_binding_at`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [comma]: Index of the `,` after the first target.
+///
+/// ## Returns
+/// `true` iff every item is a name or `_` and the list is followed by `=`.
+binding_list_reaches_eq(p: Parser, comma: int) -> bool {
+  r = loop {
+    initial .i: int = comma;
+    initial .ok: bool = true;
+    while ok && kind_at_is(p, i, #comma);
+    // Each item is an optional `.` and then a name or `_`.
+    k = if kind_at_is(p, i + 1, #dot) then i + 2 else i + 1;
+    ok' = is_bind_name_at(p, k);
+    i' = k + 1;
+  };
+  r.ok && kind_at_is(p, r.i, #eq)
+}
+
+/// Scans a type annotation from [start] and reports whether it ends at `=`.
+///
+/// Mirrors `Parser::scan_type_to_eq`. Bracket groups are skipped whole; `;`, a closer, or the end of input
+/// ends the scan with `false`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [start]: Index of the first token of the type.
+///
+/// ## Returns
+/// `true` iff an `=` is reached at the outer level.
+scan_type_to_eq(p: Parser, start: int) -> bool {
+  r = loop {
+    initial .j: int = start;
+    initial .st: ScanStatus = #cont;
+    while st == #cont;
+    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+    j2_st2 = scan_type_step(p, j);
+    (j2, st2) = j2_st2;
+    j' = j2;
+    st' = st2;
+  };
+  r.st == #yes
+}
+
+/// Performs one step of [scan_type_to_eq].
+///
+/// Mirrors one iteration of the loop of `Parser::scan_type_to_eq`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [j]: Index of the current token.
+///
+/// ## Returns
+/// The next index and the scan status.
+scan_type_step(p: Parser, j: int) -> (int, ScanStatus) = match kind_at(p, j) {
+  #none -> (j, #no),
+  #lParen -> scan_group_step(p, j),
+  #lBracket -> scan_group_step(p, j),
+  #lBrace -> scan_group_step(p, j),
+  #eq -> (j, #yes),
+  #semi -> (j, #no),
+  #rBrace -> (j, #no),
+  #rParen -> (j, #no),
+  #rBracket -> (j, #no),
+  #eof -> (j, #no),
+  _ -> (j + 1, #cont),
+};
+
+/// Skips the bracket group opened at [j] during [scan_type_to_eq].
+///
+/// Mirrors the `find_matching_paren` arm of `Parser::scan_type_to_eq`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [j]: Index of the opener.
+///
+/// ## Returns
+/// The index after the closer and `#cont`, or `#no` when the opener is unmatched.
+scan_group_step(p: Parser, j: int) -> (int, ScanStatus) = match find_matching_paren(p, j) {
+  #none -> (j, #no),
+  close -> (close + 1, #cont),
+};

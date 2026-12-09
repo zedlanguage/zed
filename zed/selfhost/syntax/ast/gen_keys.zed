@@ -1,0 +1,133 @@
+//! Index keys, boundary items and `initial` targets used by loop and indexed-definition statements.
+//!
+//! Mirrors: crates/zed-syntax/src/ast/gen.rs
+//!
+//! These are the node records of `gen.rs` that statements and declarations embed. The loop summary types and
+//! the loop analysis helpers of the same Rust file live in `syntax.ast.gen`, which needs the arena; keeping
+//! the records here lets the declaration types import them without an import cycle.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+/// Payload of `#bound` in [IndexKey]: a quantified key `name in iter`.
+///
+/// Mirrors `IndexKey::Bound`.
+///
+/// ## Fields
+/// - [name]: Bound index variable name.
+/// - [iter]: Domain or range expression.
+/// - [span]: Span covering `name in iter`.
+struct IndexKeyBound { name: SymId, iter: ExprId, span: Span }
+
+/// Payload of `#expr` in [IndexKey]: a point expression key (`0`, `-1`, `t - 2`).
+///
+/// Mirrors `IndexKey::Expr`.
+///
+/// ## Fields
+/// - [expr]: Key expression.
+/// - [span]: Span covering the key expression.
+struct IndexKeyExpr { expr: ExprId, span: Span }
+
+/// Index key inside `a[i in 0..<n]`, `a[-1]` or `walk::frames[i in -k..<-1].x`.
+///
+/// Mirrors `zed_syntax::IndexKey`.
+///
+/// ## Variants
+/// - `#bound`: Quantified key ([IndexKeyBound]).
+/// - `#expr`: Point expression key ([IndexKeyExpr]).
+type IndexKey = #bound(IndexKeyBound) | #expr(IndexKeyExpr);
+
+/// Returns the source span covering an index key.
+///
+/// Mirrors `IndexKey::span`.
+///
+/// ## Params
+/// - [key]: Index key.
+///
+/// ## Returns
+/// The span stored in either variant.
+index_key_span(key: IndexKey) -> Span = match key { #bound(b) -> b.span, #expr(e) -> e.span };
+
+/// Boundary clause item `name[k1][k2]... = value` attached to an indexed definition.
+///
+/// Mirrors `zed_syntax::BoundaryItem`.
+///
+/// ## Fields
+/// - [name]: Target family name.
+/// - [keys]: One or more bracketed index keys.
+/// - [value]: Boundary value expression.
+/// - [span]: Span covering the boundary item.
+struct BoundaryItem { name: SymId, keys: [IndexKey], value: ExprId, span: Span }
+
+/// Payload of `#typed` in [InitTarget]: a typed initializer `initial x: T = e;`.
+///
+/// Mirrors `InitTarget::Typed`.
+///
+/// ## Fields
+/// - [name]: Variable name.
+/// - [ty]: Declared type.
+struct InitTargetTyped { name: SymId, ty: TypeId }
+
+/// Payload of `#frameBoundary` in [InitTarget]: a negative-frame boundary `initial walk::frames[-2].p = -1;`.
+///
+/// Mirrors `InitTarget::FrameBoundary`.
+///
+/// ## Fields
+/// - [loop_name]: Enclosing loop binding name (for example `walk`).
+/// - [facet]: Facet name (canonically `frames`).
+/// - [keys]: One or more bracketed frame index keys.
+/// - [field]: Generation variable field name (for example `p`).
+struct InitTargetFrameBoundary { loop_name: SymId, facet: SymId, keys: [IndexKey], field: SymId }
+
+/// Payload of `#indexed` in [InitTarget]: an indexed boundary `initial a[0] = e;`.
+///
+/// Mirrors `InitTarget::Indexed`.
+///
+/// ## Fields
+/// - [name]: Target variable name.
+/// - [keys]: One or more bracketed index keys.
+struct InitTargetIndexed { name: SymId, keys: [IndexKey] }
+
+/// Target of an `initial` statement inside a `loop` body.
+///
+/// Mirrors `zed_syntax::InitTarget`.
+///
+/// ## Variants
+/// - `#typed`: Typed initializer ([InitTargetTyped]).
+/// - `#names`: One or more untyped names `initial x = e;` or `initial pos, vel = (p0, v0);`.
+/// - `#frameBoundary`: Negative-frame boundary ([InitTargetFrameBoundary]).
+/// - `#indexed`: Indexed boundary ([InitTargetIndexed]).
+type InitTarget = #typed(InitTargetTyped)
+  | #names([SymId])
+  | #frameBoundary(InitTargetFrameBoundary)
+  | #indexed(InitTargetIndexed);
+
+/// Returns `true` when an `initial` target is unkeyed and may carry `with carryForward`.
+///
+/// Mirrors `InitTarget::is_unkeyed`.
+///
+/// ## Params
+/// - [target]: Target to classify.
+///
+/// ## Returns
+/// `true` for `#typed` and `#names`.
+init_target_is_unkeyed(target: InitTarget) -> bool = match target {
+  #typed(_) -> true,
+  #names(_) -> true,
+  #frameBoundary(_) -> false,
+  #indexed(_) -> false,
+};
+
+/// Returns `true` when an `initial` target is keyed.
+///
+/// Mirrors `InitTarget::is_keyed`.
+///
+/// ## Params
+/// - [target]: Target to classify.
+///
+/// ## Returns
+/// `true` for `#frameBoundary` and `#indexed`.
+init_target_is_keyed(target: InitTarget) -> bool = !init_target_is_unkeyed(target);

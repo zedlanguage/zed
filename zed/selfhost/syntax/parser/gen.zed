@@ -1,0 +1,369 @@
+//! Generation `loop`, `while`/`until`/`break`, `*.` mutating calls, `with facet(...)` tails, and DotAssign
+//! loop frames (`zed/selfhost/syntax/parser/gen.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/gen.rs
+//!
+//! Third part of the port of `gen.rs`; `gen_index.zed` and `gen_initial.zed` hold the rest. In DotAssign mode
+//! every `loop` body runs inside a `LoopFrame` that records the `initial` names declared at the loop's block
+//! depth and the `.x'` updates waiting for that information; closing the loop reports each pending update
+//! whose name turned out to have an `initial`.
+
+import intern.interner.{SymId, interner_intern, interner_resolve};
+
+import span.types.{Span, span_new};
+
+import syntax.token.{Token};
+
+import syntax.error_payload.{SyntaxErrorBreakWithValue, SyntaxErrorDotOnStateUpdate, SyntaxErrorLocalInitial};
+
+import syntax.ast.{arena_alloc_expr, arena_alloc_stmt, arena_expr_span};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import syntax.ast.expr.{ExprLoop, ExprMutMethodCall, ExprWithFacet};
+
+import syntax.parser.core.{LoopFrame, Parser, is_dot_assign};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  error_unexpected,
+  expect,
+  expect_ident,
+  peek,
+  prev_span,
+  push_error,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.recover.{sync_to_block_start};
+
+import syntax.parser.gen_index.{expect_semi_or_sync};
+
+/// Parses `loop [t] { ... }` (`syntax.peg:236`).
+///
+/// Mirrors `Parser::parse_loop_expr`. Without a `{`, the error is reported only if the step variable did not
+/// already report one, and the parser resynchronizes to the next block start; if none is found, the body is
+/// an `#error` node.
+///
+/// ## Params
+/// - [p]: Parser state at `loop`.
+/// - [h]: Hook record supplying `parse_body_block`.
+///
+/// ## Returns
+/// The parser and the `#loop` expression.
+parse_loop_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  (p1, start_tok) = bump(p);
+  err_before = p1.errors.len;
+  (p2, step_var) = match peek(p1) {
+    #ident(sym) -> {
+      (q, _tok) = bump(p1);
+      (q, sym)
+    },
+    _ -> (p1, #none),
+  };
+  p3 = if at(p2, #lBrace) then p2 else loop_missing_brace(p2, err_before, step_var);
+  // The body is parsed inside a fresh loop frame unless recovery failed.
+  (p4, body) = if !at(p3, #lBrace) && p3.errors.len > err_before {
+    (a, id) = arena_alloc_expr(p3.arena, #error, current(p3).span);
+    (p3 with { arena = a }, id)
+  } else {
+    parse_body_block = h.expr.parse_body_block;
+    (q, b) = parse_body_block(push_loop_frame(p3), h, true);
+    (pop_and_finalize_loop_frame(q), b)
+  };
+  span = start_tok.span.merge(prev_span(p4));
+  (a, id) = arena_alloc_expr(p4.arena, #loop(ExprLoop(step_var:, body:)), span);
+  (p4 with { arena = a }, id)
+}
+
+/// Reports a missing `{` after `loop` and resynchronizes to the next block start.
+///
+/// Mirrors the `!self.at(TokenKind::LBrace)` branch of `Parser::parse_loop_expr`.
+///
+/// ## Params
+/// - [p]: Parser state where `{` was expected.
+/// - [err_before]: Error count after `loop` was consumed.
+/// - [step_var]: The step variable, or `#none`.
+///
+/// ## Returns
+/// The parser after resynchronization.
+loop_missing_brace(p: Parser, err_before: int, step_var: SymId | #none) -> Parser {
+  // Only the first error since `loop` is reported.
+  p1 = if p.errors.len != err_before { p } else {
+    expected = match step_var { #none -> "loop step variable or `{`", _sym -> "`{`" };
+    error_unexpected(p, expected, current(p))
+  };
+  sync_to_block_start(p1)
+}
+
+/// Parses a postfix `*.method(args...)` mutating call (`syntax.peg:172,180`).
+///
+/// Mirrors `Parser::parse_mut_method_suffix`. A missing argument list is reported and the call gets no
+/// arguments.
+///
+/// ## Params
+/// - [p]: Parser state at `*.`.
+/// - [h]: Hook record supplying `parse_call_args` and `attach_call_sort_dirs`.
+/// - [start]: Span where the receiver starts.
+/// - [receiver]: The receiver expression.
+///
+/// ## Returns
+/// The parser and the `#mutMethodCall` expression, or `#none` when the method name is missing.
+parse_mut_method_suffix(p: Parser, h: ParseHooks, start: Span, receiver: ExprId) -> (Parser, ExprId | #none) {
+  (p1, _star_dot) = bump(p);
+  (p2, ident) = expect_ident(p1, "method name after `*.`");
+  match ident {
+    #none -> (p2, #none),
+    (method, _method_span) -> {
+      (p3, args, sort_dirs) = if at(p2, #lParen) {
+        parse_call_args = h.expr.parse_call_args;
+        parse_call_args(p2, h)
+      } else { (error_unexpected(p2, "`(` argument list after `*.` method", current(p2)), [], []) };
+      span = start.merge(prev_span(p3));
+      (a, id) = arena_alloc_expr(
+        p3.arena,
+        #mutMethodCall(ExprMutMethodCall(receiver:, method:, args:)),
+        span,
+      );
+      attach_call_sort_dirs = h.expr.attach_call_sort_dirs;
+      (attach_call_sort_dirs(p3 with { arena = a }, h, id, sort_dirs), id)
+    },
+  }
+}
+
+/// Parses `base with facet(args...) Suffix*` (`syntax.peg:146`).
+///
+/// Mirrors `Parser::parse_with_facet_tail`. Callers check that `with`, a name, and `(` follow; a non-name
+/// facet token still gets the name `_`.
+///
+/// ## Params
+/// - [p]: Parser state at `with`.
+/// - [h]: Hook record supplying `parse_call_args`, `attach_call_sort_dirs`, and `parse_postfix_suffixes`.
+/// - [start]: Span where [base] starts.
+/// - [base]: The base expression.
+///
+/// ## Returns
+/// The parser and the expression after the facet and any further postfix suffixes.
+parse_with_facet_tail(p: Parser, h: ParseHooks, start: Span, base: ExprId) -> (Parser, ExprId) {
+  (p1, _with) = bump(p);
+  (p2, facet_tok) = bump(p1);
+  (p3, facet) = match facet_tok.kind {
+    #ident(sym) -> (p2, sym),
+    _ -> {
+      (it, sym) = interner_intern(p2.interner, "_");
+      (p2 with { interner = it }, sym)
+    },
+  };
+  parse_call_args = h.expr.parse_call_args;
+  (p4, args, sort_dirs) = parse_call_args(p3, h);
+  span = start.merge(prev_span(p4));
+  (a, with_expr) = arena_alloc_expr(p4.arena, #withFacet(ExprWithFacet(base:, facet:, args:)), span);
+  attach_call_sort_dirs = h.expr.attach_call_sort_dirs;
+  p5 = attach_call_sort_dirs(p4 with { arena = a }, h, with_expr, sort_dirs);
+  parse_postfix_suffixes = h.expr.parse_postfix_suffixes;
+  parse_postfix_suffixes(p5, h, start, with_expr)
+}
+
+/// Records `SyntaxError::LocalInitial` when `local` precedes `initial`.
+///
+/// Mirrors `Parser::emit_local_initial_error`. The fix deletes from `local` up to the current token.
+///
+/// ## Params
+/// - [p]: Parser state at `initial`.
+/// - [h]: Hook record (unused; kept for the hook type).
+/// - [local_span]: Span of the `local` keyword.
+///
+/// ## Returns
+/// The parser with the error recorded.
+emit_local_initial_error(p: Parser, h: ParseHooks, local_span: Span) -> Parser {
+  delete_span = span_new(local_span.file, local_span.start, current(p).span.start);
+  push_error(p, #localInitial(SyntaxErrorLocalInitial(span: local_span, delete_span:)))
+}
+
+/// Parses `while cond;` (`syntax.peg:43`).
+///
+/// Mirrors `Parser::parse_while_stmt`.
+///
+/// ## Params
+/// - [p]: Parser state at `while`.
+/// - [h]: Hook record supplying `parse_expr`.
+///
+/// ## Returns
+/// The parser and the `#while` statement.
+parse_while_stmt(p: Parser, h: ParseHooks) -> (Parser, StmtId) {
+  (p1, start_tok) = bump(p);
+  parse_expr = h.expr.parse_expr;
+  (p2, cond) = parse_expr(p1, h);
+  p3 = expect_semi_or_sync(p2);
+  (a, id) = arena_alloc_stmt(p3.arena, #while(cond), start_tok.span.merge(prev_span(p3)));
+  (p3 with { arena = a }, id)
+}
+
+/// Parses `until cond;` (`syntax.peg:44`).
+///
+/// Mirrors `Parser::parse_until_stmt`.
+///
+/// ## Params
+/// - [p]: Parser state at `until`.
+/// - [h]: Hook record supplying `parse_expr`.
+///
+/// ## Returns
+/// The parser and the `#until` statement.
+parse_until_stmt(p: Parser, h: ParseHooks) -> (Parser, StmtId) {
+  (p1, start_tok) = bump(p);
+  parse_expr = h.expr.parse_expr;
+  (p2, cond) = parse_expr(p1, h);
+  p3 = expect_semi_or_sync(p2);
+  (a, id) = arena_alloc_stmt(p3.arena, #until(cond), start_tok.span.merge(prev_span(p3)));
+  (p3 with { arena = a }, id)
+}
+
+/// Parses `break;`, rejecting `break expr;` with a deletion fix.
+///
+/// Mirrors `Parser::parse_break_stmt`. A value is parsed and reported unless the next token is `;`, `}`, or
+/// the end of input.
+///
+/// ## Params
+/// - [p]: Parser state at `break`.
+/// - [h]: Hook record supplying `parse_expr`.
+///
+/// ## Returns
+/// The parser and the `#break` statement.
+parse_break_stmt(p: Parser, h: ParseHooks) -> (Parser, StmtId) {
+  (p1, break_tok) = bump(p);
+  (p2, semi) = eat(p1, #semi);
+  // Without an immediate `;`, either a value follows or the `;` is missing.
+  p3 = match semi {
+    #none -> if !at(p2, #rBrace) && !at_eof(p2) { break_value_error(p2, h, break_tok) } else {
+      (q, _semi) = expect(p2, #semi);
+      q
+    },
+    _tok -> p2,
+  };
+  (a, id) = arena_alloc_stmt(p3.arena, #break, break_tok.span.merge(prev_span(p3)));
+  (p3 with { arena = a }, id)
+}
+
+/// Parses and reports the value of `break expr;`.
+///
+/// Mirrors the value branch of `Parser::parse_break_stmt`. The fix deletes from the end of `break` to the end
+/// of the value.
+///
+/// ## Params
+/// - [p]: Parser state at the value.
+/// - [h]: Hook record supplying `parse_expr`.
+/// - [break_tok]: The `break` token.
+///
+/// ## Returns
+/// The parser after the error and the `;` or its resync.
+break_value_error(p: Parser, h: ParseHooks, break_tok: Token) -> Parser {
+  parse_expr = h.expr.parse_expr;
+  (p1, val) = parse_expr(p, h);
+  expr_span = match arena_expr_span(p1.arena, val) { #none -> prev_span(p1), s -> s };
+  delete_span = span_new(break_tok.span.file, break_tok.span.end, expr_span.end);
+  p2 = push_error(p1, #breakWithValue(SyntaxErrorBreakWithValue(span: expr_span, delete_span:)));
+  expect_semi_or_sync(p2)
+}
+
+/// Pushes a loop frame for a `loop` body in DotAssign mode.
+///
+/// Mirrors `Parser::push_loop_frame`. The frame's depth is one more than the current block depth, the depth
+/// the body block will have.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser with the frame pushed, or unchanged outside DotAssign mode.
+push_loop_frame(p: Parser) -> Parser = if !is_dot_assign(p) then p else p with {
+  loop_frames = p.loop_frames.push(
+    LoopFrame(block_depth: p.in_block_depth + 1, inits: Map(), pending_primed_dots: []),
+  ),
+};
+
+/// Pops the innermost loop frame and reports its pending updates in DotAssign mode.
+///
+/// Mirrors `Parser::pop_and_finalize_loop_frame`.
+///
+/// ## Params
+/// - [p]: Parser state.
+///
+/// ## Returns
+/// The parser with the frame removed and its errors recorded.
+pop_and_finalize_loop_frame(p: Parser) -> Parser = if !is_dot_assign(
+  p,
+) then p else match p.loop_frames.pop() {
+  #empty -> p,
+  (rest, frame) -> finalize_loop_frame(p with { loop_frames = rest }, frame),
+};
+
+/// Reports each pending `.x'` update whose name has an `initial` in [frame].
+///
+/// Mirrors `Parser::finalize_loop_frame`. Updates are checked in the order they were queued; the error's fix
+/// points at the start of the `initial` name. Errors share one cursor position, so `push_error` keeps only
+/// the first of them, as in Rust.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [frame]: The popped frame.
+///
+/// ## Returns
+/// The parser with the errors recorded.
+finalize_loop_frame(p: Parser, frame: LoopFrame) -> Parser {
+  pending = frame.pending_primed_dots;
+  // One lookup per pending update.
+  loop i {
+    initial .q: Parser = p;
+    while i < pending.len;
+    q' = match pending[i] else #outOfBounds -> #none {
+      #none -> q,
+      (base_sym, dot_span, full_span) -> match frame.inits.get(base_sym.raw) else #notFound -> #none {
+        #none -> q,
+        init_sp -> {
+          name = match interner_resolve(q.interner, base_sym) { #none -> "_", text -> text };
+          init_name_start = span_new(init_sp.file, init_sp.start, init_sp.start);
+          push_error(
+            q,
+            #dotOnStateUpdate(
+              SyntaxErrorDotOnStateUpdate(dot_span:, name:, init_name_start:, span: full_span),
+            ),
+          )
+        },
+      },
+    };
+  }.q
+}
+
+/// Records the first `initial` of [sym] in the innermost loop frame.
+///
+/// Mirrors `Parser::record_loop_init`. Only an `initial` directly in the loop body, at the frame's block
+/// depth, is recorded; a later `initial` of the same name keeps the first span.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [h]: Hook record (unused; kept for the hook type).
+/// - [sym]: The initialized name.
+/// - [name_span]: Span of the name.
+///
+/// ## Returns
+/// The parser with the frame updated, or unchanged.
+record_loop_init(
+  p: Parser,
+  h: ParseHooks,
+  sym: SymId,
+  name_span: Span,
+) -> Parser = match p.loop_frames.pop() {
+  #empty -> p,
+  (rest, frame) -> if frame.block_depth != p.in_block_depth { p } else {
+    new_inits = match frame.inits.get(sym.raw) else #notFound -> #none {
+      #none -> frame.inits.set(sym.raw, name_span),
+      _first -> frame.inits,
+    };
+    p with { loop_frames = rest.push(frame with { inits = new_inits }) }
+  },
+};
