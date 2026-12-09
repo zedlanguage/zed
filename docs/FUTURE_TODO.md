@@ -56,6 +56,28 @@ Reference: [`h5i-dev/NoCompiler`](https://github.com/h5i-dev/NoCompiler) (see [`
    - Extend `MOp`'s `access` + `branch` trace with a 1-bit `#secret` independence check (PC- and address-independence plus DOIT/DIT/`Zkt` instruction whitelist) to close the gap `NoCompiler` leaves for constant-time code.
    - Pair fast compiled checks for development with strict kernel-only Lean reduction (`propext`, `Classical.choice`, `Quot.sound` only; banning `sorryAx` and `@[implemented_by]`/`@[extern]` inside checkers) alongside Zed's `lean --trust=0` and `zed.proof.v2 --replay-only`.
 
+### 2.1 x86-64 Real-Hardware Microarchitecture Tiers & ISA Gating (from Daniel Lemire)
+
+References:
+- Post: <https://x.com/lemire/status/2130648109193552007>
+- Full article: Daniel Lemire, *"The x86-64 levels do not match the hardware"* (December 9, 2026), <https://lemire.me/blog/2026/12/09/the-x86-64-levels-do-not-match-the-hardware/>
+
+Concrete fixes to apply in Zed's CPU-tier registry (`crates/zed-zir/src/{intrinsics.rs, intrinsics_tiers.rs}`, `crates/zed-rt/src/cpu_features.rs`), SIMD/quantized lowering (`R7-02b`), and pure-Zed native backend (`R9-02c/pure-zed-be`):
+
+1. **Replace plain `v3` / `SHA`-bundled `X86_CRYPTO` with `v2+` and `v3+`:**
+   - Standard psABI `x86-64-v3` (and Zed's current `cpu_feat::X86_V3`) omits `PCLMULQDQ` and `AES`, even though Haswell-class (`v3`, 2013+) and AMD Bulldozer+ processors ship `pclmulqdq` (Westmere 2010+) and almost all ship `aesenc`. `pclmulqdq` is critical outside crypto for prefix-XOR string/quote masking in SIMD JSON/CSV/UTF-8 scanners (`simdjson` style) and fast CRC32.
+   - Zed's current `cpu_feat::X86_CRYPTO` (`X86_V3 | AES | SHA | PCLMULQDQ`) additionally bundles `SHA` (`sha256rnds2`), locking out 7 generations of Intel CPUs (Haswell through Comet Lake) that have `PCLMULQDQ`/`AES` without SHA-NI.
+   - **Action:** Define **`v2+`** (`v2 + PCLMULQDQ + AES`, Westmere 2010+) and **`v3+`** (`v3 + PCLMULQDQ + AES`, Haswell 2013+); decouple `SHA` into an independent capability bit required only by `crypto.sha256`; and adopt `v3+` as the default AVX2 tier in `--cpu-tiers=multi`.
+2. **Gate 512-bit SIMD on **`v4+`** (Ice Lake / Zen 4 / Zen 5), never bare `AVX512F` / Skylake-X `v4`:**
+   - Standard psABI `x86-64-v4` (`AVX-512 F/BW/CD/DQ/VL`) includes Skylake-X / Cascade Lake / Cooper Lake (2017), which suffer persistent core-frequency downclocking on heavy 512-bit instructions (causing whole-program slowdowns; GCC/LLVM default to 256-bit vectors when tuning for `skylake-avx512`, and `simdjson` skips AVX-512 there in favor of `haswell` AVX2).
+   - Zed's current `cpu_feat::X86_V4` only requires `AVX512F` and lacks feature bits for the Ice Lake / Zen 4 / Zen 5 extensions that actually make 512-bit lowering a clear win.
+   - **Action:** Add explicit `cpu_feat` bits for `AVX512BW`, `AVX512CD`, `AVX512DQ`, `AVX512VL`, `AVX512VBMI` (`vpermb` for `quant_simd` `i2`/`i4`/`t1_58` LUTs), `AVX512VBMI2` (`vpcompressb`/`vpexpandb` byte/word stream compaction), `AVX512BITALG`, `AVX512VPOPCNTDQ` (vector popcount for `i1` XNOR-popcnt & bitsets), `AVX512VNNI` (`vpdpbusd` int8 dot products), `AVX512IFMA`, `GFNI` (`vgf2p8affineqb` 8×8 GF(2) bit-matrix multiply for `BitSwizzleAffine`/base64/UTF-8), `VAES`, and `VPCLMULQDQ`.
+   - Define **`v4+`** (`v4 [F+BW+CD+DQ+VL] + VBMI + VBMI2 + BITALG + VPOPCNTDQ + VNNI + IFMA + GFNI + VAES + VPCLMULQDQ + PCLMULQDQ + AES`) as the sole 512-bit auto-vectorization and `--cpu-tiers=multi` (`baseline,v3+,v4+`) dispatch target, leaving Skylake-X/Cascade Lake running `v3+` at full clock speed.
+3. **Decouple EVEX 128/256-bit (`AVX512VL`) from 512-bit lane width:**
+   - In `pure-zed-be`, allow masked/EVEX 128-bit and 256-bit vector lowering (`AVX512VL`) independently from 512-bit ZMM emission so predicated tails avoid 512-bit frequency-license transitions on older Intel parts.
+4. **Fix `SSSE3` (`pshufb`) capability bit accuracy:**
+   - Add an explicit `cpu_feat::SSSE3` bit in `crates/zed-zir/src/intrinsics.rs` (where `pshufb` is currently commented under `SSE41`) so `v2+` and `quant_simd` `PSHUFB` LUT lowering check the exact ISA bit.
+
 ---
 
 ## 3. Software to Port to Zed
