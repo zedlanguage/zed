@@ -1,0 +1,255 @@
+//! Mirrors: crates/zed-rt/src/heartbeat_deque.rs
+
+import ds.id.{fill_ints};
+
+/// Minimum allowed circular-buffer capacity for a Chase-Lev deque (`4`).
+///
+/// ## Returns
+/// Constant `4`.
+min_deque_capacity() -> int = 4;
+
+/// Result of a thief [raw_work_deque_steal] attempt.
+///
+/// ## Variants
+/// - [#empty]: Target deque had no elements.
+/// - [#success]: Successfully stole one item from the FIFO top.
+/// - [#retry]: Lost a race against another thief or owner; caller retries.
+type Steal = #empty | #success(int) | #retry;
+
+/// Structured error payload for Chase-Lev deque construction or growth.
+///
+/// ## Fields
+/// - [kind]: `1`=InvalidCapacity, `2`=Full.
+/// - [initial_cap]: Requested initial capacity (`kind = 1`).
+/// - [max_cap]: Requested max capacity (`kind = 1`).
+/// - [capacity]: Configured upper capacity bound (`kind = 2`).
+struct DequeErr { kind: int, initial_cap: int, max_cap: int, capacity: int }
+
+/// Failure atom type carrying [DequeErr].
+///
+/// ## Variants
+/// - [#dequeErr]: Deque validation or full-capacity failure.
+type DequeError = #dequeErr(DequeErr);
+
+/// Returns a zeroed placeholder [DequeErr].
+///
+/// ## Returns
+/// Zeroed [DequeErr].
+empty_deque_err() -> DequeErr = DequeErr(kind: 0, initial_cap: 0, max_cap: 0, capacity: 0);
+
+/// Constructs `DequeError::InvalidCapacity` (`kind = 1`).
+///
+/// ## Params
+/// - [initial_cap]: Requested initial capacity.
+/// - [max_cap]: Requested maximum capacity.
+///
+/// ## Returns
+/// Tagged [#dequeErr].
+deque_err_invalid_capacity(initial_cap: int, max_cap: int) -> DequeError = #dequeErr(
+  DequeErr(kind: 1, initial_cap:, max_cap:, capacity: 0),
+);
+
+/// Constructs `DequeError::Full` (`kind = 2`).
+///
+/// ## Params
+/// - [capacity]: Maximum capacity reached.
+///
+/// ## Returns
+/// Tagged [#dequeErr].
+deque_err_full(capacity: int) -> DequeError = #dequeErr(
+  DequeErr(kind: 2, initial_cap: 0, max_cap: 0, capacity:),
+);
+
+/// Returns `true` iff positive integer [n] is an exact power of two.
+///
+/// ## Params
+/// - [n]: Integer to test.
+///
+/// ## Returns
+/// Power-of-two predicate.
+is_power_of_two(n: int) -> bool = n > 0 && bitAnd(n, n - 1) == 0;
+
+/// Immutable-capacity power-of-two circular ring buffer of non-zero item handles (`0` = empty).
+///
+/// ## Fields
+/// - [slots]: Fixed power-of-two handle array (`0` = null/unoccupied).
+/// - [mask]: Bitmask `slots.len - 1`.
+struct RingBuf { slots: [int], mask: int }
+
+/// Allocates a zero-initialized [RingBuf] of power-of-two capacity [cap].
+///
+/// ## Params
+/// - [cap]: Power-of-two slot count (`>= 4`).
+///
+/// ## Returns
+/// Fresh [RingBuf].
+ring_buf_new(cap: int) -> RingBuf {
+  slots = fill_ints(cap, 0);
+  RingBuf(slots:, mask: cap - 1)
+}
+
+/// Returns the slot capacity of [buf].
+///
+/// ## Params
+/// - [buf]: Ring buffer.
+///
+/// ## Returns
+/// Capacity.
+ring_buf_cap(buf: RingBuf) -> int = buf.slots.len;
+
+/// Maps wrapping index [idx] into `[0, cap - 1]` via power-of-two bitmask.
+///
+/// ## Params
+/// - [buf]: Target ring buffer.
+/// - [idx]: Signed logical index.
+///
+/// ## Returns
+/// Physical slot index.
+ring_buf_slot_idx(buf: RingBuf, idx: int) -> int = bitAnd(idx, buf.mask);
+
+/// Reads the slot handle at logical index [idx] in [buf].
+///
+/// ## Params
+/// - [buf]: Source ring buffer.
+/// - [idx]: Logical index.
+///
+/// ## Returns
+/// Stored handle (`0` = null).
+ring_buf_load(buf: RingBuf, idx: int) -> int = buf.slots[ring_buf_slot_idx(buf, idx)] else #outOfBounds -> 0;
+
+/// Writes [val] into logical index [idx] in [buf].
+///
+/// ## Params
+/// - [buf]: Owned ring buffer.
+/// - [idx]: Logical index.
+/// - [val]: Non-zero item handle (or `0`).
+///
+/// ## Returns
+/// Updated [RingBuf].
+ring_buf_store(buf: RingBuf, idx: int, val: int) -> RingBuf {
+  pos = ring_buf_slot_idx(buf, idx);
+  buf with { slots = buf.slots.set(pos, val) else #outOfBounds -> [] }
+}
+
+/// Shared Chase-Lev work-stealing deque core retaining retired growth buffers until drop.
+///
+/// ## Fields
+/// - [top]: FIFO thief index (monotonically incremented by thieves or last-item owner).
+/// - [bottom]: LIFO owner index.
+/// - [active_idx]: Index of the currently active [RingBuf] inside [buffers].
+/// - [max_cap]: Configured upper power-of-two capacity ceiling.
+/// - [buffers]: History of allocated [RingBuf]s (current at `active_idx` plus retired buffers).
+struct RawWorkDeque { top: int, bottom: int, active_idx: int, max_cap: int, buffers: [RingBuf] }
+
+/// Constructs a validated Chase-Lev [RawWorkDeque] with capacities `[initial_cap, max_cap]`.
+///
+/// ## Params
+/// - [initial_cap]: Initial power-of-two capacity (`>= 4`).
+/// - [max_cap]: Upper power-of-two capacity (`>= initial_cap`).
+///
+/// ## Returns
+/// Validated [RawWorkDeque], or [#dequeErr] (`InvalidCapacity`).
+raw_work_deque_new(initial_cap: int, max_cap: int) -> RawWorkDeque | DequeError = if initial_cap
+  < min_deque_capacity()
+  || !is_power_of_two(initial_cap)
+  || !is_power_of_two(max_cap)
+  || max_cap > 1048576
+  || initial_cap > max_cap { deque_err_invalid_capacity(initial_cap, max_cap) } else {
+  RawWorkDeque(top: 0, bottom: 0, active_idx: 0, max_cap:, buffers: [ring_buf_new(initial_cap)])
+};
+
+/// Doubles [dq]'s active ring buffer up to `max_cap`, copying live `[top..bottom)` items.
+///
+/// ## Params
+/// - [dq]: Owned [RawWorkDeque].
+///
+/// ## Returns
+/// Grown [RawWorkDeque], or [#dequeErr] (`Full`).
+local raw_work_deque_grow(dq: RawWorkDeque) -> RawWorkDeque | DequeError {
+  old_buf = dq.buffers[dq.active_idx] else #outOfBounds -> ring_buf_new(min_deque_capacity());
+  old_cap = ring_buf_cap(old_buf);
+  if old_cap >= dq.max_cap { deque_err_full(dq.max_cap) } else {
+    doubled = old_cap * 2;
+    next_cap = if doubled > dq.max_cap then dq.max_cap else doubled;
+    // Copy every live item in `[top..bottom)` into the fresh larger ring buffer.
+    copied = loop {
+      initial idx = dq.top;
+      initial .nb = ring_buf_new(next_cap);
+      while idx < dq.bottom;
+      nb' = ring_buf_store(nb, idx, ring_buf_load(old_buf, idx));
+      idx' = idx + 1;
+    }.nb;
+    next_idx = dq.buffers.len;
+    dq with { active_idx = next_idx, buffers = dq.buffers.push(copied) }
+  }
+}
+
+/// Pushes non-zero handle [item] onto the owner's LIFO bottom in `O(1)` amortized time.
+///
+/// ## Params
+/// - [dq]: Owned [RawWorkDeque].
+/// - [item]: Non-zero handle/value to enqueue.
+///
+/// ## Returns
+/// Updated [RawWorkDeque], or [#dequeErr] (`Full`).
+raw_work_deque_push(dq: RawWorkDeque, item: int) -> RawWorkDeque | DequeError {
+  cur_buf = dq.buffers[dq.active_idx] else #outOfBounds -> ring_buf_new(min_deque_capacity());
+  need_grow = dq.bottom - dq.top >= ring_buf_cap(cur_buf);
+  dq1 = if need_grow { match raw_work_deque_grow(dq) { #dequeErr(e) -> #dequeErr(e), grown -> grown } } else {
+    dq
+  };
+  match dq1 {
+    #dequeErr(e) -> #dequeErr(e),
+    ready -> {
+      buf = ready.buffers[ready.active_idx] else #outOfBounds -> ring_buf_new(min_deque_capacity());
+      buf1 = ring_buf_store(buf, ready.bottom, item);
+      bufs1 = ready.buffers.set(ready.active_idx, buf1) else #outOfBounds -> [];
+      ready with { bottom = ready.bottom + 1, buffers = bufs1 }
+    },
+  }
+}
+
+/// Pops the most recently pushed item from the owner's LIFO bottom in `O(1)` time.
+///
+/// Mirrors the exact Chase-Lev `diff < 0` / `diff == 0` / `diff > 0` index transitions.
+///
+/// ## Params
+/// - [dq]: Owned [RawWorkDeque].
+///
+/// ## Returns
+/// Pair `(updated_deque, item | #none)`.
+raw_work_deque_pop(dq: RawWorkDeque) -> (RawWorkDeque, int | #none) {
+  b = dq.bottom - 1;
+  t = dq.top;
+  diff = b - t;
+  if diff < 0 {
+    // Deque was empty: restore `bottom` to `t`.
+    (dq with { bottom = b + 1 }, #none)
+  } else {
+    buf = dq.buffers[dq.active_idx] else #outOfBounds -> ring_buf_new(min_deque_capacity());
+    raw = ring_buf_load(buf, b);
+    if diff > 0 { if raw == 0 then (dq with { bottom = b }, #none) else (dq with { bottom = b }, raw) } else {
+      // Last element: advance both `top` and `bottom` to `t + 1` matching CAS win.
+      dq1 = dq with { top = t + 1, bottom = b + 1 };
+      if raw == 0 then (dq1, #none) else (dq1, raw)
+    }
+  }
+}
+
+/// Steals the oldest element from the FIFO top in `O(1)` time.
+///
+/// ## Params
+/// - [dq]: Owned [RawWorkDeque].
+///
+/// ## Returns
+/// Pair `(updated_deque, Steal)`.
+raw_work_deque_steal(dq: RawWorkDeque) -> (RawWorkDeque, Steal) {
+  t = dq.top;
+  b = dq.bottom;
+  if b - t <= 0 { (dq, #empty) } else {
+    buf = dq.buffers[dq.active_idx] else #outOfBounds -> ring_buf_new(min_deque_capacity());
+    raw = ring_buf_load(buf, t);
+    dq1 = dq with { top = t + 1 };
+    if raw == 0 then (dq1, #empty) else (dq1, #success(raw))
+  }
+}

@@ -1,0 +1,261 @@
+//! Mirrors: crates/zed-rt/src/zset_ops.rs
+
+import rt.word.{Word};
+
+import rt.word_atoms.{Ord};
+
+import rt.zset_order.{word_cmp_default};
+
+import rt.zset_types.{
+  ZBatch,
+  ZEntry,
+  ZSetError,
+  checked_add_i64,
+  checked_mul_i64,
+  checked_neg_i64,
+  checked_sub_i64,
+  zbatch_empty,
+  zentry_at,
+  zentry_cmp,
+  zset_err_weight_overflow,
+};
+
+/// Returns additive inverse `-b` (`weight -> -weight`) with checked `i64` negation.
+///
+/// ## Params
+/// - [b]: Input canonical batch.
+///
+/// ## Returns
+/// Negated [ZBatch], or [ZSetError] on `i64::MIN` overflow.
+zbatch_negate(b: ZBatch) -> ZBatch | ZSetError {
+  res = loop i {
+    initial .out: [ZEntry] = [];
+    initial .failed = false;
+    while i < b.entries.len && !failed;
+    e = zentry_at(b.entries, i);
+    match checked_neg_i64(e.weight) {
+      #zsetErr(_) -> {
+        failed' = true;
+      },
+      nw -> {
+        out' = out.push(e with { weight = nw });
+      },
+    };
+  };
+  if res.failed then zset_err_weight_overflow() else ZBatch(entries: res.out)
+}
+
+/// Pushes [entry] onto [out], negating its weight when [subtract] is `true`.
+///
+/// ## Params
+/// - [out]: Output entry accumulator.
+/// - [entry]: Right-hand side entry.
+/// - [subtract]: Whether to negate weight.
+///
+/// ## Returns
+/// Updated array or [ZSetError] on overflow.
+local push_rhs_entry(out: [ZEntry], entry: ZEntry, subtract: bool) -> [ZEntry] | ZSetError = if !subtract {
+  out.push(entry)
+} else {
+  match checked_neg_i64(entry.weight) {
+    #zsetErr(e) -> #zsetErr(e),
+    nw -> out.push(entry with { weight = nw }),
+  }
+};
+
+/// Merges sorted arrays [a] and [b] (`a + b` or `a - b`) in `O(|a| + |b|)` eliminating zeros.
+///
+/// ## Params
+/// - [a]: Left canonical entries.
+/// - [b]: Right canonical entries.
+/// - [subtract]: `true` for `a - b`, `false` for `a + b`.
+/// - [cmp_k]: Key comparator.
+/// - [cmp_v]: Value comparator.
+///
+/// ## Returns
+/// Canonical merged [ZBatch], or [ZSetError] on weight overflow.
+local merge_batches(
+  a: [ZEntry],
+  b: [ZEntry],
+  subtract: bool,
+  cmp_k: (Word, Word) -> Ord,
+  cmp_v: (Word, Word) -> Ord,
+) -> ZBatch | ZSetError {
+  res = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [ZEntry] = [];
+    initial .failed = false;
+    while (i < a.len || j < b.len) && !failed;
+    if i < a.len && j < b.len {
+      ea = zentry_at(a, i);
+      eb = zentry_at(b, j);
+      c = zentry_cmp(ea, eb, cmp_k, cmp_v);
+      if c == #lt {
+        out' = out.push(ea);
+        i' = i + 1;
+      } else if c == #gt {
+        match push_rhs_entry(out, eb, subtract) {
+          #zsetErr(_) -> {
+            failed' = true;
+          },
+          o2 -> {
+            out' = o2;
+            j' = j + 1;
+          },
+        };
+      } else {
+        sum_res = if subtract then checked_sub_i64(ea.weight, eb.weight) else checked_add_i64(
+          ea.weight,
+          eb.weight,
+        );
+        match sum_res {
+          #zsetErr(_) -> {
+            failed' = true;
+          },
+          s -> {
+            out' = if s == 0 then out else out.push(ea with { weight = s });
+            i' = i + 1;
+            j' = j + 1;
+          },
+        };
+      };
+    } else if i < a.len {
+      out' = out.push(zentry_at(a, i));
+      i' = i + 1;
+    } else {
+      match push_rhs_entry(out, zentry_at(b, j), subtract) {
+        #zsetErr(_) -> {
+          failed' = true;
+        },
+        o2 -> {
+          out' = o2;
+          j' = j + 1;
+        },
+      };
+    };
+  };
+  if res.failed then zset_err_weight_overflow() else ZBatch(entries: res.out)
+}
+
+/// Adds two Z-set deltas (`lhs + rhs`) in `O(|lhs| + |rhs|)` with custom comparators.
+///
+/// ## Params
+/// - [lhs]: Left batch.
+/// - [rhs]: Right batch.
+/// - [cmp_k]: Key comparator.
+/// - [cmp_v]: Value comparator.
+///
+/// ## Returns
+/// Sum [ZBatch], or [ZSetError].
+zbatch_add_by(lhs: ZBatch, rhs: ZBatch, cmp_k: (Word, Word) -> Ord, cmp_v: (Word, Word) -> Ord) -> ZBatch
+  | ZSetError = merge_batches(lhs.entries, rhs.entries, false, cmp_k, cmp_v);
+
+/// Adds two Z-set deltas using [word_cmp_default].
+///
+/// ## Params
+/// - [lhs]: Left batch.
+/// - [rhs]: Right batch.
+///
+/// ## Returns
+/// Sum [ZBatch], or [ZSetError].
+zbatch_add(lhs: ZBatch, rhs: ZBatch) -> ZBatch | ZSetError = zbatch_add_by(
+  lhs,
+  rhs,
+  word_cmp_default,
+  word_cmp_default,
+);
+
+/// Subtracts two Z-set deltas (`lhs - rhs`) in `O(|lhs| + |rhs|)` with custom comparators.
+///
+/// ## Params
+/// - [lhs]: Minuend batch.
+/// - [rhs]: Subtrahend batch.
+/// - [cmp_k]: Key comparator.
+/// - [cmp_v]: Value comparator.
+///
+/// ## Returns
+/// Difference [ZBatch], or [ZSetError].
+zbatch_sub_by(lhs: ZBatch, rhs: ZBatch, cmp_k: (Word, Word) -> Ord, cmp_v: (Word, Word) -> Ord) -> ZBatch
+  | ZSetError = merge_batches(lhs.entries, rhs.entries, true, cmp_k, cmp_v);
+
+/// Subtracts two Z-set deltas using [word_cmp_default].
+///
+/// ## Params
+/// - [lhs]: Minuend batch.
+/// - [rhs]: Subtrahend batch.
+///
+/// ## Returns
+/// Difference [ZBatch], or [ZSetError].
+zbatch_sub(lhs: ZBatch, rhs: ZBatch) -> ZBatch | ZSetError = zbatch_sub_by(
+  lhs,
+  rhs,
+  word_cmp_default,
+  word_cmp_default,
+);
+
+/// Scales every weight of [b] by [factor] using checked `i64` multiplication.
+///
+/// ## Params
+/// - [b]: Input batch.
+/// - [factor]: Scalar multiplier (`0` returns empty immediately).
+///
+/// ## Returns
+/// Scaled [ZBatch], or [ZSetError] on overflow.
+zbatch_scale(b: ZBatch, factor: int) -> ZBatch | ZSetError = if factor == 0 || b.entries.len == 0 {
+  zbatch_empty()
+} else {
+  res = loop i {
+    initial .out: [ZEntry] = [];
+    initial .failed = false;
+    while i < b.entries.len && !failed;
+    e = zentry_at(b.entries, i);
+    match checked_mul_i64(e.weight, factor) {
+      #zsetErr(_) -> {
+        failed' = true;
+      },
+      sw -> {
+        out' = out.push(e with { weight = sw });
+      },
+    };
+  };
+  if res.failed then zset_err_weight_overflow() else ZBatch(entries: res.out)
+};
+
+/// Retains only entries of [b] with strictly positive weight (`w > 0`).
+///
+/// ## Params
+/// - [b]: Input batch.
+///
+/// ## Returns
+/// Positive-part [ZBatch].
+zbatch_positive_part(b: ZBatch) -> ZBatch {
+  out = loop i {
+    initial .acc: [ZEntry] = [];
+    while i < b.entries.len;
+    e = zentry_at(b.entries, i);
+    if e.weight > 0 {
+      acc' = acc.push(e);
+    };
+  }.acc;
+  ZBatch(entries: out)
+}
+
+/// Projects [b] onto set semantics (`w > 0 -> +1`, `w <= 0 -> 0`) in `O(|b|)`.
+///
+/// ## Params
+/// - [b]: Input batch.
+///
+/// ## Returns
+/// Distinct [ZBatch].
+zbatch_distinct_batch(b: ZBatch) -> ZBatch {
+  out = loop i {
+    initial .acc: [ZEntry] = [];
+    while i < b.entries.len;
+    e = zentry_at(b.entries, i);
+    if e.weight > 0 {
+      acc' = acc.push(e with { weight = 1 });
+    };
+  }.acc;
+  ZBatch(entries: out)
+}

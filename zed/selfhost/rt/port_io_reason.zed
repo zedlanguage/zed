@@ -1,0 +1,59 @@
+//! Mirrors: crates/zed-rt/src/port_io_reason.rs
+
+/// Canonical closed 17-variant I/O failure reason.
+///
+/// Exactly five variants ([#busy], [#limit], [#refused], [#unreachable], [#lost]) are transiently retryable;
+/// `EINTR` is retried inside the OS layer and absent here.
+///
+/// ## Variants
+/// - [#notFound]: Target file, directory, or resource does not exist.
+/// - [#notAFile]: Operation expected a regular file (`EISDIR`).
+/// - [#notADirectory]: Path prefix component is not a directory (`ENOTDIR`).
+/// - [#denied]: Operating system denied access or write permission.
+/// - [#exists]: Target already exists or directory is non-empty.
+/// - [#busy]: Resource is transiently busy (retryable).
+/// - [#noSpace]: Storage device or quota has no free space.
+/// - [#limit]: File-descriptor or OS resource limit reached (retryable).
+/// - [#tooLarge]: File or datagram exceeds OS size limits.
+/// - [#badName]: Filename or path contains illegal characters or exceeds name limit.
+/// - [#notExecutable]: File is not a valid executable.
+/// - [#refused]: Remote peer refused the connection (retryable).
+/// - [#unreachable]: Remote host or network is unreachable (retryable).
+/// - [#lost]: Connection or pipe was reset or broken mid-operation (retryable).
+/// - [#deviceError]: Hardware or underlying block/device I/O failure.
+/// - [#unsupported]: Operation is unsupported on this OS or filesystem.
+/// - [#other]: Unclassified OS error carrying its platform error code.
+type IoReason = #notFound
+  | #notAFile
+  | #notADirectory
+  | #denied
+  | #exists
+  | #busy
+  | #noSpace
+  | #limit
+  | #tooLarge
+  | #badName
+  | #notExecutable
+  | #refused
+  | #unreachable
+  | #lost
+  | #deviceError
+  | #unsupported
+  | #other(int);
+
+/// Returns `true` iff [r] belongs to the closed retryable subset
+/// `{#busy, #limit, #refused, #unreachable, #lost}`.
+///
+/// ## Params
+/// - [r]: Classified [IoReason].
+///
+/// ## Returns
+/// `true` iff automatic retry is allowed for [r].
+io_reason_is_retryable(r: IoReason) -> bool = match r {
+  #busy -> true,
+  #limit -> true,
+  #refused -> true,
+  #unreachable -> true,
+  #lost -> true,
+  _ -> false,
+};

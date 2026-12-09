@@ -1,0 +1,39 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_dec_rc, heap_live_objects, heap_new};
+
+import rt.pmap.{heap_alloc_pmap_empty, heap_insert_at_path, heap_pmap_entries};
+
+import rt.pmap_node.{heap_wrapper_write_root};
+
+import rt.pmap_query.{AvlPathResult};
+
+import rt.word.{word_int, word_unit};
+
+/// Exercises the mutation phase on an empty map and then its unique one-node replacement path.
+probe_map_insert(key: int) -> [int] = match heap_alloc_pmap_empty(heap_new()) {
+  #rtErr(e) -> [-1, e.kind],
+  (a, m) -> {
+    empty = AvlPathResult(path: [], unique_prefix: 0, found_addr: 0);
+    match heap_insert_at_path(a, m.payload, word_unit(), word_int(key), word_int(3), true, empty) {
+      #rtErr(e) -> [-2, e.kind],
+      (b, root) -> {
+        c = heap_wrapper_write_root(b, m.payload, root);
+        found = empty with { found_addr = root.payload };
+        match heap_insert_at_path(c, m.payload, root, word_int(key), word_int(7), true, found) {
+          #rtErr(e) -> [-3, e.kind],
+          (d, _) -> match heap_pmap_entries(d, m) {
+            #rtErr(e) -> [-4, e.kind],
+            es -> match heap_dec_rc(d, m) {
+              #rtErr(e) -> [-5, e.kind],
+              free -> match es[0] {
+                #outOfBounds -> [-6],
+                (k, v) -> [k.payload, v.payload, heap_live_objects(free)],
+              },
+            },
+          },
+        }
+      },
+    }
+  },
+};

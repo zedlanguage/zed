@@ -1,0 +1,289 @@
+//! Mirrors: crates/zed-rt/src/pmap_ops.rs
+
+import rt.heap.{heap_retain_live};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pmap_join.{heap_avl_join_owned};
+
+import rt.pmap_node.{heap_pmap_cmp_key, heap_pmap_node_read};
+
+import rt.word.{Word, word_unit};
+
+/// One deferred ancestor frame saved on the left or right split side during descent.
+///
+/// ## Fields
+/// - [key]: Borrowed pivot key stored at the ancestor node.
+/// - [val]: Borrowed pivot value stored at the ancestor node.
+/// - [sibling]: Borrowed intact sibling subtree lying strictly on this split side.
+struct SplitFrame { key: Word, val: Word, sibling: Word }
+
+/// Owned three-way result returned by [heap_avl_split_kv].
+///
+/// ## Fields
+/// - [left]: Owned AVL subtree containing all keys strictly `< pivot` (`word_unit()` if empty).
+/// - [has_found]: `true` iff an entry with key equal to `pivot` existed in the tree.
+/// - [found_key]: Owned matched key [Word] when [has_found] is `true` (`word_unit()` otherwise).
+/// - [found_val]: Owned matched value [Word] when [has_found] is `true` (`word_unit()` otherwise).
+/// - [right]: Owned AVL subtree containing all keys strictly `> pivot` (`word_unit()` if empty).
+struct AvlSplitKv { left: Word, has_found: bool, found_key: Word, found_val: Word, right: Word }
+
+/// Joins deferred split frames bottom-up onto [acc] in reverse descent order.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [frames]: Ancestor [SplitFrame] list recorded from root downward.
+/// - [acc]: Owned seed subtree at the bottom of this split side.
+/// - [sibling_on_left]: `true` when joining the `< pivot` side (`join(sibling, k, v, acc)`), `false` for the
+///   `> pivot` side (`join(acc, k, v, sibling)`).
+///
+/// ## Returns
+/// Pair `(updated_heap, joined_subtree_word)`, or [#rtErr] on OOM.
+local rejoin_split_side(heap: RtHeap, frames: [SplitFrame], acc: Word, sibling_on_left: bool) -> (
+  RtHeap,
+  Word,
+)
+  | RtError {
+  empty_frame = SplitFrame(key: word_unit(), val: word_unit(), sibling: word_unit());
+  up = loop {
+    initial .h = heap;
+    initial idx = frames.len;
+    initial .cur_acc = acc;
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while idx > 0 && !has_err;
+    next_idx = idx - 1;
+    frame = frames[next_idx] else #outOfBounds -> empty_frame;
+    // Retain borrowed `(sibling, key, val)` before passing ownership into `avl_join_owned`.
+    h1 = heap_retain_live(h, frame.sibling);
+    h2 = heap_retain_live(h1, frame.key);
+    h3 = heap_retain_live(h2, frame.val);
+    joined = if sibling_on_left {
+      heap_avl_join_owned(h3, frame.sibling, frame.key, frame.val, cur_acc)
+    } else { heap_avl_join_owned(h3, cur_acc, frame.key, frame.val, frame.sibling) };
+    match joined {
+      #rtErr(e) -> {
+        has_err' = true;
+        err_val' = e;
+      },
+      (nh, next_acc) -> {
+        h' = nh;
+        cur_acc' = next_acc;
+        idx' = next_idx;
+      },
+    };
+  };
+  if up.has_err then #rtErr(up.err_val) else (up.h, up.cur_acc)
+}
+
+/// Finishes an AVL split by rejoining both deferred left and right frame lists.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left_frames]: Deferred ancestor frames strictly `< pivot`.
+/// - [right_frames]: Deferred ancestor frames strictly `> pivot`.
+/// - [l_acc]: Owned seed subtree on the `< pivot` side.
+/// - [has_found]: Whether the pivot key matched an existing node.
+/// - [found_key]: Owned matched key word when [has_found] is `true`.
+/// - [found_val]: Owned matched value word when [has_found] is `true`.
+/// - [r_acc]: Owned seed subtree on the `> pivot` side.
+///
+/// ## Returns
+/// Pair `(updated_heap, AvlSplitKv)`, or [#rtErr] on OOM.
+local finish_avl_split(
+  heap: RtHeap,
+  left_frames: [SplitFrame],
+  right_frames: [SplitFrame],
+  l_acc: Word,
+  has_found: bool,
+  found_key: Word,
+  found_val: Word,
+  r_acc: Word,
+) -> (RtHeap, AvlSplitKv) | RtError = match rejoin_split_side(heap, left_frames, l_acc, true) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, left_done) -> match rejoin_split_side(h1, right_frames, r_acc, false) {
+    #rtErr(e) -> #rtErr(e),
+    (h2, right_done) -> (
+      h2,
+      AvlSplitKv(left: left_done, has_found:, found_key:, found_val:, right: right_done),
+    ),
+  },
+};
+
+/// Short-circuits intact unchanged subtrees on a missed split lookup before rejoining.
+///
+/// When `pivot` falls entirely outside `root`'s key range (`left_frames` or `right_frames` is empty), retains
+/// and returns `root` whole with zero node allocations. Otherwise trims the trailing monotonic run rooted at
+/// [run_root] and seeds the corresponding accumulator with [run_root] intact.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [root]: Borrowed original AVL tree root word.
+/// - [left_frames]: Recorded `< pivot` frames.
+/// - [right_frames]: Recorded `> pivot` frames.
+/// - [last_dir]: Direction of the trailing monotonic run (`1` = went right, `2` = went left).
+/// - [run_len]: Length of the trailing monotonic run.
+/// - [run_root]: Subtree root where the trailing monotonic run started.
+///
+/// ## Returns
+/// Pair `(updated_heap, AvlSplitKv)`, or [#rtErr] on OOM.
+local finish_missed_avl_split(
+  heap: RtHeap,
+  root: Word,
+  left_frames: [SplitFrame],
+  right_frames: [SplitFrame],
+  last_dir: int,
+  run_len: int,
+  run_root: Word,
+) -> (RtHeap, AvlSplitKv) | RtError {
+  if left_frames.len == 0 {
+    // Either `root` is empty or `pivot` is strictly below every key in `root`.
+    h1 = heap_retain_live(heap, root);
+    (
+      h1,
+      AvlSplitKv(
+        left: word_unit(),
+        has_found: false,
+        found_key: word_unit(),
+        found_val: word_unit(),
+        right: root,
+      ),
+    )
+  } else if right_frames.len == 0 {
+    // `pivot` is strictly above every key in `root`: return `root` intact on the left.
+    h1 = heap_retain_live(heap, root);
+    (
+      h1,
+      AvlSplitKv(
+        left: root,
+        has_found: false,
+        found_key: word_unit(),
+        found_val: word_unit(),
+        right: word_unit(),
+      ),
+    )
+  } else if last_dir == 1 {
+    // Trailing monotonic right turns: `run_root` lies completely on the `< pivot` side.
+    kept_left = left_frames.slice(0, left_frames.len - run_len);
+    h1 = heap_retain_live(heap, run_root);
+    finish_avl_split(h1, kept_left, right_frames, run_root, false, word_unit(), word_unit(), word_unit())
+  } else {
+    // Trailing monotonic left turns: `run_root` lies completely on the `> pivot` side.
+    kept_right = right_frames.slice(0, right_frames.len - run_len);
+    h1 = heap_retain_live(heap, run_root);
+    finish_avl_split(h1, left_frames, kept_right, word_unit(), false, word_unit(), word_unit(), run_root)
+  }
+}
+
+/// Updates the trailing monotonic run tracker `(last_dir, run_len, run_root)` on a descent step.
+///
+/// Mirrors `pmap_ops.rs::record_split_step` 1-to-1: extends `run_len` while consecutive steps turn in the
+/// same direction, or starts a new run rooted at [cur].
+///
+/// ## Params
+/// - [dir]: Current descent direction (`1` = right, `2` = left).
+/// - [cur]: Current `PMapNode` word before stepping.
+/// - [last_dir]: Previous descent direction (`0` initially).
+/// - [run_len]: Current monotonic run length.
+/// - [run_root]: Subtree root where the current monotonic run began.
+///
+/// ## Returns
+/// Updated triple `(next_last_dir, next_run_len, next_run_root)`.
+local record_split_step(dir: int, cur: Word, last_dir: int, run_len: int, run_root: Word) -> (
+  int,
+  int,
+  Word,
+) = if last_dir == dir then (last_dir, run_len + 1, run_root) else (dir, 1, cur);
+
+/// Splits borrowed AVL tree [root] around [pivot] into owned `(less, match, greater)`.
+///
+/// Short-circuits intact unchanged subtrees on missed lookups without rebuilding their trailing monotonic
+/// spine. Borrows [root] without modifying or consuming it.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [root]: Borrowed AVL root `PMapNode` word (`word_unit()` if empty).
+/// - [pivot]: Pivot key [Word] separating the left (`< pivot`) and right (`> pivot`) trees.
+///
+/// ## Returns
+/// Pair `(updated_heap, AvlSplitKv)`, or [#rtErr].
+heap_avl_split_kv(heap: RtHeap, root: Word, pivot: Word) -> (RtHeap, AvlSplitKv) | RtError {
+  walk = loop {
+    initial .h = heap;
+    initial cur = root;
+    initial .left_frames: [SplitFrame] = [];
+    initial .right_frames: [SplitFrame] = [];
+    initial .has_found = false;
+    initial .found_key = word_unit();
+    initial .found_val = word_unit();
+    initial .l_acc = word_unit();
+    initial .r_acc = word_unit();
+    initial .last_dir = 0;
+    initial .run_len = 0;
+    initial .run_root = word_unit();
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while heap_opt_ptr(cur) != 0 && !has_found && !has_err;
+    b = heap_pmap_node_read(h, heap_opt_ptr(cur));
+    match heap_pmap_cmp_key(h, pivot, b.key) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err_val' = e;
+      },
+      #eq -> {
+        // Exact pivot hit: retain matched `(key, val)` and both child subtrees directly.
+        h' = heap_retain_live(
+          heap_retain_live(heap_retain_live(heap_retain_live(h, b.key), b.val), b.left),
+          b.right,
+        );
+        has_found' = true;
+        found_key' = b.key;
+        found_val' = b.val;
+        l_acc' = b.left;
+        r_acc' = b.right;
+      },
+      #lt -> {
+        // `pivot < b.key`: push `(b.key, b.val, b.right)` onto the right split side.
+        (ld, rl, rr) = record_split_step(2, cur, last_dir, run_len, run_root);
+        last_dir' = ld;
+        run_len' = rl;
+        run_root' = rr;
+        right_frames' = right_frames.push(SplitFrame(key: b.key, val: b.val, sibling: b.right));
+        cur' = b.left;
+      },
+      #gt -> {
+        // `pivot > b.key`: push `(b.key, b.val, b.left)` onto the left split side.
+        (ld, rl, rr) = record_split_step(1, cur, last_dir, run_len, run_root);
+        last_dir' = ld;
+        run_len' = rl;
+        run_root' = rr;
+        left_frames' = left_frames.push(SplitFrame(key: b.key, val: b.val, sibling: b.left));
+        cur' = b.right;
+      },
+    };
+  };
+  if walk.has_err { #rtErr(walk.err_val) } else if !walk.has_found {
+    finish_missed_avl_split(
+      walk.h,
+      root,
+      walk.left_frames,
+      walk.right_frames,
+      walk.last_dir,
+      walk.run_len,
+      walk.run_root,
+    )
+  } else {
+    finish_avl_split(
+      walk.h,
+      walk.left_frames,
+      walk.right_frames,
+      walk.l_acc,
+      true,
+      walk.found_key,
+      walk.found_val,
+      walk.r_acc,
+    )
+  }
+}

@@ -1,0 +1,313 @@
+//! Mirrors: crates/zed-rt/src/interval_set.rs
+
+import rt.heap.{heap_header};
+
+import rt.heap_coll.{RtInterval, range_flag_inclusive, range_flag_open};
+
+import rt.heap_pam_seq.{heap_pam_seq_to_vec};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{
+  RtErr,
+  RtError,
+  obj_tag_array,
+  obj_tag_interval_set,
+  obj_tag_pam_seq,
+  obj_tag_pvec_root,
+  obj_tag_range,
+  rt_err_invalid_range,
+  rt_err_tag_mismatch,
+};
+
+import rt.interval_set.{
+  coalesce_rt_intervals,
+  heap_alloc_interval_set_normalized,
+  heap_interval_set_slice,
+  merge_diff_slices,
+  merge_intersect_slices,
+  merge_union_slices,
+  rt_interval_new,
+  rt_interval_singleton,
+};
+
+import rt.objects.{heap_array_items};
+
+import rt.owned_core.{OwnedWord, heap_check_owned, heap_collect_owned_slice, heap_wrap_allocated};
+
+import rt.pvec.{heap_pvec_to_vec};
+
+import rt.range.{heap_range_body};
+
+import rt.word.{Word, word_as_int, word_is_unit, word_unit};
+
+import rt.word_atoms.{i64_max, i64_min};
+
+/// Extracts a single closed interval from a finite unit-step `Range` word.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: `Range` word.
+///
+/// ## Returns
+/// Optional [RtInterval] (`#none` for empty range), or [#rtErr].
+local extract_unit_range_interval(heap: RtHeap, w: Word) -> RtInterval
+  | #none
+  | RtError = match heap_range_body(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  body -> if bitAnd(body.flags, range_flag_open()) != 0 {
+    rt_err_invalid_range("IntervalSet requires finite integer ranges")
+  } else {
+    incl = bitAnd(body.flags, range_flag_inclusive()) != 0;
+    if body.step == 1 {
+      if incl { rt_interval_new(body.start, body.end) } else if body.end == i64_min() { #none } else {
+        rt_interval_new(body.start, body.end - 1)
+      }
+    } else if body.step == -1 {
+      if incl { rt_interval_new(body.end, body.start) } else if body.end == i64_max() { #none } else {
+        rt_interval_new(body.end + 1, body.start)
+      }
+    } else { rt_err_invalid_range("IntervalSet requires unit-step integer ranges") }
+  },
+};
+
+/// Coerces an `Int`, finite unit-step `Range`, or `IntervalSet` word to intervals.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Candidate word.
+///
+/// ## Returns
+/// Canonical interval array, or [#rtErr].
+local coerce_interval_vec(heap: RtHeap, w: Word) -> [RtInterval] | RtError = match word_as_int(w) {
+  #none -> match heap_header(heap, w) {
+    #rtErr(e) -> #rtErr(e),
+    hdr -> if hdr.tag == obj_tag_interval_set() { heap_interval_set_slice(heap, w) } else if hdr.tag
+      == obj_tag_range() {
+      match extract_unit_range_interval(heap, w) { #rtErr(e) -> #rtErr(e), #none -> [], iv -> [iv] }
+    } else { rt_err_tag_mismatch(obj_tag_interval_set(), hdr.tag) },
+  },
+  n -> [rt_interval_singleton(n)],
+};
+
+/// Converts a finite unit-step `ObjTag::Range` into a canonical `IntervalSet`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [range_word]: `Range` word.
+///
+/// ## Returns
+/// Pair `(updated_heap, interval_set_word)`, or [#rtErr].
+heap_interval_set_from_range(heap: RtHeap, range_word: Word) -> (RtHeap, Word)
+  | RtError = match extract_unit_range_interval(heap, range_word) {
+  #rtErr(e) -> #rtErr(e),
+  #none -> heap_alloc_interval_set_normalized(heap, []),
+  iv -> heap_alloc_interval_set_normalized(heap, [iv]),
+};
+
+/// Pushes children in reverse so popping the explicit work stack visits inputs left to right.
+local push_interval_children(stack: [Word], items: [Word]) -> [Word] = loop i {
+  initial .todo = stack;
+  while i < items.len;
+  todo' = todo.push(items[items.len - 1 - i] else #outOfBounds -> word_unit());
+}.todo;
+
+/// Checks top-level ownership before inspecting the first operand, as in the safe Rust API.
+heap_interval_set_from_words_owned(heap: RtHeap, items: [OwnedWord]) -> (RtHeap, OwnedWord)
+  | RtError = match heap_collect_owned_slice(heap, items) {
+  #rtErr(e) -> #rtErr(e),
+  words -> match heap_interval_set_from_words(heap, words) {
+    #rtErr(e) -> #rtErr(e),
+    (next, w) -> (next, heap_wrap_allocated(next, w)),
+  },
+};
+
+/// Builds a canonical `IntervalSet` from an array of `Int`, `Range`, `IntervalSet`, or `Array` words.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Source words.
+///
+/// ## Returns
+/// Pair `(updated_heap, interval_set_word)`, or [#rtErr].
+heap_interval_set_from_words(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | RtError {
+  st = loop {
+    initial work: [Word] = push_interval_children([], items);
+    initial .out: [RtInterval] = [];
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while work.len > 0 && !has_err;
+    (rest_raw, w) = work.pop() else #empty -> ([], word_unit());
+    rest: [Word] = rest_raw;
+    if word_is_unit(w) {
+      work' = rest;
+    } else {
+      match word_as_int(w) {
+        #none -> match heap_header(heap, w) {
+          #rtErr(e) -> {
+            has_err' = true;
+            err_val' = e;
+            work' = [];
+          },
+          hdr -> if hdr.tag == obj_tag_interval_set() {
+            match heap_interval_set_slice(heap, w) {
+              #rtErr(e) -> {
+                has_err' = true;
+                err_val' = e;
+                work' = [];
+              },
+              sl -> {
+                out' = out.concat(sl);
+                work' = rest;
+              },
+            }
+          } else if hdr.tag == obj_tag_range() {
+            match extract_unit_range_interval(heap, w) {
+              #rtErr(e) -> {
+                has_err' = true;
+                err_val' = e;
+                work' = [];
+              },
+              #none -> {
+                work' = rest;
+              },
+              iv -> {
+                out' = out.push(iv);
+                work' = rest;
+              },
+            }
+          } else if hdr.tag == obj_tag_array()
+            || hdr.tag == obj_tag_pvec_root()
+            || hdr.tag == obj_tag_pam_seq() {
+            children = if hdr.tag == obj_tag_array() { heap_array_items(heap, w) } else if hdr.tag
+              == obj_tag_pvec_root() { heap_pvec_to_vec(heap, w) } else { heap_pam_seq_to_vec(heap, w) };
+            match children {
+              #rtErr(e) -> {
+                has_err' = true;
+                err_val' = e;
+                work' = [];
+              },
+              elems -> {
+                work' = push_interval_children(rest, elems);
+              },
+            }
+          } else {
+            has_err' = true;
+            err_val' = RtErr(kind: 2, a: obj_tag_interval_set(), b: hdr.tag, msg: "");
+            work' = [];
+          },
+        },
+        n -> {
+          out' = out.push(rt_interval_singleton(n));
+          work' = rest;
+        },
+      };
+    };
+  };
+  if st.has_err { #rtErr(st.err_val) } else {
+    heap_alloc_interval_set_normalized(heap, coalesce_rt_intervals(st.out))
+  }
+}
+
+/// Computes `a ∪ b` in `O(K_1 + K_2)` merge-pass time.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [a]: Left operand (`IntervalSet`, `Range`, or `Int`).
+/// - [b]: Right operand (`IntervalSet`, `Range`, or `Int`).
+///
+/// ## Returns
+/// Pair `(updated_heap, union_word)`, or [#rtErr].
+heap_interval_set_union(heap: RtHeap, a: Word, b: Word) -> (RtHeap, Word)
+  | RtError = match coerce_interval_vec(heap, a) {
+  #rtErr(e) -> #rtErr(e),
+  sa -> match coerce_interval_vec(heap, b) {
+    #rtErr(e) -> #rtErr(e),
+    sb -> heap_alloc_interval_set_normalized(heap, merge_union_slices(sa, sb)),
+  },
+};
+
+/// Computes `a ∩ b` in `O(K_1 + K_2)` two-pointer sweep time.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Pair `(updated_heap, intersect_word)`, or [#rtErr].
+heap_interval_set_intersect(heap: RtHeap, a: Word, b: Word) -> (RtHeap, Word)
+  | RtError = match coerce_interval_vec(heap, a) {
+  #rtErr(e) -> #rtErr(e),
+  sa -> match coerce_interval_vec(heap, b) {
+    #rtErr(e) -> #rtErr(e),
+    sb -> heap_alloc_interval_set_normalized(heap, merge_intersect_slices(sa, sb)),
+  },
+};
+
+/// Computes `a \ b` in `O(K_1 + K_2)` two-pointer subtraction time.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [a]: Minuend operand.
+/// - [b]: Subtrahend operand.
+///
+/// ## Returns
+/// Pair `(updated_heap, diff_word)`, or [#rtErr].
+heap_interval_set_diff(heap: RtHeap, a: Word, b: Word) -> (RtHeap, Word)
+  | RtError = match coerce_interval_vec(heap, a) {
+  #rtErr(e) -> #rtErr(e),
+  sa -> match coerce_interval_vec(heap, b) {
+    #rtErr(e) -> #rtErr(e),
+    sb -> heap_alloc_interval_set_normalized(heap, merge_diff_slices(sa, sb)),
+  },
+};
+
+/// Checks the provenance of each operand before constructing the owned interval from range result.
+heap_interval_set_from_range_owned(heap: RtHeap, a: OwnedWord) -> (RtHeap, OwnedWord)
+  | RtError = match heap_check_owned(heap, a) {
+  #rtErr(e) -> #rtErr(e),
+  x -> match heap_interval_set_from_range(heap, x) {
+    #rtErr(e) -> #rtErr(e),
+    (next, w) -> (next, heap_wrap_allocated(next, w)),
+  },
+};
+
+/// Checks the provenance of each operand before constructing the owned interval union result.
+heap_interval_set_union_owned(heap: RtHeap, a: OwnedWord, b: OwnedWord) -> (RtHeap, OwnedWord)
+  | RtError = match heap_check_owned(heap, a) {
+  #rtErr(e) -> #rtErr(e),
+  x -> match heap_check_owned(heap, b) {
+    #rtErr(e) -> #rtErr(e),
+    y -> match heap_interval_set_union(heap, x, y) {
+      #rtErr(e) -> #rtErr(e),
+      (next, w) -> (next, heap_wrap_allocated(next, w)),
+    },
+  },
+};
+
+/// Checks the provenance of each operand before constructing the owned interval intersect result.
+heap_interval_set_intersect_owned(heap: RtHeap, a: OwnedWord, b: OwnedWord) -> (RtHeap, OwnedWord)
+  | RtError = match heap_check_owned(heap, a) {
+  #rtErr(e) -> #rtErr(e),
+  x -> match heap_check_owned(heap, b) {
+    #rtErr(e) -> #rtErr(e),
+    y -> match heap_interval_set_intersect(heap, x, y) {
+      #rtErr(e) -> #rtErr(e),
+      (next, w) -> (next, heap_wrap_allocated(next, w)),
+    },
+  },
+};
+
+/// Checks the provenance of each operand before constructing the owned interval diff result.
+heap_interval_set_diff_owned(heap: RtHeap, a: OwnedWord, b: OwnedWord) -> (RtHeap, OwnedWord)
+  | RtError = match heap_check_owned(heap, a) {
+  #rtErr(e) -> #rtErr(e),
+  x -> match heap_check_owned(heap, b) {
+    #rtErr(e) -> #rtErr(e),
+    y -> match heap_interval_set_diff(heap, x, y) {
+      #rtErr(e) -> #rtErr(e),
+      (next, w) -> (next, heap_wrap_allocated(next, w)),
+    },
+  },
+};

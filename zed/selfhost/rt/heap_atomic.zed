@@ -1,0 +1,31 @@
+//! Mirrors: crates/zed-rt/src/heap_atomic.rs
+//!
+//! Models the refcount word transition on an explicit heap snapshot.
+
+import rt.heap_raw.{RtHeap, heap_slot_get, heap_slot_set};
+
+import rt.heap_tags.{RtError, rc_count_mask, rc_frame_immortal, rt_err_ref_count};
+
+import rt.iter_drop_raw.{rc_count_of};
+
+/// Atomically increments the refcount of live slot [addr], guarding against overflow.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based live slot address.
+///
+/// ## Returns
+/// Updated [RtHeap], or [#rtErr].
+heap_inc_rc_atomic_ptr(heap: RtHeap, addr: int) -> RtHeap | RtError = match heap_slot_get(heap, addr) {
+  #rtErr(e) -> #rtErr(e),
+  slot -> {
+    cur = slot.hdr.refcount;
+    if cur == rc_frame_immortal() { heap } else {
+      cnt = rc_count_of(cur);
+      if cnt == 0 { rt_err_ref_count("incremented object with zero refcount") } else if cnt
+        >= rc_count_mask() - 1 { rt_err_ref_count("atomic reference count overflowed limit") } else {
+        heap_slot_set(heap, addr, slot with { hdr = slot.hdr with { refcount = cur + 1 } })
+      }
+    }
+  },
+};

@@ -1,0 +1,22 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_dec_rc, heap_live_objects, heap_new};
+
+import rt.rope.{heap_alloc_rope_str, heap_rope_to_utf8_bytes};
+
+import rt.rope_text.{heap_rope_change_case};
+
+/// Converts a heap rope and returns its exact bytes and the final live count.
+probe_casing(text: Utf8String, upper: bool) -> [int] = match heap_alloc_rope_str(heap_new(), text) {
+  #rtErr(e) -> [-1, e.kind],
+  (a, w) -> match heap_rope_change_case(a, w, upper) {
+    #rtErr(e) -> [-2, e.kind],
+    (b, v) -> match heap_rope_to_utf8_bytes(b, v) {
+      #rtErr(e) -> [-3, e.kind],
+      bs -> match heap_dec_rc(b, v) {
+        #rtErr(e) -> [-4, e.kind],
+        c -> match heap_dec_rc(c, w) { #rtErr(e) -> [-5, e.kind], f -> bs.push(heap_live_objects(f)) },
+      },
+    },
+  },
+};

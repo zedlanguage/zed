@@ -1,0 +1,80 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_fresh, heap_live_objects, heap_release_live};
+
+import rt.interval_set_ops.{
+  heap_interval_set_diff_owned,
+  heap_interval_set_from_range_owned,
+  heap_interval_set_intersect_owned,
+  heap_interval_set_union_owned,
+};
+
+import rt.owned.{heap_alloc_range_owned};
+
+import rt.owned_core.{owned_word_as_ref};
+
+import rt.owned_inspect.{
+  inspect_interval_set,
+  interval_set_contains_ct_ref,
+  interval_set_contains_ref,
+  interval_set_count_ref,
+  interval_set_total_len_ref,
+};
+
+import rt.tests.probe_util_flat_ivs.{flat_ivs};
+
+import rt.text_ws.{utf8_bytes};
+
+/// Executes a binary operation with independently owned range operands and inspects every result.
+probe_interval_owned(op: int, foreign: bool, x: int) -> [int] {
+  (id, h) = heap_fresh(1);
+  (_, other) = heap_fresh(id);
+  match heap_alloc_range_owned(h, -8, 1, 1, true) {
+    #rtErr(e) -> [-2, e.kind],
+    (aa, first) -> match heap_interval_set_from_range_owned(aa, first) {
+      #rtErr(e) -> [-3, e.kind],
+      (bb, a) -> {
+        target = if foreign then other else bb;
+        match heap_alloc_range_owned(target, 0, 5, 1, false) {
+          #rtErr(e) -> [-4, e.kind],
+          (cc, b) -> {
+            cur = if foreign then bb else cc;
+            built = if op == 0 { heap_interval_set_union_owned(cur, a, b) } else if op == 1 {
+              heap_interval_set_intersect_owned(cur, a, b)
+            } else { heap_interval_set_diff_owned(cur, a, b) };
+            match built {
+              #rtErr(e) -> [-1].concat(utf8_bytes(e.msg)),
+              (dd, w) -> match owned_word_as_ref(dd, w) {
+                #rtErr(e) -> [-5, e.kind],
+                r -> match inspect_interval_set(dd, r) {
+                  #rtErr(e) -> [-6, e.kind],
+                  ivs -> {
+                    metrics = [
+                      match interval_set_contains_ref(dd, r, x) {
+                        true -> 1,
+                        false -> 0,
+                        #rtErr(e) -> -10 - e.kind,
+                      },
+                      match interval_set_contains_ct_ref(dd, r, x) {
+                        true -> 1,
+                        false -> 0,
+                        #rtErr(e) -> -20 - e.kind,
+                      },
+                      interval_set_count_ref(dd, r) else #rtErr(e) -> -30 - e.kind,
+                      interval_set_total_len_ref(dd, r) else #rtErr(e) -> -40 - e.kind,
+                    ];
+                    final_heap = heap_release_live(
+                      heap_release_live(heap_release_live(heap_release_live(dd, w.word), b.word), a.word),
+                      first.word,
+                    );
+                    flat_ivs(ivs).push(-99).concat(metrics).push(heap_live_objects(final_heap))
+                  },
+                },
+              },
+            }
+          },
+        }
+      },
+    },
+  }
+}

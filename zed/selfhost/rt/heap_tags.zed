@@ -1,0 +1,228 @@
+//! Mirrors: crates/zed-rt/src/heap.rs
+
+/// Discriminant for boxed arbitrary-precision integers (`1`).
+///
+/// ## Returns
+/// Object tag `1`.
+obj_tag_bigint() -> int = 1;
+
+/// Discriminant for immutable UTF-8 rope leaf chunks (`2`).
+///
+/// ## Returns
+/// Object tag `2`.
+obj_tag_rope_leaf() -> int = 2;
+
+/// Discriminant for AVL-balanced rope concatenation nodes (`3`).
+///
+/// ## Returns
+/// Object tag `3`.
+obj_tag_rope_concat() -> int = 3;
+
+/// Discriminant for fixed-length immutable tuples (`4`).
+///
+/// ## Returns
+/// Object tag `4`.
+obj_tag_tuple() -> int = 4;
+
+/// Discriminant for fixed-length flat arrays (`5`).
+///
+/// ## Returns
+/// Object tag `5`.
+obj_tag_array() -> int = 5;
+
+/// Discriminant for failure/tagged atoms carrying one payload word (`6`).
+///
+/// ## Returns
+/// Object tag `6`.
+obj_tag_atom_payload() -> int = 6;
+
+/// Discriminant for closures carrying `fn_ptr`, `arity`, and captures (`7`).
+///
+/// ## Returns
+/// Object tag `7`.
+obj_tag_closure() -> int = 7;
+
+/// Discriminant for sorted-field immutable structural records (`8`).
+///
+/// ## Returns
+/// Object tag `8`.
+obj_tag_record() -> int = 8;
+
+/// Discriminant for persistent radix-32 vector roots (`9`).
+///
+/// ## Returns
+/// Object tag `9`.
+obj_tag_pvec_root() -> int = 9;
+
+/// Discriminant for persistent radix-32 vector internal or tail nodes (`10`).
+///
+/// ## Returns
+/// Object tag `10`.
+obj_tag_pvec_node() -> int = 10;
+
+/// Discriminant for persistent AVL ordered map/set nodes (`11`).
+///
+/// ## Returns
+/// Object tag `11`.
+obj_tag_pmap_node() -> int = 11;
+
+/// Discriminant for canonical persistent ordered `Map(K, V)` wrappers (`12`).
+///
+/// ## Returns
+/// Object tag `12`.
+obj_tag_pmap() -> int = 12;
+
+/// Discriminant for canonical persistent ordered `Set(T)` wrappers (`13`).
+///
+/// ## Returns
+/// Object tag `13`.
+obj_tag_pset() -> int = 13;
+
+/// Discriminant for immutable raw byte buffers (`14`).
+///
+/// ## Returns
+/// Object tag `14`.
+obj_tag_bytes_buf() -> int = 14;
+
+/// Discriminant for zero-copy refcounted byte slice views (`15`).
+///
+/// ## Returns
+/// Object tag `15`.
+obj_tag_bytes_slice() -> int = 15;
+
+/// Discriminant for exact integer range descriptors (`16`).
+///
+/// ## Returns
+/// Object tag `16`.
+obj_tag_range() -> int = 16;
+
+/// Discriminant for persistent `WB(3, 2)` augmented sequence wrappers (`17`).
+///
+/// ## Returns
+/// Object tag `17`.
+obj_tag_pam_seq() -> int = 17;
+
+/// Discriminant for persistent `WB(3, 2)` sequence tree nodes (`18`).
+///
+/// ## Returns
+/// Object tag `18`.
+obj_tag_pam_seq_node() -> int = 18;
+
+/// Discriminant for canonical sorted disjoint `i64` interval sets (`19`).
+///
+/// ## Returns
+/// Object tag `19`.
+obj_tag_interval_set() -> int = 19;
+
+/// Fixed byte size of the C-ABI `RcHeader` (`24` bytes).
+///
+/// ## Returns
+/// Exact header byte size `24`.
+header_size() -> int = 24;
+
+/// Fixed alignment of the C-ABI `RcHeader` (`8` bytes).
+///
+/// ## Returns
+/// Exact header alignment `8`.
+header_align() -> int = 8;
+
+/// High bit (`1 << 63`) marking an object as atomically reference-counted.
+///
+/// ## Returns
+/// Exact bitmask `9223372036854775808`.
+rc_atomic_bit() -> int = shl(1, 63);
+
+/// Mask extracting the 63-bit live reference count (`(1 << 63) - 1`).
+///
+/// ## Returns
+/// Exact count mask `9223372036854775807`.
+rc_count_mask() -> int = shl(1, 63) - 1;
+
+/// Unified immortal / non-escaping frame-callable refcount sentinel (`u64::MAX`).
+///
+/// ## Returns
+/// Exact sentinel `2^64 - 1`.
+rc_frame_immortal() -> int = shl(1, 64) - 1;
+
+/// Structured payload for all 7 Rust `zed_rt::RtError` variants.
+///
+/// ## Fields
+/// - [kind]: Variant code (`1`=NotHeapPtr, `2`=TagMismatch, `3`=RefCount, `4`=OutOfBounds, `5`=InvalidUtf8,
+///   `6`=OutOfMemory, `7`=InvalidRange).
+/// - [a]: Primary numeric detail (`tag`, `expected`, `index`, `offset`, `bytes`).
+/// - [b]: Secondary numeric detail (`actual`, `len`).
+/// - [msg]: Static diagnostic message (`reason`).
+struct RtErr { kind: int, a: int, b: int, msg: Utf8String }
+
+/// Failure atom type carrying a structured [RtErr] payload.
+///
+/// ## Variants
+/// - [#rtErr]: Runtime error carrying [RtErr].
+type RtError = #rtErr(RtErr);
+
+/// Constructs a `NotHeapPtr` [RtError] (`kind = 1`).
+///
+/// ## Params
+/// - [tag]: Observed word discriminant tag.
+///
+/// ## Returns
+/// Tagged [#rtErr] failure.
+rt_err_not_heap_ptr(tag: int) -> RtError = #rtErr(RtErr(kind: 1, a: tag, b: 0, msg: ""));
+
+/// Constructs a `TagMismatch` [RtError] (`kind = 2`).
+///
+/// ## Params
+/// - [expected]: Required object tag.
+/// - [actual]: Observed object tag.
+///
+/// ## Returns
+/// Tagged [#rtErr] failure.
+rt_err_tag_mismatch(expected: int, actual: int) -> RtError = #rtErr(
+  RtErr(kind: 2, a: expected, b: actual, msg: ""),
+);
+
+/// Constructs a `RefCount` [RtError] (`kind = 3`).
+///
+/// ## Params
+/// - [msg]: Diagnostic reason string.
+///
+/// ## Returns
+/// Tagged [#rtErr] failure.
+rt_err_ref_count(msg: Utf8String) -> RtError = #rtErr(RtErr(kind: 3, a: 0, b: 0, msg:));
+
+/// Constructs an `OutOfBounds` [RtError] (`kind = 4`).
+///
+/// ## Params
+/// - [index]: Requested out-of-range index.
+/// - [len]: Actual container length.
+///
+/// ## Returns
+/// Tagged [#rtErr] failure.
+rt_err_out_of_bounds(index: int, len: int) -> RtError = #rtErr(RtErr(kind: 4, a: index, b: len, msg: ""));
+
+/// Constructs an `InvalidUtf8` [RtError] (`kind = 5`).
+///
+/// ## Params
+/// - [offset]: Offending byte offset.
+///
+/// ## Returns
+/// Tagged [#rtErr] failure.
+rt_err_invalid_utf8(offset: int) -> RtError = #rtErr(RtErr(kind: 5, a: offset, b: 0, msg: ""));
+
+/// Constructs an `OutOfMemory` [RtError] (`kind = 6`).
+///
+/// ## Params
+/// - [bytes]: Requested byte size.
+///
+/// ## Returns
+/// Tagged [#rtErr] failure.
+rt_err_out_of_memory(bytes: int) -> RtError = #rtErr(RtErr(kind: 6, a: bytes, b: 0, msg: ""));
+
+/// Constructs an `InvalidRange` [RtError] (`kind = 7`).
+///
+/// ## Params
+/// - [msg]: Diagnostic reason string.
+///
+/// ## Returns
+/// Tagged [#rtErr] failure.
+rt_err_invalid_range(msg: Utf8String) -> RtError = #rtErr(RtErr(kind: 7, a: 0, b: 0, msg:));

@@ -1,0 +1,426 @@
+//! Mirrors: crates/zed-rt/src/heap_coll.rs
+
+import rt.heap_raw.{HeapSlot, RtHeap, heap_slot_at_known_address, heap_slot_get, heap_slot_set};
+
+import rt.heap_tags.{
+  RtError,
+  obj_tag_array,
+  obj_tag_atom_payload,
+  obj_tag_bigint,
+  obj_tag_bytes_buf,
+  obj_tag_bytes_slice,
+  obj_tag_closure,
+  obj_tag_interval_set,
+  obj_tag_pam_seq,
+  obj_tag_pam_seq_node,
+  obj_tag_pmap,
+  obj_tag_pmap_node,
+  obj_tag_pset,
+  obj_tag_pvec_node,
+  obj_tag_pvec_root,
+  obj_tag_range,
+  obj_tag_record,
+  obj_tag_rope_concat,
+  obj_tag_rope_leaf,
+  obj_tag_tuple,
+  rt_err_ref_count,
+  rt_err_tag_mismatch,
+};
+
+import rt.word.{Word, word_unit};
+
+/// Flag bit indicating an inclusive range bound (`start..=end`).
+///
+/// ## Returns
+/// Flag bit `1`.
+range_flag_inclusive() -> int = 1;
+
+/// Flag bit indicating an unbounded open-ended range (`start..`).
+///
+/// ## Returns
+/// Flag bit `2`.
+range_flag_open() -> int = 2;
+
+/// Fixed 64-byte payload for `ObjTag::RopeConcat`.
+///
+/// ## Fields
+/// - [left]: Left child rope word.
+/// - [right]: Right child rope word.
+/// - [left_bytes]: Total UTF-8 byte length of [left].
+/// - [total_bytes]: Combined UTF-8 byte length of [left] and [right].
+/// - [left_chars]: Total Unicode scalar count of [left].
+/// - [total_chars]: Combined Unicode scalar count of [left] and [right].
+struct RopeConcatBody {
+  left: Word,
+  right: Word,
+  left_bytes: int,
+  total_bytes: int,
+  left_chars: int,
+  total_chars: int,
+}
+
+/// Closed integer interval `[lo, hi]` stored in `ObjTag::IntervalSet` (16 bytes).
+///
+/// ## Fields
+/// - [lo]: Inclusive signed 64-bit lower bound.
+/// - [hi]: Inclusive signed 64-bit upper bound.
+struct RtInterval { lo: int, hi: int }
+
+/// Fixed 48-byte payload for `ObjTag::PVecRoot`.
+///
+/// ## Fields
+/// - [len]: Total logical element count stored in this persistent vector.
+/// - [root]: Trie root (`PVecNode`), or `word_unit()` when `len <= 32`.
+/// - [tail]: Trailing leaf buffer (`1..=32` elements), or `word_unit()` when empty.
+/// - [shift]: Bit shift at [root] (`0`, `5`, `10`, ...).
+/// - [pad]: Mode flag / alignment padding (`0` = radix trie, `1` = chunk tree).
+struct PVecRootBody { len: int, root: Word, tail: Word, shift: int, pad: int }
+
+/// Fixed 80-byte payload for `ObjTag::PMapNode` (shared by `PMap` and `PSet`).
+///
+/// ## Fields
+/// - [key]: Entry key [Word] ordered under canonical total order.
+/// - [val]: Entry value [Word] (`word_unit()` for `PSet`).
+/// - [left]: Left AVL subtree, or `word_unit()`.
+/// - [right]: Right AVL subtree, or `word_unit()`.
+/// - [size]: Exact subtree element count (`1 + left.size + right.size`).
+/// - [height]: AVL tree height (`1` for a leaf).
+/// - [pad]: Explicit 4-byte padding (`0`).
+struct PMapNodeBody { key: Word, val: Word, left: Word, right: Word, size: int, height: int, pad: int }
+
+/// Fixed 32-byte payload for `ObjTag::BytesSlice`.
+///
+/// ## Fields
+/// - [buf]: Backing immutable `BytesBuf` word, or `word_unit()` when empty.
+/// - [offset]: Starting byte offset inside [buf].
+/// - [len]: Byte length of this zero-copy slice view.
+struct BytesSliceBody { buf: Word, offset: int, len: int }
+
+/// Fixed 32-byte payload for `ObjTag::Range`.
+///
+/// ## Fields
+/// - [start]: Inclusive starting integer.
+/// - [end]: Ending bound (ignored when `range_flag_open()` is set).
+/// - [step]: Non-zero stride (positive ascending, negative descending).
+/// - [flags]: Bitmask of [range_flag_inclusive] and [range_flag_open].
+struct RangeBody { start: int, end: int, step: int, flags: int }
+
+/// Fixed 72-byte payload for `ObjTag::PamSeqNode`.
+///
+/// ## Fields
+/// - [val]: Stored element [Word].
+/// - [left]: Left `WB(3, 2)` subtree, or `word_unit()`.
+/// - [right]: Right `WB(3, 2)` subtree, or `word_unit()`.
+/// - [size]: Exact subtree element count (`1 + left.size + right.size`).
+/// - [sum_i64]: Associative `i64` range-sum summary when `has_i64 != 0`.
+/// - [has_i64]: `1` iff every element in this subtree is inline `i64` without overflow.
+/// - [carrier_mask]: Bitmask of non-atom carriers (`1`=Int, `2`=F64, `4`=Rat, `8`=Other).
+struct PamSeqNodeBody {
+  val: Word,
+  left: Word,
+  right: Word,
+  size: int,
+  sum_i64: int,
+  has_i64: int,
+  carrier_mask: int,
+}
+
+/// Reads an integer from [xs] at [idx] defaulting to `0`.
+///
+/// ## Params
+/// - [xs]: Integer slice.
+/// - [idx]: Index.
+///
+/// ## Returns
+/// Stored integer or `0`.
+local gi(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+/// Reads a [Word] from [xs] at [idx] defaulting to `word_unit()`.
+///
+/// ## Params
+/// - [xs]: Word slice.
+/// - [idx]: Index.
+///
+/// ## Returns
+/// Stored [Word] or `word_unit()`.
+local gw(xs: [Word], idx: int) -> Word = xs[idx] else #outOfBounds -> word_unit();
+
+/// Reads [RopeConcatBody] from a `RopeConcat` slot.
+///
+/// ## Params
+/// - [slot]: Live `RopeConcat` [HeapSlot].
+///
+/// ## Returns
+/// Decoded [RopeConcatBody].
+slot_read_concat(slot: HeapSlot) -> RopeConcatBody = RopeConcatBody(
+  left: gw(slot.words, 0),
+  right: gw(slot.words, 1),
+  left_bytes: gi(slot.ints, 0),
+  total_bytes: gi(slot.ints, 1),
+  left_chars: gi(slot.ints, 2),
+  total_chars: gi(slot.ints, 3),
+);
+
+/// Writes [RopeConcatBody] into a `RopeConcat` slot at [addr].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address.
+/// - [body]: Payload body to store.
+///
+/// ## Returns
+/// Updated [RtHeap]. Backing addresses here have the raw-pointer precondition of `heap_raw.rs:218`.
+heap_write_concat(heap: RtHeap, addr: int, body: RopeConcatBody) -> RtHeap {
+  slot = heap_slot_at_known_address(heap, addr);
+  next = slot with {
+    words = [body.left, body.right],
+    ints = [body.left_bytes, body.total_bytes, body.left_chars, body.total_chars],
+  };
+  heap_slot_set(heap, addr, next)
+}
+
+/// Reads [PVecRootBody] from a `PVecRoot` slot.
+///
+/// ## Params
+/// - [slot]: Live `PVecRoot` [HeapSlot].
+///
+/// ## Returns
+/// Decoded [PVecRootBody].
+slot_read_pvec_root(slot: HeapSlot) -> PVecRootBody = PVecRootBody(
+  len: gi(slot.ints, 0),
+  root: gw(slot.words, 0),
+  tail: gw(slot.words, 1),
+  shift: gi(slot.ints, 1),
+  pad: gi(slot.ints, 2),
+);
+
+/// Writes [PVecRootBody] into a `PVecRoot` slot at [addr].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address.
+/// - [body]: Payload body to store.
+///
+/// ## Returns
+/// Updated [RtHeap]. Backing addresses here have the raw-pointer precondition of `heap_coll.rs:177`.
+heap_write_pvec_root(heap: RtHeap, addr: int, body: PVecRootBody) -> RtHeap {
+  slot = heap_slot_at_known_address(heap, addr);
+  next = slot with { words = [body.root, body.tail], ints = [body.len, body.shift, body.pad] };
+  heap_slot_set(heap, addr, next)
+}
+
+/// Reads [PMapNodeBody] from a `PMapNode` slot.
+///
+/// ## Params
+/// - [slot]: Live `PMapNode` [HeapSlot].
+///
+/// ## Returns
+/// Decoded [PMapNodeBody].
+slot_read_pmap_node(slot: HeapSlot) -> PMapNodeBody = PMapNodeBody(
+  key: gw(slot.words, 0),
+  val: gw(slot.words, 1),
+  left: gw(slot.words, 2),
+  right: gw(slot.words, 3),
+  size: gi(slot.ints, 0),
+  height: gi(slot.ints, 1),
+  pad: gi(slot.ints, 2),
+);
+
+/// Writes [PMapNodeBody] into a `PMapNode` slot at [addr].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address.
+/// - [body]: Payload body to store.
+///
+/// ## Returns
+/// Updated [RtHeap]. Backing addresses here have the raw-pointer precondition of `heap_coll.rs:227`.
+heap_write_pmap_node(heap: RtHeap, addr: int, body: PMapNodeBody) -> RtHeap {
+  slot = heap_slot_at_known_address(heap, addr);
+  next = slot with {
+    words = [body.key, body.val, body.left, body.right],
+    ints = [body.size, body.height, body.pad],
+  };
+  heap_slot_set(heap, addr, next)
+}
+
+/// Reads [BytesSliceBody] from a `BytesSlice` slot.
+///
+/// ## Params
+/// - [slot]: Live `BytesSlice` [HeapSlot].
+///
+/// ## Returns
+/// Decoded [BytesSliceBody].
+slot_read_bytes_slice(slot: HeapSlot) -> BytesSliceBody = BytesSliceBody(
+  buf: gw(slot.words, 0),
+  offset: gi(slot.ints, 0),
+  len: gi(slot.ints, 1),
+);
+
+/// Reads [RangeBody] from a `Range` slot.
+///
+/// ## Params
+/// - [slot]: Live `Range` [HeapSlot].
+///
+/// ## Returns
+/// Decoded [RangeBody].
+slot_read_range(slot: HeapSlot) -> RangeBody = RangeBody(
+  start: gi(slot.ints, 0),
+  end: gi(slot.ints, 1),
+  step: gi(slot.ints, 2),
+  flags: gi(slot.ints, 3),
+);
+
+/// Reads [PamSeqNodeBody] from a `PamSeqNode` slot.
+///
+/// ## Params
+/// - [slot]: Live `PamSeqNode` [HeapSlot].
+///
+/// ## Returns
+/// Decoded [PamSeqNodeBody].
+slot_read_pam_seq_node(slot: HeapSlot) -> PamSeqNodeBody = PamSeqNodeBody(
+  val: gw(slot.words, 0),
+  left: gw(slot.words, 1),
+  right: gw(slot.words, 2),
+  size: gi(slot.ints, 0),
+  sum_i64: gi(slot.ints, 1),
+  has_i64: gi(slot.ints, 2),
+  carrier_mask: gi(slot.ints, 3),
+);
+
+/// Writes [PamSeqNodeBody] into a `PamSeqNode` slot at [addr].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address.
+/// - [body]: Payload body to store.
+///
+/// ## Returns
+/// Updated [RtHeap]. Backing addresses here have the raw-pointer precondition of `heap_coll.rs:347`.
+heap_write_pam_seq_node(heap: RtHeap, addr: int, body: PamSeqNodeBody) -> RtHeap {
+  slot = heap_slot_at_known_address(heap, addr);
+  next = slot with {
+    words = [body.val, body.left, body.right],
+    ints = [body.size, body.sum_i64, body.has_i64, body.carrier_mask],
+  };
+  heap_slot_set(heap, addr, next)
+}
+
+/// Writes an array of [RtInterval]s into an `IntervalSet` slot at [addr].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address.
+/// - [ivs]: Canonical sorted disjoint intervals.
+///
+/// ## Returns
+/// Updated [RtHeap]. Backing addresses here have the raw-pointer precondition of `heap_coll.rs:379`.
+heap_write_interval_set(heap: RtHeap, addr: int, ivs: [RtInterval]) -> RtHeap {
+  packed = loop i {
+    initial .out: [int] = [];
+    while i < ivs.len;
+    iv = ivs[i] else #outOfBounds -> RtInterval(lo: 0, hi: 0);
+    out' = out.push(iv.lo).push(iv.hi);
+  }.out;
+  slot = heap_slot_at_known_address(heap, addr);
+  heap_slot_set(heap, addr, slot with { ints = packed })
+}
+
+/// Reads all [RtInterval] entries stored in an `IntervalSet` slot.
+///
+/// ## Params
+/// - [slot]: Live `IntervalSet` [HeapSlot].
+///
+/// ## Returns
+/// Array of canonical [RtInterval]s.
+slot_read_interval_set(slot: HeapSlot) -> [RtInterval] {
+  count = slot.hdr.len;
+  loop i {
+    initial .out: [RtInterval] = [];
+    while i < count;
+    out' = out.push(RtInterval(lo: gi(slot.ints, i * 2), hi: gi(slot.ints, i * 2 + 1)));
+  }.out
+}
+
+/// Extracts all owned child [Word]s referenced by [slot] according to its `ObjTag`.
+///
+/// ## Params
+/// - [slot]: Slot whose child references should be inspected.
+///
+/// ## Returns
+/// Array of owned child [Word]s (empty for strictly acyclic leaves).
+slot_child_words(slot: HeapSlot) -> [Word] {
+  t = slot.hdr.tag;
+  if t == obj_tag_bigint()
+    || t == obj_tag_rope_leaf()
+    || t == obj_tag_bytes_buf()
+    || t == obj_tag_range()
+    || t == obj_tag_interval_set() { [] } else if t == obj_tag_atom_payload()
+    || t == obj_tag_pmap()
+    || t == obj_tag_pset()
+    || t == obj_tag_pam_seq()
+    || t == obj_tag_bytes_slice() { if slot.words.len > 0 then [gw(slot.words, 0)] else [] } else if t
+    == obj_tag_rope_concat()
+    || t == obj_tag_pvec_root() {
+    if slot.words.len >= 2 then [gw(slot.words, 0), gw(slot.words, 1)] else slot.words
+  } else if t == obj_tag_pam_seq_node() {
+    if slot.words.len >= 3 { [gw(slot.words, 0), gw(slot.words, 1), gw(slot.words, 2)] } else { slot.words }
+  } else if t == obj_tag_pmap_node() {
+    if slot.words.len >= 4 {
+      [gw(slot.words, 0), gw(slot.words, 1), gw(slot.words, 2), gw(slot.words, 3)]
+    } else { slot.words }
+  } else if t == obj_tag_tuple()
+    || t == obj_tag_array()
+    || t == obj_tag_pvec_node()
+    || t == obj_tag_closure()
+    || t == obj_tag_record() {
+    if slot.hdr.len < slot.words.len then slot.words.slice(0, slot.hdr.len) else slot.words
+  } else { [] }
+}
+
+/// Updates `hdr.len` in place on a uniquely owned `PVecNode` slot.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address.
+/// - [new_len]: New logical length (`<= hdr.cap`).
+///
+/// ## Returns
+/// Updated [RtHeap]. Backing addresses here have the raw-pointer precondition of `heap_coll.rs:164`.
+heap_set_header_len(heap: RtHeap, addr: int, new_len: int) -> RtHeap {
+  slot = heap_slot_at_known_address(heap, addr);
+  heap_slot_set(heap, addr, slot with { hdr = slot.hdr with { len = new_len } })
+}
+
+/// Returns `true` iff [heap] slot at [addr] exists, is live, and has `refcount == 1`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address.
+///
+/// ## Returns
+/// `true` iff uniquely owned (`refcount == 1`). Backing addresses here have the raw-pointer precondition of
+/// `heap_coll.rs:139`.
+heap_is_unique_ptr(heap: RtHeap, addr: int) -> bool {
+  slot = heap_slot_at_known_address(heap, addr);
+  slot.alive && slot.hdr.refcount == 1
+}
+
+/// Validates that slot [addr] is live and carries [expected_tag], returning the slot.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address.
+/// - [expected_tag]: Required `ObjTag` discriminant.
+///
+/// ## Returns
+/// Validated live [HeapSlot], or [#rtErr].
+heap_expect_slot_tag(heap: RtHeap, addr: int, expected_tag: int) -> HeapSlot | RtError = match heap_slot_get(
+  heap,
+  addr,
+) {
+  #rtErr(e) -> #rtErr(e),
+  slot -> if !slot.alive || slot.hdr.refcount == 0 {
+    rt_err_ref_count("header accessed after refcount reached zero")
+  } else if slot.hdr.tag != expected_tag { rt_err_tag_mismatch(expected_tag, slot.hdr.tag) } else { slot },
+};

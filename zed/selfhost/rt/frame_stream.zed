@@ -1,0 +1,244 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/frame_stream.rs
+
+import rt.codec_bin_core.{
+  BinCodecError,
+  Endian,
+  LengthWidth,
+  bin_err_bad_encoding,
+  bin_err_budget_exceeded,
+  bin_err_frame_too_large,
+  bin_err_invalid_config,
+  bin_err_truncated,
+  check_and_reserve,
+  length_width_byte_len,
+};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
+
+/// Wire format and its configured size ceiling.
+type FrameMode = #fixedSize(int) | #delimited((int, int)) | #lengthPrefixed((LengthWidth, Endian, int));
+
+/// A complete frame carries the absolute offset of its first payload byte.
+struct OwnedFrame { base_offset: int, payload: [int] }
+
+/// Incremental decoder state. A target below zero means that the length header is incomplete.
+struct FrameDecoder {
+  mode: FrameMode,
+  consumed: int,
+  start: int,
+  header_start: int,
+  header: [int],
+  target: int,
+  payload: [int],
+  failed: bool,
+}
+
+/// Checks the configuration and anchors an empty decoder at the supplied byte offset.
+frame_decoder_new(mode: FrameMode, base: int) -> FrameDecoder | BinCodecError {
+  size = match mode { #fixedSize(n) -> n, _ -> -1 };
+  match mode {
+    #fixedSize(n) -> if n < 1 { bin_err_invalid_config("fixedSize", "frame size must be >= 1") } else {
+      FrameDecoder(
+        mode:,
+        consumed: base,
+        start: base,
+        header_start: base,
+        header: [],
+        target: size,
+        payload: [],
+        failed: false,
+      )
+    },
+    _ -> FrameDecoder(
+      mode:,
+      consumed: base,
+      start: base,
+      header_start: base,
+      header: [],
+      target: size,
+      payload: [],
+      failed: false,
+    ),
+  }
+}
+
+/// Maps frame families to their runtime diagnostic layer.
+local frame_layer(mode: FrameMode) -> Utf8String = match mode {
+  #fixedSize(_) -> "fixedSize",
+  #delimited(_) -> "delimited",
+  #lengthPrefixed(_) -> "lengthPrefixed",
+};
+
+/// Error returned by every call after the first failure.
+local frame_latched(d: FrameDecoder) -> BinCodecError = bin_err_bad_encoding(
+  d.consumed,
+  frame_layer(d.mode),
+  "decoder latched after prior error",
+);
+
+/// Result of consuming one segment of the current chunk.
+struct FrameStep { next: FrameDecoder, count: int, frame: OwnedFrame | #none, status: #ok | BinCodecError }
+
+/// Saves a diagnostic and retains the committed prefix of the stream.
+local frame_fail(d: FrameDecoder, err: BinCodecError) -> FrameStep = FrameStep(
+  next: d with { failed = true },
+  count: 0,
+  frame: #none,
+  status: err,
+);
+
+/// Moves the payload to the output and resets the next frame's offsets.
+local frame_emit(d: FrameDecoder, count: int) -> FrameStep {
+  goal = match d.mode { #fixedSize(n) -> n, _ -> -1 };
+  frame = OwnedFrame(base_offset: d.start, payload: d.payload);
+  next = d with { header = [], target = goal, start = d.consumed, header_start = d.consumed, payload = [] };
+  FrameStep(next:, count:, frame:, status: #ok)
+}
+
+/// Appends a bounded payload segment after checking its allocation budget.
+local frame_append(
+  d: FrameDecoder,
+  chunk: [int],
+  pos: int,
+  n: int,
+  used: int,
+  done: bool,
+  limited: bool,
+  heap: RtHeap,
+) -> FrameStep {
+  check = check_and_reserve(limited, heap, d.payload.len, n, d.consumed, frame_layer(d.mode));
+  match check {
+    true -> {
+      next = d with {
+        payload = d.payload.concat(chunk.slice(pos, pos + n)),
+        consumed = saturating_add_u64(d.consumed, used),
+      };
+      if done then frame_emit(next, used) else FrameStep(next:, count: used, frame: #none, status: #ok)
+    },
+    false -> frame_fail(d, bin_err_budget_exceeded(d.consumed, frame_layer(d.mode), n)),
+    err -> frame_fail(d, err),
+  }
+}
+
+/// Continues the current length header and validates the announced payload before reserving space.
+local frame_header(
+  d: FrameDecoder,
+  chunk: [int],
+  pos: int,
+  width: LengthWidth,
+  endian: Endian,
+  limit: int,
+  limited: bool,
+  heap: RtHeap,
+) -> FrameStep {
+  size = length_width_byte_len(width);
+  take = min(size - d.header.len, chunk.len - pos);
+  header = d.header.concat(chunk.slice(pos, pos + take));
+  consumed = saturating_add_u64(d.consumed, take);
+  next = d with { header = header, consumed = consumed };
+  if header.len < size { FrameStep(next:, count: take, frame: #none, status: #ok) } else {
+    len = loop i {
+      initial .value = 0;
+      while i < size;
+      at = if endian == #big then i else size - 1 - i;
+      value' = bitOr(shl(value, 8), header[at] else #outOfBounds -> 0);
+    }.value;
+    if len > limit {
+      frame_fail(next, bin_err_frame_too_large(d.header_start, "lengthPrefixed", len, limit))
+    } else {
+      payload = next with { start = consumed, target = len };
+      match check_and_reserve(limited, heap, 0, len, consumed, "lengthPrefixed") {
+        true -> if len == 0 then frame_emit(payload, take) else FrameStep(
+          next: payload,
+          count: take,
+          frame: #none,
+          status: #ok,
+        ),
+        false -> frame_fail(payload, bin_err_budget_exceeded(consumed, "lengthPrefixed", len)),
+        err -> frame_fail(payload, err),
+      }
+    }
+  }
+}
+
+/// Searches through at most the first byte past the available room.
+local delimiter_step(
+  d: FrameDecoder,
+  chunk: [int],
+  pos: int,
+  delimiter: int,
+  limit: int,
+  limited: bool,
+  heap: RtHeap,
+) -> FrameStep {
+  room = limit - d.payload.len;
+  end = min(chunk.len, pos + room + 1);
+  stop = loop {
+    initial .at = pos;
+    while at < end && (chunk[at] else #outOfBounds -> -1) != delimiter;
+    at' = at + 1;
+  }.at;
+  if stop < end {
+    frame_append(d, chunk, pos, stop - pos, stop - pos + 1, true, limited, heap)
+  } else if chunk.len - pos > room {
+    frame_fail(d, bin_err_frame_too_large(d.start, "delimited", limit + 1, limit))
+  } else { frame_append(d, chunk, pos, chunk.len - pos, chunk.len - pos, false, limited, heap) }
+}
+
+/// Feeds an arbitrary chunk, preserving earlier complete frames on a later failure.
+frame_decoder_push_chunk(d: FrameDecoder, chunk: [int], limited: bool, heap: RtHeap, out: [OwnedFrame]) -> (
+  FrameDecoder,
+  [OwnedFrame],
+  #ok | BinCodecError,
+) {
+  if d.failed { (d, out, frame_latched(d)) } else {
+    s = loop {
+      initial pos = 0;
+      initial .cur = d;
+      initial .frames = out;
+      initial .status: #ok | BinCodecError = #ok;
+      while pos < chunk.len && !cur.failed;
+      next = match cur.mode {
+        #delimited((byte, limit)) -> delimiter_step(cur, chunk, pos, byte, limit, limited, heap),
+        #lengthPrefixed((width, endian, limit)) -> if cur.target < 0 {
+          frame_header(cur, chunk, pos, width, endian, limit, limited, heap)
+        } else {
+          n = min(cur.target - cur.payload.len, chunk.len - pos);
+          frame_append(cur, chunk, pos, n, n, cur.payload.len + n == cur.target, limited, heap)
+        },
+        #fixedSize(size) -> {
+          n = min(size - cur.payload.len, chunk.len - pos);
+          frame_append(cur, chunk, pos, n, n, cur.payload.len + n == size, limited, heap)
+        },
+      };
+      pos' = pos + next.count;
+      cur' = next.next;
+      status' = next.status;
+      frames' = match next.frame { #none -> frames, f -> frames.push(f) };
+    };
+    (s.cur, s.frames, s.status)
+  }
+}
+
+/// Finalizes the stream, distinguishing a partial header from a partial payload.
+frame_decoder_finish(d: FrameDecoder) -> (FrameDecoder, #ok | BinCodecError) {
+  r: #ok | BinCodecError = if d.failed { frame_latched(d) } else {
+    match d.mode {
+      #fixedSize(n) -> if d.payload.len == 0 then #ok else bin_err_truncated(
+        d.start,
+        "fixedSize",
+        n,
+        d.payload.len,
+      ),
+      #delimited(_) -> if d.payload.len == 0 then #ok else bin_err_truncated(d.consumed, "delimited", 1, 0),
+      #lengthPrefixed((w, _, _)) -> if d.target >= 0 {
+        bin_err_truncated(d.start, "lengthPrefixed", d.target, d.payload.len)
+      } else if d.header.len > 0 {
+        bin_err_truncated(d.header_start, "lengthPrefixed", length_width_byte_len(w), d.header.len)
+      } else { #ok },
+    }
+  };
+  match r { #ok -> (d, #ok), err -> (d with { failed = true }, err) }
+}

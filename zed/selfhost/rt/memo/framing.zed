@@ -1,0 +1,87 @@
+//! Mirrors: crates/zed-rt/src/memo/hasher.rs
+
+/// Framing tag constants (`KIND_*`) and canonical value discriminants (`VAL_*`).
+///
+/// ## Fields
+/// - [custom_domain]: `0x00`
+/// - [tag]: `0x01`
+/// - [bool_tag]: `0x02`
+/// - [u8_tag]: `0x03`
+/// - [u32_tag]: `0x04`
+/// - [u64_tag]: `0x05`
+/// - [i64_tag]: `0x06`
+/// - [u128_tag]: `0x07`
+/// - [i128_tag]: `0x08`
+/// - [bytes_tag]: `0x09`
+/// - [str_tag]: `0x0a`
+/// - [digest_tag]: `0x0b`
+/// - [slice_tag]: `0x0c`
+/// - [variant_tag]: `0x0e`
+/// - [end_tag]: `0x0f`
+struct FramingTags {
+  custom_domain: int,
+  tag: int,
+  bool_tag: int,
+  u8_tag: int,
+  u32_tag: int,
+  u64_tag: int,
+  i64_tag: int,
+  u128_tag: int,
+  i128_tag: int,
+  bytes_tag: int,
+  str_tag: int,
+  digest_tag: int,
+  slice_tag: int,
+  variant_tag: int,
+  end_tag: int,
+}
+
+/// Returns the canonical `zed-hash` framing tag table.
+///
+/// ## Returns
+/// Populated [FramingTags] matching `crates/zed-hash/src/hasher.rs`.
+framing_tags() -> FramingTags = FramingTags(
+  custom_domain: 0,
+  tag: 1,
+  bool_tag: 2,
+  u8_tag: 3,
+  u32_tag: 4,
+  u64_tag: 5,
+  i64_tag: 6,
+  u128_tag: 7,
+  i128_tag: 8,
+  bytes_tag: 9,
+  str_tag: 10,
+  digest_tag: 11,
+  slice_tag: 12,
+  variant_tag: 14,
+  end_tag: 15,
+);
+
+/// Converts a UTF-8 string into an array of unsigned byte values (`0..=255`).
+///
+/// ## Params
+/// - [text]: Source string.
+///
+/// ## Returns
+/// Raw UTF-8 byte array.
+str_to_utf8_bytes(text: Utf8String) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < text.byte_len;
+  out' = out.push(text.byte_at(i) else #outOfBounds -> 0);
+}.out;
+
+/// Appends [n] little-endian bytes of [val] onto [buf].
+///
+/// ## Params
+/// - [buf]: Owned byte buffer.
+/// - [val]: Unsigned integer value.
+/// - [n]: Byte count (`4`, `8`, or `16`).
+///
+/// ## Returns
+/// Extended byte buffer.
+push_le_bytes(buf: [int], val: int, n: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < n;
+  out' = out.push(bitAnd(shr(val, i * 8), 255));
+}.out;

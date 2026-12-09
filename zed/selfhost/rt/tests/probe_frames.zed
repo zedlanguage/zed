@@ -1,0 +1,59 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.codec_bin_core.{bin_codec_error_display, bin_cursor_with_base_offset};
+
+import rt.frame_stream.{FrameMode, frame_decoder_finish, frame_decoder_new, frame_decoder_push_chunk};
+
+import rt.heap.{heap_new, heap_with_memory_limit};
+
+import rt.rt_core_io_ports_rvc_bin_frame.{decode_delimited_slice};
+
+import rt.text_ws.{utf8_bytes};
+
+/// Observes streamed frame starts, payloads, sticky errors and the corresponding delimited slice.
+probe_frames(kind: int, bs: [int], cut: int, base: int, budget: int) -> [int] {
+  heap = if budget < 0 then heap_new() else heap_with_memory_limit(budget);
+  mode: FrameMode = if kind == 0 { #fixedSize(3) } else if kind == 1 { #delimited((10, 4)) } else {
+    #lengthPrefixed((#w2, if kind == 2 then #little else #big, 6))
+  };
+  match frame_decoder_new(mode, base) {
+    #binInvalidConfig(e) -> utf8_bytes(bin_codec_error_display(#binInvalidConfig(e))),
+    #binBudgetExceeded(e) -> utf8_bytes(bin_codec_error_display(#binBudgetExceeded(e))),
+    #binBadEncoding(e) -> utf8_bytes(bin_codec_error_display(#binBadEncoding(e))),
+    #binTruncated(e) -> utf8_bytes(bin_codec_error_display(#binTruncated(e))),
+    #binFrameTooLarge(e) -> utf8_bytes(bin_codec_error_display(#binFrameTooLarge(e))),
+    d -> {
+      (a, first, r1) = frame_decoder_push_chunk(d, bs.slice(0, cut), budget >= 0, heap, []);
+      (b, all, r2) = frame_decoder_push_chunk(a, bs.slice(cut, bs.len), budget >= 0, heap, first);
+      (c, r3) = frame_decoder_finish(b);
+      (_, r4) = frame_decoder_finish(c);
+      flat = loop i {
+        initial .acc: [int] = [];
+        while i < all.len;
+        match all[i] {
+          #outOfBounds -> {
+            acc' = acc.push(-9);
+          },
+          f -> {
+            acc' = acc.push(f.base_offset).concat(f.payload).push(-2);
+          },
+        };
+      }.acc;
+      trace = loop i {
+        initial .out = flat;
+        while i < 4;
+        r = [r1, r2, r3, r4][i] else #outOfBounds -> #ok;
+        out' = match r {
+          #ok -> out.push(-1),
+          err -> out.push(-1).concat(utf8_bytes(bin_codec_error_display(err))),
+        };
+      }.out;
+      if kind == 1 {
+        match decode_delimited_slice(bin_cursor_with_base_offset(bs, base), 10, 4) {
+          (cur, frame) -> trace.push(-3).push(cur.pos).push(frame.base_offset).concat(frame.bytes),
+          err -> trace.push(-4).concat(utf8_bytes(bin_codec_error_display(err))),
+        }
+      } else { trace }
+    },
+  }
+}

@@ -1,0 +1,266 @@
+//! Mirrors: crates/zed-rt/src/port_policy_retry.rs
+
+import rt.port_policy.{
+  Deadline,
+  ManualClock,
+  PolicyErr,
+  PolicyError,
+  deadline_check,
+  deadline_ns_val,
+  manual_clock_advance_ns,
+  manual_clock_now_ns,
+  policy_err_is_retryable,
+  policy_sat_add_u64,
+  policy_splitmix64,
+};
+
+import rt.port_types.{CommitStrength, commit_strength_allows_retry_or_hedge, commit_strength_atom_name};
+
+import rt.word.{Word, word_unit};
+
+import rt.word_atoms.{mask_u64, u32_max, u64_max};
+
+/// Deterministic bounded retry backoff schedule.
+///
+/// ## Variants
+/// - [#constant]: Fixed `delay_ns` pause between retries.
+/// - [#linear]: `(base_ns, step_ns, max_ns)` yielding `min(max_ns, base_ns + retry_index * step_ns)`.
+/// - [#exponential]: `(base_ns, max_ns)` yielding `min(max_ns, base_ns << min(retry_index, 63))`.
+/// - [#deterministicJitter]: `(base_ns, max_ns, seed)` bounded in `[cap / 2, cap]`.
+type BackoffSchedule = #constant(int)
+  | #linear((int, int, int))
+  | #exponential((int, int))
+  | #deterministicJitter((int, int, int));
+
+/// Saturating unsigned 64-bit multiplication (`min(u64_max, a * b)`).
+///
+/// ## Params
+/// - [a]: Left non-negative integer.
+/// - [b]: Right non-negative integer.
+///
+/// ## Returns
+/// Saturated `u64` product.
+local sat_mul_u64(a: int, b: int) -> int {
+  p = a * b;
+  if p > u64_max() then u64_max() else p
+}
+
+/// Computes capped exponential delay `min(max_ns, base_ns << min(retry_index, 63))`.
+///
+/// ## Params
+/// - [base_ns]: Initial retry delay in nanoseconds.
+/// - [retry_index]: Zero-based retry attempt index.
+/// - [max_ns]: Upper delay ceiling in nanoseconds.
+///
+/// ## Returns
+/// Clamped nanosecond delay.
+local exp_cap(base_ns: int, retry_index: int, max_ns: int) -> int {
+  shift = if retry_index < 0 { 0 } else if retry_index > 63 { 63 } else { retry_index };
+  raw = sat_mul_u64(base_ns, shl(1, shift));
+  if raw > max_ns then max_ns else raw
+}
+
+/// Computes the deterministic backoff delay in nanoseconds for 0-based [retry_index].
+///
+/// Matches `BackoffSchedule::delay_for_attempt` bit-for-bit across constant, linear, exponential, and seeded
+/// SplitMix64 jitter schedules.
+///
+/// ## Params
+/// - [sched]: Configured [BackoffSchedule].
+/// - [retry_index]: Zero-based retry index.
+///
+/// ## Returns
+/// Backoff pause duration in nanoseconds.
+backoff_delay_for_attempt(sched: BackoffSchedule, retry_index: int) -> int = match sched {
+  #constant(delay_ns) -> delay_ns,
+  #linear((base_ns, step_ns, max_ns)) -> {
+    inc = sat_mul_u64(step_ns, retry_index);
+    raw = policy_sat_add_u64(base_ns, inc);
+    if raw > max_ns then max_ns else raw
+  },
+  #exponential((base_ns, max_ns)) -> exp_cap(base_ns, retry_index, max_ns),
+  #deterministicJitter((base_ns, max_ns, seed)) -> {
+    cap = exp_cap(base_ns, retry_index, max_ns);
+    if cap <= 1 { cap } else {
+      half = cap / 2;
+      span = cap - half + 1;
+      // Weyl increment (2^64 / phi) mixed via SplitMix64 matches Rust verbatim.
+      mix_in = bitXor(mask_u64(seed), mask_u64(retry_index * 11400714819323198485));
+      mixed = policy_splitmix64(mix_in);
+      // `span >= 1` here since `cap >= 2`; the handler is never taken.
+      q = mixed / span else #divByZero -> 0;
+      rem = mixed - q * span;
+      half + rem
+    }
+  },
+};
+
+/// Successful execution telemetry returned by [retry_policy_execute].
+///
+/// ## Fields
+/// - [value]: Result [Word] produced by the successful attempt.
+/// - [attempts]: Total attempts executed (`1` means succeeded on initial try).
+/// - [total_backoff_ns]: Total deterministic backoff nanoseconds advanced across retries.
+struct RetryOutcome { value: Word, attempts: int, total_backoff_ns: int }
+
+/// Port `retry(n, backoff:)` combinator.
+///
+/// ## Fields
+/// - [max_retries]: Maximum retries permitted after the initial attempt.
+/// - [backoff]: Deterministic [BackoffSchedule].
+struct RetryPolicy { max_retries: int, backoff: BackoffSchedule }
+
+/// Creates a [RetryPolicy] allowing up to [max_retries] retries after initial attempt.
+///
+/// ## Params
+/// - [max_retries]: Non-negative retry limit.
+/// - [backoff]: Deterministic [BackoffSchedule].
+///
+/// ## Returns
+/// Constructed [RetryPolicy].
+retry_policy_new(max_retries: int, backoff: BackoffSchedule) -> RetryPolicy = RetryPolicy(
+  max_retries:,
+  backoff:,
+);
+
+/// Verifies that [commit] permits retries (`#transactional` or `#idempotent` only).
+///
+/// Strictly refuses `#raw` with `#policyErr(#contractMismatch(...))`.
+///
+/// ## Params
+/// - [rp]: Retry policy.
+/// - [commit]: Output port [CommitStrength].
+///
+/// ## Returns
+/// `true` if allowed, or [#policyErr].
+retry_policy_validate_for(rp: RetryPolicy, commit: CommitStrength) -> bool | PolicyError {
+  _ = rp.max_retries;
+  if !commit_strength_allows_retry_or_hedge(commit) {
+    #policyErr(
+      #contractMismatch(
+        "retry policy is forbidden on #"
+          ++ commit_strength_atom_name(commit)
+          ++ " ports; requires #transactional or #idempotent",
+      ),
+    )
+  } else { true }
+}
+
+/// Computes next backoff delay or returns terminal error when retries/deadline expire.
+///
+/// ## Params
+/// - [rp]: Retry policy.
+/// - [attempt]: Zero-based failed attempt index.
+/// - [err]: Failure observed on [attempt].
+/// - [now_ns]: Monotonic timestamp after failed attempt.
+/// - [has_deadline]: `true` when [dl] enforces a deadline.
+/// - [dl]: Active deadline (used when [has_deadline] is `true`).
+///
+/// ## Returns
+/// Backoff nanoseconds to sleep before next retry, or terminal [#policyErr].
+local next_backoff_or_stop(
+  rp: RetryPolicy,
+  attempt: int,
+  err: PolicyErr,
+  now_ns: int,
+  has_deadline: bool,
+  dl: Deadline,
+) -> int | PolicyError {
+  if !policy_err_is_retryable(err) || attempt >= rp.max_retries { #policyErr(err) } else {
+    delay = backoff_delay_for_attempt(rp.backoff, attempt);
+    if has_deadline {
+      next_ns = policy_sat_add_u64(now_ns, delay);
+      if next_ns >= deadline_ns_val(dl) { #policyErr(#timeout((deadline_ns_val(dl), next_ns))) } else {
+        delay
+      }
+    } else { delay }
+  }
+}
+
+/// Executes [op] with deterministic retry and backoff over [clk].
+///
+/// Refuses `#raw` ports before attempt 0, retries only retryable [PolicyErr]s, and stops before overshooting
+/// optional deadline [dl].
+///
+/// ## Params
+/// - [rp]: Retry policy.
+/// - [commit]: Output port [CommitStrength].
+/// - [clk]: Initial [ManualClock].
+/// - [has_deadline]: `true` when [dl] is enforced.
+/// - [dl]: Optional monotonic [Deadline].
+/// - [op]: Attempt closure `(attempt, clk) -> (new_clk, val | PolicyError)`.
+///
+/// ## Returns
+/// Final clock and the attempt outcome or error.
+retry_policy_execute(
+  rp: RetryPolicy,
+  commit: CommitStrength,
+  clk: ManualClock,
+  has_deadline: bool,
+  dl: Deadline,
+  op: (int, ManualClock) -> (ManualClock, Word | PolicyError),
+) -> (ManualClock, RetryOutcome | PolicyError) = match retry_policy_validate_for(rp, commit) {
+  #policyErr(e) -> (clk, #policyErr(e)),
+  _ -> {
+    st = loop {
+      initial .cur_clk = clk;
+      initial attempt = 0;
+      initial total_backoff_ns = 0;
+      initial .done = false;
+      initial .ok_out = RetryOutcome(value: word_unit(), attempts: 0, total_backoff_ns: 0);
+      initial .err_out: PolicyErr | #none = #none;
+      while !done;
+      pre_err = if has_deadline {
+        match deadline_check(dl, manual_clock_now_ns(cur_clk)) { #policyErr(e) -> e, _ -> #none }
+      } else { #none };
+      match pre_err {
+        #none -> {
+          (nxt_clk, result) = op(attempt, cur_clk);
+          match result {
+            #policyErr(e) -> match next_backoff_or_stop(
+              rp,
+              attempt,
+              e,
+              manual_clock_now_ns(nxt_clk),
+              has_deadline,
+              dl,
+            ) {
+              #policyErr(stop_e) -> {
+                cur_clk' = nxt_clk;
+                done' = true;
+                err_out' = stop_e;
+              },
+              delay -> {
+                cur_clk' = manual_clock_advance_ns(nxt_clk, delay);
+                total_backoff_ns' = policy_sat_add_u64(total_backoff_ns, delay);
+                attempt' = attempt + 1;
+              },
+            },
+            val -> {
+              cur_clk' = nxt_clk;
+              post_err = if has_deadline {
+                match deadline_check(dl, manual_clock_now_ns(nxt_clk)) { #policyErr(e) -> e, _ -> #none }
+              } else { #none };
+              done' = true;
+              match post_err {
+                #none -> {
+                  raw_att = attempt + 1;
+                  att = if raw_att > u32_max() then u32_max() else raw_att;
+                  ok_out' = RetryOutcome(value: val, attempts: att, total_backoff_ns:);
+                },
+                pe -> {
+                  err_out' = pe;
+                },
+              };
+            },
+          }
+        },
+        pe -> {
+          done' = true;
+          err_out' = pe;
+        },
+      };
+    };
+    (st.cur_clk, match st.err_out { #none -> st.ok_out, e -> #policyErr(e) })
+  },
+};

@@ -1,0 +1,305 @@
+//! Mirrors: crates/zed-rt/src/pam_mutate.rs
+
+import rt.pam_balance.{wb_balance_owned};
+
+import rt.pam_monoid.{PamMonoid};
+
+import rt.pam_node.{
+  alloc_node,
+  is_unique_ptr,
+  node_ref,
+  node_set,
+  refresh_node,
+  release_opt,
+  retain_live_opt,
+};
+
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none, record_reuse_opt};
+
+import rt.pam_types.{PamError, PamOrdFn, PamVal};
+
+/// Single descent step recording an ancestor handle and branch direction.
+///
+/// ## Fields
+/// - [ptr]: Ancestor node handle.
+/// - [went_left]: `true` when descent followed `ptr.left`, `false` for `ptr.right`.
+struct PathStep { ptr: int, went_left: bool }
+
+/// Result of descending a tree searching for a target key.
+///
+/// ## Fields
+/// - [path]: Ancestors traversed above the hit or insertion leaf.
+/// - [unique_prefix]: Length of leading uniquely owned (`rc == 1`) prefix of [path].
+/// - [found]: Matching node handle on hit, or `-1` ([opt_node_none]) on miss.
+struct FindPathResult { path: [PathStep], unique_prefix: int, found: int }
+
+/// Descends from [first] searching for [key] under [ord], recording the path and leading unique-ownership
+/// prefix length.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [first]: Non-empty root handle.
+/// - [ord]: Key comparator.
+/// - [key]: Target key.
+///
+/// ## Returns
+/// [FindPathResult] or [PamError].
+find_path(arena: PamArena, first: int, ord: PamOrdFn, key: PamVal) -> FindPathResult | PamError {
+  res = loop {
+    initial .path: [PathStep] = [];
+    initial .unique_prefix = 0;
+    initial still_unique = true;
+    initial cur = first;
+    initial .found = opt_node_none();
+    initial .err: PamError | #none = #none;
+    while !opt_node_is_none(cur) && opt_node_is_none(found) && match err { #none -> true, _ -> false };
+    n = node_ref(arena, cur);
+    match ord(key, n.key) {
+      #pamErr(e) -> {
+        err' = #pamErr(e);
+      },
+      #eq -> {
+        found' = cur;
+      },
+      cmp -> {
+        if still_unique {
+          if is_unique_ptr(arena, cur) {
+            unique_prefix' = unique_prefix + 1;
+          } else {
+            still_unique' = false;
+          };
+        };
+        went_left = cmp == #lt;
+        path' = path.push(PathStep(ptr: cur, went_left:));
+        cur' = if went_left then n.left else n.right;
+      },
+    };
+  };
+  match res.err {
+    #pamErr(e) -> #pamErr(e),
+    #none -> FindPathResult(path: res.path, unique_prefix: res.unique_prefix, found: res.found),
+  }
+}
+
+/// Detaches and returns the child handle stored at [step]'s branch slot.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [step]: Ancestor [PathStep].
+///
+/// ## Returns
+/// Pair `(updated_arena, detached_child)`.
+take_step_slot(arena: PamArena, step: PathStep) -> (PamArena, int) {
+  n = node_ref(arena, step.ptr);
+  if step.went_left { (node_set(arena, step.ptr, n with { left = opt_node_none() }), n.left) } else {
+    (node_set(arena, step.ptr, n with { right = opt_node_none() }), n.right)
+  }
+}
+
+/// Overwrites [step]'s branch slot with [child] on a uniquely owned node.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [step]: Ancestor [PathStep].
+/// - [child]: Replacement optional child handle.
+///
+/// ## Returns
+/// Updated [PamArena].
+set_step_slot(arena: PamArena, step: PathStep, child: int) -> PamArena {
+  n = node_ref(arena, step.ptr);
+  updated = if step.went_left then n with { left = child } else n with { right = child };
+  node_set(arena, step.ptr, updated)
+}
+
+/// Rebuilds one shared copy-on-write ancestor [step] around updated [child].
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [step]: Shared ancestor [PathStep].
+/// - [child]: Owned replacement child handle.
+/// - [rebalance]: Whether to invoke `WB(3, 2)` rebalancing.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, new_parent)` or `(arena, budget, PamError)`.
+local rebuild_cow_step(
+  arena: PamArena,
+  m: PamMonoid,
+  step: PathStep,
+  child: int,
+  rebalance: bool,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  n = node_ref(arena, step.ptr);
+  sib = if step.went_left then n.right else n.left;
+  a1 = retain_live_opt(arena, sib);
+  (l, r) = if step.went_left then (child, sib) else (sib, child);
+  (a2, b2, built) = alloc_node(a1, m, n.key, n.val, l, r, budget);
+  match built {
+    #pamErr(e) -> (a2, b2, #pamErr(e)),
+    p -> if rebalance then wb_balance_owned(a2, m, p, b2) else (a2, b2, p),
+  }
+}
+
+/// Phase 2 of [rebuild_mutate_path]: Perceus in-place reuse of the uniquely owned ancestors at depths
+/// `[0, unique_prefix)`, deepest first, with optional rebalancing.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [first]: Original root handle (released on error below the root).
+/// - [path]: Recorded ancestor steps from root downward.
+/// - [unique_prefix]: Leading count of uniquely owned ancestors in [path].
+/// - [child0]: Rebuilt child produced by phase 1.
+/// - [rebalance]: `true` when subtree cardinality changed.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, new_opt_root)` or `(arena, budget, PamError)`.
+local reuse_unique_prefix(
+  arena: PamArena,
+  m: PamMonoid,
+  first: int,
+  path: [PathStep],
+  unique_prefix: int,
+  child0: int,
+  rebalance: bool,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  uniq = loop {
+    initial .a = arena;
+    initial .b = budget;
+    initial u = unique_prefix;
+    initial .child: int | PamError = child0;
+    while u > 0 && match child { #pamErr(_) -> false, _ -> true };
+    u_next = u - 1;
+    step = path[u_next] else #outOfBounds -> PathStep(ptr: opt_node_none(), went_left: false);
+    a1 = if u_next > 0 {
+      par = path[u_next - 1] else #outOfBounds -> PathStep(ptr: opt_node_none(), went_left: false);
+      (a_t, _old) = take_step_slot(a, par);
+      a_t
+    } else { a };
+    cur_c = match child { #pamErr(_) -> opt_node_none(), p -> p };
+    a2 = refresh_node(set_step_slot(a1, step, cur_c), m, step.ptr);
+    (a3, b1) = record_reuse_opt(a2, b);
+    if rebalance {
+      (a4, b2, bal) = wb_balance_owned(a3, m, step.ptr, b1);
+      match bal {
+        #pamErr(e) -> {
+          a' = if u_next > 0 then release_opt(a4, first) else a4;
+          b' = b2;
+          child' = #pamErr(e);
+          u' = 0;
+        },
+        p -> {
+          a' = a4;
+          b' = b2;
+          child' = p;
+          u' = u_next;
+        },
+      };
+    } else {
+      a' = a3;
+      b' = b1;
+      child' = step.ptr;
+      u' = u_next;
+    };
+  };
+  (uniq.a, uniq.b, uniq.child)
+}
+
+/// Rebuilds a recorded descent [path] bottom-up using copy-on-write below [unique_prefix] and zero-allocation
+/// Perceus in-place reuse above it.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [first]: Original root handle (released on error or when `unique_prefix == 0`).
+/// - [path]: Recorded ancestor steps from root downward.
+/// - [unique_prefix]: Leading count of uniquely owned ancestors in [path].
+/// - [child0]: Replacement child handle below the deepest path step.
+/// - [rebalance]: `true` when subtree cardinality changed (`insert` leaf / `remove`).
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, new_opt_root)` or `(arena, budget, PamError)`.
+rebuild_mutate_path(
+  arena: PamArena,
+  m: PamMonoid,
+  first: int,
+  path: [PathStep],
+  unique_prefix: int,
+  child0: int,
+  rebalance: bool,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  // Phase 1: copy-on-write rebuild of shared suffix below `unique_prefix`.
+  cow = loop {
+    initial .a = arena;
+    initial .b = budget;
+    initial d = path.len;
+    initial .child: int | PamError = child0;
+    while d > unique_prefix && match child { #pamErr(_) -> false, _ -> true };
+    d_next = d - 1;
+    step = path[d_next] else #outOfBounds -> PathStep(ptr: opt_node_none(), went_left: false);
+    cur_c = match child { #pamErr(_) -> opt_node_none(), p -> p };
+    (a1, b1, built) = rebuild_cow_step(a, m, step, cur_c, rebalance, b);
+    match built {
+      #pamErr(e) -> {
+        a' = release_opt(a1, first);
+        b' = b1;
+        child' = #pamErr(e);
+        d' = unique_prefix;
+      },
+      p -> {
+        a' = a1;
+        b' = b1;
+        child' = p;
+        d' = d_next;
+      },
+    };
+  };
+  match cow.child {
+    #pamErr(e) -> (cow.a, cow.b, #pamErr(e)),
+    c_ok -> if unique_prefix == 0 { (release_opt(cow.a, first), cow.b, c_ok) } else {
+      // Detach and release the replaced child below the unique boundary.
+      bnd = path[unique_prefix - 1] else #outOfBounds -> PathStep(ptr: opt_node_none(), went_left: false);
+      (a_det, old_slot) = take_step_slot(cow.a, bnd);
+      a_rel = release_opt(a_det, old_slot);
+      // Phase 2: in-place reuse and optional rebalancing along the unique prefix.
+      reuse_unique_prefix(a_rel, m, first, path, unique_prefix, c_ok, rebalance, cow.b)
+    },
+  }
+}
+
+/// Rebuilds a non-empty mutation path returning the guaranteed non-empty new root.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [first]: Original root handle.
+/// - [path]: Recorded ancestor steps.
+/// - [unique_prefix]: Leading count of unique ancestors.
+/// - [child]: Non-empty replacement child handle.
+/// - [rebalance]: Whether to rebalance along the path.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, new_root)` or `(arena, budget, PamError)`.
+rebuild_nonempty_path(
+  arena: PamArena,
+  m: PamMonoid,
+  first: int,
+  path: [PathStep],
+  unique_prefix: int,
+  child: int,
+  rebalance: bool,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  (a1, b1, res) = rebuild_mutate_path(arena, m, first, path, unique_prefix, child, rebalance, budget);
+  match res {
+    #pamErr(e) -> (a1, b1, #pamErr(e)),
+    root_opt -> (a1, b1, if opt_node_is_none(root_opt) then child else root_opt),
+  }
+}

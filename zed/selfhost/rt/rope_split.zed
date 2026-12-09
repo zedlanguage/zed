@@ -1,0 +1,303 @@
+//! Mirrors: crates/zed-rt/src/rope.rs
+
+import rt.heap.{heap_alloc_raw, heap_release_live, heap_retain_live};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get, heap_word_from_ptr, len_to_u32, rc_header_new};
+
+import rt.heap_tags.{RtError, obj_tag_rope_leaf, rt_err_invalid_utf8, rt_err_out_of_bounds};
+
+import rt.rope_balance.{heap_rope_join_owned};
+
+import rt.rope_utf8.{alloc_rope_leaf_bytes, count_utf8_chars, heap_rope_meta, heap_rope_node};
+
+import rt.word.{Word, word_unit};
+
+import span.utf8.{is_utf8_cont_byte};
+
+/// Allocates a new `RopeLeaf` copying byte slice `[offset..offset + len]` from [src_addr].
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::copy_rope_leaf_range` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [src_addr]: 1-based slot address of source `RopeLeaf`.
+/// - [src_len]: Source leaf byte length.
+/// - [offset]: Starting byte offset inside the source leaf.
+/// - [len]: Byte length to copy.
+/// - [chars]: Exact Unicode scalar count of the copied range.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_leaf_word)`, or [#rtErr].
+local copy_rope_leaf_range(heap: RtHeap, src_addr: int, src_len: int, offset: int, len: int, chars: int) -> (
+  RtHeap,
+  Word,
+)
+  | RtError = match len_to_u32(len) {
+  #rtErr(e) -> #rtErr(e),
+  len_u32 -> match len_to_u32(chars) {
+    #rtErr(e) -> #rtErr(e),
+    chars_u32 -> match heap_slot_get(heap, src_addr) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> {
+        src_bytes = slot.bytes.slice(0, src_len);
+        piece = src_bytes.slice(offset, offset + len);
+        hdr = rc_header_new(obj_tag_rope_leaf(), 0, 0, len_u32, len_u32, chars_u32);
+        match heap_alloc_raw(heap, hdr, [], piece, []) {
+          #rtErr(e) -> #rtErr(e),
+          (h1, dst) -> (h1, heap_word_from_ptr(dst)),
+        }
+      },
+    },
+  },
+};
+
+/// Splits a validated `RopeLeaf` at UTF-8 boundary [split_at] into two fresh leaves.
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::split_rope_leaf` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [leaf]: Borrowed `RopeLeaf` word.
+/// - [total_leaf]: Total byte length of [leaf].
+/// - [split_at]: Validated UTF-8 boundary offset (`0 < split_at < total_leaf`).
+/// - [left_chars]: Scalar count of `leaf[..split_at]`.
+/// - [right_chars]: Scalar count of `leaf[split_at..]`.
+///
+/// ## Returns
+/// Triple `(updated_heap, left_leaf, right_leaf)`, or [#rtErr].
+local split_rope_leaf(
+  heap: RtHeap,
+  leaf: Word,
+  total_leaf: int,
+  split_at: int,
+  left_chars: int,
+  right_chars: int,
+) -> (RtHeap, Word, Word) | RtError = match heap_ptr_of(leaf) {
+  #rtErr(e) -> #rtErr(e),
+  src_addr -> match copy_rope_leaf_range(heap, src_addr, total_leaf, 0, split_at, left_chars) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, lw) -> match copy_rope_leaf_range(
+      h1,
+      src_addr,
+      total_leaf,
+      split_at,
+      total_leaf - split_at,
+      right_chars,
+    ) {
+      #rtErr(e) -> #rtErr(e),
+      (h2, rw) -> (h2, lw, rw),
+    },
+  },
+};
+
+/// Rejoins collected left and right borrowed sibling spines bottom-up around a split point.
+///
+/// Retains each sibling on demand before calling [heap_rope_join_owned]. Mirrors
+/// `crates/zed-rt/src/rope.rs::rejoin_split_siblings` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left_init]: Initial owned left half at the split leaf/node.
+/// - [right_init]: Initial owned right half at the split leaf/node.
+/// - [left_sibs]: Borrowed left ancestors ordered top-to-bottom.
+/// - [right_sibs]: Borrowed right ancestors ordered top-to-bottom.
+///
+/// ## Returns
+/// Triple `(updated_heap, left_rope, right_rope)`, or [#rtErr].
+local rejoin_split_siblings(
+  heap: RtHeap,
+  left_init: Word,
+  right_init: Word,
+  left_sibs: [Word],
+  right_sibs: [Word],
+) -> (RtHeap, Word, Word) | RtError {
+  // Fold left siblings in reverse (deepest first) onto `left_acc`.
+  ls = loop {
+    initial i = left_sibs.len;
+    initial .h = heap;
+    initial .acc = left_init;
+    initial .err: RtError | #none = #none;
+    initial failed = false;
+    while i > 0 && !failed;
+    idx = i - 1;
+    sib = left_sibs[idx] else #outOfBounds -> word_unit();
+    h1 = heap_retain_live(h, sib);
+    match heap_rope_join_owned(h1, sib, acc) {
+      #rtErr(e) -> {
+        err' = #rtErr(e);
+        failed' = true;
+      },
+      (h2, w) -> {
+        h' = h2;
+        acc' = w;
+        i' = idx;
+      },
+    };
+  };
+  match ls.err {
+    #rtErr(e) -> #rtErr(e),
+    #none -> {
+      // Fold right siblings in reverse (deepest first) onto `right_acc`.
+      rs = loop {
+        initial j = right_sibs.len;
+        initial .h = ls.h;
+        initial .acc = right_init;
+        initial .err: RtError | #none = #none;
+        initial failed = false;
+        while j > 0 && !failed;
+        idx = j - 1;
+        sib = right_sibs[idx] else #outOfBounds -> word_unit();
+        h1 = heap_retain_live(h, sib);
+        match heap_rope_join_owned(h1, acc, sib) {
+          #rtErr(e) -> {
+            err' = #rtErr(e);
+            failed' = true;
+          },
+          (h2, w) -> {
+            h' = h2;
+            acc' = w;
+            j' = idx;
+          },
+        };
+      };
+      match rs.err { #rtErr(e) -> #rtErr(e), #none -> (rs.h, ls.acc, rs.acc) }
+    },
+  }
+}
+
+/// Descends a validated non-trivial split point `0 < byte_idx < total` and rejoins halves.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [word]: Validated live rope word.
+/// - [byte_idx]: Interior byte split offset (`0 < byte_idx < total`).
+///
+/// ## Returns
+/// Triple `(updated_heap, left_rope, right_rope)`, or [#rtErr].
+local split_interior_byte(heap: RtHeap, word: Word, byte_idx: int) -> (RtHeap, Word, Word) | RtError {
+  // Descend from root collecting borrowed left and right ancestor siblings.
+  walk = loop {
+    initial .h = heap;
+    initial cur = word;
+    initial local_off = byte_idx;
+    initial .left_sibs: [Word] = [];
+    initial .right_sibs: [Word] = [];
+    initial .left_acc = word_unit();
+    initial .right_acc = word_unit();
+    initial .err: RtError | #none = #none;
+    initial done = false;
+    while !done;
+    node = heap_rope_node(h, cur);
+    if !node.is_concat {
+      // Reached target leaf: verify split falls on a UTF-8 lead byte boundary.
+      split_at = local_off;
+      lead_byte = node.bytes[split_at] else #outOfBounds -> 0;
+      bad_utf8 = split_at > node.bytes.len || split_at < node.bytes.len && is_utf8_cont_byte(lead_byte);
+      if bad_utf8 {
+        err' = rt_err_invalid_utf8(byte_idx);
+        done' = true;
+      } else {
+        left_chars = count_utf8_chars(node.bytes.slice(0, split_at));
+        right_chars = if node.chars >= left_chars then node.chars - left_chars else 0;
+        match split_rope_leaf(h, cur, node.bytes.len, split_at, left_chars, right_chars) {
+          #rtErr(e) -> {
+            err' = #rtErr(e);
+            done' = true;
+          },
+          (h1, lw, rw) -> {
+            h' = h1;
+            left_acc' = lw;
+            right_acc' = rw;
+            done' = true;
+          },
+        };
+      };
+    } else if local_off < node.body.left_bytes {
+      right_sibs' = right_sibs.push(node.body.right);
+      cur' = node.body.left;
+    } else if local_off == node.body.left_bytes {
+      // Exact internal node boundary: retain both children directly with zero leaf copies.
+      h1 = heap_retain_live(h, node.body.left);
+      h2 = heap_retain_live(h1, node.body.right);
+      h' = h2;
+      left_acc' = node.body.left;
+      right_acc' = node.body.right;
+      done' = true;
+    } else {
+      left_sibs' = left_sibs.push(node.body.left);
+      local_off' = local_off - node.body.left_bytes;
+      cur' = node.body.right;
+    };
+  };
+  match walk.err {
+    #rtErr(e) -> #rtErr(e),
+    #none -> rejoin_split_siblings(walk.h, walk.left_acc, walk.right_acc, walk.left_sibs, walk.right_sibs),
+  }
+}
+
+/// Splits a borrowed rope at [byte_idx] into `(left, right)` in `O(log N)` time.
+///
+/// Validates `0 <= byte_idx <= byte_len` and confirms [byte_idx] lands on a UTF-8 character boundary,
+/// returning `OutOfBounds` or `InvalidUtf8` otherwise. Mirrors
+/// `crates/zed-rt/src/rope.rs::rope_split_byte_inner` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [word]: Borrowed rope word.
+/// - [byte_idx]: Byte split position.
+///
+/// ## Returns
+/// Triple `(updated_heap, left_rope, right_rope)`, or [#rtErr].
+heap_rope_split_byte(heap: RtHeap, word: Word, byte_idx: int) -> (RtHeap, Word, Word)
+  | RtError = match heap_rope_meta(heap, word) {
+  #rtErr(e) -> #rtErr(e),
+  meta -> if byte_idx < 0 || byte_idx > meta.bytes {
+    rt_err_out_of_bounds(byte_idx, meta.bytes)
+  } else if byte_idx == 0 {
+    match alloc_rope_leaf_bytes(heap, []) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, empty) -> (heap_retain_live(h1, word), empty, word),
+    }
+  } else if byte_idx == meta.bytes {
+    match alloc_rope_leaf_bytes(heap, []) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, empty) -> (heap_retain_live(h1, word), word, empty),
+    }
+  } else { split_interior_byte(heap, word, byte_idx) },
+};
+
+/// Extracts the sub-rope `word[start..end]` in `O(log N)` time via two byte splits.
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::rope_slice_bytes_inner` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [word]: Borrowed rope word.
+/// - [start]: Inclusive starting UTF-8 byte offset.
+/// - [end]: Exclusive ending UTF-8 byte offset.
+///
+/// ## Returns
+/// Pair `(updated_heap, sub_rope_word)`, or [#rtErr].
+heap_rope_slice_bytes(heap: RtHeap, word: Word, start: int, end: int) -> (RtHeap, Word)
+  | RtError = match heap_rope_meta(heap, word) {
+  #rtErr(e) -> #rtErr(e),
+  meta -> if start < 0 || start > end || end > meta.bytes {
+    bad = if end > start then end else start;
+    rt_err_out_of_bounds(bad, meta.bytes)
+  } else {
+    match heap_rope_split_byte(heap, word, start) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, prefix, rest) -> {
+        h2 = heap_release_live(h1, prefix);
+        match heap_rope_split_byte(h2, rest, end - start) {
+          #rtErr(e) -> #rtErr(e),
+          (h3, mid, suffix) -> {
+            h4 = heap_release_live(h3, rest);
+            h5 = heap_release_live(h4, suffix);
+            (h5, mid)
+          },
+        }
+      },
+    }
+  },
+};

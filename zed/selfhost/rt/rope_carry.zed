@@ -1,0 +1,208 @@
+//! Mirrors: crates/zed-rt/src/rope_balance.rs
+
+import rt.heap.{heap_alloc_raw, heap_retain_live};
+
+import rt.heap_coll.{slot_read_concat};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get, heap_word_from_ptr, rc_header_new};
+
+import rt.heap_tags.{RtError, obj_tag_rope_concat, obj_tag_rope_leaf};
+
+import rt.rope_balance.{heap_rope_alloc_concat_owned, heap_rope_join_owned};
+
+import rt.rope_utf8.{rope_leaf_coalesce_bytes, rope_meta_valid};
+
+import rt.word.{Word};
+
+import rt.word_atoms.{u32_max};
+
+/// Coalesces two borrowed small `RopeLeaf` nodes into a single `RopeLeaf` in `O(1)`.
+///
+/// Callers ensure `len(left) + len(right) <= rope_leaf_coalesce_bytes()`. Mirrors
+/// `crates/zed-rt/src/rope_balance.rs::coalesce_leaves` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Borrowed left `RopeLeaf` word.
+/// - [right]: Borrowed right `RopeLeaf` word.
+///
+/// ## Returns
+/// Pair `(updated_heap, coalesced_leaf_word)`, or [#rtErr].
+heap_rope_coalesce_leaves(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Word)
+  | RtError = match heap_ptr_of(left) {
+  #rtErr(e) -> #rtErr(e),
+  pl -> match heap_ptr_of(right) {
+    #rtErr(e) -> #rtErr(e),
+    pr -> match heap_slot_get(heap, pl) {
+      #rtErr(e) -> #rtErr(e),
+      sl -> match heap_slot_get(heap, pr) {
+        #rtErr(e) -> #rtErr(e),
+        sr -> {
+          bl = sl.bytes.slice(0, sl.hdr.len);
+          br = sr.bytes.slice(0, sr.hdr.len);
+          // Saturate char total at `u32_max()` matching `u32::saturating_add`.
+          raw_chars = sl.hdr.reserved + sr.hdr.reserved;
+          chars_total = if raw_chars > u32_max() then u32_max() else raw_chars;
+          merged = bl.concat(br);
+          hdr = rc_header_new(obj_tag_rope_leaf(), 0, 0, merged.len, merged.len, chars_total);
+          match heap_alloc_raw(heap, hdr, [], merged, []) {
+            #rtErr(e) -> #rtErr(e),
+            (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Attempts `O(1)` root tail-leaf coalescing for `Concat(body, tail) ++ right_leaf`.
+///
+/// When [left] is a `RopeConcat` whose right child is a leaf and the combined byte length fits within
+/// [rope_leaf_coalesce_bytes], coalesces the tail leaf directly and shares `body.left` without descending the
+/// tree. Mirrors `crates/zed-rt/src/rope_balance.rs::try_append_tail_leaf` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Borrowed left rope word.
+/// - [right]: Borrowed right leaf word.
+/// - [right_bytes]: Byte length of [right].
+///
+/// ## Returns
+/// Pair `(updated_heap, merged_word)` when applied, `(heap, #none)` otherwise, or [#rtErr].
+heap_rope_try_append_tail_leaf(heap: RtHeap, left: Word, right: Word, right_bytes: int) -> (
+  RtHeap,
+  Word | #none,
+)
+  | RtError = match heap_ptr_of(left) {
+  #rtErr(_) -> (heap, #none),
+  addr -> match heap_slot_get(heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> {
+      if slot.hdr.tag != obj_tag_rope_concat() { (heap, #none) } else {
+        body = slot_read_concat(slot);
+        tail_meta = rope_meta_valid(heap, body.right);
+        if tail_meta.height == 0 && tail_meta.bytes + right_bytes <= rope_leaf_coalesce_bytes() {
+          match heap_rope_coalesce_leaves(heap, body.right, right) {
+            #rtErr(e) -> #rtErr(e),
+            (h1, merged_tail) -> {
+              // Retain shared left body before constructing the new root concat node.
+              h2 = heap_retain_live(h1, body.left);
+              match heap_rope_alloc_concat_owned(h2, body.left, merged_tail) {
+                #rtErr(e) -> #rtErr(e),
+                (h3, out) -> (h3, out),
+              }
+            },
+          }
+        } else { (heap, #none) }
+      }
+    },
+  },
+};
+
+/// Runs the binary-carry ascent loop along [left]'s left spine after root eligibility check.
+///
+/// Maintains a strictly decreasing chain of balanced right subtrees along the left spine (`h(L) > h(R)` for
+/// spine links; `h(L) == h(R)` for complete balanced power-of-2 subtrees).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap] (with [right] already retained once).
+/// - [left]: Borrowed left rope word.
+/// - [right]: Owned initial carry leaf word (`height == 0`).
+///
+/// ## Returns
+/// Pair `(updated_heap, result_word)`, or [#rtErr].
+local carry_leaf_loop(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Word) | RtError {
+  st = loop {
+    initial .h = heap;
+    initial .carry = right;
+    initial carry_h = 0;
+    initial .cur = left;
+    initial .attach = false;
+    initial .done = false;
+    initial .err: RtError | #none = #none;
+    initial failed = false;
+    while !done && !failed;
+    match heap_ptr_of(cur) {
+      #rtErr(e) -> {
+        err' = #rtErr(e);
+        failed' = true;
+      },
+      caddr -> match heap_slot_get(h, caddr) {
+        #rtErr(e) -> {
+          err' = #rtErr(e);
+          failed' = true;
+        },
+        cslot -> {
+          if cslot.hdr.tag == obj_tag_rope_concat() {
+            body = slot_read_concat(cslot);
+            hl = rope_meta_valid(h, body.left).height;
+            hr = rope_meta_valid(h, body.right).height;
+            if hl > hr && hr == carry_h {
+              // Equal-height carry ripple: pair `body.right` with `carry` and step left.
+              h1 = heap_retain_live(h, body.right);
+              match heap_rope_alloc_concat_owned(h1, body.right, carry) {
+                #rtErr(e) -> {
+                  err' = #rtErr(e);
+                  failed' = true;
+                },
+                (h2, next_carry) -> {
+                  h' = h2;
+                  carry' = next_carry;
+                  carry_h' = if carry_h >= 255 then 255 else carry_h + 1;
+                  cur' = body.left;
+                },
+              };
+            } else {
+              // Stop rippling: attach directly when spine order holds, else AVL-join.
+              attach' = hl > hr && hr > carry_h || hl == hr && cslot.hdr.aux >= carry_h;
+              done' = true;
+            };
+          } else {
+            attach' = carry_h == 0;
+            done' = true;
+          };
+        },
+      },
+    };
+  };
+  match st.err {
+    #rtErr(e) -> #rtErr(e),
+    #none -> {
+      h1 = heap_retain_live(st.h, st.cur);
+      if st.attach { heap_rope_alloc_concat_owned(h1, st.cur, st.carry) } else {
+        heap_rope_join_owned(h1, st.cur, st.carry)
+      }
+    },
+  }
+}
+
+/// Amortized `O(1)` left-leaning binary-carry leaf append for any leaf chunk size.
+///
+/// Returns `(heap, #none)` when [left] is right-heavy (`h(L) < h(R)`), falling back to [heap_rope_join_owned]
+/// so AVL double rotations preserve exact balance. Mirrors
+/// `crates/zed-rt/src/rope_balance.rs::try_append_carry_leaf` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Borrowed left rope word.
+/// - [right]: Borrowed right leaf word.
+///
+/// ## Returns
+/// Pair `(updated_heap, result_word)` or `(heap, #none)`, or [#rtErr].
+heap_rope_try_append_carry_leaf(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Word | #none)
+  | RtError = match heap_ptr_of(left) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_slot_get(heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> {
+      right_heavy = if slot.hdr.tag == obj_tag_rope_concat() {
+        body = slot_read_concat(slot);
+        rope_meta_valid(heap, body.left).height < rope_meta_valid(heap, body.right).height
+      } else { false };
+      if right_heavy { (heap, #none) } else {
+        h1 = heap_retain_live(heap, right);
+        match carry_leaf_loop(h1, left, right) { #rtErr(e) -> #rtErr(e), (h2, out) -> (h2, out) }
+      }
+    },
+  },
+};

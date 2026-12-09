@@ -1,0 +1,114 @@
+//! Mirrors: crates/zed-rt/src/rope_text.rs
+
+import ds.id.{fill_ints};
+
+import rt.heap.{heap_release_live};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtError};
+
+import rt.pvec.{heap_alloc_pvec};
+
+import rt.rope.{heap_alloc_rope_bytes_unchecked, heap_rope_to_utf8_bytes};
+
+import rt.rope_utf8.{utf8_char_width};
+
+import rt.word.{Word};
+
+/// Follows proper-prefix links until the next byte can extend the matched prefix.
+local advance_match(pat: [int], links: [int], matched: int, b: int) -> int {
+  k = loop {
+    initial .j = matched;
+    while j > 0 && (pat[j] else #outOfBounds -> -1) != b;
+    j' = links[j - 1] else #outOfBounds -> 0;
+  }.j;
+  if (pat[k] else #outOfBounds -> -1) == b then k + 1 else k
+}
+
+/// Computes KMP proper-prefix lengths for the UTF-8 separator, including overlapping prefixes.
+local prefix_lengths(pat: [int]) -> [int] = loop i {
+  initial .links = fill_ints(pat.len, 0);
+  initial matched = 0;
+  while i + 1 < pat.len;
+  next = advance_match(pat, links, matched, pat[i + 1] else #outOfBounds -> -1);
+  links' = links.set(i + 1, next) else #outOfBounds -> [];
+  matched' = next;
+}.links;
+
+/// Finds the nonoverlapping segments, including empties and the final tail.
+local byte_ranges(bs: [int], pat: [int]) -> [(int, int)] {
+  if pat.len == 0 {
+    loop {
+      initial pos = 0;
+      initial .out: [(int, int)] = [];
+      while pos < bs.len;
+      next = pos + utf8_char_width(bs[pos] else #outOfBounds -> 0);
+      out' = out.push((pos, next));
+      pos' = next;
+    }.out
+  } else {
+    links = prefix_lengths(pat);
+    st = loop i {
+      initial .start = 0;
+      initial matched = 0;
+      initial .out: [(int, int)] = [];
+      while i < bs.len;
+      n = advance_match(pat, links, matched, bs[i] else #outOfBounds -> -1);
+      if n == pat.len {
+        out' = out.push((start, i + 1 - n));
+        start' = i + 1;
+        matched' = 0;
+      } else {
+        matched' = n;
+      };
+    };
+    st.out.push((st.start, bs.len))
+  }
+}
+
+/// Allocates segment ropes and transfers their references to the persistent result vector.
+local pack_segments(heap: RtHeap, bs: [int], ranges: [(int, int)]) -> (RtHeap, Word) | RtError {
+  st = loop i {
+    initial .h = heap;
+    initial .words: [Word] = [];
+    initial .status: #ok | RtError = #ok;
+    while i < ranges.len && match status { #ok -> true, #rtErr(_) -> false };
+    (lo, hi) = ranges[i] else #outOfBounds -> (0, 0);
+    match heap_alloc_rope_bytes_unchecked(h, bs.slice(lo, hi)) {
+      #rtErr(e) -> {
+        status' = #rtErr(e);
+      },
+      (next, piece) -> {
+        h' = next;
+        words' = words.push(piece);
+      },
+    };
+  };
+  match st.status {
+    #rtErr(e) -> #rtErr(e),
+    #ok -> match heap_alloc_pvec(st.h, st.words) {
+      #rtErr(e) -> #rtErr(e),
+      (h, vec) -> {
+        released = loop i {
+          initial .a = h;
+          while i < st.words.len;
+          a' = match st.words[i] { #outOfBounds -> a, w -> heap_release_live(a, w) };
+        }.a;
+        (released, vec)
+      },
+    },
+  }
+}
+
+/// Splits by a valid UTF-8 rope, or into Unicode scalars for an empty separator.
+heap_rope_split(heap: RtHeap, w: Word, sep: Word) -> (RtHeap, Word) | RtError = match heap_rope_to_utf8_bytes(
+  heap,
+  w,
+) {
+  #rtErr(e) -> #rtErr(e),
+  bs -> match heap_rope_to_utf8_bytes(heap, sep) {
+    #rtErr(e) -> #rtErr(e),
+    pat -> pack_segments(heap, bs, byte_ranges(bs, pat)),
+  },
+};

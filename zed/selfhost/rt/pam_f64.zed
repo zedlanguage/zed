@@ -1,0 +1,30 @@
+//! Mirrors: crates/zed-rt/src/pam_f64.rs
+
+/// Error returned when a runtime `Word` does not match the numeric scalar type required by a checked PAM
+/// summation monoid.
+///
+/// ## Fields
+/// - [expected]: Expected scalar type (`"int"` or `"f64"`).
+/// - [actual_tag]: Tag discriminant observed on the rejected `Word`.
+struct NumericWordError { expected: Utf8String, actual_tag: int }
+
+/// Classification state of an [ExactF64Acc] superaccumulator.
+///
+/// ## Variants
+/// - [#empty]: Exact additive identity (`-0.0`).
+/// - [#finite]: Finite two's-complement fixed-point sum stored in `limbs`.
+/// - [#posInf]: Exact positive infinity (`+Inf`).
+/// - [#negInf]: Exact negative infinity (`-Inf`).
+/// - [#nan]: Canonical quiet NaN (including `+Inf + -Inf`).
+type AccKind = #empty | #finite | #posInf | #negInf | #nan;
+
+/// Exact associative and commutative IEEE-754 `f64` superaccumulator.
+///
+/// Guarantees rotation-invariant $O(\log n)$ `range_summary` and `prefix_summary` queries with exact
+/// nearest-even IEEE-754 rounding and `-0.0` empty identity.
+///
+/// ## Fields
+/// - [limbs]: 34 unsigned 64-bit limbs in little-endian two's-complement order.
+/// - [kind]: Current [AccKind] classification.
+/// - [has_pos_zero]: `true` if any `+0.0` or non-zero finite addend was seen.
+struct ExactF64Acc { limbs: [int], kind: AccKind, has_pos_zero: bool }

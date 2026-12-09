@@ -1,0 +1,317 @@
+//! Mirrors: crates/zed-rt/src/word_cmp_key.rs
+
+import rt.heap_coll.{slot_child_words};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
+
+import rt.heap_tags.{
+  RtErr,
+  RtError,
+  obj_tag_array,
+  obj_tag_atom_payload,
+  obj_tag_bigint,
+  obj_tag_bytes_buf,
+  obj_tag_bytes_slice,
+  obj_tag_closure,
+  obj_tag_interval_set,
+  obj_tag_pam_seq,
+  obj_tag_pmap,
+  obj_tag_pset,
+  obj_tag_pvec_root,
+  obj_tag_range,
+  obj_tag_record,
+  obj_tag_rope_concat,
+  obj_tag_rope_leaf,
+  obj_tag_tuple,
+};
+
+import rt.word.{Word, word_is_scalar, word_unit};
+
+import rt.word_atoms.{mask_u64, tag_atom, tag_bool, tag_f64, tag_heap_ptr, tag_int, tag_unit};
+
+/// Hashes one 64-bit key through `PtrHasher` byte-wise FNV/Fx mix + Murmur avalanche.
+///
+/// ## Params
+/// - [k]: Integer key to hash.
+///
+/// ## Returns
+/// Mixed unsigned 64-bit hash value.
+local hash_u64_key(k: int) -> int {
+  u = mask_u64(k);
+  acc = loop i {
+    initial .h = 0;
+    while i < 8;
+    b = bitAnd(shr(u, i * 8), 255);
+    h' = mask_u64(bitXor(rotl64(h, 5), b) * 5871781006564002453);
+  }.h;
+  mix_ptr_hash(acc)
+}
+
+/// Deterministic open-addressed hash set over `int` keys for `O(1)` DAG memoization.
+///
+/// ## Fields
+/// - [occupied]: Parallel occupancy bitmap array (`len == 0` or power of two).
+/// - [keys]: Stored key array aligned 1-to-1 with [occupied].
+/// - [len]: Count of inserted distinct keys.
+struct PtrSet { occupied: [bool], keys: [int], len: int }
+
+/// Creates an empty [PtrSet] with zero heap allocation.
+///
+/// ## Returns
+/// Empty [PtrSet].
+ptr_set_new() -> PtrSet = PtrSet(occupied: [], keys: [], len: 0);
+
+/// Returns `true` iff [key] is present in [set] in `O(1)` expected time.
+///
+/// ## Params
+/// - [set]: Hash set to query.
+/// - [key]: Integer key (address or packed address pair).
+///
+/// ## Returns
+/// Membership boolean.
+ptr_set_contains(set: PtrSet, key: int) -> bool {
+  cap = set.occupied.len;
+  if cap == 0 { false } else {
+    mask = cap - 1;
+    loop {
+      initial idx = bitAnd(hash_u64_key(key), mask);
+      initial .found = false;
+      initial done = false;
+      while !done;
+      occ = set.occupied[idx] else #outOfBounds -> false;
+      if !occ {
+        done' = true;
+      } else if (set.keys[idx] else #outOfBounds -> 0) == key {
+        found' = true;
+        done' = true;
+      } else {
+        idx' = bitAnd(idx + 1, mask);
+      };
+    }.found
+  }
+}
+
+/// Allocates a fresh empty table of capacity [new_cap] and re-inserts all live entries.
+///
+/// ## Params
+/// - [set]: Existing [PtrSet].
+/// - [new_cap]: Target power-of-two capacity.
+///
+/// ## Returns
+/// Grown [PtrSet].
+local ptr_set_grow(set: PtrSet, new_cap: int) -> PtrSet {
+  mask = new_cap - 1;
+  init_occ = loop i {
+    initial .o: [bool] = [];
+    while i < new_cap;
+    o' = o.push(false);
+  }.o;
+  init_keys = loop i {
+    initial .k: [int] = [];
+    while i < new_cap;
+    k' = k.push(0);
+  }.k;
+  rebuilt = loop i {
+    initial .occ = init_occ;
+    initial .ks = init_keys;
+    while i < set.occupied.len;
+    if set.occupied[i] else #outOfBounds -> false {
+      entry = set.keys[i] else #outOfBounds -> 0;
+      pos = loop {
+        initial .p = bitAnd(hash_u64_key(entry), mask);
+        while occ[p] else #outOfBounds -> false;
+        p' = bitAnd(p + 1, mask);
+      }.p;
+      occ' = occ.set(pos, true) else #outOfBounds -> [];
+      ks' = ks.set(pos, entry) else #outOfBounds -> [];
+    };
+  };
+  PtrSet(occupied: rebuilt.occ, keys: rebuilt.ks, len: set.len)
+}
+
+/// Inserts [key] into [set], returning `(updated_set, inserted_new)`.
+///
+/// ## Params
+/// - [set]: Owned [PtrSet].
+/// - [key]: Integer key to insert.
+///
+/// ## Returns
+/// Pair `(next_set, was_new)` where `was_new` is `true` iff [key] was absent.
+ptr_set_insert(set: PtrSet, key: int) -> (PtrSet, bool) {
+  s1 = if set.len * 10 >= set.occupied.len * 7 {
+    nc = if set.occupied.len == 0 then 16 else set.occupied.len * 2;
+    ptr_set_grow(set, nc)
+  } else { set };
+  mask = s1.occupied.len - 1;
+  probe = loop {
+    initial .idx = bitAnd(hash_u64_key(key), mask);
+    initial .exists = false;
+    initial done = false;
+    while !done;
+    if !(s1.occupied[idx] else #outOfBounds -> false) {
+      done' = true;
+    } else if (s1.keys[idx] else #outOfBounds -> 0) == key {
+      exists' = true;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  };
+  if probe.exists { (s1, false) } else {
+    nocc = s1.occupied.set(probe.idx, true) else #outOfBounds -> [];
+    nkeys = s1.keys.set(probe.idx, key) else #outOfBounds -> [];
+    (PtrSet(occupied: nocc, keys: nkeys, len: s1.len + 1), true)
+  }
+}
+
+/// Packs an unordered pair of slot addresses into a single canonical memo key.
+///
+/// ## Params
+/// - [a]: First slot address.
+/// - [b]: Second slot address.
+///
+/// ## Returns
+/// Canonical packed integer `min(a, b) * 2^32 + max(a, b)`.
+norm_ptr_pair_key(a: int, b: int) -> int {
+  lo = if a <= b then a else b;
+  hi = if a <= b then b else a;
+  shl(lo, 32) + hi
+}
+
+/// Returns canonical cross-type ordering rank (`0..=13`) matching Rust `word_cmp_key::tag_rank`.
+///
+/// ## Params
+/// - [w]: Word being ranked.
+/// - [heap_tag]: `ObjTag` discriminant when `w.tag == tag_heap_ptr()`, else `0`.
+///
+/// ## Returns
+/// Rank integer in `[0, 13]`.
+tag_rank(w: Word, heap_tag: int) -> int = if w.tag == tag_unit() { 0 } else if w.tag == tag_bool() {
+  1
+} else if w.tag == tag_int() { 2 } else if w.tag == tag_f64() { 3 } else if w.tag == tag_atom() {
+  4
+} else if w.tag == tag_heap_ptr() {
+  if heap_tag == obj_tag_bigint() { 2 } else if heap_tag == obj_tag_atom_payload() { 4 } else if heap_tag
+    == obj_tag_rope_leaf()
+    || heap_tag == obj_tag_rope_concat() { 5 } else if heap_tag == obj_tag_bytes_buf()
+    || heap_tag == obj_tag_bytes_slice() { 6 } else if heap_tag == obj_tag_tuple() { 7 } else if heap_tag
+    == obj_tag_array()
+    || heap_tag == obj_tag_pvec_root()
+    || heap_tag == obj_tag_pam_seq() { 8 } else if heap_tag == obj_tag_record() { 9 } else if heap_tag
+    == obj_tag_pmap()
+    || heap_tag == obj_tag_pset() { 10 } else if heap_tag == obj_tag_interval_set() { 11 } else { 12 }
+} else { 13 };
+
+/// Returns `true` iff [tag] is a leaf orderable object tag containing zero child closures.
+///
+/// ## Params
+/// - [tag]: `ObjTag` discriminant.
+///
+/// ## Returns
+/// `true` for `BigInt`, `RopeLeaf`, `RopeConcat`, `BytesBuf`, `BytesSlice`, `Range`, `IntervalSet`.
+is_leaf_orderable(tag: int) -> bool = tag == obj_tag_bigint()
+  || tag == obj_tag_rope_leaf()
+  || tag == obj_tag_rope_concat()
+  || tag == obj_tag_bytes_buf()
+  || tag == obj_tag_bytes_slice()
+  || tag == obj_tag_range()
+  || tag == obj_tag_interval_set();
+
+/// Validates that [w] contains no `ObjTag::Closure` at any depth, reusing [visited].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Candidate key word.
+/// - [visited]: Reusable DAG visited [PtrSet].
+///
+/// ## Returns
+/// Updated [PtrSet] when orderable, or [#rtErr] (`TagMismatch` for closures).
+heap_validate_orderable_key_into(heap: RtHeap, w: Word, visited: PtrSet) -> PtrSet | RtError {
+  if word_is_scalar(w) { visited } else {
+    match heap_ptr_of(w) {
+      #rtErr(e) -> #rtErr(e),
+      root_addr -> match heap_slot_get(heap, root_addr) {
+        #rtErr(e) -> #rtErr(e),
+        rslot -> if is_leaf_orderable(rslot.hdr.tag) || ptr_set_contains(visited, root_addr) {
+          visited
+        } else {
+          st = loop {
+            initial work = [w];
+            initial .vis = visited;
+            initial .has_err = false;
+            initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+            while work.len > 0 && !has_err;
+            (rest_raw, cur) = work.pop() else #empty -> ([], word_unit());
+            rest: [Word] = rest_raw;
+            if word_is_scalar(cur) {
+              work' = rest;
+            } else {
+              match heap_ptr_of(cur) {
+                #rtErr(e) -> {
+                  has_err' = true;
+                  err_val' = e;
+                  work' = [];
+                },
+                addr -> match heap_slot_get(heap, addr) {
+                  #rtErr(e) -> {
+                    has_err' = true;
+                    err_val' = e;
+                    work' = [];
+                  },
+                  slot -> if slot.hdr.tag == obj_tag_closure() {
+                    has_err' = true;
+                    err_val' = RtErr(kind: 2, a: obj_tag_tuple(), b: obj_tag_closure(), msg: "");
+                    work' = [];
+                  } else if is_leaf_orderable(slot.hdr.tag) {
+                    work' = rest;
+                  } else {
+                    (vis2, is_new) = ptr_set_insert(vis, addr);
+                    vis' = vis2;
+                    work' = if is_new then rest.concat(slot_child_words(slot)) else rest;
+                  },
+                },
+              };
+            };
+          };
+          if st.has_err then #rtErr(st.err_val) else st.vis
+        },
+      },
+    }
+  }
+}
+
+/// Verifies that [w] contains no `ObjTag::Closure` at any depth (`O(1)` fast path for leaves).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Candidate key word.
+///
+/// ## Returns
+/// `true` when orderable, or [#rtErr] (`TagMismatch`).
+heap_validate_orderable_key(heap: RtHeap, w: Word) -> bool | RtError = match heap_validate_orderable_key_into(
+  heap,
+  w,
+  ptr_set_new(),
+) {
+  #rtErr(e) -> #rtErr(e),
+  _ -> true,
+};
+
+/// Murmur3-style 64-bit avalanche mixer matching `word_cmp_key::hash_key`.
+///
+/// ## Params
+/// - [x]: Raw unsigned 64-bit hash accumulator.
+///
+/// ## Returns
+/// Mixed unsigned 64-bit hash.
+mix_ptr_hash(x: int) -> int {
+  u = mask_u64(x);
+  mask_u64(bitXor(u, shr(u, 33)) * 18397679294719823053)
+}
+
+/// Rotates the address hash within its 64-bit lane.
+rotl64(x: int, n: int) -> int {
+  u = mask_u64(x);
+  k = bitAnd(n, 63);
+  if k == 0 then u else bitOr(mask_u64(shl(u, k)), shr(u, 64 - k))
+}

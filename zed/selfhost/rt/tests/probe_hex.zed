@@ -1,0 +1,48 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.codec_bin_core.{bin_codec_error_display};
+
+import rt.codec_hex.{
+  decode_hex,
+  decode_hex_into,
+  encode_hex,
+  hex_decoder_finish,
+  hex_decoder_new,
+  hex_decoder_push_chunk,
+};
+
+import rt.heap.{heap_new, heap_with_memory_limit};
+
+import rt.text_ws.{utf8_bytes};
+
+/// Records one-shot output, re-encoding, streamed output, and the status after each feed and finish.
+probe_hex(bs: [int], cut: int, base: int, budget: int) -> [int] {
+  heap = if budget < 0 then heap_new() else heap_with_memory_limit(budget);
+  direct = match decode_hex(bs, base, budget >= 0, heap, [42]) {
+    (buf, count) -> {
+      (encoded, n) = encode_hex(buf.slice(1, buf.len), []);
+      [count, n].concat(buf).push(-2).concat(encoded)
+    },
+    err -> [-3].concat(utf8_bytes(bin_codec_error_display(err))),
+  };
+  (a, prefix, r1) = hex_decoder_push_chunk(hex_decoder_new(base), bs.slice(0, cut), budget >= 0, heap, []);
+  (b, out, r2) = hex_decoder_push_chunk(a, bs.slice(cut, bs.len), budget >= 0, heap, prefix);
+  (c, r3) = hex_decoder_finish(b);
+  (_, r4) = hex_decoder_finish(c);
+  statuses = loop i {
+    initial .trace = direct.push(-1).concat(out);
+    while i < 4;
+    status = [r1, r2, r3, r4][i] else #outOfBounds -> #ok;
+    trace' = match status {
+      #ok -> trace.push(-1),
+      err -> trace.push(-1).concat(utf8_bytes(bin_codec_error_display(err))),
+    };
+  };
+  dst = for i in 0..<cut { 83 };
+  (buf, result) = decode_hex_into(bs, base, dst);
+  info: [int] = match result {
+    #written(n) -> [n],
+    err -> [-3].concat(utf8_bytes(bin_codec_error_display(err))),
+  };
+  statuses.trace.push(-9).concat(buf).push(-8).concat(info)
+}

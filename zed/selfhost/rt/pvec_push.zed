@@ -1,0 +1,380 @@
+//! Mirrors: crates/zed-rt/src/pvec_push.rs
+
+import rt.heap.{heap_bump_reuse_count, heap_header, heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{PVecRootBody, heap_is_unique_ptr, heap_set_header_len, heap_write_pvec_root};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pvec.chunk_ops.{pvec_push_chunk_tree};
+
+import rt.pvec_node.{
+  PVecTarget,
+  heap_alloc_pvec_node,
+  heap_alloc_pvec_root_raw,
+  heap_pvec_root_body,
+  pvec_bits,
+  pvec_branch,
+  pvec_clone_node_append,
+  pvec_clone_node_with_slot,
+  pvec_mask,
+  pvec_mode_chunk_tree,
+  pvec_node_len,
+  pvec_node_word_at,
+  pvec_replace_node_slot_in_place,
+  pvec_tail_offset,
+  pvec_unique_prefix,
+  pvec_write_word_at,
+};
+
+import rt.word.{Word, word_is_scalar, word_is_unit, word_raw_eq, word_unit};
+
+/// Appends [val] to the end of persistent vector [old] in `O(1)` amortized time.
+///
+/// Uses Perceus refcount-1 in-place reuse when [old] and its tail (or rightmost chunk-tree leaf) are uniquely
+/// owned with spare capacity (`< 32`). Consumes one ownership reference to [old] on success and retains [val]
+/// on success.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed `PVecRoot` word.
+/// - [val]: Element [Word] to append (validated if heap pointer).
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pvec_word)`, or [#rtErr].
+heap_pvec_push(heap: RtHeap, old: Word, val: Word) -> (RtHeap, Word) | RtError = match heap_pvec_root_body(
+  heap,
+  old,
+) {
+  #rtErr(e) -> #rtErr(e),
+  (old_addr, body) -> {
+    val_ok = if word_is_scalar(val) { true } else {
+      match heap_header(heap, val) { #rtErr(e) -> #rtErr(e), _ -> true }
+    };
+    match val_ok {
+      #rtErr(e) -> #rtErr(e),
+      _ -> if body.pad == pvec_mode_chunk_tree() {
+        pvec_push_chunk_tree(heap, old, old_addr, body, val)
+      } else {
+        // Retain `val` BEFORE checking uniqueness so `val == old` clones cleanly.
+        h1 = heap_retain_live(heap, val);
+        target = PVecTarget(old:, addr: old_addr, body:, unique: heap_is_unique_ptr(h1, old_addr));
+        tail_addr = heap_opt_ptr(body.tail);
+        if tail_addr <= 0 { pvec_push_empty(h1, target, val) } else {
+          tail_len = pvec_node_len(h1, tail_addr);
+          if tail_len < pvec_branch() { pvec_push_in_tail(h1, target, tail_addr, tail_len, val) } else {
+            pvec_push_overflow_tail(h1, target, val)
+          }
+        }
+      },
+    }
+  },
+};
+
+/// Appends owned [val] into an empty `PVecRoot` (`len == 0`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap] (with [val] already retained).
+/// - [target]: Validated [PVecTarget].
+/// - [val]: Retained first element [Word].
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pvec_word)`, or [#rtErr].
+local pvec_push_empty(heap: RtHeap, target: PVecTarget, val: Word) -> (RtHeap, Word)
+  | RtError = match heap_alloc_pvec_node(heap, [val]) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, new_tail) -> {
+    new_body = PVecRootBody(len: 1, root: word_unit(), tail: new_tail, shift: 0, pad: 0);
+    if target.unique {
+      h2 = heap_write_pvec_root(h1, target.addr, new_body);
+      (heap_bump_reuse_count(h2), target.old)
+    } else {
+      match heap_alloc_pvec_root_raw(h1, new_body) {
+        #rtErr(e) -> #rtErr(e),
+        (h2, fresh) -> (heap_release_live(h2, target.old), fresh),
+      }
+    }
+  },
+};
+
+/// Appends owned [val] into a non-full tail buffer (`tail_len < 32`).
+///
+/// Mutates in place with zero heap allocation when both `target` and `tail_addr` are unique.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap] (with [val] already retained).
+/// - [target]: Validated [PVecTarget].
+/// - [tail_addr]: 1-based slot address of `target.body.tail`.
+/// - [tail_len]: Current element count in the tail buffer (`1 <= tail_len < 32`).
+/// - [val]: Retained element [Word].
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pvec_word)`, or [#rtErr].
+local pvec_push_in_tail(heap: RtHeap, target: PVecTarget, tail_addr: int, tail_len: int, val: Word) -> (
+  RtHeap,
+  Word,
+)
+  | RtError = if target.unique && heap_is_unique_ptr(heap, tail_addr) {
+  // Perceus zero-allocation fast path: write word at `tail_len` and bump lengths.
+  h1 = pvec_write_word_at(heap, tail_addr, tail_len, val);
+  h2 = heap_set_header_len(h1, tail_addr, tail_len + 1);
+  h3 = heap_write_pvec_root(h2, target.addr, target.body with { len = target.body.len + 1 });
+  (heap_bump_reuse_count(h3), target.old)
+} else {
+  match pvec_clone_node_append(heap, tail_addr, val) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, new_tail) -> if target.unique {
+      old_tail = target.body.tail;
+      next_body = target.body with { len = target.body.len + 1, tail = new_tail };
+      h2 = heap_write_pvec_root(h1, target.addr, next_body);
+      h3 = heap_bump_reuse_count(h2);
+      (heap_release_live(h3, old_tail), target.old)
+    } else {
+      next_body = target.body with { len = target.body.len + 1, tail = new_tail };
+      match heap_alloc_pvec_root_raw(h1, next_body) {
+        #rtErr(e) -> #rtErr(e),
+        (h2, fresh) -> {
+          h3 = heap_retain_live(h2, target.body.root);
+          (heap_release_live(h3, target.old), fresh)
+        },
+      }
+    },
+  }
+};
+
+/// Flushes a full 32-element tail into the radix-32 trie and installs `[val]` as the new tail.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap] (with [val] already retained).
+/// - [target]: Validated [PVecTarget] whose tail has `len == 32`.
+/// - [val]: Retained new tail element [Word].
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pvec_word)`, or [#rtErr].
+local pvec_push_overflow_tail(heap: RtHeap, target: PVecTarget, val: Word) -> (RtHeap, Word)
+  | RtError = match heap_alloc_pvec_node(heap, [val]) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, new_tail) -> {
+    body = target.body;
+    tail_off = pvec_tail_offset(body.len);
+    // Retain full `body.tail` once so it becomes owned inside the radix trie.
+    h2 = heap_retain_live(h1, body.tail);
+    trie_res = if word_is_unit(body.root) { (h2, body.tail, 0) } else {
+      raw_shift = body.shift;
+      sh = if raw_shift < 0 then 0 else raw_shift;
+      cap_at_shift = shl(pvec_branch(), sh);
+      if tail_off >= cap_at_shift { pvec_grow_root(h2, body.root, body.shift, body.tail) } else {
+        match pvec_push_tail_into_trie(h2, body.root, body.shift, tail_off, body.tail, target.unique) {
+          #rtErr(e) -> #rtErr(e),
+          (h3, r) -> (h3, r, body.shift),
+        }
+      }
+    };
+    match trie_res {
+      #rtErr(e) -> #rtErr(e),
+      (h3, new_root, new_shift) -> {
+        next_body = PVecRootBody(len: body.len + 1, root: new_root, tail: new_tail, shift: new_shift, pad: 0);
+        if target.unique {
+          h4 = heap_write_pvec_root(h3, target.addr, next_body);
+          h5 = heap_bump_reuse_count(h4);
+          h6 = if !word_raw_eq(body.root, new_root) { heap_release_live(h5, body.root) } else { h5 };
+          (heap_release_live(h6, body.tail), target.old)
+        } else {
+          match heap_alloc_pvec_root_raw(h3, next_body) {
+            #rtErr(e) -> #rtErr(e),
+            (h4, fresh) -> (heap_release_live(h4, target.old), fresh),
+          }
+        }
+      },
+    }
+  },
+};
+
+/// Increases trie depth by one level (`shift + 5`), attaching [owned_tail] on the right branch.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old_root]: Existing full trie root word.
+/// - [shift]: Current root shift (`0`, `5`, `10`, ...).
+/// - [owned_tail]: Owned full 32-element leaf to place at the start of the right branch.
+///
+/// ## Returns
+/// Triple `(updated_heap, new_root_word, new_shift)`, or [#rtErr].
+local pvec_grow_root(heap: RtHeap, old_root: Word, shift: int, owned_tail: Word) -> (RtHeap, Word, int)
+  | RtError = match pvec_new_path(heap, shift, owned_tail) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, right_branch) -> {
+    h2 = heap_retain_live(h1, old_root);
+    match heap_alloc_pvec_node(h2, [old_root, right_branch]) {
+      #rtErr(e) -> #rtErr(e),
+      (h3, new_root) -> (h3, new_root, shift + pvec_bits()),
+    }
+  },
+};
+
+/// Wraps [owned_leaf] inside `shift / 5` singleton internal `PVecNode` levels.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [shift]: Target bit shift (`0`, `5`, `10`, ...).
+/// - [owned_leaf]: Owned leaf `PVecNode` word.
+///
+/// ## Returns
+/// Pair `(updated_heap, path_root_word)`, or [#rtErr].
+local pvec_new_path(heap: RtHeap, shift: int, owned_leaf: Word) -> (RtHeap, Word) | RtError {
+  res = loop {
+    initial .h = heap;
+    initial .cur = owned_leaf;
+    initial level = 0;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while level < shift && !has_err;
+    match heap_alloc_pvec_node(h, [cur]) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      (h2, parent) -> {
+        h' = h2;
+        cur' = parent;
+        level' = level + pvec_bits();
+      },
+    };
+  };
+  if res.has_err then #rtErr(res.err) else (res.h, res.cur)
+}
+
+/// Inserts owned full leaf [owned_tail] into non-full trie [root] at index [idx].
+///
+/// Reuses the longest uniquely owned prefix in place when [root_unique] is `true`, and path-copies only
+/// shared nodes along the suffix.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [root]: Existing trie root word.
+/// - [shift]: Bit shift at [root] (`>= 5`).
+/// - [idx]: 32-aligned insertion index (`tail_off`).
+/// - [owned_tail]: Owned full 32-element leaf node.
+/// - [root_unique]: Whether the enclosing `PVecRoot` has `refcount == 1`.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_root_word)`, or [#rtErr].
+local pvec_push_tail_into_trie(
+  heap: RtHeap,
+  root: Word,
+  shift: int,
+  idx: int,
+  owned_tail: Word,
+  root_unique: bool,
+) -> (RtHeap, Word) | RtError {
+  // Descend down existing internal spine until reaching level 5 or a missing branch slot.
+  down = loop {
+    initial .h = heap;
+    initial cur = root;
+    initial level = shift;
+    initial .path: [int] = [];
+    initial .slots: [int] = [];
+    initial .insert_child = owned_tail;
+    initial done = false;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while !done && !has_err;
+    addr = heap_opt_ptr(cur);
+    if addr <= 0 {
+      done' = true;
+    } else {
+      sh = if level < 0 then 0 else level;
+      slot = bitAnd(shr(idx, sh), pvec_mask());
+      nlen = pvec_node_len(h, addr);
+      path' = path.push(addr);
+      slots' = slots.push(slot);
+      if level == pvec_bits() {
+        done' = true;
+      } else if slot < nlen {
+        cur' = pvec_node_word_at(h, addr, slot);
+        level' = level - pvec_bits();
+      } else {
+        // Missing right sub-branch: allocate a vertical singleton chain down to `owned_tail`.
+        match pvec_new_path(h, level - pvec_bits(), owned_tail) {
+          #rtErr(e) -> {
+            has_err' = true;
+            err' = e;
+          },
+          (h2, branch) -> {
+            h' = h2;
+            insert_child' = branch;
+            done' = true;
+          },
+        };
+      };
+    };
+  };
+  if down.has_err { #rtErr(down.err) } else {
+    finish_push_tail_into_trie(down.h, root, down.path, down.slots, down.insert_child, root_unique)
+  }
+}
+
+/// Rebuilds the shared suffix and mutates the deepest unique ancestor in place for tail push.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [root]: Existing trie root word.
+/// - [path]: Top-down 1-based `PVecNode` addresses along the insertion spine.
+/// - [slots]: Slot indices at each level of [path].
+/// - [insert_child]: Owned leaf or freshly allocated sub-branch to insert.
+/// - [root_unique]: Whether the enclosing `PVecRoot` has `refcount == 1`.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_root_word)`, or [#rtErr].
+local finish_push_tail_into_trie(
+  heap: RtHeap,
+  root: Word,
+  path: [int],
+  slots: [int],
+  insert_child: Word,
+  root_unique: bool,
+) -> (RtHeap, Word) | RtError {
+  depth = path.len;
+  unique_prefix = pvec_unique_prefix(heap, root_unique, path);
+  // Path-copy shared suffix nodes from `depth - 1` up to `unique_prefix`.
+  up = loop {
+    initial .h = heap;
+    initial d = depth;
+    initial .child = insert_child;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while d > unique_prefix && !has_err;
+    i = d - 1;
+    p_addr = path[i] else #outOfBounds -> 0;
+    p_slot = slots[i] else #outOfBounds -> 0;
+    step = if i == depth - 1 { pvec_clone_node_append(h, p_addr, child) } else {
+      pvec_clone_node_with_slot(h, p_addr, p_slot, child)
+    };
+    match step {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      (h2, parent) -> {
+        h' = h2;
+        child' = parent;
+        d' = i;
+      },
+    };
+  };
+  if up.has_err { #rtErr(up.err) } else if unique_prefix == 0 { (up.h, up.child) } else {
+    t_addr = path[unique_prefix - 1] else #outOfBounds -> 0;
+    if unique_prefix == depth {
+      // Deepest node itself is unique: append `child` in place with zero allocation.
+      t_len = pvec_node_len(up.h, t_addr);
+      h1 = pvec_write_word_at(up.h, t_addr, t_len, up.child);
+      h2 = heap_set_header_len(h1, t_addr, t_len + 1);
+      (heap_bump_reuse_count(h2), root)
+    } else {
+      t_slot = slots[unique_prefix - 1] else #outOfBounds -> 0;
+      (pvec_replace_node_slot_in_place(up.h, t_addr, t_slot, up.child), root)
+    }
+  }
+}

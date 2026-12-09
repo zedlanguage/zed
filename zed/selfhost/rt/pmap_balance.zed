@@ -1,0 +1,401 @@
+//! Mirrors: crates/zed-rt/src/pmap_balance.rs
+
+import rt.heap.{heap_bump_reuse_count, heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{heap_is_unique_ptr, heap_write_pmap_node};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_word_from_ptr};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pmap_node.{
+  heap_alloc_pmap_node_owned,
+  heap_alloc_pmap_node_ptr_owned,
+  heap_pmap_node_meta,
+  heap_pmap_node_read,
+  heap_refresh_pmap_node_meta,
+};
+
+import rt.word.{Word, word_unit};
+
+/// Computes the AVL balance factor `left_height - right_height` for `PMapNode` [addr].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address of a live `PMapNode`.
+///
+/// ## Returns
+/// Signed height difference `h(left) - h(right)`.
+heap_pmap_balance_factor(heap: RtHeap, addr: int) -> int {
+  body = heap_pmap_node_read(heap, addr);
+  (_ls, lh) = heap_pmap_node_meta(heap, body.left);
+  (_rs, rh) = heap_pmap_node_meta(heap, body.right);
+  lh - rh
+}
+
+/// Returns `true` iff rebalancing when [sibling] is taller can run in place with zero allocations.
+///
+/// Requires both [sibling] and its inner grandchild (right child when [is_left_sibling], left child
+/// otherwise), if present, to have `refcount == 1`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [sibling]: Taller child word (`word_unit()` is trivially zero-alloc).
+/// - [is_left_sibling]: `true` when [sibling] is the parent's left child.
+///
+/// ## Returns
+/// `true` iff any single or double rotation rooted at [sibling] allocates zero nodes.
+heap_is_rot_sibling_unique(heap: RtHeap, sibling: Word, is_left_sibling: bool) -> bool {
+  s_addr = heap_opt_ptr(sibling);
+  if s_addr == 0 { true } else if !heap_is_unique_ptr(heap, s_addr) { false } else {
+    sb = heap_pmap_node_read(heap, s_addr);
+    // Double rotation inspects the inner grandchild on the opposite side of `sibling`.
+    inner = if is_left_sibling then sb.right else sb.left;
+    g_addr = heap_opt_ptr(inner);
+    if g_addr == 0 then true else heap_is_unique_ptr(heap, g_addr)
+  }
+}
+
+/// Returns `true` iff `heap_avl_pop_min(root_addr, true)` is guaranteed zero-allocation.
+///
+/// Checks that every node along the left spine of [root_addr] and its right rebalancing sibling (plus inner
+/// grandchild) has `refcount == 1`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [root_addr]: 1-based slot address of a non-empty `PMapNode`.
+///
+/// ## Returns
+/// `true` when in-place `pop_min` cannot allocate or fail.
+heap_is_pop_min_zero_alloc(heap: RtHeap, root_addr: int) -> bool {
+  loop {
+    initial cur = root_addr;
+    initial .ok = true;
+    initial done = false;
+    while !done && ok;
+    if !heap_is_unique_ptr(heap, cur) {
+      ok' = false;
+    } else {
+      body = heap_pmap_node_read(heap, cur);
+      left_addr = heap_opt_ptr(body.left);
+      if left_addr == 0 {
+        // Reached the minimum node; no further left descent or right rotation needed.
+        done' = true;
+      } else if !heap_is_rot_sibling_unique(heap, body.right, false) {
+        // Removing from left may trigger a left/RL rotation through `body.right`.
+        ok' = false;
+      } else {
+        cur' = left_addr;
+      };
+    };
+  }.ok
+}
+
+/// Performs a right rotation lifting left child [x_addr] above owned parent [y_addr].
+///
+/// Mutates both nodes in place with zero allocations when both have `refcount == 1`; otherwise allocates
+/// fresh persistent copies and releases [y_addr].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [y_addr]: Owned parent `PMapNode` slot address (`refcount == 1` or shared copy).
+/// - [x_addr]: Non-empty left child `PMapNode` slot address.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_root_addr)`, or [#rtErr] on OOM.
+local avl_rotate_right_owned(heap: RtHeap, y_addr: int, x_addr: int) -> (RtHeap, int) | RtError {
+  y = heap_word_from_ptr(y_addr);
+  yb = heap_pmap_node_read(heap, y_addr);
+  xb = heap_pmap_node_read(heap, x_addr);
+  if heap_is_unique_ptr(heap, y_addr) && heap_is_unique_ptr(heap, x_addr) {
+    // Perceus in-place right rotation: zero allocations, direct child relinking.
+    h1 = heap_write_pmap_node(heap, y_addr, yb with { left = xb.right });
+    (h2, _bf_y) = heap_refresh_pmap_node_meta(h1, y_addr);
+    h3 = heap_write_pmap_node(h2, x_addr, xb with { right = y });
+    (h4, _bf_x) = heap_refresh_pmap_node_meta(h3, x_addr);
+    (heap_bump_reuse_count(h4), x_addr)
+  } else {
+    // Persistent copy-on-write rotation when either `y` or `x` is shared.
+    h1 = heap_retain_live(heap, yb.key);
+    h2 = heap_retain_live(h1, yb.val);
+    h3 = heap_retain_live(h2, xb.right);
+    h4 = heap_retain_live(h3, yb.right);
+    match heap_alloc_pmap_node_owned(h4, yb.key, yb.val, xb.right, yb.right) {
+      #rtErr(e) -> #rtErr(e),
+      (h5, new_y) -> {
+        h6 = heap_retain_live(h5, xb.key);
+        h7 = heap_retain_live(h6, xb.val);
+        h8 = heap_retain_live(h7, xb.left);
+        match heap_alloc_pmap_node_ptr_owned(h8, xb.key, xb.val, xb.left, new_y) {
+          #rtErr(e) -> #rtErr(e),
+          (h9, new_x) -> (heap_release_live(h9, y), new_x),
+        }
+      },
+    }
+  }
+}
+
+/// Performs a right rotation at owned [y_addr] if its left child is non-empty.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [y_addr]: Owned `PMapNode` slot address.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_root_addr)`, or [#rtErr] on OOM.
+local avl_rotate_right_owned_auto(heap: RtHeap, y_addr: int) -> (RtHeap, int) | RtError {
+  x_addr = heap_opt_ptr(heap_pmap_node_read(heap, y_addr).left);
+  if x_addr == 0 then (heap, y_addr) else avl_rotate_right_owned(heap, y_addr, x_addr)
+}
+
+/// Performs a left rotation lifting right child [y_addr] above owned parent [x_addr].
+///
+/// Mutates both nodes in place with zero allocations when both have `refcount == 1`; otherwise allocates
+/// fresh persistent copies and releases [x_addr].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [x_addr]: Owned parent `PMapNode` slot address.
+/// - [y_addr]: Non-empty right child `PMapNode` slot address.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_root_addr)`, or [#rtErr] on OOM.
+local avl_rotate_left_owned_pair(heap: RtHeap, x_addr: int, y_addr: int) -> (RtHeap, int) | RtError {
+  x = heap_word_from_ptr(x_addr);
+  xb = heap_pmap_node_read(heap, x_addr);
+  yb = heap_pmap_node_read(heap, y_addr);
+  if heap_is_unique_ptr(heap, x_addr) && heap_is_unique_ptr(heap, y_addr) {
+    // Perceus in-place left rotation: zero allocations, direct child relinking.
+    h1 = heap_write_pmap_node(heap, x_addr, xb with { right = yb.left });
+    (h2, _bf_x) = heap_refresh_pmap_node_meta(h1, x_addr);
+    h3 = heap_write_pmap_node(h2, y_addr, yb with { left = x });
+    (h4, _bf_y) = heap_refresh_pmap_node_meta(h3, y_addr);
+    (heap_bump_reuse_count(h4), y_addr)
+  } else {
+    // Persistent copy-on-write rotation when either `x` or `y` is shared.
+    h1 = heap_retain_live(heap, xb.key);
+    h2 = heap_retain_live(h1, xb.val);
+    h3 = heap_retain_live(h2, xb.left);
+    h4 = heap_retain_live(h3, yb.left);
+    match heap_alloc_pmap_node_owned(h4, xb.key, xb.val, xb.left, yb.left) {
+      #rtErr(e) -> #rtErr(e),
+      (h5, new_x) -> {
+        h6 = heap_retain_live(h5, yb.key);
+        h7 = heap_retain_live(h6, yb.val);
+        h8 = heap_retain_live(h7, yb.right);
+        match heap_alloc_pmap_node_ptr_owned(h8, yb.key, yb.val, new_x, yb.right) {
+          #rtErr(e) -> #rtErr(e),
+          (h9, new_y) -> (heap_release_live(h9, x), new_y),
+        }
+      },
+    }
+  }
+}
+
+/// Performs a left rotation at owned [x_addr] if its right child is non-empty.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [x_addr]: Owned `PMapNode` slot address.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_root_addr)`, or [#rtErr] on OOM.
+local avl_rotate_left_owned(heap: RtHeap, x_addr: int) -> (RtHeap, int) | RtError {
+  y_addr = heap_opt_ptr(heap_pmap_node_read(heap, x_addr).right);
+  if y_addr == 0 then (heap, x_addr) else avl_rotate_left_owned_pair(heap, x_addr, y_addr)
+}
+
+/// Rebalances left-heavy (`bf > 1`) owned `PMapNode` [addr] via LL or LR rotation.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: Owned parent `PMapNode` slot address.
+/// - [left_addr]: Non-empty left child slot address.
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_word)`, or [#rtErr] on OOM.
+local avl_balance_left_heavy(heap: RtHeap, addr: int, left_addr: int) -> (RtHeap, Word) | RtError {
+  if heap_pmap_balance_factor(heap, left_addr) < 0 {
+    // LR double rotation: detach `left_addr` so ownership transfers without bumping RC.
+    pb = heap_pmap_node_read(heap, addr);
+    h1 = heap_write_pmap_node(heap, addr, pb with { left = word_unit() });
+    match avl_rotate_left_owned(h1, left_addr) {
+      #rtErr(e) -> #rtErr(e),
+      (h2, new_left) -> {
+        pb2 = heap_pmap_node_read(h2, addr);
+        h3 = heap_write_pmap_node(h2, addr, pb2 with { left = heap_word_from_ptr(new_left) });
+        (h4, _bf) = heap_refresh_pmap_node_meta(h3, addr);
+        match avl_rotate_right_owned(h4, addr, new_left) {
+          #rtErr(e) -> #rtErr(e),
+          (h5, root_addr) -> (h5, heap_word_from_ptr(root_addr)),
+        }
+      },
+    }
+  } else {
+    // LL single right rotation.
+    match avl_rotate_right_owned(heap, addr, left_addr) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, root_addr) -> (h1, heap_word_from_ptr(root_addr)),
+    }
+  }
+}
+
+/// Rebalances right-heavy (`bf < -1`) owned `PMapNode` [addr] via RR or RL rotation.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: Owned parent `PMapNode` slot address.
+/// - [right_addr]: Non-empty right child slot address.
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_word)`, or [#rtErr] on OOM.
+local avl_balance_right_heavy(heap: RtHeap, addr: int, right_addr: int) -> (RtHeap, Word) | RtError {
+  if heap_pmap_balance_factor(heap, right_addr) > 0 {
+    // RL double rotation: detach `right_addr` so ownership transfers without bumping RC.
+    pb = heap_pmap_node_read(heap, addr);
+    h1 = heap_write_pmap_node(heap, addr, pb with { right = word_unit() });
+    match avl_rotate_right_owned_auto(h1, right_addr) {
+      #rtErr(e) -> #rtErr(e),
+      (h2, new_right) -> {
+        pb2 = heap_pmap_node_read(h2, addr);
+        h3 = heap_write_pmap_node(h2, addr, pb2 with { right = heap_word_from_ptr(new_right) });
+        (h4, _bf) = heap_refresh_pmap_node_meta(h3, addr);
+        match avl_rotate_left_owned_pair(h4, addr, new_right) {
+          #rtErr(e) -> #rtErr(e),
+          (h5, root_addr) -> (h5, heap_word_from_ptr(root_addr)),
+        }
+      },
+    }
+  } else {
+    // RR single left rotation.
+    match avl_rotate_left_owned_pair(heap, addr, right_addr) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, root_addr) -> (h1, heap_word_from_ptr(root_addr)),
+    }
+  }
+}
+
+/// Rebalances an owned `PMapNode` (`refcount == 1`) whose children satisfy `|h_l - h_r| <= 2`.
+///
+/// Detaches the rotated child before inner double-rotations so uniquely owned trees rebalance in place with
+/// strictly **zero** heap allocations.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: Owned `PMapNode` slot address.
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_root_word)`, or [#rtErr] on OOM.
+heap_avl_balance_owned(heap: RtHeap, addr: int) -> (RtHeap, Word) | RtError {
+  bf = heap_pmap_balance_factor(heap, addr);
+  if bf > 1 {
+    left_addr = heap_opt_ptr(heap_pmap_node_read(heap, addr).left);
+    if left_addr != 0 { avl_balance_left_heavy(heap, addr, left_addr) } else {
+      (heap, heap_word_from_ptr(addr))
+    }
+  } else if bf < -1 {
+    right_addr = heap_opt_ptr(heap_pmap_node_read(heap, addr).right);
+    if right_addr != 0 { avl_balance_right_heavy(heap, addr, right_addr) } else {
+      (heap, heap_word_from_ptr(addr))
+    }
+  } else { (heap, heap_word_from_ptr(addr)) }
+}
+
+/// Performs one upward step of [heap_avl_pop_min] along [spine] at index [d].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [spine]: Recorded left-spine ancestor addresses.
+/// - [d]: Current ancestor index (`0 <= d < spine.len`).
+/// - [child]: Rebuilt owned left child subtree.
+/// - [can_reuse]: `true` when zero-alloc in-place reuse is verified.
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_subtree_word)`, or [#rtErr] on OOM.
+local pop_min_step_up(heap: RtHeap, spine: [int], d: int, child: Word, can_reuse: bool) -> (RtHeap, Word)
+  | RtError {
+  n_addr = spine[d] else #outOfBounds -> 0;
+  if can_reuse {
+    // Detach `n_addr` from its parent on the spine before in-place relinking & rotation.
+    h1 = if d > 0 {
+      p_addr = spine[d - 1] else #outOfBounds -> 0;
+      pb = heap_pmap_node_read(heap, p_addr);
+      heap_write_pmap_node(heap, p_addr, pb with { left = word_unit() })
+    } else { heap };
+    nb = heap_pmap_node_read(h1, n_addr);
+    prev = nb.left;
+    h2 = heap_write_pmap_node(h1, n_addr, nb with { left = child });
+    (h3, _bf) = heap_refresh_pmap_node_meta(h2, n_addr);
+    h4 = heap_bump_reuse_count(h3);
+    h5 = heap_release_live(h4, prev);
+    heap_avl_balance_owned(h5, n_addr)
+  } else {
+    // Shared mode: allocate a fresh copy of `n_addr` without mutating the borrowed tree.
+    nb = heap_pmap_node_read(heap, n_addr);
+    h1 = heap_retain_live(heap, nb.key);
+    h2 = heap_retain_live(h1, nb.val);
+    h3 = heap_retain_live(h2, nb.right);
+    match heap_alloc_pmap_node_ptr_owned(h3, nb.key, nb.val, child, nb.right) {
+      #rtErr(e) -> #rtErr(e),
+      (h4, built_addr) -> heap_avl_balance_owned(h4, built_addr),
+    }
+  }
+}
+
+/// Removes and returns the minimum `(key, val, remaining_tree)` of non-empty [root_addr].
+///
+/// When [can_reuse] is `true`, the caller guarantees [heap_is_pop_min_zero_alloc] holds so every spine node
+/// and rotation runs in place with strictly zero allocations. When [can_reuse] is `false`, borrows
+/// [root_addr] without mutating or consuming it.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [root_addr]: 1-based slot address of a non-empty `PMapNode`.
+/// - [can_reuse]: `true` for unique zero-allocation reuse, `false` for shared borrow.
+///
+/// ## Returns
+/// Tuple `(updated_heap, min_key, min_val, remaining_root)`, or [#rtErr] on OOM.
+heap_avl_pop_min(heap: RtHeap, root_addr: int, can_reuse: bool) -> (RtHeap, Word, Word, Word) | RtError {
+  // Descend the left spine iteratively to locate the minimum node.
+  walk = loop {
+    initial .cur = root_addr;
+    initial .spine: [int] = [];
+    while heap_opt_ptr(heap_pmap_node_read(heap, cur).left) != 0;
+    left_addr = heap_opt_ptr(heap_pmap_node_read(heap, cur).left);
+    spine' = spine.push(cur);
+    cur' = left_addr;
+  };
+  min_b = heap_pmap_node_read(heap, walk.cur);
+  // Retain the extracted `(key, val)` and the minimum node's right child.
+  h1 = heap_retain_live(heap, min_b.key);
+  h2 = heap_retain_live(h1, min_b.val);
+  h3 = heap_retain_live(h2, min_b.right);
+  if can_reuse && walk.spine.len == 0 {
+    // Minimum was the subtree root itself; free it and return its right child directly.
+    h4 = heap_release_live(h3, heap_word_from_ptr(root_addr));
+    (h4, min_b.key, min_b.val, min_b.right)
+  } else {
+    // Unwind the left spine bottom-up, relinking and rebalancing each ancestor.
+    up = loop {
+      initial .h = h3;
+      initial d = walk.spine.len;
+      initial .child = min_b.right;
+      initial .has_err = false;
+      initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+      while d > 0 && !has_err;
+      next_d = d - 1;
+      match pop_min_step_up(h, walk.spine, next_d, child, can_reuse) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+        (nh, next_child) -> {
+          h' = nh;
+          child' = next_child;
+          d' = next_d;
+        },
+      };
+    };
+    if up.has_err { #rtErr(up.err_val) } else { (up.h, min_b.key, min_b.val, up.child) }
+  }
+}

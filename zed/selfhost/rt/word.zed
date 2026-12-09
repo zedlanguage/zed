@@ -1,0 +1,254 @@
+//! Mirrors: crates/zed-rt/src/word.rs
+
+import rt.word_atoms.{
+  atom_div_by_zero,
+  atom_int_overflow,
+  atom_type_mismatch,
+  i64_max,
+  i64_min,
+  i64_to_u64_bits,
+  mask_u32,
+  mask_u64,
+  tag_atom,
+  tag_bool,
+  tag_f64,
+  tag_heap_ptr,
+  tag_int,
+  tag_unit,
+  u64_bits_to_i64,
+};
+
+/// C-ABI 16-byte tagged runtime value word (`8`-byte [tag] + `8`-byte [payload]).
+///
+/// ## Fields
+/// - [tag]: Discriminant tag (`0` unit, `1` bool, `2` int, `3` f64, `4` heap ptr, `5` atom).
+/// - [payload]: Unsigned 64-bit scalar payload bits or non-zero `RtHeap` slot address.
+///
+/// ## Invariants
+/// - For `tag == 0`, `payload == 0`.
+/// - For `tag == 1`, `payload` is `0` or `1`.
+/// - For `tag == 3`, any NaN bit pattern is canonicalized to `canon_nan_bits()`.
+/// - For `tag == 5`, `payload` is masked to 32 bits (`0..=2^32 - 1`).
+struct Word { tag: int, payload: int }
+
+/// Constructs the unit value `()`.
+///
+/// ## Returns
+/// [Word] with `tag = 0` and `payload = 0`.
+word_unit() -> Word = Word(tag: tag_unit(), payload: 0);
+
+/// Constructs an inline 64-bit signed integer [Word].
+///
+/// ## Params
+/// - [value]: Signed integer value (stored as two's-complement 64-bit bits).
+///
+/// ## Returns
+/// [Word] with `tag = 2` and unsigned 64-bit two's-complement `payload`.
+word_int(value: int) -> Word = Word(tag: tag_int(), payload: i64_to_u64_bits(value));
+
+/// Constructs a bare failure or status atom [Word] (`#atom`).
+///
+/// ## Params
+/// - [id]: Atom identifier masked to 32 unsigned bits.
+///
+/// ## Returns
+/// [Word] with `tag = 5` and 32-bit atom ID payload.
+word_atom(id: int) -> Word = Word(tag: tag_atom(), payload: mask_u32(id));
+
+/// Constructs a heap-pointer [Word] from a non-zero `RtHeap` slot address.
+///
+/// ## Params
+/// - [addr]: 1-based live slot address in `RtHeap`.
+///
+/// ## Returns
+/// [Word] with `tag = 4` and masked unsigned 64-bit address.
+word_from_addr(addr: int) -> Word = Word(tag: tag_heap_ptr(), payload: mask_u64(addr));
+
+/// Returns `true` iff two [Word] values have identical `(tag, payload)` bits.
+///
+/// ## Params
+/// - [a]: First word.
+/// - [b]: Second word.
+///
+/// ## Returns
+/// Bitwise structural equality of the 16-byte word halves.
+word_raw_eq(a: Word, b: Word) -> bool = a.tag == b.tag && a.payload == b.payload;
+
+/// Returns `true` iff [w] is unit `()`.
+///
+/// ## Params
+/// - [w]: Word to inspect.
+///
+/// ## Returns
+/// `true` when `w.tag == tag_unit()`.
+word_is_unit(w: Word) -> bool = w.tag == tag_unit();
+
+/// Returns `true` iff [w] is an inline signed 64-bit integer word.
+///
+/// ## Params
+/// - [w]: Word to inspect.
+///
+/// ## Returns
+/// `true` when `w.tag == tag_int()`.
+word_is_int(w: Word) -> bool = w.tag == tag_int();
+
+/// Returns `true` iff [w] references a non-null RC-managed heap slot.
+///
+/// ## Params
+/// - [w]: Word to inspect.
+///
+/// ## Returns
+/// `true` when `w.tag == tag_heap_ptr() && w.payload != 0`.
+word_is_heap_ptr(w: Word) -> bool = w.tag == tag_heap_ptr() && w.payload != 0;
+
+/// Returns `true` iff [w] is an immediate scalar requiring zero RC work.
+///
+/// ## Params
+/// - [w]: Word to inspect.
+///
+/// ## Returns
+/// `true` when `w.tag != tag_heap_ptr()`.
+word_is_scalar(w: Word) -> bool = w.tag != tag_heap_ptr();
+
+/// Extracts an inline signed `i64` if [w] has [tag_int].
+///
+/// ## Params
+/// - [w]: Word to unpack.
+///
+/// ## Returns
+/// Signed integer in `[i64_min(), i64_max()]`.
+///
+/// ## Fails
+/// - [#none]: [w] is not tagged [tag_int].
+word_as_int(w: Word) -> int | #none = if w.tag == tag_int() then u64_bits_to_i64(w.payload) else #none;
+
+/// Extracts a boolean if [w] has [tag_bool].
+///
+/// ## Params
+/// - [w]: Word to unpack.
+///
+/// ## Returns
+/// Extracted `bool`.
+///
+/// ## Fails
+/// - [#none]: [w] is not tagged [tag_bool].
+word_as_bool(w: Word) -> bool | #none = if w.tag == tag_bool() then w.payload != 0 else #none;
+
+/// Extracts raw canonical `f64` bits if [w] has [tag_f64].
+///
+/// ## Params
+/// - [w]: Word to unpack.
+///
+/// ## Returns
+/// Unsigned 64-bit IEEE-754 bit pattern.
+///
+/// ## Fails
+/// - [#none]: [w] is not tagged [tag_f64].
+word_as_f64_bits(w: Word) -> int | #none = if w.tag == tag_f64() then w.payload else #none;
+
+/// Extracts a 32-bit bare atom ID if [w] has [tag_atom].
+///
+/// ## Params
+/// - [w]: Word to unpack.
+///
+/// ## Returns
+/// Unsigned 32-bit atom ID.
+///
+/// ## Fails
+/// - [#none]: [w] is not tagged [tag_atom].
+word_as_atom(w: Word) -> int | #none = if w.tag == tag_atom() then mask_u32(w.payload) else #none;
+
+/// Extracts the non-zero heap slot address if [w] is a valid heap pointer.
+///
+/// ## Params
+/// - [w]: Word to unpack.
+///
+/// ## Returns
+/// Positive 1-based `RtHeap` slot address.
+///
+/// ## Fails
+/// - [#none]: [w] is not a non-null heap pointer.
+word_heap_addr(w: Word) -> int | #none = if w.tag == tag_heap_ptr()
+  && w.payload != 0 then w.payload else #none;
+
+/// Checks whether [v] fits inside signed 64-bit bounds, wrapping to `word_int` or `#intOverflow`.
+///
+/// ## Params
+/// - [v]: Exact arbitrary-precision integer result.
+///
+/// ## Returns
+/// Inline integer [Word], or `#intOverflow` atom [Word].
+local checked_i64_word(v: int) -> Word = if v < i64_min() || v > i64_max() then word_atom(
+  atom_int_overflow(),
+) else word_int(v);
+
+/// Checked inline `i64` addition, returning `#intOverflow` or `#typeMismatch` on error.
+///
+/// ## Params
+/// - [lhs]: Left integer word.
+/// - [rhs]: Right integer word.
+///
+/// ## Returns
+/// Sum word or failure atom word.
+word_add_i64(lhs: Word, rhs: Word) -> Word = if word_is_int(lhs) && word_is_int(rhs) {
+  checked_i64_word(u64_bits_to_i64(lhs.payload) + u64_bits_to_i64(rhs.payload))
+} else { word_atom(atom_type_mismatch()) };
+
+/// Checked inline `i64` subtraction, returning `#intOverflow` or `#typeMismatch` on error.
+///
+/// ## Params
+/// - [lhs]: Left integer word.
+/// - [rhs]: Right integer word.
+///
+/// ## Returns
+/// Difference word or failure atom word.
+word_sub_i64(lhs: Word, rhs: Word) -> Word = if word_is_int(lhs) && word_is_int(rhs) {
+  checked_i64_word(u64_bits_to_i64(lhs.payload) - u64_bits_to_i64(rhs.payload))
+} else { word_atom(atom_type_mismatch()) };
+
+/// Checked inline `i64` multiplication, returning `#intOverflow` or `#typeMismatch` on error.
+///
+/// ## Params
+/// - [lhs]: Left integer word.
+/// - [rhs]: Right integer word.
+///
+/// ## Returns
+/// Product word or failure atom word.
+word_mul_i64(lhs: Word, rhs: Word) -> Word = if word_is_int(lhs) && word_is_int(rhs) {
+  checked_i64_word(u64_bits_to_i64(lhs.payload) * u64_bits_to_i64(rhs.payload))
+} else { word_atom(atom_type_mismatch()) };
+
+/// Checked inline `i64` Euclidean division (`div`), matching Rust `checked_div_euclid`.
+///
+/// ## Params
+/// - [lhs]: Dividend integer word.
+/// - [rhs]: Divisor integer word.
+///
+/// ## Returns
+/// Euclidean quotient word, or `#divByZero` / `#intOverflow` / `#typeMismatch` atom word.
+word_div_i64(lhs: Word, rhs: Word) -> Word {
+  if !(word_is_int(lhs) && word_is_int(rhs)) { word_atom(atom_type_mismatch()) } else {
+    a = u64_bits_to_i64(lhs.payload);
+    b = u64_bits_to_i64(rhs.payload);
+    if b == 0 { word_atom(atom_div_by_zero()) } else if a == i64_min() && b == -1 {
+      word_atom(atom_int_overflow())
+    } else {
+      // Compute Euclidean quotient so remainder satisfies `0 <= r < |b|`.
+      q0 = a div b;
+      r0 = a - q0 * b;
+      q = if r0 < 0 { if b > 0 then q0 - 1 else q0 + 1 } else { q0 };
+      checked_i64_word(q)
+    }
+  }
+}
+
+/// Checked inline `i64` negation, returning `#intOverflow` on `i64::MIN`.
+///
+/// ## Params
+/// - [w]: Integer word to negate.
+///
+/// ## Returns
+/// Negated word, `#intOverflow`, or `#typeMismatch`.
+word_neg_i64(w: Word) -> Word = if word_is_int(w) { checked_i64_word(-u64_bits_to_i64(w.payload)) } else {
+  word_atom(atom_type_mismatch())
+};

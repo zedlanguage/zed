@@ -1,0 +1,320 @@
+//! Mirrors: crates/zed-rt/src/iter_drop_raw.rs
+
+import rt.heap_coll.{slot_child_words};
+
+import rt.heap_raw.{
+  HeapSlot,
+  RtHeap,
+  heap_empty_slot,
+  heap_slot_at_known_address,
+  heap_slot_get,
+  heap_slot_set,
+  object_layout,
+};
+
+import rt.heap_tags.{
+  RtError,
+  obj_tag_array,
+  obj_tag_bigint,
+  obj_tag_bytes_buf,
+  obj_tag_closure,
+  obj_tag_interval_set,
+  obj_tag_pvec_node,
+  obj_tag_range,
+  obj_tag_record,
+  obj_tag_rope_leaf,
+  obj_tag_tuple,
+  rc_atomic_bit,
+  rc_count_mask,
+  rc_frame_immortal,
+  rt_err_out_of_memory,
+  rt_err_ref_count,
+};
+
+import rt.word.{Word, word_unit};
+
+/// Returns `true` iff raw refcount [raw] denotes an atomically reference-counted object.
+///
+/// ## Params
+/// - [raw]: Raw 64-bit `RcHeader.refcount` value.
+///
+/// ## Returns
+/// `true` when bit 63 is set and `raw != rc_frame_immortal()`.
+rc_is_atomic(raw: int) -> bool = bitAnd(raw, rc_atomic_bit()) != 0 && raw != rc_frame_immortal();
+
+/// Extracts the logical reference count from raw `RcHeader.refcount` bits.
+///
+/// ## Params
+/// - [raw]: Raw 64-bit `RcHeader.refcount` value.
+///
+/// ## Returns
+/// [rc_frame_immortal] when immortal, otherwise `raw & rc_count_mask()`.
+rc_count_of(raw: int) -> int = if raw == rc_frame_immortal() then rc_frame_immortal() else bitAnd(
+  raw,
+  rc_count_mask(),
+);
+
+/// Returns `true` iff objects with [tag] may hold child heap pointers and thus participate in iterative
+/// teardown through [IntrusiveDropQueue].
+///
+/// ## Params
+/// - [tag]: `ObjTag` discriminant (`1..=19`).
+///
+/// ## Returns
+/// `false` for strictly acyclic leaf tags (`BigInt`, `RopeLeaf`, `BytesBuf`, `Range`, `IntervalSet`), `true`
+/// for all container/node tags.
+layout_on_cycle(tag: int) -> bool = !(tag == obj_tag_bigint()
+  || tag == obj_tag_rope_leaf()
+  || tag == obj_tag_bytes_buf()
+  || tag == obj_tag_range()
+  || tag == obj_tag_interval_set());
+
+/// Zero-allocation intrusive singly-linked queue of dead (`rc == 0`) heap slots.
+///
+/// ## Fields
+/// - [head]: 1-based address of the head dead slot (`0` = empty).
+/// - [len]: Number of dead slots linked in the queue.
+struct IntrusiveDropQueue { head: int, len: int }
+
+/// Creates an empty [IntrusiveDropQueue].
+///
+/// ## Returns
+/// Empty queue (`head = 0, len = 0`).
+intrusive_queue_new() -> IntrusiveDropQueue = IntrusiveDropQueue(head: 0, len: 0);
+
+/// Links dead slot [addr] onto the head of [q] via `HeapSlot.next_dead`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [q]: Intrusive drop queue.
+/// - [addr]: 1-based address of dead (`rc == 0`) slot.
+///
+/// ## Returns
+/// Pair `(next_heap, next_queue)`. Backing addresses here have the raw-pointer precondition of
+/// `iter_drop_raw.rs:51`.
+intrusive_queue_push_dead(heap: RtHeap, q: IntrusiveDropQueue, addr: int) -> (RtHeap, IntrusiveDropQueue) {
+  slot = heap_slot_at_known_address(heap, addr);
+  h2 = heap_slot_set(heap, addr, slot with { next_dead = q.head });
+  q2 = IntrusiveDropQueue(head: addr, len: q.len + 1);
+  (h2, q2)
+}
+
+/// Pops the head dead slot from [q], restoring `q.head` from `slot.next_dead`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [q]: Intrusive drop queue.
+///
+/// ## Returns
+/// Tuple `(addr_or_zero, next_queue)` where `0` signals an empty queue. Backing addresses here have the
+/// raw-pointer precondition of `iter_drop_raw.rs:73`.
+intrusive_queue_pop_dead(heap: RtHeap, q: IntrusiveDropQueue) -> (int, IntrusiveDropQueue) {
+  if q.head == 0 { (0, q) } else {
+    addr = q.head;
+    slot = heap_slot_at_known_address(heap, addr);
+    q2 = IntrusiveDropQueue(head: slot.next_dead, len: if q.len > 0 then q.len - 1 else 0);
+    (addr, q2)
+  }
+}
+
+/// Variable-length child payload category code (`0`=Words, `1`=ClosureCaptures, `2`=RecordFields).
+///
+/// ## Returns
+/// Kind code `0` for `Tuple`/`Array`/`PVecNode`.
+indexed_kind_words() -> int = 0;
+
+/// Variable-length child payload category code for `Closure` captures (`1`).
+///
+/// ## Returns
+/// Kind code `1`.
+indexed_kind_closure_captures() -> int = 1;
+
+/// Variable-length child payload category code for `Record` field values (`2`).
+///
+/// ## Returns
+/// Kind code `2`.
+indexed_kind_record_fields() -> int = 2;
+
+/// Stack-only description of child [Word] slots owned by a dead or reused object.
+///
+/// ## Fields
+/// - [is_indexed]: `true` for variable-length indexed containers, `false` for inline `0..=4`.
+/// - [kind]: Indexed kind code (`0`, `1`, or `2`).
+/// - [len]: Child count (`words.len` when inline, `hdr.len` when indexed).
+/// - [words]: Inline copied child words when `!is_indexed`.
+struct ChildSource { is_indexed: bool, kind: int, len: int, words: [Word] }
+
+/// Reads child [idx] from an indexed container slot at [addr].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based container slot address.
+/// - [kind]: Indexed child layout kind (`0`, `1`, or `2`).
+/// - [idx]: 0-based child index.
+///
+/// ## Returns
+/// Child [Word] at [idx], or `word_unit()` if out of range. Backing addresses here have the raw-pointer
+/// precondition of `iter_drop_raw.rs:144`.
+read_indexed_child_word(heap: RtHeap, addr: int, kind: int, idx: int) -> Word {
+  slot = heap_slot_at_known_address(heap, addr);
+  // All three indexed container layouts store child words contiguously in `slot.words`.
+  if kind < 0 then word_unit() else (slot.words[idx] else #outOfBounds -> word_unit())
+}
+
+/// Extracts a stack-only [ChildSource] descriptor for slot [addr] based on [tag].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address.
+/// - [tag]: Immutable object tag discriminant.
+///
+/// ## Returns
+/// [ChildSource] describing all owned child words. Backing addresses here have the raw-pointer precondition
+/// of `iter_drop_raw.rs:188`.
+extract_child_source(heap: RtHeap, addr: int, tag: int) -> ChildSource {
+  slot = heap_slot_at_known_address(heap, addr);
+  if tag == obj_tag_tuple() || tag == obj_tag_array() || tag == obj_tag_pvec_node() {
+    ChildSource(is_indexed: true, kind: indexed_kind_words(), len: slot.hdr.len, words: [])
+  } else if tag == obj_tag_closure() {
+    ChildSource(is_indexed: true, kind: indexed_kind_closure_captures(), len: slot.hdr.len, words: [])
+  } else if tag == obj_tag_record() {
+    ChildSource(is_indexed: true, kind: indexed_kind_record_fields(), len: slot.hdr.len, words: [])
+  } else {
+    ws = slot_child_words(slot);
+    ChildSource(is_indexed: false, kind: 0, len: ws.len, words: ws)
+  }
+}
+
+/// Validates header `len <= cap` invariants and computes exact deallocation layout bytes.
+///
+/// ## Params
+/// - [slot]: Target [HeapSlot] about to transition to `rc == 0`.
+///
+/// ## Returns
+/// Pair `(tag, layout_bytes)`, or [#rtErr] (`OutOfMemory`).
+validated_free_layout(slot: HeapSlot) -> (int, int) | RtError {
+  t = slot.hdr.tag;
+  len = slot.hdr.len;
+  cap = slot.hdr.cap;
+  variable = t == obj_tag_bigint()
+    || t == obj_tag_rope_leaf()
+    || t == obj_tag_bytes_buf()
+    || t == obj_tag_tuple()
+    || t == obj_tag_array()
+    || t == obj_tag_pvec_node()
+    || t == obj_tag_closure()
+    || t == obj_tag_record();
+  if variable && len > cap { rt_err_out_of_memory(len) } else {
+    match object_layout(t, cap) { #rtErr(e) -> #rtErr(e), layout -> (t, layout) }
+  }
+}
+
+/// Result of decrementing one header: either still live or transitioned dead.
+///
+/// ## Fields
+/// - [died]: `true` iff refcount transitioned from `1 -> 0`.
+/// - [tag]: Dead object tag discriminant when [died] is `true`.
+/// - [layout_bytes]: Exact layout byte size when [died] is `true`.
+struct DecOutcome { died: bool, tag: int, layout_bytes: int }
+
+/// Atomically decrements slot [addr]'s refcount, validating layout before zeroing `rc`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address.
+///
+/// ## Returns
+/// Tuple `(next_heap, DecOutcome)`, or [#rtErr].
+dec_header_atomic_raw(heap: RtHeap, addr: int) -> (RtHeap, DecOutcome) | RtError = match heap_slot_get(
+  heap,
+  addr,
+) {
+  #rtErr(e) -> #rtErr(e),
+  slot -> {
+    raw = slot.hdr.refcount;
+    if raw == rc_frame_immortal() {
+      (heap, DecOutcome(died: false, tag: 0, layout_bytes: 0))
+    } else if rc_count_of(raw) == 0 {
+      rt_err_ref_count("double free detected (refcount already zero)")
+    } else if rc_count_of(raw) != 1 {
+      next_hdr = slot.hdr with { refcount = raw - 1 };
+      h2 = heap_slot_set(heap, addr, slot with { hdr = next_hdr });
+      (h2, DecOutcome(died: false, tag: 0, layout_bytes: 0))
+    } else {
+      match validated_free_layout(slot) {
+        #rtErr(e) -> #rtErr(e),
+        (tag, layout_bytes) -> {
+          next_hdr = slot.hdr with { refcount = 0 };
+          h2 = heap_slot_set(heap, addr, slot with { alive = false, hdr = next_hdr });
+          (h2, DecOutcome(died: true, tag:, layout_bytes:))
+        },
+      }
+    }
+  },
+};
+
+/// Decrements a non-atomic or atomic header under exclusive heap ownership.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address.
+///
+/// ## Returns
+/// Tuple `(next_heap, DecOutcome)`, or [#rtErr].
+dec_header_mut_raw(heap: RtHeap, addr: int) -> (RtHeap, DecOutcome) | RtError = match heap_slot_get(
+  heap,
+  addr,
+) {
+  #rtErr(e) -> #rtErr(e),
+  slot -> {
+    raw = slot.hdr.refcount;
+    if raw == rc_frame_immortal() {
+      (heap, DecOutcome(died: false, tag: 0, layout_bytes: 0))
+    } else if rc_is_atomic(raw) { dec_header_atomic_raw(heap, addr) } else if rc_count_of(raw) == 0 {
+      rt_err_ref_count("double free detected (refcount already zero)")
+    } else if raw > 1 {
+      next_hdr = slot.hdr with { refcount = raw - 1 };
+      h2 = heap_slot_set(heap, addr, slot with { hdr = next_hdr });
+      (h2, DecOutcome(died: false, tag: 0, layout_bytes: 0))
+    } else {
+      match validated_free_layout(slot) {
+        #rtErr(e) -> #rtErr(e),
+        (tag, layout_bytes) -> {
+          next_hdr = slot.hdr with { refcount = 0 };
+          h2 = heap_slot_set(heap, addr, slot with { alive = false, hdr = next_hdr });
+          (h2, DecOutcome(died: true, tag:, layout_bytes:))
+        },
+      }
+    }
+  },
+};
+
+/// Deallocates a dead slot at [addr], clearing its payload and pushing [addr] to `free_list`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based dead slot address.
+/// - [bytes]: Exact layout byte count being reclaimed.
+/// - [is_atomic_free]: `true` when recording into atomic worker free counters.
+///
+/// ## Returns
+/// Updated [RtHeap] with exact statistics and recycled slot.
+dealloc_dead_node(heap: RtHeap, addr: int, bytes: int, is_atomic_free: bool) -> RtHeap {
+  h1 = heap_slot_set(heap, addr, heap_empty_slot());
+  next_free = h1.free_list.push(addr);
+  if is_atomic_free {
+    h1 with {
+      free_list = next_free,
+      atomic_freed_objects = h1.atomic_freed_objects + 1,
+      atomic_freed_bytes = h1.atomic_freed_bytes + bytes,
+    }
+  } else {
+    st = h1.stats;
+    next_st = st with {
+      live_objects = if st.live_objects > 0 then st.live_objects - 1 else 0,
+      live_bytes = if st.live_bytes >= bytes then st.live_bytes - bytes else 0,
+      total_frees = st.total_frees + 1,
+    };
+    h1 with { free_list = next_free, stats = next_st }
+  }
+}

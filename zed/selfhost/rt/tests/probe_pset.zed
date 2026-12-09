@@ -1,0 +1,59 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_live_objects, heap_new, heap_release_live};
+
+import rt.pset.{heap_alloc_pset, heap_pset_diff, heap_pset_intersect, heap_pset_to_vec, heap_pset_union};
+
+import rt.tests.probe_util_ints_of.{ints_of};
+
+import rt.tests.probe_util_join_parts.{join_parts};
+
+import rt.tests.probe_util_words_of.{words_of};
+
+import rt.word.{word_unit};
+
+/// Builds psets from [a] and [b] and runs the three set operations.
+///
+/// ## Params
+/// - [a]: Left set elements (duplicates allowed).
+/// - [b]: Right set elements (duplicates allowed).
+///
+/// ## Returns
+/// `a, a | b, a & b, a - b` (each ending with `-1`), then live objects after release.
+probe_pset(a: [int], b: [int]) -> [int] {
+  match heap_alloc_pset(heap_new(), words_of(a)) {
+    #rtErr(e) -> [-100, e.kind, e.a, e.b],
+    (h1, sa) -> {
+      match heap_alloc_pset(h1, words_of(b)) {
+        #rtErr(e) -> [-100, e.kind, e.a, e.b],
+        (h2, sb) -> {
+          match heap_pset_union(h2, sa, sb) {
+            #rtErr(e) -> [-100, e.kind, e.a, e.b],
+            (h3, su) -> {
+              match heap_pset_intersect(h3, sa, sb) {
+                #rtErr(e) -> [-100, e.kind, e.a, e.b],
+                (h4, si) -> {
+                  match heap_pset_diff(h4, sa, sb) {
+                    #rtErr(e) -> [-100, e.kind, e.a, e.b],
+                    (h5, sd) -> {
+                      items = for w in [sa, su, si, sd] {
+                        match heap_pset_to_vec(h5, w) { #rtErr(e) -> [-100, e.kind], xs -> ints_of(xs) }
+                      };
+                      // Release all five roots before counting live objects.
+                      fin = loop i {
+                        initial .h = h5;
+                        while i < 5;
+                        h' = heap_release_live(h, [sa, sb, su, si, sd][i] else #outOfBounds -> word_unit());
+                      }.h;
+                      join_parts(items).push(heap_live_objects(fin))
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}

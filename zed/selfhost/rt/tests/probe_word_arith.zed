@@ -1,0 +1,30 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.word.{word_add_i64, word_div_i64, word_int, word_mul_i64, word_neg_i64, word_sub_i64};
+
+/// Applies word add, sub, mul, div, and neg to int words.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// `[tag, payload]` for `a + b`, `a - b`, `a * b`, `a / b`, and `-a`, in that order.
+probe_word_arith(a: int, b: int) -> [int] {
+  wa = word_int(a);
+  wb = word_int(b);
+  // All five results, flattened to tag and payload pairs.
+  ws = [
+    word_add_i64(wa, wb),
+    word_sub_i64(wa, wb),
+    word_mul_i64(wa, wb),
+    word_div_i64(wa, wb),
+    word_neg_i64(wa),
+  ];
+  loop i {
+    initial .out: [int] = [];
+    while i < ws.len;
+    w = ws[i] else #outOfBounds -> wa;
+    out' = out.push(w.tag).push(w.payload);
+  }.out
+}

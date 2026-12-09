@@ -1,0 +1,173 @@
+//! Mirrors: crates/zed-rt/src/port_policy.rs
+
+import hash.util.{splitmix64_new};
+
+import rt.port_io_reason.{IoReason, io_reason_is_retryable};
+
+import rt.word_atoms.{u64_max};
+
+/// Saturating unsigned 64-bit addition (`min(u64_max, a + b)`).
+///
+/// ## Params
+/// - [a]: First unsigned 64-bit value.
+/// - [b]: Second unsigned 64-bit value.
+///
+/// ## Returns
+/// Saturated `u64` sum.
+policy_sat_add_u64(a: int, b: int) -> int {
+  s = a + b;
+  if s > u64_max() then u64_max() else s
+}
+
+/// Saturating unsigned 64-bit subtraction (`max(0, a - b)`).
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// Non-negative difference (`0` on underflow).
+policy_sat_sub_u64(a: int, b: int) -> int = if a > b then a - b else 0;
+
+/// Deterministic manual clock for virtual time stepping and replay testing.
+///
+/// ## Fields
+/// - [wall_ns]: Current virtual wall-clock nanoseconds.
+/// - [monotonic_ns]: Current virtual monotonic nanoseconds.
+struct ManualClock { wall_ns: int, monotonic_ns: int }
+
+/// Creates a [ManualClock] starting at [start_monotonic_ns].
+///
+/// ## Params
+/// - [start_monotonic_ns]: Initial wall and monotonic timestamp in nanoseconds.
+///
+/// ## Returns
+/// Initialized [ManualClock].
+manual_clock_new(start_monotonic_ns: int) -> ManualClock = ManualClock(
+  wall_ns: start_monotonic_ns,
+  monotonic_ns: start_monotonic_ns,
+);
+
+/// Returns current monotonic timestamp in nanoseconds.
+///
+/// ## Params
+/// - [clk]: Manual clock state.
+///
+/// ## Returns
+/// Current `monotonic_ns`.
+manual_clock_now_ns(clk: ManualClock) -> int = clk.monotonic_ns;
+
+/// Advances [clk] by [delta_ns] nanoseconds (saturating at `u64_max`).
+///
+/// ## Params
+/// - [clk]: Manual clock state.
+/// - [delta_ns]: Non-negative nanosecond increment.
+///
+/// ## Returns
+/// Advanced [ManualClock].
+manual_clock_advance_ns(clk: ManualClock, delta_ns: int) -> ManualClock = ManualClock(
+  wall_ns: policy_sat_add_u64(clk.wall_ns, delta_ns),
+  monotonic_ns: policy_sat_add_u64(clk.monotonic_ns, delta_ns),
+);
+
+/// Typed failure payload returned by port resilience combinators.
+///
+/// ## Variants
+/// - [#contractMismatch]: Policy attachment violated the port's contract.
+/// - [#breakerOpen]: Circuit breaker is open; carries `retry_after_ns`.
+/// - [#timeout]: Exceeded `@timeout(d)`; carries `(deadline_ns, observed_ns)`.
+/// - [#full]: Bounded buffer or concurrency slot rejected op; carries `capacity`.
+/// - [#rateLimited]: Token-bucket rate limiter rejected call; carries `retry_after_ns`.
+/// - [#io]: Underlying port I/O failure carrying closed 17-variant [IoReason].
+/// - [#invalidConfig]: Invalid static or runtime resilience configuration.
+/// - [#noPeers]: Peer router received an empty peer list.
+/// - [#nonIdempotentRetry]: Non-idempotent external write refused `(policy_kind, detail)`.
+type PolicyErr = #contractMismatch(Utf8String)
+  | #breakerOpen(int)
+  | #timeout((int, int))
+  | #full(int)
+  | #rateLimited(int)
+  | #io(IoReason)
+  | #invalidConfig(Utf8String)
+  | #noPeers
+  | #nonIdempotentRetry((Utf8String, Utf8String));
+
+/// Failure wrapper carrying [PolicyErr].
+///
+/// ## Variants
+/// - [#policyErr]: Resilience policy error.
+type PolicyError = #policyErr(PolicyErr);
+
+/// Returns `true` iff `retry` or `hedge` may retry [err].
+///
+/// Strictly admits `#timeout` and the closed retryable [IoReason] subset
+/// `{#busy, #limit, #refused, #unreachable, #lost}`.
+///
+/// ## Params
+/// - [err]: Policy error payload.
+///
+/// ## Returns
+/// Retryability predicate.
+policy_err_is_retryable(err: PolicyErr) -> bool = match err {
+  #timeout(_) -> true,
+  #io(reason) -> io_reason_is_retryable(reason),
+  _ -> false,
+};
+
+/// Active monotonic deadline produced by `timeout_policy_start_deadline`.
+///
+/// ## Fields
+/// - [deadline_ns]: Monotonic deadline instant in nanoseconds.
+struct Deadline { deadline_ns: int }
+
+/// Constructs a [Deadline] at explicit monotonic nanosecond instant [deadline_ns].
+///
+/// ## Params
+/// - [deadline_ns]: Monotonic nanosecond instant.
+///
+/// ## Returns
+/// Constructed [Deadline].
+deadline_at_ns(deadline_ns: int) -> Deadline = Deadline(deadline_ns:);
+
+/// Returns the monotonic deadline timestamp in nanoseconds.
+///
+/// ## Params
+/// - [dl]: Active [Deadline].
+///
+/// ## Returns
+/// Monotonic deadline timestamp.
+deadline_ns_val(dl: Deadline) -> int = dl.deadline_ns;
+
+/// Returns remaining nanoseconds before expiration (`0` once expired).
+///
+/// ## Params
+/// - [dl]: Active [Deadline].
+/// - [now_ns]: Current monotonic timestamp.
+///
+/// ## Returns
+/// Saturating remaining nanoseconds.
+deadline_remaining_ns(dl: Deadline, now_ns: int) -> int = policy_sat_sub_u64(dl.deadline_ns, now_ns);
+
+/// Checks whether [now_ns] has reached or exceeded [dl].
+///
+/// ## Params
+/// - [dl]: Active [Deadline].
+/// - [now_ns]: Current monotonic timestamp.
+///
+/// ## Returns
+/// `true` when still within budget, or `#policyErr(#timeout((deadline_ns, now_ns)))`.
+deadline_check(dl: Deadline, now_ns: int) -> bool | PolicyError = if now_ns >= dl.deadline_ns {
+  #policyErr(#timeout((dl.deadline_ns, now_ns)))
+} else { true };
+
+/// Deterministic SplitMix64 mixer re-exported from `rt.rt_core_hash` for policy jitter and hashing.
+///
+/// ## Params
+/// - [x]: Raw unsigned 64-bit seed.
+///
+/// ## Returns
+/// Mixed unsigned 64-bit integer.
+policy_splitmix64(x: int) -> int {
+  (_, value) = splitmix64_new(x).next_u64;
+  value
+}

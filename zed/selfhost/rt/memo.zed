@@ -1,0 +1,163 @@
+//! Mirrors: crates/zed-rt/src/memo.rs
+
+/// 256-bit domain-separated BLAKE3 content address (`FactAddress = (static_node_addr, keypath)`).
+///
+/// ## Fields
+/// - [bytes]: Exact 32-element byte array (`0..=255`).
+struct FactAddr { bytes: [int] }
+
+/// Returns the all-zero 32-byte sentinel [FactAddr].
+///
+/// ## Returns
+/// Zero [FactAddr].
+fact_addr_zero() -> FactAddr = FactAddr(
+  bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+);
+
+/// Constructs a [FactAddr] from a 32-byte digest array (normalizing length to 32 bytes).
+///
+/// ## Params
+/// - [raw]: Source byte array (`0..=255`).
+///
+/// ## Returns
+/// Normalized 32-byte [FactAddr].
+fact_addr_from_bytes(raw: [int]) -> FactAddr {
+  bs = loop i {
+    initial .out: [int] = [];
+    while i < 32;
+    out' = out.push(bitAnd(raw[i] else #outOfBounds -> 0, 255));
+  }.out;
+  FactAddr(bytes: bs)
+}
+
+/// Borrows the raw 32-byte digest array of [addr].
+///
+/// ## Params
+/// - [addr]: Target [FactAddr].
+///
+/// ## Returns
+/// 32-element byte array.
+fact_addr_as_bytes(addr: FactAddr) -> [int] = addr.bytes;
+
+/// Packs 8 consecutive little-endian bytes from [bs] starting at [off] into a `u64`.
+///
+/// ## Params
+/// - [bs]: Source 32-byte array.
+/// - [off]: Starting byte offset (`0`, `8`, `16`, or `24`).
+///
+/// ## Returns
+/// Unsigned 64-bit integer lane.
+local load_le_u64(bs: [int], off: int) -> int = loop i {
+  initial .acc = 0;
+  while i < 8;
+  b = bitAnd(bs[off + i] else #outOfBounds -> 0, 255);
+  acc' = bitOr(acc, shl(b, i * 8));
+}.acc;
+
+/// Extracts the first 64 bits (little-endian) of [addr] for open-addressed table indexing.
+///
+/// ## Params
+/// - [addr]: Digest key.
+///
+/// ## Returns
+/// Unsigned 64-bit little-endian prefix.
+fact_addr_u64_prefix(addr: FactAddr) -> int = load_le_u64(addr.bytes, 0);
+
+/// Tests byte-for-byte equality between two [FactAddr] digests.
+///
+/// ## Params
+/// - [a]: First digest.
+/// - [b]: Second digest.
+///
+/// ## Returns
+/// `true` iff all 32 bytes match.
+fact_addr_eq(a: FactAddr, b: FactAddr) -> bool = loop i {
+  initial .eq = true;
+  while i < 32 && eq;
+  eq' = (a.bytes[i] else #outOfBounds -> 0) == (b.bytes[i] else #outOfBounds -> 0);
+}.eq;
+
+/// Resource budget limits enforced by `MemoArena` and `ConcurrentMemoArena`.
+///
+/// ## Fields
+/// - [has_max_entries]: `true` when [max_entries] enforces an entry ceiling.
+/// - [max_entries]: Maximum retained entries.
+/// - [has_max_bytes]: `true` when [max_bytes] enforces a slab byte ceiling.
+/// - [max_bytes]: Maximum accounted slab bytes.
+struct MemoLimits { has_max_entries: bool, max_entries: int, has_max_bytes: bool, max_bytes: int }
+
+/// Creates an unbounded [MemoLimits] configuration.
+///
+/// ## Returns
+/// Unbounded [MemoLimits].
+memo_limits_unbounded() -> MemoLimits = MemoLimits(
+  has_max_entries: false,
+  max_entries: 0,
+  has_max_bytes: false,
+  max_bytes: 0,
+);
+
+/// Sets a maximum entry ceiling on [lim].
+///
+/// ## Params
+/// - [lim]: Base limits.
+/// - [max_entries]: Entry count ceiling.
+///
+/// ## Returns
+/// Updated [MemoLimits].
+memo_limits_with_max_entries(lim: MemoLimits, max_entries: int) -> MemoLimits = lim with {
+  has_max_entries = true,
+  max_entries = max_entries,
+};
+
+/// Immutable per-entry metadata exposed for dirty-cone verification and eviction.
+///
+/// ## Fields
+/// - [fact_addr]: Content-addressed lookup key.
+/// - [value_digest]: Canonical BLAKE3 digest of cached value.
+/// - [epoch]: Last write or verification epoch.
+/// - [last_accessed_epoch]: Most recent access or write epoch.
+struct MemoEntryMeta { fact_addr: FactAddr, value_digest: FactAddr, epoch: int, last_accessed_epoch: int }
+
+/// Deterministic operational statistics for a memoization arena.
+///
+/// ## Fields
+/// - [entries]: Live cached entry count.
+/// - [capacity]: Allocated open-addressed slot capacity.
+/// - [hits]: Total lookup hits.
+/// - [misses]: Total lookup misses.
+/// - [inserts]: Total fresh insertions.
+/// - [cutoff_hits]: Total `cutoff_update` early-cutoff hits.
+/// - [cutoff_updates]: Total `cutoff_update` writes.
+/// - [evictions]: Total entries reclaimed via epoch eviction.
+/// - [bytes_used]: Currently accounted table + entry slab bytes.
+/// - [resizes]: Total table growth resizes performed.
+struct MemoStats {
+  entries: int,
+  capacity: int,
+  hits: int,
+  misses: int,
+  inserts: int,
+  cutoff_hits: int,
+  cutoff_updates: int,
+  evictions: int,
+  bytes_used: int,
+  resizes: int,
+}
+
+/// Creates a zero-initialized [MemoStats] record.
+///
+/// ## Returns
+/// Zeroed [MemoStats].
+memo_stats_zero() -> MemoStats = MemoStats(
+  entries: 0,
+  capacity: 0,
+  hits: 0,
+  misses: 0,
+  inserts: 0,
+  cutoff_hits: 0,
+  cutoff_updates: 0,
+  evictions: 0,
+  bytes_used: 0,
+  resizes: 0,
+);

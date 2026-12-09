@@ -1,0 +1,18 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.codec_bin_core.{BinCodecError, bin_codec_error_display};
+
+import rt.text_ws.{utf8_bytes};
+
+/// Appends a status as UTF-8 followed by a negative delimiter.
+///
+/// ## Params
+/// - [trace]: Accumulated results.
+/// - [status]: Result of the last operation.
+///
+/// ## Returns
+/// Extended trace. A successful operation adds only the delimiter.
+trace_status(trace: [int], status: #ok | BinCodecError) -> [int] = match status {
+  #ok -> trace.push(-1),
+  err -> trace.concat(utf8_bytes(bin_codec_error_display(err))).push(-1),
+};

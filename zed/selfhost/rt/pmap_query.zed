@@ -1,0 +1,71 @@
+//! Mirrors: crates/zed-rt/src/pmap.rs
+
+import rt.heap_coll.{heap_is_unique_ptr};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pmap_node.{PathStep, heap_pmap_cmp_key, heap_pmap_node_read};
+
+import rt.word.{Word};
+
+/// Result of tracing an AVL descent path from root toward a target key.
+///
+/// ## Fields
+/// - [path]: Ancestor steps from root downward (`path.len` equals descent depth).
+/// - [unique_prefix]: Length of the longest root-downward prefix of uniquely owned ancestors
+///   (`refcount == 1`) when the enclosing wrapper is unique.
+/// - [found_addr]: 1-based slot address of the matching `PMapNode`, or `0` if absent.
+struct AvlPathResult { path: [PathStep], unique_prefix: int, found_addr: int }
+
+/// Walks down [root] searching for [key], recording ancestor steps and unique prefix length.
+///
+/// Tracks the longest uninterrupted prefix of uniquely owned (`refcount == 1`) ancestors starting at [root]
+/// whenever [wrapper_unique] is `true`, enabling Perceus refcount-1 in-place updates and rotations along that
+/// prefix.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [root]: Root `PMapNode` word, or `word_unit()`.
+/// - [key]: Target key [Word] (caller validates orderability beforehand).
+/// - [wrapper_unique]: `true` iff the enclosing `PMap`/`PSet` wrapper has `refcount == 1`.
+///
+/// ## Returns
+/// [AvlPathResult] containing `(path, unique_prefix, found_addr)`, or [#rtErr].
+heap_find_avl_path(heap: RtHeap, root: Word, key: Word, wrapper_unique: bool) -> AvlPathResult | RtError {
+  st = loop {
+    initial cur = root;
+    initial .path: [PathStep] = [];
+    initial .unique_prefix = 0;
+    initial still_unique = wrapper_unique;
+    initial .found_addr = 0;
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while heap_opt_ptr(cur) != 0 && found_addr == 0 && !has_err;
+    addr = heap_opt_ptr(cur);
+    body = heap_pmap_node_read(heap, addr);
+    match heap_pmap_cmp_key(heap, key, body.key) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err_val' = e;
+      },
+      #eq -> {
+        // Stop immediately on exact hit without pushing the target onto `path`.
+        found_addr' = addr;
+      },
+      ord -> {
+        // Extend `unique_prefix` only while every ancestor from root down is unique.
+        next_unique = still_unique && heap_is_unique_ptr(heap, addr);
+        unique_prefix' = if next_unique then unique_prefix + 1 else unique_prefix;
+        still_unique' = next_unique;
+        went_left = ord == #lt;
+        path' = path.push(PathStep(addr:, went_left:));
+        cur' = if went_left then body.left else body.right;
+      },
+    };
+  };
+  if st.has_err { #rtErr(st.err_val) } else {
+    AvlPathResult(path: st.path, unique_prefix: st.unique_prefix, found_addr: st.found_addr)
+  }
+}

@@ -1,0 +1,207 @@
+//! Mirrors: crates/zed-rt/src/port_policy_retry.rs
+
+import rt.port_policy.{
+  Deadline,
+  ManualClock,
+  PolicyError,
+  deadline_check,
+  deadline_ns_val,
+  deadline_remaining_ns,
+  manual_clock_advance_ns,
+  manual_clock_now_ns,
+  policy_err_is_retryable,
+  policy_sat_add_u64,
+};
+
+import rt.port_types.{CommitStrength, commit_strength_allows_retry_or_hedge, commit_strength_atom_name};
+
+import rt.word.{Word};
+
+/// Which hedged leg won the race in [hedge_policy_execute_raced].
+///
+/// ## Variants
+/// - [#primary]: The primary call completed first with a valid answer.
+/// - [#secondary]: The secondary hedged call completed first with a valid answer.
+type HedgeWinner = #primary | #secondary;
+
+/// Deterministic completion record for a raced hedge leg.
+///
+/// ## Fields
+/// - [duration_ns]: Simulated or measured duration of this leg in nanoseconds.
+/// - [outcome]: Result [Word] or [#policyErr].
+struct HedgeLegResult { duration_ns: int, outcome: Word | PolicyError }
+
+/// Result and cancellation telemetry returned by [hedge_policy_execute_raced].
+///
+/// ## Fields
+/// - [value]: Winning result [Word].
+/// - [winner]: Which leg produced the winning result.
+/// - [secondary_launched]: `true` iff the secondary hedged leg was launched.
+/// - [cancelled_loser]: `true` iff the slower losing leg was cancelled.
+/// - [elapsed_ns]: Total elapsed nanoseconds advanced on the clock.
+struct HedgeOutcome {
+  value: Word,
+  winner: HedgeWinner,
+  secondary_launched: bool,
+  cancelled_loser: bool,
+  elapsed_ns: int,
+}
+
+/// Port `hedge(timeout:)` tail-latency hedging policy.
+///
+/// ## Fields
+/// - [hedge_after_ns]: Strictly positive tail-latency threshold in nanoseconds.
+struct HedgePolicy { hedge_after_ns: int }
+
+/// Verifies that [commit] permits hedging (`#transactional` or `#idempotent` only).
+///
+/// ## Params
+/// - [hp]: Hedge policy.
+/// - [commit]: Output port [CommitStrength].
+///
+/// ## Returns
+/// `true` if allowed, or [#policyErr].
+hedge_policy_validate_for(hp: HedgePolicy, commit: CommitStrength) -> bool | PolicyError {
+  _ = hp.hedge_after_ns;
+  if !commit_strength_allows_retry_or_hedge(commit) {
+    #policyErr(
+      #contractMismatch(
+        "hedge policy is forbidden on #"
+          ++ commit_strength_atom_name(commit)
+          ++ " ports; requires #transactional or #idempotent",
+      ),
+    )
+  } else { true }
+}
+
+/// Advances to the finishing time or to the deadline. The observed time in a timeout includes overshoot.
+local finish_hedge(
+  clk: ManualClock,
+  has_dl: bool,
+  dl: Deadline,
+  elapsed: int,
+  result: HedgeOutcome | PolicyError,
+) -> (ManualClock, HedgeOutcome | PolicyError) {
+  start = manual_clock_now_ns(clk);
+  observed = policy_sat_add_u64(start, elapsed);
+  if has_dl && observed >= deadline_ns_val(dl) {
+    (
+      manual_clock_advance_ns(clk, deadline_remaining_ns(dl, start)),
+      #policyErr(#timeout((deadline_ns_val(dl), observed))),
+    )
+  } else { (manual_clock_advance_ns(clk, elapsed), result) }
+}
+
+/// Resolves a race after both legs have been requested, using the last completion when both fail.
+local resolve_race(
+  clk: ManualClock,
+  has_dl: bool,
+  dl: Deadline,
+  p: HedgeLegResult,
+  s: HedgeLegResult,
+  sec_finish: int,
+) -> (ManualClock, HedgeOutcome | PolicyError) {
+  match p.outcome {
+    #policyErr(pe) -> match s.outcome {
+      #policyErr(se) -> finish_hedge(
+        clk,
+        has_dl,
+        dl,
+        max(p.duration_ns, sec_finish),
+        #policyErr(if p.duration_ns >= sec_finish then pe else se),
+      ),
+      value -> finish_hedge(
+        clk,
+        has_dl,
+        dl,
+        sec_finish,
+        HedgeOutcome(
+          value:,
+          winner: #secondary,
+          secondary_launched: true,
+          cancelled_loser: p.duration_ns > sec_finish,
+          elapsed_ns: sec_finish,
+        ),
+      ),
+    },
+    pv -> match s.outcome {
+      #policyErr(_) -> finish_hedge(
+        clk,
+        has_dl,
+        dl,
+        p.duration_ns,
+        HedgeOutcome(
+          value: pv,
+          winner: #primary,
+          secondary_launched: true,
+          cancelled_loser: sec_finish > p.duration_ns,
+          elapsed_ns: p.duration_ns,
+        ),
+      ),
+      sv -> {
+        (value, winner, elapsed) = if p.duration_ns <= sec_finish { (pv, #primary, p.duration_ns) } else {
+          (sv, #secondary, sec_finish)
+        };
+        finish_hedge(
+          clk,
+          has_dl,
+          dl,
+          elapsed,
+          HedgeOutcome(value:, winner:, secondary_launched: true, cancelled_loser: true, elapsed_ns: elapsed),
+        )
+      },
+    },
+  }
+}
+
+/// Executes a hedge and returns the clock on all paths, including launch and completion timeouts.
+hedge_policy_execute_raced(
+  hp: HedgePolicy,
+  commit: CommitStrength,
+  clk: ManualClock,
+  has_dl: bool,
+  dl: Deadline,
+  primary: () -> HedgeLegResult,
+  secondary: () -> HedgeLegResult,
+) -> (ManualClock, HedgeOutcome | PolicyError) = match hedge_policy_validate_for(hp, commit) {
+  #policyErr(e) -> (clk, #policyErr(e)),
+  _ -> {
+    start = manual_clock_now_ns(clk);
+    pre = if has_dl then deadline_check(dl, start) else true;
+    match pre {
+      #policyErr(e) -> (clk, #policyErr(e)),
+      _ -> {
+        p = primary();
+        fast = p.duration_ns <= hp.hedge_after_ns;
+        terminal: HedgeOutcome | PolicyError | #launch = if fast {
+          match p.outcome {
+            #policyErr(e) -> if policy_err_is_retryable(e) then #launch else #policyErr(e),
+            value -> HedgeOutcome(
+              value:,
+              winner: #primary,
+              secondary_launched: false,
+              cancelled_loser: false,
+              elapsed_ns: p.duration_ns,
+            ),
+          }
+        } else { #launch };
+        match terminal {
+          #launch -> {
+            offset = if fast then p.duration_ns else hp.hedge_after_ns;
+            launch = policy_sat_add_u64(start, offset);
+            if has_dl && launch >= deadline_ns_val(dl) {
+              (
+                manual_clock_advance_ns(clk, deadline_remaining_ns(dl, start)),
+                #policyErr(#timeout((deadline_ns_val(dl), launch))),
+              )
+            } else {
+              s = secondary();
+              resolve_race(clk, has_dl, dl, p, s, policy_sat_add_u64(offset, s.duration_ns))
+            }
+          },
+          result -> finish_hedge(clk, has_dl, dl, p.duration_ns, result),
+        }
+      },
+    }
+  },
+};

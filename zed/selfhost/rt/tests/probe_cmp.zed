@@ -1,0 +1,66 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.bytes.{heap_alloc_bytes};
+
+import rt.heap.{heap_live_objects, heap_new, heap_release_live};
+
+import rt.objects.{heap_alloc_tuple};
+
+import rt.rope.{heap_alloc_rope_str};
+
+import rt.tests.probe_util_words_of.{words_of};
+
+import rt.word.{Word, word_int, word_unit};
+
+import rt.word_atoms.{ord_to_int};
+
+import rt.word_cmp.{heap_cmp_words};
+
+/// Compares heap values pairwise under the canonical total order.
+///
+/// ## Params
+/// - [kinds]: Value kind per slot: `0` int, `1` rope, `2` bytes, `3` tuple of ints.
+/// - [ints]: Int value per slot (used by kind `0`).
+/// - [texts]: Text per slot (used by kind `1`).
+/// - [blobs]: Int list per slot (used by kinds `2` and `3`).
+///
+/// ## Returns
+/// The `n * n` comparison results in row-major order (`-1`, `0`, `1`, or `9` on error), then live objects
+/// after release.
+probe_cmp(kinds: [int], ints: [int], texts: [Utf8String], blobs: [[int]]) -> [int] {
+  // Allocate one value per slot.
+  st = loop i {
+    initial .h = heap_new();
+    initial .ws: [Word] = [];
+    initial .error = 0;
+    while i < kinds.len && error == 0;
+    k = kinds[i] else #outOfBounds -> 0;
+    result = if k == 0 { (h, word_int(ints[i] else #outOfBounds -> 0)) } else if k == 1 {
+      heap_alloc_rope_str(h, texts[i] else #outOfBounds -> "")
+    } else if k == 2 { heap_alloc_bytes(h, blobs[i] else #outOfBounds -> []) } else {
+      heap_alloc_tuple(h, words_of(blobs[i] else #outOfBounds -> []))
+    };
+    match result {
+      #rtErr(e) -> {
+        error' = e.kind;
+      },
+      (h2, w) -> {
+        h' = h2;
+        ws' = ws.push(w);
+      },
+    };
+  };
+  n = st.ws.len;
+  // Row-major pairwise comparison.
+  out = for p in 0..<n * n {
+    a = st.ws[p div n else #divByZero -> 0] else #outOfBounds -> word_unit();
+    b = st.ws[p mod n else #divByZero -> 0] else #outOfBounds -> word_unit();
+    match heap_cmp_words(st.h, a, b) { #rtErr(_) -> 9, o -> ord_to_int(o) }
+  };
+  fin = loop i {
+    initial .h = st.h;
+    while i < n;
+    h' = heap_release_live(h, st.ws[i] else #outOfBounds -> word_unit());
+  }.h;
+  if st.error != 0 then [-100, st.error] else out.push(heap_live_objects(fin))
+}

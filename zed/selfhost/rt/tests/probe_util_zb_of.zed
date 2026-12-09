@@ -1,0 +1,24 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.word.{word_int};
+
+import rt.zset.{zbatch_from_unsorted};
+
+import rt.zset_types.{ZBatch, ZEntry, ZSetError};
+
+/// Builds a z-set from flat `[k, v, w, ...]` triples.
+///
+/// ## Params
+/// - [xs]: Flat key, value, weight triples.
+///
+/// ## Returns
+/// The consolidated batch, or the construction error.
+zb_of(xs: [int]) -> ZBatch | ZSetError = zbatch_from_unsorted(
+  for i in 0..<xs.len div 3 {
+    ZEntry(
+      key: word_int(xs[3 * i] else #outOfBounds -> 0),
+      val: word_int(xs[3 * i + 1] else #outOfBounds -> 0),
+      weight: xs[3 * i + 2] else #outOfBounds -> 0,
+    )
+  },
+);

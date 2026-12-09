@@ -1,0 +1,183 @@
+//! Mirrors: crates/zed-rt/src/owned.rs
+
+import rt.heap.{heap_dec_rc};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtErr, RtError, rt_err_ref_count};
+
+import rt.word.{Word, word_int, word_is_heap_ptr, word_unit};
+
+/// Heap-bound handle. Callers must thread ownership through one evolving heap.
+///
+/// ## Fields
+/// - [word]: Underlying tagged C-ABI [Word].
+/// - [generation]: Allocation sequence stored when this handle was issued.
+/// - [heap_id]: Owning [RtHeap] instance ID (`0` for immediate scalars).
+struct OwnedWord { word: Word, heap_id: int, generation: int }
+
+/// Read-only handle checked against the owning heap and its live allocation generation.
+///
+/// ## Fields
+/// - [word]: Underlying tagged [Word].
+/// - [generation]: Allocation sequence stored when this handle was issued.
+/// - [heap_id]: Owning [RtHeap] instance ID (`0` for immediate scalars).
+struct WordRef { word: Word, heap_id: int, generation: int }
+
+/// Failure returned by [heap_release_owned] preserving the rejected [OwnedWord].
+///
+/// ## Fields
+/// - [owned]: Unmodified linear handle returned to caller for recovery.
+/// - [error]: Underlying [RtErr] provenance or refcount failure.
+struct ReleaseErr { owned: OwnedWord, error: RtErr }
+
+/// Failure atom carrying [ReleaseErr].
+///
+/// ## Variants
+/// - [#releaseErr]: Non-destructive release rejection preserving [OwnedWord].
+type ReleaseError = #releaseErr(ReleaseErr);
+
+/// Constructs an immediate unit [OwnedWord] (valid on any heap).
+///
+/// ## Returns
+/// Unit [OwnedWord].
+owned_word_unit() -> OwnedWord = OwnedWord(word: word_unit(), heap_id: 0, generation: 0);
+
+/// Constructs an immediate `i64` [OwnedWord].
+///
+/// ## Params
+/// - [v]: Signed 64-bit integer.
+///
+/// ## Returns
+/// Integer [OwnedWord].
+owned_word_int(v: int) -> OwnedWord = OwnedWord(word: word_int(v), heap_id: 0, generation: 0);
+
+/// Looks up the generation of a live allocation. Zero denotes a missing or released slot. Rust enforces the
+/// corresponding lifetime at borrow checking time.
+local live_generation(heap: RtHeap, w: Word) -> int = match heap.slots[w.payload - 1] {
+  #outOfBounds -> 0,
+  slot -> if slot.alive then slot.generation else 0,
+};
+
+/// Wraps a newly allocated [Word] produced by [heap] into an [OwnedWord].
+///
+/// ## Params
+/// - [heap]: Allocating [RtHeap].
+/// - [w]: Allocated scalar or heap word.
+///
+/// ## Returns
+/// Heap-bound [OwnedWord].
+heap_wrap_allocated(heap: RtHeap, w: Word) -> OwnedWord = OwnedWord(
+  word: w,
+  generation: if word_is_heap_ptr(w) then live_generation(heap, w) else 0,
+  heap_id: if word_is_heap_ptr(w) then heap.heap_id else 0,
+);
+
+/// Returns `true` iff [owned] is a scalar or belongs to [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [owned]: Linear handle.
+///
+/// ## Returns
+/// Provenance match boolean.
+heap_owns_word(heap: RtHeap, owned: OwnedWord) -> bool = !word_is_heap_ptr(owned.word)
+  || heap.heap_id != 0
+    && owned.heap_id == heap.heap_id
+    && owned.generation > 0
+    && owned.generation == live_generation(heap, owned.word);
+
+/// Returns `true` iff [wref] is a scalar or belongs to [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [wref]: Read-only handle.
+///
+/// ## Returns
+/// Provenance match boolean.
+heap_owns_word_ref(heap: RtHeap, wref: WordRef) -> bool = !word_is_heap_ptr(wref.word)
+  || heap.heap_id != 0
+    && wref.heap_id == heap.heap_id
+    && wref.generation > 0
+    && wref.generation == live_generation(heap, wref.word);
+
+/// Validates [owned] belongs to [heap] and extracts its underlying [Word].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [owned]: Linear handle.
+///
+/// ## Returns
+/// Validated [Word], or [#rtErr] (`RefCount`).
+heap_check_owned(heap: RtHeap, owned: OwnedWord) -> Word | RtError = if !heap_owns_word(heap, owned) {
+  rt_err_ref_count("heap word does not belong to this RtHeap")
+} else { owned.word };
+
+/// Validates [wref] belongs to [heap] and extracts its underlying [Word].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [wref]: Borrowed handle.
+///
+/// ## Returns
+/// Validated [Word], or [#rtErr] (`RefCount`).
+heap_check_ref(heap: RtHeap, wref: WordRef) -> Word | RtError = if !heap_owns_word_ref(heap, wref) {
+  rt_err_ref_count("heap word reference does not belong to this RtHeap")
+} else { wref.word };
+
+/// Borrows [owned] as a [WordRef] verified against [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [owned]: Linear handle.
+///
+/// ## Returns
+/// Validated [WordRef], or [#rtErr].
+owned_word_as_ref(heap: RtHeap, owned: OwnedWord) -> WordRef | RtError = match heap_check_owned(heap, owned) {
+  #rtErr(e) -> #rtErr(e),
+  w -> WordRef(word: w, heap_id: owned.heap_id, generation: owned.generation),
+};
+
+/// Releases [owned] on [heap], preserving [owned] inside [#releaseErr] on failure.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [owned]: Consumed [OwnedWord].
+///
+/// ## Returns
+/// Updated [RtHeap], or [#releaseErr] preserving [owned].
+heap_release_owned(heap: RtHeap, owned: OwnedWord) -> RtHeap | ReleaseError = match heap_check_owned(
+  heap,
+  owned,
+) {
+  #rtErr(e) -> #releaseErr(ReleaseErr(owned:, error: e)),
+  w -> match heap_dec_rc(heap, w) { #rtErr(e) -> #releaseErr(ReleaseErr(owned:, error: e)), h1 -> h1 },
+};
+
+/// Validates every [OwnedWord] in [items] belongs to [heap] and extracts raw words.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [items]: Owned handles.
+///
+/// ## Returns
+/// Raw [Word] array, or [#rtErr] on the first provenance mismatch.
+heap_collect_owned_slice(heap: RtHeap, items: [OwnedWord]) -> [Word] | RtError {
+  st = loop i {
+    initial .out: [Word] = [];
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while i < items.len && !has_err;
+    item = items[i] else #outOfBounds -> owned_word_unit();
+    match heap_check_owned(heap, item) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err_val' = e;
+      },
+      w -> {
+        out' = out.push(w);
+      },
+    };
+  };
+  if st.has_err then #rtErr(st.err_val) else st.out
+}

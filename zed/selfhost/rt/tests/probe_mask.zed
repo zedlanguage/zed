@@ -1,0 +1,12 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.cpu_features.{parse_feature_mask_str};
+
+/// Parses a CPU feature mask string.
+///
+/// ## Params
+/// - [raw]: Decimal or `0x` hexadecimal mask text.
+///
+/// ## Returns
+/// The parsed mask, or `-1` when [raw] is rejected.
+probe_mask(raw: Utf8String) -> int = parse_feature_mask_str(raw) else #none -> -1;

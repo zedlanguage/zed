@@ -1,0 +1,18 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+/// Concatenates [parts], ending each with `-1`.
+///
+/// ## Params
+/// - [parts]: Int lists to join.
+///
+/// ## Returns
+/// `parts[0] ++ [-1] ++ parts[1] ++ [-1] ++ ...`.
+join_parts(parts: [[int]]) -> [int] {
+  // A typed empty list keeps the fallback at `[int]`.
+  none: [int] = [];
+  loop i {
+    initial .out: [int] = [];
+    while i < parts.len;
+    out' = out.concat(parts[i] else #outOfBounds -> none).push(-1);
+  }.out
+}

@@ -1,0 +1,50 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.tests.probe_util_join_parts.{join_parts};
+
+import rt.tests.probe_util_zb_of.{zb_of};
+
+import rt.tests.probe_util_zflat.{zflat};
+
+import rt.word.{word_int};
+
+import rt.zset.{zbatch_weight_of};
+
+import rt.zset_ops.{
+  zbatch_add,
+  zbatch_distinct_batch,
+  zbatch_negate,
+  zbatch_positive_part,
+  zbatch_scale,
+  zbatch_sub,
+};
+
+/// Runs the z-set group operations on batches built from [a] and [b].
+///
+/// ## Params
+/// - [a]: Left batch as flat triples.
+/// - [b]: Right batch as flat triples.
+/// - [f]: Scale factor.
+/// - [k]: Key for the final weight lookup.
+/// - [v]: Value for the final weight lookup.
+///
+/// ## Returns
+/// `a, a + b, a - b, -a, a * f, positive(a), distinct(a)` (each ending with `-1`), then the weight of
+/// `(k, v)` in `a`; `[-8]` or `[-9]` when [a] or [b] fails to build.
+probe_zset(a: [int], b: [int], f: int, k: int, v: int) -> [int] = match zb_of(a) {
+  #zsetErr(_) -> [-8],
+  za -> match zb_of(b) {
+    #zsetErr(_) -> [-9],
+    zb -> join_parts(
+      [
+        zflat(za),
+        zflat(zbatch_add(za, zb)),
+        zflat(zbatch_sub(za, zb)),
+        zflat(zbatch_negate(za)),
+        zflat(zbatch_scale(za, f)),
+        zflat(zbatch_positive_part(za)),
+        zflat(zbatch_distinct_batch(za)),
+      ],
+    ).push(zbatch_weight_of(za, word_int(k), word_int(v))),
+  },
+};

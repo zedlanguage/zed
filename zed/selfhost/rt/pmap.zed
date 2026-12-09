@@ -1,0 +1,240 @@
+//! Mirrors: crates/zed-rt/src/pmap.rs
+
+import rt.heap.{heap_bump_reuse_count, heap_header, heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{heap_is_unique_ptr, heap_write_pmap_node};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtErr, RtError, obj_tag_pmap};
+
+import rt.pmap_join.{heap_rebuild_path_up};
+
+import rt.pmap_node.{
+  heap_alloc_pmap_node_owned,
+  heap_alloc_tree_wrapper,
+  heap_pmap_node_read,
+  heap_tree_wrapper_root,
+  heap_wrapper_read_root,
+  heap_wrapper_write_root,
+};
+
+import rt.pmap_query.{AvlPathResult, heap_find_avl_path};
+
+import rt.word.{Word, word_is_scalar, word_raw_eq, word_unit};
+
+import rt.word_cmp_key.{heap_validate_orderable_key};
+
+import rt.word_cmp_leaf.{heap_push_left_spine};
+
+/// Validates [val] as a live heap object when non-scalar before retaining it.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [val]: Candidate value word.
+///
+/// ## Returns
+/// `true` when [val] is a scalar or live heap pointer, or [#rtErr].
+local validate_live_val(heap: RtHeap, val: Word) -> bool | RtError = if word_is_scalar(val) { true } else {
+  match heap_header(heap, val) { #rtErr(e) -> #rtErr(e), _hdr -> true }
+};
+
+/// Inserts owned `(key, val)` into AVL [root], reusing unique ancestors in place.
+///
+/// Updating an existing key along a fully unique path mutates `val` in place with strictly zero allocations.
+/// Inserting a new key allocates a single leaf and reuses unique ancestors along the spine.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [wrapper_addr]: 1-based slot address of the owning `PMap`/`PSet` wrapper.
+/// - [root]: Current AVL root `PMapNode` word (`word_unit()` if empty).
+/// - [key]: Owned validated key word.
+/// - [val]: Owned validated value word.
+/// - [wrapper_unique]: `true` iff the enclosing wrapper has `refcount == 1`.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_root_word)`, or [#rtErr].
+local tree_insert_owned(
+  heap: RtHeap,
+  wrapper_addr: int,
+  root: Word,
+  key: Word,
+  val: Word,
+  wrapper_unique: bool,
+) -> (RtHeap, Word) | RtError = match heap_find_avl_path(heap, root, key, wrapper_unique) {
+  #rtErr(e) -> #rtErr(e),
+  found -> heap_insert_at_path(heap, wrapper_addr, root, key, val, wrapper_unique, found),
+};
+
+/// Inserts at a path obtained for the key in the same unchanged tree. The key and value are owned.
+heap_insert_at_path(
+  heap: RtHeap,
+  wrapper_addr: int,
+  root: Word,
+  key: Word,
+  val: Word,
+  wrapper_unique: bool,
+  found: AvlPathResult,
+) -> (RtHeap, Word) | RtError = if found.found_addr != 0 {
+  if wrapper_unique && found.unique_prefix == found.path.len && heap_is_unique_ptr(heap, found.found_addr) {
+    // Zero-allocation fast path: overwrite `val` in place on uniquely owned node.
+    b = heap_pmap_node_read(heap, found.found_addr);
+    old_val = b.val;
+    h1 = heap_write_pmap_node(heap, found.found_addr, b with { val = val });
+    h2 = heap_bump_reuse_count(h1);
+    h3 = heap_release_live(heap_release_live(h2, key), old_val);
+    (h3, root)
+  } else {
+    // Shared node or shared ancestor: clone leaf with new `val` and rebuild spine (`delta=0`).
+    b = heap_pmap_node_read(heap, found.found_addr);
+    h1 = heap_release_live(heap, key);
+    h2 = heap_retain_live(h1, b.key);
+    h3 = heap_retain_live(h2, b.left);
+    h4 = heap_retain_live(h3, b.right);
+    match heap_alloc_pmap_node_owned(h4, b.key, val, b.left, b.right) {
+      #rtErr(e) -> #rtErr(e),
+      (h5, node) -> heap_rebuild_path_up(h5, wrapper_addr, found.path, found.unique_prefix, node, 0),
+    }
+  }
+} else {
+  // Absent key: allocate single fresh leaf and rebuild/rebalance spine (`delta=+1`).
+  match heap_alloc_pmap_node_owned(heap, key, val, word_unit(), word_unit()) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, node) -> heap_rebuild_path_up(h1, wrapper_addr, found.path, found.unique_prefix, node, 1),
+  }
+};
+
+/// Inserts or updates `(key, val)` in `PMap`/`PSet` wrapper [old] in `O(log N)`.
+///
+/// Retains [key] and [val] BEFORE checking wrapper uniqueness so self-insertion (inserting a map into itself)
+/// sees `refcount >= 2` and copies persistently instead of mutating in place and creating a reference cycle.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed `PMap` or `PSet` wrapper word.
+/// - [tag]: Expected wrapper tag (`obj_tag_pmap()` or `obj_tag_pset()`).
+/// - [key]: Borrowed key word.
+/// - [val]: Borrowed value word.
+///
+/// ## Returns
+/// Pair `(updated_heap, next_wrapper_word)`, or [#rtErr].
+heap_tree_wrapper_insert(heap: RtHeap, old: Word, tag: int, key: Word, val: Word) -> (RtHeap, Word)
+  | RtError = match heap_tree_wrapper_root(heap, old, tag) {
+  #rtErr(e) -> #rtErr(e),
+  (wrapper_addr, root) -> match heap_validate_orderable_key(heap, key) {
+    #rtErr(e) -> #rtErr(e),
+    _ -> match validate_live_val(heap, val) {
+      #rtErr(e) -> #rtErr(e),
+      _ -> {
+        // Retain `(key, val)` before uniqueness probe so self-insertion forces a copy.
+        h1 = heap_retain_live(heap_retain_live(heap, key), val);
+        wrapper_unique = heap_is_unique_ptr(h1, wrapper_addr);
+        match tree_insert_owned(h1, wrapper_addr, root, key, val, wrapper_unique) {
+          #rtErr(e) -> #rtErr(e),
+          (h2, new_root) -> if wrapper_unique {
+            old_root = heap_wrapper_read_root(h2, wrapper_addr);
+            if !word_raw_eq(old_root, new_root) {
+              h3 = heap_wrapper_write_root(h2, wrapper_addr, new_root);
+              h4 = heap_bump_reuse_count(h3);
+              (heap_release_live(h4, old_root), old)
+            } else { (h2, old) }
+          } else {
+            match heap_alloc_tree_wrapper(h2, tag, new_root) {
+              #rtErr(e) -> #rtErr(e),
+              (h3, fresh) -> (heap_release_live(h3, old), fresh),
+            }
+          },
+        }
+      },
+    },
+  },
+};
+
+/// Allocates an empty canonical persistent map (`ObjTag::PMap`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+///
+/// ## Returns
+/// Pair `(updated_heap, empty_pmap_word)`, or [#rtErr] on OOM.
+heap_alloc_pmap_empty(heap: RtHeap) -> (RtHeap, Word) | RtError = heap_alloc_tree_wrapper(
+  heap,
+  obj_tag_pmap(),
+  word_unit(),
+);
+
+/// Allocates a canonical persistent map populated from `(key, val)` pairs (last wins).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [entries]: Sequence of borrowed `(key, val)` pairs.
+///
+/// ## Returns
+/// Pair `(updated_heap, pmap_word)`, or [#rtErr].
+heap_alloc_pmap(heap: RtHeap, entries: [(Word, Word)]) -> (RtHeap, Word)
+  | RtError = match heap_alloc_pmap_empty(heap) {
+  #rtErr(e) -> #rtErr(e),
+  (h0, init_map) -> {
+    st = loop i {
+      initial .h = h0;
+      initial .map = init_map;
+      initial .has_err = false;
+      initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+      while i < entries.len && !has_err;
+      (k, v) = entries[i] else #outOfBounds -> (word_unit(), word_unit());
+      match heap_pmap_insert(h, map, k, v) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+        (nh, next_map) -> {
+          h' = nh;
+          map' = next_map;
+        },
+      };
+    };
+    if st.has_err then #rtErr(st.err_val) else (st.h, st.map)
+  },
+};
+
+/// Collects all `(key, val)` entries of `PMap` [map] in canonical ascending key order (`O(N)`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [map]: `PMap` wrapper word.
+///
+/// ## Returns
+/// Array of borrowed `(key, val)` pairs in canonical ascending order, or [#rtErr].
+heap_pmap_entries(heap: RtHeap, map: Word) -> [(Word, Word)] | RtError = match heap_tree_wrapper_root(
+  heap,
+  map,
+  obj_tag_pmap(),
+) {
+  #rtErr(e) -> #rtErr(e),
+  (_addr, root) -> loop {
+    // Iterative in-order AVL traversal using an explicit left-spine stack (`O(log N)` space).
+    initial stack = heap_push_left_spine(heap, root, []);
+    initial .out: [(Word, Word)] = [];
+    while stack.len > 0;
+    (rest_raw, addr) = stack.pop() else #empty -> ([], 0);
+    rest: [int] = rest_raw;
+    b = heap_pmap_node_read(heap, addr);
+    out' = out.push((b.key, b.val));
+    stack' = heap_push_left_spine(heap, b.right, rest);
+  }.out,
+};
+
+/// Inserts or updates `(key, val)` in `PMap` [old] in `O(log N)` with Perceus reuse.
+///
+/// Consumes one ownership reference to [old] on success and retains [key] and [val].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed `PMap` word.
+/// - [key]: Borrowed key word.
+/// - [val]: Borrowed value word.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_map_word)`, or [#rtErr].
+heap_pmap_insert(heap: RtHeap, old: Word, key: Word, val: Word) -> (RtHeap, Word)
+  | RtError = heap_tree_wrapper_insert(heap, old, obj_tag_pmap(), key, val);

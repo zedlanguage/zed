@@ -1,0 +1,12 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.word.{Word, word_as_int};
+
+/// Converts heap words to ints.
+///
+/// ## Params
+/// - [ws]: Words to convert.
+///
+/// ## Returns
+/// The int payloads, with `-999` for non-int words.
+ints_of(ws: [Word]) -> [int] = for w in ws { word_as_int(w) else #none -> -999 };

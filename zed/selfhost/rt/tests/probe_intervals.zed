@@ -1,0 +1,81 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_live_objects, heap_new, heap_release_live};
+
+import rt.interval_set.{
+  heap_alloc_interval_set,
+  heap_interval_set_contains,
+  heap_interval_set_count,
+  heap_interval_set_slice,
+  heap_interval_set_total_len,
+  merge_diff_slices,
+  merge_intersect_slices,
+  merge_union_slices,
+};
+
+import rt.tests.probe_util_flat_ivs.{flat_ivs};
+
+import rt.tests.probe_util_ivs_of.{ivs_of};
+
+import rt.tests.probe_util_join_parts.{join_parts};
+
+/// Builds interval sets from flat bounds and runs set algebra and queries.
+///
+/// ## Params
+/// - [a]: Left set as flat `[lo, hi, ...]` bounds.
+/// - [b]: Right set as flat bounds.
+/// - [xs]: Membership queries against [a].
+///
+/// ## Returns
+/// Normalized `a`, `b`, union, intersection, and difference (each ending with `-1`), then the interval count,
+/// total length, membership bits, and live objects after release.
+probe_intervals(a: [int], b: [int], xs: [int]) -> [int] {
+  match heap_alloc_interval_set(heap_new(), ivs_of(a)) {
+    #rtErr(e) -> [-100, e.kind, e.a, e.b],
+    (h1, wa) -> {
+      match heap_alloc_interval_set(h1, ivs_of(b)) {
+        #rtErr(e) -> [-100, e.kind, e.a, e.b],
+        (h2, wb) -> {
+          match heap_interval_set_slice(h2, wa) {
+            #rtErr(e) -> [-100, e.kind, e.a, e.b],
+            na -> {
+              match heap_interval_set_slice(h2, wb) {
+                #rtErr(e) -> [-100, e.kind, e.a, e.b],
+                nb -> {
+                  // Set algebra runs on the normalized slices.
+                  parts = [
+                    na,
+                    nb,
+                    merge_union_slices(na, nb),
+                    merge_intersect_slices(na, nb),
+                    merge_diff_slices(na, nb),
+                  ];
+                  head = join_parts(for p in parts { flat_ivs(p) });
+                  match heap_interval_set_count(h2, wa) {
+                    #rtErr(e) -> [-100, e.kind, e.a, e.b],
+                    cnt -> {
+                      match heap_interval_set_total_len(h2, wa) {
+                        #rtErr(e) -> [-100, e.kind, e.a, e.b],
+                        tot -> {
+                          bits = for x in xs {
+                            match heap_interval_set_contains(h2, wa, x) {
+                              true -> 1,
+                              false -> 0,
+                              #rtErr(e) -> -100 - e.kind,
+                            }
+                          };
+                          fin = heap_release_live(heap_release_live(h2, wa), wb);
+                          head.push(cnt).push(tot).concat(bits).push(heap_live_objects(fin))
+                        },
+                      }
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}

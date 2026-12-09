@@ -1,0 +1,43 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_fresh, heap_live_objects, heap_release_live};
+
+import rt.interval_set_ops.{heap_interval_set_from_words_owned};
+
+import rt.owned.{heap_alloc_array_owned, heap_alloc_bytes_owned, heap_alloc_range_owned};
+
+import rt.text_ws.{utf8_bytes};
+
+/// Orders two invalid children inside a live array and optionally appends a foreign top-level handle.
+probe_interval_errors(range_first: bool, foreign: bool) -> [int] {
+  (id, h) = heap_fresh(1);
+  (_, other) = heap_fresh(id);
+  match heap_alloc_range_owned(h, 1, 7, 2, true) {
+    #rtErr(e) -> [-1, e.kind],
+    (a, r) -> match heap_alloc_bytes_owned(a, [13]) {
+      #rtErr(e) -> [-2, e.kind],
+      (b, bytes) -> match heap_alloc_array_owned(b, if range_first then [r, bytes] else [bytes, r]) {
+        #rtErr(e) -> [-3, e.kind],
+        (c, arr) -> match heap_alloc_bytes_owned(other, [1]) {
+          #rtErr(e) -> [-4, e.kind],
+          (d, f) -> {
+            args = if foreign then [arr, f] else [arr];
+            match heap_interval_set_from_words_owned(c, args) {
+              #rtErr(e) -> {
+                fin = heap_release_live(
+                  heap_release_live(heap_release_live(c, arr.word), bytes.word),
+                  r.word,
+                );
+                [e.kind, e.a, e.b]
+                  .concat(utf8_bytes(e.msg))
+                  .push(heap_live_objects(fin))
+                  .push(heap_live_objects(heap_release_live(d, f.word)))
+              },
+              pair -> [-5],
+            }
+          },
+        },
+      },
+    },
+  }
+}

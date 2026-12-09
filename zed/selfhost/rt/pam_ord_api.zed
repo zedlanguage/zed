@@ -1,0 +1,49 @@
+//! Mirrors: crates/zed-rt/src/pam.rs
+
+import rt.pam.{PamTree, pam_tree_lookup_by};
+
+import rt.pam_by_api.{pam_tree_insert_by_budgeted};
+
+import rt.pam_node_budget.{PamArena};
+
+import rt.pam_types.{PamBudget, PamError, PamVal, pam_std_ord};
+
+/// Looks up [key] under standard [pam_std_ord] in $O(\log n)$.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+/// - [key]: Lookup key.
+///
+/// ## Returns
+/// Stored value or [#none].
+pam_tree_lookup(arena: PamArena, tree: PamTree, key: PamVal) -> PamVal | #none = match pam_tree_lookup_by(
+  arena,
+  tree,
+  pam_std_ord(),
+  key,
+) {
+  #pamErr(_) -> #none,
+  res -> res,
+};
+
+/// Budget-tracked `insert` under [pam_std_ord].
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [tree]: Owned [PamTree].
+/// - [key]: Entry key.
+/// - [val]: Entry value.
+/// - [budget]: Active [PamBudget].
+///
+/// ## Returns
+/// `(arena, budget, updated_tree)` or `(arena, budget, PamError)`.
+pam_tree_insert_budgeted(arena: PamArena, tree: PamTree, key: PamVal, val: PamVal, budget: PamBudget) -> (
+  PamArena,
+  PamBudget,
+  PamTree | PamError,
+) {
+  (a1, b1, res) = pam_tree_insert_by_budgeted(arena, tree, pam_std_ord(), key, val, budget);
+  b_out = match b1 { #none -> budget, b -> b };
+  (a1, b_out, res)
+}

@@ -1,0 +1,120 @@
+//! Mirrors: crates/zed-rt/src/heartbeat_pool.rs
+//!
+//! Models configuration and inline joins over explicit state. Worker threads and parking are external.
+
+import rt.heartbeat_clock.{
+  HeartbeatConfig,
+  HeartbeatError,
+  HeartbeatStats,
+  SharedClock,
+  heartbeat_config_validate,
+  heartbeat_err_deque,
+  heartbeat_stats_zero,
+  shared_clock_new,
+};
+
+import rt.heartbeat_deque.{RawWorkDeque, empty_deque_err, raw_work_deque_new};
+
+/// Shared runtime state owned by one [HeartbeatScheduler] instance.
+///
+/// ## Fields
+/// - [config]: Immutable validated [HeartbeatConfig].
+/// - [clock]: Instance-scoped [SharedClock].
+/// - [stats]: Cumulative [HeartbeatStats] counters.
+/// - [worker_deques]: Per-background-worker Chase-Lev deques (`worker_count - 1`).
+/// - [injector]: FIFO queue of mandatory external/promoted job handles.
+/// - [speculative_injector]: FIFO queue of speculative job handles (stolen only when mandatory empty).
+/// - [pending_tasks]: Active pending-task token count for Dekker wakeup and `idle_workers`.
+/// - [busy_workers]: Count of currently busy background workers.
+/// - [sleeping_workers]: Count of parked background workers.
+/// - [ready_workers]: Count of background workers that completed startup.
+/// - [shutdown]: `true` after `pool_signal_shutdown` has been invoked.
+struct PoolState {
+  config: HeartbeatConfig,
+  clock: SharedClock,
+  stats: HeartbeatStats,
+  worker_deques: [RawWorkDeque],
+  injector: [int],
+  speculative_injector: [int],
+  pending_tasks: int,
+  busy_workers: int,
+  sleeping_workers: int,
+  ready_workers: int,
+  shutdown: bool,
+}
+
+/// Initializes a [PoolState] with [config] and pre-allocated [worker_deques].
+///
+/// ## Params
+/// - [config]: Validated [HeartbeatConfig].
+/// - [worker_deques]: Per-worker Chase-Lev deques (`worker_count - 1`).
+///
+/// ## Returns
+/// Initialized [PoolState].
+pool_state_new(config: HeartbeatConfig, worker_deques: [RawWorkDeque]) -> PoolState = PoolState(
+  config:,
+  clock: shared_clock_new(config.mode),
+  stats: heartbeat_stats_zero(),
+  worker_deques:,
+  injector: [],
+  speculative_injector: [],
+  pending_tasks: 0,
+  busy_workers: 0,
+  sleeping_workers: 0,
+  ready_workers: worker_deques.len,
+  shutdown: false,
+);
+
+/// Records one sequential inline fork-join site (`total_joins += 1`, `inline_joins += 1`).
+///
+/// ## Params
+/// - [pool]: Owned [PoolState].
+///
+/// ## Returns
+/// Updated [PoolState].
+pool_record_inline_join(pool: PoolState) -> PoolState = pool with {
+  stats = pool.stats with {
+    total_joins = pool.stats.total_joins + 1,
+    inline_joins = pool.stats.inline_joins + 1,
+  },
+};
+
+/// Explicitly owned heartbeat work-stealing scheduler and worker pool.
+///
+/// ## Fields
+/// - [state]: Owned [PoolState].
+/// - [bg_thread_count]: Number of logical background workers (`worker_count - 1`).
+struct HeartbeatScheduler { state: PoolState, bg_thread_count: int }
+
+/// Creates a validated [HeartbeatScheduler] from [config].
+///
+/// ## Params
+/// - [config]: Scheduler configuration.
+///
+/// ## Returns
+/// Validated [HeartbeatScheduler], or [#heartbeatErr].
+heartbeat_scheduler_new(config: HeartbeatConfig) -> HeartbeatScheduler
+  | HeartbeatError = match heartbeat_config_validate(config) {
+  #heartbeatErr(e) -> #heartbeatErr(e),
+  _ -> {
+    bg = if config.worker_count > 1 then config.worker_count - 1 else 0;
+    built = loop i {
+      initial .dqs: [RawWorkDeque] = [];
+      initial .has_err = false;
+      initial .err = empty_deque_err();
+      while i < bg && !has_err;
+      match raw_work_deque_new(config.initial_deque_capacity, config.max_deque_capacity) {
+        #dequeErr(e) -> {
+          has_err' = true;
+          err' = e;
+        },
+        dq -> {
+          dqs' = dqs.push(dq);
+        },
+      };
+    };
+    if built.has_err { heartbeat_err_deque(built.err) } else {
+      HeartbeatScheduler(state: pool_state_new(config, built.dqs), bg_thread_count: bg)
+    }
+  },
+};

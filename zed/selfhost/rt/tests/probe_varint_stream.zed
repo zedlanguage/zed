@@ -1,0 +1,40 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.codec_bin_core.{bin_cursor_with_base_offset};
+
+import rt.rt_core_io_ports_rvc_bin_varint.{
+  decode_sleb128,
+  decode_uleb128,
+  varint_decoder_end,
+  varint_decoder_new,
+  varint_decoder_push_chunk,
+};
+
+import rt.tests.probe_util_trace_status.{trace_status};
+
+/// Records incremental and whole-buffer decoding of the same bytes.
+///
+/// ## Params
+/// - [bs]: Input bytes.
+/// - [cut]: Boundary between the two input chunks.
+/// - [base]: Absolute offset of the first byte.
+///
+/// ## Returns
+/// Four status records, the emitted pairs, and the signed and unsigned one-shot outcomes.
+probe_varint_stream(bs: [int], cut: int, base: int) -> [int] {
+  (d1, first, r1) = varint_decoder_push_chunk(varint_decoder_new(base), bs.slice(0, cut), []);
+  (d2, pairs, r2) = varint_decoder_push_chunk(d1, bs.slice(cut, bs.len), first);
+  (d3, r3) = varint_decoder_end(d2);
+  // A second finish observes any latch set by the first finish.
+  (_, r4) = varint_decoder_end(d3);
+  results = trace_status(trace_status(trace_status(trace_status([], r1), r2), r3), r4);
+  offsets = loop i {
+    initial .acc = results;
+    while i < pairs.len;
+    (at, v) = pairs[i] else #outOfBounds -> (0, 0);
+    acc' = acc.push(at).push(v);
+  }.acc;
+  cur = bin_cursor_with_base_offset(bs, base);
+  both = match decode_uleb128(cur) { (_, v) -> offsets.push(v), err -> trace_status(offsets, err) };
+  match decode_sleb128(cur) { (_, v) -> both.push(v), err -> trace_status(both, err) }
+}

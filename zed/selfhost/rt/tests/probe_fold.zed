@@ -1,0 +1,19 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+/// Folds [xs] into the running checksum [h] modulo `1000000007`.
+///
+/// ## Params
+/// - [h]: Running checksum in `[0, 1000000007)`.
+/// - [xs]: Values to fold in order; negative values are reduced to their least non-negative residue.
+///
+/// ## Returns
+/// The updated checksum `fold(h, x) = (h * 31 + (x mod p)) mod p`.
+probe_fold(h: int, xs: [int]) -> int = loop i {
+  initial .acc = h;
+  while i < xs.len;
+  // Reduce to the least non-negative residue for either sign convention of `mod`.
+  x = (xs[i] else #outOfBounds -> 0) mod 1000000007;
+  xp = if x < 0 then x + 1000000007 else x;
+  // Horner step with multiplier 31.
+  acc' = (acc * 31 + xp) mod 1000000007;
+}.acc;

@@ -1,0 +1,46 @@
+//! Mirrors: crates/zed-rt/src/port_types.rs
+
+/// Output port commit strength governing durability and retry/hedge legality.
+///
+/// ## Variants
+/// - [#transactional]: Wave-atomic batches invisible on wave failure.
+/// - [#idempotent]: Per-key writes are retry-safe.
+/// - [#raw]: At-least-once streaming sink where emitted prefixes cannot be retracted.
+type CommitStrength = #transactional | #idempotent | #raw;
+
+/// Returns `true` iff `retry` and `hedge` policies may attach to [strength].
+///
+/// Strictly `false` for [#raw].
+///
+/// ## Params
+/// - [strength]: Output port [CommitStrength].
+///
+/// ## Returns
+/// `true` for [#transactional] and [#idempotent], `false` for [#raw].
+commit_strength_allows_retry_or_hedge(strength: CommitStrength) -> bool = match strength {
+  #transactional -> true,
+  #idempotent -> true,
+  #raw -> false,
+};
+
+/// Returns the canonical surface atom name (without leading `#`) for [strength].
+///
+/// ## Params
+/// - [strength]: Output port [CommitStrength].
+///
+/// ## Returns
+/// `"transactional"`, `"idempotent"`, or `"raw"`.
+commit_strength_atom_name(strength: CommitStrength) -> Utf8String = match strength {
+  #transactional -> "transactional",
+  #idempotent -> "idempotent",
+  #raw -> "raw",
+};
+
+/// Port buffer overflow policy.
+///
+/// ## Variants
+/// - [#block]: Threadlessly suspend producer until buffer space opens.
+/// - [#dropOldest]: Evict oldest unread entry (push ports only).
+/// - [#dropNewest]: Drop the incoming entry (push ports only).
+/// - [#full]: Reject the push immediately with `#full` acknowledgment.
+type OverflowPolicy = #block | #dropOldest | #dropNewest | #full;

@@ -1,0 +1,244 @@
+//! Mirrors: crates/zed-rt/src/pam_node.rs
+
+import rt.pam_monoid.{PamSummary};
+
+import rt.pam_types.{
+  PamBudget,
+  PamBudgetAccount,
+  PamError,
+  PamStats,
+  PamVal,
+  pam_budget_account_zero,
+  pam_err_oom,
+  pam_stats_zero,
+};
+
+import rt.word_atoms.{u64_max};
+
+/// Sentinel empty optional node pointer (`OptNode::None`).
+///
+/// ## Returns
+/// Constant `-1`.
+opt_node_none() -> int = -1;
+
+/// Returns `true` iff [node] represents `OptNode::None`.
+///
+/// ## Params
+/// - [node]: Optional node handle (`-1` for none, `>= 0` for live slot index).
+///
+/// ## Returns
+/// Emptiness boolean.
+opt_node_is_none(node: int) -> bool = node < 0;
+
+/// Default byte layout size charged per allocated [PamNode] (`96` bytes).
+///
+/// ## Returns
+/// Constant `96`.
+pam_node_layout_bytes() -> int = 96;
+
+/// Optional mutable budget parameter (`PamBudget | #none`).
+///
+/// ## Variants
+/// - [PamBudget]: Active budget tracking allocations and Perceus reuses.
+/// - [#none]: Unbudgeted operation.
+type OptBudget = PamBudget | #none;
+
+/// Reference-counted node stored in a [PamArena].
+///
+/// ## Fields
+/// - [alive]: `true` while allocated (`rc >= 1`), `false` when on the free list.
+/// - [rc]: Reference count (`1..=u64::MAX`; saturating at `u64::MAX` becomes immortal).
+/// - [size]: Exact subtree cardinality (`1 + size(left) + size(right)`).
+/// - [owner_account_id]: Originating 1-based budget account ID, or `0` when unbudgeted.
+/// - [left]: Left child slot index or `-1` ([opt_node_none]).
+/// - [right]: Right child slot index or `-1` ([opt_node_none]).
+/// - [key]: Entry key [PamVal].
+/// - [val]: Entry value [PamVal].
+/// - [summary]: Cached associative [PamSummary] for this subtree.
+struct PamNode {
+  alive: bool,
+  rc: int,
+  size: int,
+  owner_account_id: int,
+  left: int,
+  right: int,
+  key: PamVal,
+  val: PamVal,
+  summary: PamSummary,
+}
+
+/// Arena storing all live and recycled [PamNode] shells plus cross-budget accounts.
+///
+/// ## Fields
+/// - [nodes]: Contiguous slot array indexed by non-negative node handles.
+/// - [free_list]: Recycled dead slot indices available for $O(1)$ reuse.
+/// - [accounts]: Shared originating [PamBudgetAccount] ledgers (1-based `account_id`).
+/// - [node_bytes]: Layout byte size charged per allocated node.
+struct PamArena { nodes: [PamNode], free_list: [int], accounts: [PamBudgetAccount], node_bytes: int }
+
+/// Constructs an inactive placeholder [PamNode].
+///
+/// ## Returns
+/// Dead placeholder [PamNode].
+pam_node_empty() -> PamNode = PamNode(
+  alive: false,
+  rc: 0,
+  size: 0,
+  owner_account_id: 0,
+  left: opt_node_none(),
+  right: opt_node_none(),
+  key: #unit,
+  val: #unit,
+  summary: #unit,
+);
+
+/// Creates a fresh empty [PamArena] charging [node_bytes] per node allocation.
+///
+/// ## Params
+/// - [node_bytes]: Positive byte size per node.
+///
+/// ## Returns
+/// Fresh [PamArena].
+pam_arena_with_node_bytes(node_bytes: int) -> PamArena = PamArena(
+  nodes: [],
+  free_list: [],
+  accounts: [],
+  node_bytes: if node_bytes > 0 then node_bytes else pam_node_layout_bytes(),
+);
+
+/// Reads the [PamBudgetAccount] at 1-based [account_id].
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [account_id]: 1-based account index.
+///
+/// ## Returns
+/// Stored [PamBudgetAccount] or zeroed fallback.
+local account_get(arena: PamArena, account_id: int) -> PamBudgetAccount = if account_id <= 0
+  || account_id > arena.accounts.len { pam_budget_account_zero() } else {
+  arena.accounts[account_id - 1] else #outOfBounds -> pam_budget_account_zero()
+};
+
+/// Writes [acct] at 1-based [account_id] linearly without `RC=2` aliasing.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [account_id]: 1-based account index.
+/// - [acct]: Replacement [PamBudgetAccount].
+///
+/// ## Returns
+/// Updated [PamArena].
+local account_set(arena: PamArena, account_id: int, acct: PamBudgetAccount) -> PamArena {
+  idx = account_id - 1;
+  if idx < 0 || idx >= arena.accounts.len { arena } else {
+    next_accts: [PamBudgetAccount] = arena.accounts.set(idx, acct) else #outOfBounds -> [];
+    arena with { accounts = next_accts }
+  }
+}
+
+/// Reads current [PamStats] for [budget] inside [arena].
+///
+/// ## Params
+/// - [arena]: PAM arena storing attached budget accounts.
+/// - [budget]: Budget handle to query.
+///
+/// ## Returns
+/// Current [PamStats] (including unattached reuses before first allocation).
+pam_budget_stats(arena: PamArena, budget: PamBudget) -> PamStats = if budget.account_id > 0 {
+  account_get(arena, budget.account_id).stats
+} else { pam_stats_zero() with { total_reuses = budget.unattached_reuses } };
+
+/// Checks whether allocating [bytes] stays within [budget]'s live-byte ceiling.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [budget]: Budget handle to check.
+/// - [bytes]: Requested byte size.
+///
+/// ## Returns
+/// `true` if allowed, or [#pamErr] (`OutOfMemory`).
+pam_budget_check_alloc(arena: PamArena, budget: PamBudget, bytes: int) -> bool | PamError {
+  if !budget.has_limit { true } else {
+    cur = if budget.account_id > 0 then account_get(arena, budget.account_id).stats.live_bytes else 0;
+    lim = u64_max();
+    next = if cur + bytes > lim then lim else cur + bytes;
+    if next > budget.max_live_bytes then pam_err_oom(bytes) else true
+  }
+}
+
+/// Charges a fresh allocation of [bytes] to [budget], lazily attaching an account and promoting any prior
+/// `unattached_reuses` on the first allocation.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [budget]: Owned [PamBudget].
+/// - [bytes]: Byte size charged.
+///
+/// ## Returns
+/// Triple `(updated_arena, updated_budget, owner_account_id)`.
+pam_budget_charge_alloc(arena: PamArena, budget: PamBudget, bytes: int) -> (PamArena, PamBudget, int) {
+  // Attach a new shared ledger account lazily on first allocation, preserving unattached reuses.
+  (a1, b1) = if budget.account_id > 0 { (arena, budget) } else {
+    fresh = PamBudgetAccount(stats: pam_stats_zero() with { total_reuses = budget.unattached_reuses });
+    new_id = arena.accounts.len + 1;
+    a_new = arena with { accounts = arena.accounts.push(fresh) };
+    b_new = budget with { account_id = new_id, unattached_reuses = 0 };
+    (a_new, b_new)
+  };
+  acct = account_get(a1, b1.account_id);
+  st = acct.stats;
+  next_live = st.live_bytes + bytes;
+  next_peak = if next_live > st.peak_live_bytes then next_live else st.peak_live_bytes;
+  st2 = st with {
+    live_nodes = st.live_nodes + 1,
+    live_bytes = next_live,
+    total_allocs = st.total_allocs + 1,
+    peak_live_bytes = next_peak,
+  };
+  a2 = account_set(a1, b1.account_id, PamBudgetAccount(stats: st2));
+  (a2, b1, b1.account_id)
+}
+
+/// Credits a deallocated node of [bytes] back to its true originating [owner_account_id].
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [owner_account_id]: Originating 1-based account ID (`0` = unbudgeted no-op).
+/// - [bytes]: Freed node byte size.
+///
+/// ## Returns
+/// Updated [PamArena].
+pam_account_record_free(arena: PamArena, owner_account_id: int, bytes: int) -> PamArena {
+  if owner_account_id <= 0 { arena } else {
+    acct = account_get(arena, owner_account_id);
+    st = acct.stats;
+    st2 = st with {
+      live_nodes = if st.live_nodes > 0 then st.live_nodes - 1 else 0,
+      live_bytes = if st.live_bytes >= bytes then st.live_bytes - bytes else 0,
+      total_frees = st.total_frees + 1,
+    };
+    account_set(arena, owner_account_id, PamBudgetAccount(stats: st2))
+  }
+}
+
+/// Records one Perceus `rc == 1` in-place reuse against an optional [OptBudget].
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [budget]: Optional [PamBudget].
+///
+/// ## Returns
+/// Updated `(arena, budget)` pair.
+record_reuse_opt(arena: PamArena, budget: OptBudget) -> (PamArena, OptBudget) = match budget {
+  #none -> (arena, #none),
+  b -> if b.account_id > 0 {
+    acct = account_get(arena, b.account_id);
+    st = acct.stats;
+    st2 = st with { total_reuses = st.total_reuses + 1 };
+    (account_set(arena, b.account_id, PamBudgetAccount(stats: st2)), b)
+  } else {
+    lim = u64_max();
+    next_r = if b.unattached_reuses < lim then b.unattached_reuses + 1 else lim;
+    (arena, b with { unattached_reuses = next_r })
+  },
+};

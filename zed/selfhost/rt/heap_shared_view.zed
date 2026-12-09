@@ -1,0 +1,230 @@
+//! Mirrors: crates/zed-rt/src/heap_atomic.rs
+
+import rt.heap_coll.{heap_expect_slot_tag, slot_read_pam_seq_node, slot_read_pvec_root};
+
+import rt.heap_raw.{HeapSlot, RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_get};
+
+import rt.heap_tags.{RtError, obj_tag_pam_seq, obj_tag_pvec_root, rt_err_out_of_bounds};
+
+import rt.word.{Word, word_as_int, word_is_unit, word_unit};
+
+/// Persistent radix-32 branching bit width (`5` bits = 32-way fanout).
+///
+/// ## Returns
+/// Non-negative shift constant `5`.
+local pvec_bits() -> int[0..] = 5;
+
+/// Persistent radix-32 slot mask (`31`).
+///
+/// ## Returns
+/// Constant `31`.
+local pvec_mask() -> int = 31;
+
+/// Mode tag indicating chunk-tree `PVecRoot` representation (`1`).
+///
+/// ## Returns
+/// Constant `1`.
+local pvec_mode_chunk_tree() -> int = 1;
+
+/// Computes the starting index of the inline radix-32 tail buffer.
+///
+/// ## Params
+/// - [len]: Total logical vector length.
+///
+/// ## Returns
+/// Index where the tail buffer begins (`0` when `len < 32`).
+local pvec_tail_offset(len: int) -> int = if len < 32 then 0 else shl(shr(len - 1, pvec_bits()), pvec_bits());
+
+/// Thread-safe read-only and atomic-RC view over a promoted [RtHeap].
+///
+/// ## Fields
+/// - [heap]: Underlying heap snapshot whose promoted subgraphs are immutable.
+struct SharedHeapView { heap: RtHeap }
+
+/// Creates a [SharedHeapView] over [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+///
+/// ## Returns
+/// [SharedHeapView] wrapping [heap].
+heap_shared_view(heap: RtHeap) -> SharedHeapView = SharedHeapView(heap:);
+
+/// Walks a radix-32 `PVecNode` tree at [node] down from [shift] to [local_idx].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [node]: Root `PVecNode` word.
+/// - [shift]: Starting shift (`0`, `5`, `10`, ...).
+/// - [local_idx]: Local index within the trie.
+///
+/// ## Returns
+/// Element [Word] at [local_idx].
+local walk_radix_trie(heap: RtHeap, node: Word, shift: int, local_idx: int) -> Word | RtError {
+  st = loop {
+    initial cur = node;
+    initial lvl = shift;
+    initial .out: Word | RtError = word_unit();
+    initial done = false;
+    while !done;
+    match shared_word_slot(heap, cur) {
+      #rtErr(e) -> {
+        out' = #rtErr(e);
+        done' = true;
+      },
+      slot -> {
+        idx = bitAnd(shr(local_idx, if lvl < 0 then 0 else lvl), pvec_mask());
+        match slot.words[idx] {
+          #outOfBounds -> {
+            out' = rt_err_out_of_bounds(idx, slot.words.len);
+            done' = true;
+          },
+          v -> if lvl <= 0 {
+            out' = v;
+            done' = true;
+          } else {
+            cur' = v;
+            lvl' = lvl - pvec_bits();
+          },
+        };
+      },
+    };
+  };
+  st.out
+}
+
+/// Obtains the slot backing a child word, forwarding both pointer and address errors.
+local shared_word_slot(heap: RtHeap, w: Word) -> HeapSlot | RtError = match heap_ptr_of(w) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> heap_slot_get(heap, addr),
+};
+
+/// Traverses a chunk-tree `PVec` root [cur] to fetch element at [idx].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [cur]: Chunk-tree root tuple word.
+/// - [idx]: 0-based element index.
+///
+/// ## Returns
+/// Element [Word] at [idx].
+local shared_pvec_get_chunk_tree(heap: RtHeap, cur: Word, idx: int) -> Word | RtError {
+  loop {
+    initial node = cur;
+    initial rem = idx;
+    initial .out: Word | RtError = word_unit();
+    initial done = false;
+    while heap_opt_ptr(node) != 0 && !done;
+    caddr = heap_opt_ptr(node);
+    match heap_slot_get(heap, caddr) {
+      #rtErr(e) -> {
+        out' = #rtErr(e);
+        done' = true;
+      },
+      slot -> {
+        // Chunk tuple layout: [0]=left, [1]=right, [2]=node, [3]=shift, [4]=len, [5]=left_elems.
+        left_w = slot.words[0] else #outOfBounds -> word_unit();
+        right_w = slot.words[1] else #outOfBounds -> word_unit();
+        chunk_node = slot.words[2] else #outOfBounds -> word_unit();
+        shift_v = word_as_int(slot.words[3] else #outOfBounds -> word_unit()) else #none -> 0;
+        chunk_len = word_as_int(slot.words[4] else #outOfBounds -> word_unit()) else #none -> 0;
+        left_elems = word_as_int(slot.words[5] else #outOfBounds -> word_unit()) else #none -> 0;
+        if rem < left_elems {
+          node' = left_w;
+        } else if rem < left_elems + chunk_len {
+          out' = walk_radix_trie(heap, chunk_node, shift_v, rem - left_elems);
+          done' = true;
+        } else {
+          rem' = rem - (left_elems + chunk_len);
+          node' = right_w;
+        };
+      },
+    };
+  }.out
+}
+
+/// Reads element [idx] of a promoted `PVec` concurrently through [view].
+///
+/// ## Params
+/// - [view]: Shared heap view.
+/// - [vec]: Promoted `PVecRoot` word.
+/// - [idx]: 0-based element index.
+///
+/// ## Returns
+/// Element [Word] at [idx], or [#rtErr].
+shared_view_pvec_get(view: SharedHeapView, vec: Word, idx: int) -> Word | RtError = match heap_ptr_of(vec) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_expect_slot_tag(view.heap, addr, obj_tag_pvec_root()) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> {
+      body = slot_read_pvec_root(slot);
+      if idx < 0 || idx >= body.len { rt_err_out_of_bounds(idx, body.len) } else if body.pad
+        == pvec_mode_chunk_tree() { shared_pvec_get_chunk_tree(view.heap, body.root, idx) } else {
+        tail_off = pvec_tail_offset(body.len);
+        if idx >= tail_off {
+          match heap_ptr_of(body.tail) {
+            #rtErr(e) -> #rtErr(e),
+            taddr -> match heap_slot_get(view.heap, taddr) {
+              #rtErr(e) -> #rtErr(e),
+              tslot -> tslot.words[idx - tail_off] else #outOfBounds -> word_unit(),
+            },
+          }
+        } else { walk_radix_trie(view.heap, body.root, body.shift, idx) }
+      }
+    },
+  },
+};
+
+/// Reads element [idx] of a promoted `PamSeq` in `O(log n)` via [view].
+///
+/// ## Params
+/// - [view]: Shared heap view.
+/// - [seq]: Promoted `PamSeq` word.
+/// - [idx]: 0-based element index.
+///
+/// ## Returns
+/// Element [Word] at [idx], or [#rtErr].
+shared_view_pam_seq_get(view: SharedHeapView, seq: Word, idx: int) -> Word | RtError = match heap_ptr_of(
+  seq,
+) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_expect_slot_tag(view.heap, addr, obj_tag_pam_seq()) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> {
+      st = loop {
+        initial cur = slot.words[0] else #outOfBounds -> word_unit();
+        initial .rem = idx;
+        initial .out: Word | RtError | #none = #none;
+        while !word_is_unit(cur) && match out { #none -> true, _ -> false };
+        match shared_word_slot(view.heap, cur) {
+          #rtErr(e) -> {
+            out' = #rtErr(e);
+          },
+          nslot -> {
+            b = slot_read_pam_seq_node(nslot);
+            len = if word_is_unit(b.left) { 0 } else {
+              match shared_word_slot(view.heap, b.left) {
+                #rtErr(e) -> #rtErr(e),
+                l -> slot_read_pam_seq_node(l).size,
+              }
+            };
+            match len {
+              #rtErr(e) -> {
+                out' = #rtErr(e);
+              },
+              left -> if rem < left {
+                cur' = b.left;
+              } else if rem == left {
+                out' = b.val;
+              } else {
+                rem' = rem - left - 1;
+                cur' = b.right;
+              },
+            };
+          },
+        };
+      };
+      match st.out { #none -> rt_err_out_of_bounds(st.rem, 0), v -> v }
+    },
+  },
+};

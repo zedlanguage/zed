@@ -1,0 +1,191 @@
+//! Mirrors: crates/zed-rt/src/heap_pam_seq.rs
+
+import rt.heap.{heap_header, heap_retain_live};
+
+import rt.heap_coll.{slot_read_pam_seq_node};
+
+import rt.heap_pam_seq_core.{
+  heap_alloc_pam_seq_node_owned,
+  heap_alloc_tree_wrapper,
+  heap_tree_wrapper_root,
+  pam_seq_release_words,
+};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_slot_at_known_address};
+
+import rt.heap_tags.{RtErr, RtError, obj_tag_pam_seq};
+
+import rt.word.{Word, word_is_scalar, word_unit};
+
+/// Explicit build work item for iterative `O(n)` balanced `PamSeq` construction.
+///
+/// ## Fields
+/// - [is_combine]: `false` for `Split(lo, hi)`, `true` for `Combine(mid)`.
+/// - [lo]: Start index (`Split`) or midpoint index (`Combine`).
+/// - [hi]: Exclusive end index (`Split`).
+struct SeqBuildTask { is_combine: bool, lo: int, hi: int }
+
+/// Allocates an empty persistent `WB(3, 2)` sequence (`ObjTag::PamSeq`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+///
+/// ## Returns
+/// Pair `(updated_heap, empty_pam_seq_word)`, or [#rtErr].
+heap_alloc_pam_seq_empty(heap: RtHeap) -> (RtHeap, Word) | RtError = heap_alloc_tree_wrapper(
+  heap,
+  obj_tag_pam_seq(),
+  word_unit(),
+);
+
+/// Validates that every heap pointer in [items] is live in [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [items]: Candidate element words.
+///
+/// ## Returns
+/// `true` when valid, or [#rtErr].
+local validate_seq_items(heap: RtHeap, items: [Word]) -> bool | RtError {
+  st = loop i {
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while i < items.len && !has_err;
+    w = items[i] else #outOfBounds -> word_unit();
+    if !word_is_scalar(w) {
+      match heap_header(heap, w) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+        _hdr -> {
+          has_err' = false;
+        },
+      };
+    };
+  };
+  if st.has_err then #rtErr(st.err_val) else true
+}
+
+/// Builds a balanced `WB(3, 2)` `PamSeqNode` tree from [items] iteratively in `O(n)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Validated element words.
+///
+/// ## Returns
+/// Pair `(updated_heap, root_node_word)`, or [#rtErr].
+local build_pam_seq_balanced(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | RtError {
+  st = loop {
+    initial .h = heap;
+    initial tasks: [SeqBuildTask] = [SeqBuildTask(is_combine: false, lo: 0, hi: items.len)];
+    initial .results: [Word] = [];
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while tasks.len > 0 && !has_err;
+    (t_rest_raw, task) = tasks.pop() else #empty -> ([], SeqBuildTask(is_combine: false, lo: 0, hi: 0));
+    t_rest: [SeqBuildTask] = t_rest_raw;
+    if !task.is_combine {
+      if task.lo >= task.hi {
+        results' = results.push(word_unit());
+        tasks' = t_rest;
+      } else {
+        mid = task.lo + shr(task.hi - task.lo, 1);
+        tasks' = t_rest
+          .push(SeqBuildTask(is_combine: true, lo: mid, hi: 0))
+          .push(SeqBuildTask(is_combine: false, lo: mid + 1, hi: task.hi))
+          .push(SeqBuildTask(is_combine: false, lo: task.lo, hi: mid));
+      };
+    } else {
+      (r1_raw, right) = results.pop() else #empty -> ([], word_unit());
+      r1: [Word] = r1_raw;
+      (r2_raw, left) = r1.pop() else #empty -> ([], word_unit());
+      r2: [Word] = r2_raw;
+      val = items[task.lo] else #outOfBounds -> word_unit();
+      h1 = heap_retain_live(h, val);
+      match heap_alloc_pam_seq_node_owned(h1, val, left, right) {
+        #rtErr(e) -> {
+          _h = pam_seq_release_words(h1, r2);
+          has_err' = true;
+          err_val' = e;
+          tasks' = [];
+        },
+        (h2, node) -> {
+          h' = h2;
+          results' = r2.push(node);
+          tasks' = t_rest;
+        },
+      };
+    };
+  };
+  if st.has_err { #rtErr(st.err_val) } else {
+    (_rem, root) = st.results.pop() else #empty -> ([], word_unit());
+    (st.h, root)
+  }
+}
+
+/// Builds a balanced `WB(3, 2)` sequence (`ObjTag::PamSeq`) from borrowed [items] in `O(n)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Borrowed element words.
+///
+/// ## Returns
+/// Pair `(updated_heap, pam_seq_word)`, or [#rtErr].
+heap_alloc_pam_seq(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | RtError = match validate_seq_items(
+  heap,
+  items,
+) {
+  #rtErr(e) -> #rtErr(e),
+  _ok -> if items.len == 0 { heap_alloc_pam_seq_empty(heap) } else {
+    match build_pam_seq_balanced(heap, items) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, root) -> heap_alloc_tree_wrapper(h1, obj_tag_pam_seq(), root),
+    }
+  },
+};
+
+/// Pushes left spine of a `PamSeqNode` subtree onto [stk].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [node]: Starting `PamSeqNode` word.
+/// - [stk]: Existing address stack.
+///
+/// ## Returns
+/// Extended address stack. Backing addresses here have the raw-pointer precondition of `heap_pam_seq.rs:284`.
+local push_seq_left_spine(heap: RtHeap, node: Word, stk: [int]) -> [int] = loop {
+  initial cur = node;
+  initial .s = stk;
+  while heap_opt_ptr(cur) != 0;
+  na = heap_opt_ptr(cur);
+  s' = s.push(na);
+  cur' = slot_read_pam_seq_node(heap_slot_at_known_address(heap, na)).left;
+}.s;
+
+/// Materializes all borrowed element words of a `PamSeq` in index order (`O(n)`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: `PamSeq` word.
+///
+/// ## Returns
+/// Element array, or [#rtErr]. Backing addresses here have the raw-pointer precondition of
+/// `heap_pam_seq.rs:292`.
+heap_pam_seq_to_vec(heap: RtHeap, w: Word) -> [Word] | RtError = match heap_tree_wrapper_root(
+  heap,
+  w,
+  obj_tag_pam_seq(),
+) {
+  #rtErr(e) -> #rtErr(e),
+  (_addr, root) -> loop {
+    initial stk = push_seq_left_spine(heap, root, []);
+    initial .out: [Word] = [];
+    while stk.len > 0;
+    (rest_raw, na) = stk.pop() else #empty -> ([], 0);
+    rest: [int] = rest_raw;
+    b = slot_read_pam_seq_node(heap_slot_at_known_address(heap, na));
+    out' = out.push(b.val);
+    stk' = push_seq_left_spine(heap, b.right, rest);
+  }.out,
+};

@@ -1,0 +1,25 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap_raw.{RtHeap};
+
+import rt.pmap.{heap_pmap_entries};
+
+import rt.word.{Word, word_as_int, word_unit};
+
+/// Flattens pmap entries.
+///
+/// ## Params
+/// - [h]: Heap holding [m].
+/// - [m]: Pmap word.
+///
+/// ## Returns
+/// `[k0, v0, k1, v1, ...]`, or `[-777]` when [m] is not a pmap.
+flat_entries(h: RtHeap, m: Word) -> [int] = match heap_pmap_entries(h, m) {
+  #rtErr(_) -> [-777],
+  es -> loop i {
+    initial .out: [int] = [];
+    while i < es.len;
+    (k, v) = es[i] else #outOfBounds -> (word_unit(), word_unit());
+    out' = out.push(word_as_int(k) else #none -> -999).push(word_as_int(v) else #none -> -999);
+  }.out,
+};

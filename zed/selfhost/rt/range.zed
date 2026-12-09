@@ -1,0 +1,156 @@
+//! Mirrors: crates/zed-rt/src/range.rs
+
+import rt.heap.{heap_alloc_raw};
+
+import rt.heap_coll.{RangeBody, heap_expect_slot_tag, range_flag_inclusive, range_flag_open, slot_read_range};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_word_from_ptr, rc_header_new};
+
+import rt.heap_tags.{RtError, obj_tag_range, rt_err_invalid_range};
+
+import rt.word.{Word};
+
+import rt.word_atoms.{Ord, cmp_int};
+
+/// Computes exact finite cardinality of [body], returning `-1` when open-ended.
+///
+/// ## Params
+/// - [body]: Range descriptor.
+///
+/// ## Returns
+/// Exact non-negative count (`0..=2^64`), or `-1` for open-ended ranges.
+exact_finite_len(body: RangeBody) -> int {
+  if bitAnd(body.flags, range_flag_open()) != 0 { -1 } else {
+    inclusive = bitAnd(body.flags, range_flag_inclusive()) != 0;
+    step = body.step;
+    if step > 0 {
+      if inclusive {
+        if body.start > body.end then 0 else (body.end - body.start) div step + 1
+      } else if body.start >= body.end { 0 } else { (body.end - body.start - 1) div step + 1 }
+    } else if step < 0 {
+      abs_step = -step;
+      if inclusive {
+        if body.start < body.end then 0 else (body.start - body.end) div abs_step + 1
+      } else if body.start <= body.end { 0 } else { (body.start - body.end - 1) div abs_step + 1 }
+    } else { 0 }
+  }
+}
+
+/// Extensional lexicographic ordering key for `ObjTag::Range`.
+///
+/// ## Fields
+/// - [is_empty]: `true` for empty ranges (which sort strictly before all non-empty ranges).
+/// - [start]: First element.
+/// - [is_multi]: `true` when range has `!= 1` elements.
+/// - [step_key]: `body.step` when [is_multi], else `0`.
+/// - [is_open]: `true` for open ranges (`(1, 0)` sorts after finite `(0, len)`).
+/// - [finite_len]: Exact finite length when `!is_open`.
+struct RangeExtKey {
+  is_empty: bool,
+  start: int,
+  is_multi: bool,
+  step_key: int,
+  is_open: bool,
+  finite_len: int,
+}
+
+/// Computes the canonical extensional ordering key of [body].
+///
+/// ## Params
+/// - [body]: Range descriptor.
+///
+/// ## Returns
+/// Canonical [RangeExtKey].
+range_extensional_key(body: RangeBody) -> RangeExtKey {
+  len = exact_finite_len(body);
+  if len == 0 {
+    RangeExtKey(is_empty: true, start: 0, is_multi: false, step_key: 0, is_open: false, finite_len: 0)
+  } else {
+    is_multi = len != 1;
+    step_key = if is_multi then body.step else 0;
+    is_open = len < 0;
+    RangeExtKey(
+      is_empty: false,
+      start: body.start,
+      is_multi:,
+      step_key:,
+      is_open:,
+      finite_len: if is_open then 0 else len,
+    )
+  }
+}
+
+/// Compares two [RangeBody] values under Zed's canonical extensional range order.
+///
+/// ## Params
+/// - [a]: Left range body.
+/// - [b]: Right range body.
+///
+/// ## Returns
+/// Canonical [Ord].
+cmp_range_bodies(a: RangeBody, b: RangeBody) -> Ord {
+  ka = range_extensional_key(a);
+  kb = range_extensional_key(b);
+  if ka.is_empty && kb.is_empty { #eq } else if ka.is_empty { #lt } else if kb.is_empty { #gt } else {
+    c1 = cmp_int(ka.start, kb.start);
+    if c1 != #eq { c1 } else {
+      c2 = cmp_int(if ka.is_multi then 1 else 0, if kb.is_multi then 1 else 0);
+      if c2 != #eq { c2 } else {
+        c3 = cmp_int(ka.step_key, kb.step_key);
+        if c3 != #eq { c3 } else {
+          c4 = cmp_int(if ka.is_open then 1 else 0, if kb.is_open then 1 else 0);
+          if c4 != #eq then c4 else cmp_int(ka.finite_len, kb.finite_len)
+        }
+      }
+    }
+  }
+}
+
+/// Allocates a raw `ObjTag::Range` slot storing [body].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [body]: Validated range body.
+///
+/// ## Returns
+/// Pair `(updated_heap, range_word)`, or [#rtErr].
+local alloc_range_raw(heap: RtHeap, body: RangeBody) -> (RtHeap, Word) | RtError {
+  hdr = rc_header_new(obj_tag_range(), 0, 0, 0, 0, 0);
+  match heap_alloc_raw(heap, hdr, [], [], [body.start, body.end, body.step, body.flags]) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+  }
+}
+
+/// Allocates a finite range (`start..<end` or `start..=end`) with non-zero [step].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [start]: Inclusive start integer.
+/// - [end]: Ending bound.
+/// - [step]: Non-zero stride.
+/// - [inclusive]: `true` for `..=`, `false` for `..<`.
+///
+/// ## Returns
+/// Pair `(updated_heap, range_word)`, or [#rtErr] (`InvalidRange` / `OutOfMemory`).
+heap_alloc_range(heap: RtHeap, start: int, end: int, step: int, inclusive: bool) -> (RtHeap, Word)
+  | RtError = if step == 0 { rt_err_invalid_range("range step must be non-zero") } else {
+  flags = if inclusive then range_flag_inclusive() else 0;
+  alloc_range_raw(heap, RangeBody(start:, end:, step:, flags:))
+};
+
+/// Reads the [RangeBody] of a live `ObjTag::Range`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: `Range` word.
+///
+/// ## Returns
+/// [RangeBody], or [#rtErr].
+heap_range_body(heap: RtHeap, w: Word) -> RangeBody | RtError = match heap_ptr_of(w) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_expect_slot_tag(heap, addr, obj_tag_range()) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> slot_read_range(slot),
+  },
+};

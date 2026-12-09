@@ -1,0 +1,166 @@
+//! Mirrors: crates/zed-rt/src/word.rs
+
+/// Canonical total-ordering result shared across runtime comparators.
+///
+/// ## Variants
+/// - [#lt]: Left operand is strictly less than right operand.
+/// - [#eq]: Operands are canonically equal.
+/// - [#gt]: Left operand is strictly greater than right operand.
+type Ord = #lt | #eq | #gt;
+
+/// Reverses a canonical ordering ([Ord]) for signed magnitude comparisons.
+///
+/// ## Params
+/// - [o]: Ordering to invert.
+///
+/// ## Returns
+/// [#gt] for [#lt], [#lt] for [#gt], and [#eq] for [#eq].
+ord_reverse(o: Ord) -> Ord = match o { #lt -> #gt, #eq -> #eq, #gt -> #lt };
+
+/// Maps a canonical ordering ([Ord]) to its signed integer signum (`-1`, `0`, `1`).
+///
+/// ## Params
+/// - [o]: Ordering to encode.
+///
+/// ## Returns
+/// `-1` for [#lt], `0` for [#eq], and `1` for [#gt].
+ord_to_int(o: Ord) -> int = match o { #lt -> -1, #eq -> 0, #gt -> 1 };
+
+/// Compares two exact integers under standard total order.
+///
+/// ## Params
+/// - [a]: Left integer operand.
+/// - [b]: Right integer operand.
+///
+/// ## Returns
+/// [#lt] if `a < b`, [#gt] if `a > b`, otherwise [#eq].
+cmp_int(a: int, b: int) -> Ord = if a < b then #lt else if a > b then #gt else #eq;
+
+/// Canonical quiet NaN bit pattern (`0x7ff8_0000_0000_0000`) for `f64` words.
+///
+/// ## Returns
+/// Exact unsigned 64-bit canonical quiet NaN payload (`9221120237041090560`).
+canon_nan_bits() -> int = 9221120237041090560;
+
+/// Minimum signed 64-bit integer (`-2^63`).
+///
+/// ## Returns
+/// Exact lower bound of two's-complement `i64`.
+i64_min() -> int = -9223372036854775808;
+
+/// Maximum signed 64-bit integer (`2^63 - 1`).
+///
+/// ## Returns
+/// Exact upper bound of two's-complement `i64`.
+i64_max() -> int = 9223372036854775807;
+
+/// Maximum unsigned 64-bit integer (`2^64 - 1`).
+///
+/// ## Returns
+/// Exact bitmask covering the low 64 bits (`0xffff_ffff_ffff_ffff`).
+u64_max() -> int = shl(1, 64) - 1;
+
+/// Maximum unsigned 32-bit integer (`2^32 - 1`).
+///
+/// ## Returns
+/// Exact bitmask covering the low 32 bits (`0xffff_ffff`).
+u32_max() -> int = 4294967295;
+
+/// Masks an arbitrary-precision integer to its unsigned low 64 bits (`x mod 2^64`).
+///
+/// ## Params
+/// - [x]: Arbitrary integer to wrap to 64 unsigned bits.
+///
+/// ## Returns
+/// Non-negative integer in `[0, 2^64 - 1]`.
+mask_u64(x: int) -> int = bitAnd(x, u64_max());
+
+/// Masks an arbitrary-precision integer to its unsigned low 32 bits (`x mod 2^32`).
+///
+/// ## Params
+/// - [x]: Arbitrary integer to wrap to 32 unsigned bits.
+///
+/// ## Returns
+/// Non-negative integer in `[0, 2^32 - 1]`.
+mask_u32(x: int) -> int = bitAnd(x, u32_max());
+
+/// Converts a signed 64-bit integer to its two's-complement unsigned 64-bit pattern.
+///
+/// ## Params
+/// - [v]: Signed integer in `[i64_min(), i64_max()]`.
+///
+/// ## Returns
+/// Unsigned 64-bit integer representing the same two's-complement bit pattern.
+i64_to_u64_bits(v: int) -> int = if v < 0 then v + shl(1, 64) else mask_u64(v);
+
+/// Reinterprets an unsigned 64-bit bit pattern as a two's-complement signed `i64`.
+///
+/// ## Params
+/// - [bits]: Unsigned 64-bit integer in `[0, 2^64 - 1]`.
+///
+/// ## Returns
+/// Signed integer in `[i64_min(), i64_max()]`.
+u64_bits_to_i64(bits: int) -> int {
+  u = mask_u64(bits);
+  if u >= shl(1, 63) then u - shl(1, 64) else u
+}
+
+/// Discriminant tag for unit `()` words (`0`).
+///
+/// ## Returns
+/// Tag constant `0`.
+tag_unit() -> int = 0;
+
+/// Discriminant tag for boolean words (`1`).
+///
+/// ## Returns
+/// Tag constant `1`.
+tag_bool() -> int = 1;
+
+/// Discriminant tag for inline signed 64-bit integer words (`2`).
+///
+/// ## Returns
+/// Tag constant `2`.
+tag_int() -> int = 2;
+
+/// Discriminant tag for inline IEEE-754 `f64` words (`3`).
+///
+/// ## Returns
+/// Tag constant `3`.
+tag_f64() -> int = 3;
+
+/// Discriminant tag for RC-managed heap pointer words (`4`).
+///
+/// ## Returns
+/// Tag constant `4`.
+tag_heap_ptr() -> int = 4;
+
+/// Discriminant tag for bare failure/status atom words (`5`).
+///
+/// ## Returns
+/// Tag constant `5`.
+tag_atom() -> int = 5;
+
+/// Built-in failure atom ID for `#divByZero` (`1`).
+///
+/// ## Returns
+/// Atom ID `1`.
+atom_div_by_zero() -> int = 1;
+
+/// Built-in failure atom ID for `#intOverflow` (`2`).
+///
+/// ## Returns
+/// Atom ID `2`.
+atom_int_overflow() -> int = 2;
+
+/// Built-in failure atom ID for `#stackOverflow` (`5`).
+///
+/// ## Returns
+/// Atom ID `5`.
+atom_stack_overflow() -> int = 5;
+
+/// Built-in failure atom ID for `#typeMismatch` (`6`).
+///
+/// ## Returns
+/// Atom ID `6`.
+atom_type_mismatch() -> int = 6;

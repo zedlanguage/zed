@@ -1,0 +1,137 @@
+//! Mirrors: crates/zed-rt/src/memo/arena.rs
+
+import rt.heap_raw.{RtHeap};
+
+import rt.memo.{FactAddr, MemoEntryMeta, fact_addr_u64_prefix};
+
+import rt.memo.arena_core.{
+  MemoArena,
+  MemoEntry,
+  arena_slot_empty,
+  memo_arena_check_heap_binding,
+  memo_arena_check_value_heap,
+  memo_arena_commit_heap_binding,
+  memo_arena_ensure_capacity_for_one,
+  memo_arena_find_entry_idx,
+  memo_arena_sync_usage_stats,
+  memo_entry_empty,
+  memo_entry_meta,
+};
+
+import rt.memo.error_promoted.{MemoErr, MemoError, empty_memo_err, empty_rt_err, memo_err_heap};
+
+import rt.owned_core.{OwnedWord, WordRef, owned_word_as_ref, owned_word_unit};
+
+/// Structured outcome of inserting into [MemoArena] without leaking handles on error.
+///
+/// ## Fields
+/// - [arena]: Updated [MemoArena].
+/// - [ok]: `true` when insert succeeded.
+/// - [has_replaced]: `true` when an existing entry's [OwnedWord] was displaced.
+/// - [word_out]: Displaced handle (when `ok && has_replaced`) or untouched input handle (when `!ok`).
+/// - [err]: Structured [MemoErr] when `!ok`.
+struct ArenaInsertOutcome {
+  arena: MemoArena,
+  ok: bool,
+  has_replaced: bool,
+  word_out: OwnedWord,
+  err: MemoErr,
+}
+
+/// Zero-allocation read-only lookup borrowing the cached value on [heap].
+///
+/// ## Params
+/// - [arena]: Memoization arena.
+/// - [heap]: Runtime heap instance.
+/// - [key]: Content-addressed lookup key.
+///
+/// ## Returns
+/// `(WordRef, MemoEntryMeta)`, [#none] if absent, or [#memoErr].
+memo_arena_get_ref(arena: MemoArena, heap: RtHeap, key: FactAddr) -> (WordRef, MemoEntryMeta)
+  | #none
+  | MemoError = match memo_arena_check_heap_binding(arena, heap) {
+  #memoErr(e) -> #memoErr(e),
+  _ -> {
+    idx = memo_arena_find_entry_idx(arena, key);
+    if idx < 0 { #none } else {
+      entry = arena.entries[idx] else #outOfBounds -> memo_entry_empty();
+      match owned_word_as_ref(heap, entry.value) {
+        #rtErr(e) -> memo_err_heap(e),
+        wref -> (wref, memo_entry_meta(entry)),
+      }
+    }
+  },
+};
+
+/// Inserts [value] paired with a caller-supplied [value_digest], returning [ArenaInsertOutcome].
+///
+/// ## Params
+/// - [arena]: Owned [MemoArena].
+/// - [heap]: Runtime heap instance.
+/// - [key]: Content-addressed key.
+/// - [value]: Owned value to store.
+/// - [value_digest]: Canonical BLAKE3 value digest.
+/// - [epoch]: Commit epoch.
+///
+/// ## Returns
+/// [ArenaInsertOutcome] with updated arena and any replaced/recovered [OwnedWord].
+memo_arena_insert_with_digest(
+  arena: MemoArena,
+  heap: RtHeap,
+  key: FactAddr,
+  value: OwnedWord,
+  value_digest: FactAddr,
+  epoch: int,
+) -> ArenaInsertOutcome = match memo_arena_check_value_heap(arena, heap, value) {
+  #memoErr(e) -> ArenaInsertOutcome(arena:, ok: false, has_replaced: false, word_out: value, err: e),
+  _ -> {
+    existing = memo_arena_find_entry_idx(arena, key);
+    if existing >= 0 {
+      a1 = memo_arena_commit_heap_binding(arena, heap, value);
+      old_entry = a1.entries[existing] else #outOfBounds -> memo_entry_empty();
+      new_entry = MemoEntry(fact_addr: key, value_digest:, value:, epoch:, last_accessed_epoch: epoch);
+      es = a1.entries.set(existing, new_entry) else #outOfBounds -> [];
+      ArenaInsertOutcome(
+        arena: a1 with { entries = es },
+        ok: true,
+        has_replaced: true,
+        word_out: old_entry.value,
+        err: empty_memo_err(),
+      )
+    } else {
+      match memo_arena_ensure_capacity_for_one(arena) {
+        #memoErr(e) -> ArenaInsertOutcome(arena:, ok: false, has_replaced: false, word_out: value, err: e),
+        a1 -> {
+          idx = a1.entries.len;
+          if idx >= arena_slot_empty() {
+            err_ov = MemoErr(kind: 5, requested_bytes: 0, limit_val: 0, heap_err: empty_rt_err());
+            ArenaInsertOutcome(arena: a1, ok: false, has_replaced: false, word_out: value, err: err_ov)
+          } else {
+            a2 = memo_arena_commit_heap_binding(a1, heap, value);
+            entry = MemoEntry(fact_addr: key, value_digest:, value:, epoch:, last_accessed_epoch: epoch);
+            mask = a2.indices.len - 1;
+            empty = arena_slot_empty();
+            pos = loop {
+              initial .p = bitAnd(fact_addr_u64_prefix(key), mask);
+              while (a2.indices[p] else #outOfBounds -> empty) != empty;
+              p' = bitAnd(p + 1, mask);
+            }.p;
+            tbl = a2.indices.set(pos, idx) else #outOfBounds -> [];
+            a3 = a2 with {
+              indices = tbl,
+              entries = a2.entries.push(entry),
+              stats = a2.stats with { inserts = a2.stats.inserts + 1 },
+            };
+            ArenaInsertOutcome(
+              arena: memo_arena_sync_usage_stats(a3),
+              ok: true,
+              has_replaced: false,
+              word_out: owned_word_unit(),
+              err: empty_memo_err(),
+            )
+          }
+        },
+      }
+    }
+  },
+};

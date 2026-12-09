@@ -1,0 +1,158 @@
+//! Mirrors: crates/zed-rt/src/pset.rs
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtErr, RtError, obj_tag_pset};
+
+import rt.pmap.{heap_tree_wrapper_insert};
+
+import rt.pmap_node.{heap_alloc_tree_wrapper, heap_pmap_node_read, heap_tree_wrapper_root};
+
+import rt.pmap_ops.{combine_op_diff, combine_op_intersect, combine_op_union, heap_tree_wrapper_combine};
+
+import rt.word.{Word, word_unit};
+
+import rt.word_cmp_leaf.{heap_push_left_spine};
+
+/// Allocates an empty canonical persistent set (`ObjTag::PSet`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+///
+/// ## Returns
+/// Pair `(updated_heap, empty_pset_word)`, or [#rtErr] on OOM.
+heap_alloc_pset_empty(heap: RtHeap) -> (RtHeap, Word) | RtError = heap_alloc_tree_wrapper(
+  heap,
+  obj_tag_pset(),
+  word_unit(),
+);
+
+/// Allocates a canonical persistent set populated from [items].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Sequence of borrowed element words.
+///
+/// ## Returns
+/// Pair `(updated_heap, pset_word)`, or [#rtErr].
+heap_alloc_pset(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | RtError = match heap_alloc_pset_empty(heap) {
+  #rtErr(e) -> #rtErr(e),
+  (h0, init_set) -> {
+    st = loop i {
+      initial .h = h0;
+      initial .set_w = init_set;
+      initial .has_err = false;
+      initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+      while i < items.len && !has_err;
+      item = items[i] else #outOfBounds -> word_unit();
+      match heap_pset_insert(h, set_w, item) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+        (nh, next_set) -> {
+          h' = nh;
+          set_w' = next_set;
+        },
+      };
+    };
+    if st.has_err then #rtErr(st.err_val) else (st.h, st.set_w)
+  },
+};
+
+/// Materializes all elements of `PSet` [set] in canonical ascending order (`O(N)`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [set]: `PSet` wrapper word.
+///
+/// ## Returns
+/// Array of borrowed element [Word]s in ascending order, or [#rtErr].
+heap_pset_to_vec(heap: RtHeap, set: Word) -> [Word] | RtError = match heap_tree_wrapper_root(
+  heap,
+  set,
+  obj_tag_pset(),
+) {
+  #rtErr(e) -> #rtErr(e),
+  (_addr, root) -> loop {
+    // Iterative in-order AVL traversal using an explicit left-spine stack.
+    initial stack = heap_push_left_spine(heap, root, []);
+    initial .out: [Word] = [];
+    while stack.len > 0;
+    (rest_raw, addr) = stack.pop() else #empty -> ([], 0);
+    rest: [int] = rest_raw;
+    b = heap_pmap_node_read(heap, addr);
+    out' = out.push(b.key);
+    stack' = heap_push_left_spine(heap, b.right, rest);
+  }.out,
+};
+
+/// Inserts [item] into `PSet` [old] in `O(log N)` with Perceus in-place reuse when unique.
+///
+/// Consumes one ownership reference to [old] and retains [item] on success.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed `PSet` word.
+/// - [item]: Borrowed element word.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_set_word)`, or [#rtErr].
+heap_pset_insert(heap: RtHeap, old: Word, item: Word) -> (RtHeap, Word) | RtError = heap_tree_wrapper_insert(
+  heap,
+  old,
+  obj_tag_pset(),
+  item,
+  word_unit(),
+);
+
+/// Computes canonical set union `a ∪ b` in `O(m log(n/m + 1))` time.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [a]: Borrowed left `PSet` word.
+/// - [b]: Borrowed right `PSet` word.
+///
+/// ## Returns
+/// Pair `(updated_heap, union_set_word)`, or [#rtErr].
+heap_pset_union(heap: RtHeap, a: Word, b: Word) -> (RtHeap, Word) | RtError = heap_tree_wrapper_combine(
+  heap,
+  obj_tag_pset(),
+  combine_op_union(),
+  a,
+  b,
+);
+
+/// Computes canonical set intersection `a ∩ b` in `O(m log(n/m + 1))` time.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [a]: Borrowed left `PSet` word.
+/// - [b]: Borrowed right `PSet` word.
+///
+/// ## Returns
+/// Pair `(updated_heap, intersect_set_word)`, or [#rtErr].
+heap_pset_intersect(heap: RtHeap, a: Word, b: Word) -> (RtHeap, Word) | RtError = heap_tree_wrapper_combine(
+  heap,
+  obj_tag_pset(),
+  combine_op_intersect(),
+  a,
+  b,
+);
+
+/// Computes canonical set difference `a \ b` in `O(m log(n/m + 1))` time.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [a]: Borrowed minuend `PSet` word.
+/// - [b]: Borrowed subtrahend `PSet` word.
+///
+/// ## Returns
+/// Pair `(updated_heap, diff_set_word)`, or [#rtErr].
+heap_pset_diff(heap: RtHeap, a: Word, b: Word) -> (RtHeap, Word) | RtError = heap_tree_wrapper_combine(
+  heap,
+  obj_tag_pset(),
+  combine_op_diff(),
+  a,
+  b,
+);

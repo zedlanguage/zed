@@ -1,0 +1,100 @@
+//! Mirrors: crates/zed-rt/src/word.rs
+
+import num.float.{CanonF64, canon_f64_total_order_key};
+
+import rt.word_atoms.{Ord, canon_nan_bits, cmp_int, mask_u64};
+
+/// Computes `2.0^e` as an exact IEEE-754 `f64` via binary exponentiation.
+///
+/// ## Params
+/// - [e]: Signed base-2 exponent in `[-1074, 1023]`.
+///
+/// ## Returns
+/// Exact `f64` power of two `2.0^e`.
+local f64_pow2(e: int) -> f64 {
+  // Handle negative exponents by halving in exact binary steps.
+  neg = e < 0;
+  steps = if neg then -e else e;
+  step_base = if neg then 0.5 else 2.0;
+  loop {
+    initial rem = steps;
+    initial base = step_base;
+    initial .acc = 1.0;
+    while rem > 0;
+    acc' = if bitAnd(rem, 1) != 0 then acc * base else acc;
+    base' = base * base;
+    rem' = shr(rem, 1);
+  }.acc
+}
+
+/// Encodes a native `f64` value into its exact unsigned 64-bit IEEE-754 bit pattern.
+///
+/// ## Params
+/// - [value]: Native IEEE-754 `f64` value.
+///
+/// ## Returns
+/// Unsigned 64-bit pattern matching `value.to_bits()` (collapsing NaNs to [canon_nan_bits]).
+f64_to_bits(value: f64) -> int {
+  if !(value == value) { canon_nan_bits() } else {
+    // Distinguish `-0.0` from `+0.0` using signed reciprocal infinity.
+    is_neg = if value == 0.0 then 1.0 / value < 0.0 else value < 0.0;
+    sign = if is_neg then shl(1, 63) else 0;
+    mag = if is_neg then -value else value;
+    if mag == 0.0 { sign } else if mag == 1.0 / 0.0 { bitOr(sign, shl(2047, 52)) } else {
+      // Binary-search the exact unbiased exponent `e` in `[-1074, 1023]`.
+      e = loop {
+        initial .lo = -1074;
+        initial hi = 1024;
+        while lo + 1 < hi;
+        mid = lo + shr(hi - lo, 1);
+        if mag >= f64_pow2(mid) {
+          lo' = mid;
+        } else {
+          hi' = mid;
+        };
+      }.lo;
+      // Extract 52 fraction bits (handling subnormals where `e < -1022`).
+      is_sub = e < -1022;
+      exp_field = if is_sub then 0 else e + 1023;
+      start_p = if is_sub then -1023 else e - 1;
+      rem0 = if is_sub then mag else mag - f64_pow2(e);
+      frac = loop k {
+        initial rem = rem0;
+        initial p = start_p;
+        initial .bits = 0;
+        while k < 52;
+        step = f64_pow2(p);
+        if rem >= step {
+          rem' = rem - step;
+          bits' = bitOr(shl(bits, 1), 1);
+        } else {
+          bits' = shl(bits, 1);
+        };
+        p' = p - 1;
+      }.bits;
+      bitOr(sign, bitOr(shl(exp_field, 52), frac))
+    }
+  }
+}
+
+/// Maps raw IEEE-754 `u64` bits to a monotone unsigned order key matching `f64::total_cmp`.
+///
+/// ## Params
+/// - [bits]: Raw unsigned 64-bit IEEE-754 pattern.
+///
+/// ## Returns
+/// Unsigned 64-bit integer preserving `-NaN < -Inf < -0.0 < +0.0 < +Inf < +NaN`.
+f64_bits_total_order_key(bits: int) -> int = canon_f64_total_order_key(CanonF64(bits: mask_u64(bits)));
+
+/// Compares two raw IEEE-754 `f64` bit patterns using exact `f64::total_cmp`.
+///
+/// ## Params
+/// - [a_bits]: First IEEE-754 64-bit bit pattern.
+/// - [b_bits]: Second IEEE-754 64-bit bit pattern.
+///
+/// ## Returns
+/// Canonical [Ord] matching IEEE-754 `totalOrder`.
+f64_bits_total_cmp(a_bits: int, b_bits: int) -> Ord = cmp_int(
+  f64_bits_total_order_key(a_bits),
+  f64_bits_total_order_key(b_bits),
+);

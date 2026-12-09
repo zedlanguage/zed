@@ -1,0 +1,256 @@
+//! Mirrors: crates/zed-rt/src/pam_types.rs
+
+import rt.heap_tags.{RtErr};
+
+import rt.word.{Word};
+
+import rt.word_atoms.{Ord, cmp_int};
+
+import rt.word_f64.{f64_bits_total_cmp, f64_to_bits};
+
+/// Proven Hirai-Yamamoto / Blelloch-Ferizovic-Sun weight-balance ratio `Delta = 3`.
+///
+/// ## Returns
+/// Constant `3`.
+wb_delta() -> int = 3;
+
+/// Proven Hirai-Yamamoto / Blelloch-Ferizovic-Sun single-rotation threshold `Gamma = 2`.
+///
+/// ## Returns
+/// Constant `2`.
+wb_gamma() -> int = 2;
+
+/// Venn region discriminant for three-region relational joins.
+///
+/// ## Variants
+/// - [#leftOnly]: Keys present only in the left collection (`dom(A) \ dom(B)`).
+/// - [#both]: Keys present in both collections (`dom(A) & dom(B)`).
+/// - [#rightOnly]: Keys present only in the right collection (`dom(B) \ dom(A)`).
+type JoinRegion = #leftOnly | #both | #rightOnly;
+
+/// Structured error variants returned by checked PAM tree operations.
+///
+/// ## Variants
+/// - [#outOfMemory]: Allocation budget exceeded or allocator returned null.
+/// - [#refCountOverflow]: Reference count reached `u64::MAX` on checked `share`/`retain`.
+/// - [#outOfBounds]: Requested order-statistic rank was `>= tree.len()`.
+/// - [#regionNotEmpty]: Three-region join encountered a key in an [#assertEmpty] region.
+/// - [#keyCompare]: Comparator failed while ordering runtime [Word] keys.
+/// - [#unsortedInput]: Input supplied to `from_sorted_checked` or `join` was not strictly ascending.
+type PamErr = #outOfMemory(bytes: int)
+  | #refCountOverflow
+  | #outOfBounds(rank: int, len: int)
+  | #regionNotEmpty(region: JoinRegion)
+  | #keyCompare(err: RtErr)
+  | #unsortedInput;
+
+/// Failure atom wrapper carrying a structured [PamErr] payload.
+///
+/// ## Variants
+/// - [#pamErr]: Wrapped PAM error payload.
+type PamError = #pamErr(PamErr);
+
+/// Constructs an out-of-memory [PamError] for [bytes].
+///
+/// ## Params
+/// - [bytes]: Requested node allocation size in bytes.
+///
+/// ## Returns
+/// Wrapped [PamError].
+pam_err_oom(bytes: int) -> PamError = #pamErr(#outOfMemory(bytes:));
+
+/// Universal runtime value carrier stored in generic PAM keys, values, and patch overlays.
+///
+/// ## Variants
+/// - [#unit]: Unit scalar `()`.
+/// - [#int]: Signed integer scalar (`i64` / exact `int`).
+/// - [#f64]: IEEE-754 binary64 scalar.
+/// - [#word]: Runtime C-ABI [Word].
+/// - [#atom]: Bare atom identifier (`u32`).
+/// - [#str]: UTF-8 string value.
+/// - [#bytes]: Raw byte array (`[int]`).
+/// - [#pair]: Ordered pair of two [PamVal]s.
+/// - [#patchOk]: Normal present [PamVal] inside a patched collection (`PatchValue::Ok`).
+/// - [#patchAtom]: Loose failure atom stored in-place (`PatchValue::Atom`).
+/// - [#slot]: Opaque slot index referencing an external table (e.g. `FunctionOverrideSlot`).
+type PamVal = #unit
+  | #int(int)
+  | #f64(f64)
+  | #word(Word)
+  | #atom(int)
+  | #str(Utf8String)
+  | #bytes([int])
+  | #pair(PamVal, PamVal)
+  | #patchOk(PamVal)
+  | #patchAtom(int)
+  | #slot(int);
+
+/// Returns the canonical variant discriminant rank (`0..=10`) of [v] for total ordering.
+///
+/// ## Params
+/// - [v]: Value to classify.
+///
+/// ## Returns
+/// Integer tag rank.
+local pam_val_rank(v: PamVal) -> int = match v {
+  #unit -> 0,
+  #int(_) -> 1,
+  #f64(_) -> 2,
+  #word(_) -> 3,
+  #atom(_) -> 4,
+  #str(_) -> 5,
+  #bytes(_) -> 6,
+  #pair(_, _) -> 7,
+  #patchOk(_) -> 8,
+  #patchAtom(_) -> 9,
+  #slot(_) -> 10,
+};
+
+/// Compares two raw integer byte arrays lexicographically.
+///
+/// ## Params
+/// - [a]: Left byte array.
+/// - [b]: Right byte array.
+///
+/// ## Returns
+/// Canonical [Ord].
+local cmp_int_arrays(a: [int], b: [int]) -> Ord {
+  n = if a.len < b.len then a.len else b.len;
+  // Scan element-by-element until the first difference.
+  res = loop {
+    initial idx = 0;
+    initial .ord: Ord = #eq;
+    while idx < n && ord == #eq;
+    va = a[idx] else #outOfBounds -> 0;
+    vb = b[idx] else #outOfBounds -> 0;
+    ord' = cmp_int(va, vb);
+    idx' = idx + 1;
+  }.ord;
+  if res != #eq then res else cmp_int(a.len, b.len)
+}
+
+/// Compares two [PamVal] values under canonical deterministic total order (`StdOrd`).
+///
+/// ## Params
+/// - [a]: Left value.
+/// - [b]: Right value.
+///
+/// ## Returns
+/// Canonical [Ord].
+pam_val_cmp(a: PamVal, b: PamVal) -> Ord {
+  ra = pam_val_rank(a);
+  rb = pam_val_rank(b);
+  if ra != rb { cmp_int(ra, rb) } else {
+    match a {
+      #unit -> #eq,
+      #int(x) -> match b { #int(y) -> cmp_int(x, y), _ -> #eq },
+      #f64(x) -> match b { #f64(y) -> f64_bits_total_cmp(f64_to_bits(x), f64_to_bits(y)), _ -> #eq },
+      #word(wa) -> match b {
+        #word(wb) -> {
+          tc = cmp_int(wa.tag, wb.tag);
+          if tc != #eq then tc else cmp_int(wa.payload, wb.payload)
+        },
+        _ -> #eq,
+      },
+      #atom(x) -> match b { #atom(y) -> cmp_int(x, y), _ -> #eq },
+      #str(x) -> match b { #str(y) -> if x < y then #lt else if x > y then #gt else #eq, _ -> #eq },
+      #bytes(x) -> match b { #bytes(y) -> cmp_int_arrays(x, y), _ -> #eq },
+      #pair(a1, a2) -> match b {
+        #pair(b1, b2) -> {
+          c1 = pam_val_cmp(a1, b1);
+          if c1 != #eq then c1 else pam_val_cmp(a2, b2)
+        },
+        _ -> #eq,
+      },
+      #patchOk(x) -> match b { #patchOk(y) -> pam_val_cmp(x, y), _ -> #eq },
+      #patchAtom(x) -> match b { #patchAtom(y) -> cmp_int(x, y), _ -> #eq },
+      #slot(x) -> match b { #slot(y) -> cmp_int(x, y), _ -> #eq },
+    }
+  }
+}
+
+/// Deterministic total key comparator callback matching `PamOrder<K>::cmp_keys`.
+type PamOrdFn = (PamVal, PamVal) -> Ord | PamError;
+
+/// Returns the standard total comparator (`StdOrd`) over [PamVal] keys.
+///
+/// ## Returns
+/// Infallible [PamOrdFn] delegating to [pam_val_cmp].
+pam_std_ord() -> PamOrdFn = (a: PamVal, b: PamVal) -> pam_val_cmp(a, b);
+
+/// Allocation, deallocation, and Perceus in-place reuse counters for [PamBudget].
+///
+/// ## Fields
+/// - [live_nodes]: Currently live PAM nodes tracked by this budget.
+/// - [live_bytes]: Currently live heap bytes tracked by this budget.
+/// - [total_allocs]: Total fresh node allocations performed.
+/// - [total_frees]: Total node deallocations performed.
+/// - [total_reuses]: Total Perceus `rc == 1` in-place node reuses performed.
+/// - [peak_live_bytes]: Peak [live_bytes] observed by this budget.
+struct PamStats {
+  live_nodes: int,
+  live_bytes: int,
+  total_allocs: int,
+  total_frees: int,
+  total_reuses: int,
+  peak_live_bytes: int,
+}
+
+/// Returns zero-initialized [PamStats].
+///
+/// ## Returns
+/// All-zero [PamStats].
+pam_stats_zero() -> PamStats = PamStats(
+  live_nodes: 0,
+  live_bytes: 0,
+  total_allocs: 0,
+  total_frees: 0,
+  total_reuses: 0,
+  peak_live_bytes: 0,
+);
+
+/// Shared accounting ledger entry owned jointly by a [PamBudget] and its live nodes.
+///
+/// ## Fields
+/// - [stats]: Live counters for this originating allocation account.
+struct PamBudgetAccount { stats: PamStats }
+
+/// Returns a fresh zeroed [PamBudgetAccount].
+///
+/// ## Returns
+/// Zeroed [PamBudgetAccount].
+pam_budget_account_zero() -> PamBudgetAccount = PamBudgetAccount(stats: pam_stats_zero());
+
+/// Explicit zero-global-state allocation budget and Perceus reuse meter for PAM trees.
+///
+/// ## Fields
+/// - [account_id]: 1-based account index in `PamArena.accounts`, or `0` while unattached.
+/// - [unattached_reuses]: In-place reuses recorded before the first allocation attaches an account.
+/// - [has_limit]: Whether [max_live_bytes] enforces an allocation ceiling.
+/// - [max_live_bytes]: Configured live-byte ceiling when [has_limit] is `true`.
+struct PamBudget { account_id: int, unattached_reuses: int, has_limit: bool, max_live_bytes: int }
+
+/// Creates an unbounded [PamBudget] with zero arena allocations.
+///
+/// ## Returns
+/// Fresh unbounded [PamBudget].
+pam_budget_new() -> PamBudget = PamBudget(
+  account_id: 0,
+  unattached_reuses: 0,
+  has_limit: false,
+  max_live_bytes: 0,
+);
+
+/// Creates a [PamBudget] rejecting allocations that would exceed [max_live_bytes].
+///
+/// ## Params
+/// - [max_live_bytes]: Maximum live bytes permitted under this budget.
+///
+/// ## Returns
+/// Fresh bounded [PamBudget].
+pam_budget_with_limit(max_live_bytes: int) -> PamBudget = PamBudget(
+  account_id: 0,
+  unattached_reuses: 0,
+  has_limit: true,
+  max_live_bytes:,
+);

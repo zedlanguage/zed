@@ -1,0 +1,261 @@
+//! Mirrors: crates/zed-rt/src/codec_bin.rs
+
+import rt.heap.{heap_check_budget};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.rt_core_io_ports_rvc_owned.{int_to_dec, saturating_add_u64};
+
+import rt.word_atoms.{u64_max};
+
+/// Mandatory explicit byte order for multi-byte binary codecs (`design/03-03 §3.8`).
+///
+/// ## Variants
+/// - [#big]: Big-endian (network byte order, MSB first).
+/// - [#little]: Little-endian (LSB first).
+type Endian = #big | #little;
+
+/// Supported byte widths for `lengthPrefixed(width:, endian:)` headers.
+///
+/// ## Variants
+/// - [#w1]: 1-byte unsigned length header (`0..=255`).
+/// - [#w2]: 2-byte unsigned length header (`0..=65535`).
+/// - [#w4]: 4-byte unsigned length header (`0..=u32::MAX`).
+/// - [#w8]: 8-byte unsigned length header (`0..=u64::MAX`).
+type LengthWidth = #w1 | #w2 | #w4 | #w8;
+
+/// Returns header width in bytes (`1`, `2`, `4`, or `8`) for [w].
+///
+/// ## Params
+/// - [w]: Length prefix header width.
+///
+/// ## Returns
+/// Exact byte width.
+length_width_byte_len(w: LengthWidth) -> int = match w { #w1 -> 1, #w2 -> 2, #w4 -> 4, #w8 -> 8 };
+
+/// Payload for `BinCodecError::BadEncoding`.
+///
+/// ## Fields
+/// - [at]: Exact offending byte offset in base byte stream `B`.
+/// - [layer]: Codec layer emitting the failure.
+/// - [why]: Human-readable canonical failure reason.
+struct BinBadEncoding { at: int, layer: Utf8String, why: Utf8String }
+
+/// Payload for `BinCodecError::Truncated`.
+///
+/// ## Fields
+/// - [at]: Exact byte offset in `B` where more bytes were required.
+/// - [layer]: Codec layer emitting the failure.
+/// - [need]: Minimum bytes required to complete the read.
+/// - [have]: Bytes actually available.
+struct BinTruncated { at: int, layer: Utf8String, need: int, have: int }
+
+/// Payload for `BinCodecError::FrameTooLarge`.
+///
+/// ## Fields
+/// - [at]: Exact byte offset in `B` of the offending frame/header start.
+/// - [layer]: Codec layer emitting the failure.
+/// - [len]: Observed or declared payload length.
+/// - [max]: Maximum permitted payload length.
+struct BinFrameTooLarge { at: int, layer: Utf8String, len: int, max: int }
+
+/// Payload for `BinCodecError::BudgetExceeded`.
+///
+/// ## Fields
+/// - [at]: Exact byte offset in `B` of the bounded allocation check.
+/// - [layer]: Codec layer emitting the failure.
+/// - [requested]: Requested allocation size in bytes.
+struct BinBudgetExceeded { at: int, layer: Utf8String, requested: int }
+
+/// Payload for `BinCodecError::InvalidConfig`.
+///
+/// ## Fields
+/// - [layer]: Codec layer rejecting the configuration.
+/// - [why]: Configuration error explanation.
+struct BinInvalidConfig { layer: Utf8String, why: Utf8String }
+
+/// Structured binary codec error carrying exact base byte offsets in `B`.
+///
+/// ## Variants
+/// - [#binBadEncoding]: Malformed or non-canonical byte sequence.
+/// - [#binTruncated]: Input ended before completing an item or frame.
+/// - [#binFrameTooLarge]: Declared or accumulated frame length exceeded max.
+/// - [#binBudgetExceeded]: Required allocation exceeded runtime heap budget.
+/// - [#binInvalidConfig]: Invalid static codec configuration.
+type BinCodecError = #binBadEncoding(BinBadEncoding)
+  | #binTruncated(BinTruncated)
+  | #binFrameTooLarge(BinFrameTooLarge)
+  | #binBudgetExceeded(BinBudgetExceeded)
+  | #binInvalidConfig(BinInvalidConfig);
+
+/// Constructs a [#binBadEncoding] error.
+///
+/// ## Params
+/// - [at]: Base byte offset.
+/// - [layer]: Codec layer name.
+/// - [why]: Diagnostic reason.
+///
+/// ## Returns
+/// Tagged [BinCodecError].
+bin_err_bad_encoding(at: int, layer: Utf8String, why: Utf8String) -> BinCodecError = #binBadEncoding(
+  BinBadEncoding(at:, layer:, why:),
+);
+
+/// Constructs a [#binTruncated] error.
+///
+/// ## Params
+/// - [at]: Base byte offset.
+/// - [layer]: Codec layer name.
+/// - [need]: Required bytes.
+/// - [have]: Available bytes.
+///
+/// ## Returns
+/// Tagged [BinCodecError].
+bin_err_truncated(at: int, layer: Utf8String, need: int, have: int) -> BinCodecError = #binTruncated(
+  BinTruncated(at:, layer:, need:, have:),
+);
+
+/// Constructs a [#binFrameTooLarge] error.
+///
+/// ## Params
+/// - [at]: Base byte offset.
+/// - [layer]: Codec layer name.
+/// - [len]: Observed payload length.
+/// - [max]: Configured ceiling.
+///
+/// ## Returns
+/// Tagged [BinCodecError].
+bin_err_frame_too_large(at: int, layer: Utf8String, len: int, max: int) -> BinCodecError = #binFrameTooLarge(
+  BinFrameTooLarge(at:, layer:, len:, max:),
+);
+
+/// Constructs a [#binBudgetExceeded] error.
+///
+/// ## Params
+/// - [at]: Base byte offset.
+/// - [layer]: Codec layer name.
+/// - [requested]: Requested allocation bytes.
+///
+/// ## Returns
+/// Tagged [BinCodecError].
+bin_err_budget_exceeded(at: int, layer: Utf8String, requested: int) -> BinCodecError = #binBudgetExceeded(
+  BinBudgetExceeded(at:, layer:, requested:),
+);
+
+/// Constructs a [#binInvalidConfig] error.
+///
+/// ## Params
+/// - [layer]: Codec layer name.
+/// - [why]: Explanation string.
+///
+/// ## Returns
+/// Tagged [BinCodecError].
+bin_err_invalid_config(layer: Utf8String, why: Utf8String) -> BinCodecError = #binInvalidConfig(
+  BinInvalidConfig(layer:, why:),
+);
+
+/// Formats [err] matching Rust's `Display for BinCodecError` verbatim.
+///
+/// ## Params
+/// - [err]: Binary codec error.
+///
+/// ## Returns
+/// Human-readable error message.
+bin_codec_error_display(err: BinCodecError) -> Utf8String = match err {
+  #binBadEncoding(e) -> "bad encoding at byte " ++ int_to_dec(e.at) ++ " in `" ++ e.layer ++ "`: " ++ e.why,
+  #binTruncated(e) -> "truncated input at byte "
+    ++ int_to_dec(e.at)
+    ++ " in `"
+    ++ e.layer
+    ++ "`: need "
+    ++ int_to_dec(e.need)
+    ++ " bytes, have "
+    ++ int_to_dec(e.have),
+  #binFrameTooLarge(e) -> "frame too large at byte "
+    ++ int_to_dec(e.at)
+    ++ " in `"
+    ++ e.layer
+    ++ "`: len "
+    ++ int_to_dec(e.len)
+    ++ " exceeds max "
+    ++ int_to_dec(e.max),
+  #binBudgetExceeded(e) -> "heap budget exceeded at byte "
+    ++ int_to_dec(e.at)
+    ++ " in `"
+    ++ e.layer
+    ++ "` requesting "
+    ++ int_to_dec(e.requested)
+    ++ " bytes",
+  #binInvalidConfig(e) -> "invalid config in `" ++ e.layer ++ "`: " ++ e.why,
+};
+
+/// Zero-allocation byte-slice cursor preserving exact base byte offsets in `B`.
+///
+/// ## Fields
+/// - [buf]: Underlying immutable byte slice (`0..=255`).
+/// - [pos]: Current read index within [buf].
+/// - [base_offset]: Absolute byte offset of `buf[0]` inside outer stream `B`.
+struct BinCursor { buf: [int], pos: int, base_offset: int }
+
+/// Creates a [BinCursor] over [buf] starting at base offset `0`.
+///
+/// ## Params
+/// - [buf]: Byte array.
+///
+/// ## Returns
+/// Fresh [BinCursor].
+bin_cursor_new(buf: [int]) -> BinCursor = BinCursor(buf:, pos: 0, base_offset: 0);
+
+/// Creates a [BinCursor] over [buf] anchored at [base_offset] in outer stream `B`.
+///
+/// ## Params
+/// - [buf]: Byte array.
+/// - [base_offset]: Absolute starting byte offset in `B`.
+///
+/// ## Returns
+/// Anchored [BinCursor].
+bin_cursor_with_base_offset(buf: [int], base_offset: int) -> BinCursor = BinCursor(
+  buf:,
+  pos: 0,
+  base_offset:,
+);
+
+/// Current absolute byte offset of [cursor] in the base byte stream `B`.
+///
+/// ## Params
+/// - [cursor]: Active cursor.
+///
+/// ## Returns
+/// Exact `base_offset + pos` saturated to `u64::MAX`.
+bin_cursor_base_pos(cursor: BinCursor) -> int = saturating_add_u64(cursor.base_offset, cursor.pos);
+
+/// Checks optional [RtHeap] memory budget before reserving [additional] output bytes.
+///
+/// Mirrors `codec_bin::check_and_reserve`: fails closed with [#binBudgetExceeded] when `has_heap` is `true`
+/// and `heap_check_budget` rejects [additional], or when `out_len + additional` overflows `u64::MAX`.
+///
+/// ## Params
+/// - [has_heap]: `true` when [heap] budget enforcement is active.
+/// - [heap]: Runtime heap instance.
+/// - [out_len]: Current output buffer length.
+/// - [additional]: Additional byte capacity requested.
+/// - [at]: Exact base byte offset in `B`.
+/// - [layer]: Codec layer name.
+///
+/// ## Returns
+/// `true` when permitted, or [#binBudgetExceeded].
+check_and_reserve(
+  has_heap: bool,
+  heap: RtHeap,
+  out_len: int,
+  additional: int,
+  at: int,
+  layer: Utf8String,
+) -> bool | BinCodecError = if additional < 0 || out_len > u64_max() - additional {
+  bin_err_budget_exceeded(at, layer, additional)
+} else if has_heap {
+  match heap_check_budget(heap, additional) {
+    #rtErr(_e) -> bin_err_budget_exceeded(at, layer, additional),
+    _ok -> true,
+  }
+} else { true };

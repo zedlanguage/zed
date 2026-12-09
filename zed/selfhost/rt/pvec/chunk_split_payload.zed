@@ -1,0 +1,297 @@
+//! Mirrors: crates/zed-rt/src/pvec/chunk_split.rs
+
+import rt.heap.{heap_retain_live};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pvec.chunk_join.{chunk_tree_join_owned};
+
+import rt.pvec.chunk_tree.{ChunkPayload, chunk_payload_empty};
+
+import rt.pvec_node.{heap_alloc_pvec_node_retaining, pvec_bits, pvec_node_words_opt};
+
+import rt.word.{Word, word_unit};
+
+/// Accumulated left and reversed-right [ChunkPayload] slices produced while splitting a chunk.
+///
+/// ## Fields
+/// - [lparts]: Left-side chunk payloads collected top-down in exact left-to-right order.
+/// - [rparts_rev]: Right-side chunk payloads collected top-down (reversed; unwound bottom-up).
+local struct SplitCursor { lparts: [ChunkPayload], rparts_rev: [ChunkPayload] }
+
+/// Splits one radix-32 [ChunkPayload] at `0 < pos < chunk.len` into two owned chunk trees.
+///
+/// Descends iteratively from `chunk.shift` down to `0` (or an aligned child boundary), peeling untouched
+/// left/right sub-chunks in `O(log_32 n)` without copying interior leaves.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [chunk]: Borrowed [ChunkPayload] to split (`0 < pos < chunk.len`).
+/// - [pos]: Strict interior split offset (`1 <= pos < chunk.len`).
+///
+/// ## Returns
+/// Triple `(updated_heap, left_tree, right_tree)`, or [#rtErr].
+split_chunk_payload_at(heap: RtHeap, chunk: ChunkPayload, pos: int) -> (RtHeap, Word, Word) | RtError {
+  down = loop {
+    initial .h = heap;
+    initial cur_node = chunk.node;
+    initial cur_shift = chunk.shift;
+    initial cur_len = chunk.len;
+    initial cur_pos = pos;
+    initial .st = SplitCursor(lparts: [], rparts_rev: []);
+    initial done = false;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while !done && !has_err;
+    items = pvec_node_words_opt(h, cur_node);
+    n_items = items.len;
+    if cur_shift == 0 {
+      // Base case: split the leaf node slice at `cur_pos`.
+      match split_leaf_into_cursor(h, items, cur_pos, cur_len, st) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err' = e;
+        },
+        (h2, st2) -> {
+          h' = h2;
+          st' = st2;
+          done' = true;
+        },
+      };
+    } else {
+      sh = if cur_shift < 0 then 0 else cur_shift;
+      sub_cap = shl(1, sh);
+      cidx = shr(cur_pos, sh);
+      rem = bitAnd(cur_pos, sub_cap - 1);
+      if rem == 0 {
+        // Exact child boundary: split parent slots directly with zero deeper descent.
+        match split_aligned_into_cursor(h, items, cidx, cur_shift, cur_pos, cur_len, st) {
+          #rtErr(e) -> {
+            has_err' = true;
+            err' = e;
+          },
+          (h2, st2) -> {
+            h' = h2;
+            st' = st2;
+            done' = true;
+          },
+        };
+      } else {
+        // Peel any untouched prefix/suffix siblings and descend into child `cidx`.
+        match peel_interior_level(h, items, n_items, cidx, cur_shift, sub_cap, cur_len, st) {
+          #rtErr(e) -> {
+            has_err' = true;
+            err' = e;
+          },
+          (h2, st2) -> {
+            mid_len = if cidx + 1 < n_items then sub_cap else cur_len - cidx * sub_cap;
+            h' = h2;
+            st' = st2;
+            cur_node' = items[cidx] else #outOfBounds -> word_unit();
+            cur_shift' = cur_shift - pvec_bits();
+            cur_len' = mid_len;
+            cur_pos' = rem;
+          },
+        };
+      };
+    };
+  };
+  if down.has_err { #rtErr(down.err) } else {
+    assemble_split_parts(down.h, down.st.lparts, down.st.rparts_rev)
+  }
+}
+
+/// Peels untouched left (`0..cidx`) and right (`cidx+1..n_items`) sibling ranges into [st].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Current internal node child words.
+/// - [n_items]: Length of [items].
+/// - [cidx]: Child slot index containing the split point.
+/// - [cur_shift]: Bit shift of the current internal node (`> 0`).
+/// - [sub_cap]: Element capacity of each full child (`1 << cur_shift`).
+/// - [cur_len]: Total elements in the current subtree.
+/// - [st]: Running [SplitCursor].
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_cursor)`, or [#rtErr].
+local peel_interior_level(
+  heap: RtHeap,
+  items: [Word],
+  n_items: int,
+  cidx: int,
+  cur_shift: int,
+  sub_cap: int,
+  cur_len: int,
+  st: SplitCursor,
+) -> (RtHeap, SplitCursor) | RtError {
+  // Peel left prefix children `0..cidx` if any precede `cidx`.
+  step_l = if cidx > 0 {
+    match slice_radix_chunk(heap, items.slice(0, cidx), cur_shift, cidx * sub_cap) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, lc) -> (h1, st with { lparts = st.lparts.push(lc) }),
+    }
+  } else { (heap, st) };
+  match step_l {
+    #rtErr(e) -> #rtErr(e),
+    (h1, st1) -> if cidx + 1 < n_items {
+      // Peel right suffix children `cidx+1..n_items` if any follow `cidx`.
+      rlen = cur_len - (cidx + 1) * sub_cap;
+      match slice_radix_chunk(h1, items.slice(cidx + 1, n_items), cur_shift, rlen) {
+        #rtErr(e) -> #rtErr(e),
+        (h2, rc) -> (h2, st1 with { rparts_rev = st1.rparts_rev.push(rc) }),
+      }
+    } else { (h1, st1) },
+  }
+}
+
+/// Splits a leaf element slice [items] at [cur_pos] and appends both halves to [st].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Leaf element slice (`1 <= cur_pos < cur_len`).
+/// - [cur_pos]: Split offset within [items].
+/// - [cur_len]: Total leaf length.
+/// - [st]: Running [SplitCursor].
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_cursor)`, or [#rtErr].
+local split_leaf_into_cursor(heap: RtHeap, items: [Word], cur_pos: int, cur_len: int, st: SplitCursor) -> (
+  RtHeap,
+  SplitCursor,
+)
+  | RtError = match heap_alloc_pvec_node_retaining(heap, items.slice(0, cur_pos)) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, ll) -> {
+    lp = ChunkPayload(node: ll, len: cur_pos, shift: 0);
+    match heap_alloc_pvec_node_retaining(h1, items.slice(cur_pos, items.len)) {
+      #rtErr(e) -> #rtErr(e),
+      (h2, rl) -> {
+        rp = ChunkPayload(node: rl, len: cur_len - cur_pos, shift: 0);
+        (h2, SplitCursor(lparts: st.lparts.push(lp), rparts_rev: st.rparts_rev.push(rp)))
+      },
+    }
+  },
+};
+
+/// Splits an internal node slice [items] on an exact child boundary [cidx] into [st].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Internal node child words.
+/// - [cidx]: Exact child boundary index (`1 <= cidx < items.len`).
+/// - [cur_shift]: Bit shift of the internal node (`> 0`).
+/// - [cur_pos]: Element count strictly to the left of [cidx].
+/// - [cur_len]: Total element count in this subtree.
+/// - [st]: Running [SplitCursor].
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_cursor)`, or [#rtErr].
+local split_aligned_into_cursor(
+  heap: RtHeap,
+  items: [Word],
+  cidx: int,
+  cur_shift: int,
+  cur_pos: int,
+  cur_len: int,
+  st: SplitCursor,
+) -> (RtHeap, SplitCursor) | RtError = match slice_radix_chunk(
+  heap,
+  items.slice(0, cidx),
+  cur_shift,
+  cur_pos,
+) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, lc) -> match slice_radix_chunk(h1, items.slice(cidx, items.len), cur_shift, cur_len - cur_pos) {
+    #rtErr(e) -> #rtErr(e),
+    (h2, rc) -> (h2, SplitCursor(lparts: st.lparts.push(lc), rparts_rev: st.rparts_rev.push(rc))),
+  },
+};
+
+/// Wraps a non-empty child [slice] at [shift] into an owned [ChunkPayload].
+///
+/// Unwraps single-child slices directly with zero allocation (`shift - 5`) while retaining the single child;
+/// multi-child slices allocate a fresh retaining `PVecNode`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [slice]: Non-empty slice of child `PVecNode` words.
+/// - [shift]: Bit shift of the parent level (`>= 5`).
+/// - [len]: Exact total logical element count covered by [slice].
+///
+/// ## Returns
+/// Pair `(updated_heap, chunk_payload)`, or [#rtErr].
+local slice_radix_chunk(heap: RtHeap, slice: [Word], shift: int, len: int) -> (RtHeap, ChunkPayload)
+  | RtError = if slice.len == 1 {
+  sole = slice[0] else #outOfBounds -> word_unit();
+  h1 = heap_retain_live(heap, sole);
+  (h1, ChunkPayload(node: sole, len:, shift: shift - pvec_bits()))
+} else {
+  match heap_alloc_pvec_node_retaining(heap, slice) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, node) -> (h1, ChunkPayload(node:, len:, shift:)),
+  }
+};
+
+/// Assembles owned [lparts] (forward) and [rparts_rev] (reverse) into two balanced chunk trees.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [lparts]: Owned left-side chunks in left-to-right order.
+/// - [rparts_rev]: Owned right-side chunks in reversed (right-to-left) order.
+///
+/// ## Returns
+/// Triple `(updated_heap, left_tree, right_tree)`, or [#rtErr].
+local assemble_split_parts(heap: RtHeap, lparts: [ChunkPayload], rparts_rev: [ChunkPayload]) -> (
+  RtHeap,
+  Word,
+  Word,
+)
+  | RtError {
+  // Build left chunk tree left-to-right.
+  left_res = loop i {
+    initial .h = heap;
+    initial .l_tree = word_unit();
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while i < lparts.len && !has_err;
+    c = lparts[i] else #outOfBounds -> chunk_payload_empty();
+    match chunk_tree_join_owned(h, l_tree, c, word_unit()) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      (h2, next_l) -> {
+        h' = h2;
+        l_tree' = next_l;
+      },
+    };
+  };
+  if left_res.has_err { #rtErr(left_res.err) } else {
+    // Build right chunk tree by unwinding `rparts_rev` from back to front.
+    right_res = loop {
+      initial .h = left_res.h;
+      initial idx = rparts_rev.len;
+      initial .r_tree = word_unit();
+      initial .has_err = false;
+      initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+      while idx > 0 && !has_err;
+      i = idx - 1;
+      c = rparts_rev[i] else #outOfBounds -> chunk_payload_empty();
+      match chunk_tree_join_owned(h, r_tree, c, word_unit()) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err' = e;
+        },
+        (h2, next_r) -> {
+          h' = h2;
+          r_tree' = next_r;
+          idx' = i;
+        },
+      };
+    };
+    if right_res.has_err then #rtErr(right_res.err) else (right_res.h, left_res.l_tree, right_res.r_tree)
+  }
+}

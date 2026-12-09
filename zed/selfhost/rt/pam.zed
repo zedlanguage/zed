@@ -1,0 +1,126 @@
+//! Mirrors: crates/zed-rt/src/pam.rs
+
+import rt.pam_monoid.{PamMonoid, monoid_size_only};
+
+import rt.pam_node.{alloc_node, node_ref, node_size, node_val_ref, release_opt};
+
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
+
+import rt.pam_types.{PamBudget, PamError, PamOrdFn, PamVal};
+
+/// Persistent weight-balanced (`WB(3, 2)`) augmented tree handle (`PamTree`).
+///
+/// ## Fields
+/// - [root]: Optional root node handle in `PamArena` (`-1` when empty).
+/// - [monoid]: Associative [PamMonoid] maintaining subtree summaries.
+struct PamTree { root: int, monoid: PamMonoid }
+
+/// Creates an empty [PamTree] configured with [monoid] and zero allocations.
+///
+/// ## Params
+/// - [monoid]: Associative [PamMonoid].
+///
+/// ## Returns
+/// Empty [PamTree].
+pam_tree_new(monoid: PamMonoid) -> PamTree = PamTree(root: opt_node_none(), monoid:);
+
+/// Creates an empty `SizeOnly` [PamTree] with zero allocations.
+///
+/// ## Returns
+/// Empty `SizeOnly` [PamTree].
+pam_tree_new_size_only() -> PamTree = pam_tree_new(monoid_size_only());
+
+/// Allocates a single-entry [PamTree] tracked against optional [budget].
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [monoid]: Active [PamMonoid].
+/// - [key]: Entry key.
+/// - [val]: Entry value.
+/// - [budget]: Optional [PamBudget].
+///
+/// ## Returns
+/// `(arena, budget, PamTree)` or `(arena, budget, PamError)`.
+pam_tree_singleton_budgeted(
+  arena: PamArena,
+  monoid: PamMonoid,
+  key: PamVal,
+  val: PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, PamTree | PamError) {
+  (a1, b1, res) = alloc_node(arena, monoid, key, val, opt_node_none(), opt_node_none(), budget);
+  match res { #pamErr(e) -> (a1, b1, #pamErr(e)), ptr -> (a1, b1, PamTree(root: ptr, monoid:)) }
+}
+
+/// Iteratively frees [tree], crediting every freed node to its true originating budget.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [tree]: Owned [PamTree] being dropped.
+///
+/// ## Returns
+/// Updated [PamArena].
+pam_tree_drop(arena: PamArena, tree: PamTree) -> PamArena = release_opt(arena, tree.root);
+
+/// Iteratively frees [tree] matching `PamTree::drop_budgeted`; credits each freed node's originating budget
+/// account and leaves unrelated [budget] untouched.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [tree]: Owned [PamTree].
+/// - [budget]: Caller-supplied [PamBudget] (never wrongly deducted).
+///
+/// ## Returns
+/// Updated `(arena, budget)` pair.
+pam_tree_drop_budgeted(arena: PamArena, tree: PamTree, budget: PamBudget) -> (PamArena, PamBudget) = (
+  release_opt(arena, tree.root),
+  budget,
+);
+
+/// Returns the number of entries stored in [tree] in $O(1)$.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+///
+/// ## Returns
+/// Exact entry count.
+pam_tree_len(arena: PamArena, tree: PamTree) -> int = node_size(arena, tree.root);
+
+/// Looks up [key] in [tree] under comparator [ord] in $O(\log n)$ with zero allocations.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+/// - [ord]: Key comparator.
+/// - [key]: Lookup key.
+///
+/// ## Returns
+/// Stored value, [#none], or [PamError].
+pam_tree_lookup_by(arena: PamArena, tree: PamTree, ord: PamOrdFn, key: PamVal) -> PamVal | #none | PamError {
+  res = loop {
+    initial cur = tree.root;
+    initial .found = opt_node_none();
+    initial .err: PamError | #none = #none;
+    while !opt_node_is_none(cur) && opt_node_is_none(found) && match err { #none -> true, _ -> false };
+    n = node_ref(arena, cur);
+    match ord(key, n.key) {
+      #pamErr(e) -> {
+        err' = #pamErr(e);
+      },
+      #eq -> {
+        found' = cur;
+      },
+      #lt -> {
+        cur' = n.left;
+      },
+      #gt -> {
+        cur' = n.right;
+      },
+    };
+  };
+  match res.err {
+    #pamErr(e) -> #pamErr(e),
+    #none -> if opt_node_is_none(res.found) then #none else node_val_ref(arena, res.found),
+  }
+}

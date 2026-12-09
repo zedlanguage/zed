@@ -1,0 +1,174 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/text_enc.rs
+
+import rt.codec_bin_core.{
+  BinCodecError,
+  bin_err_bad_encoding,
+  bin_err_budget_exceeded,
+  bin_err_invalid_config,
+  bin_err_truncated,
+  check_and_reserve,
+};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
+
+/// Converts a 4-bit nibble (`0..=15`) into its canonical lowercase ASCII hex byte.
+///
+/// ## Params
+/// - [nib]: Nibble (`0..=15`).
+///
+/// ## Returns
+/// ASCII byte (`'0'..'9'` or `'a'..'f'`).
+local hex_nibble_ascii(nib: int) -> int = if nib < 10 then 48 + nib else 87 + nib;
+
+/// Decodes an ASCII hex digit (`0-9`, `a-f`) or returns `-1` if invalid.
+///
+/// ## Params
+/// - [b]: Input byte.
+///
+/// ## Returns
+/// Nibble `0..=15`, or `-1`.
+local hex_val(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else {
+  -1
+};
+
+/// Encodes raw bytes [input] into canonical lowercase ASCII hex appended to [out].
+///
+/// ## Params
+/// - [input]: Raw byte array.
+/// - [out]: Destination byte buffer.
+///
+/// ## Returns
+/// Pair `(updated_out, hex_bytes_written)`.
+encode_hex(input: [int], out: [int]) -> ([int], int) {
+  res = loop i {
+    initial .acc = out;
+    while i < input.len;
+    b = bitAnd(input[i] else #outOfBounds -> 0, 255);
+    acc' = acc.push(hex_nibble_ascii(shr(b, 4))).push(hex_nibble_ascii(bitAnd(b, 15)));
+  }.acc;
+  (res, input.len * 2)
+}
+
+/// Chunk-invariant streaming hexadecimal decoder (`codec_bin::HexDecoder`).
+///
+/// ## Fields
+/// - [has_pending]: `true` when one high nibble awaits its low nibble.
+/// - [pending_nibble]: High nibble value (`0..=15`).
+/// - [pending_offset]: Base byte offset of the pending nibble.
+/// - [consumed]: Next unread byte offset in `B`.
+/// - [failed]: Sticky error latch.
+struct HexDecoder { has_pending: bool, pending_nibble: int, pending_offset: int, consumed: int, failed: bool }
+
+/// Creates a [HexDecoder] anchored at [base_offset].
+///
+/// ## Params
+/// - [base_offset]: Starting base offset in `B`.
+///
+/// ## Returns
+/// Fresh [HexDecoder].
+hex_decoder_new(base_offset: int) -> HexDecoder = HexDecoder(
+  has_pending: false,
+  pending_nibble: 0,
+  pending_offset: base_offset,
+  consumed: base_offset,
+  failed: false,
+);
+
+/// Finishes the stream, retaining a sticky error after an unmatched high nibble.
+hex_decoder_finish(d: HexDecoder) -> (HexDecoder, #ok | BinCodecError) = if d.failed {
+  (d, bin_err_bad_encoding(d.consumed, "hex", "decoder latched after prior error"))
+} else if d.has_pending {
+  (d with { has_pending = false, failed = true }, bin_err_truncated(d.pending_offset, "hex", 2, 1))
+} else { (d, #ok) };
+
+/// Appends the complete decoded prefix and carries partial input across chunk boundaries.
+hex_decoder_push_chunk(d: HexDecoder, chunk: [int], has_heap: bool, heap: RtHeap, out: [int]) -> (
+  HexDecoder,
+  [int],
+  #ok | BinCodecError,
+) {
+  if d.failed {
+    (d, out, bin_err_bad_encoding(d.consumed, "hex", "decoder latched after prior error"))
+  } else {
+    need = (chunk.len + (if d.has_pending then 1 else 0)) div 2;
+    match check_and_reserve(has_heap, heap, out.len, need, d.consumed, "hex") {
+      true -> {
+        st = loop i {
+          initial .cur = d;
+          initial .bytes = out;
+          initial .status: #ok | BinCodecError = #ok;
+          while i < chunk.len && !cur.failed;
+          byte = chunk[i] else #outOfBounds -> 0;
+          at = cur.consumed;
+          next = saturating_add_u64(at, 1);
+          nib = hex_val(byte);
+          if nib < 0 {
+            why = if byte >= 65
+              && byte <= 70 then "non-canonical uppercase hex digit" else "invalid hexadecimal byte";
+            status' = bin_err_bad_encoding(at, "hex", why);
+            cur' = cur with { consumed = next, failed = true };
+          } else if cur.has_pending {
+            bytes' = bytes.push(bitOr(shl(cur.pending_nibble, 4), nib));
+            cur' = cur with { consumed = next, has_pending = false };
+          } else {
+            cur' = cur with {
+              consumed = next,
+              has_pending = true,
+              pending_offset = at,
+              pending_nibble = nib,
+            };
+          };
+        };
+        (st.cur, st.bytes, st.status)
+      },
+      false -> (d with { failed = true }, out, bin_err_budget_exceeded(d.consumed, "hex", need)),
+      error -> (d with { failed = true }, out, error),
+    }
+  }
+}
+
+/// Decodes a complete buffer atomically, checking its encoded length before inspecting digits.
+decode_hex(input: [int], base: int, has_heap: bool, heap: RtHeap, out: [int]) -> ([int], int)
+  | BinCodecError {
+  tail = input.len mod 2;
+  if tail != 0 { bin_err_truncated(saturating_add_u64(base, input.len - tail), "hex", 2, tail) } else {
+    (_, buf, status) = hex_decoder_push_chunk(hex_decoder_new(base), input, has_heap, heap, out);
+    match status { #ok -> (buf, buf.len - out.len), error -> error }
+  }
+}
+
+/// Decodes into the supplied destination, preserving completed writes on the first error.
+decode_hex_into(input: [int], base: int, dst: [int]) -> ([int], #written(int) | BinCodecError) {
+  tail = input.len mod 2;
+  if tail != 0 {
+    (dst, bin_err_truncated(saturating_add_u64(base, input.len - tail), "hex", 2, tail))
+  } else if dst.len < input.len div 2 {
+    (dst, bin_err_invalid_config("hex", "destination slice too small for decoded hex bytes"))
+  } else {
+    st = loop i {
+      initial .out = dst;
+      initial .done: #written(int) | BinCodecError = #written(0);
+      while i < input.len div 2 && match done { #written(_) -> true, _ -> false };
+      pos = i * 2;
+      hi = input[pos] else #outOfBounds -> 0;
+      lo = input[pos + 1] else #outOfBounds -> 0;
+      h = hex_val(hi);
+      l = hex_val(lo);
+      if h < 0 || l < 0 {
+        bad = if h < 0 then hi else lo;
+        at = saturating_add_u64(base, if h < 0 then pos else pos + 1);
+        done' = bin_err_bad_encoding(
+          at,
+          "hex",
+          if bad >= 65 && bad <= 70 then "non-canonical uppercase hex digit" else "invalid hexadecimal byte",
+        );
+      } else {
+        out' = out.set(i, h * 16 + l) else #outOfBounds -> [];
+        done' = #written(i + 1);
+      };
+    };
+    (st.out, st.done)
+  }
+}

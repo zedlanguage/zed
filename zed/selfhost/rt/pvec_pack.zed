@@ -1,0 +1,140 @@
+//! Mirrors: crates/zed-rt/src/pvec_push.rs
+
+import rt.heap_coll.{PVecRootBody};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pvec_node.{
+  heap_alloc_pvec_node,
+  heap_alloc_pvec_node_retaining,
+  heap_alloc_pvec_root_raw,
+  pvec_bits,
+  pvec_branch,
+  pvec_tail_offset,
+};
+
+import rt.word.{Word, word_unit};
+
+/// Packs a sequence of owned leaf nodes [leaves] bottom-up into a balanced radix-32 trie and wraps
+/// `(root, tail, total)` in an `ObjTag::PVecRoot`.
+///
+/// Consumes ownership of all words in [leaves] and [tail] on success; returns [#rtErr] if any intermediate
+/// parent or root allocation exceeds the heap memory limit.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [leaves]: Owned full 32-element leaf nodes forming the trie body (`0` or more).
+/// - [tail]: Owned trailing leaf buffer (`1..=32` elements).
+/// - [total]: Total logical element count across [leaves] and [tail].
+///
+/// ## Returns
+/// Pair `(updated_heap, pvec_root_word)`, or [#rtErr].
+pvec_pack_levels(heap: RtHeap, leaves: [Word], tail: Word, total: int) -> (RtHeap, Word) | RtError {
+  // Collapse `level` by factors of 32 until at most one trie root remains.
+  packed = loop {
+    initial .h = heap;
+    initial .level: [Word] = leaves;
+    initial .shift = 0;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while level.len > 1 && !has_err;
+    step = pack_one_radix_level(h, level);
+    match step {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      (h2, next_level) -> {
+        h' = h2;
+        level' = next_level;
+        shift' = shift + pvec_bits();
+      },
+    };
+  };
+  if packed.has_err { #rtErr(packed.err) } else {
+    root = if packed.level.len > 0 { packed.level[0] else #outOfBounds -> word_unit() } else { word_unit() };
+    body = PVecRootBody(len: total, root:, tail:, shift: packed.shift, pad: 0);
+    heap_alloc_pvec_root_raw(packed.h, body)
+  }
+}
+
+/// Groups one radix level [level] into 32-wide parent `PVecNode`s.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [level]: Owned child nodes at the current height (`level.len > 1`).
+///
+/// ## Returns
+/// Pair `(updated_heap, parent_nodes)`, or [#rtErr].
+local pack_one_radix_level(heap: RtHeap, level: [Word]) -> (RtHeap, [Word]) | RtError {
+  br = pvec_branch();
+  st = loop {
+    initial .h = heap;
+    initial pos = 0;
+    initial .next: [Word] = [];
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while pos < level.len && !has_err;
+    end = if pos + br < level.len then pos + br else level.len;
+    chunk = level.slice(pos, end);
+    match heap_alloc_pvec_node(h, chunk) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      (h2, parent) -> {
+        h' = h2;
+        next' = next.push(parent);
+        pos' = end;
+      },
+    };
+  };
+  if st.has_err then #rtErr(st.err) else (st.h, st.next)
+}
+
+/// Builds a persistent radix-32 vector from non-empty [items] in `O(N)` time, retaining every heap word in
+/// [items].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Non-empty slice of validated live [Word] elements.
+///
+/// ## Returns
+/// Pair `(updated_heap, pvec_root_word)`, or [#rtErr].
+pvec_build_from_slice(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | RtError {
+  total = items.len;
+  tail_off = pvec_tail_offset(total);
+  br = pvec_branch();
+  // Pack full 32-element prefix chunks into trie leaves, retaining each element.
+  built = loop {
+    initial .h = heap;
+    initial pos = 0;
+    initial .leaves: [Word] = [];
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while pos < tail_off && !has_err;
+    end = pos + br;
+    chunk = items.slice(pos, end);
+    match heap_alloc_pvec_node_retaining(h, chunk) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      (h2, leaf) -> {
+        h' = h2;
+        leaves' = leaves.push(leaf);
+        pos' = end;
+      },
+    };
+  };
+  if built.has_err { #rtErr(built.err) } else {
+    // Pack the trailing `1..=32` elements into the tail buffer.
+    tail_slice = items.slice(tail_off, total);
+    match heap_alloc_pvec_node_retaining(built.h, tail_slice) {
+      #rtErr(e) -> #rtErr(e),
+      (h2, tail) -> pvec_pack_levels(h2, built.leaves, tail, total),
+    }
+  }
+}

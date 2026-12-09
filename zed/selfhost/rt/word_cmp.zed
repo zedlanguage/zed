@@ -1,0 +1,387 @@
+//! Mirrors: crates/zed-rt/src/word_cmp.rs
+
+import rt.bytes.{cmp_byte_slices, heap_bytes_slice_from_ptr};
+
+import rt.heap_coll.{slot_read_pmap_node, slot_read_range};
+
+import rt.heap_raw.{RtHeap, heap_slot_at_known_address};
+
+import rt.heap_tags.{RtErr, RtError, obj_tag_closure, obj_tag_pset, obj_tag_tuple};
+
+import rt.interval_set.{heap_cmp_interval_sets};
+
+import rt.range.{cmp_range_bodies};
+
+import rt.word.{Word, word_as_atom, word_as_f64_bits, word_as_int, word_raw_eq, word_unit};
+
+import rt.word_atoms.{Ord, cmp_int};
+
+import rt.word_cmp_key.{
+  PtrSet,
+  heap_validate_orderable_key,
+  heap_validate_orderable_key_into,
+  norm_ptr_pair_key,
+  ptr_set_contains,
+  ptr_set_insert,
+  ptr_set_new,
+  tag_rank,
+};
+
+import rt.word_cmp_leaf.{
+  CmpTask,
+  cmp_exact_ints,
+  cmp_ropes,
+  cmp_task_mark_equal,
+  cmp_task_words,
+  heap_push_left_spine,
+  inspect_heap_word,
+  seq_get_ptr,
+  seq_len_ptr,
+};
+
+import rt.word_f64.{f64_bits_total_cmp};
+
+/// Mutable state threaded through each iteration of the word-comparison worklist.
+///
+/// ## Fields
+/// - [work]: Remaining explicit comparison task stack.
+/// - [eq_memo]: Memoized structurally equal heap-pointer pairs.
+/// - [validated]: Heap addresses already verified closure-free.
+/// - [ord]: Decided [Ord] (stops loop once non-`#eq`).
+/// - [has_err]: `true` if a runtime error occurred.
+/// - [err_val]: Structured [RtErr] when [has_err] is `true`.
+struct CmpState {
+  work: [CmpTask],
+  eq_memo: PtrSet,
+  validated: PtrSet,
+  ord: Ord,
+  has_err: bool,
+  err_val: RtErr,
+}
+
+/// Returns a terminal [CmpState] recording an ordering decision [ord].
+///
+/// ## Params
+/// - [st]: Current [CmpState].
+/// - [ord]: Decided ordering.
+///
+/// ## Returns
+/// Updated terminal [CmpState].
+local finish_ord(st: CmpState, ord: Ord) -> CmpState = st with { work = [], ord = ord };
+
+/// Returns a terminal [CmpState] recording an error [err].
+///
+/// ## Params
+/// - [st]: Current [CmpState].
+/// - [err]: Structured [RtErr].
+///
+/// ## Returns
+/// Updated terminal [CmpState].
+local finish_err(st: CmpState, err: RtErr) -> CmpState = st with { work = [], has_err = true, err_val = err };
+
+/// Advances one step of a sequence comparison task (`kind == 2`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [st]: Current [CmpState].
+/// - [rest]: Remaining tasks after popping [task].
+/// - [task]: Active sequence [CmpTask].
+///
+/// ## Returns
+/// Next [CmpState].
+local step_cmp_seq(heap: RtHeap, st: CmpState, rest: [CmpTask], task: CmpTask) -> CmpState = if task.idx
+  >= task.len_a
+  || task.idx >= task.len_b { finish_ord(st, cmp_int(task.len_a, task.len_b)) } else {
+  match seq_get_ptr(heap, task.a, task.idx) {
+    #rtErr(e) -> finish_err(st, e),
+    va -> match seq_get_ptr(heap, task.b, task.idx) {
+      #rtErr(e) -> finish_err(st, e),
+      vb -> st with { work = rest.push(task with { idx = task.idx + 1 }).push(cmp_task_words(va, vb)) },
+    },
+  }
+};
+
+/// Advances one step of a record comparison task (`kind == 3`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [st]: Current [CmpState].
+/// - [rest]: Remaining tasks after popping [task].
+/// - [task]: Active record [CmpTask].
+///
+/// ## Returns
+/// Next [CmpState]. Backing addresses here have the raw-pointer precondition of `word_cmp.rs:404`.
+local step_cmp_rec(heap: RtHeap, st: CmpState, rest: [CmpTask], task: CmpTask) -> CmpState = if task.idx
+  >= task.len_a
+  || task.idx >= task.len_b { finish_ord(st, cmp_int(task.len_a, task.len_b)) } else {
+  sa = heap_slot_at_known_address(heap, task.a);
+  sb = heap_slot_at_known_address(heap, task.b);
+  ka = sa.ints[task.idx] else #outOfBounds -> 0;
+  kb = sb.ints[task.idx] else #outOfBounds -> 0;
+  if ka != kb { finish_ord(st, cmp_int(ka, kb)) } else {
+    va = sa.words[task.idx] else #outOfBounds -> word_unit();
+    vb = sb.words[task.idx] else #outOfBounds -> word_unit();
+    st with { work = rest.push(task with { idx = task.idx + 1 }).push(cmp_task_words(va, vb)) }
+  }
+};
+
+/// Advances one step of a `PMap`/`PSet` AVL tree comparison task (`kind == 4`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [st]: Current [CmpState].
+/// - [rest]: Remaining tasks after popping [task].
+/// - [task]: Active tree [CmpTask].
+///
+/// ## Returns
+/// Next [CmpState]. Backing addresses here have the raw-pointer precondition of `word_cmp.rs:453`.
+local step_cmp_tree(heap: RtHeap, st: CmpState, rest: [CmpTask], task: CmpTask) -> CmpState = if task.sa.len
+  == 0
+  && task.sb.len == 0 { st with { work = rest } } else if task.sa.len == 0 {
+  finish_ord(st, #lt)
+} else if task.sb.len == 0 { finish_ord(st, #gt) } else {
+  (sa1_raw, na) = task.sa.pop() else #empty -> ([], 0);
+  (sb1_raw, nb) = task.sb.pop() else #empty -> ([], 0);
+  sa1: [int] = sa1_raw;
+  sb1: [int] = sb1_raw;
+  ba = slot_read_pmap_node(heap_slot_at_known_address(heap, na));
+  bb = slot_read_pmap_node(heap_slot_at_known_address(heap, nb));
+  sa2 = heap_push_left_spine(heap, ba.right, sa1);
+  sb2 = heap_push_left_spine(heap, bb.right, sb1);
+  w1 = rest.push(task with { sa = sa2, sb = sb2 });
+  w2 = if !(task.set_a && task.set_b) {
+    va = if task.set_a then ba.key else ba.val;
+    vb = if task.set_b then bb.key else bb.val;
+    w1.push(cmp_task_words(va, vb))
+  } else { w1 };
+  st with { work = w2.push(cmp_task_words(ba.key, bb.key)) }
+};
+
+/// Compares two words sharing rank `4` (bare atoms and atom-with-payload objects).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [st]: Current [CmpState].
+/// - [rest]: Remaining tasks.
+/// - [wa]: Left word.
+/// - [pa]: Left heap slot address (`0` if bare atom).
+/// - [wb]: Right word.
+/// - [pb]: Right heap slot address (`0` if bare atom).
+///
+/// ## Returns
+/// Next [CmpState]. Backing addresses here have the raw-pointer precondition of `word_cmp.rs:277`.
+local step_cmp_atom(
+  heap: RtHeap,
+  st: CmpState,
+  rest: [CmpTask],
+  wa: Word,
+  pa: int,
+  wb: Word,
+  pb: int,
+) -> CmpState {
+  ida = word_as_atom(wa) else #none -> heap_slot_at_known_address(heap, pa).hdr.len;
+  idb = word_as_atom(wb) else #none -> heap_slot_at_known_address(heap, pb).hdr.len;
+  if ida != idb { finish_ord(st, cmp_int(ida, idb)) } else if pa == 0 && pb == 0 {
+    st with { work = rest }
+  } else if pa == 0 { finish_ord(st, #lt) } else if pb == 0 { finish_ord(st, #gt) } else {
+    xa = heap_slot_at_known_address(heap, pa).words[0] else #outOfBounds -> word_unit();
+    xb = heap_slot_at_known_address(heap, pb).words[0] else #outOfBounds -> word_unit();
+    st with { work = rest.push(cmp_task_mark_equal(pa, pb)).push(cmp_task_words(xa, xb)) }
+  }
+}
+
+/// Schedules compound heap comparisons (`ra` in `7..=12`) for two same-rank heap words.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [st]: Current [CmpState].
+/// - [rest]: Remaining tasks.
+/// - [ra]: Shared canonical rank (`>= 7`).
+/// - [pa]: Left heap slot address.
+/// - [ta]: Left object tag.
+/// - [pb]: Right heap slot address.
+/// - [tb]: Right object tag.
+/// - [wa]: Left word.
+/// - [wb]: Right word.
+///
+/// ## Returns
+/// Next [CmpState]. Backing addresses here have the raw-pointer precondition of `word_cmp.rs:160`.
+local step_cmp_compound(
+  heap: RtHeap,
+  st: CmpState,
+  rest: [CmpTask],
+  ra: int,
+  pa: int,
+  ta: int,
+  pb: int,
+  tb: int,
+  wa: Word,
+  wb: Word,
+) -> CmpState = if ra == 7 || ra == 8 {
+  t_seq = CmpTask(
+    kind: 2,
+    wa: word_unit(),
+    wb: word_unit(),
+    a: pa,
+    b: pb,
+    idx: 0,
+    len_a: seq_len_ptr(heap, pa),
+    len_b: seq_len_ptr(heap, pb),
+    sa: [],
+    sb: [],
+    set_a: false,
+    set_b: false,
+  );
+  st with { work = rest.push(cmp_task_mark_equal(pa, pb)).push(t_seq) }
+} else if ra == 9 {
+  la = heap_slot_at_known_address(heap, pa).hdr.len;
+  lb = heap_slot_at_known_address(heap, pb).hdr.len;
+  t_rec = CmpTask(
+    kind: 3,
+    wa: word_unit(),
+    wb: word_unit(),
+    a: pa,
+    b: pb,
+    idx: 0,
+    len_a: la,
+    len_b: lb,
+    sa: [],
+    sb: [],
+    set_a: false,
+    set_b: false,
+  );
+  st with { work = rest.push(cmp_task_mark_equal(pa, pb)).push(t_rec) }
+} else if ra == 10 {
+  ra_w = heap_slot_at_known_address(heap, pa).words[0] else #outOfBounds -> word_unit();
+  rb_w = heap_slot_at_known_address(heap, pb).words[0] else #outOfBounds -> word_unit();
+  t_tree = CmpTask(
+    kind: 4,
+    wa: word_unit(),
+    wb: word_unit(),
+    a: 0,
+    b: 0,
+    idx: 0,
+    len_a: 0,
+    len_b: 0,
+    sa: heap_push_left_spine(heap, ra_w, []),
+    sb: heap_push_left_spine(heap, rb_w, []),
+    set_a: ta == obj_tag_pset(),
+    set_b: tb == obj_tag_pset(),
+  );
+  st with { work = rest.push(cmp_task_mark_equal(pa, pb)).push(t_tree) }
+} else if ra == 11 { finish_ord(st, heap_cmp_interval_sets(heap, pa, pb)) } else if ra == 12 {
+  rba = slot_read_range(heap_slot_at_known_address(heap, pa));
+  rbb = slot_read_range(heap_slot_at_known_address(heap, pb));
+  finish_ord(st, cmp_range_bodies(rba, rbb))
+} else { finish_ord(st, cmp_int(wa.payload, wb.payload)) };
+
+/// Dispatches comparison for a single `Words(wa, wb)` task (`kind == 0`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [st]: Current [CmpState].
+/// - [rest]: Remaining tasks after popping.
+/// - [wa]: Left word.
+/// - [wb]: Right word.
+///
+/// ## Returns
+/// Next [CmpState].
+local step_cmp_words_pair(
+  heap: RtHeap,
+  st: CmpState,
+  rest: [CmpTask],
+  wa: Word,
+  wb: Word,
+) -> CmpState = if word_raw_eq(wa, wb) {
+  match heap_validate_orderable_key_into(heap, wa, st.validated) {
+    #rtErr(e) -> finish_err(st, e),
+    v2 -> st with { work = rest, validated = v2 },
+  }
+} else {
+  match inspect_heap_word(heap, wa) {
+    #rtErr(e) -> finish_err(st, e),
+    (pa, ta) -> match inspect_heap_word(heap, wb) {
+      #rtErr(e) -> finish_err(st, e),
+      (pb, tb) -> if ta == obj_tag_closure() || tb == obj_tag_closure() {
+        finish_err(st, RtErr(kind: 2, a: obj_tag_tuple(), b: obj_tag_closure(), msg: ""))
+      } else {
+        ra = tag_rank(wa, ta);
+        rb = tag_rank(wb, tb);
+        if ra != rb { finish_ord(st, cmp_int(ra, rb)) } else if pa > 0
+          && pb > 0
+          && ptr_set_contains(st.eq_memo, norm_ptr_pair_key(pa, pb)) { st with { work = rest } } else if ra
+          == 1 { finish_ord(st, cmp_int(wa.payload, wb.payload)) } else if ra == 2 {
+          finish_ord(st, cmp_exact_ints(heap, wa, pa, wb, pb))
+        } else if ra == 3 { finish_ord(st, f64_bits_total_cmp(wa.payload, wb.payload)) } else if ra == 4 {
+          step_cmp_atom(heap, st, rest, wa, pa, wb, pb)
+        } else if ra == 5 { finish_ord(st, cmp_ropes(heap, pa, pb)) } else if ra == 6 {
+          sa = heap_bytes_slice_from_ptr(heap, pa);
+          sb = heap_bytes_slice_from_ptr(heap, pb);
+          finish_ord(st, cmp_byte_slices(sa, sb))
+        } else { step_cmp_compound(heap, st, rest, ra, pa, ta, pb, tb, wa, wb) }
+      },
+    },
+  }
+};
+
+/// Executes the explicit `O(1)`-stack worklist loop comparing [a] and [b].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [a]: Left word.
+/// - [b]: Right word.
+///
+/// ## Returns
+/// Canonical [Ord], or [#rtErr].
+local cmp_words_worklist(heap: RtHeap, a: Word, b: Word) -> Ord | RtError {
+  init = CmpState(
+    work: [cmp_task_words(a, b)],
+    eq_memo: ptr_set_new(),
+    validated: ptr_set_new(),
+    ord: #eq,
+    has_err: false,
+    err_val: RtErr(kind: 0, a: 0, b: 0, msg: ""),
+  );
+  done = loop {
+    initial .st = init;
+    while st.work.len > 0 && st.ord == #eq && !st.has_err;
+    (rest_raw, task) = st.work.pop() else #empty -> ([], cmp_task_words(word_unit(), word_unit()));
+    rest: [CmpTask] = rest_raw;
+    st' = if task.kind == 1 {
+      (em2, _n) = ptr_set_insert(st.eq_memo, norm_ptr_pair_key(task.a, task.b));
+      st with { work = rest, eq_memo = em2 }
+    } else if task.kind == 2 { step_cmp_seq(heap, st, rest, task) } else if task.kind == 3 {
+      step_cmp_rec(heap, st, rest, task)
+    } else if task.kind == 4 { step_cmp_tree(heap, st, rest, task) } else {
+      step_cmp_words_pair(heap, st, rest, task.wa, task.wb)
+    };
+  }.st;
+  if done.has_err then #rtErr(done.err_val) else done.ord
+}
+
+/// Compares two live [Word] values under Zed's canonical structural total order.
+///
+/// Iterative (`O(1)` native stack) with zero-allocation fast paths for scalars and DAG equal-pair memoization
+/// for shared structures.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [a]: Left word.
+/// - [b]: Right word.
+///
+/// ## Returns
+/// Canonical [Ord], or [#rtErr] (`TagMismatch` if a closure is encountered).
+heap_cmp_words(heap: RtHeap, a: Word, b: Word) -> Ord | RtError = if word_raw_eq(a, b) {
+  match heap_validate_orderable_key(heap, a) { #rtErr(e) -> #rtErr(e), _ -> #eq }
+} else {
+  match word_as_int(a) {
+    #none -> match word_as_f64_bits(a) {
+      #none -> cmp_words_worklist(heap, a, b),
+      fa -> match word_as_f64_bits(b) {
+        #none -> cmp_words_worklist(heap, a, b),
+        fb -> f64_bits_total_cmp(fa, fb),
+      },
+    },
+    ia -> match word_as_int(b) { #none -> cmp_words_worklist(heap, a, b), ib -> cmp_int(ia, ib) },
+  }
+};

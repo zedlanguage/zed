@@ -1,0 +1,33 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_dec_rc, heap_live_objects, heap_new};
+
+import rt.pvec.{heap_pvec_to_vec};
+
+import rt.rope.{heap_alloc_rope_str};
+
+import rt.rope_text.{heap_rope_codepoints, heap_rope_trim};
+
+/// Trims a rope, decodes its scalar values and releases each intermediate object.
+probe_rope_text(text: Utf8String) -> [int] = match heap_alloc_rope_str(heap_new(), text) {
+  #rtErr(e) -> [-1, e.kind],
+  (a, input) -> match heap_rope_trim(a, input) {
+    #rtErr(e) -> [-2, e.kind],
+    (b, trimmed) -> match heap_rope_codepoints(b, trimmed) {
+      #rtErr(e) -> [-3, e.kind],
+      (c, items) -> match heap_pvec_to_vec(c, items) {
+        #rtErr(e) -> [-4, e.kind],
+        vals -> match heap_dec_rc(c, items) {
+          #rtErr(e) -> [-5, e.kind],
+          d -> match heap_dec_rc(d, trimmed) {
+            #rtErr(e) -> [-6, e.kind],
+            f -> match heap_dec_rc(f, input) {
+              #rtErr(e) -> [-7, e.kind],
+              g -> for v in vals { v.payload }.push(heap_live_objects(g)),
+            },
+          },
+        },
+      },
+    },
+  },
+};

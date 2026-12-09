@@ -1,0 +1,319 @@
+//! Mirrors: crates/zed-rt/src/rope.rs
+
+import rt.heap.{heap_retain_live};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtError};
+
+import rt.rope_balance.{heap_rope_join_owned};
+
+import rt.rope_carry.{
+  heap_rope_coalesce_leaves,
+  heap_rope_try_append_carry_leaf,
+  heap_rope_try_append_tail_leaf,
+};
+
+import rt.rope_utf8.{
+  alloc_rope_leaf_bytes,
+  heap_rope_meta,
+  heap_rope_node,
+  rope_leaf_coalesce_bytes,
+  rope_max_leaf_bytes,
+  utf8_bytes_to_string,
+  utf8_string_to_bytes,
+};
+
+import rt.word.{Word, word_unit};
+
+import span.utf8.{is_utf8_cont_byte};
+
+/// Folds a non-empty bottom level of owned rope leaves pairwise into a balanced AVL tree.
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::fold_rope_chunks_balanced` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [init_level]: Initial owned leaf words (left-to-right).
+///
+/// ## Returns
+/// Pair `(updated_heap, root_word)`, or [#rtErr].
+local fold_rope_chunks_balanced(heap: RtHeap, init_level: [Word]) -> (RtHeap, Word) | RtError {
+  st = loop {
+    initial .h = heap;
+    initial .level = init_level;
+    initial .err: RtError | #none = #none;
+    initial failed = false;
+    while level.len > 1 && !failed;
+    // Combine adjacent pairs `(level[2k], level[2k+1])` into the next tree level.
+    pass = loop {
+      initial idx = 0;
+      initial .ph = h;
+      initial .next: [Word] = [];
+      initial .perr: RtError | #none = #none;
+      initial pfail = false;
+      while idx < level.len && !pfail;
+      left = level[idx] else #outOfBounds -> word_unit();
+      if idx + 1 < level.len {
+        right = level[idx + 1] else #outOfBounds -> word_unit();
+        match heap_rope_join_owned(ph, left, right) {
+          #rtErr(e) -> {
+            perr' = #rtErr(e);
+            pfail' = true;
+          },
+          (ph1, joined) -> {
+            ph' = ph1;
+            next' = next.push(joined);
+            idx' = idx + 2;
+          },
+        };
+      } else {
+        next' = next.push(left);
+        idx' = idx + 1;
+      };
+    };
+    match pass.perr {
+      #rtErr(e) -> {
+        err' = #rtErr(e);
+        failed' = true;
+      },
+      #none -> {
+        h' = pass.ph;
+        level' = pass.next;
+      },
+    };
+  };
+  match st.err { #rtErr(e) -> #rtErr(e), #none -> (st.h, st.level[0] else #outOfBounds -> word_unit()) }
+}
+
+/// Allocates a balanced immutable UTF-8 rope from already-validated UTF-8 [bytes].
+///
+/// Splits inputs longer than [rope_max_leaf_bytes] on UTF-8 character boundaries into leaves and folds them
+/// bottom-up via [fold_rope_chunks_balanced].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [bytes]: Valid UTF-8 byte array.
+///
+/// ## Returns
+/// Pair `(updated_heap, rope_word)`, or [#rtErr].
+heap_alloc_rope_bytes_unchecked(heap: RtHeap, bytes: [int]) -> (RtHeap, Word) | RtError = if bytes.len
+  <= rope_max_leaf_bytes() { alloc_rope_leaf_bytes(heap, bytes) } else {
+  chunks = loop {
+    initial .h = heap;
+    initial pos = 0;
+    initial .level: [Word] = [];
+    initial .err: RtError | #none = #none;
+    initial failed = false;
+    while pos < bytes.len && !failed;
+    raw_end = pos + rope_max_leaf_bytes();
+    capped = if raw_end < bytes.len then raw_end else bytes.len;
+    // Back up over any trailing UTF-8 continuation bytes (`0x80..=0xBF`) to a lead byte.
+    end = loop {
+      initial .e = capped;
+      while e > pos && e < bytes.len && is_utf8_cont_byte(bytes[e] else #outOfBounds -> 0);
+      e' = e - 1;
+    }.e;
+    match alloc_rope_leaf_bytes(h, bytes.slice(pos, end)) {
+      #rtErr(e) -> {
+        err' = #rtErr(e);
+        failed' = true;
+      },
+      (h1, leaf) -> {
+        h' = h1;
+        level' = level.push(leaf);
+        pos' = end;
+      },
+    };
+  };
+  match chunks.err { #rtErr(e) -> #rtErr(e), #none -> fold_rope_chunks_balanced(chunks.h, chunks.level) }
+};
+
+/// Allocates an immutable UTF-8 rope from [text], chunking strings larger than `MAX_ROPE_LEAF_BYTES` into an
+/// AVL-balanced tree.
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::alloc_rope_str` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [text]: Valid Zed `Utf8String`.
+///
+/// ## Returns
+/// Pair `(updated_heap, rope_word)`, or [#rtErr].
+heap_alloc_rope_str(heap: RtHeap, text: Utf8String) -> (RtHeap, Word)
+  | RtError = heap_alloc_rope_bytes_unchecked(heap, utf8_string_to_bytes(text));
+
+/// Returns the total UTF-8 byte length of a rope in `O(1)`.
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::rope_byte_len_inner` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Candidate rope word.
+///
+/// ## Returns
+/// Byte length, or [#rtErr].
+heap_rope_byte_len(heap: RtHeap, word: Word) -> int | RtError = match heap_rope_meta(heap, word) {
+  #rtErr(e) -> #rtErr(e),
+  meta -> meta.bytes,
+};
+
+/// Returns the total Unicode scalar (`char`) count of a rope in `O(1)`.
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::rope_char_len_inner` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Candidate rope word.
+///
+/// ## Returns
+/// Unicode scalar count, or [#rtErr].
+heap_rope_char_len(heap: RtHeap, word: Word) -> int | RtError = match heap_rope_meta(heap, word) {
+  #rtErr(e) -> #rtErr(e),
+  meta -> meta.chars,
+};
+
+/// Collects every non-empty leaf UTF-8 byte chunk left-to-right iteratively in `O(N)`.
+///
+/// Uses an explicit stack of `O(log N)` depth with zero recursion. Mirrors
+/// `crates/zed-rt/src/rope.rs::rope_for_each_chunk_dyn` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Rope word.
+///
+/// ## Returns
+/// Ordered array of non-empty leaf UTF-8 byte arrays, or [#rtErr].
+heap_rope_chunks_bytes(heap: RtHeap, word: Word) -> [[int]] | RtError = match heap_rope_meta(heap, word) {
+  #rtErr(e) -> #rtErr(e),
+  _meta -> loop {
+    initial stk: [Word] = [word];
+    initial .chunks: [[int]] = [];
+    while stk.len > 0;
+    (rest_raw, cur) = stk.pop() else #empty -> ([], word_unit());
+    rest: [Word] = rest_raw;
+    node = heap_rope_node(heap, cur);
+    if !node.is_concat {
+      stk' = rest;
+      chunks' = if node.bytes.len > 0 then chunks.push(node.bytes) else chunks;
+    } else {
+      // Push right child first so left child is popped and visited first.
+      stk' = rest.push(node.body.right).push(node.body.left);
+    };
+  }.chunks,
+};
+
+/// Collects every non-empty leaf chunk as a `Utf8String` left-to-right in `O(N)`.
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::rope_for_each_chunk_inner` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Rope word.
+///
+/// ## Returns
+/// Ordered array of non-empty leaf `Utf8String` chunks, or [#rtErr].
+heap_rope_for_each_chunk(heap: RtHeap, word: Word) -> [Utf8String] | RtError = match heap_rope_chunks_bytes(
+  heap,
+  word,
+) {
+  #rtErr(e) -> #rtErr(e),
+  bs_list -> loop i {
+    initial .out: [Utf8String] = [];
+    while i < bs_list.len;
+    chunk: [int] = bs_list[i] else #outOfBounds -> [];
+    out' = out.push(utf8_bytes_to_string(chunk));
+  }.out,
+};
+
+/// Materializes all UTF-8 bytes of a rope into one flat byte array iteratively in `O(N)`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Rope word.
+///
+/// ## Returns
+/// Flat UTF-8 byte array, or [#rtErr].
+heap_rope_to_utf8_bytes(heap: RtHeap, word: Word) -> [int] | RtError = match heap_rope_chunks_bytes(
+  heap,
+  word,
+) {
+  #rtErr(e) -> #rtErr(e),
+  chunks -> loop i {
+    initial .out: [int] = [];
+    while i < chunks.len;
+    c: [int] = chunks[i] else #outOfBounds -> [];
+    out' = out.concat(c);
+  }.out,
+};
+
+/// Materializes a rope into a contiguous Zed `Utf8String` iteratively in `O(N)`.
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::rope_to_string_inner` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Rope word.
+///
+/// ## Returns
+/// Exact `Utf8String`, or [#rtErr].
+heap_rope_to_string(heap: RtHeap, word: Word) -> Utf8String | RtError = match heap_rope_for_each_chunk(
+  heap,
+  word,
+) {
+  #rtErr(e) -> #rtErr(e),
+  chunks -> loop i {
+    initial .acc = "";
+    while i < chunks.len;
+    acc' = acc ++ (chunks[i] else #outOfBounds -> "");
+  }.acc,
+};
+
+/// Concatenates two borrowed ropes into a balanced immutable rope.
+///
+/// Runs in `O(1)` amortized time for leaf appends via leaf coalescing, root tail-leaf merging, and
+/// binary-carry appends, and `O(log N)` worst-case for arbitrary tree joins. Mirrors
+/// `crates/zed-rt/src/rope.rs::rope_concat_inner` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Borrowed left rope word.
+/// - [right]: Borrowed right rope word.
+///
+/// ## Returns
+/// Pair `(updated_heap, concat_rope_word)`, or [#rtErr].
+heap_rope_concat(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Word) | RtError = match heap_rope_meta(
+  heap,
+  left,
+) {
+  #rtErr(e) -> #rtErr(e),
+  ml -> match heap_rope_meta(heap, right) {
+    #rtErr(e) -> #rtErr(e),
+    mr -> if ml.bytes == 0 { (heap_retain_live(heap, right), right) } else if mr.bytes == 0 {
+      (heap_retain_live(heap, left), left)
+    } else if ml.height == 0 && mr.height == 0 && ml.bytes + mr.bytes <= rope_leaf_coalesce_bytes() {
+      heap_rope_coalesce_leaves(heap, left, right)
+    } else if mr.height == 0 {
+      // Right operand is a leaf: try O(1) tail coalescing, then binary-carry append.
+      match heap_rope_try_append_tail_leaf(heap, left, right, mr.bytes) {
+        #rtErr(e) -> #rtErr(e),
+        (h1, maybe_tail) -> match maybe_tail {
+          #none -> match heap_rope_try_append_carry_leaf(h1, left, right) {
+            #rtErr(e) -> #rtErr(e),
+            (h2, maybe_carry) -> match maybe_carry {
+              #none -> {
+                h3 = heap_retain_live(heap_retain_live(h2, left), right);
+                heap_rope_join_owned(h3, left, right)
+              },
+              carried -> (h2, carried),
+            },
+          },
+          merged -> (h1, merged),
+        },
+      }
+    } else {
+      h1 = heap_retain_live(heap_retain_live(heap, left), right);
+      heap_rope_join_owned(h1, left, right)
+    },
+  },
+};

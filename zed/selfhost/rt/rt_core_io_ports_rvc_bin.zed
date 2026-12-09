@@ -1,0 +1,104 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/scalar.rs
+
+import rt.codec_bin_core.{Endian};
+
+import rt.word_atoms.{i64_to_u64_bits, mask_u32, mask_u64};
+
+/// Appends [n] bytes of unsigned [val] to [out] in big- or little-endian order.
+///
+/// ## Params
+/// - [val]: Unsigned integer value.
+/// - [n]: Byte width (`1`, `2`, `4`, or `8`).
+/// - [endian]: Explicit byte order.
+/// - [out]: Output byte accumulator.
+///
+/// ## Returns
+/// Updated byte buffer.
+local push_uint_bytes(val: int, n: int, endian: Endian, out: [int]) -> [int] = loop i {
+  initial .acc = out;
+  while i < n;
+  raw_sh = match endian { #big -> (n - 1 - i) * 8, #little -> i * 8 };
+  sh = if raw_sh >= 0 then raw_sh else 0;
+  b = bitAnd(shr(val, sh), 255);
+  acc' = acc.push(b);
+}.acc;
+
+/// Encodes `u16` in explicit [endian] byte order into [out].
+///
+/// ## Params
+/// - [value]: Unsigned 16-bit integer.
+/// - [endian]: Explicit byte order.
+/// - [out]: Output buffer.
+///
+/// ## Returns
+/// Updated buffer.
+encode_u16(value: int, endian: Endian, out: [int]) -> [int] = push_uint_bytes(
+  bitAnd(value, 65535),
+  2,
+  endian,
+  out,
+);
+
+/// Encodes `i16` in explicit [endian] byte order into [out].
+///
+/// ## Params
+/// - [value]: Signed 16-bit integer.
+/// - [endian]: Explicit byte order.
+/// - [out]: Output buffer.
+///
+/// ## Returns
+/// Updated buffer.
+encode_i16(value: int, endian: Endian, out: [int]) -> [int] = push_uint_bytes(
+  bitAnd(value, 65535),
+  2,
+  endian,
+  out,
+);
+
+/// Encodes `u32` in explicit [endian] byte order into [out].
+///
+/// ## Params
+/// - [value]: Unsigned 32-bit integer.
+/// - [endian]: Explicit byte order.
+/// - [out]: Output buffer.
+///
+/// ## Returns
+/// Updated buffer.
+encode_u32(value: int, endian: Endian, out: [int]) -> [int] = push_uint_bytes(
+  mask_u32(value),
+  4,
+  endian,
+  out,
+);
+
+/// Encodes `u64` in explicit [endian] byte order into [out].
+///
+/// ## Params
+/// - [value]: Unsigned 64-bit integer.
+/// - [endian]: Explicit byte order.
+/// - [out]: Output buffer.
+///
+/// ## Returns
+/// Updated buffer.
+encode_u64(value: int, endian: Endian, out: [int]) -> [int] = push_uint_bytes(
+  mask_u64(value),
+  8,
+  endian,
+  out,
+);
+
+/// Encodes `i64` in explicit [endian] byte order into [out].
+///
+/// ## Params
+/// - [value]: Signed 64-bit integer.
+/// - [endian]: Explicit byte order.
+/// - [out]: Output buffer.
+///
+/// ## Returns
+/// Updated buffer.
+encode_i64(value: int, endian: Endian, out: [int]) -> [int] = push_uint_bytes(
+  i64_to_u64_bits(value),
+  8,
+  endian,
+  out,
+);

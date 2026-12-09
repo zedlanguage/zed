@@ -1,0 +1,42 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.port_policy_breaker.{
+  circuit_breaker_allow_request,
+  circuit_breaker_new,
+  circuit_breaker_record_failure,
+  circuit_breaker_record_success,
+};
+
+/// Replays an event script against a fresh circuit breaker.
+///
+/// ## Params
+/// - [th]: Consecutive failure threshold.
+/// - [dur]: Open duration in nanoseconds.
+/// - [ops]: Events: `0` allow, `1` record failure, `2` record success.
+/// - [ts]: Event times in nanoseconds, parallel to [ops].
+///
+/// ## Returns
+/// One code per event (`0` allowed, `1000000 + remaining` open, `-2` other error, `1` and `2` for recorded
+/// outcomes), or `[-9]` when the configuration is rejected.
+probe_breaker(th: int, dur: int, ops: [int], ts: [int]) -> [int] = match circuit_breaker_new(th, dur) {
+  #policyErr(_) -> [-9],
+  cb0 -> loop i {
+    initial .cb = cb0;
+    initial .out: [int] = [];
+    while i < ops.len;
+    op = ops[i] else #outOfBounds -> 0;
+    t = ts[i] else #outOfBounds -> 0;
+    // Apply one event and record its result code.
+    (cb2, code) = if op == 0 {
+      match circuit_breaker_allow_request(cb, t) {
+        #policyErr(#breakerOpen(rem)) -> (cb, 1000000 + rem),
+        #policyErr(_) -> (cb, -2),
+        c -> (c, 0),
+      }
+    } else if op == 1 { (circuit_breaker_record_failure(cb, t), 1) } else {
+      (circuit_breaker_record_success(cb), 2)
+    };
+    cb' = cb2;
+    out' = out.push(code);
+  }.out,
+};

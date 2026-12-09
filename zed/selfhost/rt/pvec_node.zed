@@ -1,0 +1,382 @@
+//! Mirrors: crates/zed-rt/src/pvec.rs
+
+import rt.heap.{heap_alloc_raw, heap_bump_reuse_count, heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{PVecRootBody, heap_expect_slot_tag, heap_is_unique_ptr, slot_read_pvec_root};
+
+import rt.heap_raw.{
+  RtHeap,
+  heap_opt_ptr,
+  heap_ptr_of,
+  heap_slot_at_known_address,
+  heap_slot_set,
+  heap_word_from_ptr,
+  rc_header_new,
+};
+
+import rt.heap_tags.{RtError, obj_tag_pvec_node, obj_tag_pvec_root};
+
+import rt.word.{Word, word_unit};
+
+/// Radix branching bit width (`5` bits = 32-way fanout per trie level).
+///
+/// ## Returns
+/// Non-negative shift constant `5`.
+pvec_bits() -> int[0..] = 5;
+
+/// Radix branching factor (`1 << 5 = 32` slots per `PVecNode`).
+///
+/// ## Returns
+/// Constant `32`.
+pvec_branch() -> int = 32;
+
+/// Bitmask selecting one 5-bit slot index within a 32-way `PVecNode` (`31`).
+///
+/// ## Returns
+/// Constant `31`.
+pvec_mask() -> int = 31;
+
+/// Maximum radix-32 trie depth (`8` levels covering up to `32^8 = 2^40` elements).
+///
+/// ## Returns
+/// Constant `8`.
+max_pvec_depth() -> int = 8;
+
+/// Mode flag stored in `PVecRootBody.pad` indicating a `WB(3, 2)` chunk-tree root (`1`).
+///
+/// ## Returns
+/// Constant `1`.
+pvec_mode_chunk_tree() -> int = 1;
+
+/// Validated `PVecRoot` mutation target carrying cached uniqueness and root body.
+///
+/// ## Fields
+/// - [old]: Original `PVecRoot` heap word being updated or consumed.
+/// - [addr]: Validated 1-based slot address of [old].
+/// - [body]: Decoded [PVecRootBody] snapshot prior to mutation.
+/// - [unique]: `true` iff [addr] has `refcount == 1` after retaining any incoming value.
+struct PVecTarget { old: Word, addr: int, body: PVecRootBody, unique: bool }
+
+/// Computes the starting index of the inline radix-32 `tail` buffer (always a multiple of 32).
+///
+/// Returns `0` for `len <= 32` and `((len - 1) >> 5) << 5` for `len > 32`.
+///
+/// ## Params
+/// - [len]: Total logical vector length (`len >= 0`).
+///
+/// ## Returns
+/// Index where the tail leaf buffer starts (`0 <= tail_off < len` when `len > 0`).
+pvec_tail_offset(len: int) -> int = if len <= pvec_branch() then 0 else shl(
+  shr(len - 1, pvec_bits()),
+  pvec_bits(),
+);
+
+/// Allocates a raw `ObjTag::PVecRoot` storing [body] with `refcount = 1`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [body]: Initial [PVecRootBody] payload `(len, root, tail, shift, pad)`.
+///
+/// ## Returns
+/// Pair `(updated_heap, root_word)`, or [#rtErr] on memory limit exhaustion.
+heap_alloc_pvec_root_raw(heap: RtHeap, body: PVecRootBody) -> (RtHeap, Word) | RtError {
+  // Fixed 48-byte PVecRoot payload stores [root, tail] in words and [len, shift, pad] in ints.
+  hdr = rc_header_new(obj_tag_pvec_root(), 0, 0, 0, 0, 0);
+  match heap_alloc_raw(heap, hdr, [body.root, body.tail], [], [body.len, body.shift, body.pad]) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+  }
+}
+
+/// Allocates an empty persistent vector (`len = 0`, standard radix-32 mode).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+///
+/// ## Returns
+/// Pair `(updated_heap, empty_pvec_word)`, or [#rtErr] on memory limit exhaustion.
+heap_alloc_pvec_empty(heap: RtHeap) -> (RtHeap, Word) | RtError = heap_alloc_pvec_root_raw(
+  heap,
+  PVecRootBody(len: 0, root: word_unit(), tail: word_unit(), shift: 0, pad: 0),
+);
+
+/// Allocates an `ObjTag::PVecNode` with capacity `32` (`pvec_branch()`) storing [items].
+///
+/// Ownership of every element in [items] is transferred by the caller (no extra retains).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Node slot words (`0 <= items.len <= 32`).
+///
+/// ## Returns
+/// Pair `(updated_heap, node_word)`, or [#rtErr] on memory limit exhaustion.
+heap_alloc_pvec_node(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | RtError {
+  // Every PVecNode reserves capacity 32 so in-place Perceus push can grow `hdr.len` up to 32.
+  hdr = rc_header_new(obj_tag_pvec_node(), 0, 0, items.len, pvec_branch(), 0);
+  match heap_alloc_raw(heap, hdr, items, [], []) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+  }
+}
+
+/// Allocates an `ObjTag::PVecNode` storing [items] and retains every element word in [items].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Validated live slot words to copy and retain (`0 <= items.len <= 32`).
+///
+/// ## Returns
+/// Pair `(updated_heap, node_word)`, or [#rtErr] on memory limit exhaustion.
+heap_alloc_pvec_node_retaining(heap: RtHeap, items: [Word]) -> (RtHeap, Word)
+  | RtError = match heap_alloc_pvec_node(heap, items) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, leaf) -> {
+    // Retain elements only after node allocation succeeds so OOM leaves refcounts untouched.
+    h2 = loop i {
+      initial .h = h1;
+      while i < items.len;
+      w = items[i] else #outOfBounds -> word_unit();
+      h' = heap_retain_live(h, w);
+    }.h;
+    (h2, leaf)
+  },
+};
+
+/// Validates [w] as a live `ObjTag::PVecRoot` and returns `(addr, body)`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Candidate `PVecRoot` word.
+///
+/// ## Returns
+/// Pair `(addr, PVecRootBody)`, or [#rtErr] (`NotHeapPtr`, `RefCount`, or `TagMismatch`).
+heap_pvec_root_body(heap: RtHeap, w: Word) -> (int, PVecRootBody) | RtError = match heap_ptr_of(w) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_expect_slot_tag(heap, addr, obj_tag_pvec_root()) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> (addr, slot_read_pvec_root(slot)),
+  },
+};
+
+/// Returns the logical element count `hdr.len` of a validated `PVecNode` slot at [addr].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address.
+///
+/// ## Returns
+/// Logical slot length (`0..=32`). Backing addresses here have the raw-pointer precondition of
+/// `heap_coll.rs:148`.
+pvec_node_len(heap: RtHeap, addr: int) -> int {
+  slot = heap_slot_at_known_address(heap, addr);
+  slot.hdr.len
+}
+
+/// Returns the allocated slot capacity `hdr.cap` of a validated `PVecNode` slot at [addr].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address.
+///
+/// ## Returns
+/// Allocated capacity (`32` for standard `PVecNode`s). Backing addresses here have the raw-pointer
+/// precondition of `heap_coll.rs:126`.
+pvec_node_cap(heap: RtHeap, addr: int) -> int {
+  slot = heap_slot_at_known_address(heap, addr);
+  slot.hdr.cap
+}
+
+/// Reads a single slot word at [idx] from a validated `PVecNode` or `Tuple` at [addr] in `O(1)`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address.
+/// - [idx]: 0-based word index (`0 <= idx < hdr.len`).
+///
+/// ## Returns
+/// Stored [Word], or `word_unit()` if out of bounds. Backing addresses here have the raw-pointer precondition
+/// of `pvec.rs:123`.
+pvec_node_word_at(heap: RtHeap, addr: int, idx: int) -> Word {
+  slot = heap_slot_at_known_address(heap, addr);
+  slot.words[idx] else #outOfBounds -> word_unit()
+}
+
+/// Returns the initialized `[0..hdr.len)` word slice of a validated `PVecNode` at [addr].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address.
+///
+/// ## Returns
+/// Active element/child words of length `hdr.len`. Backing addresses here have the raw-pointer precondition
+/// of `heap_coll.rs:148`.
+pvec_node_words(heap: RtHeap, addr: int) -> [Word] {
+  slot = heap_slot_at_known_address(heap, addr);
+  // Respect logical `hdr.len` when in-place pop shrank the node below `slot.words.len`.
+  if slot.hdr.len < slot.words.len then slot.words.slice(0, slot.hdr.len) else slot.words
+}
+
+/// Returns the initialized word slice of [node], or `[]` when [node] is `word_unit()`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [node]: `PVecNode` word or `word_unit()`.
+///
+/// ## Returns
+/// Active word array, or `[]` for scalar/unit.
+pvec_node_words_opt(heap: RtHeap, node: Word) -> [Word] {
+  addr = heap_opt_ptr(node);
+  if addr <= 0 then [] else pvec_node_words(heap, addr)
+}
+
+/// Writes [val] into word slot [idx] of heap object [addr] without `RC=2` fallback aliasing.
+///
+/// Overwrites in place when `idx < slot.words.len`, appends directly when `idx == slot.words.len`, and pads
+/// with `word_unit()` if a gap ever occurs.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address.
+/// - [idx]: 0-based word index.
+/// - [val]: Replacement [Word].
+///
+/// ## Returns
+/// Updated [RtHeap]. Backing addresses here have the raw-pointer precondition of `pvec.rs:213`.
+pvec_write_word_at(heap: RtHeap, addr: int, idx: int, val: Word) -> RtHeap {
+  slot = heap_slot_at_known_address(heap, addr);
+  wlen = slot.words.len;
+  next_words: [Word] = if idx >= 0 && idx < wlen {
+    // Move `slot.words` linearly into `.set` so Perceus mutates in place at RC=1.
+    slot.words.set(idx, val) else #outOfBounds -> []
+  } else if idx == wlen { slot.words.push(val) } else {
+    // Defensive pad when writing beyond current backing length.
+    padded = loop {
+      initial .ws = slot.words;
+      while ws.len < idx;
+      ws' = ws.push(word_unit());
+    }.ws;
+    padded.push(val)
+  };
+  heap_slot_set(heap, addr, slot with { words = next_words })
+}
+
+/// Replaces slot [slot_idx] of uniquely owned `PVecNode` [addr] with owned [val] in place.
+///
+/// Increments the Perceus reuse counter and releases the displaced previous word.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based address of a uniquely owned `PVecNode`.
+/// - [slot_idx]: 0-based slot index to replace.
+/// - [val]: Already-owned replacement [Word].
+///
+/// ## Returns
+/// Updated [RtHeap] with reuse counter incremented and old slot word released.
+pvec_replace_node_slot_in_place(heap: RtHeap, addr: int, slot_idx: int, val: Word) -> RtHeap {
+  prev = pvec_node_word_at(heap, addr, slot_idx);
+  h1 = pvec_write_word_at(heap, addr, slot_idx, val);
+  h2 = heap_bump_reuse_count(h1);
+  heap_release_live(h2, prev)
+}
+
+/// Clones `PVecNode` [src_addr], replacing [slot_idx] with owned [new_owned_child].
+///
+/// Transfers ownership of [new_owned_child] into the fresh node and retains every other copied sibling word
+/// only after allocation succeeds.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [src_addr]: 1-based address of source `PVecNode`.
+/// - [slot_idx]: 0-based slot index to substitute.
+/// - [new_owned_child]: Owned replacement word for [slot_idx].
+///
+/// ## Returns
+/// Pair `(updated_heap, fresh_node_word)`, or [#rtErr] on memory limit exhaustion.
+pvec_clone_node_with_slot(heap: RtHeap, src_addr: int, slot_idx: int, new_owned_child: Word) -> (RtHeap, Word)
+  | RtError {
+  src = pvec_node_words(heap, src_addr);
+  // Build the replacement word buffer first before allocating.
+  next_items = loop i {
+    initial .ws: [Word] = [];
+    while i < src.len;
+    item = if i == slot_idx then new_owned_child else (src[i] else #outOfBounds -> word_unit());
+    ws' = ws.push(item);
+  }.ws;
+  match heap_alloc_pvec_node(heap, next_items) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, fresh) -> {
+      // Retain every copied sibling slot other than `slot_idx` (which took ownership).
+      h2 = loop i {
+        initial .h = h1;
+        while i < src.len;
+        h' = if i == slot_idx { h } else { heap_retain_live(h, src[i] else #outOfBounds -> word_unit()) };
+      }.h;
+      (h2, fresh)
+    },
+  }
+}
+
+/// Clones `PVecNode` [src_addr] and appends owned [owned_val] at the end (`len + 1`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [src_addr]: 1-based address of source `PVecNode` (`len < 32`).
+/// - [owned_val]: Owned word appended at index `len`.
+///
+/// ## Returns
+/// Pair `(updated_heap, fresh_node_word)`, or [#rtErr] on memory limit exhaustion.
+pvec_clone_node_append(heap: RtHeap, src_addr: int, owned_val: Word) -> (RtHeap, Word) | RtError {
+  src = pvec_node_words(heap, src_addr);
+  next_items = src.push(owned_val);
+  match heap_alloc_pvec_node(heap, next_items) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, fresh) -> {
+      // Retain every copied existing word; `owned_val` ownership transferred directly.
+      h2 = loop i {
+        initial .h = h1;
+        while i < src.len;
+        h' = heap_retain_live(h, src[i] else #outOfBounds -> word_unit());
+      }.h;
+      (h2, fresh)
+    },
+  }
+}
+
+/// Clones the first [new_len] words of `PVecNode` [src_addr], retaining each copied word.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [src_addr]: 1-based address of source `PVecNode`.
+/// - [new_len]: Target prefix length (`0 <= new_len <= src.len`).
+///
+/// ## Returns
+/// Pair `(updated_heap, fresh_node_word)`, or [#rtErr] on memory limit exhaustion.
+pvec_clone_node_truncate(heap: RtHeap, src_addr: int, new_len: int) -> (RtHeap, Word) | RtError {
+  src = pvec_node_words(heap, src_addr).slice(0, new_len);
+  heap_alloc_pvec_node_retaining(heap, src)
+}
+
+/// Counts leading uniquely owned (`refcount == 1`) trie nodes along [path].
+///
+/// Returns `0` immediately when [root_unique] is `false`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [root_unique]: Whether the enclosing `PVecRoot` has `refcount == 1`.
+/// - [path]: Top-down array of 1-based `PVecNode` addresses along the descent spine.
+///
+/// ## Returns
+/// Length of the longest unique prefix (`0 <= count <= path.len`).
+pvec_unique_prefix(heap: RtHeap, root_unique: bool, path: [int]) -> int = if !root_unique { 0 } else {
+  loop i {
+    initial .count = 0;
+    initial stopped = false;
+    while i < path.len && !stopped;
+    addr = path[i] else #outOfBounds -> 0;
+    if heap_is_unique_ptr(heap, addr) {
+      count' = count + 1;
+    } else {
+      stopped' = true;
+    };
+  }.count
+};

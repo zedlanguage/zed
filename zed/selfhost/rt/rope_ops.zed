@@ -1,0 +1,96 @@
+//! Mirrors: crates/zed-rt/src/rope_ops.rs
+
+import rt.heap.{heap_retain_live};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtError};
+
+import rt.rope_split.{heap_rope_slice_bytes};
+
+import rt.rope_utf8.{RopeMeta, alloc_rope_leaf_bytes, heap_rope_meta, heap_rope_node, utf8_char_width};
+
+import rt.word.{Word};
+
+/// Descends a validated rope with known [meta] to map scalar offset [char_idx] to bytes.
+///
+/// Clamps `char_idx >= meta.chars` to `meta.bytes` and `char_idx <= 0` to `0`. Mirrors
+/// `crates/zed-rt/src/rope_ops.rs::rope_char_to_byte_offset_known` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Validated live rope word.
+/// - [meta]: Pre-fetched [RopeMeta] of [word].
+/// - [char_idx]: Unicode scalar offset.
+///
+/// ## Returns
+/// Exact UTF-8 byte offset inside [word].
+local rope_char_to_byte_offset_known(
+  heap: RtHeap,
+  word: Word,
+  meta: RopeMeta,
+  char_idx: int,
+) -> int = if char_idx <= 0 { 0 } else if char_idx >= meta.chars { meta.bytes } else {
+  loop {
+    initial cur = word;
+    initial rem = char_idx;
+    initial byte_acc = 0;
+    initial .out = 0;
+    initial done = false;
+    while !done;
+    node = heap_rope_node(heap, cur);
+    if !node.is_concat {
+      // Scan forward `rem` UTF-8 scalars inside the leaf using leading-byte widths.
+      leaf_pos = loop {
+        initial seen = 0;
+        initial .pos = 0;
+        while seen < rem && pos < node.bytes.len;
+        lead = node.bytes[pos] else #outOfBounds -> 0;
+        pos' = pos + utf8_char_width(lead);
+        seen' = seen + 1;
+      }.pos;
+      out' = byte_acc + leaf_pos;
+      done' = true;
+    } else if rem < node.body.left_chars {
+      cur' = node.body.left;
+    } else {
+      byte_acc' = byte_acc + node.body.left_bytes;
+      rem' = rem - node.body.left_chars;
+      cur' = node.body.right;
+    };
+  }.out
+};
+
+/// Extracts the clamped codepoint-indexed sub-rope `word[start_char..end_char)` in `O(log N)`.
+///
+/// Clamps both bounds to `[0, char_len]` with `hi = max(lo, hi)`. Returns a retained zero-copy handle when
+/// `[lo, hi) == [0, total)` and an empty leaf when `lo == hi`. Mirrors
+/// `crates/zed-rt/src/rope_ops.rs::rope_slice_chars_inner` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [word]: Borrowed rope word.
+/// - [start_char]: Inclusive starting Unicode scalar offset.
+/// - [end_char]: Exclusive ending Unicode scalar offset.
+///
+/// ## Returns
+/// Pair `(updated_heap, sub_rope_word)`, or [#rtErr].
+heap_rope_slice_chars(heap: RtHeap, word: Word, start_char: int, end_char: int) -> (RtHeap, Word)
+  | RtError = match heap_rope_meta(heap, word) {
+  #rtErr(e) -> #rtErr(e),
+  meta -> {
+    total = meta.chars;
+    s0 = if start_char < 0 then 0 else start_char;
+    e0 = if end_char < 0 then 0 else end_char;
+    lo = if s0 < total then s0 else total;
+    hi_clamped = if e0 < total then e0 else total;
+    hi = if hi_clamped > lo then hi_clamped else lo;
+    if lo == hi { alloc_rope_leaf_bytes(heap, []) } else if lo == 0 && hi == total {
+      (heap_retain_live(heap, word), word)
+    } else {
+      b_start = rope_char_to_byte_offset_known(heap, word, meta, lo);
+      b_end = rope_char_to_byte_offset_known(heap, word, meta, hi);
+      heap_rope_slice_bytes(heap, word, b_start, b_end)
+    }
+  },
+};

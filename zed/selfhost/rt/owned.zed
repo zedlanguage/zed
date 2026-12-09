@@ -1,0 +1,63 @@
+//! Mirrors: crates/zed-rt/src/owned.rs
+
+import rt.bytes.{heap_alloc_bytes};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtError};
+
+import rt.objects.{heap_alloc_array};
+
+import rt.owned_core.{OwnedWord, heap_collect_owned_slice, heap_wrap_allocated};
+
+import rt.range.{heap_alloc_range};
+
+/// Safely allocates a `BytesSlice` returning an owned linear handle.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [data]: Raw bytes (`0..=255`).
+///
+/// ## Returns
+/// Pair `(updated_heap, OwnedWord)`, or [#rtErr].
+heap_alloc_bytes_owned(heap: RtHeap, data: [int]) -> (RtHeap, OwnedWord) | RtError = match heap_alloc_bytes(
+  heap,
+  data,
+) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, w) -> (h1, heap_wrap_allocated(h1, w)),
+};
+
+/// Safely allocates a bounded integer `Range` returning an owned linear handle.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [start]: Start integer.
+/// - [end]: End integer.
+/// - [step]: Non-zero step.
+/// - [inclusive]: `true` for `start..=end`, `false` for `start..<end`.
+///
+/// ## Returns
+/// Pair `(updated_heap, OwnedWord)`, or [#rtErr].
+heap_alloc_range_owned(heap: RtHeap, start: int, end: int, step: int, inclusive: bool) -> (RtHeap, OwnedWord)
+  | RtError = match heap_alloc_range(heap, start, end, step, inclusive) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, w) -> (h1, heap_wrap_allocated(h1, w)),
+};
+
+/// Safely allocates an immutable flat `Array` after validating every item belongs to [heap].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Owned elements.
+///
+/// ## Returns
+/// Pair `(updated_heap, OwnedWord)`, or [#rtErr].
+heap_alloc_array_owned(heap: RtHeap, items: [OwnedWord]) -> (RtHeap, OwnedWord)
+  | RtError = match heap_collect_owned_slice(heap, items) {
+  #rtErr(e) -> #rtErr(e),
+  raw -> match heap_alloc_array(heap, raw) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, w) -> (h1, heap_wrap_allocated(h1, w)),
+  },
+};

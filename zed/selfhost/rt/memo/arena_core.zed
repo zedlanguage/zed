@@ -1,0 +1,311 @@
+//! Mirrors: crates/zed-rt/src/memo/arena.rs
+//!
+//! Standard-policy storage. The host must supply a physical overwrite barrier for secure teardown.
+
+import rt.heap_raw.{RtHeap};
+
+import rt.memo.{
+  FactAddr,
+  MemoEntryMeta,
+  MemoLimits,
+  MemoStats,
+  fact_addr_eq,
+  fact_addr_u64_prefix,
+  fact_addr_zero,
+  memo_stats_zero,
+};
+
+import rt.memo.error_promoted.{
+  MemoError,
+  memo_err_budget_exceeded,
+  memo_err_entry_limit,
+  memo_err_heap,
+  memo_err_heap_mismatch,
+};
+
+import rt.owned_core.{OwnedWord, heap_check_owned, owned_word_unit};
+
+import rt.word.{word_is_heap_ptr};
+
+import rt.word_atoms.{u32_max};
+
+/// Sentinel value marking an unoccupied open-addressed index slot (`u32::MAX`).
+///
+/// ## Returns
+/// Constant `4294967295`.
+arena_slot_empty() -> int = u32_max();
+
+/// Initial open-addressed bucket table capacity (`8`).
+///
+/// ## Returns
+/// Constant `8`.
+arena_min_table_cap() -> int = 8;
+
+/// Exact byte size of `MemoEntry` (`32 + 32 + 24 + 8 + 8 = 104` bytes) for budget parity.
+///
+/// ## Returns
+/// Exact per-entry byte size `104`.
+memo_entry_byte_size() -> int = 104;
+
+/// Dense insertion-ordered entry stored inside [MemoArena].
+///
+/// ## Fields
+/// - [fact_addr]: Content-addressed lookup key.
+/// - [value_digest]: Canonical BLAKE3 value digest.
+/// - [value]: Retained linear [OwnedWord].
+/// - [epoch]: Commit or last-verified epoch.
+/// - [last_accessed_epoch]: Most recent access epoch for eviction.
+struct MemoEntry {
+  fact_addr: FactAddr,
+  value_digest: FactAddr,
+  value: OwnedWord,
+  epoch: int,
+  last_accessed_epoch: int,
+}
+
+/// Creates a zeroed empty [MemoEntry] placeholder.
+///
+/// ## Returns
+/// Empty [MemoEntry].
+memo_entry_empty() -> MemoEntry = MemoEntry(
+  fact_addr: fact_addr_zero(),
+  value_digest: fact_addr_zero(),
+  value: owned_word_unit(),
+  epoch: 0,
+  last_accessed_epoch: 0,
+);
+
+/// Extracts immutable [MemoEntryMeta] from [entry].
+///
+/// ## Params
+/// - [entry]: Source [MemoEntry].
+///
+/// ## Returns
+/// [MemoEntryMeta] snapshot.
+memo_entry_meta(entry: MemoEntry) -> MemoEntryMeta = MemoEntryMeta(
+  fact_addr: entry.fact_addr,
+  value_digest: entry.value_digest,
+  epoch: entry.epoch,
+  last_accessed_epoch: entry.last_accessed_epoch,
+);
+
+/// Sequential `@memoizationArena` caching [OwnedWord] values keyed by [FactAddr].
+///
+/// ## Fields
+/// - [indices]: Power-of-two open-addressed index table (`arena_slot_empty()` = empty).
+/// - [entries]: Insertion-ordered dense [MemoEntry] slab.
+/// - [heap_id]: Bound [RtHeap] instance ID (`0` before first heap value).
+/// - [limits]: Configured entry and byte budget limits.
+/// - [policy]: Standard release policy.
+/// - [stats]: Deterministic operational counters.
+struct MemoArena {
+  indices: [int],
+  entries: [MemoEntry],
+  heap_id: int,
+  limits: MemoLimits,
+  policy: #standard,
+  stats: MemoStats,
+}
+
+/// Creates an empty [MemoArena] with explicit [limits] and [policy].
+///
+/// ## Params
+/// - [limits]: Entry and byte ceilings.
+/// - [policy]: Standard teardown policy accepted by this value-semantics arena.
+///
+/// ## Returns
+/// Fresh configured [MemoArena].
+memo_arena_with_config(limits: MemoLimits, policy: #standard) -> MemoArena = MemoArena(
+  indices: [],
+  entries: [],
+  heap_id: 0,
+  limits:,
+  policy:,
+  stats: memo_stats_zero(),
+);
+
+/// Computes exact projected slab bytes (`index_cap * 4 + entry_count * 104`).
+///
+/// ## Params
+/// - [index_cap]: Bucket table length.
+/// - [entry_count]: Entry slab length.
+///
+/// ## Returns
+/// Accounted slab byte count.
+memo_arena_projected_bytes(index_cap: int, entry_count: int) -> int = index_cap * 4
+  + entry_count * memo_entry_byte_size();
+
+/// Synchronizes `stats.entries`, `stats.capacity`, and `stats.bytes_used` on [arena].
+///
+/// ## Params
+/// - [arena]: Owned [MemoArena].
+///
+/// ## Returns
+/// Updated [MemoArena].
+memo_arena_sync_usage_stats(arena: MemoArena) -> MemoArena {
+  n = arena.entries.len;
+  cap = arena.indices.len;
+  arena with {
+    stats = arena.stats with { entries = n, capacity = cap, bytes_used = memo_arena_projected_bytes(cap, n) },
+  }
+}
+
+/// Validates that [arena] is either unbound (`heap_id == 0`) or bound to [heap].
+///
+/// ## Params
+/// - [arena]: Memoization arena.
+/// - [heap]: Target runtime heap.
+///
+/// ## Returns
+/// `true` on match, or [#memoErr] (`HeapMismatch`).
+memo_arena_check_heap_binding(arena: MemoArena, heap: RtHeap) -> bool | MemoError = if arena.heap_id != 0
+  && arena.heap_id != heap.heap_id { memo_err_heap_mismatch() } else { true };
+
+/// Validates both [value]'s provenance on [heap] and [arena]'s heap binding.
+///
+/// ## Params
+/// - [arena]: Memoization arena.
+/// - [heap]: Runtime heap.
+/// - [value]: Candidate [OwnedWord].
+///
+/// ## Returns
+/// `true` on success, or [#memoErr].
+memo_arena_check_value_heap(arena: MemoArena, heap: RtHeap, value: OwnedWord) -> bool
+  | MemoError = match heap_check_owned(heap, value) {
+  #rtErr(e) -> memo_err_heap(e),
+  _ -> memo_arena_check_heap_binding(arena, heap),
+};
+
+/// Lazily binds `arena.heap_id` to `heap.heap_id` when committing a heap pointer value.
+///
+/// ## Params
+/// - [arena]: Owned [MemoArena].
+/// - [heap]: Runtime heap.
+/// - [value]: Value being committed.
+///
+/// ## Returns
+/// Updated [MemoArena].
+memo_arena_commit_heap_binding(
+  arena: MemoArena,
+  heap: RtHeap,
+  value: OwnedWord,
+) -> MemoArena = if word_is_heap_ptr(value.word) && arena.heap_id == 0 {
+  arena with { heap_id = heap.heap_id }
+} else { arena };
+
+/// Probes `arena.indices` for [key], returning its dense entry index or `-1` if absent.
+///
+/// ## Params
+/// - [arena]: Memoization arena.
+/// - [key]: 256-bit [FactAddr].
+///
+/// ## Returns
+/// 0-based entry index, or `-1` when not present.
+memo_arena_find_entry_idx(arena: MemoArena, key: FactAddr) -> int = if arena.indices.len == 0 { -1 } else {
+  mask = arena.indices.len - 1;
+  empty = arena_slot_empty();
+  loop {
+    initial slot = bitAnd(fact_addr_u64_prefix(key), mask);
+    initial .found_idx = -1;
+    initial done = false;
+    while !done;
+    raw = arena.indices[slot] else #outOfBounds -> empty;
+    if raw == empty {
+      done' = true;
+    } else {
+      e = arena.entries[raw] else #outOfBounds -> memo_entry_empty();
+      if fact_addr_eq(e.fact_addr, key) {
+        found_idx' = raw;
+        done' = true;
+      } else {
+        slot' = bitAnd(slot + 1, mask);
+      };
+    };
+  }.found_idx
+};
+
+/// Rebuilds the index table from the surviving entries.
+///
+/// ## Params
+/// - [arena]: Owned [MemoArena].
+///
+/// ## Returns
+/// Updated [MemoArena] with compacted index table.
+memo_arena_rebuild_indices_in_place(arena: MemoArena) -> MemoArena {
+  cap = arena.indices.len;
+  if cap == 0 { arena } else {
+    empty = arena_slot_empty();
+    fresh = loop i {
+      initial .out: [int] = [];
+      while i < cap;
+      out' = out.push(empty);
+    }.out;
+    mask = cap - 1;
+    rebuilt = loop idx {
+      initial .tbl = fresh;
+      while idx < arena.entries.len;
+      e = arena.entries[idx] else #outOfBounds -> memo_entry_empty();
+      pos = loop {
+        initial .p = bitAnd(fact_addr_u64_prefix(e.fact_addr), mask);
+        while (tbl[p] else #outOfBounds -> empty) != empty;
+        p' = bitAnd(p + 1, mask);
+      }.p;
+      tbl' = tbl.set(pos, idx) else #outOfBounds -> [];
+    }.tbl;
+    arena with { indices = rebuilt }
+  }
+}
+
+/// Grows `arena.indices` to [target_cap] and rehashes all existing entries.
+///
+/// ## Params
+/// - [arena]: Owned [MemoArena].
+/// - [target_cap]: New power-of-two capacity.
+/// - [cur_cap]: Previous capacity (`> 0` increments `stats.resizes`).
+///
+/// ## Returns
+/// Updated [MemoArena].
+local grow_indices(arena: MemoArena, target_cap: int, cur_cap: int) -> MemoArena {
+  empty = arena_slot_empty();
+  next_tbl = loop i {
+    initial .out: [int] = [];
+    while i < target_cap;
+    out' = out.push(empty);
+  }.out;
+  mask = target_cap - 1;
+  rebuilt = loop idx {
+    initial .tbl = next_tbl;
+    while idx < arena.entries.len;
+    e = arena.entries[idx] else #outOfBounds -> memo_entry_empty();
+    pos = loop {
+      initial .p = bitAnd(fact_addr_u64_prefix(e.fact_addr), mask);
+      while (tbl[p] else #outOfBounds -> empty) != empty;
+      p' = bitAnd(p + 1, mask);
+    }.p;
+    tbl' = tbl.set(pos, idx) else #outOfBounds -> [];
+  }.tbl;
+  next_resizes = if cur_cap > 0 then arena.stats.resizes + 1 else arena.stats.resizes;
+  arena with { indices = rebuilt, stats = arena.stats with { resizes = next_resizes } }
+}
+
+/// Checks entry/byte budgets for one additional entry and grows `arena.indices` if load > 70%.
+///
+/// ## Params
+/// - [arena]: Owned [MemoArena].
+///
+/// ## Returns
+/// Ready [MemoArena], or [#memoErr].
+memo_arena_ensure_capacity_for_one(arena: MemoArena) -> MemoArena | MemoError {
+  next_entries = arena.entries.len + 1;
+  if arena.limits.has_max_entries && next_entries > arena.limits.max_entries {
+    memo_err_entry_limit(arena.limits.max_entries)
+  } else {
+    cur_cap = arena.indices.len;
+    need_grow = cur_cap == 0 || next_entries * 10 > cur_cap * 7;
+    target_cap = if !need_grow then cur_cap else if cur_cap == 0 then arena_min_table_cap() else cur_cap * 2;
+    req_bytes = memo_arena_projected_bytes(target_cap, next_entries);
+    if arena.limits.has_max_bytes && req_bytes > arena.limits.max_bytes {
+      memo_err_budget_exceeded(req_bytes, arena.limits.max_bytes)
+    } else if need_grow { grow_indices(arena, target_cap, cur_cap) } else { arena }
+  }
+}

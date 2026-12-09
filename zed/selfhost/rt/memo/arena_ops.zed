@@ -1,0 +1,93 @@
+//! Mirrors: crates/zed-rt/src/memo/arena_ops.rs
+
+import rt.heap_raw.{RtHeap};
+
+import rt.memo.arena_core.{
+  MemoArena,
+  MemoEntry,
+  memo_arena_check_heap_binding,
+  memo_arena_rebuild_indices_in_place,
+  memo_arena_sync_usage_stats,
+  memo_entry_empty,
+};
+
+import rt.memo.error_promoted.{MemoErr, empty_memo_err};
+
+import rt.owned_core.{heap_release_owned};
+
+/// Structured outcome of `evict_older_than` or `release_all` preserving partial progress.
+///
+/// ## Fields
+/// - [arena]: Updated [MemoArena] with valid rebuilt indices.
+/// - [heap]: Updated [RtHeap].
+/// - [ok]: `true` when all targeted entries reclaimed cleanly.
+/// - [count]: Count of reclaimed entries.
+/// - [err]: First [MemoErr] encountered when [ok] is `false`.
+struct ReclaimOutcome { arena: MemoArena, heap: RtHeap, ok: bool, count: int, err: MemoErr }
+
+/// Reclaims an owned memo value on its originating heap.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [entry]: Entry being reclaimed.
+///
+/// ## Returns
+/// Triple `(updated_heap, succeeded, err)`.
+local reclaim_entry_in_place(heap: RtHeap, entry: MemoEntry) -> (RtHeap, bool, MemoErr) {
+  match heap_release_owned(heap, entry.value) {
+    #releaseErr(re) -> (heap, false, MemoErr(kind: 6, requested_bytes: 0, limit_val: 0, heap_err: re.error)),
+    h1 -> (h1, true, empty_memo_err()),
+  }
+}
+
+/// Deterministic single-point `@memoizationArena` teardown reclaiming every retained `OwnedWord`.
+///
+/// ## Params
+/// - [arena]: Owned [MemoArena].
+/// - [heap]: Owned [RtHeap].
+///
+/// ## Returns
+/// [ReclaimOutcome].
+memo_arena_release_all(
+  arena: MemoArena,
+  heap: RtHeap,
+) -> ReclaimOutcome = match memo_arena_check_heap_binding(arena, heap) {
+  #memoErr(e) -> ReclaimOutcome(arena:, heap:, ok: false, count: 0, err: e),
+  _ -> {
+    st = loop i {
+      initial .h = heap;
+      initial .kept: [MemoEntry] = [];
+      initial .released = 0;
+      initial .has_err = false;
+      initial .err = empty_memo_err();
+      while i < arena.entries.len;
+      slot = arena.entries[i] else #outOfBounds -> memo_entry_empty();
+      if !has_err {
+        (h1, ok_r, er) = reclaim_entry_in_place(h, slot);
+        h' = h1;
+        if ok_r {
+          released' = released + 1;
+        } else {
+          has_err' = true;
+          err' = er;
+        };
+      } else {
+        kept' = kept.push(slot);
+      };
+    };
+    if st.has_err {
+      a_reb = memo_arena_rebuild_indices_in_place(arena with { entries = st.kept });
+      hid = if a_reb.entries.len == 0 then 0 else a_reb.heap_id;
+      ReclaimOutcome(
+        arena: memo_arena_sync_usage_stats(a_reb with { heap_id = hid }),
+        heap: st.h,
+        ok: false,
+        count: st.released,
+        err: st.err,
+      )
+    } else {
+      a_done = memo_arena_sync_usage_stats(arena with { indices = [], entries = [], heap_id = 0 });
+      ReclaimOutcome(arena: a_done, heap: st.h, ok: true, count: st.released, err: empty_memo_err())
+    }
+  },
+};

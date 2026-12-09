@@ -1,0 +1,314 @@
+//! Mirrors: crates/zed-rt/src/rope.rs
+
+import rt.heap.{heap_alloc_raw, heap_header};
+
+import rt.heap_coll.{RopeConcatBody, slot_read_concat};
+
+import rt.heap_raw.{
+  RtHeap,
+  heap_ptr_of,
+  heap_slot_at_known_address,
+  heap_slot_get,
+  heap_word_from_ptr,
+  len_to_u32,
+  rc_header_new,
+};
+
+import rt.heap_tags.{RtError, obj_tag_rope_concat, obj_tag_rope_leaf, rt_err_tag_mismatch};
+
+import rt.text_ws.{utf8_bytes};
+
+import rt.word.{Word, word_unit};
+
+import span.utf8.{is_utf8_cont_byte};
+
+/// Maximum byte length of a coalesced or tail `RopeLeaf` chunk (`512` bytes).
+///
+/// ## Returns
+/// Exact threshold `512` matching `LEAF_COALESCE_BYTES`.
+rope_leaf_coalesce_bytes() -> int = 512;
+
+/// Maximum byte length of any newly allocated `RopeLeaf` chunk (`1024` bytes).
+///
+/// Larger strings are chunked on UTF-8 boundaries into a balanced AVL rope so `heap_rope_char_at` and
+/// `heap_rope_split_byte` remain `O(log N)` worst-case.
+///
+/// ## Returns
+/// Exact threshold `1024` matching `MAX_ROPE_LEAF_BYTES`.
+rope_max_leaf_bytes() -> int = 1024;
+
+/// Maximum stack-resident spine depth for iterative AVL joins and binary-carry flushes.
+///
+/// ## Returns
+/// Exact bound `128` matching `MAX_ROPE_DEPTH`.
+rope_max_depth() -> int = 128;
+
+/// Cached `O(1)` height, byte length, and Unicode scalar count for any rope node.
+///
+/// ## Fields
+/// - [height]: AVL tree height (`0` for `RopeLeaf`, `>= 1` for `RopeConcat`).
+/// - [bytes]: Total UTF-8 byte length across the subtree.
+/// - [chars]: Total Unicode scalar (`char`) count across the subtree.
+struct RopeMeta { height: int, bytes: int, chars: int }
+
+/// Decoded view of a validated rope heap node (`RopeLeaf` or `RopeConcat`).
+///
+/// ## Fields
+/// - [is_concat]: `true` when this node is an internal `RopeConcat`, `false` for a leaf.
+/// - [bytes]: Leaf UTF-8 bytes when `[is_concat] == false`, otherwise empty.
+/// - [chars]: Leaf scalar count when `[is_concat] == false`, otherwise `0`.
+/// - [body]: Internal [RopeConcatBody] when `[is_concat] == true`.
+struct RopeNode { is_concat: bool, bytes: [int], chars: int, body: RopeConcatBody }
+
+/// Returns an empty [RopeConcatBody] placeholder used inside leaf [RopeNode] values.
+///
+/// ## Returns
+/// Zeroed [RopeConcatBody] with `word_unit()` children.
+local empty_concat_body() -> RopeConcatBody = RopeConcatBody(
+  left: word_unit(),
+  right: word_unit(),
+  left_bytes: 0,
+  total_bytes: 0,
+  left_chars: 0,
+  total_chars: 0,
+);
+
+/// Returns `true` iff [b] is a UTF-8 continuation byte (`0x80..=0xBF`).
+///
+/// ## Params
+/// - [b]: Byte value to inspect.
+///
+/// ## Returns
+/// `true` iff `b` lies in `[128, 191]`.
+local is_utf8_cont(b: int) -> bool = b >= 0 && b <= 255 && is_utf8_cont_byte(b);
+
+/// Returns the byte width (`1..=4`) of a valid UTF-8 sequence from its leading byte.
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::utf8_char_width` 1-to-1.
+///
+/// ## Params
+/// - [lead]: Leading UTF-8 byte (`0..=255`).
+///
+/// ## Returns
+/// Sequence width in `{1, 2, 3, 4}`.
+utf8_char_width(lead: int) -> int = if lead < 128 then 1 else if lead < 224 then 2 else if lead
+  < 240 then 3 else 4;
+
+/// Counts Unicode scalar values inside a valid UTF-8 byte array in `O(N)`.
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::count_utf8_chars` by counting all non-continuation bytes
+/// (`(b & 0xC0) != 0x80`).
+///
+/// ## Params
+/// - [bytes]: Valid UTF-8 byte array.
+///
+/// ## Returns
+/// Exact Unicode scalar count.
+count_utf8_chars(bytes: [int]) -> int = loop i {
+  initial .cnt = 0;
+  while i < bytes.len;
+  b = bytes[i] else #outOfBounds -> 0;
+  // Every leading UTF-8 byte has top two bits distinct from `10` (0x80).
+  cnt' = if !is_utf8_cont_byte(b) then cnt + 1 else cnt;
+}.cnt;
+
+/// Returns the valid RFC 3629 UTF-8 sequence width starting at [pos], or `0` if invalid.
+///
+/// Rejects overlong encodings, UTF-16 surrogates (`U+D800..=U+DFFF`), codepoints above `U+10FFFF`, truncated
+/// multi-byte sequences, and out-of-range byte integers.
+///
+/// ## Params
+/// - [bytes]: Candidate byte array.
+/// - [pos]: Starting byte index (`0 <= pos < bytes.len`).
+///
+/// ## Returns
+/// Valid byte width in `{1, 2, 3, 4}`, or `0` when the sequence at [pos] is ill-formed.
+local valid_utf8_seq_width(bytes: [int], pos: int) -> int {
+  n = bytes.len;
+  b0 = bytes[pos] else #outOfBounds -> -1;
+  if b0 >= 0 && b0 < 128 {
+    // Single-byte ASCII scalar `U+0000..=U+007F`.
+    1
+  } else if b0 >= 194 && b0 <= 223 {
+    // Two-byte scalar `U+0080..=U+07FF` (`0xC2..=0xDF`).
+    b1 = bytes[pos + 1] else #outOfBounds -> -1;
+    if pos + 1 < n && is_utf8_cont(b1) then 2 else 0
+  } else if b0 >= 224 && b0 <= 239 {
+    // Three-byte scalar `U+0800..=U+FFFF` excluding surrogates (`0xE0..=0xEF`).
+    b1 = bytes[pos + 1] else #outOfBounds -> -1;
+    b2 = bytes[pos + 2] else #outOfBounds -> -1;
+    b1_ok = if b0 == 224 { b1 >= 160 && b1 <= 191 } else if b0 == 237 { b1 >= 128 && b1 <= 159 } else {
+      is_utf8_cont(b1)
+    };
+    if pos + 2 < n && b1_ok && is_utf8_cont(b2) then 3 else 0
+  } else if b0 >= 240 && b0 <= 244 {
+    // Four-byte scalar `U+10000..=U+10FFFF` (`0xF0..=0xF4`).
+    b1 = bytes[pos + 1] else #outOfBounds -> -1;
+    b2 = bytes[pos + 2] else #outOfBounds -> -1;
+    b3 = bytes[pos + 3] else #outOfBounds -> -1;
+    b1_ok = if b0 == 240 { b1 >= 144 && b1 <= 191 } else if b0 == 244 { b1 >= 128 && b1 <= 143 } else {
+      is_utf8_cont(b1)
+    };
+    if pos + 3 < n && b1_ok && is_utf8_cont(b2) && is_utf8_cont(b3) then 4 else 0
+  } else { 0 }
+}
+
+/// Decodes one valid UTF-8 scalar codepoint starting at [pos] in [bytes].
+///
+/// ## Params
+/// - [bytes]: Valid UTF-8 byte array.
+/// - [pos]: Leading byte index.
+///
+/// ## Returns
+/// Decoded Unicode scalar integer, or [#none] if out of range or malformed.
+utf8_decode_scalar_at(bytes: [int], pos: int) -> int | #none {
+  w = valid_utf8_seq_width(bytes, pos);
+  if w == 1 { bytes[pos] else #outOfBounds -> 0 } else if w == 2 {
+    b0 = bytes[pos] else #outOfBounds -> 0;
+    b1 = bytes[pos + 1] else #outOfBounds -> 0;
+    bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63))
+  } else if w == 3 {
+    b0 = bytes[pos] else #outOfBounds -> 0;
+    b1 = bytes[pos + 1] else #outOfBounds -> 0;
+    b2 = bytes[pos + 2] else #outOfBounds -> 0;
+    bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)))
+  } else if w == 4 {
+    b0 = bytes[pos] else #outOfBounds -> 0;
+    b1 = bytes[pos + 1] else #outOfBounds -> 0;
+    b2 = bytes[pos + 2] else #outOfBounds -> 0;
+    b3 = bytes[pos + 3] else #outOfBounds -> 0;
+    hi = bitOr(shl(bitAnd(b0, 7), 18), shl(bitAnd(b1, 63), 12));
+    bitOr(hi, bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63)))
+  } else { #none }
+}
+
+/// Extracts the exact UTF-8 byte array of [text] in `O(N)`.
+///
+/// ## Params
+/// - [text]: Valid Zed `Utf8String`.
+///
+/// ## Returns
+/// Byte array (`0..=255` elements) matching `text.as_bytes()`.
+utf8_string_to_bytes(text: Utf8String) -> [int] = utf8_bytes(text);
+
+/// Materializes a valid UTF-8 byte array [bytes] into a Zed `Utf8String` in `O(N)`.
+///
+/// ## Params
+/// - [bytes]: Valid UTF-8 byte array.
+///
+/// ## Returns
+/// Exact `Utf8String` whose UTF-8 bytes equal [bytes].
+utf8_bytes_to_string(bytes: [int]) -> Utf8String = loop {
+  initial pos = 0;
+  initial .acc = "";
+  while pos < bytes.len;
+  w = valid_utf8_seq_width(bytes, pos);
+  if w == 0 {
+    pos' = bytes.len;
+  } else {
+    cp = match utf8_decode_scalar_at(bytes, pos) { #none -> 0, v -> v };
+    // Narrow scalar into static Unicode scalar domain for total `from_codepoint`.
+    piece = if cp >= 0 && cp <= 55295 { from_codepoint(cp) } else if cp >= 57344 && cp <= 1114111 {
+      from_codepoint(cp)
+    } else { "" };
+    acc' = acc ++ piece;
+    pos' = pos + w;
+  };
+}.acc;
+
+/// Reads validated `O(1)` [RopeMeta] from any live `RopeLeaf` or `RopeConcat` word.
+///
+/// Mirrors `crates/zed-rt/src/rope_balance.rs::rope_meta` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Candidate rope word.
+///
+/// ## Returns
+/// [RopeMeta] (`height`, `bytes`, `chars`), or [#rtErr] on non-pointer / tag mismatch.
+heap_rope_meta(heap: RtHeap, word: Word) -> RopeMeta | RtError = match heap_ptr_of(word) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_header(heap, word) {
+    #rtErr(e) -> #rtErr(e),
+    hdr -> if hdr.tag == obj_tag_rope_leaf() {
+      RopeMeta(height: 0, bytes: hdr.len, chars: hdr.reserved)
+    } else if hdr.tag == obj_tag_rope_concat() {
+      match heap_slot_get(heap, addr) {
+        #rtErr(e) -> #rtErr(e),
+        slot -> {
+          body = slot_read_concat(slot);
+          RopeMeta(height: hdr.aux, bytes: body.total_bytes, chars: body.total_chars)
+        },
+      }
+    } else { rt_err_tag_mismatch(obj_tag_rope_leaf(), hdr.tag) },
+  },
+};
+
+/// Reads [RopeMeta] for a word already validated as a live rope, defaulting to zeros.
+///
+/// Mirrors `crates/zed-rt/src/rope_balance.rs::rope_meta_valid` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Validated live rope word.
+///
+/// ## Returns
+/// [RopeMeta] of [word].
+rope_meta_valid(heap: RtHeap, word: Word) -> RopeMeta = match heap_rope_meta(heap, word) {
+  #rtErr(_) -> RopeMeta(height: 0, bytes: 0, chars: 0),
+  m -> m,
+};
+
+/// Inspects a validated rope word as either a `RopeLeaf` or `RopeConcat` [RopeNode].
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::rope_node` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Validated live rope word.
+///
+/// ## Returns
+/// Decoded [RopeNode]. Backing addresses here have the raw-pointer precondition of `rope.rs:103`.
+heap_rope_node(heap: RtHeap, word: Word) -> RopeNode = match heap_ptr_of(word) {
+  #rtErr(_) -> RopeNode(is_concat: false, bytes: [], chars: 0, body: empty_concat_body()),
+  addr -> match heap_header(heap, word) {
+    #rtErr(_) -> RopeNode(is_concat: false, bytes: [], chars: 0, body: empty_concat_body()),
+    hdr -> {
+      slot = heap_slot_at_known_address(heap, addr);
+      if hdr.tag == obj_tag_rope_concat() {
+        RopeNode(is_concat: true, bytes: [], chars: 0, body: slot_read_concat(slot))
+      } else {
+        RopeNode(
+          is_concat: false,
+          bytes: slot.bytes.slice(0, hdr.len),
+          chars: hdr.reserved,
+          body: empty_concat_body(),
+        )
+      }
+    },
+  },
+};
+
+/// Allocates a single `ObjTag::RopeLeaf` storing already-validated UTF-8 [bytes].
+///
+/// Mirrors `crates/zed-rt/src/rope.rs::alloc_rope_leaf_str` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [bytes]: Valid UTF-8 byte array (`len <= rope_max_leaf_bytes()`).
+///
+/// ## Returns
+/// Pair `(updated_heap, leaf_word)`, or [#rtErr].
+alloc_rope_leaf_bytes(heap: RtHeap, bytes: [int]) -> (RtHeap, Word) | RtError = match len_to_u32(bytes.len) {
+  #rtErr(e) -> #rtErr(e),
+  len_u32 -> match len_to_u32(count_utf8_chars(bytes)) {
+    #rtErr(e) -> #rtErr(e),
+    chars_u32 -> {
+      hdr = rc_header_new(obj_tag_rope_leaf(), 0, 0, len_u32, len_u32, chars_u32);
+      match heap_alloc_raw(heap, hdr, [], bytes, []) {
+        #rtErr(e) -> #rtErr(e),
+        (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+      }
+    },
+  },
+};

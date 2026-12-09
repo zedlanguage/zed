@@ -1,0 +1,445 @@
+//! Mirrors: crates/zed-rt/src/interval_set.rs
+
+import rt.heap.{heap_alloc_raw};
+
+import rt.heap_coll.{RtInterval, heap_expect_slot_tag, heap_write_interval_set, slot_read_interval_set};
+
+import rt.heap_raw.{
+  RtHeap,
+  heap_ptr_of,
+  heap_slot_at_known_address,
+  heap_word_from_ptr,
+  len_to_u32,
+  rc_header_new,
+};
+
+import rt.heap_tags.{RtError, obj_tag_interval_set};
+
+import rt.word.{Word};
+
+import rt.word_atoms.{Ord, cmp_int, i64_max};
+
+/// Maximum disjoint interval count searched linearly before `O(log K)` binary search (`4`).
+///
+/// ## Returns
+/// Constant `4`.
+rt_interval_linear_limit() -> int = 4;
+
+/// Creates a closed interval `[lo, hi]`, returning [#none] when `lo > hi`.
+///
+/// ## Params
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// Valid [RtInterval], or [#none].
+rt_interval_new(lo: int, hi: int) -> RtInterval | #none = if lo <= hi then RtInterval(lo:, hi:) else #none;
+
+/// Creates a singleton closed interval `[v, v]`.
+///
+/// ## Params
+/// - [v]: Integer element.
+///
+/// ## Returns
+/// Singleton [RtInterval].
+rt_interval_singleton(v: int) -> RtInterval = RtInterval(lo: v, hi: v);
+
+/// Returns `true` iff [x] lies inside `[iv.lo, iv.hi]`.
+///
+/// ## Params
+/// - [iv]: Closed interval.
+/// - [x]: Integer query.
+///
+/// ## Returns
+/// Membership boolean.
+rt_interval_contains(iv: RtInterval, x: int) -> bool = x >= iv.lo && x <= iv.hi;
+
+/// Returns `true` iff sorted intervals [a] and [b] overlap or touch without `i64::MAX` overflow.
+///
+/// ## Params
+/// - [a]: Earlier interval (`a.lo <= b.lo`).
+/// - [b]: Subsequent interval.
+///
+/// ## Returns
+/// `true` when `a` and `b` coalesce into one interval.
+rt_interval_touches_or_overlaps(a: RtInterval, b: RtInterval) -> bool = a.hi == i64_max() || a.hi + 1 >= b.lo;
+
+/// Exact integer cardinality `hi - lo + 1` of closed interval [iv].
+///
+/// ## Params
+/// - [iv]: Closed interval.
+///
+/// ## Returns
+/// Exact positive integer width.
+rt_interval_width(iv: RtInterval) -> int = iv.hi - iv.lo + 1;
+
+/// Compares two [RtInterval]s lexicographically by `(lo, hi)`.
+///
+/// ## Params
+/// - [a]: First interval.
+/// - [b]: Second interval.
+///
+/// ## Returns
+/// Canonical [Ord].
+rt_interval_cmp(a: RtInterval, b: RtInterval) -> Ord {
+  c = cmp_int(a.lo, b.lo);
+  if c != #eq then c else cmp_int(a.hi, b.hi)
+}
+
+/// Reads interval [idx] from [xs] with fallback `[0, 0]`.
+///
+/// ## Params
+/// - [xs]: Interval array.
+/// - [idx]: Index.
+///
+/// ## Returns
+/// Stored [RtInterval] or `[0, 0]`.
+local giv(xs: [RtInterval], idx: int) -> RtInterval = xs[idx] else #outOfBounds -> RtInterval(lo: 0, hi: 0);
+
+/// Bottom-up iterative `O(K log K)` merge sort for [RtInterval] arrays.
+///
+/// ## Params
+/// - [ivs]: Unsorted interval array.
+///
+/// ## Returns
+/// Sorted interval array.
+local sort_rt_intervals(ivs: [RtInterval]) -> [RtInterval] {
+  n = ivs.len;
+  if n <= 1 { ivs } else {
+    loop {
+      initial .cur = ivs;
+      initial width = 1;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .out: [RtInterval] = [];
+        while pos < n;
+        mid0 = pos + width;
+        mid = if mid0 < n then mid0 else n;
+        end0 = pos + width * 2;
+        end = if end0 < n then end0 else n;
+        merged = loop {
+          initial i = pos;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i < mid && (j >= end || rt_interval_cmp(giv(cur, i), giv(cur, j)) != #gt) {
+            acc' = acc.push(giv(cur, i));
+            i' = i + 1;
+          } else {
+            acc' = acc.push(giv(cur, j));
+            j' = j + 1;
+          };
+        }.acc;
+        out' = merged;
+        pos' = end;
+      }.out;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Sorts and coalesces [ivs] into strictly ascending disjoint non-adjacent intervals.
+///
+/// ## Params
+/// - [ivs]: Raw valid `[lo, hi]` intervals (`lo <= hi`).
+///
+/// ## Returns
+/// Canonical coalesced [RtInterval] list.
+coalesce_rt_intervals(ivs: [RtInterval]) -> [RtInterval] {
+  if ivs.len <= 1 { ivs } else {
+    sorted = sort_rt_intervals(ivs);
+    first = giv(sorted, 0);
+    loop {
+      initial idx = 1;
+      initial cur = first;
+      initial .out: [RtInterval] = [];
+      while idx <= sorted.len;
+      if idx == sorted.len {
+        out' = out.push(cur);
+        idx' = idx + 1;
+      } else {
+        nxt = giv(sorted, idx);
+        if rt_interval_touches_or_overlaps(cur, nxt) {
+          nhi = if nxt.hi > cur.hi then nxt.hi else cur.hi;
+          cur' = RtInterval(lo: cur.lo, hi: nhi);
+        } else {
+          out' = out.push(cur);
+          cur' = nxt;
+        };
+        idx' = idx + 1;
+      };
+    }.out
+  }
+}
+
+/// Computes `a ∪ b` over two canonical sorted interval slices in `O(K_1 + K_2)`.
+///
+/// ## Params
+/// - [a]: Canonical sorted disjoint intervals.
+/// - [b]: Canonical sorted disjoint intervals.
+///
+/// ## Returns
+/// Canonical union interval slice.
+merge_union_slices(a: [RtInterval], b: [RtInterval]) -> [RtInterval] {
+  if a.len == 0 { b } else if b.len == 0 { a } else {
+    st = loop {
+      initial i = 0;
+      initial j = 0;
+      initial .has_cur = false;
+      initial .cur = RtInterval(lo: 0, hi: 0);
+      initial .out: [RtInterval] = [];
+      while i < a.len || j < b.len;
+      take_a = if i < a.len && j < b.len { giv(a, i).lo <= giv(b, j).lo } else { i < a.len };
+      nxt = if take_a then giv(a, i) else giv(b, j);
+      if take_a {
+        i' = i + 1;
+      } else {
+        j' = j + 1;
+      };
+      if !has_cur {
+        has_cur' = true;
+        cur' = nxt;
+      } else if rt_interval_touches_or_overlaps(cur, nxt) {
+        nhi = if nxt.hi > cur.hi then nxt.hi else cur.hi;
+        cur' = RtInterval(lo: cur.lo, hi: nhi);
+      } else {
+        out' = out.push(cur);
+        cur' = nxt;
+      };
+    };
+    if st.has_cur then st.out.push(st.cur) else st.out
+  }
+}
+
+/// Computes `a ∩ b` over two canonical sorted interval slices in `O(K_1 + K_2)`.
+///
+/// ## Params
+/// - [a]: Canonical sorted disjoint intervals.
+/// - [b]: Canonical sorted disjoint intervals.
+///
+/// ## Returns
+/// Canonical intersection interval slice.
+merge_intersect_slices(a: [RtInterval], b: [RtInterval]) -> [RtInterval] = loop {
+  initial i = 0;
+  initial j = 0;
+  initial .out: [RtInterval] = [];
+  while i < a.len && j < b.len;
+  ia = giv(a, i);
+  ib = giv(b, j);
+  lo = if ia.lo > ib.lo then ia.lo else ib.lo;
+  hi = if ia.hi < ib.hi then ia.hi else ib.hi;
+  out' = if lo <= hi then out.push(RtInterval(lo:, hi:)) else out;
+  if ia.hi < ib.hi {
+    i' = i + 1;
+  } else {
+    j' = j + 1;
+  };
+}.out;
+
+/// Computes `a \ b` over two canonical sorted interval slices in `O(K_1 + K_2)`.
+///
+/// ## Params
+/// - [a]: Minuend canonical interval slice.
+/// - [b]: Subtrahend canonical interval slice.
+///
+/// ## Returns
+/// Canonical set-difference interval slice.
+merge_diff_slices(a: [RtInterval], b: [RtInterval]) -> [RtInterval] {
+  if a.len == 0 || b.len == 0 { a } else {
+    loop i {
+      initial j = 0;
+      initial .out: [RtInterval] = [];
+      while i < a.len;
+      iv = giv(a, i);
+      j_adv = loop {
+        initial .jj = j;
+        while jj < b.len && giv(b, jj).hi < iv.lo;
+        jj' = jj + 1;
+      }.jj;
+      res = loop {
+        initial k = j_adv;
+        initial .cur_lo = iv.lo;
+        initial .exhausted = false;
+        initial .acc = out;
+        while k < b.len && giv(b, k).lo <= iv.hi && !exhausted;
+        bk = giv(b, k);
+        acc' = if bk.lo > cur_lo { acc.push(RtInterval(lo: cur_lo, hi: bk.lo - 1)) } else { acc };
+        if bk.hi >= iv.hi || bk.hi == i64_max() {
+          exhausted' = true;
+        } else {
+          cur_lo' = bk.hi + 1;
+        };
+        k' = k + 1;
+      };
+      j' = j_adv;
+      out' = if !res.exhausted && res.cur_lo <= iv.hi {
+        res.acc.push(RtInterval(lo: res.cur_lo, hi: iv.hi))
+      } else { res.acc };
+    }.out
+  }
+}
+
+/// Allocates a canonical `ObjTag::IntervalSet` from already-normalized intervals.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [ivs]: Sorted, disjoint, non-adjacent intervals.
+///
+/// ## Returns
+/// Pair `(updated_heap, interval_set_word)`, or [#rtErr].
+heap_alloc_interval_set_normalized(heap: RtHeap, ivs: [RtInterval]) -> (RtHeap, Word)
+  | RtError = match len_to_u32(ivs.len) {
+  #rtErr(e) -> #rtErr(e),
+  len32 -> {
+    hdr = rc_header_new(obj_tag_interval_set(), 0, 0, len32, len32, 0);
+    match heap_alloc_raw(heap, hdr, [], [], []) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, addr) -> (heap_write_interval_set(h1, addr, ivs), heap_word_from_ptr(addr)),
+    }
+  },
+};
+
+/// Allocates a canonical `ObjTag::IntervalSet` from arbitrary `(lo, hi)` pairs.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [raw]: Arbitrary closed interval bounds (pairs with `lo > hi` are dropped).
+///
+/// ## Returns
+/// Pair `(updated_heap, interval_set_word)`, or [#rtErr].
+heap_alloc_interval_set(heap: RtHeap, raw: [RtInterval]) -> (RtHeap, Word) | RtError {
+  valid = loop i {
+    initial .out: [RtInterval] = [];
+    while i < raw.len;
+    iv = giv(raw, i);
+    out' = if iv.lo <= iv.hi then out.push(iv) else out;
+  }.out;
+  heap_alloc_interval_set_normalized(heap, coalesce_rt_intervals(valid))
+}
+
+/// Reads the canonical [RtInterval] slice of a live `ObjTag::IntervalSet`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: `IntervalSet` word.
+///
+/// ## Returns
+/// Canonical interval array, or [#rtErr].
+heap_interval_set_slice(heap: RtHeap, w: Word) -> [RtInterval] | RtError = match heap_ptr_of(w) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_expect_slot_tag(heap, addr, obj_tag_interval_set()) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> slot_read_interval_set(slot),
+  },
+};
+
+/// Tests whether [x] belongs to [w] (linear scan for `K <= 4`, `O(log K)` binary search for `K > 4`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: `IntervalSet` word.
+/// - [x]: Integer query.
+///
+/// ## Returns
+/// Membership boolean, or [#rtErr].
+heap_interval_set_contains(heap: RtHeap, w: Word, x: int) -> bool | RtError = match heap_interval_set_slice(
+  heap,
+  w,
+) {
+  #rtErr(e) -> #rtErr(e),
+  ivs -> if ivs.len <= rt_interval_linear_limit() {
+    loop i {
+      initial .hit = false;
+      while i < ivs.len && !hit;
+      hit' = rt_interval_contains(giv(ivs, i), x);
+    }.hit
+  } else {
+    idx = loop {
+      initial .lo = 0;
+      initial hi = ivs.len;
+      while lo < hi;
+      mid = lo + shr(hi - lo, 1);
+      if giv(ivs, mid).hi < x {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+    }.lo;
+    idx < ivs.len && rt_interval_contains(giv(ivs, idx), x)
+  },
+};
+
+/// Constant-time membership test over [w] with zero secret-dependent early exits.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: `IntervalSet` word.
+/// - [x]: Secret integer query.
+///
+/// ## Returns
+/// Membership boolean, or [#rtErr].
+heap_interval_set_contains_ct(heap: RtHeap, w: Word, x: int) -> bool
+  | RtError = match heap_interval_set_slice(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  ivs -> {
+    hit = loop i {
+      initial .acc = 0;
+      while i < ivs.len;
+      acc' = bitOr(acc, if rt_interval_contains(giv(ivs, i), x) then 1 else 0);
+    }.acc;
+    hit != 0
+  },
+};
+
+/// Returns the number of disjoint coalesced intervals `K` in `O(1)`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: `IntervalSet` word.
+///
+/// ## Returns
+/// Interval count, or [#rtErr].
+heap_interval_set_count(heap: RtHeap, w: Word) -> int | RtError = match heap_interval_set_slice(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  ivs -> ivs.len,
+};
+
+/// Returns the exact total integer cardinality across all disjoint intervals in [w].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: `IntervalSet` word.
+///
+/// ## Returns
+/// Sum of widths, or [#rtErr].
+heap_interval_set_total_len(heap: RtHeap, w: Word) -> int | RtError = match heap_interval_set_slice(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  ivs -> loop i {
+    initial .sum = 0;
+    while i < ivs.len;
+    sum' = sum + rt_interval_width(giv(ivs, i));
+  }.sum,
+};
+
+/// Lexicographic canonical ordering over two live `ObjTag::IntervalSet` slots.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr_a]: First slot address.
+/// - [addr_b]: Second slot address.
+///
+/// ## Returns
+/// Canonical [Ord]. Backing addresses here have the raw-pointer precondition of `interval_set.rs:421`.
+heap_cmp_interval_sets(heap: RtHeap, addr_a: int, addr_b: int) -> Ord {
+  sa = slot_read_interval_set(heap_slot_at_known_address(heap, addr_a));
+  sb = slot_read_interval_set(heap_slot_at_known_address(heap, addr_b));
+  lim = if sa.len < sb.len then sa.len else sb.len;
+  ord = loop i {
+    initial .o: Ord = #eq;
+    while i < lim && o == #eq;
+    o' = rt_interval_cmp(giv(sa, i), giv(sb, i));
+  }.o;
+  if ord != #eq then ord else cmp_int(sa.len, sb.len)
+}

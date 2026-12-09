@@ -1,0 +1,113 @@
+//! Mirrors: crates/zed-rt/src/zset.rs
+
+import rt.pam_types.{PamErr};
+
+import rt.word.{Word, word_unit};
+
+import rt.word_atoms.{Ord, i64_max, i64_min};
+
+/// Error payload of the checked weighted batch operations.
+type ZSetErr = #weightOverflow
+  | #pam(PamErr)
+  | #invalidFloatDelta(Utf8String)
+  | #invalidCanonicalBatch(Utf8String);
+
+/// Wrapped error returned by checked weighted batch operations.
+type ZSetError = #zsetErr(ZSetErr);
+
+/// Reports overflow of signed 64-bit weight arithmetic.
+zset_err_weight_overflow() -> ZSetError = #zsetErr(#weightOverflow);
+
+/// Checked signed 64-bit addition failing with [zset_err_weight_overflow] outside `i64`.
+///
+/// ## Params
+/// - [a]: Left signed 64-bit integer.
+/// - [b]: Right signed 64-bit integer.
+///
+/// ## Returns
+/// Exact sum `a + b` in `[i64_min(), i64_max()]`, or [ZSetError].
+checked_add_i64(a: int, b: int) -> int | ZSetError {
+  s = a + b;
+  if s < i64_min() || s > i64_max() then zset_err_weight_overflow() else s
+}
+
+/// Checked signed 64-bit subtraction failing with [zset_err_weight_overflow] outside `i64`.
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// Exact difference `a - b` in `[i64_min(), i64_max()]`, or [ZSetError].
+checked_sub_i64(a: int, b: int) -> int | ZSetError {
+  d = a - b;
+  if d < i64_min() || d > i64_max() then zset_err_weight_overflow() else d
+}
+
+/// Checked signed 64-bit multiplication failing with [zset_err_weight_overflow] outside `i64`.
+///
+/// ## Params
+/// - [a]: Left factor.
+/// - [b]: Right factor.
+///
+/// ## Returns
+/// Exact product `a * b` in `[i64_min(), i64_max()]`, or [ZSetError].
+checked_mul_i64(a: int, b: int) -> int | ZSetError {
+  p = a * b;
+  if p < i64_min() || p > i64_max() then zset_err_weight_overflow() else p
+}
+
+/// Checked signed 64-bit negation failing on `i64_min()`.
+///
+/// ## Params
+/// - [a]: Signed 64-bit integer.
+///
+/// ## Returns
+/// `-a` in `[i64_min(), i64_max()]`, or [ZSetError].
+checked_neg_i64(a: int) -> int | ZSetError = if a == i64_min() then zset_err_weight_overflow() else -a;
+
+/// Single weighted entry `(key, val, weight)` inside a canonical [ZBatch].
+///
+/// ## Fields
+/// - [key]: Indexed key coordinate.
+/// - [val]: Associated payload value coordinate.
+/// - [weight]: Non-zero signed 64-bit multiplicity.
+struct ZEntry { key: Word, val: Word, weight: int }
+
+/// Canonical sorted signed `i64`-weight Z-set delta batch.
+///
+/// ## Fields
+/// - [entries]: Strictly ascending non-zero-weight entries by `(key, val)`.
+struct ZBatch { entries: [ZEntry] }
+
+/// Creates an empty [ZBatch] (additive identity `0`).
+///
+/// ## Returns
+/// Empty [ZBatch].
+zbatch_empty() -> ZBatch = ZBatch(entries: []);
+
+/// Reads entry [idx] from [entries] with a unit fallback.
+///
+/// ## Params
+/// - [entries]: Entry array.
+/// - [idx]: Index.
+///
+/// ## Returns
+/// Entry at [idx] or zero-weight unit fallback.
+zentry_at(entries: [ZEntry], idx: int) -> ZEntry = entries[idx]
+  else #outOfBounds -> ZEntry(key: word_unit(), val: word_unit(), weight: 0);
+
+/// Compares two [ZEntry] records by `(key, val)` using [cmp_k] and [cmp_v].
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+/// - [cmp_k]: Key comparator.
+/// - [cmp_v]: Value comparator.
+///
+/// ## Returns
+/// Canonical [Ord].
+zentry_cmp(a: ZEntry, b: ZEntry, cmp_k: (Word, Word) -> Ord, cmp_v: (Word, Word) -> Ord) -> Ord {
+  ck = cmp_k(a.key, b.key);
+  if ck != #eq then ck else cmp_v(a.val, b.val)
+}

@@ -1,0 +1,292 @@
+//! Mirrors: crates/zed-rt/src/heap.rs
+
+import rt.heap_atomic.{heap_inc_rc_atomic_ptr};
+
+import rt.heap_raw.{
+  HeapSlot,
+  RcHeader,
+  RtHeap,
+  RtStats,
+  drop_telemetry_zero,
+  heap_ptr_of,
+  heap_slot_get,
+  heap_slot_set,
+  object_layout,
+  rt_stats_zero,
+};
+
+import rt.heap_tags.{RtError, rc_count_mask, rc_frame_immortal, rt_err_out_of_memory, rt_err_ref_count};
+
+import rt.iter_drop.{heap_iter_drop_word_mut};
+
+import rt.iter_drop_raw.{rc_count_of, rc_is_atomic};
+
+import rt.word.{Word, word_is_scalar};
+
+/// Creates an isolated unbounded heap. Use `heap_fresh` with a shared identity supply for multiple heaps.
+///
+/// ## Returns
+/// Fresh unbounded [RtHeap].
+heap_new() -> RtHeap = RtHeap(
+  heap_id: 0,
+  next_heap_id: 1,
+  slots: [],
+  free_list: [],
+  stats: rt_stats_zero(),
+  has_max_live_bytes: false,
+  max_live_bytes: 0,
+  atomic_freed_objects: 0,
+  atomic_freed_bytes: 0,
+  retire_head: 0,
+  retire_len: 0,
+  retire_quantum: 0,
+);
+
+/// Creates an [RtHeap] enforcing a deterministic ceiling of [max_live_bytes].
+///
+/// ## Params
+/// - [max_live_bytes]: Maximum live heap bytes permitted before `#rtErr` (`OutOfMemory`).
+///
+/// ## Returns
+/// Fresh budget-bounded [RtHeap].
+heap_with_memory_limit(max_live_bytes: int) -> RtHeap = heap_new() with {
+  has_max_live_bytes = true,
+  max_live_bytes = max_live_bytes,
+};
+
+/// Creates an [RtHeap] initialized with a distinct instance ID seed [id].
+///
+/// ## Params
+/// - [id]: Positive instance ID (`>= 1`) for multi-heap provenance checks.
+///
+/// ## Returns
+/// Fresh [RtHeap] with `next_heap_id = id`.
+heap_with_id_seed(id: int) -> RtHeap = heap_new() with { next_heap_id = if id > 0 then id else 1 };
+
+/// Lazily assigns a non-zero `heap_id` on the first allocation or reservation.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+///
+/// ## Returns
+/// Pair `(updated_heap, heap_id)`.
+heap_ensure_id(heap: RtHeap) -> (RtHeap, int) = if heap.heap_id != 0 { (heap, heap.heap_id) } else {
+  id = if heap.next_heap_id > 0 then heap.next_heap_id else 1;
+  (heap with { heap_id = id, next_heap_id = id + 1 }, id)
+};
+
+/// Computes effective [RtStats] accounting for concurrent atomic worker frees.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+///
+/// ## Returns
+/// Effective [RtStats] matching `RtHeap::stats()`.
+heap_stats(heap: RtHeap) -> RtStats {
+  s = heap.stats;
+  lo = if s.live_objects >= heap.atomic_freed_objects { s.live_objects - heap.atomic_freed_objects } else {
+    0
+  };
+  lb = if s.live_bytes >= heap.atomic_freed_bytes { s.live_bytes - heap.atomic_freed_bytes } else { 0 };
+  s with { live_objects = lo, live_bytes = lb, total_frees = s.total_frees + heap.atomic_freed_objects }
+}
+
+/// Returns the number of currently live heap objects.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+///
+/// ## Returns
+/// Live object count.
+heap_live_objects(heap: RtHeap) -> int = heap_stats(heap).live_objects;
+
+/// Returns effective live bytes currently accounted to [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+///
+/// ## Returns
+/// Live byte count.
+heap_current_live_bytes(heap: RtHeap) -> int = heap_stats(heap).live_bytes;
+
+/// Checks whether a host allocation of [bytes] fits within `max_live_bytes`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [bytes]: Requested allocation size in bytes.
+///
+/// ## Returns
+/// `true` when within budget, or [#rtErr] (`OutOfMemory`).
+heap_check_budget(heap: RtHeap, bytes: int) -> bool | RtError = if heap.has_max_live_bytes {
+  live = heap_current_live_bytes(heap);
+  rem = if heap.max_live_bytes >= live then heap.max_live_bytes - live else 0;
+  if bytes > rem then rt_err_out_of_memory(bytes) else true
+} else { true };
+
+/// Validates [w] as a live heap pointer and returns `(addr, RcHeader)`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Heap pointer word.
+///
+/// ## Returns
+/// Pair `(addr, RcHeader)`, or [#rtErr].
+heap_live_ptr_and_header(heap: RtHeap, w: Word) -> (int, RcHeader) | RtError = match heap_ptr_of(w) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_slot_get(heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> if rc_count_of(slot.hdr.refcount) == 0 {
+      rt_err_ref_count("header accessed after refcount reached zero")
+    } else { (addr, slot.hdr) },
+  },
+};
+
+/// Reads the live [RcHeader] of [w].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Heap pointer word.
+///
+/// ## Returns
+/// Live [RcHeader], or [#rtErr].
+heap_header(heap: RtHeap, w: Word) -> RcHeader | RtError = match heap_live_ptr_and_header(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  (_addr, hdr) -> hdr,
+};
+
+/// Increments the Perceus reuse counter in [heap] statistics by one.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+///
+/// ## Returns
+/// Updated [RtHeap].
+heap_bump_reuse_count(heap: RtHeap) -> RtHeap = heap with {
+  stats = heap.stats with { total_reuses = heap.stats.total_reuses + 1 },
+};
+
+/// Increments the reference count of [w] (no-op for scalars and immortal objects).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Word to retain.
+///
+/// ## Returns
+/// Updated [RtHeap], or [#rtErr].
+heap_inc_rc(heap: RtHeap, w: Word) -> RtHeap | RtError = if word_is_scalar(w) { heap } else {
+  match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_slot_get(heap, addr) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> {
+        raw = slot.hdr.refcount;
+        if raw == rc_frame_immortal() { heap } else if rc_is_atomic(raw) {
+          heap_inc_rc_atomic_ptr(heap, addr)
+        } else if rc_count_of(raw) == 0 {
+          rt_err_ref_count("incremented object with zero refcount")
+        } else if raw >= rc_count_mask() { rt_err_ref_count("reference count overflowed u64::MAX") } else {
+          heap_slot_set(heap, addr, slot with { hdr = slot.hdr with { refcount = raw + 1 } })
+        }
+      },
+    },
+  }
+};
+
+/// Decrements the reference count of [w], freeing dead subtrees iteratively.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Word to release.
+///
+/// ## Returns
+/// Updated [RtHeap], or [#rtErr].
+heap_dec_rc(heap: RtHeap, w: Word) -> RtHeap | RtError = match heap_iter_drop_word_mut(
+  heap,
+  w,
+  drop_telemetry_zero(),
+) {
+  #rtErr(e) -> #rtErr(e),
+  (h2, _tel) -> h2,
+};
+
+/// As in `heap.rs:325`, the validated convenience path discards the inner RC error. Best-effort retain helper
+/// matching `RtHeap::retain_live`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Validated live word to retain.
+///
+/// ## Returns
+/// Updated [RtHeap].
+heap_retain_live(heap: RtHeap, w: Word) -> RtHeap = heap_inc_rc(heap, w) else #rtErr(_) -> heap;
+
+/// As in `heap.rs:330`, the validated convenience path discards the inner RC error. Best-effort release
+/// helper matching `RtHeap::release_live`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Validated live word to release.
+///
+/// ## Returns
+/// Updated [RtHeap].
+heap_release_live(heap: RtHeap, w: Word) -> RtHeap = heap_dec_rc(heap, w) else #rtErr(_) -> heap;
+
+/// Allocates a fresh slot with header [hdr] and initial payloads `(words, bytes, ints)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [hdr]: Initial [RcHeader] (`refcount = 1`).
+/// - [words]: Initial word payload array.
+/// - [bytes]: Initial byte payload array.
+/// - [ints]: Initial integer payload array.
+///
+/// ## Returns
+/// Pair `(updated_heap, addr)`, or [#rtErr] (`OutOfMemory`).
+heap_alloc_raw(heap: RtHeap, hdr: RcHeader, words: [Word], bytes: [int], ints: [int]) -> (RtHeap, int)
+  | RtError {
+  (h1, _id) = heap_ensure_id(heap);
+  match object_layout(hdr.tag, hdr.cap) {
+    #rtErr(e) -> #rtErr(e),
+    size -> match heap_check_budget(h1, size) {
+      #rtErr(e) -> #rtErr(e),
+      _ -> {
+        cur_live = heap_current_live_bytes(h1);
+        slot = HeapSlot(
+          generation: h1.stats.total_allocs + 1,
+          alive: true,
+          hdr: hdr with { refcount = 1 },
+          layout_bytes: size,
+          next_dead: 0,
+          words:,
+          bytes:,
+          ints:,
+        );
+        (h2, addr) = match h1.free_list.pop() {
+          #empty -> (h1 with { slots = h1.slots.push(slot) }, h1.slots.len + 1),
+          (rest_free, reused_addr) -> (
+            heap_slot_set(h1 with { free_list = rest_free }, reused_addr, slot),
+            reused_addr,
+          ),
+        };
+        st = h2.stats;
+        new_live = cur_live + size;
+        peak = if new_live > st.peak_live_bytes then new_live else st.peak_live_bytes;
+        next_st = st with {
+          live_objects = st.live_objects + 1,
+          live_bytes = st.live_bytes + size,
+          total_allocs = st.total_allocs + 1,
+          peak_live_bytes = peak,
+        };
+        (h2 with { stats = next_st }, addr)
+      },
+    },
+  }
+}
+
+/// Returns a new independently owned heap and the next identity to thread into subsequent allocations. A
+/// multi-heap runtime owns one identity supply, corresponding to Rust's process-wide NEXT_HEAP_ID.
+heap_fresh(next_identity: int) -> (int, RtHeap) {
+  heap = heap_with_id_seed(next_identity);
+  (identified, id) = heap_ensure_id(heap);
+  (id + 1, identified)
+}

@@ -1,0 +1,29 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.port_policy_ring.{bounded_queue_new, bounded_queue_pop, bounded_queue_push};
+
+import rt.text_ws.{utf8_bytes};
+
+import rt.word.{word_int};
+
+/// Exercises bounded construction, overflow and FIFO order.
+probe_queue(capacity: int, values: [int]) -> [int] = match bounded_queue_new(capacity, #dropOldest) {
+  #policyErr(#invalidConfig(msg)) -> [-1].concat(utf8_bytes(msg)),
+  #policyErr(_) -> [-2],
+  q -> {
+    filled = loop i {
+      initial .ring = q;
+      while i < values.len;
+      (next, _) = bounded_queue_push(ring, word_int(values[i] else #outOfBounds -> 0));
+      ring' = next;
+    }.ring;
+    loop {
+      initial .ring = filled;
+      initial .values_out = [filled.dropped_count];
+      while ring.len > 0;
+      (next, item) = bounded_queue_pop(ring);
+      values_out' = values_out.push(match item { #none -> -1000, w -> w.payload });
+      ring' = next;
+    }.values_out
+  },
+};

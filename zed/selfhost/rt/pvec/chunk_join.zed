@@ -1,0 +1,255 @@
+//! Mirrors: crates/zed-rt/src/pvec/chunk_tree.rs
+
+import rt.heap.{heap_release_live, heap_retain_live};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pvec.chunk_tree.{
+  ChunkJoinStep,
+  ChunkPayload,
+  ChunkSplitFrame,
+  alloc_chunk_tree_node_owned,
+  chunk_payload_empty,
+  chunk_split_frame_empty,
+  chunk_tree_balance_owned,
+  chunk_tree_meta,
+  is_wb_balanced,
+  read_chunk_node,
+};
+
+import rt.word.{Word, word_unit};
+
+/// Concatenates two owned `WB(3, 2)` chunk trees [left] and [right] in `O(|log |L| - log |R||)`.
+///
+/// Consumes ownership of both [left] and [right] on success.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned left chunk-tree root (or `word_unit()`).
+/// - [right]: Owned right chunk-tree root (or `word_unit()`).
+///
+/// ## Returns
+/// Pair `(updated_heap, joined_root_word)`, or [#rtErr].
+chunk_tree_join2_owned(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Word) | RtError {
+  if heap_opt_ptr(left) <= 0 { (heap, right) } else {
+    raddr = heap_opt_ptr(right);
+    if raddr <= 0 { (heap, left) } else {
+      // Extract the leftmost chunk of `right` as the pivot for a 3-way balanced join.
+      match chunk_tree_pop_min_owned(heap, right, raddr) {
+        #rtErr(e) -> #rtErr(e),
+        (h1, mid_chunk, rest_right) -> chunk_tree_join_owned(h1, left, mid_chunk, rest_right),
+      }
+    }
+  }
+}
+
+/// Removes and returns the leftmost [ChunkPayload] from owned chunk tree [root].
+///
+/// Consumes ownership of [root], returning `(updated_heap, min_chunk, remaining_tree)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [root]: Owned non-empty chunk-tree root word.
+/// - [first_addr]: Validated 1-based slot address of [root].
+///
+/// ## Returns
+/// Triple `(updated_heap, min_chunk, rest_tree)`, or [#rtErr].
+local chunk_tree_pop_min_owned(heap: RtHeap, root: Word, first_addr: int) -> (RtHeap, ChunkPayload, Word)
+  | RtError {
+  // Walk strictly down the left spine, retaining each ancestor's chunk and right child.
+  down = loop {
+    initial .h = heap;
+    initial addr = first_addr;
+    initial .frames: [ChunkSplitFrame] = [];
+    initial .min_chunk = chunk_payload_empty();
+    initial .acc = word_unit();
+    initial done = false;
+    while !done;
+    cn = read_chunk_node(h, addr);
+    h1 = heap_retain_live(h, cn.chunk.node);
+    h2 = heap_retain_live(h1, cn.right);
+    laddr = heap_opt_ptr(cn.left);
+    if laddr <= 0 {
+      h' = h2;
+      min_chunk' = cn.chunk;
+      acc' = cn.right;
+      done' = true;
+    } else {
+      h' = h2;
+      frames' = frames.push(ChunkSplitFrame(chunk: cn.chunk, sibling: cn.right));
+      addr' = laddr;
+    };
+  };
+  // Release original root now that every kept component along the spine has been retained.
+  h_rel = heap_release_live(down.h, root);
+  // Rebuild remaining right tree bottom-up from deepest ancestor back to root.
+  unwound = loop {
+    initial .h = h_rel;
+    initial idx = down.frames.len;
+    initial .acc = down.acc;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while idx > 0 && !has_err;
+    i = idx - 1;
+    f = down.frames[i] else #outOfBounds -> chunk_split_frame_empty();
+    match chunk_tree_join_owned(h, acc, f.chunk, f.sibling) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      (h2, joined) -> {
+        h' = h2;
+        acc' = joined;
+        idx' = i;
+      },
+    };
+  };
+  if unwound.has_err then #rtErr(unwound.err) else (unwound.h, down.min_chunk, unwound.acc)
+}
+
+/// Joins owned `(left, chunk, right)` preserving the `WB(3, 2)` weight-balance invariant.
+///
+/// Consumes ownership of `(left, chunk.node, right)` on success.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned left subtree word (or `word_unit()`).
+/// - [chunk]: Owned pivot [ChunkPayload].
+/// - [right]: Owned right subtree word (or `word_unit()`).
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_root_word)`, or [#rtErr].
+chunk_tree_join_owned(heap: RtHeap, left: Word, chunk: ChunkPayload, right: Word) -> (RtHeap, Word)
+  | RtError {
+  (ln, _le) = chunk_tree_meta(heap, left);
+  (rn, _re) = chunk_tree_meta(heap, right);
+  if is_wb_balanced(ln, rn) { alloc_chunk_tree_node_owned(heap, chunk, left, right) } else if ln > rn {
+    chunk_tree_join_right(heap, left, chunk, right)
+  } else { chunk_tree_join_left(heap, left, chunk, right) }
+}
+
+/// Descends the right spine of heavy [left] until balanced with [right], then unwinds.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned heavier left subtree word.
+/// - [chunk]: Owned pivot [ChunkPayload].
+/// - [right]: Owned lighter right subtree word.
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_root_word)`, or [#rtErr].
+local chunk_tree_join_right(heap: RtHeap, left: Word, chunk: ChunkPayload, right: Word) -> (RtHeap, Word)
+  | RtError {
+  (rn, _re) = chunk_tree_meta(heap, right);
+  // Walk right spine of `left` until subtree weight balances with `rn`.
+  down = loop {
+    initial .h = heap;
+    initial .cur = left;
+    initial .steps: [ChunkJoinStep] = [];
+    initial done = false;
+    while !done;
+    addr = heap_opt_ptr(cur);
+    if addr <= 0 {
+      done' = true;
+    } else {
+      cn = read_chunk_node(h, addr);
+      if is_wb_balanced(cn.nodes, rn) {
+        done' = true;
+      } else {
+        h1 = heap_retain_live(h, cn.chunk.node);
+        h2 = heap_retain_live(h1, cn.left);
+        h3 = heap_retain_live(h2, cn.right);
+        h4 = heap_release_live(h3, cur);
+        h' = h4;
+        steps' = steps.push(ChunkJoinStep(link_left: true, chunk: cn.chunk, sibling: cn.left));
+        cur' = cn.right;
+      };
+    };
+  };
+  match alloc_chunk_tree_node_owned(down.h, chunk, down.cur, right) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, acc) -> unwind_chunk_join(h1, down.steps, acc),
+  }
+}
+
+/// Descends the left spine of heavy [right] until balanced with [left], then unwinds.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned lighter left subtree word.
+/// - [chunk]: Owned pivot [ChunkPayload].
+/// - [right]: Owned heavier right subtree word.
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_root_word)`, or [#rtErr].
+local chunk_tree_join_left(heap: RtHeap, left: Word, chunk: ChunkPayload, right: Word) -> (RtHeap, Word)
+  | RtError {
+  (ln, _le) = chunk_tree_meta(heap, left);
+  // Walk left spine of `right` until subtree weight balances with `ln`.
+  down = loop {
+    initial .h = heap;
+    initial .cur = right;
+    initial .steps: [ChunkJoinStep] = [];
+    initial done = false;
+    while !done;
+    addr = heap_opt_ptr(cur);
+    if addr <= 0 {
+      done' = true;
+    } else {
+      cn = read_chunk_node(h, addr);
+      if is_wb_balanced(ln, cn.nodes) {
+        done' = true;
+      } else {
+        h1 = heap_retain_live(h, cn.chunk.node);
+        h2 = heap_retain_live(h1, cn.left);
+        h3 = heap_retain_live(h2, cn.right);
+        h4 = heap_release_live(h3, cur);
+        h' = h4;
+        steps' = steps.push(ChunkJoinStep(link_left: false, chunk: cn.chunk, sibling: cn.right));
+        cur' = cn.left;
+      };
+    };
+  };
+  match alloc_chunk_tree_node_owned(down.h, chunk, left, down.cur) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, acc) -> unwind_chunk_join(h1, down.steps, acc),
+  }
+}
+
+/// Rebalances saved spine steps bottom-up from the join attachment point back to root.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [steps]: Saved [ChunkJoinStep] frames ordered top-down.
+/// - [init_cur]: Newly attached balanced subtree root word.
+///
+/// ## Returns
+/// Pair `(updated_heap, final_root_word)`, or [#rtErr].
+local unwind_chunk_join(heap: RtHeap, steps: [ChunkJoinStep], init_cur: Word) -> (RtHeap, Word) | RtError {
+  empty_step = ChunkJoinStep(link_left: true, chunk: chunk_payload_empty(), sibling: word_unit());
+  res = loop {
+    initial .h = heap;
+    initial idx = steps.len;
+    initial .cur = init_cur;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while idx > 0 && !has_err;
+    i = idx - 1;
+    st = steps[i] else #outOfBounds -> empty_step;
+    (l, r) = if st.link_left then (st.sibling, cur) else (cur, st.sibling);
+    match chunk_tree_balance_owned(h, l, st.chunk, r) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      (h2, next_cur) -> {
+        h' = h2;
+        cur' = next_cur;
+        idx' = i;
+      },
+    };
+  };
+  if res.has_err then #rtErr(res.err) else (res.h, res.cur)
+}

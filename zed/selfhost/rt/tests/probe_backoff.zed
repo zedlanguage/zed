@@ -1,0 +1,24 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.port_policy_retry.{backoff_delay_for_attempt};
+
+/// Computes retry delays for all four backoff schedule kinds.
+///
+/// ## Params
+/// - [a]: Base delay (also the constant delay).
+/// - [b]: Linear step and jitter seed.
+/// - [c]: Delay cap.
+/// - [n]: Number of retry indices to evaluate.
+///
+/// ## Returns
+/// For each retry index `0..<n`: constant, linear, exponential, and jittered delays.
+probe_backoff(a: int, b: int, c: int, n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  // One row of four schedules per retry index.
+  out' = out
+    .push(backoff_delay_for_attempt(#constant(a), i))
+    .push(backoff_delay_for_attempt(#linear((a, b, c)), i))
+    .push(backoff_delay_for_attempt(#exponential((a, c)), i))
+    .push(backoff_delay_for_attempt(#deterministicJitter((a, c, b)), i));
+}.out;

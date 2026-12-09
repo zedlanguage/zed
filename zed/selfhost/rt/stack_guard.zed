@@ -1,0 +1,49 @@
+//! Mirrors: crates/zed-rt/src/stack.rs
+
+import rt.word.{Word, word_atom};
+
+import rt.word_atoms.{atom_stack_overflow, u32_max};
+
+/// Explicit recursion depth guard returning `#stackOverflow` instead of crashing.
+///
+/// ## Fields
+/// - [depth]: Current active call depth.
+/// - [limit]: Configured maximum call depth (`u32`).
+/// - [peak]: Peak depth reached during this context's lifetime.
+struct StackGuard { depth: int, limit: int, peak: int }
+
+/// Creates a new [StackGuard] with maximum call depth [limit].
+///
+/// ## Params
+/// - [limit]: Maximum call-frame nesting depth.
+///
+/// ## Returns
+/// Fresh [StackGuard] at depth `0`.
+stack_guard_new(limit: int) -> StackGuard = StackGuard(depth: 0, limit:, peak: 0);
+
+/// Enters one call frame, returning `(updated_guard, word_atom(0))` on success or `(guard, #stackOverflow)`
+/// if `depth + 1 > limit` or `u32` overflow occurs.
+///
+/// ## Params
+/// - [guard]: Current [StackGuard].
+///
+/// ## Returns
+/// Pair `(updated_guard, status_word)` where `status_word.payload == 0` indicates OK.
+stack_guard_enter(guard: StackGuard) -> (StackGuard, Word) {
+  next = guard.depth + 1;
+  if next > u32_max() || next > guard.limit { (guard, word_atom(atom_stack_overflow())) } else {
+    peak = if next > guard.peak then next else guard.peak;
+    (guard with { depth = next, peak = peak }, word_atom(0))
+  }
+}
+
+/// Leaves one call frame on [guard] (saturating at `0`).
+///
+/// ## Params
+/// - [guard]: Current [StackGuard].
+///
+/// ## Returns
+/// Updated [StackGuard].
+stack_guard_leave(guard: StackGuard) -> StackGuard = guard with {
+  depth = if guard.depth > 0 then guard.depth - 1 else 0,
+};

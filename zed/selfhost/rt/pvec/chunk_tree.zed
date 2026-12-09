@@ -1,0 +1,375 @@
+//! Mirrors: crates/zed-rt/src/pvec/chunk_tree.rs
+
+import rt.heap.{heap_alloc_raw, heap_release_live, heap_retain_live};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_slot_at_known_address, heap_word_from_ptr, rc_header_new};
+
+import rt.heap_tags.{RtError, obj_tag_tuple};
+
+import rt.word.{Word, word_as_int, word_int, word_unit};
+
+/// Proven Hirai-Yamamoto / Blelloch-Ferizovic-Sun weight-balance ratio `Delta = 3`.
+///
+/// ## Returns
+/// Constant `3`.
+wb_delta() -> int = 3;
+
+/// Proven Hirai-Yamamoto / Blelloch-Ferizovic-Sun single-rotation threshold `Gamma = 2`.
+///
+/// ## Returns
+/// Constant `2`.
+wb_gamma() -> int = 2;
+
+/// Returns `true` iff subtrees of sizes [left_size] and [right_size] satisfy `WB(3, 2)`.
+///
+/// Checks `w(L) <= 3 * w(R) && w(R) <= 3 * w(L)` where `w(t) = size(t) + 1`.
+///
+/// ## Params
+/// - [left_size]: Node count of the left subtree (`>= 0`).
+/// - [right_size]: Node count of the right subtree (`>= 0`).
+///
+/// ## Returns
+/// `true` iff the two subtrees satisfy the weight-balance invariant.
+is_wb_balanced(left_size: int, right_size: int) -> bool {
+  lw = left_size + 1;
+  rw = right_size + 1;
+  lw <= rw * wb_delta() && rw <= lw * wb_delta()
+}
+
+/// Tuple slot `0`: radix-32 `PVecNode` subtree word (`CHUNK_SLOT_NODE`).
+///
+/// ## Returns
+/// Constant `0`.
+chunk_slot_node() -> int = 0;
+
+/// Tuple slot `1`: left chunk-tree child tuple word (`CHUNK_SLOT_LEFT`).
+///
+/// ## Returns
+/// Constant `1`.
+chunk_slot_left() -> int = 1;
+
+/// Tuple slot `2`: right chunk-tree child tuple word (`CHUNK_SLOT_RIGHT`).
+///
+/// ## Returns
+/// Constant `2`.
+chunk_slot_right() -> int = 2;
+
+/// Tuple slot `3`: total chunk-tree node count `Int(nodes)` (`CHUNK_SLOT_NODES`).
+///
+/// ## Returns
+/// Constant `3`.
+chunk_slot_nodes() -> int = 3;
+
+/// Tuple slot `4`: total logical elements `Int(elems)` (`CHUNK_SLOT_ELEMS`).
+///
+/// ## Returns
+/// Constant `4`.
+chunk_slot_elems() -> int = 4;
+
+/// Tuple slot `5`: left-subtree element count `Int(left_elems)` (`CHUNK_SLOT_LEFT_ELEMS`).
+///
+/// ## Returns
+/// Constant `5`.
+chunk_slot_left_elems() -> int = 5;
+
+/// Tuple slot `6`: local chunk element count `Int(chunk_len)` (`CHUNK_SLOT_LEN`).
+///
+/// ## Returns
+/// Constant `6`.
+chunk_slot_len() -> int = 6;
+
+/// Tuple slot `7`: radix shift of `chunk_node` `Int(chunk_shift)` (`CHUNK_SLOT_SHIFT`).
+///
+/// ## Returns
+/// Constant `7`.
+chunk_slot_shift() -> int = 7;
+
+/// Fixed word count of every chunk-tree node `ObjTag::Tuple` (`8`).
+///
+/// ## Returns
+/// Constant `8`.
+chunk_tuple_len() -> int = 8;
+
+/// Radix-32 subtree payload stored inside one chunk-tree node.
+///
+/// ## Fields
+/// - [node]: Owned `ObjTag::PVecNode` subtree root word (or `word_unit()` when empty).
+/// - [len]: Exact number of elements contained inside [node].
+/// - [shift]: Bit shift of [node] (`0`, `5`, `10`, ...).
+struct ChunkPayload { node: Word, len: int, shift: int }
+
+/// Decoded contents of one 8-word chunk-tree `ObjTag::Tuple`.
+///
+/// ## Fields
+/// - [chunk]: Radix-32 subtree payload stored at this node.
+/// - [left]: Left `WB(3, 2)` child tuple word, or `word_unit()`.
+/// - [right]: Right `WB(3, 2)` child tuple word, or `word_unit()`.
+/// - [nodes]: Total chunk-tree node count in this subtree (`1 + left.nodes + right.nodes`).
+/// - [elems]: Total logical element count (`left.elems + chunk.len + right.elems`).
+/// - [left_elems]: Cached logical element count of [left].
+struct ChunkNode { chunk: ChunkPayload, left: Word, right: Word, nodes: int, elems: int, left_elems: int }
+
+/// Deferred spine reconstruction frame used during iterative `chunk_tree_join`.
+///
+/// ## Fields
+/// - [link_left]: `true` for `LinkLeft` (sibling on left), `false` for `LinkRight` (on right).
+/// - [chunk]: Retained radix-32 payload at the ancestor node.
+/// - [sibling]: Retained opposite child subtree word.
+struct ChunkJoinStep { link_left: bool, chunk: ChunkPayload, sibling: Word }
+
+/// Saved ancestor chunk and sibling used during iterative `split` and `pop_min`.
+///
+/// ## Fields
+/// - [chunk]: Ancestor [ChunkPayload].
+/// - [sibling]: Opposite subtree word.
+struct ChunkSplitFrame { chunk: ChunkPayload, sibling: Word }
+
+/// Constructs an empty placeholder [ChunkPayload].
+///
+/// ## Returns
+/// [ChunkPayload] with `node = word_unit()`, `len = 0`, `shift = 0`.
+chunk_payload_empty() -> ChunkPayload = ChunkPayload(node: word_unit(), len: 0, shift: 0);
+
+/// Constructs an empty placeholder [ChunkNode].
+///
+/// ## Returns
+/// Zeroed [ChunkNode].
+chunk_node_empty() -> ChunkNode = ChunkNode(
+  chunk: chunk_payload_empty(),
+  left: word_unit(),
+  right: word_unit(),
+  nodes: 0,
+  elems: 0,
+  left_elems: 0,
+);
+
+/// Constructs an empty placeholder [ChunkSplitFrame].
+///
+/// ## Returns
+/// Zeroed [ChunkSplitFrame].
+chunk_split_frame_empty() -> ChunkSplitFrame = ChunkSplitFrame(
+  chunk: chunk_payload_empty(),
+  sibling: word_unit(),
+);
+
+/// Extracts an integer slot from [words] at [idx], defaulting to `0`.
+///
+/// ## Params
+/// - [words]: Tuple word array.
+/// - [idx]: Slot index (`0..8`).
+///
+/// ## Returns
+/// Decoded signed integer or `0`.
+local read_int_slot(words: [Word], idx: int) -> int {
+  w = words[idx] else #outOfBounds -> word_unit();
+  word_as_int(w) else #none -> 0
+}
+
+/// Decodes the 8-word chunk-tree node stored at 1-based slot address [addr].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address of a live chunk-tree `ObjTag::Tuple`.
+///
+/// ## Returns
+/// Decoded [ChunkNode]. Backing addresses here have the raw-pointer precondition of `pvec/chunk_tree.rs:68`.
+read_chunk_node(heap: RtHeap, addr: int) -> ChunkNode {
+  slot = heap_slot_at_known_address(heap, addr);
+  s = slot.words;
+  ChunkNode(
+    chunk: ChunkPayload(
+      node: s[chunk_slot_node()] else #outOfBounds -> word_unit(),
+      len: read_int_slot(s, chunk_slot_len()),
+      shift: read_int_slot(s, chunk_slot_shift()),
+    ),
+    left: s[chunk_slot_left()] else #outOfBounds -> word_unit(),
+    right: s[chunk_slot_right()] else #outOfBounds -> word_unit(),
+    nodes: read_int_slot(s, chunk_slot_nodes()),
+    elems: read_int_slot(s, chunk_slot_elems()),
+    left_elems: read_int_slot(s, chunk_slot_left_elems()),
+  )
+}
+
+/// Returns `(nodes, elems)` metadata for chunk-tree subtree [node] (`(0, 0)` for `word_unit()`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [node]: Chunk-tree node word or `word_unit()`.
+///
+/// ## Returns
+/// Pair `(node_count, element_count)`.
+chunk_tree_meta(heap: RtHeap, node: Word) -> (int, int) {
+  addr = heap_opt_ptr(node);
+  if addr <= 0 { (0, 0) } else {
+    cn = read_chunk_node(heap, addr);
+    (cn.nodes, cn.elems)
+  }
+}
+
+/// Allocates one 8-word chunk-tree node consuming owned `(chunk.node, left, right)`.
+///
+/// Recomputes `nodes`, `elems`, and `left_elems` directly from [left], [chunk], and [right].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [chunk]: Owned [ChunkPayload].
+/// - [left]: Owned left child subtree word.
+/// - [right]: Owned right child subtree word.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_chunk_tuple_word)`, or [#rtErr] on memory exhaustion.
+alloc_chunk_tree_node_owned(heap: RtHeap, chunk: ChunkPayload, left: Word, right: Word) -> (RtHeap, Word)
+  | RtError {
+  (ln, le) = chunk_tree_meta(heap, left);
+  (rn, re) = chunk_tree_meta(heap, right);
+  nodes = 1 + ln + rn;
+  elems = le + chunk.len + re;
+  tlen = chunk_tuple_len();
+  hdr = rc_header_new(obj_tag_tuple(), 0, 0, tlen, tlen, 0);
+  // Exact 8-word layout matching Rust `CHUNK_SLOT_*` indices 0..=7.
+  words = [
+    chunk.node,
+    left,
+    right,
+    word_int(nodes),
+    word_int(elems),
+    word_int(le),
+    word_int(chunk.len),
+    word_int(chunk.shift),
+  ];
+  match heap_alloc_raw(heap, hdr, words, [], []) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+  }
+}
+
+/// Balances `(left, chunk, right)` under `WB(3, 2)` via at most one single or double rotation.
+///
+/// Consumes owned references to `(left, chunk.node, right)` on success.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned left subtree word.
+/// - [chunk]: Owned middle [ChunkPayload].
+/// - [right]: Owned right subtree word.
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_root_word)`, or [#rtErr].
+chunk_tree_balance_owned(heap: RtHeap, left: Word, chunk: ChunkPayload, right: Word) -> (RtHeap, Word)
+  | RtError {
+  (ln, _le) = chunk_tree_meta(heap, left);
+  (rn, _re) = chunk_tree_meta(heap, right);
+  lw = ln + 1;
+  rw = rn + 1;
+  laddr = heap_opt_ptr(left);
+  raddr = heap_opt_ptr(right);
+  // Left-heavy violation (`w(L) > 3 * w(R)`): rotate right (single or LR double).
+  if lw > rw * wb_delta() && laddr > 0 { chunk_tree_rotate_right(heap, left, laddr, chunk, right) } else if rw
+    > lw * wb_delta()
+    && raddr > 0 {
+    // Right-heavy violation (`w(R) > 3 * w(L)`): rotate left (single or RL double).
+    chunk_tree_rotate_left(heap, left, chunk, right, raddr)
+  } else { alloc_chunk_tree_node_owned(heap, chunk, left, right) }
+}
+
+/// Performs a `WB(3, 2)` single or double right rotation consuming `(left, chunk, right)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned heavy left subtree word.
+/// - [laddr]: 1-based slot address of [left].
+/// - [chunk]: Owned middle [ChunkPayload].
+/// - [right]: Owned lighter right subtree word.
+///
+/// ## Returns
+/// Pair `(updated_heap, rotated_root_word)`, or [#rtErr].
+local chunk_tree_rotate_right(heap: RtHeap, left: Word, laddr: int, chunk: ChunkPayload, right: Word) -> (
+  RtHeap,
+  Word,
+)
+  | RtError {
+  lb = read_chunk_node(heap, laddr);
+  (lln, _lle) = chunk_tree_meta(heap, lb.left);
+  (lrn, _lre) = chunk_tree_meta(heap, lb.right);
+  llw = lln + 1;
+  lrw = lrn + 1;
+  lr_addr = heap_opt_ptr(lb.right);
+  if lrw >= llw * wb_gamma() && lr_addr > 0 {
+    // Double rotation (left-right): lift `lb.right` as new root.
+    lrb = read_chunk_node(heap, lr_addr);
+    h1 = heap_retain_live(heap, lb.left);
+    h2 = heap_retain_live(h1, lb.chunk.node);
+    h3 = heap_retain_live(h2, lrb.left);
+    h4 = heap_retain_live(h3, lrb.chunk.node);
+    h5 = heap_retain_live(h4, lrb.right);
+    h6 = heap_release_live(h5, left);
+    match alloc_chunk_tree_node_owned(h6, lb.chunk, lb.left, lrb.left) {
+      #rtErr(e) -> #rtErr(e),
+      (h7, nl) -> match alloc_chunk_tree_node_owned(h7, chunk, lrb.right, right) {
+        #rtErr(e) -> #rtErr(e),
+        (h8, nr) -> alloc_chunk_tree_node_owned(h8, lrb.chunk, nl, nr),
+      },
+    }
+  } else {
+    // Single right rotation: lift `lb` as new root.
+    h1 = heap_retain_live(heap, lb.left);
+    h2 = heap_retain_live(h1, lb.chunk.node);
+    h3 = heap_retain_live(h2, lb.right);
+    h4 = heap_release_live(h3, left);
+    match alloc_chunk_tree_node_owned(h4, chunk, lb.right, right) {
+      #rtErr(e) -> #rtErr(e),
+      (h5, nr) -> alloc_chunk_tree_node_owned(h5, lb.chunk, lb.left, nr),
+    }
+  }
+}
+
+/// Performs a `WB(3, 2)` single or double left rotation consuming `(left, chunk, right)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned lighter left subtree word.
+/// - [chunk]: Owned middle [ChunkPayload].
+/// - [right]: Owned heavy right subtree word.
+/// - [raddr]: 1-based slot address of [right].
+///
+/// ## Returns
+/// Pair `(updated_heap, rotated_root_word)`, or [#rtErr].
+local chunk_tree_rotate_left(heap: RtHeap, left: Word, chunk: ChunkPayload, right: Word, raddr: int) -> (
+  RtHeap,
+  Word,
+)
+  | RtError {
+  rb = read_chunk_node(heap, raddr);
+  (rln, _rle) = chunk_tree_meta(heap, rb.left);
+  (rrn, _rre) = chunk_tree_meta(heap, rb.right);
+  rlw = rln + 1;
+  rrw = rrn + 1;
+  rl_addr = heap_opt_ptr(rb.left);
+  if rlw >= rrw * wb_gamma() && rl_addr > 0 {
+    // Double rotation (right-left): lift `rb.left` as new root.
+    rlb = read_chunk_node(heap, rl_addr);
+    h1 = heap_retain_live(heap, rb.chunk.node);
+    h2 = heap_retain_live(h1, rb.right);
+    h3 = heap_retain_live(h2, rlb.left);
+    h4 = heap_retain_live(h3, rlb.chunk.node);
+    h5 = heap_retain_live(h4, rlb.right);
+    h6 = heap_release_live(h5, right);
+    match alloc_chunk_tree_node_owned(h6, chunk, left, rlb.left) {
+      #rtErr(e) -> #rtErr(e),
+      (h7, nl) -> match alloc_chunk_tree_node_owned(h7, rb.chunk, rlb.right, rb.right) {
+        #rtErr(e) -> #rtErr(e),
+        (h8, nr) -> alloc_chunk_tree_node_owned(h8, rlb.chunk, nl, nr),
+      },
+    }
+  } else {
+    // Single left rotation: lift `rb` as new root.
+    h1 = heap_retain_live(heap, rb.left);
+    h2 = heap_retain_live(h1, rb.chunk.node);
+    h3 = heap_retain_live(h2, rb.right);
+    h4 = heap_release_live(h3, right);
+    match alloc_chunk_tree_node_owned(h4, chunk, left, rb.left) {
+      #rtErr(e) -> #rtErr(e),
+      (h5, nl) -> alloc_chunk_tree_node_owned(h5, rb.chunk, nl, rb.right),
+    }
+  }
+}

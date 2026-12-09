@@ -1,0 +1,180 @@
+//! Mirrors: crates/zed-rt/src/pvec.rs
+
+import rt.heap.{heap_header};
+
+import rt.heap_coll.{PVecRootBody};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pvec.chunk_ops_ext.{pvec_visit_chunk_tree};
+
+import rt.pvec_node.{
+  heap_alloc_pvec_empty,
+  heap_pvec_root_body,
+  pvec_bits,
+  pvec_mode_chunk_tree,
+  pvec_node_words,
+  pvec_node_words_opt,
+};
+
+import rt.pvec_pack.{pvec_build_from_slice};
+
+import rt.pvec_set.{heap_pvec_set_impl};
+
+import rt.word.{Word, word_is_scalar, word_unit};
+
+/// Explicit radix-32 stack frame for iterative left-to-right `PVec` traversal.
+///
+/// ## Fields
+/// - [addr]: 1-based slot address of a `PVecNode`.
+/// - [level]: Bit shift at [addr] (`0`, `5`, `10`, ...).
+local struct RadixWalkFrame { addr: int, level: int }
+
+/// Validates that every non-scalar word in [items] refers to a live slot in [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [items]: Candidate element words.
+///
+/// ## Returns
+/// `true` when all heap children are live, or [#rtErr] on the first invalid word.
+local validate_pvec_items(heap: RtHeap, items: [Word]) -> bool | RtError {
+  st = loop i {
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while i < items.len && !has_err;
+    w = items[i] else #outOfBounds -> word_unit();
+    if !word_is_scalar(w) {
+      match heap_header(heap, w) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err' = e;
+        },
+        _ -> {
+          has_err' = false;
+        },
+      };
+    };
+  };
+  if st.has_err then #rtErr(st.err) else true
+}
+
+/// Allocates a persistent vector populated with [items] in `O(N)` time, retaining every heap word in [items].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Element words (`0` or more).
+///
+/// ## Returns
+/// Pair `(updated_heap, pvec_root_word)`, or [#rtErr].
+heap_alloc_pvec(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | RtError = match validate_pvec_items(
+  heap,
+  items,
+) {
+  #rtErr(e) -> #rtErr(e),
+  _ -> if items.len == 0 { heap_alloc_pvec_empty(heap) } else { pvec_build_from_slice(heap, items) },
+};
+
+/// Updates element [idx] of persistent vector [old] to [val] with Perceus in-place reuse.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed `PVecRoot` word.
+/// - [idx]: 0-based element index (`0 <= idx < len`).
+/// - [val]: Replacement [Word] (validated if heap pointer).
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pvec_word)`, or [#rtErr].
+heap_pvec_set(heap: RtHeap, old: Word, idx: int, val: Word) -> (RtHeap, Word) | RtError = heap_pvec_set_impl(
+  heap,
+  old,
+  idx,
+  val,
+);
+
+/// Collects every element of validated [body] left-to-right iteratively in `O(N)`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [body]: Validated [PVecRootBody].
+///
+/// ## Returns
+/// Array of element [Word]s in exact index order.
+local pvec_collect_body(heap: RtHeap, body: PVecRootBody) -> [Word] = pvec_visit_body(
+  heap,
+  body,
+  [],
+  (acc, w) -> acc.push(w),
+);
+
+/// Visits a validated radix or chunk tree and then its tail, retaining only the caller's accumulator.
+local pvec_visit_body(
+  heap: RtHeap,
+  body: PVecRootBody,
+  init: [Word],
+  visit: ([Word], Word) -> [Word],
+) -> [Word] {
+  if body.pad == pvec_mode_chunk_tree() { pvec_visit_chunk_tree(heap, body.root, init, visit) } else {
+    // Visit radix trie leaves iteratively using an explicit LIFO stack.
+    root_addr = heap_opt_ptr(body.root);
+    empty_frame = RadixWalkFrame(addr: 0, level: 0);
+    from_trie: [Word] = if root_addr > 0 {
+      loop {
+        initial stack: [RadixWalkFrame] = [RadixWalkFrame(addr: root_addr, level: body.shift)];
+        initial .out = init;
+        while stack.len > 0;
+        (rest_raw, fr) = stack.pop() else #empty -> ([], empty_frame);
+        rest: [RadixWalkFrame] = rest_raw;
+        items = pvec_node_words(heap, fr.addr);
+        if fr.level == 0 {
+          out' = loop i {
+            initial .acc = out;
+            while i < items.len;
+            acc' = visit(acc, items[i] else #outOfBounds -> word_unit());
+          }.acc;
+          stack' = rest;
+        } else {
+          next_lvl = fr.level - pvec_bits();
+          stack' = loop {
+            initial idx = items.len;
+            initial .s = rest;
+            while idx > 0;
+            i = idx - 1;
+            caddr = heap_opt_ptr(items[i] else #outOfBounds -> word_unit());
+            s' = if caddr > 0 then s.push(RadixWalkFrame(addr: caddr, level: next_lvl)) else s;
+            idx' = i;
+          }.s;
+        };
+      }.out
+    } else { init };
+    // Append inline trailing tail elements left-to-right.
+    tail_items = pvec_node_words_opt(heap, body.tail);
+    loop i {
+      initial .acc = from_trie;
+      while i < tail_items.len;
+      acc' = visit(acc, tail_items[i] else #outOfBounds -> word_unit());
+    }.acc
+  }
+}
+
+/// Streams each element into a pure visitor and returns its final explicit state.
+heap_pvec_for_each(heap: RtHeap, w: Word, init: [Word], visit: ([Word], Word) -> [Word]) -> [Word]
+  | RtError = match heap_pvec_root_body(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  (_, body) -> pvec_visit_body(heap, body, init, visit),
+};
+
+/// Materializes persistent vector [w] into a `[Word]` array in `O(N)` time.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: `PVecRoot` word.
+///
+/// ## Returns
+/// Array of element [Word]s in index order, or [#rtErr].
+heap_pvec_to_vec(heap: RtHeap, w: Word) -> [Word] | RtError = match heap_pvec_root_body(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  (_addr, body) -> pvec_collect_body(heap, body),
+};

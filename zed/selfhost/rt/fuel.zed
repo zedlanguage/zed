@@ -1,0 +1,370 @@
+//! Mirrors: crates/zed-rt/src/fuel.rs
+
+import rt.word_atoms.{mask_u32, mask_u64};
+
+/// Inline active `@fuel(n)` SCC nesting depth before spilling to overflow (`64`).
+///
+/// ## Returns
+/// Constant `64`.
+inline_fuel_depth() -> int = 64;
+
+/// Active `@fuel(n)` SCC runtime scope bound to its outermost `[rem, tripped]` slot.
+///
+/// ## Fields
+/// - [scc_id]: Dense `u32` SCC ID shared by mutually recursive peers.
+/// - [counter_ptr]: Aligned address/handle of the outermost trampoline counter slot.
+struct FuelScope { scc_id: int, counter_ptr: int }
+
+/// Internal scope stack entry tagging C-ABI-validated live stack slots.
+///
+/// ## Fields
+/// - [scope]: Active [FuelScope].
+/// - [live_slot]: `true` when registered via `enter_live_slot`.
+struct FuelEntry { scope: FuelScope, live_slot: bool }
+
+/// Compact `O(1)` open-addressed power-of-two table mapping `scc_id -> stack_idx + 1`.
+///
+/// Stores `0` in [vals] for empty slots and uses backward-shift deletion so tombstones never accumulate.
+///
+/// ## Fields
+/// - [keys]: Stored `u32` SCC keys.
+/// - [vals]: Stored `stack_idx + 1` values (`0` = empty slot).
+/// - [len]: Count of live entries.
+struct OverflowIndex { keys: [int], vals: [int], len: int }
+
+/// Creates an empty [OverflowIndex] with zero capacity.
+///
+/// ## Returns
+/// Empty [OverflowIndex].
+overflow_index_new() -> OverflowIndex = OverflowIndex(keys: [], vals: [], len: 0);
+
+/// Computes Fibonacci-hash slot index for [key] under power-of-two [mask].
+///
+/// ## Params
+/// - [key]: Unsigned 32-bit SCC ID.
+/// - [mask]: `capacity - 1` bitmask.
+///
+/// ## Returns
+/// Bucket index in `[0, mask]`.
+overflow_hash_slot(key: int, mask: int) -> int = bitAnd(
+  shr(mask_u64(mask_u32(key) * 11400714819323198485), 32),
+  mask,
+);
+
+/// Computes the next power of two `>= n` (at least `1`).
+///
+/// ## Params
+/// - [n]: Minimum required capacity.
+///
+/// ## Returns
+/// Smallest power of two `>= n`.
+local next_pow2(n: int) -> int = loop {
+  initial .p = 1;
+  while p < n;
+  p' = p * 2;
+}.p;
+
+/// Grows [idx] to at least [min_cap] (rounded up to power of two) and rehashes all entries.
+///
+/// ## Params
+/// - [idx]: Existing [OverflowIndex].
+/// - [min_cap]: Minimum required slot capacity.
+///
+/// ## Returns
+/// Grown [OverflowIndex].
+overflow_index_grow(idx: OverflowIndex, min_cap: int) -> OverflowIndex {
+  doubled = idx.vals.len * 2;
+  base = if doubled > min_cap then doubled else min_cap;
+  new_cap = next_pow2(if base < 1 then 1 else base);
+  mask = new_cap - 1;
+  empty_arr = loop i {
+    initial .z: [int] = [];
+    while i < new_cap;
+    z' = z.push(0);
+  }.z;
+  rebuilt = loop i {
+    initial .ks = empty_arr;
+    initial .vs = empty_arr;
+    while i < idx.vals.len;
+    v = idx.vals[i] else #outOfBounds -> 0;
+    if v != 0 {
+      k = idx.keys[i] else #outOfBounds -> 0;
+      pos = loop {
+        initial .p = overflow_hash_slot(k, mask);
+        while (vs[p] else #outOfBounds -> 0) != 0;
+        p' = bitAnd(p + 1, mask);
+      }.p;
+      ks' = ks.set(pos, k) else #outOfBounds -> [];
+      vs' = vs.set(pos, v) else #outOfBounds -> [];
+    };
+  };
+  OverflowIndex(keys: rebuilt.ks, vals: rebuilt.vs, len: idx.len)
+}
+
+/// Looks up [key] in [idx], returning `stack_idx` or [#none].
+///
+/// ## Params
+/// - [idx]: Table to query.
+/// - [key]: `u32` SCC ID.
+///
+/// ## Returns
+/// Stored 0-based stack index, or [#none].
+overflow_index_get(idx: OverflowIndex, key: int) -> int | #none {
+  if idx.vals.len == 0 { #none } else {
+    mask = idx.vals.len - 1;
+    st = loop {
+      initial p = overflow_hash_slot(key, mask);
+      initial .found = false;
+      initial .val = 0;
+      initial done = false;
+      while !done;
+      v = idx.vals[p] else #outOfBounds -> 0;
+      if v == 0 {
+        done' = true;
+      } else if (idx.keys[p] else #outOfBounds -> 0) == key {
+        found' = true;
+        val' = v - 1;
+        done' = true;
+      } else {
+        p' = bitAnd(p + 1, mask);
+      };
+    };
+    if st.found then st.val else #none
+  }
+}
+
+/// Inserts or updates `(key, stack_pos)` in [idx], growing at load factor `> 0.5`.
+///
+/// ## Params
+/// - [idx]: Owned [OverflowIndex].
+/// - [key]: `u32` SCC ID.
+/// - [stack_pos]: 0-based stack index.
+///
+/// ## Returns
+/// Updated [OverflowIndex].
+overflow_index_insert(idx: OverflowIndex, key: int, stack_pos: int) -> OverflowIndex {
+  t = if (idx.len + 1) * 2 > idx.vals.len { overflow_index_grow(idx, 256) } else { idx };
+  mask = t.vals.len - 1;
+  probe = loop {
+    initial .p = overflow_hash_slot(key, mask);
+    initial .is_new = false;
+    initial done = false;
+    while !done;
+    v = t.vals[p] else #outOfBounds -> 0;
+    if v == 0 {
+      is_new' = true;
+      done' = true;
+    } else if (t.keys[p] else #outOfBounds -> 0) == key {
+      done' = true;
+    } else {
+      p' = bitAnd(p + 1, mask);
+    };
+  };
+  nks = t.keys.set(probe.p, key) else #outOfBounds -> [];
+  nvs = t.vals.set(probe.p, stack_pos + 1) else #outOfBounds -> [];
+  nlen = if probe.is_new then t.len + 1 else t.len;
+  OverflowIndex(keys: nks, vals: nvs, len: nlen)
+}
+
+/// Removes [key] from [idx] using exact backward-shift deletion (zero tombstones).
+///
+/// ## Params
+/// - [idx]: Owned [OverflowIndex].
+/// - [key]: `u32` SCC ID to remove.
+///
+/// ## Returns
+/// Updated [OverflowIndex].
+overflow_index_remove(idx: OverflowIndex, key: int) -> OverflowIndex {
+  if idx.vals.len == 0 { idx } else {
+    mask = idx.vals.len - 1;
+    // Locate the slot holding `key` (or exit early if absent).
+    loc = loop {
+      initial .p = overflow_hash_slot(key, mask);
+      initial .found = false;
+      initial done = false;
+      while !done;
+      v = idx.vals[p] else #outOfBounds -> 0;
+      if v == 0 {
+        done' = true;
+      } else if (idx.keys[p] else #outOfBounds -> 0) == key {
+        found' = true;
+        done' = true;
+      } else {
+        p' = bitAnd(p + 1, mask);
+      };
+    };
+    if !loc.found { idx } else {
+      ks0: [int] = idx.keys.set(loc.p, 0) else #outOfBounds -> [];
+      vs0: [int] = idx.vals.set(loc.p, 0) else #outOfBounds -> [];
+      // Backward-shift subsequent displaced entries in the probe cluster.
+      shifted = loop {
+        initial .ks = ks0;
+        initial .vs = vs0;
+        initial hole = loc.p;
+        initial cur = bitAnd(loc.p + 1, mask);
+        initial done = false;
+        while !done;
+        v = vs[cur] else #outOfBounds -> 0;
+        if v == 0 {
+          done' = true;
+        } else {
+          k = ks[cur] else #outOfBounds -> 0;
+          home = overflow_hash_slot(k, mask);
+          dist_home = bitAnd(cur - home, mask);
+          dist_hole = bitAnd(cur - hole, mask);
+          if dist_home >= dist_hole {
+            ks1: [int] = ks.set(hole, k) else #outOfBounds -> [];
+            vs1: [int] = vs.set(hole, v) else #outOfBounds -> [];
+            ks' = ks1.set(cur, 0) else #outOfBounds -> [];
+            vs' = vs1.set(cur, 0) else #outOfBounds -> [];
+            hole' = cur;
+          };
+          cur' = bitAnd(cur + 1, mask);
+        };
+      };
+      OverflowIndex(keys: shifted.ks, vals: shifted.vs, len: idx.len - 1)
+    }
+  }
+}
+
+/// Active `@fuel(n)` SCC scope stack with `O(1)` lookup on deep nesting (`D > 64`).
+///
+/// ## Fields
+/// - [entries]: Active [FuelEntry] stack (`0..inline_fuel_depth()` inline, beyond spills).
+/// - [overflow_idx]: Active [OverflowIndex] populated whenever `entries.len > 64`.
+struct FuelScopeStack { entries: [FuelEntry], overflow_idx: OverflowIndex }
+
+/// Creates an empty [FuelScopeStack] with zero allocations.
+///
+/// ## Returns
+/// Empty [FuelScopeStack].
+fuel_scope_stack_new() -> FuelScopeStack = FuelScopeStack(entries: [], overflow_idx: overflow_index_new());
+
+/// Returns current active SCC nesting depth.
+///
+/// ## Params
+/// - [st]: Fuel scope stack.
+///
+/// ## Returns
+/// Non-negative active scope count.
+fuel_scope_stack_len(st: FuelScopeStack) -> int = st.entries.len;
+
+/// Locates an already-active scope for [scc_id] (`O(1)` via overflow index when `len > 64`).
+///
+/// ## Params
+/// - [st]: Fuel scope stack.
+/// - [scc_id]: Target SCC ID.
+///
+/// ## Returns
+/// Existing `counter_ptr`, or [#none].
+local find_active_scope(st: FuelScopeStack, scc_id: int) -> int | #none {
+  if st.entries.len > inline_fuel_depth() {
+    match overflow_index_get(st.overflow_idx, scc_id) {
+      #none -> #none,
+      pos -> {
+        e = st.entries[pos]
+          else #outOfBounds -> FuelEntry(scope: FuelScope(scc_id: 0, counter_ptr: 0), live_slot: false);
+        e.scope.counter_ptr
+      },
+    }
+  } else {
+    res = loop {
+      initial idx = st.entries.len;
+      initial .found = false;
+      initial .ptr = 0;
+      while idx > 0 && !found;
+      i = idx - 1;
+      e = st.entries[i]
+        else #outOfBounds -> FuelEntry(scope: FuelScope(scc_id: 0, counter_ptr: 0), live_slot: false);
+      if e.scope.scc_id == scc_id {
+        found' = true;
+        ptr' = e.scope.counter_ptr;
+      };
+      idx' = i;
+    };
+    if res.found then res.ptr else #none
+  }
+}
+
+/// Core scope-entry helper shared by [fuel_scope_enter] and `fuel_scope_enter_live_slot`.
+///
+/// ## Params
+/// - [st]: Owned [FuelScopeStack].
+/// - [scc_id]: Dense `u32` SCC ID.
+/// - [stack_slot_ptr]: Caller trampoline's `[rem, tripped]` slot address.
+/// - [live_slot]: `true` when validated by C-ABI `zed_rt_fuel_enter`.
+///
+/// ## Returns
+/// Pair `(updated_stack, active_counter_ptr)`.
+local enter_inner(st: FuelScopeStack, scc_id: int, stack_slot_ptr: int, live_slot: bool) -> (
+  FuelScopeStack,
+  int,
+) {
+  sid = mask_u32(scc_id);
+  match find_active_scope(st, sid) {
+    #none -> {
+      entry = FuelEntry(scope: FuelScope(scc_id: sid, counter_ptr: stack_slot_ptr), live_slot:);
+      pos = st.entries.len;
+      entries2 = st.entries.push(entry);
+      if pos < inline_fuel_depth() {
+        (FuelScopeStack(entries: entries2, overflow_idx: st.overflow_idx), stack_slot_ptr)
+      } else {
+        idx1 = if pos == inline_fuel_depth() {
+          // Seed `overflow_idx` with all 64 inline entries on first spill.
+          loop i {
+            initial .t = st.overflow_idx;
+            while i < inline_fuel_depth();
+            e = st.entries[i]
+              else #outOfBounds -> FuelEntry(scope: FuelScope(scc_id: 0, counter_ptr: 0), live_slot: false);
+            t' = overflow_index_insert(t, e.scope.scc_id, i);
+          }.t
+        } else { st.overflow_idx };
+        idx2 = overflow_index_insert(idx1, sid, pos);
+        (FuelScopeStack(entries: entries2, overflow_idx: idx2), stack_slot_ptr)
+      }
+    },
+    existing_ptr -> (st, existing_ptr),
+  }
+}
+
+/// Enters a fueled SCC trampoline with its local [stack_slot_ptr].
+///
+/// Reuses an already-active scope for [scc_id] without pushing if present.
+///
+/// ## Params
+/// - [st]: Owned [FuelScopeStack].
+/// - [scc_id]: Dense `u32` SCC ID.
+/// - [stack_slot_ptr]: Caller's local counter slot address.
+///
+/// ## Returns
+/// Pair `(updated_stack, active_counter_ptr)`.
+fuel_scope_enter(st: FuelScopeStack, scc_id: int, stack_slot_ptr: int) -> (FuelScopeStack, int) = enter_inner(
+  st,
+  scc_id,
+  stack_slot_ptr,
+  false,
+);
+
+/// Pops the top active fuel scope iff its `scc_id` matches [scc_id].
+///
+/// ## Params
+/// - [st]: Owned [FuelScopeStack].
+/// - [scc_id]: SCC ID expected at the top of the stack.
+///
+/// ## Returns
+/// Updated [FuelScopeStack].
+fuel_scope_exit(st: FuelScopeStack, scc_id: int) -> FuelScopeStack {
+  if st.entries.len == 0 { st } else {
+    sid = mask_u32(scc_id);
+    top = st.entries[st.entries.len - 1]
+      else #outOfBounds -> FuelEntry(scope: FuelScope(scc_id: -1, counter_ptr: 0), live_slot: false);
+    if top.scope.scc_id != sid { st } else {
+      was_overflow = st.entries.len > inline_fuel_depth();
+      (rest, _popped) = st.entries.pop() else #empty -> ([], top);
+      next_idx = if !was_overflow { st.overflow_idx } else if rest.len <= inline_fuel_depth() {
+        overflow_index_new()
+      } else { overflow_index_remove(st.overflow_idx, sid) };
+      FuelScopeStack(entries: rest, overflow_idx: next_idx)
+    }
+  }
+}

@@ -1,0 +1,29 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.codec_bin_core.{bin_cursor_new};
+
+import rt.rt_core_io_ports_rvc_bin_varint.{
+  decode_sleb128,
+  decode_uleb128,
+  encode_sleb128,
+  encode_uleb128,
+  zigzag_encode,
+};
+
+/// Round-trips [u] through ULEB128 and [s] through zigzag and SLEB128.
+///
+/// ## Params
+/// - [u]: Unsigned value to encode.
+/// - [s]: Signed value to encode.
+///
+/// ## Returns
+/// `[zigzag, uleb_len, uleb bytes..., udec, sleb_len, sleb bytes..., sdec]`, with `-1` for a failed decode.
+probe_varint(u: int, s: int) -> [int] {
+  // Unsigned encode, then decode the produced bytes.
+  (ub, ulen) = encode_uleb128(u, []);
+  udec = match decode_uleb128(bin_cursor_new(ub)) { (_, v) -> v, _ -> -1 };
+  // Signed encode, then decode the produced bytes.
+  (sb, slen) = encode_sleb128(s, []);
+  sdec = match decode_sleb128(bin_cursor_new(sb)) { (_, v) -> v, _ -> -1 };
+  [zigzag_encode(s), ulen].concat(ub).push(udec).push(slen).concat(sb).push(sdec)
+}

@@ -1,0 +1,31 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.stack_guard.{stack_guard_enter, stack_guard_leave, stack_guard_new};
+
+/// Enters [n] frames under a guard limited to [limit], then leaves [m] frames.
+///
+/// ## Params
+/// - [limit]: Stack guard depth limit.
+/// - [n]: Number of enter attempts.
+/// - [m]: Number of leaves.
+///
+/// ## Returns
+/// `[overflow count, final depth, peak depth]`.
+probe_stack(limit: int, n: int, m: int) -> [int] {
+  // Count enters that report an overflow atom (non-zero payload).
+  st = loop i {
+    initial .g = stack_guard_new(limit);
+    initial .bad = 0;
+    while i < n;
+    (g2, w) = stack_guard_enter(g);
+    g' = g2;
+    bad' = if w.payload == 0 then bad else bad + 1;
+  };
+  // Leaving saturates at depth `0`.
+  g3 = loop j {
+    initial .g = st.g;
+    while j < m;
+    g' = stack_guard_leave(g);
+  }.g;
+  [st.bad, g3.depth, g3.peak]
+}

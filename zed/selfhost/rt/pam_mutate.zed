@@ -1,0 +1,141 @@
+//! Mirrors: crates/zed-rt/src/pam_mutate.rs
+
+import rt.pam_monoid.{PamMonoid};
+
+import rt.pam_mutate_path.{PathStep, find_path, rebuild_nonempty_path};
+
+import rt.pam_node.{
+  alloc_node,
+  is_unique_ptr,
+  node_ref,
+  node_set,
+  refresh_node,
+  release_opt,
+  retain_live_opt,
+};
+
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none, record_reuse_opt};
+
+import rt.pam_types.{PamError, PamOrdFn, PamVal};
+
+/// Updates an existing uniquely owned node [found] and refreshes every unique ancestor along [path] in place
+/// with zero allocations.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [found]: Target node handle (`rc == 1`).
+/// - [path]: Uniquely owned ancestor steps above [found].
+/// - [val]: Replacement value.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// Updated `(arena, budget)` pair.
+local update_unique_in_place(
+  arena: PamArena,
+  m: PamMonoid,
+  found: int,
+  path: [PathStep],
+  val: PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget) {
+  n = node_ref(arena, found);
+  a1 = refresh_node(node_set(arena, found, n with { val = val }), m, found);
+  (a2, b2) = record_reuse_opt(a1, budget);
+  res = loop {
+    initial .a = a2;
+    initial .b = b2;
+    initial idx = path.len;
+    while idx > 0;
+    i_next = idx - 1;
+    st = path[i_next] else #outOfBounds -> PathStep(ptr: opt_node_none(), went_left: false);
+    a_ref = refresh_node(a, m, st.ptr);
+    (a_r, b_r) = record_reuse_opt(a_ref, b);
+    a' = a_r;
+    b' = b_r;
+    idx' = i_next;
+  };
+  (res.a, res.b)
+}
+
+/// Allocates a copy-on-write replacement for shared matching node [found] with [val].
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [first]: Original root handle (released on OOM).
+/// - [found]: Shared matching node handle.
+/// - [val]: Replacement value.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, new_node)` or `(arena, budget, PamError)`.
+local replace_shared_found(
+  arena: PamArena,
+  m: PamMonoid,
+  first: int,
+  found: int,
+  val: PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  n = node_ref(arena, found);
+  a1 = retain_live_opt(retain_live_opt(arena, n.left), n.right);
+  (a2, b2, res) = alloc_node(a1, m, n.key, val, n.left, n.right, budget);
+  match res { #pamErr(e) -> (release_opt(a2, first), b2, #pamErr(e)), p -> (a2, b2, p) }
+}
+
+/// Inserts or updates `(key, val)` in owned [root] under [ord].
+///
+/// When [key] exists along an exclusively owned (`rc == 1`) path, updates the value and ancestor summaries in
+/// place with zero allocations.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [root]: Owned optional root handle (`-1` if empty).
+/// - [ord]: Key comparator.
+/// - [key]: Entry key.
+/// - [val]: Entry value.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, new_root)` or `(arena, budget, PamError)`.
+insert_owned(
+  arena: PamArena,
+  m: PamMonoid,
+  root: int,
+  ord: PamOrdFn,
+  key: PamVal,
+  val: PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  if opt_node_is_none(root) {
+    alloc_node(arena, m, key, val, opt_node_none(), opt_node_none(), budget)
+  } else {
+    match find_path(arena, root, ord, key) {
+      #pamErr(e) -> (release_opt(arena, root), budget, #pamErr(e)),
+      fp -> {
+        depth = fp.path.len;
+        if !opt_node_is_none(fp.found) && fp.unique_prefix == depth && is_unique_ptr(arena, fp.found) {
+          // Zero-allocation Perceus in-place value and summary update.
+          (a1, b1) = update_unique_in_place(arena, m, fp.found, fp.path, val, budget);
+          (a1, b1, root)
+        } else {
+          (a1, b1, child_res, rebalance) = if !opt_node_is_none(fp.found) {
+            (ar, br, rep) = replace_shared_found(arena, m, root, fp.found, val, budget);
+            (ar, br, rep, false)
+          } else {
+            (an, bn, leaf) = alloc_node(arena, m, key, val, opt_node_none(), opt_node_none(), budget);
+            match leaf { #pamErr(e) -> (release_opt(an, root), bn, #pamErr(e), true), p -> (an, bn, p, true) }
+          };
+          match child_res {
+            #pamErr(e) -> (a1, b1, #pamErr(e)),
+            child -> if depth == 0 { (release_opt(a1, root), b1, child) } else {
+              rebuild_nonempty_path(a1, m, root, fp.path, fp.unique_prefix, child, rebalance, b1)
+            },
+          }
+        }
+      },
+    }
+  }
+}

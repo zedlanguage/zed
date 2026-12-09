@@ -1,0 +1,96 @@
+//! Mirrors: crates/zed-rt/src/memo/hasher.rs
+
+import hash.blake3.{blake3_hash, blake3_new_derive_key};
+
+import rt.memo.{FactAddr, fact_addr_from_bytes};
+
+import rt.memo.framing.{framing_tags, push_le_bytes, str_to_utf8_bytes};
+
+import rt.word_atoms.{mask_u64, u64_max};
+
+/// Typed domain-separation context for [FactHasher].
+///
+/// ## Fields
+/// - [kind]: `1`=Value, `2`=FactAddr, `3`=MemoContext, `4`=Custom.
+/// - [custom_tag]: Custom domain string when `kind == 4`.
+struct FactDomain { kind: int, custom_tag: Utf8String }
+
+/// Returns `FactDomain::Value` (`"zed.domain.value.v1"`).
+///
+/// ## Returns
+/// Value domain descriptor.
+fact_domain_value() -> FactDomain = FactDomain(kind: 1, custom_tag: "");
+
+/// Returns `FactDomain::Custom(tag_str)`.
+///
+/// ## Params
+/// - [tag_str]: Custom domain separation string.
+///
+/// ## Returns
+/// Custom domain descriptor.
+fact_domain_custom(tag_str: Utf8String) -> FactDomain = FactDomain(kind: 4, custom_tag: tag_str);
+
+/// Domain-separated, length-framed BLAKE3-256 structured hasher for runtime facts.
+///
+/// ## Fields
+/// - [use_derive_key]: `true` for standard `zed.domain.*.v1` KDF contexts, `false` for `Custom`.
+/// - [derive_context]: Context string when [use_derive_key] is `true`.
+/// - [buf]: Accumulated length-framed byte stream.
+struct FactHasher { use_derive_key: bool, derive_context: Utf8String, buf: [int] }
+
+/// Initializes a framed [FactHasher] under [domain].
+///
+/// ## Params
+/// - [domain]: Typed [FactDomain].
+///
+/// ## Returns
+/// Fresh [FactHasher].
+fact_hasher_new(domain: FactDomain) -> FactHasher = if domain.kind == 1 {
+  FactHasher(use_derive_key: true, derive_context: "zed.domain.value.v1", buf: [])
+} else if domain.kind == 2 {
+  FactHasher(use_derive_key: true, derive_context: "zed.domain.fact_addr.v1", buf: [])
+} else if domain.kind == 3 {
+  FactHasher(use_derive_key: true, derive_context: "zed.domain.memo_context.v1", buf: [])
+} else {
+  ft = framing_tags();
+  tag_bytes = str_to_utf8_bytes(domain.custom_tag);
+  b1 = push_le_bytes([ft.custom_domain], mask_u64(tag_bytes.len), 8);
+  FactHasher(use_derive_key: false, derive_context: "", buf: b1.concat(tag_bytes))
+};
+
+/// Appends a little-endian `u64` length prefix onto [h].
+///
+/// ## Params
+/// - [h]: Owned [FactHasher].
+/// - [len]: Non-negative element/byte length.
+///
+/// ## Returns
+/// Updated [FactHasher].
+fact_hasher_write_len(h: FactHasher, len: int) -> FactHasher {
+  len64 = if len < 0 then 0 else if len > u64_max() then u64_max() else len;
+  h with { buf = push_le_bytes(h.buf, len64, 8) }
+}
+
+/// Writes a length-framed byte slice into [h].
+///
+/// ## Params
+/// - [h]: Owned [FactHasher].
+/// - [bytes]: Raw byte array (`0..=255`).
+///
+/// ## Returns
+/// Updated [FactHasher].
+fact_hasher_write_bytes(h: FactHasher, bytes: [int]) -> FactHasher {
+  h1 = fact_hasher_write_len(h with { buf = h.buf.push(framing_tags().bytes_tag) }, bytes.len);
+  h1 with { buf = h1.buf.concat(bytes) }
+}
+
+/// Finalizes [h] into its canonical 256-bit [FactAddr].
+///
+/// ## Params
+/// - [h]: Completed [FactHasher].
+///
+/// ## Returns
+/// 32-byte [FactAddr].
+fact_hasher_finish(h: FactHasher) -> FactAddr = if h.use_derive_key {
+  fact_addr_from_bytes(blake3_new_derive_key(h.derive_context).update(h.buf).finalize)
+} else { fact_addr_from_bytes(blake3_hash(h.buf)) };

@@ -1,0 +1,380 @@
+//! Mirrors: crates/zed-rt/src/pvec/chunk_inplace.rs
+
+import rt.heap.{heap_bump_reuse_count};
+
+import rt.heap_coll.{PVecRootBody, heap_is_unique_ptr, heap_set_header_len, heap_write_pvec_root};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pvec.chunk_tree.{
+  ChunkPayload,
+  chunk_slot_elems,
+  chunk_slot_len,
+  chunk_slot_node,
+  chunk_slot_shift,
+  read_chunk_node,
+};
+
+import rt.pvec_node.{
+  heap_alloc_pvec_node,
+  max_pvec_depth,
+  pvec_bits,
+  pvec_branch,
+  pvec_mask,
+  pvec_node_cap,
+  pvec_node_len,
+  pvec_node_word_at,
+  pvec_replace_node_slot_in_place,
+  pvec_write_word_at,
+};
+
+import rt.word.{Word, word_as_int, word_int, word_unit};
+
+/// Maximum radix shift allowed for an in-place chunk root (`(MAX_PVEC_DEPTH - 1) * 5 = 35`).
+///
+/// ## Returns
+/// Constant `35`.
+max_chunk_radix_shift() -> int = (max_pvec_depth() - 1) * pvec_bits();
+
+/// Result of attempting an in-place radix-32 append inside the rightmost chunk.
+///
+/// ## Fields
+/// - [heap]: Updated [RtHeap] (unchanged when [applied] is `false`).
+/// - [applied]: `true` when in-place append succeeded, `false` to fall back to persistent copy.
+/// - [grew]: `true` when a full chunk grew one radix level and replaced `(node, shift)`.
+/// - [new_root]: New radix root word when [grew] is `true`.
+/// - [new_shift]: New radix shift when [grew] is `true`.
+local struct ChunkRadixPushRes { heap: RtHeap, applied: bool, grew: bool, new_root: Word, new_shift: int }
+
+/// Appends an already-retained [val] into the rightmost chunk of uniquely owned [old] in place.
+///
+/// Callers MUST retain [val] before calling so self-insertion (`val == old`) sees `rc >= 2` and falls back
+/// cleanly to the persistent copy path with zero reference cycles. Returns `(heap, #none)` without mutating
+/// [heap] when any node on the path is shared.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap] (with [val] already retained).
+/// - [old]: Consumed `PVecRoot` word in chunk-tree mode.
+/// - [old_addr]: Validated 1-based slot address of [old].
+/// - [body]: Decoded [PVecRootBody] (`pad == 1`).
+/// - [val]: Already-retained element [Word] to append.
+///
+/// ## Returns
+/// Pair `(updated_heap, reused_word_or_none)`, or [#rtErr].
+chunk_push_in_place(heap: RtHeap, old: Word, old_addr: int, body: PVecRootBody, val: Word) -> (
+  RtHeap,
+  Word | #none,
+)
+  | RtError {
+  if !heap_is_unique_ptr(heap, old_addr) { (heap, #none) } else {
+    // Walk down the rightmost chunk-tree spine verifying every node is uniquely owned.
+    walk = loop {
+      initial cur = body.root;
+      initial .spine: [int] = [];
+      initial .all_unique = true;
+      initial done = false;
+      while !done && all_unique;
+      addr = heap_opt_ptr(cur);
+      if addr <= 0 {
+        done' = true;
+      } else if !heap_is_unique_ptr(heap, addr) {
+        all_unique' = false;
+      } else {
+        spine' = spine.push(addr);
+        cur' = read_chunk_node(heap, addr).right;
+      };
+    };
+    if !walk.all_unique || walk.spine.len == 0 { (heap, #none) } else {
+      depth = walk.spine.len;
+      last_addr = walk.spine[depth - 1] else #outOfBounds -> 0;
+      last = read_chunk_node(heap, last_addr);
+      match chunk_radix_push_in_place(heap, last.chunk, val) {
+        #rtErr(e) -> #rtErr(e),
+        res -> if !res.applied { (res.heap, #none) } else {
+          // Increment `elems` along every ancestor above `last_addr` on the right spine.
+          h_anc = loop i {
+            initial .h = res.heap;
+            while i < depth - 1;
+            anc_addr = walk.spine[i] else #outOfBounds -> 0;
+            cur_elems = word_as_int(pvec_node_word_at(h, anc_addr, chunk_slot_elems())) else #none -> 0;
+            h' = pvec_write_word_at(h, anc_addr, chunk_slot_elems(), word_int(cur_elems + 1));
+          }.h;
+          // Update `last_addr` metadata (`elems`, `len`, and optional grown `(node, shift)`).
+          h_last = update_last_chunk_after_push(h_anc, last_addr, res.grew, res.new_root, res.new_shift);
+          h_root = heap_write_pvec_root(h_last, old_addr, body with { len = body.len + 1 });
+          (heap_bump_reuse_count(h_root), old)
+        },
+      }
+    }
+  }
+}
+
+/// Updates the rightmost chunk-tree node [last_addr] after an in-place radix append.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [last_addr]: 1-based slot address of the rightmost chunk-tree tuple.
+/// - [grew]: `true` when the chunk radix root grew one level.
+/// - [new_root]: New radix root word when [grew] is `true`.
+/// - [new_shift]: New radix shift when [grew] is `true`.
+///
+/// ## Returns
+/// Updated [RtHeap].
+local update_last_chunk_after_push(
+  heap: RtHeap,
+  last_addr: int,
+  grew: bool,
+  new_root: Word,
+  new_shift: int,
+) -> RtHeap {
+  cur_elems = word_as_int(pvec_node_word_at(heap, last_addr, chunk_slot_elems())) else #none -> 0;
+  cur_len = word_as_int(pvec_node_word_at(heap, last_addr, chunk_slot_len())) else #none -> 0;
+  h1 = pvec_write_word_at(heap, last_addr, chunk_slot_elems(), word_int(cur_elems + 1));
+  h2 = pvec_write_word_at(h1, last_addr, chunk_slot_len(), word_int(cur_len + 1));
+  if grew {
+    h3 = pvec_write_word_at(h2, last_addr, chunk_slot_node(), new_root);
+    pvec_write_word_at(h3, last_addr, chunk_slot_shift(), word_int(new_shift))
+  } else { h2 }
+}
+
+/// Appends [val] into [chunk]'s left-packed radix-32 subtree in place.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [chunk]: Target rightmost [ChunkPayload].
+/// - [val]: Already-retained element [Word] to append.
+///
+/// ## Returns
+/// [ChunkRadixPushRes] describing whether mutation succeeded or grew one level, or [#rtErr].
+local chunk_radix_push_in_place(heap: RtHeap, chunk: ChunkPayload, val: Word) -> ChunkRadixPushRes | RtError {
+  raw_shift = chunk.shift;
+  sh = if raw_shift < 0 then 0 else raw_shift;
+  cap_at_shift = shl(pvec_branch(), sh);
+  if chunk.len == cap_at_shift {
+    // Full radix chunk: grow root one level if within `max_chunk_radix_shift()`.
+    if chunk.shift + pvec_bits() > max_chunk_radix_shift() {
+      ChunkRadixPushRes(heap:, applied: false, grew: false, new_root: word_unit(), new_shift: 0)
+    } else {
+      match alloc_radix_tail_chain(heap, chunk.shift, val) {
+        #rtErr(e) -> #rtErr(e),
+        (h1, branch) -> match heap_alloc_pvec_node(h1, [chunk.node, branch]) {
+          #rtErr(e) -> #rtErr(e),
+          (h2, new_root) -> ChunkRadixPushRes(
+            heap: h2,
+            applied: true,
+            grew: true,
+            new_root:,
+            new_shift: chunk.shift + pvec_bits(),
+          ),
+        },
+      }
+    }
+  } else {
+    // Descend unique radix spine to append at index `chunk.len`.
+    chunk_radix_descend_push(heap, chunk.node, chunk.shift, chunk.len, val)
+  }
+}
+
+/// Descends a non-full radix chunk to append [val] at [idx] in place.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [root_node]: Radix root `PVecNode` word.
+/// - [init_shift]: Initial bit shift at [root_node].
+/// - [idx]: Append index (`idx == chunk.len < cap_at_shift`).
+/// - [val]: Already-retained element [Word].
+///
+/// ## Returns
+/// [ChunkRadixPushRes], or [#rtErr].
+local chunk_radix_descend_push(
+  heap: RtHeap,
+  root_node: Word,
+  init_shift: int,
+  idx: int,
+  val: Word,
+) -> ChunkRadixPushRes | RtError {
+  st = loop {
+    initial .h = heap;
+    initial cur = root_node;
+    initial level = init_shift;
+    initial .applied = false;
+    initial done = false;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while !done && !has_err;
+    addr = heap_opt_ptr(cur);
+    if addr <= 0 || !heap_is_unique_ptr(h, addr) {
+      done' = true;
+    } else {
+      nlen = pvec_node_len(h, addr);
+      raw_cap = pvec_node_cap(h, addr);
+      ncap = if raw_cap < pvec_branch() then raw_cap else pvec_branch();
+      lvl = if level < 0 then 0 else level;
+      slot = bitAnd(shr(idx, lvl), pvec_mask());
+      if level == 0 {
+        if nlen >= ncap || slot != nlen {
+          done' = true;
+        } else {
+          // Zero-allocation in-place leaf append.
+          h1 = pvec_write_word_at(h, addr, nlen, val);
+          h' = heap_set_header_len(h1, addr, nlen + 1);
+          applied' = true;
+          done' = true;
+        };
+      } else if slot < nlen {
+        cur' = pvec_node_word_at(h, addr, slot);
+        level' = level - pvec_bits();
+      } else {
+        // Attach a fresh tail chain into the next free slot of this unique internal node.
+        match alloc_radix_tail_chain(h, level - pvec_bits(), val) {
+          #rtErr(e) -> {
+            has_err' = true;
+            err' = e;
+          },
+          (h1, branch) -> {
+            h2 = pvec_write_word_at(h1, addr, nlen, branch);
+            h' = heap_set_header_len(h2, addr, nlen + 1);
+            applied' = true;
+            done' = true;
+          },
+        };
+      };
+    };
+  };
+  if st.has_err { #rtErr(st.err) } else {
+    ChunkRadixPushRes(heap: st.h, applied: st.applied, grew: false, new_root: word_unit(), new_shift: 0)
+  }
+}
+
+/// Allocates a single-element radix-32 chain of height `shift / 5` holding owned [val].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [shift]: Target chain shift (`0`, `5`, `10`, ...).
+/// - [val]: Owned leaf element [Word].
+///
+/// ## Returns
+/// Pair `(updated_heap, chain_root_word)`, or [#rtErr].
+local alloc_radix_tail_chain(heap: RtHeap, shift: int, val: Word) -> (RtHeap, Word)
+  | RtError = match heap_alloc_pvec_node(heap, [val]) {
+  #rtErr(e) -> #rtErr(e),
+  (h0, leaf) -> {
+    res = loop {
+      initial .h = h0;
+      initial .child = leaf;
+      initial cur_shift = 0;
+      initial .has_err = false;
+      initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+      while cur_shift < shift && !has_err;
+      match heap_alloc_pvec_node(h, [child]) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err' = e;
+        },
+        (h2, parent) -> {
+          h' = h2;
+          child' = parent;
+          cur_shift' = cur_shift + pvec_bits();
+        },
+      };
+    };
+    if res.has_err then #rtErr(res.err) else (res.h, res.child)
+  },
+};
+
+/// Replaces element [idx] with already-retained [val] in place on uniquely owned [old].
+///
+/// Returns `(updated_heap, old)` with zero heap allocations when [old], its chunk-tree descent path, and its
+/// radix leaf path all have `refcount == 1`; otherwise returns `(heap, #none)` leaving [heap] untouched.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap] (with [val] already retained).
+/// - [old]: Consumed `PVecRoot` word in chunk-tree mode.
+/// - [old_addr]: Validated 1-based slot address of [old].
+/// - [body]: Decoded [PVecRootBody] (`pad == 1`).
+/// - [idx]: 0-based element index (`0 <= idx < body.len`).
+/// - [val]: Already-retained replacement [Word].
+///
+/// ## Returns
+/// Pair `(updated_heap, reused_word_or_none)`.
+chunk_set_in_place(heap: RtHeap, old: Word, old_addr: int, body: PVecRootBody, idx: int, val: Word) -> (
+  RtHeap,
+  Word | #none,
+) {
+  if !heap_is_unique_ptr(heap, old_addr) { (heap, #none) } else {
+    walk = loop {
+      initial cur = body.root;
+      initial rem = idx;
+      initial .found = false;
+      initial .target_chunk = ChunkPayload(node: word_unit(), len: 0, shift: 0);
+      initial .local_idx = 0;
+      initial done = false;
+      while !done;
+      addr = heap_opt_ptr(cur);
+      if addr <= 0 || !heap_is_unique_ptr(heap, addr) {
+        done' = true;
+      } else {
+        cn = read_chunk_node(heap, addr);
+        if rem < cn.left_elems {
+          cur' = cn.left;
+        } else if rem < cn.left_elems + cn.chunk.len {
+          found' = true;
+          target_chunk' = cn.chunk;
+          local_idx' = rem - cn.left_elems;
+          done' = true;
+        } else {
+          rem' = rem - (cn.left_elems + cn.chunk.len);
+          cur' = cn.right;
+        };
+      };
+    };
+    if !walk.found { (heap, #none) } else {
+      chunk_radix_set_in_place(heap, old, walk.target_chunk, walk.local_idx, val)
+    }
+  }
+}
+
+/// Replaces element [local_idx] inside uniquely owned radix [chunk] in place.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Enclosing `PVecRoot` word to return on reuse.
+/// - [chunk]: Target [ChunkPayload].
+/// - [local_idx]: Element offset inside [chunk].
+/// - [val]: Already-retained replacement [Word].
+///
+/// ## Returns
+/// Pair `(updated_heap, old_or_none)`.
+local chunk_radix_set_in_place(heap: RtHeap, old: Word, chunk: ChunkPayload, local_idx: int, val: Word) -> (
+  RtHeap,
+  Word | #none,
+) {
+  res = loop {
+    initial cur = chunk.node;
+    initial level = chunk.shift;
+    initial .leaf_addr = 0;
+    initial .leaf_slot = 0;
+    initial done = false;
+    while !done;
+    naddr = heap_opt_ptr(cur);
+    if naddr <= 0 || !heap_is_unique_ptr(heap, naddr) {
+      done' = true;
+    } else {
+      lvl = if level < 0 then 0 else level;
+      slot = bitAnd(shr(local_idx, lvl), pvec_mask());
+      if level == 0 {
+        leaf_addr' = naddr;
+        leaf_slot' = slot;
+        done' = true;
+      } else {
+        cur' = pvec_node_word_at(heap, naddr, slot);
+        level' = level - pvec_bits();
+      };
+    };
+  };
+  if res.leaf_addr <= 0 { (heap, #none) } else {
+    (pvec_replace_node_slot_in_place(heap, res.leaf_addr, res.leaf_slot, val), old)
+  }
+}

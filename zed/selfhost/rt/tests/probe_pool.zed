@@ -1,0 +1,23 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heartbeat_clock.{heartbeat_config_manual};
+
+import rt.heartbeat_pool.{heartbeat_scheduler_new, pool_record_inline_join};
+
+import rt.text_ws.{utf8_bytes};
+
+/// Constructs the scheduler, recording an unpromoted inline join on success.
+probe_pool(workers: int, initial_cap: int, max_cap: int, depth: int) -> [int] {
+  config = heartbeat_config_manual(workers, 100) with {
+    initial_deque_capacity = initial_cap,
+    max_deque_capacity = max_cap,
+    max_unfolding_depth = depth,
+  };
+  match heartbeat_scheduler_new(config) {
+    #heartbeatErr(e) -> [e.kind, e.deque_err.initial_cap, e.deque_err.max_cap].concat(utf8_bytes(e.reason)),
+    sched -> {
+      state = pool_record_inline_join(sched.state);
+      [0, sched.bg_thread_count, state.stats.total_joins, state.stats.inline_joins]
+    },
+  }
+}

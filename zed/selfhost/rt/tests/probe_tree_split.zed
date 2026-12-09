@@ -1,0 +1,12 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heartbeat.{canonical_tree_split};
+
+/// Returns `canonical_tree_split(n)` for every `n` in `0..<count`.
+///
+/// ## Params
+/// - [count]: Number of leading split sizes to compute.
+///
+/// ## Returns
+/// The split points in increasing `n` order.
+probe_tree_split(count: int) -> [int] = for n in 0..<count { canonical_tree_split(n) };

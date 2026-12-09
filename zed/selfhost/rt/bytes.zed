@@ -1,0 +1,121 @@
+//! Mirrors: crates/zed-rt/src/bytes.rs
+
+import rt.heap.{heap_alloc_raw};
+
+import rt.heap_coll.{BytesSliceBody, slot_read_bytes_slice};
+
+import rt.heap_raw.{
+  RtHeap,
+  heap_opt_ptr,
+  heap_slot_at_known_address,
+  heap_word_from_ptr,
+  len_to_u32,
+  rc_header_new,
+};
+
+import rt.heap_tags.{RtError, obj_tag_bytes_buf, obj_tag_bytes_slice};
+
+import rt.word.{Word, word_unit};
+
+import rt.word_atoms.{Ord, cmp_int};
+
+/// Allocates a raw `ObjTag::BytesBuf` storing immutable byte payload [data].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [data]: Byte array (`0..=255`).
+///
+/// ## Returns
+/// Pair `(updated_heap, buf_word)`, or [#rtErr].
+local alloc_bytes_buf(heap: RtHeap, data: [int]) -> (RtHeap, Word) | RtError = match len_to_u32(data.len) {
+  #rtErr(e) -> #rtErr(e),
+  len32 -> {
+    hdr = rc_header_new(obj_tag_bytes_buf(), 0, 0, len32, len32, 0);
+    match heap_alloc_raw(heap, hdr, [], data, []) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+    }
+  },
+};
+
+/// Allocates a 32-byte `ObjTag::BytesSlice` descriptor carrying [body].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [body]: Slice descriptor `(buf, offset, len)`.
+///
+/// ## Returns
+/// Pair `(updated_heap, slice_word)`, or [#rtErr].
+local alloc_bytes_slice_raw(heap: RtHeap, body: BytesSliceBody) -> (RtHeap, Word) | RtError {
+  hdr = rc_header_new(obj_tag_bytes_slice(), 0, 0, 0, 0, 0);
+  match heap_alloc_raw(heap, hdr, [body.buf], [], [body.offset, body.len]) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+  }
+}
+
+/// Allocates an immutable `ObjTag::BytesSlice` backed by `ObjTag::BytesBuf`.
+///
+/// Empty slices allocate only the 32-byte slice descriptor with `buf = word_unit()`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [data]: Raw bytes (`0..=255`).
+///
+/// ## Returns
+/// Pair `(updated_heap, bytes_slice_word)`, or [#rtErr].
+heap_alloc_bytes(heap: RtHeap, data: [int]) -> (RtHeap, Word) | RtError = if data.len == 0 {
+  alloc_bytes_slice_raw(heap, BytesSliceBody(buf: word_unit(), offset: 0, len: 0))
+} else {
+  match alloc_bytes_buf(heap, data) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, buf) -> {
+      body = BytesSliceBody(buf:, offset: 0, len: data.len);
+      match alloc_bytes_slice_raw(h1, body) { #rtErr(e) -> #rtErr(e), (h2, w) -> (h2, w) }
+    },
+  }
+};
+
+/// Reads the exact byte slice of a validated `BytesBuf` or `BytesSlice` slot [addr].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address.
+///
+/// ## Returns
+/// Byte slice (`[int]`). Backing addresses here have the raw-pointer precondition of `bytes.rs:85`.
+heap_bytes_slice_from_ptr(heap: RtHeap, addr: int) -> [int] {
+  slot = heap_slot_at_known_address(heap, addr);
+  if slot.hdr.tag == obj_tag_bytes_buf() { slot.bytes.slice(0, slot.hdr.len) } else {
+    body = slot_read_bytes_slice(slot);
+    buf_addr = heap_opt_ptr(body.buf);
+    if buf_addr == 0 { [] } else {
+      bslot = heap_slot_at_known_address(heap, buf_addr);
+      full_len = bslot.hdr.len;
+      start = body.offset;
+      raw_end = start + body.len;
+      end = if raw_end > full_len then full_len else raw_end;
+      if start >= end then [] else bslot.bytes.slice(start, end)
+    }
+  }
+}
+
+/// Compares two byte arrays lexicographically by unsigned byte order.
+///
+/// ## Params
+/// - [a]: Left byte array.
+/// - [b]: Right byte array.
+///
+/// ## Returns
+/// Canonical [Ord].
+cmp_byte_slices(a: [int], b: [int]) -> Ord {
+  lim = if a.len < b.len then a.len else b.len;
+  st = loop i {
+    initial .ord: Ord = #eq;
+    while i < lim && ord == #eq;
+    va = a[i] else #outOfBounds -> 0;
+    vb = b[i] else #outOfBounds -> 0;
+    ord' = cmp_int(va, vb);
+  }.ord;
+  if st != #eq then st else cmp_int(a.len, b.len)
+}

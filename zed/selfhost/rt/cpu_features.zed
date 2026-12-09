@@ -1,0 +1,91 @@
+//! Mirrors: crates/zed-rt/src/cpu_features.rs
+
+import rt.text_ws.{trim_ws_bytes, utf8_bytes};
+
+import rt.word_atoms.{mask_u64, u64_max};
+
+/// Bit 63 sentinel marking `HOST_CPU_FEATURES` as initialized (`1 << 63`).
+///
+/// ## Returns
+/// Constant `9223372036854775808`.
+local init_bit() -> int = shl(1, 63);
+
+/// Mask stripping [init_bit] from any 64-bit feature bitmask (`(1 << 63) - 1`).
+///
+/// ## Returns
+/// Exact 63-bit capability mask.
+local clean_mask(m: int) -> int = bitAnd(mask_u64(m), init_bit() - 1);
+
+/// Converts one ASCII character byte into its digit value in [radix] (`10` or `16`), or `-1`.
+///
+/// ## Params
+/// - [b]: ASCII byte code.
+/// - [radix]: Base (`10` or `16`).
+///
+/// ## Returns
+/// Digit value `0..radix`, or `-1` if invalid.
+local digit_val(b: int, radix: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if radix == 16
+  && b >= 97
+  && b <= 102 { b - 87 } else if radix == 16 && b >= 65 && b <= 70 { b - 55 } else { -1 };
+
+/// Parses an explicit feature-mask string (`0x...` hex or base-10 `u64`, optional `+`), clearing `INIT_BIT`.
+///
+/// ## Params
+/// - [raw]: Raw environment/override string.
+///
+/// ## Returns
+/// Parsed 63-bit capability mask, or [#none] on syntax error or `u64` overflow.
+parse_feature_mask_str(raw: Utf8String) -> int | #none {
+  // `str::trim` strips Unicode `White_Space`, not only ASCII.
+  t = trim_ws_bytes(utf8_bytes(raw));
+  is_hex = t.len >= 2
+    && (t[0] else #outOfBounds -> 0) == 48
+    && ((t[1] else #outOfBounds -> 0) == 120 || (t[1] else #outOfBounds -> 0) == 88);
+  body = if is_hex then t.slice(2, t.len) else t;
+  radix = if is_hex then 16 else 10;
+  // `u64::from_str_radix` accepts one leading `+` when at least one character follows it.
+  digits = if body.len > 1 && (body[0] else #outOfBounds -> 0) == 43 then body.slice(1, body.len) else body;
+  if digits.len == 0 { #none } else {
+    st = loop i {
+      initial .acc = 0;
+      initial .ok = true;
+      while i < digits.len && ok;
+      d = digit_val(digits[i] else #outOfBounds -> 0, radix);
+      if d < 0 {
+        ok' = false;
+      } else {
+        nxt = acc * radix + d;
+        if nxt > u64_max() {
+          ok' = false;
+        } else {
+          acc' = nxt;
+        };
+      };
+    };
+    if st.ok then clean_mask(st.acc) else #none
+  }
+}
+
+/// Selects the highest-priority tier index in [tier_req_masks] satisfied by [host_mask].
+///
+/// Scans from highest index down to `0`, always falling back to baseline tier `0`.
+///
+/// ## Params
+/// - [host_mask]: Active host CPU capability bitmask.
+/// - [tier_req_masks]: Required feature masks ordered from lowest to highest tier.
+///
+/// ## Returns
+/// Selected 0-based tier index (`0` if none above baseline match).
+select_tier_index(host_mask: int, tier_req_masks: [int]) -> int = loop {
+  initial idx = tier_req_masks.len;
+  initial .chosen = 0;
+  initial done = false;
+  while idx > 0 && !done;
+  i = idx - 1;
+  req = tier_req_masks[i] else #outOfBounds -> 0;
+  if bitAnd(host_mask, req) == req {
+    chosen' = i;
+    done' = true;
+  };
+  idx' = i;
+}.chosen;

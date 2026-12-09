@@ -1,0 +1,36 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heartbeat_deque.{raw_work_deque_new, raw_work_deque_pop, raw_work_deque_push, raw_work_deque_steal};
+
+/// Interleaves positive pushes, owner pop at zero, and thief steal for negative commands.
+probe_deque(initial_cap: int, max_cap: int, ops: [int]) -> [int] = match raw_work_deque_new(
+  initial_cap,
+  max_cap,
+) {
+  #dequeErr(e) -> [-1, e.initial_cap, e.max_cap],
+  first -> loop i {
+    initial .q = first;
+    initial .out: [int] = [];
+    while i < ops.len;
+    op = ops[i] else #outOfBounds -> 0;
+    if op > 0 {
+      match raw_work_deque_push(q, op) {
+        #dequeErr(e) -> {
+          out' = out.push(-2).push(e.capacity);
+        },
+        next -> {
+          q' = next;
+          out' = out.push(0);
+        },
+      };
+    } else if op == 0 {
+      (next, v) = raw_work_deque_pop(q);
+      q' = next;
+      out' = out.push(match v { #none -> -3, x -> x });
+    } else {
+      (next, v) = raw_work_deque_steal(q);
+      q' = next;
+      out' = out.push(match v { #empty -> -3, #retry -> -4, #success(x) -> x });
+    };
+  }.out,
+};

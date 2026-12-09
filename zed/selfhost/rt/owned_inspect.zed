@@ -1,0 +1,53 @@
+//! Mirrors: crates/zed-rt/src/owned_inspect.rs
+
+import rt.heap_coll.{RtInterval};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtError};
+
+import rt.interval_set.{
+  heap_interval_set_contains,
+  heap_interval_set_contains_ct,
+  heap_interval_set_count,
+  heap_interval_set_slice,
+  heap_interval_set_total_len,
+};
+
+import rt.owned_core.{WordRef, heap_check_ref};
+
+/// Validates the borrowed handle before reading the interval set.
+inspect_interval_set(heap: RtHeap, r: WordRef) -> [RtInterval] | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> heap_interval_set_slice(heap, w),
+};
+
+/// Validates the borrowed handle before reading the interval set.
+interval_set_contains_ref(heap: RtHeap, r: WordRef, x: int) -> bool | RtError = match heap_check_ref(
+  heap,
+  r,
+) {
+  #rtErr(e) -> #rtErr(e),
+  w -> heap_interval_set_contains(heap, w, x),
+};
+
+/// Validates the borrowed handle before reading the interval set.
+interval_set_contains_ct_ref(heap: RtHeap, r: WordRef, x: int) -> bool | RtError = match heap_check_ref(
+  heap,
+  r,
+) {
+  #rtErr(e) -> #rtErr(e),
+  w -> heap_interval_set_contains_ct(heap, w, x),
+};
+
+/// Validates the borrowed handle before reading the interval set.
+interval_set_count_ref(heap: RtHeap, r: WordRef) -> int | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> heap_interval_set_count(heap, w),
+};
+
+/// Validates the borrowed handle before reading the interval set.
+interval_set_total_len_ref(heap: RtHeap, r: WordRef) -> int | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> heap_interval_set_total_len(heap, w),
+};

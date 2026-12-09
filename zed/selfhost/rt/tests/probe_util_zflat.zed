@@ -1,0 +1,25 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.word.{word_as_int, word_unit};
+
+import rt.zset_types.{ZBatch, ZEntry, ZSetError};
+
+/// Flattens a z-set result.
+///
+/// ## Params
+/// - [r]: Batch or error.
+///
+/// ## Returns
+/// `[k, v, w, ...]`, or `[-7]` on error.
+zflat(r: ZBatch | ZSetError) -> [int] = match r {
+  #zsetErr(_) -> [-7],
+  b -> loop i {
+    initial .out: [int] = [];
+    while i < b.entries.len;
+    e = b.entries[i] else #outOfBounds -> ZEntry(key: word_unit(), val: word_unit(), weight: 0);
+    out' = out
+      .push(word_as_int(e.key) else #none -> -999)
+      .push(word_as_int(e.val) else #none -> -999)
+      .push(e.weight);
+  }.out,
+};

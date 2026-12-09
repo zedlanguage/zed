@@ -1,0 +1,373 @@
+//! Mirrors: crates/zed-rt/src/pam_node.rs
+
+import rt.pam_monoid.{PamMonoid, PamSummary, combine_node_summary};
+
+import rt.pam_node_budget.{
+  OptBudget,
+  PamArena,
+  PamNode,
+  opt_node_is_none,
+  opt_node_none,
+  pam_account_record_free,
+  pam_budget_charge_alloc,
+  pam_budget_check_alloc,
+  pam_node_empty,
+};
+
+import rt.pam_types.{PamBudget, PamError, PamVal, pam_budget_new, pam_err_oom};
+
+import rt.word_atoms.{u64_max};
+
+/// Reads the live [PamNode] stored at handle [ptr] in [arena].
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [ptr]: Non-negative live node handle.
+///
+/// ## Returns
+/// Stored [PamNode] (or inactive placeholder if out of range).
+node_ref(arena: PamArena, ptr: int) -> PamNode = if ptr < 0 || ptr >= arena.nodes.len {
+  pam_node_empty()
+} else { arena.nodes[ptr] else #outOfBounds -> pam_node_empty() };
+
+/// Writes [node] to slot [ptr] in [arena] linearly without `RC=2` aliasing.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [ptr]: Target node handle (`0 <= ptr < arena.nodes.len`).
+/// - [node]: Replacement [PamNode].
+///
+/// ## Returns
+/// Updated [PamArena].
+node_set(arena: PamArena, ptr: int, node: PamNode) -> PamArena {
+  if ptr < 0 || ptr >= arena.nodes.len { arena } else {
+    next_nodes: [PamNode] = arena.nodes.set(ptr, node) else #outOfBounds -> [];
+    arena with { nodes = next_nodes }
+  }
+}
+
+/// Returns the reference count of live node [ptr].
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [ptr]: Live node handle.
+///
+/// ## Returns
+/// Node reference count.
+node_rc(arena: PamArena, ptr: int) -> int = node_ref(arena, ptr).rc;
+
+/// Returns the value stored in live node [ptr].
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [ptr]: Live node handle.
+///
+/// ## Returns
+/// Node value [PamVal].
+node_val_ref(arena: PamArena, ptr: int) -> PamVal = node_ref(arena, ptr).val;
+
+/// Returns `true` iff live node [ptr] is uniquely owned (`rc == 1`).
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [ptr]: Live node handle.
+///
+/// ## Returns
+/// Uniqueness boolean.
+is_unique_ptr(arena: PamArena, ptr: int) -> bool = node_rc(arena, ptr) == 1;
+
+/// Returns the subtree cardinality of optional node [node] (`0` when empty).
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [node]: Optional node handle.
+///
+/// ## Returns
+/// Exact subtree entry count.
+node_size(arena: PamArena, node: int) -> int = if opt_node_is_none(node) then 0 else node_ref(
+  arena,
+  node,
+).size;
+
+/// Returns the cached [PamSummary] of optional node [node], or [#none] when empty.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [node]: Optional node handle.
+///
+/// ## Returns
+/// Cached subtree summary, or [#none].
+node_summary_ref(arena: PamArena, node: int) -> PamSummary | #none = if opt_node_is_none(
+  node,
+) then #none else node_ref(arena, node).summary;
+
+/// Recomputes `size` and `summary` in place on a uniquely owned (`rc == 1`) node [ptr].
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [ptr]: Uniquely owned node handle.
+///
+/// ## Returns
+/// Updated [PamArena].
+refresh_node(arena: PamArena, m: PamMonoid, ptr: int) -> PamArena {
+  n = node_ref(arena, ptr);
+  sz = 1 + node_size(arena, n.left) + node_size(arena, n.right);
+  sum = combine_node_summary(
+    m,
+    node_summary_ref(arena, n.left),
+    n.key,
+    n.val,
+    node_summary_ref(arena, n.right),
+  );
+  node_set(arena, ptr, n with { size = sz, summary = sum })
+}
+
+/// Saturating reference-count increment on a live node [ptr] during internal sharing.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [ptr]: Live node handle.
+///
+/// ## Returns
+/// Updated [PamArena].
+retain_live_ptr(arena: PamArena, ptr: int) -> PamArena {
+  n = node_ref(arena, ptr);
+  lim = u64_max();
+  next_rc = if n.rc < lim then n.rc + 1 else lim;
+  node_set(arena, ptr, n with { rc = next_rc })
+}
+
+/// Saturating reference-count increment on optional node [node].
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [node]: Optional node handle (`-1` for none).
+///
+/// ## Returns
+/// Updated [PamArena].
+retain_live_opt(arena: PamArena, node: int) -> PamArena = if opt_node_is_none(
+  node,
+) then arena else retain_live_ptr(arena, node);
+
+/// Deallocates one dead node slot [ptr], credits its originating budget account, and pushes [ptr] onto the
+/// arena free list.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [ptr]: Node slot handle being freed.
+/// - [owner_account_id]: Originating 1-based account ID (`0` if unbudgeted).
+///
+/// ## Returns
+/// Updated [PamArena].
+local free_node_slot(arena: PamArena, ptr: int, owner_account_id: int) -> PamArena {
+  a1 = node_set(arena, ptr, pam_node_empty());
+  a2 = a1 with { free_list = a1.free_list.push(ptr) };
+  pam_account_record_free(a2, owner_account_id, a2.node_bytes)
+}
+
+/// Iteratively decrements reference counts and frees zero-refcount subtrees using heavy-first traversal with
+/// $O(\log n)$ bounded explicit stack (`<= 64` frames).
+///
+/// Nodes with `rc == u64::MAX` are immortal and left untouched. Freed nodes always credit their true
+/// originating budget account.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [root]: Optional root handle (`-1` for none).
+///
+/// ## Returns
+/// Updated [PamArena].
+release_opt(arena: PamArena, root: int) -> PamArena {
+  if opt_node_is_none(root) { arena } else {
+    lim = u64_max();
+    // Heavy-first iterative teardown: push heavier child, descend directly into lighter child.
+    loop {
+      initial .a = arena;
+      initial cur = root;
+      initial stack: [int] = [];
+      while !opt_node_is_none(cur);
+      n = node_ref(a, cur);
+      if n.rc >= lim {
+        // Immortal node (`rc == u64::MAX`): pop next pending subtree without freeing.
+        (rest_raw, popped) = stack.pop() else #empty -> ([], opt_node_none());
+        rest: [int] = rest_raw;
+        stack' = rest;
+        cur' = popped;
+      } else if n.rc > 1 {
+        // Shared node: decrement refcount and pop next pending subtree.
+        a' = node_set(a, cur, n with { rc = n.rc - 1 });
+        (rest_raw, popped) = stack.pop() else #empty -> ([], opt_node_none());
+        rest: [int] = rest_raw;
+        stack' = rest;
+        cur' = popped;
+      } else {
+        // Last reference dropped (`rc == 1 -> 0`): free shell and schedule children heavy-first.
+        left = n.left;
+        right = n.right;
+        a_freed = free_node_slot(a, cur, n.owner_account_id);
+        a' = a_freed;
+        has_l = !opt_node_is_none(left);
+        has_r = !opt_node_is_none(right);
+        if !has_l && !has_r {
+          (rest_raw, popped) = stack.pop() else #empty -> ([], opt_node_none());
+          rest: [int] = rest_raw;
+          stack' = rest;
+          cur' = popped;
+        } else if has_l && !has_r {
+          cur' = left;
+        } else if !has_l && has_r {
+          cur' = right;
+        } else {
+          ls = node_size(a_freed, left);
+          rs = node_size(a_freed, right);
+          if ls >= rs {
+            stack' = stack.push(left);
+            cur' = right;
+          } else {
+            stack' = stack.push(right);
+            cur' = left;
+          };
+        };
+      };
+    }.a
+  }
+}
+
+/// Places a freshly constructed [PamNode] into a recycled free slot or appends a new slot.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [node]: Fresh initialized [PamNode].
+///
+/// ## Returns
+/// Pair `(updated_arena, allocated_ptr)`.
+local store_fresh_node(arena: PamArena, node: PamNode) -> (PamArena, int) {
+  if arena.free_list.len > 0 {
+    (rest_raw, slot_idx) = arena.free_list.pop() else #empty -> ([], -1);
+    rest: [int] = rest_raw;
+    a1 = arena with { free_list = rest };
+    (node_set(a1, slot_idx, node), slot_idx)
+  } else {
+    slot_idx = arena.nodes.len;
+    (arena with { nodes = arena.nodes.push(node) }, slot_idx)
+  }
+}
+
+/// Allocates a [PamNode] using caller-supplied allocator predicate [alloc_ok] (enables deterministic
+/// null-return OOM tests).
+///
+/// On budget rejection or allocator failure, releases [left] and [right] cleanly before returning [#pamErr]
+/// (`OutOfMemory`).
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [key]: Entry key.
+/// - [val]: Entry value.
+/// - [left]: Owned optional left child handle.
+/// - [right]: Owned optional right child handle.
+/// - [budget]: Optional [PamBudget].
+/// - [alloc_ok]: Allocator predicate `(bytes) -> bool` (`false` simulates null return).
+///
+/// ## Returns
+/// `(arena, budget, new_ptr)` on success, or `(arena, budget, PamError)` on OOM.
+alloc_node_with(
+  arena: PamArena,
+  m: PamMonoid,
+  key: PamVal,
+  val: PamVal,
+  left: int,
+  right: int,
+  budget: OptBudget,
+  alloc_ok: int -> bool,
+) -> (PamArena, OptBudget, int | PamError) {
+  bytes = arena.node_bytes;
+  // Field-wise copy of the narrowed budget. A constant `#none` argument makes the compiler stage the dead `b`
+  // arm as an unboxed scalar, and passing `b` itself to a call then fails staging with a boundary
+  // representation mismatch. The fresh struct stays boxed; `#none` maps to a placeholder that the `#none`
+  // arms below never read.
+  boxed: PamBudget = match budget {
+    #none -> pam_budget_new(),
+    b -> PamBudget(
+      account_id: b.account_id,
+      unattached_reuses: b.unattached_reuses,
+      has_limit: b.has_limit,
+      max_live_bytes: b.max_live_bytes,
+    ),
+  };
+  // Enforce budget ceiling before touching allocator state.
+  budget_check: bool | PamError = match budget {
+    #none -> true,
+    _ -> pam_budget_check_alloc(arena, boxed, bytes),
+  };
+  match budget_check {
+    #pamErr(e) -> {
+      a1 = release_opt(release_opt(arena, left), right);
+      (a1, budget, #pamErr(e))
+    },
+    _ -> {
+      sz = 1 + node_size(arena, left) + node_size(arena, right);
+      sum = combine_node_summary(m, node_summary_ref(arena, left), key, val, node_summary_ref(arena, right));
+      if !alloc_ok(bytes) {
+        a1 = release_opt(release_opt(arena, left), right);
+        (a1, budget, pam_err_oom(bytes))
+      } else {
+        (a_charged, b_charged, owner_id) = match budget {
+          #none -> (arena, #none, 0),
+          _ -> {
+            (a_c, b_c, oid) = pam_budget_charge_alloc(arena, boxed, bytes);
+            (a_c, b_c, oid)
+          },
+        };
+        fresh = PamNode(
+          alive: true,
+          rc: 1,
+          size: sz,
+          owner_account_id: owner_id,
+          left:,
+          right:,
+          key:,
+          val:,
+          summary: sum,
+        );
+        (a_out, ptr) = store_fresh_node(a_charged, fresh);
+        (a_out, b_charged, ptr)
+      }
+    },
+  }
+}
+
+/// Allocates a [PamNode] taking ownership of `(key, val, left, right)`.
+///
+/// On allocation failure, iteratively releases [left] and [right] cleanly.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [key]: Entry key.
+/// - [val]: Entry value.
+/// - [left]: Owned optional left child handle.
+/// - [right]: Owned optional right child handle.
+/// - [budget]: Optional [PamBudget].
+///
+/// ## Returns
+/// `(arena, budget, new_ptr)` on success, or `(arena, budget, PamError)` on OOM.
+alloc_node(
+  arena: PamArena,
+  m: PamMonoid,
+  key: PamVal,
+  val: PamVal,
+  left: int,
+  right: int,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) = alloc_node_with(
+  arena,
+  m,
+  key,
+  val,
+  left,
+  right,
+  budget,
+  (_b: int) -> true,
+);

@@ -1,0 +1,17 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap_coll.{RtInterval};
+
+/// Flattens intervals.
+///
+/// ## Params
+/// - [ivs]: Intervals to flatten.
+///
+/// ## Returns
+/// `[lo0, hi0, lo1, hi1, ...]`.
+flat_ivs(ivs: [RtInterval]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < ivs.len;
+  iv = ivs[i] else #outOfBounds -> RtInterval(lo: 0, hi: 0);
+  out' = out.push(iv.lo).push(iv.hi);
+}.out;

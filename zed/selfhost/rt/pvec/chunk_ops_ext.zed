@@ -1,0 +1,330 @@
+//! Mirrors: crates/zed-rt/src/pvec/chunk_ops.rs
+
+import rt.heap.{heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{PVecRootBody};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_ptr_of};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pvec.chunk_inplace.{chunk_set_in_place};
+
+import rt.pvec.chunk_ops.{wrap_chunk_tree_pvec};
+
+import rt.pvec.chunk_tree.{ChunkNode, alloc_chunk_tree_node_owned, chunk_node_empty, read_chunk_node};
+
+import rt.pvec_node.{pvec_bits, pvec_clone_node_with_slot, pvec_mask, pvec_node_word_at, pvec_node_words};
+
+import rt.word.{Word, word_unit};
+
+/// Recorded chunk-tree descent step for persistent path-copy reconstruction during `set`.
+///
+/// ## Fields
+/// - [cn]: Decoded ancestor [ChunkNode].
+/// - [went_right]: `true` if descent continued into `cn.right`, `false` for `cn.left`.
+local struct ChunkPathStep { cn: ChunkNode, went_right: bool }
+
+/// Explicit traversal work item for `O(1)`-stack iterative left-to-right chunk-tree walks.
+///
+/// ## Fields
+/// - [is_tree]: `true` for a chunk-tree tuple word ([tree_word]), `false` for a radix node.
+/// - [tree_word]: Chunk-tree node word when [is_tree] is `true`.
+/// - [radix_addr]: 1-based `PVecNode` slot address when [is_tree] is `false`.
+/// - [radix_level]: Bit shift at [radix_addr] (`0`, `5`, `10`, ...).
+local struct ChunkWalkTask { is_tree: bool, tree_word: Word, radix_addr: int, radix_level: int }
+
+/// Updates element [idx] of a `PVEC_MODE_CHUNK_TREE` vector to [val] in `O(log n)`.
+///
+/// Uses Perceus refcount-1 in-place reuse when [old], its chunk-tree spine, and the target radix path are
+/// uniquely owned; falls back to persistent path-copying otherwise.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed `PVecRoot` word in chunk-tree mode.
+/// - [old_addr]: Validated 1-based slot address of [old].
+/// - [body]: Decoded [PVecRootBody] (`pad == 1`).
+/// - [idx]: 0-based element index (`0 <= idx < body.len`).
+/// - [val]: Replacement [Word] (retained on success).
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pvec_word)`, or [#rtErr].
+pvec_set_chunk_tree(heap: RtHeap, old: Word, old_addr: int, body: PVecRootBody, idx: int, val: Word) -> (
+  RtHeap,
+  Word,
+)
+  | RtError {
+  // Retain `val` BEFORE checking uniqueness so `val == old` falls back to copy cleanly.
+  h1 = heap_retain_live(heap, val);
+  (h2, reused) = chunk_set_in_place(h1, old, old_addr, body, idx, val);
+  match reused {
+    #none -> {
+      h3 = heap_release_live(h2, val);
+      pvec_set_chunk_tree_copy(h3, old, body, idx, val)
+    },
+    w -> (h2, w),
+  }
+}
+
+/// Persistent path-copy `set` fallback for a shared `PVEC_MODE_CHUNK_TREE` vector.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed `PVecRoot` word.
+/// - [body]: Decoded [PVecRootBody].
+/// - [idx]: 0-based element index.
+/// - [val]: Replacement [Word].
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pvec_word)`, or [#rtErr].
+local pvec_set_chunk_tree_copy(heap: RtHeap, old: Word, body: PVecRootBody, idx: int, val: Word) -> (
+  RtHeap,
+  Word,
+)
+  | RtError {
+  // Descend chunk tree recording ancestor frames until reaching the target chunk.
+  down = loop {
+    initial cur = body.root;
+    initial rem = idx;
+    initial .path: [ChunkPathStep] = [];
+    initial .target_cn = chunk_node_empty();
+    initial .local_idx = 0;
+    initial done = false;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while !done && !has_err;
+    match heap_ptr_of(cur) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      addr -> {
+        cn = read_chunk_node(heap, addr);
+        if rem < cn.left_elems {
+          path' = path.push(ChunkPathStep(cn:, went_right: false));
+          cur' = cn.left;
+        } else if rem < cn.left_elems + cn.chunk.len {
+          target_cn' = cn;
+          local_idx' = rem - cn.left_elems;
+          done' = true;
+        } else {
+          rem' = rem - (cn.left_elems + cn.chunk.len);
+          path' = path.push(ChunkPathStep(cn:, went_right: true));
+          cur' = cn.right;
+        };
+      },
+    };
+  };
+  if down.has_err { #rtErr(down.err) } else {
+    tcn = down.target_cn;
+    match chunk_node_set(heap, tcn.chunk.node, tcn.chunk.shift, down.local_idx, val) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, new_node) -> {
+        h2 = heap_retain_live(h1, tcn.left);
+        h3 = heap_retain_live(h2, tcn.right);
+        updated_chunk = tcn.chunk with { node = new_node };
+        match alloc_chunk_tree_node_owned(h3, updated_chunk, tcn.left, tcn.right) {
+          #rtErr(e) -> #rtErr(e),
+          (h4, rebuilt0) -> unwind_chunk_set_path(h4, old, down.path, rebuilt0),
+        }
+      },
+    }
+  }
+}
+
+/// Rebuilds the chunk-tree ancestor spine bottom-up after updating a chunk payload.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Original `PVecRoot` word to release on success.
+/// - [path]: Saved top-down [ChunkPathStep] frames.
+/// - [init_rebuilt]: Newly allocated child chunk-tree node.
+///
+/// ## Returns
+/// Pair `(updated_heap, fresh_pvec_word)`, or [#rtErr].
+local unwind_chunk_set_path(heap: RtHeap, old: Word, path: [ChunkPathStep], init_rebuilt: Word) -> (
+  RtHeap,
+  Word,
+)
+  | RtError {
+  empty_step = ChunkPathStep(cn: chunk_node_empty(), went_right: false);
+  unwound = loop {
+    initial .h = heap;
+    initial idx = path.len;
+    initial .rebuilt = init_rebuilt;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while idx > 0 && !has_err;
+    i = idx - 1;
+    st = path[i] else #outOfBounds -> empty_step;
+    h1 = heap_retain_live(h, st.cn.chunk.node);
+    (h2, l, r) = if st.went_right { (heap_retain_live(h1, st.cn.left), st.cn.left, rebuilt) } else {
+      (heap_retain_live(h1, st.cn.right), rebuilt, st.cn.right)
+    };
+    match alloc_chunk_tree_node_owned(h2, st.cn.chunk, l, r) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      (h3, parent) -> {
+        h' = h3;
+        rebuilt' = parent;
+        idx' = i;
+      },
+    };
+  };
+  if unwound.has_err { #rtErr(unwound.err) } else {
+    match wrap_chunk_tree_pvec(unwound.h, unwound.rebuilt) {
+      #rtErr(e) -> #rtErr(e),
+      (h_done, fresh) -> (heap_release_live(h_done, old), fresh),
+    }
+  }
+}
+
+/// Path-copies a radix-32 `PVecNode` subtree [root], substituting [val] at [idx].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [root]: Borrowed radix `PVecNode` root word.
+/// - [shift]: Bit shift at [root].
+/// - [idx]: Local element index within [root].
+/// - [val]: Replacement [Word] (retained into the new leaf).
+///
+/// ## Returns
+/// Pair `(updated_heap, new_radix_root)`, or [#rtErr].
+local chunk_node_set(heap: RtHeap, root: Word, shift: int, idx: int, val: Word) -> (RtHeap, Word) | RtError {
+  // Record radix spine from `root` down to leaf level `0`.
+  down = loop {
+    initial cur = root;
+    initial level = shift;
+    initial .nodes: [int] = [];
+    initial .slots: [int] = [];
+    initial done = false;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while !done && !has_err;
+    match heap_ptr_of(cur) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      addr -> {
+        sh = if level < 0 then 0 else level;
+        slot = bitAnd(shr(idx, sh), pvec_mask());
+        nodes' = nodes.push(addr);
+        slots' = slots.push(slot);
+        if level == 0 {
+          done' = true;
+        } else {
+          cur' = pvec_node_word_at(heap, addr, slot);
+          level' = level - pvec_bits();
+        };
+      },
+    };
+  };
+  if down.has_err { #rtErr(down.err) } else {
+    depth = down.nodes.len;
+    h1 = heap_retain_live(heap, val);
+    leaf_addr = down.nodes[depth - 1] else #outOfBounds -> 0;
+    leaf_slot = down.slots[depth - 1] else #outOfBounds -> 0;
+    match pvec_clone_node_with_slot(h1, leaf_addr, leaf_slot, val) {
+      #rtErr(e) -> #rtErr(e),
+      (h2, child0) -> {
+        up = loop {
+          initial .h = h2;
+          initial d = depth - 1;
+          initial .child = child0;
+          initial .has_err = false;
+          initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+          while d > 0 && !has_err;
+          i = d - 1;
+          p_addr = down.nodes[i] else #outOfBounds -> 0;
+          p_slot = down.slots[i] else #outOfBounds -> 0;
+          match pvec_clone_node_with_slot(h, p_addr, p_slot, child) {
+            #rtErr(e) -> {
+              has_err' = true;
+              err' = e;
+            },
+            (h3, parent) -> {
+              h' = h3;
+              child' = parent;
+              d' = i;
+            },
+          };
+        };
+        if up.has_err then #rtErr(up.err) else (up.h, up.child)
+      },
+    }
+  }
+}
+
+/// Pushes the child tasks of chunk-tree node [addr] onto LIFO [rest] in reverse visit order.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address of a chunk-tree tuple.
+/// - [rest]: Remaining LIFO work stack.
+///
+/// ## Returns
+/// Extended LIFO stack visiting `left -> chunk -> right`.
+local push_chunk_tree_tasks(heap: RtHeap, addr: int, rest: [ChunkWalkTask]) -> [ChunkWalkTask] {
+  cn = read_chunk_node(heap, addr);
+  s1 = rest.push(ChunkWalkTask(is_tree: true, tree_word: cn.right, radix_addr: 0, radix_level: 0));
+  caddr = heap_opt_ptr(cn.chunk.node);
+  s2: [ChunkWalkTask] = if caddr > 0 {
+    s1.push(
+      ChunkWalkTask(is_tree: false, tree_word: word_unit(), radix_addr: caddr, radix_level: cn.chunk.shift),
+    )
+  } else { s1 };
+  s2.push(ChunkWalkTask(is_tree: true, tree_word: cn.left, radix_addr: 0, radix_level: 0))
+}
+
+/// Pushes child radix frames of [items] at [next_lvl] onto LIFO [rest] in reverse order.
+///
+/// ## Params
+/// - [items]: Child `PVecNode` words of an internal radix node.
+/// - [next_lvl]: Child bit shift (`level - 5`).
+/// - [rest]: Remaining LIFO work stack.
+///
+/// ## Returns
+/// Extended LIFO stack visiting children `0..items.len` left-to-right.
+local push_radix_child_tasks(items: [Word], next_lvl: int, rest: [ChunkWalkTask]) -> [ChunkWalkTask] = loop {
+  initial idx = items.len;
+  initial .s = rest;
+  while idx > 0;
+  i = idx - 1;
+  caddr = heap_opt_ptr(items[i] else #outOfBounds -> word_unit());
+  s' = if caddr > 0 {
+    s.push(ChunkWalkTask(is_tree: false, tree_word: word_unit(), radix_addr: caddr, radix_level: next_lvl))
+  } else { s };
+  idx' = i;
+}.s;
+
+/// Threads explicit visitor state through chunk leaves in depth-first index order.
+pvec_visit_chunk_tree(heap: RtHeap, root: Word, init: [Word], visit: ([Word], Word) -> [Word]) -> [Word] {
+  empty_task = ChunkWalkTask(is_tree: true, tree_word: word_unit(), radix_addr: 0, radix_level: 0);
+  start_task = ChunkWalkTask(is_tree: true, tree_word: root, radix_addr: 0, radix_level: 0);
+  loop {
+    initial stack: [ChunkWalkTask] = [start_task];
+    initial .out = init;
+    while stack.len > 0;
+    (rest_raw, task) = stack.pop() else #empty -> ([], empty_task);
+    rest: [ChunkWalkTask] = rest_raw;
+    if task.is_tree {
+      addr = heap_opt_ptr(task.tree_word);
+      stack' = if addr > 0 then push_chunk_tree_tasks(heap, addr, rest) else rest;
+    } else {
+      items = pvec_node_words(heap, task.radix_addr);
+      if task.radix_level == 0 {
+        out' = loop i {
+          initial .acc = out;
+          while i < items.len;
+          acc' = visit(acc, items[i] else #outOfBounds -> word_unit());
+        }.acc;
+        stack' = rest;
+      } else {
+        stack' = push_radix_child_tasks(items, task.radix_level - pvec_bits(), rest);
+      };
+    };
+  }.out
+}

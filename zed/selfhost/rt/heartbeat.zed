@@ -1,0 +1,19 @@
+//! Mirrors: crates/zed-rt/src/heartbeat.rs
+
+/// Largest power of two strictly less than [n] (`n >= 2`), `0` when `n <= 1`.
+///
+/// Defines Zed's canonical binary-decomposition reduction tree (`design/03-03 §3.4`), guaranteeing
+/// bit-identical floating-point reductions across `1..=256` workers.
+///
+/// ## Params
+/// - [n]: Non-negative slice length.
+///
+/// ## Returns
+/// Largest `2^k < n` (`0` for `n <= 1`).
+canonical_tree_split(n: int) -> int = if n <= 1 { 0 } else {
+  loop {
+    initial .p = 1;
+    while p * 2 < n;
+    p' = p * 2;
+  }.p
+};

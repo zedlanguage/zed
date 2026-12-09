@@ -1,0 +1,14 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap_coll.{RtInterval};
+
+/// Converts flat `[lo, hi, ...]` pairs to intervals without normalizing them.
+///
+/// ## Params
+/// - [xs]: Flat inclusive bounds.
+///
+/// ## Returns
+/// One [RtInterval] per pair.
+ivs_of(xs: [int]) -> [RtInterval] = for i in 0..<xs.len div 2 {
+  RtInterval(lo: xs[2 * i] else #outOfBounds -> 0, hi: xs[2 * i + 1] else #outOfBounds -> 0)
+};

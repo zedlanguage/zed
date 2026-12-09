@@ -1,0 +1,185 @@
+//! Mirrors: crates/zed-rt/src/pvec/chunk_ops.rs
+
+import rt.heap.{heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{PVecRootBody};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{RtError};
+
+import rt.pvec.chunk_inplace.{chunk_push_in_place};
+
+import rt.pvec.chunk_join.{chunk_tree_join_owned};
+
+import rt.pvec.chunk_split.{chunk_tree_split_at};
+
+import rt.pvec.chunk_tree.{ChunkPayload, chunk_tree_meta, read_chunk_node};
+
+import rt.pvec_node.{
+  heap_alloc_pvec_empty,
+  heap_alloc_pvec_node,
+  heap_alloc_pvec_root_raw,
+  pvec_bits,
+  pvec_mask,
+  pvec_mode_chunk_tree,
+  pvec_node_words_opt,
+};
+
+import rt.word.{Word, word_unit};
+
+/// Wraps an owned chunk-tree [root] (or `word_unit()`) as an `ObjTag::PVecRoot` handle.
+///
+/// Normalizes empty trees (`elems == 0`) to a canonical empty radix `PVecRoot` (`pad == 0`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [root]: Owned chunk-tree root word or `word_unit()`.
+///
+/// ## Returns
+/// Pair `(updated_heap, pvec_root_word)`, or [#rtErr].
+wrap_chunk_tree_pvec(heap: RtHeap, root: Word) -> (RtHeap, Word) | RtError {
+  (_nodes, elems) = chunk_tree_meta(heap, root);
+  if elems == 0 {
+    h1 = heap_release_live(heap, root);
+    heap_alloc_pvec_empty(h1)
+  } else {
+    body = PVecRootBody(len: elems, root:, tail: word_unit(), shift: 0, pad: pvec_mode_chunk_tree());
+    heap_alloc_pvec_root_raw(heap, body)
+  }
+}
+
+/// Reads element [idx] (`0 <= idx < elems`) from a chunk-tree root [cur] in `O(log n)`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [cur]: Chunk-tree root tuple word.
+/// - [idx]: 0-based element index.
+///
+/// ## Returns
+/// Element [Word] at [idx], or `word_unit()` if [cur] is empty.
+chunk_tree_get(heap: RtHeap, cur: Word, idx: int) -> Word {
+  loop {
+    initial node = cur;
+    initial rem = idx;
+    initial .out = word_unit();
+    initial done = false;
+    while !done;
+    addr = heap_opt_ptr(node);
+    if addr <= 0 {
+      done' = true;
+    } else {
+      cn = read_chunk_node(heap, addr);
+      if rem < cn.left_elems {
+        node' = cn.left;
+      } else if rem < cn.left_elems + cn.chunk.len {
+        out' = chunk_node_get(heap, cn.chunk.node, cn.chunk.shift, rem - cn.left_elems);
+        done' = true;
+      } else {
+        rem' = rem - (cn.left_elems + cn.chunk.len);
+        node' = cn.right;
+      };
+    };
+  }.out
+}
+
+/// Walks a radix-32 `PVecNode` subtree [node] from [level] down to element [idx].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [node]: Radix `PVecNode` root word.
+/// - [level]: Starting bit shift (`0`, `5`, `10`, ...).
+/// - [idx]: Local 0-based element index within [node].
+///
+/// ## Returns
+/// Element [Word] at [idx].
+chunk_node_get(heap: RtHeap, node: Word, level: int, idx: int) -> Word {
+  loop {
+    initial .cur = node;
+    initial lvl = level;
+    initial done = false;
+    while !done;
+    items = pvec_node_words_opt(heap, cur);
+    sh = if lvl < 0 then 0 else lvl;
+    slot = bitAnd(shr(idx, sh), pvec_mask());
+    cur' = items[slot] else #outOfBounds -> word_unit();
+    if lvl <= 0 {
+      done' = true;
+    } else {
+      lvl' = lvl - pvec_bits();
+    };
+  }.cur
+}
+
+/// Appends [val] to a `PVEC_MODE_CHUNK_TREE` vector in `O(log n)` (or `O(1)` amortized unique).
+///
+/// Attempts Perceus refcount-1 in-place rightmost chunk append first, falling back to persistent singleton
+/// leaf join when any ancestor or radix node is shared.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed `PVecRoot` word in chunk-tree mode.
+/// - [old_addr]: Validated 1-based slot address of [old].
+/// - [body]: Decoded [PVecRootBody] (`pad == 1`).
+/// - [val]: Element [Word] to append (retained on success).
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pvec_word)`, or [#rtErr].
+pvec_push_chunk_tree(heap: RtHeap, old: Word, old_addr: int, body: PVecRootBody, val: Word) -> (RtHeap, Word)
+  | RtError {
+  // Retain `val` before checking uniqueness so `val == old` falls back to persistent join.
+  h1 = heap_retain_live(heap, val);
+  match chunk_push_in_place(h1, old, old_addr, body, val) {
+    #rtErr(e) -> #rtErr(e),
+    (h2, reused) -> match reused {
+      #none -> match heap_alloc_pvec_node(h2, [val]) {
+        #rtErr(e) -> #rtErr(e),
+        (h3, leaf) -> {
+          h4 = heap_retain_live(h3, body.root);
+          payload = ChunkPayload(node: leaf, len: 1, shift: 0);
+          match chunk_tree_join_owned(h4, body.root, payload, word_unit()) {
+            #rtErr(e) -> #rtErr(e),
+            (h5, new_root) -> match wrap_chunk_tree_pvec(h5, new_root) {
+              #rtErr(e) -> #rtErr(e),
+              (h6, fresh) -> (heap_release_live(h6, old), fresh),
+            },
+          }
+        },
+      },
+      w -> (h2, w),
+    },
+  }
+}
+
+/// Pops the last element from a `PVEC_MODE_CHUNK_TREE` vector in `O(log n)`.
+///
+/// Consumes one reference to [old]; both returned words `(new_vec, popped)` are owned.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed non-empty `PVecRoot` word in chunk-tree mode.
+/// - [body]: Decoded [PVecRootBody] (`pad == 1`, `len >= 1`).
+///
+/// ## Returns
+/// Triple `(updated_heap, new_vec_word, popped_word)`, or [#rtErr].
+pvec_pop_chunk_tree(heap: RtHeap, old: Word, body: PVecRootBody) -> (RtHeap, Word, Word) | RtError {
+  popped = chunk_tree_get(heap, body.root, body.len - 1);
+  h1 = heap_retain_live(heap, popped);
+  if body.len == 1 {
+    match heap_alloc_pvec_empty(h1) {
+      #rtErr(e) -> #rtErr(e),
+      (h2, empty) -> (heap_release_live(h2, old), empty, popped),
+    }
+  } else {
+    match chunk_tree_split_at(h1, body.root, body.len - 1) {
+      #rtErr(e) -> #rtErr(e),
+      (h2, prefix, suffix) -> {
+        h3 = heap_release_live(h2, suffix);
+        match wrap_chunk_tree_pvec(h3, prefix) {
+          #rtErr(e) -> #rtErr(e),
+          (h4, fresh) -> (heap_release_live(h4, old), fresh, popped),
+        }
+      },
+    }
+  }
+}

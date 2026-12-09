@@ -1,0 +1,41 @@
+//! Mirrors: crates/zed-rt/src/rope_text.rs
+
+import intern.unicode_case.{utf8_decode_scalars};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtError};
+
+import rt.pvec.{heap_alloc_pvec};
+
+import rt.rope.{
+  heap_alloc_rope_bytes_unchecked,
+  heap_alloc_rope_str,
+  heap_rope_to_string,
+  heap_rope_to_utf8_bytes,
+};
+
+import rt.rope_case.{rope_lower_text, rope_upper_text};
+
+import rt.text_ws.{trim_ws_bytes};
+
+import rt.word.{Word, word_int};
+
+/// Collects the Unicode scalar values of a rope into a persistent vector.
+heap_rope_codepoints(heap: RtHeap, w: Word) -> (RtHeap, Word) | RtError = match heap_rope_to_string(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  text -> heap_alloc_pvec(heap, for cp in utf8_decode_scalars(text) { word_int(cp) }),
+};
+
+/// Trims Unicode White_Space at either end and allocates the resulting rope.
+heap_rope_trim(heap: RtHeap, w: Word) -> (RtHeap, Word) | RtError = match heap_rope_to_utf8_bytes(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  bytes -> heap_alloc_rope_bytes_unchecked(heap, trim_ws_bytes(bytes)),
+};
+
+/// Allocates the full Unicode case mapping of the input rope after validating its tag.
+heap_rope_change_case(heap: RtHeap, w: Word, upper: bool) -> (RtHeap, Word)
+  | RtError = match heap_rope_to_string(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  text -> heap_alloc_rope_str(heap, if upper then rope_upper_text(text) else rope_lower_text(text)),
+};

@@ -1,0 +1,54 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_live_objects, heap_new};
+
+import rt.memo.{fact_addr_from_bytes, memo_limits_unbounded, memo_limits_with_max_entries};
+
+import rt.memo.arena.{memo_arena_get_ref, memo_arena_insert_with_digest};
+
+import rt.memo.arena_core.{memo_arena_with_config};
+
+import rt.memo.arena_ops.{memo_arena_release_all};
+
+import rt.owned_core.{owned_word_int};
+
+/// Collides every key's first lane while preserving distinct full digests.
+probe_memo_standard(keys: [int], limit: int) -> [int] {
+  heap = heap_new();
+  first = memo_arena_with_config(memo_limits_with_max_entries(memo_limits_unbounded(), limit), #standard);
+  st = loop i {
+    initial .arena = first;
+    initial .out: [int] = [];
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> 0;
+    key = fact_addr_from_bytes([0, 0, 0, 0, 0, 0, 0, 0, k]);
+    digest = fact_addr_from_bytes([i]);
+    r = memo_arena_insert_with_digest(arena, heap, key, owned_word_int(i), digest, i);
+    arena' = r.arena;
+    out' = if r.ok then out.push(if r.has_replaced then r.word_out.word.payload else -1) else out
+      .push(-10 - r.err.kind)
+      .push(r.word_out.word.payload);
+  };
+  seen = loop i {
+    initial .out = st.out.push(-99);
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> 0;
+    key = fact_addr_from_bytes([0, 0, 0, 0, 0, 0, 0, 0, k]);
+    out' = match memo_arena_get_ref(st.arena, heap, key) {
+      #none -> out.push(-1),
+      #memoErr(e) -> out.push(-10 - e.kind),
+      (v, meta) -> out.push(v.word.payload).push(meta.epoch).push(meta.last_accessed_epoch),
+    };
+  }.out;
+  stats = st.arena.stats;
+  released = memo_arena_release_all(st.arena, heap);
+  if released.ok then seen
+    .push(-99)
+    .push(stats.inserts)
+    .push(stats.capacity)
+    .push(stats.bytes_used)
+    .push(stats.resizes)
+    .push(released.count)
+    .push(released.arena.stats.bytes_used)
+    .push(heap_live_objects(released.heap)) else [-20 - released.err.kind]
+}

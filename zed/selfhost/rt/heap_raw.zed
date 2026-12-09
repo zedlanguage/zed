@@ -1,0 +1,296 @@
+//! Mirrors: crates/zed-rt/src/heap_raw.rs
+
+import rt.heap_tags.{
+  RtError,
+  header_align,
+  header_size,
+  obj_tag_array,
+  obj_tag_atom_payload,
+  obj_tag_bigint,
+  obj_tag_bytes_buf,
+  obj_tag_bytes_slice,
+  obj_tag_closure,
+  obj_tag_interval_set,
+  obj_tag_pam_seq,
+  obj_tag_pam_seq_node,
+  obj_tag_pmap,
+  obj_tag_pmap_node,
+  obj_tag_pset,
+  obj_tag_pvec_node,
+  obj_tag_pvec_root,
+  obj_tag_range,
+  obj_tag_record,
+  obj_tag_rope_concat,
+  obj_tag_rope_leaf,
+  obj_tag_tuple,
+  rt_err_not_heap_ptr,
+  rt_err_out_of_memory,
+};
+
+import rt.word.{Word, word_from_addr, word_heap_addr};
+
+import rt.word_atoms.{u32_max};
+
+/// Fixed 24-byte C-ABI header prefixed to every heap-allocated runtime object.
+///
+/// ## Fields
+/// - [refcount]: Live refcount (bit 63 = atomic, `u64::MAX` = immortal, `0` = dead).
+/// - [tag]: Object payload discriminant (`1..=19`).
+/// - [aux]: Auxiliary 8-bit metadata (rope AVL height or `BigInt` sign code `0/1/2`).
+/// - [flags]: Auxiliary 16-bit metadata (closure arity).
+/// - [len]: Logical element/byte count (or atom ID for `AtomPayload`).
+/// - [cap]: Allocated element/byte capacity determining exact layout size.
+/// - [reserved]: Auxiliary 32-bit field (char count for `RopeLeaf`).
+struct RcHeader { refcount: int, tag: int, aux: int, flags: int, len: int, cap: int, reserved: int }
+
+/// Live accounting statistics tracked by [RtHeap].
+///
+/// ## Fields
+/// - [live_objects]: Currently live RC objects.
+/// - [live_bytes]: Currently live heap bytes owned by this heap.
+/// - [total_allocs]: Total fresh allocations performed.
+/// - [total_frees]: Total deallocations performed.
+/// - [total_reuses]: Total Perceus in-place reuses performed.
+/// - [peak_live_bytes]: Peak `live_bytes` observed during this heap's lifetime.
+struct RtStats {
+  live_objects: int,
+  live_bytes: int,
+  total_allocs: int,
+  total_frees: int,
+  total_reuses: int,
+  peak_live_bytes: int,
+}
+
+/// Summary counters recorded during a zero-allocation iterative teardown pass.
+///
+/// ## Fields
+/// - [freed_objects]: Total heap objects freed during teardown.
+/// - [freed_bytes]: Total heap bytes freed during teardown.
+/// - [acyclic_bypassed]: Acyclic leaf objects freed directly without queueing.
+/// - [queued_nodes]: Cyclic/container objects linked through the intrusive queue.
+/// - [max_outer_depth]: Maximum depth of the `DropQueue.outer` kind chain (`<= 14`).
+struct DropTelemetry {
+  freed_objects: int,
+  freed_bytes: int,
+  acyclic_bypassed: int,
+  queued_nodes: int,
+  max_outer_depth: int,
+}
+
+/// One typed arena slot backing an allocated or freed [RtHeap] object.
+///
+/// ## Fields
+/// - [generation]: Allocation sequence observed by heap-bound handles, or zero in a dead slot.
+/// - [alive]: `true` while allocated and live (`refcount >= 1`).
+/// - [hdr]: Exact 24-byte C-ABI [RcHeader] metadata.
+/// - [layout_bytes]: Exact contiguous allocation byte size from [object_layout].
+/// - [next_dead]: Intrusive singly-linked next dead slot address (`0` = none).
+/// - [words]: Trailing or body [Word] fields for container/node objects.
+/// - [bytes]: Raw UTF-8 or binary byte payload (`RopeLeaf`, `BytesBuf`).
+/// - [ints]: Integer metadata, `BigInt` limbs, `Record` keys, or `RtInterval` pairs.
+struct HeapSlot {
+  generation: int,
+  alive: bool,
+  hdr: RcHeader,
+  layout_bytes: int,
+  next_dead: int,
+  words: [Word],
+  bytes: [int],
+  ints: [int],
+}
+
+/// Precise reference-counted heap with intrusive teardown and Perceus reuse.
+///
+/// ## Fields
+/// - [heap_id]: Monotonic non-zero instance ID (assigned lazily on first allocation).
+/// - [next_heap_id]: Counter for allocating distinct instance IDs.
+/// - [slots]: 1-based contiguous object table (`addr` maps to index `addr - 1`).
+/// - [free_list]: Reusable dead slot addresses for `O(1)` arena slot recycling.
+/// - [stats]: Exact live/cumulative allocation, free, and Perceus reuse counters.
+/// - [has_max_live_bytes]: `true` when [max_live_bytes] enforces a hard byte cap.
+/// - [max_live_bytes]: Configured live heap byte ceiling.
+/// - [atomic_freed_objects]: Objects freed via atomic shared-view release.
+/// - [atomic_freed_bytes]: Bytes freed via atomic shared-view release.
+/// - [retire_head]: Head slot address of the embedded intrusive retire queue (`0` = empty).
+/// - [retire_len]: Pending dead root count on the embedded retire queue.
+/// - [retire_quantum]: Configured amortized drop quantum (`0` = eager teardown).
+struct RtHeap {
+  heap_id: int,
+  next_heap_id: int,
+  slots: [HeapSlot],
+  free_list: [int],
+  stats: RtStats,
+  has_max_live_bytes: bool,
+  max_live_bytes: int,
+  atomic_freed_objects: int,
+  atomic_freed_bytes: int,
+  retire_head: int,
+  retire_len: int,
+  retire_quantum: int,
+}
+
+/// Constructs an empty zeroed [RtStats] record.
+///
+/// ## Returns
+/// Zeroed [RtStats].
+rt_stats_zero() -> RtStats = RtStats(
+  live_objects: 0,
+  live_bytes: 0,
+  total_allocs: 0,
+  total_frees: 0,
+  total_reuses: 0,
+  peak_live_bytes: 0,
+);
+
+/// Constructs an empty zeroed [DropTelemetry] record.
+///
+/// ## Returns
+/// Zeroed [DropTelemetry].
+drop_telemetry_zero() -> DropTelemetry = DropTelemetry(
+  freed_objects: 0,
+  freed_bytes: 0,
+  acyclic_bypassed: 0,
+  queued_nodes: 0,
+  max_outer_depth: 0,
+);
+
+/// Constructs a default [RcHeader] with `refcount = 1`.
+///
+/// ## Params
+/// - [tag]: Object discriminant (`1..=19`).
+/// - [aux]: Auxiliary 8-bit metadata.
+/// - [flags]: Auxiliary 16-bit metadata.
+/// - [len]: Logical length or atom ID.
+/// - [cap]: Allocated capacity.
+/// - [reserved]: Auxiliary 32-bit metadata.
+///
+/// ## Returns
+/// Fresh [RcHeader].
+rc_header_new(tag: int, aux: int, flags: int, len: int, cap: int, reserved: int) -> RcHeader = RcHeader(
+  refcount: 1,
+  tag:,
+  aux:,
+  flags:,
+  len:,
+  cap:,
+  reserved:,
+);
+
+/// Validates that [len] fits in `u32` (`0..=u32::MAX`).
+///
+/// ## Params
+/// - [len]: Count to validate.
+///
+/// ## Returns
+/// Validated 32-bit length, or [#rtErr] (`OutOfMemory`).
+len_to_u32(len: int) -> int | RtError = if len < 0 || len > u32_max() then rt_err_out_of_memory(len) else len;
+
+/// Computes the exact contiguous byte layout size for `(tag, cap)`.
+///
+/// ## Params
+/// - [tag]: Object tag discriminant (`1..=19`).
+/// - [cap]: Allocated element/byte capacity (`0..=u32::MAX`).
+///
+/// ## Returns
+/// Exact allocation byte size `24 + payload_bytes`, or [#rtErr] (`OutOfMemory`).
+object_layout(tag: int, cap: int) -> int | RtError {
+  if cap < 0 || cap > u32_max() { rt_err_out_of_memory(cap) } else {
+    payload = if tag == obj_tag_bigint() { cap * 8 } else if tag == obj_tag_rope_leaf()
+      || tag == obj_tag_bytes_buf() { cap } else if tag == obj_tag_rope_concat() { 64 } else if tag
+      == obj_tag_tuple()
+      || tag == obj_tag_array()
+      || tag == obj_tag_pvec_node() { cap * 16 } else if tag == obj_tag_atom_payload()
+      || tag == obj_tag_pmap()
+      || tag == obj_tag_pset()
+      || tag == obj_tag_pam_seq() { 16 } else if tag == obj_tag_closure() { 8 + cap * 16 } else if tag
+      == obj_tag_record() { cap * 24 } else if tag == obj_tag_pvec_root() { 48 } else if tag
+      == obj_tag_pmap_node() { 80 } else if tag == obj_tag_pam_seq_node() { 72 } else if tag
+      == obj_tag_bytes_slice()
+      || tag == obj_tag_range() { 32 } else if tag == obj_tag_interval_set() { cap * 16 } else { -1 };
+    if payload < 0 { rt_err_out_of_memory(cap) } else {
+      total = header_size() + payload;
+      max_layout = shl(1, 63) - header_align();
+      if total > max_layout then rt_err_out_of_memory(total) else total
+    }
+  }
+}
+
+/// Resolves a [Word] into its validated non-zero 1-based slot address.
+///
+/// ## Params
+/// - [w]: Word to resolve.
+///
+/// ## Returns
+/// Positive slot address, or [#rtErr] (`NotHeapPtr`).
+heap_ptr_of(w: Word) -> int | RtError {
+  addr = word_heap_addr(w) else #none -> 0;
+  if addr <= 0 then rt_err_not_heap_ptr(w.tag) else addr
+}
+
+/// Extracts a 1-based slot address if [w] is a heap pointer, or `0` for scalars.
+///
+/// ## Params
+/// - [w]: Word to inspect.
+///
+/// ## Returns
+/// Positive slot address or `0`.
+heap_opt_ptr(w: Word) -> int = word_heap_addr(w) else #none -> 0;
+
+/// Converts a 1-based slot address into a tagged heap-pointer [Word].
+///
+/// ## Params
+/// - [addr]: Live slot address (`>= 1`).
+///
+/// ## Returns
+/// Tagged `HeapPtr` [Word].
+heap_word_from_ptr(addr: int) -> Word = word_from_addr(addr);
+
+/// Reads the [HeapSlot] at 1-based address [addr].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address.
+///
+/// ## Returns
+/// Stored [HeapSlot], or [#rtErr] (`NotHeapPtr`).
+heap_slot_get(heap: RtHeap, addr: int) -> HeapSlot | RtError = if addr <= 0 || addr > heap.slots.len {
+  rt_err_not_heap_ptr(4)
+} else { heap.slots[addr - 1] else #outOfBounds -> rt_err_not_heap_ptr(4) };
+
+/// Replaces [HeapSlot] at 1-based [addr] linearly without `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address (`1 <= addr <= heap.slots.len`).
+/// - [slot]: Replacement slot value.
+///
+/// ## Returns
+/// Updated [RtHeap].
+heap_slot_set(heap: RtHeap, addr: int, slot: HeapSlot) -> RtHeap {
+  idx = addr - 1;
+  if idx < 0 || idx >= heap.slots.len { heap } else {
+    next_slots = heap.slots.set(idx, slot) else #outOfBounds -> [];
+    heap with { slots = next_slots }
+  }
+}
+
+/// Constructs an empty dead placeholder [HeapSlot].
+///
+/// ## Returns
+/// Inactive [HeapSlot].
+heap_empty_slot() -> HeapSlot = HeapSlot(
+  generation: 0,
+  alive: false,
+  hdr: RcHeader(refcount: 0, tag: 0, aux: 0, flags: 0, len: 0, cap: 0, reserved: 0),
+  layout_bytes: 0,
+  next_dead: 0,
+  words: [],
+  bytes: [],
+  ints: [],
+);
+
+/// Reads a backing slot for an address obtained from a validated root, its child, or a fresh allocation. Rust
+/// models this argument as NonNull in heap_raw.rs:126. The slot array uses one-based addresses. The inactive
+/// slot is the table's out-of-domain value. Checked entry points use heap_slot_get.
+heap_slot_at_known_address(heap: RtHeap, addr: int) -> HeapSlot = heap.slots[addr - 1]
+  else #outOfBounds -> heap_empty_slot();

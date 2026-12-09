@@ -1,0 +1,95 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_live_objects, heap_new, heap_release_live};
+
+import rt.pvec.{heap_alloc_pvec, heap_pvec_set, heap_pvec_to_vec};
+
+import rt.pvec_pop.{heap_pvec_pop};
+
+import rt.pvec_push.{heap_pvec_push};
+
+import rt.tests.probe_util_ints_of.{ints_of};
+
+import rt.tests.probe_util_words_of.{words_of};
+
+import rt.word.{word_as_int, word_int};
+
+/// Builds the pvec `0..<n`, then pushes, sets, and pops.
+///
+/// ## Params
+/// - [n]: Initial length.
+/// - [pushes]: Values to push.
+/// - [sets]: `(index, value)` updates applied after the pushes.
+/// - [pops]: Number of pops applied last.
+///
+/// ## Returns
+/// `[items..., -1, popped..., -1, live]`, with `-555` for a pop that fails.
+probe_pvec(n: int, pushes: [int], sets: [(int, int)], pops: int) -> [int] {
+  match heap_alloc_pvec(heap_new(), words_of(for i in 0..<n { i })) {
+    #rtErr(e) -> [-102, e.kind],
+    (h1, v1) -> {
+      // Pushes.
+      s1 = loop i {
+        initial .h = h1;
+        initial .v = v1;
+        initial .bad = 0;
+        while i < pushes.len && bad == 0;
+        match heap_pvec_push(h, v, word_int(pushes[i] else #outOfBounds -> 0)) {
+          #rtErr(e) -> {
+            bad' = e.kind;
+          },
+          (h2, v2) -> {
+            h' = h2;
+            v' = v2;
+          },
+        };
+      };
+      // Indexed updates.
+      s2 = loop i {
+        initial .h = s1.h;
+        initial .v = s1.v;
+        initial .bad = s1.bad;
+        while i < sets.len && bad == 0;
+        (ix, val) = sets[i] else #outOfBounds -> (0, 0);
+        match heap_pvec_set(h, v, ix, word_int(val)) {
+          #rtErr(e) -> {
+            bad' = e.kind;
+          },
+          (h2, v2) -> {
+            h' = h2;
+            v' = v2;
+          },
+        };
+      };
+      // Pops, recording each removed value.
+      s3 = loop i {
+        initial .h = s2.h;
+        initial .v = s2.v;
+        initial .bad = s2.bad;
+        initial .popped: [int] = [];
+        while i < pops && bad == 0;
+        match heap_pvec_pop(h, v) {
+          #rtErr(e) -> if e.kind == 4 && e.a == 0 && e.b == 0 {
+            popped' = popped.push(-555);
+          } else {
+            bad' = e.kind;
+          },
+          (nh, nv, x) -> {
+            h' = nh;
+            v' = nv;
+            popped' = popped.push(word_as_int(x) else #none -> -999);
+          },
+        };
+      };
+      if s3.bad != 0 { [-100, s3.bad] } else {
+        match heap_pvec_to_vec(s3.h, s3.v) {
+          #rtErr(e) -> [-101, e.kind],
+          xs -> {
+            fin = heap_release_live(s3.h, s3.v);
+            ints_of(xs).push(-1).concat(s3.popped).push(-1).push(heap_live_objects(fin))
+          },
+        }
+      }
+    },
+  }
+}

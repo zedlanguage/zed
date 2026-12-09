@@ -1,0 +1,134 @@
+//! Mirrors: crates/zed-rt/src/objects.rs
+
+import rt.heap.{heap_alloc_raw, heap_header, heap_retain_live};
+
+import rt.heap_coll.{heap_expect_slot_tag};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_word_from_ptr, len_to_u32, rc_header_new};
+
+import rt.heap_tags.{RtErr, RtError, obj_tag_array, obj_tag_tuple};
+
+import rt.word.{Word, word_is_scalar, word_unit};
+
+/// Validates that every heap pointer inside [items] refers to a live slot in [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [items]: Candidate child words.
+///
+/// ## Returns
+/// `true` when every heap child is live, or [#rtErr] on the first invalid child.
+local validate_words(heap: RtHeap, items: [Word]) -> bool | RtError {
+  st = loop i {
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while i < items.len && !has_err;
+    w = items[i] else #outOfBounds -> word_unit();
+    if !word_is_scalar(w) {
+      match heap_header(heap, w) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+        _ -> {
+          has_err' = false;
+        },
+      };
+    };
+  };
+  if st.has_err then #rtErr(st.err_val) else true
+}
+
+/// Retains every live child word inside [items].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Validated child words.
+///
+/// ## Returns
+/// Updated [RtHeap] with incremented child refcounts.
+local retain_all(heap: RtHeap, items: [Word]) -> RtHeap = loop i {
+  initial .h = heap;
+  while i < items.len;
+  w = items[i] else #outOfBounds -> word_unit();
+  h' = heap_retain_live(h, w);
+}.h;
+
+/// Allocates a fixed-length word sequence (`Tuple` or `Array`) retaining all children.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [tag]: Target tag (`obj_tag_tuple()` or `obj_tag_array()`).
+/// - [items]: Element words.
+///
+/// ## Returns
+/// Pair `(updated_heap, allocated_word)`, or [#rtErr].
+local alloc_word_seq(heap: RtHeap, tag: int, items: [Word]) -> (RtHeap, Word)
+  | RtError = match validate_words(heap, items) {
+  #rtErr(e) -> #rtErr(e),
+  _ -> match len_to_u32(items.len) {
+    #rtErr(e) -> #rtErr(e),
+    len32 -> {
+      hdr = rc_header_new(tag, 0, 0, len32, len32, 0);
+      match heap_alloc_raw(heap, hdr, items, [], []) {
+        #rtErr(e) -> #rtErr(e),
+        (h1, addr) -> (retain_all(h1, items), heap_word_from_ptr(addr)),
+      }
+    },
+  },
+};
+
+/// Allocates an immutable `Tuple` copying [items] and retaining every heap child.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Tuple elements.
+///
+/// ## Returns
+/// Pair `(updated_heap, tuple_word)`, or [#rtErr].
+heap_alloc_tuple(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | RtError = alloc_word_seq(
+  heap,
+  obj_tag_tuple(),
+  items,
+);
+
+/// Allocates a flat `Array` copying [items] and retaining every heap child.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Array elements.
+///
+/// ## Returns
+/// Pair `(updated_heap, array_word)`, or [#rtErr].
+heap_alloc_array(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | RtError = alloc_word_seq(
+  heap,
+  obj_tag_array(),
+  items,
+);
+
+/// Extracts the element slice of a live `Tuple` or `Array` word.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Heap pointer word.
+/// - [expected]: Required tag (`obj_tag_tuple()` or `obj_tag_array()`).
+///
+/// ## Returns
+/// Element [Word] array, or [#rtErr].
+local word_seq_items(heap: RtHeap, w: Word, expected: int) -> [Word] | RtError = match heap_ptr_of(w) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_expect_slot_tag(heap, addr, expected) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> slot.words.slice(0, slot.hdr.len),
+  },
+};
+
+/// Returns the elements of a live `ObjTag::Array`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Array word.
+///
+/// ## Returns
+/// Array element words, or [#rtErr].
+heap_array_items(heap: RtHeap, w: Word) -> [Word] | RtError = word_seq_items(heap, w, obj_tag_array());

@@ -1,0 +1,34 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.port_policy.{ManualClock, PolicyError, deadline_at_ns, manual_clock_advance_ns, manual_clock_new};
+
+import rt.port_policy_retry.{retry_policy_execute, retry_policy_new};
+
+import rt.word.{Word, word_int};
+
+/// Records the return value and elapsed clock for a failing attempt followed by a success.
+probe_retry(retries: int, limit: int, terminal: bool) -> [int] {
+  policy = retry_policy_new(retries, #constant(5));
+  op = (attempt: int, clk: ManualClock) -> {
+    updated = manual_clock_advance_ns(clk, 7);
+    result: Word | PolicyError = if terminal { #policyErr(#full(3)) } else if attempt == 0 {
+      #policyErr(#timeout((1, 2)))
+    } else { word_int(9) };
+    (updated, result)
+  };
+  (clk, out) = retry_policy_execute(
+    policy,
+    #idempotent,
+    manual_clock_new(10),
+    true,
+    deadline_at_ns(limit),
+    op,
+  );
+  pre = [clk.monotonic_ns, clk.wall_ns];
+  match out {
+    #policyErr(#timeout((d, n))) -> pre.concat([-1, d, n]),
+    #policyErr(#full(n)) -> pre.concat([-2, n]),
+    #policyErr(_) -> pre.push(-3),
+    ok -> pre.concat([ok.value.payload, ok.attempts, ok.total_backoff_ns]),
+  }
+}

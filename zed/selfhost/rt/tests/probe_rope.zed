@@ -1,0 +1,75 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_live_objects, heap_new, heap_release_live};
+
+import rt.heap_tags.{RtError};
+
+import rt.rope.{
+  heap_alloc_rope_str,
+  heap_rope_byte_len,
+  heap_rope_char_len,
+  heap_rope_concat,
+  heap_rope_to_string,
+};
+
+import rt.rope_ops.{heap_rope_slice_chars};
+
+/// Concatenates ropes and slices the result by chars.
+///
+/// ## Params
+/// - [a]: Left text.
+/// - [b]: Right text.
+/// - [s]: First char index of the slice.
+/// - [e]: End char index (exclusive) of the slice.
+///
+/// ## Returns
+/// `(text, byte length, char length, slice text, live objects after release)`.
+probe_rope(a: Utf8String, b: Utf8String, s: int, e: int) -> (Utf8String, int, int, Utf8String, int)
+  | RtError {
+  match heap_alloc_rope_str(heap_new(), a) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, ra) -> {
+      match heap_alloc_rope_str(h1, b) {
+        #rtErr(e) -> #rtErr(e),
+        (h2, rb) -> {
+          match heap_rope_concat(h2, ra, rb) {
+            #rtErr(e) -> #rtErr(e),
+            (h3, rc) -> {
+              match heap_rope_slice_chars(h3, rc, s, e) {
+                #rtErr(e) -> #rtErr(e),
+                (h4, rs) -> {
+                  // Read everything back before releasing the four roots.
+                  match heap_rope_to_string(h4, rc) {
+                    #rtErr(e) -> #rtErr(e),
+                    txt -> {
+                      match heap_rope_byte_len(h4, rc) {
+                        #rtErr(e) -> #rtErr(e),
+                        bl -> {
+                          match heap_rope_char_len(h4, rc) {
+                            #rtErr(e) -> #rtErr(e),
+                            cl -> {
+                              match heap_rope_to_string(h4, rs) {
+                                #rtErr(e) -> #rtErr(e),
+                                sl -> {
+                                  h5 = heap_release_live(
+                                    heap_release_live(heap_release_live(heap_release_live(h4, ra), rb), rc),
+                                    rs,
+                                  );
+                                  (txt, bl, cl, sl, heap_live_objects(h5))
+                                },
+                              }
+                            },
+                          }
+                        },
+                      }
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}

@@ -1,0 +1,86 @@
+//! Mirrors: crates/zed-rt/src/port_policy.rs
+
+import rt.port_policy.{PolicyError, policy_sat_sub_u64};
+
+import rt.word_atoms.{u32_max};
+
+/// Deterministic state of a [CircuitBreaker].
+///
+/// ## Variants
+/// - [#closed]: Normal operation carrying `consecutive_failures`.
+/// - [#open]: Fast-failing all calls carrying `opened_at_ns`.
+/// - [#halfOpen]: Cooldown elapsed; one probe call is in flight.
+type BreakerState = #closed(int) | #open(int) | #halfOpen;
+
+/// Zero-allocation `O(1)` circuit breaker (`breaker(failures:, open:)`).
+///
+/// ## Fields
+/// - [failure_threshold]: Consecutive failures needed to trip open (`>= 1`).
+/// - [open_duration_ns]: Open cooldown duration in nanoseconds (`>= 1`).
+/// - [state]: Current [BreakerState].
+struct CircuitBreaker { failure_threshold: int, open_duration_ns: int, state: BreakerState }
+
+/// Creates a closed [CircuitBreaker] requiring positive threshold and open duration.
+///
+/// ## Params
+/// - [failure_threshold]: Consecutive failures needed to trip (`>= 1`).
+/// - [open_duration_ns]: Open cooldown duration in nanoseconds (`>= 1`).
+///
+/// ## Returns
+/// Initialized closed [CircuitBreaker], or `#policyErr(#invalidConfig(...))`.
+circuit_breaker_new(failure_threshold: int, open_duration_ns: int) -> CircuitBreaker
+  | PolicyError = if failure_threshold <= 0 || open_duration_ns <= 0 {
+  #policyErr(#invalidConfig("circuit breaker threshold and open duration must be positive"))
+} else { CircuitBreaker(failure_threshold:, open_duration_ns:, state: #closed(0)) };
+
+/// Checks whether a request is permitted at monotonic timestamp [now_ns].
+///
+/// Transitions `Open -> HalfOpen` once `open_duration_ns` has elapsed, admitting one probe while rejecting
+/// concurrent callers with `#policyErr(#breakerOpen(...))`.
+///
+/// ## Params
+/// - [cb]: Current circuit breaker state.
+/// - [now_ns]: Current monotonic timestamp in nanoseconds.
+///
+/// ## Returns
+/// Updated [CircuitBreaker] when request is admitted, or [#policyErr].
+circuit_breaker_allow_request(cb: CircuitBreaker, now_ns: int) -> CircuitBreaker
+  | PolicyError = match cb.state {
+  #closed(_) -> cb,
+  #open(opened_at_ns) -> {
+    elapsed = policy_sat_sub_u64(now_ns, opened_at_ns);
+    if elapsed >= cb.open_duration_ns { cb with { state = #halfOpen } } else {
+      #policyErr(#breakerOpen(cb.open_duration_ns - elapsed))
+    }
+  },
+  #halfOpen -> #policyErr(#breakerOpen(0)),
+};
+
+/// Records a successful call, closing [cb] and resetting the failure streak to `0`.
+///
+/// ## Params
+/// - [cb]: Current circuit breaker state.
+///
+/// ## Returns
+/// Closed [CircuitBreaker].
+circuit_breaker_record_success(cb: CircuitBreaker) -> CircuitBreaker = cb with { state = #closed(0) };
+
+/// Records a failed call at [now_ns], tripping or re-opening [cb] as needed.
+///
+/// ## Params
+/// - [cb]: Current circuit breaker state.
+/// - [now_ns]: Monotonic timestamp of the failure.
+///
+/// ## Returns
+/// Updated [CircuitBreaker].
+circuit_breaker_record_failure(cb: CircuitBreaker, now_ns: int) -> CircuitBreaker = match cb.state {
+  #closed(consecutive_failures) -> {
+    raw_next = consecutive_failures + 1;
+    next = if raw_next > u32_max() then u32_max() else raw_next;
+    if next >= cb.failure_threshold { cb with { state = #open(now_ns) } } else {
+      cb with { state = #closed(next) }
+    }
+  },
+  #halfOpen -> cb with { state = #open(now_ns) },
+  #open(_) -> cb with { state = #open(now_ns) },
+};

@@ -1,0 +1,55 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/frame.rs
+
+import rt.codec_bin_core.{
+  BinCodecError,
+  BinCursor,
+  bin_cursor_base_pos,
+  bin_err_frame_too_large,
+  bin_err_truncated,
+};
+
+import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
+
+/// Zero-copy borrowed frame slice carrying exact base offset in `B`.
+///
+/// ## Fields
+/// - [base_offset]: Exact payload start byte offset in `B`.
+/// - [bytes]: Frame payload bytes.
+struct FrameSlice { base_offset: int, bytes: [int] }
+
+/// Decodes one delimited frame terminated by [delimiter] from [cursor].
+///
+/// ## Params
+/// - [cursor]: Active cursor.
+/// - [delimiter]: Terminator byte (`0..=255`).
+/// - [max_frame_len]: Maximum permitted payload length.
+///
+/// ## Returns
+/// Pair `(advanced_cursor, FrameSlice)`, or [BinCodecError].
+decode_delimited_slice(cursor: BinCursor, delimiter: int, max_frame_len: int) -> (BinCursor, FrameSlice)
+  | BinCodecError {
+  start_pos = cursor.pos;
+  start_off = bin_cursor_base_pos(cursor);
+  scan = loop {
+    initial .i = start_pos;
+    initial .found = false;
+    while i < min(cursor.buf.len, start_pos + max_frame_len + 1) && !found;
+    if (cursor.buf[i] else #outOfBounds -> -1) == delimiter {
+      found' = true;
+    } else {
+      i' = i + 1;
+    };
+  };
+  if !scan.found {
+    have = cursor.buf.len - start_pos;
+    if have > max_frame_len {
+      bin_err_frame_too_large(start_off, "delimited", max_frame_len + 1, max_frame_len)
+    } else { bin_err_truncated(saturating_add_u64(start_off, have), "delimited", 1, 0) }
+  } else {
+    flen = scan.i - start_pos;
+    if flen > max_frame_len { bin_err_frame_too_large(start_off, "delimited", flen, max_frame_len) } else {
+      slice = cursor.buf.slice(start_pos, scan.i);
+      (cursor with { pos = scan.i + 1 }, FrameSlice(base_offset: start_off, bytes: slice))
+    }
+  }
+}

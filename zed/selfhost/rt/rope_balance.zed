@@ -1,0 +1,316 @@
+//! Mirrors: crates/zed-rt/src/rope_balance.rs
+
+import rt.heap.{heap_alloc_raw, heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{RopeConcatBody, heap_write_concat, slot_read_concat};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_at_known_address, heap_word_from_ptr, rc_header_new};
+
+import rt.heap_tags.{RtError, obj_tag_rope_concat, rt_err_out_of_memory};
+
+import rt.rope_utf8.{rope_max_depth, rope_meta_valid};
+
+import rt.word.{Word, word_unit};
+
+import rt.word_atoms.{u64_max};
+
+/// Retains both children of an owned `RopeConcat` node [word] and releases [word].
+///
+/// Mirrors `crates/zed-rt/src/rope_balance.rs::unpack_concat_owned` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [word]: Consumed `RopeConcat` word.
+///
+/// ## Returns
+/// Triple `(updated_heap, left_owned, right_owned)`. Backing addresses here have the raw-pointer precondition
+/// of `rope_balance.rs:86`.
+rope_unpack_concat_owned(heap: RtHeap, word: Word) -> (RtHeap, Word, Word) = match heap_ptr_of(word) {
+  #rtErr(_) -> (heap, word_unit(), word_unit()),
+  addr -> {
+    slot = heap_slot_at_known_address(heap, addr);
+    body = slot_read_concat(slot);
+    // Retain children before releasing the parent so uniquely owned children survive.
+    h1 = heap_retain_live(heap, body.left);
+    h2 = heap_retain_live(h1, body.right);
+    h3 = heap_release_live(h2, word);
+    (h3, body.left, body.right)
+  },
+};
+
+/// Allocates an `ObjTag::RopeConcat` node consuming owned [left] and [right].
+///
+/// Rejects `u64` byte/char overflow and heights `>= rope_max_depth()` cleanly with `OutOfMemory`, preventing
+/// silent length saturation or spine overflow on DAG-shared self-concatenated ropes.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Consumed left child rope word.
+/// - [right]: Consumed right child rope word.
+///
+/// ## Returns
+/// Pair `(updated_heap, concat_word)`, or [#rtErr].
+heap_rope_alloc_concat_owned(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Word) | RtError {
+  ml = rope_meta_valid(heap, left);
+  mr = rope_meta_valid(heap, right);
+  max_h = if ml.height >= mr.height then ml.height else mr.height;
+  // Cap height at 255 matching `u8::saturating_add(1)` before checking `MAX_ROPE_DEPTH`.
+  height = if max_h >= 255 then 255 else max_h + 1;
+  total_bytes = ml.bytes + mr.bytes;
+  total_chars = ml.chars + mr.chars;
+  if total_bytes > u64_max() || total_chars > u64_max() || height >= rope_max_depth() {
+    rt_err_out_of_memory(u64_max())
+  } else {
+    hdr = rc_header_new(obj_tag_rope_concat(), height, 0, 0, 0, 0);
+    match heap_alloc_raw(heap, hdr, [], [], []) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, addr) -> {
+        body = RopeConcatBody(
+          left:,
+          right:,
+          left_bytes: ml.bytes,
+          total_bytes:,
+          left_chars: ml.chars,
+          total_chars:,
+        );
+        h2 = heap_write_concat(h1, addr, body);
+        (h2, heap_word_from_ptr(addr))
+      },
+    }
+  }
+}
+
+/// Joins [left] and [right] (heights differing by at most `2`) with at most one AVL rotation.
+///
+/// Performs single or double LL/LR/RR/RL rotations while preserving exact ownership of both consumed
+/// operands. Mirrors `crates/zed-rt/src/rope_balance.rs::balance_node_owned`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Consumed balanced left subtree.
+/// - [right]: Consumed balanced right subtree.
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_word)`, or [#rtErr].
+local balance_node_owned(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Word) | RtError {
+  hl = rope_meta_valid(heap, left).height;
+  hr = rope_meta_valid(heap, right).height;
+  if hl > hr + 1 {
+    // Left subtree is taller by 2: rotate right (single LL or double LR).
+    (h1, ll, lr) = rope_unpack_concat_owned(heap, left);
+    if rope_meta_valid(h1, ll).height >= rope_meta_valid(h1, lr).height {
+      match heap_rope_alloc_concat_owned(h1, lr, right) {
+        #rtErr(e) -> #rtErr(e),
+        (h2, new_r) -> heap_rope_alloc_concat_owned(h2, ll, new_r),
+      }
+    } else {
+      (h2, lrl, lrr) = rope_unpack_concat_owned(h1, lr);
+      match heap_rope_alloc_concat_owned(h2, ll, lrl) {
+        #rtErr(e) -> #rtErr(e),
+        (h3, new_l) -> match heap_rope_alloc_concat_owned(h3, lrr, right) {
+          #rtErr(e) -> #rtErr(e),
+          (h4, new_r) -> heap_rope_alloc_concat_owned(h4, new_l, new_r),
+        },
+      }
+    }
+  } else if hr > hl + 1 {
+    // Right subtree is taller by 2: rotate left (single RR or double RL).
+    (h1, rl, rr) = rope_unpack_concat_owned(heap, right);
+    if rope_meta_valid(h1, rr).height >= rope_meta_valid(h1, rl).height {
+      match heap_rope_alloc_concat_owned(h1, left, rl) {
+        #rtErr(e) -> #rtErr(e),
+        (h2, new_l) -> heap_rope_alloc_concat_owned(h2, new_l, rr),
+      }
+    } else {
+      (h2, rll, rlr) = rope_unpack_concat_owned(h1, rl);
+      match heap_rope_alloc_concat_owned(h2, left, rll) {
+        #rtErr(e) -> #rtErr(e),
+        (h3, new_l) -> match heap_rope_alloc_concat_owned(h3, rlr, rr) {
+          #rtErr(e) -> #rtErr(e),
+          (h4, new_r) -> heap_rope_alloc_concat_owned(h4, new_l, new_r),
+        },
+      }
+    }
+  } else { heap_rope_alloc_concat_owned(heap, left, right) }
+}
+
+/// Folds an accumulated AVL join [spine] bottom-up using [balance_node_owned].
+///
+/// Mirrors `crates/zed-rt/src/rope_balance.rs::fold_spine_owned` iteratively.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [spine]: Owned sibling subtrees ordered top-to-bottom.
+/// - [acc_init]: Bottom-most joined subtree word.
+/// - [spine_on_left]: `true` if spine siblings belong on the left of the accumulator.
+///
+/// ## Returns
+/// Pair `(updated_heap, root_word)`, or [#rtErr].
+local fold_spine_owned(heap: RtHeap, spine: [Word], acc_init: Word, spine_on_left: bool) -> (RtHeap, Word)
+  | RtError {
+  st = loop {
+    initial sp = spine.len;
+    initial .h = heap;
+    initial .acc = acc_init;
+    initial .err: RtError | #none = #none;
+    initial failed = false;
+    while sp > 0 && !failed;
+    idx = sp - 1;
+    sib = spine[idx] else #outOfBounds -> word_unit();
+    step = if spine_on_left { balance_node_owned(h, sib, acc) } else { balance_node_owned(h, acc, sib) };
+    match step {
+      #rtErr(e) -> {
+        err' = #rtErr(e);
+        failed' = true;
+      },
+      (h1, w) -> {
+        h' = h1;
+        acc' = w;
+        sp' = idx;
+      },
+    };
+  };
+  match st.err { #none -> (st.h, st.acc), #rtErr(e) -> #rtErr(e) }
+}
+
+/// Strictly AVL-balanced iterative join of two already-balanced owned ropes.
+///
+/// Descends the taller operand's boundary spine until heights differ by at most `1`, joins at that level, and
+/// folds back up via [fold_spine_owned]. Mirrors `crates/zed-rt/src/rope_balance.rs::join_balanced_owned`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Consumed AVL-balanced left rope.
+/// - [right]: Consumed AVL-balanced right rope.
+///
+/// ## Returns
+/// Pair `(updated_heap, joined_word)`, or [#rtErr].
+local join_balanced_owned(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Word) | RtError {
+  ml = rope_meta_valid(heap, left);
+  mr = rope_meta_valid(heap, right);
+  if ml.height > mr.height + 1 {
+    // Descend left's right spine collecting left siblings until heights match within 1.
+    walk = loop {
+      initial .h = heap;
+      initial .cur = left;
+      initial .spine: [Word] = [];
+      while rope_meta_valid(h, cur).height > mr.height + 1 && spine.len < rope_max_depth();
+      (h1, cl, cr) = rope_unpack_concat_owned(h, cur);
+      h' = h1;
+      spine' = spine.push(cl);
+      cur' = cr;
+    };
+    match balance_node_owned(walk.h, walk.cur, right) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, init) -> fold_spine_owned(h1, walk.spine, init, true),
+    }
+  } else if mr.height > ml.height + 1 {
+    // Descend right's left spine collecting right siblings until heights match within 1.
+    walk = loop {
+      initial .h = heap;
+      initial .cur = right;
+      initial .spine: [Word] = [];
+      while rope_meta_valid(h, cur).height > ml.height + 1 && spine.len < rope_max_depth();
+      (h1, cl, cr) = rope_unpack_concat_owned(h, cur);
+      h' = h1;
+      spine' = spine.push(cr);
+      cur' = cl;
+    };
+    match balance_node_owned(walk.h, left, walk.cur) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, init) -> fold_spine_owned(h1, walk.spine, init, false),
+    }
+  } else { balance_node_owned(heap, left, right) }
+}
+
+/// Flushes a left-leaning binary-carry spine into a strictly AVL-balanced owned rope.
+///
+/// Runs in telescoping `O(log N)` time with zero recursion by popping right carries whenever
+/// `h(left) > h(right) + 1` and joining them right-to-left. Mirrors
+/// `crates/zed-rt/src/rope_balance.rs::ensure_balanced_owned`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [word]: Consumed rope word (possibly carrying a left-leaning carry spine).
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_word)`, or [#rtErr]. Backing addresses here have the raw-pointer
+/// precondition of `rope_balance.rs:264`.
+heap_rope_ensure_balanced_owned(heap: RtHeap, word: Word) -> (RtHeap, Word) | RtError {
+  // Peel unbalanced right carries from the left spine until the remaining core is AVL.
+  peel = loop {
+    initial .h = heap;
+    initial .cur = word;
+    initial .carries: [Word] = [];
+    initial done = false;
+    while !done;
+    match heap_ptr_of(cur) {
+      #rtErr(_) -> {
+        done' = true;
+      },
+      addr -> {
+        slot = heap_slot_at_known_address(h, addr);
+        if slot.hdr.tag != obj_tag_rope_concat() {
+          done' = true;
+        } else {
+          body = slot_read_concat(slot);
+          hl = rope_meta_valid(h, body.left).height;
+          hr = rope_meta_valid(h, body.right).height;
+          if hl <= hr + 1 {
+            done' = true;
+          } else {
+            (h1, l, r) = rope_unpack_concat_owned(h, cur);
+            h' = h1;
+            carries' = carries.push(r);
+            cur' = l;
+          };
+        };
+      },
+    };
+  };
+  if peel.carries.len == 0 { (peel.h, peel.cur) } else {
+    // Rejoin right carries right-to-left in strictly ascending height order (`O(log N)`).
+    first = peel.carries[0] else #outOfBounds -> word_unit();
+    folded = loop {
+      initial idx = 1;
+      initial .h = peel.h;
+      initial .acc = first;
+      initial .err: RtError | #none = #none;
+      initial failed = false;
+      while idx < peel.carries.len && !failed;
+      c = peel.carries[idx] else #outOfBounds -> word_unit();
+      match join_balanced_owned(h, c, acc) {
+        #rtErr(e) -> {
+          err' = #rtErr(e);
+          failed' = true;
+        },
+        (h1, w) -> {
+          h' = h1;
+          acc' = w;
+          idx' = idx + 1;
+        },
+      };
+    };
+    match folded.err { #rtErr(e) -> #rtErr(e), #none -> join_balanced_owned(folded.h, peel.cur, folded.acc) }
+  }
+}
+
+/// Joins two non-empty owned ropes iteratively, flushing carry spines on both sides.
+///
+/// Mirrors `crates/zed-rt/src/rope_balance.rs::join_owned` 1-to-1.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Consumed non-empty left rope.
+/// - [right]: Consumed non-empty right rope.
+///
+/// ## Returns
+/// Pair `(updated_heap, joined_word)`, or [#rtErr].
+heap_rope_join_owned(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Word)
+  | RtError = match heap_rope_ensure_balanced_owned(heap, left) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, left_bal) -> match heap_rope_ensure_balanced_owned(h1, right) {
+    #rtErr(e) -> #rtErr(e),
+    (h2, right_bal) -> join_balanced_owned(h2, left_bal, right_bal),
+  },
+};

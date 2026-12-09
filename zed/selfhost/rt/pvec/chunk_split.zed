@@ -1,0 +1,181 @@
+//! Mirrors: crates/zed-rt/src/pvec/chunk_split.rs
+
+import rt.heap.{heap_retain_live};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pvec.chunk_join.{chunk_tree_join2_owned, chunk_tree_join_owned};
+
+import rt.pvec.chunk_split_payload.{split_chunk_payload_at};
+
+import rt.pvec.chunk_tree.{ChunkNode, ChunkSplitFrame, chunk_split_frame_empty, read_chunk_node};
+
+import rt.word.{Word, word_unit};
+
+/// Splits a borrowed chunk-tree [root] at element index [pos], returning two owned roots.
+///
+/// Left output holds `[0..pos)` and right output holds `[pos..elems)` in `O(log n)` time with zero mutation
+/// to [root].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [root]: Borrowed chunk-tree root word (or `word_unit()`).
+/// - [pos]: Element split offset (`pos >= 0`).
+///
+/// ## Returns
+/// Triple `(updated_heap, left_tree, right_tree)`, or [#rtErr].
+chunk_tree_split_at(heap: RtHeap, root: Word, pos: int) -> (RtHeap, Word, Word) | RtError {
+  // Descend from `root`, recording borrowed left/right ancestor frames to join bottom-up.
+  down = loop {
+    initial .h = heap;
+    initial cur = root;
+    initial rem = pos;
+    initial .lframes: [ChunkSplitFrame] = [];
+    initial .rframes: [ChunkSplitFrame] = [];
+    initial .l_acc = word_unit();
+    initial .r_acc = word_unit();
+    initial done = false;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while !done && !has_err;
+    addr = heap_opt_ptr(cur);
+    if addr <= 0 {
+      done' = true;
+    } else {
+      cn = read_chunk_node(h, addr);
+      if rem <= 0 {
+        h' = heap_retain_live(h, cur);
+        r_acc' = cur;
+        done' = true;
+      } else if rem >= cn.elems {
+        h' = heap_retain_live(h, cur);
+        l_acc' = cur;
+        done' = true;
+      } else if rem <= cn.left_elems {
+        rframes' = rframes.push(ChunkSplitFrame(chunk: cn.chunk, sibling: cn.right));
+        cur' = cn.left;
+      } else if rem >= cn.left_elems + cn.chunk.len {
+        lframes' = lframes.push(ChunkSplitFrame(chunk: cn.chunk, sibling: cn.left));
+        rem' = rem - (cn.left_elems + cn.chunk.len);
+        cur' = cn.right;
+      } else {
+        // Split lands strictly inside `cn.chunk`: split chunk payload and attach children.
+        match split_chunk_node_with_children(h, cn, rem - cn.left_elems) {
+          #rtErr(e) -> {
+            has_err' = true;
+            err' = e;
+          },
+          (h2, la, ra) -> {
+            h' = h2;
+            l_acc' = la;
+            r_acc' = ra;
+            done' = true;
+          },
+        };
+      };
+    };
+  };
+  if down.has_err { #rtErr(down.err) } else {
+    unwind_split_frames(down.h, down.lframes, down.rframes, down.l_acc, down.r_acc)
+  }
+}
+
+/// Unwinds saved left and right split frames in reverse order via balanced joins.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [lframes]: Borrowed ancestor frames belonging to the left split result.
+/// - [rframes]: Borrowed ancestor frames belonging to the right split result.
+/// - [init_l]: Initial owned left subtree at the split locus.
+/// - [init_r]: Initial owned right subtree at the split locus.
+///
+/// ## Returns
+/// Triple `(updated_heap, left_tree, right_tree)`, or [#rtErr].
+local unwind_split_frames(
+  heap: RtHeap,
+  lframes: [ChunkSplitFrame],
+  rframes: [ChunkSplitFrame],
+  init_l: Word,
+  init_r: Word,
+) -> (RtHeap, Word, Word) | RtError {
+  // Unwind left ancestor frames bottom-up: join(sibling, chunk, l_acc).
+  left_res = loop {
+    initial .h = heap;
+    initial idx = lframes.len;
+    initial .l_acc = init_l;
+    initial .has_err = false;
+    initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while idx > 0 && !has_err;
+    i = idx - 1;
+    f = lframes[i] else #outOfBounds -> chunk_split_frame_empty();
+    h1 = heap_retain_live(h, f.sibling);
+    h2 = heap_retain_live(h1, f.chunk.node);
+    match chunk_tree_join_owned(h2, f.sibling, f.chunk, l_acc) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      (h3, next_l) -> {
+        h' = h3;
+        l_acc' = next_l;
+        idx' = i;
+      },
+    };
+  };
+  if left_res.has_err { #rtErr(left_res.err) } else {
+    // Unwind right ancestor frames bottom-up: join(r_acc, chunk, sibling).
+    right_res = loop {
+      initial .h = left_res.h;
+      initial idx = rframes.len;
+      initial .r_acc = init_r;
+      initial .has_err = false;
+      initial .err = RtErr(kind: 0, a: 0, b: 0, msg: "");
+      while idx > 0 && !has_err;
+      i = idx - 1;
+      f = rframes[i] else #outOfBounds -> chunk_split_frame_empty();
+      h1 = heap_retain_live(h, f.sibling);
+      h2 = heap_retain_live(h1, f.chunk.node);
+      match chunk_tree_join_owned(h2, r_acc, f.chunk, f.sibling) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err' = e;
+        },
+        (h3, next_r) -> {
+          h' = h3;
+          r_acc' = next_r;
+          idx' = i;
+        },
+      };
+    };
+    if right_res.has_err { #rtErr(right_res.err) } else { (right_res.h, left_res.l_acc, right_res.r_acc) }
+  }
+}
+
+/// Splits [cn]'s payload at strict interior [local_pos] and joins `cn.left`/`cn.right`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [cn]: Decoded [ChunkNode] containing the split point.
+/// - [local_pos]: Strict interior offset within `cn.chunk` (`0 < local_pos < cn.chunk.len`).
+///
+/// ## Returns
+/// Triple `(updated_heap, left_acc, right_acc)`, or [#rtErr].
+local split_chunk_node_with_children(heap: RtHeap, cn: ChunkNode, local_pos: int) -> (RtHeap, Word, Word)
+  | RtError = match split_chunk_payload_at(heap, cn.chunk, local_pos) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, mid_l, mid_r) -> {
+    h2 = heap_retain_live(h1, cn.left);
+    match chunk_tree_join2_owned(h2, cn.left, mid_l) {
+      #rtErr(e) -> #rtErr(e),
+      (h3, l_acc) -> {
+        h4 = heap_retain_live(h3, cn.right);
+        match chunk_tree_join2_owned(h4, mid_r, cn.right) {
+          #rtErr(e) -> #rtErr(e),
+          (h5, r_acc) -> (h5, l_acc, r_acc),
+        }
+      },
+    }
+  },
+};

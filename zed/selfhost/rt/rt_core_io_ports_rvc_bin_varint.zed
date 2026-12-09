@@ -1,0 +1,250 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/varint.rs
+
+import rt.codec_bin_core.{
+  BinCodecError,
+  BinCursor,
+  bin_cursor_base_pos,
+  bin_err_bad_encoding,
+  bin_err_truncated,
+};
+
+import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
+
+import rt.word_atoms.{mask_u64};
+
+/// Bijective ZigZag encoding mapping signed `i64` to unsigned `u64`.
+///
+/// ## Params
+/// - [value]: Signed 64-bit integer.
+///
+/// ## Returns
+/// Unsigned ZigZag code (`0, -1, 1, -2 -> 0, 1, 2, 3`).
+zigzag_encode(value: int) -> int = if value >= 0 then value * 2 else -(value * 2) - 1;
+
+/// Inverse ZigZag decoding mapping unsigned `u64` back to signed `i64`.
+///
+/// ## Params
+/// - [encoded]: Unsigned ZigZag code.
+///
+/// ## Returns
+/// Original signed 64-bit integer.
+zigzag_decode(encoded: int) -> int = if bitAnd(encoded, 1) == 0 then shr(encoded, 1) else -(shr(encoded, 1)
+  + 1);
+
+/// Encodes unsigned [value] into a canonical minimal-length ULEB128 byte list.
+///
+/// ## Params
+/// - [value]: Non-negative `u64` integer.
+/// - [out]: Output byte accumulator.
+///
+/// ## Returns
+/// Pair `(updated_out, bytes_written)`.
+encode_uleb128(value: int, out: [int]) -> ([int], int) {
+  v0 = mask_u64(value);
+  st = loop {
+    initial rem = v0;
+    initial .acc = out;
+    initial .n = 0;
+    initial done = false;
+    while !done;
+    lo = bitAnd(rem, 127);
+    nxt = shr(rem, 7);
+    if nxt == 0 {
+      acc' = acc.push(lo);
+      n' = n + 1;
+      done' = true;
+    } else {
+      acc' = acc.push(bitOr(lo, 128));
+      n' = n + 1;
+      rem' = nxt;
+    };
+  };
+  (st.acc, st.n)
+}
+
+/// Checks one ULEB128 digit before adding its payload bits.
+///
+/// ## Params
+/// - [idx]: Number of continuation bytes already consumed.
+/// - [byte]: Current unsigned byte.
+/// - [at]: Absolute offset of this byte.
+/// - [layer]: Caller-visible codec name.
+///
+/// ## Returns
+/// [#ok] for a valid digit, otherwise its wire-format diagnostic.
+local check_digit(idx: int, byte: int, at: int, layer: Utf8String) -> #ok | BinCodecError = if idx == 9
+  && byte > 1 { bin_err_bad_encoding(at, layer, "varint exceeds 64-bit range") } else if idx > 0
+  && byte == 0 { bin_err_bad_encoding(at, layer, "non-canonical overlong varint") } else { #ok };
+
+/// Reads one varint and preserves the advanced cursor on success and failure.
+///
+/// ## Params
+/// - [cursor]: Cursor at the first digit.
+/// - [layer]: Diagnostic layer for unsigned or ZigZag decoding.
+///
+/// ## Returns
+/// The cursor just past the last byte read, paired with the unsigned value or diagnostic.
+read_uleb128_layer(cursor: BinCursor, layer: Utf8String) -> (BinCursor, int | BinCodecError) {
+  st = loop i {
+    initial .cur = cursor;
+    initial .result: int | BinCodecError = 0;
+    initial bits = 0;
+    initial done = false;
+    while !done;
+    at = bin_cursor_base_pos(cur);
+    if cur.pos >= cur.buf.len {
+      // EOF leaves the cursor positioned at the missing byte.
+      result' = bin_err_truncated(at, layer, 1, 0);
+      done' = true;
+    } else {
+      b = cur.buf[cur.pos] else #outOfBounds -> 0;
+      cur' = cur with { pos = cur.pos + 1 };
+      match check_digit(i, b, at, layer) {
+        #ok -> {
+          acc = bitOr(bits, shl(bitAnd(b, 127), i * 7));
+          bits' = acc;
+          if b < 128 {
+            result' = acc;
+            done' = true;
+          };
+        },
+        err -> {
+          // The malformed digit has already advanced the cursor.
+          result' = err;
+          done' = true;
+        },
+      };
+    };
+  };
+  (st.cur, st.result)
+}
+
+/// Decodes a canonical unsigned 64-bit varint.
+///
+/// ## Params
+/// - [cursor]: First unread digit.
+///
+/// ## Returns
+/// Advanced cursor and value, or the error at the first invalid or missing byte.
+decode_uleb128(cursor: BinCursor) -> (BinCursor, int) | BinCodecError {
+  (cur, value) = read_uleb128_layer(cursor, "uleb128");
+  match value {
+    #binBadEncoding(e) -> #binBadEncoding(e),
+    #binTruncated(e) -> #binTruncated(e),
+    #binFrameTooLarge(e) -> #binFrameTooLarge(e),
+    #binBudgetExceeded(e) -> #binBudgetExceeded(e),
+    #binInvalidConfig(e) -> #binInvalidConfig(e),
+    v -> (cur, v),
+  }
+}
+
+/// Encodes signed `i64` [value] as ZigZag + canonical ULEB128 into [out].
+///
+/// ## Params
+/// - [value]: Signed 64-bit integer.
+/// - [out]: Output byte buffer.
+///
+/// ## Returns
+/// Pair `(updated_out, bytes_written)`.
+encode_sleb128(value: int, out: [int]) -> ([int], int) = encode_uleb128(zigzag_encode(value), out);
+
+/// Decodes ZigZag + canonical ULEB128 signed `i64` from [cursor].
+///
+/// ## Params
+/// - [cursor]: Active cursor.
+///
+/// ## Returns
+/// Pair `(advanced_cursor, i64_val)`, or [BinCodecError].
+decode_sleb128(cursor: BinCursor) -> (BinCursor, int) | BinCodecError {
+  (cur, value) = read_uleb128_layer(cursor, "sleb128");
+  match value {
+    #binBadEncoding(e) -> #binBadEncoding(e),
+    #binTruncated(e) -> #binTruncated(e),
+    #binFrameTooLarge(e) -> #binFrameTooLarge(e),
+    #binBudgetExceeded(e) -> #binBudgetExceeded(e),
+    #binInvalidConfig(e) -> #binInvalidConfig(e),
+    v -> (cur, zigzag_decode(v)),
+  }
+}
+
+/// Streaming chunk-invariant ULEB128 decoder mirroring `codec_bin::VarintDecoder`.
+///
+/// ## Fields
+/// - [acc]: Accumulated unsigned payload bits.
+/// - [byte_idx]: Byte index within the active varint (`0..=9`).
+/// - [consumed]: Base byte offset of the next unread byte.
+/// - [failed]: Sticky error latch.
+struct VarintDecoder { acc: int, byte_idx: int, start: int, consumed: int, failed: bool }
+
+/// Creates a [VarintDecoder] anchored at [base_offset].
+///
+/// ## Params
+/// - [base_offset]: Starting byte offset in `B`.
+///
+/// ## Returns
+/// Fresh [VarintDecoder].
+varint_decoder_new(base_offset: int) -> VarintDecoder = VarintDecoder(
+  acc: 0,
+  byte_idx: 0,
+  start: base_offset,
+  consumed: base_offset,
+  failed: false,
+);
+
+/// Feeds a chunk, retaining completed values and decoder state on every error.
+///
+/// ## Params
+/// - [dec]: State at the first byte of this chunk.
+/// - [chunk]: Bytes to consume in transmission order.
+/// - [out]: Previously decoded pairs of absolute start offset and value.
+///
+/// ## Returns
+/// Updated decoder, output including the complete prefix, and [#ok] or a diagnostic.
+varint_decoder_push_chunk(dec: VarintDecoder, chunk: [int], out: [(int, int)]) -> (
+  VarintDecoder,
+  [(int, int)],
+  #ok | BinCodecError,
+) {
+  if dec.failed {
+    (dec, out, bin_err_bad_encoding(dec.consumed, "uleb128", "decoder latched after prior error"))
+  } else {
+    st = loop i {
+      initial .d = dec;
+      initial .pairs = out;
+      initial .status: #ok | BinCodecError = #ok;
+      while i < chunk.len && !d.failed;
+      byte = chunk[i] else #outOfBounds -> 0;
+      next = saturating_add_u64(d.consumed, 1);
+      match check_digit(d.byte_idx, byte, d.consumed, "uleb128") {
+        #ok -> {
+          shift = d.byte_idx * 7;
+          acc = bitOr(d.acc, shl(bitAnd(byte, 127), if shift >= 0 then shift else 0));
+          if byte < 128 {
+            pairs' = pairs.push((d.start, acc));
+            d' = varint_decoder_new(next);
+          } else {
+            d' = d with { acc = acc, byte_idx = d.byte_idx + 1, consumed = next };
+          };
+        },
+        err -> {
+          d' = d with { consumed = next, failed = true };
+          status' = err;
+        },
+      };
+    };
+    (st.d, st.pairs, st.status)
+  }
+}
+
+/// Closes the stream and retains the error latch for subsequent calls.
+///
+/// ## Params
+/// - [dec]: State after the final chunk.
+///
+/// ## Returns
+/// Updated decoder paired with [#ok], a truncation, or the prior-failure diagnostic.
+varint_decoder_end(dec: VarintDecoder) -> (VarintDecoder, #ok | BinCodecError) = if dec.failed {
+  (dec, bin_err_bad_encoding(dec.consumed, "uleb128", "decoder latched after prior error"))
+} else if dec.byte_idx > 0 {
+  (dec with { failed = true }, bin_err_truncated(dec.consumed, "uleb128", 1, 0))
+} else { (dec, #ok) };

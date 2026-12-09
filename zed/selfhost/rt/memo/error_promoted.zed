@@ -1,0 +1,73 @@
+//! Mirrors: crates/zed-rt/src/memo.rs
+
+import rt.heap_tags.{RtErr};
+
+/// Structured payload for all 7 `zed_rt::memo::MemoError` variants.
+///
+/// ## Fields
+/// - [kind]: `1`=BudgetExceeded, `2`=EntryLimitExceeded, `3`=ClosureNotHashable, `4`=HeapMismatch,
+///   `5`=CapacityOverflow, `6`=Heap, `7`=InvalidHex.
+/// - [requested_bytes]: Requested byte total (`kind = 1`).
+/// - [limit_val]: Byte or entry ceiling (`kind = 1` or `2`).
+/// - [heap_err]: Underlying [RtErr] when `kind = 6`.
+struct MemoErr { kind: int, requested_bytes: int, limit_val: int, heap_err: RtErr }
+
+/// Failure atom type carrying [MemoErr].
+///
+/// ## Variants
+/// - [#memoErr]: Memoization subsystem error.
+type MemoError = #memoErr(MemoErr);
+
+/// Default placeholder [RtErr] for non-heap [MemoErr] variants.
+///
+/// ## Returns
+/// Zeroed [RtErr].
+empty_rt_err() -> RtErr = RtErr(kind: 0, a: 0, b: 0, msg: "");
+
+/// Default placeholder [MemoErr] for loop error accumulators.
+///
+/// ## Returns
+/// Zeroed [MemoErr].
+empty_memo_err() -> MemoErr = MemoErr(kind: 0, requested_bytes: 0, limit_val: 0, heap_err: empty_rt_err());
+
+/// Constructs `MemoError::BudgetExceeded` (`kind = 1`).
+///
+/// ## Params
+/// - [requested_bytes]: Required bytes.
+/// - [limit_bytes]: Configured ceiling.
+///
+/// ## Returns
+/// Tagged [#memoErr].
+memo_err_budget_exceeded(requested_bytes: int, limit_bytes: int) -> MemoError = #memoErr(
+  MemoErr(kind: 1, requested_bytes:, limit_val: limit_bytes, heap_err: empty_rt_err()),
+);
+
+/// Constructs `MemoError::EntryLimitExceeded` (`kind = 2`).
+///
+/// ## Params
+/// - [limit_entries]: Configured entry ceiling.
+///
+/// ## Returns
+/// Tagged [#memoErr].
+memo_err_entry_limit(limit_entries: int) -> MemoError = #memoErr(
+  MemoErr(kind: 2, requested_bytes: 0, limit_val: limit_entries, heap_err: empty_rt_err()),
+);
+
+/// Constructs `MemoError::HeapMismatch` (`kind = 4`).
+///
+/// ## Returns
+/// Tagged [#memoErr].
+memo_err_heap_mismatch() -> MemoError = #memoErr(
+  MemoErr(kind: 4, requested_bytes: 0, limit_val: 0, heap_err: empty_rt_err()),
+);
+
+/// Constructs `MemoError::Heap` wrapping [err] (`kind = 6`).
+///
+/// ## Params
+/// - [err]: Underlying [RtErr].
+///
+/// ## Returns
+/// Tagged [#memoErr].
+memo_err_heap(err: RtErr) -> MemoError = #memoErr(
+  MemoErr(kind: 6, requested_bytes: 0, limit_val: 0, heap_err: err),
+);

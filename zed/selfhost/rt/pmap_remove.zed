@@ -1,0 +1,266 @@
+//! Mirrors: crates/zed-rt/src/pmap_remove.rs
+
+import rt.heap.{heap_bump_reuse_count, heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{PMapNodeBody, heap_is_unique_ptr, heap_write_pmap_node};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{RtError, obj_tag_pmap};
+
+import rt.pmap_balance.{
+  heap_avl_balance_owned,
+  heap_avl_pop_min,
+  heap_is_pop_min_zero_alloc,
+  heap_is_rot_sibling_unique,
+};
+
+import rt.pmap_join.{heap_rebuild_path_up};
+
+import rt.pmap_node.{
+  PathStep,
+  heap_alloc_pmap_node_ptr_owned,
+  heap_alloc_tree_wrapper,
+  heap_detach_unique_slot,
+  heap_pmap_node_read,
+  heap_refresh_pmap_node_meta,
+  heap_tree_wrapper_root,
+  heap_wrapper_read_root,
+  heap_wrapper_write_root,
+};
+
+import rt.pmap_query.{AvlPathResult, heap_find_avl_path};
+
+import rt.word.{Word, word_is_unit, word_raw_eq, word_unit};
+
+import rt.word_cmp_key.{heap_validate_orderable_key};
+
+/// Computes the longest prefix of [path] where in-place removal and rebalancing allocate zero nodes.
+///
+/// Every ancestor in the returned prefix has `refcount == 1` AND its opposite sibling subtree (plus inner
+/// grandchild) has `refcount == 1`, guaranteeing any deletion-triggered rotation along that prefix runs in
+/// place.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [wrapper_unique]: `true` iff the enclosing wrapper has `refcount == 1`.
+/// - [path]: Ancestor descent spine from root downward.
+///
+/// ## Returns
+/// Prefix length `0..=path.len` safe for zero-allocation in-place removal.
+local compute_remove_safe_prefix(heap: RtHeap, wrapper_unique: bool, path: [PathStep]) -> int {
+  if !wrapper_unique { 0 } else {
+    loop i {
+      initial .safe = 0;
+      initial ok = true;
+      while i < path.len && ok;
+      step = path[i] else #outOfBounds -> PathStep(addr: 0, went_left: false);
+      if !heap_is_unique_ptr(heap, step.addr) {
+        ok' = false;
+      } else {
+        b = heap_pmap_node_read(heap, step.addr);
+        // Deletion shrinks the descended branch, so any rotation pivots on the opposite sibling.
+        sibling = if step.went_left then b.right else b.left;
+        if !heap_is_rot_sibling_unique(heap, sibling, !step.went_left) {
+          ok' = false;
+        } else {
+          safe' = safe + 1;
+        };
+      };
+    }.safe
+  }
+}
+
+/// Removes the matched node [target_addr] (body [b]) and returns the owned replacement subtree.
+///
+/// Handles all three BST deletion shapes (empty left, empty right, and two non-empty children via in-order
+/// successor from [heap_avl_pop_min]), reusing [target_addr] and its right successor spine in place whenever
+/// unique.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [wrapper_addr]: 1-based slot address of the owning `PMap`/`PSet` wrapper.
+/// - [path]: Ancestor path above [target_addr].
+/// - [target_addr]: 1-based slot address of the matched `PMapNode`.
+/// - [b]: Snapshot [PMapNodeBody] of [target_addr].
+/// - [node_unique]: `true` iff [target_addr] and its left rebalancing sibling are uniquely owned.
+///
+/// ## Returns
+/// Pair `(updated_heap, replacement_subtree_word)`, or [#rtErr] on OOM.
+local remove_found_node(
+  heap: RtHeap,
+  wrapper_addr: int,
+  path: [PathStep],
+  target_addr: int,
+  b: PMapNodeBody,
+  node_unique: bool,
+) -> (RtHeap, Word) | RtError {
+  if word_is_unit(b.left) {
+    // Zero-child or right-only child: promote `b.right` directly.
+    (heap_retain_live(heap, b.right), b.right)
+  } else {
+    right_addr = heap_opt_ptr(b.right);
+    if right_addr == 0 {
+      // Left-only child: promote `b.left` directly.
+      (heap_retain_live(heap, b.left), b.left)
+    } else {
+      // Two-child deletion: replace with minimum `(succ_k, succ_v)` of right subtree.
+      can_reuse_right = node_unique && heap_is_pop_min_zero_alloc(heap, right_addr);
+      h1 = if can_reuse_right {
+        // Detach `b.right` before in-place `pop_min` so `right_addr` has strictly one owner.
+        heap_write_pmap_node(heap, target_addr, b with { right = word_unit() })
+      } else { heap };
+      match heap_avl_pop_min(h1, right_addr, can_reuse_right) {
+        #rtErr(e) -> #rtErr(e),
+        (h2, succ_k, succ_v, new_right) -> if node_unique {
+          // Detach `target_addr` from its unique parent before overwriting and rebalancing.
+          h3 = heap_detach_unique_slot(h2, wrapper_addr, path, path.len);
+          m = heap_pmap_node_read(h3, target_addr);
+          old_k = m.key;
+          old_v = m.val;
+          old_r = m.right;
+          h4 = heap_write_pmap_node(
+            h3,
+            target_addr,
+            m with { key = succ_k, val = succ_v, right = new_right },
+          );
+          (h5, _bf) = heap_refresh_pmap_node_meta(h4, target_addr);
+          h6 = heap_bump_reuse_count(h5);
+          h7 = heap_release_live(heap_release_live(h6, old_k), old_v);
+          h8 = if !word_raw_eq(old_r, new_right) && !can_reuse_right { heap_release_live(h7, old_r) } else {
+            h7
+          };
+          heap_avl_balance_owned(h8, target_addr)
+        } else {
+          // Shared target node: allocate a fresh replacement node preserving `old`.
+          h3 = heap_retain_live(h2, b.left);
+          match heap_alloc_pmap_node_ptr_owned(h3, succ_k, succ_v, b.left, new_right) {
+            #rtErr(e) -> #rtErr(e),
+            (h4, built_addr) -> heap_avl_balance_owned(h4, built_addr),
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Completes wrapper finalization after a removal produced [new_root] and [removed_val].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Original wrapper word.
+/// - [wrapper_addr]: 1-based slot address of [old].
+/// - [tag]: Wrapper tag (`obj_tag_pmap()` or `obj_tag_pset()`).
+/// - [wrapper_unique]: `true` iff [old] has `refcount == 1`.
+/// - [new_root]: Owned replacement AVL root word.
+/// - [removed_val]: Owned value removed from the tree.
+///
+/// ## Returns
+/// Tuple `(updated_heap, next_wrapper, removed_val)`, or [#rtErr] on OOM.
+local finish_wrapper_remove(
+  heap: RtHeap,
+  old: Word,
+  wrapper_addr: int,
+  tag: int,
+  wrapper_unique: bool,
+  new_root: Word,
+  removed_val: Word,
+) -> (RtHeap, Word, Word | #none) | RtError {
+  if wrapper_unique {
+    old_root = heap_wrapper_read_root(heap, wrapper_addr);
+    if !word_raw_eq(old_root, new_root) {
+      // Reuse the unique wrapper slot in place and release any displaced root pointer.
+      h1 = heap_wrapper_write_root(heap, wrapper_addr, new_root);
+      h2 = heap_bump_reuse_count(h1);
+      (heap_release_live(h2, old_root), old, removed_val)
+    } else { (heap, old, removed_val) }
+  } else {
+    match heap_alloc_tree_wrapper(heap, tag, new_root) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, fresh) -> (heap_release_live(h1, old), fresh, removed_val),
+    }
+  }
+}
+
+/// Removes [key] from `PMap`/`PSet` wrapper [old], returning `(heap, next_wrapper, removed)`.
+///
+/// Consumes one ownership reference to [old] on success; any returned [Word] is owned by the caller. When
+/// [key] is absent, returns `(heap, old, #none)` with zero allocations.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed `PMap` or `PSet` wrapper word.
+/// - [tag]: Expected wrapper tag (`obj_tag_pmap()` or `obj_tag_pset()`).
+/// - [key]: Borrowed search key word to remove.
+///
+/// ## Returns
+/// Tuple `(updated_heap, new_wrapper, removed_val_or_none)`, or [#rtErr].
+heap_tree_wrapper_remove(heap: RtHeap, old: Word, tag: int, key: Word) -> (RtHeap, Word, Word | #none)
+  | RtError = match heap_tree_wrapper_root(heap, old, tag) {
+  #rtErr(e) -> #rtErr(e),
+  (wrapper_addr, root) -> match heap_validate_orderable_key(heap, key) {
+    #rtErr(e) -> #rtErr(e),
+    _ -> {
+      wrapper_unique = heap_is_unique_ptr(heap, wrapper_addr);
+      match heap_find_avl_path(heap, root, key, wrapper_unique) {
+        #rtErr(e) -> #rtErr(e),
+        found -> heap_remove_at_path(heap, old, wrapper_addr, tag, wrapper_unique, found),
+      }
+    },
+  },
+};
+
+/// Removes the entry at a search path computed for this wrapper before any intervening edits.
+heap_remove_at_path(
+  heap: RtHeap,
+  old: Word,
+  wrapper_addr: int,
+  tag: int,
+  wrapper_unique: bool,
+  found: AvlPathResult,
+) -> (RtHeap, Word, Word | #none) | RtError = if found.found_addr == 0 {
+  // Key absent: return `old` unchanged with zero allocations.
+  (heap, old, #none)
+} else {
+  safe_prefix = compute_remove_safe_prefix(heap, wrapper_unique, found.path);
+  target_body = heap_pmap_node_read(heap, found.found_addr);
+  removed_val = target_body.val;
+  h1 = heap_retain_live(heap, removed_val);
+  // Reuse target only when every ancestor and its left rotation sibling are unique.
+  target_unique = wrapper_unique
+    && safe_prefix == found.path.len
+    && heap_is_unique_ptr(h1, found.found_addr)
+    && (word_is_unit(target_body.left)
+      || word_is_unit(target_body.right)
+      || heap_is_rot_sibling_unique(h1, target_body.left, true));
+  match remove_found_node(h1, wrapper_addr, found.path, found.found_addr, target_body, target_unique) {
+    #rtErr(e) -> #rtErr(e),
+    (h2, child) -> match heap_rebuild_path_up(h2, wrapper_addr, found.path, safe_prefix, child, -1) {
+      #rtErr(e) -> #rtErr(e),
+      (h3, new_root) -> finish_wrapper_remove(
+        h3,
+        old,
+        wrapper_addr,
+        tag,
+        wrapper_unique,
+        new_root,
+        removed_val,
+      ),
+    },
+  }
+};
+
+/// Removes [key] from `PMap` [old], returning `(heap, new_map, removed_value)`.
+///
+/// Consumes one ownership reference to [old] on success; any returned [Word] is owned by the caller. Returns
+/// `(heap, old, #none)` with zero allocations when [key] is absent.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed `PMap` word.
+/// - [key]: Borrowed key word to remove.
+///
+/// ## Returns
+/// Tuple `(updated_heap, new_map, removed_val_or_none)`, or [#rtErr].
+heap_pmap_remove(heap: RtHeap, old: Word, key: Word) -> (RtHeap, Word, Word | #none)
+  | RtError = heap_tree_wrapper_remove(heap, old, obj_tag_pmap(), key);

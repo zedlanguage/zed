@@ -1,0 +1,17 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heartbeat_clock.{clock_advance_by, clock_pulse_n, heartbeat_mode_manual, shared_clock_new};
+
+/// Emits per-advance pulse counts and the final saturating counters.
+probe_clock(interval: int, deltas: [int], extra: int) -> [int] {
+  st = loop i {
+    initial .clk = shared_clock_new(heartbeat_mode_manual(interval));
+    initial .pulses: [int] = [];
+    while i < deltas.len;
+    (c, n) = clock_advance_by(clk, deltas[i] else #outOfBounds -> 0);
+    clk' = c;
+    pulses' = pulses.push(n);
+  };
+  c = clock_pulse_n(st.clk, extra);
+  st.pulses.push(c.credits).push(c.pulses_emitted).push(c.mock_elapsed_ns)
+}

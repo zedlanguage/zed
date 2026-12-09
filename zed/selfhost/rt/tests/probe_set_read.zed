@@ -1,0 +1,35 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_dec_rc, heap_live_objects, heap_new};
+
+import rt.heap_tags.{obj_tag_pset};
+
+import rt.pmap_node.{heap_alloc_pmap_node_owned, heap_alloc_tree_wrapper};
+
+import rt.pset.{heap_pset_to_vec};
+
+import rt.word.{word_int, word_unit};
+
+/// Reads the in-order keys and releases the wrapper and its three owned nodes.
+probe_set_read(lo: int, mid: int, hi: int) -> [int] {
+  nil = word_unit();
+  match heap_alloc_pmap_node_owned(heap_new(), word_int(lo), nil, nil, nil) {
+    #rtErr(e) -> [-1, e.kind],
+    (a, left) -> match heap_alloc_pmap_node_owned(a, word_int(hi), nil, nil, nil) {
+      #rtErr(e) -> [-2, e.kind],
+      (b, right) -> match heap_alloc_pmap_node_owned(b, word_int(mid), nil, left, right) {
+        #rtErr(e) -> [-3, e.kind],
+        (c, root) -> match heap_alloc_tree_wrapper(c, obj_tag_pset(), root) {
+          #rtErr(e) -> [-4, e.kind],
+          (d, w) -> match heap_pset_to_vec(d, w) {
+            #rtErr(e) -> [-5, e.kind],
+            xs -> match heap_dec_rc(d, w) {
+              #rtErr(e) -> [-6, e.kind],
+              free -> for x in xs { x.payload }.push(heap_live_objects(free)),
+            },
+          },
+        },
+      },
+    },
+  }
+}

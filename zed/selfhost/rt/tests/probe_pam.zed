@@ -1,0 +1,43 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.pam.{pam_tree_drop_budgeted, pam_tree_len, pam_tree_singleton_budgeted};
+
+import rt.pam_monoid.{monoid_size_only};
+
+import rt.pam_node_budget.{pam_arena_with_node_bytes, pam_budget_stats};
+
+import rt.pam_types.{pam_budget_new, pam_budget_with_limit};
+
+/// Observes the allocating account before and after dropping a tree through a different budget.
+probe_pam(node_bytes: int, limit: int) -> [int] {
+  owner = pam_budget_with_limit(limit);
+  other = pam_budget_new();
+  (arena, charged, tree) = pam_tree_singleton_budgeted(
+    pam_arena_with_node_bytes(node_bytes),
+    monoid_size_only(),
+    #int(3),
+    #int(4),
+    owner,
+  );
+  match tree {
+    #pamErr(_) -> [-1],
+    t -> match charged {
+      #none -> [-2],
+      b -> {
+        before = pam_budget_stats(arena, b);
+        size = pam_tree_len(arena, t);
+        (released, unrelated) = pam_tree_drop_budgeted(arena, t, other);
+        after = pam_budget_stats(released, b);
+        [
+          size,
+          before.live_nodes,
+          before.live_bytes,
+          after.live_nodes,
+          after.live_bytes,
+          after.total_frees,
+          pam_budget_stats(released, unrelated).live_bytes,
+        ]
+      },
+    },
+  }
+}

@@ -1,0 +1,228 @@
+//! Mirrors: crates/zed-rt/src/heap_pam_seq.rs
+
+import rt.heap.{heap_alloc_raw, heap_release_live};
+
+import rt.heap_coll.{PamSeqNodeBody, heap_expect_slot_tag, heap_write_pam_seq_node, slot_read_pam_seq_node};
+
+import rt.heap_raw.{
+  RtHeap,
+  heap_opt_ptr,
+  heap_ptr_of,
+  heap_slot_at_known_address,
+  heap_word_from_ptr,
+  rc_header_new,
+};
+
+import rt.heap_tags.{
+  RtError,
+  obj_tag_atom_payload,
+  obj_tag_bigint,
+  obj_tag_pam_seq_node,
+  rt_err_out_of_memory,
+};
+
+import rt.word.{Word, word_as_atom, word_as_f64_bits, word_as_int, word_unit};
+
+import rt.word_atoms.{i64_max, i64_min, u32_max, u64_max};
+
+/// Carrier mask bit for inline `i64` and boxed `BigInt` elements (`1`).
+///
+/// ## Returns
+/// Constant `1`.
+pam_carrier_int() -> int = 1;
+
+/// Carrier mask bit for inline `f64` elements (`2`).
+///
+/// ## Returns
+/// Constant `2`.
+pam_carrier_f64() -> int = 2;
+
+/// Carrier mask bit for reserved internal atom-payload tags (`4`).
+///
+/// ## Returns
+/// Constant `4`.
+pam_carrier_internal_payload() -> int = 4;
+
+/// Carrier mask bit for all other non-atom carriers (`8`).
+///
+/// ## Returns
+/// Constant `8`.
+pam_carrier_other() -> int = 8;
+
+/// Minimum reserved internal atom ID (`u32::MAX - 3`).
+///
+/// ## Returns
+/// Constant `4294967292`.
+pam_reserved_internal_atom_min() -> int = u32_max() - 3;
+
+/// Allocates a 1-word tree wrapper object (`ObjTag::PamSeq`, `ObjTag::PMap`, `ObjTag::PSet`).
+///
+/// Takes ownership of [root] and releases it if allocation fails.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [tag]: Wrapper `ObjTag`.
+/// - [root]: Owned root node word (`word_unit()` if empty).
+///
+/// ## Returns
+/// Pair `(updated_heap, wrapper_word)`, or [#rtErr].
+heap_alloc_tree_wrapper(heap: RtHeap, tag: int, root: Word) -> (RtHeap, Word) | RtError {
+  hdr = rc_header_new(tag, 0, 0, 1, 1, 0);
+  match heap_alloc_raw(heap, hdr, [root], [], []) {
+    #rtErr(e) -> {
+      _h = heap_release_live(heap, root);
+      #rtErr(e)
+    },
+    (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+  }
+}
+
+/// Validates that [w] is a live wrapper with [expected_tag] and returns `(addr, root_word)`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Wrapper word.
+/// - [expected_tag]: Expected wrapper `ObjTag`.
+///
+/// ## Returns
+/// Pair `(wrapper_addr, root_word)`, or [#rtErr].
+heap_tree_wrapper_root(heap: RtHeap, w: Word, expected_tag: int) -> (int, Word) | RtError = match heap_ptr_of(
+  w,
+) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_expect_slot_tag(heap, addr, expected_tag) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> (addr, slot.words[0] else #outOfBounds -> word_unit()),
+  },
+};
+
+/// Reads `(size, sum_i64, has_i64)` summary metadata of [node] (`(0, 0, true)` if empty).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [node]: `PamSeqNode` word or `word_unit()`.
+///
+/// ## Returns
+/// Tuple `(size, sum_i64, has_i64)`. Backing addresses here have the raw-pointer precondition of
+/// `heap_pam_seq.rs:26`.
+pam_seq_node_meta(heap: RtHeap, node: Word) -> (int, int, bool) {
+  addr = heap_opt_ptr(node);
+  if addr == 0 { (0, 0, true) } else {
+    b = slot_read_pam_seq_node(heap_slot_at_known_address(heap, addr));
+    (b.size, b.sum_i64, b.has_i64 != 0)
+  }
+}
+
+/// Reads the cached 4-bit carrier summary mask of [node] (`0` if empty).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [node]: `PamSeqNode` word or `word_unit()`.
+///
+/// ## Returns
+/// 4-bit carrier bitmask. Backing addresses here have the raw-pointer precondition of `heap_pam_seq.rs:37`.
+pam_seq_node_carrier_mask(heap: RtHeap, node: Word) -> int {
+  addr = heap_opt_ptr(node);
+  if addr == 0 { 0 } else { slot_read_pam_seq_node(heap_slot_at_known_address(heap, addr)).carrier_mask }
+}
+
+/// Classifies the carrier bitmask of a single element [word].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Element word.
+///
+/// ## Returns
+/// Carrier mask (`0`, `1`, `2`, `4`, or `8`). Backing addresses here have the raw-pointer precondition of
+/// `heap_pam_seq.rs:44`.
+pam_seq_word_carrier_mask(heap: RtHeap, word: Word) -> int = match word_as_int(word) {
+  #none -> match word_as_f64_bits(word) {
+    #none -> match word_as_atom(word) {
+      #none -> {
+        addr = heap_opt_ptr(word);
+        if addr == 0 { pam_carrier_other() } else {
+          slot = heap_slot_at_known_address(heap, addr);
+          if slot.hdr.tag == obj_tag_bigint() { pam_carrier_int() } else if slot.hdr.tag
+            == obj_tag_atom_payload() {
+            if slot.hdr.len >= pam_reserved_internal_atom_min() { pam_carrier_internal_payload() } else { 0 }
+          } else { pam_carrier_other() }
+        }
+      },
+      _a -> 0,
+    },
+    _f -> pam_carrier_f64(),
+  },
+  _n -> pam_carrier_int(),
+};
+
+/// Checked `i64` addition of three signed 64-bit values `(a + b + c)`.
+///
+/// ## Params
+/// - [a]: First summand.
+/// - [b]: Second summand.
+/// - [c]: Third summand.
+///
+/// ## Returns
+/// Pair `(sum_i64, has_i64)` where `has_i64` is `1` on exact fit, else `(0, 0)`.
+local checked_sum3_i64(a: int, b: int, c: int) -> (int, int) {
+  ab = a + b;
+  if ab < i64_min() || ab > i64_max() { (0, 0) } else {
+    abc = ab + c;
+    if abc < i64_min() || abc > i64_max() then (0, 0) else (abc, 1)
+  }
+}
+
+/// Allocates one `ObjTag::PamSeqNode` taking ownership of `(val, left, right)`.
+///
+/// Releases owned inputs on length overflow or allocation failure.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [val]: Owned element word.
+/// - [left]: Owned left subtree word.
+/// - [right]: Owned right subtree word.
+///
+/// ## Returns
+/// Pair `(updated_heap, node_word)`, or [#rtErr].
+heap_alloc_pam_seq_node_owned(heap: RtHeap, val: Word, left: Word, right: Word) -> (RtHeap, Word) | RtError {
+  (ls, lsum, lok) = pam_seq_node_meta(heap, left);
+  (rs, rsum, rok) = pam_seq_node_meta(heap, right);
+  total = 1 + ls + rs;
+  if total > u64_max() {
+    _h = heap_release_live(heap_release_live(heap_release_live(heap, val), left), right);
+    rt_err_out_of_memory(u64_max())
+  } else {
+    (sum_i64, has_i64) = if lok && rok {
+      match word_as_int(val) { #none -> (0, 0), v -> checked_sum3_i64(lsum, v, rsum) }
+    } else { (0, 0) };
+    cmask = bitOr(
+      pam_seq_node_carrier_mask(heap, left),
+      bitOr(pam_seq_word_carrier_mask(heap, val), pam_seq_node_carrier_mask(heap, right)),
+    );
+    hdr = rc_header_new(obj_tag_pam_seq_node(), 0, 0, 0, 0, 0);
+    match heap_alloc_raw(heap, hdr, [], [], []) {
+      #rtErr(e) -> {
+        _h = heap_release_live(heap_release_live(heap_release_live(heap, val), left), right);
+        #rtErr(e)
+      },
+      (h1, addr) -> {
+        body = PamSeqNodeBody(val:, left:, right:, size: total, sum_i64:, has_i64:, carrier_mask: cmask);
+        (heap_write_pam_seq_node(h1, addr, body), heap_word_from_ptr(addr))
+      },
+    }
+  }
+}
+
+/// Releases all words in [words] from [heap].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [words]: Owned words to release.
+///
+/// ## Returns
+/// Updated [RtHeap].
+pam_seq_release_words(heap: RtHeap, words: [Word]) -> RtHeap = loop i {
+  initial .h = heap;
+  while i < words.len;
+  h' = heap_release_live(h, words[i] else #outOfBounds -> word_unit());
+}.h;

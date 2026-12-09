@@ -1,0 +1,41 @@
+//! Mirrors: crates/zed-rt/src/codec_bin.rs
+
+import rt.word_atoms.{u64_max};
+
+/// Saturating addition clamped to `[0, u64::MAX]`.
+///
+/// ## Params
+/// - [a]: First non-negative `u64` operand.
+/// - [b]: Second non-negative `u64` operand.
+///
+/// ## Returns
+/// `min(a + b, u64::MAX)`.
+saturating_add_u64(a: int, b: int) -> int {
+  lim = u64_max();
+  if a >= lim || b >= lim - a then lim else a + b
+}
+
+/// Formats a signed or non-negative integer [n] as canonical base-10 text.
+///
+/// ## Params
+/// - [n]: Integer value.
+///
+/// ## Returns
+/// Decimal string representation.
+int_to_dec(n: int) -> Utf8String {
+  digits = "0123456789";
+  if n == 0 { "0" } else {
+    neg = n < 0;
+    mag = if neg then -n else n;
+    body = loop {
+      initial rem = mag;
+      initial .acc = "";
+      while rem > 0;
+      d = rem mod 10;
+      ch = digits.char_at(d) else #outOfBounds -> "0";
+      acc' = ch ++ acc;
+      rem' = rem div 10;
+    }.acc;
+    if neg then "-" ++ body else body
+  }
+}

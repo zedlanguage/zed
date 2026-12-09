@@ -1,0 +1,200 @@
+//! Mirrors: crates/zed-rt/src/zset.rs
+
+import rt.word.{Word};
+
+import rt.word_atoms.{Ord};
+
+import rt.zset_order.{word_cmp_default};
+
+import rt.zset_types.{
+  ZBatch,
+  ZEntry,
+  ZSetError,
+  checked_add_i64,
+  zentry_at,
+  zentry_cmp,
+  zset_err_weight_overflow,
+};
+
+/// Bottom-up iterative `O(n log n)` merge sort for [ZEntry] arrays.
+///
+/// ## Params
+/// - [xs]: Unsorted entry array.
+/// - [cmp_k]: Key comparator.
+/// - [cmp_v]: Value comparator.
+///
+/// ## Returns
+/// Entries sorted non-decreasingly by `(key, val)`.
+local sort_zentries(xs: [ZEntry], cmp_k: (Word, Word) -> Ord, cmp_v: (Word, Word) -> Ord) -> [ZEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .out: [ZEntry] = [];
+        while pos < n;
+        mid0 = pos + width;
+        mid = if mid0 < n then mid0 else n;
+        end0 = pos + width * 2;
+        end = if end0 < n then end0 else n;
+        merged = loop {
+          initial i = pos;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          take_left = i < mid
+            && (j >= end || zentry_cmp(zentry_at(cur, i), zentry_at(cur, j), cmp_k, cmp_v) != #gt);
+          if take_left {
+            acc' = acc.push(zentry_at(cur, i));
+            i' = i + 1;
+          } else {
+            acc' = acc.push(zentry_at(cur, j));
+            j' = j + 1;
+          };
+        }.acc;
+        out' = merged;
+        pos' = end;
+      }.out;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Consolidates a non-decreasing `(key, val)` vector in `O(n)` with checked `i64` weight addition,
+/// eliminating zero-weight cancellations immediately.
+///
+/// ## Params
+/// - [sorted]: Non-decreasing `(key, val)` entries.
+/// - [cmp_k]: Key comparator.
+/// - [cmp_v]: Value comparator.
+///
+/// ## Returns
+/// Canonical [ZBatch], or [ZSetError] on weight overflow.
+consolidate_sorted_by(sorted: [ZEntry], cmp_k: (Word, Word) -> Ord, cmp_v: (Word, Word) -> Ord) -> ZBatch
+  | ZSetError {
+  res = loop i {
+    initial .out: [ZEntry] = [];
+    initial .failed = false;
+    while i < sorted.len && !failed;
+    entry = zentry_at(sorted, i);
+    if entry.weight != 0 {
+      if out.len > 0 {
+        last = zentry_at(out, out.len - 1);
+        if zentry_cmp(last, entry, cmp_k, cmp_v) == #eq {
+          match checked_add_i64(last.weight, entry.weight) {
+            #zsetErr(_) -> {
+              failed' = true;
+            },
+            next_w -> {
+              (popped_raw, _) = out.pop() else #empty -> ([], last);
+              popped: [ZEntry] = popped_raw;
+              out' = if next_w == 0 then popped else popped.push(last with { weight = next_w });
+            },
+          };
+        } else {
+          out' = out.push(entry);
+        };
+      } else {
+        out' = out.push(entry);
+      };
+    };
+  };
+  if res.failed then zset_err_weight_overflow() else ZBatch(entries: res.out)
+}
+
+/// Sorts and consolidates arbitrary entries in `O(n log n)` using custom comparators.
+///
+/// ## Params
+/// - [entries]: Arbitrary weighted entries.
+/// - [cmp_k]: Key comparator.
+/// - [cmp_v]: Value comparator.
+///
+/// ## Returns
+/// Canonical [ZBatch], or [ZSetError] on weight overflow.
+zbatch_from_unsorted_by(entries: [ZEntry], cmp_k: (Word, Word) -> Ord, cmp_v: (Word, Word) -> Ord) -> ZBatch
+  | ZSetError {
+  // Drop zero-weight inputs before sorting to avoid redundant comparisons.
+  nonzero = loop i {
+    initial .acc: [ZEntry] = [];
+    while i < entries.len;
+    e = zentry_at(entries, i);
+    if e.weight != 0 {
+      acc' = acc.push(e);
+    };
+  }.acc;
+  sorted = sort_zentries(nonzero, cmp_k, cmp_v);
+  consolidate_sorted_by(sorted, cmp_k, cmp_v)
+}
+
+/// Sorts and consolidates arbitrary entries using [word_cmp_default].
+///
+/// ## Params
+/// - [entries]: Arbitrary weighted entries.
+///
+/// ## Returns
+/// Canonical [ZBatch], or [ZSetError] on weight overflow.
+zbatch_from_unsorted(entries: [ZEntry]) -> ZBatch | ZSetError = zbatch_from_unsorted_by(
+  entries,
+  word_cmp_default,
+  word_cmp_default,
+);
+
+/// Looks up exact signed weight of `(key, val)` in `O(log n)` via binary search (`0` if absent).
+///
+/// ## Params
+/// - [b]: Canonical batch.
+/// - [key]: Target key.
+/// - [val]: Target value.
+/// - [cmp_k]: Key comparator.
+/// - [cmp_v]: Value comparator.
+///
+/// ## Returns
+/// Signed weight (`0` if absent).
+zbatch_weight_of_by(
+  b: ZBatch,
+  key: Word,
+  val: Word,
+  cmp_k: (Word, Word) -> Ord,
+  cmp_v: (Word, Word) -> Ord,
+) -> int {
+  target = ZEntry(key:, val:, weight: 0);
+  loop {
+    initial lo = 0;
+    initial hi = b.entries.len;
+    initial .found = 0;
+    initial done = false;
+    while lo < hi && !done;
+    mid = lo + shr(hi - lo, 1);
+    e = zentry_at(b.entries, mid);
+    c = zentry_cmp(e, target, cmp_k, cmp_v);
+    if c == #eq {
+      found' = e.weight;
+      done' = true;
+    } else if c == #lt {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.found
+}
+
+/// Looks up exact signed weight of `(key, val)` using [word_cmp_default].
+///
+/// ## Params
+/// - [b]: Canonical batch.
+/// - [key]: Target key.
+/// - [val]: Target value.
+///
+/// ## Returns
+/// Signed weight (`0` if absent).
+zbatch_weight_of(b: ZBatch, key: Word, val: Word) -> int = zbatch_weight_of_by(
+  b,
+  key,
+  val,
+  word_cmp_default,
+  word_cmp_default,
+);

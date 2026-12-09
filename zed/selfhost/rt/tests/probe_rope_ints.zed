@@ -1,0 +1,20 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap_tags.{RtError};
+
+import rt.text_ws.{utf8_bytes};
+
+/// Projects a [probe_rope] result to ints for checksum folding.
+///
+/// ## Params
+/// - [r]: Result of [probe_rope].
+///
+/// ## Returns
+/// Byte length, character count, live roots, full text bytes, a separator, and all slice bytes.
+probe_rope_ints(r: (Utf8String, int, int, Utf8String, int) | RtError) -> [int] = match r {
+  #rtErr(e) -> [-100, e.kind, e.a, e.b],
+  ok -> {
+    (t, b, c, s, l) = ok;
+    [b, c, l].concat(utf8_bytes(t)).push(-1).concat(utf8_bytes(s))
+  },
+};

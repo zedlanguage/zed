@@ -1,0 +1,298 @@
+//! Mirrors: crates/zed-rt/src/heartbeat_clock.rs
+
+import rt.heartbeat_deque.{DequeErr, empty_deque_err, is_power_of_two, min_deque_capacity};
+
+import rt.word_atoms.{u64_max};
+
+/// Hard upper bound on worker threads per `HeartbeatScheduler` (`256`).
+///
+/// ## Returns
+/// Constant `256`.
+max_heartbeat_workers() -> int = 256;
+
+/// Default wall-clock heartbeat promotion interval in nanoseconds (`100_000` ns = `100 us`).
+///
+/// ## Returns
+/// Constant `100000`.
+default_heartbeat_interval_ns() -> int = 100000;
+
+/// Default local join-tick stride between wall-clock polls in `Timed` mode (`64`).
+///
+/// ## Returns
+/// Constant `64`.
+default_timed_check_stride() -> int = 64;
+
+/// Default bounded unfolding depth `k` capping speculative parallel fanout (`64`).
+///
+/// ## Returns
+/// Constant `64`.
+default_max_unfolding_depth() -> int = 64;
+
+/// Default initial per-worker Chase-Lev deque capacity (`64`).
+///
+/// ## Returns
+/// Constant `64`.
+default_initial_deque_cap() -> int = 64;
+
+/// Default maximum per-worker Chase-Lev deque capacity (`65536`).
+///
+/// ## Returns
+/// Constant `65536`.
+default_max_deque_cap() -> int = 65536;
+
+/// Heartbeat promotion policy controlling when sequential tasks are promoted.
+///
+/// ## Fields
+/// - [kind]: `1`=Timed, `2`=DeterministicTicks, `3`=Manual.
+/// - [interval_ns]: Promotion interval in nanoseconds (`kind == 1` or `3`).
+/// - [check_stride]: Local join-tick stride between clock reads (`kind == 1`).
+/// - [ticks_per_pulse]: Exact join ticks per promotion pulse (`kind == 2`).
+struct HeartbeatMode { kind: int, interval_ns: int, check_stride: int, ticks_per_pulse: int }
+
+/// Returns default `HeartbeatMode::Timed { interval: 100us, check_stride: 64 }`.
+///
+/// ## Returns
+/// Default [HeartbeatMode].
+heartbeat_mode_default() -> HeartbeatMode = HeartbeatMode(
+  kind: 1,
+  interval_ns: default_heartbeat_interval_ns(),
+  check_stride: default_timed_check_stride(),
+  ticks_per_pulse: 0,
+);
+
+/// Constructs a `HeartbeatMode::Manual` mock-clock policy.
+///
+/// ## Params
+/// - [interval_ns]: Mock-clock interval in nanoseconds (`> 0`).
+///
+/// ## Returns
+/// Manual [HeartbeatMode].
+heartbeat_mode_manual(interval_ns: int) -> HeartbeatMode = HeartbeatMode(
+  kind: 3,
+  interval_ns:,
+  check_stride: 0,
+  ticks_per_pulse: 0,
+);
+
+/// Validated configuration for `HeartbeatScheduler`.
+///
+/// ## Fields
+/// - [worker_count]: Total concurrency in `1..=256`.
+/// - [mode]: Promotion timing mode.
+/// - [initial_deque_capacity]: Initial per-worker deque ring capacity (power of two `>= 4`).
+/// - [max_deque_capacity]: Maximum per-worker deque ring capacity (power of two).
+/// - [max_unfolding_depth]: Bounded unfolding depth `k >= 1`.
+struct HeartbeatConfig {
+  worker_count: int,
+  mode: HeartbeatMode,
+  initial_deque_capacity: int,
+  max_deque_capacity: int,
+  max_unfolding_depth: int,
+}
+
+/// Returns default single-worker [HeartbeatConfig].
+///
+/// ## Returns
+/// Default [HeartbeatConfig].
+heartbeat_config_default() -> HeartbeatConfig = HeartbeatConfig(
+  worker_count: 1,
+  mode: heartbeat_mode_default(),
+  initial_deque_capacity: default_initial_deque_cap(),
+  max_deque_capacity: default_max_deque_cap(),
+  max_unfolding_depth: default_max_unfolding_depth(),
+);
+
+/// Creates a manual mock-clock [HeartbeatConfig].
+///
+/// ## Params
+/// - [worker_count]: Total concurrency.
+/// - [interval_ns]: Mock-clock interval in nanoseconds.
+///
+/// ## Returns
+/// Manual [HeartbeatConfig].
+heartbeat_config_manual(
+  worker_count: int,
+  interval_ns: int,
+) -> HeartbeatConfig = heartbeat_config_default() with {
+  worker_count = worker_count,
+  mode = heartbeat_mode_manual(interval_ns),
+};
+
+/// Structured error returned by checked heartbeat scheduler construction.
+///
+/// ## Fields
+/// - [kind]: `1`=InvalidConfig, `2`=Deque, `3`=ThreadSpawn.
+/// - [reason]: Diagnostic message (`kind = 1` or `3`).
+/// - [deque_err]: Underlying [DequeErr] (`kind = 2`).
+struct HeartbeatErr { kind: int, reason: Utf8String, deque_err: DequeErr }
+
+/// Failure atom type carrying [HeartbeatErr].
+///
+/// ## Variants
+/// - [#heartbeatErr]: Scheduler configuration, deque, or thread-spawn failure.
+type HeartbeatError = #heartbeatErr(HeartbeatErr);
+
+/// Constructs `HeartbeatError::InvalidConfig` (`kind = 1`).
+///
+/// ## Params
+/// - [reason]: Explanation of invalid parameter.
+///
+/// ## Returns
+/// Tagged [#heartbeatErr].
+heartbeat_err_invalid_config(reason: Utf8String) -> HeartbeatError = #heartbeatErr(
+  HeartbeatErr(kind: 1, reason:, deque_err: empty_deque_err()),
+);
+
+/// Constructs `HeartbeatError::Deque` (`kind = 2`).
+///
+/// ## Params
+/// - [err]: Underlying [DequeErr].
+///
+/// ## Returns
+/// Tagged [#heartbeatErr].
+heartbeat_err_deque(err: DequeErr) -> HeartbeatError = #heartbeatErr(
+  HeartbeatErr(kind: 2, reason: "", deque_err: err),
+);
+
+/// Validates all [HeartbeatConfig] invariants before initializing workers or deques.
+///
+/// ## Params
+/// - [cfg]: Configuration to validate.
+///
+/// ## Returns
+/// `true` if valid, or [#heartbeatErr].
+heartbeat_config_validate(cfg: HeartbeatConfig) -> bool | HeartbeatError = if cfg.worker_count <= 0
+  || cfg.worker_count > max_heartbeat_workers() {
+  heartbeat_err_invalid_config("worker_count must be in 1..=256")
+} else if cfg.initial_deque_capacity < min_deque_capacity()
+  || !is_power_of_two(cfg.initial_deque_capacity)
+  || !is_power_of_two(cfg.max_deque_capacity)
+  || cfg.max_deque_capacity > 1048576
+  || cfg.initial_deque_capacity > cfg.max_deque_capacity {
+  heartbeat_err_deque(
+    DequeErr(kind: 1, initial_cap: cfg.initial_deque_capacity, max_cap: cfg.max_deque_capacity, capacity: 0),
+  )
+} else if cfg.max_unfolding_depth <= 0 || cfg.max_unfolding_depth > 65536 {
+  heartbeat_err_invalid_config("max_unfolding_depth must be in 1..=65536")
+} else if cfg.mode.kind == 1 {
+  if cfg.mode.interval_ns <= 0 || cfg.mode.check_stride <= 0 {
+    heartbeat_err_invalid_config("Timed mode requires non-zero interval and check_stride >= 1")
+  } else { true }
+} else if cfg.mode.kind == 2 {
+  if cfg.mode.ticks_per_pulse <= 0 {
+    heartbeat_err_invalid_config("DeterministicTicks mode requires ticks_per_pulse >= 1")
+  } else { true }
+} else if cfg.mode.kind == 3 {
+  if cfg.mode.interval_ns <= 0 {
+    heartbeat_err_invalid_config("Manual mode requires non-zero interval")
+  } else { true }
+} else { heartbeat_err_invalid_config("unknown HeartbeatMode discriminant") };
+
+/// Immutable snapshot of scheduler execution and heartbeat promotion counters.
+///
+/// ## Fields
+/// - [total_joins]: Total fork-join sites (`inline_joins + promoted_tasks`).
+/// - [inline_joins]: Fork-join sites executed sequentially inline.
+/// - [promoted_tasks]: Right branches promoted onto deque or injector.
+/// - [stolen_tasks]: Promoted tasks stolen by another worker.
+/// - [local_popped_tasks]: Promoted tasks reclaimed locally.
+/// - [heartbeats_fired]: Total heartbeat promotion pulses observed.
+/// - [panics_caught]: Panics caught inside promoted tasks.
+struct HeartbeatStats {
+  total_joins: int,
+  inline_joins: int,
+  promoted_tasks: int,
+  stolen_tasks: int,
+  local_popped_tasks: int,
+  heartbeats_fired: int,
+  panics_caught: int,
+}
+
+/// Returns zero-initialized [HeartbeatStats].
+///
+/// ## Returns
+/// Zeroed [HeartbeatStats].
+heartbeat_stats_zero() -> HeartbeatStats = HeartbeatStats(
+  total_joins: 0,
+  inline_joins: 0,
+  promoted_tasks: 0,
+  stolen_tasks: 0,
+  local_popped_tasks: 0,
+  heartbeats_fired: 0,
+  panics_caught: 0,
+);
+
+/// Instance-scoped shared heartbeat clock state (`HeartbeatClockHandle` backing store).
+///
+/// ## Fields
+/// - [credits]: Remaining promotion credits granted by manual pulses or mock advances.
+/// - [pulses_emitted]: Cumulative manual/mock pulses emitted.
+/// - [mock_elapsed_ns]: Cumulative mock elapsed nanoseconds.
+/// - [mock_rem_ns]: Remainder nanoseconds below one `manual_interval_ns`.
+/// - [manual_interval_ns]: Interval in nanoseconds (`>= 1`).
+/// - [external_ticks]: Shared tick counter for external `Scheduler::join` calls.
+/// - [external_last_pulse_ns]: Last external timed pulse timestamp in nanoseconds.
+struct SharedClock {
+  credits: int,
+  pulses_emitted: int,
+  mock_elapsed_ns: int,
+  mock_rem_ns: int,
+  manual_interval_ns: int,
+  external_ticks: int,
+  external_last_pulse_ns: int,
+}
+
+/// Creates a fresh [SharedClock] configured for [mode].
+///
+/// ## Params
+/// - [mode]: Scheduler [HeartbeatMode].
+///
+/// ## Returns
+/// Initialized [SharedClock].
+shared_clock_new(mode: HeartbeatMode) -> SharedClock {
+  interval = if mode.kind == 2 { 1 } else if mode.interval_ns < 1 { 1 } else { mode.interval_ns };
+  SharedClock(
+    credits: 0,
+    pulses_emitted: 0,
+    mock_elapsed_ns: 0,
+    mock_rem_ns: 0,
+    manual_interval_ns: interval,
+    external_ticks: 0,
+    external_last_pulse_ns: 0,
+  )
+}
+
+/// Emits [count] heartbeat promotion pulses immediately (mirrors `HeartbeatClockHandle::pulse_n`).
+///
+/// ## Params
+/// - [clk]: Owned [SharedClock].
+/// - [count]: Number of pulses to grant.
+///
+/// ## Returns
+/// Updated [SharedClock].
+clock_pulse_n(clk: SharedClock, count: int) -> SharedClock = if count <= 0 { clk } else {
+  clk with {
+    credits = min(u64_max(), clk.credits + count),
+    pulses_emitted = min(u64_max(), clk.pulses_emitted + count),
+  }
+};
+
+/// Advances the deterministic mock clock by [delta_ns], emitting one pulse per complete interval.
+///
+/// ## Params
+/// - [clk]: Owned [SharedClock].
+/// - [delta_ns]: Non-negative nanoseconds to advance.
+///
+/// ## Returns
+/// Pair `(updated_clock, pulses_emitted_here)`.
+clock_advance_by(clk: SharedClock, delta_ns: int) -> (SharedClock, int) {
+  add = if delta_ns < 0 then 0 else delta_ns;
+  total = clk.mock_rem_ns + add;
+  // `shared_clock_new` clamps the interval to `>= 1`, so the zero-divisor arms never fire; their fallbacks
+  // (no pulse, keep the whole total as remainder) keep the clock consistent.
+  quot = total div clk.manual_interval_ns else #divByZero -> 0;
+  pulses = min(quot, u64_max());
+  rem = total mod clk.manual_interval_ns else #divByZero -> total;
+  c1 = clk with { mock_elapsed_ns = min(u64_max(), clk.mock_elapsed_ns + add), mock_rem_ns = rem };
+  (clock_pulse_n(c1, pulses), pulses)
+}

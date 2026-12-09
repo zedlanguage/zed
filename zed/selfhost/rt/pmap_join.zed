@@ -1,0 +1,407 @@
+//! Mirrors: crates/zed-rt/src/pmap_balance.rs
+
+import rt.heap.{heap_bump_reuse_count, heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{heap_write_pmap_node};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_word_from_ptr};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pmap_balance.{heap_avl_balance_owned, heap_avl_pop_min};
+
+import rt.pmap_node.{
+  PathStep,
+  heap_alloc_pmap_node_owned,
+  heap_alloc_pmap_node_ptr_owned,
+  heap_detach_unique_slot,
+  heap_pmap_node_meta,
+  heap_pmap_node_read,
+  heap_refresh_pmap_node_meta,
+};
+
+import rt.word.{Word, word_is_unit, word_raw_eq};
+
+/// Joins a taller owned [left] subtree (`h(left) > rh + 1`) with `(key, val, right)`.
+///
+/// Descends the right spine of [left] until reaching a subtree with height `<= rh + 1`, inserts
+/// `(key, val, cur, right)`, and rebalances iteratively back up the spine.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned taller left AVL tree word.
+/// - [key]: Owned pivot key [Word].
+/// - [val]: Owned pivot value [Word].
+/// - [right]: Owned shorter right AVL tree word.
+/// - [rh]: Cached height of [right].
+///
+/// ## Returns
+/// Pair `(updated_heap, joined_root_word)`, or [#rtErr] on OOM.
+local avl_join_left_tall(heap: RtHeap, left: Word, key: Word, val: Word, right: Word, rh: int) -> (
+  RtHeap,
+  Word,
+)
+  | RtError {
+  // Walk right spine of `left` until the remaining subtree height is within `rh + 1`.
+  walk = loop {
+    initial .cur = left;
+    initial .spine: [int] = [];
+    initial done = false;
+    while heap_opt_ptr(cur) != 0 && !done;
+    addr = heap_opt_ptr(cur);
+    body = heap_pmap_node_read(heap, addr);
+    if body.height <= rh + 1 {
+      done' = true;
+    } else {
+      spine' = spine.push(addr);
+      cur' = body.right;
+    };
+  };
+  // Retain the attachment subtree `walk.cur` before releasing `left` at the end.
+  h1 = heap_retain_live(heap, walk.cur);
+  match heap_alloc_pmap_node_owned(h1, key, val, walk.cur, right) {
+    #rtErr(e) -> #rtErr(e),
+    (h2, seed) -> {
+      // Rebuild and rebalance the recorded right spine from bottom to top.
+      up = loop {
+        initial .h = h2;
+        initial d = walk.spine.len;
+        initial .acc = seed;
+        initial .has_err = false;
+        initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+        while d > 0 && !has_err;
+        next_d = d - 1;
+        s_addr = walk.spine[next_d] else #outOfBounds -> 0;
+        sb = heap_pmap_node_read(h, s_addr);
+        ha = heap_retain_live(h, sb.key);
+        hb = heap_retain_live(ha, sb.val);
+        hc = heap_retain_live(hb, sb.left);
+        match heap_alloc_pmap_node_ptr_owned(hc, sb.key, sb.val, sb.left, acc) {
+          #rtErr(e) -> {
+            has_err' = true;
+            err_val' = e;
+          },
+          (hd, built_addr) -> match heap_avl_balance_owned(hd, built_addr) {
+            #rtErr(e) -> {
+              has_err' = true;
+              err_val' = e;
+            },
+            (he, balanced) -> {
+              h' = he;
+              acc' = balanced;
+              d' = next_d;
+            },
+          },
+        };
+      };
+      if up.has_err { #rtErr(up.err_val) } else {
+        // Release the caller's owned reference to `left` now that every needed child is retained.
+        (heap_release_live(up.h, left), up.acc)
+      }
+    },
+  }
+}
+
+/// Joins a taller owned [right] subtree (`h(right) > lh + 1`) with `(left, key, val)`.
+///
+/// Descends the left spine of [right] until reaching a subtree with height `<= lh + 1`, inserts
+/// `(key, val, left, cur)`, and rebalances iteratively back up the spine.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned shorter left AVL tree word.
+/// - [key]: Owned pivot key [Word].
+/// - [val]: Owned pivot value [Word].
+/// - [right]: Owned taller right AVL tree word.
+/// - [lh]: Cached height of [left].
+///
+/// ## Returns
+/// Pair `(updated_heap, joined_root_word)`, or [#rtErr] on OOM.
+local avl_join_right_tall(heap: RtHeap, left: Word, key: Word, val: Word, right: Word, lh: int) -> (
+  RtHeap,
+  Word,
+)
+  | RtError {
+  // Walk left spine of `right` until the remaining subtree height is within `lh + 1`.
+  walk = loop {
+    initial .cur = right;
+    initial .spine: [int] = [];
+    initial done = false;
+    while heap_opt_ptr(cur) != 0 && !done;
+    addr = heap_opt_ptr(cur);
+    body = heap_pmap_node_read(heap, addr);
+    if body.height <= lh + 1 {
+      done' = true;
+    } else {
+      spine' = spine.push(addr);
+      cur' = body.left;
+    };
+  };
+  // Retain the attachment subtree `walk.cur` before releasing `right` at the end.
+  h1 = heap_retain_live(heap, walk.cur);
+  match heap_alloc_pmap_node_owned(h1, key, val, left, walk.cur) {
+    #rtErr(e) -> #rtErr(e),
+    (h2, seed) -> {
+      // Rebuild and rebalance the recorded left spine from bottom to top.
+      up = loop {
+        initial .h = h2;
+        initial d = walk.spine.len;
+        initial .acc = seed;
+        initial .has_err = false;
+        initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+        while d > 0 && !has_err;
+        next_d = d - 1;
+        s_addr = walk.spine[next_d] else #outOfBounds -> 0;
+        sb = heap_pmap_node_read(h, s_addr);
+        ha = heap_retain_live(h, sb.key);
+        hb = heap_retain_live(ha, sb.val);
+        hc = heap_retain_live(hb, sb.right);
+        match heap_alloc_pmap_node_ptr_owned(hc, sb.key, sb.val, acc, sb.right) {
+          #rtErr(e) -> {
+            has_err' = true;
+            err_val' = e;
+          },
+          (hd, built_addr) -> match heap_avl_balance_owned(hd, built_addr) {
+            #rtErr(e) -> {
+              has_err' = true;
+              err_val' = e;
+            },
+            (he, balanced) -> {
+              h' = he;
+              acc' = balanced;
+              d' = next_d;
+            },
+          },
+        };
+      };
+      if up.has_err { #rtErr(up.err_val) } else {
+        // Release the caller's owned reference to `right` after all copied nodes retain children.
+        (heap_release_live(up.h, right), up.acc)
+      }
+    },
+  }
+}
+
+/// Joins two owned AVL trees [left] and [right] around owned `(key, val)` in `O(|h_l - h_r| + 1)`.
+///
+/// Requires `keys(left) < key < keys(right)`. Consumes ownership of all four inputs on success and preserves
+/// pre-call heap state on OOM.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned left AVL subtree (`word_unit()` if empty).
+/// - [key]: Owned pivot key [Word].
+/// - [val]: Owned pivot value [Word].
+/// - [right]: Owned right AVL subtree (`word_unit()` if empty).
+///
+/// ## Returns
+/// Pair `(updated_heap, balanced_root_word)`, or [#rtErr] on OOM.
+heap_avl_join_owned(heap: RtHeap, left: Word, key: Word, val: Word, right: Word) -> (RtHeap, Word) | RtError {
+  (_ls, lh) = heap_pmap_node_meta(heap, left);
+  (_rs, rh) = heap_pmap_node_meta(heap, right);
+  if lh > rh + 1 && heap_opt_ptr(left) != 0 { avl_join_left_tall(heap, left, key, val, right, rh) } else if rh
+    > lh + 1
+    && heap_opt_ptr(right) != 0 { avl_join_right_tall(heap, left, key, val, right, lh) } else {
+    // Subtree heights already differ by at most 1; link directly under a single new root.
+    heap_alloc_pmap_node_owned(heap, key, val, left, right)
+  }
+}
+
+/// Joins two owned AVL trees [left] and [right] without a middle pivot (`keys(left) < keys(right)`).
+///
+/// Extracts the minimum entry of [right] via [heap_avl_pop_min] and delegates to [heap_avl_join_owned].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [left]: Owned left AVL subtree (`word_unit()` if empty).
+/// - [right]: Owned right AVL subtree (`word_unit()` if empty).
+///
+/// ## Returns
+/// Pair `(updated_heap, joined_root_word)`, or [#rtErr] on OOM.
+heap_avl_join2_owned(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Word) | RtError {
+  if word_is_unit(left) { (heap, right) } else {
+    right_addr = heap_opt_ptr(right);
+    if right_addr == 0 { (heap, left) } else {
+      // Borrow `right` during `pop_min`, then release `right` before joining with `left`.
+      match heap_avl_pop_min(heap, right_addr, false) {
+        #rtErr(e) -> #rtErr(e),
+        (h1, k, v, rest_right) -> {
+          h2 = heap_release_live(h1, right);
+          heap_avl_join_owned(h2, left, k, v, rest_right)
+        },
+      }
+    }
+  }
+}
+
+/// Allocates a persistent copy of shared ancestor [step] linked to owned [child].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [step]: Shared ancestor [PathStep] along the search spine.
+/// - [child]: Owned replacement child subtree word.
+/// - [rebalance]: `true` when subtree height may have changed (`size_delta != 0`).
+///
+/// ## Returns
+/// Pair `(updated_heap, rebuilt_subtree_word)`, or [#rtErr] on OOM.
+local rebuild_shared_step(heap: RtHeap, step: PathStep, child: Word, rebalance: bool) -> (RtHeap, Word)
+  | RtError {
+  b = heap_pmap_node_read(heap, step.addr);
+  // Retain the untouched sibling branch while taking ownership of `child`.
+  (h1, l, r) = if step.went_left { (heap_retain_live(heap, b.right), child, b.right) } else {
+    (heap_retain_live(heap, b.left), b.left, child)
+  };
+  h2 = heap_retain_live(h1, b.key);
+  h3 = heap_retain_live(h2, b.val);
+  match heap_alloc_pmap_node_ptr_owned(h3, b.key, b.val, l, r) {
+    #rtErr(e) -> #rtErr(e),
+    (h4, updated) -> if rebalance { heap_avl_balance_owned(h4, updated) } else {
+      (h4, heap_word_from_ptr(updated))
+    },
+  }
+}
+
+/// Updates one uniquely owned ancestor `path[d]` in place and rebalances if required.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [wrapper_addr]: 1-based slot address of the owning `PMap`/`PSet` wrapper.
+/// - [path]: Full ancestor descent path from root downward.
+/// - [d]: Depth index of the unique ancestor (`0 <= d < unique_prefix`).
+/// - [child]: Owned updated child subtree.
+/// - [ptr_changed]: `true` iff [child] differs from the pointer stored in `path[d]`.
+/// - [height_changed]: `true` iff subtree height may still differ from before the edit.
+/// - [size_delta]: Cardinality delta (`+1` insert, `0` replace, `-1` remove).
+///
+/// ## Returns
+/// Tuple `(heap, next_child, next_ptr_changed, next_height_changed, early_done)`, or [#rtErr].
+local rebuild_unique_step(
+  heap: RtHeap,
+  wrapper_addr: int,
+  path: [PathStep],
+  d: int,
+  child: Word,
+  ptr_changed: bool,
+  height_changed: bool,
+  size_delta: int,
+) -> (RtHeap, Word, bool, bool, bool) | RtError {
+  step = path[d] else #outOfBounds -> PathStep(addr: 0, went_left: false);
+  step_word = heap_word_from_ptr(step.addr);
+  if !ptr_changed && !height_changed {
+    if size_delta == 0 {
+      // Neither pointers, heights, nor sizes changed above `d`: stop early at original root.
+      root_addr = (path[0] else #outOfBounds -> PathStep(addr: 0, went_left: false)).addr;
+      (heap, heap_word_from_ptr(root_addr), false, false, true)
+    } else {
+      // Height and pointer stabilized; only propagate the `±1` size delta upward.
+      b = heap_pmap_node_read(heap, step.addr);
+      h1 = heap_write_pmap_node(heap, step.addr, b with { size = b.size + size_delta });
+      (h1, step_word, false, false, false)
+    }
+  } else {
+    old_h = heap_pmap_node_read(heap, step.addr).height;
+    // Relink the modified child slot in place and release the displaced child if distinct.
+    h1 = if ptr_changed {
+      b = heap_pmap_node_read(heap, step.addr);
+      (prev, next_b) = if step.went_left { (b.left, b with { left = child }) } else {
+        (b.right, b with { right = child })
+      };
+      ha = heap_write_pmap_node(heap, step.addr, next_b);
+      if !word_raw_eq(prev, child) then heap_release_live(ha, prev) else ha
+    } else { heap };
+    (h2, bf) = heap_refresh_pmap_node_meta(h1, step.addr);
+    h3 = heap_bump_reuse_count(h2);
+    if height_changed && (bf < -1 || bf > 1) {
+      // Detach `path[d]` from its unique parent before rotating so ownership stays singular.
+      h4 = heap_detach_unique_slot(h3, wrapper_addr, path, d);
+      match heap_avl_balance_owned(h4, step.addr) {
+        #rtErr(e) -> #rtErr(e),
+        (h5, balanced) -> {
+          (_bs, bal_h) = heap_pmap_node_meta(h5, balanced);
+          (h5, balanced, !word_raw_eq(balanced, step_word), bal_h != old_h, false)
+        },
+      }
+    } else {
+      new_h = heap_pmap_node_read(h3, step.addr).height;
+      (h3, step_word, false, height_changed && new_h != old_h, false)
+    }
+  }
+}
+
+/// Rebuilds the AVL spine from bottom to top, reusing unique ancestors in place.
+///
+/// Takes exclusive ownership of [child] and detaches each uniquely owned ancestor before rebalancing so every
+/// node has strictly one owner at every instant.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [wrapper_addr]: 1-based slot address of the owning `PMap`/`PSet` wrapper.
+/// - [path]: Ancestor descent spine from root downward.
+/// - [unique_prefix]: Prefix length `0..=path.len` eligible for in-place reuse.
+/// - [child]: Owned replacement subtree at depth `path.len`.
+/// - [size_delta]: Cardinality delta (`+1`, `0`, or `-1`).
+///
+/// ## Returns
+/// Pair `(updated_heap, new_root_word)`, or [#rtErr] on OOM.
+heap_rebuild_path_up(
+  heap: RtHeap,
+  wrapper_addr: int,
+  path: [PathStep],
+  unique_prefix: int,
+  child: Word,
+  size_delta: int,
+) -> (RtHeap, Word) | RtError {
+  rebalance = size_delta != 0;
+  up = loop {
+    initial .h = heap;
+    initial d = path.len;
+    initial .cur_child = child;
+    initial ptr_changed = true;
+    initial height_changed = rebalance;
+    initial early_done = false;
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while d > 0 && !early_done && !has_err;
+    next_d = d - 1;
+    if next_d < unique_prefix {
+      match rebuild_unique_step(
+        h,
+        wrapper_addr,
+        path,
+        next_d,
+        cur_child,
+        ptr_changed,
+        height_changed,
+        size_delta,
+      ) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+        (nh, nc, np, nhc, done) -> {
+          h' = nh;
+          cur_child' = nc;
+          ptr_changed' = np;
+          height_changed' = nhc;
+          early_done' = done;
+          d' = next_d;
+        },
+      };
+    } else {
+      step = path[next_d] else #outOfBounds -> PathStep(addr: 0, went_left: false);
+      match rebuild_shared_step(h, step, cur_child, rebalance) {
+        #rtErr(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+        (nh, nc) -> {
+          h' = nh;
+          cur_child' = nc;
+          ptr_changed' = true;
+          d' = next_d;
+        },
+      };
+    };
+  };
+  if up.has_err then #rtErr(up.err_val) else (up.h, up.cur_child)
+}

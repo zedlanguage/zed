@@ -1,0 +1,20 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import hash.det.{det_hasher_hash_one_bytes};
+
+import rt.memo.{fact_addr_as_bytes};
+
+import rt.memo.hasher.{
+  fact_domain_custom,
+  fact_domain_value,
+  fact_hasher_finish,
+  fact_hasher_new,
+  fact_hasher_write_bytes,
+};
+
+/// Hashes one length-framed byte string using a built-in or custom fact domain.
+probe_fact(standard: bool, bytes: [int]) -> [int] {
+  domain = if standard then fact_domain_value() else fact_domain_custom("collection");
+  digest = fact_addr_as_bytes(fact_hasher_finish(fact_hasher_write_bytes(fact_hasher_new(domain), bytes)));
+  digest.push(det_hasher_hash_one_bytes(digest))
+}

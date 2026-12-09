@@ -1,0 +1,33 @@
+//! Mirrors: crates/zed-rt/src/pam.rs
+
+import rt.pam.{PamTree};
+
+import rt.pam_mutate.{insert_owned};
+
+import rt.pam_node_budget.{OptBudget, PamArena};
+
+import rt.pam_types.{PamError, PamOrdFn, PamVal};
+
+/// Budget-tracked `insert_by` reusing uniquely owned (`rc == 1`) nodes in place.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [tree]: Owned [PamTree].
+/// - [ord]: Key comparator.
+/// - [key]: Entry key.
+/// - [val]: Entry value.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, updated_tree)` or `(arena, budget, PamError)`.
+pam_tree_insert_by_budgeted(
+  arena: PamArena,
+  tree: PamTree,
+  ord: PamOrdFn,
+  key: PamVal,
+  val: PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, PamTree | PamError) {
+  (a1, b1, res) = insert_owned(arena, tree.monoid, tree.root, ord, key, val, budget);
+  match res { #pamErr(e) -> (a1, b1, #pamErr(e)), ptr -> (a1, b1, PamTree(root: ptr, monoid: tree.monoid)) }
+}

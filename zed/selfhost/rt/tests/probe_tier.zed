@@ -1,0 +1,13 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.cpu_features.{select_tier_index};
+
+/// Selects the best dispatch tier for a host mask.
+///
+/// ## Params
+/// - [host]: Host feature mask.
+/// - [reqs]: Required feature mask per tier, best tier first.
+///
+/// ## Returns
+/// The selected tier index.
+probe_tier(host: int, reqs: [int]) -> int = select_tier_index(host, reqs);

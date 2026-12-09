@@ -1,0 +1,12 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.word.{Word, word_int};
+
+/// Wraps ints as words.
+///
+/// ## Params
+/// - [xs]: Ints to wrap.
+///
+/// ## Returns
+/// One int word per element of [xs].
+words_of(xs: [int]) -> [Word] = for x in xs { word_int(x) };

@@ -1,0 +1,240 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/text_enc.rs
+
+import rt.codec_bin_core.{
+  BinCodecError,
+  bin_err_bad_encoding,
+  bin_err_budget_exceeded,
+  bin_err_invalid_config,
+  bin_err_truncated,
+  check_and_reserve,
+};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
+
+/// Maps a 6-bit index (`0..=63`) to its RFC-4648 standard base64 ASCII byte.
+///
+/// ## Params
+/// - [idx]: 6-bit value (`0..=63`).
+///
+/// ## Returns
+/// RFC-4648 base64 ASCII byte.
+local b64_char(idx: int) -> int = if idx < 26 { 65 + idx } else if idx < 52 { 97 + (idx - 26) } else if idx
+  < 62 { 48 + (idx - 52) } else if idx == 62 { 43 } else { 47 };
+
+/// Decodes one RFC-4648 base64 alphabet ASCII byte into `0..=63`, or `-1` if invalid.
+///
+/// ## Params
+/// - [b]: ASCII byte.
+///
+/// ## Returns
+/// Sextet `0..=63`, or `-1`.
+local b64_val(b: int) -> int = if b >= 65 && b <= 90 { b - 65 } else if b >= 97 && b <= 122 {
+  b - 97 + 26
+} else if b >= 48 && b <= 57 { b - 48 + 52 } else if b == 43 { 62 } else if b == 47 { 63 } else { -1 };
+
+/// Encodes raw bytes [input] into canonical padded RFC-4648 base64 appended to [out].
+///
+/// ## Params
+/// - [input]: Raw byte array.
+/// - [out]: Output byte buffer.
+///
+/// ## Returns
+/// Pair `(updated_out, base64_bytes_written)`.
+encode_base64(input: [int], out: [int]) -> ([int], int) {
+  n = input.len;
+  full = n div 3;
+  o1 = loop i {
+    initial .acc = out;
+    while i < full;
+    b0 = bitAnd(input[i * 3] else #outOfBounds -> 0, 255);
+    b1 = bitAnd(input[i * 3 + 1] else #outOfBounds -> 0, 255);
+    b2 = bitAnd(input[i * 3 + 2] else #outOfBounds -> 0, 255);
+    t = bitOr(shl(b0, 16), bitOr(shl(b1, 8), b2));
+    acc' = acc
+      .push(b64_char(bitAnd(shr(t, 18), 63)))
+      .push(b64_char(bitAnd(shr(t, 12), 63)))
+      .push(b64_char(bitAnd(shr(t, 6), 63)))
+      .push(b64_char(bitAnd(t, 63)));
+  }.acc;
+  rem = n - full * 3;
+  o2 = if rem == 1 {
+    b0 = bitAnd(input[full * 3] else #outOfBounds -> 0, 255);
+    o1.push(b64_char(shr(b0, 2))).push(b64_char(shl(bitAnd(b0, 3), 4))).push(61).push(61)
+  } else if rem == 2 {
+    b0 = bitAnd(input[full * 3] else #outOfBounds -> 0, 255);
+    b1 = bitAnd(input[full * 3 + 1] else #outOfBounds -> 0, 255);
+    o1
+      .push(b64_char(shr(b0, 2)))
+      .push(b64_char(bitOr(shl(bitAnd(b0, 3), 4), shr(b1, 4))))
+      .push(b64_char(shl(bitAnd(b1, 15), 2)))
+      .push(61)
+  } else { o1 };
+  (o2, o2.len - out.len)
+}
+
+/// Chunk-invariant streaming RFC-4648 base64 decoder (`codec_bin::Base64Decoder`).
+///
+/// ## Fields
+/// - [quad]: Four-byte partial quantum accumulator.
+/// - [quad_start]: Base offset of the first byte of the active quantum.
+/// - [consumed]: Next unread byte offset in `B`.
+/// - [saw_padding]: `true` once a padded terminal quantum has been observed.
+/// - [failed]: Sticky error latch.
+struct Base64Decoder { quad: [int], quad_start: int, consumed: int, saw_padding: bool, failed: bool }
+
+/// Creates a [Base64Decoder] anchored at [base_offset].
+///
+/// ## Params
+/// - [base_offset]: Starting base offset in `B`.
+///
+/// ## Returns
+/// Fresh [Base64Decoder].
+base64_decoder_new(base_offset: int) -> Base64Decoder = Base64Decoder(
+  quad: [],
+  quad_start: base_offset,
+  consumed: base_offset,
+  saw_padding: false,
+  failed: false,
+);
+
+/// Reports an incomplete quantum at its first byte even when the stream offset has saturated.
+base64_decoder_finish(d: Base64Decoder) -> (Base64Decoder, #ok | BinCodecError) = if d.failed {
+  (d, bin_err_bad_encoding(d.consumed, "base64", "decoder latched after prior error"))
+} else if d.quad.len > 0 {
+  (d with { failed = true }, bin_err_truncated(d.quad_start, "base64", 4, d.quad.len))
+} else { (d, #ok) };
+
+/// Decodes one complete quantum in Rust validation order.
+local decode_quad(q: [int], at: int, out: [int]) -> ([int], bool) | BinCodecError {
+  a = b64_val(q[0] else #outOfBounds -> 0);
+  b = b64_val(q[1] else #outOfBounds -> 0);
+  c2 = q[2] else #outOfBounds -> 0;
+  c3 = q[3] else #outOfBounds -> 0;
+  c = b64_val(c2);
+  e = b64_val(c3);
+  first = bitOr(shl(a, 2), shr(b, 4));
+  second = bitOr(shl(bitAnd(b, 15), 4), shr(c, 2));
+  if a < 0 || b < 0 {
+    pos = if a < 0 then at else saturating_add_u64(at, 1);
+    bin_err_bad_encoding(pos, "base64", "invalid base64 alphabet byte")
+  } else if c2 == 61 {
+    if c3 != 61 {
+      bin_err_bad_encoding(saturating_add_u64(at, 3), "base64", "invalid base64 padding sequence")
+    } else if bitAnd(b, 15) != 0 {
+      bin_err_bad_encoding(saturating_add_u64(at, 1), "base64", "non-canonical base64 trailing bits")
+    } else { (out.push(first), true) }
+  } else if c < 0 {
+    bin_err_bad_encoding(saturating_add_u64(at, 2), "base64", "invalid base64 alphabet byte")
+  } else if c3 == 61 {
+    if bitAnd(c, 3) != 0 {
+      bin_err_bad_encoding(saturating_add_u64(at, 2), "base64", "non-canonical base64 trailing bits")
+    } else { (out.push(first).push(second), true) }
+  } else if e < 0 {
+    bin_err_bad_encoding(saturating_add_u64(at, 3), "base64", "invalid base64 alphabet byte")
+  } else { (out.push(first).push(second).push(bitOr(shl(bitAnd(c, 3), 6), e)), false) }
+}
+
+/// Appends the complete decoded prefix and carries partial input across chunk boundaries.
+base64_decoder_push_chunk(d: Base64Decoder, chunk: [int], has_heap: bool, heap: RtHeap, out: [int]) -> (
+  Base64Decoder,
+  [int],
+  #ok | BinCodecError,
+) {
+  if d.failed {
+    (d, out, bin_err_bad_encoding(d.consumed, "base64", "decoder latched after prior error"))
+  } else {
+    need = (d.quad.len + chunk.len) div 4 * 3;
+    match check_and_reserve(has_heap, heap, out.len, need, d.consumed, "base64") {
+      true -> {
+        st = loop i {
+          initial .cur = d;
+          initial .bytes = out;
+          initial .status: #ok | BinCodecError = #ok;
+          while i < chunk.len && !cur.failed;
+          byte = chunk[i] else #outOfBounds -> 0;
+          at = cur.consumed;
+          next = saturating_add_u64(at, 1);
+          if cur.saw_padding {
+            cur' = cur with { failed = true };
+            status' = bin_err_bad_encoding(at, "base64", "trailing data after base64 padding");
+          } else {
+            q = cur.quad.push(byte);
+            start = if cur.quad.len == 0 then at else cur.quad_start;
+            if q.len == 4 {
+              match decode_quad(q, start, bytes) {
+                (buf, padded) -> {
+                  bytes' = buf;
+                  cur' = cur with { quad = [], consumed = next, quad_start = start, saw_padding = padded };
+                },
+                error -> {
+                  status' = error;
+                  cur' = cur with { quad = q, consumed = next, quad_start = start, failed = true };
+                },
+              }
+            } else {
+              cur' = cur with { quad = q, quad_start = start, consumed = next };
+            };
+          };
+        };
+        (st.cur, st.bytes, st.status)
+      },
+      false -> (d with { failed = true }, out, bin_err_budget_exceeded(d.consumed, "base64", need)),
+      error -> (d with { failed = true }, out, error),
+    }
+  }
+}
+
+/// Decodes a complete buffer atomically, checking its encoded length before inspecting digits.
+decode_base64(input: [int], base: int, has_heap: bool, heap: RtHeap, out: [int]) -> ([int], int)
+  | BinCodecError {
+  tail = input.len mod 4;
+  if tail != 0 { bin_err_truncated(saturating_add_u64(base, input.len - tail), "base64", 4, tail) } else {
+    (_, buf, status) = base64_decoder_push_chunk(base64_decoder_new(base), input, has_heap, heap, out);
+    match status { #ok -> (buf, buf.len - out.len), error -> error }
+  }
+}
+
+/// Decodes into the supplied destination, preserving completed writes on the first error.
+decode_base64_into(input: [int], base: int, dst: [int]) -> ([int], #written(int) | BinCodecError) {
+  tail = input.len mod 4;
+  if tail != 0 {
+    (dst, bin_err_truncated(saturating_add_u64(base, input.len - tail), "base64", 4, tail))
+  } else {
+    st = loop i {
+      initial .out = dst;
+      initial .written = 0;
+      initial .padded = false;
+      initial .status: #written(int) | BinCodecError = #written(0);
+      while i < input.len div 4 && match status { #written(_) -> true, _ -> false };
+      pos = i * 4;
+      at = saturating_add_u64(base, pos);
+      if padded {
+        status' = bin_err_bad_encoding(at, "base64", "trailing data after base64 padding");
+      } else {
+        match decode_quad(input.slice(pos, pos + 4), at, []) {
+          (bytes, pad) -> if written + bytes.len > dst.len {
+            status' = bin_err_invalid_config(
+              "base64",
+              "destination slice too small for decoded base64 bytes",
+            );
+          } else {
+            out' = loop j {
+              initial .buf = out;
+              while j < bytes.len;
+              buf' = buf.set(written + j, bytes[j] else #outOfBounds -> 0) else #outOfBounds -> [];
+            }.buf;
+            written' = written + bytes.len;
+            status' = #written(written + bytes.len);
+            padded' = pad;
+          },
+          err -> {
+            status' = err;
+          },
+        };
+      };
+    };
+    (st.out, st.status)
+  }
+}

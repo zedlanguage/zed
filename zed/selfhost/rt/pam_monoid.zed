@@ -1,0 +1,79 @@
+//! Mirrors: crates/zed-rt/src/pam_monoid.rs
+
+import rt.pam_f64.{ExactF64Acc, NumericWordError};
+
+import rt.pam_types.{PamVal};
+
+/// Universal associative summary value stored in every PAM node.
+///
+/// ## Variants
+/// - [#unit]: Summary for `SizeOnly`.
+/// - [#sumI64]: Wrapping signed 128-bit sum for `SumI64`.
+/// - [#checkedSumOk]: Valid 128-bit sum for `CheckedSumI64`.
+/// - [#checkedSumErr]: Leftmost [NumericWordError] for `CheckedSumI64`.
+/// - [#minMaxEmpty]: Empty identity for `MinMax`.
+/// - [#minMax]: Running `(lo, hi)` bounds for `MinMax`.
+/// - [#exactF64]: 34-limb [ExactF64Acc] for `ExactF64Sum`.
+/// - [#checkedF64Ok]: Valid [ExactF64Acc] for `CheckedExactF64Sum`.
+/// - [#checkedF64Err]: Leftmost [NumericWordError] for `CheckedExactF64Sum`.
+/// - [#pair]: Composite summary for `PairMonoid`.
+/// - [#custom]: Arbitrary ordered list of [PamVal]s for user-defined monoids.
+type PamSummary = #unit
+  | #sumI64(int)
+  | #checkedSumOk(int)
+  | #checkedSumErr(NumericWordError)
+  | #minMaxEmpty
+  | #minMax(lo: PamVal, hi: PamVal)
+  | #exactF64(ExactF64Acc)
+  | #checkedF64Ok(ExactF64Acc)
+  | #checkedF64Err(NumericWordError)
+  | #pair(PamSummary, PamSummary)
+  | #custom([PamVal]);
+
+/// Associative monoid dictionary matching Rust `AugMonoid<K, V>`.
+///
+/// ## Fields
+/// - [identity]: Returns exact monoid identity for empty trees and ranges.
+/// - [from_entry]: Computes singleton summary for one `(key, val)` entry.
+/// - [combine]: Associatively combines left and right adjacent summaries.
+struct PamMonoid {
+  identity: () -> PamSummary,
+  from_entry: (PamVal, PamVal) -> PamSummary,
+  combine: (PamSummary, PamSummary) -> PamSummary,
+}
+
+/// Computes a node summary from optional left/right child summaries and the node's own `(key, val)` entry
+/// without redundant identity combines.
+///
+/// ## Params
+/// - [m]: Active [PamMonoid].
+/// - [left]: Optional left subtree summary.
+/// - [key]: Node key.
+/// - [val]: Node value.
+/// - [right]: Optional right subtree summary.
+///
+/// ## Returns
+/// Combined subtree [PamSummary].
+combine_node_summary(
+  m: PamMonoid,
+  left: PamSummary | #none,
+  key: PamVal,
+  val: PamVal,
+  right: PamSummary | #none,
+) -> PamSummary {
+  fe = m.from_entry;
+  cb = m.combine;
+  mid = fe(key, val);
+  with_left = match left { #none -> mid, l -> cb(l, mid) };
+  match right { #none -> with_left, r -> cb(with_left, r) }
+}
+
+/// Zero-sized augmentation monoid (`SizeOnly`) maintaining only native subtree sizes.
+///
+/// ## Returns
+/// `SizeOnly` [PamMonoid].
+monoid_size_only() -> PamMonoid = PamMonoid(
+  identity: () -> #unit,
+  from_entry: (_k: PamVal, _v: PamVal) -> #unit,
+  combine: (_l: PamSummary, _r: PamSummary) -> #unit,
+);

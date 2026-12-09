@@ -1,0 +1,13 @@
+//! Mirrors: crates/zed-rt/src/rope_text.rs
+
+/// Simple uppercase ranges (first, last, delta, stride) from the pinned Rust Unicode 18.0.0 tables,
+/// segment 6.
+upper_range_5() -> [(int, int, int, int)] = [
+  (122689, 122689, -1, 1),
+  (122697, 122699, -1, 2),
+  (122702, 122702, -1, 1),
+  (122706, 122706, -1, 1),
+  (122729, 122735, -1, 2),
+  (122739, 122751, -1, 2),
+  (125218, 125251, -34, 1),
+];

@@ -1,0 +1,44 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.pam.{pam_tree_drop, pam_tree_len, pam_tree_new_size_only};
+
+import rt.pam_node_budget.{pam_arena_with_node_bytes, pam_budget_stats};
+
+import rt.pam_ord_api.{pam_tree_insert_budgeted, pam_tree_lookup};
+
+import rt.pam_types.{pam_budget_new};
+
+/// Updates keys through two independent node budgets and releases the final root.
+probe_pam_edit(node_bytes: int, keys: [int]) -> [int] {
+  st = loop i {
+    initial .t = pam_tree_new_size_only();
+    initial .a = pam_arena_with_node_bytes(node_bytes);
+    initial .b = pam_budget_new();
+    initial .c = pam_budget_new();
+    initial .bad = false;
+    while i < keys.len && !bad;
+    k = keys[i] else #outOfBounds -> 0;
+    even = i mod 2 == 0;
+    (next, charged, tree) = pam_tree_insert_budgeted(a, t, #int(k), #int(i), if even then b else c);
+    a' = next;
+    if even {
+      b' = charged;
+    } else {
+      c' = charged;
+    };
+    match tree {
+      #pamErr(_) -> {
+        bad' = true;
+      },
+      tr -> {
+        t' = tr;
+      },
+    };
+  };
+  vals = for k in keys { match pam_tree_lookup(st.a, st.t, #int(k)) { #int(v) -> v, _ -> -1 } };
+  after = pam_tree_drop(st.a, st.t);
+  if st.bad then [-2] else vals
+    .push(pam_tree_len(st.a, st.t))
+    .push(pam_budget_stats(after, st.b).live_bytes)
+    .push(pam_budget_stats(after, st.c).live_bytes)
+}

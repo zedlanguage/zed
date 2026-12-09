@@ -1,0 +1,212 @@
+//! Mirrors: crates/zed-rt/src/pam_balance.rs
+
+import rt.pam_monoid.{PamMonoid};
+
+import rt.pam_node.{
+  alloc_node,
+  is_unique_ptr,
+  node_ref,
+  node_set,
+  node_size,
+  refresh_node,
+  release_opt,
+  retain_live_opt,
+};
+
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none, record_reuse_opt};
+
+import rt.pam_types.{PamError, wb_delta, wb_gamma};
+
+/// Computes the child weight pair `(w(left), w(right))` of node [ptr], where $w(t) = \text{size}(t) + 1$.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [ptr]: Live node handle.
+///
+/// ## Returns
+/// Weight pair `(lw, rw)`.
+local child_weights(arena: PamArena, ptr: int) -> (int, int) {
+  n = node_ref(arena, ptr);
+  (node_size(arena, n.left) + 1, node_size(arena, n.right) + 1)
+}
+
+/// Performs a `WB(3, 2)` right rotation around owned [y_ptr] and its left child [x_ptr], reusing uniquely
+/// owned (`rc == 1`) nodes in place with zero allocations.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [y_ptr]: Owned pivot parent (`y_ptr.left == x_ptr`).
+/// - [x_ptr]: Left child of [y_ptr] being rotated upward.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, new_root)` or `(arena, budget, PamError)` on OOM.
+local rotate_right_owned(arena: PamArena, m: PamMonoid, y_ptr: int, x_ptr: int, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  int | PamError,
+) {
+  // Fast Perceus path: both pivot nodes are uniquely owned (`rc == 1`), rotate in place.
+  if is_unique_ptr(arena, y_ptr) && is_unique_ptr(arena, x_ptr) {
+    xb = node_ref(arena, x_ptr);
+    yb = node_ref(arena, y_ptr);
+    a1 = node_set(arena, y_ptr, yb with { left = xb.right });
+    a2 = refresh_node(a1, m, y_ptr);
+    xb2 = node_ref(a2, x_ptr);
+    a3 = node_set(a2, x_ptr, xb2 with { right = y_ptr });
+    a4 = refresh_node(a3, m, x_ptr);
+    (a5, b1) = record_reuse_opt(a4, budget);
+    (a5, b1, x_ptr)
+  } else {
+    xb = node_ref(arena, x_ptr);
+    a1 = retain_live_opt(retain_live_opt(arena, xb.left), xb.right);
+    // Reuse `y_ptr` in place when unique; otherwise allocate a COW replacement for `y`.
+    (a2, b2, new_y_res) = if is_unique_ptr(a1, y_ptr) {
+      yb = node_ref(a1, y_ptr);
+      a_y = refresh_node(node_set(a1, y_ptr, yb with { left = xb.right }), m, y_ptr);
+      (a_r, b_r) = record_reuse_opt(a_y, budget);
+      (a_r, b_r, y_ptr)
+    } else {
+      yb = node_ref(a1, y_ptr);
+      a_yr = retain_live_opt(a1, yb.right);
+      (a_n, b_n, res_y) = alloc_node(a_yr, m, yb.key, yb.val, xb.right, yb.right, budget);
+      match res_y {
+        #pamErr(e) -> {
+          a_cl = release_opt(release_opt(a_n, xb.left), y_ptr);
+          (a_cl, b_n, #pamErr(e))
+        },
+        ny -> (a_n, b_n, ny),
+      }
+    };
+    match new_y_res {
+      #pamErr(e) -> (a2, b2, #pamErr(e)),
+      new_y -> {
+        (a3, b3, res) = alloc_node(a2, m, xb.key, xb.val, xb.left, new_y, b2);
+        // Release whichever old handle is no longer referenced by the rotated parent.
+        a4 = if new_y == y_ptr then release_opt(a3, x_ptr) else release_opt(a3, y_ptr);
+        (a4, b3, res)
+      },
+    }
+  }
+}
+
+/// Performs a `WB(3, 2)` left rotation around owned [x_ptr] and its right child [y_ptr], reusing uniquely
+/// owned (`rc == 1`) nodes in place with zero allocations.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [x_ptr]: Owned pivot parent (`x_ptr.right == y_ptr`).
+/// - [y_ptr]: Right child of [x_ptr] being rotated upward.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, new_root)` or `(arena, budget, PamError)` on OOM.
+local rotate_left_owned(arena: PamArena, m: PamMonoid, x_ptr: int, y_ptr: int, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  int | PamError,
+) {
+  // Fast Perceus path: both pivot nodes are uniquely owned (`rc == 1`), rotate in place.
+  if is_unique_ptr(arena, x_ptr) && is_unique_ptr(arena, y_ptr) {
+    yb = node_ref(arena, y_ptr);
+    xb = node_ref(arena, x_ptr);
+    a1 = node_set(arena, x_ptr, xb with { right = yb.left });
+    a2 = refresh_node(a1, m, x_ptr);
+    yb2 = node_ref(a2, y_ptr);
+    a3 = node_set(a2, y_ptr, yb2 with { left = x_ptr });
+    a4 = refresh_node(a3, m, y_ptr);
+    (a5, b1) = record_reuse_opt(a4, budget);
+    (a5, b1, y_ptr)
+  } else {
+    yb = node_ref(arena, y_ptr);
+    a1 = retain_live_opt(retain_live_opt(arena, yb.left), yb.right);
+    // Reuse `x_ptr` in place when unique; otherwise allocate a COW replacement for `x`.
+    (a2, b2, new_x_res) = if is_unique_ptr(a1, x_ptr) {
+      xb = node_ref(a1, x_ptr);
+      a_x = refresh_node(node_set(a1, x_ptr, xb with { right = yb.left }), m, x_ptr);
+      (a_r, b_r) = record_reuse_opt(a_x, budget);
+      (a_r, b_r, x_ptr)
+    } else {
+      xb = node_ref(a1, x_ptr);
+      a_xl = retain_live_opt(a1, xb.left);
+      (a_n, b_n, res_x) = alloc_node(a_xl, m, xb.key, xb.val, xb.left, yb.left, budget);
+      match res_x {
+        #pamErr(e) -> {
+          a_cl = release_opt(release_opt(a_n, yb.right), x_ptr);
+          (a_cl, b_n, #pamErr(e))
+        },
+        nx -> (a_n, b_n, nx),
+      }
+    };
+    match new_x_res {
+      #pamErr(e) -> (a2, b2, #pamErr(e)),
+      new_x -> {
+        (a3, b3, res) = alloc_node(a2, m, yb.key, yb.val, new_x, yb.right, b2);
+        // Release whichever old handle is no longer referenced by the rotated parent.
+        a4 = if new_x == x_ptr then release_opt(a3, y_ptr) else release_opt(a3, x_ptr);
+        (a4, b3, res)
+      },
+    }
+  }
+}
+
+/// Rebalances an exclusively owned (`rc == 1`) `PamNode` [ptr] whose children differ from `WB(3, 2)` balance
+/// by at most one join, insert, or remove step.
+///
+/// Performs single or double rotations reusing uniquely owned children in place with zero allocations
+/// whenever possible.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [ptr]: Uniquely owned node handle to rebalance.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, balanced_root)` or `(arena, budget, PamError)` on OOM.
+wb_balance_owned(arena: PamArena, m: PamMonoid, ptr: int, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  int | PamError,
+) {
+  n = node_ref(arena, ptr);
+  lw = node_size(arena, n.left) + 1;
+  rw = node_size(arena, n.right) + 1;
+  if lw > wb_delta() * rw && !opt_node_is_none(n.left) {
+    l_ptr0 = n.left;
+    (ll_w, lr_w) = child_weights(arena, l_ptr0);
+    lr_ptr = node_ref(arena, l_ptr0).right;
+    // Double rotation (LR) when inner child `lr` is heavy (`lr_w >= 2 * ll_w`).
+    if lr_w >= wb_gamma() * ll_w && !opt_node_is_none(lr_ptr) {
+      a1 = node_set(arena, ptr, n with { left = opt_node_none() });
+      (a2, b2, l_res) = rotate_left_owned(a1, m, l_ptr0, lr_ptr, budget);
+      match l_res {
+        #pamErr(e) -> (release_opt(a2, ptr), b2, #pamErr(e)),
+        l_new -> {
+          p_cur = node_ref(a2, ptr);
+          a3 = refresh_node(node_set(a2, ptr, p_cur with { left = l_new }), m, ptr);
+          rotate_right_owned(a3, m, ptr, l_new, b2)
+        },
+      }
+    } else { rotate_right_owned(arena, m, ptr, l_ptr0, budget) }
+  } else if rw > wb_delta() * lw && !opt_node_is_none(n.right) {
+    r_ptr0 = n.right;
+    (rl_w, rr_w) = child_weights(arena, r_ptr0);
+    rl_ptr = node_ref(arena, r_ptr0).left;
+    // Double rotation (RL) when inner child `rl` is heavy (`rl_w >= 2 * rr_w`).
+    if rl_w >= wb_gamma() * rr_w && !opt_node_is_none(rl_ptr) {
+      a1 = node_set(arena, ptr, n with { right = opt_node_none() });
+      (a2, b2, r_res) = rotate_right_owned(a1, m, r_ptr0, rl_ptr, budget);
+      match r_res {
+        #pamErr(e) -> (release_opt(a2, ptr), b2, #pamErr(e)),
+        r_new -> {
+          p_cur = node_ref(a2, ptr);
+          a3 = refresh_node(node_set(a2, ptr, p_cur with { right = r_new }), m, ptr);
+          rotate_left_owned(a3, m, ptr, r_new, b2)
+        },
+      }
+    } else { rotate_left_owned(arena, m, ptr, r_ptr0, budget) }
+  } else { (arena, budget, ptr) }
+}

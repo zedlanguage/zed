@@ -1,0 +1,15 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.limits_parse.{bytes_from_text, nanos_from_text};
+
+/// Parses [t] as both a duration and a byte budget.
+///
+/// ## Params
+/// - [t]: Limit text such as `10ms` or `64MB`.
+///
+/// ## Returns
+/// `(nanoseconds, bytes)`, each `-1` when that parse fails.
+probe_limits(t: Utf8String) -> (int, int) = (
+  match nanos_from_text(t) { #limitErr(_) -> -1, v -> v },
+  match bytes_from_text(t) { #limitErr(_) -> -1, v -> v },
+);

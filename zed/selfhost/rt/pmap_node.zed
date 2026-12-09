@@ -1,0 +1,239 @@
+//! Mirrors: crates/zed-rt/src/pmap.rs
+
+import rt.heap.{heap_alloc_raw};
+
+import rt.heap_coll.{PMapNodeBody, heap_expect_slot_tag, heap_write_pmap_node, slot_read_pmap_node};
+
+import rt.heap_raw.{
+  RtHeap,
+  heap_opt_ptr,
+  heap_ptr_of,
+  heap_slot_at_known_address,
+  heap_slot_set,
+  heap_word_from_ptr,
+  rc_header_new,
+};
+
+import rt.heap_tags.{RtError, obj_tag_pmap_node};
+
+import rt.word.{Word, word_as_int, word_unit};
+
+import rt.word_atoms.{Ord, cmp_int};
+
+import rt.word_cmp.{heap_cmp_words};
+
+/// One ancestor step recorded while descending an AVL spine toward a target key.
+///
+/// ## Fields
+/// - [addr]: 1-based [RtHeap] slot address of the visited `PMapNode`.
+/// - [went_left]: `true` if descent stepped into [PMapNodeBody::left], `false` if descent stepped into
+///   [PMapNodeBody::right].
+struct PathStep { addr: int, went_left: bool }
+
+/// Reads the [PMapNodeBody] stored at live 1-based slot address [addr].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address of a live `PMapNode`.
+///
+/// ## Returns
+/// Decoded [PMapNodeBody] (empty placeholder only if [addr] is invalid). Backing addresses here have the
+/// raw-pointer precondition of `heap_coll.rs:244`.
+heap_pmap_node_read(heap: RtHeap, addr: int) -> PMapNodeBody {
+  // Fetch the slot directly; callers only pass validated live `PMapNode` addresses.
+  slot = heap_slot_at_known_address(heap, addr);
+  slot_read_pmap_node(slot)
+}
+
+/// Returns `(size, height)` for a `PMapNode` word, or `(0, 0)` for `word_unit()`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [node]: `PMapNode` heap pointer word, or `word_unit()` for an empty subtree.
+///
+/// ## Returns
+/// Pair `(size, height)` in `O(1)` time.
+heap_pmap_node_meta(heap: RtHeap, node: Word) -> (int, int) {
+  addr = heap_opt_ptr(node);
+  if addr == 0 {
+    // Empty subtrees carry zero elements and height zero.
+    (0, 0)
+  } else {
+    body = heap_pmap_node_read(heap, addr);
+    (body.size, body.height)
+  }
+}
+
+/// Reads the current root [Word] stored inside a live `PMap` or `PSet` wrapper slot.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [wrapper_addr]: 1-based slot address of a live `PMap` or `PSet` wrapper.
+///
+/// ## Returns
+/// Stored root `PMapNode` word, or `word_unit()` when empty. Backing addresses here have the raw-pointer
+/// precondition of `pmap.rs:83`.
+heap_wrapper_read_root(heap: RtHeap, wrapper_addr: int) -> Word {
+  slot = heap_slot_at_known_address(heap, wrapper_addr);
+  slot.words[0] else #outOfBounds -> word_unit()
+}
+
+/// Overwrites the single root [Word] stored in a uniquely owned wrapper slot.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [wrapper_addr]: 1-based slot address of a uniquely owned `PMap`/`PSet` wrapper.
+/// - [root]: Replacement root `PMapNode` word or `word_unit()`.
+///
+/// ## Returns
+/// Updated [RtHeap] with the wrapper root slot updated in place. Backing addresses here have the raw-pointer
+/// precondition of `pmap.rs:285`.
+heap_wrapper_write_root(heap: RtHeap, wrapper_addr: int, root: Word) -> RtHeap {
+  slot = heap_slot_at_known_address(heap, wrapper_addr);
+  // Replace the single-word payload directly without copying any other slot fields.
+  heap_slot_set(heap, wrapper_addr, slot with { words = [root] })
+}
+
+/// Allocates a `PMap` or `PSet` tree wrapper taking ownership of [owned_root].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [tag]: Wrapper tag (`obj_tag_pmap()` or `obj_tag_pset()`).
+/// - [owned_root]: Root `PMapNode` word or `word_unit()` already owned by the caller.
+///
+/// ## Returns
+/// Pair `(updated_heap, wrapper_word)`, or [#rtErr] on OOM (leaving pre-call heap intact).
+heap_alloc_tree_wrapper(heap: RtHeap, tag: int, owned_root: Word) -> (RtHeap, Word) | RtError {
+  // Wrapper objects have `len = 1, cap = 1` and a single word payload `[owned_root]`.
+  hdr = rc_header_new(tag, 0, 0, 1, 1, 0);
+  match heap_alloc_raw(heap, hdr, [owned_root], [], []) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+  }
+}
+
+/// Validates [word] as a live tree wrapper with [expected_tag] and returns `(addr, root)`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [word]: Candidate `PMap` or `PSet` wrapper word.
+/// - [expected_tag]: Required wrapper tag (`obj_tag_pmap()` or `obj_tag_pset()`).
+///
+/// ## Returns
+/// Pair `(wrapper_addr, root_word)`, or [#rtErr] (`NotHeapPtr`, `RefCount`, `TagMismatch`).
+heap_tree_wrapper_root(heap: RtHeap, word: Word, expected_tag: int) -> (int, Word)
+  | RtError = match heap_ptr_of(word) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_expect_slot_tag(heap, addr, expected_tag) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> (addr, slot.words[0] else #outOfBounds -> word_unit()),
+  },
+};
+
+/// Allocates a `PMapNode` taking ownership of `(key, val, left, right)` and returning its address.
+///
+/// Computes `size = 1 + left.size + right.size` and `height = 1 + max(left.height, right.height)` before
+/// allocation so the node is valid immediately upon creation.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [key]: Owned entry key [Word].
+/// - [val]: Owned entry value [Word].
+/// - [left]: Owned left AVL child word (`word_unit()` if empty).
+/// - [right]: Owned right AVL child word (`word_unit()` if empty).
+///
+/// ## Returns
+/// Pair `(updated_heap, node_addr)`, or [#rtErr] on OOM.
+heap_alloc_pmap_node_ptr_owned(heap: RtHeap, key: Word, val: Word, left: Word, right: Word) -> (RtHeap, int)
+  | RtError {
+  // Derive subtree cardinality and AVL height from the two child roots in `O(1)`.
+  (ls, lh) = heap_pmap_node_meta(heap, left);
+  (rs, rh) = heap_pmap_node_meta(heap, right);
+  max_h = if lh >= rh then lh else rh;
+  hdr = rc_header_new(obj_tag_pmap_node(), 0, 0, 0, 0, 0);
+  words = [key, val, left, right];
+  ints = [1 + ls + rs, 1 + max_h, 0];
+  heap_alloc_raw(heap, hdr, words, [], ints)
+}
+
+/// Allocates a `PMapNode` taking ownership of `(key, val, left, right)` and returning its [Word].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [key]: Owned entry key [Word].
+/// - [val]: Owned entry value [Word].
+/// - [left]: Owned left AVL child word (`word_unit()` if empty).
+/// - [right]: Owned right AVL child word (`word_unit()` if empty).
+///
+/// ## Returns
+/// Pair `(updated_heap, node_word)`, or [#rtErr] on OOM.
+heap_alloc_pmap_node_owned(heap: RtHeap, key: Word, val: Word, left: Word, right: Word) -> (RtHeap, Word)
+  | RtError = match heap_alloc_pmap_node_ptr_owned(heap, key, val, left, right) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+};
+
+/// Recomputes `size` and `height` of a uniquely owned `PMapNode` in place.
+///
+/// Returns the updated heap together with the node's AVL balance factor `left_height - right_height`
+/// (`[-2, 2]` prior to rebalancing, `[-1, 1]` after).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based slot address of a uniquely owned `PMapNode`.
+///
+/// ## Returns
+/// Pair `(updated_heap, balance_factor)`.
+heap_refresh_pmap_node_meta(heap: RtHeap, addr: int) -> (RtHeap, int) {
+  body = heap_pmap_node_read(heap, addr);
+  // Read both children's cached `(size, height)` metadata in `O(1)`.
+  (ls, lh) = heap_pmap_node_meta(heap, body.left);
+  (rs, rh) = heap_pmap_node_meta(heap, body.right);
+  max_h = if lh >= rh then lh else rh;
+  next_body = body with { size = 1 + ls + rs, height = 1 + max_h };
+  h1 = heap_write_pmap_node(heap, addr, next_body);
+  (h1, lh - rh)
+}
+
+/// Clears the parent slot pointing to `path[d]` (or [wrapper_addr] when `d == 0`) to `word_unit()`.
+///
+/// Detaches a uniquely owned node before in-place AVL rebalancing so every node maintains strictly one live
+/// owner at every instant during rotations.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [wrapper_addr]: 1-based slot address of the owning `PMap`/`PSet` wrapper.
+/// - [path]: Ancestor descent spine from root downward.
+/// - [d]: Depth index of the child being detached (`0` detaches the wrapper root).
+///
+/// ## Returns
+/// Updated [RtHeap] with the parent slot cleared to `word_unit()`.
+heap_detach_unique_slot(heap: RtHeap, wrapper_addr: int, path: [PathStep], d: int) -> RtHeap {
+  if d == 0 {
+    // Detach the wrapper's own root slot directly when rebalancing the tree root.
+    heap_wrapper_write_root(heap, wrapper_addr, word_unit())
+  } else {
+    parent = path[d - 1] else #outOfBounds -> PathStep(addr: 0, went_left: false);
+    pb = heap_pmap_node_read(heap, parent.addr);
+    // Clear strictly the branch that previously owned `path[d]`.
+    next_pb = if parent.went_left { pb with { left = word_unit() } } else { pb with { right = word_unit() } };
+    heap_write_pmap_node(heap, parent.addr, next_pb)
+  }
+}
+
+/// Compares search key [key] against stored node key [node_key] with an inline `i64` fast path.
+///
+/// Mirrors the inline `(key.as_int(), b.key.as_int())` fast-path used across `pmap.rs`, `pmap_ops.rs`, and
+/// `pset.rs`, falling back to full canonical [heap_cmp_words] for all non-integer or heterogeneous keys.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [key]: Probe key [Word].
+/// - [node_key]: Stored node key [Word].
+///
+/// ## Returns
+/// Canonical [Ord] (`#lt`, `#eq`, `#gt`), or [#rtErr] on invalid/unorderable keys.
+heap_pmap_cmp_key(heap: RtHeap, key: Word, node_key: Word) -> Ord | RtError = match word_as_int(key) {
+  #none -> heap_cmp_words(heap, key, node_key),
+  kx -> match word_as_int(node_key) { #none -> heap_cmp_words(heap, key, node_key), ky -> cmp_int(kx, ky) },
+};

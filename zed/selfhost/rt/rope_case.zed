@@ -1,0 +1,92 @@
+//! Mirrors: crates/zed-rt/src/rope_text.rs
+
+import intern.unicode_case.{lowercase_with, utf8_decode_scalars};
+
+import intern.unicode_case_table.{unicode_lower_runs};
+
+import rt.rope_case_tables.{case_classes, upper_expansions, upper_runs};
+
+/// Returns the last table row whose first scalar is at most the query, with an empty-range guard.
+local case_row(rows: [(int, int, int, int)], cp: int) -> (int, int, int, int) {
+  i = loop {
+    initial .left = 0;
+    initial right = rows.len;
+    while left < right;
+    mid = (left + right) div 2;
+    (first, _, _, _) = rows[mid] else #outOfBounds -> (0, 0, 0, 0);
+    if first <= cp {
+      left' = mid + 1;
+    } else {
+      right' = mid;
+    };
+  }.left;
+  rows[i - 1] else #outOfBounds -> (-1, -1, 0, 1)
+}
+
+/// Converts a valid scalar supplied by the Unicode tables into one codepoint string.
+local scalar_text(cp: int) -> Utf8String = if cp >= 0 && cp <= 55295 { from_codepoint(cp) } else {
+  scalar_supplement(cp)
+};
+
+/// Converts the disjoint Unicode scalar interval above the surrogate range.
+local scalar_supplement(cp: int) -> Utf8String = if cp >= 57344 && cp <= 1114111 then from_codepoint(
+  cp,
+) else "";
+
+/// Classifies a scalar according to Rust's Final_Sigma lookaround (uncased, cased, or ignorable).
+local sigma_kind(rows: [(int, int, int, int)], cp: int) -> int {
+  (_, last, kind, _) = case_row(rows, cp);
+  if cp <= last then kind else 0
+}
+
+/// Tests for a cased scalar after optional case-ignorable characters following a capital sigma.
+local followed_by_cased(xs: [int], pos: int, classes: [(int, int, int, int)]) -> bool {
+  st = loop i {
+    initial .kind = 2;
+    while pos + i < xs.len && kind == 2;
+    kind' = sigma_kind(classes, xs[pos + i] else #outOfBounds -> 0);
+  };
+  st.kind == 1
+}
+
+/// Applies Unicode lowercase, including multi-scalar dotted I and contextual final sigma.
+rope_lower_text(text: Utf8String) -> Utf8String {
+  xs = utf8_decode_scalars(text);
+  runs = unicode_lower_runs();
+  classes = case_classes();
+  loop i {
+    initial .out = "";
+    initial prior = false;
+    while i < xs.len;
+    cp = xs[i] else #outOfBounds -> 0;
+    piece = if cp == 304 { "i" ++ scalar_text(775) } else if cp == 931
+      && prior
+      && !followed_by_cased(xs, i + 1, classes) { scalar_text(962) } else {
+      scalar_text(lowercase_with(runs, cp))
+    };
+    out' = out ++ piece;
+    kind = sigma_kind(classes, cp);
+    if kind != 2 {
+      prior' = kind == 1;
+    };
+  }.out
+}
+
+/// Applies full Unicode uppercase, preserving two- and three-scalar expansions.
+rope_upper_text(text: Utf8String) -> Utf8String {
+  xs = utf8_decode_scalars(text);
+  runs = upper_runs();
+  expansions = upper_expansions();
+  loop i {
+    initial .out = "";
+    while i < xs.len;
+    cp = xs[i] else #outOfBounds -> 0;
+    (exact, a, b, c) = case_row(expansions, cp);
+    out' = if exact == cp {
+      out ++ scalar_text(a) ++ scalar_text(b) ++ (if c == 0 then "" else scalar_text(c))
+    } else {
+      (first, last, delta, stride) = case_row(runs, cp);
+      out ++ scalar_text(if cp <= last && (cp - first) mod stride == 0 then cp + delta else cp)
+    };
+  }.out
+}

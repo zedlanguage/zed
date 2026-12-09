@@ -1,0 +1,356 @@
+//! Mirrors: crates/zed-rt/src/pmap_ops.rs
+
+import rt.heap.{heap_release_live, heap_retain_live};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.pmap_join.{heap_avl_join2_owned, heap_avl_join_owned};
+
+import rt.pmap_node.{
+  heap_alloc_tree_wrapper,
+  heap_pmap_node_meta,
+  heap_pmap_node_read,
+  heap_tree_wrapper_root,
+};
+
+import rt.pmap_split.{heap_avl_split_kv};
+
+import rt.word.{Word, word_is_unit, word_raw_eq, word_unit};
+
+/// Combine operation code for right-biased union (`a ∪ b`, `0`).
+///
+/// ## Returns
+/// Operation code `0`.
+combine_op_union() -> int = 0;
+
+/// Combine operation code for left-biased intersection (`a ∩ b`, `1`).
+///
+/// ## Returns
+/// Operation code `1`.
+combine_op_intersect() -> int = 1;
+
+/// Combine operation code for set difference (`a \ b`, `2`).
+///
+/// ## Returns
+/// Operation code `2`.
+combine_op_diff() -> int = 2;
+
+/// One deferred frame on the explicit combine worklist stack.
+///
+/// ## Fields
+/// - [kind]: Task tag (`0` = `Run(a, b)`, `1` = `JoinWith(key, val)`, `2` = `Join2`).
+/// - [a]: Owned left operand tree root (`kind == 0`).
+/// - [b]: Owned right operand tree root (`kind == 0`).
+/// - [key]: Owned pivot key (`kind == 1`).
+/// - [val]: Owned pivot value (`kind == 1`).
+struct CombineTask { kind: int, a: Word, b: Word, key: Word, val: Word }
+
+/// Constructs a `Run { a, b }` [CombineTask] (`kind = 0`).
+///
+/// ## Params
+/// - [a]: Owned left AVL root word.
+/// - [b]: Owned right AVL root word.
+///
+/// ## Returns
+/// [CombineTask] with `kind = 0`.
+local task_run(a: Word, b: Word) -> CombineTask = CombineTask(
+  kind: 0,
+  a:,
+  b:,
+  key: word_unit(),
+  val: word_unit(),
+);
+
+/// Constructs a `JoinWith { key, val }` [CombineTask] (`kind = 1`).
+///
+/// ## Params
+/// - [key]: Owned pivot key word.
+/// - [val]: Owned pivot value word.
+///
+/// ## Returns
+/// [CombineTask] with `kind = 1`.
+local task_join_with(key: Word, val: Word) -> CombineTask = CombineTask(
+  kind: 1,
+  a: word_unit(),
+  b: word_unit(),
+  key:,
+  val:,
+);
+
+/// Constructs a `Join2` [CombineTask] (`kind = 2`).
+///
+/// ## Returns
+/// [CombineTask] with `kind = 2`.
+local task_join2() -> CombineTask = CombineTask(
+  kind: 2,
+  a: word_unit(),
+  b: word_unit(),
+  key: word_unit(),
+  val: word_unit(),
+);
+
+/// Checks empty-subtree and pointer-identity `O(1)` base cases for [avl_combine_roots].
+///
+/// Consumes ownership of `(a, b)` whenever `hit` is `true`, leaving `(a, b)` untouched when `hit` is `false`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [op]: Active combine op (`0`=union, `1`=intersect, `2`=diff).
+/// - [a]: Owned left subtree root word.
+/// - [b]: Owned right subtree root word.
+///
+/// ## Returns
+/// Tuple `(updated_heap, hit, result_word)`.
+local combine_base_case(heap: RtHeap, op: int, a: Word, b: Word) -> (RtHeap, bool, Word) {
+  if word_is_unit(a) {
+    // Left subtree is empty: union yields `b`, intersect/diff discard `b`.
+    if op == combine_op_union() { (heap, true, b) } else { (heap_release_live(heap, b), true, word_unit()) }
+  } else if word_is_unit(b) {
+    // Right subtree is empty: union/diff keep `a`, intersect discards `a`.
+    if op == combine_op_intersect() { (heap_release_live(heap, a), true, word_unit()) } else {
+      (heap, true, a)
+    }
+  } else if word_raw_eq(a, b) {
+    // Shared identical subtree pointer: `O(1)` short-circuit without descending.
+    h1 = heap_release_live(heap, b);
+    if op == combine_op_diff() { (heap_release_live(h1, a), true, word_unit()) } else { (h1, true, a) }
+  } else { (heap, false, word_unit()) }
+}
+
+/// Splits the larger tree [a] by the root key of smaller tree [b] and schedules sub-tasks.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [op]: Active combine op (`0`=union, `1`=intersect, `2`=diff).
+/// - [a]: Owned left tree (`size(a) >= size(b)`).
+/// - [b]: Owned right tree (`b` non-empty).
+/// - [tasks]: Active combine worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_heap, next_tasks)`, or [#rtErr] on OOM/key error.
+local step_combine_split_a(heap: RtHeap, op: int, a: Word, b: Word, tasks: [CombineTask]) -> (
+  RtHeap,
+  [CombineTask],
+)
+  | RtError {
+  b_addr = heap_opt_ptr(b);
+  if b_addr == 0 { (heap, tasks) } else {
+    bb = heap_pmap_node_read(heap, b_addr);
+    match heap_avl_split_kv(heap, a, bb.key) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, sp) -> {
+        h2 = heap_retain_live(h1, bb.left);
+        h3 = heap_retain_live(h2, bb.right);
+        // Push the post-order join task according to union/intersect/diff bias rules.
+        (h4, t1) = if op == combine_op_union() {
+          // `b` wins on duplicate keys: drop any matched `(ak, av)` and retain `bb`.
+          ha = if sp.has_found { heap_release_live(heap_release_live(h3, sp.found_key), sp.found_val) } else {
+            h3
+          };
+          hb = heap_retain_live(heap_retain_live(ha, bb.key), bb.val);
+          (hb, tasks.push(task_join_with(bb.key, bb.val)))
+        } else if op == combine_op_intersect() {
+          if sp.has_found {
+            // Keep `a`'s matched `(ak, av)` already retained by `avl_split_kv`.
+            (h3, tasks.push(task_join_with(sp.found_key, sp.found_val)))
+          } else { (h3, tasks.push(task_join2())) }
+        } else {
+          // Diff: key appears in `b`, so exclude it from `a \ b`.
+          ha = if sp.has_found { heap_release_live(heap_release_live(h3, sp.found_key), sp.found_val) } else {
+            h3
+          };
+          (ha, tasks.push(task_join2()))
+        };
+        // Release consumed `(a, b)` and push right then left so left executes first (LIFO).
+        h5 = heap_release_live(heap_release_live(h4, a), b);
+        t2 = t1.push(task_run(sp.right, bb.right)).push(task_run(sp.left, bb.left));
+        (h5, t2)
+      },
+    }
+  }
+}
+
+/// Splits the larger tree [b] by the root key of smaller tree [a] and schedules sub-tasks.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [op]: Active combine op (`0`=union, `1`=intersect, `2`=diff).
+/// - [a]: Owned left tree (`a` non-empty, `size(a) < size(b)`).
+/// - [b]: Owned right tree.
+/// - [tasks]: Active combine worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_heap, next_tasks)`, or [#rtErr] on OOM/key error.
+local step_combine_split_b(heap: RtHeap, op: int, a: Word, b: Word, tasks: [CombineTask]) -> (
+  RtHeap,
+  [CombineTask],
+)
+  | RtError {
+  a_addr = heap_opt_ptr(a);
+  if a_addr == 0 { (heap, tasks) } else {
+    ba = heap_pmap_node_read(heap, a_addr);
+    match heap_avl_split_kv(heap, b, ba.key) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, sp) -> {
+        h2 = heap_retain_live(h1, ba.left);
+        h3 = heap_retain_live(h2, ba.right);
+        // Push the post-order join task according to union/intersect/diff bias rules.
+        (h4, t1) = if op == combine_op_union() {
+          if sp.has_found {
+            // `b` wins on duplicate keys: use `sp.found_key/val` already retained.
+            (h3, tasks.push(task_join_with(sp.found_key, sp.found_val)))
+          } else {
+            hb = heap_retain_live(heap_retain_live(h3, ba.key), ba.val);
+            (hb, tasks.push(task_join_with(ba.key, ba.val)))
+          }
+        } else if op == combine_op_intersect() {
+          if sp.has_found {
+            // Drop `b`'s matched entry and keep `a`'s `(ba.key, ba.val)`.
+            ha = heap_release_live(heap_release_live(h3, sp.found_key), sp.found_val);
+            hb = heap_retain_live(heap_retain_live(ha, ba.key), ba.val);
+            (hb, tasks.push(task_join_with(ba.key, ba.val)))
+          } else { (h3, tasks.push(task_join2())) }
+        } else if sp.has_found {
+          // Diff: key appears in `b`, so drop `b`'s match and omit from `a \ b`.
+          ha = heap_release_live(heap_release_live(h3, sp.found_key), sp.found_val);
+          (ha, tasks.push(task_join2()))
+        } else {
+          hb = heap_retain_live(heap_retain_live(h3, ba.key), ba.val);
+          (hb, tasks.push(task_join_with(ba.key, ba.val)))
+        };
+        // Release consumed `(a, b)` and push right then left so left executes first (LIFO).
+        h5 = heap_release_live(heap_release_live(h4, a), b);
+        t2 = t1.push(task_run(ba.right, sp.right)).push(task_run(ba.left, sp.left));
+        (h5, t2)
+      },
+    }
+  }
+}
+
+/// Processes one `Run(a, b)` combine task, choosing the larger tree to split.
+///
+/// Splitting the larger tree by the smaller tree's root achieves the optimal Blelloch-Ferizovic-Sun
+/// `O(m log(n/m + 1))` work bound.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [op]: Active combine op (`0`=union, `1`=intersect, `2`=diff).
+/// - [a]: Owned left subtree root word.
+/// - [b]: Owned right subtree root word.
+/// - [tasks]: Active worklist stack.
+/// - [results]: Active completed-subtree result stack.
+///
+/// ## Returns
+/// Tuple `(updated_heap, next_tasks, next_results)`, or [#rtErr].
+local step_combine_run(heap: RtHeap, op: int, a: Word, b: Word, tasks: [CombineTask], results: [Word]) -> (
+  RtHeap,
+  [CombineTask],
+  [Word],
+)
+  | RtError {
+  (h1, hit, base) = combine_base_case(heap, op, a, b);
+  if hit { (h1, tasks, results.push(base)) } else {
+    (size_a, _ha) = heap_pmap_node_meta(h1, a);
+    (size_b, _hb) = heap_pmap_node_meta(h1, b);
+    split_res = if size_a >= size_b { step_combine_split_a(h1, op, a, b, tasks) } else {
+      step_combine_split_b(h1, op, a, b, tasks)
+    };
+    match split_res { #rtErr(e) -> #rtErr(e), (h2, next_tasks) -> (h2, next_tasks, results) }
+  }
+}
+
+/// Executes one popped [CombineTask] against the worklist and result stacks.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [op]: Active combine op (`0`=union, `1`=intersect, `2`=diff).
+/// - [task]: Popped [CombineTask].
+/// - [tasks]: Remaining task stack.
+/// - [results]: Current result stack.
+///
+/// ## Returns
+/// Tuple `(updated_heap, next_tasks, next_results)`, or [#rtErr].
+local step_combine_task(heap: RtHeap, op: int, task: CombineTask, tasks: [CombineTask], results: [Word]) -> (
+  RtHeap,
+  [CombineTask],
+  [Word],
+)
+  | RtError {
+  if task.kind == 0 { step_combine_run(heap, op, task.a, task.b, tasks, results) } else {
+    // Pop right result first, then left result (matching LIFO left-before-right scheduling).
+    (r1_raw, r) = results.pop() else #empty -> ([], word_unit());
+    r1: [Word] = r1_raw;
+    (r2_raw, l) = r1.pop() else #empty -> ([], word_unit());
+    r2: [Word] = r2_raw;
+    joined = if task.kind == 1 { heap_avl_join_owned(heap, l, task.key, task.val, r) } else {
+      heap_avl_join2_owned(heap, l, r)
+    };
+    match joined { #rtErr(e) -> #rtErr(e), (h1, w) -> (h1, tasks, r2.push(w)) }
+  }
+}
+
+/// Combines borrowed AVL roots [ra] and [rb] iteratively under [op].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [op]: Active combine op (`0`=union, `1`=intersect, `2`=diff).
+/// - [ra]: Borrowed left AVL root word.
+/// - [rb]: Borrowed right AVL root word.
+///
+/// ## Returns
+/// Pair `(updated_heap, combined_root_word)`, or [#rtErr].
+local avl_combine_roots(heap: RtHeap, op: int, ra: Word, rb: Word) -> (RtHeap, Word) | RtError {
+  // Retain both borrowed roots once so every `Run` frame owns its operand words.
+  h1 = heap_retain_live(heap_retain_live(heap, ra), rb);
+  st = loop {
+    initial .h = h1;
+    initial tasks: [CombineTask] = [task_run(ra, rb)];
+    initial .results: [Word] = [];
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while tasks.len > 0 && !has_err;
+    (rest_raw, task) = tasks.pop() else #empty -> ([], task_join2());
+    rest: [CombineTask] = rest_raw;
+    match step_combine_task(h, op, task, rest, results) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err_val' = e;
+        tasks' = [];
+      },
+      (nh, next_tasks, next_results) -> {
+        h' = nh;
+        tasks' = next_tasks;
+        results' = next_results;
+      },
+    };
+  };
+  if st.has_err { #rtErr(st.err_val) } else {
+    (_rem, out_root) = st.results.pop() else #empty -> ([], word_unit());
+    (st.h, out_root)
+  }
+}
+
+/// Combines two `PMap` or `PSet` wrappers [a] and [b] under [op] into a fresh wrapper.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [tag]: Expected wrapper tag (`obj_tag_pmap()` or `obj_tag_pset()`).
+/// - [op]: Combine op code ([combine_op_union], [combine_op_intersect], or [combine_op_diff]).
+/// - [a]: Borrowed left wrapper word.
+/// - [b]: Borrowed right wrapper word.
+///
+/// ## Returns
+/// Pair `(updated_heap, result_wrapper_word)`, or [#rtErr].
+heap_tree_wrapper_combine(heap: RtHeap, tag: int, op: int, a: Word, b: Word) -> (RtHeap, Word)
+  | RtError = match heap_tree_wrapper_root(heap, a, tag) {
+  #rtErr(e) -> #rtErr(e),
+  (_addr_a, ra) -> match heap_tree_wrapper_root(heap, b, tag) {
+    #rtErr(e) -> #rtErr(e),
+    (_addr_b, rb) -> match avl_combine_roots(heap, op, ra, rb) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, out_root) -> heap_alloc_tree_wrapper(h1, tag, out_root),
+    },
+  },
+};

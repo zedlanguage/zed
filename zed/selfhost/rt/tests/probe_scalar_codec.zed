@@ -1,0 +1,26 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.codec_bin_core.{Endian};
+
+import rt.rt_core_io_ports_rvc_bin.{encode_i16, encode_i64, encode_u16, encode_u32, encode_u64};
+
+/// Encodes fixed-width scalars in both byte orders.
+///
+/// ## Params
+/// - [v]: Unsigned value encoded as `u16`, `u32`, and `u64`.
+/// - [s]: Signed value encoded as `i16` and `i64`.
+///
+/// ## Returns
+/// The big-endian bytes followed by the little-endian bytes.
+probe_scalar_codec(v: int, s: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < 2;
+  // Big endian first, then little endian.
+  e: Endian = if i == 0 then #big else #little;
+  out' = out
+    .concat(encode_u16(v, e, []))
+    .concat(encode_u32(v, e, []))
+    .concat(encode_u64(v, e, []))
+    .concat(encode_i16(s, e, []))
+    .concat(encode_i64(s, e, []));
+}.out;

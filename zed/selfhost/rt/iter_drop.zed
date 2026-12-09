@@ -1,0 +1,248 @@
+//! Mirrors: crates/zed-rt/src/iter_drop.rs
+
+import rt.heap_raw.{DropTelemetry, RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_get, object_layout};
+
+import rt.heap_tags.{RtErr, RtError};
+
+import rt.iter_drop_raw.{
+  IntrusiveDropQueue,
+  dealloc_dead_node,
+  dec_header_atomic_raw,
+  dec_header_mut_raw,
+  extract_child_source,
+  intrusive_queue_new,
+  intrusive_queue_pop_dead,
+  intrusive_queue_push_dead,
+  layout_on_cycle,
+  read_indexed_child_word,
+};
+
+import rt.word.{Word, word_is_scalar, word_unit};
+
+/// Frees a dead strictly acyclic leaf slot directly and updates [DropTelemetry].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: Dead leaf slot address.
+/// - [bytes]: Exact layout byte size.
+/// - [atomic_mode]: `true` when running on the atomic-RC teardown backend.
+/// - [tel]: Current teardown telemetry.
+///
+/// ## Returns
+/// Updated `(RtHeap, DropTelemetry)`.
+local free_acyclic_leaf(heap: RtHeap, addr: int, bytes: int, atomic_mode: bool, tel: DropTelemetry) -> (
+  RtHeap,
+  DropTelemetry,
+) {
+  h2 = dealloc_dead_node(heap, addr, bytes, atomic_mode);
+  t2 = tel with {
+    freed_objects = tel.freed_objects + 1,
+    freed_bytes = tel.freed_bytes + bytes,
+    acyclic_bypassed = tel.acyclic_bypassed + 1,
+  };
+  (h2, t2)
+}
+
+/// Decrements one header on either the direct or atomic backend.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: Slot address.
+/// - [atomic_mode]: `true` for atomic-only backend.
+///
+/// ## Returns
+/// `(next_heap, DecOutcome)` or [#rtErr].
+local dec_backend(heap: RtHeap, addr: int, atomic_mode: bool) = if atomic_mode then dec_header_atomic_raw(
+  heap,
+  addr,
+) else dec_header_mut_raw(heap, addr);
+
+/// Handles one child [Word] during iterative teardown, freeing leaves or queueing containers.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [q]: Active intrusive drop queue.
+/// - [w]: Child word to decrement.
+/// - [atomic_mode]: Teardown backend flag.
+/// - [tel]: Running telemetry counters.
+///
+/// ## Returns
+/// Updated `(RtHeap, IntrusiveDropQueue, DropTelemetry)` or [#rtErr].
+local handle_child_word(
+  heap: RtHeap,
+  q: IntrusiveDropQueue,
+  w: Word,
+  atomic_mode: bool,
+  tel: DropTelemetry,
+) -> (RtHeap, IntrusiveDropQueue, DropTelemetry) | RtError {
+  child = heap_opt_ptr(w);
+  if child == 0 { (heap, q, tel) } else {
+    match dec_backend(heap, child, atomic_mode) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, outcome) -> if !outcome.died { (h1, q, tel) } else if !layout_on_cycle(outcome.tag) {
+        (h2, t2) = free_acyclic_leaf(h1, child, outcome.layout_bytes, atomic_mode, tel);
+        (h2, q, t2)
+      } else {
+        (h2, q2) = intrusive_queue_push_dead(h1, q, child);
+        t2 = tel with { queued_nodes = tel.queued_nodes + 1 };
+        (h2, q2, t2)
+      },
+    }
+  }
+}
+
+/// Visits a slice of child words, updating `(heap, queue, telemetry)` or returning first error.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [q]: Active intrusive queue.
+/// - [words]: Child words to process.
+/// - [atomic_mode]: Backend mode flag.
+/// - [tel]: Running telemetry.
+///
+/// ## Returns
+/// Updated `(RtHeap, IntrusiveDropQueue, DropTelemetry)` or [#rtErr].
+local visit_child_words(
+  heap: RtHeap,
+  q: IntrusiveDropQueue,
+  words: [Word],
+  atomic_mode: bool,
+  tel: DropTelemetry,
+) -> (RtHeap, IntrusiveDropQueue, DropTelemetry) | RtError {
+  st = loop i {
+    initial .h = heap;
+    initial .qu = q;
+    initial .tl = tel;
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while i < words.len && !has_err;
+    w = words[i] else #outOfBounds -> word_unit();
+    match handle_child_word(h, qu, w, atomic_mode, tl) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err_val' = e;
+      },
+      (nh, nq, nt) -> {
+        h' = nh;
+        qu' = nq;
+        tl' = nt;
+      },
+    };
+  };
+  if st.has_err then #rtErr(st.err_val) else (st.h, st.qu, st.tl)
+}
+
+/// Materializes child words of [addr] from its `ChildSource` prior to deallocation.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: Slot address.
+/// - [tag]: Slot object tag.
+///
+/// ## Returns
+/// Child [Word] list for [addr].
+local collect_children(heap: RtHeap, addr: int, tag: int) -> [Word] {
+  src = extract_child_source(heap, addr, tag);
+  if !src.is_indexed { src.words } else {
+    loop k {
+      initial .out: [Word] = [];
+      while k < src.len;
+      out' = out.push(read_indexed_child_word(heap, addr, src.kind, k));
+    }.out
+  }
+}
+
+/// Drains every dead cyclic container linked on [queue] iteratively in `O(1)` stack.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [queue]: Intrusive queue seeded with one or more dead slots.
+/// - [atomic_mode]: `true` for atomic-RC teardown backend.
+/// - [tel]: Initial telemetry counters.
+///
+/// ## Returns
+/// Updated `(RtHeap, DropTelemetry)` or [#rtErr].
+drain_intrusive_queue(heap: RtHeap, queue: IntrusiveDropQueue, atomic_mode: bool, tel: DropTelemetry) -> (
+  RtHeap,
+  DropTelemetry,
+)
+  | RtError {
+  st = loop {
+    initial .h = heap;
+    initial .qu = queue;
+    initial .tl = tel;
+    initial seen_mask = 0;
+    initial seen_kinds = 0;
+    initial .has_err = false;
+    initial .err_val = RtErr(kind: 0, a: 0, b: 0, msg: "");
+    while qu.head != 0 && !has_err;
+    (addr, q1) = intrusive_queue_pop_dead(h, qu);
+    match heap_slot_get(h, addr) {
+      #rtErr(e) -> {
+        has_err' = true;
+        err_val' = e;
+      },
+      slot -> {
+        tag = slot.hdr.tag;
+        match object_layout(tag, slot.hdr.cap) {
+          #rtErr(e) -> {
+            has_err' = true;
+            err_val' = e;
+          },
+          layout -> {
+            // Update bounded heterogeneous kind-chain depth telemetry (`<= 14`).
+            bit = shl(1, bitAnd(tag, 31));
+            nk = if bitAnd(seen_mask, bit) == 0 then seen_kinds + 1 else seen_kinds;
+            d_cap = if nk > 14 then 14 else nk;
+            tl0 = tl with {
+              max_outer_depth = if d_cap > tl.max_outer_depth then d_cap else tl.max_outer_depth,
+            };
+            kids = collect_children(h, addr, tag);
+            h1 = dealloc_dead_node(h, addr, layout, atomic_mode);
+            tl1 = tl0 with { freed_objects = tl0.freed_objects + 1, freed_bytes = tl0.freed_bytes + layout };
+            seen_mask' = bitOr(seen_mask, bit);
+            seen_kinds' = nk;
+            match visit_child_words(h1, q1, kids, atomic_mode, tl1) {
+              #rtErr(e) -> {
+                has_err' = true;
+                err_val' = e;
+              },
+              (nh, nq, nt) -> {
+                h' = nh;
+                qu' = nq;
+                tl' = nt;
+              },
+            };
+          },
+        };
+      },
+    };
+  };
+  if st.has_err then #rtErr(st.err_val) else (st.h, st.tl)
+}
+
+/// Decrements [w] via zero-allocation intrusive teardown and records [DropTelemetry].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Word whose reference count is decremented.
+/// - [tel]: Telemetry accumulator to update.
+///
+/// ## Returns
+/// Updated `(RtHeap, DropTelemetry)` or [#rtErr].
+heap_iter_drop_word_mut(heap: RtHeap, w: Word, tel: DropTelemetry) -> (RtHeap, DropTelemetry) | RtError {
+  if word_is_scalar(w) { (heap, tel) } else {
+    match heap_ptr_of(w) {
+      #rtErr(e) -> #rtErr(e),
+      addr -> match dec_header_mut_raw(heap, addr) {
+        #rtErr(e) -> #rtErr(e),
+        (h1, out) -> if !out.died { (h1, tel) } else if !layout_on_cycle(out.tag) {
+          free_acyclic_leaf(h1, addr, out.layout_bytes, false, tel)
+        } else {
+          (h2, q1) = intrusive_queue_push_dead(h1, intrusive_queue_new(), addr);
+          drain_intrusive_queue(h2, q1, false, tel)
+        },
+      },
+    }
+  }
+}

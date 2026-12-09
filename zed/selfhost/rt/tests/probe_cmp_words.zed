@@ -1,0 +1,15 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.heap.{heap_new};
+
+import rt.word.{word_int};
+
+import rt.word_atoms.{ord_to_int};
+
+import rt.word_cmp.{heap_cmp_words};
+
+/// Compares signed immediate words using the runtime comparator.
+probe_cmp_words(a: int, b: int) -> [int] = match heap_cmp_words(heap_new(), word_int(a), word_int(b)) {
+  #rtErr(e) -> [-3, e.kind],
+  ordering -> [ord_to_int(ordering)],
+};
