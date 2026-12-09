@@ -322,7 +322,11 @@ fn record_facet_slot(
     *slot = Some(txt);
 }
 
-fn extract_single_str_arg(ast: &AstArena, args: &[CallArg], interner: &Interner) -> Option<String> {
+pub(crate) fn extract_single_str_arg(
+    ast: &AstArena,
+    args: &[CallArg],
+    interner: &Interner,
+) -> Option<String> {
     if args.len() != 1 {
         return None;
     }

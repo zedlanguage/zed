@@ -91,6 +91,10 @@ pub(super) enum WorkItem {
     FinishIf(UnitExprId),
     FinishReadUnits(UnitExprId),
     FinishInterpolate(UnitExprId),
+    FinishOpaque {
+        argc: usize,
+        result: QuantityType,
+    },
 }
 
 pub(super) struct EvalState<'a> {
@@ -371,6 +375,13 @@ fn enter_bind_or_meta_node(st: &mut EvalState<'_>, id: UnitExprId, expr: &UnitEx
         }
         UnitExpr::ReadUnits(inner) => push_single(st, WorkItem::FinishReadUnits(id), *inner),
         UnitExpr::Interpolate(inner) => push_single(st, WorkItem::FinishInterpolate(id), *inner),
+        UnitExpr::Opaque { result, parts } => {
+            let w = WorkItem::FinishOpaque {
+                argc: parts.len(),
+                result: result.clone(),
+            };
+            push_call_args(st, w, parts);
+        }
         _ => {}
     }
 }

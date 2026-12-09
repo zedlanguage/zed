@@ -1,0 +1,3 @@
+@cryptosafe
+ct_select(flag: int with taint(#secret), a: int[0..=255] with taint(#secret), b: int[0..=255] with taint(#secret)) -> int = bitOr(bitAnd(0 - bitAnd(flag, 1), a), bitAnd(bitXor(0 - bitAnd(flag, 1), -1), b));
+main() -> int = ct_select(1, 7, 9);

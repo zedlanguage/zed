@@ -36,3 +36,16 @@ pub const E_FACET_DUPLICATE_CONFLICT: &str = "E_FACET_DUPLICATE_CONFLICT";
 pub const E_FACET_INVALID_WITHOUT: &str = "E_FACET_INVALID_WITHOUT";
 /// Permanent diagnostic code for non-monotone or non-reductive `Reduction` execution (`design/04-04 §2.2`).
 pub const E_FACET_REDUCTION_NON_MONOTONE: &str = "E_FACET_REDUCTION_NON_MONOTONE";
+/// Permanent diagnostic code for a `with name(...)` facet that is not a prelude
+/// facet, a language-defined fact, a facet the language specifies, or a user
+/// facet declared in the unit (`design/04-04 §2.3`).
+pub const E_FACET_UNKNOWN: &str = "E_FACET_UNKNOWN";
+/// Permanent diagnostic code for a malformed user `Facet(E, V)` declaration (`design/04-04 §2.2`).
+pub const E_FACET_DECL_INVALID: &str = "E_FACET_DECL_INVALID";
+/// Permanent diagnostic code for a user `#semantic` or `#evidence` facet, whose
+/// checking needs the facet's own `transfer`, `holds`, and laws evaluated at
+/// check time (`design/04-04 §2.2`).
+pub const E_FACET_UNCHECKABLE: &str = "E_FACET_UNCHECKABLE";
+/// Permanent diagnostic code for a user facet fact whose argument is not an
+/// element of the facet's lattice (`design/04-04 §2.2`).
+pub const E_FACET_ARG_INVALID: &str = "E_FACET_ARG_INVALID";

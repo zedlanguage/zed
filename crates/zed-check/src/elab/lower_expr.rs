@@ -1,13 +1,12 @@
-//! Iterative typed-AST to canonical RVSDG [`ZirModule`] lowering driver (`R1-07b`).
+//! Iterative typed-AST to canonical RVSDG [`zed_zir::ZirModule`] lowering driver (`R1-07b`).
 
-use zed_ds::DenseMap;
-use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, ResolvedUnit};
+use zed_intern::SymId;
+use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BinOp, DeclId, ExprId, UnaryOp};
+use zed_syntax::ast::{BinOp, ExprId, UnaryOp};
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, ElseArm as ZirElseArm, FuncId, NodeId, ParamSpec, PrimOp,
-    RegionId, RegionKind, ValueId, ZirError, ZirModule, ZirType,
+    RegionId, RegionKind, ValueId, ZirError, ZirType,
 };
 
 use crate::elab::ElabError;
@@ -18,24 +17,11 @@ use crate::elab::lower_expr_ctrl::step_control_flow;
 use crate::elab::lower_expr_enter::{enter_expr, exec_stmt, finish_is};
 use crate::elab::lower_expr_record::run_record_step;
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, drain_vals, pop_val};
-use crate::elab::lower_expr_with::lower_unit_to_zir_with_seeds;
 use crate::elab::lower_gen::{GenLowerState, drain_gen_frames, try_enter_gen_expr};
 use crate::elab::lower_gen_break::expr_frames_demand_mode;
-use crate::env::TypedUnit;
+use crate::elab::lower_unit_rw::intercept;
 
-/// Lowers a typechecked compilation unit into a canonical RVSDG [`ZirModule`],
-/// returning `(module, def_id_to_func_id)`.
-pub fn lower_unit_to_zir(
-    ast: &AstArena,
-    top_decls: &[DeclId],
-    resolved: &ResolvedUnit,
-    typed: &TypedUnit,
-    interner: &Interner,
-) -> Result<(ZirModule, DenseMap<DefId, FuncId>), ElabError> {
-    let (module, func_ids, _) =
-        lower_unit_to_zir_with_seeds(ast, top_decls, resolved, typed, interner)?;
-    Ok((module, func_ids))
-}
+pub use crate::elab::lower_expr_with::lower_unit_to_zir;
 
 pub(crate) fn lower_expr_iter(
     ctx: &mut ZirLowerer<'_>,
@@ -45,6 +31,9 @@ pub(crate) fn lower_expr_iter(
     let mut vals: Vec<ValueId> = Vec::new();
     let mut gen_state = GenLowerState::new(expr_frames_demand_mode(ctx.ast, ctx.interner, root));
     while let Some(step) = work.pop() {
+        let Some(step) = intercept(ctx, step, &mut work, &mut vals)? else {
+            continue;
+        };
         if let LowerStep::EnterExpr(eid) = step
             && try_enter_gen_expr(ctx, eid, &mut work, &mut gen_state)
         {

@@ -27,8 +27,8 @@ pub fn make_main_args_type(arena: &mut TypeArena, interner: &mut Interner) -> Ty
     ])
 }
 
-/// Lowers prelude named structural types (`IntervalSet`, `MainArgs`) when not
-/// shadowed by a user `struct` or `type` declaration.
+/// Lowers prelude named types (`IntervalSet`, `MainArgs`, `Fixed`, `UFixed`,
+/// `Quant`) when not shadowed by a user `struct` or `type` declaration.
 pub(crate) fn lower_prelude_named_type(
     env: &mut TypeEnv,
     name: &str,
@@ -38,22 +38,44 @@ pub(crate) fn lower_prelude_named_type(
     if let Some(ty) = crate::interval_set::lower_interval_set_named_type(env, name, span) {
         return Some(ty);
     }
-    if name == "MainArgs" && !is_user_def {
-        env.resolved_builtin_spans.insert(span);
-        Some(env.main_args_ty)
-    } else {
-        None
+    if is_user_def {
+        return None;
     }
+    // `Fixed(m, n)`/`UFixed(m, n)` values are dyadic rationals and lower to
+    // `rat`; a `Quant(...)` value lowers to its dequantized `f32`. The `quant`
+    // checker enforces the descriptor rules (`design/04-05 §5-§6`).
+    let ty = match name {
+        "MainArgs" => env.main_args_ty,
+        "Fixed" | "UFixed" => env.arena.rat_ty,
+        "Quant" => env.arena.f32_ty,
+        // A user facet declaration is a compile-time value (`design/04-04 §2.2`).
+        "Facet" => env.arena.unit,
+        _ => return None,
+    };
+    env.resolved_builtin_spans.insert(span);
+    Some(ty)
 }
 
 /// Builds the standard prelude augmented with built-in collection type names
-/// (`Map`, `Set`, `Range`, `Vec`), constructors (`Map`, `Set`, `Bytes`), and
-/// calculus-register remap/partition built-ins (`classes`, `reindex`, `discard`,
-/// `discardTopDown`).
+/// (`Map`, `Set`, `Range`, `Vec`), the `Fixed`/`UFixed`/`Quant` descriptors,
+/// constructors (`Map`, `Set`, `Bytes`), and calculus-register remap/partition
+/// built-ins (`classes`, `reindex`, `discard`, `discardTopDown`).
 #[must_use]
 pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConfig {
     let mut prelude = PreludeConfig::standard(interner);
-    for name in ["Map", "Set", "Range", "Vec", "Seq", "NaN", "IntervalSet"] {
+    for name in [
+        "Map",
+        "Set",
+        "Range",
+        "Vec",
+        "Seq",
+        "NaN",
+        "IntervalSet",
+        "Fixed",
+        "UFixed",
+        "Quant",
+        "Facet",
+    ] {
         prelude.types.push(interner.intern(name));
     }
     for name in [
@@ -79,6 +101,8 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
         "bitOr",
         "shl",
         "shr",
+        "Facet",
+        "flat",
     ] {
         prelude.funcs.push(interner.intern(name));
     }
@@ -200,6 +224,9 @@ pub(crate) fn init_env_builtins(interner: &mut Interner) -> EnvBuiltins {
         (s, arena.atom(s))
     });
     let errs_sym = interner.intern("errs");
+    for tag in ["exact", "ieee", "approx", "quantized"] {
+        let _ = interner.intern(tag);
+    }
     let interval_set_ty = crate::interval_set::make_interval_set_type(&mut arena, interner);
     let main_args_ty = make_main_args_type(&mut arena, interner);
     let remaps = crate::remap::RemapTable::new(&mut arena, interner);

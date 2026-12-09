@@ -1,0 +1,2 @@
+f(v: f64 with units("V"), i: f64 with units("A")) = complex(v, i);
+main() -> int = 0;

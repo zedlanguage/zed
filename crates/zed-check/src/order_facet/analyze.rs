@@ -119,6 +119,7 @@ pub fn analyze_unit_order_cap_with_config(
     let mut expr_orders: DenseMap<u32, OrderLevelFacet> = DenseMap::new();
     let mut expr_summaries: DenseMap<u32, OrderCapSummary> = DenseMap::new();
     let mut extra_diags: Vec<DiagDoc> = Vec::new();
+    super::order_rules::validate_order_facet_args(ast, interner, &mut extra_diags);
     b.evaluate_all_orders_and_main(
         &sccs,
         &mut summaries,

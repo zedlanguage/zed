@@ -94,6 +94,9 @@ pub(crate) fn step_lambda_and_calls(
             recv_span,
             span,
         } => {
+            if crate::infer_unit_to::try_type_unit_to(env, inputs, id, method, &args, vals) {
+                return;
+            }
             let rt = vals.last().copied();
             after_method_recv(env, inputs, (id, method, recv_span, span), rt, &args, work);
         }

@@ -1,0 +1,2 @@
+f(x: f64 with units("B")) -> f64 with units("B") = x;
+main() -> f64 = f(1.0 with units("KiB"));

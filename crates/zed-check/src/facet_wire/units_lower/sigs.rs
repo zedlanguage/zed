@@ -1,0 +1,339 @@
+//! Unit facts the body walker needs about the whole unit: unit-annotated
+//! function signatures, top-level values with declared units, and the
+//! numeric carrier of each type (`design/04-04 §4.1`, `§4.6`, `§4.7`).
+
+#![forbid(unsafe_code)]
+
+use zed_domains::units_affine::NumericKind;
+use zed_hash::FastHashMap;
+use zed_intern::{Interner, SymId};
+use zed_resolve::{DefId, ResolvedUnit};
+use zed_span::Span;
+use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, ExprId, Param, TypeId};
+use zed_types::{FloatDomain, TypeArena, TypeId as TyId, TypeNode};
+
+use crate::env::TypedUnit;
+use crate::unit_check::{
+    AssumedUnitPosition, GradedUnit, QuantityType, UnitCheckEnv, UnitDeclAnnotation, UnitFnParam,
+    UnitFnSig, UnitOrigin, check_decl_unit_spec, extract_single_str_arg,
+};
+
+/// Numeric carrier of a type (`None` for non-numeric types).
+pub(super) fn numeric_of_ty(arena: &TypeArena, ty: TyId) -> Option<NumericKind> {
+    match arena.get(ty)? {
+        TypeNode::Int(_) => Some(NumericKind::Int),
+        TypeNode::Rat => Some(NumericKind::Rat),
+        TypeNode::Float(FloatDomain::F64(_)) => Some(NumericKind::F64),
+        TypeNode::Float(FloatDomain::F32(_)) => Some(NumericKind::F32),
+        _ => None,
+    }
+}
+
+/// The unrefined carrier type of a numeric kind.
+pub(super) fn carrier_ty(arena: &TypeArena, numeric: NumericKind) -> TyId {
+    match numeric {
+        NumericKind::Int => arena.int_ty,
+        NumericKind::Rat => arena.rat_ty,
+        NumericKind::F64 => arena.f64_ty,
+        NumericKind::F32 => arena.f32_ty,
+    }
+}
+
+/// The quantity a declared unit denotes, keeping its `assumedUnits` bit.
+pub(super) fn declared(numeric: NumericKind, g: GradedUnit) -> QuantityType {
+    if g.assumed {
+        QuantityType::assumed(numeric, g.unit, UnitOrigin::Written)
+    } else {
+        QuantityType::strict(numeric, g.unit, UnitOrigin::Written)
+    }
+}
+
+/// A function or method with at least one unit-annotated numeric parameter
+/// or result.
+pub(super) struct UnitCallee {
+    /// Name of its signature in the checker context.
+    pub(super) sym: SymId,
+    pub(super) params: Vec<Param>,
+    pub(super) is_method: bool,
+    /// Per argument slot (receiver first for methods): index of the checked
+    /// signature parameter, if the slot is unit-annotated.
+    pub(super) slot_sig: Vec<Option<usize>>,
+    /// Expected quantity of each checked signature parameter.
+    pub(super) param_q: Vec<QuantityType>,
+    /// Declared result quantity, if the result is unit-annotated.
+    pub(super) ret: Option<QuantityType>,
+}
+
+/// One function or method body to check.
+pub(super) struct FnBody {
+    pub(super) body: ExprId,
+    /// Unit-annotated parameters with their quantities.
+    pub(super) params: Vec<(DefId, QuantityType)>,
+    pub(super) ret: Option<QuantityType>,
+}
+
+/// Unit-wide facts shared by every body walk.
+pub(super) struct Shared<'a> {
+    pub(super) ast: &'a AstArena,
+    pub(super) resolved: &'a ResolvedUnit,
+    pub(super) typed: &'a TypedUnit,
+    pub(super) interner: &'a mut Interner,
+    pub(super) binders: FastHashMap<(SymId, Span), DefId>,
+    pub(super) values: FastHashMap<DefId, QuantityType>,
+    pub(super) callees: FastHashMap<DefId, UnitCallee>,
+    pub(super) def_syms: FastHashMap<DefId, SymId>,
+    /// Name of discarded `Let` bindings; never read.
+    pub(super) hole_sym: SymId,
+}
+
+impl Shared<'_> {
+    /// The checker-scope name of a definition (unique per definition, so
+    /// shadowing in the source cannot capture it).
+    pub(super) fn def_sym(&mut self, def: DefId) -> SymId {
+        if let Some(&s) = self.def_syms.get(&def) {
+            return s;
+        }
+        let s = self.interner.intern(&format!("%u{}", def.0));
+        self.def_syms.insert(def, s);
+        s
+    }
+
+    /// `(definition, declared units text)` of a single-name block binding.
+    pub(super) fn local_binding(
+        &self,
+        targets: &[BindTarget],
+        ty: Option<TypeId>,
+        span: Span,
+    ) -> (Option<DefId>, Option<String>) {
+        let [target] = targets else {
+            return (None, None);
+        };
+        match facet_texts(self.ast, self.interner, ty) {
+            // `assumedUnits` is not legal on a local (`E_UNIT_ASSUMED_POSITION`,
+            // reported by the annotation check), so the local stays unknown.
+            (_, Some(_)) => (None, None),
+            (units, None) => (self.target_def(target, span), units),
+        }
+    }
+
+    /// The local a block binding target introduces, if it is a name.
+    pub(super) fn target_def(&self, target: &BindTarget, span: Span) -> Option<DefId> {
+        match target {
+            BindTarget::Name(sym) => self.binders.get(&(*sym, span)).copied(),
+            BindTarget::Wild => None,
+        }
+    }
+
+    fn numeric_of_def(&self, def: DefId) -> Option<NumericKind> {
+        numeric_of_ty(&self.typed.arena, self.typed.def_type(def)?)
+    }
+
+    fn ret_numeric(&self, def: DefId) -> Option<NumericKind> {
+        let ty = self.typed.def_type(def)?;
+        match self.typed.arena.get(ty)? {
+            TypeNode::Fn { ret, .. } => numeric_of_ty(&self.typed.arena, *ret),
+            _ => None,
+        }
+    }
+}
+
+/// `(units, assumedUnits)` text attached directly to an AST type, if any.
+pub(super) fn facet_texts(
+    ast: &AstArena,
+    interner: &Interner,
+    ty: Option<TypeId>,
+) -> (Option<String>, Option<String>) {
+    let mut out = (None, None);
+    for f in ty.and_then(|t| ast.type_facets(t)).unwrap_or_default() {
+        match interner.resolve(f.facet) {
+            Some("units") => out.0 = extract_single_str_arg(ast, &f.args, interner),
+            Some("assumedUnits") => out.1 = extract_single_str_arg(ast, &f.args, interner),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn grade(
+    env: &mut UnitCheckEnv,
+    interner: &mut Interner,
+    (units, assumed): (Option<String>, Option<String>),
+    position: AssumedUnitPosition,
+    span: Span,
+) -> Option<Option<GradedUnit>> {
+    let spec = UnitDeclAnnotation {
+        units_text: units.as_deref(),
+        assumed_units_text: assumed.as_deref(),
+        position,
+        span,
+    };
+    check_decl_unit_spec(env, &spec, interner).ok()
+}
+
+/// Every function and method declaration (nested ones included) with the
+/// `@units(...)` annotation text of its wrappers.
+pub(super) fn all_fn_decls(ast: &AstArena, interner: &Interner) -> Vec<(DeclId, Option<String>)> {
+    let mut wrapper: FastHashMap<DeclId, (DeclId, Option<String>)> = FastHashMap::default();
+    let mut fns = Vec::new();
+    for raw in 0..ast.decl_count() {
+        let did = DeclId(u32::try_from(raw).unwrap_or(u32::MAX));
+        match ast.decl(did) {
+            Some(Decl::Annotated { annots, decl }) => {
+                wrapper.insert(*decl, (did, units_annot(ast, interner, annots)));
+            }
+            Some(Decl::Function { .. } | Decl::Method { .. }) => fns.push(did),
+            _ => {}
+        }
+    }
+    let annot_of = |mut cur: DeclId| {
+        let mut text = None;
+        while let Some((outer, t)) = wrapper.get(&cur) {
+            text = text.or_else(|| t.clone());
+            cur = *outer;
+        }
+        text
+    };
+    fns.into_iter().map(|d| (d, annot_of(d))).collect()
+}
+
+fn units_annot(ast: &AstArena, interner: &Interner, annots: &[Annot]) -> Option<String> {
+    annots
+        .iter()
+        .find(|a| interner.resolve(a.name) == Some("units"))
+        .and_then(|a| extract_single_str_arg(ast, &a.args, interner))
+}
+
+/// Grades one function declaration's parameters and result, registering it
+/// as a unit callee when any of them carries a unit and none is invalid (the
+/// annotation pass reports invalid ones).
+pub(super) fn register_fn(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    did: DeclId,
+    annot: Option<String>,
+) -> Option<FnBody> {
+    let (params, ret_ty, body, is_method) = match sh.ast.decl(did)? {
+        Decl::Function {
+            params,
+            ret_ty,
+            body,
+            ..
+        } => (params, *ret_ty, *body, false),
+        Decl::Method {
+            params,
+            ret_ty,
+            body,
+            ..
+        } => (params, *ret_ty, *body, true),
+        _ => return None,
+    };
+    let span = sh.ast.decl_span(did).unwrap_or_else(Span::synthetic);
+    let mut out = FnBody {
+        body,
+        params: Vec::new(),
+        ret: None,
+    };
+    let mut sig_params = Vec::new();
+    let mut slot_sig = vec![None; usize::from(is_method)];
+    let mut valid = true;
+    for p in params {
+        let texts = facet_texts(sh.ast, sh.interner, p.ty);
+        let def = sh.binders.get(&(p.name, p.span)).copied();
+        let numeric = def.and_then(|d| sh.numeric_of_def(d));
+        let g = grade(
+            env,
+            sh.interner,
+            texts,
+            AssumedUnitPosition::ParamOrStructField,
+            p.span,
+        );
+        valid &= g.is_some();
+        let (Some(def), Some(numeric), Some(Some(g))) = (def, numeric, g) else {
+            slot_sig.push(None);
+            continue;
+        };
+        let q = declared(numeric, g);
+        slot_sig.push(Some(sig_params.len()));
+        sig_params.push(q.clone());
+        out.params.push((def, q));
+    }
+    let fn_def = sh.resolved.decl_def(did);
+    let ret_numeric = fn_def.and_then(|d| sh.ret_numeric(d));
+    let mut ret_texts = facet_texts(sh.ast, sh.interner, ret_ty);
+    ret_texts.0 = ret_texts.0.or(annot);
+    let g = grade(
+        env,
+        sh.interner,
+        ret_texts,
+        AssumedUnitPosition::ResultType,
+        span,
+    );
+    valid &= g.is_some();
+    out.ret = ret_numeric.zip(g.flatten()).map(|(n, g)| declared(n, g));
+    let has_units = !sig_params.is_empty() || out.ret.is_some();
+    if let Some(def) = fn_def.filter(|_| valid && has_units) {
+        let callee = UnitCallee {
+            sym: sh.def_sym(def),
+            params: params.clone(),
+            is_method,
+            slot_sig,
+            param_q: sig_params,
+            ret: out.ret.clone(),
+        };
+        sh.callees.insert(def, callee);
+    }
+    Some(out)
+}
+
+/// The checker signature of a registered unit callee.
+pub(super) fn callee_sig(c: &UnitCallee) -> UnitFnSig {
+    let ret = c.ret.as_ref();
+    let params = c
+        .param_q
+        .iter()
+        .map(|q| UnitFnParam {
+            name: c.sym,
+            numeric: q.numeric,
+            unit: q.unit.clone(),
+        })
+        .collect();
+    UnitFnSig {
+        name: c.sym,
+        params,
+        ret_numeric: ret.map_or(NumericKind::Int, |q| q.numeric),
+        ret_unit: ret.and_then(|q| q.unit.clone()),
+    }
+}
+
+/// Records the declared quantity of a top-level single-name binding.
+pub(super) fn register_value(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    did: DeclId,
+) -> Option<(ExprId, Option<QuantityType>)> {
+    let Some(Decl::Bind {
+        targets, ty, value, ..
+    }) = sh.ast.decl(did)
+    else {
+        return None;
+    };
+    let texts = facet_texts(sh.ast, sh.interner, *ty);
+    let span = sh.ast.decl_span(did).unwrap_or_else(Span::synthetic);
+    let def = match targets.as_slice() {
+        [BindTarget::Name(_)] => sh.resolved.decl_def(did),
+        _ => None,
+    };
+    let numeric = def.and_then(|d| sh.numeric_of_def(d));
+    let g = grade(
+        env,
+        sh.interner,
+        texts,
+        AssumedUnitPosition::LocalBinding,
+        span,
+    );
+    let q = numeric.zip(g.flatten()).map(|(n, g)| declared(n, g));
+    if let (Some(d), Some(q)) = (def, &q) {
+        sh.values.insert(d, q.clone());
+    }
+    Some((*value, q))
+}

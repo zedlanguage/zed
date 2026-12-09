@@ -360,9 +360,19 @@ fn p0_1_gen_widen_multi_round_containers_and_carriers() -> TestRes {
            (empty_dp, st.d, st.mp, st.st_set, st.rng, st.at)\n\
          }\n",
     );
-    assert!(
-        !multi_round.typed.has_errors(),
-        "multi-round map/par/widen errors: {:?}",
+    // `f_par_loop` passes untrusted `u` to `sqlQuery` in a live branch, so typing
+    // reports exactly that one taint violation and nothing else.
+    let codes: Vec<&str> = multi_round
+        .typed
+        .diags
+        .as_slice()
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        [E_TAINT_SINK_VIOLATION],
+        "multi-round map/par/widen diagnostics: {:?}",
         multi_round.typed.diags
     );
     assert_eq!(sink_violation_count(&multi_round), 1);

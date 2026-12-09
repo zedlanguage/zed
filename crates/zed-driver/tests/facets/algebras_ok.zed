@@ -1,0 +1,1 @@
+main() -> f64 = complex(1.0, 2.0).re;

@@ -1,0 +1,13 @@
+type Parity = #even | #odd | #either;
+parity: Facet(Parity, int) = Facet(
+  kind: #evidence,
+  lattice: flat([#even, #odd], top: #either),
+  holds: (p, x) -> match p { #even -> x mod 2 == 0, #odd -> x mod 2 == 1, #either -> true },
+  transfer: (op, es) -> match (op, es) {
+    (#add, (a, b)) -> if a == #either || b == #either { #either } else if a == b { #even } else { #odd },
+    _ -> #either,
+  },
+);
+seven = 7 with parity(#odd);
+is_odd(p: Parity) -> bool = p == #odd;
+main() -> bool = is_odd(seven::parity);

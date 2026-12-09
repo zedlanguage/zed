@@ -68,6 +68,7 @@ pub(super) enum EvalStep {
     },
     FinishCall {
         eid: ExprId,
+        callee_sym: Option<SymId>,
         callee_name: String,
         arg_count: usize,
         span: Span,
@@ -85,6 +86,7 @@ pub(super) struct ExprEvalCtx<'a> {
     pub(super) env: &'a mut UnitCheckEnv,
     pub(super) ast: &'a AstArena,
     pub(super) locals: &'a mut FastHashMap<SymId, AstBindingType>,
+    pub(super) fn_rets: &'a FastHashMap<(SymId, usize), Option<AstBindingType>>,
     pub(super) scope_undo: Vec<(SymId, Option<AstBindingType>)>,
     pub(super) interner: &'a mut Interner,
     pub(super) report: &'a mut AstAlgebraCheckReport,
@@ -97,6 +99,7 @@ pub(super) fn eval_decl_body_iter(
     ast: &AstArena,
     root: ExprId,
     locals: &mut FastHashMap<SymId, AstBindingType>,
+    fn_rets: &FastHashMap<(SymId, usize), Option<AstBindingType>>,
     interner: &mut Interner,
     report: &mut AstAlgebraCheckReport,
 ) -> Option<AstBindingType> {
@@ -104,6 +107,7 @@ pub(super) fn eval_decl_body_iter(
         env,
         ast,
         locals,
+        fn_rets,
         scope_undo: Vec::new(),
         interner,
         report,
@@ -187,10 +191,11 @@ impl ExprEvalCtx<'_> {
                 EvalStep::FinishArray { eid, count, span } => self.finish_array(eid, count, span),
                 EvalStep::FinishCall {
                     eid,
+                    callee_sym,
                     callee_name,
                     arg_count,
                     span,
-                } => self.finish_call(eid, &callee_name, arg_count, span),
+                } => self.finish_call(eid, callee_sym, &callee_name, arg_count, span),
                 EvalStep::FinishWithFacet {
                     eid,
                     facet_name,
@@ -316,13 +321,17 @@ impl ExprEvalCtx<'_> {
     }
 
     fn enter_call(&mut self, eid: ExprId, callee: ExprId, args: &[CallArg], span: Span) {
-        let callee_name = match self.ast.expr(callee) {
-            Some(Expr::Name(sym)) => self.interner.resolve(*sym).unwrap_or("").to_owned(),
-            _ => String::new(),
+        let (callee_sym, callee_name) = match self.ast.expr(callee) {
+            Some(Expr::Name(sym)) => (
+                Some(*sym),
+                self.interner.resolve(*sym).unwrap_or("").to_owned(),
+            ),
+            _ => (None, String::new()),
         };
         let arg_exprs: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
         self.work.push(EvalStep::FinishCall {
             eid,
+            callee_sym,
             callee_name,
             arg_count: arg_exprs.len(),
             span,

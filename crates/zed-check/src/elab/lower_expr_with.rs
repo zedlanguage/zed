@@ -172,6 +172,20 @@ pub(crate) fn lower_unit_to_zir_with_seeds(
     )
 }
 
+/// Lowers a typechecked compilation unit into a canonical RVSDG [`ZirModule`],
+/// returning `(module, def_id_to_func_id)`.
+pub fn lower_unit_to_zir(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    interner: &Interner,
+) -> Result<(ZirModule, DenseMap<DefId, FuncId>), ElabError> {
+    let (module, func_ids, _) =
+        lower_unit_to_zir_with_seeds(ast, top_decls, resolved, typed, interner)?;
+    Ok((module, func_ids))
+}
+
 /// Lowers a typechecked compilation unit into a canonical RVSDG [`ZirModule`]
 /// filtering top-level callables against `roots` before ZIR emission.
 pub(crate) fn lower_unit_to_zir_with_seeds_and_roots(
@@ -219,10 +233,22 @@ pub(crate) fn enter_must_consume_expr(
         return Ok(());
     }
     if let Some(zed_syntax::ast::Expr::WithFacet { base, facet, .. }) = ctx.ast.expr(eid)
-        && matches!(
+        && (matches!(
             ctx.interner.resolve(*facet),
-            Some("units" | "assumedUnits" | "names" | "order" | "taint" | "inexact")
-        )
+            Some(
+                "units"
+                    | "assumedUnits"
+                    | "names"
+                    | "order"
+                    | "taint"
+                    | "secret"
+                    | "inexact"
+                    | "precision"
+                    | "approx"
+                    | "layout"
+                    | "nonblocking"
+            )
+        ) || ctx.typed.user_facets.contains(facet))
     {
         work.push(LowerStep::EnterExpr(*base));
         return Ok(());

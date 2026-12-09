@@ -468,3 +468,29 @@ pub(crate) fn reject_top_wildcard_atom(
     };
     let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, ty, exp);
 }
+
+/// Binds a user facet declaration `name: Facet(E, V) = Facet(...)` to its
+/// declared type without typing or running its value (`design/04-04 §2.2`).
+pub(crate) fn try_settle_user_facet_decl(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    barrier: &mut zed_check::cone::PendingPeBarrier,
+    ty_ast: Option<zed_syntax::ast::TypeId>,
+    (targets, def, value, expected, span): (
+        &[zed_syntax::ast::BindTarget],
+        Option<DefId>,
+        ExprId,
+        Option<TypeId>,
+        zed_span::Span,
+    ),
+) -> Option<crate::pe_barrier::CheckOutcome> {
+    if !ty_ast.is_some_and(|t| zed_check::facet_wire::is_facet_type(inputs.ast, t, inputs.interner))
+    {
+        return None;
+    }
+    let ty = expected.unwrap_or(env.arena.any);
+    for d in crate::unit_env::bind_top_targets(env, inputs, targets, def, value, ty, span) {
+        barrier.unblock_def(d);
+    }
+    Some(crate::pe_barrier::CheckOutcome::SettledDynamic)
+}

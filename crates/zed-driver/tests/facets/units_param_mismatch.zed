@@ -1,0 +1,2 @@
+total(d: f64 with units("m"), t: f64 with units("s")) -> f64 = d + t;
+main() -> f64 = total(10.0, 5.0);

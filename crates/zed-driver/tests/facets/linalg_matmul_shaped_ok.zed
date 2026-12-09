@@ -1,0 +1,9 @@
+mm(a: [f64; 2, 3], b: [f64; 3, 2]) -> [[f64]] | #dimensionMismatch = matmul(a, b);
+main() -> f64 = {
+  local a[i in 0..<2][j in 0..<3] = f64(i * 3 + j + 1);
+  local b[i in 0..<3][j in 0..<2] = f64(i * 2 + j + 1);
+  match mm(a, b) {
+    #dimensionMismatch -> -1.0,
+    c -> c[0][0] else #outOfBounds -> -2.0,
+  }
+};

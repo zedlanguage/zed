@@ -91,6 +91,7 @@ pub fn check_ast_algebras(
     interner: &mut Interner,
 ) -> AstAlgebraCheckReport {
     let mut report = AstAlgebraCheckReport::default();
+    let fn_rets = collect_top_fn_rets(env, ast, top_decls, interner);
     let mut top_bindings: FastHashMap<SymId, AstBindingType> = FastHashMap::default();
     for &raw_id in top_decls {
         let mut id = raw_id;
@@ -110,14 +111,29 @@ pub fn check_ast_algebras(
                         locals.insert(p.name, bty);
                     }
                 }
-                let _ = eval_decl_body_iter(env, ast, *body, &mut locals, interner, &mut report);
+                eval_decl_body_iter(
+                    env,
+                    ast,
+                    *body,
+                    &mut locals,
+                    &fn_rets,
+                    interner,
+                    &mut report,
+                );
             }
             Some(Decl::Bind {
                 targets, ty, value, ..
             }) => {
                 let mut locals = top_bindings.clone();
-                let val_ty =
-                    eval_decl_body_iter(env, ast, *value, &mut locals, interner, &mut report);
+                let val_ty = eval_decl_body_iter(
+                    env,
+                    ast,
+                    *value,
+                    &mut locals,
+                    &fn_rets,
+                    interner,
+                    &mut report,
+                );
                 let ann_ty =
                     ty.and_then(|tid| lower_ast_algebra_type(env, ast, tid, interner, &mut report));
                 check_binding_annotation(
@@ -138,12 +154,47 @@ pub fn check_ast_algebras(
             }
             Some(Decl::Expr(e)) => {
                 let mut locals = top_bindings.clone();
-                let _ = eval_decl_body_iter(env, ast, *e, &mut locals, interner, &mut report);
+                eval_decl_body_iter(env, ast, *e, &mut locals, &fn_rets, interner, &mut report);
             }
             _ => {}
         }
     }
     report
+}
+
+fn collect_top_fn_rets(
+    env: &mut UnitCheckEnv,
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    interner: &mut Interner,
+) -> FastHashMap<(SymId, usize), Option<AstBindingType>> {
+    let mut fn_rets = FastHashMap::default();
+    let mut scratch = AstAlgebraCheckReport::default();
+    for &raw_id in top_decls {
+        let mut id = raw_id;
+        while let Some(Decl::Annotated { decl, .. }) = ast.decl(id) {
+            id = *decl;
+        }
+        if let Some(Decl::Function {
+            name,
+            params,
+            ret_ty,
+            ..
+        }) = ast.decl(id)
+        {
+            let ret = ret_ty
+                .and_then(|tid| lower_ast_algebra_type(env, ast, tid, interner, &mut scratch));
+            let key = (*name, params.len());
+            if let Some(prev) = fn_rets.get(&key) {
+                if *prev != ret {
+                    fn_rets.insert(key, None);
+                }
+            } else {
+                fn_rets.insert(key, ret);
+            }
+        }
+    }
+    fn_rets
 }
 
 pub(super) fn check_binding_annotation(

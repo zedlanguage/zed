@@ -1,0 +1,4 @@
+@sanitizer
+escape(x: Utf8String) -> Utf8String with taint(#clean) = x;
+render(q: Utf8String with taint(#untrusted)) -> Utf8String with taint(#clean) = escape(q);
+main() -> Utf8String = render("x");

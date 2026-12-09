@@ -675,7 +675,7 @@ use_top(xs: [int], m: int -> int, c: int) = {
   local other_w = top_sim with reducer((+));
   local unk_l = xs::len;
   local unk_f = xs::frames;
-  local unk_o = xs::other;
+  local unk_o = xs::shape;
   for i in [1] { c*.bump(1) };
   local for_xs = for v in xs { v };
   local for_m = for v in m { v };

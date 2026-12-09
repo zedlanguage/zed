@@ -1,0 +1,2 @@
+f(x: f64) -> Utf8String = x::units;
+main() -> Utf8String = f(1.0);

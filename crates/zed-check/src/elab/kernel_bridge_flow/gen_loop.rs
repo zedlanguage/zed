@@ -118,6 +118,18 @@ pub(crate) fn try_emit_top_faceted_bind(
     ctx: &mut KernelLowerer<'_>,
     b: &KTopBind,
 ) -> Result<bool, ElabError> {
+    if let Some(zed_syntax::ast::Decl::Bind { ty: Some(tid), .. }) = ctx.ast.decl(b.decl_id)
+        && crate::facet_wire::is_facet_type(ctx.ast, *tid, ctx.interner)
+    {
+        if let Some(d) = ctx.resolved.decl_def(b.decl_id) {
+            let unit_t = ctx
+                .arena
+                .alloc_spanned(zed_kernel::Term::Lit(zed_kernel::Value::Unit), b.span);
+            ctx.preamble.push((def_sym(d), unit_t));
+            let _ = ctx.def_terms.insert(d, unit_t);
+        }
+        return Ok(true);
+    }
     let [BindTarget::Name(sym)] = b.targets.as_slice() else {
         return Ok(false);
     };

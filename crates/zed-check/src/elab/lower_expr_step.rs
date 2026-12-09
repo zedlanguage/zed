@@ -124,6 +124,7 @@ pub(crate) struct MatchBuildState {
 
 pub(crate) enum LowerStep {
     EnterExpr(ExprId),
+    UnitRw(crate::elab::lower_unit_rw::UnitRwStep),
     EvalArg(ArgSource),
     PopNonTail,
     FinishUnary {

@@ -1,0 +1,3 @@
+@cryptosafe
+spin(k: int with taint(#secret)) -> int = if false { { while k > 0; 1 } } else { 0 };
+main() -> int = spin(1);

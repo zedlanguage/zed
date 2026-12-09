@@ -292,10 +292,14 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
                 .then(|| ctx.interner.resolve(path[0]))
                 .flatten();
             match (head, args.as_slice()) {
-                (Some("Set"), [a0]) => {
+                (Some(kind @ ("Set" | "Range" | "Vec")), [a0]) => {
                     ctx.env.resolved_builtin_spans.insert(span);
-                    ctx.work
-                        .extend([LowerStep::FinishSet(span), LowerStep::Enter(a0.ty)]);
+                    let finish = match kind {
+                        "Set" => LowerStep::FinishSet(span),
+                        "Range" => LowerStep::FinishRangeType,
+                        _ => LowerStep::FinishArray,
+                    };
+                    ctx.work.extend([finish, LowerStep::Enter(a0.ty)]);
                 }
                 (Some("Map"), [k, v]) => {
                     ctx.env.resolved_builtin_spans.insert(span);
@@ -305,15 +309,10 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
                         LowerStep::Enter(k.ty),
                     ]);
                 }
-                (Some("Range"), [a0]) => {
+                (Some(q @ ("Fixed" | "UFixed" | "Quant")), _) => {
                     ctx.env.resolved_builtin_spans.insert(span);
-                    ctx.work
-                        .extend([LowerStep::FinishRangeType, LowerStep::Enter(a0.ty)]);
-                }
-                (Some("Vec"), [a0]) => {
-                    ctx.env.resolved_builtin_spans.insert(span);
-                    ctx.work
-                        .extend([LowerStep::FinishArray, LowerStep::Enter(a0.ty)]);
+                    let a = &ctx.env.arena;
+                    ctx.out.push(if q == "Quant" { a.f32_ty } else { a.rat_ty });
                 }
                 _ => lower_named_type(ctx, tid, path, span),
             }
@@ -485,7 +484,7 @@ fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span
         ctx.out.push(prim);
         return;
     }
-    let display = path
+    let display: String = path
         .iter()
         .map(|&s| ctx.interner.resolve(s).unwrap_or("?"))
         .collect::<Vec<_>>()

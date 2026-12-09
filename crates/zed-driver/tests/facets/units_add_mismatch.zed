@@ -1,0 +1,1 @@
+main() -> f64 = (10.0 with units("m")) + (5.0 with units("s"));

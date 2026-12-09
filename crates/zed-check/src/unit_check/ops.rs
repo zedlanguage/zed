@@ -103,7 +103,7 @@ pub fn check_unary_op(
         return Ok(out);
     }
     if arg.is_unitless() {
-        return check_unitless_unary(env, op, arg.numeric, span);
+        return check_unitless_unary(env, op, arg, span);
     }
     let u = arg.effective_unit();
     if u.is_point() {
@@ -131,9 +131,15 @@ pub fn check_unary_op(
 fn check_unitless_unary(
     env: &UnitCheckEnv,
     op: &UnaryUnitOp,
-    numeric: NumericKind,
+    arg: &QuantityType,
     span: Span,
 ) -> Result<QuantityType, Box<DiagDoc>> {
+    let numeric = arg.numeric;
+    if matches!(op, UnaryUnitOp::Neg)
+        && let Some(ConstNumericVal::Int(n)) = &arg.const_val
+    {
+        return Ok(QuantityType::unitless_const(ConstNumericVal::Int(n.neg())));
+    }
     if matches!(op, UnaryUnitOp::InvTrig) {
         let rad = Unit::axis(env.prelude_ids().radian, None);
         return Ok(QuantityType::strict(numeric, rad, UnitOrigin::Derived));

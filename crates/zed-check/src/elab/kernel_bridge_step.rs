@@ -56,6 +56,7 @@ pub(crate) enum KBlockItem {
 
 pub(crate) enum KStep {
     EnterExpr(ExprId),
+    UnitRw(crate::elab::lower_unit_rw::UnitRwStep),
     EnterKBlock {
         stmts: BlockStmtSlice,
         tail: Option<ExprId>,

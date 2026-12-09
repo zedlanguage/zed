@@ -780,6 +780,52 @@ matmul(a: [[f64]], b: [[f64]]) -> [[f64]] | #dimensionMismatch =
         }
     };
 
+local la_map_row_to_arr(row: Map(int, f64), cols: int, j: int, acc: [f64]) -> [f64] | #dimensionMismatch =
+    if j >= cols {
+        acc
+    } else {
+        match row[j] {
+            #notFound -> #dimensionMismatch,
+            v -> la_map_row_to_arr(row, cols, j + 1, acc.push(v)),
+        }
+    };
+
+local la_map_mat_to_arr(m: Map(int, Map(int, f64)), rows: int, cols: int, i: int, acc: [[f64]]) -> [[f64]] | #dimensionMismatch =
+    if i >= rows {
+        acc
+    } else {
+        match m[i] {
+            #notFound -> #dimensionMismatch,
+            r -> if r.len != cols {
+                #dimensionMismatch
+            } else {
+                match la_map_row_to_arr(r, cols, 0, []) {
+                    #dimensionMismatch -> #dimensionMismatch,
+                    row_arr -> la_map_mat_to_arr(m, rows, cols, i + 1, acc.push(row_arr)),
+                }
+            },
+        }
+    };
+
+matmul(a: Map(int, Map(int, f64)), b: Map(int, Map(int, f64))) -> [[f64]] | #dimensionMismatch =
+    if a.len == 0 || b.len == 0 {
+        #dimensionMismatch
+    } else {
+        match a[0] {
+            #notFound -> #dimensionMismatch,
+            a0 -> match b[0] {
+                #notFound -> #dimensionMismatch,
+                b0 -> match la_map_mat_to_arr(a, a.len, a0.len, 0, []) {
+                    #dimensionMismatch -> #dimensionMismatch,
+                    ma -> match la_map_mat_to_arr(b, b.len, b0.len, 0, []) {
+                        #dimensionMismatch -> #dimensionMismatch,
+                        mb -> matmul(ma, mb),
+                    },
+                },
+            },
+        }
+    };
+
 matmul(a: Diagonal, b: Diagonal) -> Diagonal | #dimensionMismatch =
     if a.diag.len != b.diag.len {
         #dimensionMismatch

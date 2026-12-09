@@ -1,0 +1,3 @@
+type AudioSample = Fixed(intBits: 1, fracBits: 15);
+add(a: AudioSample, b: AudioSample) -> AudioSample = a + b;
+main() -> int = 0;

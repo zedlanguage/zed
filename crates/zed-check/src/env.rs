@@ -87,6 +87,9 @@ pub struct TypedUnit {
     pub(crate) is_test_types: FastHashMap<ExprId, TypeId>,
     pub(crate) pat_is_types: FastHashMap<PatId, TypeId>,
     pub(crate) remaps: FastHashMap<ExprId, RemapPlan>,
+    pub(crate) unit_rewrites: FastHashMap<ExprId, crate::unit_rewrite::UnitRewrite>,
+    /// Accepted user facets, whose facts elaboration erases (`design/04-04 §2.2`).
+    pub(crate) user_facets: FastHashSet<SymId>,
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
     pub(crate) joins: JoinTable,
@@ -126,6 +129,10 @@ impl TypedUnit {
     #[must_use]
     pub fn remap_plan(&self, eid: ExprId) -> Option<&RemapPlan> {
         self.remaps.get(&eid)
+    }
+
+    pub(crate) fn unit_rewrite(&self, eid: ExprId) -> Option<&crate::unit_rewrite::UnitRewrite> {
+        self.unit_rewrites.get(&eid)
     }
 
     pub(crate) fn pat_guard_plan(&self, pid: PatId) -> Option<&PatGuardPlan> {
@@ -250,6 +257,8 @@ pub struct TypeEnv {
     pub(crate) struct_field_refined:
         FastHashMap<(DefId, SymId), crate::where_refine::ExtraRefinement>,
     pub(crate) bind_refined: FastHashMap<Span, crate::where_refine::ExtraRefinement>,
+    /// Declared element type `E` for each top-level `name: Facet(E, V) = ...`.
+    pub(crate) user_facet_elem_types: FastHashMap<SymId, TypeId>,
     pub(crate) arrow_shapes: crate::arrow_names::ArrowShapeTable,
     pub(crate) active_fn_def: Option<DefId>,
     /// `O(1)` lookup from `(name, span)` to resolver-allocated `Param`/`Local` `DefId`.
@@ -361,6 +370,7 @@ impl TypeEnv {
             fn_ret_refined: FastHashMap::default(),
             struct_field_refined: FastHashMap::default(),
             bind_refined: FastHashMap::default(),
+            user_facet_elem_types: FastHashMap::default(),
             arrow_shapes: crate::arrow_names::ArrowShapeTable::new(interner.intern("_")),
             active_fn_def: None,
             binder_defs: FastHashMap::default(),
@@ -466,6 +476,8 @@ impl TypeEnv {
             is_test_types: self.is_test_types,
             pat_is_types: self.pat_is_types,
             remaps: self.remaps.plans,
+            unit_rewrites: FastHashMap::default(),
+            user_facets: FastHashSet::default(),
             orders: self.orders,
             scans: self.scans,
             joins: self.joins,

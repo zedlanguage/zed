@@ -466,7 +466,7 @@ extra(n: int, xs: [int], tag: Utf8String) = {
     _ = 0;
     x' = x + 1;
   };
-  (sim.x, sim::other, rev, bag)
+  (sim.x, sim::shape, rev, bag)
 };
 "#;
     let (u_extra, i_ex) = lower_source(src_extra)?;

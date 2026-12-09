@@ -1,0 +1,5 @@
+sqlQuery(x: Utf8String) -> Utf8String = x;
+@sanitizer
+escape(x: [Utf8String]) -> Utf8String with taint(#clean) = "q";
+f(m: MainArgs) = sqlQuery(escape(m.stdin));
+main() -> int = 3;

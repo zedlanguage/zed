@@ -37,6 +37,7 @@ pub mod env;
 pub mod erased;
 pub mod error_bounds;
 pub mod facet;
+pub mod facet_wire;
 pub mod failure;
 mod failure_else;
 pub mod ffi;
@@ -56,6 +57,7 @@ mod infer_facet;
 pub mod infer_lit;
 mod infer_local_decl;
 mod infer_step;
+mod infer_unit_to;
 pub mod interp;
 pub mod interval_set;
 /// Fail-closed validation of `@intrinsic` and `@equivalent`-gated target intrinsic queries (`R9-04b`).
@@ -109,6 +111,7 @@ pub mod ufcs;
 mod ufcs_buckets;
 mod ufcs_coherence;
 pub mod unit_check;
+mod unit_rewrite;
 pub mod where_refine;
 pub mod witness;
 
@@ -194,14 +197,15 @@ pub use elab::{
 };
 pub use env::{FnSig, ParamSig, TypeEnv, TypedUnit};
 pub use facet::{
-    AttachmentResolution, AttachmentSite, CheckerStageProfile, E_FACET_CHECKER_STAGE,
-    E_FACET_DUPLICATE_CONFLICT, E_FACET_INVALID_TARGET, E_FACET_INVALID_WITHOUT,
-    E_FACET_LAW_VIOLATION, E_FACET_REDUCTION_NON_MONOTONE, ExportEntry, FacetLawKind,
-    FiniteFacetSpec, LawCounterexample, ProofGrade, ReductionReport, apply_reductions,
-    apply_type_change, apply_without_checked, attach_checked, attach_checked_with_validator,
-    check_extension_stage, evidence_licenses_rewrite, is_reduction_monotone,
-    validate_and_resolve_attachment, validate_export_repeatable_set, verify_facet_laws,
-    verify_reduction_laws,
+    AttachmentResolution, AttachmentSite, CheckerStageProfile, E_FACET_ARG_INVALID,
+    E_FACET_CHECKER_STAGE, E_FACET_DECL_INVALID, E_FACET_DUPLICATE_CONFLICT,
+    E_FACET_INVALID_TARGET, E_FACET_INVALID_WITHOUT, E_FACET_LAW_VIOLATION,
+    E_FACET_REDUCTION_NON_MONOTONE, E_FACET_UNCHECKABLE, E_FACET_UNKNOWN, ExportEntry,
+    FacetLawKind, FiniteFacetSpec, LawCounterexample, ProofGrade, ReductionReport,
+    apply_reductions, apply_type_change, apply_without_checked, attach_checked,
+    attach_checked_with_validator, check_extension_stage, evidence_licenses_rewrite,
+    is_reduction_monotone, validate_and_resolve_attachment, validate_export_repeatable_set,
+    verify_facet_laws, verify_reduction_laws,
 };
 pub use fix_check::{
     E_FIX_NON_MONOTONE, FixClassification, FixDomainKind, GenForceReason, IterationOrder,

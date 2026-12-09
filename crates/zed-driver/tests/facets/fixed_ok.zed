@@ -1,0 +1,4 @@
+type AudioSample = Fixed(intBits: 1, fracBits: 15);
+type Accum32 = Fixed(intBits: 9, fracBits: 23);
+mul(a: AudioSample, b: AudioSample) -> Accum32 = a * b;
+main() -> int = 0;

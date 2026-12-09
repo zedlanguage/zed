@@ -1,0 +1,2 @@
+f(x: int with units("B")) -> int with units("B") = x;
+main() -> int = f(1 with units("KiB"));

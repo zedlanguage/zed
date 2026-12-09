@@ -1,0 +1,5 @@
+f(x: int with units("bit")) -> int with units("bit") = x;
+g(y: int with units("B")) -> int with units("bit") = f(y);
+h(y: int with units("bit"), z: int with units("B")) -> bool = y < z;
+k(y: int with units("bit")) -> int with units("B") = y.to("B");
+main() -> int = if h(7 with units("bit"), 1 with units("B")) { (g(3 with units("B")) without units("bit")) * 100 + (k(9 with units("bit")) without units("B")) } else { 0 };

@@ -106,12 +106,25 @@ fn eval_expr_composite<D: DeadBranchOracle>(
         }
         | Expr::SafeField {
             receiver: inner, ..
-        }
-        | Expr::ReadFacet {
-            receiver: inner, ..
         } => {
             st.stack.push(FlowStep::FinishPassThrough(eid));
             st.stack.push(FlowStep::Eval(*inner));
+        }
+        Expr::ReadFacet {
+            receiver: inner,
+            facet,
+        } => {
+            if matches!(
+                ctx.interner.resolve(*facet),
+                Some("inexact" | "precision" | "units")
+            ) {
+                record_expr_val(table, eid, ValInfo::exact(false), &mut st.vals);
+                st.stack.push(FlowStep::Discard);
+                st.stack.push(FlowStep::Eval(*inner));
+            } else {
+                st.stack.push(FlowStep::FinishPassThrough(eid));
+                st.stack.push(FlowStep::Eval(*inner));
+            }
         }
         Expr::Range { start, end, .. } => {
             let count = 1 + usize::from(end.is_some());

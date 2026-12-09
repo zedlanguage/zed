@@ -407,7 +407,8 @@ impl<'a> KernelLowerer<'a> {
         let mut vals: Vec<TermId> = Vec::new();
         while let Some(step) = work.pop() {
             match step {
-                KStep::EnterExpr(eid) => self.enter_kexpr(eid, &mut work, &mut vals)?,
+                KStep::EnterExpr(eid) => self.enter_unit_rw(eid, &mut work, &mut vals)?,
+                KStep::UnitRw(s) => self.run_unit_rw(s, &mut work, &mut vals)?,
                 other => run_k_ctrl_step(self, other, &mut work, &mut vals)?,
             }
             drain_kgen_frames(self, frame_base, &mut work, &mut vals)?;
@@ -418,7 +419,7 @@ impl<'a> KernelLowerer<'a> {
         })
     }
 
-    fn enter_kexpr(
+    pub(crate) fn enter_kexpr(
         &mut self,
         eid: ExprId,
         work: &mut Vec<KStep>,

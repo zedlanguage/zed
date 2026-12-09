@@ -1,6 +1,5 @@
-//! Pass-1 unit header seeding, callable parameter/return binding, top-level
-//! target binding, and `PreSpecZir` -> `ResidualZir` elaboration helpers for
-//! `zed-stage`.
+//! Pass-1 unit header seeding, callable/top-level binding, and
+//! `PreSpecZir` -> `ResidualZir` elaboration helpers for `zed-stage`.
 
 use zed_check::arrow_names as an;
 use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
@@ -26,7 +25,7 @@ use zed_types::{TypeId, project_tuple_elem, without_atoms};
 use zed_zir::{ConstVal, FuncId};
 
 use crate::ast_walk::unwrap_decl_id;
-use crate::pipeline_pe::reject_top_wildcard_atom;
+use crate::pipeline_pe::{reject_top_wildcard_atom, try_settle_user_facet_decl};
 use crate::residual::{ResidualZir, build_residual_zir_with_limits_and_impure};
 use crate::stage_guard::emit_blocked_check_diag;
 use crate::unit_env_prune::build_pruned_ast_for_elab;
@@ -131,6 +130,7 @@ fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: Decl
         Decl::Signature { ty, .. } | Decl::Bind { ty: Some(ty), .. } => {
             let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
             env.set_def_type(def_id, lowered);
+            zed_check::facet_wire::register_user_facet_decl_type(env, inputs, id);
         }
         Decl::TypeAlias { ty, .. } => {
             let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
@@ -286,6 +286,10 @@ pub(crate) fn check_top_bind_decl(
     let diag_before = env.diags.len();
     let span = inputs.ast.decl_span(decl).unwrap_or_else(Span::synthetic);
     let expected = ty_ast.map(|t| lower_type(env, inputs.ast, inputs.resolved, inputs.interner, t));
+    let args = (targets, def, value, expected, span);
+    if let Some(out) = try_settle_user_facet_decl(env, inputs, barrier, ty_ast, args) {
+        return out;
+    }
     an::set_expected_bind_ast_shape(env, ty_ast, value);
     let mode = expected.map_or(CheckMode::Synth, CheckMode::Check);
     let out = check_expr_frontier(
@@ -488,10 +492,9 @@ pub(crate) fn elaborate_and_fold(
         interner,
         limits,
     )?;
-    let pre_spec_hash = Some(res.pre_spec_hash);
     Ok(ElabFoldOut {
+        pre_spec_hash: Some(res.pre_spec_hash),
         elaborated: Some(elab),
         residual: Some(res),
-        pre_spec_hash,
     })
 }

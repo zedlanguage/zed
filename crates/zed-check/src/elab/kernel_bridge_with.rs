@@ -31,10 +31,22 @@ pub(crate) fn enter_kmust_consume(
         return Ok(());
     }
     if let Some(zed_syntax::ast::Expr::WithFacet { base, facet, .. }) = ctx.ast.expr(eid)
-        && matches!(
+        && (matches!(
             ctx.interner.resolve(*facet),
-            Some("units" | "assumedUnits" | "names" | "order" | "taint" | "inexact")
-        )
+            Some(
+                "units"
+                    | "assumedUnits"
+                    | "names"
+                    | "order"
+                    | "taint"
+                    | "secret"
+                    | "inexact"
+                    | "precision"
+                    | "approx"
+                    | "layout"
+                    | "nonblocking"
+            )
+        ) || ctx.typed.user_facets.contains(facet))
     {
         work.push(KStep::EnterExpr(*base));
         return Ok(());

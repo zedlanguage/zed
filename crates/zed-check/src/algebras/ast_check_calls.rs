@@ -5,7 +5,7 @@
 use zed_diag::DiagDoc;
 use zed_domains::units::Unit;
 use zed_domains::{Bound, Interval};
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, CallArg, Expr, ExprId};
 
@@ -45,9 +45,17 @@ pub(super) fn is_recognized_algebra_fn(name: &str) -> bool {
 }
 
 impl ExprEvalCtx<'_> {
-    pub(super) fn finish_call(&mut self, eid: ExprId, name: &str, arg_count: usize, span: Span) {
+    pub(super) fn finish_call(
+        &mut self,
+        eid: ExprId,
+        callee_sym: Option<SymId>,
+        name: &str,
+        arg_count: usize,
+        span: Span,
+    ) {
         let start = self.vals.len().saturating_sub(arg_count);
         let args: Vec<Option<AstBindingType>> = self.vals.drain(start..).collect();
+        let shadowed = callee_sym.and_then(|s| self.fn_rets.get(&(s, args.len())).cloned());
         match name {
             "complex" | "quat" | "quat4" | "oct" | "oct8" => {
                 self.finish_ctor_call(eid, name, &args, span);
@@ -60,10 +68,16 @@ impl ExprEvalCtx<'_> {
                 self.finish_reassoc_call(eid, name, &args, span);
             }
             _ => {
-                if let Some(op) = ExactIntOp::from_name(name) {
+                if let Some(op) = ExactIntOp::from_name(name)
+                    && (args.len() == op.arity() || shadowed.is_none())
+                {
                     self.finish_exact_int_call(eid, op, &args, span);
-                } else if let Some(efn) = ElementaryFn::from_name(name) {
+                } else if let Some(efn) = ElementaryFn::from_name(name)
+                    && (args.len() == efn.arity() || shadowed.is_none())
+                {
                     self.finish_elem_call(eid, efn, &args, span);
+                } else if let Some(Some(ret)) = shadowed {
+                    self.push_resolved(eid, ret);
                 } else {
                     self.vals.push(None);
                 }

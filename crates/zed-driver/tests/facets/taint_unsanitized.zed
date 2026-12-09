@@ -1,0 +1,2 @@
+render(q: Utf8String with taint(#untrusted)) -> Utf8String with taint(#clean) = q;
+main() -> Utf8String = render("x");

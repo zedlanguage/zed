@@ -133,6 +133,7 @@ fn finalize_unit_effects(
         pruned_dead_exprs,
         resolved,
     );
+    zed_check::facet_wire::check_typed_unit_facets(typed, ast, decls, resolved, interner);
     let rec_effects = publish_rec_effects_from_typed(
         &parsed.arena,
         &parsed.top_decls,

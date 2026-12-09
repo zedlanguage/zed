@@ -92,8 +92,9 @@ pub(crate) fn enter_facet_expr(
 }
 
 /// Finishes `Step::FinishFacet`, consuming checked facet argument types and
-/// recording `base_ty` for `WithFacet`, runtime `Utf8String` views
-/// (`::u8`, `::codepoints`), or `any` for other static `ReadFacet` queries.
+/// recording `base_ty` for `WithFacet`, `Utf8String` for `::units`, runtime
+/// `Utf8String` views (`::u8`, `::codepoints`), or `any` for other static
+/// `ReadFacet` queries.
 pub(crate) fn finish_facet_expr(
     env: &mut TypeEnv,
     interner: &Interner,
@@ -108,6 +109,25 @@ pub(crate) fn finish_facet_expr(
     let base_ty = vals.pop().unwrap_or(env.arena.never);
     let res = if keep_base {
         base_ty
+    } else if facet.and_then(|s| interner.resolve(s)) == Some("units") {
+        // `x::units` is the static unit text of `x` (`design/04-04 §3`); the
+        // unit pass records its value.
+        env.arena.str_ty
+    } else if let Some(&elem_ty) = facet.and_then(|s| env.user_facet_elem_types.get(&s)) {
+        elem_ty
+    } else if facet.and_then(|s| interner.resolve(s)) == Some("inexact") {
+        env.arena.bool_ty
+    } else if facet.and_then(|s| interner.resolve(s)) == Some("precision") {
+        let tags: Vec<TypeId> = ["exact", "ieee", "approx", "quantized"]
+            .into_iter()
+            .filter_map(|n| interner.get(n))
+            .map(|s| env.arena.atom(s))
+            .collect();
+        if tags.len() == 4 {
+            env.arena.union(tags)
+        } else {
+            env.arena.any_atom
+        }
     } else if let Some(ty) = try_check_str_read_facet(env, interner, id, base_ty, facet) {
         ty
     } else {

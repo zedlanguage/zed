@@ -1,0 +1,2 @@
+speed(d: f64 with units("m"), t: f64 with units("s")) -> f64 with units("m/s") = d / t;
+main() -> f64 = speed(10.0 with units("m"), 5.0 with units("s"));

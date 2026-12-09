@@ -1,0 +1,1 @@
+main() -> bool = (7 with units("bit")) < (1 with units("B"));

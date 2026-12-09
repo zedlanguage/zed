@@ -1,0 +1,4 @@
+type Fp8Std = Quant(elem: #fp8_e4m3);
+type Fp8Cdna3 = Quant(elem: #fp8_e4m3fnuz);
+mix(a: Fp8Std, b: Fp8Cdna3) -> Fp8Std = a + b;
+main() -> int = 0;

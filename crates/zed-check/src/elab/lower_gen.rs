@@ -31,8 +31,8 @@ use zed_zir::{
 use self::lookback::{ActiveLoopCtx, try_enter_lookback_or_inline_call};
 use self::resume::resume_gen_frame;
 use crate::elab::block_elab::count_blocking_resolve_errors;
-use crate::elab::lower_expr::lower_unit_to_zir;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer};
+use crate::elab::lower_expr_with::lower_unit_to_zir;
 use crate::elab::lower_gen_body::LoopLowerState;
 use crate::elab::lower_gen_break::{
     ExternalFramesDemand, FramesDemandMode, UnitFramesDemand, analyze_unit_frames_demand,

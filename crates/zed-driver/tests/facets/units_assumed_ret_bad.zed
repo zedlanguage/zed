@@ -1,0 +1,2 @@
+f(x: f64 with units("m")) -> f64 with assumedUnits("s") = x;
+main() -> f64 = 0.0;

@@ -11,6 +11,8 @@
 
 #![forbid(unsafe_code)]
 
+mod common_taint;
+
 use std::error::Error;
 use std::fmt::Write as _;
 
@@ -58,14 +60,9 @@ fn run_taint(label: &str, src: &str, require_typed: bool) -> TaintTable {
             "`{label}` resolve errors: {:?}",
             resolved.errors
         );
-        assert!(
-            typed.diags.as_slice().is_empty(),
-            "`{label}` type diags: {:?}",
-            typed.diags
-        );
     }
     let cfg = sink_cfg();
-    analyze_unit_taint_with_config(
+    let table = analyze_unit_taint_with_config(
         &parsed.arena,
         &parsed.top_decls,
         &resolved,
@@ -73,7 +70,18 @@ fn run_taint(label: &str, src: &str, require_typed: bool) -> TaintTable {
         &typed.effects,
         &interner,
         &cfg,
-    )
+    );
+    if require_typed {
+        common_taint::assert_typed_diags_exact(
+            label,
+            (&parsed.arena, &parsed.top_decls),
+            &resolved,
+            &typed,
+            &interner,
+            &table,
+        );
+    }
+    table
 }
 
 fn count_code(t: &TaintTable, code: &str) -> usize {

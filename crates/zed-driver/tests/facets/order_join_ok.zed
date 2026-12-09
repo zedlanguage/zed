@@ -1,0 +1,2 @@
+zc(a: [int] with order(#asc), b: [int] with order(#asc)) -> int = a.zip(b).len() else #assertEmpty -> 0;
+main() -> int = zc([1, 2], [3, 4]);

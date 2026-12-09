@@ -184,6 +184,14 @@ pub enum UnitExpr {
     ReadUnits(UnitExprId),
     /// String interpolation `"${inner}"` (`§4.13`).
     Interpolate(UnitExprId),
+    /// An expression the unit IR does not model. Each part is checked in the
+    /// current scope and its quantity discarded; the node evaluates to `result`.
+    Opaque {
+        /// Quantity the node evaluates to.
+        result: QuantityType,
+        /// Sub-expressions checked in order.
+        parts: Vec<UnitExprId>,
+    },
 }
 
 /// Flat arena storing [`UnitExpr`] nodes and their source spans.

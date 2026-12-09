@@ -257,6 +257,11 @@ fn finish_scope_or_meta_step(
             st.vals.push(QuantityType::unitless(NumericKind::Int));
             Ok(())
         }
+        WorkItem::FinishOpaque { argc, result } => {
+            pop_n(&mut st.vals, argc);
+            st.vals.push(result);
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

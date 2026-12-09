@@ -1,0 +1,3 @@
+@cryptosafe
+lookup(tbl: [int], k: int with taint(#secret)) -> int = if false { tbl[k] else #outOfBounds -> 0 } else { 0 };
+main() -> int = lookup([1, 2, 3], 1);

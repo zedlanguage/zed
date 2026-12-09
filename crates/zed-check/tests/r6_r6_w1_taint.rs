@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+mod common_taint;
+
 use std::error::Error;
 
 use zed_check::taint::{
@@ -40,13 +42,8 @@ fn run_taint(label: &str, src: &str, cfg: Option<&TaintConfig>, require_typed: b
             "`{label}` resolve errors: {:?}",
             resolved.errors
         );
-        assert!(
-            typed.diags.as_slice().is_empty(),
-            "`{label}` type diagnostics: {:?}",
-            typed.diags
-        );
     }
-    match cfg {
+    let table = match cfg {
         Some(c) => analyze_unit_taint_with_config(
             &parsed.arena,
             &parsed.top_decls,
@@ -63,7 +60,18 @@ fn run_taint(label: &str, src: &str, cfg: Option<&TaintConfig>, require_typed: b
             &typed,
             &interner,
         ),
+    };
+    if require_typed {
+        common_taint::assert_typed_diags_exact(
+            label,
+            (&parsed.arena, &parsed.top_decls),
+            &resolved,
+            &typed,
+            &interner,
+            &table,
+        );
     }
+    table
 }
 
 fn count_code(table: &TaintTable, code: &str) -> usize {

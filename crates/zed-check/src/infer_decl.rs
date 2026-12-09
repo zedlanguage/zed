@@ -90,7 +90,9 @@ pub fn check_unit_with_config(
             &mut env, ast, top_decls, resolved, interner, source,
         );
     }
-    env.into_typed_unit()
+    let mut typed = env.into_typed_unit();
+    crate::facet_wire::check_typed_unit_facets(&mut typed, ast, top_decls, resolved, interner);
+    typed
 }
 
 fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: DeclId) {
@@ -157,6 +159,7 @@ fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_
                 env.set_def_type(def_id, lowered);
                 crate::arrow_names::sites::record_def_ast_shape(env, def_id, *ty);
             }
+            crate::facet_wire::register_user_facet_decl_type(env, inputs, decl_id);
         }
         _ => {}
     }
@@ -439,6 +442,14 @@ fn check_top_bind(
         let t = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
         (t, inputs.ast.type_span(tid).unwrap_or(span))
     });
+    // A user facet declaration is a compile-time value whose form
+    // `facet_wire::check_user_facets` checks; its value is never typed or run.
+    if let (Some(tid), Some((t, _))) = (ty_ast, ann)
+        && crate::facet_wire::is_facet_type(inputs.ast, tid, inputs.interner)
+    {
+        bind_targets_to_type(env, inputs, targets, t, None, span);
+        return;
+    }
     let ann_shape = ty_ast
         .and_then(|tid| env.arrow_shapes.ast_type_shapes.get(&tid).cloned())
         .filter(|s| !s.is_none());

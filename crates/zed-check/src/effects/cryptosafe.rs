@@ -8,9 +8,14 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "cryptosafe_leak.rs"]
+mod leak;
 #[path = "cryptosafe_width.rs"]
 mod width;
 
+pub(super) use self::leak::check_cryptosafe_secret_leaks;
+use self::leak::propagate_secret_defs;
+pub use self::leak::{E_CRYPTOSAFE_SECRET_INDEX, E_CRYPTOSAFE_SECRET_LOOP};
 pub use self::width::E_CRYPTOSAFE_UNBOUNDED_INT;
 pub(super) use self::width::check_cryptosafe_int_width;
 
@@ -392,42 +397,6 @@ fn push_non_block_flagged(
     push_non_block_children(expr, kids);
     for &k in kids.iter() {
         expr_work.push((k, in_cs));
-    }
-}
-
-fn propagate_secret_defs(ast: &AstArena, resolved: &ResolvedUnit, scan: &mut CryptoScan) {
-    let mut stack = Vec::new();
-    let mut visited_in_rhs = FastHashSet::default();
-    let mut seed_defs = Vec::new();
-    for &(def_id, rhs) in &scan.bind_rhss {
-        stack.clear();
-        visited_in_rhs.clear();
-        stack.push(rhs);
-        while let Some(eid) = stack.pop() {
-            if !visited_in_rhs.insert(eid) {
-                continue;
-            }
-            if scan.direct_secret_exprs.contains(&eid) {
-                seed_defs.push(def_id);
-            }
-            if let Some(Resolution::Single(used)) = resolved.expr_resolution(eid) {
-                scan.def_rev_deps.entry(*used).or_default().push(def_id);
-            }
-            push_non_lambda_children(ast, eid, &mut stack);
-        }
-    }
-    for d in seed_defs {
-        scan.secret_defs.insert(d);
-    }
-    let mut queue: Vec<DefId> = scan.secret_defs.iter().copied().collect();
-    while let Some(d) = queue.pop() {
-        if let Some(dependents) = scan.def_rev_deps.get(&d) {
-            for &dep in dependents {
-                if scan.secret_defs.insert(dep) {
-                    queue.push(dep);
-                }
-            }
-        }
     }
 }
 

@@ -199,6 +199,7 @@ impl ExprEvalCtx<'_> {
         if is_recognized_algebra_fn(&name) {
             self.work.push(EvalStep::FinishCall {
                 eid,
+                callee_sym: Some(method),
                 callee_name: name,
                 arg_count: total,
                 span,
@@ -228,6 +229,7 @@ impl ExprEvalCtx<'_> {
         if is_recognized_algebra_fn(&name) {
             self.work.push(EvalStep::FinishCall {
                 eid,
+                callee_sym: Some(op),
                 callee_name: name,
                 arg_count: 2,
                 span,

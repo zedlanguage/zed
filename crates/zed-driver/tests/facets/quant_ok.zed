@@ -1,0 +1,3 @@
+type Fp8 = Quant(elem: #fp8_e4m3);
+deq(a: Fp8, b: Fp8) -> f32 = f32(a) + f32(b);
+main() -> int = 0;

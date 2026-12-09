@@ -31,7 +31,7 @@ mod par_bool_diag;
 mod params;
 mod port_policy;
 mod pruned_writes;
-mod walk;
+pub(crate) mod walk;
 
 use std::ops::{BitOr, BitOrAssign};
 
@@ -44,7 +44,9 @@ use zed_syntax::ast::{AstArena, DeclId, ExprId};
 use crate::env::{TypeEnv, TypedUnit};
 use crate::ports::PortDirection;
 
-pub use self::cryptosafe::E_CRYPTOSAFE_UNBOUNDED_INT;
+pub use self::cryptosafe::{
+    E_CRYPTOSAFE_SECRET_INDEX, E_CRYPTOSAFE_SECRET_LOOP, E_CRYPTOSAFE_UNBOUNDED_INT,
+};
 pub use self::dead_branch::{DeadBranchEntry, DeadBranchReason, DeadBranchTable};
 pub use self::facts::{EffectFact, FactSummary};
 pub use self::idempotent::{
@@ -77,6 +79,7 @@ pub(crate) fn infer_unit_effects(
         interner,
     );
     cryptosafe::check_cryptosafe_int_width(env, ast, top_decls, resolved, interner);
+    cryptosafe::check_cryptosafe_secret_leaks(env, ast, top_decls, resolved, interner);
 }
 
 static PURE_IDEMPOTENT_SUMMARY: IdempotentWriteSummary = IdempotentWriteSummary::pure();

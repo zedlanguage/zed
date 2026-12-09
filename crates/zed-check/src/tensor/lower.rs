@@ -144,23 +144,27 @@ pub fn shape_to_morphism_type_id(
 ) -> TypeId {
     let mut cur = elem_ty;
     for axis in shape.axes.iter().rev() {
-        let key_ty = axis_domain_type_id(arena, &axis.extent);
-        cur = arena.bounded_morphism(key_ty, key_ty, cur, true);
+        let (guarantee, permission) = axis_domain_bounds(arena, &axis.extent);
+        cur = arena.bounded_morphism(guarantee, permission, cur, true);
     }
     cur
 }
 
-fn axis_domain_type_id(arena: &mut TypeArena, extent: &SizeExpr) -> TypeId {
+fn axis_domain_bounds(arena: &mut TypeArena, extent: &SizeExpr) -> (TypeId, TypeId) {
     match extent.as_const() {
-        Some(c) if c.is_zero() => arena.never,
+        Some(c) if c.is_zero() => (arena.never, arena.never),
         Some(c) if !c.is_negative() => {
             let hi = c.sub(&Int::one());
-            arena.int_interval(Interval::closed(
+            let dom = arena.int_interval(Interval::closed(
                 Bound::Finite(Int::zero()),
                 Bound::Finite(hi),
-            ))
+            ));
+            (dom, dom)
         }
-        _ => arena.int_interval(Interval::at_least(Int::zero())),
+        _ => (
+            arena.never,
+            arena.int_interval(Interval::at_least(Int::zero())),
+        ),
     }
 }
 

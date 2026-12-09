@@ -296,32 +296,81 @@ pub(super) fn parse_order_facet_args(
     args: &[CallArg],
     interner: &Interner,
 ) -> Option<OrderLevelFacet> {
+    if args.len() != 1 {
+        return None;
+    }
     let first = args.first()?.value?;
-    let raw = match ast.expr(first) {
-        Some(Expr::Atom(s) | Expr::Name(s)) => interner.resolve(*s)?,
-        Some(Expr::String(s)) => interner.resolve(*s)?.trim_matches('"'),
+    let (raw, is_string) = match ast.expr(first) {
+        Some(Expr::Atom(s) | Expr::Name(s)) => (interner.resolve(*s)?, false),
+        Some(Expr::String(s)) => (interner.resolve(*s)?.trim_matches('"'), true),
         _ => return None,
     };
     let key = raw.trim_start_matches('#');
-    Some(match key {
-        "asc" => OrderLevelFacet::Sequence(SeqOrderFact::Ordered(OrderRelation::stable_asc(
-            OrderKeyId::identity(),
+    match key {
+        "asc" => Some(OrderLevelFacet::Sequence(SeqOrderFact::Ordered(
+            OrderRelation::stable_asc(OrderKeyId::identity()),
         ))),
-        "desc" => OrderLevelFacet::Sequence(SeqOrderFact::Ordered(OrderRelation::stable_desc(
-            OrderKeyId::identity(),
+        "desc" => Some(OrderLevelFacet::Sequence(SeqOrderFact::Ordered(
+            OrderRelation::stable_desc(OrderKeyId::identity()),
         ))),
-        "strictAsc" => OrderLevelFacet::Sequence(SeqOrderFact::Ordered(OrderRelation::strict_asc(
-            OrderKeyId::identity(),
+        "strictAsc" => Some(OrderLevelFacet::Sequence(SeqOrderFact::Ordered(
+            OrderRelation::strict_asc(OrderKeyId::identity()),
         ))),
-        "strictDesc" => OrderLevelFacet::Sequence(SeqOrderFact::Ordered(
+        "strictDesc" => Some(OrderLevelFacet::Sequence(SeqOrderFact::Ordered(
             OrderRelation::strict_desc(OrderKeyId::identity()),
-        )),
-        "keypath" => OrderLevelFacet::PortMode(PortOrderMode::Keypath),
-        "wave" => OrderLevelFacet::PortMode(PortOrderMode::Wave),
-        "arrival" => OrderLevelFacet::PortMode(PortOrderMode::Arrival),
-        "unordered" => OrderLevelFacet::Unordered,
-        other => OrderLevelFacet::Named(other.to_owned()),
-    })
+        ))),
+        "keypath" => Some(OrderLevelFacet::PortMode(PortOrderMode::Keypath)),
+        "wave" => Some(OrderLevelFacet::PortMode(PortOrderMode::Wave)),
+        "arrival" => Some(OrderLevelFacet::PortMode(PortOrderMode::Arrival)),
+        "unordered" => Some(OrderLevelFacet::Unordered),
+        "insertion" | "declared" => Some(OrderLevelFacet::Named(key.to_owned())),
+        other if is_string && !other.is_empty() => Some(OrderLevelFacet::Named(other.to_owned())),
+        _ => None,
+    }
+}
+
+/// Audits every `with order(...)` type/value facet and `@order(...)` annotation
+/// in `ast`, rejecting unknown order atoms or malformed arguments (`O(|AST|)`).
+pub(super) fn validate_order_facet_args(
+    ast: &AstArena,
+    interner: &Interner,
+    diags: &mut Vec<DiagDoc>,
+) {
+    let mut check = |facet: zed_intern::SymId, args: &[CallArg], span: Span| {
+        if interner.resolve(facet) != Some("order") || args.is_empty() {
+            return;
+        }
+        if parse_order_facet_args(ast, args, interner).is_none() {
+            diags.push(DiagDoc::error(
+                crate::facet::E_FACET_ARG_INVALID,
+                span,
+                "invalid `order(...)` facet argument: expected `#asc`, `#desc`, `#strictAsc`, \
+                 `#strictDesc`, `#keypath`, `#wave`, `#arrival`, `#unordered`, `#insertion`, \
+                 `#declared`, or a named order string (`design/04-04 §5`)",
+            ));
+        }
+    };
+    for raw in 0..ast.type_count() {
+        let tid = AstTypeId(u32::try_from(raw).unwrap_or(u32::MAX));
+        for f in ast.type_facets(tid).unwrap_or_default() {
+            check(f.facet, &f.args, f.span);
+        }
+    }
+    for raw in 0..ast.expr_count() {
+        let eid = zed_syntax::ast::ExprId(u32::try_from(raw).unwrap_or(u32::MAX));
+        if let Some(Expr::WithFacet { facet, args, .. }) = ast.expr(eid) {
+            let span = ast.expr_span(eid).unwrap_or_else(Span::synthetic);
+            check(*facet, args, span);
+        }
+    }
+    for raw in 0..ast.decl_count() {
+        let did = zed_syntax::ast::DeclId(u32::try_from(raw).unwrap_or(u32::MAX));
+        if let Some(zed_syntax::ast::Decl::Annotated { annots, .. }) = ast.decl(did) {
+            for a in annots {
+                check(a.name, &a.args, a.span);
+            }
+        }
+    }
 }
 
 /// Iteratively extracts an explicit `with order(...)` facet from an AST type.

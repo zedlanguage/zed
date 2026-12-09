@@ -1,0 +1,2 @@
+f(x: f64 with assumedUnits("B")) -> f64 = x + 1.0;
+main() -> f64 = f(2.0);

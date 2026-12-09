@@ -32,6 +32,7 @@ pub use zed_domains::units_affine::{
     print_canonical_base_form,
 };
 
+pub(crate) use self::ast_bridge::extract_single_str_arg;
 pub use self::ast_bridge::{AstUnitCheckReport, check_ast_unit_annotations};
 pub use self::attach::{
     UnitDeclAnnotation, check_decl_unit_spec, check_with_units, check_without_units,

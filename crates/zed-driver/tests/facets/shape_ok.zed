@@ -1,0 +1,5 @@
+first(a: [f64; 2, 3]) -> [f64; 2, 3] = a;
+same(b: [f64; 2, 3]) -> [f64; 2, 3] = first(b);
+mm(a: [f64; n, m], b: [f64; m, k]) -> int = 0;
+pair(x: [f64; 2, 3], y: [f64; 3, 4]) -> int = mm(x, y);
+main() -> int = 0;

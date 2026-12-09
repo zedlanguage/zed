@@ -1,0 +1,2 @@
+f(x: int with imaginary(#ok)) -> int = x;
+main() -> int = f(1);
