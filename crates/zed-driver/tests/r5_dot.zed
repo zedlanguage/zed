@@ -1,0 +1,5 @@
+main(m: MainArgs) {
+    msg = m.args[1] else #outOfBounds -> "empty";
+    m.stdout <- msg;
+    m.stderr <- "diagnostic";
+}

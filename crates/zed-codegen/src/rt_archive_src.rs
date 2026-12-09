@@ -177,6 +177,12 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         34 => abi::zed_rt_str_lower as *const () as usize,
         35 => abi::zed_rt_str_upper as *const () as usize,
         36 => abi::zed_rt_str_trim as *const () as usize,
+        37 => abi::zed_rt_port_file_read as *const () as usize,
+        38 => abi::zed_rt_port_file_write as *const () as usize,
+        39 => abi::zed_rt_port_clock_now as *const () as usize,
+        40 => abi::zed_rt_port_clock_wall_ns as *const () as usize,
+        41 => abi::zed_rt_check_limits as *const () as usize,
+        42 => abi::zed_rt_ctx_new_with_limits as *const () as usize,
         _ => 0,
     }
 }
@@ -312,5 +318,26 @@ pub unsafe extern "C" fn zed_aot_run(
 ) -> i32 {
     // SAFETY: Forwarding Cranelift-generated `main(argc, argv)` arguments to `rt_cli::run_aot_entry`.
     unsafe { rt_cli::run_aot_entry(entry, stack_limit, caps_bits, output_mode, cli_spec, argc, argv) }
+}
+
+#[expect(unsafe_code, reason = "exporting C-ABI entrypoint for scalar-grant AOT programs")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_aot_run_scalar(
+    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    stack_limit: u32,
+    caps_bits: i32,
+    output_mode: i32,
+    cli_spec: *const rt_cli::AotCliSpec,
+    argc: i32,
+    argv: *const *const u8,
+) -> i32 {
+    // SAFETY: Generated main passes a null or live descriptor.
+    let spec = unsafe { cli_spec.as_ref() };
+    if spec.is_some_and(|spec| spec.reserved != 0) {
+        return 2;
+    }
+    let caps = rt_cli::scalar_port_caps(caps_bits);
+    // SAFETY: Generated main supplies the matching entry wrapper and valid C argv.
+    unsafe { rt_cli::run_aot_with_caps(entry, stack_limit, caps, output_mode, spec, argc, argv) }
 }
 "#;

@@ -359,7 +359,7 @@ pub fn replay_waves(
                     )
                 })?;
                 run_live_continuation(
-                    live,
+                    live.restrict_to(rep.caps()),
                     rep.monotonic_ns_unchecked(),
                     rep.current_wave(),
                     &waves[split_idx..],
@@ -391,6 +391,8 @@ pub fn verify_mock_four_way_parity(
     caps: PortCaps,
     host: MockPortHost,
 ) -> Result<MockParityReport, DriverError> {
+    let host = host.restrict_to(&caps);
+    let caps = host.caps().clone();
     let oracle_cfg = OracleConfig {
         port_caps: caps.clone(),
         ..OracleConfig::default()
@@ -424,6 +426,46 @@ pub fn verify_mock_four_way_parity(
     })
 }
 
+/// Records a compiled CLI entry on the supplied mock host and replays its exact
+/// stream against the other specialization tier with identical arguments.
+pub fn record_and_replay_cli(
+    unit: &crate::CompiledUnit,
+    args: &[&str],
+    config: &RunConfig,
+    host: MockPortHost,
+) -> Result<crate::ReplayOutput, DriverError> {
+    use crate::oracle_cli::run_jit_with_cli_args;
+    use crate::replay_host::{DroppingRecorder, DroppingReplayer};
+
+    let host = host.restrict_to(&config.port_caps);
+    let caps = host.caps().clone();
+    let (rec, rx) = DroppingRecorder::new(host);
+    let recorded = run_jit_with_cli_args(unit, config, args, Some(Box::new(rec)))?;
+    let log = rx.recv().map_err(crate::rt_err)?;
+    let decoded = ReplayLog::decode(&log.encode_v3())?;
+    let (rep, verdict) = DroppingReplayer::new(caps, decoded);
+    let other = RunConfig {
+        use_residual: !config.use_residual,
+        ..config.clone()
+    };
+    let replayed = run_jit_with_cli_args(unit, &other, args, Some(Box::new(rep)))?;
+    let verdict = verdict.recv().map_err(crate::rt_err)?;
+    if let Some(err) = verdict.error {
+        return Err(err.into());
+    }
+    assert_parity(
+        "compiled CLI replay",
+        &recorded.run.canonical,
+        &replayed.run.canonical,
+    )?;
+    Ok(crate::ReplayOutput {
+        run: replayed.run,
+        stdout: verdict.stdout,
+        stderr: verdict.stderr,
+        events_verified: verdict.events_consumed,
+    })
+}
+
 /// Verifies a compiled [`zed_zir::ZirModule`] with [`MockPortHost`] against offline replay
 /// and a standalone AOT ELF binary via [`verify_port_replay_with_host`].
 pub fn verify_mock_port_zir_parity(
@@ -435,5 +477,7 @@ pub fn verify_mock_port_zir_parity(
     caps: PortCaps,
     host: MockPortHost,
 ) -> Result<PortReplayReport, DriverError> {
+    let host = host.restrict_to(&caps);
+    let caps = host.caps().clone();
     verify_port_replay_with_host(tag, module, rc_plan, atoms, interner, caps, host)
 }

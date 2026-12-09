@@ -1,6 +1,4 @@
-//! Regression tests verifying AOT `emit_main_shim` fails closed with
-//! `CodegenError::UnencodableCaps` whenever `PortCaps` contains grants outside
-//! the 4-bit C-ABI mask (`stdin`, `stdout`, `stderr`, `clock`).
+//! Standalone executable grant encoding and fail-closed validation.
 
 #![forbid(unsafe_code)]
 
@@ -45,7 +43,7 @@ fn emit_with_caps(
 }
 
 #[test]
-fn aot_rejects_unencodable_port_caps_and_accepts_four_bit_caps() -> TestRes {
+fn aot_preserves_extended_grants_and_rejects_invalid_descriptors() -> TestRes {
     let src = "main() -> int = 42;\n";
     let mut sources = SourceMap::new();
     let fid = sources.add_file("caps_guard.zed".to_owned(), src.to_owned())?;
@@ -55,7 +53,7 @@ fn aot_rejects_unencodable_port_caps_and_accepts_four_bit_caps() -> TestRes {
     assert!(p.errors.is_empty() && !r.has_errors() && !t.has_errors());
     let elab = zed_check::elaborate_unit_checked(&p.arena, &p.top_decls, &r, &t, &interner)?;
 
-    let rejected = [
+    let accepted = [
         PortCaps {
             read_paths: BTreeSet::from(["/data".to_owned()]),
             ..stdio_caps()
@@ -69,7 +67,38 @@ fn aot_rejects_unencodable_port_caps_and_accepts_four_bit_caps() -> TestRes {
             ..stdio_caps()
         },
     ];
-    for caps in rejected {
+    for caps in accepted {
+        assert!(
+            !emit_with_caps(&elab, &sources, &interner, atoms, caps)?
+                .bytes
+                .is_empty()
+        );
+    }
+    for caps in [
+        PortCaps {
+            read_paths: BTreeSet::from(["../private".into()]),
+            ..stdio_caps()
+        },
+        PortCaps {
+            env_vars: BTreeSet::from(["A\0r/".into()]),
+            ..stdio_caps()
+        },
+        PortCaps {
+            write_paths: BTreeSet::from([String::new()]),
+            ..stdio_caps()
+        },
+        stdio_caps().allow_proc_spawn(zed_rt::port_proc::ProcGrant {
+            executable: "/bin/x\0y".into(),
+            allowed_env: BTreeSet::new(),
+        }),
+        stdio_caps().allow_proc_spawn(zed_rt::port_proc::ProcGrant {
+            executable: "/bin/x".into(),
+            allowed_env: BTreeSet::from(["ENV\0TAIL".into()]),
+        }),
+        PortCaps::deny_all().allow_net_connect(zed_rt::port_net::NetGrant::loopback_v4(
+            zed_rt::port_net::PortRange::any(),
+        )),
+    ] {
         let res = emit_with_caps(&elab, &sources, &interner, atoms, caps);
         assert_eq!(res.err(), Some(CodegenError::UnencodableCaps));
     }
@@ -80,5 +109,35 @@ fn aot_rejects_unencodable_port_caps_and_accepts_four_bit_caps() -> TestRes {
     };
     let ok_obj = emit_with_caps(&elab, &sources, &interner, atoms, ok_caps)?;
     assert!(!ok_obj.bytes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn archive_exports_the_complete_port_abi() -> TestRes {
+    let archive = zed_codegen::ensure_runtime_archive(&Default::default())?;
+    let nm = std::process::Command::new("nm")
+        .args(["--defined-only", "--extern-only"])
+        .arg(&archive.archive_path)
+        .output()?;
+    assert!(nm.status.success());
+    let symbols = String::from_utf8(nm.stdout)?;
+    let exports: BTreeSet<_> = symbols
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(2))
+        .collect();
+    for name in [
+        "zed_rt_port_stdin_read_line",
+        "zed_rt_port_stdout_write",
+        "zed_rt_port_stderr_write",
+        "zed_rt_port_file_read",
+        "zed_rt_port_file_write",
+        "zed_rt_port_clock_now",
+        "zed_rt_port_clock_wall_ns",
+        "zed_rt_port_clock_monotonic_ns",
+        "zed_rt_check_limits",
+        "zed_rt_ctx_new_with_limits",
+    ] {
+        assert!(exports.contains(name), "missing {name}");
+    }
     Ok(())
 }

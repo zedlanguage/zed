@@ -10,13 +10,14 @@
 //!   value crosses a parallel node/region/function, shared closure capture, or
 //!   inter-thread port channel boundary.
 
-use cranelift_codegen::ir::InstBuilder;
+use cranelift_codegen::ir::{InstBuilder, Value, condcodes::IntCC};
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_ds::DenseMap;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    ConstVal, NodeId, NodeKind, PrimOp, RcKind, RegionId, ShareError, ShareMode, SharePlan,
-    ShareRoots, ShareStats, ValueId, ValueOrigin, ZirModule, analyze_share, verify_share_plan,
+    ConstVal, NodeId, NodeKind, PrimOp, PromoteKind, RcKind, RegionId, ShareError, ShareMode,
+    SharePlan, ShareRoots, ShareStats, ValueId, ValueOrigin, ZirModule, analyze_share,
+    verify_share_plan,
 };
 
 use crate::CodegenError;
@@ -101,6 +102,7 @@ pub(crate) struct ShareLowerIndex {
     plan: SharePlan,
     stats: ShareStats,
     promote_before_node: FastHashMap<NodeId, Vec<ValueId>>,
+    port_payloads: FastHashSet<ValueId>,
     promote_at_region_exit: FastHashMap<RegionId, Vec<ValueId>>,
 }
 
@@ -133,7 +135,12 @@ impl ShareLowerIndex {
         let mut promote_before_node: FastHashMap<NodeId, Vec<ValueId>> = FastHashMap::default();
         let mut promote_at_region_exit: FastHashMap<RegionId, Vec<ValueId>> =
             FastHashMap::default();
+        let mut port_payloads = FastHashSet::default();
         for site in &plan.promote_to_atomic {
+            if site.kind == PromoteKind::PortChannelEscape {
+                port_payloads.insert(site.value);
+                continue;
+            }
             if let Some(nid) = site.node {
                 let entry = promote_before_node.entry(nid).or_default();
                 if !entry.contains(&site.value) {
@@ -149,6 +156,7 @@ impl ShareLowerIndex {
         Ok(Self {
             plan,
             stats,
+            port_payloads,
             promote_before_node,
             promote_at_region_exit,
         })
@@ -174,6 +182,7 @@ impl ShareLowerIndex {
         Self {
             plan,
             stats,
+            port_payloads: FastHashSet::default(),
             promote_before_node: FastHashMap::default(),
             promote_at_region_exit: FastHashMap::default(),
         }
@@ -219,12 +228,43 @@ impl ShareLowerIndex {
     }
 }
 
-/// Emits `zed_rt_promote_rc_atomic` for every [`PromoteSite`] attached to `nid`.
+/// Emits the unconditional promotions attached to `nid`.
 pub(crate) fn emit_node_promotions<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, nid: NodeId) {
     let Some(vids) = fl.mctx.share.promote_before_node.get(&nid).cloned() else {
         return;
     };
     emit_promote_vids(fl, &vids);
+}
+
+/// A synchronous host call borrows its operands. Only a successful push or sync
+/// needs its planned port escapes promoted before the caller releases them.
+pub(crate) fn emit_port_promotions<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    result_tag: Value,
+) {
+    let payloads: Vec<_> = inputs
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|v| fl.mctx.share.port_payloads.contains(v))
+        .collect();
+    if payloads.is_empty() {
+        return;
+    }
+    let promote = fl.builder.create_block();
+    let done = fl.builder.create_block();
+    let failed = fl
+        .builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, result_tag, zed_rt::tag::ATOM as i64);
+    fl.builder.ins().brif(failed, done, &[], promote, &[]);
+    fl.builder.switch_to_block(promote);
+    fl.builder.seal_block(promote);
+    emit_promote_vids(fl, &payloads);
+    fl.builder.ins().jump(done, &[]);
+    fl.builder.switch_to_block(done);
+    fl.builder.seal_block(done);
 }
 
 /// Emits `zed_rt_promote_rc_atomic` for region-exit outer-capture promotions.

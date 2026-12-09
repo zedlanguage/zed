@@ -5,6 +5,7 @@
 
 use zed_intern::Interner;
 use zed_kernel::{BuiltinAtoms, Commutes, MemoryPorts, PortHost, Value};
+use zed_rt::port_net::{NetGrant, PortRange};
 use zed_rt::{PortCaps, RtContext, RtPortHost};
 use zed_syntax::SyntaxMode;
 
@@ -160,19 +161,22 @@ fn oracle_cli_error_paths_unit_return_and_all_parity_mismatches() {
 
     // Unencodable AOT PortCaps exercises `emit_aot_for_unit?` error propagation in differential oracle.
     let unenc_cfg = OracleConfig {
-        port_caps: PortCaps::default().with_log(true),
+        port_caps: PortCaps::default()
+            .allow_net_connect(NetGrant::loopback_v4(PortRange::single(8080))),
         ..OracleConfig::default()
     };
-    assert!(
+    assert!(matches!(
         verify_cli_differential_with_mode(
             "unenc_caps_cli",
             "main(m: MainArgs) -> () { () }",
             &["prog"],
             &unenc_cfg,
             SyntaxMode::DotAssign,
-        )
-        .is_err()
-    );
+        ),
+        Err(DriverError::Codegen(
+            zed_codegen::CodegenError::UnencodableCaps
+        ))
+    ));
 
     // 2-arg `main(a, b)` takes the non-1-arg branch and exercises `call_entry_owned?` arity error.
     let two_arg = compile_source_with_mode(

@@ -105,19 +105,16 @@ pub const fn encode_port_caps(caps: &PortCaps) -> i32 {
     if caps.clock {
         bits |= 1 << 3;
     }
+    if caps.log {
+        bits |= 1 << 4;
+    }
     bits
 }
 
 /// Decodes a C-ABI capability bitmask produced by [`encode_port_caps`] back into [`PortCaps`].
 #[must_use]
 pub fn decode_port_caps(bits: i32) -> PortCaps {
-    PortCaps {
-        stdin: (bits & (1 << 0)) != 0,
-        stdout: (bits & (1 << 1)) != 0,
-        stderr: (bits & (1 << 2)) != 0,
-        clock: (bits & (1 << 3)) != 0,
-        ..PortCaps::default()
-    }
+    crate::rt_cli::scalar_port_caps(bits)
 }
 
 /// Byte-size breakdown of an emitted ELF relocatable `.o` or linked executable.

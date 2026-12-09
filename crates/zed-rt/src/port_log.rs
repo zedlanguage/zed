@@ -291,6 +291,10 @@ impl StructuredLogger {
         }
     }
 
+    pub(crate) fn restrict_log(&mut self, allow: bool) {
+        self.caps.log &= allow;
+    }
+
     /// Returns the active logging mode.
     #[must_use]
     pub const fn mode(&self) -> LogMode {

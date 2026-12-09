@@ -348,6 +348,11 @@ fn c_abi_ports_and_limits_round_trip() {
             Word::atom(builtin_atom::NOT_FOUND)
         );
         assert_eq!(zed_rt_port_file_write(ctx_ptr, p_out, read_w), Word::unit());
+        assert_eq!(zed_rt_port_file_read(ctx_ptr, Word::unit()), tm);
+        assert_eq!(zed_rt_port_file_write(ctx_ptr, p_out, Word::unit()), tm);
+        let outside = zed_rt_str_new(ctx_ptr, b"outside".as_ptr(), 7);
+        assert_eq!(zed_rt_port_file_write(ctx_ptr, outside, read_w), denied);
+        zed_rt_dec_rc(ctx_ptr, outside);
         let clk_pair = zed_rt_port_clock_now(ctx_ptr);
         assert_eq!(zed_rt_tuple_len(ctx_ptr, clk_pair), 2);
         assert_eq!(zed_rt_tuple_get(ctx_ptr, clk_pair, 0), Word::int(1_000));

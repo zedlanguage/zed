@@ -46,6 +46,42 @@ pub(crate) fn build_aot_cli_spec(
     })
 }
 
+fn encode_grant_table(caps: &zed_rt::PortCaps) -> Result<Vec<u8>, CodegenError> {
+    let mut bytes = Vec::new();
+    for (tag, names) in [
+        (b'r', &caps.read_paths),
+        (b'w', &caps.write_paths),
+        (b'e', &caps.env_vars),
+    ] {
+        for name in names {
+            bytes.push(tag);
+            append_grant_string(&mut bytes, name)?;
+        }
+    }
+    for grant in &caps.proc_spawn {
+        bytes.push(b'p');
+        append_grant_string(&mut bytes, &grant.executable)?;
+        for env in &grant.allowed_env {
+            append_grant_string(&mut bytes, env)?;
+        }
+        bytes.push(0);
+    }
+    let base = decode_port_caps(encode_port_caps(caps));
+    if crate::rt_cli::decode_grant_table(base, &bytes).as_ref() != Some(caps) {
+        return Err(CodegenError::UnencodableCaps);
+    }
+    Ok(bytes)
+}
+
+fn append_grant_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), CodegenError> {
+    if value.as_bytes().contains(&0) || value.is_empty() {
+        return Err(CodegenError::UnencodableCaps);
+    }
+    bytes.extend_from_slice(value.as_bytes());
+    bytes.push(0);
+    Ok(())
+}
+
 /// Emits exported C `main(argc: i32, argv: *const *const u8) -> i32` calling
 /// `zed_aot_run(entry, stack_limit, caps_bits, output_mode, cli_spec, argc, argv)`.
 pub(crate) fn emit_main_shim<M: Module>(
@@ -55,21 +91,38 @@ pub(crate) fn emit_main_shim<M: Module>(
     cli_spec: Option<AotCliSpec>,
     config: &AotConfig,
 ) -> Result<Option<FuncDebugInfo>, CodegenError> {
-    if decode_port_caps(encode_port_caps(&config.port_caps)) != config.port_caps {
-        return Err(CodegenError::UnencodableCaps);
-    }
-    let spec_did = if let Some(spec) = cli_spec {
+    let grants = encode_grant_table(&config.port_caps)?;
+    let spec_did = if cli_spec.is_some() || !grants.is_empty() {
+        let mut spec = cli_spec.unwrap_or(AotCliSpec {
+            entry_arity: 0,
+            param0_owned: 0,
+            args_sym: u32::MAX,
+            env_sym: u32::MAX,
+            stderr_sym: u32::MAX,
+            stdin_sym: u32::MAX,
+            stdout_sym: u32::MAX,
+            reserved: 0,
+        });
+        spec.reserved = u32::try_from(grants.len()).map_err(|_| CodegenError::UnencodableCaps)?;
+        let mut bytes = spec.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&grants);
         let did = obj_mod.declare_data("zed_aot_cli_spec", Linkage::Local, false, false)?;
         let mut desc = DataDescription::new();
         desc.set_align(8);
-        desc.define(spec.to_le_bytes().to_vec().into_boxed_slice());
+        desc.define(bytes.into_boxed_slice());
         obj_mod.define_data(did, &desc)?;
         Some(did)
     } else {
         None
     };
     let run_sig = aot_run_sig(obj_mod);
-    let run_id = obj_mod.declare_function("zed_aot_run", Linkage::Import, &run_sig)?;
+    // Keep the extended grant decoder out of executables with only scalar grants.
+    let runner = if grants.is_empty() {
+        "zed_aot_run_scalar"
+    } else {
+        "zed_aot_run"
+    };
+    let run_id = obj_mod.declare_function(runner, Linkage::Import, &run_sig)?;
 
     let main_sig = make_sig(obj_mod, &[types::I32, types::I64], &[types::I32]);
     let main_id = obj_mod.declare_function("main", Linkage::Export, &main_sig)?;

@@ -94,6 +94,17 @@ impl MockPortHost {
         }
     }
 
+    /// Intersects the host's existing grants with a caller's ceiling while preserving
+    /// files, clock state, pending log entries, and scripted responses.
+    #[must_use]
+    pub fn restrict_to(mut self, ceiling: &PortCaps) -> Self {
+        if &self.caps != ceiling {
+            self.caps = self.caps.intersect(ceiling);
+            self.logger.restrict_log(self.caps.log);
+        }
+        self
+    }
+
     /// Configures scripted `stdin` input lines split on `\n` (stripping trailing `\r`).
     #[must_use]
     pub fn with_stdin(mut self, input: &str) -> Self {

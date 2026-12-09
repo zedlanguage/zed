@@ -9,6 +9,7 @@ use zed_zir::{PortOp, ValueId};
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_share::emit_port_promotions;
 
 fn translate_port_word<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -37,15 +38,19 @@ pub fn emit_port_call<M: Module>(
     let at = fl.mctx.atoms;
     match op {
         PortOp::Read => {
-            if at.stdin_port != u32::MAX && port.0 != at.stdin_port && port.0 != at.stdio_port {
+            let sym = if at.clock_port != u32::MAX && port.0 == at.clock_port {
+                fl.mctx.rt.port_clock_now
+            } else if at.stdin_port == u32::MAX
+                || port.0 == at.stdin_port
+                || port.0 == at.stdio_port
+            {
+                fl.mctx.rt.port_stdin
+            } else {
                 return Err(CodegenError::Backend(format!(
                     "unsupported PortOp::Read target port {port:?}"
                 )));
-            }
-            let callee = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.port_stdin, fl.builder.func);
+            };
+            let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
             let call = fl.builder.ins().call(callee, &[fl.ctx_val]);
             let (raw0, raw1) = {
                 let r = fl.builder.inst_results(call);
@@ -79,6 +84,7 @@ pub fn emit_port_call<M: Module>(
                 let r = fl.builder.inst_results(call);
                 (r[0], r[1])
             };
+            emit_port_promotions(fl, inputs, r0);
             let dec_in = inputs.get(1).map_or(fl.mctx.rt.dec_rc_atomic, |&v| {
                 fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, v)
             });
@@ -108,13 +114,6 @@ fn emit_port_sync<M: Module>(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Vec<SsaVal> {
-    for &inp in inputs.iter().skip(1) {
-        let v = fl.val(inp);
-        let (wt, wp) = box_to_word(&mut fl.builder, v);
-        let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, inp);
-        let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-        fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
-    }
     let callee = fl
         .mctx
         .clif
@@ -124,6 +123,14 @@ fn emit_port_sync<M: Module>(
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
     };
+    emit_port_promotions(fl, inputs, raw0);
+    for &inp in inputs.iter().skip(1) {
+        let v = fl.val(inp);
+        let (wt, wp) = box_to_word(&mut fl.builder, v);
+        let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, inp);
+        let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+        fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
+    }
     let (r0, r1) = translate_port_word(fl, raw0, raw1);
     if outputs.len() <= 1 {
         emit_port_word_dec(fl, inputs, outputs, r0, r1);

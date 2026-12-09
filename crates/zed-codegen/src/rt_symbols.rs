@@ -50,6 +50,8 @@ pub struct RtSymbols {
     pub port_stdin: ClifFuncId,
     /// `zed_rt_port_clock_monotonic_ns(ctx) -> Word`
     pub port_clock: ClifFuncId,
+    /// Atomic wall and monotonic readings from a single host event.
+    pub port_clock_now: ClifFuncId,
     /// `zed_jit_tuple_new_owned(ctx, atoms, ptr, len) -> Word`
     pub tuple_new: ClifFuncId,
     /// `zed_jit_tuple_reuse_owned(ctx, atoms, old, ptr, len) -> Word`
@@ -297,6 +299,12 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         WORD,
     ),
     ("zed_rt_cpu_features_mask", &[], &[I64]),
+    ("zed_rt_port_file_read", &[I64, I64, I64], WORD),
+    ("zed_rt_port_file_write", &[I64, I64, I64, I64, I64], WORD),
+    ("zed_rt_port_clock_now", &[I64], WORD),
+    ("zed_rt_port_clock_wall_ns", &[I64], WORD),
+    ("zed_rt_check_limits", &[I64, I64], WORD),
+    ("zed_rt_ctx_new_with_limits", &[I64, I64, I64, I32], &[I64]),
 ];
 
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
@@ -335,6 +343,12 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_port_stderr_write,
         zed_rt_port_stdin_read_line,
         zed_rt_port_clock_monotonic_ns,
+        zed_rt_port_file_read,
+        zed_rt_port_file_write,
+        zed_rt_port_clock_now,
+        zed_rt_port_clock_wall_ns,
+        zed_rt_check_limits,
+        zed_rt_ctx_new_with_limits,
         zed_rt_par_bool_run,
         zed_rt_par_bool_combine_full_scan,
         zed_rt_ctx_is_cancelled,
@@ -427,6 +441,7 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         port_stderr: ids[14],
         port_stdin: ids[15],
         port_clock: ids[16],
+        port_clock_now: ids[64],
         tuple_new: ids[17],
         tuple_reuse: ids[18],
         tuple_get: ids[19],

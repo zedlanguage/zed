@@ -1,0 +1,6 @@
+main(m: MainArgs) -> () = {
+    local msg = m.args[1] else #outOfBounds -> "empty";
+    m::stdout <- msg;
+    m::stderr <- "diagnostic";
+    ()
+};
