@@ -200,65 +200,62 @@ fn build_scoped_cyclic_stream_plan(n: usize) -> StreamPlan {
 }
 
 fn build_multi_depth_disjoint_cycles_plan(n: usize) -> StreamPlan {
-    let depths = n.max(1);
-    let mut stages = Vec::with_capacity(1 + depths * 4);
-    let mut outputs = Vec::with_capacity(depths);
-    let mk = |id: u32, scope: u16, kind: StreamStageKind| StreamStage {
-        id: StreamStageId(id),
-        region_id: 0,
-        scope: WaveScopeDepth(scope),
-        order: OrderTag::Lex,
-        effect: StreamEffect::Pure,
-        kind,
+    use StreamStageKind::{EnterScope, LeaveScope, NestedFixFeedback, Source, StreamJoin};
+
+    const LEVELS: usize = 64;
+    let towers = n.div_ceil(LEVELS);
+    let mut stages = Vec::with_capacity(towers + 4 * n);
+    let mut outputs = Vec::with_capacity(towers);
+    let mut push = |depth, kind| {
+        let id = StreamStageId(stages.len() as u32);
+        stages.push(StreamStage {
+            id,
+            region_id: 0,
+            scope: WaveScopeDepth(depth),
+            order: OrderTag::Lex,
+            effect: StreamEffect::Pure,
+            kind,
+        });
+        id
     };
-    stages.push(mk(
-        0,
-        0,
-        StreamStageKind::Source {
-            source_id: 0,
-            initially_distinct: true,
-        },
-    ));
-    let mut prev_spine = StreamStageId(0);
-    for d in 1..=depths {
-        let base = stages.len() as u32;
-        let depth = d as u16;
-        let spine_id = StreamStageId(base);
-        let fb_id = StreamStageId(base + 1);
-        let join_id = StreamStageId(base + 2);
-        let leave_id = StreamStageId(base + 3);
-        stages.push(mk(
-            spine_id.0,
-            depth,
-            StreamStageKind::EnterScope {
-                input: prev_spine,
-                inner_scope: depth,
+    for start in (0..n).step_by(LEVELS) {
+        let height = (n - start).min(LEVELS) as u16;
+        let mut input = push(
+            0,
+            Source {
+                source_id: start as u32,
+                initially_distinct: true,
             },
-        ));
-        stages.push(mk(
-            fb_id.0,
-            depth,
-            StreamStageKind::NestedFixFeedback {
-                input: join_id,
-                step_inc: 1,
-            },
-        ));
-        stages.push(mk(
-            join_id.0,
-            depth,
-            StreamStageKind::StreamJoin {
-                left: spine_id,
-                right: fb_id,
-                one_sided_left_ephemeral: false,
-            },
-        ));
-        stages.push(mk(
-            leave_id.0,
-            depth - 1,
-            StreamStageKind::LeaveScope { input: join_id },
-        ));
-        prev_spine = spine_id;
-        outputs.push(leave_id);
+        );
+        for depth in 1..=height {
+            let enter = push(
+                depth,
+                EnterScope {
+                    input,
+                    inner_scope: depth,
+                },
+            );
+            // Feedback reads the join immediately following it, forming one cycle at this depth.
+            let feedback = push(
+                depth,
+                NestedFixFeedback {
+                    input: StreamStageId(enter.0 + 2),
+                    step_inc: 1,
+                },
+            );
+            input = push(
+                depth,
+                StreamJoin {
+                    left: enter,
+                    right: feedback,
+                    one_sided_left_ephemeral: false,
+                },
+            );
+        }
+        for depth in (0..height).rev() {
+            input = push(depth, LeaveScope { input });
+        }
+        outputs.push(input);
     }
     let plan = StreamPlan { stages, outputs };
     assert!(validate_stream_plan(&plan).is_ok());
@@ -357,16 +354,13 @@ fn ddg_zir_ir_hardware_pmu_scaling_suite() -> TestResult {
     )?;
 
     // 2. Scoped cyclic StreamPlan Δ(C) > 0 Tarjan validator (128 -> 1,024 blocks)
+    let validate = |plan: &StreamPlan| assert!(black_box(validate_stream_plan(plan)).is_ok());
     let r_stream = check_scaling(
         "ddg_scoped_cyclic_stream_tarjan_128_to_1024",
         128,
         3,
         build_scoped_cyclic_stream_plan,
-        |plan| {
-            let res = validate_stream_plan(plan);
-            assert!(res.is_ok());
-            black_box(res)
-        },
+        validate,
     )?;
     assert_report(
         &r_stream,
@@ -374,17 +368,13 @@ fn ddg_zir_ir_hardware_pmu_scaling_suite() -> TestResult {
         WorkExpectation::Linear { min_ratio: 5.0 },
     )?;
 
-    // 2b. Multi-depth disjoint cycles (128 -> 1,024 distinct depths, proving O(V+E) not O(D*V))
+    // 2b. Disjoint cycles (128 -> 1,024), with 2 -> 16 cycles at each depth in 1..=64.
     let r_multi_depth = check_scaling(
         "ddg_multi_depth_disjoint_cycles_tarjan_128_to_1024",
         128,
         3,
         build_multi_depth_disjoint_cycles_plan,
-        |plan| {
-            let res = validate_stream_plan(plan);
-            assert!(res.is_ok());
-            black_box(res)
-        },
+        validate,
     )?;
     assert_report(
         &r_multi_depth,

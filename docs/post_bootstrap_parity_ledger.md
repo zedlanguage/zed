@@ -11,11 +11,11 @@ Every Rust production file in the workspace is accounted for in **Section 5** be
 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
-| `PARITY_COMPLETE_R8_01` | 2247 | 807076 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
+| `PARITY_COMPLETE_R8_01` | 2249 | 807585 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
 | `POST_R8_SEALED_PORT_NOW` | 179 | 65573 | Sealed after `R8-01` (incl. `R6-R3..R5`, `R7-03b` & `R7-R1-W1`/`W4`) -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `POST_R8_INFLIGHT_PORT_NEXT` | 71 | 27141 | Tracked parallel `R9-00b`/`R9-02c` subsystems -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `HOST_ONLY_INFRA` | 43 | 16042 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
-| **Total Rust Production** | **2540** | **915832** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
+| **Total Rust Production** | **2542** | **916341** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
 
 Pure-Zed codebase footprint at `9cd3ca082`:
 - Repository `zed/**/*.zed`: **261 files** (**78931 LOC**) across `zed/{compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/`.
@@ -45,7 +45,7 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | `zed-syntax` | 110 | 39517 | 60 | 50 | 0 | 0 | `zed/compiler/syntax.zed`, `zed/bootstrap_full/compiler/{format,user_grammar}.zed` |
 | `zed-types` | 67 | 24176 | 67 | 0 | 0 | 0 | `zed/compiler/types.zed` |
 | `zed-verify` | 210 | 73295 | 210 | 0 | 0 | 0 | `zed/compiler/verify.zed`, `zed/verify/self_proofs.zed` |
-| `zed-zir` | 259 | 93398 | 259 | 0 | 0 | 0 | `zed/compiler/zir.zed` |
+| `zed-zir` | 261 | 93907 | 261 | 0 | 0 | 0 | `zed/compiler/zir.zed` |
 | `zedc` | 26 | 9335 | 0 | 0 | 0 | 26 | Host bootstrap CLI shim (superseded by `zed/compiler/zedc.zed`) |
 
 ### `R9-03/full-parallel-fixpoint` Zero-Gap Sign-Off (`9cd3ca082`)
@@ -2623,6 +2623,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/remap_codec.rs` | 479 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/remap_codec_tags.rs` | 196 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/remap_emit.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/remap_emit/sign.rs` | 234 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/remap_emit/sign_tests.rs` | 275 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/remap_hash.rs` | 272 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/remap_text.rs` | 485 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/reuse_loop.rs` | 459 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |

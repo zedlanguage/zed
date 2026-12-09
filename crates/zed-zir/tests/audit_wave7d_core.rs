@@ -1,6 +1,8 @@
-//! Multi-vendor cross-review regressions for `zed-zir` core structural invariants:
+//! Regression tests for `zed-zir` core structural invariants:
 //! signed-only machine-word RC classification, contification remap/keypath preservation,
 //! power-witness validation + iterative deep cert ops, and canonical `finite_set`/`Record` checks.
+
+#![forbid(unsafe_code)]
 
 use std::error::Error;
 
@@ -295,6 +297,14 @@ fn power_witness_validation_deep_cert_ops_and_canonical_finite_set_and_records()
     };
     assert!(even_cert.verify_structure());
     for (dom, expect_ok) in [
+        (DomainSummary::default(), false),
+        (
+            DomainSummary {
+                finite_set: Some(vec![Int::from(-2)]),
+                ..DomainSummary::default()
+            },
+            true,
+        ),
         (
             DomainSummary::from_interval(IntInterval::closed(Int::from(-5), Int::from(5))),
             false,
@@ -320,19 +330,25 @@ fn power_witness_validation_deep_cert_ops_and_canonical_finite_set_and_records()
             sp,
         )?;
         let kf = emit_id_lam(&mut b, r, int_f.clone().with_domain(dom))?;
-        let (nid, _) = b.emit_prim(r, PrimOp::Reindex, &[ps[0], kf], int_f, sp)?;
-        let res = b.attach_remap(NodeRemapInfo {
-            node: nid,
-            op: ZirRemapOp::Reindex {
-                move_kind: RemapMoveKind::Repack,
-                has_val_fn: false,
-            },
-            cert: Some(even_cert.clone()),
-            lineage: LineageTransform::Preserve,
-            empty_level_policy: EmptyLevelPolicy::DropExplicit,
-            may_collide: false,
-        });
-        assert_eq!(res.is_ok(), expect_ok);
+        let mut product = id_cert();
+        product.entry = ZirCatalogEntry::ComponentProduct;
+        product.detail = ZirWitnessDetail::ComponentProduct { groups: 1 };
+        product.sub_witnesses.push(even_cert.clone());
+        for cert in [even_cert.clone(), product] {
+            let (nid, _) = b.emit_prim(r, PrimOp::Reindex, &[ps[0], kf], int_f.clone(), sp)?;
+            let info = NodeRemapInfo {
+                node: nid,
+                op: ZirRemapOp::Reindex {
+                    move_kind: RemapMoveKind::Repack,
+                    has_val_fn: false,
+                },
+                cert: Some(cert),
+                lineage: LineageTransform::Preserve,
+                empty_level_policy: EmptyLevelPolicy::DropExplicit,
+                may_collide: false,
+            };
+            assert_eq!(b.attach_remap(info).is_ok(), expect_ok);
+        }
     }
 
     // 10,000-deep nested cert exercises iterative Clone, PartialEq, verify_structure, and Drop.
@@ -412,4 +428,67 @@ fn power_witness_validation_deep_cert_ops_and_canonical_finite_set_and_records()
         ));
     }
     Ok(())
+}
+
+#[test]
+fn even_power_needs_a_domain_on_the_lambda_parameter() -> TestRes {
+    let mut interner = Interner::new();
+    let span = Span::synthetic();
+    let int = EdgeFact::typed(ZirType::Int);
+    let fn_ty = ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Int],
+    };
+    let mut builder = ModuleBuilder::new();
+    let (_, body, params) = builder.begin_function(
+        interner.intern("pow"),
+        &[
+            ParamSpec::new(int.clone()),
+            ParamSpec::new(EdgeFact::typed(fn_ty)),
+        ],
+        true,
+        span,
+    )?;
+    let lambda = emit_id_lam(&mut builder, body, int.clone())?;
+    for key_fn in [params[1], lambda] {
+        let (node, _) = builder.emit_prim(
+            body,
+            PrimOp::Reindex,
+            &[params[0], key_fn],
+            int.clone(),
+            span,
+        )?;
+        let mut power = id_cert();
+        power.entry = ZirCatalogEntry::StrictMonotone;
+        power.invertibility = ZirEdgeInvertibility::Injective;
+        power.detail = ZirWitnessDetail::MonotonePower { exp: 2 };
+        let info = NodeRemapInfo {
+            node,
+            op: ZirRemapOp::Reindex {
+                move_kind: RemapMoveKind::Repack,
+                has_val_fn: false,
+            },
+            cert: Some(power),
+            lineage: LineageTransform::Preserve,
+            empty_level_policy: EmptyLevelPolicy::DropExplicit,
+            may_collide: false,
+        };
+        assert!(matches!(
+            builder.attach_remap(info),
+            Err(ZirError::InvalidRemap { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn component_product_requires_a_child_per_group() {
+    let mut product = id_cert();
+    product.entry = ZirCatalogEntry::ComponentProduct;
+    product.detail = ZirWitnessDetail::ComponentProduct { groups: 1 };
+    assert!(!product.verify_structure());
+    product.sub_witnesses.push(id_cert());
+    assert!(product.verify_structure());
+    product.sub_witnesses.push(id_cert());
+    assert!(!product.verify_structure());
 }

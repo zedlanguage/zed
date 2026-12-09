@@ -61,7 +61,7 @@ impl PoolState {
         let injector_cap = config
             .max_unfolding_depth
             .saturating_mul(config.worker_count)
-            .max(64);
+            .clamp(64, 4096);
         Arc::new(Self {
             clock: Arc::new(SharedClock::new(config.mode)),
             config,

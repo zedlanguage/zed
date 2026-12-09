@@ -8,13 +8,23 @@ use crate::stream_ir::{
 };
 use crate::stream_ir_cycles::{is_positive_delay_stage, validate_stream_cycles};
 
+// The cyclic validator peels at most one SCC layer per wave scope.
+const MAX_WAVE_SCOPE_DEPTH: u16 = 64;
+
 /// Validates structural well-formedness, dense stage numbering, `EnterScope`/`LeaveScope`
 /// wave-scope stack alignment, join/semijoin scope matching, operator parameter invariants,
-/// effect barrier legality, and `O(V + E)` directed cycle positivity (`Δ(C) > 0`).
+/// nesting through wave depth 64, effect barrier legality, and `O(V + E)` directed cycle positivity (`Δ(C) > 0`).
 pub fn validate_stream_plan(plan: &StreamPlan) -> Result<(), StreamIrError> {
     let n = plan.stages.len();
     let mut has_back_edge = false;
     for (idx, stage) in plan.stages.iter().enumerate() {
+        // Top-down SCC peeling revisits each edge at most once per scope level.
+        if stage.scope.0 > MAX_WAVE_SCOPE_DEPTH {
+            return Err(StreamIrError::InvalidStageConfig {
+                stage: stage.id.0,
+                reason: "wave scope depth exceeds 64",
+            });
+        }
         if stage.id.index() != idx {
             return Err(StreamIrError::StageIdMismatch {
                 index: idx,
@@ -116,7 +126,7 @@ fn validate_stage_kind(stage: &StreamStage, stages: &[StreamStage]) -> Result<()
     let sid = stage.id.0;
     match &stage.kind {
         StreamStageKind::Map { op, .. } | StreamStageKind::FlatMap { op, .. } => {
-            validate_map_op_and_effect(sid, *op, stage.effect.is_impure())?;
+            validate_map_op_and_effect(sid, *op, stage.effect)?;
         }
         StreamStageKind::Delay { depth, .. } if *depth == 0 => {
             return Err(StreamIrError::InvalidStageConfig {
@@ -209,7 +219,7 @@ fn validate_arrangement_stage(
 fn validate_map_op_and_effect(
     stage: u32,
     op: StreamMapOp,
-    is_impure: bool,
+    effect: StreamEffect,
 ) -> Result<(), StreamIrError> {
     if let StreamMapOp::KeyMod { modulus } = op
         && modulus <= 0
@@ -219,10 +229,12 @@ fn validate_map_op_and_effect(
             reason: "KeyMod modulus must be >= 1",
         });
     }
-    if matches!(op, StreamMapOp::ExternalPort { .. }) && !is_impure {
+    if let StreamMapOp::ExternalPort { port_id } = op
+        && effect != (StreamEffect::Impure { port_id })
+    {
         return Err(StreamIrError::InvalidStageConfig {
             stage,
-            reason: "ExternalPort map requires StreamEffect::Impure",
+            reason: "ExternalPort map requires a matching impure port ID",
         });
     }
     Ok(())
@@ -255,7 +267,7 @@ fn validate_fused_stage(
             });
         }
         if let FusedChainStep::Map { op, .. } = step {
-            validate_map_op_and_effect(sid, *op, false)?;
+            validate_map_op_and_effect(sid, *op, StreamEffect::Pure)?;
         }
         if step.effect().may_fail() {
             if active_may_fail.is_some() {

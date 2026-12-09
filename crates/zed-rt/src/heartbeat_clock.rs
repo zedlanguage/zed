@@ -5,14 +5,16 @@
 //! belongs strictly to its [`HeartbeatScheduler`](crate::HeartbeatScheduler)
 //! instance.
 
+#![forbid(unsafe_code)]
+
 use std::cell::Cell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::heartbeat_deque::{DequeError, MIN_DEQUE_CAPACITY};
+use crate::heartbeat_deque::{DequeError, validate_capacity};
 
 /// Hard upper bound on worker threads per [`HeartbeatScheduler`](crate::HeartbeatScheduler).
 pub const MAX_HEARTBEAT_WORKERS: usize = 256;
@@ -133,19 +135,10 @@ impl HeartbeatConfig {
                 reason: "worker_count must be in 1..=256",
             });
         }
-        if self.initial_deque_capacity < MIN_DEQUE_CAPACITY
-            || !self.initial_deque_capacity.is_power_of_two()
-            || !self.max_deque_capacity.is_power_of_two()
-            || self.initial_deque_capacity > self.max_deque_capacity
-        {
-            return Err(HeartbeatError::Deque(DequeError::InvalidCapacity {
-                initial: self.initial_deque_capacity,
-                max: self.max_deque_capacity,
-            }));
-        }
-        if self.max_unfolding_depth == 0 {
+        validate_capacity(self.initial_deque_capacity, self.max_deque_capacity)?;
+        if !(1..=65_536).contains(&self.max_unfolding_depth) {
             return Err(HeartbeatError::InvalidConfig {
-                reason: "max_unfolding_depth must be >= 1",
+                reason: "max_unfolding_depth must be in 1..=65536",
             });
         }
         match self.mode {
@@ -254,6 +247,12 @@ impl AtomicHeartbeatStats {
     }
 }
 
+fn saturating_add(counter: &AtomicU64, value: u64) {
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        Some(n.saturating_add(value))
+    });
+}
+
 /// Shared instance-scoped manual/mock heartbeat clock state (zero process globals).
 pub(crate) struct SharedClock {
     /// Remaining promotion credits granted by manual pulses or mock time advance.
@@ -263,9 +262,9 @@ pub(crate) struct SharedClock {
     /// Mock clock elapsed nanoseconds (for `advance_by`).
     mock_elapsed_ns: AtomicU64,
     /// Mock clock remainder nanoseconds below one `interval`.
-    mock_rem_ns: AtomicU64,
+    mock_rem_ns: Mutex<u128>,
     /// Interval in nanoseconds for [`HeartbeatMode::Manual`].
-    manual_interval_ns: u64,
+    manual_interval_ns: u128,
     /// Shared tick counter used by external `Scheduler::join` calls.
     external_ticks: AtomicU64,
     /// Reference epoch for external `Scheduler::join` calls in `Timed` mode.
@@ -278,9 +277,7 @@ impl SharedClock {
     pub(crate) fn new(mode: HeartbeatMode) -> Self {
         let manual_interval_ns = match mode {
             HeartbeatMode::Manual { interval } | HeartbeatMode::Timed { interval, .. } => {
-                u64::try_from(interval.as_nanos())
-                    .unwrap_or(u64::MAX)
-                    .max(1)
+                interval.as_nanos().max(1)
             }
             HeartbeatMode::DeterministicTicks { .. } => 1,
         };
@@ -288,7 +285,7 @@ impl SharedClock {
             credits: AtomicU64::new(0),
             pulses_emitted: AtomicU64::new(0),
             mock_elapsed_ns: AtomicU64::new(0),
-            mock_rem_ns: AtomicU64::new(0),
+            mock_rem_ns: Mutex::new(0),
             manual_interval_ns,
             external_ticks: AtomicU64::new(0),
             start: Instant::now(),
@@ -353,40 +350,30 @@ impl HeartbeatClockHandle {
         if count == 0 {
             return;
         }
-        self.shared.credits.fetch_add(count, Ordering::Release);
-        self.shared
-            .pulses_emitted
-            .fetch_add(count, Ordering::Relaxed);
+        saturating_add(&self.shared.credits, count);
+        saturating_add(&self.shared.pulses_emitted, count);
     }
 
     /// Advances the deterministic mock clock by `delta`, emitting one pulse for
     /// each complete configured `interval` crossed.
     ///
-    /// Returns the number of new pulses emitted by this advance.
+    /// Returns the number of new pulses, saturating counters at `u64::MAX`.
     pub fn advance_by(&self, delta: Duration) -> u64 {
-        let add_ns = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
-        self.shared
-            .mock_elapsed_ns
-            .fetch_add(add_ns, Ordering::Relaxed);
-        let interval = self.shared.manual_interval_ns;
-        let mut cur_rem = self.shared.mock_rem_ns.load(Ordering::Relaxed);
-        loop {
-            let total = cur_rem.saturating_add(add_ns);
-            let pulses = total / interval;
-            let next_rem = total % interval;
-            match self.shared.mock_rem_ns.compare_exchange_weak(
-                cur_rem,
-                next_rem,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    self.pulse_n(pulses);
-                    return pulses;
-                }
-                Err(actual) => cur_rem = actual,
-            }
-        }
+        let delta_ns = delta.as_nanos();
+        let mut rem = self
+            .shared
+            .mock_rem_ns
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let total = *rem + delta_ns;
+        let pulses = u64::try_from(total / self.shared.manual_interval_ns).unwrap_or(u64::MAX);
+        *rem = total % self.shared.manual_interval_ns;
+        saturating_add(
+            &self.shared.mock_elapsed_ns,
+            u64::try_from(delta_ns).unwrap_or(u64::MAX),
+        );
+        self.pulse_n(pulses);
+        pulses
     }
 
     /// Returns total pulses emitted via [`Self::pulse`], [`Self::pulse_n`], or
@@ -402,7 +389,7 @@ impl HeartbeatClockHandle {
         self.shared.credits.load(Ordering::Acquire)
     }
 
-    /// Returns cumulative mock time advanced via [`Self::advance_by`].
+    /// Returns cumulative mock time, saturated at `u64::MAX` nanoseconds.
     #[must_use]
     pub fn mock_elapsed(&self) -> Duration {
         Duration::from_nanos(self.shared.mock_elapsed_ns.load(Ordering::Relaxed))

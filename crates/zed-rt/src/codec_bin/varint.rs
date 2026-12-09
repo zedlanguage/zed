@@ -101,6 +101,7 @@ fn decode_uleb128_layer(
 pub struct VarintDecoder {
     acc: u64,
     byte_idx: usize,
+    start: u64,
     consumed: u64,
     failed: bool,
 }
@@ -119,6 +120,7 @@ impl VarintDecoder {
             acc: 0,
             byte_idx: 0,
             consumed: base_offset,
+            start: base_offset,
             failed: false,
         }
     }
@@ -138,6 +140,9 @@ impl VarintDecoder {
         }
         for &byte in chunk {
             let byte_at = self.consumed;
+            if self.byte_idx == 0 {
+                self.start = byte_at;
+            }
             self.consumed = self.consumed.saturating_add(1);
             if self.byte_idx == MAX_VARINT_BYTES - 1 && byte > 1 {
                 self.failed = true;
@@ -157,8 +162,7 @@ impl VarintDecoder {
             }
             self.acc |= u64::from(byte & 0x7f) << (self.byte_idx * 7);
             if (byte & 0x80) == 0 {
-                let start = byte_at.saturating_sub(self.byte_idx as u64);
-                out.push((start, self.acc));
+                out.push((self.start, self.acc));
                 self.acc = 0;
                 self.byte_idx = 0;
             } else {

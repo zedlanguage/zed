@@ -276,6 +276,8 @@ impl RtHeap {
         self.stats.live_bytes = self.stats.live_bytes.saturating_sub(bytes as u64);
     }
 
+    /// Callers establish allocation liveness through an owner, a borrow, or the raw ABI contract.
+    /// The refcount check below inspects the state of that live allocation.
     pub(crate) fn live_ptr_and_header(
         &self,
         word: Word,

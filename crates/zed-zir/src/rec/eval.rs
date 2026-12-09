@@ -5,7 +5,9 @@
 //! work/result stack engine so arbitrarily deep recursive trees (e.g. 100,000+
 //! depth) build, evaluate, and drop in `O(1)` native call stack space.
 
-use zed_hash::FastHashMap;
+#![forbid(unsafe_code)]
+
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 
 use super::{EulerSlotKind, EulerTourPlan, EulerVariantSpec, RecZirError, validate_euler_plan};
@@ -68,20 +70,42 @@ impl EulerTreeArena {
         }
     }
 
-    /// Allocates one node and returns its [`EulerNodeId`].
+    /// Allocates a node with previously allocated children. Returns the reserved
+    /// invalid ID `u32::MAX` on error, following the flat arena convention.
+    /// Use [`Self::try_alloc`] to inspect the error.
     pub fn alloc(
         &mut self,
         member_idx: u32,
         tag: SymId,
         fields: Vec<EulerFieldVal>,
     ) -> EulerNodeId {
-        let id = EulerNodeId(u32::try_from(self.nodes.len()).unwrap_or(u32::MAX));
+        self.try_alloc(member_idx, tag, fields)
+            .unwrap_or(EulerNodeId(u32::MAX))
+    }
+
+    /// Allocates a node after checking its child handles and the remaining ID space.
+    pub fn try_alloc(
+        &mut self,
+        member_idx: u32,
+        tag: SymId,
+        fields: Vec<EulerFieldVal>,
+    ) -> Result<EulerNodeId, RecZirError> {
+        let id = u32::try_from(self.nodes.len())
+            .ok()
+            .filter(|id| *id < u32::MAX)
+            .ok_or(RecZirError::EvalMismatch("tree node ID space exhausted"))?;
+        if fields
+            .iter()
+            .any(|field| matches!(field, EulerFieldVal::Child(child) if child.0 >= id))
+        {
+            return Err(RecZirError::EvalMismatch("tree child must already exist"));
+        }
         self.nodes.push(EulerTreeNode {
             member_idx,
             tag,
             fields,
         });
-        id
+        Ok(EulerNodeId(id))
     }
 
     /// Borrows a node by handle.
@@ -218,7 +242,7 @@ fn eval_euler_map_dyn(
                 }
             }
         }
-        Ok(out.alloc(node.member_idx, node.tag, new_fields))
+        out.try_alloc(node.member_idx, node.tag, new_fields)
     })?;
     Ok((out, new_root))
 }
@@ -279,6 +303,7 @@ fn run_euler_tour<R>(
     validate_euler_plan(plan)?;
     let tag_tables = build_tag_tables(plan);
     let mut work: Vec<EvalFrame> = vec![EvalFrame::Enter(root)];
+    let mut seen = FastHashSet::default();
     let mut res: Vec<R> = Vec::new();
     let mut stats = EulerEvalStats {
         nodes_visited: 0,
@@ -292,6 +317,9 @@ fn run_euler_tour<R>(
                 let node = arena
                     .get(nid)
                     .ok_or(RecZirError::EvalMismatch("node handle out of bounds"))?;
+                if !seen.insert(nid) {
+                    return Err(RecZirError::EvalMismatch("tree contains a shared child"));
+                }
                 let (variant_idx, variant) = lookup_variant(plan, &tag_tables, node)?;
                 let child_count = variant.recursive_child_count();
                 work.push(EvalFrame::Exit {

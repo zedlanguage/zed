@@ -116,20 +116,17 @@ fn certify_affine_leaves(leaves: &[FlatLeaf]) -> ZirInjectivityCert {
     if active.is_empty() {
         return build_cert(ZirCatalogEntry::Identity, ZirWitnessDetail::Identity);
     }
-    if active.len() == 1 {
-        if let Some(d) = active[0].stride.as_static()
-            && *d == Int::one()
-        {
+    if let [leaf] = active.as_slice()
+        && let Some(stride) = leaf.stride.as_static()
+    {
+        if *stride == Int::one() {
             return build_cert(ZirCatalogEntry::Identity, ZirWitnessDetail::Identity);
         }
-        let stride = active[0]
-            .stride
-            .as_static()
-            .cloned()
-            .unwrap_or_else(Int::one);
         return build_cert(
             ZirCatalogEntry::EuclideanPackUnpack,
-            ZirWitnessDetail::EuclideanStride { stride },
+            ZirWitnessDetail::EuclideanStride {
+                stride: stride.clone(),
+            },
         );
     }
     if active.len() == 2
@@ -153,9 +150,27 @@ pub(super) fn verify_leaves_injective(leaves: &[FlatLeaf]) -> Result<(), LayoutE
     let mut static_active: Vec<(usize, &Int, &Int)> = Vec::new();
     let mut symbolic_active: Vec<(usize, &LayoutDim, &LayoutDim)> = Vec::new();
 
+    // On a nonempty grid every variable dividing an extent is at least one.
+    // Other stride factors can be zero independently of the extents.
+    let extent_vars: zed_hash::FastHashSet<_> = leaves
+        .iter()
+        .flat_map(|leaf| match &leaf.shape {
+            LayoutDim::Static(_) => &[][..],
+            LayoutDim::Symbolic { vars, .. } => vars.as_slice(),
+        })
+        .copied()
+        .collect();
+
     for (idx, leaf) in leaves.iter().enumerate() {
         if leaf.shape.is_zero() || leaf.shape.is_one() {
             continue;
+        }
+        if let LayoutDim::Symbolic { vars, .. } = &leaf.stride
+            && vars.iter().any(|v| !extent_vars.contains(v))
+        {
+            return Err(LayoutError::NonInjectiveStride {
+                detail: format!("axis {idx} stride can vanish on a nonempty domain"),
+            });
         }
         if leaf.stride.is_zero() {
             return Err(LayoutError::NonInjectiveStride {

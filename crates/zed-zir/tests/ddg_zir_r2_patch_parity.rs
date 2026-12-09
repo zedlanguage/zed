@@ -626,7 +626,10 @@ fn f15_r2_dynamic_seq_parity_and_fail_closed_guards() -> TestResult {
         ZirType::Int,
         ZirType::Int,
         None,
-        PatchDomainPrune::pruned_all(),
+        PatchDomainPrune {
+            may_emit_exists: true,
+            ..PatchDomainPrune::pruned_all()
+        },
         vec![],
         None,
         sp,
@@ -840,5 +843,124 @@ fn f15_r2_dynamic_seq_parity_and_fail_closed_guards() -> TestResult {
         |o, p| PatchEvalVal::Int(o + p),
         atoms,
     )?;
+    Ok(())
+}
+
+fn typed_insert_plan(int: &Interner, exists: bool) -> PatchPlan {
+    let mut spec = DynamicPatchSpec::new(ValueId(0));
+    spec.keys_statically_in_domain = true;
+    spec.may_contain_insert = true;
+    spec.max_dynamic_edits = Some(1);
+    PatchPlan::new(
+        PatchOpKind::Patch,
+        PatchTargetKind::Map,
+        ZirType::Int,
+        ZirType::Int,
+        None,
+        PatchDomainPrune {
+            may_emit_exists: exists,
+            may_emit_missing: false,
+            may_emit_oob: false,
+        },
+        vec![],
+        None,
+        Span::synthetic(),
+        int,
+    )
+    .with_dynamic_delta(spec, int)
+}
+
+#[test]
+fn typed_insert_still_requires_collision_handling() -> TestResult {
+    let int = Interner::new();
+    let entry = DynamicDeltaEntry {
+        key: 1,
+        kind: PatchEditKind::Insert,
+        value: 9,
+    };
+    let base = PatchEvalInput::Map(BTreeMap::from([(1, PatchEvalVal::Int(3))]));
+    let atoms = PatchEvalAtoms::canonical();
+    for exists in [true, false] {
+        let res = eval_dynamic_patch_plan(
+            &typed_insert_plan(&int, exists),
+            &base,
+            &[entry],
+            |_, p| PatchEvalVal::Int(p),
+            atoms,
+        );
+        if exists {
+            assert_eq!(
+                res?,
+                PatchEvalResult::Map(BTreeMap::from([(1, PatchEvalVal::Atom(atoms.exists))]))
+            );
+        } else {
+            assert!(matches!(
+                res,
+                Err(PatchPlanError::InvalidDomainPrune { .. })
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn lowered_patch_respects_edit_budget() -> TestResult {
+    let mut int = Interner::new();
+    let mut module = ZirModule::new();
+    let plan = typed_insert_plan(&int, true);
+    let low = lower_patch_plan_to_zir(&mut module, &plan, &mut int)?;
+    let entry = DynamicDeltaEntry {
+        key: 1,
+        kind: PatchEditKind::Insert,
+        value: 9,
+    };
+    let base = PatchEvalInput::Map(BTreeMap::new());
+    let atoms = PatchEvalAtoms::canonical();
+    let delta = [entry, entry];
+    for n in 0..=2 {
+        let expected = eval_dynamic_patch_plan(
+            &plan,
+            &base,
+            &delta[..n],
+            |_, p| PatchEvalVal::Int(p),
+            atoms,
+        );
+        assert_eq!(
+            eval_lowered_dynamic_patch_zir(&module, &low, &base, &delta[..n], atoms),
+            expected
+        );
+    }
+    // Relax the evaluator's metadata copy to exercise the guard in the emitted driver.
+    let mut unchecked = low;
+    unchecked
+        .plan
+        .dynamic_delta
+        .as_mut()
+        .ok_or("missing spec")?
+        .max_dynamic_edits = None;
+    assert!(eval_lowered_dynamic_patch_zir(&module, &unchecked, &base, &delta, atoms).is_err());
+    Ok(())
+}
+
+#[test]
+fn patch_vm_rejects_wide_constants() -> TestResult {
+    let mut int = Interner::new();
+    let mut module = ZirModule::new();
+    let low = lower_patch_plan_to_zir(&mut module, &typed_insert_plan(&int, true), &mut int)?;
+    for (_, val) in module.consts.iter_enumerated_mut() {
+        if matches!(val, ConstVal::Int(_)) {
+            *val = ConstVal::Int(Int::from(u64::MAX));
+        }
+    }
+    assert!(matches!(
+        eval_lowered_dynamic_patch_zir(
+            &module,
+            &low,
+            &PatchEvalInput::Map(BTreeMap::new()),
+            &[],
+            PatchEvalAtoms::canonical()
+        ),
+        Err(PatchPlanError::Eval { .. })
+    ));
     Ok(())
 }

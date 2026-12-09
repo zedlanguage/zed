@@ -3,6 +3,8 @@
 //! verify bit-for-bit execution parity against [`crate::patch_eval::eval_patch_plan`]
 //! and `zed-rt::patch`.
 
+#![forbid(unsafe_code)]
+
 mod fn_vm;
 mod prims;
 
@@ -11,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use zed_ds::Id;
 use zed_intern::SymId;
 
-use crate::ir::{ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
+use crate::ir::{ApplyTarget, ConstVal, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::patch::PatchTargetKind;
 use crate::patch_dynamic::DynamicDeltaEntry;
 use crate::patch_eval::{PatchEvalAtoms, PatchEvalInput, PatchEvalResult};
@@ -68,7 +70,11 @@ pub fn eval_lowered_patch_zir(
 ) -> Result<PatchEvalResult, PatchPlanError> {
     let mut atom_map = InterpAtomMap::new(module, lowered, atoms);
     let arg = encode_eval_input(lowered, input, &mut atom_map)?;
-    let out = run_driver(module, lowered.driver_fn, arg, &atom_map)?;
+    let driver = module
+        .funcs
+        .get(lowered.driver_fn)
+        .ok_or(eval_err("invalid driver FuncId"))?;
+    let out = run_region(module, driver.body, &[arg], &atom_map)?;
     decode_eval_output(module, &out, lowered, input, atom_map, atoms)
 }
 
@@ -81,11 +87,13 @@ pub fn eval_lowered_dynamic_patch_zir(
     delta: &[DynamicDeltaEntry],
     atoms: PatchEvalAtoms,
 ) -> Result<PatchEvalResult, PatchPlanError> {
-    if lowered.plan.dynamic_delta.is_none() {
-        return Err(PatchPlanError::InvalidDynamicPatch {
+    let spec = lowered
+        .plan
+        .dynamic_delta
+        .ok_or(PatchPlanError::InvalidDynamicPatch {
             reason: "eval_lowered_dynamic_patch_zir requires a dynamic patch plan",
-        });
-    }
+        })?;
+    spec.validate_delta_len(delta.len())?;
     let mut atom_map = InterpAtomMap::new(module, lowered, atoms);
     let arg = encode_eval_input(lowered, input, &mut atom_map)?;
     let delta_vm = VmVal::Array(
@@ -215,19 +223,6 @@ fn decode_eval_output(
     }
 }
 
-fn run_driver(
-    module: &ZirModule,
-    fid: FuncId,
-    arg: VmVal,
-    atom_map: &InterpAtomMap,
-) -> Result<VmVal, PatchPlanError> {
-    let func = module
-        .funcs
-        .get(fid)
-        .ok_or(eval_err("invalid driver FuncId"))?;
-    run_region(module, func.body, &[arg], atom_map)
-}
-
 pub(super) fn run_region(
     module: &ZirModule,
     entry_region: RegionId,
@@ -312,7 +307,10 @@ fn step_node(
                 .ok_or(eval_err("const out of bounds"))?;
             let v = match c {
                 ConstVal::Bool(b) => VmVal::Bool(*b),
-                ConstVal::Int(i) => VmVal::Int(i.to_i64().unwrap_or(0)),
+                ConstVal::Int(i) => VmVal::Int(
+                    i.to_i64()
+                        .ok_or(eval_err("integer constant outside i64 patch domain"))?,
+                ),
                 ConstVal::Atom(s) => VmVal::Atom(*s),
                 _ => return Err(eval_err("unsupported ConstVal in patch VM")),
             };

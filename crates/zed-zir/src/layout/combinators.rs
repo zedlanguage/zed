@@ -61,8 +61,7 @@ pub fn coalesce(layout: &ZirLayout) -> Result<ZirLayout, LayoutError> {
 /// Hierarchical layout composition `A ∘ B` (`(A ∘ B)(idx) == A(B(idx))`),
 /// preserving `B`'s hierarchical tuple tree strictly iteratively (`O(|A| + |B|)`).
 ///
-/// Rejects composing a non-affine swizzled `B` (`!B.is_affine()`) unless `A` is
-/// a trivial unit-stride 1D identity, enforcing the normative `is_affine` guard.
+/// Requires an affine inner layout, including when the outer layout is the identity.
 pub fn compose(outer: &ZirLayout, inner: &ZirLayout) -> Result<ZirLayout, LayoutError> {
     let _ = validate_layout_structure(outer)?;
     let inner_leaves = validate_layout_structure(inner)?;

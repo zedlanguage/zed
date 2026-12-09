@@ -365,11 +365,8 @@ fn int_to_u64_nonneg(value: &Int) -> Result<u64, LayoutError> {
             value: value.clone(),
         });
     }
-    let raw = value
-        .to_i64()
-        .and_then(|v| u64::try_from(v).ok())
-        .ok_or_else(|| LayoutError::InvalidSwizzle {
-            reason: format!("offset `{value}` exceeds 64-bit swizzle domain"),
-        })?;
+    let raw = value.to_u64().ok_or_else(|| LayoutError::InvalidSwizzle {
+        reason: format!("offset `{value}` exceeds 64-bit swizzle domain"),
+    })?;
     Ok(raw)
 }

@@ -1,11 +1,14 @@
 //! Safe read-only inspection methods on [`RtHeap`] operating on lifetime-bound
 //! [`WordRef`] handles.
 
+#![forbid(unsafe_code)]
+
 use std::cmp::Ordering;
 use std::marker::PhantomData;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::RangeBody;
+use crate::interval_set::RtInterval;
 use crate::owned::WordRef;
 use crate::word::{Word, tag};
 
@@ -305,5 +308,58 @@ impl RtHeap {
         let wa = self.check_ref(a)?;
         let wb = self.check_ref(b)?;
         self.words_eq_inner(wa, wb)
+    }
+}
+
+impl RtHeap {
+    /// Borrows the canonical sorted disjoint interval slice of a live
+    /// [`ObjTag::IntervalSet`].
+    pub(crate) fn interval_set_slice_inner(&self, word: Word) -> Result<&[RtInterval], RtError> {
+        let ptr = Self::ptr_of(word)?;
+        let hdr = self.header_inner(word)?;
+        if hdr.tag != ObjTag::IntervalSet {
+            return Err(RtError::TagMismatch {
+                expected: ObjTag::IntervalSet,
+                actual: hdr.tag,
+            });
+        }
+        Ok(self.interval_set_slice_raw(ptr, hdr.len as usize))
+    }
+
+    /// Safe lifetime-bound inspection of a live [`ObjTag::IntervalSet`].
+    pub fn inspect_interval_set<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<&'a [RtInterval], RtError> {
+        let w = self.check_ref(word)?;
+        self.interval_set_slice_inner(w)
+    }
+
+    /// Tests interval membership through a heap-checked borrow.
+    ///
+    /// ```compile_fail,E0382
+    /// use zed_rt::{OwnedWord, RtHeap};
+    /// fn after_release(heap: &mut RtHeap, owner: OwnedWord) {
+    ///     heap.release(owner).unwrap();
+    ///     let _ = heap.interval_set_contains_ref(owner.as_ref(heap).unwrap(), 5);
+    /// }
+    /// ```
+    pub fn interval_set_contains_ref(&self, word: WordRef<'_>, x: i64) -> Result<bool, RtError> {
+        self.interval_set_contains_inner(self.check_ref(word)?, x)
+    }
+
+    /// Tests membership by scanning every interval through a heap-checked borrow.
+    pub fn interval_set_contains_ct_ref(&self, word: WordRef<'_>, x: i64) -> Result<bool, RtError> {
+        self.interval_set_contains_ct_inner(self.check_ref(word)?, x)
+    }
+
+    /// Counts the disjoint intervals through a heap-checked borrow.
+    pub fn interval_set_count_ref(&self, word: WordRef<'_>) -> Result<u64, RtError> {
+        self.interval_set_count_inner(self.check_ref(word)?)
+    }
+
+    /// Returns the total cardinality through a heap-checked borrow.
+    pub fn interval_set_total_len_ref(&self, word: WordRef<'_>) -> Result<u128, RtError> {
+        self.interval_set_total_len_inner(self.check_ref(word)?)
     }
 }

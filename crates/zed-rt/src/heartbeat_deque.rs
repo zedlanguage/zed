@@ -125,18 +125,25 @@ struct RawDequeCore {
     buffers: Mutex<Vec<RetiredBuf>>,
 }
 
+/// Bounds ring storage and keeps signed Chase–Lev index differences representable.
+pub(crate) fn validate_capacity(initial_cap: usize, max_cap: usize) -> Result<(), DequeError> {
+    if initial_cap < MIN_DEQUE_CAPACITY
+        || !initial_cap.is_power_of_two()
+        || !max_cap.is_power_of_two()
+        || max_cap > (1 << 20)
+        || initial_cap > max_cap
+    {
+        return Err(DequeError::InvalidCapacity {
+            initial: initial_cap,
+            max: max_cap,
+        });
+    }
+    Ok(())
+}
+
 impl RawDequeCore {
     fn new(initial_cap: usize, max_cap: usize) -> Result<Arc<Self>, DequeError> {
-        if initial_cap < MIN_DEQUE_CAPACITY
-            || !initial_cap.is_power_of_two()
-            || !max_cap.is_power_of_two()
-            || initial_cap > max_cap
-        {
-            return Err(DequeError::InvalidCapacity {
-                initial: initial_cap,
-                max: max_cap,
-            });
-        }
+        validate_capacity(initial_cap, max_cap)?;
         let buf_ptr = NonNull::from(Box::leak(RingBuf::new(initial_cap)));
         Ok(Arc::new(Self {
             top: AtomicIsize::new(0),

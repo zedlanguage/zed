@@ -958,3 +958,37 @@ fn layout_algebra_negative_controls_fail_closed() -> TestRes {
     ));
     Ok(())
 }
+
+#[test]
+fn arbitrary_symbolic_stride_requires_a_nonzero_proof() -> TestRes {
+    let var = LayoutDimVar(0);
+    let layout = ZirLayout::new(LayoutMode::leaf(d(2), LayoutDim::var(var)));
+    let mut env = empty_env();
+    env.insert(var, Int::zero());
+    assert!(verify_grid_injective(&layout, &env, 2).is_err());
+    env.insert(var, Int::from(3));
+    assert_eq!(
+        verify_grid_injective(&layout, &env, 2)?,
+        [Int::zero(), Int::from(3)]
+    );
+    assert!(matches!(
+        certify_layout(&layout, LayoutTransformKind::StorageLayout),
+        Err(LayoutError::NonInjectiveStride { .. })
+    ));
+    let correlated = ZirLayout::new(LayoutMode::leaf(LayoutDim::var(var), LayoutDim::var(var)));
+    certify_layout(&correlated, LayoutTransformKind::StorageLayout)?;
+    assert_eq!(verify_grid_injective(&correlated, &env, 3)?.len(), 3);
+    env.insert(var, Int::zero());
+    assert!(verify_grid_injective(&correlated, &env, 3)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn swizzle_accepts_unsigned_addresses() -> TestRes {
+    let swizzle = LayoutSwizzle::from_gf2_masks(1, vec![1])?;
+    for address in [1 << 63, u64::MAX] {
+        assert_eq!(swizzle.apply_int(&Int::from(address))?, Int::from(address));
+    }
+    assert!(swizzle.apply_int(&Int::from(2).pow(64)).is_err());
+    Ok(())
+}

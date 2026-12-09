@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicU64;
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::{RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN};
 use crate::heap_raw::len_to_u32;
-use crate::owned::WordRef;
+use crate::owned::OwnedWord;
 use crate::word::Word;
 
 /// Maximum disjoint interval count searched via inline linear scan before
@@ -211,34 +211,11 @@ impl RtHeap {
         self.alloc_interval_set_normalized(&ivs)
     }
 
-    /// Borrows the canonical sorted disjoint interval slice of a live
-    /// [`ObjTag::IntervalSet`].
-    pub fn interval_set_slice(&self, word: Word) -> Result<&[RtInterval], RtError> {
-        let ptr = Self::ptr_of(word)?;
-        let hdr = self.header_inner(word)?;
-        if hdr.tag != ObjTag::IntervalSet {
-            return Err(RtError::TagMismatch {
-                expected: ObjTag::IntervalSet,
-                actual: hdr.tag,
-            });
-        }
-        Ok(self.interval_set_slice_raw(ptr, hdr.len as usize))
-    }
-
-    /// Safe lifetime-bound inspection of a live [`ObjTag::IntervalSet`].
-    pub fn inspect_interval_set<'a>(
-        &'a self,
-        word: WordRef<'a>,
-    ) -> Result<&'a [RtInterval], RtError> {
-        let w = self.check_ref(word)?;
-        self.interval_set_slice(w)
-    }
-
     /// Tests whether `x` belongs to a live [`ObjTag::IntervalSet`]: inline
     /// linear scan for `K <= 4` and iterative `O(log K)` binary search for `K > 4`.
     #[inline]
-    pub fn interval_set_contains(&self, word: Word, x: i64) -> Result<bool, RtError> {
-        let ivs = self.interval_set_slice(word)?;
+    pub(crate) fn interval_set_contains_inner(&self, word: Word, x: i64) -> Result<bool, RtError> {
+        let ivs = self.interval_set_slice_inner(word)?;
         if ivs.len() <= RT_INTERVAL_LINEAR_LIMIT {
             return Ok(ivs.iter().any(|iv| iv.contains(x)));
         }
@@ -249,8 +226,12 @@ impl RtHeap {
     /// Constant-time membership test over a live [`ObjTag::IntervalSet`] with
     /// zero secret-dependent early exits (`@cryptosafe` / `#secret` dynamic path).
     #[inline]
-    pub fn interval_set_contains_ct(&self, word: Word, x: i64) -> Result<bool, RtError> {
-        let ivs = self.interval_set_slice(word)?;
+    pub(crate) fn interval_set_contains_ct_inner(
+        &self,
+        word: Word,
+        x: i64,
+    ) -> Result<bool, RtError> {
+        let ivs = self.interval_set_slice_inner(word)?;
         let mut hit = 0u8;
         for iv in ivs {
             hit |= u8::from(iv.contains(x));
@@ -260,21 +241,76 @@ impl RtHeap {
 
     /// Returns the number of disjoint coalesced intervals `K` in `O(1)`.
     #[inline]
-    pub fn interval_set_count(&self, word: Word) -> Result<u64, RtError> {
-        Ok(self.interval_set_slice(word)?.len() as u64)
+    pub(crate) fn interval_set_count_inner(&self, word: Word) -> Result<u64, RtError> {
+        Ok(self.interval_set_slice_inner(word)?.len() as u64)
     }
 
     /// Returns the exact total integer cardinality across all disjoint intervals.
-    pub fn interval_set_total_len(&self, word: Word) -> Result<u128, RtError> {
-        let ivs = self.interval_set_slice(word)?;
+    pub(crate) fn interval_set_total_len_inner(&self, word: Word) -> Result<u128, RtError> {
+        let ivs = self.interval_set_slice_inner(word)?;
         Ok(ivs
             .iter()
             .fold(0u128, |acc, iv| acc.saturating_add(iv.width_u128())))
     }
 
+    /// Converts a finite unit-step range into an owned interval set.
+    pub fn interval_set_from_range_owned(
+        &mut self,
+        range: &OwnedWord,
+    ) -> Result<OwnedWord, RtError> {
+        let word = self.interval_set_from_range_inner(self.check_owned(range)?)?;
+        Ok(OwnedWord::heap_word(self.heap_id(), word))
+    }
+
+    /// Collects intervals from integers, ranges, sets, and nested collections.
+    pub fn interval_set_from_words_owned(
+        &mut self,
+        items: &[&OwnedWord],
+    ) -> Result<OwnedWord, RtError> {
+        let words = items
+            .iter()
+            .map(|item| self.check_owned(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        let word = self.interval_set_from_words_inner(&words)?;
+        Ok(OwnedWord::heap_word(self.heap_id(), word))
+    }
+
+    /// Builds the union of two heap-checked interval operands.
+    pub fn interval_set_union_owned(
+        &mut self,
+        a: &OwnedWord,
+        b: &OwnedWord,
+    ) -> Result<OwnedWord, RtError> {
+        let word = self.interval_set_union_inner(self.check_owned(a)?, self.check_owned(b)?)?;
+        Ok(OwnedWord::heap_word(self.heap_id(), word))
+    }
+
+    /// Builds the intersection of two heap-checked interval operands.
+    pub fn interval_set_intersect_owned(
+        &mut self,
+        a: &OwnedWord,
+        b: &OwnedWord,
+    ) -> Result<OwnedWord, RtError> {
+        let word = self.interval_set_intersect_inner(self.check_owned(a)?, self.check_owned(b)?)?;
+        Ok(OwnedWord::heap_word(self.heap_id(), word))
+    }
+
+    /// Builds the difference of two heap-checked interval operands.
+    pub fn interval_set_diff_owned(
+        &mut self,
+        a: &OwnedWord,
+        b: &OwnedWord,
+    ) -> Result<OwnedWord, RtError> {
+        let word = self.interval_set_diff_inner(self.check_owned(a)?, self.check_owned(b)?)?;
+        Ok(OwnedWord::heap_word(self.heap_id(), word))
+    }
+
     /// Converts a finite unit-step [`ObjTag::Range`] into a canonical 0- or
     /// 1-interval [`ObjTag::IntervalSet`].
-    pub fn interval_set_from_range(&mut self, range_word: Word) -> Result<Word, RtError> {
+    pub(crate) fn interval_set_from_range_inner(
+        &mut self,
+        range_word: Word,
+    ) -> Result<Word, RtError> {
         let iv = self.extract_unit_range_interval(range_word)?;
         match iv {
             Some(x) => self.alloc_interval_set_normalized(&[x]),
@@ -284,7 +320,10 @@ impl RtHeap {
 
     /// Builds a canonical [`ObjTag::IntervalSet`] from a slice of `Int`,
     /// finite unit-step [`ObjTag::Range`], or [`ObjTag::IntervalSet`] words.
-    pub fn interval_set_from_words(&mut self, items: &[Word]) -> Result<Word, RtError> {
+    pub(crate) fn interval_set_from_words_inner(
+        &mut self,
+        items: &[Word],
+    ) -> Result<Word, RtError> {
         let mut ivs = Vec::with_capacity(items.len());
         for &w in items {
             self.collect_interval_word(w, &mut ivs)?;
@@ -295,7 +334,7 @@ impl RtHeap {
 
     /// Computes `a ∪ b` in `O(K_1 + K_2)` merge-pass time (accepting
     /// `ObjTag::IntervalSet`, finite unit-step `ObjTag::Range`, or `Int`).
-    pub fn interval_set_union(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+    pub(crate) fn interval_set_union_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         let sa = self.coerce_interval_vec(a)?;
         let sb = self.coerce_interval_vec(b)?;
         let merged = merge_union_slices(&sa, &sb);
@@ -303,7 +342,11 @@ impl RtHeap {
     }
 
     /// Computes `a ∩ b` in `O(K_1 + K_2)` two-pointer sweep time.
-    pub fn interval_set_intersect(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+    pub(crate) fn interval_set_intersect_inner(
+        &mut self,
+        a: Word,
+        b: Word,
+    ) -> Result<Word, RtError> {
         let sa = self.coerce_interval_vec(a)?;
         let sb = self.coerce_interval_vec(b)?;
         let merged = merge_intersect_slices(&sa, &sb);
@@ -311,7 +354,7 @@ impl RtHeap {
     }
 
     /// Computes `a \ b` in `O(K_1 + K_2)` two-pointer subtraction time.
-    pub fn interval_set_diff(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
+    pub(crate) fn interval_set_diff_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         let sa = self.coerce_interval_vec(a)?;
         let sb = self.coerce_interval_vec(b)?;
         let merged = merge_diff_slices(&sa, &sb);
@@ -324,7 +367,7 @@ impl RtHeap {
         }
         let hdr = self.header_inner(w)?;
         match hdr.tag {
-            ObjTag::IntervalSet => Ok(self.interval_set_slice(w)?.to_vec()),
+            ObjTag::IntervalSet => Ok(self.interval_set_slice_inner(w)?.to_vec()),
             ObjTag::Range => Ok(self.extract_unit_range_interval(w)?.into_iter().collect()),
             actual => Err(RtError::TagMismatch {
                 expected: ObjTag::IntervalSet,
@@ -345,7 +388,7 @@ impl RtHeap {
             }
             let hdr = self.header_inner(w)?;
             match hdr.tag {
-                ObjTag::IntervalSet => out.extend_from_slice(self.interval_set_slice(w)?),
+                ObjTag::IntervalSet => out.extend_from_slice(self.interval_set_slice_inner(w)?),
                 ObjTag::Range => {
                     if let Some(iv) = self.extract_unit_range_interval(w)? {
                         out.push(iv);
@@ -427,18 +470,31 @@ mod tests {
         let mut h2 = RtHeap::default();
         let w = h1
             .alloc_interval_set(&[(0, 10), (20, 30)])
-            .unwrap_or(Word::unit());
+            .expect("live interval set");
         let snapped = snapshot_word(&h1, w);
         let cloned = materialize_word(&mut h2, snapped);
-        assert_eq!(h2.interval_set_count(cloned).ok(), Some(2));
-        assert_eq!(h2.interval_set_total_len(cloned).ok(), Some(22));
-        if let Ok(bs) = h1.alloc_bytes(b"interval")
-            && let Ok(buf) = h1.bytes_backing_word_inner(bs)
-        {
-            let _ = materialize_word(&mut h2, snapshot_word(&h1, buf));
+        assert_eq!(h2.interval_set_count_inner(cloned).ok(), Some(2));
+        assert_eq!(h2.interval_set_total_len_inner(cloned).ok(), Some(22));
+        let bytes = h1.alloc_bytes(b"interval").expect("byte slice");
+        let buf = h1.bytes_backing_word_inner(bytes).expect("backing buffer");
+        let cloned_bytes = materialize_word(&mut h2, snapshot_word(&h1, buf));
+        assert_eq!(
+            h2.bytes_as_slice_inner(cloned_bytes).ok(),
+            Some(b"interval".as_slice())
+        );
+        let pam = h1.alloc_pam_seq_empty().expect("empty sequence");
+        let cloned_pam = materialize_word(&mut h2, snapshot_word(&h1, pam));
+        assert_eq!(
+            h2.pam_seq_to_vec_inner(cloned_pam)
+                .expect("cloned sequence"),
+            Vec::<Word>::new()
+        );
+        for word in [w, bytes, pam] {
+            h1.release_live(word);
         }
-        if let Ok(pam) = h1.alloc_pam_seq_empty() {
-            let _ = materialize_word(&mut h2, snapshot_word(&h1, pam));
+        for word in [cloned, cloned_bytes, cloned_pam] {
+            h2.release_live(word);
         }
+        assert_eq!((h1.live_objects(), h2.live_objects()), (0, 0));
     }
 }

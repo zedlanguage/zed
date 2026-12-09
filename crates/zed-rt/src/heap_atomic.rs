@@ -129,7 +129,7 @@ impl RtHeap {
             unsafe_code,
             reason = "atomic Relaxed load of aligned 8-byte RcHeader::refcount AtomicU64"
         )]
-        // SAFETY: `ptr` points to a live `RcHeader` whose first field is `AtomicU64`.
+        // SAFETY: The caller holds a live allocation whose first field is an aligned `AtomicU64`.
         unsafe {
             (*ptr.as_ptr()).refcount.load(Ordering::Relaxed)
         }

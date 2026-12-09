@@ -1,6 +1,8 @@
 //! Versioned binary encoder and bounds-checked anti-OOM decoder for
 //! [`ZirModule::ddg_ranks`] and attached specialized ZIR plans (`F-13`).
 
+#![forbid(unsafe_code)]
+
 use zed_intern::Interner;
 
 use crate::codec_bin_dec_reader::BinReader;
@@ -170,9 +172,20 @@ pub(crate) fn read_attached_plans(
 
     let st_count = r.read_count(8)?;
     module.stream_plans.reserve(st_count);
-    for _ in 0..st_count {
+    for idx in 0..st_count {
         let raw = read_plan_bytes(r)?;
-        module.stream_plans.push(decode_stream_plan(raw)?);
+        module
+            .stream_plans
+            .push(decode_stream_plan(raw).map_err(|error| match error {
+                CodecError::Validation(ZirError::InvalidAttachedPlan { detail, .. }) => {
+                    CodecError::Validation(ZirError::InvalidAttachedPlan {
+                        kind: "stream_plan",
+                        index: idx,
+                        detail,
+                    })
+                }
+                other => plan_err("stream_plan", idx, other),
+            })?);
     }
     Ok(())
 }

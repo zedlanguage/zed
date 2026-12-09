@@ -8,6 +8,8 @@
 //! verifies [`validate_module`], [`plan_module_rc`], [`apply_alias_facts`], and
 //! [`verify_rc_balance`].
 
+#![forbid(unsafe_code)]
+
 mod fn_emit;
 mod fn_folds;
 mod fn_overlay;
@@ -28,7 +30,7 @@ use crate::patch::{
     PatchEditKind, PatchEditSpec, PatchOpKind, PatchPlan, PatchTargetKind, PatchUpdateOp,
     SplicePlan,
 };
-use crate::patch_dynamic_lower::emit_dynamic_patch_driver;
+use crate::patch_dynamic_lower::{DynLowerCtx, emit_delta_loop_wrapper, emit_dynamic_patch_driver};
 use crate::patch_hash::compute_patch_lowered_digest;
 use crate::patch_lower_map::lower_map_patch;
 use crate::patch_lower_rank::{lower_rank_patch, lower_rank_splice};
@@ -36,7 +38,7 @@ use crate::patch_lower_seq::{lower_seq_patch, lower_seq_splice};
 use crate::patch_validate::{PatchPlanError, validate_patch_plan, validate_splice_plan};
 use crate::rc_insert::{ModuleRcPlan, apply_alias_facts, plan_module_rc};
 use crate::rc_verify::verify_rc_balance;
-use crate::theta_lower::{ZirAppender, atom_fact, pure_bool_fact};
+use crate::theta_lower::{ZirAppender, atom_fact, pure_bool_fact, pure_int_fact};
 use crate::validate::validate_module;
 
 /// Interned failure atoms threaded through patch lowering.
@@ -446,4 +448,46 @@ pub(crate) fn deleted_ranks_fact() -> EdgeFact {
         ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Bool)),
         CostHint::Linear,
     )
+}
+
+// Array lengths fit the signed runtime index domain. Larger declared bounds are vacuous.
+pub(crate) fn emit_bounded_loop(
+    a: &mut ZirAppender<'_>,
+    body: RegionId,
+    args: &[ValueId],
+    ctx: &DynLowerCtx<'_>,
+    max: i64,
+    invalid_limit: SymId,
+) -> ValueId {
+    let len = a.emit_prim(
+        body,
+        PrimOp::ArrayLen,
+        &[args[1]],
+        pure_int_fact(),
+        ctx.span,
+    );
+    let bound = a.emit_int(body, max, ctx.span);
+    let exceeds = a.emit_prim(body, PrimOp::Lt, &[bound, len], pure_bool_fact(), ctx.span);
+    let specs = [
+        ParamSpec::new(ctx.coll_fact.clone()),
+        ParamSpec::new(ctx.delta_fact.clone()),
+    ];
+    let (ok, inputs) = a.create_region(RegionKind::GammaBranch, &specs);
+    let result = emit_delta_loop_wrapper(a, ok, inputs[0], inputs[1], ctx);
+    a.set_region_results(ok, &[result]);
+    let (bad, _) = a.create_region(RegionKind::GammaBranch, &specs);
+    let failure = a.emit_const(
+        bad,
+        ConstVal::Atom(invalid_limit),
+        atom_fact(invalid_limit),
+        ctx.span,
+    );
+    a.set_region_results(bad, &[failure]);
+    let mut alternatives = match &ctx.out_fact.ty {
+        ZirType::Union(members) => members.clone(),
+        ty => vec![ty.clone()],
+    };
+    alternatives.push(ZirType::Atom(Some(invalid_limit)));
+    let result_fact = pure_fact(ZirType::Union(alternatives), CostHint::Linear);
+    a.emit_gamma(body, exceeds, args, &[ok, bad], &[result_fact], ctx.span)[0]
 }

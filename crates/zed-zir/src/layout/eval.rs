@@ -124,7 +124,7 @@ pub fn eval_layout_linear_index(
 
 /// Exhaustively verifies over a concrete finite grid (`env`) that every linear index
 /// `0 <= idx < total_size` maps to a unique offset (injectivity), returning the exact
-/// sorted image set of addresses. Fails closed on duplicate offsets or size > `max_elems`.
+/// image in ascending logical-index order. Fails closed on duplicate offsets or size > `max_elems`.
 pub fn verify_grid_injective(
     layout: &ZirLayout,
     env: &FastHashMap<LayoutDimVar, Int>,

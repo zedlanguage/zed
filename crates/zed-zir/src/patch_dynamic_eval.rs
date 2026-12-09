@@ -2,6 +2,8 @@
 //! `SplicePlan` batches (`F-15`), providing bit-exact parity against
 //! [`crate::patch_interp::eval_lowered_dynamic_patch_zir`].
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use crate::patch::{PatchEditKind, PatchOpKind, PatchPlan, PatchTargetKind};
@@ -39,13 +41,7 @@ fn eval_dynamic_patch_plan_dyn(
             reason: "eval_dynamic_patch_plan requires dynamic_delta = Some(...)",
         });
     };
-    if let Some(max) = spec.max_dynamic_edits
-        && (delta.len() as u64) > max
-    {
-        return Err(PatchPlanError::InvalidDynamicPatch {
-            reason: "runtime delta length exceeds declared max_dynamic_edits",
-        });
-    }
+    spec.validate_delta_len(delta.len())?;
     match (plan.op_kind, plan.target_kind, input) {
         (PatchOpKind::Patch, PatchTargetKind::Map, PatchEvalInput::Map(m)) => Ok(
             PatchEvalResult::Map(eval_dyn_map(m, delta, plan, &spec, update_fn, atoms)),
@@ -82,10 +78,9 @@ fn eval_dyn_map(
                         cur.insert(entry.key, PatchEvalVal::Int(entry.value));
                     }
                     Some(PatchEvalVal::Atom(_)) => {}
-                    Some(PatchEvalVal::Int(_)) if plan.domain_prune.may_emit_exists => {
+                    Some(PatchEvalVal::Int(_)) => {
                         cur.insert(entry.key, PatchEvalVal::Atom(atoms.exists));
                     }
-                    Some(PatchEvalVal::Int(_)) => {}
                 }
             }
             PatchEditKind::Delete if spec.may_contain_delete => {

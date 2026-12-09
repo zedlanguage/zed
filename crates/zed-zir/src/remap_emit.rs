@@ -1,11 +1,15 @@
 //! Validation and [`ModuleBuilder`] emission helpers for canonical ZIR remap nodes (`R3-02a`).
 
+#![forbid(unsafe_code)]
+
+mod sign;
+
 use zed_span::Span;
 
 use crate::builder::ModuleBuilder;
 use crate::error::ZirError;
 use crate::facts::EdgeFact;
-use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 use crate::keypath::{LineageTransform, ValueKeyPath};
 use crate::remap::{
     EmptyLevelPolicy, NodeRemapInfo, ReindexEmitSpec, ZIR_INJECTIVITY_CATALOG_VERSION,
@@ -161,7 +165,9 @@ fn detail_is_valid(cert: &ZirInjectivityCert) -> bool {
                 !perm.is_empty()
             }
         }
-        ZirWitnessDetail::ComponentProduct { groups } => *groups > 0,
+        ZirWitnessDetail::ComponentProduct { groups } => {
+            *groups > 0 && *groups as usize == cert.sub_witnesses.len()
+        }
         ZirWitnessDetail::Residue { output_arity } => *output_arity > 0,
         ZirWitnessDetail::MonotoneIntAffine { slope, .. } => !slope.is_zero(),
         ZirWitnessDetail::MonotoneRatAffine { slope, .. } => !slope.is_zero(),
@@ -201,54 +207,6 @@ fn detail_is_valid(cert: &ZirInjectivityCert) -> bool {
         | ZirWitnessDetail::Tagged(_)
         | ZirWitnessDetail::ExhaustiveLiteral { .. } => true,
     }
-}
-
-fn even_power_straddles_zero(module: &ZirModule, nid: NodeId, cert: &ZirInjectivityCert) -> bool {
-    let ZirWitnessDetail::MonotonePower { exp } = cert.detail else {
-        return false;
-    };
-    if exp < 2 || exp % 2 != 0 {
-        return false;
-    }
-    let Some(key_fn_val) = module.node_inputs(nid).and_then(|ins| ins.get(1).copied()) else {
-        return false;
-    };
-    let Some(ValueOrigin::NodeOutput { node: lam_nid, .. }) =
-        module.values.get(key_fn_val).map(|v| v.origin)
-    else {
-        return false;
-    };
-    let Some(NodeKind::Lambda { body, .. }) = module.nodes.get(lam_nid).map(|n| n.kind) else {
-        return false;
-    };
-    let Some(param0) = module
-        .regions
-        .get(body)
-        .and_then(|r| r.params.first().copied())
-    else {
-        return false;
-    };
-    let Some(dom) = module.edge_fact(param0).and_then(|f| f.domain.as_ref()) else {
-        return false;
-    };
-    if dom.is_bottom {
-        return false;
-    }
-    if let Some(iv) = &dom.interval {
-        let has_neg = iv.lo.as_ref().is_none_or(|lo| lo.is_negative());
-        let has_pos = iv.hi.as_ref().is_none_or(|hi| hi.is_positive());
-        if has_neg && has_pos {
-            return true;
-        }
-    }
-    if let Some(vals) = &dom.finite_set {
-        let has_neg = vals.iter().any(|v| v.is_negative());
-        let has_pos = vals.iter().any(|v| v.is_positive());
-        if has_neg && has_pos {
-            return true;
-        }
-    }
-    false
 }
 
 /// Validates a single [`NodeRemapInfo`] entry against `module`.
@@ -299,10 +257,10 @@ pub(crate) fn validate_remap_entry(
                 reason: "remap certificate requires #collision atom but may_collide is false",
             });
         }
-        if even_power_straddles_zero(module, info.node, cert) {
+        if !sign::validate_power_domains(module, info.node, cert) {
             return Err(ZirError::InvalidRemap {
                 node: info.node,
-                reason: "even monotone power witness is invalid on a key domain straddling zero",
+                reason: "even monotone power witness requires a one-signed key domain",
             });
         }
     }

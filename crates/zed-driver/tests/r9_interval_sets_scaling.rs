@@ -157,10 +157,14 @@ impl RtLookupFixture {
         let Ok(wref) = self.set.as_ref(&self.rt.heap) else {
             return 0;
         };
-        let w = wref.as_word();
         let mut hits = 0usize;
         for &x in &self.probes {
-            hits += usize::from(self.rt.heap.interval_set_contains(w, x).unwrap_or(false));
+            hits += usize::from(
+                self.rt
+                    .heap
+                    .interval_set_contains_ref(wref, x)
+                    .unwrap_or(false),
+            );
         }
         assert_eq!(hits, RT_LOOKUP_ITERS);
         black_box(hits)

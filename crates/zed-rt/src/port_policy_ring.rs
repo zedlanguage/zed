@@ -34,14 +34,22 @@ pub struct BoundedPortQueue<T> {
 }
 
 impl<T> BoundedPortQueue<T> {
-    /// Creates a bounded port queue with preallocated `capacity >= 1` slots.
+    /// Largest supported ring, including rings with zero-sized slots.
+    pub const MAX_CAPACITY: usize = 1 << 20;
+
+    /// Creates a bounded port queue with `1..=Self::MAX_CAPACITY` preallocated slots.
     pub fn new(capacity: usize, policy: OverflowPolicy) -> Result<Self, PolicyError> {
-        if capacity == 0 {
+        if capacity == 0 || capacity > Self::MAX_CAPACITY {
             return Err(PolicyError::InvalidConfig {
-                detail: "bounded port queue capacity must be >= 1",
+                detail: "bounded port queue capacity must be between 1 and 1048576 slots",
             });
         }
-        let mut slots = Vec::with_capacity(capacity);
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|_| PolicyError::InvalidConfig {
+                detail: "bounded port queue capacity exceeds allocation limits",
+            })?;
         slots.resize_with(capacity, || None);
         Ok(Self {
             slots,

@@ -1,6 +1,8 @@
 //! Iterative `O(1)`-stack post-order Merkle-DAG structural [`Word`] hasher
 //! (`O(V + E)` even on deep diamond DAGs and 100k-deep nested chains).
 
+#![forbid(unsafe_code)]
+
 use crate::heap::{ObjTag, RtError, RtHeap};
 use crate::memo::hasher::{
     FactDomain, FactHasher, KIND_END, KIND_VARIANT, VAL_ATOM, VAL_BYTES, VAL_INTERVAL_SET, VAL_MAP,
@@ -275,7 +277,7 @@ pub(super) fn try_hash_leaf_heap_word(
             Ok(Some(h.finish()))
         }
         ObjTag::IntervalSet => {
-            let ivs = heap.interval_set_slice(word)?;
+            let ivs = heap.interval_set_slice_inner(word)?;
             let mut h = FactHasher::new(FactDomain::Value);
             h.write_raw(&[KIND_VARIANT, VAL_INTERVAL_SET]);
             h.write_len(ivs.len());

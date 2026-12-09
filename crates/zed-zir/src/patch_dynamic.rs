@@ -1,6 +1,8 @@
 //! Dynamic RVSDG-keyed batch specification, validation, hashing, and binary
 //! codec for Tier-2 versioned `patch` / `splice` plans (`F-15`).
 
+#![forbid(unsafe_code)]
+
 use zed_ds::DenseMap;
 use zed_hash::{Digest, Hasher};
 use zed_intern::Interner;
@@ -46,6 +48,17 @@ pub struct DynamicDeltaEntry {
 }
 
 impl DynamicPatchSpec {
+    pub(crate) fn validate_delta_len(&self, len: usize) -> Result<(), PatchPlanError> {
+        if let Some(max) = self.max_dynamic_edits
+            && (len as u64) > max
+        {
+            return Err(PatchPlanError::InvalidDynamicPatch {
+                reason: "runtime delta length exceeds declared max_dynamic_edits",
+            });
+        }
+        Ok(())
+    }
+
     /// Creates a minimal [`DynamicPatchSpec`] over `delta_src` with conservative dynamic flags.
     #[inline]
     #[must_use]
@@ -189,18 +202,18 @@ fn validate_dynamic_domain_prune(
             reason: "#outOfBounds is impossible for Map or FunctionOverride targets",
         });
     }
+    let need_exists = plan.op_kind == PatchOpKind::Patch
+        && spec.may_contain_insert
+        && matches!(
+            plan.target_kind,
+            PatchTargetKind::Map | PatchTargetKind::FunctionOverride
+        );
+    if need_exists && !dp.may_emit_exists {
+        return Err(PatchPlanError::InvalidDomainPrune {
+            reason: "cannot prune undischarged #exists atom on dynamic patch",
+        });
+    }
     if !spec.keys_statically_in_domain {
-        let need_exists = plan.op_kind == PatchOpKind::Patch
-            && spec.may_contain_insert
-            && matches!(
-                plan.target_kind,
-                PatchTargetKind::Map | PatchTargetKind::FunctionOverride
-            );
-        if need_exists && !dp.may_emit_exists {
-            return Err(PatchPlanError::InvalidDomainPrune {
-                reason: "cannot prune undischarged #exists atom on dynamic patch",
-            });
-        }
         let need_missing = (plan.op_kind == PatchOpKind::Splice
             && plan.target_kind == PatchTargetKind::Seq)
             || ((spec.may_contain_delete || spec.may_contain_update)

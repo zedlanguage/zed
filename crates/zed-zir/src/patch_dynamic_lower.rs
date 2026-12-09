@@ -6,6 +6,8 @@
 //! atom guards (`#exists`, `#missing`, `#outOfBounds`), and direct `Apply` of
 //! `DynamicPatchSpec::update_lambda` when provided.
 
+#![forbid(unsafe_code)]
+
 use zed_intern::Interner;
 use zed_span::Span;
 
@@ -84,12 +86,22 @@ pub(crate) fn emit_dynamic_patch_driver(
         atoms,
         span: plan.span,
     };
-    let res = emit_delta_loop_wrapper(a, body, pvals[0], pvals[1], &ctx);
+    let res = match spec.max_dynamic_edits.and_then(|n| i64::try_from(n).ok()) {
+        Some(max) => crate::patch_lower::emit_bounded_loop(
+            a,
+            body,
+            &pvals,
+            &ctx,
+            max,
+            interner.intern("invalidLimit"),
+        ),
+        None => emit_delta_loop_wrapper(a, body, pvals[0], pvals[1], &ctx),
+    };
     a.set_region_results(body, &[res]);
     fid
 }
 
-fn emit_delta_loop_wrapper(
+pub(crate) fn emit_delta_loop_wrapper(
     a: &mut ZirAppender<'_>,
     reg: RegionId,
     target: ValueId,
@@ -330,35 +342,31 @@ fn emit_dyn_map_insert(
     a.set_region_results(br_abs, &[ok]);
 
     let (br_pres, pp) = a.create_region(RegionKind::GammaBranch, &specs);
-    let pres_out = if ctx.plan.domain_prune.may_emit_exists {
-        let old = a.emit_prim(
-            br_pres,
-            PrimOp::MapGet,
-            &[pp[0], pp[1]],
-            ctx.val_fact.clone(),
-            sp,
-        );
-        emit_sticky_guard(
-            a,
-            br_pres,
-            pp[0],
-            pp[1],
-            old,
-            pp[2],
-            ctx,
-            |a, br, m, k, _, _| {
-                let ex = a.emit_const(
-                    br,
-                    ConstVal::Atom(ctx.atoms.exists),
-                    atom_fact(ctx.atoms.exists),
-                    sp,
-                );
-                a.emit_prim(br, PrimOp::MapSet, &[m, k, ex], ctx.out_fact.clone(), sp)
-            },
-        )
-    } else {
-        pp[0]
-    };
+    let old = a.emit_prim(
+        br_pres,
+        PrimOp::MapGet,
+        &[pp[0], pp[1]],
+        ctx.val_fact.clone(),
+        sp,
+    );
+    let pres_out = emit_sticky_guard(
+        a,
+        br_pres,
+        pp[0],
+        pp[1],
+        old,
+        pp[2],
+        ctx,
+        |a, br, m, k, _, _| {
+            let ex = a.emit_const(
+                br,
+                ConstVal::Atom(ctx.atoms.exists),
+                atom_fact(ctx.atoms.exists),
+                sp,
+            );
+            a.emit_prim(br, PrimOp::MapSet, &[m, k, ex], ctx.out_fact.clone(), sp)
+        },
+    );
     a.set_region_results(br_pres, &[pres_out]);
     a.emit_gamma(
         reg,

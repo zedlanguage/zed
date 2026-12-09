@@ -1,6 +1,8 @@
 //! Exhaustive prefix-truncation, zero-denominator rational, invalid-text-token,
 //! and emitter error-path tests for `zed-zir` remap codecs and emitters (`R3-02a`).
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 
 use zed_hash::{Domain, Hasher};
@@ -160,7 +162,13 @@ fn binary_and_text_prefix_truncations_rat_zero_den_and_emit_attach_errors() -> T
     let mut cur = ps[0];
     for (entry, det) in details {
         let kf = emit_lam(&mut b, rid)?;
-        let cert = mk_cert(entry, det);
+        let mut cert = mk_cert(entry, det);
+        if entry == ZirCatalogEntry::ComponentProduct {
+            cert.sub_witnesses.push(mk_cert(
+                ZirCatalogEntry::Identity,
+                ZirWitnessDetail::Identity,
+            ));
+        }
         let may_collide = cert.requires_collision_atom;
         let (_, out) = b.emit_reindex(
             rid,

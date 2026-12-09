@@ -668,6 +668,7 @@ fn rec_zir_validation_and_eval_negative_controls_and_hash_coverage() -> TestRes 
         Err(RecZirError::EvalMismatch(_))
     ));
     let mut bad_scalar_slot = EulerTreeArena::new();
+    bad_scalar_slot.alloc(0, v0, vec![EulerFieldVal::Scalar(EulerScalar::Unit)]);
     let bs_leaf = bad_scalar_slot.alloc(0, v0, vec![EulerFieldVal::Child(EulerNodeId(0))]);
     assert!(matches!(
         eval_euler_map(&mixed_plan, &bad_scalar_slot, bs_leaf, |_, s| s.clone()),
@@ -931,5 +932,41 @@ fn dual_interner_shifted_symids_and_permuted_records_are_alpha_invariant() -> Te
     assert_eq!(ir_a.digest, ir_b.digest);
     assert!(ir_a.verify_digest(&ia));
     assert!(ir_b.verify_digest(&ib));
+    Ok(())
+}
+
+#[test]
+fn euler_arena_rejects_self_and_forward_children() {
+    let mut arena = EulerTreeArena::new();
+    let tag = Interner::new().intern("node");
+    for child in [EulerNodeId(0), EulerNodeId(1)] {
+        let invalid = arena.alloc(0, tag, vec![EulerFieldVal::Child(child)]);
+        assert!(arena.get(invalid).is_none());
+        assert!(arena.is_empty());
+    }
+}
+
+#[test]
+fn euler_tour_rejects_shared_subtrees() -> TestRes {
+    let mut interner = Interner::new();
+    let op = build_expr_fold_op(&mut interner);
+    let ir = lower_rec_fold_to_zir(&op, &mut interner)?;
+    let leaf_tag = op.members[0].variants[0].tag;
+    let pair_tag = op.members[0].variants[1].tag;
+    let mut arena = EulerTreeArena::new();
+    let leaf = arena.alloc(
+        0,
+        leaf_tag,
+        vec![EulerFieldVal::Scalar(EulerScalar::Int(2))],
+    );
+    let parent = arena.alloc(
+        0,
+        pair_tag,
+        vec![EulerFieldVal::Child(leaf), EulerFieldVal::Child(leaf)],
+    );
+    assert!(matches!(
+        eval_euler_fold(&ir.plan, &arena, parent, |_, _, _, _| 0),
+        Err(RecZirError::EvalMismatch("tree contains a shared child"))
+    ));
     Ok(())
 }
