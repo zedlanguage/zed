@@ -1,0 +1,311 @@
+//! Iterative component projection helpers over narrowed unions, intersections, and diffs (tuples, atom
+//! payloads, and structural record fields), plus tag/arity-indexed pattern-arm bucketing for
+//! `narrow_union_type`.
+//!
+//! Mirrors `crates/zed-types/src/union_project.rs` line-by-line (zero native recursion).
+
+import types.arena_node.{TypeArena, TypeId, TypeNode, arena_carriers};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_union};
+
+import types.carrier.{carrier_bit_index, carrier_mask_contains};
+
+import types.dnf.carrier_bits.{carrier_at};
+
+import types.dnf.indices.{ArenaTy, field_index, raw_ids, raw_result, typed_ids, unfolded_index};
+
+import types.value_stack.{pop_ids};
+
+/// Component projection target kind.
+///
+/// ## Variants
+/// - [#tuple]: Tuple slot `(arity, index)`.
+/// - [#atomPayload]: Atom payload for `tag`.
+/// - [#recordField]: Structural record field `name`.
+type ProjKind = #tuple((int, int)) | #atomPayload(int) | #recordField(int);
+
+/// Iterative worklist frame for [project_iter].
+///
+/// ## Variants
+/// - [#enter]: Inspect `TypeId`.
+/// - [#finishUnion]: Pop and union `n` projected `TypeId`s.
+/// - [#finishInter]: Pop and intersect `n` projected `TypeId`s.
+type ProjStep = #enter(int) | #finishUnion(int) | #finishInter(int);
+
+/// Returns the carrier bit index corresponding to projection [kind].
+///
+/// ## Params
+/// - [kind]: Projection target.
+///
+/// ## Returns
+/// Carrier index (`Carrier::Tuple`, `Carrier::Atom`, or `Carrier::Struct`).
+local kind_carrier(kind: ProjKind) -> int = match kind {
+  #tuple(_) -> carrier_bit_index(#tuple),
+  #atomPayload(_) -> carrier_bit_index(#atom),
+  #recordField(_) -> carrier_bit_index(#struct),
+};
+
+/// Projects a single non-Boolean leaf [TypeNode] according to [kind].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [node]: Leaf [TypeNode].
+/// - [kind]: Projection kind.
+///
+/// ## Returns
+/// Projected `TypeId` (or `arena.never.raw`).
+local project_leaf(arena: TypeArena, node: TypeNode, kind: ProjKind) -> int = match kind {
+  #tuple(tp) -> {
+    (arity, index) = tp;
+    match node {
+      #tuple(elems_ids) -> {
+        if elems_ids.len == arity {
+          (elems_ids[index] else #outOfBounds -> TypeId(raw: arena.never.raw)).raw
+        } else { arena.never.raw }
+      },
+      _ -> arena.never.raw,
+    }
+  },
+  #atomPayload(target) -> match node {
+    #atomPayload(tag, { raw: payload }) -> if tag == target then payload else arena.never.raw,
+    #anyAtom -> arena.any.raw,
+    _ -> arena.never.raw,
+  },
+  #recordField(field) -> match node {
+    #record(rec) -> match field_index(rec, field) {
+      #notFound -> if rec.open then arena.any.raw else arena.never.raw,
+      ft -> ft,
+    },
+    _ -> arena.never.raw,
+  },
+};
+
+/// Pushes `#enter(items[k])` in reverse order onto [work].
+///
+/// ## Params
+/// - [items]: Child `TypeId` slice.
+/// - [work]: Worklist stack.
+///
+/// ## Returns
+/// Extended worklist.
+local push_proj_enter_rev(items: [int], work: [ProjStep]) -> [ProjStep] = loop i {
+  while i < items.len;
+  initial .acc = work;
+  acc' = acc.push(#enter(items[items.len - 1 - i] else #outOfBounds -> 0));
+}.acc;
+
+/// Runs iterative component projection [kind] from [root] over [arena].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [root]: Root `TypeId` to project.
+/// - [kind]: Target [ProjKind].
+///
+/// ## Returns
+/// [ArenaTy] with updated arena and projected `TypeId`.
+local project_iter(arena: TypeArena, root: int, kind: ProjKind) -> ArenaTy {
+  ei: [int] = [];
+  ew: [ProjStep] = [];
+  fin = loop {
+    initial .ar = arena;
+    initial work: [ProjStep] = [#enter(root)];
+    initial .vals = ei;
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #enter(0));
+    match step {
+      #enter(id) -> match ar.nodes[id] {
+        #outOfBounds -> {
+          work' = wrest;
+          vals' = vals.push(ar.never.raw);
+        },
+        #union(arms_ids) -> {
+          arms = raw_ids(arms_ids);
+          work' = push_proj_enter_rev(arms, wrest.push(#finishUnion(arms.len)));
+        },
+        #inter(arms_ids) -> {
+          pos = positive_arms(ar, arms_ids);
+          if pos.len == 0 {
+            v = if carrier_mask_contains(
+              arena_carriers(ar, TypeId(raw: id)),
+              carrier_at(kind_carrier(kind)),
+            ) { ar.any.raw } else { ar.never.raw };
+            work' = wrest;
+            vals' = vals.push(v);
+          } else {
+            work' = push_proj_enter_rev(pos, wrest.push(#finishInter(pos.len)));
+          };
+        },
+        #diff({ raw: lhs }, _) -> {
+          work' = wrest.push(#enter(lhs));
+        },
+        #mu(_, _) -> match unfolded_index(ar, id) {
+          #notFound -> {
+            work' = wrest;
+            vals' = vals.push(ar.never.raw);
+          },
+          unf -> {
+            work' = wrest.push(#enter(unf));
+          },
+        },
+        #neg(_) -> {
+          v = if carrier_mask_contains(arena_carriers(ar, TypeId(raw: id)), carrier_at(kind_carrier(kind))) {
+            ar.any.raw
+          } else { ar.never.raw };
+          work' = wrest;
+          vals' = vals.push(v);
+        },
+        #any -> {
+          work' = wrest;
+          vals' = vals.push(ar.any.raw);
+        },
+        other -> {
+          work' = wrest;
+          vals' = vals.push(project_leaf(ar, other, kind));
+        },
+      },
+      #finishUnion(n) -> {
+        (vrest, parts) = pop_ids(vals, n);
+        s = raw_result(arena_union(ar, typed_ids(parts)));
+        ar' = s.arena;
+        work' = wrest;
+        vals' = vrest.push(s.id);
+      },
+      #finishInter(n) -> {
+        (vrest, parts) = pop_ids(vals, n);
+        s = raw_result(arena_inter(ar, typed_ids(parts)));
+        ar' = s.arena;
+        work' = wrest;
+        vals' = vrest.push(s.id);
+      },
+    };
+  };
+  (_, ans) = fin.vals.pop() else #empty -> (ei, fin.ar.never.raw);
+  ArenaTy(arena: fin.ar, id: ans)
+}
+
+/// Projects the narrowed semantic type of tuple slot [index] (for arity [arity]).
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [root]: Narrowed type containing tuples, unions, intersections, or diffs.
+/// - [arity]: Expected tuple arity.
+/// - [index]: Zero-based slot index.
+///
+/// ## Returns
+/// [ArenaTy] with projected element `TypeId`.
+project_tuple_elem(arena: TypeArena, root: int, arity: int, index: int) -> ArenaTy = project_iter(
+  arena,
+  root,
+  #tuple((arity, index)),
+);
+
+/// Projects the narrowed payload type for atom tag [tag].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [root]: Narrowed scrutinee type.
+/// - [tag]: Interned atom tag `SymId`.
+///
+/// ## Returns
+/// [ArenaTy] with projected payload `TypeId`.
+project_atom_payload(arena: TypeArena, root: int, tag: int) -> ArenaTy = project_iter(
+  arena,
+  root,
+  #atomPayload(tag),
+);
+
+/// Projects the narrowed field type for [field] across structural records.
+///
+/// Open records missing [field] yield `arena.any.raw`; closed records missing [field] yield `never`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [root]: Narrowed scrutinee type.
+/// - [field]: Interned field name `SymId`.
+///
+/// ## Returns
+/// [ArenaTy] with projected field `TypeId`.
+project_record_field(arena: TypeArena, root: int, field: int) -> ArenaTy = project_iter(
+  arena,
+  root,
+  #recordField(field),
+);
+
+/// Tag- and tuple-arity-indexed pattern-arm bucketing for `narrow_union_type`.
+///
+/// Enables `$O(s + p)` narrowing for tagged atom unions and fixed-arity tuples.
+///
+/// ## Fields
+/// - [by_tag]: Map from atom `SymId` to pattern arms targeting that tag.
+/// - [by_tuple]: Map from tuple arity to pattern arms of that arity.
+/// - [wild]: Non-indexed pattern arms tested against every scrutinee branch.
+/// - [all]: Full pattern-arm list used when a scrutinee branch is unindexed.
+struct ArmBuckets { by_tag: Map(int, [int]), by_tuple: Map(int, [int]), wild: [int], all: [int] }
+
+/// Builds indexed [ArmBuckets] from pattern union arms [pat_arms].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pat_arms]: Flattened pattern arm `TypeId`s.
+///
+/// ## Returns
+/// Indexed [ArmBuckets].
+arm_buckets_build(arena: TypeArena, pat_arms: [int]) -> ArmBuckets {
+  em: Map(int, [int]) = {};
+  ei: [int] = [];
+  res = loop i {
+    while i < pat_arms.len;
+    initial .bt = em;
+    initial .btup = em;
+    initial .wild = ei;
+    pa = pat_arms[i] else #outOfBounds -> -1;
+    match arena.nodes[pa] {
+      #atom(sym) -> {
+        cur = bt.get(sym) else #notFound -> ei;
+        bt' = bt.set(sym, cur.push(pa));
+      },
+      #atomPayload(sym, _) -> {
+        cur = bt.get(sym) else #notFound -> ei;
+        bt' = bt.set(sym, cur.push(pa));
+      },
+      #tuple(elems_ids) -> {
+        k = elems_ids.len;
+        cur = btup.get(k) else #notFound -> ei;
+        btup' = btup.set(k, cur.push(pa));
+      },
+      _ -> {
+        wild' = wild.push(pa);
+      },
+    };
+  };
+  ArmBuckets(by_tag: res.bt, by_tuple: res.btup, wild: res.wild, all: pat_arms)
+}
+
+/// Returns all candidate pattern arms in [buckets] that can intersect scrutinee arm [sa].
+///
+/// ## Params
+/// - [buckets]: Prebuilt [ArmBuckets].
+/// - [arena]: Type arena.
+/// - [sa]: Scrutinee arm `TypeId`.
+///
+/// ## Returns
+/// Matching candidate pattern arm `TypeId`s.
+arm_buckets_matching(buckets: ArmBuckets, arena: TypeArena, sa: int) -> [int] {
+  ei: [int] = [];
+  match arena.nodes[sa] {
+    #atom(sym) -> (buckets.by_tag.get(sym) else #notFound -> ei).concat(buckets.wild),
+    #atomPayload(sym, _) -> { (buckets.by_tag.get(sym) else #notFound -> ei).concat(buckets.wild) },
+    #tuple(elems_ids) -> { (buckets.by_tuple.get(elems_ids.len) else #notFound -> ei).concat(buckets.wild) },
+    _ -> buckets.all,
+  }
+}
+
+/// Retains the positive members of an intersection for component projection.
+local positive_arms(arena: TypeArena, arms: [TypeId]) -> [int] = loop i {
+  while i < arms.len;
+  initial .out: [int] = [];
+  arm = arms[i] else #outOfBounds -> arena.never;
+  out' = match arena.nodes[arm.raw] { #neg(_) -> out, _ -> out.push(arm.raw) };
+}.out;

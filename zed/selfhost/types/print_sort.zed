@@ -1,0 +1,310 @@
+//! Allocation-order-independent canonical member sorting for `Union`/`Inter` `TyDoc` construction via
+//! 29-bucket rank partitioning and lazy streaming lexicographic comparison (`S3-26`).
+//!
+//! Mirrors `crates/zed-types/src/print_sort.rs` in `SyntaxMode::DotAssign` (delegating streaming document
+//! comparison to `types.print.doc_cmp`).
+
+import domains.product.{IntDomain};
+
+import domains.units.ext_intern.{str_cmp};
+
+import intern.interner.{StringInterner};
+
+import types.arena_node.{TypeArena};
+
+import types.dnf.domain_parts.{order_sign};
+
+import types.dnf.indices.{symbol_text};
+
+import types.float_domain.{FloatDomain, float_domain_cmp_canonical};
+
+import types.int_set_pure.{cmp_int_domain};
+
+import types.print.doc_cmp.{doc_cmp_lex};
+
+import types.print.tydoc_pool.{TyDocPool, tydoc_pool_group};
+
+import types.print_doc.{DocPrec, DocStackOut, pop_docs, prec_atom, prec_diff, wrap_if};
+
+/// Structured secondary sort key within a single [node_sort_rank] bucket.
+///
+/// ## Variants
+/// - [#unit]: Singleton carrier rank requiring no secondary comparison.
+/// - [#int]: Integer domain compared via [cmp_int_domain].
+/// - [#float]: Floating-point domain compared via [float_domain_cmp_canonical].
+/// - [#atom]: Bare atom compared by resolved UTF-8 tag name.
+/// - [#atomPayload]: Payload atom compared by tag name, breaking ties via [cmp_doc_lex].
+/// - [#text]: General compound/boolean/mu node compared via [cmp_doc_lex].
+type SortKey = #unit
+  | #int(IntDomain)
+  | #float(FloatDomain)
+  | #atom(Utf8String)
+  | #atomPayload(Utf8String)
+  | #text;
+
+/// Entry queued inside one rank bucket during [finish_assoc_op].
+///
+/// ## Fields
+/// - [key]: Secondary [SortKey] for ordering within the bucket.
+/// - [doc]: Wrapped pool node handle inside the active [TyDocPool].
+struct BucketEntry { key: SortKey, doc: int }
+
+/// Compares two [TyDocPool] subtrees lexicographically by rendered UTF-8 output without allocating
+/// intermediate strings.
+///
+/// ## Params
+/// - [pool]: Document node pool containing [a] and [b].
+/// - [a]: Left document node handle.
+/// - [b]: Right document node handle.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+cmp_doc_lex(pool: TyDocPool, a: int, b: int) -> int = doc_cmp_lex(pool, a, b);
+
+/// Returns the deterministic canonical bucket rank (`0..=27`, or `255` invalid) for type node [id], matching
+/// `node_sort_rank` in `print_sort.rs`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: `TypeId` to classify.
+///
+/// ## Returns
+/// Integer rank matching Rust `node_sort_rank`.
+local node_sort_rank(arena: TypeArena, id: int) -> int = match arena.nodes[id] {
+  #outOfBounds -> 255,
+  #never -> 0,
+  #unit -> 1,
+  #bool -> 2,
+  #boolLit(_) -> 2,
+  #int(_) -> 3,
+  #rat -> 4,
+  #float(fd) -> match fd.kind { #f16 -> 5, #bf16 -> 6, #f32 -> 7, #f64 -> 8 },
+  #utf8String -> 9,
+  #bytes -> 10,
+  #tuple(_) -> 11,
+  #record(_) -> 12,
+  #array(_, _) -> 13,
+  #set(_) -> 14,
+  #morphism(_, _, _, _) -> 15,
+  #range(_, _) -> 16,
+  #fnTy(_, _) -> 17,
+  #inter(_) -> 18,
+  #diff(_, _) -> 19,
+  #neg(_) -> 20,
+  #union(_) -> 21,
+  #atom(_) -> 22,
+  #atomPayload(_, _) -> 23,
+  #anyAtom -> 24,
+  #any -> 25,
+  #mu(_, _) -> 26,
+  #muVar(_) -> 27,
+};
+
+/// Computes `(bucket_index, SortKey)` for member `TypeId` [id] (`bucket_index` in `0..=28`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [interner]: String interner resolving atom tags.
+/// - [id]: Member `TypeId`.
+///
+/// ## Returns
+/// `(bucket, key)` pair.
+local make_sort_key(arena: TypeArena, interner: StringInterner, id: int) -> (int, SortKey) {
+  rank = node_sort_rank(arena, id);
+  bucket = if rank < 28 then rank else 28;
+  key = match arena.nodes[id] {
+    #never -> #unit,
+    #unit -> #unit,
+    #rat -> #unit,
+    #utf8String -> #unit,
+    #bytes -> #unit,
+    #anyAtom -> #unit,
+    #any -> #unit,
+    #int(dom) -> #int(dom),
+    #float(fd) -> #float(fd),
+    #atom(sym) -> #atom(symbol_text(interner, sym)),
+    #atomPayload(tag, _) -> { #atomPayload(symbol_text(interner, tag)) },
+    _ -> #text,
+  };
+  (bucket, key)
+}
+
+/// Compares two [BucketEntry] items belonging to the same rank bucket.
+///
+/// ## Params
+/// - [pool]: Active document node pool.
+/// - [a]: Left bucket entry.
+/// - [b]: Right bucket entry.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_bucket_entry(pool: TyDocPool, a: BucketEntry, b: BucketEntry) -> int = match (a.key, b.key) {
+  (#unit, #unit) -> 0,
+  (#int(da), #int(db)) -> cmp_int_domain(da, db),
+  (#float(fa), #float(fb)) -> float_domain_cmp_canonical(fa, fb),
+  (#atom(sa), #atom(sb)) -> order_sign(str_cmp(sa, sb)),
+  (#atomPayload(ta), #atomPayload(tb)) -> {
+    c = order_sign(str_cmp(ta, tb));
+    if c != 0 then c else cmp_doc_lex(pool, a.doc, b.doc)
+  },
+  (#text, #text) -> cmp_doc_lex(pool, a.doc, b.doc),
+  _ -> 0,
+};
+
+/// Performs one bottom-up stable merge pass over sorted [BucketEntry] runs of size [width].
+///
+/// ## Params
+/// - [src]: Partially sorted bucket entries.
+/// - [width]: Current run width (`>= 1`).
+/// - [pool]: Active document node pool.
+///
+/// ## Returns
+/// Bucket entries with adjacent runs merged into sorted runs of size `2 * width`.
+local merge_pass_bucket(src: [BucketEntry], width: int, pool: TyDocPool) -> [BucketEntry] {
+  n = src.len;
+  eb: [BucketEntry] = [];
+  dummy = BucketEntry(key: #text, doc: 0);
+  loop {
+    initial start = 0;
+    initial .out = eb;
+    while start < n;
+    mid = if start + width < n then start + width else n;
+    end = if mid + width < n then mid + width else n;
+    out' = loop {
+      initial i = start;
+      initial j = mid;
+      initial .acc = out;
+      while i < mid || j < end;
+      if i >= mid {
+        acc' = acc.push(src[j] else #outOfBounds -> dummy);
+        j' = j + 1;
+      } else if j >= end {
+        acc' = acc.push(src[i] else #outOfBounds -> dummy);
+        i' = i + 1;
+      } else {
+        a = src[i] else #outOfBounds -> dummy;
+        b = src[j] else #outOfBounds -> dummy;
+        if cmp_bucket_entry(pool, a, b) <= 0 {
+          acc' = acc.push(a);
+          i' = i + 1;
+        } else {
+          acc' = acc.push(b);
+          j' = j + 1;
+        };
+      };
+    }.acc;
+    start' = end;
+  }.out
+}
+
+/// Stably sorts [items] within a single rank bucket in `$O(k \log k)` time.
+///
+/// ## Params
+/// - [pool]: Active document node pool.
+/// - [items]: Unsorted bucket entries.
+///
+/// ## Returns
+/// Canonically sorted bucket entries.
+local sort_bucket(pool: TyDocPool, items: [BucketEntry]) -> [BucketEntry] {
+  n = items.len;
+  if n <= 1 { items } else {
+    loop {
+      initial .buf = items;
+      initial width = 1;
+      while width < n;
+      buf' = merge_pass_bucket(buf, width, pool);
+      width' = width * 2;
+    }.buf
+  }
+}
+
+/// Linear-in-place (`RC=1`) update setting `buckets[idx]` to [val].
+///
+/// ## Params
+/// - [buckets]: Owned 29-bucket array.
+/// - [idx]: Bucket index in `0..29`.
+/// - [val]: Replacement bucket array.
+///
+/// ## Returns
+/// Updated 29-bucket array.
+local set_bucket(buckets: [[BucketEntry]], idx: int, val: [BucketEntry]) -> [[BucketEntry]] {
+  empty_all: [[BucketEntry]] = [];
+  if idx < 0 || idx >= buckets.len { buckets } else { buckets.set(idx, val) else #outOfBounds -> empty_all }
+}
+
+/// Initializes 29 empty canonical rank buckets (`0..=28`).
+///
+/// ## Returns
+/// Array of 29 empty [BucketEntry] lists.
+local make_empty_buckets() -> [[BucketEntry]] {
+  eb: [BucketEntry] = [];
+  all_b: [[BucketEntry]] = [];
+  loop i {
+    while i < 29;
+    initial .acc = all_b;
+    acc' = acc.push(eb);
+  }.acc
+}
+
+/// Finishes an associative `Union` (`" | "`) or `Inter` (`" & "`) operator by parenthesizing lower-precedence
+/// or `Diff` children, partitioning into 29 rank buckets, sorting each non-trivial bucket, and emitting a
+/// flat `#group`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [interner]: String interner.
+/// - [ids]: Child member `TypeId`s in arena order.
+/// - [sep]: Operator separator (`" | "` or `" & "`).
+/// - [op_prec]: Operator precedence ([types.print_doc.prec_union] or [types.print_doc.prec_inter]).
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the sorted associative `#group` pushed at [op_prec].
+finish_assoc_op(
+  arena: TypeArena,
+  interner: StringInterner,
+  ids: [int],
+  sep: Utf8String,
+  op_prec: int,
+  pool: TyDocPool,
+  out: [DocPrec],
+) -> DocStackOut {
+  (rest, vals) = pop_docs(out, ids.len);
+  lim = if ids.len < vals.len then ids.len else vals.len;
+  dummy_dp = DocPrec(doc: 0, prec: prec_atom());
+  eb: [BucketEntry] = [];
+  // Wrap children needing parentheses and scatter them into 29 rank buckets.
+  scattered = loop i {
+    while i < lim;
+    initial .p = pool;
+    initial .bs = make_empty_buckets();
+    id = ids[i] else #outOfBounds -> 0;
+    dp = vals[i] else #outOfBounds -> dummy_dp;
+    need_paren = dp.prec < op_prec || dp.prec == prec_diff();
+    wr = wrap_if(p, dp.doc, need_paren);
+    (b_idx, key) = make_sort_key(arena, interner, id);
+    entry: BucketEntry = BucketEntry(key:, doc: wr.id);
+    // Clear slot `b_idx` before pushing so the bucket stays uniquely owned (`RC=1`).
+    cur_b = bs[b_idx] else #outOfBounds -> eb;
+    bs1 = set_bucket(bs, b_idx, eb);
+    p' = wr.pool;
+    bs' = set_bucket(bs1, b_idx, cur_b.push(entry));
+  };
+  // Gather buckets in canonical rank order `0..29`, sorting buckets with > 1 entry.
+  ei: [int] = [];
+  parts = loop b {
+    while b < 29;
+    initial .acc = ei;
+    raw = scattered.bs[b] else #outOfBounds -> eb;
+    sorted = sort_bucket(scattered.p, raw);
+    acc' = loop k {
+      while k < sorted.len;
+      initial .inner = acc;
+      e = sorted[k] else #outOfBounds -> BucketEntry(key: #text, doc: 0);
+      inner' = inner.push(e.doc);
+    }.inner;
+  }.acc;
+  grp = tydoc_pool_group(scattered.p, "", sep, "", parts);
+  DocStackOut(pool: grp.pool, out: rest.push(DocPrec(doc: grp.id, prec: op_prec)))
+}

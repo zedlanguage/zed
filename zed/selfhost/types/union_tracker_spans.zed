@@ -1,0 +1,433 @@
+//! Discriminated-record indexing, atom/float residue materialization, and pure string/rational literal
+//! or-pattern helpers for `MatchTracker`.
+//!
+//! Mirrors the record, materialization, and literal-pattern helpers of
+//! `crates/zed-types/src/union_tracker_spans.rs` (span/range set operations live in `types.union.spans_int`).
+
+import domains.core_rat.{Rat, rat_eq, rat_from_int};
+
+import domains.finite_set.{fs_from_vec};
+
+import domains.injective.types_ops.{sort_ints};
+
+import types.arena_ctors.{arena_atom, arena_atom_payload, arena_float};
+
+import types.arena_node.{RecordField, TypeArena, TypeId};
+
+import types.arena_ops_union.{arena_union};
+
+import types.dnf.{Dnf};
+
+import types.dnf.indices.{ArenaTy, field_index, raw_ids, raw_result, typed_ids};
+
+import types.dnf.scalar_float.{FloatSet};
+
+import types.float_domain.{FloatKind, KeyRange, float_domain_from_key_range};
+
+import types.union.pat.{PatArena, pat_get};
+
+/// Result of [try_index_discriminated_records].
+///
+/// ## Fields
+/// - [ok]: `true` when `scrutinee` is a union of `>= 4` records uniquely keyed by a bare atom field.
+/// - [disc_field]: Interned discriminant field `SymId`.
+/// - [by_tag]: Map from bare atom tag `SymId` to variant record `TypeId`.
+struct DiscRecordIndexOut { ok: bool, disc_field: int, by_tag: Map(int, int) }
+
+/// Result of [extract_record_disc_tags].
+///
+/// ## Fields
+/// - [ok]: `true` when `ty` is a union of records carrying bare-atom discriminant tags.
+/// - [tags]: Sorted deduplicated discriminant tag `SymId`s.
+struct DiscTagsOut { ok: bool, tags: [int] }
+
+/// Pure string-only or rational-only literal or-pattern classification.
+///
+/// ## Variants
+/// - [#none]: Pattern contains non-literal or mixed sub-patterns.
+/// - [#strs]: Pure disjunction of string literal `SymId`s.
+/// - [#rats]: Pure disjunction of rational literals [Rat].
+type PureLitOr = #none | #strs([int]) | #rats([Rat]);
+
+/// Attempts to index a `>= 4`-member record union by a unique bare-atom discriminant field.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [scrutinee]: Candidate union `TypeId`.
+///
+/// ## Returns
+/// [DiscRecordIndexOut].
+try_index_discriminated_records(arena: TypeArena, scrutinee: int) -> DiscRecordIndexOut {
+  em: Map(int, int) = {};
+  match arena.nodes[scrutinee] {
+    #union(members_ids) -> {
+      if members_ids.len < 4 { DiscRecordIndexOut(ok: false, disc_field: 0, by_tag: em) } else {
+        m0 = (members_ids[0] else #outOfBounds -> TypeId(raw: -1)).raw;
+        match arena.nodes[m0] {
+          #record(first) -> {
+            dummy_rf = RecordField(name: 0, ty: TypeId(raw: -1));
+            res = loop i {
+              while i < first.fields.len;
+              initial .found = false;
+              initial .df = 0;
+              initial .bt = em;
+              if !found {
+                cf = first.fields[i] else #outOfBounds -> dummy_rf;
+                is_atom = match arena.nodes[cf.ty.raw] { #atom(_) -> true, _ -> false };
+                if is_atom {
+                  chk = loop j {
+                    while j < members_ids.len;
+                    initial .ok = true;
+                    initial .map = em;
+                    if ok {
+                      m = (members_ids[j] else #outOfBounds -> TypeId(raw: -1)).raw;
+                      match arena.nodes[m] {
+                        #record(rec) -> match field_index(rec, cf.name) {
+                          #notFound -> {
+                            ok' = false;
+                          },
+                          ft -> match arena.nodes[ft] {
+                            #atom(tag) -> if map.contains(tag) {
+                              ok' = false;
+                            } else {
+                              map' = map.set(tag, m);
+                            },
+                            _ -> {
+                              ok' = false;
+                            },
+                          },
+                        },
+                        _ -> {
+                          ok' = false;
+                        },
+                      };
+                    };
+                  };
+                  if chk.ok {
+                    found' = true;
+                    df' = cf.name;
+                    bt' = chk.map;
+                  };
+                };
+              };
+            };
+            DiscRecordIndexOut(ok: res.found, disc_field: res.df, by_tag: res.bt)
+          },
+          _ -> DiscRecordIndexOut(ok: false, disc_field: 0, by_tag: em),
+        }
+      }
+    },
+    _ -> DiscRecordIndexOut(ok: false, disc_field: 0, by_tag: em),
+  }
+}
+
+/// Extracts bare atom `SymId`s from a union of bare atoms into [out].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Candidate bare-atom union `TypeId`.
+/// - [out]: Existing tag accumulator.
+///
+/// ## Returns
+/// `(ok, extended_tags)`.
+local extract_bare_atoms_into(arena: TypeArena, ty: int, out: [int]) -> (bool, [int]) {
+  ei: [int] = [];
+  res = loop {
+    initial stack = [ty];
+    initial .acc = out;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, id) = stack.pop() else #empty -> (ei, -1);
+    match arena.nodes[id] {
+      #atom(sym) -> {
+        stack' = srest;
+        acc' = acc.push(sym);
+      },
+      #union(items_ids) -> {
+        items = raw_ids(items_ids);
+        stack' = srest.concat(items);
+      },
+      _ -> {
+        stack' = srest;
+        ok' = false;
+      },
+    };
+  };
+  (res.ok, res.acc)
+}
+
+/// Extracts sorted deduplicated bare-atom discriminant tags for [disc_field] from [ty].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Record or union-of-records `TypeId`.
+/// - [disc_field]: Discriminant field `SymId`.
+///
+/// ## Returns
+/// [DiscTagsOut].
+extract_record_disc_tags(arena: TypeArena, ty: int, disc_field: int) -> DiscTagsOut {
+  ei: [int] = [];
+  res = loop {
+    initial stack = [ty];
+    initial .tags = ei;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, id) = stack.pop() else #empty -> (ei, -1);
+    match arena.nodes[id] {
+      #union(items_ids) -> {
+        items = raw_ids(items_ids);
+        stack' = srest.concat(items);
+      },
+      #record(rec) -> match field_index(rec, disc_field) {
+        #notFound -> {
+          stack' = srest;
+          ok' = false;
+        },
+        fty -> {
+          (eok, ntags) = extract_bare_atoms_into(arena, fty, tags);
+          stack' = srest;
+          ok' = eok;
+          tags' = ntags;
+        },
+      },
+      _ -> {
+        stack' = srest;
+        ok' = false;
+      },
+    };
+  };
+  if !res.ok || res.tags.len == 0 { DiscTagsOut(ok: false, tags: ei) } else {
+    DiscTagsOut(ok: true, tags: fs_from_vec(res.tags).elems)
+  }
+}
+
+/// Materializes live bare and payload atom maps into a canonical sorted union `TypeId`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [live_bare]: Set of live bare atom `SymId`s.
+/// - [live_payloads]: Map from payload atom `SymId` to remaining payload `TypeId`.
+///
+/// ## Returns
+/// [ArenaTy] with canonical atom union `TypeId`.
+materialize_atoms(arena: TypeArena, live_bare: Map(int, bool), live_payloads: Map(int, int)) -> ArenaTy {
+  bare_ks = sort_ints(live_bare.keys());
+  pay_ks = sort_ints(live_payloads.keys());
+  ei: [int] = [];
+  r1 = loop i {
+    while i < bare_ks.len;
+    initial .ar = arena;
+    initial .items = ei;
+    s = raw_result(arena_atom(ar, bare_ks[i] else #outOfBounds -> 0));
+    ar' = s.arena;
+    items' = items.push(s.id);
+  };
+  r2 = loop i {
+    while i < pay_ks.len;
+    initial .ar = r1.ar;
+    initial .items = r1.items;
+    tag = pay_ks[i] else #outOfBounds -> 0;
+    pty = live_payloads.get(tag) else #notFound -> ar.never.raw;
+    s = raw_result(arena_atom_payload(ar, tag, TypeId(raw: pty)));
+    ar' = s.arena;
+    items' = items.push(s.id);
+  };
+  raw_result(arena_union(r2.ar, typed_ids(r2.items)))
+}
+
+/// Materializes sorted IEEE [ranges] and [may_nan] into a canonical union `TypeId`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [kind]: IEEE 754 precision tag.
+/// - [ranges]: Sorted disjoint [KeyRange] array.
+/// - [may_nan]: `true` when `NaN` remains uncovered.
+///
+/// ## Returns
+/// [ArenaTy] with canonical float union `TypeId`.
+materialize_float_ranges(arena: TypeArena, kind: FloatKind, ranges: [KeyRange], may_nan: bool) -> ArenaTy {
+  ei: [int] = [];
+  dummy = KeyRange(lo: 0, hi: 0);
+  r1 = loop i {
+    while i < ranges.len;
+    initial .ar = arena;
+    initial .items = ei;
+    r = ranges[i] else #outOfBounds -> dummy;
+    fd = float_domain_from_key_range(
+      kind,
+      if true then KeyRange(lo: r.lo, hi: r.hi) else #none,
+      i == 0 && may_nan,
+    );
+    s = raw_result(arena_float(ar, fd));
+    ar' = s.arena;
+    items' = items.push(s.id);
+  };
+  if r1.items.len == 0 && may_nan {
+    s = raw_result(
+      arena_float(
+        r1.ar,
+        float_domain_from_key_range(kind, if false then KeyRange(lo: 0, hi: 0) else #none, true),
+      ),
+    );
+    raw_result(arena_union(s.arena, typed_ids([s.id])))
+  } else { raw_result(arena_union(r1.ar, typed_ids(r1.items))) }
+}
+
+/// Extracts the [FloatSet] for precision [kind] from [dnf].
+///
+/// ## Params
+/// - [dnf]: Carrier-partitioned DNF.
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Corresponding [FloatSet].
+dnf_float_set(dnf: Dnf, kind: FloatKind) -> FloatSet = match kind {
+  #f16 -> dnf.f16,
+  #bf16 -> dnf.bf16,
+  #f32 -> dnf.f32,
+  #f64 -> dnf.f64,
+};
+
+/// Classifies [root] when it is a pure disjunction of string literals or of rational literals.
+///
+/// ## Params
+/// - [pats]: Pattern arena.
+/// - [root]: Root `PatIdx`.
+///
+/// ## Returns
+/// [PureLitOr] (`#none` if mixed or non-literal).
+collect_pure_lit_or(pats: PatArena, root: int) -> PureLitOr {
+  ei: [int] = [];
+  er: [Rat] = [];
+  res = loop {
+    initial stack = [root];
+    initial .strs = ei;
+    initial .rats = er;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (ei, -1);
+    match pat_get(pats, cur) {
+      #strLit(s) -> {
+        stack' = srest;
+        strs' = strs.push(s);
+      },
+      #ratLit(r) -> {
+        stack' = srest;
+        rats' = rats.push(r);
+      },
+      #or(alts) -> if alts.len == 0 {
+        stack' = srest;
+        ok' = false;
+      } else {
+        stack' = loop i {
+          while i < alts.len;
+          initial .st = srest;
+          st' = st.push(alts[alts.len - 1 - i] else #outOfBounds -> -1);
+        }.st;
+      },
+      _ -> {
+        stack' = srest;
+        ok' = false;
+      },
+    };
+  };
+  if !res.ok { #none } else if res.strs.len > 0 && res.rats.len == 0 { #strs(res.strs) } else if res.strs.len
+    == 0
+    && res.rats.len > 0 { #rats(res.rats) } else { #none }
+}
+
+/// Collects all top-level string and rational literals reachable through `#or` spines from [root].
+///
+/// ## Params
+/// - [pats]: Pattern arena.
+/// - [root]: Root `PatIdx`.
+///
+/// ## Returns
+/// `(str_syms, rats)`.
+collect_top_or_lits(pats: PatArena, root: int) -> ([int], [Rat]) {
+  ei: [int] = [];
+  er: [Rat] = [];
+  res = loop {
+    initial stack = [root];
+    initial .strs = ei;
+    initial .rats = er;
+    while stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (ei, -1);
+    match pat_get(pats, cur) {
+      #strLit(s) -> {
+        stack' = srest;
+        strs' = strs.push(s);
+      },
+      #ratLit(r) -> {
+        stack' = srest;
+        rats' = rats.push(r);
+      },
+      #or(alts) -> {
+        stack' = loop i {
+          while i < alts.len;
+          initial .st = srest;
+          st' = st.push(alts[alts.len - 1 - i] else #outOfBounds -> -1);
+        }.st;
+      },
+      _ -> {
+        stack' = srest;
+      },
+    };
+  };
+  (res.strs, res.rats)
+}
+
+/// Returns `true` iff pure literal or-alternative [alt] is completely shadowed by [prev_alts].
+///
+/// ## Params
+/// - [pats]: Pattern arena.
+/// - [prev_alts]: Preceding sibling alternative `PatIdx`s.
+/// - [alt]: Candidate alternative `PatIdx`.
+///
+/// ## Returns
+/// `true` when every literal in [alt] already appears in [prev_alts].
+or_alt_shadowed_by_prev_lits(pats: PatArena, prev_alts: [int], alt: int) -> bool = match collect_pure_lit_or(
+  pats,
+  alt,
+) {
+  #none -> false,
+  #strs(syms) -> {
+    em: Map(int, bool) = {};
+    prev_s = loop i {
+      while i < prev_alts.len;
+      initial .acc = em;
+      (ss, _) = collect_top_or_lits(pats, prev_alts[i] else #outOfBounds -> -1);
+      acc' = loop j {
+        while j < ss.len;
+        initial .m = acc;
+        m' = m.set(ss[j] else #outOfBounds -> 0, true);
+      }.m;
+    }.acc;
+    loop i {
+      while i < syms.len;
+      initial .all_hit = true;
+      all_hit' = all_hit && prev_s.contains(syms[i] else #outOfBounds -> 0);
+    }.all_hit
+  },
+  #rats(rats) -> {
+    er: [Rat] = [];
+    dummy = rat_from_int(0);
+    prev_r = loop i {
+      while i < prev_alts.len;
+      initial .acc = er;
+      (_, rs) = collect_top_or_lits(pats, prev_alts[i] else #outOfBounds -> -1);
+      acc' = acc.concat(rs);
+    }.acc;
+    loop i {
+      while i < rats.len;
+      initial .all_hit = true;
+      r = rats[i] else #outOfBounds -> dummy;
+      hit = loop j {
+        while j < prev_r.len;
+        initial .eq = false;
+        eq' = eq || rat_eq(prev_r[j] else #outOfBounds -> dummy, r);
+      }.eq;
+      all_hit' = all_hit && hit;
+    }.all_hit
+  },
+};

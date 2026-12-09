@@ -1,0 +1,451 @@
+//! Iterative semantic emptiness engine with coinductive hypotheses.
+//!
+//! Every query (`t = never`, `a <: b`, `⋂ pos ∖ ⋃ neg = never`, or a normalized DNF) runs as an explicit goal
+//! stack over a [types.empty.goal.GoalPool] with a boolean value stack, so recursion depth stays constant.
+//! `All`/`Any` goals short-circuit, `Negate` flips the next result, and guard goals track the coinduction and
+//! function-guard depths used by the recursive-type rules.
+//!
+//! Mirrors `crates/zed-types/src/empty.rs`.
+//!
+//! ## Example
+//! ```zed pseudo
+//! import types.empty.{is_empty};
+//! ```
+
+import types.dnf.indices.{solver_capacity};
+
+import types.arena_node.{TypeArena};
+
+import types.dnf.{Dnf};
+
+import types.empty.coind.{CoindState, coind_reset_query, coind_state_new};
+
+import types.empty.dnf_step.{step_dnf_goal};
+
+import types.empty.goal.{
+  GoalNode,
+  WorkCtx,
+  WorkStepRes,
+  goal_get,
+  work_ctx_new,
+  work_peek_val,
+  work_pop_val,
+  work_push_id,
+  work_push_node,
+  work_push_val,
+};
+
+import types.empty.states.{MemoKey, OptionalBound, OptMemo};
+
+import types.empty_coll.{step_array_partition};
+
+import types.empty_fast.{int_sub_bound_dnf, step_payload_goal};
+
+import types.empty_fn.{step_fn_disj};
+
+import types.empty_fn_multi.{step_fn_work};
+
+import types.empty_mu.{coind_pop, coind_record_non_coind};
+
+import types.empty_mu_steps.{MuStepRes, step_conj_diff_goal, step_empty_type_goal, step_subtype_goal};
+
+import types.empty_tuple.{step_tuple_work};
+
+import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
+
+/// Boolean answer or a structured refusal.
+///
+/// ## Variants
+/// - [#ok]: Decided answer.
+/// - [#refusal]: The question is outside the decidable fragment or over budget.
+type BoolRes = #ok(bool) | #refusal(TypeRefusal);
+
+/// Reusable emptiness engine. Memo tables persist across queries on one arena.
+///
+/// ## Fields
+/// - [arena]: Type arena all queries refer to.
+/// - [coind]: Coinductive hypothesis and memo state.
+/// - [neg_depth]: Number of enclosing `Negate` goals.
+/// - [saw_conservative]: `true` once a conservative `false` was produced in the current query.
+struct EmptyEngine { arena: TypeArena, coind: CoindState, neg_depth: int, saw_conservative: bool }
+
+/// Answer of one engine query together with the updated engine.
+///
+/// ## Fields
+/// - [engine]: Engine after the query (memo tables updated).
+/// - [ans]: Query answer.
+struct EngineOut { engine: EmptyEngine, ans: bool }
+
+/// Result of one engine query.
+///
+/// ## Variants
+/// - [#ok]: Answer and updated engine.
+/// - [#refusal]: Structured refusal.
+type EngineRes = #ok(EngineOut) | #refusal(TypeRefusal);
+
+/// Engine plus work context while a query runs.
+///
+/// ## Fields
+/// - [eng]: Engine state.
+/// - [ctx]: Goal pool, goal stack, and value stack.
+struct RunState { eng: EmptyEngine, ctx: WorkCtx }
+
+/// Result of one goal step.
+///
+/// ## Variants
+/// - [#ok]: Updated run state.
+/// - [#refusal]: The step refused; the query stops.
+type RunRes = #ok(RunState) | #refusal(TypeRefusal);
+
+/// Creates an engine with empty memo tables.
+///
+/// ## Params
+/// - [arena]: Type arena.
+///
+/// ## Returns
+/// Fresh [EmptyEngine].
+///
+/// ## Example
+/// ```zed pseudo
+/// import types.empty.{empty_engine_new};
+/// ```
+empty_engine_new(arena: TypeArena) -> EmptyEngine = EmptyEngine(
+  arena:,
+  coind: coind_state_new(),
+  neg_depth: 0,
+  saw_conservative: false,
+);
+
+/// Returns the arena the engine was created for.
+///
+/// ## Params
+/// - [eng]: Engine.
+///
+/// ## Returns
+/// The engine's [TypeArena].
+engine_arena(eng: EmptyEngine) -> TypeArena = eng.arena;
+
+/// Decides `ty = never`.
+///
+/// ## Params
+/// - [eng]: Engine.
+/// - [ty]: `TypeId` to test.
+///
+/// ## Returns
+/// [EngineRes] with `ans: true` when [ty] is empty.
+///
+/// ## Fails
+/// - Arena capacity overflow or any rule refusal.
+engine_is_empty(eng: EmptyEngine, ty: int) -> EngineRes = engine_run_goal(eng, #emptyType(ty));
+
+/// Decides `sub <: sup`.
+///
+/// ## Params
+/// - [eng]: Engine.
+/// - [sub]: Candidate subtype.
+/// - [sup]: Candidate supertype.
+///
+/// ## Returns
+/// [EngineRes] with `ans: true` when [sub] is a subtype of [sup].
+///
+/// ## Fails
+/// - Arena capacity overflow or any rule refusal.
+engine_is_subtype(eng: EmptyEngine, sub: int, sup: int) -> EngineRes = engine_run_goal(
+  eng,
+  #subtype((sub, sup)),
+);
+
+/// Decides `⋂ pos ∖ ⋃ neg = never`.
+///
+/// ## Params
+/// - [eng]: Engine.
+/// - [pos]: Positive `TypeId`s.
+/// - [neg]: Negative `TypeId`s.
+///
+/// ## Returns
+/// [EngineRes] with `ans: true` when the difference is empty.
+///
+/// ## Fails
+/// - Arena capacity overflow or any rule refusal.
+engine_is_conj_diff_empty(eng: EmptyEngine, pos: [int], neg: [int]) -> EngineRes = engine_run_goal(
+  eng,
+  #conjDiff((pos, neg)),
+);
+
+/// Decides emptiness of a normalized DNF.
+///
+/// ## Params
+/// - [eng]: Engine.
+/// - [dnf]: Normalized DNF.
+///
+/// ## Returns
+/// [EngineRes] with `ans: true` when [dnf] denotes `never`.
+///
+/// ## Fails
+/// - Arena capacity overflow or any rule refusal.
+engine_is_dnf_empty(eng: EmptyEngine, dnf: Dnf) -> EngineRes = engine_run_goal(eng, #dnf(dnf));
+
+/// One-shot emptiness test with a fresh engine.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: `TypeId` to test.
+///
+/// ## Returns
+/// `#ok(true)` when [ty] is empty.
+///
+/// ## Fails
+/// - Arena capacity overflow or any rule refusal.
+///
+/// ## Example
+/// ```zed pseudo
+/// import types.empty.{is_empty};
+/// ```
+is_empty(arena: TypeArena, ty: int) -> BoolRes = match engine_is_empty(empty_engine_new(arena), ty) {
+  #ok(o) -> #ok(o.ans),
+  #refusal(r) -> #refusal(r),
+};
+
+/// Runs [root] to completion on a fresh goal stack.
+///
+/// ## Params
+/// - [eng]: Engine.
+/// - [root]: Root goal.
+///
+/// ## Returns
+/// The top value left on the value stack (`false` if none), with the engine.
+///
+/// ## Fails
+/// - Arena capacity overflow or the first refusal raised by a step.
+local engine_run_goal(eng: EmptyEngine, root: GoalNode) -> EngineRes = match solver_capacity(eng.arena) {
+  #refusal(r) -> #refusal(r),
+  _ -> {
+    e0 = eng with { coind = coind_reset_query(eng.coind), neg_depth = 0, saw_conservative = false };
+    res = loop {
+      initial .st = RunState(eng: e0, ctx: work_ctx_new(root));
+      initial .fail: #none | #some(TypeRefusal) = #none;
+      initial live = true;
+      while live && st.ctx.stack.len > 0;
+      ei: [int] = [];
+      (rest, id) = st.ctx.stack.pop() else #empty -> (ei, -1);
+      s1 = st with { ctx = st.ctx with { stack = rest } };
+      match step_goal(s1, goal_get(s1.ctx.pool, id)) {
+        #ok(s2) -> {
+          st' = s2;
+        },
+        #refusal(r) -> {
+          fail' = #some(r);
+          live' = false;
+        },
+      };
+    };
+    match res.fail {
+      #some(r) -> #refusal(r),
+      #none -> {
+        (_, v) = work_pop_val(res.st.ctx);
+        #ok(EngineOut(engine: res.st.eng, ans: v))
+      },
+    }
+  },
+};
+
+/// Dispatches one goal to its rule.
+///
+/// ## Params
+/// - [s]: Run state with the goal already popped.
+/// - [goal]: Goal node.
+///
+/// ## Returns
+/// Updated run state or a refusal.
+local step_goal(s: RunState, goal: GoalNode | #outOfBounds) -> RunRes {
+  a = s.eng.arena;
+  c = s.eng.coind;
+  nd = s.eng.neg_depth;
+  match goal {
+    #outOfBounds -> #refusal(refusal_compound_dnf_cross_product("invalid solver goal index")),
+    #emptyType(ty) -> from_mu(s, step_empty_type_goal(a, c, nd, ty, s.ctx)),
+    #subtype((sub, sup)) -> from_mu(s, step_subtype_goal(a, c, nd, sub, sup, s.ctx)),
+    #conjDiff((pos, neg)) -> from_mu(s, step_conj_diff_goal(a, c, nd, pos, neg, s.ctx)),
+    #intSubBound((ty, hi)) -> step_int_sub_bound(s, ty, hi),
+    #dnf(d) -> match step_dnf_goal(a, d, s.ctx) {
+      #ok(o) -> {
+        g = if o.guarded then 1 else 0;
+        #ok(RunState(eng: s.eng with { coind = c with { guard_depth = c.guard_depth + g } }, ctx: o.ctx))
+      },
+      #refusal(r) -> #refusal(r),
+    },
+    #payload(expr) -> from_work(s, step_payload_goal(a, expr, s.ctx)),
+    #tupleWork(st) -> from_work(s, step_tuple_work(a, st, s.ctx)),
+    #fnWork(st) -> from_work(s, step_fn_work(a, st, s.ctx)),
+    #fnDisj(st) -> from_work(s, step_fn_disj(a, st, s.ctx)),
+    #arrayPartition(st) -> from_work(s, step_array_partition(st, s.ctx)),
+    #all((pending, memo)) -> #ok(step_combinator(s, true, pending, memo)),
+    #allCont((pending, memo)) -> #ok(step_combinator_cont(s, true, pending, memo)),
+    #any((pending, memo)) -> #ok(step_combinator(s, false, pending, memo)),
+    #anyCont((pending, memo)) -> #ok(step_combinator_cont(s, false, pending, memo)),
+    #negate(inner) -> {
+      c1 = work_push_node(s.ctx, #flipTop);
+      #ok(RunState(eng: s.eng with { neg_depth = nd + 1 }, ctx: work_push_id(c1, inner)))
+    },
+    #flipTop -> {
+      (c1, v) = work_pop_val(s.ctx);
+      #ok(RunState(eng: s.eng with { neg_depth = sat_dec(nd) }, ctx: work_push_val(c1, !v)))
+    },
+    #conservativeFalse(reason) -> step_conservative_false(s, reason),
+    #recordMemo(key) -> {
+      (has, v) = work_peek_val(s.ctx);
+      #ok(if has then s with { eng = record_memo(s.eng, key, v) } else s)
+    },
+    #popCoind -> {
+      (has, v) = work_peek_val(s.ctx);
+      eng = if has then s.eng with { coind = coind_pop(c, v, s.eng.saw_conservative) } else s.eng;
+      #ok(s with { eng = eng })
+    },
+    #leaveGuard -> #ok(
+      s with { eng = s.eng with { coind = c with { guard_depth = sat_dec(c.guard_depth) } } },
+    ),
+    #fnGuard(inner) -> {
+      c1 = work_push_node(s.ctx, #leaveFnGuard);
+      e1 = s.eng with { coind = c with { fn_depth = c.fn_depth + 1 } };
+      #ok(RunState(eng: e1, ctx: work_push_id(c1, inner)))
+    },
+    #leaveFnGuard -> #ok(s with { eng = s.eng with { coind = c with { fn_depth = sat_dec(c.fn_depth) } } }),
+  }
+}
+
+/// Saturating decrement at `0` (Rust `saturating_sub(1)` on `usize`).
+///
+/// ## Params
+/// - [n]: Counter.
+///
+/// ## Returns
+/// `n - 1`, or `0` when [n] is `0`.
+local sat_dec(n: int) -> int = if n > 0 then n - 1 else 0;
+
+/// Folds a recursive-rule step result into the run state.
+///
+/// ## Params
+/// - [s]: Run state.
+/// - [r]: Step result with updated coinduction state and context.
+///
+/// ## Returns
+/// Updated run state or the refusal.
+local from_mu(s: RunState, r: MuStepRes) -> RunRes = match r {
+  #ok(o) -> #ok(RunState(eng: s.eng with { coind = o.coind }, ctx: o.ctx)),
+  #refusal(x) -> #refusal(x),
+};
+
+/// Folds a work-rule step result into the run state.
+///
+/// ## Params
+/// - [s]: Run state.
+/// - [r]: Step result with the updated context.
+///
+/// ## Returns
+/// Updated run state or the refusal.
+local from_work(s: RunState, r: WorkStepRes) -> RunRes = match r {
+  #ok(ctx) -> #ok(s with { ctx = ctx }),
+  #refusal(x) -> #refusal(x),
+};
+
+/// Expands an integer sub-bound goal into its DNF, or answers `false`.
+///
+/// ## Params
+/// - [s]: Run state.
+/// - [ty]: Integer type.
+/// - [hi]: Optional upper bound.
+///
+/// ## Returns
+/// Updated run state or a refusal.
+local step_int_sub_bound(s: RunState, ty: int, hi: OptionalBound) -> RunRes = match int_sub_bound_dnf(
+  s.eng.arena,
+  ty,
+  hi,
+) {
+  #some(d) -> #ok(s with { ctx = work_push_node(s.ctx, #dnf(d)) }),
+  #none -> #ok(s with { ctx = work_push_val(s.ctx, false) }),
+  #refusal(r) -> #refusal(r),
+};
+
+/// Conservative `false` for an unproven cover; refused under negation, where it would turn into an unsound
+/// `true`.
+///
+/// ## Params
+/// - [s]: Run state.
+/// - [reason]: Description of the unproven cover.
+///
+/// ## Returns
+/// Updated run state, or a refusal when inside a `Negate`.
+///
+/// ## Fails
+/// - `#compoundDnfCrossProduct` when `neg_depth > 0`.
+local step_conservative_false(s: RunState, reason: Utf8String) -> RunRes = if s.eng.neg_depth > 0 {
+  #refusal(
+    refusal_compound_dnf_cross_product(reason ++ " cannot be negated without complete disjunction splitting"),
+  )
+} else { #ok(RunState(eng: s.eng with { saw_conservative = true }, ctx: work_push_val(s.ctx, false))) };
+
+/// Starts or finishes an `All` (`is_all`) or `Any` combinator.
+///
+/// ## Params
+/// - [s]: Run state.
+/// - [is_all]: `true` for `All`, `false` for `Any`.
+/// - [pending]: Child goal IDs; the last one runs first.
+/// - [memo]: Optional memo key for the combinator's answer.
+///
+/// ## Returns
+/// Run state with the neutral answer pushed when no child is left, otherwise with the continuation and the
+/// next child pushed.
+local step_combinator(s: RunState, is_all: bool, pending: [int], memo: OptMemo) -> RunState = if pending.len
+  == 0 { RunState(eng: record_opt(s.eng, memo, is_all), ctx: work_push_val(s.ctx, is_all)) } else {
+  (rest, first) = pending.pop() else #empty -> (pending, -1);
+  cont = if is_all then #allCont((rest, memo)) else #anyCont((rest, memo));
+  s with { ctx = work_push_id(work_push_node(s.ctx, cont), first) }
+};
+
+/// Consumes one child answer of an `All`/`Any` combinator.
+///
+/// ## Params
+/// - [s]: Run state with the child answer on top.
+/// - [is_all]: `true` for `All`, `false` for `Any`.
+/// - [pending]: Remaining child goal IDs.
+/// - [memo]: Optional memo key.
+///
+/// ## Returns
+/// Run state with the deciding answer pushed, or the next child scheduled.
+local step_combinator_cont(s: RunState, is_all: bool, pending: [int], memo: OptMemo) -> RunState {
+  (c1, res) = work_pop_val(s.ctx);
+  if res != is_all {
+    // A `false` under `All` or a `true` under `Any` decides the combinator.
+    RunState(eng: record_opt(s.eng, memo, res), ctx: work_push_val(c1, res))
+  } else { step_combinator(s with { ctx = c1 }, is_all, pending, memo) }
+}
+
+/// Records [val] under [memo] when a key is present.
+///
+/// ## Params
+/// - [eng]: Engine.
+/// - [memo]: Optional memo key.
+/// - [val]: Answer to record.
+///
+/// ## Returns
+/// Updated engine.
+local record_opt(eng: EmptyEngine, memo: OptMemo, val: bool) -> EmptyEngine = if memo.has then record_memo(
+  eng,
+  memo.key,
+  val,
+) else eng;
+
+/// Records [val] for [key] as a non-coinductive answer.
+///
+/// ## Params
+/// - [eng]: Engine.
+/// - [key]: Memo key.
+/// - [val]: Answer to record.
+///
+/// ## Returns
+/// Updated engine.
+local record_memo(eng: EmptyEngine, key: MemoKey, val: bool) -> EmptyEngine {
+  ckey = match key { #empty(ty) -> #empty(ty), #subtype((sub, sup)) -> #subtype((sub, sup)) };
+  eng with { coind = coind_record_non_coind(eng.coind, ckey, val, eng.saw_conservative) }
+}

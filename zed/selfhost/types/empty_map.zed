@@ -1,0 +1,492 @@
+//! Iterative semantic emptiness and subtyping rules for two-bound morphisms `(L .. U) -> V` and finite maps
+//! `Map(K, V)`.
+//!
+//! A morphism `M(L, U, V, f)` is a partial function whose domain contains `L`, lies inside `U`, maps into
+//! `V`, and is finite when `f` holds. Unary functions `Fn([P], R)` are read as `M(P, any, R, false)`. Finite
+//! intersections are closed: `⋂ M(L_i, U_i, V_i, f_i) = M(⋃ L_i, ⋂ U_i, ⋂ V_i, ⋁ f_i)`.
+//!
+//! Mirrors `crates/zed-types/src/empty_map.rs`.
+
+import domains.finite_set.{fs_from_vec};
+
+import types.arena_node.{TypeId, TypeArena};
+
+import types.coll_rules.{is_provably_infinite_domain};
+
+import types.dnf.indices.{raw_ids};
+
+import types.empty.coll_parts.{fin_is, pair_not_sub_goals};
+
+import types.empty.fast_classify.{ConjFiniteness, classify_conj_finiteness};
+
+import types.empty.fast_cover.{
+  BoundEntry,
+  bound_entry_new,
+  pure_int_bounds,
+  pure_int_cover_collect,
+  pure_int_cover_new,
+};
+
+import types.empty.goal.{GoalNode, GoalPool, PoolGoal, SchedOut, goal_alloc};
+
+import types.empty.goal_build.{
+  goal_all_ids,
+  goal_all_nodes,
+  goal_any_ids,
+  goal_any_nodes,
+  goal_any_rev,
+  goal_not,
+  goal_true,
+};
+
+/// Components of one morphism-like literal.
+///
+/// ## Fields
+/// - [guarantee]: Lower domain bound `L`.
+/// - [permission]: Upper domain bound `U`.
+/// - [val]: Value type `V`.
+/// - [finite]: `true` when the morphism must have a finite domain.
+struct MorphParts { guarantee: int, permission: int, val: int, finite: bool }
+
+/// Fallback [MorphParts] used only for out-of-bounds reads that cannot occur.
+///
+/// ## Returns
+/// Morphism parts with every ID `0`.
+local morph_empty() -> MorphParts = MorphParts(guarantee: 0, permission: 0, val: 0, finite: false);
+
+/// Reads the [MorphParts] of a morphism or unary function node.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: Type ID.
+///
+/// ## Returns
+/// `#some(parts)` for `#morphism` and unary `#fn`, `#none` otherwise.
+local extract_morphism(arena: TypeArena, id: int) -> #none | #some(MorphParts) = match arena.nodes[id] {
+  #morphism({ raw: guarantee }, { raw: permission }, { raw: val }, finite) -> #some(
+    MorphParts(guarantee:, permission:, val:, finite:),
+  ),
+  #fnTy(params_ids, { raw: ret }) -> {
+    if params_ids.len == 1 {
+      g = (params_ids[0] else #outOfBounds -> TypeId(raw: 0)).raw;
+      #some(MorphParts(guarantee: g, permission: arena.any.raw, val: ret, finite: false))
+    } else { #none }
+  },
+  _ -> #none,
+};
+
+/// Collects the [MorphParts] of every morphism-like literal in [ids], in order.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ids]: Literal IDs.
+///
+/// ## Returns
+/// One parts record per morphism-like literal.
+local extract_morphisms(arena: TypeArena, ids: [int]) -> [MorphParts] {
+  em: [MorphParts] = [];
+  loop i {
+    while i < ids.len;
+    initial .acc = em;
+    acc' = match extract_morphism(arena, ids[i] else #outOfBounds -> arena.never.raw) {
+      #some(m) -> acc.push(m),
+      #none -> acc,
+    };
+  }.acc
+}
+
+/// Returns `true` iff [id] is a `Morphism` node.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: Type ID.
+///
+/// ## Returns
+/// `true` for `#morphism`.
+local is_morphism_node(arena: TypeArena, id: int) -> bool = match arena.nodes[id] {
+  #morphism(_, _, _, _) -> true,
+  _ -> false,
+};
+
+/// Schedules semantic emptiness checks for a morphism [types.dnf_compound.CompoundClause].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_conj]: Positive conjuncts.
+/// - [pos_disj]: Positive disjuncts.
+/// - [neg]: Negative literals.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut]; `ok: false` when the clause is proven non-empty without scheduling goals.
+schedule_map_clause(
+  arena: TypeArena,
+  pos_conj: [int],
+  pos_disj: [int],
+  neg: [int],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  is_universe = pos_conj.len == 0 && pos_disj.len == 0;
+  all_pos = pos_conj.concat(pos_disj);
+  has_morph = loop i {
+    while i < all_pos.len;
+    initial .hit = false;
+    hit' = hit || is_morphism_node(arena, all_pos[i] else #outOfBounds -> arena.never.raw);
+  }.hit;
+  neg_maps = extract_morphisms(arena, neg);
+  if !is_universe && !has_morph { SchedOut(pool:, out:, ok: true) } else if is_universe {
+    schedule_universe_minus_maps(arena, neg_maps, pool, out)
+  } else if pos_conj.len > 0 {
+    g = map_conj_goal(arena, extract_morphisms(arena, pos_conj), neg_maps, pool);
+    SchedOut(pool: g.pool, out: out.push(g.id), ok: true)
+  } else { schedule_map_disj(arena, pos_disj, neg, neg_maps, pool, out) }
+}
+
+/// Schedules a disjunction of positive morphisms, pre-filtering negatives by an interval index over
+/// pure-integer permissions of negatives with empty guarantee.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_disj]: Positive disjuncts.
+/// - [neg]: Negative literal IDs (for cancellation).
+/// - [neg_maps]: Negative morphism parts.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut] with one goal per surviving positive and `ok: true`.
+local schedule_map_disj(
+  arena: TypeArena,
+  pos_disj: [int],
+  neg: [int],
+  neg_maps: [MorphParts],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  eb: [BoundEntry] = [];
+  em: [MorphParts] = [];
+  es: Map(int, bool) = {};
+  neg_set = loop i {
+    while i < neg.len;
+    initial .m = es;
+    m' = m.set(neg[i] else #outOfBounds -> 0, true);
+  }.m;
+  // Split negatives into indexed pure-integer covers and all other negatives.
+  part = loop i {
+    while i < neg_maps.len;
+    initial .entries = eb;
+    initial .others = em;
+    initial .rep: #none | #some(MorphParts) = #none;
+    nm = neg_maps[i] else #outOfBounds -> morph_empty();
+    b = pure_int_bounds(arena, nm.permission);
+    is_never = nm.guarantee == arena.never.raw;
+    rep' = match rep { #none -> if is_never then #some(nm) else #none, some -> some };
+    if is_never && b.has {
+      entries' = entries.push(bound_entry_new(b.lo, b.hi, i));
+    } else {
+      others' = others.push(nm);
+    };
+  };
+  flags = loop i {
+    while i < part.others.len;
+    initial .guar_never = false;
+    initial .nonempty = false;
+    nm = part.others[i] else #outOfBounds -> morph_empty();
+    guar_never' = guar_never || nm.guarantee == arena.never.raw;
+    nonempty' = nonempty || nm.guarantee != arena.never.raw;
+  };
+  index = pure_int_cover_new(part.entries);
+  res = loop i {
+    while i < pos_disj.len;
+    initial .p = pool;
+    initial .o = out;
+    pid = pos_disj[i] else #outOfBounds -> arena.never.raw;
+    mp_opt = if neg_set.contains(pid) || !is_morphism_node(arena, pid) then #none else extract_morphism(
+      arena,
+      pid,
+    );
+    step: #skip | #goal(PoolGoal) = match mp_opt {
+      #some(mp) -> {
+        b = pure_int_bounds(arena, mp.permission);
+        neg_slice = if !flags.nonempty && mp.guarantee == arena.never.raw && b.has {
+          hits = pure_int_cover_collect(index, b.lo, b.hi);
+          picked = loop k {
+            while k < hits.len;
+            initial .acc = em;
+            acc' = acc.push(neg_maps[hits[k] else #outOfBounds -> 0] else #outOfBounds -> morph_empty());
+          }.acc.concat(part.others);
+          // Keep one empty-guarantee negative so the empty map stays covered.
+          match part.rep {
+            #some(r) -> if hits.len == 0 && !flags.guar_never then picked.push(r) else picked,
+            #none -> picked,
+          }
+        } else { neg_maps };
+        #goal(map_single_goal(arena, mp, neg_slice, p))
+      },
+      #none -> #skip,
+    };
+    p' = match step { #goal(g) -> g.pool, #skip -> p };
+    o' = match step { #goal(g) -> o.push(g.id), #skip -> o };
+  };
+  SchedOut(pool: res.p, out: res.o, ok: true)
+}
+
+/// Schedules `Morphism(any) \ (⋃ negatives)`: covered iff some infinite negative is total.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [neg_maps]: Negative morphism parts.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut]; `ok: false` when no infinite negative exists.
+local schedule_universe_minus_maps(
+  arena: TypeArena,
+  neg_maps: [MorphParts],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  ei: [int] = [];
+  res = loop i {
+    while i < neg_maps.len;
+    initial .p = pool;
+    initial .ids = ei;
+    m = neg_maps[neg_maps.len - 1 - i] else #outOfBounds -> morph_empty();
+    if !m.finite {
+      g = goal_all_nodes(
+        p,
+        [#subtype((arena.any.raw, m.val)), #subtype((arena.any.raw, m.permission)), #emptyType(m.guarantee)],
+      );
+      p' = g.pool;
+      ids' = ids.push(g.id);
+    };
+  };
+  if res.ids.len == 0 { SchedOut(pool: res.p, out:, ok: false) } else {
+    g = goal_any_ids(res.p, res.ids);
+    SchedOut(pool: g.pool, out: out.push(g.id), ok: true)
+  }
+}
+
+/// Builds the emptiness goal for a single positive morphism minus [neg_maps].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [p]: Positive morphism.
+/// - [neg_maps]: Negative morphisms.
+/// - [pool]: Current [GoalPool].
+///
+/// ## Returns
+/// [PoolGoal] naming the scheduled goal.
+local map_single_goal(
+  arena: TypeArena,
+  p: MorphParts,
+  neg_maps: [MorphParts],
+  pool: GoalPool,
+) -> PoolGoal = if p.finite && is_provably_infinite_domain(arena, p.guarantee) {
+  // A finite morphism cannot have a provably infinite guaranteed domain.
+  goal_true(pool)
+} else {
+  // (a) `L ⊄ U`.
+  a = goal_not(pool, #subtype((p.guarantee, p.permission)));
+  // (b) `V` empty while `L` is non-empty.
+  nl = goal_not(a.pool, #emptyType(p.guarantee));
+  ev = goal_alloc(nl.pool, #emptyType(p.val));
+  b = goal_all_ids(ev.pool, [nl.id, ev.id]);
+  negs = loop i {
+    while i < neg_maps.len;
+    initial .q = b.pool;
+    initial .ids = [a.id, b.id];
+    g = map_sub_goal(arena, p, neg_maps[i] else #outOfBounds -> morph_empty(), q);
+    q' = g.pool;
+    ids' = ids.push(g.id);
+  };
+  if neg_maps.len > 1 {
+    g = goal_alloc(negs.q, #conservativeFalse("multi-negative morphism disjunction cover"));
+    goal_any_rev(g.pool, negs.ids.push(g.id))
+  } else { goal_any_rev(negs.q, negs.ids) }
+};
+
+/// Builds the goal "positive morphism [p] is covered by negative morphism [n]".
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [p]: Positive morphism.
+/// - [n]: Negative morphism.
+/// - [pool]: Current [GoalPool].
+///
+/// ## Returns
+/// [PoolGoal] naming the scheduled goal.
+local map_sub_goal(arena: TypeArena, p: MorphParts, n: MorphParts, pool: GoalPool) -> PoolGoal {
+  // Only the empty map is covered: `L2` empty and the positive denotes just `{}`.
+  inner = goal_any_nodes(pool, [#emptyType(p.val), #emptyType(p.permission)]);
+  e1 = goal_alloc(inner.pool, #emptyType(n.guarantee));
+  e3 = goal_alloc(e1.pool, #emptyType(p.guarantee));
+  only = goal_all_ids(e3.pool, [e1.id, inner.id, e3.id]);
+  pos_fin = classify_conj_finiteness(arena, p.finite, [p.permission]);
+  if n.finite && fin_is(pos_fin, #provablyInfinite) { only } else {
+    en: [GoalNode] = [];
+    head: [GoalNode] = if n.finite && fin_is(pos_fin, #unknown) {
+      [#conservativeFalse("unproven finite-domain morphism cover")]
+    } else { en };
+    parts = head
+      .push(#subtype((p.val, n.val)))
+      .push(#subtype((p.permission, n.permission)))
+      .push(#subtype((n.guarantee, p.guarantee)));
+    general = goal_all_nodes(only.pool, parts);
+    goal_any_ids(general.pool, [general.id, only.id])
+  }
+}
+
+/// Builds the emptiness goal for an intersection of positive morphisms minus [neg_maps].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_maps]: Positive morphisms (intersected).
+/// - [neg_maps]: Negative morphisms.
+/// - [pool]: Current [GoalPool].
+///
+/// ## Returns
+/// [PoolGoal] naming the scheduled goal.
+local map_conj_goal(
+  arena: TypeArena,
+  pos_maps: [MorphParts],
+  neg_maps: [MorphParts],
+  pool: GoalPool,
+) -> PoolGoal = if pos_maps.len == 1 {
+  map_single_goal(arena, pos_maps[0] else #outOfBounds -> morph_empty(), neg_maps, pool)
+} else {
+  ei: [int] = [];
+  raw = loop i {
+    while i < pos_maps.len;
+    initial .ls = ei;
+    initial .us = ei;
+    initial .vs = ei;
+    initial .fin = false;
+    m = pos_maps[i] else #outOfBounds -> morph_empty();
+    ls' = ls.push(m.guarantee);
+    us' = us.push(m.permission);
+    vs' = vs.push(m.val);
+    fin' = fin || m.finite;
+  };
+  inf_l = loop i {
+    while i < raw.ls.len;
+    initial .hit = false;
+    hit' = hit || is_provably_infinite_domain(arena, raw.ls[i] else #outOfBounds -> 0);
+  }.hit;
+  if raw.fin && inf_l { goal_true(pool) } else {
+    map_conj_cover(arena, raw.ls, raw.us, raw.vs, raw.fin, neg_maps, pool)
+  }
+};
+
+/// Schedules the alternatives of a morphism intersection `M(⋃ L, ⋂ U, ⋂ V, fin)`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ls]: Lower bounds of every positive morphism.
+/// - [us]: Upper bounds of every positive morphism.
+/// - [vs]: Value types of every positive morphism.
+/// - [pos_finite]: `true` when any positive morphism is finite.
+/// - [neg_maps]: Negative morphisms.
+/// - [pool]: Current [GoalPool].
+///
+/// ## Returns
+/// [PoolGoal] naming the `#any` node over all alternatives.
+local map_conj_cover(
+  arena: TypeArena,
+  ls: [int],
+  us: [int],
+  vs: [int],
+  pos_finite: bool,
+  neg_maps: [MorphParts],
+  pool: GoalPool,
+) -> PoolGoal {
+  ei: [int] = [];
+  // (a) `⋃ L ⊄ ⋂ U`, skipping trivial `L == never` and `U == any`.
+  ls_f = loop i {
+    while i < ls.len;
+    initial .acc = ei;
+    l = ls[i] else #outOfBounds -> 0;
+    acc' = if l != arena.never.raw then acc.push(l) else acc;
+  }.acc;
+  us_f = loop i {
+    while i < us.len;
+    initial .acc = ei;
+    u = us[i] else #outOfBounds -> 0;
+    acc' = if u != arena.any.raw then acc.push(u) else acc;
+  }.acc;
+  pairs = pair_not_sub_goals(pool, fs_from_vec(ls_f).elems, fs_from_vec(us_f).elems, ei);
+  // (b) `⋂ V` empty while some `L_i` is non-empty.
+  nonempty_l = loop i {
+    while i < ls.len;
+    initial .q = pairs.pool;
+    initial .ids = ei;
+    g = goal_not(q, #emptyType(ls[ls.len - 1 - i] else #outOfBounds -> 0));
+    q' = g.pool;
+    ids' = ids.push(g.id);
+  };
+  any_l = goal_any_ids(nonempty_l.q, nonempty_l.ids);
+  vs_empty = goal_alloc(any_l.pool, #conjDiff((vs, ei)));
+  b = goal_all_ids(vs_empty.pool, [any_l.id, vs_empty.id]);
+  pos_fin = classify_conj_finiteness(arena, pos_finite, us);
+  negs = loop i {
+    while i < neg_maps.len;
+    initial .q = b.pool;
+    initial .ids = pairs.ids.push(b.id);
+    n = neg_maps[i] else #outOfBounds -> morph_empty();
+    g = map_conj_sub_goal(ls, us, vs, pos_fin, n, q);
+    q' = g.pool;
+    ids' = ids.push(g.id);
+  };
+  if neg_maps.len > 1 {
+    g = goal_alloc(negs.q, #conservativeFalse("multi-negative morphism disjunction cover"));
+    goal_any_rev(g.pool, negs.ids.push(g.id))
+  } else { goal_any_rev(negs.q, negs.ids) }
+}
+
+/// Builds the goal "the positive morphism intersection is covered by negative [n]".
+///
+/// ## Params
+/// - [ls]: Positive lower bounds.
+/// - [us]: Positive upper bounds.
+/// - [vs]: Positive value types.
+/// - [pos_fin]: Finiteness of `⋂ us`.
+/// - [n]: Negative morphism.
+/// - [pool]: Current [GoalPool].
+///
+/// ## Returns
+/// [PoolGoal] naming the scheduled goal.
+local map_conj_sub_goal(
+  ls: [int],
+  us: [int],
+  vs: [int],
+  pos_fin: ConjFiniteness,
+  n: MorphParts,
+  pool: GoalPool,
+) -> PoolGoal {
+  ei: [int] = [];
+  en: [GoalNode] = [];
+  all_l_empty = loop i {
+    while i < ls.len;
+    initial .acc = en;
+    acc' = acc.push(#emptyType(ls[ls.len - 1 - i] else #outOfBounds -> 0));
+  }.acc;
+  // Only the empty map is covered.
+  e1 = goal_alloc(pool, #emptyType(n.guarantee));
+  mid = goal_any_nodes(e1.pool, [#conjDiff((vs, ei)), #conjDiff((us, ei))]);
+  last = goal_all_nodes(mid.pool, all_l_empty);
+  only = goal_all_ids(last.pool, [e1.id, mid.id, last.id]);
+  if n.finite && fin_is(pos_fin, #provablyInfinite) { only } else {
+    head: [GoalNode] = if n.finite && fin_is(pos_fin, #unknown) {
+      [#conservativeFalse("unproven finite-domain morphism conjunction cover")]
+    } else { en };
+    parts = head
+      .push(#conjDiff((vs, [n.val])))
+      .push(#conjDiff((us, [n.permission])))
+      .push(#conjDiff(([n.guarantee], ls)));
+    general = goal_all_nodes(only.pool, parts);
+    goal_any_ids(general.pool, [general.id, only.id])
+  }
+}

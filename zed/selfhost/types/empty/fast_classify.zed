@@ -1,0 +1,265 @@
+//! Three-valued conjunction finiteness classification ([ConjFiniteness]) and unary function parameter
+//! array-length classification ([FnParamLen]).
+//!
+//! Mirrors `classify_conj_finiteness` and `classify_fn_param_len` from `crates/zed-types/src/empty_fast.rs`
+//! in `SyntaxMode::DotAssign`.
+
+import domains.bound.{bound_eq, bound_lt};
+
+import domains.interval.{iv_hi, iv_is_empty, iv_lo};
+
+import domains.product.{IntDomain};
+
+import types.arena_node.{TypeArena};
+
+import types.coll_rules.{is_finite_type, is_provably_infinite_domain};
+
+import types.dnf.{Dnf};
+
+import types.dnf.domain_parts.{domain_has_members, int_domain_empty_fallback};
+
+import types.dnf.payload_expr.{payload_empty, payload_root_node};
+
+import types.dnf.scalar_float.{float_set_is_empty};
+
+import types.dnf_compound.{compound_dnf_is_empty};
+
+import types.dnf_eval.{normalize_conj_diff_dnf, normalize_dnf};
+
+import types.dnf_scalar.{IntSet, int_clause_empty};
+
+import types.error.{TypeRefusal};
+
+import types.int_set.{IntSpan};
+
+/// Three-valued finiteness classification of a type conjunction `$\bigcap \text{us}$`.
+///
+/// ## Variants
+/// - [#provablyFinite]: Guaranteed finite cardinality.
+/// - [#provablyInfinite]: Guaranteed infinite cardinality.
+/// - [#unknown]: Undetermined (conservative refusal required if negative requires finite).
+type ConjFiniteness = #provablyFinite | #provablyInfinite | #unknown;
+
+/// Returns `true` iff [p] has finite integer cardinality.
+///
+/// ## Params
+/// - [p]: Integer domain.
+///
+/// ## Returns
+/// `true` for finite sets, empty intervals, and finite-endpoint ranges.
+local int_dom_is_finite(p: IntDomain) -> bool = if domain_has_members(p) || iv_is_empty(p.interval) {
+  true
+} else {
+  match (iv_lo(p.interval) else #none -> #posInf, iv_hi(p.interval) else #none -> #negInf) {
+    (#finite(_), #finite(_)) -> true,
+    _ -> false,
+  }
+};
+
+/// Classifies finiteness of an integer carrier [IntSet].
+///
+/// ## Params
+/// - [set]: Normalized [IntSet].
+///
+/// ## Returns
+/// Three-valued [ConjFiniteness].
+local classify_int_set_finiteness(set: IntSet) -> ConjFiniteness = match set {
+  #pure(spans) -> {
+    dummy = IntSpan(lo: #negInf, hi: #posInf);
+    if spans.len == 0 { #provablyFinite } else {
+      first = spans[0] else #outOfBounds -> dummy;
+      last = spans[spans.len - 1] else #outOfBounds -> dummy;
+      if bound_eq(first.lo, #negInf) || bound_eq(last.hi, #posInf) { #provablyInfinite } else {
+        #provablyFinite
+      }
+    }
+  },
+  #general(clauses) -> {
+    res = loop i {
+      while i < clauses.len;
+      initial .all_fin = true;
+      initial .prov_inf = false;
+      if !prov_inf {
+        c = clauses[i] else #outOfBounds -> int_clause_empty();
+        // Check whether every positive domain in this clause is finite.
+        pos_fin = loop j {
+          while j < c.pos.len;
+          initial .ok = true;
+          if ok {
+            d = c.pos[j] else #outOfBounds -> int_domain_empty_fallback();
+            if !int_dom_is_finite(d) {
+              ok' = false;
+            };
+          };
+        }.ok;
+        if !pos_fin {
+          if c.neg.len == 0 {
+            prov_inf' = true;
+          } else {
+            all_fin' = false;
+          };
+        };
+      };
+    };
+    if res.prov_inf then #provablyInfinite else if res.all_fin then #provablyFinite else #unknown
+  },
+};
+
+/// Returns `true` iff any atom payload in [dnf] is not statically finite.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [dnf]: Normalized DNF.
+///
+/// ## Returns
+/// `true` when any payload may be infinite or compound.
+local any_atom_payload_non_finite(arena: TypeArena, dnf: Dnf) -> bool {
+  ks = dnf.atoms.payloads.keys();
+  loop i {
+    while i < ks.len;
+    initial .bad = false;
+    if !bad {
+      tag = ks[i] else #outOfBounds -> 0;
+      pe = dnf.atoms.payloads.get(tag) else #notFound -> payload_empty();
+      is_bad = match payload_root_node(pe) {
+        #empty -> false,
+        #pos(ty) -> !is_finite_type(arena, ty),
+        _ -> true,
+      };
+      if is_bad {
+        bad' = true;
+      };
+    };
+  }.bad
+}
+
+/// Classifies finiteness of a normalized [Dnf].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [dnf]: Normalized [Dnf].
+///
+/// ## Returns
+/// Three-valued [ConjFiniteness].
+local classify_dnf_finiteness(arena: TypeArena, dnf: Dnf) -> ConjFiniteness = if dnf.rat
+  || dnf.str_ty
+  || dnf.bytes_ty
+  || dnf.atoms.cofinite { #provablyInfinite } else {
+  int_fin = classify_int_set_finiteness(dnf.int_set);
+  match int_fin {
+    #provablyInfinite -> #provablyInfinite,
+    _ -> {
+      int_not_fin = match int_fin { #provablyFinite -> false, _ -> true };
+      has_non_fin = int_not_fin
+        || !float_set_is_empty(dnf.f16)
+        || !float_set_is_empty(dnf.bf16)
+        || !float_set_is_empty(dnf.f32)
+        || !float_set_is_empty(dnf.f64)
+        || !compound_dnf_is_empty(dnf.tuples)
+        || !compound_dnf_is_empty(dnf.structs)
+        || !compound_dnf_is_empty(dnf.fns)
+        || !compound_dnf_is_empty(dnf.arrays)
+        || !compound_dnf_is_empty(dnf.sets)
+        || !compound_dnf_is_empty(dnf.maps)
+        || !compound_dnf_is_empty(dnf.ranges)
+        || any_atom_payload_non_finite(arena, dnf);
+      if has_non_fin then #unknown else #provablyFinite
+    },
+  }
+};
+
+/// Classifies whether `$\bigcap \text{us}$` (or an explicitly finite wrapper) is provably finite, provably
+/// infinite, or undetermined.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [explicit_finite]: `true` when an outer finite collection wrapper applies.
+/// - [us]: Intersected domain `TypeId`s.
+///
+/// ## Returns
+/// Three-valued [ConjFiniteness].
+classify_conj_finiteness(arena: TypeArena, explicit_finite: bool, us: [int]) -> ConjFiniteness {
+  any_fin = loop i {
+    while i < us.len;
+    initial .hit = explicit_finite;
+    if !hit {
+      if is_finite_type(arena, us[i] else #outOfBounds -> 0) {
+        hit' = true;
+      };
+    };
+  }.hit;
+  if any_fin { #provablyFinite } else if us.len == 1
+    && is_provably_infinite_domain(arena, us[0] else #outOfBounds -> 0) { #provablyInfinite } else {
+    ei: [int] = [];
+    match normalize_conj_diff_dnf(arena, us, ei) {
+      #refusal(_) -> #unknown,
+      #ok(dnf) -> classify_dnf_finiteness(arena, dnf),
+    }
+  }
+}
+
+/// Exact array-length requirement induced by a unary function parameter `param` (`param <: int[0..<k]` for
+/// finite array length `k`).
+///
+/// ## Variants
+/// - [#empty]: Parameter domain is empty (`never`), imposing no length requirement.
+/// - [#exactMinLen]: Exact minimum array length `hi + 1` required.
+/// - [#impossible]: Parameter contains non-index values (negative, unbounded, or non-int).
+/// - [#inexact]: Contains general congruences or compound carriers requiring semantic checks.
+type FnParamLen = #empty | #exactMinLen(int) | #impossible | #inexact;
+
+/// Fallible result of [classify_fn_param_len].
+///
+/// ## Variants
+/// - [#ok]: Classification [FnParamLen].
+/// - [#refusal]: Underlying DNF [TypeRefusal].
+type FnParamLenRes = #ok(FnParamLen) | #refusal(TypeRefusal);
+
+/// Classifies the array-length lower bound required for `param <: int[0..<k]`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [param]: Unary function parameter `TypeId`.
+///
+/// ## Returns
+/// [FnParamLenRes].
+classify_fn_param_len(arena: TypeArena, param: int) -> FnParamLenRes = match normalize_dnf(arena, param) {
+  #refusal(r) -> #refusal(r),
+  #ok(dnf) -> {
+    provable_non_int = dnf.unit
+      || dnf.bool_bits != 0
+      || dnf.rat
+      || !float_set_is_empty(dnf.f16)
+      || !float_set_is_empty(dnf.bf16)
+      || !float_set_is_empty(dnf.f32)
+      || !float_set_is_empty(dnf.f64)
+      || dnf.str_ty
+      || dnf.bytes_ty
+      || dnf.atoms.cofinite
+      || dnf.atoms.bare.len > 0;
+    if provable_non_int { #ok(#impossible) } else {
+      non_int_empty = dnf.atoms.payloads.len == 0
+        && compound_dnf_is_empty(dnf.tuples)
+        && compound_dnf_is_empty(dnf.structs)
+        && compound_dnf_is_empty(dnf.fns)
+        && compound_dnf_is_empty(dnf.arrays)
+        && compound_dnf_is_empty(dnf.sets)
+        && compound_dnf_is_empty(dnf.maps)
+        && compound_dnf_is_empty(dnf.ranges);
+      match dnf.int_set {
+        #pure(spans) -> if spans.len == 0 { #ok(if non_int_empty then #empty else #inexact) } else {
+          dummy = IntSpan(lo: #negInf, hi: #posInf);
+          first = spans[0] else #outOfBounds -> dummy;
+          last = spans[spans.len - 1] else #outOfBounds -> dummy;
+          if bound_lt(first.lo, #finite(0)) { #ok(#impossible) } else {
+            match last.hi {
+              #finite(hi) -> #ok(if non_int_empty then #exactMinLen(hi + 1) else #inexact),
+              _ -> #ok(#impossible),
+            }
+          }
+        },
+        #general(_) -> #ok(#inexact),
+      }
+    }
+  },
+};

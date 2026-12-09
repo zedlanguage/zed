@@ -1,0 +1,423 @@
+//! Indexed coinductive hypothesis lookup and `$O(1)` polynomial-boundary counters ([HypIndex]) backing
+//! `CoindState`.
+//!
+//! Mirrors `HypIndex`, `pop_bucket`, and `dec_counter` from `crates/zed-types/src/empty_mu_steps.rs` in
+//! `SyntaxMode::DotAssign`.
+
+import domains.finite_set.{FiniteSet, fs_contains};
+
+import types.empty.coind_key.{ActiveHyp, CoindKey, active_hyp_empty, is_sorted_subset};
+
+import types.empty.states.{OptionalBound, opt_int_none, opt_int_some};
+
+import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
+
+/// Indexed coinductive hypothesis lookup and `$O(1)` polynomial-boundary counters.
+///
+/// ## Fields
+/// - [conj_none]: Active stack indices of `#conjDiff` frames with `pos.len == 0`.
+/// - [conj_one]: Map `a -> [idx]` for `#conjDiff` frames with `pos == [a]`.
+/// - [conj_pair]: Map `(a, b) -> [idx]` for `#conjDiff` frames with `pos == [a, b, ..]`.
+/// - [sub_by_lhs]: Map `sub -> [(sup, idx)]` for active `#subtype` frames.
+/// - [pos_multi]: Count of active frames with `pos_mu >= 2`.
+/// - [neg_multi]: Count of active frames with `neg_mu >= 2`.
+/// - [both_multi]: Count of active frames with both `pos_mu >= 2` and `neg_mu >= 2`.
+/// - [pos_multi_by_key]: Active counts keyed by exact `pos` slice when `pos_mu >= 2`.
+/// - [neg_multi_by_key]: Active counts keyed by exact `neg` slice when `neg_mu >= 2`.
+struct HypIndex {
+  conj_none: [int],
+  conj_one: Map(int, [int]),
+  conj_pair: Map((int, int), [int]),
+  sub_by_lhs: Map(int, [(int, int)]),
+  pos_multi: int,
+  neg_multi: int,
+  both_multi: int,
+  pos_multi_by_key: Map([int], int),
+  neg_multi_by_key: Map([int], int),
+}
+
+/// Creates an empty [HypIndex].
+///
+/// ## Returns
+/// Fresh zeroed [HypIndex].
+hyp_index_new() -> HypIndex {
+  ei: [int] = [];
+  e1: Map(int, [int]) = {};
+  e2: Map((int, int), [int]) = {};
+  es: Map(int, [(int, int)]) = {};
+  ek: Map([int], int) = {};
+  HypIndex(
+    conj_none: ei,
+    conj_one: e1,
+    conj_pair: e2,
+    sub_by_lhs: es,
+    pos_multi: 0,
+    neg_multi: 0,
+    both_multi: 0,
+    pos_multi_by_key: ek,
+    neg_multi_by_key: ek,
+  )
+}
+
+/// Appends [idx] to an integer-keyed bucket map `Map(int, [int])`.
+///
+/// ## Params
+/// - [m]: Bucket map.
+/// - [k]: Bucket key.
+/// - [idx]: Stack index to append.
+///
+/// ## Returns
+/// Updated bucket map.
+local push_int_bucket(m: Map(int, [int]), k: int, idx: int) -> Map(int, [int]) {
+  ei: [int] = [];
+  prev = m.get(k) else #notFound -> ei;
+  m.set(k, prev.push(idx))
+}
+
+/// Appends [idx] to a pair-keyed bucket map `Map((int, int), [int])`.
+///
+/// ## Params
+/// - [m]: Bucket map.
+/// - [k]: Pair key `(a, b)`.
+/// - [idx]: Stack index to append.
+///
+/// ## Returns
+/// Updated bucket map.
+local push_pair_bucket(m: Map((int, int), [int]), k: (int, int), idx: int) -> Map((int, int), [int]) {
+  ei: [int] = [];
+  prev = m.get(k) else #notFound -> ei;
+  m.set(k, prev.push(idx))
+}
+
+/// Removes trailing [my_idx] from an integer-keyed bucket, deleting empty buckets.
+///
+/// ## Params
+/// - [m]: Bucket map.
+/// - [k]: Bucket key.
+/// - [my_idx]: Expected trailing stack index.
+///
+/// ## Returns
+/// Updated bucket map.
+local pop_int_bucket(m: Map(int, [int]), k: int, my_idx: int) -> Map(int, [int]) = match m.get(k) {
+  #notFound -> m,
+  bucket -> {
+    ei: [int] = [];
+    next_b = if bucket.len > 0 && (bucket[bucket.len - 1] else #outOfBounds -> -1) == my_idx {
+      (rest, _) = bucket.pop() else #empty -> (ei, 0);
+      rest
+    } else { bucket };
+    if next_b.len == 0 then m.remove(k) else m.set(k, next_b)
+  },
+};
+
+/// Removes trailing [my_idx] from a pair-keyed bucket, deleting empty buckets.
+///
+/// ## Params
+/// - [m]: Bucket map.
+/// - [k]: Pair key `(a, b)`.
+/// - [my_idx]: Expected trailing stack index.
+///
+/// ## Returns
+/// Updated bucket map.
+local pop_pair_bucket(m: Map((int, int), [int]), k: (int, int), my_idx: int) -> Map(
+  (int, int),
+  [int],
+) = match m.get(k) {
+  #notFound -> m,
+  bucket -> {
+    ei: [int] = [];
+    next_b = if bucket.len > 0 && (bucket[bucket.len - 1] else #outOfBounds -> -1) == my_idx {
+      (rest, _) = bucket.pop() else #empty -> (ei, 0);
+      rest
+    } else { bucket };
+    if next_b.len == 0 then m.remove(k) else m.set(k, next_b)
+  },
+};
+
+/// Decrements a counter entry in `Map([int], int)`, removing it when reaching `0`.
+///
+/// ## Params
+/// - [m]: Counter map.
+/// - [k]: Slice key.
+///
+/// ## Returns
+/// Updated counter map.
+local dec_key_counter(m: Map([int], int), k: [int]) -> Map([int], int) = match m.get(k) {
+  #notFound -> m,
+  cnt -> if cnt > 1 then m.set(k, cnt - 1) else m.remove(k),
+};
+
+/// Registers newly pushed active hypothesis [key] at stack position [idx].
+///
+/// ## Params
+/// - [st]: Current [HypIndex].
+/// - [key]: Coinductive key.
+/// - [idx]: Stack index of the new frame.
+/// - [pos_mu_ge2]: Whether `pos` has `>= 2` `Mu` heads.
+/// - [neg_mu_ge2]: Whether `neg` has `>= 2` `Mu` heads.
+///
+/// ## Returns
+/// Updated [HypIndex].
+hyp_index_push(
+  st: HypIndex,
+  key: CoindKey,
+  idx: int,
+  pos_mu_ge2: bool,
+  neg_mu_ge2: bool,
+) -> HypIndex = match key {
+  #empty(_) -> st,
+  #subtype(pair) -> {
+    (sub, sup) = pair;
+    ep: [(int, int)] = [];
+    prev = st.sub_by_lhs.get(sub) else #notFound -> ep;
+    st with { sub_by_lhs = st.sub_by_lhs.set(sub, prev.push((sup, idx))) }
+  },
+  #conjDiff(pair) -> {
+    (pos, neg) = pair;
+    st1 = if pos.len == 0 { st with { conj_none = st.conj_none.push(idx) } } else if pos.len == 1 {
+      a = pos[0] else #outOfBounds -> 0;
+      st with { conj_one = push_int_bucket(st.conj_one, a, idx) }
+    } else {
+      a = pos[0] else #outOfBounds -> 0;
+      b = pos[1] else #outOfBounds -> 0;
+      st with { conj_pair = push_pair_bucket(st.conj_pair, (a, b), idx) }
+    };
+    st2 = if pos_mu_ge2 {
+      c = st1.pos_multi_by_key.get(pos) else #notFound -> 0;
+      st1 with { pos_multi = st1.pos_multi + 1, pos_multi_by_key = st1.pos_multi_by_key.set(pos, c + 1) }
+    } else { st1 };
+    st3 = if neg_mu_ge2 {
+      c = st2.neg_multi_by_key.get(neg) else #notFound -> 0;
+      st2 with { neg_multi = st2.neg_multi + 1, neg_multi_by_key = st2.neg_multi_by_key.set(neg, c + 1) }
+    } else { st2 };
+    if pos_mu_ge2 && neg_mu_ge2 then st3 with { both_multi = st3.both_multi + 1 } else st3
+  },
+};
+
+/// Unregisters popped active hypothesis [key] at stack index [my_idx].
+///
+/// ## Params
+/// - [st]: Current [HypIndex].
+/// - [key]: Popped frame key.
+/// - [my_idx]: Stack index of popped frame.
+/// - [pos_mu_ge2]: Whether frame counted toward `pos_multi`.
+/// - [neg_mu_ge2]: Whether frame counted toward `neg_multi`.
+///
+/// ## Returns
+/// Updated [HypIndex].
+hyp_index_pop(
+  st: HypIndex,
+  key: CoindKey,
+  my_idx: int,
+  pos_mu_ge2: bool,
+  neg_mu_ge2: bool,
+) -> HypIndex = match key {
+  #empty(_) -> st,
+  #subtype(pair) -> {
+    (sub, _) = pair;
+    match st.sub_by_lhs.get(sub) {
+      #notFound -> st,
+      bucket -> {
+        ep: [(int, int)] = [];
+        last_matches = if bucket.len > 0 {
+          (_, bi) = bucket[bucket.len - 1] else #outOfBounds -> (0, -1);
+          bi == my_idx
+        } else { false };
+        next_b = if last_matches {
+          (rest, _) = bucket.pop() else #empty -> (ep, (0, 0));
+          rest
+        } else { bucket };
+        next_m = if next_b.len == 0 then st.sub_by_lhs.remove(sub) else st.sub_by_lhs.set(sub, next_b);
+        st with { sub_by_lhs = next_m }
+      },
+    }
+  },
+  #conjDiff(pair) -> {
+    (pos, neg) = pair;
+    ei: [int] = [];
+    st1 = if pos.len == 0 {
+      if st.conj_none.len > 0 && (st.conj_none[st.conj_none.len - 1] else #outOfBounds -> -1) == my_idx {
+        (rest, _) = st.conj_none.pop() else #empty -> (ei, 0);
+        st with { conj_none = rest }
+      } else { st }
+    } else if pos.len == 1 {
+      a = pos[0] else #outOfBounds -> 0;
+      st with { conj_one = pop_int_bucket(st.conj_one, a, my_idx) }
+    } else {
+      a = pos[0] else #outOfBounds -> 0;
+      b = pos[1] else #outOfBounds -> 0;
+      st with { conj_pair = pop_pair_bucket(st.conj_pair, (a, b), my_idx) }
+    };
+    st2 = if pos_mu_ge2 {
+      pm = if st1.pos_multi > 0 then st1.pos_multi - 1 else 0;
+      st1 with { pos_multi = pm, pos_multi_by_key = dec_key_counter(st1.pos_multi_by_key, pos) }
+    } else { st1 };
+    st3 = if neg_mu_ge2 {
+      nm = if st2.neg_multi > 0 then st2.neg_multi - 1 else 0;
+      st2 with { neg_multi = nm, neg_multi_by_key = dec_key_counter(st2.neg_multi_by_key, neg) }
+    } else { st2 };
+    if pos_mu_ge2 && neg_mu_ge2 {
+      bm = if st3.both_multi > 0 then st3.both_multi - 1 else 0;
+      st3 with { both_multi = bm }
+    } else { st3 }
+  },
+};
+
+/// Enforces the `$O(1)` polynomial core boundary rejecting expanding `>= 3`-way or simultaneous
+/// `>= 2`-pos/`>= 2`-neg recursive Boolean products.
+///
+/// ## Params
+/// - [st]: Current [HypIndex].
+/// - [pos_mu]: Count of `Mu` heads in `pos`.
+/// - [neg_mu]: Count of `Mu` heads in `neg`.
+/// - [pos]: Canonical positive `TypeId` list.
+/// - [neg]: Canonical negative `TypeId` list.
+///
+/// ## Returns
+/// `#ok` when within the polynomial core, or `#refusal(TypeRefusal)`.
+hyp_index_check_poly(st: HypIndex, pos_mu: int, neg_mu: int, pos: [int], neg: [int]) -> #ok
+  | #refusal(TypeRefusal) {
+  neg_same = st.neg_multi_by_key.get(neg) else #notFound -> 0;
+  pos_same = st.pos_multi_by_key.get(pos) else #notFound -> 0;
+  neg_grows = neg_mu >= 3 && st.neg_multi > neg_same;
+  pos_grows = pos_mu >= 3 && st.pos_multi > pos_same;
+  both = pos_mu >= 2 && neg_mu >= 2 && st.both_multi > 0;
+  if neg_grows || pos_grows || both {
+    #refusal(
+      refusal_compound_dnf_cross_product("multi-way recursive Boolean product exceeds polynomial core"),
+    )
+  } else { #ok }
+}
+
+/// Scans one sorted bucket of `#conjDiff` frame indices for the earliest subsuming frame.
+///
+/// ## Params
+/// - [bucket]: Ascending stack indices.
+/// - [active_stack]: Active hypothesis frames.
+/// - [guard_depth]: Current constructor guard depth.
+/// - [fn_depth]: Current closure depth.
+/// - [pos]: Query positive `TypeId`s.
+/// - [neg]: Query negative `TypeId`s.
+/// - [neg_depth]: Current negation depth.
+/// - [best0]: Best index found so far.
+///
+/// ## Returns
+/// Updated earliest subsuming frame index.
+local scan_conj_bucket(
+  bucket: [int],
+  active_stack: [ActiveHyp],
+  guard_depth: int,
+  fn_depth: int,
+  pos: [int],
+  neg: [int],
+  neg_depth: int,
+  best0: OptionalBound,
+) -> OptionalBound {
+  cur_pure = neg.len == 0;
+  loop {
+    initial i = 0;
+    initial .best = best0;
+    initial stop = false;
+    while !stop && i < bucket.len;
+    idx = bucket[i] else #outOfBounds -> 0;
+    if best.has && idx >= best.val {
+      stop' = true;
+    } else {
+      hyp = active_stack[idx] else #outOfBounds -> active_hyp_empty();
+      matched = if guard_depth > hyp.guard_depth && neg_depth == hyp.neg_depth {
+        match hyp.key {
+          #conjDiff(pair) -> {
+            (hpos, hneg) = pair;
+            !((cur_pure || hneg.len == 0) && fn_depth > hyp.fn_depth)
+              && is_sorted_subset(hpos, pos)
+              && is_sorted_subset(hneg, neg)
+          },
+          _ -> false,
+        }
+      } else { false };
+      if matched {
+        best' = opt_int_some(idx);
+        stop' = true;
+      } else {
+        i' = i + 1;
+      };
+    };
+  }.best
+}
+
+/// Finds the smallest active hypothesis index subsuming `ConjDiff(pos, neg)` across `Subtype` and `ConjDiff`
+/// frames in `$O(|pos|^2 + |hits|)$` time.
+///
+/// ## Params
+/// - [st]: Current [HypIndex].
+/// - [active_stack]: Active hypothesis stack.
+/// - [guard_depth]: Current constructor guard depth.
+/// - [fn_depth]: Current closure depth.
+/// - [pos]: Sorted positive `TypeId`s.
+/// - [neg]: Sorted negative `TypeId`s.
+/// - [neg_depth]: Current negation depth.
+///
+/// ## Returns
+/// [OptionalBound] carrying the earliest subsuming frame index if found.
+hyp_index_find_subsuming(
+  st: HypIndex,
+  active_stack: [ActiveHyp],
+  guard_depth: int,
+  fn_depth: int,
+  pos: [int],
+  neg: [int],
+  neg_depth: int,
+) -> OptionalBound {
+  // 1. Check active `Subtype(p, sup)` hypotheses where `p ∈ pos` and `sup ∈ neg`.
+  best1 = loop i {
+    while i < pos.len;
+    initial .best = opt_int_none();
+    p = pos[i] else #outOfBounds -> 0;
+    if st.sub_by_lhs.contains(p) {
+      ep: [(int, int)] = [];
+      subs = st.sub_by_lhs.get(p) else #notFound -> ep;
+      best' = loop {
+        initial j = 0;
+        initial .b = best;
+        initial stop = false;
+        while !stop && j < subs.len;
+        (sup, idx) = subs[j] else #outOfBounds -> (0, 0);
+        if b.has && idx >= b.val {
+          stop' = true;
+        } else {
+          hyp = active_stack[idx] else #outOfBounds -> active_hyp_empty();
+          if guard_depth > hyp.guard_depth
+            && neg_depth == hyp.neg_depth
+            && fs_contains(FiniteSet(elems: neg), sup) {
+            b' = opt_int_some(idx);
+            stop' = true;
+          } else {
+            j' = j + 1;
+          };
+        };
+      }.b;
+    };
+  }.best;
+  // 2. Check `ConjDiff` buckets: empty `pos`, singleton `[a]`, and leading pairs `[a, b, ..]`.
+  best2 = scan_conj_bucket(st.conj_none, active_stack, guard_depth, fn_depth, pos, neg, neg_depth, best1);
+  loop i {
+    while i < pos.len;
+    initial .best = best2;
+    a = pos[i] else #outOfBounds -> 0;
+    b_one = match st.conj_one.get(a) {
+      #notFound -> best,
+      bk -> scan_conj_bucket(bk, active_stack, guard_depth, fn_depth, pos, neg, neg_depth, best),
+    };
+    best' = loop {
+      initial j = i + 1;
+      initial .cur = b_one;
+      while j < pos.len;
+      b = pos[j] else #outOfBounds -> 0;
+      cur' = match st.conj_pair.get((a, b)) {
+        #notFound -> cur,
+        bk -> scan_conj_bucket(bk, active_stack, guard_depth, fn_depth, pos, neg, neg_depth, cur),
+      };
+      j' = j + 1;
+    }.cur;
+  }.best
+}

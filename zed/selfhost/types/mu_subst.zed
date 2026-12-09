@@ -1,0 +1,378 @@
+//! Iterative DAG-memoized capture-avoiding de Bruijn shifting, substitution, and cached 1-step `Mu` unfolding
+//! over [TypeArena].
+//!
+//! Mirrors `crates/zed-types/src/mu_subst.rs` plus `drain_pending_mu_unfoldings`, `unfold_mu`, `unfold_head`,
+//! `try_intern_raw`, and `try_intern` from `mu.rs` and `arena.rs` with zero native recursion.
+
+import types.arena_mu_hooks.{is_contractive_mu};
+
+import types.arena_node.{TypeArena, TypeId, arena_mu_free_depth};
+
+import types.dnf.indices.{solver_capacity, ArenaTy, ArenaTyRes};
+
+import types.error.{TypeRefusal, refusal_capacity_overflow};
+
+import types.mu.group_carriers.{has_free_mu_var};
+
+import types.mu.member.{SolverInternOut, SolverInternRes};
+
+import types.mu.subst_steps.{
+  ContRwStep,
+  RwStep,
+  VarRewrite,
+  enqueue_rw_children,
+  finish_rw_core,
+  intern_rewritten,
+  var_rewrite_skip_depth,
+};
+
+/// Result of an arena-only fallible operation such as [drain_pending_mu_unfoldings].
+///
+/// ## Variants
+/// - [#ok]: Updated [TypeArena].
+/// - [#refusal]: Structural or capacity [TypeRefusal].
+type ArenaRes = #ok(TypeArena) | #refusal(TypeRefusal);
+
+/// Mutable state threaded through the iterative [rewrite_mu_vars] worklist.
+///
+/// ## Fields
+/// - [arena]: Owning type arena.
+/// - [pending]: Queue of newly allocated closed contractive `Mu` IDs.
+/// - [memo]: DAG memoization table `(orig_id, depth) -> rewritten_id`.
+/// - [work]: Pending [RwStep] worklist.
+/// - [vals]: Post-order value stack of rewritten `TypeId`s.
+/// - [refused]: `true` if a [TypeRefusal] aborted rewriting.
+/// - [refusal]: Stored [TypeRefusal] when [refused] is `true`.
+struct RwState {
+  arena: TypeArena,
+  pending: [int],
+  memo: Map((int, int), int),
+  work: [RwStep],
+  vals: [int],
+  refused: bool,
+  refusal: TypeRefusal,
+}
+
+/// Shifts [rep] upward by [depth] iff `depth > 0` and [rep] has free `MuVar`s.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [rep]: Replacement `TypeId`.
+/// - [depth]: Enclosing `Mu` binder depth.
+/// - [pending]: Pending `Mu` unfolding queue.
+///
+/// ## Returns
+/// [SolverInternRes] with shifted `TypeId`.
+local shift_if_open(arena: TypeArena, rep: int, depth: int, pending: [int]) -> SolverInternRes = if depth == 0
+  || arena_mu_free_depth(arena, TypeId(raw: rep)) == 0 {
+  #ok(SolverInternOut(arena:, id: rep, pending:))
+} else { rewrite_mu_vars(arena, rep, #shift((depth, 0)), pending) };
+
+/// Rewrites a free `MuVar(idx)` leaf at enclosing binder depth [depth].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [idx]: Raw de Bruijn index (`idx >= depth`).
+/// - [depth]: Enclosing binder depth.
+/// - [op]: Active [VarRewrite] action.
+/// - [pending]: Pending `Mu` unfolding queue.
+///
+/// ## Returns
+/// [SolverInternRes] with rewritten `TypeId`.
+local rewrite_var_leaf(
+  arena: TypeArena,
+  idx: int,
+  depth: int,
+  op: VarRewrite,
+  pending: [int],
+) -> SolverInternRes {
+  outer = idx - depth;
+  match op {
+    #shift(p) -> {
+      (delta, _) = p;
+      next = if idx + delta < 0 then 0 else idx + delta;
+      #ok(intern_rewritten(arena, #muVar(next), pending))
+    },
+    #unfold(p) -> {
+      (target, replacement) = p;
+      if outer == target { shift_if_open(arena, replacement, depth, pending) } else {
+        #ok(intern_rewritten(arena, #muVar(idx - 1), pending))
+      }
+    },
+    #remapSingle(p) -> {
+      (from_i, to_i) = p;
+      mapped = if outer == from_i then to_i else outer;
+      #ok(intern_rewritten(arena, #muVar(mapped + depth), pending))
+    },
+    #remapMap(m) -> {
+      mapped = m.get(outer) else #notFound -> outer;
+      #ok(intern_rewritten(arena, #muVar(mapped + depth), pending))
+    },
+    #remap(table) -> {
+      mapped = table[outer] else #outOfBounds -> outer;
+      #ok(intern_rewritten(arena, #muVar(mapped + depth), pending))
+    },
+    #substSlice(repls) -> {
+      (has_rep, rep) = repls[outer] else #outOfBounds -> (false, 0);
+      if has_rep { shift_if_open(arena, rep, depth, pending) } else {
+        #ok(intern_rewritten(arena, #muVar(idx), pending))
+      }
+    },
+  }
+}
+
+/// Commits rewritten [out_id] for [key] into [st] after checking arena capacity.
+///
+/// ## Params
+/// - [st]: Running [RwState].
+/// - [key]: `(orig_id, depth)` memo key.
+/// - [out_id]: Canonical rewritten `TypeId`.
+///
+/// ## Returns
+/// Updated [RwState] (flagged [RwState::refused] on overflow).
+local commit_rw_step(st: RwState, key: (int, int), out_id: int) -> RwState = match solver_capacity(st.arena) {
+  #refusal(r) -> st with { refused = true, refusal = r },
+  _ -> st with { memo = st.memo.set(key, out_id), vals = st.vals.push(out_id) },
+};
+
+/// Completes a container or `Mu` post-order step [step] on [st].
+///
+/// ## Params
+/// - [st]: Running [RwState] (with `work` already popped).
+/// - [step]: Completed [ContRwStep].
+///
+/// ## Returns
+/// Updated [RwState].
+local finish_rw_cont(st: RwState, step: ContRwStep) -> RwState {
+  ei: [int] = [];
+  match step {
+    #array(ap) -> {
+      (key, has_len, len_dom) = ap;
+      (vrest, elem) = st.vals.pop() else #empty -> (ei, st.arena.never.raw);
+      out = intern_rewritten(
+        st.arena,
+        #array(TypeId(raw: elem), if has_len then len_dom else #none),
+        st.pending,
+      );
+      commit_rw_step(st with { arena = out.arena, pending = out.pending, vals = vrest }, key, out.id)
+    },
+    #set(key) -> {
+      (vrest, elem) = st.vals.pop() else #empty -> (ei, st.arena.never.raw);
+      out = intern_rewritten(st.arena, #set(TypeId(raw: elem)), st.pending);
+      commit_rw_step(st with { arena = out.arena, pending = out.pending, vals = vrest }, key, out.id)
+    },
+    #morphism(mp) -> {
+      (key, finite) = mp;
+      (v1, val) = st.vals.pop() else #empty -> (ei, st.arena.never.raw);
+      (v2, perm) = v1.pop() else #empty -> (ei, st.arena.never.raw);
+      (vrest, guar) = v2.pop() else #empty -> (ei, st.arena.never.raw);
+      out = intern_rewritten(
+        st.arena,
+        #morphism(TypeId(raw: guar), TypeId(raw: perm), TypeId(raw: val), finite),
+        st.pending,
+      );
+      commit_rw_step(st with { arena = out.arena, pending = out.pending, vals = vrest }, key, out.id)
+    },
+    #range(rp) -> {
+      (key, finite) = rp;
+      (vrest, elem) = st.vals.pop() else #empty -> (ei, st.arena.never.raw);
+      out = intern_rewritten(st.arena, #range(TypeId(raw: elem), finite), st.pending);
+      commit_rw_step(st with { arena = out.arena, pending = out.pending, vals = vrest }, key, out.id)
+    },
+    #mu(mp) -> {
+      (key, has_name, name) = mp;
+      (vrest, body) = st.vals.pop() else #empty -> (ei, st.arena.never.raw);
+      if !has_free_mu_var(st.arena, body, 0) {
+        match rewrite_mu_vars(st.arena, body, #shift((-1, 1)), st.pending) {
+          #refusal(r) -> st with { refused = true, refusal = r },
+          #ok(out) -> commit_rw_step(
+            st with { arena = out.arena, pending = out.pending, vals = vrest },
+            key,
+            out.id,
+          ),
+        }
+      } else {
+        out = intern_rewritten(
+          st.arena,
+          #mu(if has_name then name else #none, TypeId(raw: body)),
+          st.pending,
+        );
+        commit_rw_step(st with { arena = out.arena, pending = out.pending, vals = vrest }, key, out.id)
+      }
+    },
+  }
+}
+
+/// Executes a single `#enter((id, depth))` step inside [rewrite_mu_vars].
+///
+/// ## Params
+/// - [st]: Running [RwState] (with `work` already popped).
+/// - [op]: Active [VarRewrite] action.
+/// - [id]: Current `TypeId`.
+/// - [depth]: Current binder depth.
+///
+/// ## Returns
+/// Updated [RwState].
+local step_enter_rw(st: RwState, op: VarRewrite, id: int, depth: int) -> RwState = if arena_mu_free_depth(
+  st.arena,
+  TypeId(raw: id),
+)
+  <= var_rewrite_skip_depth(op, depth) { st with { vals = st.vals.push(id) } } else {
+  key = (id, depth);
+  if st.memo.contains(key) {
+    cached = st.memo.get(key) else #notFound -> id;
+    st with { vals = st.vals.push(cached) }
+  } else {
+    match st.arena.nodes[id] {
+      #outOfBounds -> st with { vals = st.vals.push(id) },
+      #muVar(idx) -> match rewrite_var_leaf(st.arena, idx, depth, op, st.pending) {
+        #refusal(r) -> st with { refused = true, refusal = r },
+        #ok(out) -> commit_rw_step(st with { arena = out.arena, pending = out.pending }, key, out.id),
+      },
+      node -> st with { work = enqueue_rw_children(key, node, st.work) },
+    }
+  }
+};
+
+/// Iterative DAG-memoized capture-avoiding de Bruijn variable rewriter.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [root]: Root `TypeId` to rewrite.
+/// - [op]: [VarRewrite] transformation.
+/// - [pending]: Pending `Mu` unfolding worklist.
+///
+/// ## Returns
+/// [SolverInternRes] with rewritten canonical `TypeId`.
+rewrite_mu_vars(
+  arena: TypeArena,
+  root: int,
+  op: VarRewrite,
+  pending: [int],
+) -> SolverInternRes = if arena_mu_free_depth(arena, TypeId(raw: root)) <= var_rewrite_skip_depth(op, 0) {
+  #ok(SolverInternOut(arena:, id: root, pending:))
+} else {
+  empty_memo: Map((int, int), int) = {};
+  empty_vals: [int] = [];
+  empty_work: [RwStep] = [];
+  init = RwState(
+    arena:,
+    pending:,
+    memo: empty_memo,
+    work: [#enter((root, 0))],
+    vals: empty_vals,
+    refused: false,
+    refusal: refusal_capacity_overflow("type arena"),
+  );
+  fin = loop {
+    initial .st = init;
+    while !st.refused && st.work.len > 0;
+    (wrest, step) = st.work.pop() else #empty -> (empty_work, #enter((0, 0)));
+    st0 = st with { work = wrest };
+    st' = match step {
+      #enter(pair) -> {
+        (id, depth) = pair;
+        step_enter_rw(st0, op, id, depth)
+      },
+      #core(core) -> {
+        fc = finish_rw_core(st0.arena, st0.pending, st0.vals, core);
+        commit_rw_step(st0 with { arena = fc.arena, pending = fc.pending, vals = fc.vals }, fc.key, fc.out_id)
+      },
+      #cont(cont) -> finish_rw_cont(st0, cont),
+    };
+  }.st;
+  if fin.refused { #refusal(fin.refusal) } else {
+    (_, ans) = fin.vals.pop() else #empty -> (empty_vals, root);
+    #ok(SolverInternOut(arena: fin.arena, id: ans, pending: fin.pending))
+  }
+};
+
+/// Populates cached 1-step unfoldings for closed contractive `Mu` nodes iteratively.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [pending]: Queue of newly interned closed contractive `Mu` IDs.
+///
+/// ## Returns
+/// `#ok(updated_arena)` or `#refusal(TypeRefusal)`.
+drain_pending_mu_unfoldings(arena: TypeArena, pending: [int]) -> ArenaRes {
+  ei: [int] = [];
+  res = loop {
+    initial .ar = arena;
+    initial .q = pending;
+    initial .refused = false;
+    initial .refusal = refusal_capacity_overflow("type arena");
+    while !refused && q.len > 0;
+    (qrest, mu_id) = q.pop() else #empty -> (ei, -1);
+    if ar.mu_unfolded.contains(mu_id) {
+      q' = qrest;
+    } else {
+      match ar.nodes[mu_id] {
+        #mu(_, { raw: body }) -> {
+          if arena_mu_free_depth(ar, TypeId(raw: mu_id)) != 0 || !is_contractive_mu(ar, TypeId(raw: body)) {
+            q' = qrest;
+          } else {
+            match rewrite_mu_vars(ar, body, #unfold((0, mu_id)), qrest) {
+              #refusal(r) -> {
+                q' = qrest;
+                refused' = true;
+                refusal' = r;
+              },
+              #ok(out) -> {
+                ar' = out.arena with { mu_unfolded = out.arena.mu_unfolded.set(mu_id, TypeId(raw: out.id)) };
+                q' = out.pending;
+              },
+            };
+          };
+        },
+        _ -> {
+          q' = qrest;
+        },
+      };
+    };
+  };
+  if res.refused then #refusal(res.refusal) else #ok(res.ar)
+}
+
+/// Shifts free de Bruijn variables `>= cutoff` in [ty] by signed [delta].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [ty]: Input `TypeId`.
+/// - [delta]: Signed de Bruijn index shift.
+/// - [cutoff]: Minimum outer variable index affected.
+///
+/// ## Returns
+/// [ArenaTy] or `#refusal(TypeRefusal)`.
+shift_mu_vars(arena: TypeArena, ty: int, delta: int, cutoff: int) -> ArenaTyRes {
+  ei: [int] = [];
+  match rewrite_mu_vars(arena, ty, #shift((delta, cutoff)), ei) {
+    #refusal(r) -> #refusal(r),
+    #ok(out) -> match drain_pending_mu_unfoldings(out.arena, out.pending) {
+      #refusal(r) -> #refusal(r),
+      #ok(a2) -> ArenaTy(arena: a2, id: out.id),
+    },
+  }
+}
+
+/// Capture-avoidingly substitutes `MuVar(target)` inside [ty] with [replacement], shifting down outer free
+/// variables `> target` by 1.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [ty]: Target `TypeId`.
+/// - [target]: Free de Bruijn index to substitute.
+/// - [replacement]: Replacement `TypeId`.
+///
+/// ## Returns
+/// [ArenaTy] or `#refusal(TypeRefusal)`.
+substitute_mu_var(arena: TypeArena, ty: int, target: int, replacement: int) -> ArenaTyRes {
+  ei: [int] = [];
+  match rewrite_mu_vars(arena, ty, #unfold((target, replacement)), ei) {
+    #refusal(r) -> #refusal(r),
+    #ok(out) -> match drain_pending_mu_unfoldings(out.arena, out.pending) {
+      #refusal(r) -> #refusal(r),
+      #ok(a2) -> ArenaTy(arena: a2, id: out.id),
+    },
+  }
+}

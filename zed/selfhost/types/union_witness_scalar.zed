@@ -1,0 +1,352 @@
+//! Scalar witness pickers (unit, bool, integer, IEEE float, rational, string, bytes) for concrete
+//! missing-case witness synthesis.
+//!
+//! Mirrors `crates/zed-types/src/union_witness_scalar.rs` line-by-line.
+
+import domains.core_num.{rem_positive};
+
+import domains.core_rat.{Rat, rat_eq, rat_from_int};
+
+import domains.interval.{iv_hi, iv_lo};
+
+import domains.product.{IntDomain, idom_contains};
+
+import intern.interner.{StringInterner};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.dnf.{Dnf};
+
+import types.dnf.domain_parts.{diff_empty, float_preferred_keys, format_float_key, int_domain_empty_fallback};
+
+import types.dnf.indices.{symbol_text};
+
+import types.dnf.scalar_float.{FloatSet};
+
+import types.dnf_scalar.{IntSet, int_clause_empty};
+
+import types.error.{TypeRefusal};
+
+import types.float_domain.{FloatKind, KeyRange};
+
+import types.int_set.{IntSpan, int_span_contains};
+
+import types.union.witness_data.{TypeWitness, WitnessHints, witness_leaf};
+
+/// Fallible optional scalar [TypeWitness] result.
+///
+/// ## Variants
+/// - [#none]: No scalar carrier in the DNF is inhabited.
+/// - [#some]: Concrete scalar [TypeWitness].
+/// - [#refusal]: Underlying congruence-cover [TypeRefusal].
+type OptWitnessRes = #none | #some(TypeWitness) | #refusal(TypeRefusal);
+
+/// Fallible optional integer witness result.
+///
+/// ## Variants
+/// - [#none]: Integer set is empty.
+/// - [#some]: Concrete integer inhabitant.
+/// - [#refusal]: Coprime congruence-cover [TypeRefusal].
+type OptIntRes = #none | #some(int) | #refusal(TypeRefusal);
+
+/// Rounds [x] up to the least integer `>= x` congruent to `residue (mod step)`.
+///
+/// ## Params
+/// - [x]: Starting integer.
+/// - [step]: Positive modulus (nonpositive steps return [x]).
+/// - [residue]: Canonical residue.
+///
+/// ## Returns
+/// Aligned integer `>= x`.
+local align_up_cong(x: int, step: int, residue: int) -> int = if step <= 0 { x } else {
+  rem = rem_positive(x, step) else #nonPositiveModulus -> 0;
+  delta = rem_positive(residue - rem, step) else #nonPositiveModulus -> 0;
+  x + delta
+};
+
+/// Rounds [x] down to the greatest integer `<= x` congruent to `residue (mod step)`.
+///
+/// ## Params
+/// - [x]: Starting integer.
+/// - [step]: Positive modulus (nonpositive steps return [x]).
+/// - [residue]: Canonical residue.
+///
+/// ## Returns
+/// Aligned integer `<= x`.
+local align_down_cong(x: int, step: int, residue: int) -> int = if step <= 0 { x } else {
+  rem = rem_positive(x, step) else #nonPositiveModulus -> 0;
+  delta = rem_positive(rem - residue, step) else #nonPositiveModulus -> 0;
+  x - delta
+};
+
+/// Returns `true` iff [x] belongs to [p] and does not belong to any domain in [neg].
+///
+/// ## Params
+/// - [p]: Positive domain.
+/// - [neg]: Excluded negative domains.
+/// - [x]: Candidate integer.
+///
+/// ## Returns
+/// `true` when [x] is a valid witness.
+local is_valid_int_witness(p: IntDomain, neg: [IntDomain], x: int) -> bool = if !idom_contains(p, x) {
+  false
+} else {
+  dummy = int_domain_empty_fallback();
+  loop i {
+    while i < neg.len;
+    initial .ok = true;
+    ok' = ok && !idom_contains(neg[i] else #outOfBounds -> dummy, x);
+  }.ok
+};
+
+/// Searches a known-inhabited integer clause `pos \ neg` for a small concrete witness.
+///
+/// ## Params
+/// - [pos]: Positive integer domains.
+/// - [neg]: Negative integer domains.
+///
+/// ## Returns
+/// `#some(x)` or `#none`.
+local search_int_clause_witness(pos: [IntDomain], neg: [IntDomain]) -> #none | #some(int) {
+  dummy = int_domain_empty_fallback();
+  loop i {
+    while i < pos.len;
+    initial .found: #none | #some(int) = #none;
+    if match found { #none -> true, #some(_) -> false } {
+      p = pos[i] else #outOfBounds -> dummy;
+      step = p.congruence.modulus;
+      res = p.congruence.residue;
+      s0 = match iv_lo(p.interval) else #none -> #posInf {
+        #finite(lo) -> align_up_cong(lo, step, res),
+        _ -> match iv_hi(p.interval) else #none -> #negInf {
+          #finite(hi) -> align_down_cong(hi, step, res),
+          _ -> res,
+        },
+      };
+      seeds = loop j {
+        while j < neg.len;
+        initial .acc = [s0];
+        n = neg[j] else #outOfBounds -> dummy;
+        a1 = match iv_hi(n.interval) else #none -> #negInf {
+          #finite(nhi) -> acc.push(align_up_cong(nhi + 1, step, res)),
+          _ -> acc,
+        };
+        acc' = match iv_lo(n.interval) else #none -> #posInf {
+          #finite(nlo) -> a1.push(align_down_cong(nlo - 1, step, res)),
+          _ -> a1,
+        };
+      }.acc;
+      hit_seed = loop j {
+        while j < seeds.len;
+        initial .f: #none | #some(int) = #none;
+        if match f { #none -> true, #some(_) -> false } {
+          s = seeds[j] else #outOfBounds -> 0;
+          f' = if is_valid_int_witness(p, neg, s) then #some(s) else #none;
+        };
+      }.f;
+      found' = match hit_seed {
+        #some(x) -> #some(x),
+        #none -> loop {
+          initial k = 1;
+          initial .f: #none | #some(int) = #none;
+          while k < 4096 && match f { #none -> true, #some(_) -> false };
+          off = step * k;
+          up = s0 + off;
+          if is_valid_int_witness(p, neg, up) {
+            f' = #some(up);
+          } else {
+            dn = s0 - off;
+            if is_valid_int_witness(p, neg, dn) {
+              f' = #some(dn);
+            };
+          };
+          k' = k + 1;
+        }.f,
+      };
+    };
+  }.found
+}
+
+/// Synthesizes a concrete integer witness from [set] (preferring `0`).
+///
+/// ## Params
+/// - [set]: Normalized [IntSet].
+///
+/// ## Returns
+/// [OptIntRes].
+local synth_int_witness(set: IntSet) -> OptIntRes = match set {
+  #pure(spans) -> if spans.len == 0 { #none } else {
+    dummy = IntSpan(lo: #negInf, hi: #negInf);
+    has_zero = loop i {
+      while i < spans.len;
+      initial .hit = false;
+      hit' = hit || int_span_contains(spans[i] else #outOfBounds -> dummy, 0);
+    }.hit;
+    if has_zero { #some(0) } else {
+      first = spans[0] else #outOfBounds -> dummy;
+      pick = match first.lo { #finite(a) -> a, _ -> match first.hi { #finite(b) -> b, _ -> 0 } };
+      #some(pick)
+    }
+  },
+  #general(clauses) -> loop i {
+    while i < clauses.len;
+    initial .acc: OptIntRes = #none;
+    if match acc { #none -> true, _ -> false } {
+      cl = clauses[i] else #outOfBounds -> int_clause_empty();
+      acc' = match diff_empty(cl.pos, cl.neg) {
+        #refusal(r) -> #refusal(r),
+        is_emp -> if is_emp { #none } else {
+          match search_int_clause_witness(cl.pos, cl.neg) { #some(x) -> #some(x), #none -> #none }
+        },
+      };
+    };
+  }.acc,
+};
+
+/// Picks a concrete float witness from [fset] for precision [kind] (preferring `0.0`, `1.0`, `-1.0`).
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+/// - [fset]: Canonical [FloatSet].
+///
+/// ## Returns
+/// `#some(TypeWitness)` or `#none`.
+local synth_float_witness(kind: FloatKind, fset: FloatSet) -> #none | #some(TypeWitness) = if fset.ranges.len
+  > 0 {
+  prefs = float_preferred_keys(kind);
+  dummy = KeyRange(lo: 0, hi: 0);
+  chosen_key = loop i {
+    while i < prefs.len;
+    initial .found = false;
+    initial .key = (fset.ranges[0] else #outOfBounds -> dummy).lo;
+    if !found {
+      pk = prefs[i] else #outOfBounds -> 0;
+      in_set = loop j {
+        while j < fset.ranges.len;
+        initial .ok = false;
+        r = fset.ranges[j] else #outOfBounds -> dummy;
+        ok' = ok || pk >= r.lo && pk <= r.hi;
+      }.ok;
+      if in_set {
+        found' = true;
+        key' = pk;
+      };
+    };
+  }.key;
+  #some(witness_leaf(#float((kind, format_float_key(kind, chosen_key)))))
+} else if fset.may_nan { #some(witness_leaf(#float((kind, "NaN")))) } else { #none };
+
+/// Picks a fresh string literal not in [excluded] (`"", "a", "b", "c", "x", "other", "s0", ...`).
+///
+/// ## Params
+/// - [interner]: String interner for resolving excluded `SymId`s.
+/// - [excluded]: Set of excluded string literal `SymId`s.
+///
+/// ## Returns
+/// Fresh unquoted UTF-8 string value.
+local pick_fresh_str(interner: StringInterner, excluded: Map(int, bool)) -> Utf8String {
+  ks = excluded.keys();
+  empty_txt: Map(Utf8String, bool) = {};
+  excluded_text = loop i {
+    while i < ks.len;
+    initial .m = empty_txt;
+    s = symbol_text(interner, ks[i] else #outOfBounds -> -1);
+    m' = m.set(s, true);
+  }.m;
+  cands = ["", "a", "b", "c", "x", "other"];
+  from_cands = loop i {
+    while i < cands.len;
+    initial .found = false;
+    initial .ans = "";
+    if !found {
+      c = cands[i] else #outOfBounds -> "";
+      quoted = "\"" ++ c ++ "\"";
+      if !excluded_text.contains(c) && !excluded_text.contains(quoted) {
+        found' = true;
+        ans' = c;
+      };
+    };
+  };
+  if from_cands.found { from_cands.ans } else {
+    loop {
+      initial idx = 0;
+      initial .found = false;
+      initial .ans = "s0";
+      while !found;
+      c = "s" ++ int_to_str(idx);
+      quoted = "\"" ++ c ++ "\"";
+      if !excluded_text.contains(c) && !excluded_text.contains(quoted) {
+        found' = true;
+        ans' = c;
+      } else {
+        idx' = idx + 1;
+      };
+    }.ans
+  }
+}
+
+/// Picks the smallest non-negative integer rational not present in [excluded].
+///
+/// ## Params
+/// - [excluded]: Rational literals already matched by earlier arms.
+///
+/// ## Returns
+/// Fresh canonical [Rat].
+local pick_fresh_rat(excluded: [Rat]) -> Rat {
+  dummy = rat_from_int(0);
+  loop {
+    initial k = 0;
+    initial .found = false;
+    initial .ans = dummy;
+    while !found;
+    cand = rat_from_int(k);
+    hit = loop i {
+      while i < excluded.len;
+      initial .eq = false;
+      eq' = eq || rat_eq(excluded[i] else #outOfBounds -> dummy, cand);
+    }.eq;
+    if !hit {
+      found' = true;
+      ans' = cand;
+    } else {
+      k' = k + 1;
+    };
+  }.ans
+}
+
+/// Picks a concrete witness from the scalar carriers of [dnf] in deterministic order.
+///
+/// ## Params
+/// - [dnf]: Carrier-partitioned DNF.
+/// - [interner]: String interner for string exclusions.
+/// - [hints]: Previously covered string/rational exclusions.
+///
+/// ## Returns
+/// [OptWitnessRes].
+synth_scalar_witness(dnf: Dnf, interner: StringInterner, hints: WitnessHints) -> OptWitnessRes = if dnf.unit {
+  #some(witness_leaf(#unit))
+} else if dnf.bool_bits mod 2 == 1 { #some(witness_leaf(#bool(false))) } else if dnf.bool_bits >= 2 {
+  #some(witness_leaf(#bool(true)))
+} else {
+  match synth_int_witness(dnf.int_set) {
+    #refusal(r) -> #refusal(r),
+    #some(n) -> #some(witness_leaf(#int(n))),
+    #none -> match synth_float_witness(#f64, dnf.f64) {
+      #some(w) -> #some(w),
+      #none -> match synth_float_witness(#f32, dnf.f32) {
+        #some(w) -> #some(w),
+        #none -> match synth_float_witness(#f16, dnf.f16) {
+          #some(w) -> #some(w),
+          #none -> match synth_float_witness(#bf16, dnf.bf16) {
+            #some(w) -> #some(w),
+            #none -> if dnf.rat {
+              #some(witness_leaf(#rat(pick_fresh_rat(hints.excluded_rats))))
+            } else if dnf.str_ty {
+              #some(witness_leaf(#str(pick_fresh_str(interner, hints.excluded_strs))))
+            } else if dnf.bytes_ty { #some(witness_leaf(#bytes)) } else { #none },
+          },
+        },
+      },
+    },
+  }
+};

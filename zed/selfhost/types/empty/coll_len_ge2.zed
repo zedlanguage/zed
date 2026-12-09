@@ -1,0 +1,273 @@
+//! Length-at-least-2 emptiness goal for array conjunctions.
+//!
+//! For lengths `n >= 2`, an array conjunction is covered either because its element intersection is empty,
+//! because a positive function cannot accept every index below `n`, or because the negatives cover it.
+//! Negatives whose length domain contains the whole positive length are full covers; negatives that only
+//! partly overlap become candidates for the [ArrayPartitionState] worklist state, which decides whether the
+//! covered lengths together exhaust the positive length domain.
+//!
+//! Mirrors the length-at-least-2 rule of `crates/zed-types/src/empty_coll.rs`.
+
+import domains.core_num.{default_crt_max_bits};
+
+import domains.interval.{iv_as_singleton, iv_hi, iv_lo};
+
+import domains.product.{IntDomain, idom_is_subset_of};
+
+import types.arena_node.{TypeArena};
+
+import types.arena_repr.{clip_int_domain_ge, nonneg_int_domain};
+
+import types.dnf.domain_parts.{int_domain_meet};
+
+import types.empty.coll_parts.{
+  ArrayParts,
+  UnaryFnParts,
+  array_parts_empty,
+  elem_covered_node,
+  unary_fn_empty,
+};
+
+import types.empty.fast_classify.{classify_fn_param_len};
+
+import types.empty.goal.{GoalNode, GoalPool, SchedOut, SchedRes, goal_alloc};
+
+import types.empty.goal_build.{goal_all_nodes, goal_any_rev, goal_not};
+
+import types.empty.states.{
+  ArrayCand,
+  ArrayPartitionState,
+  array_cand_new,
+  opt_dom_none,
+  opt_int_none,
+  opt_int_some,
+};
+
+import types.error.{TypeRefusal};
+
+/// Loop state of [collect_len_ge2_negs].
+///
+/// ## Fields
+/// - [pool]: Current [GoalPool].
+/// - [ids]: Alternative goal IDs in push order.
+/// - [cands]: Partial-overlap candidates `(elem, len)` in push order.
+/// - [base_partial]: Number of full-cover alternatives pushed.
+/// - [had_inexact_neg]: `true` once a negative function with inexact parameter is seen.
+/// - [fail]: `#some` once a meet or classification refused.
+struct NegScan {
+  pool: GoalPool,
+  ids: [int],
+  cands: [ArrayCand],
+  base_partial: int,
+  had_inexact_neg: bool,
+  fail: #none | #some(TypeRefusal),
+}
+
+/// Schedules the length-at-least-2 case of an array conjunction.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [all_pos]: Positive element types (arrays' elements and functions' returns).
+/// - [pos_len_ge2]: Positive length domain clipped to `>= 2`.
+/// - [inexact_pos_fns]: Positive functions whose parameter length is inexact.
+/// - [neg_arrs]: Negative arrays.
+/// - [neg_fns]: Negative unary functions.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedRes] with one `#any` goal appended and `ok: true`.
+///
+/// ## Fails
+/// - `#refusal` from integer-domain meets or function-parameter classification.
+push_len_ge2_check(
+  arena: TypeArena,
+  all_pos: [int],
+  pos_len_ge2: IntDomain,
+  inexact_pos_fns: [UnaryFnParts],
+  neg_arrs: [ArrayParts],
+  neg_fns: [UnaryFnParts],
+  pool: GoalPool,
+  out: [int],
+) -> SchedRes {
+  ei: [int] = [];
+  // The element intersection itself may be empty.
+  first = if all_pos.len == 1 { goal_alloc(pool, #emptyType(all_pos[0] else #outOfBounds -> 0)) } else {
+    goal_alloc(pool, #conjDiff((all_pos, ei)))
+  };
+  iv = pos_len_ge2.interval;
+  max_idx = match iv_hi(iv) else #none -> #negInf {
+    #finite(hi) -> opt_int_some(hi - 1),
+    _ -> opt_int_none(),
+  };
+  // A positive function rejecting some index below the maximum length excludes it.
+  a = loop i {
+    while i < inexact_pos_fns.len;
+    initial .p = first.pool;
+    initial .ids = [first.id];
+    pf = inexact_pos_fns[i] else #outOfBounds -> unary_fn_empty();
+    g = goal_not(p, #intSubBound((pf.param, max_idx)));
+    p' = g.pool;
+    ids' = ids.push(g.id);
+  };
+  min_k = match iv_lo(iv) else #none -> #posInf { #finite(lo) -> lo, _ -> 2 };
+  ec: [ArrayCand] = [];
+  scan0 = NegScan(pool: a.p, ids: a.ids, cands: ec, base_partial: 0, had_inexact_neg: false, fail: #none);
+  sc = collect_len_ge2_negs(arena, all_pos, pos_len_ge2, min_k, neg_arrs, neg_fns, scan0);
+  match sc.fail {
+    #some(r) -> #refusal(r),
+    #none -> {
+      non_singleton = match iv_as_singleton(iv) { #none -> true, _ -> false };
+      has_active = sc.base_partial > 0 || sc.cands.len > 0;
+      needs_cons = non_singleton && (sc.had_inexact_neg || inexact_pos_fns.len > 0 && has_active);
+      (p2, ids2) = if sc.cands.len > 0 {
+        st = ArrayPartitionState(
+          all_pos_elems: all_pos,
+          pos_len_ge2:,
+          min_k:,
+          candidates: reverse_cands(sc.cands),
+          pending_len: opt_dom_none(),
+          covered_lens: [],
+          partial_neg_count: sc.base_partial,
+          needs_conservative_if_uncovered: needs_cons,
+        );
+        g = goal_alloc(sc.pool, #arrayPartition(st));
+        (g.pool, sc.ids.push(g.id))
+      } else if needs_cons || sc.base_partial > min_k {
+        g = goal_alloc(sc.pool, #conservativeFalse("multi-negative array disjunction cover"));
+        (g.pool, sc.ids.push(g.id))
+      } else { (sc.pool, sc.ids) };
+      g = goal_any_rev(p2, ids2);
+      #ok(SchedOut(pool: g.pool, out: out.push(g.id), ok: true))
+    },
+  }
+}
+
+/// Reverses a candidate list so the first collected candidate is popped first.
+///
+/// ## Params
+/// - [xs]: Candidates in collection order.
+///
+/// ## Returns
+/// Candidates in reverse order.
+local reverse_cands(xs: [ArrayCand]) -> [ArrayCand] {
+  ec: [ArrayCand] = [];
+  loop i {
+    while i < xs.len;
+    initial .acc = ec;
+    acc' = acc.push(xs[xs.len - 1 - i] else #outOfBounds -> array_cand_new(0, nonneg_int_domain()));
+  }.acc
+}
+
+/// Classifies every negative array and negative unary function against `pos_len_ge2`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [all_pos]: Positive element types.
+/// - [pos_len_ge2]: Positive length domain clipped to `>= 2`.
+/// - [min_k]: Smallest positive length (at least `2`).
+/// - [neg_arrs]: Negative arrays.
+/// - [neg_fns]: Negative unary functions.
+/// - [scan]: Initial scan state.
+///
+/// ## Returns
+/// Final [NegScan]; `fail` is `#some` when a meet or classification refused.
+local collect_len_ge2_negs(
+  arena: TypeArena,
+  all_pos: [int],
+  pos_len_ge2: IntDomain,
+  min_k: int,
+  neg_arrs: [ArrayParts],
+  neg_fns: [UnaryFnParts],
+  scan: NegScan,
+) -> NegScan {
+  s1 = loop i {
+    initial .sc = scan;
+    while i < neg_arrs.len && scan_live(sc);
+    n = neg_arrs[i] else #outOfBounds -> array_parts_empty();
+    sc' = classify_len(all_pos, pos_len_ge2, n.elem, n.len, sc);
+  }.sc;
+  min_idx = min_k - 1;
+  loop i {
+    initial .sc = s1;
+    while i < neg_fns.len && scan_live(sc);
+    nf = neg_fns[i] else #outOfBounds -> unary_fn_empty();
+    sc' = match classify_fn_param_len(arena, nf.param) {
+      #refusal(r) -> sc with { fail = #some(r) },
+      #ok(#empty) -> push_full_cover(sc, elem_covered_node(all_pos, nf.ret)),
+      #ok(#exactMinLen(min_req)) -> {
+        eff_min = if min_req < 2 then 2 else min_req;
+        nf_len = match clip_int_domain_ge(nonneg_int_domain(), eff_min) {
+          #none -> nonneg_int_domain(),
+          d -> d,
+        };
+        classify_len(all_pos, pos_len_ge2, nf.ret, nf_len, sc)
+      },
+      #ok(#impossible) -> sc,
+      #ok(#inexact) -> {
+        g = goal_all_nodes(
+          sc.pool,
+          [elem_covered_node(all_pos, nf.ret), #intSubBound((nf.param, opt_int_some(min_idx)))],
+        );
+        sc with {
+          pool = g.pool,
+          ids = sc.ids.push(g.id),
+          base_partial = sc.base_partial + 1,
+          had_inexact_neg = true,
+        }
+      },
+    };
+  }.sc
+}
+
+/// Returns `true` while [sc] has not refused.
+///
+/// ## Params
+/// - [sc]: Current scan state.
+///
+/// ## Returns
+/// `true` iff `sc.fail` is `#none`.
+local scan_live(sc: NegScan) -> bool = match sc.fail { #none -> true, #some(_) -> false };
+
+/// Records a full-cover alternative and bumps the full-cover count.
+///
+/// ## Params
+/// - [sc]: Current scan state.
+/// - [node]: Covered-element goal node.
+///
+/// ## Returns
+/// Updated [NegScan].
+local push_full_cover(sc: NegScan, node: GoalNode) -> NegScan {
+  g = goal_alloc(sc.pool, node);
+  sc with { pool = g.pool, ids = sc.ids.push(g.id), base_partial = sc.base_partial + 1 }
+}
+
+/// Classifies one negative of element [elem] and length [len] against `pos_len_ge2`.
+///
+/// A negative whose length contains the whole positive length is a full cover; one whose length only overlaps
+/// it becomes a partition candidate; a disjoint one is dropped.
+///
+/// ## Params
+/// - [all_pos]: Positive element types.
+/// - [pos_len_ge2]: Positive length domain clipped to `>= 2`.
+/// - [elem]: Negative element type.
+/// - [len]: Negative length domain.
+/// - [sc]: Current scan state.
+///
+/// ## Returns
+/// Updated [NegScan]; `fail` is set when the meet refuses.
+local classify_len(
+  all_pos: [int],
+  pos_len_ge2: IntDomain,
+  elem: int,
+  len: IntDomain,
+  sc: NegScan,
+) -> NegScan = if idom_is_subset_of(pos_len_ge2, len) {
+  push_full_cover(sc, elem_covered_node(all_pos, elem))
+} else {
+  match int_domain_meet(pos_len_ge2, len, default_crt_max_bits()) {
+    #refusal(r) -> sc with { fail = #some(r) },
+    #empty -> sc,
+    _ -> sc with { cands = sc.cands.push(array_cand_new(elem, len)) },
+  }
+};

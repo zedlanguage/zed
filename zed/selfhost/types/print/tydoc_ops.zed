@@ -1,0 +1,298 @@
+//! Iterative UTF-8 length, emptiness, rendering, and structural equality traversals over flat [TyDocNode]
+//! arrays.
+//!
+//! Mirrors `rendered_len`, `render_into`, and `PartialEq for TyDoc` from
+//! `crates/zed-types/src/print_tydoc.rs` with zero native call-stack recursion.
+
+import types.print.tydoc_pool.{TyDocNode};
+
+/// Remaining child-list state for iterative `#group` rendering.
+///
+/// ## Fields
+/// - [sep]: Separator emitted before each remaining child.
+/// - [close]: Closing delimiter emitted once all children finish.
+/// - [parts]: Child node ID slice.
+/// - [idx]: Next child index to emit.
+struct RenderGroupRest { sep: Utf8String, close: Utf8String, parts: [int], idx: int }
+
+/// Explicit worklist item for [tydoc_nodes_render_into].
+///
+/// ## Variants
+/// - [#doc]: Render node ID from the node pool.
+/// - [#groupRest]: Emit remaining group children or closing delimiter.
+/// - [#lit]: Emit a literal delimiter fragment directly.
+type RenderItem = #doc(int) | #groupRest(RenderGroupRest) | #lit(Utf8String);
+
+/// Computes the exact rendered UTF-8 byte length of `(nodes, root)` in `$O(\text{nodes})$` time and
+/// `$O(\text{depth})$` stack space.
+///
+/// ## Params
+/// - [nodes]: Flat [TyDocNode] array.
+/// - [root]: Root node handle.
+///
+/// ## Returns
+/// Exact rendered UTF-8 byte length.
+tydoc_nodes_rendered_len(nodes: [TyDocNode], root: int) -> int {
+  ei: [int] = [];
+  loop {
+    initial stack = [root];
+    initial .total = 0;
+    while stack.len > 0;
+    (srest, id) = stack.pop() else #empty -> (ei, -1);
+    match nodes[id] else #outOfBounds -> #text("") {
+      #text(s) -> {
+        stack' = srest;
+        total' = total + s.byte_len;
+      },
+      #seq(parts) -> {
+        stack' = srest.concat(parts);
+      },
+      #paren(inner) -> {
+        stack' = srest.push(inner);
+        total' = total + 2;
+      },
+      #group(g) -> {
+        sep_bytes = if g.parts.len > 1 then g.sep.byte_len * (g.parts.len - 1) else 0;
+        stack' = srest.concat(g.parts);
+        total' = total + g.open.byte_len + g.close.byte_len + sep_bytes;
+      },
+    };
+  }.total
+}
+
+/// Returns `true` iff `(nodes, root)` renders to the empty string (`""`).
+///
+/// Exits on the first non-empty fragment in `$O(\text{depth})$` on non-empty trees.
+///
+/// ## Params
+/// - [nodes]: Flat [TyDocNode] array.
+/// - [root]: Root node handle.
+///
+/// ## Returns
+/// `true` when rendered length is zero.
+tydoc_nodes_is_empty(nodes: [TyDocNode], root: int) -> bool {
+  ei: [int] = [];
+  loop {
+    initial stack = [root];
+    initial .empty = true;
+    while empty && stack.len > 0;
+    (srest, id) = stack.pop() else #empty -> (ei, -1);
+    match nodes[id] else #outOfBounds -> #text("") {
+      #text(s) -> {
+        stack' = srest;
+        if s.byte_len > 0 {
+          empty' = false;
+        };
+      },
+      #seq(parts) -> {
+        stack' = srest.concat(parts);
+      },
+      #paren(_) -> {
+        stack' = srest;
+        empty' = false;
+      },
+      #group(g) -> {
+        has_sep = g.parts.len > 1 && g.sep.byte_len > 0;
+        if g.open.byte_len > 0 || g.close.byte_len > 0 || has_sep {
+          stack' = srest;
+          empty' = false;
+        } else {
+          stack' = srest.concat(g.parts);
+        };
+      },
+    };
+  }.empty
+}
+
+/// Appends [chunk] onto [chunks] only when [chunk] has positive byte length.
+///
+/// ## Params
+/// - [chunks]: Accumulated UTF-8 output chunks.
+/// - [chunk]: Candidate UTF-8 fragment.
+///
+/// ## Returns
+/// Updated chunk array.
+local push_nonempty_chunk(chunks: [Utf8String], chunk: Utf8String) -> [Utf8String] = if chunk.byte_len
+  > 0 then chunks.push(chunk) else chunks;
+
+/// Balanced pairwise concatenation of UTF-8 chunks in `$O(B \log K)$` total work.
+///
+/// ## Params
+/// - [chunks]: Ordered UTF-8 fragments.
+///
+/// ## Returns
+/// Single concatenated UTF-8 string.
+local join_chunks(chunks: [Utf8String]) -> Utf8String = if chunks.len == 0 { "" } else {
+  es: [Utf8String] = [];
+  reduced = loop {
+    initial .cur = chunks;
+    while cur.len > 1;
+    // Pair adjacent chunks each pass so total copied bytes remain `$O(B \log K)$`.
+    cur' = loop {
+      initial i = 0;
+      initial .next = es;
+      while i < cur.len;
+      a = cur[i] else #outOfBounds -> "";
+      if i + 1 < cur.len {
+        b = cur[i + 1] else #outOfBounds -> "";
+        next' = next.push(a ++ b);
+        i' = i + 2;
+      } else {
+        next' = next.push(a);
+        i' = i + 1;
+      };
+    }.next;
+  }.cur;
+  reduced[0] else #outOfBounds -> ""
+};
+
+/// Pushes `#doc(parts[k])` onto [stack] in reverse so children render left-to-right.
+///
+/// ## Params
+/// - [parts]: Child node ID array.
+/// - [stack]: Active render worklist stack.
+///
+/// ## Returns
+/// Extended render stack.
+local push_render_rev(parts: [int], stack: [RenderItem]) -> [RenderItem] = loop i {
+  while i < parts.len;
+  initial .acc = stack;
+  acc' = acc.push(#doc(parts[parts.len - 1 - i] else #outOfBounds -> 0));
+}.acc;
+
+/// Iteratively renders `(nodes, root)` appended onto prefix [out].
+///
+/// ## Params
+/// - [nodes]: Flat [TyDocNode] array.
+/// - [root]: Root node handle.
+/// - [out]: Existing prefix string to extend.
+///
+/// ## Returns
+/// Concatenation of [out] and the canonical rendered text of `(nodes, root)`.
+tydoc_nodes_render_into(nodes: [TyDocNode], root: int, out: Utf8String) -> Utf8String {
+  er: [RenderItem] = [];
+  es: [Utf8String] = [];
+  init_chunks: [Utf8String] = if out.byte_len > 0 then [out] else es;
+  chunks = loop {
+    initial stack: [RenderItem] = [#doc(root)];
+    initial .acc: [Utf8String] = init_chunks;
+    while stack.len > 0;
+    (srest, item) = stack.pop() else #empty -> (er, #lit(""));
+    match item {
+      #lit(s) -> {
+        stack' = srest;
+        acc' = push_nonempty_chunk(acc, s);
+      },
+      #doc(id) -> match nodes[id] else #outOfBounds -> #text("") {
+        #text(s) -> {
+          stack' = srest;
+          acc' = push_nonempty_chunk(acc, s);
+        },
+        #seq(parts) -> {
+          stack' = push_render_rev(parts, srest);
+        },
+        #paren(inner) -> {
+          stack' = srest.push(#lit(")")).push(#doc(inner));
+          acc' = acc.push("(");
+        },
+        #group(g) -> {
+          acc1 = push_nonempty_chunk(acc, g.open);
+          if g.parts.len > 0 {
+            first = g.parts[0] else #outOfBounds -> 0;
+            gr = RenderGroupRest(sep: g.sep, close: g.close, parts: g.parts, idx: 1);
+            stack' = srest.push(#groupRest(gr)).push(#doc(first));
+            acc' = acc1;
+          } else {
+            stack' = srest;
+            acc' = push_nonempty_chunk(acc1, g.close);
+          };
+        },
+      },
+      #groupRest(gr) -> if gr.idx < gr.parts.len {
+        next_id = gr.parts[gr.idx] else #outOfBounds -> 0;
+        stack' = srest.push(#groupRest(gr with { idx = gr.idx + 1 })).push(#doc(next_id));
+        acc' = push_nonempty_chunk(acc, gr.sep);
+      } else {
+        stack' = srest;
+        acc' = push_nonempty_chunk(acc, gr.close);
+      },
+    };
+  }.acc;
+  join_chunks(chunks)
+}
+
+/// Appends elementwise `(xs[i], ys[i])` pairs onto [stack] for structural equality.
+///
+/// ## Params
+/// - [xs]: Left child ID slice.
+/// - [ys]: Right child ID slice (same length as [xs]).
+/// - [stack]: Active comparison pair stack.
+///
+/// ## Returns
+/// Extended pair stack.
+local push_zipped_ids(xs: [int], ys: [int], stack: [(int, int)]) -> [(int, int)] = loop i {
+  while i < xs.len;
+  initial .acc = stack;
+  acc' = acc.push((xs[i] else #outOfBounds -> -1, ys[i] else #outOfBounds -> -1));
+}.acc;
+
+/// Iteratively checks structural equality of `(a_nodes, a_root)` and `(b_nodes, b_root)` independent of pool
+/// indices.
+///
+/// ## Params
+/// - [a_nodes]: Left node array.
+/// - [a_root]: Left root handle.
+/// - [b_nodes]: Right node array.
+/// - [b_root]: Right root handle.
+///
+/// ## Returns
+/// `true` iff both trees have identical structure and text fragments.
+tydoc_nodes_eq(a_nodes: [TyDocNode], a_root: int, b_nodes: [TyDocNode], b_root: int) -> bool {
+  ep: [(int, int)] = [];
+  loop {
+    initial stack = [(a_root, b_root)];
+    initial .eq = true;
+    while eq && stack.len > 0;
+    (srest, pair) = stack.pop() else #empty -> (ep, (-1, -1));
+    (ia, ib) = pair;
+    in_a = ia >= 0 && ia < a_nodes.len;
+    in_b = ib >= 0 && ib < b_nodes.len;
+    if !in_a || !in_b {
+      stack' = srest;
+      eq' = in_a == in_b;
+    } else {
+      na = a_nodes[ia] else #outOfBounds -> #text("");
+      nb = b_nodes[ib] else #outOfBounds -> #text("");
+      match (na, nb) {
+        (#text(x), #text(y)) -> {
+          stack' = srest;
+          if x != y {
+            eq' = false;
+          };
+        },
+        (#paren(x), #paren(y)) -> {
+          stack' = srest.push((x, y));
+        },
+        (#seq(xs), #seq(ys)) -> if xs.len == ys.len {
+          stack' = push_zipped_ids(xs, ys, srest);
+        } else {
+          stack' = srest;
+          eq' = false;
+        },
+        (#group(ga), #group(gb)) -> {
+          same_hdr = ga.open == gb.open && ga.sep == gb.sep && ga.close == gb.close;
+          if same_hdr && ga.parts.len == gb.parts.len {
+            stack' = push_zipped_ids(ga.parts, gb.parts, srest);
+          } else {
+            stack' = srest;
+            eq' = false;
+          };
+        },
+        _ -> {
+          stack' = srest;
+          eq' = false;
+        },
+      };
+    };
+  }.eq
+}

@@ -1,0 +1,318 @@
+//! Free-variable traversal and carrier equations for mutually recursive groups.
+//!
+//! Mirrors `crates/zed-types/src/mu_analysis.rs`.
+
+import types.arena_node.{
+  TypeId,
+  RecordField,
+  TypeArena,
+  TypeId,
+  TypeNode,
+  arena_carriers,
+  arena_full_carriers,
+  arena_mu_free_depth,
+};
+
+import types.carrier.{
+  CarrierMask,
+  carrier_mask_all,
+  carrier_mask_complement,
+  carrier_mask_diff,
+  carrier_mask_empty,
+  carrier_mask_inter,
+  carrier_mask_union,
+};
+
+import types.dnf.indices.{raw_ids};
+
+/// Resolved `(has, carriers, full_carriers)` entry for a free group variable.
+///
+/// ## Fields
+/// - [has]: `true` when this group variable's masks have been resolved.
+/// - [carriers]: Over-approximated carrier mask.
+/// - [full]: Under-approximated full carrier mask.
+struct ResolvedVarMasks { has: bool, carriers: int, full: int }
+
+/// Iterative worklist frame for [compute_mu_carriers_with_vars].
+///
+/// ## Variants
+/// - [#enter]: Inspect `(id, depth)` along the unguarded Boolean/`Mu` spine.
+/// - [#union]: Pop and union `n` `(carriers, full)` pairs.
+/// - [#inter]: Pop and intersect `n` `(carriers, full)` pairs.
+/// - [#neg]: Complement top `(carriers, full)` pair.
+/// - [#diff]: Subtract top `(rc, rf)` from `(lc, lf)`.
+type GroupSpineStep = #enter((int, int)) | #union(int) | #inter(int) | #neg | #diff;
+
+/// Pushes all immediate child `(TypeId, depth)` pairs of [node] onto [stack].
+///
+/// ## Params
+/// - [node]: Canonical [TypeNode] whose children are traversed.
+/// - [depth]: Current de Bruijn binder depth.
+/// - [stack]: Explicit DFS worklist.
+///
+/// ## Returns
+/// Updated worklist with every child `(cid, depth)` appended.
+push_all_children(node: TypeNode, depth: int, stack: [(int, int)]) -> [(int, int)] = match node {
+  #atomPayload(_, { raw: payload }) -> stack.push((payload, depth)),
+  #array({ raw: elem }, _) -> stack.push((elem, depth)),
+  #set({ raw: elem }) -> stack.push((elem, depth)),
+  #range({ raw: elem }, _) -> stack.push((elem, depth)),
+  #neg({ raw: inner }) -> stack.push((inner, depth)),
+  #diff({ raw: lhs }, { raw: rhs }) -> stack.push((lhs, depth)).push((rhs, depth)),
+  #tuple(items_ids) -> {
+    items = raw_ids(items_ids);
+    push_id_slice(items, depth, stack)
+  },
+  #union(items_ids) -> {
+    items = raw_ids(items_ids);
+    push_id_slice(items, depth, stack)
+  },
+  #inter(items_ids) -> {
+    items = raw_ids(items_ids);
+    push_id_slice(items, depth, stack)
+  },
+  #record(rec) -> loop i {
+    while i < rec.fields.len;
+    initial .acc = stack;
+    f = rec.fields[i] else #outOfBounds -> RecordField(name: 0, ty: TypeId(raw: 0));
+    acc' = acc.push((f.ty.raw, depth));
+  }.acc,
+  #fnTy(params_ids, { raw: ret }) -> {
+    params = raw_ids(params_ids);
+    push_id_slice(params, depth, stack.push((ret, depth)))
+  },
+  #morphism({ raw: g }, { raw: p }, { raw: v }, _) -> stack
+    .push((g, depth))
+    .push((p, depth))
+    .push((v, depth)),
+  _ -> stack,
+};
+
+/// Appends every `(items[i], depth)` entry onto [stack].
+///
+/// ## Params
+/// - [items]: Array of child `TypeId`s.
+/// - [depth]: Current binder depth.
+/// - [stack]: Worklist to append into.
+///
+/// ## Returns
+/// Extended worklist.
+local push_id_slice(items: [int], depth: int, stack: [(int, int)]) -> [(int, int)] = loop i {
+  while i < items.len;
+  initial .acc = stack;
+  acc' = acc.push((items[i] else #outOfBounds -> 0, depth));
+}.acc;
+
+/// Returns `true` iff `MuVar(target)` occurs free inside [root] iteratively.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [root]: Root `TypeId` to search.
+/// - [target]: Free de Bruijn index to test.
+///
+/// ## Returns
+/// `true` when `MuVar(target)` is reachable unshadowed from [root].
+has_free_mu_var(arena: TypeArena, root: int, target: int) -> bool {
+  empty_seen: Map((int, int), bool) = {};
+  empty_st: [(int, int)] = [];
+  res = loop {
+    initial stack = [(root, target)];
+    initial seen = empty_seen;
+    initial .found = false;
+    while !found && stack.len > 0;
+    (rest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
+    (id, depth) = top;
+    skip = arena_mu_free_depth(arena, TypeId(raw: id)) <= depth || seen.contains((id, depth));
+    if skip {
+      stack' = rest;
+    } else {
+      seen' = seen.set((id, depth), true);
+      step = match arena.nodes[id] {
+        #outOfBounds -> (rest, false),
+        #muVar(idx) -> (rest, idx == depth),
+        #mu(_, { raw: body }) -> (rest.push((body, depth + 1)), false),
+        node -> (push_all_children(node, depth, rest), false),
+      };
+      (next_stack, next_found) = step;
+      stack' = next_stack;
+      found' = next_found;
+    };
+  };
+  res.found
+}
+
+/// Resolves `(carriers, full)` for a free `MuVar(idx)` at binder depth [depth].
+///
+/// ## Params
+/// - [idx]: Raw de Bruijn index of the `MuVar`.
+/// - [depth]: Current enclosing `Mu` depth.
+/// - [resolved_vars]: Optional resolved masks for enclosing group variables.
+///
+/// ## Returns
+/// `(carriers, full_carriers)` pair.
+local resolve_var_carriers(idx: int, depth: int, resolved_vars: [ResolvedVarMasks]) -> (
+  int,
+  int,
+) = if resolved_vars.len == 0 {
+  c = if idx <= depth then carrier_mask_empty().bits else carrier_mask_all().bits;
+  (c, carrier_mask_empty().bits)
+} else {
+  outer = idx - depth;
+  if outer < 0 || outer >= resolved_vars.len { (carrier_mask_empty().bits, carrier_mask_empty().bits) } else {
+    entry = resolved_vars[outer] else #outOfBounds -> ResolvedVarMasks(has: false, carriers: 0, full: 0);
+    if entry.has then (entry.carriers, entry.full) else (carrier_mask_empty().bits, carrier_mask_empty().bits)
+  }
+};
+
+/// Pops `n` `(carriers, full)` pairs from [vals] and folds them by union or intersection.
+///
+/// ## Params
+/// - [vals]: Value stack.
+/// - [n]: Arity to fold.
+/// - [is_union]: `true` for union, `false` for intersection.
+///
+/// ## Returns
+/// Updated value stack with folded result pushed.
+local fold_carrier_pair(vals: [(int, int)], n: int, is_union: bool) -> [(int, int)] {
+  init_c = if is_union then carrier_mask_empty().bits else carrier_mask_all().bits;
+  init_f = if is_union then carrier_mask_empty().bits else carrier_mask_all().bits;
+  empty_v: [(int, int)] = [];
+  folded = loop i {
+    while i < n;
+    initial .st = vals;
+    initial .c = init_c;
+    initial .f = init_f;
+    (rest, pair) = st.pop() else #empty -> (empty_v, (0, 0));
+    (vc, vf) = pair;
+    st' = rest;
+    c' = if is_union then carrier_mask_union(
+      CarrierMask(bits: c),
+      CarrierMask(bits: vc),
+    ).bits else carrier_mask_inter(CarrierMask(bits: c), CarrierMask(bits: vc)).bits;
+    f' = if is_union then carrier_mask_union(
+      CarrierMask(bits: f),
+      CarrierMask(bits: vf),
+    ).bits else carrier_mask_inter(CarrierMask(bits: f), CarrierMask(bits: vf)).bits;
+  };
+  folded.st.push((folded.c, folded.f))
+}
+
+/// Pushes child `#enter` steps in reverse order so left-to-right order is preserved.
+///
+/// ## Params
+/// - [items]: Child `TypeId` slice.
+/// - [depth]: Binder depth.
+/// - [work]: Spine worklist.
+///
+/// ## Returns
+/// Updated worklist.
+local push_enter_rev(items: [int], depth: int, work: [GroupSpineStep]) -> [GroupSpineStep] = loop i {
+  while i < items.len;
+  initial .acc = work;
+  cid = items[items.len - 1 - i] else #outOfBounds -> 0;
+  acc' = acc.push(#enter((cid, depth)));
+}.acc;
+
+/// Evaluates a single node in the group carrier equations.
+local enter_carrier_node(
+  arena: TypeArena,
+  id: int,
+  depth: int,
+  resolved_vars: [ResolvedVarMasks],
+  rest: [GroupSpineStep],
+  vals: [(int, int)],
+) -> ([GroupSpineStep], [(int, int)]) = if arena_mu_free_depth(arena, TypeId(raw: id)) == 0 {
+  (
+    rest,
+    vals.push(
+      (arena_carriers(arena, TypeId(raw: id)).bits, arena_full_carriers(arena, TypeId(raw: id)).bits),
+    ),
+  )
+} else {
+  match arena.nodes[id] {
+    #outOfBounds -> (rest, vals.push((carrier_mask_empty().bits, carrier_mask_empty().bits))),
+    #muVar(idx) -> (rest, vals.push(resolve_var_carriers(idx, depth, resolved_vars))),
+    #mu(_, { raw: inner }) -> (rest.push(#enter((inner, depth + 1))), vals),
+    #union(items_ids) -> {
+      items = raw_ids(items_ids);
+      (push_enter_rev(items, depth, rest.push(#union(items.len))), vals)
+    },
+    #inter(items_ids) -> {
+      items = raw_ids(items_ids);
+      (push_enter_rev(items, depth, rest.push(#inter(items.len))), vals)
+    },
+    #neg({ raw: inner }) -> (rest.push(#neg).push(#enter((inner, depth))), vals),
+    #diff({ raw: lhs }, { raw: rhs }) -> (
+      rest.push(#diff).push(#enter((rhs, depth))).push(#enter((lhs, depth))),
+      vals,
+    ),
+    _ -> (
+      rest,
+      vals.push(
+        (arena_carriers(arena, TypeId(raw: id)).bits, arena_full_carriers(arena, TypeId(raw: id)).bits),
+      ),
+    ),
+  }
+};
+
+/// Computes exact `(carriers, full_carriers)` along [body]'s unguarded Boolean/`Mu` spine.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [body]: Body `TypeId` of a `Mu` or group equation.
+/// - [resolved_vars]: Resolved masks for group variables `0..k`, or empty for single `Mu`.
+///
+/// ## Returns
+/// `(carriers, full_carriers)` pair.
+compute_mu_carriers_with_vars(arena: TypeArena, body: int, resolved_vars: [ResolvedVarMasks]) -> (int, int) {
+  empty_vals: [(int, int)] = [];
+  empty_work: [GroupSpineStep] = [];
+  out = loop {
+    initial work: [GroupSpineStep] = [#enter((body, 0))];
+    initial .vals = empty_vals;
+    while work.len > 0;
+    (rest, step) = work.pop() else #empty -> (empty_work, #neg);
+    next = match step {
+      #enter(pair) -> {
+        (id, depth) = pair;
+        enter_carrier_node(arena, id, depth, resolved_vars, rest, vals)
+      },
+      #union(n) -> (rest, fold_carrier_pair(vals, n, true)),
+      #inter(n) -> (rest, fold_carrier_pair(vals, n, false)),
+      #neg -> {
+        (vrest, top) = vals.pop() else #empty -> (empty_vals, (0, 0));
+        (vc, vf) = top;
+        (
+          rest,
+          vrest.push(
+            (
+              carrier_mask_diff(carrier_mask_all(), CarrierMask(bits: vf)).bits,
+              carrier_mask_complement(CarrierMask(bits: vc)).bits,
+            ),
+          ),
+        )
+      },
+      #diff -> {
+        (v1, rp) = vals.pop() else #empty -> (empty_vals, (0, 0));
+        (v2, lp) = v1.pop() else #empty -> (empty_vals, (0, 0));
+        (rc, rf) = rp;
+        (lc, lf) = lp;
+        (
+          rest,
+          v2.push(
+            (
+              carrier_mask_diff(CarrierMask(bits: lc), CarrierMask(bits: rf)).bits,
+              carrier_mask_diff(CarrierMask(bits: lf), CarrierMask(bits: rc)).bits,
+            ),
+          ),
+        )
+      },
+    };
+    (nw, nv) = next;
+    work' = nw;
+    vals' = nv;
+  };
+  (_, ans) = out.vals.pop()
+    else #empty -> (empty_vals, (carrier_mask_empty().bits, carrier_mask_empty().bits));
+  ans
+}

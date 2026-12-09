@@ -1,0 +1,326 @@
+//! Regularity validation (finite subtree closure), negative-occurrence polarity analysis, and `.fold`
+//! eligibility for recursive `mu`-types.
+//!
+//! Mirrors `crates/zed-types/src/mu_analysis.rs` (`design/04-01 §2.3 item 1`, `design/03-04 §4.6`,
+//! `design/04-01 §5.3`). All graph and type traversals are strictly iterative (`$O(V + E)$` Tarjan SCC and
+//! DAG-memoized worklists).
+
+import types.arena_node.{MuGroupEq, TypeArena, TypeId, arena_mu_free_depth, arena_mu_meta_of};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.dnf.indices.{arena_mu_group_member};
+
+import types.error.{MuError};
+
+import types.mu.analysis_polarity.{has_neg_occ_from_stack, is_fold_eligible_from_stack};
+
+import types.mu.analysis_scc.{has_growing_cycle};
+
+import types.mu.group_carriers.{push_all_children};
+
+/// Fallible validation verdict returned by `Mu` regularity and contractivity checks.
+///
+/// ## Variants
+/// - [#ok]: Recursive definition or group satisfies the checked invariant.
+/// - [#err]: Structural [MuError] describing the violated invariant.
+type MuValidateRes = #ok | #err(MuError);
+
+/// A single recursive call site `target(args...)` inside a parameterized recursive type definition
+/// (`design/04-01 §2.3 item 1`).
+///
+/// ## Fields
+/// - [target]: Zero-based index of the target definition inside the recursive group.
+/// - [args]: Type argument expressions where caller formals are `MuVar(0)..MuVar(arity - 1)`.
+struct RecursiveApp { target: int, args: [int] }
+
+/// Descriptor for one parameterized recursive type definition validated by [validate_regular_def] and
+/// [validate_regular_group].
+///
+/// ## Fields
+/// - [has_name]: `true` when [name] holds an optional diagnostic `SymId`.
+/// - [name]: Optional human-readable `SymId` display hint.
+/// - [param_count]: Number of formal type parameters (`MuVar(0)..MuVar(param_count - 1)`).
+/// - [apps]: Recursive call sites appearing anywhere in this definition's body.
+struct RecursiveParamDef { has_name: bool, name: int, param_count: int, apps: [RecursiveApp] }
+
+/// Appends one `(dst, growing)` edge onto vertex [u]'s adjacency list in [adj] linearly.
+///
+/// ## Params
+/// - [adj]: Parameter-flow adjacency matrix.
+/// - [u]: Source parameter node index.
+/// - [dst]: Destination parameter node index.
+/// - [growing]: `true` iff the argument wraps the source parameter inside a type constructor.
+///
+/// ## Returns
+/// Updated adjacency matrix.
+local push_flow_edge(adj: [[(int, bool)]], u: int, dst: int, growing: bool) -> [[(int, bool)]] {
+  empty_adj: [[(int, bool)]] = [];
+  empty_e: [(int, bool)] = [];
+  if u < 0 || u >= adj.len { adj } else {
+    row = (adj[u] else #outOfBounds -> empty_e).push((dst, growing));
+    adj.set(u, row) else #outOfBounds -> empty_adj
+  }
+}
+
+/// Records parameter-flow edges from formal parameters in [arg_ty] into [dst_node].
+///
+/// A bare formal parameter `MuVar(idx)` (`0 <= idx < param_count`) adds a non-growing edge
+/// `(dst_node, false)`; any formal occurring nested inside a constructor adds a growing edge
+/// `(dst_node, true)`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [arg_ty]: Argument `TypeId` passed at a recursive call site.
+/// - [param_count]: Caller definition's formal parameter count.
+/// - [src_base]: Base vertex index of the caller definition's formals in [adj].
+/// - [dst_node]: Target vertex index for the callee formal slot.
+/// - [adj]: Current parameter-flow adjacency matrix.
+///
+/// ## Returns
+/// Updated parameter-flow adjacency matrix.
+local add_param_flow_edges(
+  arena: TypeArena,
+  arg_ty: int,
+  param_count: int,
+  src_base: int,
+  dst_node: int,
+  adj: [[(int, bool)]],
+) -> [[(int, bool)]] {
+  // Fast path: bare formal parameter forwards without constructor growth.
+  bare_idx = match arena.nodes[arg_ty] {
+    #muVar(idx) -> if idx >= 0 && idx < param_count then idx else -1,
+    _ -> -1,
+  };
+  if bare_idx >= 0 { push_flow_edge(adj, src_base + bare_idx, dst_node, false) } else if arena_mu_free_depth(
+    arena,
+    TypeId(raw: arg_ty),
+  )
+    == 0 { adj } else {
+    // Iterative DAG walk recording a growing edge for every reachable free formal parameter.
+    empty_st: [(int, int)] = [];
+    empty_vis: Map((int, int), bool) = {};
+    loop {
+      initial stack: [(int, int)] = [(arg_ty, 0)];
+      initial visited = empty_vis;
+      initial .out_adj = adj;
+      while stack.len > 0;
+      (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
+      (id, depth) = top;
+      skip = arena_mu_free_depth(arena, TypeId(raw: id)) <= depth || visited.contains((id, depth));
+      if skip {
+        stack' = srest;
+      } else {
+        visited' = visited.set((id, depth), true);
+        match arena.nodes[id] {
+          #outOfBounds -> {
+            stack' = srest;
+          },
+          #muVar(idx) -> {
+            stack' = srest;
+            if idx >= depth {
+              p = idx - depth;
+              if p < param_count {
+                out_adj' = push_flow_edge(out_adj, src_base + p, dst_node, true);
+              };
+            };
+          },
+          #mu(_, { raw: body }) -> {
+            stack' = srest.push((body, depth + 1));
+          },
+          node -> {
+            stack' = push_all_children(node, depth, srest);
+          },
+        };
+      };
+    }.out_adj
+  }
+}
+
+/// Accumulates parameter-flow edges for every recursive application inside one `def`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [defs]: Full recursive group definitions.
+/// - [offsets]: Prefix-sum base vertex offsets per definition.
+/// - [src_def]: Index of `def` in [defs].
+/// - [adj]: Current parameter-flow adjacency matrix.
+///
+/// ## Returns
+/// `#ok(updated_adj)` or `#err(MuError)` if an application targets an unknown definition.
+local add_def_flow_edges(
+  arena: TypeArena,
+  defs: [RecursiveParamDef],
+  offsets: [int],
+  src_def: int,
+  adj: [[(int, bool)]],
+) -> #ok([[(int, bool)]]) | #err(MuError) {
+  empty_apps: [RecursiveApp] = [];
+  empty_args: [int] = [];
+  dummy_def = RecursiveParamDef(has_name: false, name: 0, param_count: 0, apps: empty_apps);
+  dummy_app = RecursiveApp(target: -1, args: empty_args);
+  def = defs[src_def] else #outOfBounds -> dummy_def;
+  src_base = offsets[src_def] else #outOfBounds -> 0;
+  res = loop i {
+    while i < def.apps.len;
+    initial .cur_adj = adj;
+    initial .failed = false;
+    initial .err: MuError = #unboundMuVar("");
+    if !failed {
+      app = def.apps[i] else #outOfBounds -> dummy_app;
+      if app.target < 0 || app.target >= defs.len {
+        failed' = true;
+        err' = #unboundMuVar("recursive application targets unknown def " ++ int_to_str(app.target));
+      } else {
+        dst_def = defs[app.target] else #outOfBounds -> dummy_def;
+        dst_base = offsets[app.target] else #outOfBounds -> 0;
+        arity = if dst_def.param_count < app.args.len then dst_def.param_count else app.args.len;
+        cur_adj' = loop slot {
+          while slot < arity;
+          initial .a = cur_adj;
+          arg_ty = app.args[slot] else #outOfBounds -> arena.never.raw;
+          a' = add_param_flow_edges(arena, arg_ty, def.param_count, src_base, dst_base + slot, a);
+        }.a;
+      };
+    };
+  };
+  if res.failed then #err(res.err) else #ok(res.cur_adj)
+}
+
+/// Validates regularity (finite subtree closure) for a single parameterized recursive type definition
+/// (`design/04-01 §2.3 item 1`).
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [def]: Single parameterized recursive definition descriptor.
+///
+/// ## Returns
+/// `#ok` when regular, or `#err(MuError)` on non-regular polymorphic recursion.
+validate_regular_def(arena: TypeArena, def: RecursiveParamDef) -> MuValidateRes = validate_regular_group(
+  arena,
+  [def],
+);
+
+/// Validates regularity (finite subtree closure) across a mutually recursive group of parameterized type
+/// definitions in `$O(V + E)$` via iterative Tarjan SCC.
+///
+/// Rejects non-regular polymorphic recursion such as `type Nest(T) = #nil | #cons(T, Nest((T, T)))` where a
+/// cycle grows a type parameter.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [defs]: Mutually recursive group of parameterized type definitions.
+///
+/// ## Returns
+/// `#ok` when regular, or `#err(MuError)` (`#unboundMuVar` or `#nonRegular`).
+validate_regular_group(arena: TypeArena, defs: [RecursiveParamDef]) -> MuValidateRes {
+  empty_apps: [RecursiveApp] = [];
+  dummy_def = RecursiveParamDef(has_name: false, name: 0, param_count: 0, apps: empty_apps);
+  // Compute flat parameter vertex offsets across all definitions in the group.
+  empty_i: [int] = [];
+  off_res = loop i {
+    while i < defs.len;
+    initial .offsets = empty_i;
+    initial .total = 0;
+    d = defs[i] else #outOfBounds -> dummy_def;
+    offsets' = offsets.push(total);
+    total' = total + d.param_count;
+  };
+  offsets = off_res.offsets.push(off_res.total);
+  total_params = off_res.total;
+  if total_params == 0 { #ok } else {
+    empty_adj: [[(int, bool)]] = [];
+    empty_row: [(int, bool)] = [];
+    init_adj = loop i {
+      while i < total_params;
+      initial .a = empty_adj;
+      a' = a.push(empty_row);
+    }.a;
+    // Populate parameter-flow edges from every definition's recursive call sites.
+    built = loop src_def {
+      while src_def < defs.len;
+      initial .cur_adj = init_adj;
+      initial .failed = false;
+      initial .err: MuError = #unboundMuVar("");
+      if !failed {
+        match add_def_flow_edges(arena, defs, offsets, src_def, cur_adj) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          #ok(next_adj) -> {
+            cur_adj' = next_adj;
+          },
+        };
+      };
+    };
+    if built.failed { #err(built.err) } else if has_growing_cycle(built.cur_adj) {
+      msg = "recursive type application grows a type parameter along a cycle"
+        ++ " (non-regular polymorphic recursion)";
+      #err(#nonRegular(msg))
+    } else { #ok }
+  }
+}
+
+/// Precomputes `(has_neg_occ, fold_eligible)` for a graph-backed mutual SCC ([local_eqs] of length
+/// `$m \ge 2$`, binding `MuVar(0..m)`) in `$O(|G|)$`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [local_eqs]: Local SCC equations `(name_hint, body)`.
+///
+/// ## Returns
+/// `(has_neg_occ, fold_eligible)` boolean pair cached on `MuGroupData`.
+compute_scc_analysis(arena: TypeArena, local_eqs: [MuGroupEq]) -> (bool, bool) {
+  m = local_eqs.len;
+  max_depth = if m > 0 then m - 1 else 0;
+  empty_st: [(int, int)] = [];
+  dummy = MuGroupEq(name: #none, body: arena.never);
+  neg_stack = loop i {
+    while i < m;
+    initial .acc = empty_st;
+    eq = local_eqs[i] else #outOfBounds -> dummy;
+    acc' = acc.push((eq.body.raw, m));
+  }.acc;
+  fold_stack = loop i {
+    while i < m;
+    initial .acc = empty_st;
+    eq = local_eqs[i] else #outOfBounds -> dummy;
+    acc' = acc.push((eq.body.raw, max_depth));
+  }.acc;
+  (has_neg_occ_from_stack(arena, neg_stack), is_fold_eligible_from_stack(arena, fold_stack))
+}
+
+/// Returns `true` iff any reachable recursive `Mu` type inside [ty] has a negative (contravariant /
+/// non-strictly-positive) recursive occurrence (`design/03-04 §4.6`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// `true` when any reachable `Mu` inside [ty] has a negative recursive occurrence.
+has_negative_recursive_occurrence(arena: TypeArena, ty: int) -> bool = if !arena_mu_meta_of(
+  arena,
+  TypeId(raw: ty),
+).contains_mu { false } else { has_neg_occ_from_stack(arena, [(ty, 0)]) };
+
+/// Returns `true` iff [ty] is a regular recursive `Mu` type whose recursive occurrences appear exclusively in
+/// strictly positive value positions (`design/04-01 §5.3`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// `true` when [ty] is eligible for `.fold` catamorphism elimination.
+is_fold_eligible(arena: TypeArena, ty: int) -> bool = match arena_mu_group_member(arena, ty) {
+  #notFound -> match arena.nodes[ty] {
+    #mu(_, { raw: body }) -> is_fold_eligible_from_stack(arena, [(body, 0)]),
+    _ -> false,
+  },
+  gm -> {
+    (gid, _) = gm;
+    match arena.mu_groups[gid] { #outOfBounds -> false, g -> g.fold_eligible }
+  },
+};

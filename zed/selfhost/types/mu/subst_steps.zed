@@ -1,0 +1,299 @@
+//! Iterative DAG-memoized worklist steps for capture-avoiding `Mu` variable rewriting.
+//!
+//! Mirrors the step enums and `enter_node` / `finish_core` logic of `crates/zed-types/src/mu_subst.rs`.
+
+import domains.product.{IntDomain};
+
+import types.arena_ctors.{arena_atom_payload, arena_tuple};
+
+import types.arena_intern.{arena_neg};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, TypeNode};
+
+import types.arena_ops_inter.{arena_closed_record, arena_inter, arena_record};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.arena_repr.{nonneg_int_domain};
+
+import types.dnf.indices.{raw_ids, raw_result, typed_ids};
+
+import types.mu.member.{SolverInternOut, try_intern_raw_node};
+
+import types.value_stack.{pop_ids};
+
+/// Action performed on outer free de Bruijn variables during `rewrite_mu_vars`.
+///
+/// ## Variants
+/// - [#shift]: Shifts free variables `>= cutoff` by signed `(delta, cutoff)`.
+/// - [#unfold]: Substitutes `MuVar(target)` with `replacement` (`(target, replacement)`), shifting outer
+///   `> target` down by 1.
+/// - [#remapSingle]: Remaps single outer index `(from, to)`.
+/// - [#remapMap]: Remaps outer indices via sparse `Map(int, int)`.
+/// - [#remap]: Remaps outer indices via dense `[int]` table.
+/// - [#substSlice]: Substitutes outer index `i` via `[(bool, int)]` (`(has_rep, rep_id)`).
+type VarRewrite = #shift((int, int))
+  | #unfold((int, int))
+  | #remapSingle((int, int))
+  | #remapMap(Map(int, int))
+  | #remap([int])
+  | #substSlice([(bool, int)]);
+
+/// Core non-container post-order rewrite reconstruction frame.
+///
+/// ## Variants
+/// - [#atomPayload]: `(key, tag)`.
+/// - [#tuple]: `(key, arity)`.
+/// - [#record]: `(key, field_names, open)`.
+/// - [#fn]: `(key, param_count)`.
+/// - [#union]: `(key, arity)`.
+/// - [#inter]: `(key, arity)`.
+/// - [#neg]: `key`.
+/// - [#diff]: `key`.
+type CoreRwStep = #atomPayload(((int, int), int))
+  | #tuple(((int, int), int))
+  | #record(((int, int), [int], bool))
+  | #fn(((int, int), int))
+  | #union(((int, int), int))
+  | #inter(((int, int), int))
+  | #neg((int, int))
+  | #diff((int, int));
+
+/// Container or `Mu` post-order rewrite reconstruction frame.
+///
+/// ## Variants
+/// - [#array]: `(key, has_len, len_dom)`.
+/// - [#set]: `key`.
+/// - [#morphism]: `(key, finite)`.
+/// - [#range]: `(key, finite)`.
+/// - [#mu]: `(key, has_name, name)`.
+type ContRwStep = #array(((int, int), bool, IntDomain))
+  | #set((int, int))
+  | #morphism(((int, int), bool))
+  | #range(((int, int), bool))
+  | #mu(((int, int), bool, int));
+
+/// Explicit DFS step for iterative capture-avoiding `Mu` variable rewriting.
+///
+/// ## Variants
+/// - [#enter]: Visit `(TypeId, depth)`.
+/// - [#core]: Reconstruct a core node.
+/// - [#cont]: Reconstruct a container or `Mu` node.
+type RwStep = #enter((int, int)) | #core(CoreRwStep) | #cont(ContRwStep);
+
+/// Returns the minimum `mu_free_depth` below which [op] is a guaranteed identity at [depth].
+///
+/// ## Params
+/// - [op]: Active variable rewrite action.
+/// - [depth]: Current enclosing `Mu` binder depth.
+///
+/// ## Returns
+/// Strict skip threshold `<= depth + offset`.
+var_rewrite_skip_depth(op: VarRewrite, depth: int) -> int = match op {
+  #shift(p) -> {
+    (_, cutoff) = p;
+    depth + cutoff
+  },
+  #unfold(p) -> {
+    (target, _) = p;
+    depth + target
+  },
+  _ -> depth,
+};
+
+/// Interns raw rewritten [node] into [arena], threading [pending] and setting `overflowed` on exhaustion.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [node]: Newly built [TypeNode].
+/// - [pending]: Pending `Mu` unfolding worklist.
+///
+/// ## Returns
+/// [SolverInternOut] with canonical `TypeId` (or `arena.never.raw` with `overflowed = true`).
+intern_rewritten(
+  arena: TypeArena,
+  node: TypeNode,
+  pending: [int],
+) -> SolverInternOut = match try_intern_raw_node(arena, node, pending) {
+  #ok(out) -> out,
+  #refusal(_) -> SolverInternOut(arena: arena with { overflowed = true }, id: arena.never.raw, pending:),
+};
+
+/// Pushes child `#enter((items[k], depth))` frames in reverse order onto [work].
+///
+/// ## Params
+/// - [items]: Child `TypeId` array.
+/// - [depth]: Current binder depth.
+/// - [work]: Worklist to extend.
+///
+/// ## Returns
+/// Extended worklist.
+push_rw_enter_rev(items: [int], depth: int, work: [RwStep]) -> [RwStep] = loop i {
+  while i < items.len;
+  initial .acc = work;
+  cid = items[items.len - 1 - i] else #outOfBounds -> 0;
+  acc' = acc.push(#enter((cid, depth)));
+}.acc;
+
+/// Enqueues child visits and reconstruction frame for non-leaf [node] at [key] = `(id, depth)`.
+///
+/// ## Params
+/// - [key]: `(id, depth)` memo key.
+/// - [node]: Resolved [TypeNode] (caller handled `#muVar`).
+/// - [work]: Current worklist.
+///
+/// ## Returns
+/// Updated worklist.
+enqueue_rw_children(key: (int, int), node: TypeNode, work: [RwStep]) -> [RwStep] {
+  (_, depth) = key;
+  match node {
+    #mu(opt_name, { raw: body }) -> {
+      has_name = match opt_name { #none -> false, _ -> true };
+      name = opt_name else #none -> 0;
+      work.push(#cont(#mu((key, has_name, name)))).push(#enter((body, depth + 1)))
+    },
+    #atomPayload(tag, { raw: payload }) -> work
+      .push(#core(#atomPayload((key, tag))))
+      .push(#enter((payload, depth))),
+    #tuple(items_ids) -> {
+      items = raw_ids(items_ids);
+      push_rw_enter_rev(items, depth, work.push(#core(#tuple((key, items.len)))))
+    },
+    #record(rec) -> {
+      empty_i: [int] = [];
+      names = loop i {
+        while i < rec.fields.len;
+        initial .ns = empty_i;
+        f = rec.fields[i] else #outOfBounds -> RecordField(name: 0, ty: TypeId(raw: 0));
+        ns' = ns.push(f.name);
+      }.ns;
+      w0 = work.push(#core(#record((key, names, rec.open))));
+      loop i {
+        while i < rec.fields.len;
+        initial .w = w0;
+        f = rec.fields[rec.fields.len - 1 - i] else #outOfBounds -> RecordField(name: 0, ty: TypeId(raw: 0));
+        w' = w.push(#enter((f.ty.raw, depth)));
+      }.w
+    },
+    #fnTy(params_ids, { raw: ret }) -> {
+      params = raw_ids(params_ids);
+      w0 = work.push(#core(#fn((key, params.len)))).push(#enter((ret, depth)));
+      push_rw_enter_rev(params, depth, w0)
+    },
+    #array({ raw: elem }, opt_len) -> {
+      has_len = match opt_len { #none -> false, _ -> true };
+      len_dom = opt_len else #none -> nonneg_int_domain();
+      work.push(#cont(#array((key, has_len, len_dom)))).push(#enter((elem, depth)))
+    },
+    #set({ raw: elem }) -> work.push(#cont(#set(key))).push(#enter((elem, depth))),
+    #morphism({ raw: g }, { raw: p }, { raw: v }, fin) -> {
+      work
+        .push(#cont(#morphism((key, fin))))
+        .push(#enter((v, depth)))
+        .push(#enter((p, depth)))
+        .push(#enter((g, depth)))
+    },
+    #range({ raw: elem }, fin) -> work.push(#cont(#range((key, fin)))).push(#enter((elem, depth))),
+    #union(items_ids) -> {
+      items = raw_ids(items_ids);
+      push_rw_enter_rev(items, depth, work.push(#core(#union((key, items.len)))))
+    },
+    #inter(items_ids) -> {
+      items = raw_ids(items_ids);
+      push_rw_enter_rev(items, depth, work.push(#core(#inter((key, items.len)))))
+    },
+    #neg({ raw: inner }) -> work.push(#core(#neg(key))).push(#enter((inner, depth))),
+    #diff({ raw: lhs }, { raw: rhs }) -> work
+      .push(#core(#diff(key)))
+      .push(#enter((rhs, depth)))
+      .push(#enter((lhs, depth))),
+    _ -> work,
+  }
+}
+
+/// Result of completing a core reconstruction step.
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [pending]: Updated pending `Mu` unfolding queue.
+/// - [vals]: Updated value stack (with trailing inputs popped, before committing [out_id]).
+/// - [key]: `(orig_id, depth)` memo key.
+/// - [out_id]: Reconstructed canonical `TypeId`.
+struct FinishCoreOut { arena: TypeArena, pending: [int], vals: [int], key: (int, int), out_id: int }
+
+/// Reconstructs a core node from [step] using the top entries of [vals].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [pending]: Pending `Mu` unfolding queue.
+/// - [vals]: Value stack of rewritten children.
+/// - [step]: Completed [CoreRwStep].
+///
+/// ## Returns
+/// [FinishCoreOut].
+finish_rw_core(arena: TypeArena, pending: [int], vals: [int], step: CoreRwStep) -> FinishCoreOut {
+  ei: [int] = [];
+  match step {
+    #atomPayload(ap) -> {
+      (key, tag) = ap;
+      (vrest, payload) = vals.pop() else #empty -> (ei, arena.never.raw);
+      s = raw_result(arena_atom_payload(arena, tag, TypeId(raw: payload)));
+      FinishCoreOut(arena: s.arena, pending:, vals: vrest, key:, out_id: s.id)
+    },
+    #tuple(tp) -> {
+      (key, arity) = tp;
+      (vrest, elems) = pop_ids(vals, arity);
+      s = raw_result(arena_tuple(arena, typed_ids(elems)));
+      FinishCoreOut(arena: s.arena, pending:, vals: vrest, key:, out_id: s.id)
+    },
+    #record(rp) -> {
+      (key, names, open) = rp;
+      (vrest, tys) = pop_ids(vals, names.len);
+      empty_rf: [RecordField] = [];
+      pairs = loop i {
+        while i < names.len;
+        initial .acc = empty_rf;
+        acc' = acc.push(
+          RecordField(
+            name: names[i] else #outOfBounds -> 0,
+            ty: TypeId(raw: tys[i] else #outOfBounds -> arena.never.raw),
+          ),
+        );
+      }.acc;
+      s = if open then raw_result(arena_record(arena, pairs)) else raw_result(
+        arena_closed_record(arena, pairs),
+      );
+      FinishCoreOut(arena: s.arena, pending:, vals: vrest, key:, out_id: s.id)
+    },
+    #fn(fp) -> {
+      (key, pcount) = fp;
+      (v1, ret) = vals.pop() else #empty -> (ei, arena.never.raw);
+      (vrest, params) = pop_ids(v1, pcount);
+      out = intern_rewritten(arena, #fnTy(typed_ids(params), TypeId(raw: ret)), pending);
+      FinishCoreOut(arena: out.arena, pending: out.pending, vals: vrest, key:, out_id: out.id)
+    },
+    #union(up) -> {
+      (key, arity) = up;
+      (vrest, items) = pop_ids(vals, arity);
+      s = raw_result(arena_union(arena, typed_ids(items)));
+      FinishCoreOut(arena: s.arena, pending:, vals: vrest, key:, out_id: s.id)
+    },
+    #inter(ip) -> {
+      (key, arity) = ip;
+      (vrest, items) = pop_ids(vals, arity);
+      s = raw_result(arena_inter(arena, typed_ids(items)));
+      FinishCoreOut(arena: s.arena, pending:, vals: vrest, key:, out_id: s.id)
+    },
+    #neg(key) -> {
+      (vrest, inner) = vals.pop() else #empty -> (ei, arena.never.raw);
+      s = raw_result(arena_neg(arena, TypeId(raw: inner)));
+      FinishCoreOut(arena: s.arena, pending:, vals: vrest, key:, out_id: s.id)
+    },
+    #diff(key) -> {
+      (v1, rhs) = vals.pop() else #empty -> (ei, arena.never.raw);
+      (vrest, lhs) = v1.pop() else #empty -> (ei, arena.never.raw);
+      s = raw_result(arena_diff(arena, TypeId(raw: lhs), TypeId(raw: rhs)));
+      FinishCoreOut(arena: s.arena, pending:, vals: vrest, key:, out_id: s.id)
+    },
+  }
+}

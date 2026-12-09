@@ -1,0 +1,178 @@
+//! Iterative [TyDoc] document IR with non-recursive structural equality, cloning, UTF-8 byte-length
+//! calculation, emptiness testing, and rendering.
+//!
+//! Mirrors `crates/zed-types/src/print_tydoc.rs` in `SyntaxMode::DotAssign` using a flat indexed [TyDocNode]
+//! pool (delegating pool allocation to `types.print.tydoc_pool` and iterative traversals to
+//! `types.print.tydoc_ops`).
+
+import types.print.tydoc_ops.{
+  tydoc_nodes_eq,
+  tydoc_nodes_is_empty,
+  tydoc_nodes_render_into,
+  tydoc_nodes_rendered_len,
+};
+
+import types.print.tydoc_pool.{TyDocGroup, TyDocNode, TyDocPool, merge_rebased_nodes, tydoc_nodes_clone};
+
+/// Structured type formatting document IR (zero string-sentinel hacks).
+///
+/// Stores its entire tree in a flat indexed [nodes] array rooted at [root] so arbitrarily deep documents
+/// never overflow the native call stack.
+///
+/// ## Fields
+/// - [nodes]: Contiguous [TyDocNode] storage.
+/// - [root]: Index of the root node inside [nodes].
+struct TyDoc { nodes: [TyDocNode], root: int }
+
+/// Seals an incremental [TyDocPool] at root handle [root] into a [TyDoc] in `$O(1)`.
+///
+/// ## Params
+/// - [pool]: Completed document node pool.
+/// - [root]: Root node handle inside [pool].
+///
+/// ## Returns
+/// Standalone [TyDoc].
+tydoc_pool_finish(pool: TyDocPool, root: int) -> TyDoc = TyDoc(nodes: pool.nodes, root:);
+
+/// Constructs a standalone atomic literal text [TyDoc].
+///
+/// ## Params
+/// - [text]: Literal UTF-8 text fragment.
+///
+/// ## Returns
+/// Single-node [TyDoc].
+tydoc_text(text: Utf8String) -> TyDoc = TyDoc(nodes: [#text(text)], root: 0);
+
+/// Wraps a standalone [TyDoc] in parentheses `(<inner>)`.
+///
+/// ## Params
+/// - [inner]: Child document.
+///
+/// ## Returns
+/// Parenthesized [TyDoc].
+tydoc_paren(inner: TyDoc) -> TyDoc {
+  id = inner.nodes.len;
+  TyDoc(nodes: inner.nodes.push(#paren(inner.root)), root: id)
+}
+
+/// Combines standalone child [TyDoc]s into an adjacent sequence [TyDoc].
+///
+/// ## Params
+/// - [parts]: Ordered child documents.
+///
+/// ## Returns
+/// Sequence [TyDoc].
+tydoc_seq(parts: [TyDoc]) -> TyDoc {
+  empty_nodes: [TyDocNode] = [];
+  empty_ids: [int] = [];
+  // Merge and rebase every child sub-document into one flat node array.
+  st = loop i {
+    while i < parts.len;
+    initial .nodes = empty_nodes;
+    initial .child_ids = empty_ids;
+    child = parts[i] else #outOfBounds -> tydoc_text("");
+    (n2, cid) = merge_rebased_nodes(nodes, child.nodes, child.root);
+    nodes' = n2;
+    child_ids' = child_ids.push(cid);
+  };
+  root = st.nodes.len;
+  TyDoc(nodes: st.nodes.push(#seq(st.child_ids)), root:)
+}
+
+/// Combines standalone child [TyDoc]s into a delimited separator-joined [TyDoc].
+///
+/// ## Params
+/// - [open]: Opening delimiter text (may be empty).
+/// - [sep]: Separator inserted between adjacent parts.
+/// - [close]: Closing delimiter text (may be empty).
+/// - [parts]: Ordered child documents.
+///
+/// ## Returns
+/// Delimited group [TyDoc].
+tydoc_group(open: Utf8String, sep: Utf8String, close: Utf8String, parts: [TyDoc]) -> TyDoc {
+  empty_nodes: [TyDocNode] = [];
+  empty_ids: [int] = [];
+  // Merge and rebase every child sub-document into one flat node array.
+  st = loop i {
+    while i < parts.len;
+    initial .nodes = empty_nodes;
+    initial .child_ids = empty_ids;
+    child = parts[i] else #outOfBounds -> tydoc_text("");
+    (n2, cid) = merge_rebased_nodes(nodes, child.nodes, child.root);
+    nodes' = n2;
+    child_ids' = child_ids.push(cid);
+  };
+  root = st.nodes.len;
+  g = TyDocGroup(open:, sep:, close:, parts: st.child_ids);
+  TyDoc(nodes: st.nodes.push(#group(g)), root:)
+}
+
+/// Iteratively clones and compacts all nodes reachable from `doc.root` with zero native recursion, mirroring
+/// `Clone for TyDoc`.
+///
+/// ## Params
+/// - [doc]: Source document tree.
+///
+/// ## Returns
+/// Compact deep clone structurally equal to [doc].
+tydoc_clone(doc: TyDoc) -> TyDoc {
+  res = tydoc_nodes_clone(doc.nodes, doc.root);
+  TyDoc(nodes: res.pool.nodes, root: res.id)
+}
+
+/// Computes the exact UTF-8 byte length of [tydoc_render] iteratively in `$O(\text{nodes})$` time and
+/// `$O(\text{depth})$` stack space.
+///
+/// ## Params
+/// - [doc]: Document tree to measure.
+///
+/// ## Returns
+/// Exact rendered UTF-8 byte length.
+tydoc_rendered_len(doc: TyDoc) -> int = tydoc_nodes_rendered_len(doc.nodes, doc.root);
+
+/// Returns `true` iff [doc] renders to the empty string (`""`).
+///
+/// ## Params
+/// - [doc]: Document tree to test.
+///
+/// ## Returns
+/// `true` when [doc] emits zero UTF-8 bytes.
+tydoc_is_empty(doc: TyDoc) -> bool = tydoc_nodes_is_empty(doc.nodes, doc.root);
+
+/// Iteratively renders [doc] into canonical UTF-8 text in `$O(\text{depth})$` stack space, returning single
+/// `#text` roots directly without copying.
+///
+/// ## Params
+/// - [doc]: Document tree to render.
+///
+/// ## Returns
+/// Canonical rendered UTF-8 string.
+tydoc_render(doc: TyDoc) -> Utf8String = match doc.nodes[doc.root] else #outOfBounds -> #text("") {
+  #text(s) -> s,
+  _ -> tydoc_nodes_render_into(doc.nodes, doc.root, ""),
+};
+
+/// Iteratively appends rendered [doc] onto existing prefix [out].
+///
+/// ## Params
+/// - [doc]: Document tree to render.
+/// - [out]: Prefix UTF-8 string to extend.
+///
+/// ## Returns
+/// Concatenation of [out] followed by rendered [doc].
+tydoc_render_into(doc: TyDoc, out: Utf8String) -> Utf8String = tydoc_nodes_render_into(
+  doc.nodes,
+  doc.root,
+  out,
+);
+
+/// Iteratively checks structural tree equality between [a] and [b] independent of internal pool indices,
+/// mirroring `PartialEq for TyDoc`.
+///
+/// ## Params
+/// - [a]: Left document tree.
+/// - [b]: Right document tree.
+///
+/// ## Returns
+/// `true` iff [a] and [b] have identical tree structure and text fragments.
+tydoc_eq(a: TyDoc, b: TyDoc) -> bool = tydoc_nodes_eq(a.nodes, a.root, b.nodes, b.root);

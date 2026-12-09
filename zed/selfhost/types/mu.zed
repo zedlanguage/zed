@@ -1,0 +1,321 @@
+//! Contractive regular recursive `mu`-type constructors, cached 1-step unfolding, group metadata queries, and
+//! public analysis entrypoints (`design/04-01 §2.3`, `R4-02a`).
+//!
+//! Mirrors `crates/zed-types/src/mu.rs` (`TypeArena::{mu, mu_group, unfold_mu, mu_group_len, mu_var}` plus
+//! public forwarding wrappers over `mu_analysis`, `mu_check`, `mu_group`, `mu_subst`, and `mu/unfold`).
+
+import types.arena_intern.{arena_intern_raw};
+
+import types.arena_mu_hooks.{compute_mu_carriers_and_full, compute_mu_meta, is_contractive_mu};
+
+import types.arena_node.{MuGroupEq, MuMeta, TypeArena, TypeId, TypeNode};
+
+import types.dnf.indices.{solver_capacity, ArenaTy, ArenaTyRes, raw_result};
+
+import types.error.{MuError};
+
+import types.mu.group_carriers.{
+  ResolvedVarMasks,
+  compute_mu_carriers_with_vars,
+  has_free_mu_var,
+  push_all_children,
+};
+
+import types.mu.unfold.{try_intern_raw, unfold_head, unfold_mu};
+
+import types.mu_analysis.{
+  MuValidateRes,
+  RecursiveParamDef,
+  has_negative_recursive_occurrence,
+  is_fold_eligible,
+  validate_regular_def,
+  validate_regular_group,
+};
+
+import types.mu_check.{validate_mu, validate_mu_group};
+
+import types.mu_group.{MuGroupRes, lower_mu_group};
+
+import types.mu_subst.{shift_mu_vars, substitute_mu_var};
+
+/// Fallible result of validating and interning a single recursive `mu`-type.
+///
+/// ## Variants
+/// - [#ok]: Updated arena and canonical `TypeId` ([ArenaTy]).
+/// - [#err]: Admissibility or capacity [MuError].
+type MuTyRes = #ok(ArenaTy) | #err(MuError);
+
+/// Returns the number of members in mutually recursive group [group_id], or `#notFound`.
+///
+/// Mirrors `TypeArena::mu_group_len`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [group_id]: Zero-based mutual `mu_group` identifier.
+///
+/// ## Returns
+/// Member count `$m \ge 2$`, or `#notFound` if [group_id] is out of range.
+arena_mu_group_len(arena: TypeArena, group_id: int) -> int | #notFound = match arena.mu_groups[group_id] {
+  #outOfBounds -> #notFound,
+  g -> g.members.len,
+};
+
+/// Validates and interns a contractive, monotone-in-emptiness recursive type `mu name. body`
+/// (`design/04-01 §2.3`).
+///
+/// Mirrors `TypeArena::mu`. Eliminates dead binders automatically when `MuVar(0)` does not occur free in
+/// [body] (shifting outer free variables down by `1`).
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [has_name]: `true` when [name] carries a surface display hint `SymId`.
+/// - [name]: Optional display hint `SymId`.
+/// - [body]: Recursive body `TypeId` (`MuVar(0)` refers to this binder).
+///
+/// ## Returns
+/// `#ok(ArenaTy)` with canonical `TypeId`, or `#err(MuError)`.
+arena_mu(arena: TypeArena, has_name: bool, name: int, body: int) -> MuTyRes = match solver_capacity(arena) {
+  #refusal(r) -> #err(#refusal(r)),
+  _ -> match validate_mu(arena, body) {
+    #err(e) -> #err(e),
+    #ok -> if !has_free_mu_var(arena, body, 0) {
+      // Dead binder elimination: shift outer free variables `>= 1` down by 1.
+      match shift_mu_vars(arena, body, -1, 1) { #refusal(r) -> #err(#refusal(r)), ok -> #ok(ok) }
+    } else {
+      match try_intern_raw(arena, #mu(if has_name then name else #none, TypeId(raw: body))) {
+        #refusal(r) -> #err(#refusal(r)),
+        ok -> #ok(ok),
+      }
+    },
+  },
+};
+
+/// Validates and lowers a finite mutually recursive system of `$k$` equations into `$k$` closed contractive
+/// `TypeId`s via Tarjan SCC decomposition and compact `$O(|G|)` graph-backed SCC lowering (`MuVar(i)` refers
+/// to `defs[i]`).
+///
+/// Mirrors `TypeArena::mu_group`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [defs]: Non-empty array of group equations `(name_hint, body)`.
+///
+/// ## Returns
+/// `#ok(ArenaTys)` aligned 1-to-1 with [defs], or `#err(MuError)`.
+arena_mu_group(arena: TypeArena, defs: [MuGroupEq]) -> MuGroupRes = match solver_capacity(arena) {
+  #refusal(r) -> #err(#refusal(r)),
+  _ -> match validate_mu_group(arena, defs) { #err(e) -> #err(e), #ok -> lower_mu_group(arena, defs) },
+};
+
+/// One-step unfolding of [id] (`mu X. body -> body[0 := mu X. body]`).
+///
+/// Mirrors `TypeArena::unfold_mu`. Non-`Mu` types are returned unchanged.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [id]: Target `TypeId`.
+///
+/// ## Returns
+/// [ArenaTyRes] with the unfolded `TypeId` or `#refusal(TypeRefusal)`.
+arena_unfold_mu(arena: TypeArena, id: int) -> ArenaTyRes = unfold_mu(arena, id);
+
+/// Unfolds all outermost `Mu` wrappers iteratively until a guarded head node is reached.
+///
+/// Mirrors `mu::unfold_head`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [id]: Target `TypeId`.
+///
+/// ## Returns
+/// [ArenaTyRes] with guarded head `TypeId` or `#refusal(TypeRefusal)` on a cycle.
+arena_unfold_head(arena: TypeArena, id: int) -> ArenaTyRes = unfold_head(arena, id);
+
+/// Interns a bound de Bruijn recursive type variable `MuVar(index)` (`0` = innermost `Mu`).
+///
+/// Mirrors `TypeArena::mu_var`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [index]: Non-negative de Bruijn index.
+///
+/// ## Returns
+/// [ArenaTy] with canonical `MuVar` handle.
+mu_var(arena: TypeArena, index: int) -> ArenaTy = raw_result(arena_intern_raw(arena, #muVar(index)));
+
+/// Validates a single recursive `mu`-type body (forwarding `mu_check.validate_mu`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [body]: Body `TypeId` of `mu X. body`.
+///
+/// ## Returns
+/// [MuValidateRes].
+mu_validate(arena: TypeArena, body: int) -> MuValidateRes = validate_mu(arena, body);
+
+/// Validates a mutually recursive equation group (forwarding `mu_check.validate_mu_group`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [defs]: Group equations.
+///
+/// ## Returns
+/// [MuValidateRes].
+mu_validate_group(arena: TypeArena, defs: [MuGroupEq]) -> MuValidateRes = validate_mu_group(arena, defs);
+
+/// Validates regularity for a single parameterized recursive definition.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [def]: Single [RecursiveParamDef].
+///
+/// ## Returns
+/// [MuValidateRes].
+mu_validate_regular_def(arena: TypeArena, def: RecursiveParamDef) -> MuValidateRes = validate_regular_def(
+  arena,
+  def,
+);
+
+/// Validates regularity across a mutually recursive group of parameterized definitions.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [defs]: Group of [RecursiveParamDef] descriptors.
+///
+/// ## Returns
+/// [MuValidateRes].
+mu_validate_regular_group(
+  arena: TypeArena,
+  defs: [RecursiveParamDef],
+) -> MuValidateRes = validate_regular_group(arena, defs);
+
+/// Returns `true` iff any reachable `Mu` inside [ty] has a negative recursive occurrence.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// `true` when a contravariant / non-strictly-positive recursive occurrence exists.
+mu_has_negative_recursive_occurrence(arena: TypeArena, ty: int) -> bool = has_negative_recursive_occurrence(
+  arena,
+  ty,
+);
+
+/// Returns `true` iff [ty] is a regular recursive `Mu` eligible for `.fold`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// `true` when [ty] is `.fold`-eligible.
+mu_is_fold_eligible(arena: TypeArena, ty: int) -> bool = is_fold_eligible(arena, ty);
+
+/// Shifts free de Bruijn variables `>= cutoff` in [ty] by signed [delta].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [ty]: Input `TypeId`.
+/// - [delta]: Signed index shift.
+/// - [cutoff]: Minimum free index shifted.
+///
+/// ## Returns
+/// [ArenaTyRes].
+mu_shift_vars(arena: TypeArena, ty: int, delta: int, cutoff: int) -> ArenaTyRes = shift_mu_vars(
+  arena,
+  ty,
+  delta,
+  cutoff,
+);
+
+/// Capture-avoidingly substitutes `MuVar(target)` with [replacement] inside [ty].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [ty]: Target `TypeId`.
+/// - [target]: Free de Bruijn index to substitute.
+/// - [replacement]: Replacement `TypeId`.
+///
+/// ## Returns
+/// [ArenaTyRes].
+mu_substitute_var(arena: TypeArena, ty: int, target: int, replacement: int) -> ArenaTyRes = substitute_mu_var(
+  arena,
+  ty,
+  target,
+  replacement,
+);
+
+/// Returns `true` iff `MuVar(0)` is guarded by a value constructor along every unguarded Boolean/`Mu` path of
+/// [body].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [body]: Body `TypeId` of a `Mu` binder.
+///
+/// ## Returns
+/// `true` when [body] is contractive.
+mu_is_contractive(arena: TypeArena, body: int) -> bool = is_contractive_mu(arena, TypeId(raw: body));
+
+/// Returns `true` iff `MuVar(target)` occurs free inside [root].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [root]: Root `TypeId`.
+/// - [target]: Free de Bruijn index.
+///
+/// ## Returns
+/// `true` when `MuVar(target)` occurs free in [root].
+mu_has_free_var(arena: TypeArena, root: int, target: int) -> bool = has_free_mu_var(arena, root, target);
+
+/// Computes `$O(\text{arity})$` recursive metadata [MuMeta] for a [TypeNode].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [node]: Candidate [TypeNode].
+///
+/// ## Returns
+/// Computed [MuMeta].
+mu_compute_meta(arena: TypeArena, node: TypeNode) -> MuMeta = compute_mu_meta(arena, node);
+
+/// Computes exact `(carriers, full_carriers)` along a single `Mu` body's spine.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [body]: Body `TypeId`.
+///
+/// ## Returns
+/// `(carriers, full_carriers)` pair.
+mu_compute_carriers_and_full(arena: TypeArena, body: int) -> (int, int) {
+  p = compute_mu_carriers_and_full(arena, TypeId(raw: body));
+  (p.carriers.bits, p.full.bits)
+}
+
+/// Computes exact `(carriers, full_carriers)` along [body]'s spine using [resolved_vars].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [body]: Body `TypeId`.
+/// - [resolved_vars]: Resolved group variable masks.
+///
+/// ## Returns
+/// `(carriers, full_carriers)` pair.
+mu_compute_carriers_with_vars(arena: TypeArena, body: int, resolved_vars: [ResolvedVarMasks]) -> (
+  int,
+  int,
+) = compute_mu_carriers_with_vars(arena, body, resolved_vars);
+
+/// Pushes all immediate child `(TypeId, depth)` pairs of [node] onto [stack].
+///
+/// ## Params
+/// - [node]: Canonical [TypeNode].
+/// - [depth]: Current de Bruijn depth.
+/// - [stack]: Iterative worklist.
+///
+/// ## Returns
+/// Extended worklist.
+mu_push_all_children(node: TypeNode, depth: int, stack: [(int, int)]) -> [(int, int)] = push_all_children(
+  node,
+  depth,
+  stack,
+);

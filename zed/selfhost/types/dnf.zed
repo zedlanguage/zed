@@ -1,0 +1,441 @@
+//! Carrier-partitioned canonical DNF representation (`$O(n \log n)$` closed Boolean algebra on all scalar
+//! carriers plus factored compound clauses).
+//!
+//! Mirrors `crates/zed-types/src/dnf.rs` line-by-line (18 disjoint carriers).
+
+import types.carrier.{CarrierMask, carrier_bit_index, carrier_mask, carrier_mask_empty, carrier_mask_union};
+
+import types.dnf.scalar_float.{
+  FloatSet,
+  float_set_empty,
+  float_set_finish_merge,
+  float_set_full,
+  float_set_inter,
+  float_set_is_empty,
+  float_set_neg,
+  float_set_push_unmerged,
+};
+
+import types.dnf_atom.{
+  AtomSet,
+  atom_set_all,
+  atom_set_complement,
+  atom_set_empty,
+  atom_set_inter,
+  atom_set_is_syntactically_empty,
+  atom_set_union,
+};
+
+import types.dnf_compound.{
+  CompoundDnf,
+  compound_dnf_full,
+  compound_dnf_inter,
+  compound_dnf_is_empty,
+  compound_dnf_neg,
+  compound_dnf_union,
+};
+
+import types.dnf_scalar.{
+  IntSet,
+  int_set_complement,
+  int_set_empty,
+  int_set_full,
+  int_set_inter,
+  int_set_is_syntactically_empty,
+  int_set_union_many,
+};
+
+import types.error.{TypeRefusal};
+
+/// Complete 18-carrier-partitioned DNF for a set-theoretic type expression.
+///
+/// ## Fields
+/// - [unit]: Unit carrier membership `()`.
+/// - [bool_bits]: Bool carrier 2-bit mask (`1` = false, `2` = true, `3` = bool).
+/// - [int_set]: Integer carrier [IntSet].
+/// - [rat]: Exact rational carrier membership.
+/// - [f16]: IEEE `f16` [FloatSet].
+/// - [bf16]: IEEE `bf16` [FloatSet].
+/// - [f32]: IEEE `f32` [FloatSet].
+/// - [f64]: IEEE `f64` [FloatSet].
+/// - [str_ty]: `Utf8String` carrier membership.
+/// - [bytes_ty]: `Bytes` carrier membership.
+/// - [atoms]: Atom carrier closed Boolean [AtomSet].
+/// - [tuples]: Tuple carrier factored [CompoundDnf].
+/// - [fns]: Function carrier factored [CompoundDnf].
+/// - [arrays]: Array carrier factored [CompoundDnf].
+/// - [sets]: Set carrier factored [CompoundDnf].
+/// - [maps]: Morphism/Map carrier factored [CompoundDnf].
+/// - [structs]: Structural record carrier factored [CompoundDnf].
+/// - [ranges]: Ordered interval range carrier factored [CompoundDnf].
+struct Dnf {
+  unit: bool,
+  bool_bits: int,
+  int_set: IntSet,
+  rat: bool,
+  f16: FloatSet,
+  bf16: FloatSet,
+  f32: FloatSet,
+  f64: FloatSet,
+  str_ty: bool,
+  bytes_ty: bool,
+  atoms: AtomSet,
+  tuples: CompoundDnf,
+  fns: CompoundDnf,
+  arrays: CompoundDnf,
+  sets: CompoundDnf,
+  maps: CompoundDnf,
+  structs: CompoundDnf,
+  ranges: CompoundDnf,
+}
+
+/// Fallible result of a [Dnf] algebraic operation.
+///
+/// ## Variants
+/// - [#ok]: Canonical [Dnf].
+/// - [#refusal]: Structural or CRT [TypeRefusal].
+type DnfRes = #ok(Dnf) | #refusal(TypeRefusal);
+
+/// Constructs the empty [Dnf] (`never`).
+///
+/// ## Returns
+/// Empty [Dnf].
+dnf_empty() -> Dnf = Dnf(
+  unit: false,
+  bool_bits: 0,
+  int_set: int_set_empty(),
+  rat: false,
+  f16: float_set_empty(),
+  bf16: float_set_empty(),
+  f32: float_set_empty(),
+  f64: float_set_empty(),
+  str_ty: false,
+  bytes_ty: false,
+  atoms: atom_set_empty(),
+  tuples: #empty,
+  fns: #empty,
+  arrays: #empty,
+  sets: #empty,
+  maps: #empty,
+  structs: #empty,
+  ranges: #empty,
+);
+
+/// Constructs the universal [Dnf] (`any`).
+///
+/// ## Returns
+/// Universal [Dnf].
+dnf_full() -> Dnf = Dnf(
+  unit: true,
+  bool_bits: 3,
+  int_set: int_set_full(),
+  rat: true,
+  f16: float_set_full(#f16),
+  bf16: float_set_full(#bf16),
+  f32: float_set_full(#f32),
+  f64: float_set_full(#f64),
+  str_ty: true,
+  bytes_ty: true,
+  atoms: atom_set_all(),
+  tuples: compound_dnf_full(),
+  fns: compound_dnf_full(),
+  arrays: compound_dnf_full(),
+  sets: compound_dnf_full(),
+  maps: compound_dnf_full(),
+  structs: compound_dnf_full(),
+  ranges: compound_dnf_full(),
+);
+
+/// Componentwise 2-bit boolean OR (`a | b` over `0..=3`).
+///
+/// ## Params
+/// - [a]: Left 2-bit bool mask.
+/// - [b]: Right 2-bit bool mask.
+///
+/// ## Returns
+/// Bitwise OR in `0..=3`.
+local bool_bits_or(a: int, b: int) -> int {
+  f = a mod 2 == 1 || b mod 2 == 1;
+  t = a >= 2 || b >= 2;
+  (if f then 1 else 0) + (if t then 2 else 0)
+}
+
+/// Componentwise 2-bit boolean AND (`a & b` over `0..=3`).
+///
+/// ## Params
+/// - [a]: Left 2-bit bool mask.
+/// - [b]: Right 2-bit bool mask.
+///
+/// ## Returns
+/// Bitwise AND in `0..=3`.
+local bool_bits_and(a: int, b: int) -> int {
+  f = a mod 2 == 1 && b mod 2 == 1;
+  t = a >= 2 && b >= 2;
+  (if f then 1 else 0) + (if t then 2 else 0)
+}
+
+/// Componentwise complement `!d` across all 18 disjoint carriers.
+///
+/// ## Params
+/// - [d]: Input [Dnf].
+///
+/// ## Returns
+/// [DnfRes].
+dnf_complement(d: Dnf) -> DnfRes = match int_set_complement(d.int_set) {
+  #refusal(r) -> #refusal(r),
+  #ok(ni) -> match compound_dnf_neg(d.tuples, carrier_bit_index(#tuple)) {
+    #refusal(r) -> #refusal(r),
+    #ok(nt) -> match compound_dnf_neg(d.fns, carrier_bit_index(#fn)) {
+      #refusal(r) -> #refusal(r),
+      #ok(nf) -> match compound_dnf_neg(d.arrays, carrier_bit_index(#array)) {
+        #refusal(r) -> #refusal(r),
+        #ok(na) -> match compound_dnf_neg(d.sets, carrier_bit_index(#set)) {
+          #refusal(r) -> #refusal(r),
+          #ok(ns) -> match compound_dnf_neg(d.maps, carrier_bit_index(#map)) {
+            #refusal(r) -> #refusal(r),
+            #ok(nm) -> match compound_dnf_neg(d.structs, carrier_bit_index(#struct)) {
+              #refusal(r) -> #refusal(r),
+              #ok(nst) -> match compound_dnf_neg(d.ranges, carrier_bit_index(#range)) {
+                #refusal(r) -> #refusal(r),
+                #ok(nr) -> #ok(
+                  Dnf(
+                    unit: !d.unit,
+                    bool_bits: 3 - d.bool_bits,
+                    int_set: ni,
+                    rat: !d.rat,
+                    f16: float_set_neg(d.f16, #f16),
+                    bf16: float_set_neg(d.bf16, #bf16),
+                    f32: float_set_neg(d.f32, #f32),
+                    f64: float_set_neg(d.f64, #f64),
+                    str_ty: !d.str_ty,
+                    bytes_ty: !d.bytes_ty,
+                    atoms: atom_set_complement(d.atoms),
+                    tuples: nt,
+                    fns: nf,
+                    arrays: na,
+                    sets: ns,
+                    maps: nm,
+                    structs: nst,
+                    ranges: nr,
+                  ),
+                ),
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Componentwise `$O(n \log n)$` union of an array of [Dnf]s.
+///
+/// Accumulates float ranges and integer sets before merging once at the end.
+///
+/// ## Params
+/// - [items]: Array of [Dnf]s to union.
+///
+/// ## Returns
+/// Canonical union [Dnf].
+dnf_union_many(items: [Dnf]) -> Dnf {
+  ei: [IntSet] = [];
+  res = loop i {
+    while i < items.len;
+    initial .acc = dnf_empty();
+    initial .ints = ei;
+    item = items[i] else #outOfBounds -> dnf_empty();
+    ints' = if int_set_is_syntactically_empty(item.int_set) then ints else ints.push(item.int_set);
+    acc' = Dnf(
+      unit: acc.unit || item.unit,
+      bool_bits: bool_bits_or(acc.bool_bits, item.bool_bits),
+      int_set: acc.int_set,
+      rat: acc.rat || item.rat,
+      f16: float_set_push_unmerged(acc.f16, item.f16),
+      bf16: float_set_push_unmerged(acc.bf16, item.bf16),
+      f32: float_set_push_unmerged(acc.f32, item.f32),
+      f64: float_set_push_unmerged(acc.f64, item.f64),
+      str_ty: acc.str_ty || item.str_ty,
+      bytes_ty: acc.bytes_ty || item.bytes_ty,
+      atoms: atom_set_union(acc.atoms, item.atoms),
+      tuples: compound_dnf_union(acc.tuples, item.tuples),
+      fns: compound_dnf_union(acc.fns, item.fns),
+      arrays: compound_dnf_union(acc.arrays, item.arrays),
+      sets: compound_dnf_union(acc.sets, item.sets),
+      maps: compound_dnf_union(acc.maps, item.maps),
+      structs: compound_dnf_union(acc.structs, item.structs),
+      ranges: compound_dnf_union(acc.ranges, item.ranges),
+    );
+  };
+  res.acc with {
+    int_set = int_set_union_many(res.ints),
+    f16 = float_set_finish_merge(res.acc.f16),
+    bf16 = float_set_finish_merge(res.acc.bf16),
+    f32 = float_set_finish_merge(res.acc.f32),
+    f64 = float_set_finish_merge(res.acc.f64),
+  }
+}
+
+/// Componentwise union `a | b`.
+///
+/// ## Params
+/// - [a]: Left [Dnf].
+/// - [b]: Right [Dnf].
+///
+/// ## Returns
+/// Canonical union [Dnf].
+dnf_union(a: Dnf, b: Dnf) -> Dnf = dnf_union_many([a, b]);
+
+/// Componentwise intersection `a & b` across all 18 disjoint carriers.
+///
+/// ## Params
+/// - [a]: Left [Dnf].
+/// - [b]: Right [Dnf].
+///
+/// ## Returns
+/// [DnfRes].
+dnf_inter(a: Dnf, b: Dnf) -> DnfRes = match int_set_inter(a.int_set, b.int_set) {
+  #refusal(r) -> #refusal(r),
+  #ok(ii) -> match compound_dnf_inter(a.tuples, b.tuples, carrier_bit_index(#tuple)) {
+    #refusal(r) -> #refusal(r),
+    #ok(it) -> match compound_dnf_inter(a.fns, b.fns, carrier_bit_index(#fn)) {
+      #refusal(r) -> #refusal(r),
+      #ok(ifn) -> match compound_dnf_inter(a.arrays, b.arrays, carrier_bit_index(#array)) {
+        #refusal(r) -> #refusal(r),
+        #ok(ia) -> match compound_dnf_inter(a.sets, b.sets, carrier_bit_index(#set)) {
+          #refusal(r) -> #refusal(r),
+          #ok(iset) -> match compound_dnf_inter(a.maps, b.maps, carrier_bit_index(#map)) {
+            #refusal(r) -> #refusal(r),
+            #ok(im) -> match compound_dnf_inter(a.structs, b.structs, carrier_bit_index(#struct)) {
+              #refusal(r) -> #refusal(r),
+              #ok(ist) -> match compound_dnf_inter(a.ranges, b.ranges, carrier_bit_index(#range)) {
+                #refusal(r) -> #refusal(r),
+                #ok(ir) -> #ok(
+                  Dnf(
+                    unit: a.unit && b.unit,
+                    bool_bits: bool_bits_and(a.bool_bits, b.bool_bits),
+                    int_set: ii,
+                    rat: a.rat && b.rat,
+                    f16: float_set_inter(a.f16, b.f16),
+                    bf16: float_set_inter(a.bf16, b.bf16),
+                    f32: float_set_inter(a.f32, b.f32),
+                    f64: float_set_inter(a.f64, b.f64),
+                    str_ty: a.str_ty && b.str_ty,
+                    bytes_ty: a.bytes_ty && b.bytes_ty,
+                    atoms: atom_set_inter(a.atoms, b.atoms),
+                    tuples: it,
+                    fns: ifn,
+                    arrays: ia,
+                    sets: iset,
+                    maps: im,
+                    structs: ist,
+                    ranges: ir,
+                  ),
+                ),
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Balanced pairwise intersection of an array of [Dnf]s in `$O(n \log n)$` literal copies.
+///
+/// ## Params
+/// - [items]: Array of [Dnf]s to intersect.
+///
+/// ## Returns
+/// [DnfRes].
+dnf_inter_many(items: [Dnf]) -> DnfRes = if items.len == 0 { #ok(dnf_full()) } else {
+  ed: [Dnf] = [];
+  res = loop {
+    initial .layer: #ok([Dnf]) | #refusal(TypeRefusal) = #ok(items);
+    while match layer { #ok(xs) -> xs.len > 1, #refusal(_) -> false };
+    cur = match layer { #ok(xs) -> xs, #refusal(_) -> ed };
+    layer' = loop {
+      initial i = 0;
+      initial .next_acc: #ok([Dnf]) | #refusal(TypeRefusal) = #ok(ed);
+      while i < cur.len && match next_acc { #ok(_) -> true, #refusal(_) -> false };
+      out = match next_acc { #ok(xs) -> xs, #refusal(_) -> ed };
+      a = cur[i] else #outOfBounds -> dnf_full();
+      if i + 1 < cur.len {
+        b = cur[i + 1] else #outOfBounds -> dnf_full();
+        next_acc' = match dnf_inter(a, b) { #refusal(r) -> #refusal(r), #ok(m) -> #ok(out.push(m)) };
+        i' = i + 2;
+      } else {
+        next_acc' = #ok(out.push(a));
+        i' = i + 1;
+      };
+    }.next_acc;
+  }.layer;
+  match res { #refusal(r) -> #refusal(r), #ok(xs) -> #ok(xs[0] else #outOfBounds -> dnf_full()) }
+};
+
+/// Returns the 18-bit `CarrierMask` of carriers syntactically present in [d].
+///
+/// ## Params
+/// - [d]: Input [Dnf].
+///
+/// ## Returns
+/// Bitmask of active carriers.
+dnf_active_carriers(d: Dnf) -> int {
+  m0 = carrier_mask_empty().bits;
+  m1 = if d.unit then carrier_mask_union(CarrierMask(bits: m0), carrier_mask(#unit)).bits else m0;
+  m2 = if d.bool_bits != 0 then carrier_mask_union(CarrierMask(bits: m1), carrier_mask(#bool)).bits else m1;
+  m3 = if !int_set_is_syntactically_empty(d.int_set) then carrier_mask_union(
+    CarrierMask(bits: m2),
+    carrier_mask(#int),
+  ).bits else m2;
+  m4 = if d.rat then carrier_mask_union(CarrierMask(bits: m3), carrier_mask(#rat)).bits else m3;
+  m5 = if !float_set_is_empty(d.f16) then carrier_mask_union(
+    CarrierMask(bits: m4),
+    carrier_mask(#f16),
+  ).bits else m4;
+  m6 = if !float_set_is_empty(d.bf16) then carrier_mask_union(
+    CarrierMask(bits: m5),
+    carrier_mask(#bf16),
+  ).bits else m5;
+  m7 = if !float_set_is_empty(d.f32) then carrier_mask_union(
+    CarrierMask(bits: m6),
+    carrier_mask(#f32),
+  ).bits else m6;
+  m8 = if !float_set_is_empty(d.f64) then carrier_mask_union(
+    CarrierMask(bits: m7),
+    carrier_mask(#f64),
+  ).bits else m7;
+  m9 = if d.str_ty then carrier_mask_union(CarrierMask(bits: m8), carrier_mask(#utf8String)).bits else m8;
+  m10 = if d.bytes_ty then carrier_mask_union(CarrierMask(bits: m9), carrier_mask(#bytes)).bits else m9;
+  m11 = if !atom_set_is_syntactically_empty(d.atoms) then carrier_mask_union(
+    CarrierMask(bits: m10),
+    carrier_mask(#atom),
+  ).bits else m10;
+  m12 = if !compound_dnf_is_empty(d.tuples) then carrier_mask_union(
+    CarrierMask(bits: m11),
+    carrier_mask(#tuple),
+  ).bits else m11;
+  m13 = if !compound_dnf_is_empty(d.fns) then carrier_mask_union(
+    CarrierMask(bits: m12),
+    carrier_mask(#fn),
+  ).bits else m12;
+  m14 = if !compound_dnf_is_empty(d.arrays) then carrier_mask_union(
+    CarrierMask(bits: m13),
+    carrier_mask(#array),
+  ).bits else m13;
+  m15 = if !compound_dnf_is_empty(d.sets) then carrier_mask_union(
+    CarrierMask(bits: m14),
+    carrier_mask(#set),
+  ).bits else m14;
+  m16 = if !compound_dnf_is_empty(d.maps) then carrier_mask_union(
+    CarrierMask(bits: m15),
+    carrier_mask(#map),
+  ).bits else m15;
+  m17 = if !compound_dnf_is_empty(d.structs) then carrier_mask_union(
+    CarrierMask(bits: m16),
+    carrier_mask(#struct),
+  ).bits else m16;
+  if !compound_dnf_is_empty(d.ranges) then carrier_mask_union(
+    CarrierMask(bits: m17),
+    carrier_mask(#range),
+  ).bits else m17
+}

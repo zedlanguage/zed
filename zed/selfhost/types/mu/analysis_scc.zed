@@ -1,0 +1,225 @@
+//! Iterative `$O(V + E)$` Tarjan SCC cycle detector for parameter-growth regularity validation over recursive
+//! type definitions.
+//!
+//! Mirrors `has_growing_cycle` in `crates/zed-types/src/mu_analysis.rs` with strictly iterative worklists and
+//! linear `RC=1` array updates.
+
+import domains.core_ds.{set_int};
+
+/// Mutable state threaded through iterative Tarjan SCC decomposition.
+///
+/// ## Fields
+/// - [index_of]: Discovery timestamp per vertex (`-1` when unvisited).
+/// - [lowlink]: Lowest reachable discovery timestamp in the current SCC.
+/// - [on_stack]: Membership mask for vertices currently on [tstack].
+/// - [tstack]: Active Tarjan vertex stack.
+/// - [comp_of]: Assigned SCC identifier per vertex (`-1` until popped).
+/// - [next_idx]: Monotonic next DFS discovery timestamp.
+/// - [comp_count]: Number of completed strongly connected components.
+struct TarjanCycleState {
+  index_of: [int],
+  lowlink: [int],
+  on_stack: [bool],
+  tstack: [int],
+  comp_of: [int],
+  next_idx: int,
+  comp_count: int,
+}
+
+/// Linear-in-place (`RC=1`) update of `xs[idx]` to [val] for boolean arrays.
+///
+/// ## Params
+/// - [xs]: Owned boolean array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement boolean value.
+///
+/// ## Returns
+/// Updated boolean array, or [xs] unchanged when [idx] is out of bounds.
+local set_bool(xs: [bool], idx: int, val: bool) -> [bool] {
+  eb: [bool] = [];
+  if idx < 0 || idx >= xs.len then xs else (xs.set(idx, val) else #outOfBounds -> eb)
+}
+
+/// Allocates a length-[n] integer array filled with [fill].
+///
+/// ## Params
+/// - [n]: Array length.
+/// - [fill]: Initial element value.
+///
+/// ## Returns
+/// Filled `[int]` of length [n].
+local fill_ints(n: int, fill: int) -> [int] {
+  ei: [int] = [];
+  loop i {
+    while i < n;
+    initial .out = ei;
+    out' = out.push(fill);
+  }.out
+}
+
+/// Allocates a length-[n] boolean array filled with `false`.
+///
+/// ## Params
+/// - [n]: Array length.
+///
+/// ## Returns
+/// Filled `[bool]` of length [n].
+local fill_false(n: int) -> [bool] {
+  eb: [bool] = [];
+  loop i {
+    while i < n;
+    initial .out = eb;
+    out' = out.push(false);
+  }.out
+}
+
+/// Pops a completed strongly connected component rooted at [root] off `st.tstack`.
+///
+/// Marks every popped vertex `w` as off-stack and assigns `comp_of[w] = st.comp_count`.
+///
+/// ## Params
+/// - [st]: Running [TarjanCycleState].
+/// - [root]: SCC root vertex whose `lowlink == index_of`.
+///
+/// ## Returns
+/// Updated [TarjanCycleState] with [TarjanCycleState::comp_count] incremented by `1`.
+local pop_scc_comp(st: TarjanCycleState, root: int) -> TarjanCycleState {
+  cid = st.comp_count;
+  ei: [int] = [];
+  // Pop vertices from the Tarjan stack until the SCC root itself is extracted.
+  popped = loop {
+    initial .ts = st.tstack;
+    initial .os = st.on_stack;
+    initial .co = st.comp_of;
+    initial done = false;
+    while !done && ts.len > 0;
+    (trest, w) = ts.pop() else #empty -> (ei, -1);
+    ts' = trest;
+    os' = set_bool(os, w, false);
+    co' = set_int(co, w, cid);
+    done' = w == root;
+  };
+  st with { tstack = popped.ts, on_stack = popped.os, comp_of = popped.co, comp_count = cid + 1 }
+}
+
+/// Runs iterative Tarjan DFS starting from unvisited vertex [start] on [adj].
+///
+/// Uses an explicit `(vertex, edge_index)` call stack to avoid native recursion while maintaining exact
+/// `$O(V + E)$` Tarjan lowlink propagation.
+///
+/// ## Params
+/// - [adj]: Adjacency lists mapping each vertex `u` to `(v, growing)` edges.
+/// - [st]: Current [TarjanCycleState] before exploring [start].
+/// - [start]: Unvisited root vertex index in `0..adj.len`.
+///
+/// ## Returns
+/// Updated [TarjanCycleState] covering all vertices reachable from [start].
+local tarjan_visit_from(adj: [[(int, bool)]], st: TarjanCycleState, start: int) -> TarjanCycleState {
+  // Stamp and push the root vertex before entering the iterative DFS loop.
+  idx0 = st.next_idx;
+  st0 = st with {
+    index_of = set_int(st.index_of, start, idx0),
+    lowlink = set_int(st.lowlink, start, idx0),
+    next_idx = idx0 + 1,
+    tstack = st.tstack.push(start),
+    on_stack = set_bool(st.on_stack, start, true),
+  };
+  empty_cs: [(int, int)] = [];
+  empty_edges: [(int, bool)] = [];
+  loop {
+    initial cs: [(int, int)] = [(start, 0)];
+    initial .cur = st0;
+    while cs.len > 0;
+    (cs_rest, top) = cs.pop() else #empty -> (empty_cs, (0, 0));
+    (u, ei) = top;
+    edges = adj[u] else #outOfBounds -> empty_edges;
+    if ei < edges.len {
+      // Advance `u`'s edge cursor and inspect outgoing target `v`.
+      cs1 = cs_rest.push((u, ei + 1));
+      (v, _) = edges[ei] else #outOfBounds -> (0, false);
+      iv = cur.index_of[v] else #outOfBounds -> -1;
+      if iv == -1 {
+        // Tree edge to an unvisited vertex: discover `v` and descend.
+        ni = cur.next_idx;
+        cur' = cur with {
+          index_of = set_int(cur.index_of, v, ni),
+          lowlink = set_int(cur.lowlink, v, ni),
+          next_idx = ni + 1,
+          tstack = cur.tstack.push(v),
+          on_stack = set_bool(cur.on_stack, v, true),
+        };
+        cs' = cs1.push((v, 0));
+      } else if cur.on_stack[v] else #outOfBounds -> false {
+        // Back/cross edge to a vertex still on the Tarjan stack tightens `lowlink[u]`.
+        lu = cur.lowlink[u] else #outOfBounds -> 0;
+        cur' = if iv < lu then cur with { lowlink = set_int(cur.lowlink, u, iv) } else cur;
+        cs' = cs1;
+      } else {
+        cs' = cs1;
+      };
+    } else {
+      // All outgoing edges of `u` explored: propagate `lowlink[u]` to parent and close SCC.
+      cs' = cs_rest;
+      lu = cur.lowlink[u] else #outOfBounds -> 0;
+      cur1 = if cs_rest.len > 0 {
+        (parent, _) = cs_rest[cs_rest.len - 1] else #outOfBounds -> (0, 0);
+        lp = cur.lowlink[parent] else #outOfBounds -> 0;
+        if lu < lp then cur with { lowlink = set_int(cur.lowlink, parent, lu) } else cur
+      } else { cur };
+      iu = cur1.index_of[u] else #outOfBounds -> -1;
+      cur' = if lu == iu then pop_scc_comp(cur1, u) else cur1;
+    };
+  }.cur
+}
+
+/// Returns `true` iff any directed cycle in [adj] contains an edge with `growing == true`.
+///
+/// Decomposes [adj] into strongly connected components in `$O(V + E)$` via iterative Tarjan SCC; a directed
+/// cycle traverses edge `(u, v)` iff `comp_of[u] == comp_of[v]`.
+///
+/// ## Params
+/// - [adj]: Directed parameter-flow graph with `(target, growing)` edges.
+///
+/// ## Returns
+/// `true` iff a growing edge connects two vertices in the same SCC (including self-loops).
+has_growing_cycle(adj: [[(int, bool)]]) -> bool {
+  n = adj.len;
+  ei: [int] = [];
+  init = TarjanCycleState(
+    index_of: fill_ints(n, -1),
+    lowlink: fill_ints(n, 0),
+    on_stack: fill_false(n),
+    tstack: ei,
+    comp_of: fill_ints(n, -1),
+    next_idx: 0,
+    comp_count: 0,
+  );
+  // Visit every disconnected component of the parameter-flow graph.
+  fin = loop start {
+    while start < n;
+    initial .st = init;
+    iu = st.index_of[start] else #outOfBounds -> -1;
+    if iu == -1 {
+      st' = tarjan_visit_from(adj, st, start);
+    };
+  }.st;
+  // Scan all edges for any growing edge whose endpoints share an SCC.
+  empty_edges: [(int, bool)] = [];
+  loop u {
+    while u < n;
+    initial .found = false;
+    if !found {
+      cu = fin.comp_of[u] else #outOfBounds -> -1;
+      edges = adj[u] else #outOfBounds -> empty_edges;
+      found' = loop j {
+        while j < edges.len;
+        initial .hit = false;
+        (v, growing) = edges[j] else #outOfBounds -> (0, false);
+        cv = fin.comp_of[v] else #outOfBounds -> -2;
+        if growing && cu == cv {
+          hit' = true;
+        };
+      }.hit;
+    };
+  }.found
+}

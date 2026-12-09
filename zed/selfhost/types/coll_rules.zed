@@ -1,0 +1,319 @@
+//! First-class collection finiteness rules (`is_finite_type`, `is_finite_collection`, `is_finite_iterable`,
+//! `is_provably_infinite_domain`) and `arena_range`.
+//!
+//! Mirrors `crates/zed-types/src/coll_rules.rs` (delegating key validity to `types.coll.key_valid` and GFP
+//! evaluation to `types.coll.gfp`).
+
+import types.arena_intern.{arena_intern_raw};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.coll.gfp.{GfpMemoOut, eval_gfp_bool, is_bounded_int};
+
+import types.coll.key_valid.{is_fn_node, push_dnf_atom_payloads};
+
+import types.dnf.{Dnf};
+
+import types.dnf.indices.{ArenaTy, raw_ids, raw_result};
+
+import types.dnf_compound.{CompoundDnf, compound_clause_empty, compound_dnf_is_empty};
+
+import types.dnf_eval.{normalize_dnf};
+
+/// Returns `true` when [ty] is statically known to have finitely many inhabitants.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// `true` for bounded integers, booleans, unit, bare atoms, finite tuples/closed records.
+is_finite_type(arena: TypeArena, ty: int) -> bool {
+  em: Map(int, bool) = {};
+  eval_gfp_bool(arena, ty, #finiteType, em, em).ans
+}
+
+/// Interns a range type `Range(elem)`, setting `finite = true` when [elem] is statically finite.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [elem]: Element domain `TypeId`.
+///
+/// ## Returns
+/// [ArenaTy] with canonical range `TypeId`.
+arena_range(arena: TypeArena, elem: int) -> ArenaTy = raw_result(
+  arena_intern_raw(arena, #range(TypeId(raw: elem), is_finite_type(arena, elem))),
+);
+
+/// Sound under-approximation returning `true` only when [ty] is provably infinite.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// `true` for unbounded ints, `rat`, `Utf8String`, `Bytes`, `any`, `#_`, and unions/payloads containing them.
+is_provably_infinite_domain(arena: TypeArena, ty: int) -> bool {
+  ei: [int] = [];
+  empty_vis: Map(int, bool) = {};
+  loop {
+    initial stack = [ty];
+    initial visited = empty_vis;
+    initial .inf = false;
+    while !inf && stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (ei, -1);
+    if visited.contains(cur) {
+      stack' = srest;
+    } else {
+      visited' = visited.set(cur, true);
+      match arena.nodes[cur] {
+        #int(dom) -> {
+          stack' = srest;
+          inf' = !is_bounded_int(dom);
+        },
+        #rat -> {
+          stack' = srest;
+          inf' = true;
+        },
+        #utf8String -> {
+          stack' = srest;
+          inf' = true;
+        },
+        #bytes -> {
+          stack' = srest;
+          inf' = true;
+        },
+        #anyAtom -> {
+          stack' = srest;
+          inf' = true;
+        },
+        #any -> {
+          stack' = srest;
+          inf' = true;
+        },
+        #union(items_ids) -> {
+          items = raw_ids(items_ids);
+          stack' = srest.concat(items);
+        },
+        #atomPayload(_, { raw: payload }) -> {
+          stack' = srest.push(payload);
+        },
+        _ -> {
+          stack' = srest;
+        },
+      };
+    };
+  }.inf
+}
+
+/// Returns `true` iff [xs] contains element [target].
+///
+/// ## Params
+/// - [xs]: Integer slice.
+/// - [target]: Target value.
+///
+/// ## Returns
+/// `true` if found.
+local slice_contains_id(xs: [int], target: int) -> bool = loop i {
+  while i < xs.len;
+  initial .found = false;
+  found' = found || (xs[i] else #outOfBounds -> -1) == target;
+}.found;
+
+/// Checks one [CompoundDnf] carrier for finite collection membership inside [is_dnf_finite_collection].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [cdnf]: Compound DNF for one carrier.
+/// - [allow_fn_bridge]: `true` for `arrays`, `sets`, `maps`.
+/// - [shallow]: Shallow iterability flag.
+/// - [fin_memo]: Memo table for `is_finite_type`.
+/// - [coll_memo]: Memo table for `is_finite_coll`.
+///
+/// ## Returns
+/// [GfpMemoOut] with updated memos.
+local check_cdnf_finite_coll(
+  arena: TypeArena,
+  cdnf: CompoundDnf,
+  allow_fn_bridge: bool,
+  shallow: bool,
+  fin_memo: Map(int, bool),
+  coll_memo: Map(int, bool),
+) -> GfpMemoOut = match cdnf {
+  #empty -> GfpMemoOut(ans: true, fin_memo:, coll_memo:),
+  #universeMinus(_) -> GfpMemoOut(ans: false, fin_memo:, coll_memo:),
+  #clauses(clauses) -> {
+    res = loop i {
+      while i < clauses.len;
+      initial .ok = true;
+      initial .fm = fin_memo;
+      initial .cm = coll_memo;
+      if ok {
+        cl = clauses[i] else #outOfBounds -> compound_clause_empty();
+        if cl.pos_conj.len == 0 && cl.pos_disj.len == 0 {
+          ok' = false;
+        } else {
+          contradicted = loop j {
+            while j < cl.pos_conj.len;
+            initial .hit = false;
+            hit' = hit || slice_contains_id(cl.neg, cl.pos_conj[j] else #outOfBounds -> -1);
+          }.hit;
+          if !contradicted {
+            sub = if cl.pos_conj.len > 0 {
+              loop j {
+                while j < cl.pos_conj.len;
+                initial .any_ok = false;
+                initial .sfm = fm;
+                initial .scm = cm;
+                if !any_ok {
+                  p = cl.pos_conj[j] else #outOfBounds -> -1;
+                  if !(allow_fn_bridge && is_fn_node(arena, p)) {
+                    r = is_finite_coll_memo(arena, p, shallow, sfm, scm);
+                    any_ok' = r.ans;
+                    sfm' = r.fin_memo;
+                    scm' = r.coll_memo;
+                  };
+                };
+              }
+            } else {
+              loop j {
+                while j < cl.pos_disj.len;
+                initial .any_ok = true;
+                initial .sfm = fm;
+                initial .scm = cm;
+                if any_ok {
+                  p = cl.pos_disj[j] else #outOfBounds -> -1;
+                  if !slice_contains_id(cl.neg, p) {
+                    r = is_finite_coll_memo(arena, p, shallow, sfm, scm);
+                    any_ok' = r.ans;
+                    sfm' = r.fin_memo;
+                    scm' = r.coll_memo;
+                  };
+                };
+              }
+            };
+            ok' = sub.any_ok;
+            fm' = sub.sfm;
+            cm' = sub.scm;
+          };
+        };
+      };
+    };
+    GfpMemoOut(ans: res.ok, fin_memo: res.fm, coll_memo: res.cm)
+  },
+};
+
+/// Checks finiteness of a DNF-normalized Boolean type expression (`Inter`/`Diff`/`Neg`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [dnf]: Normalized [Dnf].
+/// - [shallow]: Shallow iterability flag.
+/// - [fin_memo]: `is_finite_type` memo map.
+/// - [coll_memo]: `is_finite_coll` memo map.
+///
+/// ## Returns
+/// [GfpMemoOut].
+local is_dnf_finite_collection(
+  arena: TypeArena,
+  dnf: Dnf,
+  shallow: bool,
+  fin_memo: Map(int, bool),
+  coll_memo: Map(int, bool),
+) -> GfpMemoOut {
+  ei: [int] = [];
+  pp = push_dnf_atom_payloads(dnf, ei);
+  if !compound_dnf_is_empty(dnf.fns) || !pp.ok { GfpMemoOut(ans: false, fin_memo:, coll_memo:) } else {
+    p_res = loop i {
+      while i < pp.out.len;
+      initial .ok = true;
+      initial .fm = fin_memo;
+      initial .cm = coll_memo;
+      if ok {
+        r = is_finite_coll_memo(arena, pp.out[i] else #outOfBounds -> 0, shallow, fm, cm);
+        ok' = r.ans;
+        fm' = r.fin_memo;
+        cm' = r.coll_memo;
+      };
+    };
+    if !p_res.ok { GfpMemoOut(ans: false, fin_memo: p_res.fm, coll_memo: p_res.cm) } else {
+      c1 = check_cdnf_finite_coll(arena, dnf.tuples, false, shallow, p_res.fm, p_res.cm);
+      if !c1.ans { c1 } else {
+        c2 = check_cdnf_finite_coll(arena, dnf.structs, false, shallow, c1.fin_memo, c1.coll_memo);
+        if !c2.ans { c2 } else {
+          c3 = check_cdnf_finite_coll(arena, dnf.arrays, true, shallow, c2.fin_memo, c2.coll_memo);
+          if !c3.ans { c3 } else {
+            c4 = check_cdnf_finite_coll(arena, dnf.sets, true, shallow, c3.fin_memo, c3.coll_memo);
+            if !c4.ans { c4 } else {
+              c5 = check_cdnf_finite_coll(arena, dnf.maps, true, shallow, c4.fin_memo, c4.coll_memo);
+              if !c5.ans { c5 } else {
+                check_cdnf_finite_coll(arena, dnf.ranges, false, shallow, c5.fin_memo, c5.coll_memo)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Memoized collection-finiteness check falling back to DNF for `Inter`/`Diff`/`Neg`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+/// - [shallow]: Shallow iterability flag.
+/// - [fin_memo]: `is_finite_type` memo map.
+/// - [coll_memo]: `is_finite_coll` memo map.
+///
+/// ## Returns
+/// [GfpMemoOut].
+local is_finite_coll_memo(
+  arena: TypeArena,
+  ty: int,
+  shallow: bool,
+  fin_memo: Map(int, bool),
+  coll_memo: Map(int, bool),
+) -> GfpMemoOut {
+  r0 = eval_gfp_bool(arena, ty, #finiteColl(shallow), fin_memo, coll_memo);
+  if r0.ans { r0 } else {
+    is_bool_node = match arena.nodes[ty] {
+      #inter(_) -> true,
+      #diff(_, _) -> true,
+      #neg(_) -> true,
+      _ -> false,
+    };
+    if !is_bool_node { r0 } else {
+      match normalize_dnf(arena, ty) {
+        #refusal(_) -> r0,
+        #ok(dnf) -> is_dnf_finite_collection(arena, dnf, shallow, r0.fin_memo, r0.coll_memo),
+      }
+    }
+  }
+}
+
+/// Checks Zed's `finite()` requirement for structural `==` and `!=`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// `true` iff [ty] satisfies deep structural finiteness.
+is_finite_collection(arena: TypeArena, ty: int) -> bool {
+  em: Map(int, bool) = {};
+  is_finite_coll_memo(arena, ty, false, em, em).ans
+}
+
+/// Checks container-level finiteness for iteration (`.len`, `.keys`, `.values`, folds).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// `true` iff [ty] is statically iterable with finite cardinality.
+is_finite_iterable(arena: TypeArena, ty: int) -> bool {
+  em: Map(int, bool) = {};
+  is_finite_coll_memo(arena, ty, true, em, em).ans
+}

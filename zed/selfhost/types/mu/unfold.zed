@@ -1,0 +1,92 @@
+//! Recursive binder interning, one-step unfolding and iterative head unfolding.
+//!
+//! Mirrors `crates/zed-types/src/mu.rs`. Newly queued binders use the solver's iterative substitution.
+
+import types.arena_node.{TypeArena, TypeNode};
+
+import types.dnf.indices.{ArenaTy, ArenaTyRes, unfolded_index};
+
+import types.error.{refusal_recursive_budget_exceeded};
+
+import types.mu.member.{try_intern_raw_node};
+
+import types.mu_subst.{drain_pending_mu_unfoldings, substitute_mu_var};
+
+/// Interns raw [node] into [arena] and drains any queued closed contractive `Mu` unfoldings.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [node]: Canonical [TypeNode].
+///
+/// ## Returns
+/// [ArenaTy] or `#refusal(TypeRefusal)`.
+try_intern_raw(arena: TypeArena, node: TypeNode) -> ArenaTyRes {
+  ei: [int] = [];
+  match try_intern_raw_node(arena, node, ei) {
+    #refusal(r) -> #refusal(r),
+    #ok(out) -> if out.pending.len == 0 { ArenaTy(arena: out.arena, id: out.id) } else {
+      match drain_pending_mu_unfoldings(out.arena, out.pending) {
+        #refusal(r) -> #refusal(r),
+        #ok(a2) -> ArenaTy(arena: a2, id: out.id),
+      }
+    },
+  }
+}
+
+/// Performs one-step unfolding of a `Mu` node (`mu X. body -> body[0 := mu X. body]`).
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [id]: Type to unfold (non-`Mu` returned unchanged).
+///
+/// ## Returns
+/// [ArenaTy] or `#refusal(TypeRefusal)`.
+unfold_mu(arena: TypeArena, id: int) -> ArenaTyRes = match unfolded_index(arena, id) {
+  #notFound -> match arena.nodes[id] {
+    #mu(_, { raw: body }) -> substitute_mu_var(arena, body, 0, id),
+    _ -> ArenaTy(arena:, id:),
+  },
+  cached -> ArenaTy(arena:, id: cached),
+};
+
+/// Unfolds all outermost `Mu` wrappers iteratively until a guarded head node is reached.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [id]: Input `TypeId`.
+///
+/// ## Returns
+/// [ArenaTy] or `#refusal(TypeRefusal)` if a non-contractive head cycle is detected.
+unfold_head(arena: TypeArena, id: int) -> ArenaTyRes {
+  empty_seen: Map(int, bool) = {};
+  res = loop {
+    initial .ar = arena;
+    initial .cur = id;
+    initial seen = empty_seen;
+    initial .done = false;
+    initial .refused = false;
+    initial .refusal = refusal_recursive_budget_exceeded("non-contractive head unfolding cycle");
+    while !done && !refused;
+    match ar.nodes[cur] {
+      #mu(_, _) -> if seen.contains(cur) {
+        refused' = true;
+      } else {
+        seen' = seen.set(cur, true);
+        match unfold_mu(ar, cur) {
+          #refusal(r) -> {
+            refused' = true;
+            refusal' = r;
+          },
+          ok -> {
+            ar' = ok.arena;
+            cur' = ok.id;
+          },
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if res.refused then #refusal(res.refusal) else ArenaTy(arena: res.ar, id: res.cur)
+}

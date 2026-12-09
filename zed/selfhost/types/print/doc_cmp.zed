@@ -1,0 +1,179 @@
+//! Lazy streaming lexicographic [types.print_tydoc.TyDoc] comparator (`doc_cmp_lex`) over [TyDocPool] handles
+//! with zero intermediate string allocations (`S3-26`).
+//!
+//! Mirrors `CursorFrame`, `DocCursor`, and `cmp_doc_lex` from `crates/zed-types/src/print_sort.rs` so deeply
+//! nested compound chains sort in `$O(n \log n)` total work instead of `$O(n^2)` eager rendering.
+
+import domains.units.ext_intern.{str_cmp};
+
+import types.dnf.domain_parts.{order_sign};
+
+import types.print.tydoc_pool.{TyDocPool, tydoc_pool_get};
+
+/// Remaining child slice state for iterating a `#seq` node lazily.
+///
+/// ## Fields
+/// - [parts]: Child node IDs.
+/// - [idx]: Next child index to visit.
+struct CursorSeqFrame { parts: [int], idx: int }
+
+/// Remaining child slice state for iterating a `#group` node lazily.
+///
+/// ## Fields
+/// - [sep]: Separator emitted before each subsequent child.
+/// - [close]: Closing delimiter emitted once all children finish.
+/// - [parts]: Child node IDs.
+/// - [idx]: Next child index to visit.
+struct CursorGroupFrame { sep: Utf8String, close: Utf8String, parts: [int], idx: int }
+
+/// Explicit frame stored on [DocCursor::stack] during streaming comparison.
+///
+/// ## Variants
+/// - [#doc]: Expand node handle in the active [TyDocPool].
+/// - [#seq]: Continue emitting remaining `#seq` children.
+/// - [#group]: Continue emitting remaining `#group` children or closing delimiter.
+/// - [#lit]: Emit a literal delimiter fragment.
+type CursorFrame = #doc(int) | #seq(CursorSeqFrame) | #group(CursorGroupFrame) | #lit(Utf8String);
+
+/// Zero-allocation streaming cursor over the rendered UTF-8 bytes of a pool node.
+///
+/// Tracks the current UTF-8 slice via `(cur, pos)` byte offset without slicing strings.
+///
+/// ## Fields
+/// - [stack]: Pending traversal frames.
+/// - [cur]: Current active UTF-8 text chunk.
+/// - [pos]: Current byte offset within [cur] (`pos >= cur.byte_len` means exhausted).
+struct DocCursor { stack: [CursorFrame], cur: Utf8String, pos: int }
+
+/// Creates a [DocCursor] positioned at the start of node [root].
+///
+/// ## Params
+/// - [root]: Starting pool node handle.
+///
+/// ## Returns
+/// Initialized [DocCursor].
+local cursor_new(root: int) -> DocCursor = DocCursor(stack: [#doc(root)], cur: "", pos: 0);
+
+/// Pushes the next child of `parts[idx..]` onto [stack], preserving any tail.
+///
+/// ## Params
+/// - [stack]: Current cursor frame stack.
+/// - [parts]: Child node IDs.
+/// - [idx]: Index of the next child to visit.
+///
+/// ## Returns
+/// Extended frame stack.
+local cursor_push_seq(stack: [CursorFrame], parts: [int], idx: int) -> [CursorFrame] = if idx < parts.len {
+  first = parts[idx] else #outOfBounds -> 0;
+  s1: [CursorFrame] = if idx + 1 < parts.len { stack.push(#seq(CursorSeqFrame(parts:, idx: idx + 1))) } else {
+    stack
+  };
+  s1.push(#doc(first))
+} else { stack };
+
+/// Advances [c] until it holds at least one unread UTF-8 byte or exhausts its stack.
+///
+/// ## Params
+/// - [pool]: Document node pool.
+/// - [c]: Cursor to refill.
+///
+/// ## Returns
+/// Refilled [DocCursor].
+local cursor_refill(pool: TyDocPool, c: DocCursor) -> DocCursor {
+  ef: [CursorFrame] = [];
+  loop {
+    initial .st = c;
+    while st.pos >= st.cur.byte_len && st.stack.len > 0;
+    (srest, frame) = st.stack.pop() else #empty -> (ef, #lit(""));
+    st' = match frame {
+      #lit(s) -> DocCursor(stack: srest, cur: s, pos: 0),
+      #seq(sf) -> DocCursor(stack: cursor_push_seq(srest, sf.parts, sf.idx), cur: "", pos: 0),
+      #group(gf) -> if gf.idx < gf.parts.len {
+        first = gf.parts[gf.idx] else #outOfBounds -> 0;
+        next_st = srest.push(#group(gf with { idx = gf.idx + 1 })).push(#doc(first));
+        DocCursor(stack: next_st, cur: gf.sep, pos: 0)
+      } else { DocCursor(stack: srest, cur: gf.close, pos: 0) },
+      #doc(id) -> match tydoc_pool_get(pool, id) {
+        #text(s) -> DocCursor(stack: srest, cur: s, pos: 0),
+        #seq(parts) -> DocCursor(stack: cursor_push_seq(srest, parts, 0), cur: "", pos: 0),
+        #paren(inner) -> DocCursor(stack: srest.push(#lit(")")).push(#doc(inner)), cur: "(", pos: 0),
+        #group(g) -> if g.parts.len > 0 {
+          first = g.parts[0] else #outOfBounds -> 0;
+          gf = CursorGroupFrame(sep: g.sep, close: g.close, parts: g.parts, idx: 1);
+          DocCursor(stack: srest.push(#group(gf)).push(#doc(first)), cur: g.open, pos: 0)
+        } else if g.close.byte_len > 0 {
+          DocCursor(stack: srest.push(#lit(g.close)), cur: g.open, pos: 0)
+        } else { DocCursor(stack: srest, cur: g.open, pos: 0) },
+      },
+    };
+  }.st
+}
+
+/// Compares [n] bytes of `a[apos..apos+n]` against `b[bpos..bpos+n]`.
+///
+/// ## Params
+/// - [a]: Left UTF-8 chunk.
+/// - [apos]: Starting byte offset in [a].
+/// - [b]: Right UTF-8 chunk.
+/// - [bpos]: Starting byte offset in [b].
+/// - [n]: Number of bytes to compare.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_chunk_prefix(a: Utf8String, apos: int, b: Utf8String, bpos: int, n: int) -> int = loop {
+  initial k = 0;
+  initial .ord = 0;
+  while k < n && ord == 0;
+  ba = a.byte_at(apos + k) else #outOfBounds -> 0;
+  bb = b.byte_at(bpos + k) else #outOfBounds -> 0;
+  ord' = if ba < bb then -1 else if ba > bb then 1 else 0;
+  k' = k + 1;
+}.ord;
+
+/// Compares two [TyDocPool] subtrees [a] and [b] lexicographically by their rendered UTF-8 output without
+/// allocating intermediate strings.
+///
+/// ## Params
+/// - [pool]: Document node pool containing both [a] and [b].
+/// - [a]: Left document node handle.
+/// - [b]: Right document node handle.
+///
+/// ## Returns
+/// `-1` if `render(a) < render(b)`, `0` if equal, or `1` if greater.
+doc_cmp_lex(pool: TyDocPool, a: int, b: int) -> int = match (
+  tydoc_pool_get(pool, a),
+  tydoc_pool_get(pool, b),
+) {
+  (#text(sa), #text(sb)) -> order_sign(str_cmp(sa, sb)),
+  _ -> loop {
+    initial ca = cursor_new(a);
+    initial cb = cursor_new(b);
+    initial .done = false;
+    initial .ord = 0;
+    while !done;
+    ca1 = cursor_refill(pool, ca);
+    cb1 = cursor_refill(pool, cb);
+    rem_a = ca1.cur.byte_len - ca1.pos;
+    rem_b = cb1.cur.byte_len - cb1.pos;
+    if rem_a <= 0 && rem_b <= 0 {
+      done' = true;
+      ord' = 0;
+    } else if rem_a <= 0 {
+      done' = true;
+      ord' = -1;
+    } else if rem_b <= 0 {
+      done' = true;
+      ord' = 1;
+    } else {
+      n = if rem_a < rem_b then rem_a else rem_b;
+      c = cmp_chunk_prefix(ca1.cur, ca1.pos, cb1.cur, cb1.pos, n);
+      if c != 0 {
+        done' = true;
+        ord' = c;
+      } else {
+        ca' = ca1 with { pos = ca1.pos + n };
+        cb' = cb1 with { pos = cb1.pos + n };
+      };
+    };
+  }.ord,
+};

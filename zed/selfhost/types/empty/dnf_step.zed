@@ -1,0 +1,273 @@
+//! One emptiness step for a normalized [Dnf] goal (`EmptyEngine::step_dnf` and `collect_compound_checks` in
+//! Rust).
+//!
+//! Any inhabited scalar part settles the answer at once (`false`). Otherwise every atom payload and every
+//! compound clause becomes a child goal; function clauses run under a function guard. The engine raises the
+//! coinduction guard depth when this step reports `guarded: true`, matching `coind.guard_depth += 1` in Rust.
+//!
+//! Mirrors `step_dnf` and `collect_compound_checks` of `crates/zed-types/src/empty.rs`.
+//!
+//! ## Example
+//! ```zed pseudo
+//! import types.empty.dnf_step.{step_dnf_goal};
+//! ```
+
+import types.arena_node.{TypeArena};
+
+import types.dnf.{Dnf};
+
+import types.dnf.payload_expr.{payload_empty};
+
+import types.dnf.scalar_float.{float_set_is_empty};
+
+import types.dnf_atom.{TagPayload, atom_set_sorted_payloads};
+
+import types.dnf_compound.{CompoundDnf, compound_clause_empty};
+
+import types.empty.goal.{
+  GoalPool,
+  SchedOut,
+  SchedRes,
+  WorkCtx,
+  goal_alloc,
+  goal_alloc_fn_guard,
+  work_push_id,
+  work_push_node,
+  work_push_val,
+};
+
+import types.empty.goal_build.{goal_all_rev};
+
+import types.empty.range_clause.{schedule_range_clause};
+
+import types.empty_coll.{schedule_array_clause};
+
+import types.empty_fast.{int_set_is_empty};
+
+import types.empty_fn.{schedule_fn_clause};
+
+import types.empty_map.{schedule_map_clause};
+
+import types.empty_record.{schedule_record_clause};
+
+import types.empty_set.{schedule_set_clause};
+
+import types.empty_tuple.{schedule_tuple_clause};
+
+import types.error.{TypeRefusal};
+
+/// Compound component of a [Dnf], selecting the clause scheduler.
+///
+/// ## Variants
+/// - [#tuple]: Tuple clauses.
+/// - [#fn]: Function-arrow clauses.
+/// - [#array]: Array clauses.
+/// - [#set]: Set clauses.
+/// - [#map]: Morphism and map clauses.
+/// - [#struct]: Record clauses.
+/// - [#range]: Range clauses.
+type CompoundKind = #tuple | #fn | #array | #set | #map | #struct | #range;
+
+/// Output of [step_dnf_goal].
+///
+/// ## Fields
+/// - [ctx]: Updated work context.
+/// - [guarded]: `true` when a guarded `All` was pushed and the engine must raise the coinduction guard depth.
+struct DnfStepOut { ctx: WorkCtx, guarded: bool }
+
+/// Result of [step_dnf_goal].
+///
+/// ## Variants
+/// - [#ok]: Step done.
+/// - [#refusal]: A scalar or clause check refused.
+type DnfStepRes = #ok(DnfStepOut) | #refusal(TypeRefusal);
+
+/// Runs one emptiness step on [dnf].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [dnf]: Normalized DNF to test.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// Context with `false` pushed for an inhabited scalar part or a non-empty clause, `true` for a DNF with
+/// nothing left to check, or `LeaveGuard` plus an `All` over the child checks.
+///
+/// ## Fails
+/// - Any refusal from the integer-set test or a clause scheduler.
+///
+/// ## Example
+/// ```zed pseudo
+/// import types.empty.dnf_step.{step_dnf_goal};
+/// ```
+step_dnf_goal(arena: TypeArena, dnf: Dnf, ctx: WorkCtx) -> DnfStepRes {
+  // Immediate scalar checks.
+  scalar = dnf.unit
+    || dnf.bool_bits != 0
+    || dnf.rat
+    || !float_set_is_empty(dnf.f16)
+    || !float_set_is_empty(dnf.bf16)
+    || !float_set_is_empty(dnf.f32)
+    || !float_set_is_empty(dnf.f64)
+    || dnf.str_ty
+    || dnf.bytes_ty;
+  if scalar { #ok(DnfStepOut(ctx: work_push_val(ctx, false), guarded: false)) } else {
+    match int_set_is_empty(dnf.int_set) {
+      #refusal(r) -> #refusal(r),
+      #ok(int_empty) -> if !int_empty || dnf.atoms.cofinite || dnf.atoms.bare.len > 0 {
+        #ok(DnfStepOut(ctx: work_push_val(ctx, false), guarded: false))
+      } else { schedule_children(arena, dnf, ctx) },
+    }
+  }
+}
+
+/// Schedules the payload and compound child checks of a DNF whose scalar parts are all empty.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [dnf]: DNF to test.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// See [step_dnf_goal].
+local schedule_children(arena: TypeArena, dnf: Dnf, ctx: WorkCtx) -> DnfStepRes {
+  pays = atom_set_sorted_payloads(dnf.atoms);
+  base = loop i {
+    while i < pays.len;
+    initial .pool = ctx.pool;
+    initial .ids: [int] = [];
+    tp = pays[i] else #outOfBounds -> TagPayload(tag: 0, expr: payload_empty());
+    g = goal_alloc(pool, #payload(tp.expr));
+    pool' = g.pool;
+    ids' = ids.push(g.id);
+  };
+  // Rust order: tuples, fns (separate list), arrays, sets, maps, structs, ranges.
+  parts: [(CompoundKind, CompoundDnf)] = [
+    (#tuple, dnf.tuples),
+    (#fn, dnf.fns),
+    (#array, dnf.arrays),
+    (#set, dnf.sets),
+    (#map, dnf.maps),
+    (#struct, dnf.structs),
+    (#range, dnf.ranges),
+  ];
+  res = loop i {
+    initial .pool = base.pool;
+    initial .checks = base.ids;
+    initial .fn_checks: [int] = [];
+    initial .ok = true;
+    initial .fail: #none | #some(TypeRefusal) = #none;
+    while ok && i < parts.len;
+    (kind, cdnf) = parts[i] else #outOfBounds -> (#tuple, #empty);
+    is_fn = match kind { #fn -> true, _ -> false };
+    dst = if is_fn then fn_checks else checks;
+    step = collect_compound_checks(arena, cdnf, kind, pool, dst);
+    ok' = match step { #ok(o) -> o.ok, #refusal(_) -> false };
+    fail' = match step { #refusal(r) -> #some(r), #ok(_) -> fail };
+    pool' = match step { #ok(o) -> o.pool, #refusal(_) -> pool };
+    checks' = match step { #ok(o) -> if is_fn then checks else o.out, #refusal(_) -> checks };
+    fn_checks' = match step { #ok(o) -> if is_fn then o.out else fn_checks, #refusal(_) -> fn_checks };
+  };
+  match res.fail {
+    #some(r) -> #refusal(r),
+    #none -> if !res.ok { #ok(DnfStepOut(ctx: work_push_val(ctx, false), guarded: false)) } else {
+      #ok(push_checks(ctx with { pool = res.pool }, res.checks, res.fn_checks))
+    },
+  }
+}
+
+/// Pushes the collected child checks.
+///
+/// ## Params
+/// - [ctx]: Work context whose pool holds every check.
+/// - [checks]: Payload and non-function clause check IDs, in Rust order.
+/// - [fn_checks]: Function clause check IDs, in Rust order.
+///
+/// ## Returns
+/// `true` pushed when nothing is left to check; otherwise `LeaveGuard` and the reversed `All` over [checks]
+/// plus one `FnGuard(All(reversed fn_checks))`.
+local push_checks(ctx: WorkCtx, checks: [int], fn_checks: [int]) -> DnfStepOut {
+  (pool, all_checks) = if fn_checks.len > 0 {
+    inner = goal_all_rev(ctx.pool, fn_checks);
+    fg = goal_alloc_fn_guard(inner.pool, inner.id);
+    (fg.pool, checks.push(fg.id))
+  } else { (ctx.pool, checks) };
+  if all_checks.len == 0 { DnfStepOut(ctx: work_push_val(ctx, true), guarded: false) } else {
+    c1 = work_push_node(ctx with { pool = pool }, #leaveGuard);
+    all = goal_all_rev(c1.pool, all_checks);
+    DnfStepOut(ctx: work_push_id(c1 with { pool = all.pool }, all.id), guarded: true)
+  }
+}
+
+/// Schedules every clause of one compound component.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [cdnf]: Compound DNF component.
+/// - [kind]: Component kind.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated check IDs.
+///
+/// ## Returns
+/// `ok: false` as soon as one clause is proved non-empty; tuple and function universes minus negatives are
+/// never empty.
+local collect_compound_checks(
+  arena: TypeArena,
+  cdnf: CompoundDnf,
+  kind: CompoundKind,
+  pool: GoalPool,
+  out: [int],
+) -> SchedRes = match cdnf {
+  #empty -> #ok(SchedOut(pool:, out:, ok: true)),
+  #universeMinus(neg) -> match kind {
+    #tuple -> #ok(SchedOut(pool:, out:, ok: false)),
+    #fn -> #ok(SchedOut(pool:, out:, ok: false)),
+    _ -> run_clause(arena, kind, [], [], neg, pool, out),
+  },
+  #clauses(cs) -> {
+    res = loop i {
+      initial .acc: SchedRes = #ok(SchedOut(pool:, out:, ok: true));
+      initial .go = true;
+      while go && i < cs.len;
+      c = cs[i] else #outOfBounds -> compound_clause_empty();
+      next = match acc {
+        #ok(so) -> run_clause(arena, kind, c.pos_conj, c.pos_disj, c.neg, so.pool, so.out),
+        #refusal(r) -> #refusal(r),
+      };
+      go' = match next { #ok(so) -> so.ok, #refusal(_) -> false };
+      acc' = next;
+    };
+    res.acc
+  },
+};
+
+/// Dispatches one clause to the scheduler of [kind].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [kind]: Component kind.
+/// - [pc]: Positive conjuncts.
+/// - [pd]: Positive disjuncts.
+/// - [ng]: Negatives.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated check IDs.
+///
+/// ## Returns
+/// The scheduler's [SchedOut], or a refusal from the array scheduler.
+local run_clause(
+  arena: TypeArena,
+  kind: CompoundKind,
+  pc: [int],
+  pd: [int],
+  ng: [int],
+  pool: GoalPool,
+  out: [int],
+) -> SchedRes = match kind {
+  #tuple -> #ok(schedule_tuple_clause(arena, pc, pd, ng, pool, out)),
+  #fn -> #ok(schedule_fn_clause(arena, pc, pd, ng, pool, out)),
+  #array -> schedule_array_clause(arena, pc, pd, ng, pool, out),
+  #set -> #ok(schedule_set_clause(arena, pc, pd, ng, pool, out)),
+  #map -> #ok(schedule_map_clause(arena, pc, pd, ng, pool, out)),
+  #struct -> #ok(schedule_record_clause(arena, pc, pd, ng, pool, out)),
+  #range -> #ok(schedule_range_clause(arena, pc, pd, ng, pool, out)),
+};

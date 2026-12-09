@@ -1,0 +1,287 @@
+//! Closed `$O(N + M)$` Boolean algebra over `Carrier::Atom` (`#_`, bare `#tag`, and payload-carrying
+//! `#tag(payload)`).
+//!
+//! Mirrors `AtomSet` from `crates/zed-types/src/dnf_atom.rs` line-by-line (delegating [PayloadExpr] pool
+//! operations to `types.dnf.payload_expr`).
+
+import domains.injective.types_ops.{sort_ints};
+
+import types.arena_node.{TypeArena};
+
+import types.dnf.payload_expr.{
+  PayloadExpr,
+  payload_any,
+  payload_diff,
+  payload_empty,
+  payload_inter,
+  payload_is_empty_lit,
+  payload_pos,
+  payload_union,
+};
+
+/// Entry `(tag, expr)` returned by [atom_set_sorted_payloads].
+///
+/// ## Fields
+/// - [tag]: Interned atom tag `SymId`.
+/// - [expr]: Associated [PayloadExpr].
+struct TagPayload { tag: int, expr: PayloadExpr }
+
+/// Exact closed Boolean representation of a subset of `Carrier::Atom`.
+///
+/// - When `cofinite == false`: contains bare tags in [bare] plus `#tag(p)` for each `(tag, p)` in [payloads].
+/// - When `cofinite == true`: contains all atoms `#_` except bare tags in [bare] and `#tag(p)` for each
+///   `(tag, p)` in [payloads] (so tag `t` retains `#t(!p)`).
+///
+/// ## Fields
+/// - [cofinite]: `true` for `#_ \ excluded`, `false` for finite union.
+/// - [bare]: Set of bare atom `SymId`s (`sym -> true`).
+/// - [payloads]: Map from atom `SymId` to its [PayloadExpr].
+struct AtomSet { cofinite: bool, bare: Map(int, bool), payloads: Map(int, PayloadExpr) }
+
+/// Constructs the empty [AtomSet] (`$\emptyset$`).
+///
+/// ## Returns
+/// Empty atom set.
+atom_set_empty() -> AtomSet {
+  eb: Map(int, bool) = {};
+  ep: Map(int, PayloadExpr) = {};
+  AtomSet(cofinite: false, bare: eb, payloads: ep)
+}
+
+/// Constructs the universal [AtomSet] (`#_`).
+///
+/// ## Returns
+/// Universal cofinite atom set.
+atom_set_all() -> AtomSet {
+  eb: Map(int, bool) = {};
+  ep: Map(int, PayloadExpr) = {};
+  AtomSet(cofinite: true, bare: eb, payloads: ep)
+}
+
+/// Constructs a singleton bare atom set `{#tag}`.
+///
+/// ## Params
+/// - [tag]: Interned atom `SymId`.
+///
+/// ## Returns
+/// Singleton [AtomSet].
+atom_set_bare_tag(tag: int) -> AtomSet {
+  eb: Map(int, bool) = {};
+  ep: Map(int, PayloadExpr) = {};
+  AtomSet(cofinite: false, bare: eb.set(tag, true), payloads: ep)
+}
+
+/// Constructs a payload atom set `#tag(payload)`.
+///
+/// ## Params
+/// - [arena]: Type arena (`never` and `any` handles).
+/// - [tag]: Interned atom `SymId`.
+/// - [payload]: Payload `TypeId`.
+///
+/// ## Returns
+/// Payload [AtomSet] (empty when `payload == arena.never.raw`).
+atom_set_payload_tag(arena: TypeArena, tag: int, payload: int) -> AtomSet = if payload == arena.never.raw {
+  atom_set_empty()
+} else {
+  expr = if payload == arena.any.raw then payload_any() else payload_pos(payload);
+  eb: Map(int, bool) = {};
+  ep: Map(int, PayloadExpr) = {};
+  AtomSet(cofinite: false, bare: eb, payloads: ep.set(tag, expr))
+};
+
+/// Returns `true` when [s] is syntactically empty (`!cofinite`, no bare tags, no payloads).
+///
+/// ## Params
+/// - [s]: Atom set.
+///
+/// ## Returns
+/// `true` iff syntactically empty.
+atom_set_is_syntactically_empty(s: AtomSet) -> bool = !s.cofinite && s.bare.len == 0 && s.payloads.len == 0;
+
+/// Exact complement `#_ \ s` in `$O(1)$` time.
+///
+/// ## Params
+/// - [s]: Atom set.
+///
+/// ## Returns
+/// Complemented [AtomSet].
+atom_set_complement(s: AtomSet) -> AtomSet = s with { cofinite = !s.cofinite };
+
+/// Computes union of two `Map(int, bool)` tag sets.
+///
+/// ## Params
+/// - [a]: First tag map.
+/// - [b]: Second tag map.
+///
+/// ## Returns
+/// Merged tag map.
+local bare_union(a: Map(int, bool), b: Map(int, bool)) -> Map(int, bool) {
+  (dst, src) = if a.len >= b.len then (a, b) else (b, a);
+  ks = src.keys();
+  loop i {
+    while i < ks.len;
+    initial .acc = dst;
+    acc' = acc.set(ks[i] else #outOfBounds -> 0, true);
+  }.acc
+}
+
+/// Computes intersection of two `Map(int, bool)` tag sets.
+///
+/// ## Params
+/// - [a]: First tag map.
+/// - [b]: Second tag map.
+///
+/// ## Returns
+/// Intersected tag map.
+local bare_inter(a: Map(int, bool), b: Map(int, bool)) -> Map(int, bool) {
+  (small, large) = if a.len <= b.len then (a, b) else (b, a);
+  ks = small.keys();
+  empty_m: Map(int, bool) = {};
+  loop i {
+    while i < ks.len;
+    initial .acc = empty_m;
+    k = ks[i] else #outOfBounds -> 0;
+    acc' = if large.contains(k) then acc.set(k, true) else acc;
+  }.acc
+}
+
+/// Computes difference `a \ b` of two `Map(int, bool)` tag sets.
+///
+/// ## Params
+/// - [a]: Minuend tag map.
+/// - [b]: Subtrahend tag map.
+///
+/// ## Returns
+/// Difference tag map.
+local bare_diff(a: Map(int, bool), b: Map(int, bool)) -> Map(int, bool) {
+  ks = a.keys();
+  empty_m: Map(int, bool) = {};
+  loop i {
+    while i < ks.len;
+    initial .acc = empty_m;
+    k = ks[i] else #outOfBounds -> 0;
+    acc' = if b.contains(k) then acc else acc.set(k, true);
+  }.acc
+}
+
+/// Pointwise disjunction of two payload maps.
+///
+/// ## Params
+/// - [a]: First payload map.
+/// - [b]: Second payload map.
+///
+/// ## Returns
+/// Merged payload map omitting syntactically `#empty` entries.
+local payload_map_or(a: Map(int, PayloadExpr), b: Map(int, PayloadExpr)) -> Map(int, PayloadExpr) {
+  (dst, src) = if a.len >= b.len then (a, b) else (b, a);
+  ks = src.keys();
+  loop i {
+    while i < ks.len;
+    initial .acc = dst;
+    tag = ks[i] else #outOfBounds -> 0;
+    expr = src.get(tag) else #notFound -> payload_empty();
+    merged = if acc.contains(tag) {
+      prev = acc.get(tag) else #notFound -> payload_empty();
+      payload_union(prev, expr)
+    } else { expr };
+    acc' = if payload_is_empty_lit(merged) then acc.remove(tag) else acc.set(tag, merged);
+  }.acc
+}
+
+/// Pointwise conjunction of two payload maps.
+///
+/// ## Params
+/// - [a]: First payload map.
+/// - [b]: Second payload map.
+///
+/// ## Returns
+/// Intersected payload map omitting syntactically `#empty` entries.
+local payload_map_and(a: Map(int, PayloadExpr), b: Map(int, PayloadExpr)) -> Map(int, PayloadExpr) {
+  (small, large) = if a.len <= b.len then (a, b) else (b, a);
+  ks = small.keys();
+  empty_p: Map(int, PayloadExpr) = {};
+  loop i {
+    while i < ks.len;
+    initial .acc = empty_p;
+    tag = ks[i] else #outOfBounds -> 0;
+    acc' = if large.contains(tag) {
+      ea = small.get(tag) else #notFound -> payload_empty();
+      eb = large.get(tag) else #notFound -> payload_empty();
+      m = payload_inter(ea, eb);
+      if payload_is_empty_lit(m) then acc else acc.set(tag, m)
+    } else { acc };
+  }.acc
+}
+
+/// Pointwise difference `a \ b` of two payload maps.
+///
+/// ## Params
+/// - [a]: Minuend payload map.
+/// - [b]: Subtrahend payload map.
+///
+/// ## Returns
+/// Difference payload map omitting syntactically `#empty` entries.
+local payload_map_diff(a: Map(int, PayloadExpr), b: Map(int, PayloadExpr)) -> Map(int, PayloadExpr) {
+  ks = a.keys();
+  empty_p: Map(int, PayloadExpr) = {};
+  loop i {
+    while i < ks.len;
+    initial .acc = empty_p;
+    tag = ks[i] else #outOfBounds -> 0;
+    ea = a.get(tag) else #notFound -> payload_empty();
+    next = if b.contains(tag) {
+      eb = b.get(tag) else #notFound -> payload_empty();
+      payload_diff(ea, eb)
+    } else { ea };
+    acc' = if payload_is_empty_lit(next) then acc else acc.set(tag, next);
+  }.acc
+}
+
+/// Exact union `a | b` in `$O(|a| + |b|)$`.
+///
+/// ## Params
+/// - [a]: Left atom set.
+/// - [b]: Right atom set.
+///
+/// ## Returns
+/// Union [AtomSet].
+atom_set_union(a: AtomSet, b: AtomSet) -> AtomSet = if !a.cofinite && !b.cofinite {
+  AtomSet(cofinite: false, bare: bare_union(a.bare, b.bare), payloads: payload_map_or(a.payloads, b.payloads))
+} else if a.cofinite && b.cofinite {
+  AtomSet(cofinite: true, bare: bare_inter(a.bare, b.bare), payloads: payload_map_and(a.payloads, b.payloads))
+} else if a.cofinite {
+  AtomSet(cofinite: true, bare: bare_diff(a.bare, b.bare), payloads: payload_map_diff(a.payloads, b.payloads))
+} else {
+  AtomSet(cofinite: true, bare: bare_diff(b.bare, a.bare), payloads: payload_map_diff(b.payloads, a.payloads))
+};
+
+/// Exact intersection `a & b` in `$O(|a| + |b|)$` via De Morgan's law.
+///
+/// ## Params
+/// - [a]: Left atom set.
+/// - [b]: Right atom set.
+///
+/// ## Returns
+/// Intersected [AtomSet].
+atom_set_inter(a: AtomSet, b: AtomSet) -> AtomSet = atom_set_complement(
+  atom_set_union(atom_set_complement(a), atom_set_complement(b)),
+);
+
+/// Returns deterministic ascending-`SymId` sorted [TagPayload] entries from [s].
+///
+/// ## Params
+/// - [s]: Atom set.
+///
+/// ## Returns
+/// Sorted array of [TagPayload] entries.
+atom_set_sorted_payloads(s: AtomSet) -> [TagPayload] {
+  ks = sort_ints(s.payloads.keys());
+  empty_tp: [TagPayload] = [];
+  loop i {
+    while i < ks.len;
+    initial .acc = empty_tp;
+    tag = ks[i] else #outOfBounds -> 0;
+    expr = s.payloads.get(tag) else #notFound -> payload_empty();
+    acc' = acc.push(TagPayload(tag:, expr:));
+  }.acc
+}

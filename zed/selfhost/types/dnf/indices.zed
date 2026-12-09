@@ -1,0 +1,84 @@
+//! Raw solver stack indices at the typed arena boundary.
+//!
+//! Mirrors `crates/zed-types/src/arena.rs`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import types.arena_node.{
+  ArenaId,
+  RecordType,
+  TypeArena,
+  TypeId,
+  arena_check_capacity,
+  arena_mu_meta_of,
+  record_type_field,
+};
+
+import types.error.{TypeRefusal};
+
+/// A solver stack index and the arena in which it is interned.
+struct ArenaTy { arena: TypeArena, id: int }
+
+/// Fallible intern result for solver worklists.
+type ArenaTyRes = ArenaTy | #refusal(TypeRefusal);
+
+/// Extracts the raw worklist index from an arena result.
+raw_result(r: ArenaId) -> ArenaTy = ArenaTy(arena: r.arena, id: r.id.raw);
+
+/// Converts typed handles to solver worklist indices.
+raw_ids(ids: [TypeId]) -> [int] = loop i {
+  while i < ids.len;
+  initial .out: [int] = [];
+  out' = out.push((ids[i] else #outOfBounds -> TypeId(raw: 0)).raw);
+}.out;
+
+/// Restores typed handles when interning a solver result.
+typed_ids(ids: [int]) -> [TypeId] = loop i {
+  while i < ids.len;
+  initial .out: [TypeId] = [];
+  out' = out.push(TypeId(raw: ids[i] else #outOfBounds -> 0));
+}.out;
+
+/// Returns the group and member indices for a recursive type.
+arena_mu_group_member(a: TypeArena, id: int) -> (int, int) | #notFound = match a.mu_member_of.get(id) {
+  #notFound -> #notFound,
+  loc -> (loc.group_idx, loc.member_idx),
+};
+
+/// Looks up the raw index of an unfolded binder.
+unfolded_index(a: TypeArena, id: int) -> int | #notFound = match a.mu_unfolded.get(id) {
+  #notFound -> #notFound,
+  v -> v.raw,
+};
+
+/// Reads a field index from the canonical record.
+field_index(r: RecordType, name: int) -> int | #notFound = match record_type_field(r, name) {
+  #none -> #notFound,
+  v -> v.raw,
+};
+
+/// Resolves a raw solver symbol to its spelling.
+symbol_text(it: StringInterner, sym: int) -> Utf8String = interner_resolve(it, SymId(raw: sym))
+  else #none -> "?";
+
+/// Returns `true` iff [id] has an unbound `MuVar` or non-contractive/un-unfolded `Mu`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: `TypeId` handle.
+///
+/// ## Returns
+/// `true` if [id] is not a valid closed contractive type.
+arena_has_invalid_mu(arena: TypeArena, id: int) -> bool {
+  m = arena_mu_meta_of(arena, TypeId(raw: id));
+  if m.free_depth > 0 || m.has_raw_mu { true } else {
+    is_mu = match arena.nodes[id] { #mu(_, _) -> true, _ -> false };
+    if !is_mu { false } else { match unfolded_index(arena, id) { #notFound -> true, _ -> false } }
+  }
+}
+
+/// Converts the live capacity check into the solver refusal convention.
+solver_capacity(arena: TypeArena) -> bool | #refusal(TypeRefusal) = match arena_check_capacity(arena) {
+  #ok -> true,
+  #err(e) -> #refusal(e),
+};

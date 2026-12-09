@@ -1,0 +1,487 @@
+//! Iterative emptiness state machine for intersections of two or more function arrows of one arity
+//! (overloads), minus negative arrows.
+//!
+//! Phase 1 checks every pair of positive arrows: when two domains overlap, the intersection is empty if their
+//! returns are disjoint. With three or more overlapping arrows, an empty joint return and a common domain
+//! point also make the intersection empty. Phase 2 checks each negative arrow `Q -> R`: the intersection lies
+//! below it when `Q` is empty and some return fits `R`, or when `Q` is covered by the positive domains and
+//! every positive arrow active on `Q` returns into `R` (or the active arrows fully overlap on `Q` with a
+//! joint return inside `R`). Partially overlapping active arrows are refused, not guessed.
+//!
+//! Mirrors `crates/zed-types/src/empty_fn_multi.rs`.
+//!
+//! ## Example
+//! ```zed pseudo
+//! import types.empty_fn_multi.{step_fn_work};
+//! ```
+
+import types.arena_node.{TypeArena};
+
+import types.empty.fn_goals.{
+  empty_domain_ret_goal,
+  fast_params_carrier_disjoint,
+  params_all_disjoint_goal,
+  params_covered_by_union,
+  params_disjoint_goal,
+  params_empty_goal,
+  params_sub_goal,
+};
+
+import types.empty.goal.{
+  GoalPool,
+  PoolGoal,
+  WorkCtx,
+  WorkStepRes,
+  goal_alloc,
+  work_pop_val,
+  work_push_id,
+  work_push_node,
+  work_push_val,
+};
+
+import types.empty.goal_build.{goal_any_ids};
+
+import types.empty.states.{ArrowSig, FnPhase, FnWorkState, NegArrowStep, arrow_sig_empty};
+
+import types.empty_fn_fast.{active_arrows_fast_pairwise_disjoint, all_arrows_fast_pairwise_disjoint};
+
+import types.error.{refusal_overlapping_arrow_intersection};
+
+/// Advances the overload state machine by one step.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [state]: Current [FnWorkState].
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// `#ok` with the updated context, or `#refusal` when partially overlapping positive arrows cover a negative
+/// arrow.
+///
+/// ## Fails
+/// - `#overlappingArrowIntersection` refusal as described above.
+///
+/// ## Example
+/// ```zed pseudo
+/// import types.empty_fn_multi.{step_fn_work};
+/// ```
+step_fn_work(arena: TypeArena, state: FnWorkState, ctx: WorkCtx) -> WorkStepRes = match state.phase {
+  #checkPairConflict((i, j, awaiting)) -> if awaiting then #ok(
+    pair_conflict_result(state, i, j, ctx),
+  ) else pair_conflict_scan(arena, state, i, j, ctx),
+  #awaitAllRetEmpty -> {
+    (c2, v) = work_pop_val(ctx);
+    if v {
+      // Joint return is empty: check whether all positive domains share a point.
+      d = params_all_disjoint_goal(c2.pool, state.pos_arrows);
+      ov = goal_alloc(d.pool, #negate(d.id));
+      #ok(push_with_goal(state, #awaitAllDomDisjoint, ov, c2))
+    } else { start_neg(state, 0, c2) }
+  },
+  #awaitAllDomDisjoint -> {
+    (c2, v) = work_pop_val(ctx);
+    if v { #ok(work_push_val(c2, true)) } else {
+      // Four or more arrows may still overlap in ways the pair scan cannot settle.
+      unresolved = state.unresolved_multi_overlap || state.pos_arrows.len >= 4;
+      start_neg(state with { unresolved_multi_overlap = unresolved }, 0, c2)
+    }
+  },
+  #checkNegArrow((k, step)) -> step_neg_arrow(arena, state, k, step, ctx),
+};
+
+/// Parameters of the [i]-th arrow in [arrows].
+///
+/// ## Params
+/// - [arrows]: Arrow list.
+/// - [i]: Index.
+///
+/// ## Returns
+/// Parameter IDs, or `[]` for an index that cannot occur.
+local params_at(arrows: [ArrowSig], i: int) -> [int] = (arrows[i]
+  else #outOfBounds -> arrow_sig_empty()).params;
+
+/// Return of the [i]-th arrow in [arrows].
+///
+/// ## Params
+/// - [arrows]: Arrow list.
+/// - [i]: Index.
+///
+/// ## Returns
+/// Return ID, or `0` for an index that cannot occur.
+local ret_at(arrows: [ArrowSig], i: int) -> int = (arrows[i] else #outOfBounds -> arrow_sig_empty()).ret;
+
+/// [i]-th entry of an index list.
+///
+/// ## Params
+/// - [xs]: Index list.
+/// - [i]: Position.
+///
+/// ## Returns
+/// The entry, or `0` for a position that cannot occur.
+local idx_at(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+
+/// `Negate(params_disjoint(a, b))`: the two parameter domains share a point.
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [a]: First parameter list.
+/// - [b]: Second parameter list.
+///
+/// ## Returns
+/// [PoolGoal] proving that the domains overlap.
+local overlap_goal(pool: GoalPool, a: [int], b: [int]) -> PoolGoal {
+  d = params_disjoint_goal(pool, a, b);
+  goal_alloc(d.pool, #negate(d.id))
+}
+
+/// Pushes [state] with [phase] and then the goal [g] on top of it.
+///
+/// ## Params
+/// - [state]: State to resume after [g].
+/// - [phase]: Phase to resume in.
+/// - [g]: Goal built from `ctx.pool`.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// Updated context.
+local push_with_goal(state: FnWorkState, phase: FnPhase, g: PoolGoal, ctx: WorkCtx) -> WorkCtx {
+  c1 = work_push_node(ctx with { pool = g.pool }, #fnWork(state with { phase = phase }));
+  work_push_id(c1, g.id)
+}
+
+/// Pushes the next negative-arrow step and its goal.
+///
+/// ## Params
+/// - [state]: Current state.
+/// - [k]: Negative arrow index.
+/// - [next]: Step to resume in.
+/// - [g]: Goal built from `ctx.pool`.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// Updated context.
+local push_neg_step(
+  state: FnWorkState,
+  k: int,
+  next: NegArrowStep,
+  g: PoolGoal,
+  ctx: WorkCtx,
+) -> WorkCtx = push_with_goal(state, #checkNegArrow((k, next)), g, ctx);
+
+/// Scans positive pairs from `(i, j)` for the next pair whose domains may overlap.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [state]: Current state.
+/// - [i0]: First arrow index.
+/// - [j0]: Second arrow index.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// Context with an overlap test scheduled, or the result of finishing phase 1.
+local pair_conflict_scan(
+  arena: TypeArena,
+  state: FnWorkState,
+  i0: int,
+  j0: int,
+  ctx: WorkCtx,
+) -> WorkStepRes {
+  n = state.pos_arrows.len;
+  if i0 == 0 && j0 == 1 && all_arrows_fast_pairwise_disjoint(arena, state.pos_arrows) {
+    finish_pair_conflicts(state, ctx)
+  } else {
+    scan = loop {
+      initial .i = i0;
+      initial .j = j0;
+      initial .hit = false;
+      while !hit && i + 1 < n;
+      if j >= n {
+        i' = i + 1;
+        j' = i + 2;
+      } else if fast_params_carrier_disjoint(
+        arena,
+        params_at(state.pos_arrows, i),
+        params_at(state.pos_arrows, j),
+      ) {
+        j' = j + 1;
+      } else {
+        hit' = true;
+      };
+    };
+    if scan.hit {
+      ov = overlap_goal(ctx.pool, params_at(state.pos_arrows, scan.i), params_at(state.pos_arrows, scan.j));
+      #ok(push_with_goal(state, #checkPairConflict((scan.i, scan.j, true)), ov, ctx))
+    } else { finish_pair_conflicts(state, ctx) }
+  }
+}
+
+/// Consumes the overlap test of pair `(i, j)`.
+///
+/// ## Params
+/// - [state]: Current state.
+/// - [i]: First arrow index.
+/// - [j]: Second arrow index.
+/// - [ctx]: Work context with the test result on top.
+///
+/// ## Returns
+/// Context resuming the scan at `(i, j + 1)`; when the domains overlap, the scan is wrapped in `Any` with the
+/// return-disjointness test tried first.
+local pair_conflict_result(state: FnWorkState, i: int, j: int, ctx: WorkCtx) -> WorkCtx {
+  (c2, v) = work_pop_val(ctx);
+  next = #checkPairConflict((i, j + 1, false));
+  if v {
+    st = state with { has_overlap = true, phase = next };
+    fw = goal_alloc(c2.pool, #fnWork(st));
+    ei: [int] = [];
+    rd = goal_alloc(fw.pool, #conjDiff(([ret_at(state.pos_arrows, i), ret_at(state.pos_arrows, j)], ei)));
+    any = goal_any_ids(rd.pool, [fw.id, rd.id]);
+    work_push_id(c2 with { pool = any.pool }, any.id)
+  } else { work_push_node(c2, #fnWork(state with { phase = next })) }
+}
+
+/// Ends phase 1: with three or more arrows and some overlap, tests the joint return.
+///
+/// ## Params
+/// - [state]: Current state.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// Context with the joint-return test scheduled, or the start of phase 2.
+local finish_pair_conflicts(state: FnWorkState, ctx: WorkCtx) -> WorkStepRes {
+  if state.pos_arrows.len < 3 || !state.has_overlap { start_neg(state, 0, ctx) } else {
+    rets = loop i {
+      while i < state.pos_arrows.len;
+      initial .out: [int] = [];
+      out' = out.push(ret_at(state.pos_arrows, i));
+    }.out;
+    ei: [int] = [];
+    g = goal_alloc(ctx.pool, #conjDiff((rets, ei)));
+    #ok(push_with_goal(state, #awaitAllRetEmpty, g, ctx))
+  }
+}
+
+/// Starts the check of negative arrow [k], or ends phase 2.
+///
+/// ## Params
+/// - [state]: Current state.
+/// - [k]: Negative arrow index.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// `#refusal` when no negative arrow applied and multi-arrow overlap was left unresolved; otherwise the
+/// context with `false` or the next state pushed.
+///
+/// ## Fails
+/// - `#overlappingArrowIntersection` refusal as described above.
+local start_neg(state: FnWorkState, k: int, ctx: WorkCtx) -> WorkStepRes {
+  if k >= state.neg_arrows.len {
+    if state.unresolved_multi_overlap {
+      #refusal(refusal_overlapping_arrow_intersection(state.pos_arrows.len))
+    } else { #ok(work_push_val(ctx, false)) }
+  } else { #ok(work_push_node(ctx, #fnWork(state with { phase = #checkNegArrow((k, #start)) }))) }
+}
+
+/// Dispatches one step of the check of negative arrow [k].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [state]: Current state.
+/// - [k]: Negative arrow index.
+/// - [step]: Step to run.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// Updated context or a refusal.
+local step_neg_arrow(
+  arena: TypeArena,
+  state: FnWorkState,
+  k: int,
+  step: NegArrowStep,
+  ctx: WorkCtx,
+) -> WorkStepRes {
+  q = params_at(state.neg_arrows, k);
+  match step {
+    #start -> #ok(push_neg_step(state, k, #awaitDomainEmpty, params_empty_goal(ctx.pool, q), ctx)),
+    #awaitDomainEmpty -> {
+      (c2, v) = work_pop_val(ctx);
+      if v {
+        g = empty_domain_ret_goal(c2.pool, state.pos_arrows, state.has_overlap, ret_at(state.neg_arrows, k));
+        #ok(push_neg_step(state, k, #awaitInterRet, g, c2))
+      } else {
+        g = params_covered_by_union(c2.pool, q, state.pos_arrows);
+        #ok(push_neg_step(state, k, #awaitDomainCover, g, c2))
+      }
+    },
+    #awaitDomainCover -> {
+      (c2, v) = work_pop_val(ctx);
+      if v {
+        ov = overlap_goal(c2.pool, q, params_at(state.pos_arrows, 0));
+        ea: [int] = [];
+        #ok(push_neg_step(state, k, #findActive((0, ea)), ov, c2))
+      } else { start_neg(state, k + 1, c2) }
+    },
+    #findActive((pi, active)) -> #ok(find_active(state, k, pi, active, ctx)),
+    #checkAllRet((active, idx)) -> check_ret(arena, state, k, active, idx, ctx),
+    #checkDisjoint((active, a, b)) -> check_disjoint(arena, state, k, active, a, b, ctx),
+    #checkFullOverlap((active, idx)) -> check_full_overlap(state, k, active, idx, ctx),
+    #awaitInterRet -> {
+      (c2, v) = work_pop_val(ctx);
+      if v then #ok(work_push_val(c2, true)) else start_neg(state, k + 1, c2)
+    },
+  }
+}
+
+/// Records whether positive arrow [pi] is active on the negative domain and moves on.
+///
+/// ## Params
+/// - [state]: Current state.
+/// - [k]: Negative arrow index.
+/// - [pi]: Positive arrow index just tested.
+/// - [active]: Active positive indices so far.
+/// - [ctx]: Work context with the overlap result on top.
+///
+/// ## Returns
+/// Context with the next overlap test, the empty-domain return test when nothing is active, or the first
+/// active return test.
+local find_active(state: FnWorkState, k: int, pi: int, active: [int], ctx: WorkCtx) -> WorkCtx {
+  (c2, v) = work_pop_val(ctx);
+  act = if v then active.push(pi) else active;
+  next = pi + 1;
+  neg_ret = ret_at(state.neg_arrows, k);
+  if next < state.pos_arrows.len {
+    ov = overlap_goal(c2.pool, params_at(state.neg_arrows, k), params_at(state.pos_arrows, next));
+    push_neg_step(state, k, #findActive((next, act)), ov, c2)
+  } else if act.len == 0 {
+    g = empty_domain_ret_goal(c2.pool, state.pos_arrows, state.has_overlap, neg_ret);
+    push_neg_step(state, k, #awaitInterRet, g, c2)
+  } else {
+    g = goal_alloc(c2.pool, #subtype((ret_at(state.pos_arrows, idx_at(act, 0)), neg_ret)));
+    push_neg_step(state, k, #checkAllRet((act, 0)), g, c2)
+  }
+}
+
+/// Consumes `ret(active[idx]) <: neg_ret`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [state]: Current state.
+/// - [k]: Negative arrow index.
+/// - [active]: Active positive indices.
+/// - [idx]: Position in [active] just tested.
+/// - [ctx]: Work context with the subtype result on top.
+///
+/// ## Returns
+/// `true` once every active return fits; otherwise the next negative arrow, or the first pair-overlap test
+/// among active arrows.
+local check_ret(
+  arena: TypeArena,
+  state: FnWorkState,
+  k: int,
+  active: [int],
+  idx: int,
+  ctx: WorkCtx,
+) -> WorkStepRes {
+  (c2, v) = work_pop_val(ctx);
+  neg_ret = ret_at(state.neg_arrows, k);
+  if v {
+    next = idx + 1;
+    if next < active.len {
+      g = goal_alloc(c2.pool, #subtype((ret_at(state.pos_arrows, idx_at(active, next)), neg_ret)));
+      #ok(push_neg_step(state, k, #checkAllRet((active, next)), g, c2))
+    } else { #ok(work_push_val(c2, true)) }
+  } else if active.len <= 1
+    || !state.has_overlap
+    || active_arrows_fast_pairwise_disjoint(arena, state.pos_arrows, active) {
+    start_neg(state, k + 1, c2)
+  } else {
+    pa = params_at(state.pos_arrows, idx_at(active, 0));
+    pb = params_at(state.pos_arrows, idx_at(active, 1));
+    #ok(push_neg_step(state, k, #checkDisjoint((active, 0, 1)), overlap_goal(c2.pool, pa, pb), c2))
+  }
+}
+
+/// Consumes the overlap test of active pair `(a, b)`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [state]: Current state.
+/// - [k]: Negative arrow index.
+/// - [active]: Active positive indices.
+/// - [a0]: First position in [active].
+/// - [b0]: Second position in [active].
+/// - [ctx]: Work context with the overlap result on top.
+///
+/// ## Returns
+/// On overlap, the first full-overlap test; otherwise the next carrier-overlapping pair, or the next negative
+/// arrow when no pair is left.
+local check_disjoint(
+  arena: TypeArena,
+  state: FnWorkState,
+  k: int,
+  active: [int],
+  a0: int,
+  b0: int,
+  ctx: WorkCtx,
+) -> WorkStepRes {
+  (c2, v) = work_pop_val(ctx);
+  q = params_at(state.neg_arrows, k);
+  if v {
+    g = params_sub_goal(c2.pool, q, params_at(state.pos_arrows, idx_at(active, 0)));
+    #ok(push_neg_step(state, k, #checkFullOverlap((active, 0)), g, c2))
+  } else {
+    // Advance to the next pair whose carriers may overlap.
+    nx = loop {
+      initial .a = a0;
+      initial .b = b0;
+      initial .done = false;
+      initial .exhausted = false;
+      while !done;
+      a1 = if b + 1 < active.len then a else a + 1;
+      b1 = if b + 1 < active.len then b + 1 else a + 2;
+      pa = params_at(state.pos_arrows, idx_at(active, a1));
+      pb = params_at(state.pos_arrows, idx_at(active, b1));
+      gone = a1 + 1 >= active.len;
+      exhausted' = gone;
+      done' = gone || !fast_params_carrier_disjoint(arena, pa, pb);
+      a' = a1;
+      b' = b1;
+    };
+    if nx.exhausted { start_neg(state, k + 1, c2) } else {
+      pa = params_at(state.pos_arrows, idx_at(active, nx.a));
+      pb = params_at(state.pos_arrows, idx_at(active, nx.b));
+      #ok(push_neg_step(state, k, #checkDisjoint((active, nx.a, nx.b)), overlap_goal(c2.pool, pa, pb), c2))
+    }
+  }
+}
+
+/// Consumes `Q <: params(active[idx])`.
+///
+/// ## Params
+/// - [state]: Current state.
+/// - [k]: Negative arrow index.
+/// - [active]: Active positive indices.
+/// - [idx]: Position in [active] just tested.
+/// - [ctx]: Work context with the inclusion result on top.
+///
+/// ## Returns
+/// `#refusal` on partial overlap; otherwise the next inclusion test or the joint return test
+/// `⋂ ret(active) <: neg_ret`.
+///
+/// ## Fails
+/// - `#overlappingArrowIntersection` when `Q` is not inside an active domain.
+local check_full_overlap(state: FnWorkState, k: int, active: [int], idx: int, ctx: WorkCtx) -> WorkStepRes {
+  (c2, v) = work_pop_val(ctx);
+  if !v { #refusal(refusal_overlapping_arrow_intersection(active.len)) } else if idx + 1 < active.len {
+    q = params_at(state.neg_arrows, k);
+    g = params_sub_goal(c2.pool, q, params_at(state.pos_arrows, idx_at(active, idx + 1)));
+    #ok(push_neg_step(state, k, #checkFullOverlap((active, idx + 1)), g, c2))
+  } else {
+    rets = loop i {
+      while i < active.len;
+      initial .out: [int] = [];
+      out' = out.push(ret_at(state.pos_arrows, idx_at(active, i)));
+    }.out;
+    g = goal_alloc(c2.pool, #conjDiff((rets, [ret_at(state.neg_arrows, k)])));
+    #ok(push_neg_step(state, k, #awaitInterRet, g, c2))
+  }
+}

@@ -1,0 +1,348 @@
+//! Contractivity and monotone-in-emptiness validation for recursive `mu`-types and mutually recursive groups
+//! (`design/04-01 §2.3 item 1`).
+//!
+//! Mirrors `crates/zed-types/src/mu_check.rs` (`validate_mu`, `validate_mu_group`,
+//! `check_monotone_emptiness_in_body`, `check_fn_monotone`, `check_morphism_monotone`, and
+//! `check_codomain_inhabited_non_group`). All walks are strictly iterative.
+
+import types.arena_mu_hooks.{is_contractive_mu};
+
+import types.arena_node.{MuGroupEq, TypeArena, TypeId, arena_mu_free_depth};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.dnf.indices.{raw_ids};
+
+import types.empty.{is_empty};
+
+import types.error.{MuError};
+
+import types.mu.check_graph.{collect_unguarded_group_edges, has_directed_cycle, reaches_group_var};
+
+import types.mu.group_carriers.{push_all_children};
+
+import types.mu_analysis.{MuValidateRes};
+
+/// Result of advancing one node in the monotone-in-emptiness worklist.
+///
+/// ## Variants
+/// - [#ok]: Updated `(TypeId, depth, under_meet)` worklist.
+/// - [#err]: [MuError] when a non-monotone recursive occurrence is detected.
+type MonotoneStepRes = #ok([(int, int, bool)]) | #err(MuError);
+
+/// Verifies that an arrow or morphism codomain [cod] is closed, does not mention the recursive group, and is
+/// semantically inhabited (`!is_empty(cod)`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [cod]: Codomain `TypeId`.
+/// - [depth]: Current enclosing inner `Mu` binder depth.
+/// - [group_len]: Size of the recursive equation group.
+///
+/// ## Returns
+/// `#ok` when [cod] is closed, non-group, and inhabited; otherwise `#err(#nonMonotoneEmptiness(...))`.
+local check_codomain_inhabited_non_group(
+  arena: TypeArena,
+  cod: int,
+  depth: int,
+  group_len: int,
+) -> MuValidateRes = if reaches_group_var(arena, cod, depth, group_len) {
+  msg = "recursive variable appears in guaranteed domain of arrow/morphism"
+    ++ " whose codomain reaches the same recursive group";
+  #err(#nonMonotoneEmptiness(msg))
+} else if arena_mu_free_depth(arena, TypeId(raw: cod)) != 0 {
+  msg = "recursive variable appears in guaranteed domain of arrow/morphism"
+    ++ " with open codomain referencing an outer binder";
+  #err(#nonMonotoneEmptiness(msg))
+} else if cod == arena.never.raw {
+  msg = "recursive variable appears in guaranteed domain of arrow/morphism with empty codomain";
+  #err(#nonMonotoneEmptiness(msg))
+} else {
+  // Refusal conservatively treats the codomain as possibly empty (matching `.unwrap_or(true)`).
+  cod_empty = match is_empty(arena, cod) { #ok(b) -> b, #refusal(_) -> true };
+  if cod_empty {
+    msg = "recursive variable appears in guaranteed domain of arrow/morphism with empty codomain";
+    #err(#nonMonotoneEmptiness(msg))
+  } else { #ok }
+};
+
+/// Checks monotone-in-emptiness admissibility for a function node `(params) -> ret`.
+///
+/// Rejects recursive parameter occurrences under an intersection/difference (preventing Russell-paradox arrow
+/// meets) and requires an inhabited, closed, non-group return type.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [params]: Function parameter `TypeId` array.
+/// - [ret]: Function return `TypeId`.
+/// - [depth]: Current enclosing inner `Mu` binder depth.
+/// - [group_len]: Size of the recursive group.
+/// - [under_meet]: `true` when inside an `Inter` or LHS of `Diff`.
+///
+/// ## Returns
+/// [MuValidateRes].
+local check_fn_monotone(
+  arena: TypeArena,
+  params: [int],
+  ret: int,
+  depth: int,
+  group_len: int,
+  under_meet: bool,
+) -> MuValidateRes {
+  any_param = loop i {
+    while i < params.len;
+    initial .hit = false;
+    if !hit {
+      p = params[i] else #outOfBounds -> arena.never.raw;
+      hit' = reaches_group_var(arena, p, depth, group_len);
+    };
+  }.hit;
+  if !any_param { #ok } else if under_meet {
+    msg = "recursive variable appears contravariantly in function parameter"
+      ++ " under intersection or difference";
+    #err(#nonMonotoneEmptiness(msg))
+  } else { check_codomain_inhabited_non_group(arena, ret, depth, group_len) }
+}
+
+/// Checks monotone-in-emptiness admissibility for a morphism `(guarantee .. permission) -> val`.
+///
+/// Rejects recursive occurrences in [guarantee] when [under_meet] or [finite], requires an inhabited closed
+/// non-group codomain [val], and requires `permission == any` or `guarantee == permission` so
+/// `guarantee <: permission` holds monotonically.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [guarantee]: Guaranteed key domain `TypeId`.
+/// - [permission]: Permitted key domain `TypeId`.
+/// - [val]: Codomain value `TypeId`.
+/// - [finite]: `true` iff the morphism is statically finite.
+/// - [depth]: Current enclosing inner `Mu` binder depth.
+/// - [group_len]: Size of the recursive group.
+/// - [under_meet]: `true` when inside an `Inter` or LHS of `Diff`.
+///
+/// ## Returns
+/// [MuValidateRes].
+local check_morphism_monotone(
+  arena: TypeArena,
+  guarantee: int,
+  permission: int,
+  val: int,
+  finite: bool,
+  depth: int,
+  group_len: int,
+  under_meet: bool,
+) -> MuValidateRes = if !reaches_group_var(arena, guarantee, depth, group_len) { #ok } else if under_meet {
+  msg = "recursive variable appears in morphism guarantee under intersection or difference";
+  #err(#nonMonotoneEmptiness(msg))
+} else if finite {
+  #err(#nonMonotoneEmptiness("recursive variable appears in guaranteed domain of finite morphism"))
+} else {
+  match check_codomain_inhabited_non_group(arena, val, depth, group_len) {
+    #err(e) -> #err(e),
+    #ok -> if permission != arena.any.raw && guarantee != permission {
+      msg = "recursive variable in morphism guarantee without matching permission";
+      #err(#nonMonotoneEmptiness(msg))
+    } else { #ok },
+  }
+};
+
+/// Pushes `(items[k], depth, under_meet)` onto [stack] for every child in [items].
+///
+/// ## Params
+/// - [items]: Child `TypeId` array.
+/// - [depth]: Binder depth to attach.
+/// - [under_meet]: Meet-context flag to attach.
+/// - [stack]: Iterative monotone-check worklist.
+///
+/// ## Returns
+/// Extended worklist.
+local push_meet_slice(items: [int], depth: int, under_meet: bool, stack: [(int, int, bool)]) -> [(
+  int,
+  int,
+  bool,
+)] = loop i {
+  while i < items.len;
+  initial .acc = stack;
+  acc' = acc.push((items[i] else #outOfBounds -> 0, depth, under_meet));
+}.acc;
+
+/// Expands one node `(id, depth, under_meet)` inside [check_monotone_emptiness_in_body].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: Current `TypeId`.
+/// - [depth]: Current enclosing inner `Mu` depth.
+/// - [under_meet]: `true` when under an enclosing `Inter` or LHS of `Diff`.
+/// - [group_len]: Size of the recursive equation group.
+/// - [srest]: Remaining worklist after popping `(id, depth, under_meet)`.
+///
+/// ## Returns
+/// [MonotoneStepRes].
+local step_monotone_node(
+  arena: TypeArena,
+  id: int,
+  depth: int,
+  under_meet: bool,
+  group_len: int,
+  srest: [(int, int, bool)],
+) -> MonotoneStepRes = match arena.nodes[id] {
+  #outOfBounds -> #ok(srest),
+  #neg({ raw: inner }) -> {
+    if reaches_group_var(arena, inner, depth, group_len) {
+      #err(#nonMonotoneEmptiness("recursive variable appears under complement `!`"))
+    } else { #ok(srest) }
+  },
+  #diff({ raw: lhs }, { raw: rhs }) -> {
+    if reaches_group_var(arena, rhs, depth, group_len) {
+      #err(#nonMonotoneEmptiness("recursive variable appears on the right-hand side of `\\`"))
+    } else {
+      // `lhs \ rhs = lhs & !rhs`, so `lhs` enters a meet context.
+      #ok(srest.push((lhs, depth, true)))
+    }
+  },
+  #inter(items_ids) -> {
+    items = raw_ids(items_ids);
+    #ok(push_meet_slice(items, depth, true, srest))
+  },
+  #fnTy(params_ids, { raw: ret }) -> {
+    params = raw_ids(params_ids);
+    match check_fn_monotone(arena, params, ret, depth, group_len, under_meet) {
+      #err(e) -> #err(e),
+      #ok -> #ok(push_meet_slice(params, depth, under_meet, srest.push((ret, depth, under_meet)))),
+    }
+  },
+  #morphism({ raw: guarantee }, { raw: permission }, { raw: val }, finite) -> {
+    match check_morphism_monotone(arena, guarantee, permission, val, finite, depth, group_len, under_meet) {
+      #err(e) -> #err(e),
+      #ok -> {
+        ns = srest
+          .push((guarantee, depth, under_meet))
+          .push((permission, depth, under_meet))
+          .push((val, depth, under_meet));
+        #ok(ns)
+      },
+    }
+  },
+  #mu(_, { raw: inner }) -> #ok(srest.push((inner, depth + 1, under_meet))),
+  node -> {
+    empty_pairs: [(int, int)] = [];
+    children = push_all_children(node, depth, empty_pairs);
+    ns = loop i {
+      while i < children.len;
+      initial .acc = srest;
+      (cid, cd) = children[i] else #outOfBounds -> (0, depth);
+      acc' = acc.push((cid, cd, under_meet));
+    }.acc;
+    #ok(ns)
+  },
+};
+
+/// Checks conservative monotone-in-emptiness (`design/04-01 §2.3 item 1`) iteratively over [body] for group
+/// variables `0..group_len`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [body]: Equation body `TypeId`.
+/// - [group_len]: Number of recursive variables in the group (`1` for single `Mu`).
+///
+/// ## Returns
+/// `#ok` when monotone-in-emptiness holds, or `#err(#nonMonotoneEmptiness(...))`.
+local check_monotone_emptiness_in_body(arena: TypeArena, body: int, group_len: int) -> MuValidateRes {
+  empty_st: [(int, int, bool)] = [];
+  empty_vis: Map((int, int, bool), bool) = {};
+  fin = loop {
+    initial stack: [(int, int, bool)] = [(body, 0, false)];
+    initial visited = empty_vis;
+    initial .failed = false;
+    initial .err: MuError = #nonMonotoneEmptiness("");
+    while !failed && stack.len > 0;
+    (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0, false));
+    (id, depth, under_meet) = top;
+    skip = !reaches_group_var(arena, id, depth, group_len) || visited.contains((id, depth, under_meet));
+    if skip {
+      stack' = srest;
+    } else {
+      visited' = visited.set((id, depth, under_meet), true);
+      match step_monotone_node(arena, id, depth, under_meet, group_len, srest) {
+        #err(e) -> {
+          stack' = srest;
+          failed' = true;
+          err' = e;
+        },
+        #ok(ns) -> {
+          stack' = ns;
+        },
+      };
+    };
+  };
+  if fin.failed then #err(fin.err) else #ok
+}
+
+/// Validates a single recursive `mu`-type body for contractivity and monotone-in-emptiness
+/// (`design/04-01 §2.3 item 1`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [body]: Body `TypeId` of `mu X. body` (`MuVar(0)` refers to `X`).
+///
+/// ## Returns
+/// `#ok` when admissible, or `#err(MuError)` (`#nonContractive` or `#nonMonotoneEmptiness`).
+validate_mu(arena: TypeArena, body: int) -> MuValidateRes = if !is_contractive_mu(arena, TypeId(raw: body)) {
+  #err(#nonContractive("recursive variable appears unguarded outside a value constructor"))
+} else { check_monotone_emptiness_in_body(arena, body, 1) };
+
+/// Validates a mutually recursive group of `$k$` equations (`MuVar(i)` refers to `defs[i]`) for
+/// non-emptiness, variable bounds, contractivity (no unguarded cycle), and monotone-in-emptiness across the
+/// entire group.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [defs]: Group equations `(name_hint, body)`.
+///
+/// ## Returns
+/// `#ok` when every group admissibility check passes, or `#err(MuError)`.
+validate_mu_group(arena: TypeArena, defs: [MuGroupEq]) -> MuValidateRes = if defs.len == 0 {
+  #err(#unboundMuVar("mutually recursive type group must contain at least one definition"))
+} else {
+  group_len = defs.len;
+  dummy = MuGroupEq(name: #none, body: arena.never);
+  // Verify no equation references a free `MuVar` beyond `group_len - 1`.
+  bound_check = loop idx {
+    while idx < group_len;
+    initial .failed = false;
+    initial .err: MuError = #unboundMuVar("");
+    if !failed {
+      eq = defs[idx] else #outOfBounds -> dummy;
+      free = arena_mu_free_depth(arena, eq.body);
+      if free > group_len {
+        msg = "definition "
+          ++ int_to_str(idx)
+          ++ " references MuVar("
+          ++ int_to_str(free - 1)
+          ++ ") outside group size "
+          ++ int_to_str(group_len);
+        failed' = true;
+        err' = #unboundMuVar(msg);
+      };
+    };
+  };
+  if bound_check.failed { #err(bound_check.err) } else {
+    unguarded = collect_unguarded_group_edges(arena, defs);
+    if has_directed_cycle(unguarded) {
+      #err(#nonContractive("mutually recursive definitions form an unguarded cycle"))
+    } else {
+      // Check monotone-in-emptiness across every equation body in the group.
+      mono_check = loop i {
+        initial .failed = false;
+        initial .err: MuError = #nonMonotoneEmptiness("");
+        // Stop at the first failing equation, like the Rust `?`.
+        while i < group_len && !failed;
+        eq = defs[i] else #outOfBounds -> dummy;
+        r = check_monotone_emptiness_in_body(arena, eq.body.raw, group_len);
+        failed' = match r { #err(_) -> true, #ok -> false };
+        err' = match r { #err(e) -> e, #ok -> err };
+      };
+      if mono_check.failed then #err(mono_check.err) else #ok
+    }
+  }
+};

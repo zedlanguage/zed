@@ -1,0 +1,320 @@
+//! Iterative semantic emptiness rules for covariant `Array` types.
+//!
+//! Covers exact length-0 and length-1 covers, the `[T; n] <: Fn([int[0..<n]], T)` bridge between arrays and
+//! unary functions, conservative refusal propagation under negation, and the length-partition worklist state
+//! [ArrayPartitionState]. The length-specific goal builders live in `types.empty.coll_len`; this module owns
+//! clause scheduling, the partition step; the covered-element goal builders shared with sets and maps live in
+//! `types.empty.coll_len` as well.
+//!
+//! Mirrors `crates/zed-types/src/empty_coll.rs`.
+
+import domains.interval.{iv_as_singleton};
+
+import types.arena_node.{TypeId, TypeArena};
+
+import types.arena_repr.{nonneg_int_domain};
+
+import types.dnf.domain_parts.{diff_empty};
+
+import types.dnf.indices.{raw_ids};
+
+import types.empty.coll_len.{schedule_array_conj};
+
+import types.empty.coll_parts.{ArrayParts, UnaryFnParts, array_parts_empty, elem_covered_node};
+
+import types.empty.goal.{
+  GoalPool,
+  SchedOut,
+  SchedRes,
+  WorkCtx,
+  WorkStepRes,
+  work_pop_val,
+  work_push_node,
+  work_push_val,
+};
+
+import types.empty.states.{ArrayCand, ArrayPartitionState, array_cand_empty, opt_dom_none, opt_dom_some};
+
+import types.error.{TypeRefusal};
+
+/// Advances one [ArrayPartitionState] worklist step.
+///
+/// First folds the verdict of the previously scheduled candidate (covered lengths are recorded, uncovered
+/// ones counted), then schedules the next candidate, and once all candidates are processed decides whether
+/// the covered lengths exhaust `pos_len_ge2`.
+///
+/// ## Params
+/// - [st]: Current partition state.
+/// - [ctx]: Current worklist context.
+///
+/// ## Returns
+/// Updated [WorkCtx] or a [TypeRefusal] from the integer-domain difference check.
+///
+/// ## Fails
+/// - `#refusal` when `diff_empty` refuses a coprime-congruence cover.
+step_array_partition(st: ArrayPartitionState, ctx: WorkCtx) -> WorkStepRes {
+  // Fold the verdict of the candidate scheduled on the previous step, if any.
+  (c1, st1) = if st.pending_len.has {
+    (c0, covered) = work_pop_val(ctx);
+    s = if covered { st with { covered_lens = st.covered_lens.push(st.pending_len.val) } } else {
+      st with { partial_neg_count = st.partial_neg_count + 1 }
+    };
+    (c0, s with { pending_len = opt_dom_none() })
+  } else { (ctx, st) };
+  if st1.candidates.len > 0 {
+    ec: [ArrayCand] = [];
+    (rest, cand) = st1.candidates.pop() else #empty -> (ec, array_cand_empty());
+    next = st1 with { candidates = rest, pending_len = opt_dom_some(cand.len) };
+    // Re-enter this state after the candidate's covered-element goal resolves.
+    c2 = work_push_node(c1, #arrayPartition(next));
+    #ok(work_push_node(c2, elem_covered_node(st1.all_pos_elems, cand.elem)))
+  } else { finish_array_partition(st1, c1) }
+}
+
+/// Decides the final verdict of an exhausted [ArrayPartitionState].
+///
+/// ## Params
+/// - [st]: Partition state with no candidates left.
+/// - [ctx]: Current worklist context.
+///
+/// ## Returns
+/// [WorkCtx] with `true` pushed when the covered lengths exhaust `pos_len_ge2`, a conservative-false goal
+/// pushed when the cover is incomplete but disjunctive, or `false` pushed otherwise.
+///
+/// ## Fails
+/// - `#refusal` from `diff_empty`.
+local finish_array_partition(st: ArrayPartitionState, ctx: WorkCtx) -> WorkStepRes {
+  covered: bool | #refusal(TypeRefusal) = if st.covered_lens.len == 0 { false } else {
+    diff_empty([st.pos_len_ge2], st.covered_lens)
+  };
+  match covered {
+    #refusal(r) -> #refusal(r),
+    all_covered -> if all_covered { #ok(work_push_val(ctx, true)) } else if st.needs_conservative_if_uncovered
+      || st.partial_neg_count > st.min_k {
+      // More partial negatives than the minimum length cannot be split exactly.
+      #ok(work_push_node(ctx, #conservativeFalse("multi-negative array disjunction cover")))
+    } else { #ok(work_push_val(ctx, false)) },
+  }
+}
+
+/// Schedules semantic emptiness checks for an `Array` [types.dnf_compound.CompoundClause].
+///
+/// Returns `ok: false` when the clause is proven non-empty without scheduling goals.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_conj]: Positive array conjuncts.
+/// - [pos_disj]: Positive array disjuncts.
+/// - [neg]: Negative literals (arrays and unary functions are used).
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedRes] with the updated pool and goal list.
+///
+/// ## Fails
+/// - `#refusal` from integer-domain meets or function-parameter classification.
+schedule_array_clause(
+  arena: TypeArena,
+  pos_conj: [int],
+  pos_disj: [int],
+  neg: [int],
+  pool: GoalPool,
+  out: [int],
+) -> SchedRes {
+  is_universe = pos_conj.len == 0 && pos_disj.len == 0;
+  if !is_universe && !any_array(arena, pos_conj.concat(pos_disj)) {
+    // No positive array literal: this clause does not live on the array carrier.
+    #ok(SchedOut(pool:, out:, ok: true))
+  } else {
+    neg_arrs = extract_arrays(arena, neg);
+    neg_fns = extract_unary_fns(arena, neg);
+    efn: [UnaryFnParts] = [];
+    if is_universe {
+      univ = [ArrayParts(elem: arena.any.raw, len: nonneg_int_domain())];
+      schedule_array_conj(arena, univ, efn, neg_arrs, neg_fns, pool, out)
+    } else if pos_conj.len > 0 {
+      pos_arrs = extract_arrays(arena, pos_conj);
+      pos_fns = extract_unary_fns(arena, pos_conj);
+      schedule_array_conj(arena, pos_arrs, pos_fns, neg_arrs, neg_fns, pool, out)
+    } else { schedule_array_disj(arena, pos_disj, neg, neg_arrs, neg_fns, pool, out) }
+  }
+}
+
+/// Returns `true` iff any literal in [ids] is an `Array` node.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ids]: Positive literal IDs.
+///
+/// ## Returns
+/// `true` when an `#array` node is present.
+local any_array(arena: TypeArena, ids: [int]) -> bool = loop i {
+  while i < ids.len;
+  initial .hit = false;
+  hit' = hit
+    || match arena.nodes[ids[i] else #outOfBounds -> arena.never.raw] { #array(_, _) -> true, _ -> false };
+}.hit;
+
+/// Schedules a disjunction of positive arrays, pre-filtering negatives by exact length.
+///
+/// A positive array with singleton length `k` only needs negatives whose length is also exactly `k` plus
+/// every negative of non-singleton length.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_disj]: Positive array disjuncts.
+/// - [neg]: All negative literal IDs (for the cancellation set).
+/// - [neg_arrs]: Negative array parts.
+/// - [neg_fns]: Negative unary function parts.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedRes]; `ok: false` as soon as one disjunct is proven non-empty.
+///
+/// ## Fails
+/// - `#refusal` propagated from [schedule_array_conj].
+local schedule_array_disj(
+  arena: TypeArena,
+  pos_disj: [int],
+  neg: [int],
+  neg_arrs: [ArrayParts],
+  neg_fns: [UnaryFnParts],
+  pool: GoalPool,
+  out: [int],
+) -> SchedRes {
+  ei: [int] = [];
+  em: Map(int, [int]) = {};
+  es: Map(int, bool) = {};
+  neg_set = loop i {
+    while i < neg.len;
+    initial .m = es;
+    m' = m.set(neg[i] else #outOfBounds -> 0, true);
+  }.m;
+  // Partition negatives into exact-length buckets and general ones.
+  parts = loop i {
+    while i < neg_arrs.len;
+    initial .exact = em;
+    initial .general = ei;
+    n = neg_arrs[i] else #outOfBounds -> array_parts_empty();
+    match iv_as_singleton(n.len.interval) {
+      #none -> {
+        general' = general.push(i);
+      },
+      k -> {
+        bucket = exact.get(k) else #notFound -> ei;
+        exact' = exact.set(k, bucket.push(i));
+      },
+    };
+  };
+  general_negs = pick_parts(neg_arrs, parts.general);
+  fin = loop i {
+    initial .st: SchedRes = #ok(SchedOut(pool:, out:, ok: true));
+    while i < pos_disj.len && sched_continue(st);
+    p = pos_disj[i] else #outOfBounds -> arena.never.raw;
+    st' = match st {
+      #refusal(r) -> #refusal(r),
+      #ok(so) -> if neg_set.contains(p) { st } else {
+        match arena.nodes[p] {
+          #array(_, _) -> {
+            ap = array_parts_of(arena, p);
+            neg_slice = match iv_as_singleton(ap.len.interval) {
+              #none -> neg_arrs,
+              k -> pick_parts(neg_arrs, parts.exact.get(k) else #notFound -> ei).concat(general_negs),
+            };
+            efn: [UnaryFnParts] = [];
+            schedule_array_conj(arena, [ap], efn, neg_slice, neg_fns, so.pool, so.out)
+          },
+          _ -> st,
+        }
+      },
+    };
+  }.st;
+  fin
+}
+
+/// Returns `false` once [st] is a refusal or a non-empty verdict, so loops can stop early.
+///
+/// ## Params
+/// - [st]: Scheduling result so far.
+///
+/// ## Returns
+/// `true` while scheduling should continue.
+local sched_continue(st: SchedRes) -> bool = match st { #refusal(_) -> false, #ok(so) -> so.ok };
+
+/// Selects the array parts at positions [idxs].
+///
+/// ## Params
+/// - [parts]: Source array parts.
+/// - [idxs]: Positions to select, in order.
+///
+/// ## Returns
+/// Selected parts.
+local pick_parts(parts: [ArrayParts], idxs: [int]) -> [ArrayParts] {
+  ea: [ArrayParts] = [];
+  loop i {
+    while i < idxs.len;
+    initial .acc = ea;
+    acc' = acc.push(parts[idxs[i] else #outOfBounds -> 0] else #outOfBounds -> array_parts_empty());
+  }.acc
+}
+
+/// Reads the element and length domain of an `Array` node (unbounded length is `int[0..]`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: Array type ID.
+///
+/// ## Returns
+/// [ArrayParts]; a non-array ID yields element `never` with the non-negative domain.
+local array_parts_of(arena: TypeArena, id: int) -> ArrayParts = match arena.nodes[id] {
+  #array({ raw: elem }, opt_len) -> {
+    has_len = match opt_len { #none -> false, _ -> true };
+    len = opt_len else #none -> nonneg_int_domain();
+    ArrayParts(elem:, len: if has_len then len else nonneg_int_domain())
+  },
+  _ -> ArrayParts(elem: arena.never.raw, len: nonneg_int_domain()),
+};
+
+/// Collects the array parts of every `Array` literal in [ids], in order.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ids]: Literal IDs.
+///
+/// ## Returns
+/// One [ArrayParts] per array literal.
+local extract_arrays(arena: TypeArena, ids: [int]) -> [ArrayParts] {
+  ea: [ArrayParts] = [];
+  loop i {
+    while i < ids.len;
+    initial .acc = ea;
+    id = ids[i] else #outOfBounds -> arena.never.raw;
+    acc' = match arena.nodes[id] { #array(_, _) -> acc.push(array_parts_of(arena, id)), _ -> acc };
+  }.acc
+}
+
+/// Collects the parameter and return of every unary `Fn` literal in [ids], in order.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ids]: Literal IDs.
+///
+/// ## Returns
+/// One [UnaryFnParts] per unary function literal.
+local extract_unary_fns(arena: TypeArena, ids: [int]) -> [UnaryFnParts] {
+  ef: [UnaryFnParts] = [];
+  loop i {
+    while i < ids.len;
+    initial .acc = ef;
+    acc' = match arena.nodes[ids[i] else #outOfBounds -> arena.never.raw] {
+      #fnTy(params_ids, { raw: ret }) -> {
+        if params_ids.len == 1 {
+          acc.push(UnaryFnParts(param: (params_ids[0] else #outOfBounds -> TypeId(raw: 0)).raw, ret:))
+        } else { acc }
+      },
+      _ -> acc,
+    };
+  }.acc
+}

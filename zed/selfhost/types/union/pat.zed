@@ -1,0 +1,439 @@
+//! Syntax-independent pattern arena ([PatArena]), linear `$O(|pat|)` acceptance and coverage typing,
+//! structural branch intersection, and `PayloadExpr` materialization.
+//!
+//! Mirrors the pattern and structural-intersection half of `crates/zed-types/src/union.rs` (zero native
+//! recursion).
+
+import domains.core_rat.{Rat};
+
+import types.arena_ctors.{arena_atom, arena_atom_payload, arena_tuple};
+
+import types.arena_node.{RecordField, TypeArena, TypeId};
+
+import types.arena_ops_inter.{arena_inter, arena_record};
+
+import types.arena_ops_union.{arena_union};
+
+import types.dnf.indices.{ArenaTy, raw_result, typed_ids};
+
+import types.value_stack.{pop_ids};
+
+/// Syntax-independent pattern node stored inside [PatArena].
+///
+/// ## Variants
+/// - [#wild]: Wildcard `_` or variable binder (accepts and covers `any`).
+/// - [#exact]: Exact semantic type pattern (`is T`, scalar literal, or int range).
+/// - [#strLit]: Concrete string literal pattern `SymId` (accepts `Utf8String`, covers `never`).
+/// - [#ratLit]: Concrete rational literal pattern [Rat] (accepts `rat`, covers `never`).
+/// - [#atom]: Bare or payload atom `(tag, has_payload, payload_pat_idx)`.
+/// - [#tuple]: Fixed-arity tuple pattern `[pat_idx]`.
+/// - [#record]: Open structural record/struct pattern `(has_struct_ty, struct_ty, fields)` where each field
+///   is `(sym, pat_idx)`.
+/// - [#or]: Disjunction `[pat_idx]`.
+/// - [#opaque]: Non-exact pattern accepting `accept_ty` while covering `never`.
+type PatNode = #wild
+  | #exact(int)
+  | #strLit(int)
+  | #ratLit(Rat)
+  | #atom((int, bool, int))
+  | #tuple([int])
+  | #record((bool, int, [(int, int)]))
+  | #or([int])
+  | #opaque(int);
+
+/// Flat arena storing [PatNode]s indexed by zero-based `PatIdx` integers.
+///
+/// ## Fields
+/// - [nodes]: Flat pattern node array.
+struct PatArena { nodes: [PatNode] }
+
+/// Pair returning an updated [PatArena] alongside a newly allocated `PatIdx`.
+///
+/// ## Fields
+/// - [pats]: Updated pattern arena.
+/// - [idx]: Allocated zero-based `PatIdx`.
+struct PatAllocOut { pats: PatArena, idx: int }
+
+/// Result of [pat_types] returning updated [TypeArena], `accept_ty`, and `cover_ty`.
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [accept]: Semantic acceptance `TypeId`.
+/// - [cover]: Semantic coverage `TypeId`.
+struct PatTypesOut { arena: TypeArena, accept: int, cover: int }
+
+/// Evaluation mode for [eval_pat_type].
+///
+/// ## Variants
+/// - [#accept]: Compute acceptance type and detect any non-exact sub-pattern.
+/// - [#cover]: Compute coverage type (non-exact literals yield `never`).
+/// - [#override]: Replace `(target_idx, replacement_ty)` in one `$O(|pat|)` pass.
+type PatEvalMode = #accept | #cover | #override((int, int));
+
+/// Iterative worklist frame for [eval_pat_type].
+///
+/// ## Variants
+/// - [#enter]: Visit `PatIdx`.
+/// - [#finishAtom]: Pop payload `TypeId` and build `#atomPayload(tag, pay)`.
+/// - [#finishTuple]: Pop `n` element `TypeId`s and build tuple.
+/// - [#finishRecord]: Pop field `TypeId`s and intersect with optional `struct_ty`.
+/// - [#finishOr]: Pop `n` alternative `TypeId`s and build union.
+type PatEvalStep = #enter(int)
+  | #finishAtom(int)
+  | #finishTuple(int)
+  | #finishRecord((bool, int, [int]))
+  | #finishOr(int);
+
+/// Creates an empty [PatArena].
+///
+/// ## Returns
+/// Empty pattern arena.
+pat_arena_new() -> PatArena {
+  en: [PatNode] = [];
+  PatArena(nodes: en)
+}
+
+/// Allocates [node] in [pats] and returns its zero-based `PatIdx`.
+///
+/// ## Params
+/// - [pats]: Owning pattern arena.
+/// - [node]: [PatNode] to store.
+///
+/// ## Returns
+/// [PatAllocOut].
+pat_alloc(pats: PatArena, node: PatNode) -> PatAllocOut {
+  idx = pats.nodes.len;
+  PatAllocOut(pats: PatArena(nodes: pats.nodes.push(node)), idx:)
+}
+
+/// Looks up [PatNode] at [idx] in [pats], or `#outOfBounds`.
+///
+/// ## Params
+/// - [pats]: Pattern arena.
+/// - [idx]: `PatIdx` handle.
+///
+/// ## Returns
+/// Stored [PatNode] or `#outOfBounds`.
+pat_get(pats: PatArena, idx: int) -> PatNode | #outOfBounds = pats.nodes[idx];
+
+/// Flattens nested `#or` nodes (respecting [override_target]) and pushes `#enter` steps.
+///
+/// ## Params
+/// - [pats]: Pattern arena.
+/// - [alts]: Direct `#or` alternative `PatIdx`s.
+/// - [has_override]: `true` when [override_target] is active.
+/// - [override_target]: Target `PatIdx` that must not be flattened away.
+/// - [work]: Current worklist.
+///
+/// ## Returns
+/// Extended worklist.
+local push_flat_or(
+  pats: PatArena,
+  alts: [int],
+  has_override: bool,
+  override_target: int,
+  work: [PatEvalStep],
+) -> [PatEvalStep] {
+  ei: [int] = [];
+  init_stack = loop i {
+    while i < alts.len;
+    initial .acc = ei;
+    acc' = acc.push(alts[alts.len - 1 - i] else #outOfBounds -> -1);
+  }.acc;
+  flat = loop {
+    initial stack = init_stack;
+    initial .out = ei;
+    while stack.len > 0;
+    (srest, sub) = stack.pop() else #empty -> (ei, -1);
+    if has_override && sub == override_target {
+      stack' = srest;
+      out' = out.push(sub);
+    } else {
+      match pat_get(pats, sub) {
+        #or(nested) -> {
+          stack' = loop i {
+            while i < nested.len;
+            initial .st = srest;
+            st' = st.push(nested[nested.len - 1 - i] else #outOfBounds -> -1);
+          }.st;
+        },
+        _ -> {
+          stack' = srest;
+          out' = out.push(sub);
+        },
+      };
+    };
+  }.out;
+  w0 = work.push(#finishOr(flat.len));
+  loop i {
+    while i < flat.len;
+    initial .w = w0;
+    w' = w.push(#enter(flat[flat.len - 1 - i] else #outOfBounds -> -1));
+  }.w
+}
+
+/// Loop state for [eval_pat_type].
+///
+/// ## Fields
+/// - [ar]: Current type arena.
+/// - [work]: Pending worklist steps.
+/// - [out]: Value stack of computed `TypeId`s.
+/// - [has_non_exact]: `true` once a non-exact sub-pattern was visited.
+local struct PatEvalState { ar: TypeArena, work: [PatEvalStep], out: [int], has_non_exact: bool }
+
+/// Mode-derived constants for [eval_pat_type].
+///
+/// ## Fields
+/// - [is_cover]: `true` in [PatEvalMode] `#cover`.
+/// - [has_ovr]: `true` in [PatEvalMode] `#override`.
+/// - [ovr_target]: Override target `PatIdx` (`-1` when inactive).
+/// - [ovr_rep]: Replacement `TypeId` for [ovr_target].
+local struct PatEvalCtx { is_cover: bool, has_ovr: bool, ovr_target: int, ovr_rep: int }
+
+/// Pushes [ty] onto the value stack of [st] and marks the walk as non-exact.
+///
+/// ## Params
+/// - [st]: Loop state.
+/// - [ty]: Resulting `TypeId`.
+///
+/// ## Returns
+/// Updated [PatEvalState].
+local push_non_exact(st: PatEvalState, ty: int) -> PatEvalState = st with {
+  out = st.out.push(ty),
+  has_non_exact = true,
+};
+
+/// Visits an atom pattern `(tag, has_payload, payload_idx)`.
+///
+/// ## Params
+/// - [st]: Loop state (current step already popped).
+/// - [ap]: Atom pattern triple.
+///
+/// ## Returns
+/// Updated [PatEvalState].
+local enter_atom(st: PatEvalState, ap: (int, bool, int)) -> PatEvalState {
+  (name, has_pay, sub) = ap;
+  if has_pay {
+    // Payload atoms finish after the payload sub-pattern is typed.
+    st with { work = st.work.push(#finishAtom(name)).push(#enter(sub)) }
+  } else {
+    s = raw_result(arena_atom(st.ar, name));
+    st with { ar = s.arena, out = st.out.push(s.id) }
+  }
+}
+
+/// Visits a tuple pattern with element `PatIdx`s [items].
+///
+/// ## Params
+/// - [st]: Loop state (current step already popped).
+/// - [items]: Element pattern indices.
+///
+/// ## Returns
+/// Updated [PatEvalState].
+local enter_tuple(st: PatEvalState, items: [int]) -> PatEvalState = if items.len == 0 {
+  st with { out = st.out.push(st.ar.unit.raw) }
+} else {
+  w0 = st.work.push(#finishTuple(items.len));
+  // Push elements in reverse so they are typed left to right.
+  w1 = loop i {
+    while i < items.len;
+    initial .w = w0;
+    w' = w.push(#enter(items[items.len - 1 - i] else #outOfBounds -> -1));
+  }.w;
+  st with { work = w1 }
+};
+
+/// Visits a record pattern `(has_struct_ty, struct_ty, fields)`.
+///
+/// ## Params
+/// - [st]: Loop state (current step already popped).
+/// - [rp]: Record pattern triple.
+///
+/// ## Returns
+/// Updated [PatEvalState].
+local enter_record(st: PatEvalState, rp: (bool, int, [(int, int)])) -> PatEvalState {
+  (has_st, st_ty, fields) = rp;
+  if fields.len == 0 {
+    // A field-free record pattern accepts the nominal type or any struct.
+    st with { out = st.out.push(if has_st then st_ty else st.ar.any_struct.raw) }
+  } else {
+    ei: [int] = [];
+    names = loop i {
+      while i < fields.len;
+      initial .ns = ei;
+      (fn_sym, _) = fields[i] else #outOfBounds -> (0, 0);
+      ns' = ns.push(fn_sym);
+    }.ns;
+    w0 = st.work.push(#finishRecord((has_st, st_ty, names)));
+    // Field sub-patterns are pushed in reverse to pop in declaration order.
+    w1 = loop i {
+      while i < fields.len;
+      initial .w = w0;
+      (_, sub) = fields[fields.len - 1 - i] else #outOfBounds -> (0, -1);
+      w' = w.push(#enter(sub));
+    }.w;
+    st with { work = w1 }
+  }
+}
+
+/// Visits pattern node [idx] (the `#enter` step of [eval_pat_type]).
+///
+/// ## Params
+/// - [pats]: Pattern arena.
+/// - [cx]: Mode-derived constants.
+/// - [st]: Loop state (current step already popped).
+/// - [idx]: `PatIdx` to visit.
+///
+/// ## Returns
+/// Updated [PatEvalState].
+local enter_node(pats: PatArena, cx: PatEvalCtx, st: PatEvalState, idx: int) -> PatEvalState = if cx.has_ovr
+  && idx == cx.ovr_target { st with { out = st.out.push(cx.ovr_rep) } } else {
+  match pat_get(pats, idx) {
+    #outOfBounds -> st with { out = st.out.push(st.ar.never.raw) },
+    #wild -> st with { out = st.out.push(st.ar.any.raw) },
+    #exact(ty) -> st with { out = st.out.push(ty) },
+    // Non-exact literals accept their carrier but cover nothing.
+    #strLit(_) -> push_non_exact(st, if cx.is_cover then st.ar.never.raw else st.ar.str_ty.raw),
+    #ratLit(_) -> push_non_exact(st, if cx.is_cover then st.ar.never.raw else st.ar.rat_ty.raw),
+    #opaque(ty) -> push_non_exact(st, if cx.is_cover then st.ar.never.raw else ty),
+    #atom(ap) -> enter_atom(st, ap),
+    #tuple(items) -> enter_tuple(st, items),
+    #record(rp) -> enter_record(st, rp),
+    #or(alts) -> st with { work = push_flat_or(pats, alts, cx.has_ovr, cx.ovr_target, st.work) },
+  }
+};
+
+/// Builds the record type for a `#finishRecord` step from field names and typed fields.
+///
+/// ## Params
+/// - [st]: Loop state (current step already popped).
+/// - [rp]: `(has_struct_ty, struct_ty, field_names)`.
+///
+/// ## Returns
+/// Updated [PatEvalState].
+local finish_record(st: PatEvalState, rp: (bool, int, [int])) -> PatEvalState {
+  (has_st, st_ty, names) = rp;
+  (orest, ftys) = pop_ids(st.out, names.len);
+  empty_rf: [RecordField] = [];
+  rfields = loop i {
+    while i < names.len;
+    initial .acc = empty_rf;
+    acc' = acc.push(
+      RecordField(
+        name: names[i] else #outOfBounds -> 0,
+        ty: TypeId(raw: ftys[i] else #outOfBounds -> st.ar.never.raw),
+      ),
+    );
+  }.acc;
+  r1 = raw_result(arena_record(st.ar, rfields));
+  // A nominal struct type narrows the structural record by intersection.
+  s = if has_st then raw_result(arena_inter(r1.arena, typed_ids([st_ty, r1.id]))) else r1;
+  st with { ar = s.arena, out = orest.push(s.id) }
+}
+
+/// Runs one non-`#enter` step of [eval_pat_type].
+///
+/// ## Params
+/// - [st]: Loop state (current step already popped).
+/// - [step]: `#finish*` step.
+///
+/// ## Returns
+/// Updated [PatEvalState].
+local finish_step(st: PatEvalState, step: PatEvalStep) -> PatEvalState = match step {
+  #enter(_) -> st,
+  #finishAtom(tag) -> {
+    ei: [int] = [];
+    (orest, pay) = st.out.pop() else #empty -> (ei, st.ar.never.raw);
+    s = raw_result(arena_atom_payload(st.ar, tag, TypeId(raw: pay)));
+    st with { ar = s.arena, out = orest.push(s.id) }
+  },
+  #finishTuple(n) -> {
+    (orest, elems) = pop_ids(st.out, n);
+    s = raw_result(arena_tuple(st.ar, typed_ids(elems)));
+    st with { ar = s.arena, out = orest.push(s.id) }
+  },
+  #finishRecord(rp) -> finish_record(st, rp),
+  #finishOr(n) -> {
+    (orest, alts) = pop_ids(st.out, n);
+    s = raw_result(arena_union(st.ar, typed_ids(alts)));
+    st with { ar = s.arena, out = orest.push(s.id) }
+  },
+};
+
+/// Evaluates pattern [root] in [mode] in one linear `$O(|pat|)` iterative pass.
+///
+/// ## Params
+/// - [pats]: Pattern arena.
+/// - [arena]: Owning type arena.
+/// - [root]: Root `PatIdx`.
+/// - [mode]: [PatEvalMode].
+///
+/// ## Returns
+/// `(updated_arena, resulting_ty, has_non_exact)`.
+local eval_pat_type(pats: PatArena, arena: TypeArena, root: int, mode: PatEvalMode) -> (
+  TypeArena,
+  int,
+  bool,
+) {
+  is_cover = match mode { #cover -> true, _ -> false };
+  (has_ovr, ovr_target, ovr_rep) = match mode {
+    #override(p) -> {
+      (t, r) = p;
+      (true, t, r)
+    },
+    _ -> (false, -1, 0),
+  };
+  cx = PatEvalCtx(is_cover:, has_ovr:, ovr_target:, ovr_rep:);
+  ei: [int] = [];
+  ew: [PatEvalStep] = [];
+  st0 = PatEvalState(ar: arena, work: [#enter(root)], out: ei, has_non_exact: false);
+  fin = loop {
+    initial .st = st0;
+    while st.work.len > 0;
+    (wrest, step) = st.work.pop() else #empty -> (ew, #enter(-1));
+    base = st with { work = wrest };
+    // `#enter` visits a node; every other step combines finished children.
+    st' = match step { #enter(idx) -> enter_node(pats, cx, base, idx), _ -> finish_step(base, step) };
+  }.st;
+  (_, ans) = fin.out.pop() else #empty -> (ei, fin.ar.never.raw);
+  (fin.ar, ans, fin.has_non_exact)
+}
+
+/// Computes both `(accept_ty, cover_ty)` for [root] in linear `$O(|pat|)` time.
+///
+/// ## Params
+/// - [pats]: Pattern arena.
+/// - [arena]: Owning type arena.
+/// - [root]: Root `PatIdx`.
+///
+/// ## Returns
+/// [PatTypesOut].
+pat_types(pats: PatArena, arena: TypeArena, root: int) -> PatTypesOut {
+  (a1, accept, has_non_exact) = eval_pat_type(pats, arena, root, #accept);
+  if !has_non_exact { PatTypesOut(arena: a1, accept:, cover: accept) } else {
+    (a2, cover, _) = eval_pat_type(pats, a1, root, #cover);
+    PatTypesOut(arena: a2, accept:, cover:)
+  }
+}
+
+/// Computes `root[target := replacement]` in one linear `$O(|pat|)` pass for Maranget or-expansion.
+///
+/// ## Params
+/// - [pats]: Pattern arena.
+/// - [arena]: Owning type arena.
+/// - [root]: Outer arm `PatIdx`.
+/// - [target]: Inner `#or` `PatIdx` to override.
+/// - [replacement]: Replacement `TypeId`.
+///
+/// ## Returns
+/// [ArenaTy] with synthesized acceptance `TypeId`.
+pat_accept_with_override(
+  pats: PatArena,
+  arena: TypeArena,
+  root: int,
+  target: int,
+  replacement: int,
+) -> ArenaTy {
+  (a1, ty, _) = eval_pat_type(pats, arena, root, #override((target, replacement)));
+  ArenaTy(arena: a1, id: ty)
+}

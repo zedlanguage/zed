@@ -1,0 +1,390 @@
+//! Sorted integer-span and IEEE float-key-range set operations for fast `MatchTracker` residue maintenance
+//! (`$O(\log n + k)$` binary search + splice).
+//!
+//! Mirrors the span/range operations of `crates/zed-types/src/union_tracker_spans.rs`.
+
+import domains.bound.{Bound, bound_le, bound_lt, bound_max, bound_min};
+
+import domains.injective.types_ops.{sort_ints};
+
+import domains.interval.{iv_closed};
+
+import types.arena_ctors.{arena_int_interval};
+
+import types.arena_node.{TypeArena};
+
+import types.arena_ops_union.{arena_union};
+
+import types.dnf.domain_parts.{domain_has_members, domain_members};
+
+import types.dnf.indices.{ArenaTy, raw_result, typed_ids};
+
+import types.float_domain.{KeyRange};
+
+import types.int_set.{IntSpan, int_span_from_interval, int_span_to_interval};
+
+/// Result of direct singleton/interval fast-int checking.
+///
+/// ## Fields
+/// - [handled]: `false` when the pattern requires general DNF fallback.
+/// - [arena]: Updated [TypeArena].
+/// - [spans]: Updated sorted disjoint integer spans.
+/// - [holes]: Updated lazy singleton hole set.
+/// - [matched]: Matched `TypeId` (`arena.never.raw` when unreachable).
+struct FastIntDirectOut {
+  handled: bool,
+  arena: TypeArena,
+  spans: [IntSpan],
+  holes: Map(int, bool),
+  matched: int,
+}
+
+/// Partition point: smallest index in [spans] where `!(sp.hi < target)`.
+///
+/// ## Params
+/// - [spans]: Sorted disjoint [IntSpan] array.
+/// - [target]: Query [Bound].
+///
+/// ## Returns
+/// Index in `0..=spans.len`.
+span_lower_bound_hi(spans: [IntSpan], target: Bound) -> int {
+  dummy = IntSpan(lo: #negInf, hi: #negInf);
+  loop {
+    initial .lo = 0;
+    initial hi = spans.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    sp = spans[mid] else #outOfBounds -> dummy;
+    if bound_lt(sp.hi, target) {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Returns `true` iff sorted disjoint [spans] contains integer [x] in `$O(\log n)$`.
+///
+/// ## Params
+/// - [spans]: Sorted disjoint [IntSpan] array.
+/// - [x]: Integer to query.
+///
+/// ## Returns
+/// `true` when [x] lies inside some span in [spans].
+sorted_spans_contain(spans: [IntSpan], x: int) -> bool {
+  key: Bound = #finite(x);
+  idx = span_lower_bound_hi(spans, key);
+  if idx >= spans.len { false } else {
+    sp = spans[idx] else #outOfBounds -> IntSpan(lo: #posInf, hi: #negInf);
+    bound_le(sp.lo, key) && bound_le(key, sp.hi)
+  }
+}
+
+/// Intersects sorted disjoint [spans] with query spans [query] in `$O(|query| \log n + k)$`.
+///
+/// ## Params
+/// - [spans]: Sorted disjoint residue spans.
+/// - [query]: Query spans.
+///
+/// ## Returns
+/// Intersected [IntSpan] array.
+intersect_sorted_int_spans(spans: [IntSpan], query: [IntSpan]) -> [IntSpan] {
+  es: [IntSpan] = [];
+  dummy = IntSpan(lo: #negInf, hi: #negInf);
+  loop i {
+    while i < query.len;
+    initial .out = es;
+    q = query[i] else #outOfBounds -> dummy;
+    start = span_lower_bound_hi(spans, q.lo);
+    out' = loop {
+      initial k = start;
+      initial .acc = out;
+      while k < spans.len && bound_le((spans[k] else #outOfBounds -> dummy).lo, q.hi);
+      sp = spans[k] else #outOfBounds -> dummy;
+      ilo = bound_max(sp.lo, q.lo);
+      ihi = bound_min(sp.hi, q.hi);
+      acc' = if bound_le(ilo, ihi) then acc.push(IntSpan(lo: ilo, hi: ihi)) else acc;
+      k' = k + 1;
+    }.acc;
+  }.out
+}
+
+/// Subtracts a single span [sub] from sorted disjoint [spans] while preserving sort & disjointness.
+///
+/// ## Params
+/// - [spans]: Sorted disjoint integer spans.
+/// - [sub]: Span to remove.
+///
+/// ## Returns
+/// Updated sorted disjoint [IntSpan] array.
+subtract_sorted_int_span(spans: [IntSpan], sub: IntSpan) -> [IntSpan] {
+  dummy = IntSpan(lo: #negInf, hi: #negInf);
+  start = span_lower_bound_hi(spans, sub.lo);
+  if start >= spans.len || bound_lt(sub.hi, (spans[start] else #outOfBounds -> dummy).lo) { spans } else {
+    es: [IntSpan] = [];
+    mid_res = loop {
+      initial .k = start;
+      initial .repl = es;
+      while k < spans.len && bound_le((spans[k] else #outOfBounds -> dummy).lo, sub.hi);
+      sp = spans[k] else #outOfBounds -> dummy;
+      r1: [IntSpan] = match sub.lo {
+        #finite(slo) -> if bound_lt(sp.lo, sub.lo) {
+          repl.push(IntSpan(lo: sp.lo, hi: #finite(slo - 1)))
+        } else { repl },
+        _ -> repl,
+      };
+      repl' = match sub.hi {
+        #finite(shi) -> if bound_lt(sub.hi, sp.hi) {
+          r1.push(IntSpan(lo: #finite(shi + 1), hi: sp.hi))
+        } else { r1 },
+        _ -> r1,
+      };
+      k' = k + 1;
+    };
+    spans.slice(0, start).concat(mid_res.repl).concat(spans.slice(mid_res.k, spans.len))
+  }
+}
+
+/// Flushes all lazy singleton [holes] out of [spans], returning the updated spans.
+///
+/// ## Params
+/// - [spans]: Sorted disjoint integer spans.
+/// - [holes]: Lazy singleton holes `x -> true`.
+///
+/// ## Returns
+/// Updated sorted disjoint [IntSpan] array with all holes subtracted.
+flush_int_holes(spans: [IntSpan], holes: Map(int, bool)) -> [IntSpan] = if holes.len == 0 { spans } else {
+  hs = sort_ints(holes.keys());
+  dummy = IntSpan(lo: #negInf, hi: #negInf);
+  es: [IntSpan] = [];
+  loop i {
+    while i < spans.len;
+    initial h_idx = 0;
+    initial .out = es;
+    sp = spans[i] else #outOfBounds -> dummy;
+    h0 = loop {
+      initial .hi_i = h_idx;
+      while hi_i < hs.len && bound_lt(#finite(hs[hi_i] else #outOfBounds -> 0), sp.lo);
+      hi_i' = hi_i + 1;
+    }.hi_i;
+    cut = loop {
+      initial .hi_i = h0;
+      initial .cur_lo = sp.lo;
+      initial .acc = out;
+      while hi_i < hs.len && bound_le(#finite(hs[hi_i] else #outOfBounds -> 0), sp.hi);
+      h = hs[hi_i] else #outOfBounds -> 0;
+      acc' = if bound_lt(cur_lo, #finite(h)) { acc.push(IntSpan(lo: cur_lo, hi: #finite(h - 1))) } else {
+        acc
+      };
+      cur_lo' = #finite(h + 1);
+      hi_i' = hi_i + 1;
+    };
+    h_idx' = cut.hi_i;
+    out' = if bound_le(cut.cur_lo, sp.hi) { cut.acc.push(IntSpan(lo: cut.cur_lo, hi: sp.hi)) } else {
+      cut.acc
+    };
+  }.out
+};
+
+/// Returns `true` iff `spans \ holes` is completely empty without mutating [spans].
+///
+/// ## Params
+/// - [spans]: Sorted disjoint integer spans.
+/// - [holes]: Lazy singleton holes.
+///
+/// ## Returns
+/// `true` when no integer survives.
+fast_int_is_empty(spans: [IntSpan], holes: Map(int, bool)) -> bool = if spans.len == 0 {
+  true
+} else if holes.len == 0 { false } else {
+  hole_count = holes.len;
+  dummy = IntSpan(lo: #negInf, hi: #negInf);
+  width_check = loop i {
+    while i < spans.len;
+    initial .total = 0;
+    initial .exceeds = false;
+    if !exceeds {
+      sp = spans[i] else #outOfBounds -> dummy;
+      match sp.lo {
+        #finite(a) -> match sp.hi {
+          #finite(b) -> {
+            nt = total + (b - a + 1);
+            total' = nt;
+            exceeds' = nt > hole_count;
+          },
+          _ -> {
+            exceeds' = true;
+          },
+        },
+        _ -> {
+          exceeds' = true;
+        },
+      };
+    };
+  };
+  if width_check.exceeds { false } else { flush_int_holes(spans, holes).len == 0 }
+};
+
+/// Materializes `spans \ holes` as a canonical union `TypeId` in [arena].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [spans]: Sorted disjoint integer spans.
+/// - [holes]: Lazy singleton holes.
+///
+/// ## Returns
+/// [ArenaTy] with canonical integer union `TypeId`.
+materialize_int_with_holes(arena: TypeArena, spans: [IntSpan], holes: Map(int, bool)) -> ArenaTy {
+  clean = flush_int_holes(spans, holes);
+  ei: [int] = [];
+  dummy = IntSpan(lo: #negInf, hi: #negInf);
+  built = loop i {
+    while i < clean.len;
+    initial .ar = arena;
+    initial .items = ei;
+    sp = clean[i] else #outOfBounds -> dummy;
+    s = raw_result(arena_int_interval(ar, iv_closed(sp.lo, sp.hi)));
+    ar' = s.arena;
+    items' = items.push(s.id);
+  };
+  raw_result(arena_union(built.ar, typed_ids(built.items)))
+}
+
+/// Fast direct check for singleton and pure-interval integer arm patterns.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [spans]: Sorted disjoint integer residue spans.
+/// - [holes]: Lazy singleton holes.
+/// - [accept_ty]: Pattern acceptance `TypeId` (caller verified `cover_ty == accept_ty`).
+/// - [guarded]: `true` when arm has an `if` guard.
+///
+/// ## Returns
+/// [FastIntDirectOut] (`handled = false` if non-pure integer pattern).
+check_fast_int_direct(
+  arena: TypeArena,
+  spans: [IntSpan],
+  holes: Map(int, bool),
+  accept_ty: int,
+  guarded: bool,
+) -> FastIntDirectOut = match arena.nodes[accept_ty] {
+  #int(dom) -> if domain_has_members(dom) && domain_members(dom).len == 1 {
+    x = domain_members(dom)[0] else #outOfBounds -> 0;
+    if holes.contains(x) || !sorted_spans_contain(spans, x) {
+      FastIntDirectOut(handled: true, arena:, spans:, holes:, matched: arena.never.raw)
+    } else {
+      next_holes = if guarded then holes else holes.set(x, true);
+      FastIntDirectOut(handled: true, arena:, spans:, holes: next_holes, matched: accept_ty)
+    }
+  } else if dom.congruence.modulus == 1 && !domain_has_members(dom) {
+    match int_span_from_interval(dom.interval) {
+      #none -> FastIntDirectOut(handled: false, arena:, spans:, holes:, matched: arena.never.raw),
+      sp -> {
+        empty_h: Map(int, bool) = {};
+        sp0 = if holes.len > 0 then flush_int_holes(spans, holes) else spans;
+        h0 = if holes.len > 0 then empty_h else holes;
+        matched_sp = intersect_sorted_int_spans(sp0, [sp]);
+        if matched_sp.len == 0 {
+          FastIntDirectOut(handled: true, arena:, spans: sp0, holes: h0, matched: arena.never.raw)
+        } else {
+          sp1 = if guarded then sp0 else subtract_sorted_int_span(sp0, sp);
+          ei: [int] = [];
+          dummy = IntSpan(lo: #negInf, hi: #negInf);
+          built = loop i {
+            while i < matched_sp.len;
+            initial .ar = arena;
+            initial .tys = ei;
+            s = raw_result(
+              arena_int_interval(ar, int_span_to_interval(matched_sp[i] else #outOfBounds -> dummy)),
+            );
+            ar' = s.arena;
+            tys' = tys.push(s.id);
+          };
+          u = raw_result(arena_union(built.ar, typed_ids(built.tys)));
+          FastIntDirectOut(handled: true, arena: u.arena, spans: sp1, holes: h0, matched: u.id)
+        }
+      },
+    }
+  } else { FastIntDirectOut(handled: false, arena:, spans:, holes:, matched: arena.never.raw) },
+  _ -> FastIntDirectOut(handled: false, arena:, spans:, holes:, matched: arena.never.raw),
+};
+
+/// Partition point: smallest index in [ranges] where `!(r.hi < target)`.
+///
+/// ## Params
+/// - [ranges]: Sorted disjoint [KeyRange] array.
+/// - [target]: Target IEEE `totalOrder` key.
+///
+/// ## Returns
+/// Index in `0..=ranges.len`.
+local key_range_lower_bound_hi(ranges: [KeyRange], target: int) -> int {
+  dummy = KeyRange(lo: 0, hi: 0);
+  loop {
+    initial .lo = 0;
+    initial hi = ranges.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    r = ranges[mid] else #outOfBounds -> dummy;
+    if r.hi < target {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Intersects sorted disjoint [ranges] with query ranges [query] in `$O(|query| \log n + k)$`.
+///
+/// ## Params
+/// - [ranges]: Sorted disjoint IEEE key ranges.
+/// - [query]: Query key ranges.
+///
+/// ## Returns
+/// Intersected [KeyRange] array.
+intersect_sorted_key_ranges(ranges: [KeyRange], query: [KeyRange]) -> [KeyRange] {
+  er: [KeyRange] = [];
+  dummy = KeyRange(lo: 0, hi: 0);
+  loop i {
+    while i < query.len;
+    initial .out = er;
+    q = query[i] else #outOfBounds -> dummy;
+    start = key_range_lower_bound_hi(ranges, q.lo);
+    out' = loop {
+      initial k = start;
+      initial .acc = out;
+      while k < ranges.len && (ranges[k] else #outOfBounds -> dummy).lo <= q.hi;
+      r = ranges[k] else #outOfBounds -> dummy;
+      ilo = if r.lo >= q.lo then r.lo else q.lo;
+      ihi = if r.hi <= q.hi then r.hi else q.hi;
+      acc' = if ilo <= ihi then acc.push(KeyRange(lo: ilo, hi: ihi)) else acc;
+      k' = k + 1;
+    }.acc;
+  }.out
+}
+
+/// Subtracts `[qlo, qhi]` from sorted disjoint [ranges] while preserving sort & disjointness.
+///
+/// ## Params
+/// - [ranges]: Sorted disjoint IEEE key ranges.
+/// - [qlo]: Lower key bound to remove.
+/// - [qhi]: Upper key bound to remove.
+///
+/// ## Returns
+/// Updated sorted disjoint [KeyRange] array.
+subtract_sorted_key_range(ranges: [KeyRange], qlo: int, qhi: int) -> [KeyRange] {
+  dummy = KeyRange(lo: 0, hi: 0);
+  start = key_range_lower_bound_hi(ranges, qlo);
+  if start >= ranges.len || qhi < (ranges[start] else #outOfBounds -> dummy).lo { ranges } else {
+    er: [KeyRange] = [];
+    mid_res = loop {
+      initial .k = start;
+      initial .repl = er;
+      while k < ranges.len && (ranges[k] else #outOfBounds -> dummy).lo <= qhi;
+      r = ranges[k] else #outOfBounds -> dummy;
+      r1: [KeyRange] = if r.lo < qlo then repl.push(KeyRange(lo: r.lo, hi: qlo - 1)) else repl;
+      repl' = if r.hi > qhi then r1.push(KeyRange(lo: qhi + 1, hi: r.hi)) else r1;
+      k' = k + 1;
+    };
+    ranges.slice(0, start).concat(mid_res.repl).concat(ranges.slice(mid_res.k, ranges.len))
+  }
+}

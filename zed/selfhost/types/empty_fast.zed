@@ -1,0 +1,411 @@
+//! Fast-path emptiness/subtyping checks, integer-set emptiness, non-negative integer-bound residual
+//! evaluation, and atom `PayloadExpr` goal stepping for `EmptyEngine`.
+//!
+//! Mirrors `crates/zed-types/src/empty_fast.rs` (with `PureIntCoverIndex`, `ConjFiniteness`, and `FnParamLen`
+//! in `types.empty.fast_cover`).
+
+import domains.bound.{bound_eq};
+
+import domains.congruence.{cong_top};
+
+import domains.interval.{iv_closed, iv_hi, iv_is_empty, iv_lo};
+
+import domains.product.{IntDomain, idom_is_subset_of};
+
+import types.arena_node.{TypeArena};
+
+import types.arena_repr.{clip_int_domain_ge, nonneg_int_domain};
+
+import types.dnf.{Dnf};
+
+import types.dnf.domain_parts.{diff_empty, int_domain_empty_fallback, int_domain_reduce};
+
+import types.dnf.payload_expr.{PayloadExpr, payload_root_node};
+
+import types.dnf_eval.{normalize_dnf, normalize_payload_dnf};
+
+import types.dnf_scalar.{IntSet, int_clause_empty, int_set_complement, int_set_from_domain, int_set_inter};
+
+import types.empty.goal.{
+  WorkCtx,
+  WorkStepRes,
+  goal_alloc,
+  goal_alloc_all,
+  work_push_id,
+  work_push_node,
+  work_push_val,
+};
+
+import types.empty.states.{OptionalBound, opt_memo_none};
+
+import types.error.{TypeRefusal};
+
+import types.float_domain.{float_domain_is_subset_of};
+
+import types.int_set.{IntSpan};
+
+/// Fallible boolean result returned by integer emptiness helpers.
+///
+/// ## Variants
+/// - [#ok]: Boolean answer.
+/// - [#refusal]: Structural or CRT [TypeRefusal].
+type BoolOrRefusal = #ok(bool) | #refusal(TypeRefusal);
+
+/// Fallible optional [Dnf] result returned by [int_sub_bound_dnf].
+///
+/// ## Variants
+/// - [#none]: Type has an unbounded positive integer tail (proven not bounded).
+/// - [#some]: Residual [Dnf] after subtracting `int[0..=hi]` or `int[0..]`.
+/// - [#refusal]: Structural or CRT [TypeRefusal].
+type OptDnfRes = #none | #some(Dnf) | #refusal(TypeRefusal);
+
+/// Typed optional boolean returned by fast syntactic checks.
+///
+/// ## Fields
+/// - [has]: `true` when fast check resolved the query.
+/// - [val]: Resolved boolean verdict (valid when [has] is `true`).
+struct OptBool { has: bool, val: bool }
+
+/// Decides whether an integer carrier [IntSet] denotes `$\emptyset$`.
+///
+/// ## Params
+/// - [set]: Normalized integer carrier set.
+///
+/// ## Returns
+/// [BoolOrRefusal].
+int_set_is_empty(set: IntSet) -> BoolOrRefusal = match set {
+  #pure(spans) -> #ok(spans.len == 0),
+  #general(clauses) -> {
+    res = loop i {
+      while i < clauses.len;
+      initial .acc: BoolOrRefusal = #ok(true);
+      acc' = match acc {
+        #refusal(r) -> #refusal(r),
+        #ok(empty) -> if !empty { #ok(false) } else {
+          c = clauses[i] else #outOfBounds -> int_clause_empty();
+          match diff_empty(c.pos, c.neg) { #refusal(r) -> #refusal(r), is_emp -> #ok(is_emp) }
+        },
+      };
+    }.acc;
+    res
+  },
+};
+
+/// `$O(1)` syntactic emptiness fast-path for ground and trivially inhabited nodes.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// [OptBool] with `has: true` when emptiness is immediately known.
+quick_empty_check(arena: TypeArena, ty: int) -> OptBool = match arena.nodes[ty] {
+  #outOfBounds -> OptBool(has: false, val: false),
+  #never -> OptBool(has: true, val: true),
+  #any -> OptBool(has: true, val: false),
+  #unit -> OptBool(has: true, val: false),
+  #bool -> OptBool(has: true, val: false),
+  #boolLit(_) -> OptBool(has: true, val: false),
+  #int(_) -> OptBool(has: true, val: false),
+  #rat -> OptBool(has: true, val: false),
+  #float(_) -> OptBool(has: true, val: false),
+  #utf8String -> OptBool(has: true, val: false),
+  #bytes -> OptBool(has: true, val: false),
+  #anyAtom -> OptBool(has: true, val: false),
+  #atom(_) -> OptBool(has: true, val: false),
+  #array(_, opt_len) -> {
+    has_len = match opt_len { #none -> false, _ -> true };
+    if !has_len then OptBool(has: true, val: false) else OptBool(has: false, val: false)
+  },
+  #set(_) -> OptBool(has: true, val: false),
+  #range(_, _) -> OptBool(has: true, val: false),
+  #morphism({ raw: guarantee }, _, _, _) -> if guarantee == arena.never.raw then OptBool(
+    has: true,
+    val: false,
+  ) else OptBool(has: false, val: false),
+  #record(rec) -> if rec.fields.len == 0 then OptBool(has: true, val: false) else OptBool(
+    has: false,
+    val: false,
+  ),
+  _ -> OptBool(has: false, val: false),
+};
+
+/// `$O(1)` syntactic subtyping fast-path for direct scalar and atom node pairs.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [sub]: Candidate subtype `TypeId`.
+/// - [sup]: Candidate supertype `TypeId`.
+///
+/// ## Returns
+/// [OptBool] with `has: true` when subtyping is immediately decided.
+quick_subtype_pair(arena: TypeArena, sub: int, sup: int) -> OptBool = match arena.nodes[sub] {
+  #outOfBounds -> OptBool(has: false, val: false),
+  #int(a) -> match arena.nodes[sup] {
+    #int(b) -> OptBool(has: true, val: idom_is_subset_of(a, b)),
+    _ -> OptBool(has: false, val: false),
+  },
+  #float(a) -> match arena.nodes[sup] {
+    #float(b) -> OptBool(has: true, val: float_domain_is_subset_of(a, b)),
+    _ -> OptBool(has: false, val: false),
+  },
+  #boolLit(a) -> match arena.nodes[sup] {
+    #boolLit(b) -> OptBool(has: true, val: a == b),
+    _ -> OptBool(has: false, val: false),
+  },
+  #bool -> match arena.nodes[sup] {
+    #boolLit(_) -> OptBool(has: true, val: false),
+    _ -> OptBool(has: false, val: false),
+  },
+  #atom(a) -> match arena.nodes[sup] {
+    #atom(b) -> OptBool(has: true, val: a == b),
+    #atomPayload(_, _) -> OptBool(has: true, val: false),
+    _ -> OptBool(has: false, val: false),
+  },
+  #atomPayload(_, _) -> match arena.nodes[sup] {
+    #atom(_) -> OptBool(has: true, val: false),
+    _ -> OptBool(has: false, val: false),
+  },
+  #anyAtom -> match arena.nodes[sup] {
+    #atom(_) -> OptBool(has: true, val: false),
+    #atomPayload(_, _) -> OptBool(has: true, val: false),
+    _ -> OptBool(has: false, val: false),
+  },
+  _ -> OptBool(has: false, val: false),
+};
+
+/// Scans finite interval endpoints of [doms] to find the maximum finite bound above [cutoff0].
+///
+/// ## Params
+/// - [doms]: Domains to inspect.
+/// - [cutoff0]: Starting lower threshold.
+///
+/// ## Returns
+/// Updated cutoff `>= cutoff0`.
+local max_finite_endpoint(doms: [IntDomain], cutoff0: int) -> int {
+  dummy = int_domain_empty_fallback();
+  loop i {
+    while i < doms.len;
+    initial .cutoff = cutoff0;
+    dom = doms[i] else #outOfBounds -> dummy;
+    if !iv_is_empty(dom.interval) {
+      c1 = match iv_lo(dom.interval) else #none -> #posInf {
+        #finite(v) -> if v > cutoff then v else cutoff,
+        _ -> cutoff,
+      };
+      cutoff' = match iv_hi(dom.interval) else #none -> #negInf {
+        #finite(v) -> if v > c1 then v else c1,
+        _ -> c1,
+      };
+    };
+  }.cutoff
+}
+
+/// Returns `true` iff [set] contains arbitrarily large positive integers.
+///
+/// ## Params
+/// - [set]: Normalized integer carrier set.
+///
+/// ## Returns
+/// [BoolOrRefusal].
+local has_unbounded_pos_tail(set: IntSet) -> BoolOrRefusal = match set {
+  #pure(spans) -> if spans.len == 0 { #ok(false) } else {
+    last = spans[spans.len - 1] else #outOfBounds -> IntSpan(lo: #negInf, hi: #negInf);
+    #ok(bound_eq(last.hi, #posInf))
+  },
+  #general(clauses) -> {
+    dummy = int_domain_empty_fallback();
+    ed: [IntDomain] = [];
+    loop i {
+      while i < clauses.len;
+      initial .acc: BoolOrRefusal = #ok(false);
+      acc' = match acc {
+        #refusal(r) -> #refusal(r),
+        #ok(has_tail) -> if has_tail { #ok(true) } else {
+          c = clauses[i] else #outOfBounds -> int_clause_empty();
+          cut1 = max_finite_endpoint(c.pos, 0);
+          cutoff = max_finite_endpoint(c.neg, cut1);
+          start = cutoff + 1;
+          clipped = loop j {
+            while j < c.pos.len;
+            initial .out = ed;
+            p = c.pos[j] else #outOfBounds -> dummy;
+            out' = match clip_int_domain_ge(p, start) { #none -> out, cd -> out.push(cd) };
+          }.out;
+          if clipped.len == 0 { #ok(false) } else {
+            match diff_empty(clipped, c.neg) { #refusal(r) -> #refusal(r), is_emp -> #ok(!is_emp) }
+          }
+        },
+      };
+    }.acc
+  },
+};
+
+/// Computes the residual DNF for `ty \ int[0..=hi]` (when `hi.has == true`) or checks whether `ty` lies
+/// inside `int[0..<k]` for some finite `k` (when `hi.has == false`, returning `#none` immediately on an
+/// unbounded positive tail).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Candidate index `TypeId`.
+/// - [hi]: Optional finite inclusive upper bound.
+///
+/// ## Returns
+/// [OptDnfRes].
+int_sub_bound_dnf(arena: TypeArena, ty: int, hi: OptionalBound) -> OptDnfRes = match normalize_dnf(
+  arena,
+  ty,
+) {
+  #refusal(r) -> #refusal(r),
+  #ok(dnf) -> {
+    ei: [int] = [];
+    dom_res: #none | #some(IntDomain) | #refusal(TypeRefusal) = if hi.has {
+      iv = iv_closed(#finite(0), #finite(hi.val));
+      d = match int_domain_reduce(iv, cong_top(), false, ei) { #empty -> nonneg_int_domain(), red -> red };
+      #some(d)
+    } else {
+      match has_unbounded_pos_tail(dnf.int_set) {
+        #refusal(r) -> #refusal(r),
+        #ok(tail) -> if tail then #none else #some(nonneg_int_domain()),
+      }
+    };
+    match dom_res {
+      #none -> #none,
+      #refusal(r) -> #refusal(r),
+      #some(bound_dom) -> match int_set_complement(int_set_from_domain(bound_dom)) {
+        #refusal(r) -> #refusal(r),
+        #ok(neg_bound) -> match int_set_inter(dnf.int_set, neg_bound) {
+          #refusal(r) -> #refusal(r),
+          #ok(next_int) -> #some(dnf with { int_set = next_int }),
+        },
+      },
+    }
+  },
+};
+
+/// Collects a pure union of `#pos(ty)` leaves beneath a negated [PayloadExpr] node.
+///
+/// ## Params
+/// - [expr]: Enclosing payload formula pool.
+/// - [root]: Starting node index inside `expr.nodes`.
+/// - [neg0]: Initial negative `TypeId` accumulator.
+///
+/// ## Returns
+/// `#some(neg)` on success, or `#none` if any non-`#pos`/`#or` node appears.
+local collect_neg_pos_union(expr: PayloadExpr, root: int, neg0: [int]) -> #none | #some([int]) {
+  ei: [int] = [];
+  res = loop {
+    initial stack = [root];
+    initial .neg = neg0;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (rest, cur) = stack.pop() else #empty -> (ei, 0);
+    match expr.nodes[cur] else #outOfBounds -> #empty {
+      #pos(ty) -> {
+        stack' = rest;
+        neg' = neg.push(ty);
+      },
+      #or(sub) -> {
+        stack' = rest.concat(sub);
+      },
+      _ -> {
+        stack' = rest;
+        ok' = false;
+      },
+    };
+  };
+  if res.ok then #some(res.neg) else #none
+}
+
+/// Attempts to split a `#and(items)` [PayloadExpr] directly into `(pos, neg)` `TypeId` lists for coinductive
+/// `#conjDiff` dispatch.
+///
+/// ## Params
+/// - [expr]: Enclosing payload formula pool.
+/// - [items]: Top-level conjunction child node indices.
+///
+/// ## Returns
+/// `#some((pos, neg))` when purely conjunctive, or `#none` otherwise.
+local try_split_payload_conj(expr: PayloadExpr, items: [int]) -> #none | #some(([int], [int])) {
+  ei: [int] = [];
+  res = loop {
+    initial work = items;
+    initial .pos = ei;
+    initial .neg = ei;
+    initial .ok = true;
+    while ok && work.len > 0;
+    (rest, cur) = work.pop() else #empty -> (ei, 0);
+    match expr.nodes[cur] else #outOfBounds -> #empty {
+      #pos(ty) -> {
+        work' = rest;
+        pos' = pos.push(ty);
+      },
+      #and(sub) -> {
+        work' = rest.concat(sub);
+      },
+      #not(inner) -> match collect_neg_pos_union(expr, inner, neg) {
+        #none -> {
+          work' = rest;
+          ok' = false;
+        },
+        #some(next_neg) -> {
+          work' = rest;
+          neg' = next_neg;
+        },
+      },
+      _ -> {
+        work' = rest;
+        ok' = false;
+      },
+    };
+  };
+  if res.ok then #some((res.pos, res.neg)) else #none
+}
+
+/// Dispatches an atom [PayloadExpr] through coinductive `#emptyType`, `#subtype`, and `#conjDiff` goals so
+/// directly nested recursive atoms (`#a(Mu)`) never bypass the coinductive hypothesis stack.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [expr]: Atom payload formula.
+/// - [ctx]: Current worklist context.
+///
+/// ## Returns
+/// [WorkStepRes].
+step_payload_goal(arena: TypeArena, expr: PayloadExpr, ctx: WorkCtx) -> WorkStepRes = match payload_root_node(
+  expr,
+) {
+  #empty -> #ok(work_push_val(ctx, true)),
+  #any -> #ok(work_push_val(ctx, false)),
+  #pos(ty) -> #ok(work_push_node(ctx, #emptyType(ty))),
+  #not(inner_idx) -> match expr.nodes[inner_idx] else #outOfBounds -> #empty {
+    #pos(ty) -> #ok(work_push_node(ctx, #subtype((arena.any.raw, ty)))),
+    _ -> match normalize_payload_dnf(arena, expr) {
+      #refusal(r) -> #refusal(r),
+      #ok(dnf) -> #ok(work_push_node(ctx, #dnf(dnf))),
+    },
+  },
+  #or(items) -> {
+    ei: [int] = [];
+    // Allocate each child payload goal in reverse order for LIFO `#all` execution.
+    built = loop i {
+      while i < items.len;
+      initial .pool = ctx.pool;
+      initial .pending = ei;
+      cid = items[items.len - 1 - i] else #outOfBounds -> 0;
+      sub_expr = PayloadExpr(nodes: expr.nodes, root: cid);
+      g = goal_alloc(pool, #payload(sub_expr));
+      pool' = g.pool;
+      pending' = pending.push(g.id);
+    };
+    ga = goal_alloc_all(built.pool, built.pending, opt_memo_none());
+    #ok(work_push_id(ctx with { pool = ga.pool }, ga.id))
+  },
+  #and(items) -> match try_split_payload_conj(expr, items) {
+    #some(pair) -> #ok(work_push_node(ctx, #conjDiff(pair))),
+    #none -> match normalize_payload_dnf(arena, expr) {
+      #refusal(r) -> #refusal(r),
+      #ok(dnf) -> #ok(work_push_node(ctx, #dnf(dnf))),
+    },
+  },
+};

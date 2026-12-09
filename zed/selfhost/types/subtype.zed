@@ -1,0 +1,338 @@
+//! Semantic subtyping (`sub <: sup ⇔ is_empty(sub ∖ sup)`), equivalence, and disjointness built on the
+//! emptiness engine.
+//!
+//! [SubtypeChecker] keeps one [EmptyEngine] so memo tables persist across queries on the same arena. The
+//! one-shot functions build a fresh checker per call. The `arena_*` functions mirror the `TypeArena`
+//! convenience methods.
+//!
+//! Mirrors `crates/zed-types/src/subtype.rs`.
+//!
+//! ## Example
+//! ```zed pseudo
+//! import types.subtype.{is_subtype, is_disjoint, is_equiv};
+//! ```
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{carrier_mask_intersects};
+
+import types.dnf.indices.{solver_capacity, arena_has_invalid_mu};
+
+import types.empty.{
+  BoolRes,
+  EmptyEngine,
+  EngineRes,
+  empty_engine_new,
+  engine_arena,
+  engine_is_conj_diff_empty,
+  engine_is_empty,
+  engine_is_subtype,
+  is_empty,
+};
+
+import types.error.{TypeRefusal};
+
+/// Reusable memoized subtyping checker over one arena.
+///
+/// Sound, reflexive (`is_subtype(t, t)` is `#ok(true)`), and independent of query order on the decidable
+/// fragment; returns a [TypeRefusal] where the engine would need superlinear work.
+///
+/// ## Fields
+/// - [engine]: Emptiness engine holding the memo tables.
+struct SubtypeChecker { engine: EmptyEngine }
+
+/// Answer of one checker query together with the updated checker.
+///
+/// ## Fields
+/// - [checker]: Checker after the query.
+/// - [ans]: Query answer.
+struct CheckOut { checker: SubtypeChecker, ans: bool }
+
+/// Result of one checker query.
+///
+/// ## Variants
+/// - [#ok]: Answer and updated checker.
+/// - [#refusal]: Structured refusal.
+type CheckRes = #ok(CheckOut) | #refusal(TypeRefusal);
+
+/// Creates a checker for [arena].
+///
+/// ## Params
+/// - [arena]: Type arena.
+///
+/// ## Returns
+/// Fresh [SubtypeChecker].
+///
+/// ## Example
+/// ```zed pseudo
+/// import types.subtype.{checker_new};
+/// ```
+checker_new(arena: TypeArena) -> SubtypeChecker = SubtypeChecker(engine: empty_engine_new(arena));
+
+/// Returns the checker's arena.
+///
+/// ## Params
+/// - [ck]: Checker.
+///
+/// ## Returns
+/// The [TypeArena] the checker was created for.
+checker_arena(ck: SubtypeChecker) -> TypeArena = engine_arena(ck.engine);
+
+/// Decides `ty = never`.
+///
+/// ## Params
+/// - [ck]: Checker.
+/// - [ty]: `TypeId` to test.
+///
+/// ## Returns
+/// [CheckRes] with `ans: true` when [ty] is empty.
+///
+/// ## Fails
+/// - Any engine refusal.
+checker_is_empty(ck: SubtypeChecker, ty: int) -> CheckRes = lift(engine_is_empty(ck.engine, ty), false);
+
+/// Decides that [ty] has at least one value (`!is_empty(ty)`).
+///
+/// ## Params
+/// - [ck]: Checker.
+/// - [ty]: `TypeId` to test.
+///
+/// ## Returns
+/// [CheckRes] with `ans: true` when [ty] is inhabited.
+///
+/// ## Fails
+/// - Any engine refusal.
+checker_is_inhabited(ck: SubtypeChecker, ty: int) -> CheckRes = lift(engine_is_empty(ck.engine, ty), true);
+
+/// Decides `sub <: sup`.
+///
+/// ## Params
+/// - [ck]: Checker.
+/// - [sub]: Candidate subtype.
+/// - [sup]: Candidate supertype.
+///
+/// ## Returns
+/// [CheckRes] with `ans: true` when [sub] is a subtype of [sup].
+///
+/// ## Fails
+/// - Any engine refusal.
+checker_is_subtype(ck: SubtypeChecker, sub: int, sup: int) -> CheckRes = lift(
+  engine_is_subtype(ck.engine, sub, sup),
+  false,
+);
+
+/// Decides `a ≡ b` (`a <: b` and `b <: a`).
+///
+/// ## Params
+/// - [ck]: Checker.
+/// - [a]: First type.
+/// - [b]: Second type.
+///
+/// ## Returns
+/// [CheckRes] with `ans: true` when both inclusions hold.
+///
+/// ## Fails
+/// - Arena capacity overflow or any engine refusal.
+checker_is_equiv(ck: SubtypeChecker, a: int, b: int) -> CheckRes {
+  arena = checker_arena(ck);
+  match solver_capacity(arena) {
+    #refusal(r) -> #refusal(r),
+    _ -> if a == b && !arena_has_invalid_mu(arena, a) {
+      // Reflexivity needs no engine run unless `a` is an ill-formed `mu`.
+      #ok(CheckOut(checker: ck, ans: true))
+    } else {
+      match checker_is_subtype(ck, a, b) {
+        #ok(o) -> if o.ans then checker_is_subtype(o.checker, b, a) else #ok(o),
+        #refusal(r) -> #refusal(r),
+      }
+    },
+  }
+}
+
+/// Decides `a & b = never`.
+///
+/// ## Params
+/// - [ck]: Checker.
+/// - [a]: First type.
+/// - [b]: Second type.
+///
+/// ## Returns
+/// [CheckRes] with `ans: true` when [a] and [b] share no value.
+///
+/// ## Fails
+/// - Arena capacity overflow or any engine refusal.
+checker_is_disjoint(ck: SubtypeChecker, a: int, b: int) -> CheckRes {
+  arena = checker_arena(ck);
+  match solver_capacity(arena) {
+    #refusal(r) -> #refusal(r),
+    _ -> {
+      // The carrier fast path only applies when neither side is an ill-formed `mu`.
+      valid = !arena_has_invalid_mu(arena, a) && !arena_has_invalid_mu(arena, b);
+      trivial = a == arena.never.raw
+        || b == arena.never.raw
+        || !carrier_mask_intersects(
+          arena_carriers(arena, TypeId(raw: a)),
+          arena_carriers(arena, TypeId(raw: b)),
+        );
+      if valid && trivial { #ok(CheckOut(checker: ck, ans: true)) } else {
+        ei: [int] = [];
+        lift(engine_is_conj_diff_empty(ck.engine, [a, b], ei), false)
+      }
+    },
+  }
+}
+
+/// One-shot `sub <: sup`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [sub]: Candidate subtype.
+/// - [sup]: Candidate supertype.
+///
+/// ## Returns
+/// `#ok(true)` when [sub] is a subtype of [sup].
+///
+/// ## Fails
+/// - Any engine refusal.
+///
+/// ## Example
+/// ```zed pseudo
+/// import types.subtype.{is_subtype};
+/// ```
+is_subtype(arena: TypeArena, sub: int, sup: int) -> BoolRes = answer(
+  checker_is_subtype(checker_new(arena), sub, sup),
+);
+
+/// One-shot `a ≡ b`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [a]: First type.
+/// - [b]: Second type.
+///
+/// ## Returns
+/// `#ok(true)` when [a] and [b] are equivalent.
+///
+/// ## Fails
+/// - Arena capacity overflow or any engine refusal.
+is_equiv(arena: TypeArena, a: int, b: int) -> BoolRes = answer(checker_is_equiv(checker_new(arena), a, b));
+
+/// One-shot `a & b = never`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [a]: First type.
+/// - [b]: Second type.
+///
+/// ## Returns
+/// `#ok(true)` when [a] and [b] are disjoint.
+///
+/// ## Fails
+/// - Arena capacity overflow or any engine refusal.
+is_disjoint(arena: TypeArena, a: int, b: int) -> BoolRes = answer(
+  checker_is_disjoint(checker_new(arena), a, b),
+);
+
+/// One-shot `!is_empty(ty)`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: `TypeId` to test.
+///
+/// ## Returns
+/// `#ok(true)` when [ty] has a value.
+///
+/// ## Fails
+/// - Any engine refusal.
+is_inhabited(arena: TypeArena, ty: int) -> BoolRes = answer(checker_is_inhabited(checker_new(arena), ty));
+
+/// `TypeArena::try_is_subtype`: same as [is_subtype].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [sub]: Candidate subtype.
+/// - [sup]: Candidate supertype.
+///
+/// ## Returns
+/// `#ok(true)` when [sub] is a subtype of [sup].
+///
+/// ## Fails
+/// - Any engine refusal.
+arena_try_is_subtype(arena: TypeArena, sub: int, sup: int) -> BoolRes = is_subtype(arena, sub, sup);
+
+/// `TypeArena::try_is_empty`: one-shot emptiness test.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: `TypeId` to test.
+///
+/// ## Returns
+/// `#ok(true)` when [ty] is empty.
+///
+/// ## Fails
+/// - Any engine refusal.
+arena_try_is_empty(arena: TypeArena, ty: int) -> BoolRes = is_empty(arena, ty);
+
+/// `TypeArena::try_is_equiv`: same as [is_equiv].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [a]: First type.
+/// - [b]: Second type.
+///
+/// ## Returns
+/// `#ok(true)` when [a] and [b] are equivalent.
+///
+/// ## Fails
+/// - Arena capacity overflow or any engine refusal.
+arena_try_is_equiv(arena: TypeArena, a: int, b: int) -> BoolRes = is_equiv(arena, a, b);
+
+/// `TypeArena::try_is_disjoint`: same as [is_disjoint].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [a]: First type.
+/// - [b]: Second type.
+///
+/// ## Returns
+/// `#ok(true)` when [a] and [b] are disjoint.
+///
+/// ## Fails
+/// - Arena capacity overflow or any engine refusal.
+arena_try_is_disjoint(arena: TypeArena, a: int, b: int) -> BoolRes = is_disjoint(arena, a, b);
+
+/// `TypeArena::is_subtype`: `sub <: sup`, with a refusal read as `false`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [sub]: Candidate subtype.
+/// - [sup]: Candidate supertype.
+///
+/// ## Returns
+/// `true` only when the engine proves the inclusion.
+arena_is_subtype(arena: TypeArena, sub: int, sup: int) -> bool = match is_subtype(arena, sub, sup) {
+  #ok(v) -> v,
+  #refusal(_) -> false,
+};
+
+/// Wraps an engine result as a checker result, optionally negating the answer.
+///
+/// ## Params
+/// - [r]: Engine result.
+/// - [negate]: `true` to return `!ans` (used by `is_inhabited`).
+///
+/// ## Returns
+/// [CheckRes] holding the updated engine.
+local lift(r: EngineRes, negate: bool) -> CheckRes = match r {
+  #ok(o) -> #ok(CheckOut(checker: SubtypeChecker(engine: o.engine), ans: if negate then !o.ans else o.ans)),
+  #refusal(x) -> #refusal(x),
+};
+
+/// Drops the checker from a checker result.
+///
+/// ## Params
+/// - [r]: Checker result.
+///
+/// ## Returns
+/// The bare answer or refusal.
+local answer(r: CheckRes) -> BoolRes = match r { #ok(o) -> #ok(o.ans), #refusal(x) -> #refusal(x) };

@@ -1,0 +1,483 @@
+//! Closed `$O(n \log n)$` exact integer Boolean algebra ([IntSet], [IntClause]) with output-sensitive sorted
+//! interval sweep intersection.
+//!
+//! Mirrors `IntSet`, `IntClause`, and `meet_domain_lists_sweep` from `crates/zed-types/src/dnf_scalar.rs`
+//! (re-exporting [types.dnf.scalar_float.FloatSet] via `scalar_float.zed`).
+
+import domains.bound.{Bound, bound_le};
+
+import domains.congruence.{cong_top};
+
+import domains.core_num.{default_crt_max_bits};
+
+import domains.interval.{iv_hi, iv_is_empty, iv_lo};
+
+import domains.product.{IntDomain, idom_top};
+
+import types.arena_repr.{is_int_top};
+
+import types.dnf.domain_parts.{
+  domain_has_members,
+  domain_members,
+  int_domain_empty_fallback,
+  int_domain_meet,
+  int_domain_reduce,
+};
+
+import types.dnf.scalar_float.{intersect_int_spans, negate_int_spans};
+
+import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
+
+import types.int_set.{IntSpan, int_span_from_interval, int_span_to_interval, merge_int_spans};
+
+/// A single factored integer clause `$(\bigcup \text{pos}) \setminus (\bigcup \text{neg})$`.
+///
+/// ## Fields
+/// - [pos]: Positive [IntDomain]s (unioned).
+/// - [neg]: Negative [IntDomain]s (unioned then subtracted).
+struct IntClause { pos: [IntDomain], neg: [IntDomain] }
+
+/// Closed exact representation of an integer carrier subset.
+///
+/// ## Variants
+/// - [#pure]: Pure intervals and finite sets (closed under `|`, `&`, `!` in `$O(n \log n)$`).
+/// - [#general]: Disjunction of factored [IntClause]s involving congruences.
+type IntSet = #pure([IntSpan]) | #general([IntClause]);
+
+/// Fallible result of an [IntSet] operation that may refuse exponential cross-products or CRT overflow.
+///
+/// ## Variants
+/// - [#ok]: Resulting [IntSet].
+/// - [#refusal]: Structural or CRT [TypeRefusal].
+type IntSetRes = #ok(IntSet) | #refusal(TypeRefusal);
+
+/// Fallible result of [meet_domain_lists_sweep].
+///
+/// ## Variants
+/// - [#ok]: Intersected [IntDomain] array.
+/// - [#refusal]: CRT [TypeRefusal].
+type DomListRes = #ok([IntDomain]) | #refusal(TypeRefusal);
+
+/// Fallback empty [IntClause].
+///
+/// ## Returns
+/// [IntClause] with empty `pos` and `neg`.
+int_clause_empty() -> IntClause {
+  ed: [IntDomain] = [];
+  IntClause(pos: ed, neg: ed)
+}
+
+/// Empty integer set `$\emptyset$`.
+///
+/// ## Returns
+/// `#pure([])`.
+int_set_empty() -> IntSet {
+  es: [IntSpan] = [];
+  #pure(es)
+}
+
+/// Full integer set `$\mathbb{Z}$`.
+///
+/// ## Returns
+/// `#pure([IntSpan(lo: #negInf, hi: #posInf)])`.
+int_set_full() -> IntSet = #pure([IntSpan(lo: #negInf, hi: #posInf)]);
+
+/// Converts a single [IntDomain] into a canonical [IntSet].
+///
+/// ## Params
+/// - [dom]: Canonical integer domain.
+///
+/// ## Returns
+/// Pure span list when congruence is trivial, or a single general [IntClause].
+int_set_from_domain(dom: IntDomain) -> IntSet = if domain_has_members(dom) {
+  es: [IntSpan] = [];
+  raw = loop i {
+    while i < domain_members(dom).len;
+    initial .acc = es;
+    x = domain_members(dom)[i] else #outOfBounds -> 0;
+    acc' = acc.push(IntSpan(lo: #finite(x), hi: #finite(x)));
+  }.acc;
+  #pure(merge_int_spans(raw))
+} else if dom.congruence.modulus == 1 {
+  match int_span_from_interval(dom.interval) { #none -> int_set_empty(), sp -> #pure([sp]) }
+} else {
+  ed: [IntDomain] = [];
+  #general([IntClause(pos: [dom], neg: ed)])
+};
+
+/// Returns `true` when [s] is syntactically empty.
+///
+/// ## Params
+/// - [s]: Integer set.
+///
+/// ## Returns
+/// `true` iff empty span list or empty clause list.
+int_set_is_syntactically_empty(s: IntSet) -> bool = match s {
+  #pure(spans) -> spans.len == 0,
+  #general(clauses) -> clauses.len == 0,
+};
+
+/// Converts an [IntSet] into its general [IntClause] representation.
+///
+/// ## Params
+/// - [s]: Integer set.
+///
+/// ## Returns
+/// Equivalent array of [IntClause]s.
+local int_set_into_clauses(s: IntSet) -> [IntClause] = match s {
+  #pure(spans) -> {
+    ed: [IntDomain] = [];
+    ef: [int] = [];
+    dummy = IntSpan(lo: #negInf, hi: #negInf);
+    pos = loop i {
+      while i < spans.len;
+      initial .acc = ed;
+      sp = spans[i] else #outOfBounds -> dummy;
+      acc' = match int_domain_reduce(int_span_to_interval(sp), cong_top(), false, ef) {
+        #empty -> acc,
+        dom -> acc.push(dom),
+      };
+    }.acc;
+    ec: [IntClause] = [];
+    if pos.len == 0 then ec else [IntClause(pos:, neg: ed)]
+  },
+  #general(clauses) -> clauses,
+};
+
+/// Merges [src] clauses into [dst], coalescing negation-free single clauses.
+///
+/// ## Params
+/// - [dst]: Existing clause list.
+/// - [src]: Incoming clause list.
+///
+/// ## Returns
+/// Merged clause list.
+local merge_into_clauses(dst: [IntClause], src: [IntClause]) -> [IntClause] = if dst.len == 1
+  && src.len == 1 {
+  c0 = dst[0] else #outOfBounds -> int_clause_empty();
+  c1 = src[0] else #outOfBounds -> int_clause_empty();
+  if c0.neg.len == 0 && c1.neg.len == 0 { [IntClause(pos: c0.pos.concat(c1.pos), neg: c0.neg)] } else {
+    dst.concat(src)
+  }
+} else { dst.concat(src) };
+
+/// Exact `$O(n \log n)$` union of a list of [IntSet]s (merging pure spans once at the end).
+///
+/// ## Params
+/// - [items]: Array of [IntSet]s to union.
+///
+/// ## Returns
+/// Canonical union [IntSet].
+int_set_union_many(items: [IntSet]) -> IntSet {
+  es: [IntSpan] = [];
+  ec: [IntClause] = [];
+  res = loop i {
+    while i < items.len;
+    initial .pure_spans = es;
+    initial .has_gen = false;
+    initial .gen = ec;
+    item = items[i] else #outOfBounds -> #pure(es);
+    if has_gen {
+      gen' = merge_into_clauses(gen, int_set_into_clauses(item));
+    } else {
+      match item {
+        #pure(spans) -> {
+          pure_spans' = pure_spans.concat(spans);
+        },
+        #general(g) -> {
+          merged_p = merge_int_spans(pure_spans);
+          base = int_set_into_clauses(#pure(merged_p));
+          pure_spans' = es;
+          has_gen' = true;
+          gen' = merge_into_clauses(base, g);
+        },
+      };
+    };
+  };
+  if res.has_gen then #general(res.gen) else #pure(merge_int_spans(res.pure_spans))
+}
+
+/// Exact union `a | b`.
+///
+/// ## Params
+/// - [a]: Left integer set.
+/// - [b]: Right integer set.
+///
+/// ## Returns
+/// Canonical union [IntSet].
+int_set_union(a: IntSet, b: IntSet) -> IntSet = int_set_union_many([a, b]);
+
+/// Merges two sorted runs of [IntDomain]s by ascending interval lower bound.
+///
+/// ## Params
+/// - [src]: Source domain array.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+/// - [dst]: Output buffer.
+///
+/// ## Returns
+/// Extended output buffer.
+local merge_dom_by_lo_run(src: [IntDomain], lo: int, mid: int, hi: int, dst: [IntDomain]) -> [IntDomain] {
+  dummy = int_domain_empty_fallback();
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = dst;
+    while i < mid || j < hi;
+    if i >= mid {
+      out' = out.push(src[j] else #outOfBounds -> dummy);
+      j' = j + 1;
+    } else if j >= hi {
+      out' = out.push(src[i] else #outOfBounds -> dummy);
+      i' = i + 1;
+    } else {
+      a = src[i] else #outOfBounds -> dummy;
+      b = src[j] else #outOfBounds -> dummy;
+      if bound_le(iv_lo(a.interval) else #none -> #posInf, iv_lo(b.interval) else #none -> #posInf) {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Filters non-empty domains and sorts them by ascending interval lower bound in `$O(n \log n)$`.
+///
+/// ## Params
+/// - [xs]: Unsorted domain array.
+///
+/// ## Returns
+/// Non-empty [IntDomain]s sorted by `interval.lo`.
+local sort_nonempty_by_lo(xs: [IntDomain]) -> [IntDomain] {
+  ed: [IntDomain] = [];
+  dummy = int_domain_empty_fallback();
+  kept = loop i {
+    while i < xs.len;
+    initial .acc = ed;
+    d = xs[i] else #outOfBounds -> dummy;
+    acc' = if iv_is_empty(d.interval) then acc else acc.push(d);
+  }.acc;
+  if kept.len <= 1 { kept } else {
+    n = kept.len;
+    loop {
+      initial width = 1;
+      initial .cur = kept;
+      while width < n;
+      next_arr = loop {
+        initial lo = 0;
+        initial .buf = ed;
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        buf' = merge_dom_by_lo_run(cur, lo, mid, hi, buf);
+        lo' = hi;
+      }.buf;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Retains only active domains in [active] whose `interval.hi >= lo`.
+///
+/// ## Params
+/// - [active]: Current active domain list.
+/// - [lo]: Current sweep-line lower bound.
+///
+/// ## Returns
+/// Filtered active list.
+local retain_active_ge(active: [IntDomain], lo: Bound) -> [IntDomain] {
+  ed: [IntDomain] = [];
+  dummy = int_domain_empty_fallback();
+  loop i {
+    while i < active.len;
+    initial .acc = ed;
+    d = active[i] else #outOfBounds -> dummy;
+    acc' = if bound_le(lo, iv_hi(d.interval) else #none -> #negInf) then acc.push(d) else acc;
+  }.acc
+}
+
+/// Meets one domain [d] against every active domain in [peers], appending hits onto [out].
+///
+/// ## Params
+/// - [d]: Newly entering sweep-line domain.
+/// - [peers]: Active overlapping domains from the opposite side.
+/// - [out]: Accumulated intersection results.
+///
+/// ## Returns
+/// [DomListRes] (`#ok(out)` or `#refusal(TypeRefusal)`).
+local meet_one_with_peers(d: IntDomain, peers: [IntDomain], out: [IntDomain]) -> DomListRes {
+  dummy = int_domain_empty_fallback();
+  res = loop i {
+    while i < peers.len;
+    initial .acc: DomListRes = #ok(out);
+    acc' = match acc {
+      #refusal(r) -> #refusal(r),
+      #ok(cur) -> {
+        p = peers[i] else #outOfBounds -> dummy;
+        match int_domain_meet(d, p, default_crt_max_bits()) {
+          #refusal(r) -> #refusal(r),
+          #empty -> #ok(cur),
+          m -> #ok(cur.push(m)),
+        }
+      },
+    };
+  }.acc;
+  res
+}
+
+/// Output-sensitive sorted interval sweep intersecting two [IntDomain] lists in
+/// `$O((|a|+|b|)\log(|a|+|b|) + K)$`.
+///
+/// ## Params
+/// - [a]: Left domain list.
+/// - [b]: Right domain list.
+///
+/// ## Returns
+/// [DomListRes] with all non-empty pairwise meets.
+local meet_domain_lists_sweep(a: [IntDomain], b: [IntDomain]) -> DomListRes {
+  ed: [IntDomain] = [];
+  dummy = int_domain_empty_fallback();
+  if a.len <= 1 || b.len <= 1 {
+    loop i {
+      while i < a.len;
+      initial .acc: DomListRes = #ok(ed);
+      acc' = match acc {
+        #refusal(r) -> #refusal(r),
+        #ok(cur) -> meet_one_with_peers(a[i] else #outOfBounds -> dummy, b, cur),
+      };
+    }.acc
+  } else {
+    a_ord = sort_nonempty_by_lo(a);
+    b_ord = sort_nonempty_by_lo(b);
+    res = loop {
+      initial i = 0;
+      initial j = 0;
+      initial active_a = ed;
+      initial active_b = ed;
+      initial .acc: DomListRes = #ok(ed);
+      while (i < a_ord.len || j < b_ord.len) && match acc { #ok(_) -> true, #refusal(_) -> false };
+      cur_out = match acc { #ok(o) -> o, #refusal(_) -> ed };
+      take_a = if i < a_ord.len && j < b_ord.len {
+        pa0 = a_ord[i] else #outOfBounds -> dummy;
+        pb0 = b_ord[j] else #outOfBounds -> dummy;
+        bound_le(iv_lo(pa0.interval) else #none -> #posInf, iv_lo(pb0.interval) else #none -> #posInf)
+      } else { i < a_ord.len };
+      if take_a {
+        pa = a_ord[i] else #outOfBounds -> dummy;
+        i' = i + 1;
+        nb = retain_active_ge(active_b, iv_lo(pa.interval) else #none -> #posInf);
+        active_b' = nb;
+        acc' = meet_one_with_peers(pa, nb, cur_out);
+        active_a' = active_a.push(pa);
+      } else {
+        pb = b_ord[j] else #outOfBounds -> dummy;
+        j' = j + 1;
+        na = retain_active_ge(active_a, iv_lo(pb.interval) else #none -> #posInf);
+        active_a' = na;
+        acc' = meet_one_with_peers(pb, na, cur_out);
+        active_b' = active_b.push(pb);
+      };
+    };
+    res.acc
+  }
+}
+
+/// Intersects two general [IntClause] lists, refusing multi-clause cross-products.
+///
+/// ## Params
+/// - [a]: Left clauses.
+/// - [b]: Right clauses.
+///
+/// ## Returns
+/// [IntSetRes].
+local intersect_int_clauses(a: [IntClause], b: [IntClause]) -> IntSetRes = if a.len > 1 && b.len > 1 {
+  #refusal(
+    refusal_compound_dnf_cross_product(
+      "intersecting multi-clause integer congruence formulas would expand exponentially",
+    ),
+  )
+} else {
+  ec: [IntClause] = [];
+  dummy_dom = int_domain_empty_fallback();
+  res = loop i {
+    while i < a.len;
+    initial .acc: #ok([IntClause]) | #refusal(TypeRefusal) = #ok(ec);
+    ca = a[i] else #outOfBounds -> int_clause_empty();
+    acc' = loop j {
+      while j < b.len;
+      initial .inner = acc;
+      inner' = match inner {
+        #refusal(r) -> #refusal(r),
+        #ok(cur) -> {
+          cb = b[j] else #outOfBounds -> int_clause_empty();
+          pos_res: DomListRes = if cb.pos.len == 1 && is_int_top(cb.pos[0] else #outOfBounds -> dummy_dom) {
+            #ok(ca.pos)
+          } else if ca.pos.len == 1 && is_int_top(ca.pos[0] else #outOfBounds -> dummy_dom) {
+            #ok(cb.pos)
+          } else { meet_domain_lists_sweep(ca.pos, cb.pos) };
+          match pos_res {
+            #refusal(r) -> #refusal(r),
+            #ok(pos) -> if pos.len == 0 { #ok(cur) } else {
+              #ok(cur.push(IntClause(pos:, neg: ca.neg.concat(cb.neg))))
+            },
+          }
+        },
+      };
+    }.inner;
+  }.acc;
+  match res { #refusal(r) -> #refusal(r), #ok(out) -> #ok(#general(out)) }
+};
+
+/// Exact intersection `a & b` of two [IntSet]s.
+///
+/// ## Params
+/// - [a]: Left integer set.
+/// - [b]: Right integer set.
+///
+/// ## Returns
+/// [IntSetRes].
+int_set_inter(a: IntSet, b: IntSet) -> IntSetRes = match a {
+  #pure(sa) -> match b {
+    #pure(sb) -> #ok(#pure(intersect_int_spans(sa, sb))),
+    _ -> intersect_int_clauses(int_set_into_clauses(a), int_set_into_clauses(b)),
+  },
+  _ -> intersect_int_clauses(int_set_into_clauses(a), int_set_into_clauses(b)),
+};
+
+/// Exact complement `$\mathbb{Z} \setminus s$` of an [IntSet].
+///
+/// ## Params
+/// - [s]: Integer set to complement.
+///
+/// ## Returns
+/// [IntSetRes].
+int_set_complement(s: IntSet) -> IntSetRes = match s {
+  #pure(spans) -> #ok(#pure(negate_int_spans(spans))),
+  #general(clauses) -> if clauses.len == 1
+    && (clauses[0] else #outOfBounds -> int_clause_empty()).neg.len == 0 {
+    c0 = clauses[0] else #outOfBounds -> int_clause_empty();
+    #ok(#general([IntClause(pos: [idom_top()], neg: c0.pos)]))
+  } else {
+    ed: [IntDomain] = [];
+    loop i {
+      while i < clauses.len;
+      initial .acc: IntSetRes = #ok(int_set_full());
+      acc' = match acc {
+        #refusal(r) -> #refusal(r),
+        #ok(cur) -> {
+          c = clauses[i] else #outOfBounds -> int_clause_empty();
+          b0: IntSet = #general([IntClause(pos: [idom_top()], neg: c.pos)]);
+          branch = if c.neg.len > 0 { int_set_union(b0, #general([IntClause(pos: c.neg, neg: ed)])) } else {
+            b0
+          };
+          int_set_inter(cur, branch)
+        },
+      };
+    }.acc
+  },
+};

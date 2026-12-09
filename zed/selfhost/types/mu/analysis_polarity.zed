@@ -1,0 +1,232 @@
+//! Iterative negative-occurrence polarity and `.fold` eligibility traversals for recursive `mu`-types and
+//! mutually recursive SCCs.
+//!
+//! Mirrors `has_neg_occ_from_stack`, `is_fold_eligible_from_stack`, and `reaches_bound_var` from
+//! `crates/zed-types/src/mu_analysis.rs` (`design/03-04 §4.6`, `design/04-01 §5.3`).
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_mu_free_depth};
+
+import types.coll_rules.{is_finite_type};
+
+import types.dnf.indices.{arena_mu_group_member, raw_ids};
+
+import types.mu.group_carriers.{push_all_children};
+
+/// Pushes `(items[k], tag)` onto [stack] for every element in [items].
+///
+/// ## Params
+/// - [items]: Array of child `TypeId`s.
+/// - [tag]: Binder depth or strict-positivity count attached to each child.
+/// - [stack]: Iterative DFS worklist.
+///
+/// ## Returns
+/// Extended worklist.
+local push_tagged_slice(items: [int], tag: int, stack: [(int, int)]) -> [(int, int)] = loop i {
+  while i < items.len;
+  initial .acc = stack;
+  acc' = acc.push((items[i] else #outOfBounds -> 0, tag));
+}.acc;
+
+/// Expands one non-group arena node during [has_neg_occ_from_stack].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: Current `TypeId`.
+/// - [strict_pos]: Count of enclosing strictly-positive recursive binders.
+/// - [srest]: Remaining DFS stack after popping `(id, strict_pos)`.
+///
+/// ## Returns
+/// `(next_stack, found_negative)` pair.
+local step_neg_occ_node(arena: TypeArena, id: int, strict_pos: int, srest: [(int, int)]) -> (
+  [(int, int)],
+  bool,
+) = match arena.nodes[id] {
+  #outOfBounds -> (srest, false),
+  #muVar(idx) -> (srest, idx >= strict_pos),
+  #mu(_, { raw: body }) -> (srest.push((body, strict_pos + 1)), false),
+  #fnTy(params_ids, { raw: ret }) -> {
+    params = raw_ids(params_ids);
+    // Return position preserves strict positivity; parameters reset budget to `0`.
+    (push_tagged_slice(params, 0, srest.push((ret, strict_pos))), false)
+  },
+  #morphism({ raw: guarantee }, { raw: permission }, { raw: val }, _) -> {
+    // Guarantee is contravariant (`0`); permission and value remain covariant.
+    ns = srest.push((guarantee, 0)).push((permission, strict_pos)).push((val, strict_pos));
+    (ns, false)
+  },
+  #neg({ raw: inner }) -> (srest.push((inner, 0)), false),
+  #diff({ raw: lhs }, { raw: rhs }) -> (srest.push((lhs, strict_pos)).push((rhs, 0)), false),
+  node -> (push_all_children(node, strict_pos, srest), false),
+};
+
+/// Iterative polarity walk detecting any negative recursive occurrence from [init_stack].
+///
+/// Tracks `best_seen[id] = min(strict_pos, mu_free_depth(id))` so each arena node is revisited only under a
+/// strictly smaller (more restrictive) positivity budget.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [init_stack]: Starting `(TypeId, strict_pos)` frames.
+///
+/// ## Returns
+/// `true` iff a negative (contravariant / non-strictly-positive) occurrence is reachable.
+has_neg_occ_from_stack(arena: TypeArena, init_stack: [(int, int)]) -> bool {
+  empty_st: [(int, int)] = [];
+  empty_seen: Map(int, int) = {};
+  loop {
+    initial stack = init_stack;
+    initial best_seen = empty_seen;
+    initial .found = false;
+    while !found && stack.len > 0;
+    (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
+    (id, strict_pos) = top;
+    fd = arena_mu_free_depth(arena, TypeId(raw: id));
+    norm_sp = if strict_pos < fd then strict_pos else fd;
+    already = match best_seen.get(id) { #notFound -> false, prev -> prev <= norm_sp };
+    if already {
+      stack' = srest;
+    } else {
+      best_seen' = best_seen.set(id, norm_sp);
+      match arena_mu_group_member(arena, id) {
+        #notFound -> {
+          (ns, hit) = step_neg_occ_node(arena, id, strict_pos, srest);
+          stack' = ns;
+          found' = hit;
+        },
+        gm -> {
+          // Mutual SCC members carry precomputed `has_neg_occ` in `MuGroupData`.
+          (gid, _) = gm;
+          stack' = srest;
+          found' = match arena.mu_groups[gid] { #outOfBounds -> false, g -> g.has_neg_occ };
+        },
+      };
+    };
+  }.found
+}
+
+/// Returns `true` iff [root] reaches any `MuVar(idx)` satisfying `idx <= max_depth`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [root]: Subtype `TypeId` to scan.
+/// - [max_depth]: Maximum de Bruijn index considered bound by the enclosing recursive binder(s).
+///
+/// ## Returns
+/// `true` when any bound recursive variable occurs anywhere inside [root].
+local reaches_bound_var(arena: TypeArena, root: int, max_depth: int) -> bool {
+  empty_st: [(int, int)] = [];
+  empty_vis: Map((int, int), bool) = {};
+  loop {
+    initial stack: [(int, int)] = [(root, max_depth)];
+    initial visited = empty_vis;
+    initial .hit = false;
+    while !hit && stack.len > 0;
+    (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
+    (id, d) = top;
+    skip = arena_mu_free_depth(arena, TypeId(raw: id)) == 0 || visited.contains((id, d));
+    if skip {
+      stack' = srest;
+    } else {
+      visited' = visited.set((id, d), true);
+      match arena.nodes[id] {
+        #outOfBounds -> {
+          stack' = srest;
+        },
+        #muVar(idx) -> {
+          stack' = srest;
+          if idx <= d {
+            hit' = true;
+          };
+        },
+        #mu(_, { raw: body }) -> {
+          stack' = srest.push((body, d + 1));
+        },
+        node -> {
+          stack' = push_all_children(node, d, srest);
+        },
+      };
+    };
+  }.hit
+}
+
+/// Expands one node during [is_fold_eligible_from_stack], returning `(next_stack, still_ok)`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: Current `TypeId`.
+/// - [depth]: Maximum de Bruijn index bound by the checked recursive definition(s).
+/// - [srest]: Remaining worklist after popping `(id, depth)`.
+///
+/// ## Returns
+/// `(next_stack, still_ok)` pair.
+local step_fold_eligible_node(arena: TypeArena, id: int, depth: int, srest: [(int, int)]) -> (
+  [(int, int)],
+  bool,
+) = match arena.nodes[id] {
+  #outOfBounds -> (srest, true),
+  #muVar(_) -> (srest, true),
+  #mu(_, { raw: inner }) -> (srest.push((inner, depth + 1)), true),
+  #union(items_ids) -> {
+    items = raw_ids(items_ids);
+    (push_tagged_slice(items, depth, srest), true)
+  },
+  #tuple(items_ids) -> {
+    items = raw_ids(items_ids);
+    (push_tagged_slice(items, depth, srest), true)
+  },
+  #record(rec) -> {
+    ns = loop i {
+      while i < rec.fields.len;
+      initial .acc = srest;
+      f = rec.fields[i] else #outOfBounds -> RecordField(name: 0, ty: TypeId(raw: 0));
+      acc' = acc.push((f.ty.raw, depth));
+    }.acc;
+    (ns, true)
+  },
+  #atomPayload(_, { raw: payload }) -> (srest.push((payload, depth)), true),
+  #array({ raw: elem }, _) -> (srest.push((elem, depth)), true),
+  #morphism({ raw: part_0 }, { raw: part_1 }, { raw: part_2 }, part_3) -> {
+    m = (part_0, part_1, part_2, part_3);
+    // Keys must never depend on the recursive binder; codomain requires a finite/enumerable domain.
+    (guarantee, permission, val, finite) = m;
+    bad_key = reaches_bound_var(arena, guarantee, depth) || reaches_bound_var(arena, permission, depth);
+    enumerable = finite || is_finite_type(arena, permission);
+    if bad_key || !enumerable && reaches_bound_var(arena, val, depth) { (srest, false) } else {
+      (srest.push((val, depth)), true)
+    }
+  },
+  _ -> (srest, !reaches_bound_var(arena, id, depth)),
+};
+
+/// Iterative `.fold` eligibility checker starting from [init_stack].
+///
+/// Permits bound recursive variables exclusively inside unions, tuples, records, atom payloads, arrays, and
+/// codomains of finite/type-enumerable morphisms.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [init_stack]: Starting `(TypeId, depth)` frames.
+///
+/// ## Returns
+/// `true` iff every reachable recursive occurrence lies in a `.fold`-eligible position.
+is_fold_eligible_from_stack(arena: TypeArena, init_stack: [(int, int)]) -> bool {
+  empty_st: [(int, int)] = [];
+  empty_vis: Map((int, int), bool) = {};
+  loop {
+    initial stack = init_stack;
+    initial visited = empty_vis;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
+    (id, depth) = top;
+    skip = arena_mu_free_depth(arena, TypeId(raw: id)) == 0 || visited.contains((id, depth));
+    if skip {
+      stack' = srest;
+    } else {
+      visited' = visited.set((id, depth), true);
+      (ns, still_ok) = step_fold_eligible_node(arena, id, depth, srest);
+      stack' = ns;
+      ok' = still_ok;
+    };
+  }.ok
+}

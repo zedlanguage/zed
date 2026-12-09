@@ -1,0 +1,399 @@
+//! Iterative semantic emptiness rules for `Set(T)` and `Range(T)`.
+//!
+//! A set literal intersected with self-map `Morphism` or unary `Fn` literals is described by a
+//! [SetConstraint] `(guarantee L, bound U_a, optional bound U_b, finite)`: the set must contain `L` and be
+//! contained in `U_a ∩ U_b`. Ranges use finiteness monotonicity: a finite range is only covered by a negative
+//! finite range when the positive element domain is provably finite. All rules schedule goals into the flat
+//! [GoalPool] and never recurse. The `Range(T)` rules live in `types.empty.range_clause`.
+//!
+//! Mirrors `crates/zed-types/src/empty_set.rs`.
+
+import domains.finite_set.{fs_from_vec};
+
+import types.arena_node.{TypeId, TypeArena};
+
+import types.coll_rules.{is_provably_infinite_domain};
+
+import types.dnf.indices.{raw_ids};
+
+import types.empty.coll_parts.{coll_covered_goal, elem_covered_node, fin_is, pair_not_sub_goals};
+
+import types.empty.fast_classify.{ConjFiniteness, classify_conj_finiteness};
+
+import types.empty.fast_cover.{
+  BoundEntry,
+  bound_entry_new,
+  pure_int_bounds,
+  pure_int_cover_any,
+  pure_int_cover_new,
+};
+
+import types.empty.goal.{GoalNode, GoalPool, PoolGoal, SchedOut, goal_alloc};
+
+import types.empty.goal_build.{
+  alloc_nodes,
+  goal_all_ids,
+  goal_all_nodes,
+  goal_any_ids,
+  goal_any_rev,
+  goal_true,
+};
+
+/// Containment constraint described by one set-like literal.
+///
+/// ## Fields
+/// - [guarantee]: Lower bound `L` (elements the set must contain).
+/// - [bound_a]: First upper bound `U_a`.
+/// - [has_b]: `true` when a second upper bound is present.
+/// - [bound_b]: Second upper bound `U_b` (meaningful only when [has_b]).
+/// - [finite]: `true` when the set must be finite.
+struct SetConstraint { guarantee: int, bound_a: int, has_b: bool, bound_b: int, finite: bool }
+
+/// Builds the [SetConstraint] of a plain `Set(elem)` literal.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [elem]: Element `TypeId`.
+///
+/// ## Returns
+/// Constraint `(never, elem, -, false)`.
+local set_constraint_of_set(arena: TypeArena, elem: int) -> SetConstraint = SetConstraint(
+  guarantee: arena.never.raw,
+  bound_a: elem,
+  has_b: false,
+  bound_b: 0,
+  finite: false,
+);
+
+/// Collects the [SetConstraint] of every set-like literal in [ids], in order.
+///
+/// `Set(T)`, `Morphism(L, U, V, f)` and unary `Fn([P], R)` literals are set-like.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ids]: Literal IDs.
+///
+/// ## Returns
+/// One constraint per set-like literal.
+local extract_set_constraints(arena: TypeArena, ids: [int]) -> [SetConstraint] {
+  ec: [SetConstraint] = [];
+  loop i {
+    while i < ids.len;
+    initial .acc = ec;
+    acc' = match arena.nodes[ids[i] else #outOfBounds -> arena.never.raw] {
+      #set({ raw: elem }) -> acc.push(set_constraint_of_set(arena, elem)),
+      #morphism({ raw: guarantee }, { raw: permission }, { raw: val }, finite) -> acc.push(
+        SetConstraint(guarantee:, bound_a: permission, has_b: true, bound_b: val, finite:),
+      ),
+      #fnTy(params_ids, { raw: ret }) -> {
+        if params_ids.len == 1 {
+          g = (params_ids[0] else #outOfBounds -> TypeId(raw: 0)).raw;
+          acc.push(SetConstraint(guarantee: g, bound_a: ret, has_b: false, bound_b: 0, finite: false))
+        } else { acc }
+      },
+      _ -> acc,
+    };
+  }.acc
+}
+
+/// Returns `true` iff [id] is a plain `Set` node.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: Type ID.
+///
+/// ## Returns
+/// `true` for `#set`.
+local is_set_node(arena: TypeArena, id: int) -> bool = match arena.nodes[id] { #set(_) -> true, _ -> false };
+
+/// Builds a membership map over [ids].
+///
+/// ## Params
+/// - [ids]: Type IDs.
+///
+/// ## Returns
+/// Map from every ID in [ids] to `true`.
+id_set(ids: [int]) -> Map(int, bool) {
+  es: Map(int, bool) = {};
+  loop i {
+    while i < ids.len;
+    initial .m = es;
+    m' = m.set(ids[i] else #outOfBounds -> 0, true);
+  }.m
+}
+
+/// Schedules semantic emptiness checks for a `Set` [types.dnf_compound.CompoundClause].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_conj]: Positive conjuncts.
+/// - [pos_disj]: Positive disjuncts.
+/// - [neg]: Negative literals.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut]; `ok: false` when the clause is proven non-empty without scheduling goals.
+schedule_set_clause(
+  arena: TypeArena,
+  pos_conj: [int],
+  pos_disj: [int],
+  neg: [int],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  is_universe = pos_conj.len == 0 && pos_disj.len == 0;
+  all_pos = pos_conj.concat(pos_disj);
+  has_set = loop i {
+    while i < all_pos.len;
+    initial .hit = false;
+    hit' = hit || is_set_node(arena, all_pos[i] else #outOfBounds -> arena.never.raw);
+  }.hit;
+  neg_cons = extract_set_constraints(arena, neg);
+  if !is_universe && !has_set {
+    // Not a set clause: nothing to schedule on this carrier.
+    SchedOut(pool:, out:, ok: true)
+  } else if is_universe { schedule_universe_minus_sets(arena, neg_cons, pool, out) } else if pos_conj.len
+    > 0 {
+    g = set_conj_goal(arena, extract_set_constraints(arena, pos_conj), neg_cons, pool);
+    SchedOut(pool: g.pool, out: out.push(g.id), ok: true)
+  } else if neg_cons.len == 0 { SchedOut(pool:, out:, ok: false) } else {
+    neg_set = id_set(neg);
+    all_pure = loop i {
+      while i < neg.len;
+      initial .all = true;
+      all' = all && is_set_node(arena, neg[i] else #outOfBounds -> arena.never.raw);
+    }.all;
+    if all_pure { schedule_pure_set_disj(arena, pos_disj, neg_set, neg_cons, pool, out) } else {
+      res = loop i {
+        while i < pos_disj.len;
+        initial .p = pool;
+        initial .o = out;
+        pid = pos_disj[i] else #outOfBounds -> arena.never.raw;
+        // A positive cancelled by an identical negative contributes nothing.
+        g: #skip | #goal(PoolGoal) = if neg_set.contains(pid) { #skip } else {
+          match arena.nodes[pid] {
+            #set({ raw: elem }) -> #goal(
+              set_conj_goal(arena, [set_constraint_of_set(arena, elem)], neg_cons, p),
+            ),
+            _ -> #skip,
+          }
+        };
+        p' = match g { #goal(pg) -> pg.pool, #skip -> p };
+        o' = match g { #goal(pg) -> o.push(pg.id), #skip -> o };
+      };
+      SchedOut(pool: res.p, out: res.o, ok: true)
+    }
+  }
+}
+
+/// Schedules `Set(any) \ (⋃ negatives)`: covered iff some infinite negative is a full set.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [neg_cons]: Negative set constraints.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut]; `ok: false` when no infinite negative exists.
+local schedule_universe_minus_sets(
+  arena: TypeArena,
+  neg_cons: [SetConstraint],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  ei: [int] = [];
+  dummy = set_constraint_of_set(arena, 0);
+  res = loop i {
+    while i < neg_cons.len;
+    initial .p = pool;
+    initial .ids = ei;
+    // Walk in reverse to match the Rust `.rev()` collect.
+    n = neg_cons[neg_cons.len - 1 - i] else #outOfBounds -> dummy;
+    if !n.finite {
+      base: [GoalNode] = [#subtype((arena.any.raw, n.bound_a)), #emptyType(n.guarantee)];
+      parts = if n.has_b then base.push(#subtype((arena.any.raw, n.bound_b))) else base;
+      g = goal_all_nodes(p, parts);
+      p' = g.pool;
+      ids' = ids.push(g.id);
+    };
+  };
+  if res.ids.len == 0 { SchedOut(pool: res.p, out:, ok: false) } else {
+    g = goal_any_ids(res.p, res.ids);
+    SchedOut(pool: g.pool, out: out.push(g.id), ok: true)
+  }
+}
+
+/// Schedules a disjunction of plain sets against plain-set negatives.
+///
+/// Pure integer element types are first checked against an interval index of the pure integer negatives, so a
+/// positive covered by one interval needs no goal.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_disj]: Positive disjuncts.
+/// - [neg_set]: Membership map of negative literal IDs.
+/// - [neg_cons]: Negative set constraints.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut]; `ok: false` when a pure-integer positive is provably uncovered.
+local schedule_pure_set_disj(
+  arena: TypeArena,
+  pos_disj: [int],
+  neg_set: Map(int, bool),
+  neg_cons: [SetConstraint],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  ei: [int] = [];
+  eb: [BoundEntry] = [];
+  dummy = set_constraint_of_set(arena, 0);
+  neg_elems = loop i {
+    while i < neg_cons.len;
+    initial .acc = ei;
+    acc' = acc.push((neg_cons[i] else #outOfBounds -> dummy).bound_a);
+  }.acc;
+  idx_in = loop i {
+    while i < neg_elems.len;
+    initial .entries = eb;
+    initial .has_general = false;
+    b = pure_int_bounds(arena, neg_elems[i] else #outOfBounds -> 0);
+    if b.has {
+      entries' = entries.push(bound_entry_new(b.lo, b.hi, i));
+    } else {
+      has_general' = true;
+    };
+  };
+  index = pure_int_cover_new(idx_in.entries);
+  res = loop i {
+    initial .p = pool;
+    initial .o = out;
+    initial .ok = true;
+    while i < pos_disj.len && ok;
+    pid = pos_disj[i] else #outOfBounds -> arena.never.raw;
+    step: #skip | #uncovered | #goal(PoolGoal) = if neg_set.contains(pid) { #skip } else {
+      match arena.nodes[pid] {
+        #set({ raw: elem }) -> {
+          b = pure_int_bounds(arena, elem);
+          if b.has && pure_int_cover_any(index, b.lo, b.hi) {
+            // One pure-integer negative interval covers this positive outright.
+            #skip
+          } else if b.has && !idx_in.has_general { #uncovered } else {
+            #goal(coll_covered_goal(p, [elem], neg_elems))
+          }
+        },
+        _ -> #skip,
+      }
+    };
+    p' = match step { #goal(pg) -> pg.pool, _ -> p };
+    o' = match step { #goal(pg) -> o.push(pg.id), _ -> o };
+    ok' = match step { #uncovered -> false, _ -> ok };
+  };
+  SchedOut(pool: res.p, out: res.o, ok: res.ok)
+}
+
+/// Builds the emptiness goal for a conjunction of set constraints minus negatives.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_cons]: Positive constraints (intersected).
+/// - [neg_cons]: Negative constraints.
+/// - [pool]: Current [GoalPool].
+///
+/// ## Returns
+/// [PoolGoal] naming the scheduled goal.
+local set_conj_goal(
+  arena: TypeArena,
+  pos_cons: [SetConstraint],
+  neg_cons: [SetConstraint],
+  pool: GoalPool,
+) -> PoolGoal {
+  ei: [int] = [];
+  dummy = set_constraint_of_set(arena, 0);
+  raw = loop i {
+    while i < pos_cons.len;
+    initial .ls = ei;
+    initial .us = ei;
+    initial .fin = false;
+    c = pos_cons[i] else #outOfBounds -> dummy;
+    if c.guarantee != arena.never.raw {
+      ls' = ls.push(c.guarantee);
+    };
+    us' = if c.has_b then us.push(c.bound_a).push(c.bound_b) else us.push(c.bound_a);
+    fin' = fin || c.finite;
+  };
+  ls = fs_from_vec(raw.ls).elems;
+  us = fs_from_vec(raw.us).elems;
+  inf_l = loop i {
+    while i < ls.len;
+    initial .hit = false;
+    hit' = hit || is_provably_infinite_domain(arena, ls[i] else #outOfBounds -> 0);
+  }.hit;
+  if raw.fin && inf_l {
+    // A finite set cannot contain a provably infinite lower bound.
+    goal_true(pool)
+  } else {
+    pos_fin = classify_conj_finiteness(arena, raw.fin, us);
+    // One alternative per ordered pair `(L_i, U_j)` with `L_i ⊄ U_j`.
+    pairs = pair_not_sub_goals(pool, ls, us, ei);
+    negs = loop i {
+      while i < neg_cons.len;
+      initial .p = pairs.pool;
+      initial .ids = pairs.ids;
+      initial .guarded = false;
+      n = neg_cons[i] else #outOfBounds -> dummy;
+      g = set_sub_goal(p, ls, us, pos_fin, n);
+      p' = g.pool;
+      ids' = ids.push(g.id);
+      guarded' = guarded || n.guarantee != arena.never.raw;
+    };
+    if neg_cons.len > 1 && negs.guarded {
+      g = goal_alloc(negs.p, #conservativeFalse("multi-negative set-morphism disjunction cover"));
+      goal_any_rev(g.pool, negs.ids.push(g.id))
+    } else { goal_any_rev(negs.p, negs.ids) }
+  }
+}
+
+/// Builds the goal "the positive set conjunction `(ls, us)` is covered by negative [n]".
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [ls]: Sorted distinct positive lower bounds (excluding `never`).
+/// - [us]: Sorted distinct positive upper bounds.
+/// - [pos_fin]: Finiteness of the positive upper-bound intersection.
+/// - [n]: Negative constraint.
+///
+/// ## Returns
+/// [PoolGoal] naming the scheduled goal.
+local set_sub_goal(
+  pool: GoalPool,
+  ls: [int],
+  us: [int],
+  pos_fin: ConjFiniteness,
+  n: SetConstraint,
+) -> PoolGoal {
+  en: [GoalNode] = [];
+  ei: [int] = [];
+  all_l_empty = loop i {
+    while i < ls.len;
+    initial .acc = en;
+    acc' = acc.push(#emptyType(ls[ls.len - 1 - i] else #outOfBounds -> 0));
+  }.acc;
+  // Only the empty set is covered: `L2` empty, `⋂ us` empty, and every `L_i` empty.
+  inner = goal_all_nodes(pool, all_l_empty);
+  pre = alloc_nodes(inner.pool, [#emptyType(n.guarantee), #conjDiff((us, ei))]);
+  only = goal_all_ids(pre.pool, pre.ids.push(inner.id));
+  if n.finite && fin_is(pos_fin, #provablyInfinite) { only } else {
+    guar_ok: GoalNode = if ls.len == 0 then #emptyType(n.guarantee) else #conjDiff(([n.guarantee], ls));
+    head: [GoalNode] = if n.finite && fin_is(pos_fin, #unknown) {
+      [#conservativeFalse("unproven finite-domain set-morphism cover")]
+    } else { en };
+    body = head.push(elem_covered_node(us, n.bound_a)).push(guar_ok);
+    parts = if n.has_b then body.push(elem_covered_node(us, n.bound_b)) else body;
+    general = goal_all_nodes(only.pool, parts);
+    goal_any_ids(general.pool, [general.id, only.id])
+  }
+}

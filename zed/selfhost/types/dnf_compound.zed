@@ -1,0 +1,380 @@
+//! Factored compound-carrier DNF (`Tuple`, `Fn`, `Array`, `Set`, `Map`, `Struct`, `Range`).
+//!
+//! Mirrors `crates/zed-types/src/dnf_compound.rs` line-by-line: keeps `(U_1 | ... | U_N) & !V_1 & ... & !V_M`
+//! in `$O(N + M)$` space and returns a structural [TypeRefusal] on multi-way unfactorable compound CNF-to-DNF
+//! cross-products.
+
+import domains.finite_set.{fs_from_vec};
+
+import types.carrier.{carrier_name};
+
+import types.dnf.carrier_bits.{carrier_at};
+
+import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
+
+/// A single factored compound clause
+/// `$(\bigcap \text{pos\_conj}) \cap (\bigcup \text{pos\_disj}) \cap (\bigcap \neg \text{neg})$`.
+///
+/// Invariant: at most one of [pos_conj] and [pos_disj] is non-empty. When both are empty, the clause
+/// represents `carrier \ (⋃ neg)`.
+///
+/// ## Fields
+/// - [pos_conj]: Positive `TypeId` literals intersected together.
+/// - [pos_disj]: Positive `TypeId` literals unioned together (sharing [neg] in `$O(N + M)$`).
+/// - [neg]: Negative `TypeId` literals subtracted from the positives.
+struct CompoundClause { pos_conj: [int], pos_disj: [int], neg: [int] }
+
+/// Factored DNF representation for a single compound carrier.
+///
+/// ## Variants
+/// - [#empty]: Empty subset of this carrier.
+/// - [#universeMinus]: Entire carrier minus a union of negative literals: `c \ (⋃ neg)`.
+/// - [#clauses]: Disjunction of factored [CompoundClause]s.
+type CompoundDnf = #empty | #universeMinus([int]) | #clauses([CompoundClause]);
+
+/// Fallible result of a [CompoundDnf] operation that may refuse exponential cross-products.
+///
+/// ## Variants
+/// - [#ok]: Resulting [CompoundDnf].
+/// - [#refusal]: Structural [TypeRefusal].
+type CompoundDnfRes = #ok(CompoundDnf) | #refusal(TypeRefusal);
+
+/// Constructs a fallback empty [CompoundClause].
+///
+/// ## Returns
+/// [CompoundClause] with all three lists empty.
+compound_clause_empty() -> CompoundClause {
+  ei: [int] = [];
+  CompoundClause(pos_conj: ei, pos_disj: ei, neg: ei)
+}
+
+/// Constructs a single positive literal `{id}` as a [CompoundDnf].
+///
+/// ## Params
+/// - [id]: Positive compound `TypeId`.
+///
+/// ## Returns
+/// Single-clause [CompoundDnf].
+compound_dnf_single(id: int) -> CompoundDnf {
+  ei: [int] = [];
+  #clauses([CompoundClause(pos_conj: [id], pos_disj: ei, neg: ei)])
+}
+
+/// Constructs the full carrier `UniverseMinus([])`.
+///
+/// ## Returns
+/// Universal [CompoundDnf].
+compound_dnf_full() -> CompoundDnf {
+  ei: [int] = [];
+  #universeMinus(ei)
+}
+
+/// Returns `true` when [d] is syntactically `#empty`.
+///
+/// ## Params
+/// - [d]: Compound DNF to test.
+///
+/// ## Returns
+/// `true` iff `#empty`.
+compound_dnf_is_empty(d: CompoundDnf) -> bool = match d { #empty -> true, _ -> false };
+
+/// Attempts to merge two negation-free singleton clauses into one positive disjunction.
+///
+/// ## Params
+/// - [a]: First clause (caller verified `a.neg.len == 0`).
+/// - [b]: Second clause (caller verified `b.neg.len == 0`).
+///
+/// ## Returns
+/// `#merged(CompoundClause)` when mergeable, or `#notMergeable`.
+local try_merge_positive_disj(a: CompoundClause, b: CompoundClause) -> #notMergeable
+  | #merged(CompoundClause) {
+  a_ok = a.pos_conj.len == 0 || a.pos_disj.len == 0 && a.pos_conj.len == 1;
+  b_ok = b.pos_conj.len == 0 || b.pos_disj.len == 0 && b.pos_conj.len == 1;
+  if !a_ok || !b_ok { #notMergeable } else {
+    d1 = if a.pos_conj.len == 1 { a.pos_disj.push(a.pos_conj[0] else #outOfBounds -> 0) } else { a.pos_disj };
+    d2 = if b.pos_conj.len == 1 { d1.push(b.pos_conj[0] else #outOfBounds -> 0) } else { d1 };
+    ei: [int] = [];
+    #merged(CompoundClause(pos_conj: ei, pos_disj: d2.concat(b.pos_disj), neg: ei))
+  }
+}
+
+/// Exact union `a | b` in `$O(N + M)$`.
+///
+/// ## Params
+/// - [a]: Left compound DNF.
+/// - [b]: Right compound DNF.
+///
+/// ## Returns
+/// Unioned [CompoundDnf].
+compound_dnf_union(a: CompoundDnf, b: CompoundDnf) -> CompoundDnf {
+  ei: [int] = [];
+  match a {
+    #empty -> b,
+    #universeMinus(na) -> if na.len == 0 { #universeMinus(ei) } else {
+      match b {
+        #empty -> a,
+        #universeMinus(nb) -> if nb.len == 0 { #universeMinus(ei) } else {
+          #clauses(
+            [
+              CompoundClause(pos_conj: ei, pos_disj: ei, neg: na),
+              CompoundClause(pos_conj: ei, pos_disj: ei, neg: nb),
+            ],
+          )
+        },
+        #clauses(cs) -> #clauses(cs.push(CompoundClause(pos_conj: ei, pos_disj: ei, neg: na))),
+      }
+    },
+    #clauses(ca) -> match b {
+      #empty -> a,
+      #universeMinus(nb) -> if nb.len == 0 { #universeMinus(ei) } else {
+        #clauses(ca.push(CompoundClause(pos_conj: ei, pos_disj: ei, neg: nb)))
+      },
+      #clauses(cb) -> if ca.len == 1 && cb.len == 1 {
+        c0 = ca[0] else #outOfBounds -> compound_clause_empty();
+        c1 = cb[0] else #outOfBounds -> compound_clause_empty();
+        if c0.neg.len == 0 && c1.neg.len == 0 {
+          match try_merge_positive_disj(c0, c1) {
+            #merged(m) -> #clauses([m]),
+            #notMergeable -> #clauses(ca.concat(cb)),
+          }
+        } else { #clauses(ca.concat(cb)) }
+      } else { #clauses(ca.concat(cb)) },
+    },
+  }
+}
+
+/// Negates a single [CompoundClause] into a disjunction of complement terms.
+///
+/// ## Params
+/// - [c]: Clause to negate.
+///
+/// ## Returns
+/// Complement [CompoundDnf].
+local negate_single_clause(c: CompoundClause) -> CompoundDnf {
+  ei: [int] = [];
+  acc0 = if c.pos_conj.len == 0 && c.pos_disj.len > 0 { #universeMinus(c.pos_disj) } else {
+    loop i {
+      while i < c.pos_conj.len;
+      initial .acc: CompoundDnf = #empty;
+      p = c.pos_conj[i] else #outOfBounds -> 0;
+      acc' = compound_dnf_union(acc, #universeMinus([p]));
+    }.acc
+  };
+  if c.neg.len > 0 {
+    compound_dnf_union(acc0, #clauses([CompoundClause(pos_conj: ei, pos_disj: c.neg, neg: ei)]))
+  } else { acc0 }
+}
+
+/// Exact complement `c \ clauses` for a list of compound clauses.
+///
+/// ## Params
+/// - [clauses]: Clause list to negate.
+/// - [carrier]: Carrier tag index (for refusal diagnostics).
+///
+/// ## Returns
+/// `#ok(CompoundDnf)` or `#refusal(TypeRefusal)`.
+local negate_clauses(clauses: [CompoundClause], carrier: int) -> CompoundDnfRes {
+  ei: [int] = [];
+  if clauses.len == 1 {
+    c = clauses[0] else #outOfBounds -> compound_clause_empty();
+    if c.neg.len == 0 {
+      if c.pos_conj.len == 0 && c.pos_disj.len == 0 { #ok(#empty) } else if c.pos_conj.len == 0 {
+        #ok(#universeMinus(c.pos_disj))
+      } else if c.pos_disj.len == 0 && c.pos_conj.len == 1 {
+        #ok(#universeMinus(c.pos_conj))
+      } else if c.pos_disj.len == 0 {
+        empty_cs: [CompoundClause] = [];
+        out = loop i {
+          while i < c.pos_conj.len;
+          initial .acc = empty_cs;
+          p = c.pos_conj[i] else #outOfBounds -> 0;
+          acc' = acc.push(CompoundClause(pos_conj: ei, pos_disj: ei, neg: [p]));
+        }.acc;
+        #ok(#clauses(out))
+      } else { negate_clauses_fold(clauses, carrier) }
+    } else { negate_clauses_fold(clauses, carrier) }
+  } else { negate_clauses_fold(clauses, carrier) }
+}
+
+/// Folds De Morgan negation over general clause lists via intersection.
+///
+/// ## Params
+/// - [clauses]: Clauses to negate and intersect.
+/// - [carrier]: Carrier tag index.
+///
+/// ## Returns
+/// `#ok(CompoundDnf)` or `#refusal(TypeRefusal)`.
+local negate_clauses_fold(clauses: [CompoundClause], carrier: int) -> CompoundDnfRes {
+  ei: [int] = [];
+  res = loop i {
+    while i < clauses.len;
+    initial .acc: CompoundDnfRes = #ok(#universeMinus(ei));
+    acc' = match acc {
+      #refusal(r) -> #refusal(r),
+      #ok(cur) -> {
+        c = clauses[i] else #outOfBounds -> compound_clause_empty();
+        compound_dnf_inter(cur, negate_single_clause(c), carrier)
+      },
+    };
+  }.acc;
+  res
+}
+
+/// Exact complement `carrier \ d`.
+///
+/// ## Params
+/// - [d]: Compound DNF to complement.
+/// - [carrier]: Carrier tag index (`0..17`).
+///
+/// ## Returns
+/// `#ok(CompoundDnf)` or `#refusal(TypeRefusal)`.
+compound_dnf_neg(d: CompoundDnf, carrier: int) -> CompoundDnfRes {
+  ei: [int] = [];
+  match d {
+    #empty -> #ok(#universeMinus(ei)),
+    #universeMinus(neg) -> if neg.len == 0 { #ok(#empty) } else {
+      #ok(#clauses([CompoundClause(pos_conj: ei, pos_disj: neg, neg: ei)]))
+    },
+    #clauses(cs) -> negate_clauses(cs, carrier),
+  }
+}
+
+/// Distributes a positive conjunction [conj] over a positive disjunction [disj].
+///
+/// ## Params
+/// - [disj]: Disjunctive positive literals.
+/// - [conj]: Conjunctive positive literals.
+/// - [neg]: Shared negative literals.
+///
+/// ## Returns
+/// Resulting [CompoundClause] list.
+local distribute_conj_over_disj(disj: [int], conj: [int], neg: [int]) -> [CompoundClause] {
+  ei: [int] = [];
+  if conj.len == 0 { [CompoundClause(pos_conj: ei, pos_disj: disj, neg:)] } else {
+    empty_cs: [CompoundClause] = [];
+    loop i {
+      while i < disj.len;
+      initial .acc = empty_cs;
+      p = disj[i] else #outOfBounds -> 0;
+      pc = [p].concat(conj);
+      acc' = acc.push(CompoundClause(pos_conj: pc, pos_disj: ei, neg:));
+    }.acc
+  }
+}
+
+/// Intersects two single [CompoundClause]s without quadratic blowup.
+///
+/// ## Params
+/// - [a]: Left clause.
+/// - [b]: Right clause.
+///
+/// ## Returns
+/// Resulting clauses.
+local intersect_clause_pair(a: CompoundClause, b: CompoundClause) -> [CompoundClause] {
+  neg = a.neg.concat(b.neg);
+  ei: [int] = [];
+  if a.pos_disj.len <= 1 && b.pos_disj.len <= 1 {
+    pc = a.pos_conj.concat(a.pos_disj).concat(b.pos_conj).concat(b.pos_disj);
+    [CompoundClause(pos_conj: pc, pos_disj: ei, neg:)]
+  } else if b.pos_disj.len <= 1 {
+    conj = b.pos_conj.concat(b.pos_disj);
+    distribute_conj_over_disj(a.pos_disj, conj, neg)
+  } else {
+    conj = a.pos_conj.concat(a.pos_disj);
+    distribute_conj_over_disj(b.pos_disj, conj, neg)
+  }
+}
+
+/// Returns `true` iff [clauses] has `> 1` clause or any clause with `pos_disj.len > 1`.
+///
+/// ## Params
+/// - [clauses]: Clause list to inspect.
+///
+/// ## Returns
+/// `true` when multi-way branching.
+local has_compound_branching(clauses: [CompoundClause]) -> bool = if clauses.len > 1 { true } else {
+  loop i {
+    while i < clauses.len;
+    initial .b = false;
+    c = clauses[i] else #outOfBounds -> compound_clause_empty();
+    b' = b || c.pos_disj.len > 1;
+  }.b
+};
+
+/// Intersects two clause lists, refusing multi-way compound cross-products.
+///
+/// ## Params
+/// - [a]: Left clauses.
+/// - [b]: Right clauses.
+/// - [carrier]: Carrier tag index (for refusal diagnostic).
+///
+/// ## Returns
+/// `#ok(CompoundDnf)` or `#refusal(TypeRefusal)`.
+local intersect_compound_clauses(
+  a: [CompoundClause],
+  b: [CompoundClause],
+  carrier: int,
+) -> CompoundDnfRes = if has_compound_branching(a) && has_compound_branching(b) {
+  msg = "intersecting two multi-way `"
+    ++ carrier_name(carrier_at(carrier))
+    ++ "` disjunctions would expand quadratically";
+  #refusal(refusal_compound_dnf_cross_product(msg))
+} else {
+  empty_cs: [CompoundClause] = [];
+  out = loop i {
+    while i < a.len;
+    initial .acc = empty_cs;
+    ca = a[i] else #outOfBounds -> compound_clause_empty();
+    sub = loop j {
+      while j < b.len;
+      initial .inner = acc;
+      cb = b[j] else #outOfBounds -> compound_clause_empty();
+      inner' = inner.concat(intersect_clause_pair(ca, cb));
+    }.inner;
+    acc' = sub;
+  }.acc;
+  #ok(#clauses(out))
+};
+
+/// Appends [neg] literals onto every clause in [cs].
+///
+/// ## Params
+/// - [cs]: Target clause list.
+/// - [neg]: Negative literals to append.
+///
+/// ## Returns
+/// Updated clause list.
+local append_neg_to_clauses(cs: [CompoundClause], neg: [int]) -> [CompoundClause] = if neg.len == 0 {
+  cs
+} else {
+  empty_cs: [CompoundClause] = [];
+  loop i {
+    while i < cs.len;
+    initial .acc = empty_cs;
+    c = cs[i] else #outOfBounds -> compound_clause_empty();
+    acc' = acc.push(c with { neg = c.neg.concat(neg) });
+  }.acc
+};
+
+/// Exact intersection `a & b`, returning [TypeRefusal] on multi-way compound cross-products.
+///
+/// ## Params
+/// - [a]: Left compound DNF.
+/// - [b]: Right compound DNF.
+/// - [carrier]: Carrier tag index (`0..17`).
+///
+/// ## Returns
+/// `#ok(CompoundDnf)` or `#refusal(TypeRefusal)`.
+compound_dnf_inter(a: CompoundDnf, b: CompoundDnf, carrier: int) -> CompoundDnfRes = match a {
+  #empty -> #ok(#empty),
+  #universeMinus(na) -> match b {
+    #empty -> #ok(#empty),
+    #universeMinus(nb) -> #ok(#universeMinus(fs_from_vec(na.concat(nb)).elems)),
+    #clauses(cb) -> #ok(#clauses(append_neg_to_clauses(cb, na))),
+  },
+  #clauses(ca) -> match b {
+    #empty -> #ok(#empty),
+    #universeMinus(nb) -> #ok(#clauses(append_neg_to_clauses(ca, nb))),
+    #clauses(cb) -> intersect_compound_clauses(ca, cb, carrier),
+  },
+};

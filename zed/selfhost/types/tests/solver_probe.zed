@@ -1,0 +1,469 @@
+//! Fixtures for differential tests of type relations, projections, lookup, witnesses and arm tracking.
+//!
+//! Mirrors the public solver queries in `crates/zed-types/src/union.rs` and the driver test's Rust table.
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import domains.core_rat.{rat_from_int};
+
+import types.arena_ctors.{
+  arena_array,
+  arena_atom,
+  arena_atom_payload,
+  arena_func,
+  arena_float,
+  arena_int_singleton,
+  arena_map,
+  arena_set,
+  arena_tuple,
+};
+
+import types.arena_intern.{arena_neg, arena_new};
+
+import types.arena_node.{MuGroupEq, RecordField, TypeArena, TypeId};
+
+import types.arena_ops_inter.{arena_closed_record, arena_inter, arena_record};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.dnf.indices.{ArenaTy, raw_result, typed_ids};
+
+import types.coll_lookup.{classify_lookup};
+
+import types.union.{narrow_union_type};
+
+import types.union.pat.{PatArena};
+
+import types.union_project.{project_tuple_elem, project_atom_payload, project_record_field};
+
+import types.union_tracker.{
+  tracker_snapshot,
+  tracker_check_or_alt_reachable,
+  tracker_new,
+  tracker_check_arm,
+  tracker_is_exhaustive,
+  tracker_missing_witnesses,
+};
+
+import types.union_witness.{format_witness};
+
+import types.union.witness_data.{witness_leaf};
+
+import types.empty.{BoolRes};
+
+import types.error.{MuError, mu_error_display};
+
+import types.float_domain.{float_domain_from_key_range, f64_to_key, KeyRange};
+
+import types.mu.{arena_mu, arena_mu_group, mu_var};
+
+import types.print.{format_type};
+
+import types.subtype.{is_disjoint, is_equiv, is_inhabited, is_subtype};
+
+import types.tests.solver_facades.{
+  collection_row,
+  witness_row,
+  solver_helpers,
+  subtype_row,
+  print_row,
+  refusals,
+  regular,
+  mu_details,
+  group_len,
+};
+
+/// Arena, symbol interner, stable type indices, and recursive-construction status.
+struct Table { arena: TypeArena, it: StringInterner, ids: [int], failure: MuError | #none }
+
+/// Appends an arena result to the fixture.
+push_ty(t: Table, r: ArenaTy) -> Table = t with { arena = r.arena, ids = t.ids.push(r.id) };
+
+/// Returns the last fixture type.
+last_id(t: Table) -> int = t.ids[t.ids.len - 1] else #outOfBounds -> 0;
+
+/// Reads fixture type index [k].
+at(t: Table, k: int) -> int = t.ids[k] else #outOfBounds -> 0;
+
+/// Builds a recursive list and preserves any construction error.
+list_of(t: Table, sym_nil: int, sym_cons: int, sym_list: int, elem: int) -> Table {
+  v = mu_var(t.arena, 0);
+  pair = raw_result(arena_tuple(v.arena, typed_ids([elem, v.id])));
+  cons = raw_result(arena_atom_payload(pair.arena, sym_cons, TypeId(raw: pair.id)));
+  nil = raw_result(arena_atom(cons.arena, sym_nil));
+  body = raw_result(arena_union(nil.arena, typed_ids([nil.id, cons.id])));
+  match arena_mu(body.arena, true, sym_list, body.id) {
+    #ok(m) -> push_ty(t, m),
+    #err(e) -> t with { failure = e },
+  }
+}
+
+/// Interns the Rust fixture types in the same order.
+build_table() -> Table {
+  a = arena_new();
+  (it_s_ok, s_ok) = interner_intern(interner_new(), "ok");
+  (it_s_err, s_err) = interner_intern(it_s_ok, "err");
+  (it_s_some, s_some) = interner_intern(it_s_err, "some");
+  (it_s_nil, s_nil) = interner_intern(it_s_some, "nil");
+  (it_s_cons, s_cons) = interner_intern(it_s_nil, "cons");
+  (it_s_list, s_list) = interner_intern(it_s_cons, "List");
+  (it_s_a, s_a) = interner_intern(it_s_list, "a");
+  (it_s_b, s_b) = interner_intern(it_s_a, "b");
+  t0 = Table(arena: a, it: it_s_b, failure: #none, ids: [a.never.raw, a.any.raw, a.int_ty.raw]);
+  t1 = push_ty(t0, raw_result(arena_int_singleton(t0.arena, 3)));
+  one = raw_result(arena_int_singleton(t1.arena, 1));
+  five = raw_result(arena_int_singleton(one.arena, 5));
+  u135 = raw_result(arena_union(five.arena, typed_ids([one.id, at(t1, 3), five.id])));
+  t2 = push_ty(t1 with { arena = five.arena }, u135);
+  t3 = push_ty(t2, raw_result(arena_diff(t2.arena, a.int_ty, TypeId(raw: at(t2, 3)))));
+  t4 = t3 with { ids = t3.ids.push(a.bool_ty.raw).push(a.bool_true.raw) };
+  t5 = push_ty(t4, raw_result(arena_atom(t4.arena, s_ok.raw)));
+  t6 = push_ty(t5, raw_result(arena_atom(t5.arena, s_err.raw)));
+  t7 = push_ty(t6, raw_result(arena_union(t6.arena, typed_ids([at(t6, 8), at(t6, 9)]))));
+  t8 = push_ty(t7, raw_result(arena_atom_payload(t7.arena, s_some.raw, a.int_ty)));
+  t9 = push_ty(t8, raw_result(arena_atom_payload(t8.arena, s_some.raw, TypeId(raw: at(t8, 3)))));
+  t10 = push_ty(t9, raw_result(arena_tuple(t9.arena, typed_ids([at(t9, 3), at(t9, 8)]))));
+  t11 = push_ty(t10, raw_result(arena_tuple(t10.arena, typed_ids([a.int_ty.raw, at(t10, 10)]))));
+  t12 = push_ty(t11, raw_result(arena_array(t11.arena, TypeId(raw: at(t11, 4)))));
+  t13 = push_ty(t12, raw_result(arena_array(t12.arena, a.int_ty)));
+  t14 = push_ty(t13, raw_result(arena_func(t13.arena, typed_ids([a.int_ty.raw]), a.bool_true)));
+  t15 = push_ty(t14, raw_result(arena_func(t14.arena, typed_ids([at(t14, 3)]), a.bool_ty)));
+  f_a = RecordField(name: s_a.raw, ty: TypeId(raw: at(t15, 3)));
+  f_ab = [f_a, RecordField(name: s_b.raw, ty: TypeId(raw: at(t15, 8)))];
+  t16 = push_ty(t15, raw_result(arena_record(t15.arena, f_ab)));
+  t17 = push_ty(t16, raw_result(arena_record(t16.arena, [RecordField(name: s_a.raw, ty: a.int_ty)])));
+  t18 = push_ty(
+    t17,
+    raw_result(arena_closed_record(t17.arena, [RecordField(name: s_a.raw, ty: TypeId(raw: at(t17, 3)))])),
+  );
+  t19 = push_ty(t18, raw_result(arena_neg(t18.arena, TypeId(raw: at(t18, 8)))));
+  t20 = push_ty(t19, raw_result(arena_inter(t19.arena, typed_ids([at(t19, 4), at(t19, 5)]))));
+  t21 = push_ty(t20, raw_result(arena_map(t20.arena, a.str_ty, a.int_ty)));
+  t22 = push_ty(t21, raw_result(arena_set(t21.arena, TypeId(raw: at(t21, 4)))));
+  t23 = list_of(t22, s_nil.raw, s_cons.raw, s_list.raw, a.int_ty.raw);
+  t24 = match t23.failure { #none -> list_of(t23, s_nil.raw, s_cons.raw, s_list.raw, at(t23, 3)), _ -> t23 };
+  base = t24 with { ids = t24.ids.push(a.str_ty.raw).push(a.f64_ty.raw).push(a.unit.raw) };
+  variants = loop i {
+    while i < 4;
+    initial .t = base;
+    tag = arena_atom(t.arena, i);
+    rec = arena_record(tag.arena, [RecordField(name: s_a.raw, ty: tag.id)]);
+    t' = push_ty(t, raw_result(rec));
+  }.t;
+  tags = push_ty(variants, raw_result(arena_union(variants.arena, typed_ids(variants.ids.slice(31, 35)))));
+  rats = tags with { ids = tags.ids.push(a.rat_ty.raw) };
+  label = push_ty(rats, raw_result(arena_atom(rats.arena, s_a.raw)));
+  mixed = push_ty(label, raw_result(arena_union(label.arena, typed_ids([at(label, 37), at(label, 8)]))));
+  zero = f64_to_key(0);
+  one_float = f64_to_key(4607182418800017408);
+  domain = float_domain_from_key_range(#f64, KeyRange(lo: zero, hi: one_float), false);
+  push_ty(mixed, raw_result(arena_float(mixed.arena, domain)))
+}
+
+/// Encodes a Boolean result or refusal.
+rel_char(r: BoolRes) -> Utf8String = match r { #ok(b) -> if b then "1" else "0", #refusal(_) -> "R" };
+
+/// Runs the requested binary relation.
+rel_at(t: Table, op: int, x: int, y: int) -> BoolRes = if op == 0 { is_subtype(t.arena, x, y) } else if op
+  == 1 { is_equiv(t.arena, x, y) } else { is_disjoint(t.arena, x, y) };
+
+/// Encodes one relation matrix row.
+rel_row(t: Table, op: int, x: int) -> Utf8String = loop j {
+  while j < t.ids.len;
+  initial .out = "";
+  out' = out ++ rel_char(rel_at(t, op, x, at(t, j)));
+}.out;
+
+/// Renders the selected relation for the full table.
+run_rel(op: int) -> Utf8String {
+  t = build_table();
+  loop i {
+    while i < t.ids.len;
+    initial .out = "";
+    cell = if op == 3 then rel_char(is_inhabited(t.arena, at(t, i))) else rel_row(t, op, at(t, i));
+    out' = out ++ cell;
+  }.out
+}
+
+/// Renders the hash-consed type handles.
+run_ids() -> Utf8String {
+  t = build_table();
+  loop i {
+    while i < t.ids.len;
+    initial .out = "";
+    out' = out ++ int_to_str(at(t, i)) ++ ",";
+  }.out
+}
+
+/// Formats each table entry.
+run_fmt() -> Utf8String {
+  t = build_table();
+  loop i {
+    while i < t.ids.len;
+    initial .out = "";
+    out' = out ++ format_type(t.arena, t.it, at(t, i)) ++ "\n";
+  }.out
+}
+
+/// Interns the same mutual recursion group twice.
+group_ids() -> Utf8String {
+  v0 = mu_var(arena_new(), 0);
+  v1 = mu_var(v0.arena, 1);
+  a = arena_atom_payload(v1.arena, 0, TypeId(raw: v1.id));
+  b = arena_atom_payload(a.arena, 1, TypeId(raw: v0.id));
+  eqs = [MuGroupEq(name: #none, body: a.id), MuGroupEq(name: #none, body: b.id)];
+  loop i {
+    while i < 2;
+    initial .ar = b.arena;
+    initial .out = "";
+    match arena_mu_group(ar, eqs) {
+      #err(e) -> {
+        out' = out ++ mu_error_display(e);
+      },
+      #ok(g) -> {
+        ar' = g.arena;
+        out' = out
+          ++ int_to_str(g.ids[0] else #outOfBounds -> -1)
+          ++ ","
+          ++ int_to_str(g.ids[1] else #outOfBounds -> -1)
+          ++ ":"
+          ++ group_len(g.arena, 0)
+          ++ ":"
+          ++ group_len(g.arena, 1)
+          ++ ";";
+      },
+    };
+  }.out
+}
+
+/// Encodes the lookup outcome, miss kind and value type.
+lookup_row(t: Table, recv: int, key: int) -> Utf8String {
+  r = classify_lookup(t.arena, recv, key);
+  match r.outcome {
+    #invalidReceiver -> "I",
+    #alwaysMiss -> "M",
+    #total(v) -> "T" ++ format_type(r.arena, t.it, v),
+    #fallible((v, miss)) -> match miss { #notFound -> "F", #outOfBounds -> "B" }
+      ++ format_type(r.arena, t.it, v),
+  }
+}
+
+/// Projects and narrows for every type in the fixture.
+run_components() -> Utf8String {
+  t = build_table();
+  loop i {
+    while i < t.ids.len;
+    initial .text = "";
+    id = at(t, i);
+    tup = project_tuple_elem(t.arena, id, 2, 1);
+    atom = project_atom_payload(t.arena, id, 2);
+    field = project_record_field(t.arena, id, 6);
+    narrowed = match narrow_union_type(t.arena, id, at(t, 10)) {
+      #refusal(_) -> "refused",
+      n -> format_type(n.arena, t.it, n.id),
+    };
+    text' = text
+      ++ format_type(tup.arena, t.it, tup.id)
+      ++ "|"
+      ++ format_type(atom.arena, t.it, atom.id)
+      ++ "|"
+      ++ format_type(field.arena, t.it, field.id)
+      ++ "|"
+      ++ narrowed
+      ++ "|"
+      ++ "\n";
+  }.text
+}
+
+/// Encodes the complete collection lookup matrix.
+run_lookup() -> Utf8String {
+  t = build_table();
+  loop i {
+    while i < t.ids.len;
+    initial .text = "";
+    id = at(t, i);
+    lookups = loop j {
+      while j < t.ids.len;
+      initial .row = "";
+      row' = row ++ "|" ++ lookup_row(t, id, at(t, j));
+    }.row;
+    text' = text ++ lookups ++ "\n";
+  }.text
+}
+
+/// Tracks guarded, repeated and wildcard arms, rendering diagnostics and missing witnesses.
+run_tracker(k: int, pk: int) -> Utf8String {
+  t = build_table();
+  pats = PatArena(
+    nodes: [
+      #exact(at(t, pk)),
+      #strLit(0),
+      #strLit(1),
+      #or([1, 2]),
+      #wild,
+      #atom((0, false, 0)),
+      #tuple([0, 5]),
+      #record((false, 0, [(6, 5)])),
+      #atom((2, true, 0)),
+      #ratLit(rat_from_int(0)),
+      #opaque(at(t, pk)),
+    ],
+  );
+  root = match k { 28 -> 3, 14 -> 6, 35 -> 7, 11 -> 8, 36 -> 9, 19 -> 10, _ -> 0 };
+  match tracker_new(t.arena, at(t, k)) {
+    #refusal(_) -> "refused",
+    #ok(tracker) -> loop i {
+      while i < 4;
+      initial .tr = tracker;
+      initial .ar = t.arena;
+      initial .text = "";
+      pat = if i == 3 then 4 else root;
+      match tracker_check_arm(tr, ar, pats, i, pat, i == 0) {
+        #refusal(_) -> {
+          text' = text ++ "refused";
+        },
+        #ok(r) -> {
+          covers = loop j {
+            while j < r.outcome.covering_arms.len;
+            initial .csv = "";
+            csv' = csv ++ int_to_str(r.outcome.covering_arms[j] else #outOfBounds -> -1) ++ ",";
+          }.csv;
+          witness = match tracker_missing_witnesses(r.tracker, r.arena, t.it, 3) {
+            #refusal(_) -> "refused",
+            #ok(w) -> loop j {
+              while j < w.witnesses.len;
+              initial .list = "";
+              item = w.witnesses[j] else #outOfBounds -> witness_leaf(#unit);
+              list' = list ++ format_witness(w.arena, t.it, item) ++ ";";
+            }.list,
+          };
+          text' = text
+            ++ (if r.outcome.reachable then "+" else "-")
+            ++ covers
+            ++ "|"
+            ++ format_type(r.arena, t.it, r.outcome.matched_ty)
+            ++ "|"
+            ++ rel_char(tracker_is_exhaustive(r.tracker, r.arena))
+            ++ "|"
+            ++ witness
+            ++ "\n";
+          tr' = r.tracker;
+          ar' = r.arena;
+        },
+      };
+    }.text,
+  }
+}
+
+/// Checks the repeated alternative in both a top-level and a nested disjunction against successive residues.
+run_alts(nested: bool) -> Utf8String {
+  t = build_table();
+  subject = at(t, if nested then 14 else 4);
+  pats = PatArena(nodes: [#exact(at(t, 3)), #exact(at(t, 4)), #or([0, 0, 1]), #wild, #tuple([2, 3])]);
+  root = if nested then 4 else 2;
+  match tracker_new(t.arena, subject) {
+    #refusal(_) -> "refused",
+    #ok(tracker) -> loop i {
+      while i < 2;
+      initial .ar = t.arena;
+      initial .tr = tracker;
+      initial .out = "";
+      snap = tracker_snapshot(tr, ar);
+      row = loop j {
+        while j < 4;
+        initial .bits = "";
+        reach = tracker_check_or_alt_reachable(
+          snap.arena,
+          pats,
+          snap.snapshot,
+          root,
+          2,
+          j,
+          t.arena.int_ty.raw,
+        );
+        bits' = bits ++ match reach { #ok(r) -> if r.reachable then "1" else "0", #refusal(_) -> "R" };
+      }.bits;
+      match tracker_check_arm(tr, snap.arena, pats, i, root, false) {
+        #refusal(_) -> {
+          out' = out ++ "refused";
+        },
+        #ok(r) -> {
+          tr' = r.tracker;
+          ar' = r.arena;
+          out' = out ++ row;
+        },
+      };
+    }.out,
+  }
+}
+
+/// Formats a supplied string witness, including escapes that follow multibyte characters.
+string_witness(s: Utf8String) -> Utf8String = format_witness(
+  arena_new(),
+  interner_new(),
+  witness_leaf(#str(s)),
+);
+
+/// Reports any recursive constructor failure.
+table_status() -> Utf8String = match build_table().failure { #none -> "ok", e -> mu_error_display(e) };
+
+/// Returns the final fixture handle.
+main() -> int = last_id(build_table());
+
+/// Compares key policies and finiteness across the table.
+run_collections() -> Utf8String {
+  t = build_table();
+  rows = loop i {
+    while i < t.ids.len;
+    initial .out = "";
+    out' = out ++ collection_row(t.arena, at(t, i)) ++ "\n";
+  }.out;
+  open_items = arena_array(t.arena, TypeId(raw: at(t, 19)));
+  rows ++ collection_row(open_items.arena, open_items.id.raw) ++ "\n"
+}
+
+/// Renders each single and multi-witness result in table order.
+run_witnesses() -> Utf8String {
+  t = build_table();
+  loop i {
+    while i < t.ids.len;
+    initial .out = "";
+    out' = out ++ witness_row(t.arena, t.it, at(t, i)) ++ "\n";
+  }.out
+}
+
+/// Compares arena and checker relation wrappers across the table.
+run_subtype_facade() -> Utf8String {
+  t = build_table();
+  loop i {
+    while i < t.ids.len;
+    initial .out = "";
+    out' = out ++ subtype_row(t.arena, at(t, i), t.arena.int_ty.raw) ++ "\n";
+  }.out
+}
+
+/// Compares document construction and diff summaries across the table.
+run_print_facade() -> Utf8String {
+  t = build_table();
+  loop i {
+    while i < t.ids.len;
+    initial .out = "";
+    out' = out ++ print_row(t.arena, t.it, at(t, i), t.arena.int_ty.raw) ++ "\n";
+  }.out
+}
+
+/// Checks both regularity policies and recursive rewrites.
+run_mu_facade() -> Utf8String {
+  t = build_table();
+  regular(false) ++ "\n" ++ regular(true) ++ "\n" ++ mu_details(t.arena, at(t, 26))
+}
+
+/// Preserves the complete refusal rendering.
+run_refusals() -> Utf8String = refusals();
+
+/// Checks normalized and empty DNF values, scalar tracker selection, pattern handles and witnesses.
+run_helpers() -> Utf8String {
+  t = build_table();
+  solver_helpers(t.arena, t.arena.never.raw) ++ "\n" ++ solver_helpers(t.arena, at(t, 4))
+}

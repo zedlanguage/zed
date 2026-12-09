@@ -1,0 +1,264 @@
+//! Union arm splitting, structural branch intersection, and `PayloadExpr` materialization.
+//!
+//! Separated from `types.union.pat` so every module stays comfortably under 500 LOC.
+//!
+//! Mirrors the branch splitting and payload helpers of `crates/zed-types/src/union.rs`.
+
+import types.arena_ctors.{arena_tuple};
+
+import types.arena_intern.{arena_neg};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.carrier.{carrier_mask_intersects};
+
+import types.dnf.indices.{ArenaTy, raw_ids, raw_result, typed_ids, unfolded_index};
+
+import types.dnf.payload_expr.{PayloadExpr};
+
+import types.value_stack.{pop_ids};
+
+/// Iteratively splits top-level unions and unfolded `Mu`s into leaf branch `TypeId`s.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Root `TypeId`.
+///
+/// ## Returns
+/// Flattened branch `TypeId` array.
+split_union_arms(arena: TypeArena, ty: int) -> [int] {
+  ei: [int] = [];
+  empty_mu: Map(int, bool) = {};
+  loop {
+    initial stack = [ty];
+    initial seen_mu = empty_mu;
+    initial .out = ei;
+    while stack.len > 0;
+    (srest, id) = stack.pop() else #empty -> (ei, -1);
+    match arena.nodes[id] {
+      #union(items_ids) -> {
+        stack' = loop i {
+          while i < items_ids.len;
+          initial .s = srest;
+          s' = s.push((items_ids[items_ids.len - 1 - i] else #outOfBounds -> TypeId(raw: -1)).raw);
+        }.s;
+      },
+      #mu(_, _) -> if !seen_mu.contains(id) {
+        match unfolded_index(arena, id) {
+          #notFound -> {
+            stack' = srest;
+            out' = out.push(id);
+          },
+          unf -> {
+            seen_mu' = seen_mu.set(id, true);
+            stack' = srest.push(unf);
+          },
+        };
+      } else {
+        stack' = srest;
+        out' = out.push(id);
+      },
+      _ -> {
+        stack' = srest;
+        out' = out.push(id);
+      },
+    };
+  }.out
+}
+
+/// Iterative worklist frame for [intersect_branch_structural].
+///
+/// ## Variants
+/// - [#enter]: Intersect `(lhs, rhs)`.
+/// - [#finishTuple]: Pop `n` component intersections and build tuple.
+/// - [#finishDiff]: Pop base intersection and subtract `neg`.
+type InterBranchStep = #enter((int, int)) | #finishTuple(int) | #finishDiff(int);
+
+/// Intersects [lhs] and [rhs], structurally distributing tuple intersections and diffs.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [lhs]: Left branch `TypeId`.
+/// - [rhs]: Right branch `TypeId`.
+///
+/// ## Returns
+/// [ArenaTy] with structurally intersected `TypeId`.
+intersect_branch_structural(arena: TypeArena, lhs: int, rhs: int) -> ArenaTy {
+  ei: [int] = [];
+  ew: [InterBranchStep] = [];
+  fin = loop {
+    initial .ar = arena;
+    initial work: [InterBranchStep] = [#enter((lhs, rhs))];
+    initial .out = ei;
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #finishTuple(0));
+    match step {
+      #enter(pair) -> {
+        (a, b) = pair;
+        if a == ar.never.raw || b == ar.never.raw {
+          work' = wrest;
+          out' = out.push(ar.never.raw);
+        } else if a == ar.any.raw {
+          work' = wrest;
+          out' = out.push(b);
+        } else if b == ar.any.raw || a == b {
+          work' = wrest;
+          out' = out.push(a);
+        } else if !carrier_mask_intersects(
+          arena_carriers(ar, TypeId(raw: a)),
+          arena_carriers(ar, TypeId(raw: b)),
+        ) {
+          work' = wrest;
+          out' = out.push(ar.never.raw);
+        } else {
+          match ar.nodes[a] {
+            #diff({ raw: inner }, { raw: neg }) -> {
+              work' = wrest.push(#finishDiff(neg)).push(#enter((inner, b)));
+            },
+            #tuple(ta_ids) -> {
+              match ar.nodes[b] {
+                #tuple(tb_ids) -> {
+                  if ta_ids.len != tb_ids.len {
+                    work' = wrest;
+                    out' = out.push(ar.never.raw);
+                  } else {
+                    work' = tuple_inter_steps(ta_ids, tb_ids, wrest);
+                  }
+                },
+                _ -> {
+                  s = raw_result(arena_inter(ar, typed_ids([a, b])));
+                  ar' = s.arena;
+                  work' = wrest;
+                  out' = out.push(s.id);
+                },
+              }
+            },
+            _ -> {
+              s = raw_result(arena_inter(ar, typed_ids([a, b])));
+              ar' = s.arena;
+              work' = wrest;
+              out' = out.push(s.id);
+            },
+          };
+        };
+      },
+      #finishTuple(n) -> {
+        (orest, elems) = pop_ids(out, n);
+        s = raw_result(arena_tuple(ar, typed_ids(elems)));
+        ar' = s.arena;
+        work' = wrest;
+        out' = orest.push(s.id);
+      },
+      #finishDiff(neg) -> {
+        (orest, base) = out.pop() else #empty -> (ei, ar.never.raw);
+        s = raw_result(arena_diff(ar, TypeId(raw: base), TypeId(raw: neg)));
+        ar' = s.arena;
+        work' = wrest;
+        out' = orest.push(s.id);
+      },
+    };
+  };
+  (_, ans) = fin.out.pop() else #empty -> (ei, fin.ar.never.raw);
+  ArenaTy(arena: fin.ar, id: ans)
+}
+
+/// Worklist step for [payload_expr_to_ty].
+///
+/// ## Variants
+/// - [#enter]: Visit node index in `expr.nodes`.
+/// - [#not]: Negate top `TypeId`.
+/// - [#or]: Union trailing `n` `TypeId`s.
+/// - [#and]: Intersect trailing `n` `TypeId`s.
+type PayTyStep = #enter(int) | #not | #or(int) | #and(int);
+
+/// Iteratively materializes a [PayloadExpr] back into a canonical `TypeId` in [arena].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [expr]: Payload Boolean formula.
+///
+/// ## Returns
+/// [ArenaTy] with materialized `TypeId`.
+payload_expr_to_ty(arena: TypeArena, expr: PayloadExpr) -> ArenaTy {
+  ei: [int] = [];
+  ew: [PayTyStep] = [];
+  fin = loop {
+    initial .ar = arena;
+    initial work: [PayTyStep] = [#enter(expr.root)];
+    initial .vals = ei;
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #not);
+    match step {
+      #enter(idx) -> match expr.nodes[idx] else #outOfBounds -> #empty {
+        #empty -> {
+          work' = wrest;
+          vals' = vals.push(ar.never.raw);
+        },
+        #any -> {
+          work' = wrest;
+          vals' = vals.push(ar.any.raw);
+        },
+        #pos(t) -> {
+          work' = wrest;
+          vals' = vals.push(t);
+        },
+        #not(inner) -> {
+          work' = wrest.push(#not).push(#enter(inner));
+        },
+        #or(items) -> {
+          w0 = wrest.push(#or(items.len));
+          work' = loop i {
+            while i < items.len;
+            initial .w = w0;
+            w' = w.push(#enter(items[items.len - 1 - i] else #outOfBounds -> 0));
+          }.w;
+        },
+        #and(items) -> {
+          w0 = wrest.push(#and(items.len));
+          work' = loop i {
+            while i < items.len;
+            initial .w = w0;
+            w' = w.push(#enter(items[items.len - 1 - i] else #outOfBounds -> 0));
+          }.w;
+        },
+      },
+      #not -> {
+        (vrest, v) = vals.pop() else #empty -> (ei, ar.never.raw);
+        s = raw_result(arena_neg(ar, TypeId(raw: v)));
+        ar' = s.arena;
+        work' = wrest;
+        vals' = vrest.push(s.id);
+      },
+      #or(n) -> {
+        (vrest, parts) = pop_ids(vals, n);
+        s = raw_result(arena_union(ar, typed_ids(parts)));
+        ar' = s.arena;
+        work' = wrest;
+        vals' = vrest.push(s.id);
+      },
+      #and(n) -> {
+        (vrest, parts) = pop_ids(vals, n);
+        s = raw_result(arena_inter(ar, typed_ids(parts)));
+        ar' = s.arena;
+        work' = wrest;
+        vals' = vrest.push(s.id);
+      },
+    };
+  };
+  (_, ans) = fin.vals.pop() else #empty -> (ei, fin.ar.never.raw);
+  ArenaTy(arena: fin.ar, id: ans)
+}
+
+/// Pushes corresponding tuple elements in reverse evaluation order.
+local tuple_inter_steps(a: [TypeId], b: [TypeId], rest: [InterBranchStep]) -> [InterBranchStep] = loop i {
+  while i < a.len;
+  initial .work = rest.push(#finishTuple(a.len));
+  k = a.len - 1 - i;
+  x = a[k] else #outOfBounds -> TypeId(raw: 0);
+  y = b[k] else #outOfBounds -> TypeId(raw: 0);
+  work' = work.push(#enter((x.raw, y.raw)));
+}.work;

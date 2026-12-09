@@ -45,7 +45,7 @@ type TestRes = Result<(), Box<dyn Error>>;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Self-cleaning temporary Zed package holding copies of `zed/selfhost/{types,hash,domains}/`.
+/// Self-cleaning temporary copy of the selfhost package and its Zed sources.
 struct StagedWorkspace {
     root: PathBuf,
 }
@@ -55,16 +55,12 @@ impl StagedWorkspace {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("zed-ty-{tag}-{}-{seq}", std::process::id()));
         fs::create_dir_all(&root)?;
-        let manifest = "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n";
-        fs::write(root.join("zed.manifest"), manifest)?;
-        // `types` imports the live `hash` and `domains` packages, so all three are staged.
         let selfhost = types_selfhost_dir().join("..");
-        for pkg in ["types", "hash", "domains"] {
-            for src in zed_files(&selfhost.join(pkg))? {
-                let dst = root.join(src.strip_prefix(&selfhost)?);
-                fs::create_dir_all(dst.parent().ok_or("no parent dir")?)?;
-                fs::copy(&src, &dst)?;
-            }
+        fs::copy(selfhost.join("zed.manifest"), root.join("zed.manifest"))?;
+        for src in zed_files(&selfhost)? {
+            let dst = root.join(src.strip_prefix(&selfhost)?);
+            fs::create_dir_all(dst.parent().ok_or("no parent dir")?)?;
+            fs::copy(src, dst)?;
         }
         Ok(Self { root })
     }
@@ -116,26 +112,25 @@ fn run_staged_jit(tag: &str, entry_src: &str) -> Result<String, Box<dyn Error>> 
     Ok(out.surface)
 }
 
-fn check_max_fn_loc(rel: &str, src: &str) {
-    // A function starts at an unindented line with `(` that is not a comment, import, or type.
-    let lines: Vec<&str> = src.lines().collect();
-    let is_fn = |l: &str| {
-        let body = l.strip_prefix("local ").unwrap_or(l);
-        let first = body.split(' ').next();
-        let kw = matches!(first, Some("import" | "struct" | "type"));
-        !l.starts_with([' ', '/']) && !kw && l.contains('(')
-    };
-    let pad = |l: &str| l.trim().is_empty() || l.starts_with("///");
-    let starts: Vec<usize> = (0..lines.len()).filter(|&i| is_fn(lines[i])).collect();
-    for (pos, &start) in starts.iter().enumerate() {
-        // The span ends before the next function's blank lines and `///` doc block.
-        let mut end = starts.get(pos + 1).copied().unwrap_or(lines.len());
-        while end > start && pad(lines[end - 1]) {
-            end -= 1;
+fn check_max_fn_loc(rel: &str, src: &str, parsed: &zed_syntax::ParseOutput) -> TestRes {
+    for &id in &parsed.top_decls {
+        if matches!(
+            parsed.arena.decl(id),
+            Some(zed_syntax::ast::Decl::Function { .. } | zed_syntax::ast::Decl::Method { .. })
+        ) {
+            let span = parsed
+                .arena
+                .decl_span(id)
+                .ok_or("missing parsed declaration span")?;
+            let body = &src[span.start.as_usize()..span.end.as_usize()];
+            assert!(
+                body.lines().count() <= 80,
+                "{rel}: function over 80 LOC: {}",
+                body.lines().next().unwrap_or_default()
+            );
         }
-        let at = start + 1;
-        assert!(end - start <= 80, "{rel}:{at}: function over 80 LOC");
     }
+    Ok(())
 }
 
 /// Words banned from the ported sources: prose terms (standards §3), then vendor and model names.
@@ -164,7 +159,6 @@ fn check_file_hygiene(rel: &str, src: &str) {
     }
     let has_mod_doc = src.lines().any(|l| l.starts_with("//!"));
     assert!(has_mod_doc, "{rel}: missing `//!` module doc comment");
-    check_max_fn_loc(rel, src);
 }
 
 #[test]
@@ -181,6 +175,7 @@ fn selfhost_types_core_parse_canon_fmt_typecheck_and_hygiene() -> TestRes {
         let mut int1 = Interner::new();
         let p1 = parse_module_with_mode(FileId(0), &src, &mut int1, mode);
         assert!(p1.errors.is_empty(), "{rel}: {:?}", p1.errors);
+        check_max_fn_loc(&rel, &src, &p1)?;
         let canon = format_source_canonical_with_mode(FileId(0), &src, mode)?;
         let again = format_source_canonical_with_mode(FileId(1), &canon.formatted, mode)?;
         let idem = canon.formatted == again.formatted;

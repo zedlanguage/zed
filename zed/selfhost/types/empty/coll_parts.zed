@@ -1,0 +1,131 @@
+//! Shared array and unary-function parts plus covered-element goal builders.
+//!
+//! The array rules (`types.empty_coll`, `types.empty.coll_len`, `types.empty.coll_len_ge2`) and the set rules
+//! (`types.empty_set`) all reduce collection covers to the question "is every element of `⋂ pos_elems`
+//! contained in a negative element type". The goal nodes for that question, and the parts records the array
+//! rules pass around, live here so that the array modules import them without forming an import cycle. The
+//! set and map rules also share the bound-pair goals and the finiteness tag test defined here.
+//!
+//! Mirrors the shared parts and covered-element goals of `crates/zed-types/src/empty_coll.rs`.
+
+import domains.product.{IntDomain};
+
+import types.arena_repr.{nonneg_int_domain};
+
+import types.empty.fast_classify.{ConjFiniteness};
+
+import types.empty.goal.{GoalNode, GoalPool, PoolGoal};
+
+import types.empty.goal_build.{AllocOut, goal_any_nodes, goal_not};
+
+/// Element type and length domain of one `Array` literal.
+///
+/// ## Fields
+/// - [elem]: Element `TypeId`.
+/// - [len]: Length domain (`int[0..]` when the array has no length constraint).
+struct ArrayParts { elem: int, len: IntDomain }
+
+/// Parameter and return type of one unary `Fn` literal.
+///
+/// ## Fields
+/// - [param]: Sole parameter `TypeId`.
+/// - [ret]: Return `TypeId`.
+struct UnaryFnParts { param: int, ret: int }
+
+/// Fallback [ArrayParts] used only for out-of-bounds reads that cannot occur.
+///
+/// ## Returns
+/// Array parts with element `0` and the non-negative length domain.
+array_parts_empty() -> ArrayParts = ArrayParts(elem: 0, len: nonneg_int_domain());
+
+/// Fallback [UnaryFnParts] used only for out-of-bounds reads that cannot occur.
+///
+/// ## Returns
+/// Unary function parts with parameter and return `0`.
+unary_fn_empty() -> UnaryFnParts = UnaryFnParts(param: 0, ret: 0);
+
+/// Builds the goal "every element of `⋂ pos_elems` lies in [neg_elem]".
+///
+/// ## Params
+/// - [pos_elems]: Positive element types (intersected).
+/// - [neg_elem]: Negative element type.
+///
+/// ## Returns
+/// `#subtype` for a single positive element, `#conjDiff` otherwise.
+///
+/// ## Example
+/// ```zed pseudo
+/// assert(elem_covered_node([3], 4) == #subtype((3, 4)));
+/// ```
+elem_covered_node(pos_elems: [int], neg_elem: int) -> GoalNode = if pos_elems.len == 1 {
+  #subtype((pos_elems[0] else #outOfBounds -> 0, neg_elem))
+} else { #conjDiff((pos_elems, [neg_elem])) };
+
+/// Allocates the goal "`⋂ pos_elems` is covered by at least one of [neg_elems]".
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [pos_elems]: Positive element types (intersected).
+/// - [neg_elems]: Candidate covering element types.
+///
+/// ## Returns
+/// [PoolGoal] naming an `#any` node over one covered-element goal per negative.
+coll_covered_goal(pool: GoalPool, pos_elems: [int], neg_elems: [int]) -> PoolGoal {
+  en: [GoalNode] = [];
+  // Reverse so the first negative is tried first, like the Rust `.rev()` collect.
+  nodes = loop i {
+    while i < neg_elems.len;
+    initial .acc = en;
+    f = neg_elems[neg_elems.len - 1 - i] else #outOfBounds -> 0;
+    acc' = acc.push(elem_covered_node(pos_elems, f));
+  }.acc;
+  goal_any_nodes(pool, nodes)
+}
+
+/// Allocates one `¬(L_i <: U_j)` goal per ordered pair with `L_i != U_j`, appended to [ids].
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [ls]: Lower bounds `L_i`.
+/// - [us]: Upper bounds `U_j`.
+/// - [ids]: Goal IDs collected so far.
+///
+/// ## Returns
+/// [AllocOut] with the new goal IDs appended in row-major `(i, j)` order.
+pair_not_sub_goals(pool: GoalPool, ls: [int], us: [int], ids: [int]) -> AllocOut {
+  res = loop i {
+    while i < ls.len;
+    initial .p = pool;
+    initial .acc = ids;
+    li = ls[i] else #outOfBounds -> 0;
+    row = loop j {
+      while j < us.len;
+      initial .q = p;
+      initial .js = acc;
+      uj = us[j] else #outOfBounds -> 0;
+      if li != uj {
+        g = goal_not(q, #subtype((li, uj)));
+        q' = g.pool;
+        js' = js.push(g.id);
+      };
+    };
+    p' = row.q;
+    acc' = row.js;
+  };
+  AllocOut(pool: res.p, ids: res.acc)
+}
+
+/// Returns `true` iff [f] and [want] are the same finiteness class.
+///
+/// ## Params
+/// - [f]: Finiteness classification.
+/// - [want]: Expected classification.
+///
+/// ## Returns
+/// `true` when both tags agree.
+fin_is(f: ConjFiniteness, want: ConjFiniteness) -> bool = match (f, want) {
+  (#provablyFinite, #provablyFinite) -> true,
+  (#provablyInfinite, #provablyInfinite) -> true,
+  (#unknown, #unknown) -> true,
+  _ -> false,
+};

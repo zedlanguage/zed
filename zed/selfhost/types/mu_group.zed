@@ -1,0 +1,364 @@
+//! Tarjan SCC decomposition and `$O(|G|)$` graph-backed mutual-SCC lowering converting finite mutually
+//! recursive type groups into closed contractive `TypeNode::Mu` types without exponential Bekic expansion
+//! (`R4-02a/mu-types`).
+//!
+//! Mirrors `crates/zed-types/src/mu_group.rs` (`lower_mu_group`, `lower_singleton_scc`, and
+//! `lower_mutual_scc`).
+
+import types.arena_node.{MuGroupData, MuGroupEq, MuMemberLoc, TypeArena, TypeId};
+
+import types.arena_ops_union.{arena_union};
+
+import types.dnf.indices.{solver_capacity, raw_result, typed_ids};
+
+import types.error.{MuError, TypeRefusal};
+
+import types.mu.group_graph.{build_full_dep_graph, compute_scc_carriers, tarjan_sccs_topo};
+
+import types.mu.group_scc.{AllocUnfoldOut, alloc_and_unfold_scc, build_local_scc_eqs, group_bucket};
+
+import types.mu.member.{SolverInternOut, SolverInternRes, try_intern_raw_node};
+
+import types.mu_analysis.{compute_scc_analysis};
+
+import types.mu_subst.{drain_pending_mu_unfoldings, rewrite_mu_vars};
+
+/// Updated [TypeArena] paired with an array of closed lowered `TypeId`s.
+///
+/// ## Fields
+/// - [arena]: Updated owning type arena.
+/// - [ids]: Lowered `TypeId` handles aligned 1-to-1 with the input group equations.
+struct ArenaTys { arena: TypeArena, ids: [int] }
+
+/// Fallible result of validating and lowering a mutually recursive `mu_group`.
+///
+/// ## Variants
+/// - [#ok]: Updated arena and lowered group `TypeId`s ([ArenaTys]).
+/// - [#err]: Admissibility or capacity [MuError].
+type MuGroupRes = #ok(ArenaTys) | #err(MuError);
+
+/// Intermediate state returned after lowering one SCC in [lower_mu_group].
+///
+/// ## Fields
+/// - [arena]: Updated owning type arena.
+/// - [resolved]: Global equation resolution table `(has_ty, ty_id)`.
+/// - [pending]: Updated pending `Mu` unfolding queue.
+struct SccStepOut { arena: TypeArena, resolved: [(bool, int)], pending: [int] }
+
+/// Fallible result of lowering a single mutual SCC.
+///
+/// ## Variants
+/// - [#ok]: Updated [SccStepOut].
+/// - [#refusal]: Arena capacity [TypeRefusal].
+type SccStepRes = #ok(SccStepOut) | #refusal(TypeRefusal);
+
+/// Linear-in-place (`RC=1`) update of `xs[idx]` to [val] for `(bool, int)` arrays.
+///
+/// ## Params
+/// - [xs]: Owned resolution slot array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement `(has_ty, ty_id)` entry.
+///
+/// ## Returns
+/// Updated array, or [xs] unchanged when [idx] is out of bounds.
+local set_resolved(xs: [(bool, int)], idx: int, val: (bool, int)) -> [(bool, int)] {
+  er: [(bool, int)] = [];
+  if idx < 0 || idx >= xs.len then xs else (xs.set(idx, val) else #outOfBounds -> er)
+}
+
+/// Returns `true` iff [xs] contains integer element [target].
+///
+/// ## Params
+/// - [xs]: Integer slice.
+/// - [target]: Element to search for.
+///
+/// ## Returns
+/// `true` when [target] occurs in [xs].
+local slice_has_int(xs: [int], target: int) -> bool = loop i {
+  while i < xs.len;
+  initial .hit = false;
+  hit' = hit || (xs[i] else #outOfBounds -> -1) == target;
+}.hit;
+
+/// Lowers a 1-member SCC (`scc = [idx]`) into a closed `TypeId`.
+///
+/// Substitutes already-resolved dependencies first; if `idx` does not reference itself, returns the
+/// substituted body directly, otherwise remaps `MuVar(idx) -> MuVar(0)` and interns `TypeNode::Mu`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [defs]: Full recursive group equations.
+/// - [idx]: Sole member's global equation index.
+/// - [has_self]: `true` iff `idx` has a self-edge in the full dependency graph.
+/// - [resolved]: Previously lowered equations `(has_ty, ty_id)`.
+/// - [has_resolved]: `true` iff at least one earlier SCC has already been lowered.
+/// - [pending]: Pending `Mu` unfolding worklist.
+///
+/// ## Returns
+/// [SolverInternRes] carrying updated arena, lowered `TypeId`, and pending queue.
+local lower_singleton_scc(
+  arena: TypeArena,
+  defs: [MuGroupEq],
+  idx: int,
+  has_self: bool,
+  resolved: [(bool, int)],
+  has_resolved: bool,
+  pending: [int],
+) -> SolverInternRes {
+  dummy = MuGroupEq(name: #none, body: arena.never);
+  eq = defs[idx] else #outOfBounds -> dummy;
+  // Step 1: substitute any previously lowered upstream SCCs into this equation body.
+  step1: SolverInternRes = if has_resolved {
+    rewrite_mu_vars(arena, eq.body.raw, #substSlice(resolved), pending)
+  } else { #ok(SolverInternOut(arena:, id: eq.body.raw, pending:)) };
+  match step1 {
+    #refusal(r) -> #refusal(r),
+    #ok(s1) -> if !has_self { #ok(s1) } else {
+      // Step 2: remap self-reference `MuVar(idx)` down to innermost `MuVar(0)`.
+      step2: SolverInternRes = if idx == 0 { #ok(s1) } else {
+        rewrite_mu_vars(s1.arena, s1.id, #remapSingle((idx, 0)), s1.pending)
+      };
+      match step2 {
+        #refusal(r) -> #refusal(r),
+        #ok(s2) -> try_intern_raw_node(s2.arena, #mu(eq.name, TypeId(raw: s2.id)), s2.pending),
+      }
+    },
+  }
+}
+
+/// Commits newly allocated mutual SCC handles, 1-step unfoldings, and group metadata into `au.arena` and
+/// populates the corresponding slots of [resolved].
+///
+/// ## Params
+/// - [au]: Output of `alloc_and_unfold_scc`.
+/// - [local_eqs]: Canonical local SCC equations.
+/// - [bucket]: Group hash bucket in the arena index.
+/// - [scc]: Sorted global indices belonging to this SCC.
+/// - [resolved]: Current global resolution array.
+/// - [has_neg_occ]: Precomputed negative-occurrence flag for this SCC.
+/// - [fold_eligible]: Precomputed `.fold`-eligibility flag for this SCC.
+///
+/// ## Returns
+/// Updated [SccStepOut].
+local commit_mutual_scc(
+  au: AllocUnfoldOut,
+  local_eqs: [MuGroupEq],
+  bucket: int,
+  scc: [int],
+  resolved: [(bool, int)],
+  has_neg_occ: bool,
+  fold_eligible: bool,
+) -> SccStepOut {
+  m = scc.len;
+  gid = au.arena.mu_groups.len;
+  // Register 1-step unfoldings, member reverse-index `(gid, local_idx)`, and resolved slots.
+  reg = loop l {
+    while l < m;
+    initial .unf_map = au.arena.mu_unfolded;
+    initial .mem_map = au.arena.mu_member_of;
+    initial .res_arr = resolved;
+    mu_id = au.mu_ids[l] else #outOfBounds -> au.arena.never.raw;
+    unf_id = au.unfolded_bodies[l] else #outOfBounds -> au.arena.never.raw;
+    g_idx = scc[l] else #outOfBounds -> 0;
+    unf_map' = unf_map.set(mu_id, TypeId(raw: unf_id));
+    mem_map' = mem_map.set(mu_id, MuMemberLoc(group_idx: gid, member_idx: l));
+    res_arr' = set_resolved(res_arr, g_idx, (true, mu_id));
+  };
+  group_data = MuGroupData(eqs: local_eqs, members: typed_ids(au.mu_ids), has_neg_occ:, fold_eligible:);
+  previous: [TypeId] = au.arena.buckets.get(bucket) else #notFound -> [];
+  first = group_data.members[0] else #outOfBounds -> au.arena.never;
+  ar_final = au.arena with {
+    buckets = au.arena.buckets.set(bucket, previous.push(first)),
+    mu_unfolded = reg.unf_map,
+    mu_member_of = reg.mem_map,
+    mu_groups = au.arena.mu_groups.push(group_data),
+  };
+  SccStepOut(arena: ar_final, resolved: reg.res_arr, pending: au.pending)
+}
+
+/// Lowers a mutually recursive SCC (`scc.len >= 2`) into `$O(|G|)` graph-backed `MuGroupData` handles,
+/// reusing any structurally identical cached group.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [defs]: Full recursive group equations.
+/// - [scc]: Sorted global equation indices in this mutual SCC.
+/// - [resolved]: Global equation resolution array `(has_ty, ty_id)`.
+/// - [has_resolved]: `true` iff an earlier SCC has been lowered.
+/// - [pending]: Pending `Mu` unfolding worklist.
+///
+/// ## Returns
+/// [SccStepRes] carrying updated arena, resolution table, and pending queue.
+local lower_mutual_scc(
+  arena: TypeArena,
+  defs: [MuGroupEq],
+  scc: [int],
+  resolved: [(bool, int)],
+  has_resolved: bool,
+  pending: [int],
+) -> SccStepRes = match build_local_scc_eqs(arena, defs, scc, resolved, has_resolved, pending) {
+  #refusal(r) -> #refusal(r),
+  #ok(built) -> {
+    bucket = group_bucket(built.eqs);
+    match find_group(built.arena, bucket, built.eqs) {
+      #notFound -> {
+        m = scc.len;
+        member_carriers = compute_scc_carriers(built.arena, built.eqs);
+        (has_neg_occ, fold_eligible) = compute_scc_analysis(built.arena, built.eqs);
+        ei: [int] = [];
+        dummy_eq = MuGroupEq(name: #none, body: built.arena.never);
+        raw_bodies = loop i {
+          while i < m;
+          initial .acc = ei;
+          acc' = acc.push((built.eqs[i] else #outOfBounds -> dummy_eq).body.raw);
+        }.acc;
+        sum_out = raw_result(arena_union(built.arena, typed_ids(raw_bodies)));
+        match solver_capacity(sum_out.arena) {
+          #refusal(r) -> #refusal(r),
+          _ -> match alloc_and_unfold_scc(
+            sum_out.arena,
+            built.eqs,
+            member_carriers,
+            sum_out.id,
+            built.pending,
+          ) {
+            #refusal(r) -> #refusal(r),
+            #ok(au) -> #ok(
+              commit_mutual_scc(au, built.eqs, bucket, scc, resolved, has_neg_occ, fold_eligible),
+            ),
+          },
+        }
+      },
+      gid -> {
+        // Dedup hit: reuse existing closed `Mu` member handles for this exact SCC.
+        empty_eqs: [MuGroupEq] = [];
+        empty_m: [int] = [];
+        dummy_gd = MuGroupData(
+          eqs: empty_eqs,
+          members: typed_ids(empty_m),
+          has_neg_occ: false,
+          fold_eligible: false,
+        );
+        gd = built.arena.mu_groups[gid] else #outOfBounds -> dummy_gd;
+        next_res = loop l {
+          while l < scc.len;
+          initial .res_arr = resolved;
+          g_idx = scc[l] else #outOfBounds -> 0;
+          mem_id = (gd.members[l] else #outOfBounds -> built.arena.never).raw;
+          res_arr' = set_resolved(res_arr, g_idx, (true, mem_id));
+        }.res_arr;
+        #ok(SccStepOut(arena: built.arena, resolved: next_res, pending: built.pending))
+      },
+    }
+  },
+};
+
+/// Lowers a validated mutually recursive group of `$k$` definitions (`MuVar(i)` refers to `defs[i]`) into
+/// `$k$` closed contractive `TypeId`s in `$O(|G| \log |G|)$`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [defs]: Validated mutually recursive equations (`defs.len >= 1`).
+///
+/// ## Returns
+/// `#ok(ArenaTys)` with closed `TypeId`s aligned to [defs], or `#err(#refusal(TypeRefusal))`.
+lower_mu_group(arena: TypeArena, defs: [MuGroupEq]) -> MuGroupRes {
+  n = defs.len;
+  adj = build_full_dep_graph(arena, defs);
+  sccs = tarjan_sccs_topo(adj);
+  empty_res: [(bool, int)] = [];
+  init_res = loop i {
+    while i < n;
+    initial .acc = empty_res;
+    acc' = acc.push((false, arena.never.raw));
+  }.acc;
+  ei: [int] = [];
+  // Lower SCCs in reverse topological order so dependencies are always resolved first.
+  fin = loop si {
+    while si < sccs.len;
+    initial .ar = arena;
+    initial .resolved = init_res;
+    initial .pending = ei;
+    initial has_resolved = false;
+    initial .refused = false;
+    initial .refusal = TypeRefusal(kind: #capacityOverflow, reason: "", repair_hint: "");
+    if !refused {
+      scc = sccs[si] else #outOfBounds -> ei;
+      if scc.len == 1 {
+        idx = scc[0] else #outOfBounds -> 0;
+        has_self = slice_has_int(adj[idx] else #outOfBounds -> ei, idx);
+        match lower_singleton_scc(ar, defs, idx, has_self, resolved, has_resolved, pending) {
+          #refusal(r) -> {
+            refused' = true;
+            refusal' = r;
+          },
+          #ok(out) -> {
+            ar' = out.arena;
+            resolved' = set_resolved(resolved, idx, (true, out.id));
+            pending' = out.pending;
+            has_resolved' = true;
+          },
+        };
+      } else {
+        match lower_mutual_scc(ar, defs, scc, resolved, has_resolved, pending) {
+          #refusal(r) -> {
+            refused' = true;
+            refusal' = r;
+          },
+          #ok(step) -> {
+            ar' = step.arena;
+            resolved' = step.resolved;
+            pending' = step.pending;
+            has_resolved' = true;
+          },
+        };
+      };
+    };
+  };
+  if fin.refused { #err(#refusal(fin.refusal)) } else {
+    match drain_pending_mu_unfoldings(fin.ar, fin.pending) {
+      #refusal(r) -> #err(#refusal(r)),
+      #ok(ar_done) -> {
+        out_ids = loop i {
+          while i < n;
+          initial .ids = ei;
+          (has_ty, ty) = fin.resolved[i] else #outOfBounds -> (false, ar_done.never.raw);
+          ids' = ids.push(if has_ty then ty else ar_done.never.raw);
+        }.ids;
+        #ok(ArenaTys(arena: ar_done, ids: out_ids))
+      },
+    }
+  }
+}
+
+/// Compares group equations structurally after a hash hit.
+local same_equations(a: [MuGroupEq], b: [MuGroupEq]) -> bool = a.len == b.len
+  && loop i {
+    while i < a.len;
+    initial .same = true;
+    same' = same
+      && match (a[i], b[i]) {
+        (#outOfBounds, _) -> false,
+        (_, #outOfBounds) -> false,
+        (x, y) -> x.name == y.name && x.body.raw == y.body.raw,
+      };
+  }.same;
+
+/// Looks up a representative member and verifies its equations on hash collisions.
+local find_group(arena: TypeArena, bucket: int, eqs: [MuGroupEq]) -> int | #notFound {
+  reps: [TypeId] = arena.buckets.get(bucket) else #notFound -> [];
+  loop {
+    initial i = 0;
+    initial .found: int | #notFound = #notFound;
+    while i < reps.len && found == #notFound;
+    i' = i + 1;
+    rep = reps[i] else #outOfBounds -> arena.never;
+    found' = match arena.mu_member_of.get(rep.raw) {
+      #notFound -> #notFound,
+      loc -> match arena.mu_groups[loc.group_idx] {
+        #outOfBounds -> #notFound,
+        group -> if same_equations(group.eqs, eqs) then loc.group_idx else #notFound,
+      },
+    };
+  }.found
+}

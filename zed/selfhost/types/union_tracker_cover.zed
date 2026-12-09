@@ -1,0 +1,235 @@
+//! Indexed unreachable-arm cover lookup ([CoverIndex]) for `MatchTracker`, avoiding `$O(n^2)$` scans across
+//! large arm lists while preserving exact non-truncated covering-arm reporting.
+//!
+//! The lookup side lives in `types.union.cover_find`.
+//!
+//! Mirrors `crates/zed-types/src/union_tracker_cover.rs` line-by-line.
+
+import domains.bound.{Bound, bound_le, bound_lt};
+
+import domains.product.{IntDomain};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.dnf.domain_parts.{domain_has_members, domain_members};
+
+import types.int_set.{IntSpan, int_span_from_interval};
+
+import types.union_tracker_spans.{extract_record_disc_tags};
+
+/// Indexed span entry `(lo, hi, arm_idx)` stored sorted by `lo` inside [CoverIndex].
+///
+/// ## Fields
+/// - [lo]: Inclusive lower [Bound].
+/// - [hi]: Inclusive upper [Bound].
+/// - [arm_idx]: Zero-based covering arm index.
+struct CoverIntSpan { lo: Bound, hi: Bound, arm_idx: int }
+
+/// Indexed storage of reachable unguarded arm covers for `$O(\log n + k)$`
+/// `types.union.cover_find.cover_index_find_covering` queries.
+///
+/// ## Fields
+/// - [bare_atoms]: Map from bare atom `SymId` to arm indices.
+/// - [payload_atoms]: Map from payload atom `SymId` to `(arm_idx, cover_ty)` entries.
+/// - [int_points]: Map from exact integer literal to arm indices.
+/// - [int_spans]: Sorted disjoint [CoverIntSpan] entries.
+/// - [bool_false_arms]: Arm indices covering `false`.
+/// - [bool_true_arms]: Arm indices covering `true`.
+/// - [unit_arms]: Arm indices covering `()`.
+/// - [has_disc]: `true` when discriminated-record indexing is enabled.
+/// - [disc_field]: Discriminant field `SymId`.
+/// - [disc_by_tag]: Map from discriminant bare-atom tag to `(arm_idx, cover_ty)` entries.
+/// - [general]: General `(arm_idx, cover_ty, carrier_mask)` fallback list.
+struct CoverIndex {
+  bare_atoms: Map(int, [int]),
+  payload_atoms: Map(int, [(int, int)]),
+  int_points: Map(int, [int]),
+  int_spans: [CoverIntSpan],
+  bool_false_arms: [int],
+  bool_true_arms: [int],
+  unit_arms: [int],
+  has_disc: bool,
+  disc_field: int,
+  disc_by_tag: Map(int, [(int, int)]),
+  general: [(int, int, int)],
+}
+
+/// Result of `types.union.cover_find.cover_index_find_covering` returning updated [TypeArena] and sorted arm
+/// indices.
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [arms]: Sorted deduplicated covering arm indices.
+struct CoverFindOut { arena: TypeArena, arms: [int] }
+
+/// Creates an empty [CoverIndex] with optional discriminated-record field [disc_field].
+///
+/// ## Params
+/// - [has_disc]: `true` to enable discriminated-record bucketing.
+/// - [disc_field]: Discriminant field `SymId` when [has_disc] is `true`.
+///
+/// ## Returns
+/// Empty [CoverIndex].
+cover_index_new(has_disc: bool, disc_field: int) -> CoverIndex {
+  emi: Map(int, [int]) = {};
+  emp: Map(int, [(int, int)]) = {};
+  es: [CoverIntSpan] = [];
+  ei: [int] = [];
+  eg: [(int, int, int)] = [];
+  CoverIndex(
+    bare_atoms: emi,
+    payload_atoms: emp,
+    int_points: emi,
+    int_spans: es,
+    bool_false_arms: ei,
+    bool_true_arms: ei,
+    unit_arms: ei,
+    has_disc:,
+    disc_field:,
+    disc_by_tag: emp,
+    general: eg,
+  )
+}
+
+/// Partition point: smallest index in [spans] where `!(entry.hi < target)`.
+///
+/// ## Params
+/// - [spans]: Sorted disjoint [CoverIntSpan] array.
+/// - [target]: Target [Bound].
+///
+/// ## Returns
+/// Index in `0..=spans.len`.
+cover_span_lower_bound_hi(spans: [CoverIntSpan], target: Bound) -> int {
+  dummy = CoverIntSpan(lo: #negInf, hi: #negInf, arm_idx: 0);
+  loop {
+    initial .lo = 0;
+    initial hi = spans.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    sp = spans[mid] else #outOfBounds -> dummy;
+    if bound_lt(sp.hi, target) {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Returns `true` iff [sp] overlaps any existing span in [spans].
+///
+/// ## Params
+/// - [spans]: Sorted disjoint [CoverIntSpan] array.
+/// - [sp]: Candidate [IntSpan].
+///
+/// ## Returns
+/// `true` on overlap.
+local cover_span_overlaps(spans: [CoverIntSpan], sp: IntSpan) -> bool {
+  idx = cover_span_lower_bound_hi(spans, sp.lo);
+  if idx >= spans.len { false } else {
+    cur = spans[idx] else #outOfBounds -> CoverIntSpan(lo: #posInf, hi: #negInf, arm_idx: 0);
+    bound_le(cur.lo, sp.hi)
+  }
+}
+
+/// Inserts a non-overlapping [CoverIntSpan] in sorted order into [spans].
+///
+/// ## Params
+/// - [spans]: Existing sorted disjoint spans.
+/// - [entry]: New non-overlapping [CoverIntSpan].
+///
+/// ## Returns
+/// Extended sorted array.
+local insert_cover_span(spans: [CoverIntSpan], entry: CoverIntSpan) -> [CoverIntSpan] {
+  idx = cover_span_lower_bound_hi(spans, entry.lo);
+  spans.slice(0, idx).push(entry).concat(spans.slice(idx, spans.len))
+}
+
+/// Records integer domain [dom] for arm [arm_idx] into [ci].
+///
+/// ## Params
+/// - [ci]: Existing [CoverIndex].
+/// - [arena]: Type arena.
+/// - [arm_idx]: Arm index.
+/// - [cov]: Cover `TypeId`.
+/// - [dom]: Reduced integer domain.
+///
+/// ## Returns
+/// Updated [CoverIndex].
+local record_int_cover(
+  ci: CoverIndex,
+  arena: TypeArena,
+  arm_idx: int,
+  cov: int,
+  dom: IntDomain,
+) -> CoverIndex = if domain_has_members(dom) {
+  ei: [int] = [];
+  next_pts = loop i {
+    while i < domain_members(dom).len;
+    initial .m = ci.int_points;
+    x = domain_members(dom)[i] else #outOfBounds -> 0;
+    cur = m.get(x) else #notFound -> ei;
+    m' = m.set(x, cur.push(arm_idx));
+  }.m;
+  ci with { int_points = next_pts }
+} else if dom.congruence.modulus == 1 {
+  match int_span_from_interval(dom.interval) {
+    #none -> ci with {
+      general = ci.general.push((arm_idx, cov, arena_carriers(arena, TypeId(raw: cov)).bits)),
+    },
+    sp -> if !cover_span_overlaps(ci.int_spans, sp) {
+      entry: CoverIntSpan = CoverIntSpan(lo: sp.lo, hi: sp.hi, arm_idx:);
+      ci with { int_spans = insert_cover_span(ci.int_spans, entry) }
+    } else {
+      ci with { general = ci.general.push((arm_idx, cov, arena_carriers(arena, TypeId(raw: cov)).bits)) }
+    },
+  }
+} else {
+  ci with { general = ci.general.push((arm_idx, cov, arena_carriers(arena, TypeId(raw: cov)).bits)) }
+};
+
+/// Records one reachable unguarded arm cover `(arm_idx, cov)` into [ci].
+///
+/// ## Params
+/// - [ci]: Existing [CoverIndex].
+/// - [arena]: Type arena.
+/// - [arm_idx]: Zero-based arm index.
+/// - [cov]: Non-`never` cover `TypeId`.
+///
+/// ## Returns
+/// Updated [CoverIndex].
+cover_index_record(ci: CoverIndex, arena: TypeArena, arm_idx: int, cov: int) -> CoverIndex {
+  ei: [int] = [];
+  ep: [(int, int)] = [];
+  match arena.nodes[cov] {
+    #atom(sym) -> {
+      cur = ci.bare_atoms.get(sym) else #notFound -> ei;
+      ci with { bare_atoms = ci.bare_atoms.set(sym, cur.push(arm_idx)) }
+    },
+    #atomPayload(tag, _) -> {
+      cur = ci.payload_atoms.get(tag) else #notFound -> ep;
+      ci with { payload_atoms = ci.payload_atoms.set(tag, cur.push((arm_idx, cov))) }
+    },
+    #boolLit(b) -> if b { ci with { bool_true_arms = ci.bool_true_arms.push(arm_idx) } } else {
+      ci with { bool_false_arms = ci.bool_false_arms.push(arm_idx) }
+    },
+    #unit -> ci with { unit_arms = ci.unit_arms.push(arm_idx) },
+    #int(dom) -> record_int_cover(ci, arena, arm_idx, cov, dom),
+    _ -> if ci.has_disc {
+      dt = extract_record_disc_tags(arena, cov, ci.disc_field);
+      if dt.ok {
+        next_bt = loop i {
+          while i < dt.tags.len;
+          initial .m = ci.disc_by_tag;
+          t = dt.tags[i] else #outOfBounds -> 0;
+          cur = m.get(t) else #notFound -> ep;
+          m' = m.set(t, cur.push((arm_idx, cov)));
+        }.m;
+        ci with { disc_by_tag = next_bt }
+      } else {
+        ci with { general = ci.general.push((arm_idx, cov, arena_carriers(arena, TypeId(raw: cov)).bits)) }
+      }
+    } else {
+      ci with { general = ci.general.push((arm_idx, cov, arena_carriers(arena, TypeId(raw: cov)).bits)) }
+    },
+  }
+}

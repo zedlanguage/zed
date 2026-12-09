@@ -1,0 +1,341 @@
+//! Canonical `$O(|G|)$` binder selection and mutual-SCC `where { ... }` formatting helpers for `types.print`.
+//!
+//! Mirrors `crates/zed-types/src/print_mu.rs` in `SyntaxMode::DotAssign` with amortized `$O(1)` indexed
+//! suffix allocation and exact scope restoration.
+
+import intern.interner.{StringInterner};
+
+import types.arena_node.{MuGroupEq, TypeArena, TypeId};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.print.tydoc_pool.{TyDocPool, tydoc_pool_group, tydoc_pool_seq, tydoc_pool_text};
+
+import types.print_doc.{DocPrec, pop_docs, prec_atom, prec_mu};
+
+/// Undo log record restoring one `next_suffix` entry when exiting a mutual SCC.
+///
+/// ## Fields
+/// - [base]: Base binder prefix whose suffix counter was updated.
+/// - [has_prev]: `true` if [base] previously existed in `next_suffix`.
+/// - [prev]: Previous next-suffix value when [has_prev] is `true`.
+struct SuffixUndoEntry { base: Utf8String, has_prev: bool, prev: int }
+
+/// Per-traversal binder scope state shared across singleton and mutual-SCC `Mu` printing.
+///
+/// ## Fields
+/// - [binders]: De Bruijn binder stack (top of stack is `MuVar(0)`).
+/// - [active_binders]: Active binder names in enclosing scope for collision avoidance.
+/// - [next_suffix]: Next candidate numeric suffix per colliding base name (`O(1)` amortized).
+/// - [suffix_undo]: Per-group undo frames restoring [next_suffix] on exit.
+struct MuPrintCtx {
+  binders: [Utf8String],
+  active_binders: Map(Utf8String, bool),
+  next_suffix: Map(Utf8String, int),
+  suffix_undo: [[SuffixUndoEntry]],
+}
+
+/// Output returned by [enter_mu_group] when entering a mutual-SCC member.
+///
+/// ## Fields
+/// - [ok]: `true` when `gid` and `member_idx` resolved to a valid group.
+/// - [entry_name]: Chosen binder name for the entry equation.
+/// - [peer_names]: Chosen binder names for peer equations in `where { ... }`.
+/// - [bodies]: Equation body `TypeId`s ordered `[entry_body, peer_0, ...]`.
+/// - [ctx]: Updated [MuPrintCtx] with all `m` group binders active.
+struct MuGroupEnterOut {
+  ok: bool,
+  entry_name: Utf8String,
+  peer_names: [Utf8String],
+  bodies: [int],
+  ctx: MuPrintCtx,
+}
+
+/// Output returned by [finish_mu_group] after sealing a mutual `where { ... }` doc.
+///
+/// ## Fields
+/// - [ctx]: Restored [MuPrintCtx] with all `m` group binders popped.
+/// - [pool]: Updated [TyDocPool].
+/// - [out]: Updated [DocPrec] output stack.
+struct MuGroupFinishOut { ctx: MuPrintCtx, pool: TyDocPool, out: [DocPrec] }
+
+/// Internal result of [choose_mu_binder_name_indexed].
+///
+/// ## Fields
+/// - [chosen]: Selected non-shadowing binder name.
+/// - [ctx]: Updated [MuPrintCtx].
+/// - [undo]: Updated undo list for the active mutual SCC.
+struct IndexedBinderOut { chosen: Utf8String, ctx: MuPrintCtx, undo: [SuffixUndoEntry] }
+
+/// Creates an empty initial [MuPrintCtx] with zero active binders.
+///
+/// ## Returns
+/// Fresh [MuPrintCtx].
+mu_print_ctx_new() -> MuPrintCtx {
+  es: [Utf8String] = [];
+  ea: Map(Utf8String, bool) = {};
+  en: Map(Utf8String, int) = {};
+  eu: [[SuffixUndoEntry]] = [];
+  MuPrintCtx(binders: es, active_binders: ea, next_suffix: en, suffix_undo: eu)
+}
+
+/// Resolves an optional binder symbol hint to its base name, falling back to `X<depth>`.
+///
+/// Matches Rust `hint.and_then(|sym| interner.resolve(sym)).map_or_else(|| format!("X{depth}"), ...)`.
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [has_hint]: `true` when an optional `SymId` hint is present.
+/// - [hint]: Interned `SymId` hint (valid when [has_hint]).
+/// - [depth]: Current binder nesting depth.
+///
+/// ## Returns
+/// Base binder identifier before collision suffixing.
+local resolve_binder_base(
+  interner: StringInterner,
+  has_hint: bool,
+  hint: int,
+  depth: int,
+) -> Utf8String = if has_hint { interner.strings[hint] else #outOfBounds -> "X" ++ int_to_str(depth) } else {
+  "X" ++ int_to_str(depth)
+};
+
+/// Chooses a deterministic, non-shadowing binder name from an optional symbol hint.
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [has_hint]: `true` when an optional `SymId` hint is present.
+/// - [hint]: Interned `SymId` hint.
+/// - [depth]: Enclosing binder depth used for anonymous `X<depth>` fallback.
+/// - [active]: Currently active binder names in scope.
+///
+/// ## Returns
+/// Deterministic non-colliding binder identifier.
+choose_mu_binder_name(
+  interner: StringInterner,
+  has_hint: bool,
+  hint: int,
+  depth: int,
+  active: Map(Utf8String, bool),
+) -> Utf8String {
+  base = resolve_binder_base(interner, has_hint, hint, depth);
+  if !active.contains(base) { base } else {
+    loop {
+      initial suffix = 1;
+      initial .found = false;
+      initial .chosen = base;
+      while !found;
+      cand = base ++ "_" ++ int_to_str(suffix);
+      if !active.contains(cand) {
+        found' = true;
+        chosen' = cand;
+      } else {
+        suffix' = suffix + 1;
+      };
+    }.chosen
+  }
+}
+
+/// Amortized `$O(1)` variant of [choose_mu_binder_name] for mutual-SCC groups.
+///
+/// Tracks the next free suffix per repeated base name in `ctx.next_suffix` and records undo entries so
+/// [finish_mu_group] restores sibling scope state exactly.
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [has_hint]: `true` when an optional `SymId` hint is present.
+/// - [hint]: Interned `SymId` hint.
+/// - [depth]: Binder depth for anonymous fallback.
+/// - [ctx]: Current [MuPrintCtx].
+/// - [undo]: Active group's undo entry accumulator.
+///
+/// ## Returns
+/// [IndexedBinderOut] with selected name, updated context, and undo log.
+local choose_mu_binder_name_indexed(
+  interner: StringInterner,
+  has_hint: bool,
+  hint: int,
+  depth: int,
+  ctx: MuPrintCtx,
+  undo: [SuffixUndoEntry],
+) -> IndexedBinderOut {
+  base = resolve_binder_base(interner, has_hint, hint, depth);
+  if !ctx.active_binders.contains(base) { IndexedBinderOut(chosen: base, ctx:, undo:) } else {
+    start_suf = ctx.next_suffix.get(base) else #notFound -> 1;
+    // Scan from `start_suf` until an unused `<base>_<suffix>` is found.
+    hit = loop {
+      initial suffix = start_suf;
+      initial .done = false;
+      initial .cand_out = base;
+      initial .next_suf = start_suf;
+      while !done;
+      cand = base ++ "_" ++ int_to_str(suffix);
+      after = suffix + 1;
+      if !ctx.active_binders.contains(cand) {
+        done' = true;
+        cand_out' = cand;
+        next_suf' = after;
+      } else {
+        suffix' = after;
+      };
+    };
+    had_prev = ctx.next_suffix.contains(base);
+    prev_val = ctx.next_suffix.get(base) else #notFound -> 0;
+    entry = SuffixUndoEntry(base:, has_prev: had_prev, prev: prev_val);
+    next_ctx = ctx with { next_suffix = ctx.next_suffix.set(base, hit.next_suf) };
+    IndexedBinderOut(chosen: hit.cand_out, ctx: next_ctx, undo: undo.push(entry))
+  }
+}
+
+/// Prepares `$O(|G|)$` iterative printing for a graph-backed mutual SCC member.
+///
+/// Because each SCC equation references peers via local `MuVar(0..m)` indices, pushing names in reverse binds
+/// `MuVar(j)` directly to `names[j]`.
+///
+/// ## Params
+/// - [arena]: Type arena containing `mu_groups`.
+/// - [interner]: String interner.
+/// - [gid]: Mutual SCC group index.
+/// - [member_idx]: Entry member equation index within the group.
+/// - [ctx]: Current [MuPrintCtx].
+///
+/// ## Returns
+/// [MuGroupEnterOut] with `ok: false` if `gid` or `member_idx` is invalid.
+enter_mu_group(
+  arena: TypeArena,
+  interner: StringInterner,
+  gid: int,
+  member_idx: int,
+  ctx: MuPrintCtx,
+) -> MuGroupEnterOut {
+  es: [Utf8String] = [];
+  ei: [int] = [];
+  eu: [SuffixUndoEntry] = [];
+  match arena.mu_groups[gid] {
+    #outOfBounds -> MuGroupEnterOut(ok: false, entry_name: "", peer_names: es, bodies: ei, ctx:),
+    group -> {
+      m = group.eqs.len;
+      if member_idx < 0 || member_idx >= m {
+        MuGroupEnterOut(ok: false, entry_name: "", peer_names: es, bodies: ei, ctx:)
+      } else {
+        base_depth = ctx.binders.len;
+        dummy_eq = MuGroupEq(name: #none, body: TypeId(raw: 0));
+        // Allocate collision-free names for every equation `0..m` in order.
+        alloc = loop i {
+          while i < m;
+          initial .c = ctx;
+          initial .names = es;
+          initial .undo = eu;
+          eq = group.eqs[i] else #outOfBounds -> dummy_eq;
+          res = choose_mu_binder_name_indexed(
+            interner,
+            match eq.name { #none -> false, _ -> true },
+            eq.name else #none -> 0,
+            base_depth + i,
+            c,
+            undo,
+          );
+          c' = res.ctx with { active_binders = res.ctx.active_binders.set(res.chosen, true) };
+          names' = names.push(res.chosen);
+          undo' = res.undo;
+        };
+        // Push names in reverse so `MuVar(0)` resolves to `names[0]` at stack top.
+        binders2 = loop i {
+          while i < m;
+          initial .bs = alloc.c.binders;
+          bs' = bs.push(alloc.names[m - 1 - i] else #outOfBounds -> "");
+        }.bs;
+        ctx2 = alloc.c with { binders = binders2, suffix_undo = alloc.c.suffix_undo.push(alloc.undo) };
+        entry_name = alloc.names[member_idx] else #outOfBounds -> "";
+        entry_body = (group.eqs[member_idx] else #outOfBounds -> dummy_eq).body.raw;
+        peers = loop j {
+          while j < m;
+          initial .pnames = es;
+          initial .pbodies = [entry_body];
+          if j != member_idx {
+            pnames' = pnames.push(alloc.names[j] else #outOfBounds -> "");
+            pbodies' = pbodies.push((group.eqs[j] else #outOfBounds -> dummy_eq).body.raw);
+          };
+        };
+        MuGroupEnterOut(ok: true, entry_name:, peer_names: peers.pnames, bodies: peers.pbodies, ctx: ctx2)
+      }
+    },
+  }
+}
+
+/// Finishes a mutual SCC `mu <entry>. <entry_body> where { <peer> = <body>, ... }` node, popping its `m`
+/// binders and restoring `next_suffix` undo state cleanly.
+///
+/// ## Params
+/// - [entry_name]: Entry equation binder name.
+/// - [peer_names]: Peer equation binder names in `where { ... }`.
+/// - [ctx]: Active [MuPrintCtx].
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [MuGroupFinishOut] with restored context, updated pool, and resulting doc pushed.
+finish_mu_group(
+  entry_name: Utf8String,
+  peer_names: [Utf8String],
+  ctx: MuPrintCtx,
+  pool: TyDocPool,
+  out: [DocPrec],
+) -> MuGroupFinishOut {
+  m = peer_names.len + 1;
+  es: [Utf8String] = [];
+  eu_frame: [SuffixUndoEntry] = [];
+  eu_stack: [[SuffixUndoEntry]] = [];
+  // Pop the `m` binders pushed by `enter_mu_group` and remove from `active_binders`.
+  popped_b = loop k {
+    while k < m;
+    initial .bs = ctx.binders;
+    initial .act = ctx.active_binders;
+    if bs.len > 0 {
+      (brest, top_b) = bs.pop() else #empty -> (es, "");
+      bs' = brest;
+      act' = act.remove(top_b);
+    };
+  };
+  // Restore `next_suffix` in reverse order from the top undo frame.
+  (undo_rest, frame) = ctx.suffix_undo.pop() else #empty -> (eu_stack, eu_frame);
+  dummy_u = SuffixUndoEntry(base: "", has_prev: false, prev: 0);
+  ns2 = loop k {
+    while k < frame.len;
+    initial .ns = ctx.next_suffix;
+    u = frame[frame.len - 1 - k] else #outOfBounds -> dummy_u;
+    ns' = if u.has_prev then ns.set(u.base, u.prev) else ns.remove(u.base);
+  }.ns;
+  ctx2 = MuPrintCtx(
+    binders: popped_b.bs,
+    active_binders: popped_b.act,
+    next_suffix: ns2,
+    suffix_undo: undo_rest,
+  );
+  // Drain the `m` rendered equation docs (`entry_doc` followed by peer docs).
+  (rest_out, docs) = pop_docs(out, m);
+  dummy_dp = DocPrec(doc: 0, prec: prec_atom());
+  (pool0, entry_doc) = if docs.len > 0 { (pool, (docs[0] else #outOfBounds -> dummy_dp).doc) } else {
+    inv = tydoc_pool_text(pool, "<invalid-type>");
+    (inv.pool, inv.id)
+  };
+  peer_avail = if docs.len > 1 then docs.len - 1 else 0;
+  lim = if peer_names.len < peer_avail then peer_names.len else peer_avail;
+  ei: [int] = [];
+  built = loop i {
+    while i < lim;
+    initial .p = pool0;
+    initial .parts = ei;
+    pname = peer_names[i] else #outOfBounds -> "";
+    pdoc = (docs[i + 1] else #outOfBounds -> dummy_dp).doc;
+    lbl = tydoc_pool_text(p, pname ++ " = ");
+    eq_seq = tydoc_pool_seq(lbl.pool, [lbl.id, pdoc]);
+    p' = eq_seq.pool;
+    parts' = parts.push(eq_seq.id);
+  };
+  mu_hdr = tydoc_pool_text(built.p, "mu " ++ entry_name ++ ". ");
+  where_kw = tydoc_pool_text(mu_hdr.pool, " where ");
+  grp = tydoc_pool_group(where_kw.pool, "{ ", ", ", " }", built.parts);
+  full = tydoc_pool_seq(grp.pool, [mu_hdr.id, entry_doc, where_kw.id, grp.id]);
+  MuGroupFinishOut(ctx: ctx2, pool: full.pool, out: rest_out.push(DocPrec(doc: full.id, prec: prec_mu())))
+}

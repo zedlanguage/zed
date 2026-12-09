@@ -1,0 +1,80 @@
+//! Tracker state and result types for `match` coverage tracking: [MatchTracker], its arm outcome, residue
+//! snapshot and the fallible results of the `types.union_tracker` API.
+//!
+//! Mirrors the type declarations of `crates/zed-types/src/union_tracker.rs`.
+
+import domains.core_rat.{Rat};
+
+import types.arena_node.{TypeArena};
+
+import types.error.{TypeRefusal};
+
+import types.union_tracker_cover.{CoverIndex};
+
+import types.union_tracker_fast.{TrackerMode};
+
+/// Outcome returned by `types.union_tracker.tracker_check_arm` for one `match` arm.
+///
+/// ## Fields
+/// - [matched_ty]: Narrowed scrutinee `TypeId` inside this arm (`never` when unreachable).
+/// - [reachable]: `true` when at least one residual value can reach this arm.
+/// - [covering_arms]: Sorted indices of earlier unguarded arms covering this arm when unreachable.
+struct ArmCheckOutcome { matched_ty: int, reachable: bool, covering_arms: [int] }
+
+/// Snapshot of tracker residue taken before checking an arm for Maranget or-pattern checks.
+///
+/// ## Fields
+/// - [remaining_ty]: Canonical residual `TypeId` captured before the arm.
+/// - [single_product_no_neg]: `true` when residue is an unsubtracted single tuple/record/atomPayload.
+struct ArmResidueSnapshot { remaining_ty: int, single_product_no_neg: bool }
+
+/// Incremental per-`match` residue tracker supporting `$O(1)` / `$O(\log n)` fast paths.
+///
+/// ## Fields
+/// - [scrutinee]: Original match scrutinee `TypeId`.
+/// - [mode]: Current fast or general [TrackerMode].
+/// - [covered_strs]: Set of unguarded matched string literal `SymId`s.
+/// - [covered_rats]: Unguarded matched rational literals.
+/// - [cover_index]: Indexed covering-arm lookup table [CoverIndex].
+/// - [unguarded_str_arms]: First unguarded arm index per matched string literal `SymId`.
+/// - [unguarded_rat_arms]: First unguarded `(rat, arm_idx)` entries.
+/// - [had_subtraction]: `true` once any unguarded arm subtracted coverage.
+struct MatchTracker {
+  scrutinee: int,
+  mode: TrackerMode,
+  covered_strs: Map(int, bool),
+  covered_rats: [Rat],
+  cover_index: CoverIndex,
+  unguarded_str_arms: Map(int, int),
+  unguarded_rat_arms: [(Rat, int)],
+  had_subtraction: bool,
+}
+
+/// Fallible result of `types.union_tracker.tracker_new`.
+///
+/// ## Variants
+/// - [#ok]: Initialized [MatchTracker].
+/// - [#refusal]: Capacity or DNF [TypeRefusal].
+type TrackerRes = #ok(MatchTracker) | #refusal(TypeRefusal);
+
+/// Result of `types.union_tracker.tracker_snapshot`.
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [snapshot]: Captured [ArmResidueSnapshot].
+struct SnapshotOut { arena: TypeArena, snapshot: ArmResidueSnapshot }
+
+/// Result of `types.union_tracker.tracker_check_arm`.
+///
+/// ## Fields
+/// - [tracker]: Updated [MatchTracker].
+/// - [arena]: Updated [TypeArena].
+/// - [outcome]: [ArmCheckOutcome].
+struct CheckArmOut { tracker: MatchTracker, arena: TypeArena, outcome: ArmCheckOutcome }
+
+/// Fallible result of `types.union_tracker.tracker_check_arm`.
+///
+/// ## Variants
+/// - [#ok]: [CheckArmOut].
+/// - [#refusal]: Emptiness or DNF [TypeRefusal].
+type CheckArmRes = #ok(CheckArmOut) | #refusal(TypeRefusal);

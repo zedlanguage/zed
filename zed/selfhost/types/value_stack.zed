@@ -1,0 +1,24 @@
+//! Ordered suffix extraction for iterative solver traversals.
+//!
+//! Mirrors the value stack drains in `crates/zed-types/src/union_project.rs`.
+
+/// Pops up to [count] children from [vals], preserving their evaluation order. When fewer children are
+/// available, returns an empty prefix and all available children.
+pop_ids(vals: [int], count: int) -> ([int], [int]) {
+  empty_values: [int] = [];
+  split = loop {
+    initial .rest = vals;
+    initial .backwards = empty_values;
+    while backwards.len < count && rest.len > 0;
+    (tail, child) = rest.pop() else #empty -> (empty_values, 0);
+    rest' = tail;
+    backwards' = backwards.push(child);
+  };
+  ordered = loop i {
+    while i < split.backwards.len;
+    initial .children = empty_values;
+    child = split.backwards[split.backwards.len - 1 - i] else #outOfBounds -> 0;
+    children' = children.push(child);
+  }.children;
+  (split.rest, ordered)
+}

@@ -1,0 +1,440 @@
+//! Operator precedence table, subtype diff report ([TypeDiffDoc]), and compound `TyDoc` construction helpers
+//! (`wrap_if`, `finish_record_doc`, `finish_array_doc`, `finish_range_doc`, `finish_morphism_doc`).
+//!
+//! Mirrors `crates/zed-types/src/print_doc.rs` in `SyntaxMode::DotAssign` (delegating scalar integer/float
+//! domain formatters to `types.print.domain_fmt`).
+
+import domains.interval.{iv_as_singleton};
+
+import domains.product.{IntDomain};
+
+import domains.units.ext_intern.{str_cmp};
+
+import intern.interner.{StringInterner};
+
+import types.arena_node.{RecordField, RecordType, TypeId};
+
+import types.carrier.{carrier_name};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.dnf.carrier_bits.{carrier_at};
+
+import types.dnf.domain_parts.{domain_has_members, domain_members, order_sign};
+
+import types.dnf.indices.{symbol_text};
+
+import types.error.{TypeRefusal, refusal_display};
+
+import types.float_domain.{FloatDomain};
+
+import types.print.domain_fmt.{fmt_float_domain, fmt_int_domain, format_int_domain_constraint, join_int_dec};
+
+import types.print.tydoc_pool.{
+  TyDocIdRes,
+  TyDocPool,
+  tydoc_pool_group,
+  tydoc_pool_paren,
+  tydoc_pool_seq,
+  tydoc_pool_text,
+};
+
+/// Operator precedence for recursive `mu X. T` types (`0`, lowest).
+///
+/// ## Returns
+/// Precedence level `0`.
+prec_mu() -> int = 0;
+
+/// Operator precedence for function and morphism arrows `A -> B` (`1`).
+///
+/// ## Returns
+/// Precedence level `1`.
+prec_arrow() -> int = 1;
+
+/// Operator precedence for unions `A | B` (`2`).
+///
+/// ## Returns
+/// Precedence level `2`.
+prec_union() -> int = 2;
+
+/// Operator precedence for intersections `A & B` (`3`).
+///
+/// ## Returns
+/// Precedence level `3`.
+prec_inter() -> int = 3;
+
+/// Operator precedence for set differences `A \ B` (`4`).
+///
+/// ## Returns
+/// Precedence level `4`.
+prec_diff() -> int = 4;
+
+/// Operator precedence for prefix negation `!A` (`5`).
+///
+/// ## Returns
+/// Precedence level `5`.
+prec_not() -> int = 5;
+
+/// Operator precedence for atomic and delimited forms (`6`, highest).
+///
+/// ## Returns
+/// Precedence level `6`.
+prec_atom() -> int = 6;
+
+/// Paired pool node handle and surface precedence level on the printer stack.
+///
+/// ## Fields
+/// - [doc]: Pool node ID inside the active [TyDocPool].
+/// - [prec]: Operator precedence in `0..=6`.
+struct DocPrec { doc: int, prec: int }
+
+/// Pops the newest [count] entries from [vals] and restores their source order.
+pop_docs(vals: [DocPrec], count: int) -> ([DocPrec], [DocPrec]) {
+  empty_values: [DocPrec] = [];
+  split = loop {
+    initial .rest = vals;
+    initial .backwards = empty_values;
+    while backwards.len < count && rest.len > 0;
+    (tail, child) = rest.pop() else #empty -> (empty_values, DocPrec(doc: 0, prec: 0));
+    rest' = tail;
+    backwards' = backwards.push(child);
+  };
+  ordered = loop i {
+    while i < split.backwards.len;
+    initial .children = empty_values;
+    child = split.backwards[split.backwards.len - 1 - i] else #outOfBounds -> DocPrec(doc: 0, prec: 0);
+    children' = children.push(child);
+  }.children;
+  (split.rest, ordered)
+}
+
+/// Threaded output returned by `finish_*` helpers that update both pool and stack.
+///
+/// ## Fields
+/// - [pool]: Updated [TyDocPool].
+/// - [out]: Updated [DocPrec] output stack.
+struct DocStackOut { pool: TyDocPool, out: [DocPrec] }
+
+/// Result of [pop_doc] popping the top entry (or allocating `<invalid-type>`).
+///
+/// ## Fields
+/// - [pool]: Updated [TyDocPool].
+/// - [out]: Remaining [DocPrec] stack.
+/// - [item]: Popped (or fallback) [DocPrec].
+struct PopDocOut { pool: TyDocPool, out: [DocPrec], item: DocPrec }
+
+/// Printing form selector for [types.arena_node.TypeNode] `#morphism` nodes.
+///
+/// ## Variants
+/// - [#map]: Finite partial map `Map(K, V)` (`guarantee == never && finite`).
+/// - [#partial]: Possibly infinite partial morphism `K ->? V` (`guarantee == never && !finite`).
+/// - [#twoBound]: Explicit two-bound morphism `G .. P -> V` (`guarantee != never`).
+type MorphPrintKind = #map | #partial | #twoBound;
+
+/// Outcome of a semantic subtyping check stored inside [TypeDiffDoc].
+///
+/// ## Variants
+/// - [#ok]: Decidable subtyping verdict (`true` iff `found <: expected`).
+/// - [#refusal]: Polynomial tractability or capacity [TypeRefusal].
+type DiffVerdict = #ok(bool) | #refusal(TypeRefusal);
+
+/// Structured comparison report explaining a subtype check `found <: expected`.
+///
+/// ## Fields
+/// - [expected]: Canonical formatted expected supertype.
+/// - [found]: Canonical formatted candidate subtype.
+/// - [extra_carriers]: Disjoint carrier indices in `found` absent from `expected`.
+/// - [verdict]: Semantic subtyping outcome ([DiffVerdict]).
+struct TypeDiffDoc { expected: Utf8String, found: Utf8String, extra_carriers: [int], verdict: DiffVerdict }
+
+/// Formats a [TypeRefusal] matching `TypeRefusal::Display` (`<Kind>: <reason> (hint: <hint>)`).
+///
+/// ## Params
+/// - [refusal]: Refusal record to format.
+///
+/// ## Returns
+/// Plain-English refusal message string.
+format_type_refusal(refusal: TypeRefusal) -> Utf8String = refusal_display(refusal);
+
+/// Formats a plain-English summary line for [diff] suitable for type diagnostics.
+///
+/// Mirrors `TypeDiffDoc::summary` in `crates/zed-types/src/print_doc.rs`.
+///
+/// ## Params
+/// - [diff]: Structured subtype diff report.
+///
+/// ## Returns
+/// Diagnostic summary line explaining satisfaction, mismatch, or refusal.
+type_diff_doc_summary(diff: TypeDiffDoc) -> Utf8String = match diff.verdict {
+  #ok(true) -> "`" ++ diff.found ++ "` satisfies `" ++ diff.expected ++ "`",
+  #ok(false) -> if diff.extra_carriers.len == 0 {
+    "expected `" ++ diff.expected ++ "`, found `" ++ diff.found ++ "` (refinement or member mismatch)"
+  } else {
+    extras = loop i {
+      while i < diff.extra_carriers.len;
+      initial .acc = "";
+      c = diff.extra_carriers[i] else #outOfBounds -> -1;
+      cname = carrier_name(carrier_at(c));
+      acc' = if i == 0 then cname else acc ++ ", " ++ cname;
+    }.acc;
+    "expected `"
+      ++ diff.expected
+      ++ "`, found `"
+      ++ diff.found
+      ++ "` (incompatible carriers: "
+      ++ extras
+      ++ ")"
+  },
+  #refusal(refusal) -> "could not verify `"
+    ++ diff.found
+    ++ "` against `"
+    ++ diff.expected
+    ++ "`: "
+    ++ format_type_refusal(refusal),
+};
+
+/// Wraps node [doc] in `#paren(doc)` iff [parens] is `true`.
+///
+/// ## Params
+/// - [pool]: Active document node pool.
+/// - [doc]: Target node handle.
+/// - [parens]: Whether surrounding parentheses are required.
+///
+/// ## Returns
+/// [TyDocIdRes] with wrapped or original node handle.
+wrap_if(pool: TyDocPool, doc: int, parens: bool) -> TyDocIdRes = if parens then tydoc_pool_paren(
+  pool,
+  doc,
+) else TyDocIdRes(pool:, id: doc);
+
+/// Pops the top [DocPrec] from [out], or allocates `<invalid-type>` when empty.
+///
+/// ## Params
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [PopDocOut] with updated pool, popped stack, and top item.
+pop_doc(pool: TyDocPool, out: [DocPrec]) -> PopDocOut {
+  eo: [DocPrec] = [];
+  if out.len == 0 {
+    r = tydoc_pool_text(pool, "<invalid-type>");
+    PopDocOut(pool: r.pool, out: eo, item: DocPrec(doc: r.id, prec: prec_atom()))
+  } else {
+    dummy = DocPrec(doc: 0, prec: prec_atom());
+    (rest, top) = out.pop() else #empty -> (eo, dummy);
+    PopDocOut(pool:, out: rest, item: top)
+  }
+}
+
+/// Formats a canonical [IntDomain] in Zed surface notation (`int`, `7`, `{1, 2}`, `int[...]`).
+///
+/// ## Params
+/// - [dom]: Non-empty canonical integer domain.
+///
+/// ## Returns
+/// Canonical Zed integer type string.
+format_int_domain(dom: IntDomain) -> Utf8String = fmt_int_domain(dom);
+
+/// Formats an IEEE 754 [FloatDomain] together with its surface operator precedence.
+///
+/// ## Params
+/// - [fd]: Precision-tagged floating-point domain.
+///
+/// ## Returns
+/// `(text, precedence)` pair.
+format_float_domain(fd: FloatDomain) -> (Utf8String, int) = fmt_float_domain(fd);
+
+/// Returns a copy of `rec.fields` stably sorted by resolved UTF-8 field name in `$O(k \log k)` time
+/// (independent of interned `SymId` allocation order).
+///
+/// ## Params
+/// - [rec]: Structural record type to print.
+/// - [interner]: String interner resolving field `SymId`s.
+///
+/// ## Returns
+/// Fields ordered lexicographically by resolved identifier name.
+sorted_record_fields_for_print(rec: RecordType, interner: StringInterner) -> [RecordField] {
+  n = rec.fields.len;
+  if n <= 1 { rec.fields } else {
+    // Bottom-up iterative stable merge sort matching Rust `Vec::sort_by`.
+    loop {
+      initial .buf = rec.fields;
+      initial width = 1;
+      while width < n;
+      buf' = merge_pass_fields(buf, width, interner);
+      width' = width * 2;
+    }.buf
+  }
+}
+
+/// Performs one bottom-up stable merge pass over sorted [RecordField] runs of size [width].
+///
+/// ## Params
+/// - [src]: Partially sorted record fields.
+/// - [width]: Current run width (`>= 1`).
+/// - [interner]: String interner resolving field names.
+///
+/// ## Returns
+/// Fields with adjacent runs merged into sorted runs of size `2 * width`.
+local merge_pass_fields(src: [RecordField], width: int, interner: StringInterner) -> [RecordField] {
+  n = src.len;
+  ef: [RecordField] = [];
+  dummy = RecordField(name: 0, ty: TypeId(raw: 0));
+  loop {
+    initial start = 0;
+    initial .out = ef;
+    while start < n;
+    mid = if start + width < n then start + width else n;
+    end = if mid + width < n then mid + width else n;
+    out' = loop {
+      initial i = start;
+      initial j = mid;
+      initial .acc = out;
+      while i < mid || j < end;
+      if i >= mid {
+        acc' = acc.push(src[j] else #outOfBounds -> dummy);
+        j' = j + 1;
+      } else if j >= end {
+        acc' = acc.push(src[i] else #outOfBounds -> dummy);
+        i' = i + 1;
+      } else {
+        a = src[i] else #outOfBounds -> dummy;
+        b = src[j] else #outOfBounds -> dummy;
+        na = symbol_text(interner, a.name);
+        nb = symbol_text(interner, b.name);
+        if order_sign(str_cmp(na, nb)) <= 0 {
+          acc' = acc.push(a);
+          i' = i + 1;
+        } else {
+          acc' = acc.push(b);
+          j' = j + 1;
+        };
+      };
+    }.acc;
+    start' = end;
+  }.out
+}
+
+/// Finishes a non-empty record `{ f: T, ... }` or `{| f: T, ... |}` document.
+///
+/// ## Params
+/// - [interner]: String interner resolving field `SymId`s.
+/// - [names]: Sorted field `SymId` list matching the pushed field value docs.
+/// - [open]: `true` for open `{ ... }`, `false` for closed `{| ... |}`.
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the record group pushed at [prec_atom].
+finish_record_doc(
+  interner: StringInterner,
+  names: [int],
+  open: bool,
+  pool: TyDocPool,
+  out: [DocPrec],
+) -> DocStackOut {
+  (rest, vals) = pop_docs(out, names.len);
+  lim = if names.len < vals.len then names.len else vals.len;
+  dummy = DocPrec(doc: 0, prec: prec_atom());
+  ei: [int] = [];
+  // Pair each resolved field label `fname: ` with its already-built value doc.
+  built = loop i {
+    while i < lim;
+    initial .p = pool;
+    initial .parts = ei;
+    sym = names[i] else #outOfBounds -> -1;
+    val_doc = (vals[i] else #outOfBounds -> dummy).doc;
+    fname = symbol_text(interner, sym);
+    lbl = tydoc_pool_text(p, fname ++ ": ");
+    seq_r = tydoc_pool_seq(lbl.pool, [lbl.id, val_doc]);
+    p' = seq_r.pool;
+    parts' = parts.push(seq_r.id);
+  };
+  open_d = if open then "{ " else "{| ";
+  close_d = if open then " }" else " |}";
+  grp = tydoc_pool_group(built.p, open_d, ", ", close_d, built.parts);
+  DocStackOut(pool: grp.pool, out: rest.push(DocPrec(doc: grp.id, prec: prec_atom())))
+}
+
+/// Finishes an array `[T]`, `[T; N]`, `[T; len {..}]`, or `[T; len ...]` document.
+///
+/// ## Params
+/// - [has_len]: `true` when an explicit length domain [len_dom] is attached.
+/// - [len_dom]: Length [IntDomain] (used when [has_len] is `true`).
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the array document pushed at [prec_atom].
+finish_array_doc(has_len: bool, len_dom: IntDomain, pool: TyDocPool, out: [DocPrec]) -> DocStackOut {
+  popped = pop_doc(pool, out);
+  if !has_len {
+    grp = tydoc_pool_group(popped.pool, "[", "", "]", [popped.item.doc]);
+    DocStackOut(pool: grp.pool, out: popped.out.push(DocPrec(doc: grp.id, prec: prec_atom())))
+  } else {
+    len_suffix = match iv_as_singleton(len_dom.interval) {
+      #none -> if domain_has_members(len_dom) {
+        "; len {" ++ join_int_dec(domain_members(len_dom)) ++ "}]"
+      } else { "; len " ++ format_int_domain_constraint(len_dom) ++ "]" },
+      single -> "; " ++ int_to_str(single) ++ "]",
+    };
+    open_r = tydoc_pool_text(popped.pool, "[");
+    suf_r = tydoc_pool_text(open_r.pool, len_suffix);
+    seq_r = tydoc_pool_seq(suf_r.pool, [open_r.id, popped.item.doc, suf_r.id]);
+    DocStackOut(pool: seq_r.pool, out: popped.out.push(DocPrec(doc: seq_r.id, prec: prec_atom())))
+  }
+}
+
+/// Finishes a range `Range(T)` or `Range(T)[finite]` document.
+///
+/// ## Params
+/// - [explicit_finite]: `true` when `[finite]` suffix must be rendered explicitly.
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the range group pushed at [prec_atom].
+finish_range_doc(explicit_finite: bool, pool: TyDocPool, out: [DocPrec]) -> DocStackOut {
+  popped = pop_doc(pool, out);
+  close = if explicit_finite then ")[finite]" else ")";
+  grp = tydoc_pool_group(popped.pool, "Range(", "", close, [popped.item.doc]);
+  DocStackOut(pool: grp.pool, out: popped.out.push(DocPrec(doc: grp.id, prec: prec_atom())))
+}
+
+/// Finishes a morphism (`Map(K, V)`, `K ->? V`, or `G .. P -> V`) document.
+///
+/// ## Params
+/// - [kind]: Selected [MorphPrintKind] surface form.
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the morphism document pushed at [prec_atom] (`#map`) or [prec_arrow].
+finish_morphism_doc(kind: MorphPrintKind, pool: TyDocPool, out: [DocPrec]) -> DocStackOut {
+  p_val = pop_doc(pool, out);
+  match kind {
+    #map -> {
+      p_key = pop_doc(p_val.pool, p_val.out);
+      grp = tydoc_pool_group(p_key.pool, "Map(", ", ", ")", [p_key.item.doc, p_val.item.doc]);
+      DocStackOut(pool: grp.pool, out: p_key.out.push(DocPrec(doc: grp.id, prec: prec_atom())))
+    },
+    #partial -> {
+      p_key = pop_doc(p_val.pool, p_val.out);
+      kw = wrap_if(p_key.pool, p_key.item.doc, p_key.item.prec < prec_not());
+      arr = tydoc_pool_text(kw.pool, " ->? ");
+      seq_r = tydoc_pool_seq(arr.pool, [kw.id, arr.id, p_val.item.doc]);
+      DocStackOut(pool: seq_r.pool, out: p_key.out.push(DocPrec(doc: seq_r.id, prec: prec_arrow())))
+    },
+    #twoBound -> {
+      p_perm = pop_doc(p_val.pool, p_val.out);
+      p_guar = pop_doc(p_perm.pool, p_perm.out);
+      gw = wrap_if(p_guar.pool, p_guar.item.doc, p_guar.item.prec < prec_not());
+      pw = wrap_if(gw.pool, p_perm.item.doc, p_perm.item.prec < prec_not());
+      dots = tydoc_pool_text(pw.pool, " .. ");
+      arr = tydoc_pool_text(dots.pool, " -> ");
+      seq_r = tydoc_pool_seq(arr.pool, [gw.id, dots.id, pw.id, arr.id, p_val.item.doc]);
+      DocStackOut(pool: seq_r.pool, out: p_guar.out.push(DocPrec(doc: seq_r.id, prec: prec_arrow())))
+    },
+  }
+}

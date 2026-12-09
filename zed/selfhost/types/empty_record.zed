@@ -1,0 +1,434 @@
+//! Exact semantic emptiness reduction for open and closed structural records (`Carrier::Struct`).
+//!
+//! Uses the exact open-record reduction theorem (an open positive record `P` is covered by `$\bigcup_j N_j$`
+//! iff it is covered by the open `N_j` whose required fields are a subset of `dom(P)`), partitioning `dom(P)`
+//! into unmentioned fields (checked for non-emptiness only) and active fields reduced directly to
+//! `TupleWorkState` with omitted open-negative fields mapped to `any`.
+//!
+//! Mirrors `crates/zed-types/src/empty_record.rs` line-by-line.
+
+import domains.injective.types_ops.{sort_ints};
+
+import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, record_type_is_any_struct};
+
+import types.dnf.indices.{field_index};
+
+import types.empty.goal.{GoalNode, GoalPool, SchedOut, goal_alloc, goal_alloc_any, reverse_ints};
+
+import types.empty.states.{
+  CoordSpec,
+  NegBox,
+  coord_spec_empty,
+  coord_spec_new,
+  neg_box_new,
+  opt_memo_none,
+  tuple_work_new_for_params,
+};
+
+/// Pair associating an interned record field `SymId` with its narrowed [CoordSpec].
+///
+/// ## Fields
+/// - [name]: Interned field `SymId`.
+/// - [spec]: Narrowed positive coordinate specification.
+struct NamedCoord { name: int, spec: CoordSpec }
+
+/// Constructs a fallback empty [RecordType] for safe total array indexing.
+///
+/// ## Returns
+/// Closed empty [RecordType].
+local record_type_empty() -> RecordType {
+  ef: [RecordField] = [];
+  RecordType(fields: ef, open: false)
+}
+
+/// Constructs a fallback [NamedCoord].
+///
+/// ## Returns
+/// Fallback [NamedCoord].
+local named_coord_empty() -> NamedCoord = NamedCoord(name: -1, spec: coord_spec_empty());
+
+/// Builds the emptiness [GoalNode] for an unmentioned record field coordinate.
+///
+/// ## Params
+/// - [spec]: Narrowed field coordinate spec.
+///
+/// ## Returns
+/// `#emptyType` for singleton positive field, else `#conjDiff`.
+local coord_spec_empty_goal(spec: CoordSpec) -> GoalNode = if spec.pos.len == 1 && spec.neg.len == 0 {
+  #emptyType(spec.pos[0] else #outOfBounds -> 0)
+} else { #conjDiff((spec.pos, spec.neg)) };
+
+/// Returns `true` iff two sorted [RecordField] lists have identical field names.
+///
+/// ## Params
+/// - [a]: First field list.
+/// - [b]: Second field list.
+///
+/// ## Returns
+/// `true` when lengths and ordered names match.
+local same_field_names(a: [RecordField], b: [RecordField]) -> bool = if a.len != b.len { false } else {
+  dummy = RecordField(name: -1, ty: TypeId(raw: 0));
+  loop i {
+    while i < a.len;
+    initial .ok = true;
+    if ok {
+      fa = a[i] else #outOfBounds -> dummy;
+      fb = b[i] else #outOfBounds -> dummy;
+      if fa.name != fb.name {
+        ok' = false;
+      };
+    };
+  }.ok
+};
+
+/// Returns `true` iff every field name in sorted [sub] occurs in sorted [sup_sorted].
+///
+/// ## Params
+/// - [sub]: Sorted [RecordField] array.
+/// - [sup_sorted]: Sorted `SymId` array.
+///
+/// ## Returns
+/// `true` iff `names(sub) ⊆ sup_sorted`.
+local field_names_subset(sub: [RecordField], sup_sorted: [int]) -> bool {
+  dummy = RecordField(name: -1, ty: TypeId(raw: 0));
+  res = loop {
+    initial .i = 0;
+    initial j = 0;
+    initial .fail = false;
+    while !fail && i < sub.len && j < sup_sorted.len;
+    sn = (sub[i] else #outOfBounds -> dummy).name;
+    tn = sup_sorted[j] else #outOfBounds -> -1;
+    if sn == tn {
+      i' = i + 1;
+      j' = j + 1;
+    } else if sn > tn {
+      j' = j + 1;
+    } else {
+      fail' = true;
+    };
+  };
+  !res.fail && res.i == sub.len
+}
+
+/// Returns `true` iff negative record [neg] can contribute to covering a positive record with sorted field
+/// names [pos_names] and openness [pos_open].
+///
+/// ## Params
+/// - [neg]: Candidate negative [RecordType].
+/// - [pos_names]: Sorted positive field names.
+/// - [pos_open]: `true` when the positive record is open.
+///
+/// ## Returns
+/// `true` iff [neg] survives domain filtering.
+local neg_can_cover(neg: RecordType, pos_names: [int], pos_open: bool) -> bool = if pos_open {
+  neg.open && field_names_subset(neg.fields, pos_names)
+} else if neg.open { field_names_subset(neg.fields, pos_names) } else {
+  neg.fields.len == pos_names.len && field_names_subset(neg.fields, pos_names)
+};
+
+/// Schedules the tuple goal over the active fields of a positive record, one negative box per surviving
+/// negative record, joined with the emptiness checks of unmentioned fields.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [surviving]: Negative [RecordType]s that pass domain filtering.
+/// - [active]: Positive fields named by some surviving negative record (non-empty).
+/// - [pool]: Current [GoalPool].
+/// - [unmentioned]: Goal IDs for unmentioned-field emptiness checks (in push order).
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut] with `ok: true`.
+local schedule_record_tuple(
+  arena: TypeArena,
+  surviving: [RecordType],
+  active: [NamedCoord],
+  pool: GoalPool,
+  unmentioned: [int],
+  out: [int],
+) -> SchedOut {
+  eb: [NegBox] = [];
+  el: [[int]] = [];
+  ecs: [CoordSpec] = [];
+  // A field the negative record leaves unconstrained is `any` in its box.
+  boxes = loop i {
+    while i < surviving.len;
+    initial .acc = eb;
+    n = surviving[i] else #outOfBounds -> record_type_empty();
+    cs = loop j {
+      while j < active.len;
+      initial .c_acc = el;
+      fname = (active[j] else #outOfBounds -> named_coord_empty()).name;
+      fty = field_index(n, fname) else #notFound -> arena.any.raw;
+      c_acc' = c_acc.push([fty]);
+    }.c_acc;
+    acc' = acc.push(neg_box_new(cs));
+  }.acc;
+  coords = loop i {
+    while i < active.len;
+    initial .acc = ecs;
+    acc' = acc.push((active[i] else #outOfBounds -> named_coord_empty()).spec);
+  }.acc;
+  gw = goal_alloc(pool, #tupleWork(tuple_work_new_for_params(coords.len, coords, boxes)));
+  if unmentioned.len == 0 { SchedOut(pool: gw.pool, out: out.push(gw.id), ok: true) } else {
+    any_goals = [gw.id].concat(reverse_ints(unmentioned));
+    ga = goal_alloc_any(gw.pool, any_goals, opt_memo_none());
+    SchedOut(pool: ga.pool, out: out.push(ga.id), ok: true)
+  }
+}
+
+/// Schedules emptiness checks for a single (possibly merged) positive record subtracted by [neg_recs].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_fields]: Sorted `(name, CoordSpec)` fields of the positive record.
+/// - [pos_open]: Openness flag of the positive record.
+/// - [neg_recs]: All negative [RecordType]s in the clause.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut] (`ok: false` when immediately proven non-empty).
+local schedule_single_record(
+  arena: TypeArena,
+  pos_fields: [NamedCoord],
+  pos_open: bool,
+  neg_recs: [RecordType],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  ei: [int] = [];
+  er: [RecordType] = [];
+  enc: [NamedCoord] = [];
+  pos_names = loop i {
+    while i < pos_fields.len;
+    initial .acc = ei;
+    acc' = acc.push((pos_fields[i] else #outOfBounds -> named_coord_empty()).name);
+  }.acc;
+  surviving = loop i {
+    while i < neg_recs.len;
+    initial .acc = er;
+    n = neg_recs[i] else #outOfBounds -> record_type_empty();
+    if neg_can_cover(n, pos_names, pos_open) {
+      acc' = acc.push(n);
+    };
+  }.acc;
+  // Collect all field names constrained by any surviving negative record.
+  es: Map(int, bool) = {};
+  dummy_f = RecordField(name: -1, ty: TypeId(raw: 0));
+  active_names = loop i {
+    while i < surviving.len;
+    initial .m = es;
+    n = surviving[i] else #outOfBounds -> record_type_empty();
+    m' = loop j {
+      while j < n.fields.len;
+      initial .im = m;
+      im' = im.set((n.fields[j] else #outOfBounds -> dummy_f).name, true);
+    }.im;
+  }.m;
+  // Partition positive fields into active fields and unmentioned emptiness checks.
+  part = loop i {
+    while i < pos_fields.len;
+    initial .p = pool;
+    initial .unmentioned = ei;
+    initial .active = enc;
+    nc = pos_fields[i] else #outOfBounds -> named_coord_empty();
+    if active_names.contains(nc.name) {
+      active' = active.push(nc);
+    } else {
+      g = goal_alloc(p, coord_spec_empty_goal(nc.spec));
+      p' = g.pool;
+      unmentioned' = unmentioned.push(g.id);
+    };
+  };
+  if part.active.len == 0 {
+    if surviving.len > 0 { SchedOut(pool: part.p, out:, ok: true) } else if part.unmentioned.len == 0 {
+      SchedOut(pool: part.p, out:, ok: false)
+    } else {
+      ga = goal_alloc_any(part.p, reverse_ints(part.unmentioned), opt_memo_none());
+      SchedOut(pool: ga.pool, out: out.push(ga.id), ok: true)
+    }
+  } else { schedule_record_tuple(arena, surviving, part.active, part.p, part.unmentioned, out) }
+}
+
+/// Merges a conjunction of positive structural records into sorted [NamedCoord]s and combined openness,
+/// returning `#contradicted` if closed schemas disagree.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_conj]: Intersected positive record `TypeId`s.
+///
+/// ## Returns
+/// `#contradicted` or `#merged(([NamedCoord], bool))`.
+local merge_pos_conj_records(arena: TypeArena, pos_conj: [int]) -> #contradicted
+  | #merged(([NamedCoord], bool)) {
+  ei: [int] = [];
+  ef: [RecordField] = [];
+  em: Map(int, [int]) = {};
+  dummy_f = RecordField(name: -1, ty: TypeId(raw: 0));
+  res = loop i {
+    while i < pos_conj.len;
+    initial .open = true;
+    initial .has_closed = false;
+    initial .closed_fields = ef;
+    initial .fmap = em;
+    initial .bad = false;
+    if !bad {
+      p = pos_conj[i] else #outOfBounds -> 0;
+      match arena.nodes[p] {
+        #record(rec) -> {
+          schema_ok = if !rec.open && has_closed { same_field_names(closed_fields, rec.fields) } else {
+            true
+          };
+          if !schema_ok {
+            bad' = true;
+          } else {
+            if !rec.open {
+              has_closed' = true;
+              closed_fields' = rec.fields;
+              open' = false;
+            };
+            fmap' = loop j {
+              while j < rec.fields.len;
+              initial .m = fmap;
+              f = rec.fields[j] else #outOfBounds -> dummy_f;
+              prev = m.get(f.name) else #notFound -> ei;
+              m' = m.set(f.name, prev.push(f.ty.raw));
+            }.m;
+          };
+        },
+        _ -> {
+          bad' = true;
+        },
+      };
+    };
+  };
+  if res.bad || res.has_closed && res.fmap.len != res.closed_fields.len { #contradicted } else {
+    sorted_keys = sort_ints(res.fmap.keys());
+    enc: [NamedCoord] = [];
+    fields = loop i {
+      while i < sorted_keys.len;
+      initial .acc = enc;
+      k = sorted_keys[i] else #outOfBounds -> 0;
+      pos = res.fmap.get(k) else #notFound -> ei;
+      acc' = acc.push(NamedCoord(name: k, spec: coord_spec_new(pos, ei)));
+    }.acc;
+    #merged((fields, res.open))
+  }
+}
+
+/// Schedules emptiness checks for a positive record conjunction.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_conj]: Intersected positive record `TypeId`s.
+/// - [neg_set]: Set of negative `TypeId`s for syntactic cancellation.
+/// - [neg_recs]: Extracted negative [RecordType]s.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut].
+local schedule_positive_conj(
+  arena: TypeArena,
+  pos_conj: [int],
+  neg_set: Map(int, bool),
+  neg_recs: [RecordType],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  cancelled = loop i {
+    while i < pos_conj.len;
+    initial .hit = false;
+    hit' = hit || neg_set.contains(pos_conj[i] else #outOfBounds -> -1);
+  }.hit;
+  if cancelled { SchedOut(pool:, out:, ok: true) } else {
+    match merge_pos_conj_records(arena, pos_conj) {
+      #contradicted -> SchedOut(pool:, out:, ok: true),
+      #merged(pair) -> {
+        (fields, open) = pair;
+        schedule_single_record(arena, fields, open, neg_recs, pool, out)
+      },
+    }
+  }
+}
+
+/// Schedules semantic emptiness checks for a structural-record `CompoundClause`.
+///
+/// Returns `ok: false` immediately when the clause is proven non-empty in `$O(1)$`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_conj]: Positive record conjuncts.
+/// - [pos_disj]: Positive record disjuncts.
+/// - [neg]: Negative record literals.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut].
+schedule_record_clause(
+  arena: TypeArena,
+  pos_conj: [int],
+  pos_disj: [int],
+  neg: [int],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  er: [RecordType] = [];
+  neg_recs = loop i {
+    while i < neg.len;
+    initial .acc = er;
+    n = neg[i] else #outOfBounds -> 0;
+    acc' = match arena.nodes[n] { #record(r) -> acc.push(r), _ -> acc };
+  }.acc;
+  if pos_conj.len == 0 && pos_disj.len == 0 {
+    // Universe `{..} \ (⋃ neg)` is empty iff `{..}` appears in `neg`.
+    has_any = loop i {
+      while i < neg_recs.len;
+      initial .hit = false;
+      hit' = hit || record_type_is_any_struct(neg_recs[i] else #outOfBounds -> record_type_empty());
+    }.hit;
+    SchedOut(pool:, out:, ok: has_any)
+  } else {
+    es: Map(int, bool) = {};
+    neg_set = loop i {
+      while i < neg.len;
+      initial .m = es;
+      m' = m.set(neg[i] else #outOfBounds -> 0, true);
+    }.m;
+    if pos_conj.len > 0 { schedule_positive_conj(arena, pos_conj, neg_set, neg_recs, pool, out) } else {
+      ei: [int] = [];
+      enc: [NamedCoord] = [];
+      dummy_f = RecordField(name: -1, ty: TypeId(raw: 0));
+      res = loop i {
+        while i < pos_disj.len;
+        initial .p = pool;
+        initial .o = out;
+        initial .ok = true;
+        if ok {
+          pid = pos_disj[i] else #outOfBounds -> 0;
+          if !neg_set.contains(pid) {
+            s = match arena.nodes[pid] {
+              #record(rec) -> {
+                fields = loop j {
+                  while j < rec.fields.len;
+                  initial .acc = enc;
+                  f = rec.fields[j] else #outOfBounds -> dummy_f;
+                  acc' = acc.push(NamedCoord(name: f.name, spec: coord_spec_new([f.ty.raw], ei)));
+                }.acc;
+                schedule_single_record(arena, fields, rec.open, neg_recs, p, o)
+              },
+              // Non-record positives contribute no goal.
+              _ -> SchedOut(pool: p, out: o, ok:),
+            };
+            p' = s.pool;
+            o' = s.out;
+            ok' = s.ok;
+          };
+        };
+      };
+      SchedOut(pool: res.p, out: res.o, ok: res.ok)
+    }
+  }
+}

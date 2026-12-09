@@ -1,0 +1,304 @@
+//! Deterministic, allocation-order-independent canonical type document builder (`build_doc_iterative`) used
+//! by the `types.print` entry points.
+//!
+//! Mirrors the work-stack loop and post-order `finish_*` handlers from `crates/zed-types/src/print.rs` in
+//! `SyntaxMode::DotAssign` with zero native recursion and zero dependency on `types.subtype`.
+
+import intern.interner.{StringInterner};
+
+import types.arena_node.{TypeArena};
+
+import types.dnf.indices.{raw_ids, symbol_text};
+
+import types.print.steps.{BuildState, BuildStep, enter_node};
+
+import types.print.tydoc_pool.{
+  TyDocPool,
+  tydoc_pool_append_seq,
+  tydoc_pool_group,
+  tydoc_pool_new,
+  tydoc_pool_seq,
+  tydoc_pool_text,
+};
+
+import types.print_doc.{
+  DocPrec,
+  DocStackOut,
+  finish_array_doc,
+  finish_morphism_doc,
+  finish_range_doc,
+  finish_record_doc,
+  pop_doc,
+  pop_docs,
+  prec_arrow,
+  prec_atom,
+  prec_diff,
+  prec_inter,
+  prec_mu,
+  prec_not,
+  prec_union,
+  wrap_if,
+};
+
+import types.print_mu.{finish_mu_group, mu_print_ctx_new};
+
+import types.print_sort.{finish_assoc_op};
+
+import types.print_tydoc.{TyDoc, tydoc_pool_finish};
+
+/// Finishes a payload-carrying atom `#tag(<payload>)` document.
+///
+/// ## Params
+/// - [interner]: String interner resolving [tag].
+/// - [tag]: Atom tag `SymId`.
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the atom-payload sequence pushed at [prec_atom].
+local finish_atom_payload(
+  interner: StringInterner,
+  tag: int,
+  pool: TyDocPool,
+  out: [DocPrec],
+) -> DocStackOut {
+  popped = pop_doc(pool, out);
+  name = symbol_text(interner, tag);
+  open_r = tydoc_pool_text(popped.pool, "#" ++ name ++ "(");
+  close_r = tydoc_pool_text(open_r.pool, ")");
+  seq_r = tydoc_pool_seq(close_r.pool, [open_r.id, popped.item.doc, close_r.id]);
+  DocStackOut(pool: seq_r.pool, out: popped.out.push(DocPrec(doc: seq_r.id, prec: prec_atom())))
+}
+
+/// Finishes an `n`-element tuple `(T0, ...)` or 1-tuple `(T0,)` document.
+///
+/// ## Params
+/// - [n]: Number of tuple element docs to drain from [out].
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the tuple `#group` pushed at [prec_atom].
+local finish_tuple(n: int, pool: TyDocPool, out: [DocPrec]) -> DocStackOut {
+  (rest, sliced) = pop_docs(out, n);
+  dummy = DocPrec(doc: 0, prec: prec_atom());
+  parts = loop i {
+    while i < sliced.len;
+    initial .acc: [int] = [];
+    acc' = acc.push((sliced[i] else #outOfBounds -> dummy).doc);
+  }.acc;
+  grp = if parts.len == 1 { tydoc_pool_group(pool, "(", "", ",)", parts) } else {
+    tydoc_pool_group(pool, "(", ", ", ")", parts)
+  };
+  DocStackOut(pool: grp.pool, out: rest.push(DocPrec(doc: grp.id, prec: prec_atom())))
+}
+
+/// Finishes a first-class function `(P0, ...) -> R` document.
+///
+/// Preserves Rust's exact `sep` (`""` when [single_tuple], `", "` otherwise) for structural
+/// [types.print_tydoc.tydoc_eq] parity.
+///
+/// ## Params
+/// - [param_count]: Number of parameter docs below the return doc on [out].
+/// - [single_tuple]: `true` when the sole parameter is itself a tuple type.
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the function sequence pushed at [prec_arrow].
+local finish_fn(param_count: int, single_tuple: bool, pool: TyDocPool, out: [DocPrec]) -> DocStackOut {
+  p_ret = pop_doc(pool, out);
+  (rest, sliced) = pop_docs(p_ret.out, param_count);
+  dummy = DocPrec(doc: 0, prec: prec_atom());
+  params = loop i {
+    while i < sliced.len;
+    initial .acc: [int] = [];
+    acc' = acc.push((sliced[i] else #outOfBounds -> dummy).doc);
+  }.acc;
+  sep = if single_tuple then "" else ", ";
+  param_doc = tydoc_pool_group(p_ret.pool, "(", sep, ")", params);
+  arr = tydoc_pool_text(param_doc.pool, " -> ");
+  seq_r = tydoc_pool_seq(arr.pool, [param_doc.id, arr.id, p_ret.item.doc]);
+  DocStackOut(pool: seq_r.pool, out: rest.push(DocPrec(doc: seq_r.id, prec: prec_arrow())))
+}
+
+/// Finishes a unary delimited container such as `Set(<elem>)`.
+///
+/// ## Params
+/// - [open]: Opening delimiter string.
+/// - [close]: Closing delimiter string.
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the unary `#group` pushed at [prec_atom].
+local finish_unary(open: Utf8String, close: Utf8String, pool: TyDocPool, out: [DocPrec]) -> DocStackOut {
+  popped = pop_doc(pool, out);
+  grp = tydoc_pool_group(popped.pool, open, "", close, [popped.item.doc]);
+  DocStackOut(pool: grp.pool, out: popped.out.push(DocPrec(doc: grp.id, prec: prec_atom())))
+}
+
+/// Finishes a complement `!A` document with minimal parentheses (`prec < prec_not`).
+///
+/// ## Params
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the negated sequence pushed at [prec_not].
+local finish_neg(pool: TyDocPool, out: [DocPrec]) -> DocStackOut {
+  popped = pop_doc(pool, out);
+  wr = wrap_if(popped.pool, popped.item.doc, popped.item.prec < prec_not());
+  bang = tydoc_pool_text(wr.pool, "!");
+  seq_r = tydoc_pool_seq(bang.pool, [bang.id, wr.id]);
+  DocStackOut(pool: seq_r.pool, out: popped.out.push(DocPrec(doc: seq_r.id, prec: prec_not())))
+}
+
+/// Finishes a set difference `lhs \ rhs` document, flattening left-nested difference chains (`A \ B \ C`)
+/// into a single `#seq` node.
+///
+/// ## Params
+/// - [lhs_is_diff]: `true` when the LHS node is itself a `#diff`.
+/// - [pool]: Active document node pool.
+/// - [out]: Current printer output stack.
+///
+/// ## Returns
+/// [DocStackOut] with the difference sequence pushed at [prec_diff].
+local finish_diff(lhs_is_diff: bool, pool: TyDocPool, out: [DocPrec]) -> DocStackOut {
+  p_rhs = pop_doc(pool, out);
+  p_lhs = pop_doc(p_rhs.pool, p_rhs.out);
+  lhs_w = wrap_if(p_lhs.pool, p_lhs.item.doc, !lhs_is_diff && p_lhs.item.prec < prec_not());
+  rhs_w = wrap_if(lhs_w.pool, p_rhs.item.doc, p_rhs.item.prec < prec_not());
+  sep = tydoc_pool_text(rhs_w.pool, " \\ ");
+  res = if lhs_is_diff { tydoc_pool_append_seq(sep.pool, lhs_w.id, sep.id, rhs_w.id) } else {
+    tydoc_pool_seq(sep.pool, [lhs_w.id, sep.id, rhs_w.id])
+  };
+  DocStackOut(pool: res.pool, out: p_lhs.out.push(DocPrec(doc: res.id, prec: prec_diff())))
+}
+
+/// Finishes a singleton recursive `mu <binder>. <body>` document and pops its binder.
+///
+/// ## Params
+/// - [binder]: Chosen binder name for this `Mu`.
+/// - [st]: Running [BuildState].
+///
+/// ## Returns
+/// Updated [BuildState].
+local finish_mu(binder: Utf8String, st: BuildState) -> BuildState {
+  es: [Utf8String] = [];
+  ctx2 = if st.mu_ctx.binders.len > 0 {
+    (brest, popped_b) = st.mu_ctx.binders.pop() else #empty -> (es, "");
+    st.mu_ctx with { binders = brest, active_binders = st.mu_ctx.active_binders.remove(popped_b) }
+  } else { st.mu_ctx };
+  p_body = pop_doc(st.pool, st.out);
+  hdr = tydoc_pool_text(p_body.pool, "mu " ++ binder ++ ". ");
+  seq_r = tydoc_pool_seq(hdr.pool, [hdr.id, p_body.item.doc]);
+  st with { pool = seq_r.pool, out = p_body.out.push(DocPrec(doc: seq_r.id, prec: prec_mu())), mu_ctx = ctx2 }
+}
+
+/// Applies one popped [BuildStep] to [st].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [interner]: String interner.
+/// - [st]: Running [BuildState] with current step already popped from `work`.
+/// - [step]: Popped [BuildStep] to execute.
+///
+/// ## Returns
+/// Updated [BuildState].
+local step_build(
+  arena: TypeArena,
+  interner: StringInterner,
+  st: BuildState,
+  step: BuildStep,
+) -> BuildState = match step {
+  #enter(id) -> enter_node(arena, interner, id, st),
+  #finishAtomPayload(tag) -> {
+    r = finish_atom_payload(interner, tag, st.pool, st.out);
+    st with { pool = r.pool, out = r.out }
+  },
+  #finishTuple(n) -> {
+    r = finish_tuple(n, st.pool, st.out);
+    st with { pool = r.pool, out = r.out }
+  },
+  #finishRecord(rp) -> {
+    (names, open) = rp;
+    r = finish_record_doc(interner, names, open, st.pool, st.out);
+    st with { pool = r.pool, out = r.out }
+  },
+  #finishFn(fp) -> {
+    (param_count, single_tuple) = fp;
+    r = finish_fn(param_count, single_tuple, st.pool, st.out);
+    st with { pool = r.pool, out = r.out }
+  },
+  #finishArray(ap) -> {
+    (has_len, len_dom) = ap;
+    r = finish_array_doc(has_len, len_dom, st.pool, st.out);
+    st with { pool = r.pool, out = r.out }
+  },
+  #finishSet -> {
+    r = finish_unary("Set(", ")", st.pool, st.out);
+    st with { pool = r.pool, out = r.out }
+  },
+  #finishRange(exp_fin) -> {
+    r = finish_range_doc(exp_fin, st.pool, st.out);
+    st with { pool = r.pool, out = r.out }
+  },
+  #finishMorphism(kind) -> {
+    r = finish_morphism_doc(kind, st.pool, st.out);
+    st with { pool = r.pool, out = r.out }
+  },
+  #finishUnion(parent) -> match arena.nodes[parent] {
+    #union(ids_ids) -> {
+      ids = raw_ids(ids_ids);
+      r = finish_assoc_op(arena, interner, ids, " | ", prec_union(), st.pool, st.out);
+      st with { pool = r.pool, out = r.out }
+    },
+    _ -> st,
+  },
+  #finishInter(parent) -> match arena.nodes[parent] {
+    #inter(ids_ids) -> {
+      ids = raw_ids(ids_ids);
+      r = finish_assoc_op(arena, interner, ids, " & ", prec_inter(), st.pool, st.out);
+      st with { pool = r.pool, out = r.out }
+    },
+    _ -> st,
+  },
+  #finishNeg -> {
+    r = finish_neg(st.pool, st.out);
+    st with { pool = r.pool, out = r.out }
+  },
+  #finishDiff(lhs_is_diff) -> {
+    r = finish_diff(lhs_is_diff, st.pool, st.out);
+    st with { pool = r.pool, out = r.out }
+  },
+  #finishMu(binder) -> finish_mu(binder, st),
+  #finishMuGroup(gp) -> {
+    (entry_name, peer_names) = gp;
+    r = finish_mu_group(entry_name, peer_names, st.mu_ctx, st.pool, st.out);
+    st with { pool = r.pool, out = r.out, mu_ctx = r.ctx }
+  },
+};
+
+/// Runs the explicit worklist loop to construct the canonical [TyDoc] for [root].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [interner]: String interner.
+/// - [root]: Valid `TypeId` handle.
+///
+/// ## Returns
+/// Canonical [TyDoc] tree.
+build_doc_iterative(arena: TypeArena, interner: StringInterner, root: int) -> TyDoc {
+  ew: [BuildStep] = [];
+  eo: [DocPrec] = [];
+  init = BuildState(work: [#enter(root)], pool: tydoc_pool_new(), out: eo, mu_ctx: mu_print_ctx_new());
+  fin = loop {
+    initial .st = init;
+    while st.work.len > 0;
+    (wrest, step) = st.work.pop() else #empty -> (ew, #finishSet);
+    st' = step_build(arena, interner, st with { work = wrest }, step);
+  }.st;
+  top = pop_doc(fin.pool, fin.out);
+  tydoc_pool_finish(top.pool, top.item.doc)
+}

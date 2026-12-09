@@ -1,0 +1,320 @@
+//! Coordinate region expansion and fixpoint unit-box elimination for tuple and structural record witness
+//! synthesis.
+//!
+//! Mirrors `expand_coord_at` and `reduce_unit_boxes` from `crates/zed-types/src/union_witness_compound.rs`
+//! (candidate collection lives in `types.union.witness_cands` and `witness_to_exact_type` in
+//! `types.union.witness_data`).
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.dnf.indices.{raw_result, typed_ids};
+
+import types.empty.{EmptyEngine, empty_engine_new, engine_is_empty};
+
+import types.error.{TypeRefusal};
+
+/// Strategy for pruning active negative boxes after picking one coordinate witness.
+///
+/// ## Variants
+/// - [#clearAll]: Witness avoids every active negative box on this coordinate.
+/// - [#keepSame]: Witness hits all active negative boxes; none pruned on this coordinate.
+/// - [#filterByWitness]: Witness avoids `excluded_box`; filter remaining boxes by intersection.
+type NextBoxMode = #clearAll | #keepSame | #filterByWitness(int);
+
+/// Result of [expand_coord_at].
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [attempts]: Candidate `(region_ty, next_mode)` pairs.
+struct ExpandCoordOut { arena: TypeArena, attempts: [(int, NextBoxMode)] }
+
+/// Result of [reduce_unit_boxes].
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [coords]: Narrowed coordinate types.
+/// - [boxes]: Remaining non-unit negative boxes.
+struct ReducedCoordBoxes { arena: TypeArena, coords: [int], boxes: [[int]] }
+
+/// Fallible result of [reduce_unit_boxes].
+///
+/// ## Variants
+/// - [#empty]: Unit propagation proved the tuple/record completely covered.
+/// - [#some]: Reduced [ReducedCoordBoxes] still potentially inhabited.
+/// - [#refusal]: Emptiness engine [TypeRefusal].
+type ReduceUnitRes = #empty | #some(ReducedCoordBoxes) | #refusal(TypeRefusal);
+
+/// Expands candidate coordinate regions `(region_ty, next_mode)` at [coord_idx].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [base_ty]: Positive coordinate `TypeId`.
+/// - [boxes]: All negative box coordinate arrays.
+/// - [active]: Indices of currently active negative boxes.
+/// - [coord_idx]: Current coordinate axis.
+///
+/// ## Returns
+/// [ExpandCoordOut].
+expand_coord_at(
+  arena: TypeArena,
+  base_ty: int,
+  boxes: [[int]],
+  active: [int],
+  coord_idx: int,
+) -> ExpandCoordOut {
+  ei: [int] = [];
+  neg_tys = loop i {
+    while i < active.len;
+    initial .acc = ei;
+    bi = active[i] else #outOfBounds -> 0;
+    row = boxes[bi] else #outOfBounds -> ei;
+    acc' = acc.push(row[coord_idx] else #outOfBounds -> arena.never.raw);
+  }.acc;
+  u = raw_result(arena_union(arena, typed_ids(neg_tys)));
+  out_all = raw_result(arena_diff(u.arena, TypeId(raw: base_ty), TypeId(raw: u.id)));
+  ea: [(int, NextBoxMode)] = [];
+  o0: [(int, NextBoxMode)] = if out_all.id != out_all.arena.never.raw then ea.push(
+    (out_all.id, #clearAll),
+  ) else ea;
+  em: Map(int, bool) = {};
+  res = loop i {
+    while i < active.len;
+    initial .ar = out_all.arena;
+    initial .out: [(int, NextBoxMode)] = o0;
+    initial seen = em;
+    bi = active[i] else #outOfBounds -> 0;
+    row = boxes[bi] else #outOfBounds -> ei;
+    d = raw_result(
+      arena_diff(ar, TypeId(raw: base_ty), TypeId(raw: row[coord_idx] else #outOfBounds -> ar.never.raw)),
+    );
+    ar' = d.arena;
+    if d.id != d.arena.never.raw && !seen.contains(d.id) {
+      seen' = seen.set(d.id, true);
+      out' = out.push((d.id, #filterByWitness(bi)));
+    };
+  };
+  final_out: [(int, NextBoxMode)] = if res.out.len == 0 && base_ty != res.ar.never.raw {
+    res.out.push((base_ty, #keepSame))
+  } else { res.out };
+  ExpandCoordOut(arena: res.ar, attempts: final_out)
+}
+
+/// Result of classifying one negative box against current coordinates.
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [uncovered]: Up to 2 uncovered axis indices (`[]` means box covers all coords).
+/// - [refused]: `true` if emptiness check refused.
+/// - [refusal]: Stored [TypeRefusal].
+struct BoxUncoveredOut { arena: TypeArena, uncovered: [int], refused: bool, refusal: TypeRefusal }
+
+/// Computes up to 2 coordinate axes of [coords] not covered by negative box [box_row].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [coords]: Current positive coordinate `TypeId`s.
+/// - [box_row]: Negative box coordinate `TypeId`s.
+///
+/// ## Returns
+/// [BoxUncoveredOut].
+local box_uncovered_axes(arena: TypeArena, coords: [int], box_row: [int]) -> BoxUncoveredOut {
+  eds: [(int, int)] = [];
+  diffs = loop r {
+    while r < coords.len;
+    initial .dar = arena;
+    initial .ds = eds;
+    cty = coords[r] else #outOfBounds -> dar.never.raw;
+    bty = box_row[r] else #outOfBounds -> dar.never.raw;
+    if bty != cty {
+      d = raw_result(arena_diff(dar, TypeId(raw: cty), TypeId(raw: bty)));
+      dar' = d.arena;
+      ds' = ds.push((r, d.id));
+    };
+  };
+  ei: [int] = [];
+  unc = loop di {
+    while di < diffs.ds.len;
+    initial .eng: EmptyEngine = empty_engine_new(diffs.dar);
+    initial .uacc = ei;
+    initial .uref = false;
+    initial .urefusal = TypeRefusal(kind: #domain(#modulusOverflow), reason: "", repair_hint: "");
+    if !uref && uacc.len < 2 {
+      (r, d_id) = diffs.ds[di] else #outOfBounds -> (0, 0);
+      match engine_is_empty(eng, d_id) {
+        #refusal(ref_err) -> {
+          uref' = true;
+          urefusal' = ref_err;
+        },
+        #ok(out) -> {
+          eng' = out.engine;
+          uacc' = if out.ans then uacc else uacc.push(r);
+        },
+      };
+    };
+  };
+  BoxUncoveredOut(arena: diffs.dar, uncovered: unc.uacc, refused: unc.uref, refusal: unc.urefusal)
+}
+
+/// Result of one full unit-propagation sweep across `boxes`.
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [next_boxes]: Remaining oblique boxes.
+/// - [unit_negs]: Per-axis collected unit-box negative `TypeId`s.
+/// - [applied]: `true` when at least one unit box fired.
+/// - [covered]: `true` when some box completely covered `coords`.
+/// - [refused]: `true` on refusal.
+/// - [refusal]: Stored [TypeRefusal].
+struct UnitPassOut {
+  arena: TypeArena,
+  next_boxes: [[int]],
+  unit_negs: [[int]],
+  applied: bool,
+  covered: bool,
+  refused: bool,
+  refusal: TypeRefusal,
+}
+
+/// Runs one unit-propagation pass across all boxes in [boxes].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [coords]: Current positive coordinate `TypeId`s.
+/// - [boxes]: Current negative box rows.
+///
+/// ## Returns
+/// [UnitPassOut].
+local run_unit_box_pass(arena: TypeArena, coords: [int], boxes: [[int]]) -> UnitPassOut {
+  ei: [int] = [];
+  eii: [[int]] = [];
+  init_negs = loop r {
+    while r < coords.len;
+    initial .acc = eii;
+    acc' = acc.push(ei);
+  }.acc;
+  pass = loop bi {
+    while bi < boxes.len;
+    initial .par = arena;
+    initial .next_bs = eii;
+    initial .unegs = init_negs;
+    initial .applied = false;
+    initial .pcov = false;
+    initial .pref = false;
+    initial .prefusal = TypeRefusal(kind: #domain(#modulusOverflow), reason: "", repair_hint: "");
+    if !pcov && !pref {
+      b = boxes[bi] else #outOfBounds -> ei;
+      u = box_uncovered_axes(par, coords, b);
+      par' = u.arena;
+      if u.refused {
+        pref' = true;
+        prefusal' = u.refusal;
+      } else if u.uncovered.len == 0 {
+        pcov' = true;
+      } else if u.uncovered.len == 1 {
+        only_r = u.uncovered[0] else #outOfBounds -> 0;
+        old_row = unegs[only_r] else #outOfBounds -> ei;
+        b_r = b[only_r] else #outOfBounds -> u.arena.never.raw;
+        unegs' = if only_r < 0 || only_r >= unegs.len { unegs } else {
+          unegs.set(only_r, old_row.push(b_r)) else #outOfBounds -> eii
+        };
+        applied' = true;
+      } else {
+        next_bs' = next_bs.push(b);
+      };
+    };
+  };
+  UnitPassOut(
+    arena: pass.par,
+    next_boxes: pass.next_bs,
+    unit_negs: pass.unegs,
+    applied: pass.applied,
+    covered: pass.pcov,
+    refused: pass.pref,
+    refusal: pass.prefusal,
+  )
+}
+
+/// Eliminates unit boxes (those covering `arity - 1` coordinates) to fixpoint.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [coords]: Positive coordinate `TypeId`s.
+/// - [boxes]: Negative box coordinate arrays.
+///
+/// ## Returns
+/// [ReduceUnitRes].
+reduce_unit_boxes(arena: TypeArena, coords: [int], boxes: [[int]]) -> ReduceUnitRes {
+  ei: [int] = [];
+  fin = loop {
+    initial .ar = arena;
+    initial .cs = coords;
+    initial .bs = boxes;
+    initial .done = false;
+    initial .covered = false;
+    initial .refused = false;
+    initial .refusal = TypeRefusal(kind: #domain(#modulusOverflow), reason: "", repair_hint: "");
+    while !done && !covered && !refused && bs.len > 0;
+    pass = run_unit_box_pass(ar, cs, bs);
+    if pass.refused {
+      ar' = pass.arena;
+      refused' = true;
+      refusal' = pass.refusal;
+    } else if pass.covered {
+      ar' = pass.arena;
+      covered' = true;
+    } else if !pass.applied {
+      ar' = pass.arena;
+      bs' = pass.next_boxes;
+      done' = true;
+    } else {
+      upd = loop r {
+        while r < cs.len;
+        initial .uar = pass.arena;
+        initial .ncs = ei;
+        cty = cs[r] else #outOfBounds -> uar.never.raw;
+        negs = pass.unit_negs[r] else #outOfBounds -> ei;
+        if negs.len > 0 {
+          u = raw_result(arena_union(uar, typed_ids(negs)));
+          d = raw_result(arena_diff(u.arena, TypeId(raw: cty), TypeId(raw: u.id)));
+          uar' = d.arena;
+          ncs' = ncs.push(d.id);
+        } else {
+          ncs' = ncs.push(cty);
+        };
+      };
+      chk = loop r {
+        while r < upd.ncs.len;
+        initial .eng: EmptyEngine = empty_engine_new(upd.uar);
+        initial .any_emp = false;
+        initial .cref = false;
+        initial .crefusal = refusal;
+        if !any_emp && !cref {
+          match engine_is_empty(eng, upd.ncs[r] else #outOfBounds -> upd.uar.never.raw) {
+            #refusal(ref_err) -> {
+              cref' = true;
+              crefusal' = ref_err;
+            },
+            #ok(out) -> {
+              eng' = out.engine;
+              any_emp' = out.ans;
+            },
+          };
+        };
+      };
+      ar' = upd.uar;
+      cs' = upd.ncs;
+      bs' = pass.next_boxes;
+      if chk.cref {
+        refused' = true;
+        refusal' = chk.crefusal;
+      } else if chk.any_emp {
+        covered' = true;
+      };
+    };
+  };
+  if fin.refused { #refusal(fin.refusal) } else if fin.covered { #empty } else {
+    #some(ReducedCoordBoxes(arena: fin.ar, coords: fin.cs, boxes: fin.bs))
+  }
+}

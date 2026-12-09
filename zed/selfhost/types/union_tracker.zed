@@ -1,0 +1,398 @@
+//! Incremental `$O(n \log n)` `match` coverage, narrowing, and unreachable-arm tracking ([MatchTracker]).
+//!
+//! The tracker types live in `types.union.tracker_state` and the literal or-pattern helpers in
+//! `types.union.tracker_lit_or`.
+//!
+//! Mirrors `crates/zed-types/src/union_tracker.rs` line-by-line (zero native recursion).
+
+import domains.core_rat.{Rat};
+
+import intern.interner.{StringInterner};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.carrier.{carrier_bit_index};
+
+import types.dnf.indices.{solver_capacity, ArenaTy, raw_result, typed_ids};
+
+import types.empty.{BoolRes, empty_engine_new, engine_is_empty};
+
+import types.error.{TypeRefusal};
+
+import types.float_domain.{float_kind_carrier};
+
+import types.union.{narrow_union_type};
+
+import types.union.fast_atoms.{check_fast_atoms};
+
+import types.union.fast_float.{check_fast_float};
+
+import types.union.fast_records.{check_fast_records};
+
+import types.union.pat.{PatArena, pat_accept_with_override, pat_get, pat_types};
+
+import types.union.tracker_lit_or.{check_rat_lit_or, check_str_lit_or, find_covering_arms, record_or_lits};
+
+import types.union.tracker_state.{
+  ArmCheckOutcome,
+  ArmResidueSnapshot,
+  CheckArmOut,
+  CheckArmRes,
+  MatchTracker,
+  SnapshotOut,
+  TrackerRes,
+};
+
+import types.union.witness_data.{WitnessHints};
+
+import types.union_tracker_cover.{cover_index_new, cover_index_record};
+
+import types.union_tracker_fast.{
+  FastArmOut,
+  check_fast_int,
+  classify_scrutinee_mode,
+  materialize_mode,
+  mode_is_empty,
+  subtract_flat_union,
+};
+
+import types.union_tracker_spans.{collect_pure_lit_or, or_alt_shadowed_by_prev_lits};
+
+import types.union_witness.{FindWitnessesRes, find_witnesses_with_hints};
+
+/// Result of [tracker_check_or_alt_reachable].
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [reachable]: `true` when the or-alternative is reachable and unshadowed.
+struct OrAltReachOut { arena: TypeArena, reachable: bool }
+
+/// Fallible result of [tracker_check_or_alt_reachable].
+///
+/// ## Variants
+/// - [#ok]: [OrAltReachOut].
+/// - [#refusal]: Emptiness [TypeRefusal].
+type OrAltReachRes = #ok(OrAltReachOut) | #refusal(TypeRefusal);
+
+/// Creates a trivially exhausted [MatchTracker] over `never`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+///
+/// ## Returns
+/// Exhausted [MatchTracker].
+tracker_empty(arena: TypeArena) -> MatchTracker {
+  es: Map(int, bool) = {};
+  er: [Rat] = [];
+  em: Map(int, int) = {};
+  era: [(Rat, int)] = [];
+  MatchTracker(
+    scrutinee: arena.never.raw,
+    mode: #general(arena.never.raw),
+    covered_strs: es,
+    covered_rats: er,
+    cover_index: cover_index_new(false, 0),
+    unguarded_str_arms: em,
+    unguarded_rat_arms: era,
+    had_subtraction: false,
+  )
+}
+
+/// Initializes a [MatchTracker] for a `match` over [scrutinee].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [scrutinee]: Match scrutinee `TypeId`.
+///
+/// ## Returns
+/// [TrackerRes].
+tracker_new(arena: TypeArena, scrutinee: int) -> TrackerRes = match solver_capacity(arena) {
+  #refusal(r) -> #refusal(r),
+  _ -> match classify_scrutinee_mode(arena, scrutinee) {
+    #refusal(r) -> #refusal(r),
+    #ok(mode) -> {
+      (has_disc, df) = match mode {
+        #fastDiscrimRecords(dp) -> {
+          (f, _) = dp;
+          (true, f)
+        },
+        _ -> (false, 0),
+      };
+      es: Map(int, bool) = {};
+      er: [Rat] = [];
+      em: Map(int, int) = {};
+      era: [(Rat, int)] = [];
+      #ok(
+        MatchTracker(
+          scrutinee:,
+          mode:,
+          covered_strs: es,
+          covered_rats: er,
+          cover_index: cover_index_new(has_disc, df),
+          unguarded_str_arms: em,
+          unguarded_rat_arms: era,
+          had_subtraction: false,
+        ),
+      )
+    },
+  },
+};
+
+/// Materializes the current uncovered residue of [t] as a canonical `TypeId`.
+///
+/// ## Params
+/// - [t]: Match tracker.
+/// - [arena]: Owning type arena.
+///
+/// ## Returns
+/// [ArenaTy].
+tracker_remaining_type(t: MatchTracker, arena: TypeArena) -> ArenaTy = materialize_mode(t.mode, arena);
+
+/// Returns `true` when the remaining uncovered set of [t] is semantically empty.
+///
+/// ## Params
+/// - [t]: Match tracker.
+/// - [arena]: Type arena.
+///
+/// ## Returns
+/// [BoolRes].
+tracker_is_exhaustive(t: MatchTracker, arena: TypeArena) -> BoolRes = mode_is_empty(t.mode, arena);
+
+/// Captures a lightweight [ArmResidueSnapshot] before advancing past an arm.
+///
+/// ## Params
+/// - [t]: Match tracker.
+/// - [arena]: Owning type arena.
+///
+/// ## Returns
+/// [SnapshotOut].
+tracker_snapshot(t: MatchTracker, arena: TypeArena) -> SnapshotOut {
+  s = tracker_remaining_type(t, arena);
+  single_prod = !t.had_subtraction
+    && match s.arena.nodes[s.id] {
+      #tuple(_) -> true,
+      #record(_) -> true,
+      #atomPayload(_, _) -> true,
+      _ -> false,
+    };
+  SnapshotOut(
+    arena: s.arena,
+    snapshot: ArmResidueSnapshot(remaining_ty: s.id, single_product_no_neg: single_prod),
+  )
+}
+
+/// Returns the active homogeneous scalar carrier (`0..17`) in fast mode, or `-1` in general/record mode.
+///
+/// ## Params
+/// - [t]: Match tracker.
+///
+/// ## Returns
+/// Carrier index or `-1`.
+tracker_fast_scalar_carrier(t: MatchTracker) -> int = match t.mode {
+  #fastAtoms(_) -> carrier_bit_index(#atom),
+  #fastInt(_) -> carrier_bit_index(#int),
+  #fastFloat(fp) -> {
+    (kind, _, _) = fp;
+    carrier_bit_index(float_kind_carrier(kind))
+  },
+  _ -> -1,
+};
+
+/// Synthesizes up to [max] concrete missing-case witnesses from [t]'s uncovered residue.
+///
+/// ## Params
+/// - [t]: Match tracker.
+/// - [arena]: Owning type arena.
+/// - [interner]: String interner.
+/// - [max]: Maximum witness count.
+///
+/// ## Returns
+/// [FindWitnessesRes].
+tracker_missing_witnesses(
+  t: MatchTracker,
+  arena: TypeArena,
+  interner: StringInterner,
+  max: int,
+) -> FindWitnessesRes {
+  s = tracker_remaining_type(t, arena);
+  hints = WitnessHints(excluded_strs: t.covered_strs, excluded_rats: t.covered_rats);
+  find_witnesses_with_hints(s.arena, interner, s.id, hints, max)
+}
+
+/// Applies one arm `(accept_ty, cover_ty)` against `t.mode`, degrading to `#general` if needed.
+///
+/// ## Params
+/// - [t]: Match tracker.
+/// - [arena]: Owning type arena.
+/// - [accept_ty]: Pattern acceptance `TypeId`.
+/// - [cover_ty]: Pattern coverage `TypeId`.
+/// - [guarded]: `true` when guarded.
+///
+/// ## Returns
+/// `#ok((updated_tracker, updated_arena, matched_ty)) | #refusal(TypeRefusal)`.
+local apply_arm_mode(t: MatchTracker, arena: TypeArena, accept_ty: int, cover_ty: int, guarded: bool) -> #ok(
+  (MatchTracker, TypeArena, int),
+)
+  | #refusal(TypeRefusal) {
+  fast_res = match t.mode {
+    #fastAtoms(ap) -> {
+      (lb, lp) = ap;
+      check_fast_atoms(arena, lb, lp, accept_ty, cover_ty, guarded)
+    },
+    #fastInt(ip) -> {
+      (sp, hs) = ip;
+      check_fast_int(arena, sp, hs, accept_ty, cover_ty, guarded)
+    },
+    #fastFloat(fp) -> {
+      (kind, rs, mn) = fp;
+      check_fast_float(arena, kind, rs, mn, accept_ty, cover_ty, guarded)
+    },
+    #fastDiscrimRecords(dp) -> {
+      (df, bt) = dp;
+      check_fast_records(arena, df, bt, accept_ty, cover_ty, guarded)
+    },
+    #general(_) -> #ok(FastArmOut(handled: false, arena:, mode: t.mode, matched: arena.never.raw)),
+  };
+  match fast_res {
+    #refusal(r) -> #refusal(r),
+    #ok(fo) -> if fo.handled { #ok((t with { mode = fo.mode }, fo.arena, fo.matched)) } else {
+      mat = materialize_mode(fo.mode, fo.arena);
+      match narrow_union_type(mat.arena, mat.id, accept_ty) {
+        #refusal(r) -> #refusal(r),
+        nr -> if nr.id != nr.arena.never.raw && !guarded && cover_ty != nr.arena.never.raw {
+          match subtract_flat_union(nr.arena, mat.id, cover_ty) {
+            #refusal(r) -> #refusal(r),
+            sub -> #ok((t with { mode = #general(sub.id) }, sub.arena, nr.id)),
+          }
+        } else { #ok((t with { mode = #general(mat.id) }, nr.arena, nr.id)) },
+      }
+    },
+  }
+}
+
+/// Checks reachability and narrowing for arm [arm_idx] with pattern [pat].
+///
+/// ## Params
+/// - [t]: Match tracker.
+/// - [arena]: Owning type arena.
+/// - [pats]: Pattern arena.
+/// - [arm_idx]: Zero-based arm index.
+/// - [pat]: Pattern `PatIdx`.
+/// - [guarded]: `true` when arm has an `if` guard.
+///
+/// ## Returns
+/// [CheckArmRes].
+tracker_check_arm(
+  t: MatchTracker,
+  arena: TypeArena,
+  pats: PatArena,
+  arm_idx: int,
+  pat: int,
+  guarded: bool,
+) -> CheckArmRes = match collect_pure_lit_or(pats, pat) {
+  #strs(syms) -> check_str_lit_or(t, arena, arm_idx, syms, guarded),
+  #rats(rats) -> check_rat_lit_or(t, arena, arm_idx, rats, guarded),
+  #none -> {
+    pt = pat_types(pats, arena, pat);
+    match apply_arm_mode(t, pt.arena, pt.accept, pt.cover, guarded) {
+      #refusal(r) -> #refusal(r),
+      #ok(res) -> {
+        (t1, a1, matched_ty) = res;
+        reachable = matched_ty != a1.never.raw;
+        t2 = if reachable && !guarded then record_or_lits(t1, a1, pats, arm_idx, pat, matched_ty) else t1;
+        ei: [int] = [];
+        (a2, cov) = if reachable then (a1, ei) else find_covering_arms(t2, a1, pt.accept);
+        t3 = if reachable && !guarded && pt.cover != a2.never.raw {
+          t2 with {
+            cover_index = cover_index_record(t2.cover_index, a2, arm_idx, pt.cover),
+            had_subtraction = true,
+          }
+        } else { t2 };
+        #ok(
+          CheckArmOut(
+            tracker: t3,
+            arena: a2,
+            outcome: ArmCheckOutcome(matched_ty:, reachable:, covering_arms: cov),
+          ),
+        )
+      },
+    }
+  },
+};
+
+/// Checks whether alternative [alt_idx] of [or_pat] inside [arm_pat] is reachable against [snap].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [pats]: Pattern arena.
+/// - [snap]: Pre-arm [ArmResidueSnapshot].
+/// - [arm_pat]: Enclosing arm `PatIdx`.
+/// - [or_pat]: Target `#or` `PatIdx`.
+/// - [alt_idx]: Zero-based alternative index inside [or_pat].
+/// - [local_ctx_ty]: Narrowed local context type at [or_pat].
+///
+/// ## Returns
+/// [OrAltReachRes].
+tracker_check_or_alt_reachable(
+  arena: TypeArena,
+  pats: PatArena,
+  snap: ArmResidueSnapshot,
+  arm_pat: int,
+  or_pat: int,
+  alt_idx: int,
+  local_ctx_ty: int,
+) -> OrAltReachRes = match pat_get(pats, or_pat) {
+  #or(alts) -> if alt_idx < 0 || alt_idx >= alts.len { #ok(OrAltReachOut(arena:, reachable: false)) } else {
+    alt_id = alts[alt_idx] else #outOfBounds -> -1;
+    prev_alts = alts.slice(0, alt_idx);
+    if or_alt_shadowed_by_prev_lits(pats, prev_alts, alt_id) {
+      #ok(OrAltReachOut(arena:, reachable: false))
+    } else {
+      alt_pt = pat_types(pats, arena, alt_id);
+      ei: [int] = [];
+      prev_res = loop i {
+        while i < prev_alts.len;
+        initial .ar = alt_pt.arena;
+        initial .covs = ei;
+        p = prev_alts[i] else #outOfBounds -> -1;
+        pt = pat_types(pats, ar, p);
+        ar' = pt.arena;
+        covs' = if pt.cover == pt.arena.never.raw then covs else covs.push(pt.cover);
+      };
+      pu = raw_result(arena_union(prev_res.ar, typed_ids(prev_res.covs)));
+      lhit = raw_result(arena_inter(pu.arena, typed_ids([local_ctx_ty, alt_pt.accept])));
+      lunc = raw_result(arena_diff(lhit.arena, TypeId(raw: lhit.id), TypeId(raw: pu.id)));
+      match engine_is_empty(empty_engine_new(lunc.arena), lunc.id) {
+        #refusal(r) -> #refusal(r),
+        #ok(o1) -> if o1.ans {
+          #ok(OrAltReachOut(arena: lunc.arena, reachable: false))
+        } else if snap.single_product_no_neg && or_pat != arm_pat {
+          #ok(OrAltReachOut(arena: lunc.arena, reachable: true))
+        } else if or_pat == arm_pat {
+          fhit = raw_result(arena_inter(lunc.arena, typed_ids([snap.remaining_ty, alt_pt.accept])));
+          full = raw_result(arena_diff(fhit.arena, TypeId(raw: fhit.id), TypeId(raw: pu.id)));
+          match engine_is_empty(empty_engine_new(full.arena), full.id) {
+            #refusal(r) -> #refusal(r),
+            #ok(o2) -> #ok(OrAltReachOut(arena: full.arena, reachable: !o2.ans)),
+          }
+        } else {
+          af = pat_accept_with_override(pats, lunc.arena, arm_pat, or_pat, alt_pt.accept);
+          pf = if pu.id == af.arena.never.raw { ArenaTy(arena: af.arena, id: af.arena.never.raw) } else {
+            pat_accept_with_override(pats, af.arena, arm_pat, or_pat, pu.id)
+          };
+          fhit = raw_result(arena_inter(pf.arena, typed_ids([snap.remaining_ty, af.id])));
+          q = raw_result(arena_diff(fhit.arena, TypeId(raw: fhit.id), TypeId(raw: pf.id)));
+          match engine_is_empty(empty_engine_new(q.arena), q.id) {
+            #refusal(r) -> #refusal(r),
+            #ok(o2) -> #ok(OrAltReachOut(arena: q.arena, reachable: !o2.ans)),
+          }
+        },
+      }
+    }
+  },
+  _ -> #ok(OrAltReachOut(arena:, reachable: true)),
+};

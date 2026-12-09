@@ -1,0 +1,370 @@
+//! Iterative semantic emptiness rules for function-arrow DNF clauses.
+//!
+//! A clause `⋂ P ∖ ⋃ N` of arrows is empty when the positive arrows cannot be met by one function value or
+//! when some negative arrow is implied by the positive intersection. A clause with only positive disjuncts is
+//! empty when each disjunct is self-empty or below some negative arrow. Multi-arrow positive intersections
+//! are delegated to the overload state machine in `empty_fn_multi`.
+//!
+//! Mirrors `crates/zed-types/src/empty_fn.rs`.
+//!
+//! ## Example
+//! ```zed pseudo
+//! import types.empty_fn.{schedule_fn_clause};
+//! ```
+
+import types.arena_node.{TypeArena};
+
+import types.dnf.indices.{raw_ids};
+
+import types.empty.fn_goals.{arrow_self_empty_goal, arrow_sub_goal, single_arrow_goal};
+
+import types.empty.goal.{
+  GoalPool,
+  PoolGoal,
+  SchedOut,
+  WorkCtx,
+  WorkStepRes,
+  arr_slice_eq_int,
+  goal_alloc,
+  work_pop_val,
+  work_push_id,
+  work_push_node,
+  work_push_val,
+};
+
+import types.empty.goal_build.{goal_any_rev};
+
+import types.empty.states.{ArrowSig, FnDisjState, arrow_sig_new, fn_work_new};
+
+/// Negative function literals indexed for the scheduling rules.
+///
+/// ## Fields
+/// - [neg_set]: Set of every negative literal ID.
+/// - [by_arity]: Negative function IDs grouped by arity, in input order.
+/// - [by_params]: Negative function returns grouped by exact parameter list.
+struct NegIndex { neg_set: Map(int, bool), by_arity: Map(int, [int]), by_params: Map([int], [int]) }
+
+/// Schedules the emptiness test of one function DNF clause.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_conj]: Positive conjunct literal IDs.
+/// - [pos_disj]: Positive disjunct literal IDs.
+/// - [neg]: Negative literal IDs.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut] with `ok: false` when the clause has no positive literal (the universe minus arrows is never
+/// empty), otherwise `ok: true` with at most one goal appended to [out].
+///
+/// ## Example
+/// ```zed pseudo
+/// import types.empty_fn.{schedule_fn_clause};
+/// ```
+schedule_fn_clause(
+  arena: TypeArena,
+  pos_conj: [int],
+  pos_disj: [int],
+  neg: [int],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  if pos_conj.len == 0 && pos_disj.len == 0 { SchedOut(pool:, out:, ok: false) } else {
+    ix = index_negs(arena, neg);
+    if pos_conj.len > 0 { schedule_fn_conj(arena, pos_conj, ix.by_arity, pool, out) } else {
+      // Positive disjuncts cancelled by an identical negative literal drop out.
+      remaining = loop i {
+        while i < pos_disj.len;
+        initial .keep: [int] = [];
+        p = pos_disj[i] else #outOfBounds -> arena.never.raw;
+        is_fn = match arena.nodes[p] { #fnTy(_, _) -> true, _ -> false };
+        keep' = if !ix.neg_set.contains(p) && is_fn then keep.push(p) else keep;
+      }.keep;
+      if remaining.len == 0 { SchedOut(pool:, out:, ok: true) } else {
+        st = FnDisjState(
+          pos_arrows: remaining,
+          neg_by_arity: ix.by_arity,
+          neg_by_params: ix.by_params,
+          pos_idx: 0,
+          phase: #startPos,
+        );
+        g = goal_alloc(pool, #fnDisj(st));
+        SchedOut(pool: g.pool, out: out.push(g.id), ok: true)
+      }
+    }
+  }
+}
+
+/// Builds the [NegIndex] of the negative literals in input order.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [neg]: Negative literal IDs.
+///
+/// ## Returns
+/// Index with every negative in [NegIndex::neg_set] and every negative function in both grouping maps.
+local index_negs(arena: TypeArena, neg: [int]) -> NegIndex = loop i {
+  while i < neg.len;
+  initial .ix = NegIndex(neg_set: Map(), by_arity: Map(), by_params: Map());
+  n = neg[i] else #outOfBounds -> arena.never.raw;
+  ix' = match arena.nodes[n] {
+    #fnTy(params_ids, { raw: ret }) -> {
+      params = raw_ids(params_ids);
+      ar = ix.by_arity.get(params.len) else #notFound -> no_ids();
+      bp = ix.by_params.get(params) else #notFound -> no_ids();
+      NegIndex(
+        neg_set: ix.neg_set.set(n, true),
+        by_arity: ix.by_arity.set(params.len, ar.push(n)),
+        by_params: ix.by_params.set(params, bp.push(ret)),
+      )
+    },
+    _ -> ix with { neg_set = ix.neg_set.set(n, true) },
+  };
+}.ix;
+
+/// Advances the positive-disjunction state machine by one step.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [state]: Current [FnDisjState].
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// `#ok` with the updated context; this rule never refuses.
+///
+/// ## Example
+/// ```zed pseudo
+/// import types.empty_fn.{step_fn_disj};
+/// ```
+step_fn_disj(arena: TypeArena, state: FnDisjState, ctx: WorkCtx) -> WorkStepRes {
+  st = state with { phase = #startPos };
+  next = match state.phase {
+    #startPos -> disj_start(arena, st, ctx),
+    #awaitFastRet(k) -> {
+      (c2, v) = work_pop_val(ctx);
+      // A proven fast return check retires this positive arrow.
+      if v then disj_start(arena, st with { pos_idx = st.pos_idx + 1 }, c2) else disj_try_fast(
+        arena,
+        st,
+        k + 1,
+        c2,
+      )
+    },
+    #awaitSelfEmpty -> {
+      (c2, v) = work_pop_val(ctx);
+      if v then disj_start(arena, st with { pos_idx = st.pos_idx + 1 }, c2) else disj_try_fallback(
+        arena,
+        st,
+        0,
+        c2,
+      )
+    },
+    #awaitFallbackNeg(k) -> {
+      (c2, v) = work_pop_val(ctx);
+      if v then disj_start(arena, st with { pos_idx = st.pos_idx + 1 }, c2) else disj_try_fallback(
+        arena,
+        st,
+        k + 1,
+        c2,
+      )
+    },
+  };
+  #ok(next)
+}
+
+/// Starts work on the current positive arrow, or proves the clause empty when every positive arrow has been
+/// retired.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [st]: State with phase reset.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// Updated context.
+local disj_start(arena: TypeArena, st: FnDisjState, ctx: WorkCtx) -> WorkCtx = if st.pos_idx
+  < st.pos_arrows.len then disj_try_fast(arena, st, 0, ctx) else work_push_val(ctx, true);
+
+/// Tries the [fast_idx]-th negative arrow with the same parameter list: then only `ret <: r2` needs proof.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [st]: Current state.
+/// - [fast_idx]: Index into the same-parameter negative returns.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// Updated context.
+local disj_try_fast(arena: TypeArena, st: FnDisjState, fast_idx: int, ctx: WorkCtx) -> WorkCtx {
+  p = st.pos_arrows[st.pos_idx] else #outOfBounds -> arena.never.raw;
+  match arena.nodes[p] {
+    #fnTy(params_ids, { raw: ret }) -> {
+      params = raw_ids(params_ids);
+      rets = st.neg_by_params.get(params) else #notFound -> no_ids();
+      if fast_idx < rets.len {
+        r2 = rets[fast_idx] else #outOfBounds -> arena.never.raw;
+        c1 = work_push_node(ctx, #fnDisj(st with { phase = #awaitFastRet(fast_idx) }));
+        work_push_node(c1, #subtype((ret, r2)))
+      } else { disj_self_empty(st, params, ret, ctx) }
+    },
+    // Non-function positives are filtered out at scheduling time.
+    _ -> work_push_val(ctx, true),
+  }
+}
+
+/// Schedules the self-emptiness test of the current positive arrow.
+///
+/// ## Params
+/// - [st]: Current state.
+/// - [params]: Parameters of the current arrow.
+/// - [ret]: Return of the current arrow.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// Updated context.
+local disj_self_empty(st: FnDisjState, params: [int], ret: int, ctx: WorkCtx) -> WorkCtx {
+  g = arrow_self_empty_goal(ctx.pool, params, ret);
+  c1 = work_push_node(ctx with { pool = g.pool }, #fnDisj(st with { phase = #awaitSelfEmpty }));
+  work_push_id(c1, g.id)
+}
+
+/// Tries negative arrows of the same arity but a different parameter list, from index [start], with the full
+/// arrow subtyping test.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [st]: Current state.
+/// - [start]: First index into the same-arity negatives.
+/// - [ctx]: Work context.
+///
+/// ## Returns
+/// Updated context; pushes `false` when no candidate negative remains.
+local disj_try_fallback(arena: TypeArena, st: FnDisjState, start: int, ctx: WorkCtx) -> WorkCtx {
+  p = st.pos_arrows[st.pos_idx] else #outOfBounds -> arena.never.raw;
+  match arena.nodes[p] {
+    #fnTy(params_ids, { raw: ret }) -> {
+      params = raw_ids(params_ids);
+      neg_k = st.neg_by_arity.get(params.len) else #notFound -> no_ids();
+      // First negative function at or after `start` with different parameters.
+      hit = loop {
+        initial idx = start;
+        initial .found = -1;
+        while found < 0 && idx < neg_k.len;
+        n = neg_k[idx] else #outOfBounds -> arena.never.raw;
+        differs = match arena.nodes[n] {
+          #fnTy(q_ids, _) -> {
+            q = raw_ids(q_ids);
+            !arr_slice_eq_int(q, params)
+          },
+          _ -> false,
+        };
+        found' = if differs then idx else -1;
+        idx' = idx + 1;
+      }.found;
+      // A negative index of `-1` reads out of bounds and yields `never`, which is no arrow.
+      n = neg_k[hit] else #outOfBounds -> arena.never.raw;
+      match arena.nodes[n] {
+        #fnTy(q_ids, { raw: r2 }) -> {
+          q = raw_ids(q_ids);
+          g = arrow_sub_goal(ctx.pool, params, ret, q, r2);
+          phase = #awaitFallbackNeg(hit);
+          c1 = work_push_node(ctx with { pool = g.pool }, #fnDisj(st with { phase = phase }));
+          work_push_id(c1, g.id)
+        },
+        _ -> work_push_val(ctx, false),
+      }
+    },
+    _ -> work_push_val(ctx, true),
+  }
+}
+
+/// Schedules a clause with positive conjuncts.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_conj]: Non-empty positive conjunct IDs.
+/// - [neg_by_arity]: Negative function IDs grouped by arity.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut] with `ok: true`. No goal is added when some positive is not an arrow or the arities differ,
+/// because such an intersection is already empty.
+local schedule_fn_conj(
+  arena: TypeArena,
+  pos_conj: [int],
+  neg_by_arity: Map(int, [int]),
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  scan = loop i {
+    initial .ok = true;
+    initial .arity = -1;
+    initial .arrows: [ArrowSig] = [];
+    while ok && i < pos_conj.len;
+    p = pos_conj[i] else #outOfBounds -> arena.never.raw;
+    sig: #none | #some(ArrowSig) = match arena.nodes[p] {
+      #fnTy(ps_ids, { raw: r }) -> {
+        ps = raw_ids(ps_ids);
+        #some(arrow_sig_new(ps, r))
+      },
+      _ -> #none,
+    };
+    ok' = match sig { #some(s) -> arity < 0 || arity == s.params.len, #none -> false };
+    arity' = match sig { #some(s) -> s.params.len, #none -> arity };
+    arrows' = match sig { #some(s) -> arrows.push(s), #none -> arrows };
+  };
+  if !scan.ok { SchedOut(pool:, out:, ok: true) } else {
+    neg_k = neg_by_arity.get(scan.arity) else #notFound -> no_ids();
+    g = conj_goal(arena, scan.arrows, scan.arity, neg_k, pool);
+    SchedOut(pool: g.pool, out: out.push(g.id), ok: true)
+  }
+}
+
+/// Builds the goal for a non-empty list of positive arrows of one arity.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [arrows]: Positive arrows.
+/// - [arity]: Shared arity.
+/// - [neg_k]: Negative function IDs of that arity.
+/// - [pool]: Current [GoalPool].
+///
+/// ## Returns
+/// The single-arrow goal, or `Any` over each arrow's self-emptiness and the overload state machine, with the
+/// state machine tried first.
+local conj_goal(arena: TypeArena, arrows: [ArrowSig], arity: int, neg_k: [int], pool: GoalPool) -> PoolGoal {
+  first = arrows[0] else #outOfBounds -> arrow_sig_new([], arena.never.raw);
+  if arrows.len == 1 { single_arrow_goal(arena, pool, first.params, first.ret, neg_k) } else {
+    neg_arrows = loop i {
+      while i < neg_k.len;
+      initial .out: [ArrowSig] = [];
+      n = neg_k[i] else #outOfBounds -> arena.never.raw;
+      out' = match arena.nodes[n] {
+        #fnTy(ps_ids, { raw: r }) -> {
+          ps = raw_ids(ps_ids);
+          if ps.len == arity then out.push(arrow_sig_new(ps, r)) else out
+        },
+        _ -> out,
+      };
+    }.out;
+    acc = loop i {
+      while i < arrows.len;
+      initial .p = pool;
+      initial .ids: [int] = [];
+      a = arrows[i] else #outOfBounds -> first;
+      g = arrow_self_empty_goal(p, a.params, a.ret);
+      p' = g.pool;
+      ids' = ids.push(g.id);
+    };
+    w = goal_alloc(acc.p, #fnWork(fn_work_new(arrows, neg_arrows)));
+    goal_any_rev(w.pool, acc.ids.push(w.id))
+  }
+}
+
+/// Typed empty ID list used as the map-lookup fallback.
+///
+/// ## Returns
+/// `[]` typed as `[int]`.
+local no_ids() -> [int] = [];

@@ -1,0 +1,285 @@
+//! Coinductive memo tables, active hypothesis maps, dependency watermark updates, and `Mu`-head inspection
+//! helpers backing `empty_mu.zed`.
+//!
+//! Mirrors the state representation and table helpers of `crates/zed-types/src/empty_mu.rs` in
+//! `SyntaxMode::DotAssign`.
+
+import types.arena_node.{TypeArena, TypeId, arena_mu_meta_of};
+
+import types.empty.coind_key.{ActiveHyp, CoindKey, active_hyp_empty, coind_conj_map_key};
+
+import types.empty.hyp_index.{HypIndex, hyp_index_new};
+
+import types.empty.states.{OptionalBound, opt_int_none, opt_int_some};
+
+/// Per-engine coinductive state and memo tables for `Mu`-bearing queries.
+///
+/// ## Fields
+/// - [empty_memo]: Completed emptiness memo `ty -> bool`.
+/// - [sub_memo]: Completed subtyping memo `(sub, sup) -> bool`.
+/// - [conj_memo]: Completed `ConjDiff` memo `coind_conj_map_key(pos, neg) -> bool`.
+/// - [active_stack]: Active coinductive hypothesis frames.
+/// - [active_empty]: Active `#empty(ty) -> stack_idx` index.
+/// - [active_sub]: Active `#subtype((sub, sup)) -> stack_idx` index.
+/// - [active_conj]: Active `#conjDiff(pos, neg) -> stack_idx` index.
+/// - [hyp_index]: Subsumption and polynomial-boundary index.
+/// - [provisional_true]: Keys provisionally true pending SCC root closure.
+/// - [guard_depth]: Current constructor-guarded subgoal depth.
+/// - [fn_depth]: Current function-closure nesting depth.
+struct CoindState {
+  empty_memo: Map(int, bool),
+  sub_memo: Map((int, int), bool),
+  conj_memo: Map([int], bool),
+  active_stack: [ActiveHyp],
+  active_empty: Map(int, int),
+  active_sub: Map((int, int), int),
+  active_conj: Map([int], int),
+  hyp_index: HypIndex,
+  provisional_true: [CoindKey],
+  guard_depth: int,
+  fn_depth: int,
+}
+
+/// Creates a fresh [CoindState] with empty memo tables and active stacks.
+///
+/// ## Returns
+/// Initialized [CoindState].
+coind_state_new() -> CoindState {
+  em: Map(int, bool) = {};
+  sm: Map((int, int), bool) = {};
+  cm: Map([int], bool) = {};
+  ea: [ActiveHyp] = [];
+  ae: Map(int, int) = {};
+  as_: Map((int, int), int) = {};
+  ac: Map([int], int) = {};
+  ep: [CoindKey] = [];
+  CoindState(
+    empty_memo: em,
+    sub_memo: sm,
+    conj_memo: cm,
+    active_stack: ea,
+    active_empty: ae,
+    active_sub: as_,
+    active_conj: ac,
+    hyp_index: hyp_index_new(),
+    provisional_true: ep,
+    guard_depth: 0,
+    fn_depth: 0,
+  )
+}
+
+/// Clears per-query active hypothesis stacks while preserving committed session memos.
+///
+/// ## Params
+/// - [st]: Current coinductive state.
+///
+/// ## Returns
+/// Reset [CoindState] ready for a new top-level query.
+coind_reset_query(st: CoindState) -> CoindState {
+  ea: [ActiveHyp] = [];
+  ae: Map(int, int) = {};
+  as_: Map((int, int), int) = {};
+  ac: Map([int], int) = {};
+  ep: [CoindKey] = [];
+  st with {
+    active_stack = ea,
+    active_empty = ae,
+    active_sub = as_,
+    active_conj = ac,
+    hyp_index = hyp_index_new(),
+    provisional_true = ep,
+    guard_depth = 0,
+    fn_depth = 0,
+  }
+}
+
+/// Returns `true` iff any coinductive hypothesis frame is currently active.
+///
+/// ## Params
+/// - [st]: Coinductive state.
+///
+/// ## Returns
+/// `true` when `active_stack.len > 0`.
+coind_has_active_hyps(st: CoindState) -> bool = st.active_stack.len > 0;
+
+/// Returns `true` iff [key] is a pure emptiness query (no negative side).
+///
+/// ## Params
+/// - [key]: Coinductive key.
+///
+/// ## Returns
+/// `true` for `#empty(_)` and `#conjDiff((_, []))`.
+coind_key_is_pure_empty(key: CoindKey) -> bool = match key {
+  #empty(_) -> true,
+  #subtype(_) -> false,
+  #conjDiff(pair) -> {
+    (_, neg) = pair;
+    neg.len == 0
+  },
+};
+
+/// Counts how many `TypeId`s in [ids] are directly `TypeNode::Mu`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ids]: Slice of `TypeId`s.
+///
+/// ## Returns
+/// Count of direct `Mu` heads.
+coind_count_mu_heads(arena: TypeArena, ids: [int]) -> int = loop i {
+  while i < ids.len;
+  initial .cnt = 0;
+  is_mu = match arena.nodes[ids[i] else #outOfBounds -> -1] { #mu(_, _) -> true, _ -> false };
+  if is_mu {
+    cnt' = cnt + 1;
+  };
+}.cnt;
+
+/// Returns `true` iff any `TypeId` in [key] transitively contains a `Mu`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [key]: Coinductive key.
+///
+/// ## Returns
+/// `true` when recursive.
+coind_key_contains_mu(arena: TypeArena, key: CoindKey) -> bool = match key {
+  #empty(ty) -> arena_mu_meta_of(arena, TypeId(raw: ty)).contains_mu,
+  #subtype(pair) -> {
+    (sub, sup) = pair;
+    arena_mu_meta_of(arena, TypeId(raw: sub)).contains_mu
+      || arena_mu_meta_of(arena, TypeId(raw: sup)).contains_mu
+  },
+  #conjDiff(pair) -> {
+    (pos, neg) = pair;
+    p_mu = loop i {
+      while i < pos.len;
+      initial .hit = false;
+      hit' = hit || arena_mu_meta_of(arena, TypeId(raw: pos[i] else #outOfBounds -> 0)).contains_mu;
+    }.hit;
+    if p_mu { true } else {
+      loop i {
+        while i < neg.len;
+        initial .hit = false;
+        hit' = hit || arena_mu_meta_of(arena, TypeId(raw: neg[i] else #outOfBounds -> 0)).contains_mu;
+      }.hit
+    }
+  },
+};
+
+/// Looks up [key] in committed session memo tables.
+///
+/// ## Params
+/// - [st]: Coinductive state.
+/// - [key]: Query key.
+///
+/// ## Returns
+/// `bool | #notFound`.
+coind_get_memo(st: CoindState, key: CoindKey) -> bool | #notFound = match key {
+  #empty(ty) -> st.empty_memo.get(ty),
+  #subtype(pair) -> st.sub_memo.get(pair),
+  #conjDiff(pair) -> {
+    (pos, neg) = pair;
+    st.conj_memo.get(coind_conj_map_key(pos, neg))
+  },
+};
+
+/// Commits `(key, val)` to the appropriate session memo table.
+///
+/// ## Params
+/// - [st]: Coinductive state.
+/// - [key]: Completed key.
+/// - [val]: Sound boolean verdict.
+///
+/// ## Returns
+/// Updated [CoindState].
+coind_insert_memo(st: CoindState, key: CoindKey, val: bool) -> CoindState = match key {
+  #empty(ty) -> st with { empty_memo = st.empty_memo.set(ty, val) },
+  #subtype(pair) -> st with { sub_memo = st.sub_memo.set(pair, val) },
+  #conjDiff(pair) -> {
+    (pos, neg) = pair;
+    st with { conj_memo = st.conj_memo.set(coind_conj_map_key(pos, neg), val) }
+  },
+};
+
+/// Looks up [key] in the active stack index maps.
+///
+/// ## Params
+/// - [st]: Coinductive state.
+/// - [key]: Candidate key.
+///
+/// ## Returns
+/// [OptionalBound] carrying stack index on hit.
+coind_active_get(st: CoindState, key: CoindKey) -> OptionalBound = match key {
+  #empty(ty) -> match st.active_empty.get(ty) { #notFound -> opt_int_none(), i -> opt_int_some(i) },
+  #subtype(pair) -> match st.active_sub.get(pair) { #notFound -> opt_int_none(), i -> opt_int_some(i) },
+  #conjDiff(pair) -> {
+    (pos, neg) = pair;
+    match st.active_conj.get(coind_conj_map_key(pos, neg)) {
+      #notFound -> opt_int_none(),
+      i -> opt_int_some(i),
+    }
+  },
+};
+
+/// Inserts `(key, idx)` into the active stack index maps.
+///
+/// ## Params
+/// - [st]: Coinductive state.
+/// - [key]: Active frame key.
+/// - [idx]: Stack index.
+///
+/// ## Returns
+/// Updated [CoindState].
+coind_active_set(st: CoindState, key: CoindKey, idx: int) -> CoindState = match key {
+  #empty(ty) -> st with { active_empty = st.active_empty.set(ty, idx) },
+  #subtype(pair) -> st with { active_sub = st.active_sub.set(pair, idx) },
+  #conjDiff(pair) -> {
+    (pos, neg) = pair;
+    st with { active_conj = st.active_conj.set(coind_conj_map_key(pos, neg), idx) }
+  },
+};
+
+/// Removes [key] from the active stack index maps.
+///
+/// ## Params
+/// - [st]: Coinductive state.
+/// - [key]: Popped frame key.
+///
+/// ## Returns
+/// Updated [CoindState].
+coind_active_remove(st: CoindState, key: CoindKey) -> CoindState = match key {
+  #empty(ty) -> st with { active_empty = st.active_empty.remove(ty) },
+  #subtype(pair) -> st with { active_sub = st.active_sub.remove(pair) },
+  #conjDiff(pair) -> {
+    (pos, neg) = pair;
+    st with { active_conj = st.active_conj.remove(coind_conj_map_key(pos, neg)) }
+  },
+};
+
+/// Updates `min_dep_idx` / `min_false_dep_idx` on the top frame of [stack] in-place (`RC=1`).
+///
+/// ## Params
+/// - [stack]: Active hypothesis stack.
+/// - [upd_true]: Whether to lower `min_dep_idx` with [true_dep].
+/// - [true_dep]: Incoming true dependency index.
+/// - [upd_false]: Whether to lower `min_false_dep_idx` with [false_dep].
+/// - [false_dep]: Incoming false dependency index.
+///
+/// ## Returns
+/// Updated active stack.
+coind_update_top_deps(
+  stack: [ActiveHyp],
+  upd_true: bool,
+  true_dep: int,
+  upd_false: bool,
+  false_dep: int,
+) -> [ActiveHyp] = if stack.len == 0 || !upd_true && !upd_false { stack } else {
+  last = stack.len - 1;
+  top = stack[last] else #outOfBounds -> active_hyp_empty();
+  nt = if upd_true && true_dep < top.min_dep_idx then true_dep else top.min_dep_idx;
+  nf = if upd_false && false_dep < top.min_false_dep_idx then false_dep else top.min_false_dep_idx;
+  next_top = top with { min_dep_idx = nt, min_false_dep_idx = nf };
+  ea: [ActiveHyp] = [];
+  stack.set(last, next_top) else #outOfBounds -> ea
+};

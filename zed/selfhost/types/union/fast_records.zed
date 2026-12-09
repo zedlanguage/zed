@@ -1,0 +1,180 @@
+//! Discriminated record residue mode (`#fastDiscrimRecords`) for `MatchTracker`: checks one `match` arm
+//! against the remaining record variants, keyed by the bare atom tag of the discriminant field.
+//!
+//! Mirrors the `check_fast_records` part of `crates/zed-types/src/union_tracker_fast.rs`.
+
+import domains.injective.types_ops.{sort_ints};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.carrier.{carrier_mask_contains};
+
+import types.dnf.indices.{raw_result, typed_ids};
+
+import types.empty.{empty_engine_new, engine_is_empty};
+
+import types.error.{TypeRefusal};
+
+import types.union.{narrow_union_type};
+
+import types.union_tracker_fast.{FastArmOut, FastArmRes};
+
+import types.union_tracker_spans.{extract_record_disc_tags};
+
+/// Wraps a `#fastDiscrimRecords` arm result.
+///
+/// ## Params
+/// - [arena]: Updated type arena.
+/// - [disc_field]: Discriminant field `SymId`.
+/// - [by_tag]: Remaining variant records keyed by discriminant tag.
+/// - [handled]: `false` when the arm needs the general residue path.
+/// - [matched]: `TypeId` of values the arm can match.
+///
+/// ## Returns
+/// `#ok` [FastArmOut] in `#fastDiscrimRecords` mode.
+local records_out(
+  arena: TypeArena,
+  disc_field: int,
+  by_tag: Map(int, int),
+  handled: bool,
+  matched: int,
+) -> FastArmRes = #ok(
+  FastArmOut(handled:, arena:, mode: #fastDiscrimRecords((disc_field, by_tag)), matched:),
+);
+
+/// Handles an arm whose pattern accepts every record (`_` or any struct).
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [disc_field]: Discriminant field `SymId`.
+/// - [by_tag]: Remaining variant records keyed by discriminant tag.
+/// - [cover_ty]: Pattern coverage `TypeId`.
+/// - [guarded]: `true` when the arm has an `if` guard.
+///
+/// ## Returns
+/// [FastArmRes].
+local fast_records_wild(
+  arena: TypeArena,
+  disc_field: int,
+  by_tag: Map(int, int),
+  cover_ty: int,
+  guarded: bool,
+) -> FastArmRes {
+  // Variants are unioned in sorted tag order so the result is deterministic.
+  ks = sort_ints(by_tag.keys());
+  ei: [int] = [];
+  tys = loop i {
+    while i < ks.len;
+    initial .acc = ei;
+    acc' = acc.push(by_tag.get(ks[i] else #outOfBounds -> 0) else #notFound -> arena.never.raw);
+  }.acc;
+  u = raw_result(arena_union(arena, typed_ids(tys)));
+  ar = u.arena;
+  if u.id == ar.never.raw || guarded { records_out(ar, disc_field, by_tag, true, u.id) } else if cover_ty
+    == ar.any.raw
+    || cover_ty == ar.any_struct.raw {
+    // An unguarded full cover consumes every remaining variant.
+    em: Map(int, int) = {};
+    records_out(ar, disc_field, em, true, u.id)
+  } else if cover_ty != ar.never.raw { records_out(ar, disc_field, by_tag, false, ar.never.raw) } else {
+    records_out(ar, disc_field, by_tag, true, u.id)
+  }
+}
+
+/// Accumulator for record variants taken by one arm.
+///
+/// ## Fields
+/// - [ar]: Updated type arena.
+/// - [bt]: Remaining variant records keyed by discriminant tag.
+/// - [parts]: Matched variant `TypeId`s.
+/// - [refused]: `true` once a solver call refused.
+/// - [refusal]: First refusal (valid when [refused]).
+local struct RecTake { ar: TypeArena, bt: Map(int, int), parts: [int], refused: bool, refusal: TypeRefusal }
+
+/// Narrows the variant for discriminant [tag] by the pattern and subtracts the covered part.
+///
+/// ## Params
+/// - [acc]: Running [RecTake].
+/// - [tag]: Discriminant bare atom tag named by the pattern.
+/// - [accept_ty]: Pattern acceptance `TypeId`.
+/// - [cover_ty]: Pattern coverage `TypeId`.
+/// - [guarded]: `true` when the arm has an `if` guard.
+///
+/// ## Returns
+/// Updated [RecTake].
+local take_record_variant(
+  acc: RecTake,
+  tag: int,
+  accept_ty: int,
+  cover_ty: int,
+  guarded: bool,
+) -> RecTake = if !acc.bt.contains(tag) { acc } else {
+  cur = acc.bt.get(tag) else #notFound -> acc.ar.never.raw;
+  match narrow_union_type(acc.ar, cur, accept_ty) {
+    #refusal(r) -> acc with { refused = true, refusal = r },
+    // An empty narrowed variant matches nothing for this tag.
+    nr -> if nr.id == nr.arena.never.raw { acc with { ar = nr.arena } } else if guarded
+      || cover_ty == nr.arena.never.raw { acc with { ar = nr.arena, parts = acc.parts.push(nr.id) } } else {
+      // Subtract the cover; drop the variant once its residue is empty.
+      d = raw_result(arena_diff(nr.arena, TypeId(raw: cur), TypeId(raw: cover_ty)));
+      nparts = acc.parts.push(nr.id);
+      match engine_is_empty(empty_engine_new(d.arena), d.id) {
+        #refusal(r) -> acc with { ar = d.arena, parts = nparts, refused = true, refusal = r },
+        #ok(eo) -> acc with {
+          ar = d.arena,
+          parts = nparts,
+          bt = if eo.ans then acc.bt.remove(tag) else acc.bt.set(tag, d.id),
+        },
+      }
+    },
+  }
+};
+
+/// Checks an arm in `#fastDiscrimRecords` mode.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [disc_field]: Discriminant field `SymId`.
+/// - [by_tag]: Remaining variant records keyed by discriminant bare-atom tag.
+/// - [accept_ty]: Pattern acceptance `TypeId`.
+/// - [cover_ty]: Pattern coverage `TypeId`.
+/// - [guarded]: `true` when arm has an `if` guard.
+///
+/// ## Returns
+/// [FastArmRes].
+check_fast_records(
+  arena: TypeArena,
+  disc_field: int,
+  by_tag: Map(int, int),
+  accept_ty: int,
+  cover_ty: int,
+  guarded: bool,
+) -> FastArmRes = if !carrier_mask_contains(arena_carriers(arena, TypeId(raw: accept_ty)), #struct) {
+  // A pattern without record values matches nothing in record mode.
+  records_out(arena, disc_field, by_tag, true, arena.never.raw)
+} else if accept_ty == arena.any.raw || accept_ty == arena.any_struct.raw {
+  fast_records_wild(arena, disc_field, by_tag, cover_ty, guarded)
+} else {
+  dt = extract_record_disc_tags(arena, accept_ty, disc_field);
+  if !dt.ok {
+    // The pattern does not pin the discriminant to bare atoms; use the general residue.
+    records_out(arena, disc_field, by_tag, false, arena.never.raw)
+  } else {
+    ei: [int] = [];
+    no_refusal = TypeRefusal(kind: #domain(#modulusOverflow), reason: "", repair_hint: "");
+    r0 = RecTake(ar: arena, bt: by_tag, parts: ei, refused: false, refusal: no_refusal);
+    // The first refusal stops the walk over the pattern's discriminant tags.
+    res = loop i {
+      initial .acc = r0;
+      while i < dt.tags.len && !acc.refused;
+      tag = dt.tags[i] else #outOfBounds -> 0;
+      acc' = take_record_variant(acc, tag, accept_ty, cover_ty, guarded);
+    }.acc;
+    if res.refused { #refusal(res.refusal) } else {
+      u = raw_result(arena_union(res.ar, typed_ids(res.parts)));
+      records_out(u.arena, disc_field, res.bt, true, u.id)
+    }
+  }
+};

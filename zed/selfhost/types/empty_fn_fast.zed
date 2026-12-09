@@ -1,0 +1,468 @@
+//! `O(n log n)` fast pairwise parameter-domain disjointness proof for overloaded function arrow intersections
+//! (`empty_fn_multi`).
+//!
+//! For each parameter coordinate, every arrow's parameter type is dropped into a per-carrier bucket. Two
+//! parameter types that land in the same coarse bucket (for example two non-interval integer domains) count
+//! as a clash. Integer and float spans are checked for pairwise disjointness after sorting. A coordinate with
+//! no clash proves that all arrows have pairwise disjoint domains.
+//!
+//! Mirrors `crates/zed-types/src/empty_fn_fast.rs`.
+//!
+//! ## Example
+//! ```zed pseudo
+//! import types.empty_fn_fast.{all_arrows_fast_pairwise_disjoint};
+//! ```
+
+import domains.bound.{Bound, bound_cmp};
+
+import domains.congruence.{cong_is_top};
+
+import domains.injective.types_ops.{sort_ints};
+
+import domains.interval.{iv_hi, iv_is_empty, iv_lo};
+
+import domains.product.{IntDomain};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{
+  CarrierMask,
+  carrier_bit_index,
+  carrier_mask,
+  carrier_mask_empty,
+  carrier_mask_intersects,
+  carrier_mask_union,
+};
+
+import types.dnf.carrier_bits.{carrier_at};
+
+import types.dnf.domain_parts.{domain_has_members, domain_members, float_keys, order_sign};
+
+import types.empty.states.{ArrowSig, arrow_sig_empty};
+
+import types.float_domain.{FloatDomain, float_kind_carrier};
+
+/// Spans and coarse flag for one float carrier inside [CoordBuckets].
+///
+/// ## Fields
+/// - [los]: Lower `totalOrder` keys of exact NaN-free spans.
+/// - [his]: Upper `totalOrder` keys of exact NaN-free spans, parallel to [los].
+/// - [other]: `true` once a domain without an exact NaN-free span was inserted.
+struct FloatBucket { los: [int], his: [int], other: bool }
+
+/// Per-coordinate carrier buckets used by the fast disjointness proof.
+///
+/// ## Fields
+/// - [int_los]: Lower bounds of exact integer spans.
+/// - [int_his]: Upper bounds of exact integer spans, parallel to [int_los].
+/// - [has_other_int]: `true` once a non-span integer domain was inserted.
+/// - [bare_atoms]: Set of bare atom `SymId`s seen so far.
+/// - [payload_atoms]: Set of payload atom tags seen so far.
+/// - [has_any_atom]: `true` once `AnyAtom` was inserted.
+/// - [bool_false]: `true` once literal `false` was inserted.
+/// - [bool_true]: `true` once literal `true` was inserted.
+/// - [has_full_bool]: `true` once full `bool` was inserted.
+/// - [floats]: Float buckets keyed by float carrier index (`4..=7`).
+/// - [other_carriers]: Union `CarrierMask` of every other inserted type.
+///
+/// ## Invariants
+/// - [int_los] and [int_his] always have equal length.
+struct CoordBuckets {
+  int_los: [Bound],
+  int_his: [Bound],
+  has_other_int: bool,
+  bare_atoms: Map(int, bool),
+  payload_atoms: Map(int, bool),
+  has_any_atom: bool,
+  bool_false: bool,
+  bool_true: bool,
+  has_full_bool: bool,
+  floats: Map(int, FloatBucket),
+  other_carriers: int,
+}
+
+/// Result of inserting one parameter type into [CoordBuckets].
+///
+/// ## Variants
+/// - [#ok]: Updated buckets; no clash so far.
+/// - [#clash]: The type may overlap an earlier one in this coordinate.
+type BucketRes = #ok(CoordBuckets) | #clash;
+
+/// Returns `true` when every pair of [arrows] is proved to have disjoint parameter domains in at least one
+/// coordinate shared by all arrows.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [arrows]: Positive arrows of one arity.
+///
+/// ## Returns
+/// `true` for fewer than two arrows; `false` for nullary arrows; otherwise the result of the per-coordinate
+/// bucket proof.
+///
+/// ## Example
+/// ```zed pseudo
+/// import types.empty_fn_fast.{all_arrows_fast_pairwise_disjoint};
+/// ```
+all_arrows_fast_pairwise_disjoint(arena: TypeArena, arrows: [ArrowSig]) -> bool {
+  if arrows.len < 2 { true } else {
+    first = arrows[0] else #outOfBounds -> arrow_sig_empty();
+    // Every arrow takes part in the proof.
+    idxs = loop i {
+      while i < arrows.len;
+      initial .out: [int] = [];
+      out' = out.push(i);
+    }.out;
+    any_coord_disjoint(arena, arrows, idxs, first.params.len)
+  }
+}
+
+/// Returns `true` when every pair of the [active] arrows is proved to have disjoint parameter domains in at
+/// least one coordinate.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [arrows]: Positive arrows of one arity.
+/// - [active]: Indices into [arrows] taking part in the proof.
+///
+/// ## Returns
+/// `true` for fewer than two active arrows; `false` for nullary arrows; otherwise the result of the
+/// per-coordinate bucket proof.
+active_arrows_fast_pairwise_disjoint(arena: TypeArena, arrows: [ArrowSig], active: [int]) -> bool {
+  if active.len < 2 { true } else {
+    a0 = active[0] else #outOfBounds -> 0;
+    first = arrows[a0] else #outOfBounds -> arrow_sig_empty();
+    any_coord_disjoint(arena, arrows, active, first.params.len)
+  }
+}
+
+/// Tries every coordinate `0..arity` and stops at the first one proved disjoint.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [arrows]: Positive arrows.
+/// - [idxs]: Indices of the arrows taking part.
+/// - [arity]: Shared parameter count.
+///
+/// ## Returns
+/// `false` when [arity] is `0` or no coordinate separates all arrows.
+local any_coord_disjoint(arena: TypeArena, arrows: [ArrowSig], idxs: [int], arity: int) -> bool = loop coord {
+  initial .found = false;
+  while coord < arity && !found;
+  found' = coord_disjoint(arena, arrows, idxs, coord);
+}.found;
+
+/// Runs the bucket proof on one coordinate.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [arrows]: Positive arrows.
+/// - [idxs]: Indices of the arrows taking part.
+/// - [coord]: Parameter coordinate to check.
+///
+/// ## Returns
+/// `true` when every insertion succeeds and the final spans are disjoint.
+local coord_disjoint(arena: TypeArena, arrows: [ArrowSig], idxs: [int], coord: int) -> bool {
+  res = loop k {
+    initial .ok = true;
+    initial .b = buckets_new();
+    while ok && k < idxs.len;
+    idx = idxs[k] else #outOfBounds -> 0;
+    arrow = arrows[idx] else #outOfBounds -> arrow_sig_empty();
+    // All arrows share the arity, so the coordinate read stays in bounds.
+    ty = arrow.params[coord] else #outOfBounds -> arena.never.raw;
+    step = bucket_insert(arena, b, ty);
+    ok' = match step { #clash -> false, #ok(_) -> true };
+    b' = match step { #ok(nb) -> nb, #clash -> b };
+  };
+  res.ok && buckets_verify(res.b)
+}
+
+/// Fresh empty [CoordBuckets].
+///
+/// ## Returns
+/// Buckets with no spans, no flags, and an empty carrier mask.
+local buckets_new() -> CoordBuckets = CoordBuckets(
+  int_los: [],
+  int_his: [],
+  has_other_int: false,
+  bare_atoms: Map(),
+  payload_atoms: Map(),
+  has_any_atom: false,
+  bool_false: false,
+  bool_true: false,
+  has_full_bool: false,
+  floats: Map(),
+  other_carriers: carrier_mask_empty().bits,
+);
+
+/// Fresh empty [FloatBucket].
+///
+/// ## Returns
+/// Bucket with no spans and no coarse flag.
+local float_bucket_empty() -> FloatBucket = FloatBucket(los: [], his: [], other: false);
+
+/// Inserts parameter type [ty] into [b].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [b]: Current buckets.
+/// - [ty]: Parameter `TypeId`.
+///
+/// ## Returns
+/// `#ok` with updated buckets, or `#clash` when [ty] may overlap an earlier type.
+local bucket_insert(arena: TypeArena, b: CoordBuckets, ty: int) -> BucketRes {
+  if ty == arena.never.raw {
+    // The empty type overlaps nothing.
+    #ok(b)
+  } else {
+    match arena.nodes[ty] {
+      #int(dom) -> insert_int(b, dom),
+      #atom(sym) -> if b.has_any_atom || b.bare_atoms.contains(sym) { #clash } else {
+        #ok(b with { bare_atoms = b.bare_atoms.set(sym, true) })
+      },
+      #atomPayload(tag, _) -> if b.has_any_atom || b.payload_atoms.contains(tag) { #clash } else {
+        #ok(b with { payload_atoms = b.payload_atoms.set(tag, true) })
+      },
+      #anyAtom -> // `AnyAtom` overlaps every atom, so it must be the only atom in the coordinate.
+      if b.has_any_atom || b.bare_atoms.keys().len > 0 || b.payload_atoms.keys().len > 0 { #clash } else {
+        #ok(b with { has_any_atom = true })
+      },
+      #boolLit(v) -> insert_bool_lit(b, v),
+      #bool -> if b.has_full_bool || b.bool_false || b.bool_true { #clash } else {
+        #ok(b with { has_full_bool = true })
+      },
+      #float(fd) -> insert_float(b, fd),
+      _ -> insert_other(arena, b, ty),
+    }
+  }
+}
+
+/// Inserts a boolean literal into [b].
+///
+/// ## Params
+/// - [b]: Current buckets.
+/// - [v]: Literal value.
+///
+/// ## Returns
+/// `#clash` when full `bool` or the same literal was seen before.
+local insert_bool_lit(b: CoordBuckets, v: bool) -> BucketRes {
+  seen = if v then b.bool_true else b.bool_false;
+  if b.has_full_bool || seen { #clash } else if v { #ok(b with { bool_true = true }) } else {
+    #ok(b with { bool_false = true })
+  }
+}
+
+/// Inserts a type outside the refined carriers by its coarse carrier mask.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [b]: Current buckets.
+/// - [ty]: Parameter `TypeId`.
+///
+/// ## Returns
+/// `#clash` when the carrier mask meets an earlier coarse mask.
+local insert_other(arena: TypeArena, b: CoordBuckets, ty: int) -> BucketRes {
+  mask = arena_carriers(arena, TypeId(raw: ty)).bits;
+  if mask == carrier_mask_empty().bits { #ok(b) } else if carrier_mask_intersects(
+    CarrierMask(bits: b.other_carriers),
+    CarrierMask(bits: mask),
+  ) { #clash } else {
+    #ok(
+      b with {
+        other_carriers = carrier_mask_union(
+          CarrierMask(bits: b.other_carriers),
+          CarrierMask(bits: mask),
+        ).bits,
+      },
+    )
+  }
+}
+
+/// Inserts an integer domain into [b].
+///
+/// ## Params
+/// - [b]: Current buckets.
+/// - [dom]: Integer domain.
+///
+/// ## Returns
+/// Finite sets add one point span per element; congruence-free intervals add one span; any other domain
+/// claims the whole integer bucket.
+local insert_int(b: CoordBuckets, dom: IntDomain) -> BucketRes {
+  if iv_is_empty(dom.interval) { #ok(b) } else if domain_has_members(dom) || cong_is_top(dom.congruence) {
+    if b.has_other_int { #clash } else if domain_has_members(dom) {
+      // One point span `[x, x]` per finite element.
+      pts = loop i {
+        while i < domain_members(dom).len;
+        initial .los = b.int_los;
+        initial .his = b.int_his;
+        x = domain_members(dom)[i] else #outOfBounds -> 0;
+        los' = los.push(#finite(x));
+        his' = his.push(#finite(x));
+      };
+      #ok(b with { int_los = pts.los, int_his = pts.his })
+    } else {
+      #ok(
+        b with {
+          int_los = b.int_los.push(iv_lo(dom.interval) else #none -> #posInf),
+          int_his = b.int_his.push(iv_hi(dom.interval) else #none -> #negInf),
+        },
+      )
+    }
+  } else if b.has_other_int || b.int_los.len > 0 { #clash } else { #ok(b with { has_other_int = true }) }
+}
+
+/// Inserts a float domain into the bucket of its kind.
+///
+/// ## Params
+/// - [b]: Current buckets.
+/// - [fd]: Float domain.
+///
+/// ## Returns
+/// NaN-free ranged domains add one key span; any other domain claims the whole bucket for its kind.
+local insert_float(b: CoordBuckets, fd: FloatDomain) -> BucketRes {
+  key = carrier_bit_index(float_kind_carrier(fd.kind));
+  fb = b.floats.get(key) else #notFound -> float_bucket_empty();
+  if !fd.iv.may_nan && fd.iv.has_bounds {
+    if fb.other { #clash } else {
+      nb = fb with { los = fb.los.push(float_keys(fd).lo), his = fb.his.push(float_keys(fd).hi) };
+      #ok(b with { floats = b.floats.set(key, nb) })
+    }
+  } else if fb.other || fb.los.len > 0 { #clash } else {
+    #ok(b with { floats = b.floats.set(key, fb with { other = true }) })
+  }
+}
+
+/// Final check after all insertions for one coordinate.
+///
+/// ## Params
+/// - [b]: Filled buckets.
+///
+/// ## Returns
+/// `true` when coarse carriers miss every refined carrier and all integer and float spans are pairwise
+/// disjoint.
+local buckets_verify(b: CoordBuckets) -> bool {
+  int_m = if b.int_los.len > 0 || b.has_other_int then carrier_mask(#int).bits else carrier_mask_empty().bits;
+  any_atom = b.bare_atoms.keys().len > 0 || b.payload_atoms.keys().len > 0 || b.has_any_atom;
+  atom_m = if any_atom then carrier_mask(#atom).bits else carrier_mask_empty().bits;
+  any_bool = b.bool_false || b.bool_true || b.has_full_bool;
+  bool_m = if any_bool then carrier_mask(#bool).bits else carrier_mask_empty().bits;
+  // Float carriers occupy the contiguous indices `f16..=f64`.
+  fl = loop {
+    initial c = carrier_bit_index(#f16);
+    initial .mask = carrier_mask_union(
+      carrier_mask_union(CarrierMask(bits: int_m), CarrierMask(bits: atom_m)),
+      CarrierMask(bits: bool_m),
+    ).bits;
+    initial .spans_ok = true;
+    while c <= carrier_bit_index(#f64);
+    fb = b.floats.get(c) else #notFound -> float_bucket_empty();
+    used = fb.los.len > 0 || fb.other;
+    mask' = if used then carrier_mask_union(
+      CarrierMask(bits: mask),
+      carrier_mask(carrier_at(c)),
+    ).bits else mask;
+    spans_ok' = spans_ok && key_spans_disjoint(fb.los, fb.his);
+    c' = c + 1;
+  };
+  !carrier_mask_intersects(CarrierMask(bits: b.other_carriers), CarrierMask(bits: fl.mask))
+    && bound_spans_disjoint(b.int_los, b.int_his)
+    && fl.spans_ok
+}
+
+/// Pairwise disjointness of closed integer key spans `[los[i], his[i]]`.
+///
+/// Sorting lower and upper ends separately gives the same answer as sorting the spans: closed spans are
+/// pairwise disjoint iff `his[i] < los[i + 1]` for all `i` after both arrays are sorted.
+///
+/// ## Params
+/// - [los]: Lower ends.
+/// - [his]: Upper ends, parallel to [los].
+///
+/// ## Returns
+/// `true` when no two spans share a key.
+local key_spans_disjoint(los: [int], his: [int]) -> bool {
+  if los.len < 2 { true } else {
+    sl = sort_ints(los);
+    sh = sort_ints(his);
+    loop i {
+      initial .ok = true;
+      while i + 1 < sl.len && ok;
+      h = sh[i] else #outOfBounds -> 0;
+      l = sl[i + 1] else #outOfBounds -> 0;
+      ok' = h < l;
+    }.ok
+  }
+}
+
+/// Pairwise disjointness of closed integer spans with extended bounds.
+///
+/// Uses the same separate-sort argument as [key_spans_disjoint].
+///
+/// ## Params
+/// - [los]: Lower bounds.
+/// - [his]: Upper bounds, parallel to [los].
+///
+/// ## Returns
+/// `true` when no two spans share an integer.
+local bound_spans_disjoint(los: [Bound], his: [Bound]) -> bool {
+  if los.len < 2 { true } else {
+    sl = sort_bounds(los);
+    sh = sort_bounds(his);
+    loop i {
+      initial .ok = true;
+      while i + 1 < sl.len && ok;
+      h = sh[i] else #outOfBounds -> #posInf;
+      l = sl[i + 1] else #outOfBounds -> #negInf;
+      ok' = order_sign(bound_cmp(h, l)) < 0;
+    }.ok
+  }
+}
+
+/// Bottom-up merge sort of extended bounds in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Unsorted bounds.
+///
+/// ## Returns
+/// Bounds in non-decreasing [bound_cmp] order.
+local sort_bounds(xs: [Bound]) -> [Bound] = loop {
+  initial width = 1;
+  initial .cur = xs;
+  while width < xs.len;
+  n = xs.len;
+  cur' = loop {
+    initial lo = 0;
+    initial .buf: [Bound] = [];
+    while lo < n;
+    mid = if lo + width < n then lo + width else n;
+    hi = if lo + 2 * width < n then lo + 2 * width else n;
+    buf' = merge_bound_runs(cur, lo, mid, hi, buf);
+    lo' = hi;
+  }.buf;
+  width' = width * 2;
+}.cur;
+
+/// Merges the sorted runs `src[lo..mid]` and `src[mid..hi]` onto [dst].
+///
+/// ## Params
+/// - [src]: Array holding both runs.
+/// - [lo]: Start of the left run.
+/// - [mid]: End of the left run and start of the right run.
+/// - [hi]: End of the right run.
+/// - [dst]: Accumulator receiving the merged run.
+///
+/// ## Returns
+/// [dst] extended with the merged run.
+local merge_bound_runs(src: [Bound], lo: int, mid: int, hi: int, dst: [Bound]) -> [Bound] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .out = dst;
+  while i < mid || j < hi;
+  a = src[i] else #outOfBounds -> #posInf;
+  c = src[j] else #outOfBounds -> #posInf;
+  // Take from the left run on ties so the sort is stable.
+  take_left = j >= hi || i < mid && order_sign(bound_cmp(a, c)) <= 0;
+  out' = out.push(if take_left then a else c);
+  i' = if take_left then i + 1 else i;
+  j' = if take_left then j else j + 1;
+}.out;

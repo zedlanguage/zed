@@ -1,0 +1,297 @@
+//! Coordinate factoring, fast carrier-level cover/disjointness checks, and per-coordinate goal constructors
+//! backing `empty_tuple.zed`.
+//!
+//! Mirrors `factor_boxes`, `factor_along_coord`, `fast_coord_covers`, `fast_coord_disjoint`,
+//! `coord_empty_goal`, `coord_covers_goal`, `coord_disjoint_goal`, and `coord_projection_goal` from
+//! `crates/zed-types/src/empty_tuple.rs`.
+
+import domains.finite_set.{fs_from_vec};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{CarrierMask, carrier_mask_all, carrier_mask_inter, carrier_mask_intersects};
+
+import types.empty.goal.{GoalNode, GoalPool, PoolGoal, arr_contains_int, goal_alloc, goal_alloc_all};
+
+import types.empty.states.{CoordSpec, NegBox, neg_box_empty, neg_box_new, opt_memo_none};
+
+/// Linear-in-place (`RC=1`) update for `[bool]` arrays.
+///
+/// ## Params
+/// - [xs]: Owned boolean array.
+/// - [i]: Target index.
+/// - [v]: Replacement boolean.
+///
+/// ## Returns
+/// Updated array.
+local arr_set_bool(xs: [bool], i: int, v: bool) -> [bool] {
+  eb: [bool] = [];
+  if i < 0 || i >= xs.len then xs else (xs.set(i, v) else #outOfBounds -> eb)
+}
+
+/// Linear-in-place (`RC=1`) update for `[[int]]` coordinate arrays.
+///
+/// ## Params
+/// - [xs]: Owned coordinate-union array.
+/// - [i]: Target coordinate index.
+/// - [v]: Replacement union list.
+///
+/// ## Returns
+/// Updated array.
+arr_set_int_list(xs: [[int]], i: int, v: [int]) -> [[int]] {
+  el: [[int]] = [];
+  if i < 0 || i >= xs.len then xs else (xs.set(i, v) else #outOfBounds -> el)
+}
+
+/// Linear-in-place (`RC=1`) update for `[NegBox]` arrays.
+///
+/// ## Params
+/// - [xs]: Owned negative-box array.
+/// - [i]: Target box slot.
+/// - [v]: Replacement [NegBox].
+///
+/// ## Returns
+/// Updated array.
+local arr_set_neg_box(xs: [NegBox], i: int, v: NegBox) -> [NegBox] {
+  eb: [NegBox] = [];
+  if i < 0 || i >= xs.len then xs else (xs.set(i, v) else #outOfBounds -> eb)
+}
+
+/// Encodes all coordinates of [coords] except [varying] into a flat bijective `[int]` map key using `-1`
+/// delimiters (valid since every `TypeId >= 0`).
+///
+/// ## Params
+/// - [coords]: Per-coordinate sorted `TypeId` unions.
+/// - [varying]: Coordinate index omitted from the grouping key.
+///
+/// ## Returns
+/// Flat integer key uniquely identifying the fixed coordinates.
+local box_key_without_coord(coords: [[int]], varying: int) -> [int] {
+  ei: [int] = [];
+  loop i {
+    while i < coords.len;
+    initial .key = ei;
+    if i != varying {
+      c = coords[i] else #outOfBounds -> ei;
+      key' = key.concat(c).push(-1);
+    };
+  }.key
+}
+
+/// Merges boxes in [boxes] that agree on every coordinate except [varying] by unioning their [varying]-th
+/// coordinate lists.
+///
+/// ## Params
+/// - [boxes]: Input negative boxes with sorted coordinate lists.
+/// - [varying]: Coordinate index along which to merge.
+///
+/// ## Returns
+/// Factored negative-box list.
+local factor_along_coord(boxes: [NegBox], varying: int) -> [NegBox] {
+  ei: [int] = [];
+  eb: [NegBox] = [];
+  ef: [bool] = [];
+  em: Map([int], int) = {};
+  grouped = loop i {
+    while i < boxes.len;
+    initial groups = em;
+    initial .out = eb;
+    initial .dirty = ef;
+    b = boxes[i] else #outOfBounds -> neg_box_empty();
+    key = box_key_without_coord(b.coords, varying);
+    if groups.contains(key) {
+      slot = groups.get(key) else #notFound -> 0;
+      prev_box = out[slot] else #outOfBounds -> neg_box_empty();
+      prev_c = prev_box.coords[varying] else #outOfBounds -> ei;
+      add_c = b.coords[varying] else #outOfBounds -> ei;
+      merged_coords = arr_set_int_list(prev_box.coords, varying, prev_c.concat(add_c));
+      out' = arr_set_neg_box(out, slot, neg_box_new(merged_coords));
+      dirty' = arr_set_bool(dirty, slot, true);
+    } else {
+      groups' = groups.set(key, out.len);
+      out' = out.push(b);
+      dirty' = dirty.push(false);
+    };
+  };
+  // Sort and deduplicate merged `varying` coordinates only for touched slots.
+  loop i {
+    while i < grouped.out.len;
+    initial .final_out = grouped.out;
+    if grouped.dirty[i] else #outOfBounds -> false {
+      b = final_out[i] else #outOfBounds -> neg_box_empty();
+      c = b.coords[varying] else #outOfBounds -> ei;
+      next_coords = arr_set_int_list(b.coords, varying, fs_from_vec(c).elems);
+      final_out' = arr_set_neg_box(final_out, i, neg_box_new(next_coords));
+    };
+  }.final_out
+}
+
+/// Repeatedly factors negative tuple boxes along every coordinate until fixpoint.
+///
+/// ## Params
+/// - [boxes]: Negative tuple boxes.
+/// - [arity]: Tuple arity `$k$`.
+///
+/// ## Returns
+/// Minimally factored negative boxes with sorted deduplicated coordinates.
+factor_boxes(boxes: [NegBox], arity: int) -> [NegBox] = if boxes.len <= 1 || arity == 0 { boxes } else {
+  ei: [int] = [];
+  ec: [[int]] = [];
+  eb: [NegBox] = [];
+  // Normalize every coordinate union list before grouping.
+  norm = loop i {
+    while i < boxes.len;
+    initial .out = eb;
+    b = boxes[i] else #outOfBounds -> neg_box_empty();
+    nc = loop j {
+      while j < b.coords.len;
+      initial .cs = ec;
+      cs' = cs.push(fs_from_vec(b.coords[j] else #outOfBounds -> ei).elems);
+    }.cs;
+    out' = out.push(neg_box_new(nc));
+  }.out;
+  loop {
+    initial .cur = norm;
+    initial changed = true;
+    while changed && cur.len > 1;
+    pass = loop varying {
+      while varying < arity;
+      initial .b = cur;
+      initial .did_merge = false;
+      before = b.len;
+      next_b = factor_along_coord(b, varying);
+      b' = next_b;
+      did_merge' = did_merge || next_b.len < before;
+    };
+    cur' = pass.b;
+    changed' = pass.did_merge;
+  }.cur
+};
+
+/// `$O(1)` syntactic cover check: `any ∈ box_union` or some `p ∈ coord.pos` appears in [box_union].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [coord]: Narrowed positive coordinate spec.
+/// - [box_union]: Negative coordinate union `TypeId`s.
+///
+/// ## Returns
+/// `true` when [box_union] syntactically covers [coord].
+fast_coord_covers(arena: TypeArena, coord: CoordSpec, box_union: [int]) -> bool = if arr_contains_int(
+  box_union,
+  arena.any.raw,
+) { true } else {
+  loop i {
+    while i < coord.pos.len;
+    initial .hit = false;
+    if !hit {
+      if arr_contains_int(box_union, coord.pos[i] else #outOfBounds -> -1) {
+        hit' = true;
+      };
+    };
+  }.hit
+};
+
+/// `$O(|pos| + |box|)` carrier-mask disjointness check between [coord] and [box_union].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [coord]: Narrowed positive coordinate spec.
+/// - [box_union]: Negative coordinate union `TypeId`s.
+///
+/// ## Returns
+/// `true` when carrier masks prove [coord] and [box_union] are disjoint.
+fast_coord_disjoint(arena: TypeArena, coord: CoordSpec, box_union: [int]) -> bool {
+  pos_mask = loop i {
+    while i < coord.pos.len;
+    initial .acc = carrier_mask_all().bits;
+    acc' = carrier_mask_inter(
+      CarrierMask(bits: acc),
+      arena_carriers(arena, TypeId(raw: coord.pos[i] else #outOfBounds -> 0)),
+    ).bits;
+  }.acc;
+  loop i {
+    while i < box_union.len;
+    initial .disj = true;
+    if disj {
+      if carrier_mask_intersects(
+        CarrierMask(bits: pos_mask),
+        arena_carriers(arena, TypeId(raw: box_union[i] else #outOfBounds -> 0)),
+      ) {
+        disj' = false;
+      };
+    };
+  }.disj
+}
+
+/// Builds the emptiness [GoalNode] for narrowed coordinate [coord].
+///
+/// ## Params
+/// - [coord]: Narrowed positive coordinate spec.
+///
+/// ## Returns
+/// `#emptyType` for single positive literal with no negatives, else `#conjDiff`.
+coord_empty_goal(coord: CoordSpec) -> GoalNode = if coord.pos.len == 1 && coord.neg.len == 0 {
+  #emptyType(coord.pos[0] else #outOfBounds -> 0)
+} else { #conjDiff((coord.pos, coord.neg)) };
+
+/// Builds the cover [GoalNode] checking `coord <: ⋃ box_union`.
+///
+/// ## Params
+/// - [coord]: Narrowed positive coordinate spec.
+/// - [box_union]: Negative coordinate union `TypeId`s.
+///
+/// ## Returns
+/// `#subtype` for simple 1-to-1 pair, else `#conjDiff`.
+coord_covers_goal(coord: CoordSpec, box_union: [int]) -> GoalNode = if coord.pos.len == 1
+  && coord.neg.len == 0
+  && box_union.len == 1 {
+  #subtype((coord.pos[0] else #outOfBounds -> 0, box_union[0] else #outOfBounds -> 0))
+} else { #conjDiff((coord.pos, coord.neg.concat(box_union))) };
+
+/// Allocates the `#all` disjointness goal checking `(coord & b) == ∅` for all `b ∈ box_union`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [coord]: Narrowed positive coordinate spec.
+/// - [box_union]: Negative coordinate union `TypeId`s.
+/// - [pool]: Current [GoalPool].
+///
+/// ## Returns
+/// [PoolGoal] pointing to the `#all` disjointness goal.
+coord_disjoint_goal(arena: TypeArena, coord: CoordSpec, box_union: [int], pool: GoalPool) -> PoolGoal {
+  ei: [int] = [];
+  built = loop i {
+    while i < box_union.len;
+    initial .p = pool;
+    initial .pending = ei;
+    b = box_union[box_union.len - 1 - i] else #outOfBounds -> 0;
+    if b != arena.never.raw {
+      g = goal_alloc(p, #conjDiff((coord.pos.push(b), coord.neg)));
+      p' = g.pool;
+      pending' = pending.push(g.id);
+    };
+  };
+  goal_alloc_all(built.p, built.pending, opt_memo_none())
+}
+
+/// Builds the projection-cover [GoalNode] checking whether coordinate [r] is covered by the union of all
+/// `boxes[j].coords[r]`.
+///
+/// ## Params
+/// - [coord]: Narrowed positive coordinate spec at coordinate [r].
+/// - [boxes]: Remaining oblique negative boxes.
+/// - [r]: Coordinate index.
+///
+/// ## Returns
+/// `#conjDiff` goal checking projection coverage.
+coord_projection_goal(coord: CoordSpec, boxes: [NegBox], r: int) -> GoalNode {
+  ei: [int] = [];
+  neg = loop i {
+    while i < boxes.len;
+    initial .acc = coord.neg;
+    b = boxes[i] else #outOfBounds -> neg_box_empty();
+    acc' = acc.concat(b.coords[r] else #outOfBounds -> ei);
+  }.acc;
+  #conjDiff((coord.pos, fs_from_vec(neg).elems))
+}

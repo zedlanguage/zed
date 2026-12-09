@@ -1,0 +1,106 @@
+//! Integer and floating-point domain projections for solver clauses.
+//!
+//! Mirrors `crates/zed-types/src/dnf_scalar.rs`.
+
+import domains.congruence.{Congruence, cong_top};
+
+import domains.core_num.{Ordering};
+
+import domains.finite_set.{fs_from_vec};
+
+import domains.interval.{Interval};
+
+import domains.product.{IntDomain, idom_meet, idom_reduce};
+
+import types.error.{TypeRefusal};
+
+import types.float_domain.{
+  FloatDomain,
+  FloatKind,
+  KeyRange,
+  bf16_to_key,
+  f16_to_key,
+  f32_to_key,
+  f64_to_key,
+  float_domain_key_range,
+  float_kind_neg_inf_key,
+  float_kind_pos_inf_key,
+  key_to_bf16,
+  key_to_f16,
+  key_to_f32,
+  key_to_f64,
+};
+
+import types.float_domain_ops.{format_float_endpoint};
+
+import types.int_set_diff.{int_diff_is_empty};
+
+/// Empty interval used for absent stack entries.
+int_domain_empty_fallback() -> IntDomain = IntDomain(interval: #empty, congruence: cong_top(), finite: #none);
+
+/// Reads the explicit finite members when present.
+domain_members(d: IntDomain) -> [int] = match d.finite { #none -> [], #some(s) -> s.elems };
+
+/// Reports whether a domain has explicit finite members.
+domain_has_members(d: IntDomain) -> bool = match d.finite { #none -> false, #some(_) -> true };
+
+/// Forms a reduced product and reports an empty result to the clause evaluator.
+int_domain_reduce(iv: Interval, c: Congruence, has: bool, xs: [int]) -> IntDomain
+  | #empty = match idom_reduce(iv, c, if has then #some(set: fs_from_vec(xs)) else #none) {
+  #none -> #empty,
+  d -> d,
+};
+
+/// Intersects two clauses and propagates CRT modulus overflow.
+int_domain_meet(a: IntDomain, b: IntDomain, limit: int) -> IntDomain
+  | #empty
+  | #refusal(TypeRefusal) = match idom_meet(a, b, limit) {
+  #some(d) -> d,
+  #none -> #empty,
+  #refusal(e) -> #refusal(
+    TypeRefusal(kind: #domain(#modulusOverflow), reason: e.reason, repair_hint: e.repair_hint),
+  ),
+};
+
+/// Tests integer clause subtraction, preserving a type refusal.
+diff_empty(pos: [IntDomain], neg: [IntDomain]) -> bool | #refusal(TypeRefusal) = match int_diff_is_empty(
+  pos,
+  neg,
+) {
+  #ok(b) -> b,
+  #err(e) -> #refusal(e),
+};
+
+/// Converts a comparison to its signed sort key.
+order_sign(o: Ordering) -> int = match o { #lt -> -1, #eq -> 0, #gt -> 1 };
+
+/// Projects the bounds of a nonempty floating interval.
+float_keys(fd: FloatDomain) -> KeyRange = float_domain_key_range(fd) else #none -> KeyRange(lo: 0, hi: 0);
+
+/// Returns the inclusive non-NaN key range for a precision.
+float_full_key_range(k: FloatKind) -> KeyRange = KeyRange(
+  lo: float_kind_neg_inf_key(k),
+  hi: float_kind_pos_inf_key(k),
+);
+
+/// Formats a total-order key through the live endpoint formatter.
+format_float_key(k: FloatKind, key: int) -> Utf8String = format_float_endpoint(
+  k,
+  match k {
+    #f16 -> key_to_f16(key),
+    #bf16 -> key_to_bf16(key),
+    #f32 -> key_to_f32(key),
+    #f64 -> key_to_f64(key),
+  },
+);
+
+/// Returns preferred witness keys `[key(+0.0), key(1.0), key(-1.0)]` for [kind].
+///
+/// ## Params
+/// - [kind]: IEEE float precision tag.
+float_preferred_keys(kind: FloatKind) -> [int] = match kind {
+  #f16 -> [f16_to_key(0), f16_to_key(15360), f16_to_key(48128)],
+  #bf16 -> [bf16_to_key(0), bf16_to_key(16256), bf16_to_key(49024)],
+  #f32 -> [f32_to_key(0), f32_to_key(1065353216), f32_to_key(3212836864)],
+  #f64 -> [f64_to_key(0), f64_to_key(4607182418800017408), f64_to_key(13830554455654793216)],
+};

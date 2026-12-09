@@ -1,0 +1,395 @@
+//! Full dependency graph extraction, reverse-topological Tarjan SCC decomposition, and topological carrier
+//! fixed-point evaluation for `mu_group`.
+//!
+//! Mirrors `build_full_dep_graph`, `tarjan_sccs_topo`, and `compute_scc_carriers` from
+//! `crates/zed-types/src/mu_group.rs` (`$O(V + E)$`, zero native recursion).
+
+import domains.core_ds.{set_int};
+
+import domains.injective.types_ops.{sort_ints};
+
+import types.arena_node.{MuGroupEq, TypeArena, TypeId, arena_mu_free_depth};
+
+import types.carrier.{carrier_mask_empty};
+
+import types.mu.check_graph.{collect_unguarded_group_edges};
+
+import types.mu.group_carriers.{ResolvedVarMasks, compute_mu_carriers_with_vars, push_all_children};
+
+/// Mutable state threaded through iterative reverse-topological Tarjan SCC.
+///
+/// ## Fields
+/// - [index_of]: Discovery timestamp per vertex (`-1` when unvisited).
+/// - [lowlink]: Lowest discovery timestamp reachable in the current SCC.
+/// - [on_stack]: Membership mask for vertices currently on [tstack].
+/// - [tstack]: Active Tarjan vertex stack.
+/// - [next_idx]: Monotonic next DFS discovery timestamp.
+/// - [sccs]: Completed SCCs emitted in reverse topological order (dependencies first).
+struct TarjanTopoState {
+  index_of: [int],
+  lowlink: [int],
+  on_stack: [bool],
+  tstack: [int],
+  next_idx: int,
+  sccs: [[int]],
+}
+
+/// Linear-in-place (`RC=1`) update of `xs[idx]` to [val] for boolean arrays.
+///
+/// ## Params
+/// - [xs]: Owned boolean array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement boolean value.
+///
+/// ## Returns
+/// Updated boolean array, or [xs] unchanged when [idx] is out of bounds.
+local set_bool(xs: [bool], idx: int, val: bool) -> [bool] {
+  eb: [bool] = [];
+  if idx < 0 || idx >= xs.len then xs else (xs.set(idx, val) else #outOfBounds -> eb)
+}
+
+/// Linear-in-place (`RC=1`) update of `xs[idx]` to [val] for [ResolvedVarMasks] arrays.
+///
+/// ## Params
+/// - [xs]: Owned carrier-mask slot array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement [ResolvedVarMasks] value.
+///
+/// ## Returns
+/// Updated array, or [xs] unchanged when [idx] is out of bounds.
+local set_var_masks(xs: [ResolvedVarMasks], idx: int, val: ResolvedVarMasks) -> [ResolvedVarMasks] {
+  em: [ResolvedVarMasks] = [];
+  if idx < 0 || idx >= xs.len then xs else (xs.set(idx, val) else #outOfBounds -> em)
+}
+
+/// Appends [parent] onto `rev_adj[v]` in linear `RC=1` style.
+///
+/// ## Params
+/// - [rev_adj]: Reverse adjacency list matrix.
+/// - [v]: Target vertex index.
+/// - [parent]: Predecessor vertex index to append.
+///
+/// ## Returns
+/// Updated reverse adjacency list matrix.
+local push_rev_edge(rev_adj: [[int]], v: int, parent: int) -> [[int]] {
+  empty_mat: [[int]] = [];
+  empty_row: [int] = [];
+  if v < 0 || v >= rev_adj.len { rev_adj } else {
+    row = (rev_adj[v] else #outOfBounds -> empty_row).push(parent);
+    rev_adj.set(v, row) else #outOfBounds -> empty_mat
+  }
+}
+
+/// Allocates a length-[n] integer array filled with [fill].
+///
+/// ## Params
+/// - [n]: Array length.
+/// - [fill]: Initial element value.
+///
+/// ## Returns
+/// Filled `[int]` of length [n].
+local fill_ints(n: int, fill: int) -> [int] {
+  ei: [int] = [];
+  loop i {
+    while i < n;
+    initial .out = ei;
+    out' = out.push(fill);
+  }.out
+}
+
+/// Allocates a length-[n] boolean array filled with `false`.
+///
+/// ## Params
+/// - [n]: Array length.
+///
+/// ## Returns
+/// Filled `[bool]` of length [n].
+local fill_false(n: int) -> [bool] {
+  eb: [bool] = [];
+  loop i {
+    while i < n;
+    initial .out = eb;
+    out' = out.push(false);
+  }.out
+}
+
+/// Collects deduplicated full dependency targets referenced anywhere in [body].
+///
+/// Unlike unguarded edges, this traverses inside all value constructors so every group variable referenced by
+/// `defs[src]` is recorded.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [body]: Equation body `TypeId`.
+/// - [group_len]: Total equation count `$n$`.
+///
+/// ## Returns
+/// Deduplicated array of referenced equation indices `0 <= target < group_len`.
+local collect_full_deps_one(arena: TypeArena, body: int, group_len: int) -> [int] {
+  empty_st: [(int, int)] = [];
+  empty_vis: Map((int, int), bool) = {};
+  empty_seen: Map(int, bool) = {};
+  empty_row: [int] = [];
+  loop {
+    initial stack: [(int, int)] = [(body, 0)];
+    initial visited = empty_vis;
+    initial edge_seen = empty_seen;
+    initial .row = empty_row;
+    while stack.len > 0;
+    (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
+    (id, depth) = top;
+    skip = arena_mu_free_depth(arena, TypeId(raw: id)) <= depth || visited.contains((id, depth));
+    if skip {
+      stack' = srest;
+    } else {
+      visited' = visited.set((id, depth), true);
+      match arena.nodes[id] {
+        #outOfBounds -> {
+          stack' = srest;
+        },
+        #muVar(idx) -> {
+          stack' = srest;
+          if idx >= depth {
+            target = idx - depth;
+            if target < group_len && !edge_seen.contains(target) {
+              edge_seen' = edge_seen.set(target, true);
+              row' = row.push(target);
+            };
+          };
+        },
+        #mu(_, { raw: inner }) -> {
+          stack' = srest.push((inner, depth + 1));
+        },
+        node -> {
+          stack' = push_all_children(node, depth, srest);
+        },
+      };
+    };
+  }.row
+}
+
+/// Builds the full directed dependency graph across all equations in [defs].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [defs]: Mutually recursive group equations (`MuVar(i)` refers to `defs[i]`).
+///
+/// ## Returns
+/// Adjacency list `adj` of length `defs.len`.
+build_full_dep_graph(arena: TypeArena, defs: [MuGroupEq]) -> [[int]] {
+  n = defs.len;
+  empty_adj: [[int]] = [];
+  dummy = MuGroupEq(name: #none, body: arena.never);
+  loop src {
+    while src < n;
+    initial .adj = empty_adj;
+    eq = defs[src] else #outOfBounds -> dummy;
+    adj' = adj.push(collect_full_deps_one(arena, eq.body.raw, n));
+  }.adj
+}
+
+/// Pops a completed SCC rooted at [root], sorts its vertex indices ascending, and appends it.
+///
+/// ## Params
+/// - [st]: Running [TarjanTopoState].
+/// - [root]: SCC root vertex whose `lowlink == index_of`.
+///
+/// ## Returns
+/// Updated [TarjanTopoState] with the sorted component appended to [TarjanTopoState::sccs].
+local pop_topo_comp(st: TarjanTopoState, root: int) -> TarjanTopoState {
+  ei: [int] = [];
+  popped = loop {
+    initial .ts = st.tstack;
+    initial .os = st.on_stack;
+    initial .comp = ei;
+    initial done = false;
+    while !done && ts.len > 0;
+    (trest, w) = ts.pop() else #empty -> (ei, -1);
+    ts' = trest;
+    os' = set_bool(os, w, false);
+    comp' = comp.push(w);
+    done' = w == root;
+  };
+  st with { tstack = popped.ts, on_stack = popped.os, sccs = st.sccs.push(sort_ints(popped.comp)) }
+}
+
+/// Executes iterative Tarjan DFS starting at unvisited vertex [start] on [adj].
+///
+/// ## Params
+/// - [adj]: Directed dependency graph.
+/// - [st]: Running [TarjanTopoState].
+/// - [start]: Unvisited root vertex index.
+///
+/// ## Returns
+/// Updated [TarjanTopoState] containing all SCCs reachable from [start].
+local tarjan_topo_visit(adj: [[int]], st: TarjanTopoState, start: int) -> TarjanTopoState {
+  idx0 = st.next_idx;
+  st0 = st with {
+    index_of = set_int(st.index_of, start, idx0),
+    lowlink = set_int(st.lowlink, start, idx0),
+    next_idx = idx0 + 1,
+    tstack = st.tstack.push(start),
+    on_stack = set_bool(st.on_stack, start, true),
+  };
+  empty_cs: [(int, int)] = [];
+  empty_row: [int] = [];
+  loop {
+    initial cs: [(int, int)] = [(start, 0)];
+    initial .cur = st0;
+    while cs.len > 0;
+    (cs_rest, top) = cs.pop() else #empty -> (empty_cs, (0, 0));
+    (u, ei) = top;
+    edges = adj[u] else #outOfBounds -> empty_row;
+    if ei < edges.len {
+      cs1 = cs_rest.push((u, ei + 1));
+      v = edges[ei] else #outOfBounds -> -1;
+      iv = cur.index_of[v] else #outOfBounds -> -1;
+      if iv == -1 {
+        ni = cur.next_idx;
+        cur' = cur with {
+          index_of = set_int(cur.index_of, v, ni),
+          lowlink = set_int(cur.lowlink, v, ni),
+          next_idx = ni + 1,
+          tstack = cur.tstack.push(v),
+          on_stack = set_bool(cur.on_stack, v, true),
+        };
+        cs' = cs1.push((v, 0));
+      } else if cur.on_stack[v] else #outOfBounds -> false {
+        lu = cur.lowlink[u] else #outOfBounds -> 0;
+        cur' = if iv < lu then cur with { lowlink = set_int(cur.lowlink, u, iv) } else cur;
+        cs' = cs1;
+      } else {
+        cs' = cs1;
+      };
+    } else {
+      cs' = cs_rest;
+      lu = cur.lowlink[u] else #outOfBounds -> 0;
+      cur1 = if cs_rest.len > 0 {
+        (parent, _) = cs_rest[cs_rest.len - 1] else #outOfBounds -> (0, 0);
+        lp = cur.lowlink[parent] else #outOfBounds -> 0;
+        if lu < lp then cur with { lowlink = set_int(cur.lowlink, parent, lu) } else cur
+      } else { cur };
+      iu = cur1.index_of[u] else #outOfBounds -> -1;
+      cur' = if lu == iu then pop_topo_comp(cur1, u) else cur1;
+    };
+  }.cur
+}
+
+/// Iterative Tarjan SCC returning components in reverse topological order (dependencies appear BEFORE
+/// dependents), each component sorted ascending.
+///
+/// ## Params
+/// - [adj]: Directed dependency graph over vertices `0..adj.len`.
+///
+/// ## Returns
+/// Ordered list of strongly connected components.
+tarjan_sccs_topo(adj: [[int]]) -> [[int]] {
+  n = adj.len;
+  ei: [int] = [];
+  empty_sccs: [[int]] = [];
+  init = TarjanTopoState(
+    index_of: fill_ints(n, -1),
+    lowlink: fill_ints(n, 0),
+    on_stack: fill_false(n),
+    tstack: ei,
+    next_idx: 0,
+    sccs: empty_sccs,
+  );
+  loop start {
+    while start < n;
+    initial .st = init;
+    iu = st.index_of[start] else #outOfBounds -> -1;
+    if iu == -1 {
+      st' = tarjan_topo_visit(adj, st, start);
+    };
+  }.st.sccs
+}
+
+/// Evaluates exact `(carriers, full_carriers)` for every equation in a validated SCC.
+///
+/// Because contractivity guarantees the unguarded subgraph is acyclic, reverse Kahn topological evaluation
+/// resolves every unguarded peer before any dependent equation.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [local_eqs]: Local SCC equations binding `MuVar(0..m)`.
+///
+/// ## Returns
+/// Array of `(carriers, full_carriers)` pairs aligned 1-to-1 with [local_eqs].
+compute_scc_carriers(arena: TypeArena, local_eqs: [MuGroupEq]) -> [(int, int)] {
+  m = local_eqs.len;
+  unguarded = collect_unguarded_group_edges(arena, local_eqs);
+  empty_mat: [[int]] = [];
+  empty_row: [int] = [];
+  init_rev = loop i {
+    while i < m;
+    initial .acc = empty_mat;
+    acc' = acc.push(empty_row);
+  }.acc;
+  // Build out-degrees and reverse adjacency lists over the unguarded DAG.
+  built = loop u {
+    while u < m;
+    initial .outdeg = fill_ints(m, 0);
+    initial .rev_adj = init_rev;
+    edges = unguarded[u] else #outOfBounds -> empty_row;
+    outdeg' = set_int(outdeg, u, edges.len);
+    rev_adj' = loop j {
+      while j < edges.len;
+      initial .ra = rev_adj;
+      v = edges[j] else #outOfBounds -> -1;
+      ra' = push_rev_edge(ra, v, u);
+    }.ra;
+  };
+  // Seed topological queue with equations having zero unguarded dependencies.
+  queue0 = loop u {
+    while u < m;
+    initial .q = empty_row;
+    if (built.outdeg[u] else #outOfBounds -> 1) == 0 {
+      q' = q.push(u);
+    };
+  }.q;
+  empty_rv: [ResolvedVarMasks] = [];
+  blank_rv = ResolvedVarMasks(
+    has: false,
+    carriers: carrier_mask_empty().bits,
+    full: carrier_mask_empty().bits,
+  );
+  init_rv = loop i {
+    while i < m;
+    initial .acc = empty_rv;
+    acc' = acc.push(blank_rv);
+  }.acc;
+  dummy_eq = MuGroupEq(name: #none, body: arena.never);
+  // Propagate exact carrier masks bottom-up along the unguarded DAG.
+  done_rv = loop {
+    initial q = queue0;
+    initial od = built.outdeg;
+    initial .rv = init_rv;
+    while q.len > 0;
+    (qrest, u) = q.pop() else #empty -> (empty_row, -1);
+    eq = local_eqs[u] else #outOfBounds -> dummy_eq;
+    (c, f) = compute_mu_carriers_with_vars(arena, eq.body.raw, rv);
+    rv' = set_var_masks(rv, u, ResolvedVarMasks(has: true, carriers: c, full: f));
+    parents = built.rev_adj[u] else #outOfBounds -> empty_row;
+    step = loop j {
+      while j < parents.len;
+      initial .nq = qrest;
+      initial .nod = od;
+      p = parents[j] else #outOfBounds -> -1;
+      nd = (nod[p] else #outOfBounds -> 0) - 1;
+      nod' = set_int(nod, p, nd);
+      if nd == 0 {
+        nq' = nq.push(p);
+      };
+    };
+    q' = step.nq;
+    od' = step.nod;
+  }.rv;
+  empty_pairs: [(int, int)] = [];
+  loop i {
+    while i < m;
+    initial .out = empty_pairs;
+    slot = done_rv[i] else #outOfBounds -> blank_rv;
+    out' = if slot.has then out.push((slot.carriers, slot.full)) else out.push((0, 0));
+  }.out
+}

@@ -1,0 +1,392 @@
+//! Public concrete missing-case witness queries (`find_witness`, `find_witnesses`,
+//! `find_witnesses_with_hints`) and iterative Zed surface syntax witness formatter (`format_witness`).
+//!
+//! Mirrors `crates/zed-types/src/union_witness.rs` line-by-line (witness pool types and `witness_eq` live in
+//! `types.union.witness_data`).
+
+import diag.text_util.{hex_nibble_lower, scalar_to_str, utf8_decode_at};
+
+import domains.units.ext_intern.{str_cmp};
+
+import intern.interner.{StringInterner};
+
+import num.int.{int_from_zed};
+
+import num.rat.{Rat, rat_to_string};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops_union.{arena_diff};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.dnf.domain_parts.{order_sign};
+
+import types.dnf.indices.{solver_capacity, raw_result, symbol_text};
+
+import types.error.{TypeRefusal};
+
+import types.float_domain.{float_kind_name, FloatKind};
+
+import types.print.{format_type};
+
+import types.union.witness_data.{
+  TypeWitness,
+  WitnessHints,
+  witness_eq,
+  witness_hints_empty,
+  witness_leaf,
+  witness_to_exact_type,
+};
+
+import types.union_witness_synth.{synth_witness_iter};
+
+/// Result of [find_witness] carrying updated [TypeArena] and optional witness.
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [has]: `true` when a witness was found (`false` iff type is empty).
+/// - [witness]: Concrete [TypeWitness].
+struct FindWitnessOut { arena: TypeArena, has: bool, witness: TypeWitness }
+
+/// Fallible result of [find_witness].
+///
+/// ## Variants
+/// - [#ok]: [FindWitnessOut].
+/// - [#refusal]: Structural or capacity [TypeRefusal].
+type FindWitnessRes = #ok(FindWitnessOut) | #refusal(TypeRefusal);
+
+/// Result of [find_witnesses] / [find_witnesses_with_hints].
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [witnesses]: Distinct concrete [TypeWitness] values synthesized.
+struct FindWitnessesOut { arena: TypeArena, witnesses: [TypeWitness] }
+
+/// Fallible result of [find_witnesses] / [find_witnesses_with_hints].
+///
+/// ## Variants
+/// - [#ok]: [FindWitnessesOut].
+/// - [#refusal]: Structural or capacity [TypeRefusal].
+type FindWitnessesRes = #ok(FindWitnessesOut) | #refusal(TypeRefusal);
+
+/// Returns `true` iff [w] already equals some element in [list].
+///
+/// ## Params
+/// - [list]: Existing synthesized witnesses.
+/// - [w]: Candidate witness.
+///
+/// ## Returns
+/// `true` when duplicate.
+local witness_list_contains(list: [TypeWitness], w: TypeWitness) -> bool = loop i {
+  while i < list.len;
+  initial .hit = false;
+  hit' = hit || witness_eq(list[i] else #outOfBounds -> witness_leaf(#unit), w);
+}.hit;
+
+/// Synthesizes up to [max] distinct concrete witnesses from [ty], avoiding literals in [hints].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [interner]: String interner.
+/// - [ty]: Residual `TypeId` to inhabit.
+/// - [hints]: Previously covered string/rational exclusions.
+/// - [max]: Maximum number of distinct witnesses to return.
+///
+/// ## Returns
+/// [FindWitnessesRes].
+find_witnesses_with_hints(
+  arena: TypeArena,
+  interner: StringInterner,
+  ty: int,
+  hints: WitnessHints,
+  max: int,
+) -> FindWitnessesRes = match solver_capacity(arena) {
+  #refusal(r) -> #refusal(r),
+  _ -> {
+    ew: [TypeWitness] = [];
+    if max <= 0 || ty == arena.never.raw { #ok(FindWitnessesOut(arena:, witnesses: ew)) } else {
+      res = loop i {
+        while i < max;
+        initial .ar = arena;
+        initial cur = ty;
+        initial .out = ew;
+        initial .done = false;
+        initial .refused = false;
+        initial .refusal = TypeRefusal(kind: #domain(#modulusOverflow), reason: "", repair_hint: "");
+        if !done && !refused {
+          match synth_witness_iter(ar, interner, cur, hints) {
+            #refusal(r) -> {
+              refused' = true;
+              refusal' = r;
+            },
+            #ok(sw) -> if !sw.has {
+              ar' = sw.arena;
+              done' = true;
+            } else {
+              et = witness_to_exact_type(sw.arena, sw.witness);
+              next_out = if witness_list_contains(out, sw.witness) then out else out.push(sw.witness);
+              out' = next_out;
+              if et.has {
+                d = raw_result(arena_diff(et.arena, TypeId(raw: cur), TypeId(raw: et.id)));
+                ar' = d.arena;
+                if d.id == cur {
+                  done' = true;
+                } else {
+                  cur' = d.id;
+                };
+              } else {
+                ar' = et.arena;
+                done' = true;
+              };
+            },
+          };
+        };
+      };
+      if res.refused { #refusal(res.refusal) } else {
+        #ok(FindWitnessesOut(arena: res.ar, witnesses: res.out))
+      }
+    }
+  },
+};
+
+/// Synthesizes up to [max] distinct concrete witnesses from [ty].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [interner]: String interner.
+/// - [ty]: Residual `TypeId`.
+/// - [max]: Maximum witnesses.
+///
+/// ## Returns
+/// [FindWitnessesRes].
+find_witnesses(
+  arena: TypeArena,
+  interner: StringInterner,
+  ty: int,
+  max: int,
+) -> FindWitnessesRes = find_witnesses_with_hints(arena, interner, ty, witness_hints_empty(), max);
+
+/// Synthesizes one concrete witness from [ty], returning `has = false` iff semantically empty.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [interner]: String interner.
+/// - [ty]: Residual `TypeId`.
+///
+/// ## Returns
+/// [FindWitnessRes].
+find_witness(
+  arena: TypeArena,
+  interner: StringInterner,
+  ty: int,
+) -> FindWitnessRes = match find_witnesses_with_hints(arena, interner, ty, witness_hints_empty(), 1) {
+  #refusal(r) -> #refusal(r),
+  #ok(res) -> if res.witnesses.len == 0 {
+    #ok(FindWitnessOut(arena: res.arena, has: false, witness: witness_leaf(#unit)))
+  } else {
+    #ok(
+      FindWitnessOut(
+        arena: res.arena,
+        has: true,
+        witness: res.witnesses[0] else #outOfBounds -> witness_leaf(#unit),
+      ),
+    )
+  },
+};
+
+/// Formats a UTF-8 string using Rust Debug-compatible double-quoted escaping (`\n`, `\r`, `\t`, `\\`, `\"`).
+///
+/// ## Params
+/// - [s]: Raw UTF-8 string.
+///
+/// ## Returns
+/// Double-quoted escaped surface string literal.
+local format_escaped_str(s: Utf8String) -> Utf8String {
+  body = loop {
+    initial pos = 0;
+    while pos < s.byte_len;
+    initial .acc = "";
+    decoded = utf8_decode_at(s, pos);
+    cp = decoded.cp;
+    piece = match cp {
+      0 -> "\\0",
+      9 -> "\\t",
+      10 -> "\\n",
+      13 -> "\\r",
+      34 -> "\\\"",
+      92 -> "\\\\",
+      _ -> if cp < 32 || cp >= 127 && cp <= 159 {
+        high = if cp >= 16 then hex_nibble_lower(cp div 16) else "";
+        "\\u{" ++ high ++ hex_nibble_lower(cp) ++ "}"
+      } else { scalar_to_str(cp) },
+    };
+    acc' = acc ++ piece;
+    pos' = pos + decoded.width;
+  }.acc;
+  "\"" ++ body ++ "\""
+}
+
+/// Iterative worklist frame for [format_witness].
+///
+/// ## Variants
+/// - [#visit]: Visit node index in `witness.nodes`.
+/// - [#str]: Emit literal string token.
+/// - [#fieldPrefix]: Emit `<field_name>: `.
+type FmtStep = #visit(int) | #str(Utf8String) | #fieldPrefix(int);
+
+/// Output of one `#visit` step of [format_witness].
+///
+/// ## Fields
+/// - [work]: Worklist after scheduling child steps.
+/// - [text]: Text appended to the output buffer now.
+local struct FmtVisit { work: [FmtStep], text: Utf8String }
+
+/// Renders a float witness, using a typed wildcard for non-literal values.
+///
+/// ## Params
+/// - [fp]: `(kind, text)` float witness payload.
+///
+/// ## Returns
+/// Zed pattern text.
+local fmt_float_witness(fp: (FloatKind, Utf8String)) -> Utf8String {
+  (kind, text) = fp;
+  // NaN and infinities have no literal pattern syntax.
+  if order_sign(str_cmp(text, "NaN")) == 0
+    || order_sign(str_cmp(text, "-inf")) == 0
+    || order_sign(str_cmp(text, "+inf")) == 0 { "(_ is " ++ float_kind_name(kind) ++ ")" } else { text }
+}
+
+/// Renders an atom witness `(name, has_payload, payload_idx)`.
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [witness]: Witness being rendered.
+/// - [ap]: Atom witness payload.
+/// - [work]: Current worklist.
+///
+/// ## Returns
+/// [FmtVisit] with any payload steps scheduled.
+local fmt_atom_witness(
+  interner: StringInterner,
+  witness: TypeWitness,
+  ap: (int, bool, int),
+  work: [FmtStep],
+) -> FmtVisit {
+  (name, has_pay, p_idx) = ap;
+  head = "#" ++ symbol_text(interner, name);
+  // A multi-element tuple payload already prints its own parentheses.
+  is_multi = match witness.nodes[p_idx] else #outOfBounds -> #unit { #tuple(es) -> es.len > 1, _ -> false };
+  if !has_pay { FmtVisit(work:, text: head) } else if is_multi {
+    FmtVisit(work: work.push(#visit(p_idx)), text: head)
+  } else { FmtVisit(work: work.push(#str(")")).push(#visit(p_idx)), text: head ++ "(") }
+}
+
+/// Renders a tuple witness with child node indices [elems].
+///
+/// ## Params
+/// - [elems]: Tuple element node indices.
+/// - [work]: Current worklist.
+///
+/// ## Returns
+/// [FmtVisit] with element steps scheduled.
+local fmt_tuple_witness(elems: [int], work: [FmtStep]) -> FmtVisit = if elems.len == 0 {
+  FmtVisit(work:, text: "()")
+} else if elems.len == 1 {
+  // One-element tuples need the trailing comma.
+  FmtVisit(work: work.push(#str(",)")).push(#visit(elems[0] else #outOfBounds -> 0)), text: "(")
+} else {
+  w0 = work.push(#str(")"));
+  w2 = loop i {
+    while i < elems.len;
+    initial .w = w0;
+    k = elems.len - 1 - i;
+    w1 = w.push(#visit(elems[k] else #outOfBounds -> 0));
+    w' = if k > 0 then w1.push(#str(", ")) else w1;
+  }.w;
+  FmtVisit(work: w2, text: "(")
+};
+
+/// Renders a record witness with `(field_sym, value_idx)` [fields].
+///
+/// ## Params
+/// - [fields]: Record witness fields.
+/// - [work]: Current worklist.
+///
+/// ## Returns
+/// [FmtVisit] with field steps scheduled.
+local fmt_record_witness(fields: [(int, int)], work: [FmtStep]) -> FmtVisit = if fields.len == 0 {
+  FmtVisit(work:, text: "{}")
+} else {
+  w0 = work.push(#str(" }"));
+  // Fields are pushed in reverse so they print in declaration order.
+  w2 = loop i {
+    while i < fields.len;
+    initial .w = w0;
+    k = fields.len - 1 - i;
+    (sym, v_idx) = fields[k] else #outOfBounds -> (0, 0);
+    w1 = w.push(#visit(v_idx)).push(#fieldPrefix(sym));
+    w' = if k > 0 then w1.push(#str(", ")) else w1;
+  }.w;
+  FmtVisit(work: w2, text: "{ ")
+};
+
+/// Runs one `#visit(idx)` step of [format_witness].
+///
+/// ## Params
+/// - [arena]: Type arena (for `#typedWild` formatting).
+/// - [interner]: String interner.
+/// - [witness]: Witness being rendered.
+/// - [idx]: Node index in `witness.nodes`.
+/// - [work]: Worklist with the current step popped.
+///
+/// ## Returns
+/// [FmtVisit].
+local visit_fmt(
+  arena: TypeArena,
+  interner: StringInterner,
+  witness: TypeWitness,
+  idx: int,
+  work: [FmtStep],
+) -> FmtVisit = match witness.nodes[idx] else #outOfBounds -> #unit {
+  #unit -> FmtVisit(work:, text: "()"),
+  #bool(b) -> FmtVisit(work:, text: if b then "true" else "false"),
+  #int(n) -> FmtVisit(work:, text: int_to_str(n)),
+  #rat(r) -> FmtVisit(work:, text: rat_to_string(Rat(num: int_from_zed(r.num), den: int_from_zed(r.den)))),
+  #float(fp) -> FmtVisit(work:, text: fmt_float_witness(fp)),
+  #str(s) -> FmtVisit(work:, text: format_escaped_str(s)),
+  #bytes -> FmtVisit(work:, text: "(_ is Bytes)"),
+  #atom(ap) -> fmt_atom_witness(interner, witness, ap, work),
+  #anyAtom -> FmtVisit(work:, text: "(_ is #_)"),
+  #tuple(elems) -> fmt_tuple_witness(elems, work),
+  #record(fields) -> fmt_record_witness(fields, work),
+  #anyRecord -> FmtVisit(work:, text: "{}"),
+  #typedWild(ty) -> FmtVisit(work:, text: "(_ is " ++ format_type(arena, interner, ty) ++ ")"),
+};
+
+/// Formats [witness] iteratively as valid Zed surface pattern syntax.
+///
+/// ## Params
+/// - [arena]: Type arena (for `#typedWild` formatting).
+/// - [interner]: String interner.
+/// - [witness]: Concrete [TypeWitness] to render.
+///
+/// ## Returns
+/// Canonical Zed pattern string matching Rust `format_witness`.
+format_witness(arena: TypeArena, interner: StringInterner, witness: TypeWitness) -> Utf8String {
+  ef: [FmtStep] = [];
+  loop {
+    initial work: [FmtStep] = [#visit(witness.root)];
+    initial .buf = "";
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ef, #str(""));
+    // Each step appends text now and may schedule child steps.
+    v = match step {
+      #str(text) -> FmtVisit(work: wrest, text:),
+      #fieldPrefix(sym) -> FmtVisit(work: wrest, text: symbol_text(interner, sym) ++ ": "),
+      #visit(idx) -> visit_fmt(arena, interner, witness, idx, wrest),
+    };
+    work' = v.work;
+    buf' = buf ++ v.text;
+  }.buf
+}

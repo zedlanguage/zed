@@ -1,0 +1,466 @@
+//! Flat indexed concrete missing-case witness representation ([TypeWitness]), structural equality, and
+//! iterative witness-to-exact-type conversion.
+//!
+//! Mirrors `TypeWitness`, `WitnessHints`, `PartialEq`, and `witness_to_exact_type` from
+//! `crates/zed-types/src/union_witness.rs` and `union_witness_compound.rs` with zero native recursion.
+
+import domains.core_rat.{Rat, rat_eq};
+
+import domains.units.ext_intern.{str_cmp};
+
+import types.arena_ctors.{arena_atom, arena_atom_payload, arena_int_singleton, arena_tuple};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_bool_lit};
+
+import types.arena_ops_inter.{arena_closed_record};
+
+import types.dnf.domain_parts.{order_sign};
+
+import types.dnf.indices.{ArenaTy, raw_result, typed_ids};
+
+import types.float_domain.{float_kind_eq, FloatKind};
+
+import types.value_stack.{pop_ids};
+
+/// Single node inside a flat [TypeWitness] node pool.
+///
+/// ## Variants
+/// - [#unit]: Unit literal `()`.
+/// - [#bool]: Boolean literal `true` or `false`.
+/// - [#int]: Exact integer literal.
+/// - [#rat]: Exact rational literal.
+/// - [#float]: Concrete IEEE float `(kind, text)`.
+/// - [#str]: Concrete UTF-8 string literal.
+/// - [#bytes]: Arbitrary `Bytes` witness `(_ is Bytes)`.
+/// - [#atom]: Bare or payload atom `(name, has_payload, payload_node_idx)`.
+/// - [#anyAtom]: Any atom outside a finite excluded set `(_ is #_)`.
+/// - [#tuple]: Fixed-arity tuple of child node indices.
+/// - [#record]: Structural record `[(field_sym, value_node_idx)]`.
+/// - [#anyRecord]: Any structural record `{}`.
+/// - [#typedWild]: Typed wildcard fallback `(_ is T)`.
+type WitnessNode = #unit
+  | #bool(bool)
+  | #int(int)
+  | #rat(Rat)
+  | #float((FloatKind, Utf8String))
+  | #str(Utf8String)
+  | #bytes
+  | #atom((int, bool, int))
+  | #anyAtom
+  | #tuple([int])
+  | #record([(int, int)])
+  | #anyRecord
+  | #typedWild(int);
+
+/// Concrete missing-case witness stored in a flat indexed [WitnessNode] pool.
+///
+/// ## Fields
+/// - [nodes]: Flat array of [WitnessNode]s.
+/// - [root]: Root node index inside [nodes].
+struct TypeWitness { nodes: [WitnessNode], root: int }
+
+/// Optional literal exclusions already matched by earlier unguarded arms.
+///
+/// ## Fields
+/// - [excluded_strs]: Set of interned string literal `SymId`s (`sym -> true`).
+/// - [excluded_rats]: Rational literals already covered by earlier arms.
+struct WitnessHints { excluded_strs: Map(int, bool), excluded_rats: [Rat] }
+
+/// Result of [witness_to_exact_type].
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [has]: `true` when `witness` has an exact singleton type representation.
+/// - [id]: Exact singleton `TypeId` when [has] is `true`.
+struct WitnessExactTyOut { arena: TypeArena, has: bool, id: int }
+
+/// Constructs empty [WitnessHints] with no exclusions.
+///
+/// ## Returns
+/// Empty [WitnessHints].
+witness_hints_empty() -> WitnessHints {
+  es: Map(int, bool) = {};
+  er: [Rat] = [];
+  WitnessHints(excluded_strs: es, excluded_rats: er)
+}
+
+/// Constructs a leaf [TypeWitness] containing one [WitnessNode].
+///
+/// ## Params
+/// - [node]: Leaf [WitnessNode].
+///
+/// ## Returns
+/// Single-node [TypeWitness].
+witness_leaf(node: WitnessNode) -> TypeWitness = TypeWitness(nodes: [node], root: 0);
+
+/// Returns the root [WitnessNode] of [w].
+///
+/// ## Params
+/// - [w]: Concrete witness.
+///
+/// ## Returns
+/// Root [WitnessNode] (defaulting to `#unit` if out of bounds).
+witness_root_node(w: TypeWitness) -> WitnessNode = w.nodes[w.root] else #outOfBounds -> #unit;
+
+/// Shifts child node indices inside [node] by [off].
+///
+/// ## Params
+/// - [node]: Source [WitnessNode].
+/// - [off]: Destination pool offset.
+///
+/// ## Returns
+/// Relocated [WitnessNode].
+local shift_witness_node(node: WitnessNode, off: int) -> WitnessNode = match node {
+  #atom(ap) -> {
+    (name, has_pay, p) = ap;
+    #atom((name, has_pay, if has_pay then p + off else 0))
+  },
+  #tuple(cs) -> {
+    ei: [int] = [];
+    shifted = loop i {
+      while i < cs.len;
+      initial .acc = ei;
+      acc' = acc.push((cs[i] else #outOfBounds -> 0) + off);
+    }.acc;
+    #tuple(shifted)
+  },
+  #record(fs) -> {
+    ef: [(int, int)] = [];
+    shifted = loop i {
+      while i < fs.len;
+      initial .acc = ef;
+      (k, v) = fs[i] else #outOfBounds -> (0, 0);
+      acc' = acc.push((k, v + off));
+    }.acc;
+    #record(shifted)
+  },
+  other -> other,
+};
+
+/// Appends [child]'s pool onto [dst] and returns `(extended_pool, shifted_root)`.
+///
+/// ## Params
+/// - [dst]: Destination [WitnessNode] pool.
+/// - [child]: Child [TypeWitness] to splice in.
+///
+/// ## Returns
+/// `(new_pool, child_root_in_new_pool)`.
+local append_witness_pool(dst: [WitnessNode], child: TypeWitness) -> ([WitnessNode], int) {
+  off = dst.len;
+  merged = loop i {
+    while i < child.nodes.len;
+    initial .acc = dst;
+    n = child.nodes[i] else #outOfBounds -> #unit;
+    acc' = acc.push(shift_witness_node(n, off));
+  }.acc;
+  (merged, child.root + off)
+}
+
+/// Constructs a payload atom witness `#name(payload)`.
+///
+/// ## Params
+/// - [name]: Interned atom tag `SymId`.
+/// - [payload]: Concrete payload [TypeWitness].
+///
+/// ## Returns
+/// Combined [TypeWitness].
+witness_atom_payload(name: int, payload: TypeWitness) -> TypeWitness {
+  idx = payload.nodes.len;
+  TypeWitness(nodes: payload.nodes.push(#atom((name, true, payload.root))), root: idx)
+}
+
+/// Constructs a tuple witness `(elems[0], ...)`.
+///
+/// ## Params
+/// - [elems]: Element [TypeWitness] array.
+///
+/// ## Returns
+/// Combined tuple [TypeWitness].
+witness_tuple(elems: [TypeWitness]) -> TypeWitness {
+  en: [WitnessNode] = [];
+  ei: [int] = [];
+  res = loop i {
+    while i < elems.len;
+    initial .pool = en;
+    initial .roots = ei;
+    (np, r) = append_witness_pool(pool, elems[i] else #outOfBounds -> witness_leaf(#unit));
+    pool' = np;
+    roots' = roots.push(r);
+  };
+  idx = res.pool.len;
+  TypeWitness(nodes: res.pool.push(#tuple(res.roots)), root: idx)
+}
+
+/// Constructs a record witness `{ names[0]: vals[0], ... }`.
+///
+/// ## Params
+/// - [names]: Field `SymId` array.
+/// - [vals]: Parallel field [TypeWitness] array.
+///
+/// ## Returns
+/// Combined record [TypeWitness].
+witness_record(names: [int], vals: [TypeWitness]) -> TypeWitness {
+  en: [WitnessNode] = [];
+  ef: [(int, int)] = [];
+  res = loop i {
+    while i < names.len;
+    initial .pool = en;
+    initial .entries = ef;
+    sym = names[i] else #outOfBounds -> 0;
+    v = vals[i] else #outOfBounds -> witness_leaf(#unit);
+    (np, r) = append_witness_pool(pool, v);
+    pool' = np;
+    entries' = entries.push((sym, r));
+  };
+  idx = res.pool.len;
+  TypeWitness(nodes: res.pool.push(#record(res.entries)), root: idx)
+}
+
+/// Iterative structural equality check between two [TypeWitness] trees.
+///
+/// ## Params
+/// - [a]: Left witness.
+/// - [b]: Right witness.
+///
+/// ## Returns
+/// `true` iff identical.
+witness_eq(a: TypeWitness, b: TypeWitness) -> bool {
+  empty_st: [(int, int)] = [];
+  loop {
+    initial stack = [(a.root, b.root)];
+    initial .eq = true;
+    while eq && stack.len > 0;
+    (rest, pair) = stack.pop() else #empty -> (empty_st, (0, 0));
+    (ia, ib) = pair;
+    na = a.nodes[ia] else #outOfBounds -> #unit;
+    nb = b.nodes[ib] else #outOfBounds -> #unit;
+    step = match na {
+      #unit -> match nb { #unit -> (rest, true), _ -> (rest, false) },
+      #bytes -> match nb { #bytes -> (rest, true), _ -> (rest, false) },
+      #anyAtom -> match nb { #anyAtom -> (rest, true), _ -> (rest, false) },
+      #anyRecord -> match nb { #anyRecord -> (rest, true), _ -> (rest, false) },
+      #bool(x) -> match nb { #bool(y) -> (rest, x == y), _ -> (rest, false) },
+      #int(x) -> match nb { #int(y) -> (rest, x == y), _ -> (rest, false) },
+      #rat(x) -> match nb { #rat(y) -> (rest, rat_eq(x, y)), _ -> (rest, false) },
+      #float(fx) -> match nb {
+        #float(fy) -> {
+          (k1, t1) = fx;
+          (k2, t2) = fy;
+          (rest, float_kind_eq(k1, k2) && order_sign(str_cmp(t1, t2)) == 0)
+        },
+        _ -> (rest, false),
+      },
+      #str(x) -> match nb { #str(y) -> (rest, order_sign(str_cmp(x, y)) == 0), _ -> (rest, false) },
+      #typedWild(x) -> match nb { #typedWild(y) -> (rest, x == y), _ -> (rest, false) },
+      #atom(ax) -> match nb {
+        #atom(ay) -> {
+          (n1, hp1, p1) = ax;
+          (n2, hp2, p2) = ay;
+          if n1 == n2 && hp1 == hp2 { if hp1 then (rest.push((p1, p2)), true) else (rest, true) } else {
+            (rest, false)
+          }
+        },
+        _ -> (rest, false),
+      },
+      #tuple(xs) -> match nb {
+        #tuple(ys) -> if xs.len == ys.len {
+          ns = loop i {
+            while i < xs.len;
+            initial .s = rest;
+            s' = s.push((xs[i] else #outOfBounds -> 0, ys[i] else #outOfBounds -> 0));
+          }.s;
+          (ns, true)
+        } else { (rest, false) },
+        _ -> (rest, false),
+      },
+      #record(xs) -> match nb {
+        #record(ys) -> if xs.len == ys.len {
+          sub = loop i {
+            while i < xs.len;
+            initial .s = rest;
+            initial .ok = true;
+            if ok {
+              (k1, v1) = xs[i] else #outOfBounds -> (0, 0);
+              (k2, v2) = ys[i] else #outOfBounds -> (0, 0);
+              if k1 != k2 {
+                ok' = false;
+              } else {
+                s' = s.push((v1, v2));
+              };
+            };
+          };
+          (sub.s, sub.ok)
+        } else { (rest, false) },
+        _ -> (rest, false),
+      },
+    };
+    (ns, nok) = step;
+    stack' = ns;
+    eq' = nok;
+  }.eq
+}
+
+/// Worklist frame for [witness_to_exact_type].
+///
+/// ## Variants
+/// - [#visit]: Visit node index in `root.nodes`.
+/// - [#finishAtom]: Pop payload `TypeId` and build `#atomPayload`.
+/// - [#finishTuple]: Pop `n` element `TypeId`s and build tuple.
+/// - [#finishRecord]: Pop field `TypeId`s and build closed record.
+type ExactTyStep = #visit(int) | #finishAtom(int) | #finishTuple(int) | #finishRecord([int]);
+
+/// Loop state for [witness_to_exact_type].
+///
+/// ## Fields
+/// - [ar]: Current type arena.
+/// - [work]: Pending worklist steps.
+/// - [vals]: Value stack of computed `TypeId`s.
+/// - [ok]: `false` once a witness node without a singleton type was seen.
+local struct ExactTyState { ar: TypeArena, work: [ExactTyStep], vals: [int], ok: bool }
+
+/// Pushes a built `TypeId` [s] onto [st] and adopts its arena.
+///
+/// ## Params
+/// - [st]: Loop state.
+/// - [s]: Arena/`TypeId` pair to push.
+///
+/// ## Returns
+/// Updated [ExactTyState].
+local push_built(st: ExactTyState, s: ArenaTy) -> ExactTyState = st with {
+  ar = s.arena,
+  vals = st.vals.push(s.id),
+};
+
+/// Visits record witness fields `(sym, node_idx)` and schedules a `#finishRecord`.
+///
+/// ## Params
+/// - [st]: Loop state (current step already popped).
+/// - [fields]: Record witness fields.
+///
+/// ## Returns
+/// Updated [ExactTyState].
+local visit_record(st: ExactTyState, fields: [(int, int)]) -> ExactTyState {
+  ei: [int] = [];
+  names = loop i {
+    while i < fields.len;
+    initial .ns = ei;
+    (sym, _) = fields[i] else #outOfBounds -> (0, 0);
+    ns' = ns.push(sym);
+  }.ns;
+  w0 = st.work.push(#finishRecord(names));
+  // Fields are pushed in reverse so their values pop in declaration order.
+  w1 = loop i {
+    while i < fields.len;
+    initial .w = w0;
+    (_, v) = fields[fields.len - 1 - i] else #outOfBounds -> (0, 0);
+    w' = w.push(#visit(v));
+  }.w;
+  st with { work = w1 }
+}
+
+/// Visits witness node [idx] (the `#visit` step of [witness_to_exact_type]).
+///
+/// ## Params
+/// - [st]: Loop state (current step already popped).
+/// - [root]: Witness being converted.
+/// - [idx]: Node index in `root.nodes`.
+///
+/// ## Returns
+/// Updated [ExactTyState].
+local visit_witness_node(
+  st: ExactTyState,
+  root: TypeWitness,
+  idx: int,
+) -> ExactTyState = match root.nodes[idx] else #outOfBounds -> #anyAtom {
+  #unit -> st with { vals = st.vals.push(st.ar.unit.raw) },
+  #bool(b) -> st with { vals = st.vals.push(arena_bool_lit(st.ar, b).raw) },
+  #int(n) -> push_built(st, raw_result(arena_int_singleton(st.ar, n))),
+  #atom(ap) -> {
+    (name, has_pay, p) = ap;
+    // Payload atoms are built after their payload node is converted.
+    if has_pay { st with { work = st.work.push(#finishAtom(name)).push(#visit(p)) } } else {
+      push_built(st, raw_result(arena_atom(st.ar, name)))
+    }
+  },
+  #tuple(elems) -> {
+    w0 = st.work.push(#finishTuple(elems.len));
+    w1 = loop i {
+      while i < elems.len;
+      initial .w = w0;
+      w' = w.push(#visit(elems[elems.len - 1 - i] else #outOfBounds -> 0));
+    }.w;
+    st with { work = w1 }
+  },
+  #record(fields) -> visit_record(st, fields),
+  // Float, string, rational, bytes and wildcard witnesses have no singleton type.
+  _ -> st with { ok = false },
+};
+
+/// Runs one non-`#visit` step of [witness_to_exact_type].
+///
+/// ## Params
+/// - [st]: Loop state (current step already popped).
+/// - [step]: `#finish*` step.
+///
+/// ## Returns
+/// Updated [ExactTyState].
+local finish_exact_step(st: ExactTyState, step: ExactTyStep) -> ExactTyState = match step {
+  #visit(_) -> st,
+  #finishAtom(name) -> {
+    ei: [int] = [];
+    (vrest, pty) = st.vals.pop() else #empty -> (ei, st.ar.never.raw);
+    push_built(st with { vals = vrest }, raw_result(arena_atom_payload(st.ar, name, TypeId(raw: pty))))
+  },
+  #finishTuple(n) -> {
+    (rest, elems) = pop_ids(st.vals, n);
+    push_built(st with { vals = rest }, raw_result(arena_tuple(st.ar, typed_ids(elems))))
+  },
+  #finishRecord(names) -> {
+    (rest, tys) = pop_ids(st.vals, names.len);
+    empty_rf: [RecordField] = [];
+    rfs = loop i {
+      while i < names.len;
+      initial .acc = empty_rf;
+      acc' = acc.push(
+        RecordField(
+          name: names[i] else #outOfBounds -> 0,
+          ty: TypeId(raw: tys[i] else #outOfBounds -> st.ar.never.raw),
+        ),
+      );
+    }.acc;
+    push_built(st with { vals = rest }, raw_result(arena_closed_record(st.ar, rfs)))
+  },
+};
+
+/// Iteratively converts an exact [TypeWitness] into its singleton `TypeId`.
+///
+/// Returns `has = false` for witnesses without a singleton type (`Float`, `Str`, `Rat`, `Bytes`, `AnyAtom`,
+/// `AnyRecord`, `TypedWild`).
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [root]: Concrete [TypeWitness].
+///
+/// ## Returns
+/// [WitnessExactTyOut].
+witness_to_exact_type(arena: TypeArena, root: TypeWitness) -> WitnessExactTyOut {
+  ei: [int] = [];
+  ew: [ExactTyStep] = [];
+  st0 = ExactTyState(ar: arena, work: [#visit(root.root)], vals: ei, ok: true);
+  fin = loop {
+    initial .st = st0;
+    while st.ok && st.work.len > 0;
+    (wrest, step) = st.work.pop() else #empty -> (ew, #visit(0));
+    base = st with { work = wrest };
+    st' = match step {
+      #visit(idx) -> visit_witness_node(base, root, idx),
+      _ -> finish_exact_step(base, step),
+    };
+  }.st;
+  if !fin.ok || fin.vals.len == 0 {
+    WitnessExactTyOut(arena: fin.ar, has: false, id: fin.ar.never.raw)
+  } else {
+    (_, id) = fin.vals.pop() else #empty -> (ei, fin.ar.never.raw);
+    WitnessExactTyOut(arena: fin.ar, has: true, id:)
+  }
+}

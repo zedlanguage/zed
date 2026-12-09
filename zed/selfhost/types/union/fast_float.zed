@@ -1,0 +1,103 @@
+//! Homogeneous IEEE float residue mode (`#fastFloat`) for `MatchTracker`: checks one `match` arm against the
+//! sorted live key ranges and the live NaN flag of one float kind.
+//!
+//! Mirrors the `check_fast_float` part of `crates/zed-types/src/union_tracker_fast.rs`.
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{carrier_bit_index, carrier_mask_contains};
+
+import types.dnf.domain_parts.{float_keys};
+
+import types.dnf_eval.{normalize_dnf};
+
+import types.float_domain.{FloatKind, KeyRange, float_kind_carrier};
+
+import types.union.spans_int.{intersect_sorted_key_ranges, subtract_sorted_key_range};
+
+import types.union_tracker_fast.{FastArmOut, FastArmRes};
+
+import types.union_tracker_spans.{dnf_float_set, materialize_float_ranges};
+
+/// Checks an arm in `#fastFloat` mode.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [kind]: Homogeneous IEEE precision tag.
+/// - [ranges]: Sorted disjoint [KeyRange] residue.
+/// - [may_nan]: Remaining `NaN` bit.
+/// - [accept_ty]: Pattern acceptance `TypeId`.
+/// - [cover_ty]: Pattern coverage `TypeId`.
+/// - [guarded]: `true` when arm has an `if` guard.
+///
+/// ## Returns
+/// [FastArmRes].
+check_fast_float(
+  arena: TypeArena,
+  kind: FloatKind,
+  ranges: [KeyRange],
+  may_nan: bool,
+  accept_ty: int,
+  cover_ty: int,
+  guarded: bool,
+) -> FastArmRes = if !carrier_mask_contains(
+  arena_carriers(arena, TypeId(raw: accept_ty)),
+  float_kind_carrier(kind),
+) {
+  #ok(FastArmOut(handled: true, arena:, mode: #fastFloat((kind, ranges, may_nan)), matched: arena.never.raw))
+} else {
+  er: [KeyRange] = [];
+  dummy = KeyRange(lo: 0, hi: 0);
+  direct = if cover_ty == accept_ty {
+    match arena.nodes[accept_ty] {
+      #float(fd) -> if carrier_bit_index(float_kind_carrier(fd.kind))
+        == carrier_bit_index(float_kind_carrier(kind)) {
+        qr = if fd.iv.has_bounds then [KeyRange(lo: float_keys(fd).lo, hi: float_keys(fd).hi)] else er;
+        mr = intersect_sorted_key_ranges(ranges, qr);
+        mn = may_nan && fd.iv.may_nan;
+        if mr.len == 0 && !mn { (true, arena, ranges, may_nan, arena.never.raw) } else {
+          nr = if !guarded && fd.iv.has_bounds {
+            subtract_sorted_key_range(ranges, float_keys(fd).lo, float_keys(fd).hi)
+          } else { ranges };
+          nn = if !guarded && fd.iv.may_nan then false else may_nan;
+          u = materialize_float_ranges(arena, kind, mr, mn);
+          (true, u.arena, nr, nn, u.id)
+        }
+      } else { (false, arena, ranges, may_nan, arena.never.raw) },
+      _ -> (false, arena, ranges, may_nan, arena.never.raw),
+    }
+  } else { (false, arena, ranges, may_nan, arena.never.raw) };
+  (dh, da, dr, dn, dm) = direct;
+  if dh { #ok(FastArmOut(handled: true, arena: da, mode: #fastFloat((kind, dr, dn)), matched: dm)) } else {
+    match normalize_dnf(arena, accept_ty) {
+      #refusal(r) -> #refusal(r),
+      #ok(acc_dnf) -> {
+        fset = dnf_float_set(acc_dnf, kind);
+        cov_res = if cover_ty == accept_ty { #ok(fset) } else {
+          match normalize_dnf(arena, cover_ty) {
+            #refusal(r) -> #refusal(r),
+            #ok(cd) -> #ok(dnf_float_set(cd, kind)),
+          }
+        };
+        match cov_res {
+          #refusal(r) -> #refusal(r),
+          #ok(cov_fset) -> {
+            mr = intersect_sorted_key_ranges(ranges, fset.ranges);
+            mn = may_nan && fset.may_nan;
+            nr = if (mr.len > 0 || mn) && !guarded {
+              loop i {
+                while i < cov_fset.ranges.len;
+                initial .cur = ranges;
+                r = cov_fset.ranges[i] else #outOfBounds -> dummy;
+                cur' = subtract_sorted_key_range(cur, r.lo, r.hi);
+              }.cur
+            } else { ranges };
+            nn = if (mr.len > 0 || mn) && !guarded && cov_fset.may_nan then false else may_nan;
+            u = materialize_float_ranges(arena, kind, mr, mn);
+            #ok(FastArmOut(handled: true, arena: u.arena, mode: #fastFloat((kind, nr, nn)), matched: u.id))
+          },
+        }
+      },
+    }
+  }
+};

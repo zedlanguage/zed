@@ -1,0 +1,321 @@
+//! Flat indexed `EmptyGoal` node pool (`GoalPool`), worklist execution context (`WorkCtx`), scheduler
+//! outputs, and array/slice utilities for `EmptyEngine`.
+//!
+//! Mirrors `EmptyGoal` from `crates/zed-types/src/empty.rs` without recursive type aliases by referencing
+//! child goals via integer IDs inside [GoalPool].
+
+import types.dnf.{Dnf};
+
+import types.dnf.payload_expr.{PayloadExpr};
+
+import types.empty.states.{
+  ArrayPartitionState,
+  FnDisjState,
+  FnWorkState,
+  MemoKey,
+  OptionalBound,
+  OptMemo,
+  TupleWorkState,
+};
+
+import types.error.{TypeRefusal};
+
+/// Explicit iterative worklist goal node stored inside [GoalPool].
+///
+/// Mirrors all 22 variants of `crates/zed-types/src/empty.rs::EmptyGoal` 1-to-1, replacing recursive
+/// `Box<Self>` / `Vec<Self>` links with `int` / `[int]` indices into [GoalPool].
+///
+/// ## Variants
+/// - [#emptyType]: Decide `is_empty(ty)`.
+/// - [#subtype]: Decide `is_subtype(sub, sup)` (`is_empty(sub \ sup)`).
+/// - [#conjDiff]: Decide `is_empty((⋂ pos) \ (⋃ neg))`.
+/// - [#intSubBound]: Decide `ty <: int[0..=hi]` or `ty <: int[0..<k]` for finite `k`.
+/// - [#dnf]: Decide `is_empty(dnf)`.
+/// - [#payload]: Decide `is_empty(payload_expr)`.
+/// - [#tupleWork]: Evaluate one step of [TupleWorkState].
+/// - [#fnWork]: Evaluate one step of [FnWorkState].
+/// - [#fnDisj]: Evaluate one step of [FnDisjState].
+/// - [#arrayPartition]: Evaluate one step of [ArrayPartitionState].
+/// - [#all]: Evaluate ALL goal IDs in `pending` (short-circuiting on `false`).
+/// - [#allCont]: Continuation for `#all` expecting child boolean result.
+/// - [#any]: Evaluate ANY goal ID in `pending` (short-circuiting on `true`).
+/// - [#anyCont]: Continuation for `#any` expecting child boolean result.
+/// - [#negate]: Evaluate child goal ID and logically negate its boolean result.
+/// - [#flipTop]: Post-step flipping the top boolean on `vals` and decrementing `neg_depth`.
+/// - [#conservativeFalse]: Unproven-cover fallback (`false` if `neg_depth == 0`, else refuse).
+/// - [#recordMemo]: Record top boolean under [MemoKey] without consuming it.
+/// - [#popCoind]: Pop active coinductive hypothesis frame and commit closed SCCs.
+/// - [#leaveGuard]: Leave constructor-guarded subgoal scope (`guard_depth -= 1`).
+/// - [#fnGuard]: Enter function-closure scope (`fn_depth += 1`) around child goal ID.
+/// - [#leaveFnGuard]: Leave function-closure scope (`fn_depth -= 1`).
+type GoalNode = #emptyType(int)
+  | #subtype((int, int))
+  | #conjDiff(([int], [int]))
+  | #intSubBound((int, OptionalBound))
+  | #dnf(Dnf)
+  | #payload(PayloadExpr)
+  | #tupleWork(TupleWorkState)
+  | #fnWork(FnWorkState)
+  | #fnDisj(FnDisjState)
+  | #arrayPartition(ArrayPartitionState)
+  | #all(([int], OptMemo))
+  | #allCont(([int], OptMemo))
+  | #any(([int], OptMemo))
+  | #anyCont(([int], OptMemo))
+  | #negate(int)
+  | #flipTop
+  | #conservativeFalse(Utf8String)
+  | #recordMemo(MemoKey)
+  | #popCoind
+  | #leaveGuard
+  | #fnGuard(int)
+  | #leaveFnGuard;
+
+/// Flat arena storing [GoalNode]s allocated during a single `EmptyEngine` query.
+///
+/// ## Fields
+/// - [nodes]: Contiguous array of [GoalNode] entries indexed by integer goal ID.
+struct GoalPool { nodes: [GoalNode] }
+
+/// Pair returning an updated [GoalPool] alongside a newly allocated goal ID.
+///
+/// ## Fields
+/// - [pool]: Updated goal pool.
+/// - [id]: Allocated goal index inside `pool.nodes`.
+struct PoolGoal { pool: GoalPool, id: int }
+
+/// Result of scheduling compound emptiness checks into a [GoalPool] and check list.
+///
+/// ## Fields
+/// - [pool]: Updated goal pool.
+/// - [out]: Accumulated goal IDs to check.
+/// - [ok]: `false` iff the clause was immediately proven non-empty in `$O(1)$`.
+struct SchedOut { pool: GoalPool, out: [int], ok: bool }
+
+/// Fallible compound scheduler result returning [SchedOut] or `#refusal(TypeRefusal)`.
+///
+/// ## Variants
+/// - [#ok]: Scheduling succeeded with updated pool, goal list, and status flag.
+/// - [#refusal]: Structural or CRT [TypeRefusal].
+type SchedRes = #ok(SchedOut) | #refusal(TypeRefusal);
+
+/// Iterative worklist state passed through goal steppers during one `run_goal` query.
+///
+/// ## Fields
+/// - [pool]: Flat [GoalPool] storing all allocated goal nodes.
+/// - [stack]: LIFO stack of pending goal IDs.
+/// - [vals]: LIFO stack of evaluated boolean subgoal verdicts.
+struct WorkCtx { pool: GoalPool, stack: [int], vals: [bool] }
+
+/// Fallible result of executing one worklist step on [WorkCtx].
+///
+/// ## Variants
+/// - [#ok]: Updated [WorkCtx].
+/// - [#refusal]: Structural, recursive, or CRT [TypeRefusal].
+type WorkStepRes = #ok(WorkCtx) | #refusal(TypeRefusal);
+
+/// Creates an empty [GoalPool].
+///
+/// ## Returns
+/// Fresh [GoalPool] with zero nodes.
+goal_pool_new() -> GoalPool {
+  en: [GoalNode] = [];
+  GoalPool(nodes: en)
+}
+
+/// Allocates [node] in [pool] and returns its unique integer goal ID.
+///
+/// ## Params
+/// - [pool]: Current goal pool.
+/// - [node]: [GoalNode] to store.
+///
+/// ## Returns
+/// [PoolGoal] containing updated pool and goal ID.
+goal_alloc(pool: GoalPool, node: GoalNode) -> PoolGoal {
+  id = pool.nodes.len;
+  PoolGoal(pool: GoalPool(nodes: pool.nodes.push(node)), id:)
+}
+
+/// Looks up goal [id] in [pool], returning `#outOfBounds` for an invalid handle.
+///
+/// ## Params
+/// - [pool]: Goal pool to read.
+/// - [id]: Goal index.
+///
+/// ## Returns
+/// Stored [GoalNode] or an explicit index failure.
+goal_get(pool: GoalPool, id: int) -> GoalNode | #outOfBounds = pool.nodes[id];
+
+/// Allocates `inner_node` followed by `#negate(inner_id)` in [pool].
+///
+/// ## Params
+/// - [pool]: Current goal pool.
+/// - [inner_node]: Goal to negate.
+///
+/// ## Returns
+/// [PoolGoal] pointing to the `#negate` node.
+goal_alloc_negate(pool: GoalPool, inner_node: GoalNode) -> PoolGoal {
+  g1 = goal_alloc(pool, inner_node);
+  goal_alloc(g1.pool, #negate(g1.id))
+}
+
+/// Allocates an `#all((pending, memo))` combinator node in [pool].
+///
+/// ## Params
+/// - [pool]: Current goal pool.
+/// - [pending]: Child goal IDs popped in LIFO order.
+/// - [memo]: Optional [MemoKey] recorded on completion.
+///
+/// ## Returns
+/// [PoolGoal] pointing to the `#all` node.
+goal_alloc_all(pool: GoalPool, pending: [int], memo: OptMemo) -> PoolGoal = goal_alloc(
+  pool,
+  #all((pending, memo)),
+);
+
+/// Allocates an `#any((pending, memo))` combinator node in [pool].
+///
+/// ## Params
+/// - [pool]: Current goal pool.
+/// - [pending]: Child goal IDs popped in LIFO order.
+/// - [memo]: Optional [MemoKey] recorded on completion.
+///
+/// ## Returns
+/// [PoolGoal] pointing to the `#any` node.
+goal_alloc_any(pool: GoalPool, pending: [int], memo: OptMemo) -> PoolGoal = goal_alloc(
+  pool,
+  #any((pending, memo)),
+);
+
+/// Allocates `#fnGuard(inner_id)` in [pool].
+///
+/// ## Params
+/// - [pool]: Current goal pool.
+/// - [inner_id]: Child goal ID evaluated inside function-closure scope.
+///
+/// ## Returns
+/// [PoolGoal] pointing to the `#fnGuard` node.
+goal_alloc_fn_guard(pool: GoalPool, inner_id: int) -> PoolGoal = goal_alloc(pool, #fnGuard(inner_id));
+
+/// Creates a fresh [WorkCtx] seeded with [root] on the worklist stack.
+///
+/// ## Params
+/// - [root]: Root [GoalNode] for the query.
+///
+/// ## Returns
+/// Initialized [WorkCtx].
+work_ctx_new(root: GoalNode) -> WorkCtx {
+  g = goal_alloc(goal_pool_new(), root);
+  ev: [bool] = [];
+  WorkCtx(pool: g.pool, stack: [g.id], vals: ev)
+}
+
+/// Allocates [node] in `ctx.pool` and pushes its ID onto `ctx.stack`.
+///
+/// ## Params
+/// - [ctx]: Current worklist context.
+/// - [node]: Goal node to push.
+///
+/// ## Returns
+/// Updated [WorkCtx].
+work_push_node(ctx: WorkCtx, node: GoalNode) -> WorkCtx {
+  g = goal_alloc(ctx.pool, node);
+  ctx with { pool = g.pool, stack = ctx.stack.push(g.id) }
+}
+
+/// Pushes an existing goal [id] onto `ctx.stack`.
+///
+/// ## Params
+/// - [ctx]: Current worklist context.
+/// - [id]: Goal ID already allocated in `ctx.pool`.
+///
+/// ## Returns
+/// Updated [WorkCtx].
+work_push_id(ctx: WorkCtx, id: int) -> WorkCtx = ctx with { stack = ctx.stack.push(id) };
+
+/// Pushes boolean verdict [b] onto `ctx.vals`.
+///
+/// ## Params
+/// - [ctx]: Current worklist context.
+/// - [b]: Boolean result.
+///
+/// ## Returns
+/// Updated [WorkCtx].
+work_push_val(ctx: WorkCtx, b: bool) -> WorkCtx = ctx with { vals = ctx.vals.push(b) };
+
+/// Pops the top boolean verdict from `ctx.vals`, defaulting to `false` if empty.
+///
+/// ## Params
+/// - [ctx]: Current worklist context.
+///
+/// ## Returns
+/// `(updated_ctx, popped_bool)`.
+work_pop_val(ctx: WorkCtx) -> (WorkCtx, bool) {
+  eb: [bool] = [];
+  (rest, v) = ctx.vals.pop() else #empty -> (eb, false);
+  (ctx with { vals = rest }, v)
+}
+
+/// Peeks at the top boolean verdict of `ctx.vals` without popping it.
+///
+/// ## Params
+/// - [ctx]: Current worklist context.
+///
+/// ## Returns
+/// `(has_top, top_bool)`.
+work_peek_val(ctx: WorkCtx) -> (bool, bool) = if ctx.vals.len == 0 { (false, false) } else {
+  (true, ctx.vals[ctx.vals.len - 1] else #outOfBounds -> false)
+};
+
+/// Reverses an integer array in `$O(n)$` time (used to preserve left-to-right evaluation order on LIFO
+/// `#all`/`#any` stacks).
+///
+/// ## Params
+/// - [xs]: Input integer array.
+///
+/// ## Returns
+/// New array with elements in reverse order.
+reverse_ints(xs: [int]) -> [int] {
+  ei: [int] = [];
+  loop i {
+    while i < xs.len;
+    initial .out = ei;
+    out' = out.push(xs[xs.len - 1 - i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Returns `true` iff [xs] contains integer [target] via linear scan.
+///
+/// ## Params
+/// - [xs]: Input integer array.
+/// - [target]: Integer to search for.
+///
+/// ## Returns
+/// `true` when [target] appears in [xs].
+arr_contains_int(xs: [int], target: int) -> bool = loop i {
+  while i < xs.len;
+  initial .hit = false;
+  hit' = hit || (xs[i] else #outOfBounds -> -1) == target;
+}.hit;
+
+/// Returns `true` iff two integer arrays [a] and [b] have identical length and elements.
+///
+/// ## Params
+/// - [a]: Left integer array.
+/// - [b]: Right integer array.
+///
+/// ## Returns
+/// `true` when elementwise equal.
+arr_slice_eq_int(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    while i < a.len;
+    initial .eq = true;
+    if eq {
+      va = a[i] else #outOfBounds -> 0;
+      vb = b[i] else #outOfBounds -> 0;
+      if va != vb {
+        eq' = false;
+      };
+    };
+  }.eq
+};

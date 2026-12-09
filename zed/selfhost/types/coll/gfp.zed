@@ -1,0 +1,386 @@
+//! Exact `$O(V + E)` greatest-fixed-point boolean DAG evaluator for finiteness rules.
+//!
+//! Separated from `types.coll_rules` so every file stays comfortably under 500 LOC.
+//!
+//! Mirrors the greatest-fixed-point evaluator of `crates/zed-types/src/coll_rules.rs`.
+
+import domains.interval.{iv_hi, iv_is_empty, iv_lo};
+
+import domains.product.{IntDomain};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, TypeNode};
+
+import types.dnf.domain_parts.{domain_has_members};
+
+import types.dnf.indices.{raw_ids, unfolded_index};
+
+/// Single expansion step for greatest-fixed-point boolean DAG evaluation.
+///
+/// ## Variants
+/// - [#leaf]: Constant boolean verdict.
+/// - [#all]: Conjunction of child `TypeId`s.
+/// - [#any]: Disjunction of child `TypeId`s.
+type DagStep = #leaf(bool) | #all([int]) | #any([int]);
+
+/// Evaluation mode for [eval_gfp_bool].
+///
+/// ## Variants
+/// - [#finiteType]: Exact finite-inhabitant classification.
+/// - [#finiteColl]: Collection finiteness (`shallow = false` for `==`, `true` for iteration).
+type GfpMode = #finiteType | #finiteColl(bool);
+
+/// State record for one vertex in the `$O(V + E)` greatest-fixed-point graph.
+///
+/// ## Fields
+/// - [ty]: `TypeId` represented by this vertex.
+/// - [is_all]: `true` for `#all` (AND) node, `false` for `#any` (OR) node.
+/// - [rem_any]: Remaining live children for `#any` nodes.
+/// - [val]: Current GFP truth value (initialized `true`, lowered to `false` on propagation).
+/// - [parents]: Reverse dependency edges (indices of parent vertices).
+struct GfpNode { ty: int, is_all: bool, rem_any: int, val: bool, parents: [int] }
+
+/// Result of a memoized GFP evaluation returning updated memo maps and boolean verdict.
+///
+/// ## Fields
+/// - [ans]: Evaluated boolean truth value.
+/// - [fin_memo]: Updated `is_finite_type` memo table.
+/// - [coll_memo]: Updated `is_finite_coll` memo table.
+struct GfpMemoOut { ans: bool, fin_memo: Map(int, bool), coll_memo: Map(int, bool) }
+
+/// Fallback [GfpNode] for out-of-bounds guards.
+///
+/// ## Returns
+/// Empty sentinel [GfpNode].
+local gfp_node_dummy() -> GfpNode {
+  ei: [int] = [];
+  GfpNode(ty: 0, is_all: true, rem_any: 0, val: false, parents: ei)
+}
+
+/// Constructs a fresh initial [GfpNode] for `TypeId` [ty].
+///
+/// ## Params
+/// - [ty]: `TypeId` represented by this vertex.
+///
+/// ## Returns
+/// Fresh [GfpNode] initialized with `val = true`.
+local gfp_node_new(ty: int) -> GfpNode {
+  ei: [int] = [];
+  GfpNode(ty:, is_all: true, rem_any: 0, val: true, parents: ei)
+}
+
+/// Updates a [GfpNode] slot at [idx] with `RC=1` in-place semantics.
+///
+/// ## Params
+/// - [nodes]: Node array.
+/// - [idx]: Target index.
+/// - [val]: Replacement [GfpNode].
+///
+/// ## Returns
+/// Updated node array.
+local set_gfp_node(nodes: [GfpNode], idx: int, val: GfpNode) -> [GfpNode] {
+  en: [GfpNode] = [];
+  if idx < 0 || idx >= nodes.len then nodes else (nodes.set(idx, val) else #outOfBounds -> en)
+}
+
+/// Returns `true` iff [dom] is bounded on both sides or represented as a finite set.
+///
+/// ## Params
+/// - [dom]: Canonical [IntDomain].
+///
+/// ## Returns
+/// `true` when [dom] contains finitely many integers.
+is_bounded_int(dom: IntDomain) -> bool = domain_has_members(dom)
+  || iv_is_empty(dom.interval)
+  || match iv_lo(dom.interval) else #none -> #posInf { #finite(_) -> true, _ -> false }
+    && match iv_hi(dom.interval) else #none -> #negInf { #finite(_) -> true, _ -> false };
+
+/// Structural expansion shared by `is_finite_type` and `is_finite_coll`.
+///
+/// ## Params
+/// - [node]: Canonical [TypeNode].
+///
+/// ## Returns
+/// [DagStep] for structural constructors (`AtomPayload`, `Tuple`, `Union`, closed `Record`, `Diff`, `Inter`).
+local expand_structural_step(node: TypeNode) -> DagStep = match node {
+  #atomPayload(_, { raw: payload }) -> #all([payload]),
+  #tuple(items_ids) -> {
+    items = raw_ids(items_ids);
+    #all(items)
+  },
+  #union(items_ids) -> {
+    items = raw_ids(items_ids);
+    #all(items)
+  },
+  #record(rec) -> if !rec.open {
+    ei: [int] = [];
+    tys = loop i {
+      while i < rec.fields.len;
+      initial .acc = ei;
+      f = rec.fields[i] else #outOfBounds -> RecordField(name: 0, ty: TypeId(raw: 0));
+      acc' = acc.push(f.ty.raw);
+    }.acc;
+    #all(tys)
+  } else { #leaf(false) },
+  #diff({ raw: lhs }, _) -> #all([lhs]),
+  #inter(items_ids) -> {
+    items = raw_ids(items_ids);
+    #any(items)
+  },
+  _ -> #leaf(false),
+};
+
+/// Expands one node for `is_finite_type`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [cur]: `TypeId` to inspect.
+///
+/// ## Returns
+/// [DagStep].
+local expand_finite_type_node(arena: TypeArena, cur: int) -> DagStep = match arena.nodes[cur] {
+  #outOfBounds -> #leaf(false),
+  #never -> #leaf(true),
+  #unit -> #leaf(true),
+  #bool -> #leaf(true),
+  #boolLit(_) -> #leaf(true),
+  #atom(_) -> #leaf(true),
+  #int(dom) -> #leaf(is_bounded_int(dom)),
+  node -> expand_structural_step(node),
+};
+
+/// Propagates `false` upward along reverse dependency edges to compute the exact GFP.
+///
+/// ## Params
+/// - [nodes]: Graph vertex array.
+/// - [false_q]: Queue of newly falsified vertex indices.
+///
+/// ## Returns
+/// Stabilized vertex array.
+local propagate_gfp_false(nodes: [GfpNode], false_q: [int]) -> [GfpNode] {
+  ei: [int] = [];
+  loop {
+    initial .ns = nodes;
+    initial q = false_q;
+    while q.len > 0;
+    (qrest, u) = q.pop() else #empty -> (ei, 0);
+    unode = ns[u] else #outOfBounds -> gfp_node_dummy();
+    ps = unode.parents;
+    ns0 = set_gfp_node(ns, u, unode with { parents = ei });
+    sub = loop i {
+      while i < ps.len;
+      initial .cur_ns = ns0;
+      initial .cur_q = qrest;
+      p = ps[i] else #outOfBounds -> 0;
+      pnode = cur_ns[p] else #outOfBounds -> gfp_node_dummy();
+      if pnode.val {
+        nrem = if !pnode.is_all && pnode.rem_any > 0 then pnode.rem_any - 1 else pnode.rem_any;
+        becomes_false = pnode.is_all || nrem == 0;
+        cur_ns' = set_gfp_node(
+          cur_ns,
+          p,
+          pnode with { rem_any = nrem, val = if becomes_false then false else true },
+        );
+        cur_q' = if becomes_false then cur_q.push(p) else cur_q;
+      };
+    };
+    ns' = sub.cur_ns;
+    q' = sub.cur_q;
+  }.ns
+}
+
+/// Expands one node for `is_finite_coll`, updating [fin_memo] as needed.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [cur]: `TypeId` to expand.
+/// - [shallow]: `true` for container-level iterability, `false` for deep `finite()`.
+/// - [fin_memo]: Memo table for `is_finite_type`.
+///
+/// ## Returns
+/// `(step, updated_fin_memo)`.
+local expand_finite_coll_node(arena: TypeArena, cur: int, shallow: bool, fin_memo: Map(int, bool)) -> (
+  DagStep,
+  Map(int, bool),
+) = match arena.nodes[cur] {
+  #outOfBounds -> (#leaf(false), fin_memo),
+  #never -> (#leaf(true), fin_memo),
+  #unit -> (#leaf(true), fin_memo),
+  #bool -> (#leaf(true), fin_memo),
+  #boolLit(_) -> (#leaf(true), fin_memo),
+  #int(_) -> (#leaf(true), fin_memo),
+  #rat -> (#leaf(true), fin_memo),
+  #float(_) -> (#leaf(true), fin_memo),
+  #utf8String -> (#leaf(true), fin_memo),
+  #bytes -> (#leaf(true), fin_memo),
+  #atom(_) -> (#leaf(true), fin_memo),
+  #muVar(_) -> (#leaf(true), fin_memo),
+  #range({ raw: elem }, finite) -> {
+    if finite { (#leaf(true), fin_memo) } else {
+      em: Map(int, bool) = {};
+      fres = eval_gfp_bool(arena, elem, #finiteType, fin_memo, em);
+      (#leaf(fres.ans), fres.fin_memo)
+    }
+  },
+  #morphism(_, { raw: perm }, { raw: val }, finite) -> {
+    (perm_ok, fm1) = if finite { (true, fin_memo) } else {
+      em: Map(int, bool) = {};
+      fres = eval_gfp_bool(arena, perm, #finiteType, fin_memo, em);
+      (fres.ans, fres.fin_memo)
+    };
+    if !perm_ok { (#leaf(false), fm1) } else if shallow { (#leaf(true), fm1) } else { (#all([val]), fm1) }
+  },
+  #array({ raw: elem }, _) -> if shallow then (#leaf(true), fin_memo) else (#all([elem]), fin_memo),
+  #set({ raw: elem }) -> if shallow then (#leaf(true), fin_memo) else (#all([elem]), fin_memo),
+  #mu(_, { raw: body }) -> {
+    target = unfolded_index(arena, cur) else #notFound -> body;
+    (#all([target]), fin_memo)
+  },
+  node -> (expand_structural_step(node), fin_memo),
+};
+
+/// Wires child dependency edges for vertex [u] inside [eval_gfp_bool].
+///
+/// ## Params
+/// - [nodes]: Graph vertex array.
+/// - [id_of]: Map from `TypeId` to vertex index.
+/// - [stack]: Pending expansion stack.
+/// - [false_q]: Queue of falsified vertices.
+/// - [memo]: Pre-existing memoized verdicts.
+/// - [u]: Parent vertex index.
+/// - [is_all]: `true` for `#all`, `false` for `#any`.
+/// - [kids]: Child `TypeId`s.
+///
+/// ## Returns
+/// `(nodes, id_of, stack, false_q)`.
+local link_gfp_kids(
+  nodes: [GfpNode],
+  id_of: Map(int, int),
+  stack: [int],
+  false_q: [int],
+  memo: Map(int, bool),
+  u: int,
+  is_all: bool,
+  kids: [int],
+) -> ([GfpNode], Map(int, int), [int], [int]) {
+  un0 = nodes[u] else #outOfBounds -> gfp_node_dummy();
+  ns0 = set_gfp_node(nodes, u, un0 with { is_all = is_all });
+  any_memo_true = !is_all
+    && loop i {
+      while i < kids.len;
+      initial .hit = false;
+      k = kids[i] else #outOfBounds -> -1;
+      hit' = hit || memo.contains(k) && (memo.get(k) else #notFound -> false);
+    }.hit;
+  if any_memo_true { (ns0, id_of, stack, false_q) } else {
+    st = loop i {
+      while i < kids.len;
+      initial .ns = ns0;
+      initial .io = id_of;
+      initial .sk = stack;
+      initial .fq = false_q;
+      k = kids[i] else #outOfBounds -> -1;
+      if memo.contains(k) {
+        mv = memo.get(k) else #notFound -> false;
+        un = ns[u] else #outOfBounds -> gfp_node_dummy();
+        if !mv && is_all && un.val {
+          ns' = set_gfp_node(ns, u, un with { val = false });
+          fq' = fq.push(u);
+        };
+      } else {
+        (c, ns1, io1, sk1) = if io.contains(k) { (io.get(k) else #notFound -> 0, ns, io, sk) } else {
+          ni = ns.len;
+          (ni, ns.push(gfp_node_new(k)), io.set(k, ni), sk.push(ni))
+        };
+        un = ns1[u] else #outOfBounds -> gfp_node_dummy();
+        ns2 = if !is_all { set_gfp_node(ns1, u, un with { rem_any = un.rem_any + 1 }) } else { ns1 };
+        cn = ns2[c] else #outOfBounds -> gfp_node_dummy();
+        ns' = set_gfp_node(ns2, c, cn with { parents = cn.parents.push(u) });
+        io' = io1;
+        sk' = sk1;
+      };
+    };
+    un_fin = st.ns[u] else #outOfBounds -> gfp_node_dummy();
+    if !is_all && un_fin.rem_any == 0 && un_fin.val {
+      (set_gfp_node(st.ns, u, un_fin with { val = false }), st.io, st.sk, st.fq.push(u))
+    } else { (st.ns, st.io, st.sk, st.fq) }
+  }
+}
+
+/// Evaluates a monotone boolean system (`#leaf`, `#all`, `#any`) to its exact greatest fixed point in
+/// `$O(V + E)`, safely handling cyclic `Mu` unfoldings.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [root]: Root `TypeId`.
+/// - [mode]: `#finiteType` or `#finiteColl(shallow)`.
+/// - [fin_memo]: Memo table for `#finiteType`.
+/// - [coll_memo]: Memo table for `#finiteColl`.
+///
+/// ## Returns
+/// [GfpMemoOut] with exact GFP answer and updated memo maps.
+eval_gfp_bool(
+  arena: TypeArena,
+  root: int,
+  mode: GfpMode,
+  fin_memo: Map(int, bool),
+  coll_memo: Map(int, bool),
+) -> GfpMemoOut {
+  is_fin_mode = match mode { #finiteType -> true, #finiteColl(_) -> false };
+  active_memo = if is_fin_mode then fin_memo else coll_memo;
+  if active_memo.contains(root) {
+    ans = active_memo.get(root) else #notFound -> false;
+    GfpMemoOut(ans:, fin_memo:, coll_memo:)
+  } else {
+    ei: [int] = [];
+    id0: Map(int, int) = {};
+    res = loop {
+      initial .nodes: [GfpNode] = [gfp_node_new(root)];
+      initial id_of = id0.set(root, 0);
+      initial stack = [0];
+      initial .false_q = ei;
+      initial .fm = fin_memo;
+      while stack.len > 0;
+      (srest, u) = stack.pop() else #empty -> (ei, 0);
+      unode = nodes[u] else #outOfBounds -> gfp_node_dummy();
+      (step, fm1) = match mode {
+        #finiteType -> (expand_finite_type_node(arena, unode.ty), fm),
+        #finiteColl(shallow) -> expand_finite_coll_node(arena, unode.ty, shallow, fm),
+      };
+      fm' = fm1;
+      match step {
+        #leaf(b) -> {
+          stack' = srest;
+          if !b {
+            nodes' = set_gfp_node(nodes, u, unode with { val = false });
+            false_q' = false_q.push(u);
+          };
+        },
+        #all(kids) -> {
+          (ns1, io1, st1, fq1) = link_gfp_kids(nodes, id_of, srest, false_q, active_memo, u, true, kids);
+          nodes' = ns1;
+          id_of' = io1;
+          stack' = st1;
+          false_q' = fq1;
+        },
+        #any(kids) -> {
+          (ns1, io1, st1, fq1) = link_gfp_kids(nodes, id_of, srest, false_q, active_memo, u, false, kids);
+          nodes' = ns1;
+          id_of' = io1;
+          stack' = st1;
+          false_q' = fq1;
+        },
+      };
+    };
+    final_nodes = propagate_gfp_false(res.nodes, res.false_q);
+    ans = (final_nodes[0] else #outOfBounds -> gfp_node_dummy()).val;
+    updated_memo = loop i {
+      while i < final_nodes.len;
+      initial .m = if is_fin_mode then res.fm else coll_memo;
+      gn = final_nodes[i] else #outOfBounds -> gfp_node_dummy();
+      m' = m.set(gn.ty, gn.val);
+    }.m;
+    if is_fin_mode { GfpMemoOut(ans:, fin_memo: updated_memo, coll_memo:) } else {
+      GfpMemoOut(ans:, fin_memo: res.fm, coll_memo: updated_memo)
+    }
+  }
+}

@@ -1,0 +1,323 @@
+//! Length-split emptiness goals for array conjunctions.
+//!
+//! An array conjunction `⋂ [T_i; len_i] ∩ ⋂ Fn([P_j], R_j) \ (⋃ negatives)` is split by length into the
+//! length-0 case, the length-1 case, and the length-at-least-2 case, each scheduled as its own goal. Unary
+//! functions take part through the bridge `[T; n] <: Fn([int[0..<n]], T)`. The length-at-least-2 case lives
+//! in `types.empty.coll_len_ge2`.
+//!
+//! Mirrors the length-split rules of `crates/zed-types/src/empty_coll.rs`.
+
+import domains.core_num.{default_crt_max_bits};
+
+import domains.product.{IntDomain, idom_contains};
+
+import types.arena_node.{TypeArena};
+
+import types.arena_repr.{clip_int_domain_ge, nonneg_int_domain};
+
+import types.dnf.domain_parts.{int_domain_meet};
+
+import types.empty.coll_len_ge2.{push_len_ge2_check};
+
+import types.empty.coll_parts.{ArrayParts, UnaryFnParts, array_parts_empty, unary_fn_empty};
+
+import types.empty.fast_classify.{classify_fn_param_len};
+
+import types.empty.goal.{GoalPool, SchedOut, SchedRes, arr_contains_int, goal_alloc};
+
+import types.empty.goal_build.{goal_all_nodes, goal_any_rev, goal_not};
+
+import types.empty.states.{opt_int_some};
+
+import types.error.{TypeRefusal};
+
+/// Result of meeting the lengths of every positive array.
+///
+/// ## Variants
+/// - [#ok]: Meet of all lengths.
+/// - [#none]: The lengths are disjoint, so the conjunction is empty.
+/// - [#refusal]: The integer-domain meet refused.
+type LenMeetRes = #ok(IntDomain) | #none | #refusal(TypeRefusal);
+
+/// Progress of the scan that narrows the array length by positive function parameters.
+///
+/// ## Variants
+/// - [#go]: Scan continues.
+/// - [#empty]: The conjunction is proven empty.
+/// - [#refusal]: Classification refused.
+type LenScanStatus = #go | #empty | #refusal(TypeRefusal);
+
+/// Loop state of the positive-function length scan in [schedule_array_conj].
+///
+/// ## Fields
+/// - [len]: Narrowed positive length domain.
+/// - [inexact]: Functions whose parameter length was not classified exactly.
+/// - [status]: Scan progress.
+struct LenScan { len: IntDomain, inexact: [UnaryFnParts], status: LenScanStatus }
+
+/// Returns `true` while the length scan should continue.
+///
+/// ## Params
+/// - [sc]: Current scan state.
+///
+/// ## Returns
+/// `true` iff [sc] is still `#go`.
+local len_scan_live(sc: LenScan) -> bool = match sc.status { #go -> true, _ -> false };
+
+/// Schedules the length-split emptiness goals for one array conjunction.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_arrs]: Positive arrays (intersected).
+/// - [pos_fns]: Positive unary functions (intersected).
+/// - [neg_arrs]: Negative arrays.
+/// - [neg_fns]: Negative unary functions.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedRes]; `ok: false` when the length-0 case is proven non-empty.
+///
+/// ## Fails
+/// - `#refusal` from integer-domain meets or function-parameter classification.
+schedule_array_conj(
+  arena: TypeArena,
+  pos_arrs: [ArrayParts],
+  pos_fns: [UnaryFnParts],
+  neg_arrs: [ArrayParts],
+  neg_fns: [UnaryFnParts],
+  pool: GoalPool,
+  out: [int],
+) -> SchedRes = match meet_array_lens(pos_arrs) {
+  #refusal(r) -> #refusal(r),
+  #none -> #ok(SchedOut(pool:, out:, ok: true)),
+  #ok(len0) -> {
+    ef: [UnaryFnParts] = [];
+    // Narrow the length by every exactly-classified positive function parameter.
+    st = loop i {
+      initial .sc = LenScan(len: len0, inexact: ef, status: #go);
+      while i < pos_fns.len && len_scan_live(sc);
+      pf = pos_fns[i] else #outOfBounds -> unary_fn_empty();
+      sc' = match classify_fn_param_len(arena, pf.param) {
+        #refusal(r) -> sc with { status = #refusal(r) },
+        #ok(#exactMinLen(min_len)) -> match clip_int_domain_ge(sc.len, min_len) {
+          #none -> sc with { status = #empty },
+          clipped -> sc with { len = clipped },
+        },
+        #ok(#impossible) -> sc with { status = #empty },
+        #ok(#inexact) -> sc with { inexact = sc.inexact.push(pf) },
+        #ok(#empty) -> sc,
+      };
+    }.sc;
+    match st.status {
+      #refusal(r) -> #refusal(r),
+      #empty -> #ok(SchedOut(pool:, out:, ok: true)),
+      #go -> schedule_split(arena, pos_arrs, pos_fns, st.len, st.inexact, neg_arrs, neg_fns, pool, out),
+    }
+  },
+};
+
+/// Schedules the length-0, length-1, and length-at-least-2 cases for a narrowed length.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos_arrs]: Positive arrays.
+/// - [pos_fns]: Positive unary functions.
+/// - [pos_len]: Narrowed positive length domain.
+/// - [inexact]: Positive functions whose parameter length could not be classified exactly.
+/// - [neg_arrs]: Negative arrays.
+/// - [neg_fns]: Negative unary functions.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedRes]; `ok: false` when the length-0 case is proven non-empty.
+///
+/// ## Fails
+/// - `#refusal` from the length-at-least-2 check.
+local schedule_split(
+  arena: TypeArena,
+  pos_arrs: [ArrayParts],
+  pos_fns: [UnaryFnParts],
+  pos_len: IntDomain,
+  inexact: [UnaryFnParts],
+  neg_arrs: [ArrayParts],
+  neg_fns: [UnaryFnParts],
+  pool: GoalPool,
+  out: [int],
+) -> SchedRes {
+  ei: [int] = [];
+  elems_a = loop i {
+    while i < pos_arrs.len;
+    initial .acc = ei;
+    acc' = acc.push((pos_arrs[i] else #outOfBounds -> array_parts_empty()).elem);
+  }.acc;
+  all_pos = loop i {
+    while i < pos_fns.len;
+    initial .acc = elems_a;
+    acc' = acc.push((pos_fns[i] else #outOfBounds -> unary_fn_empty()).ret);
+  }.acc;
+  s0 = if idom_contains(pos_len, 0) { push_len0_check(inexact, neg_arrs, neg_fns, pool, out) } else {
+    SchedOut(pool:, out:, ok: true)
+  };
+  has_never = arr_contains_int(all_pos, arena.never.raw);
+  if !s0.ok { #ok(s0) } else {
+    s1 = if idom_contains(pos_len, 1) && !has_never {
+      push_len1_check(all_pos, inexact, neg_arrs, neg_fns, s0.pool, s0.out)
+    } else { s0 };
+    match clip_int_domain_ge(pos_len, 2) {
+      #none -> #ok(s1),
+      ge2 -> if has_never { #ok(s1) } else {
+        push_len_ge2_check(arena, all_pos, ge2, inexact, neg_arrs, neg_fns, s1.pool, s1.out)
+      },
+    }
+  }
+}
+
+/// Schedules the length-0 case: the empty array is excluded by a negative or a function.
+///
+/// ## Params
+/// - [pos_fns]: Inexact positive unary functions.
+/// - [neg_arrs]: Negative arrays.
+/// - [neg_fns]: Negative unary functions.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut]; `ok: false` when nothing can exclude the empty array.
+local push_len0_check(
+  pos_fns: [UnaryFnParts],
+  neg_arrs: [ArrayParts],
+  neg_fns: [UnaryFnParts],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  covered = loop i {
+    while i < neg_arrs.len;
+    initial .hit = false;
+    hit' = hit || idom_contains((neg_arrs[i] else #outOfBounds -> array_parts_empty()).len, 0);
+  }.hit;
+  if covered { SchedOut(pool:, out:, ok: true) } else {
+    ei: [int] = [];
+    // A positive function with a non-empty parameter excludes the empty array.
+    a = loop i {
+      while i < pos_fns.len;
+      initial .p = pool;
+      initial .ids = ei;
+      g = goal_not(p, #emptyType((pos_fns[i] else #outOfBounds -> unary_fn_empty()).param));
+      p' = g.pool;
+      ids' = ids.push(g.id);
+    };
+    // A negative function with an empty parameter list covers the empty array.
+    b = loop i {
+      while i < neg_fns.len;
+      initial .p = a.p;
+      initial .ids = a.ids;
+      g = goal_alloc(p, #emptyType((neg_fns[i] else #outOfBounds -> unary_fn_empty()).param));
+      p' = g.pool;
+      ids' = ids.push(g.id);
+    };
+    if b.ids.len == 0 { SchedOut(pool: b.p, out:, ok: false) } else {
+      g = goal_any_rev(b.p, b.ids);
+      SchedOut(pool: g.pool, out: out.push(g.id), ok: true)
+    }
+  }
+}
+
+/// Schedules the length-1 case: the single element lies in some negative's element type.
+///
+/// ## Params
+/// - [all_pos]: Positive element types (arrays' elements and functions' returns).
+/// - [pos_fns]: Inexact positive unary functions.
+/// - [neg_arrs]: Negative arrays.
+/// - [neg_fns]: Negative unary functions.
+/// - [pool]: Current [GoalPool].
+/// - [out]: Accumulated goal IDs.
+///
+/// ## Returns
+/// [SchedOut] with `ok: true` and one new goal appended.
+local push_len1_check(
+  all_pos: [int],
+  pos_fns: [UnaryFnParts],
+  neg_arrs: [ArrayParts],
+  neg_fns: [UnaryFnParts],
+  pool: GoalPool,
+  out: [int],
+) -> SchedOut {
+  ei: [int] = [];
+  dummy_a = array_parts_empty();
+  dummy_f = unary_fn_empty();
+  len1_negs = loop i {
+    while i < neg_arrs.len;
+    initial .acc = ei;
+    n = neg_arrs[i] else #outOfBounds -> dummy_a;
+    acc' = if idom_contains(n.len, 1) then acc.push(n.elem) else acc;
+  }.acc;
+  if pos_fns.len == 0 && neg_fns.len == 0 {
+    g = goal_alloc(pool, #conjDiff((all_pos, len1_negs)));
+    SchedOut(pool: g.pool, out: out.push(g.id), ok: true)
+  } else {
+    // A positive function whose parameter admits no index `0` excludes length 1.
+    a = loop i {
+      while i < pos_fns.len;
+      initial .p = pool;
+      initial .ids = ei;
+      pf = pos_fns[i] else #outOfBounds -> dummy_f;
+      g = goal_not(p, #intSubBound((pf.param, opt_int_some(0))));
+      p' = g.pool;
+      ids' = ids.push(g.id);
+    };
+    g0 = goal_alloc(a.p, #conjDiff((all_pos, len1_negs)));
+    // A negative function covers length 1 when it also accepts index `0`.
+    b = loop i {
+      while i < neg_fns.len;
+      initial .p = g0.pool;
+      initial .ids = a.ids.push(g0.id);
+      nf = neg_fns[i] else #outOfBounds -> dummy_f;
+      g = goal_all_nodes(
+        p,
+        [#conjDiff((all_pos, len1_negs.push(nf.ret))), #intSubBound((nf.param, opt_int_some(0)))],
+      );
+      p' = g.pool;
+      ids' = ids.push(g.id);
+    };
+    c = if neg_fns.len > 1 {
+      g = goal_alloc(b.p, #conservativeFalse("multi-negative length-1 array callable cover"));
+      (g.pool, b.ids.push(g.id))
+    } else { (b.p, b.ids) };
+    (cp, cids) = c;
+    g = goal_any_rev(cp, cids);
+    SchedOut(pool: g.pool, out: out.push(g.id), ok: true)
+  }
+}
+
+/// Meets the length domains of every positive array.
+///
+/// ## Params
+/// - [pos_arrs]: Positive arrays.
+///
+/// ## Returns
+/// [LenMeetRes]; no arrays yields `int[0..]`.
+///
+/// ## Fails
+/// - `#refusal` when an integer-domain meet refuses.
+local meet_array_lens(pos_arrs: [ArrayParts]) -> LenMeetRes = if pos_arrs.len == 0 {
+  #ok(nonneg_int_domain())
+} else {
+  first = pos_arrs[0] else #outOfBounds -> array_parts_empty();
+  loop {
+    initial .acc: LenMeetRes = #ok(first.len);
+    initial i = 1;
+    while i < pos_arrs.len;
+    next_len = (pos_arrs[i] else #outOfBounds -> first).len;
+    acc' = match acc {
+      #ok(cur) -> match int_domain_meet(cur, next_len, default_crt_max_bits()) {
+        #refusal(r) -> #refusal(r),
+        #empty -> #none,
+        m -> #ok(m),
+      },
+      other -> other,
+    };
+    i' = i + 1;
+  }.acc
+};

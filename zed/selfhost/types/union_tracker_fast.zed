@@ -1,0 +1,417 @@
+//! Fast-path `$O(1)` / `$O(\log n)` residue modes for `MatchTracker` covering finite atom sets, integer
+//! intervals, float ranges, and atom-discriminated structural record unions, plus flat union subtraction. The
+//! atom, float and record arm checks live in `types.union.fast_atoms`, `types.union.fast_float` and
+//! `types.union.fast_records`.
+//!
+//! Mirrors `crates/zed-types/src/union_tracker_fast.rs` line-by-line.
+
+import domains.injective.types_ops.{sort_ints};
+
+import types.arena_ctors.{arena_int_interval};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.carrier.{CarrierMask, carrier_mask, carrier_mask_contains, carrier_mask_intersects};
+
+import types.dnf.indices.{ArenaTy, ArenaTyRes, raw_ids, raw_result, typed_ids};
+
+import types.dnf.payload_expr.{payload_empty, payload_root_node};
+
+import types.dnf_atom.{TagPayload, atom_set_sorted_payloads};
+
+import types.dnf_eval.{normalize_dnf};
+
+import types.empty.{BoolRes, EmptyEngine, empty_engine_new, engine_is_empty};
+
+import types.error.{TypeRefusal};
+
+import types.float_domain.{FloatKind, KeyRange, float_kind_carrier};
+
+import types.int_set.{IntSpan, int_span_to_interval};
+
+import types.union.branch.{intersect_branch_structural};
+
+import types.union.spans_int.{
+  check_fast_int_direct,
+  fast_int_is_empty,
+  flush_int_holes,
+  intersect_sorted_int_spans,
+  materialize_int_with_holes,
+  subtract_sorted_int_span,
+};
+
+import types.union_tracker_spans.{
+  dnf_float_set,
+  materialize_atoms,
+  materialize_float_ranges,
+  try_index_discriminated_records,
+};
+
+/// Active residue representation for `MatchTracker`.
+///
+/// ## Variants
+/// - [#fastAtoms]: Finite bare + payload atom maps `(live_bare, live_payloads)`.
+/// - [#fastInt]: Sorted disjoint integer spans plus lazy singleton holes `(spans, holes)`.
+/// - [#fastFloat]: Homogeneous IEEE float residue `(kind, ranges, may_nan)`.
+/// - [#fastDiscrimRecords]: Discriminated record union `(disc_field, by_tag)`.
+/// - [#general]: Arbitrary residual `TypeId`.
+type TrackerMode = #fastAtoms((Map(int, bool), Map(int, int)))
+  | #fastInt(([IntSpan], Map(int, bool)))
+  | #fastFloat((FloatKind, [KeyRange], bool))
+  | #fastDiscrimRecords((int, Map(int, int)))
+  | #general(int);
+
+/// Fallible result of [classify_scrutinee_mode].
+///
+/// ## Variants
+/// - [#ok]: Selected [TrackerMode].
+/// - [#refusal]: DNF normalization [TypeRefusal].
+type TrackerModeRes = #ok(TrackerMode) | #refusal(TypeRefusal);
+
+/// Outcome of a fast-mode arm check step.
+///
+/// ## Fields
+/// - [handled]: `false` when the arm forces fallback to `#general` mode.
+/// - [arena]: Updated [TypeArena].
+/// - [mode]: Updated [TrackerMode].
+/// - [matched]: Matched `TypeId` (`arena.never.raw` if unreachable).
+struct FastArmOut { handled: bool, arena: TypeArena, mode: TrackerMode, matched: int }
+
+/// Fallible result of fast-mode arm checking.
+///
+/// ## Variants
+/// - [#ok]: [FastArmOut].
+/// - [#refusal]: Emptiness/DNF [TypeRefusal].
+type FastArmRes = #ok(FastArmOut) | #refusal(TypeRefusal);
+
+/// Classifies [scrutinee] into its optimal fast [TrackerMode] (or `#general`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [scrutinee]: Match scrutinee `TypeId`.
+///
+/// ## Returns
+/// [TrackerModeRes].
+classify_scrutinee_mode(arena: TypeArena, scrutinee: int) -> TrackerModeRes = if scrutinee
+  == arena.never.raw { #ok(#general(arena.never.raw)) } else {
+  carriers = arena_carriers(arena, TypeId(raw: scrutinee)).bits;
+  if carriers == carrier_mask(#atom).bits {
+    match normalize_dnf(arena, scrutinee) {
+      #refusal(r) -> #refusal(r),
+      #ok(dnf) -> if !dnf.atoms.cofinite {
+        pays = atom_set_sorted_payloads(dnf.atoms);
+        em: Map(int, int) = {};
+        res = loop i {
+          while i < pays.len;
+          initial .ok = true;
+          initial .lp = em;
+          if ok {
+            tp = pays[i] else #outOfBounds -> TagPayload(tag: 0, expr: payload_empty());
+            match payload_root_node(tp.expr) {
+              #pos(ty) -> {
+                lp' = lp.set(tp.tag, ty);
+              },
+              _ -> {
+                ok' = false;
+              },
+            };
+          };
+        };
+        if res.ok then #ok(#fastAtoms((dnf.atoms.bare, res.lp))) else #ok(#general(scrutinee))
+      } else { #ok(#general(scrutinee)) },
+    }
+  } else if carriers == carrier_mask(#int).bits {
+    match normalize_dnf(arena, scrutinee) {
+      #refusal(r) -> #refusal(r),
+      #ok(dnf) -> match dnf.int_set {
+        #pure(spans) -> {
+          eh: Map(int, bool) = {};
+          #ok(#fastInt((spans, eh)))
+        },
+        _ -> #ok(#general(scrutinee)),
+      },
+    }
+  } else if carriers == carrier_mask(float_kind_carrier(#f64)).bits
+    || carriers == carrier_mask(float_kind_carrier(#f32)).bits
+    || carriers == carrier_mask(float_kind_carrier(#f16)).bits
+    || carriers == carrier_mask(float_kind_carrier(#bf16)).bits {
+    kind: FloatKind = if carriers == carrier_mask(float_kind_carrier(#f64)).bits { #f64 } else if carriers
+      == carrier_mask(float_kind_carrier(#f32)).bits { #f32 } else if carriers
+      == carrier_mask(float_kind_carrier(#f16)).bits { #f16 } else { #bf16 };
+    match normalize_dnf(arena, scrutinee) {
+      #refusal(r) -> #refusal(r),
+      #ok(dnf) -> {
+        fset = dnf_float_set(dnf, kind);
+        #ok(#fastFloat((kind, fset.ranges, fset.may_nan)))
+      },
+    }
+  } else if carriers == carrier_mask(#struct).bits {
+    idx = try_index_discriminated_records(arena, scrutinee);
+    if idx.ok then #ok(#fastDiscrimRecords((idx.disc_field, idx.by_tag))) else #ok(#general(scrutinee))
+  } else { #ok(#general(scrutinee)) }
+};
+
+/// Returns `true` iff [mode] represents an empty residual set.
+///
+/// ## Params
+/// - [mode]: Current [TrackerMode].
+/// - [arena]: Type arena.
+///
+/// ## Returns
+/// [BoolRes].
+mode_is_empty(mode: TrackerMode, arena: TypeArena) -> BoolRes = match mode {
+  #fastAtoms(ap) -> {
+    (lb, lp) = ap;
+    #ok(lb.len == 0 && lp.len == 0)
+  },
+  #fastInt(ip) -> {
+    (spans, holes) = ip;
+    #ok(fast_int_is_empty(spans, holes))
+  },
+  #fastFloat(fp) -> {
+    (_kind, ranges, may_nan) = fp;
+    #ok(ranges.len == 0 && !may_nan)
+  },
+  #fastDiscrimRecords(dp) -> {
+    (_, by_tag) = dp;
+    #ok(by_tag.len == 0)
+  },
+  #general(rem_ty) -> match engine_is_empty(empty_engine_new(arena), rem_ty) {
+    #refusal(r) -> #refusal(r),
+    #ok(out) -> #ok(out.ans),
+  },
+};
+
+/// Materializes [mode] as a canonical `TypeId` in [arena].
+///
+/// ## Params
+/// - [mode]: Current [TrackerMode].
+/// - [arena]: Owning type arena.
+///
+/// ## Returns
+/// [ArenaTy].
+materialize_mode(mode: TrackerMode, arena: TypeArena) -> ArenaTy = match mode {
+  #fastAtoms(ap) -> {
+    (lb, lp) = ap;
+    materialize_atoms(arena, lb, lp)
+  },
+  #fastInt(ip) -> {
+    (spans, holes) = ip;
+    materialize_int_with_holes(arena, spans, holes)
+  },
+  #fastFloat(fp) -> {
+    (kind, ranges, may_nan) = fp;
+    materialize_float_ranges(arena, kind, ranges, may_nan)
+  },
+  #fastDiscrimRecords(dp) -> {
+    (_, by_tag) = dp;
+    ks = sort_ints(by_tag.keys());
+    ei: [int] = [];
+    tys = loop i {
+      while i < ks.len;
+      initial .acc = ei;
+      acc' = acc.push(by_tag.get(ks[i] else #outOfBounds -> 0) else #notFound -> arena.never.raw);
+    }.acc;
+    raw_result(arena_union(arena, typed_ids(tys)))
+  },
+  #general(rem_ty) -> ArenaTy(arena:, id: rem_ty),
+};
+
+/// Takes the integer spans an arm matches and subtracts its unguarded cover from the live spans.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [sp0]: Live spans with lazy holes already flushed.
+/// - [acc_spans]: Pattern acceptance spans.
+/// - [cov_spans]: Pattern coverage spans.
+/// - [guarded]: `true` when the arm has an `if` guard.
+///
+/// ## Returns
+/// `#ok` [FastArmOut] in `#fastInt` mode with no pending holes.
+local fast_int_take_spans(
+  arena: TypeArena,
+  sp0: [IntSpan],
+  acc_spans: [IntSpan],
+  cov_spans: [IntSpan],
+  guarded: bool,
+) -> FastArmRes {
+  eh: Map(int, bool) = {};
+  matched_sp = intersect_sorted_int_spans(sp0, acc_spans);
+  dummy = IntSpan(lo: #negInf, hi: #negInf);
+  // The cover is only subtracted when the arm can match and has no guard.
+  sp1 = if matched_sp.len > 0 && !guarded {
+    loop i {
+      while i < cov_spans.len;
+      initial .cur = sp0;
+      cur' = subtract_sorted_int_span(cur, cov_spans[i] else #outOfBounds -> dummy);
+    }.cur
+  } else { sp0 };
+  ei: [int] = [];
+  built = loop i {
+    while i < matched_sp.len;
+    initial .ar = arena;
+    initial .tys = ei;
+    s = raw_result(arena_int_interval(ar, int_span_to_interval(matched_sp[i] else #outOfBounds -> dummy)));
+    ar' = s.arena;
+    tys' = tys.push(s.id);
+  };
+  u = raw_result(arena_union(built.ar, typed_ids(built.tys)));
+  #ok(FastArmOut(handled: true, arena: u.arena, mode: #fastInt((sp1, eh)), matched: u.id))
+}
+
+/// Checks an arm in `#fastInt` mode.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [spans]: Sorted disjoint integer spans.
+/// - [holes]: Lazy singleton holes.
+/// - [accept_ty]: Pattern acceptance `TypeId`.
+/// - [cover_ty]: Pattern coverage `TypeId`.
+/// - [guarded]: `true` when arm has an `if` guard.
+///
+/// ## Returns
+/// [FastArmRes].
+check_fast_int(
+  arena: TypeArena,
+  spans: [IntSpan],
+  holes: Map(int, bool),
+  accept_ty: int,
+  cover_ty: int,
+  guarded: bool,
+) -> FastArmRes = if !carrier_mask_contains(arena_carriers(arena, TypeId(raw: accept_ty)), #int) {
+  #ok(FastArmOut(handled: true, arena:, mode: #fastInt((spans, holes)), matched: arena.never.raw))
+} else if accept_ty == arena.any.raw || accept_ty == arena.int_ty.raw {
+  if fast_int_is_empty(spans, holes) {
+    #ok(FastArmOut(handled: true, arena:, mode: #fastInt((spans, holes)), matched: arena.never.raw))
+  } else if !guarded
+    && cover_ty != arena.never.raw
+    && cover_ty != arena.any.raw
+    && cover_ty != arena.int_ty.raw {
+    #ok(FastArmOut(handled: false, arena:, mode: #fastInt((spans, holes)), matched: arena.never.raw))
+  } else {
+    m = materialize_int_with_holes(arena, spans, holes);
+    es: [IntSpan] = [];
+    eh: Map(int, bool) = {};
+    nm = if !guarded && (cover_ty == m.arena.any.raw || cover_ty == m.arena.int_ty.raw) {
+      #fastInt((es, eh))
+    } else { #fastInt((spans, holes)) };
+    #ok(FastArmOut(handled: true, arena: m.arena, mode: nm, matched: m.id))
+  }
+} else {
+  direct = if cover_ty == accept_ty { check_fast_int_direct(arena, spans, holes, accept_ty, guarded) } else {
+    check_fast_int_direct(arena, spans, holes, -1, guarded)
+  };
+  if direct.handled {
+    #ok(
+      FastArmOut(
+        handled: true,
+        arena: direct.arena,
+        mode: #fastInt((direct.spans, direct.holes)),
+        matched: direct.matched,
+      ),
+    )
+  } else {
+    eh: Map(int, bool) = {};
+    sp0 = if holes.len > 0 then flush_int_holes(spans, holes) else spans;
+    match normalize_dnf(arena, accept_ty) {
+      #refusal(r) -> #refusal(r),
+      #ok(acc_dnf) -> match acc_dnf.int_set {
+        #general(_) -> #ok(
+          FastArmOut(handled: false, arena:, mode: #fastInt((sp0, eh)), matched: arena.never.raw),
+        ),
+        #pure(acc_spans) -> {
+          cov_res: #ok([IntSpan]) | #fallback | #refusal(TypeRefusal) = if cover_ty == accept_ty {
+            #ok(acc_spans)
+          } else {
+            match normalize_dnf(arena, cover_ty) {
+              #refusal(r) -> #refusal(r),
+              #ok(cd) -> match cd.int_set { #pure(cs) -> #ok(cs), #general(_) -> #fallback },
+            }
+          };
+          match cov_res {
+            #refusal(r) -> #refusal(r),
+            #fallback -> #ok(
+              FastArmOut(handled: false, arena:, mode: #fastInt((sp0, eh)), matched: arena.never.raw),
+            ),
+            #ok(cov_spans) -> fast_int_take_spans(arena, sp0, acc_spans, cov_spans, guarded),
+          }
+        },
+      },
+    }
+  }
+};
+
+/// Subtracts [cover] from flat union [rem] arm-by-arm, keeping unhit arms untouched.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [rem]: Current residual `TypeId`.
+/// - [cover]: Covered `TypeId` to subtract.
+///
+/// ## Returns
+/// [ArenaTyRes].
+subtract_flat_union(arena: TypeArena, rem: int, cover: int) -> ArenaTyRes = match arena.nodes[rem] {
+  #union(arms_ids) -> {
+    cov_c = arena_carriers(arena, TypeId(raw: cover)).bits;
+    ep: [(int, bool, int, int)] = [];
+    prep = loop i {
+      while i < arms_ids.len;
+      initial .ar = arena;
+      initial .pend = ep;
+      arm = (arms_ids[i] else #outOfBounds -> TypeId(raw: ar.never.raw)).raw;
+      if !carrier_mask_intersects(arena_carriers(ar, TypeId(raw: arm)), CarrierMask(bits: cov_c)) {
+        pend' = pend.push((arm, false, 0, 0));
+      } else {
+        d = raw_result(arena_diff(ar, TypeId(raw: arm), TypeId(raw: cover)));
+        inter = intersect_branch_structural(d.arena, arm, cover);
+        ar' = inter.arena;
+        pend' = pend.push((arm, true, d.id, inter.id));
+      };
+    };
+    ei: [int] = [];
+    filt = loop i {
+      while i < prep.pend.len;
+      initial .eng: EmptyEngine = empty_engine_new(prep.ar);
+      initial .next = ei;
+      initial .refused = false;
+      initial .refusal = TypeRefusal(kind: #domain(#modulusOverflow), reason: "", repair_hint: "");
+      if !refused {
+        (arm, has_pair, d_id, inter_id) = prep.pend[i] else #outOfBounds -> (0, false, 0, 0);
+        if !has_pair {
+          next' = next.push(arm);
+        } else {
+          match engine_is_empty(eng, d_id) {
+            #refusal(r) -> {
+              refused' = true;
+              refusal' = r;
+            },
+            #ok(o1) -> if o1.ans {
+              eng' = o1.engine;
+            } else {
+              match engine_is_empty(o1.engine, inter_id) {
+                #refusal(r) -> {
+                  refused' = true;
+                  refusal' = r;
+                },
+                #ok(o2) -> {
+                  eng' = o2.engine;
+                  next' = if o2.ans then next.push(arm) else next.push(d_id);
+                },
+              };
+            },
+          };
+        };
+      };
+    };
+    if filt.refused { #refusal(filt.refusal) } else {
+      u = raw_result(arena_union(prep.ar, typed_ids(filt.next)));
+      ArenaTy(arena: u.arena, id: u.id)
+    }
+  },
+  _ -> {
+    d = raw_result(arena_diff(arena, TypeId(raw: rem), TypeId(raw: cover)));
+    ArenaTy(arena: d.arena, id: d.id)
+  },
+};

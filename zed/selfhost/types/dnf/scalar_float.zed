@@ -1,0 +1,212 @@
+//! Closed `$O(n \log n)$` IEEE float Boolean algebra ([FloatSet]) and pure integer-span Boolean helpers
+//! backing `types.dnf_scalar`.
+//!
+//! Mirrors `FloatSet`, `negate_int_spans`, and `intersect_int_spans` from
+//! `crates/zed-types/src/dnf_scalar.rs`.
+
+import domains.bound.{Bound, bound_le, bound_lt, bound_max, bound_min};
+
+import types.dnf.domain_parts.{float_full_key_range};
+
+import types.float_domain.{FloatKind, KeyRange};
+
+import types.float_domain_ops.{merge_key_ranges};
+
+import types.int_set.{IntSpan};
+
+/// Closed exact Boolean representation of a single IEEE float precision carrier.
+///
+/// ## Fields
+/// - [ranges]: Sorted, disjoint, non-adjacent inclusive `totalOrder` [KeyRange]s.
+/// - [may_nan]: Whether canonical `NaN` belongs to this float set.
+struct FloatSet { ranges: [KeyRange], may_nan: bool }
+
+/// Constructs the empty [FloatSet] (`$\emptyset$`).
+///
+/// ## Returns
+/// Empty float set.
+float_set_empty() -> FloatSet {
+  er: [KeyRange] = [];
+  FloatSet(ranges: er, may_nan: false)
+}
+
+/// Constructs the universal [FloatSet] `[-Inf, +Inf] | NaN` for [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Universal float set for [kind].
+float_set_full(kind: FloatKind) -> FloatSet = FloatSet(ranges: [float_full_key_range(kind)], may_nan: true);
+
+/// Returns `true` when [fs] contains no values (neither finite/infinite nor `NaN`).
+///
+/// ## Params
+/// - [fs]: Float set.
+///
+/// ## Returns
+/// `true` iff empty.
+float_set_is_empty(fs: FloatSet) -> bool = fs.ranges.len == 0 && !fs.may_nan;
+
+/// Appends [other]'s ranges onto [fs] without sorting yet; pair with [float_set_finish_merge].
+///
+/// ## Params
+/// - [fs]: Accumulator float set.
+/// - [other]: Float set to append.
+///
+/// ## Returns
+/// Unmerged combined [FloatSet].
+float_set_push_unmerged(fs: FloatSet, other: FloatSet) -> FloatSet = FloatSet(
+  ranges: fs.ranges.concat(other.ranges),
+  may_nan: fs.may_nan || other.may_nan,
+);
+
+/// Canonicalizes accumulated ranges of [fs] in a single `$O(n \log n)$` pass.
+///
+/// ## Params
+/// - [fs]: Unmerged float set.
+///
+/// ## Returns
+/// Canonical merged [FloatSet].
+float_set_finish_merge(fs: FloatSet) -> FloatSet = FloatSet(
+  ranges: merge_key_ranges(fs.ranges),
+  may_nan: fs.may_nan,
+);
+
+/// Exact union `a | b` in `$O((n + m) \log(n + m))$`.
+///
+/// ## Params
+/// - [a]: Left float set.
+/// - [b]: Right float set.
+///
+/// ## Returns
+/// Canonical union [FloatSet].
+float_set_union(a: FloatSet, b: FloatSet) -> FloatSet = float_set_finish_merge(float_set_push_unmerged(a, b));
+
+/// Exact intersection `a & b` in `$O(n + m)$` via two-pointer merge.
+///
+/// ## Params
+/// - [a]: Left canonical float set.
+/// - [b]: Right canonical float set.
+///
+/// ## Returns
+/// Canonical intersection [FloatSet].
+float_set_inter(a: FloatSet, b: FloatSet) -> FloatSet {
+  er: [KeyRange] = [];
+  dummy = KeyRange(lo: 0, hi: 0);
+  ranges = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out = er;
+    while i < a.ranges.len && j < b.ranges.len;
+    ra = a.ranges[i] else #outOfBounds -> dummy;
+    rb = b.ranges[j] else #outOfBounds -> dummy;
+    lo = if ra.lo >= rb.lo then ra.lo else rb.lo;
+    hi = if ra.hi <= rb.hi then ra.hi else rb.hi;
+    out' = if lo <= hi then out.push(KeyRange(lo:, hi:)) else out;
+    if ra.hi < rb.hi {
+      i' = i + 1;
+    } else {
+      j' = j + 1;
+    };
+  }.out;
+  FloatSet(ranges:, may_nan: a.may_nan && b.may_nan)
+}
+
+/// Exact complement of [fs] inside [kind] in `$O(n)$`.
+///
+/// ## Params
+/// - [fs]: Canonical float set.
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Complement [FloatSet].
+float_set_neg(fs: FloatSet, kind: FloatKind) -> FloatSet {
+  full = float_full_key_range(kind);
+  er: [KeyRange] = [];
+  dummy = KeyRange(lo: 0, hi: 0);
+  res = loop i {
+    while i < fs.ranges.len;
+    initial .cur = full.lo;
+    initial .exhausted = false;
+    initial .out = er;
+    if !exhausted {
+      r = fs.ranges[i] else #outOfBounds -> dummy;
+      out' = if r.lo > cur then out.push(KeyRange(lo: cur, hi: r.lo - 1)) else out;
+      if r.hi >= full.hi {
+        exhausted' = true;
+      } else {
+        cur' = r.hi + 1;
+      };
+    };
+  };
+  final_ranges = if !res.exhausted && res.cur <= full.hi {
+    res.out.push(KeyRange(lo: res.cur, hi: full.hi))
+  } else { res.out };
+  FloatSet(ranges: final_ranges, may_nan: !fs.may_nan)
+}
+
+/// Computes the exact complement `$\mathbb{Z} \setminus \bigcup \text{spans}$` in `$O(n)$`.
+///
+/// ## Params
+/// - [spans]: Sorted disjoint non-adjacent [IntSpan]s.
+///
+/// ## Returns
+/// Canonical complement [IntSpan] array.
+negate_int_spans(spans: [IntSpan]) -> [IntSpan] {
+  es: [IntSpan] = [];
+  dummy = IntSpan(lo: #negInf, hi: #negInf);
+  res = loop i {
+    while i < spans.len;
+    initial .cur: Bound = #negInf;
+    initial .done = false;
+    initial .out = es;
+    if !done {
+      sp = spans[i] else #outOfBounds -> dummy;
+      out' = match sp.lo {
+        #finite(lo) -> {
+          hi: Bound = #finite(lo - 1);
+          if bound_le(cur, hi) then out.push(IntSpan(lo: cur, hi:)) else out
+        },
+        _ -> out,
+      };
+      (next_done, next_cur) = match sp.hi {
+        #posInf -> (true, cur),
+        #finite(hi) -> (false, #finite(hi + 1)),
+        #negInf -> (false, cur),
+      };
+      done' = next_done;
+      cur' = next_cur;
+    };
+  };
+  if res.done then res.out else res.out.push(IntSpan(lo: res.cur, hi: #posInf))
+}
+
+/// Intersects two sorted disjoint [IntSpan] lists in `$O(n + m)$`.
+///
+/// ## Params
+/// - [a]: Left canonical span list.
+/// - [b]: Right canonical span list.
+///
+/// ## Returns
+/// Canonical intersected [IntSpan] list.
+intersect_int_spans(a: [IntSpan], b: [IntSpan]) -> [IntSpan] {
+  es: [IntSpan] = [];
+  dummy = IntSpan(lo: #negInf, hi: #negInf);
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out = es;
+    while i < a.len && j < b.len;
+    sa = a[i] else #outOfBounds -> dummy;
+    sb = b[j] else #outOfBounds -> dummy;
+    lo = bound_max(sa.lo, sb.lo);
+    hi = bound_min(sa.hi, sb.hi);
+    out' = if bound_le(lo, hi) then out.push(IntSpan(lo:, hi:)) else out;
+    if bound_lt(sa.hi, sb.hi) {
+      i' = i + 1;
+    } else {
+      j' = j + 1;
+    };
+  }.out
+}

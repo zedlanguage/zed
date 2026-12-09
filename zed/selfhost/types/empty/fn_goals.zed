@@ -1,0 +1,313 @@
+//! Goal builders shared by the function-type emptiness rules (`empty_fn` and `empty_fn_multi`).
+//!
+//! Each builder allocates the Rust `EmptyGoal` tree bottom-up in a [GoalPool] and returns the root ID.
+//! Pending-child lists keep the Rust order: where Rust builds a list with `.rev()` or `reverse()`, the
+//! builder reverses the allocated IDs, so the `#all`/`#any` combinators pop children in the same order as
+//! `Vec::pop`.
+//!
+//! Mirrors the goal construction of `crates/zed-types/src/empty_fn.rs` and
+//! `crates/zed-types/src/empty_fn_multi.rs`.
+//!
+//! ## Example
+//! ```zed pseudo
+//! import types.empty.fn_goals.{params_sub_goal};
+//! ```
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{carrier_mask_intersects};
+
+import types.dnf.indices.{raw_ids};
+
+import types.empty.goal.{GoalNode, GoalPool, PoolGoal, goal_alloc};
+
+import types.empty.goal_build.{
+  alloc_nodes,
+  goal_all_ids,
+  goal_all_nodes,
+  goal_all_rev,
+  goal_any_ids,
+  goal_any_rev,
+  goal_true,
+};
+
+import types.empty.states.{
+  ArrowSig,
+  CoordSpec,
+  NegBox,
+  arrow_sig_empty,
+  coord_spec_new,
+  neg_box_new,
+  tuple_work_new_for_params,
+};
+
+/// `Any` over `EmptyType(p)` for every parameter, scanned from the last parameter.
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [params]: Parameter `TypeId`s.
+///
+/// ## Returns
+/// [PoolGoal] proving that some parameter type is empty.
+params_empty_goal(pool: GoalPool, params: [int]) -> PoolGoal {
+  nodes = loop i {
+    while i < params.len;
+    initial .out: [GoalNode] = [];
+    out' = out.push(#emptyType(params[i] else #outOfBounds -> 0));
+  }.out;
+  a = alloc_nodes(pool, nodes);
+  // Rust collects `params.iter().rev()`, so the pending list is reversed.
+  goal_any_rev(a.pool, a.ids)
+}
+
+/// `All[Negate(params_empty), EmptyType(ret)]`: the arrow has an inhabited domain but an empty return type,
+/// so no function value fits it.
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [params]: Parameter `TypeId`s.
+/// - [ret]: Return `TypeId`.
+///
+/// ## Returns
+/// [PoolGoal] for the self-emptiness test of one arrow.
+arrow_self_empty_goal(pool: GoalPool, params: [int], ret: int) -> PoolGoal {
+  pe = params_empty_goal(pool, params);
+  ng = goal_alloc(pe.pool, #negate(pe.id));
+  et = goal_alloc(ng.pool, #emptyType(ret));
+  goal_all_ids(et.pool, [ng.id, et.id])
+}
+
+/// Arrow subtyping `(p1) -> r1 <: (p2) -> r2`.
+///
+/// Arity `<= 1` checks contravariant parameters and the covariant return directly. Larger arities accept
+/// `p2 <: p1` coordinate-wise or an empty `p2` domain.
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [p1]: Parameters of the sub-arrow.
+/// - [r1]: Return of the sub-arrow.
+/// - [p2]: Parameters of the super-arrow.
+/// - [r2]: Return of the super-arrow.
+///
+/// ## Returns
+/// [PoolGoal] for the arrow subtyping test.
+arrow_sub_goal(pool: GoalPool, p1: [int], r1: int, p2: [int], r2: int) -> PoolGoal {
+  if p1.len <= 1 {
+    n = if p1.len < p2.len then p1.len else p2.len;
+    // Zipped pairs in reverse order, then the return check last.
+    parts = loop {
+      initial k = n;
+      initial .out: [GoalNode] = [];
+      while k > 0;
+      a = p1[k - 1] else #outOfBounds -> 0;
+      b = p2[k - 1] else #outOfBounds -> 0;
+      out' = out.push(#subtype((b, a)));
+      k' = k - 1;
+    }.out;
+    goal_all_nodes(pool, parts.push(#subtype((r1, r2))))
+  } else {
+    s = params_sub_goal(pool, p2, p1);
+    e = params_empty_goal(s.pool, p2);
+    dom = goal_any_ids(e.pool, [s.id, e.id]);
+    r = goal_alloc(dom.pool, #subtype((r1, r2)));
+    goal_all_ids(r.pool, [dom.id, r.id])
+  }
+}
+
+/// `Any` over `ret_i <: neg_ret` for every positive arrow, plus the joint return check `r0 & r1 <: neg_ret`
+/// for two overlapping arrows.
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [pos_arrows]: Positive arrows.
+/// - [has_overlap]: `true` when some positive domains overlap.
+/// - [neg_ret]: Return type of the negative arrow.
+///
+/// ## Returns
+/// [PoolGoal] covering the empty-domain case of a negative arrow.
+empty_domain_ret_goal(pool: GoalPool, pos_arrows: [ArrowSig], has_overlap: bool, neg_ret: int) -> PoolGoal {
+  base = loop i {
+    while i < pos_arrows.len;
+    initial .out: [GoalNode] = [];
+    r = (pos_arrows[i] else #outOfBounds -> arrow_sig_empty()).ret;
+    out' = out.push(#subtype((r, neg_ret)));
+  }.out;
+  nodes = if has_overlap && pos_arrows.len == 2 {
+    r0 = (pos_arrows[0] else #outOfBounds -> arrow_sig_empty()).ret;
+    r1 = (pos_arrows[1] else #outOfBounds -> arrow_sig_empty()).ret;
+    base.push(#conjDiff(([r0, r1], [neg_ret])))
+  } else { base };
+  a = alloc_nodes(pool, nodes);
+  goal_any_rev(a.pool, a.ids)
+}
+
+/// Cheap carrier test: some zipped coordinate pair has disjoint carrier masks.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [a]: First parameter list.
+/// - [b]: Second parameter list.
+///
+/// ## Returns
+/// `true` when the two parameter domains are disjoint by carriers alone.
+fast_params_carrier_disjoint(arena: TypeArena, a: [int], b: [int]) -> bool {
+  n = if a.len < b.len then a.len else b.len;
+  loop i {
+    initial .hit = false;
+    while i < n && !hit;
+    x = a[i] else #outOfBounds -> 0;
+    y = b[i] else #outOfBounds -> 0;
+    hit' = !carrier_mask_intersects(
+      arena_carriers(arena, TypeId(raw: x)),
+      arena_carriers(arena, TypeId(raw: y)),
+    );
+  }.hit
+}
+
+/// `Any` over `x & y = never` for zipped coordinates, scanned from the last one.
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [a]: First parameter list.
+/// - [b]: Second parameter list.
+///
+/// ## Returns
+/// [PoolGoal] proving the two parameter domains disjoint.
+params_disjoint_goal(pool: GoalPool, a: [int], b: [int]) -> PoolGoal {
+  n = if a.len < b.len then a.len else b.len;
+  ei: [int] = [];
+  nodes = loop i {
+    while i < n;
+    initial .out: [GoalNode] = [];
+    x = a[i] else #outOfBounds -> 0;
+    y = b[i] else #outOfBounds -> 0;
+    out' = out.push(#conjDiff(([x, y], ei)));
+  }.out;
+  al = alloc_nodes(pool, nodes);
+  goal_any_rev(al.pool, al.ids)
+}
+
+/// `Any` over coordinates `c` (from the last) of `⋂ params_i[c] = never` across all positive arrows.
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [pos_arrows]: Positive arrows of one arity.
+///
+/// ## Returns
+/// [PoolGoal] proving that all positive domains share no point.
+params_all_disjoint_goal(pool: GoalPool, pos_arrows: [ArrowSig]) -> PoolGoal {
+  arity = if pos_arrows.len == 0 { 0 } else {
+    (pos_arrows[0] else #outOfBounds -> arrow_sig_empty()).params.len
+  };
+  ei: [int] = [];
+  nodes = loop coord {
+    while coord < arity;
+    initial .out: [GoalNode] = [];
+    col = loop j {
+      while j < pos_arrows.len;
+      initial .xs: [int] = [];
+      ps = (pos_arrows[j] else #outOfBounds -> arrow_sig_empty()).params;
+      xs' = xs.push(ps[coord] else #outOfBounds -> 0);
+    }.xs;
+    out' = out.push(#conjDiff((col, ei)));
+  }.out;
+  al = alloc_nodes(pool, nodes);
+  goal_any_rev(al.pool, al.ids)
+}
+
+/// `All` over `sub[i] <: sup[i]` for zipped coordinates, scanned from the last one.
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [sub]: Candidate sub-domain parameters.
+/// - [sup]: Candidate super-domain parameters.
+///
+/// ## Returns
+/// [PoolGoal] proving coordinate-wise parameter inclusion.
+params_sub_goal(pool: GoalPool, sub: [int], sup: [int]) -> PoolGoal {
+  n = if sub.len < sup.len then sub.len else sup.len;
+  nodes = loop i {
+    while i < n;
+    initial .out: [GoalNode] = [];
+    x = sub[i] else #outOfBounds -> 0;
+    y = sup[i] else #outOfBounds -> 0;
+    out' = out.push(#subtype((x, y)));
+  }.out;
+  al = alloc_nodes(pool, nodes);
+  goal_all_rev(al.pool, al.ids)
+}
+
+/// Goal for "the domain [q] is covered by the union of positive domains".
+///
+/// ## Params
+/// - [pool]: Current [GoalPool].
+/// - [q]: Parameters of the negative arrow.
+/// - [pos_arrows]: Positive arrows of the same arity.
+///
+/// ## Returns
+/// The trivially true goal for nullary [q], a `conjDiff` for unary [q], and a tuple-cover work state
+/// otherwise.
+params_covered_by_union(pool: GoalPool, q: [int], pos_arrows: [ArrowSig]) -> PoolGoal {
+  if q.len == 0 { goal_true(pool) } else if q.len == 1 {
+    firsts = loop i {
+      while i < pos_arrows.len;
+      initial .xs: [int] = [];
+      ps = (pos_arrows[i] else #outOfBounds -> arrow_sig_empty()).params;
+      xs' = xs.push(ps[0] else #outOfBounds -> 0);
+    }.xs;
+    goal_alloc(pool, #conjDiff(([q[0] else #outOfBounds -> 0], firsts)))
+  } else {
+    ei: [int] = [];
+    coords = loop i {
+      while i < q.len;
+      initial .cs: [CoordSpec] = [];
+      cs' = cs.push(coord_spec_new([q[i] else #outOfBounds -> 0], ei));
+    }.cs;
+    boxes = loop i {
+      while i < pos_arrows.len;
+      initial .bs: [NegBox] = [];
+      ps = (pos_arrows[i] else #outOfBounds -> arrow_sig_empty()).params;
+      // One singleton coordinate union per parameter.
+      cols = loop j {
+        while j < ps.len;
+        initial .cc: [[int]] = [];
+        cc' = cc.push([ps[j] else #outOfBounds -> 0]);
+      }.cc;
+      bs' = bs.push(neg_box_new(cols));
+    }.bs;
+    goal_alloc(pool, #tupleWork(tuple_work_new_for_params(q.len, coords, boxes)))
+  }
+}
+
+/// `Any` over the self-emptiness test and `arrow <: neg` for every negative arrow of the same arity, scanned
+/// in reverse.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pool]: Current [GoalPool].
+/// - [params]: Parameters of the only positive arrow.
+/// - [ret]: Return of the only positive arrow.
+/// - [neg_k]: Negative function literal IDs of the same arity.
+///
+/// ## Returns
+/// [PoolGoal] for a clause with exactly one positive arrow.
+single_arrow_goal(arena: TypeArena, pool: GoalPool, params: [int], ret: int, neg_k: [int]) -> PoolGoal {
+  se = arrow_self_empty_goal(pool, params, ret);
+  acc = loop i {
+    while i < neg_k.len;
+    initial .p = se.pool;
+    initial .ids = [se.id];
+    n = neg_k[i] else #outOfBounds -> arena.never.raw;
+    // Only function literals take part; others are skipped as in Rust.
+    sub: #none | #some(PoolGoal) = match arena.nodes[n] {
+      #fnTy(q_ids, { raw: r2 }) -> {
+        q = raw_ids(q_ids);
+        #some(arrow_sub_goal(p, params, ret, q, r2))
+      },
+      _ -> #none,
+    };
+    p' = match sub { #some(g) -> g.pool, #none -> p };
+    ids' = match sub { #some(g) -> ids.push(g.id), #none -> ids };
+  };
+  goal_any_rev(acc.p, acc.ids)
+}

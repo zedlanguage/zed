@@ -1,0 +1,400 @@
+//! Covering-arm lookup over a [CoverIndex]: collects the earlier unguarded arms whose covers hit an
+//! unreachable arm, per carrier (bool, unit, atoms, integers, discriminated records, general).
+//!
+//! Mirrors the `cover_index_find_covering` part of `crates/zed-types/src/union_tracker_cover.rs`.
+
+import domains.bound.{Bound, bound_le};
+
+import domains.finite_set.{fs_from_vec};
+
+import domains.interval.{iv_closed};
+
+import types.arena_ctors.{arena_atom, arena_int_interval, arena_int_singleton};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{CarrierMask, carrier_mask_contains, carrier_mask_intersects};
+
+import types.dnf.domain_parts.{domain_has_members, domain_members};
+
+import types.dnf.indices.{raw_result};
+
+import types.dnf_eval.{normalize_dnf};
+
+import types.empty.{empty_engine_new, engine_is_empty};
+
+import types.int_set.{IntSpan, int_span_from_interval};
+
+import types.union.branch.{intersect_branch_structural};
+
+import types.union_tracker_cover.{CoverFindOut, CoverIndex, CoverIntSpan, cover_span_lower_bound_hi};
+
+import types.union_tracker_spans.{extract_record_disc_tags};
+
+/// Returns `(updated_arena, true)` iff `base_hit & cov` is semantically inhabited.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [base_hit]: Scrutinee intersection with candidate arm.
+/// - [cov]: Prior arm cover `TypeId`.
+///
+/// ## Returns
+/// `(updated_arena, hits)`.
+local cover_hits(arena: TypeArena, base_hit: int, cov: int) -> (TypeArena, bool) {
+  s = intersect_branch_structural(arena, base_hit, cov);
+  if s.id == s.arena.never.raw { (s.arena, false) } else {
+    ok = match engine_is_empty(empty_engine_new(s.arena), s.id) {
+      #ok(out) -> !out.ans,
+      #refusal(_) -> false,
+    };
+    (s.arena, ok)
+  }
+}
+
+/// Collects covering arm indices for a list of `(arm_idx, cov)` candidates tested via [cover_hits].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [base_hit]: Candidate arm intersection with scrutinee.
+/// - [entries]: Candidate `(arm_idx, cov)` pairs.
+/// - [out]: Accumulated covering arm indices.
+///
+/// ## Returns
+/// `(updated_arena, updated_out)`.
+local collect_pair_hits(arena: TypeArena, base_hit: int, entries: [(int, int)], out: [int]) -> (
+  TypeArena,
+  [int],
+) {
+  res = loop i {
+    while i < entries.len;
+    initial .ar = arena;
+    initial .acc = out;
+    (idx, cov) = entries[i] else #outOfBounds -> (0, 0);
+    (a1, hit) = cover_hits(ar, base_hit, cov);
+    ar' = a1;
+    acc' = if hit then acc.push(idx) else acc;
+  };
+  (res.ar, res.acc)
+}
+
+/// Collects covering bool arms for [base_hit].
+///
+/// ## Params
+/// - [ci]: Cover index.
+/// - [arena]: Owning type arena.
+/// - [base_hit]: Scrutinee-arm hit `TypeId`.
+/// - [out]: Accumulated covering arm indices.
+///
+/// ## Returns
+/// `(updated_arena, updated_out)`.
+local collect_bool_hits(ci: CoverIndex, arena: TypeArena, base_hit: int, out: [int]) -> (
+  TypeArena,
+  [int],
+) = match arena.nodes[base_hit] {
+  #boolLit(b) -> (arena, out.concat(if b then ci.bool_true_arms else ci.bool_false_arms)),
+  #bool -> (arena, out.concat(ci.bool_false_arms).concat(ci.bool_true_arms)),
+  _ -> {
+    (a1, o1) = if ci.bool_false_arms.len > 0 {
+      (aa, hit) = cover_hits(arena, base_hit, arena.bool_false.raw);
+      (aa, if hit then out.concat(ci.bool_false_arms) else out)
+    } else { (arena, out) };
+    if ci.bool_true_arms.len > 0 {
+      (aa, hit) = cover_hits(a1, base_hit, a1.bool_true.raw);
+      (aa, if hit then o1.concat(ci.bool_true_arms) else o1)
+    } else { (a1, o1) }
+  },
+};
+
+/// Fallback scan over all indexed bare and payload atoms in [ci].
+///
+/// ## Params
+/// - [ci]: Cover index.
+/// - [arena]: Owning type arena.
+/// - [base_hit]: Scrutinee-arm hit `TypeId`.
+/// - [out]: Accumulated covering arm indices.
+///
+/// ## Returns
+/// `(updated_arena, updated_out)`.
+local collect_all_atom_hits(ci: CoverIndex, arena: TypeArena, base_hit: int, out: [int]) -> (
+  TypeArena,
+  [int],
+) {
+  ei: [int] = [];
+  ep: [(int, int)] = [];
+  bks = ci.bare_atoms.keys();
+  r1 = loop i {
+    while i < bks.len;
+    initial .ar = arena;
+    initial .acc = out;
+    sym = bks[i] else #outOfBounds -> 0;
+    s = raw_result(arena_atom(ar, sym));
+    (a1, hit) = cover_hits(s.arena, base_hit, s.id);
+    ar' = a1;
+    acc' = if hit then acc.concat(ci.bare_atoms.get(sym) else #notFound -> ei) else acc;
+  };
+  pks = ci.payload_atoms.keys();
+  r2 = loop i {
+    while i < pks.len;
+    initial .ar = r1.ar;
+    initial .acc = r1.acc;
+    tag = pks[i] else #outOfBounds -> 0;
+    entries = ci.payload_atoms.get(tag) else #notFound -> ep;
+    (a1, o1) = collect_pair_hits(ar, base_hit, entries, acc);
+    ar' = a1;
+    acc' = o1;
+  };
+  (r2.ar, r2.acc)
+}
+
+/// Collects covering atom arms for [base_hit].
+///
+/// ## Params
+/// - [ci]: Cover index.
+/// - [arena]: Owning type arena.
+/// - [base_hit]: Scrutinee-arm hit `TypeId`.
+/// - [out]: Accumulated covering arm indices.
+///
+/// ## Returns
+/// `(updated_arena, updated_out)`.
+local collect_atom_hits(ci: CoverIndex, arena: TypeArena, base_hit: int, out: [int]) -> (TypeArena, [int]) {
+  ei: [int] = [];
+  ep: [(int, int)] = [];
+  match arena.nodes[base_hit] {
+    #atom(sym) -> (arena, out.concat(ci.bare_atoms.get(sym) else #notFound -> ei)),
+    #atomPayload(tag, _) -> collect_pair_hits(
+      arena,
+      base_hit,
+      ci.payload_atoms.get(tag) else #notFound -> ep,
+      out,
+    ),
+    _ -> match normalize_dnf(arena, base_hit) {
+      #refusal(_) -> collect_all_atom_hits(ci, arena, base_hit, out),
+      #ok(dnf) -> if dnf.atoms.cofinite { collect_all_atom_hits(ci, arena, base_hit, out) } else {
+        bks = dnf.atoms.bare.keys();
+        o1 = loop i {
+          while i < bks.len;
+          initial .acc = out;
+          sym = bks[i] else #outOfBounds -> 0;
+          acc' = acc.concat(ci.bare_atoms.get(sym) else #notFound -> ei);
+        }.acc;
+        pks = dnf.atoms.payloads.keys();
+        res = loop i {
+          while i < pks.len;
+          initial .ar = arena;
+          initial .acc = o1;
+          tag = pks[i] else #outOfBounds -> 0;
+          entries = ci.payload_atoms.get(tag) else #notFound -> ep;
+          (a1, nacc) = collect_pair_hits(ar, base_hit, entries, acc);
+          ar' = a1;
+          acc' = nacc;
+        };
+        (res.ar, res.acc)
+      },
+    },
+  }
+}
+
+/// Collects integer point and span hits for exact integer [x].
+///
+/// ## Params
+/// - [ci]: Cover index.
+/// - [x]: Exact integer point.
+/// - [out]: Accumulated arm indices.
+///
+/// ## Returns
+/// Extended arm indices.
+local collect_int_point_hits(ci: CoverIndex, x: int, out: [int]) -> [int] {
+  ei: [int] = [];
+  o1 = out.concat(ci.int_points.get(x) else #notFound -> ei);
+  key: Bound = #finite(x);
+  idx = cover_span_lower_bound_hi(ci.int_spans, key);
+  if idx < ci.int_spans.len {
+    sp = ci.int_spans[idx] else #outOfBounds -> CoverIntSpan(lo: #posInf, hi: #negInf, arm_idx: 0);
+    if bound_le(sp.lo, key) && bound_le(key, sp.hi) then o1.push(sp.arm_idx) else o1
+  } else { o1 }
+}
+
+/// Collects integer point and span hits intersecting [sp].
+///
+/// ## Params
+/// - [ci]: Cover index.
+/// - [sp]: Query [IntSpan].
+/// - [out]: Accumulated arm indices.
+///
+/// ## Returns
+/// Extended arm indices.
+local collect_int_span_hits(ci: CoverIndex, sp: IntSpan, out: [int]) -> [int] {
+  ei: [int] = [];
+  o1 = if ci.int_points.len == 0 { out } else {
+    ks = ci.int_points.keys();
+    loop i {
+      while i < ks.len;
+      initial .acc = out;
+      x = ks[i] else #outOfBounds -> 0;
+      kb: Bound = #finite(x);
+      acc' = if bound_le(sp.lo, kb) && bound_le(kb, sp.hi) {
+        acc.concat(ci.int_points.get(x) else #notFound -> ei)
+      } else { acc };
+    }.acc
+  };
+  start = cover_span_lower_bound_hi(ci.int_spans, sp.lo);
+  dummy = CoverIntSpan(lo: #posInf, hi: #negInf, arm_idx: 0);
+  loop {
+    initial k = start;
+    initial .acc = o1;
+    while k < ci.int_spans.len && bound_le((ci.int_spans[k] else #outOfBounds -> dummy).lo, sp.hi);
+    cur = ci.int_spans[k] else #outOfBounds -> dummy;
+    acc' = acc.push(cur.arm_idx);
+    k' = k + 1;
+  }.acc
+}
+
+/// Collects covering integer arms for [base_hit].
+///
+/// ## Params
+/// - [ci]: Cover index.
+/// - [arena]: Owning type arena.
+/// - [base_hit]: Scrutinee-arm hit `TypeId`.
+/// - [out]: Accumulated covering arm indices.
+///
+/// ## Returns
+/// `(updated_arena, updated_out)`.
+local collect_int_hits(ci: CoverIndex, arena: TypeArena, base_hit: int, out: [int]) -> (TypeArena, [int]) {
+  direct = match arena.nodes[base_hit] {
+    #int(dom) -> if domain_has_members(dom) {
+      o1 = loop i {
+        while i < domain_members(dom).len;
+        initial .acc = out;
+        acc' = collect_int_point_hits(ci, domain_members(dom)[i] else #outOfBounds -> 0, acc);
+      }.acc;
+      (true, o1)
+    } else if dom.congruence.modulus == 1 {
+      match int_span_from_interval(dom.interval) {
+        #none -> (false, out),
+        sp -> (true, collect_int_span_hits(ci, sp, out)),
+      }
+    } else { (false, out) },
+    _ -> (false, out),
+  };
+  (handled, o_direct) = direct;
+  if handled { (arena, o_direct) } else {
+    dnf_pure = match normalize_dnf(arena, base_hit) {
+      #ok(dnf) -> match dnf.int_set {
+        #pure(spans) -> {
+          dummy = IntSpan(lo: #negInf, hi: #negInf);
+          o1 = loop i {
+            while i < spans.len;
+            initial .acc = out;
+            acc' = collect_int_span_hits(ci, spans[i] else #outOfBounds -> dummy, acc);
+          }.acc;
+          (true, o1)
+        },
+        _ -> (false, out),
+      },
+      #refusal(_) -> (false, out),
+    };
+    (dh, o_dnf) = dnf_pure;
+    if dh { (arena, o_dnf) } else {
+      ei: [int] = [];
+      pks = ci.int_points.keys();
+      r1 = loop i {
+        while i < pks.len;
+        initial .ar = arena;
+        initial .acc = out;
+        x = pks[i] else #outOfBounds -> 0;
+        s = raw_result(arena_int_singleton(ar, x));
+        (a1, hit) = cover_hits(s.arena, base_hit, s.id);
+        ar' = a1;
+        acc' = if hit then acc.concat(ci.int_points.get(x) else #notFound -> ei) else acc;
+      };
+      dummy = CoverIntSpan(lo: #negInf, hi: #negInf, arm_idx: 0);
+      r2 = loop i {
+        while i < ci.int_spans.len;
+        initial .ar = r1.ar;
+        initial .acc = r1.acc;
+        sp = ci.int_spans[i] else #outOfBounds -> dummy;
+        s = raw_result(arena_int_interval(ar, iv_closed(sp.lo, sp.hi)));
+        (a1, hit) = cover_hits(s.arena, base_hit, s.id);
+        ar' = a1;
+        acc' = if hit then acc.push(sp.arm_idx) else acc;
+      };
+      (r2.ar, r2.acc)
+    }
+  }
+}
+
+/// Collects covering discriminated-record arms for [base_hit].
+///
+/// ## Params
+/// - [ci]: Cover index.
+/// - [arena]: Owning type arena.
+/// - [base_hit]: Scrutinee-arm hit `TypeId`.
+/// - [out]: Accumulated covering arm indices.
+///
+/// ## Returns
+/// `(updated_arena, updated_out)`.
+local collect_disc_record_hits(ci: CoverIndex, arena: TypeArena, base_hit: int, out: [int]) -> (
+  TypeArena,
+  [int],
+) = if !ci.has_disc { (arena, out) } else {
+  ep: [(int, int)] = [];
+  dt = extract_record_disc_tags(arena, base_hit, ci.disc_field);
+  tags = if dt.ok then dt.tags else ci.disc_by_tag.keys();
+  res = loop i {
+    while i < tags.len;
+    initial .ar = arena;
+    initial .acc = out;
+    t = tags[i] else #outOfBounds -> 0;
+    entries = ci.disc_by_tag.get(t) else #notFound -> ep;
+    (a1, o1) = collect_pair_hits(ar, base_hit, entries, acc);
+    ar' = a1;
+    acc' = o1;
+  };
+  (res.ar, res.acc)
+};
+
+/// Returns all recorded arm indices whose cover intersects [base_hit], sorted ascending & deduplicated.
+///
+/// ## Params
+/// - [ci]: Cover index.
+/// - [arena]: Owning type arena.
+/// - [base_hit]: Scrutinee intersection with unreachable arm.
+///
+/// ## Returns
+/// [CoverFindOut].
+cover_index_find_covering(ci: CoverIndex, arena: TypeArena, base_hit: int) -> CoverFindOut {
+  ei: [int] = [];
+  carriers = arena_carriers(arena, TypeId(raw: base_hit)).bits;
+  g_res = loop i {
+    while i < ci.general.len;
+    initial .ar = arena;
+    initial .acc = ei;
+    (idx, cov, mask) = ci.general[i] else #outOfBounds -> (0, 0, 0);
+    if carrier_mask_intersects(CarrierMask(bits: mask), CarrierMask(bits: carriers)) {
+      (a1, hit) = cover_hits(ar, base_hit, cov);
+      ar' = a1;
+      acc' = if hit then acc.push(idx) else acc;
+    };
+  };
+  (a1, o1) = if carrier_mask_contains(CarrierMask(bits: carriers), #unit) && ci.unit_arms.len > 0 {
+    if base_hit == g_res.ar.unit.raw { (g_res.ar, g_res.acc.concat(ci.unit_arms)) } else {
+      (aa, hit) = cover_hits(g_res.ar, base_hit, g_res.ar.unit.raw);
+      (aa, if hit then g_res.acc.concat(ci.unit_arms) else g_res.acc)
+    }
+  } else { (g_res.ar, g_res.acc) };
+  (a2, o2) = if carrier_mask_contains(CarrierMask(bits: carriers), #bool) {
+    collect_bool_hits(ci, a1, base_hit, o1)
+  } else { (a1, o1) };
+  (a3, o3) = if carrier_mask_contains(CarrierMask(bits: carriers), #atom)
+    && (ci.bare_atoms.len > 0 || ci.payload_atoms.len > 0) { collect_atom_hits(ci, a2, base_hit, o2) } else {
+    (a2, o2)
+  };
+  (a4, o4) = if carrier_mask_contains(CarrierMask(bits: carriers), #int)
+    && (ci.int_points.len > 0 || ci.int_spans.len > 0) { collect_int_hits(ci, a3, base_hit, o3) } else {
+    (a3, o3)
+  };
+  (a5, o5) = if carrier_mask_contains(CarrierMask(bits: carriers), #struct) {
+    collect_disc_record_hits(ci, a4, base_hit, o4)
+  } else { (a4, o4) };
+  CoverFindOut(arena: a5, arms: fs_from_vec(o5).elems)
+}

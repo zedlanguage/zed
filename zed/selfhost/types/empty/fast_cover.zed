@@ -1,0 +1,300 @@
+//! Static max-`hi` segment tree ([PureIntCoverIndex]) and pure integer-interval bound extraction
+//! ([pure_int_bounds]) for `$O(\log N + k \log N)$` covering queries.
+//!
+//! Mirrors `pure_int_bounds` and `PureIntCoverIndex` from `crates/zed-types/src/empty_fast.rs` in
+//! `SyntaxMode::DotAssign`.
+
+import domains.bound.{Bound, bound_le, bound_lt, bound_max};
+
+import domains.congruence.{cong_is_top};
+
+import domains.interval.{iv_hi, iv_is_empty, iv_lo};
+
+import types.arena_node.{TypeArena};
+
+import types.dnf.domain_parts.{domain_has_members};
+
+/// Inclusive pure integer interval bounds `(lo, hi)` optionally extracted from a `TypeId`.
+///
+/// ## Fields
+/// - [has]: `true` when extraction succeeded.
+/// - [lo]: Inclusive lower [Bound].
+/// - [hi]: Inclusive upper [Bound].
+struct OptBounds { has: bool, lo: Bound, hi: Bound }
+
+/// Single indexed entry `(lo, hi, idx)` stored inside [PureIntCoverIndex].
+///
+/// ## Fields
+/// - [lo]: Inclusive lower [Bound].
+/// - [hi]: Inclusive upper [Bound].
+/// - [idx]: Caller-supplied payload index.
+struct BoundEntry { lo: Bound, hi: Bound, idx: int }
+
+/// Constructs a [BoundEntry].
+///
+/// ## Params
+/// - [lo]: Lower bound.
+/// - [hi]: Upper bound.
+/// - [idx]: Caller index.
+///
+/// ## Returns
+/// Constructed [BoundEntry].
+bound_entry_new(lo: Bound, hi: Bound, idx: int) -> BoundEntry = BoundEntry(lo:, hi:, idx:);
+
+/// Extracts inclusive `(lo, hi)` bounds for a pure contiguous integer interval
+/// (`cong_is_top(congruence) && !has_finite_set && !iv_is_empty(interval)`).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Candidate `TypeId`.
+///
+/// ## Returns
+/// [OptBounds] with `has: true` iff [ty] is a pure contiguous `Int` interval.
+pure_int_bounds(arena: TypeArena, ty: int) -> OptBounds = match arena.nodes[ty] {
+  #int(dom) -> if !cong_is_top(dom.congruence) || domain_has_members(dom) || iv_is_empty(dom.interval) {
+    OptBounds(has: false, lo: #negInf, hi: #negInf)
+  } else {
+    OptBounds(
+      has: true,
+      lo: iv_lo(dom.interval) else #none -> #posInf,
+      hi: iv_hi(dom.interval) else #none -> #negInf,
+    )
+  },
+  _ -> OptBounds(has: false, lo: #negInf, hi: #negInf),
+};
+
+/// Static max-`hi` segment tree indexing pure integer intervals `(lo, hi, idx)` sorted by `lo` so
+/// covering-interval queries run in `$O(\log N + k \log N)$`.
+///
+/// ## Fields
+/// - [entries]: Entries sorted by non-decreasing [BoundEntry::lo].
+/// - [size]: Power-of-two leaf capacity (`0` when empty).
+/// - [max_hi]: 1-indexed segment tree array of length `2 * size`.
+struct PureIntCoverIndex { entries: [BoundEntry], size: int, max_hi: [Bound] }
+
+/// Linear-in-place (`RC=1`) update for `[Bound]` segment tree nodes.
+///
+/// ## Params
+/// - [xs]: Owned bound array.
+/// - [i]: Target index.
+/// - [v]: Replacement [Bound].
+///
+/// ## Returns
+/// Updated array.
+local arr_set_bound(xs: [Bound], i: int, v: Bound) -> [Bound] {
+  eb: [Bound] = [];
+  if i < 0 || i >= xs.len then xs else (xs.set(i, v) else #outOfBounds -> eb)
+}
+
+/// Merges two runs of [BoundEntry] sorted by ascending `lo`.
+///
+/// ## Params
+/// - [src]: Source array.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+/// - [dst]: Accumulator array.
+///
+/// ## Returns
+/// Extended accumulator array.
+local merge_bound_entries(src: [BoundEntry], lo: int, mid: int, hi: int, dst: [BoundEntry]) -> [BoundEntry] {
+  dummy = BoundEntry(lo: #negInf, hi: #negInf, idx: 0);
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = dst;
+    while i < mid || j < hi;
+    if i >= mid {
+      out' = out.push(src[j] else #outOfBounds -> dummy);
+      j' = j + 1;
+    } else if j >= hi {
+      out' = out.push(src[i] else #outOfBounds -> dummy);
+      i' = i + 1;
+    } else {
+      a = src[i] else #outOfBounds -> dummy;
+      b = src[j] else #outOfBounds -> dummy;
+      if bound_le(a.lo, b.lo) {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Bottom-up iterative merge sort of [BoundEntry] by ascending `lo` in `$O(n \log n)$`.
+///
+/// ## Params
+/// - [xs]: Unsorted entry array.
+///
+/// ## Returns
+/// Sorted entry array.
+local sort_bound_entries(xs: [BoundEntry]) -> [BoundEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    ee: [BoundEntry] = [];
+    loop {
+      initial .buf = xs;
+      initial width = 1;
+      while width < n;
+      buf' = loop {
+        initial start = 0;
+        initial .out = ee;
+        while start < n;
+        mid = if start + width < n then start + width else n;
+        end = if mid + width < n then mid + width else n;
+        out' = merge_bound_entries(buf, start, mid, end, out);
+        start' = end;
+      }.out;
+      width' = width * 2;
+    }.buf
+  }
+}
+
+/// Builds a [PureIntCoverIndex] over [raw_entries] in `$O(N \log N)$` time.
+///
+/// ## Params
+/// - [raw_entries]: Unsorted `(lo, hi, idx)` entries.
+///
+/// ## Returns
+/// Ready-to-query [PureIntCoverIndex].
+pure_int_cover_new(raw_entries: [BoundEntry]) -> PureIntCoverIndex = if raw_entries.len == 0 {
+  ee: [BoundEntry] = [];
+  eb: [Bound] = [];
+  PureIntCoverIndex(entries: ee, size: 0, max_hi: eb)
+} else {
+  entries = sort_bound_entries(raw_entries);
+  // Compute smallest power of two `>= entries.len`.
+  size = loop {
+    initial .s = 1;
+    while s < entries.len;
+    s' = s * 2;
+  }.s;
+  // Allocate `2 * size` segment tree nodes initialized to `#negInf`.
+  eb: [Bound] = [];
+  init_hi = loop k {
+    while k < 2 * size;
+    initial .arr = eb;
+    arr' = arr.push(#negInf);
+  }.arr;
+  // Populate leaf slots `size .. size + entries.len`.
+  dummy = BoundEntry(lo: #negInf, hi: #negInf, idx: 0);
+  with_leaves = loop i {
+    while i < entries.len;
+    initial .arr = init_hi;
+    e = entries[i] else #outOfBounds -> dummy;
+    arr' = arr_set_bound(arr, size + i, e.hi);
+  }.arr;
+  // Build internal max-`hi` nodes bottom-up from `size - 1` down to `1`.
+  max_hi = loop {
+    initial i = size - 1;
+    initial .arr = with_leaves;
+    while i >= 1;
+    l = arr[2 * i] else #outOfBounds -> #negInf;
+    r = arr[2 * i + 1] else #outOfBounds -> #negInf;
+    arr' = arr_set_bound(arr, i, bound_max(l, r));
+    i' = i - 1;
+  }.arr;
+  PureIntCoverIndex(entries:, size:, max_hi:)
+};
+
+/// Binary-searches the partition point: count of entries with `entry.lo <= lo`.
+///
+/// ## Params
+/// - [entries]: Entries sorted by `lo`.
+/// - [lo]: Query lower bound.
+///
+/// ## Returns
+/// First index where `entry.lo > lo`, or `entries.len`.
+local cover_upper_bound(entries: [BoundEntry], lo: Bound) -> int {
+  dummy = BoundEntry(lo: #negInf, hi: #negInf, idx: 0);
+  loop {
+    initial .l = 0;
+    initial r = entries.len;
+    while l < r;
+    mid = (l + r) div 2;
+    e = entries[mid] else #outOfBounds -> dummy;
+    if bound_le(e.lo, lo) {
+      l' = mid + 1;
+    } else {
+      r' = mid;
+    };
+  }.l
+}
+
+/// Returns `true` iff any indexed interval `[e.lo, e.hi]` covers `[lo, hi]`.
+///
+/// ## Params
+/// - [idx]: Built cover index.
+/// - [lo]: Query lower bound.
+/// - [hi]: Query upper bound.
+///
+/// ## Returns
+/// `true` when some entry satisfies `e.lo <= lo && e.hi >= hi`.
+pure_int_cover_any(idx: PureIntCoverIndex, lo: Bound, hi: Bound) -> bool = if idx.size == 0 { false } else {
+  upper = cover_upper_bound(idx.entries, lo);
+  if upper == 0 { false } else {
+    es: [(int, int, int)] = [];
+    init_st: [(int, int, int)] = [(1, 0, idx.size)];
+    loop {
+      initial stack: [(int, int, int)] = init_st;
+      initial .found = false;
+      while !found && stack.len > 0;
+      (rest, item) = stack.pop() else #empty -> (es, (1, 0, 0));
+      (node, l, r) = item;
+      node_hi = idx.max_hi[node] else #outOfBounds -> #negInf;
+      if l >= upper || bound_lt(node_hi, hi) {
+        stack' = rest;
+      } else if r - l == 1 {
+        stack' = rest;
+        found' = true;
+      } else {
+        mid = (l + r) div 2;
+        s1: [(int, int, int)] = if mid < upper then rest.push((2 * node + 1, mid, r)) else rest;
+        stack' = s1.push((2 * node, l, mid));
+      };
+    }.found
+  }
+};
+
+/// Collects all entry payload indices whose interval `[e.lo, e.hi]` covers `[lo, hi]`.
+///
+/// ## Params
+/// - [idx]: Built cover index.
+/// - [lo]: Query lower bound.
+/// - [hi]: Query upper bound.
+///
+/// ## Returns
+/// Array of covering entry indices.
+pure_int_cover_collect(idx: PureIntCoverIndex, lo: Bound, hi: Bound) -> [int] {
+  ei: [int] = [];
+  if idx.size == 0 { ei } else {
+    upper = cover_upper_bound(idx.entries, lo);
+    if upper == 0 { ei } else {
+      es: [(int, int, int)] = [];
+      init_st: [(int, int, int)] = [(1, 0, idx.size)];
+      dummy = BoundEntry(lo: #negInf, hi: #negInf, idx: 0);
+      loop {
+        initial stack: [(int, int, int)] = init_st;
+        initial .out = ei;
+        while stack.len > 0;
+        (rest, item) = stack.pop() else #empty -> (es, (1, 0, 0));
+        (node, l, r) = item;
+        node_hi = idx.max_hi[node] else #outOfBounds -> #negInf;
+        if l >= upper || bound_lt(node_hi, hi) {
+          stack' = rest;
+        } else if r - l == 1 {
+          e = idx.entries[l] else #outOfBounds -> dummy;
+          stack' = rest;
+          out' = out.push(e.idx);
+        } else {
+          mid = (l + r) div 2;
+          s1: [(int, int, int)] = if mid < upper then rest.push((2 * node + 1, mid, r)) else rest;
+          stack' = s1.push((2 * node, l, mid));
+        };
+      }.out
+    }
+  }
+}

@@ -1,0 +1,119 @@
+//! Set-theoretic union narrowing (`narrow_union_type`) and public pattern/projection facade.
+//!
+//! Mirrors `narrow_union_type` from `crates/zed-types/src/union.rs` (pattern evaluation lives in
+//! `types.union.pat` and structural branch intersection lives in `types.union.branch`).
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.arena_ops_union.{arena_union};
+
+import types.carrier.{CarrierMask, carrier_mask_intersects};
+
+import types.dnf.indices.{ArenaTy, ArenaTyRes, raw_result, typed_ids};
+
+import types.empty.{EmptyEngine, empty_engine_new, engine_is_empty};
+
+import types.error.{TypeRefusal};
+
+import types.union.branch.{intersect_branch_structural, split_union_arms};
+
+import types.union_project.{arm_buckets_build, arm_buckets_matching};
+
+/// Intersects scrutinee arm [sa] against candidate pattern arms [pat_cands] and appends non-`never` hits.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [sa]: Single scrutinee union arm `TypeId`.
+/// - [pat_cands]: Candidate pattern arms from bucket lookup.
+/// - [cands]: Running surviving intersection candidates.
+///
+/// ## Returns
+/// `(updated_arena, extended_cands)`.
+local intersect_arm_against_cands(arena: TypeArena, sa: int, pat_cands: [int], cands: [int]) -> (
+  TypeArena,
+  [int],
+) {
+  sa_c = arena_carriers(arena, TypeId(raw: sa)).bits;
+  res = loop j {
+    while j < pat_cands.len;
+    initial .ar = arena;
+    initial .acc = cands;
+    pa = pat_cands[j] else #outOfBounds -> -1;
+    if carrier_mask_intersects(CarrierMask(bits: sa_c), arena_carriers(ar, TypeId(raw: pa))) {
+      step = intersect_branch_structural(ar, sa, pa);
+      ar' = step.arena;
+      acc' = if step.id == step.arena.never.raw then acc else acc.push(step.id);
+    };
+  };
+  (res.ar, res.acc)
+}
+
+/// Narrows [scrutinee] against [pat_ty] by distributing over union branches, intersecting
+/// tuples/records/atoms structurally, and dropping empty branches.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [scrutinee]: Input scrutinee `TypeId`.
+/// - [pat_ty]: Pattern acceptance `TypeId`.
+///
+/// ## Returns
+/// [ArenaTyRes] with narrowed `TypeId` or `#refusal(TypeRefusal)`.
+narrow_union_type(arena: TypeArena, scrutinee: int, pat_ty: int) -> ArenaTyRes = if scrutinee
+  == arena.never.raw
+  || pat_ty == arena.never.raw { ArenaTy(arena:, id: arena.never.raw) } else if pat_ty == arena.any.raw {
+  ArenaTy(arena:, id: scrutinee)
+} else if scrutinee == arena.any.raw { ArenaTy(arena:, id: pat_ty) } else if !carrier_mask_intersects(
+  arena_carriers(arena, TypeId(raw: scrutinee)),
+  arena_carriers(arena, TypeId(raw: pat_ty)),
+) { ArenaTy(arena:, id: arena.never.raw) } else {
+  scrut_arms = split_union_arms(arena, scrutinee);
+  pat_arms = split_union_arms(arena, pat_ty);
+  use_buckets = pat_arms.len > 1;
+  buckets = arm_buckets_build(arena, pat_arms);
+  pat_c = arena_carriers(arena, TypeId(raw: pat_ty)).bits;
+  ei: [int] = [];
+  cand_res = loop i {
+    while i < scrut_arms.len;
+    initial .ar = arena;
+    initial .cands = ei;
+    sa = scrut_arms[i] else #outOfBounds -> -1;
+    if carrier_mask_intersects(arena_carriers(ar, TypeId(raw: sa)), CarrierMask(bits: pat_c)) {
+      if use_buckets {
+        matched = arm_buckets_matching(buckets, ar, sa);
+        (a1, c1) = intersect_arm_against_cands(ar, sa, matched, cands);
+        ar' = a1;
+        cands' = c1;
+      } else {
+        step = intersect_branch_structural(ar, sa, pat_ty);
+        ar' = step.arena;
+        cands' = if step.id == step.arena.never.raw then cands else cands.push(step.id);
+      };
+    };
+  };
+  if cand_res.cands.len == 0 { ArenaTy(arena: cand_res.ar, id: cand_res.ar.never.raw) } else {
+    filt = loop i {
+      while i < cand_res.cands.len;
+      initial .eng: EmptyEngine = empty_engine_new(cand_res.ar);
+      initial .surv = ei;
+      initial .refused = false;
+      initial .refusal = TypeRefusal(kind: #domain(#modulusOverflow), reason: "", repair_hint: "");
+      if !refused {
+        cand = cand_res.cands[i] else #outOfBounds -> -1;
+        match engine_is_empty(eng, cand) {
+          #refusal(r) -> {
+            refused' = true;
+            refusal' = r;
+          },
+          #ok(out) -> {
+            eng' = out.engine;
+            surv' = if out.ans then surv else surv.push(cand);
+          },
+        };
+      };
+    };
+    if filt.refused { #refusal(filt.refusal) } else {
+      u = raw_result(arena_union(cand_res.ar, typed_ids(filt.surv)));
+      ArenaTy(arena: u.arena, id: u.id)
+    }
+  }
+};

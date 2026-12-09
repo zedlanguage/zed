@@ -1,0 +1,286 @@
+//! Flat indexed Boolean payload formulas ([PayloadExpr]) for `Carrier::Atom`.
+//!
+//! Mirrors `PayloadExpr` from `crates/zed-types/src/dnf_atom.rs` using a flat node array (zero native
+//! recursion).
+
+/// Single node inside a flat [PayloadExpr] pool.
+///
+/// ## Variants
+/// - [#empty]: No payloads (`never`).
+/// - [#any]: All payloads (`any`, i.e. `#tag(..)`).
+/// - [#pos]: Single positive payload `TypeId`.
+/// - [#not]: Complement of child node index.
+/// - [#or]: Disjunction of child node indices.
+/// - [#and]: Conjunction of child node indices.
+type PayloadNode = #empty | #any | #pos(int) | #not(int) | #or([int]) | #and([int]);
+
+/// Compact Boolean formula over a single atom tag's payload type stored in a flat node pool without mutating
+/// `TypeArena`.
+///
+/// ## Fields
+/// - [nodes]: Flat array of [PayloadNode]s.
+/// - [root]: Index of the root node inside [nodes].
+struct PayloadExpr { nodes: [PayloadNode], root: int }
+
+/// Constructs the empty [PayloadExpr] (`never`).
+///
+/// ## Returns
+/// Empty payload formula.
+payload_empty() -> PayloadExpr = PayloadExpr(nodes: [#empty], root: 0);
+
+/// Constructs the universal [PayloadExpr] (`any`).
+///
+/// ## Returns
+/// Universal payload formula.
+payload_any() -> PayloadExpr = PayloadExpr(nodes: [#any], root: 0);
+
+/// Constructs a single positive [PayloadExpr] for payload type [ty].
+///
+/// ## Params
+/// - [ty]: Positive payload `TypeId`.
+///
+/// ## Returns
+/// Singleton positive payload formula.
+payload_pos(ty: int) -> PayloadExpr = PayloadExpr(nodes: [#pos(ty)], root: 0);
+
+/// Reads the root [PayloadNode] of [expr].
+///
+/// ## Params
+/// - [expr]: Payload formula.
+///
+/// ## Returns
+/// Root [PayloadNode] (or `#empty` if out of bounds).
+payload_root_node(expr: PayloadExpr) -> PayloadNode = expr.nodes[expr.root] else #outOfBounds -> #empty;
+
+/// Returns `true` when [expr] is syntactically `#empty`.
+///
+/// ## Params
+/// - [expr]: Payload formula.
+///
+/// ## Returns
+/// `true` iff the root node is `#empty`.
+payload_is_empty_lit(expr: PayloadExpr) -> bool = match payload_root_node(expr) {
+  #empty -> true,
+  _ -> false,
+};
+
+/// Shifts an array of node indices by [offset].
+///
+/// ## Params
+/// - [cs]: Source index array.
+/// - [offset]: Additive index offset.
+///
+/// ## Returns
+/// Shifted index array.
+local shift_indices(cs: [int], offset: int) -> [int] {
+  empty_i: [int] = [];
+  loop i {
+    while i < cs.len;
+    initial .acc = empty_i;
+    acc' = acc.push((cs[i] else #outOfBounds -> 0) + offset);
+  }.acc
+}
+
+/// Shifts every child node index inside [node] by [offset].
+///
+/// ## Params
+/// - [node]: Source [PayloadNode].
+/// - [offset]: Additive index offset into the destination pool.
+///
+/// ## Returns
+/// Relocated [PayloadNode].
+local shift_payload_node(node: PayloadNode, offset: int) -> PayloadNode = match node {
+  #empty -> #empty,
+  #any -> #any,
+  #pos(ty) -> #pos(ty),
+  #not(c) -> #not(c + offset),
+  #or(cs) -> #or(shift_indices(cs, offset)),
+  #and(cs) -> #and(shift_indices(cs, offset)),
+};
+
+/// Appends [b]'s node pool onto [a]'s node pool and returns `(merged_nodes, a.root, shifted_b_root)`.
+///
+/// ## Params
+/// - [a]: Left [PayloadExpr].
+/// - [b]: Right [PayloadExpr].
+///
+/// ## Returns
+/// `(nodes, root_a, root_b)`.
+local merge_payload_pools(a: PayloadExpr, b: PayloadExpr) -> ([PayloadNode], int, int) {
+  off = a.nodes.len;
+  merged = loop i {
+    while i < b.nodes.len;
+    initial .acc = a.nodes;
+    n = b.nodes[i] else #outOfBounds -> #empty;
+    acc' = acc.push(shift_payload_node(n, off));
+  }.acc;
+  (merged, a.root, b.root + off)
+}
+
+/// Algebraic complement `!expr` (eliminating double negation).
+///
+/// ## Params
+/// - [expr]: Payload formula to complement.
+///
+/// ## Returns
+/// Complemented [PayloadExpr].
+payload_complement(expr: PayloadExpr) -> PayloadExpr = match payload_root_node(expr) {
+  #empty -> payload_any(),
+  #any -> payload_empty(),
+  #not(inner) -> PayloadExpr(nodes: expr.nodes, root: inner),
+  _ -> {
+    idx = expr.nodes.len;
+    PayloadExpr(nodes: expr.nodes.push(#not(expr.root)), root: idx)
+  },
+};
+
+/// Merges two non-trivial [PayloadExpr]s into a flattened `#or` node.
+///
+/// ## Params
+/// - [a]: Left payload formula.
+/// - [b]: Right payload formula.
+///
+/// ## Returns
+/// Combined `#or` [PayloadExpr].
+local combine_payload_or(a: PayloadExpr, b: PayloadExpr) -> PayloadExpr {
+  (nodes, ra, rb) = merge_payload_pools(a, b);
+  na = nodes[ra] else #outOfBounds -> #empty;
+  nb = nodes[rb] else #outOfBounds -> #empty;
+  children = match na {
+    #or(ca) -> match nb { #or(cb) -> ca.concat(cb), _ -> ca.push(rb) },
+    _ -> match nb { #or(cb) -> cb.push(ra), _ -> [ra, rb] },
+  };
+  idx = nodes.len;
+  PayloadExpr(nodes: nodes.push(#or(children)), root: idx)
+}
+
+/// Algebraic disjunction `a | b` flattening adjacent `#or` nodes.
+///
+/// ## Params
+/// - [a]: Left payload formula.
+/// - [b]: Right payload formula.
+///
+/// ## Returns
+/// Disjoined [PayloadExpr].
+payload_union(a: PayloadExpr, b: PayloadExpr) -> PayloadExpr {
+  ra = payload_root_node(a);
+  rb = payload_root_node(b);
+  match ra {
+    #any -> payload_any(),
+    #empty -> b,
+    #pos(pa) -> match rb {
+      #any -> payload_any(),
+      #empty -> a,
+      #pos(pb) -> if pa == pb then a else combine_payload_or(a, b),
+      _ -> combine_payload_or(a, b),
+    },
+    _ -> match rb { #any -> payload_any(), #empty -> a, _ -> combine_payload_or(a, b) },
+  }
+}
+
+/// Merges two non-trivial [PayloadExpr]s into a flattened `#and` node.
+///
+/// ## Params
+/// - [a]: Left payload formula.
+/// - [b]: Right payload formula.
+///
+/// ## Returns
+/// Combined `#and` [PayloadExpr].
+local combine_payload_and(a: PayloadExpr, b: PayloadExpr) -> PayloadExpr {
+  (nodes, ra, rb) = merge_payload_pools(a, b);
+  na = nodes[ra] else #outOfBounds -> #empty;
+  nb = nodes[rb] else #outOfBounds -> #empty;
+  children = match na {
+    #and(ca) -> match nb { #and(cb) -> ca.concat(cb), _ -> ca.push(rb) },
+    _ -> match nb { #and(cb) -> cb.push(ra), _ -> [ra, rb] },
+  };
+  idx = nodes.len;
+  PayloadExpr(nodes: nodes.push(#and(children)), root: idx)
+}
+
+/// Algebraic conjunction `a & b` flattening adjacent `#and` nodes.
+///
+/// ## Params
+/// - [a]: Left payload formula.
+/// - [b]: Right payload formula.
+///
+/// ## Returns
+/// Conjoined [PayloadExpr].
+payload_inter(a: PayloadExpr, b: PayloadExpr) -> PayloadExpr {
+  ra = payload_root_node(a);
+  rb = payload_root_node(b);
+  match ra {
+    #empty -> payload_empty(),
+    #any -> b,
+    #pos(pa) -> match rb {
+      #empty -> payload_empty(),
+      #any -> a,
+      #pos(pb) -> if pa == pb then a else combine_payload_and(a, b),
+      _ -> combine_payload_and(a, b),
+    },
+    _ -> match rb { #empty -> payload_empty(), #any -> a, _ -> combine_payload_and(a, b) },
+  }
+}
+
+/// Algebraic difference `a \ b` (`a & !b`).
+///
+/// ## Params
+/// - [a]: Positive payload formula.
+/// - [b]: Subtracted payload formula.
+///
+/// ## Returns
+/// Difference [PayloadExpr].
+payload_diff(a: PayloadExpr, b: PayloadExpr) -> PayloadExpr = payload_inter(a, payload_complement(b));
+
+/// Pushes `(xs[i], ys[i])` pairs onto [stack].
+///
+/// ## Params
+/// - [xs]: Left child indices.
+/// - [ys]: Right child indices (same length as [xs]).
+/// - [stack]: DFS worklist.
+///
+/// ## Returns
+/// Extended worklist.
+local push_zipped_pairs(xs: [int], ys: [int], stack: [(int, int)]) -> [(int, int)] = loop i {
+  while i < xs.len;
+  initial .acc = stack;
+  acc' = acc.push((xs[i] else #outOfBounds -> 0, ys[i] else #outOfBounds -> 0));
+}.acc;
+
+/// Iterative structural equality check between two [PayloadExpr] trees.
+///
+/// ## Params
+/// - [a]: Left payload formula.
+/// - [b]: Right payload formula.
+///
+/// ## Returns
+/// `true` iff [a] and [b] have identical syntax trees.
+payload_eq(a: PayloadExpr, b: PayloadExpr) -> bool {
+  empty_st: [(int, int)] = [];
+  loop {
+    initial stack = [(a.root, b.root)];
+    initial .eq = true;
+    while eq && stack.len > 0;
+    (rest, pair) = stack.pop() else #empty -> (empty_st, (0, 0));
+    (ia, ib) = pair;
+    na = a.nodes[ia] else #outOfBounds -> #empty;
+    nb = b.nodes[ib] else #outOfBounds -> #empty;
+    step = match na {
+      #empty -> match nb { #empty -> (rest, true), _ -> (rest, false) },
+      #any -> match nb { #any -> (rest, true), _ -> (rest, false) },
+      #pos(xa) -> match nb { #pos(xb) -> (rest, xa == xb), _ -> (rest, false) },
+      #not(ca) -> match nb { #not(cb) -> (rest.push((ca, cb)), true), _ -> (rest, false) },
+      #or(xs) -> match nb {
+        #or(ys) -> if xs.len == ys.len then (push_zipped_pairs(xs, ys, rest), true) else (rest, false),
+        _ -> (rest, false),
+      },
+      #and(xs) -> match nb {
+        #and(ys) -> if xs.len == ys.len then (push_zipped_pairs(xs, ys, rest), true) else (rest, false),
+        _ -> (rest, false),
+      },
+    };
+    (ns, nok) = step;
+    stack' = ns;
+    eq' = nok;
+  }.eq
+}

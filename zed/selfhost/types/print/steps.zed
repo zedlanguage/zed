@@ -1,0 +1,286 @@
+//! Iterative worklist step definitions and top-down node expansion helpers (`enter_node`,
+//! `enter_compound_node`, `enter_container_or_bool_node`) for canonical Zed type printing.
+//!
+//! Mirrors `BuildStep` and the `enter_*` helpers in `crates/zed-types/src/print.rs` in
+//! `SyntaxMode::DotAssign`.
+
+import domains.product.{IntDomain};
+
+import intern.interner.{StringInterner};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, TypeNode};
+
+import types.arena_repr.{nonneg_int_domain};
+
+import types.coll_rules.{is_finite_type};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.dnf.indices.{arena_mu_group_member, raw_ids, symbol_text};
+
+import types.print.tydoc_pool.{TyDocPool, tydoc_pool_text};
+
+import types.print_doc.{
+  DocPrec,
+  MorphPrintKind,
+  format_float_domain,
+  format_int_domain,
+  prec_atom,
+  sorted_record_fields_for_print,
+};
+
+import types.print_mu.{MuPrintCtx, choose_mu_binder_name, enter_mu_group};
+
+/// Explicit worklist operation executed by iterative type document construction.
+///
+/// ## Variants
+/// - [#enter]: Expand `TypeId` node into children or atomic leaf text.
+/// - [#finishAtomPayload]: Wrap payload doc in `#tag(<payload>)`.
+/// - [#finishTuple]: Group `n` element docs into `(T0, ...)` or `(T0,)`.
+/// - [#finishRecord]: Assemble sorted `(names, open)` structural record doc.
+/// - [#finishFn]: Assemble `(param_count, single_tuple)` function arrow doc.
+/// - [#finishArray]: Assemble `(has_len, len_dom)` array doc.
+/// - [#finishSet]: Wrap element doc in `Set(<elem>)`.
+/// - [#finishRange]: Wrap element doc in `Range(<elem>)` or `Range(<elem>)[finite]`.
+/// - [#finishMorphism]: Assemble morphism doc for [MorphPrintKind].
+/// - [#finishUnion]: Sort and join union children of parent `TypeId`.
+/// - [#finishInter]: Sort and join intersection children of parent `TypeId`.
+/// - [#finishNeg]: Prefix `!` with minimal parentheses.
+/// - [#finishDiff]: Assemble left-associative `lhs \ rhs` (`lhs_is_diff` flag).
+/// - [#finishMu]: Pop singleton `Mu` binder and emit `mu <binder>. <body>`.
+/// - [#finishMuGroup]: Pop mutual-SCC binders and emit `mu ... where { ... }`.
+type BuildStep = #enter(int)
+  | #finishAtomPayload(int)
+  | #finishTuple(int)
+  | #finishRecord(([int], bool))
+  | #finishFn((int, bool))
+  | #finishArray((bool, IntDomain))
+  | #finishSet
+  | #finishRange(bool)
+  | #finishMorphism(MorphPrintKind)
+  | #finishUnion(int)
+  | #finishInter(int)
+  | #finishNeg
+  | #finishDiff(bool)
+  | #finishMu(Utf8String)
+  | #finishMuGroup((Utf8String, [Utf8String]));
+
+/// Threaded state owned by the iterative [types.print.build.build_doc_iterative] worklist loop.
+///
+/// ## Fields
+/// - [work]: Pending [BuildStep] LIFO stack.
+/// - [pool]: Shared [TyDocPool] allocating document nodes in `$O(1)`/`$O(k)`.
+/// - [out]: Post-order stack of `(doc_id, prec)` results.
+/// - [mu_ctx]: Active recursive binder scope state ([MuPrintCtx]).
+struct BuildState { work: [BuildStep], pool: TyDocPool, out: [DocPrec], mu_ctx: MuPrintCtx }
+
+/// Pushes an atomic text node [text] with precedence [prec] onto [st].
+///
+/// ## Params
+/// - [st]: Running builder state.
+/// - [text]: Literal UTF-8 fragment.
+/// - [prec]: Operator precedence level in `0..=6`.
+///
+/// ## Returns
+/// Updated [BuildState].
+local push_text_doc(st: BuildState, text: Utf8String, prec: int) -> BuildState {
+  r = tydoc_pool_text(st.pool, text);
+  st with { pool = r.pool, out = st.out.push(DocPrec(doc: r.id, prec:)) }
+}
+
+/// Pushes `#enter(items[k])` onto [work] in reverse order so children pop left-to-right.
+///
+/// ## Params
+/// - [items]: Child `TypeId` slice.
+/// - [work]: Current worklist stack.
+///
+/// ## Returns
+/// Extended worklist stack.
+push_enter_rev(items: [int], work: [BuildStep]) -> [BuildStep] = loop i {
+  while i < items.len;
+  initial .acc = work;
+  acc' = acc.push(#enter(items[items.len - 1 - i] else #outOfBounds -> 0));
+}.acc;
+
+/// Expands one `#enter(id)` step on [st] (mutual-SCC check, leaves, `MuVar`, `Mu`, then delegating compound
+/// nodes to [enter_compound_node]).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [interner]: String interner.
+/// - [id]: `TypeId` to expand.
+/// - [st]: Current [BuildState] (with current step already popped).
+///
+/// ## Returns
+/// Updated [BuildState].
+enter_node(
+  arena: TypeArena,
+  interner: StringInterner,
+  id: int,
+  st: BuildState,
+) -> BuildState = match arena_mu_group_member(arena, id) {
+  #notFound -> match arena.nodes[id] {
+    #outOfBounds -> push_text_doc(st, "<invalid-type>", prec_atom()),
+    #never -> push_text_doc(st, "never", prec_atom()),
+    #any -> push_text_doc(st, "_", prec_atom()),
+    #unit -> push_text_doc(st, "()", prec_atom()),
+    #bool -> push_text_doc(st, "bool", prec_atom()),
+    #boolLit(b) -> push_text_doc(st, if b then "true" else "false", prec_atom()),
+    #int(dom) -> push_text_doc(st, format_int_domain(dom), prec_atom()),
+    #rat -> push_text_doc(st, "rat", prec_atom()),
+    #float(fd) -> {
+      (text, prec) = format_float_domain(fd);
+      push_text_doc(st, text, prec)
+    },
+    #utf8String -> push_text_doc(st, "Utf8String", prec_atom()),
+    #bytes -> push_text_doc(st, "Bytes", prec_atom()),
+    #anyAtom -> push_text_doc(st, "#_", prec_atom()),
+    #atom(sym) -> push_text_doc(st, "#" ++ symbol_text(interner, sym), prec_atom()),
+    #muVar(idx) -> {
+      pos = st.mu_ctx.binders.len - 1 - idx;
+      fallback = "'mu" ++ int_to_str(idx);
+      text = if idx < 0 || pos < 0 { fallback } else { st.mu_ctx.binders[pos] else #outOfBounds -> fallback };
+      push_text_doc(st, text, prec_atom())
+    },
+    #mu(opt_name, { raw: body }) -> {
+      has_name = match opt_name { #none -> false, _ -> true };
+      name = opt_name else #none -> 0;
+      chosen = choose_mu_binder_name(
+        interner,
+        has_name,
+        name,
+        st.mu_ctx.binders.len,
+        st.mu_ctx.active_binders,
+      );
+      ctx2 = st.mu_ctx with {
+        active_binders = st.mu_ctx.active_binders.set(chosen, true),
+        binders = st.mu_ctx.binders.push(chosen),
+      };
+      w2 = st.work.push(#finishMu(chosen)).push(#enter(body));
+      st with { work = w2, mu_ctx = ctx2 }
+    },
+    node -> enter_compound_node(arena, interner, id, node, st),
+  },
+  pair -> {
+    (gid, member_idx) = pair;
+    res = enter_mu_group(arena, interner, gid, member_idx, st.mu_ctx);
+    if res.ok {
+      w1 = st.work.push(#finishMuGroup((res.entry_name, res.peer_names)));
+      st with { work = push_enter_rev(res.bodies, w1), mu_ctx = res.ctx }
+    } else { st with { mu_ctx = res.ctx } }
+  },
+};
+
+/// Expands compound data nodes (`AtomPayload`, `Tuple`, `Record`, `Fn`), delegating container and Boolean
+/// nodes to [enter_container_or_bool_node].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [interner]: String interner.
+/// - [id]: Current `TypeId`.
+/// - [node]: Resolved [TypeNode] at [id].
+/// - [st]: Running [BuildState].
+///
+/// ## Returns
+/// Updated [BuildState].
+local enter_compound_node(
+  arena: TypeArena,
+  interner: StringInterner,
+  id: int,
+  node: TypeNode,
+  st: BuildState,
+) -> BuildState = match node {
+  #atomPayload(tag, { raw: payload }) -> {
+    if payload == arena.any.raw {
+      push_text_doc(st, "#" ++ symbol_text(interner, tag) ++ "(..)", prec_atom())
+    } else { st with { work = st.work.push(#finishAtomPayload(tag)).push(#enter(payload)) } }
+  },
+  #tuple(items_ids) -> {
+    items = raw_ids(items_ids);
+    st with { work = push_enter_rev(items, st.work.push(#finishTuple(items.len))) }
+  },
+  #record(rec) -> if rec.fields.len == 0 {
+    push_text_doc(st, if rec.open then "{..}" else "{}", prec_atom())
+  } else {
+    sorted = sorted_record_fields_for_print(rec, interner);
+    ei: [int] = [];
+    dummy_f = RecordField(name: 0, ty: TypeId(raw: 0));
+    // Extract sorted field `SymId`s and field value `TypeId`s in parallel.
+    names = loop i {
+      while i < sorted.len;
+      initial .acc = ei;
+      acc' = acc.push((sorted[i] else #outOfBounds -> dummy_f).name);
+    }.acc;
+    tys = loop i {
+      while i < sorted.len;
+      initial .acc = ei;
+      acc' = acc.push((sorted[i] else #outOfBounds -> dummy_f).ty.raw);
+    }.acc;
+    st with { work = push_enter_rev(tys, st.work.push(#finishRecord((names, rec.open)))) }
+  },
+  #fnTy(params_ids, { raw: ret }) -> {
+    params = raw_ids(params_ids);
+    first_id = params[0] else #outOfBounds -> -1;
+    single_tuple = params.len == 1 && match arena.nodes[first_id] { #tuple(_) -> true, _ -> false };
+    w1 = st.work.push(#finishFn((params.len, single_tuple))).push(#enter(ret));
+    st with { work = push_enter_rev(params, w1) }
+  },
+  _ -> enter_container_or_bool_node(arena, id, node, st),
+};
+
+/// Expands container (`Array`, `Set`, `Range`, `Morphism`) and Boolean (`Union`, `Inter`, `Neg`, `Diff`)
+/// nodes onto `st.work`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: Current `TypeId`.
+/// - [node]: Resolved [TypeNode] at [id].
+/// - [st]: Running [BuildState].
+///
+/// ## Returns
+/// Updated [BuildState].
+local enter_container_or_bool_node(
+  arena: TypeArena,
+  id: int,
+  node: TypeNode,
+  st: BuildState,
+) -> BuildState = match node {
+  #array({ raw: elem }, opt_len) -> {
+    has_len = match opt_len { #none -> false, _ -> true };
+    len_dom = opt_len else #none -> nonneg_int_domain();
+    st with { work = st.work.push(#finishArray((has_len, len_dom))).push(#enter(elem)) }
+  },
+  #set({ raw: elem }) -> { st with { work = st.work.push(#finishSet).push(#enter(elem)) } },
+  #range({ raw: elem }, finite) -> {
+    explicit_finite = finite && !is_finite_type(arena, elem);
+    st with { work = st.work.push(#finishRange(explicit_finite)).push(#enter(elem)) }
+  },
+  #morphism({ raw: guarantee }, { raw: permission }, { raw: val }, finite) -> {
+    if guarantee == arena.never.raw {
+      kind: MorphPrintKind = if finite then #map else #partial;
+      w2 = st.work.push(#finishMorphism(kind)).push(#enter(val)).push(#enter(permission));
+      st with { work = w2 }
+    } else {
+      w2 = st.work
+        .push(#finishMorphism(#twoBound))
+        .push(#enter(val))
+        .push(#enter(permission))
+        .push(#enter(guarantee));
+      st with { work = w2 }
+    }
+  },
+  #union(items_ids) -> {
+    items = raw_ids(items_ids);
+    st with { work = push_enter_rev(items, st.work.push(#finishUnion(id))) }
+  },
+  #inter(items_ids) -> {
+    items = raw_ids(items_ids);
+    st with { work = push_enter_rev(items, st.work.push(#finishInter(id))) }
+  },
+  #neg({ raw: inner }) -> { st with { work = st.work.push(#finishNeg).push(#enter(inner)) } },
+  #diff({ raw: lhs }, { raw: rhs }) -> {
+    lhs_is_diff = match arena.nodes[lhs] { #diff(_, _) -> true, _ -> false };
+    st with { work = st.work.push(#finishDiff(lhs_is_diff)).push(#enter(rhs)).push(#enter(lhs)) }
+  },
+  _ -> st,
+};

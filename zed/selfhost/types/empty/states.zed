@@ -1,0 +1,358 @@
+//! Shared worklist state structs and phase tags for iterative semantic emptiness solvers (`TupleWorkState`,
+//! `FnWorkState`, `FnDisjState`, `ArrayPartitionState`) plus typed optional wrappers.
+//!
+//! Mirrors the state structs of `crates/zed-types/src/empty.rs`, `crates/zed-types/src/empty_tuple.rs`,
+//! `crates/zed-types/src/empty_fn.rs`, `crates/zed-types/src/empty_fn_multi.rs` and
+//! `crates/zed-types/src/empty_coll.rs`, in an acyclic module layout.
+
+import domains.product.{IntDomain};
+
+import types.dnf.domain_parts.{int_domain_empty_fallback};
+
+/// Memoization key for completed emptiness and subtyping queries.
+///
+/// ## Variants
+/// - [#empty]: Completed emptiness verdict for `TypeId`.
+/// - [#subtype]: Completed subtyping verdict `(sub, sup)`.
+type MemoKey = #empty(int) | #subtype((int, int));
+
+/// Typed optional [MemoKey] wrapper avoiding unboxed-scalar/RC union mixing.
+///
+/// ## Fields
+/// - [has]: `true` when [key] carries an active memoization key.
+/// - [key]: Target [MemoKey] (meaningful when [has] is `true`).
+struct OptMemo { has: bool, key: MemoKey }
+
+/// Constructs an absent [OptMemo].
+///
+/// ## Returns
+/// [OptMemo] with `has: false`.
+opt_memo_none() -> OptMemo = OptMemo(has: false, key: #empty(0));
+
+/// Constructs a present [OptMemo] wrapping [key].
+///
+/// ## Params
+/// - [key]: Memoization key to wrap.
+///
+/// ## Returns
+/// [OptMemo] with `has: true`.
+opt_memo_some(key: MemoKey) -> OptMemo = OptMemo(has: true, key:);
+
+/// Typed optional arbitrary-precision integer wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: Integer value (meaningful when [has] is `true`).
+struct OptionalBound { has: bool, val: int }
+
+/// Constructs an absent [OptionalBound].
+///
+/// ## Returns
+/// [OptionalBound] with `has: false`.
+opt_int_none() -> OptionalBound = OptionalBound(has: false, val: 0);
+
+/// Constructs a present [OptionalBound] wrapping [val].
+///
+/// ## Params
+/// - [val]: Integer value to wrap.
+///
+/// ## Returns
+/// [OptionalBound] with `has: true`.
+opt_int_some(val: int) -> OptionalBound = OptionalBound(has: true, val:);
+
+/// Typed optional [IntDomain] wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: Integer domain (meaningful when [has] is `true`).
+struct OptIntDomain { has: bool, val: IntDomain }
+
+/// Constructs an absent [OptIntDomain].
+///
+/// ## Returns
+/// [OptIntDomain] with `has: false`.
+opt_dom_none() -> OptIntDomain = OptIntDomain(has: false, val: int_domain_empty_fallback());
+
+/// Constructs a present [OptIntDomain] wrapping [val].
+///
+/// ## Params
+/// - [val]: Integer domain to wrap.
+///
+/// ## Returns
+/// [OptIntDomain] with `has: true`.
+opt_dom_some(val: IntDomain) -> OptIntDomain = OptIntDomain(has: true, val:);
+
+/// Narrowed positive tuple coordinate `$(\bigcap \text{pos}) \setminus (\bigcup \text{neg})$` held without
+/// mutating `TypeArena`.
+///
+/// ## Fields
+/// - [pos]: Intersected positive `TypeId`s on this coordinate.
+/// - [neg]: Subtracted negative `TypeId`s on this coordinate.
+struct CoordSpec { pos: [int], neg: [int] }
+
+/// Constructs a [CoordSpec] from positive and negative `TypeId` lists.
+///
+/// ## Params
+/// - [pos]: Positive `TypeId` conjuncts.
+/// - [neg]: Negative `TypeId` disjuncts.
+///
+/// ## Returns
+/// Constructed [CoordSpec].
+coord_spec_new(pos: [int], neg: [int]) -> CoordSpec = CoordSpec(pos:, neg:);
+
+/// Constructs a fallback empty [CoordSpec].
+///
+/// ## Returns
+/// [CoordSpec] with empty `pos` and `neg`.
+coord_spec_empty() -> CoordSpec {
+  ei: [int] = [];
+  CoordSpec(pos: ei, neg: ei)
+}
+
+/// Negative tuple box whose `r`-th coordinate is a union of `TypeId`s (allowing exact coordinate factoring
+/// without arena mutation).
+///
+/// ## Fields
+/// - [coords]: Per-coordinate `TypeId` union lists of length `arity`.
+struct NegBox { coords: [[int]] }
+
+/// Constructs a [NegBox] from coordinate union lists.
+///
+/// ## Params
+/// - [coords]: Array of per-coordinate `TypeId` unions.
+///
+/// ## Returns
+/// Constructed [NegBox].
+neg_box_new(coords: [[int]]) -> NegBox = NegBox(coords:);
+
+/// Constructs a fallback empty [NegBox].
+///
+/// ## Returns
+/// [NegBox] with zero coordinates.
+neg_box_empty() -> NegBox {
+  ec: [[int]] = [];
+  NegBox(coords: ec)
+}
+
+/// Classification sweep state inside one round of [TupleWorkState].
+///
+/// ## Fields
+/// - [box_idx]: Current negative box index being classified.
+/// - [coord_idx]: Current coordinate index inside `boxes[box_idx]`.
+/// - [splits]: Coordinates where `boxes[box_idx]` neither covers nor is disjoint.
+/// - [next_boxes]: Boxes surviving with `>= 2` splitting coordinates.
+/// - [unit_negs]: Batched unit-propagation negatives per coordinate.
+/// - [unit_applied]: `true` if any box had exactly `1` splitting coordinate.
+struct ClassifyCtx {
+  box_idx: int,
+  coord_idx: int,
+  splits: [int],
+  next_boxes: [NegBox],
+  unit_negs: [[int]],
+  unit_applied: bool,
+}
+
+/// Phase state machine for [TupleWorkState].
+///
+/// ## Variants
+/// - [#start]: Initial factoring and arity-0 check.
+/// - [#checkCoordEmpty]: Checking whether coordinate `coord_idx` is empty.
+/// - [#classifyStart]: Starting a new box-classification round.
+/// - [#classifyAwaitCover]: Awaiting `coord_covers_goal` boolean result.
+/// - [#classifyAwaitDisjoint]: Awaiting `coord_disjoint_goal` boolean result.
+/// - [#checkProjection]: Checking coordinate projection cover before refusal.
+type TuplePhase = #start
+  | #checkCoordEmpty(int)
+  | #classifyStart
+  | #classifyAwaitCover(ClassifyCtx)
+  | #classifyAwaitDisjoint(ClassifyCtx)
+  | #checkProjection(int);
+
+/// Explicit state machine deciding `$(T_0, \dots, T_{k-1}) \setminus (\bigcup_j B_j) = \emptyset$`.
+///
+/// ## Fields
+/// - [arity]: Tuple arity `$k$`.
+/// - [coords]: Narrowed positive coordinate specs of length [arity].
+/// - [boxes]: Remaining factored negative boxes.
+/// - [phase]: Current iterative [TuplePhase].
+struct TupleWorkState { arity: int, coords: [CoordSpec], boxes: [NegBox], phase: TuplePhase }
+
+/// Constructs a [TupleWorkState] starting in `#start` phase.
+///
+/// ## Params
+/// - [arity]: Tuple/parameter arity.
+/// - [coords]: Positive coordinate specs.
+/// - [boxes]: Negative boxes to subtract.
+///
+/// ## Returns
+/// Initial [TupleWorkState].
+tuple_work_new_for_params(
+  arity: int,
+  coords: [CoordSpec],
+  boxes: [NegBox],
+) -> TupleWorkState = TupleWorkState(arity:, coords:, boxes:, phase: #start);
+
+/// Function arrow signature `(params) -> ret` extracted from a `TypeNode::Fn`.
+///
+/// ## Fields
+/// - [params]: Parameter `TypeId` array.
+/// - [ret]: Return `TypeId`.
+struct ArrowSig { params: [int], ret: int }
+
+/// Constructs an [ArrowSig].
+///
+/// ## Params
+/// - [params]: Parameter `TypeId`s.
+/// - [ret]: Return `TypeId`.
+///
+/// ## Returns
+/// Constructed [ArrowSig].
+arrow_sig_new(params: [int], ret: int) -> ArrowSig = ArrowSig(params:, ret:);
+
+/// Constructs a fallback empty [ArrowSig].
+///
+/// ## Returns
+/// [ArrowSig] with empty `params` and `ret: 0`.
+arrow_sig_empty() -> ArrowSig {
+  ei: [int] = [];
+  ArrowSig(params: ei, ret: 0)
+}
+
+/// Sub-phase for checking one negative arrow against an overloaded positive arrow intersection inside
+/// [FnWorkState].
+///
+/// ## Variants
+/// - [#start]: Begin checking negative arrow domain emptiness.
+/// - [#awaitDomainEmpty]: Received result of `params_empty_goal`.
+/// - [#awaitDomainCover]: Received result of `params_covered_by_union`.
+/// - [#findActive]: Collecting positive arrows overlapping negative domain `(pos_idx, active)`.
+/// - [#checkAllRet]: Checking `ret_i <: neg_ret` for each active arrow `(active, idx)`.
+/// - [#checkDisjoint]: Checking pairwise disjointness among active arrows `(active, a, b)`.
+/// - [#checkFullOverlap]: Checking `neg_dom <: pos_dom_i` for active arrows `(active, idx)`.
+/// - [#awaitInterRet]: Awaiting final intersection codomain check.
+type NegArrowStep = #start
+  | #awaitDomainEmpty
+  | #awaitDomainCover
+  | #findActive((int, [int]))
+  | #checkAllRet(([int], int))
+  | #checkDisjoint(([int], int, int))
+  | #checkFullOverlap(([int], int))
+  | #awaitInterRet;
+
+/// Top-level phase for overloaded positive arrow intersection solver [FnWorkState].
+///
+/// ## Variants
+/// - [#checkPairConflict]: Checking pairwise domain/return conflict `(i, j, awaiting_dom)`.
+/// - [#awaitAllRetEmpty]: Awaiting joint return intersection emptiness (`p >= 3`).
+/// - [#awaitAllDomDisjoint]: Awaiting joint domain overlap check (`p >= 3`).
+/// - [#checkNegArrow]: Testing negative arrow `neg_idx` at `step`.
+type FnPhase = #checkPairConflict((int, int, bool))
+  | #awaitAllRetEmpty
+  | #awaitAllDomDisjoint
+  | #checkNegArrow((int, NegArrowStep));
+
+/// Explicit state machine for overloaded positive arrow intersections (`p >= 2`) subtracted by negative
+/// arrows [neg_arrows].
+///
+/// ## Fields
+/// - [pos_arrows]: Intersected equal-arity positive arrows.
+/// - [neg_arrows]: Equal-arity negative arrows.
+/// - [has_overlap]: `true` if any pair of positive arrow domains overlapped.
+/// - [unresolved_multi_overlap]: `true` if `p >= 4` multi-way overlap remained undecided.
+/// - [phase]: Current [FnPhase].
+struct FnWorkState {
+  pos_arrows: [ArrowSig],
+  neg_arrows: [ArrowSig],
+  has_overlap: bool,
+  unresolved_multi_overlap: bool,
+  phase: FnPhase,
+}
+
+/// Constructs an initial [FnWorkState] for overloaded positive arrows.
+///
+/// ## Params
+/// - [pos_arrows]: Positive arrows (`len >= 2`).
+/// - [neg_arrows]: Equal-arity negative arrows.
+///
+/// ## Returns
+/// [FnWorkState] starting at `#checkPairConflict((0, 1, false))`.
+fn_work_new(pos_arrows: [ArrowSig], neg_arrows: [ArrowSig]) -> FnWorkState = FnWorkState(
+  pos_arrows:,
+  neg_arrows:,
+  has_overlap: false,
+  unresolved_multi_overlap: false,
+  phase: #checkPairConflict((0, 1, false)),
+);
+
+/// Phase state machine for flat-union arrow emptiness solver [FnDisjState].
+///
+/// ## Variants
+/// - [#startPos]: Begin checking `pos_arrows[pos_idx]`.
+/// - [#awaitFastRet]: Awaiting `Subtype(ret, r2)` for matching-params negative `fast_idx`.
+/// - [#awaitSelfEmpty]: Awaiting `arrow_self_empty_goal` for `pos_arrows[pos_idx]`.
+/// - [#awaitFallbackNeg]: Awaiting general `arrow_sub_goal` for negative `neg_idx`.
+type FnDisjPhase = #startPos | #awaitFastRet(int) | #awaitSelfEmpty | #awaitFallbackNeg(int);
+
+/// Iterative `$O(N + M)` state machine checking
+/// `$(\bigcup \text{pos\_arrows}) \setminus (\bigcup \text{neg\_arrows}) = \emptyset$` while sharing
+/// `neg_by_arity` and `neg_by_params` once across all positive arrows.
+///
+/// ## Fields
+/// - [pos_arrows]: Filtered positive arrow `TypeId`s.
+/// - [neg_by_arity]: Negative arrow `TypeId`s bucketed by parameter arity.
+/// - [neg_by_params]: Negative return `TypeId`s indexed by exact parameter slice.
+/// - [pos_idx]: Current index in [pos_arrows].
+/// - [phase]: Current [FnDisjPhase].
+struct FnDisjState {
+  pos_arrows: [int],
+  neg_by_arity: Map(int, [int]),
+  neg_by_params: Map([int], [int]),
+  pos_idx: int,
+  phase: FnDisjPhase,
+}
+
+/// Candidate negative array or callable `(elem_or_ret, len_domain)` for length-partition checks.
+///
+/// ## Fields
+/// - [elem]: Negative element (or callable return) `TypeId`.
+/// - [len]: Covered non-negative length [IntDomain].
+struct ArrayCand { elem: int, len: IntDomain }
+
+/// Constructs an [ArrayCand].
+///
+/// ## Params
+/// - [elem]: Negative element `TypeId`.
+/// - [len]: Length domain.
+///
+/// ## Returns
+/// Constructed [ArrayCand].
+array_cand_new(elem: int, len: IntDomain) -> ArrayCand = ArrayCand(elem:, len:);
+
+/// Constructs a fallback empty [ArrayCand].
+///
+/// ## Returns
+/// Fallback [ArrayCand].
+array_cand_empty() -> ArrayCand = ArrayCand(elem: 0, len: int_domain_empty_fallback());
+
+/// Iterative worklist state for filtered array length-partition cover checks across overlapping negative
+/// arrays and unary functions (`len >= 2`).
+///
+/// ## Fields
+/// - [all_pos_elems]: Positive element and callable-return `TypeId` conjuncts.
+/// - [pos_len_ge2]: Positive array length domain clipped to `>= 2`.
+/// - [min_k]: Minimum positive length `>= 2` (pigeonhole threshold).
+/// - [candidates]: Remaining partial-length negative `(elem, len)` candidates.
+/// - [pending_len]: Length domain of candidate currently awaiting element-cover check.
+/// - [covered_lens]: Length domains of candidates whose element type covered `all_pos_elems`.
+/// - [partial_neg_count]: Count of overlapping negatives failing element cover.
+/// - [needs_conservative_if_uncovered]: `true` when uncovered fallback must be conservative.
+struct ArrayPartitionState {
+  all_pos_elems: [int],
+  pos_len_ge2: IntDomain,
+  min_k: int,
+  candidates: [ArrayCand],
+  pending_len: OptIntDomain,
+  covered_lens: [IntDomain],
+  partial_neg_count: int,
+  needs_conservative_if_uncovered: bool,
+}

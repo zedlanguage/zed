@@ -1,0 +1,310 @@
+//! Differential fixtures for the collection, recursive-type, subtype and document interfaces.
+//!
+//! Mirrors `crates/zed-types/src/mu.rs` and the public collection and printer queries.
+import intern.interner.{StringInterner};
+
+import types.arena_ctors.{arena_tuple};
+
+import types.arena_intern.{arena_new};
+
+import types.arena_node.{MuGroupEq, TypeArena, TypeId};
+
+import types.coll.key_valid.{KeyValidity, is_valid_key_type, is_valid_key_type_declared_fields};
+
+import types.coll_rules.{arena_range, is_finite_collection, is_finite_iterable};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.dnf.indices.{ArenaTyRes};
+
+import types.empty.{BoolRes};
+
+import types.error.{TypeRefusal, mu_error_display, refusal_compound_dnf_cross_product};
+
+import types.float_domain.{float_kind_name};
+
+import types.mu.{
+  arena_mu_group_len,
+  arena_unfold_mu,
+  arena_unfold_head,
+  mu_var,
+  mu_validate,
+  mu_validate_group,
+  mu_validate_regular_def,
+  mu_validate_regular_group,
+  mu_is_contractive,
+  mu_has_free_var,
+  mu_shift_vars,
+  mu_substitute_var,
+  mu_has_negative_recursive_occurrence,
+  mu_is_fold_eligible,
+  mu_compute_meta,
+  mu_compute_carriers_and_full,
+  mu_compute_carriers_with_vars,
+  mu_push_all_children,
+};
+
+import types.mu.analysis_scc.{has_growing_cycle};
+
+import types.mu.group_carriers.{ResolvedVarMasks};
+
+import types.mu_analysis.{RecursiveApp, RecursiveParamDef, MuValidateRes};
+
+import types.print.{arena_format_type, arena_ty_doc, format_type_diff};
+
+import types.print_doc.{format_type_refusal, type_diff_doc_summary};
+
+import types.print_tydoc.{
+  tydoc_text,
+  tydoc_paren,
+  tydoc_group,
+  tydoc_seq,
+  tydoc_clone,
+  tydoc_eq,
+  tydoc_rendered_len,
+  tydoc_render_into,
+  tydoc_is_empty,
+};
+
+import types.subtype.{
+  arena_try_is_empty,
+  arena_try_is_subtype,
+  arena_try_is_equiv,
+  arena_try_is_disjoint,
+  arena_is_subtype,
+  checker_new,
+  checker_is_empty,
+};
+
+import types.union_witness.{find_witness, find_witnesses, format_witness};
+
+import types.union.witness_data.{witness_leaf};
+
+import types.dnf.{dnf_empty, dnf_union};
+
+import types.dnf.payload_expr.{payload_any, payload_eq, payload_pos, payload_union};
+
+import types.dnf.scalar_float.{float_set_empty, float_set_full, float_set_union};
+
+import types.dnf_eval.{normalize_dnf};
+
+import types.empty.{engine_is_dnf_empty, empty_engine_new};
+
+import types.union.pat.{pat_arena_new, pat_alloc, pat_get};
+
+import types.union_tracker.{tracker_empty, tracker_fast_scalar_carrier, tracker_new};
+
+import types.union.witness_data.{witness_root_node};
+
+/// Encodes an observable boolean.
+bit(b: bool) -> Utf8String = if b then "1" else "0";
+
+/// Preserves refusal and both success values.
+local result_bit(r: BoolRes) -> Utf8String = match r {
+  #ok(b) -> bit(b),
+  #refusal(e) -> format_type_refusal(e),
+};
+
+/// Preserves the complete key verdict, including the NaN carrier.
+local key_label(k: KeyValidity) -> Utf8String = match k {
+  #valid -> "valid",
+  #containsFunction -> "function",
+  #mayContainNan(f) -> float_kind_name(f),
+};
+
+/// Compares both key policies and deep versus container-level finiteness.
+collection_row(a: TypeArena, id: int) -> Utf8String {
+  keys = key_label(is_valid_key_type(a, id)) ++ "/" ++ key_label(is_valid_key_type_declared_fields(a, id));
+  keys ++ "|" ++ bit(is_finite_collection(a, id)) ++ bit(is_finite_iterable(a, id))
+}
+
+/// Compares the single witness and the ordered, bounded witness sequence.
+witness_row(a: TypeArena, it: StringInterner, id: int) -> Utf8String {
+  first = match find_witness(a, it, id) {
+    #refusal(e) -> format_type_refusal(e),
+    #ok(w) -> if w.has then format_witness(w.arena, it, w.witness) else "-",
+  };
+  witnesses = match find_witnesses(a, it, id, 3) {
+    #refusal(e) -> format_type_refusal(e),
+    #ok(w) -> loop i {
+      while i < w.witnesses.len;
+      initial .s = "";
+      v = w.witnesses[i] else #outOfBounds -> witness_leaf(#unit);
+      s' = s ++ format_witness(w.arena, it, v) ++ ";";
+    }.s,
+  };
+  first ++ "|" ++ witnesses
+}
+
+/// Exercises all arena subtype queries plus checker emptiness.
+subtype_row(a: TypeArena, id: int, other: int) -> Utf8String {
+  checked = match checker_is_empty(checker_new(a), id) {
+    #ok(o) -> bit(o.ans),
+    #refusal(e) -> format_type_refusal(e),
+  };
+  result_bit(arena_try_is_subtype(a, id, other))
+    ++ result_bit(arena_try_is_empty(a, id))
+    ++ result_bit(arena_try_is_equiv(a, id, other))
+    ++ result_bit(arena_try_is_disjoint(a, id, other))
+    ++ bit(arena_is_subtype(a, id, other))
+    ++ checked
+}
+
+/// Formats a structured diff and round-trips the arena document through the document operations.
+print_row(a: TypeArena, it: StringInterner, id: int, other: int) -> Utf8String {
+  d = arena_ty_doc(a, id, it);
+  rich = tydoc_group("[", ",", "]", [tydoc_paren(d), tydoc_seq([tydoc_text("λ"), d])]);
+  copied = tydoc_clone(rich);
+  diff = format_type_diff(a, it, other, id);
+  type_diff_doc_summary(diff)
+    ++ "|"
+    ++ arena_format_type(a, id, it)
+    ++ "|"
+    ++ bit(tydoc_eq(rich, copied))
+    ++ bit(tydoc_is_empty(copied))
+    ++ "|"
+    ++ int_to_str(tydoc_rendered_len(copied))
+    ++ tydoc_render_into(copied, ":")
+}
+
+/// Formats structural and nested-domain refusal kinds with their attached reason and hint.
+refusals() -> Utf8String = format_type_refusal(refusal_compound_dnf_cross_product("split"))
+  ++ "|"
+  ++ format_type_refusal(
+    TypeRefusal(kind: #domain(#modulusOverflow), reason: "limit", repair_hint: "reduce"),
+  );
+
+/// Encodes both the error discriminant and the diagnostic detail.
+local validation(r: MuValidateRes) -> Utf8String = match r { #ok -> "ok", #err(e) -> mu_error_display(e) };
+
+/// Builds a unary recursion edge to another definition.
+local equation(target: int, arg: int) -> RecursiveParamDef = RecursiveParamDef(
+  has_name: false,
+  name: 0,
+  param_count: 1,
+  apps: [RecursiveApp(target:, args: [arg])],
+);
+
+/// Compares growing and neutral edges on self cycles, mutual cycles and an acyclic chain.
+regular(grows: bool) -> Utf8String {
+  v = mu_var(arena_new(), 0);
+  pair = arena_tuple(v.arena, [TypeId(raw: v.id), TypeId(raw: v.id)]);
+  arg = if grows then pair.id.raw else v.id;
+  end = RecursiveParamDef(has_name: false, name: 0, param_count: 1, apps: []);
+  validation(mu_validate_regular_def(pair.arena, equation(0, arg)))
+    ++ "|"
+    ++ validation(mu_validate_regular_group(pair.arena, [equation(1, arg), equation(0, v.id)]))
+    ++ "|"
+    ++ validation(mu_validate_regular_group(pair.arena, [equation(1, arg), end]))
+    ++ "|"
+    ++ bit(has_growing_cycle([[(1, grows)], [(0, false)]]))
+    ++ bit(has_growing_cycle([[(1, grows)], []]))
+}
+
+/// Reports the canonical handle or full refusal from a recursive rewrite.
+local rewritten(r: ArenaTyRes) -> Utf8String = match r {
+  #refusal(e) -> format_type_refusal(e),
+  v -> int_to_str(v.id),
+};
+
+/// Compares metadata, child order, validation, free variables and capture-avoiding rewrites.
+mu_details(a: TypeArena, list: int) -> Utf8String {
+  v = mu_var(a, 0);
+  vs = [TypeId(raw: v.id), a.int_ty];
+  p = arena_tuple(v.arena, vs);
+  meta = mu_compute_meta(p.arena, #tuple(vs));
+  children = mu_push_all_children(#tuple(vs), 2, []);
+  order = loop i {
+    while i < children.len;
+    initial .s = "";
+    (id, depth) = children[i] else #outOfBounds -> (-1, -1);
+    s' = s ++ int_to_str(id) ++ "@" ++ int_to_str(depth) ++ ",";
+  }.s;
+  (c, f) = mu_compute_carriers_and_full(a, list);
+  masks = [ResolvedVarMasks(has: true, carriers: c, full: f)];
+  (vc, vf) = mu_compute_carriers_with_vars(p.arena, v.id, masks);
+  validation(mu_validate(p.arena, v.id))
+    ++ "|"
+    ++ validation(mu_validate(p.arena, p.id.raw))
+    ++ "|"
+    ++ validation(mu_validate_group(p.arena, [MuGroupEq(name: #none, body: p.id)]))
+    ++ "|"
+    ++ bit(mu_is_contractive(p.arena, v.id))
+    ++ bit(mu_is_contractive(p.arena, p.id.raw))
+    ++ bit(mu_has_free_var(p.arena, p.id.raw, 0))
+    ++ bit(mu_has_free_var(p.arena, p.id.raw, 1))
+    ++ bit(mu_has_negative_recursive_occurrence(a, list))
+    ++ bit(mu_is_fold_eligible(a, list))
+    ++ "|"
+    ++ int_to_str(meta.free_depth)
+    ++ bit(meta.contains_mu)
+    ++ bit(meta.has_raw_mu)
+    ++ "|"
+    ++ order
+    ++ "|"
+    ++ int_to_str(c)
+    ++ ","
+    ++ int_to_str(f)
+    ++ "|"
+    ++ int_to_str(vc)
+    ++ ","
+    ++ int_to_str(vf)
+    ++ "|"
+    ++ rewritten(mu_shift_vars(p.arena, p.id.raw, 1, 0))
+    ++ "|"
+    ++ rewritten(mu_substitute_var(p.arena, p.id.raw, 0, a.bool_ty.raw))
+    ++ "|"
+    ++ rewritten(arena_unfold_mu(a, list))
+    ++ "|"
+    ++ rewritten(arena_unfold_head(a, list))
+}
+
+/// Returns the recursive group length or a missing-group marker.
+group_len(a: TypeArena, group: int) -> Utf8String = match arena_mu_group_len(a, group) {
+  #notFound -> "-",
+  n -> int_to_str(n),
+};
+
+/// Observes the scalar carrier, both payload comparisons and normalized-union emptiness.
+solver_helpers(a: TypeArena, id: int) -> Utf8String {
+  d = match normalize_dnf(a, id) {
+    #refusal(r) -> format_type_refusal(r),
+    #ok(n) -> match engine_is_dnf_empty(empty_engine_new(a), dnf_union(dnf_empty(), n)) {
+      #ok(e) -> bit(e.ans),
+      #refusal(r) -> format_type_refusal(r),
+    },
+  };
+  floats = float_set_union(float_set_empty(), float_set_full(#f64));
+  payload = payload_union(payload_pos(id), payload_pos(a.bool_ty.raw));
+  tr = match tracker_new(a, id) {
+    #refusal(r) -> format_type_refusal(r),
+    #ok(x) -> int_to_str(tracker_fast_scalar_carrier(x)),
+  };
+  pat = pat_alloc(pat_arena_new(), #exact(id));
+  actual = match pat_get(pat.pats, pat.idx) { #exact(v) -> v, _ -> -1 };
+  range = arena_range(a, id);
+  descriptor = match range.arena.nodes[range.id] {
+    #range(elem, finite) -> int_to_str(elem.raw) ++ ":" ++ bit(finite),
+    _ -> "invalid range",
+  };
+  w = match witness_root_node(witness_leaf(#int(id))) { #int(n) -> n, _ -> -1 };
+  d
+    ++ "|"
+    ++ bit(payload_eq(payload, payload))
+    ++ bit(payload_eq(payload, payload_any()))
+    ++ "|"
+    ++ int_to_str(floats.ranges.len)
+    ++ bit(floats.may_nan)
+    ++ "|"
+    ++ int_to_str(tracker_fast_scalar_carrier(tracker_empty(a)))
+    ++ ","
+    ++ tr
+    ++ "|"
+    ++ int_to_str(pat.idx)
+    ++ ":"
+    ++ int_to_str(actual)
+    ++ "|"
+    ++ int_to_str(w)
+    ++ "|"
+    ++ descriptor
+}

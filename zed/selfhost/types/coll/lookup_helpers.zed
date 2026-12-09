@@ -1,0 +1,308 @@
+//! Leaf collection lookup classification (`Array`, `Bytes`, `Morphism`), array length-narrowing under
+//! negations, and contiguous integer-interval checks.
+//!
+//! Mirrors the leaf classifiers and helper predicates of `crates/zed-types/src/coll_lookup.rs`
+//! (`design/04-01 §3.1`).
+
+import domains.congruence.{cong_is_top};
+
+import domains.interval.{iv_at_least, iv_closed, iv_from_i64, iv_hi, iv_is_empty, iv_lo, iv_width};
+
+import domains.product.{IntDomain, idom_contains};
+
+import types.arena_ctors.{arena_int_interval};
+
+import types.arena_node.{TypeArena};
+
+import types.arena_repr.{clip_int_domain_ge, nonneg_int_domain};
+
+import types.carrier.{carrier_mask};
+
+import types.coll.key_valid.{LookupOutcome, MissAtomKind};
+
+import types.dnf.{dnf_active_carriers};
+
+import types.dnf.domain_parts.{domain_has_members, domain_members};
+
+import types.dnf.indices.{raw_result};
+
+import types.dnf_eval.{normalize_dnf};
+
+import types.empty.{BoolRes};
+
+import types.subtype.{is_disjoint, is_equiv, is_subtype};
+
+/// Updated [TypeArena] paired with a static [LookupOutcome].
+///
+/// ## Fields
+/// - [arena]: Updated type arena (after any head unfolding or helper interval interning).
+/// - [outcome]: Static lookup classification under Zed's miss-atom law.
+struct LookupOut { arena: TypeArena, outcome: LookupOutcome }
+
+/// Optional accumulated [MissAtomKind] across union or intersection arms.
+///
+/// ## Variants
+/// - [#none]: No fallible or miss arm has contributed a miss atom yet.
+/// - [#some]: Accumulated [MissAtomKind].
+type OptMissKind = #none | #some(MissAtomKind);
+
+/// Optional narrowed `(elem_ty, narrowed_len_domain)` array representation.
+///
+/// ## Variants
+/// - [#none]: Receiver is not an array or no negation tightened its minimum length.
+/// - [#some]: Narrowed `(elem_ty, len_domain)` pair.
+type OptNarrowArray = #none | #some((int, IntDomain));
+
+/// Extracts the boolean value from a fallible [BoolRes], defaulting to [fallback] on refusal.
+///
+/// ## Params
+/// - [res]: Semantic query result (`#ok(bool)` or `#refusal(TypeRefusal)`).
+/// - [fallback]: Conservative default when [res] is `#refusal`.
+///
+/// ## Returns
+/// Extracted boolean or [fallback].
+bool_res_or(res: BoolRes, fallback: bool) -> bool = match res { #ok(b) -> b, #refusal(_) -> fallback };
+
+/// Combines two miss-atom kinds: matching kinds are preserved, mixed kinds widen to `#notFound`.
+///
+/// ## Params
+/// - [acc]: Accumulated [OptMissKind].
+/// - [next]: Incoming [MissAtomKind].
+///
+/// ## Returns
+/// Merged `#some(MissAtomKind)`.
+merge_miss_kind(acc: OptMissKind, next: MissAtomKind) -> OptMissKind = match acc {
+  #none -> #some(next),
+  #some(prev) -> match (prev, next) {
+    (#outOfBounds, #outOfBounds) -> #some(#outOfBounds),
+    (#notFound, #notFound) -> #some(#notFound),
+    _ -> #some(#notFound),
+  },
+};
+
+/// Returns `true` iff [ty] denotes a single contiguous integer interval (no holes or congruences).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Key domain `TypeId`.
+///
+/// ## Returns
+/// `true` iff [ty] is a single contiguous integer span (`#outOfBounds` law criterion).
+is_contiguous_int_interval_type(arena: TypeArena, ty: int) -> bool = match arena.nodes[ty] {
+  #int(dom) -> if domain_has_members(dom) {
+    // Finite set is contiguous iff its enclosing interval width equals its element count.
+    match iv_width(dom.interval) { #none -> false, w -> w == domain_members(dom).len }
+  } else { cong_is_top(dom.congruence) },
+  #union(_) -> is_contiguous_bool_int_type(arena, ty),
+  #inter(_) -> is_contiguous_bool_int_type(arena, ty),
+  #diff(_, _) -> is_contiguous_bool_int_type(arena, ty),
+  _ -> false,
+};
+
+/// Helper checking whether a Boolean compound type normalizes to a single pure integer span.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: `Union`, `Inter`, or `Diff` `TypeId`.
+///
+/// ## Returns
+/// `true` iff DNF normalization yields only the `int` carrier with exactly one pure span.
+local is_contiguous_bool_int_type(arena: TypeArena, ty: int) -> bool = match normalize_dnf(arena, ty) {
+  #refusal(_) -> false,
+  #ok(dnf) -> if dnf_active_carriers(dnf) != carrier_mask(#int).bits { false } else {
+    match dnf.int_set { #pure(spans) -> spans.len == 1, #general(_) -> false }
+  },
+};
+
+/// Returns the default miss-atom kind for an `AlwaysMiss` union arm [recv], or `#none`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [recv]: Receiver arm `TypeId`.
+///
+/// ## Returns
+/// `#some(#outOfBounds)`, `#some(#notFound)`, or `#none`.
+default_miss_kind(arena: TypeArena, recv: int) -> OptMissKind = match arena.nodes[recv] {
+  #array(_, _) -> #some(#outOfBounds),
+  #bytes -> #some(#outOfBounds),
+  #range(_, _) -> #some(#outOfBounds),
+  #morphism({ raw: guarantee }, { raw: permission }, _, _) -> {
+    exact_iv = bool_res_or(is_equiv(arena, guarantee, permission), false)
+      && is_contiguous_int_interval_type(arena, guarantee);
+    if exact_iv then #some(#outOfBounds) else #some(#notFound)
+  },
+  #set(_) -> #some(#notFound),
+  #record(_) -> #some(#notFound),
+  _ -> #none,
+};
+
+/// Length domain after one negation step, and whether it changed.
+///
+/// ## Fields
+/// - [len]: Current length domain.
+/// - [changed]: `true` when the step raised the lower bound.
+struct LenStep { len: IntDomain, changed: bool }
+
+/// Applies one negated array type [neg] to the length domain [cur_len].
+///
+/// When `elem <: neg_elem` and the length set of [neg] contains the current lower bound `lo`, that length is
+/// excluded and the bound becomes `lo + 1`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [elem]: Element type of the receiver.
+/// - [cur_len]: Current length domain.
+/// - [neg]: Negated operand `TypeId`.
+///
+/// ## Returns
+/// [LenStep] with the new domain, or [cur_len] unchanged.
+local tighten_len(arena: TypeArena, elem: int, cur_len: IntDomain, neg: int) -> LenStep {
+  same = LenStep(len: cur_len, changed: false);
+  match arena.nodes[neg] {
+    #array({ raw: neg_elem }, opt_len) -> {
+      neg_has_len = match opt_len { #none -> false, _ -> true };
+      neg_len = opt_len else #none -> nonneg_int_domain();
+      if neg_has_len
+        && bool_res_or(is_subtype(arena, elem, neg_elem), false)
+        && !iv_is_empty(cur_len.interval) {
+        match iv_lo(cur_len.interval) else #none -> #posInf {
+          #finite(lo) -> if idom_contains(neg_len, lo) {
+            match clip_int_domain_ge(cur_len, lo + 1) {
+              #none -> same,
+              next_len -> LenStep(len: next_len, changed: true),
+            }
+          } else { same },
+          _ -> same,
+        }
+      } else { same }
+    },
+    _ -> same,
+  }
+}
+
+/// Tightens an array receiver [lhs]'s lower length bound using negated array refinements [negs].
+///
+/// For example, `[T] \ [T; 0]` narrows the length domain from `int[0..]` to `int[1..]`, proving index `0` is
+/// total.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [lhs]: Candidate array receiver `TypeId`.
+/// - [negs]: Negated operand `TypeId`s (`!neg` arms in `Inter`, or `rhs` in `Diff`).
+///
+/// ## Returns
+/// `#some((elem, narrowed_len))` if at least one negation strictly tightened [lhs]'s length, or `#none`
+/// otherwise.
+narrow_array_with_negations(
+  arena: TypeArena,
+  lhs: int,
+  negs: [int],
+) -> OptNarrowArray = match arena.nodes[lhs] {
+  #array({ raw: elem }, opt_len) -> {
+    has_len = match opt_len { #none -> false, _ -> true };
+    len_dom = opt_len else #none -> nonneg_int_domain();
+    init_len = if has_len then len_dom else nonneg_int_domain();
+    res = loop i {
+      while i < negs.len;
+      initial .cur_len = init_len;
+      initial .changed = false;
+      // Each negation may raise the lower length bound past a length it covers.
+      step = tighten_len(arena, elem, cur_len, negs[i] else #outOfBounds -> arena.never.raw);
+      cur_len' = step.len;
+      changed' = changed || step.changed;
+    };
+    if res.changed then #some((elem, res.cur_len)) else #none
+  },
+  _ -> #none,
+};
+
+/// Classifies indexing `[elem; len][key_ty]` against valid index range and guaranteed prefix.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [elem]: Array element `TypeId`.
+/// - [has_len]: `true` when [len_dom] carries a refined length domain.
+/// - [len_dom]: Length [IntDomain] (valid when [has_len]).
+/// - [key_ty]: Lookup key `TypeId`.
+///
+/// ## Returns
+/// [LookupOut] (`#alwaysMiss`, `#total(elem)`, or `#fallible((elem, #outOfBounds))`).
+classify_array_lookup(
+  arena: TypeArena,
+  elem: int,
+  has_len: bool,
+  len_dom: IntDomain,
+  key_ty: int,
+) -> LookupOut {
+  // Compute valid index interval `[0, max_hi]` where `max_hi = hi - 1` when length is upper-bounded.
+  (has_max, max_hi) = if has_len && !iv_is_empty(len_dom.interval) {
+    match iv_hi(len_dom.interval) else #none -> #negInf { #finite(hi) -> (true, hi - 1), _ -> (false, 0) }
+  } else { (false, 0) };
+  valid_iv = if has_max then iv_closed(#finite(0), #finite(max_hi)) else iv_at_least(0);
+  v_out = raw_result(arena_int_interval(arena, valid_iv));
+  if v_out.id == v_out.arena.never.raw || bool_res_or(is_disjoint(v_out.arena, key_ty, v_out.id), false) {
+    LookupOut(arena: v_out.arena, outcome: #alwaysMiss)
+  } else {
+    // When minimum length `lo > 0`, keys inside `[0, lo - 1]` are statically guaranteed total.
+    (has_guar, guar_hi) = if has_len && !iv_is_empty(len_dom.interval) {
+      match iv_lo(len_dom.interval) else #none -> #posInf {
+        #finite(lo) -> if lo > 0 then (true, lo - 1) else (false, 0),
+        _ -> (false, 0),
+      }
+    } else { (false, 0) };
+    if has_guar {
+      g_out = raw_result(arena_int_interval(v_out.arena, iv_closed(#finite(0), #finite(guar_hi))));
+      if bool_res_or(is_subtype(g_out.arena, key_ty, g_out.id), false) {
+        LookupOut(arena: g_out.arena, outcome: #total(elem))
+      } else { LookupOut(arena: g_out.arena, outcome: #fallible((elem, #outOfBounds))) }
+    } else { LookupOut(arena: v_out.arena, outcome: #fallible((elem, #outOfBounds))) }
+  }
+}
+
+/// Classifies indexing `Bytes[key_ty]` (`int[0..=255]` on non-negative integer keys).
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [key_ty]: Lookup key `TypeId`.
+///
+/// ## Returns
+/// [LookupOut] (`#alwaysMiss` or `#fallible((u8_ty, #outOfBounds))`).
+classify_bytes_lookup(arena: TypeArena, key_ty: int) -> LookupOut {
+  nn = raw_result(arena_int_interval(arena, iv_at_least(0)));
+  if bool_res_or(is_disjoint(nn.arena, key_ty, nn.id), false) {
+    LookupOut(arena: nn.arena, outcome: #alwaysMiss)
+  } else {
+    u8_out = raw_result(arena_int_interval(nn.arena, iv_from_i64(0, 255)));
+    LookupOut(arena: u8_out.arena, outcome: #fallible((u8_out.id, #outOfBounds)))
+  }
+}
+
+/// Classifies indexing `((guarantee .. permission) -> val)[key_ty]`.
+///
+/// Total when `key_ty <: guarantee`, always-miss when `key_ty & permission == ∅`, and fallible with
+/// `#outOfBounds` iff `guarantee ≡ permission` is a contiguous integer interval (otherwise `#notFound`).
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [guarantee]: Guaranteed domain `TypeId`.
+/// - [permission]: Permitted domain `TypeId`.
+/// - [val]: Codomain `TypeId`.
+/// - [key_ty]: Lookup key `TypeId`.
+///
+/// ## Returns
+/// [LookupOut].
+classify_morphism_lookup(
+  arena: TypeArena,
+  guarantee: int,
+  permission: int,
+  val: int,
+  key_ty: int,
+) -> LookupOut = if bool_res_or(is_subtype(arena, key_ty, guarantee), false) {
+  LookupOut(arena:, outcome: #total(val))
+} else if bool_res_or(is_disjoint(arena, key_ty, permission), false) {
+  LookupOut(arena:, outcome: #alwaysMiss)
+} else {
+  miss = if bool_res_or(is_equiv(arena, guarantee, permission), false)
+    && is_contiguous_int_interval_type(arena, guarantee) { #outOfBounds } else { #notFound };
+  LookupOut(arena:, outcome: #fallible((val, miss)))
+};

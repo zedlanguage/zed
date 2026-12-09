@@ -1,0 +1,261 @@
+//! Literal or-pattern handling for `MatchTracker`: pure string and rational literal or-arms, recording of
+//! unguarded literals, and lookup of the earlier arms that cover an unreachable arm.
+//!
+//! Mirrors the literal or-pattern helpers of `crates/zed-types/src/union_tracker.rs`.
+
+import domains.core_rat.{Rat, rat_eq, rat_from_int};
+
+import domains.finite_set.{fs_from_vec};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{CarrierMask, carrier_mask_contains};
+
+import types.union.{narrow_union_type};
+
+import types.union.branch.{intersect_branch_structural};
+
+import types.union.cover_find.{cover_index_find_covering};
+
+import types.union.pat.{PatArena};
+
+import types.union.tracker_state.{ArmCheckOutcome, CheckArmOut, CheckArmRes, MatchTracker};
+
+import types.union_tracker_fast.{materialize_mode};
+
+import types.union_tracker_spans.{collect_top_or_lits};
+
+/// Finds prior unguarded arm indices covering [accept_ty] against `t.scrutinee`.
+///
+/// ## Params
+/// - [t]: Match tracker.
+/// - [arena]: Owning type arena.
+/// - [accept_ty]: Unreachable arm acceptance `TypeId`.
+///
+/// ## Returns
+/// `(updated_arena, covering_arms)`.
+find_covering_arms(t: MatchTracker, arena: TypeArena, accept_ty: int) -> (TypeArena, [int]) {
+  ei: [int] = [];
+  bh = intersect_branch_structural(arena, t.scrutinee, accept_ty);
+  if bh.id == bh.arena.never.raw { (bh.arena, ei) } else {
+    cf = cover_index_find_covering(t.cover_index, bh.arena, bh.id);
+    (cf.arena, cf.arms)
+  }
+}
+
+/// Looks up [r] in [entries], returning its first arm index or `-1`.
+///
+/// ## Params
+/// - [entries]: Recorded `(rat, arm_idx)` list.
+/// - [r]: Query rational.
+///
+/// ## Returns
+/// Arm index or `-1`.
+local find_rat_arm(entries: [(Rat, int)], r: Rat) -> int {
+  dummy = rat_from_int(0);
+  loop i {
+    while i < entries.len;
+    initial .found = -1;
+    if found < 0 {
+      (er, idx) = entries[i] else #outOfBounds -> (dummy, -1);
+      if rat_eq(er, r) {
+        found' = idx;
+      };
+    };
+  }.found
+}
+
+/// Records top-level string and rational literals matched by an unguarded reachable arm.
+///
+/// ## Params
+/// - [t]: Match tracker.
+/// - [arena]: Type arena.
+/// - [pats]: Pattern arena.
+/// - [arm_idx]: Arm index.
+/// - [pat]: Pattern `PatIdx`.
+/// - [matched_ty]: Narrowed matched `TypeId`.
+///
+/// ## Returns
+/// Updated [MatchTracker].
+record_or_lits(
+  t: MatchTracker,
+  arena: TypeArena,
+  pats: PatArena,
+  arm_idx: int,
+  pat: int,
+  matched_ty: int,
+) -> MatchTracker {
+  carriers = arena_carriers(arena, TypeId(raw: matched_ty)).bits;
+  (strs, rats) = collect_top_or_lits(pats, pat);
+  t1 = if carrier_mask_contains(CarrierMask(bits: carriers), #utf8String) {
+    res = loop i {
+      while i < strs.len;
+      initial .cs = t.covered_strs;
+      initial .ua = t.unguarded_str_arms;
+      sym = strs[i] else #outOfBounds -> 0;
+      cs' = cs.set(sym, true);
+      ua' = if ua.contains(sym) then ua else ua.set(sym, arm_idx);
+    };
+    t with { covered_strs = res.cs, unguarded_str_arms = res.ua }
+  } else { t };
+  if carrier_mask_contains(CarrierMask(bits: carriers), #rat) {
+    dummy = rat_from_int(0);
+    res = loop i {
+      while i < rats.len;
+      initial .cr = t1.covered_rats;
+      initial .ur = t1.unguarded_rat_arms;
+      r = rats[i] else #outOfBounds -> dummy;
+      if find_rat_arm(ur, r) < 0 {
+        cr' = cr.push(r);
+        ur' = ur.push((r, arm_idx));
+      };
+    };
+    t1 with { covered_rats = res.cr, unguarded_rat_arms = res.ur }
+  } else { t1 }
+}
+
+/// Checks a pure string-literal or-pattern arm against [t].
+///
+/// ## Params
+/// - [t]: Match tracker.
+/// - [arena]: Owning type arena.
+/// - [arm_idx]: Zero-based arm index.
+/// - [syms]: String literal `SymId`s.
+/// - [guarded]: `true` when guarded.
+///
+/// ## Returns
+/// [CheckArmRes].
+check_str_lit_or(t: MatchTracker, arena: TypeArena, arm_idx: int, syms: [int], guarded: bool) -> CheckArmRes {
+  ei: [int] = [];
+  scan = loop i {
+    while i < syms.len;
+    initial .prev = ei;
+    initial .fresh = false;
+    sym = syms[i] else #outOfBounds -> 0;
+    if t.unguarded_str_arms.contains(sym) {
+      prev' = prev.push(t.unguarded_str_arms.get(sym) else #notFound -> 0);
+    } else {
+      fresh' = true;
+    };
+  };
+  if !scan.fresh {
+    #ok(
+      CheckArmOut(
+        tracker: t,
+        arena:,
+        outcome: ArmCheckOutcome(
+          matched_ty: arena.never.raw,
+          reachable: false,
+          covering_arms: fs_from_vec(scan.prev).elems,
+        ),
+      ),
+    )
+  } else {
+    // Same residue as `tracker_remaining_type`.
+    rem = materialize_mode(t.mode, arena);
+    match narrow_union_type(rem.arena, rem.id, rem.arena.str_ty.raw) {
+      #refusal(r) -> #refusal(r),
+      nr -> {
+        reachable = nr.id != nr.arena.never.raw;
+        t1 = if reachable && !guarded {
+          upd = loop i {
+            while i < syms.len;
+            initial .cs = t.covered_strs;
+            initial .ua = t.unguarded_str_arms;
+            sym = syms[i] else #outOfBounds -> 0;
+            cs' = cs.set(sym, true);
+            ua' = if ua.contains(sym) then ua else ua.set(sym, arm_idx);
+          };
+          t with { covered_strs = upd.cs, unguarded_str_arms = upd.ua }
+        } else { t };
+        (a2, cov) = if reachable then (nr.arena, ei) else find_covering_arms(
+          t1,
+          nr.arena,
+          nr.arena.str_ty.raw,
+        );
+        #ok(
+          CheckArmOut(
+            tracker: t1,
+            arena: a2,
+            outcome: ArmCheckOutcome(matched_ty: nr.id, reachable:, covering_arms: cov),
+          ),
+        )
+      },
+    }
+  }
+}
+
+/// Checks a pure rational-literal or-pattern arm against [t].
+///
+/// ## Params
+/// - [t]: Match tracker.
+/// - [arena]: Owning type arena.
+/// - [arm_idx]: Zero-based arm index.
+/// - [rats]: Rational literals.
+/// - [guarded]: `true` when guarded.
+///
+/// ## Returns
+/// [CheckArmRes].
+check_rat_lit_or(t: MatchTracker, arena: TypeArena, arm_idx: int, rats: [Rat], guarded: bool) -> CheckArmRes {
+  ei: [int] = [];
+  dummy = rat_from_int(0);
+  scan = loop i {
+    while i < rats.len;
+    initial .prev = ei;
+    initial .fresh = false;
+    r = rats[i] else #outOfBounds -> dummy;
+    idx = find_rat_arm(t.unguarded_rat_arms, r);
+    if idx >= 0 {
+      prev' = prev.push(idx);
+    } else {
+      fresh' = true;
+    };
+  };
+  if !scan.fresh {
+    #ok(
+      CheckArmOut(
+        tracker: t,
+        arena:,
+        outcome: ArmCheckOutcome(
+          matched_ty: arena.never.raw,
+          reachable: false,
+          covering_arms: fs_from_vec(scan.prev).elems,
+        ),
+      ),
+    )
+  } else {
+    // Same residue as `tracker_remaining_type`.
+    rem = materialize_mode(t.mode, arena);
+    match narrow_union_type(rem.arena, rem.id, rem.arena.rat_ty.raw) {
+      #refusal(r) -> #refusal(r),
+      nr -> {
+        reachable = nr.id != nr.arena.never.raw;
+        t1 = if reachable && !guarded {
+          upd = loop i {
+            while i < rats.len;
+            initial .cr = t.covered_rats;
+            initial .ur = t.unguarded_rat_arms;
+            r = rats[i] else #outOfBounds -> dummy;
+            if find_rat_arm(ur, r) < 0 {
+              cr' = cr.push(r);
+              ur' = ur.push((r, arm_idx));
+            };
+          };
+          t with { covered_rats = upd.cr, unguarded_rat_arms = upd.ur }
+        } else { t };
+        (a2, cov) = if reachable then (nr.arena, ei) else find_covering_arms(
+          t1,
+          nr.arena,
+          nr.arena.rat_ty.raw,
+        );
+        #ok(
+          CheckArmOut(
+            tracker: t1,
+            arena: a2,
+            outcome: ArmCheckOutcome(matched_ty: nr.id, reachable:, covering_arms: cov),
+          ),
+        )
+      },
+    }
+  }
+}

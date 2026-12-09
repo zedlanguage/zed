@@ -1,0 +1,291 @@
+//! Flat indexed [TyDocNode] pool (`TyDocPool`) and iterative post-order compaction/cloning for
+//! [types.print_tydoc.TyDoc] document trees.
+//!
+//! Shared foundation for `types.print_tydoc`, `types.print_doc`, `types.print_mu`, `types.print_sort`, and
+//! `types.print.build` (`O(1)`/`O(k)` allocation with zero recursive type aliases and zero native stack
+//! recursion).
+//!
+//! Mirrors the document tree of `crates/zed-types/src/print_tydoc.rs`.
+
+import types.value_stack.{pop_ids};
+
+/// Delimited separator-joined child group (`open`, `parts.join(sep)`, `close`).
+///
+/// ## Fields
+/// - [open]: Opening delimiter text (may be empty).
+/// - [sep]: Separator inserted between adjacent children.
+/// - [close]: Closing delimiter text (may be empty).
+/// - [parts]: Ordered pool node IDs of child documents.
+struct TyDocGroup { open: Utf8String, sep: Utf8String, close: Utf8String, parts: [int] }
+
+/// Flat pool node inside a [TyDocPool] or [types.print_tydoc.TyDoc] document tree.
+///
+/// ## Variants
+/// - [#text]: Atomic literal UTF-8 text fragment.
+/// - [#seq]: Adjacent sequence of child node IDs.
+/// - [#group]: Delimited separator-joined [TyDocGroup].
+/// - [#paren]: Parenthesized child node ID rendered as `(<inner>)`.
+type TyDocNode = #text(Utf8String) | #seq([int]) | #group(TyDocGroup) | #paren(int);
+
+/// Arena-style node pool for `$O(1)` / `$O(k)` incremental document construction.
+///
+/// ## Fields
+/// - [nodes]: Contiguous storage of [TyDocNode]s indexed by non-negative ID.
+struct TyDocPool { nodes: [TyDocNode] }
+
+/// Result of allocating or updating a node inside [TyDocPool].
+///
+/// ## Fields
+/// - [pool]: Updated document node pool.
+/// - [id]: Handle of the allocated or updated node.
+struct TyDocIdRes { pool: TyDocPool, id: int }
+
+/// Creates an empty [TyDocPool] with zero nodes.
+///
+/// ## Returns
+/// Empty [TyDocPool].
+tydoc_pool_new() -> TyDocPool {
+  empty: [TyDocNode] = [];
+  TyDocPool(nodes: empty)
+}
+
+/// Reads node [id] from [pool], defaulting to `#text("")` if out of bounds.
+///
+/// ## Params
+/// - [pool]: Document node pool.
+/// - [id]: Node handle to read.
+///
+/// ## Returns
+/// Stored [TyDocNode] or empty `#text("")`.
+tydoc_pool_get(pool: TyDocPool, id: int) -> TyDocNode = pool.nodes[id] else #outOfBounds -> #text("");
+
+/// Allocates a `#text(text)` node in [pool] in `$O(1)` amortized time.
+///
+/// ## Params
+/// - [pool]: Document node pool.
+/// - [text]: Literal UTF-8 text fragment.
+///
+/// ## Returns
+/// [TyDocIdRes] with updated pool and new node ID.
+tydoc_pool_text(pool: TyDocPool, text: Utf8String) -> TyDocIdRes {
+  id = pool.nodes.len;
+  TyDocIdRes(pool: TyDocPool(nodes: pool.nodes.push(#text(text))), id:)
+}
+
+/// Allocates a `#seq(parts)` node in [pool].
+///
+/// ## Params
+/// - [pool]: Document node pool.
+/// - [parts]: Ordered child node IDs.
+///
+/// ## Returns
+/// [TyDocIdRes] with updated pool and new node ID.
+tydoc_pool_seq(pool: TyDocPool, parts: [int]) -> TyDocIdRes {
+  id = pool.nodes.len;
+  TyDocIdRes(pool: TyDocPool(nodes: pool.nodes.push(#seq(parts))), id:)
+}
+
+/// Allocates a delimited `#group` node in [pool].
+///
+/// ## Params
+/// - [pool]: Document node pool.
+/// - [open]: Opening delimiter.
+/// - [sep]: Separator between adjacent parts.
+/// - [close]: Closing delimiter.
+/// - [parts]: Ordered child node IDs.
+///
+/// ## Returns
+/// [TyDocIdRes] with updated pool and new node ID.
+tydoc_pool_group(
+  pool: TyDocPool,
+  open: Utf8String,
+  sep: Utf8String,
+  close: Utf8String,
+  parts: [int],
+) -> TyDocIdRes {
+  id = pool.nodes.len;
+  g = TyDocGroup(open:, sep:, close:, parts:);
+  TyDocIdRes(pool: TyDocPool(nodes: pool.nodes.push(#group(g))), id:)
+}
+
+/// Allocates a `#paren(inner)` node in [pool].
+///
+/// ## Params
+/// - [pool]: Document node pool.
+/// - [inner]: Child node ID to wrap in parentheses.
+///
+/// ## Returns
+/// [TyDocIdRes] with updated pool and new node ID.
+tydoc_pool_paren(pool: TyDocPool, inner: int) -> TyDocIdRes {
+  id = pool.nodes.len;
+  TyDocIdRes(pool: TyDocPool(nodes: pool.nodes.push(#paren(inner))), id:)
+}
+
+/// Appends [extra1] and [extra2] directly into `#seq` node [seq_id] in place, or wraps
+/// `[seq_id, extra1, extra2]` in a fresh `#seq` if [seq_id] is not `#seq`.
+///
+/// Mirrors left-associative `FinishDiff` flattening in `print.rs` while keeping array `.set` strictly linear
+/// (`RC=1`).
+///
+/// ## Params
+/// - [pool]: Document node pool.
+/// - [seq_id]: Existing LHS node ID.
+/// - [extra1]: First node ID to append (separator text).
+/// - [extra2]: Second node ID to append (RHS doc).
+///
+/// ## Returns
+/// [TyDocIdRes] with updated pool and resulting sequence node ID.
+tydoc_pool_append_seq(pool: TyDocPool, seq_id: int, extra1: int, extra2: int) -> TyDocIdRes {
+  empty_nodes: [TyDocNode] = [];
+  match tydoc_pool_get(pool, seq_id) {
+    #seq(parts) -> {
+      // Flatten left-nested difference chains into a single `Seq` node.
+      updated = parts.push(extra1).push(extra2);
+      nodes = pool.nodes;
+      next_nodes = if seq_id < 0 || seq_id >= nodes.len { nodes } else {
+        nodes.set(seq_id, #seq(updated)) else #outOfBounds -> empty_nodes
+      };
+      TyDocIdRes(pool: TyDocPool(nodes: next_nodes), id: seq_id)
+    },
+    _ -> tydoc_pool_seq(pool, [seq_id, extra1, extra2]),
+  }
+}
+
+/// Adds constant [offset] to every node handle in [ids].
+///
+/// ## Params
+/// - [ids]: Child node ID array.
+/// - [offset]: Non-negative base index offset.
+///
+/// ## Returns
+/// Rebased child node ID array.
+shift_node_ids(ids: [int], offset: int) -> [int] = loop i {
+  while i < ids.len;
+  initial .out: [int] = [];
+  out' = out.push((ids[i] else #outOfBounds -> 0) + offset);
+}.out;
+
+/// Rebases every node in [src_nodes] by `dst.len` and appends them onto [dst].
+///
+/// ## Params
+/// - [dst]: Destination node storage.
+/// - [src_nodes]: Source node storage to rebase.
+/// - [src_root]: Root node index inside [src_nodes].
+///
+/// ## Returns
+/// `(merged_nodes, rebased_root_id)`.
+merge_rebased_nodes(dst: [TyDocNode], src_nodes: [TyDocNode], src_root: int) -> ([TyDocNode], int) {
+  offset = dst.len;
+  // Shift every internal child index by `offset` in a single linear sweep.
+  merged = loop i {
+    while i < src_nodes.len;
+    initial .acc = dst;
+    node = src_nodes[i] else #outOfBounds -> #text("");
+    shifted = match node {
+      #text(s) -> #text(s),
+      #paren(inner) -> #paren(inner + offset),
+      #seq(ps) -> #seq(shift_node_ids(ps, offset)),
+      #group(g) -> #group(g with { parts = shift_node_ids(g.parts, offset) }),
+    };
+    acc' = acc.push(shifted);
+  }.acc;
+  (merged, src_root + offset)
+}
+
+/// Explicit worklist item for iterative [tydoc_nodes_clone] compaction.
+///
+/// ## Variants
+/// - [#enter]: Visit source node index.
+/// - [#finishSeq]: Pop `n` cloned child IDs into `#seq`.
+/// - [#finishGroup]: Pop `n` cloned child IDs into `#group`.
+/// - [#finishParen]: Pop 1 cloned child ID into `#paren`.
+type CloneStep = #enter(int)
+  | #finishSeq(int)
+  | #finishGroup((Utf8String, Utf8String, Utf8String, int))
+  | #finishParen;
+
+/// Pushes `#enter(parts[k])` onto [work] in reverse order so children pop left-to-right.
+///
+/// ## Params
+/// - [parts]: Child node ID slice.
+/// - [work]: Active clone worklist.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_clone_rev(parts: [int], work: [CloneStep]) -> [CloneStep] = loop i {
+  while i < parts.len;
+  initial .acc = work;
+  acc' = acc.push(#enter(parts[parts.len - 1 - i] else #outOfBounds -> 0));
+}.acc;
+
+/// Iteratively clones and compacts all nodes reachable from [root] inside [nodes] into a fresh [TyDocPool],
+/// mirroring `Clone for TyDoc`.
+///
+/// ## Params
+/// - [nodes]: Source node pool array.
+/// - [root]: Root node handle inside [nodes].
+///
+/// ## Returns
+/// [TyDocIdRes] holding the compacted pool and cloned root ID.
+tydoc_nodes_clone(nodes: [TyDocNode], root: int) -> TyDocIdRes {
+  ew: [CloneStep] = [];
+  ei: [int] = [];
+  fin = loop {
+    initial work: [CloneStep] = [#enter(root)];
+    initial .pool = tydoc_pool_new();
+    initial .out = ei;
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #finishParen);
+    match step {
+      #enter(idx) -> match nodes[idx] else #outOfBounds -> #text("") {
+        #text(s) -> {
+          r = tydoc_pool_text(pool, s);
+          work' = wrest;
+          pool' = r.pool;
+          out' = out.push(r.id);
+        },
+        #seq(parts) -> {
+          work' = push_clone_rev(parts, wrest.push(#finishSeq(parts.len)));
+        },
+        #group(g) -> {
+          fg = #finishGroup((g.open, g.sep, g.close, g.parts.len));
+          work' = push_clone_rev(g.parts, wrest.push(fg));
+        },
+        #paren(inner) -> {
+          work' = wrest.push(#finishParen).push(#enter(inner));
+        },
+      },
+      #finishSeq(n) -> {
+        (rest, parts) = pop_ids(out, n);
+        r = tydoc_pool_seq(pool, parts);
+        work' = wrest;
+        pool' = r.pool;
+        out' = rest.push(r.id);
+      },
+      #finishGroup(gd) -> {
+        (open, sep, close, n) = gd;
+        (rest, parts) = pop_ids(out, n);
+        r = tydoc_pool_group(pool, open, sep, close, parts);
+        work' = wrest;
+        pool' = r.pool;
+        out' = rest.push(r.id);
+      },
+      #finishParen -> {
+        (orest, inner_id) = out.pop() else #empty -> (ei, -1);
+        if inner_id < 0 {
+          work' = wrest;
+          out' = orest;
+        } else {
+          r = tydoc_pool_paren(pool, inner_id);
+          work' = wrest;
+          pool' = r.pool;
+          out' = orest.push(r.id);
+        };
+      },
+    };
+  };
+  if fin.out.len == 0 { tydoc_pool_text(fin.pool, "") } else {
+    root_id = fin.out[fin.out.len - 1] else #outOfBounds -> 0;
+    TyDocIdRes(pool: fin.pool, id: root_id)
+  }
+}

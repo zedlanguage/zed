@@ -1,0 +1,418 @@
+//! Key validity (IEEE NaN and function exclusion) and lookup miss-atom result types.
+//!
+//! Mirrors the first half of `crates/zed-types/src/coll_rules.rs` (`KeyValidity`, `MissAtomKind`,
+//! `LookupOutcome`, `is_valid_key_type`, and `is_valid_key_type_declared_fields`).
+
+import types.arena_node.{RecordField, TypeArena, TypeId, TypeNode, record_type_is_any_struct};
+
+import types.dnf.{Dnf};
+
+import types.dnf.indices.{raw_ids, unfolded_index};
+
+import types.dnf.payload_expr.{payload_empty};
+
+import types.dnf_compound.{CompoundDnf, compound_clause_empty, compound_dnf_is_empty};
+
+import types.dnf_eval.{normalize_dnf};
+
+import types.float_domain.{FloatKind};
+
+/// Outcome of validating a candidate key type for `Map(K, V)` or `Set(T)`.
+///
+/// ## Variants
+/// - [#valid]: Key type admits deterministic canonical ordering and equality.
+/// - [#mayContainNan]: Key type contains a floating-point component that may inhabit `NaN`.
+/// - [#containsFunction]: Key type contains a function carrier or unhashable open/universal type.
+type KeyValidity = #valid | #mayContainNan(FloatKind) | #containsFunction;
+
+/// Missing-key failure atom prescribed by Zed's lookup miss-atom law.
+///
+/// ## Variants
+/// - [#outOfBounds]: Contiguous integer-interval or rank-indexed lookup (`[T]`, `Bytes`, `Range`,
+///   `int[a..b] -> V`).
+/// - [#notFound]: Partial or general keyed map/set lookup (`Map(K, V)`, `K ->? V`, `L .. U -> V`, `Set(T)`).
+type MissAtomKind = #outOfBounds | #notFound;
+
+/// Static typing outcome for an indexing lookup `receiver[key]`.
+///
+/// ## Variants
+/// - [#total]: Key is statically guaranteed present with value `TypeId`.
+/// - [#fallible]: Key may miss at runtime, carrying `(val_ty, miss_atom)`.
+/// - [#alwaysMiss]: Key is statically disjoint from the receiver's permitted domain.
+/// - [#invalidReceiver]: Receiver is not an indexable collection carrier.
+type LookupOutcome = #total(int) | #fallible((int, MissAtomKind)) | #alwaysMiss | #invalidReceiver;
+
+/// Returns `true` iff [ty] is a `TypeNode::Fn` in [arena].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Candidate `TypeId`.
+///
+/// ## Returns
+/// `true` when [ty] is a function node.
+is_fn_node(arena: TypeArena, ty: int) -> bool = match arena.nodes[ty] { #fnTy(_, _) -> true, _ -> false };
+
+/// Returns the first [FloatKind] whose `may_nan` flag is `true` in [dnf], or `#none`.
+///
+/// ## Params
+/// - [dnf]: Carrier-partitioned DNF.
+///
+/// ## Returns
+/// `#some(FloatKind)` or `#none`.
+local first_nan_kind(dnf: Dnf) -> #none | #some(FloatKind) = if dnf.f64.may_nan {
+  #some(#f64)
+} else if dnf.f32.may_nan { #some(#f32) } else if dnf.f16.may_nan { #some(#f16) } else if dnf.bf16.may_nan {
+  #some(#bf16)
+} else { #none };
+
+/// Result of extracting positive atom payload `TypeId`s from a [Dnf].
+///
+/// ## Fields
+/// - [ok]: `false` if cofinite or if any payload formula contains `#any` or `#not`.
+/// - [out]: Extended `TypeId` stack.
+struct PayloadPushOut { ok: bool, out: [int] }
+
+/// Pushes all positive payload `TypeId`s from `dnf.atoms` onto [out].
+///
+/// ## Params
+/// - [dnf]: Carrier-partitioned DNF.
+/// - [out]: Destination `TypeId` stack.
+///
+/// ## Returns
+/// [PayloadPushOut] with `ok = false` if any unhashable cofinite/negated payload appears.
+push_dnf_atom_payloads(dnf: Dnf, out: [int]) -> PayloadPushOut = if dnf.atoms.cofinite {
+  PayloadPushOut(ok: false, out:)
+} else {
+  ks = dnf.atoms.payloads.keys();
+  ei: [int] = [];
+  res = loop i {
+    while i < ks.len;
+    initial .ok = true;
+    initial .acc = out;
+    if ok {
+      k = ks[i] else #outOfBounds -> 0;
+      expr = dnf.atoms.payloads.get(k) else #notFound -> payload_empty();
+      sub = loop {
+        initial pstack = [expr.root];
+        initial .pok = true;
+        initial .pacc = acc;
+        while pok && pstack.len > 0;
+        (prest, idx) = pstack.pop() else #empty -> (ei, 0);
+        match expr.nodes[idx] else #outOfBounds -> #empty {
+          #empty -> {
+            pstack' = prest;
+          },
+          #any -> {
+            pstack' = prest;
+            pok' = false;
+          },
+          #not(_) -> {
+            pstack' = prest;
+            pok' = false;
+          },
+          #pos(ty) -> {
+            pstack' = prest;
+            pacc' = pacc.push(ty);
+          },
+          #or(cs) -> {
+            pstack' = prest.concat(cs);
+          },
+          #and(cs) -> {
+            pstack' = prest.concat(cs);
+          },
+        };
+      };
+      ok' = sub.pok;
+      acc' = sub.pacc;
+    };
+  };
+  PayloadPushOut(ok: res.ok, out: res.acc)
+};
+
+/// Checks a single [CompoundDnf] carrier and pushes its positive children onto [stack].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [cdnf]: Compound DNF for one carrier.
+/// - [allow_fn_bridge]: `true` for `arrays`, `sets`, `maps` where unary `Fn` can intersect a collection.
+/// - [stack]: Worklist to append positive child `TypeId`s into.
+///
+/// ## Returns
+/// `(bad, next_stack)` where `bad = true` signals `ContainsFunction`.
+local push_one_compound_carrier(arena: TypeArena, cdnf: CompoundDnf, allow_fn_bridge: bool, stack: [int]) -> (
+  bool,
+  [int],
+) = match cdnf {
+  #empty -> (false, stack),
+  #universeMinus(_) -> (true, stack),
+  #clauses(clauses) -> {
+    res = loop i {
+      while i < clauses.len;
+      initial .bad = false;
+      initial .acc = stack;
+      if !bad {
+        cl = clauses[i] else #outOfBounds -> compound_clause_empty();
+        if cl.pos_conj.len == 0 && cl.pos_disj.len == 0 {
+          bad' = true;
+        } else {
+          has_non_fn = allow_fn_bridge
+            && loop j {
+              while j < cl.pos_conj.len;
+              initial .found = false;
+              found' = found || !is_fn_node(arena, cl.pos_conj[j] else #outOfBounds -> 0);
+            }.found;
+          acc1 = loop j {
+            while j < cl.pos_conj.len;
+            initial .s = acc;
+            p = cl.pos_conj[j] else #outOfBounds -> 0;
+            s' = if has_non_fn && is_fn_node(arena, p) then s else s.push(p);
+          }.s;
+          acc' = acc1.concat(cl.pos_disj);
+        };
+      };
+    };
+    (res.bad, res.acc)
+  },
+};
+
+/// Pushes all compound and atom-payload children of [dnf] onto [stack].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [dnf]: Carrier-partitioned DNF.
+/// - [stack]: Worklist stack.
+///
+/// ## Returns
+/// `(bad, next_stack)` where `bad = true` indicates `#containsFunction`.
+local push_dnf_compound_children(arena: TypeArena, dnf: Dnf, stack: [int]) -> (bool, [int]) {
+  (b1, s1) = push_one_compound_carrier(arena, dnf.tuples, false, stack);
+  if b1 { (true, s1) } else {
+    (b2, s2) = push_one_compound_carrier(arena, dnf.structs, false, s1);
+    if b2 { (true, s2) } else {
+      (b3, s3) = push_one_compound_carrier(arena, dnf.arrays, true, s2);
+      if b3 { (true, s3) } else {
+        (b4, s4) = push_one_compound_carrier(arena, dnf.sets, true, s3);
+        if b4 { (true, s4) } else {
+          (b5, s5) = push_one_compound_carrier(arena, dnf.maps, true, s4);
+          if b5 { (true, s5) } else {
+            (b6, s6) = push_one_compound_carrier(arena, dnf.ranges, false, s5);
+            if b6 { (true, s6) } else {
+              pp = push_dnf_atom_payloads(dnf, s6);
+              (!pp.ok, pp.out)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Pushes child `TypeId`s relevant to key validity from [node] onto [stack].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [cur]: `TypeId` of [node].
+/// - [node]: Resolved [TypeNode].
+/// - [stack]: Worklist stack.
+///
+/// ## Returns
+/// Extended worklist.
+local push_key_children(arena: TypeArena, cur: int, node: TypeNode, stack: [int]) -> [int] = match node {
+  #mu(_, { raw: body }) -> {
+    target = unfolded_index(arena, cur) else #notFound -> body;
+    stack.push(target)
+  },
+  #atomPayload(_, { raw: payload }) -> stack.push(payload),
+  #array({ raw: elem }, _) -> stack.push(elem),
+  #set({ raw: elem }) -> stack.push(elem),
+  #range({ raw: elem }, _) -> stack.push(elem),
+  #tuple(items_ids) -> {
+    items = raw_ids(items_ids);
+    stack.concat(items)
+  },
+  #union(items_ids) -> {
+    items = raw_ids(items_ids);
+    stack.concat(items)
+  },
+  #record(rec) -> loop i {
+    while i < rec.fields.len;
+    initial .acc = stack;
+    f = rec.fields[i] else #outOfBounds -> RecordField(name: 0, ty: TypeId(raw: 0));
+    acc' = acc.push(f.ty.raw);
+  }.acc,
+  #morphism(_, { raw: perm }, { raw: val }, _) -> stack.push(perm).push(val),
+  _ -> stack,
+};
+
+/// Conservative fallback key-validity walk when DNF normalization returns a refusal.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Refused Boolean `TypeId`.
+///
+/// ## Returns
+/// `#mayContainNan(kind)` if a NaN float is reachable, otherwise `#containsFunction`.
+local fallback_refusal_key_validity(arena: TypeArena, ty: int) -> KeyValidity {
+  ei: [int] = [];
+  empty_vis: Map(int, bool) = {};
+  res = loop {
+    initial stack = [ty];
+    initial visited = empty_vis;
+    initial .verdict: #none | #found(KeyValidity) = #none;
+    while match verdict { #none -> stack.len > 0, #found(_) -> false };
+    (srest, cur) = stack.pop() else #empty -> (ei, -1);
+    if visited.contains(cur) {
+      stack' = srest;
+    } else {
+      visited' = visited.set(cur, true);
+      match arena.nodes[cur] {
+        #outOfBounds -> {
+          stack' = srest;
+        },
+        #float(dom) -> if dom.iv.may_nan {
+          stack' = srest;
+          verdict' = #found(#mayContainNan(dom.kind));
+        } else {
+          stack' = srest;
+        },
+        #inter(items_ids) -> {
+          items = raw_ids(items_ids);
+          stack' = srest.concat(items);
+        },
+        #diff({ raw: lhs }, _) -> {
+          stack' = srest.push(lhs);
+        },
+        #neg({ raw: inner }) -> {
+          stack' = srest.push(inner);
+        },
+        node -> {
+          stack' = push_key_children(arena, cur, node, srest);
+        },
+      };
+    };
+  }.verdict;
+  match res { #found(v) -> v, #none -> #containsFunction }
+}
+
+/// Core iterative key-validity checker shared by [is_valid_key_type] and [is_valid_key_type_declared_fields].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [key_ty]: Candidate key `TypeId`.
+/// - [allow_open]: `true` to permit declared open records (still rejecting `{..}`).
+///
+/// ## Returns
+/// [KeyValidity] verdict.
+local check_key_type_impl(arena: TypeArena, key_ty: int, allow_open: bool) -> KeyValidity {
+  ei: [int] = [];
+  empty_vis: Map(int, bool) = {};
+  res = loop {
+    initial stack = [key_ty];
+    initial visited = empty_vis;
+    initial .verdict: #none | #found(KeyValidity) = #none;
+    while match verdict { #none -> stack.len > 0, #found(_) -> false };
+    (srest, cur) = stack.pop() else #empty -> (ei, -1);
+    if cur == arena.never.raw || visited.contains(cur) {
+      stack' = srest;
+    } else {
+      visited' = visited.set(cur, true);
+      match arena.nodes[cur] {
+        #outOfBounds -> {
+          stack' = srest;
+        },
+        #fnTy(_, _) -> {
+          stack' = srest;
+          verdict' = #found(#containsFunction);
+        },
+        #any -> {
+          stack' = srest;
+          verdict' = #found(#containsFunction);
+        },
+        #anyAtom -> {
+          stack' = srest;
+          verdict' = #found(#containsFunction);
+        },
+        #record(rec) -> if !allow_open && rec.open || record_type_is_any_struct(rec) {
+          stack' = srest;
+          verdict' = #found(#containsFunction);
+        } else {
+          stack' = push_key_children(arena, cur, #record(rec), srest);
+        },
+        #float(dom) -> if dom.iv.may_nan {
+          stack' = srest;
+          verdict' = #found(#mayContainNan(dom.kind));
+        } else {
+          stack' = srest;
+        },
+        #inter(_) -> {
+          (v, ns) = check_bool_key_node(arena, cur, srest);
+          stack' = ns;
+          verdict' = v;
+        },
+        #diff(_, _) -> {
+          (v, ns) = check_bool_key_node(arena, cur, srest);
+          stack' = ns;
+          verdict' = v;
+        },
+        #neg(_) -> {
+          (v, ns) = check_bool_key_node(arena, cur, srest);
+          stack' = ns;
+          verdict' = v;
+        },
+        node -> {
+          stack' = push_key_children(arena, cur, node, srest);
+        },
+      };
+    };
+  }.verdict;
+  match res { #found(v) -> v, #none -> #valid }
+}
+
+/// Evaluates key validity on a Boolean compound node (`#inter`, `#diff`, `#neg`) via DNF.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [cur]: Boolean node `TypeId`.
+/// - [stack]: Remaining worklist.
+///
+/// ## Returns
+/// `(#none | #found(KeyValidity), updated_stack)`.
+local check_bool_key_node(arena: TypeArena, cur: int, stack: [int]) -> (
+  #none | #found(KeyValidity),
+  [int],
+) = match normalize_dnf(arena, cur) {
+  #refusal(_) -> (#found(fallback_refusal_key_validity(arena, cur)), stack),
+  #ok(dnf) -> if !compound_dnf_is_empty(dnf.fns) { (#found(#containsFunction), stack) } else {
+    match first_nan_kind(dnf) {
+      #some(kind) -> (#found(#mayContainNan(kind)), stack),
+      #none -> {
+        (bad, ns) = push_dnf_compound_children(arena, dnf, stack);
+        if bad then (#found(#containsFunction), ns) else (#none, ns)
+      },
+    }
+  },
+};
+
+/// Validates whether [key_ty] is legal as a `Map(K, V)` key or `Set(T)` element.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [key_ty]: Candidate key `TypeId`.
+///
+/// ## Returns
+/// [KeyValidity] rejecting NaN floats, open records, and functions.
+is_valid_key_type(arena: TypeArena, key_ty: int) -> KeyValidity = check_key_type_impl(arena, key_ty, false);
+
+/// Validates declared fields of [key_ty] for `Set(Struct)` / `Map(Struct, V)` annotations.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [key_ty]: Candidate key `TypeId`.
+///
+/// ## Returns
+/// [KeyValidity] permitting declared open records while rejecting `{..}`, `any`, `#_`, `Fn`, and NaN.
+is_valid_key_type_declared_fields(arena: TypeArena, key_ty: int) -> KeyValidity = check_key_type_impl(
+  arena,
+  key_ty,
+  true,
+);

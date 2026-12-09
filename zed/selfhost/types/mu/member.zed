@@ -1,0 +1,77 @@
+//! Recursive member allocation and typed raw-intern results for solver worklists.
+//!
+//! Mirrors `crates/zed-types/src/mu_group.rs`.
+
+import types.arena_node.{MuMeta, TypeArena, TypeId, TypeNode};
+
+import types.arena_raw.{arena_try_intern_raw_node};
+
+import types.carrier.{CarrierMask};
+
+import types.dnf.indices.{ArenaTy, ArenaTyRes};
+
+import types.error.{TypeRefusal, refusal_capacity_overflow};
+
+/// Output of raw node interning carrying any newly queued closed contractive `Mu` IDs.
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [id]: Canonical `TypeId` handle for the interned node.
+/// - [pending]: Queue of closed contractive `Mu` handles awaiting 1-step unfolding.
+struct SolverInternOut { arena: TypeArena, id: int, pending: [int] }
+
+/// Fallible result of [try_intern_raw_node].
+///
+/// ## Variants
+/// - [#ok]: Successfully interned [SolverInternOut].
+/// - [#refusal]: Arena capacity overflow [TypeRefusal].
+type SolverInternRes = #ok(SolverInternOut) | #refusal(TypeRefusal);
+
+/// Allocates a distinct non-hash-consed `Mu` group member node in [arena].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [has_name]: `true` when [name] holds a surface display hint.
+/// - [name]: Optional display `SymId`.
+/// - [scc_summary]: Summary body `TypeId` representing the SCC.
+/// - [carriers]: Precomputed over-approximated carrier mask.
+/// - [full]: Precomputed full carrier mask.
+///
+/// ## Returns
+/// [ArenaTy] with fresh `TypeId` or `#refusal(TypeRefusal)` on capacity overflow.
+alloc_mu_group_member(
+  arena: TypeArena,
+  has_name: bool,
+  name: int,
+  scc_summary: int,
+  carriers: int,
+  full: int,
+) -> ArenaTyRes = if arena.nodes.len >= arena.max_nodes {
+  #refusal(refusal_capacity_overflow("type arena"))
+} else {
+  id = arena.nodes.len;
+  meta = MuMeta(free_depth: 0, contains_mu: true, has_raw_mu: false);
+  next_arena = arena with {
+    nodes = arena.nodes.push(#mu(if has_name then name else #none, TypeId(raw: scc_summary))),
+    carriers = arena.carriers.push(CarrierMask(bits: carriers)),
+    full_carriers = arena.full_carriers.push(CarrierMask(bits: full)),
+    mu_meta = arena.mu_meta.push(meta),
+  };
+  ArenaTy(arena: next_arena, id:)
+};
+
+/// Interns a node, appending newly discovered binders to the solver queue.
+try_intern_raw_node(
+  arena: TypeArena,
+  node: TypeNode,
+  pending: [int],
+) -> SolverInternRes = match arena_try_intern_raw_node(arena, node, []) {
+  #err(e) -> #refusal(e),
+  #ok(r) -> #ok(
+    SolverInternOut(
+      arena: r.arena,
+      id: r.id.raw,
+      pending: if r.pending.len == 0 then pending else pending.push(r.id.raw),
+    ),
+  ),
+};

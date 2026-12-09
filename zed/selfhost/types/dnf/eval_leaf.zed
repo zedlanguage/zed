@@ -1,0 +1,173 @@
+//! Leaf node conversion and shared-DAG reference counting for `types.dnf_eval`.
+//!
+//! Separated from `dnf_eval.zed` so every module stays comfortably under 500 LOC.
+//!
+//! Mirrors the leaf conversion and shared-node counting of `crates/zed-types/src/dnf_eval.rs`.
+
+import types.arena_node.{TypeArena, TypeNode, record_type_is_any_struct};
+
+import types.dnf.{Dnf, DnfRes, dnf_empty, dnf_full};
+
+import types.dnf.domain_parts.{float_keys};
+
+import types.dnf.indices.{raw_ids, unfolded_index};
+
+import types.dnf.scalar_float.{FloatSet};
+
+import types.dnf_atom.{atom_set_all, atom_set_bare_tag, atom_set_payload_tag};
+
+import types.dnf_compound.{compound_dnf_full, compound_dnf_single};
+
+import types.dnf_scalar.{int_set_from_domain};
+
+import types.error.{TypeRefusal, refusal_recursive_budget_exceeded};
+
+import types.float_domain.{KeyRange};
+
+/// Explicit worklist operation for iterative DNF evaluation.
+///
+/// ## Variants
+/// - [#eval]: Evaluate `TypeId`.
+/// - [#saveMemo]: Cache the top [Dnf] for shared `TypeId`.
+/// - [#neg]: Complement top [Dnf].
+/// - [#union]: Pop and union `n` [Dnf] values.
+/// - [#inter]: Pop and intersect `n` [Dnf] values.
+/// - [#diff]: Subtract top `rhs` from `lhs` (`lhs & !rhs`).
+type DnfOp = #eval(int) | #saveMemo(int) | #neg | #union(int) | #inter(int) | #diff;
+
+/// Returns the deterministic refusal for open or non-contractive recursive types.
+///
+/// ## Returns
+/// [TypeRefusal] with `#recursiveBudgetExceeded`.
+open_mu_refusal() -> TypeRefusal = refusal_recursive_budget_exceeded(
+  "open or non-contractive recursive type has no set-theoretic meaning (design/04-01 §2.3)",
+);
+
+/// Counts shared Boolean/`Mu` nodes reachable from [ops] so memoization only stores shared nodes.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ops]: Initial DNF worklist.
+///
+/// ## Returns
+/// Map `id -> use_count` containing only nodes visited `> 1` times.
+count_shared_bool_nodes(arena: TypeArena, ops: [DnfOp]) -> Map(int, int) {
+  ei: [int] = [];
+  init_walk = loop i {
+    while i < ops.len;
+    initial .acc = ei;
+    op = ops[i] else #outOfBounds -> #neg;
+    acc' = match op { #eval(id) -> acc.push(id), _ -> acc };
+  }.acc;
+  empty_counts: Map(int, int) = {};
+  counts = loop {
+    initial walk: [int] = init_walk;
+    initial .cnt = empty_counts;
+    while walk.len > 0;
+    pop_res: ([int], int) = walk.pop() else #empty -> (ei, -1);
+    (wrest, id) = pop_res;
+    prev = cnt.get(id) else #notFound -> 0;
+    match arena.nodes[id] {
+      #union(items_ids) -> {
+        items = raw_ids(items_ids);
+        cnt' = cnt.set(id, prev + 1);
+        walk' = if prev == 0 then wrest.concat(items) else wrest;
+      },
+      #inter(items_ids) -> {
+        items = raw_ids(items_ids);
+        cnt' = cnt.set(id, prev + 1);
+        walk' = if prev == 0 then wrest.concat(items) else wrest;
+      },
+      #neg({ raw: inner }) -> {
+        cnt' = cnt.set(id, prev + 1);
+        walk' = if prev == 0 then wrest.push(inner) else wrest;
+      },
+      #diff({ raw: lhs }, { raw: rhs }) -> {
+        cnt' = cnt.set(id, prev + 1);
+        walk' = if prev == 0 then wrest.push(lhs).push(rhs) else wrest;
+      },
+      #mu(_, _) -> {
+        match unfolded_index(arena, id) {
+          #notFound -> {
+            walk' = wrest;
+          },
+          unf -> {
+            cnt' = cnt.set(id, prev + 1);
+            walk' = if prev == 0 then wrest.push(unf) else wrest;
+          },
+        };
+      },
+      _ -> {
+        walk' = wrest;
+      },
+    };
+  }.cnt;
+  ks = counts.keys();
+  loop i {
+    while i < ks.len;
+    initial .out = empty_counts;
+    k = ks[i] else #outOfBounds -> 0;
+    c = counts.get(k) else #notFound -> 0;
+    out' = if c > 1 then out.set(k, c) else out;
+  }.out
+}
+
+/// Converts a non-Boolean, non-`Mu` leaf [TypeNode] into its exact carrier-partitioned [Dnf].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [id]: `TypeId` handle for [node].
+/// - [node]: Canonical [TypeNode].
+///
+/// ## Returns
+/// [DnfRes].
+leaf_node_to_dnf(arena: TypeArena, id: int, node: TypeNode) -> DnfRes {
+  base = dnf_empty();
+  match node {
+    #never -> #ok(base),
+    #any -> #ok(dnf_full()),
+    #unit -> #ok(base with { unit = true }),
+    #bool -> #ok(base with { bool_bits = 3 }),
+    #boolLit(b) -> #ok(base with { bool_bits = if b then 2 else 1 }),
+    #int(dom) -> #ok(base with { int_set = int_set_from_domain(dom) }),
+    #rat -> #ok(base with { rat = true }),
+    #float(fd) -> {
+      er: [KeyRange] = [];
+      ranges = if fd.iv.has_bounds then [KeyRange(lo: float_keys(fd).lo, hi: float_keys(fd).hi)] else er;
+      fs = FloatSet(ranges:, may_nan: fd.iv.may_nan);
+      out = match fd.kind {
+        #f16 -> base with { f16 = fs },
+        #bf16 -> base with { bf16 = fs },
+        #f32 -> base with { f32 = fs },
+        #f64 -> base with { f64 = fs },
+      };
+      #ok(out)
+    },
+    #utf8String -> #ok(base with { str_ty = true }),
+    #bytes -> #ok(base with { bytes_ty = true }),
+    #anyAtom -> #ok(base with { atoms = atom_set_all() }),
+    #atom(sym) -> #ok(base with { atoms = atom_set_bare_tag(sym) }),
+    #atomPayload(tag, { raw: payload }) -> {
+      #ok(base with { atoms = atom_set_payload_tag(arena, tag, payload) })
+    },
+    #tuple(_) -> #ok(base with { tuples = compound_dnf_single(id) }),
+    #record(rec) -> if record_type_is_any_struct(rec) {
+      #ok(base with { structs = compound_dnf_full() })
+    } else { #ok(base with { structs = compound_dnf_single(id) }) },
+    #fnTy(params_ids, _) -> {
+      s = compound_dnf_single(id);
+      if params_ids.len == 1 { #ok(base with { fns = s, maps = s, arrays = s, sets = s }) } else {
+        #ok(base with { fns = s })
+      }
+    },
+    #array(_, _) -> #ok(base with { arrays = compound_dnf_single(id) }),
+    #set(_) -> #ok(base with { sets = compound_dnf_single(id) }),
+    #morphism(_, _, _, _) -> {
+      s = compound_dnf_single(id);
+      #ok(base with { maps = s, sets = s })
+    },
+    #range(_, _) -> #ok(base with { ranges = compound_dnf_single(id) }),
+    #muVar(_) -> #refusal(open_mu_refusal()),
+    _ -> #ok(base),
+  }
+}

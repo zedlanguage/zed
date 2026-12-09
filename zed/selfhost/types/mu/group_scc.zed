@@ -1,0 +1,273 @@
+//! Mutual-SCC local equation remapping, member allocation, and 1-step unfolding precomputation helpers for
+//! `mu_group` lowering.
+//!
+//! Mirrors `build_local_scc_eqs` and the allocation/unfolding passes of `lower_mutual_scc` in
+//! `crates/zed-types/src/mu_group.rs`.
+
+import hash.fx.{fx_hasher_new};
+
+import domains.core_ds.{set_int};
+
+import types.arena_node.{MuGroupEq, TypeArena, TypeId};
+
+import types.carrier.{carrier_mask_empty};
+
+import types.error.{TypeRefusal};
+
+import types.mu.member.{SolverInternOut, alloc_mu_group_member};
+
+import types.mu.subst_steps.{VarRewrite};
+
+import types.mu_subst.{rewrite_mu_vars};
+
+/// Result of rewriting a mutual SCC's equation bodies into local indices `0..m`.
+///
+/// ## Fields
+/// - [arena]: Updated owning type arena.
+/// - [eqs]: Canonical local equations binding `MuVar(0..m)`.
+/// - [pending]: Updated pending `Mu` unfolding queue.
+struct LocalEqsOut { arena: TypeArena, eqs: [MuGroupEq], pending: [int] }
+
+/// Result of allocating mutual SCC member handles and computing their 1-step unfoldings.
+///
+/// ## Fields
+/// - [arena]: Updated owning type arena.
+/// - [mu_ids]: Allocated closed `Mu` `TypeId` handles for `0..m`.
+/// - [unfolded_bodies]: Precomputed 1-step unfolded body `TypeId` per member.
+/// - [pending]: Updated pending `Mu` unfolding queue.
+struct AllocUnfoldOut { arena: TypeArena, mu_ids: [int], unfolded_bodies: [int], pending: [int] }
+
+/// Hashes local equations into the negative bucket range. Canonical node hashes occupy nonnegative slots.
+group_bucket(local_eqs: [MuGroupEq]) -> int {
+  dummy = MuGroupEq(name: #none, body: TypeId(raw: 0));
+  h = loop i {
+    while i < local_eqs.len;
+    initial .state = fx_hasher_new();
+    eq = local_eqs[i] else #outOfBounds -> dummy;
+    name_key = match eq.name { #none -> 0, sym -> sym + 1 };
+    state' = state.add_word(name_key).add_word(eq.body.raw);
+  }.state;
+  -1 - h.finish
+}
+
+/// Builds a dense table or sparse map [VarRewrite] remapping global `scc[l] -> l`.
+///
+/// Uses a dense table when `def_count <= 2 * scc.len` and a sparse `Map` otherwise, matching
+/// `LocalRemap::{Dense, Sparse}` in `mu_group.rs`.
+///
+/// ## Params
+/// - [def_count]: Total number of definitions in the enclosing `mu_group`.
+/// - [scc]: Sorted global indices belonging to this SCC.
+///
+/// ## Returns
+/// `#remap(table)` or `#remapMap(map)` variable-rewrite operator.
+local make_scc_remap_op(def_count: int, scc: [int]) -> VarRewrite = if def_count <= scc.len * 2 {
+  ei: [int] = [];
+  base = loop i {
+    while i < def_count;
+    initial .t = ei;
+    t' = t.push(i);
+  }.t;
+  tbl = loop l {
+    while l < scc.len;
+    initial .t = base;
+    g = scc[l] else #outOfBounds -> -1;
+    t' = set_int(t, g, l);
+  }.t;
+  #remap(tbl)
+} else {
+  empty_map: Map(int, int) = {};
+  mp = loop l {
+    while l < scc.len;
+    initial .m = empty_map;
+    g = scc[l] else #outOfBounds -> -1;
+    m' = m.set(g, l);
+  }.m;
+  #remapMap(mp)
+};
+
+/// Rewrites every SCC member body by substituting resolved upstream SCCs and remapping in-SCC variables into
+/// dense local indices `0..scc.len`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [defs]: Full recursive group equations.
+/// - [scc]: Sorted global indices belonging to this mutual SCC.
+/// - [resolved]: Previously lowered equations `(has_ty, ty_id)`.
+/// - [has_resolved]: `true` iff at least one earlier SCC has been lowered.
+/// - [pending]: Pending `Mu` unfolding worklist.
+///
+/// ## Returns
+/// `#ok(LocalEqsOut)` or `#refusal(TypeRefusal)`.
+build_local_scc_eqs(
+  arena: TypeArena,
+  defs: [MuGroupEq],
+  scc: [int],
+  resolved: [(bool, int)],
+  has_resolved: bool,
+  pending: [int],
+) -> #ok(LocalEqsOut) | #refusal(TypeRefusal) {
+  identity_scc = loop l {
+    while l < scc.len;
+    initial .id_ok = true;
+    id_ok' = id_ok && (scc[l] else #outOfBounds -> -1) == l;
+  }.id_ok;
+  remap_op = make_scc_remap_op(defs.len, scc);
+  empty_eqs: [MuGroupEq] = [];
+  dummy = MuGroupEq(name: #none, body: arena.never);
+  // Two-step rewrite per equation: substitute upstream SCCs, then compact indices to `0..m`.
+  fin = loop i {
+    while i < scc.len;
+    initial .ar = arena;
+    initial .pend = pending;
+    initial .eqs = empty_eqs;
+    initial .refused = false;
+    initial .refusal = TypeRefusal(kind: #capacityOverflow, reason: "", repair_hint: "");
+    if !refused {
+      g = scc[i] else #outOfBounds -> 0;
+      eq = defs[g] else #outOfBounds -> dummy;
+      s1_res = if has_resolved { rewrite_mu_vars(ar, eq.body.raw, #substSlice(resolved), pend) } else {
+        #ok(SolverInternOut(arena: ar, id: eq.body.raw, pending: pend))
+      };
+      match s1_res {
+        #refusal(r) -> {
+          refused' = true;
+          refusal' = r;
+        },
+        #ok(s1) -> {
+          s2_res = if identity_scc { #ok(s1) } else {
+            rewrite_mu_vars(s1.arena, s1.id, remap_op, s1.pending)
+          };
+          match s2_res {
+            #refusal(r) -> {
+              ar' = s1.arena;
+              pend' = s1.pending;
+              refused' = true;
+              refusal' = r;
+            },
+            #ok(s2) -> {
+              ar' = s2.arena;
+              pend' = s2.pending;
+              eqs' = eqs.push(
+                MuGroupEq(
+                  name: if match eq.name { #none -> false, _ -> true } then (eq.name
+                    else #none -> 0) else #none,
+                  body: TypeId(raw: s2.id),
+                ),
+              );
+            },
+          };
+        },
+      };
+    };
+  };
+  if fin.refused { #refusal(fin.refusal) } else {
+    #ok(LocalEqsOut(arena: fin.ar, eqs: fin.eqs, pending: fin.pend))
+  }
+}
+
+/// Substitutes `MuVar(j) := mu_ids[j]` across each local SCC body to precompute exact 1-step unfoldings for
+/// every mutual SCC member.
+///
+/// ## Params
+/// - [arena]: Owning type arena after member allocation.
+/// - [local_eqs]: Canonical local SCC equations.
+/// - [mu_ids]: Newly allocated closed `Mu` member handles `0..m`.
+/// - [pending]: Pending `Mu` unfolding worklist.
+///
+/// ## Returns
+/// `#ok(AllocUnfoldOut)` or `#refusal(TypeRefusal)`.
+local unfold_scc_bodies(arena: TypeArena, local_eqs: [MuGroupEq], mu_ids: [int], pending: [int]) -> #ok(
+  AllocUnfoldOut,
+)
+  | #refusal(TypeRefusal) {
+  m = local_eqs.len;
+  empty_repl: [(bool, int)] = [];
+  repls = loop i {
+    while i < m;
+    initial .acc = empty_repl;
+    acc' = acc.push((true, mu_ids[i] else #outOfBounds -> arena.never.raw));
+  }.acc;
+  ei: [int] = [];
+  dummy_eq = MuGroupEq(name: #none, body: arena.never);
+  unf = loop i {
+    while i < m;
+    initial .ar = arena;
+    initial .pend = pending;
+    initial .bodies = ei;
+    initial .refused = false;
+    initial .refusal = TypeRefusal(kind: #capacityOverflow, reason: "", repair_hint: "");
+    if !refused {
+      eq = local_eqs[i] else #outOfBounds -> dummy_eq;
+      match rewrite_mu_vars(ar, eq.body.raw, #substSlice(repls), pend) {
+        #refusal(r) -> {
+          refused' = true;
+          refusal' = r;
+        },
+        #ok(out) -> {
+          ar' = out.arena;
+          pend' = out.pending;
+          bodies' = bodies.push(out.id);
+        },
+      };
+    };
+  };
+  if unf.refused { #refusal(unf.refusal) } else {
+    #ok(AllocUnfoldOut(arena: unf.ar, mu_ids:, unfolded_bodies: unf.bodies, pending: unf.pend))
+  }
+}
+
+/// Allocates distinct non-hash-consed `Mu` member handles for an SCC and computes their precomputed 1-step
+/// unfolded bodies.
+///
+/// ## Params
+/// - [arena]: Owning type arena (after `scc_summary` union and capacity check).
+/// - [local_eqs]: Canonical local SCC equations.
+/// - [member_carriers]: Precomputed `(carriers, full_carriers)` per member.
+/// - [scc_summary]: Union of all local equation bodies.
+/// - [pending]: Pending `Mu` unfolding worklist.
+///
+/// ## Returns
+/// `#ok(AllocUnfoldOut)` or `#refusal(TypeRefusal)`.
+alloc_and_unfold_scc(
+  arena: TypeArena,
+  local_eqs: [MuGroupEq],
+  member_carriers: [(int, int)],
+  scc_summary: int,
+  pending: [int],
+) -> #ok(AllocUnfoldOut) | #refusal(TypeRefusal) {
+  m = local_eqs.len;
+  ei: [int] = [];
+  dummy_eq = MuGroupEq(name: #none, body: arena.never);
+  alloc = loop i {
+    while i < m;
+    initial .ar = arena;
+    initial .ids = ei;
+    initial .refused = false;
+    initial .refusal = TypeRefusal(kind: #capacityOverflow, reason: "", repair_hint: "");
+    if !refused {
+      eq = local_eqs[i] else #outOfBounds -> dummy_eq;
+      (c, f) = member_carriers[i] else #outOfBounds -> (carrier_mask_empty().bits, carrier_mask_empty().bits);
+      match alloc_mu_group_member(
+        ar,
+        match eq.name { #none -> false, _ -> true },
+        eq.name else #none -> 0,
+        scc_summary,
+        c,
+        f,
+      ) {
+        #refusal(r) -> {
+          refused' = true;
+          refusal' = r;
+        },
+        ok -> {
+          ar' = ok.arena;
+          ids' = ids.push(ok.id);
+        },
+      };
+    };
+  };
+  if alloc.refused { #refusal(alloc.refusal) } else {
+    unfold_scc_bodies(alloc.ar, local_eqs, alloc.ids, pending)
+  }
+}

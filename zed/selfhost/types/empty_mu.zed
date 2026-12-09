@@ -1,0 +1,298 @@
+//! Coinductive assumption stack enter/pop, sound Tarjan-SCC provisional memoization, active subsumption, and
+//! structural polynomial boundary enforcement for recursive `mu`-type emptiness and subtyping.
+//!
+//! Mirrors `CoindState::{enter, pop, record_non_coind}` from `crates/zed-types/src/empty_mu.rs` (importing
+//! `CoindState` from `types.empty.coind` and `HypIndex` from `types.empty.hyp_index`).
+
+import types.arena_node.{TypeArena};
+
+import types.empty.coind.{
+  CoindState,
+  coind_active_get,
+  coind_active_remove,
+  coind_active_set,
+  coind_count_mu_heads,
+  coind_get_memo,
+  coind_insert_memo,
+  coind_key_contains_mu,
+  coind_key_is_pure_empty,
+  coind_update_top_deps,
+};
+
+import types.empty.coind_key.{ActiveHyp, CoindKey, active_hyp_empty};
+
+import types.empty.hyp_index.{hyp_index_check_poly, hyp_index_find_subsuming, hyp_index_pop, hyp_index_push};
+
+import types.empty.states.{OptionalBound, opt_int_none, opt_int_some};
+
+import types.error.{TypeRefusal, refusal_recursive_budget_exceeded};
+
+/// Outcome of inspecting a [CoindKey] against memo tables and the active coinductive hypothesis stack.
+///
+/// ## Variants
+/// - [#resolved]: Already decided (memoized or coinductively discharged).
+/// - [#pushed]: Pushed onto active stack; caller must schedule `#popCoind`.
+/// - [#nonRecursive]: Not recursive (`!contains_mu`); proceed without pushing a frame.
+type CoindLookup = #resolved(bool) | #pushed | #nonRecursive;
+
+/// Result pair returning updated [CoindState] and [CoindLookup].
+///
+/// ## Fields
+/// - [coind]: Updated coinductive state.
+/// - [lookup]: Resolution verdict.
+struct CoindEnterOut { coind: CoindState, lookup: CoindLookup }
+
+/// Fallible result of [coind_enter].
+///
+/// ## Variants
+/// - [#ok]: Entry resolved or pushed.
+/// - [#refusal]: Unguarded/non-monotone cycle or polynomial-core refusal.
+type CoindEnterRes = #ok(CoindEnterOut) | #refusal(TypeRefusal);
+
+/// Discharges an exact active hypothesis hit at [hit_idx] or refuses unguarded/non-monotone cycles.
+///
+/// ## Params
+/// - [st]: Coinductive state.
+/// - [key]: Repeated coinductive key.
+/// - [hit_idx]: Stack index of the matching active frame.
+/// - [neg_depth]: Current polarity negation depth.
+///
+/// ## Returns
+/// [CoindEnterRes].
+local discharge_exact_hit(st: CoindState, key: CoindKey, hit_idx: int, neg_depth: int) -> CoindEnterRes {
+  hyp = st.active_stack[hit_idx] else #outOfBounds -> active_hyp_empty();
+  if st.guard_depth > hyp.guard_depth && neg_depth == hyp.neg_depth {
+    verdict = !(coind_key_is_pure_empty(key) && st.fn_depth > hyp.fn_depth);
+    next_stack = if verdict { coind_update_top_deps(st.active_stack, true, hit_idx, false, 0) } else {
+      coind_update_top_deps(st.active_stack, false, 0, true, hit_idx)
+    };
+    #ok(CoindEnterOut(coind: st with { active_stack = next_stack }, lookup: #resolved(verdict)))
+  } else { #refusal(refusal_recursive_budget_exceeded("unguarded or non-monotone coinductive cycle")) }
+}
+
+/// Searches active `Empty`, `Subtype`, and `ConjDiff` frames for one subsuming `(pos, neg)`.
+///
+/// ## Params
+/// - [st]: Coinductive state.
+/// - [pos]: Sorted positive `TypeId`s.
+/// - [neg]: Sorted negative `TypeId`s.
+/// - [neg_depth]: Current polarity negation depth.
+///
+/// ## Returns
+/// [OptionalBound] holding the smallest subsuming frame index if found.
+local find_subsuming_hyp(st: CoindState, pos: [int], neg: [int], neg_depth: int) -> OptionalBound {
+  // Check active `Empty(p)` hypotheses for any `p ∈ pos`.
+  best0 = loop i {
+    while i < pos.len;
+    initial .best = opt_int_none();
+    p = pos[i] else #outOfBounds -> 0;
+    if st.active_empty.contains(p) {
+      idx = st.active_empty.get(p) else #notFound -> 0;
+      hyp = st.active_stack[idx] else #outOfBounds -> active_hyp_empty();
+      if st.guard_depth > hyp.guard_depth && neg_depth == hyp.neg_depth && st.fn_depth == hyp.fn_depth {
+        if !best.has || idx < best.val {
+          best' = opt_int_some(idx);
+        };
+      };
+    };
+  }.best;
+  sub_idx = hyp_index_find_subsuming(
+    st.hyp_index,
+    st.active_stack,
+    st.guard_depth,
+    st.fn_depth,
+    pos,
+    neg,
+    neg_depth,
+  );
+  if sub_idx.has && (!best0.has || sub_idx.val < best0.val) then sub_idx else best0
+}
+
+/// Pushes a new [ActiveHyp] frame onto [st] after memo/hit/polynomial checks pass.
+///
+/// ## Params
+/// - [st]: Current coinductive state.
+/// - [key]: Canonical coinductive key.
+/// - [neg_depth]: Current negation depth.
+/// - [pos_mu_ge2]: Whether `pos` has `>= 2` `Mu` heads.
+/// - [neg_mu_ge2]: Whether `neg` has `>= 2` `Mu` heads.
+///
+/// ## Returns
+/// [CoindEnterRes] with `#pushed`.
+local push_active_frame(
+  st: CoindState,
+  key: CoindKey,
+  neg_depth: int,
+  pos_mu_ge2: bool,
+  neg_mu_ge2: bool,
+) -> CoindEnterRes {
+  idx = st.active_stack.len;
+  // Initializing dependency watermarks to `idx` satisfies `dep < my_idx` iff an outer frame was hit.
+  frame = ActiveHyp(
+    key:,
+    guard_depth: st.guard_depth,
+    fn_depth: st.fn_depth,
+    neg_depth:,
+    pos_mu_ge2:,
+    neg_mu_ge2:,
+    min_dep_idx: idx,
+    min_false_dep_idx: idx,
+    provisional_base: st.provisional_true.len,
+  );
+  st1 = coind_active_set(st, key, idx);
+  st2 = st1 with {
+    hyp_index = hyp_index_push(st1.hyp_index, key, idx, pos_mu_ge2, neg_mu_ge2),
+    active_stack = st1.active_stack.push(frame),
+  };
+  #ok(CoindEnterOut(coind: st2, lookup: #pushed))
+}
+
+/// Looks up [key] in memo tables and the active coinductive hypothesis stack.
+///
+/// Exact `Empty` (`$O(|V|)$`) and `Subtype` (`$O(|V|^2)$`) queries run without arbitrary step counters.
+/// Multi-way `ConjDiff` keys use active coinductive subsumption and enforce the polynomial core boundary.
+///
+/// ## Params
+/// - [st]: Current coinductive state.
+/// - [arena]: Type arena.
+/// - [key]: Coinductive key to check or push.
+/// - [neg_depth]: Current negation polarity depth.
+///
+/// ## Returns
+/// [CoindEnterRes].
+coind_enter(
+  st: CoindState,
+  arena: TypeArena,
+  key: CoindKey,
+  neg_depth: int,
+) -> CoindEnterRes = match coind_get_memo(st, key) {
+  #notFound -> if !coind_key_contains_mu(arena, key) {
+    #ok(CoindEnterOut(coind: st, lookup: #nonRecursive))
+  } else {
+    exact = coind_active_get(st, key);
+    if exact.has { discharge_exact_hit(st, key, exact.val, neg_depth) } else {
+      match key {
+        #conjDiff(pair) -> {
+          (pos, neg) = pair;
+          sub_hit = find_subsuming_hyp(st, pos, neg, neg_depth);
+          if sub_hit.has {
+            ns = coind_update_top_deps(st.active_stack, true, sub_hit.val, false, 0);
+            #ok(CoindEnterOut(coind: st with { active_stack = ns }, lookup: #resolved(true)))
+          } else {
+            pos_mu = coind_count_mu_heads(arena, pos);
+            neg_mu = coind_count_mu_heads(arena, neg);
+            match hyp_index_check_poly(st.hyp_index, pos_mu, neg_mu, pos, neg) {
+              #refusal(r) -> #refusal(r),
+              #ok -> push_active_frame(st, key, neg_depth, pos_mu >= 2, neg_mu >= 2),
+            }
+          }
+        },
+        _ -> push_active_frame(st, key, neg_depth, false, false),
+      }
+    }
+  },
+  cached -> #ok(CoindEnterOut(coind: st, lookup: #resolved(cached))),
+};
+
+/// Commits all provisional keys from `provisional_base..` into session memos as `true`.
+///
+/// ## Params
+/// - [st]: Coinductive state.
+/// - [base]: Starting offset in `st.provisional_true`.
+///
+/// ## Returns
+/// Updated [CoindState] with `provisional_true` truncated to [base].
+local commit_provisional_true(st: CoindState, base: int) -> CoindState {
+  ek: [CoindKey] = [];
+  loop {
+    initial .cur = st;
+    while cur.provisional_true.len > base;
+    (rest, prov) = cur.provisional_true.pop() else #empty -> (ek, #empty(0));
+    cur' = coind_insert_memo(cur with { provisional_true = rest }, prov, true);
+  }.cur
+}
+
+/// Pops the topmost active coinductive hypothesis after its subgoal produces [val], soundly committing closed
+/// SCC verdicts to memo tables while discarding provisional entries whenever a frame fails or depends on an
+/// outer closure-cycle assumption.
+///
+/// ## Params
+/// - [st]: Current coinductive state.
+/// - [val]: Subgoal boolean result.
+/// - [saw_conservative]: `true` if a conservative fallback fired during the query.
+///
+/// ## Returns
+/// Updated [CoindState].
+coind_pop(st: CoindState, val: bool, saw_conservative: bool) -> CoindState = if st.active_stack.len == 0 {
+  st
+} else {
+  ea: [ActiveHyp] = [];
+  (rest_stack, frame) = st.active_stack.pop() else #empty -> (ea, active_hyp_empty());
+  my_idx = rest_stack.len;
+  st1 = coind_active_remove(
+    st with {
+      active_stack = rest_stack,
+      hyp_index = hyp_index_pop(st.hyp_index, frame.key, my_idx, frame.pos_mu_ge2, frame.neg_mu_ge2),
+    },
+    frame.key,
+  );
+  outer_false_dep = frame.min_false_dep_idx < my_idx;
+  outer_true_dep = frame.min_dep_idx < my_idx;
+  if val {
+    if !outer_true_dep && !outer_false_dep {
+      commit_provisional_true(coind_insert_memo(st1, frame.key, true), frame.provisional_base)
+    } else {
+      next_prov = if outer_false_dep {
+        truncate_provisional(st1.provisional_true, frame.provisional_base)
+      } else { st1.provisional_true.push(frame.key) };
+      next_stack = coind_update_top_deps(
+        st1.active_stack,
+        outer_true_dep,
+        frame.min_dep_idx,
+        outer_false_dep,
+        frame.min_false_dep_idx,
+      );
+      st1 with { active_stack = next_stack, provisional_true = next_prov }
+    }
+  } else {
+    st2 = st1 with { provisional_true = truncate_provisional(st1.provisional_true, frame.provisional_base) };
+    if outer_true_dep || outer_false_dep {
+      next_stack = coind_update_top_deps(
+        st2.active_stack,
+        outer_true_dep,
+        frame.min_dep_idx,
+        outer_false_dep,
+        frame.min_false_dep_idx,
+      );
+      st2 with { active_stack = next_stack }
+    } else if !saw_conservative { coind_insert_memo(st2, frame.key, false) } else { st2 }
+  }
+};
+
+/// Records a non-coinductive memo verdict when safe (uncontaminated by active outer coinductive frames and
+/// uncontaminated by conservative fallbacks).
+///
+/// ## Params
+/// - [st]: Coinductive state.
+/// - [key]: Completed key.
+/// - [val]: Boolean verdict.
+/// - [saw_conservative]: Whether a conservative fallback occurred.
+///
+/// ## Returns
+/// Updated [CoindState].
+coind_record_non_coind(
+  st: CoindState,
+  key: CoindKey,
+  val: bool,
+  saw_conservative: bool,
+) -> CoindState = if !val && saw_conservative || st.active_stack.len > 0 { st } else {
+  coind_insert_memo(st, key, val)
+};
+
+/// Discards provisional keys above [base] when unwinding a dependency.
+local truncate_provisional(keys: [CoindKey], base: int) -> [CoindKey] = loop {
+  initial .rest = keys;
+  while rest.len > base && rest.len > 0;
+  (tail, _) = rest.pop() else #empty -> ([], #empty(0));
+  rest' = tail;
+}.rest;

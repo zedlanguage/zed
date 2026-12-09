@@ -1,0 +1,366 @@
+//! Iterative DNF normalization engine with per-pass shared-DAG memoization (`$O(V + E)$` on linear shared-DAG
+//! type expressions, zero native recursion).
+//!
+//! Mirrors `crates/zed-types/src/dnf_eval.rs` line-by-line (delegating leaf conversion and shared-DAG
+//! counting to `types.dnf.eval_leaf`).
+
+import types.arena_node.{TypeArena};
+
+import types.dnf.{
+  Dnf,
+  DnfRes,
+  dnf_complement,
+  dnf_empty,
+  dnf_full,
+  dnf_inter,
+  dnf_inter_many,
+  dnf_union_many,
+};
+
+import types.dnf.eval_leaf.{DnfOp, count_shared_bool_nodes, leaf_node_to_dnf, open_mu_refusal};
+
+import types.dnf.indices.{solver_capacity, raw_ids, unfolded_index};
+
+import types.dnf.payload_expr.{PayloadExpr};
+
+import types.error.{TypeRefusal};
+
+/// Explicit worklist operation for iterative [PayloadExpr] DNF normalization.
+///
+/// ## Variants
+/// - [#enter]: Visit node index inside `expr.nodes`.
+/// - [#neg]: Complement top [Dnf].
+/// - [#or]: Pop and union `n` [Dnf] values.
+/// - [#and]: Pop and intersect `n` [Dnf] values.
+type PStep = #enter(int) | #neg | #or(int) | #and(int);
+
+/// Splits the last [count] [Dnf] values off [vals], returning `(remaining, drained)`.
+///
+/// ## Params
+/// - [vals]: Value stack.
+/// - [count]: Trailing slice length.
+///
+/// ## Returns
+/// `(prefix, suffix)`.
+local pop_dnf_slice(vals: [Dnf], count: int) -> ([Dnf], [Dnf]) {
+  empty_values: [Dnf] = [];
+  split = loop {
+    initial .rest = vals;
+    initial .backwards = empty_values;
+    while backwards.len < count && rest.len > 0;
+    (tail, child) = rest.pop() else #empty -> (empty_values, dnf_empty());
+    rest' = tail;
+    backwards' = backwards.push(child);
+  };
+  ordered = loop i {
+    while i < split.backwards.len;
+    initial .children = empty_values;
+    child = split.backwards[split.backwards.len - 1 - i] else #outOfBounds -> dnf_empty();
+    children' = children.push(child);
+  }.children;
+  (split.rest, ordered)
+}
+
+/// Pushes `#eval(items[k])` in reverse order onto [ops].
+///
+/// ## Params
+/// - [items]: Child `TypeId` array.
+/// - [ops]: Operation stack.
+///
+/// ## Returns
+/// Extended operation stack.
+local push_eval_rev(items: [int], ops: [DnfOp]) -> [DnfOp] = loop i {
+  while i < items.len;
+  initial .acc = ops;
+  acc' = acc.push(#eval(items[items.len - 1 - i] else #outOfBounds -> 0));
+}.acc;
+
+/// Mutable state for the iterative [eval_dnf_ops] interpreter.
+///
+/// ## Fields
+/// - [ops]: Operation stack.
+/// - [vals]: Evaluated [Dnf] value stack.
+/// - [remaining]: Remaining use counts for shared nodes.
+/// - [memo]: Cached [Dnf]s for shared nodes.
+/// - [refused]: `true` when aborted by a [TypeRefusal].
+/// - [refusal]: Recorded [TypeRefusal].
+struct DnfEvalState {
+  ops: [DnfOp],
+  vals: [Dnf],
+  remaining: Map(int, int),
+  memo: Map(int, Dnf),
+  refused: bool,
+  refusal: TypeRefusal,
+}
+
+/// Evaluates one `#eval(id)` step on [st] (with `ops` already popped).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [st]: Running evaluator state.
+/// - [id]: `TypeId` to expand or materialize.
+///
+/// ## Returns
+/// Updated [DnfEvalState].
+local step_eval_id(arena: TypeArena, st: DnfEvalState, id: int) -> DnfEvalState = if st.remaining.contains(id)
+  && st.memo.contains(id) {
+  rem = st.remaining.get(id) else #notFound -> 0;
+  cached = st.memo.get(id) else #notFound -> dnf_empty();
+  if rem <= 1 {
+    st with { remaining = st.remaining.remove(id), memo = st.memo.remove(id), vals = st.vals.push(cached) }
+  } else { st with { remaining = st.remaining.set(id, rem - 1), vals = st.vals.push(cached) } }
+} else {
+  ops0 = if st.remaining.contains(id) then st.ops.push(#saveMemo(id)) else st.ops;
+  match arena.nodes[id] {
+    #outOfBounds -> st with { ops = ops0, vals = st.vals.push(dnf_empty()) },
+    #union(items_ids) -> {
+      items = raw_ids(items_ids);
+      st with { ops = push_eval_rev(items, ops0.push(#union(items.len))) }
+    },
+    #inter(items_ids) -> {
+      items = raw_ids(items_ids);
+      st with { ops = push_eval_rev(items, ops0.push(#inter(items.len))) }
+    },
+    #neg({ raw: inner }) -> { st with { ops = ops0.push(#neg).push(#eval(inner)) } },
+    #diff({ raw: lhs }, { raw: rhs }) -> {
+      st with { ops = ops0.push(#diff).push(#eval(rhs)).push(#eval(lhs)) }
+    },
+    #mu(_, _) -> match unfolded_index(arena, id) {
+      #notFound -> st with { ops = ops0, refused = true, refusal = open_mu_refusal() },
+      unf -> st with { ops = ops0.push(#eval(unf)) },
+    },
+    node -> match leaf_node_to_dnf(arena, id, node) {
+      #refusal(r) -> st with { ops = ops0, refused = true, refusal = r },
+      #ok(d) -> st with { ops = ops0, vals = st.vals.push(d) },
+    },
+  }
+};
+
+/// Executes a DNF operation worklist [ops] iteratively with shared-DAG memoization.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ops]: Initial [DnfOp] stack.
+///
+/// ## Returns
+/// [DnfRes].
+local eval_dnf_ops(arena: TypeArena, ops: [DnfOp]) -> DnfRes = match solver_capacity(arena) {
+  #refusal(r) -> #refusal(r),
+  _ -> {
+    ed: [Dnf] = [];
+    eo: [DnfOp] = [];
+    em: Map(int, Dnf) = {};
+    init = DnfEvalState(
+      ops:,
+      vals: ed,
+      remaining: count_shared_bool_nodes(arena, ops),
+      memo: em,
+      refused: false,
+      refusal: open_mu_refusal(),
+    );
+    fin = loop {
+      initial .st = init;
+      while !st.refused && st.ops.len > 0;
+      (orest, op) = st.ops.pop() else #empty -> (eo, #neg);
+      st0 = st with { ops = orest };
+      st' = match op {
+        #eval(id) -> step_eval_id(arena, st0, id),
+        #saveMemo(id) -> if st0.remaining.contains(id) && st0.vals.len > 0 {
+          rem = st0.remaining.get(id) else #notFound -> 0;
+          top = st0.vals[st0.vals.len - 1] else #outOfBounds -> dnf_empty();
+          nrem = if rem > 0 then rem - 1 else 0;
+          st0 with { remaining = st0.remaining.set(id, nrem), memo = st0.memo.set(id, top) }
+        } else { st0 },
+        #neg -> if st0.vals.len == 0 { st0 } else {
+          (vrest, v) = st0.vals.pop() else #empty -> (ed, dnf_empty());
+          match dnf_complement(v) {
+            #refusal(r) -> st0 with { vals = vrest, refused = true, refusal = r },
+            #ok(nv) -> st0 with { vals = vrest.push(nv) },
+          }
+        },
+        #union(n) -> {
+          (vrest, part) = pop_dnf_slice(st0.vals, n);
+          st0 with { vals = vrest.push(dnf_union_many(part)) }
+        },
+        #inter(n) -> {
+          (vrest, part) = pop_dnf_slice(st0.vals, n);
+          match dnf_inter_many(part) {
+            #refusal(r) -> st0 with { vals = vrest, refused = true, refusal = r },
+            #ok(acc) -> st0 with { vals = vrest.push(acc) },
+          }
+        },
+        #diff -> {
+          (v1, rhs) = st0.vals.pop() else #empty -> (ed, dnf_empty());
+          (vrest, lhs) = v1.pop() else #empty -> (ed, dnf_empty());
+          match dnf_complement(rhs) {
+            #refusal(r) -> st0 with { vals = vrest, refused = true, refusal = r },
+            #ok(rhs_neg) -> match dnf_inter(lhs, rhs_neg) {
+              #refusal(r) -> st0 with { vals = vrest, refused = true, refusal = r },
+              #ok(res) -> st0 with { vals = vrest.push(res) },
+            },
+          }
+        },
+      };
+    }.st;
+    if fin.refused { #refusal(fin.refusal) } else {
+      (_, ans) = fin.vals.pop() else #empty -> (ed, dnf_empty());
+      #ok(ans)
+    }
+  },
+};
+
+/// Iteratively normalizes [ty] into a carrier-partitioned [Dnf] (zero native recursion).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// [DnfRes].
+normalize_dnf(arena: TypeArena, ty: int) -> DnfRes = eval_dnf_ops(arena, [#eval(ty)]);
+
+/// Iteratively normalizes `sub \ sup` (`sub & !sup`) directly into a [Dnf].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [sub]: Positive `TypeId`.
+/// - [sup]: Subtracted `TypeId`.
+///
+/// ## Returns
+/// [DnfRes].
+normalize_diff_dnf(arena: TypeArena, sub: int, sup: int) -> DnfRes = eval_dnf_ops(
+  arena,
+  [#diff, #eval(sup), #eval(sub)],
+);
+
+/// Iteratively normalizes `$(\bigcap \text{pos}) \setminus (\bigcup \text{neg})$` directly into a [Dnf].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [pos]: Positive conjunct `TypeId`s (empty denotes `any`).
+/// - [neg]: Negative disjunct `TypeId`s.
+///
+/// ## Returns
+/// [DnfRes].
+normalize_conj_diff_dnf(arena: TypeArena, pos: [int], neg: [int]) -> DnfRes {
+  eo: [DnfOp] = [];
+  ops1 = if neg.len > 0 { push_eval_rev(neg, eo.push(#diff).push(#union(neg.len))) } else { eo };
+  ops2 = if pos.len == 0 { ops1.push(#eval(arena.any.raw)) } else if pos.len == 1 {
+    ops1.push(#eval(pos[0] else #outOfBounds -> arena.any.raw))
+  } else { push_eval_rev(pos, ops1.push(#inter(pos.len))) };
+  eval_dnf_ops(arena, ops2)
+}
+
+/// Pushes `#enter(items[k])` in reverse order onto [work].
+///
+/// ## Params
+/// - [items]: Child node indices in `PayloadExpr.nodes`.
+/// - [work]: Worklist stack.
+///
+/// ## Returns
+/// Extended worklist.
+local push_pstep_rev(items: [int], work: [PStep]) -> [PStep] = loop i {
+  while i < items.len;
+  initial .acc = work;
+  acc' = acc.push(#enter(items[items.len - 1 - i] else #outOfBounds -> 0));
+}.acc;
+
+/// Worklist state for iterative [PayloadExpr] normalization.
+///
+/// ## Fields
+/// - [work]: Pending [PStep] operations (top is last).
+/// - [vals]: Value stack of normalized [Dnf] results.
+/// - [refused]: `true` once a DNF operation refused.
+/// - [refusal]: First refusal (valid when [refused]).
+local struct PayNormState { work: [PStep], vals: [Dnf], refused: bool, refusal: TypeRefusal }
+
+/// Pushes [r] onto the value stack, or records its refusal.
+///
+/// ## Params
+/// - [st]: Current state (with the step already popped).
+/// - [r]: Result of one DNF operation.
+///
+/// ## Returns
+/// Updated [PayNormState].
+local pay_push_res(st: PayNormState, r: DnfRes) -> PayNormState = match r {
+  #refusal(e) -> st with { refused = true, refusal = e },
+  #ok(d) -> st with { vals = st.vals.push(d) },
+};
+
+/// Visits payload node [idx]: leaves push a value, connectives schedule their children.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [expr]: Payload Boolean formula.
+/// - [st]: Current state (with the step already popped).
+/// - [idx]: Node index inside `expr.nodes`.
+///
+/// ## Returns
+/// Updated [PayNormState].
+local pay_enter(
+  arena: TypeArena,
+  expr: PayloadExpr,
+  st: PayNormState,
+  idx: int,
+) -> PayNormState = match expr.nodes[idx] else #outOfBounds -> #empty {
+  #empty -> st with { vals = st.vals.push(dnf_empty()) },
+  #any -> st with { vals = st.vals.push(dnf_full()) },
+  #pos(ty) -> pay_push_res(st, normalize_dnf(arena, ty)),
+  // Connectives run after their operands, so they are pushed below them.
+  #not(inner) -> st with { work = st.work.push(#neg).push(#enter(inner)) },
+  #or(items) -> st with { work = push_pstep_rev(items, st.work.push(#or(items.len))) },
+  #and(items) -> st with { work = push_pstep_rev(items, st.work.push(#and(items.len))) },
+};
+
+/// Applies a combining [PStep] (`#neg`, `#or`, `#and`) to the top of the value stack.
+///
+/// ## Params
+/// - [st]: Current state (with the step already popped).
+/// - [step]: Combining step.
+///
+/// ## Returns
+/// Updated [PayNormState].
+local pay_finish(st: PayNormState, step: PStep) -> PayNormState {
+  ed: [Dnf] = [];
+  match step {
+    #neg -> if st.vals.len == 0 { st } else {
+      (vrest, v) = st.vals.pop() else #empty -> (ed, dnf_empty());
+      pay_push_res(st with { vals = vrest }, dnf_complement(v))
+    },
+    #or(n) -> {
+      (vrest, part) = pop_dnf_slice(st.vals, n);
+      st with { vals = vrest.push(dnf_union_many(part)) }
+    },
+    #and(n) -> {
+      (vrest, part) = pop_dnf_slice(st.vals, n);
+      pay_push_res(st with { vals = vrest }, dnf_inter_many(part))
+    },
+    #enter(_) -> st,
+  }
+}
+
+/// Iteratively normalizes a [PayloadExpr] into a [Dnf].
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [expr]: Payload Boolean formula.
+///
+/// ## Returns
+/// [DnfRes].
+normalize_payload_dnf(arena: TypeArena, expr: PayloadExpr) -> DnfRes {
+  ed: [Dnf] = [];
+  ep: [PStep] = [];
+  st0 = PayNormState(work: [#enter(expr.root)], vals: ed, refused: false, refusal: open_mu_refusal());
+  // Post-order walk over an explicit worklist; the first refusal stops it.
+  fin = loop {
+    initial .st = st0;
+    while !st.refused && st.work.len > 0;
+    (wrest, step) = st.work.pop() else #empty -> (ep, #neg);
+    base = st with { work = wrest };
+    st' = match step { #enter(idx) -> pay_enter(arena, expr, base, idx), _ -> pay_finish(base, step) };
+  }.st;
+  if fin.refused { #refusal(fin.refusal) } else {
+    (_, ans) = fin.vals.pop() else #empty -> (ed, dnf_empty());
+    #ok(ans)
+  }
+}

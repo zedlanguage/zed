@@ -1,0 +1,377 @@
+//! Coinductive `EmptyType`, `Subtype`, and `ConjDiff` worklist goal steppers over `CoindState`.
+//!
+//! Mirrors `canonicalize_conj_diff`, `step_empty_type_goal`, `step_subtype_goal`, `try_fast_subtype`, and
+//! `step_conj_diff_goal` from `crates/zed-types/src/empty_mu_steps.rs` in `SyntaxMode::DotAssign`.
+
+import domains.finite_set.{FiniteSet, fs_contains, fs_from_vec};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_full_carriers};
+
+import types.carrier.{carrier_mask_diff, carrier_mask_empty, carrier_mask_intersects};
+
+import types.dnf.indices.{arena_has_invalid_mu, raw_ids};
+
+import types.dnf_eval.{normalize_conj_diff_dnf, normalize_diff_dnf, normalize_dnf};
+
+import types.empty.coind.{CoindState, coind_has_active_hyps};
+
+import types.empty.coind_key.{CoindKey};
+
+import types.empty.goal.{
+  WorkCtx,
+  arr_contains_int,
+  goal_alloc,
+  goal_alloc_all,
+  work_push_id,
+  work_push_node,
+  work_push_val,
+};
+
+import types.empty.states.{opt_memo_none, opt_memo_some};
+
+import types.empty_fast.{OptBool, quick_empty_check, quick_subtype_pair};
+
+import types.empty_mu.{coind_enter};
+
+import types.error.{TypeRefusal, refusal_recursive_budget_exceeded};
+
+/// Canonicalization outcome for `$(\bigcap \text{pos}) \setminus (\bigcup \text{neg})$`.
+///
+/// ## Variants
+/// - [#triviallyEmpty]: Immediately proven empty without normalization.
+/// - [#key]: Canonical [CoindKey] (`#empty`, `#subtype`, or sorted `#conjDiff`).
+type CanonConjDiff = #triviallyEmpty | #key(CoindKey);
+
+/// Output pair returning updated [CoindState] and [WorkCtx] from a `mu` goal stepper.
+///
+/// ## Fields
+/// - [coind]: Updated coinductive state.
+/// - [ctx]: Updated worklist context.
+struct MuStepOut { coind: CoindState, ctx: WorkCtx }
+
+/// Fallible result of stepping an `EmptyType`, `Subtype`, or `ConjDiff` goal.
+///
+/// ## Variants
+/// - [#ok]: Step succeeded with updated [MuStepOut].
+/// - [#refusal]: Open/non-contractive `Mu` or structural [TypeRefusal].
+type MuStepRes = #ok(MuStepOut) | #refusal(TypeRefusal);
+
+/// Constructs the deterministic refusal for open or non-contractive recursive types.
+///
+/// ## Returns
+/// [TypeRefusal] with `#recursiveBudgetExceeded`.
+local invalid_mu_refusal() -> TypeRefusal = refusal_recursive_budget_exceeded(
+  "open or non-contractive recursive type",
+);
+
+/// Filters out every element equal to [drop_val] from [xs].
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [drop_val]: Value to remove.
+///
+/// ## Returns
+/// Filtered integer array.
+local retain_ne(xs: [int], drop_val: int) -> [int] {
+  ei: [int] = [];
+  loop i {
+    while i < xs.len;
+    initial .out = ei;
+    v = xs[i] else #outOfBounds -> 0;
+    if v != drop_val {
+      out' = out.push(v);
+    };
+  }.out
+}
+
+/// Canonicalizes `$(\bigcap \text{pos}) \setminus (\bigcup \text{neg})$` into `#triviallyEmpty` or a
+/// canonical [CoindKey] (`Empty`, `Subtype`, or sorted `ConjDiff`).
+///
+/// ## Params
+/// - [arena]: Type arena (`never` and `any` handles).
+/// - [pos]: Positive conjunct `TypeId`s.
+/// - [neg]: Negative disjunct `TypeId`s.
+///
+/// ## Returns
+/// [CanonConjDiff].
+canonicalize_conj_diff(arena: TypeArena, pos: [int], neg: [int]) -> CanonConjDiff = if arr_contains_int(
+  pos,
+  arena.never.raw,
+)
+  || arr_contains_int(neg, arena.any.raw) { #triviallyEmpty } else {
+  ps = fs_from_vec(retain_ne(pos, arena.any.raw)).elems;
+  ns = fs_from_vec(retain_ne(neg, arena.never.raw)).elems;
+  // Contradictory literal `p ∈ ps ∩ ns` implies immediate emptiness.
+  overlap = loop i {
+    while i < ps.len;
+    initial .hit = false;
+    if !hit {
+      if fs_contains(FiniteSet(elems: ns), ps[i] else #outOfBounds -> -1) {
+        hit' = true;
+      };
+    };
+  }.hit;
+  if overlap { #triviallyEmpty } else if ps.len == 1 && ns.len == 0 {
+    #key(#empty(ps[0] else #outOfBounds -> 0))
+  } else if ps.len == 1 && ns.len == 1 {
+    #key(#subtype((ps[0] else #outOfBounds -> 0, ns[0] else #outOfBounds -> 0)))
+  } else { #key(#conjDiff((ps, ns))) }
+};
+
+/// Evaluates one `#emptyType(ty)` worklist goal with fast paths, memo lookup, coinductive frame entry, and
+/// DNF expansion.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [coind]: Current coinductive state.
+/// - [neg_depth]: Current polarity negation depth.
+/// - [ty]: Target `TypeId`.
+/// - [ctx]: Current worklist context.
+///
+/// ## Returns
+/// [MuStepRes].
+step_empty_type_goal(
+  arena: TypeArena,
+  coind: CoindState,
+  neg_depth: int,
+  ty: int,
+  ctx: WorkCtx,
+) -> MuStepRes = if arena_has_invalid_mu(arena, ty) { #refusal(invalid_mu_refusal()) } else if ty
+  == arena.never.raw { #ok(MuStepOut(coind:, ctx: work_push_val(ctx, true))) } else if ty == arena.any.raw {
+  #ok(MuStepOut(coind:, ctx: work_push_val(ctx, false)))
+} else {
+  match coind.empty_memo.get(ty) {
+    #notFound -> {
+      quick = quick_empty_check(arena, ty);
+      if quick.has {
+        c1 = if !coind_has_active_hyps(coind) {
+          coind with { empty_memo = coind.empty_memo.set(ty, quick.val) }
+        } else { coind };
+        #ok(MuStepOut(coind: c1, ctx: work_push_val(ctx, quick.val)))
+      } else {
+        match coind_enter(coind, arena, #empty(ty), neg_depth) {
+          #refusal(r) -> #refusal(r),
+          #ok(ent) -> match ent.lookup {
+            #resolved(b) -> #ok(MuStepOut(coind: ent.coind, ctx: work_push_val(ctx, b))),
+            #pushed -> match normalize_dnf(arena, ty) {
+              #refusal(r) -> #refusal(r),
+              #ok(dnf) -> {
+                ctx1 = work_push_node(work_push_node(ctx, #popCoind), #dnf(dnf));
+                #ok(MuStepOut(coind: ent.coind, ctx: ctx1))
+              },
+            },
+            #nonRecursive -> match normalize_dnf(arena, ty) {
+              #refusal(r) -> #refusal(r),
+              #ok(dnf) -> {
+                ctx1 = work_push_node(work_push_node(ctx, #recordMemo(#empty(ty))), #dnf(dnf));
+                #ok(MuStepOut(coind: ent.coind, ctx: ctx1))
+              },
+            },
+          },
+        }
+      }
+    },
+    cached -> #ok(MuStepOut(coind:, ctx: work_push_val(ctx, cached))),
+  }
+};
+
+/// `$O(1)` fast-path subtyping checks (reflexivity, top/bottom, memo, full carrier coverage, and direct
+/// scalar/atom comparisons).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [coind]: Current coinductive state.
+/// - [sub]: Candidate subtype `TypeId`.
+/// - [sup]: Candidate supertype `TypeId`.
+///
+/// ## Returns
+/// `(updated_coind, OptBool)`.
+local try_fast_subtype(arena: TypeArena, coind: CoindState, sub: int, sup: int) -> (
+  CoindState,
+  OptBool,
+) = if sub == sup || sub == arena.never.raw || sup == arena.any.raw {
+  (coind, OptBool(has: true, val: true))
+} else {
+  match coind.sub_memo.get((sub, sup)) {
+    #notFound -> {
+      sub_bad = match arena.nodes[sub] { #outOfBounds -> true, _ -> false };
+      sup_bad = match arena.nodes[sup] { #outOfBounds -> true, _ -> false };
+      if sub_bad || sup_bad { (coind, OptBool(has: true, val: false)) } else if carrier_mask_diff(
+        arena_carriers(arena, TypeId(raw: sub)),
+        arena_full_carriers(arena, TypeId(raw: sup)),
+      ).bits
+        == carrier_mask_empty().bits {
+        c1 = if !coind_has_active_hyps(coind) {
+          coind with { sub_memo = coind.sub_memo.set((sub, sup), true) }
+        } else { coind };
+        (c1, OptBool(has: true, val: true))
+      } else {
+        quick = quick_subtype_pair(arena, sub, sup);
+        if quick.has {
+          c1 = if !coind_has_active_hyps(coind) {
+            coind with { sub_memo = coind.sub_memo.set((sub, sup), quick.val) }
+          } else { coind };
+          (c1, quick)
+        } else { (coind, OptBool(has: false, val: false)) }
+      }
+    },
+    cached -> (coind, OptBool(has: true, val: cached)),
+  }
+};
+
+/// Dispatches `sub <: sup` after coinductive frame entry (carrier disjointness, `Inter` right-splitting, or
+/// difference DNF normalization).
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [coind]: Coinductive state after `coind_enter`.
+/// - [pushed]: `true` when a coinductive frame was pushed for `(sub, sup)`.
+/// - [sub]: Subtype `TypeId`.
+/// - [sup]: Supertype `TypeId`.
+/// - [ctx]: Current worklist context.
+///
+/// ## Returns
+/// [MuStepRes].
+local expand_subtype_body(
+  arena: TypeArena,
+  coind: CoindState,
+  pushed: bool,
+  sub: int,
+  sup: int,
+  ctx: WorkCtx,
+) -> MuStepRes = if !carrier_mask_intersects(
+  arena_carriers(arena, TypeId(raw: sub)),
+  arena_carriers(arena, TypeId(raw: sup)),
+) {
+  post = if pushed then #popCoind else #recordMemo(#subtype((sub, sup)));
+  ctx1 = work_push_node(work_push_node(ctx, post), #emptyType(sub));
+  #ok(MuStepOut(coind:, ctx: ctx1))
+} else {
+  match arena.nodes[sup] {
+    #inter(members_ids) -> {
+      ctx0 = if pushed then work_push_node(ctx, #popCoind) else ctx;
+      if members_ids.len == 0 { #ok(MuStepOut(coind:, ctx: work_push_val(ctx0, true))) } else {
+        ei: [int] = [];
+        built = loop i {
+          while i < members_ids.len;
+          initial .pool = ctx0.pool;
+          initial .pending = ei;
+          m = (members_ids[members_ids.len - 1 - i] else #outOfBounds -> TypeId(raw: 0)).raw;
+          g = goal_alloc(pool, #subtype((sub, m)));
+          pool' = g.pool;
+          pending' = pending.push(g.id);
+        };
+        memo = if !pushed then opt_memo_some(#subtype((sub, sup))) else opt_memo_none();
+        ga = goal_alloc_all(built.pool, built.pending, memo);
+        #ok(MuStepOut(coind:, ctx: work_push_id(ctx0 with { pool = ga.pool }, ga.id)))
+      }
+    },
+    _ -> match normalize_diff_dnf(arena, sub, sup) {
+      #refusal(r) -> #refusal(r),
+      #ok(dnf) -> {
+        post = if pushed then #popCoind else #recordMemo(#subtype((sub, sup)));
+        ctx1 = work_push_node(work_push_node(ctx, post), #dnf(dnf));
+        #ok(MuStepOut(coind:, ctx: ctx1))
+      },
+    },
+  }
+};
+
+/// Evaluates one `#subtype((sub, sup))` worklist goal.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [coind]: Current coinductive state.
+/// - [neg_depth]: Current negation polarity depth.
+/// - [sub]: Candidate subtype `TypeId`.
+/// - [sup]: Candidate supertype `TypeId`.
+/// - [ctx]: Current worklist context.
+///
+/// ## Returns
+/// [MuStepRes].
+step_subtype_goal(
+  arena: TypeArena,
+  coind: CoindState,
+  neg_depth: int,
+  sub: int,
+  sup: int,
+  ctx: WorkCtx,
+) -> MuStepRes = if arena_has_invalid_mu(arena, sub) || arena_has_invalid_mu(arena, sup) {
+  #refusal(invalid_mu_refusal())
+} else {
+  (c1, fast) = try_fast_subtype(arena, coind, sub, sup);
+  if fast.has { #ok(MuStepOut(coind: c1, ctx: work_push_val(ctx, fast.val))) } else {
+    match coind_enter(c1, arena, #subtype((sub, sup)), neg_depth) {
+      #refusal(r) -> #refusal(r),
+      #ok(ent) -> match ent.lookup {
+        #resolved(b) -> #ok(MuStepOut(coind: ent.coind, ctx: work_push_val(ctx, b))),
+        #pushed -> expand_subtype_body(arena, ent.coind, true, sub, sup, ctx),
+        #nonRecursive -> expand_subtype_body(arena, ent.coind, false, sub, sup, ctx),
+      },
+    }
+  }
+};
+
+/// Returns `true` iff any `TypeId` in [ids] fails `arena_has_invalid_mu`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ids]: Slice of `TypeId`s.
+///
+/// ## Returns
+/// `true` if any element is an invalid `Mu`.
+local any_invalid_mu(arena: TypeArena, ids: [int]) -> bool = loop i {
+  while i < ids.len;
+  initial .bad = false;
+  bad' = bad || arena_has_invalid_mu(arena, ids[i] else #outOfBounds -> 0);
+}.bad;
+
+/// Evaluates one `#conjDiff((pos, neg))` worklist goal.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [coind]: Current coinductive state.
+/// - [neg_depth]: Current negation polarity depth.
+/// - [pos]: Positive conjunct `TypeId`s.
+/// - [neg]: Negative disjunct `TypeId`s.
+/// - [ctx]: Current worklist context.
+///
+/// ## Returns
+/// [MuStepRes].
+step_conj_diff_goal(
+  arena: TypeArena,
+  coind: CoindState,
+  neg_depth: int,
+  pos: [int],
+  neg: [int],
+  ctx: WorkCtx,
+) -> MuStepRes = if any_invalid_mu(arena, pos) || any_invalid_mu(arena, neg) {
+  #refusal(invalid_mu_refusal())
+} else {
+  match canonicalize_conj_diff(arena, pos, neg) {
+    #triviallyEmpty -> #ok(MuStepOut(coind:, ctx: work_push_val(ctx, true))),
+    #key(#empty(ty)) -> #ok(MuStepOut(coind:, ctx: work_push_node(ctx, #emptyType(ty)))),
+    #key(#subtype(pair)) -> #ok(MuStepOut(coind:, ctx: work_push_node(ctx, #subtype(pair)))),
+    #key(#conjDiff(pair)) -> {
+      (pos_s, neg_s) = pair;
+      key: CoindKey = #conjDiff((pos_s, neg_s));
+      match coind_enter(coind, arena, key, neg_depth) {
+        #refusal(r) -> #refusal(r),
+        #ok(ent) -> match ent.lookup {
+          #resolved(b) -> #ok(MuStepOut(coind: ent.coind, ctx: work_push_val(ctx, b))),
+          #pushed -> match normalize_conj_diff_dnf(arena, pos_s, neg_s) {
+            #refusal(r) -> #refusal(r),
+            #ok(dnf) -> {
+              ctx1 = work_push_node(work_push_node(ctx, #popCoind), #dnf(dnf));
+              #ok(MuStepOut(coind: ent.coind, ctx: ctx1))
+            },
+          },
+          #nonRecursive -> match normalize_conj_diff_dnf(arena, pos_s, neg_s) {
+            #refusal(r) -> #refusal(r),
+            #ok(dnf) -> #ok(MuStepOut(coind: ent.coind, ctx: work_push_node(ctx, #dnf(dnf)))),
+          },
+        },
+      }
+    },
+  }
+};

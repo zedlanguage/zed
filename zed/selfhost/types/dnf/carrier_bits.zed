@@ -1,0 +1,20 @@
+//! Carrier indices used by the solver dispatch tables.
+//!
+//! Mirrors `crates/zed-types/src/carrier.rs`.
+
+import types.carrier.{Carrier, CarrierMask, carrier_bit_index, carrier_from_bit};
+
+import types.carrier_iter.{carrier_mask_to_list};
+
+/// Resolves a carrier bit to its dispatch tag.
+carrier_at(index: int) -> Carrier = carrier_from_bit(index) else #none -> #unit;
+
+/// Returns the ordered bit indices present in a mask.
+mask_to_carriers(mask: int) -> [int] {
+  tags = carrier_mask_to_list(CarrierMask(bits: mask));
+  loop i {
+    while i < tags.len;
+    initial .out: [int] = [];
+    out' = out.push(carrier_bit_index(tags[i] else #outOfBounds -> #unit));
+  }.out
+}

@@ -1,0 +1,448 @@
+//! Tuple and record witness candidate collection helpers for `types.union_witness_compound`.
+//!
+//! Separated from `union_witness_compound.zed` so every module stays well under 500 LOC.
+//!
+//! Mirrors the candidate collection of `crates/zed-types/src/union_witness_compound.rs`.
+
+import domains.units.ext_intern.{str_cmp};
+
+import intern.interner.{StringInterner};
+
+import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, record_type_is_any_struct};
+
+import types.arena_ops_inter.{arena_inter, intersect_records};
+
+import types.dnf.{Dnf};
+
+import types.dnf.domain_parts.{order_sign};
+
+import types.dnf.indices.{field_index, raw_ids, raw_result, symbol_text, typed_ids};
+
+import types.dnf_compound.{CompoundClause, compound_clause_empty};
+
+import types.union.witness_data.{TypeWitness, witness_leaf, witness_tuple};
+
+/// Candidate compound witness generator emitted from tuple/struct DNF clauses.
+///
+/// ## Variants
+/// - [#immediate]: Directly constructed concrete [TypeWitness].
+/// - [#coords]: Coordinate problem `(has_fields, field_names, coords, boxes)`.
+type CompoundCandidate = #immediate(TypeWitness) | #coords((bool, [int], [int], [[int]]));
+
+/// Result of [collect_compound_candidates].
+///
+/// ## Fields
+/// - [arena]: Updated [TypeArena].
+/// - [cands]: Collected [CompoundCandidate] array.
+struct CollectCandsOut { arena: TypeArena, cands: [CompoundCandidate] }
+
+/// Intersects positive tuple clauses into per-coordinate `TypeId` lists.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [pos_conj]: Positive conjunctive literals.
+/// - [pos_disj]: Positive disjunctive literals.
+///
+/// ## Returns
+/// `(updated_arena, tuple_coord_lists)`.
+local collect_pos_tuples(arena: TypeArena, pos_conj: [int], pos_disj: [int]) -> (TypeArena, [[int]]) {
+  ei: [int] = [];
+  eii: [[int]] = [];
+  if pos_conj.len > 0 {
+    // Keep only the tuple literals; Rust `continue`s past the others.
+    tups = loop i {
+      while i < pos_conj.len;
+      initial .tl = eii;
+      p = pos_conj[i] else #outOfBounds -> -1;
+      tl' = match arena.nodes[p] {
+        #tuple(elems_ids) -> {
+          elems = raw_ids(elems_ids);
+          tl.push(elems)
+        },
+        _ -> tl,
+      };
+    }.tl;
+    res = loop i {
+      initial .dead = false;
+      // A width mismatch makes the conjunction empty (Rust returns early).
+      while i < tups.len && !dead;
+      initial .ar = arena;
+      initial .has_acc = false;
+      initial .acc = ei;
+      elems = tups[i] else #outOfBounds -> ei;
+      if !has_acc {
+        has_acc' = true;
+        acc' = elems;
+      } else if acc.len != elems.len {
+        dead' = true;
+      } else {
+        // Intersect coordinate-wise with the running tuple.
+        m = loop k {
+          while k < acc.len;
+          initial .mar = ar;
+          initial .next_acc = ei;
+          ea = acc[k] else #outOfBounds -> mar.never.raw;
+          eb = elems[k] else #outOfBounds -> mar.never.raw;
+          s = raw_result(arena_inter(mar, typed_ids([ea, eb])));
+          mar' = s.arena;
+          next_acc' = next_acc.push(s.id);
+        };
+        ar' = m.mar;
+        acc' = m.next_acc;
+      };
+    };
+    if res.dead || !res.has_acc then (res.ar, eii) else (res.ar, [res.acc])
+  } else {
+    out = loop i {
+      while i < pos_disj.len;
+      initial .acc = eii;
+      p = pos_disj[i] else #outOfBounds -> -1;
+      acc' = match arena.nodes[p] {
+        #tuple(elems_ids) -> {
+          elems = raw_ids(elems_ids);
+          acc.push(elems)
+        },
+        _ -> acc,
+      };
+    }.acc;
+    (arena, out)
+  }
+}
+
+/// Collects tuple coordinate candidates from [clauses] into [out].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [clauses]: Tuple DNF clauses.
+/// - [out]: Candidate accumulator.
+///
+/// ## Returns
+/// `(updated_arena, updated_out)`.
+local collect_tuple_candidates(arena: TypeArena, clauses: [CompoundClause], out: [CompoundCandidate]) -> (
+  TypeArena,
+  [CompoundCandidate],
+) {
+  ei: [int] = [];
+  eii: [[int]] = [];
+  em: Map(int, [[int]]) = {};
+  res = loop i {
+    while i < clauses.len;
+    initial .ar = arena;
+    initial .acc = out;
+    cl = clauses[i] else #outOfBounds -> compound_clause_empty();
+    neg_by_arity = loop j {
+      while j < cl.neg.len;
+      initial .m = em;
+      n = cl.neg[j] else #outOfBounds -> -1;
+      m' = match ar.nodes[n] {
+        #tuple(elems_ids) -> {
+          elems = raw_ids(elems_ids);
+          cur = m.get(elems.len) else #notFound -> eii;
+          m.set(elems.len, cur.push(elems))
+        },
+        _ -> m,
+      };
+    }.m;
+    (a1, pos_tuples) = collect_pos_tuples(ar, cl.pos_conj, cl.pos_disj);
+    ar' = a1;
+    acc' = loop j {
+      while j < pos_tuples.len;
+      initial .cacc = acc;
+      coords = pos_tuples[j] else #outOfBounds -> ei;
+      boxes = neg_by_arity.get(coords.len) else #notFound -> eii;
+      cacc' = cacc.push(#coords((false, ei, coords, boxes)));
+    }.cacc;
+  };
+  (res.ar, res.acc)
+}
+
+/// Returns `true` iff sorted [sub] field names are a subset of sorted [sup] names.
+///
+/// ## Params
+/// - [sub]: Negative record's sorted fields.
+/// - [sup]: Positive record's sorted field `SymId`s.
+///
+/// ## Returns
+/// `true` iff every field name in [sub] appears in [sup].
+local field_subset(sub: [RecordField], sup: [int]) -> bool {
+  dummy = RecordField(name: 0, ty: TypeId(raw: 0));
+  res = loop {
+    initial .i = 0;
+    initial j = 0;
+    initial .ok = true;
+    while ok && i < sub.len && j < sup.len;
+    sn = (sub[i] else #outOfBounds -> dummy).name;
+    pn = sup[j] else #outOfBounds -> 0;
+    if sn == pn {
+      i' = i + 1;
+      j' = j + 1;
+    } else if sn > pn {
+      j' = j + 1;
+    } else {
+      ok' = false;
+    };
+  };
+  res.ok && res.i == sub.len
+}
+
+/// Returns `true` when negative record [neg] can cover instances of a record with fields [pos_names].
+///
+/// ## Params
+/// - [neg]: Negative [RecordType].
+/// - [pos_names]: Sorted `SymId`s of the positive record.
+///
+/// ## Returns
+/// `true` when [neg] is relevant.
+local neg_rec_can_cover(neg: RecordType, pos_names: [int]) -> bool = if neg.open {
+  field_subset(neg.fields, pos_names)
+} else { neg.fields.len == pos_names.len && field_subset(neg.fields, pos_names) };
+
+/// Sorts field indices `0..fields.len` lexicographically by resolved field name.
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [fields]: Record fields.
+///
+/// ## Returns
+/// Permutation of `0..fields.len` sorted by field name string.
+local sort_field_order(interner: StringInterner, fields: [RecordField]) -> [int] {
+  n = fields.len;
+  ei: [int] = [];
+  dummy = RecordField(name: 0, ty: TypeId(raw: 0));
+  init_ord = loop i {
+    while i < n;
+    initial .acc = ei;
+    acc' = acc.push(i);
+  }.acc;
+  if n <= 1 { init_ord } else {
+    loop {
+      initial width = 1;
+      initial .cur = init_ord;
+      while width < n;
+      cur' = loop {
+        initial lo = 0;
+        initial .buf = ei;
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        buf' = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .out = buf;
+          while i < mid || j < hi;
+          if i >= mid {
+            out' = out.push(cur[j] else #outOfBounds -> 0);
+            j' = j + 1;
+          } else if j >= hi {
+            out' = out.push(cur[i] else #outOfBounds -> 0);
+            i' = i + 1;
+          } else {
+            ia = cur[i] else #outOfBounds -> 0;
+            ib = cur[j] else #outOfBounds -> 0;
+            na = symbol_text(interner, (fields[ia] else #outOfBounds -> dummy).name);
+            nb = symbol_text(interner, (fields[ib] else #outOfBounds -> dummy).name);
+            if order_sign(str_cmp(na, nb)) <= 0 {
+              out' = out.push(ia);
+              i' = i + 1;
+            } else {
+              out' = out.push(ib);
+              j' = j + 1;
+            };
+          };
+        }.out;
+        lo' = hi;
+      }.buf;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Collects positive [RecordType]s from a compound clause.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [pos_conj]: Positive conjunctive literals.
+/// - [pos_disj]: Positive disjunctive literals.
+///
+/// ## Returns
+/// `(updated_arena, positive_records)`.
+local collect_pos_records(arena: TypeArena, pos_conj: [int], pos_disj: [int]) -> (TypeArena, [RecordType]) {
+  er: [RecordType] = [];
+  if pos_conj.len > 0 {
+    recs = loop i {
+      while i < pos_conj.len;
+      initial .acc = er;
+      acc' = match arena.nodes[pos_conj[i] else #outOfBounds -> -1] { #record(r) -> acc.push(r), _ -> acc };
+    }.acc;
+    ir = intersect_records(arena, recs);
+    match ir.rec { #none -> (ir.arena, er), r -> (ir.arena, [r]) }
+  } else {
+    recs = loop i {
+      while i < pos_disj.len;
+      initial .acc = er;
+      acc' = match arena.nodes[pos_disj[i] else #outOfBounds -> -1] { #record(r) -> acc.push(r), _ -> acc };
+    }.acc;
+    (arena, recs)
+  }
+}
+
+/// Builds one record [CompoundCandidate] from positive [rec] and negative [neg_recs].
+///
+/// ## Params
+/// - [arena]: Type arena (`any` handle).
+/// - [interner]: String interner.
+/// - [rec]: Positive record type.
+/// - [neg_recs]: All negative record types in the clause.
+///
+/// ## Returns
+/// `#coords((true, field_names, coords, boxes))`.
+local build_record_candidate(
+  arena: TypeArena,
+  interner: StringInterner,
+  rec: RecordType,
+  neg_recs: [RecordType],
+) -> CompoundCandidate {
+  ef: [RecordField] = [];
+  empty_rec = RecordType(fields: ef, open: true);
+  dummy_rf = RecordField(name: 0, ty: TypeId(raw: 0));
+  ei: [int] = [];
+  er: [RecordType] = [];
+  eii: [[int]] = [];
+  pos_names_raw = loop k {
+    while k < rec.fields.len;
+    initial .ns = ei;
+    ns' = ns.push((rec.fields[k] else #outOfBounds -> dummy_rf).name);
+  }.ns;
+  surviving = loop k {
+    while k < neg_recs.len;
+    initial .sacc = er;
+    nr = neg_recs[k] else #outOfBounds -> empty_rec;
+    sacc' = if neg_rec_can_cover(nr, pos_names_raw) then sacc.push(nr) else sacc;
+  }.sacc;
+  ord = sort_field_order(interner, rec.fields);
+  fnames = loop k {
+    while k < ord.len;
+    initial .ns = ei;
+    idx = ord[k] else #outOfBounds -> 0;
+    ns' = ns.push((rec.fields[idx] else #outOfBounds -> dummy_rf).name);
+  }.ns;
+  coords = loop k {
+    while k < ord.len;
+    initial .cs = ei;
+    idx = ord[k] else #outOfBounds -> 0;
+    cs' = cs.push((rec.fields[idx] else #outOfBounds -> dummy_rf).ty.raw);
+  }.cs;
+  boxes = loop k {
+    while k < surviving.len;
+    initial .bacc = eii;
+    nr = surviving[k] else #outOfBounds -> empty_rec;
+    row = loop m {
+      while m < ord.len;
+      initial .racc = ei;
+      idx = ord[m] else #outOfBounds -> 0;
+      fname = (rec.fields[idx] else #outOfBounds -> dummy_rf).name;
+      fty = field_index(nr, fname) else #notFound -> arena.any.raw;
+      racc' = racc.push(fty);
+    }.racc;
+    bacc' = bacc.push(row);
+  }.bacc;
+  #coords((true, fnames, coords, boxes))
+}
+
+/// Collects structural record coordinate candidates from [clauses] into [out].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [interner]: String interner for alphabetical field ordering.
+/// - [clauses]: Struct DNF clauses.
+/// - [out]: Candidate accumulator.
+///
+/// ## Returns
+/// `(updated_arena, updated_out)`.
+local collect_record_candidates(
+  arena: TypeArena,
+  interner: StringInterner,
+  clauses: [CompoundClause],
+  out: [CompoundCandidate],
+) -> (TypeArena, [CompoundCandidate]) {
+  er: [RecordType] = [];
+  ef: [RecordField] = [];
+  empty_rec = RecordType(fields: ef, open: true);
+  res = loop i {
+    while i < clauses.len;
+    initial .ar = arena;
+    initial .acc = out;
+    cl = clauses[i] else #outOfBounds -> compound_clause_empty();
+    neg_recs = loop j {
+      while j < cl.neg.len;
+      initial .nacc = er;
+      nacc' = match ar.nodes[cl.neg[j] else #outOfBounds -> -1] { #record(r) -> nacc.push(r), _ -> nacc };
+    }.nacc;
+    (a1, pos_recs) = collect_pos_records(ar, cl.pos_conj, cl.pos_disj);
+    ar' = a1;
+    acc' = loop j {
+      while j < pos_recs.len;
+      initial .cacc = acc;
+      rec = pos_recs[j] else #outOfBounds -> empty_rec;
+      cacc' = cacc.push(build_record_candidate(a1, interner, rec, neg_recs));
+    }.cacc;
+  };
+  (res.ar, res.acc)
+}
+
+/// Collects all tuple and structural record witness candidates from [dnf].
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [interner]: String interner.
+/// - [dnf]: Carrier-partitioned DNF.
+///
+/// ## Returns
+/// [CollectCandsOut].
+collect_compound_candidates(arena: TypeArena, interner: StringInterner, dnf: Dnf) -> CollectCandsOut {
+  ec: [CompoundCandidate] = [];
+  (a1, o1) = match dnf.tuples {
+    #empty -> (arena, ec),
+    #universeMinus(neg) -> {
+      em: Map(int, bool) = {};
+      neg_arities = loop i {
+        while i < neg.len;
+        initial .m = em;
+        m' = match arena.nodes[neg[i] else #outOfBounds -> -1] {
+          #tuple(elems_ids) -> { m.set(elems_ids.len, true) },
+          _ -> m,
+        };
+      }.m;
+      arity = loop {
+        initial .k = 2;
+        while neg_arities.contains(k);
+        k' = k + 1;
+      }.k;
+      ew: [TypeWitness] = [];
+      units = loop i {
+        while i < arity;
+        initial .u = ew;
+        u' = u.push(witness_leaf(#unit));
+      }.u;
+      (arena, ec.push(#immediate(witness_tuple(units))))
+    },
+    #clauses(cs) -> collect_tuple_candidates(arena, cs, ec),
+  };
+  (a2, o2) = match dnf.structs {
+    #empty -> (a1, o1),
+    #universeMinus(neg) -> {
+      covered = loop i {
+        while i < neg.len;
+        initial .hit = false;
+        hit' = hit
+          || match a1.nodes[neg[i] else #outOfBounds -> -1] {
+            #record(r) -> record_type_is_any_struct(r),
+            _ -> false,
+          };
+      }.hit;
+      (a1, if covered then o1 else o1.push(#immediate(witness_leaf(#anyRecord))))
+    },
+    #clauses(cs) -> collect_record_candidates(a1, interner, cs, o1),
+  };
+  CollectCandsOut(arena: a2, cands: o2)
+}

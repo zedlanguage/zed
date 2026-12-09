@@ -1,0 +1,96 @@
+//! Canonical coinductive hypothesis key ([CoindKey]), active hypothesis frame ([ActiveHyp]), bijective flat
+//! map-key encoding ([coind_conj_map_key]), and linear-time sorted subset test ([is_sorted_subset]).
+//!
+//! Mirrors `CoindKey`, `ActiveHyp`, and `is_sorted_subset` from `crates/zed-types/src/empty_mu.rs` in
+//! `SyntaxMode::DotAssign`.
+
+/// Canonical coinductive goal key unifying `Empty(ty)`, `Subtype(sub, sup)`, and normalized
+/// `ConjDiff(pos, neg)`.
+///
+/// ## Variants
+/// - [#empty]: Recursive emptiness query `is_empty(ty)`.
+/// - [#subtype]: Recursive subtyping query `is_subtype(sub, sup)`.
+/// - [#conjDiff]: Canonical sorted deduplicated `is_empty((⋂ pos) \ (⋃ neg))`.
+type CoindKey = #empty(int) | #subtype((int, int)) | #conjDiff(([int], [int]));
+
+/// Bijective flat `[int]` map key encoding `(pos, neg)` via `-1` separator (bijective because every canonical
+/// `TypeId >= 0`).
+///
+/// ## Params
+/// - [pos]: Sorted positive `TypeId`s.
+/// - [neg]: Sorted negative `TypeId`s.
+///
+/// ## Returns
+/// Flat integer array uniquely identifying `(pos, neg)`.
+coind_conj_map_key(pos: [int], neg: [int]) -> [int] = pos.push(-1).concat(neg);
+
+/// Active coinductive hypothesis stack frame tracking constructor/closure/negation depths and Tarjan-SCC
+/// provisional dependency watermarks.
+///
+/// ## Fields
+/// - [key]: Canonical [CoindKey] assumed empty while this frame is active.
+/// - [guard_depth]: Constructor guard depth at frame entry.
+/// - [fn_depth]: Function-closure nesting depth at frame entry.
+/// - [neg_depth]: Polarity negation nesting depth at frame entry.
+/// - [pos_mu_ge2]: `true` when `key` is `#conjDiff` with `>= 2` positive `Mu` heads.
+/// - [neg_mu_ge2]: `true` when `key` is `#conjDiff` with `>= 2` negative `Mu` heads.
+/// - [min_dep_idx]: Outermost stack index relied on via a `true` coinductive hit (`<= my_idx`).
+/// - [min_false_dep_idx]: Outermost stack index relied on via a closure-cycle `false` hit (`<= my_idx`).
+/// - [provisional_base]: Start offset in `provisional_true` conditioned on this frame.
+struct ActiveHyp {
+  key: CoindKey,
+  guard_depth: int,
+  fn_depth: int,
+  neg_depth: int,
+  pos_mu_ge2: bool,
+  neg_mu_ge2: bool,
+  min_dep_idx: int,
+  min_false_dep_idx: int,
+  provisional_base: int,
+}
+
+/// Constructs a fallback [ActiveHyp] for safe total array indexing.
+///
+/// ## Returns
+/// Fallback [ActiveHyp].
+active_hyp_empty() -> ActiveHyp = ActiveHyp(
+  key: #empty(0),
+  guard_depth: 0,
+  fn_depth: 0,
+  neg_depth: 0,
+  pos_mu_ge2: false,
+  neg_mu_ge2: false,
+  min_dep_idx: 0,
+  min_false_dep_idx: 0,
+  provisional_base: 0,
+);
+
+/// Returns `true` iff sorted ascending array [sub] is a subset of sorted [sup] in `$O(|sub| + |sup|)$`.
+///
+/// ## Params
+/// - [sub]: Sorted candidate subset.
+/// - [sup]: Sorted candidate superset.
+///
+/// ## Returns
+/// `true` iff every element of [sub] appears in [sup].
+is_sorted_subset(sub: [int], sup: [int]) -> bool = if sub.len > sup.len { false } else {
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .ok = true;
+    while ok && i < sub.len;
+    x = sub[i] else #outOfBounds -> 0;
+    // Advance `j` past all elements strictly smaller than `x`.
+    j1 = loop {
+      initial .k = j;
+      while k < sup.len && (sup[k] else #outOfBounds -> 0) < x;
+      k' = k + 1;
+    }.k;
+    if j1 >= sup.len || (sup[j1] else #outOfBounds -> -1) != x {
+      ok' = false;
+    } else {
+      i' = i + 1;
+      j' = j1 + 1;
+    };
+  }.ok
+};

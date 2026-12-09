@@ -1,0 +1,237 @@
+//! Iterative unguarded dependency graph extraction, Kahn directed-cycle detection, and free group-variable
+//! reachability for `mu`-type validation.
+//!
+//! Mirrors `collect_unguarded_group_edges`, `has_directed_cycle`, and `reaches_group_var` from
+//! `crates/zed-types/src/mu_check.rs` (`design/04-01 §2.3 item 1`).
+
+import domains.core_ds.{set_int};
+
+import types.arena_node.{MuGroupEq, TypeArena, TypeId, arena_mu_free_depth};
+
+import types.dnf.indices.{raw_ids};
+
+import types.mu.group_carriers.{push_all_children};
+
+/// Appends `(items[i], depth)` onto [stack] for every child `TypeId` in [items].
+///
+/// ## Params
+/// - [items]: Array of child `TypeId`s.
+/// - [depth]: Current enclosing `Mu` binder depth.
+/// - [stack]: Iterative worklist.
+///
+/// ## Returns
+/// Extended worklist.
+local push_depth_slice(items: [int], depth: int, stack: [(int, int)]) -> [(int, int)] = loop i {
+  while i < items.len;
+  initial .acc = stack;
+  acc' = acc.push((items[i] else #outOfBounds -> 0, depth));
+}.acc;
+
+/// Collects deduplicated unguarded target indices reachable from one group body [body].
+///
+/// Walks exclusively through unguarded Boolean (`Union`, `Inter`, `Neg`, `Diff`) and `Mu` wrappers; every
+/// value constructor guards all variables beneath it.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [body]: Equation body `TypeId`.
+/// - [group_len]: Number of equations `$n$` in the recursive group.
+///
+/// ## Returns
+/// Deduplicated list of target equation indices `0 <= target < group_len`.
+local collect_unguarded_edges_one(arena: TypeArena, body: int, group_len: int) -> [int] {
+  empty_st: [(int, int)] = [];
+  empty_vis: Map((int, int), bool) = {};
+  empty_seen: Map(int, bool) = {};
+  empty_row: [int] = [];
+  loop {
+    initial stack: [(int, int)] = [(body, 0)];
+    initial visited = empty_vis;
+    initial edge_seen = empty_seen;
+    initial .row = empty_row;
+    while stack.len > 0;
+    (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
+    (id, depth) = top;
+    skip = arena_mu_free_depth(arena, TypeId(raw: id)) <= depth || visited.contains((id, depth));
+    if skip {
+      stack' = srest;
+    } else {
+      visited' = visited.set((id, depth), true);
+      match arena.nodes[id] {
+        #outOfBounds -> {
+          stack' = srest;
+        },
+        #muVar(idx) -> {
+          stack' = srest;
+          if idx >= depth {
+            target = idx - depth;
+            if target < group_len && !edge_seen.contains(target) {
+              edge_seen' = edge_seen.set(target, true);
+              row' = row.push(target);
+            };
+          };
+        },
+        #mu(_, { raw: inner }) -> {
+          stack' = srest.push((inner, depth + 1));
+        },
+        #union(items_ids) -> {
+          items = raw_ids(items_ids);
+          stack' = push_depth_slice(items, depth, srest);
+        },
+        #inter(items_ids) -> {
+          items = raw_ids(items_ids);
+          stack' = push_depth_slice(items, depth, srest);
+        },
+        #neg({ raw: inner }) -> {
+          stack' = srest.push((inner, depth));
+        },
+        #diff({ raw: lhs }, { raw: rhs }) -> {
+          stack' = srest.push((lhs, depth)).push((rhs, depth));
+        },
+        // Any value constructor guards recursive variables beneath it.
+        _ -> {
+          stack' = srest;
+        },
+      };
+    };
+  }.row
+}
+
+/// Builds the unguarded dependency graph across a mutually recursive equation group [defs].
+///
+/// An edge `u -> v` exists iff `MuVar(v)` appears unguarded outside any value constructor in
+/// `defs[u].body.raw`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [defs]: Mutually recursive group equations (`MuVar(i)` refers to `defs[i]`).
+///
+/// ## Returns
+/// Adjacency list `adj` of length `defs.len` with deduplicated unguarded edges per equation.
+collect_unguarded_group_edges(arena: TypeArena, defs: [MuGroupEq]) -> [[int]] {
+  n = defs.len;
+  empty_adj: [[int]] = [];
+  dummy = MuGroupEq(name: #none, body: arena.never);
+  loop src {
+    while src < n;
+    initial .adj = empty_adj;
+    eq = defs[src] else #outOfBounds -> dummy;
+    adj' = adj.push(collect_unguarded_edges_one(arena, eq.body.raw, n));
+  }.adj
+}
+
+/// Returns `true` iff directed graph [adj] contains a directed cycle in `$O(V + E)$`.
+///
+/// Runs iterative Kahn topological peeling over in-degrees; a cycle exists iff fewer than `adj.len` vertices
+/// reach in-degree zero.
+///
+/// ## Params
+/// - [adj]: Directed adjacency lists over vertex indices `0..adj.len`.
+///
+/// ## Returns
+/// `true` iff [adj] contains at least one directed cycle (including self-loops).
+has_directed_cycle(adj: [[int]]) -> bool {
+  n = adj.len;
+  empty_i: [int] = [];
+  empty_row: [int] = [];
+  // Initialize in-degrees to zero and accumulate incoming edge counts.
+  zero_in = loop i {
+    while i < n;
+    initial .acc = empty_i;
+    acc' = acc.push(0);
+  }.acc;
+  indeg0 = loop u {
+    while u < n;
+    initial .deg = zero_in;
+    edges = adj[u] else #outOfBounds -> empty_row;
+    deg' = loop j {
+      while j < edges.len;
+      initial .d = deg;
+      dst = edges[j] else #outOfBounds -> -1;
+      cur = d[dst] else #outOfBounds -> 0;
+      d' = set_int(d, dst, cur + 1);
+    }.d;
+  }.deg;
+  // Seed worklist with every source vertex having in-degree zero.
+  queue0 = loop i {
+    while i < n;
+    initial .q = empty_i;
+    if (indeg0[i] else #outOfBounds -> 1) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  // Peel zero-in-degree vertices iteratively until none remain.
+  visited = loop {
+    initial q = queue0;
+    initial deg = indeg0;
+    initial .cnt = 0;
+    while q.len > 0;
+    (qrest, u) = q.pop() else #empty -> (empty_i, -1);
+    cnt' = cnt + 1;
+    edges = adj[u] else #outOfBounds -> empty_row;
+    step = loop j {
+      while j < edges.len;
+      initial .nq = qrest;
+      initial .nd = deg;
+      v = edges[j] else #outOfBounds -> -1;
+      next_d = (nd[v] else #outOfBounds -> 0) - 1;
+      nd' = set_int(nd, v, next_d);
+      if next_d == 0 {
+        nq' = nq.push(v);
+      };
+    };
+    q' = step.nq;
+    deg' = step.nd;
+  }.cnt;
+  visited < n
+}
+
+/// Returns `true` iff [root] contains a free `MuVar(idx)` satisfying `depth <= idx < depth + group_len`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [root]: Root `TypeId` to search.
+/// - [depth]: Current number of enclosing inner `Mu` binders.
+/// - [group_len]: Size of the recursive equation group being validated.
+///
+/// ## Returns
+/// `true` iff any group variable in `[depth, depth + group_len)` occurs free in [root].
+reaches_group_var(arena: TypeArena, root: int, depth: int, group_len: int) -> bool = if arena_mu_free_depth(
+  arena,
+  TypeId(raw: root),
+)
+  <= depth { false } else {
+  empty_st: [(int, int)] = [];
+  empty_vis: Map((int, int), bool) = {};
+  loop {
+    initial stack: [(int, int)] = [(root, depth)];
+    initial visited = empty_vis;
+    initial .found = false;
+    while !found && stack.len > 0;
+    (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
+    (id, d) = top;
+    skip = arena_mu_free_depth(arena, TypeId(raw: id)) <= d || visited.contains((id, d));
+    if skip {
+      stack' = srest;
+    } else {
+      visited' = visited.set((id, d), true);
+      match arena.nodes[id] {
+        #outOfBounds -> {
+          stack' = srest;
+        },
+        #muVar(idx) -> {
+          stack' = srest;
+          if idx >= d && idx - d < group_len {
+            found' = true;
+          };
+        },
+        #mu(_, { raw: body }) -> {
+          stack' = srest.push((body, d + 1));
+        },
+        node -> {
+          stack' = push_all_children(node, d, srest);
+        },
+      };
+    };
+  }.found
+};
