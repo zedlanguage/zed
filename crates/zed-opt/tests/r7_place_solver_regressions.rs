@@ -638,7 +638,7 @@ fn rpc_cut_nested_caps_par_bool_regions_zero_cost_and_verify_forgeries() -> Test
         Err(RpcCutError::SecretLeakAcrossBoundary { .. })
     ));
 
-    // 6. Zero-cost edge exact min-cut + forged non-crossing / unsorted / count-tampered cut_edges!
+    // 6. Reject zero-cost edges, then replay a unit-cost min-cut + forged non-crossing / unsorted / count-tampered cut_edges!
     let mut gz = RpcGraph::new();
     let n_c = gz.add_node("c", AuthorityPin::ClientOnly, false, false);
     let n_c2 = gz.add_node("c2", AuthorityPin::ClientOnly, false, false);
@@ -661,9 +661,16 @@ fn rpc_cut_nested_caps_par_bool_regions_zero_cost_and_verify_forgeries() -> Test
         grammar_serializable: true,
         secret_payload: false,
     });
+    assert!(matches!(
+        solve_rpc_cut(&gz),
+        Err(RpcCutError::WireCostOverflow { .. })
+    ));
+    for edge in &mut gz.edges {
+        edge.wire_cost = 1;
+    }
     let pz = solve_rpc_cut(&gz)?;
     verify_rpc_cut(&gz, &pz)?;
-    assert_eq!(pz.total_wire_cost, 0);
+    assert_eq!(pz.total_wire_cost, 1);
     assert_eq!(pz.cut_edges.len(), 1);
 
     let rehash_rpc = |mut p: zed_opt::rpc_cut::RpcCutPlan| {
@@ -681,7 +688,7 @@ fn rpc_cut_nested_caps_par_bool_regions_zero_cost_and_verify_forgeries() -> Test
         direction: CutDirection::ClientToServer,
         keypath: "local".to_owned(),
         schema_tag: "u".to_owned(),
-        wire_cost: 0,
+        wire_cost: 1,
     }];
     assert!(matches!(
         verify_rpc_cut(&gz, &rehash_rpc(forged_non_cross)),

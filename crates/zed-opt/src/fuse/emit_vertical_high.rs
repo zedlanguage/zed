@@ -1,6 +1,8 @@
 //! High-ZIR consumer vertical fusion (`PrefixScan`, `Group`, `Reindex`,
 //! `Discard`) backing [`super::emit_vertical`].
 
+#![forbid(unsafe_code)]
+
 use zed_num::Int;
 use zed_verify::BuilderKind;
 use zed_zir::{
@@ -220,6 +222,7 @@ fn prepare_high_scan<'a>(
     exclusive: bool,
     span: zed_span::Span,
 ) -> Option<PreparedHigh<'a>> {
+    super::fusion_budget(batch)?;
     let acc_fact = module.edge_fact(init).cloned().unwrap_or_default();
     let mut arr_fact = hn.out_fact.clone();
     arr_fact.alias = AliasClass::Unique;
@@ -261,6 +264,7 @@ fn prepare_high_group<'a>(
     if !matches!(v.as_ref(), ZirType::Map(_, _)) {
         return None;
     }
+    super::fusion_budget(batch)?;
     let (key_fact, bucket_fact) = (
         EdgeFact::typed((**k).clone()),
         EdgeFact::typed((**v).clone()),
@@ -309,6 +313,7 @@ fn prepare_high_appender<'a>(
         ZirType::Array(_) if allow_array_out && order_preserving => false,
         _ => return None,
     };
+    super::fusion_budget(batch)?;
     let mut out_fact = hn.out_fact.clone();
     out_fact.alias = AliasClass::Unique;
     let init_op = if is_map_out {

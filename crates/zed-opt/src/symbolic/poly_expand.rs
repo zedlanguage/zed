@@ -1,6 +1,8 @@
 //! Iterative DAG-to-[`Poly`] expansion (`expand`) and canonical polynomial
 //! emission back into [`SymArena`].
 
+#![forbid(unsafe_code)]
+
 use zed_hash::{Digest, FastHashMap};
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 
@@ -31,7 +33,7 @@ pub fn expand(
     }
     let uses = count_uses(arena, root, budget)?;
     let poly = eval_poly_dag(arena, root, &uses, laws, budget)?;
-    let expr = poly.to_sym_expr(arena);
+    let expr = poly.to_sym_expr(arena)?;
     let final_digest = arena.digest(expr).unwrap_or(Digest::ZERO);
     let sem = if has_float {
         SemanticChange::FloatRealLaws
@@ -317,13 +319,13 @@ pub(crate) fn emit_signed_term(
     carrier: SymCarrier,
     m: &Monomial,
     c: &Rat,
-) -> SymId {
+) -> Result<SymId, SymRefusal> {
     if c.is_negative() {
         if m.is_one() {
             emit_rat_const(arena, carrier, c)
         } else {
-            let pos = emit_positive_term(arena, carrier, m, &c.abs());
-            arena.neg(pos)
+            let pos = emit_positive_term(arena, carrier, m, &c.abs())?;
+            Ok(arena.neg(pos))
         }
     } else {
         emit_positive_term(arena, carrier, m, c)
@@ -335,90 +337,60 @@ pub(crate) fn emit_positive_term(
     carrier: SymCarrier,
     m: &Monomial,
     c: &Rat,
-) -> SymId {
+) -> Result<SymId, SymRefusal> {
     if m.is_one() {
         return emit_rat_const(arena, carrier, c);
     }
-    let mono_id = emit_monomial(arena, carrier, m);
+    let mono_id = emit_monomial(arena, carrier, m)?;
     if *c == Rat::one() {
-        mono_id
+        Ok(mono_id)
     } else {
-        let c_id = emit_rat_const(arena, carrier, c);
-        arena.mul(c_id, mono_id)
+        let c_id = emit_rat_const(arena, carrier, c)?;
+        Ok(arena.mul(c_id, mono_id))
     }
 }
 
-fn emit_monomial(arena: &mut SymArena, carrier: SymCarrier, m: &Monomial) -> SymId {
+fn emit_monomial(
+    arena: &mut SymArena,
+    carrier: SymCarrier,
+    m: &Monomial,
+) -> Result<SymId, SymRefusal> {
     let mut iter = m.factors.iter();
     let Some(&(v0, e0)) = iter.next() else {
-        return arena.one_of(carrier);
+        return Ok(arena.one_of(carrier));
     };
-    let mut acc = emit_var_pow(arena, carrier, v0, e0);
+    let mut acc = emit_var_pow(arena, carrier, v0, e0)?;
     for &(v, e) in iter {
-        let factor = emit_var_pow(arena, carrier, v, e);
+        let factor = emit_var_pow(arena, carrier, v, e)?;
         acc = arena.mul(acc, factor);
     }
-    acc
+    Ok(acc)
 }
 
-fn emit_var_pow(arena: &mut SymArena, carrier: SymCarrier, var: u32, exp: u32) -> SymId {
+fn emit_var_pow(
+    arena: &mut SymArena,
+    carrier: SymCarrier,
+    var: u32,
+    exp: u32,
+) -> Result<SymId, SymRefusal> {
     let v = arena.var(var, carrier);
     if exp == 1 {
-        v
+        Ok(v)
     } else {
-        let e = emit_rat_const(arena, carrier, &Rat::from_int(Int::from(exp)));
-        arena.pow(v, e)
+        let e = emit_rat_const(arena, carrier, &Rat::from_int(Int::from(exp)))?;
+        Ok(arena.pow(v, e))
     }
 }
 
-fn emit_rat_const(arena: &mut SymArena, carrier: SymCarrier, r: &Rat) -> SymId {
+fn emit_rat_const(arena: &mut SymArena, carrier: SymCarrier, r: &Rat) -> Result<SymId, SymRefusal> {
     match carrier {
-        SymCarrier::Int => arena.int(r.num()),
-        SymCarrier::Rat => arena.rat(r.clone()),
-        SymCarrier::F64 => arena.f64(rat_to_canon_f64(r)),
-        SymCarrier::F32 | SymCarrier::Bool => {
-            arena.f32(CanonF32::new(rat_to_canon_f64(r).get() as f32))
-        }
+        SymCarrier::Int if r.is_integer() => Ok(arena.int(r.num())),
+        SymCarrier::Rat => Ok(arena.rat(r.clone())),
+        SymCarrier::F64 => Ok(arena.f64(CanonF64::new(r.to_f64_rne()))),
+        SymCarrier::F32 => Ok(arena.f32(CanonF32::new(r.to_f32_rne()))),
+        _ => Err(SymRefusal::CarrierMismatch {
+            expected: carrier,
+            found: SymCarrier::Rat,
+        }),
     }
-}
-
-pub(crate) fn rat_to_canon_f64(r: &Rat) -> CanonF64 {
-    let neg = r.is_negative();
-    let abs_num = r.num_ref().abs();
-    let den = r.den_ref();
-    if let (Some(n), Some(d)) = (abs_num.to_u64(), den.to_u64())
-        && n <= (1u64 << 53)
-        && d <= (1u64 << 53)
-    {
-        let v = (n as f64) / (d as f64);
-        return CanonF64::new(if neg { -v } else { v });
-    }
-    let top_exp = (abs_num.bit_len() as i64).saturating_sub(den.bit_len() as i64);
-    if top_exp > 1025 {
-        return CanonF64::new(if neg {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        });
-    }
-    if top_exp < -1076 {
-        return CanonF64::new(if neg { -0.0 } else { 0.0 });
-    }
-    let shift = 55i64 - top_exp;
-    let (scaled_n, scaled_d) = if shift >= 0 {
-        let sh = u16::try_from(shift).unwrap_or(u16::MAX);
-        (abs_num.mul(&Int::pow2(sh)), den.clone())
-    } else {
-        let sh = u16::try_from(-shift).unwrap_or(u16::MAX);
-        (abs_num, den.mul(&Int::pow2(sh)))
-    };
-    let q = scaled_n.div_floor(&scaled_d).unwrap_or(Int::zero());
-    let mant = q.to_u64().unwrap_or(u64::MAX) as f64;
-    let scale = -i32::try_from(shift).unwrap_or(0);
-    let val = if scale < -1022 {
-        (mant * 2.0_f64.powi(-1022)) * 2.0_f64.powi(scale + 1022)
-    } else {
-        mant * 2.0_f64.powi(scale)
-    };
-    CanonF64::new(if neg { -val } else { val })
 }

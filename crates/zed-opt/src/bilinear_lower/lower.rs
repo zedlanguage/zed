@@ -143,7 +143,7 @@ pub fn verify_float_strassen_fptaylor_for_size(
     policy: &BilinearLoweringPolicy,
 ) -> Result<FloatStrassenCertBundle, BilinearLowerError> {
     policy.validate()?;
-    if problem_size == 0 || problem_size > MAX_ZED_COLLECTION_LEN {
+    if !(2..=MAX_ZED_COLLECTION_LEN).contains(&problem_size) {
         return Err(BilinearLowerError::InvalidProblemSize { size: problem_size });
     }
     if policy.is_cryptosafe {
@@ -194,7 +194,11 @@ pub fn verify_float_strassen_fptaylor_for_size(
     }
     h.write_bytes(breport.cert_digest.as_bytes());
     for c in &entry_certs {
-        h.write_bytes(c.dag_digest.as_bytes());
+        h.write_bytes(zed_verify::fptaylor::fptaylor_cert_digest(c).as_bytes());
+    }
+    h.write_str(&max_abs.to_string());
+    if let Some(rel) = &max_rel {
+        h.write_str(&rel.to_string());
     }
     let bundle_digest = *h.finish().as_bytes();
     Ok(FloatStrassenCertBundle {
@@ -216,6 +220,9 @@ fn digest_lower_decision(
 ) -> [u8; 32] {
     let mut h = Hasher::with_domain(BILINEAR_LOWER_DOMAIN);
     h.write_bytes(&[1, scheme.tag(), carrier.tag()]);
+    if let AlgebraicCarrier::ModRing { modulus } = carrier {
+        h.write_u64(*modulus);
+    }
     h.write_u64(problem_size);
     h.write_bytes(cert_digest.as_bytes());
     if let Some(bd) = bundle_digest {
@@ -278,7 +285,7 @@ pub fn verify_and_lower_bilinear(
     policy: &BilinearLoweringPolicy,
 ) -> Result<BilinearLoweringDecision, BilinearLowerError> {
     policy.validate()?;
-    if problem_size == 0 || problem_size > MAX_ZED_COLLECTION_LEN {
+    if !(2..=MAX_ZED_COLLECTION_LEN).contains(&problem_size) {
         return Err(BilinearLowerError::InvalidProblemSize { size: problem_size });
     }
     if matches!(

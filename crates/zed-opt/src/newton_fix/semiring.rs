@@ -45,7 +45,8 @@ pub trait IdempotentSemiring: Clone + Eq + fmt::Debug {
     /// Optional exact signed-tropical `i128` decoding hook (`TropicalI64` only).
     ///
     /// Returns `Some(None)` for `NegInf`, `Some(Some(w))` for `Finite(w)`, or
-    /// `None` for non-signed-tropical semirings (and `Inf` / `zero()`).
+    /// `None` for unsupported carriers or weights. For signed carriers only
+    /// `zero()` denotes positive infinity when decoding returns `None`.
     #[inline]
     fn tropical_signed_i128(&self) -> Option<Option<i128>> {
         None
@@ -174,6 +175,8 @@ pub enum TropicalI64 {
     NegInf,
     /// Finite signed weight.
     Finite(i64),
+    /// Finite path weight outside the signed 64-bit output range.
+    Overflow,
     /// Additive identity (`+∞`).
     #[default]
     Inf,
@@ -193,6 +196,7 @@ impl IdempotentSemiring for TropicalI64 {
     #[inline]
     fn add(&self, other: &Self) -> Self {
         match (*self, *other) {
+            (Self::Overflow, _) | (_, Self::Overflow) => Self::Overflow,
             (Self::NegInf, _) | (_, Self::NegInf) => Self::NegInf,
             (Self::Inf, b) => b,
             (a, Self::Inf) => a,
@@ -204,11 +208,11 @@ impl IdempotentSemiring for TropicalI64 {
     fn mul(&self, other: &Self) -> Self {
         match (*self, *other) {
             (Self::Inf, _) | (_, Self::Inf) => Self::Inf,
+            (Self::Overflow, _) | (_, Self::Overflow) => Self::Overflow,
             (Self::NegInf, _) | (_, Self::NegInf) => Self::NegInf,
             (Self::Finite(a), Self::Finite(b)) => match a.checked_add(b) {
                 Some(sum) => Self::Finite(sum),
-                None if a < 0 => Self::NegInf,
-                None => Self::Inf,
+                None => Self::Overflow,
             },
         }
     }
@@ -216,6 +220,7 @@ impl IdempotentSemiring for TropicalI64 {
     #[inline]
     fn star(&self) -> Self {
         match *self {
+            Self::Overflow => Self::Overflow,
             Self::NegInf => Self::NegInf,
             Self::Finite(w) if w < 0 => Self::NegInf,
             Self::Finite(_) | Self::Inf => Self::Finite(0),
@@ -227,7 +232,7 @@ impl IdempotentSemiring for TropicalI64 {
         match *self {
             Self::NegInf => Some(None),
             Self::Finite(w) => Some(Some(i128::from(w))),
-            Self::Inf => None,
+            Self::Inf | Self::Overflow => None,
         }
     }
 
@@ -235,9 +240,7 @@ impl IdempotentSemiring for TropicalI64 {
     fn from_tropical_signed_i128(val: Option<i128>) -> Option<Self> {
         Some(match val {
             None => Self::NegInf,
-            Some(w) if w < i128::from(i64::MIN) => Self::NegInf,
-            Some(w) if w > i128::from(i64::MAX) => Self::Inf,
-            Some(w) => Self::Finite(w as i64),
+            Some(w) => i64::try_from(w).map_or(Self::Overflow, Self::Finite),
         })
     }
 }
@@ -322,9 +325,9 @@ impl IdempotentSemiring for TropicalWeighted {
     #[inline]
     fn mul(&self, other: &Self) -> Self {
         match (*self, *other) {
-            (Self::Finite(c1, w1), Self::Finite(c2, w2)) => {
-                Self::Finite(c1.saturating_add(c2), w1.saturating_add(w2))
-            }
+            (Self::Finite(c1, w1), Self::Finite(c2, w2)) => c1
+                .checked_add(c2)
+                .map_or(Self::Inf, |cost| Self::Finite(cost, w1.saturating_add(w2))),
             _ => Self::Inf,
         }
     }

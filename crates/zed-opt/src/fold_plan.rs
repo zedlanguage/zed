@@ -9,6 +9,8 @@
 //! superaccumulation are explicit opt-ins for `f64` addition, and arbitrary
 //! reassociation of IEEE operations requires an explicit nondeterminism opt-in.
 
+#![forbid(unsafe_code)]
+
 use thiserror::Error;
 use zed_hash::{Digest, Domain, Hasher};
 
@@ -400,15 +402,6 @@ impl FoldPlan {
         determinism: Determinism,
     ) -> Result<Self, FoldPlanError> {
         let spec = classify_monoid(op, carrier)?;
-        Self::from_spec(spec, request, determinism)
-    }
-
-    /// Builds a validated plan from an already classified [`MonoidSpec`].
-    pub fn from_spec(
-        spec: MonoidSpec,
-        request: PolicyRequest,
-        determinism: Determinism,
-    ) -> Result<Self, FoldPlanError> {
         let policy = match request {
             PolicyRequest::Auto => auto_policy(&spec, determinism),
             PolicyRequest::Explicit(p) => {
@@ -422,6 +415,15 @@ impl FoldPlan {
             side: AccumulatorSide::Left,
             init_is_identity: true,
         })
+    }
+
+    /// Builds a validated plan, deriving identity and laws from the supplied operation and carrier.
+    pub fn from_spec(
+        spec: MonoidSpec,
+        request: PolicyRequest,
+        determinism: Determinism,
+    ) -> Result<Self, FoldPlanError> {
+        Self::new(spec.op, spec.carrier, request, determinism)
     }
 
     /// Returns a copy with the accumulator side and initial-identity flag set.

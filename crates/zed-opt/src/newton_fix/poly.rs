@@ -85,6 +85,9 @@ pub struct NewtonReport {
 /// Fail-closed validation and resource errors for semiring fixpoint solvers.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum NewtonError {
+    /// A finite signed weight exceeded the exact working range.
+    #[error("signed tropical weight overflow")]
+    Overflow,
     /// Solver configuration contained a zero cap.
     #[error("newton solver config `{field}` must be at least 1")]
     InvalidConfig {
@@ -146,7 +149,7 @@ impl<S> PolyTerm<S> {
 }
 
 impl<S: IdempotentSemiring> PolyTerm<S> {
-    /// Evaluates this monomial at assignment `values` strictly iteratively.
+    /// Evaluates this monomial with omitted variables set to semiring zero.
     #[must_use]
     pub fn eval_at(&self, values: &[S]) -> S {
         if self.coeff.is_zero() {
@@ -154,7 +157,10 @@ impl<S: IdempotentSemiring> PolyTerm<S> {
         }
         let mut acc = self.coeff.clone();
         for &v in &self.vars {
-            acc = acc.mul(&values[v.0 as usize]);
+            let Some(value) = values.get(v.0 as usize) else {
+                return S::zero();
+            };
+            acc = acc.mul(value);
             if acc.is_zero() {
                 return acc;
             }
@@ -270,10 +276,12 @@ impl<S> PolySystem<S> {
 }
 
 impl<S: IdempotentSemiring> PolySystem<S> {
-    /// Evaluates equation `var` at assignment `values`.
+    /// Evaluates equation `var` with missing equations and variables interpreted as zero.
     #[must_use]
     pub fn eval_var_at(&self, var: usize, values: &[S]) -> S {
-        self.equations[var].eval_at(values)
+        self.equations
+            .get(var)
+            .map_or_else(S::zero, |eq| eq.eval_at(values))
     }
 
     /// Evaluates every equation `F(values)` strictly iteratively.

@@ -1,12 +1,14 @@
 //! Constant folding, float `StrictIeee`/`Reals` rules, and failure-safe Boolean
 //! identity rules for [`super::simplify::simplify()`].
 
+#![forbid(unsafe_code)]
+
 use zed_hash::FastHashMap;
-use zed_num::{CanonF32, CanonF64, Int};
+use zed_num::{CanonF32, CanonF64, Int, Rat};
 
 use super::arena::{SymArena, SymNode};
 use super::deriv::{is_one_const, is_zero_const};
-use super::simplify::domain_proves_nonzero;
+use super::simplify::nonzero_under;
 use super::{
     AlgebraLaws, BinderAssumptions, MAX_EXACT_POW_BITS, SemanticChange, SymCarrier, SymId,
     SymRefusal, SymRewriteRule,
@@ -200,7 +202,9 @@ fn rewrite_float_reals(
                 fold_assoc_mul(arena, a, b)
             }
         }
-        SymNode::Div(a, b) if pure(b) && domain_proves_nonzero(arena, b, assumptions) => {
+        SymNode::Div(a, b)
+            if pure(b) && nonzero_under(arena, b, assumptions, AlgebraLaws::Reals) =>
+        {
             if a == b {
                 return Some(arena.one_of(carrier));
             }
@@ -310,19 +314,29 @@ fn is_bool_val(arena: &SymArena, carrier: SymCarrier, id: SymId, val: bool) -> b
 }
 
 pub(crate) fn fold_assoc_add(arena: &mut SymArena, a: SymId, b: SymId) -> Option<SymId> {
-    let Some(&SymNode::Add(x, c1)) = arena.get(a) else {
-        return None;
-    };
-    let merged = add_consts(arena, c1, b)?;
-    Some(arena.add(x, merged))
+    for (inner, outer) in [(a, b), (b, a)] {
+        if let Some(&SymNode::Add(left, right)) = arena.get(inner) {
+            for (x, c) in [(left, right), (right, left)] {
+                if let Some(merged) = add_consts(arena, c, outer) {
+                    return Some(arena.add(x, merged));
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn fold_assoc_mul(arena: &mut SymArena, a: SymId, b: SymId) -> Option<SymId> {
-    let Some(&SymNode::Mul(x, c1)) = arena.get(a) else {
-        return None;
-    };
-    let merged = mul_consts(arena, c1, b)?;
-    Some(arena.mul(x, merged))
+    for (inner, outer) in [(a, b), (b, a)] {
+        if let Some(&SymNode::Mul(left, right)) = arena.get(inner) {
+            for (x, c) in [(left, right), (right, left)] {
+                if let Some(merged) = mul_consts(arena, c, outer) {
+                    return Some(arena.mul(x, merged));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn add_consts(arena: &mut SymArena, a: SymId, b: SymId) -> Option<SymId> {
@@ -373,5 +387,13 @@ pub(crate) fn bool_const(arena: &mut SymArena, carrier: SymCarrier, val: bool) -
     match carrier {
         SymCarrier::Int => arena.int(if val { Int::from(-1) } else { Int::zero() }),
         _ => arena.bool(val),
+    }
+}
+
+pub(super) fn is_neg_one_const(arena: &SymArena, id: SymId) -> bool {
+    match arena.get(id) {
+        Some(SymNode::ConstInt(n)) => *n == Int::from(-1),
+        Some(SymNode::ConstRat(r)) => *r == Rat::from_int(Int::from(-1)),
+        _ => false,
     }
 }

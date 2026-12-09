@@ -30,14 +30,14 @@ pub fn kleene_star_matrix<S: IdempotentSemiring>(
         });
     }
     if S::from_tropical_signed_i128(None).is_some() {
-        kleene_star_matrix_tropical_i128(mat, dim);
+        kleene_star_matrix_tropical_i128(mat, dim)?;
     } else {
         kleene_star_matrix_valid(mat, dim);
     }
     Ok(())
 }
 
-fn kleene_star_matrix_valid<S: IdempotentSemiring>(mat: &mut [S], dim: usize) {
+pub(super) fn kleene_star_matrix_valid<S: IdempotentSemiring>(mat: &mut [S], dim: usize) {
     if dim == 0 {
         return;
     }
@@ -99,12 +99,12 @@ pub fn solve_newton<S: IdempotentSemiring>(
         ));
     }
 
-    let (graph, has_self_loop) = build_dep_graph(sys);
-    let scc = tarjan_scc(&graph);
     if S::from_tropical_signed_i128(None).is_some() {
-        return solve_newton_tropical_i128(sys, &scc.components, &has_self_loop, config);
+        return solve_newton_tropical_i128(sys, config);
     }
 
+    let (graph, has_self_loop) = build_dep_graph(sys);
+    let scc = tarjan_scc(&graph);
     let mut values = vec![S::zero(); n];
     let mut global_to_local = vec![u32::MAX; n];
     let mut max_rounds = 0usize;
@@ -442,7 +442,7 @@ pub fn solve_kleene_naive<S: IdempotentSemiring>(
     sys.validate()?;
     let n = sys.num_vars();
     if S::from_tropical_signed_i128(None).is_some() {
-        return Ok(solve_kleene_naive_tropical_i128(sys, max_rounds));
+        return solve_kleene_naive_tropical_i128(sys, max_rounds);
     }
     let mut values = vec![S::zero(); n];
     let mut rounds = 0usize;

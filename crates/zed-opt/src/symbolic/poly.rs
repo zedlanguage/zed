@@ -1,6 +1,8 @@
 //! Exact sparse multivariate polynomials over `zed_num::Rat` ordered in
 //! graded lexicographic order by positional binder index (`§9.1` Rule 4).
 
+#![forbid(unsafe_code)]
+
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
@@ -232,22 +234,28 @@ impl Poly {
     }
 
     /// Emits this canonical graded-lexicographic polynomial back into `arena`.
-    pub fn to_sym_expr(&self, arena: &mut SymArena) -> SymId {
+    pub fn to_sym_expr(&self, arena: &mut SymArena) -> Result<SymId, SymRefusal> {
+        if !self.carrier.is_numeric() {
+            return Err(SymRefusal::CarrierMismatch {
+                expected: SymCarrier::Rat,
+                found: self.carrier,
+            });
+        }
         let mut iter = self.terms.iter();
         let Some((first_m, first_c)) = iter.next() else {
-            return arena.zero_of(self.carrier);
+            return Ok(arena.zero_of(self.carrier));
         };
-        let mut acc = emit_signed_term(arena, self.carrier, first_m, first_c);
+        let mut acc = emit_signed_term(arena, self.carrier, first_m, first_c)?;
         for (m, c) in iter {
             if c.is_negative() {
-                let pos_term = emit_positive_term(arena, self.carrier, m, &c.abs());
+                let pos_term = emit_positive_term(arena, self.carrier, m, &c.abs())?;
                 acc = arena.sub(acc, pos_term);
             } else {
-                let pos_term = emit_positive_term(arena, self.carrier, m, c);
+                let pos_term = emit_positive_term(arena, self.carrier, m, c)?;
                 acc = arena.add(acc, pos_term);
             }
         }
-        acc
+        Ok(acc)
     }
 
     /// Formats this polynomial in canonical descending graded-lexicographic form.
@@ -318,12 +326,19 @@ fn merge_polys(
     sub: bool,
     budget: WorkBudget,
 ) -> Result<Poly, SymRefusal> {
+    let operation = if sub { "poly_sub" } else { "poly_add" };
     let mut terms = Vec::with_capacity(lhs.len().max(rhs.len()));
     let (mut i, mut j) = (0usize, 0usize);
     while i < lhs.len() && j < rhs.len() {
         match lhs[i].0.cmp_grlex_desc(&rhs[j].0) {
             Ordering::Less => {
-                push_term_checked(&mut terms, lhs[i].0.clone(), lhs[i].1.clone(), budget)?;
+                push_term_checked(
+                    &mut terms,
+                    lhs[i].0.clone(),
+                    lhs[i].1.clone(),
+                    budget,
+                    operation,
+                )?;
                 i += 1;
             }
             Ordering::Greater => {
@@ -332,7 +347,7 @@ fn merge_polys(
                 } else {
                     rhs[j].1.clone()
                 };
-                push_term_checked(&mut terms, rhs[j].0.clone(), c, budget)?;
+                push_term_checked(&mut terms, rhs[j].0.clone(), c, budget, operation)?;
                 j += 1;
             }
             Ordering::Equal => {
@@ -342,7 +357,7 @@ fn merge_polys(
                     lhs[i].1.add(&rhs[j].1)
                 };
                 if !c.is_zero() {
-                    push_term_checked(&mut terms, lhs[i].0.clone(), c, budget)?;
+                    push_term_checked(&mut terms, lhs[i].0.clone(), c, budget, operation)?;
                 }
                 i += 1;
                 j += 1;
@@ -350,11 +365,11 @@ fn merge_polys(
         }
     }
     for (m, c) in &lhs[i..] {
-        push_term_checked(&mut terms, m.clone(), c.clone(), budget)?;
+        push_term_checked(&mut terms, m.clone(), c.clone(), budget, operation)?;
     }
     for (m, c) in &rhs[j..] {
         let coeff = if sub { c.neg() } else { c.clone() };
-        push_term_checked(&mut terms, m.clone(), coeff, budget)?;
+        push_term_checked(&mut terms, m.clone(), coeff, budget, operation)?;
     }
     Ok(Poly { carrier, terms })
 }
@@ -364,10 +379,11 @@ fn push_term_checked(
     m: Monomial,
     c: Rat,
     budget: WorkBudget,
+    operation: &'static str,
 ) -> Result<(), SymRefusal> {
     if terms.len() >= budget.limit() {
         return Err(SymRefusal::BudgetExceeded {
-            operation: "poly_add",
+            operation,
             predicted: terms.len().saturating_add(1),
             limit: budget.limit(),
         });
@@ -381,11 +397,12 @@ fn predict_pow_terms(poly: &Poly, exp: u32) -> usize {
     let linear_bound = (exp as usize)
         .saturating_mul(k.saturating_sub(1))
         .saturating_add(1);
-    let all_distinct_linear = poly
+    let mut variables = zed_hash::FastHashSet::default();
+    if !poly
         .terms
         .iter()
-        .all(|(m, _)| m.is_one() || (m.total_degree == 1 && m.factors.len() == 1));
-    if !all_distinct_linear {
+        .all(|(m, _)| m.factors.iter().all(|&(v, _)| variables.insert(v)))
+    {
         return linear_bound;
     }
     let n = (exp as u128).saturating_add(k.saturating_sub(1) as u128);

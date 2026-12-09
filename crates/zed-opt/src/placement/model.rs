@@ -165,8 +165,10 @@ impl PlacementProfile {
 
     /// Fail-closed validation of profile invariants before placement solving.
     pub fn validate(&self) -> Result<(), PlacementError> {
-        if self.cpu_workers == 0 {
-            return Err(PlacementError::InvalidProfile("cpu_workers must be >= 1"));
+        if !(1..=65_536).contains(&self.cpu_workers) {
+            return Err(PlacementError::InvalidProfile(
+                "cpu_workers must be in 1..=65536",
+            ));
         }
         if self.target.allows_parallel() && self.tau_fork_us < MIN_TAU_FORK_US {
             return Err(PlacementError::InvalidProfile(

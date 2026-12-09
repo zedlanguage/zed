@@ -44,8 +44,8 @@ type TestRes = Result<(), Box<dyn Error>>;
 fn u08_tropical_i64_negative_cycle_and_overflow_exactness() -> TestRes {
     let neg_big = TropicalI64::Finite(-6_000_000_000_000_000_000);
     let pos_big = TropicalI64::Finite(6_000_000_000_000_000_000);
-    assert_eq!(neg_big.mul(&neg_big), TropicalI64::NegInf);
-    assert_eq!(pos_big.mul(&pos_big), TropicalI64::Inf);
+    assert_eq!(neg_big.mul(&neg_big), TropicalI64::Overflow);
+    assert_eq!(pos_big.mul(&pos_big), TropicalI64::Overflow);
 
     let mut neg_cyc = PolySystem::with_vars(4);
     neg_cyc.push_term(PolyVar(0), PolyTerm::constant(TropicalI64::Finite(0)))?;
@@ -151,7 +151,7 @@ fn u08_tropical_i64_negative_cycle_and_overflow_exactness() -> TestRes {
     assert_eq!(arep.max_scc_dim, 1);
     assert_eq!(asol[0], TropicalI64::Finite(0));
     assert_eq!(asol[1], TropicalI64::Finite(-6_000_000_000_000_000_000));
-    assert_eq!(asol[2], TropicalI64::NegInf);
+    assert_eq!(asol[2], TropicalI64::Overflow);
     assert_eq!(asol[3], TropicalI64::Finite(-7_000_000_000_000_000_000));
     Ok(())
 }

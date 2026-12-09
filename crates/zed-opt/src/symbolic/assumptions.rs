@@ -1,5 +1,7 @@
 //! Positional binder domain and failure-safety assumptions (`§9.1` Rules 2 & 4).
 
+#![forbid(unsafe_code)]
+
 use zed_intern::SymId as InternSymId;
 use zed_num::Int;
 use zed_zir::DomainSummary;
@@ -92,6 +94,10 @@ impl BinderAssumptions {
     #[must_use]
     pub fn get(&self, var_idx: u32) -> Option<&BinderSpec> {
         self.binders.get(var_idx as usize)
+    }
+
+    pub(super) fn get_mut(&mut self, index: u32) -> Option<&mut BinderSpec> {
+        self.binders.get_mut(index as usize)
     }
 
     /// Returns `true` iff the binder's attached [`DomainSummary`] statically

@@ -1,6 +1,8 @@
 //! Iterative lifting from pure numeric/Boolean RVSDG ZIR regions into
 //! hash-consed [`SymArena`] DAGs (`§9.1`).
 
+#![forbid(unsafe_code)]
+
 use zed_hash::FastHashMap;
 use zed_zir::{
     ConstVal, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
@@ -58,7 +60,7 @@ pub fn from_zir_region(
     }
 
     let root_vid = reg.results[0];
-    let expr = lift_value_dag(module, region, root_vid, &assumptions, arena)?;
+    let expr = lift_value_dag(module, region, root_vid, &mut assumptions, arena)?;
     let result_carrier = arena.carrier(expr).unwrap_or(SymCarrier::Int);
     Ok(ZirSymBundle {
         expr,
@@ -95,7 +97,7 @@ fn lift_value_dag(
     module: &ZirModule,
     region: RegionId,
     root: ValueId,
-    assumptions: &BinderAssumptions,
+    assumptions: &mut BinderAssumptions,
     arena: &mut SymArena,
 ) -> Result<SymId, SymRefusal> {
     let mut state: FastHashMap<ValueId, bool> = FastHashMap::default();
@@ -128,7 +130,7 @@ fn lift_single_value(
     module: &ZirModule,
     region: RegionId,
     vid: ValueId,
-    assumptions: &BinderAssumptions,
+    assumptions: &mut BinderAssumptions,
     lifted: &FastHashMap<ValueId, SymId>,
     arena: &mut SymArena,
 ) -> Result<SymId, SymRefusal> {
@@ -147,7 +149,7 @@ fn lift_single_value(
             Ok(arena.var(index, carrier))
         }
         Some(ValueOrigin::NodeOutput { node, .. }) => {
-            lift_node(module, region, node, &fact.ty, lifted, arena)
+            lift_node(module, region, node, assumptions, lifted, arena)
         }
         _ => Err(SymRefusal::UnsupportedZirRegion {
             region,
@@ -160,7 +162,7 @@ fn lift_node(
     module: &ZirModule,
     region: RegionId,
     nid: NodeId,
-    out_ty: &ZirType,
+    assumptions: &mut BinderAssumptions,
     lifted: &FastHashMap<ValueId, SymId>,
     arena: &mut SymArena,
 ) -> Result<SymId, SymRefusal> {
@@ -173,11 +175,28 @@ fn lift_node(
     let inputs = module.node_inputs(nid).unwrap_or(&[]);
     match node.kind {
         NodeKind::LoadParam { index } => {
-            let (carrier, _) =
-                extract_param_carrier(out_ty).ok_or(SymRefusal::UnsupportedZirNode {
+            let spec = assumptions
+                .get_mut(index)
+                .ok_or(SymRefusal::UnsupportedZirNode {
+                    node: nid,
+                    reason: "LoadParam index outside parameter table",
+                })?;
+            let (carrier, may_fail) = module
+                .node_outputs(nid)
+                .and_then(|o| o.first())
+                .and_then(|v| module.edge_fact(*v))
+                .and_then(|f| extract_param_carrier(&f.ty))
+                .ok_or(SymRefusal::UnsupportedZirNode {
                     node: nid,
                     reason: "unsupported LoadParam carrier",
                 })?;
+            if spec.carrier != carrier {
+                return Err(SymRefusal::UnsupportedZirNode {
+                    node: nid,
+                    reason: "LoadParam type disagrees with parameter",
+                });
+            }
+            spec.may_fail |= may_fail;
             Ok(arena.var(index, carrier))
         }
         NodeKind::Const(cid) => match module.consts.get(cid) {

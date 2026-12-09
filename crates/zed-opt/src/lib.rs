@@ -8,6 +8,8 @@
 //! exact, and sequential reference executors), and [`fold_plan_zir`]
 //! (`Theta` reduction-loop extraction).
 
+#![forbid(unsafe_code)]
+
 /// Reverse-mode AD optimizer, Griewank-Walther Revolve checkpointing planner,
 /// and higher-order Hessian-vector product (`hvp`) composition (`R6-02b/rev-vjp`).
 pub mod ad_opt;
@@ -250,7 +252,7 @@ pub fn fold_constants(graph: &ZirGraph) -> Result<(ZirGraph, RewriteCertificate)
     let mut regions = Vec::with_capacity(graph.regions.len());
     let mut changed = false;
 
-    if let Some(root) = graph.regions.first() {
+    for root in &graph.regions {
         let mut consts: Vec<Option<i64>> = Vec::with_capacity(root.nodes.len());
         let mut new_nodes: Vec<ZirNode> = Vec::with_capacity(root.nodes.len());
         for node in &root.nodes {

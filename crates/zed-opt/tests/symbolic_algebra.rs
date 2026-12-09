@@ -205,7 +205,7 @@ fn polynomial_grlex_ordering_expand_and_anti_blowup_refusal() -> TestRes {
     let p_zero = px.poly_sub(&px, B_DEF)?;
     assert!(p_zero.is_zero() && p_zero.as_constant() == Some(Rat::zero()));
     assert_eq!(p_zero.format_canonical(), "0");
-    assert_eq!(p_zero.to_sym_expr(&mut a), a.i64(0));
+    assert_eq!(p_zero.to_sym_expr(&mut a)?, a.i64(0));
     assert_eq!(
         Poly::constant(SymCarrier::Int, Rat::from_int(Int::from(-3))).format_canonical(),
         "-3"
@@ -506,7 +506,8 @@ fn simplify_enforces_rule2_binder_domains_and_rule3_float_reals_opt_in() -> Test
 
         let (ny, my, c2, xf) = (a.neg(y), a.mul(y, c3), a.i64(2), a.var(0, SymCarrier::F64));
         let (py, ex) = (a.pow(y, c2), a.exp(xf));
-        for nz in [ny, my, py, ex] {
+        assert!(!domain_proves_nonzero(&a, ex, &assum));
+        for nz in [ny, my, py] {
             assert!(domain_proves_nonzero(&a, nz, &assum));
         }
     }

@@ -3,6 +3,8 @@
 //! `VecMerger`), dispatching counted `Theta` consumers directly and High-ZIR
 //! consumers via [`super::emit_vertical_high`].
 
+#![forbid(unsafe_code)]
+
 use zed_ds::Id;
 use zed_hash::FxHashSet;
 use zed_verify::BuilderKind;
@@ -54,10 +56,6 @@ pub(crate) fn run_vertical_fusion_sweep(
         {
             continue;
         }
-        if !batch.has_budget() {
-            batch.budget_hit = true;
-            break;
-        }
         if let Some(pf) =
             try_fuse_theta_consumer(module, idx, view, cl, config, &mut claimed, batch)
         {
@@ -72,10 +70,6 @@ pub(crate) fn run_vertical_fusion_sweep(
             || is_claimed(&claimed, hn.node)
         {
             continue;
-        }
-        if !batch.has_budget() {
-            batch.budget_hit = true;
-            break;
         }
         if let Some(pf) = try_fuse_high_consumer(module, idx, view, hn, &mut claimed, batch) {
             batch.remaining_budget = batch.remaining_budget.saturating_sub(1);
@@ -360,6 +354,7 @@ fn try_fuse_theta_consumer(
     if !consumer_compatible_with_chain(module, batch, consumer, &chain, config) {
         return None;
     }
+    super::fusion_budget(batch)?;
     let anchor = consumer.outer_node;
     let span = node_span(module, anchor);
     let iter = emit_source_setup(module, batch, consumer.region, anchor, chain.root_src, span)?;

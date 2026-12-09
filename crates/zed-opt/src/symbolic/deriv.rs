@@ -5,11 +5,13 @@
 //! elementary transcendental (`exp`, `log`, `sin`, `cos`) rules. Shared DAG
 //! subexpressions are differentiated once in `O(|DAG|)` time.
 
+#![forbid(unsafe_code)]
+
 use zed_hash::{Digest, FastHashMap};
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 
 use super::arena::{SymArena, SymNode};
-use super::poly_expand::rat_to_canon_f64;
+
 use super::{
     AlgebraLaws, SemanticChange, SymCarrier, SymId, SymRefusal, SymRewriteRule, SymRewriteStep,
     SymRewriteTrace, SymTransformResult, WorkBudget,
@@ -145,7 +147,16 @@ fn diff_node(
         SymNode::Add(u, v) | SymNode::Sub(u, v) | SymNode::Mul(u, v) | SymNode::Div(u, v) => Ok(
             diff_binary(arena, node, u, v, carrier, deriv_of, fold_zeros),
         ),
-        SymNode::Pow(u, v) => Ok(diff_pow(arena, id, u, v, carrier, deriv_of, fold_zeros)),
+        SymNode::Pow(u, v) => {
+            let exponent = arena.carrier(v).ok_or(SymRefusal::InvalidSymId { id: v })?;
+            if exponent != carrier && !matches!(arena.get(v), Some(SymNode::ConstInt(_))) {
+                return Err(SymRefusal::CarrierMismatch {
+                    expected: carrier,
+                    found: exponent,
+                });
+            }
+            Ok(diff_pow(arena, id, u, v, carrier, deriv_of, fold_zeros))
+        }
         SymNode::Exp(u) | SymNode::Log(u) | SymNode::Sin(u) | SymNode::Cos(u) => Ok(diff_elem_fn(
             arena, id, node, u, carrier, deriv_of, fold_zeros,
         )),
@@ -323,8 +334,8 @@ fn lift_const_to_carrier(arena: &mut SymArena, id: SymId, target: SymCarrier) ->
     let r = Rat::from_int(n);
     match target {
         SymCarrier::Rat => arena.rat(r),
-        SymCarrier::F64 => arena.f64(rat_to_canon_f64(&r)),
-        SymCarrier::F32 => arena.f32(CanonF32::new(rat_to_canon_f64(&r).get() as f32)),
+        SymCarrier::F64 => arena.f64(CanonF64::new(r.to_f64_rne())),
+        SymCarrier::F32 => arena.f32(CanonF32::new(r.to_f32_rne())),
         _ => id,
     }
 }
@@ -378,7 +389,7 @@ fn make_sub(
             return (a, true);
         }
         if is_zero_const(arena, a) {
-            return make_neg(arena, carrier, b, fold_zeros);
+            return (make_neg(arena, carrier, b, fold_zeros).0, true);
         }
     }
     (arena.sub(a, b), false)

@@ -191,7 +191,7 @@ impl RpcGraph {
                     edge_index: edge_idx,
                 });
             }
-            if e.wire_cost > MAX_WIRE_COST {
+            if !(1..=MAX_WIRE_COST).contains(&e.wire_cost) {
                 return Err(RpcCutError::WireCostOverflow {
                     edge_index: edge_idx,
                     wire_cost: e.wire_cost,
@@ -274,8 +274,8 @@ pub enum RpcCutError {
         /// Offending edge index.
         edge_index: usize,
     },
-    /// Edge wire cost exceeded [`MAX_WIRE_COST`].
-    #[error("RPC edge #{edge_index} wire_cost {wire_cost} exceeds MAX_WIRE_COST")]
+    /// Edge wire cost outside the supported range.
+    #[error("RPC edge #{edge_index} wire_cost {wire_cost} outside 1..=MAX_WIRE_COST")]
     WireCostOverflow {
         /// Offending edge index.
         edge_index: usize,

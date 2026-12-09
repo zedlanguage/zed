@@ -1,6 +1,8 @@
 //! Canonical power-product [`Monomial`] ordered in descending graded
 //! lexicographic order by positional binder index (`§9.1` Rule 4).
 
+#![forbid(unsafe_code)]
+
 use std::cmp::Ordering;
 
 /// Canonical power-product monomial `v_{i_0}^{e_0} * ... * v_{i_k}^{e_k}`.
@@ -55,6 +57,10 @@ impl Monomial {
     /// if any variable exponent overflows `u32`.
     #[must_use]
     pub fn checked_mul(&self, other: &Self) -> Option<Self> {
+        self.merge(other, u32::checked_add)
+    }
+
+    fn merge(&self, other: &Self, add: impl Fn(u32, u32) -> Option<u32>) -> Option<Self> {
         if self.is_one() {
             return Some(other.clone());
         }
@@ -76,7 +82,7 @@ impl Monomial {
                     j += 1;
                 }
                 Ordering::Equal => {
-                    factors.push((va, ea.checked_add(eb)?));
+                    factors.push((va, add(ea, eb)?));
                     i += 1;
                     j += 1;
                 }
@@ -85,8 +91,8 @@ impl Monomial {
         factors.extend_from_slice(&self.factors[i..]);
         factors.extend_from_slice(&other.factors[j..]);
         Some(Self {
+            total_degree: factors.iter().map(|&(_, e)| u64::from(e)).sum(),
             factors,
-            total_degree: self.total_degree.saturating_add(other.total_degree),
         })
     }
 
@@ -94,10 +100,8 @@ impl Monomial {
     /// `u32` exponent overflow).
     #[must_use]
     pub fn mul(&self, other: &Self) -> Self {
-        self.checked_mul(other).unwrap_or_else(|| Self {
-            factors: self.factors.clone(),
-            total_degree: u64::MAX,
-        })
+        self.merge(other, |a, b| Some(a.saturating_add(b)))
+            .unwrap_or_default()
     }
 
     /// Raises this monomial to `exp`, returning `None` if any exponent overflows `u32`.

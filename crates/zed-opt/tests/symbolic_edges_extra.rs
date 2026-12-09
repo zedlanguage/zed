@@ -1,6 +1,8 @@
 //! Additional targeted unit tests exercising Boolean normal form, polynomial,
 //! derivative, and simplifier edge branches across `zed_opt::symbolic`.
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 
 use zed_intern::Interner;
@@ -278,7 +280,7 @@ fn cov_poly_deriv_simplify_and_hardening_edges() -> Res {
         Err(SymRefusal::NumericOverflow { .. })
     ));
     let big_mono = big_pow_x.terms()[0].0.clone();
-    assert_eq!(big_mono.mul(&big_mono).total_degree(), u64::MAX);
+    assert_eq!(big_mono.mul(&big_mono).total_degree(), u64::from(u32::MAX));
     assert!(Monomial::var(0).checked_mul(&Monomial::var(0)).is_some());
     let huge_f64 = Poly::constant(SymCarrier::F64, Rat::from_int(Int::pow2(2000)));
     let neg_huge_f64 = huge_f64.neg();
@@ -304,9 +306,9 @@ fn cov_poly_deriv_simplify_and_hardening_edges() -> Res {
         &neg_small_f64,
         &neg_subnormal_f64,
     ] {
-        let _ = p.to_sym_expr(&mut a);
+        let _ = p.to_sym_expr(&mut a)?;
     }
-    let sub_id = subnormal_f64.to_sym_expr(&mut a);
+    let sub_id = subnormal_f64.to_sym_expr(&mut a)?;
     assert_eq!(
         a.get(sub_id),
         Some(&zed_opt::symbolic::SymNode::ConstF64(CanonF64::new(

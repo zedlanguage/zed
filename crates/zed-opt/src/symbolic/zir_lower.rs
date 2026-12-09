@@ -1,6 +1,8 @@
 //! Iterative lowering from [`SymArena`] DAGs back into validated RVSDG
 //! [`ZirModule`] graphs (`to_zir_region`, `§9.1`).
 
+#![forbid(unsafe_code)]
+
 use zed_hash::FastHashMap;
 use zed_intern::SymId as InternSymId;
 use zed_span::Span;
@@ -45,7 +47,12 @@ pub fn to_zir_region(
     for idx in 0..param_count {
         let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
         if let Some(spec) = assumptions.get(idx_u32) {
-            let mut fact = EdgeFact::typed(spec.carrier.to_zir_type());
+            let scalar = spec.carrier.to_zir_type();
+            let mut fact = EdgeFact::typed(if spec.may_fail {
+                zed_zir::ZirType::Union(vec![scalar, zed_zir::ZirType::Atom(None)])
+            } else {
+                scalar
+            });
             if let Some(dom) = &spec.domain {
                 fact = fact.with_domain(dom.clone());
             }

@@ -1,11 +1,10 @@
-//! Bottom-up critical-path DAG chunk coarsening, `O(C + E_c)` bitset transitive
-//! reduction, and deterministic HEFT/LPT ranking (`O((V + E) log V)`)
-//! (`R7-02b/par-fork-plan`, `design/05-05 §3.5(4)`).
+//! Topological DAG coarsening, bitset transitive reduction, and communication-aware
+//! HEFT list scheduling for a bounded number of chunks.
 
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use zed_zir::{
     DagChunkEdge, ForkMode, MAX_TRANSITIVE_REDUCE_CHUNKS, WorkQuantum,
@@ -52,7 +51,7 @@ pub struct CoarsenedChunk {
     pub est_finish_us: u64,
 }
 
-/// Complete coarsened & transitive-reduced DAG schedule computed in `O((V + E) log V)`.
+/// Complete coarsened & transitive-reduced DAG schedule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoarsenedDagSchedule {
     /// Coarsened chunks (`len <= max_dag_chunks <= 256`).
@@ -69,10 +68,10 @@ pub struct CoarsenedDagSchedule {
     pub critical_path_us: u64,
 }
 
-/// Coarsens `graph` bottom-up to work quanta `>= tau_fork_us` (capped at
-/// `max_dag_chunks <= 256`), computes the minimal transitive-reduced partial
-/// order via `[u64; 4]` bitsets, and assigns deterministic HEFT/LPT ranks in
-/// strict `O((V + E) log V)` time.
+/// Packs small tasks in topological order, prioritizing long remaining paths.
+/// Computes the transitive reduction for execution and schedules the original
+/// quotient dependencies, charging transfers between distinct lanes. At most
+/// one virtual worker per chunk (and at most 256 chunks) is needed.
 pub fn coarsen_and_schedule_dag(
     graph: &DagTaskGraph,
     tau_fork_us: u32,
@@ -85,15 +84,15 @@ pub fn coarsen_and_schedule_dag(
     }
     let max_chunks = max_dag_chunks.clamp(1, MAX_TRANSITIVE_REDUCE_CHUNKS);
     let thresh = tau_fork_us.max(MIN_TAU_FORK_US);
-    let workers = worker_count.max(1) as usize;
 
-    let (adj, preds, topo) = build_and_topo_sort(n, &graph.edges)?;
+    let (adj, preds, mut topo) = build_and_topo_sort(n, &graph.edges)?;
     let b_level = compute_upward_levels(&graph.tasks, &adj, &topo);
 
-    // Phase 1: Bottom-up critical-path coarsening into strictly acyclic clusters
-    // (`O((V + E) log V)`).
+    // A predecessor has at least its successor's rank. Stable ties retain
+    // the original topological order even for zero-cost edges and tasks.
+    topo.sort_by_key(|&u| Reverse(b_level[u]));
     let (mut task_to_chunk, mut chunk_tasks, mut chunk_quanta) =
-        coarsen_chains_and_levels(&graph.tasks, &adj, &preds, &topo, &b_level, thresh);
+        coarsen_chains_and_levels(&graph.tasks, &adj, &preds, &topo, thresh);
 
     if chunk_tasks.len() > max_chunks {
         compress_chunks_to_cap(
@@ -108,12 +107,15 @@ pub fn coarsen_and_schedule_dag(
 
     let c_count = chunk_tasks.len();
     // Phase 2: Minimal transitive-reduced quotient DAG (`O(C + E)` via `[u64; 4]` bitsets).
-    let (c_adj, reduced_edges) = build_reduced_chunk_dag(c_count, &graph.edges, &task_to_chunk)?;
+    let (c_adj, reduced_edges) = build_reduced_chunk_dag(c_count, graph, &task_to_chunk)?;
     debug_assert!(validate_dag_acyclic_and_transitive_reduced(0, c_count, &reduced_edges).is_ok());
 
     // Phase 3: Deterministic HEFT upward ranks, LPT ranks, and virtual lane assignment.
-    let (heft_rank, lpt_rank, heft_lane, est_finish) =
-        compute_heft_lpt_schedule(c_count, &chunk_quanta, &c_adj, &reduced_edges, workers);
+    let (heft_rank, lpt_rank, heft_lane, est_finish) = compute_heft_lpt_schedule(
+        &chunk_quanta,
+        &c_adj,
+        (worker_count as usize).clamp(1, c_count),
+    );
 
     let mut total_work_us = 0u64;
     let mut critical_path_us = 0u64;
@@ -197,7 +199,6 @@ fn coarsen_chains_and_levels(
     adj: &[Vec<usize>],
     preds: &[Vec<usize>],
     topo: &[usize],
-    b_level: &[u64],
     thresh: u32,
 ) -> (Vec<usize>, Vec<Vec<usize>>, Vec<WorkQuantum>) {
     let n = tasks.len();
@@ -265,7 +266,6 @@ fn coarsen_chains_and_levels(
         if allow_horiz {
             open_layer_chunk[d] = Some(cid);
         }
-        let _ = b_level[u];
     }
     (task_to_chunk, chunk_tasks, chunk_quanta)
 }
@@ -298,35 +298,34 @@ fn compress_chunks_to_cap(
     *chunk_quanta = new_quanta;
 }
 
-/// Builds deduplicated quotient edges and strips every transitive edge in
-/// `O(C + E_c)` using fixed 256-bit ancestor bitsets (`[u64; 4]`).
+/// Maximum transfer latency per direct quotient edge.
+type Transfers = Vec<BTreeMap<usize, u32>>;
+
+/// Removes transitive precedence constraints while retaining all data transfers.
 fn build_reduced_chunk_dag(
     c_count: usize,
-    raw_edges: &[(usize, usize)],
+    graph: &DagTaskGraph,
     task_to_chunk: &[usize],
-) -> Result<(Vec<Vec<usize>>, Vec<DagChunkEdge>), ForkPlanError> {
-    let mut adj_bits = vec![[0u64; 4]; c_count];
+) -> Result<(Transfers, Vec<DagChunkEdge>), ForkPlanError> {
+    let mut transfers: Transfers = vec![BTreeMap::new(); c_count];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); c_count];
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); c_count];
     let mut indeg = vec![0usize; c_count];
 
-    for &(u, v) in raw_edges {
+    for &(u, v) in &graph.edges {
         let cu = task_to_chunk[u];
         let cv = task_to_chunk[v];
         if cu == cv {
             continue;
         }
-        let word = cv >> 6;
-        let bit = 1u64 << (cv & 63);
-        if (adj_bits[cu][word] & bit) == 0 {
-            adj_bits[cu][word] |= bit;
-            adj[cu].push(cv);
+        let cost = graph.tasks[u].comm_cost_us;
+        let entry = transfers[cu].entry(cv);
+        if let std::collections::btree_map::Entry::Occupied(mut prior) = entry {
+            *prior.get_mut() = cost.max(*prior.get());
+        } else {
+            entry.or_insert(cost);
             preds[cv].push(cu);
             indeg[cv] += 1;
         }
-    }
-    for list in &mut adj {
-        list.sort_unstable();
     }
     for list in &mut preds {
         list.sort_unstable();
@@ -339,7 +338,7 @@ fn build_reduced_chunk_dag(
     let mut topo = Vec::with_capacity(c_count);
     while let Some(Reverse(u)) = heap.pop() {
         topo.push(u);
-        for &v in &adj[u] {
+        for &v in transfers[u].keys() {
             indeg[v] -= 1;
             if indeg[v] == 0 {
                 heap.push(Reverse(v));
@@ -355,7 +354,6 @@ fn build_reduced_chunk_dag(
     let mut reach = vec![[0u64; 4]; c_count];
     let mut indir = vec![[0u64; 4]; c_count];
     let mut reduced_edges = Vec::new();
-    let mut reduced_adj = vec![Vec::new(); c_count];
     for &v in &topo {
         for &u in &preds[v] {
             let ru = reach[u];
@@ -369,29 +367,28 @@ fn build_reduced_chunk_dag(
                     from_chunk: u as u32,
                     to_chunk: v as u32,
                 });
-                reduced_adj[u].push(v);
             }
         }
     }
     reduced_edges.sort_unstable_by_key(|e| (e.from_chunk, e.to_chunk));
-    Ok((reduced_adj, reduced_edges))
+    Ok((transfers, reduced_edges))
 }
 
 type HeftResult = (Vec<u64>, Vec<u64>, Vec<u32>, Vec<u64>);
 
 fn compute_heft_lpt_schedule(
-    c_count: usize,
     quanta: &[WorkQuantum],
-    adj: &[Vec<usize>],
-    edges: &[DagChunkEdge],
+    transfers: &Transfers,
     workers: usize,
 ) -> HeftResult {
+    let c_count = quanta.len();
     let mut indeg = vec![0usize; c_count];
     let mut preds = vec![Vec::new(); c_count];
-    for &e in edges {
-        let (u, v) = (e.from_chunk as usize, e.to_chunk as usize);
-        preds[v].push(u);
-        indeg[v] += 1;
+    for (u, outgoing) in transfers.iter().enumerate() {
+        for (&v, &cost) in outgoing {
+            preds[v].push((u, u64::from(cost)));
+            indeg[v] += 1;
+        }
     }
     let mut queue: Vec<usize> = (0..c_count).filter(|&i| indeg[i] == 0).collect();
     let mut topo = Vec::with_capacity(c_count);
@@ -400,7 +397,7 @@ fn compute_heft_lpt_schedule(
         let u = queue[head];
         head += 1;
         topo.push(u);
-        for &v in &adj[u] {
+        for &v in transfers[u].keys() {
             indeg[v] -= 1;
             if indeg[v] == 0 {
                 queue.push(v);
@@ -412,7 +409,11 @@ fn compute_heft_lpt_schedule(
     for &u in topo.iter().rev() {
         let w = u64::from(quanta[u].work_ub_us.max(1));
         lpt_rank[u] = w;
-        let max_succ = adj[u].iter().map(|&v| heft_rank[v]).max().unwrap_or(0);
+        let max_succ = transfers[u]
+            .iter()
+            .map(|(&v, &cost)| heft_rank[v] + u64::from(cost))
+            .max()
+            .unwrap_or(0);
         heft_rank[u] = w.saturating_add(max_succ);
     }
     // Deterministic HEFT list scheduling in descending `(heft_rank, lpt_rank, Reverse(chunk_id))`.
@@ -427,11 +428,22 @@ fn compute_heft_lpt_schedule(
     let mut heft_lane = vec![0u32; c_count];
     let mut est_finish = vec![0u64; c_count];
     for u in order {
-        let ready_t = preds[u].iter().map(|&p| est_finish[p]).max().unwrap_or(0);
         let w = u64::from(quanta[u].work_ub_us.max(1));
         let mut best_lane = 0usize;
         let mut best_eft = u64::MAX;
         for (lane, &avail) in lane_avail.iter().enumerate() {
+            let ready_t = preds[u]
+                .iter()
+                .map(|&(p, cost)| {
+                    est_finish[p]
+                        + if heft_lane[p] as usize == lane {
+                            0
+                        } else {
+                            cost
+                        }
+                })
+                .max()
+                .unwrap_or(0);
             let eft = avail.max(ready_t).saturating_add(w);
             if eft < best_eft {
                 best_eft = eft;

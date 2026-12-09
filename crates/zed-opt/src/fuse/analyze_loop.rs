@@ -2,6 +2,8 @@
 //! source-read, and index-use helpers shared by [`super::analyze`] and
 //! [`super::analyze_roles`].
 
+#![forbid(unsafe_code)]
+
 use zed_ds::Id;
 use zed_zir::{
     IdSpan, NodeId, NodeKind, PrimOp, Region, RegionId, ValueId, ValueOrigin, ZirModule,
@@ -144,7 +146,9 @@ pub(crate) fn match_induction_step(
     let cont_nid = idx.producer(cont_v)?;
     let cont_node = module.nodes.get(cont_nid)?;
     let c_ins = node_ins(module, cont_nid);
-    if cont_node.region != body
+    if !super::guards::value_exclusively_consumed(idx, next_i_v, 2)
+        || !idx.is_single_use(cont_v)
+        || cont_node.region != body
         || !matches!(cont_node.kind, NodeKind::Prim(PrimOp::Lt))
         || c_ins.len() != 2
         || c_ins[0] != next_i_v

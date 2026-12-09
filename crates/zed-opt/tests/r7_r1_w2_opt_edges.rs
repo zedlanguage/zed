@@ -117,11 +117,11 @@ fn u08_newton_tropical_exact_semiring_and_solver_edges() -> TestRes {
     assert_eq!(TropicalI64::Inf.tropical_signed_i128(), None);
     assert_eq!(
         TropicalI64::Finite(i64::MAX).mul(&TropicalI64::Finite(1)),
-        TropicalI64::Inf
+        TropicalI64::Overflow
     );
     assert_eq!(
         TropicalI64::Finite(i64::MIN).mul(&TropicalI64::Finite(-1)),
-        TropicalI64::NegInf
+        TropicalI64::Overflow
     );
     assert_eq!(TropicalI64::Inf.mul(&TropicalI64::NegInf), TropicalI64::Inf);
     assert_eq!(
@@ -227,8 +227,7 @@ fn u08_newton_tropical_exact_semiring_and_solver_edges() -> TestRes {
     assert_eq!(msol[2], TropicalI64::NegInf);
     assert_eq!(msol[3], TropicalI64::NegInf);
 
-    // Degree-2 nonlinear negative cycle with max_rounds=1 exits Newton at [0, 0] and triggers
-    // Bellman-Ford negative-cycle detection & NegInf propagation in verify_and_close_negative_cycles!
+    // Degree-2 nonlinear negative cycle with max_rounds=1 exits Newton at [0, 0]. A larger budget exposes the cycle.
     let mut bf_neg: PolySystem<TropicalI64> = PolySystem::with_vars(2);
     bf_neg.push_term(PolyVar(0), PolyTerm::constant(TropicalI64::Finite(0)))?;
     bf_neg.push_term(
@@ -247,8 +246,13 @@ fn u08_newton_tropical_exact_semiring_and_solver_edges() -> TestRes {
             ..NewtonConfig::default()
         },
     )?;
-    assert!(bfrep.converged);
-    assert_eq!(bfsol, vec![TropicalI64::NegInf, TropicalI64::NegInf]);
+    assert!(!bfrep.converged);
+    assert_eq!(bfrep.rounds, 1);
+    assert_eq!(bfsol, vec![TropicalI64::Finite(0); 2]);
+    assert_eq!(
+        solve_newton(&bf_neg, NewtonConfig::default())?.0,
+        vec![TropicalI64::NegInf; 2]
+    );
 
     // Nonlinear positive converging cycle: x0 = min(10, x0 + x1 + 2), x1 = min(3, x0 + 1).
     let mut nl_pos: PolySystem<TropicalI64> = PolySystem::with_vars(2);

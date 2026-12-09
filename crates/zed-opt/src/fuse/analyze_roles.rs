@@ -1,6 +1,8 @@
 //! Weld builder role classifiers (`Appender`, `Merger`, `DictMerger`,
 //! `GroupMerger`, `VecMerger`) backing [`super::analyze`].
 
+#![forbid(unsafe_code)]
+
 use zed_intern::Interner;
 use zed_zir::{
     AliasClass, Node, NodeId, NodeKind, PrimOp, Region, RegionId, ValueId, ZirModule, ZirType,
@@ -302,7 +304,10 @@ fn match_flat_map_inner_body(
     }
     let (next_j, one_j, cont_j, len_v) =
         match_induction_step(module, idx, inner_body, ireg, ireg.params[0])?;
-    if len_v != inner_len_val {
+    if len_v != inner_len_val
+        || !value_exclusively_consumed(idx, len_v, 2)
+        || !idx.is_single_use(node_ins(module, gamma_nid)[0])
+    {
         return None;
     }
     let (sub_seq, inner_elem_get, inner_elem_val, sub_is_range, _) =

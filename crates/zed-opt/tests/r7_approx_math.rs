@@ -33,7 +33,7 @@ use zed_opt::bilinear_lower::{
     build_strassen_winograd_entry_dag, checked_in_template_cert, de_groote_quat_8mul_cert,
     eval_bilinear_cert_exact, gauss_complex_cert, karatsuba_2limb_cert, strassen_winograd_2x2_cert,
     toom_cook_3way_cert, verify_and_lower_bilinear, verify_custom_bilinear_cert,
-    verify_float_strassen_fptaylor,
+    verify_float_strassen_fptaylor, verify_float_strassen_fptaylor_for_size,
 };
 use zed_verify::fptaylor::{ErrorBudget, FpFormat, RatInterval};
 use zed_verify::{RingScope, verify_bilinear_cert};
@@ -323,6 +323,27 @@ fn strassen_crossover_strict_float_and_fptaylor_approx_gating() -> TestRes {
         a_domain: iv(-2, 2),
         b_domain: iv(-2, 2),
     };
+    let small_policy = BilinearLoweringPolicy::standard(2, false);
+    let tile = verify_float_strassen_fptaylor(&f64_abs_spec, &small_policy)?;
+    let mut relaxed = f64_abs_spec.clone();
+    relaxed.budget = ErrorBudget::Abs(Rat::one());
+    assert_ne!(
+        tile.bundle_digest,
+        verify_float_strassen_fptaylor(&relaxed, &small_policy)?.bundle_digest
+    );
+    assert!(matches!(
+        verify_float_strassen_fptaylor_for_size(&relaxed, 1, &small_policy),
+        Err(BilinearLowerError::InvalidProblemSize { size: 1 })
+    ));
+    let lower_mod = |modulus| {
+        verify_and_lower_bilinear(
+            BilinearSchemeKind::StrassenWinograd2x2,
+            &AlgebraicCarrier::ModRing { modulus },
+            2,
+            &small_policy,
+        )
+    };
+    assert_ne!(lower_mod(7)?, lower_mod(11)?);
     let dec_f64 = verify_and_lower_bilinear(
         BilinearSchemeKind::StrassenWinograd2x2,
         &AlgebraicCarrier::ApproxFloat(f64_abs_spec.clone()),

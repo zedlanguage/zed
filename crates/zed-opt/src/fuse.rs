@@ -3,6 +3,8 @@
 //! emission (`design/05-compilation-and-runtime/03-optimization-and-certs.md`
 //! §1, §4.1–§4.3, §7.1, §8).
 
+#![forbid(unsafe_code)]
+
 mod analyze;
 mod analyze_high;
 pub(crate) mod analyze_loop;
@@ -64,13 +66,16 @@ pub fn fuse_module(
     let mut stats = FuseStats::default();
     let mut remaining = config.max_fusions;
 
-    if debug_fusion_allowed(config) {
-        for _ in 0..config.max_passes {
-            if remaining == 0 {
-                stats.budget_exhausted = true;
-                break;
+    if debug_fusion_allowed(config) && config.max_passes > 0 {
+        loop {
+            if remaining > 0 {
+                if stats.passes_run == config.max_passes {
+                    break;
+                }
+                stats.passes_run += 1;
             }
-            stats.passes_run += 1;
+            // At zero budget the sweep probes the final graph without emitting.
+            stats.budget_exhausted = false;
             if !run_fuse_round(
                 &mut current,
                 interner,
@@ -85,10 +90,6 @@ pub fn fuse_module(
             }
         }
     }
-
-    if remaining == 0 && stats.fusions_applied > 0 {
-        stats.budget_exhausted = true;
-    }
     let cert = VerifyCert {
         initial,
         final_addr: cursor,
@@ -102,6 +103,12 @@ pub fn fuse_module(
         plans,
         stats,
     })
+}
+
+fn fusion_budget(batch: &mut RewriteBatch) -> Option<()> {
+    let available = batch.has_budget();
+    batch.budget_hit |= !available;
+    available.then_some(())
 }
 
 #[expect(
@@ -124,10 +131,6 @@ fn run_fuse_round(
             if !config.is_builder_enabled(builder) {
                 continue;
             }
-            if *remaining == 0 {
-                stats.budget_exhausted = true;
-                break;
-            }
             if run_horizontal_pass(
                 current, interner, builder, config, remaining, cursor, steps, plans, stats,
             )? {
@@ -138,10 +141,6 @@ fn run_fuse_round(
     for builder in BUILDER_ORDER {
         if !config.is_builder_enabled(builder) {
             continue;
-        }
-        if *remaining == 0 {
-            stats.budget_exhausted = true;
-            break;
         }
         if run_vertical_pass(
             current, interner, builder, config, remaining, cursor, steps, plans, stats,

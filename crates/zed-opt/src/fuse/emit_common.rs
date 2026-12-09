@@ -1,6 +1,8 @@
 //! Shared RVSDG loop-emission and lambda-inlining primitives used by both
 //! vertical (`emit_vertical`) and horizontal (`emit_horizontal`) Weld fusion.
 
+#![forbid(unsafe_code)]
+
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
@@ -419,8 +421,48 @@ pub(crate) fn eval_lambda_in_region(
         }
     }
     let mut call_args = vec![resolved];
-    call_args.extend_from_slice(args);
+    call_args.extend(args.iter().map(|&v| batch.resolve(v)));
     batch
         .emit_apply_indirect(module, dst_region, None, &call_args, out_fact, span)
         .1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_zir::{ModuleBuilder, ParamSpec};
+
+    #[test]
+    fn indirect_apply_follows_pending_substitutions() {
+        let mut builder = ModuleBuilder::new();
+        let span = Span::synthetic();
+        let int = EdgeFact::typed(ZirType::Int);
+        let fun = ParamSpec::new(EdgeFact::typed(ZirType::Function {
+            params: vec![ZirType::Int],
+            results: vec![ZirType::Int],
+        }));
+        let (_, rid, p) = builder
+            .begin_function(
+                zed_intern::SymId(0),
+                &[
+                    fun.clone(),
+                    fun,
+                    ParamSpec::new(int.clone()),
+                    ParamSpec::new(int.clone()),
+                ],
+                true,
+                span,
+            )
+            .unwrap();
+        let mut module = builder.finish();
+        let idx = ModuleIndex::build(&module);
+        let mut batch = RewriteBatch::new(&module, 1);
+        batch.substitute(p[0], p[1]);
+        batch.substitute(p[2], p[3]);
+        let result =
+            eval_lambda_in_region(&mut module, &mut batch, &idx, rid, p[0], &[p[2]], int, span);
+        let (node, _) = module.nodes.iter_enumerated().next_back().unwrap();
+        assert_eq!(module.node_outputs(node), Some(&[result][..]));
+        assert_eq!(module.node_inputs(node), Some(&[p[1], p[3]][..]));
+    }
 }

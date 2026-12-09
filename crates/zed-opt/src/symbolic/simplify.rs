@@ -1,13 +1,15 @@
 //! Domain-aware algebraic simplification driver (`§9.1` Rules 1–3).
 
+#![forbid(unsafe_code)]
+
 use zed_hash::{Digest, FastHashMap, FastHashSet};
-use zed_num::{Int, Rat};
 
 use super::arena::{SymArena, SymNode};
 use super::arena_ops::expr_proves_positive;
 use super::deriv::{is_one_const, is_zero_const};
 use super::simplify_rules::{
-    fold_assoc_add, fold_assoc_mul, fold_constants_node, rewrite_bool_node, rewrite_float_node,
+    fold_assoc_add, fold_assoc_mul, fold_constants_node, is_neg_one_const, rewrite_bool_node,
+    rewrite_float_node,
 };
 use super::{
     AlgebraLaws, BinderAssumptions, SemanticChange, SymCarrier, SymId, SymRefusal, SymRewriteRule,
@@ -18,12 +20,21 @@ const MAX_SIMPLIFY_ROUNDS: usize = 8;
 
 /// Returns `true` iff `root` is statically guaranteed non-zero under `assumptions`
 /// (exact non-zero constant, binder with non-zero domain, exact product/power of
-/// non-zero values, negation of non-zero, or `exp(_)`).
+/// non-zero values, negation of non-zero, or exact-carrier `exp(_)`).
 #[must_use]
 pub fn domain_proves_nonzero(
     arena: &SymArena,
     root: SymId,
     assumptions: &BinderAssumptions,
+) -> bool {
+    nonzero_under(arena, root, assumptions, AlgebraLaws::StrictIeee)
+}
+
+pub(super) fn nonzero_under(
+    arena: &SymArena,
+    root: SymId,
+    assumptions: &BinderAssumptions,
+    laws: AlgebraLaws,
 ) -> bool {
     let mut visited: FastHashSet<SymId> = FastHashSet::default();
     let mut stack = vec![root];
@@ -71,7 +82,9 @@ pub fn domain_proves_nonzero(
             {
                 stack.push(*base);
             }
-            SymNode::Exp(_) => {}
+            SymNode::Exp(_)
+                if carrier.is_exact_numeric()
+                    || (carrier.is_float() && laws == AlgebraLaws::Reals) => {}
             _ => return false,
         }
     }
@@ -476,14 +489,6 @@ fn pow_one_base_is_safe(
             Some(SymNode::ConstRat(r)) => r.is_integer(),
             _ => false,
         },
-        _ => false,
-    }
-}
-
-fn is_neg_one_const(arena: &SymArena, id: SymId) -> bool {
-    match arena.get(id) {
-        Some(SymNode::ConstInt(n)) => *n == Int::from(-1),
-        Some(SymNode::ConstRat(r)) => *r == Rat::from_int(Int::from(-1)),
         _ => false,
     }
 }

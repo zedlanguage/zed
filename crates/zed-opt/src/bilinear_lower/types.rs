@@ -332,8 +332,8 @@ pub enum BilinearLowerError {
         /// Exact policy refusal reason.
         reason: &'static str,
     },
-    /// Invalid problem size (`0` or `> 2^48`).
-    #[error("invalid bilinear problem size {size} (must be in 1..=2^48)")]
+    /// Invalid problem size (`< 2` or `> 2^48`).
+    #[error("invalid bilinear problem size {size} (must be in 2..=2^48)")]
     InvalidProblemSize {
         /// Rejected problem size.
         size: u64,

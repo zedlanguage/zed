@@ -537,7 +537,7 @@ fn audit_f4_f5_flatmap_range_and_nonzero_range_start_jit_parity() -> TestResult 
     let atoms = AtomTable::default();
 
     // 4A (JIT Parity): FlatMap over `RangeMake(x, x + 3, false)` -> map(*2) -> sum!
-    {
+    for shared_len in [false, true] {
         let mut b = ModuleBuilder::new();
         let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
         b.set_entry(fid);
@@ -573,6 +573,11 @@ fn audit_f4_f5_flatmap_range_and_nonzero_range_start_jit_parity() -> TestResult 
             &[ParamSpec::new(f_int()), ParamSpec::new(f_arr_int())],
         )?;
         let (_, y) = b.emit_prim(itb, PrimOp::RangeGet, &[rng, itp[0]], f_int(), sp())?;
+        let y = if shared_len {
+            b.emit_prim(itb, PrimOp::Add, &[y, rlen], f_int(), sp())?.1
+        } else {
+            y
+        };
         let (_, ip) = b.emit_prim(itb, PrimOp::ArrayPush, &[itp[1], y], f_arr_int(), sp())?;
         let (_, ione) = b.emit_const(itb, ConstVal::Int(Int::one()), f_int(), sp())?;
         let (_, nj) = b.emit_prim(itb, PrimOp::Add, &[itp[0], ione], f_int(), sp())?;
@@ -595,14 +600,17 @@ fn audit_f4_f5_flatmap_range_and_nonzero_range_start_jit_parity() -> TestResult 
         let res = fuse_module(&before, &interner, &FuseConfig::release())?;
         validate_module(&res.module)?;
         validate_verify_cert(&res.cert)?;
-        assert_eq!(res.stats.deforested_intermediates, 2);
+        assert_eq!(
+            res.stats.deforested_intermediates,
+            if shared_len { 1 } else { 2 }
+        );
 
         for case in [&[][..], &[5][..], &[1, 10, 20][..]] {
             for po in [false, true] {
                 let (b_out, b_st) = eval_jit(&before, atoms, po, &[case])?;
                 let (a_out, a_st) = eval_jit(&res.module, atoms, po, &[case])?;
                 assert_eq!(b_out, a_out, "Range FlatMap JIT parity mismatch");
-                if case.len() >= 3 && !po {
+                if case.len() >= 3 && !po && !shared_len {
                     assert!(a_st.total_allocs < b_st.total_allocs);
                 }
             }
@@ -829,6 +837,125 @@ fn audit_f6_vec_merger_alias_and_else_handle_soundness() -> TestResult {
             res.stats.fusions_applied, 0,
             "atom-admitting ElseHandle out"
         );
+    }
+    Ok(())
+}
+
+/// A counted loop whose payload shares the actual induction increment.
+fn next_index_loop(
+    b: &mut ModuleBuilder,
+    rid: RegionId,
+    src: ValueId,
+    map: bool,
+) -> Result<ValueId, Box<dyn Error>> {
+    let (_, len) = b.emit_prim(rid, PrimOp::ArrayLen, &[src], f_int(), sp())?;
+    let (_, zero) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, has) = b.emit_prim(rid, PrimOp::Lt, &[zero, len], f_bool(), sp())?;
+    let fact = if map { f_arr_int() } else { f_int() };
+    let init = if map {
+        b.emit_prim(rid, PrimOp::ArrayMake, &[], fact.clone(), sp())?
+            .1
+    } else {
+        zero
+    };
+    let (empty, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(empty, &[init])?;
+    let (branch, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (body, p) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(f_int()), ParamSpec::new(fact.clone())],
+    )?;
+    let (_, x) = b.emit_prim(body, PrimOp::ArrayGet, &[src, p[0]], f_int(), sp())?;
+    let (_, one) = b.emit_const(body, ConstVal::Int(Int::one()), f_int(), sp())?;
+    let (_, next) = b.emit_prim(body, PrimOp::Add, &[p[0], one], f_int(), sp())?;
+    let (_, payload) = b.emit_prim(body, PrimOp::Add, &[x, next], f_int(), sp())?;
+    let (_, acc) = b.emit_prim(
+        body,
+        if map { PrimOp::ArrayPush } else { PrimOp::Add },
+        &[p[1], payload],
+        fact.clone(),
+        sp(),
+    )?;
+    let (_, test) = b.emit_prim(body, PrimOp::Lt, &[next, len], f_bool(), sp())?;
+    b.set_region_results(body, &[test, next, acc])?;
+    let (_, out) = b.emit_theta(branch, body, &[zero, init], &[f_int(), fact.clone()], sp())?;
+    b.set_region_results(branch, &[out[1]])?;
+    Ok(
+        b.emit_gamma(rid, has, &[], &[empty, branch], &[fact], sp())?
+            .1[0],
+    )
+}
+
+#[test]
+fn shared_next_index_vertical_and_horizontal_jit() -> TestResult {
+    let mut interner = Interner::new();
+    for vertical in [true, false] {
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, p) = b.begin_function(
+            interner.intern("main"),
+            &[ParamSpec::new(f_arr_int())],
+            true,
+            sp(),
+        )?;
+        b.set_entry(fid);
+        let val = next_index_loop(&mut b, rid, p[0], vertical)?;
+        let (sum, _, _) = emit_sum_loop(
+            &mut b,
+            rid,
+            if vertical { val } else { p[0] },
+            PrimOp::Add,
+            false,
+        )?;
+        b.set_region_results(rid, &[if vertical { sum } else { val }])?;
+        let before = b.finish();
+        let result = fuse_module(&before, &interner, &FuseConfig::release())?;
+        assert_eq!(result.stats.fusions_applied, 0);
+        for module in [&before, &result.module] {
+            validate_module(module)?;
+            assert_eq!(
+                eval_jit(module, AtomTable::default(), true, &[&[10, 20, 30]])?.0,
+                "int:66"
+            );
+        }
+        let zero = FuseConfig {
+            max_fusions: 0,
+            ..FuseConfig::release()
+        };
+        assert!(
+            !fuse_module(&before, &interner, &zero)?
+                .stats
+                .budget_exhausted
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn budget_covers_the_only_fusion() -> TestResult {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (fid, rid, p) = b.begin_function(
+        interner.intern("main"),
+        &[ParamSpec::new(f_arr_int())],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let (mapped, _, _) = emit_map_loop(&mut b, rid, p[0], false, 2)?;
+    let (sum, _, _) = emit_sum_loop(&mut b, rid, mapped, PrimOp::Add, false)?;
+    b.set_region_results(rid, &[sum])?;
+    let module = b.finish();
+    for max_fusions in [1, 2] {
+        let cfg = FuseConfig {
+            max_passes: 1,
+            max_fusions,
+            enable_dict_merger: false,
+            ..FuseConfig::release()
+        };
+        let result = fuse_module(&module, &interner, &cfg)?;
+        assert_eq!(result.stats.passes_run, 1);
+        assert_eq!(result.stats.fusions_applied, 1);
+        assert!(!result.stats.budget_exhausted);
     }
     Ok(())
 }
