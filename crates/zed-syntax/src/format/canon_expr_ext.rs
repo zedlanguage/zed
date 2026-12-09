@@ -316,6 +316,7 @@ impl CanonFmt<'_> {
         if let [p] = params
             && p.ty.is_none()
             && p.default.is_none()
+            && !self.arena.is_erased_param(p)
             && self.arena.expr_param_pat(id, 0).is_none()
         {
             self.push_sym(p.name);

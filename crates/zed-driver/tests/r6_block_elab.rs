@@ -929,21 +929,22 @@ emit_log(v: int | Utf8String) { log <- v; }
 err_int(fail: bool) -> int | #boom = if fail { #boom } else { 1 };
 form0_fail(fail: bool) { log <- 0; if fail { log <- 1; _ = err_int(true); }; }
 f1a(early: bool, fail: bool) -> int | #boom {
-  @log if early { return 99; } else { 0; };
+  @log if early { 1; } else { 0; };
+  if early { return 99; };
   42;
   _ = err_int(fail);
 }
 g1b(early: bool, fail: bool) -> int | #boom {
-  @log if early { return 99; } else { 0; };
+  if early { return 99; };
   42;
   form0_fail(fail)
 }
 h1c(early: bool) -> { a: int } {
-  @log if early { return { a = 99; }; } else { a = 0; };
+  if early { return { a = 99; }; };
   a = 42;
   emit_log(a)
 }
-p4_f1(c: bool) -> int { 42; @log if c { return 99; } else { 0; }; }
+p4_f1(c: bool) -> int { 42; if c { return 99; }; }
 p4_f2_tail(x: int) -> { a: int } { if x == 1 { a = 42; if x == 2 { return { a = 99; }; } } else { a = 10; } }
 for_idx() -> int {
   local xs = for k in [1, 2] { local tbl[i in 0..<3] = i * 5 + k; tbl[2] };

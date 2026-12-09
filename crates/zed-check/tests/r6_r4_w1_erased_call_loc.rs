@@ -1,6 +1,6 @@
 //! Round-4 remediation regressions (`R6-R4-W1`) for `erased/*` (`R6-R4-U1`)
 //! and `obligations/call_loc*` (`R6-R4-U2` + `#1077` survivor kills), verified
-//! on `parse=0, resolve=0, typed=[]` programs under `CheckConfig::UNIFORM_BLOCKS`.
+//! against complete unit diagnostics in uniform-block mode.
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +11,6 @@ use zed_check::obligations::{
     CheckBuildPolicy, E_CALL_LOCATION_ESCAPE, ObligationsReport, check_unit_obligations,
     semantic_ast_digest_erasing_call_location,
 };
-use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -19,26 +18,9 @@ use zed_syntax::parse_module;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-fn assert_type_valid(label: &str, src: &str) {
-    let mut interner = Interner::new();
-    let (parsed, resolved, typed) =
-        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::UNIFORM_BLOCKS);
-    assert!(
-        parsed.errors.is_empty(),
-        "`{label}` must have 0 parse errors, got {:?}",
-        parsed.errors
-    );
-    assert!(
-        resolved.errors.is_empty(),
-        "`{label}` must have 0 resolve errors, got {:?}",
-        resolved.errors
-    );
-    assert!(
-        typed.diags.as_slice().is_empty(),
-        "`{label}` must have 0 type diagnostics, got {:?}",
-        typed.diags
-    );
-}
+#[path = "support/contract_diagnostics.rs"]
+mod contract_diagnostics;
+use contract_diagnostics::assert_type_valid;
 
 fn check_erased_src(src: &str) -> ErasedUnitReport {
     let mut interner = Interner::new();

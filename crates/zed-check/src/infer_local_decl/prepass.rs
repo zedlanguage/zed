@@ -1,7 +1,8 @@
 //! One-pass `O(k)` per-block local-function signature pre-pass for
 //! [`super::exec_local_decl`].
 
-use zed_intern::SymId;
+#![forbid(unsafe_code)]
+
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{Decl, DeclId, Param, Stmt, StmtId};
@@ -118,9 +119,10 @@ pub(crate) fn prepass_block_local_fns_at_entry(
 }
 
 fn prepass_block_decls(env: &mut TypeEnv, inputs: &CheckInputs<'_>, stmts: &[StmtId]) {
-    let mut fn_decls: Vec<(DeclId, DefId, SymId)> = Vec::new();
+    let mut fn_decls = Vec::new();
     let mut struct_decls: Vec<DefId> = Vec::new();
-    let mut scan = |mut did: DeclId| {
+    let mut scan = |root: DeclId| {
+        let mut did = root;
         while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(did) {
             did = *decl;
         }
@@ -145,7 +147,7 @@ fn prepass_block_decls(env: &mut TypeEnv, inputs: &CheckInputs<'_>, stmts: &[Stm
                 if let Some(d) = inputs.resolved.decl_def(did)
                     && !env.fn_sigs.contains_key(&d)
                 {
-                    fn_decls.push((did, d, *name));
+                    fn_decls.push((root, did, d, *name));
                 }
             }
             _ => {}
@@ -159,7 +161,7 @@ fn prepass_block_decls(env: &mut TypeEnv, inputs: &CheckInputs<'_>, stmts: &[Stm
     for d in struct_decls {
         let _ = lower_struct_by_def(env, inputs.ast, inputs.resolved, inputs.interner, d);
     }
-    for (did, d, name) in fn_decls {
+    for (root, did, d, name) in fn_decls {
         let Some(Decl::Function { params, ret_ty, .. }) = inputs.ast.decl(did) else {
             continue;
         };
@@ -182,5 +184,6 @@ fn prepass_block_decls(env: &mut TypeEnv, inputs: &CheckInputs<'_>, stmts: &[Stm
                 ret_span: ret_ty.and_then(|t| inputs.ast.type_span(t)),
             },
         );
+        crate::contracts::refine_signatures(env, inputs, &[root]);
     }
 }

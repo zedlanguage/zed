@@ -458,6 +458,9 @@ fn walk_and_bind_top_params(state: &mut WalkState<'_>, params: &[Param], ctx: Sp
             resolve_type_kind_in(state.ast, state.index, Some(&state.type_scope), None, t)
         });
         let origin = param_origin(state.ast, state.index, &state.type_scope, p, false);
+        if state.ast.is_erased_param(p) {
+            state.local_erased_items.insert(p.name);
+        }
         state.var_structs.insert(p.name, kind);
         state.local_origins.insert(p.name, origin);
     }

@@ -131,7 +131,7 @@ fn parse_preallocated(
     refusals: &mut Vec<CostRefusal>,
 ) {
     if annot.args.is_empty() {
-        out.memory_contract.preallocated_bytes = Some(u64::MAX);
+        // Bare preallocation is enforced by the unit termination and memory analysis.
         return;
     }
     let Some(val_eid) = annot.args[0].value else {

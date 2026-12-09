@@ -164,7 +164,7 @@ pub(crate) fn compile_workspace_with_overlays_opts(
     {
         let unit = crate::compile_source_with_mode(&name, &source, cfg, config.syntax_mode)?;
         let diags = unit.diagnostics.clone();
-        return ok_ws(None, None, Some(unit), diags, None);
+        return ok_ws(None, Some(source), Some(unit), diags, None);
     }
     let ws = load_workspace_with_overlays_opts(entry_file, &config, overlays, allow_test_harness)?;
     if ws.has_errors() {

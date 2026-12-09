@@ -20,6 +20,7 @@ use super::super::struct_coerce::{
     check_struct_to_record_coercion,
 };
 use super::super::type_scope::resolve_type_kind_in;
+use super::arguments::{push_call_arg, push_params};
 use super::origin::{CallableOrigin, expr_callable_origin, param_origin};
 use super::{
     RecvKind, WalkState, WalkTask, check_item_read, infer_receiver_kind, infer_receiver_struct,
@@ -88,6 +89,8 @@ pub(in super::super) fn step_call(
                 && let Some(Decl::Function { params, .. }) = state.ast.decl(fn_decl)
             {
                 check_param_arg_coercions(state, params, args, is_local, false, ctx);
+                push_params(state, stack, params, args, ctx);
+                return;
             }
             for arg in args {
                 let arg_ctx = match (ctor_decl, arg.label) {
@@ -154,27 +157,33 @@ fn step_iife_call(
         let p_kind = p.ty.and_then(|t| {
             resolve_type_kind_in(state.ast, state.index, Some(&state.type_scope), None, t)
         });
+        let erased = state.ast.is_erased_param(p);
         if let Some(&orig) = arg_origins.get(idx) {
-            stack.push(WalkTask::BindLocal(p.name, p_kind, false, orig));
+            stack.push(WalkTask::BindLocal(p.name, p_kind, erased, orig));
         } else if let Some(def) = p.default {
             let p_struct = match p_kind {
                 Some(RecvKind::Struct(d)) => Some(d),
                 _ => None,
             };
-            stack.push(WalkTask::BindLocalFromExpr(p.name, p_kind, def));
+            stack.push(WalkTask::BindLocalFromExpr(p.name, p_kind, erased, def));
             if let Some(t) = p.ty {
                 stack.push(WalkTask::CheckCoercion(def, t, ctx));
             }
             push_expr_with_target(stack, def, ctx, p_struct);
         } else {
             let orig = param_origin(state.ast, state.index, &state.type_scope, p, true);
-            stack.push(WalkTask::BindLocal(p.name, p_kind, false, orig));
+            stack.push(WalkTask::BindLocal(p.name, p_kind, erased, orig));
         }
     }
     stack.push(WalkTask::EnterScope);
     stack.push(WalkTask::SetFnCtx(ctx, None, None));
-    for arg in args.iter().rev() {
-        push_call_arg(state, stack, arg, ctx, true);
+    for (i, arg) in args.iter().enumerate().rev() {
+        let arg_ctx = if params.get(i).is_some_and(|p| state.ast.is_erased_param(p)) {
+            SpecContext::ErasedExpr
+        } else {
+            ctx
+        };
+        push_call_arg(state, stack, arg, arg_ctx, true);
     }
 }
 
@@ -207,17 +216,18 @@ pub(in super::super) fn step_method_call(
                 construct: format!("method `{}`", sym_str(state.interner, method)),
             });
         }
-        if !ctx.allows_erased_read()
-            && !args.is_empty()
-            && let Some(recv_decl) = infer_receiver_struct(state, receiver)
-            && let Some(Some(mdecl)) = state.index.top_method_decls.get(&(recv_decl, method))
-            && let Some(Decl::Method { params, .. }) = state.ast.decl(*mdecl)
-        {
-            check_param_arg_coercions(state, params, args, false, false, ctx);
-        }
     }
-    for arg in args {
-        push_call_arg(state, stack, arg, ctx, false);
+    if !args.is_empty()
+        && let Some(recv_decl) = infer_receiver_struct(state, receiver)
+        && let Some(Some(mdecl)) = state.index.top_method_decls.get(&(recv_decl, method))
+        && let Some(Decl::Method { params, .. }) = state.ast.decl(*mdecl)
+    {
+        check_param_arg_coercions(state, params, args, false, false, ctx);
+        push_params(state, stack, params, args, ctx);
+    } else {
+        for arg in args {
+            push_call_arg(state, stack, arg, ctx, false);
+        }
     }
     if ctx.requires_pure_expr()
         && expr_callable_origin(state, receiver) == CallableOrigin::UnknownFn
@@ -229,52 +239,6 @@ pub(in super::super) fn step_method_call(
         });
     }
     stack.push(WalkTask::Expr(receiver, ctx));
-}
-
-pub(in super::super) fn push_call_arg(
-    state: &mut WalkState<'_>,
-    stack: &mut Vec<WalkTask>,
-    arg: &CallArg,
-    ctx: SpecContext,
-    allow_unknown_fn: bool,
-) {
-    if let Some(v) = arg.value {
-        if !allow_unknown_fn
-            && ctx.requires_pure_expr()
-            && expr_callable_origin(state, v) == CallableOrigin::UnknownFn
-        {
-            let sp = state.ast.expr_span(v).unwrap_or(arg.span);
-            state.refusals.push(ErasedRefusal::ImpureExpr {
-                span: sp,
-                construct: "function-valued argument with unknown effect".to_owned(),
-            });
-        }
-        stack.push(WalkTask::Expr(v, ctx));
-    } else if let Some(label) = arg.label {
-        check_item_read(state, label, arg.span, ctx);
-        if ctx.requires_pure_expr() {
-            match state.callable_origin_of_name(label) {
-                CallableOrigin::Impure => {
-                    state.refusals.push(ErasedRefusal::ImpureExpr {
-                        span: arg.span,
-                        construct: format!(
-                            "reference to impure callable `{}`",
-                            sym_str(state.interner, label)
-                        ),
-                    });
-                }
-                CallableOrigin::UnknownFn if !allow_unknown_fn => {
-                    state.refusals.push(ErasedRefusal::ImpureExpr {
-                        span: arg.span,
-                        construct: "function-valued argument with unknown effect".to_owned(),
-                    });
-                }
-                CallableOrigin::KnownPure
-                | CallableOrigin::UnknownParam
-                | CallableOrigin::UnknownFn => {}
-            }
-        }
-    }
 }
 
 /// Returns a specification context ONLY for bare specification-body annotations
@@ -472,7 +436,12 @@ pub(in super::super) fn push_scoped_params(
             resolve_type_kind_in(state.ast, state.index, Some(&state.type_scope), None, t)
         });
         let p_orig = param_origin(state.ast, state.index, &state.type_scope, p, is_lambda);
-        stack.push(WalkTask::BindLocal(p.name, p_kind, false, p_orig));
+        stack.push(WalkTask::BindLocal(
+            p.name,
+            p_kind,
+            state.ast.is_erased_param(p),
+            p_orig,
+        ));
         if let Some(def) = p.default {
             let p_struct = match p_kind {
                 Some(RecvKind::Struct(d)) => Some(d),

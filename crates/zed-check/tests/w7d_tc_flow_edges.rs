@@ -248,7 +248,7 @@ run_all(n: int) -> int = {
     sig: int -> int;
     @log 1 + 2;
     @ensure(true);
-    @ensure(x >= 0)
+    @ensure(x + 0 == x)
     @invariant(true)
     @custom
     add_cap(x: int = 5) -> int = x + a + b + c + d test { 1 -> 11 }

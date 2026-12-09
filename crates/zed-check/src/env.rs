@@ -65,6 +65,8 @@ pub struct FnSig {
 /// Immutable checking result produced by [`crate::check_unit`] for elaboration and diagnostics.
 #[derive(Clone, Debug)]
 pub struct TypedUnit {
+    /// Checked source facts retained for certificate generation and replay.
+    pub contracts: crate::contracts::ContractEvidence,
     /// Interned semantic type arena.
     pub arena: TypeArena,
     /// Synthesized/checked expression types keyed by `ExprId.0`.
@@ -237,6 +239,7 @@ pub struct TypeEnv {
     pub type_alias_by_name: FastHashMap<SymId, DefId>,
     /// Cached lowered type-alias bodies (`DefId -> TypeId`).
     pub lowered_aliases: FastHashMap<DefId, TypeId>,
+    pub(crate) member_bounds: FastHashMap<AstTypeId, TypeId>,
     pub(crate) refined_metas: FastHashMap<AstTypeId, crate::where_refine::ExtraRefinement>,
     pub(crate) alias_refined: FastHashMap<DefId, crate::where_refine::ExtraRefinement>,
     pub(crate) def_refined: FastHashMap<DefId, crate::where_refine::ExtraRefinement>,
@@ -299,8 +302,15 @@ impl TypeEnv {
     /// Creates a checking environment seeded from `resolved` and standard prelude signatures.
     #[must_use]
     pub fn new(resolved: &ResolvedUnit, interner: &mut Interner) -> Self {
+        let mut env = Self::with_builtins(interner);
+        crate::index_resolved_defs(&mut env, resolved, interner);
+        crate::ufcs::index_ufcs_candidates(&mut env);
+        env
+    }
+
+    fn with_builtins(interner: &mut Interner) -> Self {
         let b = crate::prelude_seed::init_env_builtins(interner);
-        let mut env = Self {
+        Self {
             arena: b.arena,
             def_types: DenseMap::new(),
             narrowed: DenseMap::new(),
@@ -340,6 +350,7 @@ impl TypeEnv {
             type_aliases: FastHashMap::default(),
             type_alias_by_name: FastHashMap::default(),
             lowered_aliases: FastHashMap::default(),
+            member_bounds: FastHashMap::default(),
             refined_metas: FastHashMap::default(),
             alias_refined: FastHashMap::default(),
             def_refined: FastHashMap::default(),
@@ -374,10 +385,7 @@ impl TypeEnv {
             unreachable: false,
             diags: Vec::new(),
             tx: TrialTx::new(),
-        };
-        crate::index_resolved_defs(&mut env, resolved, interner);
-        crate::ufcs::index_ufcs_candidates(&mut env);
-        env
+        }
     }
 
     /// Looks up the resolver [`DefId`] for a parameter or local binder by `(name, span)`.
@@ -440,6 +448,7 @@ impl TypeEnv {
         let mut diags = DiagBag::new();
         self.diags.into_iter().for_each(|d| diags.push(d));
         TypedUnit {
+            contracts: Default::default(),
             arena: self.arena,
             expr_types: self.expr_types,
             def_types: self.def_types,

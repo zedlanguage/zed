@@ -2,6 +2,8 @@
 //! wiring `zed-check::cone`, [`CompileDag`], [`PeBarrierScheduler`], `eval_r1`,
 //! `PreSpecZir` elaboration, and [`crate::ResidualZir`] folding.
 
+#![forbid(unsafe_code)]
+
 use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::{
     CheckInputs, CheckMode, FnContext, IntrinsicCheckConfig, TypeEnv, TypedUnit,
@@ -125,14 +127,9 @@ fn finalize_unit_effects(
     dag: &mut CompileDag,
     typed: &mut TypedUnit,
 ) -> RecEffectsTable {
-    check_top_level_indexed_defs_unit(
-        typed,
-        &parsed.arena,
-        &parsed.top_decls,
-        resolved,
-        interner,
-        source,
-    );
+    let (ast, decls) = (&parsed.arena, parsed.top_decls.as_slice());
+    zed_check::contracts::check_contracts(typed, ast, decls, resolved, interner, source);
+    check_top_level_indexed_defs_unit(typed, ast, decls, resolved, interner, source);
     prune_resolved_builtin_method_errors(
         &parsed.arena,
         typed,
@@ -185,6 +182,7 @@ fn run_interleaved_dag(
         source,
     };
     seed_unit_headers(&mut env, &inputs, &parsed.top_decls);
+    zed_check::contracts::refine_signatures(&mut env, &inputs, &parsed.top_decls);
     let mut barrier = PendingPeBarrier::new();
     for &(def_id, _) in &built.bind_defs {
         barrier.block_def(def_id);

@@ -4,6 +4,8 @@
 //! 2. Check function/method bodies against declared return types, validate
 //!    `@checked`/`@ensure`/`@invariant` contracts, and verify inline `test` rows.
 
+#![forbid(unsafe_code)]
+
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
@@ -70,6 +72,7 @@ pub fn check_unit_with_config(
     top_decls
         .iter()
         .for_each(|&d| collect_decl_signature(&mut env, &inputs, d));
+    crate::contracts::refine_signatures(&mut env, &inputs, top_decls);
     index_ufcs_candidates(&mut env);
     crate::remap::collect_unit_remap_annots(&mut env, ast, top_decls, resolved, interner);
     if config.enforce_uniform_blocks {

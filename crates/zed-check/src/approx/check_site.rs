@@ -291,8 +291,8 @@ impl Checker<'_> {
             let cache = self
                 .budgets
                 .get_or_insert_with(|| BudgetCache::build(ast, top, resolved, typed, interner));
-            if let Some(total_abs_error) = cache.lookup_verified(spec.span) {
-                return BudgetVerdict::Verified { total_abs_error };
+            if let Some(site) = cache.lookup_verified(spec.span) {
+                return self.report.record_verified(site.clone());
             }
             if let Some(refusal) = cache.lookup_refusal(owner_span).cloned()
                 && !matches!(refusal, ErrorBoundRefusal::InvalidBudget { .. })
@@ -319,7 +319,7 @@ impl Checker<'_> {
             target,
             c,
             spec,
-            &mut self.report.diags,
+            &mut self.report,
         )
     }
 }

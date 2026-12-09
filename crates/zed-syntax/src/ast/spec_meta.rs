@@ -26,6 +26,7 @@ pub struct StructLaw {
 /// Compact side-tables owned by [`AstArena`] for callable proof trailers and struct laws.
 #[derive(Clone, Debug, Default)]
 pub(super) struct SpecMetaTables {
+    erased_params: std::collections::BTreeSet<Span>,
     decl_proofs: Vec<(DeclId, Vec<ExprId>)>,
     struct_laws: Vec<(DeclId, Vec<StructLaw>)>,
 }
@@ -33,6 +34,7 @@ pub(super) struct SpecMetaTables {
 impl SpecMetaTables {
     pub(super) const fn new() -> Self {
         Self {
+            erased_params: std::collections::BTreeSet::new(),
             decl_proofs: Vec::new(),
             struct_laws: Vec::new(),
         }
@@ -40,6 +42,16 @@ impl SpecMetaTables {
 }
 
 impl AstArena {
+    pub(crate) fn mark_erased_param(&mut self, span: Span) {
+        self.spec_meta.erased_params.insert(span);
+    }
+
+    /// Whether this parameter is restricted to specification expressions.
+    #[must_use]
+    pub fn is_erased_param(&self, p: &Param) -> bool {
+        self.spec_meta.erased_params.contains(&p.span)
+    }
+
     /// Attaches one or more `proof { ... }` trailer blocks to a callable declaration.
     pub fn set_decl_proofs(&mut self, id: DeclId, proofs: Vec<ExprId>) {
         if !proofs.is_empty() {

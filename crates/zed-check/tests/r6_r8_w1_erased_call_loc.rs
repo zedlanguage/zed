@@ -27,26 +27,9 @@ pure_helper() -> int = 1;
 run(f: () -> int) -> int = f();
 "#;
 
-fn assert_type_valid(label: &str, src: &str) {
-    let mut interner = Interner::new();
-    let (parsed, resolved, typed) =
-        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::UNIFORM_BLOCKS);
-    assert!(
-        parsed.errors.is_empty(),
-        "[{label}] parse: {:?}",
-        parsed.errors
-    );
-    assert!(
-        resolved.errors.is_empty(),
-        "[{label}] resolve: {:?}",
-        resolved.errors
-    );
-    assert!(
-        typed.diags.as_slice().is_empty(),
-        "[{label}] typecheck: {:?}",
-        typed.diags
-    );
-}
+#[path = "support/contract_diagnostics.rs"]
+mod contract_diagnostics;
+use contract_diagnostics::assert_type_valid;
 
 fn check_erased_src(src: &str) -> ErasedUnitReport {
     let mut interner = Interner::new();

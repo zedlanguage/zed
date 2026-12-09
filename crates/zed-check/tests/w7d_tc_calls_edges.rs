@@ -58,7 +58,11 @@ call_expr_shapes(xs: [int], r: { a: int }, flag: bool) -> int = {
 target(x: int) = x + 1 test { 1 -> 2 };
 target(1);
 "#;
-    let (_, typed) = check_src(src);
+    let (_, unproved) = check_src(src);
+    let diags = unproved.diags.as_slice();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code.as_str(), "E_OBLIGATION_UNPROVED");
+    let (_, typed) = check_src(&src.replace("@ensure(target(1) > 0)", "@ensure(2 > 0)"));
     assert!(
         !typed.has_errors(),
         "decl ordering across UFCS/expr shapes must succeed cleanly, got {:?}",

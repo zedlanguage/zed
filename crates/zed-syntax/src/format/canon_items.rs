@@ -86,6 +86,9 @@ impl CanonFmt<'_> {
                     self.push_char(',');
                     self.push_line();
                 }
+                if self.arena.is_erased_param(p) {
+                    self.push_static("@erased ");
+                }
                 let idx = u32::try_from(i).unwrap_or(u32::MAX);
                 if let Some(pat) = pat_at(self.arena, idx) {
                     self.push_pat(pat);

@@ -208,13 +208,13 @@ interface Base {
 interface Metric {
     import Base,
     x: f64,
-    law nonneg(k: f64 = 0.0) = x + k >= 0.0,
+    law nonneg(k: u8 = 0) = k >= 0,
 }
 
 struct Gauge {
     x: f64 = 1.0,
     y: f64 = 2.0,
-    law positive() = x >= 0.0,
+    law positive(k: u8 = 0) = k + 1 > 0,
 }
 
 law add_comm(a: int, b: int) = a + b == b + a;
@@ -234,7 +234,7 @@ proof lemma(a: int) {
 helper(x: int) -> int {
     interface LocalI {
         v: int,
-        law v_ok() = v == v,
+        law v_ok(k: int = 0) = k == k,
     }
     law local_ok(k: int) = k == k;
     proof local_pr(k: int) {

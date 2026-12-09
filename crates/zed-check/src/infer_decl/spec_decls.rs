@@ -87,6 +87,7 @@ pub(crate) fn register_and_lower_interface(
     {
         return;
     }
+    crate::contracts::members::register(env, inputs, decl_id);
     let mut fields: Vec<(SymId, TypeId)> = Vec::new();
     let mut seen_fields: FastHashSet<SymId> = FastHashSet::default();
     let mut seen_laws: FastHashSet<SymId> = FastHashSet::default();

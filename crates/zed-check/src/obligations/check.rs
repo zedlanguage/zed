@@ -9,6 +9,8 @@ use zed_intern::Interner;
 use zed_span::Span;
 use zed_syntax::ast::{Annot, AstArena, Decl, DeclId, ExprId, Param, TypeId};
 
+mod under_require;
+
 use super::E_OBLIGATION_NON_BOOL;
 use super::call_loc::check_call_locations;
 use super::call_loc_hash::{peel_annots, sym_str};
@@ -93,6 +95,18 @@ fn collect_decl_obligations(col: &mut Collector<'_>, decl_id: DeclId, decl_work:
             collect_struct_law_obligations(col, inner_id, &sname, &annots);
             (sname, &[][..], None, None, true)
         }
+        Some(Decl::UnitAnnot(annot)) if col.interner.resolve(annot.name) == Some("ensure") => {
+            let ctx = DeclAnnotCtx {
+                decl_name: "unit",
+                params: &[],
+                ret_ty: None,
+                body_expr: None,
+                is_struct: false,
+                annots: std::slice::from_ref(annot),
+            };
+            dispatch_decl_annot(col, annot, 0, &ctx);
+            return;
+        }
         Some(Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. }) => {
             collect_spec_decl_obligations(col, inner_id, &annots, decl_work);
             return;
@@ -129,9 +143,7 @@ fn collect_decl_obligations(col: &mut Collector<'_>, decl_id: DeclId, decl_work:
     for root in roots {
         col.collect_nested_expr(&decl_name, root, params, &mut found_decls);
     }
-    for child_decl in found_decls.into_iter().rev() {
-        decl_work.push(child_decl);
-    }
+    decl_work.extend(found_decls.into_iter().rev());
 }
 
 struct DeclAnnotCtx<'a> {
@@ -152,12 +164,45 @@ fn collect_struct_law_obligations(
     let waiver = waiver_for(col.ast, col.interner, annots, "law");
     for law in col.ast.struct_laws(inner_id) {
         let lname = sym_str(col.interner, law.name);
-        col.process_prop(
-            format!("{sname}::{lname}"),
-            SurfaceObligationKind::Law,
-            law.span,
-            law.body,
+        process_member(
+            col,
+            inner_id,
             &law.params,
+            law.body,
+            law.span,
+            waiver,
+            format!("{sname}::{lname}"),
+        );
+    }
+}
+
+fn process_member(
+    col: &mut Collector<'_>,
+    owner: DeclId,
+    params: &[Param],
+    body: ExprId,
+    span: Span,
+    waiver: Option<Span>,
+    name: String,
+) {
+    use crate::contracts::members::{field_bound, law_params};
+    if field_bound(col.ast, col.interner, owner, params, body).is_some() {
+        // The record type carries this restriction at every construction and ascription.
+        col.record_outcome(
+            name,
+            SurfaceObligationKind::Law,
+            span,
+            Some(body),
+            waiver,
+            SurfaceEvalOutcome::Proved(super::model::SurfaceGrade::Proved),
+        );
+    } else {
+        col.process_prop(
+            name,
+            SurfaceObligationKind::Law,
+            span,
+            body,
+            &law_params(col.ast, owner, params, body),
             waiver,
         );
     }
@@ -182,13 +227,14 @@ fn collect_spec_decl_obligations(
                 } = member
                 {
                     let ln = sym_str(col.interner, *lname);
-                    col.process_prop(
-                        format!("{iname}::{ln}"),
-                        SurfaceObligationKind::Law,
-                        *span,
-                        *body,
+                    process_member(
+                        col,
+                        inner_id,
                         params,
+                        *body,
+                        *span,
                         waiver,
+                        format!("{iname}::{ln}"),
                     );
                 }
             }
@@ -271,7 +317,18 @@ fn dispatch_decl_annot(col: &mut Collector<'_>, annot: &Annot, idx: usize, ctx: 
     match aname {
         "law" => dispatch_law_annot(col, annot, idx, ctx),
         "ensure" => {
-            if let Some(eid) = annot.args.first().and_then(|a| a.value) {
+            if let Some(eid) = crate::contracts::require::predicate(annot) {
+                if under_require::proves(col.ast, col.interner, ctx.params, ctx.annots, eid) {
+                    col.record_outcome(
+                        format!("{}::ensure#{idx}", ctx.decl_name),
+                        SurfaceObligationKind::Ensure,
+                        annot.span,
+                        Some(eid),
+                        None,
+                        SurfaceEvalOutcome::Proved(super::SurfaceGrade::Proved),
+                    );
+                    return;
+                }
                 let waiver = waiver_for(col.ast, col.interner, ctx.annots, "ensure");
                 col.process_prop(
                     format!("{}::ensure#{idx}", ctx.decl_name),
@@ -281,6 +338,12 @@ fn dispatch_decl_annot(col: &mut Collector<'_>, annot: &Annot, idx: usize, ctx: 
                     ctx.params,
                     waiver,
                 );
+            } else {
+                col.diagnostics.push(DiagDoc::error(
+                    E_OBLIGATION_NON_BOOL,
+                    annot.span,
+                    "an ensure clause requires one boolean predicate",
+                ));
             }
         }
         "invariant" => {

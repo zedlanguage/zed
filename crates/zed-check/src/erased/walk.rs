@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod arguments;
 mod block_origin;
 pub(super) mod call_purity;
 pub(super) mod origin;
@@ -32,12 +33,13 @@ use super::walk_step::{step_expr, step_nested_decl, step_stmt};
 
 pub(super) use self::call_purity::{
     body_spec_context, check_empty_struct_default, check_impure_name_use, push_annot_tasks,
-    push_call_arg, push_expr_with_target, push_scoped_params, step_bind_targets, step_call,
-    step_method_call, step_record_fields,
+    push_expr_with_target, push_scoped_params, step_bind_targets, step_call, step_method_call,
+    step_record_fields,
 };
 pub(super) use self::origin::{
     CallableOrigin, expr_callable_origin, nested_decl_origin, param_origin,
 };
+pub(super) use arguments::push_call_arg;
 
 /// Mutable state threaded through the explicit-stack AST walk.
 pub(super) struct WalkState<'a> {
@@ -287,7 +289,7 @@ pub(super) enum WalkTask {
     Decl(DeclId, SpecContext),
     BindLocal(SymId, Option<RecvKind>, bool, CallableOrigin),
     BindLocalFn(SymId, DeclId, bool, CallableOrigin),
-    BindLocalFromExpr(SymId, Option<RecvKind>, ExprId),
+    BindLocalFromExpr(SymId, Option<RecvKind>, bool, ExprId),
     BindForElem(SymId, ExprId),
     CheckCoercion(ExprId, TypeId, SpecContext),
     EnterScope,
@@ -406,9 +408,9 @@ fn run_worklist(state: &mut WalkState<'_>, stack: &mut Vec<WalkTask>) {
             WalkTask::BindLocalFn(sym, decl_id, is_erased, origin) => {
                 state.bind_local_fn(sym, decl_id, is_erased, origin);
             }
-            WalkTask::BindLocalFromExpr(sym, struct_ty, expr_id) => {
+            WalkTask::BindLocalFromExpr(sym, struct_ty, erased, expr_id) => {
                 let origin = expr_callable_origin(state, expr_id);
-                state.bind_local(sym, struct_ty, false, origin);
+                state.bind_local(sym, struct_ty, erased, origin);
             }
             WalkTask::BindForElem(sym, iter_expr) => {
                 let elem_kind = match infer_receiver_kind(state, iter_expr) {

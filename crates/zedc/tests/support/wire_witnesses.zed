@@ -1,0 +1,14 @@
+@ensure(!a || a)
+bool_law(a: bool) -> bool = a;
+law cancel(x: int) = x - 1 + 1 == x;
+@ensure(!false && (1 != 2) && (2 * 2 <= 4) && (-1 < 0))
+constants() -> int = 0;
+
+@approx(absErr: 1e-12, relErr: 1e-12)
+horner(x: f64[-0.5..=0.5]) -> f64 = ((x + 0.5) * x - 0.25) * x + 1.0;
+biquad(x: f32[-0.5..=0.5], y: f32[-0.5..=0.5]) -> f32 =
+    @approx(absErr: 1e-4, prefer: #fixed) (0.5f32 * x + 0.25f32 * y);
+@cost(O(1))
+O(n: int) -> int = n;
+@cost(O(n), depth: O(n))
+tri(n: int) -> int = if n <= 0 { 0 } else { n + tri(n - 1) };

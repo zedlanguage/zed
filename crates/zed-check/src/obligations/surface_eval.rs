@@ -31,7 +31,7 @@ pub(super) fn eval_surface_obligation(
     params: &[Param],
     interner: &Interner,
 ) -> SurfaceEvalOutcome {
-    if params.is_empty() {
+    if params.is_empty() || matches!(ast.expr(expr_id), Some(Expr::Bool(_))) {
         return match eval_ast_bool(ast, expr_id, &FastHashMap::default(), interner) {
             Some(true) => SurfaceEvalOutcome::Proved(SurfaceGrade::CheckedExhaustive),
             Some(false) => SurfaceEvalOutcome::Refuted {

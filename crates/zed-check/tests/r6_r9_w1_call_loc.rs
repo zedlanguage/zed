@@ -11,7 +11,6 @@ use zed_check::obligations::{
     CheckBuildPolicy, E_CALL_LOCATION_ESCAPE, ObligationsReport, check_unit_obligations,
     semantic_ast_digest_erasing_call_location,
 };
-use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -24,26 +23,9 @@ impure_helper() -> int = { out <- 1; 7 };
 pure_helper() -> int = 1;
 "#;
 
-fn assert_type_valid(label: &str, src: &str) {
-    let mut interner = Interner::new();
-    let (parsed, resolved, typed) =
-        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::UNIFORM_BLOCKS);
-    assert!(
-        parsed.errors.is_empty(),
-        "[{label}] parse: {:?}",
-        parsed.errors
-    );
-    assert!(
-        resolved.errors.is_empty(),
-        "[{label}] resolve: {:?}",
-        resolved.errors
-    );
-    assert!(
-        typed.diags.as_slice().is_empty(),
-        "[{label}] typecheck: {:?}",
-        typed.diags
-    );
-}
+#[path = "support/contract_diagnostics.rs"]
+mod contract_diagnostics;
+use contract_diagnostics::assert_type_valid;
 
 fn check_oblig(src: &str) -> ObligationsReport {
     let mut interner = Interner::new();
@@ -461,7 +443,7 @@ wrap_supplied() -> int = sneaky(pure_helper, 3);
 @diagnostic
 d_ok() -> int = {{
     local a = sneaky(pure_helper, 3);
-    local b = sneaky(res: 3, pure_helper);
+    local b = sneaky(res: 3, cb: pure_helper);
     local c = Sd(a: pure_helper, b: 3).b;
     local d = Box(v: 1).m(3);
     local e = pure_helper.sneaky(3);

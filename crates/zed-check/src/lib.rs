@@ -26,6 +26,7 @@ mod coll_str;
 pub mod compat;
 pub mod cone;
 mod cone_walk;
+pub mod contracts;
 pub mod cost_check;
 pub mod descent;
 pub mod diag;
@@ -296,6 +297,7 @@ pub fn check_unit_with_config(
 ) -> TypedUnit {
     let mut typed =
         infer_decl::check_unit_with_config(ast, top_decls, resolved, interner, source, config);
+    contracts::check_contracts(&mut typed, ast, top_decls, resolved, interner, source);
     gen_check::check_top_level_indexed_defs(&mut typed, ast, top_decls, resolved, interner, source);
     typed
 }

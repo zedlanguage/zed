@@ -13,10 +13,13 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 clap.workspace = true
 zed-check = { path = "../zed-check" }
 zed-codegen.workspace = true
 zed-diag.workspace = true
+zed-domains.workspace = true
 zed-driver.workspace = true
 zed-hash.workspace = true
 zed-intern.workspace = true

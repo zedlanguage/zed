@@ -159,9 +159,15 @@ impl Collector<'_> {
                     params,
                     waiver,
                 );
-            } else if aname == "ensure"
-                && let Some(eid) = annot.args.first().and_then(|a| a.value)
-            {
+            } else if aname == "ensure" {
+                let Some(eid) = crate::contracts::require::predicate(annot) else {
+                    self.diagnostics.push(DiagDoc::error(
+                        E_OBLIGATION_NON_BOOL,
+                        annot.span,
+                        "an ensure clause requires one boolean predicate",
+                    ));
+                    continue;
+                };
                 *counter += 1;
                 let waiver = waiver_for(self.ast, self.interner, annots, "ensure");
                 self.process_prop(

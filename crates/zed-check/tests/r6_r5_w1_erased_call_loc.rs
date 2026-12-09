@@ -20,7 +20,6 @@ use zed_check::obligations::{
     CheckBuildPolicy, E_CALL_LOCATION_ESCAPE, ObligationsReport, check_unit_obligations,
     semantic_ast_digest_erasing_call_location,
 };
-use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -28,26 +27,9 @@ use zed_syntax::parse_module;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-fn assert_type_valid(label: &str, src: &str) {
-    let mut interner = Interner::new();
-    let (parsed, resolved, typed) =
-        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::UNIFORM_BLOCKS);
-    assert!(
-        parsed.errors.is_empty(),
-        "`{label}` must have 0 parse errors, got {:?}",
-        parsed.errors
-    );
-    assert!(
-        resolved.errors.is_empty(),
-        "`{label}` must have 0 resolve errors, got {:?}",
-        resolved.errors
-    );
-    assert!(
-        typed.diags.as_slice().is_empty(),
-        "`{label}` must have 0 type diagnostics, got {:?}",
-        typed.diags
-    );
-}
+#[path = "support/contract_diagnostics.rs"]
+mod contract_diagnostics;
+use contract_diagnostics::assert_type_valid;
 
 fn check_erased_with_interner(src: &str) -> (ErasedUnitReport, Interner) {
     let mut interner = Interner::new();

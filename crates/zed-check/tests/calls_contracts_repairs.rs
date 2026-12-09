@@ -144,7 +144,7 @@ fn contracts_checked_ensure_invariant_and_match_arms() {
 @checked
 @ensure(x >= 0)
 @invariant(x >= 0)
-safe_op(x: int, y: int) -> int = x / y else #divByZero -> 0;
+safe_op(x: u8, y: int) -> int = x / y else #divByZero -> 0;
 
 match_demo(v: int | #err(Utf8String), pair: (int, bool)) -> int = {
     local a = match v {

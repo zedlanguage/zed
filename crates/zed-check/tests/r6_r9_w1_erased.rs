@@ -18,7 +18,6 @@ use std::fmt::Write as _;
 use zed_check::erased::{
     E_ERASED_IMPURE_EXPR, E_ERASED_RUNTIME_READ, ErasedUnitReport, check_unit_erased,
 };
-use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_intern::Interner;
 use zed_span::FileId;
 use zed_syntax::parse_module;
@@ -32,26 +31,9 @@ pure_id_i(x: int) -> int = x;
 run(cb: () -> int) -> int = cb();
 "#;
 
-fn assert_type_valid(label: &str, src: &str) {
-    let mut interner = Interner::new();
-    let (parsed, resolved, typed) =
-        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::UNIFORM_BLOCKS);
-    assert!(
-        parsed.errors.is_empty(),
-        "[{label}] parse: {:?}",
-        parsed.errors
-    );
-    assert!(
-        resolved.errors.is_empty(),
-        "[{label}] resolve: {:?}",
-        resolved.errors
-    );
-    assert!(
-        typed.diags.as_slice().is_empty(),
-        "[{label}] typecheck: {:?}",
-        typed.diags
-    );
-}
+#[path = "support/contract_diagnostics.rs"]
+mod contract_diagnostics;
+use contract_diagnostics::assert_type_valid;
 
 fn check_erased_src(src: &str) -> ErasedUnitReport {
     let mut interner = Interner::new();

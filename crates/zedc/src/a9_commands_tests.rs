@@ -386,7 +386,7 @@ main() -> int = checked_call(1) + clamp_pos(3);\n",
         },
     }))
     .unwrap();
-    assert!(p_upd_json.contains("\"schema\":\"zed.proof.v1\""));
+    assert!(p_upd_json.contains("\"schema\":\"zed.proof.v2\""));
     let p_chk = execute_tool(ToolingCommand::Proof(ProofArgs {
         action: ProofAction::Check {
             file: src.clone(),

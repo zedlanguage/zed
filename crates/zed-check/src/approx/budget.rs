@@ -62,9 +62,12 @@ impl BudgetCache {
         }
     }
 
-    pub(super) fn lookup_verified(&self, span: Span) -> Option<Rat> {
+    pub(super) fn lookup_verified(
+        &self,
+        span: Span,
+    ) -> Option<&crate::error_bounds::CheckedApproxSite> {
         let &idx = self.verified_by_span.get(&span)?;
-        Some(self.report.verified[idx].total_abs_error.clone())
+        Some(&self.report.verified[idx])
     }
 
     pub(super) fn lookup_refusal(&self, owner_span: Span) -> Option<&ErrorBoundRefusal> {
@@ -126,7 +129,7 @@ pub(super) fn verify_expr_direct(
     target: ExprId,
     carrier: NumericCarrier,
     spec: &ApproxAnnotSpec,
-    diags: &mut zed_diag::DiagBag,
+    report: &mut super::ApproxReport,
 ) -> BudgetVerdict {
     let param_tys: &[TypeId] = if params.is_empty() && !is_method {
         &[]
@@ -156,13 +159,11 @@ pub(super) fn verify_expr_direct(
         spec.span,
     ) {
         Ok(d) => d,
-        Err(refusal) => return classify_refusal(&refusal, diags),
+        Err(refusal) => return classify_refusal(&refusal, &mut report.diags),
     };
     match check_lowered_dag(dag, carrier, eb_spec) {
-        Ok(site) => BudgetVerdict::Verified {
-            total_abs_error: site.total_abs_error,
-        },
-        Err(refusal) => classify_refusal(&refusal, diags),
+        Ok(site) => report.record_verified(site),
+        Err(refusal) => classify_refusal(&refusal, &mut report.diags),
     }
 }
 

@@ -763,36 +763,37 @@ err_int(fail: bool) -> int | #boom = if fail { #boom } else { 1 };
 emit_log(v: int | Utf8String) { log <- v; }
 form0_fail(fail: bool) { log <- 0; if fail { log <- 1; _ = err_int(true); }; }
 f1a(early: bool, fail: bool) -> int | #boom {
-  @log if early { return 99; } else { 0; };
+  @log if early { 1; } else { 0; };
+  if early { return 99; };
   42;
   _ = err_int(fail);
 }
 f1a_c2(early: bool, c: bool, fail: bool) -> { a: int } | #boom {
-  @log if early { return { a = 9; }; } else { a = 0; };
+  if early { return { a = 9; }; };
   if c { a = 1; } else { a = 2; };
   _ = err_int(fail);
 }
 g1b(early: bool, fail: bool) -> int | #boom {
-  @log if early { return 99; } else { 0; };
+  if early { return 99; };
   42;
   form0_fail(fail)
 }
 h1c(early: bool) -> { a: int } {
-  @log if early { return { a = 99; }; } else { a = 0; };
+  if early { return { a = 99; }; };
   a = 42;
   emit_log(a)
 }
-p4_f1_stmt(c: bool) -> int { 42; @log if c { return 99; } else { 0; }; }
-p4_f1_else_ret(c: bool) -> int { 42; @log if c { 0; } else { return 77; }; }
-p4_f1_both_ret(c: bool) -> int { 42; @log if c { return 11; } else { return 13; }; }
-p4_f1_ret_blk() -> int { 42; @log { return 19; }; }
+p4_f1_stmt(c: bool) -> int { 42; if c { return 99; }; }
+p4_f1_else_ret(c: bool) -> int { 42; if !c { return 77; }; }
+p4_f1_both_ret(c: bool) -> int { @log 42; if c { return 11; } else { return 13; }; }
+p4_f1_ret_blk() -> int { @log 42; { return 19; }; }
 p4_f1_mix(c: bool, fail: bool) -> int | #boom {
   local k = 2; 40 + k; local x = 10;
-  @log if c { return x + k; } else { 0; };
+  if c { return x + k; };
   _ = err_int(fail);
   emit_log("tail")
 }
-p4_f2_stmt(c: bool) -> { a: int } { a = 42; @log if c { return { a = 99; }; } else { a = 0; }; }
+p4_f2_stmt(c: bool) -> { a: int } { a = 42; if c { return { a = 99; }; }; }
 p4_f1_tail(x: int) -> int { if x == 1 { 42; if x == 2 { return 99; } } else { 10 } }
 p4_f1_else_tail(x: int) -> int { if x == 1 { 42; if x == 1 { emit_log("ok") } else { return 77; } } else { 10 } }
 p4_f2_tail(x: int) -> { a: int } { if x == 1 { a = 42; if x == 2 { return { a = 99; }; } } else { a = 10; } }

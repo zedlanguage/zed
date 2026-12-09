@@ -1,6 +1,8 @@
 //! Parameter-list (including nested tuple-destructuring `TupleParam`) and
 //! call-argument (including `SortArg` `asc`/`desc`) parsing (`syntax.peg:74-79,190-195`).
 
+#![forbid(unsafe_code)]
+
 use zed_intern::SymId;
 
 use crate::ast::{CallArg, DeclId, ExprId, Param, Pat, PatId, SortDir};
@@ -20,8 +22,12 @@ impl Parser<'_> {
         let mut param_pats = Vec::new();
         while !self.at(TokenKind::RParen) && !self.at_eof() {
             let err_before = self.errors.len();
+            let erased = matches!(self.peek(), TokenKind::Annot(name) if self.interner.resolve(name) == Some("erased"));
+            if erased {
+                self.bump();
+            }
             let p_start = self.current().span;
-            if self.at(TokenKind::LParen) {
+            if !erased && self.at(TokenKind::LParen) {
                 let Some(pat) = self.parse_tuple_param() else {
                     if !self.sync_to_delim_item(TokenKind::RParen) {
                         break;
@@ -61,6 +67,9 @@ impl Parser<'_> {
                     None
                 };
                 let span = p_start.merge(self.prev_span());
+                if erased {
+                    self.arena.mark_erased_param(span);
+                }
                 params.push(Param {
                     name,
                     ty,

@@ -165,7 +165,7 @@ fn step_lower(ctx: &mut LowerCtx<'_>, step: LowerStep) {
             let base = ctx.out.pop().unwrap_or(ctx.env.arena.never);
             let out =
                 lower_type_refinements(ctx.env, ctx.ast, ctx.resolved, ctx.interner, tid, base);
-            ctx.out.push(out);
+            ctx.out.push(ctx.env.restrict_member(tid, out));
         }
         LowerStep::FinishStruct(plan) => {
             ctx.active_aliases.remove(&plan.def_id);
@@ -282,7 +282,7 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
         return;
     };
     let span = ctx.ast.type_span(tid).unwrap_or_else(Span::synthetic);
-    if ctx.ast.type_bracket_refines(tid).is_some() || ctx.ast.type_where_refines(tid).is_some() {
+    if ctx.env.has_type_refinements(ctx.ast, tid) {
         ctx.work.push(LowerStep::FinishRefine(tid));
     }
     match ty {

@@ -300,6 +300,9 @@ impl<'a> Fmt<'a> {
             if i > 0 {
                 self.push_str(", ");
             }
+            if self.arena.is_erased_param(p) {
+                self.push_str("@erased ");
+            }
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
             if let Some(pat) = pat_at(self.arena, idx) {
                 self.push_pat(pat);

@@ -24,7 +24,8 @@ fn check_diags(src: &str) -> Vec<String> {
 
 fn eval_kernel(src: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     let mut interner = Interner::new();
-    let (_, _, _, unit) = elaborate_module_source(FileId(0), src, &mut interner)?;
+    let (_, _, _, unit) = elaborate_module_source(FileId(0), src, &mut interner)
+        .map_err(|e| format!("{e} in {src} with diagnostics {:?}", check_diags(src)))?;
     Ok(unit.kernel.eval_entry(&mut interner)?)
 }
 
@@ -237,7 +238,7 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
 
     let early_ret_src = concat!(
         "f1() -> int = { { return 11; }; _ = 99; };\n",
-        "f2() -> int = { @log { return 22; }; 99 };\n",
+        "f2() -> int = { @doc(\"guard\") { return 22; }; _ = 99; };\n",
         "f3() -> int = { _ = 1 + 2; @log (3 + 4); @custom _ = 5 + 6; 10 };\n",
         "main() -> int = f1() + f2() + f3();\n",
     );

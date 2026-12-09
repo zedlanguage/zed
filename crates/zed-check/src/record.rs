@@ -85,6 +85,7 @@ pub fn register_struct_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut dec
     };
     match inputs.ast.decl(decl_id) {
         Some(Decl::Struct { name, .. }) => {
+            crate::contracts::members::register(env, inputs, decl_id);
             if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
                 env.struct_ast_decls.insert(def_id, decl_id);
                 if is_top(def_id) {

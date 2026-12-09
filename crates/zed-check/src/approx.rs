@@ -317,6 +317,8 @@ impl Default for ApproxConfig {
 pub struct ApproxReport {
     /// All live sites in deterministic walk order.
     pub sites: Vec<ApproxSite>,
+    /// Numeric DAGs and budgets discharged during this walk, for certificate replay.
+    pub verified: Vec<crate::error_bounds::CheckedApproxSite>,
     /// Diagnostics (errors and warnings).
     pub diags: DiagBag,
     by_expr: FastHashMap<ExprId, usize>,
@@ -324,6 +326,12 @@ pub struct ApproxReport {
 }
 
 impl ApproxReport {
+    fn record_verified(&mut self, site: crate::error_bounds::CheckedApproxSite) -> BudgetVerdict {
+        let total_abs_error = site.total_abs_error.clone();
+        self.verified.push(site);
+        BudgetVerdict::Verified { total_abs_error }
+    }
+
     fn push_site(&mut self, site: ApproxSite) {
         let idx = self.sites.len();
         match site.kind {

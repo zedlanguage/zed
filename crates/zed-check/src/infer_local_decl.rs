@@ -2,6 +2,8 @@
 //! (`Decl::Function`, `Decl::Method`, `Decl::Bind`, `Decl::TypeAlias`,
 //! `Decl::Struct`, `Decl::Signature`, `Decl::UnitAnnot`, `Decl::Expr`).
 
+#![forbid(unsafe_code)]
+
 mod prepass;
 
 use zed_diag::DiagDoc;
@@ -259,10 +261,15 @@ fn schedule_local_callable(
     inp: LocalCallableInput<'_>,
     work: &mut Vec<Step>,
 ) {
-    let (_, param_tys, declared_ret) =
+    let (_, mut param_tys, declared_ret) =
         lower_local_callable_sig(env, inputs, inp.params, inp.ret_ty_ast, inp.decl_span);
     let def_id = inputs.resolved.decl_def(inp.decl_id);
     if let Some(d) = def_id {
+        if let Some(sig) = env.fn_sigs.get(&d) {
+            for (ty, p) in param_tys.iter_mut().zip(&sig.params) {
+                *ty = p.ty;
+            }
+        }
         let off = usize::from(inp.is_method);
         crate::where_refine::record_callable_refinements(env, d, inp.params, off, inp.ret_ty_ast);
         crate::arrow_names::sites::record_callable_shapes(env, d, inp.params, off, inp.ret_ty_ast);

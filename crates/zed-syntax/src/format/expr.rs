@@ -1,5 +1,7 @@
 //! Iterative expression formatting expansion helpers for [`super::Fmt`].
 
+#![forbid(unsafe_code)]
+
 use crate::ast::{
     BinOp, BindTarget, DisplayExpr, ElseArm, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param,
     RecordField, StmtId, StringPart, UnaryOp,
@@ -314,6 +316,7 @@ impl Fmt<'_> {
         if let [p] = params
             && p.ty.is_none()
             && p.default.is_none()
+            && !self.arena.is_erased_param(p)
             && self.arena.expr_param_pat(id, 0).is_none()
         {
             self.push_sym(p.name);

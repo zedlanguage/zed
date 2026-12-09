@@ -17,6 +17,15 @@ use super::surface_eval::SurfaceEvalOutcome;
 pub(super) type Poly = BTreeMap<Vec<(u32, u32)>, Int>;
 
 pub(super) fn ast_to_poly(ast: &AstArena, root: ExprId, interner: &Interner) -> Option<Poly> {
+    ast_to_poly_with_vars(ast, root, interner, None)
+}
+
+pub(super) fn ast_to_poly_with_vars(
+    ast: &AstArena,
+    root: ExprId,
+    interner: &Interner,
+    vars: Option<&FastHashSet<u32>>,
+) -> Option<Poly> {
     enum PolyOp {
         Add,
         Sub,
@@ -40,7 +49,7 @@ pub(super) fn ast_to_poly(ast: &AstArena, root: ExprId, interner: &Interner) -> 
                     }
                     vals.push(p);
                 }
-                Expr::Name(sym) => {
+                Expr::Name(sym) if vars.is_none_or(|v| v.contains(&sym.raw())) => {
                     let mut p = BTreeMap::new();
                     p.insert(vec![(sym.raw(), 1)], Int::one());
                     vals.push(p);
@@ -239,7 +248,10 @@ pub(super) fn build_param_intervals(
                 Interval::closed(Bound::Finite(Int::zero()), Bound::Finite(Int::from(65_535)))
             }
             Some("u32" | "u64" | "u128") => Interval::at_least(Int::zero()),
-            _ => Interval::top(),
+            _ => {
+                p.ty.and_then(|ty| crate::contracts::integer_domain(ast, interner, ty))
+                    .unwrap_or_else(Interval::top)
+            }
         };
         map.insert(p.name.raw(), iv);
     }
@@ -305,7 +317,7 @@ pub(super) fn check_interval_cmp(
     intervals: &FastHashMap<u32, Interval>,
 ) -> bool {
     let diff = match op {
-        BinOp::Ge | BinOp::Gt => poly_sub(pl, pr),
+        BinOp::Eq | BinOp::Ge | BinOp::Gt => poly_sub(pl, pr),
         BinOp::Le | BinOp::Lt => poly_sub(pr, pl),
         _ => return false,
     };
@@ -319,6 +331,9 @@ pub(super) fn check_interval_cmp(
             }
         }
         acc = acc.add(&term);
+    }
+    if op == BinOp::Eq {
+        return acc.as_singleton().is_some_and(Int::is_zero);
     }
     let need = if matches!(op, BinOp::Gt | BinOp::Lt) {
         Int::one()

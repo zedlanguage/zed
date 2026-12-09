@@ -3,10 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use zed_codegen::c_abi::{
     AbiStandard, CAbiTarget, CFieldDef, CPrim, CTypeArena, CTypeId, LayoutAttr,
@@ -15,14 +14,17 @@ use zed_codegen::ffi_export::{
     ExportFnSpec, ExportKind, ExportModuleSpec, ExportParam, ExportParamContract, ExportReturnMode,
     emit_abi_dump_json, emit_c_header, plan_c_exports,
 };
-use zed_driver::{
-    DiagFormat, JsonWriter, PackageConfig, SyntaxMode, compile_workspace_file, hash_source_hex,
-};
+use zed_driver::{PackageConfig, SyntaxMode, compile_workspace_file};
 use zed_hash::FxHashMap;
 use zed_syntax::ast::{AstArena, Decl, StructField, Type, TypeId};
-use zed_verify::verify_trace_order_cert;
+mod artifact;
+mod bundle;
+mod cost;
+mod goals;
+mod numeric;
+pub(crate) use artifact::verify_proof_artifact;
+use artifact::{inspect_proof_artifact, update_proof_artifact};
 
-use crate::commands::{read_source, write_bytes};
 use crate::info_and_test::default_proof_path;
 
 /// CLI arguments for `zedc abi`.
@@ -62,7 +64,8 @@ pub(crate) struct ProofArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ProofAction {
-    /// Compile and write deterministic BLAKE3-pinned `zed.proof` certificates.
+    /// Compile and write `zed.proof` with the default `check` pin policy.
+    /// Run `zedc check --verify-pins` to audit package pins separately.
     Update {
         /// Path to the `.zed` entry source file.
         file: PathBuf,
@@ -345,154 +348,4 @@ pub(crate) fn cmd_proof(args: ProofArgs) -> Result<String> {
             inspect_proof_artifact(&file, &ppath, dot_assign, json)
         }
     }
-}
-
-struct ProofSummary {
-    source_blake3: String,
-    zir_blake3: String,
-    trace_order_verified: bool,
-    trace_sites: usize,
-    func_count: usize,
-}
-
-fn compute_proof_summary(file: &Path, dot_assign: bool) -> Result<ProofSummary> {
-    let (_, source) = read_source(file)?;
-    let source_blake3 = hash_source_hex(&source);
-    let mode = if dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
-    let ws = compile_workspace_file(
-        file,
-        PackageConfig {
-            syntax_mode: mode,
-            ..PackageConfig::default()
-        },
-    )?;
-    if ws.has_errors() {
-        bail!("{}", ws.render_diagnostics(DiagFormat::Plain));
-    }
-    let unit = ws.require_compiled()?;
-    let res = unit.residual().context("missing residual ZIR")?;
-    let zir_blake3 = zed_zir::hash::alpha_hash_module(&res.residual_module, &unit.interner)
-        .context("ZIR alpha hash failed")?
-        .to_hex();
-    let (trace_order_verified, trace_sites) = match unit.trace_order_cert.as_ref() {
-        Some(cert) => {
-            let rep = verify_trace_order_cert(&res.residual_module, cert, &unit.interner)
-                .context("trace-order certificate failed")?;
-            let sites =
-                rep.tier1_count + rep.tier2_count + rep.tier3_count + rep.verified_stream_plans;
-            (true, sites)
-        }
-        None => (false, 0),
-    };
-    Ok(ProofSummary {
-        source_blake3,
-        zir_blake3,
-        trace_order_verified,
-        trace_sites,
-        func_count: res.residual_module.funcs.len(),
-    })
-}
-
-fn write_proof_summary_fields(w: &mut JsonWriter, s: &ProofSummary) {
-    w.field_str("source_blake3", &s.source_blake3);
-    w.field_str("zir_blake3", &s.zir_blake3);
-    w.field_bool("trace_order_verified", s.trace_order_verified);
-    w.field_u64("trace_sites", s.trace_sites as u64);
-    w.field_u64("functions", s.func_count as u64);
-}
-
-fn render_proof_json(file: &Path, s: &ProofSummary, mode: &str) -> String {
-    let mut w = JsonWriter::with_capacity(256);
-    w.begin_obj();
-    w.field_str("schema", "zed.proof.v1");
-    w.field_str("action", mode);
-    w.field_str("file", &file.display().to_string());
-    write_proof_summary_fields(&mut w, s);
-    w.end_obj();
-    w.finish()
-}
-
-fn update_proof_artifact(
-    file: &Path,
-    proof_path: &Path,
-    dot_assign: bool,
-    json: bool,
-) -> Result<String> {
-    let summary = compute_proof_summary(file, dot_assign)?;
-    let payload = render_proof_json(file, &summary, "update");
-    write_bytes(proof_path, payload.as_bytes())?;
-    if json {
-        return Ok(payload);
-    }
-    Ok(format!(
-        "updated {} (zir={}, trace_order={}, sites={})",
-        proof_path.display(),
-        &summary.zir_blake3[..16],
-        summary.trace_order_verified,
-        summary.trace_sites
-    ))
-}
-
-/// Verifies `proof_path` against `file` in cold-cache replay-only mode.
-pub(crate) fn verify_proof_artifact(
-    file: &Path,
-    proof_path: &Path,
-    dot_assign: bool,
-    json: bool,
-) -> Result<String> {
-    let Ok(recorded) = fs::read_to_string(proof_path) else {
-        bail!("missing proof artifact `{}`", proof_path.display());
-    };
-    let summary = compute_proof_summary(file, dot_assign)?;
-    let expected_src = format!("\"source_blake3\":\"{}\"", summary.source_blake3);
-    let expected_zir = format!("\"zir_blake3\":\"{}\"", summary.zir_blake3);
-    if !recorded.contains(&expected_src) || !recorded.contains(&expected_zir) {
-        bail!(
-            "proof replay mismatch for `{}`: artifact `{}` is stale or tampered",
-            file.display(),
-            proof_path.display()
-        );
-    }
-    if json {
-        return Ok(render_proof_json(file, &summary, "check"));
-    }
-    Ok(format!(
-        "proof check OK: {} (zir={}, trace_sites={})",
-        file.display(),
-        &summary.zir_blake3[..16],
-        summary.trace_sites
-    ))
-}
-
-fn inspect_proof_artifact(
-    file: &Path,
-    proof_path: &Path,
-    dot_assign: bool,
-    json: bool,
-) -> Result<String> {
-    let summary = compute_proof_summary(file, dot_assign)?;
-    let on_disk = proof_path.is_file();
-    if json {
-        let mut w = JsonWriter::with_capacity(256);
-        w.begin_obj();
-        w.field_str("schema", "zed.proof.inspect.v1");
-        w.field_str("file", &file.display().to_string());
-        w.field_bool("proof_file_present", on_disk);
-        write_proof_summary_fields(&mut w, &summary);
-        w.end_obj();
-        return Ok(w.finish());
-    }
-    Ok(format!(
-        "proof inspect: {}\n  proof_file: {} (present={on_disk})\n  zir_blake3: {}\n  trace_order: verified={} sites={} functions={}",
-        file.display(),
-        proof_path.display(),
-        summary.zir_blake3,
-        summary.trace_order_verified,
-        summary.trace_sites,
-        summary.func_count
-    ))
 }

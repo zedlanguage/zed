@@ -103,6 +103,9 @@ impl Fmt<'_> {
             if i > 0 {
                 self.push_str(", ");
             }
+            if self.arena.is_erased_param(p) {
+                self.push_str("@erased ");
+            }
             self.push_sym(p.name);
             if let Some(ty) = p.ty {
                 self.push_str(": ");
@@ -302,6 +305,9 @@ impl CanonFmt<'_> {
         for (i, p) in params.iter().enumerate() {
             if i > 0 {
                 self.push_static(", ");
+            }
+            if self.arena.is_erased_param(p) {
+                self.push_static("@erased ");
             }
             self.push_sym(p.name);
             if let Some(ty) = p.ty {
