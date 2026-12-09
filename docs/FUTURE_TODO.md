@@ -36,7 +36,29 @@ This backlog tracks high-value design ideas, verification hardening, runtime opt
 
 ---
 
-## 2. Software to Port to Zed
+## 2. Pure-Zed Native Backend Lowering & Machine-Code Verification Ideas (from NoCompiler)
+
+Reference: [`h5i-dev/NoCompiler`](https://github.com/h5i-dev/NoCompiler) (see [`docs/reference_software.md`](reference_software.md) §3). Concrete architectural ideas to incorporate when building Zed's pure-Zed lowering backend (`R9-02c/pure-zed-be`, replacing Cranelift/LLVM) and post-link native verification (`R8-02/ddc-audit`):
+
+1. **ISA-generic micro-operation (`MOp`) verification layer + thin per-ISA `IsaLowering`:**
+   - Lower every emitted native instruction (`x86_64`, `aarch64`, `riscv64`) to a tiny deterministic `MOp` list (`set_reg`, `load`, `store`, `flags`, `branch`, `guard`, `opaque`, `sys`, `ite`) and prove checker soundness **once** in `verify/lean/ZedVerify.lean` over `MOp`, leaving each ISA only three instruction-local obligations (`lower_exact`, `lower_access`, `lower_sys`). Restricting to the clean instruction subset emitted by `pure-zed-be` keeps `IsaLowering` small across all three ISAs.
+2. **Self-certifying `pure-zed-be` ("untrusted backend proposes, tiny-TCB checks linked ELF bytes"):**
+   - Carry Zed's Low-ZIR static proofs (`EdgeFact` intervals/congruences, Perceus ownership/reuse tokens, `TerminationCert` loop measures, `@cryptosafe` secret taint) forward through instruction selection and Wimmer–Franz register allocation as untrusted per-PC typed-assembly hints + zero-search cutting-plane Presburger certificates attached to each `UnitImage`.
+   - Re-check the **actual decoded `.text` words of the linked ELF** in `zed-verify` / `verify/lean/ZedVerify.lean` (removing our instruction selector, register allocator, stack-frame layout, and linker from the TCB and directly fulfilling `R8-02/ddc-audit` for TCB-critical `zed-verify`/`zed-rt` routines).
+3. **Separate unary safety (`Meets`) from relational machine-code equivalence (`PartialEquiv` => `TotalRefine`):**
+   - Combine unary safety/termination (`Meets`) with relational equivalence (`PartialEquiv`) via shared DAG normal forms (straight-line kernels), cut-point invariants (`k:1` visit ratios + affine/degree-2 inference + nonlinear hint lemmas `rowMajor`/`mulLe`), `bv_decide` on loop-free branch pairs, and segment-by-segment whole-program replacement (`RelSim` with dead-register and dead-stack maps).
+   - High-value Zed applications: (a) proving `pure-zed-be` machine code equivalent to Cranelift/LLVM during backend bring-up, (b) certifying `--cpu-tiers` multi-versioning (`fn__tier_avx2 == fn__tier_baseline`) and `@intrinsic` overrides (`design/05-04 §5b`), and (c) certifying `LivePatchEngine` / `UnitImage` hot-swaps (`R9-00b`) and future superoptimizer/peephole rewrites.
+4. **Computed instruction encoding + `decode(encode(i)) == i` + single-bit-flip `llvm-mc`/QEMU oracle:**
+   - Follow `nocompiler-asm/src/x86.rs`'s rule in `zed/backend/native_x64.zed` and `zed/backend/native_arm64.zed`: compute REX (`W/R/X/B`), VEX/EVEX, ModRM, and SIB prefixes algorithmically from operand width and register numbers (never error-prone per-opcode REX tables), enforce canonical shortest round-trippable encodings (`decode(encode(i)) == i`), and test every encoded word plus every single-bit flip against `llvm-mc` and QEMU.
+5. **Opaque deterministic footprint (`unmodeledStep`) for complex register-only instructions:**
+   - Model complex register-only instructions outside the verified kernel (e.g., FP/FMA/AVX-512/NEON instructions) as a deterministic black-box step whose *footprint* (zero memory accesses, fixed `pc += len`, no fault) is exact, allowing immediate formal verification of integer/memory/RC/control-flow lowering without blocking on full SIMD/FP ISA formalization.
+6. **1-bit `@cryptosafe` constant-time trace extension on `MOp` + dual proof mode (`native_decide` vs `--kernel-only`):**
+   - Extend `MOp`'s `access` + `branch` trace with a 1-bit `#secret` independence check (PC- and address-independence plus DOIT/DIT/`Zkt` instruction whitelist) to close the gap `NoCompiler` leaves for constant-time code.
+   - Pair fast compiled checks for development with strict kernel-only Lean reduction (`propext`, `Classical.choice`, `Quot.sound` only; banning `sorryAx` and `@[implemented_by]`/`@[extern]` inside checkers) alongside Zed's `lean --trust=0` and `zed.proof.v2 --replay-only`.
+
+---
+
+## 3. Software to Port to Zed
 
 See [`docs/reference_software.md`](reference_software.md) for detailed architecture notes and Zed capabilities exercised by each porting target:
 

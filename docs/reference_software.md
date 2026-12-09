@@ -35,3 +35,18 @@ Curated list of external software systems, libraries, and architectures to consu
   - Clean stress test of Zed's flat CSR and persistent adjacency representations, deterministic traversal/tie-break ordering (`PMap`/`PSet`/ordered edges), and exact observable error semantics via typed `#atom` failure unions rather than dynamic exceptions.
   - High-value benchmark suite for graph-theoretic kernels (Dijkstra, Bellman-Ford, Tarjan SCC, Bourdoncle WTO, PageRank, betweenness/closeness centrality, max-flow, isomorphism/matching) verifying `O(V + E)` / `O((V + E) log V)` hardware-PMU scaling and deterministic multi-core parallelism (`fam` / `ParFork` / `DagSchedule`).
   - Concrete target for porting into pure idiomatic Zed (`DotAssign`) as a flagship graph library and C-ABI/Python-interoperable native backend (`--c-library`).
+
+---
+
+## Native Backend Lowering, Encoders & Machine-Code Verification
+
+### 3. NoCompiler ("Not Only Compilers")
+- **URL:** <https://github.com/h5i-dev/NoCompiler>
+- **Domain:** Typed assembly framework (`RV64`, `AArch64`, experimental `Thumb-2`), computed x86-64/AArch64/RV64 machine-code encoders (`nocompiler-asm`), and Lean-4-proved binary memory-safety & relational machine-code equivalence verification (`nocompiler-typed`, `nocompiler-rel`).
+- **Why consult for Zed's pure-Zed lowering backend (`R9-02c/pure-zed-be`) & post-link TCB audit (`R8-02/ddc-audit`):**
+  - **ISA-generic `MOp` micro-operation verification layer (`IsaLowering`):** Proves typed and relational checker soundness once over deterministic micro-ops (`set_reg`, `load`, `store`, `flags`, `branch`, `guard`, `opaque`, `sys`, `ite`), leaving each ISA only `lower_exact`, `lower_access`, and `lower_sys`.
+  - **Self-certifying backend architecture:** Treats compiler facts (Zed's `EdgeFact`, Perceus ownership, `TerminationCert`, `@cryptosafe` secret bits) as untrusted per-PC hints + zero-search cutting-plane Presburger certificates re-checked directly on decoded linked ELF `.text` words, removing the instruction selector, register allocator, and linker from the TCB.
+  - **Relational equivalence (`Meets` + `PartialEquiv` => `TotalRefine` & `RelSim`):** Shared DAG equivalence for straight-line kernels, cut-point affine/degree-2 invariants + nonlinear hint lemmas (`rowMajor`/`mulLe`), `bv_decide` on loop-free branch pairs, and segment-by-segment whole-program replacement with dead-register/dead-stack maps — directly applicable to `pure-zed-be` vs Cranelift/LLVM bring-up, `--cpu-tiers`/`@intrinsic` multi-versioning parity, and `LivePatchEngine` hot-swaps.
+  - **Algorithmic instruction encoding (`nocompiler-asm/src/x86.rs`):** Computes REX/ModRM/SIB prefixes from operand width and register numbers instead of error-prone opcode tables, enforces `decode(encode(i)) == i`, and differential-tests every encoding and single-bit flip against `llvm-mc` and QEMU.
+  - **Opaque deterministic footprint (`unmodeledStep`) & dual Lean proof mode:** Abstracts unmodeled register-only FP/SIMD steps by exact memory/PC footprint, and pairs fast `native_decide` with strict `--kernel-only` reduction (refusing `@[implemented_by]`/`@[extern]` inside checkers).
+- **Gaps relative to Zed to address ourselves:** No instruction selector/register allocator of its own (wraps `clang`/`rustc`), no Lean x86-64 semantics yet, and no `@cryptosafe` constant-time leakage model, multicore/atomic RC, jump tables, or auto-vectorized loops (Zed will extend `MOp` with 1-bit `#secret` PC/address-independence and DOIT/DIT/`Zkt` checks).
