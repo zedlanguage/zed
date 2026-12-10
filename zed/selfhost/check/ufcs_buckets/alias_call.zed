@@ -1,0 +1,175 @@
+//! Overload-alias call dispatch and declared annotation-domain enforcement (`design/04-03 §2.3, §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/ufcs_buckets/alias_call.rs
+
+import check.remap_filter.{e_arity_mismatch};
+
+import check.s5b_core.diag_helpers.{
+  merge_operand_atoms,
+  push_constrained_diag,
+  split_arg_atoms,
+  type_mismatch_diag,
+};
+
+import check.s5b_core.env.{TypeEnv, env_is_subtype};
+
+import check.s5b_core.env_tx.{env_set_expr_type};
+
+import check.s5b_core.types_base.{AtomBubblePolicy, ResolvedCallArg};
+
+import check.ufcs.{CallSite, resolve_overload_set};
+
+import check.ufcs_buckets.value_sel.{TopOverloadAliases};
+
+import diag.model.{diag_error};
+
+import ds.id.{int_to_str};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
+
+import resolve.overload_slice.{candidate_view_to_vec};
+
+import resolve.model.{OverloadSetId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{without_atoms};
+
+/// Extracts expected parameter types when alias [callee_ty] has a declared `#fnTy` annotation.
+local alias_expected_params(env: TypeEnv, callee_ty: TypeId | #none) -> (
+  TypeEnv,
+  [TypeId] | #none,
+) = match callee_ty {
+  #none -> (env, #none),
+  cty -> {
+    pa = without_atoms(env.arena, cty);
+    e1 = env with { arena = pa.arena };
+    match arena_get(e1.arena, pa.id) { #fnTy(params, _) -> (e1, params), _ -> (e1, #none) }
+  },
+};
+
+/// Enforces declared alias parameter domains and strips tag-level bubbled atoms before dispatch.
+local prepare_alias_pre_dispatch(
+  env: TypeEnv,
+  it: StringInterner,
+  site: CallSite,
+  args: [ResolvedCallArg],
+  exp_params: [TypeId],
+) -> (TypeEnv, [ResolvedCallArg] | #none, [TypeId]) {
+  if args.len != exp_params.len {
+    msg = "expected " ++ int_to_str(exp_params.len) ++ " arguments, found " ++ int_to_str(args.len);
+    (push_constrained_diag(env, it, diag_error(e_arity_mismatch(), site.span, msg)), #none, [])
+  } else {
+    st = loop i {
+      initial .e = env;
+      initial .dargs: [ResolvedCallArg] = [];
+      initial .pols: [AtomBubblePolicy] = [];
+      initial .bubs: [TypeId] = [];
+      initial .ok = true;
+      while i < args.len && ok;
+      a = args[i]
+        else #outOfBounds -> ResolvedCallArg(expr_id: -1, ty: e.arena.never, label: #none, span: site.span);
+      ep = exp_params[i] else #outOfBounds -> e.arena.any;
+      if env_is_subtype(e, a.ty, ep) {
+        dargs' = dargs.push(a);
+        pols' = pols.push(#bubbleNone);
+      } else {
+        sp = split_arg_atoms(e.arena, a.ty, ep);
+        pa = without_atoms(sp.arena, a.ty);
+        (a_after, eff_in) = if type_id_eq(sp.kept, pa.arena.never) { (pa.arena, pa.id) } else {
+          u = ty_union(pa.arena, [pa.id, sp.kept]);
+          (u.arena, u.id)
+        };
+        e1 = e with { arena = a_after };
+        if !type_id_eq(pa.id, e1.arena.never) && !env_is_subtype(e1, eff_in, ep) {
+          d = type_mismatch_diag(e1.arena, it, a.span, ep, a.ty, "overload alias argument");
+          e' = push_constrained_diag(e1, it, d);
+          ok' = false;
+        } else {
+          e' = e1;
+          dargs' = dargs.push(a with { ty = if type_id_eq(eff_in, e1.arena.never) then ep else eff_in });
+          pols' = pols.push(sp.policy);
+          if !type_id_eq(sp.bubbled, e1.arena.never) {
+            bubs' = bubs.push(sp.bubbled);
+          };
+        };
+      };
+    };
+    if !st.ok { (st.e, #none, []) } else {
+      e_fin = st.e with { call_arg_bubbles = st.e.call_arg_bubbles.set(site.call_id, st.pols) };
+      (e_fin, st.dargs, st.bubs)
+    }
+  }
+}
+
+/// Dispatches an overload-alias call through [resolve_overload_set], enforcing alias annotation domains.
+dispatch_alias_call(
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  site: CallSite,
+  set_id: OverloadSetId,
+  args: [ResolvedCallArg],
+) -> (TypeEnv, TypeId) {
+  cands = candidate_view_to_vec(resolved_unit_overload_candidates(resolved, set_id));
+  (e0, ep_opt) = alias_expected_params(env, site.callee_ty);
+  match ep_opt {
+    #none -> resolve_overload_set(e0, it, site, cands, args),
+    ep -> {
+      (e1, dargs_opt, bubs) = prepare_alias_pre_dispatch(e0, it, site, args, ep);
+      match dargs_opt {
+        #none -> (e1, e1.arena.never),
+        dargs -> {
+          (e2, ret) = resolve_overload_set(e1, it, site, cands, dargs);
+          if bubs.len == 0 { (e2, ret) } else {
+            mb = merge_operand_atoms(e2.arena, e2.errs_sym, bubs);
+            u = ty_union(mb.arena, [ret, mb.id]);
+            (e2 with { arena = u.arena }, u.id)
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Attempts to resolve a call whose callee is a tracked local or top-level overload alias.
+try_finish_alias_call(
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  local_aliases: Map(int, OverloadSetId),
+  top_aliases: TopOverloadAliases,
+  call_id: ExprId,
+  callee_eid: ExprId,
+  callee_ty: TypeId | #none,
+  callee_name: SymId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, TypeId | #none) = match resolved.tables.expr_res.get(callee_eid) {
+  #notFound -> (env, #none),
+  res -> match res {
+    #resSingle(alias_def) -> {
+      set_opt: OverloadSetId | #none = match local_aliases.get(alias_def.raw) {
+        #notFound -> top_aliases.aliases.get(alias_def.raw) else #notFound -> #none,
+        sid -> sid,
+      };
+      match set_opt {
+        #none -> (env, #none),
+        set_id -> {
+          site = CallSite(call_id:, callee_expr: callee_eid, callee_ty:, callee_name:, span:);
+          (e1, rty) = dispatch_alias_call(env, resolved, it, site, set_id, args);
+          (env_set_expr_type(e1, call_id, rty), rty)
+        },
+      }
+    },
+    _ -> (env, #none),
+  },
+};

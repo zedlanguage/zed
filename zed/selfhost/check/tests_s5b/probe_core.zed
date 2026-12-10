@@ -1,0 +1,160 @@
+//! Pure-Zed differential probes for batch-5B core subsystems: `tx`, `unit_rewrite`, `lit`, `ops`,
+//! `ops_reduce`, `interval_set`, `prelude_refine`, `interp`, `repairs`, and `check_lib`.
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import check.interval_set.{canonical_to_zir_spec};
+
+import check.interval_set_elab.{emit_kernel_interval_set_op, kernel_interval_buf_new};
+
+import check.lit.{lower_builtin_type_name, parse_int_lexeme, parse_rat_lit};
+
+import check.ops.{synth_binary, synth_unary};
+
+import check.ops_arith.{BinOpInput};
+
+import check.ops_num.{extract_int_domain};
+
+import check.ops_reduce.{is_reducible_op_func};
+
+import check.prelude_refine.{bitand_interval, nonneg_bitor_interval, shl_interval, shr_interval};
+
+import check.s5b_core.env.{env_effective_type, env_new};
+
+import check.s5b_core.env_tx.{
+  env_begin_tx,
+  env_rollback_branch_narrowings,
+  env_rollback_tx,
+  env_set_def_type,
+  env_set_expr_type,
+  env_set_narrowed,
+};
+
+import check.shard5b.{check_batch_5b_smoke};
+
+import check.unit_rewrite.{
+  rw_program_bin,
+  rw_program_const,
+  rw_program_is_identity,
+  rw_program_new,
+  rw_program_push,
+};
+
+import domains.interval.{Interval, iv_as_singleton, iv_from_i64, iv_hi, iv_lo};
+
+import ds.id.{int_to_str};
+
+import intern.interner.{interner_new};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import types.arena_ctors.{arena_int_interval, arena_int_singleton};
+
+import types.interval_set.{ClosedInterval, cis_from_intervals};
+
+import types.print.{format_type};
+
+import zir.interval_set.{test_interval_set_eval_i64};
+
+/// Probes `parse_int_lexeme` and `parse_rat_lit` across decimal, hex, binary, octal, and underscores.
+probe_lit_parse(raw: Utf8String, neg: bool) -> Utf8String = match parse_int_lexeme(raw, neg) {
+  #none -> "none",
+  v -> int_to_str(v),
+};
+
+/// Probes `parse_rat_lit` returning `"num/den"` or `"none"`.
+probe_rat_parse(raw: Utf8String) -> Utf8String = match parse_rat_lit(raw) {
+  #none -> "none",
+  r -> int_to_str(r.num) ++ "/" ++ int_to_str(r.den),
+};
+
+/// Probes `lower_builtin_type_name` returning canonical formatted type spelling.
+probe_builtin_type(name: Utf8String) -> Utf8String {
+  it = interner_new();
+  (e0, it1) = env_new(it);
+  match lower_builtin_type_name(e0.arena, name) { #none -> "none", r -> format_type(r.arena, it1, r.id.raw) }
+}
+
+/// Probes `TrialTx` nested rollback vs `rollback_branch_narrowings` semantics.
+probe_tx_rollback() -> Utf8String {
+  it = interner_new();
+  (e0, it1) = env_new(it);
+  d0 = DefId(raw: 1);
+  e1 = env_set_def_type(e0, d0, e0.arena.int_ty);
+  (e2, m1) = env_begin_tx(e1);
+  r5 = arena_int_singleton(e2.arena, 5);
+  e3 = env_set_narrowed(e2 with { arena = r5.arena }, d0, r5.id);
+  e4 = env_set_expr_type(e3, 10, r5.id);
+  in_tx_t = match env_effective_type(e4, d0) { #none -> "none", t -> format_type(e4.arena, it1, t.raw) };
+  e5 = env_rollback_branch_narrowings(e4, m1);
+  after_nar = match env_effective_type(e5, d0) { #none -> "none", t -> format_type(e5.arena, it1, t.raw) };
+  kept_expr = match e5.expr_types.get(10) { #notFound -> "none", t -> format_type(e5.arena, it1, t.raw) };
+  (e6, m2) = env_begin_tx(e5);
+  e7 = env_set_expr_type(e6, 20, r5.id);
+  e8 = env_rollback_tx(e7, m2);
+  dropped_expr = match e8.expr_types.get(20) { #notFound -> "none", _ -> "present" };
+  in_tx_t ++ "|" ++ after_nar ++ "|" ++ kept_expr ++ "|" ++ dropped_expr
+}
+
+/// Probes `synth_binary` interval arithmetic and `#divByZero` static proof elimination.
+probe_ops_div_and_arith(lo_a: int, hi_a: int, lo_b: int, hi_b: int) -> Utf8String {
+  it = interner_new();
+  (e0, it1) = env_new(it);
+  ra = arena_int_interval(e0.arena, iv_from_i64(lo_a, hi_a));
+  rb = arena_int_interval(ra.arena, iv_from_i64(lo_b, hi_b));
+  e1 = e0 with { arena = rb.arena };
+  sp = span_synthetic();
+  add_in = BinOpInput(expr_id: 1, op: #add, lhs_ty: ra.id, rhs_ty: rb.id, rhs_span: sp, span: sp);
+  (e2, sum_ty) = synth_binary(e1, it1, add_in);
+  div_in = BinOpInput(expr_id: 2, op: #intDiv, lhs_ty: ra.id, rhs_ty: rb.id, rhs_span: sp, span: sp);
+  (e3, div_ty) = synth_binary(e2, it1, div_in);
+  (e4, neg_ty) = synth_unary(e3, it1, #neg, ra.id, sp);
+  format_type(e4.arena, it1, sum_ty.raw)
+    ++ "|"
+    ++ format_type(e4.arena, it1, div_ty.raw)
+    ++ "|"
+    ++ format_type(e4.arena, it1, neg_ty.raw)
+}
+
+/// Probes `prelude_refine` interval transfers (`bitAnd`, `bitOr`, `shr`, `shl`).
+probe_prelude_refine_bounds(a_lo: int, a_hi: int, b_lo: int, b_hi: int) -> Utf8String {
+  ia = iv_from_i64(a_lo, a_hi);
+  ib = iv_from_i64(b_lo, b_hi);
+  fmt_iv = (o: Interval | #none) -> match o {
+    #none -> "none",
+    iv -> {
+      l = match iv_lo(iv) { #finite(v) -> int_to_str(v), _ -> "*" };
+      h = match iv_hi(iv) { #finite(v) -> int_to_str(v), _ -> "*" };
+      l ++ ".." ++ h
+    },
+  };
+  fmt_iv(bitand_interval(ia, ib))
+    ++ "|"
+    ++ fmt_iv(nonneg_bitor_interval(ia, ib))
+    ++ "|"
+    ++ fmt_iv(shr_interval(ia, ib))
+    ++ "|"
+    ++ fmt_iv(shl_interval(ia, ib))
+}
+
+/// Probes `unit_rewrite` straight-line program construction and `interval_set` membership.
+probe_rewrite_and_interval_set(x: int) -> int {
+  p0 = rw_program_new();
+  (p1, i0) = rw_program_push(p0, #rwInput(0));
+  id_ok = if rw_program_is_identity(p1) then 1 else 0;
+  (p2, c1) = rw_program_const(p1, #rwInt(1000));
+  (p3, _) = rw_program_bin(p2, #rwMul, i0, c1);
+  cis = cis_from_intervals([ClosedInterval(lo: 0, hi: 31), ClosedInterval(lo: 92, hi: 92)]);
+  spec = canonical_to_zir_spec(cis, false);
+  hit = if test_interval_set_eval_i64(spec, x) then 10 else 0;
+  (kb1, _) = emit_kernel_interval_set_op(kernel_interval_buf_new(), #intervalSetEmpty, [], span_synthetic());
+  red_ok = if is_reducible_op_func(#add) then 1 else 0;
+  sum = check_batch_5b_smoke();
+  _ = (extract_int_domain, iv_as_singleton);
+  id_ok + p3.nodes.len + hit + kb1.terms.len + red_ok + sum.extra_type_count
+}
+
+/// Entry point for standalone 4-way AOT ELF verification of core checker probes.
+main() -> int = probe_rewrite_and_interval_set(92);

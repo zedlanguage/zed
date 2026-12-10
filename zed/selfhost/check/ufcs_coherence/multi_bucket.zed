@@ -1,0 +1,172 @@
+//! Multi-column bucket partitioning and candidate pair collection for `O(N log N)` overload coherence.
+//!
+//! Mirrors: crates/zed-check/src/ufcs_coherence/multi_bucket.rs
+
+import check.s5b_core.types_base.{FnSig, dummy_fn_sig, dummy_param_sig};
+
+import check.ufcs_coherence.partition.{
+  partition_col,
+  pick_record_disc_field,
+  sweep_float_pairs,
+  sweep_int_pairs,
+};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Canonical ordered index pair `(min(i, j), max(i, j))`.
+ordered_pair(i: int, j: int) -> (int, int) = if i < j then (i, j) else (j, i);
+
+/// Emits all distinct pairs `(i, j)` (`i < j`) within a single small bucket [group].
+local pairs_within(group: [int], out: [(int, int)]) -> [(int, int)] = loop i {
+  initial .acc = out;
+  while i < group.len;
+  a = group[i] else #outOfBounds -> 0;
+  acc' = loop {
+    initial j = i + 1;
+    initial .inner = acc;
+    while j < group.len;
+    b = group[j] else #outOfBounds -> 0;
+    inner' = inner.push(ordered_pair(a, b));
+    j' = j + 1;
+  }.inner;
+}.acc;
+
+/// Emits cross pairs between [a] and [b].
+local pairs_cross(a: [int], b: [int], out: [(int, int)]) -> [(int, int)] = loop i {
+  initial .acc = out;
+  while i < a.len;
+  x = a[i] else #outOfBounds -> 0;
+  acc' = loop j {
+    initial .inner = acc;
+    while j < b.len;
+    y = b[j] else #outOfBounds -> 0;
+    if x != y {
+      inner' = inner.push(ordered_pair(x, y));
+    };
+  }.inner;
+}.acc;
+
+/// Deduplicates and sorts candidate `(i, j)` index pairs in `O(P log P)`.
+local dedup_pairs(raw: [(int, int)]) -> [(int, int)] {
+  seen = loop i {
+    initial .s: Set((int, int)) = Set();
+    initial .out: [(int, int)] = [];
+    while i < raw.len;
+    p = raw[i] else #outOfBounds -> (0, 0);
+    if !s.contains(p) {
+      s' = s.insert(p);
+      out' = out.push(p);
+    };
+  }.out;
+  seen
+}
+
+/// Collects candidate overlapping pairs for one column partition over [group].
+local collect_col_pairs(arena: TypeArena, group: [int], pos: int, get_ty: (int, int) -> TypeId) -> [(
+  int,
+  int,
+)] {
+  disc = pick_record_disc_field(arena, group, pos, get_ty);
+  part = partition_col(arena, group, pos, get_ty, disc);
+  p0 = sweep_int_pairs(part.int_intervals).concat(sweep_float_pairs(part.float_intervals));
+  empty_ints: [int] = [];
+  ks1 = part.by_atom.keys();
+  p1 = loop i {
+    initial .acc = p0;
+    while i < ks1.len;
+    k = ks1[i] else #outOfBounds -> 0;
+    acc' = pairs_within(part.by_atom.get(k) else #notFound -> empty_ints, acc);
+  }.acc;
+  ks2 = part.by_atom_payload.keys();
+  p2 = loop i {
+    initial .acc = p1;
+    while i < ks2.len;
+    k = ks2[i] else #outOfBounds -> 0;
+    acc' = pairs_within(part.by_atom_payload.get(k) else #notFound -> empty_ints, acc);
+  }.acc;
+  ks3 = part.by_tuple_arity.keys();
+  p3 = loop i {
+    initial .acc = p2;
+    while i < ks3.len;
+    k = ks3[i] else #outOfBounds -> 0;
+    acc' = pairs_within(part.by_tuple_arity.get(k) else #notFound -> empty_ints, acc);
+  }.acc;
+  ks4 = part.by_carrier.keys();
+  p4 = loop i {
+    initial .acc = p3;
+    while i < ks4.len;
+    k = ks4[i] else #outOfBounds -> 0;
+    acc' = pairs_within(part.by_carrier.get(k) else #notFound -> empty_ints, acc);
+  }.acc;
+  ks5 = part.recs.keys();
+  p5 = loop i {
+    initial .acc = p4;
+    while i < ks5.len;
+    k = ks5[i] else #outOfBounds -> (false, 0);
+    g = part.recs.get(k) else #notFound -> empty_ints;
+    acc' = pairs_cross(g, part.rec_wide, pairs_within(g, acc));
+  }.acc;
+  p6 = pairs_within(part.rec_wide, p5);
+  p7 = pairs_within(part.wide, p6);
+  non_wide = loop i {
+    initial .nw: [int] = [];
+    while i < group.len;
+    idx = group[i] else #outOfBounds -> 0;
+    is_w = loop j {
+      initial .found = false;
+      while j < part.wide.len && !found;
+      if (part.wide[j] else #outOfBounds -> -1) == idx {
+        found' = true;
+      };
+    }.found;
+    if !is_w {
+      nw' = nw.push(idx);
+    };
+  }.nw;
+  dedup_pairs(pairs_cross(part.wide, non_wide, p7))
+}
+
+/// Collects candidate overlapping signature pairs across ordered parameter lists in `O(N log N)`.
+collect_ordered_candidate_pairs(arena: TypeArena, sigs: [FnSig]) -> [(int, int)] {
+  if sigs.len < 2 { [] } else {
+    zero_arity = loop i {
+      initial .zs: [int] = [];
+      initial .nz: [int] = [];
+      while i < sigs.len;
+      s = sigs[i] else #outOfBounds -> dummy_fn_sig();
+      req = loop j {
+        initial .c = 0;
+        while j < s.params.len;
+        p = s.params[j] else #outOfBounds -> dummy_param_sig();
+        if !p.has_default {
+          c' = c + 1;
+        };
+      }.c;
+      if req == 0 {
+        zs' = zs.push(i);
+      };
+      if s.params.len > 0 {
+        nz' = nz.push(i);
+      };
+    };
+    p_zero = pairs_within(zero_arity.zs, []);
+    get_p0 = (idx: int, _p: int) -> {
+      s = sigs[idx] else #outOfBounds -> dummy_fn_sig();
+      if s.params.len > 0 then (s.params[0] else #outOfBounds -> dummy_param_sig()).ty else arena.any
+    };
+    p_nz = collect_col_pairs(arena, zero_arity.nz, 0, get_p0);
+    dedup_pairs(p_zero.concat(p_nz))
+  }
+}
+
+/// Collects candidate overlapping pairs among signatures aligned by shared parameter-name order.
+collect_aligned_candidate_pairs(
+  arena: TypeArena,
+  indices: [int],
+  arity: int,
+  get_ty: (int, int) -> TypeId,
+) -> [(int, int)] {
+  if indices.len < 2 { [] } else if arity == 0 { pairs_within(indices, []) } else {
+    collect_col_pairs(arena, indices, 0, get_ty)
+  }
+}

@@ -1,0 +1,208 @@
+//! Undo-tracked transactional operations and finalization on [TypeEnv].
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import check.ops_num.{type_to_scalar_domain};
+
+import check.s5b_core.env.{TypeEnv, TypedUnit};
+
+import check.s5b_core.types_base.{
+  DeadBranchReason,
+  dead_branch_clear_tracked,
+  dead_branch_record_tracked,
+  dead_branch_table_is_empty,
+};
+
+import check.tx.{
+  TrialTx,
+  TxMark,
+  TxTables,
+  tx_begin,
+  tx_commit,
+  tx_is_active,
+  tx_mark_narrowed_stack_len,
+  tx_mark_refined_stack_len,
+  tx_mark_with_stack_lens,
+  tx_record,
+  tx_rollback,
+  tx_rollback_narrowings,
+};
+
+import diag.bag.{diag_bag_extend, diag_bag_new, diag_bag_sort_and_dedup};
+
+import domains.product_scalar.{ScalarDomain};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+/// Returns `true` when [env] is inside an active speculative transaction.
+env_in_tx(env: TypeEnv) -> bool = tx_is_active(env.tx);
+
+/// Opens a nested undo-log transaction covering all mutable tables and diagnostics.
+env_begin_tx(env: TypeEnv) -> (TypeEnv, TxMark) {
+  (tx1, m0) = tx_begin(env.tx, env.diags.len);
+  mark = tx_mark_with_stack_lens(m0, env.narrowed_stack.len, env.refined_local_stack.len);
+  (env with { tx = tx1 }, mark)
+}
+
+/// Commits changes made since [mark].
+env_commit_tx(env: TypeEnv, mark: TxMark) -> TypeEnv = env with { tx = tx_commit(env.tx, mark) };
+
+/// Extracts mutable undo tables from [env] into a [TxTables] bundle.
+local env_tx_tables(env: TypeEnv) -> TxTables = TxTables(
+  def_types: env.def_types,
+  narrowed: env.narrowed,
+  domains: env.domains,
+  expr_types: env.expr_types,
+  selected_calls: env.selected_calls,
+  scope_syms: env.scope_syms,
+  unreachable: env.unreachable,
+  dead_branches: env.dead_branches,
+);
+
+/// Applies restored [TxTables] and stack truncations back onto [env].
+local env_apply_tx_tables(env: TypeEnv, tx: TrialTx, tb: TxTables, mark: TxMark, diag_len: int) -> TypeEnv {
+  n_len = tx_mark_narrowed_stack_len(mark);
+  r_len = tx_mark_refined_stack_len(mark);
+  next_diags = if diag_len < env.diags.len then env.diags.slice(0, diag_len) else env.diags;
+  next_ns = if n_len < env.narrowed_stack.len then env.narrowed_stack.slice(0, n_len) else env.narrowed_stack;
+  next_rs = if r_len < env.refined_local_stack.len { env.refined_local_stack.slice(0, r_len) } else {
+    env.refined_local_stack
+  };
+  env with {
+    def_types = tb.def_types,
+    narrowed = tb.narrowed,
+    domains = tb.domains,
+    expr_types = tb.expr_types,
+    selected_calls = tb.selected_calls,
+    scope_syms = tb.scope_syms,
+    unreachable = tb.unreachable,
+    dead_branches = tb.dead_branches,
+    diags = next_diags,
+    narrowed_stack = next_ns,
+    refined_local_stack = next_rs,
+    tx = tx,
+  }
+}
+
+/// Rolls back every table edit and diagnostic emitted since [mark].
+env_rollback_tx(env: TypeEnv, mark: TxMark) -> TypeEnv {
+  (tx1, tb1, diag_len) = tx_rollback(env.tx, mark, env_tx_tables(env));
+  env_apply_tx_tables(env, tx1, tb1, mark, diag_len)
+}
+
+/// Reverts branch-local narrowings since [mark] while preserving `expr_types`, `selected_calls`, and `diags`.
+env_rollback_branch_narrowings(env: TypeEnv, mark: TxMark) -> TypeEnv {
+  (tx1, tb1) = tx_rollback_narrowings(env.tx, mark, env_tx_tables(env));
+  env_apply_tx_tables(env, tx1, tb1, mark, env.diags.len)
+}
+
+/// Sets a base definition type for [def] (undo-tracked).
+env_set_def_type(env: TypeEnv, def: DefId, ty: TypeId) -> TypeEnv {
+  prev: TypeId | #none = env.def_types.get(def.raw) else #notFound -> #none;
+  tx1 = tx_record(env.tx, #undoDefType(def, prev));
+  env with { def_types = env.def_types.set(def.raw, ty), tx = tx1 }
+}
+
+/// Sets the active scalar refinement domain on [def] (undo-tracked).
+env_set_scalar_domain(env: TypeEnv, def: DefId, dom: ScalarDomain) -> TypeEnv {
+  prev: ScalarDomain | #none = env.domains.get(def.raw) else #notFound -> #none;
+  tx1 = tx_record(env.tx, #undoScalarDom(def, prev));
+  env with { domains = env.domains.set(def.raw, dom), tx = tx1 }
+}
+
+/// Applies a branch-local occurrence narrowing override on [def] (undo-tracked).
+env_set_narrowed(env: TypeEnv, def: DefId, ty: TypeId) -> TypeEnv {
+  prev: TypeId | #none = env.narrowed.get(def.raw) else #notFound -> #none;
+  tx1 = tx_record(env.tx, #undoNarrowedType(def, prev));
+  ns = match prev { #none -> env.narrowed_stack.push(def), _ -> env.narrowed_stack };
+  e1 = env with { narrowed = env.narrowed.set(def.raw, ty), narrowed_stack = ns, tx = tx1 };
+  env_set_scalar_domain(e1, def, type_to_scalar_domain(e1.arena, ty))
+}
+
+/// Records the synthesized/checked type of [expr] (undo-tracked).
+env_set_expr_type(env: TypeEnv, expr: ExprId, ty: TypeId) -> TypeEnv {
+  prev: TypeId | #none = env.expr_types.get(expr) else #notFound -> #none;
+  tx1 = tx_record(env.tx, #undoExprType(expr, prev));
+  env with { expr_types = env.expr_types.set(expr, ty), tx = tx1 }
+}
+
+/// Records the uniquely selected callee for call/UFCS expression [expr] (undo-tracked).
+env_set_selected_call(env: TypeEnv, expr: ExprId, def: DefId) -> TypeEnv {
+  prev: DefId | #none = env.selected_calls.get(expr) else #notFound -> #none;
+  tx1 = tx_record(env.tx, #undoSelectedCall(expr, prev));
+  env with { selected_calls = env.selected_calls.set(expr, def), tx = tx1 }
+}
+
+/// Binds [sym] to [def] in the active lexical scope map (undo-tracked).
+env_set_scope_sym(env: TypeEnv, sym: SymId, def: DefId) -> TypeEnv {
+  prev: DefId | #none = env.scope_syms.get(sym.raw) else #notFound -> #none;
+  tx1 = tx_record(env.tx, #undoScopeSym(sym, prev));
+  env with { scope_syms = env.scope_syms.set(sym.raw, def), tx = tx1 }
+}
+
+/// Marks the active branch as statically unreachable (undo-tracked).
+env_mark_unreachable(env: TypeEnv) -> TypeEnv {
+  if env.unreachable { env } else {
+    tx1 = tx_record(env.tx, #undoUnreachableFlag(false));
+    env with { unreachable = true, tx = tx1 }
+  }
+}
+
+/// Records a statically dead branch root (undo-tracked).
+env_record_dead_branch(
+  env: TypeEnv,
+  branch: ExprId,
+  reason: DeadBranchReason,
+  guard_expr: ExprId | #none,
+) -> TypeEnv {
+  (tbl1, inserted) = dead_branch_record_tracked(env.dead_branches, branch, reason, guard_expr);
+  if inserted {
+    tx1 = tx_record(env.tx, #undoDeadBranch(branch, #none));
+    env with { dead_branches = tbl1, tx = tx1 }
+  } else { env }
+}
+
+/// Clears a previously recorded dead branch root (undo-tracked).
+env_clear_dead_branch(env: TypeEnv, branch: ExprId) -> TypeEnv {
+  if dead_branch_table_is_empty(env.dead_branches) { env } else {
+    (tbl1, prev) = dead_branch_clear_tracked(env.dead_branches, branch);
+    match prev {
+      #none -> env,
+      ent -> {
+        tx1 = tx_record(env.tx, #undoDeadBranch(branch, ent));
+        env with { dead_branches = tbl1, tx = tx1 }
+      },
+    }
+  }
+}
+
+/// Finalizes [env] into an immutable [TypedUnit] with canonically sorted, deduplicated diagnostics.
+env_into_typed_unit(env: TypeEnv) -> TypedUnit {
+  bag = diag_bag_sort_and_dedup(diag_bag_extend(diag_bag_new(), env.diags));
+  TypedUnit(
+    arena: env.arena,
+    expr_types: env.expr_types,
+    def_types: env.def_types,
+    selected_calls: env.selected_calls,
+    selected_puns: env.selected_puns,
+    structs: env.struct_defs,
+    ctor_arg_bubbles: env.ctor_arg_bubbles,
+    call_arg_bubbles: env.call_arg_bubbles,
+    indirect_call_arg_order: env.indirect_call_arg_order,
+    interp_holes: env.interp_holes,
+    pat_guard_plans: env.pat_guard_plans,
+    coll_ops: env.coll_ops,
+    is_test_types: env.is_test_types,
+    pat_is_types: env.pat_is_types,
+    remaps: env.remaps.plans,
+    unit_rewrites: env.unit_rewrites,
+    user_facets: env.user_facets,
+    diags: bag,
+  )
+}

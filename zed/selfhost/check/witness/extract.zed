@@ -1,0 +1,292 @@
+//! Iterative AST-to-[KeyExpr] extraction for remap key maps (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/witness/extract.rs
+
+import check.lit.{eval_const_int, parse_int_lexeme, parse_rat_lit};
+
+import check.witness.algebra.{combine_binary, merge_opaque, negate_key_expr, opaque_empty};
+
+import check.witness.cert.{CanonicalIdTable};
+
+import check.witness.extract_opaque.{
+  Frame,
+  dispatch_block,
+  dispatch_call,
+  dispatch_else,
+  dispatch_field,
+  dispatch_for,
+  dispatch_match,
+  dispatch_method_call,
+  dispatch_nested_lambda,
+  dispatch_record,
+  dispatch_with,
+  push_opaque_children,
+};
+
+import check.witness.piecewise_ast.{try_extract_if_piecewise};
+
+import check.witness.types_ctx.{WitnessContext, resolved_expr_def};
+
+import domains.injective.types.{KeyExpr};
+
+import intern.interner.{SymId, interner_resolve};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{arena_get};
+
+/// Resolves an identifier expression [eid] / [sym] against [locals], key params, or value param.
+local resolve_ident(ctx: WitnessContext, eid: ExprId, sym: SymId, locals: Map(int, KeyExpr)) -> KeyExpr {
+  match locals.get(sym.raw) {
+    #notFound -> {
+      rdef = resolved_expr_def(ctx.resolved, eid);
+      khit = loop i {
+        initial .found: int | #none = #none;
+        while i < ctx.key_params.len && match found { #none -> true, _ -> false };
+        (ksym, kdef, _) = ctx.key_params[i] else #outOfBounds -> (SymId(raw: 0), #none, ctx.arena.never);
+        same = match rdef {
+          #none -> sym.raw == ksym.raw,
+          a -> match kdef { #none -> sym.raw == ksym.raw, b -> a.raw == b.raw },
+        };
+        if same {
+          found' = i;
+        };
+      }.found;
+      match khit {
+        #none -> match ctx.value_param {
+          #none -> opaque_empty(),
+          (vsym, vdef) -> {
+            same_v = match rdef {
+              #none -> sym.raw == vsym.raw,
+              a -> match vdef { #none -> sym.raw == vsym.raw, b -> a.raw == b.raw },
+            };
+            if same_v then #opaque(depends_on_value: true, depends_on_coords: []) else opaque_empty()
+          },
+        },
+        coord -> #coord(c: coord),
+      }
+    },
+    bound -> bound,
+  }
+}
+
+/// Recognizes single-tuple-parameter indexing `k[i]` as coordinate `i` when `k` is a uniform tuple.
+local try_tuple_index_coord(
+  ctx: WitnessContext,
+  receiver: ExprId,
+  index_expr: ExprId,
+  locals: Map(int, KeyExpr),
+) -> KeyExpr | #none {
+  if ctx.key_params.len != 1 { #none } else {
+    (_, _, kty) = ctx.key_params[0] else #outOfBounds -> (SymId(raw: 0), #none, ctx.arena.never);
+    arity = match arena_get(ctx.arena, kty) { #tuple(es) -> es.len, _ -> 0 };
+    if arity == 0 { #none } else {
+      match arena_expr(ctx.ast, receiver) {
+        #name(sym) -> if locals.contains(sym.raw) { #none } else {
+          match resolve_ident(ctx, receiver, sym, locals) {
+            #coord(0) -> match eval_const_int(ctx.ast, ctx.interner, index_expr) {
+              #none -> #none,
+              idx -> if idx >= 0 && idx < arity then #coord(c: idx) else #none,
+            },
+            _ -> #none,
+          }
+        },
+        _ -> #none,
+      }
+    }
+  }
+}
+
+/// Evaluates one `#frEval(eid)` node during iterative [extract_with_locals].
+local dispatch_eval(
+  ctx: WitnessContext,
+  eid: ExprId,
+  locals: Map(int, KeyExpr),
+  targets: CanonicalIdTable,
+  work: [Frame],
+  vals: [KeyExpr],
+  pw_fn: (Map(int, KeyExpr), CanonicalIdTable, ExprId) -> (Map(int, KeyExpr), CanonicalIdTable, KeyExpr),
+) -> (Map(int, KeyExpr), CanonicalIdTable, [Frame], [KeyExpr]) = match arena_expr(ctx.ast, eid) {
+  #none -> (locals, targets, work, vals.push(opaque_empty())),
+  #int(sym) -> {
+    v: KeyExpr = match interner_resolve(ctx.interner, sym) {
+      #none -> opaque_empty(),
+      raw -> match parse_int_lexeme(raw, false) { #none -> opaque_empty(), n -> #constInt(n:) },
+    };
+    (locals, targets, work, vals.push(v))
+  },
+  #rat(sym) -> {
+    v: KeyExpr = match interner_resolve(ctx.interner, sym) {
+      #none -> opaque_empty(),
+      raw -> match parse_rat_lit(raw) { #none -> opaque_empty(), r -> #constRat(r:) },
+    };
+    (locals, targets, work, vals.push(v))
+  },
+  #atom(sym) -> (locals, targets, work, vals.push(#constTag(t: sym.raw))),
+  #name(sym) -> (locals, targets, work, vals.push(resolve_ident(ctx, eid, sym, locals))),
+  #unary(u) -> match u.op {
+    #neg -> (locals, targets, work.push(#frUnaryNeg).push(#frEval(u.operand)), vals),
+    #not -> (locals, targets, push_opaque_children(work, [u.operand]), vals),
+  },
+  #binary(b) -> (locals, targets, work.push(#frBinary(b.op)).push(#frEval(b.rhs)).push(#frEval(b.lhs)), vals),
+  #tuple(items) -> {
+    w1 = loop {
+      initial i = items.len - 1;
+      initial .w = work.push(#frTuple(items.len));
+      while i >= 0;
+      w' = w.push(#frEval(items[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.w;
+    (locals, targets, w1, vals)
+  },
+  #call(c) -> {
+    (t1, w1) = dispatch_call(ctx, c.callee, c.args, locals, targets, work);
+    (locals, t1, w1, vals)
+  },
+  #methodCall(mc) -> (locals, targets, dispatch_method_call(ctx, mc.receiver, mc.args, locals, work), vals),
+  #field(fe) -> (locals, targets, dispatch_field(ctx, fe.receiver, fe.field, work), vals),
+  #safeField(sf) -> (locals, targets, push_opaque_children(work, [sf.receiver]), vals),
+  #index(ix) -> match try_tuple_index_coord(ctx, ix.receiver, ix.index, locals) {
+    #none -> (locals, targets, push_opaque_children(work, [ix.receiver, ix.index]), vals),
+    coord_e -> (locals, targets, work, vals.push(coord_e)),
+  },
+  #record(fields) -> (locals, targets, dispatch_record(ctx, fields, locals, work), vals),
+  #else(el) -> (locals, targets, dispatch_else(el.expr, el.arms, work), vals),
+  #match(me) -> (locals, targets, dispatch_match(me.scrutinee, me.arms, work), vals),
+  #with(we) -> (locals, targets, dispatch_with(we.base, we.updates, work), vals),
+  #for(fl) -> (locals, targets, dispatch_for(fl.gens, fl.guard, fl.body, work), vals),
+  #lambda(lam) -> {
+    (l1, w1) = dispatch_nested_lambda(lam.params, lam.body, locals, work);
+    (l1, targets, w1, vals)
+  },
+  #block(blk) -> (locals, targets, dispatch_block(ctx, blk.stmts, blk.tail, locals, work), vals),
+  #if(ife) -> {
+    (l1, t1, pw_opt) = try_extract_if_piecewise(ctx, eid, locals, targets, pw_fn);
+    match pw_opt {
+      #none -> {
+        cs0 = [ife.cond, ife.then_branch];
+        cs1 = match ife.else_branch { #none -> cs0, eb -> cs0.push(eb) };
+        (l1, t1, push_opaque_children(work, cs1), vals)
+      },
+      pw -> (l1, t1, work, vals.push(pw)),
+    }
+  },
+  #annotated(an) -> (locals, targets, work.push(#frEval(an.expr)), vals),
+  _ -> (locals, targets, work, vals.push(opaque_empty())),
+};
+
+/// Applies a non-eval reducer [Frame] to `(locals, vals)`.
+local apply_non_eval_frame(frame: Frame, locals: Map(int, KeyExpr), vals: [KeyExpr]) -> (
+  Map(int, KeyExpr),
+  [KeyExpr],
+) {
+  empty_ke: [KeyExpr] = [];
+  match frame {
+    #frPushVal(v) -> (locals, vals.push(v)),
+    #frUnaryNeg -> {
+      (v1, inner) = vals.pop() else #empty -> (empty_ke, opaque_empty());
+      (locals, v1.push(negate_key_expr(inner)))
+    },
+    #frBinary(op) -> {
+      (v1, rhs) = vals.pop() else #empty -> (empty_ke, opaque_empty());
+      (v2, lhs) = v1.pop() else #empty -> (empty_ke, opaque_empty());
+      (locals, v2.push(combine_binary(op, lhs, rhs)))
+    },
+    #frTuple(n) -> {
+      start = if vals.len > n then vals.len - n else 0;
+      (locals, vals.slice(0, start).push(#tuple(elems: vals.slice(start, vals.len))))
+    },
+    #frTag(tid) -> {
+      (v1, inner) = vals.pop() else #empty -> (empty_ke, opaque_empty());
+      (locals, v1.push(#tag(tag_id: tid, inner:)))
+    },
+    #frVerifiedCall(tid, arity, grade, bij) -> {
+      start = if vals.len > arity then vals.len - arity else 0;
+      vc = #verifiedCall(target_id: tid, args: vals.slice(start, vals.len), grade:, bijective: bij);
+      (locals, vals.slice(0, start).push(vc))
+    },
+    #frOpaqueCombine(arity, dv) -> {
+      start = if vals.len > arity then vals.len - arity else 0;
+      (locals, vals.slice(0, start).push(merge_opaque(vals.slice(start, vals.len), dv)))
+    },
+    #frBindLocal(sym) -> {
+      (v1, bound) = vals.pop() else #empty -> (empty_ke, opaque_empty());
+      (locals.set(sym.raw, bound), v1)
+    },
+    #frBindMulti(names) -> {
+      (v1, rhs) = vals.pop() else #empty -> (empty_ke, opaque_empty());
+      op_v = merge_opaque(empty_ke.push(rhs), false);
+      l1 = loop i {
+        initial .l = locals;
+        while i < names.len;
+        nm = names[i] else #outOfBounds -> SymId(raw: 0);
+        l' = l.set(nm.raw, op_v);
+      }.l;
+      (l1, v1)
+    },
+    #frDropTop -> (locals, if vals.len > 0 then vals.slice(0, vals.len - 1) else vals),
+    #frBlockRestore(saved) -> {
+      l1 = loop {
+        initial i = saved.len - 1;
+        initial .l = locals;
+        while i >= 0;
+        l' = match saved[i] {
+          #outOfBounds -> l,
+          (sraw, prev) -> match prev { #none -> l.remove(sraw), old -> l.set(sraw, old) },
+        };
+        i' = i - 1;
+      }.l;
+      (l1, vals)
+    },
+    _ -> (locals, vals),
+  }
+}
+
+/// Bounded-depth iterative extractor supporting nested piecewise `if` branches (depth `<= 8`).
+local extract_with_depth(
+  ctx: WitnessContext,
+  root: ExprId,
+  init_locals: Map(int, KeyExpr),
+  init_targets: CanonicalIdTable,
+  rem_depth: int[0..=8],
+) -> (Map(int, KeyExpr), CanonicalIdTable, KeyExpr) {
+  pw_fn = (l: Map(int, KeyExpr), t: CanonicalIdTable, e: ExprId) -> if rem_depth == 0 {
+    (l, t, opaque_empty())
+  } else { extract_with_depth(ctx, e, l, t, rem_depth - 1) };
+  empty_fr: [Frame] = [];
+  st = loop {
+    initial .locals = init_locals;
+    initial .targets = init_targets;
+    initial .work: [Frame] = [#frEval(root)];
+    initial .vals: [KeyExpr] = [];
+    while work.len > 0;
+    (w_rest, frame) = work.pop() else #empty -> (empty_fr, #frDropTop);
+    match frame {
+      #frEval(eid) -> {
+        (l1, t1, w1, v1) = dispatch_eval(ctx, eid, locals, targets, w_rest, vals, pw_fn);
+        locals' = l1;
+        targets' = t1;
+        work' = w1;
+        vals' = v1;
+      },
+      other -> {
+        (l1, v1) = apply_non_eval_frame(other, locals, vals);
+        locals' = l1;
+        work' = w_rest;
+        vals' = v1;
+      },
+    };
+  };
+  out = if st.vals.len > 0 { st.vals[st.vals.len - 1] else #outOfBounds -> opaque_empty() } else {
+    opaque_empty()
+  };
+  (st.locals, st.targets, out)
+}
+
+/// Extracts a pure algebraic [KeyExpr] from surface AST node [root] iteratively.
+extract_key_expr(ctx: WitnessContext, root: ExprId) -> (KeyExpr, CanonicalIdTable) {
+  (_, targets, expr) = extract_with_depth(ctx, root, Map(), [], 8);
+  (expr, targets)
+}

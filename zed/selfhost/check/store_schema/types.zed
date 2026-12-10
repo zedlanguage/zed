@@ -1,0 +1,289 @@
+//! Core data model for typed `with store(...)` schema bindings, bidirectional subtyping, migration plans, and
+//! validated schema handles (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/store_schema/types.rs
+
+import check.s5b_core.ports_meta.{CodecClass, StoreBackendKind};
+
+import domains.interval.{iv_closed};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_ctors.{arena_int_interval};
+
+import types.arena_node.{ArenaId, TypeArena, TypeId};
+
+import types.subtype.{is_subtype};
+
+/// Diagnostic code for invalid compile-time pinned store schema definitions.
+e_store_schema_invalid() -> Utf8String = "E_STORE_SCHEMA_INVALID";
+
+/// Diagnostic code for `with store(...)` binding contract violations.
+e_store_binding_contract() -> Utf8String = "E_STORE_BINDING_CONTRACT";
+
+/// Diagnostic code for bidirectional row/column schema subtyping mismatches.
+e_store_subtype_mismatch() -> Utf8String = "E_STORE_SUBTYPE_MISMATCH";
+
+/// Diagnostic code for disallowed `#collision` discharge on non-transactional stores.
+e_store_collision_disallowed() -> Utf8String = "E_STORE_COLLISION_DISALLOWED";
+
+/// Diagnostic code for breaking schema evolution changes lacking explicit transforms.
+e_store_migration_breaking() -> Utf8String = "E_STORE_MIGRATION_BREAKING";
+
+/// Diagnostic code for unannotated lossy column drops or conversions in `StrictLossless` mode.
+e_store_migration_lossy() -> Utf8String = "E_STORE_MIGRATION_LOSSY";
+
+/// Commit strength declared on a store port (`#raw`, `#idempotent`, `#transactional`).
+type PortCommitStrength = #pcRaw | #pcIdempotent | #pcTransactional;
+
+/// Commutativity classification for store boundary metadata.
+type StoreCommutes = #commNone | #commDistinctKeys | #commAll;
+
+/// Proof grade attached to drift checks and store contracts.
+type StoreProofGrade = #pgProved | #pgAssumed;
+
+/// Access direction enforced during bidirectional schema subtyping.
+type StoreAccessMode = #readOnly | #readWrite;
+
+/// Generation transaction commit policy (`#generationWave` default, `#perWrite` opt-out).
+type StoreCommitMode = #generationWave | #perWrite;
+
+/// Startup catalog drift check setting (`#enforced` default, `#offAssumed` opt-out).
+type StoreDriftCheckMode = #enforced | #offAssumed;
+
+/// Typed column domain inside a pinned `store(...)` schema.
+type StoreFieldType = #sfBool
+  | #sfInt
+  | #sfInt32
+  | #sfInt64
+  | #sfF64
+  | #sfUtf8String(int | #none)
+  | #sfBytes(int | #none)
+  | #sfTimestamp
+  | #sfSemantic(TypeId);
+
+/// Single column descriptor inside a [VersionedStoreSchema].
+struct StoreColumnSpec {
+  name: SymId,
+  field_type: StoreFieldType,
+  nullable: bool,
+  has_default: bool,
+  primary_key: bool,
+  unique: bool,
+  span: Span,
+}
+
+/// Composite unique index specification inside a [VersionedStoreSchema].
+struct UniqueIndexSpec { name: SymId, columns: [SymId], span: Span }
+
+/// Compile-time pinned schema definition for one `store(...)` table or collection.
+struct VersionedStoreSchema {
+  name: SymId,
+  kind: StoreBackendKind,
+  version: int,
+  schema_artifact: Utf8String,
+  columns: [StoreColumnSpec],
+  unique_indexes: [UniqueIndexSpec],
+  commit_strength: PortCommitStrength,
+  span: Span,
+}
+
+/// Validated compile-time store schema with `O(1)` lookup indices and canonical fingerprint.
+struct ValidatedStoreSchema {
+  raw: VersionedStoreSchema,
+  col_index: Map(int, int),
+  idx_index: Map(int, int),
+  pk_indices: [int],
+  unique_col_indices: [int],
+  fingerprint: int,
+}
+
+/// Program-side column projection used in bidirectional store binding subtyping.
+struct ProgramColumnSpec { name: SymId, field_type: StoreFieldType, nullable: bool, span: Span }
+
+/// Specification of a `with store(...)` binding to validate.
+struct StoreBindingSpec {
+  binding_name: SymId,
+  schema: VersionedStoreSchema,
+  program_columns: [ProgramColumnSpec],
+  access_mode: StoreAccessMode,
+  commit_mode: StoreCommitMode,
+  drift_check: StoreDriftCheckMode,
+  file_codec: CodecClass | #none,
+  uses_collision_discharge: bool,
+  collision_handled: bool,
+  span: Span,
+}
+
+/// Store boundary metadata recording fusion/erasure/retention barriers and non-propagation.
+struct StoreBoundaryMeta {
+  stops_fusion: bool,
+  stops_erasure: bool,
+  stops_retention: bool,
+  propagates_to_derived: bool,
+  commutes: StoreCommutes,
+  miss_atom: SymId,
+}
+
+/// Checked `with store(...)` binding returned by `check_store_binding`.
+struct CheckedStoreBinding {
+  binding_name: SymId,
+  schema: ValidatedStoreSchema,
+  elaborated_type: TypeId,
+  key_type: TypeId,
+  row_type: TypeId,
+  boundary: StoreBoundaryMeta,
+  drift_check_grade: StoreProofGrade,
+  access_mode: StoreAccessMode,
+  commit_mode: StoreCommitMode,
+}
+
+/// Strictness policy for schema evolution checks.
+type MigrationMode = #strictLossless | #allowExplicitLossy;
+
+/// Explicit column/index migration transform declared in a [MigrationPlan].
+type MigrationTransformKind = #mtRename(SymId, SymId)
+  | #mtBackfillRequired(SymId, [SymId], SymId)
+  | #mtConvertType(SymId, SymId, bool, SymId)
+  | #mtCoalesceNull(SymId, SymId)
+  | #mtDropWithTransform(SymId, SymId | #none, bool, SymId)
+  | #mtDeduplicateUnique(SymId, SymId)
+  | #mtRebuildPrimaryKey(SymId, bool);
+
+/// One migration step inside a [MigrationPlan].
+struct MigrationStep { kind: MigrationTransformKind, span: Span }
+
+/// Declared evolution plan transitioning `from_version -> to_version`.
+struct MigrationPlan {
+  from_version: int,
+  to_version: int,
+  steps: [MigrationStep],
+  mode: MigrationMode,
+  span: Span,
+}
+
+/// Classification of each verified schema change in [MigrationReport].
+type MigrationChangeKind = #mcColumnAddedSafe
+  | #mcColumnAddedBackfilled
+  | #mcColumnRenamed
+  | #mcColumnWidened
+  | #mcColumnConverted
+  | #mcColumnNullsCoalesced
+  | #mcColumnNullabilityWidened
+  | #mcColumnDroppedWithTransform
+  | #mcUniqueConstraintAdded
+  | #mcUniqueConstraintDropped
+  | #mcPrimaryKeyRebuilt;
+
+/// One verified schema evolution change entry.
+struct MigrationChange { kind: MigrationChangeKind, subject: SymId, lossless: bool }
+
+/// Verified migration report produced by `check_store_migration`.
+struct MigrationReport {
+  from_version: int,
+  to_version: int,
+  from_fingerprint: int,
+  to_fingerprint: int,
+  changes: [MigrationChange],
+  all_lossless: bool,
+}
+
+/// Returns a synthetic fallback [StoreColumnSpec] for unreachable bounds arms.
+dummy_store_col() -> StoreColumnSpec = StoreColumnSpec(
+  name: SymId(raw: 0),
+  field_type: #sfInt,
+  nullable: false,
+  has_default: false,
+  primary_key: false,
+  unique: false,
+  span: span_synthetic(),
+);
+
+/// Looks up a column by [name] in [schema] in `O(1)`.
+validated_schema_column(schema: ValidatedStoreSchema, name: SymId) -> StoreColumnSpec | #none {
+  match schema.col_index.get(name.raw) {
+    #notFound -> #none,
+    idx -> schema.raw.columns[idx] else #outOfBounds -> #none,
+  }
+}
+
+/// Resolves [sym] to UTF-8 text via [it].
+sym_name(it: StringInterner, sym: SymId) -> Utf8String = interner_resolve_or_empty(it, sym);
+
+/// Deterministic 64-bit SplitMix64 mixing step used for schema fingerprinting.
+splitmix64(x: int) -> int {
+  mask = 18446744073709551615;
+  z0 = bitAnd(x + 11400714819323198485, mask);
+  z1 = bitAnd(bitXor(z0, shr(z0, 30)) * 13787848793156543929, mask);
+  z2 = bitAnd(bitXor(z1, shr(z1, 27)) * 10723151780598845931, mask);
+  bitAnd(bitXor(z2, shr(z2, 31)), mask)
+}
+
+/// Returns the deterministic fingerprint seed for [kind].
+store_backend_seed(kind: StoreBackendKind) -> int = match kind {
+  #storePostgres -> 88267281629185,
+  #storeFile -> 77280625360898,
+  #storeKv -> 82834001428483,
+  #storeSqlite -> 82834001428484,
+  #storeCustom(_) -> 82834001428485,
+};
+
+/// Returns `true` iff every value of [src] is a valid value of [target] (`src <: target`).
+store_field_is_subtype(src: StoreFieldType, target: StoreFieldType, arena: TypeArena) -> bool = match (
+  src,
+  target,
+) {
+  (#sfBool, #sfBool) -> true,
+  (#sfF64, #sfF64) -> true,
+  (#sfTimestamp, #sfTimestamp) -> true,
+  (#sfInt, #sfInt) -> true,
+  (#sfInt64, #sfInt64) -> true,
+  (#sfInt64, #sfInt) -> true,
+  (#sfInt32, #sfInt32) -> true,
+  (#sfInt32, #sfInt64) -> true,
+  (#sfInt32, #sfInt) -> true,
+  (#sfUtf8String(a), #sfUtf8String(b)) -> match b {
+    #none -> true,
+    lb -> match a { #none -> false, la -> la <= lb },
+  },
+  (#sfBytes(a), #sfBytes(b)) -> match b { #none -> true, lb -> match a { #none -> false, la -> la <= lb } },
+  (#sfSemantic(a), #sfSemantic(b)) -> match is_subtype(arena, a.raw, b.raw) {
+    #ok(ok) -> ok,
+    #refusal(_) -> false,
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff [ft] is legal as a primary key or unique-index key (rejecting `f64` NaN).
+store_field_is_valid_key(ft: StoreFieldType) -> bool = match ft { #sfF64 -> false, _ -> true };
+
+/// Lowers a [StoreFieldType] into its canonical semantic [TypeId] in [arena].
+store_field_lower_type(ft: StoreFieldType, arena: TypeArena) -> ArenaId = match ft {
+  #sfBool -> ArenaId(arena:, id: arena.bool_ty),
+  #sfInt -> ArenaId(arena:, id: arena.int_ty),
+  #sfTimestamp -> ArenaId(arena:, id: arena.int_ty),
+  #sfInt32 -> arena_int_interval(arena, iv_closed(#finite(v: -2147483648), #finite(v: 2147483647))),
+  #sfInt64 -> arena_int_interval(
+    arena,
+    iv_closed(#finite(v: -9223372036854775807 - 1), #finite(v: 9223372036854775807)),
+  ),
+  #sfF64 -> ArenaId(arena:, id: arena.f64_ty),
+  #sfUtf8String(_) -> ArenaId(arena:, id: arena.str_ty),
+  #sfBytes(_) -> ArenaId(arena:, id: arena.bytes_ty),
+  #sfSemantic(ty) -> ArenaId(arena:, id: ty),
+};
+
+/// Returns the stable discriminant tag integer for fingerprinting [ft].
+store_field_discriminant(ft: StoreFieldType) -> int = match ft {
+  #sfBool -> 1,
+  #sfInt -> 2,
+  #sfInt32 -> 3,
+  #sfInt64 -> 4,
+  #sfF64 -> 5,
+  #sfUtf8String(ml) -> match ml { #none -> 6, n -> bitOr(shl(6, 32), n) },
+  #sfBytes(ml) -> match ml { #none -> 7, n -> bitOr(shl(7, 32), n) },
+  #sfTimestamp -> 8,
+  #sfSemantic(id) -> bitOr(shl(9, 32), id.raw),
+};

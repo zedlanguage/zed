@@ -1,0 +1,111 @@
+//! Explicit heap worklist frames ([Step], [CallableFrame], [IfElseFrame]) driving iterative bidirectional
+//! expression synthesis and checking without native AST recursion.
+//!
+//! Mirrors: crates/zed-check/src/infer_step.rs
+
+import check.match_check.{MatchCheckState};
+
+import check.s5b_core.types_base.{CheckMode, PunSite};
+
+import check.tx.{TxMark};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{BinOp, FieldUpdate, ParBoolOp, Param, RangeKind, RecordField, UnaryOp};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_node.{TypeId};
+
+/// Enclosing function return checking context.
+struct FnContext { ret_ty: TypeId | #none, ret_span: Span | #none, this_ty: TypeId | #none }
+
+/// Per-callable return-checking frame pushed for enclosing functions, lambdas, and local fns.
+struct CallableFrame { ctx: FnContext, fn_def: DefId | #none, return_tys: [TypeId] }
+
+/// Creates a [CallableFrame] with optional [fn_def].
+callable_frame_new(ctx: FnContext, fn_def: DefId | #none) -> CallableFrame = CallableFrame(
+  ctx:,
+  fn_def:,
+  return_tys: [],
+);
+
+/// Deferred local-function body checking specification.
+struct LocalFnBodySpec {
+  def_id: DefId | #none,
+  params: [Param],
+  param_tys: [TypeId],
+  declared_ret: (TypeId, Span) | #none,
+  body: ExprId,
+  this_ty: TypeId | #none,
+  decl_span: Span,
+  annots: [Annot],
+  proofs: [ExprId],
+}
+
+/// Deferred local-function completion specification.
+struct LocalFnFinishSpec {
+  def_id: DefId | #none,
+  param_tys: [TypeId],
+  declared_ret: (TypeId, Span) | #none,
+  body: ExprId,
+  decl_span: Span,
+  has_checked_annot: bool,
+  mark: TxMark,
+}
+
+/// State carried across `then`/`else` branches of an `if` expression.
+struct IfElseFrame {
+  id: ExprId,
+  then_br: ExprId,
+  else_br: ExprId | #none,
+  else_mark: TxMark,
+  then_unreachable: bool,
+  else_unreachable: bool,
+}
+
+/// Explicit heap worklist frame driving iterative bidirectional expression checking.
+type Step = #stEnterExpr(ExprId, CheckMode)
+  | #stFinishUnary(ExprId, UnaryOp, Span)
+  | #stFinishBinary(ExprId, BinOp, Span, Span)
+  | #stAfterShortCircuitLhs(ExprId, BinOp, ExprId, ExprId, Span)
+  | #stAfterReduceLhs(ExprId, ExprId, ExprId, Span)
+  | #stFinishReduce(ExprId, ExprId, TypeId, ExprId, Span)
+  | #stFinishIs(ExprId, bool, int)
+  | #stFinishRange(ExprId, RangeKind, bool, Span)
+  | #stFinishTuple(ExprId, int)
+  | #stFinishArray(ExprId, int)
+  | #stFinishStringInterp(ExprId, [ExprId], Span)
+  | #stFinishDisplay(ExprId, bool, [Span])
+  | #stFinishIndex(ExprId)
+  | #stFinishFacet(ExprId, int, bool, SymId | #none)
+  | #stEnterRecord(ExprId, [RecordField], CheckMode, Span)
+  | #stFinishRecord(ExprId, [(SymId, Span)], Span)
+  | #stFinishField(ExprId, SymId, bool, Span, Span)
+  | #stEnterWith(ExprId, ExprId, [FieldUpdate], Span)
+  | #stFinishWith(ExprId, [FieldUpdate], Span)
+  | #stEnterBlock(ExprId, [StmtId], ExprId | #none, CheckMode, Span)
+  | #stFinishBlock(ExprId, TxMark, Span)
+  | #stEnterIf(ExprId, ExprId, ExprId, ExprId | #none, CheckMode, Span)
+  | #stFinishIf(IfElseFrame)
+  | #stNextMatchArm(MatchCheckState)
+  | #stAfterMatchGuard(ExprId, ExprId, CheckMode)
+  | #stAfterMatchArm(MatchCheckState, TxMark)
+  | #stFinishParBool(ExprId, ParBoolOp, int, Span)
+  | #stEvalPunArg(SymId, Span, PunSite, CheckMode)
+  | #stFinishLocalFn(LocalFnFinishSpec);
+
+/// Pushes `#stEnterExpr(eid, #synth)` frames onto [work] in reverse order so `exprs[0]` runs first.
+push_synth_rev(exprs: [ExprId], work: [Step]) -> [Step] = loop {
+  initial i = exprs.len - 1;
+  initial .w = work;
+  while i >= 0;
+  w' = w.push(#stEnterExpr(exprs[i] else #outOfBounds -> -1, #synth));
+  i' = i - 1;
+}.w;

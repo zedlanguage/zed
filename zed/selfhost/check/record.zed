@@ -1,0 +1,336 @@
+//! Structural `struct` declaration lowering, transitive `import` expansion, diamond-import equivalence
+//! checking, and grouped `with`-update prefix tree definition (`R2-01`).
+//!
+//! Mirrors: crates/zed-check/src/record.rs
+
+import check.lit.{lower_builtin_type_name};
+
+import check.s5b_core.diag_helpers.{e_duplicate_field};
+
+import check.s5b_core.env.{TypeEnv, env_is_equiv, env_push_diag};
+
+import check.s5b_core.env_tx.{env_set_def_type};
+
+import check.s5b_core.types_base.{StructFieldInfo, StructInfo};
+
+import check.struct_import.raw.{RawStructField, StructLowerPlan, collect_raw_fields, struct_import_cache_new};
+
+import check.ty_lower.{lower_type};
+
+import diag.model.{diag_error, diag_with_secondary_label};
+
+import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_def};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_node.{RecordField, TypeId};
+
+import types.print.{format_type};
+
+import types.record.{rec_open};
+
+/// Grouped prefix tree node for `base with { path = expr, ... }` updates.
+type WithNode = #wnLeaf(int, Span) | #wnBranch([(SymId, WithNode)], Span);
+
+/// Registers a top-level `Decl::Struct` or `Decl::TypeAlias` handle and name index during Pass 1a.
+register_struct_decl(env: TypeEnv, ast: AstArena, resolved: ResolvedUnit, raw_decl_id: DeclId) -> TypeEnv {
+  decl_id = loop {
+    initial .cur = raw_decl_id;
+    initial .done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_decl(ast, decl_id) {
+    #struct(sd) -> match resolved.tables.decl_defs.get(decl_id) {
+      #notFound -> env,
+      def_id -> {
+        e1 = env with { struct_ast_decls = env.struct_ast_decls.set(def_id.raw, decl_id) };
+        is_top = match resolved_unit_def(resolved, def_id) {
+          #none -> false,
+          info -> info.scope.raw == resolved.root_scope.raw,
+        };
+        if is_top { e1 with { struct_by_name = e1.struct_by_name.set(sd.name.raw, def_id) } } else { e1 }
+      },
+    },
+    #typeAlias(ta) -> match resolved.tables.decl_defs.get(decl_id) {
+      #notFound -> env,
+      def_id -> {
+        e1 = env with { type_aliases = env.type_aliases.set(def_id.raw, ta.ty) };
+        is_top = match resolved_unit_def(resolved, def_id) {
+          #none -> false,
+          info -> info.scope.raw == resolved.root_scope.raw,
+        };
+        if is_top { e1 with { type_alias_by_name = e1.type_alias_by_name.set(ta.name.raw, def_id) } } else {
+          e1
+        }
+      },
+    },
+    _ -> env,
+  }
+}
+
+/// Checks diamond-import equivalence or duplicate own-field redeclaration during struct lowering.
+local handle_dup_field(
+  env: TypeEnv,
+  it: StringInterner,
+  sname: Utf8String,
+  existing: StructFieldInfo,
+  prev_imported: bool,
+  raw: RawStructField,
+  fty: TypeId,
+) -> (TypeEnv, StructFieldInfo) {
+  fname = interner_resolve_or_empty(it, raw.name);
+  if prev_imported && raw.from_import {
+    if !env_is_equiv(env, existing.ty, fty) {
+      t1 = format_type(env.arena, it, existing.ty.raw);
+      t2 = format_type(env.arena, it, fty.raw);
+      msg = "conflicting diamond-imported field `"
+        ++ fname
+        ++ "` in `"
+        ++ sname
+        ++ "`: `"
+        ++ t1
+        ++ "` vs `"
+        ++ t2
+        ++ "`";
+      d = diag_with_secondary_label(
+        diag_error(e_duplicate_field(), raw.span, msg),
+        existing.span,
+        "first imported here",
+      );
+      (env_push_diag(env, d), existing)
+    } else {
+      upd = match raw.default_expr {
+        #none -> existing,
+        d -> if !existing.has_default { existing with { has_default = true, default_expr = d } } else {
+          existing
+        },
+      };
+      (env, upd)
+    }
+  } else if prev_imported && !raw.from_import {
+    if !env_is_equiv(env, existing.ty, fty) {
+      msg = "duplicate field `" ++ fname ++ "` in struct `" ++ sname ++ "` conflicts with imported type";
+      d = diag_with_secondary_label(
+        diag_error(e_duplicate_field(), raw.span, msg),
+        existing.span,
+        "imported field declared here",
+      );
+      (env_push_diag(env, d), existing)
+    } else {
+      has_d = match raw.default_expr { #none -> existing.has_default, _ -> true };
+      def_e = match raw.default_expr { #none -> existing.default_expr, d -> d };
+      (env, existing with { has_default = has_d, default_expr = def_e, span = raw.span })
+    }
+  } else {
+    msg = "duplicate field `" ++ fname ++ "` in struct `" ++ sname ++ "`";
+    d = diag_with_secondary_label(
+      diag_error(e_duplicate_field(), raw.span, msg),
+      existing.span,
+      "first declared here",
+    );
+    (env_push_diag(env, d), existing)
+  }
+}
+
+/// Builds canonical [RecordField] list from lowered [StructFieldInfo] entries.
+local fields_to_rec_fields(fields: [StructFieldInfo], fallback_ty: TypeId) -> [RecordField] = loop i {
+  initial .out: [RecordField] = [];
+  while i < fields.len;
+  f = fields[i]
+    else #outOfBounds -> StructFieldInfo(
+      name: SymId(raw: 0),
+      ty: fallback_ty,
+      is_local: false,
+      has_default: false,
+      default_expr: #none,
+      span: span_synthetic(),
+    );
+  out' = out.push(RecordField(name: f.name.raw, ty: f.ty));
+}.out;
+
+/// Inserts or merges one lowered field `(raw, fty)` into `(env, fields, seen)`.
+local merge_lowered_field(
+  env: TypeEnv,
+  it: StringInterner,
+  sname: Utf8String,
+  fields: [StructFieldInfo],
+  seen: Map(int, (int, bool)),
+  raw: RawStructField,
+  fty: TypeId,
+) -> (TypeEnv, [StructFieldInfo], Map(int, (int, bool))) = match seen.get(raw.name.raw) {
+  #notFound -> {
+    sf = StructFieldInfo(
+      name: raw.name,
+      ty: fty,
+      is_local: raw.is_local,
+      has_default: match raw.default_expr { #none -> false, _ -> true },
+      default_expr: raw.default_expr,
+      span: raw.span,
+    );
+    (env, fields.push(sf), seen.set(raw.name.raw, (fields.len, raw.from_import)))
+  },
+  (idx, prev_imp) -> {
+    ex = fields[idx]
+      else #outOfBounds -> StructFieldInfo(
+        name: raw.name,
+        ty: fty,
+        is_local: false,
+        has_default: false,
+        default_expr: #none,
+        span: raw.span,
+      );
+    (e1, upd) = handle_dup_field(env, it, sname, ex, prev_imp, raw, fty);
+    next_imp = if !raw.from_import then false else prev_imp;
+    next_fs = if idx >= 0 && idx < fields.len { fields.set(idx, upd) else #outOfBounds -> [] } else {
+      fields
+    };
+    (e1, next_fs, seen.set(raw.name.raw, (idx, next_imp)))
+  },
+};
+
+/// Finalizes a lowered `struct`, checking duplicate fields, diamond equivalence, and caching [StructInfo].
+finish_struct_with_ty(
+  env: TypeEnv,
+  it: StringInterner,
+  plan: StructLowerPlan,
+  field_tys: [TypeId],
+  override_rec_ty: TypeId | #none,
+) -> (TypeEnv, TypeId) {
+  sname = interner_resolve_or_empty(it, plan.name);
+  built = loop i {
+    initial .e = env;
+    initial .fields: [StructFieldInfo] = [];
+    initial .seen: Map(int, (int, bool)) = Map();
+    while i < plan.raw_fields.len;
+    raw = plan.raw_fields[i]
+      else #outOfBounds -> RawStructField(
+        name: SymId(raw: 0),
+        ast_ty: -1,
+        is_local: false,
+        default_expr: #none,
+        span: plan.span,
+        alias_spans: [],
+        ty_span: #none,
+        from_import: false,
+      );
+    fty = field_tys[i] else #outOfBounds -> e.arena.never;
+    (e1, fs1, s1) = merge_lowered_field(e, it, sname, fields, seen, raw, fty);
+    e' = e1;
+    fields' = fs1;
+    seen' = s1;
+  };
+  e_rec = match override_rec_ty {
+    #none -> {
+      r = rec_open(built.e.arena, fields_to_rec_fields(built.fields, built.e.arena.never));
+      (built.e with { arena = r.arena }, r.id)
+    },
+    ov -> (built.e, ov),
+  };
+  (e_base, rec_ty) = e_rec;
+  info = StructInfo(
+    def_id: plan.def_id,
+    decl_id: plan.decl_id,
+    name: plan.name,
+    fields: built.fields,
+    record_ty: rec_ty,
+    span: plan.span,
+  );
+  e_fin = env_set_def_type(
+    e_base with {
+      struct_defs = e_base.struct_defs.set(plan.def_id.raw, info),
+      lowered_aliases = e_base.lowered_aliases.set(plan.def_id.raw, rec_ty),
+    },
+    plan.def_id,
+    rec_ty,
+  );
+  (e_fin, rec_ty)
+}
+
+/// Convenience wrapper for [finish_struct_with_ty] with non-recursive open record type.
+finish_struct_lowering(env: TypeEnv, it: StringInterner, plan: StructLowerPlan, field_tys: [TypeId]) -> (
+  TypeEnv,
+  TypeId,
+) = finish_struct_with_ty(env, it, plan, field_tys, #none);
+
+/// Iteratively lowers a registered `Decl::Struct` by [def_id] into its canonical record [TypeId].
+lower_struct_by_def(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  def_id: DefId,
+) -> (TypeEnv, TypeId | #none) = match env.struct_defs.get(def_id.raw) {
+  #notFound -> {
+    (e1, _, plan_opt) = collect_raw_fields(env, ast, resolved, it, struct_import_cache_new(), def_id);
+    match plan_opt {
+      #none -> (e1, #none),
+      plan -> {
+        low = loop i {
+          initial .e = e1;
+          initial .tys: [TypeId] = [];
+          while i < plan.raw_fields.len;
+          rf = plan.raw_fields[i]
+            else #outOfBounds -> RawStructField(
+              name: SymId(raw: 0),
+              ast_ty: -1,
+              is_local: false,
+              default_expr: #none,
+              span: plan.span,
+              alias_spans: [],
+              ty_span: #none,
+              from_import: false,
+            );
+          (en, ft) = lower_type(e, ast, resolved, it, rf.ast_ty);
+          e' = en;
+          tys' = tys.push(ft);
+        };
+        (e2, rty) = finish_struct_lowering(low.e, it, plan, low.tys);
+        (e2, rty)
+      },
+    }
+  },
+  info -> (env, info.record_ty),
+};
+
+/// Resolves a `Type.method(...)` receiver name against structs, type aliases, and built-in scalars.
+resolve_named_receiver_ty(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  receiver: SymId,
+) -> (TypeEnv, TypeId) = match env.struct_by_name.get(receiver.raw) {
+  #notFound -> match env.type_alias_by_name.get(receiver.raw) {
+    #notFound -> match interner_resolve(it, receiver) {
+      #none -> (env, env.arena.any),
+      nm -> match lower_builtin_type_name(env.arena, nm) {
+        #none -> (env, env.arena.any),
+        r -> (env with { arena = r.arena }, r.id),
+      },
+    },
+    alias_def -> match env.lowered_aliases.get(alias_def.raw) {
+      #notFound -> (env, env.arena.any),
+      cached -> (env, cached),
+    },
+  },
+  sdef -> {
+    (e1, ty_opt) = lower_struct_by_def(env, ast, resolved, it, sdef);
+    match ty_opt { #none -> (e1, e1.arena.any), ty -> (e1, ty) }
+  },
+};

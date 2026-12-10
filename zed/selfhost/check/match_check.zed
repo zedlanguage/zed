@@ -1,0 +1,359 @@
+//! Exhaustiveness, unreachable-arm, guard checking, and occurrence-narrowing driver for `match` expressions
+//! (`R2-02`).
+//!
+//! Mirrors: crates/zed-check/src/match_check.rs
+
+import check.match_bind.{bind_and_collect_or_sites};
+
+import check.match_or.{check_arm_or_sites, e_type_refusal};
+
+import check.match_pat.{lower_ast_pat};
+
+import check.match_repairs.{synthesize_non_exhaustive_repairs, synthesize_unreachable_arm_repairs};
+
+import check.match_sound.{check_arm_pat_soundness};
+
+import check.narrow.{narrow_condition};
+
+import check.narrow_core.{resolve_single_var};
+
+import check.s5b_core.diag_helpers.{e_non_exhaustive_match, e_type_mismatch, e_unreachable_arm};
+
+import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
+
+import check.s5b_core.env_tx.{
+  env_begin_tx,
+  env_clear_dead_branch,
+  env_mark_unreachable,
+  env_record_dead_branch,
+  env_rollback_branch_narrowings,
+  env_set_expr_type,
+  env_set_narrowed,
+};
+
+import check.s5b_core.types_base.{CheckMode};
+
+import check.tx.{TxMark};
+
+import diag.model.{DiagDoc, diag_error, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{RepairOption, repair_single};
+
+import ds.id.{int_to_str};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr_span, arena_pat};
+
+import syntax.ast.expr_ops.{MatchArm};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.error.{refusal_display};
+
+import types.print.{format_type};
+
+import types.union.pat.{PatArena, pat_arena_new};
+
+import types.union.tracker_state.{ArmCheckOutcome, MatchTracker};
+
+import types.union_tracker.{
+  tracker_check_arm,
+  tracker_empty,
+  tracker_is_exhaustive,
+  tracker_missing_witnesses,
+  tracker_new,
+  tracker_snapshot,
+};
+
+import types.union.witness_data.{witness_leaf};
+
+import types.union_witness.{format_witness};
+
+/// Persistent iterative state for checking a single `Expr::Match`.
+struct MatchCheckState {
+  id: ExprId,
+  scrutinee_expr: ExprId,
+  scrutinee_ty: TypeId,
+  scrutinee_var: DefId | #none,
+  arms: [MatchArm],
+  idx: int,
+  arm_tys: [TypeId],
+  reachable_arms: [ExprId],
+  mode: CheckMode,
+  pats: PatArena,
+  tracker: MatchTracker,
+  current_arm_reachable: bool,
+}
+
+/// Checks whether AST pattern [root] contains any `Pat::Or` sub-pattern.
+local pat_has_or(ast: AstArena, root: PatId) -> bool {
+  empty_pids: [PatId] = [];
+  loop {
+    initial .stack: [PatId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, pid) = stack.pop() else #empty -> (empty_pids, -1);
+    match arena_pat(ast, pid) {
+      #or(_) -> {
+        stack' = rest;
+        found' = true;
+      },
+      #tuple(items) -> {
+        stack' = rest.concat(items);
+      },
+      #atom(pa) -> {
+        s1 = rest.concat(pa.ordered);
+        s2 = loop i {
+          initial .s = s1;
+          while i < pa.fields.len;
+          f = pa.fields[i] else #outOfBounds -> dummy_pf();
+          s' = match f.pat { #none -> s, sub -> s.push(sub) };
+        }.s;
+        stack' = s2;
+      },
+      #record(fields) -> {
+        s2 = loop i {
+          initial .s = rest;
+          while i < fields.len;
+          f = fields[i] else #outOfBounds -> dummy_pf();
+          s' = match f.pat { #none -> s, sub -> s.push(sub) };
+        }.s;
+        stack' = s2;
+      },
+      #ctor(pc) -> {
+        s2 = loop i {
+          initial .s = rest;
+          while i < pc.fields.len;
+          f = pc.fields[i] else #outOfBounds -> dummy_pf();
+          s' = match f.pat { #none -> s, sub -> s.push(sub) };
+        }.s;
+        stack' = s2;
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.found
+}
+
+/// Synthetic fallback [PatField] for unreachable bounds guards.
+local dummy_pf() -> PatField = PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+
+/// Initializes [MatchCheckState] after the scrutinee expression has been typed.
+start_match(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  id: ExprId,
+  scrutinee_expr: ExprId,
+  scrutinee_ty: TypeId,
+  arms: [MatchArm],
+  mode: CheckMode,
+) -> (TypeEnv, MatchCheckState) {
+  sp = match arena_expr_span(ast, id) { #none -> span_synthetic(), s -> s };
+  (e1, tr) = match tracker_new(env.arena, scrutinee_ty.raw) {
+    #ok(t) -> (env, t),
+    #refusal(r) -> (
+      env_push_diag(env, diag_error(e_type_refusal(), sp, refusal_display(r))),
+      tracker_empty(env.arena),
+    ),
+  };
+  svar = resolve_single_var(ast, resolved, scrutinee_expr);
+  st = MatchCheckState(
+    id:,
+    scrutinee_expr:,
+    scrutinee_ty:,
+    scrutinee_var: svar,
+    arms:,
+    idx: 0,
+    arm_tys: [],
+    reachable_arms: [],
+    mode:,
+    pats: pat_arena_new(),
+    tracker: tr,
+    current_arm_reachable: true,
+  );
+  (e1, st)
+}
+
+/// Attaches a list of [RepairOption] entries onto a diagnostic.
+local attach_repairs(doc: DiagDoc, reps: [RepairOption], sp: Span) -> DiagDoc = loop i {
+  initial .cur = doc;
+  while i < reps.len;
+  r = reps[i] else #outOfBounds -> repair_single(sp, "", "");
+  cur' = diag_with_repair(cur, r);
+}.cur;
+
+/// Emits unreachable-arm diagnostic and syncs dead-branch table entries for [arm].
+local sync_arm_dead_state(
+  env: TypeEnv,
+  source: Utf8String | #none,
+  st: MatchCheckState,
+  arm: MatchArm,
+  outcome: ArmCheckOutcome,
+) -> TypeEnv {
+  if !outcome.reachable {
+    d0 = diag_error(e_unreachable_arm(), arm.span, "unreachable match arm");
+    d1 = loop ci {
+      initial .doc = d0;
+      while ci < outcome.covering_arms.len;
+      c_idx = outcome.covering_arms[ci] else #outOfBounds -> 0;
+      c_arm = st.arms[c_idx] else #outOfBounds -> arm;
+      doc' = diag_with_secondary_label(doc, c_arm.span, "covered by arm #" ++ int_to_str(c_idx + 1));
+    }.doc;
+    reps = synthesize_unreachable_arm_repairs(source, arm.span);
+    e1 = env_push_diag(env, attach_repairs(d1, reps, arm.span));
+    e2 = env_record_dead_branch(e1, arm.body, #unreachableArm, st.scrutinee_expr);
+    match arm.guard { #none -> e2, g -> env_record_dead_branch(e2, g, #unreachableArm, st.scrutinee_expr) }
+  } else if !env.unreachable {
+    e1 = env_clear_dead_branch(env, arm.body);
+    match arm.guard { #none -> e1, g -> env_clear_dead_branch(e1, g) }
+  } else { env }
+}
+
+/// Prepares the next arm of [st]: pattern lowering, soundness, reachability, narrowing, and binders.
+prepare_match_arm(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  source: Utf8String | #none,
+  st: MatchCheckState,
+) -> (TypeEnv, MatchCheckState, TxMark) {
+  arm = st.arms[st.idx]
+    else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+  (e0, snap_opt) = if pat_has_or(ast, arm.pat) {
+    so = tracker_snapshot(st.tracker, env.arena);
+    (env with { arena = so.arena }, so.snapshot)
+  } else { (env, #none) };
+  (e1, pats1, lowered) = lower_ast_pat(e0, ast, resolved, it, st.pats, arm.pat);
+  e2 = check_arm_pat_soundness(e1, ast, it, st.tracker, pats1, lowered, arm.pat);
+  has_guard = match arm.guard { #none -> false, _ -> true };
+  (e3, tr1, outcome) = match tracker_check_arm(st.tracker, e2.arena, pats1, st.idx, lowered.root, has_guard) {
+    #ok(out) -> (e2 with { arena = out.arena }, out.tracker, out.outcome),
+    #refusal(r) -> (
+      env_push_diag(e2, diag_error(e_type_refusal(), arm.span, refusal_display(r))),
+      st.tracker,
+      ArmCheckOutcome(matched_ty: st.scrutinee_ty.raw, reachable: true, covering_arms: []),
+    ),
+  };
+  e4 = sync_arm_dead_state(e3, source, st, arm, outcome);
+  (e5, mark) = env_begin_tx(e4);
+  e6 = if !outcome.reachable then env_mark_unreachable(e5) else e5;
+  bind_ty = if outcome.reachable then TypeId(raw: outcome.matched_ty) else st.scrutinee_ty;
+  e7 = if outcome.reachable {
+    match st.scrutinee_var { #none -> e6, v -> env_set_narrowed(e6, v, TypeId(raw: outcome.matched_ty)) }
+  } else { e6 };
+  (e8, or_sites) = bind_and_collect_or_sites(e7, ast, resolved, it, pats1, lowered, arm.pat, bind_ty);
+  e9 = if outcome.reachable {
+    match snap_opt {
+      #none -> e8,
+      snap -> check_arm_or_sites(e8, ast, it, source, pats1, snap, lowered, arm, or_sites),
+    }
+  } else { e8 };
+  st1 = st with { pats = pats1, tracker = tr1, current_arm_reachable = outcome.reachable };
+  (e9, st1, mark)
+}
+
+/// Validates a `where` guard type and narrows bindings using the guard condition.
+check_match_guard(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  guard_expr: ExprId,
+  guard_ty: TypeId,
+  arm_body: ExprId,
+) -> TypeEnv {
+  sp = match arena_expr_span(ast, guard_expr) { #none -> span_synthetic(), s -> s };
+  if !env_is_subtype(env, guard_ty, env.arena.bool_ty) {
+    msg = "match guard must have type `bool`, found `" ++ format_type(env.arena, it, guard_ty.raw) ++ "`";
+    env_push_diag(env, diag_error(e_type_mismatch(), sp, msg))
+  } else {
+    prev_unreach = env.unreachable;
+    e1 = narrow_condition(env, ast, resolved, it, guard_expr, true);
+    pg = without_atoms(e1.arena, guard_ty);
+    ag = extract_atoms(pg.arena, guard_ty);
+    e2 = e1 with { arena = ag.arena };
+    if !prev_unreach && e2.unreachable && type_id_eq(ag.id, e2.arena.never) {
+      env_record_dead_branch(e2, arm_body, #narrowedBottom, guard_expr)
+    } else if !e2.unreachable && type_id_eq(pg.id, e2.arena.bool_true) {
+      env_clear_dead_branch(e2, arm_body)
+    } else { e2 }
+  }
+}
+
+/// Records a completed arm body type [arm_ty], rolls back branch narrowings, and advances `st.idx`.
+complete_match_arm(env: TypeEnv, st: MatchCheckState, mark: TxMark, arm_ty: TypeId) -> (
+  TypeEnv,
+  MatchCheckState,
+) {
+  arm = st.arms[st.idx]
+    else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+  e1 = env_rollback_branch_narrowings(env, mark);
+  next_tys = if st.current_arm_reachable then st.arm_tys.push(arm_ty) else st.arm_tys;
+  next_reach = if st.current_arm_reachable then st.reachable_arms.push(arm.body) else st.reachable_arms;
+  (e1, st with { idx = st.idx + 1, arm_tys = next_tys, reachable_arms = next_reach })
+}
+
+/// Finalizes exhaustiveness checking, synthesizes missing-case witness repairs, and unions arm types.
+finish_match(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  source: Utf8String | #none,
+  st: MatchCheckState,
+) -> (TypeEnv, TypeId) {
+  sp = match arena_expr_span(ast, st.id) { #none -> span_synthetic(), s -> s };
+  e1 = match tracker_is_exhaustive(st.tracker, env.arena) {
+    #ok(true) -> env,
+    #refusal(r) -> env_push_diag(env, diag_error(e_type_refusal(), sp, refusal_display(r))),
+    #ok(false) -> {
+      (e_w, wits) = match tracker_missing_witnesses(st.tracker, env.arena, it, 4) {
+        #refusal(r) -> {
+          empty_ws: [Utf8String] = [];
+          (env_push_diag(env, diag_error(e_type_refusal(), sp, refusal_display(r))), empty_ws)
+        },
+        #ok(wo) -> {
+          ws = loop i {
+            initial .out: [Utf8String] = [];
+            while i < wo.witnesses.len;
+            w = wo.witnesses[i] else #outOfBounds -> witness_leaf(#unit);
+            out' = out.push(format_witness(wo.arena, it, w));
+          }.out;
+          (env with { arena = wo.arena }, ws)
+        },
+      };
+      exp_ty = match st.mode { #check(t) -> t, #synth -> e_w.arena.any };
+      reps = synthesize_non_exhaustive_repairs(e_w.arena, source, sp, st.arms, wits, exp_ty);
+      wit_str = loop i {
+        initial .s = "";
+        while i < wits.len;
+        w = wits[i] else #outOfBounds -> "_";
+        s' = if i == 0 then "`" ++ w ++ "`" else s ++ ", `" ++ w ++ "`";
+      }.s;
+      msg = if wit_str.byte_len > 0 { "non-exhaustive match: missing cases " ++ wit_str } else {
+        "non-exhaustive match"
+      };
+      env_push_diag(e_w, attach_repairs(diag_error(e_non_exhaustive_match(), sp, msg), reps, sp))
+    },
+  };
+  u = ty_union(e1.arena, st.arm_tys);
+  e2 = env_set_expr_type(e1 with { arena = u.arena }, st.id, u.id);
+  (e2, u.id)
+}

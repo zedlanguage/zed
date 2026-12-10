@@ -1,0 +1,370 @@
+//! Iterative narrowed pattern binder typing and `L2.7b` or-pattern binder consistency checking (`R2-02`).
+//!
+//! Mirrors: crates/zed-check/src/match_bind.rs
+
+import check.match_or.{OrSiteInfo, pat_has_binders};
+
+import check.match_pat.{LoweredArmPat};
+
+import check.narrow_core.{lower_is_test_type};
+
+import check.s5b_core.env.{TypeEnv, env_push_diag};
+
+import check.s5b_core.env_tx.{env_set_def_type, env_set_scope_sym};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_pat, arena_pat_span};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena_node.{TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.union.{narrow_union_type};
+
+import types.union.pat.{PatArena, pat_types};
+
+import types.union_project.{project_atom_payload, project_record_field, project_tuple_elem};
+
+/// Diagnostic code for inconsistent binder sets across `Pat::Or` alternatives.
+e_or_pat_binding_mismatch() -> Utf8String = "E_OR_PAT_BINDING_MISMATCH";
+
+/// Single accumulated binder entry `(def_id, collected_types)` in one pattern scope.
+local struct BindEntry { def_opt: DefId | #none, tys: [TypeId] }
+
+/// Scope map mapping interned symbol raw ID -> [BindEntry].
+local type BindMap = Map(int, BindEntry);
+
+/// Iterative worklist frame for [bind_and_collect_or_sites].
+local type BindStep = #bsVisit(PatId, TypeId, bool)
+  | #bsStartOrAlt(PatId, TypeId, int, bool)
+  | #bsFinishOr(OrSiteInfo, int);
+
+/// Records `(sym, def_opt, ty)` into binder scope map [m].
+local record_binding(m: BindMap, sym: SymId, def_opt: DefId | #none, ty: TypeId) -> BindMap = match m.get(
+  sym.raw,
+) {
+  #notFound -> m.set(sym.raw, BindEntry(def_opt:, tys: [ty])),
+  prev -> {
+    next_def = match prev.def_opt { #none -> def_opt, d -> d };
+    m.set(sym.raw, BindEntry(def_opt: next_def, tys: prev.tys.push(ty)))
+  },
+};
+
+/// Resolves a pattern node's single `DefId` binding from [resolved].
+local pat_def_id(resolved: ResolvedUnit, pid: PatId) -> DefId | #none = match resolved.tables.pat_res.get(
+  pid,
+) {
+  #notFound -> #none,
+  res -> match res { #resSingle(d) -> d, _ -> #none },
+};
+
+/// Replaces the top element of [scopes] cleanly with `RC=1` in-place reuse.
+local set_top_scope(scopes: [BindMap], top: BindMap) -> [BindMap] {
+  if scopes.len == 0 { [top] } else {
+    idx = scopes.len - 1;
+    scopes.set(idx, top) else #outOfBounds -> []
+  }
+}
+
+/// Checks binder name consistency across `Pat::Or` alternatives and merges into parent scope.
+local merge_or_bindings(
+  env: TypeEnv,
+  it: StringInterner,
+  span: Span,
+  alt_maps: [BindMap],
+  scopes: [BindMap],
+) -> (TypeEnv, [BindMap], bool) {
+  if alt_maps.len == 0 { (env, scopes, false) } else {
+    all_keys = loop ai {
+      initial .ks: Set(int) = Set();
+      initial .ordered: [int] = [];
+      while ai < alt_maps.len;
+      m = alt_maps[ai] else #outOfBounds -> Map();
+      mks = m.keys();
+      inner = loop ki {
+        initial .ks_i = ks;
+        initial .ord_i = ordered;
+        while ki < mks.len;
+        k = mks[ki] else #outOfBounds -> 0;
+        if !ks_i.contains(k) {
+          ks_i' = ks_i.insert(k);
+          ord_i' = ord_i.push(k);
+        };
+      };
+      ks' = inner.ks_i;
+      ordered' = inner.ord_i;
+    }.ordered;
+    if all_keys.len == 0 { (env, scopes, false) } else {
+      parent0 = if scopes.len > 0 then (scopes[scopes.len - 1] else #outOfBounds -> Map()) else Map();
+      res = loop ki {
+        initial .e = env;
+        initial .par = parent0;
+        while ki < all_keys.len;
+        k = all_keys[ki] else #outOfBounds -> 0;
+        chk = loop ai {
+          initial .missing = false;
+          initial .def_opt: DefId | #none = #none;
+          initial .tys: [TypeId] = [];
+          while ai < alt_maps.len;
+          m = alt_maps[ai] else #outOfBounds -> Map();
+          match m.get(k) {
+            #notFound -> {
+              missing' = true;
+            },
+            ent -> {
+              if match def_opt { #none -> true, _ -> false } {
+                def_opt' = ent.def_opt;
+              };
+              tys' = tys.concat(ent.tys);
+            },
+          };
+        };
+        e1 = if chk.missing {
+          nm = interner_resolve_or_empty(it, SymId(raw: k));
+          msg = "or-pattern alternatives must bind identical names (`" ++ nm ++ "` missing)";
+          env_push_diag(e, diag_error(e_or_pat_binding_mismatch(), span, msg))
+        } else { e };
+        if chk.tys.len > 0 {
+          u = ty_union(e1.arena, chk.tys);
+          e' = e1 with { arena = u.arena };
+          par' = record_binding(par, SymId(raw: k), chk.def_opt, u.id);
+        } else {
+          e' = e1;
+        };
+      };
+      (res.e, set_top_scope(scopes, res.par), true)
+    }
+  }
+}
+
+/// Binds fields of a record, constructor, or named-field atom pattern into [cur_scope] and [work].
+local bind_fields_in_pat(
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  fields: [PatField],
+  ty: TypeId,
+  cur_scope: BindMap,
+  work: [BindStep],
+) -> (TypeEnv, BindMap, [BindStep]) {
+  st = loop {
+    initial i = fields.len - 1;
+    initial .ar = env.arena;
+    initial .sc = cur_scope;
+    initial .w = work;
+    while i >= 0;
+    f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+    pf = project_record_field(ar, ty.raw, f.name.raw);
+    ar' = pf.arena;
+    fty = TypeId(raw: pf.id);
+    match f.pat {
+      #none -> {
+        def_opt = env.binder_defs.get((f.name.raw, f.span.start.raw, f.span.end.raw)) else #notFound -> #none;
+        sc' = record_binding(sc, f.name, def_opt, fty);
+      },
+      sub -> {
+        w' = w.push(#bsVisit(sub, fty, false));
+      },
+    };
+    i' = i - 1;
+  };
+  _ = resolved;
+  (env with { arena = st.ar }, st.sc, st.w)
+}
+
+/// Binds payload sub-patterns of an `#atom` pattern.
+local bind_atom_in_pat(
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  name: SymId,
+  fields: [PatField],
+  ordered: [PatId],
+  ty: TypeId,
+  cur_scope: BindMap,
+  scopes: [BindMap],
+  work: [BindStep],
+) -> (TypeEnv, [BindMap], [BindStep]) {
+  pp = project_atom_payload(env.arena, ty.raw, name.raw);
+  e1 = env with { arena = pp.arena };
+  pay_ty = TypeId(raw: pp.id);
+  if fields.len > 0 {
+    (e2, sc1, w1) = bind_fields_in_pat(e1, resolved, fields, pay_ty, cur_scope, work);
+    (e2, set_top_scope(scopes, sc1), w1)
+  } else if ordered.len == 1 {
+    (e1, scopes, work.push(#bsVisit(ordered[0] else #outOfBounds -> -1, pay_ty, false)))
+  } else if ordered.len > 1 {
+    st = loop {
+      initial i = ordered.len - 1;
+      initial .ar = e1.arena;
+      initial .w = work;
+      while i >= 0;
+      sub = ordered[i] else #outOfBounds -> -1;
+      pe = project_tuple_elem(ar, pay_ty.raw, ordered.len, i);
+      ar' = pe.arena;
+      w' = w.push(#bsVisit(sub, TypeId(raw: pe.id), false));
+      i' = i - 1;
+    };
+    (e1 with { arena = st.ar }, scopes, st.w)
+  } else { (e1, scopes, work) }
+}
+
+/// Visits one pattern node [pid] at narrowed type [ty] during iterative binder collection.
+local visit_bind_pat(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  lowered: LoweredArmPat,
+  pid: PatId,
+  ty: TypeId,
+  in_top_or_chain: bool,
+  scopes: [BindMap],
+  work: [BindStep],
+) -> (TypeEnv, [BindMap], [BindStep]) {
+  cur_scope = if scopes.len > 0 then (scopes[scopes.len - 1] else #outOfBounds -> Map()) else Map();
+  match arena_pat(ast, pid) {
+    #name(sym) -> {
+      sc1 = record_binding(cur_scope, sym, pat_def_id(resolved, pid), ty);
+      (env, set_top_scope(scopes, sc1), work)
+    },
+    #is(pis) -> match pis.binder {
+      #none -> (env, scopes, work),
+      sym -> {
+        (e1, test_ty) = lower_is_test_type(env, ast, resolved, it, pis.ty);
+        (e2, narrowed) = match narrow_union_type(e1.arena, ty.raw, test_ty.raw) {
+          #refusal(_) -> (e1, test_ty),
+          nr -> (e1 with { arena = nr.arena }, TypeId(raw: nr.id)),
+        };
+        sc1 = record_binding(cur_scope, sym, pat_def_id(resolved, pid), narrowed);
+        (e2, set_top_scope(scopes, sc1), work)
+      },
+    },
+    #tuple(items) -> {
+      st = loop {
+        initial i = items.len - 1;
+        initial .ar = env.arena;
+        initial .w = work;
+        while i >= 0;
+        sub = items[i] else #outOfBounds -> -1;
+        pe = project_tuple_elem(ar, ty.raw, items.len, i);
+        ar' = pe.arena;
+        w' = w.push(#bsVisit(sub, TypeId(raw: pe.id), false));
+        i' = i - 1;
+      };
+      (env with { arena = st.ar }, scopes, st.w)
+    },
+    #atom(pa) -> bind_atom_in_pat(env, resolved, pa.name, pa.fields, pa.ordered, ty, cur_scope, scopes, work),
+    #record(fields) -> {
+      (e1, sc1, w1) = bind_fields_in_pat(env, resolved, fields, ty, cur_scope, work);
+      (e1, set_top_scope(scopes, sc1), w1)
+    },
+    #ctor(pc) -> {
+      (e1, sc1, w1) = bind_fields_in_pat(env, resolved, pc.fields, ty, cur_scope, work);
+      (e1, set_top_scope(scopes, sc1), w1)
+    },
+    #or(alts) -> {
+      sp = match arena_pat_span(ast, pid) { #none -> span_synthetic(), s -> s };
+      pidx = lowered.ast_to_pat.get(pid) else #notFound -> 0;
+      info = OrSiteInfo(
+        ast_pat: pid,
+        pat_idx: pidx,
+        span: sp,
+        local_ctx_ty: ty,
+        binds_names: false,
+        is_top_or_chain: in_top_or_chain,
+      );
+      w0 = work.push(#bsFinishOr(info, alts.len));
+      w1 = loop {
+        initial i = alts.len - 1;
+        initial .w = w0;
+        while i >= 0;
+        alt_pid = alts[i] else #outOfBounds -> -1;
+        alt_pidx = lowered.ast_to_pat.get(alt_pid) else #notFound -> 0;
+        w' = w.push(#bsStartOrAlt(alt_pid, ty, alt_pidx, in_top_or_chain));
+        i' = i - 1;
+      }.w;
+      (env, scopes, w1)
+    },
+    _ -> (env, scopes, work),
+  }
+}
+
+/// Iteratively binds every pattern variable in [root_pid] and collects all [OrSiteInfo] nodes.
+bind_and_collect_or_sites(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  pat_arena: PatArena,
+  lowered: LoweredArmPat,
+  root_pid: PatId,
+  root_ty: TypeId,
+) -> (TypeEnv, [OrSiteInfo]) {
+  empty_work: [BindStep] = [];
+  st = loop {
+    initial .e = env;
+    initial .scopes: [BindMap] = [Map()];
+    initial .or_sites: [OrSiteInfo] = [];
+    initial .work: [BindStep] = [#bsVisit(root_pid, root_ty, true)];
+    while work.len > 0;
+    (w_rest, step) = work.pop() else #empty -> (empty_work, #bsVisit(-1, e.arena.never, false));
+    match step {
+      #bsVisit(pid, ty, top_or) -> {
+        (e1, sc1, w1) = visit_bind_pat(e, ast, resolved, it, lowered, pid, ty, top_or, scopes, w_rest);
+        e' = e1;
+        scopes' = sc1;
+        work' = w1;
+      },
+      #bsStartOrAlt(alt_pid, parent_ty, alt_pidx, top_or) -> {
+        is_nested_or = top_or && match arena_pat(ast, alt_pid) { #or(_) -> true, _ -> false };
+        (e1, alt_ty) = if !is_nested_or && pat_has_binders(ast, alt_pid, true) {
+          pt = pat_types(pat_arena, e.arena, alt_pidx);
+          match narrow_union_type(pt.arena, parent_ty.raw, pt.accept) {
+            #refusal(_) -> (e with { arena = pt.arena }, parent_ty),
+            nr -> (e with { arena = nr.arena }, TypeId(raw: nr.id)),
+          }
+        } else { (e, parent_ty) };
+        e' = e1;
+        scopes' = scopes.push(Map());
+        work' = w_rest.push(#bsVisit(alt_pid, alt_ty, top_or));
+      },
+      #bsFinishOr(info, alts_len) -> {
+        start = if scopes.len > alts_len then scopes.len - alts_len else 0;
+        alt_maps = scopes.slice(start, scopes.len);
+        (e1, sc1, has_b) = merge_or_bindings(e, it, info.span, alt_maps, scopes.slice(0, start));
+        e' = e1;
+        scopes' = sc1;
+        or_sites' = or_sites.push(info with { binds_names = has_b });
+        work' = w_rest;
+      },
+    };
+  };
+  root_map = if st.scopes.len > 0 then (st.scopes[st.scopes.len - 1] else #outOfBounds -> Map()) else Map();
+  rks = root_map.keys();
+  e_fin = loop i {
+    initial .e = st.e;
+    while i < rks.len;
+    k = rks[i] else #outOfBounds -> 0;
+    ent = root_map.get(k) else #notFound -> BindEntry(def_opt: #none, tys: []);
+    has_def = match ent.def_opt { #none -> false, _ -> true };
+    if has_def {
+      def_id = match ent.def_opt { #none -> DefId(raw: 0), d -> d };
+      u = ty_union(e.arena, ent.tys);
+      e1 = env_set_def_type(e with { arena = u.arena }, def_id, u.id);
+      e' = env_set_scope_sym(e1, SymId(raw: k), def_id);
+    };
+  }.e;
+  (e_fin, st.or_sites)
+}

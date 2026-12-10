@@ -1,0 +1,474 @@
+//! Iterative AST `Type` -> `TypeId` lowering and fixed-width integer/float range refinements (`u8`..`u64`,
+//! `i8`..`i64`, `int[0..=255]`, `f64[0.0..=1.0]`).
+//!
+//! Mirrors: crates/zed-check/src/ty_lower.rs
+
+import check.lit.{lower_bounded_arrow, lower_builtin_type_name, parse_float_singleton, parse_int_lexeme};
+
+import check.lit.range.{RangeSpec, lower_range_refinement};
+
+import check.prelude_seed.{lower_prelude_named_type};
+
+import check.s5b_core.env.{TypeEnv, env_push_diag};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_def};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_ty, arena_type_span};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.side.{arena_arrow_domain_upper};
+
+import syntax.ast.ty_pat.{ArrowParam, Type, TypeArg, TypeField};
+
+import types.arena_ctors.{
+  arena_array,
+  arena_atom,
+  arena_atom_payload,
+  arena_func,
+  arena_int_singleton,
+  arena_map,
+  arena_morphism,
+  arena_range,
+  arena_set,
+  arena_tuple,
+};
+
+import types.arena_node.{RecordField, TypeId, arena_bool_lit};
+
+import types.arena_ops.{ty_diff, ty_inter, ty_neg, ty_union};
+
+import types.record.{rec_open};
+
+/// Diagnostic code for unknown or cyclic type names.
+e_unknown_type() -> Utf8String = "E_UNKNOWN_TYPE";
+
+/// Worklist step for iterative [lower_type].
+local type LowerStep = #lsEnter(int)
+  | #lsFinishAlias(DefId)
+  | #lsFinishRecord([SymId])
+  | #lsFinishAtomApply(SymId, int)
+  | #lsFinishArray
+  | #lsFinishSet
+  | #lsFinishMap
+  | #lsFinishRangeType
+  | #lsFinishTuple(int)
+  | #lsFinishNot
+  | #lsFinishAnd(int)
+  | #lsFinishOr(int)
+  | #lsFinishDiff
+  | #lsFinishArrow(int, bool)
+  | #lsFinishBoundedArrow(Span)
+  | #lsFinishRange(ExprId | #none, RangeKind, ExprId | #none, Span);
+
+/// State carried by iterative type lowering.
+local struct LowerState { env: TypeEnv, active_aliases: Set(int), work: [LowerStep], out: [TypeId] }
+
+/// Checks whether AST type [tid] resolves to a non-prelude user type definition.
+local is_user_type_def(resolved: ResolvedUnit, tid: int) -> bool = match resolved.tables.type_res.get(tid) {
+  #notFound -> false,
+  res -> match res {
+    #resSingle(def_id) -> match resolved_unit_def(resolved, def_id) {
+      #none -> false,
+      info -> match info.kind { #dkPrelude(_) -> false, _ -> true },
+    },
+    _ -> false,
+  },
+};
+
+/// Pushes an `E_UNKNOWN_TYPE` diagnostic and emits `never`.
+local fail_unknown(st: LowerState, span: Span, msg: Utf8String) -> LowerState = st with {
+  env = env_push_diag(st.env, diag_error(e_unknown_type(), span, msg)),
+  out = st.out.push(st.env.arena.never),
+};
+
+/// Joins a symbol path with `.` for error messages.
+local join_path(it: StringInterner, path: [SymId]) -> Utf8String = loop i {
+  initial .s = "";
+  while i < path.len;
+  seg = match interner_resolve(it, path[i] else #outOfBounds -> SymId(raw: 0)) { #none -> "?", x -> x };
+  s' = if i == 0 then seg else s ++ "." ++ seg;
+}.s;
+
+/// Resolves and lowers a named AST type path (`int`, `u8`, alias, struct, or type parameter).
+local lower_named(
+  st: LowerState,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  subst: Map(int, TypeId),
+  tid: int,
+  path: [SymId],
+  span: Span,
+) -> LowerState {
+  def_hit: DefId | #none = match resolved.tables.type_res.get(tid) {
+    #notFound -> #none,
+    res -> match res { #resSingle(d) -> d, _ -> #none },
+  };
+  handled: LowerState | #none = match def_hit {
+    #none -> #none,
+    def_id -> match subst.get(def_id.raw) {
+      #notFound -> {
+        is_tp = match resolved_unit_def(resolved, def_id) {
+          #none -> false,
+          info -> match info.kind { #dkTypeParam -> true, _ -> false },
+        };
+        if is_tp { st with { out = st.out.push(st.env.arena.any) } } else {
+          match st.env.lowered_aliases.get(def_id.raw) {
+            #notFound -> match st.env.type_aliases.get(def_id.raw) {
+              #notFound -> match st.env.struct_defs.get(def_id.raw) {
+                #notFound -> if st.active_aliases.contains(def_id.raw)
+                  && st.env.struct_ast_decls.contains(def_id.raw) {
+                  fail_unknown(st, span, "cyclic struct type definition")
+                } else { #none },
+                sinfo -> st with { out = st.out.push(sinfo.record_ty) },
+              },
+              alias_ast -> if st.active_aliases.contains(def_id.raw) {
+                fail_unknown(st, span, "cyclic type alias definition")
+              } else {
+                st with {
+                  active_aliases = st.active_aliases.insert(def_id.raw),
+                  work = st.work.push(#lsFinishAlias(def_id)).push(#lsEnter(alias_ast)),
+                }
+              },
+            },
+            cached -> st with { out = st.out.push(cached) },
+          }
+        }
+      },
+      mapped -> st with { out = st.out.push(mapped) },
+    },
+  };
+  match handled {
+    #none -> if path.len == 1 {
+      nm = match interner_resolve(it, path[0] else #outOfBounds -> SymId(raw: 0)) { #none -> "", s -> s };
+      match lower_builtin_type_name(st.env.arena, nm) {
+        #none -> match lower_prelude_named_type(st.env, nm, is_user_type_def(resolved, tid)) {
+          #none -> fail_unknown(st, span, "unknown type `" ++ join_path(it, path) ++ "`"),
+          pty -> st with { out = st.out.push(pty) },
+        },
+        r -> st with { env = st.env with { arena = r.arena }, out = st.out.push(r.id) },
+      }
+    } else { fail_unknown(st, span, "unknown type `" ++ join_path(it, path) ++ "`") },
+    done -> done,
+  }
+}
+
+/// Pushes child AST type IDs onto `work` in reverse order.
+local push_enter_rev(work: [LowerStep], ids: [int]) -> [LowerStep] = loop {
+  initial i = ids.len - 1;
+  initial .w = work;
+  while i >= 0;
+  w' = w.push(#lsEnter(ids[i] else #outOfBounds -> -1));
+  i' = i - 1;
+}.w;
+
+/// Enters compound AST type variants (`atomApply`, `range`, `array`, `tuple`, `and`, `or`, `diff`, `arrow`).
+local enter_compound_type(
+  st: LowerState,
+  ast: AstArena,
+  tid: int,
+  ty: Type,
+  span: Span,
+) -> LowerState = match ty {
+  #atomApply(aa) -> {
+    arg_tys = loop i {
+      initial .ts: [int] = [];
+      while i < aa.args.len;
+      a = aa.args[i] else #outOfBounds -> TypeArg(name: #none, ty: -1);
+      ts' = ts.push(a.ty);
+    }.ts;
+    st with { work = push_enter_rev(st.work.push(#lsFinishAtomApply(aa.name, aa.args.len)), arg_tys) }
+  },
+  #range(rg) -> st with {
+    work = st.work.push(#lsFinishRange(rg.low, rg.kind, rg.high, span)).push(#lsEnter(rg.base)),
+  },
+  #array(inner) -> st with { work = st.work.push(#lsFinishArray).push(#lsEnter(inner)) },
+  #not(inner) -> st with { work = st.work.push(#lsFinishNot).push(#lsEnter(inner)) },
+  #tuple(items) -> st with { work = push_enter_rev(st.work.push(#lsFinishTuple(items.len)), items) },
+  #and(items) -> st with { work = push_enter_rev(st.work.push(#lsFinishAnd(items.len)), items) },
+  #or(items) -> st with { work = push_enter_rev(st.work.push(#lsFinishOr(items.len)), items) },
+  #diff(df) -> st with {
+    work = st.work.push(#lsFinishDiff).push(#lsEnter(df.without_ty)).push(#lsEnter(df.base)),
+  },
+  #arrow(ar) -> match arena_arrow_domain_upper(ast, tid) {
+    #none -> {
+      p_tys = loop i {
+        initial .ts: [int] = [];
+        while i < ar.params.len;
+        p = ar.params[i] else #outOfBounds -> ArrowParam(name: #none, ty: -1);
+        ts' = ts.push(p.ty);
+      }.ts;
+      w0 = st.work.push(#lsFinishArrow(ar.params.len, ar.partial)).push(#lsEnter(ar.ret));
+      st with { work = push_enter_rev(w0, p_tys) }
+    },
+    upper -> if ar.params.len == 1 {
+      p0 = ar.params[0] else #outOfBounds -> ArrowParam(name: #none, ty: -1);
+      w0 = st.work
+        .push(#lsFinishBoundedArrow(span))
+        .push(#lsEnter(ar.ret))
+        .push(#lsEnter(upper))
+        .push(#lsEnter(p0.ty));
+      st with { work = w0 }
+    } else {
+      p_tys = loop i {
+        initial .ts: [int] = [];
+        while i < ar.params.len;
+        p = ar.params[i] else #outOfBounds -> ArrowParam(name: #none, ty: -1);
+        ts' = ts.push(p.ty);
+      }.ts;
+      w0 = st.work.push(#lsFinishArrow(ar.params.len, ar.partial)).push(#lsEnter(ar.ret));
+      st with { work = push_enter_rev(w0, p_tys) }
+    },
+  },
+  _ -> st with { out = st.out.push(st.env.arena.never) },
+};
+
+/// Dispatches built-in generic type applications (`Set`, `Range`, `Vec`, `Map`, `Fixed`, `Quant`).
+local enter_apply_type(
+  st: LowerState,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  subst: Map(int, TypeId),
+  tid: int,
+  path: [SymId],
+  args: [TypeArg],
+  span: Span,
+) -> LowerState {
+  head = if path.len == 1 && !is_user_type_def(resolved, tid) {
+    interner_resolve(it, path[0] else #outOfBounds -> SymId(raw: 0))
+  } else { #none };
+  match head {
+    #none -> lower_named(st, resolved, it, subst, tid, path, span),
+    h -> if (h == "Set" || h == "Range" || h == "Vec") && args.len == 1 {
+      a0 = args[0] else #outOfBounds -> TypeArg(name: #none, ty: -1);
+      fin: LowerStep = if h == "Set" { #lsFinishSet } else if h == "Range" { #lsFinishRangeType } else {
+        #lsFinishArray
+      };
+      st with { work = st.work.push(fin).push(#lsEnter(a0.ty)) }
+    } else if h == "Map" && args.len == 2 {
+      k = args[0] else #outOfBounds -> TypeArg(name: #none, ty: -1);
+      v = args[1] else #outOfBounds -> TypeArg(name: #none, ty: -1);
+      st with { work = st.work.push(#lsFinishMap).push(#lsEnter(v.ty)).push(#lsEnter(k.ty)) }
+    } else if h == "Fixed" || h == "UFixed" { st with { out = st.out.push(st.env.arena.rat_ty) } } else if h
+      == "Quant" { st with { out = st.out.push(st.env.arena.f32_ty) } } else {
+      lower_named(st, resolved, it, subst, tid, path, span)
+    },
+  }
+}
+
+/// Dispatches an `#lsEnter(tid)` step over all AST [Type] variants.
+local enter_ast_type(
+  st: LowerState,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  subst: Map(int, TypeId),
+  tid: int,
+) -> LowerState = match arena_ty(ast, tid) {
+  #none -> st with { out = st.out.push(st.env.arena.never) },
+  ty -> {
+    span = match arena_type_span(ast, tid) { #none -> span_synthetic(), sp -> sp };
+    match ty {
+      #name(path) -> lower_named(st, resolved, it, subst, tid, path, span),
+      #apply(ap) -> enter_apply_type(st, resolved, it, subst, tid, ap.path, ap.args, span),
+      #atom(sym) -> {
+        r = arena_atom(st.env.arena, sym.raw);
+        st with { env = st.env with { arena = r.arena }, out = st.out.push(r.id) }
+      },
+      #anyAtom -> st with { out = st.out.push(st.env.arena.any_atom) },
+      #infer -> st with { out = st.out.push(st.env.arena.any) },
+      #record(fields) -> if fields.len == 0 { st with { out = st.out.push(st.env.arena.any_struct) } } else {
+        names = loop i {
+          initial .ns: [SymId] = [];
+          while i < fields.len;
+          f = fields[i] else #outOfBounds -> TypeField(name: SymId(raw: 0), ty: -1, span:);
+          ns' = ns.push(f.name);
+        }.ns;
+        ftys = loop i {
+          initial .ts: [int] = [];
+          while i < fields.len;
+          f = fields[i] else #outOfBounds -> TypeField(name: SymId(raw: 0), ty: -1, span:);
+          ts' = ts.push(f.ty);
+        }.ts;
+        st with { work = push_enter_rev(st.work.push(#lsFinishRecord(names)), ftys) }
+      },
+      #litBool(b) -> st with { out = st.out.push(arena_bool_lit(st.env.arena, b)) },
+      #litInt(li) -> match interner_resolve(it, li.text) {
+        #none -> st with { out = st.out.push(st.env.arena.int_ty) },
+        raw -> match parse_int_lexeme(raw, li.neg) {
+          #none -> st with { out = st.out.push(st.env.arena.int_ty) },
+          v -> {
+            r = arena_int_singleton(st.env.arena, v);
+            st with { env = st.env with { arena = r.arena }, out = st.out.push(r.id) }
+          },
+        },
+      },
+      #litRat(_) -> st with { out = st.out.push(st.env.arena.rat_ty) },
+      #litFloat(lf) -> match interner_resolve(it, lf.text) {
+        #none -> st with { out = st.out.push(st.env.arena.f64_ty) },
+        raw -> match parse_float_singleton(st.env.arena, raw, lf.neg) {
+          #none -> st with { out = st.out.push(st.env.arena.f64_ty) },
+          r -> st with { env = st.env with { arena = r.arena }, out = st.out.push(r.id) },
+        },
+      },
+      #litString(_) -> st with { out = st.out.push(st.env.arena.str_ty) },
+      #error -> st with { out = st.out.push(st.env.arena.never) },
+      other -> enter_compound_type(st, ast, tid, other, span),
+    }
+  },
+};
+
+/// Executes a finish step for combinator type constructors (`Array`, `Set`, `Map`, `Tuple`, `And`, `Or`).
+local finish_combinator(st: LowerState, step: LowerStep) -> LowerState {
+  nev = st.env.arena.never;
+  empty_tids: [TypeId] = [];
+  match step {
+    #lsFinishArray -> {
+      (o1, elem) = st.out.pop() else #empty -> (empty_tids, nev);
+      r = arena_array(st.env.arena, elem);
+      st with { env = st.env with { arena = r.arena }, out = o1.push(r.id) }
+    },
+    #lsFinishSet -> {
+      (o1, elem) = st.out.pop() else #empty -> (empty_tids, nev);
+      r = arena_set(st.env.arena, elem);
+      st with { env = st.env with { arena = r.arena }, out = o1.push(r.id) }
+    },
+    #lsFinishMap -> {
+      (o1, val) = st.out.pop() else #empty -> (empty_tids, nev);
+      (o2, key) = o1.pop() else #empty -> (empty_tids, nev);
+      r = arena_map(st.env.arena, key, val);
+      st with { env = st.env with { arena = r.arena }, out = o2.push(r.id) }
+    },
+    #lsFinishRangeType -> {
+      (o1, elem) = st.out.pop() else #empty -> (empty_tids, nev);
+      r = arena_range(st.env.arena, elem);
+      st with { env = st.env with { arena = r.arena }, out = o1.push(r.id) }
+    },
+    #lsFinishNot -> {
+      (o1, elem) = st.out.pop() else #empty -> (empty_tids, nev);
+      r = ty_neg(st.env.arena, elem);
+      st with { env = st.env with { arena = r.arena }, out = o1.push(r.id) }
+    },
+    #lsFinishTuple(n) -> {
+      start = if st.out.len > n then st.out.len - n else 0;
+      r = arena_tuple(st.env.arena, st.out.slice(start, st.out.len));
+      st with { env = st.env with { arena = r.arena }, out = st.out.slice(0, start).push(r.id) }
+    },
+    #lsFinishAnd(n) -> {
+      start = if st.out.len > n then st.out.len - n else 0;
+      r = ty_inter(st.env.arena, st.out.slice(start, st.out.len));
+      st with { env = st.env with { arena = r.arena }, out = st.out.slice(0, start).push(r.id) }
+    },
+    #lsFinishOr(n) -> {
+      start = if st.out.len > n then st.out.len - n else 0;
+      r = ty_union(st.env.arena, st.out.slice(start, st.out.len));
+      st with { env = st.env with { arena = r.arena }, out = st.out.slice(0, start).push(r.id) }
+    },
+    #lsFinishDiff -> {
+      (o1, rhs) = st.out.pop() else #empty -> (empty_tids, nev);
+      (o2, lhs) = o1.pop() else #empty -> (empty_tids, nev);
+      r = ty_diff(st.env.arena, lhs, rhs);
+      st with { env = st.env with { arena = r.arena }, out = o2.push(r.id) }
+    },
+    #lsFinishBoundedArrow(span) -> {
+      (o1, ret) = st.out.pop() else #empty -> (empty_tids, nev);
+      (o2, upper) = o1.pop() else #empty -> (empty_tids, nev);
+      (o3, lower) = o2.pop() else #empty -> (empty_tids, nev);
+      (e1, tid) = lower_bounded_arrow(st.env, lower, upper, ret, span);
+      st with { env = e1, out = o3.push(tid) }
+    },
+    #lsFinishArrow(n, partial) -> {
+      (o1, ret) = st.out.pop() else #empty -> (empty_tids, nev);
+      start = if o1.len > n then o1.len - n else 0;
+      params = o1.slice(start, o1.len);
+      r = if partial && params.len == 1 {
+        arena_morphism(st.env.arena, params[0] else #outOfBounds -> nev, ret, true)
+      } else { arena_func(st.env.arena, params, ret) };
+      st with { env = st.env with { arena = r.arena }, out = o1.slice(0, start).push(r.id) }
+    },
+    _ -> st,
+  }
+}
+
+/// Iteratively lowers an AST type expression while substituting definitions in [subst].
+lower_type_with_subst(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  root: int,
+  subst: Map(int, TypeId),
+) -> (TypeEnv, TypeId) {
+  init = LowerState(env:, active_aliases: Set(), work: [#lsEnter(root)], out: []);
+  empty_steps: [LowerStep] = [];
+  empty_tids: [TypeId] = [];
+  fin = loop {
+    initial .st = init;
+    while st.work.len > 0;
+    (w_rest, step) = st.work.pop() else #empty -> (empty_steps, #lsFinishNot);
+    base = st with { work = w_rest };
+    st' = match step {
+      #lsEnter(tid) -> enter_ast_type(base, ast, resolved, it, subst, tid),
+      #lsFinishAlias(def_id) -> {
+        lowered = if base.out.len > 0 then (base.out[base.out.len - 1]
+          else #outOfBounds -> base.env.arena.never) else base.env.arena.never;
+        base with {
+          active_aliases = base.active_aliases.remove(def_id.raw),
+          env = base.env with { lowered_aliases = base.env.lowered_aliases.set(def_id.raw, lowered) },
+        }
+      },
+      #lsFinishRecord(names) -> {
+        start = if base.out.len > names.len then base.out.len - names.len else 0;
+        ftys = base.out.slice(start, base.out.len);
+        rfs = loop i {
+          initial .fs: [RecordField] = [];
+          while i < names.len;
+          nm = names[i] else #outOfBounds -> SymId(raw: 0);
+          ft = ftys[i] else #outOfBounds -> base.env.arena.never;
+          fs' = fs.push(RecordField(name: nm.raw, ty: ft));
+        }.fs;
+        r = rec_open(base.env.arena, rfs);
+        base with { env = base.env with { arena = r.arena }, out = base.out.slice(0, start).push(r.id) }
+      },
+      #lsFinishAtomApply(tag, n) -> {
+        start = if base.out.len > n then base.out.len - n else 0;
+        args = base.out.slice(start, base.out.len);
+        (a1, pay) = if args.len == 0 { (base.env.arena, base.env.arena.any) } else if args.len == 1 {
+          (base.env.arena, args[0] else #outOfBounds -> base.env.arena.any)
+        } else {
+          tr = arena_tuple(base.env.arena, args);
+          (tr.arena, tr.id)
+        };
+        r = arena_atom_payload(a1, tag.raw, pay);
+        base with { env = base.env with { arena = r.arena }, out = base.out.slice(0, start).push(r.id) }
+      },
+      #lsFinishRange(lo, kind, hi, span) -> {
+        (o1, base_ty) = base.out.pop() else #empty -> (empty_tids, base.env.arena.never);
+        spec = RangeSpec(base: base_ty, low: lo, kind:, high: hi, span:);
+        (e1, rty) = lower_range_refinement(base.env, ast, resolved, it, spec);
+        base with { env = e1, out = o1.push(rty) }
+      },
+      other -> finish_combinator(base, other),
+    };
+  }.st;
+  res = if fin.out.len > 0 { fin.out[fin.out.len - 1] else #outOfBounds -> fin.env.arena.never } else {
+    fin.env.arena.never
+  };
+  (fin.env, res)
+}
+
+/// Iteratively lowers an AST type expression into `env.arena` without native recursion.
+lower_type(env: TypeEnv, ast: AstArena, resolved: ResolvedUnit, it: StringInterner, root: int) -> (
+  TypeEnv,
+  TypeId,
+) = lower_type_with_subst(env, ast, resolved, it, root, Map());

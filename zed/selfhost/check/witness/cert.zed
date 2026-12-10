@@ -1,0 +1,299 @@
+//! Spec-versioned framed BLAKE3-256 hashing for `InjectivityCertificate` under `Domain::Cert`, bit-for-bit
+//! identical to Rust `crates/zed-check/src/witness/cert.rs`.
+//!
+//! Mirrors: crates/zed-check/src/witness/cert.rs
+
+import check.witness.types_ctx.{InjectiveFnInfo};
+
+import domains.core_rat.{Rat};
+
+import domains.injective.types.{
+  EdgeInvertibility,
+  FacetProofGrade,
+  InjectivityWitness,
+  WitnessDetail,
+  catalog_entry_number,
+};
+
+import ds.id.{int_to_str};
+
+import hash.digest.{ContentAddress, Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
+
+/// Sorted `(id, canonical_text)` table stored on certificates.
+type CanonicalIdTable = [(int, Utf8String)];
+
+/// Lookup mode for resolving symbol IDs into canonical UTF-8 spellings.
+local type SymLookup = #slInterner(StringInterner) | #slTable(CanonicalIdTable);
+
+/// Encodes [EdgeInvertibility] into its stable discriminant tag `1..=4`.
+local invertibility_tag(inv: EdgeInvertibility) -> int = match inv {
+  #bijective -> 1,
+  #injective -> 2,
+  #finitelyInvertible -> 3,
+  #backlinked -> 4,
+};
+
+/// Encodes [FacetProofGrade] into its stable discriminant tag `1..=7`.
+local grade_tag(g: FacetProofGrade) -> int = match g {
+  #axiom -> 1,
+  #checkedExhaustive -> 2,
+  #proved -> 3,
+  #bounded -> 4,
+  #obligated -> 5,
+  #assumed -> 6,
+  #unknown -> 7,
+};
+
+/// Binary searches sorted [CanonicalIdTable] for exact [raw_id].
+local table_lookup(tbl: CanonicalIdTable, raw_id: int) -> Utf8String | #none {
+  loop {
+    initial lo = 0;
+    initial hi = tbl.len;
+    initial .done = false;
+    initial .out: Utf8String | #none = #none;
+    while lo < hi && !done;
+    mid = lo + (hi - lo) div 2;
+    (k, v) = tbl[mid] else #outOfBounds -> (-1, "");
+    if k == raw_id {
+      out' = v;
+      done' = true;
+    } else if k < raw_id {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.out
+}
+
+/// Resolves [raw_id] via [syms].
+local lookup_sym(syms: SymLookup, raw_id: int) -> Utf8String | #none = match syms {
+  #slInterner(it) -> interner_resolve(it, SymId(raw: raw_id)),
+  #slTable(tbl) -> table_lookup(tbl, raw_id),
+};
+
+/// Canonical interner-independent key identifying an `@injective` callable target.
+canonical_verified_call_key(info: InjectiveFnInfo, it: StringInterner) -> Utf8String {
+  nm = interner_resolve_or_empty(it, info.name);
+  nm ++ "|" ++ int_to_str(grade_tag(info.grade)) ++ "|" ++ (if info.bijective then "1" else "0")
+}
+
+/// Deterministic `u32` target identifier derived from canonical callable identity.
+stable_verified_call_id(info: InjectiveFnInfo, it: StringInterner) -> int {
+  h = hasher_new(#cert)
+    .write_str("zed.witness.verified_call_id.v1")
+    .write_str(canonical_verified_call_key(info, it));
+  d: Digest = h.finish;
+  b0 = d.bytes[0] else #outOfBounds -> 0;
+  b1 = d.bytes[1] else #outOfBounds -> 0;
+  b2 = d.bytes[2] else #outOfBounds -> 0;
+  b3 = d.bytes[3] else #outOfBounds -> 0;
+  bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+}
+
+/// Sorts and deduplicates `(id, text)` entries by ascending `id`.
+local sort_dedup_table(raw: CanonicalIdTable) -> CanonicalIdTable {
+  sorted = loop i {
+    initial .arr = raw;
+    while i < arr.len;
+    key = arr[i] else #outOfBounds -> (0, "");
+    st = loop {
+      initial .j = i;
+      initial .cur = arr;
+      while j > 0 && (cur[j - 1] else #outOfBounds -> key)[0] > key[0];
+      prev = cur[j - 1] else #outOfBounds -> key;
+      cur' = if j >= 0 && j < cur.len { cur.set(j, prev) else #outOfBounds -> [] } else { cur };
+      j' = j - 1;
+    };
+    arr' = if st.j >= 0 && st.j < st.cur.len { st.cur.set(st.j, key) else #outOfBounds -> [] } else {
+      st.cur
+    };
+  }.arr;
+  loop i {
+    initial .out: CanonicalIdTable = [];
+    initial .has_prev = false;
+    initial .prev_id = 0;
+    while i < sorted.len;
+    ent = sorted[i] else #outOfBounds -> (0, "");
+    if !has_prev || ent[0] != prev_id {
+      out' = out.push(ent);
+      has_prev' = true;
+      prev_id' = ent[0];
+    };
+  }.out
+}
+
+/// Iteratively collects sorted canonical `(id, spelling)` tables referenced anywhere in [witness].
+collect_canonical_tables(
+  witness: InjectivityWitness,
+  it: StringInterner,
+  extracted_targets: CanonicalIdTable,
+) -> (CanonicalIdTable, CanonicalIdTable) {
+  empty_w: [InjectivityWitness] = [];
+  st = loop {
+    initial .stack: [InjectivityWitness] = [witness];
+    initial .syms: CanonicalIdTable = [];
+    initial .targets: CanonicalIdTable = [];
+    while stack.len > 0;
+    (s_rest, w) = stack.pop() else #empty -> (empty_w, witness);
+    (next_syms, next_targets): (CanonicalIdTable, CanonicalIdTable) = match w.detail {
+      #dTagged(tag_id) -> match interner_resolve(it, SymId(raw: tag_id)) {
+        #none -> (syms, targets),
+        nm -> (syms.push((tag_id, nm)), targets),
+      },
+      #dUniqueField(field_id, _, _) -> match interner_resolve(it, SymId(raw: field_id)) {
+        #none -> (syms, targets),
+        nm -> (syms.push((field_id, nm)), targets),
+      },
+      #dVerifiedCall(target_id, _) -> {
+        hit = loop k {
+          initial .found: Utf8String | #none = #none;
+          while k < extracted_targets.len && match found { #none -> true, _ -> false };
+          (tid, tkey) = extracted_targets[k] else #outOfBounds -> (-1, "");
+          if tid == target_id {
+            found' = tkey;
+          };
+        }.found;
+        match hit { #none -> (syms, targets), tk -> (syms, targets.push((target_id, tk))) }
+      },
+      _ -> (syms, targets),
+    };
+    syms' = next_syms;
+    targets' = next_targets;
+    stack' = s_rest.concat(w.sub_witnesses);
+  };
+  (sort_dedup_table(st.syms), sort_dedup_table(st.targets))
+}
+
+/// Canonical `O(B)` sign + minimal little-endian magnitude hashing matching Rust `hash_int`.
+local hash_int(h: Hasher, n: int) -> Hasher {
+  if n == 0 { h.write_tag(0).write_bytes([]) } else {
+    sign_tag = if n < 0 then 2 else 1;
+    mag = if n < 0 then -n else n;
+    bs = loop {
+      initial cur = mag;
+      initial .out: [int] = [];
+      while cur > 0;
+      out' = out.push(bitAnd(cur, 255));
+      cur' = cur div 256;
+    }.out;
+    h.write_tag(sign_tag).write_bytes(bs)
+  }
+}
+
+/// Hashes exact rational [r] as `(num, den)`.
+local hash_rat(h: Hasher, r: Rat) -> Hasher = hash_int(hash_int(h, r.num), r.den);
+
+/// Hashes symbol [raw_id] via canonical spelling if known, else raw `u32`.
+local hash_sym_or_id(h: Hasher, raw_id: int, syms: SymLookup) -> Hasher = match lookup_sym(syms, raw_id) {
+  #none -> h.write_tag(0).write_u32(raw_id),
+  nm -> h.write_tag(1).write_str(nm),
+};
+
+/// Hashes a `[int]` slice of `u64` masks using framed `write_slice`.
+local hash_u64_slice(h: Hasher, xs: [int]) -> Hasher = h.write_slice(
+  xs.len,
+  (acc, idx) -> acc.write_u64(xs[idx] else #outOfBounds -> 0),
+);
+
+/// Hashes one [WitnessDetail] variant matching `crates/zed-check/src/witness/cert.rs` tags `1..=17`.
+local hash_detail(
+  h: Hasher,
+  detail: WitnessDetail,
+  syms: SymLookup,
+  targets: CanonicalIdTable,
+) -> Hasher = match detail {
+  #dIdentity -> h.write_tag(1),
+  #dTagged(tag_id) -> hash_sym_or_id(h.write_tag(2), tag_id, syms),
+  #dPermutation(order) -> loop i {
+    initial .cur = h.write_tag(3).write_u64(order.len);
+    while i < order.len;
+    cur' = cur.write_u32(order[i] else #outOfBounds -> 0);
+  }.cur,
+  #dComponentProduct(groups) -> h.write_tag(4).write_u64(groups),
+  #dResidue(out_arity) -> h.write_tag(5).write_u64(out_arity),
+  #dMonotoneIntAffine(slope, offset) -> hash_int(hash_int(h.write_tag(6), slope), offset),
+  #dMonotoneRatAffine(slope, offset) -> hash_rat(hash_rat(h.write_tag(7), slope), offset),
+  #dMonotonePower(exp) -> h.write_tag(8).write_u32(exp),
+  #dPiecewiseMonotone(bc) -> h.write_tag(9).write_u64(bc),
+  #dContiguousMod(modulus) -> hash_int(h.write_tag(10), modulus),
+  #dEuclideanStride(stride) -> hash_int(h.write_tag(11), stride),
+  #dEuclideanUnpack(divisor) -> hash_int(h.write_tag(12), divisor),
+  #dAffineRank(rank, rows) -> h.write_tag(13).write_u64(rank).write_u64(rows),
+  #dVerifiedCall(target_id, grade) -> {
+    h1 = match table_lookup(targets, target_id) {
+      #none -> h.write_tag(14).write_tag(0).write_u32(target_id),
+      tkey -> h.write_tag(14).write_tag(1).write_str(tkey),
+    };
+    h1.write_tag(grade_tag(grade))
+  },
+  #dUniqueField(field_id, grade, transactional) -> hash_sym_or_id(h.write_tag(15), field_id, syms)
+    .write_tag(grade_tag(grade))
+    .write_bool(transactional),
+  #dBitSwizzle(wbits, bmasks, imasks, outer) -> {
+    h1 = hash_u64_slice(hash_u64_slice(h.write_tag(17).write_tag(wbits), bmasks), imasks);
+    if outer.has { hash_int(hash_int(h1.write_tag(1), outer.stride), outer.offset) } else { h1.write_tag(0) }
+  },
+};
+
+/// Core iterative certificate hashing routine over [witness].
+local hash_witness_canonical(
+  witness: InjectivityWitness,
+  syms: SymLookup,
+  targets: CanonicalIdTable,
+) -> ContentAddress {
+  h0 = hasher_new(#cert).write_str("zed.witness.injectivity.v1");
+  empty_w: [InjectivityWitness] = [];
+  h_fin = loop {
+    initial .h = h0;
+    initial .stack: [InjectivityWitness] = [witness];
+    while stack.len > 0;
+    (s_rest, w) = stack.pop() else #empty -> (empty_w, witness);
+    h1 = h
+      .write_u32(w.catalog_version)
+      .write_tag(catalog_entry_number(w.entry))
+      .write_tag(invertibility_tag(w.invertibility))
+      .write_bool(w.requires_collision_atom);
+    h2 = hash_detail(h1, w.detail, syms, targets).write_u64(w.sub_witnesses.len);
+    s_next = loop {
+      initial i = w.sub_witnesses.len - 1;
+      initial .s = s_rest;
+      while i >= 0;
+      s' = s.push(w.sub_witnesses[i] else #outOfBounds -> witness);
+      i' = i - 1;
+    }.s;
+    h' = h2;
+    stack' = s_next;
+  }.h;
+  h_fin.finish
+}
+
+/// Computes canonical framed BLAKE3-256 certificate digest of [witness] with raw symbol IDs.
+hash_witness_certificate(witness: InjectivityWitness) -> ContentAddress = hash_witness_canonical(
+  witness,
+  #slTable([]),
+  [],
+);
+
+/// Computes canonical framed BLAKE3-256 certificate digest resolving symbol spellings via [it].
+hash_witness_certificate_with_interner(
+  witness: InjectivityWitness,
+  it: StringInterner,
+) -> ContentAddress = hash_witness_canonical(witness, #slInterner(it), []);
+
+/// Computes canonical certificate digest using explicit sorted `(id, spelling)` tables.
+hash_witness_with_tables(
+  witness: InjectivityWitness,
+  syms: CanonicalIdTable,
+  targets: CanonicalIdTable,
+) -> ContentAddress = hash_witness_canonical(witness, #slTable(syms), targets);
+
+/// Computes canonical certificate digest resolving symbols via [it] and verified call targets via [targets].
+hash_witness_with_interner_and_targets(
+  witness: InjectivityWitness,
+  it: StringInterner,
+  targets: CanonicalIdTable,
+) -> ContentAddress = hash_witness_canonical(witness, #slInterner(it), targets);

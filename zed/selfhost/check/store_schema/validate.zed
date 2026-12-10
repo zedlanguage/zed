@@ -1,0 +1,310 @@
+//! Compile-time pinned `store(...)` schema validator and canonical fingerprint computation
+//! (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/store_schema/validate.rs
+
+import check.store_schema.types.{
+  StoreColumnSpec,
+  UniqueIndexSpec,
+  ValidatedStoreSchema,
+  VersionedStoreSchema,
+  dummy_store_col,
+  e_store_schema_invalid,
+  splitmix64,
+  store_backend_seed,
+  store_field_discriminant,
+  store_field_is_valid_key,
+  sym_name,
+};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{span_synthetic};
+
+/// Result of [validate_store_schema]: validated schema or diagnostics list.
+type ValidateSchemaRes = #ok(ValidatedStoreSchema) | #err([DiagDoc]);
+
+/// Checks whether ASCII-lowercased [text] begins with prefix [pref].
+local starts_with_ci(text: Utf8String, pref: Utf8String) -> bool {
+  if text.byte_len < pref.byte_len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < pref.byte_len && ok;
+      b = text.byte_at(i) else #outOfBounds -> 0;
+      lb = if b >= 65 && b <= 90 then b + 32 else b;
+      pb = pref.byte_at(i) else #outOfBounds -> 0;
+      if lb != pb {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Checks whether [artifact] looks like a live network database URI (forbidden at compile time).
+local is_live_uri(artifact: Utf8String) -> bool {
+  prefs = [
+    "postgres://",
+    "postgresql://",
+    "mysql://",
+    "sqlite://",
+    "redis://",
+    "mongodb://",
+    "http://",
+    "https://",
+    "ws://",
+    "wss://",
+    "tcp://",
+  ];
+  loop i {
+    initial .hit = false;
+    while i < prefs.len && !hit;
+    p = prefs[i] else #outOfBounds -> "";
+    if starts_with_ci(artifact, p) {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Validates schema name, positive version, and non-empty local pinned schema artifact.
+local validate_header(schema: VersionedStoreSchema, sname: Utf8String) -> [DiagDoc] {
+  d0: [DiagDoc] = if sname.byte_len == 0 {
+    [diag_error(e_store_schema_invalid(), schema.span, "store schema name must not be empty")]
+  } else { [] };
+  d1 = if schema.version <= 0 {
+    msg = "store schema `" ++ sname ++ "` version must be >= 1";
+    d0.push(diag_error(e_store_schema_invalid(), schema.span, msg))
+  } else { d0 };
+  if schema.schema_artifact.byte_len == 0 {
+    d1.push(
+      diag_error(
+        e_store_schema_invalid(),
+        schema.span,
+        "store schema `" ++ sname ++ "` must reference a compile-time pinned schema artifact",
+      ),
+    )
+  } else if is_live_uri(schema.schema_artifact) {
+    d = diag_with_note(
+      diag_error(
+        e_store_schema_invalid(),
+        schema.span,
+        "store schema `" ++ sname ++ "` artifact `" ++ schema.schema_artifact ++ "` appears to be a live URI",
+      ),
+      "pin a local schema artifact file at compile time rather than querying a live database",
+    );
+    d1.push(d)
+  } else { d1 }
+}
+
+/// Mixes UTF-8 string bytes into a running 64-bit SplitMix64 fingerprint.
+local mix_str(h: int, s: Utf8String) -> int {
+  h0 = splitmix64(bitXor(h, s.byte_len));
+  loop i {
+    initial .cur = h0;
+    while i < s.byte_len;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    cur' = splitmix64(bitXor(cur, b + i * 131));
+  }.cur
+}
+
+/// Computes canonical deterministic 64-bit fingerprint over schema columns and indexes.
+compute_schema_fingerprint(schema: VersionedStoreSchema, it: StringInterner) -> int {
+  seed = splitmix64(bitXor(store_backend_seed(schema.kind), schema.version));
+  h0 = mix_str(seed, sym_name(it, schema.name));
+  h1 = loop i {
+    initial .h = h0;
+    while i < schema.columns.len;
+    c = schema.columns[i] else #outOfBounds -> dummy_store_col();
+    flags = (if c.nullable then 1 else 0)
+      + (if c.has_default then 2 else 0)
+      + (if c.primary_key then 4 else 0)
+      + (if c.unique then 8 else 0);
+    ha = mix_str(h, sym_name(it, c.name));
+    hb = splitmix64(bitXor(ha, store_field_discriminant(c.field_type)));
+    h' = splitmix64(bitXor(hb, flags));
+  }.h;
+  empty_syms: [SymId] = [];
+  loop i {
+    initial .h = h1;
+    while i < schema.unique_indexes.len;
+    ix = schema.unique_indexes[i]
+      else #outOfBounds -> UniqueIndexSpec(name: SymId(raw: 0), columns: empty_syms, span: span_synthetic());
+    ix_cols: [SymId] = ix.columns;
+    ha = mix_str(h, sym_name(it, ix.name));
+    h' = loop j {
+      initial .cur = ha;
+      while j < ix_cols.len;
+      csym = ix_cols[j] else #outOfBounds -> SymId(raw: 0);
+      cur' = mix_str(cur, sym_name(it, csym));
+    }.cur;
+  }.h
+}
+
+/// Validates one column's width, primary-key, and unique-key rules.
+local validate_one_col_rules(
+  col: StoreColumnSpec,
+  cname: Utf8String,
+  sname: Utf8String,
+  diags: [DiagDoc],
+) -> [DiagDoc] {
+  bad_width = match col.field_type {
+    #sfUtf8String(ml) -> match ml { #none -> false, n -> n <= 0 },
+    #sfBytes(ml) -> match ml { #none -> false, n -> n <= 0 },
+    _ -> false,
+  };
+  d1 = if bad_width {
+    msg = "column `" ++ cname ++ "` max_len must be >= 1";
+    diags.push(diag_error(e_store_schema_invalid(), col.span, msg))
+  } else { diags };
+  d2 = if col.primary_key {
+    da = if col.nullable {
+      d1.push(
+        diag_error(
+          e_store_schema_invalid(),
+          col.span,
+          "primary key column `" ++ cname ++ "` in `" ++ sname ++ "` must be NOT NULL",
+        ),
+      )
+    } else { d1 };
+    if !store_field_is_valid_key(col.field_type) {
+      da.push(
+        diag_error(
+          e_store_schema_invalid(),
+          col.span,
+          "primary key column `" ++ cname ++ "` cannot use NaN-capable float type",
+        ),
+      )
+    } else { da }
+  } else { d1 };
+  if col.unique && !store_field_is_valid_key(col.field_type) {
+    d2.push(
+      diag_error(
+        e_store_schema_invalid(),
+        col.span,
+        "unique column `" ++ cname ++ "` cannot use NaN-capable float type",
+      ),
+    )
+  } else { d2 }
+}
+
+/// Validates schema columns: non-empty unique names, positive widths, `NOT NULL` valid PK/unique keys.
+local validate_columns(
+  schema: VersionedStoreSchema,
+  sname: Utf8String,
+  it: StringInterner,
+  diags0: [DiagDoc],
+) -> (Map(int, int), [int], [int], [DiagDoc]) {
+  st = loop i {
+    initial .col_index: Map(int, int) = Map();
+    initial .pk_indices: [int] = [];
+    initial .unique_cols: [int] = [];
+    initial .diags = diags0;
+    while i < schema.columns.len;
+    col = schema.columns[i] else #outOfBounds -> dummy_store_col();
+    cname = sym_name(it, col.name);
+    if cname.byte_len == 0 {
+      msg = "empty column name in store schema `" ++ sname ++ "`";
+      diags' = diags.push(diag_error(e_store_schema_invalid(), col.span, msg));
+    } else if col_index.contains(col.name.raw) {
+      msg = "duplicate column `" ++ cname ++ "` in store schema `" ++ sname ++ "`";
+      diags' = diags.push(diag_error(e_store_schema_invalid(), col.span, msg));
+    } else {
+      col_index' = col_index.set(col.name.raw, i);
+      diags' = validate_one_col_rules(col, cname, sname, diags);
+      if col.primary_key {
+        pk_indices' = pk_indices.push(i);
+      };
+      if col.unique {
+        unique_cols' = unique_cols.push(i);
+      };
+    };
+  };
+  final_diags = if st.pk_indices.len == 0 {
+    msg = "store schema `" ++ sname ++ "` must declare at least one primary key column";
+    st.diags.push(diag_error(e_store_schema_invalid(), schema.span, msg))
+  } else { st.diags };
+  (st.col_index, st.pk_indices, st.unique_cols, final_diags)
+}
+
+/// Validates composite unique indexes against [col_index] and key type rules.
+local validate_indexes(
+  schema: VersionedStoreSchema,
+  sname: Utf8String,
+  col_index: Map(int, int),
+  it: StringInterner,
+  diags0: [DiagDoc],
+) -> (Map(int, int), [DiagDoc]) {
+  st = loop i {
+    initial .idx_index: Map(int, int) = Map();
+    initial .diags = diags0;
+    while i < schema.unique_indexes.len;
+    ix = schema.unique_indexes[i]
+      else #outOfBounds -> UniqueIndexSpec(name: SymId(raw: 0), columns: [], span: span_synthetic());
+    ix_cols: [SymId] = ix.columns;
+    iname = sym_name(it, ix.name);
+    if iname.byte_len == 0 || idx_index.contains(ix.name.raw) {
+      diags' = diags.push(
+        diag_error(e_store_schema_invalid(), ix.span, "invalid or duplicate unique index `" ++ iname ++ "`"),
+      );
+    } else if ix_cols.len == 0 {
+      msg = "unique index `" ++ iname ++ "` must reference >= 1 column";
+      diags' = diags.push(diag_error(e_store_schema_invalid(), ix.span, msg));
+    } else {
+      idx_index' = idx_index.set(ix.name.raw, i);
+      diags' = loop j {
+        initial .ds = diags;
+        initial .seen: Set(int) = Set();
+        while j < ix_cols.len;
+        csym = ix_cols[j] else #outOfBounds -> SymId(raw: 0);
+        cname = sym_name(it, csym);
+        if seen.contains(csym.raw) {
+          msg = "duplicate column `" ++ cname ++ "` in unique index `" ++ iname ++ "`";
+          ds' = ds.push(diag_error(e_store_schema_invalid(), ix.span, msg));
+        } else {
+          seen' = seen.insert(csym.raw);
+          match col_index.get(csym.raw) {
+            #notFound -> {
+              msg = "unique index `" ++ iname ++ "` references unknown column `" ++ cname ++ "`";
+              ds' = ds.push(diag_error(e_store_schema_invalid(), ix.span, msg));
+            },
+            ci -> {
+              c = schema.columns[ci] else #outOfBounds -> dummy_store_col();
+              if !store_field_is_valid_key(c.field_type) {
+                ds' = ds.push(
+                  diag_error(
+                    e_store_schema_invalid(),
+                    ix.span,
+                    "unique index `" ++ iname ++ "` column `" ++ cname ++ "` cannot use float key",
+                  ),
+                );
+              };
+            },
+          };
+        };
+      }.ds;
+    };
+  };
+  (st.idx_index, st.diags)
+}
+
+/// Validates a compile-time pinned [VersionedStoreSchema] in `O(|cols| + |indexes|)`.
+validate_store_schema(schema: VersionedStoreSchema, it: StringInterner) -> ValidateSchemaRes {
+  sname = sym_name(it, schema.name);
+  d0 = validate_header(schema, sname);
+  (col_index, pk_indices, unique_col_indices, d1) = validate_columns(schema, sname, it, d0);
+  (idx_index, d2) = validate_indexes(schema, sname, col_index, it, d1);
+  if d2.len > 0 { #err(d2) } else {
+    fp = compute_schema_fingerprint(schema, it);
+    #ok(
+      ValidatedStoreSchema(
+        raw: schema,
+        col_index:,
+        idx_index:,
+        pk_indices:,
+        unique_col_indices:,
+        fingerprint: fp,
+      ),
+    )
+  }
+}

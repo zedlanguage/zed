@@ -1,0 +1,311 @@
+//! Bidirectional type checking for surface collection reduction (`lhs >< rhs`).
+//!
+//! Mirrors: crates/zed-check/src/ops_reduce.rs
+//!
+//! Supports finite collections (`Array`/`Vec`, finite `Range`, `Set`, finite `Map`) reduced by an operator
+//! function `(+)`/`(*)`/etc. or a 2-argument reducer `(acc, elem) -> acc`, unioning `#empty` unless
+//! non-emptiness is statically proven.
+
+import check.ops.{synth_binary};
+
+import check.ops_arith.{BinOpInput};
+
+import check.ops_reduce_coll.{extract_reduce_coll, widen_reduce_elem};
+
+import check.s5b_core.diag_helpers.{
+  invalid_op_diag,
+  merge_operand_atoms,
+  push_constrained_diag,
+  type_mismatch_diag,
+};
+
+import check.s5b_core.env.{TypeEnv, env_is_subtype};
+
+import check.s5b_core.types_base.{CheckMode};
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_atom, arena_func};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Unwraps `#annotated` wrappers to detect an operator-function literal `(+)`, `(*)`, etc.
+unwrap_op_func(ast: AstArena, expr: ExprId) -> BinOp | #none {
+  loop {
+    initial .cur = expr;
+    initial .done = false;
+    initial .out: BinOp | #none = #none;
+    while !done;
+    match arena_expr(ast, cur) {
+      #opFunc(op) -> {
+        out' = op;
+        done' = true;
+      },
+      #annotated(a) -> {
+        cur' = a.expr;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.out
+}
+
+/// Returns `true` when [op] is a valid reduction combiner for `><`.
+is_reducible_op_func(op: BinOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #div -> true,
+  #intDiv -> true,
+  #mod -> true,
+  #pow -> true,
+  #concat -> true,
+  #and -> true,
+  #or -> true,
+  _ -> false,
+};
+
+/// Computes the expected top-down [CheckMode] for the RHS reducer after synthesizing `lhs_ty`.
+reduce_rhs_mode(env: TypeEnv, ast: AstArena, it: StringInterner, lhs: ExprId, lhs_ty: TypeId, span: Span) -> (
+  TypeEnv,
+  CheckMode,
+) {
+  pl = without_atoms(env.arena, lhs_ty);
+  e0 = env with { arena = pl.arena };
+  (e1, coll) = extract_reduce_coll(e0, ast, it, lhs, pl.id, false, span);
+  match coll {
+    #none -> (e1, #synth),
+    c -> if !type_id_eq(c.elem_ty, e1.arena.never) && !type_id_eq(c.elem_ty, e1.arena.any) {
+      fn_r = arena_func(e1.arena, [c.elem_ty, c.elem_ty], e1.arena.any);
+      (e1 with { arena = fn_r.arena }, #check(fn_r.id))
+    } else { (e1, #synth) },
+  }
+}
+
+/// Checks `found <: expected` and pushes a mismatch diagnostic when violated.
+local check_reduce_sub(
+  env: TypeEnv,
+  it: StringInterner,
+  found: TypeId,
+  expected: TypeId,
+  span: Span,
+  ctx: Utf8String,
+) -> TypeEnv {
+  if env_is_subtype(env, found, expected) { env } else {
+    d = type_mismatch_diag(env.arena, it, span, expected, found, ctx);
+    push_constrained_diag(env, it, d)
+  }
+}
+
+/// Validates the reducer operand when the left collection is statically known empty.
+local check_empty_reducer(
+  env: TypeEnv,
+  it: StringInterner,
+  rhs_op: BinOp | #none,
+  pure_r: TypeId,
+  rhs_span: Span,
+) -> TypeEnv = match rhs_op {
+  #none -> match arena_get(env.arena, pure_r) {
+    #fnTy(params, _) -> if params.len == 2 { env } else {
+      exp = arena_func(env.arena, [env.arena.any, env.arena.any], env.arena.any);
+      e1 = env with { arena = exp.arena };
+      d = type_mismatch_diag(
+        e1.arena,
+        it,
+        rhs_span,
+        exp.id,
+        pure_r,
+        "right operand of `><` must be a 2-argument reducer function or operator",
+      );
+      push_constrained_diag(e1, it, d)
+    },
+    #any -> env,
+    _ -> {
+      exp = arena_func(env.arena, [env.arena.any, env.arena.any], env.arena.any);
+      e1 = env with { arena = exp.arena };
+      d = type_mismatch_diag(
+        e1.arena,
+        it,
+        rhs_span,
+        exp.id,
+        pure_r,
+        "right operand of `><` must be a 2-argument reducer function or operator",
+      );
+      push_constrained_diag(e1, it, d)
+    },
+  },
+  op -> if is_reducible_op_func(op) { env } else {
+    d = invalid_op_diag(
+      env.arena,
+      it,
+      rhs_span,
+      bin_op_as_str(op),
+      [],
+      "operator is not a valid reduction combiner for `><`",
+    );
+    push_constrained_diag(env, it, d)
+  },
+};
+
+/// Synthesizes the non-empty result type when reducing with operator function `(op)`.
+local synth_op_func_reduce(
+  env: TypeEnv,
+  it: StringInterner,
+  op: BinOp,
+  elem_ty: TypeId,
+  rhs_span: Span,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  if !is_reducible_op_func(op) {
+    d = invalid_op_diag(
+      env.arena,
+      it,
+      rhs_span,
+      bin_op_as_str(op),
+      [elem_ty, elem_ty],
+      "operator is not a valid reduction combiner for `><`",
+    );
+    (push_constrained_diag(env, it, d), elem_ty)
+  } else {
+    inp = BinOpInput(expr_id: u32_max(), op:, lhs_ty: elem_ty, rhs_ty: elem_ty, rhs_span:, span:);
+    (e1, step_ret) = synth_binary(env, it, inp);
+    pr = without_atoms(e1.arena, step_ret);
+    e2 = e1 with { arena = pr.arena };
+    e3 = if !type_id_eq(pr.id, e2.arena.never) && !type_id_eq(elem_ty, e2.arena.any) {
+      check_reduce_sub(
+        e2,
+        it,
+        pr.id,
+        elem_ty,
+        span,
+        "reduction operator return type must match collection element carrier",
+      )
+    } else { e2 };
+    u = ty_union(e3.arena, [elem_ty, step_ret]);
+    (e3 with { arena = u.arena }, u.id)
+  }
+}
+
+/// Synthesizes the non-empty result type when reducing with a 2-argument function/lambda.
+local synth_fn_reduce(env: TypeEnv, it: StringInterner, elem_ty: TypeId, pure_r: TypeId, rhs_span: Span) -> (
+  TypeEnv,
+  TypeId,
+) = match arena_get(env.arena, pure_r) {
+  #fnTy(params, ret) -> if params.len == 2 {
+    p0 = params[0] else #outOfBounds -> env.arena.any;
+    p1 = params[1] else #outOfBounds -> env.arena.any;
+    e1 = check_reduce_sub(env, it, elem_ty, p0, rhs_span, "reducer first parameter (accumulator)");
+    e2 = check_reduce_sub(e1, it, elem_ty, p1, rhs_span, "reducer second parameter (element)");
+    pr = without_atoms(e2.arena, ret);
+    e3 = e2 with { arena = pr.arena };
+    e4 = if !type_id_eq(pr.id, e3.arena.never) {
+      check_reduce_sub(e3, it, pr.id, p0, rhs_span, "reducer accumulator feedback")
+    } else { e3 };
+    (e5, widened_ret) = if type_id_eq(pr.id, e4.arena.never) { (e4, ret) } else {
+      ea = extract_atoms(e4.arena, ret);
+      w = widen_reduce_elem(ea.arena, pr.id);
+      if type_id_eq(ea.id, w.arena.never) { (e4 with { arena = w.arena }, w.id) } else {
+        u = ty_union(w.arena, [w.id, ea.id]);
+        (e4 with { arena = u.arena }, u.id)
+      }
+    };
+    u_fin = ty_union(e5.arena, [elem_ty, widened_ret]);
+    (e5 with { arena = u_fin.arena }, u_fin.id)
+  } else {
+    exp = arena_func(env.arena, [elem_ty, elem_ty], elem_ty);
+    e1 = env with { arena = exp.arena };
+    d = type_mismatch_diag(
+      e1.arena,
+      it,
+      rhs_span,
+      exp.id,
+      pure_r,
+      "right operand of `><` must be a 2-argument reducer function or operator",
+    );
+    (push_constrained_diag(e1, it, d), elem_ty)
+  },
+  #any -> (env, elem_ty),
+  _ -> {
+    exp = arena_func(env.arena, [elem_ty, elem_ty], elem_ty);
+    e1 = env with { arena = exp.arena };
+    d = type_mismatch_diag(
+      e1.arena,
+      it,
+      rhs_span,
+      exp.id,
+      pure_r,
+      "right operand of `><` must be a 2-argument reducer function or operator",
+    );
+    (push_constrained_diag(e1, it, d), elem_ty)
+  },
+};
+
+/// Completes checking of `lhs >< rhs` given synthesized operand types `lhs_ty` and `rhs_ty`.
+finish_reduce(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  lhs: ExprId,
+  lhs_ty: TypeId,
+  rhs: ExprId,
+  rhs_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  rhs_op = unwrap_op_func(ast, rhs);
+  al = extract_atoms(env.arena, lhs_ty);
+  (ar_a, ar_id) = match rhs_op {
+    #none -> {
+      ar = extract_atoms(al.arena, rhs_ty);
+      (ar.arena, ar.id)
+    },
+    _ -> (al.arena, al.arena.never),
+  };
+  bub = merge_operand_atoms(ar_a, env.errs_sym, [al.id, ar_id]);
+  pl = without_atoms(bub.arena, lhs_ty);
+  pr = without_atoms(pl.arena, rhs_ty);
+  e0 = env with { arena = pr.arena };
+  is_op = match rhs_op { #none -> false, _ -> true };
+  if type_id_eq(pl.id, e0.arena.never) || !is_op && type_id_eq(pr.id, e0.arena.never) { (e0, bub.id) } else {
+    (e1, coll) = extract_reduce_coll(e0, ast, it, lhs, pl.id, true, span);
+    (e2, core) = match coll {
+      #none -> (e1, e1.arena.any),
+      c -> {
+        rhs_span = match arena_expr_span(ast, rhs) { #none -> span, sp -> sp };
+        if c.known_empty {
+          e_c = check_empty_reducer(e1, it, rhs_op, pr.id, rhs_span);
+          ea = arena_atom(e_c.arena, e_c.empty_sym.raw);
+          (e_c with { arena = ea.arena }, ea.id)
+        } else {
+          (e_r, non_empty_ty) = match rhs_op {
+            #none -> synth_fn_reduce(e1, it, c.elem_ty, pr.id, rhs_span),
+            op -> synth_op_func_reduce(e1, it, op, c.elem_ty, rhs_span, span),
+          };
+          if c.provably_non_empty { (e_r, non_empty_ty) } else {
+            ea = arena_atom(e_r.arena, e_r.empty_sym.raw);
+            u = ty_union(ea.arena, [non_empty_ty, ea.id]);
+            (e_r with { arena = u.arena }, u.id)
+          }
+        }
+      },
+    };
+    if type_id_eq(bub.id, e2.arena.never) { (e2, core) } else {
+      u = ty_union(e2.arena, [core, bub.id]);
+      (e2 with { arena = u.arena }, u.id)
+    }
+  }
+}

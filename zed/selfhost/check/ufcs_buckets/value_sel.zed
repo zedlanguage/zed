@@ -1,0 +1,175 @@
+//! Value-position overload disambiguation: intersection-arrow caching, unique overload selection under
+//! expected function types, and top-level overload alias tracking (`design/04-03 §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/ufcs_buckets/value_sel.rs
+
+import check.s5b_core.diag_helpers.{e_ambiguous_overload, push_constrained_diag};
+
+import check.s5b_core.env.{TypeEnv, env_effective_type, env_is_subtype};
+
+import check.s5b_core.env_tx.{env_set_expr_type, env_set_selected_call};
+
+import check.s5b_core.types_base.{CheckMode, dummy_fn_sig, dummy_param_sig};
+
+import check.ufcs_coherence.{compute_overload_set_type};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
+
+import resolve.model.{DefId, OverloadSetId};
+
+import resolve.overload_slice.{candidate_view_to_vec};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.atoms.{without_atoms};
+
+/// Per-unit index of top-level single-name `Decl::Bind` overload aliases (`g = f;`).
+struct TopOverloadAliases { rhs_to_def: Map(int, (DefId, bool)), aliases: Map(int, OverloadSetId) }
+
+/// Builds the [TopOverloadAliases] table by scanning top-level single-name `Decl::Bind` nodes.
+build_top_overload_aliases(ast: AstArena, resolved: ResolvedUnit) -> TopOverloadAliases {
+  rhs_map = loop raw_id {
+    initial .m: Map(int, (DefId, bool)) = Map();
+    while raw_id < ast.decls.len;
+    did: DeclId = raw_id;
+    hit = match arena_decl(ast, did) {
+      #bind(b) -> if b.targets.len == 1 {
+        is_name_rhs = match arena_expr(ast, b.value) { #name(_) -> true, _ -> false };
+        if is_name_rhs {
+          match resolved.tables.decl_defs.get(did) {
+            #notFound -> #none,
+            bind_def -> (b.value, bind_def, match b.ty { #none -> false, _ -> true }),
+          }
+        } else { #none }
+      } else { #none },
+      _ -> #none,
+    };
+    if match hit { #none -> false, _ -> true } {
+      (val_id, bind_def, has_ann) = match hit { #none -> (-1, DefId(raw: 0), false), h -> h };
+      m' = m.set(val_id, (bind_def, has_ann));
+    };
+  }.m;
+  TopOverloadAliases(rhs_to_def: rhs_map, aliases: Map())
+}
+
+/// Computes and caches the intersection-arrow [TypeId] of overload set [set_id].
+overload_set_inter_type(env: TypeEnv, resolved: ResolvedUnit, set_id: OverloadSetId) -> (TypeEnv, TypeId) {
+  match env.overload_set_tys.get(set_id.raw) {
+    #notFound -> {
+      cands = candidate_view_to_vec(resolved_unit_overload_candidates(resolved, set_id));
+      if cands.len == 0 { (env, env.arena.any) } else {
+        (e1, computed) = compute_overload_set_type(env, cands);
+        unsettled = loop i {
+          initial .u = false;
+          while i < cands.len && !u;
+          d = cands[i] else #outOfBounds -> DefId(raw: 0);
+          if e1.fn_sigs.contains(d.raw) {
+            sig = e1.fn_sigs.get(d.raw) else #notFound -> dummy_fn_sig();
+            if match sig.ret_span { #none -> true, _ -> false } && type_id_eq(sig.ret_ty, e1.arena.any) {
+              u' = true;
+            };
+          };
+        }.u;
+        e2 = if unsettled { e1 } else {
+          e1 with { overload_set_tys = e1.overload_set_tys.set(set_id.raw, computed) }
+        };
+        (e2, computed)
+      }
+    },
+    cached -> (env, cached),
+  }
+}
+
+/// Attempts to uniquely select one overload candidate from [cands] matching expected function type [exp_ty].
+select_unique_overload_for_expected(env: TypeEnv, cands: [DefId], exp_ty: TypeId) -> (
+  TypeEnv,
+  DefId | #none,
+) {
+  pa = without_atoms(env.arena, exp_ty);
+  e0 = env with { arena = pa.arena };
+  match arena_get(e0.arena, pa.id) {
+    #fnTy(exp_params, exp_ret) -> {
+      hits = loop i {
+        initial .out: [DefId] = [];
+        while i < cands.len;
+        d = cands[i] else #outOfBounds -> DefId(raw: 0);
+        if e0.fn_sigs.contains(d.raw) {
+          sig = e0.fn_sigs.get(d.raw) else #notFound -> dummy_fn_sig();
+          if sig.params.len == exp_params.len && env_is_subtype(e0, sig.ret_ty, exp_ret) {
+            params_ok = loop j {
+              initial .ok = true;
+              while j < exp_params.len && ok;
+              ep = exp_params[j] else #outOfBounds -> e0.arena.any;
+              sp = (sig.params[j] else #outOfBounds -> dummy_param_sig()).ty;
+              if !env_is_subtype(e0, ep, sp) {
+                ok' = false;
+              };
+            }.ok;
+            if params_ok {
+              out' = out.push(d);
+            };
+          };
+        };
+      }.out;
+      if hits.len == 1 then (e0, hits[0] else #outOfBounds -> DefId(raw: 0)) else (e0, #none)
+    },
+    _ -> (e0, #none),
+  }
+}
+
+/// Checks an `Expr::Name` expression, disambiguating value-position overloads against [mode].
+enter_name_expr(
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  top_aliases: TopOverloadAliases,
+  id: ExprId,
+  sym: SymId,
+  mode: CheckMode,
+  span: Span,
+) -> (TypeEnv, TopOverloadAliases, TypeId) = match resolved.tables.expr_res.get(id) {
+  #notFound -> (env_set_expr_type(env, id, env.arena.never), top_aliases, env.arena.never),
+  res -> match res {
+    #resSingle(def_id) -> {
+      ty = match env_effective_type(env, def_id) { #none -> env.arena.any, t -> t };
+      (env_set_expr_type(env, id, ty), top_aliases, ty)
+    },
+    #resOverload(set_id) -> {
+      (e1, inter_ty) = overload_set_inter_type(env, resolved, set_id);
+      ta1 = match top_aliases.rhs_to_def.get(id) {
+        #notFound -> top_aliases,
+        (bind_def, _) -> top_aliases with { aliases = top_aliases.aliases.set(bind_def.raw, set_id) },
+      };
+      match mode {
+        #check(exp) -> {
+          cands = candidate_view_to_vec(resolved_unit_overload_candidates(resolved, set_id));
+          (e2, sel) = select_unique_overload_for_expected(e1, cands, exp);
+          e3 = match sel { #none -> e2, d -> env_set_selected_call(e2, id, d) };
+          (env_set_expr_type(e3, id, inter_ty), ta1, inter_ty)
+        },
+        #synth -> if top_aliases.rhs_to_def.contains(id) {
+          (env_set_expr_type(e1, id, inter_ty), ta1, inter_ty)
+        } else {
+          nm = interner_resolve_or_empty(it, sym);
+          d = diag_error(
+            e_ambiguous_overload(),
+            span,
+            "ambiguous overloaded function `" ++ nm ++ "` requires an expected function type",
+          );
+          (env_set_expr_type(push_constrained_diag(e1, it, d), id, inter_ty), ta1, inter_ty)
+        },
+      }
+    },
+    _ -> (env_set_expr_type(env, id, env.arena.any), top_aliases, env.arena.any),
+  },
+};

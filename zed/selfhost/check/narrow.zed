@@ -1,0 +1,273 @@
+//! Occurrence narrowing and backward domain preimage refinement for `if`/`else` and short-circuit `&&`/`||`
+//! conditions (`!`, `x is [not] T`, comparisons, `x mod m == r`, and linear arithmetic guards).
+//!
+//! Mirrors: crates/zed-check/src/narrow.rs
+
+import check.lit.{eval_const_int};
+
+import check.narrow_arith.{ModGuardOutcome, extract_mod_guard, try_narrow_arith_cmp_const};
+
+import check.narrow_core.{
+  NarrowCtx,
+  apply_guard_1,
+  apply_narrowed_type,
+  apply_two_var_guard,
+  apply_var_cmp_const,
+  binop_to_raw_cmp,
+  expr_type_contradicts_pol,
+  flip_cmp,
+  lower_is_test_type,
+  negate_cmp,
+  resolve_single_var,
+};
+
+import check.narrow_float.{try_narrow_float_cmp};
+
+import check.narrow_union.{narrow_disj_branches, try_narrow_const_cmp};
+
+import check.s5b_core.env.{TypeEnv, env_effective_type};
+
+import check.s5b_core.env_tx.{env_mark_unreachable, env_set_narrowed};
+
+import domains.constraint.{CmpOp, VarId};
+
+import intern.interner.{StringInterner};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{arena_bool_lit};
+
+import types.arena_ops.{ty_diff, ty_inter};
+
+/// Narrows boolean definition [def_id] by intersecting (`positive == true`) or subtracting `val`.
+local narrow_bool_def(env: TypeEnv, def_id: DefId, val: bool, positive: bool) -> TypeEnv {
+  match env_effective_type(env, def_id) {
+    #none -> env,
+    cur_ty -> {
+      lit = arena_bool_lit(env.arena, val);
+      r = if positive then ty_inter(env.arena, [cur_ty, lit]) else ty_diff(env.arena, cur_ty, lit);
+      apply_narrowed_type(env with { arena = r.arena }, def_id, r.id)
+    },
+  }
+}
+
+/// Narrows `x == true` / `false != x` boolean literal comparisons.
+local try_narrow_bool_cmp(env: TypeEnv, ctx: NarrowCtx, cmp: CmpOp, lhs: ExprId, rhs: ExprId) -> (
+  TypeEnv,
+  bool,
+) {
+  is_eq_ne = match cmp { #eq -> true, #ne -> true, _ -> false };
+  if !is_eq_ne { (env, false) } else {
+    hit1 = match resolve_single_var(ctx.ast, ctx.resolved, lhs) {
+      #none -> #none,
+      def_id -> match arena_expr(ctx.ast, rhs) { #bool(b) -> (def_id, b), _ -> #none },
+    };
+    hit = match hit1 {
+      #none -> match arena_expr(ctx.ast, lhs) {
+        #bool(b) -> match resolve_single_var(ctx.ast, ctx.resolved, rhs) {
+          #none -> #none,
+          def_id -> (def_id, b),
+        },
+        _ -> #none,
+      },
+      h -> h,
+    };
+    match hit {
+      #none -> (env, false),
+      (def_id, b) -> (narrow_bool_def(env, def_id, b, match cmp { #eq -> true, _ -> false }), true),
+    }
+  }
+}
+
+/// Applies the classified outcome of an `x mod m (== | !=) r` guard.
+local apply_mod_guard_outcome(env: TypeEnv, outcome: ModGuardOutcome) -> TypeEnv = match outcome {
+  #mgCongruence(def_id, modulus, rem) -> apply_guard_1(env, def_id, #modEq(x: VarId(id: 0), modulus:, rem:)),
+  #mgUnreachable(def_id) -> env_mark_unreachable(env_set_narrowed(env, def_id, env.arena.never)),
+  #mgTautology -> env,
+};
+
+/// Narrows a comparison `lhs raw_op rhs == truthy` across float, bool, constant, mod, affine, and var-var.
+local narrow_comparison(
+  env: TypeEnv,
+  ctx: NarrowCtx,
+  raw_op: CmpOp,
+  truthy: bool,
+  lhs: ExprId,
+  rhs: ExprId,
+) -> TypeEnv {
+  (e0, f_done) = try_narrow_float_cmp(env, ctx, raw_op, truthy, lhs, rhs);
+  if f_done { e0 } else {
+    cmp = if truthy then raw_op else negate_cmp(raw_op);
+    (e1, b_done) = try_narrow_bool_cmp(e0, ctx, cmp, lhs, rhs);
+    if b_done { e1 } else {
+      (e2, c_done) = try_narrow_const_cmp(e1, ctx.ast, ctx.interner, cmp, lhs, rhs);
+      if c_done { e2 } else {
+        lv = resolve_single_var(ctx.ast, ctx.resolved, lhs);
+        rv = resolve_single_var(ctx.ast, ctx.resolved, rhs);
+        lc = eval_const_int(ctx.ast, ctx.interner, lhs);
+        rc = eval_const_int(ctx.ast, ctx.interner, rhs);
+        dir_hit = match lv {
+          #none -> match lc { #none -> #none, c -> match rv { #none -> #none, d -> (d, flip_cmp(cmp), c) } },
+          d -> match rc { #none -> #none, c -> (d, cmp, c) },
+        };
+        match dir_hit {
+          #none -> match extract_mod_guard(ctx, cmp, lhs, rhs) {
+            #none -> {
+              (e3, a1) = match rc {
+                #none -> (e2, false),
+                c -> try_narrow_arith_cmp_const(e2, ctx, lhs, cmp, c),
+              };
+              if a1 { e3 } else {
+                (e4, a2) = match lc {
+                  #none -> (e3, false),
+                  c -> try_narrow_arith_cmp_const(e3, ctx, rhs, flip_cmp(cmp), c),
+                };
+                if a2 { e4 } else {
+                  match lv {
+                    #none -> e4,
+                    xd -> match rv {
+                      #none -> e4,
+                      yd -> apply_two_var_guard(
+                        e4,
+                        xd,
+                        yd,
+                        #varCmpVar(x: VarId(id: 0), op: cmp, y: VarId(id: 1)),
+                      ),
+                    },
+                  }
+                }
+              }
+            },
+            outcome -> apply_mod_guard_outcome(e2, outcome),
+          },
+          (def_id, eff_cmp, val) -> apply_var_cmp_const(e2, def_id, eff_cmp, val),
+        }
+      }
+    }
+  }
+}
+
+/// Narrows `target_expr is [not] ast_ty` onto `def_id`.
+local narrow_is_test(
+  env: TypeEnv,
+  ctx: NarrowCtx,
+  target_expr: ExprId,
+  ast_ty: int,
+  positive: bool,
+) -> TypeEnv = match resolve_single_var(ctx.ast, ctx.resolved, target_expr) {
+  #none -> env,
+  def_id -> match env_effective_type(env, def_id) {
+    #none -> env,
+    cur_ty -> {
+      (e1, test_ty) = lower_is_test_type(env, ctx.ast, ctx.resolved, ctx.interner, ast_ty);
+      r = if positive then ty_inter(e1.arena, [cur_ty, test_ty]) else ty_diff(e1.arena, cur_ty, test_ty);
+      apply_narrowed_type(e1 with { arena = r.arena }, def_id, r.id)
+    },
+  },
+};
+
+/// Executes one worklist step for [narrow_condition_depth].
+local narrow_expr_step(
+  env: TypeEnv,
+  ctx: NarrowCtx,
+  expr_id: ExprId,
+  pol: bool,
+  rem_depth: int[0..=8],
+  stack: [(ExprId, bool)],
+  step_fn: (TypeEnv, ExprId, bool, int[0..=8]) -> TypeEnv,
+) -> (TypeEnv, [(ExprId, bool)]) = match arena_expr(ctx.ast, expr_id) {
+  #none -> (env, stack),
+  #bool(b) -> (if b != pol then env_mark_unreachable(env) else env, stack),
+  #unary(u) -> match u.op { #not -> (env, stack.push((u.operand, !pol))), #neg -> (env, stack) },
+  #annotated(a) -> (env, stack.push((a.expr, pol))),
+  #is(it_e) -> {
+    eff_pos = pol != it_e.negated;
+    (narrow_is_test(env, ctx, it_e.expr, it_e.ty, eff_pos), stack)
+  },
+  #name(_) -> match resolve_single_var(ctx.ast, ctx.resolved, expr_id) {
+    #none -> (env, stack),
+    def_id -> (narrow_bool_def(env, def_id, pol, true), stack),
+  },
+  #binary(b) -> match b.op {
+    #and -> if pol { (env, stack.push((b.rhs, true)).push((b.lhs, true))) } else {
+      bs = [[(b.lhs, false)], [(b.lhs, true), (b.rhs, false)]];
+      (narrow_disj_branches(env, bs, rem_depth, step_fn), stack)
+    },
+    #or -> if !pol { (env, stack.push((b.rhs, false)).push((b.lhs, false))) } else {
+      bs = [[(b.lhs, true)], [(b.lhs, false), (b.rhs, true)]];
+      (narrow_disj_branches(env, bs, rem_depth, step_fn), stack)
+    },
+    other -> match binop_to_raw_cmp(other) {
+      #none -> (env, stack),
+      raw_op -> (narrow_comparison(env, ctx, raw_op, pol, b.lhs, b.rhs), stack),
+    },
+  },
+  #parBool(pb) -> {
+    is_conj = match pb.op { #and -> pol, #or -> !pol };
+    if is_conj {
+      next_s = loop {
+        initial i = pb.operands.len - 1;
+        initial .s = stack;
+        while i >= 0;
+        s' = s.push((pb.operands[i] else #outOfBounds -> -1, pol));
+        i' = i - 1;
+      }.s;
+      (env, next_s)
+    } else {
+      bs = loop i {
+        initial .out: [[(ExprId, bool)]] = [];
+        while i < pb.operands.len;
+        out' = out.push([(pb.operands[i] else #outOfBounds -> -1, pol)]);
+      }.out;
+      (narrow_disj_branches(env, bs, rem_depth, step_fn), stack)
+    }
+  },
+  _ -> (env, stack),
+};
+
+/// Bounded-depth recursive driver for [narrow_condition] counting down `rem_depth` from `8` to `0`.
+narrow_condition_depth(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  cond: ExprId,
+  truthy: bool,
+  rem_depth: int[0..=8],
+) -> TypeEnv {
+  ctx = NarrowCtx(ast:, resolved:, interner: it);
+  step_fn = (e: TypeEnv, eid: ExprId, p: bool, rem: int[0..=8]) -> if rem == 0 { e } else {
+    narrow_condition_depth(e, ast, resolved, it, eid, p, rem - 1)
+  };
+  loop {
+    initial .e = env;
+    initial .stack: [(ExprId, bool)] = [(cond, truthy)];
+    while stack.len > 0 && !e.unreachable;
+    (rest, _pair_1) = stack.pop() else #empty -> ([], (-1, true));
+    (eid, pol) = _pair_1;
+    if expr_type_contradicts_pol(e, eid, pol) {
+      e' = env_mark_unreachable(e);
+      stack' = [];
+    } else {
+      (e1, s1) = narrow_expr_step(e, ctx, eid, pol, rem_depth, rest, step_fn);
+      e' = e1;
+      stack' = s1;
+    };
+  }.e
+}
+
+/// Applies all sound occurrence and domain narrowings implied by `cond == truthy` into [env].
+narrow_condition(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  cond: ExprId,
+  truthy: bool,
+) -> TypeEnv = narrow_condition_depth(env, ast, resolved, it, cond, truthy, 8);

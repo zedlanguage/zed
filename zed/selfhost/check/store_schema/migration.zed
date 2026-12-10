@@ -1,0 +1,104 @@
+//! Top-level versioned `store(...)` schema evolution verification entrypoints (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/store_schema/migration.rs
+
+import check.store_schema.migration_checks.{
+  check_column_evolution,
+  check_primary_key_evolution,
+  check_unique_index_evolution,
+};
+
+import check.store_schema.migration_plan.{index_plan_steps};
+
+import check.store_schema.types.{
+  MigrationChange,
+  MigrationPlan,
+  MigrationReport,
+  ValidatedStoreSchema,
+  VersionedStoreSchema,
+  e_store_migration_breaking,
+  sym_name,
+};
+
+import check.store_schema.validate.{validate_store_schema};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId};
+
+import types.arena_node.{TypeArena};
+
+/// Result of [check_validated_migration] or [check_store_migration].
+type CheckMigrationRes = #ok(MigrationReport) | #err([DiagDoc]);
+
+/// Verifies a [MigrationPlan] transitioning between already-validated [from] and [to] schemas.
+check_validated_migration(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  plan: MigrationPlan,
+  arena: TypeArena,
+  it: StringInterner,
+) -> CheckMigrationRes {
+  d0: [DiagDoc] = if from.raw.version != plan.from_version || to.raw.version != plan.to_version {
+    [
+      diag_error(
+        e_store_migration_breaking(),
+        plan.span,
+        "migration plan version mismatch for store `" ++ sym_name(it, to.raw.name) ++ "`",
+      ),
+    ]
+  } else { [] };
+  d1 = if to.raw.version <= from.raw.version {
+    d0.push(
+      diag_error(
+        e_store_migration_breaking(),
+        plan.span,
+        "target schema version must be strictly greater than source schema version",
+      ),
+    )
+  } else { d0 };
+  (indexed, d2) = index_plan_steps(from, to, plan, it, d1);
+  d3 = check_primary_key_evolution(from, to, indexed, it, d2);
+  (c1, d4) = check_column_evolution(from, to, indexed, arena, it, [], d3);
+  (c2, d5) = check_unique_index_evolution(from, to, indexed, it, c1, d4);
+  if d5.len > 0 { #err(d5) } else {
+    all_lossless = loop i {
+      initial .ok = true;
+      while i < c2.len && ok;
+      ch = c2[i]
+        else #outOfBounds -> MigrationChange(
+          kind: #mcColumnAddedSafe,
+          subject: SymId(raw: 0),
+          lossless: true,
+        );
+      if !ch.lossless {
+        ok' = false;
+      };
+    }.ok;
+    #ok(
+      MigrationReport(
+        from_version: from.raw.version,
+        to_version: to.raw.version,
+        from_fingerprint: from.fingerprint,
+        to_fingerprint: to.fingerprint,
+        changes: c2,
+        all_lossless:,
+      ),
+    )
+  }
+}
+
+/// Validates [from_raw] and [to_raw] schemas and verifies [plan] end-to-end.
+check_store_migration(
+  from_raw: VersionedStoreSchema,
+  to_raw: VersionedStoreSchema,
+  plan: MigrationPlan,
+  arena: TypeArena,
+  it: StringInterner,
+) -> CheckMigrationRes = match validate_store_schema(from_raw, it) {
+  #err(ds) -> #err(ds),
+  #ok(from_v) -> match validate_store_schema(to_raw, it) {
+    #err(ds) -> #err(ds),
+    #ok(to_v) -> check_validated_migration(from_v, to_v, plan, arena, it),
+  },
+};

@@ -1,0 +1,300 @@
+//! Pure algebraic folding helpers for `check.witness.extract`: linear/rational combination, negation,
+//! exponentiation, modulo/division, and opaque coordinate dependency propagation.
+//!
+//! Mirrors: crates/zed-check/src/witness/algebra.rs
+
+import domains.core_rat.{Rat, rat_add, rat_from_int, rat_is_zero, rat_mul, rat_neg, rat_one, rat_zero};
+
+import domains.injective.types.{IntTerm, KeyExpr, PieceBranch, RatTerm};
+
+import domains.injective.types_ops.{sort_dedup_ints};
+
+import syntax.ast.expr_ops.{BinOp};
+
+/// Empty opaque key expression carrying no value or coordinate dependencies.
+opaque_empty() -> KeyExpr = #opaque(depends_on_value: false, depends_on_coords: []);
+
+/// Collapses arbitrary child [KeyExpr]s into a conservative `#opaque` preserving all coordinate/value deps.
+merge_opaque(children: [KeyExpr], extra_value_dep: bool) -> KeyExpr {
+  st = loop {
+    initial .stack = children;
+    initial .dep_val = extra_value_dep;
+    initial .coords: [int] = [];
+    while stack.len > 0;
+    empty_ke: [KeyExpr] = [];
+    (s_rest, cur) = stack.pop() else #empty -> (empty_ke, opaque_empty());
+    match cur {
+      #coord(c) -> {
+        stack' = s_rest;
+        coords' = coords.push(c);
+      },
+      #intPow(c, _) -> {
+        stack' = s_rest;
+        coords' = coords.push(c);
+      },
+      #bitSwizzle(c, _, _, _) -> {
+        stack' = s_rest;
+        coords' = coords.push(c);
+      },
+      #uniqueField(_, c, _, _) -> {
+        stack' = s_rest;
+        coords' = coords.push(c);
+      },
+      #intLinear(terms, _) -> {
+        stack' = s_rest;
+        coords' = loop i {
+          initial .cs = coords;
+          while i < terms.len;
+          t = terms[i] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
+          cs' = cs.push(t.coord);
+        }.cs;
+      },
+      #ratLinear(terms, _) -> {
+        stack' = s_rest;
+        coords' = loop i {
+          initial .cs = coords;
+          while i < terms.len;
+          t = terms[i] else #outOfBounds -> RatTerm(coord: 0, coeff: rat_zero());
+          cs' = cs.push(t.coord);
+        }.cs;
+      },
+      #tag(_, inner) -> {
+        stack' = s_rest.push(inner);
+      },
+      #modExpr(inner, _) -> {
+        stack' = s_rest.push(inner);
+      },
+      #divExpr(inner, _) -> {
+        stack' = s_rest.push(inner);
+      },
+      #tuple(es) -> {
+        stack' = s_rest.concat(es);
+      },
+      #verifiedCall(_, es, _, _) -> {
+        stack' = s_rest.concat(es);
+      },
+      #piecewise(c, branches) -> {
+        coords' = coords.push(c);
+        stack' = loop i {
+          initial .s = s_rest;
+          while i < branches.len;
+          b = branches[i] else #outOfBounds -> PieceBranch(domain: #empty, expr: opaque_empty());
+          s' = s.push(b.expr);
+        }.s;
+      },
+      #opaque(dv, dc) -> {
+        stack' = s_rest;
+        dep_val' = dep_val || dv;
+        coords' = coords.concat(dc);
+      },
+      _ -> {
+        stack' = s_rest;
+      },
+    };
+  };
+  #opaque(depends_on_value: st.dep_val, depends_on_coords: sort_dedup_ints(st.coords))
+}
+
+/// Negates an extracted [KeyExpr], preserving exact integer/rational linearity.
+negate_key_expr(expr: KeyExpr) -> KeyExpr = match expr {
+  #constInt(n) -> #constInt(n: -n),
+  #constRat(r) -> #constRat(r: rat_neg(r)),
+  #coord(c) -> #intLinear(terms: [IntTerm(coord: c, coeff: -1)], offset: 0),
+  #intLinear(terms, offset) -> {
+    nt = loop i {
+      initial .out: [IntTerm] = [];
+      while i < terms.len;
+      t = terms[i] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
+      out' = out.push(IntTerm(coord: t.coord, coeff: -t.coeff));
+    }.out;
+    #intLinear(terms: nt, offset: -offset)
+  },
+  #ratLinear(terms, offset) -> {
+    nt = loop i {
+      initial .out: [RatTerm] = [];
+      while i < terms.len;
+      t = terms[i] else #outOfBounds -> RatTerm(coord: 0, coeff: rat_zero());
+      out' = out.push(RatTerm(coord: t.coord, coeff: rat_neg(t.coeff)));
+    }.out;
+    #ratLinear(terms: nt, offset: rat_neg(offset))
+  },
+  other -> merge_opaque([other], false),
+};
+
+/// Extracts integer linear form `(terms, offset)` when [expr] is integer-linear.
+local as_int_linear(expr: KeyExpr) -> ([IntTerm], int) | #none = match expr {
+  #constInt(n) -> ([], n),
+  #coord(c) -> ([IntTerm(coord: c, coeff: 1)], 0),
+  #intLinear(terms, offset) -> (terms, offset),
+  _ -> #none,
+};
+
+/// Extracts rational linear form `(terms, offset)` when [expr] is rational- or integer-linear.
+local as_rat_linear(expr: KeyExpr) -> ([RatTerm], Rat) | #none = match expr {
+  #constRat(r) -> ([], r),
+  #constInt(n) -> ([], rat_from_int(n)),
+  #coord(c) -> ([RatTerm(coord: c, coeff: rat_one())], rat_zero()),
+  #ratLinear(terms, offset) -> (terms, offset),
+  #intLinear(terms, offset) -> {
+    rts = loop i {
+      initial .out: [RatTerm] = [];
+      while i < terms.len;
+      t = terms[i] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
+      out' = out.push(RatTerm(coord: t.coord, coeff: rat_from_int(t.coeff)));
+    }.out;
+    (rts, rat_from_int(offset))
+  },
+  _ -> #none,
+};
+
+/// Normalizes combined integer linear terms sorted by coordinate with zero terms dropped.
+local normalize_int_linear(lt: [IntTerm], rt: [IntTerm], offset: int) -> KeyExpr {
+  all = lt.concat(rt);
+  m = loop i {
+    initial .acc: Map(int, int) = Map();
+    while i < all.len;
+    t = all[i] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
+    prev = acc.get(t.coord) else #notFound -> 0;
+    acc' = acc.set(t.coord, prev + t.coeff);
+  }.acc;
+  ks = sort_dedup_ints(m.keys());
+  terms = loop i {
+    initial .out: [IntTerm] = [];
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    v = m.get(k) else #notFound -> 0;
+    if v != 0 {
+      out' = out.push(IntTerm(coord: k, coeff: v));
+    };
+  }.out;
+  if terms.len == 0 { #constInt(n: offset) } else if terms.len == 1 && offset == 0 {
+    t0 = terms[0] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
+    if t0.coeff == 1 then #coord(c: t0.coord) else #intLinear(terms:, offset:)
+  } else { #intLinear(terms:, offset:) }
+}
+
+/// Normalizes combined rational linear terms sorted by coordinate with zero terms dropped.
+local normalize_rat_linear(lt: [RatTerm], rt: [RatTerm], offset: Rat) -> KeyExpr {
+  all = lt.concat(rt);
+  m = loop i {
+    initial .acc: Map(int, Rat) = Map();
+    while i < all.len;
+    t = all[i] else #outOfBounds -> RatTerm(coord: 0, coeff: rat_zero());
+    prev = acc.get(t.coord) else #notFound -> rat_zero();
+    acc' = acc.set(t.coord, rat_add(prev, t.coeff));
+  }.acc;
+  ks = sort_dedup_ints(m.keys());
+  terms = loop i {
+    initial .out: [RatTerm] = [];
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    v = m.get(k) else #notFound -> rat_zero();
+    if !rat_is_zero(v) {
+      out' = out.push(RatTerm(coord: k, coeff: v));
+    };
+  }.out;
+  if terms.len == 0 then #constRat(r: offset) else #ratLinear(terms:, offset:)
+}
+
+/// Scales integer linear form by constant [scale].
+local scale_int_linear(terms: [IntTerm], offset: int, scale: int) -> KeyExpr {
+  if scale == 0 { #constInt(n: 0) } else {
+    scaled = loop i {
+      initial .out: [IntTerm] = [];
+      while i < terms.len;
+      t = terms[i] else #outOfBounds -> IntTerm(coord: 0, coeff: 0);
+      v = t.coeff * scale;
+      if v != 0 {
+        out' = out.push(IntTerm(coord: t.coord, coeff: v));
+      };
+    }.out;
+    if scaled.len == 0 { #constInt(n: offset * scale) } else {
+      #intLinear(terms: scaled, offset: offset * scale)
+    }
+  }
+}
+
+/// Scales rational linear form by constant [scale].
+local scale_rat_linear(terms: [RatTerm], offset: Rat, scale: Rat) -> KeyExpr {
+  if rat_is_zero(scale) { #constRat(r: rat_zero()) } else {
+    scaled = loop i {
+      initial .out: [RatTerm] = [];
+      while i < terms.len;
+      t = terms[i] else #outOfBounds -> RatTerm(coord: 0, coeff: rat_zero());
+      v = rat_mul(t.coeff, scale);
+      if !rat_is_zero(v) {
+        out' = out.push(RatTerm(coord: t.coord, coeff: v));
+      };
+    }.out;
+    if scaled.len == 0 { #constRat(r: rat_mul(offset, scale)) } else {
+      #ratLinear(terms: scaled, offset: rat_mul(offset, scale))
+    }
+  }
+}
+
+/// Combines [lhs] and [rhs] under `+` or `-`.
+local combine_add_sub(lhs: KeyExpr, rhs: KeyExpr, sub: bool) -> KeyExpr {
+  r = if sub then negate_key_expr(rhs) else rhs;
+  int_res: KeyExpr | #none = match as_int_linear(lhs) {
+    #none -> #none,
+    (lt, lo) -> match as_int_linear(r) { #none -> #none, (rt, ro) -> normalize_int_linear(lt, rt, lo + ro) },
+  };
+  match int_res {
+    #none -> match as_rat_linear(lhs) {
+      #none -> merge_opaque([lhs, r], false),
+      (lt, lo) -> match as_rat_linear(r) {
+        #none -> merge_opaque([lhs, r], false),
+        (rt, ro) -> normalize_rat_linear(lt, rt, rat_add(lo, ro)),
+      },
+    },
+    res -> res,
+  }
+}
+
+/// Combines [lhs] and [rhs] under `*`.
+local combine_mul(lhs: KeyExpr, rhs: KeyExpr) -> KeyExpr = match lhs {
+  #constInt(sc) -> match as_int_linear(rhs) {
+    #none -> merge_opaque([lhs, rhs], false),
+    (ts, off) -> scale_int_linear(ts, off, sc),
+  },
+  #constRat(sc) -> match as_rat_linear(rhs) {
+    #none -> merge_opaque([lhs, rhs], false),
+    (ts, off) -> scale_rat_linear(ts, off, sc),
+  },
+  _ -> match rhs {
+    #constInt(sc) -> match as_int_linear(lhs) {
+      #none -> merge_opaque([lhs, rhs], false),
+      (ts, off) -> scale_int_linear(ts, off, sc),
+    },
+    #constRat(sc) -> match as_rat_linear(lhs) {
+      #none -> merge_opaque([lhs, rhs], false),
+      (ts, off) -> scale_rat_linear(ts, off, sc),
+    },
+    _ -> merge_opaque([lhs, rhs], false),
+  },
+};
+
+/// Combines two extracted [KeyExpr] operands under binary operator [op].
+combine_binary(op: BinOp, lhs: KeyExpr, rhs: KeyExpr) -> KeyExpr = match op {
+  #add -> combine_add_sub(lhs, rhs, false),
+  #sub -> combine_add_sub(lhs, rhs, true),
+  #mul -> combine_mul(lhs, rhs),
+  #intDiv -> match rhs {
+    #constInt(d) -> if d > 0 then #divExpr(inner: lhs, divisor: d) else merge_opaque([lhs, rhs], false),
+    _ -> merge_opaque([lhs, rhs], false),
+  },
+  #mod -> match rhs {
+    #constInt(m) -> if m > 0 then #modExpr(inner: lhs, modulus: m) else merge_opaque([lhs, rhs], false),
+    _ -> merge_opaque([lhs, rhs], false),
+  },
+  #pow -> match lhs {
+    #coord(c) -> match rhs {
+      #constInt(e) -> if e >= 0 && e <= 4294967295 { #intPow(coord: c, exp: e) } else {
+        merge_opaque([lhs, rhs], false)
+      },
+      _ -> merge_opaque([lhs, rhs], false),
+    },
+    _ -> merge_opaque([lhs, rhs], false),
+  },
+  _ -> merge_opaque([lhs, rhs], false),
+};

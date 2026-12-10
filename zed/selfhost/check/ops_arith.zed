@@ -1,0 +1,336 @@
+//! Arithmetic, concatenation, and ordering transfer helpers for `check.ops`.
+//!
+//! Mirrors: crates/zed-check/src/ops.rs
+
+import check.ops_num.{extract_float_domain, extract_int_domain, synth_float_arith, synth_int_pow_arena};
+
+import check.s5b_core.diag_helpers.{invalid_op_diag, push_constrained_diag};
+
+import check.s5b_core.env.{TypeEnv, env_is_disjoint, env_is_subtype};
+
+import check.s5b_core.types_base.{DivZeroOrigin};
+
+import domains.congruence.{cong_top};
+
+import domains.interval.{iv_as_singleton, iv_at_least, iv_is_empty, iv_meet, iv_rem_euclid};
+
+import domains.product.{
+  IntDomain,
+  idom_add,
+  idom_div_euclid,
+  idom_join,
+  idom_mul,
+  idom_pow,
+  idom_reduce,
+  idom_sub,
+  idom_top,
+};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{
+  arena_array,
+  arena_array_len,
+  arena_float,
+  arena_int_domain,
+  arena_int_interval,
+  arena_int_singleton,
+};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.float_domain.{float_domain_kind, float_kind_eq};
+
+import types.subtype.{is_subtype};
+
+/// Binary operator inputs packed to keep operator transfer signatures compact.
+struct BinOpInput { expr_id: ExprId, op: BinOp, lhs_ty: TypeId, rhs_ty: TypeId, rhs_span: Span, span: Span }
+
+/// Checks whether both [lhs] and [rhs] are subtypes of [target].
+local both_sub(arena: TypeArena, lhs: TypeId, rhs: TypeId, target: TypeId) -> bool {
+  ok_l = match is_subtype(arena, lhs.raw, target.raw) { #ok(b) -> b, #refusal(_) -> false };
+  ok_l && match is_subtype(arena, rhs.raw, target.raw) { #ok(b) -> b, #refusal(_) -> false }
+}
+
+/// Returns `true` when [lhs] and [rhs] share a compatible ordered carrier.
+same_ordered_carrier(arena: TypeArena, lhs: TypeId, rhs: TypeId) -> bool {
+  if both_sub(arena, lhs, rhs, arena.int_ty)
+    || both_sub(arena, lhs, rhs, arena.rat_ty)
+    || both_sub(arena, lhs, rhs, arena.str_ty)
+    || both_sub(arena, lhs, rhs, arena.bytes_ty) { true } else {
+    match extract_float_domain(arena, lhs) {
+      #none -> false,
+      fa -> match extract_float_domain(arena, rhs) {
+        #none -> false,
+        fb -> float_kind_eq(float_domain_kind(fa), float_domain_kind(fb)),
+      },
+    }
+  }
+}
+
+/// Checks ordering `<`, `<=`, `>`, `>=` operands for a compatible ordered carrier.
+synth_ordering(env: TypeEnv, it: StringInterner, op: BinOp, lhs: TypeId, rhs: TypeId, span: Span) -> (
+  TypeEnv,
+  TypeId,
+) {
+  e1 = if !same_ordered_carrier(env.arena, lhs, rhs) {
+    d = invalid_op_diag(
+      env.arena,
+      it,
+      span,
+      bin_op_as_str(op),
+      [lhs, rhs],
+      "comparison operands must share a compatible ordered carrier",
+    );
+    push_constrained_diag(env, it, d)
+  } else { env };
+  (e1, e1.arena.bool_ty)
+}
+
+/// Extracts joined element type and optional length domain for an array subtype.
+extract_array_shape(arena: TypeArena, ty: TypeId) -> (TypeArena, TypeId, IntDomain | #none) | #none {
+  aa = arena_array(arena, arena.any);
+  ok = match is_subtype(aa.arena, ty.raw, aa.id.raw) { #ok(b) -> b, #refusal(_) -> false };
+  if !ok { #none } else {
+    empty_tids: [TypeId] = [];
+    st = loop {
+      initial .stack: [TypeId] = [ty];
+      initial .elems: [TypeId] = [];
+      initial .has_len = false;
+      initial .len_dom: IntDomain | #none = #none;
+      while stack.len > 0;
+      (rest, cur) = stack.pop() else #empty -> (empty_tids, aa.arena.never);
+      match arena_get(aa.arena, cur) {
+        #array(elem, len_opt) -> {
+          stack' = rest;
+          elems' = elems.push(elem);
+          if !has_len {
+            has_len' = true;
+            len_dom' = len_opt;
+          } else {
+            len_dom' = match len_dom {
+              #none -> #none,
+              prev -> match len_opt { #none -> #none, nxt -> idom_join(prev, nxt) },
+            };
+          };
+        },
+        #union(items) -> {
+          next_s = loop j {
+            initial .s = rest;
+            while j < items.len;
+            s' = s.push(items[j] else #outOfBounds -> aa.arena.never);
+          }.s;
+          stack' = next_s;
+        },
+        #diff(base, _) -> {
+          stack' = rest.push(base);
+        },
+        _ -> {
+          stack' = rest;
+          elems' = elems.push(aa.arena.any);
+          has_len' = true;
+          len_dom' = #none;
+        },
+      };
+    };
+    u = ty_union(aa.arena, st.elems);
+    (u.arena, u.id, st.len_dom)
+  }
+}
+
+/// Checks `++` concatenation on `Utf8String`, `Bytes`, or array operands.
+synth_concat(env: TypeEnv, it: StringInterner, expr_id: ExprId, lhs: TypeId, rhs: TypeId, span: Span) -> (
+  TypeEnv,
+  TypeId,
+) {
+  if env_is_subtype(env, lhs, env.arena.str_ty) && env_is_subtype(env, rhs, env.arena.str_ty) {
+    (env, env.arena.str_ty)
+  } else if env_is_subtype(env, lhs, env.arena.bytes_ty) && env_is_subtype(env, rhs, env.arena.bytes_ty) {
+    (env with { coll_ops = env.coll_ops.set(expr_id, #bytesConcat) }, env.arena.bytes_ty)
+  } else {
+    match extract_array_shape(env.arena, lhs) {
+      #none -> {
+        d = invalid_op_diag(
+          env.arena,
+          it,
+          span,
+          "++",
+          [lhs, rhs],
+          "`++` requires two `Utf8String`, `Bytes`, or array operands",
+        );
+        (push_constrained_diag(env, it, d), env.arena.never)
+      },
+      (a1, elem_l, len_l) -> match extract_array_shape(a1, rhs) {
+        #none -> {
+          e1 = env with { arena = a1 };
+          d = invalid_op_diag(
+            e1.arena,
+            it,
+            span,
+            "++",
+            [lhs, rhs],
+            "`++` requires two `Utf8String`, `Bytes`, or array operands",
+          );
+          (push_constrained_diag(e1, it, d), e1.arena.never)
+        },
+        (a2, elem_r, len_r) -> {
+          eu = ty_union(a2, [elem_l, elem_r]);
+          res = match len_l {
+            #none -> arena_array(eu.arena, eu.id),
+            da -> match len_r {
+              #none -> arena_array(eu.arena, eu.id),
+              db -> arena_array_len(eu.arena, eu.id, idom_add(da, db)),
+            },
+          };
+          e1 = env with { arena = res.arena, coll_ops = env.coll_ops.set(expr_id, #arrayConcat) };
+          (e1, res.id)
+        },
+      },
+    }
+  }
+}
+
+/// Synthesizes integer Euclidean division `a div b` with static nonzero proof.
+local synth_int_div(env: TypeEnv, input: BinOpInput, dl: IntDomain, dr: IntDomain, rhs: TypeId) -> (
+  TypeEnv,
+  TypeId,
+) {
+  zr = arena_int_singleton(env.arena, 0);
+  e0 = env with { arena = zr.arena };
+  proved_nonzero = env_is_disjoint(e0, rhs, zr.id);
+  (e1, base) = match idom_div_euclid(dl, dr) {
+    #none -> (e0, e0.arena.never),
+    d -> {
+      r = arena_int_domain(e0.arena, d);
+      (e0 with { arena = r.arena }, r.id)
+    },
+  };
+  if proved_nonzero { (e1, base) } else {
+    u = ty_union(e1.arena, [base, e1.div_by_zero_ty]);
+    org = DivZeroOrigin(expr_span: input.span, divisor_span: input.rhs_span);
+    (e1 with { arena = u.arena, div_origins = e1.div_origins.set(input.expr_id, org) }, u.id)
+  }
+}
+
+/// Synthesizes integer Euclidean modulus `a mod b` requiring `b >= 1`.
+local synth_int_mod(env: TypeEnv, input: BinOpInput, dl: IntDomain, dr: IntDomain, rhs: TypeId) -> (
+  TypeEnv,
+  TypeId,
+) {
+  pos_iv = iv_at_least(1);
+  pr = arena_int_interval(env.arena, pos_iv);
+  e0 = env with { arena = pr.arena };
+  proved_pos = env_is_subtype(e0, rhs, pr.id);
+  pos_dr = iv_meet(dr.interval, pos_iv);
+  (e1, base) = if iv_is_empty(pos_dr) { (e0, e0.arena.never) } else {
+    out_iv = iv_rem_euclid(dl.interval, pos_dr);
+    match idom_reduce(out_iv, cong_top(), #none) {
+      #none -> (e0, e0.arena.never),
+      d -> {
+        r = arena_int_domain(e0.arena, d);
+        (e0 with { arena = r.arena }, r.id)
+      },
+    }
+  };
+  if proved_pos { (e1, base) } else {
+    u = ty_union(e1.arena, [base, e1.div_by_zero_ty]);
+    org = DivZeroOrigin(expr_span: input.span, divisor_span: input.rhs_span);
+    (e1 with { arena = u.arena, div_origins = e1.div_origins.set(input.expr_id, org) }, u.id)
+  }
+}
+
+/// Synthesizes integer arithmetic (`+`, `-`, `*`, `/`, `div`, `mod`, `^`) with division-by-zero proofs.
+local synth_int_arith(env: TypeEnv, input: BinOpInput, lhs: TypeId, rhs: TypeId) -> (TypeEnv, TypeId) {
+  dl = match extract_int_domain(env.arena, lhs) { #none -> idom_top(), d -> d };
+  dr = match extract_int_domain(env.arena, rhs) { #none -> idom_top(), d -> d };
+  match input.op {
+    #add -> {
+      r = arena_int_domain(env.arena, idom_add(dl, dr));
+      (env with { arena = r.arena }, r.id)
+    },
+    #sub -> {
+      r = arena_int_domain(env.arena, idom_sub(dl, dr));
+      (env with { arena = r.arena }, r.id)
+    },
+    #mul -> {
+      r = arena_int_domain(env.arena, idom_mul(dl, dr));
+      (env with { arena = r.arena }, r.id)
+    },
+    #div -> synth_int_div(env, input, dl, dr, rhs),
+    #intDiv -> synth_int_div(env, input, dl, dr, rhs),
+    #mod -> synth_int_mod(env, input, dl, dr, rhs),
+    #pow -> match iv_as_singleton(dr.interval) {
+      #none -> {
+        r = synth_int_pow_arena(env.arena, dl.interval, dr.interval);
+        (env with { arena = r.arena }, r.id)
+      },
+      ev -> if ev >= 0 && ev <= 256 {
+        r = arena_int_domain(env.arena, idom_pow(dl, ev));
+        (env with { arena = r.arena }, r.id)
+      } else {
+        r = synth_int_pow_arena(env.arena, dl.interval, dr.interval);
+        (env with { arena = r.arena }, r.id)
+      },
+    },
+    _ -> (env, env.arena.int_ty),
+  }
+}
+
+/// Dispatches numeric arithmetic across `int`, matching float carriers, and `rat`.
+synth_arith(env: TypeEnv, it: StringInterner, input: BinOpInput, lhs: TypeId, rhs: TypeId) -> (
+  TypeEnv,
+  TypeId,
+) {
+  if env_is_subtype(env, lhs, env.arena.int_ty) && env_is_subtype(env, rhs, env.arena.int_ty) {
+    synth_int_arith(env, input, lhs, rhs)
+  } else {
+    is_int_only = match input.op { #intDiv -> true, #mod -> true, _ -> false };
+    float_hit = if is_int_only { #none } else {
+      match extract_float_domain(env.arena, lhs) {
+        #none -> #none,
+        fa -> match extract_float_domain(env.arena, rhs) {
+          #none -> #none,
+          fb -> if float_kind_eq(float_domain_kind(fa), float_domain_kind(fb)) {
+            synth_float_arith(input.op, fa, fb)
+          } else { #none },
+        },
+      }
+    };
+    match float_hit {
+      #none -> if !is_int_only
+        && env_is_subtype(env, lhs, env.arena.rat_ty)
+        && env_is_subtype(env, rhs, env.arena.rat_ty) {
+        match input.op {
+          #div -> {
+            org = DivZeroOrigin(expr_span: input.span, divisor_span: input.rhs_span);
+            u = ty_union(env.arena, [env.arena.rat_ty, env.div_by_zero_ty]);
+            (env with { arena = u.arena, div_origins = env.div_origins.set(input.expr_id, org) }, u.id)
+          },
+          _ -> (env, env.arena.rat_ty),
+        }
+      } else {
+        d = invalid_op_diag(
+          env.arena,
+          it,
+          input.span,
+          bin_op_as_str(input.op),
+          [lhs, rhs],
+          "arithmetic operands must share a compatible numeric carrier",
+        );
+        (push_constrained_diag(env, it, d), env.arena.never)
+      },
+      fd -> {
+        r = arena_float(env.arena, fd);
+        (env with { arena = r.arena }, r.id)
+      },
+    }
+  }
+}

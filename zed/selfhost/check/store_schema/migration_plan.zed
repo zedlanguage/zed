@@ -1,0 +1,336 @@
+//! `O(|steps|)` migration-plan step indexer and transform target validator (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/store_schema/migration_plan.rs
+
+import check.store_schema.types.{
+  MigrationMode,
+  MigrationPlan,
+  MigrationStep,
+  ValidatedStoreSchema,
+  e_store_migration_breaking,
+  e_store_migration_lossy,
+  sym_name,
+  validated_schema_column,
+};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+/// Indexed `O(1)` lookup tables over a [MigrationPlan]'s steps.
+struct IndexedPlan {
+  rename_by_from: Map(int, (SymId, Span)),
+  rename_by_to: Map(int, (SymId, Span)),
+  backfill_by_to: Map(int, Span),
+  convert_by_to: Map(int, (SymId, bool, Span)),
+  convert_by_from: Map(int, SymId),
+  coalesce_by_col: Map(int, Span),
+  drop_by_from: Map(int, (SymId | #none, bool, Span)),
+  archive_by_to: Map(int, (SymId, Span)),
+  source_consumers: Set(int),
+  dedup_by_idx: Map(int, Span),
+  pk_rebuild: (bool, Span) | #none,
+}
+
+/// Creates an empty [IndexedPlan].
+indexed_plan_new() -> IndexedPlan = IndexedPlan(
+  rename_by_from: Map(),
+  rename_by_to: Map(),
+  backfill_by_to: Map(),
+  convert_by_to: Map(),
+  convert_by_from: Map(),
+  coalesce_by_col: Map(),
+  drop_by_from: Map(),
+  archive_by_to: Map(),
+  source_consumers: Set(),
+  dedup_by_idx: Map(),
+  pk_rebuild: #none,
+);
+
+/// Helper verifying [col] exists in [schema], appending a diagnostic when missing.
+local require_col_in(
+  schema: ValidatedStoreSchema,
+  col: SymId,
+  side: Utf8String,
+  span: Span,
+  it: StringInterner,
+  diags: [DiagDoc],
+) -> [DiagDoc] = match validated_schema_column(schema, col) {
+  #none -> diags.push(
+    diag_error(
+      e_store_migration_breaking(),
+      span,
+      "migration step references missing " ++ side ++ " column `" ++ sym_name(it, col) ++ "`",
+    ),
+  ),
+  _ -> diags,
+};
+
+/// Verifies a transform name is non-empty.
+local require_tx_name(tname: SymId, span: Span, it: StringInterner, diags: [DiagDoc]) -> [DiagDoc] {
+  if sym_name(it, tname).byte_len == 0 {
+    diags.push(diag_error(e_store_migration_breaking(), span, "migration transform name must not be empty"))
+  } else { diags }
+}
+
+/// Checks if a column is already claimed as a source consumer or target writer.
+local claim_col(
+  set: Set(int),
+  col: SymId,
+  role: Utf8String,
+  span: Span,
+  it: StringInterner,
+  diags: [DiagDoc],
+) -> (Set(int), [DiagDoc]) {
+  if set.contains(col.raw) {
+    d = diag_error(
+      e_store_migration_breaking(),
+      span,
+      "conflicting migration steps on " ++ role ++ " column `" ++ sym_name(it, col) ++ "`",
+    );
+    (set, diags.push(d))
+  } else { (set.insert(col.raw), diags) }
+}
+
+/// Indexes a `#mtDropWithTransform` step.
+local index_drop_step(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  is_strict: bool,
+  fc: SymId,
+  arch: SymId | #none,
+  lossless: bool,
+  tname: SymId,
+  sp: Span,
+  it: StringInterner,
+  idx: IndexedPlan,
+  tw: Set(int),
+  ds: [DiagDoc],
+) -> (IndexedPlan, Set(int), [DiagDoc]) {
+  d0 = require_col_in(from, fc, "source", sp, it, require_tx_name(tname, sp, it, ds));
+  d1 = if is_strict && !lossless {
+    d0.push(
+      diag_error(
+        e_store_migration_lossy(),
+        sp,
+        "lossy DropWithTransform on `" ++ sym_name(it, fc) ++ "` rejected under StrictLossless mode",
+      ),
+    )
+  } else { d0 };
+  (sc1, d2) = claim_col(idx.source_consumers, fc, "source", sp, it, d1);
+  match arch {
+    #none -> (
+      idx with { source_consumers = sc1, drop_by_from = idx.drop_by_from.set(fc.raw, (#none, lossless, sp)) },
+      tw,
+      d2,
+    ),
+    ac -> {
+      da = require_col_in(to, ac, "target", sp, it, d2);
+      (tw_a, db) = claim_col(tw, ac, "target", sp, it, da);
+      (
+        idx with {
+          source_consumers = sc1,
+          drop_by_from = idx.drop_by_from.set(fc.raw, (ac, lossless, sp)),
+          archive_by_to = idx.archive_by_to.set(ac.raw, (fc, sp)),
+        },
+        tw_a,
+        db,
+      )
+    },
+  }
+}
+
+/// Indexes a `#mtConvertType` step.
+local index_convert_step(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  is_strict: bool,
+  fc: SymId,
+  tc: SymId,
+  lossless: bool,
+  tname: SymId,
+  sp: Span,
+  it: StringInterner,
+  idx: IndexedPlan,
+  tw: Set(int),
+  ds: [DiagDoc],
+) -> (IndexedPlan, Set(int), [DiagDoc]) {
+  d0 = require_col_in(from, fc, "source", sp, it, require_tx_name(tname, sp, it, ds));
+  d1 = require_col_in(to, tc, "target", sp, it, d0);
+  d2 = if is_strict && !lossless {
+    msg = "lossy ConvertType on `" ++ sym_name(it, tc) ++ "` rejected under StrictLossless mode";
+    d1.push(diag_error(e_store_migration_lossy(), sp, msg))
+  } else { d1 };
+  (sc1, d3) = claim_col(idx.source_consumers, fc, "source", sp, it, d2);
+  (tw1, d4) = claim_col(tw, tc, "target", sp, it, d3);
+  nidx = idx with {
+    source_consumers = sc1,
+    convert_by_to = idx.convert_by_to.set(tc.raw, (fc, lossless, sp)),
+    convert_by_from = idx.convert_by_from.set(fc.raw, tc),
+  };
+  (nidx, tw1, d4)
+}
+
+/// Indexes a `#mtBackfillRequired` step.
+local index_backfill_step(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  tc: SymId,
+  srcs: [SymId],
+  tname: SymId,
+  sp: Span,
+  it: StringInterner,
+  idx: IndexedPlan,
+  tw: Set(int),
+  ds: [DiagDoc],
+) -> (IndexedPlan, Set(int), [DiagDoc]) {
+  d0 = require_col_in(to, tc, "target", sp, it, require_tx_name(tname, sp, it, ds));
+  d1 = match validated_schema_column(from, tc) {
+    #none -> d0,
+    _ -> d0.push(
+      diag_error(
+        e_store_migration_breaking(),
+        sp,
+        "BackfillRequired target `" ++ sym_name(it, tc) ++ "` already exists in source schema",
+      ),
+    ),
+  };
+  d2 = loop i {
+    initial .acc = d1;
+    while i < srcs.len;
+    s = srcs[i] else #outOfBounds -> SymId(raw: 0);
+    acc' = require_col_in(from, s, "source", sp, it, acc);
+  }.acc;
+  (tw1, d3) = claim_col(tw, tc, "target", sp, it, d2);
+  (idx with { backfill_by_to = idx.backfill_by_to.set(tc.raw, sp) }, tw1, d3)
+}
+
+/// Indexes a `#mtRename` step.
+local index_rename_step(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  fc: SymId,
+  tc: SymId,
+  sp: Span,
+  it: StringInterner,
+  idx: IndexedPlan,
+  tw: Set(int),
+  ds: [DiagDoc],
+) -> (IndexedPlan, Set(int), [DiagDoc]) {
+  d0 = require_col_in(from, fc, "source", sp, it, ds);
+  d1 = require_col_in(to, tc, "target", sp, it, d0);
+  (sc1, d2) = claim_col(idx.source_consumers, fc, "source", sp, it, d1);
+  (tw1, d3) = claim_col(tw, tc, "target", sp, it, d2);
+  nidx = idx with {
+    source_consumers = sc1,
+    rename_by_from = idx.rename_by_from.set(fc.raw, (tc, sp)),
+    rename_by_to = idx.rename_by_to.set(tc.raw, (fc, sp)),
+  };
+  (nidx, tw1, d3)
+}
+
+/// Indexes one [MigrationStep] into `(plan, target_writers, diags)`.
+local index_one_step(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  mode: MigrationMode,
+  step: MigrationStep,
+  it: StringInterner,
+  idx: IndexedPlan,
+  tw: Set(int),
+  ds: [DiagDoc],
+) -> (IndexedPlan, Set(int), [DiagDoc]) {
+  is_strict = match mode { #strictLossless -> true, #allowExplicitLossy -> false };
+  match step.kind {
+    #mtRename(fc, tc) -> index_rename_step(from, to, fc, tc, step.span, it, idx, tw, ds),
+    #mtBackfillRequired(tc, srcs, tname) -> index_backfill_step(
+      from,
+      to,
+      tc,
+      srcs,
+      tname,
+      step.span,
+      it,
+      idx,
+      tw,
+      ds,
+    ),
+    #mtConvertType(fc, tc, lossless, tname) -> index_convert_step(
+      from,
+      to,
+      is_strict,
+      fc,
+      tc,
+      lossless,
+      tname,
+      step.span,
+      it,
+      idx,
+      tw,
+      ds,
+    ),
+    #mtCoalesceNull(col, tname) -> {
+      d1 = require_col_in(to, col, "target", step.span, it, require_tx_name(tname, step.span, it, ds));
+      (idx with { coalesce_by_col = idx.coalesce_by_col.set(col.raw, step.span) }, tw, d1)
+    },
+    #mtDropWithTransform(fc, arch, lossless, tname) -> index_drop_step(
+      from,
+      to,
+      is_strict,
+      fc,
+      arch,
+      lossless,
+      tname,
+      step.span,
+      it,
+      idx,
+      tw,
+      ds,
+    ),
+    #mtDeduplicateUnique(ix_name, tname) -> {
+      d0 = require_tx_name(tname, step.span, it, ds);
+      (idx with { dedup_by_idx = idx.dedup_by_idx.set(ix_name.raw, step.span) }, tw, d0)
+    },
+    #mtRebuildPrimaryKey(tname, injective) -> {
+      d0 = require_tx_name(tname, step.span, it, ds);
+      d1 = if is_strict && !injective {
+        d0.push(
+          diag_error(
+            e_store_migration_lossy(),
+            step.span,
+            "non-injective RebuildPrimaryKey rejected under StrictLossless mode",
+          ),
+        )
+      } else { d0 };
+      (idx with { pk_rebuild = (injective, step.span) }, tw, d1)
+    },
+  }
+}
+
+/// Indexes all steps in [plan] in `O(|steps|)` time and returns `(indexed_plan, diags)`.
+index_plan_steps(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  plan: MigrationPlan,
+  it: StringInterner,
+  diags0: [DiagDoc],
+) -> (IndexedPlan, [DiagDoc]) {
+  st = loop i {
+    initial .idx = indexed_plan_new();
+    initial .tw: Set(int) = Set();
+    initial .ds = diags0;
+    while i < plan.steps.len;
+    step = plan.steps[i]
+      else #outOfBounds -> MigrationStep(
+        kind: #mtCoalesceNull(SymId(raw: 0), SymId(raw: 0)),
+        span: span_synthetic(),
+      );
+    (i1, tw1, d1) = index_one_step(from, to, plan.mode, step, it, idx, tw, ds);
+    idx' = i1;
+    tw' = tw1;
+    ds' = d1;
+  };
+  (st.idx, st.ds)
+}

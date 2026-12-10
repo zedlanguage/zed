@@ -1,0 +1,379 @@
+//! `TypeId -> KeyDomain` lowering with exactness tracking and exact counterexample inhabitation checking
+//! against original semantic [TypeId]s (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/witness/domain.rs
+
+import check.witness.types_ctx.{WitnessContext};
+
+import domains.injective.types.{KeyDomain, WitnessVal};
+
+import domains.injective.types_ops.{opt_rat_none};
+
+import domains.product.{IntDomain, idom_contains, idom_join};
+
+import domains.shapes.ext_dom_int as ext_int;
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+/// Converts `domains.product.IntDomain` into `domains.shapes.ext_dom_int.IntDomain` for `KeyDomain`.
+local to_inj_int_dom(d: IntDomain) -> ext_int.IntDomain {
+  fin = match d.finite {
+    #none -> ext_int.opt_fset_none(),
+    #some(fs) -> ext_int.OptFiniteSet(has: true, elems: fs.elems),
+  };
+  ext_int.IntDomain(interval: d.interval, congruence: d.congruence, finite: fin)
+}
+
+/// Iterative worklist frame for [lower_type_to_key_domain].
+local type DomStep = #dsLower(TypeId) | #dsBuildTuple(int) | #dsMarkInexact;
+
+/// Lowers a `#union` of member types into a sound `(KeyDomain, is_exact)` pair.
+local lower_union_domain(arena: TypeArena, members: [TypeId]) -> (KeyDomain, bool) {
+  st = loop i {
+    initial .int_acc: IntDomain | #none = #none;
+    initial .all_int = members.len > 0;
+    initial .has_fin = true;
+    initial .fin_sum = 0;
+    while i < members.len;
+    m = members[i] else #outOfBounds -> arena.never;
+    match arena_get(arena, m) {
+      #int(d) -> {
+        int_acc' = match int_acc { #none -> d, prev -> idom_join(prev, d) };
+        has_fin' = false;
+      },
+      #unit -> {
+        all_int' = false;
+        fin_sum' = fin_sum + 1;
+      },
+      #boolLit(_) -> {
+        all_int' = false;
+        fin_sum' = fin_sum + 1;
+      },
+      #atom(_) -> {
+        all_int' = false;
+        fin_sum' = fin_sum + 1;
+      },
+      #bool -> {
+        all_int' = false;
+        fin_sum' = fin_sum + 2;
+      },
+      _ -> {
+        all_int' = false;
+        has_fin' = false;
+      },
+    };
+  };
+  if st.all_int {
+    match st.int_acc { #none -> (#unbounded, false), d -> (#intDom(id: to_inj_int_dom(d)), members.len <= 1) }
+  } else if st.has_fin { (#finite(card: st.fin_sum), true) } else { (#unbounded, false) }
+}
+
+/// Handles one `#dsLower(tid)` step of [lower_type_to_key_domain].
+local step_lower_dom(arena: TypeArena, tid: TypeId, w_rest: [DomStep], out: [(KeyDomain, bool)]) -> (
+  [DomStep],
+  [(KeyDomain, bool)],
+) = match arena_get(arena, tid) {
+  #never -> (w_rest, out.push((#finite(card: 0), true))),
+  #unit -> (w_rest, out.push((#finite(card: 1), true))),
+  #boolLit(_) -> (w_rest, out.push((#finite(card: 1), true))),
+  #atom(_) -> (w_rest, out.push((#finite(card: 1), true))),
+  #bool -> (w_rest, out.push((#finite(card: 2), true))),
+  #int(d) -> (w_rest, out.push((#intDom(id: to_inj_int_dom(d)), true))),
+  #rat -> (w_rest, out.push((#ratDom(singleton: opt_rat_none()), true))),
+  #tuple(elems) -> {
+    w1 = loop {
+      initial i = elems.len - 1;
+      initial .w = w_rest.push(#dsBuildTuple(elems.len));
+      while i >= 0;
+      w' = w.push(#dsLower(elems[i] else #outOfBounds -> arena.never));
+      i' = i - 1;
+    }.w;
+    (w1, out)
+  },
+  #union(ms) -> (w_rest, out.push(lower_union_domain(arena, ms))),
+  #diff(lhs, _) -> (w_rest.push(#dsMarkInexact).push(#dsLower(lhs)), out),
+  #inter(parts) -> {
+    hit = loop i {
+      initial .res: KeyDomain = #unbounded;
+      initial .found = false;
+      while i < parts.len && !found;
+      p = parts[i] else #outOfBounds -> arena.never;
+      match arena_get(arena, p) {
+        #int(d) -> {
+          res' = #intDom(id: to_inj_int_dom(d));
+          found' = true;
+        },
+        _ -> {
+          found' = false;
+        },
+      };
+    }.res;
+    (w_rest, out.push((hit, false)))
+  },
+  _ -> (w_rest, out.push((#unbounded, true))),
+};
+
+/// Lowers [ty] iteratively into `(domain, is_exact)`.
+lower_type_to_key_domain(arena: TypeArena, ty: TypeId) -> (KeyDomain, bool) {
+  empty_ds: [DomStep] = [];
+  empty_out: [(KeyDomain, bool)] = [];
+  st = loop {
+    initial .work: [DomStep] = [#dsLower(ty)];
+    initial .out: [(KeyDomain, bool)] = [];
+    while work.len > 0;
+    (w_rest, step) = work.pop() else #empty -> (empty_ds, #dsMarkInexact);
+    match step {
+      #dsMarkInexact -> {
+        (o_rest, _pair_6) = out.pop() else #empty -> (empty_out, (#unbounded, false));
+        (d, _) = _pair_6;
+        work' = w_rest;
+        out' = o_rest.push((d, false));
+      },
+      #dsBuildTuple(n) -> {
+        start = if out.len > n then out.len - n else 0;
+        slice = out.slice(start, out.len);
+        agg = loop i {
+          initial .es: [KeyDomain] = [];
+          initial .ex = true;
+          while i < slice.len;
+          (d, e_ok) = slice[i] else #outOfBounds -> (#unbounded, false);
+          es' = es.push(d);
+          ex' = ex && e_ok;
+        };
+        work' = w_rest;
+        out' = out.slice(0, start).push((#tupleDom(elems: agg.es), agg.ex));
+      },
+      #dsLower(tid) -> {
+        (w1, o1) = step_lower_dom(arena, tid, w_rest, out);
+        work' = w1;
+        out' = o1;
+      },
+    };
+  };
+  if st.out.len > 0 { st.out[st.out.len - 1] else #outOfBounds -> (#unbounded, false) } else {
+    (#unbounded, false)
+  }
+}
+
+/// Lowers a semantic [TypeId] iteratively into its sound [KeyDomain].
+type_to_key_domain(arena: TypeArena, ty: TypeId) -> KeyDomain = lower_type_to_key_domain(arena, ty)[0];
+
+/// Extracts uniform tuple columns from a tuple or union of same-arity tuples.
+local uniform_tuple_columns(arena: TypeArena, ty: TypeId) -> [[TypeId]] | #none = match arena_get(arena, ty) {
+  #tuple(elems) -> loop i {
+    initial .cols: [[TypeId]] = [];
+    while i < elems.len;
+    cols' = cols.push([elems[i] else #outOfBounds -> arena.never]);
+  }.cols,
+  #union(ms) -> if ms.len == 0 { #none } else {
+    m0 = ms[0] else #outOfBounds -> arena.never;
+    match arena_get(arena, m0) {
+      #tuple(e0) -> {
+        arity = e0.len;
+        init_cols = loop c {
+          initial .cs: [[TypeId]] = [];
+          while c < arity;
+          cs' = cs.push([]);
+        }.cs;
+        st = loop i {
+          initial .cols = init_cols;
+          initial .ok = true;
+          while i < ms.len && ok;
+          m = ms[i] else #outOfBounds -> arena.never;
+          match arena_get(arena, m) {
+            #tuple(es) -> if es.len != arity {
+              ok' = false;
+            } else {
+              next_c = loop j {
+                initial .cs = cols;
+                while j < arity;
+                cur: [TypeId] = cs[j] else #outOfBounds -> [];
+                el = es[j] else #outOfBounds -> arena.never;
+                cs' = if j >= 0 && j < cs.len { cs.set(j, cur.push(el)) else #outOfBounds -> [] } else { cs };
+              }.cs;
+              cols' = next_c;
+            },
+            _ -> {
+              ok' = false;
+            },
+          };
+        };
+        if st.ok then st.cols else #none
+      },
+      _ -> #none,
+    }
+  },
+  _ -> #none,
+};
+
+/// Builds `(domains, all_exact)` for all active coordinates in [ctx].
+build_coord_domains(ctx: WitnessContext) -> ([KeyDomain], bool) {
+  dummy_kp: (SymId, DefId | #none, TypeId) = (SymId(raw: 0), DefId(raw: 0), ctx.arena.never);
+  st = loop i {
+    initial .out: [KeyDomain] = [];
+    initial .all_ex = true;
+    while i < ctx.key_params.len;
+    (_, _, ty) = ctx.key_params[i] else #outOfBounds -> dummy_kp;
+    cols_opt = if ctx.key_params.len == 1 then uniform_tuple_columns(ctx.arena, ty) else #none;
+    match cols_opt {
+      #none -> {
+        (d, ex) = lower_type_to_key_domain(ctx.arena, ty);
+        out' = out.push(d);
+        all_ex' = all_ex && ex;
+      },
+      cols -> {
+        sub = loop j {
+          initial .o = out;
+          initial .ae = all_ex;
+          while j < cols.len;
+          col: [TypeId] = cols[j] else #outOfBounds -> [];
+          (d, ex) = if col.len == 1 {
+            lower_type_to_key_domain(ctx.arena, col[0] else #outOfBounds -> ctx.arena.never)
+          } else { (lower_union_domain(ctx.arena, col)[0], false) };
+          o' = o.push(d);
+          ae' = ae && ex;
+        };
+        out' = sub.o;
+        all_ex' = sub.ae;
+      },
+    };
+  };
+  (st.out, st.all_ex)
+}
+
+/// Worklist step for iterative [witness_val_inhabits_type].
+local type InhabStep = #isCheck(WitnessVal, TypeId) | #isAll(int) | #isAny(int) | #isDiff;
+
+/// Checks one `#isCheck(val, ty)` step of [witness_val_inhabits_type].
+local step_inhab_check(arena: TypeArena, val: WitnessVal, ty: TypeId, w_rest: [InhabStep], res: [bool]) -> (
+  [InhabStep],
+  [bool],
+) = match arena_get(arena, ty) {
+  #none -> (w_rest, res.push(false)),
+  #never -> (w_rest, res.push(false)),
+  #unit -> (w_rest, res.push(match val { #wOpaqueIdx(0) -> true, _ -> false })),
+  #boolLit(_) -> (w_rest, res.push(match val { #wOpaqueIdx(0) -> true, _ -> false })),
+  #atom(_) -> (w_rest, res.push(match val { #wOpaqueIdx(0) -> true, _ -> false })),
+  #bool -> (w_rest, res.push(match val { #wOpaqueIdx(0) -> true, #wOpaqueIdx(1) -> true, _ -> false })),
+  #int(dom) -> (w_rest, res.push(match val { #wInt(n) -> idom_contains(dom, n), _ -> false })),
+  #rat -> (w_rest, res.push(match val { #wRat(_) -> true, _ -> false })),
+  #tuple(elems) -> match val {
+    #wTuple(vs) -> if vs.len == elems.len {
+      w1 = loop {
+        initial i = elems.len - 1;
+        initial .w = w_rest.push(#isAll(elems.len));
+        while i >= 0;
+        vi = vs[i] else #outOfBounds -> #wOpaqueVal;
+        ei = elems[i] else #outOfBounds -> arena.never;
+        w' = w.push(#isCheck(vi, ei));
+        i' = i - 1;
+      }.w;
+      (w1, res)
+    } else { (w_rest, res.push(false)) },
+    _ -> (w_rest, res.push(false)),
+  },
+  #union(ms) -> {
+    w1 = loop {
+      initial i = ms.len - 1;
+      initial .w = w_rest.push(#isAny(ms.len));
+      while i >= 0;
+      w' = w.push(#isCheck(val, ms[i] else #outOfBounds -> arena.never));
+      i' = i - 1;
+    }.w;
+    (w1, res)
+  },
+  #inter(ps) -> {
+    w1 = loop {
+      initial i = ps.len - 1;
+      initial .w = w_rest.push(#isAll(ps.len));
+      while i >= 0;
+      w' = w.push(#isCheck(val, ps[i] else #outOfBounds -> arena.never));
+      i' = i - 1;
+    }.w;
+    (w1, res)
+  },
+  #diff(lhs, rhs) -> match val {
+    #wOpaqueIdx(_) -> (w_rest, res.push(false)),
+    #wOpaqueVal -> (w_rest, res.push(false)),
+    _ -> (w_rest.push(#isDiff).push(#isCheck(val, rhs)).push(#isCheck(val, lhs)), res),
+  },
+  _ -> (w_rest, res.push(match val { #wOpaqueIdx(_) -> true, _ -> false })),
+};
+
+/// Verifies iteratively that concrete [root_val] inhabits semantic [root_ty].
+witness_val_inhabits_type(arena: TypeArena, root_val: WitnessVal, root_ty: TypeId) -> bool {
+  empty_is: [InhabStep] = [];
+  empty_bools: [bool] = [];
+  st = loop {
+    initial .work: [InhabStep] = [#isCheck(root_val, root_ty)];
+    initial .res: [bool] = [];
+    while work.len > 0;
+    (w_rest, step) = work.pop() else #empty -> (empty_is, #isDiff);
+    match step {
+      #isAll(n) -> {
+        start = if res.len > n then res.len - n else 0;
+        ok = loop i {
+          initial .a = true;
+          while i < n && a;
+          if !(res[start + i] else #outOfBounds -> false) {
+            a' = false;
+          };
+        }.a;
+        work' = w_rest;
+        res' = res.slice(0, start).push(ok);
+      },
+      #isAny(n) -> {
+        start = if res.len > n then res.len - n else 0;
+        ok = loop i {
+          initial .a = false;
+          while i < n && !a;
+          if res[start + i] else #outOfBounds -> false {
+            a' = true;
+          };
+        }.a;
+        work' = w_rest;
+        res' = res.slice(0, start).push(ok);
+      },
+      #isDiff -> {
+        (r1, in_rhs) = res.pop() else #empty -> (empty_bools, true);
+        (r2, in_lhs) = r1.pop() else #empty -> (empty_bools, false);
+        work' = w_rest;
+        res' = r2.push(in_lhs && !in_rhs);
+      },
+      #isCheck(val, ty) -> {
+        (w1, r1) = step_inhab_check(arena, val, ty, w_rest, res);
+        work' = w1;
+        res' = r1;
+      },
+    };
+  };
+  if st.res.len > 0 then (st.res[st.res.len - 1] else #outOfBounds -> false) else false
+}
+
+/// Returns `true` iff concrete witness [key] inhabits the exact semantic types of `ctx.key_params`.
+collision_key_inhabits_params(ctx: WitnessContext, key: WitnessVal) -> bool {
+  dummy_kp: (SymId, DefId | #none, TypeId) = (SymId(raw: 0), DefId(raw: 0), ctx.arena.never);
+  if ctx.key_params.len == 1 {
+    kp0 = ctx.key_params[0] else #outOfBounds -> dummy_kp;
+    witness_val_inhabits_type(ctx.arena, key, kp0[2])
+  } else {
+    match key {
+      #wTuple(vs) -> if vs.len != ctx.key_params.len { false } else {
+        loop i {
+          initial .ok = true;
+          while i < vs.len && ok;
+          v = vs[i] else #outOfBounds -> #wOpaqueVal;
+          kpi = ctx.key_params[i] else #outOfBounds -> dummy_kp;
+          if !witness_val_inhabits_type(ctx.arena, v, kpi[2]) {
+            ok' = false;
+          };
+        }.ok
+      },
+      _ -> false,
+    }
+  }
+}

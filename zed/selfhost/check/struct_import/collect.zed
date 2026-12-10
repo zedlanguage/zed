@@ -1,0 +1,303 @@
+//! Lexically scoped iterative AST walk helpers and undo-logged [ScopedStructMap] for `struct_import`.
+//!
+//! Mirrors: crates/zed-check/src/struct_import/collect.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{Decl, StructField, StructFieldImport};
+
+import syntax.ast.expr_ops.{MatchArm};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Single flattened `struct` field after iterative `StructField::Import` expansion.
+struct FlattenedStructField {
+  owner_decl: DeclId,
+  owner_struct: SymId,
+  is_local: bool,
+  name: SymId,
+  ty: int,
+  default_expr: ExprId | #none,
+  span: Span,
+  from_import: bool,
+}
+
+/// Iterative collection worklist task for `UnitStructTable`.
+type CollectTask = #ctDecl(DeclId) | #ctExpr(ExprId) | #ctPopScope;
+
+/// Undo-logged lexical `SymId -> DeclId` map tracking in-scope `Decl::Struct` declarations in `O(1)`.
+struct ScopedStructMap {
+  base: Map(int, DeclId),
+  overlay: Map(int, DeclId),
+  undo: [(int, DeclId | #none)],
+  marks: [int],
+}
+
+/// Creates an empty [ScopedStructMap].
+scoped_struct_map_new() -> ScopedStructMap = ScopedStructMap(
+  base: Map(),
+  overlay: Map(),
+  undo: [],
+  marks: [],
+);
+
+/// Seeds a [ScopedStructMap] from unit top-level `Decl::Struct` declarations.
+scoped_struct_map_from_top(top_by_name: Map(int, DeclId)) -> ScopedStructMap = ScopedStructMap(
+  base: top_by_name,
+  overlay: Map(),
+  undo: [],
+  marks: [],
+);
+
+/// Opens a nested lexical block scope on [m].
+scoped_struct_map_push(m: ScopedStructMap) -> ScopedStructMap = m with { marks = m.marks.push(m.undo.len) };
+
+/// Pops the innermost lexical scope on [m], reverting its bindings in `O(edits)`.
+scoped_struct_map_pop(m: ScopedStructMap) -> (ScopedStructMap, bool) {
+  if m.marks.len == 0 { (m, false) } else {
+    (m_rest, mark) = m.marks.pop() else #empty -> ([], 0);
+    changed = m.undo.len > mark;
+    st = loop {
+      initial .ov = m.overlay;
+      initial .ud = m.undo;
+      while ud.len > mark;
+      (u_rest, _pair_7) = ud.pop() else #empty -> ([], (0, #none));
+      (sym_raw, prev) = _pair_7;
+      ud' = u_rest;
+      ov' = match prev { #none -> ov.remove(sym_raw), d -> ov.set(sym_raw, d) };
+    };
+    (m with { overlay = st.ov, undo = st.ud, marks = m_rest }, changed)
+  }
+}
+
+/// Binds [name] -> [decl_id] in the active lexical scope of [m].
+scoped_struct_map_bind(m: ScopedStructMap, name: SymId, decl_id: DeclId) -> ScopedStructMap {
+  prev: DeclId | #none = m.overlay.get(name.raw) else #notFound -> #none;
+  m with { overlay = m.overlay.set(name.raw, decl_id), undo = m.undo.push((name.raw, prev)) }
+}
+
+/// Returns `true` when [m] is inside a nested block scope.
+scoped_struct_map_in_nested(m: ScopedStructMap) -> bool = m.marks.len > 0;
+
+/// Looks up [name] in [m], preferring block overlays over unit top-level declarations.
+scoped_struct_map_get(m: ScopedStructMap, name: SymId) -> DeclId | #none = match m.overlay.get(name.raw) {
+  #notFound -> m.base.get(name.raw) else #notFound -> #none,
+  d -> d,
+};
+
+/// Peels `#annotated` wrappers and returns `(struct_name, inner_decl_id)` for `Decl::Struct`.
+peel_struct_decl_name(ast: AstArena, raw_id: DeclId) -> (SymId, DeclId) | #none {
+  inner = loop {
+    initial .cur = raw_id;
+    initial .done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_decl(ast, inner) { #struct(sd) -> (sd.name, inner), _ -> #none }
+}
+
+/// Peels `#annotated` wrappers, collecting all leading [Annot] nodes and the inner [DeclId].
+peel_annots(ast: AstArena, raw_id: DeclId) -> ([Annot], DeclId) {
+  st = loop {
+    initial .cur = raw_id;
+    initial .annots: [Annot] = [];
+    initial .done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        annots' = annots.concat(a.annots);
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (st.annots, st.cur)
+}
+
+/// Merges a [FlattenedStructField] into [out] using [seen], preserving local overrides and defaults.
+merge_flat_field(seen: Map(int, int), out: [FlattenedStructField], ff: FlattenedStructField) -> (
+  Map(int, int),
+  [FlattenedStructField],
+) = match seen.get(ff.name.raw) {
+  #notFound -> (seen.set(ff.name.raw, out.len), out.push(ff)),
+  idx -> {
+    prev = out[idx] else #outOfBounds -> ff;
+    e1 = if !ff.from_import {
+      prev with { from_import = false, is_local = ff.is_local, ty = ff.ty, span = ff.span }
+    } else { prev };
+    take_def = match ff.default_expr {
+      #none -> false,
+      _ -> !ff.from_import || match e1.default_expr { #none -> true, _ -> false },
+    };
+    e2 = if take_def {
+      e1 with { default_expr = ff.default_expr, owner_decl = ff.owner_decl, owner_struct = ff.owner_struct }
+    } else { e1 };
+    next_out = if idx >= 0 && idx < out.len { out.set(idx, e2) else #outOfBounds -> [] } else { out };
+    (seen, next_out)
+  },
+};
+
+/// Resolves direct single-segment `StructField::Import` targets in [scope].
+resolve_direct_imports(fields: [StructField], scope: ScopedStructMap) -> ([DeclId | #none], [DeclId]) {
+  st = loop i {
+    initial .slots: [DeclId | #none] = [];
+    initial .direct: [DeclId] = [];
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> #import(StructFieldImport(path: [], args: [], span: span_synthetic()));
+    match f {
+      #import(imp) -> {
+        imp_path: [SymId] = imp.path;
+        tgt: DeclId | #none = if imp_path.len == 1 {
+          scoped_struct_map_get(scope, imp_path[0] else #outOfBounds -> SymId(raw: 0))
+        } else { #none };
+        slots' = slots.push(tgt);
+        if match tgt { #none -> false, _ -> true } {
+          d = match tgt { #none -> -1, x -> x };
+          direct' = direct.push(d);
+        };
+      },
+      #typed(_) -> {
+        slots' = slots.push(#none);
+      },
+    };
+  };
+  (st.slots, st.direct)
+}
+
+/// Records struct types referenced inside [fields]'s type annotations within [owner_decl]'s [scope].
+collect_field_type_structs(
+  ast: AstArena,
+  owner_decl: DeclId,
+  fields: [StructField],
+  scope: ScopedStructMap,
+  out_map: Map((int, int), DeclId),
+) -> Map((int, int), DeclId) {
+  loop i {
+    initial .m = out_map;
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> #import(StructFieldImport(path: [], args: [], span: span_synthetic()));
+    is_typed = match f { #typed(_) -> true, #import(_) -> false };
+    if is_typed {
+      fty_id = match f { #typed(tf) -> tf.ty, #import(_) -> -1 };
+      empty_ints: [int] = [];
+      m' = loop {
+        initial .cur_m = m;
+        initial .tstack: [int] = [fty_id];
+        while tstack.len > 0;
+        (t_rest, tid) = tstack.pop() else #empty -> (empty_ints, -1);
+        match arena_ty(ast, tid) {
+          #name(path) -> {
+            tstack' = t_rest;
+            if path.len == 1 {
+              sym = path[0] else #outOfBounds -> SymId(raw: 0);
+              hit = scoped_struct_map_get(scope, sym);
+              if match hit { #none -> false, _ -> true } {
+                d = match hit { #none -> -1, x -> x };
+                cur_m' = cur_m.set((owner_decl, sym.raw), d);
+              };
+            };
+          },
+          #array(inner) -> {
+            tstack' = t_rest.push(inner);
+          },
+          #tuple(ts) -> {
+            tstack' = t_rest.concat(ts);
+          },
+          #or(ts) -> {
+            tstack' = t_rest.concat(ts);
+          },
+          #and(ts) -> {
+            tstack' = t_rest.concat(ts);
+          },
+          _ -> {
+            tstack' = t_rest;
+          },
+        };
+      }.cur_m;
+    };
+  }.m
+}
+
+/// Pushes sub-expressions owned by a [Decl] onto collection [stack].
+push_decl_exprs(decl: Decl, stack: [CollectTask]) -> [CollectTask] = match decl {
+  #function(f) -> stack.push(#ctExpr(f.body)),
+  #method(m) -> stack.push(#ctExpr(m.body)),
+  #bind(b) -> stack.push(#ctExpr(b.value)),
+  #expr(e) -> stack.push(#ctExpr(e)),
+  #struct(sd) -> loop i {
+    initial .s = stack;
+    while i < sd.fields.len;
+    f = sd.fields[i]
+      else #outOfBounds -> #import(StructFieldImport(path: [], args: [], span: span_synthetic()));
+    s' = match f { #typed(tf) -> match tf.default { #none -> s, d -> s.push(#ctExpr(d)) }, #import(_) -> s };
+  }.s,
+  _ -> stack,
+};
+
+/// Pushes child tasks for one statement [sid] onto [stack].
+local push_stmt_tasks(ast: AstArena, sid: StmtId, stack: [CollectTask]) -> [CollectTask] = match arena_stmt(
+  ast,
+  sid,
+) {
+  #bind(b) -> stack.push(#ctExpr(b.value)),
+  #initial(ini) -> stack.push(#ctExpr(ini.value)),
+  #while(c) -> stack.push(#ctExpr(c)),
+  #until(c) -> stack.push(#ctExpr(c)),
+  #expr(e) -> stack.push(#ctExpr(e)),
+  #decl(d) -> stack.push(#ctDecl(d)),
+  _ -> stack,
+};
+
+/// Steps one `#ctExpr(eid)` task, maintaining lexical scopes across blocks.
+step_collect_expr(ast: AstArena, eid: ExprId, scope: ScopedStructMap, stack: [CollectTask]) -> (
+  ScopedStructMap,
+  [CollectTask],
+) = match arena_expr(ast, eid) {
+  #block(blk) -> {
+    sc1 = scoped_struct_map_push(scope);
+    s0 = stack.push(#ctPopScope);
+    s1 = match blk.tail { #none -> s0, t -> s0.push(#ctExpr(t)) };
+    s2 = loop {
+      initial i = blk.stmts.len - 1;
+      initial .s = s1;
+      while i >= 0;
+      s' = push_stmt_tasks(ast, blk.stmts[i] else #outOfBounds -> -1, s);
+      i' = i - 1;
+    }.s;
+    (sc1, s2)
+  },
+  #lambda(lam) -> (scope, stack.push(#ctExpr(lam.body))),
+  #if(ife) -> {
+    s0 = match ife.else_branch { #none -> stack, el -> stack.push(#ctExpr(el)) };
+    (scope, s0.push(#ctExpr(ife.then_branch)).push(#ctExpr(ife.cond)))
+  },
+  #for(fl) -> (scope, stack.push(#ctExpr(fl.body))),
+  #loop(lp) -> (scope, stack.push(#ctExpr(lp.body))),
+  #match(me) -> {
+    s1 = loop {
+      initial i = me.arms.len - 1;
+      initial .s = stack;
+      while i >= 0;
+      a = me.arms[i] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+      s' = s.push(#ctExpr(a.body));
+      i' = i - 1;
+    }.s;
+    (scope, s1.push(#ctExpr(me.scrutinee)))
+  },
+  _ -> (scope, stack),
+};

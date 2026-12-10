@@ -1,0 +1,208 @@
+//! Top-level pure-Zed type-checker driver and unit post-check orchestration (`check_lib.zed`).
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+//!
+//! Kept in `check_lib.zed` so parallel check batches merge cleanly with zero conflicts prior to wiring the
+//! unified `zed/selfhost/check/lib.zed`.
+
+import check.infer_step.{FnContext, Step, callable_frame_new, push_synth_rev};
+
+import check.infer_unit_to.{try_type_unit_to};
+
+import check.interp.{collect_interp_holes, finish_string_interp};
+
+import check.interval_set.{check_interval_set_ctor, check_interval_set_in_op, check_interval_set_method};
+
+import check.interval_set_elab.{
+  emit_kernel_interval_set_op,
+  emit_zir_interval_set_op,
+  kernel_interval_buf_new,
+};
+
+import check.intrinsics.{check_unit_intrinsics_into_env};
+
+import check.introspect.{introspect_shape};
+
+import check.introspect.shape.{introspect_meta_empty};
+
+import check.lit.{lower_builtin_type_name, parse_int_lexeme};
+
+import check.lit.range.{seed_const_bind_defs};
+
+import check.match_check.{complete_match_arm, finish_match, prepare_match_arm, start_match};
+
+import check.narrow.{narrow_condition};
+
+import check.ops.{synth_binary, synth_range, synth_unary};
+
+import check.ops_reduce.{finish_reduce};
+
+import check.prelude_seed.{index_resolved_defs, prelude_extra_func_names, prelude_extra_type_names};
+
+import check.record.{lower_struct_by_def, register_struct_decl};
+
+import check.record_ctor.{check_struct_ctor_call};
+
+import check.record_expr.{finish_field_access, finish_record_lit, finish_with_expr};
+
+import check.remap.{check_classes_op, check_remap_method};
+
+import check.remap_lit.{collect_unit_remap_annots};
+
+import check.repairs.{synthesize_failure_repairs};
+
+import check.s5b_core.env.{TypeEnv, TypedUnit, env_new};
+
+import check.s5b_core.env_tx.{env_into_typed_unit};
+
+import check.s5b_core.types_base.{CheckConfig, check_config_dot_assign};
+
+import check.store_schema.{store_validate};
+
+import check.struct_import.{unit_struct_table_from_unit};
+
+import check.tx.{tx_new};
+
+import check.ty_lower.{lower_type};
+
+import check.ufcs.{index_ufcs_candidates, resolve_overload_set, try_zero_arg_ufcs};
+
+import check.ufcs_buckets.{check_infix_precedence};
+
+import check.ufcs_buckets.alias_call.{try_finish_alias_call};
+
+import check.ufcs_buckets.value_sel.{build_top_overload_aliases, enter_name_expr};
+
+import check.ufcs_coherence.{check_unit_overload_coherence};
+
+import check.unit_rewrite.{rw_program_new};
+
+import check.witness.{check_key_expr};
+
+import intern.interner.{StringInterner};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+/// Runs all unit-wide post-body static analyses on [env]: overload coherence and `@intrinsic` / `@equivalent`
+/// target-query checks.
+run_unit_post_checks(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  top_decls: [DeclId],
+) -> TypeEnv {
+  e1 = check_unit_overload_coherence(env, resolved, it);
+  check_unit_intrinsics_into_env(e1, ast, resolved, it, top_decls, e1.intrinsic_config)
+}
+
+/// Checks a complete parsed and resolved compilation unit with explicit [CheckConfig], returning an immutable
+/// [TypedUnit] and updated [StringInterner].
+check_unit_with_config(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  config: CheckConfig,
+) -> (TypedUnit, StringInterner) {
+  (e0, it1) = env_new(it);
+  e1 = index_resolved_defs(e0 with { config = config }, resolved, it1);
+  e2 = seed_const_bind_defs(e1, ast, top_decls, resolved, it1);
+  e3 = loop i {
+    initial .e = e2;
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    e' = register_struct_decl(e, ast, resolved, did);
+  }.e;
+  skeys = e3.struct_ast_decls.keys();
+  e4 = loop i {
+    initial .e = e3;
+    while i < skeys.len;
+    k = skeys[i] else #outOfBounds -> 0;
+    (en, _) = lower_struct_by_def(e, ast, resolved, it1, DefId(raw: k));
+    e' = en;
+  }.e;
+  _ = unit_struct_table_from_unit(ast, top_decls);
+  _ = collect_unit_remap_annots(e4, ast, top_decls, resolved, it1);
+  _ = build_top_overload_aliases(ast, resolved);
+  e5 = index_ufcs_candidates(e4);
+  e6 = run_unit_post_checks(e5, ast, resolved, it1, top_decls);
+  (env_into_typed_unit(e6), it1)
+}
+
+/// Checks a complete parsed and resolved compilation unit using default `DotAssign` [CheckConfig].
+check_unit(ast: AstArena, top_decls: [DeclId], resolved: ResolvedUnit, it: StringInterner) -> (
+  TypedUnit,
+  StringInterner,
+) = check_unit_with_config(ast, top_decls, resolved, it, check_config_dot_assign());
+
+/// Summary record verifying every pure-Zed checker subsystem is linked and callable.
+struct CheckSubsystemSummary {
+  extra_type_count: int,
+  extra_func_count: int,
+  tx_depth: int,
+  rw_nodes: int,
+  kbuf_terms: int,
+}
+
+/// Exercises lightweight entry points across all linked checker subsystems for [CheckSubsystemSummary].
+check_subsystem_summary(it: StringInterner) -> (CheckSubsystemSummary, StringInterner) {
+  (e0, it1) = env_new(it);
+  _ = parse_int_lexeme("42", false) else #none -> 0;
+  _ = match lower_builtin_type_name(e0.arena, "u8") { #none -> 0, _ -> 1 };
+  _ = introspect_shape(e0.arena, it1, e0.arena.int_ty, introspect_meta_empty());
+  _ = callable_frame_new(FnContext(ret_ty: #none, ret_span: #none, this_ty: #none), #none);
+  _ = push_synth_rev([], []);
+  tx0 = tx_new();
+  rw0 = rw_program_new();
+  kb0 = kernel_interval_buf_new();
+  _ = (
+    try_type_unit_to,
+    collect_interp_holes,
+    finish_string_interp,
+    check_interval_set_ctor,
+    check_interval_set_in_op,
+    check_interval_set_method,
+    emit_kernel_interval_set_op,
+    emit_zir_interval_set_op,
+    start_match,
+    prepare_match_arm,
+    complete_match_arm,
+    finish_match,
+    narrow_condition,
+    synth_binary,
+    synth_range,
+    synth_unary,
+    finish_reduce,
+    check_struct_ctor_call,
+    finish_field_access,
+    finish_record_lit,
+    finish_with_expr,
+    check_classes_op,
+    check_remap_method,
+    synthesize_failure_repairs,
+    store_validate,
+    lower_type,
+    resolve_overload_set,
+    try_zero_arg_ufcs,
+    check_infix_precedence,
+    try_finish_alias_call,
+    enter_name_expr,
+    check_key_expr,
+  );
+  _st: [Step] = [];
+  sum = CheckSubsystemSummary(
+    extra_type_count: prelude_extra_type_names().len,
+    extra_func_count: prelude_extra_func_names().len,
+    tx_depth: tx0.depth,
+    rw_nodes: rw0.nodes.len,
+    kbuf_terms: kb0.terms.len,
+  );
+  (sum, it1)
+}

@@ -1,0 +1,353 @@
+//! Shared diagnostic builders, failure-atom splitting/merging, and collection/arrow boundary helpers.
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
+
+import check.s5b_core.types_base.{AtomBubblePolicy};
+
+import diag.model.{
+  DiagDoc,
+  diag_error,
+  diag_warning,
+  diag_with_active_constraint,
+  diag_with_note,
+  diag_with_secondary_label,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_atom, arena_atom_any_payload, arena_atom_payload, arena_tuple};
+
+import types.arena_node.{ArenaId, TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_inter, ty_union};
+
+import types.atoms.{atom_tags, extract_atoms};
+
+import types.carrier.{carrier_mask};
+
+import types.coll_rules.{is_finite_type};
+
+import types.print.{format_type};
+
+import types.subtype.{is_subtype};
+
+/// Diagnostic code for type mismatches.
+e_type_mismatch() -> Utf8String = "E_TYPE_MISMATCH";
+
+/// Diagnostic code for invalid operator operand types.
+e_invalid_op() -> Utf8String = "E_INVALID_OP";
+
+/// Diagnostic code for missing fields in struct construction or update.
+e_missing_field() -> Utf8String = "E_MISSING_FIELD";
+
+/// Diagnostic code for unknown fields in struct access, construction, or update.
+e_unknown_field() -> Utf8String = "E_UNKNOWN_FIELD";
+
+/// Diagnostic code for duplicate fields in record/struct construction or pattern.
+e_duplicate_field() -> Utf8String = "E_DUPLICATE_FIELD";
+
+/// Diagnostic code for private (`local`) struct field access outside its defining unit.
+e_private_field() -> Utf8String = "E_PRIVATE_FIELD";
+
+/// Diagnostic code for non-exhaustive `match` expressions.
+e_non_exhaustive_match() -> Utf8String = "E_NON_EXHAUSTIVE_MATCH";
+
+/// Diagnostic code for unreachable `match` arms.
+e_unreachable_arm() -> Utf8String = "E_UNREACHABLE_ARM";
+
+/// Diagnostic code for undiscriminated structural patterns in union `match`.
+e_undiscriminated_pat() -> Utf8String = "E_UNDISCRIMINATED_PAT";
+
+/// Diagnostic code for overlapping overload declarations.
+e_overload_overlap() -> Utf8String = "E_OVERLOAD_OVERLAP";
+
+/// Diagnostic code for ambiguous overload resolution at a call site.
+e_ambiguous_overload() -> Utf8String = "E_AMBIGUOUS_OVERLOAD";
+
+/// Diagnostic code for calls with no matching overload candidate.
+e_no_matching_overload() -> Utf8String = "E_NO_MATCHING_OVERLOAD";
+
+/// Diagnostic code for unparenthesized infix operator precedence conflicts.
+e_infix_precedence() -> Utf8String = "E_INFIX_PRECEDENCE";
+
+/// Diagnostic code for non-finite equality (`==`/`!=`) on functions or infinite morphisms.
+e_infinite_eq() -> Utf8String = "E_INFINITE_EQ";
+
+/// Diagnostic code for malformed numeric/range literals.
+e_invalid_literal() -> Utf8String = "E_INVALID_LITERAL";
+
+/// Diagnostic code for remap conservation violations.
+e_remap_conservation() -> Utf8String = "E_REMAP_CONSERVATION";
+
+/// Builds a structured type-mismatch diagnostic.
+type_mismatch_diag(
+  arena: TypeArena,
+  it: StringInterner,
+  span: Span,
+  expected: TypeId,
+  found: TypeId,
+  ctx: Utf8String,
+) -> DiagDoc {
+  exp_s = format_type(arena, it, expected.raw);
+  fnd_s = format_type(arena, it, found.raw);
+  msg = "Type mismatch in " ++ ctx ++ ": expected `" ++ exp_s ++ "`, found `" ++ fnd_s ++ "`.";
+  diag_error(e_type_mismatch(), span, msg)
+}
+
+/// Builds a structured invalid-operator diagnostic listing operand types.
+invalid_op_diag(
+  arena: TypeArena,
+  it: StringInterner,
+  span: Span,
+  op: Utf8String,
+  operands: [TypeId],
+  reason: Utf8String,
+) -> DiagDoc {
+  tys_str = loop i {
+    initial .out = "";
+    while i < operands.len;
+    t = operands[i] else #outOfBounds -> arena.never;
+    sep = if i == 0 then "" else ", ";
+    out' = out ++ sep ++ "`" ++ format_type(arena, it, t.raw) ++ "`";
+  }.out;
+  msg = "Invalid operands for `" ++ op ++ "` (" ++ tys_str ++ "): " ++ reason ++ ".";
+  diag_error(e_invalid_op(), span, msg)
+}
+
+/// Appends active narrowed constraints from [env] onto [doc] and pushes [doc] into [env].
+push_constrained_diag(env: TypeEnv, it: StringInterner, doc: DiagDoc) -> TypeEnv {
+  d_final = loop i {
+    initial .cur = doc;
+    while i < env.narrowed_stack.len && i < 8;
+    def = env.narrowed_stack[i] else #outOfBounds -> DefId(raw: 0);
+    nm_opt = env.def_names.get(def.raw) else #notFound -> #none;
+    ty_opt = env.narrowed.get(def.raw) else #notFound -> #none;
+    add = match nm_opt {
+      #none -> #none,
+      sym -> match ty_opt {
+        #none -> #none,
+        ty -> interner_resolve_or_empty(it, sym) ++ ": " ++ format_type(env.arena, it, ty.raw),
+      },
+    };
+    has_add = match add { #none -> false, _ -> true };
+    if has_add {
+      line = match add { #none -> "", s -> s };
+      cur' = diag_with_active_constraint(cur, line);
+    };
+  }.cur;
+  env_push_diag(env, d_final)
+}
+
+/// Merges operand failure-atom types into a combined failure union (`#errs(...)` when 2+ operands may fail).
+merge_operand_atoms(arena: TypeArena, errs_sym: SymId, atom_tys: [TypeId]) -> ArenaId {
+  non_empty = loop i {
+    initial .out: [TypeId] = [];
+    while i < atom_tys.len;
+    t = atom_tys[i] else #outOfBounds -> arena.never;
+    if !type_id_eq(t, arena.never) {
+      out' = out.push(t);
+    };
+  }.out;
+  if non_empty.len == 0 { ArenaId(arena:, id: arena.never) } else if non_empty.len == 1 {
+    ArenaId(arena:, id: non_empty[0] else #outOfBounds -> arena.never)
+  } else {
+    u = ty_union(arena, non_empty);
+    tup = arena_tuple(u.arena, non_empty);
+    ep = arena_atom_payload(tup.arena, errs_sym.raw, tup.id);
+    ty_union(ep.arena, [u.id, ep.id])
+  }
+}
+
+/// Result of tag-level argument atom partitioning (`split_arg_atoms`).
+struct SplitAtomsOut { arena: TypeArena, kept: TypeId, bubbled: TypeId, policy: AtomBubblePolicy }
+
+/// Tests whether [ty] carries universal `#_` (`#anyAtom`) anywhere in its atom part.
+local has_any_atom_node(arena: TypeArena, ty: TypeId) -> bool {
+  empty_tids: [TypeId] = [];
+  loop {
+    initial .stack: [TypeId] = [ty];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, cur) = stack.pop() else #empty -> (empty_tids, arena.never);
+    match arena_get(arena, cur) {
+      #anyAtom -> {
+        stack' = rest;
+        found' = true;
+      },
+      #union(items) -> {
+        next_s = loop j {
+          initial .s = rest;
+          while j < items.len;
+          s' = s.push(items[j] else #outOfBounds -> arena.never);
+        }.s;
+        stack' = next_s;
+      },
+      #diff(lhs, _) -> {
+        stack' = rest.push(lhs);
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.found
+}
+
+/// Partitions argument atoms strictly at tag granularity (`design/04-03 §2.3`).
+split_arg_atoms(arena: TypeArena, arg_ty: TypeId, expected_ty: TypeId) -> SplitAtomsOut {
+  ex_arg = extract_atoms(arena, arg_ty);
+  if type_id_eq(ex_arg.id, ex_arg.arena.never) {
+    SplitAtomsOut(
+      arena: ex_arg.arena,
+      kept: ex_arg.arena.never,
+      bubbled: ex_arg.arena.never,
+      policy: #bubbleNone,
+    )
+  } else {
+    ex_exp = extract_atoms(ex_arg.arena, expected_ty);
+    sub_ok = match is_subtype(ex_exp.arena, ex_arg.id.raw, ex_exp.id.raw) {
+      #ok(b) -> b,
+      #refusal(_) -> false,
+    };
+    if sub_ok {
+      SplitAtomsOut(arena: ex_exp.arena, kept: ex_arg.id, bubbled: ex_exp.arena.never, policy: #bubbleNone)
+    } else if has_any_atom_node(ex_exp.arena, ex_arg.id) {
+      exp_tags = atom_tags(ex_exp.arena, ex_exp.id);
+      st = loop i {
+        initial .ar = ex_exp.arena;
+        initial .allowed: [SymId] = [];
+        initial .kept_parts: [TypeId] = [];
+        while i < exp_tags.len;
+        t = exp_tags[i] else #outOfBounds -> 0;
+        ba = arena_atom(ar, t);
+        pa = arena_atom_any_payload(ba.arena, t);
+        full = ty_union(pa.arena, [ba.id, pa.id]);
+        ok = match is_subtype(full.arena, full.id.raw, ex_exp.id.raw) { #ok(b) -> b, #refusal(_) -> false };
+        ar' = full.arena;
+        if ok {
+          allowed' = allowed.push(SymId(raw: t));
+          kept_parts' = kept_parts.push(full.id);
+        };
+      };
+      ku = ty_union(st.ar, st.kept_parts);
+      SplitAtomsOut(arena: ku.arena, kept: ku.id, bubbled: ex_arg.id, policy: #bubbleAllExcept(st.allowed))
+    } else {
+      tags = atom_tags(ex_exp.arena, ex_arg.id);
+      st = loop i {
+        initial .ar = ex_exp.arena;
+        initial .kept_parts: [TypeId] = [];
+        initial .bub_parts: [TypeId] = [];
+        initial .bad_tags: [SymId] = [];
+        while i < tags.len;
+        t = tags[i] else #outOfBounds -> 0;
+        ba = arena_atom(ar, t);
+        pa = arena_atom_any_payload(ba.arena, t);
+        full = ty_union(pa.arena, [ba.id, pa.id]);
+        at_tag = ty_inter(full.arena, [ex_arg.id, full.id]);
+        ok = match is_subtype(at_tag.arena, at_tag.id.raw, ex_exp.id.raw) {
+          #ok(b) -> b,
+          #refusal(_) -> false,
+        };
+        ar' = at_tag.arena;
+        if ok {
+          kept_parts' = kept_parts.push(at_tag.id);
+        } else {
+          bub_parts' = bub_parts.push(at_tag.id);
+          bad_tags' = bad_tags.push(SymId(raw: t));
+        };
+      };
+      ku = ty_union(st.ar, st.kept_parts);
+      bu = ty_union(ku.arena, st.bub_parts);
+      pol: AtomBubblePolicy = if st.bad_tags.len == 0 then #bubbleNone else #bubbleOnlyTags(st.bad_tags);
+      SplitAtomsOut(arena: bu.arena, kept: ku.id, bubbled: bu.id, policy: pol)
+    }
+  }
+}
+
+/// Checks structural equality finiteness for `==` / `!=` (`design/04-03 §6.1`).
+check_eq_finiteness(
+  env: TypeEnv,
+  it: StringInterner,
+  op: BinOp,
+  lhs_ty: TypeId,
+  rhs_ty: TypeId,
+  span: Span,
+) -> TypeEnv {
+  fn_bit = carrier_mask(#fn).bits;
+  l_fn = bitAnd(arena_carriers(env.arena, lhs_ty).bits, fn_bit) != 0
+    && !is_finite_type(env.arena, lhs_ty.raw);
+  r_fn = bitAnd(arena_carriers(env.arena, rhs_ty).bits, fn_bit) != 0
+    && !is_finite_type(env.arena, rhs_ty.raw);
+  if l_fn || r_fn {
+    msg = "Cannot compare non-finite morphism or function with `" ++ bin_op_as_str(op) ++ "`.";
+    d = diag_with_note(
+      diag_error(e_infinite_eq(), span, msg),
+      "Structural equality requires a finite domain or `finite()` evidence facet.",
+    );
+    push_constrained_diag(env, it, d)
+  } else { env }
+}
+
+/// Checks membership `lhs in rhs` / `lhs not in rhs` against `IntervalSet` or collections.
+check_in_op(
+  env: TypeEnv,
+  it: StringInterner,
+  expr_id: ExprId,
+  negated: bool,
+  lhs_ty: TypeId,
+  rhs_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  op_s = if negated then "not in" else "in";
+  if env_is_subtype(env, rhs_ty, env.interval_set_ty) {
+    e1 = env with { coll_ops = env.coll_ops.set(expr_id, #inIntervalSet) };
+    if !env_is_subtype(e1, lhs_ty, e1.arena.int_ty) {
+      d = invalid_op_diag(
+        e1.arena,
+        it,
+        span,
+        op_s,
+        [lhs_ty, rhs_ty],
+        "`IntervalSet` membership requires `int`",
+      );
+      (push_constrained_diag(e1, it, d), e1.arena.bool_ty)
+    } else { (e1, e1.arena.bool_ty) }
+  } else {
+    c_rhs = arena_carriers(env.arena, rhs_ty).bits;
+    sm_bits = bitOr(carrier_mask(#set).bits, carrier_mask(#map).bits);
+    ar_bits = bitOr(carrier_mask(#array).bits, carrier_mask(#range).bits);
+    ok_coll = bitAnd(c_rhs, bitOr(sm_bits, ar_bits)) != 0;
+    if ok_coll {
+      e1 = env with { coll_ops = env.coll_ops.set(expr_id, #inCollection) };
+      (e1, e1.arena.bool_ty)
+    } else {
+      d = invalid_op_diag(
+        env.arena,
+        it,
+        span,
+        op_s,
+        [lhs_ty, rhs_ty],
+        "right operand of `in` must be an `IntervalSet`, `Set`, `Map`, array, or `Range`",
+      );
+      (push_constrained_diag(env, it, d), env.arena.bool_ty)
+    }
+  }
+}
+
+/// Formats a warning diagnostic with a primary span and optional secondary label.
+make_warning_with_secondary(
+  code: Utf8String,
+  span: Span,
+  headline: Utf8String,
+  sec_span: Span,
+  sec_msg: Utf8String,
+) -> DiagDoc = diag_with_secondary_label(diag_warning(code, span, headline), sec_span, sec_msg);

@@ -1,0 +1,281 @@
+//! Sound body-level injectivity/bijectivity verification for `@injective` and `@bijective` declarations
+//! (`design/03-03 §3.2(9)`).
+//!
+//! Mirrors: crates/zed-check/src/witness/body_verify.rs
+
+import check.lit.{eval_const_int, lower_builtin_type_name};
+
+import check.witness.diag.{format_witness_val};
+
+import check.witness.domain.{build_coord_domains};
+
+import check.witness.extract.{extract_key_expr};
+
+import check.witness.types_ctx.{InjectiveFnInfo, WitnessContext};
+
+import domains.bound.{Bound};
+
+import domains.injective.{check_injective};
+
+import domains.injective.types.{FacetProofGrade};
+
+import domains.interval.{iv_closed, iv_is_empty};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena.{ty_arena_new};
+
+import types.arena_ctors.{arena_int_interval, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Outcome of verifying a surface `@injective` or `@bijective` function body.
+type BodyInjectiveVerdict = #bvProved | #bvRefuted(Utf8String) | #bvUnproved;
+
+/// Lowers a parameter AST type into `(arena, ty, is_exact)` for body injectivity checking.
+local lower_param_ty_simple(ast: AstArena, ty_opt: int | #none, it: StringInterner, arena: TypeArena) -> (
+  TypeArena,
+  TypeId,
+  bool,
+) = match ty_opt {
+  #none -> (arena, arena.any, false),
+  tid -> match arena_ty(ast, tid) {
+    #name(path) -> if path.len == 1 {
+      nm = match interner_resolve(it, path[0] else #outOfBounds -> SymId(raw: 0)) { #none -> "", s -> s };
+      match lower_builtin_type_name(arena, nm) {
+        #none -> (arena, arena.any, false),
+        r -> (r.arena, r.id, true),
+      }
+    } else { (arena, arena.any, false) },
+    #range(rg) -> {
+      lo: Bound = match rg.low {
+        #none -> #negInf,
+        e -> match eval_const_int(ast, it, e) { #none -> #negInf, v -> #finite(v:) },
+      };
+      hi: Bound = match rg.kind {
+        #open -> #posInf,
+        _ -> match rg.high {
+          #none -> #posInf,
+          e -> match eval_const_int(ast, it, e) {
+            #none -> #posInf,
+            v -> #finite(v: match rg.kind { #below -> v - 1, _ -> v }),
+          },
+        },
+      };
+      iv = iv_closed(lo, hi);
+      if iv_is_empty(iv) { (arena, arena.never, true) } else {
+        r = arena_int_interval(arena, iv);
+        (r.arena, r.id, true)
+      }
+    },
+    #tuple(items) -> {
+      st = loop i {
+        initial .ar = arena;
+        initial .es: [TypeId] = [];
+        initial .ex = true;
+        while i < items.len;
+        sub = items[i] else #outOfBounds -> -1;
+        (a1, t1, e1) = lower_param_leaf(ast, sub, it, ar);
+        ar' = a1;
+        es' = es.push(t1);
+        ex' = ex && e1;
+      };
+      tr = arena_tuple(st.ar, st.es);
+      (tr.arena, tr.id, st.ex)
+    },
+    _ -> (arena, arena.any, false),
+  },
+};
+
+/// Non-recursive leaf helper for tuple parameter element lowering.
+local lower_param_leaf(ast: AstArena, tid: int, it: StringInterner, arena: TypeArena) -> (
+  TypeArena,
+  TypeId,
+  bool,
+) = match arena_ty(ast, tid) {
+  #name(path) -> if path.len == 1 {
+    nm = match interner_resolve(it, path[0] else #outOfBounds -> SymId(raw: 0)) { #none -> "", s -> s };
+    match lower_builtin_type_name(arena, nm) {
+      #none -> (arena, arena.any, false),
+      r -> (r.arena, r.id, true),
+    }
+  } else { (arena, arena.any, false) },
+  _ -> (arena, arena.any, false),
+};
+
+/// Verifies whether a function body `(params, body)` is genuinely injective (or bijective).
+verify_body_injective(
+  ast: AstArena,
+  params: [Param],
+  body: ExprId,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  binder_defs: Map((int, int, int), DefId),
+  require_bijective: bool,
+) -> BodyInjectiveVerdict {
+  if params.len == 0 { #bvUnproved } else {
+    seeded = loop i {
+      initial .ar = ty_arena_new();
+      initial .kps: [(SymId, DefId | #none, TypeId)] = [];
+      initial .exact = true;
+      while i < params.len;
+      p = params[i]
+        else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+      d_opt: DefId | #none = binder_defs.get((p.name.raw, p.span.start.raw, p.span.end.raw))
+        else #notFound -> #none;
+      (a1, pty, ex) = lower_param_ty_simple(ast, p.ty, it, ar);
+      ar' = a1;
+      kps' = kps.push((p.name, d_opt, pty));
+      exact' = exact && ex;
+    };
+    ctx = WitnessContext(
+      ast:,
+      resolved:,
+      interner: it,
+      arena: seeded.ar,
+      key_params: seeded.kps,
+      value_param: #none,
+      injective_fns: Map(),
+      unique_fields: Map(),
+    );
+    (domains, all_exact) = build_coord_domains(ctx);
+    exact_dom = seeded.exact && all_exact;
+    (key_expr, _) = extract_key_expr(ctx, body);
+    match check_injective(key_expr, domains) {
+      #proven(w) -> {
+        tier_ok = if require_bijective { match w.invertibility { #bijective -> true, _ -> false } } else {
+          match w.invertibility { #bijective -> true, #injective -> true, _ -> false }
+        };
+        if !w.requires_collision_atom && tier_ok then #bvProved else #bvUnproved
+      },
+      #collision(col) -> if exact_dom {
+        wit = format_witness_val(col.first_key, it)
+          ++ " != "
+          ++ format_witness_val(col.second_key, it)
+          ++ " both map to "
+          ++ format_witness_val(col.shared_output, it);
+        #bvRefuted(wit)
+      } else { #bvUnproved },
+      #refused(_) -> #bvUnproved,
+    }
+  }
+}
+
+/// Inspects one annotation list for `@injective`, `@bijective`, or `@assume(#injective)`.
+local scan_annots_flags(
+  ast: AstArena,
+  it: StringInterner,
+  annots: [Annot],
+  init_inj: bool,
+  init_bij: bool,
+  init_asm: bool,
+) -> (bool, bool, bool) {
+  flags = loop i {
+    initial .inj = init_inj;
+    initial .bij = init_bij;
+    initial .asm = init_asm;
+    while i < annots.len;
+    a = annots[i]
+      else #outOfBounds -> Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+    nm = match interner_resolve(it, a.name) { #none -> "", s -> s };
+    if nm == "injective" {
+      inj' = true;
+    } else if nm == "bijective" {
+      inj' = true;
+      bij' = true;
+    } else if nm == "assume" {
+      a_args: [CallArg] = a.args;
+      has_inj_atom = loop j {
+        initial .hit = false;
+        while j < a_args.len && !hit;
+        arg = a_args[j] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+        match arg.value {
+          #none -> {
+            hit' = false;
+          },
+          ve -> match arena_expr(ast, ve) {
+            #atom(as_sym) -> {
+              anm = match interner_resolve(it, as_sym) { #none -> "", s -> s };
+              if anm == "injective" || anm == "bijective" {
+                hit' = true;
+              };
+            },
+            _ -> {
+              hit' = false;
+            },
+          },
+        };
+      }.hit;
+      if has_inj_atom {
+        inj' = true;
+        asm' = true;
+      };
+    };
+  };
+  (flags.inj, flags.bij, flags.asm)
+}
+
+/// Scans a single top-level declaration for `@injective`, `@bijective`, or `@assume(#injective)`.
+scan_single_decl_injective(
+  ast: AstArena,
+  raw_decl: DeclId,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  binder_defs: Map((int, int, int), DefId),
+) -> InjectiveFnInfo | #none {
+  peeled = loop {
+    initial .cur = raw_decl;
+    initial .is_inj = false;
+    initial .is_bij = false;
+    initial .is_assume = false;
+    initial .done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        (ij, bj, am) = scan_annots_flags(ast, it, an.annots, is_inj, is_bij, is_assume);
+        is_inj' = ij;
+        is_bij' = bj;
+        is_assume' = am;
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if !peeled.is_inj { #none } else {
+    def_opt = match resolved.tables.decl_defs.get(peeled.cur) {
+      #notFound -> resolved.tables.decl_defs.get(raw_decl) else #notFound -> #none,
+      d -> d,
+    };
+    match def_opt {
+      #none -> #none,
+      def_id -> match arena_decl(ast, peeled.cur) {
+        #function(f) -> {
+          grade: FacetProofGrade = if peeled.is_assume { #assumed } else {
+            match verify_body_injective(ast, f.params, f.body, resolved, it, binder_defs, peeled.is_bij) {
+              #bvProved -> #proved,
+              _ -> #assumed,
+            }
+          };
+          InjectiveFnInfo(def_id:, name: f.name, grade:, bijective: peeled.is_bij)
+        },
+        _ -> #none,
+      },
+    }
+  }
+}

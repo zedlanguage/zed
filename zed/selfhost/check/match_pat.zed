@@ -1,0 +1,436 @@
+//! Iterative AST pattern lowering to `types.union.pat.PatArena`, range bound validation, and known-struct
+//! field validation (`R2-02`).
+//!
+//! Mirrors: crates/zed-check/src/match_pat.rs
+
+import check.lit.{e_invalid_range, parse_float_pat_type, parse_int_lexeme, parse_rat_lit};
+
+import check.narrow_core.{lower_is_test_type};
+
+import check.s5b_core.diag_helpers.{e_duplicate_field, e_unknown_field};
+
+import check.s5b_core.env.{TypeEnv, env_push_diag};
+
+import check.s5b_core.types_base.{StructFieldInfo};
+
+import diag.model.{diag_error};
+
+import domains.bound.{Bound};
+
+import domains.core_rat.{rat_from_int, rat_neg};
+
+import domains.interval.{iv_closed};
+
+import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_pat, arena_pat_span};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{Pat, PatField};
+
+import types.arena_ctors.{arena_int_interval, arena_int_singleton};
+
+import types.arena_node.{TypeId, arena_bool_lit};
+
+import types.union.pat.{PatArena, PatNode, pat_alloc};
+
+/// Output of lowering one `match` arm's AST pattern into [PatArena].
+struct LoweredArmPat { root: int, ast_to_pat: Map(int, int) }
+
+/// Iterative worklist frame for [lower_ast_pat].
+local type LowerPatStep = #lpEnter(PatId)
+  | #lpPushWild
+  | #lpFinishAtom(PatId, SymId, int, [SymId])
+  | #lpFinishTuple(PatId, int)
+  | #lpFinishRecord(PatId, TypeId | #none, [SymId])
+  | #lpFinishOr(PatId, int);
+
+/// State carried during iterative pattern lowering.
+local struct LowerPatState {
+  env: TypeEnv,
+  pats: PatArena,
+  ast_to_pat: Map(int, int),
+  work: [LowerPatStep],
+  vals: [int],
+}
+
+/// Extracts an exact integer from a literal `#int` pattern node.
+local extract_int_pat(ast: AstArena, it: StringInterner, pid: PatId) -> int | #none = match arena_pat(
+  ast,
+  pid,
+) {
+  #int(pi) -> match interner_resolve(it, pi.text) { #none -> #none, raw -> parse_int_lexeme(raw, pi.neg) },
+  _ -> #none,
+};
+
+/// Validates and lowers a `Pat::Range` node into a `#exact` or `#opaque` [PatNode].
+local lower_range_pat(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  low: PatId,
+  kind: RangeKind,
+  high: PatId | #none,
+  span: Span,
+) -> (TypeEnv, PatNode) = match extract_int_pat(ast, it, low) {
+  #none -> {
+    d = diag_error(e_invalid_range(), span, "range pattern lower bound must be an integer literal");
+    (env_push_diag(env, d), #opaque(env.arena.int_ty.raw))
+  },
+  lo_int -> {
+    hi_res: Bound | #bad = match kind {
+      #open -> #posInf,
+      #through -> match high {
+        #none -> #posInf,
+        h -> match extract_int_pat(ast, it, h) { #none -> #bad, hv -> #finite(v: hv) },
+      },
+      #below -> match high {
+        #none -> #posInf,
+        h -> match extract_int_pat(ast, it, h) { #none -> #bad, hv -> #finite(v: hv - 1) },
+      },
+    };
+    match hi_res {
+      #bad -> {
+        d = diag_error(e_invalid_range(), span, "range pattern upper bound must be an integer literal");
+        (env_push_diag(env, d), #opaque(env.arena.int_ty.raw))
+      },
+      hi_b -> {
+        inverted = match hi_b { #finite(hv) -> hv < lo_int, _ -> false };
+        if inverted {
+          d = diag_error(
+            e_invalid_range(),
+            span,
+            "inverted range pattern: upper bound is smaller than lower bound",
+          );
+          (env_push_diag(env, d), #exact(env.arena.never.raw))
+        } else {
+          r = arena_int_interval(env.arena, iv_closed(#finite(v: lo_int), hi_b));
+          (env with { arena = r.arena }, #exact(r.id.raw))
+        }
+      },
+    }
+  },
+};
+
+/// Reports duplicate field names inside a record or constructor pattern.
+local check_dup_pat_fields(env: TypeEnv, it: StringInterner, fields: [PatField]) -> TypeEnv {
+  loop i {
+    initial .e = env;
+    initial .seen: Set(int) = Set();
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+    if seen.contains(f.name.raw) {
+      fnm = interner_resolve_or_empty(it, f.name);
+      msg = "duplicate field `" ++ fnm ++ "` in pattern";
+      e' = env_push_diag(e, diag_error(e_duplicate_field(), f.span, msg));
+    } else {
+      seen' = seen.insert(f.name.raw);
+    };
+  }.e
+}
+
+/// Validates constructor pattern fields against a lowered `StructInfo` in [env].
+local resolve_ctor_pat_struct(
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  pid: PatId,
+  path: [SymId],
+  fields: [PatField],
+) -> (TypeEnv, TypeId | #none) {
+  e0 = check_dup_pat_fields(env, it, fields);
+  def_opt: DefId | #none = match resolved.tables.pat_res.get(pid) {
+    #notFound -> if path.len > 0 {
+      s0 = path[0] else #outOfBounds -> SymId(raw: 0);
+      e0.struct_by_name.get(s0.raw) else #notFound -> #none
+    } else { #none },
+    res -> match res {
+      #resSingle(d) -> d,
+      _ -> if path.len > 0 {
+        s0 = path[0] else #outOfBounds -> SymId(raw: 0);
+        e0.struct_by_name.get(s0.raw) else #notFound -> #none
+      } else { #none },
+    },
+  };
+  match def_opt {
+    #none -> (e0, #none),
+    def_id -> match e0.struct_defs.get(def_id.raw) {
+      #notFound -> (e0, #none),
+      info -> {
+        sname = interner_resolve_or_empty(it, info.name);
+        known = loop k {
+          initial .ks: Set(int) = Set();
+          while k < info.fields.len;
+          sf = info.fields[k] else #outOfBounds -> dummy_sfield();
+          ks' = ks.insert(sf.name.raw);
+        }.ks;
+        e1 = loop i {
+          initial .e = e0;
+          while i < fields.len;
+          f = fields[i]
+            else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+          if !known.contains(f.name.raw) {
+            fnm = interner_resolve_or_empty(it, f.name);
+            msg = "unknown field `" ++ fnm ++ "` in pattern for struct `" ++ sname ++ "`";
+            e' = env_push_diag(e, diag_error(e_unknown_field(), f.span, msg));
+          };
+        }.e;
+        (e1, info.record_ty)
+      },
+    },
+  }
+}
+
+/// Synthetic fallback [StructFieldInfo] for unreachable bounds arms.
+local dummy_sfield() -> StructFieldInfo = StructFieldInfo(
+  name: SymId(raw: 0),
+  ty: TypeId(raw: 0),
+  is_local: false,
+  has_default: false,
+  default_expr: #none,
+  span: span_synthetic(),
+);
+
+/// Pushes field sub-pattern lowering frames in reverse order.
+local push_fields_rev(work: [LowerPatStep], fields: [PatField]) -> [LowerPatStep] = loop {
+  initial i = fields.len - 1;
+  initial .w = work;
+  while i >= 0;
+  f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+  w' = match f.pat { #none -> w.push(#lpPushWild), sub -> w.push(#lpEnter(sub)) };
+  i' = i - 1;
+}.w;
+
+/// Collects field name symbols from `[PatField]`.
+local pat_field_names(fields: [PatField]) -> [SymId] = loop i {
+  initial .ns: [SymId] = [];
+  while i < fields.len;
+  f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+  ns' = ns.push(f.name);
+}.ns;
+
+/// Allocates a leaf [PatNode] into [st] and records `ast_to_pat[pid]`.
+local alloc_leaf(st: LowerPatState, pid: PatId, node: PatNode) -> LowerPatState {
+  out = pat_alloc(st.pats, node);
+  st with { pats = out.pats, ast_to_pat = st.ast_to_pat.set(pid, out.idx), vals = st.vals.push(out.idx) }
+}
+
+/// Lowers compound pattern variants (`#atom`, `#tuple`, `#record`, `#ctor`, `#or`).
+local enter_compound_pat(
+  st: LowerPatState,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  pid: PatId,
+  pat: Pat,
+) -> LowerPatState = match pat {
+  #atom(pa) -> if pa.ordered.len == 0 && pa.fields.len == 0 {
+    alloc_leaf(st, pid, #atom((pa.name.raw, false, 0)))
+  } else {
+    fnames = pat_field_names(pa.fields);
+    w0 = push_fields_rev(st.work.push(#lpFinishAtom(pid, pa.name, pa.ordered.len, fnames)), pa.fields);
+    w1 = loop {
+      initial i = pa.ordered.len - 1;
+      initial .w = w0;
+      while i >= 0;
+      w' = w.push(#lpEnter(pa.ordered[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.w;
+    st with { work = w1 }
+  },
+  #tuple(items) -> {
+    w1 = loop {
+      initial i = items.len - 1;
+      initial .w = st.work.push(#lpFinishTuple(pid, items.len));
+      while i >= 0;
+      w' = w.push(#lpEnter(items[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.w;
+    st with { work = w1 }
+  },
+  #record(fields) -> {
+    e1 = check_dup_pat_fields(st.env, it, fields);
+    w1 = push_fields_rev(st.work.push(#lpFinishRecord(pid, #none, pat_field_names(fields))), fields);
+    st with { env = e1, work = w1 }
+  },
+  #ctor(pc) -> {
+    (e1, sty) = resolve_ctor_pat_struct(st.env, resolved, it, pid, pc.path, pc.fields);
+    w1 = push_fields_rev(st.work.push(#lpFinishRecord(pid, sty, pat_field_names(pc.fields))), pc.fields);
+    st with { env = e1, work = w1 }
+  },
+  #or(alts) -> {
+    w1 = loop {
+      initial i = alts.len - 1;
+      initial .w = st.work.push(#lpFinishOr(pid, alts.len));
+      while i >= 0;
+      w' = w.push(#lpEnter(alts[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.w;
+    st with { work = w1 }
+  },
+  _ -> alloc_leaf(st, pid, #wild),
+};
+
+/// Enters one AST pattern node [pid] during iterative lowering.
+local enter_lower_pat(
+  st: LowerPatState,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  pid: PatId,
+) -> LowerPatState = match arena_pat(ast, pid) {
+  #none -> alloc_leaf(st, pid, #wild),
+  pat -> {
+    span = match arena_pat_span(ast, pid) { #none -> span_synthetic(), sp -> sp };
+    match pat {
+      #wild -> alloc_leaf(st, pid, #wild),
+      #name(_) -> alloc_leaf(st, pid, #wild),
+      #error -> alloc_leaf(st, pid, #wild),
+      #bool(b) -> alloc_leaf(st, pid, #exact(arena_bool_lit(st.env.arena, b).raw)),
+      #int(pi) -> match interner_resolve(it, pi.text) {
+        #none -> alloc_leaf(st, pid, #exact(st.env.arena.int_ty.raw)),
+        raw -> match parse_int_lexeme(raw, pi.neg) {
+          #none -> alloc_leaf(st, pid, #exact(st.env.arena.int_ty.raw)),
+          v -> {
+            r = arena_int_singleton(st.env.arena, v);
+            alloc_leaf(st with { env = st.env with { arena = r.arena } }, pid, #exact(r.id.raw))
+          },
+        },
+      },
+      #float(pf) -> match interner_resolve(it, pf.text) {
+        #none -> alloc_leaf(st, pid, #exact(st.env.arena.f64_ty.raw)),
+        raw -> match parse_float_pat_type(st.env.arena, raw, pf.neg) {
+          #none -> alloc_leaf(st, pid, #exact(st.env.arena.f64_ty.raw)),
+          r -> alloc_leaf(st with { env = st.env with { arena = r.arena } }, pid, #exact(r.id.raw)),
+        },
+      },
+      #rat(pr) -> {
+        raw = interner_resolve_or_empty(it, pr.text);
+        base = match parse_rat_lit(raw) { #none -> rat_from_int(0), r -> r };
+        val = if pr.neg then rat_neg(base) else base;
+        alloc_leaf(st, pid, #ratLit(val))
+      },
+      #string(sym) -> alloc_leaf(st, pid, #strLit(sym.raw)),
+      #range(rg) -> {
+        (e1, node) = lower_range_pat(st.env, ast, it, rg.low, rg.kind, rg.high, span);
+        alloc_leaf(st with { env = e1 }, pid, node)
+      },
+      #is(pis) -> {
+        (e1, lowered) = lower_is_test_type(st.env, ast, resolved, it, pis.ty);
+        e2 = e1 with { pat_is_types = e1.pat_is_types.set(pid, lowered) };
+        alloc_leaf(st with { env = e2 }, pid, #exact(lowered.raw))
+      },
+      #list(_) -> alloc_leaf(st, pid, #opaque(st.env.arena.any.raw)),
+      other -> enter_compound_pat(st, resolved, it, pid, other),
+    }
+  },
+};
+
+/// Finishes an `#lpFinishAtom` worklist frame.
+local finish_atom_step(
+  st: LowerPatState,
+  pid: PatId,
+  name: SymId,
+  ord_len: int,
+  fnames: [SymId],
+) -> LowerPatState {
+  total = ord_len + fnames.len;
+  start = if st.vals.len > total then st.vals.len - total else 0;
+  subs = st.vals.slice(start, st.vals.len);
+  base_vals = st.vals.slice(0, start);
+  (p1, has_pay, pay_idx) = if ord_len == 1 && fnames.len == 0 {
+    (st.pats, true, subs[0] else #outOfBounds -> 0)
+  } else if fnames.len > 0 {
+    f_pairs = loop i {
+      initial .out: [(int, int)] = [];
+      while i < fnames.len;
+      fnm = fnames[i] else #outOfBounds -> SymId(raw: 0);
+      sp = subs[i] else #outOfBounds -> 0;
+      out' = out.push((fnm.raw, sp));
+    }.out;
+    po = pat_alloc(st.pats, #record((false, 0, f_pairs)));
+    (po.pats, true, po.idx)
+  } else {
+    po = pat_alloc(st.pats, #tuple(subs));
+    (po.pats, true, po.idx)
+  };
+  ao = pat_alloc(p1, #atom((name.raw, has_pay, pay_idx)));
+  st with { pats = ao.pats, ast_to_pat = st.ast_to_pat.set(pid, ao.idx), vals = base_vals.push(ao.idx) }
+}
+
+/// Iteratively lowers AST pattern [root_pid] into [pat_arena] in `O(|pat|)` time.
+lower_ast_pat(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  pat_arena: PatArena,
+  root_pid: PatId,
+) -> (TypeEnv, PatArena, LoweredArmPat) {
+  init = LowerPatState(env:, pats: pat_arena, ast_to_pat: Map(), work: [#lpEnter(root_pid)], vals: []);
+  fin = loop {
+    initial .st = init;
+    while st.work.len > 0;
+    (w_rest, step) = st.work.pop() else #empty -> ([], #lpPushWild);
+    base = st with { work = w_rest };
+    st' = match step {
+      #lpEnter(pid) -> enter_lower_pat(base, ast, resolved, it, pid),
+      #lpPushWild -> {
+        po = pat_alloc(base.pats, #wild);
+        base with { pats = po.pats, vals = base.vals.push(po.idx) }
+      },
+      #lpFinishAtom(pid, nm, olen, fns) -> finish_atom_step(base, pid, nm, olen, fns),
+      #lpFinishTuple(pid, n) -> {
+        start = if base.vals.len > n then base.vals.len - n else 0;
+        po = pat_alloc(base.pats, #tuple(base.vals.slice(start, base.vals.len)));
+        base with {
+          pats = po.pats,
+          ast_to_pat = base.ast_to_pat.set(pid, po.idx),
+          vals = base.vals.slice(0, start).push(po.idx),
+        }
+      },
+      #lpFinishRecord(pid, sty_opt, names) -> {
+        start = if base.vals.len > names.len then base.vals.len - names.len else 0;
+        fpats = base.vals.slice(start, base.vals.len);
+        pairs = loop i {
+          initial .out: [(int, int)] = [];
+          while i < names.len;
+          nm = names[i] else #outOfBounds -> SymId(raw: 0);
+          fp = fpats[i] else #outOfBounds -> 0;
+          out' = out.push((nm.raw, fp));
+        }.out;
+        (has_s, s_raw) = match sty_opt { #none -> (false, 0), s -> (true, s.raw) };
+        po = pat_alloc(base.pats, #record((has_s, s_raw, pairs)));
+        base with {
+          pats = po.pats,
+          ast_to_pat = base.ast_to_pat.set(pid, po.idx),
+          vals = base.vals.slice(0, start).push(po.idx),
+        }
+      },
+      #lpFinishOr(pid, n) -> {
+        start = if base.vals.len > n then base.vals.len - n else 0;
+        po = pat_alloc(base.pats, #or(base.vals.slice(start, base.vals.len)));
+        base with {
+          pats = po.pats,
+          ast_to_pat = base.ast_to_pat.set(pid, po.idx),
+          vals = base.vals.slice(0, start).push(po.idx),
+        }
+      },
+    };
+  }.st;
+  (p_fin, root_idx) = if fin.vals.len > 0 {
+    (fin.pats, fin.vals[fin.vals.len - 1] else #outOfBounds -> 0)
+  } else {
+    po = pat_alloc(fin.pats, #wild);
+    (po.pats, po.idx)
+  };
+  (fin.env, p_fin, LoweredArmPat(root: root_idx, ast_to_pat: fin.ast_to_pat))
+}

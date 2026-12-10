@@ -1,0 +1,220 @@
+//! Standard prelude collection seeding for [TypeEnv] resolution and checking.
+//!
+//! Mirrors: crates/zed-check/src/prelude_seed.rs
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.s5b_core.types_base.{FnSig, ParamSig};
+
+import domains.interval.{iv_at_least, iv_from_i64};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId, DefInfo};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_ctors.{arena_array, arena_func, arena_int_interval, arena_map, arena_range, arena_set};
+
+import types.arena_node.{RecordField, TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.record.{rec_closed};
+
+/// Standard prelude extra type names seeded alongside built-in scalar types.
+prelude_extra_type_names() -> [Utf8String] = [
+  "Map",
+  "Set",
+  "Range",
+  "Vec",
+  "Seq",
+  "NaN",
+  "IntervalSet",
+  "Fixed",
+  "UFixed",
+  "Quant",
+  "Facet",
+];
+
+/// Standard prelude extra function/constructor names seeded for collections and bitwise ops.
+prelude_extra_func_names() -> [Utf8String] = [
+  "Map",
+  "Set",
+  "Bytes",
+  "Seq",
+  "IntervalSet",
+  "classes",
+  "reindex",
+  "discard",
+  "discardTopDown",
+  "joinN",
+  "zipN",
+  "intervalJoin",
+  "rangeUnion",
+  "rangeIntersect",
+  "rangeDiff",
+  "join3",
+  "diff",
+  "bitXor",
+  "bitAnd",
+  "bitOr",
+  "shl",
+  "shr",
+  "Facet",
+  "flat",
+];
+
+/// Builds the canonical structural record type for prelude `MainArgs` (`design/03-06 §6.4`).
+make_main_args_type(arena: TypeArena, it: StringInterner) -> (TypeArena, StringInterner, TypeId) {
+  str_ty = arena.str_ty;
+  a_arr = arena_array(arena, str_ty);
+  a_map = arena_map(a_arr.arena, str_ty, str_ty);
+  (it1, s_args) = interner_intern(it, "args");
+  (it2, s_env) = interner_intern(it1, "env");
+  (it3, s_stderr) = interner_intern(it2, "stderr");
+  (it4, s_stdin) = interner_intern(it3, "stdin");
+  (it5, s_stdout) = interner_intern(it4, "stdout");
+  rec = rec_closed(
+    a_map.arena,
+    [
+      RecordField(name: s_args.raw, ty: a_arr.id),
+      RecordField(name: s_env.raw, ty: a_map.id),
+      RecordField(name: s_stderr.raw, ty: a_arr.id),
+      RecordField(name: s_stdin.raw, ty: a_arr.id),
+      RecordField(name: s_stdout.raw, ty: a_arr.id),
+    ],
+  );
+  (rec.arena, it5, rec.id)
+}
+
+/// Lowers prelude named types (`IntervalSet`, `MainArgs`, `Fixed`, `UFixed`, `Quant`, `Facet`).
+lower_prelude_named_type(env: TypeEnv, name: Utf8String, is_user_def: bool) -> TypeId | #none {
+  if name == "IntervalSet" { env.interval_set_ty } else if is_user_def { #none } else if name == "MainArgs" {
+    env.main_args_ty
+  } else if name == "Fixed" || name == "UFixed" { env.arena.rat_ty } else if name == "Quant" {
+    env.arena.f32_ty
+  } else if name == "Facet" { env.arena.unit } else { #none }
+}
+
+/// Builds the helper composite types shared by [seed_prelude_func].
+local prelude_helper_types(env: TypeEnv) -> (
+  TypeArena,
+  TypeId,
+  TypeId,
+  TypeId,
+  TypeId,
+  TypeId,
+  TypeId,
+  TypeId,
+) {
+  a0 = env.arena;
+  r_nn = arena_int_interval(a0, iv_at_least(0));
+  r_lo = arena_int_interval(r_nn.arena, iv_from_i64(0, 0xD7FF));
+  r_hi = arena_int_interval(r_lo.arena, iv_from_i64(0xE000, 0x10FFFF));
+  r_sc = ty_union(r_hi.arena, [r_lo.id, r_hi.id]);
+  r_sb = ty_union(r_sc.arena, [a0.str_ty, env.bad_encoding_ty]);
+  r_nf = ty_union(r_sb.arena, [a0.int_ty, env.not_finite_ty]);
+  r_num = ty_union(r_nf.arena, [a0.int_ty, a0.rat_ty, a0.f64_ty, a0.f32_ty]);
+  r_scast = ty_union(r_num.arena, [a0.int_ty, a0.rat_ty, a0.f64_ty, a0.f32_ty, a0.bool_ty, a0.str_ty]);
+  r_arr = arena_array(r_scast.arena, a0.any);
+  r_set = arena_set(r_arr.arena, a0.any);
+  r_map = arena_map(r_set.arena, a0.any, a0.any);
+  r_rng = arena_range(r_map.arena, a0.any);
+  r_len = ty_union(
+    r_rng.arena,
+    [r_arr.id, r_set.id, r_map.id, r_rng.id, a0.str_ty, a0.bytes_ty, env.interval_set_ty],
+  );
+  (r_len.arena, r_nn.id, r_sc.id, r_sb.id, r_nf.id, r_num.id, r_scast.id, r_len.id)
+}
+
+/// Seeds the lowered [FnSig] and `def_types` entry for a standard prelude function by [name].
+seed_prelude_func(env: TypeEnv, def_id: DefId, sym: SymId, name: Utf8String, span: Span) -> TypeEnv {
+  (a1, nn_ty, scalar_ty, str_bad_ty, int_nf_ty, num_ty, str_cast_ty, len_ty) = prelude_helper_types(env);
+  sig_spec: ([TypeId], TypeId) | #none = if name == "abs" { ([a1.int_ty], nn_ty) } else if name == "min"
+    || name == "max"
+    || name == "bitXor"
+    || name == "bitAnd"
+    || name == "bitOr" { ([a1.int_ty, a1.int_ty], a1.int_ty) } else if name == "shl" || name == "shr" {
+    ([a1.int_ty, nn_ty], a1.int_ty)
+  } else if name == "len" { ([len_ty], nn_ty) } else if name == "round"
+    || name == "floor"
+    || name == "ceil"
+    || name == "trunc" { ([a1.f64_ty], a1.int_ty) } else if name == "show" {
+    ([a1.any], a1.str_ty)
+  } else if name == "print" { ([a1.any], a1.unit) } else if name == "int" {
+    ([num_ty], int_nf_ty)
+  } else if name == "f64" { ([num_ty], a1.f64_ty) } else if name == "f32" {
+    ([num_ty], a1.f32_ty)
+  } else if name == "Utf8String" { ([str_cast_ty], a1.str_ty) } else if name == "from_codepoint" {
+    ([scalar_ty], a1.str_ty)
+  } else if name == "codec_apply" { ([a1.int_ty, a1.int_ty, a1.any], a1.any) } else if name
+    == "str_from_bytes" { ([a1.bytes_ty], str_bad_ty) } else { #none };
+  match sig_spec {
+    #none -> env with { arena = a1 },
+    (param_tys, ret_ty) -> {
+      fn_r = arena_func(a1, param_tys, ret_ty);
+      params = loop i {
+        initial .out: [ParamSig] = [];
+        while i < param_tys.len;
+        pty = param_tys[i] else #outOfBounds -> fn_r.arena.any;
+        out' = out.push(ParamSig(name: sym, ty: pty, has_default: false, span:));
+      }.out;
+      sig = FnSig(
+        def_id:,
+        name: sym,
+        params:,
+        ret_ty:,
+        is_method: false,
+        is_prelude: true,
+        span:,
+        ret_span: #none,
+      );
+      env with {
+        arena = fn_r.arena,
+        def_types = env.def_types.set(def_id.raw, fn_r.id),
+        fn_sigs = env.fn_sigs.set(def_id.raw, sig),
+      }
+    },
+  }
+}
+
+/// Indexes all definitions from [resolved] into [env], seeding prelude signatures and binder lookups.
+index_resolved_defs(env: TypeEnv, resolved: ResolvedUnit, it: StringInterner) -> TypeEnv {
+  def_fallback = DefInfo(
+    name: SymId(raw: 0),
+    kind: #dkValue,
+    visibility: #visPublic,
+    unit: resolved.unit,
+    scope: resolved.root_scope,
+    span: span_synthetic(),
+    is_top: false,
+  );
+  loop i {
+    initial .e = env;
+    while i < resolved.defs.len;
+    info = resolved.defs[i] else #outOfBounds -> def_fallback;
+    id = DefId(raw: i);
+    e1 = e with { def_names = e.def_names.set(i, info.name) };
+    e' = match info.kind {
+      #dkParam -> e1 with {
+        binder_defs = e1.binder_defs.set((info.name.raw, info.span.start.raw, info.span.end.raw), id),
+      },
+      #dkLocal -> e1 with {
+        binder_defs = e1.binder_defs.set((info.name.raw, info.span.start.raw, info.span.end.raw), id),
+      },
+      #dkValue -> e1 with {
+        binder_defs = e1.binder_defs.set((info.name.raw, info.span.start.raw, info.span.end.raw), id),
+      },
+      #dkPrelude(is_func) -> if is_func {
+        match interner_resolve(it, info.name) {
+          #none -> e1,
+          nm -> seed_prelude_func(e1, id, info.name, nm, info.span),
+        }
+      } else { e1 },
+      _ -> e1,
+    };
+  }.e
+}

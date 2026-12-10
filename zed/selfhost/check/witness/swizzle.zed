@@ -1,0 +1,299 @@
+//! Iterative AST-to-`KeyExpr::BitSwizzle` extractor for GF(2)-linear bit swizzles and two-level affine+XOR
+//! key maps (Catalog Entry 10).
+//!
+//! Mirrors: crates/zed-check/src/witness/swizzle.rs
+
+import check.lit.{parse_int_lexeme};
+
+import check.witness.swizzle_ops.{
+  BitOp,
+  BitVal,
+  apply_bin_op,
+  apply_bit_op,
+  finalize_bit_val,
+  identity_sym_vec,
+};
+
+import check.witness.types_ctx.{WitnessContext, resolved_expr_def};
+
+import domains.injective.types.{KeyDomain, KeyExpr};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.lookup.{resolved_unit_def};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{BinOp, CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Iterative abstract-evaluation worklist frame for GF(2) bit-swizzle extraction.
+local type SwzStep = #swEval(ExprId)
+  | #swBit(BitOp)
+  | #swBin(BinOp)
+  | #swBind(SymId)
+  | #swRestore([(int, BitVal | #none)]);
+
+/// Classifies a primitive bitwise callee (`bitXor`, `bitAnd`, `bitOr`, `shl`, `shr`).
+local is_primitive_bit_op(ctx: WitnessContext, callee: ExprId) -> BitOp | #none = match arena_expr(
+  ctx.ast,
+  callee,
+) {
+  #name(sym) -> {
+    is_prim = match ctx.resolved.tables.expr_res.get(callee) {
+      #notFound -> true,
+      res -> match res {
+        #resSingle(def_id) -> match resolved_unit_def(ctx.resolved, def_id) {
+          #none -> false,
+          info -> match info.kind { #dkPrelude(_) -> true, _ -> false },
+        },
+        _ -> false,
+      },
+    };
+    if !is_prim { #none } else {
+      match interner_resolve(ctx.interner, sym) {
+        #none -> #none,
+        nm -> if nm == "bitXor" || nm == "bit_xor" || nm == "xor" { #boXor } else if nm == "bitAnd"
+          || nm == "bit_and" { #boAnd } else if nm == "bitOr" || nm == "bit_or" { #boOr } else if nm == "shl"
+          || nm == "bitShl"
+          || nm == "bit_shl" { #boShl } else if nm == "shr" || nm == "bitShr" || nm == "bit_shr" {
+          #boShr
+        } else { #none },
+      }
+    }
+  },
+  _ -> #none,
+};
+
+/// Fast iterative scan checking whether [root] contains at least one primitive bitwise call.
+local contains_primitive_bit_op(ctx: WitnessContext, root: ExprId) -> bool {
+  empty_eids: [ExprId] = [];
+  loop {
+    initial .stack: [ExprId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, eid) = stack.pop() else #empty -> (empty_eids, -1);
+    match arena_expr(ctx.ast, eid) {
+      #call(c) -> match is_primitive_bit_op(ctx, c.callee) {
+        #none -> {
+          w1 = loop i {
+            initial .s = rest;
+            while i < c.args.len;
+            a = c.args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+            s' = match a.value { #none -> s, e -> s.push(e) };
+          }.s;
+          stack' = w1;
+        },
+        _ -> {
+          stack' = rest;
+          found' = true;
+        },
+      },
+      #binary(b) -> {
+        stack' = rest.push(b.lhs).push(b.rhs);
+      },
+      #block(blk) -> {
+        s0 = loop i {
+          initial .s = rest;
+          while i < blk.stmts.len;
+          sid = blk.stmts[i] else #outOfBounds -> -1;
+          s' = match arena_stmt(ctx.ast, sid) { #bind(b) -> s.push(b.value), #expr(e) -> s.push(e), _ -> s };
+        }.s;
+        stack' = match blk.tail { #none -> s0, t -> s0.push(t) };
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.found
+}
+
+/// Resolves identifier [eid] / [sym] to its source key coordinate index `0..d`, if matching.
+local resolve_key_coord(ctx: WitnessContext, eid: ExprId, sym: SymId) -> int | #none {
+  rdef = resolved_expr_def(ctx.resolved, eid);
+  loop i {
+    initial .hit: int | #none = #none;
+    while i < ctx.key_params.len && match hit { #none -> true, _ -> false };
+    (ksym, kdef, _) = ctx.key_params[i] else #outOfBounds -> (SymId(raw: 0), #none, ctx.arena.never);
+    same = match rdef {
+      #none -> sym.raw == ksym.raw,
+      a -> match kdef { #none -> sym.raw == ksym.raw, b -> a.raw == b.raw },
+    };
+    if same {
+      hit' = i;
+    };
+  }.hit
+}
+
+/// Pushes statements and tail of a `#block` expression during [dispatch_bit_eval].
+local dispatch_bit_block(
+  ctx: WitnessContext,
+  stmts: [int],
+  tail: ExprId | #none,
+  locals: Map(int, BitVal),
+  work: [SwzStep],
+  vals: [BitVal],
+) -> ([SwzStep], [BitVal], bool) = match tail {
+  #none -> (work, vals, false),
+  tail_id -> {
+    st = loop i {
+      initial .saved: [(int, BitVal | #none)] = [];
+      initial .binds: [(SymId, ExprId)] = [];
+      initial .ok = true;
+      while i < stmts.len && ok;
+      sid = stmts[i] else #outOfBounds -> -1;
+      match arena_stmt(ctx.ast, sid) {
+        #bind(b) -> if b.targets.len == 1 {
+          t0 = b.targets[0] else #outOfBounds -> #wild;
+          match t0 {
+            #name(sym) -> {
+              prev: BitVal | #none = locals.get(sym.raw) else #notFound -> #none;
+              saved' = saved.push((sym.raw, prev));
+              binds' = binds.push((sym, b.value));
+            },
+            #wild -> {
+              ok' = false;
+            },
+          };
+        } else {
+          ok' = false;
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    if !st.ok { (work, vals, false) } else {
+      w0 = work.push(#swRestore(st.saved)).push(#swEval(tail_id));
+      w1 = loop {
+        initial i = st.binds.len - 1;
+        initial .w = w0;
+        while i >= 0;
+        (sym, ve) = st.binds[i] else #outOfBounds -> (SymId(raw: 0), -1);
+        w' = w.push(#swBind(sym)).push(#swEval(ve));
+        i' = i - 1;
+      }.w;
+      (w1, vals, true)
+    }
+  },
+};
+
+/// Evaluates one `#swEval(eid)` step for [eval_bit_expr].
+local dispatch_bit_eval(
+  ctx: WitnessContext,
+  eid: ExprId,
+  locals: Map(int, BitVal),
+  work: [SwzStep],
+  vals: [BitVal],
+) -> ([SwzStep], [BitVal], bool) = match arena_expr(ctx.ast, eid) {
+  #int(sym) -> match interner_resolve(ctx.interner, sym) {
+    #none -> (work, vals, false),
+    raw -> match parse_int_lexeme(raw, false) {
+      #none -> (work, vals, false),
+      n -> (work, vals.push(#bvConst(n)), true),
+    },
+  },
+  #name(sym) -> match locals.get(sym.raw) {
+    #notFound -> match resolve_key_coord(ctx, eid, sym) {
+      #none -> (work, vals, false),
+      coord -> (work, vals.push(identity_sym_vec(coord)), true),
+    },
+    bound -> (work, vals.push(bound), true),
+  },
+  #call(c) -> match is_primitive_bit_op(ctx, c.callee) {
+    #none -> (work, vals, false),
+    op -> if c.args.len != 2 { (work, vals, false) } else {
+      a0 = c.args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+      a1 = c.args[1] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+      match a0.value {
+        #none -> (work, vals, false),
+        e0 -> match a1.value {
+          #none -> (work, vals, false),
+          e1 -> (work.push(#swBit(op)).push(#swEval(e1)).push(#swEval(e0)), vals, true),
+        },
+      }
+    },
+  },
+  #binary(b) -> (work.push(#swBin(b.op)).push(#swEval(b.rhs)).push(#swEval(b.lhs)), vals, true),
+  #block(blk) -> dispatch_bit_block(ctx, blk.stmts, blk.tail, locals, work, vals),
+  _ -> (work, vals, false),
+};
+
+/// Iteratively evaluates [root] into a symbolic [BitVal].
+local eval_bit_expr(ctx: WitnessContext, root: ExprId) -> BitVal | #none {
+  empty_sw: [SwzStep] = [];
+  empty_bv: [BitVal] = [];
+  empty_saved: [(int, BitVal | #none)] = [];
+  dummy_sv: (int, BitVal | #none) = (0, #none);
+  st = loop {
+    initial .work: [SwzStep] = [#swEval(root)];
+    initial .vals: [BitVal] = [];
+    initial .locals: Map(int, BitVal) = Map();
+    initial .ok = true;
+    while work.len > 0 && ok;
+    (w_rest, step) = work.pop() else #empty -> (empty_sw, #swRestore(empty_saved));
+    match step {
+      #swEval(eid) -> {
+        (w1, v1, ok1) = dispatch_bit_eval(ctx, eid, locals, w_rest, vals);
+        work' = w1;
+        vals' = v1;
+        ok' = ok1;
+      },
+      #swBit(op) -> {
+        (v1, rhs) = vals.pop() else #empty -> (empty_bv, #bvConst(0));
+        (v2, lhs) = v1.pop() else #empty -> (empty_bv, #bvConst(0));
+        work' = w_rest;
+        match apply_bit_op(op, lhs, rhs) {
+          #none -> {
+            ok' = false;
+          },
+          res -> {
+            vals' = v2.push(res);
+          },
+        };
+      },
+      #swBin(op) -> {
+        (v1, rhs) = vals.pop() else #empty -> (empty_bv, #bvConst(0));
+        (v2, lhs) = v1.pop() else #empty -> (empty_bv, #bvConst(0));
+        work' = w_rest;
+        match apply_bin_op(op, lhs, rhs) {
+          #none -> {
+            ok' = false;
+          },
+          res -> {
+            vals' = v2.push(res);
+          },
+        };
+      },
+      #swBind(sym) -> {
+        (v1, v) = vals.pop() else #empty -> (empty_bv, #bvConst(0));
+        work' = w_rest;
+        vals' = v1;
+        locals' = locals.set(sym.raw, v);
+      },
+      #swRestore(saved) -> {
+        l_next = loop {
+          initial i = saved.len - 1;
+          initial .l = locals;
+          while i >= 0;
+          (sraw, prev) = saved[i] else #outOfBounds -> dummy_sv;
+          l' = match prev { #none -> l.remove(sraw), old -> l.set(sraw, old) };
+          i' = i - 1;
+        }.l;
+        work' = w_rest;
+        locals' = l_next;
+      },
+    };
+  };
+  if !st.ok || st.vals.len == 0 { #none } else { st.vals[st.vals.len - 1] else #outOfBounds -> #none }
+}
+
+/// Attempts to lower a surface AST expression with primitive bitwise ops into `#bitSwizzle`.
+try_extract_bit_swizzle(ctx: WitnessContext, root: ExprId, domains: [KeyDomain]) -> KeyExpr | #none {
+  if !contains_primitive_bit_op(ctx, root) { #none } else {
+    match eval_bit_expr(ctx, root) { #none -> #none, bv -> finalize_bit_val(bv, domains) }
+  }
+}

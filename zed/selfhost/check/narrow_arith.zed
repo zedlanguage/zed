@@ -1,0 +1,159 @@
+//! Linear arithmetic (`x ± y cmp c`, `k * x cmp c`) and Euclidean modulo (`x mod m == r`) preimage guard
+//! extraction helpers for `check.narrow`.
+//!
+//! Mirrors: crates/zed-check/src/narrow_arith.rs
+
+import check.lit.{eval_const_int};
+
+import check.narrow_core.{
+  NarrowCtx,
+  apply_guard_1,
+  apply_two_var_guard,
+  apply_var_cmp_const,
+  resolve_single_var,
+};
+
+import check.s5b_core.env.{TypeEnv};
+
+import domains.constraint.{CmpOp, VarId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Exact classification of a `x mod m (== | !=) r` guard.
+type ModGuardOutcome = #mgCongruence(DefId, int, int) | #mgUnreachable(DefId) | #mgTautology;
+
+/// Narrows `(lhs + inner_rhs) op rhs`.
+local narrow_add_cmp_const(
+  env: TypeEnv,
+  ctx: NarrowCtx,
+  lhs: ExprId,
+  inner_rhs: ExprId,
+  op: CmpOp,
+  rhs: int,
+) -> (TypeEnv, bool) {
+  vx = resolve_single_var(ctx.ast, ctx.resolved, lhs);
+  vy = resolve_single_var(ctx.ast, ctx.resolved, inner_rhs);
+  match (vx, vy) {
+    (x, y) -> match x {
+      #none -> match y {
+        #none -> (env, false),
+        yd -> match eval_const_int(ctx.ast, ctx.interner, lhs) {
+          #none -> (env, false),
+          k -> (apply_var_cmp_const(env, yd, op, rhs - k), true),
+        },
+      },
+      xd -> match y {
+        #none -> match eval_const_int(ctx.ast, ctx.interner, inner_rhs) {
+          #none -> (env, false),
+          k -> (apply_var_cmp_const(env, xd, op, rhs - k), true),
+        },
+        yd -> (
+          apply_two_var_guard(env, xd, yd, #addCmpConst(x: VarId(id: 0), y: VarId(id: 1), op:, rhs:)),
+          true,
+        ),
+      },
+    },
+  }
+}
+
+/// Narrows `(lhs - inner_rhs) op rhs`.
+local narrow_sub_cmp_const(
+  env: TypeEnv,
+  ctx: NarrowCtx,
+  lhs: ExprId,
+  inner_rhs: ExprId,
+  op: CmpOp,
+  rhs: int,
+) -> (TypeEnv, bool) = match resolve_single_var(ctx.ast, ctx.resolved, lhs) {
+  #none -> (env, false),
+  xd -> match resolve_single_var(ctx.ast, ctx.resolved, inner_rhs) {
+    #none -> match eval_const_int(ctx.ast, ctx.interner, inner_rhs) {
+      #none -> (env, false),
+      k -> (apply_var_cmp_const(env, xd, op, rhs + k), true),
+    },
+    yd -> (apply_two_var_guard(env, xd, yd, #subCmpConst(x: VarId(id: 0), y: VarId(id: 1), op:, rhs:)), true),
+  },
+};
+
+/// Narrows `(k * x) op rhs` or `(x * k) op rhs`.
+local narrow_mul_cmp_const(
+  env: TypeEnv,
+  ctx: NarrowCtx,
+  lhs: ExprId,
+  inner_rhs: ExprId,
+  op: CmpOp,
+  rhs: int,
+) -> (TypeEnv, bool) {
+  pair1 = match eval_const_int(ctx.ast, ctx.interner, lhs) {
+    #none -> #none,
+    k -> match resolve_single_var(ctx.ast, ctx.resolved, inner_rhs) { #none -> #none, x -> (k, x) },
+  };
+  pair = match pair1 {
+    #none -> match resolve_single_var(ctx.ast, ctx.resolved, lhs) {
+      #none -> #none,
+      x -> match eval_const_int(ctx.ast, ctx.interner, inner_rhs) { #none -> #none, k -> (k, x) },
+    },
+    hit -> hit,
+  };
+  match pair {
+    #none -> (env, false),
+    (coeff, x) -> (apply_guard_1(env, x, #scaleCmpConst(coeff:, x: VarId(id: 0), op:, rhs:)), true),
+  }
+}
+
+/// Attempts linear arithmetic narrowing on `(expr_id) op rhs`.
+try_narrow_arith_cmp_const(env: TypeEnv, ctx: NarrowCtx, expr_id: ExprId, op: CmpOp, rhs: int) -> (
+  TypeEnv,
+  bool,
+) = match arena_expr(ctx.ast, expr_id) {
+  #binary(b) -> match b.op {
+    #add -> narrow_add_cmp_const(env, ctx, b.lhs, b.rhs, op, rhs),
+    #sub -> narrow_sub_cmp_const(env, ctx, b.lhs, b.rhs, op, rhs),
+    #mul -> narrow_mul_cmp_const(env, ctx, b.lhs, b.rhs, op, rhs),
+    _ -> (env, false),
+  },
+  _ -> (env, false),
+};
+
+/// Extracts a `x mod m (== | !=) r` guard when one side is `#mod` and the other is a constant integer.
+extract_mod_guard(ctx: NarrowCtx, cmp: CmpOp, lhs: ExprId, rhs: ExprId) -> ModGuardOutcome | #none {
+  l_is_mod = match arena_expr(ctx.ast, lhs) {
+    #binary(b) -> match b.op { #mod -> true, _ -> false },
+    _ -> false,
+  };
+  r_is_mod = match arena_expr(ctx.ast, rhs) {
+    #binary(b) -> match b.op { #mod -> true, _ -> false },
+    _ -> false,
+  };
+  side: (ExprId, int) | #none = if l_is_mod {
+    match eval_const_int(ctx.ast, ctx.interner, rhs) { #none -> #none, r -> (lhs, r) }
+  } else if r_is_mod {
+    match eval_const_int(ctx.ast, ctx.interner, lhs) { #none -> #none, r -> (rhs, r) }
+  } else { #none };
+  match side {
+    #none -> #none,
+    (mod_expr, rem_val) -> match arena_expr(ctx.ast, mod_expr) {
+      #binary(mb) -> match resolve_single_var(ctx.ast, ctx.resolved, mb.lhs) {
+        #none -> #none,
+        def_id -> match eval_const_int(ctx.ast, ctx.interner, mb.rhs) {
+          #none -> #none,
+          modulus -> if modulus <= 0 { #none } else {
+            in_range = rem_val >= 0 && rem_val < modulus;
+            match cmp {
+              #eq -> if !in_range then #mgUnreachable(def_id) else #mgCongruence(def_id, modulus, rem_val),
+              #ne -> if !in_range { #mgTautology } else if modulus == 2 {
+                #mgCongruence(def_id, modulus, if rem_val == 0 then 1 else 0)
+              } else { #none },
+              _ -> #none,
+            }
+          },
+        },
+      },
+      _ -> #none,
+    },
+  }
+}

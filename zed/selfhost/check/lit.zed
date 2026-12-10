@@ -1,0 +1,444 @@
+//! Exact numeric literal lexeme parsers, IEEE-754 single-rounding float parsers, and built-in scalar type
+//! name lowering shared across type lowering, occurrence narrowing, and expression synthesis.
+//!
+//! Mirrors: crates/zed-check/src/lit.rs
+
+import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
+
+import diag.model.{diag_error};
+
+import domains.core_float_arith.{
+  f64_add_rn,
+  f64_bits_is_zero,
+  f64_bits_neg,
+  f64_div_rn,
+  f64_mul_rn,
+  f64_round_pack_rn,
+  f64_sub_rn,
+};
+
+import domains.core_float_bits.{
+  bf16_to_f64_bits,
+  bits_is_nan,
+  f16_to_f64_bits,
+  f32_to_f64_bits,
+  f64_pos_inf_bits,
+  f64_sign_bit,
+  f64_to_bf16_rn,
+  f64_to_f16_rn,
+  f64_to_f32_rn,
+};
+
+import domains.core_rat.{Rat, rat_new};
+
+import domains.float_interval.{fiv_closed, fiv_nan_only, fiv_singleton};
+
+import domains.float_interval.carrier.{cf_from_bits, cf_neg_zero, cf_pos_zero};
+
+import domains.interval.{iv_closed, iv_from_i64};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.lexer.string_decode.{decode_string_literal};
+
+import types.arena_ctors.{arena_bounded_morphism, arena_float, arena_int_interval};
+
+import types.arena_node.{ArenaId, TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.float_domain.{FloatDomain, FloatKind, float_kind_eq};
+
+/// Diagnostic code for invalid numeric/domain range refinements.
+e_invalid_range() -> Utf8String = "E_INVALID_RANGE";
+
+/// Validates and lowers a bounded morphism arrow `L .. U -> R`.
+lower_bounded_arrow(env: TypeEnv, lower: TypeId, upper: TypeId, ret: TypeId, span: Span) -> (
+  TypeEnv,
+  TypeId,
+) {
+  if env_is_subtype(env, lower, upper) {
+    r = arena_bounded_morphism(env.arena, lower, upper, ret, false);
+    (env with { arena = r.arena }, r.id)
+  } else {
+    d = diag_error(
+      e_invalid_range(),
+      span,
+      "bounded morphism lower domain bound must be a subtype of upper domain bound",
+    );
+    (env_push_diag(env, d), env.arena.never)
+  }
+}
+
+/// Decodes a single ASCII digit in [radix] (`2`, `8`, `10`, `16`), or returns `-1`.
+local digit_value(b: int, radix: int) -> int {
+  d = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 {
+    b - 55
+  } else { -1 };
+  if d >= 0 && d < radix then d else -1
+}
+
+/// Strips ASCII `_` (95) separator bytes from [raw].
+local strip_underscores(raw: Utf8String) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < raw.byte_len;
+    b = raw.byte_at(i) else #outOfBounds -> 0;
+    if b != 95 {
+      out' = out.push(b);
+    };
+  }.out
+}
+
+/// Parses a Zed integer literal lexeme (decimal, `0x`, `0o`, `0b`, `_` separators) into exact `int`.
+parse_int_lexeme(raw: Utf8String, neg: bool) -> int | #none {
+  bs = strip_underscores(raw);
+  (start, radix) = if bs.len >= 2 && (bs[0] else #outOfBounds -> 0) == 48 {
+    b1 = bs[1] else #outOfBounds -> 0;
+    if b1 == 120 || b1 == 88 { (2, 16) } else if b1 == 98 || b1 == 66 { (2, 2) } else if b1 == 111
+      || b1 == 79 { (2, 8) } else { (0, 10) }
+  } else { (0, 10) };
+  if start >= bs.len { #none } else {
+    st = loop {
+      initial idx = start;
+      initial .acc = 0;
+      initial .ok = true;
+      while idx < bs.len && ok;
+      d = digit_value(bs[idx] else #outOfBounds -> 0, radix);
+      if d < 0 {
+        ok' = false;
+      } else {
+        acc' = acc * radix + d;
+      };
+      idx' = idx + 1;
+    };
+    if !st.ok { #none } else if neg { -st.acc } else { st.acc }
+  }
+}
+
+/// Evaluates a constant integer literal expression (including unary `-`).
+eval_const_int(ast: AstArena, it: StringInterner, root: ExprId) -> int | #none {
+  st = loop {
+    initial cur = root;
+    initial neg = false;
+    initial .done = false;
+    initial .out: int | #none = #none;
+    while !done;
+    match arena_expr(ast, cur) {
+      #int(sym) -> {
+        out' = match interner_resolve(it, sym) { #none -> #none, raw -> parse_int_lexeme(raw, neg) };
+        done' = true;
+      },
+      #unary(u) -> match u.op {
+        #neg -> {
+          neg' = !neg;
+          cur' = u.operand;
+        },
+        #not -> {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  st.out
+}
+
+/// Checks whether byte slice [bs] ends with the ASCII bytes [suf].
+local bytes_ends_with(bs: [int], suf: [int]) -> bool {
+  if bs.len < suf.len { false } else {
+    off = bs.len - suf.len;
+    loop i {
+      initial .ok = true;
+      while i < suf.len && ok;
+      if (bs[off + i] else #outOfBounds -> -1) != (suf[i] else #outOfBounds -> -2) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Splits an optional precision suffix (`bf16`, `f16`, `f32`, `f64`) off cleaned literal bytes.
+split_float_suffix_bytes(bs: [int]) -> ([int], FloatKind | #none) {
+  if bytes_ends_with(bs, [98, 102, 49, 54]) { (bs.slice(0, bs.len - 4), #bf16) } else if bytes_ends_with(
+    bs,
+    [102, 49, 54],
+  ) { (bs.slice(0, bs.len - 3), #f16) } else if bytes_ends_with(bs, [102, 51, 50]) {
+    (bs.slice(0, bs.len - 3), #f32)
+  } else if bytes_ends_with(bs, [102, 54, 52]) { (bs.slice(0, bs.len - 3), #f64) } else { (bs, #none) }
+}
+
+/// Converts exact integer [n] to IEEE-754 `f64` bit pattern via round-to-nearest-even.
+int_to_f64_bits(n: int) -> int {
+  if n == 0 { 0 } else {
+    neg = n < 0;
+    mag = if neg then -n else n;
+    f64_round_pack_rn(neg, mag, 0)
+  }
+}
+
+/// Rounds an `f64` bit pattern [bits] to precision [kind] and converts back to canonical `f64` bits.
+round_f64_bits(bits: int, kind: FloatKind) -> int = match kind {
+  #f64 -> bits,
+  #f32 -> f32_to_f64_bits(f64_to_f32_rn(bits)),
+  #f16 -> f16_to_f64_bits(f64_to_f16_rn(bits)),
+  #bf16 -> bf16_to_f64_bits(f64_to_bf16_rn(bits)),
+};
+
+/// Parses a cleaned suffix-free decimal float byte slice into exact `f64` IEEE-754 bits.
+parse_decimal_f64_bits(bs: [int], neg: bool) -> int | #none {
+  if bs.len == 0 { #none } else {
+    st = loop i {
+      initial .sign = neg;
+      initial .mant = 0;
+      initial .has_digit = false;
+      initial .in_frac = false;
+      initial .frac_len = 0;
+      initial .in_exp = false;
+      initial .exp_neg = false;
+      initial .exp_val = 0;
+      initial .exp_digits = false;
+      initial .ok = true;
+      while i < bs.len && ok;
+      b = bs[i] else #outOfBounds -> 0;
+      if i == 0 && b == 45 {
+        sign' = !sign;
+      } else if i == 0 && b == 43 {
+        ok' = true;
+      } else if !in_exp && b == 46 {
+        if in_frac {
+          ok' = false;
+        } else {
+          in_frac' = true;
+        };
+      } else if !in_exp && (b == 101 || b == 69) {
+        in_exp' = true;
+      } else if in_exp && !exp_digits && b == 45 {
+        exp_neg' = true;
+      } else if in_exp && !exp_digits && b == 43 {
+        exp_neg' = false;
+      } else {
+        d = digit_value(b, 10);
+        if d < 0 {
+          ok' = false;
+        } else if in_exp {
+          exp_val' = exp_val * 10 + d;
+          exp_digits' = true;
+        } else {
+          mant' = mant * 10 + d;
+          has_digit' = true;
+          if in_frac {
+            frac_len' = frac_len + 1;
+          };
+        };
+      };
+    };
+    if !st.ok || !st.has_digit || st.in_exp && !st.exp_digits { #none } else if st.mant == 0 {
+      if st.sign then f64_sign_bit() else 0
+    } else {
+      e10 = (if st.exp_neg then -st.exp_val else st.exp_val) - st.frac_len;
+      if e10 > 310 {
+        if st.sign then bitOr(f64_sign_bit(), f64_pos_inf_bits()) else f64_pos_inf_bits()
+      } else if e10 < -325 { if st.sign then f64_sign_bit() else 0 } else {
+        ten_bits = int_to_f64_bits(10);
+        base_bits = f64_round_pack_rn(st.sign, st.mant, 0);
+        steps = if e10 >= 0 then e10 else -e10;
+        loop k {
+          initial .cur = base_bits;
+          while k < steps;
+          cur' = if e10 >= 0 then f64_mul_rn(cur, ten_bits) else f64_div_rn(cur, ten_bits);
+        }.cur
+      }
+    }
+  }
+}
+
+/// Parses a Zed floating-point literal lexeme (`1.5`, `1.5f32`, `1.5f16`, `1.5bf16`, `1.5f64`).
+parse_float_lexeme_bits(raw: Utf8String, neg: bool) -> (int, FloatKind) | #none {
+  bs = strip_underscores(raw);
+  (num_bs, explicit) = split_float_suffix_bytes(bs);
+  kind: FloatKind = match explicit { #none -> #f64, k -> k };
+  match parse_decimal_f64_bits(num_bs, neg) { #none -> #none, bits -> (round_f64_bits(bits, kind), kind) }
+}
+
+/// Converts canonical `f64` bits into target format raw bits for [kind].
+f64_bits_to_kind_bits(bits64: int, kind: FloatKind) -> int = match kind {
+  #f64 -> bits64,
+  #f32 -> f64_to_f32_rn(bits64),
+  #f16 -> f64_to_f16_rn(bits64),
+  #bf16 -> f64_to_bf16_rn(bits64),
+};
+
+/// Builds a singleton [FloatDomain] for `bits64` at precision [kind].
+float_singleton_domain(bits64: int, kind: FloatKind) -> FloatDomain {
+  kbits = f64_bits_to_kind_bits(bits64, kind);
+  FloatDomain(kind:, iv: fiv_singleton(cf_from_bits(kind, kbits)))
+}
+
+/// Interns a singleton float literal type with exact precision suffix handling.
+parse_float_singleton(arena: TypeArena, raw: Utf8String, neg: bool) -> ArenaId | #none {
+  match parse_float_lexeme_bits(raw, neg) {
+    #none -> #none,
+    (bits64, kind) -> arena_float(arena, float_singleton_domain(bits64, kind)),
+  }
+}
+
+/// Interns the semantic acceptance type of a floating-point `match` literal pattern (`-0.0 == +0.0`).
+parse_float_pat_type(arena: TypeArena, raw: Utf8String, neg: bool) -> ArenaId | #none {
+  match parse_float_lexeme_bits(raw, neg) {
+    #none -> #none,
+    (bits64, kind) -> {
+      if bits_is_nan(#f64, bits64) { ArenaId(arena:, id: arena.never) } else if f64_bits_is_zero(bits64) {
+        iv = fiv_closed(cf_neg_zero(kind), cf_pos_zero(kind), false);
+        arena_float(arena, FloatDomain(kind:, iv:))
+      } else { arena_float(arena, float_singleton_domain(bits64, kind)) }
+    },
+  }
+}
+
+/// Evaluates a constant float or integer literal expression to canonical `f64` bits.
+eval_const_f64_bits(ast: AstArena, it: StringInterner, root: ExprId) -> int | #none {
+  st = loop {
+    initial cur = root;
+    initial neg = false;
+    initial .done = false;
+    initial .out: int | #none = #none;
+    while !done;
+    match arena_expr(ast, cur) {
+      #float(sym) -> {
+        out' = match interner_resolve(it, sym) {
+          #none -> #none,
+          raw -> match parse_float_lexeme_bits(raw, neg) { #none -> #none, (b, _) -> b },
+        };
+        done' = true;
+      },
+      #int(sym) -> {
+        out' = match interner_resolve(it, sym) {
+          #none -> #none,
+          raw -> match parse_int_lexeme(raw, neg) { #none -> #none, n -> int_to_f64_bits(n) },
+        };
+        done' = true;
+      },
+      #unary(u) -> match u.op {
+        #neg -> {
+          neg' = !neg;
+          cur' = u.operand;
+        },
+        #not -> {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  st.out
+}
+
+/// Evaluates a constant floating-point binary operation rounded in format [kind].
+eval_float_bin_bits(op: BinOp, fa: int, fb: int, kind: FloatKind) -> int | #none {
+  raw_opt: int | #none = match op {
+    #add -> f64_add_rn(fa, fb),
+    #sub -> f64_sub_rn(fa, fb),
+    #mul -> f64_mul_rn(fa, fb),
+    #div -> f64_div_rn(fa, fb),
+    _ -> #none,
+  };
+  match raw_opt { #none -> #none, r -> round_f64_bits(r, kind) }
+}
+
+/// Decodes a raw Zed string literal token (`"..."` or `"""..."""`).
+unescape_string_lit(raw: Utf8String) -> Utf8String | #none = decode_string_literal(raw);
+
+/// Parses a Zed rational literal token (`3r`, `0.5r`, `1_000.25r`) into an exact [Rat].
+parse_rat_lit(raw: Utf8String) -> Rat | #none {
+  bs0 = strip_underscores(raw);
+  bs = if bs0.len > 0 && (bs0[bs0.len - 1] else #outOfBounds -> 0) == 114 { bs0.slice(0, bs0.len - 1) } else {
+    bs0
+  };
+  if bs.len == 0 { #none } else {
+    neg = (bs[0] else #outOfBounds -> 0) == 45;
+    start = if neg then 1 else 0;
+    st = loop {
+      initial i = start;
+      initial .num = 0;
+      initial .den = 1;
+      initial .in_frac = false;
+      initial .has_digit = false;
+      initial .ok = true;
+      while i < bs.len && ok;
+      b = bs[i] else #outOfBounds -> 0;
+      if b == 46 && !in_frac {
+        in_frac' = true;
+      } else {
+        d = digit_value(b, 10);
+        if d < 0 {
+          ok' = false;
+        } else {
+          num' = num * 10 + d;
+          has_digit' = true;
+          if in_frac {
+            den' = den * 10;
+          };
+        };
+      };
+      i' = i + 1;
+    };
+    if !st.ok || !st.has_digit { #none } else {
+      signed = if neg then -st.num else st.num;
+      match rat_new(signed, st.den) { #divByZero -> #none, r -> r }
+    }
+  }
+}
+
+/// Maps every built-in primitive and fixed-width refined integer name to its canonical [TypeId].
+lower_builtin_type_name(arena: TypeArena, name: Utf8String) -> ArenaId | #none {
+  if name == "int" { ArenaId(arena:, id: arena.int_ty) } else if name == "rat" {
+    ArenaId(arena:, id: arena.rat_ty)
+  } else if name == "f16" { ArenaId(arena:, id: arena.f16_ty) } else if name == "bf16" {
+    ArenaId(arena:, id: arena.bf16_ty)
+  } else if name == "f32" { ArenaId(arena:, id: arena.f32_ty) } else if name == "f64" {
+    ArenaId(arena:, id: arena.f64_ty)
+  } else if name == "bool" { ArenaId(arena:, id: arena.bool_ty) } else if name == "Utf8String"
+    || name == "String" { ArenaId(arena:, id: arena.str_ty) } else if name == "Bytes" {
+    ArenaId(arena:, id: arena.bytes_ty)
+  } else if name == "Unit" { ArenaId(arena:, id: arena.unit) } else if name == "Never" || name == "never" {
+    ArenaId(arena:, id: arena.never)
+  } else if name == "Any" || name == "any" { ArenaId(arena:, id: arena.any) } else if name == "NaN" {
+    n16 = arena_float(arena, FloatDomain(kind: #f16, iv: fiv_nan_only(#f16)));
+    nb16 = arena_float(n16.arena, FloatDomain(kind: #bf16, iv: fiv_nan_only(#bf16)));
+    n32 = arena_float(nb16.arena, FloatDomain(kind: #f32, iv: fiv_nan_only(#f32)));
+    n64 = arena_float(n32.arena, FloatDomain(kind: #f64, iv: fiv_nan_only(#f64)));
+    ty_union(n64.arena, [n16.id, nb16.id, n32.id, n64.id])
+  } else if name == "Float" {
+    ty_union(arena, [arena.f16_ty, arena.bf16_ty, arena.f32_ty, arena.f64_ty])
+  } else if name == "Num" {
+    ty_union(arena, [arena.int_ty, arena.rat_ty, arena.f16_ty, arena.bf16_ty, arena.f32_ty, arena.f64_ty])
+  } else if name == "u8" { arena_int_interval(arena, iv_from_i64(0, 255)) } else if name == "u16" {
+    arena_int_interval(arena, iv_from_i64(0, 65535))
+  } else if name == "u32" { arena_int_interval(arena, iv_from_i64(0, 4294967295)) } else if name == "u64" {
+    arena_int_interval(arena, iv_closed(#finite(v: 0), #finite(v: 18446744073709551615)))
+  } else if name == "i8" { arena_int_interval(arena, iv_from_i64(-128, 127)) } else if name == "i16" {
+    arena_int_interval(arena, iv_from_i64(-32768, 32767))
+  } else if name == "i32" { arena_int_interval(arena, iv_from_i64(-2147483648, 2147483647)) } else if name
+    == "i64" { arena_int_interval(arena, iv_from_i64(-9223372036854775807 - 1, 9223372036854775807)) } else {
+    #none
+  }
+}
+
+/// Negates an `f64` bit pattern preserving canonical NaN.
+neg_f64_bits(bits: int) -> int = f64_bits_neg(bits);
+
+/// Tests float kind equality (re-exported convenience for `lit.range`).
+lit_float_kind_eq(a: FloatKind, b: FloatKind) -> bool = float_kind_eq(a, b);

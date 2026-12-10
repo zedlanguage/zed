@@ -1,0 +1,125 @@
+//! Runtime rewrites the unit pass attaches to expressions (`design/04-04` `§4.7`, `§4.9`, `§4.10`, `§4.11`).
+//!
+//! Mirrors: crates/zed-check/src/unit_rewrite.rs
+//!
+//! A rewrite is a small straight-line program over the expression's operands so ZIR and kernel lowering emit
+//! identical exact or fixed-rounding affine rescaling programs.
+
+import domains.core_rat.{Rat};
+
+import intern.interner.{SymId};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+/// A constant operand of a straight-line unit rewrite program.
+type RwConst = #rwInt(int)
+  | #rwRat(Rat)
+  | #rwF64(int)
+  | #rwF32(int)
+  | #rwBool(bool)
+  | #rwStr(Utf8String)
+  | #rwAtom(SymId);
+
+/// A primitive operation of a unit rewrite program (`#rwDiv` is floor division on integers).
+type RwOp = #rwAdd | #rwMul | #rwDiv | #rwNeg | #rwLt | #rwLe | #rwEq | #rwNe;
+
+/// Returns `true` when [op] produces a boolean rather than a numeric carrier value.
+rw_op_yields_bool(op: RwOp) -> bool = match op {
+  #rwLt -> true,
+  #rwLe -> true,
+  #rwEq -> true,
+  #rwNe -> true,
+  _ -> false,
+};
+
+/// Returns `true` for one-operand rewrite operations.
+rw_op_is_unary(op: RwOp) -> bool = match op { #rwNeg -> true, _ -> false };
+
+/// Single node inside a straight-line [RwProgram]; operands reference earlier node indices.
+type RwNode = #rwInput(int) | #rwConst(RwConst) | #rwPrim(RwOp, int, int);
+
+/// Straight-line rewrite program whose final node produces the rewritten value.
+struct RwProgram { nodes: [RwNode] }
+
+/// Creates an empty [RwProgram].
+rw_program_new() -> RwProgram = RwProgram(nodes: []);
+
+/// Appends [node] to [prog], returning `(updated_prog, node_index)` clamped to `u16::MAX`.
+rw_program_push(prog: RwProgram, node: RwNode) -> (RwProgram, int) {
+  next = RwProgram(nodes: prog.nodes.push(node));
+  raw_idx = next.nodes.len - 1;
+  idx = if raw_idx > 65535 then 65535 else raw_idx;
+  (next, idx)
+}
+
+/// Appends a constant node to [prog], returning `(updated_prog, node_index)`.
+rw_program_const(prog: RwProgram, c: RwConst) -> (RwProgram, int) = rw_program_push(prog, #rwConst(c));
+
+/// Appends a binary primitive node to [prog], returning `(updated_prog, node_index)`.
+rw_program_bin(prog: RwProgram, op: RwOp, a: int, b: int) -> (RwProgram, int) = rw_program_push(
+  prog,
+  #rwPrim(op, a, b),
+);
+
+/// Appends a unary primitive node to [prog], returning `(updated_prog, node_index)`.
+rw_program_un(prog: RwProgram, op: RwOp, a: int) -> (RwProgram, int) = rw_program_push(
+  prog,
+  #rwPrim(op, a, a),
+);
+
+/// Returns `true` when [prog] consists solely of returning input `0` unchanged.
+rw_program_is_identity(prog: RwProgram) -> bool = if prog.nodes.len != 1 { false } else {
+  match prog.nodes[0] else #outOfBounds -> #rwInput(-1) { #rwInput(0) -> true, _ -> false }
+};
+
+/// Payload for [UnitRewrite] `#urValue` (rescaled call arguments and point-scale results).
+struct UnitRewriteValue { carrier: TypeId, prog: RwProgram }
+
+/// Payload for [UnitRewrite] `#urReceiver` (`receiver.to("unit")`).
+struct UnitRewriteReceiver { receiver: ExprId, carrier: TypeId, prog: RwProgram }
+
+/// Payload for [UnitRewrite] `#urCompare` (cross-unit comparisons).
+struct UnitRewriteCompare { lhs: ExprId, rhs: ExprId, carrier: TypeId, prog: RwProgram }
+
+/// Payload for [UnitRewrite] `#urStatic` (static `x::units` reads with zero runtime operands).
+struct UnitRewriteStatic { carrier: TypeId, prog: RwProgram }
+
+/// Replacement plan attached by the unit checker to a single expression.
+type UnitRewrite = #urValue(UnitRewriteValue)
+  | #urReceiver(UnitRewriteReceiver)
+  | #urCompare(UnitRewriteCompare)
+  | #urStatic(UnitRewriteStatic);
+
+/// Returns the numeric carrier [TypeId] for every non-boolean node in [rw].
+unit_rewrite_carrier(rw: UnitRewrite) -> TypeId = match rw {
+  #urValue(v) -> v.carrier,
+  #urReceiver(r) -> r.carrier,
+  #urCompare(c) -> c.carrier,
+  #urStatic(s) -> s.carrier,
+};
+
+/// Returns the straight-line [RwProgram] attached to [rw].
+unit_rewrite_prog(rw: UnitRewrite) -> RwProgram = match rw {
+  #urValue(v) -> v.prog,
+  #urReceiver(r) -> r.prog,
+  #urCompare(c) -> c.prog,
+  #urStatic(s) -> s.prog,
+};
+
+/// Replaces the [RwProgram] inside [rw] (used when composing stacked unit rewrites).
+unit_rewrite_with_prog(rw: UnitRewrite, prog: RwProgram) -> UnitRewrite = match rw {
+  #urValue(v) -> #urValue(v with { prog = prog }),
+  #urReceiver(r) -> #urReceiver(r with { prog = prog }),
+  #urCompare(c) -> #urCompare(c with { prog = prog }),
+  #urStatic(s) -> #urStatic(s with { prog = prog }),
+};
+
+/// Returns the operand expressions evaluated in place of the rewritten expression in order.
+unit_rewrite_operands(rw: UnitRewrite) -> [ExprId] = match rw {
+  #urValue(_) -> [],
+  #urStatic(_) -> [],
+  #urReceiver(r) -> [r.receiver],
+  #urCompare(c) -> [c.lhs, c.rhs],
+};

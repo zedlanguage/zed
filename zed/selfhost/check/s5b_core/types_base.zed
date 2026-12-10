@@ -1,0 +1,264 @@
+//! Shared boundary data types for pure-Zed type-checking modules under `zed/selfhost/check/`.
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeId};
+
+/// Checking mode controlling bottom-up synthesis versus top-down expected-type propagation.
+type CheckMode = #synth | #check(TypeId);
+
+/// Configuration knobs governing block-form and syntax checking (`CheckConfig`).
+struct CheckConfig { uniform_blocks: bool, syntax_mode: SyntaxMode, deny_warnings: bool }
+
+/// Returns the default `DotAssign` checking configuration.
+check_config_dot_assign() -> CheckConfig = CheckConfig(
+  uniform_blocks: true,
+  syntax_mode: #dotAssign,
+  deny_warnings: false,
+);
+
+/// Returns the default legacy checking configuration.
+check_config_default() -> CheckConfig = CheckConfig(
+  uniform_blocks: false,
+  syntax_mode: #legacy,
+  deny_warnings: false,
+);
+
+/// Tag-level runtime atom-bubbling policy computed during call and constructor checking.
+type AtomBubblePolicy = #bubbleNone | #bubbleOnlyTags([SymId]) | #bubbleAllExcept([SymId]);
+
+/// Collection operation classification recorded per checked expression for lowering.
+type CollectionOp = #bytesConcat
+  | #arrayConcat
+  | #arrayPush
+  | #arrayPop
+  | #arraySet
+  | #arraySlice
+  | #mapGet
+  | #mapSet
+  | #mapRemove
+  | #setUnion
+  | #setIntersect
+  | #setDiff
+  | #inIntervalSet
+  | #inCollection
+  | #eqFinite
+  | #intervalSetEmpty
+  | #intervalSetMake
+  | #intervalSetFromRange
+  | #intervalSetContains
+  | #intervalSetNotContains
+  | #intervalSetUnion
+  | #intervalSetIntersect
+  | #intervalSetDiff
+  | #intervalSetLen
+  | #intervalSetCount
+  | #intervalSetIsEmpty;
+
+/// Reason a branch root was statically classified as unreachable dead code.
+type DeadBranchReason = #constBool | #narrowedBottom | #unreachableArm;
+
+/// Recorded dead branch metadata for undo-tracked dead-branch pruning.
+struct DeadBranchEntry { branch: ExprId, reason: DeadBranchReason, guard_expr: ExprId | #none }
+
+/// Table of statically dead branch roots keyed by `ExprId`.
+struct DeadBranchTable { entries: Map(int, DeadBranchEntry), count: int }
+
+/// Creates an empty [DeadBranchTable].
+dead_branch_table_new() -> DeadBranchTable = DeadBranchTable(entries: Map(), count: 0);
+
+/// Returns `true` when [tbl] records zero dead branches.
+dead_branch_table_is_empty(tbl: DeadBranchTable) -> bool = tbl.count == 0;
+
+/// Records a dead branch root if not already present, returning `(updated, inserted)`.
+dead_branch_record_tracked(
+  tbl: DeadBranchTable,
+  branch: ExprId,
+  reason: DeadBranchReason,
+  guard_expr: ExprId | #none,
+) -> (DeadBranchTable, bool) {
+  if tbl.entries.contains(branch) { (tbl, false) } else {
+    ent = DeadBranchEntry(branch:, reason:, guard_expr:);
+    (DeadBranchTable(entries: tbl.entries.set(branch, ent), count: tbl.count + 1), true)
+  }
+}
+
+/// Clears a recorded dead branch root, returning `(updated, previous_entry)`.
+dead_branch_clear_tracked(tbl: DeadBranchTable, branch: ExprId) -> (
+  DeadBranchTable,
+  DeadBranchEntry | #none,
+) = match tbl.entries.get(branch) {
+  #notFound -> (tbl, #none),
+  prev -> (DeadBranchTable(entries: tbl.entries.remove(branch), count: tbl.count - 1), prev),
+};
+
+/// Restores [branch] to [prev] during transactional rollback.
+dead_branch_restore_root(
+  tbl: DeadBranchTable,
+  branch: ExprId,
+  prev: DeadBranchEntry | #none,
+) -> DeadBranchTable = match prev {
+  #none -> match tbl.entries.get(branch) {
+    #notFound -> tbl,
+    _ -> DeadBranchTable(entries: tbl.entries.remove(branch), count: tbl.count - 1),
+  },
+  ent -> {
+    had = tbl.entries.contains(branch);
+    DeadBranchTable(entries: tbl.entries.set(branch, ent), count: if had then tbl.count else tbl.count + 1)
+  },
+};
+
+/// Single parameter signature metadata stored on a callable definition.
+struct ParamSig { name: SymId, ty: TypeId, has_default: bool, span: Span }
+
+/// Lowered callable signature metadata for functions, methods, and prelude functions.
+struct FnSig {
+  def_id: DefId,
+  name: SymId,
+  params: [ParamSig],
+  ret_ty: TypeId,
+  is_method: bool,
+  is_prelude: bool,
+  span: Span,
+  ret_span: Span | #none,
+}
+
+/// Resolved argument descriptor passed to call and prelude refinement checks.
+struct ResolvedCallArg { expr_id: ExprId, ty: TypeId, label: SymId | #none, span: Span }
+
+/// Lowered field descriptor on a `struct` definition.
+struct StructFieldInfo {
+  name: SymId,
+  ty: TypeId,
+  is_local: bool,
+  has_default: bool,
+  default_expr: ExprId | #none,
+  span: Span,
+}
+
+/// Lowered `struct` metadata stored on the checking environment.
+struct StructInfo {
+  def_id: DefId,
+  decl_id: DeclId,
+  name: SymId,
+  fields: [StructFieldInfo],
+  record_ty: TypeId,
+  span: Span,
+}
+
+/// Source spans recorded on a potentially failing division or modulus site.
+struct DivZeroOrigin { expr_span: Span, divisor_span: Span }
+
+/// Punned shorthand site whose resolved value binding is cached on `TypedUnit`.
+type PunSite = #punCallArg(ExprId, int) | #punRecordField(ExprId, int);
+
+/// Classification of a single interpolation hole inside a string literal.
+type InterpHoleKind = #ihStr | #ihInt | #ihBool | #ihFloat | #ihRat | #ihAtom | #ihShow;
+
+/// Checked plan for one `${expr}` hole inside an interpolated string literal.
+struct InterpHolePlan { expr_id: ExprId, ty: TypeId, kind: InterpHoleKind, span: Span }
+
+/// Runtime distinguishability plan attached to a checked `match` pattern.
+struct PatGuardPlan { guard_not_atom: bool, active_field_order: [int], undiscriminated: bool }
+
+/// Returns the default trivial [PatGuardPlan] requiring no extra runtime guards.
+pat_guard_plan_default() -> PatGuardPlan = PatGuardPlan(
+  guard_not_atom: false,
+  active_field_order: [],
+  undiscriminated: false,
+);
+
+/// Authority settings for `@intrinsic(...)` and target query validation.
+struct IntrinsicCheckConfig { allow_stdlib_intrinsics: bool, strict_target_queries: bool }
+
+/// Returns the default [IntrinsicCheckConfig] (user code cannot declare `@intrinsic`).
+intrinsic_check_config_default() -> IntrinsicCheckConfig = IntrinsicCheckConfig(
+  allow_stdlib_intrinsics: false,
+  strict_target_queries: true,
+);
+
+/// Bucket cache key identifying either an interned overload set or a UFCS name.
+type BucketCacheKey = #bkOverloadSet(int) | #bkUfcsName(int);
+
+/// First-parameter dispatch bucket for `O(1)` / `O(log n)` overload lookup.
+type ParamBucket = #pbIntLit(int) | #pbAtom(int) | #pbAtomPayload(int) | #pbTupleArity(int) | #pbWide;
+
+/// Lazy first-parameter bucket index for an overload set or UFCS name.
+struct OverloadBuckets {
+  by_int: Map(int, [DefId]),
+  by_atom: Map(int, [DefId]),
+  by_atom_payload: Map(int, [DefId]),
+  by_tuple_arity: Map(int, [DefId]),
+  wide: [DefId],
+  all: [DefId],
+}
+
+/// Creates an empty [OverloadBuckets] index.
+overload_buckets_empty() -> OverloadBuckets = OverloadBuckets(
+  by_int: Map(),
+  by_atom: Map(),
+  by_atom_payload: Map(),
+  by_tuple_arity: Map(),
+  wide: [],
+  all: [],
+);
+
+/// Remap conservation move classification for `as`/`into` clauses.
+type RemapMoveKind = #rmRepack | #rmWiden | #rmTruncate(bool) | #rmFilter | #rmProject;
+
+/// Checked remap plan attached to an `as`/`into` or calculus remap expression.
+struct RemapPlan {
+  expr_id: ExprId,
+  move_kind: RemapMoveKind,
+  source_ty: TypeId,
+  result_ty: TypeId,
+  key_levels: int,
+  preserves_cardinality: bool,
+  span: Span,
+}
+
+/// Table of checked remap plans and pre-interned remap symbols.
+struct RemapTable { plans: Map(int, RemapPlan), collision_sym: SymId, collision_ty: TypeId }
+
+/// Returns an empty [RemapTable] seeded with `#collision` metadata.
+remap_table_new(collision_sym: SymId, collision_ty: TypeId) -> RemapTable = RemapTable(
+  plans: Map(),
+  collision_sym:,
+  collision_ty:,
+);
+
+/// Parameter-name interface shape for an arrow or callable signature.
+struct ArrowNameShape { names: [SymId | #none], has_any_named: bool }
+
+/// Extra refinement metadata attached to lowered types, parameters, or bindings.
+struct ExtraRefinement { predicate_expr: ExprId | #none, is_nonzero: bool, is_finite: bool }
+
+/// Returns a synthetic fallback [ParamSig] for unreachable bounds guards.
+dummy_param_sig() -> ParamSig = ParamSig(
+  name: SymId(raw: 0),
+  ty: TypeId(raw: 0),
+  has_default: false,
+  span: span_synthetic(),
+);
+
+/// Returns a synthetic fallback [FnSig] for unreachable bounds guards.
+dummy_fn_sig() -> FnSig = FnSig(
+  def_id: DefId(raw: 0),
+  name: SymId(raw: 0),
+  params: [],
+  ret_ty: TypeId(raw: 0),
+  is_method: false,
+  is_prelude: false,
+  span: span_synthetic(),
+  ret_span: #none,
+);

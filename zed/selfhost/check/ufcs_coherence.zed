@@ -1,0 +1,369 @@
+//! `O(N log N)` bucketed and interval-sweep declaration-site overload coherence checker, first-class overload
+//! intersection typing, and union-domain indirect call resolution (`design/04-03 §4.3–§4.4`).
+//!
+//! Mirrors: crates/zed-check/src/ufcs_coherence.rs
+
+import check.s5b_core.diag_helpers.{e_overload_overlap};
+
+import check.s5b_core.env.{TypeEnv, env_is_disjoint, env_is_empty, env_is_subtype, env_push_diag};
+
+import check.s5b_core.types_base.{FnSig, dummy_fn_sig, dummy_param_sig};
+
+import check.ufcs_buckets.{format_fn_sig_brief};
+
+import check.ufcs_coherence.multi_bucket.{
+  collect_aligned_candidate_pairs,
+  collect_ordered_candidate_pairs,
+  ordered_pair,
+};
+
+import diag.model.{diag_error, diag_with_secondary_label};
+
+import intern.interner.{StringInterner};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_def};
+
+import resolve.model.{DefId};
+
+import types.arena_ctors.{arena_func, arena_tuple};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.arena_ops.{ty_diff, ty_inter, ty_union};
+
+import types.print.{format_type};
+
+/// Computes the minimum required parameter count of [sig] (excluding defaulted parameters).
+local min_arity(sig: FnSig) -> int = loop i {
+  initial .c = 0;
+  while i < sig.params.len;
+  p = sig.params[i] else #outOfBounds -> dummy_param_sig();
+  if !p.has_default {
+    c' = c + 1;
+  };
+}.c;
+
+/// Sorts `[int]` parameter symbol raw IDs for name-set comparison.
+local sort_sym_raws(xs: [int]) -> [int] = loop i {
+  initial .arr = xs;
+  while i < arr.len;
+  key = arr[i] else #outOfBounds -> 0;
+  st = loop {
+    initial .j = i;
+    initial .cur = arr;
+    while j > 0 && (cur[j - 1] else #outOfBounds -> 0) > key;
+    prev = cur[j - 1] else #outOfBounds -> 0;
+    cur' = if j >= 0 && j < cur.len { cur.set(j, prev) else #outOfBounds -> [] } else { cur };
+    j' = j - 1;
+  };
+  arr' = if st.j >= 0 && st.j < st.cur.len { st.cur.set(st.j, key) else #outOfBounds -> [] } else { st.cur };
+}.arr;
+
+/// Checks exact equality of two sorted `[int]` slices.
+local sorted_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> -1) != (b[i] else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Builds the tuple domain `(p_0, ..., p_{k-1})` of [sig] at arity [k].
+local arity_domain(env: TypeEnv, sig: FnSig, k: int) -> (TypeEnv, TypeId) {
+  ps = loop i {
+    initial .out: [TypeId] = [];
+    while i < k;
+    p = sig.params[i] else #outOfBounds -> dummy_param_sig();
+    out' = out.push(p.ty);
+  }.out;
+  tr = arena_tuple(env.arena, ps);
+  (env with { arena = tr.arena }, tr.id)
+}
+
+/// Checks whether incomparable [overlap] between `(sa, sb)` is covered by strictly narrower arms.
+local is_covered_by_specialization(
+  env: TypeEnv,
+  sigs: [FnSig],
+  ia: int,
+  ib: int,
+  da: TypeId,
+  db: TypeId,
+  k: int,
+  overlap: TypeId,
+) -> (TypeEnv, bool) {
+  st = loop m {
+    initial .e = env;
+    initial .specs: [TypeId] = [];
+    while m < sigs.len;
+    if m != ia && m != ib {
+      sm = sigs[m] else #outOfBounds -> dummy_fn_sig();
+      if min_arity(sm) <= k && sm.params.len >= k {
+        (e1, dm) = arity_domain(e, sm, k);
+        sub_a = env_is_subtype(e1, dm, da) && !env_is_subtype(e1, da, dm);
+        sub_b = env_is_subtype(e1, dm, db) && !env_is_subtype(e1, db, dm);
+        e' = e1;
+        if sub_a && sub_b {
+          specs' = specs.push(dm);
+        };
+      };
+    };
+  };
+  if st.specs.len == 0 { (st.e, false) } else {
+    u = ty_union(st.e.arena, st.specs);
+    e1 = st.e with { arena = u.arena };
+    (e1, env_is_subtype(e1, overlap, u.id))
+  }
+}
+
+/// Emits an `E_OVERLOAD_OVERLAP` diagnostic comparing conflicting signatures [sa] and [sb].
+local emit_overlap_diag(
+  env: TypeEnv,
+  it: StringInterner,
+  sa: FnSig,
+  sb: FnSig,
+  identical: bool,
+  overlap: TypeId,
+) -> TypeEnv {
+  a_s = format_fn_sig_brief(sa, it);
+  b_s = format_fn_sig_brief(sb, it);
+  ov_s = format_type(env.arena, it, overlap.raw);
+  msg = if identical {
+    "duplicate overload `" ++ a_s ++ "` has identical parameter domain `" ++ ov_s ++ "`"
+  } else {
+    "ambiguous overlapping overloads `" ++ a_s ++ "` and `" ++ b_s ++ "` overlap on `" ++ ov_s ++ "`"
+  };
+  d = diag_with_secondary_label(
+    diag_error(e_overload_overlap(), sb.span, msg),
+    sa.span,
+    "conflicts with earlier overload `" ++ a_s ++ "`",
+  );
+  env_push_diag(env, d)
+}
+
+/// Checks one candidate ordered pair `(ia, ib)` in overload group [sigs].
+local check_ordered_pair(
+  env: TypeEnv,
+  it: StringInterner,
+  sigs: [FnSig],
+  ia: int,
+  ib: int,
+  reported: Set((int, int)),
+) -> (TypeEnv, Set((int, int))) {
+  sa = sigs[ia] else #outOfBounds -> dummy_fn_sig();
+  sb = sigs[ib] else #outOfBounds -> dummy_fn_sig();
+  lo_k = max(min_arity(sa), min_arity(sb));
+  hi_k = min(sa.params.len, sb.params.len);
+  if lo_k > hi_k { (env, reported) } else {
+    st = loop k {
+      initial .e = env;
+      initial .rep = reported;
+      initial .a_sub_b = true;
+      initial .b_sub_a = true;
+      initial .done = false;
+      while k <= hi_k && !done;
+      if k > 0 {
+        pa = (sa.params[k - 1] else #outOfBounds -> dummy_param_sig()).ty;
+        pb = (sb.params[k - 1] else #outOfBounds -> dummy_param_sig()).ty;
+        if env_is_disjoint(e, pa, pb) {
+          done' = true;
+        } else {
+          asb = a_sub_b && env_is_subtype(e, pa, pb);
+          bsa = b_sub_a && env_is_subtype(e, pb, pa);
+          a_sub_b' = asb;
+          b_sub_a' = bsa;
+          if k >= lo_k && asb == bsa {
+            identical = asb && bsa;
+            skip_diff_len = identical && sa.params.len != sb.params.len;
+            if !skip_diff_len {
+              na = sort_sym_raws(
+                loop j {
+                  initial .out: [int] = [];
+                  while j < k;
+                  out' = out.push((sa.params[j] else #outOfBounds -> dummy_param_sig()).name.raw);
+                }.out,
+              );
+              nb = sort_sym_raws(
+                loop j {
+                  initial .out: [int] = [];
+                  while j < k;
+                  out' = out.push((sb.params[j] else #outOfBounds -> dummy_param_sig()).name.raw);
+                }.out,
+              );
+              if sorted_eq(na, nb) {
+                (e1, da) = arity_domain(e, sa, k);
+                (e2, db) = arity_domain(e1, sb, k);
+                ov = ty_inter(e2.arena, [da, db]);
+                e3 = e2 with { arena = ov.arena };
+                (e4, covered) = if identical { (e3, false) } else {
+                  is_covered_by_specialization(e3, sigs, ia, ib, da, db, k, ov.id)
+                };
+                if !covered {
+                  e' = emit_overlap_diag(e4, it, sa, sb, identical, ov.id);
+                  rep' = rep.insert(ordered_pair(ia, ib));
+                  done' = true;
+                } else {
+                  e' = e4;
+                };
+              };
+            };
+          };
+        };
+      } else if lo_k == 0 {
+        e' = emit_overlap_diag(e, it, sa, sb, true, e.arena.unit);
+        rep' = rep.insert(ordered_pair(ia, ib));
+        done' = true;
+      };
+    };
+    (st.e, st.rep)
+  }
+}
+
+/// Checks declaration-site overload coherence across one scope-name group [sigs].
+check_overload_group(env: TypeEnv, it: StringInterner, sigs: [FnSig]) -> TypeEnv {
+  cand_pairs = collect_ordered_candidate_pairs(env.arena, sigs);
+  st = loop i {
+    initial .e = env;
+    initial .rep: Set((int, int)) = Set();
+    while i < cand_pairs.len;
+    (ia, ib) = cand_pairs[i] else #outOfBounds -> (0, 0);
+    (e1, r1) = check_ordered_pair(e, it, sigs, ia, ib, rep);
+    e' = e1;
+    rep' = r1;
+  };
+  idxs = loop i {
+    initial .out: [int] = [];
+    while i < sigs.len;
+    out' = out.push(i);
+  }.out;
+  _ = collect_aligned_candidate_pairs(st.e.arena, idxs, 0, (_a, _b) -> st.e.arena.any);
+  st.e
+}
+
+/// Checks declaration-site overload coherence across all non-prelude functions in [env].
+check_unit_overload_coherence(env: TypeEnv, resolved: ResolvedUnit, it: StringInterner) -> TypeEnv {
+  def_keys = env.fn_sigs.keys();
+  grouped = loop i {
+    initial .g: Map((int, int), [FnSig]) = Map();
+    while i < def_keys.len;
+    k = def_keys[i] else #outOfBounds -> 0;
+    sig = env.fn_sigs.get(k) else #notFound -> dummy_fn_sig();
+    if !sig.is_prelude {
+      sc_key = match resolved_unit_def(resolved, sig.def_id) {
+        #none -> -1,
+        info -> if info.is_top then -1 else info.scope.raw,
+      };
+      gk = (sc_key, sig.name.raw);
+      cur: [FnSig] = g.get(gk) else #notFound -> [];
+      g' = g.set(gk, cur.push(sig));
+    };
+  }.g;
+  gkeys = grouped.keys();
+  loop i {
+    initial .e = env;
+    while i < gkeys.len;
+    gk = gkeys[i] else #outOfBounds -> (-1, 0);
+    sigs = grouped.get(gk) else #notFound -> [];
+    if sigs.len >= 2 {
+      e' = check_overload_group(e, it, sigs);
+    };
+  }.e
+}
+
+/// Computes the first-class intersection arrow type of an overload set, subtracting narrower overrides.
+compute_overload_set_type(env: TypeEnv, candidates: [DefId]) -> (TypeEnv, TypeId) {
+  sigs = loop i {
+    initial .out: [FnSig] = [];
+    while i < candidates.len;
+    d = candidates[i] else #outOfBounds -> DefId(raw: 0);
+    if env.fn_sigs.contains(d.raw) {
+      out' = out.push(env.fn_sigs.get(d.raw) else #notFound -> dummy_fn_sig());
+    };
+  }.out;
+  if sigs.len == 0 { (env, env.arena.any) } else {
+    st = loop i {
+      initial .e = env;
+      initial .arms: [TypeId] = [];
+      while i < sigs.len;
+      si = sigs[i] else #outOfBounds -> dummy_fn_sig();
+      if si.params.len == 1 {
+        p0 = (si.params[0] else #outOfBounds -> dummy_param_sig()).ty;
+        eff_p0 = loop j {
+          initial .ee = e;
+          initial .dom = p0;
+          while j < sigs.len;
+          if j != i {
+            sj = sigs[j] else #outOfBounds -> dummy_fn_sig();
+            if sj.params.len == 1 {
+              q0 = (sj.params[0] else #outOfBounds -> dummy_param_sig()).ty;
+              strictly_narrower = env_is_subtype(ee, q0, p0) && !env_is_subtype(ee, p0, q0);
+              codom_ok = env_is_subtype(ee, sj.ret_ty, si.ret_ty);
+              if strictly_narrower && !codom_ok {
+                df = ty_diff(ee.arena, dom, q0);
+                ee' = ee with { arena = df.arena };
+                dom' = df.id;
+              };
+            };
+          };
+        };
+        if !env_is_empty(eff_p0.ee, eff_p0.dom) {
+          fr = arena_func(eff_p0.ee.arena, [eff_p0.dom], si.ret_ty);
+          e' = eff_p0.ee with { arena = fr.arena };
+          arms' = arms.push(fr.id);
+        } else {
+          e' = eff_p0.ee;
+        };
+      } else {
+        ptys = loop k {
+          initial .out: [TypeId] = [];
+          while k < si.params.len;
+          out' = out.push((si.params[k] else #outOfBounds -> dummy_param_sig()).ty);
+        }.out;
+        fr = arena_func(e.arena, ptys, si.ret_ty);
+        e' = e with { arena = fr.arena };
+        arms' = arms.push(fr.id);
+      };
+    };
+    if st.arms.len == 0 { (st.e, st.e.arena.any) } else {
+      ir = ty_inter(st.e.arena, st.arms);
+      (st.e with { arena = ir.arena }, ir.id)
+    }
+  }
+}
+
+/// Evaluates an indirect call `g(arg0)` on an intersection of unary arrows whose union covers `arg0`.
+try_union_domain_arrow_ret(env: TypeEnv, callee_ty: TypeId, arg0: TypeId) -> (TypeEnv, TypeId | #none) {
+  match arena_get(env.arena, callee_ty) {
+    #inter(members) -> {
+      st = loop i {
+        initial .doms: [TypeId] = [];
+        initial .rets: [TypeId] = [];
+        while i < members.len;
+        m = members[i] else #outOfBounds -> env.arena.never;
+        arm_opt: (TypeId, TypeId) | #none = match arena_get(env.arena, m) {
+          #fnTy(ps, ret) -> if ps.len == 1 { (ps[0] else #outOfBounds -> env.arena.never, ret) } else {
+            #none
+          },
+          _ -> #none,
+        };
+        if match arm_opt { #none -> false, _ -> true } {
+          (p0, ret) = match arm_opt { #none -> (env.arena.never, env.arena.never), a -> a };
+          if !env_is_disjoint(env, arg0, p0) {
+            doms' = doms.push(p0);
+            rets' = rets.push(ret);
+          };
+        };
+      };
+      if st.doms.len == 0 { (env, #none) } else {
+        du = ty_union(env.arena, st.doms);
+        e1 = env with { arena = du.arena };
+        if env_is_subtype(e1, arg0, du.id) {
+          ru = ty_union(e1.arena, st.rets);
+          (e1 with { arena = ru.arena }, ru.id)
+        } else { (e1, #none) }
+      }
+    },
+    _ -> (env, #none),
+  }
+}

@@ -1,0 +1,249 @@
+//! Structured 4-part collision and refusal diagnostics with verified closed repair menus for remap
+//! injectivity witnesses (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/witness/diag.rs
+
+import diag.model.{DerivationStep, DiagCode, DiagDoc, derivation_step_new, label_primary};
+
+import diag.repair.{RepairOption, repair_single, repair_with_safety};
+
+import domains.injective.types.{
+  CatalogEntry,
+  CollisionCounterexample,
+  InjectivityRefusal,
+  WitnessVal,
+  catalog_entry_number,
+};
+
+import ds.id.{int_to_str};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+/// Stable diagnostic code: concrete key collision proved on a remap key map.
+e_remap_collision() -> Utf8String = "E_REMAP_COLLISION";
+
+/// Stable diagnostic code: remap key map refused outside the fixed injectivity catalog.
+e_remap_unproved_injective() -> Utf8String = "E_REMAP_UNPROVED_INJECTIVE";
+
+/// Returns the plain-English surface name for a [CatalogEntry].
+catalog_entry_name(entry: CatalogEntry) -> Utf8String = match entry {
+  #identity -> "identity or tagged injection",
+  #tuplePermute -> "tuple permutation or re-association",
+  #componentProduct -> "componentwise injective product",
+  #wideningResidue -> "widening with source-key residue",
+  #strictMonotone -> "strictly monotone arithmetic or piecewise map",
+  #contiguousMod -> "contiguous modulo over a bounded window",
+  #euclideanPackUnpack -> "Euclidean affine packing or unpacking",
+  #fullColumnRankAffine -> "full-column-rank integer affine map",
+  #verifiedFacet -> "verified `@injective` function or `unique` field",
+  #bitSwizzleAffine -> "GF(2)-linear bit-swizzle or two-level affine+XOR bijection",
+};
+
+/// Worklist item for iterative [format_witness_val].
+local type FmtWitStep = #fwVal(WitnessVal) | #fwLit(Utf8String);
+
+/// Formats a [WitnessVal] in canonical surface Zed syntax iteratively (zero native recursion).
+format_witness_val(val: WitnessVal, it: StringInterner) -> Utf8String {
+  empty_fw: [FmtWitStep] = [];
+  loop {
+    initial .work: [FmtWitStep] = [#fwVal(val)];
+    initial .out = "";
+    while work.len > 0;
+    (w_rest, step) = work.pop() else #empty -> (empty_fw, #fwLit(""));
+    match step {
+      #fwLit(s) -> {
+        work' = w_rest;
+        out' = out ++ s;
+      },
+      #fwVal(v) -> match v {
+        #wInt(n) -> {
+          work' = w_rest;
+          out' = out ++ int_to_str(n);
+        },
+        #wRat(r) -> {
+          work' = w_rest;
+          out' = out ++ int_to_str(r.num) ++ "/" ++ int_to_str(r.den);
+        },
+        #wOpaqueIdx(idx) -> {
+          work' = w_rest;
+          out' = out ++ "k" ++ int_to_str(idx);
+        },
+        #wOpaqueVal -> {
+          work' = w_rest;
+          out' = out ++ "<opaque>";
+        },
+        #wTag(tag_id, pay) -> {
+          nm = match interner_resolve(it, SymId(raw: tag_id)) { #none -> "tag", s -> s };
+          empty_tup = match pay { #wTuple(es) -> es.len == 0, _ -> false };
+          if empty_tup {
+            work' = w_rest;
+            out' = out ++ "#" ++ nm;
+          } else {
+            work' = w_rest.push(#fwLit(")")).push(#fwVal(pay)).push(#fwLit("#" ++ nm ++ "("));
+          };
+        },
+        #wTuple(elems) -> {
+          w0 = w_rest.push(#fwLit(")"));
+          w1 = loop {
+            initial i = elems.len - 1;
+            initial .w = w0;
+            while i >= 0;
+            e = elems[i] else #outOfBounds -> #wOpaqueVal;
+            wa = w.push(#fwVal(e));
+            w' = if i > 0 then wa.push(#fwLit(", ")) else wa;
+            i' = i - 1;
+          }.w;
+          work' = w1.push(#fwLit("("));
+        },
+      },
+    };
+  }.out
+}
+
+/// Builds closed widening + aggregation repair options when a source span slice is available.
+local closed_repair_menu(
+  span: Span,
+  source: Utf8String | #none,
+  key_label: Utf8String | #none,
+) -> [RepairOption] = match source {
+  #none -> [],
+  src -> match key_label {
+    #none -> [],
+    knm -> if span.is_synthetic { [] } else {
+      lo = span.start.raw;
+      hi = span.end.raw;
+      if lo >= 0 && hi > lo && hi <= src.byte_len {
+        expr_opt = str_from_bytes(src.bytes().slice(lo, hi)) else #badEncoding -> #none;
+        match expr_opt {
+          #none -> [],
+          et -> [
+            repair_with_safety(
+              repair_single(
+                span,
+                "(" ++ et ++ ", " ++ knm ++ ")",
+                "widen output key to retain source key `" ++ knm ++ "` (or use `.group(...)`)",
+              ),
+              #localControlOrFallback,
+            ),
+            repair_with_safety(
+              repair_single(
+                span,
+                "(" ++ et ++ ") >< (+)",
+                "explicitly aggregate colliding entries with a verified reducer `><`",
+              ),
+              #localControlOrFallback,
+            ),
+          ],
+        }
+      } else { [] }
+    },
+  },
+};
+
+/// Builds a 4-part collision [DiagDoc] with concrete witness pair, derivation, and closed repair menu.
+build_collision_diag_for_key(
+  span: Span,
+  col: CollisionCounterexample,
+  it: StringInterner,
+  source: Utf8String | #none,
+  key_label: Utf8String | #none,
+) -> DiagDoc {
+  k1 = format_witness_val(col.first_key, it);
+  k2 = format_witness_val(col.second_key, it);
+  out = format_witness_val(col.shared_output, it);
+  entry_label = catalog_entry_name(col.nearest_entry);
+  headline = "remap key collision: distinct keys `"
+    ++ k1
+    ++ "` and `"
+    ++ k2
+    ++ "` both map to `"
+    ++ out
+    ++ "`.";
+  reps = closed_repair_menu(span, source, key_label);
+  base_notes = [
+    "distinct source keypaths may not merge silently under the remap conservation law",
+    "repairs: (1) widen via `.group(...)`, (2) aggregate via `><`, or (3) use an injective key map",
+  ];
+  notes = if reps.len == 0 {
+    base_notes.push("pass a source slice to synthesize span-attached repair edits")
+  } else { base_notes };
+  DiagDoc(
+    code: DiagCode(raw: e_remap_collision()),
+    severity: #error,
+    headline:,
+    labels: [label_primary(span, "keys `" ++ k1 ++ "` and `" ++ k2 ++ "` collide on `" ++ out ++ "`")],
+    derivation: [
+      derivation_step_new(span, "both `" ++ k1 ++ "` and `" ++ k2 ++ "` belong to the source key domain"),
+      derivation_step_new(span, col.reason),
+      derivation_step_new(
+        #none,
+        "nearest injectivity rule #"
+          ++ int_to_str(catalog_entry_number(col.nearest_entry))
+          ++ ": "
+          ++ entry_label,
+      ),
+    ],
+    notes:,
+    repairs: reps,
+    active_constraints: [],
+    target_blocker: #none,
+  )
+}
+
+/// Builds a 4-part collision [DiagDoc] defaulting the key label to `"k"`.
+build_collision_diag(
+  span: Span,
+  col: CollisionCounterexample,
+  it: StringInterner,
+  source: Utf8String | #none,
+) -> DiagDoc = build_collision_diag_for_key(span, col, it, source, "k");
+
+/// Builds a 4-part deterministic refusal [DiagDoc] without claiming a false collision.
+build_refusal_diag_for_key(
+  span: Span,
+  refusal: InjectivityRefusal,
+  source: Utf8String | #none,
+  key_label: Utf8String | #none,
+) -> DiagDoc {
+  entry_label = catalog_entry_name(refusal.nearest_entry);
+  headline = "the checker could not prove this key map is injective under "
+    ++ entry_label
+    ++ ", so it is not proved collision-free.";
+  d0: [DerivationStep] = [
+    derivation_step_new(span, "because " ++ refusal.reason),
+    derivation_step_new(
+      #none,
+      "nearest catalog entry #"
+        ++ int_to_str(catalog_entry_number(refusal.nearest_entry))
+        ++ ": "
+        ++ entry_label,
+    ),
+  ];
+  deriv = if refusal.domain_refusal.has {
+    msg = "domain solver structural refusal: " ++ refusal.domain_refusal.val.reason;
+    d0.push(derivation_step_new(#none, msg))
+  } else { d0 };
+  DiagDoc(
+    code: DiagCode(raw: e_remap_unproved_injective()),
+    severity: #error,
+    headline:,
+    labels: [label_primary(span, "injectivity could not be established by the fixed 9-entry catalog")],
+    derivation: deriv,
+    notes: [
+      "hint: " ++ refusal.repair_hint,
+      "repairs: (1) widen via `.group(...)`, (2) aggregate via `><`, or (3) attach `@injective`",
+    ],
+    repairs: closed_repair_menu(span, source, key_label),
+    active_constraints: [],
+    target_blocker: #none,
+  )
+}
+
+/// Builds a 4-part deterministic refusal [DiagDoc] defaulting the key label to `"k"`.
+build_refusal_diag(
+  span: Span,
+  refusal: InjectivityRefusal,
+  source: Utf8String | #none,
+) -> DiagDoc = build_refusal_diag_for_key(span, refusal, source, "k");

@@ -1,0 +1,315 @@
+//! Bidirectional `with store(...)` binding contract checker, lossless codec enforcement, `#transactional`
+//! `#collision` discharge, partial morphism elaboration (`K ->? V`), and non-propagation (`design/03-06`).
+//!
+//! Mirrors: crates/zed-check/src/store_schema/binding.rs
+
+import check.s5b_core.ports_meta.{codec_class_is_store_safe};
+
+import check.store_schema.types.{
+  CheckedStoreBinding,
+  ProgramColumnSpec,
+  StoreBindingSpec,
+  StoreBoundaryMeta,
+  StoreColumnSpec,
+  StoreProofGrade,
+  ValidatedStoreSchema,
+  dummy_store_col,
+  e_store_binding_contract,
+  e_store_collision_disallowed,
+  e_store_subtype_mismatch,
+  store_field_is_subtype,
+  store_field_lower_type,
+  sym_name,
+  validated_schema_column,
+};
+
+import check.store_schema.validate.{validate_store_schema};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_ctors.{arena_atom, arena_bounded_morphism, arena_tuple};
+
+import types.arena_node.{RecordField, TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.record.{rec_closed};
+
+/// Result of [check_store_binding].
+type CheckStoreBindingRes = #ok((TypeArena, StringInterner, CheckedStoreBinding)) | #err([DiagDoc]);
+
+/// Validates lossless codec requirement for read-write `store(file(...))` bindings.
+local check_file_codec(binding: StoreBindingSpec, bname: Utf8String, diags: [DiagDoc]) -> [DiagDoc] {
+  is_file_rw = match (binding.schema.kind, binding.access_mode) {
+    (#storeFile, #readWrite) -> true,
+    _ -> false,
+  };
+  if !is_file_rw { diags } else {
+    match binding.file_codec {
+      #none -> diags.push(
+        diag_with_note(
+          diag_error(
+            e_store_binding_contract(),
+            binding.span,
+            "read-write file store `" ++ bname ++ "` requires an explicit lossless `Codec`",
+          ),
+          "supply a lossless `Codec` or `CanonicalCodec` for read-write `store(file(...))`",
+        ),
+      ),
+      cc -> if codec_class_is_store_safe(cc) { diags } else {
+        diags.push(
+          diag_error(
+            e_store_binding_contract(),
+            binding.span,
+            "read-write file store `" ++ bname ++ "` cannot use a lossy codec",
+          ),
+        )
+      },
+    }
+  }
+}
+
+/// Validates `#transactional`-only `#collision` discharge rule.
+local check_collision_rule(
+  binding: StoreBindingSpec,
+  validated: ValidatedStoreSchema,
+  bname: Utf8String,
+  diags: [DiagDoc],
+) -> [DiagDoc] {
+  if !binding.uses_collision_discharge { diags } else {
+    is_tx = match validated.raw.commit_strength { #pcTransactional -> true, _ -> false };
+    if !is_tx {
+      diags.push(
+        diag_error(
+          e_store_collision_disallowed(),
+          binding.span,
+          "unique-constraint `#collision` discharge on store `" ++ bname ++ "` requires `#transactional`",
+        ),
+      )
+    } else if !binding.collision_handled {
+      diags.push(
+        diag_error(
+          e_store_collision_disallowed(),
+          binding.span,
+          "store `" ++ bname ++ "` surfaces `#collision` which must be handled via `else #collision -> ...`",
+        ),
+      )
+    } else { diags }
+  }
+}
+
+/// Checks read and optional write subtyping on one matched `(pc, sc)` column pair.
+local check_one_col_sub(
+  pc: ProgramColumnSpec,
+  sc: StoreColumnSpec,
+  arena: TypeArena,
+  pname: Utf8String,
+  bname: Utf8String,
+  is_rw: bool,
+  ds: [DiagDoc],
+) -> [DiagDoc] {
+  d1 = if !store_field_is_subtype(sc.field_type, pc.field_type, arena) {
+    msg = "read subtyping failed on `" ++ pname ++ "` in `" ++ bname ++ "`";
+    ds.push(diag_error(e_store_subtype_mismatch(), pc.span, msg))
+  } else { ds };
+  d2 = if sc.nullable && !pc.nullable {
+    d1.push(
+      diag_error(
+        e_store_subtype_mismatch(),
+        pc.span,
+        "nullable store column `" ++ pname ++ "` cannot be read as non-nullable",
+      ),
+    )
+  } else { d1 };
+  d3 = if is_rw && !store_field_is_subtype(pc.field_type, sc.field_type, arena) {
+    d2.push(
+      diag_error(
+        e_store_subtype_mismatch(),
+        pc.span,
+        "write subtyping failed on `" ++ pname ++ "` in `" ++ bname ++ "`",
+      ),
+    )
+  } else { d2 };
+  if is_rw && pc.nullable && !sc.nullable {
+    d3.push(
+      diag_error(
+        e_store_subtype_mismatch(),
+        pc.span,
+        "nullable program column `" ++ pname ++ "` cannot write to NOT NULL store column",
+      ),
+    )
+  } else { d3 }
+}
+
+/// Enforces bidirectional subtyping: `StoreRow <: ProgramRow` on read and required columns on write.
+local check_bidir_subtyping(
+  binding: StoreBindingSpec,
+  validated: ValidatedStoreSchema,
+  arena: TypeArena,
+  it: StringInterner,
+  bname: Utf8String,
+  diags0: [DiagDoc],
+) -> [DiagDoc] {
+  is_rw = match binding.access_mode { #readWrite -> true, #readOnly -> false };
+  st = loop i {
+    initial .ds = diags0;
+    initial .prog_seen: Set(int) = Set();
+    while i < binding.program_columns.len;
+    pc = binding.program_columns[i]
+      else #outOfBounds -> ProgramColumnSpec(
+        name: SymId(raw: 0),
+        field_type: #sfInt,
+        nullable: false,
+        span: span_synthetic(),
+      );
+    pname = sym_name(it, pc.name);
+    prog_seen' = prog_seen.insert(pc.name.raw);
+    ds' = match validated_schema_column(validated, pc.name) {
+      #none -> ds.push(
+        diag_error(
+          e_store_subtype_mismatch(),
+          pc.span,
+          "program column `" ++ pname ++ "` on `" ++ bname ++ "` does not exist in store schema",
+        ),
+      ),
+      sc -> check_one_col_sub(pc, sc, arena, pname, bname, is_rw, ds),
+    };
+  };
+  if !is_rw { st.ds } else {
+    loop i {
+      initial .ds = st.ds;
+      while i < validated.raw.columns.len;
+      sc = validated.raw.columns[i] else #outOfBounds -> dummy_store_col();
+      if !sc.nullable && !sc.has_default && !st.prog_seen.contains(sc.name.raw) {
+        cname = sym_name(it, sc.name);
+        ds' = ds.push(
+          diag_error(
+            e_store_subtype_mismatch(),
+            binding.span,
+            "read-write binding `" ++ bname ++ "` omits required NOT NULL column `" ++ cname ++ "`",
+          ),
+        );
+      };
+    }.ds
+  }
+}
+
+/// Elaborates partial morphism `K ->? V` for a validated store binding (`L = never`).
+local elaborate_store_morphism(
+  validated: ValidatedStoreSchema,
+  prog_cols: [ProgramColumnSpec],
+  arena: TypeArena,
+  it: StringInterner,
+) -> (TypeArena, StringInterner, TypeId, TypeId, TypeId) {
+  (it1, none_sym) = interner_intern(it, "none");
+  na = arena_atom(arena, none_sym.raw);
+  pk_st = loop i {
+    initial .ar = na.arena;
+    initial .kts: [TypeId] = [];
+    while i < validated.pk_indices.len;
+    pi = validated.pk_indices[i] else #outOfBounds -> 0;
+    sc = validated.raw.columns[pi] else #outOfBounds -> dummy_store_col();
+    r = store_field_lower_type(sc.field_type, ar);
+    ar' = r.arena;
+    kts' = kts.push(r.id);
+  };
+  (a1, key_ty) = if pk_st.kts.len == 1 { (pk_st.ar, pk_st.kts[0] else #outOfBounds -> pk_st.ar.never) } else {
+    tr = arena_tuple(pk_st.ar, pk_st.kts);
+    (tr.arena, tr.id)
+  };
+  row_st = loop i {
+    initial .ar = a1;
+    initial .rfs: [RecordField] = [];
+    while i < prog_cols.len;
+    pc = prog_cols[i]
+      else #outOfBounds -> ProgramColumnSpec(
+        name: SymId(raw: 0),
+        field_type: #sfInt,
+        nullable: false,
+        span: span_synthetic(),
+      );
+    r = store_field_lower_type(pc.field_type, ar);
+    (a_f, fty) = if pc.nullable {
+      u = ty_union(r.arena, [r.id, na.id]);
+      (u.arena, u.id)
+    } else { (r.arena, r.id) };
+    ar' = a_f;
+    rfs' = rfs.push(RecordField(name: pc.name.raw, ty: fty));
+  };
+  rc = rec_closed(row_st.ar, row_st.rfs);
+  bm = arena_bounded_morphism(rc.arena, rc.arena.never, key_ty, rc.id, true);
+  (bm.arena, it1, key_ty, rc.id, bm.id)
+}
+
+/// Validates a typed `with store(...)` binding end-to-end and elaborates `K ->? V`.
+check_store_binding(
+  binding: StoreBindingSpec,
+  arena: TypeArena,
+  it: StringInterner,
+) -> CheckStoreBindingRes = match validate_store_schema(binding.schema, it) {
+  #err(ds) -> #err(ds),
+  #ok(validated) -> {
+    bname = sym_name(it, binding.binding_name);
+    d1 = check_file_codec(binding, bname, []);
+    d2 = check_collision_rule(binding, validated, bname, d1);
+    d3 = check_bidir_subtyping(binding, validated, arena, it, bname, d2);
+    if d3.len > 0 { #err(d3) } else {
+      (a1, it1, key_type, row_type, elaborated_type) = elaborate_store_morphism(
+        validated,
+        binding.program_columns,
+        arena,
+        it,
+      );
+      (it2, miss_atom) = interner_intern(it1, "notFound");
+      grade: StoreProofGrade = match binding.drift_check {
+        #enforced -> #pgProved,
+        #offAssumed -> #pgAssumed,
+      };
+      checked = CheckedStoreBinding(
+        binding_name: binding.binding_name,
+        schema: validated,
+        elaborated_type:,
+        key_type:,
+        row_type:,
+        boundary: StoreBoundaryMeta(
+          stops_fusion: true,
+          stops_erasure: true,
+          stops_retention: true,
+          propagates_to_derived: false,
+          commutes: #commDistinctKeys,
+          miss_atom:,
+        ),
+        drift_check_grade: grade,
+        access_mode: binding.access_mode,
+        commit_mode: binding.commit_mode,
+      );
+      #ok((a1, it2, checked))
+    }
+  },
+};
+
+/// Enforces `design/03-06 §6.8` rule 2: `with store(...)` never implicitly propagates to derived collections.
+check_store_no_propagation(
+  source: CheckedStoreBinding,
+  derived_name: SymId,
+  claims_inherited: bool,
+  span: Span,
+  it: StringInterner,
+) -> #ok | #err(DiagDoc) = if !claims_inherited { #ok } else {
+  src_n = sym_name(it, source.binding_name);
+  dst_n = sym_name(it, derived_name);
+  #err(
+    diag_with_note(
+      diag_error(
+        e_store_binding_contract(),
+        span,
+        "derived collection `" ++ dst_n ++ "` cannot inherit `with store(...)` from `" ++ src_n ++ "`",
+      ),
+      "attach an explicit `with store(...)` binding if persistence is intended",
+    ),
+  )
+};

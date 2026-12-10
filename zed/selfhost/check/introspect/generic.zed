@@ -1,0 +1,168 @@
+//! Monomorphic introspective generic checker enforcing all three normative rules from `design/04-06 §8.3`:
+//! explicit signature, per-instance arm errors at call site, and finite regular subterm recursion.
+//!
+//! Mirrors: crates/zed-check/src/introspect/generic.rs
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
+
+import types.mu.{arena_unfold_head};
+
+import types.print.{format_type};
+
+/// Diagnostic code: introspective generic function missing explicit type signature.
+e_introspect_generic_signature() -> Utf8String = "E_INTROSPECT_GENERIC_SIGNATURE";
+
+/// Diagnostic code: introspective generic arm failed for concrete instantiated type `T`.
+e_introspect_generic_arm_error() -> Utf8String = "E_INTROSPECT_GENERIC_ARM_ERROR";
+
+/// Diagnostic code: recursive introspective call at a type not in the regular subterms of `T`.
+e_introspect_non_subterm_rec() -> Utf8String = "E_INTROSPECT_NON_SUBTERM_REC";
+
+/// Declaration metadata of an introspective generic function reading `T::shape` or `T::fields`.
+struct IntrospectiveGenericDef {
+  name: Utf8String,
+  has_explicit_signature: bool,
+  signature_ty: TypeId | #none,
+  span: Span,
+}
+
+/// Type-checking outcome for one `T::shape` match arm under concrete type `T`.
+struct ArmCheckResult { arm_label: Utf8String, outcome: #ok(TypeId) | #err(Utf8String) }
+
+/// Monomorphic instantiation record for checking an introspective generic at [type_arg].
+struct IntrospectiveInstantiation {
+  type_arg: TypeId,
+  call_site: Span,
+  recursive_calls: [(TypeId, Span)],
+  arm_results: [ArmCheckResult],
+}
+
+/// Iteratively collects all types reachable in the regular unfolding of [root_ty] (`design/04-06 §8.3.3`).
+collect_regular_subterms(arena: TypeArena, root_ty: TypeId) -> (TypeArena, Set(int)) {
+  empty_tids: [TypeId] = [];
+  st = loop {
+    initial .ar = arena;
+    initial .vis: Set(int) = Set();
+    initial .work: [TypeId] = [root_ty];
+    while work.len > 0;
+    (w_rest, cur) = work.pop() else #empty -> (empty_tids, ar.never);
+    if vis.contains(cur.raw) {
+      work' = w_rest;
+    } else {
+      vis' = vis.insert(cur.raw);
+      match arena_get(ar, cur) {
+        #atomPayload(_, pay) -> {
+          work' = w_rest.push(pay);
+        },
+        #tuple(items) -> {
+          work' = w_rest.concat(items);
+        },
+        #union(items) -> {
+          work' = w_rest.concat(items);
+        },
+        #inter(items) -> {
+          work' = w_rest.concat(items);
+        },
+        #record(rec) -> {
+          w1 = loop i {
+            initial .w = w_rest;
+            while i < rec.fields.len;
+            f = rec.fields[i] else #outOfBounds -> RecordField(name: 0, ty: ar.never);
+            w' = w.push(f.ty);
+          }.w;
+          work' = w1;
+        },
+        #neg(inner) -> {
+          work' = w_rest.push(inner);
+        },
+        #array(elem, _) -> {
+          work' = w_rest.push(elem);
+        },
+        #set(elem) -> {
+          work' = w_rest.push(elem);
+        },
+        #range(elem, _) -> {
+          work' = w_rest.push(elem);
+        },
+        #diff(lhs, rhs) -> {
+          work' = w_rest.push(lhs).push(rhs);
+        },
+        #morphism(g, p, v, _) -> {
+          work' = w_rest.push(g).push(p).push(v);
+        },
+        #fnTy(params, ret) -> {
+          work' = w_rest.concat(params).push(ret);
+        },
+        #mu(_, _) -> match arena_unfold_head(ar, cur.raw) {
+          #refusal(_) -> {
+            work' = w_rest;
+          },
+          out -> {
+            ar' = out.arena;
+            work' = w_rest.push(TypeId(raw: out.id));
+          },
+        },
+        _ -> {
+          work' = w_rest;
+        },
+      };
+    };
+  };
+  (st.ar, st.vis)
+}
+
+/// Verifies all three normative rules for monomorphic introspective generics (`design/04-06 §8.3`).
+check_introspective_generic(
+  arena: TypeArena,
+  it: StringInterner,
+  def: IntrospectiveGenericDef,
+  inst: IntrospectiveInstantiation,
+) -> (TypeArena, [DiagDoc]) {
+  d0: [DiagDoc] = if !def.has_explicit_signature {
+    msg = "introspective generic `" ++ def.name ++ "` requires an explicit type signature";
+    [diag_error(e_introspect_generic_signature(), def.span, msg)]
+  } else { [] };
+  (a1, subterms) = collect_regular_subterms(arena, inst.type_arg);
+  t_str = format_type(a1, it, inst.type_arg.raw);
+  d1 = loop i {
+    initial .ds = d0;
+    while i < inst.recursive_calls.len;
+    (rec_ty, rec_sp) = inst.recursive_calls[i] else #outOfBounds -> (a1.never, span_synthetic());
+    if !subterms.contains(rec_ty.raw) {
+      r_str = format_type(a1, it, rec_ty.raw);
+      msg = "recursive call of `"
+        ++ def.name
+        ++ "` at `"
+        ++ r_str
+        ++ "` is not a regular subterm of `"
+        ++ t_str
+        ++ "`";
+      ds' = ds.push(diag_error(e_introspect_non_subterm_rec(), rec_sp, msg));
+    };
+  }.ds;
+  d2 = loop i {
+    initial .ds = d1;
+    while i < inst.arm_results.len;
+    arm = inst.arm_results[i] else #outOfBounds -> ArmCheckResult(arm_label: "", outcome: #ok(a1.never));
+    is_err = match arm.outcome { #err(_) -> true, #ok(_) -> false };
+    if is_err {
+      reason = match arm.outcome { #err(r) -> r, #ok(_) -> "" };
+      msg = "instantiation of `"
+        ++ def.name
+        ++ "` for `"
+        ++ t_str
+        ++ "` failed in arm `"
+        ++ arm.arm_label
+        ++ "`: "
+        ++ reason;
+      ds' = ds.push(diag_error(e_introspect_generic_arm_error(), inst.call_site, msg));
+    };
+  }.ds;
+  (a1, d2)
+}

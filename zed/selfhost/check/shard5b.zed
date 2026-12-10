@@ -1,0 +1,277 @@
+//! Umbrella entry unifying all 75 pure-Zed checker modules in batch 5B (match, narrow, ops, records, remap,
+//! UFCS, transactions, witnesses, store schema, intrinsics, introspection, prelude, and driver).
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import check.check_lib.{CheckSubsystemSummary, check_subsystem_summary, check_unit, run_unit_post_checks};
+
+import check.infer_step.{CallableFrame, Step, callable_frame_new, push_synth_rev};
+
+import check.infer_unit_to.{try_type_unit_to};
+
+import check.interp.{collect_interp_holes, finish_string_interp};
+
+import check.interval_set.{canonical_to_zir_spec, check_interval_set_ctor};
+
+import check.interval_set_elab.{emit_kernel_interval_set_op, kernel_interval_buf_new};
+
+import check.intrinsics.{check_unit_intrinsics, check_unit_intrinsics_into_env};
+
+import check.intrinsics.query_walk.{unquote_string_lit, walk_decl_target_queries};
+
+import check.introspect.{introspect_check_generic, introspect_shape, introspect_zir_node_summary};
+
+import check.lit.{lower_builtin_type_name, parse_int_lexeme, parse_rat_lit};
+
+import check.lit.range.{eval_const_bound, seed_const_bind_defs};
+
+import check.match_bind.{bind_and_collect_or_sites};
+
+import check.match_check.{finish_match, start_match};
+
+import check.match_or.{check_arm_or_sites, guarded_overlap_index_new};
+
+import check.match_pat.{lower_ast_pat};
+
+import check.match_repairs.{default_fallback_for_expected, synthesize_non_exhaustive_repairs};
+
+import check.match_sound.{check_arm_pat_soundness};
+
+import check.match_sound_rec.{check_record_node, try_fast_record_arm};
+
+import check.narrow.{narrow_condition};
+
+import check.narrow_arith.{extract_mod_guard, try_narrow_arith_cmp_const};
+
+import check.narrow_core.{apply_var_cmp_const, flip_cmp, negate_cmp};
+
+import check.narrow_float.{try_narrow_float_cmp};
+
+import check.narrow_union.{merge_reachable_deltas, try_narrow_const_cmp};
+
+import check.ops.{synth_binary, synth_range, synth_unary};
+
+import check.ops_arith.{BinOpInput, synth_arith};
+
+import check.ops_num.{extract_int_domain, type_to_scalar_domain};
+
+import check.ops_reduce.{finish_reduce, is_reducible_op_func};
+
+import check.ops_reduce_coll.{extract_reduce_coll, widen_reduce_elem};
+
+import check.prelude_refine.{bitand_interval, refine_prelude_return};
+
+import check.prelude_seed.{index_resolved_defs, make_main_args_type};
+
+import check.record.{lower_struct_by_def, register_struct_decl};
+
+import check.record_ctor.{build_with_tree, check_struct_ctor_call};
+
+import check.record_expr.{finish_field_access, finish_record_lit, finish_with_expr};
+
+import check.remap.{check_classes_op, check_remap_method};
+
+import check.remap_filter.{check_discard_op, check_map_op};
+
+import check.remap_lit.{check_literal_map_inverse, collect_unit_remap_annots};
+
+import check.remap_ops.{check_inverse_op, check_rekey_op};
+
+import check.remap_topdown.{apply_boundary_atom_typing, type_top_down_discard};
+
+import check.repairs.{suggest_field_typo_repairs, synthesize_failure_repairs};
+
+import check.s5b_core.env.{env_new};
+
+import check.store_schema.{store_check_binding, store_check_migration, store_validate};
+
+import check.struct_import.{unit_struct_table_from_unit};
+
+import check.struct_import.collect.{scoped_struct_map_new};
+
+import check.struct_import.raw.{collect_raw_fields, struct_import_cache_new};
+
+import check.tx.{tx_begin, tx_new, tx_rollback};
+
+import check.ty_lower.{lower_type};
+
+import check.ufcs.{index_ufcs_candidates, resolve_overload_set, try_zero_arg_ufcs};
+
+import check.ufcs_buckets.{build_overload_buckets, check_infix_precedence};
+
+import check.ufcs_buckets.alias_call.{try_finish_alias_call};
+
+import check.ufcs_buckets.value_sel.{build_top_overload_aliases, enter_name_expr};
+
+import check.ufcs_coherence.{check_unit_overload_coherence, compute_overload_set_type};
+
+import check.ufcs_coherence.multi_bucket.{collect_ordered_candidate_pairs};
+
+import check.ufcs_coherence.partition.{partition_col, sweep_int_pairs};
+
+import check.unit_rewrite.{rw_program_new};
+
+import check.witness.{cert_from_witness, check_key_expr};
+
+import check.witness.algebra.{combine_binary};
+
+import check.witness.body_verify.{verify_body_injective};
+
+import check.witness.cert.{hash_witness_certificate};
+
+import check.witness.diag.{build_collision_diag, catalog_entry_name};
+
+import check.witness.domain.{type_to_key_domain};
+
+import check.witness.extract.{extract_key_expr};
+
+import check.witness.extract_opaque.{dispatch_block};
+
+import check.witness.piecewise_ast.{try_extract_if_piecewise};
+
+import check.witness.swizzle.{try_extract_bit_swizzle};
+
+import check.witness.swizzle_ops.{identity_sym_vec};
+
+import intern.interner.{StringInterner, interner_new};
+
+/// References core, interval-set, intrinsic, introspection, literal, match, and narrow entry points.
+local link_batch_a() -> int {
+  _ = (
+    check_unit,
+    run_unit_post_checks,
+    callable_frame_new,
+    push_synth_rev,
+    try_type_unit_to,
+    collect_interp_holes,
+    finish_string_interp,
+    canonical_to_zir_spec,
+    check_interval_set_ctor,
+    emit_kernel_interval_set_op,
+    kernel_interval_buf_new,
+    check_unit_intrinsics,
+    check_unit_intrinsics_into_env,
+    unquote_string_lit,
+    walk_decl_target_queries,
+    introspect_check_generic,
+    introspect_shape,
+    introspect_zir_node_summary,
+    lower_builtin_type_name,
+    parse_int_lexeme,
+    parse_rat_lit,
+    eval_const_bound,
+    seed_const_bind_defs,
+    bind_and_collect_or_sites,
+    finish_match,
+    start_match,
+    check_arm_or_sites,
+    guarded_overlap_index_new,
+    lower_ast_pat,
+    default_fallback_for_expected,
+    synthesize_non_exhaustive_repairs,
+    check_arm_pat_soundness,
+    check_record_node,
+    try_fast_record_arm,
+    narrow_condition,
+    extract_mod_guard,
+    try_narrow_arith_cmp_const,
+    apply_var_cmp_const,
+    flip_cmp,
+    negate_cmp,
+    try_narrow_float_cmp,
+    merge_reachable_deltas,
+    try_narrow_const_cmp,
+  );
+  1
+}
+
+/// References ops, prelude, record, remap, repair, store-schema, struct-import, tx, ufcs, and witness.
+local link_batch_b() -> int {
+  _ = (
+    synth_binary,
+    synth_range,
+    synth_unary,
+    synth_arith,
+    extract_int_domain,
+    type_to_scalar_domain,
+    finish_reduce,
+    is_reducible_op_func,
+    extract_reduce_coll,
+    widen_reduce_elem,
+    bitand_interval,
+    refine_prelude_return,
+    index_resolved_defs,
+    make_main_args_type,
+    lower_struct_by_def,
+    register_struct_decl,
+    build_with_tree,
+    check_struct_ctor_call,
+    finish_field_access,
+    finish_record_lit,
+    finish_with_expr,
+    check_classes_op,
+    check_remap_method,
+    check_discard_op,
+    check_map_op,
+    check_literal_map_inverse,
+    collect_unit_remap_annots,
+    check_inverse_op,
+    check_rekey_op,
+    apply_boundary_atom_typing,
+    type_top_down_discard,
+    suggest_field_typo_repairs,
+    synthesize_failure_repairs,
+    env_new,
+    store_check_binding,
+    store_check_migration,
+    store_validate,
+    unit_struct_table_from_unit,
+    scoped_struct_map_new,
+    collect_raw_fields,
+    struct_import_cache_new,
+    tx_begin,
+    tx_new,
+    tx_rollback,
+    lower_type,
+    index_ufcs_candidates,
+    resolve_overload_set,
+    try_zero_arg_ufcs,
+    build_overload_buckets,
+    check_infix_precedence,
+    try_finish_alias_call,
+    build_top_overload_aliases,
+    enter_name_expr,
+    check_unit_overload_coherence,
+    compute_overload_set_type,
+    collect_ordered_candidate_pairs,
+    partition_col,
+    sweep_int_pairs,
+    rw_program_new,
+    cert_from_witness,
+    check_key_expr,
+    combine_binary,
+    verify_body_injective,
+    hash_witness_certificate,
+    build_collision_diag,
+    catalog_entry_name,
+    type_to_key_domain,
+    extract_key_expr,
+    dispatch_block,
+    try_extract_if_piecewise,
+    try_extract_bit_swizzle,
+    identity_sym_vec,
+  );
+  1
+}
+
+/// Exercises the unified batch-5B umbrella surface and returns a [CheckSubsystemSummary].
+check_batch_5b_smoke() -> CheckSubsystemSummary {
+  it = interner_new();
+  (sum, it1) = check_subsystem_summary(it);
+  _ = link_batch_a() + link_batch_b();
+  _cf: [CallableFrame] = [];
+  _st: [Step] = [];
+  _bi: [BinOpInput] = [];
+  _it: StringInterner = it1;
+  sum
+}

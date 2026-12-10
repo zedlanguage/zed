@@ -1,0 +1,171 @@
+//! Umbrella facade for compile-time type, constraint, generic, and ZIR introspection (`design/04-06 §8`).
+//!
+//! Mirrors: crates/zed-check/src/introspect.rs
+
+import check.introspect.constraints.{
+  ConstraintsCell,
+  EntailmentVerdict,
+  EvalStage,
+  constraints_entails,
+  constraints_meet,
+  extract_constraints_cell,
+  read_constraints_checked,
+};
+
+import check.introspect.generic.{
+  IntrospectiveGenericDef,
+  IntrospectiveInstantiation,
+  check_introspective_generic,
+  collect_regular_subterms,
+};
+
+import check.introspect.queries.{
+  CallableOperand,
+  DoubleColonCategory,
+  EnumValue,
+  classify_double_colon_read,
+  read_callable_residual,
+  read_callable_zir,
+  read_decl_name,
+  read_level_names,
+  read_type_fields,
+  read_type_members,
+  read_type_values,
+};
+
+import check.introspect.shape.{FieldDesc, IntrospectMeta, IntrospectShape, read_type_shape};
+
+import check.introspect.zir_view.{
+  ZirNodeKindView,
+  ZirView,
+  zir_view_address,
+  zir_view_kind,
+  zir_view_new,
+  zir_view_operands,
+  zir_view_reachable,
+  zir_view_sorted_refs,
+  zir_view_value_type,
+};
+
+import check.introspect.zir_view_hash.{DeclRefMeta, ZirRef};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.facet.{FacetRegistry};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+/// Facade entrypoint reading `T::shape`.
+introspect_shape(arena: TypeArena, it: StringInterner, ty: TypeId, meta: IntrospectMeta) -> (
+  TypeArena,
+  IntrospectShape,
+) = read_type_shape(arena, it, ty, meta);
+
+/// Facade entrypoint reading `T::fields`.
+introspect_fields(arena: TypeArena, it: StringInterner, ty: TypeId, meta: IntrospectMeta) -> (
+  TypeArena,
+  [FieldDesc] | #none,
+) = read_type_fields(arena, it, ty, meta);
+
+/// Facade entrypoint reading `T::members`.
+introspect_members(arena: TypeArena, it: StringInterner, ty: TypeId, meta: IntrospectMeta) -> (
+  TypeArena,
+  [TypeId],
+) = read_type_members(arena, it, ty, meta);
+
+/// Facade entrypoint reading `T::name`.
+introspect_name(arena: TypeArena, it: StringInterner, ty: TypeId, meta: IntrospectMeta) -> Utf8String {
+  read_decl_name(arena, it, ty, meta)
+}
+
+/// Facade entrypoint reading `T::names`.
+introspect_level_names(ns: [Utf8String]) -> [Utf8String] = read_level_names(ns);
+
+/// Facade entrypoint enumerating `T::values`.
+introspect_values(arena: TypeArena, it: StringInterner, ty: TypeId, max_items: int, span: Span) -> #ok(
+  [EnumValue],
+)
+  | #err(DiagDoc) = read_type_values(arena, it, ty, max_items, span);
+
+/// Facade entrypoint classifying a `::name` read.
+introspect_classify_double_colon(attr: Utf8String, reg: FacetRegistry) -> DoubleColonCategory | #none {
+  classify_double_colon_read(attr, reg)
+}
+
+/// Facade entrypoint reading `f::zir`.
+introspect_callable_zir(op: CallableOperand, span: Span) -> #ok(RegionId) | #err(DiagDoc) {
+  read_callable_zir(op, span)
+}
+
+/// Facade entrypoint reading `f::residual`.
+introspect_callable_residual(op: CallableOperand, stage: EvalStage, span: Span) -> #ok(RegionId)
+  | #err(DiagDoc) = read_callable_residual(op, stage, span);
+
+/// Facade entrypoint reading and validating `::constraints`.
+introspect_constraints(
+  arena: TypeArena,
+  ty: TypeId,
+  stage: EvalStage,
+  is_user_domain: bool,
+  active: Set(int),
+  span: Span,
+) -> #ok(ConstraintsCell) | #err(DiagDoc) = read_constraints_checked(
+  arena,
+  ty,
+  stage,
+  is_user_domain,
+  active,
+  span,
+);
+
+/// Facade entrypoint checking constraint meet and entailment.
+introspect_constraints_entails(arena: TypeArena, a: TypeId, b: TypeId) -> (
+  ConstraintsCell | #none,
+  EntailmentVerdict,
+) {
+  ca = extract_constraints_cell(arena, a);
+  cb = extract_constraints_cell(arena, b);
+  (constraints_meet(ca, cb), constraints_entails(ca, cb))
+}
+
+/// Facade entrypoint checking monomorphic introspective generic definitions.
+introspect_check_generic(
+  arena: TypeArena,
+  it: StringInterner,
+  def: IntrospectiveGenericDef,
+  inst: IntrospectiveInstantiation,
+) -> (TypeArena, [DiagDoc]) {
+  (a1, _) = collect_regular_subterms(arena, inst.type_arg);
+  check_introspective_generic(a1, it, def, inst)
+}
+
+/// Facade entrypoint building a hash-consed [ZirView] and querying one node.
+introspect_zir_node_summary(
+  module: ZirModule,
+  it: StringInterner,
+  metas: [DeclRefMeta],
+  nid: NodeId,
+  region: RegionId,
+  stage: EvalStage,
+  span: Span,
+) -> (ZirNodeKindView | #none, [int], ZirType | #none, #ok(Utf8String) | #err(DiagDoc), [NodeId], [ZirRef]) {
+  v = zir_view_new(module, it, metas);
+  (
+    zir_view_kind(v, nid),
+    zir_view_operands(v, nid),
+    zir_view_value_type(v, nid),
+    zir_view_address(v, nid, stage, span),
+    zir_view_reachable(v, region),
+    zir_view_sorted_refs(v),
+  )
+}

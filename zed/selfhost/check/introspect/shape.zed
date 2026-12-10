@@ -1,0 +1,155 @@
+//! Normative 12-constructor `Shape` introspection (`T::shape` / `x::shape`) producing one unfolded layer
+//! after set-theoretic normalization (`design/04-06 §8.1–§8.2`).
+//!
+//! Mirrors: crates/zed-check/src/introspect/shape.rs
+
+import check.introspect.constraints.{ConstraintsCell, extract_constraints_cell};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
+
+import types.float_domain.{float_domain_kind, float_kind_name};
+
+import types.mu.{arena_unfold_head};
+
+/// Parameter passing mode in [ParamDesc] (`design/04-06 §8.2`).
+type ParamKind = #pkOrdered | #pkNamed;
+
+/// Introspected struct/interface field descriptor (`design/04-06 §8.2`).
+struct FieldDesc {
+  key: SymId,
+  name: Utf8String,
+  value_type: TypeId,
+  default_digest: Digest | #none,
+  facet_digests: [Digest],
+  is_local: bool,
+}
+
+/// Introspected function parameter descriptor (`design/04-06 §8.2`).
+struct ParamDesc {
+  name: Utf8String | #none,
+  kind: ParamKind,
+  value_type: TypeId,
+  default_digest: Digest | #none,
+}
+
+/// Nominal metadata context supplied to [read_type_shape].
+struct IntrospectMeta {
+  type_names: Map(int, Utf8String),
+  local_fields: Set((int, int)),
+  same_unit_types: Set(int),
+  interface_types: Set(int),
+  syntax_names: Map(int, Utf8String),
+}
+
+/// Creates an empty [IntrospectMeta] table.
+introspect_meta_empty() -> IntrospectMeta = IntrospectMeta(
+  type_names: Map(),
+  local_fields: Set(),
+  same_unit_types: Set(),
+  interface_types: Set(),
+  syntax_names: Map(),
+);
+
+/// All 12 normative `Shape` constructors from `design/04-06 §8.2`.
+type IntrospectShape = #shScalar(Utf8String, ConstraintsCell)
+  | #shString(Utf8String, Utf8String | #none, ConstraintsCell)
+  | #shAtom(Utf8String, TypeId | #none)
+  | #shStruct(Utf8String | #none, [FieldDesc], Utf8String | #none)
+  | #shInterface(Utf8String, [FieldDesc])
+  | #shTuple([TypeId])
+  | #shUnion(Utf8String | #none, [TypeId])
+  | #shMorphism(TypeId, TypeId, TypeId)
+  | #shFunction([ParamDesc], TypeId)
+  | #shRefined(TypeId, Digest)
+  | #shNegation(TypeId)
+  | #shIntersection([TypeId]);
+
+/// Builds visible [FieldDesc] entries for record [fields], hiding foreign `local` fields.
+local build_visible_fields(
+  ty: TypeId,
+  fields: [RecordField],
+  it: StringInterner,
+  meta: IntrospectMeta,
+) -> [FieldDesc] {
+  in_same = meta.same_unit_types.contains(ty.raw);
+  loop i {
+    initial .out: [FieldDesc] = [];
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> RecordField(name: 0, ty: TypeId(raw: 0));
+    is_loc = meta.local_fields.contains((ty.raw, f.name));
+    if !is_loc || in_same {
+      sym = SymId(raw: f.name);
+      fd = FieldDesc(
+        key: sym,
+        name: interner_resolve_or_empty(it, sym),
+        value_type: f.ty,
+        default_digest: #none,
+        facet_digests: [],
+        is_local: is_loc,
+      );
+      out' = out.push(fd);
+    };
+  }.out
+}
+
+/// Evaluates `T::shape` producing one unfolded layer of [IntrospectShape].
+read_type_shape(arena: TypeArena, it: StringInterner, ty: TypeId, meta: IntrospectMeta) -> (
+  TypeArena,
+  IntrospectShape,
+) {
+  (a1, eff) = match arena_get(arena, ty) {
+    #mu(_, _) -> match arena_unfold_head(arena, ty.raw) {
+      #refusal(_) -> (arena, ty),
+      out -> (out.arena, TypeId(raw: out.id)),
+    },
+    _ -> (arena, ty),
+  };
+  nom_name: Utf8String | #none = meta.type_names.get(ty.raw) else #notFound -> #none;
+  syn_name: Utf8String | #none = meta.syntax_names.get(ty.raw) else #notFound -> #none;
+  cc = extract_constraints_cell(a1, eff);
+  shape: IntrospectShape = match arena_get(a1, eff) {
+    #never -> #shScalar("never", cc),
+    #any -> #shScalar("_", cc),
+    #unit -> #shScalar("()", cc),
+    #bool -> #shScalar("bool", cc),
+    #boolLit(b) -> #shScalar(if b then "true" else "false", cc),
+    #int(_) -> #shScalar("int", cc),
+    #rat -> #shScalar("rat", cc),
+    #float(fd) -> #shScalar(float_kind_name(float_domain_kind(fd)), cc),
+    #utf8String -> #shString("Utf8String", syn_name, cc),
+    #bytes -> #shString("Bytes", syn_name, cc),
+    #anyAtom -> #shAtom("_", #none),
+    #atom(tag) -> #shAtom(interner_resolve_or_empty(it, SymId(raw: tag)), #none),
+    #atomPayload(tag, pay) -> #shAtom(interner_resolve_or_empty(it, SymId(raw: tag)), pay),
+    #tuple(items) -> #shTuple(items),
+    #record(rec) -> {
+      fs = build_visible_fields(ty, rec.fields, it, meta);
+      if meta.interface_types.contains(ty.raw) {
+        #shInterface(match nom_name { #none -> "Interface", s -> s }, fs)
+      } else { #shStruct(nom_name, fs, syn_name) }
+    },
+    #union(ms) -> #shUnion(nom_name, ms),
+    #inter(ms) -> #shIntersection(ms),
+    #neg(inner) -> #shNegation(inner),
+    #diff(lhs, _) -> #shNegation(lhs),
+    #array(elem, _) -> #shMorphism(a1.never, a1.int_ty, elem),
+    #set(elem) -> #shMorphism(a1.never, elem, elem),
+    #range(elem, _) -> #shMorphism(elem, elem, elem),
+    #morphism(g, p, v, _) -> #shMorphism(g, p, v),
+    #fnTy(params, ret) -> {
+      pds = loop i {
+        initial .out: [ParamDesc] = [];
+        while i < params.len;
+        pt = params[i] else #outOfBounds -> a1.any;
+        out' = out.push(ParamDesc(name: #none, kind: #pkOrdered, value_type: pt, default_digest: #none));
+      }.out;
+      #shFunction(pds, ret)
+    },
+    _ -> #shScalar("_", cc),
+  };
+  (a1, shape)
+}

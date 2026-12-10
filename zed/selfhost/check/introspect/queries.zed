@@ -1,0 +1,218 @@
+//! Introspective `::` vs `.` classification and evaluators for `T::fields`, `T::members`, `T::values`,
+//! `T::name`/`f::name`, `T::names`, `f::zir`, and `f::residual` (`design/04-04 §3`, `design/04-06 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/introspect/queries.rs
+
+import check.introspect.constraints.{EvalStage, e_introspect_stage_violation};
+
+import check.introspect.shape.{FieldDesc, IntrospectMeta, read_type_shape};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.interval.{iv_hi, iv_lo};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.coll_rules.{is_finite_type};
+
+import types.facet.{FacetRegistry, facet_registry_get_by_name, facet_registry_lookup_lang_fact};
+
+import types.print.{format_type};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+/// Diagnostic code: `f::zir` or `f::residual` requires a declaration name or literal lambda.
+e_introspect_decl_required() -> Utf8String = "E_INTROSPECT_DECL_REQUIRED";
+
+/// Diagnostic code: `T::values` called on a non-finite or unenumerable type.
+e_introspect_unenumerable() -> Utf8String = "E_INTROSPECT_UNENUMERABLE";
+
+/// Distinguishes runtime `.` field/UFCS access from static `::` fact reads (`design/04-04 §3`).
+type MemberAccessKind = #maDotFieldOrUfcs | #maDoubleColonFact;
+
+/// Three normative categories of `::` reads (`design/04-04 §3`).
+type DoubleColonCategory = #dcAttachedFact | #dcStaticStructure | #dcCollectionLevelMeta;
+
+/// Semantic vs compile-time-only stage classification of a `::` read (`design/04-06 §8.1`).
+type IntrospectStage = #isSemantic | #isCompileTimeOnly;
+
+/// Operand passed to `f::zir`, `f::residual`, or `f::shape` enforcing declaration restrictions.
+type CallableOperand = #coDeclaredFn(FuncId, RegionId, Utf8String)
+  | #coLiteralLambda(RegionId)
+  | #coZirRef(FuncId, RegionId)
+  | #coLocalFnValue(Utf8String);
+
+/// Enumerated canonical value produced by `T::values` (`design/04-06 §8.1`).
+type EnumValue = #evUnit
+  | #evBool(bool)
+  | #evInt(int)
+  | #evAtom(Utf8String)
+  | #evAtomPayload(Utf8String, EnumValue)
+  | #evTuple([EnumValue])
+  | #evRecord([(Utf8String, EnumValue)]);
+
+/// Classifies a `::name` read into one of the three normative categories (`design/04-04 §3`).
+classify_double_colon_read(attr_name: Utf8String, registry: FacetRegistry) -> DoubleColonCategory | #none {
+  if attr_name == "shape"
+    || attr_name == "fields"
+    || attr_name == "members"
+    || attr_name == "values"
+    || attr_name == "name"
+    || attr_name == "names"
+    || attr_name == "zir"
+    || attr_name == "residual"
+    || attr_name == "constraints"
+    || attr_name == "min"
+    || attr_name == "max"
+    || attr_name == "range"
+    || attr_name == "residue"
+    || attr_name == "minLen"
+    || attr_name == "maxLen" { #dcStaticStructure } else if attr_name == "domain"
+    || attr_name == "card"
+    || attr_name == "len"
+    || attr_name == "u8"
+    || attr_name == "chars"
+    || attr_name == "codepoints"
+    || attr_name == "nfc"
+    || attr_name == "nfd"
+    || attr_name == "nfkc"
+    || attr_name == "nfkd" { #dcCollectionLevelMeta } else {
+    has_facet = match facet_registry_get_by_name(registry, attr_name) { #none -> false, _ -> true };
+    has_fact = match facet_registry_lookup_lang_fact(registry, attr_name) { #none -> false, _ -> true };
+    if has_facet || has_fact then #dcAttachedFact else #none
+  }
+}
+
+/// Evaluates `T::fields` returning visible fields for a struct or interface.
+read_type_fields(arena: TypeArena, it: StringInterner, ty: TypeId, meta: IntrospectMeta) -> (
+  TypeArena,
+  [FieldDesc] | #none,
+) {
+  (a1, sh) = read_type_shape(arena, it, ty, meta);
+  match sh { #shStruct(_, fs, _) -> (a1, fs), #shInterface(_, fs) -> (a1, fs), _ -> (a1, #none) }
+}
+
+/// Evaluates `T::members` returning union member types (or `[ty]` for non-unions).
+read_type_members(arena: TypeArena, it: StringInterner, ty: TypeId, meta: IntrospectMeta) -> (
+  TypeArena,
+  [TypeId],
+) {
+  (a1, sh) = read_type_shape(arena, it, ty, meta);
+  match sh { #shUnion(_, ms) -> (a1, ms), _ -> (a1, [ty]) }
+}
+
+/// Evaluates `T::name` or `f::name` returning nominal name or canonical printed type spelling.
+read_decl_name(arena: TypeArena, it: StringInterner, ty: TypeId, meta: IntrospectMeta) -> Utf8String {
+  match meta.type_names.get(ty.raw) { #notFound -> format_type(arena, it, ty.raw), nm -> nm }
+}
+
+/// Evaluates `T::names` returning level names recorded for a nested collection type.
+read_level_names(level_names: [Utf8String]) -> [Utf8String] = level_names;
+
+/// Validates `f::zir` / `f::residual` operand rules (`design/04-06 §8.1`).
+validate_callable_introspect_operand(operand: CallableOperand, span: Span) -> #ok(RegionId)
+  | #err(DiagDoc) = match operand {
+  #coDeclaredFn(_, body, _) -> #ok(body),
+  #coLiteralLambda(body) -> #ok(body),
+  #coZirRef(_, body) -> #ok(body),
+  #coLocalFnValue(vname) -> #err(
+    diag_error(
+      e_introspect_decl_required(),
+      span,
+      "`" ++ vname ++ "::zir` requires a declaration name or literal lambda, not a local function value",
+    ),
+  ),
+};
+
+/// Evaluates `f::zir` returning the readable body [RegionId] or a declaration diagnostic.
+read_callable_zir(operand: CallableOperand, span: Span) -> #ok(RegionId) | #err(DiagDoc) {
+  validate_callable_introspect_operand(operand, span)
+}
+
+/// Evaluates `f::residual`, enforcing compile-time-only stage (`#esCompileTime`).
+read_callable_residual(operand: CallableOperand, stage: EvalStage, span: Span) -> #ok(RegionId)
+  | #err(DiagDoc) = match stage {
+  #esRuntime -> #err(
+    diag_error(
+      e_introspect_stage_violation(),
+      span,
+      "`f::residual` is a compile-time-only query and cannot run at runtime stage",
+    ),
+  ),
+  #esCompileTime -> validate_callable_introspect_operand(operand, span),
+};
+
+/// Expands one type node during finite [read_type_values] enumeration.
+local step_enum_val(
+  arena: TypeArena,
+  it: StringInterner,
+  cur: TypeId,
+  max_items: int,
+  w_rest: [TypeId],
+  out: [EnumValue],
+) -> ([TypeId], [EnumValue], bool) = match arena_get(arena, cur) {
+  #never -> (w_rest, out, false),
+  #unit -> (w_rest, out.push(#evUnit), false),
+  #bool -> (w_rest, out.push(#evBool(false)).push(#evBool(true)), false),
+  #boolLit(b) -> (w_rest, out.push(#evBool(b)), false),
+  #atom(tag) -> (w_rest, out.push(#evAtom(interner_resolve_or_empty(it, SymId(raw: tag)))), false),
+  #int(dom) -> match (iv_lo(dom.interval), iv_hi(dom.interval)) {
+    (#finite(lo), #finite(hi)) -> if hi - lo + 1 + out.len > max_items { (w_rest, out, true) } else {
+      next_o = loop {
+        initial v = lo;
+        initial .acc = out;
+        while v <= hi;
+        acc' = acc.push(#evInt(v));
+        v' = v + 1;
+      }.acc;
+      (w_rest, next_o, false)
+    },
+    _ -> (w_rest, out, true),
+  },
+  #union(ms) -> {
+    w1 = loop {
+      initial i = ms.len - 1;
+      initial .w = w_rest;
+      while i >= 0;
+      w' = w.push(ms[i] else #outOfBounds -> arena.never);
+      i' = i - 1;
+    }.w;
+    (w1, out, false)
+  },
+  _ -> (w_rest, out, true),
+};
+
+/// Enumerates canonical [EnumValue]s for finite scalar/atom/union types up to [max_items].
+read_type_values(arena: TypeArena, it: StringInterner, ty: TypeId, max_items: int, span: Span) -> #ok(
+  [EnumValue],
+)
+  | #err(DiagDoc) {
+  if !is_finite_type(arena, ty.raw) {
+    #err(
+      diag_error(
+        e_introspect_unenumerable(),
+        span,
+        "type `" ++ format_type(arena, it, ty.raw) ++ "` is not finitely enumerable for `::values`",
+      ),
+    )
+  } else {
+    st = loop {
+      initial .work: [TypeId] = [ty];
+      initial .out: [EnumValue] = [];
+      initial .failed = false;
+      while work.len > 0 && !failed;
+      (w_rest, cur) = work.pop() else #empty -> ([], arena.never);
+      (w1, o1, f1) = step_enum_val(arena, it, cur, max_items, w_rest, out);
+      work' = w1;
+      out' = o1;
+      failed' = f1;
+    };
+    if st.failed {
+      #err(diag_error(e_introspect_unenumerable(), span, "`::values` exceeded finite enumeration cap"))
+    } else { #ok(st.out) }
+  }
+}

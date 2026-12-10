@@ -1,0 +1,82 @@
+//! Type rule for built-in explicit unit conversion `x.to("unit")` (`design/04-04 §4.9`).
+//!
+//! Mirrors: crates/zed-check/src/infer_unit_to.rs
+//!
+//! Widens numeric receiver carrier (`int`, `rat`, `f32`, `f64`) because the rescaled value differs from any
+//! literal refinement; the unit pass attaches the exact [UnitRewrite] program.
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.s5b_core.env_tx.{env_set_expr_type};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.float_domain.{float_domain_kind};
+
+/// Extracts the single unlabeled string-literal argument of a `.to("unit")` call.
+local unit_text_arg(ast: AstArena, args: [CallArg]) -> ExprId | #none {
+  if args.len != 1 { #none } else {
+    a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    match a0.label {
+      #none -> match a0.value {
+        #none -> #none,
+        ve -> match arena_expr(ast, ve) { #string(_) -> ve, _ -> #none },
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns the unrefined numeric carrier of [ty] (`int`, `rat`, `f32`, `f64`), or `#none`.
+local widened_carrier(env: TypeEnv, ty: TypeId) -> TypeId | #none = match arena_get(env.arena, ty) {
+  #int(_) -> env.arena.int_ty,
+  #rat -> env.arena.rat_ty,
+  #float(fd) -> match float_domain_kind(fd) {
+    #f64 -> env.arena.f64_ty,
+    #f32 -> env.arena.f32_ty,
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Types [id] as an explicit unit conversion `recv.to("text")` on a numeric receiver.
+try_type_unit_to(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  id: ExprId,
+  method: SymId,
+  args: [CallArg],
+  vals: [TypeId],
+) -> (TypeEnv, [TypeId], bool) {
+  is_to = match interner_resolve(it, method) { #none -> false, s -> s == "to" };
+  is_mc = match arena_expr(ast, id) { #methodCall(_) -> true, _ -> false };
+  if !is_to || !is_mc || vals.len == 0 { (env, vals, false) } else {
+    match unit_text_arg(ast, args) {
+      #none -> (env, vals, false),
+      arg_eid -> {
+        top = vals[vals.len - 1] else #outOfBounds -> env.arena.never;
+        match widened_carrier(env, top) {
+          #none -> (env, vals, false),
+          widened -> {
+            empty_tids: [TypeId] = [];
+            (v_rest, _) = vals.pop() else #empty -> (empty_tids, env.arena.never);
+            e1 = env_set_expr_type(env, arg_eid, env.arena.str_ty);
+            e2 = env_set_expr_type(e1, id, widened);
+            (e2, v_rest.push(widened), true)
+          },
+        }
+      },
+    }
+  }
+}

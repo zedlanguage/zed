@@ -1,0 +1,175 @@
+//! Pure-Zed differential probes for remap conservation, UFCS buckets, `O(N log N)` overload coherence
+//! sweep-line, and injectivity witness certificates (`remap*`, `ufcs*`, `witness*`).
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import check.s5b_core.env.{env_new};
+
+import check.s5b_core.types_base.{FnSig, ParamSig};
+
+import check.ufcs_buckets.{buckets_collect_for_arg0, build_overload_buckets};
+
+import check.ufcs_coherence.{check_overload_group, compute_overload_set_type};
+
+import check.ufcs_coherence.partition.{sweep_int_pairs};
+
+import check.witness.{cert_from_witness, cert_verify_digest};
+
+import check.witness.algebra.{combine_binary};
+
+import check.witness.cert.{hash_witness_certificate};
+
+import check.witness.diag.{catalog_entry_name};
+
+import check.witness.domain.{type_to_key_domain};
+
+import domains.bound.{Bound};
+
+import domains.injective.{check_injective};
+
+import domains.injective.types.{KeyExpr};
+
+import domains.interval.{iv_from_i64};
+
+import ds.id.{int_to_str};
+
+import intern.interner.{interner_intern, interner_new};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import types.arena_ctors.{arena_int_interval, arena_int_singleton};
+
+import types.print.{format_type};
+
+/// Probes `witness.cert.hash_witness_certificate` over an affine monotone integer witness `a * k + b`.
+probe_witness_affine_digest(a: int, b: int) -> Utf8String {
+  it = interner_new();
+  (e0, _) = env_new(it);
+  dom = type_to_key_domain(e0.arena, e0.arena.int_ty);
+  scaled = combine_binary(#mul, #constInt(n: a), #coord(c: 0));
+  kexpr: KeyExpr = combine_binary(#add, scaled, #constInt(n: b));
+  match check_injective(kexpr, [dom]) {
+    #proven(w) -> {
+      cert = cert_from_witness(w);
+      ok = cert_verify_digest(cert);
+      hex = hash_witness_certificate(w).to_hex;
+      (if ok then "ok:" else "bad:") ++ catalog_entry_name(w.entry) ++ ":" ++ hex
+    },
+    #collision(_) -> "collision",
+    #refused(_) -> "refused",
+  }
+}
+
+/// Probes `O(N log N)` `sweep_int_pairs` over [n] disjoint intervals `[2*i, 2*i+1]` (returns `0` overlaps).
+probe_sweep_disjoint_n(n: int) -> int {
+  ivs = loop i {
+    initial .out: [(Bound, Bound, int)] = [];
+    while i < n;
+    out' = out.push((#finite(v: i * 2), #finite(v: i * 2 + 1), i));
+  }.out;
+  sweep_int_pairs(ivs).len
+}
+
+/// Probes `O(N log N)` overload coherence checking over [n] disjoint singleton integer overloads.
+probe_coherence_disjoint_n(n: int) -> int {
+  it0 = interner_new();
+  (e0, it1) = env_new(it0);
+  (it2, fname) = interner_intern(it1, "dispatch");
+  (it3, pname) = interner_intern(it2, "x");
+  sp = span_synthetic();
+  built = loop i {
+    initial .ar = e0.arena;
+    initial .sigs: [FnSig] = [];
+    while i < n;
+    rs = arena_int_singleton(ar, i);
+    ar' = rs.arena;
+    p0 = ParamSig(name: pname, ty: rs.id, has_default: false, span: sp);
+    sigs' = sigs.push(
+      FnSig(
+        def_id: DefId(raw: i + 1),
+        name: fname,
+        params: [p0],
+        ret_ty: rs.arena.int_ty,
+        is_method: false,
+        is_prelude: false,
+        span: sp,
+        ret_span: #none,
+      ),
+    );
+  };
+  e1 = check_overload_group(e0 with { arena = built.ar }, it3, built.sigs);
+  e1.diags.len
+}
+
+/// Probes `O(1)` bucket lookup over an [n]-overload singleton table (`ExpectZero` fast-path scaling target).
+probe_bucket_lookup_hit(n: int, query: int) -> int {
+  it0 = interner_new();
+  (e0, it1) = env_new(it0);
+  (it2, fname) = interner_intern(it1, "f");
+  (it3, pname) = interner_intern(it2, "x");
+  sp = span_synthetic();
+  built = loop i {
+    initial .e = e0;
+    initial .defs: [DefId] = [];
+    while i < n;
+    rs = arena_int_singleton(e.arena, i);
+    did = DefId(raw: i + 1);
+    p0 = ParamSig(name: pname, ty: rs.id, has_default: false, span: sp);
+    sig = FnSig(
+      def_id: did,
+      name: fname,
+      params: [p0],
+      ret_ty: rs.arena.int_ty,
+      is_method: false,
+      is_prelude: false,
+      span: sp,
+      ret_span: #none,
+    );
+    e' = e with { arena = rs.arena, fn_sigs = e.fn_sigs.set(did.raw, sig) };
+    defs' = defs.push(did);
+  };
+  buckets = build_overload_buckets(built.e, built.defs);
+  rq = arena_int_singleton(built.e.arena, query);
+  _ = it3;
+  match buckets_collect_for_arg0(buckets, rq.arena, rq.id) { #none -> -1, hits -> hits.len }
+}
+
+/// Probes first-class overload intersection narrowing (`f(int)->int` + `f(int[1..=10])->Utf8String`).
+probe_overload_inter_type() -> Utf8String {
+  it0 = interner_new();
+  (e0, it1) = env_new(it0);
+  (it2, fname) = interner_intern(it1, "f");
+  (it3, pname) = interner_intern(it2, "x");
+  sp = span_synthetic();
+  rsub = arena_int_interval(e0.arena, iv_from_i64(1, 10));
+  d1 = DefId(raw: 1);
+  d2 = DefId(raw: 2);
+  s1 = FnSig(
+    def_id: d1,
+    name: fname,
+    params: [ParamSig(name: pname, ty: rsub.arena.int_ty, has_default: false, span: sp)],
+    ret_ty: rsub.arena.int_ty,
+    is_method: false,
+    is_prelude: false,
+    span: sp,
+    ret_span: #none,
+  );
+  s2 = FnSig(
+    def_id: d2,
+    name: fname,
+    params: [ParamSig(name: pname, ty: rsub.id, has_default: false, span: sp)],
+    ret_ty: rsub.arena.str_ty,
+    is_method: false,
+    is_prelude: false,
+    span: sp,
+    ret_span: #none,
+  );
+  e1 = e0 with { arena = rsub.arena, fn_sigs = e0.fn_sigs.set(1, s1).set(2, s2) };
+  (e2, ity) = compute_overload_set_type(e1, [d1, d2]);
+  int_to_str(ity.raw) ++ ":" ++ format_type(e2.arena, it3, ity.raw)
+}
+
+/// Entry point exercising witness hashing and overload sweep-line coherence.
+main() -> int = probe_sweep_disjoint_n(16) + probe_coherence_disjoint_n(8) + probe_bucket_lookup_hit(16, 7);

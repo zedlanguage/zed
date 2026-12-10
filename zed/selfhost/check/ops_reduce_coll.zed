@@ -1,0 +1,372 @@
+//! Collection element extraction and static non-emptiness analysis for `lhs >< rhs`.
+//!
+//! Mirrors: crates/zed-check/src/ops_reduce_coll.rs
+
+import check.ops_num.{extract_int_domain};
+
+import check.s5b_core.diag_helpers.{invalid_op_diag, push_constrained_diag};
+
+import check.s5b_core.env.{TypeEnv};
+
+import domains.interval.{iv_hi, iv_lo};
+
+import domains.product.{IntDomain};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_tuple};
+
+import types.arena_node.{ArenaId, RecordField, TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{without_atoms};
+
+import types.float_domain.{float_domain_kind};
+
+import types.record.{rec_closed, rec_open};
+
+/// Extracted element type and static emptiness metadata of a reducible collection.
+struct ReduceColl { elem_ty: TypeId, provably_non_empty: bool, known_empty: bool }
+
+/// Worklist step for iterative [widen_reduce_elem].
+local type WidenStep = #wVisit(TypeId) | #wUnion(int) | #wTuple(int) | #wArray | #wRecord([int], bool);
+
+/// State bundle carried by the iterative [widen_reduce_elem] worklist.
+local struct WidenState { ar: TypeArena, work: [WidenStep], vals: [TypeId] }
+
+/// Expands one `#wVisit(tid)` step of [widen_reduce_elem].
+local widen_visit_step(st: WidenState, tid: TypeId) -> WidenState = match arena_get(st.ar, tid) {
+  #int(_) -> st with { vals = st.vals.push(st.ar.int_ty) },
+  #boolLit(_) -> st with { vals = st.vals.push(st.ar.bool_ty) },
+  #float(fd) -> {
+    w_ty = match float_domain_kind(fd) {
+      #f64 -> st.ar.f64_ty,
+      #f32 -> st.ar.f32_ty,
+      #f16 -> st.ar.f16_ty,
+      #bf16 -> st.ar.bf16_ty,
+    };
+    st with { vals = st.vals.push(w_ty) }
+  },
+  #union(ms) -> {
+    w1 = loop {
+      initial i = ms.len - 1;
+      initial .w = st.work.push(#wUnion(ms.len));
+      while i >= 0;
+      w' = w.push(#wVisit(ms[i] else #outOfBounds -> st.ar.never));
+      i' = i - 1;
+    }.w;
+    st with { work = w1 }
+  },
+  #tuple(es) -> {
+    w1 = loop {
+      initial i = es.len - 1;
+      initial .w = st.work.push(#wTuple(es.len));
+      while i >= 0;
+      w' = w.push(#wVisit(es[i] else #outOfBounds -> st.ar.never));
+      i' = i - 1;
+    }.w;
+    st with { work = w1 }
+  },
+  #array(elem, _) -> st with { work = st.work.push(#wArray).push(#wVisit(elem)) },
+  #record(rec) -> {
+    names = loop i {
+      initial .out: [int] = [];
+      while i < rec.fields.len;
+      f = rec.fields[i] else #outOfBounds -> RecordField(name: 0, ty: st.ar.never);
+      out' = out.push(f.name);
+    }.out;
+    w1 = loop {
+      initial i = rec.fields.len - 1;
+      initial .w = st.work.push(#wRecord(names, rec.open));
+      while i >= 0;
+      f = rec.fields[i] else #outOfBounds -> RecordField(name: 0, ty: st.ar.never);
+      w' = w.push(#wVisit(f.ty));
+      i' = i - 1;
+    }.w;
+    st with { work = w1 }
+  },
+  _ -> st with { vals = st.vals.push(tid) },
+};
+
+/// Iteratively widens refined scalar domains to their unrefined carrier for reduction closure.
+widen_reduce_elem(arena: TypeArena, root: TypeId) -> ArenaId {
+  empty_ws: [WidenStep] = [];
+  empty_tids: [TypeId] = [];
+  st = loop {
+    initial .cur = WidenState(ar: arena, work: [#wVisit(root)], vals: []);
+    while cur.work.len > 0;
+    (w_rest, step) = cur.work.pop() else #empty -> (empty_ws, #wArray);
+    base = cur with { work = w_rest };
+    cur' = match step {
+      #wUnion(n) -> {
+        start = if base.vals.len > n then base.vals.len - n else 0;
+        u = ty_union(base.ar, base.vals.slice(start, base.vals.len));
+        base with { ar = u.arena, vals = base.vals.slice(0, start).push(u.id) }
+      },
+      #wTuple(n) -> {
+        start = if base.vals.len > n then base.vals.len - n else 0;
+        t = arena_tuple(base.ar, base.vals.slice(start, base.vals.len));
+        base with { ar = t.arena, vals = base.vals.slice(0, start).push(t.id) }
+      },
+      #wArray -> {
+        (v_rest, elem) = base.vals.pop() else #empty -> (empty_tids, base.ar.any);
+        a = arena_array(base.ar, elem);
+        base with { ar = a.arena, vals = v_rest.push(a.id) }
+      },
+      #wRecord(names, is_open) -> {
+        start = if base.vals.len > names.len then base.vals.len - names.len else 0;
+        tys = base.vals.slice(start, base.vals.len);
+        fs = loop i {
+          initial .out: [RecordField] = [];
+          while i < names.len;
+          nm = names[i] else #outOfBounds -> 0;
+          ty = tys[i] else #outOfBounds -> base.ar.any;
+          out' = out.push(RecordField(name: nm, ty:));
+        }.out;
+        r = if is_open then rec_open(base.ar, fs) else rec_closed(base.ar, fs);
+        base with { ar = r.arena, vals = base.vals.slice(0, start).push(r.id) }
+      },
+      #wVisit(tid) -> widen_visit_step(base, tid),
+    };
+  }.cur;
+  res_id = if st.vals.len > 0 then (st.vals[st.vals.len - 1] else #outOfBounds -> root) else root;
+  ArenaId(arena: st.ar, id: res_id)
+}
+
+/// Checks whether a finite AST range expression `start..=end` / `start..<end` is statically non-empty.
+local range_expr_non_empty(env: TypeEnv, ast: AstArena, expr: ExprId) -> (TypeEnv, bool) {
+  unwrapped = loop {
+    initial .cur = expr;
+    initial .done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #annotated(a) -> {
+        cur' = a.expr;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_expr(ast, unwrapped) {
+    #range(rg) -> match rg.end {
+      #none -> (env, false),
+      end_e -> match env.expr_types.get(rg.start) {
+        #notFound -> (env, false),
+        st -> match env.expr_types.get(end_e) {
+          #notFound -> (env, false),
+          et -> {
+            ps = without_atoms(env.arena, st);
+            pe = without_atoms(ps.arena, et);
+            e1 = env with { arena = pe.arena };
+            ok = match extract_int_domain(e1.arena, ps.id) {
+              #none -> false,
+              lo_dom -> match extract_int_domain(e1.arena, pe.id) {
+                #none -> false,
+                hi_dom -> match iv_hi(lo_dom.interval) {
+                  #finite(lo_max) -> match iv_lo(hi_dom.interval) {
+                    #finite(hi_min) -> match rg.kind {
+                      #through -> lo_max <= hi_min,
+                      #below -> lo_max < hi_min,
+                      #open -> false,
+                    },
+                    _ -> false,
+                  },
+                  _ -> false,
+                },
+              },
+            };
+            (e1, ok)
+          },
+        },
+      },
+    },
+    _ -> (env, false),
+  }
+}
+
+/// Computes [ReduceColl] for an array carrier with optional length domain.
+local reduce_coll_array(env: TypeEnv, elem: TypeId, len_opt: IntDomain | #none) -> (TypeEnv, ReduceColl) {
+  known_empty = type_id_eq(elem, env.arena.never)
+    || match len_opt { #none -> false, d -> match iv_hi(d.interval) { #finite(h) -> h <= 0, _ -> false } };
+  provably_non_empty = !known_empty
+    && match len_opt { #none -> false, d -> match iv_lo(d.interval) { #finite(l) -> l >= 1, _ -> false } };
+  if known_empty {
+    (env, ReduceColl(elem_ty: env.arena.never, provably_non_empty: false, known_empty: true))
+  } else {
+    w = widen_reduce_elem(env.arena, elem);
+    (env with { arena = w.arena }, ReduceColl(elem_ty: w.id, provably_non_empty:, known_empty: false))
+  }
+}
+
+/// Accumulator state for iterative [extract_reduce_coll].
+local struct CollAcc {
+  e: TypeEnv,
+  work: [TypeId],
+  elems: [TypeId],
+  all_non_empty: bool,
+  all_empty: bool,
+  saw_any: bool,
+  failed: bool,
+}
+
+/// Handles `#range` inside [step_reduce_coll].
+local step_coll_range(
+  acc: CollAcc,
+  ast: AstArena,
+  it: StringInterner,
+  lhs_expr: ExprId,
+  cur: TypeId,
+  elem: TypeId,
+  finite: bool,
+  emit_diag: bool,
+  span: Span,
+) -> CollAcc = if !finite {
+  e1 = if emit_diag {
+    d = invalid_op_diag(acc.e.arena, it, span, "><", [cur], "cannot reduce an infinite range");
+    push_constrained_diag(acc.e, it, d)
+  } else { acc.e };
+  acc with { e = e1, failed = true }
+} else {
+  ke = type_id_eq(elem, acc.e.arena.never);
+  (e1, ne) = if ke then (acc.e, false) else range_expr_non_empty(acc.e, ast, lhs_expr);
+  (e2, el) = if ke { (e1, e1.arena.never) } else {
+    w = widen_reduce_elem(e1.arena, elem);
+    (e1 with { arena = w.arena }, w.id)
+  };
+  next_elems = if type_id_eq(el, e2.arena.never) then acc.elems else acc.elems.push(el);
+  acc with {
+    e = e2,
+    saw_any = true,
+    all_non_empty = acc.all_non_empty && ne,
+    all_empty = acc.all_empty && ke,
+    elems = next_elems,
+  }
+};
+
+/// Processes one collection arm [cur] inside [extract_reduce_coll].
+local step_reduce_coll(
+  acc: CollAcc,
+  ast: AstArena,
+  it: StringInterner,
+  lhs_expr: ExprId,
+  cur: TypeId,
+  emit_diag: bool,
+  span: Span,
+) -> CollAcc = match arena_get(acc.e.arena, cur) {
+  #array(elem, len_opt) -> {
+    (e1, rc) = reduce_coll_array(acc.e, elem, len_opt);
+    next_elems = if type_id_eq(rc.elem_ty, e1.arena.never) then acc.elems else acc.elems.push(rc.elem_ty);
+    acc with {
+      e = e1,
+      saw_any = true,
+      all_non_empty = acc.all_non_empty && rc.provably_non_empty,
+      all_empty = acc.all_empty && rc.known_empty,
+      elems = next_elems,
+    }
+  },
+  #range(elem, finite) -> step_coll_range(acc, ast, it, lhs_expr, cur, elem, finite, emit_diag, span),
+  #set(elem) -> {
+    w = widen_reduce_elem(acc.e.arena, elem);
+    e1 = acc.e with { arena = w.arena };
+    ke = type_id_eq(elem, e1.arena.never);
+    next_elems = if type_id_eq(w.id, e1.arena.never) then acc.elems else acc.elems.push(w.id);
+    acc with {
+      e = e1,
+      saw_any = true,
+      all_non_empty = false,
+      all_empty = acc.all_empty && ke,
+      elems = next_elems,
+    }
+  },
+  #morphism(_, _, val, finite) -> if !finite {
+    e1 = if emit_diag {
+      d = invalid_op_diag(acc.e.arena, it, span, "><", [cur], "cannot reduce an infinite map");
+      push_constrained_diag(acc.e, it, d)
+    } else { acc.e };
+    acc with { e = e1, failed = true }
+  } else {
+    w = widen_reduce_elem(acc.e.arena, val);
+    e1 = acc.e with { arena = w.arena };
+    ke = type_id_eq(val, e1.arena.never);
+    next_elems = if type_id_eq(w.id, e1.arena.never) then acc.elems else acc.elems.push(w.id);
+    acc with {
+      e = e1,
+      saw_any = true,
+      all_non_empty = false,
+      all_empty = acc.all_empty && ke,
+      elems = next_elems,
+    }
+  },
+  #union(ms) -> {
+    w1 = loop {
+      initial i = ms.len - 1;
+      initial .w = acc.work;
+      while i >= 0;
+      w' = w.push(ms[i] else #outOfBounds -> acc.e.arena.never);
+      i' = i - 1;
+    }.w;
+    acc with { work = w1 }
+  },
+  _ -> {
+    e1 = if emit_diag {
+      d = invalid_op_diag(
+        acc.e.arena,
+        it,
+        span,
+        "><",
+        [cur],
+        "left operand of `><` must be a finite collection (`Vec`, finite range, `Set`, or `Map`)",
+      );
+      push_constrained_diag(acc.e, it, d)
+    } else { acc.e };
+    acc with { e = e1, failed = true }
+  },
+};
+
+/// Extracts element type and static emptiness metadata for a reducible collection operand.
+extract_reduce_coll(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  lhs_expr: ExprId,
+  ty: TypeId,
+  emit_diag: bool,
+  span: Span,
+) -> (TypeEnv, ReduceColl | #none) {
+  init_acc = CollAcc(
+    e: env,
+    work: [ty],
+    elems: [],
+    all_non_empty: true,
+    all_empty: true,
+    saw_any: false,
+    failed: false,
+  );
+  st = loop {
+    initial .acc = init_acc;
+    while acc.work.len > 0 && !acc.failed;
+    (w_rest, cur) = acc.work.pop() else #empty -> ([], acc.e.arena.never);
+    acc' = step_reduce_coll(acc with { work = w_rest }, ast, it, lhs_expr, cur, emit_diag, span);
+  }.acc;
+  if st.failed { (st.e, #none) } else {
+    u = if st.elems.len == 0 { ArenaId(arena: st.e.arena, id: st.e.arena.never) } else {
+      ty_union(st.e.arena, st.elems)
+    };
+    (
+      st.e with { arena = u.arena },
+      ReduceColl(
+        elem_ty: u.id,
+        provably_non_empty: st.saw_any && st.all_non_empty,
+        known_empty: st.saw_any && st.all_empty,
+      ),
+    )
+  }
+}

@@ -1,0 +1,209 @@
+//! Pure-Zed differential probes for persistent store schemas, migrations, intrinsics, and type/ZIR
+//! introspection (`store_schema*`, `intrinsics*`, `introspect*`).
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import check.intrinsics.query_walk.{unquote_string_lit};
+
+import check.introspect.{
+  introspect_check_generic,
+  introspect_classify_double_colon,
+  introspect_constraints_entails,
+  introspect_shape,
+  introspect_values,
+};
+
+import check.introspect.generic.{ArmCheckResult, IntrospectiveGenericDef, IntrospectiveInstantiation};
+
+import check.introspect.shape.{introspect_meta_empty};
+
+import check.store_schema.{store_check_binding, store_check_migration, store_validate};
+
+import check.store_schema.types.{
+  MigrationPlan,
+  MigrationStep,
+  ProgramColumnSpec,
+  StoreBindingSpec,
+  StoreColumnSpec,
+  VersionedStoreSchema,
+};
+
+import domains.interval.{iv_from_i64};
+
+import ds.id.{int_to_str};
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import types.arena.{ty_arena_new};
+
+import types.arena_ctors.{arena_int_interval, arena_tuple};
+
+import types.facet.{facet_registry_with_prelude};
+
+/// Probes `store_validate` and `store_check_binding` on a valid Postgres schema and a live-URI rejection.
+probe_store_validate(live_uri: bool) -> Utf8String {
+  it0 = interner_new();
+  (it1, s_tbl) = interner_intern(it0, "orders");
+  (it2, s_id) = interner_intern(it1, "id");
+  (it3, s_amt) = interner_intern(it2, "amount");
+  sp = span_synthetic();
+  art = if live_uri then "postgres://localhost/db" else "db/orders.sql";
+  schema = VersionedStoreSchema(
+    name: s_tbl,
+    kind: #storePostgres,
+    version: 1,
+    schema_artifact: art,
+    columns: [
+      StoreColumnSpec(
+        name: s_id,
+        field_type: #sfInt64,
+        nullable: false,
+        has_default: false,
+        primary_key: true,
+        unique: true,
+        span: sp,
+      ),
+      StoreColumnSpec(
+        name: s_amt,
+        field_type: #sfInt,
+        nullable: false,
+        has_default: true,
+        primary_key: false,
+        unique: false,
+        span: sp,
+      ),
+    ],
+    unique_indexes: [],
+    commit_strength: #pcTransactional,
+    span: sp,
+  );
+  match store_validate(schema, it3) {
+    #err(ds) -> "err:" ++ int_to_str(ds.len),
+    #ok(_) -> {
+      binding = StoreBindingSpec(
+        binding_name: s_tbl,
+        schema:,
+        program_columns: [
+          ProgramColumnSpec(name: s_id, field_type: #sfInt64, nullable: false, span: sp),
+          ProgramColumnSpec(name: s_amt, field_type: #sfInt, nullable: false, span: sp),
+        ],
+        access_mode: #readWrite,
+        commit_mode: #generationWave,
+        drift_check: #enforced,
+        file_codec: #none,
+        uses_collision_discharge: false,
+        collision_handled: false,
+        span: sp,
+      );
+      match store_check_binding(binding, ty_arena_new(), it3) {
+        #err(ds) -> "bind_err:" ++ int_to_str(ds.len),
+        #ok((_, _, cb)) -> "ok:" ++ int_to_str(cb.schema.pk_indices.len),
+      }
+    },
+  }
+}
+
+/// Probes `store_check_migration` across a safe column-widening + nullable-addition upgrade (`v1 -> v2`).
+probe_store_migration(n_extra_cols: int) -> int {
+  it0 = interner_new();
+  (it1, s_tbl) = interner_intern(it0, "users");
+  (it2, s_id) = interner_intern(it1, "id");
+  sp = span_synthetic();
+  pk_col = StoreColumnSpec(
+    name: s_id,
+    field_type: #sfInt32,
+    nullable: false,
+    has_default: false,
+    primary_key: true,
+    unique: true,
+    span: sp,
+  );
+  pk_wide = pk_col with { field_type = #sfInt64 };
+  built = loop i {
+    initial .it = it2;
+    initial .cols: [StoreColumnSpec] = [pk_wide];
+    while i < n_extra_cols;
+    (it_n, cname) = interner_intern(it, "col_" ++ int_to_str(i));
+    it' = it_n;
+    cols' = cols.push(
+      StoreColumnSpec(
+        name: cname,
+        field_type: #sfUtf8String(#none),
+        nullable: true,
+        has_default: false,
+        primary_key: false,
+        unique: false,
+        span: sp,
+      ),
+    );
+  };
+  s1 = VersionedStoreSchema(
+    name: s_tbl,
+    kind: #storePostgres,
+    version: 1,
+    schema_artifact: "db/users_v1.sql",
+    columns: [pk_col],
+    unique_indexes: [],
+    commit_strength: #pcTransactional,
+    span: sp,
+  );
+  s2 = s1 with { version = 2, schema_artifact = "db/users_v2.sql", columns = built.cols };
+  empty_steps: [MigrationStep] = [];
+  plan = MigrationPlan(from_version: 1, to_version: 2, steps: empty_steps, mode: #strictLossless, span: sp);
+  match store_check_migration(s1, s2, plan, ty_arena_new(), built.it) {
+    #err(_) -> -1,
+    #ok(rep) -> rep.changes.len,
+  }
+}
+
+/// Probes `introspect` (`::shape`, `::values`, `::constraints` entailment, and non-subterm recursion).
+probe_introspect_all() -> Utf8String {
+  it = interner_new();
+  a0 = ty_arena_new();
+  r1 = arena_int_interval(a0, iv_from_i64(0, 3));
+  r2 = arena_int_interval(r1.arena, iv_from_i64(0, 10));
+  (a2, sh) = introspect_shape(r2.arena, it, r1.id, introspect_meta_empty());
+  sh_s = match sh { #shScalar(nm, _) -> nm, _ -> "other" };
+  (mc, ent) = introspect_constraints_entails(a2, r1.id, r2.id);
+  _ = match mc { #none -> 0, _ -> 1 };
+  ent_s = match ent { #evEntailed -> "entailed", #evRefuted -> "refuted", #evUnknown -> "unknown" };
+  vals_n = match introspect_values(a2, it, r1.id, 16, span_synthetic()) { #ok(vs) -> vs.len, #err(_) -> -1 };
+  tr = arena_tuple(a2, [r1.id, r1.id]);
+  def = IntrospectiveGenericDef(
+    name: "show_any",
+    has_explicit_signature: true,
+    signature_ty: tr.arena.any,
+    span: span_synthetic(),
+  );
+  empty_arms: [ArmCheckResult] = [];
+  inst = IntrospectiveInstantiation(
+    type_arg: r1.id,
+    call_site: span_synthetic(),
+    recursive_calls: [(tr.id, span_synthetic())],
+    arm_results: empty_arms,
+  );
+  (_, g_diags) = introspect_check_generic(tr.arena, it, def, inst);
+  reg = facet_registry_with_prelude();
+  cat_s = match introspect_classify_double_colon("shape", reg) {
+    #none -> "other",
+    #dcStaticStructure -> "struct",
+    _ -> "other",
+  };
+  uq = match unquote_string_lit("\"bit.popcount\"") { #none -> "", s -> s };
+  sh_s
+    ++ "|"
+    ++ ent_s
+    ++ "|"
+    ++ int_to_str(vals_n)
+    ++ "|"
+    ++ int_to_str(g_diags.len)
+    ++ "|"
+    ++ cat_s
+    ++ "|"
+    ++ uq
+}
+
+/// Entry point exercising store schema validation, migration, and introspection.
+main() -> int = probe_store_migration(4);

@@ -1,0 +1,207 @@
+//! Prelude-only scalar domain transfer refinement (`abs`, `min`, `max`, `bitOr`, `bitAnd`, `shr`, `shl`,
+//! `int`) strictly restricted to `sig.is_prelude`.
+//!
+//! Mirrors: crates/zed-check/src/prelude_refine.rs
+
+import check.ops_num.{extract_int_domain};
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.s5b_core.types_base.{FnSig, ResolvedCallArg};
+
+import domains.bound.{Bound};
+
+import domains.interval.{Interval, iv_abs, iv_closed, iv_max, iv_min, iv_singleton};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import types.arena_ctors.{arena_int_interval};
+
+import types.arena_node.{TypeId, arena_carriers};
+
+import types.atoms.{without_atoms};
+
+import types.carrier.{carrier_mask};
+
+/// Maximum right-hand shift bound refined by [shl_interval].
+max_shl_refine_bits() -> int = 62;
+
+/// Maximum base bit width refined by [shl_interval].
+max_shl_base_bits() -> int = 1024;
+
+/// Computes the exact binary bit length of a non-negative integer (`0` has bit length `0`).
+local nonneg_bit_len(n: int) -> int = if n <= 0 { 0 } else {
+  loop {
+    initial cur = n;
+    initial .bits = 0;
+    while cur > 0;
+    cur' = cur div 2;
+    bits' = bits + 1;
+  }.bits
+};
+
+/// Returns the finite upper bound of [iv] when [iv] is non-negative and bounded above.
+local nonneg_finite_upper(iv: Interval) -> int | #none = match iv {
+  #empty -> #none,
+  #range(lo, hi) -> match lo {
+    #finite(lv) -> if lv >= 0 { match hi { #finite(hv) -> hv, _ -> #none } } else { #none },
+    _ -> #none,
+  },
+};
+
+/// Sound two's-complement `bitAnd(a, b)` interval transfer.
+bitand_interval(a: Interval, b: Interval) -> Interval | #none {
+  exact = match a {
+    #range(la, ha) -> match b {
+      #range(lb, hb) -> match (la, ha, lb, hb) {
+        (#finite(vla), #finite(vha), #finite(vlb), #finite(vhb)) -> if vla == vha && vlb == vhb {
+          iv_singleton(bitAnd(vla, vlb))
+        } else { #none },
+        _ -> #none,
+      },
+      #empty -> #none,
+    },
+    #empty -> #none,
+  };
+  match exact {
+    #none -> {
+      hi_opt = match nonneg_finite_upper(a) {
+        #none -> nonneg_finite_upper(b),
+        ha -> match nonneg_finite_upper(b) { #none -> ha, hb -> min(ha, hb) },
+      };
+      match hi_opt { #none -> #none, hi -> iv_closed(#finite(v: 0), #finite(v: hi)) }
+    },
+    iv -> iv,
+  }
+}
+
+/// Sound non-negative `bitOr(a, b)` interval transfer.
+nonneg_bitor_interval(a: Interval, b: Interval) -> Interval | #none = match a {
+  #empty -> #none,
+  #range(la, ha) -> match b {
+    #empty -> #none,
+    #range(lb, hb) -> match (la, ha, lb, hb) {
+      (#finite(vla), #finite(vha), #finite(vlb), #finite(vhb)) -> if vla < 0 || vlb < 0 { #none } else {
+        bits = nonneg_bit_len(max(vha, vhb));
+        if bits <= 0 { iv_closed(#finite(v: max(vla, vlb)), #finite(v: 0)) } else if bits <= 62 {
+          mask = shl(1, bits) - 1;
+          iv_closed(#finite(v: max(vla, vlb)), #finite(v: mask))
+        } else { #none }
+      },
+      _ -> #none,
+    },
+  },
+};
+
+/// Evaluates `val >> shift` for non-negative integers safely across arbitrary shift widths.
+local shr_nonneg_int(val: int, shift: int) -> int {
+  bits = nonneg_bit_len(val);
+  if shift < 0 || shift >= bits { 0 } else { shr(val, shift) }
+}
+
+/// Monotone interval transfer for arithmetic right-shift `shr(a, s)` on non-negative operands.
+shr_interval(a: Interval, s: Interval) -> Interval | #none = match a {
+  #empty -> #none,
+  #range(la, ha) -> match s {
+    #empty -> #none,
+    #range(slo, shi) -> match (la, slo) {
+      (#finite(vla), #finite(vslo)) -> if vla < 0 || vslo < 0 { #none } else {
+        lo_opt = match shi { #finite(vshi) -> shr_nonneg_int(vla, vshi), #posInf -> 0, #negInf -> #none };
+        hi_opt: Bound | #none = match ha {
+          #finite(vha) -> #finite(v: shr_nonneg_int(vha, vslo)),
+          #posInf -> #posInf,
+          #negInf -> #none,
+        };
+        match lo_opt {
+          #none -> #none,
+          lo -> match hi_opt { #none -> #none, hi -> iv_closed(#finite(v: lo), hi) },
+        }
+      },
+      _ -> #none,
+    },
+  },
+};
+
+/// Monotone interval transfer for left-shift `shl(a, s)` on finite non-negative operands with `s <= 62`.
+shl_interval(a: Interval, s: Interval) -> Interval | #none = match a {
+  #empty -> #none,
+  #range(la, ha) -> match s {
+    #empty -> #none,
+    #range(slo, shi) -> match (la, ha, slo, shi) {
+      (#finite(vla), #finite(vha), #finite(vslo), #finite(vshi)) -> if vla < 0
+        || vslo < 0
+        || vshi < 0
+        || nonneg_bit_len(vha) > max_shl_base_bits()
+        || vshi > max_shl_refine_bits() { #none } else {
+        iv_closed(#finite(v: shl(vla, vslo)), #finite(v: shl(vha, vshi)))
+      },
+      _ -> #none,
+    },
+  },
+};
+
+/// Refines return intervals for standard prelude numeric/bitwise helpers (`abs`, `min`, `max`, `bitOr`,
+/// `bitAnd`, `shr`, `shl`, `int`). Strictly requires `sig.is_prelude`.
+refine_prelude_return(env: TypeEnv, it: StringInterner, sig: FnSig, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId,
+) {
+  if !sig.is_prelude { (env, sig.ret_ty) } else {
+    match interner_resolve(it, sig.name) {
+      #none -> (env, sig.ret_ty),
+      name -> if name == "int" && args.len == 1 {
+        a0 = args[0]
+          else #outOfBounds -> ResolvedCallArg(expr_id: 0, ty: env.arena.never, label: #none, span: sig.span);
+        c = arena_carriers(env.arena, a0.ty).bits;
+        non_atom = bitAnd(c, bitXor(262143, carrier_mask(#atom).bits));
+        if bitAnd(non_atom, bitXor(262143, carrier_mask(#int).bits)) == 0 {
+          r = without_atoms(env.arena, a0.ty);
+          (env with { arena = r.arena }, r.id)
+        } else if bitAnd(non_atom, bitXor(262143, carrier_mask(#rat).bits)) == 0 {
+          (env, env.arena.int_ty)
+        } else { (env, sig.ret_ty) }
+      } else if name == "abs" && args.len == 1 {
+        a0 = args[0]
+          else #outOfBounds -> ResolvedCallArg(expr_id: 0, ty: env.arena.never, label: #none, span: sig.span);
+        match extract_int_domain(env.arena, a0.ty) {
+          #none -> (env, sig.ret_ty),
+          d -> {
+            r = arena_int_interval(env.arena, iv_abs(d.interval));
+            (env with { arena = r.arena }, r.id)
+          },
+        }
+      } else if args.len == 2
+        && (name == "min"
+          || name == "max"
+          || name == "bitOr"
+          || name == "bitAnd"
+          || name == "shr"
+          || name == "shl") {
+        def_arg = ResolvedCallArg(expr_id: 0, ty: env.arena.never, label: #none, span: sig.span);
+        a0 = args[0] else #outOfBounds -> def_arg;
+        a1 = args[1] else #outOfBounds -> def_arg;
+        match extract_int_domain(env.arena, a0.ty) {
+          #none -> (env, sig.ret_ty),
+          da -> match extract_int_domain(env.arena, a1.ty) {
+            #none -> (env, sig.ret_ty),
+            db -> {
+              iv_opt: Interval | #none = if name == "min" { iv_min(da.interval, db.interval) } else if name
+                == "max" { iv_max(da.interval, db.interval) } else if name == "bitOr" {
+                nonneg_bitor_interval(da.interval, db.interval)
+              } else if name == "bitAnd" { bitand_interval(da.interval, db.interval) } else if name == "shr" {
+                shr_interval(da.interval, db.interval)
+              } else { shl_interval(da.interval, db.interval) };
+              match iv_opt {
+                #none -> (env, sig.ret_ty),
+                iv -> {
+                  r = arena_int_interval(env.arena, iv);
+                  (env with { arena = r.arena }, r.id)
+                },
+              }
+            },
+          },
+        }
+      } else { (env, sig.ret_ty) },
+    }
+  }
+}

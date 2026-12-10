@@ -1,0 +1,208 @@
+//! Bounded-depth disjunction union narrowing for `(BinOp::Or, true)`, `(BinOp::And, false)`, and
+//! `Expr::ParBool` disjunctions plus constant comparison narrowing.
+//!
+//! Mirrors: crates/zed-check/src/narrow_union.rs
+
+import check.lit.{eval_const_int};
+
+import check.narrow_core.{apply_narrowed_type};
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.s5b_core.env_tx.{env_begin_tx, env_mark_unreachable, env_rollback_tx};
+
+import check.tx.{tx_mark_narrowed_stack_len};
+
+import domains.constraint.{CmpOp};
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+/// Maximum recursion depth for disjunction union narrowing (`MAX_DISJ_DEPTH = 8`).
+max_disj_depth() -> int = 8;
+
+/// Sorts integer keys in ascending order via iterative insertion sort on small delta maps.
+local sort_int_keys(xs: [int]) -> [int] {
+  loop i {
+    initial .arr = xs;
+    while i < arr.len;
+    key = arr[i] else #outOfBounds -> 0;
+    st = loop {
+      initial .j = i;
+      initial .cur = arr;
+      while j > 0 && (cur[j - 1] else #outOfBounds -> 0) > key;
+      prev = cur[j - 1] else #outOfBounds -> 0;
+      cur' = if j >= 0 && j < cur.len { cur.set(j, prev) else #outOfBounds -> [] } else { cur };
+      j' = j - 1;
+    };
+    arr' = if st.j >= 0 && st.j < st.cur.len { st.cur.set(st.j, key) else #outOfBounds -> [] } else {
+      st.cur
+    };
+  }.arr
+}
+
+/// Merges per-branch narrowed variable deltas by unioning types present across every reachable branch.
+merge_reachable_deltas(env: TypeEnv, reachable: [Map(int, TypeId)]) -> TypeEnv {
+  if reachable.len == 0 { env_mark_unreachable(env) } else {
+    first = reachable[0] else #outOfBounds -> Map();
+    keys = sort_int_keys(first.keys());
+    if reachable.len == 1 {
+      loop i {
+        initial .e = env;
+        while i < keys.len;
+        k = keys[i] else #outOfBounds -> 0;
+        ty_opt = first.get(k) else #notFound -> #none;
+        has_ty = match ty_opt { #none -> false, _ -> true };
+        if has_ty {
+          ty = match ty_opt { #none -> e.arena.never, t -> t };
+          e' = apply_narrowed_type(e, DefId(raw: k), ty);
+        };
+      }.e
+    } else {
+      loop i {
+        initial .e = env;
+        while i < keys.len;
+        k = keys[i] else #outOfBounds -> 0;
+        col = loop j {
+          initial .tys: [TypeId] = [];
+          initial .all_ok = true;
+          while j < reachable.len && all_ok;
+          d = reachable[j] else #outOfBounds -> Map();
+          match d.get(k) {
+            #notFound -> {
+              all_ok' = false;
+            },
+            ty -> {
+              tys' = tys.push(ty);
+            },
+          };
+        };
+        if col.all_ok {
+          u = ty_union(e.arena, col.tys);
+          e' = apply_narrowed_type(e with { arena = u.arena }, DefId(raw: k), u.id);
+        };
+      }.e
+    }
+  }
+}
+
+/// Narrows a disjunction of branch conjunctions via transactional snapshots and unions surviving deltas.
+narrow_disj_branches(
+  env: TypeEnv,
+  branches: [[(ExprId, bool)]],
+  rem_depth: int[0..=8],
+  step_fn: (TypeEnv, ExprId, bool, int[0..=8]) -> TypeEnv,
+) -> TypeEnv {
+  if rem_depth == 0 || env.unreachable || branches.len == 0 { env } else {
+    base_narrowed = loop i {
+      initial .out: [(int, TypeId)] = [];
+      while i < env.narrowed_stack.len;
+      def = env.narrowed_stack[i] else #outOfBounds -> DefId(raw: 0);
+      ty_opt = env.narrowed.get(def.raw) else #notFound -> #none;
+      has_t = match ty_opt { #none -> false, _ -> true };
+      if has_t {
+        ty = match ty_opt { #none -> env.arena.never, t -> t };
+        out' = out.push((def.raw, ty));
+      };
+    }.out;
+    st = loop bi {
+      initial .e = env;
+      initial .reachable: [Map(int, TypeId)] = [];
+      while bi < branches.len;
+      conj: [(ExprId, bool)] = branches[bi] else #outOfBounds -> [];
+      (e0, mark) = env_begin_tx(e);
+      mark_len = tx_mark_narrowed_stack_len(mark);
+      e1 = loop ci {
+        initial .ec = e0;
+        while ci < conj.len && !ec.unreachable;
+        (eid, pol) = conj[ci] else #outOfBounds -> (-1, true);
+        ec' = step_fn(ec, eid, pol, rem_depth);
+      }.ec;
+      if !e1.unreachable {
+        d0 = loop {
+          initial k = mark_len;
+          initial .dm: Map(int, TypeId) = Map();
+          while k < e1.narrowed_stack.len;
+          def = e1.narrowed_stack[k] else #outOfBounds -> DefId(raw: 0);
+          ty_opt = e1.narrowed.get(def.raw) else #notFound -> #none;
+          has_t = match ty_opt { #none -> false, _ -> true };
+          if has_t {
+            ty = match ty_opt { #none -> e1.arena.never, t -> t };
+            dm' = dm.set(def.raw, ty);
+          };
+          k' = k + 1;
+        }.dm;
+        d1 = loop bk {
+          initial .dm = d0;
+          while bk < base_narrowed.len;
+          (def_raw, base_ty) = base_narrowed[bk] else #outOfBounds -> (0, e1.arena.never);
+          cur_opt = e1.narrowed.get(def_raw) else #notFound -> #none;
+          changed = match cur_opt { #none -> false, cty -> !type_id_eq(cty, base_ty) };
+          if changed {
+            cty = match cur_opt { #none -> e1.arena.never, t -> t };
+            dm' = dm.set(def_raw, cty);
+          };
+        }.dm;
+        reachable' = reachable.push(d1);
+      };
+      e' = env_rollback_tx(e1, mark);
+    };
+    merge_reachable_deltas(st.e, st.reachable)
+  }
+}
+
+/// Evaluates constant-vs-constant integer or boolean comparisons and marks contradictory branches dead.
+try_narrow_const_cmp(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  cmp: CmpOp,
+  lhs: ExprId,
+  rhs: ExprId,
+) -> (TypeEnv, bool) {
+  lc_opt = eval_const_int(ast, it, lhs);
+  rc_opt = eval_const_int(ast, it, rhs);
+  int_hit = match lc_opt {
+    #none -> #none,
+    lc -> match rc_opt {
+      #none -> #none,
+      rc -> match cmp {
+        #eq -> lc == rc,
+        #ne -> lc != rc,
+        #lt -> lc < rc,
+        #le -> lc <= rc,
+        #gt -> lc > rc,
+        #ge -> lc >= rc,
+      },
+    },
+  };
+  match int_hit {
+    #none -> match cmp {
+      #eq -> match arena_expr(ast, lhs) {
+        #bool(lb) -> match arena_expr(ast, rhs) {
+          #bool(rb) -> (if lb == rb then env else env_mark_unreachable(env), true),
+          _ -> (env, false),
+        },
+        _ -> (env, false),
+      },
+      #ne -> match arena_expr(ast, lhs) {
+        #bool(lb) -> match arena_expr(ast, rhs) {
+          #bool(rb) -> (if lb != rb then env else env_mark_unreachable(env), true),
+          _ -> (env, false),
+        },
+        _ -> (env, false),
+      },
+      _ -> (env, false),
+    },
+    holds -> (if holds then env else env_mark_unreachable(env), true),
+  }
+}

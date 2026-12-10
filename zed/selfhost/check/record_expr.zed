@@ -1,0 +1,300 @@
+//! Record literal checking, `.` / `?.` field projection with typo suggestions, and functional `with`-update
+//! expression checking (`R2-01`).
+//!
+//! Mirrors: crates/zed-check/src/record_expr.rs
+
+import check.record.{WithNode};
+
+import check.record_ctor.{build_with_tree};
+
+import check.repairs.{field_ident_span, suggest_field_typo_repairs};
+
+import check.s5b_core.diag_helpers.{e_duplicate_field, e_unknown_field};
+
+import check.s5b_core.env.{TypeEnv, env_push_diag};
+
+import check.s5b_core.env_tx.{env_set_expr_type};
+
+import check.s5b_core.types_base.{CheckMode};
+
+import diag.model.{diag_error, diag_with_repair};
+
+import diag.repair.{repair_single};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops as ast_ops;
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{RecordField, TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.print.{format_type};
+
+import types.record.{rec_closed, rec_guaranteed_fields, rec_project_field, rec_with_fields};
+
+/// Computes per-field top-down expected [CheckMode]s for a record display `{ f: e, ... }`.
+plan_record_field_modes(env: TypeEnv, fields: [ast_ops.RecordField], mode: CheckMode) -> (
+  TypeEnv,
+  [CheckMode],
+) = match mode {
+  #synth -> {
+    ms = loop i {
+      initial .out: [CheckMode] = [];
+      while i < fields.len;
+      out' = out.push(#synth);
+    }.out;
+    (env, ms)
+  },
+  #check(exp) -> {
+    pa = without_atoms(env.arena, exp);
+    st = loop i {
+      initial .ar = pa.arena;
+      initial .out: [CheckMode] = [];
+      while i < fields.len;
+      f = fields[i]
+        else #outOfBounds -> ast_ops.RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+      pr = rec_project_field(ar, pa.id, f.name.raw);
+      ar' = pr.arena;
+      m: CheckMode = match pr.ty { #none -> #synth, ft -> #check(ft) };
+      out' = out.push(m);
+    };
+    (env with { arena = st.ar }, st.out)
+  },
+};
+
+/// Finalizes a record display `{ f1: v1, ... }`, rejecting duplicate fields and building a closed record.
+finish_record_lit(
+  env: TypeEnv,
+  it: StringInterner,
+  id: ExprId,
+  field_meta: [(SymId, Span)],
+  val_tys: [TypeId],
+) -> (TypeEnv, TypeId) {
+  st = loop i {
+    initial .e = env;
+    initial .seen: Set(int) = Set();
+    initial .pairs: [RecordField] = [];
+    while i < field_meta.len;
+    (name, fspan) = field_meta[i] else #outOfBounds -> (SymId(raw: 0), span_synthetic());
+    fty = val_tys[i] else #outOfBounds -> e.arena.never;
+    if seen.contains(name.raw) {
+      fnm = interner_resolve_or_empty(it, name);
+      e' = env_push_diag(
+        e,
+        diag_error(e_duplicate_field(), fspan, "duplicate field `" ++ fnm ++ "` in record literal"),
+      );
+    } else {
+      seen' = seen.insert(name.raw);
+      pairs' = pairs.push(RecordField(name: name.raw, ty: fty));
+    };
+  };
+  rc = rec_closed(st.e.arena, st.pairs);
+  e1 = env_set_expr_type(st.e with { arena = rc.arena }, id, rc.id);
+  (e1, rc.id)
+}
+
+/// Checks a `.` or `?.` field projection given synthesized receiver type [recv_ty].
+finish_field_access(
+  env: TypeEnv,
+  it: StringInterner,
+  source: Utf8String | #none,
+  id: ExprId,
+  field: SymId,
+  safe: bool,
+  recv_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  ea = extract_atoms(env.arena, recv_ty);
+  pa = without_atoms(ea.arena, recv_ty);
+  pr = rec_project_field(pa.arena, pa.id, field.raw);
+  e0 = env with { arena = pr.arena };
+  match pr.ty {
+    #none -> {
+      gf = rec_guaranteed_fields(e0.arena, pa.id);
+      e1 = e0 with { arena = gf.arena };
+      empty_syms: [SymId] = [];
+      cands = match gf.fields {
+        #none -> empty_syms,
+        fs -> loop i {
+          initial .out: [SymId] = [];
+          while i < fs.len;
+          f = fs[i] else #outOfBounds -> RecordField(name: 0, ty: e1.arena.never);
+          out' = out.push(SymId(raw: f.name));
+        }.out,
+      };
+      fname = interner_resolve_or_empty(it, field);
+      ty_s = format_type(e1.arena, it, pa.id.raw);
+      rep_sp = field_ident_span(source, span, fname);
+      reps = suggest_field_typo_repairs(it, source, field, rep_sp, cands);
+      msg = if safe {
+        "type `" ++ ty_s ++ "` has no guaranteed field `" ++ fname ++ "` for `?.` projection"
+      } else { "type `" ++ ty_s ++ "` has no guaranteed field `" ++ fname ++ "`" };
+      d0 = diag_error(e_unknown_field(), span, msg);
+      d1 = loop ri {
+        initial .doc = d0;
+        while ri < reps.len;
+        r = reps[ri] else #outOfBounds -> repair_single(rep_sp, "", "");
+        doc' = diag_with_repair(doc, r);
+      }.doc;
+      e2 = env_push_diag(e1, d1);
+      fb = if type_id_eq(ea.id, e2.arena.never) then e2.arena.never else ea.id;
+      (env_set_expr_type(e2, id, fb), fb)
+    },
+    fty -> {
+      (e1, res) = if type_id_eq(ea.id, e0.arena.never) { (e0, fty) } else {
+        u = ty_union(e0.arena, [fty, ea.id]);
+        (e0 with { arena = u.arena }, u.id)
+      };
+      (env_set_expr_type(e1, id, res), res)
+    },
+  }
+}
+
+/// Applies one grouped `WithNode` level iteratively against base record type [cur_ty].
+local apply_with_level(
+  env: TypeEnv,
+  it: StringInterner,
+  source: Utf8String | #none,
+  cur_ty: TypeId,
+  children: [(SymId, WithNode)],
+  val_tys: [TypeId],
+) -> (TypeEnv, TypeId) {
+  st = loop i {
+    initial .e = env;
+    initial .updates: [RecordField] = [];
+    while i < children.len;
+    (seg, node) = children[i] else #outOfBounds -> (SymId(raw: 0), #wnLeaf(0, span_synthetic()));
+    pr = rec_project_field(e.arena, cur_ty, seg.raw);
+    e0 = e with { arena = pr.arena };
+    match pr.ty {
+      #none -> {
+        sp = match node { #wnLeaf(_, s) -> s, #wnBranch(_, s) -> s };
+        gf = rec_guaranteed_fields(e0.arena, cur_ty);
+        e1 = e0 with { arena = gf.arena };
+        empty_syms: [SymId] = [];
+        cands = match gf.fields {
+          #none -> empty_syms,
+          fs -> loop k {
+            initial .out: [SymId] = [];
+            while k < fs.len;
+            f = fs[k] else #outOfBounds -> RecordField(name: 0, ty: e1.arena.never);
+            out' = out.push(SymId(raw: f.name));
+          }.out,
+        };
+        fnm = interner_resolve_or_empty(it, seg);
+        ty_s = format_type(e1.arena, it, cur_ty.raw);
+        reps = suggest_field_typo_repairs(it, source, seg, sp, cands);
+        msg = "type `" ++ ty_s ++ "` has no field `" ++ fnm ++ "` to update";
+        d0 = diag_error(e_unknown_field(), sp, msg);
+        d1 = loop ri {
+          initial .doc = d0;
+          while ri < reps.len;
+          r = reps[ri] else #outOfBounds -> repair_single(sp, "", "");
+          doc' = diag_with_repair(doc, r);
+        }.doc;
+        e' = env_push_diag(e1, d1);
+      },
+      sub_ty -> match node {
+        #wnLeaf(vidx, _) -> {
+          vty = val_tys[vidx] else #outOfBounds -> e0.arena.never;
+          e' = e0;
+          updates' = updates.push(RecordField(name: seg.raw, ty: vty));
+        },
+        #wnBranch(sub_kids, _) -> {
+          (e1, next_sub) = apply_with_branch_iter(e0, it, source, sub_ty, sub_kids, val_tys);
+          e' = e1;
+          updates' = updates.push(RecordField(name: seg.raw, ty: next_sub));
+        },
+      },
+    };
+  };
+  if st.updates.len == 0 { (st.e, cur_ty) } else {
+    rw = rec_with_fields(st.e.arena, cur_ty, st.updates);
+    e_fin = st.e with { arena = rw.arena };
+    (e_fin, match rw.ty { #none -> cur_ty, nt -> nt })
+  }
+}
+
+/// Depth-bounded helper for nested `with` paths (`a.b.c = v`, up to 16 levels).
+local apply_with_branch_iter(
+  env: TypeEnv,
+  it: StringInterner,
+  source: Utf8String | #none,
+  base_ty: TypeId,
+  children: [(SymId, WithNode)],
+  val_tys: [TypeId],
+) -> (TypeEnv, TypeId) {
+  st = loop i {
+    initial .e = env;
+    initial .updates: [RecordField] = [];
+    while i < children.len;
+    (seg, node) = children[i] else #outOfBounds -> (SymId(raw: 0), #wnLeaf(0, span_synthetic()));
+    pr = rec_project_field(e.arena, base_ty, seg.raw);
+    e0 = e with { arena = pr.arena };
+    match pr.ty {
+      #none -> {
+        sp = match node { #wnLeaf(_, s) -> s, #wnBranch(_, s) -> s };
+        fnm = interner_resolve_or_empty(it, seg);
+        ty_s = format_type(e0.arena, it, base_ty.raw);
+        d = diag_error(e_unknown_field(), sp, "type `" ++ ty_s ++ "` has no nested field `" ++ fnm ++ "`");
+        e' = env_push_diag(e0, d);
+      },
+      _ -> match node {
+        #wnLeaf(vidx, _) -> {
+          vty = val_tys[vidx] else #outOfBounds -> e0.arena.never;
+          e' = e0;
+          updates' = updates.push(RecordField(name: seg.raw, ty: vty));
+        },
+        #wnBranch(_, _) -> {
+          e' = e0;
+        },
+      },
+    };
+  };
+  if st.updates.len == 0 { (st.e, base_ty) } else {
+    rw = rec_with_fields(st.e.arena, base_ty, st.updates);
+    e_fin = st.e with { arena = rw.arena };
+    (e_fin, match rw.ty { #none -> base_ty, nt -> nt })
+  }
+}
+
+/// Checks functional update `base with { p1 = v1, ... }` given `base_ty` and synthesized `val_tys`.
+finish_with_expr(
+  env: TypeEnv,
+  it: StringInterner,
+  source: Utf8String | #none,
+  id: ExprId,
+  base_ty: TypeId,
+  updates: [ast_ops.FieldUpdate],
+  val_tys: [TypeId],
+) -> (TypeEnv, TypeId) {
+  ea = extract_atoms(env.arena, base_ty);
+  pa = without_atoms(ea.arena, base_ty);
+  e0 = env with { arena = pa.arena };
+  match build_with_tree(updates, it) {
+    #err(errs) -> {
+      e1 = loop i {
+        initial .e = e0;
+        while i < errs.len;
+        (sp, msg) = errs[i] else #outOfBounds -> (span_synthetic(), "invalid with update");
+        e' = env_push_diag(e, diag_error(e_duplicate_field(), sp, msg));
+      }.e;
+      (env_set_expr_type(e1, id, base_ty), base_ty)
+    },
+    #ok(tree) -> {
+      (e1, updated_pure) = apply_with_level(e0, it, source, pa.id, tree, val_tys);
+      (e2, res) = if type_id_eq(ea.id, e1.arena.never) { (e1, updated_pure) } else {
+        u = ty_union(e1.arena, [updated_pure, ea.id]);
+        (e1 with { arena = u.arena }, u.id)
+      };
+      (env_set_expr_type(e2, id, res), res)
+    },
+  }
+}

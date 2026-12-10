@@ -1,0 +1,266 @@
+//! Column, primary-key, nullability, and unique-index evolution checks for `check.store_schema.migration`
+//! (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/store_schema/migration_checks.rs
+
+import check.store_schema.migration_plan.{IndexedPlan};
+
+import check.store_schema.types.{
+  MigrationChange,
+  StoreColumnSpec,
+  UniqueIndexSpec,
+  ValidatedStoreSchema,
+  dummy_store_col,
+  e_store_migration_breaking,
+  e_store_migration_lossy,
+  store_field_is_subtype,
+  sym_name,
+  validated_schema_column,
+};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{span_synthetic};
+
+import types.arena_node.{TypeArena};
+
+/// Verifies primary-key stability or explicit `RebuildPrimaryKey` transform.
+check_primary_key_evolution(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  indexed: IndexedPlan,
+  it: StringInterner,
+  diags: [DiagDoc],
+) -> [DiagDoc] {
+  same_pk = if from.pk_indices.len != to.pk_indices.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < from.pk_indices.len && ok;
+      fc = from.raw.columns[from.pk_indices[i] else #outOfBounds -> 0] else #outOfBounds -> dummy_store_col();
+      tc = to.raw.columns[to.pk_indices[i] else #outOfBounds -> 0] else #outOfBounds -> dummy_store_col();
+      if fc.name.raw != tc.name.raw {
+        ok' = false;
+      };
+    }.ok
+  };
+  if same_pk { diags } else {
+    match indexed.pk_rebuild {
+      #none -> diags.push(
+        diag_error(
+          e_store_migration_breaking(),
+          to.raw.span,
+          "primary key columns of `"
+            ++ sym_name(it, to.raw.name)
+            ++ "` changed without explicit RebuildPrimaryKey",
+        ),
+      ),
+      _ -> diags.push(
+        diag_error(
+          e_store_migration_breaking(),
+          to.raw.span,
+          "primary-key rebuild is not supported by runtime migration runner",
+        ),
+      ),
+    }
+  }
+}
+
+/// Checks type compatibility (`fcol <: tcol`) between preserved or renamed columns.
+local check_col_type_compat(
+  fcol: StoreColumnSpec,
+  tcol: StoreColumnSpec,
+  arena: TypeArena,
+  it: StringInterner,
+  changes: [MigrationChange],
+  diags: [DiagDoc],
+) -> ([MigrationChange], [DiagDoc]) {
+  if store_field_is_subtype(fcol.field_type, tcol.field_type, arena) {
+    same = store_field_is_subtype(tcol.field_type, fcol.field_type, arena);
+    if same { (changes, diags) } else {
+      (changes.push(MigrationChange(kind: #mcColumnWidened, subject: tcol.name, lossless: true)), diags)
+    }
+  } else {
+    d = diag_error(
+      e_store_migration_breaking(),
+      tcol.span,
+      "column `" ++ sym_name(it, tcol.name) ++ "` narrowed or changed type without ConvertType",
+    );
+    (changes, diags.push(d))
+  }
+}
+
+/// Checks nullability tightening/widening and single-column unique constraint introduction.
+local check_null_and_unique(
+  fcol: StoreColumnSpec,
+  tcol: StoreColumnSpec,
+  indexed: IndexedPlan,
+  it: StringInterner,
+  changes: [MigrationChange],
+  diags: [DiagDoc],
+) -> ([MigrationChange], [DiagDoc]) {
+  (c1, d1): ([MigrationChange], [DiagDoc]) = if fcol.nullable && !tcol.nullable {
+    if indexed.coalesce_by_col.contains(tcol.name.raw) {
+      ch = MigrationChange(kind: #mcColumnNullsCoalesced, subject: tcol.name, lossless: true);
+      (changes.push(ch), diags)
+    } else {
+      d = diag_error(
+        e_store_migration_breaking(),
+        tcol.span,
+        "column `" ++ sym_name(it, tcol.name) ++ "` tightened NULL -> NOT NULL without CoalesceNull",
+      );
+      (changes, diags.push(d))
+    }
+  } else if !fcol.nullable && tcol.nullable {
+    ch = MigrationChange(kind: #mcColumnNullabilityWidened, subject: tcol.name, lossless: true);
+    (changes.push(ch), diags)
+  } else { (changes, diags) };
+  if !fcol.unique && tcol.unique {
+    if indexed.dedup_by_idx.contains(tcol.name.raw) {
+      (c1.push(MigrationChange(kind: #mcUniqueConstraintAdded, subject: tcol.name, lossless: true)), d1)
+    } else {
+      d = diag_error(
+        e_store_migration_breaking(),
+        tcol.span,
+        "new unique constraint on `" ++ sym_name(it, tcol.name) ++ "` requires DeduplicateUnique",
+      );
+      (c1, d1.push(d))
+    }
+  } else if fcol.unique && !tcol.unique {
+    (c1.push(MigrationChange(kind: #mcUniqueConstraintDropped, subject: tcol.name, lossless: true)), d1)
+  } else { (c1, d1) }
+}
+
+/// Verifies dropped source columns carry an explicit `DropWithTransform` step.
+local check_dropped_columns(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  indexed: IndexedPlan,
+  it: StringInterner,
+  changes: [MigrationChange],
+  diags: [DiagDoc],
+) -> ([MigrationChange], [DiagDoc]) {
+  st = loop i {
+    initial .cs = changes;
+    initial .ds = diags;
+    while i < from.raw.columns.len;
+    fcol = from.raw.columns[i] else #outOfBounds -> dummy_store_col();
+    still_there = match validated_schema_column(to, fcol.name) { #none -> false, _ -> true };
+    if !still_there
+      && !indexed.rename_by_from.contains(fcol.name.raw)
+      && !indexed.convert_by_from.contains(fcol.name.raw) {
+      match indexed.drop_by_from.get(fcol.name.raw) {
+        #notFound -> {
+          ds' = ds.push(
+            diag_error(
+              e_store_migration_lossy(),
+              to.raw.span,
+              "column `" ++ sym_name(it, fcol.name) ++ "` dropped without DropWithTransform",
+            ),
+          );
+        },
+        (_, lossless, _) -> {
+          cs' = cs.push(MigrationChange(kind: #mcColumnDroppedWithTransform, subject: fcol.name, lossless:));
+        },
+      };
+    };
+  };
+  (st.cs, st.ds)
+}
+
+/// Checks column additions, renames, conversions, nullability, and drops between [from] and [to].
+check_column_evolution(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  indexed: IndexedPlan,
+  arena: TypeArena,
+  it: StringInterner,
+  changes0: [MigrationChange],
+  diags0: [DiagDoc],
+) -> ([MigrationChange], [DiagDoc]) {
+  (c0, d0) = check_dropped_columns(from, to, indexed, it, changes0, diags0);
+  st = loop i {
+    initial .cs = c0;
+    initial .ds = d0;
+    while i < to.raw.columns.len;
+    tcol = to.raw.columns[i] else #outOfBounds -> dummy_store_col();
+    (c1, d1) = match indexed.convert_by_to.get(tcol.name.raw) {
+      #notFound -> match indexed.rename_by_to.get(tcol.name.raw) {
+        #notFound -> match validated_schema_column(from, tcol.name) {
+          #none -> if tcol.nullable || tcol.has_default {
+            (cs.push(MigrationChange(kind: #mcColumnAddedSafe, subject: tcol.name, lossless: true)), ds)
+          } else if indexed.backfill_by_to.contains(tcol.name.raw) {
+            (cs.push(MigrationChange(kind: #mcColumnAddedBackfilled, subject: tcol.name, lossless: true)), ds)
+          } else {
+            msg = "required column `" ++ sym_name(it, tcol.name) ++ "` added without BackfillRequired";
+            (cs, ds.push(diag_error(e_store_migration_breaking(), tcol.span, msg)))
+          },
+          fcol -> {
+            (ca, da) = check_col_type_compat(fcol, tcol, arena, it, cs, ds);
+            check_null_and_unique(fcol, tcol, indexed, it, ca, da)
+          },
+        },
+        (src_sym, _) -> match validated_schema_column(from, src_sym) {
+          #none -> (cs, ds),
+          fcol -> {
+            ca = cs.push(MigrationChange(kind: #mcColumnRenamed, subject: tcol.name, lossless: true));
+            (cb, da) = check_col_type_compat(fcol, tcol, arena, it, ca, ds);
+            check_null_and_unique(fcol, tcol, indexed, it, cb, da)
+          },
+        },
+      },
+      (src_sym, lossless, _) -> match validated_schema_column(from, src_sym) {
+        #none -> (cs, ds),
+        fcol -> {
+          ca = cs.push(MigrationChange(kind: #mcColumnConverted, subject: tcol.name, lossless:));
+          check_null_and_unique(fcol, tcol, indexed, it, ca, ds)
+        },
+      },
+    };
+    cs' = c1;
+    ds' = d1;
+  };
+  (st.cs, st.ds)
+}
+
+/// Checks added and dropped composite unique indexes between [from] and [to].
+check_unique_index_evolution(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  indexed: IndexedPlan,
+  it: StringInterner,
+  changes0: [MigrationChange],
+  diags0: [DiagDoc],
+) -> ([MigrationChange], [DiagDoc]) {
+  s1 = loop i {
+    initial .cs = changes0;
+    initial .ds = diags0;
+    while i < to.raw.unique_indexes.len;
+    tix = to.raw.unique_indexes[i]
+      else #outOfBounds -> UniqueIndexSpec(name: SymId(raw: 0), columns: [], span: span_synthetic());
+    if !from.idx_index.contains(tix.name.raw) {
+      if indexed.dedup_by_idx.contains(tix.name.raw) {
+        cs' = cs.push(MigrationChange(kind: #mcUniqueConstraintAdded, subject: tix.name, lossless: true));
+      } else {
+        ds' = ds.push(
+          diag_error(
+            e_store_migration_breaking(),
+            tix.span,
+            "new unique index `" ++ sym_name(it, tix.name) ++ "` requires DeduplicateUnique",
+          ),
+        );
+      };
+    };
+  };
+  s2 = loop i {
+    initial .cs = s1.cs;
+    while i < from.raw.unique_indexes.len;
+    fix = from.raw.unique_indexes[i]
+      else #outOfBounds -> UniqueIndexSpec(name: SymId(raw: 0), columns: [], span: span_synthetic());
+    if !to.idx_index.contains(fix.name.raw) {
+      cs' = cs.push(MigrationChange(kind: #mcUniqueConstraintDropped, subject: fix.name, lossless: true));
+    };
+  };
+  (s2.cs, s1.ds)
+}

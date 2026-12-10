@@ -1,0 +1,404 @@
+//! Record and struct field-ordering and identity validation helpers for `check.match_sound`.
+//!
+//! Mirrors: crates/zed-check/src/match_sound_rec.rs
+
+import check.match_pat.{LoweredArmPat};
+
+import check.s5b_core.diag_helpers.{e_undiscriminated_pat};
+
+import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
+
+import check.s5b_core.types_base.{PatGuardPlan};
+
+import diag.model.{diag_error, diag_with_note};
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_pat, arena_pat_span};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_carriers, type_id_eq};
+
+import types.carrier.{carrier_mask};
+
+import types.print.{format_type};
+
+import types.record.{rec_guaranteed_fields, rec_open};
+
+import types.union.{narrow_union_type};
+
+import types.union.pat.{PatArena, pat_get, pat_types};
+
+import types.union.tracker_state.{MatchTracker};
+
+import types.union_project.{project_record_field};
+
+/// Returns `true` when [pid] is an active (non-wildcard, non-name) sub-pattern.
+is_active_subpat(ast: AstArena, pid: PatId) -> bool = match arena_pat(ast, pid) {
+  #wild -> false,
+  #name(_) -> false,
+  #error -> false,
+  #none -> false,
+  _ -> true,
+};
+
+/// Returns `true` when [pid] is a scalar/bare-atom discriminating leaf tested first.
+local is_discriminating_leaf(ast: AstArena, pid: PatId) -> bool = match arena_pat(ast, pid) {
+  #bool(_) -> true,
+  #int(_) -> true,
+  #rat(_) -> true,
+  #float(_) -> true,
+  #string(_) -> true,
+  #atom(pa) -> pa.fields.len == 0 && pa.ordered.len == 0,
+  _ -> false,
+};
+
+/// Emits an `E_UNDISCRIMINATED_PAT` diagnostic and marks `pat_guard_plans[pid]` refused.
+refuse_pat(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  pid: PatId,
+  reason: Utf8String,
+  cur_ty: TypeId,
+) -> TypeEnv {
+  sp = match arena_pat_span(ast, pid) { #none -> span_synthetic(), s -> s };
+  ty_str = format_type(env.arena, it, cur_ty.raw);
+  doc = diag_with_note(
+    diag_error(e_undiscriminated_pat(), sp, reason),
+    "Remaining scrutinee type at this pattern: `" ++ ty_str ++ "`.",
+  );
+  refused = PatGuardPlan(guard_not_atom: false, active_field_order: [], undiscriminated: true);
+  env_push_diag(env with { pat_guard_plans = env.pat_guard_plans.set(pid, refused) }, doc)
+}
+
+/// Extracts the lowered `struct_ty` stored on a `#record` [PatNode], if any.
+lowered_record_struct_ty(pats: PatArena, lowered: LoweredArmPat, pid: PatId) -> TypeId | #none {
+  match lowered.ast_to_pat.get(pid) {
+    #notFound -> #none,
+    idx -> match pat_get(pats, idx) {
+      #record((has_s, s_raw, _)) -> if has_s then TypeId(raw: s_raw) else #none,
+      _ -> #none,
+    },
+  }
+}
+
+/// Returns `true` when [field_name] is statically guaranteed present on every variant of [ty].
+local field_guaranteed(arena: TypeArena, ty: TypeId, field_name: int) -> (TypeArena, bool) {
+  out = rec_guaranteed_fields(arena, ty);
+  has = match out.fields {
+    #none -> false,
+    fs -> loop i {
+      initial .found = false;
+      while i < fs.len && !found;
+      f = fs[i] else #outOfBounds -> RecordField(name: -1, ty: out.arena.never);
+      if f.name == field_name {
+        found' = true;
+      };
+    }.found,
+  };
+  (out.arena, has)
+}
+
+/// Finds a bare atom discriminant field `(field_idx, tag_raw)` matching [disc_field].
+local find_bare_disc_field(ast: AstArena, fields: [PatField], disc_field: int) -> (int, int) | #none {
+  loop i {
+    initial .hit: (int, int) | #none = #none;
+    while i < fields.len && match hit { #none -> true, _ -> false };
+    f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+    if f.name.raw == disc_field {
+      found_tag = match f.pat {
+        #none -> #none,
+        sub -> match arena_pat(ast, sub) {
+          #atom(pa) -> if pa.fields.len == 0 && pa.ordered.len == 0 then pa.name.raw else #none,
+          _ -> #none,
+        },
+      };
+      is_tag = match found_tag { #none -> false, _ -> true };
+      if is_tag {
+        t = match found_tag { #none -> 0, x -> x };
+        hit' = (i, t);
+      };
+    };
+  }.hit
+}
+
+/// Runs one pass (`want_leaf == true` for discriminating leaves, `false` for nested patterns).
+local narrow_record_pass(
+  env: TypeEnv,
+  ast: AstArena,
+  pats: PatArena,
+  lowered: LoweredArmPat,
+  fields: [PatField],
+  init_cur: TypeId,
+  init_tested: [bool],
+  init_ordered: [int],
+  init_work: [(PatId, TypeId)],
+  want_leaf: bool,
+) -> (TypeEnv, TypeId, [bool], [int], [(PatId, TypeId)], bool) {
+  inner = loop idx {
+    initial .ei = env;
+    initial .ci = init_cur;
+    initial .ti = init_tested;
+    initial .oi = init_ordered;
+    initial .wi = init_work;
+    initial .pi = false;
+    while idx < fields.len;
+    already = ti[idx] else #outOfBounds -> true;
+    if !already {
+      f = fields[idx] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+      has_sub = match f.pat { #none -> false, _ -> true };
+      if has_sub {
+        sub = match f.pat { #none -> -1, s -> s };
+        if is_active_subpat(ast, sub) && is_discriminating_leaf(ast, sub) == want_leaf {
+          (ar1, guar) = field_guaranteed(ei.arena, ci, f.name.raw);
+          if guar {
+            pf = project_record_field(ar1, ci.raw, f.name.raw);
+            wi' = wi.push((sub, TypeId(raw: pf.id)));
+            (ar2, next_c) = match lowered.ast_to_pat.get(sub) {
+              #notFound -> (pf.arena, ci),
+              sub_idx -> {
+                pt = pat_types(pats, pf.arena, sub_idx);
+                filt = rec_open(pt.arena, [RecordField(name: f.name.raw, ty: TypeId(raw: pt.accept))]);
+                match narrow_union_type(filt.arena, ci.raw, filt.id.raw) {
+                  #refusal(_) -> (filt.arena, ci),
+                  nr -> (nr.arena, TypeId(raw: nr.id)),
+                }
+              },
+            };
+            ei' = ei with { arena = ar2 };
+            ci' = next_c;
+            ti' = set_bool(ti, idx, true);
+            oi' = oi.push(idx);
+            pi' = true;
+          } else {
+            ei' = ei with { arena = ar1 };
+          };
+        };
+      };
+    };
+  };
+  (inner.ei, inner.ci, inner.ti, inner.oi, inner.wi, inner.pi)
+}
+
+/// Fixed-point field narrowing loop computing sound dependency order of guaranteed active fields.
+local narrow_record_fields_iter(
+  env: TypeEnv,
+  ast: AstArena,
+  pats: PatArena,
+  lowered: LoweredArmPat,
+  fields: [PatField],
+  init_cur: TypeId,
+  seed_disc_idx: int | #none,
+  init_ordered: [int],
+  init_work: [(PatId, TypeId)],
+) -> (TypeEnv, TypeId, [int], [(PatId, TypeId)]) {
+  t0 = fill_bools(fields.len, false);
+  t1 = match seed_disc_idx { #none -> t0, d -> set_bool(t0, d, true) };
+  st = loop {
+    initial .e = env;
+    initial .cur = init_cur;
+    initial .tested = t1;
+    initial .ordered = init_ordered;
+    initial .work = init_work;
+    initial .go = true;
+    while go;
+    (e1, c1, tm1, o1, w1, p1) = narrow_record_pass(
+      e,
+      ast,
+      pats,
+      lowered,
+      fields,
+      cur,
+      tested,
+      ordered,
+      work,
+      true,
+    );
+    (e2, c2, tm2, o2, w2, p2) = narrow_record_pass(e1, ast, pats, lowered, fields, c1, tm1, o1, w1, false);
+    e' = e2;
+    cur' = c2;
+    tested' = tm2;
+    ordered' = o2;
+    work' = w2;
+    go' = p1 || p2;
+  };
+  (st.e, st.cur, st.ordered, st.work)
+}
+
+/// Verifies every pattern field is guaranteed present after ordered narrowing and validates struct identity.
+local verify_record_fields_and_struct(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  pid: PatId,
+  fields: [PatField],
+  has_struct: bool,
+  struct_ty: TypeId,
+  cur: TypeId,
+  guard_not_atom: bool,
+  ordered: [int],
+) -> TypeEnv {
+  chk = loop i {
+    initial .e = env;
+    initial .ok = true;
+    while i < fields.len && ok;
+    f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+    (ar1, guar) = field_guaranteed(e.arena, cur, f.name.raw);
+    e1 = e with { arena = ar1 };
+    if !guar {
+      msg = "record/struct pattern projects field not guaranteed on all variants";
+      e' = refuse_pat(e1, ast, it, pid, msg, cur);
+      ok' = false;
+    } else {
+      e' = e1;
+    };
+  };
+  if !chk.ok { chk.e } else {
+    struct_bad = if has_struct then !env_is_subtype(chk.e, cur, struct_ty) else false;
+    if struct_bad {
+      msg = "struct constructor pattern cannot be distinguished from other records";
+      refuse_pat(chk.e, ast, it, pid, msg, cur)
+    } else if guard_not_atom || ordered.len > 0 {
+      plan = PatGuardPlan(guard_not_atom:, active_field_order: ordered, undiscriminated: false);
+      chk.e with { pat_guard_plans = chk.e.pat_guard_plans.set(pid, plan) }
+    } else { chk.e }
+  }
+}
+
+/// Fast-path `O(fields)` record validation when [tracker] is in discriminated record mode.
+try_fast_record_arm(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  tracker: MatchTracker,
+  pats: PatArena,
+  lowered: LoweredArmPat,
+  arm_pat: PatId,
+  work: [(PatId, TypeId)],
+) -> (TypeEnv, [(PatId, TypeId)], bool) = match tracker.mode {
+  #fastDiscrimRecords((disc_field, variants)) -> match arena_pat(ast, arm_pat) {
+    #wild -> (env, work, true),
+    #name(_) -> (env, work, true),
+    #record(fs) -> fast_record_fields(env, ast, it, disc_field, variants, pats, lowered, arm_pat, fs, work),
+    #ctor(pc) -> fast_record_fields(
+      env,
+      ast,
+      it,
+      disc_field,
+      variants,
+      pats,
+      lowered,
+      arm_pat,
+      pc.fields,
+      work,
+    ),
+    _ -> (env, work, false),
+  },
+  _ -> (env, work, false),
+};
+
+/// Shared fast-path body for discriminated `#record` and `#ctor` arms.
+local fast_record_fields(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  disc_field: int,
+  variants: Map(int, int),
+  pats: PatArena,
+  lowered: LoweredArmPat,
+  arm_pat: PatId,
+  fields: [PatField],
+  work: [(PatId, TypeId)],
+) -> (TypeEnv, [(PatId, TypeId)], bool) = match find_bare_disc_field(ast, fields, disc_field) {
+  #none -> {
+    ks = variants.keys();
+    if ks.len == 1 {
+      k0 = ks[0] else #outOfBounds -> 0;
+      match variants.get(k0) {
+        #notFound -> (env, work, false),
+        only_raw -> (env, work.push((arm_pat, TypeId(raw: only_raw))), true),
+      }
+    } else { (env, work, false) }
+  },
+  (disc_idx, tag) -> match variants.get(tag) {
+    #notFound -> (env, work, true),
+    v_raw -> {
+      sty = lowered_record_struct_ty(pats, lowered, arm_pat);
+      (e1, cur, ord, w1) = narrow_record_fields_iter(
+        env,
+        ast,
+        pats,
+        lowered,
+        fields,
+        TypeId(raw: v_raw),
+        disc_idx,
+        [disc_idx],
+        work,
+      );
+      (has_s, sty_v) = match sty { #none -> (false, e1.arena.never), s -> (true, s) };
+      e2 = verify_record_fields_and_struct(e1, ast, it, arm_pat, fields, has_s, sty_v, cur, false, ord);
+      (e2, w1, true)
+    },
+  },
+};
+
+/// Validates a `Pat::Record`, `Pat::Ctor`, or named-field `Pat::Atom` against [cur_ty].
+check_record_node(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  pats: PatArena,
+  lowered: LoweredArmPat,
+  pid: PatId,
+  fields: [PatField],
+  has_struct: bool,
+  struct_ty: TypeId,
+  cur_ty: TypeId,
+  work: [(PatId, TypeId)],
+) -> (TypeEnv, [(PatId, TypeId)]) {
+  (e0, rec_ty) = match narrow_union_type(env.arena, cur_ty.raw, env.arena.any_struct.raw) {
+    #refusal(_) -> (env, env.arena.never),
+    nr -> (env with { arena = nr.arena }, TypeId(raw: nr.id)),
+  };
+  if type_id_eq(rec_ty, e0.arena.never) { (e0, work) } else {
+    c = arena_carriers(e0.arena, cur_ty).bits;
+    allowed = bitOr(carrier_mask(#struct).bits, carrier_mask(#atom).bits);
+    if bitAnd(c, bitXor(262143, allowed)) != 0 {
+      (
+        refuse_pat(
+          e0,
+          ast,
+          it,
+          pid,
+          "record/struct pattern cannot be distinguished from non-record non-atom values",
+          cur_ty,
+        ),
+        work,
+      )
+    } else {
+      guard_not_atom = bitAnd(c, carrier_mask(#atom).bits) != 0;
+      (e1, cur, ord, w1) = narrow_record_fields_iter(e0, ast, pats, lowered, fields, rec_ty, #none, [], work);
+      e2 = verify_record_fields_and_struct(
+        e1,
+        ast,
+        it,
+        pid,
+        fields,
+        has_struct,
+        struct_ty,
+        cur,
+        guard_not_atom,
+        ord,
+      );
+      (e2, w1)
+    }
+  }
+}

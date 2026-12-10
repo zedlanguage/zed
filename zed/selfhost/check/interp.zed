@@ -1,0 +1,124 @@
+//! Type checking and per-hole `Utf8String(...)` conversion planning for interpolated string literals
+//! (`design/02-01 §6.4`).
+//!
+//! Mirrors: crates/zed-check/src/interp.rs
+
+import check.s5b_core.diag_helpers.{merge_operand_atoms, push_constrained_diag, type_mismatch_diag};
+
+import check.s5b_core.env.{TypeEnv, env_is_subtype};
+
+import check.s5b_core.env_tx.{env_set_expr_type};
+
+import check.s5b_core.types_base.{InterpHoleKind, InterpHolePlan};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr_span};
+
+import syntax.ast.expr_ops.{StringPart};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Extracts all hole [ExprId]s in source order from interpolated [parts].
+collect_interp_holes(parts: [StringPart]) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [];
+  while i < parts.len;
+  p = parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
+  is_hole = match p { #hole(_) -> true, #literal(_) -> false };
+  if is_hole {
+    h = match p { #hole(eid) -> eid, #literal(_) -> -1 };
+    out' = out.push(h);
+  };
+}.out;
+
+/// Classifies a single pure interpolation hole type [pure_ty] into [InterpHoleKind].
+classify_interp_hole(env: TypeEnv, pure_ty: TypeId) -> InterpHoleKind = if env_is_subtype(
+  env,
+  pure_ty,
+  env.arena.str_ty,
+) { #ihStr } else if env_is_subtype(env, pure_ty, env.arena.int_ty) { #ihInt } else if env_is_subtype(
+  env,
+  pure_ty,
+  env.arena.bool_ty,
+) { #ihBool } else if env_is_subtype(env, pure_ty, env.arena.rat_ty) { #ihRat } else {
+  match arena_get(env.arena, pure_ty) {
+    #float(_) -> #ihFloat,
+    #atom(_) -> #ihAtom,
+    #atomPayload(_, _) -> #ihAtom,
+    _ -> #ihShow,
+  }
+};
+
+/// Checks all `${expr}` holes of an interpolated string literal and plans atom bubbling.
+finish_string_interp(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  id: ExprId,
+  holes: [ExprId],
+  hole_tys: [TypeId],
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  st = loop i {
+    initial .e = env;
+    initial .plans: [InterpHolePlan] = [];
+    initial .bubs: [TypeId] = [];
+    initial .saw_never = false;
+    while i < holes.len;
+    hid = holes[i] else #outOfBounds -> -1;
+    hty = hole_tys[i] else #outOfBounds -> e.arena.never;
+    hsp = match arena_expr_span(ast, hid) { #none -> span, sp -> sp };
+    if type_id_eq(hty, e.arena.never) {
+      saw_never' = true;
+      plans' = plans.push(InterpHolePlan(expr_id: hid, ty: e.arena.never, kind: #ihStr, span: hsp));
+    } else {
+      ea = extract_atoms(e.arena, hty);
+      pa = without_atoms(ea.arena, hty);
+      e0 = e with { arena = pa.arena };
+      if !type_id_eq(ea.id, e0.arena.never) {
+        bubs' = bubs.push(ea.id);
+      };
+      if type_id_eq(pa.id, e0.arena.never) {
+        saw_never' = true;
+        e' = e0;
+        plans' = plans.push(InterpHolePlan(expr_id: hid, ty: ea.id, kind: #ihAtom, span: hsp));
+      } else {
+        kind = classify_interp_hole(e0, pa.id);
+        bad_fn = match arena_get(e0.arena, pa.id) { #fnTy(_, _) -> true, _ -> false };
+        e1 = if bad_fn {
+          d = type_mismatch_diag(
+            e0.arena,
+            it,
+            hsp,
+            e0.arena.str_ty,
+            pa.id,
+            "string interpolation hole cannot directly format a function value",
+          );
+          push_constrained_diag(e0, it, d)
+        } else { e0 };
+        e' = e1;
+        plans' = plans.push(InterpHolePlan(expr_id: hid, ty: pa.id, kind:, span: hsp));
+      };
+    };
+  };
+  bub = merge_operand_atoms(st.e.arena, st.e.errs_sym, st.bubs);
+  e1 = st.e with { arena = bub.arena, interp_holes = st.e.interp_holes.set(id, st.plans) };
+  (e2, final_ty) = if st.saw_never {
+    (e1, if type_id_eq(bub.id, e1.arena.never) then e1.arena.never else bub.id)
+  } else if type_id_eq(bub.id, e1.arena.never) { (e1, e1.arena.str_ty) } else {
+    u = ty_union(e1.arena, [e1.arena.str_ty, bub.id]);
+    (e1 with { arena = u.arena }, u.id)
+  };
+  (env_set_expr_type(e2, id, final_ty), final_ty)
+}
+
+/// Ensures fallback `span_synthetic` anchor is clean if needed.
+interp_default_span() -> Span = span_synthetic();

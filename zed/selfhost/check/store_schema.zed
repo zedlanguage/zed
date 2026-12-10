@@ -1,0 +1,85 @@
+//! Umbrella facade for compile-time pinned `with store(...)` schema validation, bidirectional binding
+//! checking, AST facet extraction, and versioned migration verification (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/store_schema.rs
+
+import check.store_schema.ast_extract.{ExtractStoreFacetRes, extract_store_facet_from_ast};
+
+import check.store_schema.binding.{CheckStoreBindingRes, check_store_binding, check_store_no_propagation};
+
+import check.store_schema.migration.{CheckMigrationRes, check_store_migration, check_validated_migration};
+
+import check.store_schema.types.{
+  CheckedStoreBinding,
+  MigrationPlan,
+  StoreBindingSpec,
+  ValidatedStoreSchema,
+  VersionedStoreSchema,
+};
+
+import check.store_schema.validate.{ValidateSchemaRes, compute_schema_fingerprint, validate_store_schema};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena};
+
+/// Facade entrypoint validating a pinned [VersionedStoreSchema].
+store_validate(schema: VersionedStoreSchema, it: StringInterner) -> ValidateSchemaRes = validate_store_schema(
+  schema,
+  it,
+);
+
+/// Facade entrypoint computing a schema's canonical 64-bit fingerprint.
+store_fingerprint(schema: VersionedStoreSchema, it: StringInterner) -> int = compute_schema_fingerprint(
+  schema,
+  it,
+);
+
+/// Facade entrypoint extracting `with store(...)` facets from an AST chain.
+store_extract_facet(
+  ast: AstArena,
+  root: ExprId,
+  it: StringInterner,
+) -> ExtractStoreFacetRes = extract_store_facet_from_ast(ast, root, it);
+
+/// Facade entrypoint checking a typed `with store(...)` binding contract.
+store_check_binding(
+  binding: StoreBindingSpec,
+  arena: TypeArena,
+  it: StringInterner,
+) -> CheckStoreBindingRes = check_store_binding(binding, arena, it);
+
+/// Facade entrypoint enforcing non-propagation of `store` facets onto derived collections.
+store_check_no_propagation(
+  source: CheckedStoreBinding,
+  derived: SymId,
+  claims: bool,
+  span: Span,
+  it: StringInterner,
+) -> #ok | #err(DiagDoc) = check_store_no_propagation(source, derived, claims, span, it);
+
+/// Facade entrypoint verifying a migration plan between two validated schemas.
+store_check_validated_migration(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  plan: MigrationPlan,
+  arena: TypeArena,
+  it: StringInterner,
+) -> CheckMigrationRes = check_validated_migration(from, to, plan, arena, it);
+
+/// Facade entrypoint validating schemas and verifying a migration plan end-to-end.
+store_check_migration(
+  from: VersionedStoreSchema,
+  to: VersionedStoreSchema,
+  plan: MigrationPlan,
+  arena: TypeArena,
+  it: StringInterner,
+) -> CheckMigrationRes = check_store_migration(from, to, plan, arena, it);

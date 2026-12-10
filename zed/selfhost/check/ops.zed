@@ -1,0 +1,259 @@
+//! Forward operator typing (`synth_unary`, `synth_binary`, `synth_range`) backed by exact `domains`
+//! interval/congruence transfer functions, division-by-zero proofs, and failure-atom bubbling.
+//!
+//! Mirrors: crates/zed-check/src/ops.rs
+
+import check.ops_arith.{BinOpInput, synth_arith, synth_concat, synth_ordering};
+
+import check.ops_num.{extract_float_domain, extract_int_domain};
+
+import check.s5b_core.diag_helpers.{
+  check_eq_finiteness,
+  check_in_op,
+  invalid_op_diag,
+  merge_operand_atoms,
+  push_constrained_diag,
+};
+
+import check.s5b_core.env.{TypeEnv, env_is_subtype};
+
+import domains.bound.{Bound};
+
+import domains.congruence.{cong_neg};
+
+import domains.float_interval.{fiv_neg};
+
+import domains.interval.{iv_closed, iv_hi, iv_is_empty, iv_lo, iv_neg};
+
+import domains.product.{idom_reduce};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{BinOp, RangeKind, UnaryOp, bin_op_as_str, range_kind_as_str};
+
+import types.arena_ctors.{arena_finite_range, arena_float, arena_int_domain, arena_int_interval, arena_range};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.float_domain.{FloatDomain, float_domain_kind};
+
+/// Synthesizes the result type of unary `-` on non-atom carrier [pure].
+local synth_neg(env: TypeEnv, it: StringInterner, pure: TypeId, span: Span) -> (TypeEnv, TypeId) {
+  match extract_int_domain(env.arena, pure) {
+    #none -> match extract_float_domain(env.arena, pure) {
+      #none -> if env_is_subtype(env, pure, env.arena.rat_ty) { (env, env.arena.rat_ty) } else {
+        d = invalid_op_diag(
+          env.arena,
+          it,
+          span,
+          "-",
+          [pure],
+          "unary `-` requires a numeric operand (`int`, `rat`, or float)",
+        );
+        (push_constrained_diag(env, it, d), env.arena.never)
+      },
+      fd -> {
+        neg_fd = FloatDomain(kind: float_domain_kind(fd), iv: fiv_neg(fd.iv));
+        r = arena_float(env.arena, neg_fd);
+        (env with { arena = r.arena }, r.id)
+      },
+    },
+    dom -> {
+      neg_iv = iv_neg(dom.interval);
+      neg_cong = cong_neg(dom.congruence);
+      match idom_reduce(neg_iv, neg_cong, #none) {
+        #none -> (env, env.arena.int_ty),
+        d -> {
+          r = arena_int_domain(env.arena, d);
+          (env with { arena = r.arena }, r.id)
+        },
+      }
+    },
+  }
+}
+
+/// Synthesizes the result type of a unary prefix expression (`-x`, `!x`).
+synth_unary(env: TypeEnv, it: StringInterner, op: UnaryOp, operand_ty: TypeId, span: Span) -> (
+  TypeEnv,
+  TypeId,
+) {
+  ea = extract_atoms(env.arena, operand_ty);
+  pa = without_atoms(ea.arena, operand_ty);
+  e0 = env with { arena = pa.arena };
+  if type_id_eq(pa.id, e0.arena.never) { (e0, ea.id) } else {
+    (e1, core) = match op {
+      #not -> if env_is_subtype(e0, pa.id, e0.arena.bool_ty) {
+        res = if type_id_eq(pa.id, e0.arena.bool_true) { e0.arena.bool_false } else if type_id_eq(
+          pa.id,
+          e0.arena.bool_false,
+        ) { e0.arena.bool_true } else { e0.arena.bool_ty };
+        (e0, res)
+      } else {
+        d = invalid_op_diag(e0.arena, it, span, "!", [pa.id], "logical `!` requires `bool`");
+        (push_constrained_diag(e0, it, d), e0.arena.bool_ty)
+      },
+      #neg -> synth_neg(e0, it, pa.id, span),
+    };
+    if type_id_eq(ea.id, e1.arena.never) { (e1, core) } else {
+      u = ty_union(e1.arena, [core, ea.id]);
+      (e1 with { arena = u.arena }, u.id)
+    }
+  }
+}
+
+/// Validates a logical `&&` / `||` operand pair (shared by direct and short-circuit paths).
+synth_logical(env: TypeEnv, it: StringInterner, op: BinOp, lhs: TypeId, rhs: TypeId, span: Span) -> (
+  TypeEnv,
+  TypeId,
+) {
+  ok_l = env_is_subtype(env, lhs, env.arena.bool_ty);
+  ok_r = env_is_subtype(env, rhs, env.arena.bool_ty);
+  e1 = if !ok_l || !ok_r {
+    d = invalid_op_diag(
+      env.arena,
+      it,
+      span,
+      bin_op_as_str(op),
+      [lhs, rhs],
+      "logical operators require `bool` operands",
+    );
+    push_constrained_diag(env, it, d)
+  } else { env };
+  (e1, e1.arena.bool_ty)
+}
+
+/// Synthesizes the result type of a binary operator `lhs op rhs` with atom bubbling and `#divByZero` proofs.
+synth_binary(env: TypeEnv, it: StringInterner, input: BinOpInput) -> (TypeEnv, TypeId) {
+  match input.op {
+    #in -> check_in_op(env, it, input.expr_id, false, input.lhs_ty, input.rhs_ty, input.span),
+    #notIn -> check_in_op(env, it, input.expr_id, true, input.lhs_ty, input.rhs_ty, input.span),
+    #eq -> {
+      e1 = check_eq_finiteness(env, it, input.op, input.lhs_ty, input.rhs_ty, input.span);
+      (e1, e1.arena.bool_ty)
+    },
+    #ne -> {
+      e1 = check_eq_finiteness(env, it, input.op, input.lhs_ty, input.rhs_ty, input.span);
+      (e1, e1.arena.bool_ty)
+    },
+    _ -> {
+      al = extract_atoms(env.arena, input.lhs_ty);
+      ar = extract_atoms(al.arena, input.rhs_ty);
+      bub = match input.op {
+        #and -> ty_union(ar.arena, [al.id, ar.id]),
+        #or -> ty_union(ar.arena, [al.id, ar.id]),
+        _ -> merge_operand_atoms(ar.arena, env.errs_sym, [al.id, ar.id]),
+      };
+      pl = without_atoms(bub.arena, input.lhs_ty);
+      pr = without_atoms(pl.arena, input.rhs_ty);
+      e0 = env with { arena = pr.arena };
+      if type_id_eq(pl.id, e0.arena.never) || type_id_eq(pr.id, e0.arena.never) { (e0, bub.id) } else {
+        (e1, core) = match input.op {
+          #and -> synth_logical(e0, it, input.op, pl.id, pr.id, input.span),
+          #or -> synth_logical(e0, it, input.op, pl.id, pr.id, input.span),
+          #lt -> synth_ordering(e0, it, input.op, pl.id, pr.id, input.span),
+          #le -> synth_ordering(e0, it, input.op, pl.id, pr.id, input.span),
+          #gt -> synth_ordering(e0, it, input.op, pl.id, pr.id, input.span),
+          #ge -> synth_ordering(e0, it, input.op, pl.id, pr.id, input.span),
+          #concat -> synth_concat(e0, it, input.expr_id, pl.id, pr.id, input.span),
+          #reduce -> (e0, e0.arena.any),
+          _ -> synth_arith(e0, it, input, pl.id, pr.id),
+        };
+        if type_id_eq(bub.id, e1.arena.never) { (e1, core) } else {
+          u = ty_union(e1.arena, [core, bub.id]);
+          (e1 with { arena = u.arena }, u.id)
+        }
+      }
+    },
+  }
+}
+
+/// Synthesizes the element type of a range given endpoint types.
+local synth_range_elem(
+  env: TypeEnv,
+  it: StringInterner,
+  ps_id: TypeId,
+  pe_id: TypeId,
+  has_end: bool,
+  kind: RangeKind,
+  span: Span,
+) -> (TypeEnv, TypeId) = match extract_int_domain(env.arena, ps_id) {
+  #none -> {
+    d = invalid_op_diag(
+      env.arena,
+      it,
+      span,
+      range_kind_as_str(kind),
+      [ps_id, pe_id],
+      "range endpoints must be integers",
+    );
+    (push_constrained_diag(env, it, d), env.arena.int_ty)
+  },
+  lo_dom -> if !has_end {
+    lo = match iv_lo(lo_dom.interval) { #none -> #negInf, b -> b };
+    r = arena_int_interval(env.arena, iv_closed(lo, #posInf));
+    (env with { arena = r.arena }, r.id)
+  } else {
+    match extract_int_domain(env.arena, pe_id) {
+      #none -> {
+        d = invalid_op_diag(
+          env.arena,
+          it,
+          span,
+          range_kind_as_str(kind),
+          [ps_id, pe_id],
+          "range endpoints must be integers",
+        );
+        (push_constrained_diag(env, it, d), env.arena.int_ty)
+      },
+      hi_dom -> {
+        lo = match iv_lo(lo_dom.interval) { #none -> #negInf, b -> b };
+        raw_hi: Bound = match iv_hi(hi_dom.interval) { #none -> #posInf, b -> b };
+        hi: Bound = match kind {
+          #below -> match raw_hi { #finite(v) -> #finite(v: v - 1), other -> other },
+          _ -> raw_hi,
+        };
+        iv = iv_closed(lo, hi);
+        if iv_is_empty(iv) { (env, env.arena.never) } else {
+          r = arena_int_interval(env.arena, iv);
+          (env with { arena = r.arena }, r.id)
+        }
+      },
+    }
+  },
+};
+
+/// Synthesizes the type of a range expression `start..<end`, `start..=end`, or `start..`.
+synth_range(
+  env: TypeEnv,
+  it: StringInterner,
+  start_ty: TypeId,
+  kind: RangeKind,
+  end_ty: TypeId | #none,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  ps = without_atoms(env.arena, start_ty);
+  as0 = extract_atoms(ps.arena, start_ty);
+  (pe_ar, pe_id, ae_id, has_end) = match end_ty {
+    #none -> (as0.arena, as0.arena.int_ty, as0.arena.never, false),
+    et -> {
+      pe = without_atoms(as0.arena, et);
+      ae = extract_atoms(pe.arena, et);
+      (ae.arena, pe.id, ae.id, true)
+    },
+  };
+  bub = merge_operand_atoms(pe_ar, env.errs_sym, [as0.id, ae_id]);
+  e0 = env with { arena = bub.arena };
+  (e1, elem) = synth_range_elem(e0, it, ps.id, pe_id, has_end, kind, span);
+  rng = if has_end then arena_finite_range(e1.arena, elem) else arena_range(e1.arena, elem);
+  e2 = e1 with { arena = rng.arena };
+  if type_id_eq(bub.id, e2.arena.never) { (e2, rng.id) } else {
+    u = ty_union(e2.arena, [rng.id, bub.id]);
+    (e2 with { arena = u.arena }, u.id)
+  }
+}

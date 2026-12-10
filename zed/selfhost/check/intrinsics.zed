@@ -1,0 +1,328 @@
+//! Fail-closed validation of `@intrinsic("<id>")` declarations and `@equivalent`-guarded
+//! `target::has_intrinsic("<id>")` / `target::intrinsics` queries (`design/05-04 §5b`).
+//!
+//! Mirrors: crates/zed-check/src/intrinsics.rs
+
+import check.intrinsics.query_walk.{
+  e_intrinsic_restricted,
+  e_intrinsic_signature_mismatch,
+  is_target_has_intrinsic_callee,
+  is_target_intrinsics_expr,
+  parse_intrinsic_id_arg,
+  walk_decl_target_queries,
+};
+
+import check.s5b_core.env.{TypeEnv, TypedUnit, env_push_diag};
+
+import check.s5b_core.types_base.{IntrinsicCheckConfig};
+
+import diag.model.{DiagDoc, diag_error};
+
+import ds.id.{int_to_str};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import zir.intrinsics.{IntrinsicId, IntrinsicTy, intrinsic_canonical_name, intrinsic_signature};
+
+/// Iteratively returns `true` iff [expr_id] is a boolean condition querying `target::has_intrinsic`.
+is_target_intrinsic_cond_expr(ast: AstArena, it: StringInterner, expr_id: ExprId) -> bool {
+  empty_eids: [ExprId] = [];
+  st = loop {
+    initial .stack: [ExprId] = [expr_id];
+    initial .saw_query = false;
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, eid) = stack.pop() else #empty -> (empty_eids, -1);
+    match arena_expr(ast, eid) {
+      #call(c) -> if is_target_has_intrinsic_callee(ast, it, c.callee) {
+        stack' = rest;
+        saw_query' = true;
+      } else {
+        stack' = rest;
+        ok' = false;
+      },
+      #readFacet(_) -> if is_target_intrinsics_expr(ast, it, eid) {
+        stack' = rest;
+        saw_query' = true;
+      } else {
+        stack' = rest;
+        ok' = false;
+      },
+      #unary(u) -> match u.op {
+        #not -> {
+          stack' = rest.push(u.operand);
+        },
+        #neg -> {
+          stack' = rest;
+          ok' = false;
+        },
+      },
+      #binary(b) -> match b.op {
+        #and -> {
+          stack' = rest.push(b.lhs).push(b.rhs);
+        },
+        #or -> {
+          stack' = rest.push(b.lhs).push(b.rhs);
+        },
+        _ -> {
+          stack' = rest;
+          ok' = false;
+        },
+      },
+      #bool(_) -> {
+        stack' = rest;
+      },
+      _ -> {
+        stack' = rest;
+        ok' = false;
+      },
+    };
+  };
+  st.ok && st.saw_query
+}
+
+/// Finds an `@intrinsic(...)` annotation wrapping [raw_decl], if any.
+extract_decl_intrinsic_annot(ast: AstArena, it: StringInterner, raw_decl: DeclId) -> Annot | #none {
+  loop {
+    initial cur = raw_decl;
+    initial .done = false;
+    initial .hit: Annot | #none = #none;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        found = loop i {
+          initial .res: Annot | #none = #none;
+          while i < an.annots.len && match res { #none -> true, _ -> false };
+          a = an.annots[i]
+            else #outOfBounds -> Annot(
+              name: SymId(raw: 0),
+              args: [],
+              has_parens: false,
+              span: span_synthetic(),
+            );
+          if match interner_resolve(it, a.name) { #none -> false, s -> s == "intrinsic" } {
+            res' = a;
+          };
+        }.res;
+        match found {
+          #none -> {
+            cur' = an.decl;
+          },
+          a -> {
+            hit' = a;
+            done' = true;
+          },
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.hit
+}
+
+/// Returns `true` iff [raw_decl] carries a `@cryptosafe` annotation.
+decl_has_cryptosafe_annot(ast: AstArena, it: StringInterner, raw_decl: DeclId) -> bool {
+  loop {
+    initial cur = raw_decl;
+    initial .found = false;
+    initial .done = false;
+    while !done && !found;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        has = loop i {
+          initial .ok = false;
+          while i < an.annots.len && !ok;
+          a = an.annots[i]
+            else #outOfBounds -> Annot(
+              name: SymId(raw: 0),
+              args: [],
+              has_parens: false,
+              span: span_synthetic(),
+            );
+          if match interner_resolve(it, a.name) { #none -> false, s -> s == "cryptosafe" } {
+            ok' = true;
+          };
+        }.ok;
+        if has {
+          found' = true;
+        } else {
+          cur' = an.decl;
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.found
+}
+
+/// Parses the canonical [IntrinsicId] declared on `@intrinsic("<id>")` wrapping [raw_decl].
+parse_intrinsic_annot_id(ast: AstArena, it: StringInterner, raw_decl: DeclId) -> (#ok(IntrinsicId)
+  | #err(Utf8String))
+  | #none = match extract_decl_intrinsic_annot(ast, it, raw_decl) {
+  #none -> #none,
+  annot -> parse_intrinsic_id_arg(ast, it, annot.args, "@intrinsic"),
+};
+
+/// Checks whether lowered semantic type [ty] matches expected [IntrinsicTy].
+local ty_matches_intrinsic(arena: TypeArena, ty: TypeId, expected: IntrinsicTy) -> bool = match expected {
+  #intTy -> match arena_get(arena, ty) { #int(_) -> true, _ -> false },
+  #f64Ty -> match arena_get(arena, ty) { #float(_) -> true, _ -> false },
+  #boolTy -> match arena_get(arena, ty) { #bool -> true, #boolLit(_) -> true, _ -> false },
+  #bytesTy -> match arena_get(arena, ty) { #bytes -> true, _ -> false },
+};
+
+/// Verifies a function type [fty] against the canonical signature of intrinsic [iid].
+local check_intrinsic_fn_sig(
+  arena: TypeArena,
+  fty: TypeId,
+  iid: IntrinsicId,
+  sp: Span,
+  diags: [DiagDoc],
+) -> [DiagDoc] {
+  sig = intrinsic_signature(iid);
+  cname = intrinsic_canonical_name(iid);
+  match arena_get(arena, fty) {
+    #fnTy(params, ret) -> if params.len != sig.params.len {
+      msg = "`@intrinsic(\""
+        ++ cname
+        ++ "\")` expects "
+        ++ int_to_str(sig.params.len)
+        ++ " parameters, found "
+        ++ int_to_str(params.len);
+      diags.push(diag_error(e_intrinsic_signature_mismatch(), sp, msg))
+    } else {
+      p_ok = loop i {
+        initial .ok = true;
+        while i < params.len && ok;
+        pt = params[i] else #outOfBounds -> arena.never;
+        et = sig.params[i] else #outOfBounds -> #intTy;
+        if !ty_matches_intrinsic(arena, pt, et) {
+          ok' = false;
+        };
+      }.ok;
+      if !p_ok || !ty_matches_intrinsic(arena, ret, sig.ret) {
+        msg = "`@intrinsic(\"" ++ cname ++ "\")` signature does not match intrinsic contract";
+        diags.push(diag_error(e_intrinsic_signature_mismatch(), sp, msg))
+      } else { diags }
+    },
+    _ -> diags.push(
+      diag_error(
+        e_intrinsic_signature_mismatch(),
+        sp,
+        "`@intrinsic(\"" ++ cname ++ "\")` must annotate a function declaration",
+      ),
+    ),
+  }
+}
+
+/// Checks a single `@intrinsic(...)`-annotated declaration against authority and signature rules.
+local check_single_intrinsic_decl(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  arena: TypeArena,
+  def_types: Map(int, TypeId),
+  raw_decl: DeclId,
+  cfg: IntrinsicCheckConfig,
+  diags: [DiagDoc],
+) -> [DiagDoc] = match extract_decl_intrinsic_annot(ast, it, raw_decl) {
+  #none -> diags,
+  annot -> {
+    sp = annot.span;
+    if !cfg.allow_stdlib_intrinsics {
+      diags.push(
+        diag_error(
+          e_intrinsic_restricted(),
+          sp,
+          "`@intrinsic(...)` declarations are restricted to compiler-trusted prelude and `libzed`",
+        ),
+      )
+    } else {
+      match parse_intrinsic_id_arg(ast, it, annot.args, "@intrinsic") {
+        #err(msg) -> diags.push(diag_error(e_intrinsic_signature_mismatch(), sp, msg)),
+        #ok(iid) -> {
+          inner = loop {
+            initial .cur = raw_decl;
+            initial .done = false;
+            while !done;
+            match arena_decl(ast, cur) {
+              #annotated(an) -> {
+                cur' = an.decl;
+              },
+              _ -> {
+                done' = true;
+              },
+            };
+          }.cur;
+          match resolved.tables.decl_defs.get(inner) {
+            #notFound -> diags,
+            def_id -> match def_types.get(def_id.raw) {
+              #notFound -> diags,
+              fty -> check_intrinsic_fn_sig(arena, fty, iid, sp, diags),
+            },
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Validates all `@intrinsic(...)` declarations and `target::has_intrinsic` queries into [env].
+check_unit_intrinsics_into_env(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  top_decls: [DeclId],
+  cfg: IntrinsicCheckConfig,
+) -> TypeEnv {
+  ds = loop i {
+    initial .acc: [DiagDoc] = [];
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    a1 = check_single_intrinsic_decl(ast, resolved, it, env.arena, env.def_types, did, cfg, acc);
+    acc' = if cfg.strict_target_queries { walk_decl_target_queries(ast, it, did, a1) } else { a1 };
+  }.acc;
+  loop i {
+    initial .e = env;
+    while i < ds.len;
+    d = ds[i] else #outOfBounds -> diag_error(e_intrinsic_restricted(), span_synthetic(), "");
+    e' = env_push_diag(e, d);
+  }.e
+}
+
+/// Standalone validator returning intrinsic diagnostics for an already-checked [TypedUnit].
+check_unit_intrinsics(
+  typed: TypedUnit,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  top_decls: [DeclId],
+  cfg: IntrinsicCheckConfig,
+) -> [DiagDoc] = loop i {
+  initial .acc: [DiagDoc] = [];
+  while i < top_decls.len;
+  did = top_decls[i] else #outOfBounds -> -1;
+  a1 = check_single_intrinsic_decl(ast, resolved, it, typed.arena, typed.def_types, did, cfg, acc);
+  acc' = if cfg.strict_target_queries { walk_decl_target_queries(ast, it, did, a1) } else { a1 };
+}.acc;
+
+/// Returns declaration span helper kept clean for intrinsic error anchors.
+intrinsic_decl_span(ast: AstArena, did: DeclId) -> Span = match arena_decl_span(ast, did) {
+  #none -> span_synthetic(),
+  sp -> sp,
+};

@@ -1,0 +1,465 @@
+//! Exhaustive literal-display injectivity checking (`#checkedExhaustive` for `.inverse`), `@injective` /
+//! `@unique` unit annotation collection, and collection shape extraction for `check.remap`.
+//!
+//! Mirrors: crates/zed-check/src/remap_lit.rs
+
+import check.lit.{eval_const_int, unescape_string_lit};
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.s5b_core.types_base.{StructInfo};
+
+import check.witness.{InjectivityCertificate, cert_from_witness, collect_injective_annots};
+
+import check.witness.types_ctx.{InjectiveFnInfo, UniqueFieldInfo};
+
+import domains.injective.types.{
+  CollisionCounterexample,
+  FacetProofGrade,
+  InjectivityWitness,
+  WitnessVal,
+  injectivity_catalog_version,
+};
+
+import domains.injective.types_ops.{trivial_identity_witness};
+
+import domains.interval.{iv_at_least, iv_closed, iv_hi, iv_lo};
+
+import ds.id.{int_to_str};
+
+import hash.hasher.{hasher_hash_str};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_ctors.{arena_atom, arena_int_interval, arena_int_singleton};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+/// Normalized collection/morphism shape extracted from a receiver type.
+struct CollShape {
+  guarantee: TypeId,
+  permission: TypeId,
+  val: TypeId,
+  finite: bool,
+  is_array: bool,
+  is_set: bool,
+}
+
+/// Unions non-empty failure atoms [atoms] onto [core] in [env].
+wrap_atoms(env: TypeEnv, core: TypeId, atoms: TypeId) -> (TypeEnv, TypeId) {
+  if type_id_eq(atoms, env.arena.never) { (env, core) } else {
+    u = ty_union(env.arena, [core, atoms]);
+    (env with { arena = u.arena }, u.id)
+  }
+}
+
+/// Extracts normalized [CollShape] from an array, set, range, or morphism type.
+extract_collection_shape(arena: TypeArena, ty: TypeId) -> (TypeArena, CollShape | #none) = match arena_get(
+  arena,
+  ty,
+) {
+  #array(elem, len_opt) -> {
+    iv = match len_opt {
+      #none -> iv_at_least(0),
+      d -> match iv_hi(d.interval) {
+        #finite(h) -> if h <= 0 then #empty else iv_closed(#finite(v: 0), #finite(v: h - 1)),
+        _ -> iv_at_least(0),
+      },
+    };
+    (a1, perm) = match iv {
+      #empty -> (arena, arena.never),
+      _ -> {
+        r = arena_int_interval(arena, iv);
+        (r.arena, r.id)
+      },
+    };
+    guar = match len_opt {
+      #none -> a1.never,
+      d -> match iv_lo(d.interval) {
+        #finite(l) -> if l >= 1 {
+          arena_int_interval(a1, iv_closed(#finite(v: 0), #finite(v: l - 1))).id
+        } else { a1.never },
+        _ -> a1.never,
+      },
+    };
+    a2 = match len_opt {
+      #none -> a1,
+      d -> match iv_lo(d.interval) {
+        #finite(l) -> if l >= 1 {
+          arena_int_interval(a1, iv_closed(#finite(v: 0), #finite(v: l - 1))).arena
+        } else { a1 },
+        _ -> a1,
+      },
+    };
+    (a2, CollShape(guarantee: guar, permission: perm, val: elem, finite: true, is_array: true, is_set: false))
+  },
+  #set(elem) -> (
+    arena,
+    CollShape(
+      guarantee: arena.never,
+      permission: elem,
+      val: elem,
+      finite: true,
+      is_array: false,
+      is_set: true,
+    ),
+  ),
+  #range(elem, finite) -> (
+    arena,
+    CollShape(guarantee: elem, permission: elem, val: elem, finite:, is_array: false, is_set: false),
+  ),
+  #morphism(g, p, v, finite) -> (
+    arena,
+    CollShape(guarantee: g, permission: p, val: v, finite:, is_array: false, is_set: false),
+  ),
+  _ -> (arena, #none),
+};
+
+/// Canonical compile-time literal value used for `#checkedExhaustive` map inversion.
+type ConstLit = #clUnit
+  | #clBool(bool)
+  | #clInt(int)
+  | #clStr(Utf8String)
+  | #clAtom(SymId)
+  | #clTuple([ConstLit]);
+
+/// Outcome of inspecting a literal map expression for exhaustive `.inverse` verification.
+type LiteralInverseCheck = #liExhaustiveBijective(InjectivityCertificate, [ConstLit])
+  | #liLiteralCollision(CollisionCounterexample)
+  | #liDynamic;
+
+/// Converts [lit] into a canonical [WitnessVal].
+const_lit_to_witness(lit: ConstLit) -> WitnessVal = match lit {
+  #clUnit -> #wTuple(vals: []),
+  #clBool(b) -> #wOpaqueIdx(idx: if b then 1 else 0),
+  #clInt(n) -> #wInt(v: n),
+  #clStr(s) -> {
+    d = hasher_hash_str(#cert, s);
+    b0 = d.bytes[0] else #outOfBounds -> 0;
+    b1 = d.bytes[1] else #outOfBounds -> 0;
+    b2 = d.bytes[2] else #outOfBounds -> 0;
+    b3 = d.bytes[3] else #outOfBounds -> 0;
+    #wOpaqueIdx(idx: bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))))
+  },
+  #clAtom(s) -> #wTag(tag_id: s.raw, payload: #wTuple(vals: [])),
+  #clTuple(xs) -> #wTuple(
+    vals: loop i {
+      initial .out: [WitnessVal] = [];
+      while i < xs.len;
+      out' = out.push(const_lit_leaf_witness(xs[i] else #outOfBounds -> #clUnit));
+    }.out,
+  ),
+};
+
+/// Non-recursive leaf helper for tuple elements in [const_lit_to_witness].
+local const_lit_leaf_witness(lit: ConstLit) -> WitnessVal = match lit {
+  #clInt(n) -> #wInt(v: n),
+  #clBool(b) -> #wOpaqueIdx(idx: if b then 1 else 0),
+  #clAtom(s) -> #wTag(tag_id: s.raw, payload: #wTuple(vals: [])),
+  _ -> #wTuple(vals: []),
+};
+
+/// Canonical string key for deduplicating [ConstLit] values in `O(1)` map lookup.
+local const_lit_key(lit: ConstLit) -> Utf8String = match lit {
+  #clUnit -> "U",
+  #clBool(b) -> if b then "B1" else "B0",
+  #clInt(n) -> "I" ++ int_to_str(n),
+  #clStr(s) -> "S" ++ int_to_str(s.byte_len) ++ ":" ++ s,
+  #clAtom(s) -> "A" ++ int_to_str(s.raw),
+  #clTuple(xs) -> loop i {
+    initial .acc = "T(";
+    while i < xs.len;
+    el = xs[i] else #outOfBounds -> #clUnit;
+    seg = match el {
+      #clInt(n) -> "I" ++ int_to_str(n),
+      #clBool(b) -> if b then "B1" else "B0",
+      #clAtom(s) -> "A" ++ int_to_str(s.raw),
+      #clStr(s) -> "S" ++ s,
+      _ -> "U",
+    };
+    acc' = acc ++ seg ++ ",";
+  }.acc
+    ++ ")",
+};
+
+/// Synthesizes a trivial bijective identity [InjectivityCertificate].
+synthesize_identity_cert() -> InjectivityCertificate = cert_from_witness(
+  trivial_identity_witness(#bijective),
+);
+
+/// Synthesizes a Catalog Entry 4 widening-residue [InjectivityCertificate].
+synthesize_widening_cert(output_arity: int) -> InjectivityCertificate = cert_from_witness(
+  InjectivityWitness(
+    catalog_version: injectivity_catalog_version(),
+    entry: #wideningResidue,
+    invertibility: #bijective,
+    requires_collision_atom: false,
+    sub_witnesses: [],
+    detail: #dResidue(output_arity:),
+  ),
+);
+
+/// Evaluates an AST expression to a [ConstLit] when it is a pure compile-time literal.
+local eval_const_lit(ast: AstArena, it: StringInterner, eid: ExprId) -> ConstLit | #none = match arena_expr(
+  ast,
+  eid,
+) {
+  #bool(b) -> #clBool(b),
+  #int(_) -> match eval_const_int(ast, it, eid) { #none -> #none, n -> #clInt(n) },
+  #unary(_) -> match eval_const_int(ast, it, eid) { #none -> #none, n -> #clInt(n) },
+  #string(s) -> match interner_resolve(it, s) {
+    #none -> #none,
+    raw -> match unescape_string_lit(raw) { #none -> #clStr(raw), dec -> #clStr(dec) },
+  },
+  #atom(s) -> #clAtom(s),
+  #tuple(items) -> if items.len == 0 { #clUnit } else {
+    st = loop i {
+      initial .out: [ConstLit] = [];
+      initial .ok = true;
+      while i < items.len && ok;
+      sub = items[i] else #outOfBounds -> -1;
+      v = match arena_expr(ast, sub) {
+        #bool(b) -> #clBool(b),
+        #int(_) -> match eval_const_int(ast, it, sub) { #none -> #none, n -> #clInt(n) },
+        #atom(s) -> #clAtom(s),
+        _ -> #none,
+      };
+      match v {
+        #none -> {
+          ok' = false;
+        },
+        cl -> {
+          out' = out.push(cl);
+        },
+      };
+    };
+    if st.ok then #clTuple(st.out) else #none
+  },
+  _ -> #none,
+};
+
+/// Inspects a literal map display `{ k1 -> v1, ... }` for exhaustive `.inverse` bijectivity.
+check_literal_map_inverse(ast: AstArena, it: StringInterner, recv_expr: ExprId) -> LiteralInverseCheck {
+  match arena_expr(ast, recv_expr) {
+    #display(disp) -> match disp {
+      #empty -> #liExhaustiveBijective(synthesize_identity_cert(), []),
+      #map(entries) -> {
+        st = loop i {
+          initial .seen_vals: Map(Utf8String, ConstLit) = Map();
+          initial .vals: [ConstLit] = [];
+          initial .col: CollisionCounterexample | #none = #none;
+          initial .dynamic = false;
+          while i < entries.len && !dynamic && match col { #none -> true, _ -> false };
+          (ke, ve) = entries[i] else #outOfBounds -> (-1, -1);
+          kl = eval_const_lit(ast, it, ke);
+          vl = eval_const_lit(ast, it, ve);
+          match kl {
+            #none -> {
+              dynamic' = true;
+            },
+            k_lit -> match vl {
+              #none -> {
+                dynamic' = true;
+              },
+              v_lit -> {
+                vk = const_lit_key(v_lit);
+                match seen_vals.get(vk) {
+                  #notFound -> {
+                    seen_vals' = seen_vals.set(vk, k_lit);
+                    vals' = vals.push(v_lit);
+                  },
+                  first_k -> {
+                    col' = CollisionCounterexample(
+                      first_key: const_lit_to_witness(first_k),
+                      second_key: const_lit_to_witness(k_lit),
+                      shared_output: const_lit_to_witness(v_lit),
+                      nearest_entry: #identity,
+                      reason: "duplicate literal values in `.inverse` map display",
+                    );
+                  },
+                };
+              },
+            },
+          };
+        };
+        if st.dynamic { #liDynamic } else {
+          match st.col {
+            #none -> {
+              w = InjectivityWitness(
+                catalog_version: injectivity_catalog_version(),
+                entry: #identity,
+                invertibility: #bijective,
+                requires_collision_atom: false,
+                sub_witnesses: [],
+                detail: #dIdentity,
+              );
+              #liExhaustiveBijective(cert_from_witness(w), st.vals)
+            },
+            c -> #liLiteralCollision(c),
+          }
+        }
+      },
+      #set(_) -> #liDynamic,
+    },
+    _ -> #liDynamic,
+  }
+}
+
+/// Peels `@unique(...)` annotations from a top-level declaration, returning `(inner_decl, specs)`.
+local peel_unique_annots(ast: AstArena, it: StringInterner, root: DeclId) -> (DeclId, [(SymId, bool)]) {
+  peeled = loop {
+    initial .cur = root;
+    initial .specs: [(SymId, bool)] = [];
+    initial .done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        sp1 = loop j {
+          initial .out = specs;
+          while j < an.annots.len;
+          a = an.annots[j]
+            else #outOfBounds -> Annot(
+              name: SymId(raw: 0),
+              args: [],
+              has_parens: false,
+              span: span_synthetic(),
+            );
+          nm = match interner_resolve(it, a.name) { #none -> "", s -> s };
+          a_args: [CallArg] = a.args;
+          if nm == "unique" && a_args.len > 0 {
+            a0 = a_args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+            f_opt = match a0.value {
+              #none -> #none,
+              ve -> match arena_expr(ast, ve) { #name(fsym) -> fsym, _ -> #none },
+            };
+            if match f_opt { #none -> false, _ -> true } {
+              fsym = match f_opt { #none -> SymId(raw: 0), x -> x };
+              is_tx = a_args.len >= 2;
+              out' = out.push((fsym, is_tx));
+            };
+          };
+        }.out;
+        specs' = sp1;
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (peeled.cur, peeled.specs)
+}
+
+/// Scans top-level declarations for `@injective`, `@bijective`, `@assume`, and struct `@unique` annotations.
+collect_unit_remap_annots(
+  env: TypeEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  it: StringInterner,
+) -> (Map(int, InjectiveFnInfo), Map((int, int), UniqueFieldInfo)) {
+  inj_fns = collect_injective_annots(ast, top_decls, resolved, it, env.binder_defs);
+  u_fields = loop i {
+    initial .uf: Map((int, int), UniqueFieldInfo) = Map();
+    while i < top_decls.len;
+    root = top_decls[i] else #outOfBounds -> -1;
+    (inner_cur, specs) = peel_unique_annots(ast, it, root);
+    if specs.len > 0 {
+      def_opt = match resolved.tables.decl_defs.get(inner_cur) {
+        #notFound -> resolved.tables.decl_defs.get(root) else #notFound -> #none,
+        d -> d,
+      };
+      if match def_opt { #none -> false, _ -> true } {
+        sdef = match def_opt { #none -> DefId(raw: 0), d -> d };
+        if env.struct_defs.contains(sdef.raw) {
+          sinfo = env.struct_defs.get(sdef.raw)
+            else #notFound -> StructInfo(
+              def_id: sdef,
+              decl_id: -1,
+              name: SymId(raw: 0),
+              fields: [],
+              record_ty: env.arena.never,
+              span: span_synthetic(),
+            );
+          uf' = loop k {
+            initial .m = uf;
+            while k < specs.len;
+            (fsym, is_tx) = specs[k] else #outOfBounds -> (SymId(raw: 0), false);
+            g: FacetProofGrade = if is_tx then #obligated else #assumed;
+            info = UniqueFieldInfo(field: fsym, grade: g, transactional: is_tx);
+            m' = m.set((sinfo.record_ty.raw, fsym.raw), info);
+          }.m;
+        };
+      };
+    };
+  }.uf;
+  (inj_fns, u_fields)
+}
+
+/// Propagates guaranteed key bounds through an exact affine integer map `a * k + b`.
+map_int_affine_guarantee(arena: TypeArena, guar: TypeId, slope: int, offset: int) -> (TypeArena, TypeId) {
+  match arena_get(arena, guar) {
+    #int(dom) -> match (iv_lo(dom.interval), iv_hi(dom.interval)) {
+      (#finite(lo), #finite(hi)) -> {
+        v0 = slope * lo + offset;
+        v1 = slope * hi + offset;
+        r = arena_int_interval(arena, iv_closed(#finite(v: min(v0, v1)), #finite(v: max(v0, v1))));
+        (r.arena, r.id)
+      },
+      _ -> (arena, arena.never),
+    },
+    _ -> (arena, arena.never),
+  }
+}
+
+/// Builds an exact union of literal singleton types from [lits] when all elements are exact singletons.
+exact_literal_vals_guarantee(arena: TypeArena, lits: [ConstLit]) -> (TypeArena, TypeId) {
+  st = loop i {
+    initial .ar = arena;
+    initial .tys: [TypeId] = [];
+    initial .ok = true;
+    while i < lits.len && ok;
+    lit = lits[i] else #outOfBounds -> #clUnit;
+    match lit {
+      #clUnit -> {
+        tys' = tys.push(ar.unit);
+      },
+      #clBool(b) -> {
+        tys' = tys.push(if b then ar.bool_true else ar.bool_false);
+      },
+      #clInt(n) -> {
+        r = arena_int_singleton(ar, n);
+        ar' = r.arena;
+        tys' = tys.push(r.id);
+      },
+      #clAtom(s) -> {
+        r = arena_atom(ar, s.raw);
+        ar' = r.arena;
+        tys' = tys.push(r.id);
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  if !st.ok || st.tys.len == 0 { (st.ar, st.ar.never) } else {
+    u = ty_union(st.ar, st.tys);
+    (u.arena, u.id)
+  }
+}

@@ -1,0 +1,215 @@
+//! On-demand `::constraints` cell extraction, prelude shorthands (`::min`, `::max`, `::range`, `::residue`,
+//! `::minLen`, `::maxLen`), algebraic `.meet`/`.entails`, stage checks, and acyclicity (`design/04-02 §5.2`).
+//!
+//! Mirrors: crates/zed-check/src/introspect/constraints.rs
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.congruence.{Congruence, cong_meet};
+
+import domains.core_num.{default_crt_max_bits};
+
+import domains.interval.{Interval, iv_hi, iv_is_empty, iv_is_subset_of, iv_lo, iv_meet};
+
+import hash.digest.{Digest};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.float_domain.{FloatDomain, float_domain_is_subset_of, float_domain_meet};
+
+/// Diagnostic code for compile-time-only introspection reads occurring at runtime stage.
+e_introspect_stage_violation() -> Utf8String = "E_INTROSPECT_STAGE_VIOLATION";
+
+/// Diagnostic code for cyclic constraint-cell reads (`x::constraints` reading itself).
+e_introspect_cyclic_cell() -> Utf8String = "E_INTROSPECT_CYCLIC_CELL";
+
+/// Evaluation stage at which an introspection read occurs.
+type EvalStage = #esCompileTime | #esRuntime;
+
+/// Three-valued entailment verdict for [constraints_entails].
+type EntailmentVerdict = #evEntailed | #evRefuted | #evUnknown;
+
+/// Introspected constraint-store cell `Constraints(V)` (`design/04-02 §5.2`).
+struct ConstraintsCell {
+  subject: TypeId,
+  interval: Interval | #none,
+  congruence: Congruence | #none,
+  values: [int] | #none,
+  length: Interval | #none,
+  floats: FloatDomain | #none,
+  relations: [Digest],
+  written: [Digest],
+  is_user_domain: bool,
+}
+
+/// Creates an empty [ConstraintsCell] for [subject].
+constraints_empty_for(subject: TypeId) -> ConstraintsCell = ConstraintsCell(
+  subject:,
+  interval: #none,
+  congruence: #none,
+  values: #none,
+  length: #none,
+  floats: #none,
+  relations: [],
+  written: [],
+  is_user_domain: false,
+);
+
+/// Shorthand `::min` — returns the inclusive finite integer minimum if bounded below.
+constraints_min(c: ConstraintsCell) -> int | #none = match c.interval {
+  #none -> #none,
+  iv -> match iv_lo(iv) { #finite(v) -> v, _ -> #none },
+};
+
+/// Shorthand `::max` — returns the inclusive finite integer maximum if bounded above.
+constraints_max(c: ConstraintsCell) -> int | #none = match c.interval {
+  #none -> #none,
+  iv -> match iv_hi(iv) { #finite(v) -> v, _ -> #none },
+};
+
+/// Shorthand `::range` — returns `(min, max)` iff both finite endpoints exist.
+constraints_range(c: ConstraintsCell) -> (int, int) | #none = match constraints_min(c) {
+  #none -> #none,
+  lo -> match constraints_max(c) { #none -> #none, hi -> (lo, hi) },
+};
+
+/// Shorthand `::residue` — returns `(rem, modulus)` when a non-trivial congruence is known.
+constraints_residue(c: ConstraintsCell) -> (int, int) | #none = match c.congruence {
+  #none -> #none,
+  cg -> if cg.modulus <= 1 then #none else (cg.residue, cg.modulus),
+};
+
+/// Shorthand `::minLen` — returns the inclusive finite minimum length if bounded below.
+constraints_min_len(c: ConstraintsCell) -> int | #none = match c.length {
+  #none -> #none,
+  iv -> match iv_lo(iv) { #finite(v) -> v, _ -> #none },
+};
+
+/// Shorthand `::maxLen` — returns the inclusive finite maximum length if bounded above.
+constraints_max_len(c: ConstraintsCell) -> int | #none = match c.length {
+  #none -> #none,
+  iv -> match iv_hi(iv) { #finite(v) -> v, _ -> #none },
+};
+
+/// Extracts a [ConstraintsCell] on demand from semantic type [ty] in [arena].
+extract_constraints_cell(arena: TypeArena, ty: TypeId) -> ConstraintsCell {
+  base = constraints_empty_for(ty);
+  match arena_get(arena, ty) {
+    #int(dom) -> {
+      vals: [int] | #none = match dom.finite { #none -> #none, #some(fs) -> fs.elems };
+      base with { interval = dom.interval, congruence = dom.congruence, values = vals }
+    },
+    #float(fd) -> base with { floats = fd },
+    #array(_, len_opt) -> match len_opt { #none -> base, ld -> base with { length = ld.interval } },
+    _ -> base,
+  }
+}
+
+/// Meets two optional intervals, returning `#conflict` when the intersection is empty.
+local meet_opt_iv(a: Interval | #none, b: Interval | #none) -> #conflict | #none | #some(Interval) = match a {
+  #none -> match b { #none -> #none, ib -> #some(ib) },
+  ia -> match b {
+    #none -> #some(ia),
+    ib -> {
+      m = iv_meet(ia, ib);
+      if iv_is_empty(m) then #conflict else #some(m)
+    },
+  },
+};
+
+/// Algebraic meet `a.meet(b)`, returning `#none` when interval, congruence, or float domains become empty.
+constraints_meet(a: ConstraintsCell, b: ConstraintsCell) -> ConstraintsCell | #none {
+  match meet_opt_iv(a.interval, b.interval) {
+    #conflict -> #none,
+    iv_m -> {
+      iv_val: Interval | #none = match iv_m { #none -> #none, #some(iv) -> iv };
+      cg_res: (Congruence | #none, bool) = match (a.congruence, b.congruence) {
+        (#none, other) -> (other, true),
+        (other, #none) -> (other, true),
+        (ca, cb) -> match cong_meet(ca, cb, default_crt_max_bits()) {
+          #some(cm) -> (cm, true),
+          #none -> (#none, false),
+          #refusal(_) -> (ca, true),
+        },
+      };
+      if !cg_res[1] { #none } else {
+        fl_res: (FloatDomain | #none, bool) = match (a.floats, b.floats) {
+          (#none, other) -> (other, true),
+          (other, #none) -> (other, true),
+          (fa, fb) -> match float_domain_meet(fa, fb) { #none -> (#none, false), fm -> (fm, true) },
+        };
+        if !fl_res[1] { #none } else {
+          match meet_opt_iv(a.length, b.length) {
+            #conflict -> #none,
+            len_m -> {
+              len_val: Interval | #none = match len_m { #none -> #none, #some(lv) -> lv };
+              ConstraintsCell(
+                subject: a.subject,
+                interval: iv_val,
+                congruence: cg_res[0],
+                values: #none,
+                length: len_val,
+                floats: fl_res[0],
+                relations: a.relations.concat(b.relations),
+                written: a.written.concat(b.written),
+                is_user_domain: a.is_user_domain || b.is_user_domain,
+              )
+            },
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Evaluates three-valued entailment `a.entails(target)` (`#evEntailed`, `#evRefuted`, `#evUnknown`).
+constraints_entails(a: ConstraintsCell, target: ConstraintsCell) -> EntailmentVerdict {
+  match constraints_meet(a, target) {
+    #none -> #evRefuted,
+    _ -> {
+      iv_ent = match target.interval {
+        #none -> true,
+        ti -> match a.interval { #none -> false, ai -> iv_is_subset_of(ai, ti) },
+      };
+      fl_ent = match target.floats {
+        #none -> true,
+        tf -> match a.floats { #none -> false, af -> float_domain_is_subset_of(af, tf) },
+      };
+      len_ent = match target.length {
+        #none -> true,
+        tl -> match a.length { #none -> false, al -> iv_is_subset_of(al, tl) },
+      };
+      if iv_ent && fl_ent && len_ent then #evEntailed else #evUnknown
+    },
+  }
+}
+
+/// Checks stage validity and acyclicity when reading `::constraints` on [ty].
+read_constraints_checked(
+  arena: TypeArena,
+  ty: TypeId,
+  stage: EvalStage,
+  is_user_domain: bool,
+  active_cells: Set(int),
+  span: Span,
+) -> #ok(ConstraintsCell) | #err(DiagDoc) {
+  if active_cells.contains(ty.raw) {
+    #err(diag_error(e_introspect_cyclic_cell(), span, "cyclic `::constraints` read on active cell"))
+  } else {
+    is_rt = match stage { #esRuntime -> true, #esCompileTime -> false };
+    if is_user_domain && is_rt {
+      #err(
+        diag_error(
+          e_introspect_stage_violation(),
+          span,
+          "user-domain `::constraints` read is restricted to compile-time stage",
+        ),
+      )
+    } else {
+      c = extract_constraints_cell(arena, ty) with { is_user_domain = is_user_domain };
+      #ok(c)
+    }
+  }
+}

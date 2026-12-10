@@ -1,0 +1,251 @@
+//! Iterative `O(V + E)` α-invariant BLAKE3 node content-address computation and declaration-reference types
+//! for `check.introspect.zir_view` (`design/04-06 §8.2`).
+//!
+//! Mirrors: crates/zed-check/src/introspect/zir_view_hash.rs
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import types.arena_node.{TypeId};
+
+import zir.ir.{
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_const_val,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan};
+
+/// Reason a referenced declaration's ZIR body is `#notReadable` (`design/04-06 §8.2`).
+type NotReadableReason = #nrForeignLocal | #nrBodylessForeign;
+
+/// Body readability of a referenced declaration [ZirRef].
+type ZirRefReadability = #zrReadable(RegionId) | #zrNotReadable(NotReadableReason);
+
+/// Declaration metadata supplied when constructing a `ZirView`.
+struct DeclRefMeta {
+  func_id: FuncId,
+  unit_name: Utf8String,
+  decl_name: Utf8String,
+  written_pos: int,
+  shape_ty: TypeId,
+  is_foreign_local: bool,
+  is_bodyless_foreign: bool,
+}
+
+/// Introspected declaration reference ordered by `(unit_name, decl_name, written_pos)`.
+struct ZirRef {
+  func_id: FuncId,
+  unit_name: Utf8String,
+  decl_name: Utf8String,
+  written_pos: int,
+  shape: TypeId,
+  zir: ZirRefReadability,
+}
+
+/// Sets slot [idx] of `[Digest]` with `RC=1` in-place reuse.
+local set_digest(xs: [Digest], idx: int, val: Digest) -> [Digest] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Pushes producer nodes of [vals] onto [stack] if not yet visited.
+local push_value_producers(m: ZirModule, vals: [ValueId], visited: [bool], stack: [(NodeId, bool)]) -> [(
+  NodeId,
+  bool,
+)] = loop i {
+  initial .s = stack;
+  while i < vals.len;
+  v = vals[i] else #outOfBounds -> -1;
+  if v >= 0 && v < m.values.len {
+    vdef = m.values[v] else #outOfBounds -> ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+    prod_opt: int | #none = match vdef.origin { #nodeOutput(prod, _) -> prod, #regionParam(_, _) -> #none };
+    if match prod_opt { #none -> false, _ -> true } {
+      prod = match prod_opt { #none -> 0, p -> p };
+      if prod >= 0 && prod < visited.len && !(visited[prod] else #outOfBounds -> true) {
+        s' = s.push((prod, false));
+      };
+    };
+  };
+}.s;
+
+/// Pushes result-producing nodes of [region] onto [stack].
+local push_region_producers(m: ZirModule, region: RegionId, visited: [bool], stack: [(NodeId, bool)]) -> [(
+  NodeId,
+  bool,
+)] = if region >= 0 && region < m.regions.len {
+  reg = m.regions[region] else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
+  push_value_producers(m, reg.results, visited, stack)
+} else { stack };
+
+/// Pushes all value and nested-region dependencies of [nid] onto [stack].
+local push_hash_deps(m: ZirModule, nid: NodeId, node: Node, visited: [bool], stack: [(NodeId, bool)]) -> [(
+  NodeId,
+  bool,
+)] {
+  ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> [], #some(vs) -> vs };
+  s0 = push_value_producers(m, ins, visited, stack);
+  match node.kind {
+    #lambda(body, _, _) -> push_region_producers(m, body, visited, s0),
+    #theta(body) -> push_region_producers(m, body, visited, s0),
+    #gamma(branches) -> {
+      bs: [RegionId] = match zir_region_pool_slice(m, branches) { #none -> [], #some(xs) -> xs };
+      loop i {
+        initial .s = s0;
+        while i < bs.len;
+        s' = push_region_producers(m, bs[i] else #outOfBounds -> -1, visited, s);
+      }.s
+    },
+    #elseHandle(body, arms, def_arm) -> {
+      s1 = push_region_producers(m, body, visited, s0);
+      as0: [ElseArm] = match zir_else_arms(m, arms) { #none -> [], #some(xs) -> xs };
+      s2 = loop i {
+        initial .s = s1;
+        while i < as0.len;
+        arm = as0[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
+        s' = push_region_producers(m, arm.handler, visited, s);
+      }.s;
+      match def_arm { #none -> s2, #some(dr) -> push_region_producers(m, dr, visited, s2) }
+    },
+    _ -> s0,
+  }
+}
+
+/// Hashes one [ConstVal] deterministically into [h].
+local hash_const(h: Hasher, cv: ConstVal, it: StringInterner) -> Hasher = match cv {
+  #unit -> h.write_tag(1),
+  #bool(b) -> h.write_tag(2).write_bool(b),
+  #int(n) -> h.write_tag(3).write_u64(n),
+  #str(s) -> h.write_tag(4).write_str(s),
+  #bytes(bs) -> h.write_tag(5).write_bytes(bs),
+  #atom(sym) -> h.write_tag(6).write_str(interner_resolve_or_empty(it, sym)),
+  _ -> h.write_tag(7),
+};
+
+/// Hashes a single ZIR [node] from its kind, operands, and referenced declarations into a BLAKE3 [Digest].
+local hash_single_node(
+  m: ZirModule,
+  it: StringInterner,
+  decls: Map(int, ZirRef),
+  digests: [Digest],
+  nid: NodeId,
+  node: Node,
+) -> Digest {
+  h0 = hasher_new(#zir).write_str("zed.zir_view.node.v1");
+  h1 = match node.kind {
+    #constVal(cid) -> match zir_const_val(m, cid) {
+      #none -> h0.write_tag(1),
+      #some(cv) -> hash_const(h0.write_tag(1), cv, it),
+    },
+    #prim(_) -> h0.write_tag(2),
+    #lambda(_, _, _) -> h0.write_tag(3),
+    #apply(tgt) -> match tgt {
+      #direct(fid) -> match decls.get(fid) {
+        #notFound -> h0.write_tag(4).write_u32(fid),
+        dref -> h0
+          .write_tag(4)
+          .write_str(dref.unit_name)
+          .write_str(dref.decl_name)
+          .write_u32(dref.written_pos),
+      },
+      #indirect -> h0.write_tag(5),
+    },
+    #gamma(_) -> h0.write_tag(6),
+    #theta(_) -> h0.write_tag(7),
+    #elseHandle(_, _, _) -> h0.write_tag(8),
+    #parBool(_, _, _) -> h0.write_tag(9),
+    #parFork(_, _, _, _) -> h0.write_tag(10),
+    #dagSchedule(_, _, _) -> h0.write_tag(11),
+    #portCall(_, _) -> h0.write_tag(12),
+    #loadParam(slot) -> h0.write_tag(13).write_u32(slot),
+    #returnNode -> h0.write_tag(14),
+  };
+  ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> [], #some(vs) -> vs };
+  h2 = loop i {
+    initial .h = h1.write_u64(ins.len);
+    while i < ins.len;
+    v = ins[i] else #outOfBounds -> -1;
+    h' = if v >= 0 && v < m.values.len {
+      vdef = m.values[v] else #outOfBounds -> ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+      match vdef.origin {
+        #regionParam(_, slot) -> h.write_tag(1).write_u32(slot),
+        #nodeOutput(prod, out_idx) -> {
+          pd = digests[prod] else #outOfBounds -> digest_zero();
+          h.write_tag(2).write_bytes(pd.bytes).write_u32(out_idx)
+        },
+      }
+    } else { h.write_tag(0) };
+  }.h;
+  h2.finish
+}
+
+/// Computes canonical α-invariant BLAKE3 node digests for every node in [m] in one iterative `O(V + E)` pass.
+compute_node_digests(m: ZirModule, it: StringInterner, decls: Map(int, ZirRef)) -> [Digest] {
+  n = m.nodes.len;
+  init_digs = loop i {
+    initial .ds: [Digest] = [];
+    while i < n;
+    ds' = ds.push(digest_zero());
+  }.ds;
+  st = loop raw {
+    initial .digs = init_digs;
+    initial .vis = fill_bools(n, false);
+    initial .comp = fill_bools(n, false);
+    while raw < n;
+    if !(vis[raw] else #outOfBounds -> true) {
+      sub = loop {
+        initial .sd = digs;
+        initial .sv = vis;
+        initial .sc = comp;
+        initial .stack: [(NodeId, bool)] = [(raw, false)];
+        while stack.len > 0;
+        empty_stack: [(NodeId, bool)] = [];
+        (s_rest, _pair_5) = stack.pop() else #empty -> (empty_stack, (0, true));
+        (cur, ready) = _pair_5;
+        if sc[cur] else #outOfBounds -> true {
+          stack' = s_rest;
+        } else if ready {
+          node = m.nodes[cur]
+            else #outOfBounds -> Node(
+              region: 0,
+              kind: #returnNode,
+              inputs: IdSpan(start: 0, len: 0),
+              outputs: IdSpan(start: 0, len: 0),
+            );
+          d = hash_single_node(m, it, decls, sd, cur, node);
+          sd' = set_digest(sd, cur, d);
+          sc' = set_bool(sc, cur, true);
+          stack' = s_rest;
+        } else if sv[cur] else #outOfBounds -> true {
+          stack' = s_rest;
+        } else {
+          sv1 = set_bool(sv, cur, true);
+          node = m.nodes[cur]
+            else #outOfBounds -> Node(
+              region: 0,
+              kind: #returnNode,
+              inputs: IdSpan(start: 0, len: 0),
+              outputs: IdSpan(start: 0, len: 0),
+            );
+          sv' = sv1;
+          stack' = push_hash_deps(m, cur, node, sv1, s_rest.push((cur, true)));
+        };
+      };
+      digs' = sub.sd;
+      vis' = sub.sv;
+      comp' = sub.sc;
+    };
+  };
+  st.digs
+}

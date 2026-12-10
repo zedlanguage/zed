@@ -1,0 +1,433 @@
+//! Unified UFCS resolution and 2-phase atom-aware set-theoretic overload selection (`design/04-03 §4`).
+//!
+//! Mirrors: crates/zed-check/src/ufcs.rs
+
+import check.prelude_refine.{refine_prelude_return};
+
+import check.s5b_core.diag_helpers.{
+  e_ambiguous_overload,
+  e_no_matching_overload,
+  merge_operand_atoms,
+  push_constrained_diag,
+  split_arg_atoms,
+};
+
+import check.s5b_core.env.{TypeEnv, env_is_subtype};
+
+import check.s5b_core.env_tx.{env_set_selected_call};
+
+import check.s5b_core.types_base.{AtomBubblePolicy, FnSig, ResolvedCallArg, dummy_fn_sig, dummy_param_sig};
+
+import check.ufcs_buckets.{buckets_collect_for_arg0, build_overload_buckets, format_fn_sig_brief};
+
+import diag.model.{diag_error, diag_with_secondary_label};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, has_atoms, without_atoms};
+
+import types.print.{format_type};
+
+/// Call-site metadata passed into [resolve_overload_set].
+struct CallSite {
+  call_id: ExprId,
+  callee_expr: ExprId | #none,
+  callee_ty: TypeId | #none,
+  callee_name: SymId,
+  span: Span,
+}
+
+/// Matched overload candidate paired with parameter types matched to each supplied call argument.
+struct MatchedCandidate { sig: FnSig, arg_param_tys: [TypeId] }
+
+/// Builds the deterministic `SymId -> [DefId]` UFCS/overload index from all registered signatures.
+index_ufcs_candidates(env: TypeEnv) -> TypeEnv {
+  def_ks = env.fn_sigs.keys();
+  st = loop i {
+    initial .by_name: Map(int, [DefId]) = Map();
+    while i < def_ks.len;
+    dk = def_ks[i] else #outOfBounds -> 0;
+    sig = env.fn_sigs.get(dk) else #notFound -> dummy_fn_sig();
+    cur: [DefId] = by_name.get(sig.name.raw) else #notFound -> [];
+    by_name' = by_name.set(sig.name.raw, cur.push(sig.def_id));
+  }.by_name;
+  env with { ufcs_by_name = st }
+}
+
+/// Assigns call arguments [args] to formal parameter slots of [sig] (ordered prefix + named suffix).
+assign_arg_slots(sig: FnSig, args: [ResolvedCallArg]) -> [TypeId] | #none {
+  if args.len > sig.params.len { #none } else {
+    st = loop i {
+      initial .used: Set(int) = Set();
+      initial .matched_tys: [TypeId] = [];
+      initial .saw_named = false;
+      initial .ok = true;
+      while i < args.len && ok;
+      arg = args[i]
+        else #outOfBounds -> ResolvedCallArg(
+          expr_id: -1,
+          ty: TypeId(raw: 0),
+          label: #none,
+          span: span_synthetic(),
+        );
+      match arg.label {
+        #none -> if saw_named || used.contains(i) {
+          ok' = false;
+        } else {
+          p = sig.params[i] else #outOfBounds -> dummy_param_sig();
+          used' = used.insert(i);
+          matched_tys' = matched_tys.push(p.ty);
+        },
+        lbl -> {
+          saw_named' = true;
+          slot = loop j {
+            initial .hit = -1;
+            while j < sig.params.len && hit < 0;
+            p = sig.params[j] else #outOfBounds -> dummy_param_sig();
+            if p.name.raw == lbl.raw {
+              hit' = j;
+            };
+          }.hit;
+          if slot < 0 || used.contains(slot) {
+            ok' = false;
+          } else {
+            p = sig.params[slot] else #outOfBounds -> dummy_param_sig();
+            used' = used.insert(slot);
+            matched_tys' = matched_tys.push(p.ty);
+          };
+        },
+      };
+    };
+    if !st.ok { #none } else {
+      all_req_filled = loop j {
+        initial .ok = true;
+        while j < sig.params.len && ok;
+        p = sig.params[j] else #outOfBounds -> dummy_param_sig();
+        if !p.has_default && !st.used.contains(j) {
+          ok' = false;
+        };
+      }.ok;
+      if all_req_filled then st.matched_tys else #none
+    }
+  }
+}
+
+/// Filters [candidates] to those whose formal parameter types accept [args] under subtyping.
+local collect_matching_candidates(
+  env: TypeEnv,
+  candidates: [DefId],
+  args: [ResolvedCallArg],
+) -> [MatchedCandidate] = loop i {
+  initial .out: [MatchedCandidate] = [];
+  while i < candidates.len;
+  def_id = candidates[i] else #outOfBounds -> DefId(raw: 0);
+  if env.fn_sigs.contains(def_id.raw) {
+    sig = env.fn_sigs.get(def_id.raw) else #notFound -> dummy_fn_sig();
+    slots_opt = assign_arg_slots(sig, args);
+    if match slots_opt { #none -> false, _ -> true } {
+      ptys: [TypeId] = match slots_opt { #none -> [], xs -> xs };
+      fits = loop j {
+        initial .ok = true;
+        while j < args.len && ok;
+        a = args[j]
+          else #outOfBounds -> ResolvedCallArg(
+            expr_id: -1,
+            ty: env.arena.never,
+            label: #none,
+            span: span_synthetic(),
+          );
+        pt = ptys[j] else #outOfBounds -> env.arena.never;
+        if !env_is_subtype(env, a.ty, pt) {
+          ok' = false;
+        };
+      }.ok;
+      if fits {
+        out' = out.push(MatchedCandidate(sig:, arg_param_tys: ptys));
+      };
+    };
+  };
+}.out;
+
+/// Checks whether candidate [a] is strictly more specific than candidate [b] on every matched slot.
+local is_more_specific(env: TypeEnv, a: MatchedCandidate, b: MatchedCandidate) -> bool {
+  if a.arg_param_tys.len != b.arg_param_tys.len { false } else {
+    st = loop i {
+      initial .all_sub = true;
+      initial .any_strict = false;
+      while i < a.arg_param_tys.len && all_sub;
+      ta = a.arg_param_tys[i] else #outOfBounds -> env.arena.any;
+      tb = b.arg_param_tys[i] else #outOfBounds -> env.arena.any;
+      if !env_is_subtype(env, ta, tb) {
+        all_sub' = false;
+      } else if !env_is_subtype(env, tb, ta) {
+        any_strict' = true;
+      };
+    };
+    st.all_sub && st.any_strict
+  }
+}
+
+/// Computes the minimal (most-specific) winners among [matched].
+local select_most_specific(env: TypeEnv, matched: [MatchedCandidate]) -> [MatchedCandidate] = loop i {
+  initial .winners: [MatchedCandidate] = [];
+  while i < matched.len;
+  ci = matched[i] else #outOfBounds -> MatchedCandidate(sig: dummy_fn_sig(), arg_param_tys: []);
+  dominated = loop j {
+    initial .dom = false;
+    while j < matched.len && !dom;
+    if j != i {
+      cj = matched[j] else #outOfBounds -> MatchedCandidate(sig: dummy_fn_sig(), arg_param_tys: []);
+      if is_more_specific(env, cj, ci) {
+        dom' = true;
+      };
+    };
+  }.dom;
+  if !dominated {
+    winners' = winners.push(ci);
+  };
+}.winners;
+
+/// Finalizes overload selection (recording winner, tag-level bubbling policies, or ambiguity diagnostic).
+local finalize_overload_selection(
+  env: TypeEnv,
+  it: StringInterner,
+  site: CallSite,
+  matched_args: [ResolvedCallArg],
+  raw_args_opt: [ResolvedCallArg] | #none,
+  matched: [MatchedCandidate],
+) -> (TypeEnv, TypeId) {
+  winners = select_most_specific(env, matched);
+  if winners.len == 1 {
+    empty_tids: [TypeId] = [];
+    win = winners[0] else #outOfBounds -> MatchedCandidate(sig: dummy_fn_sig(), arg_param_tys: empty_tids);
+    win_ptys: [TypeId] = win.arg_param_tys;
+    e1 = env_set_selected_call(env, site.call_id, win.sig.def_id);
+    (e2, refined_ret) = refine_prelude_return(e1, it, win.sig, matched_args);
+    match raw_args_opt {
+      #none -> (e2, refined_ret),
+      raw_args -> {
+        bub_st = loop i {
+          initial .ar = e2.arena;
+          initial .pols: [AtomBubblePolicy] = [];
+          initial .bubs: [TypeId] = [];
+          while i < raw_args.len;
+          ra = raw_args[i]
+            else #outOfBounds -> ResolvedCallArg(expr_id: -1, ty: ar.never, label: #none, span: site.span);
+          pt = win_ptys[i] else #outOfBounds -> ar.any;
+          sp = split_arg_atoms(ar, ra.ty, pt);
+          ar' = sp.arena;
+          pols' = pols.push(sp.policy);
+          if !type_id_eq(sp.bubbled, sp.arena.never) {
+            bubs' = bubs.push(sp.bubbled);
+          };
+        };
+        e3 = e2 with {
+          arena = bub_st.ar,
+          call_arg_bubbles = e2.call_arg_bubbles.set(site.call_id, bub_st.pols),
+        };
+        if bub_st.bubs.len == 0 { (e3, refined_ret) } else {
+          mb = merge_operand_atoms(e3.arena, e3.errs_sym, bub_st.bubs);
+          u = ty_union(mb.arena, [refined_ret, mb.id]);
+          (e3 with { arena = u.arena }, u.id)
+        }
+      },
+    }
+  } else {
+    nm = interner_resolve_or_empty(it, site.callee_name);
+    d0 = diag_error(e_ambiguous_overload(), site.span, "ambiguous overload call to `" ++ nm ++ "`");
+    d1 = loop i {
+      initial .doc = d0;
+      while i < winners.len;
+      w = winners[i] else #outOfBounds -> MatchedCandidate(sig: dummy_fn_sig(), arg_param_tys: []);
+      lbl = "candidate `" ++ format_fn_sig_brief(w.sig, it) ++ "`";
+      doc' = diag_with_secondary_label(doc, w.sig.span, lbl);
+    }.doc;
+    (push_constrained_diag(env, it, d1), env.arena.never)
+  }
+}
+
+/// Emits `E_NO_MATCHING_OVERLOAD` diagnostic listing supplied argument types and candidates.
+local emit_no_match(
+  env: TypeEnv,
+  it: StringInterner,
+  site: CallSite,
+  candidates: [DefId],
+  args: [ResolvedCallArg],
+) -> TypeEnv {
+  nm = interner_resolve_or_empty(it, site.callee_name);
+  arg_s = loop i {
+    initial .s = "";
+    while i < args.len;
+    a = args[i]
+      else #outOfBounds -> ResolvedCallArg(expr_id: -1, ty: env.arena.never, label: #none, span: site.span);
+    t = format_type(env.arena, it, a.ty.raw);
+    s' = if i == 0 then t else s ++ ", " ++ t;
+  }.s;
+  d0 = diag_error(
+    e_no_matching_overload(),
+    site.span,
+    "no matching overload for `" ++ nm ++ "(" ++ arg_s ++ ")`",
+  );
+  d1 = loop i {
+    initial .doc = d0;
+    while i < candidates.len && i < 6;
+    did = candidates[i] else #outOfBounds -> DefId(raw: 0);
+    if env.fn_sigs.contains(did.raw) {
+      sig = env.fn_sigs.get(did.raw) else #notFound -> dummy_fn_sig();
+      doc' = diag_with_secondary_label(doc, sig.span, "candidate `" ++ format_fn_sig_brief(sig, it) ++ "`");
+    };
+  }.doc;
+  push_constrained_diag(env, it, d1)
+}
+
+/// Filters [candidates] via `O(1)` first-argument bucketing when `args` is non-empty.
+local narrow_via_buckets(env: TypeEnv, candidates: [DefId], args: [ResolvedCallArg]) -> [DefId] {
+  if args.len == 0 || candidates.len <= 1 { candidates } else {
+    a0 = args[0]
+      else #outOfBounds -> ResolvedCallArg(
+        expr_id: -1,
+        ty: env.arena.any,
+        label: #none,
+        span: span_synthetic(),
+      );
+    match a0.label {
+      #none -> {
+        buckets = build_overload_buckets(env, candidates);
+        match buckets_collect_for_arg0(buckets, env.arena, a0.ty) { #none -> candidates, hit -> hit }
+      },
+      _ -> candidates,
+    }
+  }
+}
+
+/// Unified 2-phase atom-aware set-theoretic overload resolver.
+resolve_overload_set(
+  env: TypeEnv,
+  it: StringInterner,
+  site: CallSite,
+  candidates: [DefId],
+  args: [ResolvedCallArg],
+) -> (TypeEnv, TypeId) {
+  any_atoms = loop i {
+    initial .has = false;
+    while i < args.len && !has;
+    a = args[i]
+      else #outOfBounds -> ResolvedCallArg(expr_id: -1, ty: env.arena.never, label: #none, span: site.span);
+    if has_atoms(env.arena, a.ty) {
+      has' = true;
+    };
+  }.has;
+  raw_cands = narrow_via_buckets(env, candidates, args);
+  raw_matches = collect_matching_candidates(env, raw_cands, args);
+  if !any_atoms {
+    if raw_matches.len == 0 { (emit_no_match(env, it, site, candidates, args), env.arena.never) } else {
+      finalize_overload_selection(env, it, site, args, #none, raw_matches)
+    }
+  } else if raw_matches.len > 0 {
+    finalize_overload_selection(env, it, site, args, #none, raw_matches)
+  } else {
+    stripped = loop i {
+      initial .ar = env.arena;
+      initial .pargs: [ResolvedCallArg] = [];
+      initial .fb: [TypeId] = [];
+      while i < args.len;
+      a = args[i]
+        else #outOfBounds -> ResolvedCallArg(expr_id: -1, ty: ar.never, label: #none, span: site.span);
+      ea = extract_atoms(ar, a.ty);
+      pa = without_atoms(ea.arena, a.ty);
+      ar' = pa.arena;
+      pargs' = pargs.push(a with { ty = pa.id });
+      if !type_id_eq(ea.id, pa.arena.never) {
+        fb' = fb.push(ea.id);
+      };
+    };
+    e1 = env with { arena = stripped.ar };
+    pure_cands = narrow_via_buckets(e1, candidates, stripped.pargs);
+    pure_matches = collect_matching_candidates(e1, pure_cands, stripped.pargs);
+    if pure_matches.len == 0 {
+      u = ty_union(e1.arena, stripped.fb);
+      (emit_no_match(e1 with { arena = u.arena }, it, site, candidates, stripped.pargs), u.id)
+    } else { finalize_overload_selection(e1, it, site, stripped.pargs, args, pure_matches) }
+  }
+}
+
+/// Attempts zero-argument UFCS resolution (`recv.name` -> `name(recv)`) when no structural field matched.
+try_zero_arg_ufcs(
+  env: TypeEnv,
+  it: StringInterner,
+  expr_id: ExprId,
+  method_name: SymId,
+  recv_ty: TypeId,
+  recv_span: Span,
+  span: Span,
+) -> (TypeEnv, TypeId | #none) = match env.ufcs_by_name.get(method_name.raw) {
+  #notFound -> (env, #none),
+  all_defs -> {
+    unary_defs = loop i {
+      initial .out: [DefId] = [];
+      while i < all_defs.len;
+      d = all_defs[i] else #outOfBounds -> DefId(raw: 0);
+      if env.fn_sigs.contains(d.raw) {
+        sig = env.fn_sigs.get(d.raw) else #notFound -> dummy_fn_sig();
+        ok_rest = loop j {
+          initial .ok = sig.params.len > 0;
+          while j < sig.params.len && ok;
+          if j > 0 && !(sig.params[j] else #outOfBounds -> dummy_param_sig()).has_default {
+            ok' = false;
+          };
+        }.ok;
+        if ok_rest {
+          out' = out.push(d);
+        };
+      };
+    }.out;
+    if unary_defs.len == 0 { (env, #none) } else {
+      pa = without_atoms(env.arena, recv_ty);
+      e0 = env with { arena = pa.arena };
+      is_rec = match arena_get(e0.arena, pa.id) { #record(_) -> true, _ -> false };
+      all_pre = loop i {
+        initial .p = true;
+        while i < unary_defs.len && p;
+        d = unary_defs[i] else #outOfBounds -> DefId(raw: 0);
+        sig = e0.fn_sigs.get(d.raw) else #notFound -> dummy_fn_sig();
+        if !sig.is_prelude {
+          p' = false;
+        };
+      }.p;
+      skip_pre = is_rec
+        && all_pre
+        && !loop i {
+          initial .any_m = false;
+          while i < unary_defs.len && !any_m;
+          d = unary_defs[i] else #outOfBounds -> DefId(raw: 0);
+          sig = e0.fn_sigs.get(d.raw) else #notFound -> dummy_fn_sig();
+          p0 = (sig.params[0] else #outOfBounds -> dummy_param_sig()).ty;
+          if env_is_subtype(e0, pa.id, p0) {
+            any_m' = true;
+          };
+        }.any_m;
+      if skip_pre { (e0, #none) } else {
+        site = CallSite(
+          call_id: expr_id,
+          callee_expr: #none,
+          callee_ty: #none,
+          callee_name: method_name,
+          span:,
+        );
+        arg = [ResolvedCallArg(expr_id: -1, ty: recv_ty, label: #none, span: recv_span)];
+        (e1, rty) = resolve_overload_set(e0, it, site, unary_defs, arg);
+        (e1, rty)
+      }
+    }
+  },
+};

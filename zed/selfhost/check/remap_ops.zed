@@ -1,0 +1,346 @@
+//! Checking implementations for `.rekey`, `reindex`, `.inverse`, and `.image` (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/remap_ops.rs
+
+import check.remap_filter.{CallbackInput, check_remap_callback};
+
+import check.remap_lit.{
+  CollShape,
+  check_literal_map_inverse,
+  exact_literal_vals_guarantee,
+  map_int_affine_guarantee,
+  synthesize_identity_cert,
+  wrap_atoms,
+};
+
+import check.s5b_core.diag_helpers.{invalid_op_diag, push_constrained_diag};
+
+import check.s5b_core.env.{TypeEnv, env_push_diag};
+
+import check.s5b_core.types_base.{RemapMoveKind, RemapPlan, ResolvedCallArg};
+
+import check.witness.{InjectivityCertificate, cert_from_witness, check_key_lambda_indexed};
+
+import check.witness.diag.{build_collision_diag, build_refusal_diag};
+
+import check.witness.types_ctx.{InjectiveFnInfo, UniqueFieldInfo, resolved_expr_def};
+
+import domains.injective.{check_injective};
+
+import domains.injective.types.{InjectivityRefusal};
+
+import domains.injective.types_ops.{opt_domain_refusal_none};
+
+import intern.interner.{StringInterner};
+
+import resolve.lookup.{ResolvedUnit};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_bounded_morphism, arena_set};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+/// Conservation-law verdict for a remap key-mapping witness check.
+type ConservationOutcome = #coCertified(InjectivityCertificate)
+  | #coCertifiedWithCollision(InjectivityCertificate)
+  | #coRejected;
+
+/// Classifies a verified [InjectivityCertificate] into `#coCertified` or `#coCertifiedWithCollision`.
+classify_cert_outcome(
+  cert: InjectivityCertificate,
+) -> ConservationOutcome = if cert.witness.requires_collision_atom { #coCertifiedWithCollision(cert) } else {
+  #coCertified(cert)
+};
+
+/// Verifies a named `@injective` function reference [ke] for `.rekey`.
+local verify_rekey_named_fn(
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  inj_fns: Map(int, InjectiveFnInfo),
+  ke: ExprId,
+  source: Utf8String | #none,
+  span: Span,
+) -> (TypeEnv, ConservationOutcome) = match resolved_expr_def(resolved, ke) {
+  #none -> {
+    ref = InjectivityRefusal(
+      nearest_entry: #verifiedFacet,
+      domain_refusal: opt_domain_refusal_none(),
+      reason: "unresolved key-mapping callable",
+      repair_hint: "mark the function `@injective` or pass an inline lambda",
+    );
+    (push_constrained_diag(env, it, build_refusal_diag(span, ref, source)), #coRejected)
+  },
+  def_id -> match inj_fns.get(def_id.raw) {
+    #notFound -> {
+      ref = InjectivityRefusal(
+        nearest_entry: #verifiedFacet,
+        domain_refusal: opt_domain_refusal_none(),
+        reason: "function reference lacks `@injective` evidence",
+        repair_hint: "annotate the function `@injective` or pass an inline lambda",
+      );
+      (push_constrained_diag(env, it, build_refusal_diag(span, ref, source)), #coRejected)
+    },
+    info -> {
+      vc = #verifiedCall(
+        target_id: def_id.raw,
+        args: [#coord(c: 0)],
+        grade: info.grade,
+        bijective: info.bijective,
+      );
+      match check_injective(vc, [#unbounded]) {
+        #proven(w) -> (env, classify_cert_outcome(cert_from_witness(w))),
+        #collision(c) -> (
+          push_constrained_diag(env, it, build_collision_diag(span, c, it, source)),
+          #coRejected,
+        ),
+        #refused(r) -> (push_constrained_diag(env, it, build_refusal_diag(span, r, source)), #coRejected),
+      }
+    },
+  },
+};
+
+/// Verifies an inline key-mapping lambda or `@injective` function reference for `.rekey` / `reindex`.
+local verify_rekey_witness(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  inj_fns: Map(int, InjectiveFnInfo),
+  u_fields: Map((int, int), UniqueFieldInfo),
+  key_expr_opt: ExprId | #none,
+  key_ty: TypeId,
+  source: Utf8String | #none,
+  span: Span,
+) -> (TypeEnv, ConservationOutcome) = match key_expr_opt {
+  #none -> {
+    ref = InjectivityRefusal(
+      nearest_entry: #identity,
+      domain_refusal: opt_domain_refusal_none(),
+      reason: "missing or punned key-mapping expression cannot be certified for injectivity",
+      repair_hint: "pass an inline catalog lambda `k -> ...` or `@injective` callable",
+    );
+    (push_constrained_diag(env, it, build_refusal_diag(span, ref, source)), #coRejected)
+  },
+  ke -> match arena_expr(ast, ke) {
+    #lambda(_) -> match check_key_lambda_indexed(
+      ast,
+      resolved,
+      it,
+      env.arena,
+      inj_fns,
+      u_fields,
+      env.binder_defs,
+      ke,
+      key_ty,
+      source,
+    ) {
+      #kmCertified(cert) -> (env, classify_cert_outcome(cert)),
+      #kmCollision(_, doc) -> (push_constrained_diag(env, it, doc), #coRejected),
+      #kmRefused(_, doc) -> (push_constrained_diag(env, it, doc), #coRejected),
+    },
+    #name(_) -> verify_rekey_named_fn(env, resolved, it, inj_fns, ke, source, span),
+    _ -> {
+      ref = InjectivityRefusal(
+        nearest_entry: #identity,
+        domain_refusal: opt_domain_refusal_none(),
+        reason: "dynamic key-mapping expression cannot be statically certified",
+        repair_hint: "pass an inline lambda `k -> ...` or `@injective` function",
+      );
+      (push_constrained_diag(env, it, build_refusal_diag(span, ref, source)), #coRejected)
+    },
+  },
+};
+
+/// Finalizes a checked `.rekey` / `reindex` outcome into its morphism type and recorded [RemapPlan].
+local finish_rekey_plan(
+  env: TypeEnv,
+  call_id: ExprId,
+  pure_r: TypeId,
+  shape: CollShape,
+  outcome: ConservationOutcome,
+  out_key_ty: TypeId,
+  out_val_ty: TypeId,
+  fn_atoms: TypeId,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  (may_col, mk, out_g, e5) = match outcome {
+    #coCertified(cert) -> match cert.witness.detail {
+      #dMonotoneIntAffine(sl, off) -> {
+        (a_g, g_ty) = map_int_affine_guarantee(env.arena, shape.guarantee, sl, off);
+        (false, #rmRepack, g_ty, env with { arena = a_g })
+      },
+      _ -> (false, #rmRepack, env.arena.never, env),
+    },
+    #coCertifiedWithCollision(_) -> (true, #rmRepack, env.arena.never, env),
+    #coRejected -> (false, #rmRepack, env.arena.never, env),
+  };
+  bm = arena_bounded_morphism(e5.arena, out_g, out_key_ty, out_val_ty, shape.finite);
+  (a_core, core) = if may_col {
+    u = ty_union(bm.arena, [bm.id, e5.remaps.collision_ty]);
+    (u.arena, u.id)
+  } else { (bm.arena, bm.id) };
+  move_k: RemapMoveKind = mk;
+  plan = RemapPlan(
+    expr_id: call_id,
+    move_kind: move_k,
+    source_ty: pure_r,
+    result_ty: core,
+    key_levels: 1,
+    preserves_cardinality: !may_col,
+    span:,
+  );
+  e6 = e5 with { arena = a_core, remaps = e5.remaps with { plans = e5.remaps.plans.set(call_id, plan) } };
+  wrap_atoms(e6, core, fn_atoms)
+}
+
+/// Checks `.rekey(f)` and `reindex(m, fk, fv?)` with witness certification and `#collision` bubbling.
+check_rekey_op(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  inj_fns: Map(int, InjectiveFnInfo),
+  u_fields: Map((int, int), UniqueFieldInfo),
+  call_id: ExprId,
+  pure_r: TypeId,
+  shape: CollShape,
+  key_arg: ResolvedCallArg,
+  val_arg_opt: ResolvedCallArg | #none,
+  key_expr_opt: ExprId | #none,
+  source: Utf8String | #none,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  e0 = if !shape.finite {
+    d = invalid_op_diag(env.arena, it, span, "rekey", [pure_r], "`rekey` requires a finite collection");
+    push_constrained_diag(env, it, d)
+  } else { env };
+  kspec = CallbackInput(
+    op_name: "rekey",
+    fn_ty: key_arg.ty,
+    unary_in: shape.permission,
+    binary_in_k: shape.permission,
+    binary_in_v: shape.val,
+    span: key_arg.span,
+  );
+  (e1, _, kf_atoms, out_key_ty) = check_remap_callback(e0, it, kspec);
+  (e2, vf_atoms, out_val_ty) = match val_arg_opt {
+    #none -> (e1, e1.arena.never, shape.val),
+    varg -> {
+      vspec = CallbackInput(
+        op_name: "reindex",
+        fn_ty: varg.ty,
+        unary_in: shape.val,
+        binary_in_k: shape.permission,
+        binary_in_v: shape.val,
+        span: varg.span,
+      );
+      (ev, _, va, vt) = check_remap_callback(e1, it, vspec);
+      (ev, va, vt)
+    },
+  };
+  fa = ty_union(e2.arena, [kf_atoms, vf_atoms]);
+  e3 = e2 with { arena = fa.arena };
+  if !type_id_eq(kf_atoms, e3.arena.never) && type_id_eq(out_key_ty, e3.arena.never) { (e3, fa.id) } else {
+    (e4, outcome) = verify_rekey_witness(
+      e3,
+      ast,
+      resolved,
+      it,
+      inj_fns,
+      u_fields,
+      key_expr_opt,
+      shape.permission,
+      source,
+      key_arg.span,
+    );
+    finish_rekey_plan(e4, call_id, pure_r, shape, outcome, out_key_ty, out_val_ty, fa.id, span)
+  }
+}
+
+/// Checks `.inverse` on a finite map, proving literal displays bijective or bubbling `#collision`.
+check_inverse_op(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  call_id: ExprId,
+  recv_expr: ExprId,
+  pure_r: TypeId,
+  shape: CollShape,
+  source: Utf8String | #none,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  match check_literal_map_inverse(ast, it, recv_expr) {
+    #liLiteralCollision(col) -> {
+      e1 = env_push_diag(env, build_collision_diag(span, col, it, source));
+      bm = arena_bounded_morphism(e1.arena, e1.arena.never, shape.val, shape.permission, shape.finite);
+      (e1 with { arena = bm.arena }, bm.id)
+    },
+    #liExhaustiveBijective(_, exact_vals) -> {
+      (a1, g_ty) = exact_literal_vals_guarantee(env.arena, exact_vals);
+      bm = arena_bounded_morphism(a1, g_ty, shape.val, shape.permission, shape.finite);
+      plan = RemapPlan(
+        expr_id: call_id,
+        move_kind: #rmRepack,
+        source_ty: pure_r,
+        result_ty: bm.id,
+        key_levels: 1,
+        preserves_cardinality: true,
+        span:,
+      );
+      e1 = env with {
+        arena = bm.arena,
+        remaps = env.remaps with { plans = env.remaps.plans.set(call_id, plan) },
+      };
+      (e1, bm.id)
+    },
+    #liDynamic -> {
+      bm = arena_bounded_morphism(env.arena, env.arena.never, shape.val, shape.permission, shape.finite);
+      u = ty_union(bm.arena, [bm.id, env.remaps.collision_ty]);
+      plan = RemapPlan(
+        expr_id: call_id,
+        move_kind: #rmRepack,
+        source_ty: pure_r,
+        result_ty: u.id,
+        key_levels: 1,
+        preserves_cardinality: false,
+        span:,
+      );
+      e1 = env with {
+        arena = u.arena,
+        remaps = env.remaps with { plans = env.remaps.plans.set(call_id, plan) },
+      };
+      (e1, u.id)
+    },
+  }
+}
+
+/// Checks `.image` producing `Set(V)` over a finite collection.
+check_image_op(env: TypeEnv, call_id: ExprId, pure_r: TypeId, shape: CollShape, span: Span) -> (
+  TypeEnv,
+  TypeId,
+) {
+  sr = arena_set(env.arena, shape.val);
+  _ = synthesize_identity_cert();
+  plan = RemapPlan(
+    expr_id: call_id,
+    move_kind: #rmProject,
+    source_ty: pure_r,
+    result_ty: sr.id,
+    key_levels: 1,
+    preserves_cardinality: false,
+    span:,
+  );
+  e1 = env with {
+    arena = sr.arena,
+    remaps = env.remaps with { plans = env.remaps.plans.set(call_id, plan) },
+  };
+  (e1, sr.id)
+}

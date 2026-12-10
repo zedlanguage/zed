@@ -1,0 +1,228 @@
+//! Core occurrence-narrowing primitives, guard application, and comparison utilities for `check.narrow`.
+//!
+//! Mirrors: crates/zed-check/src/narrow.rs
+
+import check.ops_num.{type_to_scalar_domain};
+
+import check.s5b_core.env.{TypeEnv, env_effective_type, env_is_empty, env_is_subtype};
+
+import check.s5b_core.env_tx.{env_mark_unreachable, env_set_narrowed};
+
+import check.ty_lower.{lower_type};
+
+import domains.constraint.{CmpOp, VarId};
+
+import domains.preimage.{narrow_guard};
+
+import domains.preimage_int.{Guard};
+
+import domains.product_scalar.{ScalarDomain};
+
+import intern.interner.{StringInterner};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_atom_payload, arena_float, arena_int_domain, arena_int_singleton};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops.{ty_diff, ty_inter, ty_union};
+
+import types.float_domain.{FloatDomain};
+
+/// Bundled read-only AST, resolution, and interner context passed through narrowing helpers.
+struct NarrowCtx { ast: AstArena, resolved: ResolvedUnit, interner: StringInterner }
+
+/// Negates comparison operator [op] (`!(a op b)` on non-NaN values).
+negate_cmp(op: CmpOp) -> CmpOp = match op {
+  #eq -> #ne,
+  #ne -> #eq,
+  #lt -> #ge,
+  #le -> #gt,
+  #gt -> #le,
+  #ge -> #lt,
+};
+
+/// Flips comparison operand direction (`a op b` <=> `b flip(op) a`).
+flip_cmp(op: CmpOp) -> CmpOp = match op {
+  #eq -> #eq,
+  #ne -> #ne,
+  #lt -> #gt,
+  #le -> #ge,
+  #gt -> #lt,
+  #ge -> #le,
+};
+
+/// Maps a comparison [BinOp] to its raw [CmpOp], or `#none` for non-comparison operators.
+binop_to_raw_cmp(op: BinOp) -> CmpOp | #none = match op {
+  #eq -> #eq,
+  #ne -> #ne,
+  #lt -> #lt,
+  #le -> #le,
+  #gt -> #gt,
+  #ge -> #ge,
+  _ -> #none,
+};
+
+/// Resolves [expr_id] to a single variable [DefId] when it is an identifier reference.
+resolve_single_var(ast: AstArena, resolved: ResolvedUnit, expr_id: ExprId) -> DefId | #none {
+  match arena_expr(ast, expr_id) {
+    #name(_) -> match resolved.tables.expr_res.get(expr_id) {
+      #notFound -> #none,
+      res -> match res { #resSingle(def_id) -> def_id, _ -> #none },
+    },
+    _ -> #none,
+  }
+}
+
+/// Returns the active [ScalarDomain] of [def_id] in [env], falling back to its effective type.
+env_scalar_domain(env: TypeEnv, def_id: DefId) -> ScalarDomain = match env.domains.get(def_id.raw) {
+  #notFound -> match env_effective_type(env, def_id) {
+    #none -> #top,
+    ty -> type_to_scalar_domain(env.arena, ty),
+  },
+  dom -> dom,
+};
+
+/// Applies a narrowed type [narrowed] to [def_id], marking the branch unreachable if empty.
+apply_narrowed_type(env: TypeEnv, def_id: DefId, narrowed: TypeId) -> TypeEnv {
+  if env_is_empty(env, narrowed) {
+    env_mark_unreachable(env_set_narrowed(env, def_id, env.arena.never))
+  } else { env_set_narrowed(env, def_id, narrowed) }
+}
+
+/// Intersects a narrowed [ScalarDomain] back onto [def_id]'s active semantic type.
+merge_narrowed_domain(env: TypeEnv, def_id: DefId, dom: ScalarDomain) -> TypeEnv {
+  match env_effective_type(env, def_id) {
+    #none -> env,
+    cur_ty -> {
+      dom_res = match dom {
+        #intDom(d) -> if env_is_subtype(env, cur_ty, env.arena.int_ty) {
+          arena_int_domain(env.arena, d)
+        } else { #none },
+        #float64(iv) -> arena_float(env.arena, FloatDomain(kind: #f64, iv:)),
+        #float32(iv) -> arena_float(env.arena, FloatDomain(kind: #f32, iv:)),
+        #float16(iv) -> arena_float(env.arena, FloatDomain(kind: #f16, iv:)),
+        #bf16(iv) -> arena_float(env.arena, FloatDomain(kind: #bf16, iv:)),
+        _ -> #none,
+      };
+      match dom_res {
+        #none -> env,
+        r -> {
+          inter = ty_inter(r.arena, [cur_ty, r.id]);
+          apply_narrowed_type(env with { arena = inter.arena }, def_id, inter.id)
+        },
+      }
+    },
+  }
+}
+
+/// Applies a single-variable [Guard] on [def_id] via `domains.preimage.narrow_guard`.
+apply_guard_1(env: TypeEnv, def_id: DefId, guard: Guard) -> TypeEnv {
+  dom = env_scalar_domain(env, def_id);
+  match narrow_guard([dom], guard) {
+    #preRefused(_) -> env,
+    #preOk(outcome) -> match outcome {
+      #preEmpty -> env_mark_unreachable(env_set_narrowed(env, def_id, env.arena.never)),
+      #preNarrowed(doms) -> if doms.len > 0 {
+        merge_narrowed_domain(env, def_id, doms[0] else #outOfBounds -> #top)
+      } else { env },
+    },
+  }
+}
+
+/// Applies a two-variable relational [Guard] on `(x_def, y_def)` via `narrow_guard`.
+apply_two_var_guard(env: TypeEnv, x_def: DefId, y_def: DefId, guard: Guard) -> TypeEnv {
+  if x_def.raw == y_def.raw {
+    match guard {
+      #varCmpVar(_, op, _) -> apply_guard_1(env, x_def, #varCmpVar(x: VarId(id: 0), op:, y: VarId(id: 0))),
+      _ -> env,
+    }
+  } else {
+    dx = env_scalar_domain(env, x_def);
+    dy = env_scalar_domain(env, y_def);
+    match narrow_guard([dx, dy], guard) {
+      #preRefused(_) -> env,
+      #preOk(outcome) -> match outcome {
+        #preEmpty -> {
+          e1 = env_set_narrowed(env, x_def, env.arena.never);
+          e2 = env_set_narrowed(e1, y_def, e1.arena.never);
+          env_mark_unreachable(e2)
+        },
+        #preNarrowed(doms) -> if doms.len == 2 {
+          e1 = merge_narrowed_domain(env, x_def, doms[0] else #outOfBounds -> #top);
+          merge_narrowed_domain(e1, y_def, doms[1] else #outOfBounds -> #top)
+        } else { env },
+      },
+    }
+  }
+}
+
+/// Applies `x op rhs` narrowing with union-preserving `==`/`!=` and exact hole removal for `!=`.
+apply_var_cmp_const(env: TypeEnv, def_id: DefId, op: CmpOp, rhs: int) -> TypeEnv {
+  match env_effective_type(env, def_id) {
+    #none -> env,
+    cur_ty -> if !env_is_subtype(env, cur_ty, env.arena.int_ty) {
+      match op {
+        #eq -> {
+          lit = arena_int_singleton(env.arena, rhs);
+          inter = ty_inter(lit.arena, [cur_ty, lit.id]);
+          apply_narrowed_type(env with { arena = inter.arena }, def_id, inter.id)
+        },
+        #ne -> {
+          lit = arena_int_singleton(env.arena, rhs);
+          df = ty_diff(lit.arena, cur_ty, lit.id);
+          apply_narrowed_type(env with { arena = df.arena }, def_id, df.id)
+        },
+        _ -> env,
+      }
+    } else {
+      e1 = apply_guard_1(env, def_id, #varCmpConst(var: VarId(id: 0), op:, rhs:));
+      match op {
+        #ne -> match env_effective_type(e1, def_id) {
+          #none -> e1,
+          after_ty -> {
+            lit = arena_int_singleton(e1.arena, rhs);
+            df = ty_diff(lit.arena, after_ty, lit.id);
+            apply_narrowed_type(e1 with { arena = df.arena }, def_id, df.id)
+          },
+        },
+        _ -> e1,
+      }
+    },
+  }
+}
+
+/// Lowers the target type of an `is` test (`x is T` or `Pat::Is`), widening bare `#tag` to `#tag | #tag(..)`.
+lower_is_test_type(env: TypeEnv, ast: AstArena, resolved: ResolvedUnit, it: StringInterner, ast_ty: int) -> (
+  TypeEnv,
+  TypeId,
+) {
+  (e1, lowered) = lower_type(env, ast, resolved, it, ast_ty);
+  match arena_ty(ast, ast_ty) {
+    #atom(tag) -> {
+      pay = arena_atom_payload(e1.arena, tag.raw, e1.arena.any);
+      u = ty_union(pay.arena, [lowered, pay.id]);
+      (e1 with { arena = u.arena }, u.id)
+    },
+    _ -> (e1, lowered),
+  }
+}
+
+/// Returns `true` when [expr_id]'s recorded type in [env] statically contradicts boolean polarity [pol].
+expr_type_contradicts_pol(env: TypeEnv, expr_id: ExprId, pol: bool) -> bool = match env.expr_types.get(
+  expr_id,
+) {
+  #notFound -> false,
+  ty -> if pol { type_id_eq(ty, env.arena.bool_false) || type_id_eq(ty, env.arena.never) } else {
+    type_id_eq(ty, env.arena.bool_true) || type_id_eq(ty, env.arena.never)
+  },
+};

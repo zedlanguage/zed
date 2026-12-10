@@ -1,0 +1,317 @@
+//! Column partitioning and `O(N log N)` sweep-line interval helpers for multi-argument overload coherence.
+//!
+//! Mirrors: crates/zed-check/src/ufcs_coherence/partition.rs
+
+import check.ufcs_buckets.{classify_param_bucket, single_carrier_of};
+
+import domains.bound.{Bound, bound_cmp};
+
+import domains.interval.{iv_hi, iv_lo};
+
+import intern.interner.{SymId};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
+
+import types.float_domain.{FloatKind, float_domain_key_range, float_domain_kind, float_domain_may_nan};
+
+import types.record.{rec_field};
+
+/// Partition of a signature group along one parameter column.
+struct ColPartition {
+  by_int_lit: Map(int, [int]),
+  by_atom: Map(int, [int]),
+  by_atom_payload: Map(int, [int]),
+  by_tuple_arity: Map(int, [int]),
+  by_carrier: Map(int, [int]),
+  int_intervals: [(Bound, Bound, int)],
+  float_intervals: [(int, int, int, int)],
+  recs: Map((bool, int), [int]),
+  rec_wide: [int],
+  wide: [int],
+}
+
+/// Maps [FloatKind] to index `0..=3`.
+local float_kind_idx(kind: FloatKind) -> int = match kind { #f16 -> 0, #bf16 -> 1, #f32 -> 2, #f64 -> 3 };
+
+/// Picks a single canonical atom-discriminant field across [group] at column [pos].
+pick_record_disc_field(arena: TypeArena, group: [int], pos: int, get_ty: (int, int) -> TypeId) -> SymId
+  | #none {
+  counts = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < group.len;
+    idx = group[i] else #outOfBounds -> 0;
+    ty = get_ty(idx, pos);
+    rec_fields_opt: [RecordField] | #none = match arena_get(arena, ty) {
+      #record(rec) -> rec.fields,
+      _ -> #none,
+    };
+    if match rec_fields_opt { #none -> false, _ -> true } {
+      rfs: [RecordField] = match rec_fields_opt { #none -> [], xs -> xs };
+      m' = loop j {
+        initial .cm = m;
+        while j < rfs.len;
+        f = rfs[j] else #outOfBounds -> RecordField(name: 0, ty: arena.never);
+        is_atom = match arena_get(arena, f.ty) { #atom(_) -> true, #atomPayload(_, _) -> true, _ -> false };
+        if is_atom {
+          prev = cm.get(f.name) else #notFound -> 0;
+          cm' = cm.set(f.name, prev + 1);
+        };
+      }.cm;
+    };
+  }.m;
+  ks = counts.keys();
+  best = loop i {
+    initial .has = false;
+    initial .best_sym = 0;
+    initial .best_cnt = 0;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    cnt = counts.get(k) else #notFound -> 0;
+    if !has || cnt > best_cnt || cnt == best_cnt && k < best_sym {
+      has' = true;
+      best_sym' = k;
+      best_cnt' = cnt;
+    };
+  };
+  if best.has then SymId(raw: best.best_sym) else #none
+}
+
+/// Extracts `(is_payload, tag_raw)` from record [ty] on discriminant field [disc_field].
+local record_disc_tag(arena: TypeArena, ty: TypeId, disc_field: SymId | #none) -> (bool, int) | #none {
+  match disc_field {
+    #none -> #none,
+    df -> match arena_get(arena, ty) {
+      #record(rec) -> match rec_field(rec, df.raw) {
+        #none -> #none,
+        fty -> match arena_get(arena, fty) {
+          #atom(tag) -> (false, tag),
+          #atomPayload(tag, _) -> (true, tag),
+          _ -> #none,
+        },
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Extracts `(lo, hi)` integer interval bounds from [ty].
+local int_interval_bounds(arena: TypeArena, ty: TypeId) -> (Bound, Bound) = match arena_get(arena, ty) {
+  #int(dom) -> (
+    match iv_lo(dom.interval) { #none -> #negInf, b -> b },
+    match iv_hi(dom.interval) { #none -> #posInf, b -> b },
+  ),
+  _ -> (#negInf, #posInf),
+};
+
+/// Inserts one `#pbWide` entry [idx] of type [ty] into [part] by carrier/interval/record bucket.
+local insert_wide_col(
+  arena: TypeArena,
+  part: ColPartition,
+  idx: int,
+  ty: TypeId,
+  disc_field: SymId | #none,
+) -> ColPartition = match single_carrier_of(arena, ty) {
+  #none -> part with { wide = part.wide.push(idx) },
+  #int -> {
+    (lo, hi) = int_interval_bounds(arena, ty);
+    part with { int_intervals = part.int_intervals.push((lo, hi, idx)) }
+  },
+  #struct -> match record_disc_tag(arena, ty, disc_field) {
+    #none -> part with { rec_wide = part.rec_wide.push(idx) },
+    tag -> {
+      cur: [int] = part.recs.get(tag) else #notFound -> [];
+      part with { recs = part.recs.set(tag, cur.push(idx)) }
+    },
+  },
+  c -> match arena_get(arena, ty) {
+    #float(fd) -> {
+      k = float_kind_idx(float_domain_kind(fd));
+      if !float_domain_may_nan(fd) {
+        match float_domain_key_range(fd) {
+          #none -> {
+            cur: [int] = part.by_carrier.get(100 + k) else #notFound -> [];
+            part with { by_carrier = part.by_carrier.set(100 + k, cur.push(idx)) }
+          },
+          kr -> part with { float_intervals = part.float_intervals.push((k, kr.lo, kr.hi, idx)) },
+        }
+      } else {
+        cur: [int] = part.by_carrier.get(100 + k) else #notFound -> [];
+        part with { by_carrier = part.by_carrier.set(100 + k, cur.push(idx)) }
+      }
+    },
+    _ -> {
+      ck = match c { #bool -> 1, #rat -> 3, #utf8String -> 8, #bytes -> 9, _ -> 50 };
+      cur: [int] = part.by_carrier.get(ck) else #notFound -> [];
+      part with { by_carrier = part.by_carrier.set(ck, cur.push(idx)) }
+    },
+  },
+};
+
+/// Partitions [group] along column [pos] into exact buckets, interval lists, and record/wide pools.
+partition_col(
+  arena: TypeArena,
+  group: [int],
+  pos: int,
+  get_ty: (int, int) -> TypeId,
+  disc_field: SymId | #none,
+) -> ColPartition {
+  empty_part = ColPartition(
+    by_int_lit: Map(),
+    by_atom: Map(),
+    by_atom_payload: Map(),
+    by_tuple_arity: Map(),
+    by_carrier: Map(),
+    int_intervals: [],
+    float_intervals: [],
+    recs: Map(),
+    rec_wide: [],
+    wide: [],
+  );
+  loop i {
+    initial .p = empty_part;
+    while i < group.len;
+    idx = group[i] else #outOfBounds -> 0;
+    ty = get_ty(idx, pos);
+    p' = match classify_param_bucket(arena, ty) {
+      #pbIntLit(_) -> {
+        (lo, hi) = int_interval_bounds(arena, ty);
+        p with { int_intervals = p.int_intervals.push((lo, hi, idx)) }
+      },
+      #pbAtom(s) -> {
+        cur: [int] = p.by_atom.get(s) else #notFound -> [];
+        p with { by_atom = p.by_atom.set(s, cur.push(idx)) }
+      },
+      #pbAtomPayload(s) -> {
+        cur: [int] = p.by_atom_payload.get(s) else #notFound -> [];
+        p with { by_atom_payload = p.by_atom_payload.set(s, cur.push(idx)) }
+      },
+      #pbTupleArity(k) -> {
+        cur: [int] = p.by_tuple_arity.get(k) else #notFound -> [];
+        p with { by_tuple_arity = p.by_tuple_arity.set(k, cur.push(idx)) }
+      },
+      #pbWide -> insert_wide_col(arena, p, idx, ty, disc_field),
+    };
+  }.p
+}
+
+/// Compares two integer interval entries `(lo, hi, idx)` by `(lo, hi, idx)`.
+local cmp_int_iv_entry(a: (Bound, Bound, int), b: (Bound, Bound, int)) -> int = match bound_cmp(a[0], b[0]) {
+  #lt -> -1,
+  #gt -> 1,
+  #eq -> match bound_cmp(a[1], b[1]) {
+    #lt -> -1,
+    #gt -> 1,
+    #eq -> if a[2] < b[2] then -1 else if a[2] > b[2] then 1 else 0,
+  },
+};
+
+/// Checks in `O(N)` whether [xs] is already sorted in non-decreasing `(lo, hi, idx)` order.
+local is_sorted_int_ivs(xs: [(Bound, Bound, int)]) -> bool = loop i {
+  initial .ok = true;
+  while i + 1 < xs.len && ok;
+  a = xs[i] else #outOfBounds -> (#negInf, #posInf, 0);
+  b = xs[i + 1] else #outOfBounds -> (#negInf, #posInf, 0);
+  if cmp_int_iv_entry(a, b) > 0 {
+    ok' = false;
+  };
+}.ok;
+
+/// Runs one `O(N)` bottom-up merge pass of run width [width] with `RC=1` in-place output push.
+local merge_int_ivs_pass(cur: [(Bound, Bound, int)], width: int) -> [(Bound, Bound, int)] {
+  n = cur.len;
+  loop {
+    initial lo = 0;
+    initial i = 0;
+    initial j = min(width, n);
+    initial .out: [(Bound, Bound, int)] = [];
+    while lo < n;
+    mid = min(lo + width, n);
+    hi = min(lo + width * 2, n);
+    if i < mid || j < hi {
+      if i < mid
+        && (j >= hi
+          || cmp_int_iv_entry(
+            cur[i] else #outOfBounds -> (#negInf, #posInf, 0),
+            cur[j] else #outOfBounds -> (#negInf, #posInf, 0),
+          )
+            <= 0) {
+        out' = out.push(cur[i] else #outOfBounds -> (#negInf, #posInf, 0));
+        i' = i + 1;
+      } else {
+        out' = out.push(cur[j] else #outOfBounds -> (#negInf, #posInf, 0));
+        j' = j + 1;
+      };
+    } else {
+      lo' = hi;
+      i' = hi;
+      j' = min(hi + width, n);
+    };
+  }.out
+}
+
+/// Bottom-up `O(N log N)` merge sort for integer interval entries (with `O(N)` presorted fast path).
+local sort_int_ivs(xs: [(Bound, Bound, int)]) -> [(Bound, Bound, int)] {
+  n = xs.len;
+  if n <= 1 || is_sorted_int_ivs(xs) { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      cur' = merge_int_ivs_pass(cur, width);
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// `O(N log N + K)` sweep-line reporting every overlapping pair `(i, j)` (`i < j`) among integer intervals.
+sweep_int_pairs(ivs: [(Bound, Bound, int)]) -> [(int, int)] {
+  sorted = sort_int_ivs(ivs);
+  loop i {
+    initial .active: [(Bound, int)] = [];
+    initial .pairs: [(int, int)] = [];
+    while i < sorted.len;
+    (lo, hi, idx) = sorted[i] else #outOfBounds -> (#negInf, #posInf, 0);
+    st = loop j {
+      initial .kept: [(Bound, int)] = [];
+      initial .new_ps: [(int, int)] = [];
+      while j < active.len;
+      (a_hi, a_idx) = active[j] else #outOfBounds -> (#posInf, 0);
+      overlaps = match bound_cmp(a_hi, lo) { #lt -> false, _ -> true };
+      if overlaps {
+        kept' = kept.push((a_hi, a_idx));
+        p = if a_idx < idx then (a_idx, idx) else (idx, a_idx);
+        new_ps' = new_ps.push(p);
+      };
+    };
+    active' = st.kept.push((hi, idx));
+    if st.new_ps.len > 0 {
+      pairs' = pairs.concat(st.new_ps);
+    };
+  }.pairs
+}
+
+/// `O(N log N + K)` sweep-line reporting every overlapping pair among non-NaN float totalOrder intervals.
+sweep_float_pairs(ivs: [(int, int, int, int)]) -> [(int, int)] {
+  by_k = loop i {
+    initial .b0: [(Bound, Bound, int)] = [];
+    initial .b1: [(Bound, Bound, int)] = [];
+    initial .b2: [(Bound, Bound, int)] = [];
+    initial .b3: [(Bound, Bound, int)] = [];
+    while i < ivs.len;
+    (k, lo, hi, idx) = ivs[i] else #outOfBounds -> (0, 0, 0, 0);
+    ent = (#finite(v: lo), #finite(v: hi), idx);
+    if k == 0 {
+      b0' = b0.push(ent);
+    } else if k == 1 {
+      b1' = b1.push(ent);
+    } else if k == 2 {
+      b2' = b2.push(ent);
+    } else {
+      b3' = b3.push(ent);
+    };
+  };
+  sweep_int_pairs(by_k.b0)
+    .concat(sweep_int_pairs(by_k.b1))
+    .concat(sweep_int_pairs(by_k.b2))
+    .concat(sweep_int_pairs(by_k.b3))
+}

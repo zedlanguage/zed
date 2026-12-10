@@ -1,0 +1,52 @@
+//! Boundary metadata types for persistent store schemas, codecs, and capability grants (`store_schema/*`).
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import span.types.{Span};
+
+/// Persistent store backend category (`design/03-06 §6.8`).
+type StoreBackendKind = #storeFile | #storePostgres | #storeSqlite | #storeKv | #storeCustom(Utf8String);
+
+/// Codec class classifying invertibility and round-trip guarantees (`design/03-06 §6.7`).
+type CodecClass = #codecBijective | #codecLossless | #codecValidated | #codecLossy;
+
+/// Codec descriptor referenced by a `with store(...)` binding.
+struct CodecSpec {
+  name: Utf8String,
+  class: CodecClass,
+  schema_version: int,
+  supports_binary: bool,
+  supports_text: bool,
+}
+
+/// Extracted `store(...)` backend reference from a surface `with store(...)` modifier.
+struct StoreBackendRef {
+  kind: StoreBackendKind,
+  location: Utf8String,
+  codec: CodecSpec | #none,
+  grant_name: Utf8String,
+  span: Span,
+}
+
+/// Returns the manifest capability grant label for [kind] (e.g. `"store(file)"`).
+store_backend_grant_label(kind: StoreBackendKind) -> Utf8String = match kind {
+  #storeFile -> "store(file)",
+  #storePostgres -> "store(postgres)",
+  #storeSqlite -> "store(sqlite)",
+  #storeKv -> "store(kv)",
+  #storeCustom(name) -> "store(" ++ name ++ ")",
+};
+
+/// Parses a store backend constructor name (`"file"`, `"postgres"`, `"sqlite"`, `"kv"`).
+store_backend_from_name(name: Utf8String) -> StoreBackendKind = if name == "file" { #storeFile } else if name
+  == "postgres" { #storePostgres } else if name == "sqlite" { #storeSqlite } else if name == "kv" {
+  #storeKv
+} else { #storeCustom(name) };
+
+/// Returns `true` when [c] guarantees exact lossless round-trip encoding for persistent store schemas.
+codec_class_is_store_safe(c: CodecClass) -> bool = match c {
+  #codecBijective -> true,
+  #codecLossless -> true,
+  #codecValidated -> true,
+  #codecLossy -> false,
+};

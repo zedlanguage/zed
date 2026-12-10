@@ -1,0 +1,344 @@
+//! Runtime-distinguishability validation and shared [PatGuardPlan] construction for `match` patterns.
+//!
+//! Mirrors: crates/zed-check/src/match_sound.rs
+
+import check.interval_set.{extract_or_pat_spec};
+
+import check.match_pat.{LoweredArmPat};
+
+import check.match_sound_rec.{check_record_node, lowered_record_struct_ty, refuse_pat, try_fast_record_arm};
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.s5b_core.types_base.{PatGuardPlan};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena, arena_pat};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatAtom};
+
+import types.arena_node.{TypeId, arena_carriers, arena_get, type_id_eq};
+
+import types.carrier.{carrier_bit_index, carrier_mask};
+
+import types.union.pat.{PatArena};
+
+import types.union.tracker_state.{MatchTracker};
+
+import types.union_project.{project_atom_payload, project_tuple_elem};
+
+import types.union_tracker.{tracker_fast_scalar_carrier, tracker_remaining_type};
+
+/// Returns `true` when [root] contains only wildcards, binders, bare atoms, or `or`-chains thereof.
+local is_bare_atom_or_wild(ast: AstArena, root: PatId) -> bool {
+  empty_pids: [PatId] = [];
+  loop {
+    initial .stack: [PatId] = [root];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, pid) = stack.pop() else #empty -> (empty_pids, -1);
+    match arena_pat(ast, pid) {
+      #wild -> {
+        stack' = rest;
+      },
+      #name(_) -> {
+        stack' = rest;
+      },
+      #error -> {
+        stack' = rest;
+      },
+      #atom(pa) -> if pa.fields.len == 0 && pa.ordered.len == 0 {
+        stack' = rest;
+      } else {
+        stack' = rest;
+        ok' = false;
+      },
+      #or(alts) -> {
+        stack' = rest.concat(alts);
+      },
+      _ -> {
+        stack' = rest;
+        ok' = false;
+      },
+    };
+  }.ok
+}
+
+/// Fast-path soundness check when [tracker] is in a single-carrier scalar fast mode.
+local fast_scalar_pat_is_sound(ast: AstArena, tracker: MatchTracker, arm_pat: PatId) -> bool {
+  c = tracker_fast_scalar_carrier(tracker);
+  if c < 0 { false } else if c == carrier_bit_index(#atom) { is_bare_atom_or_wild(ast, arm_pat) } else if c
+    == carrier_bit_index(#int) {
+    match arena_pat(ast, arm_pat) {
+      #int(_) -> true,
+      #range(_) -> true,
+      #wild -> true,
+      #name(_) -> true,
+      _ -> false,
+    }
+  } else if c == carrier_bit_index(#f64)
+    || c == carrier_bit_index(#f32)
+    || c == carrier_bit_index(#f16)
+    || c == carrier_bit_index(#bf16) {
+    match arena_pat(ast, arm_pat) { #float(_) -> true, #wild -> true, #name(_) -> true, _ -> false }
+  } else { false }
+}
+
+/// Records `!IsAnyAtom` guard on scalar literal patterns when [cur_ty] may also hold an atom.
+local mark_scalar_lit_guard(env: TypeEnv, pid: PatId, cur_ty: TypeId) -> TypeEnv {
+  if bitAnd(arena_carriers(env.arena, cur_ty).bits, carrier_mask(#atom).bits) != 0 {
+    plan = PatGuardPlan(guard_not_atom: true, active_field_order: [], undiscriminated: false);
+    env with { pat_guard_plans = env.pat_guard_plans.set(pid, plan) }
+  } else { env }
+}
+
+/// Validates integer range pattern distinguishability against [cur_ty].
+local check_range_node(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  pid: PatId,
+  cur_ty: TypeId,
+) -> TypeEnv {
+  c = arena_carriers(env.arena, cur_ty).bits;
+  if bitAnd(c, carrier_mask(#int).bits) == 0 { env } else {
+    allowed = bitOr(carrier_mask(#int).bits, carrier_mask(#atom).bits);
+    if bitAnd(c, bitXor(262143, allowed)) != 0 {
+      refuse_pat(
+        env,
+        ast,
+        it,
+        pid,
+        "integer range pattern cannot be distinguished from non-integer non-atom values",
+        cur_ty,
+      )
+    } else if bitAnd(c, carrier_mask(#atom).bits) != 0 {
+      plan = PatGuardPlan(guard_not_atom: true, active_field_order: [], undiscriminated: false);
+      env with { pat_guard_plans = env.pat_guard_plans.set(pid, plan) }
+    } else { env }
+  }
+}
+
+/// Checks whether [cur_ty] contains a tuple arm whose length differs from [expected_len].
+local has_mismatched_tuple_arity(env: TypeEnv, cur_ty: TypeId, expected_len: int) -> bool {
+  empty_tids: [TypeId] = [];
+  loop {
+    initial .stack: [TypeId] = [cur_ty];
+    initial .bad = false;
+    while stack.len > 0 && !bad;
+    (rest, tid) = stack.pop() else #empty -> (empty_tids, env.arena.never);
+    match arena_get(env.arena, tid) {
+      #tuple(elems) -> {
+        stack' = rest;
+        if elems.len != expected_len {
+          bad' = true;
+        };
+      },
+      #union(ms) -> {
+        stack' = rest.concat(ms);
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.bad
+}
+
+/// Validates tuple pattern carrier isolation, arity match, and element sub-patterns.
+local check_tuple_node(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  pid: PatId,
+  items: [PatId],
+  cur_ty: TypeId,
+  work: [(PatId, TypeId)],
+) -> (TypeEnv, [(PatId, TypeId)]) {
+  c = arena_carriers(env.arena, cur_ty).bits;
+  if bitAnd(c, carrier_mask(#tuple).bits) == 0 { (env, work) } else {
+    allowed = bitOr(carrier_mask(#tuple).bits, carrier_mask(#atom).bits);
+    if bitAnd(c, bitXor(262143, allowed)) != 0 {
+      (
+        refuse_pat(
+          env,
+          ast,
+          it,
+          pid,
+          "tuple pattern cannot be distinguished from non-tuple non-atom values",
+          cur_ty,
+        ),
+        work,
+      )
+    } else if has_mismatched_tuple_arity(env, cur_ty, items.len) {
+      (
+        refuse_pat(
+          env,
+          ast,
+          it,
+          pid,
+          "tuple pattern cannot be distinguished from tuples of different arity",
+          cur_ty,
+        ),
+        work,
+      )
+    } else {
+      e1 = if bitAnd(c, carrier_mask(#atom).bits) != 0 {
+        plan = PatGuardPlan(guard_not_atom: true, active_field_order: [], undiscriminated: false);
+        env with { pat_guard_plans = env.pat_guard_plans.set(pid, plan) }
+      } else { env };
+      st = loop {
+        initial i = items.len - 1;
+        initial .ar = e1.arena;
+        initial .w = work;
+        while i >= 0;
+        sub = items[i] else #outOfBounds -> -1;
+        pe = project_tuple_elem(ar, cur_ty.raw, items.len, i);
+        ar' = pe.arena;
+        w' = w.push((sub, TypeId(raw: pe.id)));
+        i' = i - 1;
+      };
+      (e1 with { arena = st.ar }, st.w)
+    }
+  }
+}
+
+/// Validates a `#atom` pattern payload against surviving residue [cur_ty].
+local check_atom_pat(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  pats: PatArena,
+  lowered: LoweredArmPat,
+  pid: PatId,
+  pa: PatAtom,
+  cur_ty: TypeId,
+  work: [(PatId, TypeId)],
+) -> (TypeEnv, [(PatId, TypeId)]) {
+  pp = project_atom_payload(env.arena, cur_ty.raw, pa.name.raw);
+  e1 = env with { arena = pp.arena };
+  pay_ty = TypeId(raw: pp.id);
+  if type_id_eq(pay_ty, e1.arena.never) { (e1, work) } else if pa.fields.len > 0 {
+    check_record_node(e1, ast, it, pats, lowered, pid, pa.fields, false, e1.arena.never, pay_ty, work)
+  } else if pa.ordered.len == 1 {
+    (e1, work.push((pa.ordered[0] else #outOfBounds -> -1, pay_ty)))
+  } else if pa.ordered.len > 1 {
+    if type_id_eq(pay_ty, e1.arena.any) {
+      w1 = loop {
+        initial i = pa.ordered.len - 1;
+        initial .w = work;
+        while i >= 0;
+        w' = w.push((pa.ordered[i] else #outOfBounds -> -1, pay_ty));
+        i' = i - 1;
+      }.w;
+      (e1, w1)
+    } else { check_tuple_node(e1, ast, it, pid, pa.ordered, pay_ty, work) }
+  } else { (e1, work) }
+}
+
+/// Validates one pattern AST node [pid] against surviving residue [cur_ty].
+local check_pat_node(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  pats: PatArena,
+  lowered: LoweredArmPat,
+  pid: PatId,
+  cur_ty: TypeId,
+  work: [(PatId, TypeId)],
+) -> (TypeEnv, [(PatId, TypeId)]) = match arena_pat(ast, pid) {
+  #none -> (env, work),
+  #wild -> (env, work),
+  #name(_) -> (env, work),
+  #error -> (env, work),
+  #is(_) -> (env, work),
+  #list(_) -> (env, work),
+  #or(alts) -> match extract_or_pat_spec(ast, it, alts) {
+    #none -> {
+      w1 = loop {
+        initial i = alts.len - 1;
+        initial .w = work;
+        while i >= 0;
+        w' = w.push((alts[i] else #outOfBounds -> -1, cur_ty));
+        i' = i - 1;
+      }.w;
+      (env, w1)
+    },
+    _ -> (env, work),
+  },
+  #atom(pa) -> check_atom_pat(env, ast, it, pats, lowered, pid, pa, cur_ty, work),
+  #range(_) -> (check_range_node(env, ast, it, pid, cur_ty), work),
+  #tuple(items) -> if items.len == 0 { (mark_scalar_lit_guard(env, pid, cur_ty), work) } else {
+    check_tuple_node(env, ast, it, pid, items, cur_ty, work)
+  },
+  #record(fields) -> check_record_node(
+    env,
+    ast,
+    it,
+    pats,
+    lowered,
+    pid,
+    fields,
+    false,
+    env.arena.never,
+    cur_ty,
+    work,
+  ),
+  #ctor(pc) -> match lowered_record_struct_ty(pats, lowered, pid) {
+    #none -> check_record_node(
+      env,
+      ast,
+      it,
+      pats,
+      lowered,
+      pid,
+      pc.fields,
+      false,
+      env.arena.never,
+      cur_ty,
+      work,
+    ),
+    sty -> check_record_node(env, ast, it, pats, lowered, pid, pc.fields, true, sty, cur_ty, work),
+  },
+  #bool(_) -> (mark_scalar_lit_guard(env, pid, cur_ty), work),
+  #int(_) -> (mark_scalar_lit_guard(env, pid, cur_ty), work),
+  #rat(_) -> (mark_scalar_lit_guard(env, pid, cur_ty), work),
+  #string(_) -> (mark_scalar_lit_guard(env, pid, cur_ty), work),
+  #float(_) -> (mark_scalar_lit_guard(env, pid, cur_ty), work),
+};
+
+/// Validates that every sub-pattern in [arm_pat] is runtime-distinguishable from pre-arm [tracker].
+check_arm_pat_soundness(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  tracker: MatchTracker,
+  pats: PatArena,
+  lowered: LoweredArmPat,
+  arm_pat: PatId,
+) -> TypeEnv {
+  if fast_scalar_pat_is_sound(ast, tracker, arm_pat) { env } else {
+    empty_work: [(PatId, TypeId)] = [];
+    (e0, w0, handled) = try_fast_record_arm(env, ast, it, tracker, pats, lowered, arm_pat, empty_work);
+    (e1, w1): (TypeEnv, [(PatId, TypeId)]) = if handled { (e0, w0) } else {
+      rem = tracker_remaining_type(tracker, e0.arena);
+      (e0 with { arena = rem.arena }, w0.push((arm_pat, TypeId(raw: rem.id))))
+    };
+    loop {
+      initial .e = e1;
+      initial .work: [(PatId, TypeId)] = w1;
+      while work.len > 0;
+      (w_rest, _pair_3) = work.pop() else #empty -> (empty_work, (-1, e.arena.never));
+      (pid, cur_ty) = _pair_3;
+      if type_id_eq(cur_ty, e.arena.never) {
+        work' = w_rest;
+      } else {
+        (e_next, w_next) = check_pat_node(e, ast, it, pats, lowered, pid, cur_ty, w_rest);
+        e' = e_next;
+        work' = w_next;
+      };
+    }.e
+  }
+}

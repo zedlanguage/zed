@@ -1,0 +1,231 @@
+//! Iterative AST facet extractor for `with store(...)` bindings (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/store_schema/ast_extract.rs
+
+import check.lit.{unescape_string_lit};
+
+import check.s5b_core.ports_meta.{StoreBackendKind};
+
+import check.store_schema.types.{
+  PortCommitStrength,
+  StoreCommitMode,
+  StoreDriftCheckMode,
+  e_store_binding_contract,
+};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Extracted surface metadata from a parsed `with store(...)` facet chain.
+struct ParsedStoreFacet {
+  kind: StoreBackendKind,
+  target_path: Utf8String,
+  file_codec_name: SymId | #none,
+  commit_strength: PortCommitStrength,
+  commit_mode: StoreCommitMode,
+  drift_check: StoreDriftCheckMode,
+  span: Span,
+}
+
+/// Result of [extract_store_facet_from_ast].
+type ExtractStoreFacetRes = #ok(ParsedStoreFacet | #none) | #err(DiagDoc);
+
+/// Decodes a string literal AST expression [eid] into its UTF-8 text.
+local extract_str_lit(ast: AstArena, it: StringInterner, eid: ExprId) -> Utf8String | #none {
+  match arena_expr(ast, eid) {
+    #string(sym) -> {
+      raw = interner_resolve_or_empty(it, sym);
+      match unescape_string_lit(raw) { #none -> raw, s -> s }
+    },
+    _ -> #none,
+  }
+}
+
+/// Parses a single `#atom` argument from a facet call (`commit`, `commitMode`, `check`).
+local parse_single_atom(ast: AstArena, it: StringInterner, args: [CallArg]) -> Utf8String | #none {
+  if args.len != 1 { #none } else {
+    a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    match a0.value {
+      #none -> #none,
+      ve -> match arena_expr(ast, ve) { #atom(sym) -> interner_resolve_or_empty(it, sym), _ -> #none },
+    }
+  }
+}
+
+/// Parses `store(postgres(sql("...")))` / `store(file("...", codec))` / `store(kv("..."))`.
+local parse_store_args(ast: AstArena, it: StringInterner, args: [CallArg], span: Span) -> #ok(
+  (StoreBackendKind, Utf8String, SymId | #none, Span),
+)
+  | #err(DiagDoc) {
+  if args.len != 1 {
+    #err(diag_error(e_store_binding_contract(), span, "`with store(...)` expects exactly one backend call"))
+  } else {
+    a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span:);
+    match a0.value {
+      #none -> #err(diag_error(e_store_binding_contract(), a0.span, "`with store(...)` requires a backend")),
+      arg_eid -> match arena_expr(ast, arg_eid) {
+        #call(c) -> match arena_expr(ast, c.callee) {
+          #name(bsym) -> {
+            bname = interner_resolve_or_empty(it, bsym);
+            if bname == "postgres" && c.args.len == 1 {
+              ia0 = c.args[0] else #outOfBounds -> a0;
+              path_opt = match ia0.value {
+                #none -> #none,
+                ve -> match arena_expr(ast, ve) {
+                  #string(_) -> extract_str_lit(ast, it, ve),
+                  #call(sc) -> if sc.args.len == 1 {
+                    sa0 = sc.args[0] else #outOfBounds -> a0;
+                    match sa0.value { #none -> #none, sve -> extract_str_lit(ast, it, sve) }
+                  } else { #none },
+                  _ -> #none,
+                },
+              };
+              match path_opt {
+                #none -> #err(diag_error(e_store_binding_contract(), span, "invalid postgres artifact")),
+                p -> #ok((#storePostgres, p, #none, span)),
+              }
+            } else if bname == "file" && (c.args.len == 1 || c.args.len == 2) {
+              ia0 = c.args[0] else #outOfBounds -> a0;
+              path_opt = match ia0.value { #none -> #none, ve -> extract_str_lit(ast, it, ve) };
+              codec_opt: SymId | #none = if c.args.len == 2 {
+                ia1 = c.args[1] else #outOfBounds -> a0;
+                match ia1.value {
+                  #none -> #none,
+                  ce -> match arena_expr(ast, ce) { #name(csym) -> csym, _ -> #none },
+                }
+              } else { #none };
+              match path_opt {
+                #none -> #err(diag_error(e_store_binding_contract(), span, "file requires path string")),
+                p -> #ok((#storeFile, p, codec_opt, span)),
+              }
+            } else if bname == "kv" && c.args.len == 1 {
+              ia0 = c.args[0] else #outOfBounds -> a0;
+              path_opt = match ia0.value { #none -> #none, ve -> extract_str_lit(ast, it, ve) };
+              match path_opt {
+                #none -> #err(diag_error(e_store_binding_contract(), span, "kv requires endpoint string")),
+                p -> #ok((#storeKv, p, #none, span)),
+              }
+            } else {
+              #err(diag_error(e_store_binding_contract(), span, "unknown store backend `" ++ bname ++ "`"))
+            }
+          },
+          _ -> #err(diag_error(e_store_binding_contract(), span, "`with store(...)` expects backend call")),
+        },
+        _ -> #err(diag_error(e_store_binding_contract(), span, "`with store(...)` expects backend call")),
+      },
+    }
+  }
+}
+
+/// Accumulator state for [extract_store_facet_from_ast].
+local struct StoreFacetAcc {
+  store_info: (StoreBackendKind, Utf8String, SymId | #none, Span) | #none,
+  commit_s: PortCommitStrength | #none,
+  commit_m: StoreCommitMode | #none,
+  drift_c: StoreDriftCheckMode | #none,
+  err: DiagDoc | #none,
+}
+
+/// Processes one sibling facet (`store`, `commit`, `commitMode`, `check`) onto [acc].
+local apply_store_facet(
+  acc: StoreFacetAcc,
+  ast: AstArena,
+  it: StringInterner,
+  fnm: Utf8String,
+  args: [CallArg],
+  sp: Span,
+) -> StoreFacetAcc = if fnm == "store" {
+  if match acc.store_info { #none -> false, _ -> true } {
+    acc with { err = diag_error(e_store_binding_contract(), sp, "duplicate `with store(...)` facet") }
+  } else {
+    match parse_store_args(ast, it, args, sp) {
+      #err(d) -> acc with { err = d },
+      #ok(s_info) -> acc with { store_info = s_info },
+    }
+  }
+} else if fnm == "commit" {
+  if match acc.commit_s { #none -> false, _ -> true } {
+    acc with { err = diag_error(e_store_binding_contract(), sp, "duplicate `with commit(...)` facet") }
+  } else {
+    match parse_single_atom(ast, it, args) {
+      #none -> acc with { err = diag_error(e_store_binding_contract(), sp, "commit expects atom") },
+      a -> if a == "transactional" { acc with { commit_s = #pcTransactional } } else if a == "idempotent" {
+        acc with { commit_s = #pcIdempotent }
+      } else if a == "raw" { acc with { commit_s = #pcRaw } } else {
+        acc with { err = diag_error(e_store_binding_contract(), sp, "unknown commit `#" ++ a ++ "`") }
+      },
+    }
+  }
+} else if fnm == "commitMode" {
+  if match acc.commit_m { #none -> false, _ -> true } {
+    acc with { err = diag_error(e_store_binding_contract(), sp, "duplicate commitMode facet") }
+  } else {
+    match parse_single_atom(ast, it, args) {
+      #none -> acc with { err = diag_error(e_store_binding_contract(), sp, "commitMode expects atom") },
+      a -> if a == "perWrite" { acc with { commit_m = #perWrite } } else if a == "generationWave" {
+        acc with { commit_m = #generationWave }
+      } else {
+        acc with { err = diag_error(e_store_binding_contract(), sp, "unknown commitMode `#" ++ a ++ "`") }
+      },
+    }
+  }
+} else if fnm == "check" {
+  if match acc.drift_c { #none -> false, _ -> true } {
+    acc with { err = diag_error(e_store_binding_contract(), sp, "duplicate check facet") }
+  } else {
+    match parse_single_atom(ast, it, args) {
+      #none -> acc with { err = diag_error(e_store_binding_contract(), sp, "check expects `#off`") },
+      a -> if a == "off" { acc with { drift_c = #offAssumed } } else {
+        acc with { err = diag_error(e_store_binding_contract(), sp, "unknown check mode `#" ++ a ++ "`") }
+      },
+    }
+  }
+} else { acc };
+
+/// Iteratively walks an `Expr::WithFacet` chain rooted at [root] and extracts `with store(...)` metadata.
+extract_store_facet_from_ast(ast: AstArena, root: ExprId, it: StringInterner) -> ExtractStoreFacetRes {
+  init_acc = StoreFacetAcc(store_info: #none, commit_s: #none, commit_m: #none, drift_c: #none, err: #none);
+  st = loop {
+    initial .cur = root;
+    initial .acc = init_acc;
+    initial .done = false;
+    while !done && match acc.err { #none -> true, _ -> false };
+    match arena_expr(ast, cur) {
+      #withFacet(wf) -> {
+        sp = match arena_expr_span(ast, cur) { #none -> span_synthetic(), s -> s };
+        fnm = interner_resolve_or_empty(it, wf.facet);
+        acc' = apply_store_facet(acc, ast, it, fnm, wf.args, sp);
+        cur' = wf.base;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.acc;
+  match st.err {
+    #none -> match st.store_info {
+      #none -> #ok(#none),
+      (kind, target_path, file_codec_name, span) -> #ok(
+        ParsedStoreFacet(
+          kind:,
+          target_path:,
+          file_codec_name:,
+          commit_strength: match st.commit_s { #none -> #pcTransactional, cs -> cs },
+          commit_mode: match st.commit_m { #none -> #generationWave, cm -> cm },
+          drift_check: match st.drift_c { #none -> #enforced, dc -> dc },
+          span:,
+        ),
+      ),
+    },
+    d -> #err(d),
+  }
+}

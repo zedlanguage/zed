@@ -1,0 +1,322 @@
+//! Iterative multi-level `discardTopDown` typing, heterogeneous-union non-array family decomposition, and
+//! `#boundary` key-widening (`V | K`) helpers.
+//!
+//! Mirrors: crates/zed-check/src/remap_topdown.rs
+
+import check.remap_lit.{CollShape, extract_collection_shape, wrap_atoms};
+
+import check.s5b_core.env.{TypeEnv, env_is_disjoint};
+
+import intern.interner.{SymId};
+
+import types.arena_ctors.{arena_atom, arena_atom_any_payload, arena_bounded_morphism, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, arena_unfolded_mu, type_id_eq};
+
+import types.arena_ops.{ty_inter, ty_union};
+
+import types.atoms.{without_atom_tag};
+
+import types.carrier.{carrier_mask};
+
+import zir.remap.{EmptyLevelPolicy};
+
+/// Split of a child value type into descendable non-array family arms vs leaf arms.
+local struct ChildFamilySplit { family: CollShape | #none, non_family: [TypeId], opaque_family: bool }
+
+/// One collected level of a nested non-array family for `discardTopDown`.
+local struct TopDownLevel { shape: CollShape, non_family: [TypeId], opaque_family: bool }
+
+/// Returns `true` when [ty]'s carriers may hold a `Map`, `Set`, or `Range`.
+local carriers_include_non_array_family(arena: TypeArena, ty: TypeId) -> bool {
+  c = arena_carriers(arena, ty).bits;
+  m = bitOr(carrier_mask(#map).bits, bitOr(carrier_mask(#set).bits, carrier_mask(#range).bits));
+  bitAnd(c, m) != 0
+}
+
+/// Accumulator state for iterative [split_non_array_family_arms].
+local struct SplitAcc {
+  vis: Set(int),
+  stack: [TypeId],
+  gs: [TypeId],
+  ps: [TypeId],
+  vs: [TypeId],
+  all_fin: bool,
+  non_fam: [TypeId],
+  opaque: bool,
+}
+
+/// Steps one node [cur] during [split_non_array_family_arms].
+local step_split_arm(arena: TypeArena, acc: SplitAcc, cur: TypeId) -> SplitAcc = match arena_get(arena, cur) {
+  #union(arms) -> {
+    w1 = loop {
+      initial i = arms.len - 1;
+      initial .s = acc.stack;
+      while i >= 0;
+      s' = s.push(arms[i] else #outOfBounds -> arena.never);
+      i' = i - 1;
+    }.s;
+    acc with { stack = w1 }
+  },
+  #mu(_, _) -> match arena_unfolded_mu(arena, cur) {
+    #none -> acc with { non_fam = acc.non_fam.push(cur) },
+    unf -> acc with { stack = acc.stack.push(unf) },
+  },
+  #morphism(g, p, v, fin) -> acc with {
+    gs = acc.gs.push(g),
+    ps = acc.ps.push(p),
+    vs = acc.vs.push(v),
+    all_fin = acc.all_fin && fin,
+  },
+  #set(elem) -> acc with { gs = acc.gs.push(arena.never), ps = acc.ps.push(elem), vs = acc.vs.push(elem) },
+  #range(elem, fin) -> acc with {
+    gs = acc.gs.push(elem),
+    ps = acc.ps.push(elem),
+    vs = acc.vs.push(elem),
+    all_fin = acc.all_fin && fin,
+  },
+  #any -> acc with { opaque = true, non_fam = acc.non_fam.push(cur) },
+  #neg(_) -> acc with {
+    opaque = acc.opaque || carriers_include_non_array_family(arena, cur),
+    non_fam = acc.non_fam.push(cur),
+  },
+  #inter(_) -> acc with {
+    opaque = acc.opaque || carriers_include_non_array_family(arena, cur),
+    non_fam = acc.non_fam.push(cur),
+  },
+  #diff(_, _) -> acc with {
+    opaque = acc.opaque || carriers_include_non_array_family(arena, cur),
+    non_fam = acc.non_fam.push(cur),
+  },
+  #never -> acc,
+  #none -> acc,
+  _ -> acc with { non_fam = acc.non_fam.push(cur) },
+};
+
+/// Decomposes a child value type [ty] into joined non-array family arms and leaf arms.
+local split_non_array_family_arms(arena: TypeArena, ty: TypeId) -> (TypeArena, ChildFamilySplit) {
+  init = SplitAcc(vis: Set(), stack: [ty], gs: [], ps: [], vs: [], all_fin: true, non_fam: [], opaque: false);
+  st = loop {
+    initial .acc = init;
+    while acc.stack.len > 0;
+    (s_rest, cur) = acc.stack.pop() else #empty -> ([], arena.never);
+    base = acc with { stack = s_rest };
+    acc' = if base.vis.contains(cur.raw) { base } else {
+      step_split_arm(arena, base with { vis = base.vis.insert(cur.raw) }, cur)
+    };
+  }.acc;
+  if st.ps.len == 0 {
+    (arena, ChildFamilySplit(family: #none, non_family: st.non_fam, opaque_family: st.opaque))
+  } else {
+    gi = ty_inter(arena, st.gs);
+    pu = ty_union(gi.arena, st.ps);
+    vu = ty_union(pu.arena, st.vs);
+    fam = CollShape(
+      guarantee: gi.id,
+      permission: pu.id,
+      val: vu.id,
+      finite: st.all_fin,
+      is_array: false,
+      is_set: false,
+    );
+    (vu.arena, ChildFamilySplit(family: fam, non_family: st.non_fam, opaque_family: st.opaque))
+  }
+}
+
+/// Collects nested non-array levels from [outer] downward without revisiting recursive cycles.
+local collect_top_down_levels(arena: TypeArena, outer: CollShape) -> (TypeArena, [TopDownLevel]) {
+  st = loop {
+    initial .ar = arena;
+    initial .levels: [TopDownLevel] = [];
+    initial .seen: Set(int) = Set();
+    initial .cur = outer;
+    initial .done = false;
+    while !done;
+    (a1, split) = split_non_array_family_arms(ar, cur.val);
+    ar' = a1;
+    match split.family {
+      #none -> {
+        levels' = levels.push(
+          TopDownLevel(shape: cur, non_family: split.non_family, opaque_family: split.opaque_family),
+        );
+        done' = true;
+      },
+      nxt -> if seen.contains(cur.val.raw) {
+        levels' = levels.push(
+          TopDownLevel(shape: cur, non_family: split.non_family.push(cur.val), opaque_family: true),
+        );
+        done' = true;
+      } else {
+        seen' = seen.insert(cur.val.raw);
+        levels' = levels.push(
+          TopDownLevel(shape: cur, non_family: split.non_family, opaque_family: split.opaque_family),
+        );
+        cur' = nxt;
+      },
+    };
+  };
+  (st.ar, st.levels)
+}
+
+/// Applies `#boundary` predicate atom semantics: strips `#boundary` and widens `val_ty` to `val_ty | key_ty`.
+apply_boundary_atom_typing(
+  env: TypeEnv,
+  boundary_sym: SymId,
+  val_ty: TypeId,
+  key_ty: TypeId,
+  pred_atom_ty: TypeId,
+) -> (TypeEnv, TypeId) {
+  if type_id_eq(pred_atom_ty, env.arena.never) { (env, val_ty) } else {
+    ba = arena_atom(env.arena, boundary_sym.raw);
+    bp = arena_atom_any_payload(ba.arena, boundary_sym.raw);
+    bu = ty_union(bp.arena, [ba.id, bp.id]);
+    e0 = env with { arena = bu.arena };
+    may_be_b = !env_is_disjoint(e0, pred_atom_ty, bu.id);
+    st = without_atom_tag(e0.arena, pred_atom_ty, boundary_sym.raw);
+    (a1, base) = if may_be_b {
+      u = ty_union(st.arena, [val_ty, key_ty]);
+      (u.arena, u.id)
+    } else { (st.arena, val_ty) };
+    wrap_atoms(e0 with { arena = a1 }, base, st.id)
+  }
+}
+
+/// Computes exact `(td_key_ty, td_val_ty)` input types for a `discardTopDown` callback across all depths.
+top_down_input_types(arena: TypeArena, shape: CollShape) -> (TypeArena, TypeId, TypeId) {
+  st = loop {
+    initial .ar = arena;
+    initial .prefix: [TypeId] = [shape.permission];
+    initial .keys: [TypeId] = [shape.permission];
+    initial .vals: [TypeId] = [shape.val];
+    initial .seen: Set(int) = Set();
+    initial .cur = shape.val;
+    initial .done = false;
+    while !done;
+    if seen.contains(cur.raw) {
+      keys' = keys.push(ar.any);
+      done' = true;
+    } else {
+      seen' = seen.insert(cur.raw);
+      (a1, split) = split_non_array_family_arms(ar, cur);
+      k1 = if split.opaque_family then keys.push(a1.any) else keys;
+      v1 = if split.opaque_family then vals.push(a1.any) else vals;
+      match split.family {
+        #none -> {
+          ar' = a1;
+          keys' = k1;
+          vals' = v1;
+          done' = true;
+        },
+        inner -> {
+          next_p = prefix.push(inner.permission);
+          tr = arena_tuple(a1, next_p);
+          ar' = tr.arena;
+          prefix' = next_p;
+          keys' = k1.push(tr.id);
+          vals' = v1.push(inner.val);
+          cur' = inner.val;
+        },
+      };
+    };
+  };
+  ku = ty_union(st.ar, st.keys);
+  vu = ty_union(ku.arena, st.vals);
+  (vu.arena, ku.id, vu.id)
+}
+
+/// Joins leaf arms, optional child filtered morphism, and opaque fallback map for one level.
+local finish_level_val(
+  arena: TypeArena,
+  leaves: [TypeId],
+  child_filtered: TypeId | #none,
+  opaque_family: bool,
+) -> (TypeArena, TypeId) {
+  l1 = match child_filtered { #none -> leaves, cf -> leaves.push(cf) };
+  (a1, l2) = if opaque_family {
+    am = arena_bounded_morphism(arena, arena.never, arena.any, arena.any, false);
+    (am.arena, l1.push(am.id))
+  } else { (arena, l1) };
+  if l2.len == 0 { (a1, a1.never) } else {
+    u = ty_union(a1, l2);
+    (u.arena, u.id)
+  }
+}
+
+/// Iteratively computes the filtered type of a nested family under [EmptyLevelPolicy].
+type_empty_level_filter_inner(
+  env: TypeEnv,
+  empty_dropped_ty: TypeId,
+  outer_ty: TypeId,
+  policy: EmptyLevelPolicy,
+  flag_dropped_atom: bool,
+) -> (TypeEnv, TypeId) {
+  (a0, outer_opt) = extract_collection_shape(env.arena, outer_ty);
+  match outer_opt {
+    #none -> (env with { arena = a0 }, outer_ty),
+    outer -> {
+      (a1, levels) = collect_top_down_levels(a0, outer);
+      st = loop {
+        initial .ar = a1;
+        initial .ls = levels;
+        initial .child: TypeId | #none = #none;
+        while ls.len > 0;
+        (l_rest, lvl) = ls.pop()
+          else #empty -> ([], TopDownLevel(shape: outer, non_family: [], opaque_family: false));
+        (a2, vty) = finish_level_val(ar, lvl.non_family, child, lvl.opaque_family);
+        preserve_outer = l_rest.len == 0 && match policy { #preserveEmpty -> true, #dropExplicit -> false };
+        guar = if preserve_outer then lvl.shape.guarantee else a2.never;
+        bm = arena_bounded_morphism(a2, guar, lvl.shape.permission, vty, lvl.shape.finite);
+        ar' = bm.arena;
+        ls' = l_rest;
+        child' = bm.id;
+      };
+      filtered = match st.child { #none -> outer_ty, c -> c };
+      drop_flag = flag_dropped_atom && match policy { #dropExplicit -> true, #preserveEmpty -> false };
+      if drop_flag {
+        u = ty_union(st.ar, [filtered, empty_dropped_ty]);
+        (env with { arena = u.arena }, u.id)
+      } else { (env with { arena = st.ar }, filtered) }
+    },
+  }
+}
+
+/// Computes the static output type of `discardTopDown(coll, pred)` across all nested family depths.
+type_top_down_discard(env: TypeEnv, boundary_sym: SymId, pure_r: TypeId, pred_atoms: TypeId) -> (
+  TypeEnv,
+  TypeId,
+) {
+  (a0, outer_opt) = extract_collection_shape(env.arena, pure_r);
+  match outer_opt {
+    #none -> (env with { arena = a0 }, pure_r),
+    outer -> {
+      (a1, levels) = collect_top_down_levels(a0, outer);
+      st = loop {
+        initial .e = env with { arena = a1 };
+        initial .ls = levels;
+        initial .child: TypeId | #none = #none;
+        while ls.len > 0;
+        (l_rest, lvl) = ls.pop()
+          else #empty -> ([], TopDownLevel(shape: outer, non_family: [], opaque_family: false));
+        (a2, vty) = finish_level_val(e.arena, lvl.non_family, child, lvl.opaque_family);
+        (e1, with_pred) = apply_boundary_atom_typing(
+          e with { arena = a2 },
+          boundary_sym,
+          vty,
+          lvl.shape.permission,
+          pred_atoms,
+        );
+        bm = arena_bounded_morphism(
+          e1.arena,
+          e1.arena.never,
+          lvl.shape.permission,
+          with_pred,
+          lvl.shape.finite,
+        );
+        e' = e1 with { arena = bm.arena };
+        ls' = l_rest;
+        child' = bm.id;
+      };
+      (st.e, match st.child { #none -> pure_r, c -> c })
+    },
+  }
+}

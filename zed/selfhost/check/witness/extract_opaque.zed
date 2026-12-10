@@ -1,0 +1,354 @@
+//! Exhaustive opaque dependency propagation helpers for non-algebraic AST expression forms in
+//! `check.witness.extract`, guaranteeing zero dropped coordinate or value-parameter dependencies.
+//!
+//! Mirrors: crates/zed-check/src/witness/extract_opaque.rs
+
+import check.witness.algebra.{opaque_empty};
+
+import check.witness.cert.{CanonicalIdTable, canonical_verified_call_key, stable_verified_call_id};
+
+import check.witness.types_ctx.{UniqueFieldInfo, WitnessContext, resolved_expr_def};
+
+import domains.injective.types.{FacetProofGrade, KeyExpr};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, FieldUpdate, MatchArm, Param, RecordField};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Iterative worklist frame shared by `check.witness.extract` and `extract_opaque`.
+type Frame = #frEval(ExprId)
+  | #frPushVal(KeyExpr)
+  | #frUnaryNeg
+  | #frBinary(BinOp)
+  | #frTuple(int)
+  | #frTag(int)
+  | #frVerifiedCall(int, int, FacetProofGrade, bool)
+  | #frOpaqueCombine(int, bool)
+  | #frBindLocal(SymId)
+  | #frBindMulti([SymId])
+  | #frDropTop
+  | #frBlockRestore([(int, KeyExpr | #none)]);
+
+/// Resolves an unindexed identifier symbol [sym] against [locals], key params, and value param.
+resolve_sym_only(ctx: WitnessContext, sym: SymId, locals: Map(int, KeyExpr)) -> KeyExpr = match locals.get(
+  sym.raw,
+) {
+  #notFound -> {
+    khit = loop i {
+      initial .found: int | #none = #none;
+      while i < ctx.key_params.len && match found { #none -> true, _ -> false };
+      (ksym, _, _) = ctx.key_params[i] else #outOfBounds -> (SymId(raw: 0), #none, ctx.arena.never);
+      if sym.raw == ksym.raw {
+        found' = i;
+      };
+    }.found;
+    match khit {
+      #none -> match ctx.value_param {
+        #none -> opaque_empty(),
+        (vsym, _) -> if sym.raw == vsym.raw { #opaque(depends_on_value: true, depends_on_coords: []) } else {
+          opaque_empty()
+        },
+      },
+      coord -> #coord(c: coord),
+    }
+  },
+  bound -> bound,
+};
+
+/// Pushes frames evaluating [args] (including punned `name:` shorthands) in reverse order.
+push_call_args(ctx: WitnessContext, args: [CallArg], locals: Map(int, KeyExpr), work: [Frame]) -> (
+  [Frame],
+  int,
+) {
+  st = loop {
+    initial i = args.len - 1;
+    initial .w = work;
+    initial .cnt = 0;
+    while i >= 0;
+    arg = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    match arg.value {
+      #none -> match arg.label {
+        #none -> {
+          cnt' = cnt + 0;
+        },
+        sym -> {
+          w' = w.push(#frPushVal(resolve_sym_only(ctx, sym, locals)));
+          cnt' = cnt + 1;
+        },
+      },
+      eid -> {
+        w' = w.push(#frEval(eid));
+        cnt' = cnt + 1;
+      },
+    };
+    i' = i - 1;
+  };
+  (st.w, st.cnt)
+}
+
+/// Pushes an `#frOpaqueCombine` over [children] in reverse evaluation order.
+push_opaque_children(work: [Frame], children: [ExprId]) -> [Frame] {
+  w0 = work.push(#frOpaqueCombine(children.len, false));
+  loop {
+    initial i = children.len - 1;
+    initial .w = w0;
+    while i >= 0;
+    w' = w.push(#frEval(children[i] else #outOfBounds -> -1));
+    i' = i - 1;
+  }.w
+}
+
+/// Dispatches `callee(args...)` as `#frTag`, `#frVerifiedCall`, or conservative `#frOpaqueCombine`.
+dispatch_call(
+  ctx: WitnessContext,
+  callee: ExprId,
+  args: [CallArg],
+  locals: Map(int, KeyExpr),
+  targets: CanonicalIdTable,
+  work: [Frame],
+) -> (CanonicalIdTable, [Frame]) {
+  match arena_expr(ctx.ast, callee) {
+    #atom(tag_sym) -> {
+      if args.len == 1 {
+        a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+        w0 = work.push(#frTag(tag_sym.raw));
+        (w1, _) = push_call_args(ctx, [a0], locals, w0);
+        (targets, w1)
+      } else {
+        arg_cnt = count_call_args(args);
+        w0 = work.push(#frTag(tag_sym.raw)).push(#frTuple(arg_cnt));
+        (w1, _) = push_call_args(ctx, args, locals, w0);
+        (targets, w1)
+      }
+    },
+    _ -> {
+      fn_hit = match resolved_expr_def(ctx.resolved, callee) {
+        #none -> #none,
+        def_id -> ctx.injective_fns.get(def_id.raw) else #notFound -> #none,
+      };
+      match fn_hit {
+        #none -> {
+          arg_cnt = count_call_args(args);
+          w0 = work.push(#frOpaqueCombine(arg_cnt + 1, false));
+          (w1, _) = push_call_args(ctx, args, locals, w0);
+          (targets, w1.push(#frEval(callee)))
+        },
+        info -> {
+          arg_cnt = count_call_args(args);
+          tid = stable_verified_call_id(info, ctx.interner);
+          tkey = canonical_verified_call_key(info, ctx.interner);
+          w0 = work.push(#frVerifiedCall(tid, arg_cnt, info.grade, info.bijective));
+          (w1, _) = push_call_args(ctx, args, locals, w0);
+          (targets.push((tid, tkey)), w1)
+        },
+      }
+    },
+  }
+}
+
+/// Counts non-empty call arguments (`value` or punned `label`).
+local count_call_args(args: [CallArg]) -> int = loop i {
+  initial .n = 0;
+  while i < args.len;
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  has = match a.value { #none -> match a.label { #none -> false, _ -> true }, _ -> true };
+  if has {
+    n' = n + 1;
+  };
+}.n;
+
+/// Dispatches `receiver.method(args...)` as an opaque dependency combiner.
+dispatch_method_call(
+  ctx: WitnessContext,
+  receiver: ExprId,
+  args: [CallArg],
+  locals: Map(int, KeyExpr),
+  work: [Frame],
+) -> [Frame] {
+  w0 = work.push(#frOpaqueCombine(1 + count_call_args(args), false));
+  (w1, _) = push_call_args(ctx, args, locals, w0);
+  w1.push(#frEval(receiver))
+}
+
+/// Dispatches a record display `{ f: e, pun: }` preserving punned fields.
+dispatch_record(
+  ctx: WitnessContext,
+  fields: [RecordField],
+  locals: Map(int, KeyExpr),
+  work: [Frame],
+) -> [Frame] {
+  w0 = work.push(#frOpaqueCombine(fields.len, false));
+  loop {
+    initial i = fields.len - 1;
+    initial .w = w0;
+    while i >= 0;
+    f = fields[i] else #outOfBounds -> RecordField(name: SymId(raw: 0), value: #none, span: span_synthetic());
+    w' = match f.value {
+      #none -> w.push(#frPushVal(resolve_sym_only(ctx, f.name, locals))),
+      ve -> w.push(#frEval(ve)),
+    };
+    i' = i - 1;
+  }.w
+}
+
+/// Dispatches `base else #atom -> body ...` preserving all child dependencies.
+dispatch_else(base: ExprId, arms: [ElseArm], work: [Frame]) -> [Frame] {
+  cs = loop i {
+    initial .out: [ExprId] = [base];
+    while i < arms.len;
+    a = arms[i] else #outOfBounds -> ElseArm(pat: #none, body: -1, span: span_synthetic());
+    out' = out.push(a.body);
+  }.out;
+  push_opaque_children(work, cs)
+}
+
+/// Dispatches `match scrutinee { arms... }` preserving scrutinee, guards, and bodies.
+dispatch_match(scrutinee: ExprId, arms: [MatchArm], work: [Frame]) -> [Frame] {
+  cs = loop i {
+    initial .out: [ExprId] = [scrutinee];
+    while i < arms.len;
+    a = arms[i] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+    o1 = match a.guard { #none -> out, g -> out.push(g) };
+    out' = o1.push(a.body);
+  }.out;
+  push_opaque_children(work, cs)
+}
+
+/// Dispatches `base with { field = val, ... }` preserving base and update expressions.
+dispatch_with(base: ExprId, updates: [FieldUpdate], work: [Frame]) -> [Frame] {
+  cs = loop i {
+    initial .out: [ExprId] = [base];
+    while i < updates.len;
+    u = updates[i] else #outOfBounds -> FieldUpdate(path: [], value: -1, span: span_synthetic());
+    out' = out.push(u.value);
+  }.out;
+  push_opaque_children(work, cs)
+}
+
+/// Dispatches `for ... [where guard] { body }` preserving iterators, guard, and body.
+dispatch_for(gens: [ForGen], guard: ExprId | #none, body: ExprId, work: [Frame]) -> [Frame] {
+  cs0 = loop i {
+    initial .out: [ExprId] = [];
+    while i < gens.len;
+    g = gens[i] else #outOfBounds -> ForGen(binders: [], iter: -1, span: span_synthetic());
+    out' = out.push(g.iter);
+  }.out;
+  cs1 = match guard { #none -> cs0, g -> cs0.push(g) };
+  push_opaque_children(work, cs1.push(body))
+}
+
+/// Dispatches a nested lambda `params -> body`, shadowing parameter names while preserving outer deps.
+dispatch_nested_lambda(params: [Param], body: ExprId, locals: Map(int, KeyExpr), work: [Frame]) -> (
+  Map(int, KeyExpr),
+  [Frame],
+) {
+  st = loop i {
+    initial .l = locals;
+    initial .saved: [(int, KeyExpr | #none)] = [];
+    while i < params.len;
+    p = params[i]
+      else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+    prev: KeyExpr | #none = l.get(p.name.raw) else #notFound -> #none;
+    saved' = saved.push((p.name.raw, prev));
+    l' = l.set(p.name.raw, opaque_empty());
+  };
+  (st.l, work.push(#frBlockRestore(st.saved)).push(#frOpaqueCombine(1, false)).push(#frEval(body)))
+}
+
+/// Dispatches a block `{ stmts; tail }` with scoped local bindings and restore frames.
+dispatch_block(
+  ctx: WitnessContext,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  locals: Map(int, KeyExpr),
+  work: [Frame],
+) -> [Frame] {
+  saved = loop i {
+    initial .out: [(int, KeyExpr | #none)] = [];
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    out' = match arena_stmt(ctx.ast, sid) {
+      #bind(b) -> loop j {
+        initial .o = out;
+        while j < b.targets.len;
+        t = b.targets[j] else #outOfBounds -> #wild;
+        o' = match t {
+          #name(sym) -> o.push((sym.raw, locals.get(sym.raw) else #notFound -> #none)),
+          #wild -> o,
+        };
+      }.o,
+      _ -> out,
+    };
+  }.out;
+  w0 = work.push(#frBlockRestore(saved));
+  w1 = match tail { #none -> w0.push(#frPushVal(opaque_empty())), t -> w0.push(#frEval(t)) };
+  loop {
+    initial i = stmts.len - 1;
+    initial .w = w1;
+    while i >= 0;
+    sid = stmts[i] else #outOfBounds -> -1;
+    w' = match arena_stmt(ctx.ast, sid) {
+      #bind(b) -> if b.targets.len == 1 {
+        t0 = b.targets[0] else #outOfBounds -> #wild;
+        match t0 {
+          #name(sym) -> w.push(#frBindLocal(sym)).push(#frEval(b.value)),
+          #wild -> w.push(#frDropTop).push(#frEval(b.value)),
+        }
+      } else {
+        ns = loop j {
+          initial .acc: [SymId] = [];
+          while j < b.targets.len;
+          t = b.targets[j] else #outOfBounds -> #wild;
+          acc' = match t { #name(sym) -> acc.push(sym), #wild -> acc };
+        }.acc;
+        w.push(#frBindMulti(ns)).push(#frEval(b.value))
+      },
+      #expr(e) -> w.push(#frDropTop).push(#frEval(e)),
+      _ -> w,
+    };
+    i' = i - 1;
+  }.w
+}
+
+/// Dispatches `receiver.field` recognizing Catalog Entry 9 `@unique` field projections.
+dispatch_field(ctx: WitnessContext, receiver: ExprId, field: SymId, work: [Frame]) -> [Frame] {
+  hit: KeyExpr | #none = match arena_expr(ctx.ast, receiver) {
+    #name(sym) -> {
+      rdef = resolved_expr_def(ctx.resolved, receiver);
+      loop i {
+        initial .found: KeyExpr | #none = #none;
+        while i < ctx.key_params.len && match found { #none -> true, _ -> false };
+        (ksym, kdef, kty) = ctx.key_params[i] else #outOfBounds -> (SymId(raw: 0), #none, ctx.arena.never);
+        same = match rdef {
+          #none -> sym.raw == ksym.raw,
+          a -> match kdef { #none -> sym.raw == ksym.raw, b -> a.raw == b.raw },
+        };
+        if same {
+          u_opt = ctx.unique_fields.get((kty.raw, field.raw)) else #notFound -> #none;
+          if match u_opt { #none -> false, _ -> true } {
+            u = match u_opt {
+              #none -> UniqueFieldInfo(field:, grade: #unknown, transactional: false),
+              x -> x,
+            };
+            found' = #uniqueField(
+              field_id: field.raw,
+              receiver_coord: i,
+              grade: u.grade,
+              transactional: u.transactional,
+            );
+          };
+        };
+      }.found
+    },
+    _ -> #none,
+  };
+  match hit { #none -> push_opaque_children(work, [receiver]), uf -> work.push(#frPushVal(uf)) }
+}

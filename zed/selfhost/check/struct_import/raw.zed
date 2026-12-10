@@ -1,0 +1,369 @@
+//! Iterative bottom-up `StructField::Import` raw-field expansion keyed by lexical resolver [DefId].
+//!
+//! Mirrors: crates/zed-check/src/struct_import/raw.rs
+
+import check.s5b_core.env.{TypeEnv, env_push_diag};
+
+import check.ty_lower.{e_unknown_type};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_type_span};
+
+import syntax.ast.decl_item.{StructField, StructFieldImport};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Unlowered field collected during iterative `struct` `import` expansion.
+struct RawStructField {
+  name: SymId,
+  ast_ty: int,
+  is_local: bool,
+  default_expr: ExprId | #none,
+  span: Span,
+  alias_spans: [Span],
+  ty_span: Span | #none,
+  from_import: bool,
+}
+
+/// Plan queued to finish lowering a `struct` without native recursion.
+struct StructLowerPlan {
+  def_id: DefId,
+  decl_id: DeclId,
+  name: SymId,
+  span: Span,
+  raw_fields: [RawStructField],
+}
+
+/// Unit-wide memoization cache for iterative `StructField::Import` flattening.
+struct StructImportCache {
+  resolved: Map(int, [RawStructField]),
+  reported_unknown: Set((int, int)),
+  reported_cycle: Set((int, int)),
+}
+
+/// Creates an empty [StructImportCache].
+struct_import_cache_new() -> StructImportCache = StructImportCache(
+  resolved: Map(),
+  reported_unknown: Set(),
+  reported_cycle: Set(),
+);
+
+/// Merges additional alias spans from [src] into [dst] without duplicates.
+merge_field_spans(dst: [Span], src: [Span]) -> [Span] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  sp = src[i] else #outOfBounds -> span_synthetic();
+  has = loop j {
+    initial .found = false;
+    while j < out.len && !found;
+    cur = out[j] else #outOfBounds -> span_synthetic();
+    if cur.file.raw == sp.file.raw && cur.start.raw == sp.start.raw && cur.end.raw == sp.end.raw {
+      found' = true;
+    };
+  }.found;
+  if !has {
+    out' = out.push(sp);
+  };
+}.out;
+
+/// Appends or merges [rf] into [out] using [seen] (`field_sym.raw -> idx`), preserving default overrides.
+local push_or_merge_raw(
+  seen: Map(int, int),
+  out: [RawStructField],
+  rf: RawStructField,
+  mark_imported: bool,
+) -> (Map(int, int), [RawStructField]) {
+  entry = if mark_imported then rf with { from_import = true } else rf;
+  match seen.get(entry.name.raw) {
+    #notFound -> (seen.set(entry.name.raw, out.len), out.push(entry)),
+    idx -> {
+      prev = out[idx] else #outOfBounds -> entry;
+      merged_aliases = merge_field_spans(
+        merge_field_spans(prev.alias_spans, [entry.span]),
+        entry.alias_spans,
+      );
+      next_def = match entry.default_expr {
+        #none -> prev.default_expr,
+        d -> if !entry.from_import || match prev.default_expr { #none -> true, _ -> false } { d } else {
+          prev.default_expr
+        },
+      };
+      upd = if !entry.from_import {
+        entry with { default_expr = next_def, alias_spans = merged_aliases }
+      } else { prev with { default_expr = next_def, alias_spans = merged_aliases } };
+      next_out = if idx >= 0 && idx < out.len { out.set(idx, upd) else #outOfBounds -> [] } else { out };
+      (seen, next_out)
+    },
+  }
+}
+
+/// Deduplicates a flat `[RawStructField]` list while marking entries inherited.
+local dedup_raw_fields(raw_fields: [RawStructField]) -> [RawStructField] {
+  if raw_fields.len <= 1 { raw_fields } else {
+    loop i {
+      initial .seen: Map(int, int) = Map();
+      initial .out: [RawStructField] = [];
+      while i < raw_fields.len;
+      rf = raw_fields[i]
+        else #outOfBounds -> RawStructField(
+          name: SymId(raw: 0),
+          ast_ty: -1,
+          is_local: false,
+          default_expr: #none,
+          span: span_synthetic(),
+          alias_spans: [],
+          ty_span: #none,
+          from_import: true,
+        );
+      (s1, o1) = push_or_merge_raw(seen, out, rf, true);
+      seen' = s1;
+      out' = o1;
+    }.out
+  }
+}
+
+/// Resolves a `StructField::Import` target to its owning [DefId].
+local resolve_import_target(
+  env: TypeEnv,
+  resolved_opt: ResolvedUnit | #none,
+  decl_id: DeclId,
+  f_idx: int,
+  path: [SymId],
+) -> DefId | #none {
+  from_res: DefId | #none = match resolved_opt {
+    #none -> #none,
+    ru -> match ru.tables.struct_import_res.get((decl_id, f_idx)) {
+      #notFound -> #none,
+      res -> match res { #resSingle(d) -> d, _ -> #none },
+    },
+  };
+  match from_res {
+    #none -> if path.len == 1 {
+      s0 = path[0] else #outOfBounds -> SymId(raw: 0);
+      env.struct_by_name.get(s0.raw) else #notFound -> #none
+    } else { #none },
+    d -> d,
+  }
+}
+
+/// Collects merged raw fields for a single struct [def_id] once its import dependencies are ready.
+local collect_single_raw_fields(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved_opt: ResolvedUnit | #none,
+  cache: StructImportCache,
+  local_res: Map(int, [RawStructField]),
+  def_id: DefId,
+  as_imported: bool,
+) -> [RawStructField] = match env.struct_ast_decls.get(def_id.raw) {
+  #notFound -> [],
+  decl_id -> match arena_decl(ast, decl_id) {
+    #struct(sd) -> loop i {
+      initial .seen: Map(int, int) = Map();
+      initial .out: [RawStructField] = [];
+      while i < sd.fields.len;
+      f = sd.fields[i]
+        else #outOfBounds -> #import(StructFieldImport(path: [], args: [], span: span_synthetic()));
+      match f {
+        #import(imp) -> {
+          t_opt = resolve_import_target(env, resolved_opt, decl_id, i, imp.path);
+          if match t_opt { #none -> false, _ -> true } {
+            tdef = match t_opt { #none -> DefId(raw: 0), d -> d };
+            dep_fields: [RawStructField] = match cache.resolved.get(tdef.raw) {
+              #notFound -> local_res.get(tdef.raw) else #notFound -> [],
+              fs -> fs,
+            };
+            st = loop j {
+              initial .si = seen;
+              initial .oi = out;
+              while j < dep_fields.len;
+              df = dep_fields[j]
+                else #outOfBounds -> RawStructField(
+                  name: SymId(raw: 0),
+                  ast_ty: -1,
+                  is_local: false,
+                  default_expr: #none,
+                  span: span_synthetic(),
+                  alias_spans: [],
+                  ty_span: #none,
+                  from_import: true,
+                );
+              (s1, o1) = push_or_merge_raw(si, oi, df, true);
+              si' = s1;
+              oi' = o1;
+            };
+            seen' = st.si;
+            out' = st.oi;
+          };
+        },
+        #typed(tf) -> {
+          rf = RawStructField(
+            name: tf.name,
+            ast_ty: tf.ty,
+            is_local: tf.is_local,
+            default_expr: tf.default,
+            span: tf.span,
+            alias_spans: [],
+            ty_span: arena_type_span(ast, tf.ty),
+            from_import: as_imported,
+          );
+          (s1, o1) = push_or_merge_raw(seen, out, rf, as_imported);
+          seen' = s1;
+          out' = o1;
+        },
+      };
+    }.out,
+    _ -> [],
+  },
+};
+
+/// Scans direct `StructField::Import` dependencies of [decl_id] and queues unvisited targets.
+local push_raw_import_deps(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved_opt: ResolvedUnit | #none,
+  it: StringInterner,
+  cache: StructImportCache,
+  active: Set(int),
+  decl_id: DeclId,
+  work0: [(DefId, bool)],
+  hit_cycle: bool,
+) -> (TypeEnv, StructImportCache, [(DefId, bool)], bool) = match arena_decl(ast, decl_id) {
+  #struct(sd) -> {
+    res = loop i {
+      initial .es = env;
+      initial .cs = cache;
+      initial .ws = work0;
+      initial .cyc = hit_cycle;
+      while i < sd.fields.len;
+      f = sd.fields[i]
+        else #outOfBounds -> #import(StructFieldImport(path: [], args: [], span: span_synthetic()));
+      is_imp = match f { #import(_) -> true, #typed(_) -> false };
+      if is_imp {
+        imp = match f {
+          #import(x) -> x,
+          #typed(_) -> StructFieldImport(path: [], args: [], span: span_synthetic()),
+        };
+        imp_path: [SymId] = imp.path;
+        match resolve_import_target(es, resolved_opt, decl_id, i, imp_path) {
+          #none -> {
+            key = (decl_id, i);
+            if !cs.reported_unknown.contains(key) {
+              cs' = cs with { reported_unknown = cs.reported_unknown.insert(key) };
+              nm = if imp_path.len > 0 {
+                interner_resolve_or_empty(it, imp_path[0] else #outOfBounds -> SymId(raw: 0))
+              } else { "?" };
+              es' = env_push_diag(
+                es,
+                diag_error(e_unknown_type(), imp.span, "unknown imported struct `" ++ nm ++ "`"),
+              );
+            };
+          },
+          tdef -> if active.contains(tdef.raw) {
+            cyc' = true;
+            key = (decl_id, i);
+            if !cs.reported_cycle.contains(key) {
+              cs' = cs with { reported_cycle = cs.reported_cycle.insert(key) };
+              es' = env_push_diag(es, diag_error(e_unknown_type(), imp.span, "cyclic struct field import"));
+            };
+          } else {
+            ws' = ws.push((tdef, false));
+          },
+        };
+      };
+    };
+    (res.es, res.cs, res.ws, res.cyc)
+  },
+  _ -> (env, cache, work0, hit_cycle),
+};
+
+/// Iteratively expands `StructField::Import` chains for [root_def] bottom-up with cycle detection.
+collect_raw_fields(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved_opt: ResolvedUnit | #none,
+  it: StringInterner,
+  cache: StructImportCache,
+  root_def: DefId,
+) -> (TypeEnv, StructImportCache, StructLowerPlan | #none) = match env.struct_ast_decls.get(root_def.raw) {
+  #notFound -> (env, cache, #none),
+  root_decl -> match arena_decl(ast, root_decl) {
+    #struct(rsd) -> {
+      root_span = match arena_decl_span(ast, root_decl) { #none -> span_synthetic(), sp -> sp };
+      st = loop {
+        initial .e = env;
+        initial .c = cache;
+        initial .active: Set(int) = Set();
+        initial .local_res: Map(int, [RawStructField]) = Map();
+        initial .stack: [(DefId, bool)] = [(root_def, false)];
+        initial .hit_cycle = false;
+        initial .raw_out: [RawStructField] = [];
+        while stack.len > 0;
+        empty_stack: [(DefId, bool)] = [];
+        (s_rest, _pair_8) = stack.pop() else #empty -> (empty_stack, (root_def, true));
+        (def_id, ready) = _pair_8;
+        if def_id.raw != root_def.raw && (c.resolved.contains(def_id.raw) || local_res.contains(def_id.raw)) {
+          stack' = s_rest;
+          if local_res.contains(def_id.raw) {
+            hit_cycle' = true;
+          };
+        } else if !ready {
+          a1 = active.insert(def_id.raw);
+          decl_id = e.struct_ast_decls.get(def_id.raw) else #notFound -> -1;
+          (e1, c1, w1, cyc1) = push_raw_import_deps(
+            e,
+            ast,
+            resolved_opt,
+            it,
+            c,
+            a1,
+            decl_id,
+            s_rest.push((def_id, true)),
+            hit_cycle,
+          );
+          e' = e1;
+          c' = c1;
+          active' = a1;
+          stack' = w1;
+          hit_cycle' = cyc1;
+        } else {
+          active' = active.remove(def_id.raw);
+          as_imp = def_id.raw != root_def.raw;
+          merged = collect_single_raw_fields(e, ast, resolved_opt, c, local_res, def_id, as_imp);
+          stack' = s_rest;
+          if def_id.raw == root_def.raw {
+            raw_out' = merged;
+            if !hit_cycle && !c.resolved.contains(root_def.raw) {
+              c' = c with { resolved = c.resolved.set(root_def.raw, dedup_raw_fields(merged)) };
+            };
+          } else if hit_cycle {
+            local_res' = local_res.set(def_id.raw, merged);
+          } else {
+            c' = c with { resolved = c.resolved.set(def_id.raw, merged) };
+          };
+        };
+      };
+      (
+        st.e,
+        st.c,
+        StructLowerPlan(
+          def_id: root_def,
+          decl_id: root_decl,
+          name: rsd.name,
+          span: root_span,
+          raw_fields: st.raw_out,
+        ),
+      )
+    },
+    _ -> (env, cache, #none),
+  },
+};

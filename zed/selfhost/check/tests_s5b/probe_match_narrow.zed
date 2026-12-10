@@ -1,0 +1,97 @@
+//! Pure-Zed differential probes for occurrence narrowing, pattern matching, structural records, and
+//! `with`-update prefix trees (`narrow*`, `match_*`, `record*`, `struct_import*`).
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import check.match_check.{complete_match_arm, finish_match, prepare_match_arm, start_match};
+
+import check.narrow_core.{apply_var_cmp_const, flip_cmp, negate_cmp};
+
+import check.narrow_float.{try_narrow_float_cmp};
+
+import check.narrow_union.{try_narrow_const_cmp};
+
+import check.record_ctor.{build_with_tree};
+
+import check.s5b_core.env.{env_effective_type, env_new};
+
+import check.s5b_core.env_tx.{env_set_def_type};
+
+import check.struct_import.collect.{
+  scoped_struct_map_bind,
+  scoped_struct_map_get,
+  scoped_struct_map_new,
+  scoped_struct_map_pop,
+  scoped_struct_map_push,
+};
+
+import ds.id.{int_to_str};
+
+import intern.interner.{interner_intern, interner_new};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.expr_ops.{FieldUpdate};
+
+import types.arena_ctors.{arena_int_interval};
+
+import types.print.{format_type};
+
+import domains.interval.{iv_from_i64};
+
+/// Probes `apply_var_cmp_const` integer narrowing (`x >= lo` and `x != hole`) and unreachability.
+probe_narrow_var_const(lo: int, hi: int, cmp_val: int) -> Utf8String {
+  it = interner_new();
+  (e0, it1) = env_new(it);
+  d = DefId(raw: 1);
+  r0 = arena_int_interval(e0.arena, iv_from_i64(lo, hi));
+  e1 = env_set_def_type(e0 with { arena = r0.arena }, d, r0.id);
+  e2 = apply_var_cmp_const(e1, d, #ge, cmp_val);
+  e3 = apply_var_cmp_const(e2, d, #ne, cmp_val);
+  ty_s = match env_effective_type(e3, d) { #none -> "none", t -> format_type(e3.arena, it1, t.raw) };
+  flag = if e3.unreachable then "dead" else "live";
+  _ = (flip_cmp(#lt), negate_cmp(#le), try_narrow_float_cmp, try_narrow_const_cmp);
+  flag ++ ":" ++ ty_s
+}
+
+/// Probes `build_with_tree` grouping shared prefixes (`c.x = 1, c.y = 2`) and rejecting overlaps.
+probe_with_tree(duplicate: bool) -> Utf8String {
+  it0 = interner_new();
+  (it1, sc) = interner_intern(it0, "c");
+  (it2, sx) = interner_intern(it1, "x");
+  (it3, sy) = interner_intern(it2, "y");
+  sp = span_synthetic();
+  upds = if duplicate {
+    [FieldUpdate(path: [sc], value: 1, span: sp), FieldUpdate(path: [sc, sx], value: 2, span: sp)]
+  } else {
+    [FieldUpdate(path: [sc, sx], value: 1, span: sp), FieldUpdate(path: [sc, sy], value: 2, span: sp)]
+  };
+  match build_with_tree(upds, it3) {
+    #ok(roots) -> "ok:" ++ int_to_str(roots.len),
+    #err(errs) -> "err:" ++ int_to_str(errs.len),
+  }
+}
+
+/// Keeps match-checking entrypoints linked in the module graph for full-package typechecking.
+probe_match_entrypoints() -> int {
+  _ = (start_match, prepare_match_arm, complete_match_arm, finish_match);
+  1
+}
+
+/// Probes undo-logged lexical `ScopedStructMap` push/bind/pop behavior.
+probe_scoped_struct_map() -> int {
+  it0 = interner_new();
+  (it1, sa) = interner_intern(it0, "A");
+  m0 = scoped_struct_map_bind(scoped_struct_map_new(), sa, 10);
+  m1 = scoped_struct_map_bind(scoped_struct_map_push(m0), sa, 20);
+  inner_v = match scoped_struct_map_get(m1, sa) { #none -> -1, d -> d };
+  (m2, changed) = scoped_struct_map_pop(m1);
+  outer_v = match scoped_struct_map_get(m2, sa) { #none -> -1, d -> d };
+  _ = it1;
+  inner_v * 100 + outer_v + (if changed then 1 else 0)
+}
+
+/// Entry point exercising narrowing, with-tree, and scoped struct maps.
+main() -> int = probe_scoped_struct_map();

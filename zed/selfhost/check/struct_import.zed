@@ -1,0 +1,298 @@
+//! Strictly iterative, lexically scoped, cycle-safe `StructField::Import` structural flattening keyed by
+//! canonical `DeclId` (`design/04-01 §4.2`).
+//!
+//! Mirrors: crates/zed-check/src/struct_import.rs
+
+import check.struct_import.collect.{
+  CollectTask,
+  FlattenedStructField,
+  ScopedStructMap,
+  collect_field_type_structs,
+  merge_flat_field,
+  peel_annots,
+  peel_struct_decl_name,
+  push_decl_exprs,
+  resolve_direct_imports,
+  scoped_struct_map_bind,
+  scoped_struct_map_in_nested,
+  scoped_struct_map_new,
+  scoped_struct_map_pop,
+  step_collect_expr,
+};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{DeclStruct, StructField, StructFieldImport};
+
+import syntax.ast.ids.{DeclId};
+
+/// Per-struct entry stored inside [UnitStructTable].
+local struct StructEntry {
+  name: SymId,
+  annots: [Annot],
+  fields: [StructField],
+  import_slots: [DeclId | #none],
+  direct_imports: [DeclId],
+}
+
+/// Unit-wide lexically scoped index of all top-level and nested `Decl::Struct` declarations.
+struct UnitStructTable {
+  entries: Map(int, StructEntry),
+  top_by_name: Map(int, DeclId),
+  decl_order: [DeclId],
+  field_ty_structs: Map((int, int), DeclId),
+  flat_pool: [FlattenedStructField],
+  flat_spans: Map(int, (int, int)),
+}
+
+/// Returns a synthetic fallback [FlattenedStructField] for unreachable bounds arms.
+local dummy_flat() -> FlattenedStructField = FlattenedStructField(
+  owner_decl: -1,
+  owner_struct: SymId(raw: 0),
+  is_local: false,
+  name: SymId(raw: 0),
+  ty: -1,
+  default_expr: #none,
+  span: span_synthetic(),
+  from_import: true,
+);
+
+/// Builds the merged flattened field slice for one [decl_id] from already-resolved dependencies.
+local flatten_one_entry(
+  tbl: UnitStructTable,
+  local_res: Map(int, [FlattenedStructField]),
+  decl_id: DeclId,
+) -> [FlattenedStructField] = match tbl.entries.get(decl_id) {
+  #notFound -> [],
+  ent -> loop i {
+    initial .seen: Map(int, int) = Map();
+    initial .out: [FlattenedStructField] = [];
+    while i < ent.fields.len;
+    f = ent.fields[i]
+      else #outOfBounds -> #import(StructFieldImport(path: [], args: [], span: span_synthetic()));
+    match f {
+      #import(_) -> {
+        slot_opt = ent.import_slots[i] else #outOfBounds -> #none;
+        has_tgt = match slot_opt { #none -> false, _ -> true };
+        if has_tgt {
+          tgt = match slot_opt { #none -> -1, d -> d };
+          dep_fs: [FlattenedStructField] = match tbl.flat_spans.get(tgt) {
+            #notFound -> local_res.get(tgt) else #notFound -> [],
+            (st_off, st_len) -> tbl.flat_pool.slice(st_off, st_off + st_len),
+          };
+          st = loop j {
+            initial .si = seen;
+            initial .oi = out;
+            while j < dep_fs.len;
+            df = (dep_fs[j] else #outOfBounds -> dummy_flat()) with { from_import = true };
+            (s1, o1) = merge_flat_field(si, oi, df);
+            si' = s1;
+            oi' = o1;
+          };
+          seen' = st.si;
+          out' = st.oi;
+        };
+      },
+      #typed(tf) -> {
+        ff = FlattenedStructField(
+          owner_decl: decl_id,
+          owner_struct: ent.name,
+          is_local: tf.is_local,
+          name: tf.name,
+          ty: tf.ty,
+          default_expr: tf.default,
+          span: tf.span,
+          from_import: false,
+        );
+        (s1, o1) = merge_flat_field(seen, out, ff);
+        seen' = s1;
+        out' = o1;
+      },
+    };
+  }.out,
+};
+
+/// Precomputes flat field spans for all acyclic structs in [tbl] in bottom-up postorder.
+local precompute_acyclic(tbl: UnitStructTable) -> UnitStructTable {
+  loop idx {
+    initial .t = tbl;
+    while idx < t.decl_order.len;
+    root = t.decl_order[idx] else #outOfBounds -> -1;
+    if !t.flat_spans.contains(root) {
+      res = loop {
+        initial .ct = t;
+        initial .active: Set(int) = Set();
+        initial .local_m: Map(int, [FlattenedStructField]) = Map();
+        initial .work: [(DeclId, bool)] = [(root, false)];
+        initial .cyc = false;
+        while work.len > 0;
+        empty_work: [(DeclId, bool)] = [];
+        (w_rest, _pair_2) = work.pop() else #empty -> (empty_work, (-1, true));
+        (did, ready) = _pair_2;
+        if ct.flat_spans.contains(did) || local_m.contains(did) {
+          work' = w_rest;
+          if local_m.contains(did) {
+            cyc' = true;
+          };
+        } else if !ready {
+          a1 = active.insert(did);
+          w0 = w_rest.push((did, true));
+          imp_st = match ct.entries.get(did) {
+            #notFound -> {
+              .ws = w0;
+              .hit = cyc;
+            },
+            ent -> loop k {
+              initial .ws = w0;
+              initial .hit = cyc;
+              while k < ent.direct_imports.len;
+              dep = ent.direct_imports[k] else #outOfBounds -> -1;
+              if a1.contains(dep) {
+                hit' = true;
+              } else if !ct.flat_spans.contains(dep) && !local_m.contains(dep) {
+                ws' = ws.push((dep, false));
+              };
+            },
+          };
+          active' = a1;
+          work' = imp_st.ws;
+          cyc' = imp_st.hit;
+        } else {
+          active' = active.remove(did);
+          fs = flatten_one_entry(ct, local_m, did);
+          work' = w_rest;
+          if cyc {
+            local_m' = local_m.set(did, fs);
+          } else {
+            off = ct.flat_pool.len;
+            ct' = ct with {
+              flat_pool = ct.flat_pool.concat(fs),
+              flat_spans = ct.flat_spans.set(did, (off, fs.len)),
+            };
+          };
+        };
+      };
+      t' = res.ct;
+    };
+  }.t
+}
+
+/// Seeds top-level `Decl::Struct` entries into `(top_by_name, scope)`.
+local seed_top_structs(ast: AstArena, top_decls: [DeclId]) -> (Map(int, DeclId), ScopedStructMap) {
+  st = loop i {
+    initial .top: Map(int, DeclId) = Map();
+    initial .sc = scoped_struct_map_new();
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    hit = peel_struct_decl_name(ast, raw_id);
+    if match hit { #none -> false, _ -> true } {
+      (nm, inner_id) = match hit { #none -> (SymId(raw: 0), -1), p -> p };
+      top' = top.set(nm.raw, inner_id);
+      sc' = scoped_struct_map_bind(sc, nm, inner_id);
+    };
+  };
+  (st.top, st.sc)
+}
+
+/// Indexes every top-level and block-local `Decl::Struct` in [top_decls] and precomputes acyclic fields.
+unit_struct_table_from_unit(ast: AstArena, top_decls: [DeclId]) -> UnitStructTable {
+  (top_map, init_sc) = seed_top_structs(ast, top_decls);
+  init_stack = loop {
+    initial i = top_decls.len - 1;
+    initial .s: [CollectTask] = [];
+    while i >= 0;
+    s' = s.push(#ctDecl(top_decls[i] else #outOfBounds -> -1));
+    i' = i - 1;
+  }.s;
+  walked = loop {
+    initial .entries: Map(int, StructEntry) = Map();
+    initial .order: [DeclId] = [];
+    initial .fty_s: Map((int, int), DeclId) = Map();
+    initial .sc = init_sc;
+    initial .stack = init_stack;
+    while stack.len > 0;
+    (s_rest, task) = stack.pop() else #empty -> ([], #ctPopScope);
+    match task {
+      #ctPopScope -> {
+        (sc1, _) = scoped_struct_map_pop(sc);
+        sc' = sc1;
+        stack' = s_rest;
+      },
+      #ctDecl(raw_id) -> {
+        (annots, inner_id) = peel_annots(ast, raw_id);
+        match arena_decl(ast, inner_id) {
+          #none -> {
+            stack' = s_rest;
+          },
+          decl -> {
+            stack' = push_decl_exprs(decl, s_rest);
+            is_struct = match decl { #struct(_) -> true, _ -> false };
+            if is_struct {
+              sd = match decl {
+                #struct(x) -> x,
+                _ -> DeclStruct(is_local: false, name: SymId(raw: 0), type_params: [], fields: []),
+              };
+              sc1 = if scoped_struct_map_in_nested(sc) {
+                scoped_struct_map_bind(sc, sd.name, inner_id)
+              } else { sc };
+              (slots, direct) = resolve_direct_imports(sd.fields, sc1);
+              fty_s' = collect_field_type_structs(ast, inner_id, sd.fields, sc1, fty_s);
+              if !entries.contains(inner_id) {
+                order' = order.push(inner_id);
+              };
+              ent = StructEntry(
+                name: sd.name,
+                annots:,
+                fields: sd.fields,
+                import_slots: slots,
+                direct_imports: direct,
+              );
+              entries' = entries.set(inner_id, ent);
+              sc' = sc1;
+            };
+          },
+        };
+      },
+      #ctExpr(eid) -> {
+        (sc1, s1) = step_collect_expr(ast, eid, sc, s_rest);
+        sc' = sc1;
+        stack' = s1;
+      },
+    };
+  };
+  tbl = UnitStructTable(
+    entries: walked.entries,
+    top_by_name: top_map,
+    decl_order: walked.order,
+    field_ty_structs: walked.fty_s,
+    flat_pool: [],
+    flat_spans: Map(),
+  );
+  precompute_acyclic(tbl)
+}
+
+/// Returns the flattened `StructField::Import` fields for [root_decl] in declaration order.
+unit_struct_table_expand_fields(tbl: UnitStructTable, root_decl: DeclId) -> [FlattenedStructField] {
+  match tbl.flat_spans.get(root_decl) {
+    #notFound -> if !tbl.entries.contains(root_decl) { [] } else { flatten_one_entry(tbl, Map(), root_decl) },
+    (off, len) -> tbl.flat_pool.slice(off, off + len),
+  }
+}
+
+/// Resolves a struct type name referenced inside [owner_decl]'s field types.
+unit_struct_table_resolve_field_struct(tbl: UnitStructTable, owner_decl: DeclId, sym: SymId) -> DeclId
+  | #none = tbl.field_ty_structs.get((owner_decl, sym.raw)) else #notFound -> #none;
+
+/// Returns the direct import target `DeclId`s for [decl_id].
+unit_struct_table_direct_imports(tbl: UnitStructTable, decl_id: DeclId) -> [DeclId] = match tbl.entries.get(
+  decl_id,
+) {
+  #notFound -> [],
+  ent -> ent.direct_imports,
+};

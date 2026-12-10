@@ -1,0 +1,160 @@
+//! Piecewise integer `if`/`else if`/`else` guard extraction for `check.witness.extract`.
+//!
+//! Mirrors: crates/zed-check/src/witness/piecewise_ast.rs
+
+import check.lit.{eval_const_int};
+
+import check.witness.cert.{CanonicalIdTable};
+
+import check.witness.types_ctx.{WitnessContext, resolved_expr_def};
+
+import domains.injective.types.{KeyExpr, PieceBranch};
+
+import domains.interval.{Interval, iv_at_least, iv_at_most, iv_is_empty, iv_meet, iv_top};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+/// Unwraps a zero-statement `{ tail }` block expression to its inner tail.
+local unwrap_single_block(ctx: WitnessContext, eid: ExprId) -> ExprId = match arena_expr(ctx.ast, eid) {
+  #block(blk) -> if blk.stmts.len == 0 { match blk.tail { #none -> eid, t -> t } } else { eid },
+  _ -> eid,
+};
+
+/// Resolves [eid] to a key parameter coordinate index `0..d` unless shadowed in [locals].
+local expr_as_key_coord(ctx: WitnessContext, eid: ExprId, locals: Map(int, KeyExpr)) -> int | #none {
+  match arena_expr(ctx.ast, eid) {
+    #name(sym) -> if locals.contains(sym.raw) { #none } else {
+      rdef = resolved_expr_def(ctx.resolved, eid);
+      loop i {
+        initial .hit: int | #none = #none;
+        while i < ctx.key_params.len && match hit { #none -> true, _ -> false };
+        (ksym, kdef, _) = ctx.key_params[i] else #outOfBounds -> (SymId(raw: 0), #none, ctx.arena.never);
+        same = match rdef {
+          #none -> sym.raw == ksym.raw,
+          a -> match kdef { #none -> sym.raw == ksym.raw, b -> a.raw == b.raw },
+        };
+        if same {
+          hit' = i;
+        };
+      }.hit
+    },
+    _ -> #none,
+  }
+}
+
+/// Splits an integer comparison `k op c` into `(true_interval, false_interval)`.
+local cmp_intervals(op: BinOp, c: int) -> (Interval, Interval) | #none = match op {
+  #lt -> (iv_at_most(c - 1), iv_at_least(c)),
+  #le -> (iv_at_most(c), iv_at_least(c + 1)),
+  #gt -> (iv_at_least(c + 1), iv_at_most(c)),
+  #ge -> (iv_at_least(c), iv_at_most(c - 1)),
+  _ -> #none,
+};
+
+/// Flips ordering operator direction (`<` <-> `>`, `<=` <-> `>=`).
+local flip_ord(op: BinOp) -> BinOp | #none = match op {
+  #lt -> #gt,
+  #le -> #ge,
+  #gt -> #lt,
+  #ge -> #le,
+  _ -> #none,
+};
+
+/// Parses a single integer guard `k < c` or `c > k` into `(coord, then_iv, else_iv)`.
+local parse_int_guard(ctx: WitnessContext, cond: ExprId, locals: Map(int, KeyExpr)) -> (
+  int,
+  Interval,
+  Interval,
+)
+  | #none = match arena_expr(ctx.ast, cond) {
+  #binary(b) -> match expr_as_key_coord(ctx, b.lhs, locals) {
+    #none -> match eval_const_int(ctx.ast, ctx.interner, b.lhs) {
+      #none -> #none,
+      c -> match expr_as_key_coord(ctx, b.rhs, locals) {
+        #none -> #none,
+        coord -> match flip_ord(b.op) {
+          #none -> #none,
+          fop -> match cmp_intervals(fop, c) { #none -> #none, (t, f) -> (coord, t, f) },
+        },
+      },
+    },
+    coord -> match eval_const_int(ctx.ast, ctx.interner, b.rhs) {
+      #none -> #none,
+      c -> match cmp_intervals(b.op, c) { #none -> #none, (t, f) -> (coord, t, f) },
+    },
+  },
+  _ -> #none,
+};
+
+/// Extracts an `if k < c { e1 } else if k < c2 { e2 } else { e3 }` chain into `#piecewise`.
+try_extract_if_piecewise(
+  ctx: WitnessContext,
+  root: ExprId,
+  locals: Map(int, KeyExpr),
+  targets: CanonicalIdTable,
+  extract_fn: (Map(int, KeyExpr), CanonicalIdTable, ExprId) -> (Map(int, KeyExpr), CanonicalIdTable, KeyExpr),
+) -> (Map(int, KeyExpr), CanonicalIdTable, KeyExpr | #none) {
+  st = loop {
+    initial .cur = root;
+    initial .loc = locals;
+    initial .tgs = targets;
+    initial .coord_opt: int | #none = #none;
+    initial .rem = iv_top();
+    initial .branches: [PieceBranch] = [];
+    initial .done = false;
+    initial .failed = false;
+    while !done && !failed;
+    match arena_expr(ctx.ast, cur) {
+      #if(ife) -> match parse_int_guard(ctx, ife.cond, loc) {
+        #none -> {
+          failed' = true;
+        },
+        (coord, then_iv, else_iv) -> {
+          mismatch = match coord_opt { #none -> false, prev -> prev != coord };
+          if mismatch {
+            failed' = true;
+          } else {
+            coord_opt' = coord;
+            active_then = iv_meet(rem, then_iv);
+            (l1, t1, then_expr) = extract_fn(loc, tgs, unwrap_single_block(ctx, ife.then_branch));
+            loc' = l1;
+            tgs' = t1;
+            if !iv_is_empty(active_then) {
+              branches' = branches.push(PieceBranch(domain: active_then, expr: then_expr));
+            };
+            rem' = iv_meet(rem, else_iv);
+            match ife.else_branch {
+              #none -> {
+                failed' = true;
+              },
+              eb -> {
+                cur' = unwrap_single_block(ctx, eb);
+              },
+            };
+          };
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if st.failed { (st.loc, st.tgs, #none) } else {
+    match st.coord_opt {
+      #none -> (st.loc, st.tgs, #none),
+      coord -> {
+        (l2, t2, else_expr) = extract_fn(st.loc, st.tgs, st.cur);
+        bs = if !iv_is_empty(st.rem) { st.branches.push(PieceBranch(domain: st.rem, expr: else_expr)) } else {
+          st.branches
+        };
+        (l2, t2, #piecewise(coord:, branches: bs))
+      },
+    }
+  }
+}

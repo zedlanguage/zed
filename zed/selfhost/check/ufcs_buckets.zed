@@ -1,0 +1,217 @@
+//! First-parameter dispatch buckets (`ParamBucket`, `OverloadBuckets`) and infix precedence guard
+//! (`E_INFIX_PRECEDENCE`) with verified closed parenthesization repairs (`design/04-03 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/ufcs_buckets.rs
+
+import check.repairs.{wrap_span_repair};
+
+import check.s5b_core.diag_helpers.{e_infix_precedence};
+
+import check.s5b_core.env.{TypeEnv, env_push_diag};
+
+import check.s5b_core.types_base.{FnSig, OverloadBuckets, ParamBucket, dummy_param_sig};
+
+import diag.model.{diag_error, diag_with_repair};
+
+import domains.interval.{iv_as_singleton, iv_is_empty};
+
+import domains.product.{idom_contains};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get};
+
+import types.carrier.{Carrier, carrier_bit_index, carrier_from_bit};
+
+/// Classifies a parameter [TypeId] into its finest sound first-argument [ParamBucket].
+classify_param_bucket(arena: TypeArena, ty: TypeId) -> ParamBucket = match arena_get(arena, ty) {
+  #int(dom) -> if iv_is_empty(dom.interval) { #pbWide } else {
+    match iv_as_singleton(dom.interval) {
+      #none -> #pbWide,
+      val -> if idom_contains(dom, val) then #pbIntLit(val) else #pbWide,
+    }
+  },
+  #atom(sym) -> #pbAtom(sym),
+  #atomPayload(tag, _) -> #pbAtomPayload(tag),
+  #tuple(elems) -> #pbTupleArity(elems.len),
+  _ -> #pbWide,
+};
+
+/// Returns the single [Carrier] bit if [ty] inhabits strictly one carrier, else `#none`.
+single_carrier_of(arena: TypeArena, ty: TypeId) -> Carrier | #none {
+  bits = arena_carriers(arena, ty).bits;
+  if bits <= 0 || bitAnd(bits, bits - 1) != 0 { #none } else {
+    idx = loop {
+      initial cur = bits;
+      initial .b = 0;
+      while cur > 1;
+      cur' = cur div 2;
+      b' = b + 1;
+    }.b;
+    carrier_from_bit(idx)
+  }
+}
+
+/// Returns the parent carrier index for a [ParamBucket] (`-1` for `#pbWide`).
+param_bucket_carrier_idx(b: ParamBucket) -> int = match b {
+  #pbIntLit(_) -> carrier_bit_index(#int),
+  #pbAtom(_) -> carrier_bit_index(#atom),
+  #pbAtomPayload(_) -> carrier_bit_index(#atom),
+  #pbTupleArity(_) -> carrier_bit_index(#tuple),
+  #pbWide -> -1,
+};
+
+/// Builds a pre-bucketed [OverloadBuckets] index over [candidates] in `O(|candidates|)`.
+build_overload_buckets(env: TypeEnv, candidates: [DefId]) -> OverloadBuckets {
+  st = loop i {
+    initial .by_int: Map(int, [DefId]) = Map();
+    initial .by_atom: Map(int, [DefId]) = Map();
+    initial .by_atom_payload: Map(int, [DefId]) = Map();
+    initial .by_tuple_arity: Map(int, [DefId]) = Map();
+    initial .wide: [DefId] = [];
+    while i < candidates.len;
+    def_id = candidates[i] else #outOfBounds -> DefId(raw: 0);
+    key: ParamBucket = match env.fn_sigs.get(def_id.raw) {
+      #notFound -> #pbWide,
+      sig -> if sig.params.len == 0 { #pbWide } else {
+        p0 = sig.params[0] else #outOfBounds -> dummy_param_sig();
+        if p0.has_default then #pbWide else classify_param_bucket(env.arena, p0.ty)
+      },
+    };
+    match key {
+      #pbIntLit(v) -> {
+        cur: [DefId] = by_int.get(v) else #notFound -> [];
+        by_int' = by_int.set(v, cur.push(def_id));
+      },
+      #pbAtom(s) -> {
+        cur: [DefId] = by_atom.get(s) else #notFound -> [];
+        by_atom' = by_atom.set(s, cur.push(def_id));
+      },
+      #pbAtomPayload(s) -> {
+        cur: [DefId] = by_atom_payload.get(s) else #notFound -> [];
+        by_atom_payload' = by_atom_payload.set(s, cur.push(def_id));
+      },
+      #pbTupleArity(k) -> {
+        cur: [DefId] = by_tuple_arity.get(k) else #notFound -> [];
+        by_tuple_arity' = by_tuple_arity.set(k, cur.push(def_id));
+      },
+      #pbWide -> {
+        wide' = wide.push(def_id);
+      },
+    };
+  };
+  OverloadBuckets(
+    by_int: st.by_int,
+    by_atom: st.by_atom,
+    by_atom_payload: st.by_atom_payload,
+    by_tuple_arity: st.by_tuple_arity,
+    wide: st.wide,
+    all: candidates,
+  )
+}
+
+/// Probes [buckets] in `O(1)` for first argument type [arg0_ty], returning matching bucket + `wide`.
+buckets_collect_for_arg0(buckets: OverloadBuckets, arena: TypeArena, arg0_ty: TypeId) -> [DefId] | #none {
+  empty_defs: [DefId] = [];
+  match classify_param_bucket(arena, arg0_ty) {
+    #pbIntLit(v) -> (buckets.by_int.get(v) else #notFound -> empty_defs).concat(buckets.wide),
+    #pbAtom(s) -> (buckets.by_atom.get(s) else #notFound -> empty_defs).concat(buckets.wide),
+    #pbAtomPayload(s) -> (buckets.by_atom_payload.get(s) else #notFound -> empty_defs).concat(buckets.wide),
+    #pbTupleArity(k) -> (buckets.by_tuple_arity.get(k) else #notFound -> empty_defs).concat(buckets.wide),
+    #pbWide -> #none,
+  }
+}
+
+/// Returns `true` when [eid] is a negative numeric literal (`-1`, `-2.5`, `-3r`), exempt on RHS of `~op~`.
+local is_rhs_neg_lit(ast: AstArena, eid: ExprId) -> bool = match arena_expr(ast, eid) {
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(ast, u.operand) {
+      #int(_) -> true,
+      #float(_) -> true,
+      #rat(_) -> true,
+      _ -> false,
+    },
+    #not -> false,
+  },
+  _ -> false,
+};
+
+/// Returns `true` when [eid] is an unparenthesized operator forbidden directly adjacent to `~op~`.
+local is_ambiguous_infix_operand(ast: AstArena, eid: ExprId, is_rhs: bool) -> bool = match arena_expr(
+  ast,
+  eid,
+) {
+  #binary(b) -> match b.op {
+    #add -> true,
+    #sub -> true,
+    #mul -> true,
+    #div -> true,
+    #intDiv -> true,
+    #mod -> true,
+    #pow -> true,
+    #concat -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    #eq -> true,
+    #ne -> true,
+    #and -> true,
+    #or -> true,
+    _ -> false,
+  },
+  #unary(_) -> !(is_rhs && is_rhs_neg_lit(ast, eid)),
+  _ -> false,
+};
+
+/// Checks `lhs ~op~ rhs` for unparenthesized operator precedence conflicts (`design/04-03 §4.1`).
+check_infix_precedence(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  source: Utf8String | #none,
+  op_sym: SymId,
+  lhs: ExprId,
+  rhs: ExprId,
+  span: Span,
+) -> TypeEnv {
+  bad_l = is_ambiguous_infix_operand(ast, lhs, false);
+  bad_r = is_ambiguous_infix_operand(ast, rhs, true);
+  if !bad_l && !bad_r { env } else {
+    op_name = interner_resolve_or_empty(it, op_sym);
+    msg = "infix call `~" ++ op_name ++ "~` requires parentheses around adjacent operators";
+    d0 = diag_error(e_infix_precedence(), span, msg);
+    lhs_sp = match arena_expr_span(ast, lhs) { #none -> span, sp -> sp };
+    rhs_sp = match arena_expr_span(ast, rhs) { #none -> span, sp -> sp };
+    d1 = if bad_l {
+      desc_s = "parenthesize left operand of `~" ++ op_name ++ "~`";
+      match wrap_span_repair(lhs_sp, "(", ")", desc_s, source) { #none -> d0, r -> diag_with_repair(d0, r) }
+    } else { d0 };
+    d2 = if bad_r {
+      desc_s = "parenthesize right operand of `~" ++ op_name ++ "~`";
+      match wrap_span_repair(rhs_sp, "(", ")", desc_s, source) { #none -> d1, r -> diag_with_repair(d1, r) }
+    } else { d1 };
+    env_push_diag(env, d2)
+  }
+}
+
+/// Builds a concise display signature `name(p0, ...)` for overload diagnostics.
+format_fn_sig_brief(sig: FnSig, it: StringInterner) -> Utf8String {
+  nm = interner_resolve_or_empty(it, sig.name);
+  ps = loop i {
+    initial .s = "";
+    while i < sig.params.len;
+    p = sig.params[i] else #outOfBounds -> dummy_param_sig();
+    pn = interner_resolve_or_empty(it, p.name);
+    s' = if i == 0 then pn else s ++ ", " ++ pn;
+  }.s;
+  nm ++ "(" ++ ps ++ ")"
+}

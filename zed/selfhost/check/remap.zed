@@ -1,0 +1,267 @@
+//! Remap conservation law typing (`Repack`, `Widen`, `Truncate`, empty-level preservation), `.rekey` /
+//! `.group` / `.inverse` / `.image` / `.where` / `.map` / `classes` dispatch (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/remap.rs
+
+import check.remap_filter.{CallbackInput, check_discard_op, check_map_op, check_remap_callback};
+
+import check.remap_lit.{CollShape, extract_collection_shape, synthesize_widening_cert, wrap_atoms};
+
+import check.remap_ops.{check_image_op, check_inverse_op, check_rekey_op};
+
+import check.s5b_core.diag_helpers.{invalid_op_diag, push_constrained_diag};
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.s5b_core.types_base.{RemapPlan, ResolvedCallArg};
+
+import check.witness.types_ctx.{InjectiveFnInfo, UniqueFieldInfo};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_bounded_morphism};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import zir.remap.{ZirClassesMode};
+
+/// Resolved collection/remap operation kind recorded per checked expression.
+type RemapOpKind = #roRekey(bool, bool, bool, bool)
+  | #roGroup(bool, bool)
+  | #roDiscard(bool, bool, bool)
+  | #roInverse
+  | #roImage
+  | #roClasses(ZirClassesMode);
+
+/// Checks `.group(f)` producing a widened nested morphism `K' ->? (K ->? V)`.
+check_group_op(
+  env: TypeEnv,
+  it: StringInterner,
+  call_id: ExprId,
+  pure_r: TypeId,
+  shape: CollShape,
+  key_arg: ResolvedCallArg,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  spec = CallbackInput(
+    op_name: "group",
+    fn_ty: key_arg.ty,
+    unary_in: shape.val,
+    binary_in_k: shape.permission,
+    binary_in_v: shape.val,
+    span: key_arg.span,
+  );
+  (e1, _, fn_atoms, out_key_ty) = check_remap_callback(env, it, spec);
+  _ = synthesize_widening_cert(2);
+  inner = arena_bounded_morphism(e1.arena, e1.arena.never, shape.permission, shape.val, shape.finite);
+  outer = arena_bounded_morphism(inner.arena, inner.arena.never, out_key_ty, inner.id, shape.finite);
+  plan = RemapPlan(
+    expr_id: call_id,
+    move_kind: #rmWiden,
+    source_ty: pure_r,
+    result_ty: outer.id,
+    key_levels: 2,
+    preserves_cardinality: true,
+    span:,
+  );
+  e2 = e1 with {
+    arena = outer.arena,
+    remaps = e1.remaps with { plans = e1.remaps.plans.set(call_id, plan) },
+  };
+  wrap_atoms(e2, outer.id, fn_atoms)
+}
+
+/// Checks `classes(links)` classifying graph input mode (`PairSeq`/`PairSet`/`LinkMap`/`AdjMap`).
+check_classes_op(env: TypeEnv, it: StringInterner, call_id: ExprId, links_ty: TypeId, span: Span) -> (
+  TypeEnv,
+  TypeId,
+  ZirClassesMode | #none,
+) {
+  ea = extract_atoms(env.arena, links_ty);
+  pa = without_atoms(ea.arena, links_ty);
+  e0 = env with { arena = pa.arena };
+  classified: (TypeId, ZirClassesMode) | #none = match arena_get(e0.arena, pa.id) {
+    #array(elem, _) -> match arena_get(e0.arena, elem) {
+      #tuple(es) -> if es.len == 2 { (es[0] else #outOfBounds -> e0.arena.any, #pairSeq) } else { #none },
+      _ -> #none,
+    },
+    #set(elem) -> match arena_get(e0.arena, elem) {
+      #tuple(es) -> if es.len == 2 { (es[0] else #outOfBounds -> e0.arena.any, #pairSet) } else { #none },
+      _ -> #none,
+    },
+    #morphism(_, perm, val, _) -> match arena_get(e0.arena, val) {
+      #set(_) -> (perm, #adjMap),
+      #morphism(_, _, _, _) -> (perm, #adjMap),
+      _ -> (perm, #linkMap),
+    },
+    _ -> #none,
+  };
+  match classified {
+    #none -> {
+      d = invalid_op_diag(
+        e0.arena,
+        it,
+        span,
+        "classes",
+        [pa.id],
+        "`classes` expects a pair array, pair set, link map, or adjacency map",
+      );
+      (push_constrained_diag(e0, it, d), e0.arena.never, #none)
+    },
+    (node_ty, mode) -> {
+      inner = arena_bounded_morphism(e0.arena, e0.arena.never, node_ty, e0.arena.unit, true);
+      outer = arena_bounded_morphism(inner.arena, inner.arena.never, node_ty, inner.id, true);
+      plan = RemapPlan(
+        expr_id: call_id,
+        move_kind: #rmWiden,
+        source_ty: pa.id,
+        result_ty: outer.id,
+        key_levels: 2,
+        preserves_cardinality: true,
+        span:,
+      );
+      e1 = e0 with {
+        arena = outer.arena,
+        remaps = e0.remaps with { plans = e0.remaps.plans.set(call_id, plan) },
+      };
+      (e2, res) = wrap_atoms(e1, outer.id, ea.id);
+      (e2, res, mode)
+    },
+  }
+}
+
+/// Dispatches one remap method body after receiver shape extraction.
+local dispatch_remap_shape(
+  e0: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  inj_fns: Map(int, InjectiveFnInfo),
+  u_fields: Map((int, int), UniqueFieldInfo),
+  boundary_sym: SymId,
+  call_id: ExprId,
+  recv_expr: ExprId,
+  pure_r: TypeId,
+  shape: CollShape,
+  method_name: Utf8String,
+  args: [ResolvedCallArg],
+  arg_exprs: [ExprId | #none],
+  source: Utf8String | #none,
+  span: Span,
+) -> (TypeEnv, TypeId | #none) {
+  def_arg = ResolvedCallArg(expr_id: -1, ty: e0.arena.never, label: #none, span:);
+  if method_name == "map" && args.len == 1 {
+    (em, t) = check_map_op(e0, it, call_id, pure_r, shape, args[0] else #outOfBounds -> def_arg, span);
+    (em, t)
+  } else if method_name == "where" && args.len == 1 {
+    p_e: ExprId | #none = arg_exprs[0] else #outOfBounds -> #none;
+    (ed, t) = check_discard_op(
+      e0,
+      ast,
+      resolved,
+      it,
+      boundary_sym,
+      call_id,
+      pure_r,
+      shape,
+      args[0] else #outOfBounds -> def_arg,
+      p_e,
+      false,
+      span,
+    );
+    (ed, t)
+  } else if method_name == "group" && args.len == 1 {
+    (eg, t) = check_group_op(e0, it, call_id, pure_r, shape, args[0] else #outOfBounds -> def_arg, span);
+    (eg, t)
+  } else if method_name == "rekey" && (args.len == 1 || args.len == 2) {
+    v_opt: ResolvedCallArg | #none = if args.len == 2 { args[1] else #outOfBounds -> def_arg } else { #none };
+    k_e: ExprId | #none = arg_exprs[0] else #outOfBounds -> #none;
+    (er, t) = check_rekey_op(
+      e0,
+      ast,
+      resolved,
+      it,
+      inj_fns,
+      u_fields,
+      call_id,
+      pure_r,
+      shape,
+      args[0] else #outOfBounds -> def_arg,
+      v_opt,
+      k_e,
+      source,
+      span,
+    );
+    (er, t)
+  } else if method_name == "inverse" && args.len == 0 {
+    (ei, t) = check_inverse_op(e0, ast, it, call_id, recv_expr, pure_r, shape, source, span);
+    (ei, t)
+  } else if method_name == "image" && args.len == 0 {
+    (ei, t) = check_image_op(e0, call_id, pure_r, shape, span);
+    (ei, t)
+  } else { (e0, #none) }
+}
+
+/// Dispatches surface remap methods (`.rekey`, `.group`, `.where`, `.map`, `.inverse`, `.image`).
+check_remap_method(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  inj_fns: Map(int, InjectiveFnInfo),
+  u_fields: Map((int, int), UniqueFieldInfo),
+  boundary_sym: SymId,
+  call_id: ExprId,
+  recv_expr: ExprId,
+  recv_ty: TypeId,
+  method_name: Utf8String,
+  args: [ResolvedCallArg],
+  arg_exprs: [ExprId | #none],
+  source: Utf8String | #none,
+  span: Span,
+) -> (TypeEnv, TypeId | #none) {
+  ea = extract_atoms(env.arena, recv_ty);
+  pa = without_atoms(ea.arena, recv_ty);
+  (a1, shape_opt) = extract_collection_shape(pa.arena, pa.id);
+  e0 = env with { arena = a1 };
+  match shape_opt {
+    #none -> (e0, #none),
+    shape -> {
+      (e1, core_opt) = dispatch_remap_shape(
+        e0,
+        ast,
+        resolved,
+        it,
+        inj_fns,
+        u_fields,
+        boundary_sym,
+        call_id,
+        recv_expr,
+        pa.id,
+        shape,
+        method_name,
+        args,
+        arg_exprs,
+        source,
+        span,
+      );
+      match core_opt {
+        #none -> (e1, #none),
+        core -> {
+          (e2, res) = if type_id_eq(ea.id, e1.arena.never) then (e1, core) else wrap_atoms(e1, core, ea.id);
+          (e2, res)
+        },
+      }
+    },
+  }
+}

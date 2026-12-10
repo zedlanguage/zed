@@ -1,0 +1,485 @@
+//! Constant range-bound evaluation, pre-signature top-level constant seeding, and exact integer / IEEE-754
+//! floating-point range refinement lowering (`[lo..=hi]`, `[lo..<hi]`, `[lo..]`).
+//!
+//! Mirrors: crates/zed-check/src/lit/range.rs
+
+import check.lit.{
+  e_invalid_range,
+  eval_float_bin_bits,
+  f64_bits_to_kind_bits,
+  float_singleton_domain,
+  int_to_f64_bits,
+  lit_float_kind_eq,
+  neg_f64_bits,
+  parse_decimal_f64_bits,
+  parse_int_lexeme,
+  round_f64_bits,
+  split_float_suffix_bytes,
+};
+
+import check.s5b_core.env.{TypeEnv, env_effective_type, env_push_diag};
+
+import check.s5b_core.env_tx.{env_set_def_type, env_set_scope_sym};
+
+import diag.model.{diag_error};
+
+import domains.bound.{Bound};
+
+import domains.core_float_bits.{bits_is_nan, bits_next_down, f64_neg_inf_bits, f64_pos_inf_bits};
+
+import domains.float_interval.{fiv_bounds, fiv_closed, fiv_empty};
+
+import domains.float_interval.carrier.{cf_from_bits, cf_to_f64_bits};
+
+import domains.interval.{iv_as_singleton, iv_closed, iv_is_empty};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_def};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, RangeKind};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_ctors.{arena_float, arena_int_interval, arena_int_singleton};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_inter};
+
+import types.float_domain.{FloatDomain, FloatKind, float_domain_kind};
+
+/// Packed AST bounds for [lower_range_refinement].
+struct RangeSpec { base: TypeId, low: ExprId | #none, kind: RangeKind, high: ExprId | #none, span: Span }
+
+/// Compile-time constant value evaluated from a range bound expression.
+type ConstRangeVal = #crInt(int) | #crFloat(int, FloatKind);
+
+/// Worklist step for iterative [eval_const_expr].
+local type EvalStep = #evDef(DefId) | #evFinishDef(DefId) | #evExpr(ExprId) | #evNeg | #evBin(BinOp);
+
+/// Extracts a singleton constant from [env] if [def_id] has a singleton int or float type.
+singleton_const_from_env(env: TypeEnv, def_id: DefId) -> ConstRangeVal | #none = match env_effective_type(
+  env,
+  def_id,
+) {
+  #none -> #none,
+  ty -> match arena_get(env.arena, ty) {
+    #int(dom) -> match iv_as_singleton(dom.interval) { #none -> #none, v -> #crInt(v) },
+    #float(fd) -> if fd.iv.may_nan { #none } else {
+      match fiv_bounds(fd.iv) {
+        #none -> #none,
+        (lo, hi) -> if lo.bits == hi.bits { #crFloat(cf_to_f64_bits(lo), float_domain_kind(fd)) } else {
+          #none
+        },
+      }
+    },
+    _ -> #none,
+  },
+};
+
+/// Evaluates a constant binary operation over two [ConstRangeVal] operands.
+local eval_const_bin(op: BinOp, lhs: ConstRangeVal | #none, rhs: ConstRangeVal | #none) -> ConstRangeVal
+  | #none = match lhs {
+  #none -> #none,
+  lv -> match rhs {
+    #none -> #none,
+    rv -> match (lv, rv) {
+      (#crInt(a), #crInt(b)) -> match op {
+        #add -> #crInt(a + b),
+        #sub -> #crInt(a - b),
+        #mul -> #crInt(a * b),
+        _ -> #none,
+      },
+      (a, b) -> {
+        kind_opt: FloatKind | #none = match (a, b) {
+          (#crFloat(_, k1), #crFloat(_, k2)) -> if lit_float_kind_eq(k1, k2) then k1 else #none,
+          (#crFloat(_, k), #crInt(_)) -> k,
+          (#crInt(_), #crFloat(_, k)) -> k,
+          _ -> #none,
+        };
+        match kind_opt {
+          #none -> #none,
+          k -> {
+            fa = match a {
+              #crFloat(x, _) -> round_f64_bits(x, k),
+              #crInt(n) -> round_f64_bits(int_to_f64_bits(n), k),
+            };
+            fb = match b {
+              #crFloat(x, _) -> round_f64_bits(x, k),
+              #crInt(n) -> round_f64_bits(int_to_f64_bits(n), k),
+            };
+            match eval_float_bin_bits(op, fa, fb, k) {
+              #none -> #none,
+              res -> if bits_is_nan(#f64, res) then #none else #crFloat(res, k),
+            }
+          },
+        }
+      },
+    },
+  },
+};
+
+/// Evaluates one `#evExpr` node pushing child steps or result value.
+local step_const_expr(
+  env_opt: TypeEnv | #none,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  target_float: FloatKind | #none,
+  seed_mode: bool,
+  eid: ExprId,
+  work: [EvalStep],
+  vals: [ConstRangeVal | #none],
+) -> ([EvalStep], [ConstRangeVal | #none]) = match arena_expr(ast, eid) {
+  #int(s) -> {
+    v: ConstRangeVal | #none = match interner_resolve(it, s) {
+      #none -> #none,
+      raw -> match parse_int_lexeme(raw, false) { #none -> #none, n -> #crInt(n) },
+    };
+    (work, vals.push(v))
+  },
+  #float(s) -> {
+    v: ConstRangeVal | #none = match interner_resolve(it, s) {
+      #none -> #none,
+      raw -> {
+        bs = loop i {
+          initial .out: [int] = [];
+          while i < raw.byte_len;
+          b = raw.byte_at(i) else #outOfBounds -> 0;
+          if b != 95 {
+            out' = out.push(b);
+          };
+        }.out;
+        (num_bs, explicit) = split_float_suffix_bytes(bs);
+        eff: FloatKind = match explicit { #none -> match target_float { #none -> #f64, tk -> tk }, ek -> ek };
+        match parse_decimal_f64_bits(num_bs, false) {
+          #none -> #none,
+          bits -> {
+            rb = round_f64_bits(bits, eff);
+            if bits_is_nan(#f64, rb) then #none else #crFloat(rb, eff)
+          },
+        }
+      },
+    };
+    (work, vals.push(v))
+  },
+  #name(_) -> match resolved.tables.expr_res.get(eid) {
+    #notFound -> (work, vals.push(#none)),
+    res -> match res {
+      #resSingle(d) -> if seed_mode { (work.push(#evDef(d)), vals) } else {
+        v: ConstRangeVal | #none = match env_opt { #none -> #none, e -> singleton_const_from_env(e, d) };
+        (work, vals.push(v))
+      },
+      _ -> (work, vals.push(#none)),
+    },
+  },
+  #unary(u) -> match u.op {
+    #neg -> (work.push(#evNeg).push(#evExpr(u.operand)), vals),
+    #not -> (work, vals.push(#none)),
+  },
+  #binary(b) -> {
+    ok = match b.op { #add -> true, #sub -> true, #mul -> true, #div -> true, _ -> false };
+    if ok { (work.push(#evBin(b.op)).push(#evExpr(b.rhs)).push(#evExpr(b.lhs)), vals) } else {
+      (work, vals.push(#none))
+    }
+  },
+  _ -> (work, vals.push(#none)),
+};
+
+/// Iteratively evaluates a compile-time constant expression with optional seed memoization.
+local eval_const_expr_iter(
+  env_opt: TypeEnv | #none,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  target_float: FloatKind | #none,
+  seed_mode: bool,
+  binds: Map(int, ExprId),
+  memo: Map(int, ConstRangeVal | #none),
+  start_step: EvalStep,
+) -> (Map(int, ConstRangeVal | #none), ConstRangeVal | #none) {
+  empty_work: [EvalStep] = [];
+  empty_vals: [ConstRangeVal | #none] = [];
+  st = loop {
+    initial .work: [EvalStep] = [start_step];
+    initial .vals: [ConstRangeVal | #none] = [];
+    initial .visiting: Set(int) = Set();
+    initial .cur_memo = memo;
+    while work.len > 0;
+    (w_rest, step) = work.pop() else #empty -> (empty_work, #evNeg);
+    match step {
+      #evDef(d) -> match cur_memo.get(d.raw) {
+        #notFound -> if visiting.contains(d.raw) {
+          work' = w_rest;
+          vals' = vals.push(#none);
+        } else {
+          match binds.get(d.raw) {
+            #notFound -> {
+              work' = w_rest;
+              vals' = vals.push(#none);
+            },
+            eid -> {
+              visiting' = visiting.insert(d.raw);
+              work' = w_rest.push(#evFinishDef(d)).push(#evExpr(eid));
+            },
+          }
+        },
+        cached -> {
+          work' = w_rest;
+          vals' = vals.push(cached);
+        },
+      },
+      #evFinishDef(d) -> {
+        top: ConstRangeVal | #none = if vals.len > 0 then (vals[vals.len - 1]
+          else #outOfBounds -> #none) else #none;
+        visiting' = visiting.remove(d.raw);
+        cur_memo' = cur_memo.set(d.raw, top);
+        work' = w_rest;
+      },
+      #evExpr(eid) -> {
+        (w1, v1) = step_const_expr(env_opt, ast, resolved, it, target_float, seed_mode, eid, w_rest, vals);
+        work' = w1;
+        vals' = v1;
+      },
+      #evNeg -> {
+        (v_rest, top) = vals.pop() else #empty -> (empty_vals, #none);
+        negated: ConstRangeVal | #none = match top {
+          #none -> #none,
+          #crInt(n) -> #crInt(-n),
+          #crFloat(x, k) -> #crFloat(neg_f64_bits(x), k),
+        };
+        work' = w_rest;
+        vals' = v_rest.push(negated);
+      },
+      #evBin(op) -> {
+        (v1, rhs) = vals.pop() else #empty -> (empty_vals, #none);
+        (v2, lhs) = v1.pop() else #empty -> (empty_vals, #none);
+        work' = w_rest;
+        vals' = v2.push(eval_const_bin(op, lhs, rhs));
+      },
+    };
+  };
+  ans: ConstRangeVal | #none = if st.vals.len > 0 then (st.vals[st.vals.len - 1]
+    else #outOfBounds -> #none) else #none;
+  (st.cur_memo, ans)
+}
+
+/// Evaluates a constant bound expression in [env] against optional target [FloatKind].
+eval_const_bound(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  target_float: FloatKind | #none,
+  root: ExprId,
+) -> ConstRangeVal | #none {
+  (_, ans) = eval_const_expr_iter(env, ast, resolved, it, target_float, false, Map(), Map(), #evExpr(root));
+  ans
+}
+
+/// Pre-seeds unannotated top-level numeric constant bindings into `env.def_types` before type lowering.
+seed_const_bind_defs(
+  env: TypeEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  it: StringInterner,
+) -> TypeEnv {
+  collected = loop i {
+    initial .binds: Map(int, ExprId) = Map();
+    initial .order: [DefId] = [];
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    decl_id = loop {
+      initial .cur = raw_id;
+      initial .done = false;
+      while !done;
+      match arena_decl(ast, cur) {
+        #annotated(a) -> {
+          cur' = a.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.cur;
+    hit = match arena_decl(ast, decl_id) {
+      #bind(b) -> if b.targets.len == 1 && match b.ty { #none -> true, _ -> false } {
+        match resolved.tables.decl_defs.get(decl_id) { #notFound -> #none, def_id -> (def_id, b.value) }
+      } else { #none },
+      _ -> #none,
+    };
+    has_hit = match hit { #none -> false, _ -> true };
+    if has_hit {
+      (def_id, val_e) = match hit { #none -> (DefId(raw: 0), -1), p -> p };
+      binds' = binds.set(def_id.raw, val_e);
+      order' = order.push(def_id);
+    };
+  };
+  loop i {
+    initial .e = env;
+    initial .memo: Map(int, ConstRangeVal | #none) = Map();
+    while i < collected.order.len;
+    def_id = collected.order[i] else #outOfBounds -> DefId(raw: 0);
+    (m1, val_opt) = eval_const_expr_iter(
+      #none,
+      ast,
+      resolved,
+      it,
+      #none,
+      true,
+      collected.binds,
+      memo,
+      #evDef(def_id),
+    );
+    memo' = m1;
+    has_val = match val_opt { #none -> false, _ -> true };
+    if has_val {
+      v = match val_opt { #none -> #crInt(0), x -> x };
+      r = match v {
+        #crInt(n) -> arena_int_singleton(e.arena, n),
+        #crFloat(x, k) -> arena_float(e.arena, float_singleton_domain(x, k)),
+      };
+      e1 = env_set_def_type(e with { arena = r.arena }, def_id, r.id);
+      e' = match resolved_unit_def(resolved, def_id) {
+        #none -> e1,
+        info -> env_set_scope_sym(e1, info.name, def_id),
+      };
+    };
+  }.e
+}
+
+/// Filters out `#error` AST recovery nodes from optional bound expressions.
+local valid_bound_expr(ast: AstArena, expr: ExprId | #none) -> ExprId | #none = match expr {
+  #none -> #none,
+  eid -> match arena_expr(ast, eid) { #error -> #none, _ -> eid },
+};
+
+/// Builds a [FloatDomain] range for `[lo..=hi]` or `[lo..<hi]` using `bits_next_down` for `<`.
+local build_float_range(kind: FloatKind, rkind: RangeKind, lo: int | #none, hi: int | #none) -> FloatDomain {
+  lo_b = f64_bits_to_kind_bits(match lo { #none -> f64_neg_inf_bits(), v -> v }, kind);
+  raw_hi_b = f64_bits_to_kind_bits(match hi { #none -> f64_pos_inf_bits(), v -> v }, kind);
+  is_below = match rkind { #below -> match hi { #none -> false, _ -> true }, _ -> false };
+  if is_below {
+    stepped = bits_next_down(kind, raw_hi_b);
+    if stepped == raw_hi_b { FloatDomain(kind:, iv: fiv_empty(kind)) } else {
+      FloatDomain(kind:, iv: fiv_closed(cf_from_bits(kind, lo_b), cf_from_bits(kind, stepped), false))
+    }
+  } else { FloatDomain(kind:, iv: fiv_closed(cf_from_bits(kind, lo_b), cf_from_bits(kind, raw_hi_b), false)) }
+}
+
+/// Refines an integer base type by constant `[lo..=hi]` / `[lo..<hi]` / `[lo..]` bounds.
+local lower_int_range(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  spec: RangeSpec,
+) -> (TypeEnv, TypeId) {
+  lo_res: Bound | #err = match valid_bound_expr(ast, spec.low) {
+    #none -> #negInf,
+    e -> match eval_const_bound(env, ast, resolved, it, #none, e) { #crInt(v) -> #finite(v:), _ -> #err },
+  };
+  hi_res: Bound | #err = match spec.kind {
+    #open -> #posInf,
+    _ -> match valid_bound_expr(ast, spec.high) {
+      #none -> #posInf,
+      e -> match eval_const_bound(env, ast, resolved, it, #none, e) {
+        #crInt(v) -> #finite(v: match spec.kind { #below -> v - 1, _ -> v }),
+        _ -> #err,
+      },
+    },
+  };
+  match lo_res {
+    #err -> {
+      d = diag_error(e_invalid_range(), spec.span, "integer range lower bound must be a constant integer");
+      (env_push_diag(env, d), env.arena.never)
+    },
+    lo -> match hi_res {
+      #err -> {
+        d = diag_error(e_invalid_range(), spec.span, "integer range upper bound must be a constant integer");
+        (env_push_diag(env, d), env.arena.never)
+      },
+      hi -> {
+        iv = iv_closed(lo, hi);
+        if iv_is_empty(iv) {
+          d = diag_error(e_invalid_range(), spec.span, "empty or inverted integer range refinement");
+          (env_push_diag(env, d), env.arena.never)
+        } else {
+          r = arena_int_interval(env.arena, iv);
+          inter = ty_inter(r.arena, [spec.base, r.id]);
+          (env with { arena = inter.arena }, inter.id)
+        }
+      },
+    },
+  }
+}
+
+/// Evaluates one optional float range bound expression to canonical `f64` bits.
+local eval_float_bound(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  fk: FloatKind,
+  expr: ExprId | #none,
+) -> int | #none | #err = match valid_bound_expr(ast, expr) {
+  #none -> #none,
+  e -> match eval_const_bound(env, ast, resolved, it, fk, e) {
+    #crFloat(v, _) -> v,
+    #crInt(n) -> round_f64_bits(int_to_f64_bits(n), fk),
+    #none -> #err,
+  },
+};
+
+/// Refines a lowered integer or float base type by a constant `[lo..=hi]` / `[lo..<hi]` range.
+lower_range_refinement(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  spec: RangeSpec,
+) -> (TypeEnv, TypeId) = match arena_get(env.arena, spec.base) {
+  #int(_) -> lower_int_range(env, ast, resolved, it, spec),
+  #float(fd) -> {
+    fk = float_domain_kind(fd);
+    lo_res = eval_float_bound(env, ast, resolved, it, fk, spec.low);
+    hi_res: int | #none | #err = match spec.kind {
+      #open -> #none,
+      _ -> eval_float_bound(env, ast, resolved, it, fk, spec.high),
+    };
+    match lo_res {
+      #err -> {
+        d = diag_error(e_invalid_range(), spec.span, "float range lower bound must be a constant");
+        (env_push_diag(env, d), env.arena.never)
+      },
+      lo -> match hi_res {
+        #err -> {
+          d = diag_error(e_invalid_range(), spec.span, "float range upper bound must be a constant");
+          (env_push_diag(env, d), env.arena.never)
+        },
+        hi -> {
+          r = arena_float(env.arena, build_float_range(fk, spec.kind, lo, hi));
+          if type_id_eq(r.id, r.arena.never) {
+            d = diag_error(e_invalid_range(), spec.span, "empty or inverted float range refinement");
+            (env_push_diag(env with { arena = r.arena }, d), r.arena.never)
+          } else {
+            inter = ty_inter(r.arena, [spec.base, r.id]);
+            (env with { arena = inter.arena }, inter.id)
+          }
+        },
+      },
+    }
+  },
+  _ -> {
+    d = diag_error(e_invalid_range(), spec.span, "range refinement base must be `int` or a float type");
+    (env_push_diag(env, d), env.arena.never)
+  },
+};

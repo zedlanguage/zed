@@ -1,0 +1,222 @@
+//! ZIR and reference-kernel lowering helpers for static `TestIntervalSet` predicates and first-class runtime
+//! `IntervalSet` operations (`design/05-04 §5c`).
+//!
+//! Mirrors: crates/zed-check/src/interval_set_elab.rs
+
+import check.interval_set.{extract_or_pat_spec};
+
+import check.s5b_core.types_base.{CollectionOp};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{PatId};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.interval_set.{
+  TestIntervalSetSpec,
+  interval_set_make_magic,
+  test_interval_set_encode,
+  test_interval_set_with_constant_time,
+};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Encoded kernel term representation for interval-set lowering.
+type KernelIntervalTerm = #kiLitBytes([int])
+  | #kiLitUnit
+  | #kiLitInt(int)
+  | #kiRange(int, int, bool)
+  | #kiPrim(Utf8String, [int]);
+
+/// Flat kernel term lowering buffer for interval-set operations.
+struct KernelIntervalBuf { terms: [KernelIntervalTerm], spans: [Span] }
+
+/// Creates an empty [KernelIntervalBuf].
+kernel_interval_buf_new() -> KernelIntervalBuf = KernelIntervalBuf(terms: [], spans: []);
+
+/// Appends [term] at [span] to [buf], returning `(updated_buf, term_id)`.
+local kbuf_alloc(buf: KernelIntervalBuf, term: KernelIntervalTerm, span: Span) -> (KernelIntervalBuf, int) {
+  id = buf.terms.len;
+  (KernelIntervalBuf(terms: buf.terms.push(term), spans: buf.spans.push(span)), id)
+}
+
+/// Emits a static `TestIntervalSet` ZIR node (`#rangeContains` with `Unit`-typed `ZEDIS` bytes).
+emit_zir_test_interval_set(
+  mb: ModuleBuilder,
+  region: RegionId,
+  spec: TestIntervalSetSpec,
+  target: ValueId,
+  span: Span,
+) -> (ModuleBuilder, ValueId) {
+  match builder_emit_const(mb, region, #bytes(test_interval_set_encode(spec)), edge_fact_typed(#unit), span) {
+    #err(_) -> (mb, target),
+    (mb1, _, spec_val) -> match builder_emit_prim(
+      mb1,
+      region,
+      #rangeContains,
+      [spec_val, target],
+      edge_fact_typed(#bool),
+      span,
+    ) {
+      #err(_) -> (mb1, target),
+      (mb2, _, out_val) -> (mb2, out_val),
+    },
+  }
+}
+
+/// Emits a static `TestIntervalSet` kernel term sharing the exact `ZEDIS` encoding.
+emit_kernel_test_interval_set(buf: KernelIntervalBuf, spec: TestIntervalSetSpec, target: int, span: Span) -> (
+  KernelIntervalBuf,
+  int,
+) {
+  (b1, spec_t) = kbuf_alloc(buf, #kiLitBytes(test_interval_set_encode(spec)), span);
+  kbuf_alloc(b1, #kiPrim("testIntervalSet", [spec_t, target]), span)
+}
+
+/// Attempts to lower a pure integer-literal/range `Pat::Or` into a static `TestIntervalSet` kernel predicate.
+try_lower_kor_interval_set(
+  buf: KernelIntervalBuf,
+  ast: AstArena,
+  it: StringInterner,
+  items: [PatId],
+  val: int,
+  constant_time: bool,
+  span: Span,
+) -> (KernelIntervalBuf, int | #none) = match extract_or_pat_spec(ast, it, items) {
+  #none -> (buf, #none),
+  raw_spec -> {
+    spec = test_interval_set_with_constant_time(raw_spec, constant_time);
+    (b1, tid) = emit_kernel_test_interval_set(buf, spec, val, span);
+    (b1, tid)
+  },
+};
+
+/// Emits the `ZEDIS` make marker constant (`Unit`-typed bytes) into [region].
+local emit_make_marker(mb: ModuleBuilder, region: RegionId, span: Span) -> (
+  ModuleBuilder,
+  ValueId,
+) = match builder_emit_const(mb, region, #bytes(interval_set_make_magic()), edge_fact_typed(#unit), span) {
+  #err(_) -> (mb, 0),
+  (mb1, _, v) -> (mb1, v),
+};
+
+/// Emits a ZIR `PrimOp` returning `(updated_builder, value_id)` with fallback `0`.
+local emit_prim_safe(
+  mb: ModuleBuilder,
+  region: RegionId,
+  op: PrimOp,
+  args: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, ValueId) = match builder_emit_prim(mb, region, op, args, fact, span) {
+  #err(_) -> (mb, 0),
+  (mb1, _, v) -> (mb1, v),
+};
+
+/// Lowers any `IntervalSet*` [CollectionOp] to ZIR `PrimOp`s (constant-time branchless when requested).
+emit_zir_interval_set_op(
+  mb: ModuleBuilder,
+  region: RegionId,
+  op: CollectionOp,
+  args: [ValueId],
+  fact: EdgeFact,
+  constant_time: bool,
+  span: Span,
+) -> (ModuleBuilder, ValueId) {
+  contains_op: PrimOp = if constant_time then #rangeContains else #setContains;
+  match op {
+    #intervalSetEmpty -> {
+      (mb1, mk) = emit_make_marker(mb, region, span);
+      match builder_emit_const(mb1, region, #unit, edge_fact_typed(#unit), span) {
+        #err(_) -> (mb1, mk),
+        (mb2, _, u) -> emit_prim_safe(mb2, region, #setMake, [mk, u], fact, span),
+      }
+    },
+    #intervalSetMake -> {
+      (mb1, mk) = emit_make_marker(mb, region, span);
+      emit_prim_safe(mb1, region, #setMake, [mk].concat(args), fact, span)
+    },
+    #intervalSetFromRange -> {
+      (mb1, mk) = emit_make_marker(mb, region, span);
+      (mb2, rng) = if args.len == 2 {
+        emit_prim_safe(mb1, region, #rangeMake(true), args, edge_fact_typed(#range(#int)), span)
+      } else { (mb1, args[0] else #outOfBounds -> 0) };
+      emit_prim_safe(mb2, region, #setMake, [mk, rng], fact, span)
+    },
+    #intervalSetContains -> emit_prim_safe(mb, region, contains_op, args, fact, span),
+    #intervalSetNotContains -> {
+      (mb1, b) = emit_prim_safe(mb, region, contains_op, args, fact, span);
+      emit_prim_safe(mb1, region, #not, [b], fact, span)
+    },
+    #intervalSetUnion -> emit_prim_safe(mb, region, #setUnion, args, fact, span),
+    #intervalSetIntersect -> emit_prim_safe(mb, region, #setInter, args, fact, span),
+    #intervalSetDiff -> emit_prim_safe(mb, region, #setDiff, args, fact, span),
+    #intervalSetLen -> emit_prim_safe(mb, region, #setLen, args, fact, span),
+    #intervalSetCount -> emit_prim_safe(mb, region, #rangeLen, args, fact, span),
+    #intervalSetIsEmpty -> {
+      (mb1, cnt) = emit_prim_safe(mb, region, #rangeLen, args, edge_fact_typed(#int), span);
+      match builder_emit_const(mb1, region, #int(0), edge_fact_typed(#int), span) {
+        #err(_) -> (mb1, cnt),
+        (mb2, _, z) -> emit_prim_safe(mb2, region, #eq, [cnt, z], fact, span),
+      }
+    },
+    _ -> match builder_emit_const(mb, region, #unit, fact, span) {
+      #err(_) -> (mb, 0),
+      (mb1, _, u) -> (mb1, u),
+    },
+  }
+}
+
+/// Reverses a `[int]` array in linear time.
+local rev_ints(xs: [int]) -> [int] = loop {
+  initial i = xs.len - 1;
+  initial .out: [int] = [];
+  while i >= 0;
+  out' = out.push(xs[i] else #outOfBounds -> 0);
+  i' = i - 1;
+}.out;
+
+/// Lowers any `IntervalSet*` [CollectionOp] to reference-kernel interval terms.
+emit_kernel_interval_set_op(buf: KernelIntervalBuf, op: CollectionOp, args: [int], span: Span) -> (
+  KernelIntervalBuf,
+  int,
+) = match op {
+  #intervalSetEmpty -> {
+    (b1, u) = kbuf_alloc(buf, #kiLitUnit, span);
+    kbuf_alloc(b1, #kiPrim("intervalSetMake", [u]), span)
+  },
+  #intervalSetMake -> kbuf_alloc(buf, #kiPrim("intervalSetMake", args), span),
+  #intervalSetFromRange -> if args.len == 2 {
+    a0 = args[0] else #outOfBounds -> 0;
+    a1 = args[1] else #outOfBounds -> 0;
+    (b1, rng) = kbuf_alloc(buf, #kiRange(a0, a1, true), span);
+    kbuf_alloc(b1, #kiPrim("intervalSetMake", [rng]), span)
+  } else { kbuf_alloc(buf, #kiPrim("intervalSetMake", args), span) },
+  #intervalSetContains -> kbuf_alloc(buf, #kiPrim("containsKey", rev_ints(args)), span),
+  #intervalSetNotContains -> {
+    (b1, hit) = kbuf_alloc(buf, #kiPrim("containsKey", rev_ints(args)), span);
+    kbuf_alloc(b1, #kiPrim("not", [hit]), span)
+  },
+  #intervalSetUnion -> kbuf_alloc(buf, #kiPrim("setUnion", args), span),
+  #intervalSetIntersect -> kbuf_alloc(buf, #kiPrim("setInter", args), span),
+  #intervalSetDiff -> kbuf_alloc(buf, #kiPrim("setDiff", args), span),
+  #intervalSetLen -> kbuf_alloc(buf, #kiPrim("count", args), span),
+  #intervalSetCount -> kbuf_alloc(buf, #kiPrim("intervalSetCount", args), span),
+  #intervalSetIsEmpty -> {
+    (b1, cnt) = kbuf_alloc(buf, #kiPrim("intervalSetCount", args), span);
+    (b2, z) = kbuf_alloc(b1, #kiLitInt(0), span);
+    kbuf_alloc(b2, #kiPrim("eq", [cnt, z]), span)
+  },
+  _ -> kbuf_alloc(buf, #kiLitUnit, span),
+};

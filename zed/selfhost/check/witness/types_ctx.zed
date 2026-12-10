@@ -1,0 +1,44 @@
+//! Shared leaf context records for `check.witness` submodules (`InjectiveFnInfo`, `UniqueFieldInfo`,
+//! `WitnessContext`, and `resolved_expr_def`).
+//!
+//! Mirrors: crates/zed-check/src/witness.rs
+
+import domains.injective.types.{FacetProofGrade};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Declared `@injective` metadata for a callable definition (Catalog Entry 9).
+struct InjectiveFnInfo { def_id: DefId, name: SymId, grade: FacetProofGrade, bijective: bool }
+
+/// Declared `unique` field metadata on a record/struct type (Catalog Entry 9).
+struct UniqueFieldInfo { field: SymId, grade: FacetProofGrade, transactional: bool }
+
+/// Explicit read-only context passed into surface key-map witness extraction and checking.
+struct WitnessContext {
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  arena: TypeArena,
+  key_params: [(SymId, DefId | #none, TypeId)],
+  value_param: (SymId, DefId | #none) | #none,
+  injective_fns: Map(int, InjectiveFnInfo),
+  unique_fields: Map((int, int), UniqueFieldInfo),
+}
+
+/// Resolves [eid] to its single resolved `DefId`, if present.
+resolved_expr_def(resolved: ResolvedUnit, eid: ExprId) -> DefId | #none = match resolved.tables.expr_res.get(
+  eid,
+) {
+  #notFound -> #none,
+  res -> match res { #resSingle(d) -> d, _ -> #none },
+};

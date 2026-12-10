@@ -1,0 +1,281 @@
+//! Bidirectional remap lambda validation, `.where` / `discard` / `discardTopDown` filtering with `is`
+//! narrowing, and `.map` checking (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/remap_filter.rs
+
+import check.remap_lit.{CollShape, wrap_atoms};
+
+import check.remap_topdown.{apply_boundary_atom_typing, top_down_input_types, type_top_down_discard};
+
+import check.s5b_core.diag_helpers.{invalid_op_diag, push_constrained_diag, type_mismatch_diag};
+
+import check.s5b_core.env.{TypeEnv, env_is_subtype};
+
+import check.s5b_core.types_base.{RemapPlan, ResolvedCallArg};
+
+import check.ty_lower.{lower_type};
+
+import diag.model.{diag_error};
+
+import ds.id.{int_to_str};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_bounded_morphism, arena_set};
+
+import types.arena_node.{TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_diff, ty_inter};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Diagnostic code for callback arity mismatches.
+e_arity_mismatch() -> Utf8String = "E_ARITY_MISMATCH";
+
+/// Input bundle for validating a collection/remap callback closure's arity and parameter types.
+struct CallbackInput {
+  op_name: Utf8String,
+  fn_ty: TypeId,
+  unary_in: TypeId,
+  binary_in_k: TypeId,
+  binary_in_v: TypeId,
+  span: Span,
+}
+
+/// Checks one callback parameter subtyping constraint and pushes a mismatch diagnostic on failure.
+local check_cb_sub(
+  env: TypeEnv,
+  it: StringInterner,
+  span: Span,
+  input_ty: TypeId,
+  param_ty: TypeId,
+  ctx: Utf8String,
+) -> TypeEnv {
+  if env_is_subtype(env, input_ty, param_ty) { env } else {
+    push_constrained_diag(env, it, type_mismatch_diag(env.arena, it, span, param_ty, input_ty, ctx))
+  }
+}
+
+/// Validates a collection/remap callback argument: enforces `1..=2` arity and parameter subtyping.
+check_remap_callback(env: TypeEnv, it: StringInterner, spec: CallbackInput) -> (
+  TypeEnv,
+  bool,
+  TypeId,
+  TypeId,
+) {
+  fa = extract_atoms(env.arena, spec.fn_ty);
+  pa = without_atoms(fa.arena, spec.fn_ty);
+  e0 = env with { arena = pa.arena };
+  if type_id_eq(pa.id, e0.arena.never) { (e0, false, fa.id, e0.arena.never) } else {
+    match arena_get(e0.arena, pa.id) {
+      #fnTy(params, ret) -> if params.len == 1 {
+        p0 = params[0] else #outOfBounds -> e0.arena.any;
+        e1 = check_cb_sub(e0, it, spec.span, spec.unary_in, p0, "callback parameter type mismatch");
+        (e1, false, fa.id, ret)
+      } else if params.len == 2 {
+        p0 = params[0] else #outOfBounds -> e0.arena.any;
+        p1 = params[1] else #outOfBounds -> e0.arena.any;
+        e1 = check_cb_sub(e0, it, spec.span, spec.binary_in_k, p0, "callback key parameter mismatch");
+        e2 = check_cb_sub(e1, it, spec.span, spec.binary_in_v, p1, "callback value parameter mismatch");
+        (e2, true, fa.id, ret)
+      } else {
+        msg = "`" ++ spec.op_name ++ "` callback expects 1 or 2 parameters, found " ++ int_to_str(params.len);
+        (push_constrained_diag(e0, it, diag_error(e_arity_mismatch(), spec.span, msg)), false, fa.id, ret)
+      },
+      #inter(members) -> {
+        hit1 = loop i {
+          initial .found: (bool, TypeId) | #none = #none;
+          while i < members.len && match found { #none -> true, _ -> false };
+          m = members[i] else #outOfBounds -> e0.arena.never;
+          match arena_get(e0.arena, m) {
+            #fnTy(ps, r) -> {
+              p0 = ps[0] else #outOfBounds -> e0.arena.never;
+              p1 = ps[1] else #outOfBounds -> e0.arena.never;
+              if ps.len == 1 && env_is_subtype(e0, spec.unary_in, p0) {
+                found' = (false, r);
+              } else if ps.len == 2
+                && env_is_subtype(e0, spec.binary_in_k, p0)
+                && env_is_subtype(e0, spec.binary_in_v, p1) {
+                found' = (true, r);
+              };
+            },
+            _ -> {
+              found' = #none;
+            },
+          };
+        }.found;
+        match hit1 {
+          #none -> {
+            d = invalid_op_diag(
+              e0.arena,
+              it,
+              spec.span,
+              spec.op_name,
+              [spec.fn_ty],
+              "no matching callback arm",
+            );
+            (push_constrained_diag(e0, it, d), false, fa.id, e0.arena.any)
+          },
+          (two_arg, ret) -> (e0, two_arg, fa.id, ret),
+        }
+      },
+      _ -> {
+        d = invalid_op_diag(
+          e0.arena,
+          it,
+          spec.span,
+          spec.op_name,
+          [spec.fn_ty],
+          "expected a function or lambda argument",
+        );
+        (push_constrained_diag(e0, it, d), false, fa.id, e0.arena.any)
+      },
+    }
+  }
+}
+
+/// Extracts value narrowing from simple unary `v -> v is [not] T` filter predicates.
+local narrow_filter_val_ty(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  pred_expr_opt: ExprId | #none,
+  val_ty: TypeId,
+) -> (TypeEnv, TypeId) = match pred_expr_opt {
+  #none -> (env, val_ty),
+  peid -> match arena_expr(ast, peid) {
+    #lambda(lam) -> if lam.params.len != 1 { (env, val_ty) } else {
+      p0 = lam.params[0]
+        else #outOfBounds -> Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+      match arena_expr(ast, lam.body) {
+        #is(ise) -> match arena_expr(ast, ise.expr) {
+          #name(nm) -> if nm.raw == p0.name.raw {
+            (e1, test_ty) = lower_type(env, ast, resolved, it, ise.ty);
+            r = if ise.negated { ty_diff(e1.arena, val_ty, test_ty) } else {
+              ty_inter(e1.arena, [val_ty, test_ty])
+            };
+            (e1 with { arena = r.arena }, r.id)
+          } else { (env, val_ty) },
+          _ -> (env, val_ty),
+        },
+        _ -> (env, val_ty),
+      }
+    },
+    _ -> (env, val_ty),
+  },
+};
+
+/// Checks `.where(p)`, `discard(m, p)`, and `discardTopDown(m, p)` with `is` narrowing.
+check_discard_op(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  boundary_sym: SymId,
+  call_id: ExprId,
+  pure_r: TypeId,
+  shape: CollShape,
+  pred_arg: ResolvedCallArg,
+  pred_expr: ExprId | #none,
+  top_down: bool,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  (a0, td_k, td_v) = if top_down { top_down_input_types(env.arena, shape) } else {
+    (env.arena, shape.permission, shape.val)
+  };
+  e0 = env with { arena = a0 };
+  spec = CallbackInput(
+    op_name: if top_down then "discardTopDown" else "where",
+    fn_ty: pred_arg.ty,
+    unary_in: td_v,
+    binary_in_k: td_k,
+    binary_in_v: td_v,
+    span: pred_arg.span,
+  );
+  (e1, _, fn_atoms, ret_ty) = check_remap_callback(e0, it, spec);
+  pa = extract_atoms(e1.arena, ret_ty);
+  pr = without_atoms(pa.arena, ret_ty);
+  e2 = e1 with { arena = pr.arena };
+  e3 = if !type_id_eq(pr.id, e2.arena.never) && !env_is_subtype(e2, pr.id, e2.arena.bool_ty) {
+    d = type_mismatch_diag(e2.arena, it, pred_arg.span, e2.arena.bool_ty, pr.id, "filter predicate return");
+    push_constrained_diag(e2, it, d)
+  } else { e2 };
+  (e4, out_ty) = if top_down { type_top_down_discard(e3, boundary_sym, pure_r, pa.id) } else {
+    (e_n, narrowed_v) = narrow_filter_val_ty(e3, ast, resolved, it, pred_expr, shape.val);
+    (e_b, with_pred) = apply_boundary_atom_typing(e_n, boundary_sym, narrowed_v, shape.permission, pa.id);
+    if shape.is_array {
+      r = arena_array(e_b.arena, with_pred);
+      (e_b with { arena = r.arena }, r.id)
+    } else if shape.is_set {
+      r = arena_set(e_b.arena, with_pred);
+      (e_b with { arena = r.arena }, r.id)
+    } else {
+      r = arena_bounded_morphism(e_b.arena, e_b.arena.never, shape.permission, with_pred, shape.finite);
+      (e_b with { arena = r.arena }, r.id)
+    }
+  };
+  plan = RemapPlan(
+    expr_id: call_id,
+    move_kind: #rmFilter,
+    source_ty: pure_r,
+    result_ty: out_ty,
+    key_levels: 1,
+    preserves_cardinality: false,
+    span:,
+  );
+  e5 = e4 with { remaps = e4.remaps with { plans = e4.remaps.plans.set(call_id, plan) } };
+  wrap_atoms(e5, out_ty, fn_atoms)
+}
+
+/// Checks `m.map(f)` preserving key domain guarantees and transforming entry values.
+check_map_op(
+  env: TypeEnv,
+  it: StringInterner,
+  call_id: ExprId,
+  pure_r: TypeId,
+  shape: CollShape,
+  fn_arg: ResolvedCallArg,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  spec = CallbackInput(
+    op_name: "map",
+    fn_ty: fn_arg.ty,
+    unary_in: shape.val,
+    binary_in_k: shape.permission,
+    binary_in_v: shape.val,
+    span: fn_arg.span,
+  );
+  (e1, _, fn_atoms, out_v) = check_remap_callback(env, it, spec);
+  (e2, core) = if shape.is_array {
+    r = arena_array(e1.arena, out_v);
+    (e1 with { arena = r.arena }, r.id)
+  } else if shape.is_set {
+    r = arena_set(e1.arena, out_v);
+    (e1 with { arena = r.arena }, r.id)
+  } else {
+    r = arena_bounded_morphism(e1.arena, shape.guarantee, shape.permission, out_v, shape.finite);
+    (e1 with { arena = r.arena }, r.id)
+  };
+  plan = RemapPlan(
+    expr_id: call_id,
+    move_kind: #rmRepack,
+    source_ty: pure_r,
+    result_ty: core,
+    key_levels: 1,
+    preserves_cardinality: true,
+    span:,
+  );
+  e3 = e2 with { remaps = e2.remaps with { plans = e2.remaps.plans.set(call_id, plan) } };
+  wrap_atoms(e3, core, fn_atoms)
+}

@@ -1,0 +1,259 @@
+//! IEEE 754 NaN-safe floating-point comparison preimage narrowing for `check.narrow`.
+//!
+//! Mirrors: crates/zed-check/src/narrow_float.rs
+//!
+//! Under IEEE 754, ordered comparisons (`<`, `<=`, `>`, `>=`) evaluate to `false` whenever either operand is
+//! `NaN`. Negating `!(x < y)` therefore preserves `may_nan` unless both sides exclude `NaN`.
+
+import check.lit.{f64_bits_to_kind_bits, parse_float_lexeme_bits};
+
+import check.narrow_core.{
+  NarrowCtx,
+  apply_two_var_guard,
+  env_scalar_domain,
+  flip_cmp,
+  merge_narrowed_domain,
+  negate_cmp,
+  resolve_single_var,
+};
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.s5b_core.env_tx.{env_mark_unreachable, env_set_narrowed};
+
+import domains.constraint.{CmpOp, VarId};
+
+import domains.float_interval.{fiv_bounds, fiv_closed, fiv_empty, fiv_is_empty, fiv_join, fiv_nan_only};
+
+import domains.float_interval.carrier.{FloatInterval, cf_from_bits};
+
+import domains.preimage.{narrow_guard};
+
+import domains.preimage_float.{narrow_float_cmp_const};
+
+import domains.product_scalar.{ScalarDomain};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.float_domain.{FloatKind, float_kind_eq};
+
+/// Extracts `(FloatKind, FloatInterval)` from a float [ScalarDomain], or `#none`.
+local float_from_scalar(dom: ScalarDomain) -> (FloatKind, FloatInterval) | #none = match dom {
+  #float64(iv) -> (#f64, iv),
+  #float32(iv) -> (#f32, iv),
+  #float16(iv) -> (#f16, iv),
+  #bf16(iv) -> (#bf16, iv),
+  _ -> #none,
+};
+
+/// Wraps `(kind, iv)` back into a [ScalarDomain].
+local float_to_scalar(kind: FloatKind, iv: FloatInterval) -> ScalarDomain = match kind {
+  #f64 -> #float64(iv:),
+  #f32 -> #float32(iv:),
+  #f16 -> #float16(iv:),
+  #bf16 -> #bf16(iv:),
+};
+
+/// Strips `may_nan` from a [FloatInterval].
+local strip_nan(iv: FloatInterval) -> FloatInterval = match fiv_bounds(iv) {
+  #none -> fiv_empty(iv.kind),
+  (lo, hi) -> fiv_closed(lo, hi, false),
+};
+
+/// Evaluates a constant float literal expression (with optional unary `-`) into `(f64_bits, FloatKind)`.
+local eval_const_float_lit(ast: AstArena, it: StringInterner, root: ExprId) -> (int, FloatKind) | #none {
+  loop {
+    initial cur = root;
+    initial neg = false;
+    initial .done = false;
+    initial .out: (int, FloatKind) | #none = #none;
+    while !done;
+    match arena_expr(ast, cur) {
+      #float(sym) -> {
+        out' = match interner_resolve(it, sym) { #none -> #none, raw -> parse_float_lexeme_bits(raw, neg) };
+        done' = true;
+      },
+      #unary(u) -> match u.op {
+        #neg -> {
+          neg' = !neg;
+          cur' = u.operand;
+        },
+        #not -> {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.out
+}
+
+/// Applies NaN-safe float comparison narrowing against a constant literal [rhs_bits].
+local narrow_iv_const(iv: FloatInterval, raw_op: CmpOp, truthy: bool, rhs_bits: int) -> FloatInterval {
+  rhs = cf_from_bits(iv.kind, f64_bits_to_kind_bits(rhs_bits, iv.kind));
+  is_eq_ne = match raw_op { #eq -> true, #ne -> true, _ -> false };
+  if truthy || is_eq_ne {
+    eff = if truthy then raw_op else negate_cmp(raw_op);
+    narrow_float_cmp_const(iv, eff, rhs)
+  } else {
+    ord = narrow_float_cmp_const(strip_nan(iv), negate_cmp(raw_op), rhs);
+    if iv.may_nan then fiv_join(ord, fiv_nan_only(iv.kind)) else ord
+  }
+}
+
+/// Applies NaN-safe self-comparison narrowing (`x == x`, `x != x`, `x < x`, etc.).
+local narrow_self_iv(iv: FloatInterval, raw_op: CmpOp, truthy: bool) -> FloatInterval = match raw_op {
+  #eq -> if truthy then strip_nan(iv) else if iv.may_nan then fiv_nan_only(iv.kind) else fiv_empty(iv.kind),
+  #le -> if truthy then strip_nan(iv) else if iv.may_nan then fiv_nan_only(iv.kind) else fiv_empty(iv.kind),
+  #ge -> if truthy then strip_nan(iv) else if iv.may_nan then fiv_nan_only(iv.kind) else fiv_empty(iv.kind),
+  #ne -> if truthy then if iv.may_nan then fiv_nan_only(iv.kind) else fiv_empty(iv.kind) else strip_nan(iv),
+  #lt -> if truthy then fiv_empty(iv.kind) else iv,
+  #gt -> if truthy then fiv_empty(iv.kind) else iv,
+};
+
+/// Commits a single-variable float narrowing result, marking unreachable when empty.
+local apply_single_float_outcome(
+  env: TypeEnv,
+  def_id: DefId,
+  kind: FloatKind,
+  next_iv: FloatInterval,
+) -> TypeEnv {
+  if fiv_is_empty(next_iv) { env_mark_unreachable(env_set_narrowed(env, def_id, env.arena.never)) } else {
+    merge_narrowed_domain(env, def_id, float_to_scalar(kind, next_iv))
+  }
+}
+
+/// Restores NaN possibility on one side of a negated ordered two-variable float comparison.
+local restore_nan_operand(
+  orig: FloatInterval,
+  ord_opt: FloatInterval | #none,
+  other_may_nan: bool,
+) -> FloatInterval | #none = if other_may_nan { orig } else {
+  match ord_opt {
+    #none -> if orig.may_nan then fiv_nan_only(orig.kind) else #none,
+    narrowed -> if orig.may_nan then fiv_join(narrowed, fiv_nan_only(orig.kind)) else narrowed,
+  }
+};
+
+/// Narrows a two-variable float comparison `x raw_op y == truthy` with IEEE-754 NaN soundness.
+local narrow_float_two_var(
+  env: TypeEnv,
+  x_def: DefId,
+  y_def: DefId,
+  fx: (FloatKind, FloatInterval) | #none,
+  fy: (FloatKind, FloatInterval) | #none,
+  raw_op: CmpOp,
+  truthy: bool,
+) -> TypeEnv {
+  is_eq_ne = match raw_op { #eq -> true, #ne -> true, _ -> false };
+  if truthy || is_eq_ne {
+    eff = if truthy then raw_op else negate_cmp(raw_op);
+    apply_two_var_guard(env, x_def, y_def, #varCmpVar(x: VarId(id: 0), op: eff, y: VarId(id: 1)))
+  } else {
+    match fx {
+      #none -> env,
+      (ka, a) -> match fy {
+        #none -> env,
+        (kb, b) -> if !float_kind_eq(ka, kb) { env } else {
+          guard = #varCmpVar(x: VarId(id: 0), op: negate_cmp(raw_op), y: VarId(id: 1));
+          in_a = float_to_scalar(ka, strip_nan(a));
+          in_b = float_to_scalar(kb, strip_nan(b));
+          (ord_a, ord_b) = match narrow_guard([in_a, in_b], guard) {
+            #preOk(outcome) -> match outcome {
+              #preNarrowed(doms) -> if doms.len == 2 {
+                oa: FloatInterval | #none = match float_from_scalar(doms[0] else #outOfBounds -> #top) {
+                  #none -> #none,
+                  (_, iv) -> iv,
+                };
+                ob: FloatInterval | #none = match float_from_scalar(doms[1] else #outOfBounds -> #top) {
+                  #none -> #none,
+                  (_, iv) -> iv,
+                };
+                (oa, ob)
+              } else { (#none, #none) },
+              #preEmpty -> (#none, #none),
+            },
+            #preRefused(_) -> (#none, #none),
+          };
+          na = restore_nan_operand(a, ord_a, b.may_nan);
+          nb = restore_nan_operand(b, ord_b, a.may_nan);
+          match na {
+            #none -> {
+              e1 = env_set_narrowed(env, x_def, env.arena.never);
+              env_mark_unreachable(env_set_narrowed(e1, y_def, e1.arena.never))
+            },
+            iva -> match nb {
+              #none -> {
+                e1 = env_set_narrowed(env, x_def, env.arena.never);
+                env_mark_unreachable(env_set_narrowed(e1, y_def, e1.arena.never))
+              },
+              ivb -> {
+                e1 = merge_narrowed_domain(env, x_def, float_to_scalar(ka, iva));
+                merge_narrowed_domain(e1, y_def, float_to_scalar(kb, ivb))
+              },
+            },
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Attempts NaN-safe float comparison narrowing for `lhs raw_op rhs == truthy`.
+try_narrow_float_cmp(env: TypeEnv, ctx: NarrowCtx, raw_op: CmpOp, truthy: bool, lhs: ExprId, rhs: ExprId) -> (
+  TypeEnv,
+  bool,
+) {
+  lv = resolve_single_var(ctx.ast, ctx.resolved, lhs);
+  rf = eval_const_float_lit(ctx.ast, ctx.interner, rhs);
+  hit_lr = match lv { #none -> #none, def_id -> match rf { #none -> #none, lit -> (def_id, raw_op, lit) } };
+  hit = match hit_lr {
+    #none -> match eval_const_float_lit(ctx.ast, ctx.interner, lhs) {
+      #none -> #none,
+      lit -> match resolve_single_var(ctx.ast, ctx.resolved, rhs) {
+        #none -> #none,
+        def_id -> (def_id, flip_cmp(raw_op), lit),
+      },
+    },
+    h -> h,
+  };
+  match hit {
+    #none -> match lv {
+      #none -> (env, false),
+      x_def -> match resolve_single_var(ctx.ast, ctx.resolved, rhs) {
+        #none -> (env, false),
+        y_def -> {
+          fx = float_from_scalar(env_scalar_domain(env, x_def));
+          if x_def.raw == y_def.raw {
+            match fx {
+              #none -> (env, false),
+              (fk, fiv) -> (
+                apply_single_float_outcome(env, x_def, fk, narrow_self_iv(fiv, raw_op, truthy)),
+                true,
+              ),
+            }
+          } else {
+            fy = float_from_scalar(env_scalar_domain(env, y_def));
+            has_any = match fx { #none -> match fy { #none -> false, _ -> true }, _ -> true };
+            if !has_any { (env, false) } else {
+              (narrow_float_two_var(env, x_def, y_def, fx, fy, raw_op, truthy), true)
+            }
+          }
+        },
+      },
+    },
+    (def_id, eff_op, (bits, kind)) -> match float_from_scalar(env_scalar_domain(env, def_id)) {
+      #none -> (env, true),
+      (fk, fiv) -> if float_kind_eq(fk, kind) {
+        (apply_single_float_outcome(env, def_id, fk, narrow_iv_const(fiv, eff_op, truthy, bits)), true)
+      } else { (env, true) },
+    },
+  }
+}

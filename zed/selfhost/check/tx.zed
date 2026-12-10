@@ -1,0 +1,221 @@
+//! Undo-log transactional checkpointing ([TrialTx], [TxMark]) for speculative branch narrowings and overload
+//! trials.
+//!
+//! Mirrors: crates/zed-check/src/tx.rs
+//!
+//! Reversible mutations are split across two flat trails:
+//! - `narrow_entries`: branch-local narrowing and lexical scope edits reverted in `O(edits_in_branch)`.
+//! - `spec_entries`: full-state edits (`DefType`, `ExprType`, `SelectedCall`, `DeadBranch`) reverted on full
+//!   rollback.
+
+import check.s5b_core.types_base.{DeadBranchEntry, DeadBranchTable, dead_branch_restore_root};
+
+import domains.product_scalar.{ScalarDomain};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+/// Snapshot handle returned by [tx_begin] and consumed by commit or rollback operations.
+struct TxMark {
+  narrow_len: int,
+  spec_len: int,
+  diag_len: int,
+  narrowed_stack_len: int,
+  refined_stack_len: int,
+  depth_before: int,
+}
+
+/// Returns the number of diagnostics recorded prior to [mark].
+tx_mark_diag_len(mark: TxMark) -> int = mark.diag_len;
+
+/// Returns the transaction nesting depth prior to [mark].
+tx_mark_depth_before(mark: TxMark) -> int = mark.depth_before;
+
+/// Attaches the `narrowed_stack` and `refined_local_stack` lengths to [mark].
+tx_mark_with_stack_lens(mark: TxMark, narrowed_stack_len: int, refined_stack_len: int) -> TxMark = mark with {
+  narrowed_stack_len = narrowed_stack_len,
+  refined_stack_len = refined_stack_len,
+};
+
+/// Returns the saved `narrowed_stack` length stored in [mark].
+tx_mark_narrowed_stack_len(mark: TxMark) -> int = mark.narrowed_stack_len;
+
+/// Returns the saved `refined_local_stack` length stored in [mark].
+tx_mark_refined_stack_len(mark: TxMark) -> int = mark.refined_stack_len;
+
+/// Single reversible mutation recorded in [TrialTx].
+type UndoEntry = #undoDefType(DefId, TypeId | #none)
+  | #undoNarrowedType(DefId, TypeId | #none)
+  | #undoScalarDom(DefId, ScalarDomain | #none)
+  | #undoExprType(int, TypeId | #none)
+  | #undoSelectedCall(int, DefId | #none)
+  | #undoUnreachableFlag(bool)
+  | #undoScopeSym(SymId, DefId | #none)
+  | #undoDeadBranch(ExprId, DeadBranchEntry | #none);
+
+/// Full-speculation trail entry reverted only by full [tx_rollback].
+local type SpecUndo = #specDefType(DefId, TypeId | #none)
+  | #specExprType(int, TypeId | #none)
+  | #specSelectedCall(int, DefId | #none)
+  | #specDeadBranch(ExprId, DeadBranchEntry | #none);
+
+/// Branch-local narrowing trail entry reverted by both [tx_rollback] and [tx_rollback_narrowings].
+local type NarrowUndo = #narNarrowedType(DefId, TypeId | #none)
+  | #narScalarDom(DefId, ScalarDomain | #none)
+  | #narUnreachableFlag(bool)
+  | #narScopeSym(SymId, DefId | #none);
+
+/// State tables governed by [TrialTx] rollback.
+struct TxTables {
+  def_types: Map(int, TypeId),
+  narrowed: Map(int, TypeId),
+  domains: Map(int, ScalarDomain),
+  expr_types: Map(int, TypeId),
+  selected_calls: Map(int, DefId),
+  scope_syms: Map(int, DefId),
+  unreachable: bool,
+  dead_branches: DeadBranchTable,
+}
+
+/// Flat dual-trail undo transaction log supporting arbitrary nesting in `O(edits)`.
+struct TrialTx { narrow_entries: [NarrowUndo], spec_entries: [SpecUndo], depth: int }
+
+/// Creates an empty transaction log at nesting depth `0`.
+tx_new() -> TrialTx = TrialTx(narrow_entries: [], spec_entries: [], depth: 0);
+
+/// Returns `true` when at least one transaction or speculative scope is active.
+tx_is_active(tx: TrialTx) -> bool = tx.depth > 0;
+
+/// Returns the current nesting depth (`0` outside any transaction).
+tx_depth(tx: TrialTx) -> int = tx.depth;
+
+/// Returns the total number of queued undo entries across both trails.
+tx_undo_len(tx: TrialTx) -> int = tx.narrow_entries.len + tx.spec_entries.len;
+
+/// Opens a new checkpoint capturing [diag_len], returning `(updated_tx, mark)`.
+tx_begin(tx: TrialTx, diag_len: int) -> (TrialTx, TxMark) {
+  mark = TxMark(
+    narrow_len: tx.narrow_entries.len,
+    spec_len: tx.spec_entries.len,
+    diag_len:,
+    narrowed_stack_len: 0,
+    refined_stack_len: 0,
+    depth_before: tx.depth,
+  );
+  (tx with { depth = tx.depth + 1 }, mark)
+}
+
+/// Records a single reversible [entry] if a transaction is currently active.
+tx_record(tx: TrialTx, entry: UndoEntry) -> TrialTx {
+  if tx.depth == 0 { tx } else {
+    match entry {
+      #undoNarrowedType(def, prev) -> tx with {
+        narrow_entries = tx.narrow_entries.push(#narNarrowedType(def, prev)),
+      },
+      #undoScalarDom(def, prev) -> tx with {
+        narrow_entries = tx.narrow_entries.push(#narScalarDom(def, prev)),
+      },
+      #undoUnreachableFlag(prev) -> tx with {
+        narrow_entries = tx.narrow_entries.push(#narUnreachableFlag(prev)),
+      },
+      #undoScopeSym(sym, prev) -> tx with {
+        narrow_entries = tx.narrow_entries.push(#narScopeSym(sym, prev)),
+      },
+      #undoDefType(def, prev) -> tx with { spec_entries = tx.spec_entries.push(#specDefType(def, prev)) },
+      #undoExprType(expr, prev) -> tx with { spec_entries = tx.spec_entries.push(#specExprType(expr, prev)) },
+      #undoSelectedCall(expr, prev) -> tx with {
+        spec_entries = tx.spec_entries.push(#specSelectedCall(expr, prev)),
+      },
+      #undoDeadBranch(expr, prev) -> tx with {
+        spec_entries = tx.spec_entries.push(#specDeadBranch(expr, prev)),
+      },
+    }
+  }
+}
+
+/// Commits changes since [mark] into the enclosing transaction, dropping trails at depth `0`.
+tx_commit(tx: TrialTx, mark: TxMark) -> TrialTx {
+  if mark.depth_before == 0 { TrialTx(narrow_entries: [], spec_entries: [], depth: 0) } else {
+    tx with { depth = mark.depth_before }
+  }
+}
+
+/// Restores a map slot `m[key]` to `prev` (`#none` removes the key).
+local restore_type_map(m: Map(int, TypeId), key: int, prev: TypeId | #none) -> Map(int, TypeId) = match prev {
+  #none -> m.remove(key),
+  v -> m.set(key, v),
+};
+
+/// Restores a `DefId` map slot `m[key]` to `prev` (`#none` removes the key).
+local restore_def_map(m: Map(int, DefId), key: int, prev: DefId | #none) -> Map(int, DefId) = match prev {
+  #none -> m.remove(key),
+  v -> m.set(key, v),
+};
+
+/// Restores a `ScalarDomain` map slot `m[key]` to `prev` (`#none` removes the key).
+local restore_dom_map(m: Map(int, ScalarDomain), key: int, prev: ScalarDomain | #none) -> Map(
+  int,
+  ScalarDomain,
+) = match prev { #none -> m.remove(key), v -> m.set(key, v) };
+
+/// Applies one [NarrowUndo] entry in LIFO order to [tables].
+local apply_narrow_undo(entry: NarrowUndo, tables: TxTables) -> TxTables = match entry {
+  #narNarrowedType(def, prev) -> tables with { narrowed = restore_type_map(tables.narrowed, def.raw, prev) },
+  #narScalarDom(def, prev) -> tables with { domains = restore_dom_map(tables.domains, def.raw, prev) },
+  #narUnreachableFlag(prev) -> tables with { unreachable = prev },
+  #narScopeSym(sym, prev) -> tables with { scope_syms = restore_def_map(tables.scope_syms, sym.raw, prev) },
+};
+
+/// Applies one [SpecUndo] entry in LIFO order to [tables].
+local apply_spec_undo(entry: SpecUndo, tables: TxTables) -> TxTables = match entry {
+  #specDefType(def, prev) -> tables with { def_types = restore_type_map(tables.def_types, def.raw, prev) },
+  #specExprType(expr, prev) -> tables with { expr_types = restore_type_map(tables.expr_types, expr, prev) },
+  #specSelectedCall(expr, prev) -> tables with {
+    selected_calls = restore_def_map(tables.selected_calls, expr, prev),
+  },
+  #specDeadBranch(expr, prev) -> tables with {
+    dead_branches = dead_branch_restore_root(tables.dead_branches, expr, prev),
+  },
+};
+
+/// Reverts every mutation recorded since [mark] in LIFO order, returning `(tx, tables, diag_len)`.
+tx_rollback(tx: TrialTx, mark: TxMark, tables: TxTables) -> (TrialTx, TxTables, int) {
+  nar = loop {
+    initial .ne = tx.narrow_entries;
+    initial .tb = tables;
+    while ne.len > mark.narrow_len;
+    (rest, entry) = ne.pop() else #empty -> ([], #narUnreachableFlag(false));
+    ne' = rest;
+    tb' = apply_narrow_undo(entry, tb);
+  };
+  sp = loop {
+    initial .se = tx.spec_entries;
+    initial .tb = nar.tb;
+    while se.len > mark.spec_len;
+    (rest, entry) = se.pop() else #empty -> ([], #specExprType(0, #none));
+    se' = rest;
+    tb' = apply_spec_undo(entry, tb);
+  };
+  next_tx = TrialTx(narrow_entries: nar.ne, spec_entries: sp.se, depth: mark.depth_before);
+  (next_tx, sp.tb, mark.diag_len)
+}
+
+/// Reverts ONLY branch-local narrowings and scope bindings since [mark] in `O(narrowings_in_branch)`.
+tx_rollback_narrowings(tx: TrialTx, mark: TxMark, tables: TxTables) -> (TrialTx, TxTables) {
+  nar = loop {
+    initial .ne = tx.narrow_entries;
+    initial .tb = tables;
+    while ne.len > mark.narrow_len;
+    (rest, entry) = ne.pop() else #empty -> ([], #narUnreachableFlag(false));
+    ne' = rest;
+    tb' = apply_narrow_undo(entry, tb);
+  };
+  next_spec = if mark.depth_before == 0 then [] else tx.spec_entries;
+  next_tx = TrialTx(narrow_entries: nar.ne, spec_entries: next_spec, depth: mark.depth_before);
+  (next_tx, nar.tb)
+}

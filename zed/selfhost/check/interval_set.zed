@@ -1,0 +1,400 @@
+//! Typechecking and static multi-range `is` / `match` classification for integer interval sets
+//! (`design/04-01 §1.2`, `design/05-04 §5c`).
+//!
+//! Mirrors: crates/zed-check/src/interval_set.rs
+
+import check.lit.{parse_int_lexeme};
+
+import check.s5b_core.diag_helpers.{invalid_op_diag, merge_operand_atoms, push_constrained_diag};
+
+import check.s5b_core.env.{TypeEnv, TypedUnit, env_is_subtype, typed_unit_expr_type};
+
+import check.s5b_core.types_base.{CollectionOp, ResolvedCallArg};
+
+import domains.interval.{iv_at_least};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_pat, arena_ty};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import types.arena_ctors.{arena_atom, arena_int_interval};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.interval_set.{
+  CanonicalIntervalSet,
+  ClosedInterval,
+  cis_from_intervals,
+  cis_intervals,
+  closed_interval_new,
+  closed_interval_singleton,
+  i64_max,
+  i64_min,
+};
+
+import types.interval_set_arena.{extract_i64_interval_set};
+
+import types.record.{rec_open};
+
+import zir.interval_set.{TestIntervalSetSpec, test_interval_set_new};
+
+import zir.interval_set_ops.{ZirInterval};
+
+/// Field name branding the canonical `IntervalSet` structural type.
+interval_set_brand_field() -> Utf8String = "__zed_interval_set";
+
+/// Atom tag branding the canonical `IntervalSet` structural type.
+interval_set_brand_atom() -> Utf8String = "intervalSet";
+
+/// Classified lowering target for `expr is [not] T` in both ZIR and kernel.
+type IsTestKind = #isAtom(SymId) | #isConst(bool) | #isIntervalSet(TestIntervalSetSpec);
+
+/// Constructs the canonical branded `IntervalSet` [TypeId] in [arena].
+make_interval_set_type(arena: TypeArena, it: StringInterner) -> (TypeArena, StringInterner, TypeId) {
+  (it1, f) = interner_intern(it, interval_set_brand_field());
+  (it2, tag) = interner_intern(it1, interval_set_brand_atom());
+  at = arena_atom(arena, tag.raw);
+  rec = rec_open(at.arena, [RecordField(name: f.raw, ty: at.id)]);
+  (rec.arena, it2, rec.id)
+}
+
+/// Lowers the built-in type name `IntervalSet` into `env.interval_set_ty`.
+lower_interval_set_named_type(env: TypeEnv, name: Utf8String) -> TypeId | #none = if name
+  == "IntervalSet" then env.interval_set_ty else #none;
+
+/// Converts a [CanonicalIntervalSet] into a [TestIntervalSetSpec].
+canonical_to_zir_spec(set: CanonicalIntervalSet, negated: bool) -> TestIntervalSetSpec {
+  ivs = cis_intervals(set);
+  zivs = loop i {
+    initial .out: [ZirInterval] = [];
+    while i < ivs.len;
+    iv = ivs[i] else #outOfBounds -> ClosedInterval(lo: 0, hi: 0);
+    out' = out.push(ZirInterval(lo: iv.lo, hi: iv.hi));
+  }.out;
+  test_interval_set_new(zivs, negated)
+}
+
+/// Extracts a finite `i64` [TestIntervalSetSpec] for an `is` expression, if applicable.
+extract_is_expr_spec(unit: TypedUnit, eid: ExprId, negated: bool) -> TestIntervalSetSpec
+  | #none = match unit.is_test_types.get(eid) {
+  #notFound -> #none,
+  ty -> match extract_i64_interval_set(unit.arena, ty) {
+    #none -> #none,
+    set -> canonical_to_zir_spec(set, negated),
+  },
+};
+
+/// Extracts a finite `i64` [TestIntervalSetSpec] for a `Pat::Is` pattern, if applicable.
+extract_is_pat_spec(unit: TypedUnit, pid: PatId) -> TestIntervalSetSpec | #none = match unit.pat_is_types.get(
+  pid,
+) {
+  #notFound -> #none,
+  ty -> match extract_i64_interval_set(unit.arena, ty) {
+    #none -> #none,
+    set -> canonical_to_zir_spec(set, false),
+  },
+};
+
+/// Classifies an `expr is [not] T` expression for ZIR and kernel lowering.
+classify_is_expr(unit: TypedUnit, ast: AstArena, eid: ExprId, negated: bool, ast_ty: int) -> IsTestKind
+  | #none = match arena_ty(ast, ast_ty) {
+  #atom(sym) -> #isAtom(sym),
+  _ -> {
+    const_hit = match typed_unit_expr_type(unit, eid) {
+      #none -> #none,
+      t -> match arena_get(unit.arena, t) { #boolLit(b) -> b, _ -> #none },
+    };
+    match const_hit {
+      #none -> match extract_is_expr_spec(unit, eid, negated) {
+        #none -> #none,
+        spec -> #isIntervalSet(spec),
+      },
+      b -> #isConst(b),
+    }
+  },
+};
+
+/// Extracts a signed 64-bit integer from a literal `#int` pattern.
+local pat_i64(ast: AstArena, it: StringInterner, pid: PatId) -> int | #none = match arena_pat(ast, pid) {
+  #int(pi) -> match interner_resolve(it, pi.text) {
+    #none -> #none,
+    raw -> match parse_int_lexeme(raw, pi.neg) {
+      #none -> #none,
+      v -> if v >= i64_min() && v <= i64_max() then v else #none,
+    },
+  },
+  _ -> #none,
+};
+
+/// Collapses a pure multi-range/literal integer `Pat::Or` into a single [TestIntervalSetSpec] (iterative).
+extract_or_pat_spec(ast: AstArena, it: StringInterner, items: [PatId]) -> TestIntervalSetSpec | #none {
+  empty_pids: [PatId] = [];
+  st = loop {
+    initial .stack = items;
+    initial .raw: [ClosedInterval] = [];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, pid) = stack.pop() else #empty -> (empty_pids, -1);
+    match arena_pat(ast, pid) {
+      #or(sub) -> if sub.len == 0 {
+        stack' = rest;
+        ok' = false;
+      } else {
+        stack' = rest.concat(sub);
+      },
+      #int(_) -> match pat_i64(ast, it, pid) {
+        #none -> {
+          stack' = rest;
+          ok' = false;
+        },
+        n -> {
+          stack' = rest;
+          raw' = raw.push(closed_interval_singleton(n));
+        },
+      },
+      #range(rg) -> match rg.high {
+        #none -> {
+          stack' = rest;
+          ok' = false;
+        },
+        hi_pid -> match rg.kind {
+          #open -> {
+            stack' = rest;
+            ok' = false;
+          },
+          _ -> match pat_i64(ast, it, rg.low) {
+            #none -> {
+              stack' = rest;
+              ok' = false;
+            },
+            lo -> match pat_i64(ast, it, hi_pid) {
+              #none -> {
+                stack' = rest;
+                ok' = false;
+              },
+              hi_raw -> {
+                hi_opt = match rg.kind {
+                  #through -> hi_raw,
+                  _ -> if hi_raw == i64_min() then #none else hi_raw - 1,
+                };
+                match hi_opt {
+                  #none -> {
+                    stack' = rest;
+                    ok' = false;
+                  },
+                  hi -> {
+                    stack' = rest;
+                    match closed_interval_new(lo, hi) {
+                      #none -> {
+                        ok' = true;
+                      },
+                      iv -> {
+                        raw' = raw.push(iv);
+                      },
+                    };
+                  },
+                };
+              },
+            },
+          },
+        },
+      },
+      _ -> {
+        stack' = rest;
+        ok' = false;
+      },
+    };
+  };
+  if !st.ok { #none } else { canonical_to_zir_spec(cis_from_intervals(st.raw), false) }
+}
+
+/// Validates that [ty] contains only `int`, finite integer `Range`, or `IntervalSet` arms.
+local check_interval_elem(
+  env: TypeEnv,
+  it: StringInterner,
+  op_name: Utf8String,
+  ty: TypeId,
+  span: Span,
+) -> TypeEnv {
+  empty_tids: [TypeId] = [];
+  loop {
+    initial .e = env;
+    initial .stack: [TypeId] = [ty];
+    while stack.len > 0;
+    (rest, cur) = stack.pop() else #empty -> (empty_tids, e.arena.never);
+    if type_id_eq(cur, e.arena.never) || type_id_eq(cur, e.interval_set_ty) {
+      stack' = rest;
+    } else {
+      match arena_get(e.arena, cur) {
+        #union(ms) -> {
+          stack' = rest.concat(ms);
+        },
+        #int(_) -> {
+          stack' = rest;
+        },
+        #range(elem, finite) -> {
+          e1 = if !finite {
+            d = invalid_op_diag(e.arena, it, span, op_name, [cur], "interval set range must be finite");
+            push_constrained_diag(e, it, d)
+          } else { e };
+          e' = if !env_is_subtype(e1, elem, e1.arena.int_ty) {
+            d = invalid_op_diag(e1.arena, it, span, op_name, [elem], "interval set range must be integer");
+            push_constrained_diag(e1, it, d)
+          } else { e1 };
+          stack' = rest;
+        },
+        _ -> {
+          d = invalid_op_diag(
+            e.arena,
+            it,
+            span,
+            op_name,
+            [cur],
+            "`IntervalSet` expects `int`, finite integer `Range`, or `IntervalSet` operands",
+          );
+          e' = push_constrained_diag(e, it, d);
+          stack' = rest;
+        },
+      };
+    };
+  }.e
+}
+
+/// Checks `IntervalSet(...)` constructor calls (empty, array of ranges/ints, or variadic).
+check_interval_set_ctor(env: TypeEnv, it: StringInterner, call_id: ExprId, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId,
+) {
+  if args.len == 0 {
+    (env with { coll_ops = env.coll_ops.set(call_id, #intervalSetEmpty) }, env.interval_set_ty)
+  } else {
+    st = loop i {
+      initial .e = env;
+      initial .atoms: [TypeId] = [];
+      while i < args.len;
+      arg = args[i]
+        else #outOfBounds -> ResolvedCallArg(
+          expr_id: 0,
+          ty: e.arena.never,
+          label: #none,
+          span: span_synthetic(),
+        );
+      ea = extract_atoms(e.arena, arg.ty);
+      pa = without_atoms(ea.arena, arg.ty);
+      e0 = e with { arena = pa.arena };
+      a1 = if type_id_eq(ea.id, e0.arena.never) then atoms else atoms.push(ea.id);
+      if args.len == 1 {
+        match arena_get(e0.arena, pa.id) {
+          #array(elem, _) -> {
+            eea = extract_atoms(e0.arena, elem);
+            epa = without_atoms(eea.arena, elem);
+            e1 = e0 with { arena = epa.arena };
+            a2 = if type_id_eq(eea.id, e1.arena.never) then a1 else a1.push(eea.id).push(eea.id);
+            atoms' = a2;
+            e' = check_interval_elem(e1, it, "IntervalSet", epa.id, arg.span);
+          },
+          _ -> {
+            atoms' = a1;
+            e' = check_interval_elem(e0, it, "IntervalSet", pa.id, arg.span);
+          },
+        };
+      } else {
+        atoms' = a1;
+        e' = check_interval_elem(e0, it, "IntervalSet", pa.id, arg.span);
+      };
+    };
+    bub = merge_operand_atoms(st.e.arena, st.e.errs_sym, st.atoms);
+    e1 = st.e with { arena = bub.arena, coll_ops = st.e.coll_ops.set(call_id, #intervalSetMake) };
+    if type_id_eq(bub.id, e1.arena.never) { (e1, e1.interval_set_ty) } else {
+      u = ty_union(e1.arena, [e1.interval_set_ty, bub.id]);
+      (e1 with { arena = u.arena }, u.id)
+    }
+  }
+}
+
+/// Checks instance methods on `IntervalSet` (`.contains`, `.union`, `.intersect`, `.diff`, `.count`).
+check_interval_set_method(
+  env: TypeEnv,
+  it: StringInterner,
+  call_id: ExprId,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, [TypeId], TypeId) | #none {
+  r_nn = arena_int_interval(env.arena, iv_at_least(0));
+  e0 = env with { arena = r_nn.arena };
+  if name == "contains" {
+    (e1, ats) = if args.len == 1 {
+      a0 = args[0] else #outOfBounds -> ResolvedCallArg(expr_id: 0, ty: e0.arena.never, label: #none, span:);
+      ea = extract_atoms(e0.arena, a0.ty);
+      pa = without_atoms(ea.arena, a0.ty);
+      e_a = e0 with { arena = pa.arena };
+      e_b = if !env_is_subtype(e_a, pa.id, e_a.arena.int_ty) {
+        d = invalid_op_diag(e_a.arena, it, a0.span, name, [pa.id], "`contains` requires `int`");
+        push_constrained_diag(e_a, it, d)
+      } else { e_a };
+      (e_b, if type_id_eq(ea.id, e_b.arena.never) then [] else [ea.id])
+    } else { (e0, []) };
+    (e1 with { coll_ops = e1.coll_ops.set(call_id, #intervalSetContains) }, ats, e1.arena.bool_ty)
+  } else if name == "union" || name == "intersect" || name == "inter" || name == "diff" {
+    (e1, ats) = if args.len == 1 {
+      a0 = args[0] else #outOfBounds -> ResolvedCallArg(expr_id: 0, ty: e0.arena.never, label: #none, span:);
+      ea = extract_atoms(e0.arena, a0.ty);
+      pa = without_atoms(ea.arena, a0.ty);
+      e_a = check_interval_elem(e0 with { arena = pa.arena }, it, name, pa.id, a0.span);
+      (e_a, if type_id_eq(ea.id, e_a.arena.never) then [] else [ea.id])
+    } else { (e0, []) };
+    op: CollectionOp = if name == "union" { #intervalSetUnion } else if name == "diff" {
+      #intervalSetDiff
+    } else { #intervalSetIntersect };
+    (e1 with { coll_ops = e1.coll_ops.set(call_id, op) }, ats, e1.interval_set_ty)
+  } else if name == "interval_count" || name == "count" {
+    (e0 with { coll_ops = e0.coll_ops.set(call_id, #intervalSetCount) }, [], r_nn.id)
+  } else if name == "is_empty" {
+    (e0 with { coll_ops = e0.coll_ops.set(call_id, #intervalSetIsEmpty) }, [], e0.arena.bool_ty)
+  } else { #none }
+}
+
+/// Checks `x in s` / `x not in s` when `s: IntervalSet`.
+check_interval_set_in_op(
+  env: TypeEnv,
+  it: StringInterner,
+  id: ExprId,
+  negated: bool,
+  key_ty: TypeId,
+  atoms_r: TypeId,
+  span: Span,
+) -> (TypeEnv, TypeId) {
+  op_str = if negated then "not in" else "in";
+  ak = extract_atoms(env.arena, key_ty);
+  pk = without_atoms(ak.arena, key_ty);
+  e0 = env with { arena = pk.arena };
+  e1 = if !type_id_eq(pk.id, e0.arena.never) && !env_is_subtype(e0, pk.id, e0.arena.int_ty) {
+    d = invalid_op_diag(
+      e0.arena,
+      it,
+      span,
+      op_str,
+      [pk.id, e0.interval_set_ty],
+      "`IntervalSet` membership requires an integer key",
+    );
+    push_constrained_diag(e0, it, d)
+  } else { e0 };
+  op: CollectionOp = if negated then #intervalSetNotContains else #intervalSetContains;
+  bub = merge_operand_atoms(e1.arena, e1.errs_sym, [atoms_r, ak.id]);
+  e2 = e1 with { arena = bub.arena, coll_ops = e1.coll_ops.set(id, op) };
+  if type_id_eq(pk.id, e2.arena.never) { (e2, bub.id) } else if type_id_eq(bub.id, e2.arena.never) {
+    (e2, e2.arena.bool_ty)
+  } else {
+    u = ty_union(e2.arena, [e2.arena.bool_ty, bub.id]);
+    (e2 with { arena = u.arena }, u.id)
+  }
+}

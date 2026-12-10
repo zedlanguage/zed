@@ -1,0 +1,486 @@
+//! `L2.7b` or-pattern per-alternative reachability (Maranget §6.2), `O(n)` top-level or-chain checking, and
+//! guarded or-pattern disjointness checks.
+//!
+//! Mirrors: crates/zed-check/src/match_or.rs
+
+import check.match_pat.{LoweredArmPat};
+
+import check.match_repairs.{synthesize_guarded_or_split_repair};
+
+import check.s5b_core.diag_helpers.{e_unreachable_arm};
+
+import check.s5b_core.env.{TypeEnv, env_push_diag};
+
+import diag.model.{diag_error, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{RepairOption, repair_single};
+
+import ds.id.{int_to_str};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_pat, arena_pat_span};
+
+import syntax.ast.expr_ops.{MatchArm};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops.{ty_inter, ty_union};
+
+import types.empty.{is_empty};
+
+import types.error.{refusal_display};
+
+import types.union.pat.{PatArena, pat_types};
+
+import types.union.tracker_state.{ArmResidueSnapshot};
+
+import types.union_tracker.{tracker_check_arm, tracker_check_or_alt_reachable, tracker_new};
+
+import types.union_witness.{find_witness, format_witness};
+
+/// Diagnostic code for overlapping guarded or-pattern alternatives with binders.
+e_guarded_or_overlap() -> Utf8String = "E_GUARDED_OR_OVERLAP";
+
+/// Diagnostic code for type-solver structural refusals surfaced during match checking.
+e_type_refusal() -> Utf8String = "E_TYPE_REFUSAL";
+
+/// Metadata captured for one `Pat::Or` site encountered inside an arm pattern.
+struct OrSiteInfo {
+  ast_pat: PatId,
+  pat_idx: int,
+  span: Span,
+  local_ctx_ty: TypeId,
+  binds_names: bool,
+  is_top_or_chain: bool,
+}
+
+/// `O(1)` discriminant index built over a flat union of bare/payload atoms for fast or-arm lookup.
+struct FlatAtomUnionIndex { source_ty: TypeId, bare: Set(int), payloads: Map(int, [TypeId]) }
+
+/// Attempts to build a [FlatAtomUnionIndex] when [ty] is a flat union of `#atom` / `#atomPayload` nodes.
+flat_atom_index_try_build(arena: TypeArena, ty: TypeId) -> FlatAtomUnionIndex | #none {
+  items: [TypeId] = match arena_get(arena, ty) {
+    #union(ms) -> ms,
+    #atom(_) -> [ty],
+    #atomPayload(_, _) -> [ty],
+    _ -> [],
+  };
+  if items.len == 0 { #none } else {
+    st = loop i {
+      initial .bare: Set(int) = Set();
+      initial .pays: Map(int, [TypeId]) = Map();
+      initial .ok = true;
+      while i < items.len && ok;
+      it_ty = items[i] else #outOfBounds -> arena.never;
+      match arena_get(arena, it_ty) {
+        #atom(tag) -> {
+          bare' = bare.insert(tag);
+        },
+        #atomPayload(tag, pay) -> {
+          cur: [TypeId] = pays.get(tag) else #notFound -> [];
+          pays' = pays.set(tag, cur.push(pay));
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    if st.ok then FlatAtomUnionIndex(source_ty: ty, bare: st.bare, payloads: st.pays) else #none
+  }
+}
+
+/// Iteratively checks whether AST pattern [root] introduces any variable binder.
+pat_has_binders(ast: AstArena, root: PatId, stop_at_nested_or: bool) -> bool {
+  empty_pids: [PatId] = [];
+  loop {
+    initial .stack: [PatId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, pid) = stack.pop() else #empty -> (empty_pids, -1);
+    match arena_pat(ast, pid) {
+      #name(_) -> {
+        stack' = rest;
+        found' = true;
+      },
+      #is(pis) -> {
+        stack' = rest;
+        found' = match pis.binder { #none -> false, _ -> true };
+      },
+      #list(pl) -> {
+        has_r = match pl.rest { #none -> false, _ -> true };
+        if has_r {
+          stack' = rest;
+          found' = true;
+        } else {
+          stack' = rest.concat(pl.items);
+        };
+      },
+      #tuple(items) -> {
+        stack' = rest.concat(items);
+      },
+      #or(alts) -> if stop_at_nested_or && pid != root {
+        stack' = rest;
+      } else {
+        stack' = rest.concat(alts);
+      },
+      #atom(pa) -> {
+        s1 = rest.concat(pa.ordered);
+        s2 = push_field_bind_pats(s1, pa.fields);
+        has_pun = fields_have_shorthand(pa.fields);
+        stack' = s2;
+        if has_pun {
+          found' = true;
+        };
+      },
+      #record(fields) -> {
+        stack' = push_field_bind_pats(rest, fields);
+        if fields_have_shorthand(fields) {
+          found' = true;
+        };
+      },
+      #ctor(pc) -> {
+        stack' = push_field_bind_pats(rest, pc.fields);
+        if fields_have_shorthand(pc.fields) {
+          found' = true;
+        };
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.found
+}
+
+/// Returns `true` when any [PatField] uses shorthand binding `field:` (`pat == #none`).
+local fields_have_shorthand(fields: [PatField]) -> bool = loop i {
+  initial .hit = false;
+  while i < fields.len && !hit;
+  f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+  if match f.pat { #none -> true, _ -> false } {
+    hit' = true;
+  };
+}.hit;
+
+/// Pushes explicit sub-pattern IDs from [fields] onto [stack].
+local push_field_bind_pats(stack: [PatId], fields: [PatField]) -> [PatId] = loop i {
+  initial .s = stack;
+  while i < fields.len;
+  f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+  s' = match f.pat { #none -> s, sub -> s.push(sub) };
+}.s;
+
+/// Iteratively flattens nested top-level `Pat::Or` trees into left-to-right leaf alternatives.
+flatten_ast_or_leaves(ast: AstArena, root: PatId) -> [PatId] {
+  empty_pids: [PatId] = [];
+  loop {
+    initial .stack: [PatId] = [root];
+    initial .leaves: [PatId] = [];
+    while stack.len > 0;
+    (rest, pid) = stack.pop() else #empty -> (empty_pids, -1);
+    match arena_pat(ast, pid) {
+      #or(alts) -> {
+        w1 = loop {
+          initial i = alts.len - 1;
+          initial .s = rest;
+          while i >= 0;
+          s' = s.push(alts[i] else #outOfBounds -> -1);
+          i' = i - 1;
+        }.s;
+        stack' = w1;
+      },
+      _ -> {
+        stack' = rest;
+        leaves' = leaves.push(pid);
+      },
+    };
+  }.leaves
+}
+
+/// Discriminant-indexed incremental overlap detector for guarded or-patterns (`O(1)` per disjoint arm).
+struct GuardedOverlapIndex {
+  bare_atoms: Map(int, [TypeId]),
+  payload_atoms: Map(int, [TypeId]),
+  bool_false: [TypeId],
+  bool_true: [TypeId],
+  wide: [TypeId],
+  all: [TypeId],
+}
+
+/// Creates an empty [GuardedOverlapIndex].
+guarded_overlap_index_new() -> GuardedOverlapIndex = GuardedOverlapIndex(
+  bare_atoms: Map(),
+  payload_atoms: Map(),
+  bool_false: [],
+  bool_true: [],
+  wide: [],
+  all: [],
+);
+
+/// Checks whether [acc] overlaps previously inserted alternatives inside [ctx_ty], then inserts [acc].
+guarded_overlap_check_insert(idx: GuardedOverlapIndex, arena: TypeArena, ctx_ty: TypeId, acc: TypeId) -> (
+  GuardedOverlapIndex,
+  TypeArena,
+  TypeId | #none,
+) {
+  empty_tids: [TypeId] = [];
+  cands: [TypeId] = match arena_get(arena, acc) {
+    #atom(tag) -> (idx.bare_atoms.get(tag) else #notFound -> empty_tids).concat(idx.wide),
+    #atomPayload(tag, _) -> (idx.payload_atoms.get(tag) else #notFound -> empty_tids).concat(idx.wide),
+    #boolLit(b) -> (if b then idx.bool_true else idx.bool_false).concat(idx.wide),
+    _ -> idx.all,
+  };
+  (a1, hit) = if cands.len == 0 { (arena, #none) } else {
+    pu = ty_union(arena, cands);
+    it = ty_inter(pu.arena, [ctx_ty, acc, pu.id]);
+    emp = match is_empty(it.arena, it.id.raw) { #ok(b) -> b, #refusal(_) -> true };
+    if emp then (it.arena, #none) else (it.arena, it.id)
+  };
+  next_idx = match arena_get(a1, acc) {
+    #atom(tag) -> {
+      cur: [TypeId] = idx.bare_atoms.get(tag) else #notFound -> [];
+      idx with { bare_atoms = idx.bare_atoms.set(tag, cur.push(acc)), all = idx.all.push(acc) }
+    },
+    #atomPayload(tag, _) -> {
+      cur: [TypeId] = idx.payload_atoms.get(tag) else #notFound -> [];
+      idx with { payload_atoms = idx.payload_atoms.set(tag, cur.push(acc)), all = idx.all.push(acc) }
+    },
+    #boolLit(b) -> if b { idx with { bool_true = idx.bool_true.push(acc), all = idx.all.push(acc) } } else {
+      idx with { bool_false = idx.bool_false.push(acc), all = idx.all.push(acc) }
+    },
+    _ -> idx with { wide = idx.wide.push(acc), all = idx.all.push(acc) },
+  };
+  (next_idx, a1, hit)
+}
+
+/// Checks one alternative against [idx] and emits `E_GUARDED_OR_OVERLAP` with concrete witness on hit.
+local step_guarded_overlap(
+  idx: GuardedOverlapIndex,
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  source: Utf8String | #none,
+  ctx_ty: TypeId,
+  acc: TypeId,
+  diag_span: Span,
+  split_arm: (MatchArm, [PatId]) | #none,
+) -> (GuardedOverlapIndex, TypeEnv, bool) {
+  (idx1, a1, hit_opt) = guarded_overlap_check_insert(idx, env.arena, ctx_ty, acc);
+  e1 = env with { arena = a1 };
+  match hit_opt {
+    #none -> (idx1, e1, false),
+    hit -> {
+      (a2, wit_s) = match find_witness(e1.arena, it, hit.raw) {
+        #ok(fo) -> if fo.has then (fo.arena, format_witness(fo.arena, it, fo.witness)) else (fo.arena, "_"),
+        #refusal(_) -> (e1.arena, "_"),
+      };
+      e2 = e1 with { arena = a2 };
+      msg = "guarded or-pattern alternatives overlap on `" ++ wit_s ++ "`";
+      d0 = diag_error(e_guarded_or_overlap(), diag_span, msg);
+      reps: [RepairOption] = match split_arm {
+        #none -> [],
+        (arm, alts) -> synthesize_guarded_or_split_repair(ast, source, arm, alts),
+      };
+      d1 = loop ri {
+        initial .cur = d0;
+        while ri < reps.len;
+        r = reps[ri] else #outOfBounds -> diag_repair_dummy(diag_span);
+        cur' = diag_with_repair(cur, r);
+      }.cur;
+      (idx1, env_push_diag(e2, d1), true)
+    },
+  }
+}
+
+/// Synthetic fallback [RepairOption] for unreachable bounds arms.
+local diag_repair_dummy(span: Span) -> RepairOption = repair_single(span, "", "");
+
+/// Checks top-level `Pat::Or` chains in `O(n)` using a local leaf [MatchTracker].
+local check_top_or_chain(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  source: Utf8String | #none,
+  pats: PatArena,
+  snap: ArmResidueSnapshot,
+  lowered: LoweredArmPat,
+  arm: MatchArm,
+  top_alts: [PatId],
+) -> TypeEnv {
+  leaves = flatten_ast_or_leaves(ast, arm.pat);
+  rem_ty = TypeId(raw: snap.remaining_ty);
+  match tracker_new(env.arena, rem_ty.raw) {
+    #refusal(r) -> env_push_diag(env, diag_error(e_type_refusal(), arm.span, refusal_display(r))),
+    #ok(init_tr) -> {
+      check_ov = match arm.guard { #none -> false, _ -> pat_has_binders(ast, arm.pat, false) };
+      loop idx {
+        initial .e = env;
+        initial .tr = init_tr;
+        initial .ov_idx = guarded_overlap_index_new();
+        initial .ov_rep = false;
+        while idx < leaves.len;
+        leaf_pid = leaves[idx] else #outOfBounds -> -1;
+        has_pidx = lowered.ast_to_pat.contains(leaf_pid);
+        if has_pidx {
+          leaf_pidx = lowered.ast_to_pat.get(leaf_pid) else #notFound -> 0;
+          leaf_span = match arena_pat_span(ast, leaf_pid) { #none -> arm.span, sp -> sp };
+          (ov1, e1, rep1) = if check_ov && !ov_rep {
+            pt = pat_types(pats, e.arena, leaf_pidx);
+            step_guarded_overlap(
+              ov_idx,
+              e with { arena = pt.arena },
+              ast,
+              it,
+              source,
+              rem_ty,
+              TypeId(raw: pt.accept),
+              arm.span,
+              (arm, top_alts),
+            )
+          } else { (ov_idx, e, ov_rep) };
+          ov_idx' = ov1;
+          ov_rep' = rep1;
+          match tracker_check_arm(tr, e1.arena, pats, idx, leaf_pidx, false) {
+            #refusal(r) -> {
+              e' = env_push_diag(e1, diag_error(e_type_refusal(), leaf_span, refusal_display(r)));
+            },
+            #ok(out) -> {
+              tr' = out.tracker;
+              e2 = e1 with { arena = out.arena };
+              e' = if !out.outcome.reachable {
+                d0 = diag_error(e_unreachable_arm(), leaf_span, "unreachable or-pattern alternative");
+                d1 = loop ci {
+                  initial .doc = d0;
+                  while ci < out.outcome.covering_arms.len;
+                  c_idx = out.outcome.covering_arms[ci] else #outOfBounds -> 0;
+                  c_pid = leaves[c_idx] else #outOfBounds -> -1;
+                  c_sp = match arena_pat_span(ast, c_pid) { #none -> arm.span, sp -> sp };
+                  doc' = diag_with_secondary_label(
+                    doc,
+                    c_sp,
+                    "covered by alternative #" ++ int_to_str(c_idx + 1),
+                  );
+                }.doc;
+                env_push_diag(e2, d1)
+              } else { e2 };
+            },
+          };
+        };
+      }.e
+    },
+  }
+}
+
+/// Checks one nested `Pat::Or` site for unreachable alternatives and guarded overlap.
+local check_nested_or_site(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  source: Utf8String | #none,
+  pats: PatArena,
+  snap: ArmResidueSnapshot,
+  lowered: LoweredArmPat,
+  site: OrSiteInfo,
+  alts: [PatId],
+  has_guard: bool,
+) -> TypeEnv {
+  e1 = loop ai {
+    initial .ea = env;
+    while ai < alts.len;
+    alt_pid = alts[ai] else #outOfBounds -> -1;
+    match tracker_check_or_alt_reachable(
+      ea.arena,
+      pats,
+      snap,
+      lowered.root,
+      site.pat_idx,
+      ai,
+      site.local_ctx_ty.raw,
+    ) {
+      #refusal(r) -> {
+        ea' = env_push_diag(ea, diag_error(e_type_refusal(), site.span, refusal_display(r)));
+      },
+      #ok(ro) -> {
+        ea2 = ea with { arena = ro.arena };
+        ea' = if ro.reachable { ea2 } else {
+          alt_sp = match arena_pat_span(ast, alt_pid) { #none -> site.span, sp -> sp };
+          msg = "unreachable or-pattern alternative";
+          env_push_diag(ea2, diag_error(e_unreachable_arm(), alt_sp, msg))
+        };
+      },
+    };
+  }.ea;
+  if !has_guard || !site.binds_names { e1 } else {
+    loop ai {
+      initial .eg = e1;
+      initial .ov = guarded_overlap_index_new();
+      initial .hit = false;
+      while ai < alts.len && !hit;
+      alt_pid = alts[ai] else #outOfBounds -> -1;
+      if lowered.ast_to_pat.contains(alt_pid) {
+        aidx = lowered.ast_to_pat.get(alt_pid) else #notFound -> 0;
+        pt = pat_types(pats, eg.arena, aidx);
+        (ov1, eg1, h1) = step_guarded_overlap(
+          ov,
+          eg with { arena = pt.arena },
+          ast,
+          it,
+          source,
+          site.local_ctx_ty,
+          TypeId(raw: pt.accept),
+          site.span,
+          #none,
+        );
+        ov' = ov1;
+        eg' = eg1;
+        hit' = h1;
+      };
+    }.eg
+  }
+}
+
+/// Runs per-alternative reachability and guarded binder-disjointness checks across all `Pat::Or` sites.
+check_arm_or_sites(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  source: Utf8String | #none,
+  pats: PatArena,
+  snap: ArmResidueSnapshot,
+  lowered: LoweredArmPat,
+  arm: MatchArm,
+  or_sites: [OrSiteInfo],
+) -> TypeEnv {
+  e0 = match arena_pat(ast, arm.pat) {
+    #or(top_alts) -> check_top_or_chain(env, ast, it, source, pats, snap, lowered, arm, top_alts),
+    _ -> env,
+  };
+  has_guard = match arm.guard { #none -> false, _ -> true };
+  loop si {
+    initial .e = e0;
+    while si < or_sites.len;
+    site = or_sites[si]
+      else #outOfBounds -> OrSiteInfo(
+        ast_pat: -1,
+        pat_idx: 0,
+        span: arm.span,
+        local_ctx_ty: e.arena.never,
+        binds_names: false,
+        is_top_or_chain: true,
+      );
+    if !site.is_top_or_chain {
+      alts_opt: [PatId] | #none = match arena_pat(ast, site.ast_pat) { #or(alts) -> alts, _ -> #none };
+      has_alts = match alts_opt { #none -> false, _ -> true };
+      if has_alts {
+        alts = match alts_opt { #none -> [], xs -> xs };
+        e' = check_nested_or_site(e, ast, it, source, pats, snap, lowered, site, alts, has_guard);
+      };
+    };
+  }.e
+}

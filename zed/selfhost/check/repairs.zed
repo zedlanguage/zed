@@ -1,0 +1,324 @@
+//! Verified closed repair menu synthesis ([RepairOption] / [TextEdit]) using `SpellingIndex` and `O(e log e)`
+//! span validation.
+//!
+//! Mirrors: crates/zed-check/src/repairs.rs
+
+import check.match_repairs.{default_fallback_for_expected};
+
+import check.s5b_core.types_base.{DivZeroOrigin};
+
+import diag.repair.{RepairOption, RepairSafety, TextEdit, repair_multi, repair_single, repair_with_safety};
+
+import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
+
+import intern.spelling.{spelling_index_insert, spelling_index_new, spelling_index_suggest};
+
+import intern.spelling.rank.{Suggestion};
+
+import span.types.{BytePos, FileId, Span, span_new};
+
+import span.utf8.{is_char_boundary};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.print.{format_type};
+
+/// Input bundle for [synthesize_failure_repairs].
+struct FailureRepairRequest {
+  source: Utf8String | #none,
+  expr_span: Span,
+  expected: TypeId,
+  unhandled_tags: [SymId],
+  ret_annot_span: Span | #none,
+  div_origin: DivZeroOrigin | #none,
+}
+
+/// Extracts UTF-8 substring `[span.start..span.end]` from [src], or `#none` when invalid.
+slice_span(src: Utf8String, span: Span) -> Utf8String | #none {
+  lo = span.start.raw;
+  hi = span.end.raw;
+  if lo >= 0 && hi > lo && hi <= src.byte_len && is_char_boundary(src, lo) && is_char_boundary(src, hi) {
+    str_from_bytes(src.bytes().slice(lo, hi)) else #badEncoding -> #none
+  } else { #none }
+}
+
+/// Validates edit spans against [src] without copying [src].
+local verify_edits_against_source(edits: [TextEdit], src: Utf8String, file: FileId) -> bool {
+  all_ok = loop i {
+    initial .ok = true;
+    while i < edits.len && ok;
+    e = edits[i]
+      else #outOfBounds -> TextEdit(span: span_new(file, BytePos(raw: 0), BytePos(raw: 0)), replacement: "");
+    lo = e.span.start.raw;
+    hi = e.span.end.raw;
+    if e.span.file.raw != file.raw
+      || lo < 0
+      || hi < lo
+      || hi > src.byte_len
+      || !is_char_boundary(src, lo)
+      || !is_char_boundary(src, hi) {
+      ok' = false;
+    };
+  }.ok;
+  if !all_ok || edits.len <= 1 { all_ok } else {
+    sorted = loop i {
+      initial .sps: [Span] = [];
+      while i < edits.len;
+      e = edits[i]
+        else #outOfBounds -> TextEdit(
+          span: span_new(file, BytePos(raw: 0), BytePos(raw: 0)),
+          replacement: "",
+        );
+      sps' = sps.push(e.span);
+    }.sps;
+    ordered = loop i {
+      initial .arr = sorted;
+      while i < arr.len;
+      key = arr[i] else #outOfBounds -> span_new(file, BytePos(raw: 0), BytePos(raw: 0));
+      st = loop {
+        initial .j = i;
+        initial .cur = arr;
+        while j > 0 && (cur[j - 1] else #outOfBounds -> key).start.raw > key.start.raw;
+        prev = cur[j - 1] else #outOfBounds -> key;
+        cur' = if j >= 0 && j < cur.len { cur.set(j, prev) else #outOfBounds -> [] } else { cur };
+        j' = j - 1;
+      };
+      arr' = if st.j >= 0 && st.j < st.cur.len { st.cur.set(st.j, key) else #outOfBounds -> [] } else {
+        st.cur
+      };
+    }.arr;
+    loop i {
+      initial .ok = true;
+      while i + 1 < ordered.len && ok;
+      a = ordered[i] else #outOfBounds -> span_new(file, BytePos(raw: 0), BytePos(raw: 0));
+      b = ordered[i + 1] else #outOfBounds -> a;
+      if b.start.raw < a.end.raw {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Validates [opt] against optional source text [source] and anchor span [sp].
+verify_repair(opt: RepairOption, source: Utf8String | #none, sp: Span) -> bool {
+  empty_src = match source { #none -> false, s -> s.byte_len == 0 };
+  if sp.start.raw == 0 && sp.end.raw == 0 && empty_src { false } else {
+    match source {
+      #none -> loop i {
+        initial .ok = true;
+        while i < opt.edits.len && ok;
+        e = opt.edits[i] else #outOfBounds -> TextEdit(span: sp, replacement: "");
+        if e.span.start.raw > e.span.end.raw {
+          ok' = false;
+        };
+      }.ok,
+      src -> verify_edits_against_source(opt.edits, src, sp.file),
+    }
+  }
+}
+
+/// Appends [opt] to [out] iff [verify_repair] succeeds.
+push_verified(
+  out: [RepairOption],
+  opt: RepairOption,
+  source: Utf8String | #none,
+  sp: Span,
+) -> [RepairOption] {
+  if verify_repair(opt, source, sp) then out.push(opt) else out
+}
+
+/// Formats `else` handler atom pattern (`#tag` or `(#a | #b)`).
+format_else_tag_pat(it: StringInterner, tags: [SymId]) -> Utf8String {
+  if tags.len == 0 { "#error" } else if tags.len == 1 {
+    "#" ++ interner_resolve_or_empty(it, tags[0] else #outOfBounds -> SymId(raw: 0))
+  } else {
+    inner = loop i {
+      initial .s = "";
+      while i < tags.len;
+      nm = interner_resolve_or_empty(it, tags[i] else #outOfBounds -> SymId(raw: 0));
+      s' = if i == 0 then "#" ++ nm else s ++ " | #" ++ nm;
+    }.s;
+    "(" ++ inner ++ ")"
+  }
+}
+
+/// Synthesizes verified surface repairs for an unhandled failure atom (`else`, divisor guard, return widen).
+synthesize_failure_repairs(
+  arena: TypeArena,
+  it: StringInterner,
+  req: FailureRepairRequest,
+) -> [RepairOption] {
+  if req.unhandled_tags.len == 0 { [] } else {
+    first_tag = req.unhandled_tags[0] else #outOfBounds -> SymId(raw: 0);
+    tag_name = interner_resolve_or_empty(it, first_tag);
+    def_val = default_fallback_for_expected(arena, req.expected);
+    pat_str = format_else_tag_pat(it, req.unhandled_tags);
+    ins_sp = span_new(req.expr_span.file, req.expr_span.end, req.expr_span.end);
+    opt1 = repair_with_safety(
+      repair_single(
+        ins_sp,
+        " else " ++ pat_str ++ " -> " ++ def_val,
+        "handle `" ++ pat_str ++ "` with `else " ++ pat_str ++ " -> " ++ def_val ++ "`",
+      ),
+      #localControlOrFallback,
+    );
+    out1 = push_verified([], opt1, req.source, req.expr_span);
+    out2 = if tag_name == "divByZero" {
+      match req.div_origin {
+        #none -> out1,
+        orig -> match req.source {
+          #none -> out1,
+          src -> match slice_span(src, orig.expr_span) {
+            #none -> out1,
+            etxt -> match slice_span(src, orig.divisor_span) {
+              #none -> out1,
+              dtxt -> {
+                guarded = "if " ++ dtxt ++ " != 0 { " ++ etxt ++ " } else { " ++ def_val ++ " }";
+                gopt = repair_with_safety(
+                  repair_single(orig.expr_span, guarded, "guard divisor `" ++ dtxt ++ "` with `!= 0`"),
+                  #localControlOrFallback,
+                );
+                push_verified(out1, gopt, req.source, orig.expr_span)
+              },
+            },
+          },
+        },
+      }
+    } else { out1 };
+    match req.ret_annot_span {
+      #none -> out2,
+      ret_sp -> {
+        end_sp = span_new(ret_sp.file, ret_sp.end, ret_sp.end);
+        suf = loop i {
+          initial .s = "";
+          while i < req.unhandled_tags.len;
+          nm = interner_resolve_or_empty(it, req.unhandled_tags[i] else #outOfBounds -> SymId(raw: 0));
+          s' = s ++ " | #" ++ nm;
+        }.s;
+        wopt = repair_with_safety(
+          repair_single(end_sp, suf, "widen return type with `" ++ suf ++ "`"),
+          #apiChanging,
+        );
+        push_verified(out2, wopt, req.source, ret_sp)
+      },
+    }
+  }
+}
+
+/// Synthesizes verified annotation-widening repairs for a type mismatch.
+synthesize_mismatch_repairs(
+  arena: TypeArena,
+  it: StringInterner,
+  source: Utf8String | #none,
+  annot_span: Span | #none,
+  expected: TypeId,
+  found: TypeId,
+  safety: RepairSafety,
+) -> (TypeArena, [RepairOption]) = match annot_span {
+  #none -> (arena, []),
+  sp -> {
+    wu = ty_union(arena, [expected, found]);
+    w_str = format_type(wu.arena, it, wu.id.raw);
+    f_str = format_type(wu.arena, it, found.raw);
+    r1 = repair_with_safety(repair_single(sp, f_str, "change type annotation to `" ++ f_str ++ "`"), safety);
+    o1 = push_verified([], r1, source, sp);
+    o2 = if w_str != f_str {
+      r2 = repair_with_safety(repair_single(sp, w_str, "widen type annotation to `" ++ w_str ++ "`"), safety);
+      push_verified(o1, r2, source, sp)
+    } else { o1 };
+    (wu.arena, o2)
+  },
+};
+
+/// Synthesizes a multi-edit repair wrapping [span] with [prefix] and [suffix].
+wrap_span_repair(
+  span: Span,
+  prefix: Utf8String,
+  suffix: Utf8String,
+  description: Utf8String,
+  source: Utf8String | #none,
+) -> RepairOption | #none {
+  e0 = TextEdit(span: span_new(span.file, span.start, span.start), replacement: prefix);
+  e1 = TextEdit(span: span_new(span.file, span.end, span.end), replacement: suffix);
+  opt = repair_with_safety(repair_multi(description, [e0, e1]), #formatOnly);
+  if verify_repair(opt, source, span) then opt else #none
+}
+
+/// Suggests deterministic nearest-spelling field typo repairs using `intern.spelling.SpellingIndex`.
+suggest_field_typo_repairs(
+  it: StringInterner,
+  source: Utf8String | #none,
+  typo: SymId,
+  replace_span: Span,
+  candidates: [SymId],
+) -> [RepairOption] {
+  match interner_resolve(it, typo) {
+    #none -> [],
+    query -> {
+      idx = loop i {
+        initial .cur = spelling_index_new();
+        while i < candidates.len;
+        sym = candidates[i] else #outOfBounds -> SymId(raw: 0);
+        (next_idx, _) = spelling_index_insert(cur, it, sym);
+        cur' = next_idx;
+      }.cur;
+      hits = spelling_index_suggest(idx, it, query, 3);
+      loop i {
+        initial .out: [RepairOption] = [];
+        while i < hits.len;
+        h = hits[i] else #outOfBounds -> Suggestion(sym: SymId(raw: 0), distance: 1, kind: #oneEdit);
+        if h.sym.raw != typo.raw {
+          nm = interner_resolve_or_empty(it, h.sym);
+          opt = repair_with_safety(
+            repair_single(replace_span, nm, "did you mean field `" ++ nm ++ "`?"),
+            #behaviorPreserving,
+          );
+          out' = push_verified(out, opt, source, replace_span);
+        };
+      }.out
+    },
+  }
+}
+
+/// Locates the trailing `.field` identifier span inside a field-access expression span.
+field_ident_span(source: Utf8String | #none, full_span: Span, field_name: Utf8String) -> Span = match source {
+  #none -> full_span,
+  src -> {
+    n = field_name.byte_len;
+    if n > 0 && full_span.end.raw >= full_span.start.raw + n {
+      cand = span_new(full_span.file, BytePos(raw: full_span.end.raw - n), full_span.end);
+      match slice_span(src, cand) { #none -> full_span, s -> if s == field_name then cand else full_span }
+    } else { full_span }
+  },
+};
+
+/// Synthesizes named-argument repairs for a struct constructor invoked with unlabeled arguments.
+synthesize_named_ctor_repairs(
+  it: StringInterner,
+  source: Utf8String | #none,
+  struct_name: Utf8String,
+  field_names: [SymId],
+  arg_spans: [(SymId | #none, Span)],
+  call_span: Span,
+) -> [RepairOption] {
+  if arg_spans.len > field_names.len { [] } else {
+    edits = loop i {
+      initial .es: [TextEdit] = [];
+      while i < arg_spans.len;
+      (lbl, sp) = arg_spans[i] else #outOfBounds -> (#none, call_span);
+      if match lbl { #none -> true, _ -> false } {
+        fname = interner_resolve_or_empty(it, field_names[i] else #outOfBounds -> SymId(raw: 0));
+        es' = es.push(TextEdit(span: span_new(sp.file, sp.start, sp.start), replacement: fname ++ ": "));
+      };
+    }.es;
+    if edits.len == 0 { [] } else {
+      opt = repair_with_safety(
+        repair_multi("add explicit field labels for `" ++ struct_name ++ "`", edits),
+        #behaviorPreserving,
+      );
+      push_verified([], opt, source, call_span)
+    }
+  }
+}
